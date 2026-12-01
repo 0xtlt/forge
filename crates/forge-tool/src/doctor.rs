@@ -95,19 +95,26 @@ pub fn forge_on_path() -> Option<Check> {
     })
 }
 
-/// ccache, for the C and C++ of build scripts (see `native_cache.rs`).
+/// ccache, for the C and C++ of build scripts, or the built-in cache that
+/// takes its place (see `native_cache.rs`).
+#[cfg(not(unix))]
+pub fn ccache() -> Option<Check> {
+    None
+}
+
+#[cfg(unix)]
 pub fn ccache() -> Option<Check> {
     const WHAT: &str = "ccache";
-    if cfg!(not(unix)) {
-        return None;
-    }
-    Some(if std::env::var_os("FORGE_NATIVE_CACHE").is_some_and(|v| v == "0") {
+    let built_in = |why: &str| Check::new(Level::Pass, WHAT, format!("{why}: C and C++ objects are cached in {}", crate::native_objects::default_root().display()));
+    let setting = std::env::var_os("FORGE_NATIVE_CACHE");
+    Some(if setting.as_deref() == Some(std::ffi::OsStr::new("0")) {
         Check::new(Level::Pass, WHAT, "off (FORGE_NATIVE_CACHE=0)")
+    } else if setting.as_deref() == Some(std::ffi::OsStr::new("1")) {
+        built_in("not used (FORGE_NATIVE_CACHE=1)")
     } else if let Some(found) = on_path("ccache") {
         Check::new(Level::Pass, WHAT, found.display().to_string())
     } else {
-        let fix = if cfg!(target_os = "macos") { "brew install ccache" } else { "install ccache with the system's package manager" };
-        Check::new(Level::Warn, WHAT, "not on PATH: the C and C++ code of dependencies is compiled again in every project").fix(fix)
+        built_in("not on PATH")
     })
 }
 

@@ -143,7 +143,7 @@ fn setup_records_the_toolchain_of_the_plugin() {
     assert_eq!(marker, format!("{version}toolchain: {PINNED}\n"));
     assert!(out.stdout.contains(&format!("toolchain  {PINNED}\n")), "{}", out.stdout);
     assert!(out.stdout.contains(&format!("export PATH=\"{}:$PATH\"   # in ~/.zshrc", f.home().join("bin").display())), "{}", out.stdout);
-    assert!(out.stdout.contains("ccache     not on PATH") && (out.stdout.contains("brew install ccache") || !cfg!(target_os = "macos")), "{}", out.stdout);
+    assert!(out.stdout.contains("ccache     not on PATH: C and C++ objects are cached in ") && !out.stdout.contains("brew install"), "{}", out.stdout);
     // Again, from the marker it wrote, and with another selection.
     f.setup();
     let plugin = f.home().join("backend").join(PLUGIN);
@@ -356,8 +356,11 @@ fn doctor_warns_about_what_still_works() {
     let out = f.forge(&["doctor"], &[]);
     assert_eq!(out.code, 0, "{}", out.stdout);
     assert!(line(&out, "warn", "PATH").contains("is not on PATH") && out.stdout.contains("export PATH="));
-    line(&out, "warn", "ccache");
-    assert!(out.stdout.ends_with("Forge works (2 warnings).\n"), "{}", out.stdout);
+    let built_in = f.home().join("native-cache").display().to_string();
+    assert!(line(&out, "pass", "ccache").contains("not on PATH") && line(&out, "pass", "ccache").ends_with(&built_in));
+    let forced = f.doctor(&[("FORGE_NATIVE_CACHE", "1")]);
+    assert!(line(&forced, "pass", "ccache").ends_with(&built_in));
+    assert!(out.stdout.ends_with("Forge works (1 warning).\n"), "{}", out.stdout);
     assert!(line(&f.forge(&["doctor"], &[("FORGE_NATIVE_CACHE", "0")]), "pass", "ccache").contains("off"));
     // Another `forge` (Foundry's) comes first.
     let other = f.0.join("path/forge");

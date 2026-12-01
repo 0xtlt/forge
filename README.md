@@ -131,7 +131,7 @@ exactly as they do with cargo. What it adds:
 
 ```sh
 ~/.cargo/bin/cargo build --release -p rustc_codegen_forge -p forge-tool
-target/release/forge setup        # plugin + forge -> ~/.forge, and what is left to do (PATH, ccache)
+target/release/forge setup        # plugin + forge -> ~/.forge, and what is left to do (PATH)
 forge doctor                      # is the installation sound?
 
 forge build --release             # in any Rust project, instead of cargo
@@ -393,8 +393,8 @@ Cross-compilation targets go to that toolchain: `rustup target add
 **`forge doctor`** checks the installation and says how to fix it, one
 `pass`, `warn` or `FAIL` line per check: `forge` on `PATH`, the toolchain a
 build here gets (and the project's `rust-toolchain.toml`, when it has one),
-the plugin and whether it is that rustc's, `ccache`, and the store (on
-Windows, also `FORGE_EXPERIMENTAL_WINDOWS=1`). It exits with 1 when something
+the plugin and whether it is that rustc's, the cache of C and C++ objects
+(`ccache` or the built-in one), and the store (on Windows, also `FORGE_EXPERIMENTAL_WINDOWS=1`). It exits with 1 when something
 failed (no plugin, one built for another rustc, no usable toolchain, a store
 that cannot be written); warnings do not count.
 
