@@ -196,3 +196,160 @@ fn the_first_dev_build_of_a_checkout_uses_the_store_and_the_next_ones_are_increm
         assert_eq!((hits, misses), (set(&[]), vec![("base".into(), "incremental".into())]), "{name}");
     }
 }
+
+/// Makes the workspace say where its generated source is.
+fn name_generated_source(root: &Path) {
+    fs::write(root.join("crates/generated/build.rs"), "fn main() { std::fs::write(format!(\"{}/gen.rs\", std::env::var(\"OUT_DIR\").unwrap()), \"pub fn number() -> u32 { 42 }\\npub fn source() -> &'static str { file!() }\").unwrap(); println!(\"cargo:rerun-if-changed=build.rs\"); }\n").unwrap();
+    fs::write(root.join("crates/tool/src/main.rs"), "fn main() { println!(\"{} {}\", generated::source(), base::part::part()); }\n").unwrap();
+}
+
+#[test]
+fn a_generated_source_has_one_name_wherever_the_target_directory_is() {
+    let sandbox = Sandbox::new("generated");
+    let checkouts = [("inside", None), ("outside", Some("elsewhere")), ("with space", None), ("spaced out", Some("some where"))].map(|(name, target)| {
+        let root = sandbox.checkout(name);
+        name_generated_source(&root);
+        let target = target.map_or_else(|| root.join("target"), |t| sandbox.0.join(t));
+        (root, target)
+    });
+    // Whichever is first: what it stores is what the others would compile.
+    for first in 0..checkouts.len() {
+        let home = sandbox.0.join(format!("home-{first}"));
+        let order = checkouts.iter().cycle().skip(first).take(checkouts.len());
+        for (i, (root, target)) in order.enumerate() {
+            let _ = fs::remove_dir_all(target);
+            let env = [("FORGE_HOME", home.to_str().unwrap()), ("CARGO_TARGET_DIR", target.to_str().unwrap())];
+            for package in [&["build", "--release", "-p", "generated"][..], &["build", "--release"]] {
+                let (hits, misses) = sandbox.build(root, package, &env);
+                if i == 0 {
+                    assert!(misses.iter().all(|(n, why)| n != "generated" || why == "stored"), "{misses:?}");
+                } else {
+                    assert!(!names(&misses).contains("generated"), "{}: {hits:?} {misses:?}", root.display());
+                }
+                // The generated source is where cargo looks for it.
+                assert_eq!(sandbox.build(root, package, &env), (set(&[]), vec![]), "{}", root.display());
+            }
+            assert_eq!(run(&target.join("release/tool")), "/forge-out-dir/generated/gen.rs part one", "{}", root.display());
+        }
+    }
+}
+
+#[test]
+fn the_option_takes_effect_in_a_target_directory_that_exists() {
+    let sandbox = Sandbox::new("toggle");
+    let root = sandbox.checkout("ws");
+    name_generated_source(&root);
+    // Both packages are primary: the option decides how their paths are written.
+    let args = ["build", "--release", "-p", "tool", "-p", "generated"];
+    let off = [("FORGE_RELOCATE_WORKSPACE", "0")];
+    let tool = root.join("target/release/tool");
+    let shared = "/forge-out-dir/generated/gen.rs part one";
+    for round in 0..2 {
+        let (hits, misses) = sandbox.build(&root, &args, &[]);
+        assert!(hits.contains("generated") == (round > 0) && names(&misses).contains("generated") == (round == 0), "{hits:?} {misses:?}");
+        assert_eq!(run(&tool), shared);
+        assert_eq!(sandbox.build(&root, &args, &[]), (set(&[]), vec![]));
+
+        let (hits, misses) = sandbox.build(&root, &args, &off);
+        assert!(names(&misses).contains("generated"), "{hits:?} {misses:?}");
+        assert!(run(&tool).starts_with(root.canonicalize().unwrap().to_str().unwrap()), "{}", run(&tool));
+        assert_eq!(sandbox.build(&root, &args, &off), (set(&[]), vec![]));
+    }
+    // Any other value is the default.
+    sandbox.build(&root, &args, &[]);
+    assert_eq!(sandbox.build(&root, &args, &[("FORGE_RELOCATE_WORKSPACE", "1")]), (set(&[]), vec![]));
+}
+
+#[test]
+fn the_first_dev_build_keeps_the_user_s_incremental_directory() {
+    let sandbox = Sandbox::new("user-incremental");
+    let dir = sandbox.0.join("incremental dir");
+    let dir = dir.to_str().unwrap();
+    let encoded = format!("-C\x1fincremental={dir}");
+    let one = sandbox.0.join("one");
+    let plain = format!("-Cincremental={}", one.display());
+    for (i, (env, dir)) in [(("CARGO_ENCODED_RUSTFLAGS", encoded.as_str()), Path::new(dir)), (("RUSTFLAGS", plain.as_str()), &one)].into_iter().enumerate() {
+        let root = sandbox.checkout(&format!("ws-{i}"));
+        let (hits, misses) = sandbox.build(&root, &["build", "-p", "base"], &[env]);
+        assert_eq!((hits, misses), (set(&[]), vec![("base".into(), "incremental".into())]));
+        assert!(fs::read_dir(dir).unwrap().next().is_some());
+    }
+}
+
+/// The DWARF the backend emits (Forge's, with `FORGE_BACKEND`): the
+/// compilation directory and the line tables' files, in a checkout with one
+/// spelling and in one reached through a symbolic link.
+#[test]
+#[cfg(target_os = "macos")]
+fn debug_info_names_the_workspace_not_the_checkout() {
+    let sandbox = Sandbox::new("dwarf");
+    let root = sandbox.checkout("ws").canonicalize().unwrap();
+    let link = root.parent().unwrap().join("link");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    for (i, spelled) in [&root, &link].into_iter().enumerate() {
+        // Its own store: both are compiled.
+        let home = sandbox.0.join(format!("home-{i}"));
+        let manifest = spelled.join("Cargo.toml");
+        let args = ["build", "-p", "tool", "--manifest-path", manifest.to_str().unwrap()];
+        let _ = fs::remove_dir_all(root.join("target"));
+        let (_, misses) = sandbox.build(&sandbox.0, &args, &[("FORGE_HOME", home.to_str().unwrap())]);
+        for (name, source) in [("base", "/forge-workspace/crates/base/src/lib.rs"), ("generated", "/forge-out-dir/generated/gen.rs")] {
+            assert!(misses.iter().any(|m| m == &(name.into(), "stored".into())), "{misses:?}");
+            // dwarfdump prints the path it is given.
+            let rlib = sandbox.0.join("inspected.rlib");
+            fs::copy(find_rlib(&root.join("target/debug"), name).unwrap(), &rlib).unwrap();
+            let dump = |section: &str| {
+                let out = Command::new("dwarfdump").arg(section).arg(&rlib).output().unwrap();
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+            let (info, lines) = (dump("--debug-info"), dump("--debug-line"));
+            let dirs: BTreeSet<&str> = info.lines().filter_map(|l| l.trim().strip_prefix("DW_AT_comp_dir")).collect();
+            assert_eq!(dirs, BTreeSet::from(["\t(\"/forge-workspace\")"]), "{info}");
+            if std::env::var_os("FORGE_BACKEND").is_some() {
+                assert!(info.contains("forge (rustc_codegen_forge)"), "not Forge's: {info}");
+            }
+            assert!(table_files(&lines).iter().any(|f| f == source), "{source}: {lines}");
+            for path in [&root, &link] {
+                let path = path.to_str().unwrap();
+                assert!(!info.contains(path) && !lines.contains(path), "{path}: {info}{lines}");
+            }
+        }
+    }
+}
+
+/// The library of `name` below `dir`, in any of cargo's layouts.
+#[cfg(target_os = "macos")]
+fn find_rlib(dir: &Path, name: &str) -> Option<PathBuf> {
+    fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).find_map(|path| {
+        if path.is_dir() {
+            return find_rlib(&path, name);
+        }
+        let stem = path.file_stem()?.to_str()?.split('-').next()?;
+        (path.extension()? == "rlib" && stem == format!("lib{name}")).then_some(path)
+    })
+}
+
+/// The files of dumped line tables, as their whole paths.
+#[cfg(target_os = "macos")]
+fn table_files(dump: &str) -> Vec<String> {
+    let quoted = |l: &str| l.split('"').nth(1).unwrap_or_default().to_owned();
+    let (mut dirs, mut files, mut name) = (Vec::new(), Vec::new(), String::new());
+    for line in dump.lines().map(str::trim) {
+        if line.starts_with("debug_line[") {
+            // Before DWARF 5, directory 0 is the compilation directory.
+            dirs = vec![(0, "/forge-workspace".to_owned())];
+        } else if line.starts_with("include_directories[") {
+            let index: usize = line["include_directories[".len()..].split(']').next().unwrap().trim().parse().unwrap();
+            dirs.retain(|(i, _)| *i != index);
+            dirs.push((index, quoted(line)));
+        } else if line.starts_with("name:") {
+            name = quoted(line);
+        } else if let Some(index) = line.strip_prefix("dir_index:") {
+            let index: usize = index.trim().parse().unwrap();
+            let dir = dirs.iter().find(|(i, _)| *i == index).map_or("", |(_, d)| d);
+            files.push(Path::new("/forge-workspace").join(dir).join(&name).to_str().unwrap().to_owned());
+        }
+    }
+    files
+}

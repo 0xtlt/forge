@@ -544,8 +544,10 @@ not change from the store. In their keys, the workspace root is
 `/forge-workspace`: in the working directory, `CARGO_MANIFEST_DIR`,
 `CARGO_MANIFEST_PATH` and the source path. rustc writes the same in debug
 info and `file!()` (`--remap-path-prefix`, for both spellings when the root
-is reached through a symbolic link). A hit gets dep-info and diagnostics
-with the paths of its own checkout, so cargo notices the next edit there.
+is reached through a symbolic link); a build script's `OUT_DIR` is
+`/forge-out-dir/<crate>`, wherever the target directory is. A hit gets
+dep-info and diagnostics with the paths of its own checkout, so cargo notices
+the next edit there.
 
 A unit that knows where it was compiled is never given to another checkout:
 
@@ -555,6 +557,7 @@ A unit that knows where it was compiled is never given to another checkout:
   only, and so is one that can load a proc-macro which looks that variable
   up when it runs (it may read files of the package that rustc knows nothing
   about);
+* a unit clippy compiles has the checkout in its key, and is not remapped;
 * a unit built with the user's own `--remap-path-prefix`, or with coverage
   instrumentation, has the checkout in its key, as before.
 
@@ -565,10 +568,11 @@ target directory that does not have it yet is compiled without
 (`CARGO_INCREMENTAL=0` is in its fingerprints: the second build would
 compile everything again). The next builds are incremental as usual, and
 the first edit of a crate fills its incremental cache. This does not happen
-when `CARGO_INCREMENTAL` is set, or when a cargo config file names the
-target directory.
+when `CARGO_INCREMENTAL` is set, when the rustflags name an incremental
+directory, or when a cargo config file names the target directory.
 
-`FORGE_RELOCATE_WORKSPACE=0` turns all of this off. A debugger needs to be
+`FORGE_RELOCATE_WORKSPACE=0` turns all of this off (the next build compiles
+the workspace's crates again). A debugger needs to be
 told where the sources of a shared crate are (LLDB: `settings set
 target.source-map /forge-workspace $PWD`), until it is compiled
 incrementally, which maps nothing. Not on Windows hosts.
@@ -815,7 +819,8 @@ missing; `gc`.
 * A workspace crate is found from another checkout by what rustc read. A
   proc-macro that reads a file without going through `CARGO_MANIFEST_DIR`
   (relative to the working directory, for example) and without telling
-  rustc is not noticed.
+  rustc is not noticed. Set `FORGE_RELOCATE_WORKSPACE=0` for a workspace
+  that uses such a proc-macro.
 * `forge` builds with the plugin's nightly even if the project pins another toolchain
   (`forge +stable build` uses it, with LLVM).
 * The parallel frontend is a nightly feature; `FORGE_THREADS=1` turns it
@@ -1475,6 +1480,7 @@ bench/compile.py                  # syn, dev + release, both backends
 bench/compile.py --crate bench/realworld --run-args
 tests/run_forge_cargo.sh target/release/forge target/release/librustc_codegen_forge.dylib   # forge as cargo, end to end
 tests/run_forge_lazy_libs.sh target/release/forge target/release/librustc_codegen_forge.dylib   # libraries without native code
+FORGE_BACKEND=$PWD/target/release/librustc_codegen_forge.dylib cargo +nightly test -p forge-tool --test relocatable_workspace   # workspace crates in several checkouts, and Forge's DWARF for them
 bench/forge_cargo.py --forge target/release/forge --plugin target/release/librustc_codegen_forge.dylib
 CARGO_TARGET_DIR=target-backend-nightly ~/.cargo/bin/cargo test --release \
   -p forge-ir -p forge-opt -p forge-interp -p forge-codegen -p forge-aarch64 -p forge-object -p forge

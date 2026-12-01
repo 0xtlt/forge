@@ -559,18 +559,6 @@ impl Workspace {
     fn remap_args(&self) -> impl Iterator<Item = String> {
         self.spellings().map(|(root, _)| format!("--remap-path-prefix={root}={WORKSPACE}"))
     }
-
-    /// rustc's text with the real paths again: a message about a file only
-    /// helps if the file is there, and cargo looks for the sources that
-    /// dep-info lists.
-    fn unmap<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        replace_path(text, WORKSPACE, &self.spelled)
-    }
-
-    fn unmap_depinfo(&self, text: &str) -> String {
-        let escaped = self.spelled.replace(' ', r"\ ");
-        text.split_inclusive('\n').map(|line| if line.starts_with('#') { Cow::Borrowed(line) } else { replace_path(line, WORKSPACE, &escaped) }).collect()
-    }
 }
 
 /// The paths that differ from one project to the next, and their
@@ -585,6 +573,31 @@ pub struct Paths {
 }
 
 impl Paths {
+    /// What rustc writes for a directory that is remapped for a unit of the
+    /// workspace, and the directory. (The outputs of other packages are not
+    /// in cargo's fingerprints, and their diagnostics are not shown.)
+    fn remapped(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.workspace.iter().flat_map(|ws| {
+            let out = self.build_out.as_ref().map(|(real, remapped)| (remapped.as_str(), real.as_str()));
+            out.into_iter().chain([(WORKSPACE, ws.spelled.as_str())])
+        })
+    }
+
+    /// rustc's text with the real paths again: a message about a file only
+    /// helps if the file is there, and cargo looks for the sources that
+    /// dep-info lists.
+    fn unmap<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        self.remapped().fold(Cow::Borrowed(text), |text, (from, to)| replace_path_in(text, from, to, Text::Message))
+    }
+
+    fn unmap_depinfo(&self, text: &str) -> String {
+        let dirs: Vec<_> = self.remapped().map(|(from, to)| (from, to.replace(' ', r"\ "))).collect();
+        text.split_inclusive('\n').map(|line| {
+            let dirs = if line.starts_with('#') { &[][..] } else { &dirs };
+            dirs.iter().fold(Cow::Borrowed(line), |line, (from, to)| replace_path_in(line, from, to, Text::Inputs))
+        }).collect()
+    }
+
     /// A path of the workspace as it goes into the key.
     fn norm_workspace<'a>(&self, path: &'a str) -> Cow<'a, str> {
         match (self.norm(path), &self.workspace) {
@@ -636,46 +649,50 @@ impl Paths {
         if text.contains("$FORGE{") {
             return None;
         }
-        Some(self.template_paths(text, false, false))
+        Some(self.template_paths(text, false, Text::Message))
     }
 
-    fn expand_template<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        self.template_paths(text, true, false)
+    /// `None` if a placeholder has no value here.
+    fn expand_template<'a>(&self, text: &'a str) -> Option<Cow<'a, str>> {
+        Some(self.template_paths(text, true, Text::Message)).filter(|text| !text.contains("$FORGE{"))
     }
 
     /// rustc writes raw output paths and space-escaped input paths. Make the
     /// same distinction when restoring old manifests into a path with spaces.
+    /// `None` if the text cannot be relocated, or names a place that does
+    /// not exist here.
     fn depinfo_paths<'a>(&self, text: &'a str, expand: bool) -> Option<Cow<'a, str>> {
         if !expand && text.contains("$FORGE{") {
             return None;
         }
-        let spaced_workspace = self.workspace.as_ref().is_some_and(|ws| ws.spellings().any(|(root, _)| root.contains(' ')));
-        if !self.out_dir.contains(' ') && !self.build_out.as_ref().is_some_and(|b| b.0.contains(' ')) && !spaced_workspace {
-            return Some(self.template_paths(text, expand, false));
+        let whole = |text: &str| !expand || !text.contains("$FORGE{");
+        if !self.out_dir.contains(' ') && !self.build_out.as_ref().is_some_and(|b| b.0.contains(' ')) && self.workspace.is_none() {
+            return Some(self.template_paths(text, expand, Text::Message)).filter(|text| whole(text));
         }
         let mut result = String::with_capacity(text.len());
         for line in text.split_inclusive('\n') {
             if line.starts_with('#') {
-                result.push_str(&self.template_paths(line, expand, false));
+                result.push_str(&self.template_paths(line, expand, Text::Message));
             } else if let Some((output, inputs)) = line.split_once(": ") {
                 // A literal ": " in an output name is ambiguous. Compiling
                 // this unit normally is preferable to replaying a wrong rule.
                 if inputs.contains(": ") {
                     return None;
                 }
-                result.push_str(&self.template_paths(output, expand, false));
+                result.push_str(&self.template_paths(output, expand, Text::Output));
                 result.push_str(": ");
-                result.push_str(&self.template_paths(inputs, expand, true));
+                result.push_str(&self.template_paths(inputs, expand, Text::Inputs));
             } else if line.trim_end_matches(['\r', '\n']).ends_with(':') {
-                result.push_str(&self.template_paths(line, expand, true));
+                result.push_str(&self.template_paths(line, expand, Text::Inputs));
             } else {
                 result.push_str(line);
             }
         }
-        Some(Cow::Owned(result))
+        Some(Cow::Owned(result)).filter(|text| whole(text))
     }
 
-    fn template_paths<'a>(&self, text: &'a str, expand: bool, make_input: bool) -> Cow<'a, str> {
+    fn template_paths<'a>(&self, text: &'a str, expand: bool, kind: Text) -> Cow<'a, str> {
+        let make_input = kind == Text::Inputs;
         let mut result = Cow::Borrowed(text);
         // Replace narrower directories before the target root. Windows paths
         // appear literally in dep-info and escaped in rustc's JSON messages.
@@ -699,31 +716,81 @@ impl Paths {
         }
         path(&self.target_dir, ["$FORGE{TARGET}", "$FORGE{TARGET_JSON}", "$FORGE{TARGET_SLASH}"]);
         // Last: the target directory is usually below the workspace.
-        for (root, marker) in self.workspace.iter().flat_map(Workspace::spellings) {
-            let root = if make_input { replace_if_present(root, " ", r"\ ") } else { Cow::Borrowed(root) };
-            let replaced = if expand { replace_if_present(&result, marker, &root) } else { replace_path(&result, &root, marker) };
-            if let Cow::Owned(replaced) = replaced {
-                result = Cow::Owned(replaced);
+        if let Some(ws) = &self.workspace {
+            let escape = |root| if make_input { replace_if_present(root, " ", r"\ ") } else { Cow::Borrowed(root) };
+            if expand {
+                // The checkout that stored the text may have had two
+                // spellings of the root where this one has one.
+                for (root, marker) in [(&ws.spelled, "$FORGE{WORKSPACE}"), (&ws.real, "$FORGE{WORKSPACE_REAL}")] {
+                    if let Cow::Owned(replaced) = replace_if_present(&result, marker, &escape(root)) {
+                        result = Cow::Owned(replaced);
+                    }
+                }
+            } else {
+                for (root, marker) in ws.spellings() {
+                    result = replace_path_in(result, &escape(root), marker, kind);
+                }
             }
         }
         result
     }
 }
 
-/// [`replace_if_present`] for whole paths: not `/a/proj` in `/a/proj-2`.
-fn replace_path<'a>(text: &'a str, from: &str, to: &str) -> Cow<'a, str> {
+/// Where a path is written: what can be next to it depends on that.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Text {
+    /// rustc's messages (JSON), and the comments of dep-info.
+    Message,
+    /// The output of a dep-info rule, as it is.
+    Output,
+    /// Dep-info's inputs: separated by spaces, their own spaces escaped.
+    Inputs,
+}
+
+impl Text {
+    /// Can a path start after `before`?
+    fn starts_after(self, before: &str) -> bool {
+        let Some(last) = before.chars().next_back() else { return true };
+        match self {
+            Text::Output => false,
+            Text::Inputs => last.is_whitespace() && !before.ends_with(r"\ "),
+            Text::Message => {
+                let backslashes = |s: &str| s.len() - s.trim_end_matches('\\').len();
+                // `\n`, and the end of a color (`\u001b[0m`).
+                let escape = || {
+                    let (line, color) = (before.trim_end_matches(['n', 'r', 't']), before.strip_suffix('m'));
+                    (before.len() - line.len() == 1 && backslashes(line) % 2 == 1)
+                        || color.is_some_and(|c| c.trim_end_matches(|c: char| c.is_ascii_digit() || c == ';').ends_with(r"\u001b["))
+                };
+                last.is_whitespace() || "\"'`([{<=:,;|>".contains(last) || escape()
+            }
+        }
+    }
+
+    /// Is a path complete, or at the end of a component, before `after`?
+    fn ends_before(self, after: &str) -> bool {
+        let Some(first) = after.chars().next() else { return true };
+        if std::path::is_separator(first) && first != '\\' {
+            return true;
+        }
+        match self {
+            Text::Output => false,
+            Text::Inputs => first.is_whitespace() || (first == ':' && after[1..].chars().next().is_none_or(char::is_whitespace)),
+            Text::Message => {
+                matches!(first, '\n' | '\r' | '"' | '\'' | '`') || ["\\\"", r"\n", r"\r", r"\t", r"\u001b"].iter().any(|e| after.starts_with(e))
+            }
+        }
+    }
+}
+
+/// [`replace_if_present`] for whole paths: not `/a/proj` in `/a/proj-2`,
+/// `/a/proj~2` or `/b/a/proj`.
+fn replace_path<'a>(text: &'a str, from: &str, to: &str, kind: Text) -> Cow<'a, str> {
     let mut out = String::new();
     let mut done = 0;
     for (at, _) in text.match_indices(from) {
         let end = at + from.len();
-        let mut after = text[end..].chars();
-        let goes_on = match after.next() {
-            // A space in the file name, as dep-info writes it.
-            Some('\\') => after.next() == Some(' '),
-            Some(c) => c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '@'),
-            None => false,
-        };
-        if !goes_on {
+        if kind.starts_after(&text[..at]) && kind.ends_before(&text[end..]) {
             out.push_str(&text[done..at]);
             out.push_str(to);
             done = end;
@@ -734,6 +801,13 @@ fn replace_path<'a>(text: &'a str, from: &str, to: &str) -> Cow<'a, str> {
     }
     out.push_str(&text[done..]);
     Cow::Owned(out)
+}
+
+fn replace_path_in<'a>(text: Cow<'a, str>, from: &str, to: &str, kind: Text) -> Cow<'a, str> {
+    match replace_path(&text, from, to, kind) {
+        Cow::Owned(replaced) => Cow::Owned(replaced),
+        Cow::Borrowed(_) => text,
+    }
 }
 
 fn replace_if_present<'a>(text: &'a str, from: &str, to: &str) -> Cow<'a, str> {
@@ -1483,9 +1557,9 @@ struct Exit {
 }
 
 /// Runs rustc, passing its output through as it comes; `on_line` sees each
-/// stderr line before cargo does. The paths of `workspace`, remapped in the
-/// outputs, are real in the messages. Returns how it ended, stderr and stdout.
-fn run_rustc(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, workspace: Option<&Workspace>, mut on_line: impl FnMut(&[u8])) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
+/// stderr line before cargo does. The directories of `paths` that are
+/// remapped in the outputs are real in the messages. Returns how it ended, stderr and stdout.
+fn run_rustc(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, paths: Option<&Paths>, mut on_line: impl FnMut(&[u8])) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
     let mut lease = crate::scheduler::Lease::acquire();
     let mut child = lease.spawn(command(compiler, args, extra, sdkroot).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let mut child_out = child.stdout.take().unwrap();
@@ -1510,10 +1584,10 @@ fn run_rustc(compiler: &[String], args: &[String], extra: &[String], sdkroot: Op
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        if let Some(ws) = workspace
-            && contains(&line, WORKSPACE.as_bytes())
+        if let Some(paths) = paths
+            && paths.remapped().any(|(dir, _)| contains(&line, dir.as_bytes()))
             && let Ok(text) = std::str::from_utf8(&line)
-            && let Cow::Owned(text) = ws.unmap(text)
+            && let Cow::Owned(text) = paths.unmap(text)
         {
             line = text.into_bytes();
         }
@@ -2033,11 +2107,12 @@ impl Unit<'_> {
     fn restore(&self, key: &str, manifest: &Path, m: &Manifest) -> io::Result<()> {
         let stderr = String::from_utf8(self.store.read_replay(&m.stderr)?).map_err(io::Error::other)?;
         let stdout = if m.stdout.is_empty() { Vec::new() } else { self.store.read_replay(&m.stdout)? };
+        let stderr = self.paths.expand_template(&stderr).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unresolved path in diagnostics"))?;
         let template = m.depinfo.as_ref().map(|(_, sha)| {
             String::from_utf8(self.store.read_replay(sha)?).map_err(io::Error::other)
         }).transpose()?;
         let dep = template.as_deref().map(|text| {
-            self.paths.depinfo_paths(text, true).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ambiguous dep-info path"))
+            self.paths.depinfo_paths(text, true).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ambiguous or unresolved dep-info path"))
         }).transpose()?;
         let bad = |rel: &str| rel.is_empty() || Path::new(rel).components().any(|c| !matches!(c, std::path::Component::Normal(_)));
         if m.outputs.iter().any(|o| bad(&o.rel)) || m.depinfo.as_ref().is_some_and(|(name, _)| bad(name)) {
@@ -2046,7 +2121,6 @@ impl Unit<'_> {
         if self.stored_under(&stderr) != key {
             return Err(io::Error::other("diagnostics rendered with unknown flags"));
         }
-        let stderr = self.paths.expand_template(&stderr);
         let reported = reported_outputs(self.inv, &stderr).ok_or_else(|| io::Error::other("bad artifact path in manifest"))?;
         if reported.iter().any(|rel| m.outputs.iter().all(|o| o.rel != *rel)) {
             return Err(io::Error::other("a reported artifact is missing from the manifest"));
@@ -2101,12 +2175,12 @@ impl Unit<'_> {
                 write_id(&path, &self.k1, &sha, self.complete);
             }
         };
-        let mut run = run_rustc(compiler, args, extra, self.sdkroot, self.paths.workspace.as_ref(), on_line);
+        let mut run = run_rustc(compiler, args, extra, self.sdkroot, Some(self.paths), on_line);
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(self.ctx, self.inv, *exit, stderr, started)
         {
             let first = *exit;
-            run = run_rustc(compiler, args, extra, self.sdkroot, self.paths.workspace.as_ref(), on_line);
+            run = run_rustc(compiler, args, extra, self.sdkroot, Some(self.paths), on_line);
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
                 session_log(self.ctx, "hostretry", self.inv, 0, 0, &how_it_died(first));
             }
@@ -2123,11 +2197,11 @@ impl Unit<'_> {
             return exit.code.unwrap_or(1);
         }
         let ms = clock.elapsed().as_millis() as u64;
-        if let Some(ws) = &self.paths.workspace {
+        if self.paths.workspace.is_some() {
             let path = self.inv.out_dir.join(format!("{}.d", self.inv.output_stem()));
             if let Ok(text) = fs::read_to_string(&path)
-                && text.contains(WORKSPACE)
-                && let Err(e) = fs::write(&path, ws.unmap_depinfo(&text))
+                && self.paths.remapped().any(|(dir, _)| text.contains(dir))
+                && let Err(e) = fs::write(&path, self.paths.unmap_depinfo(&text))
             {
                 eprintln!("forge: cannot write {}: {e}", path.display());
                 return 1;
@@ -2496,9 +2570,12 @@ pub fn run(args: &[String]) -> i32 {
     // in cargo's fingerprints, and the next build would compile every
     // workspace crate again. (Arguments in a file stay as they are.)
     let whole_args;
-    let rargs = if ctx.cold && !ctx.no_store && inv.uncacheable == Some("incremental") && std::ptr::eq(expanded, rargs) {
+    let rargs = if ctx.cold && !ctx.no_store && inv.uncacheable == Some("incremental") && std::ptr::eq(expanded, rargs)
+        && !std::env::vars_os().any(|(k, v)| asks_for_incremental(&k.to_string_lossy(), &v.to_string_lossy()))
+        && let Some(args) = without_cargo_incremental(rargs, inv.out_dir)
+    {
         inv.uncacheable = None;
-        whole_args = without_incremental(rargs);
+        whole_args = args;
         &whole_args[..]
     } else {
         rargs
@@ -2526,21 +2603,33 @@ pub fn run(args: &[String]) -> i32 {
     code
 }
 
-/// The arguments without `-C incremental=<dir>`.
-fn without_incremental(args: &[String]) -> Vec<String> {
+/// Does this environment variable hold flags of the user's with an
+/// incremental directory?
+fn asks_for_incremental(name: &str, value: &str) -> bool {
+    name.ends_with("RUSTFLAGS") && value.contains("incremental=")
+}
+
+/// The arguments without cargo's `-C incremental=<dir>`, which names
+/// `incremental` in the profile's directory. `None` if that is not the one
+/// directory they name: the user chose another.
+fn without_cargo_incremental(args: &[String], out_dir: &Path) -> Option<Vec<String>> {
     let mut out = Vec::with_capacity(args.len());
+    let mut found = 0;
     let mut args = args.iter().peekable();
     while let Some(arg) = args.next() {
-        if arg.starts_with("-Cincremental=") || arg.starts_with("--codegen=incremental=") {
+        let inline = arg.strip_prefix("-Cincremental=").or_else(|| arg.strip_prefix("--codegen=incremental="));
+        let separate = (arg == "-C" || arg == "--codegen").then(|| args.peek()?.strip_prefix("incremental=")).flatten();
+        let Some(dir) = inline.or(separate).map(Path::new) else {
+            out.push(arg.clone());
             continue;
+        };
+        if inline.is_some() || dir.file_name()? != "incremental" || !out_dir.starts_with(dir.parent()?) {
+            return None;
         }
-        if (arg == "-C" || arg == "--codegen") && args.peek().is_some_and(|v| v.starts_with("incremental=")) {
-            args.next();
-            continue;
-        }
-        out.push(arg.clone());
+        args.next();
+        found += 1;
     }
-    out
+    (found == 1).then_some(out)
 }
 
 /// Cargo reads these comments after the wrapper returns. Add them after
@@ -2640,21 +2729,23 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     }
     let cwd = std::env::current_dir().unwrap_or_default();
     let target_dir = find_target_dir(inv.out_dir).map(|p| p.to_string_lossy().into_owned());
-    let workspace = if ctx.no_store { None } else { Workspace::of(ctx, inv, &cwd, env.get("CARGO_MANIFEST_DIR").map(String::as_str)) };
+    // Clippy's keys name the checkout, and its lints look at the real paths.
+    let workspace = if ctx.no_store || clippy { None } else { Workspace::of(ctx, inv, &cwd, env.get("CARGO_MANIFEST_DIR").map(String::as_str)) };
     // Inside the target directory, the paths are the target's.
     let workspace = workspace.filter(|ws| target_dir.as_ref().is_some_and(|t| !ws.spellings().any(|(root, _)| Path::new(root).starts_with(t))));
     let cwd = cwd.to_string_lossy().into_owned();
     let workspace_remap: Vec<String> = workspace.iter().flat_map(Workspace::remap_args).collect();
     // Generated sources are included by absolute path. Remapping the build
     // script's OUT_DIR keeps that path out of the outputs of dependencies,
-    // so they can be shared; a workspace member's is below the workspace
-    // root when the target directory is, and is simply not shared if the
-    // path leaks.
+    // so they can be shared. The same for a member of a workspace that is
+    // shared between checkouts, wherever its target directory is (the key
+    // does not say); any other member keeps real paths, and is simply not
+    // shared if the path leaks.
     let build_out = env.get("OUT_DIR").map(|real| (real.clone(), format!("/forge-out-dir/{}", inv.crate_name)));
-    let remap = !ctx.no_store && !env.contains_key("CARGO_PRIMARY_PACKAGE");
+    let remap = !ctx.no_store && (workspace.is_some() || !env.contains_key("CARGO_PRIMARY_PACKAGE"));
     // Preserve rustc's existing path mapping for builds under a spaced path.
     if let (Some((real, remapped)), true) = (&build_out, remap)
-        && template_safe_path(real) && !real.contains(' ')
+        && template_safe_path(real) && (workspace.is_some() || !real.contains(' '))
     {
         extra.push(format!("--remap-path-prefix={real}={remapped}"));
     }
@@ -3905,8 +3996,8 @@ mod tests {
             fs::File::create_new(&session).unwrap();
             let ctx = Ctx { session: Some(session.clone()), ..self.f.ctx.clone() };
             let store = Store::new(&ctx.store_root);
-            let unit = Unit { llvm_only_marker: None, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1: self.key_in(&self.cmd, &self.root), complete: true, sdkroot: None };
-            assert_eq!(unit.compile("/bin/sh", &["-c".into(), script], &[], None), 0);
+            let unit = Unit { llvm_only_marker: None, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1: self.key_in(&self.cmd, &self.root), complete: true, sdkroot: None, clippy: false };
+            assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None), 0);
             fs::read_to_string(session).unwrap().trim().rsplit('\t').next().unwrap().to_owned()
         }
     }
@@ -3992,11 +4083,73 @@ mod tests {
         assert_eq!(p.norm_input("/w/one/target/g.rs"), "$TARGET/g.rs");
         assert_eq!(p.norm_input("/w/one-more/src/lib.rs"), "/w/one-more/src/lib.rs");
         assert_eq!(p.resolve_input("$WORKSPACE/src/lib.rs").unwrap().as_ref(), Path::new("/w/one/src/lib.rs"));
-        assert_eq!(replace_path("/w/one/a /w/one-more/b /w/one\\ c/d \"/w/one\"", "/w/one", "X"), "X/a /w/one-more/b /w/one\\ c/d \"X\"");
         // What rustc remapped is real again for cargo and the reader.
-        let ws = p.workspace.unwrap();
-        assert_eq!(ws.unmap("--> /forge-workspace/target/g.rs:1:2"), "--> /w/one/target/g.rs:1:2");
-        assert_eq!(ws.unmap_depinfo("x: /forge-workspace/a.rs\n# env-dep:A=/forge-workspace\n"), "x: /w/one/a.rs\n# env-dep:A=/forge-workspace\n");
+        let p = Paths { build_out: Some(("/t d/build/x/out".into(), "/forge-out-dir/x".into())), ..p };
+        assert_eq!(p.unmap("--> /forge-workspace/target/g.rs:1:2"), "--> /w/one/target/g.rs:1:2");
+        assert_eq!(p.unmap("--> /forge-out-dir/x/g.rs:1:2 /forge-out-dir/xy/g.rs"), "--> /t d/build/x/out/g.rs:1:2 /forge-out-dir/xy/g.rs");
+        assert_eq!(
+            p.unmap_depinfo("x: /forge-workspace/a.rs /forge-out-dir/x/g.rs\n\n/forge-out-dir/x/g.rs:\n# env-dep:A=/forge-workspace\n"),
+            "x: /w/one/a.rs /t\\ d/build/x/out/g.rs\n\n/t\\ d/build/x/out/g.rs:\n# env-dep:A=/forge-workspace\n"
+        );
+        // A checkout whose own name is the placeholder's.
+        let p = paths("/w/forge-workspace", "/w/forge-workspace");
+        assert_eq!(p.unmap_depinfo("/w/forge-workspace/t/x: /forge-workspace/a.rs\n"), "/w/forge-workspace/t/x: /w/forge-workspace/a.rs\n");
+    }
+
+    #[test]
+    fn only_whole_paths_are_replaced() {
+        let inputs = |text: &str| replace_path(text, "/tmp/proj", "X", Text::Inputs).into_owned();
+        assert_eq!(inputs("/tmp/proj/a.rs /tmp/proj\n/tmp/proj/b.rs:\n/tmp/proj:\n"), "X/a.rs X\nX/b.rs:\nX:\n");
+        for other in ["/tmp/proj~shared/a.rs", "/tmp/proj-2/a.rs", "/tmp/proj\\ 2/a.rs", "/tmp/proj,v/a.rs", "/tmp/proj'/a.rs", "/tmp/proj:x/a.rs", "/tmp/proj=/a.rs", "/tmp/projé/a.rs", "/b/tmp/proj/a.rs", "b\\ /tmp/proj/a.rs"] {
+            for text in [other.to_owned(), format!("src/lib.rs {other} src/b.rs"), format!("{other}:\n")] {
+                assert_eq!(inputs(&text), text);
+            }
+        }
+        let message = |text: &str| replace_path(text, "/tmp/proj", "X", Text::Message).into_owned();
+        assert_eq!(message(r#"{"file":"/tmp/proj/a.rs","rendered":"\u001b[1;94m--> \u001b[0m/tmp/proj/a.rs:1\n/tmp/proj\n\"/tmp/proj\" `/tmp/proj`"}"#),
+            r#"{"file":"X/a.rs","rendered":"\u001b[1;94m--> \u001b[0mX/a.rs:1\nX\n\"X\" `X`"}"#);
+        for other in ["/tmp/proj~shared/a.rs", "/tmp/proj shared/a.rs", "/tmp/proj-2", "/b/tmp/proj/a.rs", "b/m/tmp/proj", r"b\\n/tmp/proj/"] {
+            assert_eq!(message(&format!("--> {other}")), format!("--> {other}"));
+        }
+        // The same through dep-info as a whole: nothing is lost or moved.
+        let ws = Workspace { real: "/tmp/proj".into(), spelled: "/tmp/proj".into(), manifest_dir: "/tmp/proj".into() };
+        let paths = Paths { target_dir: "/out".into(), out_dir: "/out/deps".into(), build_out: None, workspace: Some(ws) };
+        let text = "/out/deps/x.d: /tmp/proj/a.rs /tmp/proj~shared/input.rs\n\n/tmp/proj/a.rs:\n/tmp/proj~shared/input.rs:\n";
+        let saved = paths.depinfo_paths(text, false).unwrap();
+        assert_eq!(saved, "$FORGE{OUT}/x.d: $FORGE{WORKSPACE}/a.rs /tmp/proj~shared/input.rs\n\n$FORGE{WORKSPACE}/a.rs:\n/tmp/proj~shared/input.rs:\n");
+        assert_eq!(paths.depinfo_paths(&saved, true).unwrap(), text);
+    }
+
+    #[test]
+    fn both_spellings_of_the_root_are_restored_where_there_is_one() {
+        let paths = |real: &str, spelled: &str| Paths {
+            target_dir: format!("{spelled}/target"),
+            out_dir: format!("{spelled}/target/release/deps"),
+            build_out: None,
+            workspace: Some(Workspace { real: real.into(), spelled: spelled.into(), manifest_dir: spelled.into() }),
+        };
+        let rule = |real: &str, spelled: &str| format!("{spelled}/target/release/deps/x.d: {spelled}/a.rs {real}/b.rs\n\n{spelled}/a.rs:\n{real}/b.rs:\n");
+        let message = |real: &str, spelled: &str| format!("{{\"file\":\"{spelled}/a.rs\",\"other\":\"{real}/b.rs\"}}\n");
+        let checkouts = [("/private/var/link", "/var/link"), ("/w/one", "/w/one"), ("/r", "/a/longer/link"), ("/x/a b", "/x/a b")];
+        for from in checkouts {
+            let (linked, saved_message) = (paths(from.0, from.1), message(from.0, from.1));
+            let rule_text = rule(&from.0.replace(' ', "\\ "), from.1).replace(" /x/a b", " /x/a\\ b").replace("\n/x/a b", "\n/x/a\\ b");
+            let saved = linked.depinfo_paths(&rule_text, false).unwrap();
+            assert_eq!(saved.contains("$FORGE{WORKSPACE_REAL}"), from.0 != from.1);
+            let saved_message = linked.to_template(&saved_message).unwrap();
+            let to = paths("/w/two", "/w/two");
+            assert_eq!(to.depinfo_paths(&saved, true).unwrap(), rule("/w/two", "/w/two"));
+            assert_eq!(to.expand_template(&saved_message).unwrap(), message("/w/two", "/w/two"));
+        }
+        // What has no value here is not restored.
+        let to = paths("/w/two", "/w/two");
+        for marker in ["$FORGE{BUILD_OUT}", "$FORGE{NEW}"] {
+            assert!(to.depinfo_paths(&format!("x: {marker}/a.rs\n"), true).is_none());
+            assert!(to.depinfo_paths(&format!("{marker}\n"), true).is_none());
+            assert!(to.expand_template(marker).is_none());
+        }
+        let alone = Paths { workspace: None, ..to };
+        assert!(alone.depinfo_paths("x: $FORGE{WORKSPACE_REAL}/a.rs\n", true).is_none());
     }
 
     #[test]
@@ -4043,8 +4196,8 @@ mod tests {
         assert_eq!(a.compile("code", "'# env-dep:CARGO_PKG_FORGE_UNSET'"), "stored");
         let (path, m) = found(&b).expect("a hit in the other checkout");
         let inv = parse_invocation(&b.cmd).unwrap();
-        let unit = Unit { llvm_only_marker: None, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None };
-        unit.restore(&path, &m).unwrap();
+        let unit = Unit { llvm_only_marker: None, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false };
+        unit.restore(&unit.k1, &path, &m).unwrap();
         let dep = fs::read_to_string(Path::new(&b.f.paths.out_dir).join("foo-abc.d")).unwrap();
         assert!(dep.contains(&format!("\n{}:\n", b.root.join("crates/foo/src/lib.rs").display())), "{dep}");
         assert!(!dep.contains(a.root.to_str().unwrap()), "{dep}");
@@ -4054,9 +4207,25 @@ mod tests {
     }
 
     #[test]
-    fn a_cold_build_drops_only_the_incremental_flag() {
-        let given = args("--crate-name a -C opt-level=0 -C incremental=/t/inc -Cincremental=/x --codegen incremental=/y -C debuginfo=2 src/lib.rs");
-        assert_eq!(without_incremental(&given), args("--crate-name a -C opt-level=0 -C debuginfo=2 src/lib.rs"));
+    fn a_cold_build_drops_only_cargo_s_incremental_flag() {
+        let cargo_s = "--crate-name a -C opt-level=0 -C incremental=/t/debug/incremental -C debuginfo=2 src/lib.rs";
+        let without = Some(args("--crate-name a -C opt-level=0 -C debuginfo=2 src/lib.rs"));
+        for out in ["/t/debug/deps", "/t/debug/build/a/0123/out", "/t/debug/examples"] {
+            assert_eq!(without_cargo_incremental(&args(cargo_s), Path::new(out)), without);
+        }
+        for user_s in ["-Cincremental=/x", "--codegen=incremental=/x", "-C incremental=/x", "--codegen incremental=/x", "-Cincremental=/t/debug/incremental", "-C incremental=/t/debug/incremental", "-C incremental=/x/incremental"] {
+            // With cargo's own flag, and (a release profile) without.
+            for given in [format!("{cargo_s} {user_s}"), format!("--crate-name a -C opt-level=3 {user_s} src/lib.rs")] {
+                let kept = without_cargo_incremental(&args(&given), Path::new("/t/debug/deps"));
+                // One flag that is cargo's to the letter: see asks_for_incremental.
+                let same = user_s == "-C incremental=/t/debug/incremental" && !given.starts_with(cargo_s);
+                assert_eq!(kept.is_some(), same, "{given}");
+            }
+        }
+        for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS"] {
+            assert!(asks_for_incremental(name, "-C\x1fincremental=/x") && !asks_for_incremental(name, "-Copt-level=1"));
+        }
+        assert!(!asks_for_incremental("RUSTDOC", "incremental=/x"));
     }
 
     #[test]
@@ -4113,8 +4282,8 @@ mod tests {
         let text = "/a/target/release/deps/libx.rmeta: /reg/x/lib.rs /a/target/release/build/x/out/gen.rs\n";
         let t = p.to_template(text).unwrap();
         assert!(!t.contains("/a/"));
-        assert_eq!(p.expand_template(&t), text);
-        assert_eq!(q.expand_template(&t), "/b/t/release/deps/libx.rmeta: /reg/x/lib.rs /b/t/release/build/x/out/gen.rs\n");
+        assert_eq!(p.expand_template(&t).unwrap(), text);
+        assert_eq!(q.expand_template(&t).unwrap(), "/b/t/release/deps/libx.rmeta: /reg/x/lib.rs /b/t/release/build/x/out/gen.rs\n");
         assert_eq!(p.norm_input("/a/target/release/build/x/out/gen.rs"), "$OUT_DIR/gen.rs");
         assert_eq!(p.norm_input("/forge-out-dir/x/gen.rs"), "$OUT_DIR/gen.rs");
         assert_eq!(q.resolve_input("$OUT_DIR/gen.rs").unwrap().as_ref(), Path::new("/b/t/release/build/x/out/gen.rs"));

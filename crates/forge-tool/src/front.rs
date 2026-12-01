@@ -1129,11 +1129,13 @@ fn compilation_config<'a>(
     // power mode sets it. A laptop that is unplugged does not build
     // everything again.
     const SETTINGS: &[&str] = &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"];
-    const HOST_MACROS: &str = "__FORGE_HOST_MACROS";
+    // Only hashed when the option is on: the id of a build without it is
+    // what it always was.
+    const OPTIONS: &[&str] = &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE"];
     let codegen = |name: &str| {
         (name.starts_with("FORGE_") || name.ends_with("_DEPLOYMENT_TARGET")) && crate::wrapper::tracks_env(name)
     };
-    let keep = |name: &str| SETTINGS.contains(&name) || name == HOST_MACROS || codegen(name);
+    let keep = |name: &str| SETTINGS.contains(&name) || OPTIONS.contains(&name) || codegen(name);
     let mut vars: BTreeMap<String, OsString> = inherited.filter_map(|(name, value)| {
         let name = name.into_string().ok().filter(|name| keep(name))?;
         Some((name, value))
@@ -1152,11 +1154,11 @@ fn compilation_config<'a>(
         h.field(name);
         h.field(vars.get(name).and_then(|v| v.to_str()).unwrap_or_default());
     }
-    // Only when the option is on: the id of a build without it is what it
-    // always was.
-    if let Some(generation) = vars.get(HOST_MACROS).and_then(|v| v.to_str()) {
-        h.field(HOST_MACROS);
-        h.field(generation);
+    for &name in OPTIONS {
+        if let Some(value) = vars.get(name).and_then(|v| v.to_str()) {
+            h.field(name);
+            h.field(value);
+        }
     }
     for (name, value) in vars {
         if codegen(&name) && let Some(value) = value.to_str() {
@@ -1578,9 +1580,14 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // "Workspace crates"). Cargo's dev builds are incremental, and the
     // store takes none of those: the first build of a target directory has
     // no incremental cache to lose, so the wrapper does without one there.
-    cmd.env_remove("__FORGE_WORKSPACE_ROOT").env_remove("__FORGE_COLD_TARGET");
-    let relocate = cfg!(unix) && !elsewhere && !parsed.no_store && std::env::var("FORGE_RELOCATE_WORKSPACE").map_or(true, |v| v != "0");
-    if relocate && let Ok(mut cwd) = std::env::current_dir() {
+    cmd.env_remove("__FORGE_WORKSPACE_ROOT").env_remove("__FORGE_COLD_TARGET").env_remove("__FORGE_RELOCATE");
+    let relocate = cfg!(unix) && !elsewhere && std::env::var("FORGE_RELOCATE_WORKSPACE").map_or(true, |v| v != "0");
+    if relocate {
+        // What rustc writes depends on it: cargo must compile again when it
+        // changes (see `compilation_config`).
+        cmd.env("__FORGE_RELOCATE", "1");
+    }
+    if relocate && !parsed.no_store && let Ok(mut cwd) = std::env::current_dir() {
         cwd.extend(&parsed.config_args.directory);
         let start = parsed.project.as_ref().map_or_else(|| cwd.clone(), |p| cwd.join(p));
         if let Some(root) = workspace_root(&start) {
@@ -2214,6 +2221,7 @@ mod tests {
         for extra in [
             ("__FORGE_BACKEND_ID", "forge:new"),
             ("__FORGE_UNWIND", "1"),
+            ("__FORGE_RELOCATE", "1"),
             ("FORGE_OPT", "0"),
             ("FORGE_LTO", "0"),
         ] {
