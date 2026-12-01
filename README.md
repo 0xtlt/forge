@@ -315,7 +315,8 @@ part of the program too, each crate keeping its own optimization level
 |---|---|
 | `build`, `run`, `rustc`, `install` | Forge backend + store + parallel frontend |
 | `test`, `bench` | Forge backend (test harnesses catch panics: `panic=unwind`) + store + parallel frontend |
-| `check`, `clippy`, `doc`, `rustdoc`, `fix`, `package`, `publish` | store + parallel frontend (no target code is generated; what rustdoc and clippy do themselves is not cached) |
+| `check`, `clippy` | store + parallel frontend (no target code is generated; see "`check` and `clippy`" below) |
+| `doc`, `rustdoc`, `fix`, `package`, `publish` | store + parallel frontend (what rustdoc does itself is not cached) |
 | everything else: `clean`, `fmt`, `metadata`, `tree`, `add`, `update`, `new`, `vendor`, aliases, third-party `cargo-*` ... | `cargo <args>`, unchanged |
 
 Every flag goes to cargo as given; `forge +toolchain ...` works like cargo's.
@@ -500,13 +501,35 @@ dependency that was not built through `forge`, or was modified since, has
 no valid id: it is hashed by content, and nothing linking against it is
 stored.
 
-Not stored at all: incremental compilations (dev builds of workspace
-crates), and any output that embeds the project's target directory (a
+Not stored at all: incremental compilations that generate code (dev builds
+of workspace crates), and any output that embeds the project's target directory (a
 binary with debug info, a workspace crate including generated code). They
 are simply compiled, as with cargo. Paths inside the target directory are
 replaced by placeholders in keys, dep-info and diagnostics, and the
 `OUT_DIR` of dependencies is remapped (`--remap-path-prefix`), which is what
 lets a registry crate with a build script be shared between projects.
+
+**`check` and `clippy`.** A unit that only writes metadata is stored even
+when cargo asks for incremental compilation: with an empty `target/`, a
+second `forge check` or `forge clippy` takes the workspace crates from the
+store too. A hit restores the `.rmeta` and the dep-info, and prints the
+compiler's messages again: the same warnings, in the human and the JSON
+formats. Only a run that succeeds is stored, so a denied lint or a type
+error is always reported by the compiler.
+
+For the workspace's crates, cargo runs `forge clippy-driver rustc <args>`,
+and `clippy-driver` without the parallel frontend. The key of such a unit
+also holds:
+
+* `clippy-driver`: its path, size and modification time;
+* `CLIPPY_ARGS` (what follows `--` in `forge clippy -- -D warnings`),
+  `CLIPPY_CONF_DIR`, `CLIPPY_DISABLE_DOCS_LINKS` and `SYSROOT`;
+* the `clippy.toml` or `.clippy.toml` clippy reads, searched from
+  `CLIPPY_CONF_DIR` and the package's directory up to the root;
+* the package's `Cargo.toml`.
+
+Not stored: a unit whose flags or sources name the `clippy::cargo` group or
+one of its lints, which read the whole workspace.
 
 For a local release library, rustc regenerates checkout-specific metadata.
 If its lowered IR, target, compiler and code-generation options match, the
@@ -741,7 +764,7 @@ missing; `gc`.
 * Build scripts are compiled once and shared, but run again in each
   project (a `-sys` crate still compiles its C code per project).
 * Workspace crates are not shared between checkouts, and their dev builds
-  (incremental) are not stored.
+  (incremental) are not stored, only their `check` and `clippy` units.
 * `forge` builds with the plugin's nightly even if the project pins another toolchain
   (`forge +stable build` uses it, with LLVM).
 * The parallel frontend is a nightly feature; `FORGE_THREADS=1` turns it
