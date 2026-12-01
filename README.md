@@ -150,6 +150,8 @@ of the plugin), `FORGE_POWER`, `FORGE_JOBS`, `FORGE_THREADS` (`1` turns the
 parallel frontend off), `FORGE_CODEGEN_THREADS`, `FORGE_SCHEDULER=0`,
 `FORGE_VERBOSE=1` (one line per rustc invocation: hit or miss, and why a unit
 was not stored), `FORGE_KEY_TRACE=<dir>` (what went into each key),
+`FORGE_RELOCATE_WORKSPACE=0` (workspace crates stay in their checkout, see
+"Workspace crates in several checkouts"),
 `FORGE_NO_PROBE_CACHE=1` (cargo's questions to rustc, `-vV` and
 `--print=cfg`, go to rustc every time instead of `$FORGE_HOME/cache`).
 
@@ -484,8 +486,9 @@ output:
 * the environment cargo sets for the crate (`CARGO_PKG_*`,
   `CARGO_MANIFEST_DIR`, ...), the SDK variables the linker reads, and the
   plugin's `FORGE_*` knobs;
-* the working directory, so a path crate is tied to where it lives: two
-  checkouts never share a workspace crate because it has the same name;
+* the working directory. A crate of the workspace is at the same place in
+  every checkout of it (next section); a path crate outside the workspace is
+  tied to where it lives;
 * the build script's `OUT_DIR` by content, and what the script printed;
 * files named by codegen flags (linker scripts, PGO profiles);
 * the identity of each `--extern`;
@@ -534,12 +537,49 @@ one of its lints, which read the whole workspace; one whose `CLIPPY_ARGS`
 names a response file (`@file`); one whose `clippy-driver` cannot be
 identified (not in `PATH`, or a rustup proxy).
 
+#### Workspace crates in several checkouts
+
+The first build in a new git worktree takes the workspace crates that did
+not change from the store. In their keys, the workspace root is
+`/forge-workspace`: in the working directory, `CARGO_MANIFEST_DIR`,
+`CARGO_MANIFEST_PATH` and the source path. rustc writes the same in debug
+info and `file!()` (`--remap-path-prefix`, for both spellings when the root
+is reached through a symbolic link). A hit gets dep-info and diagnostics
+with the paths of its own checkout, so cargo notices the next edit there.
+
+A unit that knows where it was compiled is never given to another checkout:
+
+* an output that still holds the root's path is not stored (`FORGE_VERBOSE=1`
+  says `output embeds the workspace path`);
+* a crate that reads `env!("CARGO_MANIFEST_DIR")` is stored for its checkout
+  only, and so is one that can load a proc-macro which looks that variable
+  up when it runs (it may read files of the package that rustc knows nothing
+  about);
+* a unit built with the user's own `--remap-path-prefix`, or with coverage
+  instrumentation, has the checkout in its key, as before.
+
+Cargo compiles workspace crates of dev builds incrementally, and the store
+takes none of those. So the first `build`, `run` or `test` of a profile in a
+target directory that does not have it yet is compiled without
+`-C incremental`. The wrapper drops the flag; cargo is not told
+(`CARGO_INCREMENTAL=0` is in its fingerprints: the second build would
+compile everything again). The next builds are incremental as usual, and
+the first edit of a crate fills its incremental cache. This does not happen
+when `CARGO_INCREMENTAL` is set, or when a cargo config file names the
+target directory.
+
+`FORGE_RELOCATE_WORKSPACE=0` turns all of this off. A debugger needs to be
+told where the sources of a shared crate are (LLDB: `settings set
+target.source-map /forge-workspace $PWD`), until it is compiled
+incrementally, which maps nothing. Not on Windows hosts.
+
 For a local release library, rustc regenerates checkout-specific metadata.
 If its lowered IR, target, compiler and code-generation options match, the
 backend reuses its optimized IR and native object. The record refers to the
 verified IR blob already in the build store. A missing blob triggers a
 normal compile. These partial hits appear with `FORGE_TIME=1`. The store
-summary counts complete rustc units.
+summary counts complete rustc units. This is what is left to a library that
+does not hit as a unit, for example one that depends on a changed crate.
 
 **The store** holds one file per distinct content (`blobs/<sha256>`) and
 one manifest per unit. Files enter and leave it with APFS `clonefile`:
@@ -557,9 +597,9 @@ The whole-program step of a release executable has its own entry there
 (`lto/<key of the dependencies' IR>/<key of the rest>.o`): the object of
 the whole program, under what the step read: the bytes of every
 dependency's IR, the executable's own IR, the options, rustc and the
-plugin. The executable of a project copied elsewhere is a unit the store
-does not have (its key holds the project's path) and rustc runs for it,
-but the optimizer and the code generator do not: the copy of
+plugin. An executable the store does not have as a unit (one that knows its
+checkout, or with `FORGE_RELOCATE_WORKSPACE=0`) is compiled by rustc, but
+the optimizer and the code generator do not run: the copy of
 bench/realworld costs 0.61 s of CPU instead of 1.63 s (bench/compile/synbench:
 0.41 s instead of 1.28 s; 0.39 s and 0.33 s of wall time). A change in any
 dependency is a new key. `forge store gc` drops these objects by age and
@@ -579,8 +619,9 @@ every rustc.
 | bench/realworld copied to another directory, built after the first | 3.03 s / 20.20 s | 0.39 s / 0.71 s | **7.8× / 28×** |
 | no-op rebuild (either project) | 0.03 s / 0.02 s | 0.02 s / 0.02 s | same |
 
-In the second project 22 of 23 units come from the store; only the
-project's own crate is compiled. Where the cold-build gain comes from:
+When this was measured, 22 of 23 units of the second project came from the
+store and only the project's own crate was compiled (it is in the store now
+too, when the sources are the same). Where the cold-build gain comes from:
 
 | cold build, wall / CPU | synbench | realworld |
 |---|---:|---:|
@@ -749,7 +790,8 @@ blocks can also come from clones within a single `target/` directory.
 output as cargo's build; no stale hit after changing a source file, an
 `include_str!` file, an `env!` variable, a build script's output, a
 feature or a proc-macro, and a store hit after changing each back;
-hits across projects for registry crates but not for a copied workspace;
+hits across projects for registry crates, and for the unchanged crates of a
+copied workspace;
 `test`, `bench`, `--example`, custom profiles, `install` (no compilation
 after a build, cargo's tracking files, `cargo uninstall`, `--force`), `doc`, `clippy`,
 `fmt`, `metadata`; `catch_unwind` in a dev build, tests compiled by Forge,
@@ -766,8 +808,14 @@ missing; `gc`.
   and by the SDK variables, not by content.
 * Build scripts are compiled once and shared, but run again in each
   project (a `-sys` crate still compiles its C code per project).
-* Workspace crates are not shared between checkouts, and their dev builds
-  (incremental) are not stored, only their `check` and `clippy` units.
+* Incremental dev builds are not stored (their `check` and `clippy` units
+  are), and neither is a macOS executable
+  with debug info (it names object files of its target directory): the
+  first dev build of a worktree links its executables again.
+* A workspace crate is found from another checkout by what rustc read. A
+  proc-macro that reads a file without going through `CARGO_MANIFEST_DIR`
+  (relative to the working directory, for example) and without telling
+  rustc is not noticed.
 * `forge` builds with the plugin's nightly even if the project pins another toolchain
   (`forge +stable build` uses it, with LLVM).
 * The parallel frontend is a nightly feature; `FORGE_THREADS=1` turns it

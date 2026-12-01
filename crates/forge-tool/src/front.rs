@@ -331,6 +331,68 @@ fn workspace_manifest<'a>(start: &Path, project: Option<&'a toml_edit::Document<
     nearest
 }
 
+/// The root of the workspace of the package in `start`, the way
+/// [`workspace_manifest`] finds its manifest. Canonical. What counts is
+/// that the workspace's crates are below it: a root that is too high up
+/// only means that fewer checkouts share units.
+fn workspace_root(start: &Path) -> Option<PathBuf> {
+    let mut nearest = None;
+    for dir in start.ancestors() {
+        if let Some(doc) = read_manifest(dir) {
+            if doc.contains_key("workspace") {
+                nearest = Some(dir);
+                break;
+            }
+            nearest.get_or_insert(dir);
+        }
+    }
+    nearest?.canonicalize().ok()
+}
+
+/// Is this the first build of its profile in a target directory cargo has
+/// not used yet? Not when a config file names that directory: only cargo
+/// knows where it is.
+fn cold_target(parsed: &CargoArgs, cwd: &Path, root: &Path) -> bool {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    if var("CARGO_BUILD_BUILD_DIR").is_some()
+        || parsed.config_args.overrides.iter().any(|o| o.contains("-dir") || Path::new(o).is_file())
+        || cargo_config_mentions(&["target-dir", "build-dir"])
+    {
+        return false;
+    }
+    let env = var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")).map(PathBuf::from);
+    let target = target_dir_arg(&parsed.cargo).or(env).map_or_else(|| root.join("target"), |dir| cwd.join(dir));
+    cold_profile(&target, &parsed.profile, &parsed.targets)
+}
+
+/// The value of cargo's `--target-dir`.
+fn target_dir_arg(args: &[String]) -> Option<PathBuf> {
+    let mut args = args.iter().take_while(|a| *a != "--");
+    let mut found = None;
+    while let Some(arg) = args.next() {
+        if arg == "--target-dir" {
+            found = args.next().map(PathBuf::from);
+        } else if let Some(dir) = arg.strip_prefix("--target-dir=") {
+            found = Some(PathBuf::from(dir));
+        }
+    }
+    found
+}
+
+fn cold_profile(target: &Path, profile: &str, triples: &[String]) -> bool {
+    let name = match profile {
+        "dev" | "test" => "debug",
+        "bench" => "release",
+        name => name,
+    };
+    // Cargo prepares the host's directory too when it builds for a target.
+    if triples.is_empty() {
+        return !target.join(name).exists();
+    }
+    // A target specification's directory is named after the file.
+    triples.iter().all(|t| Path::new(t).file_stem().is_some_and(|stem| !target.join(if t.ends_with(".json") { stem } else { OsStr::new(t) }).join(name).exists()))
+}
+
 /// Why a toolchain was taken.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Source {
@@ -1010,7 +1072,7 @@ fn summarize(text: &str) -> Option<String> {
             }
             "miss" => {
                 misses += 1;
-                stored += (detail == "stored") as u64;
+                stored += detail.starts_with("stored") as u64;
             }
             _ => {}
         }
@@ -1512,6 +1574,24 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         cargo_args.splice(at..at, ["-j".to_string(), jobs.count.to_string()]);
     }
     cmd.args(&cargo_args);
+    // Workspace crates are shared between checkouts (see `wrapper.rs`,
+    // "Workspace crates"). Cargo's dev builds are incremental, and the
+    // store takes none of those: the first build of a target directory has
+    // no incremental cache to lose, so the wrapper does without one there.
+    cmd.env_remove("__FORGE_WORKSPACE_ROOT").env_remove("__FORGE_COLD_TARGET");
+    let relocate = cfg!(unix) && !elsewhere && !parsed.no_store && std::env::var("FORGE_RELOCATE_WORKSPACE").map_or(true, |v| v != "0");
+    if relocate && let Ok(mut cwd) = std::env::current_dir() {
+        cwd.extend(&parsed.config_args.directory);
+        let start = parsed.project.as_ref().map_or_else(|| cwd.clone(), |p| cwd.join(p));
+        if let Some(root) = workspace_root(&start) {
+            let builds = matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "run" | "r" | "test" | "t"));
+            let chosen = ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"].iter().any(|v| std::env::var_os(v).is_some());
+            if builds && !chosen && cold_target(parsed, &cwd, &root) {
+                cmd.env("__FORGE_COLD_TARGET", "1");
+            }
+            cmd.env("__FORGE_WORKSPACE_ROOT", root);
+        }
+    }
     // rustc's parallel frontend (nightly). Measured on cold release builds:
     // 19-26% less wall time for 13-24% more CPU with 4 threads, which is why
     // only `max` has 4 (see `power.rs`). rustc takes the extra threads from
@@ -2281,6 +2361,37 @@ mod tests {
         assert_eq!(args("build -Zbuild-std=core --target x").unwrap(), "build -Zbuild-std=core --target x");
         assert!(args("test").is_err() && args("install --path .").is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn workspace_root_and_cold_targets() {
+        let dir = store::test_dir("workspace-root");
+        let root = dir.join("ws");
+        fs::create_dir_all(root.join("crates/a/src")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/a\"]\n").unwrap();
+        fs::write(root.join("crates/a/Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        let real = root.canonicalize().unwrap();
+        for start in ["", "crates/a", "crates/a/src"] {
+            assert_eq!(workspace_root(&root.join(start)), Some(real.clone()), "{start}");
+        }
+        let alone = dir.join("alone");
+        fs::create_dir_all(&alone).unwrap();
+        fs::write(alone.join("Cargo.toml"), "[package]\nname = \"b\"\n").unwrap();
+        assert_eq!(workspace_root(&alone), Some(alone.canonicalize().unwrap()));
+
+        let target = root.join("target");
+        let triple = ["aarch64-apple-darwin".to_string()];
+        assert!(cold_profile(&target, "dev", &[]) && cold_profile(&target, "release", &[]));
+        fs::create_dir_all(target.join("debug")).unwrap();
+        assert!(!cold_profile(&target, "dev", &[]) && !cold_profile(&target, "test", &[]) && cold_profile(&target, "release", &[]));
+        assert!(cold_profile(&target, "dev", &triple));
+        fs::create_dir_all(target.join("aarch64-apple-darwin/debug")).unwrap();
+        assert!(!cold_profile(&target, "dev", &triple));
+        let args = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(target_dir_arg(&args("build --target-dir a")), Some("a".into()));
+        assert_eq!(target_dir_arg(&args("run --target-dir=b -- --target-dir c")), Some("b".into()));
+        assert_eq!(target_dir_arg(&args("build")), None);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

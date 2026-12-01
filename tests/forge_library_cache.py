@@ -13,7 +13,9 @@ def check(forge, triple, root):
     store = root / "store"
     lib = "liblocal-*.forge-lto"
     env = dict(os.environ, CARGO_HOME=str(root / "cargo"), FORGE_HOME=str(root / "home"),
-               CARGO_TARGET_DIR=str(target), FORGE_TIME="1")
+               CARGO_TARGET_DIR=str(target), FORGE_TIME="1",
+               # The unit itself would hit in the second checkout.
+               FORGE_RELOCATE_WORKSPACE="0")
     if os.name == "nt":
         env["RUSTFLAGS"] = "-Clink-arg=-Wl,--no-insert-timestamp"
 

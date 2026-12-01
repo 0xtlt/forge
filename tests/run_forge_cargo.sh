@@ -150,9 +150,7 @@ echo data2 > util/src/data.txt
 $FORGE build -q --release; check "include_str! file changed" "hello x data2 none 42 false" "$(./target/release/app)"
 echo data1 > util/src/data.txt
 log=$($FORGE build --release 2>&1); check "include_str! file changed back" "$ref" "$(./target/release/app)"
-# (`util` itself is recompiled: its generated source is included by its
-# path in this target dir, and a workspace member's paths are not remapped.)
-check "... and that came from the store, except the unit that embeds its path" 1 "$(compiled "$log")"
+check "... and all of that came from the store" 0 "$(compiled "$log")"
 APP_STAMP=v2 $FORGE build -q --release; check "env!() variable changed" "hello x data1 v2 42 false" "$(./target/release/app)"
 stamp='left\nright'
 APP_STAMP="$stamp" CARGO_TARGET_DIR="$T/env-literal" $FORGE build -q --release
@@ -172,8 +170,8 @@ $FORGE build -q --release; check "proc-macro changed back" "$ref" "$(./target/re
 # After a clean, the whole build comes from the store.
 $FORGE clean -q
 log=$($FORGE build --release 2>&1)
-check "after clean: only the path-embedding unit is compiled" 1 "$(compiled "$log")"
-contains "after clean: the rest comes from the store" "forge: 4 units from the store" "$log"
+check "after clean: nothing is compiled" 0 "$(compiled "$log")"
+contains "after clean: everything comes from the store" "forge: 5 units from the store" "$log"
 check "after clean: same output" "$ref" "$(./target/release/app)"
 contains "forge du sees the shared blocks" "shared with clones" "$($FORGE du target)"
 
@@ -241,12 +239,23 @@ if $CARGO clippy --version >/dev/null 2>&1; then
   $FORGE clippy -q 2>/dev/null; check "forge clippy" 0 $?
 fi
 
-# A copy of the workspace elsewhere: path crates are never shared by name.
+# A copy of the workspace elsewhere: its crates are shared by what rustc
+# read, never by name.
 cp -R $W $T/ws2 && rm -rf $T/ws2/target
 cd $T/ws2
 echo other > util/src/data.txt
 $FORGE build -q --release
 check "copied workspace with a different source file" "hello x other none 42 false" "$(./target/release/app)"
+cp -R $W $T/ws3 && rm -rf $T/ws3/target
+cd $T/ws3
+log=$($FORGE build --release 2>&1)
+check "unchanged copy of the workspace: same output" "$ref" "$(./target/release/app)"
+check "... and nothing compiled" 0 "$(compiled "$log")"
+log=$($FORGE build --release 2>&1); check "... and cargo believes it" "" "$(summary "$log")"
+cp -R $W $T/ws4 && rm -rf $T/ws4/target
+cd $T/ws4
+log=$(FORGE_RELOCATE_WORKSPACE=0 $FORGE build --release 2>&1)
+check "FORGE_RELOCATE_WORKSPACE=0 shares no workspace crate" 0 "$(hits "$log")"
 cd $W
 
 # The store survives losing files, and gc empties it.
@@ -316,7 +325,7 @@ cd $T/one && log=$($FORGE build --release 2>&1) || echo "$log" | tail -5
 wholes1=$(wholes)
 cp $T/one/Cargo.lock $T/two/
 cd $T/two && log=$($FORGE build --release 2>&1)
-check "second project: only its own crate is compiled" 1 "$(compiled "$log")"
+check "second project, the same sources: nothing is compiled" 0 "$(compiled "$log")"
 if [ "$(uname -s)" = Darwin ]; then
   check "first project: its whole program went to the store" yes "$([ "$wholes1" -ge 1 ] && echo yes)"
   check "second project: its whole program is the one in the store" "$wholes1" "$(wholes)"
@@ -406,7 +415,7 @@ if [ -f "$($HOME/.cargo/bin/rustc +nightly --print sysroot)/lib/rustlib/src/rust
   contains "FORGE_BUILD_STD: std is compiled" "Compiling std " "$log"
   check "FORGE_BUILD_STD: same output as cargo's binary" "$($T/ref2/release/realworld | md5)" "$(./target/$HOST/release/realworld | md5)"
   cd $T/two && log=$(FORGE_BUILD_STD=1 $FORGE build --release 2>&1)
-  check "FORGE_BUILD_STD: the second project takes std from the store" 1 "$(compiled "$log")"
+  check "FORGE_BUILD_STD: the second project takes std from the store" 0 "$(compiled "$log")"
   check "FORGE_BUILD_STD: second project, same output" "$($T/ref2/release/realworld | md5)" "$(./target/$HOST/release/realworld | md5)"
 else
   echo "note  no rust-src component: FORGE_BUILD_STD is not tested"

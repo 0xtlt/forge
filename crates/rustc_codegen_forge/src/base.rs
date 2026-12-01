@@ -81,7 +81,7 @@ impl<'tcx> ModuleCx<'tcx> {
             module.decls.debug = Some(Box::new(forge_ir::DebugInfo {
                 producer: "forge (rustc_codegen_forge)".to_string(),
                 name: tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string(),
-                comp_dir: std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
+                comp_dir: tcx.sess.source_map().working_dir().path(rustc_span::RemapPathScopeComponents::DEBUGINFO).to_string_lossy().into_owned(),
                 files: Vec::new(),
                 funcs: Vec::new(),
             }));
@@ -614,8 +614,15 @@ pub(crate) fn debug_loc(mcx: &mut ModuleCx<'_>, span: Span) -> Option<(u32, u32)
         Ok(loc) => (loc.sf, loc.line + 1),
         Err(empty_file) => (empty_file, 0),
     };
+    let remapped = !mcx.tcx.sess.opts.remap_path_prefix.is_empty();
     let file = mcx.debug_files.entry(source.start_pos).or_insert_with(|| {
-        let name = source.name.prefer_local_unconditionally().to_string();
+        // `--remap-path-prefix` decides, as with the other backends. Without
+        // it the standard library's sources keep their local names.
+        let name = if remapped {
+            source.name.display(rustc_span::RemapPathScopeComponents::DEBUGINFO).to_string()
+        } else {
+            source.name.prefer_local_unconditionally().to_string()
+        };
         // Different source files can have the same displayed name.
         dbg.files.iter().rposition(|f| *f == name).unwrap_or_else(|| {
             dbg.files.push(name);
