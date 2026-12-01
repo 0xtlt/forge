@@ -444,6 +444,27 @@ impl Store {
         self.root.join("tmp").join(format!("{}-{n}", std::process::id()))
     }
 
+    /// Writes a file where every blob and unit is staged, and removes it.
+    /// The file is this call's own: never one that was there before.
+    pub fn check_writable(&self) -> io::Result<()> {
+        loop {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let probe = self.root.join("tmp").join(format!("probe-{}-{nanos}-{n}", std::process::id()));
+            match fs::File::create_new(&probe) {
+                Ok(mut file) => {
+                    let written = file.write_all(b"forge");
+                    drop(file);
+                    // (`forge gc` may have been there first.)
+                    let removed = fs::remove_file(&probe).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) });
+                    return written.and(removed);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     pub fn blob_path(&self, sha: &str) -> PathBuf {
         self.root.join("blobs").join(&sha[..2]).join(sha)
     }

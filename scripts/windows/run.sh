@@ -3,7 +3,9 @@
 # same runner. Requires the target std and a linker with real CRT/SDK libs.
 set -eo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-rustc=("$HOME/.cargo/bin/rustc" +nightly)
+# The nightly the plugin is built with: it loads into no other rustc.
+toolchain=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$root/rust-toolchain.toml")
+rustc=("$HOME/.cargo/bin/rustc" "+${toolchain:-nightly-2026-11-13}")
 target=aarch64-pc-windows-msvc
 host=$("${rustc[@]}" -vV | awk '/^host:/ {print $2}')
 plugin_name=$("${rustc[@]}" --print file-names --crate-type dylib --crate-name rustc_codegen_forge - </dev/null)

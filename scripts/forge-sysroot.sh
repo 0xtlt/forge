@@ -18,8 +18,11 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
 OUT=${1:?usage: forge-sysroot.sh OUT [unwind|abort]}
 PANIC=${2:-unwind}
-CARGO="$HOME/.cargo/bin/cargo +nightly"
-HOST=$("$HOME/.cargo/bin/rustc" +nightly -vV | sed -n 's/^host: //p')
+# The nightly the plugin is built with: it loads into no other rustc.
+TOOLCHAIN=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")
+TOOLCHAIN=${TOOLCHAIN:-nightly-2026-11-13}
+CARGO="$HOME/.cargo/bin/cargo +$TOOLCHAIN"
+HOST=$("$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" -vV | sed -n 's/^host: //p')
 TARGET=${TARGET:-$HOST}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)

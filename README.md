@@ -333,8 +333,8 @@ recorded under the date of its channel. A build then uses the first of:
 1. `FORGE_CARGO` / `FORGE_RUSTC`;
 2. `forge +toolchain ...`;
 3. `RUSTUP_TOOLCHAIN`, when it names a nightly;
-4. the toolchain of the marker, if it is installed, so that a `rustup
-   update` does not disable the plugin;
+4. the toolchain of the marker, if it is installed (with a `rustc` and a
+   `cargo` that work), so that a `rustup update` does not disable the plugin;
 5. `nightly`, or the installed toolchain the plugin links against when
    `nightly` is another rustc;
 6. what rustup picks in this directory.
@@ -345,9 +345,10 @@ Cross-compilation targets go to that toolchain: `rustup target add
 **`forge doctor`** checks the installation and says how to fix it, one
 `pass`, `warn` or `FAIL` line per check: `forge` on `PATH`, the toolchain a
 build here gets (and the project's `rust-toolchain.toml`, when it has one),
-the plugin and whether it is that rustc's, `ccache`, and the store. It exits
-with 1 when something failed (no plugin, one built for another rustc, no
-usable toolchain, a store that cannot be written); warnings do not count.
+the plugin and whether it is that rustc's, `ccache`, and the store (on
+Windows, also `FORGE_EXPERIMENTAL_WINDOWS=1`). It exits with 1 when something
+failed (no plugin, one built for another rustc, no usable toolchain, a store
+that cannot be written); warnings do not count.
 
 **`forge install --path DIR`** is `forge build --release` of that package
 and a copy of its binaries into `<root>/bin`: the project's `Cargo.lock`,

@@ -95,8 +95,12 @@ pub const FORGE_TARGETS: &[&str] = &[
     "aarch64-apple-visionos", "aarch64-apple-visionos-sim",
 ];
 
+/// Accepted with `FORGE_EXPERIMENTAL_WINDOWS=1` only.
+pub const WINDOWS_GNU: &str = "x86_64-pc-windows-gnu";
+pub const WINDOWS_OPT_IN: &str = "enable the experimental x64 Windows backend with FORGE_EXPERIMENTAL_WINDOWS=1";
+
 pub fn supported_target(target: &str) -> bool {
-    FORGE_TARGETS.contains(&target) || (target == "x86_64-pc-windows-gnu" && std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() == Ok("1"))
+    FORGE_TARGETS.contains(&target) || (target == WINDOWS_GNU && std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() == Ok("1"))
 }
 
 /// What the `forge` front-end decided, passed through the environment.

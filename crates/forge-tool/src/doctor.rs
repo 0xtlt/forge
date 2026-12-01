@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::front::{self, Marker, Source, Toolchain};
 use crate::store::{self, Store, human};
-use crate::wrapper::HOST_TARGET;
+use crate::wrapper::{self, HOST_TARGET};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Level {
@@ -119,6 +119,14 @@ fn first_line(version: &str) -> &str {
 fn toolchain(tc: &Result<Toolchain, String>, marker: Option<&Marker>) -> Check {
     const WHAT: &str = "toolchain";
     let install = "rustup toolchain install nightly, then build the plugin and run `forge setup`";
+    // Whatever a build gets instead: the plugin's toolchain is broken.
+    if let Some(pinned) = marker.and_then(|m| m.toolchain.as_deref())
+        && !front::toolchain_chosen()
+        && let Some(tool) = front::missing_tool(&front::rustup_home(), pinned)
+    {
+        return Check::new(Level::Fail, WHAT, format!("the pinned {pinned} has no working {tool}"))
+            .fix(format!("rustup toolchain uninstall {pinned} && {}", install_hint(pinned)));
+    }
     let tc = match tc {
         Ok(tc) => tc,
         Err(why) => return Check::new(Level::Fail, WHAT, why).fix(install),
@@ -193,6 +201,10 @@ fn plugin(tc: &Result<Toolchain, String>, plugin: Option<&Path>, marker: Option<
     let Ok(tc) = tc else { return Check::new(Level::Fail, WHAT, format!("{path}: no rustc to load it")) };
     if let Some(why) = front::plugin_mismatch(plugin, tc) {
         let check = Check::new(Level::Fail, WHAT, format!("{path}: {why}"));
+        // The marker is wrong, not the toolchain.
+        if marker.is_some_and(|m| m.built_for(tc)) {
+            return check.fix("forge setup");
+        }
         return match marker.and_then(|m| m.toolchain.as_deref()) {
             Some(_) if tc.source.chosen() => check.fix("build without selecting a toolchain (RUSTUP_TOOLCHAIN, FORGE_CARGO) to use the plugin's"),
             Some(pinned) if Some(pinned) != tc.name().as_deref() => check.fix(install_hint(pinned)),
@@ -200,9 +212,8 @@ fn plugin(tc: &Result<Toolchain, String>, plugin: Option<&Path>, marker: Option<
         };
     }
     match (front::plugin_links_to(plugin, tc), marker) {
-        (Some(false), _) => Check::new(Level::Fail, WHAT, format!("{path} links against another rustc than its marker says")).fix("forge setup"),
         (_, Some(_)) => Check::new(Level::Pass, WHAT, format!("{path}, built for this rustc")),
-        (Some(true), None) => Check::new(Level::Warn, WHAT, format!("{path}, built for this rustc, has no marker")).fix("forge setup"),
+        (Some(_), None) => Check::new(Level::Warn, WHAT, format!("{path}, built for this rustc, has no marker")).fix("forge setup"),
         (None, None) => Check::new(Level::Warn, WHAT, format!("{path} does not say which rustc it was built for")).fix("forge setup"),
     }
 }
@@ -210,12 +221,7 @@ fn plugin(tc: &Result<Toolchain, String>, plugin: Option<&Path>, marker: Option<
 fn store_check(root: &Path) -> Check {
     const WHAT: &str = "store";
     let path = root.display();
-    let probe = root.join(format!("doctor-{}", std::process::id()));
-    let usable = Store::open(root).and_then(|store| {
-        fs::write(&probe, b"")?;
-        fs::remove_file(&probe)?;
-        Ok(store)
-    });
+    let usable = Store::open(root).and_then(|store| store.check_writable().map(|()| store));
     match usable {
         Ok(store) => {
             let st = store.status();
@@ -223,6 +229,18 @@ fn store_check(root: &Path) -> Check {
         }
         Err(e) => Check::new(Level::Fail, WHAT, format!("cannot write to {path}: {e}")).fix("fix its permissions, or set FORGE_STORE to another directory"),
     }
+}
+
+/// Windows GNU hosts: the backend is opt-in there.
+fn windows(host: &str, enabled: bool) -> Option<Check> {
+    const WHAT: &str = "windows";
+    (host == wrapper::WINDOWS_GNU).then(|| {
+        if enabled {
+            return Check::new(Level::Pass, WHAT, "FORGE_EXPERIMENTAL_WINDOWS=1");
+        }
+        let found = format!("FORGE_EXPERIMENTAL_WINDOWS is not 1: everything for {host} is compiled with LLVM");
+        Check::new(Level::Fail, WHAT, found).fix(format!("{}: $env:FORGE_EXPERIMENTAL_WINDOWS = \"1\"", wrapper::WINDOWS_OPT_IN))
+    })
 }
 
 /// `forge doctor`. Exits with 1 if the installation is broken.
@@ -240,6 +258,7 @@ pub fn run(args: &[String]) -> i32 {
         checks.extend(project(tc, &dir));
     }
     checks.push(plugin(&tc, found.as_deref(), marker.as_ref()));
+    checks.extend(windows(HOST_TARGET, wrapper::supported_target(HOST_TARGET)));
     checks.extend(ccache());
     checks.push(store_check(&Store::default_root()));
     for check in &checks {
@@ -267,6 +286,38 @@ mod tests {
     fn checks_print_on_one_line_and_the_fix_below() {
         assert_eq!(Check::new(Level::Pass, "store", "here").to_string(), "store      here");
         assert_eq!(Check::new(Level::Warn, "ccache", "no").fix("do").to_string(), "ccache     no\n           do");
+    }
+
+    #[test]
+    fn windows_gnu_hosts_are_told_to_opt_in() {
+        let off = windows("x86_64-pc-windows-gnu", false).unwrap();
+        assert_eq!(off.level, Level::Fail);
+        assert!(off.to_string().contains("FORGE_EXPERIMENTAL_WINDOWS=1"), "{off}");
+        assert_eq!(windows("x86_64-pc-windows-gnu", true).unwrap().level, Level::Pass);
+        assert!(windows("aarch64-apple-darwin", true).is_none() && windows("aarch64-apple-darwin", false).is_none());
+    }
+
+    #[test]
+    fn the_store_probe_leaves_every_other_file_alone() {
+        let root = store::test_dir("store-probe");
+        let pid = std::process::id();
+        let tmp = root.join("v1/tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        // The names a probe or a build of this process could have had.
+        let mine = [root.join(format!("doctor-{pid}")), tmp.join(format!("doctor-{pid}")), tmp.join(format!("{pid}-0"))];
+        for file in &mine {
+            fs::write(file, "mine").unwrap();
+        }
+        assert_eq!(store_check(&root).level, Level::Pass);
+        for file in &mine {
+            assert_eq!(fs::read_to_string(file).unwrap(), "mine");
+        }
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 2);
+        // Where the store writes, not its parent.
+        fs::remove_dir_all(&tmp).unwrap();
+        fs::write(&tmp, "").unwrap();
+        assert_eq!(store_check(&root).level, Level::Fail);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

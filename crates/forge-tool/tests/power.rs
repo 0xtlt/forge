@@ -30,7 +30,7 @@ impl Fixture {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("project")).unwrap();
         fs::write(dir.join("project/Cargo.toml"), "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap();
-        script(&dir.join("cargo"), &format!("#!/bin/sh\n{cargo}\n"));
+        script(&dir.join("cargo"), &format!("#!/bin/sh\nif [ \"$1\" = -vV ]; then echo 'cargo 1.90.0'; exit 0; fi\n{cargo}\n"));
         let version = "rustc 1.90.0 (0 2026-01-01)\\nhost: none\\nrelease: 1.90.0\\n";
         script(&dir.join("rustc"), &format!("#!/bin/sh\nif [ \"$1\" = -vV ]; then printf '{version}'; exit 0; fi\n{rustc}\n"));
         Fixture(dir)

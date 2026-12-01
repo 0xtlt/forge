@@ -11,15 +11,9 @@ const FORGE: &str = env!("CARGO_BIN_EXE_forge");
 const PLUGIN: &str = "librustc_codegen_forge.dylib";
 const PINNED: &str = "nightly-2026-11-13";
 
-/// `forge` checks the host of its toolchains; the suffix is what rustup
-/// gives their directories.
-fn host() -> &'static str {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "aarch64-apple-darwin",
-        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
-        _ => "x86_64-unknown-linux-gnu",
-    }
-}
+/// The host `forge` accepts (`HOST_TARGET` in `wrapper.rs`), whatever runs
+/// the tests: the toolchains are stand-ins.
+const HOST: &str = "aarch64-apple-darwin";
 
 struct Fixture(PathBuf);
 
@@ -60,18 +54,22 @@ impl Fixture {
     }
 
     fn toolchain_dir(&self, name: &str) -> PathBuf {
-        self.0.join("rustup/toolchains").join(format!("{name}-{}", host()))
+        self.0.join("rustup/toolchains").join(format!("{name}-{HOST}"))
     }
 
     fn toolchain(&self, name: &str, commit: &str, driver: &str) {
-        let dir = self.toolchain_dir(name);
-        let version = format!("rustc 1.102.0-nightly ({commit})\\ncommit-hash: {commit}\\nhost: {}\\nrelease: 1.102.0-nightly\\n", host());
+        self.toolchain_for(HOST, &self.toolchain_dir(name), commit, driver);
+    }
+
+    fn toolchain_for(&self, host: &str, dir: &Path, commit: &str, driver: &str) {
+        let version = format!("rustc 1.102.0-nightly ({commit})\\ncommit-hash: {commit}\\nhost: {host}\\nrelease: 1.102.0-nightly\\n");
         // rustc tells how it was called.
         script(&dir.join("bin/rustc"), &format!("if [ \"$1\" = -vV ]; then printf '{version}'; exit 0; fi\necho \"rustc $*\""));
         // cargo compiles one crate.
         script(
             &dir.join("bin/cargo"),
-            "echo \"toolchain=$RUSTUP_TOOLCHAIN backend=$__FORGE_BACKEND threads=$__FORGE_THREADS\"\n\
+            "if [ \"$1\" = -vV ]; then echo 'cargo 1.102.0-nightly'; exit 0; fi\n\
+             echo \"cargo=$0 toolchain=$RUSTUP_TOOLCHAIN backend=$__FORGE_BACKEND threads=$__FORGE_THREADS\"\n\
              exec \"$RUSTC_WRAPPER\" \"$RUSTC\" --crate-name demo --edition=2021 src/lib.rs --crate-type lib --emit=link -C metadata=0 --out-dir \"$PWD/target\"",
         );
         fs::create_dir_all(dir.join("lib")).unwrap();
@@ -141,7 +139,7 @@ fn setup_records_the_toolchain_of_the_plugin() {
     let out = f.setup();
     // Not the newer `nightly`, which is what rustup has by that name.
     let marker = fs::read_to_string(f.marker()).unwrap();
-    let version = format!("rustc 1.102.0-nightly (8eb778d04)\ncommit-hash: 8eb778d04\nhost: {}\nrelease: 1.102.0-nightly\n", host());
+    let version = format!("rustc 1.102.0-nightly (8eb778d04)\ncommit-hash: 8eb778d04\nhost: {HOST}\nrelease: 1.102.0-nightly\n");
     assert_eq!(marker, format!("{version}toolchain: {PINNED}\n"));
     assert!(out.stdout.contains(&format!("toolchain  {PINNED}\n")), "{}", out.stdout);
     assert!(out.stdout.contains(&format!("export PATH=\"{}:$PATH\"   # in ~/.zshrc", f.home().join("bin").display())), "{}", out.stdout);
@@ -179,7 +177,7 @@ fn a_newer_nightly_does_not_disable_the_plugin() {
     f.setup();
     let plugin = f.home().join("backend").join(PLUGIN);
     let default = f.forge(&["build", "--no-store"], &[]);
-    assert!(default.stdout.contains(&format!("toolchain={PINNED}-{} backend={} ", host(), plugin.display())), "{}", default.stdout);
+    assert!(default.stdout.contains(&format!("toolchain={PINNED}-{HOST} backend={} ", plugin.display())), "{}", default.stdout);
     assert!(!default.stderr.contains("LLVM"), "{}", default.stderr);
     // `check` is in the same target directory: the same rustc.
     assert!(f.forge(&["check", "--no-store"], &[]).stdout.contains(&format!("toolchain={PINNED}-")));
@@ -188,7 +186,7 @@ fn a_newer_nightly_does_not_disable_the_plugin() {
     // The user's choice.
     for (args, env) in [(&["+nightly", "build", "--no-store"][..], &[][..]), (&["build", "--no-store"], &[("RUSTUP_TOOLCHAIN", "nightly")])] {
         let out = f.forge(args, env);
-        assert!(out.stdout.contains(&format!("toolchain=nightly-{} backend= ", host())), "{}", out.stdout);
+        assert!(out.stdout.contains(&format!("toolchain=nightly-{HOST} backend= ")), "{}", out.stdout);
     }
     // A marker from before: the plugin says what it links against.
     let marker = fs::read_to_string(f.marker()).unwrap();
@@ -197,15 +195,48 @@ fn a_newer_nightly_does_not_disable_the_plugin() {
 }
 
 #[test]
+fn each_choice_of_a_toolchain_comes_before_the_next() {
+    let f = Fixture::new("precedence");
+    f.setup();
+    for (name, commit) in [("nightly-2026-11-20", "aaaaaaaaa"), ("nightly-2026-11-21", "bbbbbbbbb"), ("nightly-2026-11-22", "ccccccccc")] {
+        f.toolchain(name, commit, &commit.repeat(2)[..16]);
+    }
+    let cargo = f.toolchain_dir("nightly-2026-11-20").join("bin/cargo");
+    let forge_cargo = ("FORGE_CARGO", cargo.to_str().unwrap());
+    let argument = "+nightly-2026-11-21";
+    let variable = ("RUSTUP_TOOLCHAIN", "nightly-2026-11-22");
+    let used = |args: &[&str], env: &[(&str, &str)], name: &str| {
+        let args = [args, &["build", "--no-store"]].concat();
+        let out = f.forge(&args, env);
+        let start = format!("cargo={} toolchain={name}-{HOST} ", f.toolchain_dir(name).join("bin/cargo").display());
+        assert!(out.code == 0 && out.stdout.starts_with(&start), "no {start}\n{}{}", out.stdout, out.stderr);
+    };
+    used(&[argument], &[forge_cargo, variable], "nightly-2026-11-20");
+    used(&[argument], &[variable], "nightly-2026-11-21");
+    used(&[], &[variable], "nightly-2026-11-22");
+    used(&[], &[], PINNED);
+    fs::remove_dir_all(f.toolchain_dir(PINNED)).unwrap();
+    used(&[], &[], "nightly");
+    // Without the one in between.
+    used(&[], &[forge_cargo, variable], "nightly-2026-11-20");
+    used(&[argument], &[forge_cargo], "nightly-2026-11-20");
+}
+
+fn warnings(out: &Out) -> Vec<&str> {
+    out.stderr.lines().filter(|l| l.starts_with("forge: warning: ")).collect()
+}
+
+/// A build that LLVM got because the installation is broken.
+fn broken(out: &Out, why: &str) {
+    let w = warnings(out);
+    assert!(w.len() == 1 && w[0].contains(why) && w[0].contains("with LLVM (`forge doctor` ") && w[0].contains("`forge setup`"), "{}", out.stderr);
+    assert!(out.code == 0 && out.stdout.contains(" backend= ") && out.stdout.contains(" -Zthreads=1"), "{}", out.stdout);
+}
+
+#[test]
 fn an_accidental_llvm_build_says_so_and_has_one_frontend_thread() {
     let f = Fixture::new("fallback");
     f.setup();
-    let warnings = |out: &Out| out.stderr.lines().filter(|l| l.starts_with("forge: warning: ")).map(str::to_owned).collect::<Vec<_>>();
-    let broken = |out: &Out, why: &str| {
-        let w = warnings(out);
-        assert!(w.len() == 1 && w[0].contains(why) && w[0].contains("with LLVM (`forge doctor` ") && w[0].contains("`forge setup`"), "{}", out.stderr);
-        assert!(out.stdout.contains(" backend= ") && out.stdout.contains(" -Zthreads=1"), "{}", out.stdout);
-    };
     let nightly = [("RUSTUP_TOOLCHAIN", "nightly")];
     broken(&f.forge(&["build", "--no-store"], &nightly), "built for `rustc 1.102.0-nightly (8eb778d04)`, not `rustc 1.102.0-nightly (6181cc4f0)`");
     // Even with --quiet.
@@ -222,6 +253,79 @@ fn an_accidental_llvm_build_says_so_and_has_one_frontend_thread() {
     // The toolchain went away.
     fs::remove_dir_all(f.toolchain_dir(PINNED)).unwrap();
     broken(&f.forge(&["build", "--no-store"], &[]), "built for");
+}
+
+#[test]
+fn a_toolchain_without_a_working_cargo_is_not_used() {
+    let f = Fixture::new("cargo");
+    f.setup();
+    assert!(f.forge(&["build", "--no-store"], &[]).stdout.contains(&format!("toolchain={PINNED}-{HOST} ")));
+    let cargo = f.toolchain_dir(PINNED).join("bin/cargo");
+    let text = fs::read_to_string(&cargo).unwrap();
+    let unusable = |tool: &str| {
+        // The next one, which is not the plugin's.
+        let out = f.forge(&["build", "--no-store"], &[]);
+        broken(&out, "built for");
+        assert!(out.stdout.contains(&format!("toolchain=nightly-{HOST} ")), "{}", out.stdout);
+        let out = f.doctor(&[]);
+        assert!(out.code == 1 && line(&out, "FAIL", "toolchain").contains(&format!("the pinned {PINNED} has no working {tool}")), "{}", out.stdout);
+        // Chosen: that one or none.
+        let out = f.doctor(&[("RUSTUP_TOOLCHAIN", PINNED)]);
+        assert!(out.code == 1 && line(&out, "FAIL", "toolchain").contains(&format!("toolchain `{PINNED}` has no working {tool}")), "{}", out.stdout);
+        let out = f.forge(&["build", "--no-store"], &[("RUSTUP_TOOLCHAIN", PINNED)]);
+        assert!(out.code == 101 && out.stderr.contains("has no working"), "{}", out.stderr);
+        let out = f.doctor(&[("FORGE_CARGO", cargo.to_str().unwrap())]);
+        assert!(out.code == 1 && line(&out, "FAIL", "toolchain").contains("do not point to a working toolchain"), "{}", out.stdout);
+    };
+    // Missing, not executable, failing, and something else.
+    fs::remove_file(&cargo).unwrap();
+    unusable("cargo");
+    fs::write(&cargo, &text).unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o644)).unwrap();
+    unusable("cargo");
+    script(&cargo, "echo 'cargo 1.102.0-nightly'; exit 1");
+    unusable("cargo");
+    script(&cargo, "echo hello");
+    unusable("cargo");
+    fs::write(&cargo, &text).unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(f.doctor(&[]).code, 0);
+    fs::remove_file(f.toolchain_dir(PINNED).join("bin/rustc")).unwrap();
+    unusable("rustc");
+}
+
+#[test]
+fn a_launcher_outside_of_the_toolchain_is_its_rustc() {
+    let f = Fixture::new("launcher");
+    f.setup();
+    let tc = f.toolchain_dir(PINNED);
+    let launcher = f.0.join("launcher/rustc");
+    script(&launcher, &format!("[ \"$1 $2\" = '--print sysroot' ] && echo '{0}' && exit 0\nexec '{0}/bin/rustc' \"$@\"", tc.display()));
+    let cargo = tc.join("bin/cargo");
+    let env = [("FORGE_CARGO", cargo.to_str().unwrap()), ("FORGE_RUSTC", launcher.to_str().unwrap())];
+    let out = f.forge(&["build", "--no-store"], &env);
+    assert!(warnings(&out).is_empty() && out.stdout.contains(&format!("backend={} ", f.home().join("backend").join(PLUGIN).display())), "{}{}", out.stdout, out.stderr);
+    assert_eq!(f.doctor(&env).code, 0);
+}
+
+#[test]
+fn another_host_is_not_one_of_the_plugin_s() {
+    let f = Fixture::new("host");
+    f.setup();
+    for host in ["x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+        let name = format!("nightly-2026-11-13-{host}");
+        f.toolchain_for(host, &f.0.join("rustup/toolchains").join(&name), "8eb778d04", "0011223344556677");
+        let env = [("RUSTUP_TOOLCHAIN", name.as_str())];
+        let out = f.doctor(&env);
+        assert!(out.code == 1 && line(&out, "FAIL", "toolchain").contains(&format!("for {host} instead of {HOST}")), "{}", out.stdout);
+        // The user's choice: LLVM, with a note.
+        let out = f.forge(&["build", "--no-store"], &env);
+        assert!(out.code == 0 && warnings(&out).is_empty() && out.stdout.contains(" backend= "), "{}{}", out.stdout, out.stderr);
+        assert!(out.stderr.contains(&format!("requires a {HOST} host (host is {host})")), "{}", out.stderr);
+    }
+    // By accident: what is installed as the plugin's is another host's.
+    f.toolchain_for("x86_64-unknown-linux-gnu", &f.toolchain_dir(PINNED), "8eb778d04", "0011223344556677");
+    broken(&f.forge(&["build", "--no-store"], &[]), &format!("requires a {HOST} host"));
 }
 
 #[test]
@@ -293,7 +397,12 @@ fn doctor_fails_a_broken_installation() {
     fs::write(f.home().join("backend").join(PLUGIN), "rustc_driver-8899aabbccddeeff").unwrap();
     let out = f.doctor(&[]);
     assert!(out.code == 1 && line(&out, "FAIL", "plugin").contains("links against another rustc than its marker says"), "{}", out.stdout);
+    assert!(out.stdout.contains("\n                 forge setup\n"), "{}", out.stdout);
+    // rustc would fail to load it: the build says the same, and is LLVM's.
+    broken(&f.forge(&["build", "--no-store"], &[]), "links against another rustc than its marker says");
+    broken(&f.forge(&["-q", "test", "--no-store"], &[]), "links against another rustc than its marker says");
     f.setup();
+    assert!(warnings(&f.forge(&["build", "--no-store"], &[])).is_empty());
     // The store cannot be written.
     fs::write(f.0.join("file"), "").unwrap();
     let out = f.doctor(&[("FORGE_STORE", f.0.join("file").to_str().unwrap())]);
