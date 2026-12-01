@@ -1,5 +1,7 @@
-# Tested with nightly 2026-10-22 (rustc 1.101.0-nightly 1a2c4797e).
-# rustc_codegen_forge links against rustc internals, so the exact nightly matters.
+# The nightly Forge is built and tested with: rustc 1.102.0-nightly 8eb778d04.
+# rustc_codegen_forge links against rustc internals, so the exact nightly
+# matters. `forge setup` records it, and `forge` builds with it whatever
+# `nightly` becomes.
 [toolchain]
-channel = "nightly"
+channel = "nightly-2026-11-13"
 components = ["rustc-dev", "llvm-tools", "rust-src"]

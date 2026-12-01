@@ -3,24 +3,24 @@ task.run_auto_install = false
 
 [tasks.dev]
 description = "Build the debug CLI and compiler backend"
-run = "~/.cargo/bin/cargo +nightly build --workspace --locked --target-dir target"
-run_windows = "cargo +nightly build --workspace --locked --target-dir target"
+run = "~/.cargo/bin/cargo build --workspace --locked --target-dir target"
+run_windows = "cargo build --workspace --locked --target-dir target"
 
 [tasks.test]
 description = "Run workspace unit, integration and documentation tests"
-run = "~/.cargo/bin/cargo +nightly test --workspace --locked --target-dir target"
-run_windows = "cargo +nightly test --workspace --locked --target-dir target"
+run = "~/.cargo/bin/cargo test --workspace --locked --target-dir target"
+run_windows = "cargo test --workspace --locked --target-dir target"
 
 [tasks.build]
 description = "Build the release CLI and compiler backend"
-run = "~/.cargo/bin/cargo +nightly build --workspace --release --locked --target-dir target"
-run_windows = "cargo +nightly build --workspace --release --locked --target-dir target"
+run = "~/.cargo/bin/cargo build --workspace --release --locked --target-dir target"
+run_windows = "cargo build --workspace --release --locked --target-dir target"
 
 [tasks.clean]
 description = "Remove this checkout's Cargo build and f16 validation artifacts"
 run = """
-~/.cargo/bin/cargo +nightly clean --target-dir target
-~/.cargo/bin/cargo +nightly clean --target-dir target-plugin
-~/.cargo/bin/cargo +nightly clean --target-dir rp-target
+~/.cargo/bin/cargo clean --target-dir target
+~/.cargo/bin/cargo clean --target-dir target-plugin
+~/.cargo/bin/cargo clean --target-dir rp-target
 """
-run_windows = "cargo +nightly clean --target-dir target"
+run_windows = "cargo clean --target-dir target"

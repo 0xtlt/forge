@@ -9,6 +9,7 @@
 //! forge store status | gc | path     # the shared build store
 //! forge du [DIR]                     # real disk use of a target dir
 //! forge setup [--backend PATH]       # install plugin + binary in ~/.forge
+//! forge doctor                       # check that installation
 //! ```
 //!
 //! Forge IR tools (like llc/opt):
@@ -21,6 +22,7 @@
 //! forge gen     out.fir [N]          # synthetic benchmark module (N functions)
 //! ```
 
+mod doctor;
 mod front;
 mod install;
 #[cfg(unix)]
@@ -63,7 +65,8 @@ fn usage() -> ExitCode {
          \x20 forge <any other cargo command>   (passed to cargo unchanged)\n\
          \x20 forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | path\n\
          \x20 forge du [DIR]                     real disk use of a target dir\n\
-         \x20 forge setup [--backend PATH]       install the plugin and forge under ~/.forge\n\n\
+         \x20 forge setup [--backend PATH]       install the plugin and forge under ~/.forge\n\
+         \x20 forge doctor                       check the installation (exits with 1 if it is broken)\n\n\
          environment: FORGE_STORE (default ~/.forge/store), FORGE_HOME, FORGE_BACKEND, FORGE_THREADS,\n\
          \x20 FORGE_JOBS (cargo's -j), FORGE_CODEGEN_THREADS (per rustc), FORGE_SCHEDULER=0 (do not\n\
          \x20 share the CPU budget with the other builds of the machine),\n\
@@ -426,6 +429,7 @@ fn main() -> ExitCode {
         Some("bench") if argv.get(1).is_some_and(|a| a.ends_with(".fir")) => {}
         Some("store") => return child_exit_code(front::store_cmd(&argv[1..])),
         Some("du") => return child_exit_code(front::du_cmd(&argv[1..])),
+        Some("doctor") => return child_exit_code(doctor::run(&argv[1..])),
         Some("setup") => return child_exit_code(front::setup_cmd(&argv[1..])),
         Some(_) => return child_exit_code(front::cargo(&argv)),
     }

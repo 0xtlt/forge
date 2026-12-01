@@ -16,7 +16,7 @@ const WRAPPERS: &str = "__FORGE_NATIVE_WRAPPERS";
 const XCODE_DEVELOPER: &str = "__FORGE_NATIVE_DEVELOPER_DIR";
 const XCODE_SDK: &str = "__FORGE_NATIVE_SDKROOT";
 
-fn find(path: &[PathBuf], name: &OsStr) -> Option<PathBuf> {
+pub(super) fn find(path: &[PathBuf], name: &OsStr) -> Option<PathBuf> {
     path.iter()
         .map(|dir| dir.join(name))
         .find(|file| fs::metadata(file).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0))

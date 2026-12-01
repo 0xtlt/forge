@@ -1,0 +1,283 @@
+//! `forge doctor`: whether the installation works, and how to fix it.
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::front::{self, Marker, Source, Toolchain};
+use crate::store::{self, Store, human};
+use crate::wrapper::HOST_TARGET;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    Pass,
+    /// Forge works, less well than it could.
+    Warn,
+    /// Builds do not get the Forge backend, or fail.
+    Fail,
+}
+
+#[derive(Debug)]
+pub struct Check {
+    level: Level,
+    what: &'static str,
+    found: String,
+    /// What to do about it.
+    fix: Option<String>,
+}
+
+impl Check {
+    fn new(level: Level, what: &'static str, found: impl Into<String>) -> Check {
+        Check { level, what, found: found.into(), fix: None }
+    }
+
+    fn fix(mut self, fix: impl Into<String>) -> Check {
+        self.fix = Some(fix.into());
+        self
+    }
+}
+
+impl fmt::Display for Check {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{:<9}  {}", self.what, self.found)?;
+        match &self.fix {
+            Some(fix) => write!(f, "\n           {fix}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The first `name` on PATH that can be run.
+fn on_path(name: &str) -> Option<PathBuf> {
+    let dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH")?).collect();
+    #[cfg(unix)]
+    return crate::native_cache::find(&dirs, name.as_ref());
+    #[cfg(not(unix))]
+    dirs.iter().map(|d| d.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))).find(|p| p.is_file())
+}
+
+fn path_hint(dir: &Path) -> String {
+    let dir = dir.display();
+    if cfg!(windows) {
+        return format!("$env:Path = \"{dir};$env:Path\"");
+    }
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    match shell.rsplit('/').next() {
+        Some("fish") => format!("fish_add_path --move {dir}"),
+        Some(sh @ ("zsh" | "bash")) => format!("export PATH=\"{dir}:$PATH\"   # in ~/.{sh}rc"),
+        _ => format!("export PATH=\"{dir}:$PATH\"   # in your shell's profile"),
+    }
+}
+
+pub fn install_hint(toolchain: &str) -> String {
+    format!("rustup toolchain install {toolchain} --profile minimal")
+}
+
+/// Is `forge` the one `forge setup` installed (or this one)?
+pub fn forge_on_path() -> Option<Check> {
+    const WHAT: &str = "PATH";
+    let bin = store::forge_home().join("bin");
+    let installed = bin.join(format!("forge{}", std::env::consts::EXE_SUFFIX));
+    let installed_here = installed.is_file();
+    let same = |a: &Path, b: &Path| a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b));
+    Some(match on_path("forge") {
+        Some(found) if installed_here && same(&found, &installed) => Check::new(Level::Pass, WHAT, found.display().to_string()),
+        // Foundry has a `forge` too.
+        Some(found) if installed_here => {
+            Check::new(Level::Warn, WHAT, format!("`forge` is {}, not {}", found.display(), installed.display())).fix(path_hint(&bin))
+        }
+        None if installed_here => Check::new(Level::Warn, WHAT, format!("{} is not on PATH", bin.display())).fix(path_hint(&bin)),
+        Some(found) if std::env::current_exe().is_ok_and(|exe| same(&found, &exe)) => {
+            Check::new(Level::Pass, WHAT, format!("{} (not installed by `forge setup`)", found.display()))
+        }
+        Some(found) => Check::new(Level::Warn, WHAT, format!("`forge` is {}, another program", found.display())).fix("forge setup"),
+        None => Check::new(Level::Warn, WHAT, "no `forge` on PATH").fix("forge setup"),
+    })
+}
+
+/// ccache, for the C and C++ of build scripts (see `native_cache.rs`).
+pub fn ccache() -> Option<Check> {
+    const WHAT: &str = "ccache";
+    if cfg!(not(unix)) {
+        return None;
+    }
+    Some(if std::env::var_os("FORGE_NATIVE_CACHE").is_some_and(|v| v == "0") {
+        Check::new(Level::Pass, WHAT, "off (FORGE_NATIVE_CACHE=0)")
+    } else if let Some(found) = on_path("ccache") {
+        Check::new(Level::Pass, WHAT, found.display().to_string())
+    } else {
+        let fix = if cfg!(target_os = "macos") { "brew install ccache" } else { "install ccache with the system's package manager" };
+        Check::new(Level::Warn, WHAT, "not on PATH: the C and C++ code of dependencies is compiled again in every project").fix(fix)
+    })
+}
+
+fn first_line(version: &str) -> &str {
+    version.lines().next().unwrap_or("?")
+}
+
+/// What a build without `+toolchain` would use, and why.
+fn toolchain(tc: &Result<Toolchain, String>, marker: Option<&Marker>) -> Check {
+    const WHAT: &str = "toolchain";
+    let install = "rustup toolchain install nightly, then build the plugin and run `forge setup`";
+    let tc = match tc {
+        Ok(tc) => tc,
+        Err(why) => return Check::new(Level::Fail, WHAT, why).fix(install),
+    };
+    let name = tc.name().unwrap_or_else(|| tc.rustc.display().to_string());
+    let why = match tc.source {
+        Source::ForgeCargo => "FORGE_CARGO",
+        Source::Argument => "+toolchain",
+        Source::Env => "RUSTUP_TOOLCHAIN",
+        Source::Marker => "pinned by `forge setup`",
+        Source::Plugin => "the one the plugin links against",
+        Source::Nightly => "floating",
+        Source::Rustup => "rustup's choice",
+    };
+    let found = format!("{name} ({why}): {}", first_line(&tc.version));
+    if !tc.nightly() {
+        return Check::new(Level::Fail, WHAT, format!("{found}, not a nightly")).fix(install);
+    }
+    if tc.host() != HOST_TARGET {
+        return Check::new(Level::Fail, WHAT, format!("{found}, for {} instead of {HOST_TARGET}", tc.host())).fix(install);
+    }
+    if (tc.source == Source::Marker && name != "nightly") || tc.source.chosen() {
+        return Check::new(Level::Pass, WHAT, found);
+    }
+    match marker.and_then(|m| m.toolchain.as_deref()) {
+        Some(pinned) if pinned != name => Check::new(Level::Warn, WHAT, format!("{found}; the pinned {pinned} is not installed")).fix(install_hint(pinned)),
+        _ => Check::new(Level::Warn, WHAT, format!("{found}; no pinned toolchain, `rustup update` can disable the plugin")).fix("forge setup"),
+    }
+}
+
+/// The toolchain file rustup would obey in `dir`, and what it asks for.
+fn project_toolchain(dir: &Path) -> Option<(PathBuf, String)> {
+    dir.ancestors().flat_map(|d| [d.join("rust-toolchain"), d.join("rust-toolchain.toml")]).find_map(|file| {
+        let text = fs::read_to_string(&file).ok()?;
+        let channel = match toml_edit::Document::parse(text.as_str()) {
+            Ok(doc) => {
+                let get = |key| doc.get("toolchain").and_then(|t| t.get(key)).and_then(|v| v.as_str()).map(str::to_owned);
+                get("channel").or_else(|| get("path"))?
+            }
+            // The old format: just the name.
+            Err(_) => text.lines().next()?.trim().to_owned(),
+        };
+        Some((file, channel))
+    })
+}
+
+fn project(tc: &Toolchain, dir: &Path) -> Option<Check> {
+    const WHAT: &str = "project";
+    let (file, channel) = project_toolchain(dir)?;
+    let name = tc.name().unwrap_or_default();
+    let found = format!("{} asks for {channel}", file.display());
+    let full = format!("{name}-{HOST_TARGET}");
+    Some(if channel == name || channel == full {
+        Check::new(Level::Pass, WHAT, found)
+    } else {
+        Check::new(Level::Warn, WHAT, format!("{found}; `forge` builds with {}", if name.is_empty() { first_line(&tc.version) } else { &name }))
+            .fix(format!("`forge +{channel} build` uses the project's (with LLVM, unless it is the plugin's rustc)"))
+    })
+}
+
+fn plugin(tc: &Result<Toolchain, String>, plugin: Option<&Path>, marker: Option<&Marker>) -> Check {
+    const WHAT: &str = "plugin";
+    let build = "cargo build --release -p rustc_codegen_forge -p forge-tool && target/release/forge setup   # in Forge's checkout";
+    let Some(plugin) = plugin else {
+        let found = match std::env::var_os("FORGE_BACKEND") {
+            Some(p) => format!("FORGE_BACKEND: {} is not a file", Path::new(&p).display()),
+            None => "not installed: everything is compiled with LLVM".into(),
+        };
+        return Check::new(Level::Fail, WHAT, found).fix(build);
+    };
+    let path = plugin.display();
+    let Ok(tc) = tc else { return Check::new(Level::Fail, WHAT, format!("{path}: no rustc to load it")) };
+    if let Some(why) = front::plugin_mismatch(plugin, tc) {
+        let check = Check::new(Level::Fail, WHAT, format!("{path}: {why}"));
+        return match marker.and_then(|m| m.toolchain.as_deref()) {
+            Some(_) if tc.source.chosen() => check.fix("build without selecting a toolchain (RUSTUP_TOOLCHAIN, FORGE_CARGO) to use the plugin's"),
+            Some(pinned) if Some(pinned) != tc.name().as_deref() => check.fix(install_hint(pinned)),
+            _ => check.fix(build),
+        };
+    }
+    match (front::plugin_links_to(plugin, tc), marker) {
+        (Some(false), _) => Check::new(Level::Fail, WHAT, format!("{path} links against another rustc than its marker says")).fix("forge setup"),
+        (_, Some(_)) => Check::new(Level::Pass, WHAT, format!("{path}, built for this rustc")),
+        (Some(true), None) => Check::new(Level::Warn, WHAT, format!("{path}, built for this rustc, has no marker")).fix("forge setup"),
+        (None, None) => Check::new(Level::Warn, WHAT, format!("{path} does not say which rustc it was built for")).fix("forge setup"),
+    }
+}
+
+fn store_check(root: &Path) -> Check {
+    const WHAT: &str = "store";
+    let path = root.display();
+    let probe = root.join(format!("doctor-{}", std::process::id()));
+    let usable = Store::open(root).and_then(|store| {
+        fs::write(&probe, b"")?;
+        fs::remove_file(&probe)?;
+        Ok(store)
+    });
+    match usable {
+        Ok(store) => {
+            let st = store.status();
+            Check::new(Level::Pass, WHAT, format!("{path}: {} units, {} files ({}), reused {} times", st.units, st.blobs, human(st.blob_bytes), st.hits))
+        }
+        Err(e) => Check::new(Level::Fail, WHAT, format!("cannot write to {path}: {e}")).fix("fix its permissions, or set FORGE_STORE to another directory"),
+    }
+}
+
+/// `forge doctor`. Exits with 1 if the installation is broken.
+pub fn run(args: &[String]) -> i32 {
+    if !args.is_empty() {
+        eprintln!("usage: forge doctor");
+        return 2;
+    }
+    let found = front::find_plugin();
+    let marker = found.as_deref().and_then(Marker::read);
+    let tc = front::find_toolchain(None);
+    let mut checks: Vec<Check> = forge_on_path().into_iter().collect();
+    checks.push(toolchain(&tc, marker.as_ref()));
+    if let (Ok(tc), Ok(dir)) = (&tc, std::env::current_dir()) {
+        checks.extend(project(tc, &dir));
+    }
+    checks.push(plugin(&tc, found.as_deref(), marker.as_ref()));
+    checks.extend(ccache());
+    checks.push(store_check(&Store::default_root()));
+    for check in &checks {
+        let level = match check.level {
+            Level::Pass => "pass",
+            Level::Warn => "warn",
+            Level::Fail => "FAIL",
+        };
+        println!("{level}  {}", check.to_string().replace('\n', "\n      "));
+    }
+    let count = |level| checks.iter().filter(|c| c.level == level).count();
+    let (warned, failed) = (count(Level::Warn), count(Level::Fail));
+    match failed {
+        0 => println!("\nForge works ({warned} warning{}).", if warned == 1 { "" } else { "s" }),
+        _ => println!("\nForge is broken: {failed} failed, {warned} warning{}.", if warned == 1 { "" } else { "s" }),
+    }
+    (failed > 0) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_print_on_one_line_and_the_fix_below() {
+        assert_eq!(Check::new(Level::Pass, "store", "here").to_string(), "store      here");
+        assert_eq!(Check::new(Level::Warn, "ccache", "no").fix("do").to_string(), "ccache     no\n           do");
+    }
+
+    #[test]
+    fn the_nearest_toolchain_file_is_the_project_s() {
+        let dir = store::test_dir("project-toolchain");
+        let inner = dir.join("a/b");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(dir.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"1.90\"\n").unwrap();
+        assert_eq!(project_toolchain(&inner), Some((dir.join("rust-toolchain.toml"), "1.90".into())));
+        fs::write(dir.join("a/rust-toolchain"), "nightly-2026-11-13\n").unwrap();
+        assert_eq!(project_toolchain(&inner), Some((dir.join("a/rust-toolchain"), "nightly-2026-11-13".into())));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

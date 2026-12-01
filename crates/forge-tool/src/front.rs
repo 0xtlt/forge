@@ -331,19 +331,87 @@ fn workspace_manifest<'a>(start: &Path, project: Option<&'a toml_edit::Document<
     nearest
 }
 
-struct Toolchain {
+/// Why a toolchain was taken.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Source {
+    /// `FORGE_CARGO`.
+    ForgeCargo,
+    /// `+toolchain`.
+    Argument,
+    /// `RUSTUP_TOOLCHAIN`.
+    Env,
+    /// The one `forge setup` recorded in the plugin's marker.
+    Marker,
+    /// The installed one the plugin links against.
+    Plugin,
+    /// rustup's floating `nightly`.
+    Nightly,
+    /// Whatever rustup picks here.
+    Rustup,
+}
+
+impl Source {
+    /// The user named this toolchain.
+    pub(crate) fn chosen(self) -> bool {
+        matches!(self, Source::ForgeCargo | Source::Argument | Source::Env)
+    }
+}
+
+pub(crate) struct Toolchain {
     cargo: PathBuf,
-    rustc: PathBuf,
+    pub(crate) rustc: PathBuf,
     /// `rustc -vV`.
-    version: String,
+    pub(crate) version: String,
+    pub(crate) source: Source,
 }
 
 impl Toolchain {
-    fn nightly(&self) -> bool {
+    fn new(cargo: PathBuf, rustc: PathBuf, source: Source) -> Option<Toolchain> {
+        rustc_version(&rustc).map(|version| Toolchain { cargo, rustc, version, source })
+    }
+
+    fn in_dir(dir: &Path, source: Source) -> Option<Toolchain> {
+        let tool = |name: &str| dir.join("bin").join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        Toolchain::new(tool("cargo"), tool("rustc"), source)
+    }
+
+    fn sysroot(&self) -> &Path {
+        self.rustc.parent().and_then(Path::parent).unwrap_or(Path::new(""))
+    }
+
+    /// rustup's name for it, without the host.
+    pub(crate) fn name(&self) -> Option<String> {
+        let dir = self.sysroot();
+        if dir.parent()?.file_name()? != "toolchains" {
+            return None;
+        }
+        let name = dir.file_name()?.to_str()?;
+        Some(name.strip_suffix(HOST_TARGET).and_then(|n| n.strip_suffix('-')).unwrap_or(name).to_owned())
+    }
+
+    /// The name that will still mean this rustc after a `rustup update`:
+    /// `nightly` is named by the date of its channel manifest.
+    fn pinned_name(&self) -> Option<String> {
+        let name = self.name()?;
+        if name != "nightly" {
+            return Some(name);
+        }
+        let manifest = fs::read_to_string(self.sysroot().join("lib/rustlib/multirust-channel-manifest.toml")).unwrap_or_default();
+        let date = manifest.lines().take(10).find_map(|l| l.strip_prefix("date = \"")?.strip_suffix('"'));
+        Some(date.map_or(name, |date| format!("nightly-{date}")))
+    }
+
+    /// Whether this is the rustc whose internals (`rustc_driver-<hash>`) a
+    /// plugin links against.
+    fn has_driver(&self, driver: &str) -> bool {
+        has_driver(self.sysroot(), driver)
+    }
+
+    pub(crate) fn nightly(&self) -> bool {
         self.version.lines().any(|l| l.starts_with("release:") && (l.contains("nightly") || l.contains("dev")))
     }
 
-    fn host(&self) -> &str {
+    pub(crate) fn host(&self) -> &str {
         self.version.lines().find_map(|l| l.strip_prefix("host: ")).unwrap_or("")
     }
 }
@@ -434,34 +502,37 @@ fn rustc_version(rustc: &Path) -> Option<String> {
     Some(v)
 }
 
-/// The toolchain to build with: `+name` if given, else nightly (the Forge
-/// plugin needs it), else whatever rustup would pick here.
-fn find_toolchain(explicit: Option<&str>) -> Result<Toolchain, String> {
-    let make = |cargo: PathBuf, rustc: PathBuf| rustc_version(&rustc).map(|version| Toolchain { cargo, rustc, version });
+/// The toolchain to build with: `+name` if given, else the one the plugin
+/// was installed for, else nightly (the plugin needs it), else whatever
+/// rustup would pick here.
+pub(crate) fn find_toolchain(explicit: Option<&str>) -> Result<Toolchain, String> {
+    find_toolchain_for(explicit, find_plugin().as_deref())
+}
+
+pub(crate) fn rustup_home() -> PathBuf {
+    std::env::var_os("RUSTUP_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".rustup"))
+}
+
+fn find_toolchain_for(explicit: Option<&str>, plugin: Option<&Path>) -> Result<Toolchain, String> {
     if let Some(cargo) = std::env::var_os("FORGE_CARGO").map(PathBuf::from) {
         let rustc = std::env::var_os("FORGE_RUSTC").map(PathBuf::from).unwrap_or_else(|| cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX)));
-        return make(cargo, rustc).ok_or_else(|| "FORGE_CARGO / FORGE_RUSTC do not point to a working toolchain".to_string());
+        return Toolchain::new(cargo, rustc, Source::ForgeCargo).ok_or_else(|| "FORGE_CARGO / FORGE_RUSTC do not point to a working toolchain".to_string());
     }
-    let rustup_home = std::env::var_os("RUSTUP_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".rustup"));
     // Like rustup itself, an explicit `+toolchain` wins, then RUSTUP_TOOLCHAIN.
     // Without this, a newer `nightly-<host>` directory installed next to a
     // pinned nightly would silently replace the rustc the plugin was built for.
-    // The plugin needs a nightly, so a stable selection keeps the nightly default.
+    // The plugin needs a nightly, so a stable selection keeps the default.
     let from_env = std::env::var("RUSTUP_TOOLCHAIN").ok().filter(|name| name.contains("nightly"));
-    find_rustup_toolchain(&rustup_home, explicit.or(from_env.as_deref()))
+    let selected = explicit.map(|n| (n, Source::Argument)).or(from_env.as_deref().map(|n| (n, Source::Env)));
+    find_rustup_toolchain(&rustup_home(), selected, plugin)
 }
 
-fn find_rustup_toolchain(rustup_home: &Path, selected: Option<&str>) -> Result<Toolchain, String> {
-    let make = |cargo: PathBuf, rustc: PathBuf| rustc_version(&rustc).map(|version| Toolchain { cargo, rustc, version });
-    let direct = |name: &str| {
-        let host = HOST_TARGET;
-        [format!("{name}-{host}"), name.to_string()].into_iter().find_map(|dir| {
-            let bin = rustup_home.join("toolchains").join(dir).join("bin");
-            let tool = |name: &str| bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-            make(tool("cargo"), tool("rustc"))
-        })
+fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, plugin: Option<&Path>) -> Result<Toolchain, String> {
+    let direct = |name: &str, source: Source| {
+        [format!("{name}-{HOST_TARGET}"), name.to_string()].into_iter()
+            .find_map(|dir| Toolchain::in_dir(&rustup_home.join("toolchains").join(dir), source))
     };
-    let via_rustup = |name: Option<&str>| {
+    let via_rustup = |name: Option<&str>, source: Source| {
         let which = |tool: &str| {
             let mut c = Command::new(proxy("rustup"));
             c.args(["which", tool]);
@@ -471,17 +542,75 @@ fn find_rustup_toolchain(rustup_home: &Path, selected: Option<&str>) -> Result<T
             let out = c.output().ok().filter(|o| o.status.success())?;
             Some(PathBuf::from(String::from_utf8(out.stdout).ok()?.trim()))
         };
-        make(which("cargo")?, which("rustc")?)
+        Toolchain::new(which("cargo")?, which("rustc")?, source)
     };
-    match selected {
-        Some(name) => direct(name).or_else(|| via_rustup(Some(name))).ok_or_else(|| format!("toolchain `{name}` not found")),
-        None => direct("nightly").or_else(|| via_rustup(None)).ok_or_else(|| "no Rust toolchain found (is rustup installed?)".to_string()),
+    if let Some((name, source)) = selected {
+        return direct(name, source).or_else(|| via_rustup(Some(name), source)).ok_or_else(|| format!("toolchain `{name}` not found"));
     }
+    // Only if it is installed (no rustup, which would install it): the
+    // plugin's rustc stays there when `rustup update` replaces `nightly`.
+    let pinned = plugin.and_then(Marker::read).and_then(|m| m.toolchain);
+    if let Some(tc) = pinned.and_then(|name| direct(&name, Source::Marker)) {
+        return Ok(tc);
+    }
+    let tc = direct("nightly", Source::Nightly).or_else(|| via_rustup(None, Source::Rustup));
+    // A plugin without such a marker, or whose toolchain has another name now.
+    if let Some(plugin) = plugin
+        && tc.as_ref().is_none_or(|tc| plugin_mismatch(plugin, tc).is_some())
+        && let Some(tc) = plugin_driver(plugin).and_then(|driver| toolchain_with_driver(rustup_home, &driver))
+    {
+        return Ok(tc);
+    }
+    tc.ok_or_else(|| "no Rust toolchain found (is rustup installed?)".to_string())
+}
+
+/// The installed toolchain that has `driver`, under the name that lasts.
+fn toolchain_with_driver(rustup_home: &Path, driver: &str) -> Option<Toolchain> {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(rustup_home.join("toolchains")).ok()?.flatten().map(|e| e.path()).collect();
+    dirs.retain(|dir| has_driver(dir, driver));
+    dirs.sort_by_key(|dir| {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        (!name.starts_with("nightly-2"), name)
+    });
+    dirs.iter().find_map(|dir| Toolchain::in_dir(dir, Source::Plugin))
+}
+
+fn has_driver(sysroot: &Path, driver: &str) -> bool {
+    // (The DLL is in `bin`.)
+    ["lib", "bin"].iter().filter_map(|d| fs::read_dir(sysroot.join(d)).ok()).flat_map(|rd| rd.flatten())
+        .any(|e| e.file_name().to_string_lossy().contains(driver))
+}
+
+/// The compiler library the plugin links against, `rustc_driver-<hash>`: the
+/// hash is another one in every build of rustc.
+fn plugin_driver(plugin: &Path) -> Option<String> {
+    const PREFIX: &[u8] = b"rustc_driver-";
+    let data = fs::read(plugin).ok()?;
+    memchr::memmem::find_iter(&data, PREFIX).find_map(|at| {
+        let hash = data.get(at + PREFIX.len()..)?.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+        (hash >= 8).then(|| String::from_utf8_lossy(&data[at..at + PREFIX.len() + hash]).into_owned())
+    })
+}
+
+/// Why `plugin` does not load into the rustc of `tc`.
+pub(crate) fn plugin_mismatch(plugin: &Path, tc: &Toolchain) -> Option<String> {
+    let line = |v: &str| v.lines().next().unwrap_or("?").to_string();
+    match Marker::read(plugin) {
+        Some(m) => (!m.built_for(tc)).then(|| format!("the Forge plugin was built for `{}`, not `{}`", line(&m.version), line(&tc.version))),
+        None => plugin_driver(plugin).filter(|driver| !tc.has_driver(driver))
+            .map(|driver| format!("the Forge plugin was built for another rustc ({driver}) than `{}`", line(&tc.version))),
+    }
+}
+
+/// [`plugin_mismatch`], whatever the marker says. None: the plugin does not
+/// say what it links against.
+pub(crate) fn plugin_links_to(plugin: &Path, tc: &Toolchain) -> Option<bool> {
+    plugin_driver(plugin).map(|driver| tc.has_driver(&driver))
 }
 
 /// The Forge plugin: `FORGE_BACKEND`, next to the `forge` binary, or where
 /// `forge setup` put it.
-fn find_plugin() -> Option<PathBuf> {
+pub(crate) fn find_plugin() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("FORGE_BACKEND").map(PathBuf::from) {
         return p.is_file().then_some(p);
     }
@@ -544,6 +673,42 @@ impl ConfigPlace {
 fn config_file(dir: &Path) -> PathBuf {
     let legacy = dir.join("config");
     if legacy.exists() { legacy } else { dir.join("config.toml") }
+}
+
+/// What `forge setup` writes next to the plugin: `rustc -vV` of the rustc it
+/// was built for (the commit is in there), and rustup's name for that
+/// toolchain as a last line, `toolchain: nightly-2026-11-13`. Older markers,
+/// and those of a toolchain that is not rustup's, have no such line.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Marker {
+    pub(crate) version: String,
+    pub(crate) toolchain: Option<String>,
+}
+
+impl Marker {
+    pub(crate) fn read(plugin: &Path) -> Option<Marker> {
+        fs::read_to_string(version_marker(plugin)).ok().map(|text| Marker::parse(&text))
+    }
+
+    fn parse(text: &str) -> Marker {
+        let name = |l: &str| l.strip_prefix("toolchain:").map(|n| n.trim().to_owned());
+        Marker {
+            version: text.lines().filter(|l| name(l).is_none()).flat_map(|l| [l, "\n"]).collect(),
+            toolchain: text.lines().find_map(name).filter(|n| !n.is_empty()),
+        }
+    }
+
+    fn to_text(&self) -> String {
+        let mut text = format!("{}\n", self.version.trim_end());
+        if let Some(name) = &self.toolchain {
+            text += &format!("toolchain: {name}\n");
+        }
+        text
+    }
+
+    fn built_for(&self, tc: &Toolchain) -> bool {
+        self.version.trim_end().lines().eq(tc.version.trim_end().lines())
+    }
 }
 
 /// Cargo resolves config from its invocation directory, regardless of --manifest-path.
@@ -650,20 +815,38 @@ fn query_targets(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace) -> Resu
     }
 }
 
+/// Why a build is LLVM's.
+#[derive(Debug, PartialEq, Eq)]
+enum Llvm {
+    /// Nothing to generate.
+    NoCode,
+    /// The user asked for it, or the target is not one of Forge's.
+    Expected(String),
+    /// The plugin is missing or not this rustc's: `forge doctor`.
+    Broken(String),
+}
+
+impl From<String> for Llvm {
+    fn from(why: String) -> Llvm {
+        Llvm::Expected(why)
+    }
+}
+
 /// The backend and effective target list for this build, or why LLVM is used.
-fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathBuf, Vec<String>), String> {
+fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathBuf, Vec<String>), Llvm> {
     if args.llvm {
-        return Err("--llvm".into());
+        return Err(Llvm::Expected("--llvm".into()));
     }
     match kind {
         Kind::Codegen | Kind::Tests => {}
-        _ => return Err(String::new()),
+        _ => return Err(Llvm::NoCode),
     }
+    let toolchain = |why: String| if tc.source.chosen() { Llvm::Expected(why) } else { Llvm::Broken(why) };
     if !tc.nightly() {
-        return Err("the Forge backend needs a nightly toolchain".into());
+        return Err(toolchain("the Forge backend needs a nightly toolchain".into()));
     }
     if tc.host() != HOST_TARGET {
-        return Err(format!("the Forge plugin requires a {HOST_TARGET} host (host is {})", tc.host()));
+        return Err(toolchain(format!("the Forge plugin requires a {HOST_TARGET} host (host is {})", tc.host())));
     }
     let mut targets = effective_targets(args, tc)?;
     for t in &mut targets {
@@ -674,19 +857,16 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathB
     if targets.iter().map(String::as_str).chain(targets.is_empty().then_some(tc.host())).any(|t| t == "x86_64-pc-windows-gnu")
         && !crate::wrapper::supported_target("x86_64-pc-windows-gnu")
     {
-        return Err("enable the experimental x64 Windows backend with FORGE_EXPERIMENTAL_WINDOWS=1".into());
+        return Err(Llvm::Expected("enable the experimental x64 Windows backend with FORGE_EXPERIMENTAL_WINDOWS=1".into()));
     }
     if let Some(t) = targets.iter().find(|t| !crate::wrapper::supported_target(t)) {
-        return Err(format!("the Forge backend only targets {} (not {t})", FORGE_TARGETS.join(", ")));
+        return Err(Llvm::Expected(format!("the Forge backend only targets {} (not {t})", FORGE_TARGETS.join(", "))));
     }
-    let plugin = find_plugin().ok_or_else(|| format!("Forge backend plugin not found (set FORGE_BACKEND=<path to {PLUGIN}> or run `forge setup`)"))?;
+    let plugin = find_plugin().ok_or_else(|| Llvm::Broken("the Forge plugin is missing".into()))?;
     // The plugin links against rustc's internals: it only loads into the
     // exact rustc it was built for.
-    if let Ok(built_for) = fs::read_to_string(version_marker(&plugin))
-        && built_for != tc.version
-    {
-        let line = |v: &str| v.lines().next().unwrap_or("?").to_string();
-        return Err(format!("the Forge plugin was built for `{}`, not `{}` (rebuild it and run `forge setup`)", line(&built_for), line(&tc.version)));
+    if let Some(why) = plugin_mismatch(&plugin, tc) {
+        return Err(Llvm::Broken(why));
     }
     Ok((plugin, targets))
 }
@@ -720,6 +900,20 @@ fn build_std_args(parsed: &CargoArgs, tc: &Toolchain, targets: &[String]) -> Res
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     args.splice(end..end, extra);
     Ok(args)
+}
+
+/// The line that says a whole build is LLVM's because the installation is
+/// broken.
+fn broken_warning(why: &str) -> String {
+    format!("forge: warning: {why}: compiling everything with LLVM (`forge doctor` says what is wrong, `forge setup` installs the plugin again)")
+}
+
+/// `__FORGE_THREADS` (or `__FORGE_LLVM_THREADS`) for this build: none,
+/// rustc's default. `threads` is the mode's number, or `FORGE_THREADS`'s when
+/// that is set (`asked`). A build LLVM got by accident does not pay for the
+/// parallel frontend too.
+fn frontend_threads(threads: usize, asked: bool, broken: bool) -> Option<usize> {
+    if broken && !asked { Some(1) } else { (threads > 1).then_some(threads) }
 }
 
 /// The line that says a crate is compiled with LLVM because the Forge
@@ -1136,6 +1330,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // The store, the compiler and the plugin whose host code can go back
     // to LLVM during the build (`wrapper::host_generation`).
     let mut host_state = None;
+    let mut broken = false;
     match choose_backend(parsed, kind, &tc) {
         Ok((plugin, targets)) => {
             // Cargo omits --target for build scripts and their host dependencies.
@@ -1245,9 +1440,15 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 }
             }
         }
-        Err(why) => {
-            if !why.is_empty() {
-                note(&format!("compiling with LLVM: {why}"));
+        Err(llvm) => {
+            match &llvm {
+                Llvm::NoCode => {}
+                Llvm::Expected(why) => note(&format!("compiling with LLVM: {why}")),
+                // Even with --quiet.
+                Llvm::Broken(why) => {
+                    eprintln!("{}", broken_warning(why));
+                    broken = true;
+                }
             }
             cmd.env_remove("__FORGE_BACKEND").env_remove("__FORGE_BACKEND_ID");
         }
@@ -1262,12 +1463,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // 19-26% less wall time for 13-24% more CPU with 4 threads, which is why
     // only `max` has 4 (see `power.rs`). rustc takes the extra threads from
     // its jobserver, so the machine is not oversubscribed.
+    let asked = std::env::var("FORGE_THREADS").is_ok_and(|v| !v.is_empty());
     for (name, threads) in [("__FORGE_THREADS", budget.threads), ("__FORGE_LLVM_THREADS", budget.llvm_threads)] {
-        if tc.nightly() && threads > 1 {
-            cmd.env(name, threads.to_string());
-        } else {
-            cmd.env_remove(name);
-        }
+        match frontend_threads(threads, asked, broken).filter(|_| tc.nightly()) {
+            Some(threads) => cmd.env(name, threads.to_string()),
+            None => cmd.env_remove(name),
+        };
     }
     // Every build of the machine shares its cores. A number of jobs the user
     // asked for is theirs to have, if it is more than the mode's.
@@ -1291,7 +1492,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         cmd.env("__FORGE_CLAMP", "1");
     }
     if std::env::var_os("FORGE_VERBOSE").is_some() {
-        note(&format!("{} jobs, {} front-end thread(s){}", jobs.count, budget.threads, if clamp { ", utility QoS" } else { "" }));
+        note(&format!("{} jobs, {} front-end thread(s){}", jobs.count, frontend_threads(budget.threads, asked, broken).unwrap_or(1), if clamp { ", utility QoS" } else { "" }));
     }
     // A unit LLVM links was found here by an earlier build (see below):
     // the libraries keep their native code.
@@ -1579,7 +1780,7 @@ pub fn du_cmd(args: &[String]) -> i32 {
 }
 
 /// `forge setup [--backend PATH]`: installs the plugin (and this binary)
-/// under `~/.forge`, and records the rustc it was built for.
+/// under `~/.forge`, and records the toolchain it was built for.
 pub fn setup_cmd(args: &[String]) -> i32 {
     let explicit = match args {
         [] => None,
@@ -1590,16 +1791,31 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         }
     };
     let Some(plugin) = explicit.or_else(find_plugin) else {
-        eprintln!("forge: {PLUGIN} not found. Build it with\n  cargo +nightly build --release -p rustc_codegen_forge\nand pass --backend <path>.");
+        eprintln!("forge: {PLUGIN} not found. Build it in Forge's checkout with\n  cargo build --release -p rustc_codegen_forge\nand pass --backend <path>.");
         return 1;
     };
-    let tc = match find_toolchain(None) {
+    // What the plugin links against decides: the marker must not name the
+    // toolchain of another rustc, whatever is selected here.
+    let mut tc = find_toolchain_for(None, Some(&plugin));
+    if let Some(driver) = plugin_driver(&plugin)
+        && !tc.as_ref().is_ok_and(|tc| tc.has_driver(&driver))
+    {
+        match toolchain_with_driver(&rustup_home(), &driver) {
+            Some(found) => tc = Ok(found),
+            None => {
+                eprintln!("forge: {} was built for a rustc that is not installed ({driver}). Install its toolchain, or build the plugin again.", plugin.display());
+                return 1;
+            }
+        }
+    }
+    let tc = match tc {
         Ok(tc) if tc.nightly() => tc,
         _ => {
-            eprintln!("forge: the Forge backend needs the nightly toolchain (rustup toolchain install nightly)");
+            eprintln!("forge: the Forge backend needs a nightly toolchain (rustup toolchain install nightly)");
             return 1;
         }
     };
+    let marker = Marker { version: tc.version.clone(), toolchain: tc.pinned_name() };
     let home = store::forge_home();
     let dest = home.join("backend").join(PLUGIN);
     let bin_dir = home.join("bin");
@@ -1608,16 +1824,28 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         fs::create_dir_all(home.join("backend"))?;
         fs::create_dir_all(&bin_dir)?;
         install_binary(&plugin, &dest)?;
-        fs::write(version_marker(&dest), &tc.version)?;
+        // Replaced in one go: a build that runs now reads one or the other.
+        let tmp = version_marker(&dest).with_added_extension(std::process::id().to_string());
+        fs::write(&tmp, marker.to_text())?;
+        fs::rename(&tmp, version_marker(&dest))?;
         install_binary(&std::env::current_exe()?, &bin)
     };
     if let Err(e) = step() {
         eprintln!("forge: setup failed: {e}");
         return 1;
     }
-    println!("backend  {}\n         for {}", dest.display(), tc.version.lines().next().unwrap_or(""));
-    println!("forge    {}  (add {} to PATH)", bin.display(), bin_dir.display());
-    println!("store    {}", Store::default_root().display());
+    println!("backend    {}\n           for {}", dest.display(), tc.version.lines().next().unwrap_or(""));
+    match &marker.toolchain {
+        Some(name) if tc.name().as_ref() == Some(name) => println!("toolchain  {name}"),
+        // `nightly`, for now.
+        Some(name) => println!("toolchain  {name}, not installed under that name: `rustup update` would replace it\n           {}", crate::doctor::install_hint(name)),
+        None => println!("toolchain  {} (not rustup's)", tc.rustc.display()),
+    }
+    println!("forge      {}", bin.display());
+    for check in [crate::doctor::forge_on_path(), crate::doctor::ccache()].into_iter().flatten() {
+        println!("{check}");
+    }
+    println!("store      {}", Store::default_root().display());
     0
 }
 
@@ -1672,12 +1900,85 @@ mod tests {
             fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
             fs::write(bin.join("cargo"), "").unwrap();
         }
-        let pinned = find_rustup_toolchain(&home, Some("nightly-2026-11-13")).unwrap();
+        let select = |name| find_rustup_toolchain(&home, Some((name, Source::Argument)), None).unwrap();
+        let pinned = select("nightly-2026-11-13");
         assert!(pinned.version.contains("release: 1.101.0-nightly"), "{}", pinned.version);
         let full = format!("nightly-2026-11-13-{HOST_TARGET}");
-        assert!(find_rustup_toolchain(&home, Some(&full)).unwrap().version.contains("1.101.0"));
-        assert!(find_rustup_toolchain(&home, None).unwrap().version.contains("1.102.0"));
+        assert!(select(&full).version.contains("1.101.0"));
+        assert!(find_rustup_toolchain(&home, None, None).unwrap().version.contains("1.102.0"));
+
+        // The plugin's toolchain, under its full name or not, comes before a
+        // newer `nightly`, and after a selected one.
+        let plugin = home.join(PLUGIN);
+        fs::write(&plugin, "plugin").unwrap();
+        let mark = |toolchain: Option<&str>| {
+            let marker = Marker { version: pinned.version.clone(), toolchain: toolchain.map(str::to_owned) };
+            fs::write(version_marker(&plugin), marker.to_text()).unwrap();
+        };
+        let default = || find_rustup_toolchain(&home, None, Some(&plugin)).unwrap();
+        for name in ["nightly-2026-11-13", &full] {
+            mark(Some(name));
+            let tc = default();
+            assert_eq!((tc.source, tc.name().as_deref()), (Source::Marker, Some("nightly-2026-11-13")));
+            assert_eq!(plugin_mismatch(&plugin, &tc), None);
+        }
+        let nightly = find_rustup_toolchain(&home, Some(("nightly", Source::Env)), Some(&plugin)).unwrap();
+        assert_eq!(nightly.source, Source::Env);
+        assert!(plugin_mismatch(&plugin, &nightly).unwrap().contains("built for `rustc 1.101.0-nightly`, not `rustc 1.102.0-nightly`"));
+        // Not installed, or an older marker: `nightly`.
+        for name in [Some("nightly-2026-11-01"), None] {
+            mark(name);
+            assert_eq!(default().source, Source::Nightly);
+        }
+        // Unless the plugin says which rustc it links against.
+        let lib = pinned.sysroot().join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("librustc_driver-0123456789abcdef.dylib"), "").unwrap();
+        fs::write(&plugin, b"rustc_driver-x \0@rpath/librustc_driver-0123456789abcdef.dylib\0").unwrap();
+        assert_eq!((default().source, default().name().as_deref()), (Source::Plugin, Some("nightly-2026-11-13")));
+        fs::remove_file(version_marker(&plugin)).unwrap();
+        assert_eq!(default().source, Source::Plugin);
+        assert!(plugin_mismatch(&plugin, &nightly).unwrap().contains("rustc_driver-0123456789abcdef"));
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn markers_name_the_toolchain_and_the_older_ones_still_read() {
+        let version = "rustc 1.102.0-nightly (8eb778d04 2026-11-12)\ncommit-hash: 8eb778d04094\nhost: h\n";
+        let marker = Marker { version: version.into(), toolchain: Some("nightly-2026-11-13".into()) };
+        assert_eq!(marker.to_text(), format!("{version}toolchain: nightly-2026-11-13\n"));
+        assert_eq!(Marker::parse(&marker.to_text()), marker);
+        assert_eq!(Marker::parse(version), Marker { version: version.into(), toolchain: None });
+        assert_eq!(Marker::parse(&format!("{version}toolchain:\n")).toolchain, None);
+        let tc = |version: &str| Toolchain { cargo: PathBuf::new(), rustc: PathBuf::new(), version: version.into(), source: Source::Nightly };
+        assert!(marker.built_for(&tc(version)));
+        assert!(!marker.built_for(&tc(&version.replace("8eb778d04094", "6181cc4f077f"))));
+    }
+
+    #[test]
+    fn a_floating_nightly_is_recorded_under_its_date() {
+        let home = store::test_dir("nightly-date");
+        let dir = home.join("toolchains").join(format!("nightly-{HOST_TARGET}"));
+        fs::create_dir_all(dir.join("lib/rustlib")).unwrap();
+        let tc = Toolchain { cargo: PathBuf::new(), rustc: dir.join("bin/rustc"), version: String::new(), source: Source::Nightly };
+        assert_eq!(tc.pinned_name().as_deref(), Some("nightly"));
+        fs::write(dir.join("lib/rustlib/multirust-channel-manifest.toml"), "manifest-version = \"2\"\ndate = \"2026-11-29\"\n").unwrap();
+        assert_eq!(tc.pinned_name().as_deref(), Some("nightly-2026-11-29"));
+        assert_eq!(tc.name().as_deref(), Some("nightly"));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_build_llvm_got_by_accident_has_one_frontend_thread() {
+        assert_eq!(frontend_threads(4, false, false), Some(4));
+        assert_eq!(frontend_threads(4, false, true), Some(1));
+        assert_eq!(frontend_threads(1, false, true), Some(1));
+        assert_eq!(frontend_threads(6, true, true), Some(6));
+        assert_eq!(frontend_threads(1, true, true), None);
+        assert_eq!(frontend_threads(1, true, false), None);
+        assert_eq!(frontend_threads(1, false, false), None);
+        let warning = broken_warning("the Forge plugin is missing");
+        assert!(warning.contains("forge doctor") && warning.contains("forge setup") && !warning.contains('\n'));
     }
 
     #[test]
@@ -1904,7 +2205,7 @@ mod tests {
 
     #[test]
     fn build_std_adds_the_flag_and_a_target() {
-        let tc = Toolchain { cargo: "/tc/bin/cargo".into(), rustc: "/tc/bin/rustc".into(), version: "host: aarch64-apple-darwin\n".into() };
+        let tc = Toolchain { cargo: "/tc/bin/cargo".into(), rustc: "/tc/bin/rustc".into(), version: "host: aarch64-apple-darwin\n".into(), source: Source::Nightly };
         // No rust-src in that toolchain.
         assert!(build_std_args(&parse("build --release"), &tc, &[]).is_err());
         let dir = std::env::temp_dir().join(format!("forge-build-std-{}", std::process::id()));

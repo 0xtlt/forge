@@ -14,14 +14,14 @@ and rustc frontend are target-independent; a new target is a new
 ## Use it
 
 ```sh
-# 1. build the plugin (needs the nightly in rust-toolchain.toml + rustc-dev)
-~/.cargo/bin/cargo +nightly build --release -p rustc_codegen_forge
+# 1. build the plugin (rust-toolchain.toml pins the nightly; rustup installs it)
+~/.cargo/bin/cargo build --release -p rustc_codegen_forge
 
 # 2. build any crate with it (panic=unwind, cargo's default, works on
 #    aarch64-apple-darwin and aarch64-unknown-linux-gnu; -Cpanic=abort gives
 #    the fastest code, see "Unwinding")
 RUSTFLAGS="-Zcodegen-backend=$PWD/target/release/librustc_codegen_forge.dylib" \
-  cargo +nightly build --release --target aarch64-apple-darwin
+  cargo +nightly-2026-11-13 build --release --target aarch64-apple-darwin
 ```
 
 Passing `--target` keeps build scripts and proc-macros on LLVM (they run
@@ -50,7 +50,7 @@ On an Apple Silicon Mac, install the target's Xcode SDK and the matching
 Rust standard library for the nightly used to build the plugin. For iOS:
 
 ```sh
-rustup target add --toolchain nightly aarch64-apple-ios aarch64-apple-ios-sim
+rustup target add --toolchain nightly-2026-11-13 aarch64-apple-ios aarch64-apple-ios-sim
 IPHONEOS_DEPLOYMENT_TARGET=17.2 forge build --release --target aarch64-apple-ios
 IPHONEOS_DEPLOYMENT_TARGET=17.2 forge build --release --target aarch64-apple-ios-sim
 ```
@@ -99,7 +99,7 @@ Install the Android NDK on the build host and set `ANDROID_NDK_BIN` to the
 NDK's `toolchains/llvm/prebuilt/<host-tag>/bin` directory.
 
 ```sh
-rustup target add --toolchain nightly aarch64-linux-android
+rustup target add --toolchain nightly-2026-11-13 aarch64-linux-android
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_BIN/aarch64-linux-android29-clang"
 forge build --release --target aarch64-linux-android
 ```
@@ -130,8 +130,9 @@ exactly as they do with cargo. What it adds:
   `forge` build of the machine (see "Power and CPU use").
 
 ```sh
-~/.cargo/bin/cargo +nightly build --release -p rustc_codegen_forge -p forge-tool
-target/release/forge setup        # plugin + forge -> ~/.forge; then add ~/.forge/bin to PATH
+~/.cargo/bin/cargo build --release -p rustc_codegen_forge -p forge-tool
+target/release/forge setup        # plugin + forge -> ~/.forge, and what is left to do (PATH, ccache)
+forge doctor                      # is the installation sound?
 
 forge build --release             # in any Rust project, instead of cargo
 forge run / test / check / clippy / doc / install / bench ...
@@ -318,8 +319,35 @@ part of the program too, each crate keeping its own optimization level
 | everything else: `clean`, `fmt`, `metadata`, `tree`, `add`, `update`, `new`, `vendor`, aliases, third-party `cargo-*` ... | `cargo <args>`, unchanged |
 
 Every flag goes to cargo as given; `forge +toolchain ...` works like cargo's.
-The commands that compile use the nightly toolchain (the plugin needs it)
-unless `+toolchain` says otherwise.
+The commands that compile use the toolchain the plugin was built for unless
+`+toolchain` says otherwise (see "The toolchain" below).
+
+**The toolchain.** The plugin only loads into the rustc it was built for.
+`forge setup` finds that rustc among the installed toolchains (by the
+`rustc_driver` library the plugin links against) and records it next to the
+plugin, in `~/.forge/backend/librustc_codegen_forge.rustc-version`: the
+output of `rustc -vV`, commit included, and a last line with rustup's name
+for the toolchain, `toolchain: nightly-2026-11-13`. A floating `nightly` is
+recorded under the date of its channel. A build then uses the first of:
+
+1. `FORGE_CARGO` / `FORGE_RUSTC`;
+2. `forge +toolchain ...`;
+3. `RUSTUP_TOOLCHAIN`, when it names a nightly;
+4. the toolchain of the marker, if it is installed, so that a `rustup
+   update` does not disable the plugin;
+5. `nightly`, or the installed toolchain the plugin links against when
+   `nightly` is another rustc;
+6. what rustup picks in this directory.
+
+Cross-compilation targets go to that toolchain: `rustup target add
+--toolchain nightly-2026-11-13 ...`.
+
+**`forge doctor`** checks the installation and says how to fix it, one
+`pass`, `warn` or `FAIL` line per check: `forge` on `PATH`, the toolchain a
+build here gets (and the project's `rust-toolchain.toml`, when it has one),
+the plugin and whether it is that rustc's, `ccache`, and the store. It exits
+with 1 when something failed (no plugin, one built for another rustc, no
+usable toolchain, a store that cannot be written); warnings do not count.
 
 **`forge install --path DIR`** is `forge build --release` of that package
 and a copy of its binaries into `<root>/bin`: the project's `Cargo.lock`,
@@ -350,7 +378,12 @@ stay on LLVM.
 
 **When LLVM is used instead**, with a one-line reason: `--llvm`,
 a toolchain that is not nightly, an unsupported target, or a missing plugin
-(or one built for another rustc). The wrapper accepts Apple Arm64 macOS,
+(or one built for another rustc). When that is the installation's fault
+(the plugin is missing or another rustc's, or no nightly was found), the
+line is a `forge: warning:` that points to `forge doctor`, printed even with
+`--quiet`, and the frontend gets one thread (`-Zthreads=1`) unless
+`FORGE_THREADS` is set: a build nobody meant for LLVM does not burn the CPU
+time of the parallel frontend too. The wrapper accepts Apple Arm64 macOS,
 the eight Apple device and simulator targets above, and Linux GNU on
 Arm64 and x86-64. Per
 crate: proc-macros, build scripts and their dependencies (they run inside
@@ -708,7 +741,7 @@ missing; `gc`.
   project (a `-sys` crate still compiles its C code per project).
 * Workspace crates are not shared between checkouts, and their dev builds
   (incremental) are not stored.
-* `forge` builds with nightly even if the project pins another toolchain
+* `forge` builds with the plugin's nightly even if the project pins another toolchain
   (`forge +stable build` uses it, with LLVM).
 * The parallel frontend is a nightly feature; `FORGE_THREADS=1` turns it
   off.
@@ -1368,7 +1401,7 @@ bench/compile.py --crate bench/realworld --run-args
 tests/run_forge_cargo.sh target/release/forge target/release/librustc_codegen_forge.dylib   # forge as cargo, end to end
 tests/run_forge_lazy_libs.sh target/release/forge target/release/librustc_codegen_forge.dylib   # libraries without native code
 bench/forge_cargo.py --forge target/release/forge --plugin target/release/librustc_codegen_forge.dylib
-CARGO_TARGET_DIR=target-backend-nightly ~/.cargo/bin/cargo +nightly test --release \
+CARGO_TARGET_DIR=target-backend-nightly ~/.cargo/bin/cargo test --release \
   -p forge-ir -p forge-opt -p forge-interp -p forge-codegen -p forge-aarch64 -p forge-object -p forge
 ```
 
@@ -1382,7 +1415,7 @@ host and an arm64 Linux container links and runs (Docker's VM is
 linux/arm64 on Apple silicon, so timings are native):
 
 ```sh
-rustup target add aarch64-unknown-linux-gnu --toolchain nightly
+rustup target add aarch64-unknown-linux-gnu --toolchain nightly-2026-11-13
 scripts/linux/test-e2e.sh                       # IR end-to-end tests, linked and run in the container
 scripts/linux/compare.py --dir tests/rust       # same output as LLVM
 scripts/linux/compare.py                        # the 10 benchmarks: output, runtime, compile time
@@ -1434,7 +1467,7 @@ local-exec), `.eh_frame` built from the frame description, `panic=unwind`
 silicon, so timings are indicative only):
 
 ```sh
-rustup target add x86_64-unknown-linux-gnu --toolchain nightly
+rustup target add x86_64-unknown-linux-gnu --toolchain nightly-2026-11-13
 export FORGE_LINUX_ARCH=amd64
 scripts/linux/test-e2e.sh                       # IR end-to-end tests
 scripts/linux/compare.py --dir tests/rust       # same output as LLVM (-Copt-level 0, 1, 3)
@@ -1494,7 +1527,7 @@ To execute the IR ABI and generated-program suites, set
 `FORGE_EXPERIMENTAL_WINDOWS=1`, `FORGE_TEST_TRIPLE=aarch64-pc-windows-msvc`, `FORGE_TEST_CC` to a Clang
 command that links Windows ARM64 C programs, and `FORGE_TEST_RUNNER` to
 the PE runner when cross-compiling. Run
-`cargo +nightly test --release -p forge --test e2e_abi --test e2e_progen`.
+`cargo test --release -p forge --test e2e_abi --test e2e_progen`.
 Each generated case starts in a fresh process. The Windows driver records
 breakpoint and illegal-instruction exceptions as traps for comparison
 with Forge’s interpreter.
