@@ -948,12 +948,13 @@ fn tree_hash(dir: &Path) -> Option<String> {
 /// `-sys` crate gets its `-L native=` directory. `memo` is the build's
 /// directory of answers. An answer is named after the directory and the
 /// identity, size and times of everything below it, so a change of any file
-/// asks for another one.
+/// asks for another one. Only where files have an identity and a change
+/// time: a size and a modification time alone do not tell a file from another.
 fn memoized_tree_hash(dir: &Path, memo: Option<&Path>) -> Option<String> {
     let dir = fs::canonicalize(dir).ok()?;
     let started = SystemTime::now();
     let entries = tree_entries(&dir)?;
-    let memo = memo.map(|memo| memo.join(format!("tree-{}", tree_stamp(&dir, &entries))));
+    let memo = memo.filter(|_| cfg!(unix)).map(|memo| memo.join(format!("tree-{}", tree_stamp(&dir, &entries))));
     if let Some(text) = memo.as_ref().and_then(|file| fs::read_to_string(file).ok())
         && text.len() == 64
     {
@@ -3948,6 +3949,7 @@ mod tests {
         assert_eq!(tree_hash(&out), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn tree_hash_is_remembered_until_a_file_changes() {
         let dir = store::test_dir("tree-memo");
@@ -3971,9 +3973,7 @@ mod tests {
         let file = native.join("sub/libb.a");
         let modified = fs::metadata(&file).unwrap().modified().unwrap();
         fs::write(&file, "c").unwrap();
-        if cfg!(unix) {
-            fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
-        }
+        fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
         let second = memoized_tree_hash(&native, Some(&memo)).unwrap();
         assert_ne!(second, planted);
         assert_ne!(second, first);
@@ -3990,6 +3990,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn unit_keys_share_one_hash_of_a_native_directory() {
         let mut f = Fixture::new("tree-memo-key");

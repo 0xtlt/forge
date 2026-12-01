@@ -26,6 +26,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::front;
 use crate::store::{self, Method};
@@ -202,10 +203,13 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
         return Err(format!("{} has no dependency that can be reused", source_target.display()));
     }
 
-    let staging = workspace.join(format!(".forge-seed-{}", std::process::id()));
+    // Another machine or container can have this process id in the same
+    // directory. Only a directory made here is removed below.
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let staging = workspace.join(format!(".forge-seed-{}-{nanos}", std::process::id()));
+    fs::create_dir(&staging).map_err(|e| format!("cannot create {}: {e}", staging.display()))?;
     let mut total = Copied::default();
     let result = (|| -> io::Result<()> {
-        fs::create_dir(&staging)?;
         for unit in &keep {
             for piece in &unit.pieces {
                 let Ok(rel) = piece.strip_prefix(&real) else { continue };
@@ -283,12 +287,17 @@ fn cargo_homes() -> Vec<PathBuf> {
 }
 
 /// Cargo's locks of every profile: no build runs while its files are copied
-/// or replaced.
+/// or replaced. A build that has only begun has its lock and nothing else that
+/// tells a profile, so every directory one could be in is asked.
 fn lock(target: &Path, exclusive: bool) -> Result<Vec<File>> {
     let mut held = Vec::new();
-    for profile in profiles(target) {
+    let below = |dirs: &[PathBuf]| dirs.iter().flat_map(|dir| children(dir)).filter(|d| real_dir(d)).collect::<Vec<_>>();
+    let top = vec![target.to_owned()];
+    let profiles = below(&top);
+    let of_triples = below(&profiles);
+    for dir in [top, profiles, of_triples].concat() {
         for name in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
-            let Ok(file) = File::options().read(true).write(exclusive).open(profile.join(name)) else { continue };
+            let Ok(file) = File::options().read(true).write(exclusive).open(dir.join(name)) else { continue };
             let locked = if exclusive { file.try_lock() } else { file.try_lock_shared() };
             match locked {
                 Ok(()) => held.push(file),

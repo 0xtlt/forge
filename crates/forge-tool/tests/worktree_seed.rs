@@ -162,12 +162,14 @@ fn an_existing_target_directory_is_left_alone() {
     seed(&[], "--force");
     assert_eq!(fs::read_to_string(target.join("mine")).unwrap(), "x");
     // A build that is running there keeps it even then.
-    write(target.join("debug/build/x"), "");
-    write(target.join("debug/.cargo-lock"), "");
-    let lock = fs::File::options().write(true).open(target.join("debug/.cargo-lock")).unwrap();
-    lock.lock().unwrap();
-    seed(&["--force"], "a build is running");
-    drop(lock);
+    // Its lock can be all there is of it.
+    for name in [".cargo-lock", "debug/.cargo-lock", "some-triple/release/.cargo-lock"] {
+        write(target.join(name), "");
+        let lock = fs::File::options().write(true).open(target.join(name)).unwrap();
+        lock.lock().unwrap();
+        seed(&["--force"], "a build is running");
+        drop(lock);
+    }
     seed(&["--force"], "seeded");
     assert!(!target.join("mine").exists());
     // An empty directory is as good as none.

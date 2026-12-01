@@ -207,3 +207,54 @@ fn a_damaged_entry_is_compiled_again() {
     assert_eq!(build(), first);
     assert_eq!(f.compilations(), 2);
 }
+
+#[test]
+fn a_compilation_without_an_object_stores_nothing() {
+    let f = Fixture::new("syntax-only");
+    f.write("a.c", "int a(void) { return 1; }\n");
+    fs::write(f.dir.join("src/a.o"), "stale").unwrap();
+    for runs in 1..=2 {
+        assert!(f.cc(&["-fsyntax-only", "-c", "a.c", "-o", "a.o"], &[]).status.success());
+        assert_eq!(f.compilations(), runs);
+        assert_eq!(fs::read(f.dir.join("src/a.o")).unwrap(), b"stale");
+    }
+    // The stale file is not taken for the object.
+    assert!(f.cc(&["-c", "a.c", "-o", "a.o"], &[]).status.success());
+    assert_ne!(fs::read(f.dir.join("src/a.o")).unwrap(), b"stale");
+}
+
+#[test]
+fn sources_that_name_the_clock_are_compiled_each_time() {
+    let f = Fixture::new("clock");
+    f.write("stamp.h", "#define STAMP __DATE__ \" \" __TIME__\n");
+    f.write("a.c", "#include \"stamp.h\"\nconst char *a = STAMP;\n");
+    f.write("b.c", "const char *b = STAMP;\n");
+    let builds = [&["-c", "a.c", "-o", "a.o"][..], &["-DSTAMP=__TIME__", "-c", "b.c", "-o", "b.o"]];
+    for (n, args) in builds.iter().flat_map(|args| [args, args]).enumerate() {
+        assert!(f.cc(args, &[]).status.success());
+        assert_eq!(f.compilations(), n + 1);
+    }
+}
+
+#[test]
+fn store_commands_include_the_objects() {
+    let f = Fixture::new("store");
+    f.write("a.c", "int a(void) { return 1; }\n");
+    for _ in 0..2 {
+        assert!(f.cc(&["-c", "a.c", "-o", "a.o"], &[]).status.success());
+    }
+    assert_eq!(f.compilations(), 1);
+    let store = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_forge")).arg("store").args(args).env("FORGE_HOME", &f.dir).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8(out.stdout).unwrap();
+        text.lines().find(|l| l.contains("C/C++ objects")).unwrap_or_else(|| panic!("{text}")).to_string()
+    };
+    let status = store(&["status"]);
+    assert!(status.starts_with("C/C++ objects    1 (") && status.contains("reused 1 times"), "{status}");
+    let gc = store(&["gc", "--all"]);
+    assert!(gc.starts_with("removed 1 C/C++ objects") && gc.contains("; 0 left"), "{gc}");
+    assert!(store(&["status"]).starts_with("C/C++ objects    0 ("));
+    assert!(f.cc(&["-c", "a.c", "-o", "a.o"], &[]).status.success());
+    assert_eq!(f.compilations(), 2);
+}

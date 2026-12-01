@@ -61,7 +61,9 @@ fn parse(args: &[OsString]) -> Option<Compile> {
     let (mut source, mut output, mut compile, mut debug, mut language) = (None, None, false, false, None);
     let (mut deps, mut dep_file, mut dep_target, mut arch) = (false, false, false, false);
     let mut options: Vec<String> = Vec::new();
-    let mut preprocess = vec!["-E".to_string()];
+    // gcc then says which precompiled header it took in the place of an
+    // include, instead of leaving its text out. Clang ignores the option.
+    let mut preprocess = vec!["-E".to_string(), "-fpch-preprocess".to_string()];
     let mut it = args.iter().copied();
     while let Some(a) = it.next() {
         // Dependency files and the object's name do not reach the object.
@@ -91,7 +93,8 @@ fn parse(args: &[OsString]) -> Option<Compile> {
             "-I" | "-D" | "-U" | "-F" | "-isystem" | "-iquote" | "-idirafter" | "-iframework" | "-isysroot" | "--sysroot" | "-target" => {
                 value = Some(it.next()?);
             }
-            "-include" | "-imacros" => {
+            // Not `-imacros`: the preprocessed text does not name its files.
+            "-include" => {
                 let file = it.next()?;
                 // The compiler would read a precompiled one in its place.
                 if [".pch", ".gch"].iter().any(|ext| Path::new(&format!("{file}{ext}")).exists()) {
@@ -164,7 +167,7 @@ fn known_option(a: &str) -> bool {
         "-fopt-info", "-fstack-usage", "-fcallgraph", "-fdump", "-ftime", "-fproc-stat", "-fcrash", "-fdiagnostics-add-output",
         "-fdiagnostics-set-output", "-fdiagnostics-format", "-fembed", "-frecord", "-fbasic-block", "-fsplit-", "-flto",
         "-fthin", "-fwpa", "-foffload", "-fopenmp", "-fcompare-debug", "-fdirectives-only", "-fpreprocessed", "-frewrite",
-        "-fdeps", "-frandom-seed", "-funique-internal", "-fno-integrated-as", "-fuse-cuid",
+        "-fsyntax-only", "-fdriver-only", "-fdiagnostics-absolute", "-fdeps", "-frandom-seed", "-funique-internal", "-fno-integrated-as", "-fuse-cuid",
     ];
     EXACT.contains(&a)
         || PREFIX.iter().any(|p| a.len() > p.len() && a.starts_with(p))
@@ -253,6 +256,19 @@ fn opaque_source(text: &[u8]) -> bool {
     .any(|needle| memchr::memmem::find(text, needle).is_some())
 }
 
+/// The clock of the compilation, which the preprocessed text holds only as
+/// it was a moment before. Those who name it are not cached.
+fn names_the_clock(text: &[u8]) -> bool {
+    [&b"__TIME__"[..], b"__DATE__"].iter().any(|needle| memchr::memmem::find(text, needle).is_some())
+}
+
+/// Tells a file from the one that takes its name, or its contents, later.
+fn written(file: &Path) -> Option<(u64, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let md = fs::symlink_metadata(file).ok()?;
+    Some((md.dev(), md.ino(), md.mtime(), md.mtime_nsec()))
+}
+
 struct Key {
     /// The same in every worktree.
     shared: String,
@@ -288,6 +304,8 @@ fn key(c: &Compile, identity: &str, driver: &str, text: &[u8], prefixes: &[(Stri
         both(pwd.unwrap_or_default().as_encoded_bytes());
     }
     let [h_shared, h_exact] = &mut keys;
+    // Diagnostics can name the working directory where no argument does.
+    h_exact.field(cwd.as_os_str().as_encoded_bytes());
     for arg in std::iter::once(&c.source).chain(&c.options) {
         h_shared.field(shared(arg, prefixes));
         h_exact.field(arg);
@@ -378,6 +396,13 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
     let prefixes = prefixes(&cwd, c.debug);
     let key = key(&c, &identity, driver.to_str()?, &text, &prefixes, &cwd)?;
     drop(text);
+    // The text has the macros' values: their names are in the sources.
+    if !c.plain_asm
+        && (c.options.iter().any(|o| names_the_clock(o.as_bytes()))
+            || !key.files.iter().all(|f| fs::read(f).is_ok_and(|data| !names_the_clock(&data))))
+    {
+        return None;
+    }
     let store = Store::new(&root);
     for key in [&key.shared, &key.exact] {
         if let Some(stderr) = restore(&store, key, &output) {
@@ -387,6 +412,7 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
         }
     }
 
+    let before = written(&output);
     let clock = Instant::now();
     let out = Command::new(compiler).args(args).stdin(Stdio::inherit()).output().ok()?;
     let _ = std::io::stdout().write_all(&out.stdout);
@@ -398,7 +424,9 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
     }
     // The compiler read the files again after they were preprocessed.
     let unchanged = key.files.iter().all(|f| fs::metadata(f).is_ok_and(|md| store::settled(&md, started)));
-    if out.stdout.is_empty() && unchanged {
+    // An object that was there already is not this compilation's.
+    let new = written(&output).is_some_and(|now| Some(now) != before);
+    if out.stdout.is_empty() && unchanged && new {
         let _ = save(&store, &key, &prefixes, &output, &out.stderr, clock.elapsed().as_millis() as u64);
     }
     Some(0)
@@ -521,6 +549,7 @@ mod tests {
     fn only_compilations_of_one_source_are_cached() {
         let c = parsed("-O3 -ffunction-sections -fPIC -gdwarf-2 -arch arm64 -I include -DX=1 -Wall -std=c11 -o out/a.o -c src/a.c").unwrap();
         assert_eq!((c.source.as_str(), c.output.as_path(), c.debug, c.plain_asm), ("src/a.c", Path::new("out/a.o"), true, false));
+        assert!(c.preprocess.contains(&"-fpch-preprocess".to_string()));
         assert!(c.preprocess.contains(&"-E".to_string()) && !c.preprocess.iter().any(|a| a == "-c" || a == "-o"));
         assert!(!c.options.iter().any(|a| a == "src/a.c" || a == "out/a.o"));
         assert!(parsed("-g0 -Wa,--noexecstack -m64 -c -o a.o a.S").is_some_and(|c| !c.debug && !c.plain_asm));
@@ -533,7 +562,8 @@ mod tests {
             "-c -o a.o a.c -march=native", "-c -o a.o a.c -gsplit-dwarf", "-c -o a.o a.c -Xclang -foo", "-c -o a.o a.c -mllvm -x",
             "-c -o a.o a.c -arch arm64 -arch x86_64", "-c -o a.o a.c -Wp,-MD,x", "-c -o a.o a.c -Wa,-a=x", "-c -o a.o a.c -specs=x",
             "-c -o a.o a.c --config=x", "-c -o a.o a.c --coverage", "-c -o a.o a.c -flto", "-c -o a.o a.c -B.", "-c -o a.o -o b.o a.c",
-            "-c -o a.o a.c -O2,x", "-c -o a.o a.c -M", "-c -o a.o a.c -ivfsoverlay x",
+            "-c -o a.o a.c -O2,x", "-c -o a.o a.c -M", "-c -o a.o a.c -ivfsoverlay x", "-c -o a.o a.c -fsyntax-only",
+            "-c -o a.o a.c -fdiagnostics-absolute-paths", "-c -o a.o a.c -imacros x.h",
         ] {
             assert_eq!(parsed(line), None, "{line}");
         }
@@ -569,6 +599,10 @@ mod tests {
         assert!(one.files.contains(Path::new("/work/one/target/gen/a.h")));
         assert_ne!(one.shared, hash("one", "-O3", &text("one")).unwrap().shared);
         assert_ne!(one.shared, hash("one", "-O2", &text("one").replace("int a", "int b")).unwrap().shared);
+        // The exact key has the working directory, whatever the text names.
+        let (one, two) = (hash("one", "-O2", "int a;\n").unwrap(), hash("two", "-O2", "int a;\n").unwrap());
+        assert_eq!(one.shared, two.shared);
+        assert_ne!(one.exact, two.exact);
         // A path in the program is part of it.
         let file = |worktree: &str| format!("char *f = \"/work/{worktree}/target/gen/a.h\";\n");
         assert_ne!(hash("one", "-O2", &file("one")).unwrap().shared, hash("two", "-O2", &file("two")).unwrap().shared);
