@@ -186,9 +186,35 @@ fn jobs(v: &str, cores: usize) -> Option<usize> {
     }
 }
 
-/// Is there a jobserver in the environment cargo would use?
+/// Is there a jobserver in the environment cargo would use? A pipe only
+/// counts if cargo inherits it: make closes it for a recipe that is not
+/// marked `+`, whose variables still name it, and cargo then makes its own.
 pub fn inherited_jobserver(var: impl Fn(&str) -> Option<String>) -> bool {
-    ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"].iter().find_map(|v| var(v)).is_some_and(|v| v.contains("--jobserver-auth=") || v.contains("--jobserver-fds="))
+    let Some(flags) = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"].iter().find_map(|v| var(v)) else { return false };
+    // (As in make, the last one wins.)
+    let auth = flags.split_whitespace().rev().find_map(|f| f.strip_prefix("--jobserver-auth=").or_else(|| f.strip_prefix("--jobserver-fds=")));
+    auth.is_some_and(|auth| match auth.split_once(',') {
+        Some((read, write)) if !auth.starts_with("fifo:") => [read, write].iter().all(|fd| fd.parse().is_ok_and(is_inherited_pipe)),
+        _ => true,
+    })
+}
+
+/// Is `fd` a pipe the programs this process starts will have too? (The
+/// number of one that was closed can have been used again, by a file of ours.)
+#[cfg(unix)]
+fn is_inherited_pipe(fd: i32) -> bool {
+    // SAFETY: both only ask about the descriptor, which may be closed, and
+    // `stat` is plain data.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        let mut stat: libc::stat = std::mem::zeroed();
+        flags >= 0 && flags & libc::FD_CLOEXEC == 0 && libc::fstat(fd, &mut stat) == 0 && stat.st_mode & libc::S_IFMT == libc::S_IFIFO
+    }
+}
+
+#[cfg(not(unix))]
+fn is_inherited_pipe(_: i32) -> bool {
+    true
 }
 
 pub fn can_clamp() -> bool {
@@ -349,10 +375,46 @@ mod tests {
     #[test]
     fn jobservers_are_recognized() {
         let inherited = |name: &'static str, value: &'static str| inherited_jobserver(|v| (v == name).then(|| value.to_string()));
-        assert!(inherited("CARGO_MAKEFLAGS", "-j --jobserver-fds=3,4 --jobserver-auth=3,4"));
         assert!(inherited("MAKEFLAGS", " -j8 --jobserver-auth=fifo:/tmp/x"));
+        assert!(inherited("MAKEFLAGS", " -j8 --jobserver-auth=fifo:/tmp/x,y"));
+        assert!(inherited("CARGO_MAKEFLAGS", "-j --jobserver-auth=a_semaphore"));
         assert!(!inherited("MAKEFLAGS", "-k"));
-        assert!(!inherited("PATH", "--jobserver-auth=3,4"));
+        assert!(!inherited("PATH", "--jobserver-auth=fifo:/tmp/x"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_jobserver_is_one_that_is_open_and_inherited() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let inherited = |flags: String| inherited_jobserver(|v| (v == "MAKEFLAGS").then(|| flags.clone()));
+        let auth = |r: i32, w: i32| format!(" -j8 --jobserver-fds={r},{w} --jobserver-auth={r},{w}");
+        // Far from the numbers other tests of this process are given.
+        let high = |fd: &dyn AsRawFd| {
+            // SAFETY: a new descriptor, which is ours.
+            let new = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD, 150) };
+            assert!(new >= 150);
+            unsafe { OwnedFd::from_raw_fd(new) }
+        };
+        let (read, write) = std::io::pipe().unwrap();
+        // Ours alone: cargo will not have these.
+        assert!(!inherited(auth(read.as_raw_fd(), write.as_raw_fd())));
+        let (r, w) = (high(&read), high(&write));
+        let (rn, wn) = (r.as_raw_fd(), w.as_raw_fd());
+        assert!(inherited(auth(rn, wn)));
+        assert!(inherited(format!("--jobserver-fds={rn},{wn}")));
+        // The last one wins.
+        assert!(!inherited(format!("--jobserver-auth={rn},{wn} --jobserver-auth=-2,-2")));
+        // Open, and something else.
+        let file = high(&std::fs::File::open("/dev/null").unwrap());
+        assert!(!inherited(auth(file.as_raw_fd(), wn)));
+        for bad in ["-2,-2", "x,y", ",", "99999999999,4"] {
+            assert!(!inherited(format!("--jobserver-auth={bad}")), "{bad}");
+        }
+        // One end closed, then both.
+        drop(w);
+        assert!(!inherited(auth(rn, wn)));
+        drop(r);
+        assert!(!inherited(auth(rn, wn)));
     }
 
     #[cfg(target_os = "macos")]

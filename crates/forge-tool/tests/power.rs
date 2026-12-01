@@ -92,7 +92,7 @@ fn cargo_gets_the_jobs_of_the_mode_unless_the_user_chose() {
     }
     assert_eq!(arguments(&f.run(&["build"], &[power[0], ("CARGO_BUILD_JOBS", "3")])), "build");
     assert_eq!(arguments(&f.run(&["build"], &[power[0], ("FORGE_JOBS", "3")])), "build -j 3");
-    assert_eq!(arguments(&f.run(&["build"], &[power[0], ("MAKEFLAGS", "-j --jobserver-auth=3,4")])), "build");
+    assert_eq!(arguments(&f.run(&["build"], &[power[0], ("MAKEFLAGS", "-j --jobserver-auth=fifo:/x")])), "build");
     fs::create_dir(f.0.join("project/.cargo")).unwrap();
     fs::write(f.0.join("project/.cargo/config.toml"), "[build]\njobs = 2\n").unwrap();
     assert_eq!(arguments(&f.run(&["build"], &power)), "build");
@@ -292,13 +292,77 @@ export CARGO_MAKEFLAGS="${MAKEFLAGS:--j --jobserver-fds=8,9 --jobserver-auth=8,9
     make.write_all(b"+").unwrap();
     run(Some(&flags));
     assert_eq!(counted(), (fifo.clone(), 1));
-    // As the pipe of older ones.
-    assert_eq!(run(Some("-j8 --jobserver-auth=3,4")), "-j8 --jobserver-auth=3,4");
     // Not under make: the machine's.
     let own = run(None);
     assert!(own.contains("--jobserver-auth=fifo:"), "{own}");
     assert_ne!(counted().0, fifo);
     assert!(counted().1 >= std::thread::available_parallelism().unwrap().get().min(2) - 1);
+}
+
+/// Not a test of its own: a rustc that takes the one token of a pipe, and
+/// gives it back.
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[test]
+fn helper_takes_the_token_of_a_pipe() {
+    use std::io::{Read, Write};
+    use std::os::fd::FromRawFd;
+    let Some(log) = std::env::var_os("FORGE_TEST_PIPE") else { return };
+    let flags = std::env::var("CARGO_MAKEFLAGS").unwrap();
+    let (read, write) = flags.split("--jobserver-auth=").nth(1).unwrap().split_once(',').unwrap();
+    // SAFETY: nothing else in this process uses the pipe it inherited.
+    let file = |fd: &str| unsafe { fs::File::from_raw_fd(fd.parse().unwrap()) };
+    let (mut read, mut write) = (file(read), file(write));
+    let mut token = [0];
+    read.read_exact(&mut token).unwrap();
+    write.write_all(&token).unwrap();
+    fs::write(log, token).unwrap();
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[test]
+fn a_pipe_from_outside_is_a_jobserver_while_it_is_open() {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // What cargo does: the pipe it inherited, or (it is closed) its own.
+    let cargo = r#"
+echo "$@"
+[ -n "$CLOSED" ] && MAKEFLAGS="-j --jobserver-auth=8,9"
+export CARGO_MAKEFLAGS="$MAKEFLAGS"
+"$RUSTC_WRAPPER" "$RUSTC" --crate-name c src/lib.rs --emit=metadata --out-dir "$PWD/out""#;
+    let rustc = "echo \"$CARGO_MAKEFLAGS\" > \"$LOG\"\n[ -n \"$CLOSED\" ] || exec \"$PROBE\" --exact helper_takes_the_token_of_a_pipe > /dev/null";
+    let f = Fixture::new("pipe", cargo, rustc);
+    let (log, taken) = (f.0.join("log"), f.0.join("taken"));
+    let exe = std::env::current_exe().unwrap();
+    let env = [("FORGE_POWER", "max"), ("FORGE_JOBS", "4"), ("LOG", log.to_str().unwrap()), ("PROBE", exe.to_str().unwrap()), ("FORGE_TEST_PIPE", taken.to_str().unwrap())];
+    let run = |flags: &str, closed: &str| {
+        let out = f.run(&["build", "--no-store"], &[&env[..], &[("MAKEFLAGS", flags), ("CLOSED", closed)]].concat());
+        (arguments(&out).to_string(), fs::read_to_string(&log).unwrap().trim().to_string())
+    };
+    // `make -j`'s pipe: programs inherit it, which those of std are not. The
+    // numbers are far from those this process is given meanwhile.
+    let (mut read, mut write) = std::io::pipe().unwrap();
+    let inheritable = |fd: i32| {
+        // SAFETY: a new descriptor, which is ours.
+        let new = unsafe { libc::fcntl(fd, libc::F_DUPFD, 150) };
+        assert!(new >= 150);
+        unsafe { OwnedFd::from_raw_fd(new) }
+    };
+    let ends = [inheritable(read.as_raw_fd()), inheritable(write.as_raw_fd())];
+    let flags = format!("-j8 --jobserver-auth={},{}", ends[0].as_raw_fd(), ends[1].as_raw_fd());
+    write.write_all(b"t").unwrap();
+    // Cargo is not told how many jobs, and rustc keeps make's jobserver: its
+    // token is there to be taken, and back.
+    assert_eq!(run(&flags, ""), ("build".to_string(), flags.clone()));
+    assert_eq!(fs::read(&taken).unwrap(), b"t");
+    let mut back = [0];
+    read.read_exact(&mut back).unwrap();
+    assert_eq!(&back, b"t");
+    // The same variable, in a recipe make closed the pipe for: no jobserver
+    // from outside, and the machine's for rustc.
+    drop(ends);
+    let (args, own) = run(&flags, "1");
+    assert_eq!(args, "build -j 4");
+    assert!(own.contains("--jobserver-auth=fifo:"), "{own}");
 }
 
 /// The toolchain of these tests.

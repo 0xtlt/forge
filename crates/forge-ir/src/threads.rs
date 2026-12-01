@@ -15,8 +15,9 @@
 //!   from it on macOS without the risk of blocking;
 //! * without a jobserver, every core, shared by all the pools of the process.
 //!
-//! `FORGE_CODEGEN_THREADS=<n>` is the limit in every case (under a FIFO
-//! jobserver, the extra threads still need tokens).
+//! `FORGE_CODEGEN_THREADS=<n>` is the limit where there can be extra threads:
+//! under a FIFO jobserver, they still need tokens, and under any other one
+//! there are none to be had, whatever the variable says.
 //!
 //! What is compiled does not depend on any of this.
 
@@ -49,7 +50,9 @@ fn configure(var: impl Fn(&str) -> Option<String>, cores: usize) -> Config {
         flags.split_whitespace().rev().find_map(|f| f.strip_prefix("--jobserver-auth=").or_else(|| f.strip_prefix("--jobserver-fds=")))
     });
     let shared = auth.is_some() || var("CARGO_MAKEFLAGS").is_some();
-    let without_fifo = explicit.unwrap_or(if shared { 1 } else { cores });
+    // Under a jobserver no token can be taken from, an extra thread would be
+    // one `make -j` does not know of.
+    let without_fifo = if auth.is_some() { 1 } else { explicit.unwrap_or(if shared { 1 } else { cores }) };
     match auth.and_then(|a| a.strip_prefix("fifo:")) {
         Some(path) => Config { cap: explicit.unwrap_or(cores), without_fifo, fifo: Some(path.into()) },
         None => Config { cap: without_fifo, without_fifo, fifo: None },
@@ -245,7 +248,15 @@ mod tests {
         // `make` without `-j`.
         assert_eq!(config(&[("MAKEFLAGS", "k")]).cap, 14);
         assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3")]).cap, 3);
-        assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3"), ("CARGO_MAKEFLAGS", "--jobserver-auth=3,4")]).cap, 3);
+        // No token, no thread: also when the variable asks for more.
+        for flags in ["--jobserver-auth=3,4", "--jobserver-fds=3,4", "-j --jobserver-fds=3,4 --jobserver-auth=3,4", "--jobserver-auth=a_semaphore"] {
+            for name in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
+                assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3"), (name, flags)]), Config { cap: 1, without_fifo: 1, fifo: None });
+            }
+        }
+        assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3"), ("CARGO_MAKEFLAGS", "-j")]).cap, 3);
+        let fifo = config(&[("FORGE_CODEGEN_THREADS", "3"), ("MAKEFLAGS", "--jobserver-auth=fifo:/x/y")]);
+        assert_eq!(fifo, Config { cap: 3, without_fifo: 1, fifo: Some("/x/y".into()) });
         for bad in ["0", "many", "-1"] {
             assert_eq!(config(&[("FORGE_CODEGEN_THREADS", bad), ("CARGO_MAKEFLAGS", "--jobserver-auth=3,4")]).cap, 1);
         }

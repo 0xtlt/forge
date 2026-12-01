@@ -205,13 +205,13 @@ only the number of rustc processes is shared. Under an inherited jobserver
 (`make -j`) that is the case too: rustc's threads are the ones make has tokens
 for. `FORGE_SCHEDULER=0` turns all of it off.
 
-**Threads inside rustc.** Without `forge`'s jobserver (plain cargo with
-`-Zcodegen-backend`, or `FORGE_SCHEDULER=0`) the optimizer and the code
-generator use one thread per rustc, because cargo is already running `-j` of
-them; `FORGE_CODEGEN_THREADS=<n>` gives each rustc more. Under `forge` it is
-the most threads one rustc's pools use. Reading the dependencies' modules
-ahead of a link counts as one of them. A rustc started without any jobserver
-uses every core.
+**Threads inside rustc.** Under a jobserver that is not a FIFO (the pipe of
+plain cargo with `-Zcodegen-backend`, of `FORGE_SCHEDULER=0`, or of `make -j`)
+the optimizer and the code generator use one thread per rustc, whatever
+`FORGE_CODEGEN_THREADS` says: they take no tokens from a pipe. Elsewhere
+`FORGE_CODEGEN_THREADS=<n>` is the most threads one rustc's pools use. Reading
+the dependencies' modules ahead of a link counts as one of them. A rustc
+started without any jobserver uses every core.
 
 Three release builds of `forge-tool` at once (M4 Pro, 14 cores, AC, no store):
 

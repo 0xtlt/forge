@@ -11,7 +11,8 @@
 //! The compiler that uses a slot holds it too: it inherits the locked
 //! descriptors, so that a wrapper killed without its rustc does not free a
 //! slot that is in use. (Windows does not share locks with children: there,
-//! the compiler is in a job that ends with its wrapper.)
+//! the compiler is in a job that ends with its wrapper, and cargo in one that
+//! ends with the front-end.)
 //!
 //! A build uses the first `slots` files, as many as its power mode gives the
 //! machine (`power.rs`). They are taken from the last one down, so that a
@@ -84,7 +85,8 @@ fn is_locked(path: &Path) -> bool {
 }
 
 /// Lets the programs this process starts from now on have `file`, and with it
-/// the locks on it (they belong to the open file, not to the process).
+/// the locks on it (they belong to the open file, not to the process). On
+/// purpose, rustc's linker too: it uses the slot's CPU until the link is done.
 #[cfg(unix)]
 fn share_with_children(file: &File) {
     use std::os::fd::AsRawFd;
@@ -379,12 +381,21 @@ impl Lease {
             broker.scheduler.share_with_children();
             cmd.env("CARGO_MAKEFLAGS", format!("-j --jobserver-auth=fifo:{}", broker.fifo.display()));
         }
+        #[cfg(windows)]
+        let child = match job::spawn(cmd) {
+            Ok((child, job)) => {
+                self.job = Some(job);
+                child
+            }
+            // Nothing would end it with this wrapper: it has no slot.
+            Err(_) => {
+                *self = Lease::default();
+                return cmd.env_remove(HELD).spawn();
+            }
+        };
+        #[cfg(not(windows))]
         let child = cmd.spawn()?;
         permit.machine.note(child.id());
-        #[cfg(windows)]
-        {
-            self.job = job::Job::of(&child);
-        }
         Ok(child)
     }
 }
@@ -393,8 +404,10 @@ impl Lease {
 #[cfg(windows)]
 mod job {
     use std::ffi::c_void;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use std::process::Child;
+    use std::io;
+    use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command};
 
     #[repr(C)]
     #[derive(Default)]
@@ -412,43 +425,161 @@ mod job {
 
     const EXTENDED_LIMIT_INFORMATION: i32 = 9;
     const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const CREATE_SUSPENDED: u32 = 0x4;
+    const SNAPSHOT_THREADS: u32 = 0x4;
+    const THREAD_SUSPEND_RESUME: u32 = 0x2;
+
+    /// `THREADENTRY32`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Thread {
+        size: u32,
+        usage: u32,
+        id: u32,
+        process: u32,
+        priority: [i32; 2],
+        flags: u32,
+    }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
         fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, len: u32) -> i32;
         fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> *mut c_void;
+        fn Thread32First(snapshot: *mut c_void, thread: *mut Thread) -> i32;
+        fn Thread32Next(snapshot: *mut c_void, thread: *mut Thread) -> i32;
+        fn OpenThread(access: u32, inherit: i32, id: u32) -> *mut c_void;
+        fn ResumeThread(thread: *mut c_void) -> u32;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
     }
 
-    #[derive(Debug)]
-    pub struct Job(OwnedHandle);
-
-    impl Job {
-        pub fn of(child: &Child) -> Option<Job> {
-            // SAFETY: no attributes, no name.
-            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-            if handle.is_null() {
-                return None;
+    /// Starts `cmd` in a job of its own, which it is in before it runs: it is
+    /// suspended until then. It does not run at all when this fails.
+    pub fn spawn(cmd: &mut Command) -> io::Result<(Child, Job)> {
+        let handle = create()?;
+        limit(&handle, KILL_ON_JOB_CLOSE)?;
+        let child = cmd.creation_flags(CREATE_SUSPENDED).spawn();
+        cmd.creation_flags(0);
+        let mut child = child?;
+        match assign(&handle, &child).and_then(|process| resume(child.id()).map(|()| process)) {
+            Ok(process) => Ok((child, Job { handle, process })),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(e)
             }
-            // SAFETY: a handle that is ours.
-            let job = Job(unsafe { OwnedHandle::from_raw_handle(handle) });
-            // SAFETY: two valid handles.
-            (job.limit(KILL_ON_JOB_CLOSE) && unsafe { AssignProcessToJobObject(handle, child.as_raw_handle()) } != 0).then_some(job)
         }
+    }
 
-        fn limit(&self, flags: u32) -> bool {
-            let limits = Limits { flags, ..Limits::default() };
-            // SAFETY: a valid handle, and the structure of this class.
-            unsafe { SetInformationJobObject(self.0.as_raw_handle(), EXTENDED_LIMIT_INFORMATION, (&raw const limits).cast(), size_of::<Limits>() as u32) != 0 }
+    fn create() -> io::Result<OwnedHandle> {
+        // SAFETY: no attributes (no child inherits it), no name.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
         }
+        // SAFETY: a handle that is ours.
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+
+    fn limit(job: &OwnedHandle, flags: u32) -> io::Result<()> {
+        let limits = Limits { flags, ..Limits::default() };
+        // SAFETY: a valid handle, and the structure of this class.
+        let set = unsafe { SetInformationJobObject(job.as_raw_handle(), EXTENDED_LIMIT_INFORMATION, (&raw const limits).cast(), size_of::<Limits>() as u32) };
+        if set == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    fn assign(job: &OwnedHandle, child: &Child) -> io::Result<OwnedHandle> {
+        let process = child.as_handle().try_clone_to_owned()?;
+        // SAFETY: two valid handles.
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(process)
+    }
+
+    /// Resumes the first thread of a process. (std keeps its handle to itself.)
+    fn resume(process: u32) -> io::Result<()> {
+        // SAFETY: every thread of the system; a handle that is ours.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(SNAPSHOT_THREADS, 0) };
+        if snapshot as isize == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+        let mut thread = Thread { size: size_of::<Thread>() as u32, ..Thread::default() };
+        // SAFETY (the loop): a valid snapshot, and a structure that says its size.
+        let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &mut thread) };
+        while more != 0 {
+            if thread.process == process {
+                // SAFETY: the process is not over, nor is its first thread.
+                let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread.id) };
+                if handle.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+                // SAFETY: a valid handle.
+                match unsafe { ResumeThread(handle.as_raw_handle()) } {
+                    u32::MAX => return Err(io::Error::last_os_error()),
+                    // One that something else (an antivirus) started.
+                    0 => {}
+                    _ => return Ok(()),
+                }
+            }
+            thread.size = size_of::<Thread>() as u32;
+            more = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut thread) };
+        }
+        Err(io::Error::other("the process has no suspended thread"))
+    }
+
+    /// What is in it ends with this process, or when this is dropped while
+    /// the process it was made for runs.
+    #[derive(Debug)]
+    pub struct Job {
+        handle: OwnedHandle,
+        process: OwnedHandle,
     }
 
     impl Drop for Job {
         fn drop(&mut self) {
-            // rustc ended. The servers of the linker live on.
-            self.limit(0);
+            // SAFETY: a valid handle.
+            if unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } == 0 {
+                // It ended. The servers of the linker live on.
+                let _ = limit(&self.handle, 0);
+            }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::{Duration, Instant};
+
+        #[test]
+        fn a_process_runs_once_it_is_in_its_job_and_ends_with_it() {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/c", "exit 7"]);
+            let (mut child, job) = spawn(&mut cmd).unwrap();
+            assert_eq!(child.wait().unwrap().code(), Some(7));
+            drop(job);
+            // The command is not left suspending what it starts.
+            assert_eq!(cmd.status().unwrap().code(), Some(7));
+            let mut cmd = Command::new("ping");
+            let (mut child, job) = spawn(cmd.args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null())).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(child.try_wait().unwrap().is_none());
+            let t = Instant::now();
+            drop(job);
+            child.wait().unwrap();
+            assert!(t.elapsed() < Duration::from_secs(20));
+        }
+    }
+}
+
+/// Cargo, started by [`Build::spawn`].
+pub struct Cargo {
+    pub child: Child,
+    #[cfg(windows)]
+    _job: Option<job::Job>,
 }
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
@@ -660,6 +791,25 @@ impl Build {
         if let Some(owner) = &self.owner {
             share_with_children(&owner.0.file);
         }
+    }
+
+    /// Starts cargo. `build`: `cmd` is configured for it. Where cargo cannot
+    /// hold the lock on the build's directory, it ends with this process.
+    pub fn spawn(build: Option<&Build>, cmd: &mut Command) -> io::Result<Cargo> {
+        #[cfg(windows)]
+        if build.is_some() {
+            match job::spawn(cmd) {
+                Ok((child, job)) => return Ok(Cargo { child, _job: Some(job) }),
+                // It could outlive the lock: it does not use the directory.
+                Err(_) => disable(cmd),
+            }
+        }
+        let _ = build;
+        Ok(Cargo {
+            child: cmd.spawn()?,
+            #[cfg(windows)]
+            _job: None,
+        })
     }
 
     #[cfg(test)]

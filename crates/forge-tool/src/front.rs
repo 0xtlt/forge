@@ -1325,13 +1325,13 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let mut spawn = |cmd: &mut Command| -> std::io::Result<std::process::ExitStatus> {
         let mut clamped = None;
         let cmd = if clamp && !runs_programs { clamped.insert(power::clamped(cmd)) } else { cmd };
-        if !install_bins {
-            return cmd.status();
+        if install_bins {
+            cmd.stdout(Stdio::piped());
         }
-        let mut child = cmd.stdout(Stdio::piped()).spawn()?;
+        let mut cargo = scheduler::Build::spawn(scheduled.as_ref(), cmd)?;
         stdout.clear();
-        let read = child.stdout.take().map(|mut out| out.read_to_string(&mut stdout));
-        let status = child.wait()?;
+        let read = cargo.child.stdout.take().map(|mut out| out.read_to_string(&mut stdout));
+        let status = cargo.child.wait()?;
         read.transpose().map(|_| status)
     };
     let mut status = spawn(&mut cmd);
