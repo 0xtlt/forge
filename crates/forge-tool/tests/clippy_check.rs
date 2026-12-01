@@ -5,7 +5,7 @@
 //! toolchain, if any has one.
 #![cfg(unix)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -106,6 +106,10 @@ impl Project {
 
     /// `forge clippy <args> -- <lints>`.
     fn clippy_with(&self, args: &[&str], lints: &[&str]) -> Run {
+        Run::of(self.clippy_command(args, lints).output().unwrap())
+    }
+
+    fn clippy_command(&self, args: &[&str], lints: &[&str]) -> Command {
         let mut cmd = self.forge();
         match &self.clippy {
             // What cargo-clippy does.
@@ -117,8 +121,41 @@ impl Project {
                 cmd.arg(format!("+{name}")).arg("clippy").args(args).arg("--").args(lints);
             }
         }
-        Run::of(cmd.output().unwrap())
+        cmd
     }
+
+    /// Runs the wrapper itself, as cargo does, on a one-file crate.
+    fn wrapper(&self, compiler: &[&str], flags: &[&str], env: &BTreeMap<&str, String>) -> (String, Output) {
+        let out = self.dir.join("direct/target/debug/deps");
+        fs::create_dir_all(&out).unwrap();
+        for entry in fs::read_dir(&out).unwrap().flatten().filter(|e| e.path().is_file()) {
+            fs::remove_file(entry.path()).unwrap();
+        }
+        self.write("direct/target/CACHEDIR.TAG", "");
+        self.write("direct/session", "");
+        let mut cmd = self.forge();
+        cmd.current_dir(self.dir.join("direct"))
+            .args(compiler)
+            .args(["--crate-name", "direct", "--edition=2021", "src/lib.rs", "--crate-type", "lib", "--emit=dep-info,metadata", "-Cextra-filename=-1", "--out-dir"])
+            .arg(&out)
+            .args(flags)
+            .env("__FORGE_WRAPPER", "1")
+            .env("__FORGE_STORE", self.dir.join("home/store"))
+            .env("__FORGE_RUSTC_ID", "direct")
+            .env("__FORGE_SESSION", self.dir.join("direct/session"))
+            .envs(env);
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(out.join("libdirect-1.rmeta").is_file() && out.join("direct-1.d").is_file());
+        let session = fs::read_to_string(self.dir.join("direct/session")).unwrap();
+        (session.split('\t').next().unwrap().to_string(), output)
+    }
+}
+
+/// A direct run of the wrapper needs no rustup proxy.
+fn rustc() -> String {
+    let out = Command::new("rustc").args(["--print", "sysroot"]).output().unwrap();
+    format!("{}/bin/rustc", String::from_utf8(out.stdout).unwrap().trim())
 }
 
 impl Run {
@@ -224,6 +261,14 @@ fn clippy_scenario(project: &Project) {
     project.clippy(&[]);
     project.clippy(&[]).expect(true, &[], &[]);
 
+    // Cargo runs a fresh unit again when the links are turned off.
+    let mut unlinked = project.clippy_command(&[], &[]);
+    unlinked.env("CLIPPY_DISABLE_DOCS_LINKS", "1");
+    let run = |cmd: &mut Command| Run::of(cmd.output().unwrap());
+    run(&mut unlinked).expect(true, &[], MEMBERS);
+    run(&mut unlinked).expect(true, &[], &[]);
+    project.clippy(&[]).expect(true, MEMBERS, &[]);
+
     // A driver that changed is another compiler.
     if let Clippy::StandIn = project.clippy {
         project.clean();
@@ -283,4 +328,49 @@ fn check_units_come_from_the_store() {
     // The checked metadata is not what a build links.
     let built = Run::of(project.forge().args(["build", "--llvm"]).output().unwrap());
     assert!(built.ok && built.compiled.contains("util"), "{}", built.stderr);
+}
+
+/// Without JSON messages, rustc prints text whose look depends on flags
+/// that change nothing else.
+#[test]
+fn text_diagnostics_come_back_as_they_were_rendered() {
+    let project = Project::new("text", Clippy::StandIn);
+    project.write("direct/src/lib.rs", "pub fn f() { let a_rather_long_name_for_a_variable_nobody_reads = \"and a rather long string that does not fit\"; }\n");
+    let rustc = rustc();
+    let run = |flags: &[&str]| project.wrapper(&[&rustc], flags, &BTreeMap::new());
+    let mut seen = BTreeSet::new();
+    for flags in [&[][..], &["--color=always"], &["--diagnostic-width=40"], &["--color=always", "--diagnostic-width=40"]] {
+        let (kind, cold) = run(flags);
+        assert_eq!(kind, "miss", "{flags:?}");
+        let (kind, warm) = run(flags);
+        assert_eq!(kind, "hit", "{flags:?}");
+        assert_eq!(warm.stderr, cold.stderr, "{flags:?}");
+        assert!(String::from_utf8(cold.stderr.clone()).unwrap().contains("unused variable"));
+        assert!(seen.insert(cold.stderr), "{flags:?}");
+    }
+    // With nothing to print, the flags are the same unit.
+    project.write("direct/src/lib.rs", "pub fn f() {}\n");
+    assert_eq!(run(&[]).0, "miss");
+    let (kind, quiet) = run(&["--color=always", "--diagnostic-width=40"]);
+    assert_eq!((kind.as_str(), quiet.stderr.as_slice()), ("hit", &b""[..]));
+}
+
+/// A wrapper named without its path is the one `PATH` finds.
+#[test]
+fn a_bare_clippy_driver_is_the_one_in_path() {
+    let project = Project::new("bare-driver", Clippy::StandIn);
+    project.write("direct/src/lib.rs", "pub fn f() {}\n");
+    for (dir, extra) in [("one", ""), ("two", "# another\n")] {
+        project.write(&format!("{dir}/clippy-driver"), &format!("{STAND_IN}{extra}"));
+        fs::set_permissions(project.dir.join(dir).join("clippy-driver"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let rustc = rustc();
+    let run = |dir: &str| {
+        let path = format!("{}:{}", project.dir.join(dir).display(), std::env::var("PATH").unwrap());
+        project.wrapper(&["clippy-driver", &rustc], &[], &BTreeMap::from([("PATH", path)])).0
+    };
+    assert_eq!([run("one"), run("one"), run("two"), run("two"), run("one")], ["miss", "hit", "miss", "hit", "hit"]);
+    // Nothing the key can describe: the proxy of a toolchain manager.
+    fs::copy(project.dir.join("two/clippy-driver"), project.dir.join("two/rustup")).unwrap();
+    assert_eq!(run("two"), "miss");
 }

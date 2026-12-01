@@ -514,22 +514,25 @@ when cargo asks for incremental compilation: with an empty `target/`, a
 second `forge check` or `forge clippy` takes the workspace crates from the
 store too. A hit restores the `.rmeta` and the dep-info, and prints the
 compiler's messages again: the same warnings, in the human and the JSON
-formats. Only a run that succeeds is stored, so a denied lint or a type
+formats (a unit with diagnostics is stored per `--color` and
+`--diagnostic-width`). Only a run that succeeds is stored, so a denied lint or a type
 error is always reported by the compiler.
 
 For the workspace's crates, cargo runs `forge clippy-driver rustc <args>`,
 and `clippy-driver` without the parallel frontend. The key of such a unit
 also holds:
 
-* `clippy-driver`: its path, size and modification time;
+* `clippy-driver`: its canonical path and its contents;
 * `CLIPPY_ARGS` (what follows `--` in `forge clippy -- -D warnings`),
   `CLIPPY_CONF_DIR`, `CLIPPY_DISABLE_DOCS_LINKS` and `SYSROOT`;
 * the `clippy.toml` or `.clippy.toml` clippy reads, searched from
-  `CLIPPY_CONF_DIR` and the package's directory up to the root;
+  `CLIPPY_CONF_DIR`, or else the package's directory, up to the root;
 * the package's `Cargo.toml`.
 
 Not stored: a unit whose flags or sources name the `clippy::cargo` group or
-one of its lints, which read the whole workspace.
+one of its lints, which read the whole workspace; one whose `CLIPPY_ARGS`
+names a response file (`@file`); one whose `clippy-driver` cannot be
+identified (not in `PATH`, or a rustup proxy).
 
 For a local release library, rustc regenerates checkout-specific metadata.
 If its lowered IR, target, compiler and code-generation options match, the

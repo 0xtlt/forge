@@ -36,6 +36,11 @@
 //! without a valid id file (built by plain cargo, or modified since) is
 //! hashed by content instead, and nothing linking against it is cached.
 //!
+//! What rustc printed is replayed as it was, so a unit that printed
+//! diagnostics is stored under `K1` and the flags they were rendered with
+//! (`--color`, `--diagnostic-width`; see [`rendered_key`]). Its id stays
+//! `K1`'s: the width of a terminal does not change what dependents read.
+//!
 //! Paths inside the project's target directory are replaced by placeholders
 //! in keys, dep-info and messages, so a unit built in one project is found
 //! from another. An output that embeds the target directory's path is not
@@ -181,6 +186,8 @@ pub struct Invocation<'a> {
     pub is_test: bool,
     /// Every argument that goes into the key verbatim, as (flag, value).
     pub hashed: Vec<(&'a str, &'a str)>,
+    /// The flags that only change how diagnostics are printed.
+    pub rendering: Vec<(&'a str, &'a str)>,
     /// Why this unit must not be stored, if so.
     pub uncacheable: Option<&'static str>,
 }
@@ -209,6 +216,7 @@ impl<'a> Invocation<'a> {
             panic_abort: false,
             is_test: false,
             hashed: Vec::with_capacity(args.size_hint().0),
+            rendering: Vec::new(),
             uncacheable: None,
         };
         let mut input = None;
@@ -278,8 +286,10 @@ impl<'a> Invocation<'a> {
                     }
                     continue;
                 }
-                // Rendering only.
-                "--diagnostic-width" | "--color" => continue,
+                "--diagnostic-width" | "--color" => {
+                    inv.rendering.push((flag, value));
+                    continue;
+                }
                 "-C" | "--codegen" => {
                     let (k, v) = value.split_once('=').unwrap_or((value, ""));
                     match k {
@@ -930,6 +940,50 @@ fn inputs_match(m: &Manifest, paths: &Paths, hashes: &mut HashMap<String, Option
         })
 }
 
+/// Where a unit whose stderr holds diagnostics is stored: `K1` and the
+/// flags they were rendered with.
+fn rendered_key(k1: &str, inv: &Invocation) -> String {
+    let mut h = Sha256::new();
+    h.field("forge-rendered-v1");
+    h.field(k1);
+    for (flag, value) in &inv.rendering {
+        h.field(flag);
+        h.field(value);
+    }
+    h.hex()
+}
+
+/// Does stderr hold nothing but artifact notifications?
+fn is_quiet(stderr: &str) -> bool {
+    stderr.lines().all(|line| line.starts_with("{\"$message_type\":\"artifact\""))
+}
+
+/// The path in one of rustc's JSON artifact notifications.
+fn reported_artifact(line: &str) -> Option<PathBuf> {
+    if !line.contains("\"$message_type\":\"artifact\"") {
+        return None;
+    }
+    json_string_field(line, "artifact").map(PathBuf::from)
+}
+
+/// The files, relative to `--out-dir`, rustc says it wrote (except the
+/// dep-info). `None` if one is somewhere else. Without JSON messages there
+/// are no notifications: the metadata is known by its name.
+fn reported_outputs(inv: &Invocation, stderr: &str) -> Option<HashSet<String>> {
+    let depinfo = format!("{}.d", inv.output_stem());
+    let mut reported = HashSet::new();
+    for path in stderr.lines().filter_map(reported_artifact) {
+        let rel = path.strip_prefix(inv.out_dir).ok()?.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
+        if rel != depinfo {
+            reported.insert(rel);
+        }
+    }
+    if inv.is_check() {
+        reported.insert(format!("lib{}.rmeta", inv.output_stem()));
+    }
+    Some(reported)
+}
+
 fn json_string_field(line: &str, key: &str) -> Option<String> {
     let prefix = format!("\"{key}\":");
     let (_, value) = line.split_once(&prefix)?;
@@ -950,18 +1004,20 @@ struct OutputFile {
 }
 
 /// The files rustc wrote for this unit. Other units may share the directory,
-/// so files are matched by name and timestamp.
-fn collect_outputs(inv: &Invocation<'_>, since: SystemTime, before: Option<&HashMap<PathBuf, SystemTime>>) -> io::Result<Vec<OutputFile>> {
-    fn add(path: PathBuf, rel: String, since: SystemTime, before: Option<&HashMap<PathBuf, SystemTime>>, out: &mut Vec<OutputFile>) -> io::Result<()> {
+/// so files are matched by name and timestamp. A file rustc reported is an
+/// output whatever its timestamp: one that incremental compilation reuses
+/// is a hard link to the file an earlier session wrote.
+fn collect_outputs(inv: &Invocation<'_>, since: SystemTime, reported: &HashSet<String>, before: Option<&HashMap<PathBuf, SystemTime>>) -> io::Result<Vec<OutputFile>> {
+    fn add(path: PathBuf, rel: String, since: SystemTime, reported: &HashSet<String>, before: Option<&HashMap<PathBuf, SystemTime>>, out: &mut Vec<OutputFile>) -> io::Result<()> {
         let md = fs::symlink_metadata(&path)?;
         if md.is_dir() {
             for e in fs::read_dir(&path)? {
                 let e = e?;
-                add(e.path(), format!("{rel}/{}", e.file_name().to_string_lossy()), since, before, out)?;
+                add(e.path(), format!("{rel}/{}", e.file_name().to_string_lossy()), since, reported, before, out)?;
             }
         } else if md.is_file() {
             let modified = md.modified()?;
-            if modified >= since || before.is_some_and(|files| files.get(&path) != Some(&modified)) {
+            if modified >= since || reported.contains(&rel) || before.is_some_and(|files| files.get(&path) != Some(&modified)) {
                 #[cfg(unix)]
                 let exec = std::os::unix::fs::PermissionsExt::mode(&md.permissions()) & 0o111 != 0;
                 #[cfg(windows)]
@@ -983,7 +1039,7 @@ fn collect_outputs(inv: &Invocation<'_>, since: SystemTime, before: Option<&Hash
         let rest = name.strip_prefix("lib").and_then(|n| n.strip_prefix(&stem)).or_else(|| name.strip_prefix(&stem));
         let ours = rest.is_some_and(|r| r.is_empty() || r.starts_with('.')) && !name.contains(".forge-tmp-");
         if ours && name != depinfo {
-            add(e.path(), name.into_owned(), since, before, &mut out)?;
+            add(e.path(), name.into_owned(), since, reported, before, &mut out)?;
         }
     }
     out.sort_unstable_by(|a, b| (&a.rel, &a.path).cmp(&(&b.rel, &b.path)));
@@ -1019,24 +1075,96 @@ fn is_clippy_driver(program: &str) -> bool {
 /// read what no key covers: the `clippy::cargo` group runs `cargo metadata`
 /// and looks at every manifest of the workspace and at the lockfile.
 fn names_cargo_lint(text: &[u8]) -> bool {
-    // `clippy :: cargo` in a source, `clippy::wildcard-dependencies` on a
-    // command line.
-    let text: Vec<u8> = text.iter().filter(|b| !b.is_ascii_whitespace()).map(|&b| if b == b'-' { b'_' } else { b }).collect();
-    ["cargo", "multiple_crate_versions", "wildcard_dependencies", "negative_feature_names", "redundant_feature_names"]
-        .iter().any(|lint| memchr::memmem::find(&text, format!("clippy::{lint}").as_bytes()).is_some())
+    const LINTS: &[&str] = &["cargo", "multiple_crate_versions", "wildcard_dependencies", "negative_feature_names", "redundant_feature_names"];
+    // Not a lexer: looking for a path at every `clippy` finds the ones in
+    // strings and comments too, but a string that holds `/*` hides nothing.
+    let text = String::from_utf8_lossy(text);
+    text.match_indices("clippy").any(|(at, tool)| {
+        let path = skip_trivia(&text[at + tool.len()..]).strip_prefix("::");
+        path.map(skip_trivia).is_some_and(|name| {
+            let name = name.strip_prefix("r#").unwrap_or(name);
+            // `clippy::$lint` in a macro can be any lint. Lints have dashes
+            // for underscores on a command line.
+            name.starts_with('$') || LINTS.iter().any(|lint| {
+                name.get(..lint.len()).is_some_and(|n| n.replace('-', "_") == *lint)
+            })
+        })
+    })
+}
+
+/// `text` without the whitespace and Rust comments at its start.
+fn skip_trivia(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '\u{200e}' | '\u{200f}'));
+        if text.starts_with("//") {
+            text = text.find('\n').map_or("", |end| &text[end..]);
+        } else if text.starts_with("/*") {
+            text = skip_block_comment(text);
+        } else {
+            return text;
+        }
+    }
+}
+
+/// What follows the (nested) block comment at the start of `text`.
+fn skip_block_comment(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let (mut at, mut depth) = (0, 0);
+    while at < bytes.len() {
+        at += match &bytes[at..] {
+            [b'/', b'*', ..] => { depth += 1; 2 }
+            [b'*', b'/', ..] => { depth -= 1; 2 }
+            _ => 1,
+        };
+        if depth == 0 {
+            return &text[at..];
+        }
+    }
+    ""
+}
+
+/// The file that runs as `program`: its name in the first directory of
+/// `PATH` that has it, unless it is a path already. (How Windows looks for
+/// a bare name also depends on the parent process: `None`.)
+fn resolve_program(program: &str, cwd: &Path, path: Option<OsString>) -> Option<PathBuf> {
+    if Path::new(program).components().count() > 1 || program.contains(std::path::MAIN_SEPARATOR) {
+        return Some(cwd.join(program));
+    }
+    #[cfg(unix)]
+    return std::env::split_paths(&path?).map(|dir| cwd.join(dir).join(program)).find(|file| {
+        fs::metadata(file).is_ok_and(|md| md.is_file() && std::os::unix::fs::PermissionsExt::mode(&md.permissions()) & 0o111 != 0)
+    });
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// The canonical path and the hash of the driver at `path`. `None` for
+/// rustup's proxy, which runs the driver of a toolchain it chooses.
+fn driver_id(path: &Path) -> Option<(PathBuf, String)> {
+    let real = path.canonicalize().ok()?;
+    let data = fs::read(&real).ok()?;
+    let sha = sha256::hex_of(&data);
+    // The proxy is a symbolic link, a hard link or a copy.
+    let rustup = real.with_file_name(format!("rustup{}", std::env::consts::EXE_SUFFIX));
+    let copy = || fs::metadata(&rustup).is_ok_and(|md| md.len() == data.len() as u64) && file_sha(&rustup).as_ref() == Some(&sha);
+    (real != rustup && !copy()).then_some((real, sha))
 }
 
 /// What determines the output of a clippy-driver unit besides what the key
 /// of a rustc unit holds: the driver, what it reads from the environment,
 /// its configuration file and the package's manifest. An error names what
 /// cannot be keyed.
-fn clippy_key(driver: &str, inv: &Invocation, cwd: &Path, env: impl Fn(&str) -> Option<OsString>) -> Result<String, &'static str> {
+fn clippy_key(driver: Option<&Path>, inv: &Invocation, cwd: &Path, env: impl Fn(&str) -> Option<OsString>) -> Result<String, &'static str> {
     const UNTRACKED: &str = "untracked clippy input";
     let mut h = Sha256::new();
-    h.field("forge-clippy-v1");
-    h.field(driver);
+    h.field("forge-clippy-v2");
     // `rustc -vV` says nothing of a driver that was rebuilt or replaced.
-    h.field(stamp(&fs::metadata(driver).map_err(|_| UNTRACKED)?));
+    let (driver, sha) = driver.and_then(driver_id).ok_or("unknown clippy-driver")?;
+    h.field(driver.as_os_str().as_encoded_bytes());
+    h.field(sha);
     for name in ["CLIPPY_ARGS", "CLIPPY_CONF_DIR", "CLIPPY_DISABLE_DOCS_LINKS", "SYSROOT"] {
         h.field(name);
         match env(name) {
@@ -1048,29 +1176,39 @@ fn clippy_key(driver: &str, inv: &Invocation, cwd: &Path, env: impl Fn(&str) -> 
         }
     }
     let args = env("CLIPPY_ARGS").unwrap_or_default();
+    // rustc reads more arguments from the file.
+    if args.to_string_lossy().split("__CLIPPY_HACKERY__").any(|arg| arg.starts_with('@')) {
+        return Err("response file in CLIPPY_ARGS");
+    }
     if names_cargo_lint(args.as_encoded_bytes()) || inv.hashed.iter().any(|(_, value)| names_cargo_lint(value.as_bytes())) {
         return Err(CARGO_LINTS);
     }
-    let mut file = |path: PathBuf| match fs::read(&path) {
-        Ok(data) => {
-            h.field(path.as_os_str().as_encoded_bytes());
-            h.field(sha256::hex_of(&data));
-            Ok(true)
-        }
-        Err(_) if !path.exists() || path.is_dir() => Ok(false),
-        Err(_) => Err(UNTRACKED),
-    };
-    // Clippy takes the file of the nearest directory that has one, from
-    // CLIPPY_CONF_DIR or the manifest's directory up to the root. It warns
-    // about a directory that has both.
-    let manifest_dir = env("CARGO_MANIFEST_DIR").map(|dir| cwd.join(dir));
-    let starts = [env("CLIPPY_CONF_DIR").map(|dir| cwd.join(dir)), Some(manifest_dir.clone().unwrap_or_else(|| cwd.to_owned()))];
-    for start in starts.into_iter().flatten() {
-        for dir in start.canonicalize().map_err(|_| UNTRACKED)?.ancestors() {
-            let (dotted, plain) = (file(dir.join(".clippy.toml"))?, file(dir.join("clippy.toml"))?);
-            if dotted || plain {
-                break;
+    // Clippy names the file by its canonical path in what it prints.
+    // Returns whether the file was read.
+    let mut file = |path: PathBuf| {
+        let Ok(path) = path.canonicalize() else { return Ok(false) };
+        h.field(path.as_os_str().as_encoded_bytes());
+        match fs::read(&path) {
+            Ok(data) => {
+                h.field(sha256::hex_of(&data));
+                Ok(true)
             }
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::IsADirectory | io::ErrorKind::NotADirectory) => {
+                h.field("not a file");
+                Ok(false)
+            }
+            Err(_) => Err(UNTRACKED),
+        }
+    };
+    // Clippy (`conf.rs`) takes the file of the nearest directory that has
+    // one, from CLIPPY_CONF_DIR, or else the manifest's directory, up to
+    // the root. It warns about a directory that has both.
+    let manifest_dir = env("CARGO_MANIFEST_DIR").map(|dir| cwd.join(dir));
+    let start = env("CLIPPY_CONF_DIR").map(|dir| cwd.join(dir)).or_else(|| manifest_dir.clone()).unwrap_or_else(|| cwd.to_owned());
+    for dir in start.canonicalize().map_err(|_| UNTRACKED)?.ancestors() {
+        let (dotted, plain) = (file(dir.join(".clippy.toml"))?, file(dir.join("clippy.toml"))?);
+        if dotted || plain {
+            break;
         }
     }
     // `lint_groups_priority` reads it. Cargo may keep the unit's flags.
@@ -1692,9 +1830,14 @@ struct Unit<'a> {
 }
 
 impl Unit<'_> {
-    /// Restores the unit from `m`. On error nothing has been printed, and
-    /// the caller compiles instead.
-    fn restore(&self, manifest: &Path, m: &Manifest) -> io::Result<()> {
+    /// Where a unit that printed `stderr` is stored.
+    fn stored_under(&self, stderr: &str) -> Cow<'_, str> {
+        if is_quiet(stderr) { Cow::Borrowed(&self.k1) } else { Cow::Owned(rendered_key(&self.k1, self.inv)) }
+    }
+
+    /// Restores the unit from `m`, found under `key`. On error nothing has
+    /// been printed, and the caller compiles instead.
+    fn restore(&self, key: &str, manifest: &Path, m: &Manifest) -> io::Result<()> {
         let stderr = String::from_utf8(self.store.read_replay(&m.stderr)?).map_err(io::Error::other)?;
         let stdout = if m.stdout.is_empty() { Vec::new() } else { self.store.read_replay(&m.stdout)? };
         let template = m.depinfo.as_ref().map(|(_, sha)| {
@@ -1706,6 +1849,14 @@ impl Unit<'_> {
         let bad = |rel: &str| rel.is_empty() || Path::new(rel).components().any(|c| !matches!(c, std::path::Component::Normal(_)));
         if m.outputs.iter().any(|o| bad(&o.rel)) || m.depinfo.as_ref().is_some_and(|(name, _)| bad(name)) {
             return Err(io::Error::other("bad path in manifest"));
+        }
+        if self.stored_under(&stderr) != key {
+            return Err(io::Error::other("diagnostics rendered with unknown flags"));
+        }
+        let stderr = self.paths.expand_template(&stderr);
+        let reported = reported_outputs(self.inv, &stderr).ok_or_else(|| io::Error::other("bad artifact path in manifest"))?;
+        if reported.iter().any(|rel| m.outputs.iter().all(|o| o.rel != *rel)) {
+            return Err(io::Error::other("a reported artifact is missing from the manifest"));
         }
         // Verify the exact clones or copies before publishing any output.
         let mut scratch = Vec::new();
@@ -1730,7 +1881,7 @@ impl Unit<'_> {
         self.store.log_stat("hit", bytes, m.compile_ms, method);
         session_log(self.ctx, "hit", self.inv, bytes, m.compile_ms, method.name());
         let _ = io::stdout().write_all(&stdout);
-        let _ = io::stderr().write_all(self.paths.expand_template(&stderr).as_bytes());
+        let _ = io::stderr().write_all(stderr.as_bytes());
         Ok(())
     }
 
@@ -1741,7 +1892,7 @@ impl Unit<'_> {
         // NTFS can timestamp a new output just before SystemTime::now().
         // Snapshot this unit's names so such outputs still reach the manifest.
         #[cfg(windows)]
-        let mut before = collect_outputs(self.inv, UNIX_EPOCH, None).ok().map(|files| {
+        let before = collect_outputs(self.inv, UNIX_EPOCH, &HashSet::new(), None).ok().map(|files| {
             files.into_iter().map(|file| (file.path, file.modified)).collect::<HashMap<_, _>>()
         });
         #[cfg(not(windows))]
@@ -1750,12 +1901,11 @@ impl Unit<'_> {
         // With pipelining, cargo starts the dependents as soon as it sees
         // the metadata: its id must be on disk before that.
         let on_line = |line: &[u8]| {
-            if contains(line, b"\"$message_type\":\"artifact\"")
-                && contains(line, b"\"emit\":\"metadata\"")
-                && let Some(path) = std::str::from_utf8(line).ok().and_then(|l| json_string_field(l, "artifact"))
-                && let Some(sha) = file_sha(Path::new(&path))
+            if contains(line, b"\"emit\":\"metadata\"")
+                && let Some(path) = std::str::from_utf8(line).ok().and_then(reported_artifact)
+                && let Some(sha) = file_sha(&path)
             {
-                write_id(Path::new(&path), &self.k1, &sha, self.complete);
+                write_id(&path, &self.k1, &sha, self.complete);
             }
         };
         let mut run = run_rustc(compiler, args, extra, self.sdkroot, on_line);
@@ -1780,16 +1930,12 @@ impl Unit<'_> {
             return exit.code.unwrap_or(1);
         }
         let ms = clock.elapsed().as_millis() as u64;
-        #[cfg(windows)]
-        if let Some(before) = &mut before {
-            // A reported file was rewritten even if it kept its timestamp.
-            for line in stderr_all.split(|&b| b == b'\n').filter_map(|l| std::str::from_utf8(l).ok()) {
-                if let Some(path) = json_string_field(line, "artifact") {
-                    before.remove(Path::new(&path));
-                }
-            }
+        let reported = reported_outputs(self.inv, &String::from_utf8_lossy(&stderr_all));
+        if reported.is_none() {
+            why_not = why_not.or(Some("output outside the output directory"));
         }
-        let outputs = match collect_outputs(self.inv, started, before.as_ref()) {
+        let reported = reported.unwrap_or_default();
+        let outputs = match collect_outputs(self.inv, started, &reported, before.as_ref()) {
             Ok(o) => o,
             Err(_) => {
                 session_log(self.ctx, "miss", self.inv, 0, ms, "unreadable outputs");
@@ -1805,6 +1951,9 @@ impl Unit<'_> {
             [wide(&self.paths.target_dir), wide(&slash), slash.into_bytes()]
         };
         let output_count = outputs.len();
+        if reported.iter().any(|rel| outputs.iter().all(|o| o.rel != *rel)) {
+            why_not = why_not.or(Some("a reported artifact is missing"));
+        }
         let mut recorded = Vec::with_capacity(output_count);
         let mut bytes = 0;
         for OutputFile { rel, path, exec, .. } in outputs {
@@ -1877,6 +2026,7 @@ impl Unit<'_> {
             (k, v.map(|v| match self.paths.norm(&v) { Cow::Borrowed(_) => v, Cow::Owned(s) => s }))
         }).collect();
         let k2 = level2_key(&self.k1, &inputs, &env);
+        let key = self.stored_under(std::str::from_utf8(stderr).map_err(|_| "non-UTF-8 diagnostics")?);
         let io = |_| "store write failed";
         let stderr = self.paths.to_template(std::str::from_utf8(stderr).map_err(|_| "non-UTF-8 diagnostics")?).ok_or("unrelocatable diagnostics")?;
         let dep = self.paths.depinfo_paths(&dep_text, false).ok_or("unrelocatable dep-info")?;
@@ -1897,7 +2047,7 @@ impl Unit<'_> {
             stderr: self.store.ingest_replay(stderr.as_bytes()).map_err(io)?,
             stdout: if stdout.is_empty() { String::new() } else { self.store.ingest_replay(stdout).map_err(io)? },
         };
-        self.store.write_manifest(&self.k1, &k2, &m).map_err(io)?;
+        self.store.write_manifest(&key, &k2, &m).map_err(io)?;
         Ok(method)
     }
 }
@@ -2128,6 +2278,12 @@ pub fn run(args: &[String]) -> i32 {
         if apple {
             deps.extend(APPLE_TOOL_ENV.iter().map(|&k| (k, std::env::var(k).ok())));
         }
+        // Clippy reads it, and does not say so as it does for its other
+        // variables.
+        if is_clippy_driver(&compiler[0]) {
+            const NAME: &str = "CLIPPY_DISABLE_DOCS_LINKS";
+            deps.push((NAME, std::env::var(NAME).ok()));
+        }
         if let Err(e) = record_config_dependencies(&path, &deps) {
             eprintln!("forge: cannot record compiler configuration in {}: {e}", path.display());
             return 1;
@@ -2310,8 +2466,14 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     if !template_safe_path(&paths.target_dir) || !template_safe_path(&paths.out_dir) || paths.build_out.as_ref().is_some_and(|b| !template_safe_path(&b.0)) {
         why_not = why_not.or(Some("special characters in the target path"));
     }
+    let mut resolved = None;
     if clippy {
-        match clippy_key(&compiler[0], inv, Path::new(&cwd), |name| std::env::var_os(name)) {
+        // Run the file the key describes.
+        let driver = resolve_program(&compiler[0], Path::new(&cwd), std::env::var_os("PATH"));
+        if let Some(path) = driver.as_ref().and_then(|path| path.to_str()) {
+            resolved = Some([&[path.to_owned()], &compiler[1..]].concat());
+        }
+        match clippy_key(driver.as_deref().filter(|_| resolved.is_some()), inv, Path::new(&cwd), |name| std::env::var_os(name)) {
             Ok(digest) => hashed_extra.push(format!("clippy:{digest}")),
             Err(reason) => why_not = why_not.or(Some(reason)),
         }
@@ -2340,19 +2502,21 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     let unit = Unit { llvm_only_marker: marker, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy };
     if why_not.is_none() {
         let mut hashes = HashMap::new();
-        for (path, m) in store.manifests(&unit.k1) {
-            if inputs_match(&m, &paths, &mut hashes) {
-                match unit.restore(&path, &m) {
-                    Ok(()) => return 0,
-                    // An unsupported destination path or a file locked by
-                    // another process does not invalidate a shared entry.
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => drop(fs::remove_file(&path)),
-                    Err(_) => {}
+        for key in [unit.k1.clone(), rendered_key(&unit.k1, inv)] {
+            for (path, m) in store.manifests(&key) {
+                if inputs_match(&m, &paths, &mut hashes) {
+                    match unit.restore(&key, &path, &m) {
+                        Ok(()) => return 0,
+                        // An unsupported destination path or a file locked by
+                        // another process does not invalidate a shared entry.
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => drop(fs::remove_file(&path)),
+                        Err(_) => {}
+                    }
                 }
             }
         }
     }
-    unit.compile(compiler, rargs, &extra, why_not)
+    unit.compile(resolved.as_deref().unwrap_or(compiler), rargs, &extra, why_not)
 }
 
 #[cfg(test)]
@@ -2708,7 +2872,7 @@ mod tests {
         let line = inc_check(&f);
         let key = |line: &str, vars: &[(&str, &str)]| {
             let inv = parse_invocation(line).unwrap();
-            clippy_key(driver.to_str().unwrap(), &inv, &proj, |name| match name {
+            clippy_key(Some(&driver), &inv, &proj, |name| match name {
                 "CARGO_MANIFEST_DIR" => Some(member.clone().into_os_string()),
                 _ => vars.iter().find(|(k, _)| *k == name).map(|(_, v)| OsString::from(v)),
             })
@@ -2747,7 +2911,24 @@ mod tests {
         assert_eq!(key(&line, &[]).unwrap(), base);
         fs::write(conf.join("clippy.toml"), "").unwrap();
         assert_eq!(key(&line, &[]).unwrap(), base);
+        let from_conf = key(&line, &conf_dir);
+        new(from_conf.clone());
+        // CLIPPY_CONF_DIR replaces the package's directory.
+        fs::write(&near, "msrv = \"1.80\"").unwrap();
+        assert_eq!(key(&line, &conf_dir), from_conf);
+        fs::remove_file(&near).unwrap();
+        // Clippy prints where a link leads, and warns of a directory next
+        // to the file it reads.
+        #[cfg(unix)]
+        for target in ["one.toml", "two.toml"] {
+            fs::write(conf.join(target), "").unwrap();
+            std::os::unix::fs::symlink(conf.join(target), &near).unwrap();
+            new(key(&line, &[]));
+            fs::remove_file(&near).unwrap();
+        }
+        fs::create_dir(conf.join(".clippy.toml")).unwrap();
         new(key(&line, &conf_dir));
+        fs::remove_dir(conf.join(".clippy.toml")).unwrap();
         assert!(key(&line, &[("CLIPPY_CONF_DIR", "missing")]).is_err());
 
         // The manifest and the driver.
@@ -2755,6 +2936,14 @@ mod tests {
         new(key(&line, &[]));
         fs::write(&driver, "another driver").unwrap();
         new(key(&line, &[]));
+        // Same size, same modification time, other contents.
+        let modified = fs::metadata(&driver).unwrap().modified().unwrap();
+        fs::write(&driver, "another drivel").unwrap();
+        fs::File::options().write(true).open(&driver).unwrap().set_modified(modified).unwrap();
+        new(key(&line, &[]));
+        // rustup's proxy is not the driver.
+        fs::write(f.dir.join(format!("rustup{}", std::env::consts::EXE_SUFFIX)), "another drivel").unwrap();
+        assert!(key(&line, &[]).is_err());
         fs::remove_file(&driver).unwrap();
         assert!(key(&line, &[]).is_err());
     }
@@ -2774,10 +2963,15 @@ mod tests {
 
     #[test]
     fn units_that_run_cargo_lints_are_not_stored() {
-        for text in ["-Wclippy::cargo", "#![warn(clippy :: cargo)]", "clippy::wildcard-dependencies", "clippy::cargo_common_metadata"] {
+        for text in [
+            "-Wclippy::cargo", "#![warn(clippy :: cargo)]", "clippy::wildcard-dependencies", "clippy::cargo_common_metadata",
+            "#![warn(clippy /* comment */ :: cargo)]", "#![warn(clippy::/* a /* nested */ b */cargo)]",
+            "#![warn(clippy // line\n :: // another */\n cargo)]", "#![warn(clippy::r#cargo)]", "#![warn(clippy::$lint)]",
+            "const A: &str = \"/*\";\n#[warn(clippy/**/::cargo)]", "const A: &str = \"//\"; #[warn(clippy::cargo)]",
+        ] {
             assert!(names_cargo_lint(text.as_bytes()), "{text}");
         }
-        for text in ["", "-Wclippy::pedantic", "use cargo::core;"] {
+        for text in ["", "-Wclippy::pedantic", "use cargo::core;", "clippy::all // cargo", "clippy /* ::cargo", "clippy::/* cargo */all", "clippy"] {
             assert!(!names_cargo_lint(text.as_bytes()), "{text}");
         }
         let f = Fixture::new("cargo-lints");
@@ -2785,12 +2979,117 @@ mod tests {
         fs::write(&driver, "").unwrap();
         let key = |line: &str, clippy_args: &str| {
             let inv = parse_invocation(line).unwrap();
-            clippy_key(driver.to_str().unwrap(), &inv, &f.dir, |name| (name == "CLIPPY_ARGS").then(|| clippy_args.into()))
+            clippy_key(Some(&driver), &inv, &f.dir, |name| (name == "CLIPPY_ARGS").then(|| clippy_args.into()))
         };
         let line = inc_check(&f);
         assert!(key(&line, "-Wclippy::nursery").is_ok());
         assert_eq!(key(&line, "-Wclippy::cargo__CLIPPY_HACKERY__"), Err(CARGO_LINTS));
         assert_eq!(key(&format!("{line} --warn=clippy::multiple_crate_versions"), ""), Err(CARGO_LINTS));
+    }
+
+    #[test]
+    fn a_response_file_in_clippy_args_is_not_cached() {
+        let f = Fixture::new("clippy-response-file");
+        let driver = f.dir.join("clippy-driver");
+        fs::write(&driver, "").unwrap();
+        let line = inc_check(&f);
+        let key = |clippy_args: &str| {
+            clippy_key(Some(&driver), &parse_invocation(&line).unwrap(), &f.dir, |name| (name == "CLIPPY_ARGS").then(|| clippy_args.into()))
+        };
+        for args in ["@flags", "@flags__CLIPPY_HACKERY__", "-Wunused__CLIPPY_HACKERY__@shell:flags__CLIPPY_HACKERY__"] {
+            assert!(key(args).is_err(), "{args}");
+        }
+        assert!(key("--cfg=a@b__CLIPPY_HACKERY__").is_ok());
+        assert!(clippy_key(None, &parse_invocation(&line).unwrap(), &f.dir, |_| None).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn programs_are_found_as_the_system_finds_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new("resolve-program");
+        let write = |dir: &str, mode: u32| {
+            let file = f.dir.join(dir).join("clippy-driver");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            file
+        };
+        write("data", 0o644);
+        let (one, two) = (write("one", 0o755), write("two", 0o755));
+        let find = |dirs: &[&str]| resolve_program("clippy-driver", &f.dir, Some(std::env::join_paths(dirs).unwrap()));
+        assert_eq!(find(&["missing", "data", "one", "two"]), Some(one.clone()));
+        assert_eq!(find(&["two", "one"]), Some(two.clone()));
+        assert_eq!(find(&["missing", "data"]), None);
+        assert_eq!(resolve_program("clippy-driver", &f.dir, None), None);
+        assert_eq!(resolve_program(two.to_str().unwrap(), &f.dir, None), Some(two));
+        assert_eq!(resolve_program("./one/clippy-driver", &f.dir, None).unwrap().canonicalize().unwrap(), one.canonicalize().unwrap());
+    }
+
+    /// A rustc that reuses metadata of an earlier session, and reports it.
+    #[test]
+    #[cfg(unix)]
+    fn reported_artifacts_are_stored_whatever_their_time() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new("reported-artifacts");
+        let source = f.dir.join("lib.rs");
+        fs::write(&source, "").unwrap();
+        let old = UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::options().write(true).open(&source).unwrap().set_modified(old).unwrap();
+        let rustc = f.dir.join("rustc");
+        let out = &f.paths.out_dir;
+        let script = |reported: &str| {
+            let text = format!(
+                "#!/bin/sh\necho 'foo: {source}\n\n{source}:' > '{out}/foo-abc.d'\n\
+                 echo metadata > '{out}/libfoo-abc.rmeta'\ntouch -t 200109090146 '{out}/libfoo-abc.rmeta'\n\
+                 echo '{{\"$message_type\":\"artifact\",\"artifact\":\"{out}/{reported}\",\"emit\":\"metadata\"}}' >&2\n",
+                source = source.display(),
+            );
+            fs::write(&rustc, text).unwrap();
+            fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let line = inc_check(&f);
+        let inv = parse_invocation(&line).unwrap();
+        let store = Store::new(&f.ctx.store_root);
+        let k1 = "a".repeat(64);
+        let unit = Unit { llvm_only_marker: None, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false };
+        let compiler = [rustc.to_str().unwrap().to_string()];
+
+        // One that is not there makes the unit incomplete.
+        script("libfoo-abc.other");
+        assert_eq!(unit.compile(&compiler, &[], &[], None), 0);
+        assert_eq!(store.manifests(&k1).count(), 0);
+
+        script("libfoo-abc.rmeta");
+        assert_eq!(unit.compile(&compiler, &[], &[], None), 0);
+        let (path, mut m) = store.manifests(&k1).next().unwrap();
+        assert_eq!(m.outputs.iter().map(|o| o.rel.as_str()).collect::<Vec<_>>(), ["libfoo-abc.rmeta"]);
+        let rmeta = inv.out_dir.join("libfoo-abc.rmeta");
+        assert!(fs::metadata(&rmeta).unwrap().modified().unwrap() < old + std::time::Duration::from_secs(2 * 86_400));
+        fs::remove_file(&rmeta).unwrap();
+        unit.restore(&k1, &path, &m).unwrap();
+        assert_eq!(fs::read(&rmeta).unwrap(), b"metadata\n");
+
+        // Nor is a manifest without it restored, with or without messages.
+        m.outputs.clear();
+        assert!(unit.restore(&k1, &path, &m).is_err());
+        m.stderr = store.ingest_replay(b"").unwrap();
+        assert!(unit.restore(&k1, &path, &m).is_err());
+    }
+
+    #[test]
+    fn only_diagnostics_are_stored_with_their_rendering() {
+        let f = Fixture::new("rendering");
+        let line = f.cmdline();
+        let key = |flags: &str| {
+            let line = format!("{line} {flags}");
+            rendered_key("k1", &parse_invocation(&line).unwrap())
+        };
+        let keys = ["", "--color=always", "--color=never", "--diagnostic-width=80", "--diagnostic-width 40"].map(key);
+        assert_eq!(keys.iter().collect::<HashSet<_>>().len(), keys.len());
+        assert_eq!(key("--color=always"), key("--color always"));
+        assert!(is_quiet("") && is_quiet("{\"$message_type\":\"artifact\",\"artifact\":\"/a\"}\n"));
+        assert!(!is_quiet("warning: unused\n") && !is_quiet("{\"$message_type\":\"diagnostic\"}\n"));
     }
 
     #[test]
@@ -3414,10 +3713,15 @@ mod tests {
         }
         let cmd = f.cmdline();
         let inv = parse_invocation(&cmd).unwrap();
-        let names: Vec<String> = collect_outputs(&inv, before, Some(&HashMap::new())).unwrap().into_iter().map(|o| o.rel).collect();
+        let names: Vec<String> = collect_outputs(&inv, before, &HashSet::new(), Some(&HashMap::new())).unwrap().into_iter().map(|o| o.rel).collect();
         assert_eq!(names, ["foo-abc.1.rcgu.o", "libfoo-abc.rlib", "libfoo-abc.rmeta"]);
         // Files older than the compilation are leftovers, not outputs.
-        assert!(collect_outputs(&inv, SystemTime::now() + std::time::Duration::from_secs(5), None).unwrap().is_empty());
+        let later = SystemTime::now() + std::time::Duration::from_secs(5);
+        assert!(collect_outputs(&inv, later, &HashSet::new(), None).unwrap().is_empty());
+        // Unless rustc reported them.
+        let reported = HashSet::from(["libfoo-abc.rmeta".to_string()]);
+        let names: Vec<String> = collect_outputs(&inv, later, &reported, None).unwrap().into_iter().map(|o| o.rel).collect();
+        assert_eq!(names, ["libfoo-abc.rmeta"]);
     }
 
     #[test]
@@ -3439,14 +3743,14 @@ mod tests {
         let manifest = f.dir.join("manifest");
         for bad in [Some(&b"bad data"[..]), Some(&b"short"[..]), None] {
             if let Some(bytes) = bad { fs::write(&blob, bytes).unwrap(); } else { fs::remove_file(&blob).unwrap(); }
-            assert!(unit.restore(&manifest, &m).is_err());
+            assert!(unit.restore("k1", &manifest, &m).is_err());
             assert_eq!(fs::read(&old).unwrap(), b"previous output");
             assert!(!other.exists());
             assert!(!id_file(&old).exists());
             assert!(fs::read_dir(inv.out_dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".forge-tmp-")));
         }
         store.ingest_bytes(b"metadata").unwrap();
-        unit.restore(&manifest, &m).unwrap();
+        unit.restore("k1", &manifest, &m).unwrap();
         assert_eq!(fs::read(&old).unwrap(), b"new output");
         assert_eq!(fs::read(&other).unwrap(), b"metadata");
         assert_eq!(extern_id(&old), (unit_id("k1", &m.outputs[0].sha), true));
