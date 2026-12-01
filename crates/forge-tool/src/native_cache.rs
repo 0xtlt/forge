@@ -1,4 +1,5 @@
-//! Let ccache intercept compiler names resolved through Cargo's PATH.
+//! Let an object cache intercept compiler names resolved through Cargo's
+//! PATH: ccache, or the built-in one (see `native_objects.rs`) without it.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -7,12 +8,17 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::native_objects;
 use crate::sha256::Sha256;
 
 const DRIVERS: &[&str] = &["cc", "c++", "clang", "clang++", "gcc", "g++"];
 const CHECK: &str = "forge-ccache-compiler-check";
 const CHECK_COMMAND: &str = "forge-ccache-compiler-check %compiler%";
 const WRAPPERS: &str = "__FORGE_NATIVE_WRAPPERS";
+/// The directory, below the Forge home's `cache`, of the alias directories.
+pub(super) const WRAPPER_DIR: &str = "native-wrappers";
+/// What the environment says about the toolchain.
+pub(super) const TOOL_ENV: [&[&str]; 2] = [crate::wrapper::APPLE_TOOL_ENV, &["TOOLCHAINS", "DRIVERKIT_DEPLOYMENT_TARGET"]];
 const XCODE_DEVELOPER: &str = "__FORGE_NATIVE_DEVELOPER_DIR";
 const XCODE_SDK: &str = "__FORGE_NATIVE_SDKROOT";
 
@@ -26,7 +32,7 @@ pub(super) fn find(path: &[PathBuf], name: &OsStr) -> Option<PathBuf> {
 pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) {
     let inherited = std::env::var_os(WRAPPERS);
     let enabled = !no_store && std::env::var_os("FORGE_NATIVE_CACHE").as_deref() != Some(OsStr::new("0"));
-    cmd.env_remove(XCODE_DEVELOPER).env_remove(XCODE_SDK);
+    cmd.env_remove(XCODE_DEVELOPER).env_remove(XCODE_SDK).env_remove(native_objects::STORE);
     if !enabled && inherited.is_none() {
         cmd.env("PATH", path);
         return;
@@ -44,8 +50,18 @@ pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) {
     } else {
         path
     };
-    if enabled
-        && let Some(cache) = find(&dirs, OsStr::new("ccache"))
+    let cache = find(&dirs, OsStr::new("ccache"));
+    if enabled && (cache.is_none() || std::env::var_os("FORGE_NATIVE_CACHE").as_deref() == Some(OsStr::new("1"))) {
+        if let Ok(executable) = std::env::current_exe()
+            && let Ok(root) = std::path::absolute(native_objects::default_root())
+            && let Some(wrappers) = make_wrappers(&dirs, &executable)
+            && let Ok(path) = std::env::join_paths(std::iter::once(&wrappers).chain(&dirs))
+        {
+            cmd.env(WRAPPERS, wrappers).env("PATH", path).env(native_objects::STORE, root);
+            return;
+        }
+    } else if enabled
+        && let Some(cache) = cache
         && respects_path(&cache, &path)
         && let Some(wrappers) = make_wrappers(&dirs, &cache)
         && let Ok(path) = std::env::join_paths(std::iter::once(&wrappers).chain(&dirs))
@@ -104,7 +120,7 @@ fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
     let dir = std::path::absolute(crate::store::forge_home())
         .ok()?
         .join("cache")
-        .join("native-wrappers")
+        .join(WRAPPER_DIR)
         .join(hash.hex());
     let fresh = match crate::store::with_parent(&dir, || fs::DirBuilder::new().mode(0o700).create(&dir)) {
         Ok(()) => true,
@@ -202,7 +218,7 @@ fn xcode_sdk_identity(root: &Path, hash: &mut Sha256) -> Option<()> {
     settings.then_some(())
 }
 
-fn compiler_identity(compiler: &Path) -> Option<String> {
+pub(super) fn compiler_identity(compiler: &Path) -> Option<String> {
     let resolved = if cfg!(target_os = "macos") && compiler.parent() == Some(Path::new("/usr/bin"))
     {
         (compiler == Path::new("/usr/bin/cc"))
@@ -241,10 +257,7 @@ fn compiler_identity(compiler: &Path) -> Option<String> {
     ] {
         hash.field(value.to_le_bytes());
     }
-    for &name in crate::wrapper::APPLE_TOOL_ENV
-        .iter()
-        .chain(&["TOOLCHAINS", "DRIVERKIT_DEPLOYMENT_TARGET"])
-    {
+    for &name in TOOL_ENV.iter().flat_map(|names| names.iter()) {
         hash.field(name);
         hash.field(
             std::env::var_os(name)
@@ -255,9 +268,15 @@ fn compiler_identity(compiler: &Path) -> Option<String> {
     Some(hash.hex())
 }
 
-/// Called by ccache with the original compiler path. A failed check makes
-/// ccache run the compiler without using the cache.
+/// Called by ccache with the original compiler path, where a failed check
+/// makes ccache run the compiler without using the cache, or in the place of
+/// a compiler. A build script can keep an alias's path (CMake does) and run
+/// it in another environment: it is always a compiler.
 pub(super) fn run(argv0: &OsStr, args: &mut impl Iterator<Item = OsString>) -> Option<u8> {
+    let name = Path::new(argv0).file_name()?;
+    if DRIVERS.iter().any(|driver| name == *driver) {
+        return Some(native_objects::run(name, &args.collect::<Vec<_>>()));
+    }
     if Path::new(argv0).file_name()? != CHECK || std::env::var_os(WRAPPERS).is_none() {
         return None;
     }

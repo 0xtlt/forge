@@ -139,6 +139,7 @@ forge run / test / check / clippy / doc / install / bench ...
 forge store status                # size, units, space saved
 forge store gc [--older-than DAYS] [--max-size 5G] [--all]
 forge du                          # what ./target really costs on disk
+forge worktree seed [FROM]        # start a git worktree with the dependencies built in another
 ```
 
 `forge`'s own flags: `--llvm` (compile with LLVM), `--no-store`,
@@ -227,16 +228,31 @@ Three release builds of `forge-tool` at once (M4 Pro, 14 cores, AC, no store):
 One build alone takes 8.6 s in `auto` and 6.8 s in `max` (6.7 to 7.3 s before).
 Counts are samples of running threads every 0.1 s; the budgets are 10 and 5.
 
-On Unix, Forge automatically uses `ccache` when it is on `PATH` to cache C and C++
-objects produced by Cargo build scripts. This covers compiler calls that
-resolve `cc`, `c++`, `clang`, `clang++`, `gcc` or `g++` through `PATH`.
-Cargo still runs build scripts in a fresh target directory. A script
-building bundled SQLite, for example, can reuse its previous object file.
-Forge checks the selected compiler and preprocesses sources before reuse so
-new headers invalidate cached objects.
-Use `FORGE_NATIVE_CACHE=0` or `--no-store` to bypass Forge's automatic
-native cache. `ccache --show-stats` reports native cache hits independently
-of Forge's Rust store summary.
+On Unix, Forge caches the C, C++ and assembly objects that Cargo build
+scripts compile. Nothing needs to be installed: without `ccache` on `PATH`,
+the objects are kept in `$FORGE_HOME/native-cache`. A second worktree that
+builds bundled SQLite, `ring` or `aws-lc` runs the build scripts and compiles
+no C file. This covers compiler calls that resolve `cc`, `c++`, `clang`,
+`clang++`, `gcc` or `g++` through `PATH`.
+
+* Each source is preprocessed before its object is reused, so a changed
+  header, or one that appears, is a miss. The key also covers the compiler
+  (and the SDK), the options and, with debug information, the working
+  directory and the contents of every file read.
+* An object is shared between worktrees unless it contains a path of one of
+  them, such as debug information for a generated header.
+* Only `-c` of one source with `-o` is cached. Links, several sources,
+  options that read or write other files, dependency files without `-MF` and
+  `-MT`, and compilations that fail go to the compiler unchanged. Failures
+  are never stored.
+* The build's last line counts the objects (`C/C++: 312 objects reused, 0
+  compiled`); `forge store status` shows the cache and `forge store gc` prunes
+  it with the same limits as the store (`--max-size` applies to each).
+
+With `ccache` on `PATH`, Forge uses it instead, and `ccache --show-stats`
+reports its hits. `FORGE_NATIVE_CACHE=1` takes the built-in cache even then,
+and `FORGE_NATIVE_CACHE=0` or `--no-store` turns both off. Cargo still runs
+build scripts in a fresh target directory.
 
 Projects that call a compiler by absolute path can configure `ccache`
 explicitly. This example selects Xcode's Clang for Apple silicon builds.
@@ -268,6 +284,35 @@ $env:CCACHE_EXTRAFILES = ($helpers | ForEach-Object {
 }) -join ';'
 forge build --release --target x86_64-pc-windows-gnu
 ```
+
+`forge worktree seed [FROM]`, run in a git worktree without a target
+directory, clones the dependencies that another checkout of the repository
+has built (default: the main worktree). The files are copy-on-write clones on
+APFS, and on Linux filesystems with reflinks; elsewhere they are copies. The
+first build in the worktree then runs no build script of those dependencies.
+
+```sh
+git worktree add ../feature && cd ../feature
+forge worktree seed               # or: forge worktree seed ../other-checkout
+forge build
+```
+
+Only what Cargo can judge from another directory is taken:
+
+* Units of registry and git dependencies, with their fingerprints: Cargo
+  identifies them by version. Cargo compares the workspace's own crates and
+  path dependencies with the last build by modification time, so seeding them
+  could hide an edit. They are left out, and Cargo always builds them here.
+* Units that do not contain the other checkout's path (`env!("OUT_DIR")` in
+  a library, a CMake build directory). The others come from the store or are
+  built again. Cargo's record of a build script's `OUT_DIR` is updated.
+* Not `incremental`, final binaries or documentation. rustc does not reuse
+  incremental state from another working directory.
+
+A target directory that is not empty is left alone without `--force`, and a
+`target` that is a symbolic link always is. The command refuses to run while
+either directory is being built, or when `CARGO_TARGET_DIR` or a Cargo config
+puts the target directory elsewhere.
 
 `FORGE_BUILD_STD=1 forge build` (or `run`) also compiles the standard library
 with Forge (`cargo -Zbuild-std`; needs the `rust-src` component), with the

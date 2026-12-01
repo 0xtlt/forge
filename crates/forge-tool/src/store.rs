@@ -102,6 +102,27 @@ pub fn clone_or_copy(src: &Path, dst: &Path) -> io::Result<Method> {
     Ok(Method::Copy)
 }
 
+/// Had the file stopped changing at `at`, so that a later write must leave
+/// another timestamp? Linux stamps files with a clock that ticks every few
+/// milliseconds, and some filesystems only keep whole seconds.
+pub fn settled(md: &fs::Metadata, at: SystemTime) -> bool {
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(secs) = u64::try_from(md.ctime()) else { return false };
+        UNIX_EPOCH + Duration::new(secs, md.ctime_nsec() as u32)
+    };
+    #[cfg(not(unix))]
+    let Ok(changed) = md.modified() else { return false };
+    let nanos = changed.duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let margin = match nanos {
+        0 => Duration::from_secs(2),
+        _ if cfg!(target_os = "macos") => Duration::ZERO,
+        _ => Duration::from_millis(20),
+    };
+    changed + margin < at
+}
+
 /// Bytes that deleting `path` would free: 0 for a file whose blocks are all
 /// shared with a clone. `None` where the OS cannot tell.
 #[cfg(target_os = "macos")]

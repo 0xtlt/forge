@@ -493,7 +493,7 @@ fn home() -> PathBuf {
 
 /// The rustup proxy, which resolves the toolchain the way `cargo` does for
 /// the user. Not the first `cargo` on PATH: that may be another shim.
-fn proxy(tool: &str) -> PathBuf {
+pub(super) fn proxy(tool: &str) -> PathBuf {
     let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".cargo"));
     let p = cargo_home.join("bin").join(format!("{tool}{}", std::env::consts::EXE_SUFFIX));
     if p.exists() { p } else { PathBuf::from(tool) }
@@ -1058,6 +1058,7 @@ fn fallback_warning(krate: &str, reason: &str, earlier: bool) -> String {
 
 fn summarize(text: &str) -> Option<String> {
     let (mut hits, mut hit_bytes, mut hit_ms, mut misses, mut stored, mut copied) = (0u64, 0u64, 0u64, 0u64, 0u64, false);
+    let (mut native_hits, mut native_misses) = (0u64, 0u64);
     for line in text.lines() {
         let mut fields = line.split('\t');
         let (Some(kind), Some(_), Some(bytes), Some(ms), Some(detail), None) =
@@ -1074,6 +1075,8 @@ fn summarize(text: &str) -> Option<String> {
                 misses += 1;
                 stored += detail.starts_with("stored") as u64;
             }
+            "cc-hit" => native_hits += 1,
+            "cc-miss" => native_misses += 1,
             _ => {}
         }
     }
@@ -1086,6 +1089,9 @@ fn summarize(text: &str) -> Option<String> {
         s += &format!(" ({} {how}; {:.1} s of rustc skipped)", human(hit_bytes), hit_ms as f64 / 1000.0);
     }
     s += &format!(", {misses} compiled ({stored} added to the store)");
+    if native_hits + native_misses > 0 {
+        s += &format!("; C/C++: {native_hits} objects reused, {native_misses} compiled");
+    }
     Some(s)
 }
 
@@ -1776,6 +1782,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     }
     if let Some(path) = session {
         let _ = fs::remove_file(path);
+        let _ = fs::remove_dir_all(crate::wrapper::memo_dir(path));
     }
     link_tools.remove();
     drop(scheduled);
@@ -1838,6 +1845,14 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 println!("                 {} copied (the filesystem cannot clone, or the store is on another volume)", human(st.hit_bytes_copied));
             }
             println!("                 {} of the store shares its blocks with the target dir that built it", human(st.put_bytes_cloned));
+            #[cfg(unix)]
+            {
+                let native = Store::new(&crate::native_objects::default_root()).status();
+                println!(
+                    "C/C++ objects    {} ({}), reused {} times, {:.1} s of compilation skipped",
+                    native.units, human(native.blob_bytes + native.manifest_bytes), native.hits, native.hit_ms as f64 / 1000.0
+                );
+            }
         }
         Some("gc") => {
             let mut opts = GcOpts { older_than: Some(Duration::from_secs(30 * 86400)), max_bytes: None, all: false, blob_grace: Duration::from_secs(3600) };
@@ -1867,6 +1882,11 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 r.units_kept,
                 human(r.bytes_left)
             );
+            #[cfg(unix)]
+            {
+                let r = Store::new(&crate::native_objects::default_root()).gc(&opts);
+                println!("removed {} C/C++ objects ({}); {} left ({})", r.units_removed, human(r.bytes_freed), r.units_kept, human(r.bytes_left));
+            }
         }
         Some(other) => {
             eprintln!("forge store: unknown command `{other}` (status, gc, path)");

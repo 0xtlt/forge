@@ -815,7 +815,7 @@ fn replace_if_present<'a>(text: &'a str, from: &str, to: &str) -> Cow<'a, str> {
 }
 
 /// Cargo marks the root of a target directory with `CACHEDIR.TAG`.
-fn find_target_dir(out_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn find_target_dir(out_dir: &Path) -> Option<PathBuf> {
     if let Some(tagged) = out_dir.ancestors().skip(1).take(8).find(|d| d.join("CACHEDIR.TAG").is_file()) {
         return Some(tagged.to_owned());
     }
@@ -888,9 +888,16 @@ fn file_sha(path: &Path) -> Option<String> {
     fs::read(path).ok().map(|d| sha256::hex_of(&d))
 }
 
-/// Hash of the names and contents of every file below `dir`.
-fn tree_hash(dir: &Path) -> Option<String> {
-    fn walk(dir: PathBuf, rel: &str, parents: &mut Vec<PathBuf>, out: &mut Vec<(String, String)>) -> Option<()> {
+/// One entry below a hashed directory: a link's spelling, or a file.
+enum TreeEntry {
+    File(PathBuf, fs::Metadata),
+    Link(String),
+}
+
+/// Every file and link below `dir`, in the order they are hashed. `None` for
+/// a tree that cannot be identified (a cycle, a socket, an unreadable entry).
+fn tree_entries(dir: &Path) -> Option<Vec<(String, TreeEntry)>> {
+    fn walk(dir: PathBuf, rel: &str, parents: &mut Vec<PathBuf>, out: &mut Vec<(String, TreeEntry)>) -> Option<()> {
         if parents.contains(&dir) {
             return None;
         }
@@ -900,10 +907,10 @@ fn tree_hash(dir: &Path) -> Option<String> {
             let e = entry.ok()?;
             let name = format!("{rel}/{}", e.file_name().to_str()?);
             let mut path = e.path();
-            let mut kind = e.file_type().ok()?;
-            if kind.is_symlink() {
+            let mut md = e.metadata().ok()?;
+            if md.is_symlink() {
                 let target = fs::read_link(&path).ok()?;
-                out.push((name.clone(), format!("link:{target:?}")));
+                out.push((name.clone(), TreeEntry::Link(format!("link:{target:?}"))));
                 // The linker reads through the link. Its spelling alone
                 // cannot identify a generated archive or library directory.
                 path = match fs::canonicalize(path) {
@@ -911,12 +918,12 @@ fn tree_hash(dir: &Path) -> Option<String> {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(_) => return None,
                 };
-                kind = fs::metadata(&path).ok()?.file_type();
+                md = fs::metadata(&path).ok()?;
             }
-            if kind.is_dir() {
+            if md.is_dir() {
                 walk(path, &name, parents, out)?;
-            } else if kind.is_file() {
-                out.push((name, file_sha(&path)?));
+            } else if md.is_file() {
+                out.push((name, TreeEntry::File(path, md)));
             } else {
                 return None;
             }
@@ -924,15 +931,85 @@ fn tree_hash(dir: &Path) -> Option<String> {
         parents.pop();
         Some(())
     }
-    let mut files = Vec::new();
-    walk(fs::canonicalize(dir).ok()?, "", &mut Vec::new(), &mut files)?;
-    files.sort();
-    let mut h = Sha256::new();
-    for (name, sha) in files {
-        h.field(name);
-        h.field(sha);
+    let mut entries = Vec::new();
+    walk(dir.to_owned(), "", &mut Vec::new(), &mut entries)?;
+    // A link and the file behind it share a name.
+    entries.sort_by(|a, b| (&a.0, matches!(a.1, TreeEntry::Link(_))).cmp(&(&b.0, matches!(b.1, TreeEntry::Link(_)))));
+    Some(entries)
+}
+
+/// Hash of the names and contents of every file below `dir`.
+#[cfg(test)]
+fn tree_hash(dir: &Path) -> Option<String> {
+    memoized_tree_hash(dir, None)
+}
+
+/// [`tree_hash`], reading the contents once per build: every crate above a
+/// `-sys` crate gets its `-L native=` directory. `memo` is the build's
+/// directory of answers. An answer is named after the directory and the
+/// identity, size and times of everything below it, so a change of any file
+/// asks for another one.
+fn memoized_tree_hash(dir: &Path, memo: Option<&Path>) -> Option<String> {
+    let dir = fs::canonicalize(dir).ok()?;
+    let started = SystemTime::now();
+    let entries = tree_entries(&dir)?;
+    let memo = memo.map(|memo| memo.join(format!("tree-{}", tree_stamp(&dir, &entries))));
+    if let Some(text) = memo.as_ref().and_then(|file| fs::read_to_string(file).ok())
+        && text.len() == 64
+    {
+        return Some(text);
     }
-    Some(h.hex())
+    let mut h = Sha256::new();
+    for (name, entry) in &entries {
+        h.field(name);
+        match entry {
+            TreeEntry::File(path, _) => h.field(file_sha(path)?),
+            TreeEntry::Link(target) => h.field(target),
+        }
+    }
+    let digest = h.hex();
+    // A file written while it was read, or so recently that another write
+    // could leave the same times, has no answer to remember yet.
+    let settled = entries.iter().all(|(_, e)| !matches!(e, TreeEntry::File(_, md) if !store::settled(md, started)));
+    if let Some(file) = memo
+        && settled
+        && tree_entries(&dir).is_some_and(|now| file.ends_with(format!("tree-{}", tree_stamp(&dir, &now))))
+    {
+        let _ = write_artifact_record(&file, &digest);
+    }
+    Some(digest)
+}
+
+fn tree_stamp(dir: &Path, entries: &[(String, TreeEntry)]) -> String {
+    let mut h = Sha256::new();
+    h.field("forge-tree-v1");
+    h.field(dir.as_os_str().as_encoded_bytes());
+    for (name, entry) in entries {
+        h.field(name);
+        match entry {
+            TreeEntry::File(path, md) => {
+                h.field(path.as_os_str().as_encoded_bytes());
+                h.field(stamp(md));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    // Unlike the modification time, a program cannot set
+                    // the change time.
+                    for n in [md.dev(), md.ino(), md.ctime() as u64, md.ctime_nsec() as u64] {
+                        h.field(n.to_le_bytes());
+                    }
+                }
+            }
+            TreeEntry::Link(target) => h.field(target),
+        }
+    }
+    h.hex()
+}
+
+/// What the processes of one build remember for each other, next to the
+/// session log. The front-end removes it when the build is over.
+pub fn memo_dir(session: &Path) -> PathBuf {
+    session.with_extension("memo")
 }
 
 /// A flat external archive directory can be keyed exactly. Other search
@@ -999,7 +1076,7 @@ fn stamp(md: &fs::Metadata) -> String {
 
 /// Publish a small per-artifact record. Its final name can occupy the
 /// entire filesystem component, so stage it under an independent name.
-fn write_artifact_record(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write_artifact_record(path: &Path, text: &str) -> io::Result<()> {
     let (tmp, mut file) = loop {
         let tmp = store::temp_sibling(path);
         if tmp == path { continue; }
@@ -1110,13 +1187,14 @@ pub fn level1_key(
             None => h.field("-"),
         }
     }
+    let memo = ctx.session.as_deref().map(memo_dir);
     h.field("search");
     for (kind, path) in &inv.search_dirs {
         h.field(kind);
         h.field(paths.norm(path).as_bytes());
         let dir = Path::new(cwd).join(path);
         let digest = if dir.starts_with(&paths.target_dir) {
-            tree_hash(&dir)
+            memoized_tree_hash(&dir, memo.as_deref())
         } else {
             external_archive_dir(&dir)
         };
@@ -1130,7 +1208,7 @@ pub fn level1_key(
             // (`cargo:rustc-env=...` reaches rustc as an environment
             // variable that only this output identifies). If rustc consumes
             // a transcript as a source file, dep-info tracks its raw bytes.
-            hash_inputs(&mut h, tree_hash(Path::new(v)));
+            hash_inputs(&mut h, memoized_tree_hash(Path::new(v), memo.as_deref()));
             let unit_dir = Path::new(v).parent().unwrap_or(Path::new(v));
             for output in ["run/stdout", "output"] {
                 let text = fs::read_to_string(unit_dir.join(output)).unwrap_or_default();
@@ -3868,6 +3946,68 @@ mod tests {
         assert_ne!(second, f.key_of(&cmd));
         symlink(&out, native.join("parent")).unwrap();
         assert_eq!(tree_hash(&out), None);
+    }
+
+    #[test]
+    fn tree_hash_is_remembered_until_a_file_changes() {
+        let dir = store::test_dir("tree-memo");
+        let (native, memo) = (dir.join("native"), dir.join("memo"));
+        fs::create_dir_all(native.join("sub")).unwrap();
+        fs::write(native.join("liba.a"), "first").unwrap();
+        fs::write(native.join("sub/libb.a"), "b").unwrap();
+        let answers = || fs::read_dir(&memo).map_or(0, |rd| rd.count());
+        // Files this young are hashed without being remembered on
+        // filesystems with coarse times.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let first = memoized_tree_hash(&native, Some(&memo)).unwrap();
+        assert_eq!(first, tree_hash(&native).unwrap());
+        assert_eq!(answers(), 1);
+        // The second lookup takes the answer and reads no file.
+        let answer = fs::read_dir(&memo).unwrap().next().unwrap().unwrap().path();
+        let planted = "0".repeat(64);
+        fs::write(&answer, &planted).unwrap();
+        assert_eq!(memoized_tree_hash(&native, Some(&memo)).unwrap(), planted);
+        // Neither the same size nor the same modification time hides a change.
+        let file = native.join("sub/libb.a");
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, "c").unwrap();
+        if cfg!(unix) {
+            fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
+        }
+        let second = memoized_tree_hash(&native, Some(&memo)).unwrap();
+        assert_ne!(second, planted);
+        assert_ne!(second, first);
+        assert_eq!(second, tree_hash(&native).unwrap());
+        fs::write(native.join("libc.a"), "").unwrap();
+        assert_eq!(memoized_tree_hash(&native, Some(&memo)), tree_hash(&native));
+        // A torn answer is not one.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let third = memoized_tree_hash(&native, Some(&memo)).unwrap();
+        for e in fs::read_dir(&memo).unwrap() {
+            fs::write(e.unwrap().path(), "").unwrap();
+        }
+        assert_eq!(memoized_tree_hash(&native, Some(&memo)).unwrap(), third);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unit_keys_share_one_hash_of_a_native_directory() {
+        let mut f = Fixture::new("tree-memo-key");
+        f.ctx.session = Some(f.dir.join("forge-session"));
+        let native = Path::new(&f.paths.target_dir).join("native");
+        fs::create_dir_all(&native).unwrap();
+        fs::write(native.join("libx.a"), "first").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let cmd = format!("{} -L native={}", f.cmdline(), native.display());
+        let first = f.key_of(&cmd);
+        let memo = memo_dir(f.ctx.session.as_ref().unwrap());
+        let answer = fs::read_dir(&memo).unwrap().next().unwrap().unwrap().path();
+        fs::write(&answer, "0".repeat(64)).unwrap();
+        assert_ne!(f.key_of(&cmd), first, "the second unit takes the remembered hash");
+        fs::write(native.join("libx.a"), "other").unwrap();
+        let changed = f.key_of(&cmd);
+        f.ctx.session = None;
+        assert_eq!(f.key_of(&cmd), changed);
     }
 
     #[cfg(windows)]
