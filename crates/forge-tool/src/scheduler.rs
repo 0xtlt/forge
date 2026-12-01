@@ -4,9 +4,14 @@
 //! agents) would each use every core, so each rustc the wrapper starts also
 //! holds one of the machine's slots: the files
 //! `$FORGE_HOME/scheduler/slots/<n>`, locked while the slot is held. The
-//! kernel drops the lock of a process that dies, however it dies: a slot
-//! cannot leak, and needs no cleanup. (The process id in the file is only
+//! kernel drops the lock of processes that die, however they die: a slot
+//! cannot leak, and needs no cleanup. (The process ids in the file are only
 //! meaningful while the file is locked.)
+//!
+//! The compiler that uses a slot holds it too: it inherits the locked
+//! descriptors, so that a wrapper killed without its rustc does not free a
+//! slot that is in use. (Windows does not share locks with children: there,
+//! the compiler is in a job that ends with its wrapper.)
 //!
 //! A build uses the first `slots` files, as many as its power mode gives the
 //! machine (`power.rs`). They are taken from the last one down, so that a
@@ -22,20 +27,32 @@
 //! back when another rustc waits for its first. The slots of one build,
 //! first and extra ones, are also bounded by its `-j`: a second set of files
 //! in the build's own directory, `$FORGE_HOME/scheduler/builds/<id>`, which
-//! the front-end removes (or the next one, if it could not).
+//! the front-end removes (or the next one, if it could not). Whoever uses the
+//! directory (the front-end, cargo, a wrapper, its rustc) holds a shared lock
+//! on its `owner` file, and it is only removed under an exclusive one.
+//!
+//! Under a jobserver from outside (`make -j`), rustc keeps that one: its
+//! threads are the ones that jobserver has tokens for.
 //!
 //! Anything that fails here costs the scheduling, not the build.
 
+// What only the brokers use.
+#![cfg_attr(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")), allow(dead_code))]
+
 use std::fs::{self, File, TryLockError};
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DIR: &str = "__FORGE_SCHEDULER";
 const SLOTS: &str = "__FORGE_SCHEDULER_SLOTS";
 const BUILD: &str = "__FORGE_SCHEDULER_BUILD";
 const JOBS: &str = "__FORGE_SCHEDULER_JOBS";
+/// Set when cargo uses a jobserver from outside.
+const JOBSERVER: &str = "__FORGE_SCHEDULER_JOBSERVER";
 /// Set for what runs inside a rustc that holds a slot: a build started from
 /// a proc-macro would wait for slots its own rustc holds.
 const HELD: &str = "__FORGE_SCHEDULER_HELD";
@@ -66,34 +83,116 @@ fn is_locked(path: &Path) -> bool {
     })
 }
 
+/// Lets the programs this process starts from now on have `file`, and with it
+/// the locks on it (they belong to the open file, not to the process).
+#[cfg(unix)]
+fn share_with_children(file: &File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a descriptor of ours. (A failure only costs the sharing.)
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) };
+}
+
+#[cfg(not(unix))]
+fn share_with_children(_: &File) {}
+
+/// An open lock file.
+#[derive(Debug)]
+struct Handle {
+    file: File,
+    /// Locked by this process, through this handle: locking it again would
+    /// succeed.
+    held: AtomicBool,
+}
+
+impl Handle {
+    fn new(file: File) -> Arc<Handle> {
+        Arc::new(Handle { file, held: AtomicBool::new(false) })
+    }
+
+    fn try_lock(self: &Arc<Handle>) -> io::Result<Option<Slot>> {
+        if self.held.swap(true, Ordering::Acquire) {
+            return Ok(None);
+        }
+        match try_lock(&self.file) {
+            Ok(true) => Ok(Some(Slot(self.clone()))),
+            other => {
+                self.held.store(false, Ordering::Release);
+                other.map(|_| None)
+            }
+        }
+    }
+
+    fn lock_shared(self: &Arc<Handle>) -> io::Result<Slot> {
+        self.file.lock_shared()?;
+        self.held.store(true, Ordering::Relaxed);
+        Ok(Slot(self.clone()))
+    }
+}
+
+/// A lock. Held until dropped, or until this process and those that share
+/// the file end.
+#[derive(Debug)]
+struct Slot(Arc<Handle>);
+
+impl Slot {
+    /// Notes another process that holds it.
+    fn note(&self, pid: u32) {
+        let _ = writeln!(&self.0.file, "{pid}");
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // Closing the file is not enough while another process has a copy
+        // of the descriptor: one that is being started, or one a compiler
+        // left behind.
+        let _ = self.0.file.unlock();
+        self.0.held.store(false, Ordering::Release);
+    }
+}
+
+/// How many files of a pool are kept open for one rustc's extra threads, at
+/// most: it inherits the descriptors.
+const KEPT_OPEN: usize = 64;
+
 /// A set of `n` locks: the files `0..n` of a directory.
 #[derive(Clone, Debug)]
 struct Pool {
     dir: PathBuf,
     n: usize,
-}
-
-/// Held until dropped, or until the process ends.
-#[derive(Debug)]
-struct Slot(File);
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        // Closing the file is not enough while a process that is being
-        // started has a copy of the descriptor (until it runs its program).
-        let _ = self.0.unlock();
-    }
+    /// The files to use, if they have to be these open ones.
+    open: Option<Arc<[Arc<Handle>]>>,
 }
 
 impl Pool {
+    fn new(dir: PathBuf, n: usize) -> Pool {
+        Pool { dir, n: n.max(1), open: None }
+    }
+
+    fn handle(&self, k: usize) -> io::Result<Arc<Handle>> {
+        Ok(Handle::new(open(&self.dir.join(k.to_string()))?))
+    }
+
+    /// The same files, kept open ([`KEPT_OPEN`] of them).
+    fn kept_open(&self) -> io::Result<Pool> {
+        let open: io::Result<_> = (0..self.n).rev().take(KEPT_OPEN).map(|k| self.handle(k)).collect();
+        Ok(Pool { open: Some(open?), ..self.clone() })
+    }
+
     /// Does not wait.
     fn try_acquire(&self) -> io::Result<Option<Slot>> {
-        for k in (0..self.n).rev() {
-            let mut file = open(&self.dir.join(k.to_string()))?;
-            if try_lock(&file)? {
+        let count = self.open.as_ref().map_or(self.n, |open| open.len());
+        for i in 0..count {
+            let handle = match &self.open {
+                Some(open) => open[i].clone(),
+                None => self.handle(self.n - 1 - i)?,
+            };
+            if let Some(slot) = handle.try_lock()? {
                 // Whatever a dead holder left is overwritten.
-                let _ = file.set_len(0).and_then(|()| writeln!(file, "{}", std::process::id()));
-                return Ok(Some(Slot(file)));
+                let file = &mut &handle.file;
+                let _ = file.set_len(0).and_then(|()| file.rewind());
+                slot.note(std::process::id());
+                return Ok(Some(slot));
             }
         }
         Ok(None)
@@ -104,7 +203,8 @@ impl Pool {
         (0..self.n)
             .map(|k| self.dir.join(k.to_string()))
             .filter(|path| is_locked(path))
-            .filter_map(|path| fs::read_to_string(path).ok()?.trim().parse().ok())
+            .filter_map(|path| fs::read_to_string(path).ok())
+            .flat_map(|pids| pids.split_whitespace().filter_map(|pid| pid.parse().ok()).collect::<Vec<_>>())
             .collect()
     }
 }
@@ -112,8 +212,8 @@ impl Pool {
 /// The right to run one thread.
 #[derive(Debug)]
 pub struct Permit {
-    _build: Option<Slot>,
-    _machine: Slot,
+    build: Option<Slot>,
+    machine: Slot,
 }
 
 #[derive(Clone, Debug)]
@@ -127,19 +227,33 @@ impl Scheduler {
     fn new(root: &Path, slots: usize, build: Option<(&Path, usize)>) -> Scheduler {
         Scheduler {
             root: root.into(),
-            machine: Pool { dir: root.join("slots"), n: slots.max(1) },
-            build: build.filter(|(dir, _)| dir.is_dir()).map(|(dir, n)| Pool { dir: dir.into(), n: n.max(1) }),
+            machine: Pool::new(root.join("slots"), slots),
+            build: build.filter(|(dir, _)| dir.is_dir()).map(|(dir, n)| Pool::new(dir.into(), n)),
         }
     }
 
-    /// The scheduler the front-end set up for this build.
-    fn from_env() -> Option<Scheduler> {
+    /// The same, with the files of the slots open.
+    fn kept_open(&self) -> io::Result<Scheduler> {
+        Ok(Scheduler { root: self.root.clone(), machine: self.machine.kept_open()?, build: self.build.as_ref().map(Pool::kept_open).transpose()? })
+    }
+
+    fn share_with_children(&self) {
+        for handle in [Some(&self.machine), self.build.as_ref()].into_iter().flatten().filter_map(|pool| pool.open.as_ref()).flat_map(|open| open.iter()) {
+            share_with_children(&handle.file);
+        }
+    }
+
+    /// The scheduler the front-end set up for this build, and the lock that
+    /// keeps the build's directory.
+    fn from_env() -> Option<(Scheduler, Option<Slot>)> {
         if std::env::var_os(HELD).is_some() {
             return None;
         }
         let number = |name: &str| std::env::var(name).ok()?.parse().ok();
         let build = std::env::var_os(BUILD).map(PathBuf::from).zip(number(JOBS));
-        Some(Scheduler::new(Path::new(&std::env::var_os(DIR)?), number(SLOTS)?, build.as_ref().map(|(dir, n)| (dir.as_path(), *n))))
+        let alive = build.as_ref().and_then(|(dir, _)| keep(dir));
+        let build = build.as_ref().filter(|_| alive.is_some()).map(|(dir, n)| (dir.as_path(), *n));
+        Some((Scheduler::new(Path::new(&std::env::var_os(DIR)?), number(SLOTS)?, build), alive))
     }
 
     /// Does not wait.
@@ -151,7 +265,7 @@ impl Scheduler {
             },
             None => None,
         };
-        Ok(self.machine.try_acquire()?.map(|slot| Permit { _build: build, _machine: slot }))
+        Ok(self.machine.try_acquire()?.map(|slot| Permit { build, machine: slot }))
     }
 
     fn acquire(&self) -> io::Result<Permit> {
@@ -165,9 +279,7 @@ impl Scheduler {
             }
             if waiting.is_none() {
                 // Seen by the brokers ([`Scheduler::contended`]).
-                let file = open(&self.root.join("waiting"))?;
-                file.lock_shared()?;
-                waiting = Some(Slot(file));
+                waiting = Some(Handle::new(open(&self.root.join("waiting"))?).lock_shared()?);
             }
             std::thread::sleep(pause);
             pause = (pause * 2).min(WAIT.1);
@@ -190,6 +302,15 @@ impl Scheduler {
     }
 }
 
+/// Keeps the directory of a build from being removed. None: it was.
+fn keep(dir: &Path) -> Option<Slot> {
+    let owner = dir.join("owner");
+    let file = File::options().read(true).write(true).open(&owner).ok()?;
+    let slot = Handle::new(file).lock_shared().ok()?;
+    // It can have been removed until the lock was ours.
+    owner.exists().then_some(slot)
+}
+
 /// Is one of these processes stopped (`^Z`, SIGSTOP)?
 #[cfg(unix)]
 fn stopped(pids: &[u32]) -> bool {
@@ -209,43 +330,136 @@ fn stopped(_: &[u32]) -> bool {
 /// The slot and the extra threads of one rustc. Dropped once it ended.
 #[derive(Debug, Default)]
 pub struct Lease {
-    #[cfg(unix)]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     broker: Option<Broker>,
     permit: Option<Permit>,
+    alive: Option<Slot>,
+    #[cfg(windows)]
+    job: Option<job::Job>,
 }
 
 impl Lease {
     /// Waits for a slot, for a rustc this wrapper is about to start.
     pub fn acquire() -> Lease {
-        let Some(scheduler) = Scheduler::from_env() else { return Lease::default() };
-        let Ok(permit) = scheduler.acquire() else { return Lease::default() };
-        Lease {
-            #[cfg(unix)]
-            broker: Broker::start(scheduler),
-            permit: Some(permit),
+        match Scheduler::from_env() {
+            Some((scheduler, alive)) => Lease::of(&scheduler, alive, std::env::var_os(JOBSERVER).is_some()),
+            None => Lease::default(),
         }
     }
 
-    pub fn configure(&self, cmd: &mut Command) {
-        if self.permit.is_some() {
-            cmd.env(HELD, "1");
+    /// `jobserver`: rustc has one that is not cargo's own.
+    fn of(scheduler: &Scheduler, alive: Option<Slot>, jobserver: bool) -> Lease {
+        let Ok(permit) = scheduler.acquire() else { return Lease::default() };
+        // Targets where rustc's FIFO is known to behave; elsewhere, rustc
+        // keeps the jobserver of cargo.
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        let broker = if jobserver { None } else { Broker::start(scheduler) };
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+        let _ = jobserver;
+        Lease {
+            #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+            broker,
+            permit: Some(permit),
+            alive,
+            #[cfg(windows)]
+            job: None,
         }
-        #[cfg(unix)]
+    }
+
+    /// Starts the rustc, which holds what this lease does for as long as it
+    /// runs.
+    pub fn spawn(&mut self, cmd: &mut Command) -> io::Result<Child> {
+        let Some(permit) = &self.permit else { return cmd.spawn() };
+        cmd.env(HELD, "1");
+        for slot in [Some(&permit.machine), permit.build.as_ref(), self.alive.as_ref()].into_iter().flatten() {
+            share_with_children(&slot.0.file);
+        }
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
         if let Some(broker) = &self.broker {
+            broker.scheduler.share_with_children();
             cmd.env("CARGO_MAKEFLAGS", format!("-j --jobserver-auth=fifo:{}", broker.fifo.display()));
+        }
+        let child = cmd.spawn()?;
+        permit.machine.note(child.id());
+        #[cfg(windows)]
+        {
+            self.job = job::Job::of(&child);
+        }
+        Ok(child)
+    }
+}
+
+/// A process that ends with this one.
+#[cfg(windows)]
+mod job {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::process::Child;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Limits {
+        times: [i64; 2],
+        flags: u32,
+        working_set: [usize; 2],
+        active_processes: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+        io: [u64; 6],
+        memory: [usize; 4],
+    }
+
+    const EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+    }
+
+    #[derive(Debug)]
+    pub struct Job(OwnedHandle);
+
+    impl Job {
+        pub fn of(child: &Child) -> Option<Job> {
+            // SAFETY: no attributes, no name.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            // SAFETY: a handle that is ours.
+            let job = Job(unsafe { OwnedHandle::from_raw_handle(handle) });
+            // SAFETY: two valid handles.
+            (job.limit(KILL_ON_JOB_CLOSE) && unsafe { AssignProcessToJobObject(handle, child.as_raw_handle()) } != 0).then_some(job)
+        }
+
+        fn limit(&self, flags: u32) -> bool {
+            let limits = Limits { flags, ..Limits::default() };
+            // SAFETY: a valid handle, and the structure of this class.
+            unsafe { SetInformationJobObject(self.0.as_raw_handle(), EXTENDED_LIMIT_INFORMATION, (&raw const limits).cast(), size_of::<Limits>() as u32) != 0 }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // rustc ended. The servers of the linker live on.
+            self.limit(0);
         }
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 use broker::Broker;
 
-#[cfg(unix)]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 mod broker {
     use super::*;
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::{Condvar, Mutex};
     use std::thread::JoinHandle;
 
     /// How often a broker looks at what its rustc does with its tokens.
@@ -255,32 +469,26 @@ mod broker {
     #[derive(Debug)]
     pub struct Broker {
         pub fifo: PathBuf,
+        /// Whose files rustc shares: it uses the slots its threads run on.
+        pub scheduler: Arc<Scheduler>,
         over: Arc<(Mutex<bool>, Condvar)>,
         thread: Option<JoinHandle<()>>,
     }
 
     fn make_fifo(path: &Path) -> io::Result<File> {
-        use std::ffi::{CString, c_char, c_int};
-        #[cfg(target_vendor = "apple")]
-        type Mode = u16;
-        #[cfg(not(target_vendor = "apple"))]
-        type Mode = u32;
-        unsafe extern "C" {
-            fn mkfifo(path: *const c_char, mode: Mode) -> c_int;
-        }
-        const O_NONBLOCK: i32 = if cfg!(target_vendor = "apple") { 0x4 } else { 0o4000 };
-        let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(io::Error::other)?;
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(io::Error::other)?;
         // SAFETY: a C string.
-        if unsafe { mkfifo(name.as_ptr(), 0o600) } != 0 {
+        if unsafe { libc::mkfifo(name.as_ptr(), 0o600 as libc::mode_t) } != 0 {
             return Err(io::Error::last_os_error());
         }
         // Not blocking: this open file description is not rustc's.
-        File::options().read(true).write(true).custom_flags(O_NONBLOCK).open(path)
+        File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(path)
     }
 
     impl Broker {
         /// `None`: rustc keeps the jobserver of cargo.
-        pub fn start(scheduler: Scheduler) -> Option<Broker> {
+        pub fn start(scheduler: &Scheduler) -> Option<Broker> {
+            let scheduler = Arc::new(scheduler.kept_open().ok()?);
             let name = format!("jobserver-{}", std::process::id());
             // The path is a word of `CARGO_MAKEFLAGS`.
             let usable = |dir: &Path| dir.to_str().is_some_and(|d| !d.contains(char::is_whitespace));
@@ -290,7 +498,7 @@ mod broker {
             let _ = fs::remove_file(&fifo);
             let file = make_fifo(&fifo).ok()?;
             let over = Arc::new((Mutex::new(false), Condvar::new()));
-            let mut broker = Broker { fifo, over: over.clone(), thread: None };
+            let mut broker = Broker { fifo, scheduler: scheduler.clone(), over: over.clone(), thread: None };
             let max = scheduler.build.as_ref().map_or(scheduler.machine.n, |b| b.n.min(scheduler.machine.n)) - 1;
             if max > 0 {
                 broker.thread = Some(std::thread::Builder::new().spawn(move || serve(&scheduler, file, max, &over)).ok()?);
@@ -359,8 +567,8 @@ mod broker {
             let build = Build::start(&dir, 4, 3).unwrap();
             let scheduler = build.scheduler();
             let first = scheduler.acquire().unwrap();
-            let broker = Broker::start(scheduler.clone()).unwrap();
-            let mut client = File::options().read(true).write(true).custom_flags(if cfg!(target_vendor = "apple") { 4 } else { 0o4000 }).open(&broker.fifo).unwrap();
+            let broker = Broker::start(&scheduler).unwrap();
+            let mut client = File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&broker.fifo).unwrap();
             let mut token = [0];
             // `-j 3`: two threads besides the first, though the machine has three.
             let mut held = 0;
@@ -402,6 +610,8 @@ pub struct Build {
     jobs: usize,
     /// Locked for as long as the build runs.
     owner: Option<Slot>,
+    /// Cargo is given a jobserver from outside.
+    jobserver: bool,
 }
 
 impl Build {
@@ -410,8 +620,8 @@ impl Build {
         let builds = root.join("builds");
         fs::create_dir_all(root.join("slots"))?;
         fs::create_dir_all(&builds)?;
-        // A directory whose owner is not locked is a dead build's: not one
-        // that is just being made, under this lock.
+        // A directory whose owner nobody has locked is a dead build's: not
+        // one that is just being made, under this lock.
         let making = open(&root.join("builds.lock"))?;
         making.lock()?;
         for entry in fs::read_dir(&builds)?.flatten() {
@@ -420,21 +630,36 @@ impl Build {
                 Ok(f) => try_lock(f).unwrap_or(false),
                 Err(e) => e.kind() == io::ErrorKind::NotFound,
             };
-            drop(owner);
             if dead {
+                // (Still locked: see `keep`.)
                 let _ = fs::remove_dir_all(entry.path());
             }
         }
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let dir = builds.join(format!("{}-{nanos}", std::process::id()));
         fs::create_dir(&dir)?;
-        let owner = open(&dir.join("owner"))?;
-        owner.lock()?;
-        Ok(Build { root: root.into(), dir, slots, jobs, owner: Some(Slot(owner)) })
+        let owner = Handle::new(open(&dir.join("owner"))?).lock_shared()?;
+        Ok(Build { root: root.into(), dir, slots, jobs, owner: Some(owner), jobserver: false })
     }
 
+    /// Cargo uses a jobserver from outside, which its rustcs keep.
+    pub fn with_jobserver(mut self, jobserver: bool) -> Build {
+        self.jobserver = jobserver;
+        self
+    }
+
+    /// Cargo and what it runs keep the build's directory, if this process
+    /// is killed before they end.
     pub fn configure(&self, cmd: &mut Command) {
         cmd.env(DIR, &self.root).env(SLOTS, self.slots.to_string()).env(BUILD, &self.dir).env(JOBS, self.jobs.to_string());
+        if self.jobserver {
+            cmd.env(JOBSERVER, "1");
+        } else {
+            cmd.env_remove(JOBSERVER);
+        }
+        if let Some(owner) = &self.owner {
+            share_with_children(&owner.0.file);
+        }
     }
 
     #[cfg(test)]
@@ -445,14 +670,17 @@ impl Build {
 
 impl Drop for Build {
     fn drop(&mut self) {
-        drop(self.owner.take());
-        let _ = fs::remove_dir_all(&self.dir);
+        let Some(owner) = self.owner.take().map(|owner| owner.0.clone()) else { return };
+        // Not while a wrapper that cargo left behind uses it.
+        if let Ok(Some(_lock)) = owner.try_lock() {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
 /// No scheduling for what `cmd` runs, whatever this process inherited.
 pub fn disable(cmd: &mut Command) {
-    cmd.env_remove(DIR).env_remove(SLOTS).env_remove(BUILD).env_remove(JOBS);
+    cmd.env_remove(DIR).env_remove(SLOTS).env_remove(BUILD).env_remove(JOBS).env_remove(JOBSERVER);
 }
 
 #[cfg(test)]
@@ -506,37 +734,78 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    const HOLDER: &str = "FORGE_TEST_SCHEDULER_HOLDER";
+    const ORPHAN: &str = "FORGE_TEST_SCHEDULER_ORPHAN";
+
+    fn this_test_binary(test: &str) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", &format!("scheduler::tests::{test}")]).stdout(std::process::Stdio::null());
+        cmd
+    }
+
+    /// Not a test of its own: the compiler of the next one. It ends when it
+    /// is told to.
+    #[test]
+    fn helper_compiles_until_told() {
+        let Some(dir) = std::env::var_os(ORPHAN) else { return };
+        // It has a second thread, where it can be given a token for one.
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        {
+            use std::io::Read;
+            let flags = std::env::var("CARGO_MAKEFLAGS").unwrap();
+            let mut fifo = File::options().read(true).write(true).open(flags.split("fifo:").nth(1).unwrap()).unwrap();
+            fifo.read_exact(&mut [0]).unwrap();
+            fs::write(Path::new(&dir).join("token"), b"").unwrap();
+        }
+        let t = Instant::now();
+        while !Path::new(&dir).join("end").exists() && t.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Not a test of its own: the process the next one kills.
     #[test]
     fn helper_holds_a_slot_until_killed() {
-        let Some(dir) = std::env::var_os("FORGE_TEST_SCHEDULER_HOLDER") else { return };
-        let build = Build::start(Path::new(&dir), 1, 1).unwrap();
-        let _permit = build.scheduler().acquire().unwrap();
-        fs::write(Path::new(&dir).join("held"), b"").unwrap();
+        let Some(dir) = std::env::var_os(HOLDER) else { return };
+        let dir = Path::new(&dir);
+        let build = Build::start(dir, 2, 2).unwrap();
+        let mut lease = Lease::of(&build.scheduler(), keep(&build.dir), false);
+        let mut compiler = lease.spawn(this_test_binary("helper_compiles_until_told").env(ORPHAN, dir)).unwrap();
+        while cfg!(any(target_vendor = "apple", target_os = "linux", target_os = "android")) && !dir.join("token").exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::write(dir.join("held.tmp"), compiler.id().to_string()).unwrap();
+        fs::rename(dir.join("held.tmp"), dir.join("held")).unwrap();
+        compiler.wait().unwrap();
         std::thread::sleep(Duration::from_secs(60));
     }
 
     #[test]
-    fn a_killed_build_leaves_no_slot_and_no_directory_behind() {
+    fn a_killed_wrapper_s_slots_and_directory_are_its_compiler_s_until_it_ends() {
         let dir = crate::store::test_dir("scheduler-killed");
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "scheduler::tests::helper_holds_a_slot_until_killed"])
-            .env("FORGE_TEST_SCHEDULER_HOLDER", &dir)
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = this_test_binary("helper_holds_a_slot_until_killed").env(HOLDER, &dir).spawn().unwrap();
         let t = Instant::now();
         while !dir.join("held").exists() {
             assert!(t.elapsed() < Duration::from_secs(20));
             std::thread::sleep(Duration::from_millis(5));
         }
-        let scheduler = Scheduler::new(&dir, 1, None);
+        // (Elsewhere, the compiler has one slot and the other is free.)
+        let extra = cfg!(any(target_vendor = "apple", target_os = "linux", target_os = "android"));
+        let scheduler = Scheduler::new(&dir, 2, None);
+        let _other = if extra { None } else { scheduler.try_acquire().unwrap() };
         assert!(scheduler.try_acquire().unwrap().is_none());
-        assert_eq!(scheduler.machine.holders(), [child.id()]);
-        assert!(!stopped(&scheduler.machine.holders()));
+        // (On Windows, a locked file cannot be read.)
+        #[cfg(unix)]
+        {
+            let compiler: u32 = fs::read_to_string(dir.join("held")).unwrap().parse().unwrap();
+            let holders = scheduler.machine.holders();
+            assert!(holders.contains(&child.id()) && holders.contains(&compiler), "{holders:?}");
+            assert!(!stopped(&holders));
+        }
+        let builds = || fs::read_dir(dir.join("builds")).unwrap().count();
         // A build that starts meanwhile leaves it alone.
-        drop(Build::start(&dir, 1, 1).unwrap());
-        assert_eq!(fs::read_dir(dir.join("builds")).unwrap().count(), 1);
+        drop(Build::start(&dir, 2, 2).unwrap());
+        assert_eq!(builds(), 1);
         // Concurrent callers wait for it...
         let got = AtomicUsize::new(0);
         std::thread::scope(|s| {
@@ -550,18 +819,66 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
             assert_eq!(got.load(Ordering::SeqCst), 0);
             assert!(scheduler.contended());
-            // ...and have its slot once it is dead (SIGKILL on Unix).
+            // ...also once it is dead (SIGKILL on Unix), while its compiler
+            // runs. (On Windows, that one is dead too.)
             child.kill().unwrap();
             child.wait().unwrap();
+            if cfg!(unix) {
+                std::thread::sleep(Duration::from_millis(100));
+                assert_eq!(got.load(Ordering::SeqCst), 0);
+                drop(Build::start(&dir, 2, 2).unwrap());
+                assert_eq!(builds(), 1);
+                fs::write(dir.join("end"), b"").unwrap();
+            }
         });
         assert_eq!(got.into_inner(), 3);
         assert!(!scheduler.contended());
-        // The dead process's id was in the file; the new holder's is now.
+        // The dead processes' ids were in the file; the new holder's is now.
         let _permit = scheduler.try_acquire().unwrap().unwrap();
+        #[cfg(unix)]
         assert_eq!(scheduler.machine.holders(), [std::process::id()]);
-        let build = Build::start(&dir, 1, 1).unwrap();
-        assert_eq!(fs::read_dir(dir.join("builds")).unwrap().count(), 1);
-        drop((build, _permit));
+        let build = Build::start(&dir, 2, 2).unwrap();
+        assert_eq!(builds(), 1);
+        drop((build, _permit, _other));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_wrapper_keeps_the_directory_of_its_build() {
+        let dir = crate::store::test_dir("scheduler-alive");
+        let build = Build::start(&dir, 2, 2).unwrap();
+        let path = build.dir.clone();
+        let wrapper = keep(&path).unwrap();
+        // Cargo ended before its wrapper, and so did the front-end.
+        drop(build);
+        assert!(path.join("owner").exists());
+        drop(Build::start(&dir, 2, 2).unwrap());
+        assert!(path.join("owner").exists());
+        drop(wrapper);
+        drop(Build::start(&dir, 2, 2).unwrap());
+        assert!(!path.exists());
+        assert!(keep(&path).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_slot_is_held_once_by_the_files_kept_open() {
+        let dir = crate::store::test_dir("scheduler-open");
+        let build = Build::start(&dir, 3, 2).unwrap();
+        let scheduler = build.scheduler().kept_open().unwrap();
+        // Locking a file again through the same descriptor would succeed.
+        let held = [scheduler.try_acquire().unwrap().unwrap(), scheduler.try_acquire().unwrap().unwrap()];
+        assert!(scheduler.try_acquire().unwrap().is_none());
+        drop(held);
+        drop(build.scheduler().try_acquire().unwrap().unwrap());
+        // A shorter id over a longer text.
+        let slot = scheduler.machine.try_acquire().unwrap().unwrap();
+        slot.note(1);
+        drop(slot);
+        let _slot = scheduler.machine.try_acquire().unwrap().unwrap();
+        #[cfg(unix)]
+        assert_eq!(scheduler.machine.holders(), [std::process::id()]);
+        drop((_slot, build));
         fs::remove_dir_all(dir).unwrap();
     }
 

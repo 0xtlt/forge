@@ -183,9 +183,11 @@ echo "-" >> "$LOG""#;
 }
 
 #[test]
-fn a_killed_build_does_not_block_the_next_one() {
-    let cargo = r#""$RUSTC_WRAPPER" "$RUSTC" --crate-name c src/lib.rs --emit=metadata --out-dir "$PWD/out""#;
-    let rustc = "echo $PPID $$ >> \"$LOG\"\nif [ -n \"$HANG\" ]; then exec sleep 30; fi";
+fn a_killed_build_keeps_what_its_compiler_uses_and_then_blocks_nobody() {
+    let cargo = r#"
+echo $$ >> "$LOG.cargo"
+"$RUSTC_WRAPPER" "$RUSTC" --crate-name c src/lib.rs --emit=metadata --out-dir "$PWD/out""#;
+    let rustc = "echo $PPID $$ >> \"$LOG\"\nif [ -n \"$HANG\" ]; then exec sleep 60; fi";
     let f = Fixture::new("killed", cargo, rustc);
     let log = f.0.join("log");
     let env = [("FORGE_POWER", "max"), ("FORGE_JOBS", "1"), ("LOG", log.to_str().unwrap())];
@@ -198,19 +200,214 @@ fn a_killed_build_does_not_block_the_next_one() {
     let slots = f.0.join("home/scheduler/slots");
     let noted = fs::read_to_string(&log).unwrap();
     let (wrapper, rustc) = noted.trim().split_once(' ').unwrap();
-    let holders = || fs::read_dir(&slots).unwrap().flatten().filter(|e| fs::read_to_string(e.path()).is_ok_and(|t| t.trim() == wrapper)).count();
-    assert!(holders() >= 1, "the wrapper has no slot");
-    // The front-end, then the wrapper: nobody cleans up.
+    let slot = fs::read_dir(&slots).unwrap().flatten().map(|e| e.path())
+        .find(|path| fs::read_to_string(path).is_ok_and(|t| t.lines().any(|l| l == wrapper)))
+        .expect("the wrapper has no slot");
+    let locked = || fs::File::open(&slot).unwrap().try_lock().is_err();
+    let builds = || fs::read_dir(f.0.join("home/scheduler/builds")).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
+    // Starts a build, which looks for what dead ones left.
+    let another = || assert!(f.forge(&["build", "--no-store"], &env).status().unwrap().success());
+    let dir = builds();
+    assert_eq!(dir.len(), 1);
+    let kill = |pid: &str| assert!(Command::new("kill").args(["-9", pid]).status().unwrap().success());
+    // The front-end: nobody cleans up. Cargo and the wrapper go on.
     hung.kill().unwrap();
     hung.wait().unwrap();
-    assert!(Command::new("kill").args(["-9", wrapper]).status().unwrap().success());
-    assert_eq!(fs::read_dir(f.0.join("home/scheduler/builds")).unwrap().count(), 1);
-    // (The orphan holds nothing; it is only not left behind by the test.)
-    assert!(Command::new("kill").args(["-9", rustc]).status().unwrap().success());
+    if std::thread::available_parallelism().unwrap().get() > 1 {
+        another();
+    }
+    assert!(locked());
+    assert_eq!(builds(), dir);
+    // Cargo, then the wrapper: their compiler goes on.
+    kill(fs::read_to_string(log.with_extension("cargo")).unwrap().lines().next().unwrap());
+    kill(wrapper);
+    std::thread::sleep(Duration::from_millis(100));
+    if std::thread::available_parallelism().unwrap().get() > 1 {
+        another();
+    }
+    assert!(locked(), "the slot of a compiler that runs is free");
+    assert_eq!(builds(), dir);
+    kill(rustc);
     let t = Instant::now();
-    assert!(f.forge(&["build", "--no-store"], &env).status().unwrap().success());
+    while locked() {
+        assert!(t.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    another();
     assert!(t.elapsed() < Duration::from_secs(10));
-    assert_eq!(fs::read_dir(f.0.join("home/scheduler/builds")).unwrap().count(), 0);
+    assert_eq!(builds(), Vec::<PathBuf>::new());
+}
+
+/// Not a test of its own: a rustc that takes what tokens it can for a while.
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[test]
+fn helper_takes_tokens() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(log) = std::env::var_os("FORGE_TEST_TOKENS") else { return };
+    let flags = std::env::var("CARGO_MAKEFLAGS").unwrap();
+    let fifo = flags.split("--jobserver-auth=fifo:").nth(1).unwrap().split(' ').next().unwrap();
+    let mut file = fs::File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(fifo).unwrap();
+    let (t, mut tokens) = (Instant::now(), 0);
+    while t.elapsed() < Duration::from_millis(500) {
+        tokens += file.read(&mut [0]).unwrap_or(0);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    file.write_all(&vec![b'+'; tokens]).unwrap();
+    fs::write(log, format!("{fifo} {tokens}")).unwrap();
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[test]
+fn a_jobserver_from_outside_bounds_the_threads_too() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    // What cargo does: the jobserver it inherited, or one of its own.
+    let cargo = r#"
+export CARGO_MAKEFLAGS="${MAKEFLAGS:--j --jobserver-fds=8,9 --jobserver-auth=8,9}"
+"$RUSTC_WRAPPER" "$RUSTC" --crate-name c src/lib.rs --emit=metadata --out-dir "$PWD/out""#;
+    let f = Fixture::new("jobserver", cargo, "echo \"$CARGO_MAKEFLAGS\" > \"$LOG\"\ncase \"$CARGO_MAKEFLAGS\" in *fifo:*) exec \"$PROBE\" --exact helper_takes_tokens;; esac");
+    let (log, tokens) = (f.0.join("log"), f.0.join("tokens"));
+    let exe = std::env::current_exe().unwrap();
+    let env = [("FORGE_POWER", "max"), ("FORGE_JOBS", "4"), ("LOG", log.to_str().unwrap()), ("PROBE", exe.to_str().unwrap()), ("FORGE_TEST_TOKENS", tokens.to_str().unwrap())];
+    let run = |makeflags: Option<&str>| {
+        let mut cmd = f.forge(&["build", "--no-store"], &env);
+        let out = cmd.envs(makeflags.map(|m| ("MAKEFLAGS", m))).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        fs::read_to_string(&log).unwrap().trim().to_string()
+    };
+    let counted = || {
+        let text = fs::read_to_string(&tokens).unwrap();
+        let (fifo, count) = text.rsplit_once(' ').unwrap();
+        (PathBuf::from(fifo), count.parse::<usize>().unwrap())
+    };
+    // `make -j` with every job taken, as a FIFO.
+    let fifo = f.0.join("make");
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let mut make = fs::File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap();
+    let flags = format!("-j8 --jobserver-auth=fifo:{}", fifo.display());
+    assert_eq!(run(Some(&flags)), flags);
+    assert_eq!(counted(), (fifo.clone(), 0));
+    // With one job to spare.
+    make.write_all(b"+").unwrap();
+    run(Some(&flags));
+    assert_eq!(counted(), (fifo.clone(), 1));
+    // As the pipe of older ones.
+    assert_eq!(run(Some("-j8 --jobserver-auth=3,4")), "-j8 --jobserver-auth=3,4");
+    // Not under make: the machine's.
+    let own = run(None);
+    assert!(own.contains("--jobserver-auth=fifo:"), "{own}");
+    assert_ne!(counted().0, fifo);
+    assert!(counted().1 >= std::thread::available_parallelism().unwrap().get().min(2) - 1);
+}
+
+/// The toolchain of these tests.
+fn real(tool: &str) -> PathBuf {
+    Path::new(env!("CARGO")).with_file_name(tool)
+}
+
+#[test]
+fn cargo_s_own_configuration_says_how_many_jobs() {
+    let cargo = format!("case \"$*\" in *'config get'*) exec '{}' \"$@\";; esac\n{SAY}", env!("CARGO"));
+    let f = Fixture::new("config", &cargo, "");
+    let cores = std::thread::available_parallelism().unwrap().get();
+    let write = |path: &str, text: &str| {
+        let path = f.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    let check = |args: &[&str], env: &[(&str, &str)], jobs: usize| {
+        let env: Vec<_> = [("FORGE_POWER", "max")].iter().chain(env).copied().collect();
+        let out = f.run(args, &env);
+        // Not told: it would be told another number, or the same one.
+        assert_eq!(arguments(&out), args.join(" "));
+        assert!(out.0.contains(&format!("slots={} jobs={jobs} ", cores.max(jobs))), "{args:?}: {}", out.0);
+    };
+    // `--config`: a file, an expression, the last one, and before a variable.
+    write("project/two.toml", "[build]\njobs = 2\n");
+    check(&["build", "--config", "two.toml"], &[], 2);
+    check(&["--config=two.toml", "build"], &[], 2);
+    check(&["build", "--config", "build.jobs=3"], &[], 3);
+    check(&["build", "--config", "two.toml", "--config", "build.jobs=3"], &[], 3);
+    check(&["build", "--config", "two.toml"], &[("CARGO_BUILD_JOBS", "5")], 2);
+    // ...but not one that says nothing about it.
+    write("project/other.toml", "[net]\noffline = true\n");
+    let out = f.run(&["build", "--config", "other.toml"], &[("FORGE_POWER", "max")]);
+    assert_eq!(arguments(&out), format!("build -j {cores} --config other.toml"));
+    check(&["build", "--config", "other.toml"], &[("CARGO_BUILD_JOBS", "5")], 5);
+    // What cargo refuses is its own to say.
+    let out = f.run(&["build", "--config", "missing.toml"], &[("FORGE_POWER", "max")]);
+    assert_eq!(arguments(&out), "build --config missing.toml");
+    // `-C`: that directory's configuration, and paths relative to it.
+    write("elsewhere/.cargo/config.toml", "[build]\njobs = 4\n");
+    write("elsewhere/six.toml", "[build]\njobs = 6\n");
+    check(&["-C", "../elsewhere", "-Zunstable-options", "build"], &[], 4);
+    check(&["-C", "../elsewhere", "-Zunstable-options", "build", "--config", "six.toml"], &[], 6);
+    write("project/.cargo/config.toml", "[build]\njobs = 2\n");
+    check(&["-C", "../elsewhere", "-Zunstable-options", "build"], &[], 4);
+    check(&["build"], &[], 2);
+    // `include`, and a file's own value that wins over it.
+    write("project/.cargo/included.toml", "[build]\njobs = 7\n");
+    write("project/.cargo/config.toml", "include = [{ path = \"included.toml\" }]\n");
+    check(&["build"], &[], 7);
+    check(&["build"], &[("CARGO_BUILD_JOBS", "5")], 5);
+    write("project/.cargo/config.toml", "include = [{ path = \"included.toml\" }]\n[build]\njobs = 2\n");
+    check(&["build"], &[], 2);
+}
+
+/// With real tools: the number of front-end threads is in a unit's key in
+/// the store, and not in cargo's fingerprint.
+#[test]
+fn another_number_of_threads_compiles_nothing_again_and_has_its_own_key() {
+    let version = Command::new(real("rustc")).arg("-vV").output().unwrap();
+    if !String::from_utf8_lossy(&version.stdout).contains("nightly") {
+        // No `-Zthreads`.
+        return;
+    }
+    let f = Fixture::new("fingerprint", "", "");
+    fs::create_dir(f.0.join("project/src")).unwrap();
+    fs::write(f.0.join("project/src/lib.rs"), "pub fn one() -> u32 { 1 }\n").unwrap();
+    let target = f.0.join("project/target");
+    // The output, and what went into each key (a file per unit and key).
+    let build = |threads: &str, trace: &str| {
+        let traces = f.0.join(trace);
+        fs::create_dir(&traces).unwrap();
+        let out = f.forge(&["build", "--release", "--llvm", "--offline"], &[("FORGE_THREADS", threads), ("FORGE_VERBOSE", "1")])
+            .env("FORGE_CARGO", real("cargo")).env("FORGE_RUSTC", real("rustc"))
+            .env("FORGE_KEY_TRACE", &traces).env("FORGE_STORE", f.0.join("store"))
+            .output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{err}");
+        let mut keys: Vec<(String, String)> = fs::read_dir(traces).unwrap().flatten()
+            .map(|e| (e.file_name().into_string().unwrap(), fs::read_to_string(e.path()).unwrap())).collect();
+        keys.sort();
+        (err, keys)
+    };
+    let (err, one) = build("1", "cold-1");
+    assert!(err.contains("Compiling p ") && err.contains("miss p "), "{err}");
+    assert!(!one.is_empty());
+    // A warm target directory: cargo does not even start rustc.
+    for (threads, trace) in [("4", "warm-4"), ("2", "warm-2"), ("1", "warm-1")] {
+        let (err, keys) = build(threads, trace);
+        assert!(!err.contains("Compiling") && !err.contains("miss p ") && !err.contains("hit p "), "{err}");
+        assert_eq!(keys, []);
+    }
+    // A clean one, with the same store.
+    let clean = |threads: &str, trace: &str| {
+        fs::remove_dir_all(&target).unwrap();
+        build(threads, trace)
+    };
+    let (err, four) = clean("4", "clean-4");
+    assert!(err.contains("miss p ") && !err.contains("hit p "), "{err}");
+    let threads = |keys: &[(String, String)], flag: &str| keys.iter().any(|(_, text)| text.contains(flag));
+    assert!(threads(&four, "-Zthreads=4") && !threads(&one, "-Zthreads="), "{one:?} {four:?}");
+    assert!(four.iter().all(|(name, _)| one.iter().all(|(other, _)| name != other)), "{one:?} {four:?}");
+    // Each finds its own.
+    for (n, trace, expected) in [("1", "clean-1", &one), ("4", "again-4", &four)] {
+        let (err, keys) = clean(n, trace);
+        assert!(err.contains("hit p ") && !err.contains("miss p "), "{err}");
+        assert_eq!(&keys, expected);
+    }
 }
 
 #[test]

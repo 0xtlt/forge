@@ -25,6 +25,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// How often a pool that could use more threads asks for one.
@@ -60,8 +61,7 @@ fn configure(var: impl Fn(&str) -> Option<String>, cores: usize) -> Config {
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 fn open_fifo(path: &std::path::Path) -> Option<File> {
     use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-    const O_NONBLOCK: i32 = if cfg!(target_vendor = "apple") { 0x4 } else { 0o4000 };
-    let file = File::options().read(true).write(true).custom_flags(O_NONBLOCK).open(path).ok()?;
+    let file = File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(path).ok()?;
     file.metadata().is_ok_and(|m| m.file_type().is_fifo()).then_some(file)
 }
 
@@ -111,6 +111,17 @@ impl Budget {
             }
         }
         Some(permit)
+    }
+
+    /// `f` on a thread of its own, which has its permit until it ends.
+    fn try_spawn<T: Send + 'static>(&'static self, f: impl FnOnce() -> T + Send + 'static) -> Option<JoinHandle<T>> {
+        let permit = self.try_permit()?;
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _permit = permit;
+                f()
+            })
+            .ok()
     }
 
     fn run(&self, max: usize, worker: impl Fn() + Sync) -> usize {
@@ -184,6 +195,12 @@ pub fn limit() -> usize {
 /// Returns how many there were.
 pub fn run(max: usize, worker: impl Fn() + Sync) -> usize {
     budget().run(max, worker)
+}
+
+/// Runs `f` ahead, on another thread, if the process has one to spare now.
+/// The pools `f` runs count that thread as their calling one.
+pub fn try_spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<JoinHandle<T>> {
+    budget().try_spawn(f)
 }
 
 /// [`run`] on exactly `threads` threads: for a caller that was told how many.
@@ -273,6 +290,23 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_that_runs_ahead_has_a_permit_until_it_ends() {
+        let budget = |cap| -> &'static Budget { Box::leak(Box::new(Budget::new(Config { cap, without_fifo: cap, fifo: None }))) };
+        assert!(budget(1).try_spawn(|| ()).is_none());
+        let two = budget(2);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let ahead = two.try_spawn(move || wait.recv().is_ok()).unwrap();
+        assert!(two.try_spawn(|| ()).is_none());
+        assert_eq!(two.run(8, || std::thread::sleep(Duration::from_millis(10))), 1);
+        go.send(()).unwrap();
+        assert!(ahead.join().unwrap());
+        assert_eq!(two.extra.load(Ordering::SeqCst), 0);
+        // Also when it panics.
+        assert!(two.try_spawn(|| panic!("as expected")).unwrap().join().is_err());
+        assert_eq!(two.extra.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn a_panicking_worker_ends_the_pool() {
         let budget = Budget::new(Config { cap: 3, without_fifo: 3, fifo: None });
         let first = AtomicUsize::new(0);
@@ -295,8 +329,10 @@ mod tests {
         assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
         let mut server = open_fifo(&path).unwrap();
         let budget = Budget::new(Config { cap: 14, without_fifo: 1, fifo: Some(path.clone()) });
-        // No token: the calling thread does the work.
+        // No token (`-j1`): the calling thread does the work.
         assert_eq!(observe(&budget, 8, 4), (1, 1));
+        let ahead: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: Some(path.clone()) })));
+        assert!(ahead.try_spawn(|| ()).is_none());
         server.write_all(b"ab").unwrap();
         let (used, peak) = observe(&budget, 8, 40);
         assert_eq!(used, 3);

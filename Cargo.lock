@@ -147,6 +147,7 @@ version = "0.1.0"
 dependencies = [
  "bincode",
  "blake3",
+ "libc",
  "lz4_flex",
  "rustc-hash",
  "serde",
@@ -181,6 +182,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "forge",
+ "libc",
  "lz4_flex",
  "memchr",
  "serde_json",

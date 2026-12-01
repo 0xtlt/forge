@@ -887,6 +887,42 @@ enum Inputs {
 enum Fetch {
     Running(std::thread::JoinHandle<Fetched>),
     Done(Fetched),
+    /// This rustc had no thread to spare: whoever needs the modules reads
+    /// them.
+    Deferred(Request),
+}
+
+/// What [`prefetch`] is asked for.
+#[derive(Clone)]
+struct Request {
+    paths: Vec<PathBuf>,
+    hint: String,
+    program: String,
+}
+
+impl Request {
+    fn fetch(self) -> Fetched {
+        let Request { paths, hint, program } = self;
+        let root = cache_root();
+        if let Some(root) = &root {
+            let object_hint = std::fs::read_to_string(hint_path(root, &hint)).ok();
+            let selection = std::fs::read_to_string(pruned::Location::hint(root, &program)).ok();
+            if (object_hint.is_some() || selection.is_some()) && let Some(key) = deps_key_of(&paths) {
+                if object_hint.as_deref() == Some(&key) {
+                    return Fetched { deps_key: Some(key), inputs: Inputs::ObjectHint };
+                }
+                if selection.as_deref() == Some(&key)
+                    && let Some(snapshot) = pruned::Location::for_deps(&key).and_then(|loc| loc.read(paths.len()))
+                {
+                    return Fetched { deps_key: Some(key), inputs: Inputs::Pruned(snapshot) };
+                }
+            }
+        }
+        match fetch(&paths, root.is_some(), EAGER_MAX) {
+            Ok((deps_key, deps)) => Fetched { deps_key, inputs: Inputs::Fresh(Ok(deps)) },
+            Err(e) => Fetched { deps_key: None, inputs: Inputs::Fresh(Err(e)) },
+        }
+    }
 }
 
 impl Fetch {
@@ -894,6 +930,7 @@ impl Fetch {
         match self {
             Fetch::Running(h) => h.join().unwrap_or_else(|_| Fetched { deps_key: None, inputs: Inputs::Fresh(Err("reading a Forge LTO module panicked".into())) }),
             Fetch::Done(f) => f,
+            Fetch::Deferred(request) => request.fetch(),
         }
     }
 }
@@ -909,7 +946,8 @@ pub(crate) fn hint() -> &'static str {
 static PREFETCH: std::sync::Mutex<Option<(Vec<PathBuf>, Fetch)>> = std::sync::Mutex::new(None);
 
 /// Starts reading and scanning the modules at `paths` on another thread, while rustc
-/// collects and lowers the executable's own code (see [`EAGER_MAX`]).
+/// collects and lowers the executable's own code (see [`EAGER_MAX`]), if
+/// it has a thread to spare (`ir::threads`). If not, [`take_or_read`] does it.
 /// With a cache ([`cache_root`]) the thread also hashes the files: while
 /// it scans them, or, when the last build of the same source (`hint`)
 /// left its result in the cache, before, and then it only scans them if
@@ -917,29 +955,13 @@ static PREFETCH: std::sync::Mutex<Option<(Vec<PathBuf>, Fetch)>> = std::sync::Mu
 pub(crate) fn prefetch(paths: &[PathBuf], hint: String, program: String) {
     let _ = PROGRAM.set(program.clone());
     let _ = HINT.set(hint.clone());
-    let owned = paths.to_vec();
-    let handle = std::thread::spawn(move || {
-        let root = cache_root();
-        if let Some(root) = &root {
-            let object_hint = std::fs::read_to_string(hint_path(root, &hint)).ok();
-            let selection = std::fs::read_to_string(pruned::Location::hint(root, &program)).ok();
-            if (object_hint.is_some() || selection.is_some()) && let Some(key) = deps_key_of(&owned) {
-                if object_hint.as_deref() == Some(&key) {
-                    return Fetched { deps_key: Some(key), inputs: Inputs::ObjectHint };
-                }
-                if selection.as_deref() == Some(&key)
-                    && let Some(snapshot) = pruned::Location::for_deps(&key).and_then(|loc| loc.read(owned.len()))
-                {
-                    return Fetched { deps_key: Some(key), inputs: Inputs::Pruned(snapshot) };
-                }
-            }
-        }
-        match fetch(&owned, root.is_some(), EAGER_MAX) {
-            Ok((deps_key, deps)) => Fetched { deps_key, inputs: Inputs::Fresh(Ok(deps)) },
-            Err(e) => Fetched { deps_key: None, inputs: Inputs::Fresh(Err(e)) },
-        }
-    });
-    *PREFETCH.lock().unwrap() = Some((paths.to_vec(), Fetch::Running(handle)));
+    let request = Request { paths: paths.to_vec(), hint, program };
+    let ahead = request.clone();
+    let fetch = match ir::threads::try_spawn(|| ahead.fetch()) {
+        Some(thread) => Fetch::Running(thread),
+        None => Fetch::Deferred(request),
+    };
+    *PREFETCH.lock().unwrap() = Some((paths.to_vec(), fetch));
 }
 
 /// The modules at `paths` (scanned ahead when they are the same files),
@@ -1075,7 +1097,8 @@ pub(crate) fn deps_key(paths: &[PathBuf]) -> Option<String> {
     cache_root()?;
     let mut slot = PREFETCH.lock().unwrap();
     if let Some((p, f)) = slot.take() {
-        if p == paths {
+        // (The key alone does not need the modules read.)
+        if p == paths && !matches!(f, Fetch::Deferred(_)) {
             let fetched = f.wait();
             let key = fetched.deps_key.clone();
             *slot = Some((p, Fetch::Done(fetched)));
@@ -1324,6 +1347,65 @@ fn prefetch_uses_decoded_size_and_keys_the_parsed_generation() {
     let (key, _) = fetch(paths, true, EAGER_MAX).unwrap();
     assert_eq!(key, new_key);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Not a test of its own: a rustc of the next one, which says how it reads
+/// the modules.
+#[test]
+fn helper_prefetches() {
+    let Ok(expected) = std::env::var("__FORGE_TEST_PREFETCH") else { return };
+    let dir = std::env::temp_dir().join(format!("forge-prefetch-helper-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("liba.forge-lto");
+    let mut bytes = format!("{MAGIC} 0 0 3\n").into_bytes();
+    forge_ir::sidecar::write_body(&mut bytes, "func @answer() -> i64 export {\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}\n").unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    let paths = std::slice::from_ref(&path);
+    prefetch(paths, "hint".into(), "program".into());
+    let how = match PREFETCH.lock().unwrap().as_ref().unwrap().1 {
+        Fetch::Running(_) => "running",
+        Fetch::Done(_) => "done",
+        Fetch::Deferred(_) => "deferred",
+    };
+    assert_eq!(how, expected);
+    if how == "deferred" {
+        // The key does not read them.
+        assert!(deps_key(paths).is_some());
+        assert!(matches!(PREFETCH.lock().unwrap().as_ref().unwrap().1, Fetch::Deferred(_)));
+    }
+    let (loaded, key) = take_or_read(paths, &mut ["answer"].into_iter()).unwrap();
+    assert!(key.is_some() && key == deps_key_of(paths));
+    assert!(loaded[0].module.to_string().contains("iconst.i64 7"));
+    assert!(PREFETCH.lock().unwrap().is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn prefetch_stays_within_the_threads_of_this_rustc() {
+    let run = |expected: &str, vars: &[(&str, &str)]| {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_none_or(|n| n.starts_with("FORGE_") || ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"].contains(&n)) {
+                cmd.env_remove(name);
+            }
+        }
+        // (Never written to.)
+        cmd.env("__FORGE_LTO_CACHE", std::env::temp_dir().join("forge-prefetch-no-cache")).env("__FORGE_LTO_CACHE_ID", "id");
+        let out = cmd.args(["--exact", "lto::helper_prefetches"]).env("__FORGE_TEST_PREFETCH", expected).envs(vars.iter().copied()).output().unwrap();
+        assert!(out.status.success(), "{vars:?}: {}", String::from_utf8_lossy(&out.stdout));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    };
+    run("deferred", &[("FORGE_CODEGEN_THREADS", "1")]);
+    run("running", &[("FORGE_CODEGEN_THREADS", "2")]);
+    run("deferred", &[("CARGO_MAKEFLAGS", "-j --jobserver-fds=3,4 --jobserver-auth=3,4")]);
+    // `-j1`: a jobserver without a token.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    {
+        let fifo = std::env::temp_dir().join(format!("forge-prefetch-fifo-{}", std::process::id()));
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        run("deferred", &[("CARGO_MAKEFLAGS", &format!("-j --jobserver-auth=fifo:{}", fifo.display()))]);
+        std::fs::remove_file(fifo).unwrap();
+    }
 }
 
 #[test]

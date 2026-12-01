@@ -1037,10 +1037,8 @@ pub fn link_tools_file(session: &Path) -> PathBuf {
 }
 
 fn exec_plain(rustc: &str, args: &[String], extra: &[String], sdkroot: Option<&str>) -> i32 {
-    let lease = crate::scheduler::Lease::acquire();
-    let mut cmd = command(rustc, args, extra, sdkroot);
-    lease.configure(&mut cmd);
-    match cmd.status() {
+    let mut lease = crate::scheduler::Lease::acquire();
+    match lease.spawn(&mut command(rustc, args, extra, sdkroot)).and_then(|mut child| child.wait()) {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
             eprintln!("forge: cannot run {rustc}: {e}");
@@ -1059,10 +1057,8 @@ struct Exit {
 /// Runs rustc, passing its output through as it comes; `on_line` sees each
 /// stderr line before cargo does. Returns how it ended, stderr and stdout.
 fn run_rustc(rustc: &str, args: &[String], extra: &[String], sdkroot: Option<&str>, mut on_line: impl FnMut(&[u8])) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
-    let lease = crate::scheduler::Lease::acquire();
-    let mut cmd = command(rustc, args, extra, sdkroot);
-    lease.configure(&mut cmd);
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut lease = crate::scheduler::Lease::acquire();
+    let mut child = lease.spawn(command(rustc, args, extra, sdkroot).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let mut child_out = child.stdout.take().unwrap();
     let out_thread = std::thread::spawn(move || {
         let mut all = Vec::new();

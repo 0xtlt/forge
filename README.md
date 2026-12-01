@@ -170,7 +170,9 @@ away from the performance cores' boost clocks. `forge run`, `test` and `bench`
 only run the compilers that way, not your programs.
 
 * `-j` / `--jobs` on the command line, `FORGE_JOBS`, `CARGO_BUILD_JOBS` and
-  `build.jobs` in a cargo configuration replace the mode's `-j`, in that order.
+  `build.jobs` in a cargo configuration (`--config`, included files and `-C`
+  too) replace the mode's `-j`, in that order; as in cargo, `--config` wins
+  over `CARGO_BUILD_JOBS`.
   `forge` adds `-j` to cargo's command line only when it is the mode's or
   `FORGE_JOBS`'s, and not under an inherited jobserver (`make -j`), where
   cargo would ignore it.
@@ -193,18 +195,22 @@ own (a FIFO), in which the wrapper puts a token for each further slot it
 could take; rustc's threads and Forge's optimizer and code generator use
 those, and give them back when another rustc waits. The slots are as many as
 the mode's `-j` (or yours, if it is larger), and one build never holds more
-than its own `-j`. The locks are the kernel's: a build that crashes or is
-killed releases its slots at once, and its directory is removed by the next
-build. A build stopped with `^Z` is not waited for. Only compilers are
+than its own `-j`. The locks are the kernel's, and a rustc shares the
+ones of its slots: a build that crashes or is killed releases them when its
+last compiler ends, and its directory is removed by the next build after
+that. (On Windows, a compiler ends with its wrapper.) A build stopped with `^Z` is not waited for. Only compilers are
 scheduled: build scripts, the C code they compile, rustdoc and tests are
-bounded by cargo alone. Extra threads need Unix; on Windows only the number of
-rustc processes is shared. `FORGE_SCHEDULER=0` turns all of it off.
+bounded by cargo alone. Extra threads need macOS, Linux or Android; elsewhere
+only the number of rustc processes is shared. Under an inherited jobserver
+(`make -j`) that is the case too: rustc's threads are the ones make has tokens
+for. `FORGE_SCHEDULER=0` turns all of it off.
 
 **Threads inside rustc.** Without `forge`'s jobserver (plain cargo with
 `-Zcodegen-backend`, or `FORGE_SCHEDULER=0`) the optimizer and the code
 generator use one thread per rustc, because cargo is already running `-j` of
 them; `FORGE_CODEGEN_THREADS=<n>` gives each rustc more. Under `forge` it is
-the most threads one rustc's pools use. A rustc started without any jobserver
+the most threads one rustc's pools use. Reading the dependencies' modules
+ahead of a link counts as one of them. A rustc started without any jobserver
 uses every core.
 
 Three release builds of `forge-tool` at once (M4 Pro, 14 cores, AC, no store):

@@ -137,10 +137,8 @@ pub struct JobSettings<'a> {
     pub flag: Option<&'a str>,
     /// `FORGE_JOBS`.
     pub forge: Option<&'a str>,
-    /// `CARGO_BUILD_JOBS`.
+    /// Cargo's `build.jobs`: `CARGO_BUILD_JOBS` or its configuration.
     pub cargo: Option<&'a str>,
-    /// `build.jobs` of a cargo configuration.
-    pub config: Option<&'a str>,
     /// Cargo is given a jobserver from outside (`make`, a build script): it
     /// ignores `-j`, with a warning.
     pub jobserver: bool,
@@ -168,7 +166,7 @@ impl Jobs {
             let n = jobs(&v, cores).ok_or_else(|| format!("FORGE_JOBS: `{v}` is not a number of jobs"))?;
             return explicit(n, true);
         }
-        match given(s.cargo).or_else(|| given(s.config)) {
+        match given(s.cargo) {
             Some(v) => jobs(&v, cores).map_or(mode(false), |n| explicit(n, false)),
             None => mode(true),
         }
@@ -339,8 +337,10 @@ mod tests {
         assert_eq!(choose(JobSettings { flag: Some("x"), ..none() }), Ok((10, false, false)));
         assert_eq!(choose(JobSettings { forge: Some("7"), cargo: Some("9"), ..none() }), Ok((7, true, true)));
         assert!(choose(JobSettings { forge: Some("0"), ..none() }).is_err());
-        assert_eq!(choose(JobSettings { cargo: Some("9"), config: Some("2"), ..none() }), Ok((9, false, true)));
-        assert_eq!(choose(JobSettings { cargo: Some(""), config: Some("2"), ..none() }), Ok((2, false, true)));
+        assert_eq!(choose(JobSettings { cargo: Some("9"), ..none() }), Ok((9, false, true)));
+        assert_eq!(choose(JobSettings { cargo: Some(""), ..none() }), Ok((10, true, false)));
+        // Set, to what only cargo knows.
+        assert_eq!(choose(JobSettings { cargo: Some("?"), ..none() }), Ok((10, false, false)));
         // Cargo would warn that it ignores `-j`.
         assert_eq!(choose(JobSettings { jobserver: true, ..none() }), Ok((10, false, false)));
         assert_eq!(choose(JobSettings { jobserver: true, forge: Some("7"), ..none() }), Ok((7, false, true)));

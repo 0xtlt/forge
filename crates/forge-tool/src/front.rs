@@ -19,6 +19,7 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::install::Json;
 use crate::power::{self, Budget, Host, JobSettings, Jobs, Machine, Mode};
 use crate::scheduler;
 use crate::sha256::Sha256;
@@ -234,36 +235,54 @@ pub fn cargo_config_mentions(needles: &[&str]) -> bool {
     false
 }
 
-/// `build.jobs` of the cargo configuration that applies here: `--config`,
-/// then the nearest file. (Not `include`d files: cargo is then told another
-/// number.)
-fn config_jobs(overrides: &[String]) -> Option<String> {
-    let of = |text: &str| {
-        let doc = toml_edit::Document::parse(text).ok()?;
-        let jobs = doc.get("build")?.get("jobs")?;
-        jobs.as_integer().map(|n| n.to_string()).or_else(|| jobs.as_str().map(str::to_string))
+/// Cargo's `build.jobs`, `CARGO_BUILD_JOBS` included. As for the targets
+/// ([`effective_targets`]), plain files are read here; `--config` and included
+/// files are cargo's to resolve. `?`: cargo could not.
+fn config_jobs(args: &CargoArgs, tc: &Toolchain) -> Option<String> {
+    let unknown = || Some("?".to_string());
+    let Ok(place) = ConfigPlace::of(args) else { return unknown() };
+    let query = || match query_config(tc, &args.config_args, &place, "build.jobs") {
+        Ok(Some(Json::Num(jobs) | Json::Str(jobs))) => Some(jobs),
+        Ok(None) => None,
+        _ => unknown(),
     };
-    if let Some(jobs) = overrides.iter().rev().find_map(|o| of(o)) {
+    if !args.config_args.overrides.is_empty() {
+        // (They win over the variable.)
+        return query();
+    }
+    if let Some(jobs) = std::env::var("CARGO_BUILD_JOBS").ok().filter(|v| !v.trim().is_empty()) {
         return Some(jobs);
     }
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".cargo"));
-    let dirs = cwd.ancestors().map(|d| d.join(".cargo")).chain(std::iter::once(cargo_home));
-    // (As in cargo, `config` hides `config.toml`.)
-    dirs.filter_map(|dir| ["config", "config.toml"].iter().find_map(|name| fs::read_to_string(dir.join(name)).ok())).find_map(|text| of(&text))
+    for dir in place.dirs() {
+        let path = config_file(&dir);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return query(),
+        };
+        let Ok(doc) = toml_edit::Document::parse(text) else { return query() };
+        // A file's own value wins over the ones it includes.
+        if let Some(jobs) = doc.get("build").and_then(|b| b.get("jobs")) {
+            return jobs.as_integer().map(|n| n.to_string()).or_else(|| jobs.as_str().map(str::to_string)).or_else(query);
+        }
+        if doc.contains_key("include") {
+            return query();
+        }
+    }
+    None
 }
 
 /// What `--power`, `-j` and their variables come to.
-fn power_plan(parsed: &CargoArgs) -> Result<(Budget, Jobs), String> {
+fn power_plan(parsed: &CargoArgs, tc: &Toolchain) -> Result<(Budget, Jobs), String> {
     let var = |name: &str| std::env::var(name).ok();
     let mode = Mode::choose(parsed.power.as_deref(), var("FORGE_POWER").as_deref())?;
     let budget = Budget::of(mode, &Host).with_threads(var("FORGE_THREADS").as_deref())?;
-    let (forge, cargo, config) = (var("FORGE_JOBS"), var("CARGO_BUILD_JOBS"), config_jobs(&parsed.config_args.overrides));
+    let forge = var("FORGE_JOBS").filter(|v| !v.trim().is_empty());
+    let cargo = if parsed.jobs.is_some() || forge.is_some() { None } else { config_jobs(parsed, tc) };
     let settings = JobSettings {
         flag: parsed.jobs.as_deref(),
         forge: forge.as_deref(),
         cargo: cargo.as_deref(),
-        config: config.as_deref(),
         jobserver: power::inherited_jobserver(|name| var(name).filter(|v| !v.is_empty())),
     };
     let jobs = Jobs::choose(&settings, &budget, Host.cores())?;
@@ -491,6 +510,42 @@ fn version_marker(plugin: &Path) -> PathBuf {
     plugin.with_extension("rustc-version")
 }
 
+/// Where cargo looks for its configuration.
+struct ConfigPlace {
+    cwd: PathBuf,
+    cargo_home: PathBuf,
+    /// None: only `cargo_home`.
+    start: Option<PathBuf>,
+}
+
+impl ConfigPlace {
+    fn of(args: &CargoArgs) -> Result<ConfigPlace, String> {
+        let mut cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        if let Some(dir) = &args.config_args.directory {
+            cwd = cwd.join(dir).canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let cargo_home = std::env::var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
+        let start = if args.subcommand.as_deref() == Some("install") {
+            // Registry installs ignore local config. Path installs start at the package.
+            args.project.as_ref().map(|p| cwd.join(p).canonicalize()).transpose().map_err(|e| e.to_string())?
+        } else {
+            Some(cwd.clone())
+        };
+        Ok(ConfigPlace { cwd, cargo_home, start })
+    }
+
+    /// The directories that can have a configuration file, nearest first.
+    fn dirs(&self) -> impl Iterator<Item = PathBuf> {
+        self.start.iter().flat_map(|p| p.ancestors().map(|d| d.join(".cargo"))).chain(std::iter::once(self.cargo_home.clone()))
+    }
+}
+
+/// As in cargo, `config` hides `config.toml`.
+fn config_file(dir: &Path) -> PathBuf {
+    let legacy = dir.join("config");
+    if legacy.exists() { legacy } else { dir.join("config.toml") }
+}
+
 /// Cargo resolves config from its invocation directory, regardless of --manifest-path.
 /// Read simple target settings in-process. Cargo handles merged arrays, includes
 /// and --config overrides, which can themselves be paths or TOML expressions.
@@ -498,25 +553,14 @@ fn effective_targets(args: &CargoArgs, tc: &Toolchain) -> Result<Vec<String>, St
     if !args.targets.is_empty() {
         return Ok(args.targets.clone());
     }
-    let mut cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    if let Some(dir) = &args.config_args.directory {
-        cwd = cwd.join(dir).canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    let cargo_home = std::env::var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
-    let start = if args.subcommand.as_deref() == Some("install") {
-        // Registry installs ignore local config. Path installs start at the package.
-        args.project.as_ref().map(|p| cwd.join(p).canonicalize()).transpose().map_err(|e| e.to_string())?
-    } else {
-        Some(cwd.clone())
-    };
-    let query = || query_targets(tc, &args.config_args, &cwd, start.as_deref(), &cargo_home);
+    let place = ConfigPlace::of(args)?;
+    let query = || query_targets(tc, &args.config_args, &place);
     if !args.config_args.overrides.is_empty() {
         return query();
     }
 
     let env_target = std::env::var_os("CARGO_BUILD_TARGET");
-    let dirs = start.iter().flat_map(|p| p.ancestors().map(|d| d.join(".cargo"))).chain(std::iter::once(cargo_home.clone()));
-    match read_targets(dirs, env_target.as_deref())? {
+    match read_targets(place.dirs(), env_target.as_deref())? {
         Some(targets) => Ok(targets),
         None => query(),
     }
@@ -527,8 +571,7 @@ fn effective_targets(args: &CargoArgs, tc: &Toolchain) -> Result<Vec<String>, St
 fn read_targets(dirs: impl Iterator<Item = PathBuf>, env_target: Option<&OsStr>) -> Result<Option<Vec<String>>, String> {
     let mut array_targets = None;
     for dir in dirs {
-        let legacy = dir.join("config");
-        let path = if legacy.exists() { legacy } else { dir.join("config.toml") };
+        let path = config_file(&dir);
         let data = match fs::read_to_string(&path) {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -560,11 +603,15 @@ fn read_targets(dirs: impl Iterator<Item = PathBuf>, env_target: Option<&OsStr>)
     Ok(Some(targets))
 }
 
-fn query_targets(tc: &Toolchain, opts: &ConfigArgs, cwd: &Path, start: Option<&Path>, cargo_home: &Path) -> Result<Vec<String>, String> {
-    use crate::install::Json;
-
+/// The value cargo itself gives `key`.
+fn query_config(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace, key: &str) -> Result<Option<Json>, String> {
+    let ConfigPlace { cwd, cargo_home, start } = place;
+    let start = start.as_deref();
     let mut query = Command::new(&tc.cargo);
     query.current_dir(start.unwrap_or(Path::new("/"))).env("CARGO_HOME", cargo_home);
+    if !tc.nightly() {
+        query.env("RUSTC_BOOTSTRAP", "1");
+    }
     for flag in &opts.unstable {
         query.arg("-Z").arg(flag);
     }
@@ -579,16 +626,21 @@ fn query_targets(tc: &Toolchain, opts: &ConfigArgs, cwd: &Path, start: Option<&P
             query.arg(value);
         }
     }
-    let output = query.args(["-Zunstable-options", "config", "get", "build.target", "--format=json-value", "--color=never"])
-        .output().map_err(|e| format!("querying Cargo build.target: {e}"))?;
+    let output = query.args(["-Zunstable-options", "config", "get", key, "--format=json-value", "--color=never"])
+        .output().map_err(|e| format!("querying Cargo {key}: {e}"))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
-        if err.lines().any(|l| l == "error: config value `build.target` is not set") {
-            return Ok(Vec::new());
+        if err.lines().any(|l| l == format!("error: config value `{key}` is not set")) {
+            return Ok(None);
         }
-        return Err(format!("querying Cargo build.target: {}", err.trim()));
+        return Err(format!("querying Cargo {key}: {}", err.trim()));
     }
-    match Json::parse(&String::from_utf8_lossy(&output.stdout)) {
+    Json::parse(&String::from_utf8_lossy(&output.stdout)).map(Some).ok_or_else(|| format!("expected JSON for Cargo {key}"))
+}
+
+fn query_targets(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace) -> Result<Vec<String>, String> {
+    match query_config(tc, opts, place, "build.target")? {
+        None => Ok(Vec::new()),
         Some(Json::Str(target)) => Ok(vec![target]),
         Some(Json::Arr(targets)) => targets.into_iter().map(|t| match t {
             Json::Str(target) => Ok(target),
@@ -1012,7 +1064,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             return CargoRun { code: 101, stdout: String::new(), rustc_version: String::new() };
         }
     };
-    let (budget, jobs) = match power_plan(parsed) {
+    let (budget, jobs) = match power_plan(parsed, &tc) {
         Ok(plan) => plan,
         Err(e) => {
             eprintln!("forge: {e}");
@@ -1222,7 +1274,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let scheduled = if std::env::var("FORGE_SCHEDULER").is_ok_and(|v| v == "0") {
         None
     } else {
-        scheduler::Build::start(&store::forge_home().join("scheduler"), budget.jobs.max(jobs.count), jobs.count).ok()
+        scheduler::Build::start(&store::forge_home().join("scheduler"), budget.jobs.max(jobs.count), jobs.count)
+            .map(|build| build.with_jobserver(power::inherited_jobserver(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))))
+            .ok()
     };
     match &scheduled {
         Some(build) => build.configure(&mut cmd),
