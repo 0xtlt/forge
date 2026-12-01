@@ -96,18 +96,14 @@ fn lex_chunks(src: &str, piece: usize, threads: usize) -> Result<Vec<Lexed<'_>>,
     let pieces: Vec<&str> = cuts.windows(2).map(|w| &src[w[0]..w[1]]).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out: std::sync::Mutex<Vec<Option<Result<Lexed<'_>, ParseError>>>> = std::sync::Mutex::new((0..pieces.len()).map(|_| None).collect());
-    std::thread::scope(|sc| {
-        for _ in 0..threads.min(pieces.len()) {
-            sc.spawn(|| {
-                loop {
-                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if k >= pieces.len() {
-                        break;
-                    }
-                    let r = lex(pieces[k], &src[..cuts[k]]);
-                    out.lock().unwrap()[k] = Some(r);
-                }
-            });
+    crate::threads::run(threads.min(pieces.len()), || {
+        loop {
+            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if k >= pieces.len() {
+                break;
+            }
+            let r = lex(pieces[k], &src[..cuts[k]]);
+            out.lock().unwrap()[k] = Some(r);
         }
     });
     let chunks: Result<Vec<_>, _> = out.into_inner().unwrap().into_iter().map(|r| r.expect("piece not lexed")).collect();
@@ -542,7 +538,7 @@ pub fn parse_function(src: &str, decls: &ModuleDecls) -> Result<Function, ParseE
 }
 
 pub fn parse_module(src: &str) -> Result<Module, ParseError> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let threads = crate::threads::limit().min(8);
     let chunks = lex_chunks(src, 1 << 20, threads)?;
     let mut m = Module::new();
     // Pass 1: declare all symbols, remember function body positions.
@@ -668,10 +664,14 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         bodies.iter().map(parse_one).collect()
     } else {
         let per = bodies.len().div_ceil(threads * 4);
-        std::thread::scope(|sc| {
-            let hs: Vec<_> = bodies.chunks(per).map(|c| sc.spawn(move || c.iter().map(parse_one).collect::<Vec<_>>())).collect();
-            hs.into_iter().flat_map(|h| h.join().expect("parser thread panicked")).collect()
-        })
+        let pieces: Vec<_> = bodies.chunks(per).map(|c| (c, std::sync::OnceLock::new())).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        crate::threads::run(threads, || {
+            while let Some((c, out)) = pieces.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                let _ = out.set(c.iter().map(parse_one).collect::<Vec<_>>());
+            }
+        });
+        pieces.into_iter().flat_map(|(_, out)| out.into_inner().expect("a piece was not parsed")).collect()
     };
     for (&(id, _, _), f) in bodies.iter().zip(parsed) {
         m.define_func(id, f?);

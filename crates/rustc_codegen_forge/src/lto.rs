@@ -692,15 +692,15 @@ pub(crate) struct Scans {
 
 use smallvec::SmallVec;
 
-/// `f(index, item)` for every item, on at most one thread per core, the
-/// results in the order of the items (`None`: `f` panicked). The items are
-/// the dependencies' modules, one file each: a thread per file was three
-/// times 370 threads for carnet's bench, each one new to the allocator.
+/// `f(index, item)` for every item, on the threads this rustc was given
+/// (`ir::threads`), the results in the order of the items (`None`: `f`
+/// panicked). The items are the dependencies' modules, one file each: a
+/// thread per file was three times 370 threads for carnet's bench, each one
+/// new to the allocator.
 fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(usize, T) -> R + Sync) -> Vec<Option<R>> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let n = items.len();
-    let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).min(n);
     let items: Vec<Mutex<Option<T>>> = items.into_iter().map(|t| Mutex::new(Some(t))).collect();
     let out: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
@@ -716,15 +716,7 @@ fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(usize, T) -> R + Sync) ->
             }
         }
     };
-    if threads <= 1 {
-        work();
-    } else {
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(&work);
-            }
-        });
-    }
+    ir::threads::run(n, work);
     out.into_iter().map(|m| m.into_inner().ok().flatten()).collect()
 }
 
@@ -1004,6 +996,8 @@ pub(crate) fn cache_root() -> Option<PathBuf> {
         // and runner. The cached object precedes native assembly and linking.
         "FORGE_NATIVE_CACHE", "FORGE_LINUX_ARCH", "FORGE_LINUX_CC", "FORGE_LINUX_RUN",
         "FORGE_LINUX_CONTAINER", "FORGE_LINUX_IMAGE", "FORGE_LINUX_MOUNTS",
+        // How many threads run, not what they compile.
+        "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_CODEGEN_THREADS",
     ];
     static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {

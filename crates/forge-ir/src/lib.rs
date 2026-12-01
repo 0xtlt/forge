@@ -24,6 +24,7 @@ mod module;
 pub mod parse;
 pub mod print;
 pub mod sidecar;
+pub mod threads;
 mod types;
 pub mod unwind;
 pub mod verify;

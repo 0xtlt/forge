@@ -523,18 +523,15 @@ pub(crate) fn deferred_objects(outputs: &rustc_session::config::OutputFilenames)
             }
         }
     };
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).min(todo.len());
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= todo.len() || failed.lock().unwrap().is_some() {
-                        break;
-                    }
-                    one(i, false);
-                }
-            });
+    // All of them, and the threads of the modules they compile, are within
+    // what this rustc was given.
+    crate::backend::ir::threads::run(4.min(todo.len()), || {
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= todo.len() || failed.lock().unwrap().is_some() {
+                break;
+            }
+            one(i, false);
         }
     });
     for i in std::mem::take(&mut *later.lock().unwrap()) {

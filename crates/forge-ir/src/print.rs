@@ -118,7 +118,7 @@ pub fn module_to_string(m: &Module) -> String {
     // group's text goes where the group is.
     const GROUP: usize = 32;
     let insts: usize = funcs.iter().map(|(_, f)| f.insts.len()).sum();
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(funcs.len() / (2 * GROUP));
+    let threads = crate::threads::limit().min(funcs.len() / (2 * GROUP));
     if threads <= 1 || insts < 50_000 {
         print(&funcs, &mut out);
         return out;
@@ -126,17 +126,13 @@ pub fn module_to_string(m: &Module) -> String {
     let groups: Vec<&[(FuncId, &Function)]> = funcs.chunks(GROUP).collect();
     let texts: Vec<std::sync::OnceLock<String>> = groups.iter().map(|_| std::sync::OnceLock::new()).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| {
-                loop {
-                    let g = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(group) = groups.get(g) else { break };
-                    let mut text = String::new();
-                    print(group, &mut text);
-                    let _ = texts[g].set(text);
-                }
-            });
+    crate::threads::run(threads, || {
+        loop {
+            let g = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(group) = groups.get(g) else { break };
+            let mut text = String::new();
+            print(group, &mut text);
+            let _ = texts[g].set(text);
         }
     });
     out.reserve(texts.iter().map(|t| t.get().map_or(0, |t| t.len())).sum());

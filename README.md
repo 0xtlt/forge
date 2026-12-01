@@ -125,7 +125,9 @@ exactly as they do with cargo. What it adds:
 * **a shared store** (`~/.forge/store`), like pnpm's: a crate compiled once
   is cloned into every project that needs the same build of it, instead of
   being compiled and stored again in each `target/`;
-* **rustc's parallel frontend** (`-Zthreads=4`).
+* **rustc's parallel frontend** (`-Zthreads`);
+* **a CPU budget** that follows the power source and is shared by every
+  `forge` build of the machine (see "Power and CPU use").
 
 ```sh
 ~/.cargo/bin/cargo +nightly build --release -p rustc_codegen_forge -p forge-tool
@@ -139,14 +141,82 @@ forge du                          # what ./target really costs on disk
 ```
 
 `forge`'s own flags: `--llvm` (compile with LLVM), `--no-store`,
+`--power auto|eco|max` (see "Power and CPU use"),
 `--host-macros` (opt-in: proc-macros and host libraries through Forge too,
 see below). Environment: `FORGE_STORE`
 (store location), `FORGE_HOME` (default `~/.forge`), `FORGE_BACKEND` (path
-of the plugin), `FORGE_THREADS` (`1` turns the parallel frontend off),
+of the plugin), `FORGE_POWER`, `FORGE_JOBS`, `FORGE_THREADS` (`1` turns the
+parallel frontend off), `FORGE_CODEGEN_THREADS`, `FORGE_SCHEDULER=0`,
 `FORGE_VERBOSE=1` (one line per rustc invocation: hit or miss, and why a unit
 was not stored), `FORGE_KEY_TRACE=<dir>` (what went into each key),
 `FORGE_NO_PROBE_CACHE=1` (cargo's questions to rustc, `-vV` and
 `--print=cfg`, go to rustc every time instead of `$FORGE_HOME/cache`).
+
+### Power and CPU use
+
+`--power <mode>`, or `FORGE_POWER=<mode>` (the flag wins), says how much of
+the machine a build uses:
+
+| mode | cargo's `-j` | `-Zthreads` | macOS quality of service |
+|---|---|---|---|
+| `auto` (default) on AC power | cores - 4, at least 1 | 2, 1 for units LLVM generates code for | default |
+| `auto` on battery, `eco` | half the performance cores, at least 1 | 1 | utility |
+| `max` | every core | 4 | default |
+
+The power source is `pmset -g batt`'s, and AC where that cannot be asked
+(other systems, desktops). Utility quality of service is
+`/usr/sbin/taskpolicy -c utility`, when it exists: macOS keeps the compilers
+away from the performance cores' boost clocks. `forge run`, `test` and `bench`
+only run the compilers that way, not your programs.
+
+* `-j` / `--jobs` on the command line, `FORGE_JOBS`, `CARGO_BUILD_JOBS` and
+  `build.jobs` in a cargo configuration replace the mode's `-j`, in that order.
+  `forge` adds `-j` to cargo's command line only when it is the mode's or
+  `FORGE_JOBS`'s, and not under an inherited jobserver (`make -j`), where
+  cargo would ignore it.
+* `FORGE_THREADS=<n>` replaces the mode's `-Zthreads` for every unit.
+* `FORGE_VERBOSE=1` prints what was chosen.
+
+`-Zthreads` is part of a unit's key in the store: rustc's outputs are
+equivalent whatever the number of threads, but not identical (64 of the 83
+artifacts of a release build of `forge-tool` differ between 1 and 4; none did
+between 2 and 4, which nothing guarantees). So the
+first build of a crate on battery does not find the units stored on AC. A
+project that is already built is not compiled again when the power source
+changes; set `FORGE_THREADS` to share the store between modes.
+
+**One budget for the machine.** Builds in several worktrees at once share
+the machine's slots, one per thread of work, instead of using every core
+each. Each rustc holds one (a locked file in `$FORGE_HOME/scheduler/slots`)
+while it runs, and waits for one if there is none. It gets a jobserver of its
+own (a FIFO), in which the wrapper puts a token for each further slot it
+could take; rustc's threads and Forge's optimizer and code generator use
+those, and give them back when another rustc waits. The slots are as many as
+the mode's `-j` (or yours, if it is larger), and one build never holds more
+than its own `-j`. The locks are the kernel's: a build that crashes or is
+killed releases its slots at once, and its directory is removed by the next
+build. A build stopped with `^Z` is not waited for. Only compilers are
+scheduled: build scripts, the C code they compile, rustdoc and tests are
+bounded by cargo alone. Extra threads need Unix; on Windows only the number of
+rustc processes is shared. `FORGE_SCHEDULER=0` turns all of it off.
+
+**Threads inside rustc.** Without `forge`'s jobserver (plain cargo with
+`-Zcodegen-backend`, or `FORGE_SCHEDULER=0`) the optimizer and the code
+generator use one thread per rustc, because cargo is already running `-j` of
+them; `FORGE_CODEGEN_THREADS=<n>` gives each rustc more. Under `forge` it is
+the most threads one rustc's pools use. A rustc started without any jobserver
+uses every core.
+
+Three release builds of `forge-tool` at once (M4 Pro, 14 cores, AC, no store):
+
+| | wall | CPU | most rustc threads running at once |
+|---|---|---|---|
+| before | 12.9 s | 146 s | 42 |
+| `auto` | 19.1 s | 119 s | 11 |
+| `eco` | 33.7 s | 146 s | 6 |
+
+One build alone takes 8.6 s in `auto` and 6.8 s in `max` (6.7 to 7.3 s before).
+Counts are samples of running threads every 0.1 s; the budgets are 10 and 5.
 
 On Unix, Forge automatically uses `ccache` when it is on `PATH` to cache C and C++
 objects produced by Cargo build scripts. This covers compiler calls that
@@ -468,7 +538,8 @@ sections and dividing by the core count does not recover wall time, especially
 with `-Zthreads=4`. A faster backend can also start more frontend units within
 a fixed time window. Compare the same units (including separate compilations
 of the same package), toolchain and frontend thread setting. Use
-`forge --llvm` to isolate the backend and `FORGE_THREADS=1` to isolate the
+`forge --llvm` to isolate the backend (with `FORGE_THREADS` set: `auto` gives
+LLVM units one frontend thread) and `FORGE_THREADS=1` to isolate the
 parallel frontend. On macOS, `/usr/bin/time -l` around Cargo reports cumulative
 CPU time, but its hardware counters do not include all descendant processes:
 measure each rustc process separately before summing cycles and instructions.

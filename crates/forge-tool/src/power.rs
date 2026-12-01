@@ -1,0 +1,386 @@
+//! How much of the machine a build uses (`--power`, `FORGE_POWER`).
+//!
+//! | mode               | cargo `-j`     | `-Zthreads`          | macOS QoS |
+//! |--------------------|----------------|----------------------|-----------|
+//! | `eco`, or `auto` on battery | half the P-cores | 1         | utility   |
+//! | `auto` on AC       | cores - 4      | 2 (1 for LLVM units) | default   |
+//! | `max`              | every core     | 4                    | default   |
+//!
+//! `-j` on the command line, `FORGE_JOBS`, `CARGO_BUILD_JOBS` and cargo's
+//! `build.jobs` replace the first, `FORGE_THREADS` the second. The machine's
+//! budget, which every `forge` build shares, is in `scheduler.rs`.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::Command;
+
+/// Cores `auto` leaves to whoever uses the machine.
+const RESERVED_CORES: usize = 4;
+const TASKPOLICY: &str = "/usr/sbin/taskpolicy";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Auto,
+    Eco,
+    Max,
+}
+
+impl Mode {
+    /// `--power`, then `FORGE_POWER`, then `auto`.
+    pub fn choose(flag: Option<&str>, env: Option<&str>) -> Result<Mode, String> {
+        let (name, value) = match (flag, env.filter(|v| !v.is_empty())) {
+            (Some(v), _) => ("--power", v),
+            (None, Some(v)) => ("FORGE_POWER", v),
+            (None, None) => return Ok(Mode::Auto),
+        };
+        match value {
+            "auto" => Ok(Mode::Auto),
+            "eco" => Ok(Mode::Eco),
+            "max" => Ok(Mode::Max),
+            _ => Err(format!("{name}: `{value}` is not `auto`, `eco` or `max`")),
+        }
+    }
+}
+
+/// What the modes ask about the machine.
+pub trait Machine {
+    /// The machine runs on its battery. False when that cannot be known.
+    fn on_battery(&self) -> bool;
+    fn cores(&self) -> usize;
+    fn p_cores(&self) -> usize;
+}
+
+pub struct Host;
+
+impl Machine for Host {
+    fn on_battery(&self) -> bool {
+        // (The query is 15 ms: `auto` only.)
+        cfg!(target_os = "macos")
+            && Command::new("/usr/bin/pmset").args(["-g", "batt"]).output().is_ok_and(|out| out.status.success() && draws_from_battery(&String::from_utf8_lossy(&out.stdout)))
+    }
+
+    fn cores(&self) -> usize {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    }
+
+    fn p_cores(&self) -> usize {
+        // A process limited to fewer cores has no more P-cores than that.
+        sysctl_int(c"hw.perflevel0.physicalcpu").map_or(self.cores(), |n| n.min(self.cores()))
+    }
+}
+
+/// `pmset -g batt` starts with `Now drawing from 'Battery Power'`.
+fn draws_from_battery(pmset: &str) -> bool {
+    pmset.lines().any(|l| l.starts_with("Now drawing from") && l.contains("'Battery Power'"))
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_int(name: &std::ffi::CStr) -> Option<usize> {
+    use std::ffi::{c_char, c_int, c_void};
+    unsafe extern "C" {
+        fn sysctlbyname(name: *const c_char, old: *mut c_void, old_len: *mut usize, new: *mut c_void, new_len: usize) -> c_int;
+    }
+    let mut value: c_int = 0;
+    let mut len = size_of::<c_int>();
+    // SAFETY: `value` is `len` bytes, and nothing is set.
+    let failed = unsafe { sysctlbyname(name.as_ptr(), (&raw mut value).cast(), &mut len, std::ptr::null_mut(), 0) };
+    (failed == 0 && len == size_of::<c_int>() && value > 0).then_some(value as usize)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sysctl_int(_: &std::ffi::CStr) -> Option<usize> {
+    None
+}
+
+/// What a mode gives a build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    pub jobs: usize,
+    /// `-Zthreads`, and the same for the units LLVM generates code for
+    /// (which have their own threads, one per codegen unit).
+    pub threads: usize,
+    pub llvm_threads: usize,
+    /// Run the compilers at the utility quality of service.
+    pub background: bool,
+}
+
+impl Budget {
+    pub fn of(mode: Mode, machine: &impl Machine) -> Budget {
+        let cores = machine.cores().max(1);
+        match mode {
+            Mode::Max => {
+                let threads = cores.min(4);
+                Budget { jobs: cores, threads, llvm_threads: threads, background: false }
+            }
+            Mode::Auto if !machine.on_battery() => {
+                let jobs = cores.saturating_sub(RESERVED_CORES).max(1);
+                Budget { jobs, threads: jobs.min(2), llvm_threads: 1, background: false }
+            }
+            Mode::Auto | Mode::Eco => Budget { jobs: (machine.p_cores() / 2).max(1), threads: 1, llvm_threads: 1, background: true },
+        }
+    }
+
+    /// `FORGE_THREADS`: the same for every unit (`0` and `1`: off).
+    pub fn with_threads(mut self, threads: Option<&str>) -> Result<Budget, String> {
+        if let Some(v) = threads.filter(|v| !v.is_empty()) {
+            let n: usize = v.trim().parse().map_err(|_| format!("FORGE_THREADS: `{v}` is not a number"))?;
+            (self.threads, self.llvm_threads) = (n.max(1), n.max(1));
+        }
+        Ok(self)
+    }
+}
+
+/// Where a job count can come from, besides the mode.
+#[derive(Default)]
+pub struct JobSettings<'a> {
+    /// `-j` / `--jobs`.
+    pub flag: Option<&'a str>,
+    /// `FORGE_JOBS`.
+    pub forge: Option<&'a str>,
+    /// `CARGO_BUILD_JOBS`.
+    pub cargo: Option<&'a str>,
+    /// `build.jobs` of a cargo configuration.
+    pub config: Option<&'a str>,
+    /// Cargo is given a jobserver from outside (`make`, a build script): it
+    /// ignores `-j`, with a warning.
+    pub jobserver: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Jobs {
+    pub count: usize,
+    /// Cargo has to be told (`-j <count>`).
+    pub forward: bool,
+    /// The user's number, not the mode's.
+    pub explicit: bool,
+}
+
+impl Jobs {
+    pub fn choose(s: &JobSettings, budget: &Budget, cores: usize) -> Result<Jobs, String> {
+        let explicit = |count, forward| Ok(Jobs { count, forward: forward && !s.jobserver, explicit: true });
+        let mode = |forward| Ok(Jobs { count: budget.jobs, forward: forward && !s.jobserver, explicit: false });
+        let given = |v: Option<&str>| v.map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+        if let Some(v) = given(s.flag) {
+            // (What cargo does not understand, it says so itself.)
+            return jobs(&v, cores).map_or(mode(false), |n| explicit(n, false));
+        }
+        if let Some(v) = given(s.forge) {
+            let n = jobs(&v, cores).ok_or_else(|| format!("FORGE_JOBS: `{v}` is not a number of jobs"))?;
+            return explicit(n, true);
+        }
+        match given(s.cargo).or_else(|| given(s.config)) {
+            Some(v) => jobs(&v, cores).map_or(mode(false), |n| explicit(n, false)),
+            None => mode(true),
+        }
+    }
+}
+
+/// A job count the way cargo reads it: negative ones are relative to the
+/// number of cores.
+fn jobs(v: &str, cores: usize) -> Option<usize> {
+    if v == "default" {
+        return Some(cores);
+    }
+    match v.parse::<i32>().ok()? {
+        0 => None,
+        n if n > 0 => Some(n as usize),
+        n => Some(cores.saturating_sub(n.unsigned_abs() as usize).max(1)),
+    }
+}
+
+/// Is there a jobserver in the environment cargo would use?
+pub fn inherited_jobserver(var: impl Fn(&str) -> Option<String>) -> bool {
+    ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"].iter().find_map(|v| var(v)).is_some_and(|v| v.contains("--jobserver-auth=") || v.contains("--jobserver-fds="))
+}
+
+pub fn can_clamp() -> bool {
+    cfg!(target_os = "macos") && Path::new(TASKPOLICY).exists()
+}
+
+/// `cmd`, at the utility quality of service: the scheduler keeps it off the
+/// P-cores' highest clocks. Programs it starts are clamped too. The standard
+/// streams are not copied.
+///
+/// `taskpolicy` is one of the system's protected programs, to which the
+/// kernel does not let `DYLD_*` variables through, and cargo needs one (see
+/// `run_cargo`): `env`, which it runs, sets them again. Both replace
+/// themselves with what they run: the process, and how it ends, are `cmd`'s.
+pub fn clamped(cmd: &Command) -> Command {
+    let mut vars: std::collections::BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    let mut out = Command::new(TASKPOLICY);
+    for (name, value) in cmd.get_envs() {
+        match value {
+            Some(value) => {
+                out.env(name, value);
+                vars.insert(name.into(), value.into());
+            }
+            None => {
+                out.env_remove(name);
+                vars.remove(name);
+            }
+        }
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        out.current_dir(dir);
+    }
+    out.args(["-c", "utility", "/usr/bin/env"]);
+    for (name, value) in vars {
+        if name.to_str().is_some_and(|n| n.starts_with("DYLD_")) {
+            let mut set = name;
+            set.push("=");
+            set.push(value);
+            out.arg(set);
+        }
+    }
+    out.arg(cmd.get_program()).args(cmd.get_args());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake {
+        battery: bool,
+        cores: usize,
+        p_cores: usize,
+    }
+
+    impl Machine for Fake {
+        fn on_battery(&self) -> bool {
+            self.battery
+        }
+        fn cores(&self) -> usize {
+            self.cores
+        }
+        fn p_cores(&self) -> usize {
+            self.p_cores
+        }
+    }
+
+    /// An M4 Pro.
+    const M4: Fake = Fake { battery: false, cores: 14, p_cores: 10 };
+
+    #[test]
+    fn the_flag_wins_over_the_variable_and_the_default_is_auto() {
+        assert_eq!(Mode::choose(None, None), Ok(Mode::Auto));
+        assert_eq!(Mode::choose(None, Some("")), Ok(Mode::Auto));
+        assert_eq!(Mode::choose(None, Some("eco")), Ok(Mode::Eco));
+        assert_eq!(Mode::choose(Some("max"), Some("eco")), Ok(Mode::Max));
+        assert_eq!(Mode::choose(Some("auto"), Some("eco")), Ok(Mode::Auto));
+        assert_eq!(Mode::choose(Some("turbo"), None).unwrap_err(), "--power: `turbo` is not `auto`, `eco` or `max`");
+        assert!(Mode::choose(None, Some("ECO")).unwrap_err().starts_with("FORGE_POWER"));
+        assert!(Mode::choose(Some(""), None).is_err());
+    }
+
+    #[test]
+    fn budgets_follow_the_power_source() {
+        let battery = Fake { battery: true, ..M4 };
+        let eco = Budget { jobs: 5, threads: 1, llvm_threads: 1, background: true };
+        assert_eq!(Budget::of(Mode::Eco, &M4), eco);
+        assert_eq!(Budget::of(Mode::Eco, &battery), eco);
+        assert_eq!(Budget::of(Mode::Auto, &battery), eco);
+        assert_eq!(Budget::of(Mode::Auto, &M4), Budget { jobs: 10, threads: 2, llvm_threads: 1, background: false });
+        let max = Budget { jobs: 14, threads: 4, llvm_threads: 4, background: false };
+        assert_eq!(Budget::of(Mode::Max, &M4), max);
+        assert_eq!(Budget::of(Mode::Max, &battery), max);
+    }
+
+    #[test]
+    fn small_machines_keep_one_job() {
+        for cores in 1..=5 {
+            let m = Fake { battery: false, cores, p_cores: 1 };
+            assert_eq!(Budget::of(Mode::Auto, &m), Budget { jobs: 1, threads: 1, llvm_threads: 1, background: false });
+            assert_eq!(Budget::of(Mode::Eco, &m).jobs, 1);
+            assert_eq!(Budget::of(Mode::Max, &m).jobs, cores);
+            assert_eq!(Budget::of(Mode::Max, &m).threads, cores.min(4));
+        }
+    }
+
+    #[test]
+    fn forge_threads_replaces_every_unit_s() {
+        let auto = Budget::of(Mode::Auto, &M4);
+        let set = |v| auto.with_threads(Some(v)).map(|b| (b.threads, b.llvm_threads, b.jobs));
+        assert_eq!(set("6"), Ok((6, 6, 10)));
+        assert_eq!(set("0"), Ok((1, 1, 10)));
+        assert_eq!(set(""), Ok((2, 1, 10)));
+        assert!(set("all").is_err());
+        assert_eq!(auto.with_threads(None), Ok(auto));
+    }
+
+    #[test]
+    fn pmset_says_where_the_power_comes_from() {
+        assert!(draws_from_battery("Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t90%; discharging; 3:09 remaining present: true\n"));
+        assert!(!draws_from_battery("Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t90%; charging; present: true\n"));
+        // A desktop, and something that is not `pmset`.
+        assert!(!draws_from_battery("Now drawing from 'AC Power'\n"));
+        assert!(!draws_from_battery(""));
+        assert!(!draws_from_battery("'Battery Power'"));
+    }
+
+    #[test]
+    fn the_host_answers() {
+        assert!(Host.cores() >= 1);
+        assert!((1..=Host.cores()).contains(&Host.p_cores()));
+        let _ = Host.on_battery();
+    }
+
+    #[test]
+    fn jobs_are_forwarded_unless_the_user_chose() {
+        let budget = Budget::of(Mode::Auto, &M4);
+        let choose = |s: JobSettings| Jobs::choose(&s, &budget, 14).map(|j| (j.count, j.forward, j.explicit));
+        let none = JobSettings::default;
+        assert_eq!(choose(none()), Ok((10, true, false)));
+        assert_eq!(choose(JobSettings { flag: Some("3"), forge: Some("7"), cargo: Some("9"), ..none() }), Ok((3, false, true)));
+        assert_eq!(choose(JobSettings { flag: Some("-2"), ..none() }), Ok((12, false, true)));
+        assert_eq!(choose(JobSettings { flag: Some("-99"), ..none() }), Ok((1, false, true)));
+        assert_eq!(choose(JobSettings { flag: Some("default"), ..none() }), Ok((14, false, true)));
+        // Cargo's own error.
+        assert_eq!(choose(JobSettings { flag: Some("x"), ..none() }), Ok((10, false, false)));
+        assert_eq!(choose(JobSettings { forge: Some("7"), cargo: Some("9"), ..none() }), Ok((7, true, true)));
+        assert!(choose(JobSettings { forge: Some("0"), ..none() }).is_err());
+        assert_eq!(choose(JobSettings { cargo: Some("9"), config: Some("2"), ..none() }), Ok((9, false, true)));
+        assert_eq!(choose(JobSettings { cargo: Some(""), config: Some("2"), ..none() }), Ok((2, false, true)));
+        // Cargo would warn that it ignores `-j`.
+        assert_eq!(choose(JobSettings { jobserver: true, ..none() }), Ok((10, false, false)));
+        assert_eq!(choose(JobSettings { jobserver: true, forge: Some("7"), ..none() }), Ok((7, false, true)));
+    }
+
+    #[test]
+    fn jobservers_are_recognized() {
+        let inherited = |name: &'static str, value: &'static str| inherited_jobserver(|v| (v == name).then(|| value.to_string()));
+        assert!(inherited("CARGO_MAKEFLAGS", "-j --jobserver-fds=3,4 --jobserver-auth=3,4"));
+        assert!(inherited("MAKEFLAGS", " -j8 --jobserver-auth=fifo:/tmp/x"));
+        assert!(!inherited("MAKEFLAGS", "-k"));
+        assert!(!inherited("PATH", "--jobserver-auth=3,4"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_clamped_command_keeps_its_environment_and_its_end() {
+        use std::os::unix::process::ExitStatusExt;
+        if !can_clamp() {
+            return;
+        }
+        // A program of the system would lose the variable: a copy does not.
+        let dir = crate::store::test_dir("clamped");
+        let sh = dir.join("sh");
+        std::fs::copy("/bin/sh", &sh).unwrap();
+        let run = |script: &str| {
+            let mut cmd = Command::new(&sh);
+            cmd.args(["-c", script, "name", "a b"]).env("DYLD_FALLBACK_LIBRARY_PATH", "/x y").env("OTHER", "o").env_remove("HOME").current_dir(&dir);
+            clamped(&cmd).output().unwrap()
+        };
+        let out = run("echo \"$1|$DYLD_FALLBACK_LIBRARY_PATH|$OTHER|${HOME-unset}|$(/usr/bin/basename \"$PWD\")\"");
+        let dir_name = dir.file_name().unwrap().to_string_lossy();
+        let text = String::from_utf8_lossy(&out.stdout);
+        // A hardened copy of the shell may not be allowed to run, or may
+        // itself refuse DYLD variables; its other output still counts.
+        if out.status.success() {
+            assert!(text.starts_with("a b|") && text.trim_end().ends_with(&format!("|o|unset|{dir_name}")), "{text}");
+        }
+        assert_eq!(clamped(Command::new("/bin/sh").args(["-c", "exit 7"])).status().unwrap().code(), Some(7));
+        assert_eq!(clamped(Command::new("/bin/sh").args(["-c", "kill -9 $$"])).status().unwrap().signal(), Some(9));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

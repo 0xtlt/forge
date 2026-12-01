@@ -821,7 +821,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let _ = done[fid.index()].set(Done { body, cost, predicate_path, costly_to_duplicate, specializes, allocs, frees, partial, cold_tail, late });
     };
 
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(todo.len() / 4 + 1);
+    let threads = forge_ir::threads::limit().min(todo.len() / 4 + 1);
     if threads <= 1 || total_size < 20_000 {
         // Sequential: process in dependency order.
         let mut deps = deps;
@@ -864,67 +864,63 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let cv = Condvar::new();
         /// Functions a worker takes from the queue at once, at most.
         const MAX_BATCH: usize = 8;
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    // One critical section per batch: the lock taken to
-                    // record the functions just finished is kept to take
-                    // the next ones. A batch is this worker's share of a
-                    // long queue (the leaves, at the start), one function
-                    // when the queue is short.
-                    let mut batch: Vec<FuncId> = Vec::with_capacity(MAX_BATCH);
-                    let mut g = sched.lock().unwrap();
-                    loop {
-                        let found = loop {
-                            if g.aborted {
-                                break false;
-                            }
-                            if !g.ready.is_empty() {
-                                let n = (g.ready.len() / threads).clamp(1, MAX_BATCH);
-                                batch.extend(g.ready.drain(..n));
-                                break true;
-                            }
-                            if g.remaining == 0 {
-                                break false;
-                            }
-                            g = cv.wait(g).unwrap();
-                        };
-                        drop(g);
-                        if !found {
-                            break;
-                        }
-                        {
-                            let _abort = AbortOnPanic(&sched, &cv);
-                            for &f in &batch {
-                                process(f);
-                            }
-                        }
-                        g = sched.lock().unwrap();
-                        g.remaining -= batch.len();
-                        let mut released = 0usize;
-                        for f in batch.drain(..) {
-                            for &c in &rdeps[f.index()] {
-                                g.deps[c.index()] -= 1;
-                                if g.deps[c.index()] == 0 {
-                                    g.ready.push_back(c);
-                                    released += 1;
-                                }
-                            }
-                        }
-                        // A worker waits only when the queue is empty, and
-                        // this one takes a function itself next: wake one
-                        // waiter per other function released, not all of
-                        // them for each function finished. Everyone at the
-                        // end.
-                        if g.remaining == 0 {
-                            cv.notify_all();
-                        } else {
-                            for _ in 1..released {
-                                cv.notify_one();
-                            }
+        forge_ir::threads::run(threads, || {
+            // One critical section per batch: the lock taken to
+            // record the functions just finished is kept to take
+            // the next ones. A batch is this worker's share of a
+            // long queue (the leaves, at the start), one function
+            // when the queue is short.
+            let mut batch: Vec<FuncId> = Vec::with_capacity(MAX_BATCH);
+            let mut g = sched.lock().unwrap();
+            loop {
+                let found = loop {
+                    if g.aborted {
+                        break false;
+                    }
+                    if !g.ready.is_empty() {
+                        let n = (g.ready.len() / threads).clamp(1, MAX_BATCH);
+                        batch.extend(g.ready.drain(..n));
+                        break true;
+                    }
+                    if g.remaining == 0 {
+                        break false;
+                    }
+                    g = cv.wait(g).unwrap();
+                };
+                drop(g);
+                if !found {
+                    break;
+                }
+                {
+                    let _abort = AbortOnPanic(&sched, &cv);
+                    for &f in &batch {
+                        process(f);
+                    }
+                }
+                g = sched.lock().unwrap();
+                g.remaining -= batch.len();
+                let mut released = 0usize;
+                for f in batch.drain(..) {
+                    for &c in &rdeps[f.index()] {
+                        g.deps[c.index()] -= 1;
+                        if g.deps[c.index()] == 0 {
+                            g.ready.push_back(c);
+                            released += 1;
                         }
                     }
-                });
+                }
+                // A worker waits only when the queue is empty, and
+                // this one takes a function itself next: wake one
+                // waiter per other function released, not all of
+                // them for each function finished. Everyone at the
+                // end.
+                if g.remaining == 0 {
+                    cv.notify_all();
+                } else {
+                    for _ in 1..released {
+                        cv.notify_one();
+                    }
+                }
             }
         });
     }
@@ -1000,7 +996,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     });
     let mut bodies: Vec<(FuncId, &mut Function)> = m.bodies.iter_mut().enumerate().filter_map(|(i, b)| b.as_mut().map(|b| (FuncId::new(i), b))).collect();
     let total: usize = bodies.iter().map(|(_, b)| b.insts.len()).sum();
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(bodies.len() / 4 + 1);
+    let threads = forge_ir::threads::limit().min(bodies.len() / 4 + 1);
     // Every summary is final now.
     let attrs = (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: None });
     let cx = PassCtx { decls, level, attrs };
@@ -1034,16 +1030,12 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         bodies.sort_by_key(|(_, b)| std::cmp::Reverse(b.insts.len()));
         let slots: Vec<Mutex<Option<(FuncId, &mut Function)>>> = bodies.into_iter().map(|b| Mutex::new(Some(b))).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(slot) = slots.get(i) else { break };
-                        let (fid, f) = slot.lock().unwrap().take().unwrap();
-                        finish(fid, f);
-                    }
-                });
+        forge_ir::threads::run(threads, || {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(slot) = slots.get(i) else { break };
+                let (fid, f) = slot.lock().unwrap().take().unwrap();
+                finish(fid, f);
             }
         });
     }
@@ -1229,21 +1221,17 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
             run_passes(LATE_CLEANUP, f, &PassCtx { decls, level: lv, attrs: attrs(fid) });
         }
     };
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(work.len() / 8 + 1);
+    let threads = forge_ir::threads::limit().min(work.len() / 8 + 1);
     if threads <= 1 {
         work.into_iter().for_each(one);
     } else {
         let slots: Vec<_> = work.into_iter().map(|w| Mutex::new(Some(w))).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(slot) = slots.get(i) else { break };
-                        one(slot.lock().unwrap().take().unwrap());
-                    }
-                });
+        forge_ir::threads::run(threads, || {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(slot) = slots.get(i) else { break };
+                one(slot.lock().unwrap().take().unwrap());
             }
         });
     }

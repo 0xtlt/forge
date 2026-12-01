@@ -390,8 +390,9 @@ pub fn compile_functions(
     let work: Vec<(ir::FuncId, &ir::Function)> = module.defined_funcs().collect();
     let sizes: Vec<usize> = work.iter().map(|(_, f)| f.num_live_insts()).collect();
     let total: usize = sizes.iter().sum();
-    let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let max_threads = if threads == 0 { avail } else { threads };
+    // 0: what the process was given (see `ir::threads`), which can grow
+    // while the functions are compiled.
+    let max_threads = if threads == 0 { ir::threads::limit() } else { threads };
     // Small modules don't pay thread start-up (~20-50us per thread).
     let nthreads = max_threads.min(work.len()).min(1 + total / 2000).max(1);
     let mut stats = CompileStats { functions: work.len(), ir_insts: total, threads_used: nthreads, ..Default::default() };
@@ -423,30 +424,27 @@ pub fn compile_functions(
         let mut order: Vec<usize> = (0..work.len()).collect();
         order.sort_by_key(|&k| std::cmp::Reverse(sizes[k]));
         let next = AtomicUsize::new(0);
-        let results: Vec<Vec<(usize, Result<CompiledFunction, CodegenError>)>> = std::thread::scope(|s| {
-            let hs: Vec<_> = (0..nthreads)
-                .map(|_| {
-                    s.spawn(|| {
-                        let mut ctx = codegen::CodegenContext::new();
-                        let mut local = Vec::new();
-                        loop {
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            if i >= order.len() {
-                                break;
-                            }
-                            let k = order[i];
-                            local.push((k, compile(k, &mut ctx)));
-                        }
-                        local
-                    })
-                })
-                .collect();
-            hs.into_iter().map(|h| h.join().expect("codegen thread panicked")).collect()
-        });
-        for v in results {
-            for (k, r) in v {
-                out[k] = Some(r);
+        let results = std::sync::Mutex::new(Vec::with_capacity(work.len()));
+        let worker = || {
+            let mut ctx = codegen::CodegenContext::new();
+            let mut local = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= order.len() {
+                    break;
+                }
+                let k = order[i];
+                local.push((k, compile(k, &mut ctx)));
             }
+            results.lock().unwrap().append(&mut local);
+        };
+        if threads == 0 {
+            stats.threads_used = ir::threads::run(nthreads, worker);
+        } else {
+            ir::threads::run_exactly(nthreads, worker);
+        }
+        for (k, r) in results.into_inner().unwrap() {
+            out[k] = Some(r);
         }
     }
     let mut funcs = Vec::with_capacity(work.len());

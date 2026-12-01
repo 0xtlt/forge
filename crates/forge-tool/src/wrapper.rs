@@ -119,6 +119,8 @@ pub struct Ctx {
     pub host_macros: bool,
     /// Value for `-Zthreads`, if the front-end wants the parallel frontend.
     pub threads: Option<String>,
+    /// The same for a unit LLVM generates code for.
+    pub llvm_threads: Option<String>,
     pub session: Option<PathBuf>,
 }
 
@@ -135,6 +137,7 @@ impl Ctx {
             cross: var("__FORGE_CROSS").is_some(),
             host_macros: var("__FORGE_HOST_MACROS").is_some(),
             threads: var("__FORGE_THREADS"),
+            llvm_threads: var("__FORGE_LLVM_THREADS"),
             session: var("__FORGE_SESSION").map(PathBuf::from),
         })
     }
@@ -584,9 +587,11 @@ pub(super) fn tracks_env(name: &str) -> bool {
     ];
     const PREFIX: &[&str] = &["CARGO_PKG_", "CARGO_CFG_", "CARGO_FEATURE_", "CARGO_BIN_EXE_", "FORGE_"];
     // The front-end's own settings (FORGE_THREADS reaches the key as the
-    // flag it becomes).
+    // flag it becomes), and how many threads the plugin uses (what it
+    // compiles does not depend on it).
     const NOT: &[&str] =
-        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS"];
+        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
+          "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_CODEGEN_THREADS"];
     (EXACT.contains(&name) || APPLE_TOOL_ENV.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))) && !NOT.contains(&name)
 }
 
@@ -979,7 +984,7 @@ fn command(rustc: &str, args: &[String], extra: &[String], sdkroot: Option<&str>
     if let Some(sdk) = sdkroot {
         cmd.env("SDKROOT", sdk);
     }
-    cmd
+    if std::env::var_os("__FORGE_CLAMP").is_some() { crate::power::clamped(&cmd) } else { cmd }
 }
 
 /// A link step on macOS starts three more processes than the linker:
@@ -1032,7 +1037,10 @@ pub fn link_tools_file(session: &Path) -> PathBuf {
 }
 
 fn exec_plain(rustc: &str, args: &[String], extra: &[String], sdkroot: Option<&str>) -> i32 {
-    match command(rustc, args, extra, sdkroot).status() {
+    let lease = crate::scheduler::Lease::acquire();
+    let mut cmd = command(rustc, args, extra, sdkroot);
+    lease.configure(&mut cmd);
+    match cmd.status() {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
             eprintln!("forge: cannot run {rustc}: {e}");
@@ -1051,7 +1059,10 @@ struct Exit {
 /// Runs rustc, passing its output through as it comes; `on_line` sees each
 /// stderr line before cargo does. Returns how it ended, stderr and stdout.
 fn run_rustc(rustc: &str, args: &[String], extra: &[String], sdkroot: Option<&str>, mut on_line: impl FnMut(&[u8])) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
-    let mut child = command(rustc, args, extra, sdkroot).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let lease = crate::scheduler::Lease::acquire();
+    let mut cmd = command(rustc, args, extra, sdkroot);
+    lease.configure(&mut cmd);
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let mut child_out = child.stdout.take().unwrap();
     let out_thread = std::thread::spawn(move || {
         let mut all = Vec::new();
@@ -2093,7 +2104,18 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], expanded
         }).collect()
     };
     let mut extra = Vec::new();
-    if let Some(n) = &ctx.threads {
+    // This stays in K1. rustc calls the option UNTRACKED (its own
+    // incremental state survives a change), but the outputs are equivalent,
+    // not identical: of the 83 artifacts of a release build of forge-tool,
+    // 64 differ between one thread and four, with Forge and with LLVM (two
+    // builds with the same number are identical). An id of the store stands
+    // for bytes, so a stored unit is only given to builds that asked for
+    // the same front-end. Cargo's fingerprint does not have the option
+    // (`front::compilation_config`): what a target directory holds stays
+    // valid when the mode changes.
+    let codegen = inv.emit.iter().any(|e| !matches!(*e, "dep-info" | "metadata"));
+    let threads = if uses_forge || !codegen { &ctx.threads } else { &ctx.llvm_threads };
+    if let Some(n) = threads {
         extra.push(format!("-Zthreads={n}"));
     }
     // Generated sources are included by absolute path. Remapping the build
@@ -2306,6 +2328,7 @@ mod tests {
                     backend: Some("/plugin.dylib".into()),
                     backend_id: "plugin-hash-1".into(),
                     threads: None,
+                    llvm_threads: None,
                     session: None,
                     unwind: false,
                     cross: false,
