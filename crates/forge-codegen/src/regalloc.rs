@@ -1270,6 +1270,10 @@ struct Interval {
     /// there (or to its own end) and otherwise waits in its slot for its
     /// first use, as it would have without the loop: it evicts nothing.
     lazy_until: u32,
+    /// While active or inactive: the index of the first range ending after
+    /// the current position, where scans of `ranges` start. Only a hint,
+    /// checked before use (see [`seek_hint`]).
+    scan: u32,
 }
 
 impl Interval {
@@ -1304,20 +1308,75 @@ impl Interval {
 /// First position `>= from` covered by both range lists.
 #[inline]
 fn next_intersection(a: &[Range], b: &[Range], from: u32) -> Option<u32> {
-    let mut i = if a.len() <= 4 { a.iter().position(|r| r.to > from)? } else { a.partition_point(|r| r.to <= from) };
-    let mut j = if b.len() <= 4 { b.iter().position(|r| r.to > from)? } else { b.partition_point(|r| r.to <= from) };
+    next_intersection_below(a, b, from, u32::MAX)
+}
+
+/// [`next_intersection`] when only a result below `limit` matters (the
+/// caller keeps a minimum that is already `limit`): `None` as soon as no
+/// intersection before `limit` remains possible.
+#[inline]
+fn next_intersection_below(a: &[Range], b: &[Range], from: u32, limit: u32) -> Option<u32> {
+    next_intersection_hinted(a, 0, b, from, limit)
+}
+
+/// [`next_intersection_below`], starting the search in `a` at the hint `ia`.
+#[inline]
+fn next_intersection_hinted(a: &[Range], ia: u32, b: &[Range], from: u32, limit: u32) -> Option<u32> {
+    if limit <= from {
+        return None;
+    }
+    let mut i = seek_hint(a, ia, from);
+    let mut j = seek_range(b, 0, from);
     while i < a.len() && j < b.len() {
-        let lo = a[i].from.max(b[j].from).max(from);
-        if lo < a[i].to && lo < b[j].to {
+        let (x, y) = (a[i], b[j]);
+        // Every later intersection lies in a range at or after `i` and `j`.
+        let lo = x.from.max(y.from).max(from);
+        if lo >= limit {
+            return None;
+        }
+        if lo < x.to && lo < y.to {
             return Some(lo);
         }
-        if a[i].to <= b[j].to {
-            i += 1
+        // The ranges that end before the other list's current range starts
+        // cannot meet it or anything after it.
+        if x.to <= y.to {
+            i = seek_range(a, i + 1, y.from)
         } else {
-            j += 1
+            j = seek_range(b, j + 1, x.from)
         }
     }
     None
+}
+
+/// The first index of a range ending after `pos`, searched from `hint`
+/// when no range before it ends after `pos` (from the start otherwise).
+#[inline]
+fn seek_hint(a: &[Range], hint: u32, pos: u32) -> usize {
+    let mut i = (hint as usize).min(a.len());
+    if i > 0 && a[i - 1].to > pos {
+        i = 0;
+    }
+    seek_range(a, i, pos)
+}
+
+/// The first index `>= i` of a range ending after `pos` (`len` if none),
+/// by galloping: usually the next one, and a long run costs a logarithm.
+#[inline]
+fn seek_range(a: &[Range], i: usize, pos: u32) -> usize {
+    if i >= a.len() || a[i].to > pos {
+        return i;
+    }
+    // a[lo].to <= pos
+    let (mut lo, mut step) = (i, 1);
+    loop {
+        let hi = lo + step;
+        if hi >= a.len() || a[hi].to > pos {
+            let hi = hi.min(a.len());
+            return lo + 1 + a[lo + 1..hi].partition_point(|r| r.to <= pos);
+        }
+        lo = hi;
+        step *= 2;
+    }
 }
 
 /// Puts the stores into spill slots first and the reloads last, each in
@@ -1495,6 +1554,10 @@ pub struct RegAllocator {
     /// Extra fixed ranges of the partially saved registers (calls), which
     /// only `Vector` intervals must respect.
     fixed_vec: Vec<Vec<Range>>,
+    /// Search hints into `fixed` (then `fixed_vec`) for each register, as
+    /// [`Interval::scan`]: within a bank the allocation position only grows,
+    /// and a stale hint is caught by [`seek_hint`].
+    fixed_scan: Vec<std::cell::Cell<u32>>,
     allocatable: PRegSet,
     used_callee: PRegSet,
 
@@ -2102,6 +2165,7 @@ impl RegAllocator {
                 reg: NO_REG,
                 spilled: false,
                 lazy_until: 0,
+                scan: 0,
             });
         }
         self.livein_start[nv] = self.livein.len() as u32;
@@ -2117,6 +2181,8 @@ impl RegAllocator {
         for v in &mut self.fixed_vec {
             v.clear();
         }
+        self.fixed_scan.clear();
+        self.fixed_scan.resize(2 * PREG_LIMIT as usize, std::cell::Cell::new(0));
         self.fixed_copy.clear();
         self.fixed_copy.resize(nv, None);
         let has_vectors = f.vreg_class.contains(&RegClass::Vector);
@@ -2357,12 +2423,15 @@ impl RegAllocator {
             let id = k as u32;
             let pos = ((k >> 32) as u32) & !1;
             // Update active / inactive sets.
+            // `k`: the first range ending after `pos` (none: ended before).
             let mut i = 0;
             while i < self.active.len() {
-                let it = &self.intervals[self.active[i] as usize];
-                if it.end() <= pos {
+                let it = &mut self.intervals[self.active[i] as usize];
+                let k = seek_hint(&it.ranges, it.scan, pos);
+                it.scan = k as u32;
+                if k == it.ranges.len() {
                     self.active.swap_remove(i);
-                } else if !it.covers(pos) {
+                } else if it.ranges[k].from > pos {
                     let a = self.active.swap_remove(i);
                     self.inactive.push(a);
                 } else {
@@ -2371,10 +2440,12 @@ impl RegAllocator {
             }
             let mut i = 0;
             while i < self.inactive.len() {
-                let it = &self.intervals[self.inactive[i] as usize];
-                if it.end() <= pos {
+                let it = &mut self.intervals[self.inactive[i] as usize];
+                let k = seek_hint(&it.ranges, it.scan, pos);
+                it.scan = k as u32;
+                if k == it.ranges.len() {
                     self.inactive.swap_remove(i);
-                } else if it.covers(pos) {
+                } else if it.ranges[k].from <= pos {
                     let a = self.inactive.swap_remove(i);
                     self.active.push(a);
                 } else {
@@ -2400,19 +2471,34 @@ impl RegAllocator {
     /// (for `Vector` intervals including the partial clobbers by calls).
     #[inline]
     fn next_fixed(&self, r: PReg, cur: &Interval, start: u32) -> Option<u32> {
+        self.next_fixed_below(r, cur, start, u32::MAX)
+    }
+
+    /// [`Self::next_fixed`] when only a result below `limit` matters.
+    #[inline]
+    fn next_fixed_below(&self, r: PReg, cur: &Interval, start: u32, limit: u32) -> Option<u32> {
         // Sorted by start: a list that starts after `cur` ends misses it.
         let end = cur.end();
         let fx = &self.fixed[r.index()];
-        let a = if fx.first().is_none_or(|x| x.from >= end) { None } else { next_intersection(fx, &cur.ranges, start) };
+        let a = if fx.first().is_none_or(|x| x.from >= end) { None } else { self.fixed_hinted(fx, r.index(), cur, start, limit) };
         if cur.class != RegClass::Vector {
             return a;
         }
         let fv = &self.fixed_vec[r.index()];
-        let b = if fv.first().is_none_or(|x| x.from >= end) { None } else { next_intersection(fv, &cur.ranges, start) };
-        match (a, b) {
-            (Some(x), Some(y)) => Some(x.min(y)),
-            (x, y) => x.or(y),
+        let limit = a.unwrap_or(limit);
+        let b = if fv.first().is_none_or(|x| x.from >= end) { None } else { self.fixed_hinted(fv, PREG_LIMIT as usize + r.index(), cur, start, limit) };
+        b.or(a)
+    }
+
+    /// [`next_intersection_below`] of the fixed list `fx` with hint `slot`.
+    #[inline]
+    fn fixed_hinted(&self, fx: &[Range], slot: usize, cur: &Interval, start: u32, limit: u32) -> Option<u32> {
+        let hint = self.fixed_scan.get(slot);
+        let k = seek_hint(fx, hint.map_or(0, |h| h.get()), start);
+        if let Some(h) = hint {
+            h.set(k as u32);
         }
+        next_intersection_hinted(fx, k as u32, &cur.ranges, start, limit)
     }
 
     /// A whole-piece assignment can share the fixed range created by its
@@ -2434,11 +2520,13 @@ impl RegAllocator {
         let cur = &self.intervals[id as usize];
         let start = cur.start();
         let end = cur.end();
+        // Only an intersection before the register's known bound lowers it,
+        // and none lies before `start`.
         for &a in self.active.iter().chain(self.inactive.iter()) {
             let it = &self.intervals[a as usize];
-            if let Some(p) = next_intersection(&it.ranges, &cur.ranges, start) {
-                let r = it.reg as usize;
-                free_until[r] = free_until[r].min(p);
+            let r = it.reg as usize;
+            if let Some(p) = next_intersection_hinted(&it.ranges, it.scan, &cur.ranges, start, free_until[r]) {
+                free_until[r] = p;
             }
         }
         // Check fixed ranges on demand: a whole-interval candidate needs
@@ -2475,8 +2563,8 @@ impl RegAllocator {
             return true;
         }
         for &r in regs {
-            if let Some(p) = self.next_fixed(r, cur, start) {
-                free_until[r.index()] = free_until[r.index()].min(p);
+            if let Some(p) = self.next_fixed_below(r, cur, start, free_until[r.index()]) {
+                free_until[r.index()] = p;
             }
         }
         if lazy != 0 && !regs.iter().any(|r| free_until[r.index()] >= end.min(lazy)) {
@@ -2574,7 +2662,7 @@ impl RegAllocator {
             let cur = &self.intervals[id as usize];
             for &a in self.active.iter().chain(self.inactive.iter()) {
                 let it = &self.intervals[a as usize];
-                if next_intersection(&it.ranges, &cur.ranges, start).is_some() {
+                if next_intersection_hinted(&it.ranges, it.scan, &cur.ranges, start, u32::MAX).is_some() {
                     let u = self.next_use_around(it, start);
                     let r = it.reg as usize;
                     use_pos[r] = use_pos[r].min(u);
@@ -2642,7 +2730,7 @@ impl RegAllocator {
             let cur = &self.intervals[id as usize];
             for &a in self.active.iter().chain(self.inactive.iter()) {
                 let it = &self.intervals[a as usize];
-                if it.reg == reg.0 && next_intersection(&it.ranges, &cur.ranges, start).is_some() {
+                if it.reg == reg.0 && next_intersection_hinted(&it.ranges, it.scan, &cur.ranges, start, u32::MAX).is_some() {
                     victims.push(a);
                 }
             }
@@ -2766,6 +2854,7 @@ impl RegAllocator {
             reg: NO_REG,
             spilled: false,
             lazy_until: 0,
+            scan: 0,
         };
         self.intervals.push(child);
         (self.intervals.len() - 1) as u32
@@ -4102,6 +4191,107 @@ impl RegAllocator {
 mod tests;
 
 #[cfg(test)]
+mod range_scan_tests {
+    use super::*;
+
+    fn rs(v: &[(u32, u32)]) -> Vec<Range> {
+        v.iter().map(|&(from, to)| Range { from, to }).collect()
+    }
+
+    /// Position by position.
+    fn naive(a: &[Range], b: &[Range], from: u32) -> Option<u32> {
+        let covers = |l: &[Range], p: u32| l.iter().any(|r| r.from <= p && p < r.to);
+        let end = a.iter().chain(b).map(|r| r.to).max().unwrap_or(0);
+        (from..end).find(|&p| covers(a, p) && covers(b, p))
+    }
+
+    #[test]
+    fn overlap_at_from_is_found_whatever_the_bound() {
+        // An active interval: it covers `from`, so the answer is `from`.
+        let a = rs(&[(0, 4), (10, 20)]);
+        let cur = rs(&[(12, 14), (16, 30)]);
+        assert_eq!(next_intersection(&a, &cur, 12), Some(12));
+        assert_eq!(next_intersection_below(&a, &cur, 12, 13), Some(12));
+        // A bound at or below `from` excludes everything.
+        assert_eq!(next_intersection_below(&a, &cur, 12, 12), None);
+        assert_eq!(next_intersection_below(&a, &cur, 12, 0), None);
+    }
+
+    #[test]
+    fn intersection_at_or_after_the_bound_is_skipped() {
+        // An inactive interval that comes back at 40.
+        let a = rs(&[(0, 10), (40, 50)]);
+        let cur = rs(&[(20, 60)]);
+        assert_eq!(next_intersection(&a, &cur, 20), Some(40));
+        assert_eq!(next_intersection_below(&a, &cur, 20, 41), Some(40));
+        // Boundary: the bound itself is excluded.
+        assert_eq!(next_intersection_below(&a, &cur, 20, 40), None);
+        assert_eq!(next_intersection_below(&a, &cur, 20, 30), None);
+    }
+
+    #[test]
+    fn holes_and_touching_ends_do_not_intersect() {
+        // `cur` lives in the hole of `a`, ranges are half-open.
+        let a = rs(&[(0, 10), (20, 30)]);
+        let cur = rs(&[(10, 20)]);
+        assert_eq!(next_intersection(&a, &cur, 10), None);
+        assert_eq!(next_intersection(&cur, &a, 10), None);
+        // One position past the hole.
+        let cur = rs(&[(10, 21)]);
+        assert_eq!(next_intersection(&a, &cur, 10), Some(20));
+        assert_eq!(next_intersection_below(&a, &cur, 10, 21), Some(20));
+        assert_eq!(next_intersection_below(&a, &cur, 10, 20), None);
+        // Many short ranges, all in holes of the other list (gallops).
+        let a: Vec<Range> = (0..100).map(|k| Range { from: 4 * k, to: 4 * k + 2 }).collect();
+        let b: Vec<Range> = (0..100).map(|k| Range { from: 4 * k + 2, to: 4 * k + 4 }).collect();
+        assert_eq!(next_intersection(&a, &b, 0), None);
+        let b2 = rs(&[(2, 4), (397, 399)]);
+        assert_eq!(next_intersection(&a, &b2, 0), Some(397));
+    }
+
+    #[test]
+    fn matches_a_position_by_position_scan() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as u32
+        };
+        let list = |rnd: &mut dyn FnMut(u32) -> u32| {
+            let mut v = Vec::new();
+            let mut p = rnd(6);
+            for _ in 0..rnd(12) {
+                let len = 1 + rnd(5);
+                v.push(Range { from: p, to: p + len });
+                p += len + 1 + rnd(6);
+            }
+            v
+        };
+        for _ in 0..20_000 {
+            let a = list(&mut rnd);
+            let b = list(&mut rnd);
+            let from = rnd(60);
+            let limit = rnd(80);
+            let want = naive(&a, &b, from);
+            assert_eq!(next_intersection(&a, &b, from), want, "{a:?} {b:?} from {from}");
+            assert_eq!(next_intersection_below(&a, &b, from, limit), want.filter(|&p| p < limit), "{a:?} {b:?} from {from} limit {limit}");
+            for i in 0..=a.len() {
+                let pos = rnd(70);
+                let k = i + a[i..].iter().position(|r| r.to > pos).unwrap_or(a.len() - i);
+                assert_eq!(seek_range(&a, i, pos), k);
+                // Any hint, stale or past the end, gives the first index.
+                let first = a.iter().position(|r| r.to > pos).unwrap_or(a.len());
+                assert_eq!(seek_hint(&a, rnd(16), pos), first);
+                let hint = rnd(16);
+                let want = naive(&a, &b, from).filter(|&p| p < limit);
+                assert_eq!(next_intersection_hinted(&a, hint, &b, from, limit), want, "{a:?} {b:?} hint {hint}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod copy_optimization_tests {
     use super::*;
     use OperandKind::{Def, EarlyDef, Use};
@@ -4184,6 +4374,7 @@ mod copy_optimization_tests {
                 reg,
                 spilled: false,
                 lazy_until: 0,
+                scan: 0,
             });
         }
         allocator.copy_links = vec![
