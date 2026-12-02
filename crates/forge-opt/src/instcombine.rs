@@ -8,6 +8,7 @@
 //! constant folding): NaN payloads are preserved exactly.
 
 use forge_ir::*;
+use smallvec::SmallVec;
 
 use crate::fold;
 use crate::magic::{self, UMagic};
@@ -102,9 +103,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
+    let folded = crate::options().threeway_fold && fold_ord_params(f);
     let ana = crate::util::analyses_rpo(f);
     let order = ana.rpo();
-    let mut changed = simplify_remainder_tests(f);
+    let mut changed = simplify_remainder_tests(f) | folded;
     if order.len() != f.layout.len() {
         // Unreachable blocks are dropped so every remaining use is visited
         // after its definition (RPO) and gets resolved below.
@@ -177,6 +179,239 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
         f.blocks[b.index()].insts = std::mem::replace(&mut out, old);
     }
     changed
+}
+
+/// Most tests of one param that [`fold_ord_params`] turns into params of
+/// their own (each an i8 param, against the one it removes).
+const ORD_PARAM_TESTS: usize = 2;
+
+/// A block param that only receives three-way comparisons (`Ordering`s,
+/// see [`ord3`]) or constants, and is only tested against constants
+/// (`icmp cc p, k` on either side, or `brif p`): each test moves to the
+/// incoming edges, where it is a compare of that edge's operands or a
+/// constant, and the param goes away.
+///
+/// ```text
+/// a:  o1 = (x > y) - (x < y)            a:  t1 = x < y
+///     brif (x != y), j(o1), b               brif (x != y), j(t1), b
+/// b:  o2 = (z > w) - (z < w)     =>     b:  t2 = z < w
+///     jump j(o2)                            jump j(t2)
+/// j(o): n = o != 2  ; Option niche      j(t): n = 1
+///       lt = o < 0                            lt = t
+/// ```
+/// Lexicographic `cmp` chains (tuples, derived `PartialOrd::lt`, sort
+/// comparators) merge their `Ordering`s in a param before testing it,
+/// often more than once (`partial_cmp`'s `None` niche, then the sign):
+/// otherwise each way in materializes the `Ordering` (`cset`, `csinv`) and
+/// the join sign-extends and compares it. Tests that agree on every edge
+/// share a param; one decided the same way on every edge is a constant.
+/// `jump_thread`'s `sink_ord_compares` only takes a param with one use.
+fn fold_ord_params(f: &mut Function) -> bool {
+    let entry = f.entry_block();
+    let mut incoming: Option<IncomingEdges> = None;
+    let mut changed = false;
+    // One param per round: a rewrite changes the uses the next one sees.
+    for _ in 0..64 {
+        let Some(found) = find_ord_param(f, entry, &mut incoming) else { break };
+        let edges = &incoming.as_ref().unwrap()[found.block.index()];
+        apply_ord_param(f, found, edges);
+        changed = true;
+    }
+    if changed {
+        f.resolve_all_aliases();
+    }
+    changed
+}
+
+/// A param for [`fold_ord_params`]: its block and index, the distinct
+/// tests (each one's outcome on every incoming edge, a constant or the
+/// compare of that edge's operands), and its uses with the test each makes.
+struct OrdParam {
+    block: Block,
+    index: u16,
+    tests: Vec<Vec<Result<bool, InstData>>>,
+    uses: Vec<(Block, Inst, usize)>,
+}
+
+fn find_ord_param(f: &Function, entry: Option<Block>, incoming: &mut Option<IncomingEdges>) -> Option<OrdParam> {
+    let mut cands: Vec<(Block, u16, Value)> = Vec::new();
+    for &b in &f.layout {
+        if Some(b) == entry || f.block_params(b).is_empty() {
+            continue;
+        }
+        let edges = &incoming.get_or_insert_with(|| incoming_edges(f))[b.index()];
+        if edges.is_empty() || edges.iter().any(|&(t, _)| matches!(f.inst(t), InstData::Invoke { .. })) {
+            continue;
+        }
+        for (pi, &p) in f.block_params(b).iter().enumerate() {
+            let ty = f.value_type(p);
+            if !ty.is_int() {
+                continue;
+            }
+            let mut ord = false;
+            let ok = edges.iter().all(|&(t, e)| {
+                let a = f.resolve(f.list(edge(f, t, e as usize).args)[pi]);
+                if f.value_type(a) != ty {
+                    return false;
+                }
+                if iconst_of(f, a).is_some() {
+                    return true;
+                }
+                let is_ord = ord3(f, a, 0).is_some();
+                ord |= is_ord;
+                is_ord
+            });
+            if ok && ord {
+                cands.push((b, pi as u16, p));
+            }
+        }
+    }
+    if cands.is_empty() {
+        return None;
+    }
+    // Uses of the candidates: (block, inst), each inst once.
+    let mut slot = vec![usize::MAX; f.values.len()];
+    for (n, &(_, _, p)) in cands.iter().enumerate() {
+        slot[p.index()] = n;
+    }
+    let mut uses: Vec<Vec<(Block, Inst)>> = vec![Vec::new(); cands.len()];
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            f.for_each_arg(i, |v| {
+                let n = slot[f.resolve(v).index()];
+                if n != usize::MAX && uses[n].last() != Some(&(b, i)) {
+                    uses[n].push((b, i));
+                }
+            });
+        }
+    }
+    let edges_of = |b: Block| &incoming.as_ref().unwrap()[b.index()];
+    'cand: for (n, &(b, pi, p)) in cands.iter().enumerate() {
+        let ty = f.value_type(p);
+        let mut asked: Vec<(IntCC, u128)> = Vec::new();
+        let mut which: Vec<usize> = Vec::new();
+        for &(_, i) in &uses[n] {
+            let test = match *f.inst(i) {
+                InstData::Icmp { cc, args: [l, r] } => {
+                    let (l, r) = (f.resolve(l), f.resolve(r));
+                    match (l == p, r == p) {
+                        (true, false) => (cc, iconst_of(f, r).map(|c| c.1)),
+                        (false, true) => (cc.swap(), iconst_of(f, l).map(|c| c.1)),
+                        _ => continue 'cand,
+                    }
+                }
+                // `brif p` tests the whole value against zero.
+                InstData::Brif { cond, then_dest, else_dest }
+                    if f.resolve(cond) == p
+                        && !f.list(then_dest.args).iter().chain(f.list(else_dest.args)).any(|&a| f.resolve(a) == p) =>
+                {
+                    (IntCC::Ne, Some(0))
+                }
+                _ => continue 'cand,
+            };
+            let (cc, Some(k)) = test else { continue 'cand };
+            let at = asked.iter().position(|&t| t == (cc, k)).unwrap_or_else(|| {
+                asked.push((cc, k));
+                asked.len() - 1
+            });
+            which.push(at);
+        }
+        if asked.is_empty() {
+            continue;
+        }
+        // Each test's outcome on every edge.
+        let mut outcomes: Vec<Vec<Result<bool, InstData>>> = Vec::with_capacity(asked.len());
+        for &(cc, k) in &asked {
+            let test = |v: u128| fold::icmp(cc, ty, v, k);
+            let mut out = Vec::new();
+            for &(t, e) in edges_of(b) {
+                let a = f.resolve(f.list(edge(f, t, e as usize).args)[pi as usize]);
+                let r = match iconst_of(f, a) {
+                    Some((_, c)) => Ok(test(c)),
+                    None => match ord_test(f, a, test) {
+                        Some(r) => r,
+                        None => continue 'cand,
+                    },
+                };
+                out.push(r);
+            }
+            outcomes.push(out);
+        }
+        // Tests with the same outcomes everywhere share a param.
+        let mut tests: Vec<Vec<Result<bool, InstData>>> = Vec::new();
+        let mut merged = vec![0; asked.len()];
+        for (t, out) in outcomes.into_iter().enumerate() {
+            merged[t] = tests.iter().position(|o| *o == out).unwrap_or_else(|| {
+                tests.push(out);
+                tests.len() - 1
+            });
+        }
+        let params = tests.iter().filter(|o| ord_outcome_const(o).is_none()).count();
+        if params > ORD_PARAM_TESTS || f.block_params(b).len() + params > u16::MAX as usize {
+            continue;
+        }
+        let uses = uses[n].iter().zip(&which).map(|(&(ub, i), &t)| (ub, i, merged[t])).collect();
+        return Some(OrdParam { block: b, index: pi, tests, uses });
+    }
+    None
+}
+
+/// The value of a test that every edge decides the same way.
+fn ord_outcome_const(o: &[Result<bool, InstData>]) -> Option<bool> {
+    let Ok(first) = *o.first()? else { return None };
+    o.iter().all(|r| *r == Ok(first)).then_some(first)
+}
+
+fn apply_ord_param(f: &mut Function, found: OrdParam, edges: &[(Inst, u32)]) {
+    let OrdParam { block: b, index: pi, tests, uses } = found;
+    // A new param for each test that is not a constant.
+    let news: Vec<Result<Value, bool>> = tests
+        .iter()
+        .map(|o| match ord_outcome_const(o) {
+            Some(c) => Err(c),
+            None => Ok(f.append_block_param(b, Type::I8)),
+        })
+        .collect();
+    for (ei, &(t, e)) in edges.iter().enumerate() {
+        let pred = f.layout.iter().copied().find(|&pb| f.terminator(pb) == Some(t)).unwrap();
+        let mut insts: SmallVec<[Inst; 4]> = SmallVec::new();
+        let mut vals: SmallVec<[Value; 4]> = SmallVec::new();
+        for (o, n) in tests.iter().zip(&news) {
+            if n.is_err() {
+                continue;
+            }
+            let (i, v) = match o[ei] {
+                Ok(c) => make_const(f, Type::I8, c as u128).unwrap(),
+                Err(d) => make1(f, d, Type::I8),
+            };
+            insts.push(i);
+            vals.push(v);
+        }
+        let at = f.blocks[pred.index()].insts.len() - 1;
+        f.blocks[pred.index()].insts.splice(at..at, insts);
+        append_edge_args(f, t, e as usize, &vals);
+    }
+    for (ub, i, t) in uses {
+        let pos = f.block_insts(ub).iter().position(|&x| x == i).unwrap();
+        let v = match news[t] {
+            Ok(np) => np,
+            Err(c) => {
+                let (ci, cv) = make_const(f, Type::I8, c as u128).unwrap();
+                f.blocks[ub.index()].insts.insert(pos, ci);
+                cv
+            }
+        };
+        if let InstData::Brif { cond, .. } = f.inst_mut(i) {
+            *cond = v;
+        } else {
+            let old = f.first_result(i);
+            f.replace_uses(old, v);
+            f.blocks[ub.index()].insts.retain(|&x| x != i);
+        }
+    }
+    let mut keep = vec![true; f.block_params(b).len()];
+    keep[pi as usize] = false;
+    remove_block_params(f, b, &keep, edges);
 }
 
 /// Fold tests that depend on the remainder before strength reduction
@@ -3056,5 +3291,174 @@ block0(x: i32):
             let ir = check(&src, values.into_iter().flat_map(|x| values.map(move |y| [Val::u64(x), Val::u64(y)])));
             assert!(!ir.contains("i128") && !ir.contains("trunc"), "{src}\n{ir}");
         }
+    }
+
+    /// Runs instcombine and DCE on `f` of `src`; every input must refine
+    /// the original (`check_refines`). Returns the optimized IR.
+    fn check_ord(src: &str, inputs: &[Vec<Val>]) -> String {
+        let before = parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        verify_module(&before).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let id = before.decls.func_by_name("f").unwrap();
+        let mut after = before.clone();
+        let f = after.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_pass("instcombine", f, &cx);
+        crate::run_pass("dce", f, &cx);
+        let ir = f.to_string();
+        verify_module(&after).unwrap_or_else(|e| panic!("{e}\n{src}\n{ir}"));
+        for args in inputs {
+            let original = run_outcome(&before, id, args, 100);
+            let optimized = run_outcome(&after, id, args, 100);
+            assert!(original.result.is_ok(), "{args:?}\n{src}");
+            if let Err(e) = forge_interp::check_refines(&original, &optimized) {
+                panic!("{e}\n{args:?}\n{src}\n{ir}");
+            }
+        }
+        ir
+    }
+
+    /// Two `Ordering`s of a lexicographic compare (`(a, b)` then `(c, d)`,
+    /// the second only when `a == b`, Equal if also `c == d`) merged in a
+    /// param `p`, tested twice: `cc p, k` and `p != 2` (the `None` niche of
+    /// `Option<Ordering>`).
+    fn ord_chain(t: &str, s1: bool, s2: bool, wrap: &str, cc: IntCC, k: i64) -> String {
+        let (gt1, lt1) = if s1 { ("sgt", "slt") } else { ("ugt", "ult") };
+        let (gt2, lt2) = if s2 { ("sgt", "slt") } else { ("ugt", "ult") };
+        // The param's type, the first `Ordering` extended to it (an i8
+        // compare difference), the second built at that width.
+        let (pt, w1, o2) = match wrap {
+            "" => ("i8", String::new(), "  o2 = isub g2, l2\n".to_string()),
+            ext => (
+                "i32",
+                format!("  w1 = {ext}.i32 o1\n"),
+                "  gw = uext.i32 g2\n  lw = uext.i32 l2\n  o2 = isub gw, lw\n".to_string(),
+            ),
+        };
+        format!(
+            "func @f({t}, {t}, {t}, {t}) -> i8 export {{\n\
+             block0(a: {t}, b: {t}, c: {t}, d: {t}):\n\
+             \x20 g1 = icmp {gt1} a, b\n  l1 = icmp {lt1} a, b\n  o1 = isub g1, l1\n{w1}\
+             \x20 e = icmp ne a, b\n  brif e, block2({w}), block1\n\
+             block1:\n  z = icmp eq c, d\n  brif z, block3, block4\n\
+             block3:\n  zero = iconst.{pt} 0\n  jump block2(zero)\n\
+             block4:\n  l2 = icmp {lt2} d, c\n  g2 = icmp {gt2} d, c\n  r2 = isub g2, l2\n  \
+             g3 = icmp {lt2} c, d\n  l3 = icmp {gt2} c, d\n{o2}  jump block2(o2)\n\
+             block2(p: {pt}):\n  k = iconst.{pt} {k}\n  r1 = icmp {cc} p, k\n  \
+             two = iconst.{pt} 2\n  n = icmp ne p, two\n  one = iconst.i8 1\n  sh = ishl n, one\n  \
+             r = bor r1, sh\n  return r\n}}\n",
+            cc = cc.name(),
+            w = if wrap.is_empty() { "o1" } else { "w1" }
+        )
+        // (`g2`/`l2` compare `c` with `d` through the swapped compares of
+        // `d` with `c`; `r2`, `g3`, `l3` are dead.)
+        .replace("  r2 = isub g2, l2\n  g3 = icmp", "  g3 = icmp")
+    }
+
+    #[test]
+    fn ordering_param_tests_fold_into_compares_exhaustively() {
+        let i8s: Vec<u128> = vec![0, 1, 0x7f, 0x80, 0xff];
+        let i64s: Vec<u128> = vec![0, 1, i64::MAX as u128, i64::MIN as u64 as u128, u64::MAX as u128];
+        let on = crate::options().threeway_fold;
+        let mut folded = 0;
+        for (t, ty, vals) in [("i8", Type::I8, &i8s), ("i64", Type::I64, &i64s)] {
+            let mut inputs = Vec::new();
+            for &a in vals {
+                for &b in vals {
+                    for &c in vals {
+                        for &d in vals {
+                            inputs.push([a, b, c, d].map(|x| Val::new(ty, x)).to_vec());
+                        }
+                    }
+                }
+            }
+            for (s1, s2) in [(true, true), (false, false), (true, false)] {
+                for wrap in ["", "sext", "uext"] {
+                    for &cc in IntCC::ALL {
+                        for k in [-1, 0, 1, 255] {
+                            let src = ord_chain(t, s1, s2, wrap, cc, k);
+                            let ir = check_ord(&src, &inputs);
+                            if on {
+                                assert!(!ir.contains("isub") && !ir.contains("block2(v"), "{src}\n{ir}");
+                                folded += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(!on || folded == 2 * 3 * 3 * IntCC::ALL.len() * 4);
+    }
+
+    #[test]
+    fn ordering_param_keeps_other_uses_and_float_compares() {
+        let vals = [0u128, 1, 0x7f, 0x80, 0xff];
+        let inputs: Vec<Vec<Val>> =
+            vals.iter().flat_map(|&a| vals.map(|b| vec![Val::new(Type::I8, a), Val::new(Type::I8, b)])).collect();
+        let base = |join: &str| {
+            format!(
+                "func @f(i8, i8) -> i8 export {{\nblock0(a: i8, b: i8):\n  g = icmp sgt a, b\n  l = icmp slt a, b\n  \
+                 o = isub g, l\n  e = icmp ne a, b\n  brif e, block2(o), block1\nblock1:\n  g2 = icmp ugt b, a\n  \
+                 l2 = icmp ult b, a\n  o2 = isub g2, l2\n  jump block2(o2)\nblock2(p: i8):\n{join}}}\n"
+            )
+        };
+        // Folds: two tests, one constant, and a branch on the param.
+        let ir = check_ord(
+            &base("  z = iconst.i8 0\n  lt = icmp slt p, z\n  m = iconst.i8 254\n  n = icmp ne p, m\n  \
+                   x = band lt, n\n  brif p, block3(x), block4\nblock3(y: i8):\n  return y\nblock4:\n  return z\n"),
+            &inputs,
+        );
+        if crate::options().threeway_fold {
+            assert!(!ir.contains("isub"), "{ir}");
+        }
+        // Not folded: the param itself is returned, added, or compared
+        // with a non-constant.
+        for join in [
+            "  z = iconst.i8 0\n  lt = icmp slt p, z\n  r = bor lt, p\n  return r\n",
+            "  return p\n",
+            "  lt = icmp slt p, a\n  return lt\n",
+        ] {
+            let ir = check_ord(&base(join), &inputs);
+            assert!(ir.contains("isub"), "{join}\n{ir}");
+        }
+        // Not an `Ordering`: a difference of float compares (unordered
+        // NaN gives 0 although the operands differ).
+        let src = "func @f(f64, f64) -> i8 export {\nblock0(a: f64, b: f64):\n  g = fcmp gt a, b\n  l = fcmp lt a, b\n  \
+                   o = isub g, l\n  e = fcmp ne a, b\n  brif e, block2(o), block1\nblock1:\n  z0 = iconst.i8 0\n  \
+                   jump block2(z0)\nblock2(p: i8):\n  z = iconst.i8 0\n  r = icmp eq p, z\n  return r\n}\n";
+        let fs = [0.0f64, 1.0, -1.0, f64::NAN, f64::INFINITY];
+        let finputs: Vec<Vec<Val>> = fs
+            .iter()
+            .flat_map(|&a| fs.map(|b| vec![Val::new(Type::F64, a.to_bits() as u128), Val::new(Type::F64, b.to_bits() as u128)]))
+            .collect();
+        let ir = check_ord(src, &finputs);
+        assert!(ir.contains("fcmp gt") && ir.contains("isub"), "{ir}");
+    }
+
+    #[test]
+    fn threeway_fold_by_env() {
+        // The options are read once per process: again in a child with it set.
+        const NAME: &str = "FORGE_NO_THREEWAY_FOLD";
+        if std::env::var_os("FORGE_THREEWAY_FOLD_EXPECT").is_none() {
+            for (val, on) in [("1", false), ("0", true), ("", true)] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "instcombine::tests::threeway_fold_by_env"])
+                    .env_remove("FORGE_OPT_DISABLE")
+                    .env(NAME, val)
+                    .env("FORGE_THREEWAY_FOLD_EXPECT", if on { "1" } else { "0" })
+                    .output()
+                    .unwrap();
+                assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{val:?}: {out:?}");
+            }
+            return;
+        }
+        let on = std::env::var("FORGE_THREEWAY_FOLD_EXPECT").as_deref() == Ok("1");
+        assert_eq!(crate::options().threeway_fold, on);
+        let vals = [0u128, 1, 0x7f, 0x80, 0xff];
+        let inputs: Vec<Vec<Val>> = vals
+            .iter()
+            .flat_map(|&a| vals.map(|b| [a, b, b, a].map(|x| Val::new(Type::I8, x)).to_vec()))
+            .collect();
+        let ir = check_ord(&ord_chain("i8", true, false, "sext", IntCC::Slt, 0), &inputs);
+        assert_eq!(!ir.contains("isub"), on, "{ir}");
     }
 }

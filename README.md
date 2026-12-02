@@ -50,6 +50,11 @@ function with a loop pointer; empty or `0` is the default, see
 every predecessor of a join makes to the same address right before jumping
 to it into that join; empty or `0` keeps it on, see `sink_stores` in
 `crates/forge-opt/src/tailmerge.rs`),
+`FORGE_NO_THREEWAY_FOLD=1` (instcombine no longer moves the constant
+tests of a block param that only receives three-way comparisons, the
+`Ordering`s of lexicographic `cmp` chains, to its incoming edges as compares
+of their operands; empty or `0` keeps it on, see `fold_ord_params` in
+`crates/forge-opt/src/instcombine.rs`),
 `FORGE_NO_ICF=1` (no folding of identical functions and constants in the
 object writer), `FORGE_NO_CONST_KEYS=1` (Mach-O: a crate's anonymous
 constants keep local names, so the linker no longer merges them with the
