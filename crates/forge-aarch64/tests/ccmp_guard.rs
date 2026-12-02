@@ -165,3 +165,43 @@ fn guards_stay_when_the_exit_calls_local_code_that_reads_the_flags() {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     assert_eq!(Jit::new(&near).call([1, 5, 1, 0]), 1, "{near:08x?}");
 }
+
+#[test]
+fn two_branches_stay_when_their_ret_goes_back_to_local_code_that_reads_the_flags() {
+    // mov x9, x30; bl 1f; cset x0, eq; mov x30, x9; ret
+    // 1: cmp x0, x2; b.hs X; cmp x0, x1; b.eq L; X: ret; L: add x0, x0, #100; ret
+    // No call relocation on the `bl`: the helper's `ret` at X goes back to
+    // the `cset`, which reads the Z that `b.hs` was taken with.
+    let caller: Vec<MInst> = [0xaa1e_03e9, 0x9400_0004, 0x9a9f_17e0, 0xaa09_03fe].into_iter().map(raw).chain([RET]).collect();
+    let blocks: [&[MInst]; 8] = [
+        &caller,
+        &[cmp(0, 2), br(Cond::Hs, 5, 2)],
+        &[cmp(0, 1), br(Cond::Eq, 6, 7)],
+        &[RET],
+        &[add_imm(0, 0, 100), RET],
+        &[MInst::Jump { target: 3 }],
+        &[MInst::Jump { target: 4 }],
+        &[MInst::Jump { target: 3 }],
+    ];
+    let w = emit(&blocks);
+    // The `bl` reaches the helper's first compare.
+    assert_eq!(w[5], 0xeb02_001f, "{w:08x?}");
+    none_fused(&w);
+    // x0 = x2 = 1: `b.hs` taken with Z set, the caller returns 1 (a `ccmp`
+    // would clear Z: 0).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    assert_eq!(Jit::new(&w).call([1, 5, 1, 0]), 1, "{w:08x?}");
+}
+
+#[test]
+fn guards_stay_when_the_exit_calls_through_a_register() {
+    // blr x9: not known to be a call.
+    let blr = [raw(0xd63f_0120)];
+    for far in [false, true] {
+        none_fused(&rotated(far, Cond::Lo, Cond::Eq, cmp(0, 1), &blr));
+        none_fused(&adjacent(far, Cond::Hs, Cond::Eq, cmp(0, 1), &blr));
+        // Setting the flags first is fine.
+        let w = rotated(far, Cond::Lo, Cond::Eq, cmp(0, 1), &[cmp(0, 2), blr[0]]);
+        assert_eq!(w.iter().filter(|&&w| is_ccmp(w)).count(), 1, "{w:08x?}");
+    }
+}

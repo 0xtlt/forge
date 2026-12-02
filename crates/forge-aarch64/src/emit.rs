@@ -1539,11 +1539,14 @@ fn ccmp_of(w: u32) -> Option<u32> {
 /// of (NONE: out of the function, a tail call), for 64 instructions in
 /// all; another branch, an instruction not known here or the end of the
 /// code says no. A call `jump` knows to be one (a `bl` with a call
-/// relocation: NONE), a return or a trap says yes (NZCV does not survive a
-/// call). Any other `bl` (local code, which may read the flags) and every
-/// `blr` say no.
-fn flags_dead_at(code: &[u8], at: u32, jump: impl Fn(u32) -> Option<u32>) -> bool {
-    fn dead(code: &[u8], mut p: u32, jump: &dyn Fn(u32) -> Option<u32>, budget: &mut u32) -> bool {
+/// relocation: NONE), a trap, and a return when `ret_leaves` say yes
+/// (NZCV does not survive a call). Any other `bl` (local code, which may
+/// read the flags) and every `blr` say no. `ret_leaves`: no `bl` in the
+/// code calls local code ([`calls_local_code`]), so a `ret` leaves the
+/// function; otherwise it may go back to local code after such a `bl`,
+/// which may read the flags.
+fn flags_dead_at(code: &[u8], at: u32, ret_leaves: bool, jump: impl Fn(u32) -> Option<u32>) -> bool {
+    fn dead(code: &[u8], mut p: u32, ret_leaves: bool, jump: &dyn Fn(u32) -> Option<u32>, budget: &mut u32) -> bool {
         loop {
             if *budget == 0 {
                 return false;
@@ -1558,9 +1561,12 @@ fn flags_dead_at(code: &[u8], at: u32, jump: impl Fn(u32) -> Option<u32>) -> boo
                 // blr: not known to be a call.
                 return false;
             }
-            if w & 0xffff_fc1f == 0xd65f_0000 // ret
-                || w & 0xffe0_001f == 0xd420_0000 // brk
-            {
+            if w & 0xffff_fc1f == 0xd65f_0000 {
+                // ret: out of the function, or back after a local `bl`.
+                return ret_leaves;
+            }
+            if w & 0xffe0_001f == 0xd420_0000 {
+                // brk
                 return true;
             }
             if w & 0xfc00_0000 == 0x1400_0000 {
@@ -1577,7 +1583,7 @@ fn flags_dead_at(code: &[u8], at: u32, jump: impl Fn(u32) -> Option<u32>) -> boo
             if w & 0x7e00_0000 == 0x3400_0000 || w & 0x7e00_0000 == 0x3600_0000 {
                 // cbz / cbnz / tbz / tbnz: both ways.
                 match jump(p) {
-                    Some(t) if t != p && t != NONE && dead(code, t, jump, budget) => {
+                    Some(t) if t != p && t != NONE && dead(code, t, ret_leaves, jump, budget) => {
                         p += 4;
                         continue;
                     }
@@ -1629,7 +1635,15 @@ fn flags_dead_at(code: &[u8], at: u32, jump: impl Fn(u32) -> Option<u32>) -> boo
             return false;
         }
     }
-    dead(code, at, &jump, &mut 64)
+    dead(code, at, ret_leaves, &jump, &mut 64)
+}
+
+/// Some `bl` in the code that `jump` does not know to be a call (NONE): a
+/// call of local code, whose `ret` goes back into this code.
+fn calls_local_code(code: &[u8], jump: impl Fn(u32) -> Option<u32>) -> bool {
+    code.chunks_exact(4)
+        .enumerate()
+        .any(|(i, b)| u32::from_le_bytes(b.try_into().unwrap()) & 0xfc00_0000 == 0x9400_0000 && jump(4 * i as u32) != Some(NONE))
 }
 
 /// Two conditional branches around a compare of registers (or of a
@@ -1670,6 +1684,8 @@ fn fuse_ccmp(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &m
     let word = |code: &[u8], at: u32| u32::from_le_bytes(code[at as usize..at as usize + 4].try_into().unwrap());
     merges.clear();
     let mut ready = false;
+    // Whether a `ret` leaves the function ([`calls_local_code`]).
+    let mut ret_leaves: Option<bool> = None;
     let mut fix_at: Vec<u32> = Vec::new();
     // The offsets of the relocations (a `b` with one is a tail call).
     let mut relocs: Vec<u32> = Vec::new();
@@ -1753,7 +1769,11 @@ fn fuse_ccmp(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &m
         };
         // When the first condition holds, the code at `tc` is entered with
         // the made-up NZCV: it must set the flags before it reads them.
-        if state[c.at as usize / 4 + 1] != 0 || state[j.at as usize / 4] & 4 != 0 || !flags_dead_at(&ec.code, tc, jump) {
+        if state[c.at as usize / 4 + 1] != 0 || state[j.at as usize / 4] & 4 != 0 {
+            continue;
+        }
+        let leaves = *ret_leaves.get_or_insert_with(|| !calls_local_code(&ec.code, jump));
+        if !flags_dead_at(&ec.code, tc, leaves, jump) {
             continue;
         }
         let new = cc | (c1 ^ 1) << 12 | nzcv;
@@ -1850,6 +1870,12 @@ fn fuse_ccmp_guards(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
     // The offsets of the relocations (a `b` with one is a tail call).
     let mut relocs: Vec<u32> = ec.relocs.iter().filter(|r| r.kind == RelocKind::Arm64Call26).map(|r| r.offset).collect();
     relocs.sort_unstable();
+    let follow = |p: u32| match *fix_at.get(p as usize / 4)? {
+        NONE => relocs.binary_search(&p).is_ok().then_some(NONE),
+        q => ec.fixups.get(q as usize)?.target(ec),
+    };
+    // Whether a `ret` leaves the function ([`calls_local_code`]).
+    let ret_leaves = !calls_local_code(&ec.code, follow);
     state.clear();
     state.resize(n, 0);
     // (latch word, the fixup of its branch, where the loop body starts,
@@ -1898,11 +1924,7 @@ fn fuse_ccmp_guards(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
         let Some(cc) = ccmp_of(word(&ec.code, guard)) else { continue };
         let wg = word(&ec.code, guard + 4);
         let gf = fix_at[gbi];
-        let follow = |p: u32| match *fix_at.get(p as usize / 4)? {
-            NONE => relocs.binary_search(&p).is_ok().then_some(NONE),
-            q => ec.fixups.get(q as usize)?.target(ec),
-        };
-        if !is_bcond(wg) || gf == NONE || ec.fixups[gf as usize].target(ec) != Some(exit) || !flags_dead_at(&ec.code, exit, follow) {
+        if !is_bcond(wg) || gf == NONE || ec.fixups[gf as usize].target(ec) != Some(exit) || !flags_dead_at(&ec.code, exit, ret_leaves, follow) {
             continue;
         }
         // The way into the loop: a `b` over the guard to the loop body,
@@ -6208,22 +6230,30 @@ mod ccmp_guard_tests {
     fn flags_are_dead_where_code_sets_them_before_reading() {
         let none = |_: u32| None;
         // ldr x9, [x0]; cmp x9, #1 / add x0, x0, #1; ret / tst x0, #1
-        assert!(flags_dead_at(&code(&[0xf940_0009, 0xf100_053f]), 0, none));
-        assert!(flags_dead_at(&code(&[0x9100_0400, RET]), 0, none));
-        assert!(flags_dead_at(&code(&[0xf240_001f]), 0, none));
+        assert!(flags_dead_at(&code(&[0xf940_0009, 0xf100_053f]), 0, true, none));
+        assert!(flags_dead_at(&code(&[0x9100_0400, RET]), 0, true, none));
+        assert!(flags_dead_at(&code(&[0xf240_001f]), 0, true, none));
         // cinc / b.eq / adc / fcsel read them; the end or `b` nowhere: no.
         for w in [0x9a80_1400, 0x5400_0000, 0x9a02_0020, 0x1e62_0c20] {
-            assert!(!flags_dead_at(&code(&[0x9100_0400, w]), 0, none), "{w:08x}");
+            assert!(!flags_dead_at(&code(&[0x9100_0400, w]), 0, true, none), "{w:08x}");
         }
-        assert!(!flags_dead_at(&code(&[0x9100_0400]), 0, none));
-        assert!(!flags_dead_at(&code(&[0x1400_0000, 0xeb01_001f]), 0, none));
+        assert!(!flags_dead_at(&code(&[0x9100_0400]), 0, true, none));
+        assert!(!flags_dead_at(&code(&[0x1400_0000, 0xeb01_001f]), 0, true, none));
         // A `b` to a compare, over a reader; a tail call.
-        assert!(flags_dead_at(&code(&[0x1400_0000, 0x9a80_1400, 0xeb01_001f]), 0, |p| (p == 0).then_some(8)));
-        assert!(flags_dead_at(&code(&[0x9100_0400, 0x1400_0000]), 0, |p| (p == 4).then_some(NONE)));
+        assert!(flags_dead_at(&code(&[0x1400_0000, 0x9a80_1400, 0xeb01_001f]), 0, true, |p| (p == 0).then_some(8)));
+        assert!(flags_dead_at(&code(&[0x9100_0400, 0x1400_0000]), 0, true, |p| (p == 4).then_some(NONE)));
         // `cbz x0`: both ways set them first, or one reads them.
         let c = code(&[0xb400_0000, 0xeb01_001f, 0xeb01_001f, 0x9a80_1400]);
-        assert!(flags_dead_at(&c, 0, |p| (p == 0).then_some(8)));
-        assert!(!flags_dead_at(&c, 0, |p| (p == 0).then_some(12)));
-        assert!(!flags_dead_at(&c, 0, |_| None));
+        assert!(flags_dead_at(&c, 0, true, |p| (p == 0).then_some(8)));
+        assert!(!flags_dead_at(&c, 0, true, |p| (p == 0).then_some(12)));
+        assert!(!flags_dead_at(&c, 0, true, |_| None));
+        // A `ret` that may go back to local code after a `bl`: no.
+        assert!(!flags_dead_at(&code(&[0x9100_0400, RET]), 0, false, none));
+        // `blr x9`: no; a `bl` that is a call: yes, local code: no.
+        assert!(!flags_dead_at(&code(&[0xd63f_0120, 0xeb01_001f]), 0, true, none));
+        assert!(flags_dead_at(&code(&[0x9400_0000, 0xeb01_001f]), 0, true, |p| (p == 0).then_some(NONE)));
+        assert!(!flags_dead_at(&code(&[0x9400_0000, 0xeb01_001f]), 0, true, none));
+        assert!(calls_local_code(&code(&[0x9100_0400, 0x9400_0000]), none));
+        assert!(!calls_local_code(&code(&[0x9100_0400, 0x9400_0000]), |p| (p == 4).then_some(NONE)));
     }
 }
