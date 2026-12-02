@@ -2213,6 +2213,48 @@ fn slot_copies(name: &str, n: u32, align: u32, pad: u32) -> String {
     format!("decl @use(i64) import\nfunc @{name}(i64, i64) export {{\n  {slots}block0(p: i64, q: i64):\n{touch}  a = stack_addr ss{k}\n  b = stack_addr ss{}\n  n = iconst.i64 {n}\n  memcpy a, p, n\n  memcpy b, a, n\n  memcpy q, b, n\n  return\n}}\n", k + 1)
 }
 
+/// Copy `n` bytes from `p` to a slot, to a second slot `gap` bytes further
+/// up the frame, then to `q`: the two slots can be out of each other's
+/// reach and of sp's.
+fn split_slot_copies(name: &str, n: u32, gap: u32) -> String {
+    format!(
+        "decl @use(i64) import\nfunc @{name}(i64, i64) export {{\n  ss0 = slot {n} align 16\n  ss1 = slot {gap} align 8\n  ss2 = slot {n} align 16\nblock0(p: i64, q: i64):\n  z = stack_addr ss1\n  store.i64 p, z\n  zz = load.i64 z\n  call @use(zz)\n  a = stack_addr ss0\n  b = stack_addr ss2\n  n = iconst.i64 {n}\n  memcpy a, p, n\n  memcpy b, a, n\n  memcpy q, b, n\n  return\n}}\n"
+    )
+}
+
+/// Zero `n` bytes of a slot above a `pad`-byte one, then copy them to `q`.
+fn padded_zero_fill(name: &str, n: u32, pad: u32) -> String {
+    format!(
+        "decl @use(i64) import\nfunc @{name}(i64) export {{\n  ss0 = slot {pad} align 8\n  ss1 = slot {n} align 16\nblock0(q: i64):\n  g = stack_addr ss0\n  store.i64 q, g\n  gv = load.i64 g\n  call @use(gv)\n  a = stack_addr ss1\n  z = iconst.i8 0\n  n = iconst.i64 {n}\n  memset a, z, n\n  memcpy q, a, n\n  return\n}}\n"
+    )
+}
+
+/// `add xN, sp|x29, #imm` into a register the allocator hands out (not the
+/// scratch x16/x17, not sp or x29 themselves).
+fn allocatable_frame_addresses(w: &[u32]) -> usize {
+    w.iter().filter(|&&w| w & 0xff00_0000 == 0x9100_0000 && matches!(w >> 5 & 31, 29 | 31) && !matches!(w & 31, 16 | 17 | 29 | 31)).count()
+}
+
+#[test]
+fn inline_copies_keep_far_stack_slots_out_of_registers() {
+    for triple in AARCH64_TARGETS {
+        for n in [32, 48, 64, 72, 128, 200, 384] {
+            for gap in [600, 1500, 5000] {
+                let cf = compile_one(triple, &split_slot_copies("f", n, gap), "f");
+                let w = code_words(&cf.code);
+                assert_eq!(allocatable_frame_addresses(&w), 0, "{triple} {n} {gap}: {w:08x?}");
+            }
+        }
+        for n in [64, 72, 80, 128, 192] {
+            for pad in [600, 1500, 5000] {
+                let cf = compile_one(triple, &padded_zero_fill("f", n, pad), "f");
+                let w = code_words(&cf.code);
+                assert_eq!(allocatable_frame_addresses(&w), 0, "{triple} {n} {pad}: {w:08x?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn inline_copies_address_stack_slots_directly() {
     for triple in AARCH64_TARGETS {
@@ -2268,6 +2310,31 @@ fn slot_copies_and_fills_execute_on_arm64() {
                 writeln!(checks, "check({name}, {n});").unwrap();
             }
         }
+        if n >= 32 {
+            for gap in [600, 1500, 5000, 70000] {
+                let name = format!("split_{n}_{gap}");
+                emit(&name, &split_slot_copies(&name, n, gap));
+                writeln!(decls, "void {name}(const void *, void *);").unwrap();
+                writeln!(checks, "check({name}, {n});").unwrap();
+            }
+        }
+        if (64..=192).contains(&n) {
+            for pad in [600, 1500, 5000, 70000] {
+                let name = format!("zero_{n}_{pad}");
+                emit(&name, &padded_zero_fill(&name, n, pad));
+                writeln!(decls, "void {name}(void *);").unwrap();
+                writeln!(checks, "memset(out, 1, 512); {name}(out); for (int i = 0; i < 512; ++i) assert(out[i] == (i < {n} ? 0 : 1));").unwrap();
+            }
+        }
+        if n <= 16 {
+            // Overlapping moves within a slot of a large frame, both ways.
+            for (d, s) in [(0, 3), (3, 0), (4, 5), (5, 4), (0, 16), (16, 0)] {
+                let name = format!("move_{n}_{d}_{s}");
+                emit(&name, &format!("func @{name}(i64, i64) export {{\n  ss0 = slot 4000 align 8\n  ss1 = slot 64 align 16\nblock0(p: i64, q: i64):\n  g = stack_addr ss0\n  store.i64 p, g\n  a = stack_addr ss1\n  c = iconst.i64 64\n  memcpy a, p, c\n  ad = stack_addr ss1+{d}\n  as = stack_addr ss1+{s}\n  n = iconst.i64 {n}\n  memmove ad, as, n\n  memcpy q, a, c\n  return\n}}\n"));
+                writeln!(decls, "void {name}(const void *, void *);").unwrap();
+                writeln!(checks, "{{ unsigned char want[64]; memcpy(want, in, 64); memmove(want + {d}, want + {s}, {n}); memset(out, 0xee, 512); {name}(in, out); assert(memcmp(out, want, 64) == 0); }}").unwrap();
+            }
+        }
         if n <= 192 {
             let name = format!("zero_{n}");
             emit(&name, &format!("func @{name}(i64) export {{\n  ss0 = slot 8 align 8\n  ss1 = slot {n} align 8\nblock0(q: i64):\n  g = stack_addr ss0\n  gv = iconst.i64 -1\n  store.i64 gv, g\n  a = stack_addr ss1\n  z = iconst.i8 0\n  n = iconst.i64 {n}\n  memset a, z, n\n  memcpy q, a, n\n  gw = load.i64 g\n  store.i64 gw, q+200\n  return\n}}\n"));
@@ -2282,7 +2349,7 @@ fn slot_copies_and_fills_execute_on_arm64() {
 #include <stdint.h>
 {decls}
 static unsigned char in[512], out[512];
-void use(uint64_t x) {{ assert(x == (uint64_t)in); volatile unsigned char junk[64]; for (int i = 0; i < 64; ++i) junk[i] = 0xa5; }}
+void use(uint64_t x) {{ assert(x == (uint64_t)in || x == (uint64_t)out); volatile unsigned char junk[64]; for (int i = 0; i < 64; ++i) junk[i] = 0xa5; }}
 static void check(void (*f)(const void *, void *), int n) {{
   memset(out, 0xee, 512);
   f(in, out + 8);

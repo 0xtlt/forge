@@ -2008,9 +2008,13 @@ impl<'a> Lower<'a> {
 
     /// The base of `n` bytes accessed by pairs of Q registers: an address
     /// the pairs reach directly, or a register.
-    fn pair_base(&mut self, addr: Value, n: i64, slots: bool, user: Inst) -> AMode {
+    fn pair_base(&mut self, addr: Value, n: i64, user: Inst) -> AMode {
         // Q pairs in a slot place it at a multiple of 16 (`layout_frame`).
-        if slots && let Some((slot, off)) = self.slot_place(addr, 16) {
+        // A slot stays a slot even in a large frame: the emitter addresses
+        // it from sp or x29, or from x16/x17 when out of their reach (one
+        // `add`, as a register base would take, but no allocatable
+        // register and none at all within reach).
+        if let Some((slot, off)) = self.slot_place(addr, 16) {
             self.consume(addr);
             return AMode::Slot { slot, off: off.into() };
         }
@@ -2053,10 +2057,6 @@ impl<'a> Lower<'a> {
                 self.consume(src);
                 return Ok(());
             }
-            // The frame is laid out after allocation. Estimate it from the
-            // slots: in a large one, two slots may be out of each other's
-            // reach, and an unaligned tail out of a slot's.
-            let frame: u64 = self.f.slots.iter().map(|s| u64::from(s.size)).sum();
             let at = |m, o| match m {
                 AMode::Slot { slot, off } => AMode::Slot { slot, off: off + o },
                 AMode::RegOff { rn, off } => AMode::RegOff { rn, off: off + o },
@@ -2067,7 +2067,7 @@ impl<'a> Lower<'a> {
                 // (16 per `stp xzr, xzr`); the tail is one or two
                 // overlapping 16-byte stores.
                 self.consume(src);
-                let d = self.pair_base(dst, n as i64, n % 16 == 0 || frame <= 256, inst);
+                let d = self.pair_base(dst, n as i64, inst);
                 let z = self.new_vreg(RegClass::Vector);
                 self.emit(MInst::VecLoadConst { rd: z, bits: [0, 0] });
                 let n = n as i64;
@@ -2088,9 +2088,8 @@ impl<'a> Lower<'a> {
             if kind == MemOpKind::Copy && n >= 32 {
                 // 32 bytes per load/store pair of vector registers (16 with
                 // x16/x17); the tail is one or two overlapping 16-byte copies.
-                let slots = n % 16 == 0 || frame <= 256;
-                let d = self.pair_base(dst, n as i64, slots, inst);
-                let s = self.pair_base(src, n as i64, slots && (frame <= 768 || !matches!(d, AMode::Slot { .. })), inst);
+                let d = self.pair_base(dst, n as i64, inst);
+                let s = self.pair_base(src, n as i64, inst);
                 let n = n as i64;
                 let mut off = 0i64;
                 while n - off >= 32 {
@@ -2115,7 +2114,9 @@ impl<'a> Lower<'a> {
                 return Ok(());
             }
             // A copy uses both scratch registers for its data, and has none
-            // left for a far address.
+            // left for a far address. The frame is laid out after
+            // allocation: estimate it from the slots.
+            let frame: u64 = self.f.slots.iter().map(|s| u64::from(s.size)).sum();
             let slots = kind != MemOpKind::Move && frame <= 384;
             let size = if n >= 8 { 8 } else { 1 << n.ilog2() };
             let place = |this: &mut Self, addr| match this.slot_place(addr, size) {

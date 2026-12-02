@@ -292,7 +292,9 @@ struct Emitter<'a> {
     raw_branch_reg: &'a mut bool,
     /// `Some(b)`: x16 holds `sp + b` (see [`Emitter::far_disp`]).
     far_base: Option<i64>,
-    /// x17 holds this register plus this signed page displacement.
+    /// x17 holds this register plus this signed displacement: a multiple
+    /// of 4096 (see [`Emitter::address_page`]), or any value for a vector
+    /// access to a far slot (see [`Emitter::vec_far`]).
     page_base: Option<(u32, i64)>,
     /// The instruction being emitted and the end of its block.
     at: u32,
@@ -303,6 +305,13 @@ struct Emitter<'a> {
 #[inline]
 fn pair_fits(d: i64, size: i64) -> bool {
     d % size == 0 && (-64 * size..64 * size).contains(&d)
+}
+
+/// `[base + d]` encodes as one `ldr`/`str` of `size` bytes (scaled
+/// unsigned or unscaled signed displacement).
+#[inline]
+fn fits_ldst(d: i64, size: i64) -> bool {
+    (d >= 0 && d % size == 0 && d / size < 4096) || (-256..256).contains(&d)
 }
 
 /// The base to address a pair at `sp + off` from, and the instructions
@@ -2723,8 +2732,18 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
         let weight = &mut ec.scratch_u32;
         weight.clear();
         weight.resize(f.slots.len(), 0);
+        // Q pairs are the chunks of inline copies and zero fills: from a
+        // far slot they share one base register (see `vec_far`), so they
+        // do not claim the window.
         for mi in &lc.insts {
-            if let MInst::LoadPair { mem: AMode::Slot { slot, off }, .. } | MInst::StorePair { mem: AMode::Slot { slot, off }, .. } = *mi
+            if let MInst::LoadPair { op, mem: AMode::Slot { slot, off }, .. } = *mi
+                && op != LoadOp::Q128
+                && (0..PAIR_REACH as i64).contains(&off)
+            {
+                weight[slot as usize] += 1;
+            }
+            if let MInst::StorePair { op, mem: AMode::Slot { slot, off }, .. } = *mi
+                && op != StoreOp::Q128
                 && (0..PAIR_REACH as i64).contains(&off)
             {
                 weight[slot as usize] += 1;
@@ -4446,6 +4465,88 @@ impl Emitter<'_> {
         Some(off - b)
     }
 
+    /// A vector access (a pair when `pair`) of `size`-byte registers at
+    /// `sp + off` reaches it directly from sp or x29.
+    fn vec_near(&self, off: i64, size: i64, pair: bool) -> bool {
+        if pair {
+            !self.is_far(off, size)
+        } else {
+            fits_ldst(off, size) || self.fp_dist(off).is_some_and(|d| (1..=256).contains(&d))
+        }
+    }
+
+    /// The base register (x16 or x17) and displacement of a vector access
+    /// (a pair when `pair`) at `sp + off` out of reach of sp and x29.
+    ///
+    /// Inline copies and zero fills address their stack slots this way: x16
+    /// and x17 hold `sp + b` for two bases (one for the source, one for the
+    /// destination of a copy), so the vector data never competes with them.
+    /// A base is set by one `add`, as the address register it replaces in
+    /// a copy through registers, and kept while [`keeps_address_regs`] says
+    /// so. A new base replaces one that no later far vector access within
+    /// the lookahead window needs.
+    fn vec_far(&mut self, off: i64, size: i64, pair: bool) -> Option<(u32, i64)> {
+        let fits = |d: i64| if pair { pair_fits(d, size) } else { fits_ldst(d, size) };
+        if let Some(b) = self.far_base
+            && fits(off - b)
+        {
+            return Some((16, off - b));
+        }
+        if let Some((31, b)) = self.page_base
+            && fits(off - b)
+        {
+            return Some((17, off - b));
+        }
+        if !(0..1 << 24).contains(&off) {
+            return None;
+        }
+        // One `add`: of `off`, or of a multiple of 4096 next to it. Two
+        // (`add` of the page, then of the rest) for a pair that two more
+        // far accesses share.
+        let page = off & !4095;
+        let b = if imm12(off as u64).is_some() {
+            off
+        } else if let Some(m) = [page, page + 4096].into_iter().find(|&m| imm12(m as u64).is_some() && fits(off - m)) {
+            m
+        } else if pair && self.vec_far_ahead(off) >= 2 {
+            off
+        } else {
+            return None;
+        };
+        let needed = |em: &Self, base: Option<i64>| base.is_some_and(|b| em.vec_far_ahead(b) > 0);
+        let x17 = needed(self, self.far_base) && !needed(self, self.page_base.and_then(|(r, b)| (r == 31).then_some(b)));
+        let rd = if x17 { 17 } else { 16 };
+        self.add_imm(rd, 31, b);
+        if x17 {
+            self.page_base = Some((31, b));
+        } else {
+            self.far_base = Some(b);
+        }
+        Some((rd, off - b))
+    }
+
+    /// The vector accesses out of reach of sp and x29 within reach of
+    /// `sp + b` among the instructions after the current one, up to a call
+    /// or a branch.
+    fn vec_far_ahead(&self, b: i64) -> u32 {
+        let mut n = 0;
+        for j in self.at + 1..(self.at + 1 + 16).min(self.blk_end) {
+            let (mem, size, pair) = match self.insts[j as usize] {
+                MInst::LoadPair { op: LoadOp::Q128, mem, .. } | MInst::StorePair { op: StoreOp::Q128, mem, .. } => (mem, 16, true),
+                MInst::Load { op: LoadOp::Q128, mem, .. } | MInst::Store { op: StoreOp::Q128, mem, .. } => (mem, 16, false),
+                ref mi if crate::lower::mem_effect(mi) == 2 => break,
+                _ => continue,
+            };
+            let AMode::Slot { slot, off } = mem else { continue };
+            let o = self.slot_off[slot as usize] as i64 + off;
+            let d = o - b;
+            if !self.vec_near(o, size, pair) && if pair { pair_fits(d, size) } else { fits_ldst(d, size) } {
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// The far pairs (see [`Emitter::far_disp`]) within reach of `sp + b`
     /// among the instructions after the current one, up to a call or a
     /// branch.
@@ -4606,9 +4707,13 @@ impl Emitter<'_> {
                     Loc::Reg(p) if is_fpr(p) => self.vec_const(hw(p), b),
                     Loc::Stack(s) => {
                         for (k, bits) in bits.into_iter().enumerate() {
-                            materialize_const(17, bits, Size::X, |w| self.put(w));
+                            // Zero halves store xzr directly.
+                            let rt = if bits == 0 { 31 } else { 17 };
+                            if bits != 0 {
+                                materialize_const(17, bits, Size::X, |w| self.put(w));
+                            }
                             let off = self.spill_off(s) + 8 * k as i64;
-                            self.store(StoreOp::X64, 17, 31, off)?;
+                            self.store(StoreOp::X64, rt, 31, off)?;
                         }
                     }
                     _ => return err(format!("internal: vector constant rematerialized into {to:?}")),
@@ -4642,9 +4747,13 @@ impl Emitter<'_> {
             Loc::Reg(p) => self.int_const(hw(p), bits, sz),
             Loc::Scratch => self.int_const(16, bits, Size::X),
             Loc::Stack(s) => {
-                self.int_const(17, bits, Size::X);
+                // A zero spills as `str xzr` (as ordinary integer stores do).
+                let rt = if bits == 0 { 31 } else { 17 };
+                if bits != 0 {
+                    self.int_const(17, bits, Size::X);
+                }
                 let off = self.spill_off(s);
-                self.store(StoreOp::X64, 17, 31, off)?;
+                self.store(StoreOp::X64, rt, 31, off)?;
             }
             Loc::Remat(_) => return err("internal: remat to remat"),
         }
@@ -4818,10 +4927,10 @@ impl Emitter<'_> {
     }
 
     fn address_page(&mut self, base: u32, high: i64) {
-        if self.page_base != Some((base, high)) {
+        if self.page_base != Some((base, high * 4096)) {
             let op = if high < 0 { AluOp::Sub } else { AluOp::Add };
             self.put(enc_alu_imm12(op, Size::X, 17, base, high.unsigned_abs() as u16, true));
-            self.page_base = Some((base, high));
+            self.page_base = Some((base, high * 4096));
         }
     }
 
@@ -4845,6 +4954,24 @@ impl Emitter<'_> {
             AMode::RegOff { rn, off } => self.access(base_word, log2, rt, hw(rn.to_preg()), off),
             AMode::Slot { slot, off } => {
                 let o = self.slot_off[slot as usize] as i64 + off;
+                // A 16-byte vector access out of reach of sp (a copy tail):
+                // from x29, or from a far base its copy shares.
+                if log2 == 4 && base_word & (1 << 26) != 0 && !fits_ldst(o, 16) {
+                    if let Some(d) = self.fp_dist(o)
+                        && (1..=256).contains(&d)
+                    {
+                        self.put(enc_ldst_simm9(base_word, rt, 29, -d as i32));
+                        return Ok(());
+                    }
+                    if let Some((rn, d)) = self.vec_far(o, 16, false) {
+                        self.put(if d >= 0 && d % 16 == 0 && d / 16 < 4096 {
+                            enc_ldst_uimm(base_word, rt, rn, (d / 16) as u32)
+                        } else {
+                            enc_ldst_simm9(base_word, rt, rn, d as i32)
+                        });
+                        return Ok(());
+                    }
+                }
                 self.access(base_word, log2, rt, 31, o)
             }
             AMode::OutArg { off } => self.access(base_word, log2, rt, 31, off),
@@ -4886,6 +5013,15 @@ impl Emitter<'_> {
         {
             let d = -d as i32;
             self.put(pair(29, d));
+            return Ok(());
+        }
+        // A pair of Q registers: from x16 or x17 (see `vec_far`).
+        if base == 31
+            && fp
+            && size == 16
+            && let Some((rn, d)) = self.vec_far(off, size, true)
+        {
+            self.put(pair(rn, d as i32));
             return Ok(());
         }
         // Out of reach of both: from x16, when several pairs share it.
@@ -5820,19 +5956,16 @@ mod post_alloc_tests {
         live.iter().map(|&li| lc.mblocks[li].id).collect()
     }
 
-    /// `emit_body` of a function with no frame and no forwarding: the code
-    /// words and the blocks in the order emitted.
-    fn emit_blocks(lc: &LowerCtx) -> (Vec<u32>, Vec<u32>) {
-        let frame = Frame {
-            ms: false,
-            varargs_home: 0,
-            needs_frame: false,
-            pairs: Vec::new(),
-            cs_size: 0,
-            locals: 0,
-            realign: 0,
-            spill_base: 0,
-        };
+    /// Runs `f` on an emitter of `lc`'s instructions, with `frame`, the
+    /// constant definitions `remat_def` and the slot offsets `slot_off`:
+    /// what `f` returns and the code words.
+    fn with_emitter<T>(
+        lc: &LowerCtx,
+        frame: &Frame,
+        remat_def: &[u32],
+        slot_off: &[u32],
+        f: impl FnOnce(&mut Emitter) -> T,
+    ) -> (T, Vec<u32>) {
         let (mut lines, mut win_epilogues, mut code, mut fixups, mut relocs) = Default::default();
         let (mut pool, mut pool_fix, mut call_sites, mut block_cold, mut dead_ends) = Default::default();
         let mut raw_branch_reg = false;
@@ -5843,7 +5976,7 @@ mod post_alloc_tests {
             call_locs: &lc.call_locs,
             lines: &mut lines,
             win_epilogues: &mut win_epilogues,
-            remat_def: &[],
+            remat_def,
             arg_only: &[],
             copies: [NO_COPY; 64],
             constants: IntConstants::default(),
@@ -5851,8 +5984,8 @@ mod post_alloc_tests {
             code: &mut code,
             fixups: &mut fixups,
             relocs: &mut relocs,
-            frame: &frame,
-            slot_off: &[],
+            frame,
+            slot_off,
             selects: &[],
             long_branches: false,
             far_tests: &[],
@@ -5879,14 +6012,107 @@ mod post_alloc_tests {
             far_base: None,
             page_base: None,
             at: 0,
-            blk_end: 0,
+            blk_end: lc.insts.len() as u32,
         };
-        let forward: Vec<u32> = (0..n as u32).collect();
-        let mut label_off = vec![NONE; n];
-        let mut live = Vec::new();
-        emit_body(&mut em, lc, &RaOutput::default(), &forward, &mut label_off, &mut live).unwrap();
-        let words = code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let r = f(&mut em);
+        (r, code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
+    }
+
+    /// A frame without x29 (so nothing is addressed from it).
+    fn no_frame() -> Frame {
+        Frame { ms: false, varargs_home: 0, needs_frame: false, pairs: Vec::new(), cs_size: 0, locals: 0, realign: 0, spill_base: 0 }
+    }
+
+    /// `emit_body` of a function with no frame and no forwarding: the code
+    /// words and the blocks in the order emitted.
+    fn emit_blocks(lc: &LowerCtx) -> (Vec<u32>, Vec<u32>) {
+        let n = lc.num_mblock_ids as usize;
+        let (live, words) = with_emitter(lc, &no_frame(), &[], &[], |em| {
+            em.blk_end = 0;
+            let forward: Vec<u32> = (0..n as u32).collect();
+            let mut label_off = vec![NONE; n];
+            let mut live = Vec::new();
+            emit_body(em, lc, &RaOutput::default(), &forward, &mut label_off, &mut live).unwrap();
+            live
+        });
         (words, live.iter().map(|&li| lc.mblocks[li].id).collect())
+    }
+
+    #[test]
+    fn zero_constants_spill_from_the_zero_register() {
+        // v0 = 0 (X), v1 = 0 (W), v2 = 5, v3 = 0.0, v4 = <0, 7> (vector).
+        let lc = build_blocks(&[&[
+            MInst::LoadConst { sz: Size::X, rd: xr(9), value: 0 },
+            MInst::LoadConst { sz: Size::W, rd: xr(9), value: 0 },
+            MInst::LoadConst { sz: Size::X, rd: xr(9), value: 5 },
+            MInst::FpuLoadConst { sz: FSize::D, rd: v(8).into(), bits: 0 },
+            MInst::VecLoadConst { rd: v(8).into(), bits: [0, 7] },
+            MInst::Ret { info: 0 },
+        ]]);
+        let frame = Frame { spill_base: 16, ..no_frame() };
+        let remat = |v: u32, s: u32| {
+            with_emitter(&lc, &frame, &[0, 1, 2, 3, 4], &[], |em| em.remat(v, Loc::Stack(s)).unwrap()).1
+        };
+        // str xzr, [sp, #16 + 8s]
+        let str_xzr = |off: u32| 0xf900_03ff | (off / 8) << 10;
+        assert_eq!(remat(0, 0), [str_xzr(16)]);
+        assert_eq!(remat(1, 2), [str_xzr(32)]);
+        assert_eq!(remat(3, 1), [str_xzr(24)]);
+        // A nonzero value still goes through x17: mov x17, #5; str x17.
+        assert_eq!(remat(2, 0), [0xd280_00b1, 0xf900_0bf1]);
+        // The zero half of a vector constant too: str xzr; mov x17, #7; str x17.
+        assert_eq!(remat(4, 0), [str_xzr(16), 0xd280_00f1, 0xf900_0ff1]);
+    }
+
+    #[test]
+    fn far_vector_accesses_share_two_scratch_bases() {
+        // A copy between two slots out of reach of sp: ldp from one, stp to
+        // the other, alternating. x16 takes the first base and x17 the
+        // second; the following chunks and the unaligned tail reuse them.
+        let ld = |off| MInst::LoadPair { op: LoadOp::Q128, rd1: v(16).into(), rd2: v(17).into(), mem: AMode::Slot { slot: 0, off } };
+        let st = |off| MInst::StorePair { op: StoreOp::Q128, rt1: v(16).into(), rt2: v(17).into(), mem: AMode::Slot { slot: 1, off } };
+        let lt = MInst::Load { op: LoadOp::Q128, rd: v(16).into(), mem: AMode::Slot { slot: 0, off: 0x48 } };
+        let tt = MInst::Store { op: StoreOp::Q128, rt: v(16).into(), mem: AMode::Slot { slot: 1, off: 0x48 } };
+        let insts = [ld(0), st(0), ld(32), st(32), lt, tt, MInst::Ret { info: 0 }];
+        let lc = build_blocks(&[&insts]);
+        let frame = Frame { locals: 0x4000, ..no_frame() };
+        let emit = |slot_off: &[u32]| {
+            with_emitter(&lc, &frame, &[], slot_off, |em| {
+                for (k, mi) in insts[..6].iter().enumerate() {
+                    em.at = k as u32;
+                    em.emit_inst(mi, k as u32 + 1, &[0], &[]).unwrap();
+                }
+            })
+            .1
+        };
+        let add = |rd: u32, imm: u32| 0x9100_03e0 | imm << 10 | rd;
+        let pair = |load: bool, rn: u32, imm: u32| if load { 0xad40_4400 } else { 0xad00_4400 } | rn << 5 | (imm / 16) << 15 | 16;
+        let single = |load: bool, rn: u32, d: u32| if load { 0x3cc0_0000 } else { 0x3c80_0000 } | rn << 5 | d << 12 | 16;
+        assert_eq!(
+            emit(&[0x600, 0xa00]),
+            [
+                add(16, 0x600),
+                pair(true, 16, 0),
+                add(17, 0xa00),
+                pair(false, 17, 0),
+                pair(true, 16, 32),
+                pair(false, 17, 32),
+                single(true, 16, 0x48),
+                single(false, 17, 0x48),
+            ]
+        );
+        // Bases past 4 KB: a page (in reach of the pairs from it), or a page
+        // and the rest. The unaligned tails out of both bases' reach keep
+        // their register offset in x17 (`mov` + `ldr`).
+        let w = emit(&[0x1200, 0x2410]);
+        let adds = w.iter().filter(|&&w| w & 0xff00_0000 == 0x9100_0000).count();
+        assert_eq!((w.len(), adds), (11, 3), "{w:08x?}");
+        assert!(w[..7].iter().filter(|&&w| w & 0xff00_0000 != 0x9100_0000).all(|&w| matches!(w >> 5 & 31, 16 | 17)), "{w:08x?}");
+        // Pairs within reach of sp take no base; the unaligned tails past
+        // the 256 bytes of `ldur` share one.
+        let w = emit(&[0x100, 0x200]);
+        assert!(w[..4].iter().all(|&w| w >> 5 & 31 == 31), "{w:08x?}");
+        assert_eq!(w[4..], [add(16, 0x148), single(true, 16, 0) | 1 << 24, single(false, 16, 0) | 1 << 24 | 0x10 << 10], "{w:08x?}");
     }
 
     #[test]
