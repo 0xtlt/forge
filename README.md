@@ -31,6 +31,9 @@ inside the compiler). Debug knobs: `FORGE_DUMP_IR=1` (+ `FORGE_DUMP_FILTER`),
 (limits `FORGE_PRINT_AFTER`), `FORGE_NO_CRATE_OPT=1` (optimize each CGU
 alone), `FORGE_NO_TAIL_CALLS=1`, `FORGE_INLINE_THRESHOLD=<n>`,
 `FORGE_UNWIND_CALL_COST=<n>` (see "Whole program"),
+`FORGE_NO_INLINE_FOOTPRINT=1` (at O3, a caller no longer charges the shared
+bodies it copies outside loops against a budget of its own size, see
+`FOOTPRINT_MIN` in `crates/forge-opt/src/inline.rs`),
 `FORGE_NO_ICF=1` (no folding of identical functions and constants in the
 object writer), `FORGE_NO_CONST_KEYS=1` (Mach-O: a crate's anonymous
 constants keep local names, so the linker no longer merges them with the

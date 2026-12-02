@@ -398,6 +398,9 @@ pub(crate) struct Options {
     pub xcrate_inline: Option<usize>,
     /// Run the vectorizers in the pipelines (default; `FORGE_VECTORIZE=0` disables).
     pub vectorize: bool,
+    /// Charge shared inline copies against the caller's footprint budget
+    /// (default; `FORGE_NO_INLINE_FOOTPRINT=1` disables).
+    pub inline_footprint: bool,
     steps: [PipelineStep; PASSES.len()],
 }
 
@@ -433,6 +436,7 @@ pub(crate) fn options() -> &'static Options {
             unwind_call_cost: env("FORGE_UNWIND_CALL_COST").and_then(|s| s.parse().ok()),
             xcrate_inline: env("FORGE_XCRATE_INLINE").and_then(|s| s.parse().ok()),
             vectorize: env("FORGE_VECTORIZE").is_none_or(|s| s != "0"),
+            inline_footprint: env("FORGE_NO_INLINE_FOOTPRINT").is_none_or(|s| s == "0"),
             steps,
         }
     })
