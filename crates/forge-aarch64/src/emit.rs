@@ -428,9 +428,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     // branch goes to any more are then skipped.
     if edge_hoist::enabled() {
         let mut dropped = Vec::new();
-        // (`add_imm` needs x16 from 16 MB on.)
-        let small = u64::from(frame.locals) + u64::from(frame.cs_size) + u64::from(frame.realign) < 1 << 24;
-        if edge_hoist::hoist(lc, &ec.forward, &mut ec.ra_out.edits, &ec.remat_def, &ec.arg_only, small, &mut dropped) > 0 {
+        if edge_hoist::hoist(lc, &ec.forward, &mut ec.ra_out.edits, &ec.remat_def, &ec.arg_only, &ec.slot_off, &mut dropped) > 0 {
             edge_hoist::drop_blocks(&mut ec.forward, &dropped);
         }
     }

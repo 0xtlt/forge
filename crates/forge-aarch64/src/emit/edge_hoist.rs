@@ -55,9 +55,13 @@ fn bit(p: PReg) -> u64 {
 }
 
 /// Registers an instruction reads and writes (calls: also what they
-/// clobber).
+/// clobber). A raw instruction may read registers its operands do not
+/// name: it reads them all.
 fn uses_defs(mi: &MInst, infos: &[CallInfo]) -> (u64, u64) {
     let (mut uses, mut defs) = (0u64, 0u64);
+    if matches!(mi, MInst::Raw { .. }) {
+        uses = !0;
+    }
     let mut m = *mi;
     m.visit_operands(infos, &mut |r, k| {
         if k == OperandKind::Use {
@@ -94,15 +98,23 @@ fn succs(mi: &MInst, jt: &[u32], out: &mut Vec<u32>) -> Option<()> {
 }
 
 /// Physical registers live into each block (by index in `mblocks`), after
-/// allocation: instructions and the allocator's edits.
+/// allocation: instructions and the allocator's edits. The landing pad of
+/// an `invoke` is reached from its call: the edits between the call and
+/// the `invoke` (and the `invoke`) only run on the normal edge.
 fn live_in(lc: &LowerCtx, edits: &[Edit], index_of: &[u32]) -> Vec<u64> {
     let nb = lc.mblocks.len();
     let (mut gen_, mut kill) = (vec![0u64; nb], vec![0u64; nb]);
     let mut out_all = vec![false; nb];
     let mut succ: Vec<Vec<u32>> = vec![Vec::new(); nb];
+    // Blocks ending in `invoke`: the landing pad (index, or NONE) and what
+    // the normal edge alone reads and writes (gen, kill).
+    let mut pad_of = vec![NONE; nb];
+    let mut normal_only = vec![(0u64, 0u64); nb];
     let mut tmp = Vec::new();
+    let to_index = |t: u32| index_of.get(t as usize).copied().filter(|&x| x != NONE);
     for (li, mb) in lc.mblocks.iter().enumerate() {
         let (mut g, mut k) = (0u64, 0u64);
+        let invoke = mb.end > mb.start && matches!(lc.insts[mb.end as usize - 1], MInst::Invoke { .. });
         let mut ek = edits.partition_point(|e| e.gap < mb.end);
         for i in (mb.start..mb.end).rev() {
             let (u, d) = uses_defs(&lc.insts[i as usize], &lc.call_infos);
@@ -114,12 +126,19 @@ fn live_in(lc: &LowerCtx, edits: &[Edit], index_of: &[u32]) -> Vec<u64> {
                 g = (g & !d) | u;
                 k |= d;
             }
+            if invoke && i + 1 == mb.end {
+                normal_only[li] = (g, k);
+                (g, k) = (0, 0);
+            }
         }
         (gen_[li], kill[li]) = (g, k);
         if mb.end == mb.start || succs(&lc.insts[mb.end as usize - 1], &lc.jt_targets, &mut tmp).is_none() {
             out_all[li] = true;
+        } else if let MInst::Invoke { normal, pad, .. } = lc.insts[mb.end as usize - 1] {
+            succ[li].extend(to_index(normal));
+            pad_of[li] = to_index(pad).unwrap_or(NONE);
         } else {
-            succ[li] = tmp.iter().filter_map(|&t| index_of.get(t as usize).copied().filter(|&x| x != NONE)).collect();
+            succ[li] = tmp.iter().filter_map(|&t| to_index(t)).collect();
         }
     }
     let mut live = gen_.clone();
@@ -127,7 +146,13 @@ fn live_in(lc: &LowerCtx, edits: &[Edit], index_of: &[u32]) -> Vec<u64> {
     while changed {
         changed = false;
         for li in (0..nb).rev() {
-            let out = if out_all[li] { !0 } else { succ[li].iter().fold(0, |a, &s| a | live[s as usize]) };
+            let mut out = if out_all[li] { !0 } else { succ[li].iter().fold(0, |a, &s| a | live[s as usize]) };
+            // After the call: the normal edge's own edits, or the pad.
+            let (g, k) = normal_only[li];
+            out = g | (out & !k);
+            if pad_of[li] != NONE {
+                out |= live[pad_of[li] as usize];
+            }
             let v = gen_[li] | (out & !kill[li]);
             if v != live[li] {
                 live[li] = v;
@@ -179,15 +204,24 @@ struct Consts<'a> {
     remat_def: &'a [u32],
     arg_only: &'a [bool],
     vreg_of: Vec<u32>,
-    /// Stack addresses are one or two `add`/`sub` of `sp` or `fp` (no
-    /// scratch register: the frame is below 16 MB).
-    addresses: bool,
+    /// The offset of each stack slot from `sp`: a stack address moves when
+    /// it is one or two `add`/`sub` of `sp` (or `fp`), with no scratch
+    /// register (`add_imm` needs x16 from 16 MB on).
+    slot_off: &'a [u32],
 }
 
 impl Consts<'_> {
     /// An integer constant, or a stack address, that moves as is.
     fn movable(&self, mi: Option<&MInst>) -> bool {
-        matches!(mi, Some(MInst::LoadConst { .. })) || self.addresses && matches!(mi, Some(MInst::StackAddr { .. }))
+        match mi {
+            Some(MInst::LoadConst { .. }) => true,
+            Some(&MInst::StackAddr { slot, off, .. }) => self
+                .slot_off
+                .get(slot as usize)
+                .and_then(|&s| i64::from(s).checked_add(off))
+                .is_some_and(|o| o.unsigned_abs() < 1 << 24),
+            _ => false,
+        }
     }
 
     /// The vreg of what instruction `i` defines, when it moves.
@@ -303,7 +337,7 @@ pub(super) fn hoist(
     edits: &mut Vec<Edit>,
     remat_def: &[u32],
     arg_only: &[bool],
-    addresses: bool,
+    slot_off: &[u32],
     dropped: &mut Vec<(u32, u32)>,
 ) -> u32 {
     let nb = lc.mblocks.len();
@@ -312,7 +346,7 @@ pub(super) fn hoist(
     for (li, mb) in lc.mblocks.iter().enumerate() {
         index_of[mb.id as usize] = li as u32;
     }
-    let mut consts = Consts { remat_def, arg_only, vreg_of: Vec::new(), addresses };
+    let mut consts = Consts { remat_def, arg_only, vreg_of: Vec::new(), slot_off };
     consts.vreg_of.resize(lc.insts.len(), NONE);
     for (v, &d) in remat_def.iter().enumerate() {
         if let Some(x) = consts.vreg_of.get_mut(d as usize) {
@@ -601,7 +635,7 @@ mod tests {
     fn run_dropped(lc: &mut LowerCtx, edits: &mut Vec<Edit>) -> (u32, Vec<(u32, u32)>) {
         let forward: Vec<u32> = (0..lc.num_mblock_ids).collect();
         let mut dropped = Vec::new();
-        let n = hoist(lc, &forward, edits, &[], &[], true, &mut dropped);
+        let n = hoist(lc, &forward, edits, &[], &[], &[], &mut dropped);
         (n, dropped)
     }
 
@@ -746,7 +780,7 @@ mod tests {
         let mut edits = vec![edit(7, 9, 2)];
         let forward: Vec<u32> = (0..4).collect();
         let mut dropped = Vec::new();
-        assert_eq!(hoist(&mut lc, &forward, &mut edits, &[6], &[true], true, &mut dropped), 1);
+        assert_eq!(hoist(&mut lc, &forward, &mut edits, &[6], &[true], &[], &mut dropped), 1);
         assert_eq!(edits, [Edit { gap: 0, from: Loc::Remat(0), to: Loc::Reg(x(2)), class: RegClass::Int }]);
         assert_eq!(dropped, [(3, 2)]);
         // The definition stays (rematerialization reads it).
@@ -754,27 +788,71 @@ mod tests {
         // Read elsewhere: x9 itself is set, and the other side reads it.
         let mut lc = diamond(&[add(0, 0, 9), RET], &[k, MInst::Jump { target: 2 }]);
         let mut edits = vec![edit(7, 9, 2)];
-        assert_eq!(hoist(&mut lc, &forward, &mut edits, &[6], &[false], true, &mut Vec::new()), 0);
+        assert_eq!(hoist(&mut lc, &forward, &mut edits, &[6], &[false], &[], &mut Vec::new()), 0);
         // Into a register dead on the other side, it moves; also when it is
         // the register of the parameter (no edit reads it: the target does).
         let k2 = MInst::LoadConst { sz: Size::X, rd: xr(2), value: 5 };
         for only_arg in [false, true] {
             let mut lc = diamond(&[add(0, 0, 1), RET], &[k2, MInst::Jump { target: 2 }]);
             let mut edits = Vec::new();
-            assert_eq!(hoist(&mut lc, &forward, &mut edits, &[6], &[only_arg], true, &mut Vec::new()), 1);
+            assert_eq!(hoist(&mut lc, &forward, &mut edits, &[6], &[only_arg], &[], &mut Vec::new()), 1);
             assert_eq!(edits, [Edit { gap: 0, from: Loc::Remat(0), to: Loc::Reg(x(2)), class: RegClass::Int }]);
         }
     }
 
     #[test]
-    fn a_stack_address_moves_in_a_small_frame() {
-        let addr = MInst::StackAddr { rd: xr(2), slot: 0, off: 8 };
+    fn a_stack_address_moves_when_it_needs_no_scratch_register() {
         let forward: Vec<u32> = (0..4).collect();
-        for small in [true, false] {
+        // A 16-byte frame: slot 0 at 0. From 16 MB on, `add_imm` needs x16.
+        for (off, moves) in [(8, true), ((1 << 24) - 1, true), (1 << 24, false), (-(1 << 24), false)] {
+            let addr = MInst::StackAddr { rd: xr(2), slot: 0, off };
             let mut lc = diamond(&[add(0, 0, 1), RET], &[addr, MInst::Jump { target: 2 }]);
             let mut edits = Vec::new();
-            assert_eq!(hoist(&mut lc, &forward, &mut edits, &[6], &[false], small, &mut Vec::new()), u32::from(small));
+            assert_eq!(hoist(&mut lc, &forward, &mut edits, &[6], &[false], &[0], &mut Vec::new()), u32::from(moves), "{off}");
         }
+        // A slot placed beyond: its address does not move either.
+        let addr = MInst::StackAddr { rd: xr(2), slot: 0, off: 8 };
+        let mut lc = diamond(&[add(0, 0, 1), RET], &[addr, MInst::Jump { target: 2 }]);
+        assert_eq!(hoist(&mut lc, &forward, &mut Vec::new(), &[6], &[false], &[1 << 24], &mut Vec::new()), 0);
+    }
+
+    #[test]
+    fn a_raw_instruction_reads_every_register() {
+        // 0: cbnz x1, 3    1: S: raw `add x0, x2, #1` (no operands); ret
+        // 2: J    3: E: x2 = x3; b 2
+        let cbnz = MInst::CondBr { kind: CondBrKind::NotZero(xr(1), Size::X), taken: 3, not_taken: 1 };
+        let raw = MInst::Raw { enc: 0x9100_0440, regs: [xr(0); 4], shifts: [0; 4], n: 0, ndef: 0, tied: 0 };
+        let mut lc = build(&[&[cbnz], &[raw, RET], &[add(0, 0, 2), RET], &[mov(2, 3), MInst::Jump { target: 2 }]]);
+        let before = lc.insts.clone();
+        let mut edits = Vec::new();
+        assert_eq!(run(&mut lc, &mut edits), 0);
+        assert_eq!((lc.insts, edits), (before, vec![]));
+    }
+
+    #[test]
+    fn a_normal_edge_edit_leaves_the_landing_pad_s_registers_live() {
+        // S calls (invoke); between the call and the invoke, the normal
+        // edge's edit x19 = x20; the landing pad 4 reads x19 (callee-saved:
+        // the call leaves it alone).
+        let call = MInst::CallInd { rn: xr(9), info: 1 };
+        let invoke = MInst::Invoke { normal: 5, pad: 4, catch: false, noreturn: false };
+        let blocks: [&[MInst]; 6] = [
+            &[cmp(0, 1), br(3, 1)],
+            &[call, invoke],
+            &[add(0, 0, 19), RET],
+            &[mov(19, 3), MInst::Jump { target: 2 }],
+            &[add(0, 19, 19), RET],
+            &[add(0, 0, 19), RET],
+        ];
+        let mut lc = build(&blocks);
+        assert_eq!(run(&mut lc, &mut vec![edit(3, 20, 19)]), 0);
+        let index_of: Vec<u32> = (0..6).collect();
+        let live = live_in(&build(&blocks), &[edit(3, 20, 19)], &index_of);
+        assert!(live[1] & (1 << 19) != 0 && live[1] & (1 << 20) != 0);
+        // Without the pad's read, it moves.
+        let mut lc = build(&blocks);
+        lc.insts[8] = add(0, 0, 0);
+        assert_eq!(run(&mut lc, &mut vec![edit(3, 20, 19)]), 1);
     }
 
     #[test]

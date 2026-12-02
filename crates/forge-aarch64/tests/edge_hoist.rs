@@ -96,6 +96,19 @@ fn a_tested_register_keeps_the_edge_block() {
 }
 
 #[test]
+fn a_raw_instruction_keeps_the_registers_it_reads() {
+    // The other side runs a raw `add x0, x2, #1` (no operands named): x2
+    // stays live there. x1 = 0, x2 = 7, x3 = 99 returns 8 (not 100).
+    let cbnz = MInst::CondBr { kind: CondBrKind::NotZero(xr(1), Size::X), taken: 3, not_taken: 1 };
+    let raw = MInst::Raw { enc: 0x9100_0440, regs: [xr(0); 4], shifts: [0; 4], n: 0, ndef: 0, tied: 0 };
+    let w = emit(&[&[cbnz], &[raw, RET], &[add(0, 0, 2), RET], &[mov(2, 3), jump(2)]]);
+    assert!(!hoisted(&w), "{w:08x?}");
+    check(&w, |[a, b, x, d]| if b != 0 { a.wrapping_add(d) } else { x.wrapping_add(1) });
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    assert_eq!(Jit::new(&w).call([0, 0, 7, 99]), 8);
+}
+
+#[test]
 fn moves_between_the_flags_and_their_branch_keep_the_flags() {
     // subs x9, x0, x1 sets the flags (not a compare: it has a result) and
     // the move goes right before the branch; x0 = x9 + x3 or x0 + x1.
