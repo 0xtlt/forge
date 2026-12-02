@@ -1,8 +1,9 @@
 //! Block layout of a decoder loop nested in another loop (the shape of
 //! `str::split_whitespace` inside `str::split`): the same results with a
 //! latch that carries values weighed twice by the fallthrough repairs and
-//! with `FORGE_NO_LATCH_WEIGHT=1` (the test runs itself again in a child
-//! process with the variable set), and the weight changes the layout.
+//! with `FORGE_NO_LATCH_WEIGHT=1` (the test runs itself again in two child
+//! processes, one with the variable removed and one with it set), and the
+//! weight changes the layout.
 
 mod common;
 
@@ -120,8 +121,8 @@ const C: &str = r#"
 #include <stdint.h>
 #include <string.h>
 int64_t words(const unsigned char *, int64_t);
-static int64_t model(const unsigned char *p, int64_t n) {
-  int64_t pos = 0, acc = 0;
+static uint64_t model(const unsigned char *p, int64_t n) {
+  int64_t pos = 0; uint64_t acc = 0;
   while (pos < n) {
     int64_t q = pos, off = pos;
     for (;;) {
@@ -143,7 +144,7 @@ static int64_t model(const unsigned char *p, int64_t n) {
         if (hi == 48 && c == 12288) break;
       }
     }
-    acc = acc * 31 + off; pos = q;
+    acc = acc * 31u + (uint64_t)off; pos = q;
   }
   return acc;
 }
@@ -158,14 +159,15 @@ int main(void) {
   int ok = 1; uint64_t sum = 0;
   for (unsigned i = 0; i < sizeof texts / sizeof *texts; i++) {
     int64_t n = (int64_t)strlen(texts[i]);
-    int64_t got = words((const unsigned char *)texts[i], n), want = model((const unsigned char *)texts[i], n);
-    ok &= got == want; sum = sum * 1000003u + (uint64_t)got;
+    int64_t got = words((const unsigned char *)texts[i], n);
+    uint64_t want = model((const unsigned char *)texts[i], n);
+    ok &= (uint64_t)got == want; sum = sum * 1000003u + (uint64_t)got;
   }
   int64_t n = 0;
   for (int i = 0; n + 32 < (int64_t)sizeof big; i++)
     n += snprintf((char *)big + n, sizeof big - n, "%d \xc3\xa9l\xc3\xa9ment-%d %d.%02d;", i, i % 97, i / 7, i % 100);
   int64_t got = words(big, n);
-  ok &= got == model(big, n); sum = sum * 1000003u + (uint64_t)got;
+  ok &= (uint64_t)got == model(big, n); sum = sum * 1000003u + (uint64_t)got;
   printf("%llx %d\n", (unsigned long long)sum, ok);
   return 0;
 }
@@ -175,9 +177,8 @@ fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
 }
 
-#[test]
-fn same_results_with_and_without_the_latch_weight() {
-    require_cc!();
+/// The results and code of both opt levels, compiled in this process.
+fn report() -> String {
     let mut report = String::new();
     for opt in [forge::OptLevel::O2, forge::OptLevel::O3] {
         let out = common::run_opt("latch_layout", IR, C, opt);
@@ -185,23 +186,37 @@ fn same_results_with_and_without_the_latch_weight() {
         let code = fnv(&common::compile_ir(IR, opt));
         report.push_str(&format!("{opt:?} {out}{opt:?} code {code:x}\n"));
     }
-    if std::env::var_os("FORGE_LATCH_WEIGHT_CHILD").is_some() {
-        println!("<<{report}>>");
-        return;
+    report
+}
+
+/// Runs this test again in a fresh process with the weight on or off,
+/// whatever `FORGE_NO_LATCH_WEIGHT` the parent has, and returns its report.
+fn child_report(on: bool) -> String {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "same_results_with_and_without_the_latch_weight", "--nocapture", "--test-threads=1"])
+        .env("FORGE_LATCH_WEIGHT_CHILD", if on { "on" } else { "off" });
+    if on {
+        cmd.env_remove("FORGE_NO_LATCH_WEIGHT");
+    } else {
+        cmd.env("FORGE_NO_LATCH_WEIGHT", "1");
     }
-    let child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "same_results_with_and_without_the_latch_weight", "--nocapture", "--test-threads=1"])
-        .env("FORGE_LATCH_WEIGHT_CHILD", "1")
-        .env("FORGE_NO_LATCH_WEIGHT", "1")
-        .output()
-        .unwrap();
+    let child = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&child.stdout);
     assert!(child.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&child.stderr));
-    let off = stdout.split("<<").nth(1).and_then(|s| s.split(">>").next()).expect("child report");
-    let results = |r: &str| r.lines().filter(|l| !l.contains(" code ")).map(str::to_owned).collect::<Vec<_>>();
-    assert_eq!(results(&report), results(off));
-    // The weight changed the layout (unless turned off for the whole run).
-    if std::env::var("FORGE_NO_LATCH_WEIGHT").as_deref() != Ok("1") {
-        assert_ne!(report, off, "the latch weight changed nothing");
+    let report = stdout.split("<<").nth(1).and_then(|s| s.split(">>").next()).expect("child report");
+    report.to_owned()
+}
+
+#[test]
+fn same_results_with_and_without_the_latch_weight() {
+    require_cc!();
+    if let Ok(mode) = std::env::var("FORGE_LATCH_WEIGHT_CHILD") {
+        assert!(matches!(mode.as_str(), "on" | "off"), "FORGE_LATCH_WEIGHT_CHILD={mode}");
+        println!("<<{}>>", report());
+        return;
     }
+    let (on, off) = (child_report(true), child_report(false));
+    let results = |r: &str| r.lines().filter(|l| !l.contains(" code ")).map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(results(&on), results(&off));
+    assert_ne!(on, off, "the latch weight changed nothing");
 }

@@ -313,10 +313,13 @@ fn emission_order(
 }
 
 /// `FORGE_NO_LATCH_WEIGHT=1`: a conditional back edge that carries values
-/// weighs no more than any other edge when repairs compare fallthroughs.
+/// weighs no more than any other edge when repairs compare fallthroughs
+/// (unset, empty or `0` keeps the weight).
 fn latch_weight() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FORGE_NO_LATCH_WEIGHT").is_none())
+    *ON.get_or_init(|| {
+        std::env::var_os("FORGE_NO_LATCH_WEIGHT").is_none_or(|v| matches!(v.to_str().map(str::trim), Some("" | "0")))
+    })
 }
 
 /// The conditional branch `term` passes values to `s`: on that edge the
