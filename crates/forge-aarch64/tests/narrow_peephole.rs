@@ -360,12 +360,56 @@ fn zero_stores_do_not_move_past_a_load_of_their_bytes() {
     if let Some((r, buf)) = on_buffer(&w, 0) {
         assert_eq!((r, buf), (0, zeroed(0..3)));
     }
-    // A load of other bytes off the same base is passed.
-    let load = "  v5 = load.i8 v0+9\n";
-    let w = stores("i8", 0, 1, 4, "", (2, load), ret);
-    assert_eq!(zero_stores(&w), vec![4], "{w:08x?}");
+}
+
+/// `ldrb w, [x, #imm]` / `ldurb w, [x, #imm]`.
+fn is_ldrb(w: u32) -> bool {
+    w & 0xffc0_0000 == 0x3940_0000 || w & 0xffe0_0c00 == 0x3840_0000
+}
+
+#[test]
+fn zero_stores_do_not_move_before_a_load_of_other_bytes() {
+    // The load may fault: a store after it must not be done before it,
+    // even of other bytes off the same base.
+    let load = "  v5 = load.i8 v0+4\n";
+    let ret = "  v6 = uext.i64 v5\n  return v6";
+    let w = stores("i8", 0, 1, 2, "", (1, load), ret);
+    assert_eq!(zero_stores(&w), vec![1, 1], "{w:08x?}");
+    let load_at = w.iter().position(|&w| is_ldrb(w)).expect("the load");
+    let last_store = w.iter().rposition(|&w| zero_store_bytes(w).is_some()).unwrap();
+    assert!(load_at < last_store, "{w:08x?}");
+    if let Some((r, buf)) = on_buffer(&w, 0) {
+        assert_eq!((r, buf), (0xa4, zeroed(0..2)));
+    }
+    let w = stores("i8", 0, 1, 4, "", (2, "  v5 = load.i8 v0+9\n"), ret);
+    assert_eq!(zero_stores(&w), vec![2, 2], "{w:08x?}");
     if let Some((r, buf)) = on_buffer(&w, 0) {
         assert_eq!((r, buf), (0xa9, zeroed(0..4)));
+    }
+}
+
+#[test]
+fn zero_stores_do_not_move_past_raw_code() {
+    // `ldrb w0, [x0]` from inline assembly between two zeroed words: the
+    // first word must be zero when it reads, and the second word not yet
+    // stored, so the two stores do not pair across it.
+    let w = compile(
+        "decl @__forge_a64_raw_39400000_Dn(i64) -> i32 import
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v9: i64):
+  v1 = iconst.i32 0
+  store v1, v0+0
+  v2 = call @__forge_a64_raw_39400000_Dn(v0)
+  store v1, v0+4
+  v3 = uext.i64 v2
+  return v3
+}",
+    );
+    let raw_at = w.iter().position(|&w| w & 0xffc0_0000 == 0x3940_0000).expect("the raw load");
+    let first_store = w.iter().position(|&w| zero_store_bytes(w).is_some()).unwrap();
+    assert!(first_store < raw_at, "{w:08x?}");
+    if let Some((r, buf)) = on_buffer(&w, 0) {
+        assert_eq!((r, buf), (0, zeroed(0..8)));
     }
 }
 
@@ -442,6 +486,50 @@ fn a_wider_mask_keeps_its_and_and_cbz() {
 }
 
 #[test]
+fn a_narrow_and_with_a_truncated_wide_mask_is_clean() {
+    // The mask `trunc.i8 0x10005` shares the register of the wide constant
+    // (hoisted out of the loop); 5 is no logical immediate, so the `and`
+    // takes a register, which must hold 5, not 0x10005: bit 16 of the
+    // result would survive the `uext` the clean `and` makes free.
+    let w = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 65541
+  v3 = trunc.i8 v2
+  v4 = iconst.i64 0
+  jump block1(v4)
+block1(v5: i64):
+  v6 = trunc.i8 v0
+  v7 = band v6, v3
+  v8 = iconst.i8 0
+  v9 = icmp ne v1, v4
+  v10 = select v9, v7, v8
+  v11 = uext.i64 v10
+  v12 = iconst.i64 1
+  v13 = iadd v5, v12
+  v14 = iconst.i64 3
+  v15 = icmp ult v13, v14
+  brif v15, block1(v13), block2
+block2:
+  return v11
+}",
+    );
+    run(&w, [([0x10005, 1, 0, 0], 5), ([0x10005, 0, 0, 0], 0), ([0xffff_ffff, 1, 0, 0], 5), ([0x1_0002, 1, 0, 0], 0)]);
+}
+
+/// The target of the branch at `w[k]` (`tbz`/`tbnz`, `b`), as an index.
+fn branch_target(w: &[u32], k: usize) -> usize {
+    let x = w[k];
+    let off = if is_tbz(x) {
+        (((x >> 5) & 0x3fff) as i32) << 18 >> 18
+    } else {
+        assert_eq!(x & 0xfc00_0000, 0x1400_0000, "not a b: {x:08x}");
+        ((x & 0x03ff_ffff) as i32) << 6 >> 6
+    };
+    (k as i64 + off as i64) as usize
+}
+
+#[test]
 fn a_bit_test_beyond_32_kib_still_reaches() {
     // 9000 additions between the test and its target: `tbnz` reaches
     // ±32 KiB, so the emitter inverts it around a `b`.
@@ -457,6 +545,15 @@ fn a_bit_test_beyond_32_kib_still_reaches() {
     let w = compile(&format!("func @f(i64) -> i64 export {{\nblock0(v0: i64):\n{body}}}"));
     assert!(w.len() > 9000, "{}", w.len());
     assert_eq!(count(&w, is_cbz), 0);
+    // `tbz x0, #4, over; b block2; over:` - bit 4 clear skips the `b`, set
+    // takes it to the far block (which returns the `and`).
+    let k = w.iter().position(|&x| is_tbz(x)).expect("a tbz");
+    let t = w[k];
+    assert_eq!((t >> 24) & 1, 0, "inverted to tbz: {t:08x}");
+    assert_eq!(((t >> 31) << 5) | ((t >> 19) & 31), 4, "bit 4: {t:08x}");
+    assert_eq!(branch_target(&w, k), k + 2, "{t:08x}");
+    let far = branch_target(&w, k + 1);
+    assert!(far > k + 9000 && far < w.len(), "{far} of {}", w.len());
     run(&w, [([0x10, 0, 0, 0], 0x10), ([0x3f, 0, 0, 0], 0x10), ([0x2f, 0, 0, 0], 0x2f + 3 * 9000)]);
 }
 

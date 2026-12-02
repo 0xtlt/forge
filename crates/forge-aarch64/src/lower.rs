@@ -2955,7 +2955,8 @@ impl<'a> Lower<'a> {
 }
 
 /// Memory effect of a machine instruction for load/store pairing: 0 none,
-/// 1 reads memory, 2 writes (or is a barrier: calls, atomics, branches).
+/// 1 reads memory, 2 writes (or is a barrier: calls, atomics, branches,
+/// raw instructions from inline assembly, which may access any memory).
 pub(crate) fn mem_effect(mi: &MInst) -> u8 {
     match mi {
         MInst::Load { .. } | MInst::LoadPair { .. } | MInst::VecLd1r { .. } => 1,
@@ -2978,7 +2979,8 @@ pub(crate) fn mem_effect(mi: &MInst) -> u8 {
         | MInst::CondBr { .. }
         | MInst::JumpTable { .. }
         | MInst::Trap { .. }
-        | MInst::MemInline { .. } => 2,
+        | MInst::MemInline { .. }
+        | MInst::Raw { .. } => 2,
         _ => 0,
     }
 }
@@ -3530,12 +3532,15 @@ fn zero_store(mi: &MInst) -> Option<(ZeroBase, i64, i64)> {
         _ => return None,
     };
     let size = n << op.log2();
-    match mem {
-        AMode::RegOff { rn, off } if rn.is_virtual() => Some((ZeroBase::Reg(rn), off, size)),
-        AMode::Slot { slot, off } => Some((ZeroBase::Slot(slot), off, size)),
-        AMode::OutArg { off } => Some((ZeroBase::Out, off, size)),
-        _ => None,
-    }
+    let (base, off) = match mem {
+        AMode::RegOff { rn, off } if rn.is_virtual() => (ZeroBase::Reg(rn), off),
+        AMode::Slot { slot, off } => (ZeroBase::Slot(slot), off),
+        AMode::OutArg { off } => (ZeroBase::Out, off),
+        _ => return None,
+    };
+    // The end of the bytes must be an offset too (`off + size` below).
+    off.checked_add(size)?;
+    Some((base, off, size))
 }
 
 /// The base of a zero store's address (see `merge_zero_stores`).
@@ -3630,8 +3635,9 @@ fn zero_cost(base: ZeroBase, plan: &[(i64, i64)]) -> usize {
 /// Merges the stores of zero to adjacent or overlapping bytes off one base
 /// within a block (`strb wzr` x 4 -> `str wzr`, 7 bytes -> two `stur
 /// wzr`), before `pair_accesses` pairs what results. A run only spans
-/// instructions that cannot see memory (no `Raw`, call, barrier, atomic or
-/// trap) or that access memory surely apart from every byte of the run
+/// instructions that cannot see memory (no `Raw`, call, barrier, atomic,
+/// trap or load: a store never moves before a load that may fault) or
+/// that store to memory surely apart from every byte of the run
 /// (`disjoint`), and that do not redefine the base register, so each
 /// store may move anywhere within it. Volatile accesses sit between
 /// `CompilerBarrier`s and so are never part of a run. Merged only when the
@@ -3673,10 +3679,12 @@ fn merge_zero_stores(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut 
                 if matches!(mi, MInst::Raw { .. }) {
                     break;
                 }
+                // A load ends the run too: one that faults must see none of
+                // the stores after it done.
                 match mem_effect(mi) {
                     0 => {}
                     _ => match (mi, access_of(mi)) {
-                        (MInst::Load { .. } | MInst::Store { .. } | MInst::LoadPair { .. } | MInst::StorePair { .. }, Some((m, n))) if passed.len() < 8 => {
+                        (MInst::Store { .. } | MInst::StorePair { .. }, Some((m, n))) if passed.len() < 8 => {
                             passed.push((j, m, n));
                         }
                         _ => break,
@@ -4289,5 +4297,25 @@ mod zero_store_tests {
         let x = MInst::Store { op: StoreOp::X64, rt: zr(), mem: AMode::RegOff { rn: p, off: 0 } };
         let y = MInst::Store { op: StoreOp::X64, rt: zr(), mem: AMode::RegOff { rn: p, off: 8 } };
         assert_eq!(merged(&[x, y]), (vec![(0, 8), (8, 8)], 2));
+    }
+
+    #[test]
+    fn a_store_whose_end_overflows_is_left_alone() {
+        // `i64::MAX + 1` is no offset: the store at `i64::MAX` is no part
+        // of a run, and neither store is lost.
+        let p = Reg::vreg(VReg(0));
+        let insts = [zb(p, 0), zb(p, i64::MAX), zb(p, 1)];
+        let mut c = LowerCtx::default();
+        c.insts.extend_from_slice(&insts);
+        c.mblocks.push(MBlock { start: 0, end: insts.len() as u32, ..Default::default() });
+        c.call_infos.push(CallInfo::default());
+        merge_zero_stores(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &c.call_infos);
+        let offs: Vec<i64> = c.insts.iter().filter_map(|mi| access_of(mi)).map(|(m, _)| match m {
+            AMode::RegOff { off, .. } => off,
+            _ => unreachable!(),
+        }).collect();
+        assert!(offs.contains(&i64::MAX), "{offs:?}");
+        assert!(offs.contains(&0), "{offs:?}");
+        assert_eq!(zero_store(&zb(p, i64::MAX)), None);
     }
 }

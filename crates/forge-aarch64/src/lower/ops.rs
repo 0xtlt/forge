@@ -1328,6 +1328,23 @@ impl<'a> Lower<'a> {
                 return;
             }
         }
+        // A narrow `and` with a constant clears the bits above the type
+        // (`known_zext_base`), so its mask must be clean: a truncated
+        // wider constant shares the register of the wider one (`alias`),
+        // whose upper bits would survive. Materialize the masked value.
+        if op == BinaryOp::Band && ty.bits() < 32 {
+            for (x, y) in [(a, b), (b, a)] {
+                if let Some(c) = self.iconst(y)
+                    && self.c.alias[self.f.resolve(y).index()] != NONE
+                {
+                    self.consume(y);
+                    let rn = self.reg(x);
+                    let rm = self.load_const(sz, c);
+                    self.emit(MInst::AluRRR { op: aop, sz, rd, rn, rm });
+                    return;
+                }
+            }
+        }
         let rn = self.reg(a);
         let rm = self.reg(b);
         self.emit(MInst::AluRRR { op: aop, sz, rd, rn, rm });
