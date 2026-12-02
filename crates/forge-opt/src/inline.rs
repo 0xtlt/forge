@@ -418,21 +418,26 @@ fn cold_tail_plan(f: &Function, cost: usize, decls: &ModuleDecls) -> Option<Part
     }
 }
 
-/// Use the original function as a slow path when the fast path is already
-/// worth inlining and there is enough cold work to pay for keeping a body.
-/// The guard must replay without reading memory or observing a new frame.
-fn shared_cold_tail_cost(callee: &Done, sites: u32) -> Option<usize> {
-    let plan = callee.cold_tail.as_ref().filter(|p| p.diverges)?;
+/// The out-of-line call replays the guard in a new frame.
+fn replayable_cold_tail(callee: &Done) -> Option<&Partial> {
+    let plan = callee.cold_tail.as_ref()?;
     let f = &callee.body;
-    let insts = f.block_insts(f.entry_block()?);
+    let (_, guard) = f.block_insts(f.entry_block()?).split_last()?;
     if f.sig.params.iter().any(|p| p.purpose != ArgPurpose::Normal)
-        || !insts[..insts.len() - 1].iter().all(|&i| {
+        || !guard.iter().all(|&i| {
             f.inst(i).is_pure() && !matches!(f.inst(i), InstData::StackAddr { .. } | InstData::VariadicStart)
         })
     {
         return None;
     }
-    let copied = plan.fast_cost + 4 + f.sig.params.len();
+    Some(plan)
+}
+
+/// Use the original function as a slow path when the fast path is already
+/// worth inlining and there is enough cold work to pay for keeping a body.
+fn shared_cold_tail_cost(callee: &Done, sites: u32) -> Option<usize> {
+    let plan = replayable_cold_tail(callee).filter(|p| p.diverges)?;
+    let copied = plan.fast_cost + 4 + callee.body.sig.params.len();
     (callee.cost >= 2 * copied
         && (callee.cost - copied) * sites as usize > callee.cost + 8).then_some(copied)
 }
@@ -1761,8 +1766,8 @@ const SHARED_HINT: usize = 220;
 /// callees (`REPEAT_COST`) are not charged; constants are, by what they
 /// leave of the body. The budget keeps its own tally, apart from
 /// `LARGE_CALLER`'s: only the charged copies actually taken add to it, by
-/// what survives of them when that was asked. Past the budget, a body with
-/// no partial plan still leaves its cold tail ([`cold_tail_plan`]). The
+/// what survives of them when that was asked. Past the budget, a body may
+/// leave a replayable cold tail if its generic partial plan does not fit. The
 /// check is one comparison per call site, and `surviving_cost` is asked
 /// only past the budget. Off with
 /// `FORGE_NO_INLINE_FOOTPRINT=1`.
@@ -2294,10 +2299,10 @@ fn inline_into(
                                 }
                             })
                             .or_else(|| dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true)));
-                        // Past the footprint budget, a body too small for a
-                        // generic partial plan still leaves its cold tail.
-                        if over && choice.is_none() {
-                            choice = dn.cold_tail.as_ref().filter(|p| dn.partial.is_none() && p.fast_cost <= limit).map(|p| (p.fast_cost, true));
+                        // Past the footprint budget, try a replayable cold tail
+                        // if the full copy and generic partial plan do not fit.
+                        if over && choice.is_none() && (!xcrate(callee) || dn.cost <= COLD_TAIL_MAX) {
+                            choice = replayable_cold_tail(dn).filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true));
                             cold_tail = choice.is_some();
                         }
                     }
@@ -3658,7 +3663,7 @@ block0(x: i64, y: i64):
 
     /// Past the footprint budget, a callee with a small fast side and a
     /// trapping cold tail too small for a generic partial plan.
-    fn footprint_cold_tail_module() -> String {
+    fn footprint_cold_tail_module(slots: &str, guard: &str) -> String {
         let (fast, cold) = (chain("f", "x", "y", 20), chain("c", "x", "y", 40));
         let work = chain("v", "x", "y", 80);
         let tail = "  w = call @work($q, x)\n  g = call @guard(x, w, y)\n  return g\n";
@@ -3669,9 +3674,8 @@ block0(x: i64, y: i64):
 {work}  return v80
 }}
 func @guard(i64, i64, i64) -> i64 local {{
-block0(tag: i64, x: i64, y: i64):
-  brif tag, block1, block2
-block1:
+{slots}block0(tag: i64, x: i64, y: i64):
+{guard}block1:
 {fast}  return f20
 block2: cold
 {cold}  call @sink(c40)
@@ -3690,7 +3694,7 @@ block0(x: i64, y: i64):
 
     #[test]
     fn footprint_budget_keeps_the_cold_tail_of_a_body_without_a_partial_plan() {
-        let (orig, opt) = optimize_early(&footprint_cold_tail_module());
+        let (orig, opt) = optimize_early(&footprint_cold_tail_module("", "  brif tag, block1, block2\n"));
         assert!(!calls(&opt, "big", "work"), "{opt}");
         // The fast side is copied, the call stays on the cold side only.
         let guard = opt.decls.func_by_name("guard").unwrap();
@@ -3703,6 +3707,22 @@ block0(x: i64, y: i64):
             }
         }
         assert!(seen, "{opt}");
+        check_run(&orig, &opt, "big", &[3, 2]);
+    }
+
+    #[test]
+    fn footprint_budget_leaves_a_guard_that_depends_on_its_stack_frame() {
+        let src = footprint_cold_tail_module(
+            "  ss0 = slot 8 align 8\n",
+            "  addr = stack_addr ss0\n  cond = icmp ne addr, tag\n  brif cond, block1, block2\n",
+        );
+        let (orig, opt) = optimize_early(&src);
+        assert!(!calls(&opt, "big", "work"), "{opt}");
+        let guard = opt.decls.func_by_name("guard").unwrap();
+        let f = opt.body(opt.decls.func_by_name("big").unwrap()).unwrap();
+        assert!(f.layout_insts().any(|(b, i)| {
+            !f.blocks[b.index()].cold && matches!(*f.inst(i), InstData::Call { callee, .. } if callee == guard)
+        }), "{opt}");
         check_run(&orig, &opt, "big", &[3, 2]);
     }
 
@@ -3748,6 +3768,7 @@ block0(x: i64, y: i64):
             for (value, left) in [("0", "5"), ("1", "2")] {
                 let out = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "inline::tests::footprint_budget_is_off_with_its_variable"])
+                    .env_remove("FORGE_INLINE_THRESHOLD")
                     .env(NAME, value)
                     .env(CHILD, left)
                     .output()
