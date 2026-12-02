@@ -13,6 +13,15 @@
 /// v128) -> v128`, ... The backend emits the instruction in place of a call.
 pub const A64_INTRINSIC_PREFIX: &str = "__forge_a64_";
 
+/// `FORGE_NO_NARROW_PEEPHOLE=1` turns off the narrow-operation cleanups:
+/// the bit-width tracking that drops redundant `uxtb` / `uxth`
+/// (`lower::Lower::known_width`), the merging of adjacent zero stores and
+/// the `and` + `cbz` / `cbnz` to `tbz` / `tbnz` fold.
+pub(crate) fn narrow_peephole() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("FORGE_NO_NARROW_PEEPHOLE").is_ok_and(|v| v != "0"))
+}
+
 pub mod abi;
 pub mod emit;
 pub mod encode;

@@ -2676,7 +2676,25 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
             }
         }
     }
-    let align_of = |i: usize| f.slots[i].align.max(if vector_slots.contains(i) { 16 } else { 1 });
+    // A slot gets the alignment of its widest store at an offset that is a
+    // multiple of the store's size (up to 8): such a store is then one
+    // scaled `str` (the zero stores `merge_zero_stores` widens over byte
+    // buffers).
+    let mut store_align = std::mem::take(&mut ec.scratch_u32);
+    store_align.clear();
+    store_align.resize(f.slots.len(), 1);
+    if crate::narrow_peephole() {
+        for mi in &lc.insts {
+            if let MInst::Store { op: op @ (StoreOp::H16 | StoreOp::W32 | StoreOp::X64), mem: AMode::Slot { slot, off }, .. } = *mi {
+                let size = 1u32 << op.log2();
+                if off % size as i64 == 0 {
+                    let a = &mut store_align[slot as usize];
+                    *a = (*a).max(size);
+                }
+            }
+        }
+    }
+    let align_of = |i: usize| f.slots[i].align.max(store_align[i]).max(if vector_slots.contains(i) { 16 } else { 1 });
     for (i, s) in f.slots.iter().enumerate() {
         let a = align_of(i);
         max_align = max_align.max(a);

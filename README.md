@@ -62,7 +62,15 @@ side, see `crates/forge-aarch64/src/emit/edge_hoist.rs`),
 `FORGE_NO_INT_SCHED=1` (AArch64:
 loads and multiplies of hot loop blocks are no longer moved up ahead of
 the instructions they do not depend on before register allocation, see
-`crates/forge-aarch64/src/emit/sched.rs`).
+`crates/forge-aarch64/src/emit/sched.rs`),
+`FORGE_NO_NARROW_PEEPHOLE=1` (AArch64: bytes and halfwords get their
+`uxtb` / `uxth` back where only the new bit-width tracking proved the
+register already zero-extended (masks, shifts, sums that cannot wrap,
+values after a range check: `known_width` and `find_range_facts` in
+`crates/forge-aarch64/src/lower.rs`), adjacent zero stores stay apart
+(`merge_zero_stores`), and a branch on a one-bit `and` that has other
+uses tests the `and`'s result with `cbz` / `cbnz` again instead of the
+bit of its source with `tbz` / `tbnz`).
 
 ### Cross-compile for Apple Arm64
 

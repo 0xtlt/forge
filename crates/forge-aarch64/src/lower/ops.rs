@@ -711,7 +711,7 @@ impl<'a> Lower<'a> {
                 } else if !signed && fb == 32 {
                     let rn = self.reg(arg);
                     self.emit(MInst::AluRRR { op: AluOp::Orr, sz: Size::W, rd, rn: zr(), rm: rn });
-                } else {
+                } else if signed || self.narrow_field(arg, Some(rd)).is_none() {
                     let rn = self.reg(arg);
                     let esz = if signed && bits == 64 { Size::X } else { Size::W };
                     self.emit(MInst::Bfm { signed, sz: esz, rd, rn, immr: 0, imms: (fb - 1) as u8 });
