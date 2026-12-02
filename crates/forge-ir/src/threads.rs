@@ -159,25 +159,40 @@ enum Got {
 /// Whether the handler of `SIGUSR1` now interrupts a read and stays: not the
 /// default (which ends the process), not ignored, and neither restarting
 /// reads nor reset to the default once it ran (`SA_RESETHAND`: the next
-/// signal would end the process). `None` when there is none yet.
+/// signal would end the process). `None` when there is none yet; else the
+/// handler too.
 ///
 /// macOS does not report `SA_RESETHAND` (`sigaction` leaves it out of
 /// `sa_flags`), so there a handler that passes may still reset itself: see
 /// [`interrupts`] for how that is never relied on.
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-fn handler() -> Option<bool> {
+fn handler() -> Option<(libc::sighandler_t, bool)> {
     // SAFETY: `sigaction` only reports into a live structure.
     unsafe {
         let mut cur: libc::sigaction = std::mem::zeroed();
         if libc::sigaction(libc::SIGUSR1, std::ptr::null(), &mut cur) != 0 {
-            return Some(false);
+            return Some((libc::SIG_IGN, false));
         }
         match cur.sa_sigaction {
             libc::SIG_DFL => None,
-            libc::SIG_IGN => Some(false),
-            _ => Some(cur.sa_flags & (libc::SA_RESTART | libc::SA_RESETHAND) == 0),
+            libc::SIG_IGN => Some((libc::SIG_IGN, false)),
+            action => Some((action, cur.sa_flags & (libc::SA_RESTART | libc::SA_RESETHAND) == 0)),
         }
     }
+}
+
+/// The handler of `SIGUSR1` that [`interrupts`] accepted (installed, or
+/// found and trusted); `SIG_DFL` until then. A signal is only ever sent to
+/// it: one installed since may reset itself even where `sigaction` does not
+/// tell (macOS).
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+static ACCEPTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(libc::SIG_DFL);
+
+/// Whether a `SIGUSR1` now goes to the handler [`interrupts`] accepted, and
+/// that handler still interrupts a read and stays.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn accepted() -> bool {
+    matches!(handler(), Some((action, true)) if action != libc::SIG_DFL && action == ACCEPTED.load(Ordering::SeqCst))
 }
 
 /// Set by [`trust_existing_sigusr1`].
@@ -212,12 +227,18 @@ fn interrupts() -> bool {
     static INTERRUPTS: OnceLock<bool> = OnceLock::new();
     // SAFETY: `sigaction` with live structures; the handler does nothing.
     *INTERRUPTS.get_or_init(|| {
-        handler().map(|usable| usable && (cfg!(not(target_vendor = "apple")) || TRUSTED.load(Ordering::SeqCst))).unwrap_or_else(|| unsafe {
+        let (action, usable) = handler().unwrap_or_else(|| unsafe {
             let mut new: libc::sigaction = std::mem::zeroed();
             new.sa_sigaction = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
             libc::sigemptyset(&mut new.sa_mask);
-            libc::sigaction(libc::SIGUSR1, &new, std::ptr::null_mut()) == 0
-        })
+            let installed = libc::sigaction(libc::SIGUSR1, &new, std::ptr::null_mut()) == 0;
+            (new.sa_sigaction, installed)
+        });
+        let usable = usable && (action == nothing as extern "C" fn(libc::c_int) as libc::sighandler_t || cfg!(not(target_vendor = "apple")) || TRUSTED.load(Ordering::SeqCst));
+        if usable {
+            ACCEPTED.store(action, Ordering::SeqCst);
+        }
+        usable
     })
 }
 
@@ -363,20 +384,20 @@ impl PipeShared {
     /// when no pool wants a token any more.
     ///
     /// If something else changed the handler of `SIGUSR1` since
-    /// [`interrupts`] so that the signal would end the process, or not
-    /// interrupt the read, no signal is sent: the helper reads no more after
+    /// [`interrupts`] accepted it (to any other handler: one that resets
+    /// itself cannot be told apart on macOS), no signal is sent: the helper reads no more after
     /// the read it is in (`closed`), and this returns with it still `busy`.
     fn settle<'a>(&'a self, mut state: std::sync::MutexGuard<'a, PipeState>) -> std::sync::MutexGuard<'a, PipeState> {
         use std::os::unix::thread::JoinHandleExt;
         while state.busy && (state.wanted == 0 || state.closing) {
-            if handler() != Some(true) {
+            if !accepted() {
                 state.closed = true;
                 break;
             }
             if let Some(helper) = &state.helper {
                 // SAFETY: the helper is running while it is busy, and
-                // `SIGUSR1` has a handler that interrupts its read (checked
-                // just above).
+                // `SIGUSR1` still has the accepted handler, which interrupts
+                // its read (checked just above).
                 unsafe { libc::pthread_kill(helper.as_pthread_t() as libc::pthread_t, libc::SIGUSR1) };
             }
             state = self.changed.wait_timeout(state, INTERRUPT_EVERY).unwrap_or_else(|e| e.into_inner()).0;
@@ -1363,5 +1384,63 @@ mod tests {
         let jobserver = Jobserver::new(b"abc");
         in_child(concat!(module_path!(), "::a_sigusr1_handler_that_resets_itself_never_ends_the_process").split_once("::").unwrap().1, &jobserver, false);
         assert_eq!(jobserver.tokens(), b"abc");
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn a_sigusr1_handler_replaced_after_init_is_never_signalled() {
+        if let Some(fds) = signal_child() {
+            static SIGNALS: AtomicUsize = AtomicUsize::new(0);
+            extern "C" fn replacement(_: libc::c_int) {
+                SIGNALS.fetch_add(1, Ordering::SeqCst);
+            }
+            // SAFETY: only reports into a live structure.
+            let current = || unsafe {
+                let mut cur: libc::sigaction = std::mem::zeroed();
+                assert_eq!(libc::sigaction(libc::SIGUSR1, std::ptr::null(), &mut cur), 0);
+                cur.sa_sigaction
+            };
+            // No handler yet: this crate installs its own and drives the
+            // helper with it. The pipe is empty, so every pool ends with the
+            // helper in a read.
+            let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds) })));
+            let pipe = budget.pipe.as_ref().expect("no helper with this crate's own handler");
+            let pool = || {
+                let next = AtomicUsize::new(0);
+                budget.run(8, || {
+                    while next.fetch_add(1, Ordering::SeqCst) < 20 {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                })
+            };
+            assert_eq!(pool(), 1);
+            assert_settled(budget);
+            // Something else then installs a handler that resets itself:
+            // macOS does not report `SA_RESETHAND`, so only that it is not
+            // the accepted one keeps a second signal from ending the process.
+            // SAFETY: `sigaction` with live structures; the handler only
+            // bumps an atomic.
+            let replaced = unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = replacement as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESETHAND;
+                libc::sigemptyset(&mut action.sa_mask);
+                assert_eq!(libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()), 0);
+                action.sa_sigaction
+            };
+            for _ in 0..5 {
+                assert_eq!(pool(), 1);
+            }
+            assert_eq!(SIGNALS.load(Ordering::SeqCst), 0);
+            assert_eq!(current(), replaced, "the replacement handler ran and reset itself");
+            // The helper was left in its read, and reads no more after it.
+            let state = pipe.shared.lock();
+            assert!(state.closed && state.busy);
+            assert_eq!((state.wanted, state.ready.len(), state.taken), (0, 0, 0));
+            return;
+        }
+        let jobserver = Jobserver::new(b"");
+        in_child(concat!(module_path!(), "::a_sigusr1_handler_replaced_after_init_is_never_signalled").split_once("::").unwrap().1, &jobserver, false);
+        assert_eq!(jobserver.tokens(), b"");
     }
 }
