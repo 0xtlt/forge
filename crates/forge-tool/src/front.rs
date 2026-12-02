@@ -731,8 +731,11 @@ pub(crate) fn find_plugin() -> Option<PathBuf> {
         return p.is_file().then_some(p);
     }
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).and_then(|e| e.parent().map(Path::to_path_buf));
-    let sibling = exe_dir.filter(|_| std::env::var_os("FORGE_HOME").is_none()).map(|d| d.join(PLUGIN));
-    let candidates = [sibling, Some(store::forge_home().join("backend").join(PLUGIN))];
+    let sibling = exe_dir.map(|d| d.join(PLUGIN));
+    let installed = Some(store::forge_home().join("backend").join(PLUGIN));
+    // An explicit FORGE_HOME prefers its installed backend, but still falls
+    // back to the plugin built next to forge (setup and dev builds need it).
+    let candidates = if std::env::var_os("FORGE_HOME").is_some() { [installed, sibling] } else { [sibling, installed] };
     candidates.into_iter().flatten().find(|p| p.is_file())
 }
 
