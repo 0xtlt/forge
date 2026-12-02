@@ -1588,10 +1588,10 @@ int main(void) {
     let dis = common::disasm_ir(ir);
     if !dis.is_empty() {
         assert_eq!(dis.matches("movi").count(), 2, "a zeroed register per function:\n{dis}");
-        // 100 bytes: three pairs and an overlapping 16 bytes; nine words:
+        // 100 bytes: three pairs and an overlapping 8 bytes; nine words:
         // two pairs and one word.
         assert_eq!(dis.matches("stp\tq").count(), 5, "32 bytes per store:\n{dis}");
-        assert_eq!(dis.matches("xzr").count(), 1, "the ninth word:\n{dis}");
+        assert_eq!(dis.matches("xzr").count(), 2, "the last 4 bytes and the ninth word:\n{dis}");
     }
 }
 

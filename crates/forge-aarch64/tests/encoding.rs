@@ -2515,3 +2515,204 @@ int main(void) {{
     let run = run.unwrap();
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
 }
+
+/// Stores of i64 zero at `p + off` for each `(off)` of `first`, then `mid`
+/// (IR lines), then at `p + off` for `rest`; `@use(p)` first when `call`.
+/// Returns `t` (which `mid` may define) or `q`. With `slot`, `p` is a
+/// 128-byte stack slot copied to `q` at the end.
+fn zero_fields(name: &str, first: &[i64], mid: &str, rest: &[i64], slot: bool) -> String {
+    let mut body = String::new();
+    let (head, tail) = if slot {
+        ("  ss0 = slot 128 align 16\n", "  p = stack_addr ss0\n")
+    } else {
+        ("", "")
+    };
+    body.push_str(tail);
+    body.push_str("  z = iconst.i64 0\n");
+    for o in first {
+        body.push_str(&format!("  store.i64 z, p+{o}\n"));
+    }
+    body.push_str(mid);
+    for o in rest {
+        body.push_str(&format!("  store.i64 z, p+{o}\n"));
+    }
+    let ret = if mid.contains("t = ") { "t" } else { "q" };
+    if slot {
+        body.push_str("  n = iconst.i64 128\n  memcpy q, p, n\n");
+        format!("decl @use(i64) import\nfunc @{name}(i64, i64) -> i64 export {{\n{head}block0(r: i64, q: i64):\n{body}  return {ret}\n}}\n")
+    } else {
+        format!("decl @use(i64) import\nfunc @{name}(i64, i64) -> i64 export {{\nblock0(p: i64, q: i64):\n{body}  return {ret}\n}}\n")
+    }
+}
+
+fn is_stp_q(w: u32) -> bool {
+    w & 0xffc0_0000 == 0xad00_0000
+}
+
+/// The cases of `zero_fields`: (name, first, mid, rest, slot).
+fn zero_field_cases() -> Vec<(&'static str, Vec<i64>, &'static str, Vec<i64>, bool)> {
+    let span = |lo: i64, hi: i64| (lo..hi).step_by(8).collect::<Vec<i64>>();
+    vec![
+        // 64 bytes out of order, arithmetic between.
+        ("shuffled", vec![32, 0, 48, 8], "  t = iadd q, q\n", vec![56, 16, 40, 24], false),
+        // 32 bytes alone: two `stp xzr` (a `movi` + `stp q` saves nothing).
+        ("alone32", span(0, 32), "", vec![], false),
+        // Two 32-byte runs share one zeroed register.
+        ("two32", span(0, 32), "", span(64, 96), false),
+        // 96 bytes on a stack slot.
+        ("slot96", span(0, 48), "  t = iadd q, q\n", span(48, 96), true),
+        // A load between: the stores on each side stay there.
+        ("load", span(0, 32), "  t = load.i64 q+200\n", span(32, 64), false),
+        // A volatile load between.
+        ("volatile", span(0, 32), "  t = load.i64 volatile q+200\n", span(32, 64), false),
+        // A store of 7 over bytes already zeroed, then more zeroes: the
+        // 7 stays.
+        ("overlap", vec![0, 8, 16, 24, 40], "  s = iconst.i64 7\n  store.i64 s, p+40\n", vec![32, 48, 56], false),
+        // A call between clobbers the vector registers.
+        ("call", span(0, 64), "  call @use(q)\n", span(64, 128), false),
+        // Chunks apart, or at 8 mod 16: no `stp q`.
+        ("apart", vec![0, 8, 32, 40, 64, 72, 96, 104], "", vec![], false),
+        ("odd", span(8, 72), "", vec![], false),
+    ]
+}
+
+#[test]
+fn zero_field_stores_become_q_pairs() {
+    for triple in AARCH64_TARGETS {
+        for (name, first, mid, rest, slot) in zero_field_cases() {
+            let w = code_words(&compile_one(triple, &zero_fields(name, &first, mid, &rest, slot), name).code);
+            let count = |f: fn(u32) -> bool| w.iter().filter(|&&w| f(w)).count();
+            let got = (count(is_zero_vector), count(is_stp_q), count(is_stp_xzr));
+            let want = match name {
+                "shuffled" => (1, 2, 0),
+                "alone32" => (0, 0, 2),
+                "two32" => (1, 2, 0),
+                "load" | "volatile" => (1, 2, 0),
+                "apart" => (0, 0, 4),
+                "odd" => (0, 0, 4),
+                _ => continue,
+            };
+            assert_eq!(got, want, "{triple} {name}: {w:08x?}");
+            if matches!(name, "load" | "volatile") {
+                // The load is between the two `stp q`.
+                let qs: Vec<usize> = (0..w.len()).filter(|&i| is_stp_q(w[i])).collect();
+                let ld = (0..w.len()).find(|&i| w[i] & 0xffc0_0000 == 0xf940_0000).unwrap();
+                assert!(qs[0] < ld && ld < qs[1], "{triple} {name}: {w:08x?}");
+            }
+        }
+    }
+}
+
+/// Inline copies and zero fills of `n` bytes (from 32) end with one 8-byte
+/// access when up to 8 bytes are left, rather than an overlapping `q`.
+#[test]
+fn short_tails_of_vector_copies_and_fills_are_x_registers() {
+    let is_ldr_q = |w: u32| w & 0xffc0_0000 == 0x3dc0_0000 || w & 0xffe0_0c00 == 0x3cc0_0000;
+    let is_ldr_x = |w: u32| w & 0xffc0_0000 == 0xf940_0000 || w & 0xffe0_0c00 == 0xf840_0000;
+    for triple in AARCH64_TARGETS {
+        for n in [40, 72, 100] {
+            let src = format!("func @f(i64, i64) export {{\nblock0(p: i64, q: i64):\n  n = iconst.i64 {n}\n  memcpy q, p, n\n  return\n}}\n");
+            let w = code_words(&compile_one(triple, &src, "f").code);
+            let (q, x) = (w.iter().filter(|&&w| is_ldr_q(w)).count(), w.iter().filter(|&&w| is_ldr_x(w)).count());
+            assert_eq!((q, x), (0, 1), "{triple} copy {n}: {w:08x?}");
+        }
+        let src = "func @f(i64) export {\nblock0(p: i64):\n  z = iconst.i8 0\n  n = iconst.i64 72\n  memset p, z, n\n  return\n}\n";
+        let w = code_words(&compile_one(triple, src, "f").code);
+        let str_xzr = |w: u32| w & 0xffc0_001f == 0xf900_001f || w & 0xffe0_0c1f == 0xf800_001f;
+        assert_eq!((w.iter().filter(|&&w| is_stp_q(w)).count(), w.iter().filter(|&&w| str_xzr(w)).count(), w.len()), (2, 1, 5), "{triple}: {w:08x?}");
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn zero_field_runs_and_copy_tails_execute_on_arm64() {
+    use std::fmt::Write as _;
+    let mut asm = String::from(".text\n");
+    let (mut decls, mut checks) = (String::new(), String::new());
+    let mut emit = |name: &str, src: &str| {
+        let cf = compile_one(AARCH64_TARGETS[0], src, name);
+        writeln!(asm, ".p2align {}\n.globl _{name}\n_{name}:", cf.align.trailing_zeros()).unwrap();
+        for (i, w) in code_words(&cf.code).into_iter().enumerate() {
+            match cf.relocs.iter().find(|r| r.offset as usize == 4 * i) {
+                Some(_) => asm.push_str("bl _use\n"),
+                None => writeln!(asm, ".long 0x{w:08x}").unwrap(),
+            }
+        }
+    };
+    for (name, first, mid, rest, slot) in zero_field_cases() {
+        let name = &format!("qz_{name}");
+        emit(name, &zero_fields(name, &first, mid, &rest, slot));
+        writeln!(decls, "uint64_t {name}(void *, void *);").unwrap();
+        // The bytes zeroed, and those set to 7.
+        let zeroed: Vec<i64> = first.iter().chain(&rest).copied().filter(|&o| !(name == "qz_overlap" && o == 40)).collect();
+        let list = zeroed.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(", ");
+        let sevens = if name == "qz_overlap" { 40 } else { -1 };
+        // What it returns: q, 2 * q, or the marker it loads.
+        let ret = if mid.contains("load") { 2 } else if mid.contains("iadd") { 1 } else { 0 };
+        writeln!(checks, "{{ static const int z[] = {{{list}}}; check({name}, z, sizeof z / sizeof z[0], {sevens}, {slot}, {ret}); }}", slot = slot as u8).unwrap();
+    }
+    for n in [32, 40, 48, 56, 63, 64, 72, 100, 104] {
+        let name = format!("copy_{n}");
+        emit(&name, &format!("decl @use(i64) import\nfunc @{name}(i64, i64) export {{\n  ss0 = slot {n} align 16\nblock0(p: i64, q: i64):\n  a = stack_addr ss0\n  n = iconst.i64 {n}\n  memcpy a, p, n\n  call @use(p)\n  memcpy q, a, n\n  return\n}}\n"));
+        writeln!(decls, "void {name}(const void *, void *);").unwrap();
+        writeln!(checks, "copy({name}, {n});").unwrap();
+        let name = format!("fill_{n}");
+        emit(&name, &format!("func @{name}(i64) export {{\nblock0(p: i64):\n  z = iconst.i8 0\n  n = iconst.i64 {n}\n  memset p, z, n\n  return\n}}\n"));
+        writeln!(decls, "void {name}(void *);").unwrap();
+        writeln!(checks, "fill({name}, {n});").unwrap();
+    }
+    let path = std::env::temp_dir().join(format!("forge-aarch64-qzero-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let c = format!("#include <assert.h>
+#include <string.h>
+#include <stdint.h>
+{decls}
+static unsigned char in[256], out[512];
+void use(uint64_t x) {{
+  (void)x;
+  __asm__ volatile(\"movi v0.16b, #0xa5\\n movi v1.16b, #0xa5\\n movi v2.16b, #0xa5\\n movi v3.16b, #0xa5\\n movi v4.16b, #0xa5\\n movi v5.16b, #0xa5\\n movi v6.16b, #0xa5\\n movi v7.16b, #0xa5\\n movi v16.16b, #0xa5\\n movi v17.16b, #0xa5\\n movi v18.16b, #0xa5\\n movi v19.16b, #0xa5\\n movi v20.16b, #0xa5\\n movi v21.16b, #0xa5\\n movi v22.16b, #0xa5\\n movi v23.16b, #0xa5\\n movi v24.16b, #0xa5\\n movi v25.16b, #0xa5\\n movi v26.16b, #0xa5\\n movi v27.16b, #0xa5\\n movi v28.16b, #0xa5\\n movi v29.16b, #0xa5\\n movi v30.16b, #0xa5\\n movi v31.16b, #0xa5\"
+    ::: \"v0\", \"v1\", \"v2\", \"v3\", \"v4\", \"v5\", \"v6\", \"v7\", \"v16\", \"v17\", \"v18\", \"v19\", \"v20\", \"v21\", \"v22\", \"v23\", \"v24\", \"v25\", \"v26\", \"v27\", \"v28\", \"v29\", \"v30\", \"v31\");
+}}
+/* p is out + 16 (or a slot copied to q); q is out + 256, holding a marker at +200. */
+static void check(uint64_t (*f)(void *, void *), const int *z, int nz, int sevens, int slot, int ret) {{
+  memset(out, 0xee, sizeof out);
+  unsigned char *p = out + 16, *q = out + 256;
+  uint64_t marker = 0x1122334455667788ull;
+  memcpy(q + 200, &marker, 8);
+  uint64_t got = f(p, q);
+  assert(got == (ret == 2 ? marker : ret == 1 ? 2 * (uint64_t)q : (uint64_t)q));
+  unsigned char *base = slot ? q : p;
+  for (int i = 0; i < 128; ++i) {{
+    int zero = 0;
+    for (int k = 0; k < nz; ++k) zero |= i >= z[k] && i < z[k] + 8;
+    int seven = sevens >= 0 && i >= sevens && i < sevens + 8;
+    unsigned char expect = seven ? (i == sevens ? 7 : 0) : zero ? 0 : 0xee;
+    if (slot && !zero && !seven) continue; /* uninitialized slot bytes */
+    assert(base[i] == expect);
+  }}
+  if (!slot) for (int i = 128; i < 240; ++i) assert(out[16 + i] == 0xee);
+}}
+static void copy(void (*f)(const void *, void *), int n) {{
+  memset(out, 0xee, sizeof out);
+  f(in + 3, out + 8);
+  for (int i = 0; i < (int)sizeof out; ++i) assert(out[i] == (i >= 8 && i < n + 8 ? in[i - 5] : 0xee));
+}}
+static void fill(void (*f)(void *), int n) {{
+  memset(out, 0xee, sizeof out);
+  f(out + 24);
+  for (int i = 0; i < (int)sizeof out; ++i) assert(out[i] == (i >= 24 && i < n + 24 ? 0 : 0xee));
+}}
+int main(void) {{
+  for (int i = 0; i < 256; ++i) in[i] = (unsigned char)(i * 7 + 3);
+  {checks}
+  return 0;
+}}");
+    std::fs::write(path.join("code.s"), asm).unwrap();
+    std::fs::write(path.join("test.c"), c).unwrap();
+    let cc = Command::new("cc").current_dir(&path).args(["code.s", "test.c", "-o", "test"]).output().unwrap();
+    let run = cc.status.success().then(|| Command::new(path.join("test")).output().unwrap());
+    std::fs::remove_dir_all(&path).unwrap();
+    assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+    let run = run.unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+}

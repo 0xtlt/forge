@@ -2732,9 +2732,11 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
         let weight = &mut ec.scratch_u32;
         weight.clear();
         weight.resize(f.slots.len(), 0);
-        // Q pairs are the chunks of inline copies and zero fills: from a
+        // Q pairs of two registers are the chunks of inline copies: from a
         // far slot they share one base register (see `vec_far`), so they
-        // do not claim the window.
+        // do not claim the window. A zeroed register stored twice (a zero
+        // fill, or `stp xzr` runs turned into `stp q`) counts as the two
+        // `stp xzr` it replaces, so that the slot keeps its place.
         for mi in &lc.insts {
             if let MInst::LoadPair { op, mem: AMode::Slot { slot, off }, .. } = *mi
                 && op != LoadOp::Q128
@@ -2742,11 +2744,11 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
             {
                 weight[slot as usize] += 1;
             }
-            if let MInst::StorePair { op, mem: AMode::Slot { slot, off }, .. } = *mi
-                && op != StoreOp::Q128
+            if let MInst::StorePair { op, rt1, rt2, mem: AMode::Slot { slot, off } } = *mi
+                && (op != StoreOp::Q128 || rt1 == rt2)
                 && (0..PAIR_REACH as i64).contains(&off)
             {
-                weight[slot as usize] += 1;
+                weight[slot as usize] += if op == StoreOp::Q128 { 2 } else { 1 };
             }
         }
         if weight.iter().any(|&w| w != 0) {

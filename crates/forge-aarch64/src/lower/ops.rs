@@ -2078,12 +2078,18 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::StorePair { op: StoreOp::Q128, rt1: z, rt2: z, mem: at(d, off) });
                     off += 32;
                 }
-                let rem = n - off;
+                let mut rem = n - off;
                 if rem > 16 {
                     self.emit(MInst::Store { op: StoreOp::Q128, rt: z, mem: at(d, off) });
+                    rem -= 16;
                 }
-                if rem > 0 {
+                // Up to 8 bytes left: one `str xzr`, whose offset (a
+                // multiple of 8 when `n` is) is scaled where a `str q`'s
+                // is not.
+                if rem > 8 {
                     self.emit(MInst::Store { op: StoreOp::Q128, rt: z, mem: at(d, n - 16) });
+                } else if rem > 0 {
+                    self.emit(MInst::Store { op: StoreOp::X64, rt: zr(), mem: at(d, n - 8) });
                 }
                 return Ok(());
             }
@@ -2100,18 +2106,30 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::StorePair { op: StoreOp::Q128, rt1: a, rt2: b, mem: at(d, off) });
                     off += 32;
                 }
-                let rem = n - off;
-                let mut tail: SmallVec<[i64; 2]> = SmallVec::new();
+                let mut rem = n - off;
+                // (offset, 16 or 8 bytes): up to 8 bytes left are one
+                // `ldr x`/`str x`, whose offsets (multiples of 8 when `n`
+                // is) are scaled where those of a `ldr q` are not.
+                let mut tail: SmallVec<[(i64, bool); 2]> = SmallVec::new();
                 if rem > 16 {
-                    tail.push(off);
+                    tail.push((off, true));
+                    rem -= 16;
                 }
-                if rem > 0 {
-                    tail.push(n - 16);
+                if rem > 8 {
+                    tail.push((n - 16, true));
+                } else if rem > 0 {
+                    tail.push((n - 8, false));
                 }
-                for o in tail {
-                    let a = self.new_vreg(RegClass::Vector);
-                    self.emit(MInst::Load { op: LoadOp::Q128, rd: a, mem: at(s, o) });
-                    self.emit(MInst::Store { op: StoreOp::Q128, rt: a, mem: at(d, o) });
+                for (o, q) in tail {
+                    if q {
+                        let a = self.new_vreg(RegClass::Vector);
+                        self.emit(MInst::Load { op: LoadOp::Q128, rd: a, mem: at(s, o) });
+                        self.emit(MInst::Store { op: StoreOp::Q128, rt: a, mem: at(d, o) });
+                    } else {
+                        let a = self.new_vreg(RegClass::Int);
+                        self.emit(MInst::Load { op: LoadOp::X64, rd: a, mem: at(s, o) });
+                        self.emit(MInst::Store { op: StoreOp::X64, rt: a, mem: at(d, o) });
+                    }
                 }
                 return Ok(());
             }

@@ -3950,54 +3950,7 @@ fn pair_accesses(
             }
         }
     }
-    // Four or more `stp xzr, xzr` in a row over adjacent memory: 32 bytes
-    // per `stp q` of one zeroed vector register.
-    let zero_pair = |m: &MInst| match *m {
-        MInst::StorePair { op: StoreOp::X64, rt1, rt2, mem: AMode::RegOff { rn, off } } if rt1 == zr() && rt2 == zr() => Some((rn, off)),
-        _ => None,
-    };
-    for mb in mblocks.iter() {
-        let (s, e) = (mb.start as usize, mb.end as usize);
-        let mut i = s;
-        while i < e {
-            let first = if gone[i] { None } else { zero_pair(&insts[i]) };
-            let Some((rn, off0)) = first.filter(|&(_, off)| off % 16 == 0) else {
-                i += 1;
-                continue;
-            };
-            let mut run: SmallVec<[usize; 16]> = SmallVec::new();
-            run.push(i);
-            let mut j = i + 1;
-            while j < e {
-                if !gone[j] {
-                    if !off0.checked_add(16 * run.len() as i64).is_some_and(|off| zero_pair(&insts[j]) == Some((rn, off))) {
-                        break;
-                    }
-                    run.push(j);
-                }
-                j += 1;
-            }
-            let n = run.len();
-            if n >= 4 {
-                let z = Reg::vreg(VReg(vreg_class.len() as u32));
-                vreg_class.push(RegClass::Vector);
-                insts[run[0]] = MInst::VecLoadConst { rd: z, bits: [0, 0] };
-                for k in 0..n / 2 {
-                    insts[run[1 + k]] = MInst::StorePair { op: StoreOp::Q128, rt1: z, rt2: z, mem: AMode::RegOff { rn, off: off0 + 32 * k as i64 } };
-                }
-                let mut used = 1 + n / 2;
-                if n % 2 == 1 {
-                    insts[run[used]] = MInst::StorePair { op: StoreOp::X64, rt1: zr(), rt2: zr(), mem: AMode::RegOff { rn, off: off0 + 16 * (n as i64 - 1) } };
-                    used += 1;
-                }
-                for &q in &run[used..] {
-                    gone[q] = true;
-                }
-                any = true;
-            }
-            i = j;
-        }
-    }
+    any |= zero_q_runs(insts, mblocks, gone, vreg_class, infos);
     if !any {
         return;
     }
@@ -4015,6 +3968,185 @@ fn pair_accesses(
         mb.end = w as u32;
     }
     insts.truncate(w);
+}
+
+/// A `stp xzr, xzr` off a register, a stack slot or the outgoing
+/// argument area at an offset that is a multiple of 16 (so a `stp q` there
+/// is encodable: a slot holding one is 16-byte aligned, see
+/// `emit::layout_frame`).
+fn zero_q_pair(mi: &MInst) -> Option<(ZeroBase, i64)> {
+    let MInst::StorePair { op: StoreOp::X64, rt1, rt2, mem } = *mi else { return None };
+    if rt1 != zr() || rt2 != zr() {
+        return None;
+    }
+    let (base, off) = match mem {
+        AMode::RegOff { rn, off } if (-1024..=992).contains(&off) => (ZeroBase::Reg(rn), off),
+        AMode::Slot { slot, off } if off >= 0 => (ZeroBase::Slot(slot), off),
+        AMode::OutArg { off } if (0..=992).contains(&off) => (ZeroBase::Out, off),
+        _ => return None,
+    };
+    (off % 16 == 0).then_some((base, off))
+}
+
+/// Runs of `stp xzr, xzr` over adjacent 16-byte chunks of one base (the
+/// merged field stores of a struct literal) become `stp q` of a zeroed
+/// vector register: 32 bytes per instruction instead of 16. The `stp`s of
+/// a run need not be next to each other nor in address order: the run
+/// spans instructions that do not see memory and do not redefine the base,
+/// stores of zero (which commute with the run's), and stores surely apart
+/// from every byte of the run (`disjoint`), so each of its chunks may be
+/// written anywhere between its first and last store (the `stp q`s take the
+/// first places). Loads end a run: one that faults must not see later
+/// stores done. One zeroed register serves
+/// every run of a block up to a call (which clobbers it), and is set up
+/// only when that saves an instruction overall: a run of `n` chunks saves
+/// `n / 2`, the `movi` costs one. An odd chunk stays a `stp xzr`.
+/// `FORGE_NO_NARROW_PEEPHOLE=1` turns it off.
+fn zero_q_runs(insts: &mut [MInst], mblocks: &[MBlock], gone: &mut [bool], vreg_class: &mut Vec<RegClass>, infos: &[CallInfo]) -> bool {
+    const WINDOW: usize = 24;
+    if !crate::narrow_peephole() {
+        return false;
+    }
+    // A run: its base, the positions of its stores (ascending) and its
+    // lowest offset; the chunks are at `off0 + 16 * k`.
+    struct Run {
+        base: ZeroBase,
+        pos: SmallVec<[usize; 8]>,
+        off0: i64,
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    let mut claimed = vec![false; insts.len()];
+    let mut found: SmallVec<[(usize, i64); 16]> = SmallVec::new();
+    let mut any = false;
+    for mb in mblocks.iter() {
+        let (s, e) = (mb.start as usize, mb.end as usize);
+        runs.clear();
+        // The runs of each stretch between calls.
+        let mut seg_start = 0;
+        let mut i = s;
+        let flush = |runs: &mut Vec<Run>, from: usize, insts: &mut [MInst], gone: &mut [bool], vreg_class: &mut Vec<RegClass>| -> bool {
+            let seg = &runs[from..];
+            let saved: usize = seg.iter().map(|r| r.pos.len() / 2).sum();
+            if saved < 2 {
+                return false;
+            }
+            let z = Reg::vreg(VReg(vreg_class.len() as u32));
+            vreg_class.push(RegClass::Vector);
+            let mut first = true;
+            for r in seg {
+                let n = r.pos.len();
+                if n < 2 {
+                    continue;
+                }
+                let mut slots = r.pos.iter().copied();
+                if first {
+                    insts[slots.next().unwrap()] = MInst::VecLoadConst { rd: z, bits: [0, 0] };
+                    first = false;
+                }
+                for k in 0..n / 2 {
+                    insts[slots.next().unwrap()] = MInst::StorePair { op: StoreOp::Q128, rt1: z, rt2: z, mem: r.base.amode(r.off0 + 32 * k as i64) };
+                }
+                if n % 2 == 1 {
+                    insts[slots.next().unwrap()] = MInst::StorePair { op: StoreOp::X64, rt1: zr(), rt2: zr(), mem: r.base.amode(r.off0 + 16 * (n as i64 - 1)) };
+                }
+                for p in slots {
+                    gone[p] = true;
+                }
+            }
+            true
+        };
+        while i < e {
+            if gone[i] {
+                i += 1;
+                continue;
+            }
+            if insts[i].is_call() || insts[i].clobbers(infos).is_some() {
+                any |= flush(&mut runs, seg_start, insts, gone, vreg_class);
+                seg_start = runs.len();
+                i += 1;
+                continue;
+            }
+            let Some((base, off)) = (if claimed[i] { None } else { zero_q_pair(&insts[i]) }) else {
+                i += 1;
+                continue;
+            };
+            // Gather the `stp xzr` of `base` that may move up to `i`, and
+            // the other stores they pass.
+            found.clear();
+            found.push((i, off));
+            let mut passed: SmallVec<[(usize, AMode, i64); 8]> = SmallVec::new();
+            let mut j = i + 1;
+            while j < e && j < i + WINDOW {
+                if gone[j] || claimed[j] {
+                    j += 1;
+                    continue;
+                }
+                let mi = insts[j];
+                if let Some((b, o)) = zero_q_pair(&mi)
+                    && b == base
+                {
+                    found.push((j, o));
+                    j += 1;
+                    continue;
+                }
+                if mi.is_call() || mi.clobbers(infos).is_some() {
+                    break;
+                }
+                match mem_effect(&mi) {
+                    0 => {}
+                    // Stores of zero commute with the run's.
+                    _ if zero_store(&mi).is_some() => {}
+                    _ => match (mi, access_of(&mi)) {
+                        (MInst::Store { .. } | MInst::StorePair { .. }, Some((m, n))) if passed.len() < 8 => passed.push((j, m, n)),
+                        _ => break,
+                    },
+                }
+                let mut redefines = false;
+                let mut m2 = mi;
+                m2.visit_operands(infos, &mut |r, k| {
+                    if !matches!(k, OperandKind::Use) && ZeroBase::Reg(*r) == base {
+                        redefines = true;
+                    }
+                });
+                if redefines {
+                    break;
+                }
+                j += 1;
+            }
+            // The chunks around the first store's, contiguous. Each is then
+            // written anywhere between the first and the last store of the
+            // run: the stores passed there must be apart from them all
+            // (else end the run before the first that is not).
+            let (mut lo, mut hi);
+            loop {
+                (lo, hi) = (off, off);
+                while found.iter().any(|&(_, o)| Some(o) == lo.checked_sub(16)) {
+                    lo -= 16;
+                }
+                while found.iter().any(|&(_, o)| Some(o) == hi.checked_add(16)) {
+                    hi += 16;
+                }
+                found.retain(|&mut (_, o)| (lo..=hi).contains(&o));
+                let last = found.last().map_or(i, |&(p, _)| p);
+                let clash = passed.iter().find(|&&(p, m, n)| p < last && !(lo..=hi).step_by(16).all(|o| disjoint(base.amode(o), 16, m, n)));
+                match clash {
+                    Some(&(p, ..)) => found.retain(|&mut (q, _)| q < p),
+                    None => break,
+                }
+            }
+            let n = ((hi - lo) / 16 + 1) as usize;
+            // (Two stores of one chunk: left alone.)
+            if n >= 2 && found.len() == n {
+                for &(p, _) in found.iter() {
+                    claimed[p] = true;
+                }
+                runs.push(Run { base, pos: found.iter().map(|&(p, _)| p).collect(), off0: lo });
+            }
+            i += 1;
+        }
+        any |= flush(&mut runs, seg_start, insts, gone, vreg_class);
+    }
+    any
 }
 
 /// Loop rotation by block placement: for a loop `H: brif c, body, exit;
@@ -4468,5 +4600,130 @@ mod pair_tests {
         // The first load's destination is the second's base.
         let block = [load(base, at(base, 0)), load(b, at(base, 8))];
         assert_eq!(paired(&block), block);
+    }
+
+    fn zpair(mem: AMode) -> MInst {
+        MInst::StorePair { op: StoreOp::X64, rt1: zr(), rt2: zr(), mem }
+    }
+
+    fn qpair(z: Reg, mem: AMode) -> MInst {
+        MInst::StorePair { op: StoreOp::Q128, rt1: z, rt2: z, mem }
+    }
+
+    /// `paired` with one call description, for blocks with calls.
+    fn paired_calls(block: &[MInst]) -> Vec<MInst> {
+        let mut insts = block.to_vec();
+        let mut mblocks = [MBlock { start: 0, end: insts.len() as u32, ..Default::default() }];
+        let mut vreg_class = vec![RegClass::Int; 8];
+        pair_accesses(&mut insts, &mut mblocks, &mut Vec::new(), &mut vreg_class, &[CallInfo::default()]);
+        insts
+    }
+
+    /// The zeroed register `out` sets up first.
+    fn zeroed(out: &[MInst]) -> Reg {
+        match out[0] {
+            MInst::VecLoadConst { rd, bits: [0, 0] } => rd,
+            ref m => panic!("{m:?} in {out:?}"),
+        }
+    }
+
+    #[test]
+    fn zero_pair_runs_become_q_pairs() {
+        let base = virt(0);
+        let six: Vec<MInst> = (0..6).map(|k| zpair(at(base, 32 + 16 * k))).collect();
+        let out = paired(&six);
+        let z = zeroed(&out);
+        assert_eq!(&out[1..], [32, 64, 96].map(|off| qpair(z, at(base, off))));
+        // An odd chunk stays a `stp xzr`; slots and outgoing arguments too.
+        for mem in [|o| at(virt(0), o), |o| AMode::Slot { slot: 2, off: o }, |o| AMode::OutArg { off: o }] {
+            let five: Vec<MInst> = (0..5).map(|k| zpair(mem(16 * k))).collect();
+            let out = paired(&five);
+            let z = zeroed(&out);
+            assert_eq!(&out[1..], [qpair(z, mem(0)), qpair(z, mem(32)), zpair(mem(64))]);
+        }
+    }
+
+    #[test]
+    fn zero_pair_runs_gather_across_other_work_in_any_order() {
+        let [base, a, b, x] = [0, 1, 2, 3].map(virt);
+        // Out of address order, past arithmetic, a store elsewhere and a
+        // zero store of another base: the `stp q`s take the first places.
+        let block = [zpair(at(base, 32)), inc(x, a), zpair(at(base, 0)), store(b, at(base, 64)), zpair(at(x, 0)), zpair(at(base, 48)), zpair(at(base, 16))];
+        let out = paired(&block);
+        let z = zeroed(&out);
+        assert_eq!(&out[1..], [inc(x, a), qpair(z, at(base, 0)), store(b, at(base, 64)), zpair(at(x, 0)), qpair(z, at(base, 32))]);
+    }
+
+    #[test]
+    fn short_zero_pair_runs_share_one_register_or_stay() {
+        let [p, q] = [0, 1].map(virt);
+        let two = |r: Reg| [zpair(at(r, 0)), zpair(at(r, 16))];
+        // One run of two chunks alone: `movi` + `stp q` saves nothing.
+        assert_eq!(paired(&two(p)), two(p));
+        // Two: one `movi` for both.
+        let out = paired(&[two(p), two(q)].concat());
+        let z = zeroed(&out);
+        assert_eq!(&out[1..], [qpair(z, at(p, 0)), qpair(z, at(q, 0))]);
+        // A call between clobbers the register: each run is alone.
+        let call = MInst::Call { target: RelocTarget::Func(FuncId(0)), info: 0 };
+        let block = [&two(p)[..], &[call], &two(q)].concat();
+        assert_eq!(paired_calls(&block), block);
+    }
+
+    #[test]
+    fn zero_pair_runs_stop_at_loads_barriers_aliasing_stores_and_new_bases() {
+        let [base, a, x] = [0, 1, 2].map(virt);
+        let run = |mid: MInst| [zpair(at(base, 0)), zpair(at(base, 16)), mid, zpair(at(base, 32)), zpair(at(base, 48))];
+        // The bytes of `base` zeroed before and after `mid` in `out`.
+        let sides = |out: &[MInst], mid: MInst| {
+            let k = out.iter().position(|&m| m == mid).unwrap();
+            let bytes = |part: &[MInst]| {
+                let mut v: Vec<(i64, i64)> = part
+                    .iter()
+                    .filter_map(|m| match *m {
+                        MInst::StorePair { op, mem: AMode::RegOff { rn, off }, .. } if rn == base => Some((off, off + (2 << op.log2()))),
+                        _ => None,
+                    })
+                    .collect();
+                v.sort();
+                v
+            };
+            (bytes(&out[..k]), bytes(&out[k + 1..]))
+        };
+        let call = MInst::Call { target: RelocTarget::Func(FuncId(0)), info: 0 };
+        for mid in [
+            // Any load (one that faults must not see later stores done).
+            load(a, at(x, 0)),
+            load(a, at(base, 128)),
+            // Volatile accesses sit between barriers.
+            MInst::CompilerBarrier,
+            MInst::Fence { ld: false },
+            // A store that may overlap.
+            store(a, at(base, 40)),
+            store(a, at(x, 0)),
+            // The base changes.
+            inc(base, a),
+            call,
+        ] {
+            let out = paired_calls(&run(mid));
+            // No store crosses it (each side may still become one `stp q`
+            // of a register both share).
+            let (before, after) = sides(&out, mid);
+            let span = |v: &[(i64, i64)]| (v[0].0, v[v.len() - 1].1, v.windows(2).all(|w| w[0].1 == w[1].0));
+            assert_eq!((span(&before), span(&after)), ((0, 32, true), (32, 64, true)), "{mid:?}: {out:?}");
+        }
+        // A call between: each half stays as it was (alone, a run of two
+        // chunks saves nothing).
+        assert_eq!(paired_calls(&run(call)), run(call));
+        // Chunks that are not adjacent or not 16-byte aligned stay.
+        for offs in [[0, 32, 64, 96], [8, 24, 40, 56]] {
+            let block = offs.map(|o| zpair(at(base, o)));
+            assert_eq!(paired(&block), block, "{offs:?}");
+        }
+        // Two stores of one chunk: a run holds one of them.
+        let block = [zpair(at(base, 0)), zpair(at(base, 16)), zpair(at(base, 0)), zpair(at(base, 32)), zpair(at(base, 48))];
+        let out = paired(&block);
+        let z = zeroed(&out[1..]);
+        assert_eq!(out, [zpair(at(base, 0)), MInst::VecLoadConst { rd: z, bits: [0, 0] }, qpair(z, at(base, 0)), qpair(z, at(base, 32))]);
     }
 }
