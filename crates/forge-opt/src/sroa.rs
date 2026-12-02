@@ -44,6 +44,15 @@ const MAX_MEMOP_EXPAND: u64 = 128;
 /// `MAX_SLOT_STORE_BACKS` stay in memory.
 const MAX_STORE_BACKS: usize = 4096;
 const MAX_STORE_BACKS_PER_INST: usize = 16;
+
+/// Block params are indexed by `u16`: each promoted variable may add one
+/// param to a join block, so the promoted variables of a function plus the
+/// params a block already has must stay within `u16::MAX`. Past that, the
+/// remaining slots stay in memory.
+fn fits_param_budget(existing_max: usize, promoted: usize, new: usize) -> bool {
+    existing_max + promoted + new <= u16::MAX as usize
+}
+
 const MAX_SLOT_STORE_BACKS: usize = 32;
 /// Field stores on the unwind edges entering a slot's escaped region (the
 /// same bound, over the edges that lead to cleanup code) a slot may need
@@ -601,6 +610,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         }
     }
     let over_budget = total > MAX_STORE_BACKS.max(MAX_STORE_BACKS_PER_INST * f.insts.len());
+    let max_params = (0..f.blocks.len()).map(|b| f.block_params(Block::new(b)).len()).max().unwrap_or(0);
     for (si, su) in an.slots.iter().enumerate() {
         if su.bad || !su.memops.is_empty() || su.accesses.is_empty() {
             continue;
@@ -624,6 +634,9 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
             if su.accesses.iter().all(|a| analysis.li().block_loop[a.block.index()].is_none()) {
                 continue;
             }
+        }
+        if !fits_param_budget(max_params, var_ty.len(), fields.len()) {
+            continue;
         }
         let base = var_ty.len() as u32;
         var_ty.extend(fields.iter().map(|fl| fl.ty));
@@ -1090,6 +1103,15 @@ fn insert_bits(f: &mut Function, out: &mut Vec<Inst>, old: Value, val: Value, sh
 mod tests {
     use super::*;
     use forge_interp::{Val, run_outcome};
+
+    #[test]
+    fn param_budget_keeps_slots_in_memory_near_u16_max() {
+        assert!(fits_param_budget(0, 0, 4));
+        assert!(fits_param_budget(u16::MAX as usize - 4, 0, 4));
+        assert!(!fits_param_budget(u16::MAX as usize - 3, 0, 4));
+        assert!(!fits_param_budget(u16::MAX as usize, 0, 1));
+        assert!(!fits_param_budget(10, u16::MAX as usize - 10, 1));
+    }
 
     fn scalarize(src: &str) -> (Module, Module, FuncId) {
         let before = forge_ir::parse::parse_module(src).unwrap();

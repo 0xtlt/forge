@@ -123,7 +123,7 @@ impl Function {
     }
 
     pub fn append_block_param(&mut self, block: Block, ty: Type) -> Value {
-        let idx = self.blocks[block.index()].params.len() as u16;
+        let idx = u16::try_from(self.blocks[block.index()].params.len()).expect("block parameter count exceeds u16::MAX");
         let v = self.make_value(ty, ValueDef::Param(block, idx));
         self.blocks[block.index()].params.push(v);
         v
@@ -153,7 +153,7 @@ impl Function {
         let mut out = SmallVec::new();
         for (i, v) in params.into_iter().enumerate() {
             if keep[i] {
-                self.values[v.index()].def = ValueDef::Param(block, out.len() as u16);
+                self.values[v.index()].def = ValueDef::Param(block, u16::try_from(out.len()).expect("block parameter count exceeds u16::MAX"));
                 out.push(v);
             }
         }
@@ -636,5 +636,22 @@ impl Function {
     /// Rough size estimate used by inlining heuristics.
     pub fn size_estimate(&self) -> usize {
         self.num_live_insts()
+    }
+}
+
+#[cfg(test)]
+mod block_param_limit_tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "block parameter count exceeds u16::MAX")]
+    fn append_block_param_panics_instead_of_wrapping() {
+        let mut f = Function::default();
+        let b = f.append_block();
+        for i in 0..=u16::MAX as usize {
+            let v = f.append_block_param(b, Type::I32);
+            assert_eq!(f.values[v.index()].def, ValueDef::Param(b, i as u16));
+        }
+        f.append_block_param(b, Type::I32);
     }
 }
