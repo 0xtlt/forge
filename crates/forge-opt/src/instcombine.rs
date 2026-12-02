@@ -243,6 +243,15 @@ fn find_ord_param(f: &Function, entry: Option<Block>, incoming: &mut Option<Inco
         if edges.is_empty() || edges.iter().any(|&(t, _)| matches!(f.inst(t), InstData::Invoke { .. })) {
             continue;
         }
+        // Two switches sharing one SwitchRef share its edge argument lists;
+        // inserting predecessor-local compares would violate SSA dominance.
+        let shared_switch = edges.iter().enumerate().any(|(i, &(t1, _))| {
+            let InstData::Switch { table: s1, .. } = *f.inst(t1) else { return false };
+            edges[i + 1..].iter().any(|&(t2, _)| t2 != t1 && matches!(*f.inst(t2), InstData::Switch { table: s2, .. } if s2 == s1))
+        });
+        if shared_switch {
+            continue;
+        }
         for (pi, &p) in f.block_params(b).iter().enumerate() {
             let ty = f.value_type(p);
             if !ty.is_int() {
