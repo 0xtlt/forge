@@ -31,6 +31,7 @@ mod native_cache;
 #[cfg(unix)]
 mod native_objects;
 mod power;
+mod private_tmp;
 mod scheduler;
 mod sha256;
 mod store;
@@ -160,10 +161,12 @@ fn run(a: Args) -> Result<(), String> {
             let m = load(&input)?;
             let obj = forge::compile_module(m, &options(&a)).map_err(|e| e.to_string())?;
             let od = objdump().ok_or("llvm-objdump not found")?;
-            let tmp = std::env::temp_dir().join(format!("forge-disasm-{}.o", std::process::id()));
-            std::fs::write(&tmp, obj).map_err(|e| e.to_string())?;
-            let result = Command::new(od).args(["-d", "-r", "--no-show-raw-insn"]).arg(&tmp).output();
-            let _ = std::fs::remove_file(&tmp);
+            // In a fresh private directory: a path in a shared `/tmp` could
+            // be a symlink planted by another user. Removed on drop.
+            let dir = private_tmp::PrivateDir::new("disasm").map_err(|e| e.to_string())?;
+            dir.create_file("out.o").and_then(|mut f| std::io::Write::write_all(&mut f, &obj)).map_err(|e| e.to_string())?;
+            let result = Command::new(od).args(["-d", "-r", "--no-show-raw-insn"]).arg(dir.path().join("out.o")).output();
+            drop(dir);
             let o = result.map_err(|e| e.to_string())?;
             if !o.status.success() { return Err(String::from_utf8_lossy(&o.stderr).into_owned()); }
             print!("{}", String::from_utf8_lossy(&o.stdout));

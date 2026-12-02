@@ -600,6 +600,9 @@ mod broker {
     #[derive(Debug)]
     pub struct Broker {
         pub fifo: PathBuf,
+        /// The private directory of `fifo` in a shared temporary directory,
+        /// removed after it.
+        _tmp: Option<crate::private_tmp::PrivateDir>,
         /// Whose files rustc shares: it uses the slots its threads run on.
         pub scheduler: Arc<Scheduler>,
         over: Arc<(Mutex<bool>, Condvar)>,
@@ -624,12 +627,19 @@ mod broker {
             // The path is a word of `CARGO_MAKEFLAGS`.
             let usable = |dir: &Path| dir.to_str().is_some_and(|d| !d.contains(char::is_whitespace));
             let home = scheduler.build.as_ref().map(|b| b.dir.clone()).filter(|dir| usable(dir));
-            let dir = home.or_else(|| Some(std::env::temp_dir()).filter(|dir| usable(dir)))?;
-            let fifo = dir.join(if dir == std::env::temp_dir() { format!("forge-{name}") } else { name });
+            let (fifo, tmp) = match home {
+                Some(dir) => (dir.join(name), None),
+                // Not at a predictable path of a shared `/tmp`, where another
+                // user could have put a symlink or a FIFO of their own.
+                None => {
+                    let tmp = crate::private_tmp::PrivateDir::new("jobserver").ok().filter(|tmp| usable(tmp.path()))?;
+                    (tmp.path().join(name), Some(tmp))
+                }
+            };
             let _ = fs::remove_file(&fifo);
             let file = make_fifo(&fifo).ok()?;
             let over = Arc::new((Mutex::new(false), Condvar::new()));
-            let mut broker = Broker { fifo, scheduler: scheduler.clone(), over: over.clone(), thread: None };
+            let mut broker = Broker { fifo, _tmp: tmp, scheduler: scheduler.clone(), over: over.clone(), thread: None };
             let max = scheduler.build.as_ref().map_or(scheduler.machine.n, |b| b.n.min(scheduler.machine.n)) - 1;
             if max > 0 {
                 broker.thread = Some(std::thread::Builder::new().spawn(move || serve(&scheduler, file, max, &over)).ok()?);
@@ -728,6 +738,25 @@ mod broker {
             assert!(other.try_acquire().unwrap().is_none());
             drop((all, build));
             assert_eq!(fs::read_dir(dir.join("builds")).unwrap().count(), 0);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn without_a_build_the_fifo_is_in_a_private_directory_removed_after_it() {
+            use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+            let dir = crate::store::test_dir("scheduler-broker-tmp");
+            fs::create_dir_all(dir.join("slots")).unwrap();
+            let scheduler = Scheduler::new(&dir, 2, None);
+            let broker = Broker::start(&scheduler).unwrap();
+            let private = broker.fifo.parent().unwrap().to_path_buf();
+            assert_ne!(private, std::env::temp_dir());
+            assert!(private.starts_with(std::env::temp_dir()));
+            let meta = fs::symlink_metadata(&private).unwrap();
+            assert!(meta.is_dir());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+            assert!(fs::symlink_metadata(&broker.fifo).unwrap().file_type().is_fifo());
+            drop(broker);
+            assert!(!private.exists());
             fs::remove_dir_all(dir).unwrap();
         }
     }
