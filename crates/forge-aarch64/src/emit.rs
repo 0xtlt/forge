@@ -1538,8 +1538,10 @@ fn ccmp_of(w: u32) -> Option<u32> {
 /// of a `cbz` / `tbz` and the way of a `b` that `jump` knows the target
 /// of (NONE: out of the function, a tail call), for 64 instructions in
 /// all; another branch, an instruction not known here or the end of the
-/// code says no. A call, a return or a trap says yes (NZCV does not
-/// survive a call).
+/// code says no. A call `jump` knows to be one (a `bl` with a call
+/// relocation: NONE), a return or a trap says yes (NZCV does not survive a
+/// call). Any other `bl` (local code, which may read the flags) and every
+/// `blr` say no.
 fn flags_dead_at(code: &[u8], at: u32, jump: impl Fn(u32) -> Option<u32>) -> bool {
     fn dead(code: &[u8], mut p: u32, jump: &dyn Fn(u32) -> Option<u32>, budget: &mut u32) -> bool {
         loop {
@@ -1548,9 +1550,15 @@ fn flags_dead_at(code: &[u8], at: u32, jump: impl Fn(u32) -> Option<u32>) -> boo
             }
             *budget -= 1;
             let Some(w) = word_at(code, p) else { return false };
-            if w & 0xfc00_0000 == 0x9400_0000 // bl
-                || w & 0xffff_fc1f == 0xd63f_0000 // blr
-                || w & 0xffff_fc1f == 0xd65f_0000 // ret
+            if w & 0xfc00_0000 == 0x9400_0000 {
+                // bl: a call only with a call relocation.
+                return jump(p) == Some(NONE);
+            }
+            if w & 0xffff_fc1f == 0xd63f_0000 {
+                // blr: not known to be a call.
+                return false;
+            }
+            if w & 0xffff_fc1f == 0xd65f_0000 // ret
                 || w & 0xffe0_001f == 0xd420_0000 // brk
             {
                 return true;
@@ -1639,10 +1647,10 @@ fn flags_dead_at(code: &[u8], at: u32, jump: impl Fn(u32) -> Option<u32>) -> boo
 ///     b.lo L                     1:
 /// 1:
 /// ```
-/// The blocks the branches go to have two predecessors or are entered
-/// with the flags of the second compare, as before: no code relies on the
-/// flags of the first compare there. Nothing else leads to the compare or
-/// to the second branch.
+/// The block the first branch goes to is now entered with the NZCV of
+/// the `ccmp` on that way: its code must set the flags before it reads
+/// them ([`flags_dead_at`]). Nothing else leads to the compare or to the
+/// second branch.
 ///
 /// With `guards`, also a loop guard whose second branch goes back and
 /// whose first one leaves the loop where a `b` after the second one goes:
@@ -1703,7 +1711,9 @@ fn fuse_ccmp(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &m
             }
             for r in ec.relocs.iter() {
                 state[r.offset as usize / 4] |= 3;
-                relocs.push(r.offset);
+                if r.kind == RelocKind::Arm64Call26 {
+                    relocs.push(r.offset);
+                }
             }
             relocs.sort_unstable();
             for &(_, pad, _) in ec.call_sites.iter() {
@@ -1728,19 +1738,22 @@ fn fuse_ccmp(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &m
             let f = *ec.fixups.get(b as usize)?;
             (matches!(f.kind, FixKind::B26 | FixKind::B26At) && word(&ec.code, f.at) & 0xfc00_0000 == 0x1400_0000).then(|| f.target(ec))?
         };
-        // Where a `b` goes, for `flags_dead_at` (NONE: a tail call).
+        // Where a `b` goes, for `flags_dead_at` (NONE: a tail call, or a
+        // `bl` that is a call).
         let jump = |p: u32| match *fix_at.get(p as usize / 4)? {
             NONE => relocs.binary_search(&p).is_ok().then_some(NONE),
             q => ec.fixups.get(q as usize)?.target(ec),
         };
         let nzcv = if tc == tj {
             NZCV_TRUE[c2 as usize]
-        } else if tc == j.at + 4 || (guards && tj <= cat && exit_jump() == Some(tc) && flags_dead_at(&ec.code, tc, jump)) {
+        } else if tc == j.at + 4 || (guards && tj <= cat && exit_jump() == Some(tc)) {
             NZCV_TRUE[(c2 ^ 1) as usize]
         } else {
             continue;
         };
-        if state[c.at as usize / 4 + 1] != 0 || state[j.at as usize / 4] & 4 != 0 {
+        // When the first condition holds, the code at `tc` is entered with
+        // the made-up NZCV: it must set the flags before it reads them.
+        if state[c.at as usize / 4 + 1] != 0 || state[j.at as usize / 4] & 4 != 0 || !flags_dead_at(&ec.code, tc, jump) {
             continue;
         }
         let new = cc | (c1 ^ 1) << 12 | nzcv;
@@ -1835,7 +1848,7 @@ fn fuse_ccmp_guards(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
         }
     }
     // The offsets of the relocations (a `b` with one is a tail call).
-    let mut relocs: Vec<u32> = ec.relocs.iter().map(|r| r.offset).collect();
+    let mut relocs: Vec<u32> = ec.relocs.iter().filter(|r| r.kind == RelocKind::Arm64Call26).map(|r| r.offset).collect();
     relocs.sort_unstable();
     state.clear();
     state.resize(n, 0);

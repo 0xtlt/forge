@@ -102,3 +102,66 @@ fn guards_stay_when_the_exit_reads_the_flags() {
         assert_eq!(w.iter().filter(|&&w| is_ccmp(w)).count(), 1, "{w:08x?}");
     }
 }
+
+/// `cmp x0, x2; b.hs X; cmp x0, x1; b.<c2> L` with `X` the exit, placed
+/// right after the second branch (`tj`: false) or where both branches go
+/// (`tj`: true); `L` returns `x0 + 100`.
+fn two_branches(tj: bool, c2: Cond, exit: &[MInst]) -> Vec<u32> {
+    let mut out = exit.to_vec();
+    out.push(RET);
+    let other = [add_imm(0, 0, 100), RET];
+    let (x, l) = if tj { (3, 3) } else { (2, 3) };
+    // (4 to 6: the critical edges, split.)
+    let blocks: [&[MInst]; 7] = [
+        &[cmp(0, 2), br(Cond::Hs, 4, 1)],
+        &[cmp(0, 1), br(c2, 5, 6)],
+        if tj { &other } else { &out },
+        if tj { &out } else { &other },
+        &[MInst::Jump { target: x }],
+        &[MInst::Jump { target: l }],
+        &[MInst::Jump { target: 2 }],
+    ];
+    emit(&blocks)
+}
+
+fn raw(enc: u32) -> MInst {
+    MInst::Raw { enc, regs: [xr(0); 4], shifts: [0; 4], n: 0, ndef: 0, tied: 0 }
+}
+
+#[test]
+fn two_branches_stay_when_the_block_they_share_reads_the_flags() {
+    // `cmp x0, x2; b.hs X; cmp x0, x1; b.eq L; X: cinc x0, x0, eq; ret`:
+    // with x0 = x2 = 1, `b.hs` is taken with Z set and the result is 2; a
+    // `ccmp` would enter X with its made-up NZCV (Z clear) and return 1.
+    let cinc = |c: Cond| MInst::CSel { op: CselOp::Csinc, sz: Size::X, cond: c, rd: xr(0), rn: xr(0), rm: xr(0) };
+    let near = two_branches(false, Cond::Eq, &[cinc(Cond::Ne)]);
+    none_fused(&near);
+    // Both branches to X, `cinc x0, x0, lo`: x0 = x2 = 1 sets C (1), the
+    // NZCV that makes `eq` true clears it (2).
+    let both = two_branches(true, Cond::Eq, &[cinc(Cond::Hs)]);
+    none_fused(&both);
+    // Setting the flags first is fine.
+    let w = two_branches(false, Cond::Eq, &[cmp(0, 3), cinc(Cond::Ne)]);
+    assert_eq!(w.iter().filter(|&&w| is_ccmp(w)).count(), 1, "{w:08x?}");
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        assert_eq!(Jit::new(&near).call([1, 5, 1, 0]), 2, "{near:08x?}");
+        assert_eq!(Jit::new(&both).call([1, 5, 1, 0]), 1, "{both:08x?}");
+    }
+}
+
+#[test]
+fn guards_stay_when_the_exit_calls_local_code_that_reads_the_flags() {
+    // mov x9, x30; bl .+12; mov x30, x9; ret; cset x0, eq; ret: no call
+    // relocation on the `bl`, so the code it reaches reads the incoming Z.
+    let exit: Vec<MInst> = [0xaa1e_03e9, 0x9400_0003, 0xaa09_03fe, 0xd65f_03c0, 0x9a9f_17e0].into_iter().map(raw).collect();
+    for far in [false, true] {
+        none_fused(&rotated(far, Cond::Lo, Cond::Eq, cmp(0, 1), &exit));
+        none_fused(&adjacent(far, Cond::Hs, Cond::Eq, cmp(0, 1), &exit));
+    }
+    let near = two_branches(false, Cond::Eq, &exit);
+    none_fused(&near);
+    // x0 = x2 = 1: `b.hs` taken with Z set, the local code returns 1.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    assert_eq!(Jit::new(&near).call([1, 5, 1, 0]), 1, "{near:08x?}");
+}
