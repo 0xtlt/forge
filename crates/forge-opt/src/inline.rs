@@ -230,6 +230,11 @@ struct ModInfo {
     footprint: bool,
     /// Large shared copies need a benefit (see [`BENEFIT_COST`]).
     benefit: bool,
+    /// The tighter few-site limits (see [`O3_FEW_SITES`]); with
+    /// `FORGE_NO_FEW_SITES_LIMIT=1`, the older `O3_FEW_SITES_WIDE` ones.
+    few_limit: bool,
+    /// Mid-size few-site copies need a benefit (see [`FEW_BENEFIT_COST`]).
+    few_gate: bool,
 }
 
 struct Done {
@@ -752,7 +757,9 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         && crate::options().inline_threshold.is_none();
     let footprint = level >= OptLevel::O3 && crate::options().inline_footprint && crate::options().inline_threshold.is_none();
     let benefit = level >= OptLevel::O3 && crate::options().inline_benefit && crate::options().inline_threshold.is_none();
-    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called, share_callees, footprint, benefit };
+    let few_limit = level >= OptLevel::O3 && crate::options().few_sites_limit;
+    let few_gate = few_limit && crate::options().inline_threshold.is_none();
+    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called, share_callees, footprint, benefit, few_limit, few_gate };
 
     // Dependencies: callees in other SCCs.
     let mut deps = vec![0u32; nf];
@@ -835,7 +842,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let predicate_path = predicate_path_cost(&body);
         let costly_to_duplicate = refine_large_inlining
             && decls.func(fid).inline == InlineHint::None
-            && (2..=O3_FEW_SITES).contains(&info.call_sites[fid.index()])
+            && (2..=if info.few_limit { O3_FEW_SITES } else { O3_FEW_SITES_WIDE }).contains(&info.call_sites[fid.index()])
             && (O3_DUPLICATE_COST..=O3_FEW_THRESHOLD).contains(&cost)
             && predicate_path.is_none()
             && costly_to_duplicate(&body, decls, before_inline.is_some_and(|before| before <= cost / 2));
@@ -1572,9 +1579,10 @@ fn should_inline(
         OptLevel::O1 => 6,
         OptLevel::O2 => O2_THRESHOLD,
         // Cold and large callers still use the separate limits below.
-        OptLevel::O3 if info.call_sites[callee.index()] > O3_FEW_SITES => O3_THRESHOLD,
+        OptLevel::O3 if info.call_sites[callee.index()] > if info.few_limit { O3_FEW_SITES } else { O3_FEW_SITES_WIDE } => O3_THRESHOLD,
         OptLevel::O3 if loop_depth == 0 => O3_FEW_THRESHOLD,
-        OptLevel::O3 => O3_FEW_LOOP_THRESHOLD,
+        OptLevel::O3 if info.few_limit => O3_FEW_LOOP_THRESHOLD,
+        OptLevel::O3 => O3_FEW_LOOP_THRESHOLD_WIDE,
     };
     let base = crate::options().inline_threshold.map_or(base, |t| if level >= OptLevel::O2 { t } else { base });
     let mut threshold = base;
@@ -1693,9 +1701,58 @@ const O3_THRESHOLD: usize = 110;
 /// with 880 everywhere in 10.6% less code (1 178 160 to 1 052 720
 /// bytes), the cycles within 0.4%. 300 outside loops costs that program
 /// 1% of both.
+///
+/// The figures above are for `O3_FEW_SITES_WIDE` and
+/// `O3_FEW_LOOP_THRESHOLD_WIDE`, which `FORGE_NO_FEW_SITES_LIMIT=1`
+/// restores (with [`FEW_BENEFIT_COST`] off). On today's pipeline the
+/// footprint budget and the benefit gate cover most of what the wider
+/// limits bought: `forge build --release`, 4 instead of 8 sites and 165
+/// instead of 250 in loops took realworld's `__text` from 936,944 to
+/// 928,560 bytes for the same instructions and cycles (synbench +832).
 const O3_FEW_THRESHOLD: usize = 400;
-const O3_FEW_LOOP_THRESHOLD: usize = 250;
-const O3_FEW_SITES: u32 = 8;
+const O3_FEW_LOOP_THRESHOLD: usize = 165;
+const O3_FEW_SITES: u32 = 4;
+const O3_FEW_LOOP_THRESHOLD_WIDE: usize = 250;
+const O3_FEW_SITES_WIDE: u32 = 8;
+
+/// The few-site gate (O3): a full copy above `FEW_BENEFIT_COST` (up to
+/// `O3_FEW_THRESHOLD`) of an unhinted callee with 2 to `O3_FEW_SITES`
+/// call sites, outside loops, is taken only when what survives of it
+/// ([`surviving_cost`]: constants that prune it, stack slots that
+/// scalarize, an allocation that meets its release, a resolved callback)
+/// is no more than `FEW_BENEFIT_COST`, else its fast side if that fits,
+/// or a call. Inside loops `O3_FEW_LOOP_THRESHOLD` (165, 247 with the
+/// loop bonus) already keeps copies below what the gate would allow.
+///
+/// Left alone: leaf callees (no call outside cold code, see [`is_leaf`]:
+/// `hash_one::<String>`, SipHash in 190 instructions, kept out of line ran
+/// the hashmap bench program 1.1% more instructions and 2% more cycles),
+/// read-only predicates (`predicate_path`), `#[inline]` and `Always`
+/// callees, moved bodies (one site), forwarding wrappers (callers below
+/// `FOOTPRINT_WRAPPER`, as for the footprint budget), recursive callers
+/// and what they call (their bodies run once per turn of the recursion,
+/// as for `BIG_CALLER`), and cold or cleanup sites.
+///
+/// `forge build --release`, with the narrower few-site limits against the
+/// wider ones (interleaved, 61 runs of realworld, 41 of synbench,
+/// medians): realworld 936,944 → 924,656 bytes (the gate: 928,560 →
+/// 924,656), instructions +0.03%, cycles −0.4%; synbench 753,904 →
+/// 750,768 bytes, instructions +0.1 to +0.5%, cycles the same. Gating leaf
+/// callees too saved 4 KB more on realworld for +0.1% instructions and
+/// +0.5% cycles; a limit of 250 instead of 180 saved less and cost
+/// realworld 1.4% of its cycles. Off with `FORGE_NO_FEW_SITES_LIMIT=1` and
+/// with `FORGE_INLINE_THRESHOLD`.
+const FEW_BENEFIT_COST: usize = LARGE_CALLER_THRESHOLD;
+
+/// `f` calls nothing outside its cold blocks but cold or diverging
+/// functions.
+fn is_leaf(f: &Function, decls: &ModuleDecls) -> bool {
+    !f.layout_insts().any(|(b, i)| match *f.inst(i) {
+        InstData::CallIndirect { .. } => !f.blocks[b.index()].cold,
+        InstData::Call { callee, .. } => !f.blocks[b.index()].cold && !decls.func(callee).cold && !decls.func(callee).noreturn,
+        _ => false,
+    })
+}
 
 /// Consider sharing an unhinted body of at least this cost between sites
 /// outside loops in large callers.
@@ -2531,6 +2588,38 @@ fn inline_into(
                                 cold_tail = choice.is_some();
                             }
                         }
+                    }
+                }
+                // A mid-size few-site copy needs a benefit (see `FEW_BENEFIT_COST`).
+                if info.few_gate
+                    && !gated
+                    && !cold
+                    && !pad
+                    && !ponly
+                    && lvl_depth == 0
+                    && orig_size >= FOOTPRINT_WRAPPER
+                    && choice.is_some_and(|(cost, partial)| !partial && cost > FEW_BENEFIT_COST)
+                    && (2..=O3_FEW_SITES).contains(&info.call_sites[callee.index()])
+                    && matches!(decls.func(callee).inline, InlineHint::None)
+                    && done[callee.index()].get().is_some_and(|d| !is_leaf(&d.body, decls))
+                    && big.get_or_insert_with(|| caller_info(f, fid, decls, info, done)).settled
+                {
+                    let dn = done[callee.index()].get().unwrap();
+                    let (cost, _) = choice.unwrap();
+                    let limit = FEW_BENEFIT_COST;
+                    let benefit = dn.predicate_path.is_some() || {
+                        let known = charged.and_then(|(c, left)| left.filter(|_| c == cost));
+                        let left = known.unwrap_or_else(|| {
+                            let ci = big.as_ref().unwrap();
+                            surviving_cost(f, f.list(args), dn, &consts, cost, ends_meet(dn, ci), decls)
+                        });
+                        if let Some(c) = charged.as_mut().filter(|c| c.0 == cost) {
+                            c.1 = Some(left);
+                        }
+                        left <= limit
+                    };
+                    if !benefit {
+                        choice = dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true));
                     }
                 }
                 // Keep the accepted fast path at a normal call. The whole
@@ -3980,6 +4069,101 @@ block0(x: i64, y: i64):
         let (orig, opt) = optimize_early(&footprint_module());
         assert_eq!(footprint_calls_left(&opt).to_string(), expect.to_string_lossy(), "{opt}");
         check_run(&orig, &opt, "big", &[3, 2]);
+    }
+
+    /// Callees around the few-site limits (see `O3_FEW_SITES`): `six` (a
+    /// cost of about 140, six call sites), `three` (the same body, three
+    /// sites), `looped` (about 260, two sites, both in loops), and for the
+    /// gate (`FEW_BENEFIT_COST`) `plain` (about 220 with a call, three
+    /// sites, nothing known at them), `select` (the same behind a branch on
+    /// a constant) and `leaf` (`plain` without the call).
+    fn few_sites_module() -> String {
+        let mid = chain("v", "x", "y", 70);
+        let large = chain("v", "x", "y", 130);
+        let mut src = format!(
+            "func @six(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{mid}  return v70\n}}\n\
+             func @three(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{}  return v70\n}}\n\
+             func @looped(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{large}  return v130\n}}\n",
+            mid.replacen("bxor", "isub", 1)
+        );
+        let wide = chain("w", "x", "y", 110);
+        src += &format!(
+            "decl @sink(i64) import nounwind\n\
+             func @plain(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{wide}  call @sink(w110)\n  return w110\n}}\n\
+             func @leaf(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{}  return w110\n}}\n\
+             func @select(i64, i64) -> i64 local {{\nblock0(x: i64, mode: i64):\n  brif mode, block1, block2\nblock1:\n  r = iadd x, mode\n  return r\n\
+             block2:\n{}  call @sink(w110)\n  return w110\n}}\n",
+            wide.replacen("bxor", "isub", 1),
+            wide.replace(", y", ", x").replacen("bxor", "iadd", 1)
+        );
+        for k in 0..3 {
+            src += &format!(
+                "func @g{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n{0}  one = iconst.i64 1\n  a = call @plain(g10, y)\n  b = call @select(a, one)\n  return b\n}}\n\
+                 func @h{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n{0}  c = call @leaf(g10, y)\n  return c\n}}\n",
+                // Above `FOOTPRINT_WRAPPER`: not forwarding wrappers. (One
+                // body of about 220 each, within the footprint budget.)
+                chain("g", "x", "y", 10)
+            );
+        }
+        for k in 0..3 {
+            src += &format!("func @c{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  a = call @six(x, y)\n  b = call @six(y, a)\n  c = call @three(b, x)\n  return c\n}}\n");
+        }
+        for k in 0..2 {
+            src += &format!(
+                "func @l{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  one = iconst.i64 1\n  jump block1(x, y)\n\
+                 block1(acc: i64, n: i64):\n  r = call @looped(acc, y)\n  n1 = isub n, one\n  brif n1, block1(r, n1), block2\nblock2:\n  return r\n}}\n"
+            );
+        }
+        src
+    }
+
+    #[test]
+    fn few_site_limit_follows_its_variable() {
+        // The options are read once per process: each case in a child with
+        // the variable set explicitly, whatever the runner inherited.
+        const NAME: &str = "FORGE_NO_FEW_SITES_LIMIT";
+        const CHILD: &str = "FORGE_TEST_FEW_SITES_CHILD";
+        let Some(off) = std::env::var_os(CHILD) else {
+            for value in ["0", "1"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "inline::tests::few_site_limit_follows_its_variable"])
+                    .env_remove("FORGE_INLINE_THRESHOLD")
+                    .env(NAME, value)
+                    .env(CHILD, value)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{value}: {out:?}");
+            }
+            return;
+        };
+        let wide = off == "1";
+        let (orig, opt) = optimize_early(&few_sites_module());
+        for k in 0..3 {
+            let c = format!("c{k}");
+            // Three sites: a few-site callee either way.
+            assert!(!calls(&opt, &c, "three"), "{opt}");
+            // Six: past `O3_FEW_SITES`, within `O3_FEW_SITES_WIDE`.
+            assert_eq!(calls(&opt, &c, "six"), !wide, "{opt}");
+            check_run(&orig, &opt, &c, &[3, 2]);
+        }
+        for k in 0..2 {
+            let l = format!("l{k}");
+            // Past `O3_FEW_LOOP_THRESHOLD` with the loop bonus, within the wide one.
+            assert_eq!(calls(&opt, &l, "looped"), !wide, "{opt}");
+            check_run(&orig, &opt, &l, &[3, 2]);
+        }
+        for k in 0..3 {
+            let g = format!("g{k}");
+            // Nothing survives the gate but a call; with the wide limits
+            // the gate is off.
+            assert_eq!(calls(&opt, &g, "plain"), !wide, "{opt}");
+            // The constant cuts the body down, and a leaf is left alone: a
+            // copy either way.
+            assert!(!calls(&opt, &g, "select"), "{opt}");
+            assert!(!calls(&opt, &format!("h{k}"), "leaf"), "{opt}");
+            check_run(&orig, &opt, &g, &[3, 2]);
+            check_run(&orig, &opt, &format!("h{k}"), &[3, 2]);
+        }
     }
 
     /// Callees the benefit gate (see `BENEFIT_COST`) judges, three call

@@ -8696,13 +8696,19 @@ fn a_large_caller_takes_small_callees_only_outside_its_loops() {
     // before it calls them: only `small` is taken. `helper` is taken by a
     // small caller, in a loop of a large one, by a recursive one, by a
     // large one that the recursive one calls (`leaf`), and by a large one
-    // that has a single call site (it moves into `outer`).
+    // that has a single call site (it moves into `outer`). The last two
+    // call `helper2`, a body of the same size: each has at most
+    // `O3_FEW_SITES`.
     let stores = |n: usize, base: usize| (0..n).map(|k| format!("  store v1, v0+{}\n", 8 * (base + k))).collect::<String>();
     let src = format!(
         r#"
 func @helper(i64, i64) -> i64 local {{
 block0(v0: i64, v1: i64):
 {h}  return v1
+}}
+func @helper2(i64, i64) -> i64 local {{
+block0(v0: i64, v1: i64):
+{h2}  return v1
 }}
 func @small(i64, i64) -> i64 local {{
 block0(v0: i64, v1: i64):
@@ -8745,12 +8751,12 @@ block2:
 }}
 func @leaf(i64, i64) -> i64 export {{
 block0(v0: i64, v1: i64):
-{b}  v2 = call @helper(v0, v1)
+{b}  v2 = call @helper2(v0, v1)
   return v2
 }}
 func @once(i64, i64) -> i64 local {{
 block0(v0: i64, v1: i64):
-{b}  v2 = call @helper(v0, v1)
+{b}  v2 = call @helper2(v0, v1)
   return v2
 }}
 func @outer(i64, i64) -> i64 export {{
@@ -8760,6 +8766,7 @@ block0(v0: i64, v1: i64):
 }}
 "#,
         h = stores(220, 200),
+        h2 = stores(220, 500),
         s = stores(8, 300),
         b = stores(160, 0)
     );
@@ -11824,16 +11831,16 @@ fn late_readonly_match_predicate_inlines_in_probe_loops() {
 
 #[test]
 fn o3_takes_a_mid_size_callee_only_from_few_call_sites() {
-    // `mix` costs about 240. With at most eight call sites, O3 takes it
-    // outside loops and in a loop; with nine it stays a call at each of
-    // them, as it does at O2.
+    // `mix` costs about 170 (below `FEW_BENEFIT_COST`). With at most four
+    // call sites, O3 takes it outside loops and in a loop; with five it
+    // stays a call at each of them, as it does at O2.
     use std::fmt::Write;
     let module = |callers: usize| {
         let mut src = String::from("func @mix(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  v0 = bxor x, y\n");
-        for k in 0..120 {
+        for k in 0..84 {
             writeln!(src, "  a{k} = imul v{k}, y\n  v{} = iadd a{k}, x", k + 1).unwrap();
         }
-        src.push_str("  return v120\n}\n");
+        src.push_str("  return v84\n}\n");
         for k in 0..callers {
             writeln!(src, "func @c{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  k = iconst.i64 {k}\n  z = iadd y, k\n  r = call @mix(x, z)\n  return r\n}}").unwrap();
         }
@@ -11841,17 +11848,17 @@ fn o3_takes_a_mid_size_callee_only_from_few_call_sites() {
         src
     };
     let runs = [("c0", vec![Val::u64(7), Val::u64(3)]), ("c1", vec![Val::u64(5), Val::u64(2)]), ("repeat", vec![Val::u64(7), Val::u64(0)]), ("repeat", vec![Val::u64(7), Val::u64(2)])];
-    let few = module(7);
+    let few = module(3);
     let low = opt(&few, OptLevel::O2, &runs);
     assert_has(&text(&low, "c0"), "call @mix");
     assert_has(&whole(&low, "repeat"), "call @mix");
     let high = opt(&few, OptLevel::O3, &runs);
-    for k in 0..7 {
+    for k in 0..3 {
         assert_not(&text(&high, &format!("c{k}")), "call @mix");
     }
     assert_not(&whole(&high, "repeat"), "call @mix");
-    let many = opt(&module(8), OptLevel::O3, &runs);
-    for k in 0..8 {
+    let many = opt(&module(4), OptLevel::O3, &runs);
+    for k in 0..4 {
         assert_has(&text(&many, &format!("c{k}")), "call @mix");
     }
     assert_has(&whole(&many, "repeat"), "call @mix");

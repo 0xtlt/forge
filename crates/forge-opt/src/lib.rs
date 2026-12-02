@@ -404,6 +404,9 @@ pub(crate) struct Options {
     /// Copies of large shared bodies need a specialization benefit at O3
     /// (default; `FORGE_NO_INLINE_BENEFIT=1` disables).
     pub inline_benefit: bool,
+    /// O3's tighter few-site inlining limits (default;
+    /// `FORGE_NO_FEW_SITES_LIMIT=1` restores the wider ones).
+    pub few_sites_limit: bool,
     steps: [PipelineStep; PASSES.len()],
 }
 
@@ -441,6 +444,7 @@ pub(crate) fn options() -> &'static Options {
             vectorize: env("FORGE_VECTORIZE").is_none_or(|s| s != "0"),
             inline_footprint: env("FORGE_NO_INLINE_FOOTPRINT").is_none_or(|s| s == "0"),
             inline_benefit: env("FORGE_NO_INLINE_BENEFIT").is_none_or(|s| s == "0"),
+            few_sites_limit: env("FORGE_NO_FEW_SITES_LIMIT").is_none_or(|s| s == "0"),
             steps,
         }
     })

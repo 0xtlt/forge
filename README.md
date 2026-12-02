@@ -37,6 +37,11 @@ bodies it copies outside loops against a budget of its own size, see
 `FORGE_NO_INLINE_BENEFIT=1` (at O3, large shared copies on error paths
 and of drop glue and recursive types no longer need a specialization
 benefit, see `BENEFIT_COST` in `crates/forge-opt/src/inline.rs`),
+`FORGE_NO_FEW_SITES_LIMIT=1` (at O3, the wider few-site limits again:
+callees of up to 8 call sites instead of 4 get the larger threshold, 250
+instead of 165 in loops, and mid-size copies of such callees no longer
+need a specialization benefit, see `O3_FEW_SITES` and `FEW_BENEFIT_COST`
+in `crates/forge-opt/src/inline.rs`),
 `FORGE_NO_ICF=1` (no folding of identical functions and constants in the
 object writer), `FORGE_NO_CONST_KEYS=1` (Mach-O: a crate's anonymous
 constants keep local names, so the linker no longer merges them with the
