@@ -56,6 +56,10 @@ function keeps its frame on the way out that calls nothing: no `f.slow`
 halves, see `crates/forge-opt/README.md`), `FORGE_NO_FALLTHROUGH_REPAIR=1`
 (AArch64: a hot block that a `b` jumps to after branch forwarding stays where
 the block order put it instead of moving right after the jump),
+`FORGE_NO_LATCH_WEIGHT=1` (the block layout's fallthrough repairs weigh a
+loop's conditional back edge that carries values like any other edge,
+instead of twice: falling into the header also saves the jump of the edge
+block that holds its moves, see `carries` in `crates/forge-opt/src/layout.rs`),
 `FORGE_NO_CCMP_GUARD=1` (AArch64:
 a loop guard split over two blocks keeps its own compare and branch instead
 of becoming a `ccmp` at the latch; the two branches around one compare that

@@ -20,15 +20,15 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 pub fn layout(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
-    place_blocks(f, decls, true)
+    place_blocks(f, decls, true, latch_weight())
 }
 
 /// Set the order for lowering and register allocation.
 pub fn layout_rpo(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
-    place_blocks(f, decls, false)
+    place_blocks(f, decls, false, false)
 }
 
-fn place_blocks(f: &mut Function, decls: Option<&ModuleDecls>, place_for_emission: bool) -> bool {
+fn place_blocks(f: &mut Function, decls: Option<&ModuleDecls>, place_for_emission: bool, latch_weight: bool) -> bool {
     let Some(entry) = f.entry_block() else {
         return false;
     };
@@ -52,7 +52,7 @@ fn place_blocks(f: &mut Function, decls: Option<&ModuleDecls>, place_for_emissio
 
     let mut changed = order != f.layout;
     if place_for_emission {
-        let emit = if order.len() <= 2 { Vec::new() } else { emission_order(f, &order, cfg, dt, li, &cold, &stays) };
+        let emit = if order.len() <= 2 { Vec::new() } else { emission_order(f, &order, cfg, dt, li, &cold, &stays, latch_weight) };
         changed |= emit != f.emit_order;
         f.emit_order = emit;
     }
@@ -198,6 +198,7 @@ fn switch_fallthrough(f: &Function, sw: &SwitchData) -> (Block, Block) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emission_order(
     f: &Function,
     base: &[Block],
@@ -206,6 +207,7 @@ fn emission_order(
     li: &LoopInfo,
     cold: &BitSet,
     stays: &impl Fn(Block, Block) -> bool,
+    latch_weight: bool,
 ) -> Vec<Block> {
     let n = f.blocks.len();
     let entry = base[0];
@@ -254,10 +256,19 @@ fn emission_order(
                 freq[s.index()] += weight;
             }
 
+            // A conditional back edge that carries values gets an edge
+            // block of moves. With the latch right before the header, the
+            // moves fall into it; elsewhere they cost a branch to them and
+            // one back: a repair keeping that fallthrough saves twice.
+            let ft = if latch_weight && headers.contains(s.index()) && carries(f, term, s) && dt.dominates(s, b) {
+                2.0 * weight
+            } else {
+                weight
+            };
             if s == first {
-                fallthroughs[b.index()][0] = (s, weight);
+                fallthroughs[b.index()][0] = (s, ft);
             } else if s == second {
-                fallthroughs[b.index()][1] = (s, weight);
+                fallthroughs[b.index()][1] = (s, ft);
             }
 
             let Some(l) = li.block_loop[s.index()] else {
@@ -299,6 +310,25 @@ fn emission_order(
     };
     repair_fallthroughs(base, &mut order, li, cold, &rotated, &fallthroughs);
     order
+}
+
+/// `FORGE_NO_LATCH_WEIGHT=1`: a conditional back edge that carries values
+/// weighs no more than any other edge when repairs compare fallthroughs.
+fn latch_weight() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FORGE_NO_LATCH_WEIGHT").is_none())
+}
+
+/// The conditional branch `term` passes values to `s`: on that edge the
+/// backend needs an edge block for the moves.
+fn carries(f: &Function, term: Option<InstData>, s: Block) -> bool {
+    match term {
+        Some(InstData::Brif { then_dest, else_dest, .. }) if then_dest.block != else_dest.block => {
+            let dest = if then_dest.block == s { then_dest } else { else_dest };
+            dest.block == s && !f.list(dest.args).is_empty()
+        }
+        _ => false,
+    }
 }
 
 struct Chains {
@@ -554,6 +584,140 @@ mod tests {
     fn next(f: &Function, b: Block) -> Option<Block> {
         let k = f.emit_order.iter().position(|&x| x == b).unwrap();
         f.emit_order.get(k + 1).copied()
+    }
+
+    /// A copy of a decoder loop's shape (`str::split_whitespace` inside
+    /// `str::split`): the outer test `block1` enters the inner loop at
+    /// `block2`, whose latch `block7` carries the position and offset back.
+    const LATCH_LOOP: &str = r#"
+func @test(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i64 128
+  jump block1(v2, v2)
+block1(v5: i64, v6: i64):
+  v7 = icmp ult v5, v1
+  brif v7, block2(v5, v6), block12(v6)
+block2(v8: i64, v9: i64):
+  v10 = icmp eq v8, v1
+  brif v10, block11(v8, v9), block3
+block3:
+  v11 = load.i8 notrap v8
+  v12 = uext.i64 v11
+  v13 = icmp ult v12, v4
+  brif v13, block4, block5
+block4:
+  jump block6(v12, v8)
+block5:
+  v14 = iadd v8, v3
+  v15 = load.i8 notrap v14
+  v16 = uext.i64 v15
+  v17 = bor v16, v12
+  v34 = iconst.i64 224
+  v35 = icmp uge v12, v34
+  brif v35, block13, block6(v17, v14)
+block6(v18: i64, v19: i64):
+  v20 = iadd v19, v3
+  v21 = isub v20, v8
+  v22 = iadd v9, v21
+  v23 = iconst.i64 32
+  v24 = icmp ule v18, v23
+  brif v24, block8, block7
+block7:
+  v25 = iconst.i64 132
+  v26 = icmp ule v18, v25
+  brif v26, block2(v20, v22), block9
+block8:
+  v27 = band v18, v3
+  brif v27, block11(v20, v22), block7
+block9:
+  v28 = iconst.i64 8
+  v29 = ushr v18, v28
+  switch v29, block2(v20, v22) [0: block10, 22: block14, 32: block15]
+block10:
+  v40 = band v18, v3
+  brif v40, block11(v20, v22), block2(v20, v22)
+block11(v30: i64, v31: i64):
+  v32 = iadd v6, v31
+  jump block1(v30, v32)
+block12(v33: i64):
+  return v33
+block13:
+  v36 = iadd v14, v3
+  v37 = load.i8 notrap v36
+  v38 = uext.i64 v37
+  v39 = bor v38, v17
+  jump block6(v39, v36)
+block14:
+  v41 = iconst.i64 5760
+  v42 = icmp eq v18, v41
+  brif v42, block11(v20, v22), block2(v20, v22)
+block15:
+  v43 = iconst.i64 2
+  v44 = band v18, v43
+  brif v44, block11(v20, v22), block2(v20, v22)
+}
+"#;
+
+    #[test]
+    fn a_latch_carrying_values_keeps_falling_into_its_header() {
+        let order = |latch_weight: bool| {
+            let mut module = parse_module(LATCH_LOOP).unwrap();
+            let f = module.bodies.iter_mut().flatten().next().unwrap();
+            verify_function(f, Some(&module.decls)).unwrap();
+            let blocks = f.layout.clone();
+            place_blocks(f, Some(&module.decls), true, latch_weight);
+            verify_function(f, Some(&module.decls)).unwrap();
+            let pos = |b: usize| f.emit_order.iter().position(|&x| x == blocks[b]).unwrap();
+            let next = |b: usize| f.emit_order.get(pos(b) + 1).copied();
+            (next(7) == Some(blocks[2]), next(1) == Some(blocks[2]), next(4) == Some(blocks[6]), f.emit_order.clone())
+        };
+        // The moves of the back edge fall into the header, and the short
+        // side of the decoder into the merge.
+        let (latch, entry, short, emit) = order(true);
+        assert!(latch && !entry && short, "{emit:?}");
+        // Weighed as a plain edge, the repairs give the latch's place to
+        // the loop entry, then the short side's to the long one.
+        let (latch, entry, short, emit) = order(false);
+        assert!(!latch && entry && !short, "{emit:?}");
+    }
+
+    #[test]
+    fn only_conditional_edges_passing_values_count_as_carrying() {
+        let module = parse_module(
+            r#"
+func @test(i64) -> i64 export {
+block0(v0: i64):
+  jump block1(v0)
+block1(v1: i64):
+  brif v1, block1(v1), block2
+block2:
+  brif v0, block3, block1(v0)
+block3:
+  brif v0, block4(v0), block4(v1)
+block4(v2: i64):
+  brif v2, block5, block1(v2)
+block5:
+  return v0
+}
+"#,
+        )
+        .unwrap();
+        let f = module.bodies.iter().flatten().next().unwrap();
+        let b = f.layout.clone();
+        let term = |k: usize| f.terminator(b[k]).map(|t| *f.inst(t));
+        // A jump's moves stay in its block: no edge block.
+        assert!(!carries(f, term(0), b[1]));
+        assert!(carries(f, term(1), b[1]));
+        assert!(!carries(f, term(1), b[2]));
+        assert!(!carries(f, term(2), b[3]));
+        assert!(carries(f, term(2), b[1]));
+        // Both sides to one block: not an edge the layout can pick.
+        assert!(!carries(f, term(3), b[4]));
+        assert!(carries(f, term(4), b[1]));
+        assert!(!carries(f, term(4), b[5]));
+        assert!(!carries(f, term(5), b[1]));
     }
 
     #[test]
