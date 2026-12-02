@@ -2175,17 +2175,33 @@ impl<'a> Lower<'a> {
     /// at the other sizes from 32 (32: `movi` + `stp q` against two `stp
     /// xzr`): there only when another zero fill of the block, with no call
     /// between, can share the register (`reuse_consts`).
-    fn vector_zero_fill(&self, inst: Inst, n: u64) -> bool {
+    fn vector_zero_fill(&mut self, inst: Inst, n: u64) -> bool {
         if n >= 64 || (n > 32 && n % 16 > 8) {
             return true;
         }
         if n < 32 {
             return false;
         }
+        if self.c.zf_block != self.cur_block {
+            self.c.zf_block = self.cur_block;
+            let mut shared = std::mem::take(&mut self.c.zf_shared);
+            shared.clear();
+            self.zero_fill_sharing(&mut shared);
+            shared.sort_unstable();
+            self.c.zf_shared = shared;
+        }
+        self.c.zf_shared.binary_search(&inst).is_ok()
+    }
+
+    /// The zero fills of the current block that another zero fill can
+    /// share a zeroed vector register with: a neighbor fill with no call
+    /// (or other instruction that clears `reuse_consts`'s cache) between.
+    /// One pass over the block.
+    fn zero_fill_sharing(&self, out: &mut Vec<Inst>) {
         let insts = self.f.block_insts(Block::new(self.cur_block as usize));
-        let Some(at) = insts.iter().position(|&i| i == inst) else { return false };
-        // A fill that shares the register, or a call that ends the search.
-        let probe = |i: Inst| -> Option<bool> {
+        // A fill that shares the register (Some(Some(i))), a barrier
+        // (Some(None)), or neither (None).
+        let probe = |i: Inst| -> Option<Option<Inst>> {
             match *self.f.inst(i) {
                 InstData::MemOp { kind, args: [_, src, len] } => {
                     let limit = match kind {
@@ -2193,22 +2209,40 @@ impl<'a> Lower<'a> {
                         MemOpKind::Copy => 384,
                         _ => 192,
                     };
-                    let inline = self.iconst(len).filter(|&l| l <= limit);
-                    match inline {
-                        None => Some(false),
+                    match self.iconst(len).filter(|&l| l <= limit) {
+                        None => Some(None),
                         Some(l) => (kind == MemOpKind::Set
                             && l >= 32
                             && self.iconst(src).is_some_and(|b| b & 0xff == 0))
-                        .then_some(true),
+                        .then_some(Some(i)),
                     }
                 }
-                ref d if d.is_call() => Some(false),
+                InstData::TlsAddr { .. } => Some(None),
+                ref d if d.is_call() => Some(None),
                 _ => None,
             }
         };
-        let before = insts[..at].iter().rev().find_map(|&i| probe(i));
-        let after = insts[at + 1..].iter().find_map(|&i| probe(i));
-        before == Some(true) || after == Some(true)
+        // Consecutive fills with no barrier between share with each other.
+        let mut prev: Option<Inst> = None;
+        let mut prev_added = false;
+        for &i in insts {
+            match probe(i) {
+                None => {}
+                Some(None) => prev = None,
+                Some(Some(f)) => {
+                    if let Some(p) = prev {
+                        if !prev_added {
+                            out.push(p);
+                        }
+                        out.push(f);
+                        prev_added = true;
+                    } else {
+                        prev_added = false;
+                    }
+                    prev = Some(f);
+                }
+            }
+        }
     }
 
     /// `r` is a constant that `reuse_consts` may share within its block.
