@@ -13,7 +13,8 @@
 //! * under the pipe jobserver plain cargo makes (`--jobserver-auth=R,W`), the
 //!   same, with the tokens read by a helper thread (see [`Pipe`]): the pipe
 //!   is shared with cargo and the other rustcs, so its descriptors stay
-//!   blocking, and only the helper ever waits on them. With
+//!   blocking, and only the helper ever waits on them, never past the end of
+//!   a pool. With
 //!   `FORGE_NO_JOBSERVER_THREADS=1`, the calling thread only, as before;
 //! * under any other jobserver, the calling thread only;
 //! * without a jobserver, every core, shared by all the pools of the process.
@@ -42,7 +43,8 @@ struct Config {
     /// The same when `fifo` cannot be opened.
     without_fifo: usize,
     fifo: Option<PathBuf>,
-    /// The descriptors of an inherited pipe jobserver: (read, write).
+    /// The descriptors of an inherited pipe jobserver: (read, write). They
+    /// are not this process's own: [`Pipe::open`] duplicates them.
     pipe: Option<(i32, i32)>,
 }
 
@@ -87,16 +89,27 @@ fn open_fifo(_: &std::path::Path) -> Option<File> {
 
 /// A pipe jobserver shared with cargo and the other rustcs.
 ///
-/// Its descriptors are inherited, and so is their open file description:
-/// making them non-blocking here would make them non-blocking for cargo and
-/// every sibling too, so they stay as they are. Only a helper thread reads
-/// them, and only while a pool wants more threads ([`Pipe::want`]). The
-/// tokens it reads wait in `ready` until a pool takes one. A token the helper
-/// gets when no pool wants one any more (it can be blocked in `read` when
-/// the pool ends, if a sibling took the byte `poll` saw) goes straight back
-/// into the pipe, and so do the ready ones when the last pool stops wanting.
-/// The calling thread of a pool has the token of the process and never
-/// waits for one.
+/// Its open file description is inherited: making it non-blocking here would
+/// make it non-blocking for cargo and every sibling too, so it stays as it
+/// is, and only a helper thread reads it. A blocking read can always take a
+/// byte, even after `poll` said there was one (a sibling can take that one
+/// first), and a byte it takes is a token this process must give back before
+/// it ends. So:
+///
+/// * the helper reads only while a pool wants a thread ([`Pipe::want`]) and
+///   the process has room for one more: the tokens of the process (`ready`
+///   and `taken`) never exceed the extra threads it may run, whatever the
+///   number of pools;
+/// * when the last pool stops wanting, it does not return before the helper
+///   is out of its read: it interrupts the read with `SIGUSR1` (as the
+///   `jobserver` crate rustc uses does: in rustc, its handler, which does not
+///   restart reads, is already there) until the helper is back, with or
+///   without a token, and that token is back in the pipe;
+/// * tokens are written back without the lock held.
+///
+/// Between pools no read is pending and every token is back, so a process
+/// that ends once its pools are done keeps none. The calling thread of a pool
+/// has the token of the process and never waits for one.
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 struct Pipe {
     shared: std::sync::Arc<PipeShared>,
@@ -104,8 +117,11 @@ struct Pipe {
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 struct PipeShared {
-    read: i32,
-    write: i32,
+    /// This process's own duplicates of the inherited descriptors.
+    read: std::os::fd::OwnedFd,
+    write: std::os::fd::OwnedFd,
+    /// The most tokens the process holds at once: its extra threads.
+    room: usize,
     state: Mutex<PipeState>,
     changed: Condvar,
 }
@@ -117,21 +133,82 @@ struct PipeState {
     wanted: usize,
     /// Tokens read and not taken yet: at most `wanted`.
     ready: Vec<u8>,
-    /// The helper is waiting on the pipe.
-    reading: bool,
-    helper: bool,
+    /// Tokens taken from `ready` and not given back yet.
+    taken: usize,
+    /// The helper is in a read, or has a token it is giving back.
+    busy: bool,
+    helper: Option<JoinHandle<()>>,
+    /// The helper must end: the `Pipe` is dropped.
+    closing: bool,
+    /// The pipe broke: no helper reads it any more.
+    closed: bool,
 }
 
-/// How long the helper waits on the pipe before it looks whether a pool
-/// still wants a token.
+/// How often a pool that ends interrupts the helper's read again, in case
+/// the signal came just before the read.
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-const PIPE_POLL_MS: i32 = 20;
+const INTERRUPT_EVERY: Duration = Duration::from_millis(1);
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 enum Got {
     Token(u8),
-    Nothing,
+    Interrupted,
     Closed,
+}
+
+/// Whether `SIGUSR1` interrupts the helper's read: with no handler yet, this
+/// installs one that does nothing and does not restart reads (the one of the
+/// `jobserver` crate is the same); one that is ignored or restarts reads
+/// cannot be used, and then there is no helper.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn interrupts() -> bool {
+    extern "C" fn nothing(_: libc::c_int) {}
+    static INTERRUPTS: OnceLock<bool> = OnceLock::new();
+    // SAFETY: `sigaction` with live structures; the handler does nothing.
+    *INTERRUPTS.get_or_init(|| unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGUSR1, std::ptr::null(), &mut old) != 0 {
+            return false;
+        }
+        match old.sa_sigaction {
+            libc::SIG_DFL => {
+                let mut new: libc::sigaction = std::mem::zeroed();
+                new.sa_sigaction = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                libc::sigemptyset(&mut new.sa_mask);
+                libc::sigaction(libc::SIGUSR1, &new, std::ptr::null_mut()) == 0
+            }
+            libc::SIG_IGN => false,
+            _ => old.sa_flags & libc::SA_RESTART == 0,
+        }
+    })
+}
+
+/// The pipe `fd` is an end of, as `proc_pidfdinfo` describes it: (this end,
+/// the other end).
+#[cfg(target_vendor = "apple")]
+fn pipe_ends(fd: &std::os::fd::OwnedFd) -> Option<(u64, u64)> {
+    use std::os::fd::AsRawFd;
+    /// `struct pipe_fdinfo` of `<sys/proc_info.h>`: `proc_fileinfo` (24
+    /// bytes), then `pipe_info`, whose `vinfo_stat` (136 bytes) comes before
+    /// `pipe_handle` and `pipe_peerhandle`.
+    #[repr(C)]
+    struct PipeFdInfo {
+        _fileinfo: [u8; 24],
+        _stat: [u8; 136],
+        handle: u64,
+        peer: u64,
+        _status: i32,
+        _reserved: i32,
+    }
+    const PROC_PIDFDPIPEINFO: libc::c_int = 6;
+    const SIZE: libc::c_int = size_of::<PipeFdInfo>() as libc::c_int;
+    const _: () = assert!(SIZE == 184);
+    // SAFETY: plain integers; `proc_pidfdinfo` fills at most `SIZE` bytes.
+    unsafe {
+        let mut info: PipeFdInfo = std::mem::zeroed();
+        let n = libc::proc_pidfdinfo(libc::getpid(), fd.as_raw_fd(), PROC_PIDFDPIPEINFO, (&raw mut info).cast(), SIZE);
+        (n == SIZE && info.handle != 0).then_some((info.handle, info.peer))
+    }
 }
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
@@ -140,84 +217,146 @@ impl PipeShared {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn give(&self, token: u8) {
+    /// Whether the helper should get one more token.
+    fn wants(&self, state: &PipeState) -> bool {
+        !state.closing && state.ready.len() < state.wanted && state.ready.len() + state.taken < self.room
+    }
+
+    /// Never with the lock held.
+    fn write(&self, token: u8) {
+        use std::os::fd::AsRawFd;
         loop {
-            // SAFETY: one byte from a live buffer to a descriptor `Pipe::open` checked.
-            let n = unsafe { libc::write(self.write, (&raw const token).cast(), 1) };
+            // SAFETY: one byte from a live buffer to a descriptor this owns.
+            let n = unsafe { libc::write(self.write.as_raw_fd(), (&raw const token).cast(), 1) };
             if n == 1 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
                 return;
             }
         }
     }
 
-    /// Waits for a token for a while; blocks longer only when another
-    /// process took the byte `poll` saw.
+    /// Waits for a token until `SIGUSR1`. (On a description another process
+    /// made non-blocking, `poll` waits instead.)
     fn read(&self) -> Got {
-        let mut fd = libc::pollfd { fd: self.read, events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid `pollfd`.
-        match unsafe { libc::poll(&mut fd, 1, PIPE_POLL_MS) } {
-            0 => return Got::Nothing,
-            n if n < 0 => {
-                return if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { Got::Nothing } else { Got::Closed };
+        use std::os::fd::AsRawFd;
+        let fd = self.read.as_raw_fd();
+        loop {
+            let mut token = 0u8;
+            // SAFETY: one byte into a live buffer from a descriptor this owns.
+            match unsafe { libc::read(fd, (&raw mut token).cast(), 1) } {
+                1 => return Got::Token(token),
+                0 => return Got::Closed,
+                _ => match std::io::Error::last_os_error().kind() {
+                    std::io::ErrorKind::Interrupted => return Got::Interrupted,
+                    std::io::ErrorKind::WouldBlock => {}
+                    _ => return Got::Closed,
+                },
             }
-            _ if fd.revents & (libc::POLLNVAL | libc::POLLERR) != 0 => return Got::Closed,
-            _ => {}
-        }
-        let mut token = 0u8;
-        // SAFETY: one byte into a live buffer from a descriptor `Pipe::open` checked.
-        match unsafe { libc::read(self.read, (&raw mut token).cast(), 1) } {
-            1 => Got::Token(token),
-            0 => Got::Closed,
-            _ => match std::io::Error::last_os_error().kind() {
-                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => Got::Nothing,
-                _ => Got::Closed,
-            },
+            let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid `pollfd`.
+            if unsafe { libc::poll(&mut poll, 1, -1) } < 0 {
+                return match std::io::Error::last_os_error().kind() {
+                    std::io::ErrorKind::Interrupted => Got::Interrupted,
+                    _ => Got::Closed,
+                };
+            }
         }
     }
 
     fn helper(&self) {
+        // SAFETY: a live signal set; only unblocks `SIGUSR1` on this thread.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGUSR1);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        }
         let mut state = self.lock();
         loop {
-            while state.wanted <= state.ready.len() {
+            while !state.closing && !self.wants(&state) {
                 state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
             }
-            state.reading = true;
-            drop(state);
-            let read = self.read();
-            state = self.lock();
-            state.reading = false;
-            match read {
-                Got::Token(token) if state.ready.len() < state.wanted => state.ready.push(token),
-                Got::Token(token) => self.give(token),
-                Got::Nothing => {}
-                Got::Closed => {
-                    // No token will come: the pools go on with what they have.
-                    state.helper = false;
-                    self.changed.notify_all();
-                    return;
-                }
+            if state.closing {
+                return;
             }
+            state.busy = true;
+            drop(state);
+            let got = self.read();
+            state = self.lock();
+            match got {
+                Got::Token(token) if self.wants(&state) => state.ready.push(token),
+                Got::Token(token) => {
+                    // Still busy: the pool that waits for the helper waits
+                    // for this too.
+                    drop(state);
+                    self.write(token);
+                    state = self.lock();
+                }
+                Got::Interrupted => {}
+                Got::Closed => state.closed = true,
+            }
+            state.busy = false;
             self.changed.notify_all();
+            if state.closed {
+                // No token will come: the pools go on with what they have.
+                return;
+            }
         }
+    }
+
+    /// Until the helper is out of its read and has given back what it read,
+    /// when no pool wants a token any more.
+    fn settle<'a>(&'a self, mut state: std::sync::MutexGuard<'a, PipeState>) -> std::sync::MutexGuard<'a, PipeState> {
+        use std::os::unix::thread::JoinHandleExt;
+        while state.busy && (state.wanted == 0 || state.closing) {
+            if let Some(helper) = &state.helper {
+                // SAFETY: the helper is running while it is busy, and
+                // `SIGUSR1` has a handler (`interrupts`).
+                unsafe { libc::pthread_kill(helper.as_pthread_t() as libc::pthread_t, libc::SIGUSR1) };
+            }
+            state = self.changed.wait_timeout(state, INTERRUPT_EVERY).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        state
     }
 }
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 impl Pipe {
-    /// Only the two ends of a pipe this process has.
-    fn open((read, write): (i32, i32)) -> Option<Pipe> {
-        // SAFETY: `fcntl` and `fstat` on any descriptor number only report.
-        let mode = |fd| unsafe {
-            let mut stat: libc::stat = std::mem::zeroed();
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            (flags >= 0 && libc::fstat(fd, &mut stat) == 0 && stat.st_mode & libc::S_IFMT == libc::S_IFIFO).then_some(flags & libc::O_ACCMODE)
+    /// Only the two ends of one pipe this process has, which it duplicates:
+    /// what they are cannot change under it. `room` is the most tokens it
+    /// takes at once.
+    fn open((read, write): (i32, i32), room: usize) -> Option<Pipe> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        if !interrupts() {
+            return None;
+        }
+        // SAFETY: `F_DUPFD_CLOEXEC` on any number only fails or makes a new
+        // descriptor, which nothing else owns; the status flags the
+        // duplicate shares are left as they are.
+        let dup = |fd| unsafe {
+            let new = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0);
+            (new >= 0).then(|| OwnedFd::from_raw_fd(new))
         };
-        let readable = matches!(mode(read)?, libc::O_RDONLY | libc::O_RDWR);
-        let writable = matches!(mode(write)?, libc::O_WRONLY | libc::O_RDWR);
-        (readable && writable).then(|| Pipe {
+        let (read, write) = (dup(read)?, dup(write)?);
+        // SAFETY: `fcntl` and `fstat` on a descriptor this owns only report.
+        let describe = |fd: &OwnedFd| unsafe {
+            use std::os::fd::AsRawFd;
+            let mut stat: libc::stat = std::mem::zeroed();
+            let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+            (flags >= 0 && libc::fstat(fd.as_raw_fd(), &mut stat) == 0 && stat.st_mode & libc::S_IFMT == libc::S_IFIFO).then_some((stat, flags & libc::O_ACCMODE))
+        };
+        let ((read_stat, read_mode), (write_stat, write_mode)) = (describe(&read)?, describe(&write)?);
+        // Both ends of a pipe (and a FIFO) are one inode, except on macOS,
+        // where each end of a pipe is one of its own and knows the other.
+        let same = (read_stat.st_dev, read_stat.st_ino) == (write_stat.st_dev, write_stat.st_ino);
+        #[cfg(target_vendor = "apple")]
+        let same = same || matches!((pipe_ends(&read), pipe_ends(&write)), (Some((r, r_peer)), Some((w, w_peer))) if r_peer == w && w_peer == r);
+        let readable = matches!(read_mode, libc::O_RDONLY | libc::O_RDWR);
+        let writable = matches!(write_mode, libc::O_WRONLY | libc::O_RDWR);
+        (same && readable && writable).then(|| Pipe {
             shared: std::sync::Arc::new(PipeShared {
                 read,
                 write,
+                room,
                 state: Mutex::new(PipeState::default()),
                 changed: Condvar::new(),
             }),
@@ -226,33 +365,52 @@ impl Pipe {
 
     /// Does not wait.
     fn take(&self) -> Option<u8> {
-        let token = self.shared.lock().ready.pop()?;
+        let mut state = self.shared.lock();
+        let token = state.ready.pop()?;
+        state.taken += 1;
+        drop(state);
         self.shared.changed.notify_all();
         Some(token)
     }
 
+    /// A token [`Pipe::take`] gave.
     fn give(&self, token: u8) {
-        self.shared.give(token);
+        self.shared.write(token);
+        self.shared.lock().taken -= 1;
+        self.shared.changed.notify_all();
     }
 
     /// Has the helper read tokens until the guard is dropped.
     fn want(&self) -> Want<'_> {
         let mut state = self.shared.lock();
         state.wanted += 1;
-        if !state.helper {
+        if state.helper.is_none() && !state.closed {
             let shared = self.shared.clone();
-            state.helper = std::thread::Builder::new().name("forge-jobserver".into()).spawn(move || shared.helper()).is_ok();
+            state.helper = std::thread::Builder::new().name("forge-jobserver".into()).spawn(move || shared.helper()).ok();
         }
+        drop(state);
         self.shared.changed.notify_all();
         Want(self)
     }
+}
 
-    /// Waits until the helper is not reading.
-    #[cfg(test)]
-    fn idle(&self) {
-        let mut state = self.shared.lock();
-        while state.reading {
-            state = self.shared.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+impl Drop for Pipe {
+    /// Ends the helper; the descriptors are closed with the last reference.
+    fn drop(&mut self) {
+        let shared = &self.shared;
+        let mut state = shared.lock();
+        state.closing = true;
+        shared.changed.notify_all();
+        let mut state = shared.settle(state);
+        let helper = state.helper.take();
+        let back = std::mem::take(&mut state.ready);
+        drop(state);
+        for token in back {
+            shared.write(token);
+        }
+        if let Some(helper) = helper {
+            let _ = helper.join();
         }
     }
 }
@@ -268,11 +426,13 @@ impl Drop for Want<'_> {
         let mut state = shared.lock();
         state.wanted -= 1;
         // Tokens no pool takes go back now, not when the process ends.
-        while state.ready.len() > state.wanted {
-            let token = state.ready.pop().unwrap();
-            shared.give(token);
-        }
+        let keep = state.ready.len().min(state.wanted);
+        let back = state.ready.split_off(keep);
         shared.changed.notify_all();
+        drop(shared.settle(state));
+        for token in back {
+            shared.write(token);
+        }
     }
 }
 
@@ -281,7 +441,7 @@ enum Pipe {}
 
 #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
 impl Pipe {
-    fn open(_: (i32, i32)) -> Option<Pipe> {
+    fn open(_: (i32, i32), _: usize) -> Option<Pipe> {
         None
     }
     fn take(&self) -> Option<u8> {
@@ -325,7 +485,7 @@ impl Drop for Permit<'_> {
 impl Budget {
     fn new(config: Config) -> Budget {
         let fifo = config.fifo.as_deref().and_then(open_fifo);
-        let pipe = if fifo.is_none() { config.pipe.and_then(Pipe::open) } else { None };
+        let pipe = if fifo.is_none() { config.pipe.and_then(|fds| Pipe::open(fds, config.cap.saturating_sub(1))) } else { None };
         let cap = if fifo.is_some() || pipe.is_some() { config.cap } else { config.without_fifo };
         Budget { cap, extra: AtomicUsize::new(0), fifo, pipe }
     }
@@ -609,35 +769,88 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    /// A pipe jobserver holding `tokens`, as cargo makes one. (Its ends stay
-    /// open: a helper may still have them.)
+
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    fn pipe_jobserver(tokens: &[u8]) -> (i32, i32) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    /// A pipe without `O_CLOEXEC`, as cargo makes one: a child process has
+    /// it too.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    fn pipe() -> (OwnedFd, OwnedFd) {
         let mut fds = [0; 2];
-        // SAFETY: two descriptors into a live array.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        // SAFETY: a live buffer.
-        assert_eq!(unsafe { libc::write(fds[1], tokens.as_ptr().cast(), tokens.len()) }, tokens.len() as isize);
-        (fds[0], fds[1])
+        // SAFETY: two descriptors into a live array, owned from then on.
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
+        }
     }
 
-    /// The tokens in the pipe once the helper is done with it, sorted; puts
-    /// them back.
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    fn tokens_left(budget: &Budget, (read, write): (i32, i32)) -> Vec<u8> {
-        if let Some(pipe) = &budget.pipe {
-            pipe.idle();
+    fn write_fd(fd: &OwnedFd, bytes: &[u8]) {
+        // SAFETY: a live buffer.
+        assert_eq!(unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) }, bytes.len() as isize);
+    }
+
+    /// A pipe jobserver, as cargo makes one; both ends are closed when it is
+    /// dropped (after the budgets that use it: declare it before them).
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    struct Jobserver {
+        read: OwnedFd,
+        write: OwnedFd,
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    impl Jobserver {
+        fn new(tokens: &[u8]) -> Jobserver {
+            let (read, write) = pipe();
+            write_fd(&write, tokens);
+            Jobserver { read, write }
         }
-        let mut n: libc::c_int = 0;
-        // SAFETY: `FIONREAD` into a live `c_int`.
-        assert_eq!(unsafe { libc::ioctl(read, libc::FIONREAD, &mut n) }, 0);
-        let mut tokens = vec![0; n as usize];
-        // SAFETY: the bytes there are, into a buffer that large.
-        assert_eq!(unsafe { libc::read(read, tokens.as_mut_ptr().cast(), tokens.len()) }, n as isize);
-        // SAFETY: as above.
-        assert_eq!(unsafe { libc::write(write, tokens.as_ptr().cast(), tokens.len()) }, n as isize);
-        tokens.sort();
-        tokens
+
+        fn fds(&self) -> (i32, i32) {
+            (self.read.as_raw_fd(), self.write.as_raw_fd())
+        }
+
+        fn count(&self) -> usize {
+            let mut n: libc::c_int = 0;
+            // SAFETY: `FIONREAD` into a live `c_int`.
+            assert_eq!(unsafe { libc::ioctl(self.read.as_raw_fd(), libc::FIONREAD, &mut n) }, 0);
+            n as usize
+        }
+
+        /// Takes one token there is.
+        fn take(&self) -> u8 {
+            let mut byte = 0u8;
+            // SAFETY: one byte into a live buffer; the pipe has it.
+            assert_eq!(unsafe { libc::read(self.read.as_raw_fd(), (&raw mut byte).cast(), 1) }, 1);
+            byte
+        }
+
+        /// The tokens in the pipe, sorted; puts them back.
+        fn tokens(&self) -> Vec<u8> {
+            let mut tokens: Vec<u8> = (0..self.count()).map(|_| self.take()).collect();
+            write_fd(&self.write, &tokens);
+            tokens.sort();
+            tokens
+        }
+    }
+
+    /// No read pending and every token back: what a process whose pools are
+    /// done can end with.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    fn assert_settled(budget: &Budget) {
+        if let Some(pipe) = &budget.pipe {
+            let state = pipe.shared.lock();
+            assert!(!state.busy, "the helper is still reading");
+            assert_eq!((state.wanted, state.ready.len(), state.taken), (0, 0, 0));
+        }
+    }
+
+    /// The tokens in the pipe once the pools of `budget` are done, sorted.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    fn tokens_left(budget: &Budget, jobserver: &Jobserver) -> Vec<u8> {
+        assert_settled(budget);
+        jobserver.tokens()
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
@@ -651,63 +864,130 @@ mod tests {
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     #[test]
     fn pipe_tokens_are_the_extra_threads_and_come_back() {
-        let fds = pipe_jobserver(b"abc");
-        let budget = Budget::new(pipe_config(fds, &[]));
+        let jobserver = Jobserver::new(b"abc");
+        let budget = Budget::new(pipe_config(jobserver.fds(), &[]));
         assert_eq!(budget.cap, 14);
         let (used, peak) = observe(&budget, 8, 80);
         assert_eq!(used, 4);
         assert!((2..=4).contains(&peak), "{peak}");
-        assert_eq!(tokens_left(&budget, fds), b"abc");
+        assert_eq!(tokens_left(&budget, &jobserver), b"abc");
         // Again: the helper is still there.
         assert_eq!(observe(&budget, 8, 80).0, 4);
-        assert_eq!(tokens_left(&budget, fds), b"abc");
+        assert_eq!(tokens_left(&budget, &jobserver), b"abc");
         // `FORGE_CODEGEN_THREADS` still caps the pools.
-        let capped = Budget::new(pipe_config(fds, &[("FORGE_CODEGEN_THREADS", "2")]));
+        let capped = Budget::new(pipe_config(jobserver.fds(), &[("FORGE_CODEGEN_THREADS", "2")]));
         let (used, peak) = observe(&capped, 8, 40);
         assert_eq!(used, 2);
         assert!(peak <= 2);
-        assert_eq!(tokens_left(&capped, fds), b"abc");
+        assert_eq!(tokens_left(&capped, &jobserver), b"abc");
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn only_the_two_ends_of_one_pipe_are_a_jobserver() {
+        let (one, other) = (Jobserver::new(b""), Jobserver::new(b""));
+        let (read, write) = one.fds();
+        let file = File::open(std::env::current_exe().unwrap()).unwrap();
+        let open = |fds| Pipe::open(fds, 3).is_some();
+        assert!(open((read, write)));
+        assert!(!open((read, other.write.as_raw_fd())), "two pipes");
+        assert!(!open((write, read)), "the wrong way round");
+        assert!(!open((read, file.as_raw_fd())), "not a pipe");
+        // SAFETY: `fcntl` on descriptors the test owns only reports.
+        let flags = |fd| unsafe { (libc::fcntl(fd, libc::F_GETFL), libc::fcntl(fd, libc::F_GETFD)) };
+        let before = (flags(read), flags(write));
+        let pipe = Pipe::open((read, write), 3).unwrap();
+        // The pipe has descriptors of its own, which do not outlive an exec.
+        let own = (pipe.shared.read.as_raw_fd(), pipe.shared.write.as_raw_fd());
+        assert!(own.0 != read && own.1 != write);
+        assert!(flags(own.0).1 & libc::FD_CLOEXEC != 0 && flags(own.1).1 & libc::FD_CLOEXEC != 0);
+        drop(pipe);
+        // The inherited ones are as they were, and still open.
+        assert_eq!((flags(read), flags(write)), before);
+        write_fd(&one.write, b"x");
+        assert_eq!(one.tokens(), b"x");
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn concurrent_pools_take_no_more_tokens_than_the_process_has_threads() {
+        let jobserver = Jobserver::new(b"abcd");
+        // One extra thread for the process, and two pools that want more.
+        let budget = Budget::new(pipe_config(jobserver.fds(), &[("FORGE_CODEGEN_THREADS", "2")]));
+        let (active, peak, held, done) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        let used: usize = std::thread::scope(|s| {
+            s.spawn(|| {
+                while done.load(Ordering::SeqCst) < 2 {
+                    held.fetch_max(4 - jobserver.count(), Ordering::SeqCst);
+                    let state = budget.pipe.as_ref().unwrap().shared.lock();
+                    held.fetch_max(state.ready.len() + state.taken, Ordering::SeqCst);
+                    drop(state);
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            });
+            let pools: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        let next = AtomicUsize::new(0);
+                        let used = budget.run(8, || {
+                            while next.fetch_add(1, Ordering::Relaxed) < 30 {
+                                peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                                std::thread::sleep(Duration::from_millis(3));
+                                active.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        });
+                        done.fetch_add(1, Ordering::SeqCst);
+                        used
+                    })
+                })
+                .collect();
+            pools.into_iter().map(|pool| pool.join().unwrap()).sum()
+        });
+        assert_eq!(held.into_inner(), 1, "tokens the process held at once");
+        assert!(peak.into_inner() <= 3);
+        assert!(used >= 3, "the extra thread never ran: {used}");
+        assert_eq!(tokens_left(&budget, &jobserver), b"abcd");
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     #[test]
     fn an_empty_pipe_never_holds_a_pool_up() {
-        let fds = pipe_jobserver(b"");
-        let budget = Budget::new(pipe_config(fds, &[]));
+        let jobserver = Jobserver::new(b"");
+        let budget = Budget::new(pipe_config(jobserver.fds(), &[]));
         let started = std::time::Instant::now();
         assert_eq!(observe(&budget, 8, 4), (1, 1));
         assert!(started.elapsed() < Duration::from_millis(500));
-        assert!(tokens_left(&budget, fds).is_empty());
+        assert!(tokens_left(&budget, &jobserver).is_empty());
         // A token that comes while the pool runs.
         let late = std::thread::scope(|s| {
             s.spawn(|| {
                 std::thread::sleep(Duration::from_millis(30));
-                // SAFETY: one byte from a live buffer.
-                assert_eq!(unsafe { libc::write(fds.1, b"x".as_ptr().cast(), 1) }, 1);
+                write_fd(&jobserver.write, b"x");
             });
             observe(&budget, 8, 40)
         });
         assert_eq!(late.0, 2);
-        assert_eq!(tokens_left(&budget, fds), b"x");
-        // A token the helper reads when no pool wants it any more goes back.
-        let empty = pipe_jobserver(b"");
-        let budget = Budget::new(pipe_config(empty, &[]));
+        assert_eq!(tokens_left(&budget, &jobserver), b"x");
+        // A pool that ends while the helper waits on the empty pipe: the
+        // helper is out of its read when the pool returns, so a token that
+        // comes then stays in the pipe.
+        let empty = Jobserver::new(b"");
+        let budget = Budget::new(pipe_config(empty.fds(), &[]));
         for _ in 0..20 {
             observe(&budget, 8, 1);
-            // SAFETY: one byte from a live buffer.
-            assert_eq!(unsafe { libc::write(empty.1, b"y".as_ptr().cast(), 1) }, 1);
-            assert_eq!(tokens_left(&budget, empty), b"y");
-            let mut byte = 0u8;
-            // SAFETY: one byte into a live buffer; the pipe has it.
-            assert_eq!(unsafe { libc::read(empty.0, (&raw mut byte).cast(), 1) }, 1);
+            assert_settled(&budget);
+            write_fd(&empty.write, b"y");
+            std::thread::sleep(Duration::from_millis(1));
+            assert_eq!(empty.count(), 1);
+            assert_eq!(empty.take(), b'y');
         }
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     #[test]
     fn a_panicking_worker_gives_its_pipe_tokens_back() {
-        let fds = pipe_jobserver(b"ab");
-        let budget = Budget::new(pipe_config(fds, &[]));
+        let jobserver = Jobserver::new(b"ab");
+        let budget = Budget::new(pipe_config(jobserver.fds(), &[]));
         let (next, active, peak) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
         let main = std::thread::current().id();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -726,17 +1006,112 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(peak.into_inner(), 3);
         assert_eq!(budget.extra.load(Ordering::SeqCst), 0);
-        assert_eq!(tokens_left(&budget, fds), b"ab");
+        assert_eq!(tokens_left(&budget, &jobserver), b"ab");
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     #[test]
     fn no_jobserver_threads_means_one_thread_on_a_pipe() {
-        let fds = pipe_jobserver(b"abc");
-        let budget = Budget::new(pipe_config(fds, &[("FORGE_NO_JOBSERVER_THREADS", "1")]));
+        let jobserver = Jobserver::new(b"abc");
+        let budget = Budget::new(pipe_config(jobserver.fds(), &[("FORGE_NO_JOBSERVER_THREADS", "1")]));
         assert!(budget.pipe.is_none());
         assert_eq!(budget.cap, 1);
         assert_eq!(observe(&budget, 8, 20), (1, 1));
-        assert_eq!(tokens_left(&budget, fds), b"abc");
+        assert_eq!(tokens_left(&budget, &jobserver), b"abc");
+    }
+
+    /// Set in the child process of the test below: its descriptors.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    const CHILD: &str = "FORGE_IR_THREADS_TEST_CHILD";
+
+    /// The child process: a pool whose helper waits in a read of the empty
+    /// pipe when the pool ends (its only token is with the extra thread);
+    /// then the process tells the parent and ends when the parent, a sibling
+    /// that gave a token back meanwhile, says so.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    fn child(fds: &str) {
+        let fds: Vec<i32> = fds.split(',').map(|fd| fd.parse().unwrap()).collect();
+        let [read, write, status, go] = fds[..] else { panic!("{fds:?}") };
+        // SAFETY: the parent made them for this process.
+        let (status, go) = unsafe { (OwnedFd::from_raw_fd(status), OwnedFd::from_raw_fd(go)) };
+        // As rustc's: never dropped.
+        let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some((read, write)) })));
+        let next = AtomicUsize::new(0);
+        let used = budget.run(8, || {
+            while next.fetch_add(1, Ordering::SeqCst) < 40 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        assert_eq!(used, 2);
+        assert_settled(budget);
+        write_fd(&status, b"d");
+        let mut byte = 0u8;
+        // SAFETY: one byte into a live buffer.
+        assert_eq!(unsafe { libc::read(go.as_raw_fd(), (&raw mut byte).cast(), 1) }, 1);
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn a_process_whose_pools_are_done_keeps_no_token() {
+        if let Ok(fds) = std::env::var(CHILD) {
+            return child(&fds);
+        }
+        let jobserver = Jobserver::new(b"a");
+        let ((status_read, status_write), (go_read, go_write)) = (pipe(), pipe());
+        // SAFETY: on descriptors the test owns: only the child's ends stay
+        // open in the child.
+        unsafe {
+            assert_eq!(libc::fcntl(status_read.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC), 0);
+            assert_eq!(libc::fcntl(go_write.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        }
+        let (read, write) = jobserver.fds();
+        let name = concat!(module_path!(), "::a_process_whose_pools_are_done_keeps_no_token").split_once("::").unwrap().1;
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--test-threads=1", "--nocapture"])
+            .env(CHILD, format!("{read},{write},{},{}", status_write.as_raw_fd(), go_read.as_raw_fd()))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop((status_write, go_read));
+        /// Kills the child if the test fails before it ends.
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = Reap(child);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let left = || deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as libc::c_int;
+        let mut poll = libc::pollfd { fd: status_read.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid `pollfd`.
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, left()) }, 1, "the child's pool did not end");
+        let mut byte = 0u8;
+        // SAFETY: one byte into a live buffer.
+        let n = unsafe { libc::read(status_read.as_raw_fd(), (&raw mut byte).cast(), 1) };
+        let status = if n == 1 {
+            // A sibling gives a token back while the child, its pool done,
+            // still runs; then the child ends.
+            write_fd(&jobserver.write, b"s");
+            write_fd(&go_write, b"g");
+            loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(left() > 0, "the child did not end");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        } else {
+            child.0.wait().unwrap()
+        };
+        let mut output = String::new();
+        for pipe in [child.0.stdout.take().map(|o| Box::new(o) as Box<dyn Read>), child.0.stderr.take().map(|e| Box::new(e) as Box<dyn Read>)] {
+            pipe.unwrap().read_to_string(&mut output).unwrap();
+        }
+        assert!(n == 1 && status.success(), "{status}\n{output}");
+        assert_eq!(jobserver.tokens(), b"as");
     }
 }
