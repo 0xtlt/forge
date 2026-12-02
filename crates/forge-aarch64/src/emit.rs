@@ -436,7 +436,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         debug_assert_eq!(k, allocs.len());
     }
     fold_result_copies(lc, &mut ec.ra_out.edits);
-    let frame = layout_frame(lc, ec, f);
+    let frame = layout_frame(lc, ec, f)?;
     compute_forwarding(lc, ec);
     // Moves of edge blocks into the branches before them; the blocks no
     // branch goes to any more are then skipped.
@@ -2667,7 +2667,7 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
 /// Bytes above sp within reach of an `ldp`/`stp` of 8-byte registers.
 const PAIR_REACH: u32 = 512;
 
-fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
+fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
     let used = ec.ra_out.used;
     let mut pairs = Vec::new();
     for (a, b) in [(19, 20), (21, 22), (23, 24), (25, 26), (27, 28)] {
@@ -2684,7 +2684,14 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     let outgoing = align_up(lc.outgoing_size, 16);
     // 16-byte aligned (sp is): even spill units hold 16-byte vector slots.
     let spill_base = outgoing;
-    let mut off = outgoing + 8 * ec.ra_out.num_spill_slots;
+    // Placed in u64: frames past u32 are rejected rather than wrapped.
+    const FRAME_MAX: u64 = u32::MAX as u64;
+    let too_big = || err(format!("stack frame of `{}` exceeds 4 GiB", f.name));
+    let spill_end = outgoing as u64 + 8 * ec.ra_out.num_spill_slots as u64;
+    if spill_end > FRAME_MAX {
+        return too_big();
+    }
+    let mut off = spill_end as u32;
     let mut max_align = 16;
     ec.slot_off.clear();
     let slots_at = off;
@@ -2722,9 +2729,16 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     for (i, s) in f.slots.iter().enumerate() {
         let a = align_of(i);
         max_align = max_align.max(a);
-        off = align_up(off, a);
-        ec.slot_off.push(off);
-        off += s.size;
+        let at = (off as u64).next_multiple_of(a as u64);
+        let end = at + s.size as u64;
+        if end > FRAME_MAX {
+            return too_big();
+        }
+        ec.slot_off.push(at as u32);
+        off = end as u32;
+    }
+    if (off as u64).next_multiple_of(16) + cs_size as u64 > FRAME_MAX {
+        return too_big();
     }
     if off > PAIR_REACH && f.slots.len() > 1 {
         // `ldp`/`stp` reach 504 bytes above sp (a pair further away is two
@@ -2785,7 +2799,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
             for &i in hot[k..].iter().rev() {
                 place(i, &mut cand);
             }
-            if align_u64(cand, 16) <= u32::MAX as u64 {
+            if align_u64(cand, 16) + cs_size as u64 <= FRAME_MAX {
                 ec.slot_off.copy_from_slice(&new_off);
                 off = cand as u32;
             }
@@ -2794,7 +2808,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     let locals = align_up(off, 16);
     let realign = if max_align > 16 && !f.slots.is_empty() { max_align } else { 0 };
     let needs_frame = lc.has_calls || locals > 0 || cs_size > 0 || lc.uses_incoming_stack;
-    Frame { ms: lc.ms_frame, varargs_home: if lc.varargs_home { 64 } else { 0 }, needs_frame, pairs, cs_size, locals, realign, spill_base }
+    Ok(Frame { ms: lc.ms_frame, varargs_home: if lc.varargs_home { 64 } else { 0 }, needs_frame, pairs, cs_size, locals, realign, spill_base })
 }
 
 fn compact_unwind(fr: &Frame) -> u32 {
@@ -6198,9 +6212,22 @@ mod post_alloc_tests {
             forge_ir::StackSlotData { size: 0xFFFF_FFB8, align: 8 },
         ];
         let mut ec = EmitCtx::default();
-        let fr = layout_frame(&lc, &mut ec, &f);
+        let fr = layout_frame(&lc, &mut ec, &f).unwrap();
         assert_eq!(fr.locals, 0xFFFF_FFF0);
         assert_eq!(ec.slot_off, [0, 32, 56]);
+    }
+
+    #[test]
+    fn frames_past_u32_are_rejected() {
+        // Two 3 GiB slots: 6 GiB of locals used to wrap to 2 GiB.
+        let lc = build_blocks(&[&[MInst::Ret { info: 0 }]]);
+        let mut f = Function::default();
+        f.slots = vec![forge_ir::StackSlotData { size: 3 << 30, align: 8 }; 2];
+        let mut ec = EmitCtx::default();
+        assert!(layout_frame(&lc, &mut ec, &f).is_err());
+        // One 3 GiB slot still fits.
+        f.slots.pop();
+        assert_eq!(layout_frame(&lc, &mut ec, &f).unwrap().locals, 3 << 30);
     }
 
     #[test]

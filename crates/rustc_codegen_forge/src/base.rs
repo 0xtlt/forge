@@ -428,7 +428,10 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
             Pointer::stack_slot(ss)
         } else {
             // Over-aligned: allocate extra space and realign dynamically.
-            let ss = self.bcx.func.create_stack_slot(size + align, 16);
+            let padded = size.checked_add(align).unwrap_or_else(|| {
+                self.tcx.sess.dcx().fatal(format!("stack slot of {size} bytes aligned to {align} exceeds 4 GiB"))
+            });
+            let ss = self.bcx.func.create_stack_slot(padded, 16);
             let base = self.bcx.stack_addr(ss, 0);
             let mask = self.bcx.iconst(Type::PTR, (align - 1) as i64);
             let t = self.bcx.iadd(base, mask);

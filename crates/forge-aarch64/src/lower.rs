@@ -3994,7 +3994,7 @@ fn zero_q_pair(mi: &MInst) -> Option<(ZeroBase, i64)> {
         return None;
     }
     let (base, off) = match mem {
-        AMode::RegOff { rn, off } if (-1024..=992).contains(&off) => (ZeroBase::Reg(rn), off),
+        AMode::RegOff { rn, off } if rn.is_virtual() && (-1024..=992).contains(&off) => (ZeroBase::Reg(rn), off),
         AMode::Slot { slot, off } if off >= 0 => (ZeroBase::Slot(slot), off),
         AMode::OutArg { off } if (0..=992).contains(&off) => (ZeroBase::Out, off),
         _ => return None,
