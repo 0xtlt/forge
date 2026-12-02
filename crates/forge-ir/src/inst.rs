@@ -830,6 +830,19 @@ impl InstData {
         )
     }
 
+    /// An instruction other threads can synchronize with: a fence, any
+    /// atomic write, or an atomic load stronger than `relaxed`. Plain
+    /// memory accesses must not move across it (an `acquire` load may
+    /// observe another thread's `release` of data, or of its freeing).
+    #[inline]
+    pub fn is_sync_barrier(&self) -> bool {
+        match *self {
+            InstData::Fence { .. } | InstData::AtomicStore { .. } | InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => true,
+            InstData::AtomicLoad { order, .. } => order != AtomicOrdering::Relaxed,
+            _ => false,
+        }
+    }
+
     #[inline]
     pub fn is_call(&self) -> bool {
         matches!(self, InstData::Call { .. } | InstData::CallIndirect { .. })

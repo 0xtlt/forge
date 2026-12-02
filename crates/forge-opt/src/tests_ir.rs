@@ -10133,6 +10133,27 @@ block0(x: i64, y: i64):
     }
 }
 
+/// `*p = *p` around an `acquire` load (or a fence) is not a no-op: the
+/// barrier may make another thread's store to `*p` visible, which the
+/// store then overwrites with the old value.
+#[test]
+fn dse_keeps_a_store_back_across_an_acquire_load_or_fence() {
+    for barrier in ["a = atomic_load.i8 acquire q", "a = atomic_load.i8 seqcst q", "fence acquire"] {
+        let src = format!(r#"
+func @f(i64, i64) export {{
+block0(p: i64, q: i64):
+  v = load.i64 p
+  {barrier}
+  store v, p
+  return
+}}
+"#);
+        let m = passes(&src, &["dse"]);
+        let t = forge_ir::print::module_to_string(&m);
+        assert_has(&t, "store");
+    }
+}
+
 /// `(n == 0 ? 5 : y) == 3` is `n != 0 && y == 3`: the select's condition
 /// becomes `n` itself, a byte that is not 0 or 1, and anding it with the
 /// compare would test its low bit only.

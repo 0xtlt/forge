@@ -265,7 +265,9 @@ pub(crate) fn loaded_before_in(f: &Function, cfg: &forge_ir::analysis::Cfg, dt: 
         return false;
     }
     let s1 = ty.bytes() as i64;
-    let is_call = |j: &Inst| f.inst(*j).is_call();
+    // A call, or a synchronizing atomic: either may let another thread
+    // free or change what the earlier load read.
+    let is_call = |j: &Inst| f.inst(*j).is_call() || f.inst(*j).is_sync_barrier();
     let mut d = Some(h);
     for _ in 0..64 {
         let Some(db) = d else { return false };
@@ -278,7 +280,7 @@ pub(crate) fn loaded_before_in(f: &Function, cfg: &forge_ir::analysis::Cfg, dt: 
             _ => false,
         });
         if let Some(k) = cover {
-            // No call after it in its block, nor on any path from it to h.
+            // No call or barrier after it in its block, nor on any path from it to h.
             if ins[k + 1..].iter().any(is_call) {
                 return false;
             }
@@ -731,5 +733,51 @@ block2(v6: i8):
         let text = forge_ir::print::function_to_string(f, None);
         assert!(text.contains("select"), "{text}");
         assert!(!text.contains("bool"), "{text}");
+    }
+
+    /// An earlier load proves a place readable only while no other thread
+    /// can have freed it since: a synchronizing atomic between the two
+    /// loads (in the earlier load's block or on the way) breaks the proof.
+    #[test]
+    fn loaded_before_stops_at_synchronizing_atomics() {
+        for (barrier, ok) in [
+            ("", true),
+            ("v9 = atomic_load.i64 relaxed v1", true),
+            ("v9 = atomic_load.i64 acquire v1", false),
+            ("v9 = atomic_load.i64 seqcst v1", false),
+            ("atomic_store release v1, v1", false),
+            ("atomic_store relaxed v1, v1", false),
+            ("fence seqcst", false),
+            ("v9 = atomic_rmw.i64 add acqrel v1, v1", false),
+            ("v9 = atomic_cas.i64 seqcst v1, v1, v1", false),
+        ] {
+            for in_first_block in [true, false] {
+                let (b0, b1) = if in_first_block { (barrier, "") } else { ("", barrier) };
+                let src = format!(r#"
+func @f(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = load.i64 v0
+  {b0}
+  jump block1
+block1:
+  {b1}
+  jump block2
+block2:
+  jump block3
+block3:
+  v3 = load.i64 v0
+  v4 = iadd v2, v3
+  return v4
+}}
+"#);
+                let m = forge_ir::parse::parse_module(&src).unwrap();
+                let f = m.bodies.iter().flatten().next().unwrap();
+                let ana = crate::util::analyses_dom(f);
+                // `h` is where the load at the head of the next block moves.
+                let h = f.layout[2];
+                let i = f.block_insts(f.layout[3])[0];
+                assert_eq!(loaded_before_in(f, &ana.cfg, ana.dt(), i, h), ok, "{src}");
+            }
+        }
     }
 }

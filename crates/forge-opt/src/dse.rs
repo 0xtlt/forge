@@ -115,7 +115,7 @@ fn remove_store_backs(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                     }
                     continue;
                 }
-                ref d if d.writes_memory() => None,
+                ref d if d.writes_memory() || d.is_sync_barrier() => None,
                 _ => continue,
             };
             match written {

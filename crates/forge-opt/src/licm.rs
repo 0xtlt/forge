@@ -169,7 +169,9 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                             calls.push(i);
                         }
                     }
-                    ref d if d.writes_memory() => opaque = true,
+                    // Writes, and acquire loads / fences that may make other
+                    // threads' writes visible.
+                    ref d if d.writes_memory() || d.is_sync_barrier() => opaque = true,
                     _ => {}
                 }
             }
@@ -409,5 +411,44 @@ block4:
         let preheader = text.split("block1(").next().unwrap();
         assert!(preheader.contains("v0+2"), "the load is hoisted:\n{text}");
         assert!(!preheader.contains("bool"), "{text}");
+    }
+
+    /// A plain load after an `acquire` (or stronger) atomic load or a fence
+    /// in a wait loop reads data another thread published: hoisting it
+    /// above the barrier reads it before the flag says it is ready. A
+    /// `relaxed` load synchronizes with nothing, so the load still moves.
+    #[test]
+    fn plain_loads_stay_below_acquire_loads_and_fences() {
+        for (barrier, hoisted) in [
+            ("v2 = atomic_load.i8 acquire v1", false),
+            ("v2 = atomic_load.i8 seqcst v1", false),
+            ("fence acquire", false),
+            ("fence seqcst", false),
+            ("v2 = atomic_load.i8 relaxed v1", true),
+            ("", true),
+        ] {
+            let src = format!(r#"
+func @f(i64, i64) -> i64 export {{
+  deref_args 0 8
+block0(v0: i64, v1: i64):
+  jump block1
+block1:
+  {barrier}
+  v3 = load.i64 v0
+  v4 = iconst.i64 0
+  v5 = icmp ne v3, v4
+  brif v5, block2, block1
+block2:
+  return v3
+}}
+"#);
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            licm(f, &cx);
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let in_entry = f.block_insts(f.entry_block().unwrap()).iter().any(|&i| matches!(f.inst(i), InstData::Load { .. }));
+            assert_eq!(in_entry, hoisted, "{}", forge_ir::print::function_to_string(f, None));
+        }
     }
 }
