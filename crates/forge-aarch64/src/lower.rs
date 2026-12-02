@@ -3591,7 +3591,8 @@ fn plan_zero_range(base: ZeroBase, lo: i64, hi: i64) -> Option<SmallVec<[(i64, i
     let s = [8i64, 4, 2, 1].into_iter().find(|&s| s <= len)?;
     let mut over: SmallVec<[(i64, i64); 8]> = SmallVec::new();
     let mut p = lo;
-    while p + s <= hi {
+    // `s <= hi - p`, not `p + s <= hi`: `hi` may be near `i64::MAX`.
+    while s <= hi - p {
         over.push((p, s));
         p += s;
     }
@@ -3605,7 +3606,7 @@ fn plan_zero_range(base: ZeroBase, lo: i64, hi: i64) -> Option<SmallVec<[(i64, i
     let mut greedy: SmallVec<[(i64, i64); 8]> = SmallVec::new();
     let mut p = lo;
     while p < hi {
-        let s = [8i64, 4, 2, 1].into_iter().find(|&s| p + s <= hi && base.fits(p, s))?;
+        let s = [8i64, 4, 2, 1].into_iter().find(|&s| s <= hi - p && base.fits(p, s))?;
         greedy.push((p, s));
         p += s;
     }
@@ -4258,6 +4259,17 @@ mod zero_store_tests {
         let plan = |lo, hi| plan_zero_range(ZeroBase::Slot(0), lo, hi).unwrap().to_vec();
         assert_eq!(plan(1, 7), [(1, 1), (2, 2), (4, 2), (6, 1)]);
         assert_eq!(plan(0, 7), [(0, 4), (4, 2), (6, 1)]);
+    }
+
+    #[test]
+    fn plans_near_the_end_of_the_offsets_do_not_overflow() {
+        let p = Reg::vreg(VReg(0));
+        let base = ZeroBase::Reg(p);
+        let m = i64::MAX;
+        assert_eq!(plan_zero_range(base, m - 2, m), None);
+        assert_eq!(plan_zero_range(ZeroBase::Slot(0), m - 1, m).unwrap().to_vec(), [(m - 1, 1)]);
+        assert_eq!(plan_zero_range(ZeroBase::Slot(0), m - 7, m).unwrap().to_vec(), [(m - 7, 4), (m - 3, 2), (m - 1, 1)]);
+        assert_eq!(merged(&[zb(p, m - 2), zb(p, m - 1)]), (vec![(m - 2, 1), (m - 1, 1)], 2));
     }
 
     #[test]

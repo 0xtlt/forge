@@ -1308,7 +1308,7 @@ impl<'a> Lower<'a> {
                 && let InstData::Unary { op: UnaryOp::Bnot, arg, .. } = *self.f.inst(d)
             {
                 self.fuse(d);
-                let rn = self.reg(x);
+                let rn = self.logic_operand(op, x, ty);
                 let rm = self.reg(arg);
                 self.emit(MInst::AluRRR { op: nop, sz, rd, rn, rm });
                 return;
@@ -1316,38 +1316,38 @@ impl<'a> Lower<'a> {
         }
         for (x, y) in [(a, b), (b, a)] {
             if let Some((rm, shift, amt)) = self.shifted_operand(y, inst, ty) {
-                let rn = self.reg(x);
+                let rn = self.logic_operand(op, x, ty);
                 self.emit(MInst::AluRRRShift { op: aop, sz, rd, rn, rm, shift, amt });
                 return;
             }
         }
         for (x, y) in [(a, b), (b, a)] {
             if let Some((rm, amt)) = self.rotated_operand(y, inst, ty) {
-                let rn = self.reg(x);
+                let rn = self.logic_operand(op, x, ty);
                 self.emit(MInst::AluRRRShift { op: aop, sz, rd, rn, rm, shift: ShiftOp::Ror, amt });
                 return;
             }
         }
-        // A narrow `and` with a constant clears the bits above the type
-        // (`known_zext_base`), so its mask must be clean: a truncated
-        // wider constant shares the register of the wider one (`alias`),
-        // whose upper bits would survive. Materialize the masked value.
-        if op == BinaryOp::Band && ty.bits() < 32 {
-            for (x, y) in [(a, b), (b, a)] {
-                if let Some(c) = self.iconst(y)
-                    && self.c.alias[self.f.resolve(y).index()] != NONE
-                {
-                    self.consume(y);
-                    let rn = self.reg(x);
-                    let rm = self.load_const(sz, c);
-                    self.emit(MInst::AluRRR { op: aop, sz, rd, rn, rm });
-                    return;
-                }
-            }
-        }
-        let rn = self.reg(a);
-        let rm = self.reg(b);
+        let rn = self.logic_operand(op, a, ty);
+        let rm = self.logic_operand(op, b, ty);
         self.emit(MInst::AluRRR { op: aop, sz, rd, rn, rm });
+    }
+
+    /// The register of an operand of a logic op. A narrow `and` clears the
+    /// bits above the type (`known_zext_base`), so a constant operand must
+    /// be clean: a truncated wider constant shares the register of the
+    /// wider one (`alias`), whose upper bits would survive. Materialize the
+    /// masked value for every form of the `and` (plain, `bic`, shifted).
+    fn logic_operand(&mut self, op: BinaryOp, v: Value, ty: Type) -> Reg {
+        if op == BinaryOp::Band
+            && ty.bits() < 32
+            && let Some(c) = self.iconst(v)
+            && self.c.alias[self.f.resolve(v).index()] != NONE
+        {
+            self.consume(v);
+            return self.load_const(size_of(ty), c);
+        }
+        self.reg(v)
     }
 
     fn lower_shift(&mut self, inst: Inst, op: BinaryOp, rd: Reg, a: Value, b: Value, ty: Type) {

@@ -517,6 +517,53 @@ block2:
     run(&w, [([0x10005, 1, 0, 0], 5), ([0x10005, 0, 0, 0], 0), ([0xffff_ffff, 1, 0, 0], 5), ([0x1_0002, 1, 0, 0], 0)]);
 }
 
+#[test]
+fn a_narrow_bic_or_shifted_and_with_a_truncated_wide_mask_is_clean() {
+    // As above, with the other operand fused: `bic` of a `bnot` and the
+    // shifted-register `and` of an `ishl` must take the clean mask too.
+    for ty in ["i8", "i16"] {
+        let tmask: u64 = if ty == "i8" { 0xff } else { 0xffff };
+        for shl in [false, true] {
+            for swap in [false, true] {
+                let other = if shl { format!("v19 = iconst.{ty} 1\n  v20 = ishl v6, v19") } else { format!("v20 = bnot.{ty} v6") };
+                let (l, r) = if swap { ("v3", "v20") } else { ("v20", "v3") };
+                let w = compile(&format!(
+                    "func @f(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 65541
+  v3 = trunc.{ty} v2
+  v4 = iconst.i64 0
+  jump block1(v4)
+block1(v5: i64):
+  v6 = trunc.{ty} v0
+  {other}
+  v7 = band {l}, {r}
+  v8 = iconst.{ty} 0
+  v9 = icmp ne v1, v4
+  v10 = select v9, v7, v8
+  v11 = uext.i64 v10
+  v12 = iconst.i64 1
+  v13 = iadd v5, v12
+  v14 = iconst.i64 3
+  v15 = icmp ult v13, v14
+  brif v15, block1(v13), block2
+block2:
+  return v11
+}}"
+                ));
+                let model = |x: u64| (if shl { x << 1 } else { !x }) & tmask & 5;
+                let inputs = [0, 1, 2, 0x8002, 0xffff, 0x1_0002, u64::MAX];
+                if shl {
+                    assert_eq!(model(0x8002), 4);
+                } else {
+                    assert_eq!(model(0), 5);
+                }
+                run(&w, inputs.iter().flat_map(|&x| [([x, 1, 0, 0], model(x)), ([x, 0, 0, 0], 0)]));
+            }
+        }
+    }
+}
+
 /// The target of the branch at `w[k]` (`tbz`/`tbnz`, `b`), as an index.
 fn branch_target(w: &[u32], k: usize) -> usize {
     let x = w[k];
