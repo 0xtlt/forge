@@ -724,13 +724,15 @@ pub(crate) fn plugin_links_to(plugin: &Path, tc: &Toolchain) -> Option<bool> {
 }
 
 /// The Forge plugin: `FORGE_BACKEND`, next to the `forge` binary, or where
-/// `forge setup` put it.
+/// `forge setup` put it. An explicit `FORGE_HOME` names the installation to
+/// use: only its plugin counts, not one a build left next to the binary.
 pub(crate) fn find_plugin() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("FORGE_BACKEND").map(PathBuf::from) {
         return p.is_file().then_some(p);
     }
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).and_then(|e| e.parent().map(Path::to_path_buf));
-    let candidates = [exe_dir.map(|d| d.join(PLUGIN)), Some(store::forge_home().join("backend").join(PLUGIN))];
+    let sibling = exe_dir.filter(|_| std::env::var_os("FORGE_HOME").is_none()).map(|d| d.join(PLUGIN));
+    let candidates = [sibling, Some(store::forge_home().join("backend").join(PLUGIN))];
     candidates.into_iter().flatten().find(|p| p.is_file())
 }
 

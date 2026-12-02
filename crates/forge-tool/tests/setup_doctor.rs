@@ -85,7 +85,11 @@ impl Fixture {
     }
 
     fn forge(&self, args: &[&str], env: &[(&str, &str)]) -> Out {
-        let mut cmd = Command::new(FORGE);
+        self.run(Path::new(FORGE), args, env)
+    }
+
+    fn run(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
+        let mut cmd = Command::new(exe);
         for (name, _) in std::env::vars_os() {
             let text = name.to_string_lossy();
             if ["FORGE_", "__FORGE_", "CARGO", "RUSTUP", "RUSTC", "RUSTFLAGS"].iter().any(|p| text.starts_with(p)) {
@@ -414,4 +418,24 @@ fn doctor_fails_a_broken_installation() {
     fs::remove_dir_all(f.0.join("rustup")).unwrap();
     let out = f.doctor(&[("CARGO_HOME", f.0.join("cargo-home").to_str().unwrap())]);
     assert!(out.code == 1 && line(&out, "FAIL", "toolchain").contains("no Rust toolchain found"), "{}", out.stdout);
+}
+
+/// A plugin next to the `forge` binary (a dev build in `target/debug`) is
+/// not used when `FORGE_HOME` names the installation.
+#[test]
+fn a_plugin_next_to_forge_does_not_hide_forge_home() {
+    let f = Fixture::new("sibling");
+    let bin = f.0.join("dev-build");
+    fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("forge");
+    fs::copy(FORGE, &exe).unwrap();
+    fs::write(bin.join(PLUGIN), b"\0@rpath/librustc_driver-deadbeefdeadbeef.dylib\0").unwrap();
+    let path = f.complete();
+    let env: Vec<(&str, &str)> = path.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let out = f.run(&exe, &["doctor"], &env);
+    assert!(out.code == 1 && line(&out, "FAIL", "plugin").contains("not installed"), "{}", out.stdout);
+    f.setup();
+    let out = f.run(&exe, &["doctor"], &env);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert!(line(&out, "pass", "plugin").contains("built for this rustc"));
 }
