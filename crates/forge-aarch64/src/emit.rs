@@ -387,7 +387,7 @@ fn err<T>(s: impl Into<String>) -> R<T> {
 }
 
 fn align_up(v: u32, a: u32) -> u32 {
-    (v + a - 1) & !(a - 1)
+    v.next_multiple_of(a)
 }
 
 /// Runs register allocation on the lowered function and emits machine code.
@@ -2755,29 +2755,37 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
                 let window = f.slots[i as usize].size.clamp(8, PAIR_REACH) as u64;
                 std::cmp::Reverse(weight[i as usize] as u64 * 1024 / window)
             });
-            off = slots_at;
-            let mut place = |i: u32, off: &mut u32| {
-                let s = &f.slots[i as usize];
-                *off = align_up(*off, align_of(i as usize));
-                ec.slot_off[i as usize] = *off;
-                *off += s.size;
+            // Placed in u64 first: the new order can need more padding than
+            // the old one, past what `locals` (rounded to 16) holds in u32.
+            // Then the old order stays.
+            let mut new_off = vec![0u32; f.slots.len()];
+            let mut cand = slots_at as u64;
+            let align_u64 = |v: u64, a: u64| v.div_ceil(a) * a;
+            let mut place = |i: u32, off: &mut u64| {
+                *off = align_u64(*off, align_of(i as usize) as u64);
+                new_off[i as usize] = *off as u32;
+                *off += f.slots[i as usize].size as u64;
             };
             // The densest fill the window above sp; the next ones go to
             // the top of the frame, the densest nearest x29 (a pair also
             // reaches 512 bytes below it); the slots without pair
             // accesses lie in between, in their order.
             let mut k = 0;
-            while k < hot.len() && off < PAIR_REACH {
-                place(hot[k], &mut off);
+            while k < hot.len() && cand < PAIR_REACH as u64 {
+                place(hot[k], &mut cand);
                 k += 1;
             }
             for i in 0..f.slots.len() as u32 {
                 if weight[i as usize] == 0 {
-                    place(i, &mut off);
+                    place(i, &mut cand);
                 }
             }
             for &i in hot[k..].iter().rev() {
-                place(i, &mut off);
+                place(i, &mut cand);
+            }
+            if align_u64(cand, 16) <= u32::MAX as u64 {
+                ec.slot_off.copy_from_slice(&new_off);
+                off = cand as u32;
             }
         }
     }
@@ -4497,7 +4505,7 @@ impl Emitter<'_> {
         {
             return Some((17, off - b));
         }
-        if !(0..1 << 24).contains(&off) {
+        if off < 0 {
             return None;
         }
         // One `add`: of `off`, or of a multiple of 4096 next to it. Two
@@ -4513,12 +4521,17 @@ impl Emitter<'_> {
         } else {
             return None;
         };
+        // From 16 MiB, `add_imm` builds the offset in x16 first.
+        let far = b >= 1 << 24;
         let needed = |em: &Self, base: Option<i64>| base.is_some_and(|b| em.vec_far_ahead(b) > 0);
         let x17 = needed(self, self.far_base) && !needed(self, self.page_base.and_then(|(r, b)| (r == 31).then_some(b)));
         let rd = if x17 { 17 } else { 16 };
         self.add_imm(rd, 31, b);
         if x17 {
             self.page_base = Some((31, b));
+            if far {
+                self.far_base = None;
+            }
         } else {
             self.far_base = Some(b);
         }
@@ -6036,6 +6049,44 @@ mod post_alloc_tests {
             live
         });
         (words, live.iter().map(|&li| lc.mblocks[li].id).collect())
+    }
+
+    #[test]
+    fn reordered_slots_that_overflow_the_frame_keep_their_order() {
+        // Slot 0: Q pairs (align 16); slot 1: X pairs; slot 2 fills the
+        // rest of a 0xFFFFFFF0-byte frame. Moving slot 1 first pads slot 0
+        // past u32.
+        let qpair = MInst::LoadPair { op: LoadOp::Q128, rd1: vr(0), rd2: vr(1), mem: AMode::Slot { slot: 0, off: 0 } };
+        let xpair = MInst::LoadPair { op: LoadOp::X64, rd1: xr(9), rd2: xr(10), mem: AMode::Slot { slot: 1, off: 0 } };
+        let lc = build_blocks(&[&[qpair, xpair, MInst::Ret { info: 0 }]]);
+        let mut f = Function::default();
+        f.slots = vec![
+            forge_ir::StackSlotData { size: 32, align: 16 },
+            forge_ir::StackSlotData { size: 24, align: 8 },
+            forge_ir::StackSlotData { size: 0xFFFF_FFB8, align: 8 },
+        ];
+        let mut ec = EmitCtx::default();
+        let fr = layout_frame(&lc, &mut ec, &f);
+        assert_eq!(fr.locals, 0xFFFF_FFF0);
+        assert_eq!(ec.slot_off, [0, 32, 56]);
+    }
+
+    #[test]
+    fn copies_beyond_16_mib_share_one_base() {
+        let q = |off| MInst::LoadPair { op: LoadOp::Q128, rd1: vr(0), rd2: vr(1), mem: AMode::Slot { slot: 0, off } };
+        let lc = build_blocks(&[&[q(0), q(32), q(64), MInst::Ret { info: 0 }]]);
+        let base = (1i64 << 24) + 16;
+        let (r, words) = with_emitter(&lc, &no_frame(), &[], &[base as u32], |em| {
+            let mut r = Vec::new();
+            for k in 0..3 {
+                em.at = k;
+                r.push(em.vec_far(base + 32 * k as i64, 16, true));
+            }
+            r
+        });
+        assert_eq!(r, [Some((16, 0)), Some((16, 32)), Some((16, 64))]);
+        // movz, movk and one add: the address is built once.
+        assert_eq!(words.len(), 3);
     }
 
     #[test]
