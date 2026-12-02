@@ -2543,6 +2543,9 @@ fn inline_into(
                     let limit = MANY_SITES_THRESHOLD + 4 * nconst;
                     choice = choice.filter(|&(cost, partial)| cost <= limit || (!partial && done[callee.index()].get().is_some_and(|d| d.fits(limit))));
                 }
+                // What survives of the full copy at this site, once asked
+                // (by the footprint rule or a benefit gate), with its cost.
+                let mut survived: Option<(usize, usize)> = charged.and_then(|(c, left)| left.map(|l| (c, l)));
                 // A large shared copy needs a benefit (see `BENEFIT_COST`).
                 let mut gated = false;
                 if info.benefit
@@ -2567,12 +2570,14 @@ fn inline_into(
                         let limit = if lvl_depth > 0 { BENEFIT_COST + BENEFIT_COST / 2 } else { BENEFIT_COST };
                         let (cost, _) = choice.unwrap();
                         let benefit = (dn.predicate_path.is_some() && !error) || {
-                            // What the footprint rule already asked of this copy.
-                            let known = charged.and_then(|(c, left)| left.filter(|_| c == cost));
-                            let left = known.unwrap_or_else(|| {
-                                let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done));
-                                surviving_cost(f, f.list(args), dn, &consts, cost, ends_meet(dn, ci), decls)
-                            });
+                            let left = survived.filter(|s| s.0 == cost).map_or_else(
+                                || {
+                                    let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done));
+                                    surviving_cost(f, f.list(args), dn, &consts, cost, ends_meet(dn, ci), decls)
+                                },
+                                |s| s.1,
+                            );
+                            survived = Some((cost, left));
                             if let Some(c) = charged.as_mut().filter(|c| c.0 == cost) {
                                 c.1 = Some(left);
                             }
@@ -2608,17 +2613,20 @@ fn inline_into(
                     let (cost, _) = choice.unwrap();
                     let limit = FEW_BENEFIT_COST;
                     let benefit = dn.predicate_path.is_some() || {
-                        let known = charged.and_then(|(c, left)| left.filter(|_| c == cost));
-                        let left = known.unwrap_or_else(|| {
-                            let ci = big.as_ref().unwrap();
-                            surviving_cost(f, f.list(args), dn, &consts, cost, ends_meet(dn, ci), decls)
-                        });
+                        let left = survived.filter(|s| s.0 == cost).map_or_else(
+                            || {
+                                let ci = big.as_ref().unwrap();
+                                surviving_cost(f, f.list(args), dn, &consts, cost, ends_meet(dn, ci), decls)
+                            },
+                            |s| s.1,
+                        );
                         if let Some(c) = charged.as_mut().filter(|c| c.0 == cost) {
                             c.1 = Some(left);
                         }
                         left <= limit
                     };
                     if !benefit {
+                        gated = true;
                         choice = dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true));
                     }
                 }
@@ -2645,7 +2653,7 @@ fn inline_into(
                         orig_size <= DROPPED_RESULT_CALLER && d.allocs
                     }
                 });
-                // (A call that `SHARED_THRESHOLD` or the benefit gate cut down to
+                // (A call that `SHARED_THRESHOLD` or a benefit gate cut down to
                 // its fast side still takes the whole body of a result that is
                 // dropped at once.)
                 if (choice.is_none() || capped || gated) && choice.is_none_or(|(_, partial)| partial) && !ponly && level >= OptLevel::O2 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
@@ -4449,6 +4457,48 @@ block3:
   return y
 block4:
   return x
+}}
+func @keep(i64, i64) -> i64 export {{
+block0(p: i64, x: i64):
+  r = call @make(p, x)
+  return r
+}}
+"#
+        );
+        let (_, opt) = optimize_early(&src);
+        assert!(!calls(&opt, "peek", "make"), "{opt}");
+    }
+
+    #[test]
+    fn few_site_gate_still_copies_a_result_dropped_at_once() {
+        let o = crate::options();
+        if !o.few_sites_limit || o.inline_threshold.is_some() {
+            return;
+        }
+        // An allocating constructor with two call sites, no error path and
+        // a cheap fast side: the benefit gate leaves it alone, and the
+        // few-site gate finds too much of its full copy (about 270) left.
+        // Its result is freed at once, so the whole body still goes in.
+        let make = format!(
+            "  brif x, block1, block2\nblock1:\n  eight = iconst.i64 8\n  a = call @__rust_alloc(eight, eight)\n  store a, p\n  return x\nblock2:\n{}  sz = iconst.i64 8\n  b = call @__rust_alloc(sz, sz)\n  store b, p\n  return v130\n",
+            chain("v", "x", "x", 130)
+        );
+        let pad = chain("g", "x", "y", 10);
+        let src = format!(
+            r#"decl @__rust_alloc(i64, i64) -> i64 import nounwind
+decl @__rust_dealloc(i64, i64, i64) import nounwind
+func @make(i64, i64) -> i64 local {{
+block0(p: i64, x: i64):
+{make}}}
+func @peek(i64, i64) -> i64 export {{
+  ss0 = slot 8 align 8
+block0(x: i64, y: i64):
+{pad}  p = stack_addr ss0
+  r = call @make(p, g10)
+  ptr = load.i64 p
+  eight = iconst.i64 8
+  call @__rust_dealloc(ptr, eight, eight)
+  return r
 }}
 func @keep(i64, i64) -> i64 export {{
 block0(p: i64, x: i64):
