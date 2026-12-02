@@ -5758,6 +5758,7 @@ mod post_alloc_tests {
         };
         let (mut lines, mut win_epilogues, mut code, mut fixups, mut relocs) = Default::default();
         let (mut pool, mut pool_fix, mut call_sites, mut block_cold, mut dead_ends) = Default::default();
+        let mut raw_branch_reg = false;
         let n = lc.num_mblock_ids as usize;
         let mut em = Emitter {
             insts: &lc.insts,
@@ -5796,6 +5797,7 @@ mod post_alloc_tests {
             call_sites: &mut call_sites,
             block_cold: &mut block_cold,
             dead_ends: &mut dead_ends,
+            raw_branch_reg: &mut raw_branch_reg,
             far_base: None,
             page_base: None,
             at: 0,
