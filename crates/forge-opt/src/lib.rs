@@ -401,6 +401,9 @@ pub(crate) struct Options {
     /// Charge shared inline copies against the caller's footprint budget
     /// (default; `FORGE_NO_INLINE_FOOTPRINT=1` disables).
     pub inline_footprint: bool,
+    /// Copies of large shared bodies need a specialization benefit at O3
+    /// (default; `FORGE_NO_INLINE_BENEFIT=1` disables).
+    pub inline_benefit: bool,
     steps: [PipelineStep; PASSES.len()],
 }
 
@@ -437,6 +440,7 @@ pub(crate) fn options() -> &'static Options {
             xcrate_inline: env("FORGE_XCRATE_INLINE").and_then(|s| s.parse().ok()),
             vectorize: env("FORGE_VECTORIZE").is_none_or(|s| s != "0"),
             inline_footprint: env("FORGE_NO_INLINE_FOOTPRINT").is_none_or(|s| s == "0"),
+            inline_benefit: env("FORGE_NO_INLINE_BENEFIT").is_none_or(|s| s == "0"),
             steps,
         }
     })
