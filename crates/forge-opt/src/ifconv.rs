@@ -89,7 +89,9 @@ fn swap_loads(f: &mut Function) -> bool {
                 k += 1;
                 continue;
             };
-            // The partner load, with nothing writing memory in between.
+            // The partner load, with nothing writing memory or synchronizing
+            // (an acquire load or fence) in between: the rewrite reads both
+            // pointers at the first load.
             let mut partner = None;
             for (j, &i2) in f.blocks[b.index()].insts.iter().enumerate().skip(k + 1) {
                 let d = *f.inst(i2);
@@ -105,7 +107,7 @@ fn swap_loads(f: &mut Function) -> bool {
                     partner = Some((j, i2, fl2));
                     break;
                 }
-                if d.writes_memory() || d.is_call() || d.is_terminator() {
+                if d.writes_memory() || d.is_sync_barrier() || d.is_call() || d.is_terminator() {
                     break;
                 }
             }
@@ -778,6 +780,37 @@ block3:
                 let i = f.block_insts(f.layout[3])[0];
                 assert_eq!(loaded_before_in(f, &ana.cfg, ana.dt(), i, h), ok, "{src}");
             }
+        }
+    }
+
+    /// Both loads are read where the first one was: an acquire load or a
+    /// fence between them would let the second read data before it is
+    /// published.
+    #[test]
+    fn swap_loads_stop_at_sync_barriers() {
+        for (barrier, swapped) in [
+            ("", true),
+            ("v9 = atomic_load.i64 relaxed v2", true),
+            ("v9 = atomic_load.i64 acquire v2", false),
+            ("fence acquire", false),
+            ("fence seqcst", false),
+        ] {
+            let src = format!(r#"
+func @f(i8, i64, i64) -> i64 export {{
+block0(v0: i8, v1: i64, v2: i64):
+  v3 = select v0, v1, v2
+  v4 = load.i64 v3
+  {barrier}
+  v5 = select v0, v2, v1
+  v6 = load.i64 v5
+  v7 = iadd v4, v6
+  return v7
+}}
+"#);
+            let mut module = forge_ir::parse::parse_module(&src).unwrap();
+            let f = module.bodies[0].as_mut().unwrap();
+            assert_eq!(swap_loads(f), swapped, "{src}");
+            forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
         }
     }
 }

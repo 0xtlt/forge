@@ -176,6 +176,9 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 }
             }
         }
+        // An acquire load or fence in the loop may be what makes a pointer
+        // valid to read (another thread published it).
+        let sync = l.blocks.iter().any(|&b| f.block_insts(b).iter().any(|&i| f.inst(i).is_sync_barrier()));
         let alias = &alias;
         // `Some(true)` uses the stack proof, subject to the hoisting limit.
         let plain_load_ok = |f: &Function, i: Inst, allow_slot: bool| -> Option<bool> {
@@ -212,7 +215,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         // (`scoped`, for the whole call) or constant data.
         let anywhere = |f: &Function, i: Inst, b: Block| -> bool {
             let InstData::Load { flags, addr, offset, .. } = *f.inst(i) else { return true };
-            if flags.contains(MemFlags::SCOPED) || exiting.iter().all(|&e| dt.dominates(b, e)) {
+            if flags.contains(MemFlags::SCOPED) || (!sync && exiting.iter().all(|&e| dt.dominates(b, e))) {
                 return true;
             }
             matches!(crate::alias::decompose(f, addr, offset as i64).0, crate::alias::Base::Sym(_) | crate::alias::Base::Slot(_))
@@ -435,6 +438,40 @@ block0(v0: i64, v1: i64):
 block1:
   {barrier}
   v3 = load.i64 v0
+  v4 = iconst.i64 0
+  v5 = icmp ne v3, v4
+  brif v5, block2, block1
+block2:
+  return v3
+}}
+"#);
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            licm(f, &cx);
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let in_entry = f.block_insts(f.entry_block().unwrap()).iter().any(|&i| matches!(f.inst(i), InstData::Load { .. }));
+            assert_eq!(in_entry, hoisted, "{}", forge_ir::print::function_to_string(f, None));
+        }
+    }
+
+    /// A `readonly notrap` load may be safe only because an acquire load
+    /// or fence in the loop saw its pointer published: it stays in the
+    /// loop even when its block dominates the exits.
+    #[test]
+    fn readonly_notrap_loads_stay_below_sync_barriers() {
+        for (barrier, hoisted) in [
+            ("v2 = atomic_load.i8 acquire v1", false),
+            ("fence acquire", false),
+            ("", true),
+        ] {
+            let src = format!(r#"
+func @f(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  jump block1
+block1:
+  {barrier}
+  v3 = load.i64 notrap readonly v0
   v4 = iconst.i64 0
   v5 = icmp ne v3, v4
   brif v5, block2, block1
