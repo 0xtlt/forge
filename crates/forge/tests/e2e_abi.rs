@@ -1156,11 +1156,12 @@ fn three_way_comparison_against_mask_constant() {
     let c = r#"
 #include <stdio.h>
 #include <stdint.h>
+#include <inttypes.h>
 int64_t c16(uint64_t); int64_t cmax(uint64_t); int64_t w31(uint32_t); int64_t w16(uint32_t);
 int main(void) {
   uint64_t xs[] = {0, 1, 0xfffe, 0xffff, 0x10000, 0x7ffffffe, 0x7fffffff, 0x80000000, 0x7ffffffffffffffe, 0x7fffffffffffffff, 0x8000000000000000, ~0ull};
   for (int i = 0; i < 12; i++)
-    printf("%lld%lld%lld%lld ", c16(xs[i]), cmax(xs[i]), w31((uint32_t)xs[i]), w16((uint32_t)xs[i]));
+    printf("%" PRId64 "%" PRId64 "%" PRId64 "%" PRId64 " ", c16(xs[i]), cmax(xs[i]), w31((uint32_t)xs[i]), w16((uint32_t)xs[i]));
   printf("\n");
   return 0;
 }
@@ -1168,5 +1169,44 @@ int main(void) {
     let want = "-1-1-1-1 -1-1-1-1 -1-1-1-1 0-1-1-1 1-1-10 1-1-11 1-101 1-111 1-111 1011 11-1-1 1111 \n";
     for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
         assert_eq!(common::run_opt("cmp3k", &ir, c, opt), want, "{opt:?}");
+    }
+}
+
+/// A narrow three-way comparison with the constant on the left,
+/// `(208 >u d) - (208 <u d)` for `d = byte - 48`: swapped to `d <u 208`,
+/// it must still compare the zero-extended byte (`byte = 0` is `d = 208`,
+/// equal, 0), not the 32-bit difference of a range check (-48, above).
+#[test]
+fn narrow_three_way_comparison_constant_left() {
+    require_cc!();
+    let ir = r#"
+func @digit(i64) -> i64 export {
+block0(p: i64):
+  b = load.i8 p
+  z = iconst.i8 48
+  d = isub b, z
+  k = iconst.i8 208
+  g = icmp ugt k, d
+  l = icmp ult k, d
+  ge = uext.i64 g
+  le = uext.i64 l
+  r = isub ge, le
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <inttypes.h>
+int64_t digit(const uint8_t *);
+int main(void) {
+  uint8_t xs[] = {0, 47, 48, 57, 255};
+  for (int i = 0; i < 5; i++) printf("%" PRId64 " ", digit(&xs[i]));
+  printf("\n");
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("cmp3n", ir, c, opt), "0 -1 1 1 1 \n", "{opt:?}");
     }
 }

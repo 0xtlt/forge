@@ -2458,7 +2458,8 @@ impl<'a> Lower<'a> {
         // An unsigned compare of a zero-extended word with a constant that
         // fits the word compares the word: no extension to make
         // (`sid as usize > MAX`).
-        if ty == Type::I64
+        if !exact
+            && ty == Type::I64
             && !signed
             && self.iconst(b).is_some_and(|k| k <= u32::MAX as u64)
             && let Some(u) = user
@@ -2472,7 +2473,9 @@ impl<'a> Lower<'a> {
             a_user = Some(d);
         }
         // `(x & m) ==/!= 0`: `tst x, #m`.
-        if let Some(c) = self.tst_and(cc, a, b, a_user) {
+        if !exact
+            && let Some(c) = self.tst_and(cc, a, b, a_user)
+        {
             return c;
         }
         let bits = ty.bits();
@@ -2535,7 +2538,7 @@ impl<'a> Lower<'a> {
         // halfword just loaded loads it sign-extended (ldrsb / ldrsh). (The
         // compare may itself be emitted later, at the branch that uses it:
         // nothing may write memory from the load to the end of the block.)
-        let ra = if self.is_range_check(cc, a, b) {
+        let ra = if !exact && self.is_range_check(cc, a, b) {
             self.reg(a)
         } else if signed
             && let Some(u) = user
