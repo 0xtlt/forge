@@ -81,7 +81,8 @@ impl Drop for PrivateDir {
 
 /// Refuses a parent another user could rename entries out of: on Unix it
 /// must be a directory owned by the current user with no group or other
-/// write bit, or a sticky directory. Symlinks to the parent are followed.
+/// write bit, or a sticky directory owned by root or the current user.
+/// Symlinks to the parent are followed.
 #[cfg(unix)]
 fn check_parent(parent: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -90,18 +91,21 @@ fn check_parent(parent: &Path) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("{} is not a directory", parent.display())));
     }
     let mode = meta.mode();
+    let uid = meta.uid();
     // SAFETY: `geteuid` has no preconditions and cannot fail.
-    let private = meta.uid() == unsafe { libc::geteuid() } && mode & 0o022 == 0;
-    let sticky = mode & 0o1000 != 0;
+    let euid = unsafe { libc::geteuid() };
+    let private = uid == euid && mode & 0o022 == 0;
+    let sticky = mode & 0o1000 != 0 && (uid == 0 || uid == euid);
     if private || sticky {
         Ok(())
     } else {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "temporary directory {} (mode {:o}) is writable by other users without the sticky bit; set TMPDIR to a private directory",
+                "temporary directory {} (mode {:o}, uid {}) is not private or root/self-owned sticky; set TMPDIR to a private directory",
                 parent.display(),
-                mode & 0o7777
+                mode & 0o7777,
+                uid
             ),
         ))
     }
