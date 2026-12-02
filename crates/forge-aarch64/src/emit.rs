@@ -2465,9 +2465,9 @@ fn lc_is_merged(direct: &[u32], t: usize) -> bool {
 /// It only looks at blocks that are emitted (`forward` is resolved).
 /// Loops stay contiguous, hot code stays apart from cold code, and targets
 /// of jump tables stay within the reach of their entries.
-fn place_edge_blocks(lc: &LowerCtx, forward: &[u32], live: &mut Vec<usize>) {
+fn place_edge_blocks(lc: &LowerCtx, forward: &[u32], live: &mut Vec<usize>, repair: bool) {
     let main = lc.order.len();
-    if live.len() < 4 || lc.mblocks.len() == main {
+    if live.len() < 4 || (lc.mblocks.len() == main && !repair) {
         return;
     }
     let n = lc.num_mblock_ids as usize;
@@ -2581,6 +2581,9 @@ fn place_edge_blocks(lc: &LowerCtx, forward: &[u32], live: &mut Vec<usize>) {
         (next[p], prev[t]) = (e as u32, e as u32);
         moved = true;
     }
+    if repair {
+        moved |= repair_fallthroughs(lc, forward, live[0], &index_of, &fixed, &owner, &mut next, &mut prev);
+    }
     if moved {
         let mut at = live[0] as u32;
         live.clear();
@@ -2589,6 +2592,150 @@ fn place_edge_blocks(lc: &LowerCtx, forward: &[u32], live: &mut Vec<usize>) {
             at = next[at as usize];
         }
     }
+}
+
+/// `FORGE_NO_FALLTHROUGH_REPAIR=1`: no `repair_fallthroughs`.
+fn fallthrough_repair() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("FORGE_NO_FALLTHROUGH_REPAIR").is_none())
+}
+
+/// Move a hot block right after a hot block that jumps to it, when the
+/// branch forwarding left them apart (`b.cond A; b T` or `b T`):
+///
+/// ```text
+///     X:  b.eq A                 X:  b.eq A
+///         b T                    T:  ...
+///     F:  ...             =>         ret
+///     T:  ...                    F:  ...
+///         ret
+/// ```
+/// Only when nothing falls into `T` (nor out of it, unless what `T`
+/// falls into instead also saves a branch), so every move takes one `b`
+/// less. `T` and `X` are hot ordinary blocks of the same innermost loop
+/// (loops stay contiguous), `T` is not the entry, a landing pad or a
+/// table's target. One pass over the blocks, each moved at most once.
+#[allow(clippy::too_many_arguments)]
+fn repair_fallthroughs(
+    lc: &LowerCtx,
+    forward: &[u32],
+    entry: usize,
+    index_of: &[u32],
+    fixed: &[bool],
+    owner: &[u32],
+    next: &mut [u32],
+    prev: &mut [u32],
+) -> bool {
+    let main = lc.order.len();
+    let cold = |li: usize| lc.cold_ids.get(lc.mblocks[li].id as usize).copied().unwrap_or(false);
+    // (Edge blocks belong to the block before them in `mblocks`, which
+    // may be in another loop than where they are emitted.)
+    let loop_of = |li: usize| {
+        if lc.loop_of.is_empty() {
+            Some(NONE)
+        } else if (lc.mblocks[li].id as usize) < main {
+            Some(lc.loop_of.get(owner[li] as usize).copied().unwrap_or(NONE))
+        } else {
+            None
+        }
+    };
+    let last = |li: usize| {
+        let mb = &lc.mblocks[li];
+        (mb.end > mb.start).then(|| lc.insts[mb.end as usize - 1])
+    };
+    // A block of one test, copied into the jumps to it (see `emit_body`).
+    let test = |id: u32| {
+        let li = index_of[id as usize];
+        if li == NONE {
+            return None;
+        }
+        let mb = &lc.mblocks[li as usize];
+        match last(li as usize) {
+            Some(MInst::CondBr { taken, not_taken, .. }) if mb.end - mb.start <= 2 => {
+                Some((forward[taken as usize], forward[not_taken as usize]))
+            }
+            _ => None,
+        }
+    };
+    // `a` ends with a branch to `b`, so `b` right after it saves one (or
+    // jumps to a test that branches to `b`).
+    let falls = |a: u32, b: u32| {
+        if a == NONE || b == NONE {
+            return false;
+        }
+        let id = lc.mblocks[b as usize].id;
+        match last(a as usize) {
+            Some(MInst::Jump { target: t }) => {
+                let t = forward[t as usize];
+                t == id || test(t).is_some_and(|(x, y)| x == id || y == id)
+            }
+            Some(MInst::Invoke { normal: t, .. }) => forward[t as usize] == id,
+            Some(MInst::CondBr { taken, not_taken, .. }) => forward[taken as usize] == id || forward[not_taken as usize] == id,
+            _ => false,
+        }
+    };
+    let mut moved = false;
+    let mut x = entry as u32;
+    while x != NONE {
+        let xi = x as usize;
+        let f = next[xi];
+        let cands = match last(xi) {
+            Some(MInst::Jump { target }) => [forward[target as usize], NONE],
+            Some(MInst::CondBr { taken, not_taken, .. }) => [forward[not_taken as usize], forward[taken as usize]],
+            _ => [NONE, NONE],
+        };
+        if cands[0] == NONE || cold(xi) || falls(x, f) {
+            x = f;
+            continue;
+        }
+        for t_id in cands {
+            if t_id == NONE || t_id as usize >= main || fixed[t_id as usize] || t_id == lc.mblocks[xi].id {
+                continue;
+            }
+            let ti = index_of[t_id as usize];
+            if ti == NONE {
+                continue;
+            }
+            let t = ti as usize;
+            let (p, n) = (prev[t], next[t]);
+            // The entry, or not emitted (forwarded), or something falls in.
+            if p == NONE || falls(p, ti) || cold(t) {
+                continue;
+            }
+            let tb = &lc.mblocks[t];
+            // Returns and traps shared with a copy emitted before them,
+            // and tests copied into the jumps to them (see `emit_body`).
+            let len = tb.end - tb.start;
+            if (len == 1 && !matches!(last(t), Some(MInst::Jump { .. } | MInst::CondBr { .. })))
+                || (len <= 2 && matches!(last(t), Some(MInst::CondBr { .. })))
+            {
+                continue;
+            }
+            match (loop_of(xi), loop_of(t)) {
+                (Some(a), Some(b)) if a == b => {}
+                _ => continue,
+            }
+            // One branch less for `x`; `t` keeps or gains a fallthrough,
+            // or what falls into its old place instead pays for it.
+            let gain = 1 + falls(ti, f) as i32 + falls(p, n) as i32 - falls(ti, n) as i32;
+            if gain <= 0 {
+                continue;
+            }
+            next[p as usize] = n;
+            if n != NONE {
+                prev[n as usize] = p;
+            }
+            (prev[t], next[t]) = (x, f);
+            next[xi] = ti;
+            if f != NONE {
+                prev[f as usize] = ti;
+            }
+            moved = true;
+            break;
+        }
+        x = next[xi];
+    }
+    moved
 }
 
 fn emit_body(
@@ -2607,7 +2754,7 @@ fn emit_body(
     live.clear();
     let _ = nb;
     live.extend(lc.emit_seq.iter().map(|&li| li as usize).filter(|&li| li == 0 || forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id));
-    place_edge_blocks(lc, forward, live);
+    place_edge_blocks(lc, forward, live, fallthrough_repair());
     // Branch predecessors of each block (after forwarding): a block entered
     // only from the block emitted before it starts with that block's flags.
     let mut npreds = vec![0u32; lc.num_mblock_ids as usize];
@@ -4950,7 +5097,7 @@ mod post_alloc_tests {
         };
         let place = |lc: &LowerCtx, live: &[usize]| {
             let mut live = live.to_vec();
-            place_edge_blocks(lc, &[0, 1, 2, 3, 4], &mut live);
+            place_edge_blocks(lc, &[0, 1, 2, 3, 4], &mut live, false);
             live.iter().map(|&li| lc.mblocks[li].id).collect::<Vec<_>>()
         };
         let x = [br(4, 1)];
@@ -4986,6 +5133,88 @@ mod post_alloc_tests {
         assert_eq!(place(&lc, &all), [0, 1, 4, 2, 3]);
         lc.loop_of = vec![NONE, NONE, 0, 0];
         assert_eq!(place(&lc, &all), [0, 1, 4, 2, 3]);
+    }
+
+    #[test]
+    fn hot_targets_left_apart_by_forwarding_come_next() {
+        let jump = |target| MInst::Jump { target };
+        let br = |taken, not_taken| MInst::CondBr { kind: CondBrKind::Zero(xr(0), Size::X), taken, not_taken };
+        let mov = MInst::Mov { rd: xr(1), rm: xr(2) };
+        let ret = MInst::Ret { info: 0 };
+        // Main blocks 0..5 = X, F, P, T, N, emitted in that order.
+        let build = |blocks: &[&[MInst]]| {
+            let mut lc = LowerCtx::default();
+            for (id, insts) in blocks.iter().enumerate() {
+                let start = lc.insts.len() as u32;
+                lc.insts.extend_from_slice(insts);
+                lc.mblocks.push(MBlock { id: id as u32, start, end: lc.insts.len() as u32, ..Default::default() });
+            }
+            lc.order = (0..blocks.len()).map(forge_ir::Block::new).collect();
+            lc.num_mblock_ids = blocks.len() as u32;
+            lc
+        };
+        let place = |lc: &LowerCtx, forward: &[u32], repair: bool| {
+            let mut live: Vec<usize> = (0..lc.mblocks.len()).filter(|&li| li == 0 || forward[li] == li as u32).collect();
+            place_edge_blocks(lc, forward, &mut live, repair);
+            live.iter().map(|&li| lc.mblocks[li].id).collect::<Vec<_>>()
+        };
+        let id: [u32; 5] = [0, 1, 2, 3, 4];
+        let unchanged = [0, 1, 2, 3, 4];
+        let moved = [0, 3, 1, 2, 4];
+        // X: `b.cond P; b T` (neither is F): T comes next, the `b` goes.
+        let body = [mov, mov, ret];
+        let (x, xj) = ([br(2, 3)], [mov, jump(3)]);
+        let blocks: [&[MInst]; 5] = [&x, &body, &body, &body, &body];
+        assert_eq!(place(&build(&blocks), &id, true), moved);
+        // An unconditional `b T`.
+        assert_eq!(place(&build(&[&xj, &body, &body, &body, &body]), &id, true), moved);
+        // `FORGE_NO_FALLTHROUGH_REPAIR=1`.
+        assert_eq!(place(&build(&blocks), &id, false), unchanged);
+        assert_eq!(place(&build(&[&xj, &body, &body, &body, &body]), &id, false), unchanged);
+        // X already falls through to F.
+        assert_eq!(place(&build(&[&[br(3, 1)], &body, &body, &body, &body]), &id, true), unchanged);
+        // Something falls into T: P jumps or branches to it.
+        assert_eq!(place(&build(&[&xj, &body, &[mov, jump(3)], &body, &body]), &id, true), unchanged);
+        assert_eq!(place(&build(&[&xj, &body, &[mov, mov, br(3, 0)], &body, &body]), &id, true), unchanged);
+        // P jumps to a test copied into it that branches to T.
+        let lc = build(&[&xj, &body, &[mov, jump(5)], &body, &body, &[br(3, 0)]]);
+        assert_eq!(place(&lc, &[0, 1, 2, 3, 4, 5], true), [0, 1, 2, 3, 4, 5]);
+        // T falls into N: moving it breaks that for no net gain...
+        let tj = [mov, mov, jump(4)];
+        assert_eq!(place(&build(&[&xj, &body, &body, &tj, &body]), &id, true), unchanged);
+        // ...unless P then falls into N, or T into F.
+        assert_eq!(place(&build(&[&xj, &body, &[mov, jump(4)], &tj, &body]), &id, true), moved);
+        assert_eq!(place(&build(&[&xj, &body, &body, &[mov, mov, br(4, 1)], &body]), &id, true), moved);
+        // A shared return, a test copied into the jump to it.
+        assert_eq!(place(&build(&[&xj, &body, &body, &[ret], &body]), &id, true), unchanged);
+        assert_eq!(place(&build(&[&xj, &body, &body, &[mov, br(4, 1)], &body]), &id, true), unchanged);
+        // The entry.
+        assert_eq!(place(&build(&[&body, &body, &body, &body, &[mov, jump(0)]]), &id, true), unchanged);
+        // A landing pad, a table's target.
+        let pad = [mov, MInst::Invoke { normal: 4, pad: 3, noreturn: false, catch: false }];
+        assert_eq!(place(&build(&[&xj, &body, &pad, &body, &body]), &id, true), unchanged);
+        let mut lc = build(&[&xj, &body, &body, &body, &body]);
+        lc.jt_targets.push(3);
+        assert_eq!(place(&lc, &id, true), unchanged);
+        // Cold blocks stay at the end, hot ones out of them.
+        lc = build(&[&xj, &body, &body, &body, &body]);
+        lc.cold_ids = vec![false, false, false, true, true];
+        assert_eq!(place(&lc, &id, true), unchanged);
+        lc.cold_ids = vec![true, true, true, false, false];
+        assert_eq!(place(&lc, &id, true), unchanged);
+        // Loops stay contiguous: T only moves within its innermost loop.
+        lc = build(&[&xj, &body, &body, &body, &body]);
+        lc.loop_parent = vec![NONE, 0];
+        lc.loop_of = vec![NONE, NONE, 0, 0, 0];
+        assert_eq!(place(&lc, &id, true), unchanged);
+        lc.loop_of = vec![0, 0, 1, 1, NONE];
+        assert_eq!(place(&lc, &id, true), unchanged);
+        lc.loop_of = vec![0, 0, 0, 0, NONE];
+        assert_eq!(place(&lc, &id, true), moved);
+        // Through forwarding: X jumps to block 4, forwarded to T.
+        let lc = build(&[&[mov, jump(4)], &body, &body, &body, &[jump(3)]]);
+        assert_eq!(place(&lc, &[0, 1, 2, 3, 3], true), [0, 3, 1, 2]);
+        assert_eq!(place(&lc, &[0, 1, 2, 3, 3], false), [0, 1, 2, 3]);
     }
 
     #[test]

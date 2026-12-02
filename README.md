@@ -42,7 +42,9 @@ the executable or in its allocator shim; 64-bit Apple targets),
 from its slot even where a register still holds it, and stores it right
 after its definition whatever reads the slot), `FORGE_NO_FASTPATH=1` (a
 function keeps its frame on the way out that calls nothing: no `f.slow`
-halves, see `crates/forge-opt/README.md`).
+halves, see `crates/forge-opt/README.md`), `FORGE_NO_FALLTHROUGH_REPAIR=1`
+(AArch64: a hot block that a `b` jumps to after branch forwarding stays where
+the block order put it instead of moving right after the jump).
 
 ### Cross-compile for Apple Arm64
 
