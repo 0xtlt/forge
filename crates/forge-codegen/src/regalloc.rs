@@ -1557,7 +1557,7 @@ pub struct RegAllocator {
     /// Search hints into `fixed` (then `fixed_vec`) for each register, as
     /// [`Interval::scan`]: within a bank the allocation position only grows,
     /// and a stale hint is caught by [`seek_hint`].
-    fixed_scan: Vec<std::cell::Cell<u32>>,
+    fixed_scan: Vec<u32>,
     allocatable: PRegSet,
     used_callee: PRegSet,
 
@@ -2182,7 +2182,7 @@ impl RegAllocator {
             v.clear();
         }
         self.fixed_scan.clear();
-        self.fixed_scan.resize(2 * PREG_LIMIT as usize, std::cell::Cell::new(0));
+        self.fixed_scan.resize(2 * PREG_LIMIT as usize, 0);
         self.fixed_copy.clear();
         self.fixed_copy.resize(nv, None);
         let has_vectors = f.vreg_class.contains(&RegClass::Vector);
@@ -2470,33 +2470,41 @@ impl RegAllocator {
     /// First position `>= start` where `cur` intersects a fixed use of `r`
     /// (for `Vector` intervals including the partial clobbers by calls).
     #[inline]
-    fn next_fixed(&self, r: PReg, cur: &Interval, start: u32) -> Option<u32> {
-        self.next_fixed_below(r, cur, start, u32::MAX)
+    /// `scan` holds the per-list seek hints (`fixed_scan`); an empty slice
+    /// seeks from the front.
+    fn next_fixed(&self, scan: &mut [u32], r: PReg, cur: &Interval, start: u32) -> Option<u32> {
+        self.next_fixed_below(scan, r, cur, start, u32::MAX)
     }
 
     /// [`Self::next_fixed`] when only a result below `limit` matters.
     #[inline]
-    fn next_fixed_below(&self, r: PReg, cur: &Interval, start: u32, limit: u32) -> Option<u32> {
+    fn next_fixed_below(&self, scan: &mut [u32], r: PReg, cur: &Interval, start: u32, limit: u32) -> Option<u32> {
+        if limit <= start {
+            return None;
+        }
         // Sorted by start: a list that starts after `cur` ends misses it.
         let end = cur.end();
         let fx = &self.fixed[r.index()];
-        let a = if fx.first().is_none_or(|x| x.from >= end) { None } else { self.fixed_hinted(fx, r.index(), cur, start, limit) };
+        let a = if fx.first().is_none_or(|x| x.from >= end) { None } else { Self::fixed_hinted(scan, fx, r.index(), cur, start, limit) };
         if cur.class != RegClass::Vector {
             return a;
         }
         let fv = &self.fixed_vec[r.index()];
         let limit = a.unwrap_or(limit);
-        let b = if fv.first().is_none_or(|x| x.from >= end) { None } else { self.fixed_hinted(fv, PREG_LIMIT as usize + r.index(), cur, start, limit) };
+        if limit <= start {
+            return a;
+        }
+        let b = if fv.first().is_none_or(|x| x.from >= end) { None } else { Self::fixed_hinted(scan, fv, PREG_LIMIT as usize + r.index(), cur, start, limit) };
         b.or(a)
     }
 
     /// [`next_intersection_below`] of the fixed list `fx` with hint `slot`.
     #[inline]
-    fn fixed_hinted(&self, fx: &[Range], slot: usize, cur: &Interval, start: u32, limit: u32) -> Option<u32> {
-        let hint = self.fixed_scan.get(slot);
-        let k = seek_hint(fx, hint.map_or(0, |h| h.get()), start);
+    fn fixed_hinted(scan: &mut [u32], fx: &[Range], slot: usize, cur: &Interval, start: u32, limit: u32) -> Option<u32> {
+        let hint = scan.get_mut(slot);
+        let k = seek_hint(fx, hint.as_deref().copied().unwrap_or(0), start);
         if let Some(h) = hint {
-            h.set(k as u32);
+            *h = k as u32;
         }
         next_intersection_hinted(fx, k as u32, &cur.ranges, start, limit)
     }
@@ -2506,7 +2514,7 @@ impl RegAllocator {
     /// range, so the hint cannot introduce an extra split at a clobber.
     #[inline]
     fn conflicts_with_fixed(&self, r: PReg, it: &Interval) -> bool {
-        let Some(pos) = self.next_fixed(r, it, it.start()) else { return false };
+        let Some(pos) = self.next_fixed(&mut [], r, it, it.start()) else { return false };
         let Some(copy) = self.fixed_copy[it.vreg as usize] else { return true };
         copy.reg != r
             || pos < copy.range.from
@@ -2562,11 +2570,15 @@ impl RegAllocator {
             self.assign(id, r, env);
             return true;
         }
+        let mut scan = std::mem::take(&mut self.fixed_scan);
+        let cur = &self.intervals[id as usize];
         for &r in regs {
-            if let Some(p) = self.next_fixed_below(r, cur, start, free_until[r.index()]) {
+            if let Some(p) = self.next_fixed_below(&mut scan, r, cur, start, free_until[r.index()]) {
                 free_until[r.index()] = p;
             }
         }
+        self.fixed_scan = scan;
+        let cur = &self.intervals[id as usize];
         if lazy != 0 && !regs.iter().any(|r| free_until[r.index()] >= end.min(lazy)) {
             // No register is free through the loop: wait in the slot.
             if let Some(fu) = cur.next_reg_use(&self.uses, start)
@@ -2668,12 +2680,14 @@ impl RegAllocator {
                     use_pos[r] = use_pos[r].min(u);
                 }
             }
+            let mut scan = std::mem::take(&mut self.fixed_scan);
             for &r in regs {
-                if let Some(p) = self.next_fixed(r, cur, start) {
+                if let Some(p) = self.next_fixed(&mut scan, r, cur, start) {
                     block_pos[r.index()] = block_pos[r.index()].min(p);
                     use_pos[r.index()] = use_pos[r.index()].min(p);
                 }
             }
+            self.fixed_scan = scan;
         }
         for &r in regs {
             if block_pos[r.index()] != u32::MAX && (block_pos[r.index()] & !1) <= start {
@@ -4439,3 +4453,9 @@ impl RegAllocator {
         s
     }
 }
+
+#[cfg(test)]
+const _: () = {
+    const fn assert_sync_unwind_safe<T: Sync + std::panic::RefUnwindSafe>() {}
+    assert_sync_unwind_safe::<RegAllocator>();
+};
