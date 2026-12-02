@@ -1092,7 +1092,8 @@ impl<'a> Lower<'a> {
         // Three-way comparison, `(x > y) - (x < y)`: one compare, `cset gt`,
         // and -1 where less (`csinv`).
         if !is_add && let Some((x, y, cc)) = self.three_way(a, b, inst) {
-            let gt = self.emit_icmp(cc, x, y, None);
+            // `exact`: the `<` below is read off the same flags.
+            let gt = self.emit_icmp_flags(cc, x, y, None, true);
             // The condition of `x < y` on the same flags.
             let lt = match gt {
                 Cond::Gt => Cond::Lt,

@@ -1136,3 +1136,37 @@ int main(void) {
 "#;
     assert_eq!(common::run("mixed_sysv_clobbers", ir, c).trim(), "1");
 }
+
+/// A three-way comparison against a constant that `emit_icmp` would turn
+/// into another test (`x >u 0xffff` as `tst x, #~0xffff`; `x >u i64::MAX`
+/// as the sign of `x`) still reads `<` off the flags of a plain `cmp`:
+/// it panicked on the `ne` of the `tst`, and returned 0 for every `x`
+/// below `i64::MAX` with the sign test.
+#[test]
+fn three_way_comparison_against_mask_constant() {
+    require_cc!();
+    let fun = |name: &str, ty: &str, k: u64| {
+        format!(
+            "func @{name}({ty}) -> i64 export {{\nblock0(a: {ty}):\n  k = iconst.{ty} {k}\n  g = icmp ugt a, k\n  l = icmp ult a, k\n  \
+             ge = uext.{ty} g\n  le = uext.{ty} l\n  d = isub ge, le\n{}}}\n",
+            if ty == "i64" { "  return d\n" } else { "  r = sext.i64 d\n  return r\n" }
+        )
+    };
+    let ir = fun("c16", "i64", 0xffff) + &fun("cmax", "i64", i64::MAX as u64) + &fun("w31", "i32", 0x7fff_ffff) + &fun("w16", "i32", 0x1_0000);
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t c16(uint64_t); int64_t cmax(uint64_t); int64_t w31(uint32_t); int64_t w16(uint32_t);
+int main(void) {
+  uint64_t xs[] = {0, 1, 0xfffe, 0xffff, 0x10000, 0x7ffffffe, 0x7fffffff, 0x80000000, 0x7ffffffffffffffe, 0x7fffffffffffffff, 0x8000000000000000, ~0ull};
+  for (int i = 0; i < 12; i++)
+    printf("%lld%lld%lld%lld ", c16(xs[i]), cmax(xs[i]), w31((uint32_t)xs[i]), w16((uint32_t)xs[i]));
+  printf("\n");
+  return 0;
+}
+"#;
+    let want = "-1-1-1-1 -1-1-1-1 -1-1-1-1 0-1-1-1 1-1-10 1-1-11 1-101 1-111 1-111 1011 11-1-1 1111 \n";
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("cmp3k", &ir, c, opt), want, "{opt:?}");
+    }
+}
