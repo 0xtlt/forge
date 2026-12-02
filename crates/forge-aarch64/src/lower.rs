@@ -430,7 +430,7 @@ impl<'a> Lower<'a> {
         // instructions that read the old value, including the folded ones.)
         fold_into_users(c);
         merge_zero_stores(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &c.call_infos);
-        pair_accesses(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &mut c.vreg_class);
+        pair_accesses(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &mut c.vreg_class, &c.call_infos);
         sink_edge_increments(c);
         self.plan_emission(entry);
         Ok(())
@@ -3026,6 +3026,28 @@ fn access_of(mi: &MInst) -> Option<(AMode, i64)> {
     }
 }
 
+/// The registers an address reads.
+fn amode_regs(m: AMode) -> [Option<Reg>; 2] {
+    match m {
+        AMode::RegOff { rn, .. } => [Some(rn), None],
+        AMode::RegReg { rn, rm, .. } | AMode::RegExt { rn, rm, .. } => [Some(rn), Some(rm)],
+        AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Symbol { .. } => [None, None],
+    }
+}
+
+/// None of the live (not `gone`) instructions in `insts` writes a register
+/// of `kept`, nor reads `unread`: an access can move past them all.
+fn clear_of(insts: &[MInst], gone: &[bool], infos: &[CallInfo], kept: &[Option<Reg>], unread: Option<Reg>) -> bool {
+    insts.iter().zip(gone).filter(|&(_, &g)| !g).all(|(&mi, _)| {
+        let mut mi = mi;
+        let mut hit = false;
+        mi.visit_operands(infos, &mut |o, kind| {
+            hit |= if kind == OperandKind::Use { Some(*o) == unread } else { kept.contains(&Some(*o)) };
+        });
+        !hit
+    })
+}
+
 /// Delay a loop-carried increment until after the old index's address uses.
 /// Otherwise both versions overlap during allocation, forcing an extra copy
 /// on the back edge. Only non-flag-setting immediate arithmetic is moved,
@@ -3788,8 +3810,15 @@ fn merge_zero_stores(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut 
 /// store moves down to its partner past instructions that do not touch it;
 /// and each past the loads and stores of memory that is surely not theirs
 /// (`disjoint`): a copy from one stack slot to another, word by word, is
-/// `ldp; stp`.
-fn pair_accesses(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut Vec<bool>, vreg_class: &mut Vec<RegClass>) {
+/// `ldp; stp`. Neither moves past an instruction that writes a register it
+/// reads (`clear_of`), nor a load past one that reads its destination.
+fn pair_accesses(
+    insts: &mut Vec<MInst>,
+    mblocks: &mut [MBlock],
+    gone: &mut Vec<bool>,
+    vreg_class: &mut Vec<RegClass>,
+    infos: &[CallInfo],
+) {
     const WINDOW: usize = 12;
     gone.clear();
     gone.resize(insts.len(), false);
@@ -3822,8 +3851,15 @@ fn pair_accesses(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut Vec<
                                 None
                             };
                             if let Some(p) = pair {
-                                // The second load moves up past them.
-                                if stores.iter().all(|&(m, n)| disjoint(m, n, m2, size)) {
+                                // The second load moves up past them: its
+                                // base must not change on the way (nor be
+                                // the first load's destination), and its
+                                // destination must be neither read nor
+                                // written there.
+                                let base = amode_regs(m2);
+                                let regs_ok = !base.contains(&Some(rd))
+                                    && clear_of(&insts[i + 1..j], &gone[i + 1..j], infos, &[Some(rd2), base[0], base[1]], Some(rd2));
+                                if regs_ok && stores.iter().all(|&(m, n)| disjoint(m, n, m2, size)) {
                                     insts[i] = p;
                                     gone[j] = true;
                                     any = true;
@@ -3858,9 +3894,16 @@ fn pair_accesses(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut Vec<
                                 None
                             };
                             if let Some(p) = pair {
-                                insts[j] = p;
-                                gone[i] = true;
-                                any = true;
+                                // The first store moves down to the second:
+                                // its value and base must not change on
+                                // the way.
+                                let base = amode_regs(mem);
+                                let src = (rt != zr()).then_some(rt);
+                                if clear_of(&insts[i + 1..j], &gone[i + 1..j], infos, &[src, base[0], base[1]], None) {
+                                    insts[j] = p;
+                                    gone[i] = true;
+                                    any = true;
+                                }
                                 break;
                             }
                         }
@@ -4329,5 +4372,69 @@ mod zero_store_tests {
         assert!(offs.contains(&i64::MAX), "{offs:?}");
         assert!(offs.contains(&0), "{offs:?}");
         assert_eq!(zero_store(&zb(p, i64::MAX)), None);
+    }
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+
+    fn virt(n: u32) -> Reg {
+        Reg::vreg(VReg(n))
+    }
+
+    fn at(rn: Reg, off: i64) -> AMode {
+        AMode::RegOff { rn, off }
+    }
+
+    fn store(rt: Reg, mem: AMode) -> MInst {
+        MInst::Store { op: StoreOp::X64, rt, mem }
+    }
+
+    fn load(rd: Reg, mem: AMode) -> MInst {
+        MInst::Load { op: LoadOp::X64, rd, mem }
+    }
+
+    /// `add rd, rn, #1`.
+    fn inc(rd: Reg, rn: Reg) -> MInst {
+        MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd, rn, imm: 1, lsl12: false }
+    }
+
+    fn paired(block: &[MInst]) -> Vec<MInst> {
+        let mut insts = block.to_vec();
+        let mut mblocks = [MBlock { start: 0, end: insts.len() as u32, ..Default::default() }];
+        let mut vreg_class = vec![RegClass::Int; 8];
+        pair_accesses(&mut insts, &mut mblocks, &mut Vec::new(), &mut vreg_class, &[]);
+        insts
+    }
+
+    #[test]
+    fn store_pairs_across_a_disjoint_load() {
+        let [base, a, b, t] = [0, 1, 2, 3].map(virt);
+        let out = paired(&[store(a, at(base, 0)), load(t, at(base, 32)), store(b, at(base, 8))]);
+        assert_eq!(out, [load(t, at(base, 32)), MInst::StorePair { op: StoreOp::X64, rt1: a, rt2: b, mem: at(base, 0) }]);
+    }
+
+    #[test]
+    fn store_stays_when_its_source_or_base_is_overwritten() {
+        let [base, a, b, x] = [0, 1, 2, 3].map(virt);
+        for clobber in [inc(a, x), inc(base, x)] {
+            let block = [store(a, at(base, 0)), clobber, store(b, at(base, 8))];
+            assert_eq!(paired(&block), block, "{clobber:?}");
+        }
+    }
+
+    #[test]
+    fn load_stays_when_its_destination_is_read_or_its_base_changes() {
+        let [base, a, b, x] = [0, 1, 2, 3].map(virt);
+        let pair = MInst::LoadPair { op: LoadOp::X64, rd1: a, rd2: b, mem: at(base, 0) };
+        assert_eq!(paired(&[load(a, at(base, 0)), inc(x, a), load(b, at(base, 8))]), [pair, inc(x, a)]);
+        for between in [inc(x, b), inc(b, x), inc(base, x)] {
+            let block = [load(a, at(base, 0)), between, load(b, at(base, 8))];
+            assert_eq!(paired(&block), block, "{between:?}");
+        }
+        // The first load's destination is the second's base.
+        let block = [load(base, at(base, 0)), load(b, at(base, 8))];
+        assert_eq!(paired(&block), block);
     }
 }
