@@ -2737,7 +2737,14 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
         ec.slot_off.push(at as u32);
         off = end as u32;
     }
-    if (off as u64).next_multiple_of(16) + cs_size as u64 > FRAME_MAX {
+    // The prologue reserves FP/LR, the varargs home, the callee-saved
+    // pairs, the locals and, when realigning, up to `realign - 1` more
+    // bytes: all of it must fit u32.
+    let varargs_home: u64 = if lc.varargs_home { 64 } else { 0 };
+    let realign_pad: u64 = if max_align > 16 && !f.slots.is_empty() { max_align as u64 - 1 } else { 0 };
+    let fits = |end: u64| end.next_multiple_of(16) + cs_size as u64 + 16 + varargs_home + realign_pad <= FRAME_MAX;
+    // Too big in this order: the reordered placement below may still fit.
+    if !fits(off as u64) && !(off > PAIR_REACH && f.slots.len() > 1) {
         return too_big();
     }
     if off > PAIR_REACH && f.slots.len() > 1 {
@@ -2799,11 +2806,14 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
             for &i in hot[k..].iter().rev() {
                 place(i, &mut cand);
             }
-            if align_u64(cand, 16) + cs_size as u64 <= FRAME_MAX {
+            if fits(cand) {
                 ec.slot_off.copy_from_slice(&new_off);
                 off = cand as u32;
             }
         }
+    }
+    if !fits(off as u64) {
+        return too_big();
     }
     let locals = align_up(off, 16);
     let realign = if max_align > 16 && !f.slots.is_empty() { max_align } else { 0 };
@@ -6200,8 +6210,8 @@ mod post_alloc_tests {
     #[test]
     fn reordered_slots_that_overflow_the_frame_keep_their_order() {
         // Slot 0: Q pairs (align 16); slot 1: X pairs; slot 2 fills the
-        // rest of a 0xFFFFFFF0-byte frame. Moving slot 1 first pads slot 0
-        // past u32.
+        // rest of a 0xFFFFFFE0-byte frame (FP/LR take the last 16 bytes).
+        // Moving slot 1 first pads slot 0 past u32.
         let qpair = MInst::LoadPair { op: LoadOp::Q128, rd1: vr(0), rd2: vr(1), mem: AMode::Slot { slot: 0, off: 0 } };
         let xpair = MInst::LoadPair { op: LoadOp::X64, rd1: xr(9), rd2: xr(10), mem: AMode::Slot { slot: 1, off: 0 } };
         let lc = build_blocks(&[&[qpair, xpair, MInst::Ret { info: 0 }]]);
@@ -6209,11 +6219,11 @@ mod post_alloc_tests {
         f.slots = vec![
             forge_ir::StackSlotData { size: 32, align: 16 },
             forge_ir::StackSlotData { size: 24, align: 8 },
-            forge_ir::StackSlotData { size: 0xFFFF_FFB8, align: 8 },
+            forge_ir::StackSlotData { size: 0xFFFF_FFA8, align: 8 },
         ];
         let mut ec = EmitCtx::default();
         let fr = layout_frame(&lc, &mut ec, &f).unwrap();
-        assert_eq!(fr.locals, 0xFFFF_FFF0);
+        assert_eq!(fr.locals, 0xFFFF_FFE0);
         assert_eq!(ec.slot_off, [0, 32, 56]);
     }
 
@@ -6228,6 +6238,9 @@ mod post_alloc_tests {
         // One 3 GiB slot still fits.
         f.slots.pop();
         assert_eq!(layout_frame(&lc, &mut ec, &f).unwrap().locals, 3 << 30);
+        // Locals that fit u32 alone but not with the FP/LR pair.
+        f.slots = vec![forge_ir::StackSlotData { size: 0xFFFF_FFF0, align: 8 }];
+        assert!(layout_frame(&lc, &mut ec, &f).is_err());
     }
 
     #[test]

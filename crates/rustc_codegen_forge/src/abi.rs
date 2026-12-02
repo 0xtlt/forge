@@ -570,7 +570,8 @@ fn from_casted_value<'tcx>(
     // store a single i64 when taking the address of a seven-byte argument.
     let abi_size = parts.iter().map(|(o, ty)| o.bytes() + u64::from(ty.bytes())).max().unwrap_or(0);
     let size = abi_size.max(layout.size.bytes());
-    let ptr = fx.create_stack_slot(size as u32, layout.align.bytes().max(8) as u32);
+    let size = u32::try_from(size).unwrap_or_else(|_| fx.tcx.dcx().fatal("rustc_codegen_forge: ABI temporary too large"));
+    let ptr = fx.create_stack_slot(size, layout.align.bytes().max(8) as u32);
     for (&(offset, _), &v) in parts.iter().zip(vals) {
         ptr.offset_i64(fx, offset.bytes() as i64).store(fx, v, MemFlags::default());
     }
