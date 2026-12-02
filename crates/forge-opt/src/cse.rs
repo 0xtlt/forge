@@ -17,6 +17,7 @@ use forge_ir::analysis::DomTree;
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
+use std::collections::hash_map::Entry;
 
 use crate::PassCtx;
 use crate::alias::{AliasInfo, Base, Loc, decompose, loc};
@@ -156,6 +157,9 @@ struct State<'a> {
     /// has never had a fact, scanning operands for that select cannot help.
     /// Collisions in these bit sets only enable the ordinary scan earlier.
     select_conditions: u64,
+    /// Whether `pure` has ever held an overflow check (else no sum looks
+    /// one up).
+    overflow_keys: bool,
     fact_conditions: u64,
     /// Known truth of condition values.
     facts: FxHashMap<Value, (bool, Block)>,
@@ -177,8 +181,15 @@ impl State<'_> {
     }
     fn set_fact(&mut self, v: Value, t: bool, at: Block) {
         self.fact_conditions |= condition_bit(v);
-        if self.fact(v, at).is_none() {
-            self.facts.insert(v, (t, at));
+        match self.facts.entry(v) {
+            Entry::Occupied(mut e) => {
+                if !self.dt.dominates(e.get().1, at) {
+                    e.insert((t, at));
+                }
+            }
+            Entry::Vacant(e) => {
+                e.insert((t, at));
+            }
         }
     }
     fn add_rel(&mut self, cc: IntCC, a: Value, b: Value, at: Block) {
@@ -577,20 +588,11 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     let needs_regions = has_loads && dt.rpo.iter().skip(1).any(|&b| {
         npreds[b.index()] != 1 || dt.idom(b).is_none_or(|p| cfg.preds(b) != [p])
     });
-    let clobbers: Vec<bool> = if needs_regions {
-        (0..nblocks)
-            .map(|b| {
-                f.blocks[b].insts.iter().any(|&i| {
-                    let d = f.inst(i);
-                    crate::fnattr::inst_clobbers(cx, d) || matches!(d, InstData::AtomicLoad { .. })
-                })
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // Which blocks may write memory, found when first asked (what the pass
+    // changes in a block never changes that).
+    let mut clobbers = Clobbers { flags: if needs_regions { vec![CLOBBERS_UNKNOWN; nblocks] } else { Vec::new() } };
     // Blocks that may write a non-escaping stack slot (calls cannot).
-    let clobbers_local: Vec<bool> = match &alias {
+    let clobbers_local_v: Vec<bool> = match &alias {
         Some(alias) if needs_regions && alias.escaped.count() < f.slots.len() => (0..nblocks)
             .map(|b| {
                 f.blocks[b].insts.iter().any(|&i| match *f.inst(i) {
@@ -614,18 +616,23 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     // Sized for a quarter of the instructions at once, instead of growing
     // (and rehashing) through every power of two up to there.
     let live: usize = f.layout.iter().map(|&b| f.blocks[b.index()].insts.len()).sum();
+    let Some(&entry) = dt.rpo.first() else { return removed };
+    // The tables of the previous function on this thread, empty, so that
+    // they are not allocated (and grown) again for every function.
+    let mut tables = TABLES.with(|t| std::mem::take(&mut *t.borrow_mut()));
+    tables.pure.reserve((live / 4).min(224));
     let mut st = State {
         dt,
-        pure: FxHashMap::with_capacity_and_hasher((live / 4).min(224), Default::default()),
+        pure: tables.pure,
         select_conditions: 0,
+        overflow_keys: false,
         fact_conditions: 0,
-        facts: FxHashMap::default(),
-        rel: FxHashMap::default(),
-        const_rel: FxHashMap::default(),
-        upper: FxHashMap::default(),
+        facts: tables.facts,
+        rel: tables.rel,
+        const_rel: tables.const_rel,
+        upper: tables.upper,
     };
     let mut changed = removed;
-    let Some(&entry) = dt.rpo.first() else { return removed };
 
     struct Frame {
         block: Block,
@@ -634,10 +641,11 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     }
     let mut stack: Vec<Frame> = Vec::with_capacity(dt.rpo.len().min(16));
     // Fact lists of the blocks that are done, to be filled again.
-    let mut spare: Vec<Vec<MemFact>> = Vec::new();
-    let mut out: Vec<Inst> = Vec::new();
-    let mut clean = vec![CLEAN_UNKNOWN; clobbers.len()];
-    let mut clean_local = vec![CLEAN_UNKNOWN; clobbers_local.len()];
+    let mut spare: Vec<Vec<MemFact>> = tables.spare;
+    let mut out: Vec<Inst> = tables.out;
+    let mut clean = vec![CLEAN_UNKNOWN; clobbers.flags.len()];
+    let mut clean_local = vec![CLEAN_UNKNOWN; clobbers_local_v.len()];
+    let mut clobbers_local = |q: Block| clobbers_local_v[q.index()];
     let mut replaced = false;
     let mut joins = JoinCx { budget: 1024 + 4 * live, inst_block: Vec::new() };
 
@@ -659,7 +667,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                     let pmem = &stack[pi].mem_out;
                     if !pmem.is_empty() {
                         let single = npreds[b.index()] == 1 && cfg.preds(b) == [p];
-                        let inherit = single || region_clean(cfg, dt, b, &clobbers, &mut clean, 0);
+                        let inherit = single || region_clean(cfg, dt, b, &mut |q| clobbers.get(f, cx, q), &mut clean, 0);
                         if inherit {
                             // Room for the block's own facts.
                             mem.reserve(pmem.len() + 4);
@@ -675,7 +683,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                             // given: each keeps its contents if nothing in
                             // between writes it or passes it on to be
                             // written (checked for the first few).
-                            let local_ok = pmem.iter().any(|m| alias.is_local(m.loc.base)) && region_clean(cfg, dt, b, &clobbers_local, &mut clean_local, 0);
+                            let local_ok = pmem.iter().any(|m| alias.is_local(m.loc.base)) && region_clean(cfg, dt, b, &mut clobbers_local, &mut clean_local, 0);
                             let mut known: SmallVec<[(StackSlot, bool); 4]> = SmallVec::new();
                             for m in pmem {
                                 let keep = m.readonly
@@ -698,7 +706,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                             }
                         } else if let Some(alias) = &alias
                             && pmem.iter().any(|m| alias.is_local(m.loc.base))
-                            && region_clean(cfg, dt, b, &clobbers_local, &mut clean_local, 0)
+                            && region_clean(cfg, dt, b, &mut clobbers_local, &mut clean_local, 0)
                         {
                             // Only calls and stores elsewhere in between:
                             // non-escaping slots keep their contents.
@@ -707,7 +715,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                             mem.extend(pmem.iter().filter(|m| m.readonly));
                         }
                         if !inherit && let Some(alias) = &alias {
-                            changed |= merge_loads(f, cx, alias, cfg, dt, b, p, pmem, &mut mem, &clobbers, &mut clean);
+                            changed |= merge_loads(f, cx, alias, cfg, dt, b, p, pmem, &mut mem, &mut clobbers, &mut clean);
                         }
                     }
                     if npreds[b.index()] >= 2 && let Some(alias) = &alias {
@@ -736,9 +744,63 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
             spare.push(done);
         }
     }
+    // Fact lists still on the stack go back to the spares too.
+    spare.extend(stack.into_iter().map(|fr| fr.mem_out).filter(|v| v.capacity() != 0));
+    Tables::give_back(Tables {
+        pure: st.pure,
+        facts: st.facts,
+        rel: st.rel,
+        const_rel: st.const_rel,
+        upper: st.upper,
+        spare,
+        out,
+    });
     // Every use was visited after its definition (dominator pre-order) and
     // resolved, so no aliased operands remain.
     changed
+}
+
+/// The tables of [`cse`], kept on each thread from one function to the next.
+#[derive(Default)]
+struct Tables {
+    pure: FxHashMap<InstData, (Inst, Block)>,
+    facts: FxHashMap<Value, (bool, Block)>,
+    rel: FxHashMap<(Value, Value), RelationFacts>,
+    const_rel: FxHashMap<Value, ConstantFacts>,
+    upper: FxHashMap<Value, UpperBounds>,
+    spare: Vec<Vec<MemFact>>,
+    out: Vec<Inst>,
+}
+
+thread_local! {
+    static TABLES: std::cell::RefCell<Tables> = std::cell::RefCell::new(Tables::default());
+}
+
+impl Tables {
+    /// Empties the tables and keeps them for the next function, unless one
+    /// grew so large that clearing it would cost more than a new one.
+    fn give_back(mut t: Tables) {
+        fn reset<K, V>(m: &mut FxHashMap<K, V>, max: usize) {
+            if m.capacity() > max {
+                *m = FxHashMap::default();
+            } else {
+                m.clear();
+            }
+        }
+        reset(&mut t.pure, 4096);
+        reset(&mut t.facts, 1024);
+        reset(&mut t.rel, 1024);
+        reset(&mut t.const_rel, 1024);
+        reset(&mut t.upper, 1024);
+        t.spare.truncate(64);
+        for v in &mut t.spare {
+            v.clear();
+        }
+        if t.out.capacity() > 1 << 16 {
+            t.out = Vec::new();
+        }
+        TABLES.with(|c| *c.borrow_mut() = t);
+    }
 }
 
 /// What a predecessor of a merge does to memory, taken alone: the facts
@@ -777,7 +839,7 @@ impl PredMem {
                 InstData::Store { flags, value, addr, offset } => {
                     let (base, off) = decompose(f, addr, offset as i64);
                     let l = Loc { base, off, size: f.value_type(value).bytes() as u64 };
-                    pm.facts.retain(|m| !alias.may_alias(&m.loc, &l));
+                    pm.facts.retain(|m| !may_alias(alias, &m.loc, &l));
                     if pm.writes.len() == 8 {
                         pm.opaque = true;
                     } else {
@@ -791,7 +853,7 @@ impl PredMem {
                     let size = iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64);
                     let (base, off) = decompose(f, dst, 0);
                     let l = Loc { base, off, size };
-                    pm.facts.retain(|m| !alias.may_alias(&m.loc, &l));
+                    pm.facts.retain(|m| !may_alias(alias, &m.loc, &l));
                     if pm.writes.len() == 8 {
                         pm.opaque = true;
                     } else {
@@ -821,7 +883,7 @@ impl PredMem {
         }
         let kept = self.below_dom
             && !self.opaque
-            && !self.writes.iter().any(|w| alias.may_alias(w, &m.loc))
+            && !self.writes.iter().any(|w| may_alias(alias, w, &m.loc))
             && !self.calls.iter().any(|&c| alias.call_may_write(f, cx, c, &m.loc));
         if kept {
             return Some(m.val);
@@ -860,7 +922,7 @@ fn merge_loads(
     d: Block,
     pmem: &[MemFact],
     mem: &mut Vec<MemFact>,
-    clobbers: &[bool],
+    clobbers: &mut Clobbers,
     clean: &mut [u8],
 ) -> bool {
     const MAX_NEW: usize = 4;
@@ -881,7 +943,7 @@ fn merge_loads(
         let mut steps = 0;
         while q != d {
             steps += 1;
-            if steps > 64 || clobbers[q.index()] || !region_clean(cfg, dt, q, clobbers, clean, 0) {
+            if steps > 64 || clobbers.get(f, cx, q) || !region_clean(cfg, dt, q, &mut |x| clobbers.get(f, cx, x), clean, 0) {
                 ok = false;
                 break;
             }
@@ -924,7 +986,7 @@ fn merge_loads(
                     if !flags.contains(MemFlags::VOLATILE)
                         && matches!(base, Base::Val(_) | Base::Slot(_))
                         && i32::try_from(off).is_ok()
-                        && !stores.iter().any(|s| alias.may_alias(s, &l))
+                        && !stores.iter().any(|s| may_alias(alias, s, &l))
                         && !w.iter().any(|x| x.0 == l)
                     {
                         if w.len() == 4 {
@@ -1264,13 +1326,13 @@ impl Reaching<'_> {
                     if w == l && f.value_type(value) == self.ty && !flags.contains(MemFlags::VOLATILE) {
                         return Some((Reach::Val(f.resolve(value)), CLOSED));
                     }
-                    if self.alias.may_alias(&w, &l) {
+                    if may_alias(self.alias, &w, &l) {
                         return None;
                     }
                 }
                 InstData::MemOp { args: [dst, _, len], .. } => {
                     let w = loc(f, dst, 0, iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64));
-                    if self.alias.may_alias(&w, &l) {
+                    if may_alias(self.alias, &w, &l) {
                         return None;
                     }
                 }
@@ -1426,7 +1488,7 @@ fn join_loads(
                     _ => false,
                 };
                 if on_entry
-                    && !stores.iter().any(|s| alias.may_alias(s, &l))
+                    && !stores.iter().any(|s| may_alias(alias, s, &l))
                     && !mem.iter().any(|m| m.loc == l)
                     && !wanted.iter().any(|w| w.0 == l)
                 {
@@ -1570,6 +1632,36 @@ fn slot_region_clean(cfg: &forge_ir::analysis::Cfg, dt: &DomTree, b: Block, s: S
     true
 }
 
+const CLOBBERS_UNKNOWN: u8 = 0;
+const CLOBBERS_NO: u8 = 1;
+const CLOBBERS_YES: u8 = 2;
+
+/// Per block, whether it may write memory (or synchronize), computed when
+/// first asked: the pass only adds loads and pure instructions, removes
+/// loads and pure instructions, and turns branches into jumps, none of
+/// which changes the answer.
+struct Clobbers {
+    flags: Vec<u8>,
+}
+
+impl Clobbers {
+    #[inline]
+    fn get(&mut self, f: &Function, cx: &PassCtx, b: Block) -> bool {
+        match self.flags[b.index()] {
+            CLOBBERS_NO => false,
+            CLOBBERS_YES => true,
+            _ => {
+                let w = f.blocks[b.index()].insts.iter().any(|&i| {
+                    let d = f.inst(i);
+                    crate::fnattr::inst_clobbers(cx, d) || matches!(d, InstData::AtomicLoad { .. })
+                });
+                self.flags[b.index()] = if w { CLOBBERS_YES } else { CLOBBERS_NO };
+                w
+            }
+        }
+    }
+}
+
 const CLEAN_UNKNOWN: u8 = 0;
 const CLEAN_YES: u8 = 1;
 const CLEAN_NO: u8 = 2;
@@ -1584,7 +1676,7 @@ const CLEAN_BUSY: u8 = 3;
 /// long chain of merges (one inlined call after another, none writing) costs
 /// one walk up the dominator tree per merge instead of a search of
 /// everything between.
-fn region_clean(cfg: &forge_ir::analysis::Cfg, dt: &DomTree, b: Block, clobbers: &[bool], memo: &mut [u8], depth: u32) -> bool {
+fn region_clean(cfg: &forge_ir::analysis::Cfg, dt: &DomTree, b: Block, clobbers: &mut impl FnMut(Block) -> bool, memo: &mut [u8], depth: u32) -> bool {
     match memo[b.index()] {
         CLEAN_YES => return true,
         CLEAN_NO => return false,
@@ -1607,7 +1699,7 @@ fn region_clean(cfg: &forge_ir::analysis::Cfg, dt: &DomTree, b: Block, clobbers:
         while q != d {
             steps += 1;
             // `q == b`: a loop through `b`; its region is the one being checked.
-            if steps > 256 || clobbers[q.index()] || (q != b && !region_clean(cfg, dt, q, clobbers, memo, depth + 1)) {
+            if steps > 256 || clobbers(q) || (q != b && !region_clean(cfg, dt, q, clobbers, memo, depth + 1)) {
                 ok = false;
                 break 'preds;
             }
@@ -1639,8 +1731,9 @@ fn process_block(
     let mut changed = false;
     let mut replaced = false;
     let mut insts = std::mem::take(&mut f.blocks[b.index()].insts);
+    // `out` is shared by all blocks (kept as large as the largest so far)
+    // and copied back into the block's own buffer.
     out.clear();
-    // `out` is the buffer of an earlier block: grow it once.
     out.reserve(insts.len());
     for &inst in &insts {
         if replaced_before || replaced {
@@ -1787,7 +1880,9 @@ fn process_block(
             // already made (`checked_add` tests `add_with_overflow`, then
             // adds unchecked): that value, so the check and the result are
             // one flag-setting instruction.
-            if let InstData::Binary { op, args } = key {
+            if let InstData::Binary { op, args } = key
+                && st.overflow_keys
+            {
                 let checks: &[OverflowOp] = match op {
                     BinaryOp::Iadd => &[OverflowOp::Uadd, OverflowOp::Sadd],
                     BinaryOp::Isub => &[OverflowOp::Usub, OverflowOp::Ssub],
@@ -1802,8 +1897,10 @@ fn process_block(
                     continue;
                 }
             }
-            match st.pure.get(&key) {
-                Some(&(prev, pb)) if st.dt.dominates(pb, b) => {
+            // One hash of the key for the lookup and the insertion.
+            match st.pure.entry(key) {
+                Entry::Occupied(e) if st.dt.dominates(e.get().1, b) => {
+                    let prev = e.get().0;
                     for k in 0..f.num_results(inst) {
                         let (r, pr) = (f.result(inst, k), f.result(prev, k));
                         f.replace_uses(r, pr);
@@ -1812,10 +1909,14 @@ fn process_block(
                     replaced = true;
                     continue;
                 }
-                _ => {
-                    st.pure.insert(key, (inst, b));
+                Entry::Occupied(mut e) => {
+                    e.insert((inst, b));
+                }
+                Entry::Vacant(e) => {
+                    e.insert((inst, b));
                 }
             }
+            st.overflow_keys |= matches!(key, InstData::Overflow { .. });
             out.push(inst);
             continue;
         }
@@ -1877,7 +1978,7 @@ fn process_block(
                 let ty = f.value_type(value);
                 let (base, off) = decompose(f, addr, offset as i64);
                 let l = Loc { base, off, size: ty.bytes() as u64 };
-                mem.retain(|m| !alias.may_alias(&m.loc, &l));
+                mem.retain(|m| !may_alias(alias, &m.loc, &l));
                 if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown {
                     push_fact(mem, MemFact { loc: l, val: value, readonly: false });
                 }
@@ -1886,12 +1987,12 @@ fn process_block(
                 let size = iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64);
                 let (base, off) = decompose(f, dst, 0);
                 let l = Loc { base, off, size };
-                mem.retain(|m| !alias.may_alias(&m.loc, &l));
+                mem.retain(|m| !may_alias(alias, &m.loc, &l));
             }
             InstData::AtomicStore { addr, .. } | InstData::AtomicRmw { addr, .. } | InstData::AtomicCas { addr, .. } => {
                 let (base, off) = decompose(f, addr, 0);
                 let l = Loc { base, off, size: u64::MAX };
-                mem.retain(|m| (m.readonly || !alias.call_may_touch(&m.loc)) && !alias.may_alias(&m.loc, &l));
+                mem.retain(|m| (m.readonly || !alias.call_may_touch(&m.loc)) && !may_alias(alias, &m.loc, &l));
             }
             InstData::Call { .. } | InstData::CallIndirect { .. } => {
                 if cx.attrs.is_some() {
@@ -1914,7 +2015,8 @@ fn process_block(
         out.push(inst);
     }
     insts.clear();
-    f.blocks[b.index()].insts = std::mem::replace(out, insts);
+    insts.extend_from_slice(out);
+    f.blocks[b.index()].insts = insts;
     (changed, replaced)
 }
 
@@ -2022,6 +2124,13 @@ fn forward_vector(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mu
     let (i, v) = make1(f, InstData::ExtractLane { shape, lane, arg: m.val }, ty);
     out.push(i);
     Some(v)
+}
+
+/// [`AliasInfo::may_alias`], answered inline for two accesses off the same
+/// known base (there it is exactly whether the ranges overlap).
+#[inline]
+fn may_alias(alias: &AliasInfo, a: &Loc, b: &Loc) -> bool {
+    if a.base == b.base && a.base != Base::Unknown { a.overlaps(b) } else { alias.may_alias(a, b) }
 }
 
 fn push_fact(mem: &mut Vec<MemFact>, m: MemFact) {
