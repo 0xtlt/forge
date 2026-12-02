@@ -88,6 +88,10 @@ impl CodegenBackend for ForgeCodegenBackend {
         if let Err(e) = backend::check_target(&sess.target.llvm_target) {
             sess.dcx().fatal(format!("rustc_codegen_forge: {e}"));
         }
+        // rustc's jobserver client (`jobserver::Proxy`) has installed the
+        // `jobserver` crate's `SIGUSR1` handler, which neither restarts
+        // reads nor resets itself: macOS cannot report that, so say it.
+        backend::ir::threads::trust_existing_sigusr1();
         CodegenBackendInit {
             global_backend_features: vec![],
             replaced_intrinsics: vec![],

@@ -231,7 +231,12 @@ for one, and every token goes back when its thread ends, also when it panics.
 When the last pool that wants threads ends, it does not return before the
 helper is out of its read (`SIGUSR1` interrupts it, as in rustc's own
 jobserver client) and every token not in use is back, so a rustc whose pools
-are done holds none.
+are done holds none, as long as `SIGUSR1` can still interrupt the read: if
+something else changes its handler mid-run, the pool stops signaling and
+returns rather than hang, and the helper reads no more after its current
+read. On macOS a `SIGUSR1` handler Forge did not install (rustc's is
+vouched for by the backend) is not used, so there is then one thread per
+rustc.
 `FORGE_NO_JOBSERVER_THREADS=1` brings back one thread per rustc there. Under
 any other jobserver there is one thread per rustc. Everywhere
 `FORGE_CODEGEN_THREADS=<n>` is the most threads one rustc's pools use. Reading
