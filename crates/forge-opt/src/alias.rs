@@ -116,6 +116,62 @@ struct LowerBounds {
     slots: rustc_hash::FxHashMap<Value, (StackSlot, i64)>,
 }
 
+/// Whether `f` has a loop pointer, the param of a block other than the
+/// entry that its edges feed both from elsewhere and back from itself by
+/// pointer arithmetic (`nonnull`, `iadd`, `isub`): the shape
+/// [`lower_bounds`] gives its facts for (std's sort partition stores
+/// through one that starts past `v[0]` and reads `v[0]` in the loop).
+/// Without one, the walk is not made. One look at the edges.
+fn has_loop_pointer(f: &Function, rpo: &[Block]) -> bool {
+    let Some(&entry) = rpo.first() else { return false };
+    // Whether `a` is `p` plus or minus some amounts.
+    let fed_back = |p: Value, a: Value| -> bool {
+        let mut stack: SmallVec<[Value; 8]> = SmallVec::new();
+        stack.push(f.resolve(a));
+        let mut budget = 16;
+        while let Some(v) = stack.pop() {
+            if v == p {
+                return true;
+            }
+            budget -= 1;
+            if budget == 0 {
+                return false;
+            }
+            match f.value_inst_data(v) {
+                Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => stack.push(f.resolve(arg)),
+                Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
+                    stack.push(f.resolve(x));
+                    stack.push(f.resolve(y));
+                }
+                Some(&InstData::Binary { op: BinaryOp::Isub, args: [x, _] }) => stack.push(f.resolve(x)),
+                _ => {}
+            }
+        }
+        false
+    };
+    // Per loop param: fed back from itself (1), from elsewhere (2).
+    let mut fed: rustc_hash::FxHashMap<Value, u8> = rustc_hash::FxHashMap::default();
+    for &b in rpo {
+        let Some(t) = f.terminator(b) else { continue };
+        for e in 0..crate::util::num_edges(f, t) {
+            let bc = crate::util::edge(f, t, e);
+            if bc.block == entry {
+                continue;
+            }
+            for (&p, &a) in f.block_params(bc.block).iter().zip(f.list(bc.args)) {
+                if f.value_type(p) == Type::I64 {
+                    let bits = fed.entry(p).or_default();
+                    *bits |= if fed_back(p, a) { 1 } else { 2 };
+                    if *bits == 3 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Lower bounds of addresses (see [`LowerBounds`]). A non-negative offset
 /// is a "small" integer (a constant below 2^32, a zero-extended 32-bit
 /// value, or a counter that only grows by constants up to 2^16 or by
@@ -1095,8 +1151,9 @@ pub struct AliasInfo {
     /// the walk (0: not seen) and the defining block.
     seq: Vec<(u32, Block)>,
     entry: Block,
-    /// Lower-bound address facts, empty when the function has no loop
-    /// params (see [`lower_bounds`]).
+    /// Lower-bound address facts (see [`lower_bounds`]): empty unless
+    /// asked for by [`Self::compute_with_lower_bounds`] on a function with
+    /// a loop pointer, or by `FORGE_ALIAS_LB_EAGER=1`.
     lb: LowerBounds,
 }
 
@@ -1209,6 +1266,21 @@ impl AliasInfo {
     }
 
     pub fn compute_with_order_cx(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> AliasInfo {
+        Self::compute_lb(f, rpo, cx, false)
+    }
+
+    /// [`Self::compute_cx`] with the lower bounds of loop pointers (see
+    /// [`lower_bounds`]), for LICM: they keep a load of `v[0]` apart from
+    /// the stores of a loop over `v[1..]`. Other passes go without them:
+    /// they never changed what those passes do, and cost a third of the
+    /// analysis (`FORGE_ALIAS_LB_EAGER=1` computes them for every pass).
+    pub fn compute_with_lower_bounds(f: &Function, cx: &crate::PassCtx) -> AliasInfo {
+        let ana = crate::util::analyses_rpo(f);
+        let lb = has_loop_pointer(f, ana.rpo());
+        Self::compute_lb(f, ana.rpo(), Some(cx), lb)
+    }
+
+    fn compute_lb(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>, lb: bool) -> AliasInfo {
         let cx = cx.filter(|c| c.attrs.is_some());
         let SlotFacts { escaped, captured, slot_of, object, mut fresh } = slot_facts(f, rpo, cx, true);
         // Definition numbers, only if they will be asked for.
@@ -1233,7 +1305,7 @@ impl AliasInfo {
         let root = noalias_roots(f, rpo);
         let (taint, kept) = if f.noalias_args.is_empty() { (Vec::new(), u32::MAX) } else { noalias_taint(f, rpo, cx) };
         let root_bit = if taint.is_empty() { Vec::new() } else { f.noalias_args.iter().take(32).enumerate().map(|(k, &i)| (i, 1u32 << k)).collect() };
-        let lb = lower_bounds(f, rpo);
+        let lb = if lb || crate::options().alias_lb_eager { lower_bounds(f, rpo) } else { LowerBounds::default() };
         let spans = spans(f, rpo);
         AliasInfo { escaped, captured, slot_of, object, spans, root, taint, kept, root_bit, fresh, seq, entry: rpo.first().copied().unwrap_or(Block::INVALID), lb }
     }
@@ -1776,5 +1848,164 @@ block0(v: i64):
             let n = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
             assert_eq!(n, stores, "{read}");
         }
+    }
+
+    /// A walk down a list (`p = p->next`, no loop pointer) that stores
+    /// at `v0 + 8 + 8 * (k + 3)` for a 32-bit `k` (too deep for `spans`),
+    /// and std's cyclic Lomuto partition (see `tests_ir`): the pivot
+    /// `v0[0]`, a counter `v10` indexing `v0[1..]` and a pointer `v9` from
+    /// `v0 + 16` up by 16 that stores to `v9 - 8`.
+    const LIST_WALK: &str = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  a = load.i64 v0
+  k8 = iconst.i64 8
+  base = iadd v0, k8
+  jump block1(v1)
+block1(p: i64):
+  c = icmp eq p, v0
+  brif c, block3, block2
+block2:
+  k = load.i32 p
+  w = uext.i64 k
+  k1 = iconst.i64 1
+  w1 = iadd w, k1
+  w2 = iadd w1, k1
+  w3 = iadd w2, k1
+  k3 = iconst.i64 3
+  o = ishl w3, k3
+  at = iadd base, o
+  store p, at
+  n = load.i64 p+8
+  jump block1(n)
+block3:
+  return a
+}
+"#;
+    const LOMUTO: &str = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = load.i64 notrap v0
+  v3 = iconst.i64 3
+  v4 = iconst.i64 16
+  v5 = iadd v0, v4
+  v6 = iconst.i64 0
+  v7 = iconst.i64 8
+  v8 = iadd v0, v7
+  jump block1(v5, v6)
+block1(v9: i64, v10: i64):
+  v11 = icmp ult v9, v1
+  brif v11, block2, block3
+block2:
+  v12 = load.i64 notrap v0
+  v13 = load.i64 notrap v9
+  v14 = icmp ult v13, v12
+  v15 = ishl v10, v3
+  v16 = iadd v8, v15
+  v17 = load.i64 v16
+  store v17, v9-8
+  store v13, v16
+  v18 = uext.i64 v14
+  v19 = iadd v10, v18
+  v20 = iconst.i64 16
+  v21 = iadd v9, v20
+  jump block1(v21, v19)
+block3:
+  return v10
+}
+"#;
+
+    struct LbFacts {
+        /// [`has_loop_pointer`].
+        gate: bool,
+        /// The facts of [`AliasInfo::compute`] (every pass but LICM) and
+        /// of [`AliasInfo::compute_with_lower_bounds`] (LICM).
+        plain: AliasInfo,
+        licm: AliasInfo,
+        /// The lower bounds, computed whatever the gate says.
+        eager: LowerBounds,
+        /// The memory accesses, in layout order.
+        locs: Vec<Loc>,
+    }
+
+    fn lb_facts(src: &str) -> LbFacts {
+        let m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let ana = crate::util::analyses_rpo(f);
+        let (gate, eager) = (has_loop_pointer(f, ana.rpo()), lower_bounds(f, ana.rpo()));
+        let locs = f
+            .layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                InstData::Store { value, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                _ => None,
+            })
+            .collect();
+        LbFacts { gate, plain: AliasInfo::compute(f), licm: AliasInfo::compute_with_lower_bounds(f, &cx), eager, locs }
+    }
+
+    #[test]
+    fn lower_bounds_are_skipped_without_a_loop_pointer() {
+        if crate::options().alias_lb_eager {
+            return;
+        }
+        let x = lb_facts(LIST_WALK);
+        assert!(!x.gate);
+        assert!(x.licm.lb == LowerBounds::default() && x.plain.lb == LowerBounds::default());
+        // Eagerly, `base + 8k` is past the load of `v0`.
+        assert!(x.eager != LowerBounds::default());
+        let (l0, l2) = (&x.locs[0], &x.locs[2]);
+        assert!(x.licm.may_alias(l0, l2));
+        // Other passes never ask for them, loop pointer or not.
+        assert!(lb_facts(LOMUTO).plain.lb == LowerBounds::default());
+    }
+
+    #[test]
+    fn a_loop_pointer_keeps_its_lower_bounds() {
+        let x = lb_facts(LOMUTO);
+        assert!(x.gate);
+        assert!(x.licm.lb == x.eager);
+        // `v9` is at least `v0 + 16`.
+        assert!(x.eager.iv.values().any(|&(_, lo)| lo == 16), "{:?}", x.eager.iv);
+        // The pivot load in the loop: apart from the store to `v9 - 8`
+        // (by the bound of `v9`) and from the one to `v8 + 8 * v10`.
+        let l = &x.locs;
+        assert_eq!(l.len(), 6);
+        for k in [4, 5] {
+            assert!(!x.licm.may_alias(&l[1], &l[k]), "{k}");
+            assert!(!x.licm.may_alias(&l[k], &l[1]), "{k}");
+        }
+        // Not the store to `v16` and its own load.
+        assert!(x.licm.may_alias(&l[3], &l[5]));
+    }
+
+    #[test]
+    fn eager_lower_bounds_by_env() {
+        // The options are read once per process: again in a child with it set.
+        const NAME: &str = "FORGE_ALIAS_LB_EAGER";
+        if std::env::var_os("FORGE_ALIAS_LB_EXPECT").is_none() {
+            for (val, eager) in [("1", true), ("0", false), ("", false)] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "alias::tests::eager_lower_bounds_by_env"])
+                    .env(NAME, val)
+                    .env("FORGE_ALIAS_LB_EXPECT", if eager { "1" } else { "0" })
+                    .output()
+                    .unwrap();
+                assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{val:?}: {out:?}");
+            }
+            return;
+        }
+        let expect = std::env::var("FORGE_ALIAS_LB_EXPECT").as_deref() == Ok("1");
+        assert_eq!(crate::options().alias_lb_eager, expect);
+        for src in [LIST_WALK, LOMUTO] {
+            let x = lb_facts(src);
+            assert_eq!(x.plain.lb == x.eager, expect);
+            assert_eq!(x.licm.lb == x.eager, expect || x.gate);
+        }
+        let x = lb_facts(LIST_WALK);
+        assert_eq!(x.licm.may_alias(&x.locs[0], &x.locs[2]), !expect);
+        assert_eq!(x.plain.may_alias(&x.locs[0], &x.locs[2]), !expect);
     }
 }

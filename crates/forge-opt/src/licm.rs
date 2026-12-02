@@ -123,7 +123,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         }
         None => SmallVec::new(),
     };
-    let alias = crate::alias::AliasInfo::compute_cx(f, cx);
+    let alias = crate::alias::AliasInfo::compute_with_lower_bounds(f, cx);
     let mut in_loop = BitSet::new(f.blocks.len());
     // Innermost loops first (headers of inner loops come later in RPO).
     for l in li.loops.iter().rev() {

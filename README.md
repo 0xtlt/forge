@@ -42,6 +42,10 @@ callees of up to 8 call sites instead of 4 get the larger threshold, 250
 instead of 165 in loops, and mid-size copies of such callees no longer
 need a specialization benefit, see `O3_FEW_SITES` and `FEW_BENEFIT_COST`
 in `crates/forge-opt/src/inline.rs`),
+`FORGE_ALIAS_LB_EAGER=1` (alias analysis computes the lower bounds of loop
+pointers for every pass, as it used to, instead of only for LICM on a
+function with a loop pointer; empty or `0` is the default, see
+`compute_with_lower_bounds` in `crates/forge-opt/src/alias.rs`),
 `FORGE_NO_ICF=1` (no folding of identical functions and constants in the
 object writer), `FORGE_NO_CONST_KEYS=1` (Mach-O: a crate's anonymous
 constants keep local names, so the linker no longer merges them with the

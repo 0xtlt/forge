@@ -407,6 +407,10 @@ pub(crate) struct Options {
     /// O3's tighter few-site inlining limits (default;
     /// `FORGE_NO_FEW_SITES_LIMIT=1` restores the wider ones).
     pub few_sites_limit: bool,
+    /// Alias analysis computes the lower bounds of addresses for every
+    /// pass, not only for LICM on a function with a loop pointer
+    /// (`FORGE_ALIAS_LB_EAGER=1`, A/B checks).
+    pub alias_lb_eager: bool,
     steps: [PipelineStep; PASSES.len()],
 }
 
@@ -445,6 +449,7 @@ pub(crate) fn options() -> &'static Options {
             inline_footprint: env("FORGE_NO_INLINE_FOOTPRINT").is_none_or(|s| s == "0"),
             inline_benefit: env("FORGE_NO_INLINE_BENEFIT").is_none_or(|s| s == "0"),
             few_sites_limit: env("FORGE_NO_FEW_SITES_LIMIT").is_none_or(|s| s == "0"),
+            alias_lb_eager: env("FORGE_ALIAS_LB_EAGER").is_some_and(|s| s != "0"),
             steps,
         }
     })
