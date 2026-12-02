@@ -2369,3 +2369,149 @@ int main(void) {{
     let run = run.unwrap();
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
 }
+
+#[test]
+fn distant_subtraction_and_comparison_share_flags() {
+    // `a.abs_diff(b)`: the compare after the second subtraction recomputes
+    // the first one: `subs; sub; csel`, no `cmp`.
+    for (ty, size) in [("i32", Size::W), ("i64", Size::X)] {
+        let src = format!("func @f({ty}, {ty}) -> {ty} export {{\nblock0(a: {ty}, b: {ty}):\n  d = isub a, b\n  e = isub b, a\n  c = icmp uge a, b\n  s = select c, d, e\n  return s\n}}\n");
+        let w = code_words(&compile_one(AARCH64_TARGETS[0], &src, "f").code);
+        let subs = enc_alu_rrr(AluOp::Subs, size, 0, 0, 0);
+        let fields = (31 << 16) | (31 << 5) | 31;
+        let fused = w.iter().filter(|&&w| w & !fields == subs && w & 31 != 31 && w >> 5 & 31 == 0 && w >> 16 & 31 == 1).count();
+        let compares = w.iter().filter(|&&w| w & !fields == subs && w & 31 == 31).count();
+        assert_eq!((fused, compares, w.len()), (1, 0, 4), "{ty}: {w:08x?}");
+    }
+}
+
+/// Two fills of zero bytes, `n` at `p` and `m` at `q`, with a call between
+/// them when `call`.
+fn two_zero_fills(name: &str, n: u32, m: u32, call: bool) -> String {
+    let call = if call { "  call @use(p)\n" } else { "" };
+    format!(
+        "decl @use(i64) import\nfunc @{name}(i64, i64) export {{\nblock0(p: i64, q: i64):\n  z = iconst.i8 0\n  n = iconst.i64 {n}\n  m = iconst.i64 {m}\n  memset p, z, n\n{call}  memset q, z, m\n  return\n}}\n"
+    )
+}
+
+fn is_zero_vector(w: u32) -> bool {
+    // movi vN.2d, #0 / movi vN.16b, #0
+    matches!(w & !31, 0x6f00_e400 | 0x4f00_e400)
+}
+
+fn is_stp_xzr(w: u32) -> bool {
+    w & 0x7fc0_7c1f == 0x2900_7c1f && w >> 31 == 1
+}
+
+#[test]
+fn zero_fills_share_one_zeroed_vector_register() {
+    for triple in AARCH64_TARGETS {
+        // (n, m, call between): `movi`s, `stp xzr, xzr`s, instructions.
+        for (n, m, call, movi, stp_xzr, insts) in [
+            // Alone, 32 to 63 bytes take as many `xzr` stores as `movi` and
+            // `q` stores, except 41-47 and 57-63.
+            (32, 0, false, 0, 2, 2),
+            (40, 0, false, 0, 3, 3),
+            (44, 0, false, 1, 0, 3),
+            (48, 0, false, 0, 3, 3),
+            (56, 0, false, 0, 4, 4),
+            (60, 0, false, 1, 0, 4),
+            // Two of them share the register.
+            (32, 32, false, 1, 0, 3),
+            (48, 32, false, 1, 0, 4),
+            (64, 64, false, 1, 0, 5),
+            (64, 40, false, 1, 0, 5),
+            // Unless a call clobbers it between.
+            (32, 32, true, 0, 4, 5),
+            (64, 64, true, 2, 0, 7),
+        ] {
+            let w = code_words(&compile_one(triple, &two_zero_fills("f", n, m, call), "f").code);
+            let body: Vec<u32> = w.iter().copied().filter(|&w| w != RET_WORD).collect();
+            let got = (body.iter().filter(|&&w| is_zero_vector(w)).count(), body.iter().filter(|&&w| is_stp_xzr(w)).count());
+            assert_eq!(got, (movi, stp_xzr), "{triple} {n} {m} {call}: {w:08x?}");
+            if !call {
+                assert_eq!(body.len(), insts, "{triple} {n} {m}: {w:08x?}");
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn zero_fills_and_fused_compares_execute_on_arm64() {
+    use std::fmt::Write as _;
+    let mut asm = String::from(".text\n");
+    let (mut decls, mut checks) = (String::new(), String::new());
+    let mut emit = |name: &str, src: &str| {
+        let cf = compile_one(AARCH64_TARGETS[0], src, name);
+        writeln!(asm, ".p2align {}\n.globl _{name}\n_{name}:", cf.align.trailing_zeros()).unwrap();
+        for (i, w) in code_words(&cf.code).into_iter().enumerate() {
+            match cf.relocs.iter().find(|r| r.offset as usize == 4 * i) {
+                Some(_) => asm.push_str("bl _use\n"),
+                None => writeln!(asm, ".long 0x{w:08x}").unwrap(),
+            }
+        }
+    };
+    let sizes = (32..=63).chain([64, 80, 96, 192]);
+    for n in sizes.clone() {
+        for m in [0, 32, 40, 48, 63, 64, 100] {
+            for call in [false, true] {
+                let name = format!("zero_{n}_{m}_{}", call as u8);
+                emit(&name, &two_zero_fills(&name, n, m, call));
+                writeln!(decls, "void {name}(void *, void *);").unwrap();
+                for (dp, dq) in [(0, 0), (1, 3), (8, 15)] {
+                    writeln!(checks, "fill({name}, {n}, {m}, {dp}, {dq});").unwrap();
+                }
+            }
+        }
+    }
+    for (ty, c) in [("i32", "int32_t"), ("i64", "int64_t")] {
+        for (cc, op) in [("uge", ">="), ("ult", "<"), ("ugt", ">"), ("sge", ">="), ("slt", "<")] {
+            let name = format!("diff_{ty}_{cc}");
+            emit(&name, &format!("func @{name}({ty}, {ty}) -> {ty} export {{\nblock0(a: {ty}, b: {ty}):\n  d = isub a, b\n  e = isub b, a\n  c = icmp {cc} a, b\n  s = select c, d, e\n  return s\n}}\n"));
+            let u = if cc.starts_with('u') { format!("u{c}") } else { c.to_string() };
+            writeln!(decls, "{c} {name}({c}, {c});").unwrap();
+            writeln!(checks, "for (int i = 0; i < NV; ++i) for (int j = 0; j < NV; ++j) {{ {c} a = ({c})vals[i], b = ({c})vals[j]; {c} want = ({u})a {op} ({u})b ? ({c})((u{c})a - (u{c})b) : ({c})((u{c})b - (u{c})a); assert({name}(a, b) == want); }}").unwrap();
+        }
+    }
+    // A byte compare that two selects read.
+    emit("bytes", "func @bytes(i8, i8, i64, i64) -> i64 export {\nblock0(a: i8, b: i8, x: i64, y: i64):\n  c = icmp ult a, b\n  s = select c, x, y\n  t = select c, y, x\n  u = isub s, t\n  return u\n}\n");
+    writeln!(decls, "int64_t bytes(uint32_t, uint32_t, int64_t, int64_t);").unwrap();
+    writeln!(checks, "for (int i = 0; i < NV; ++i) for (int j = 0; j < NV; ++j) {{ uint32_t a = (uint32_t)vals[i], b = (uint32_t)vals[j]; int64_t want = (uint8_t)a < (uint8_t)b ? 5 - 9 : 9 - 5; assert(bytes(a, b, 5, 9) == want); }}").unwrap();
+    let path = std::env::temp_dir().join(format!("forge-aarch64-zero-cmp-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let c = format!("#include <assert.h>
+#include <string.h>
+#include <stdint.h>
+{decls}
+static unsigned char out[1024];
+static const uint64_t vals[] = {{0, 1, 2, 0x7f, 0x80, 0xff, 0x100, 0x1ff, 0x7fffffff, 0x80000000, 0xffffffff, 0x100000000, 0x7fffffffffffffff, 0x8000000000000000, 0xffffffffffffffff, 0x123456789abcdef0}};
+enum {{ NV = sizeof vals / sizeof vals[0] }};
+void use(uint64_t x) {{
+  (void)x;
+  __asm__ volatile(\"movi v0.16b, #0xa5\\n movi v1.16b, #0xa5\\n movi v2.16b, #0xa5\\n movi v3.16b, #0xa5\\n movi v4.16b, #0xa5\\n movi v5.16b, #0xa5\\n movi v6.16b, #0xa5\\n movi v7.16b, #0xa5\\n movi v16.16b, #0xa5\\n movi v17.16b, #0xa5\\n movi v18.16b, #0xa5\\n movi v19.16b, #0xa5\\n movi v20.16b, #0xa5\\n movi v21.16b, #0xa5\\n movi v22.16b, #0xa5\\n movi v23.16b, #0xa5\\n movi v24.16b, #0xa5\\n movi v25.16b, #0xa5\\n movi v26.16b, #0xa5\\n movi v27.16b, #0xa5\\n movi v28.16b, #0xa5\\n movi v29.16b, #0xa5\\n movi v30.16b, #0xa5\\n movi v31.16b, #0xa5\"
+    ::: \"v0\", \"v1\", \"v2\", \"v3\", \"v4\", \"v5\", \"v6\", \"v7\", \"v16\", \"v17\", \"v18\", \"v19\", \"v20\", \"v21\", \"v22\", \"v23\", \"v24\", \"v25\", \"v26\", \"v27\", \"v28\", \"v29\", \"v30\", \"v31\");
+}}
+static void fill(void (*f)(void *, void *), int n, int m, int dp, int dq) {{
+  memset(out, 0xee, sizeof out);
+  unsigned char *p = out + 16 + dp, *q = out + 512 + dq;
+  f(p, q);
+  for (int i = 0; i < (int)sizeof out; ++i) {{
+    unsigned char *b = out + i;
+    int zero = (b >= p && b < p + n) || (b >= q && b < q + m);
+    assert(out[i] == (zero ? 0 : 0xee));
+  }}
+}}
+int main(void) {{
+  {checks}
+  return 0;
+}}");
+    std::fs::write(path.join("code.s"), asm).unwrap();
+    std::fs::write(path.join("test.c"), c).unwrap();
+    let cc = Command::new("cc").current_dir(&path).args(["code.s", "test.c", "-o", "test"]).output().unwrap();
+    let run = cc.status.success().then(|| Command::new(path.join("test")).output().unwrap());
+    std::fs::remove_dir_all(&path).unwrap();
+    assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+    let run = run.unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+}

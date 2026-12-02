@@ -3649,6 +3649,9 @@ fn emit_body(
                 em.last_cmp = None;
                 continue;
             }
+            if repeated_extension(lc, edits, i, mb.start) {
+                continue;
+            }
             em.track_flags(&mi);
             match mi {
                 MInst::Mov { rd, rm: rn } | MInst::FMov { rd, rn } | MInst::VMov { rd, rn } => {
@@ -3972,19 +3975,32 @@ fn alu_compare_at(lc: &LowerCtx, edits: &[Edit], i: u32, end: u32) -> Option<(u3
     {
         return None;
     }
+    // The operation's inputs: a compare that recomputes the operation
+    // itself (`sub x9, x1, x2; ...; cmp x1, x2`) reads them again, so they
+    // must survive the gap as well.
+    let mut inputs: smallvec::SmallVec<[PReg; 2]> = smallvec::SmallVec::new();
+    alu.visit_operands(&lc.call_infos, &mut |r, k| {
+        if k == OperandKind::Use {
+            inputs.push(r.to_preg());
+        }
+    });
     let mut edits = edits.iter().peekable();
     let mut adjacent = true;
+    let mut inputs_kept = true;
     for j in i + 1..end.min(i + 9) {
         while let Some(e) = edits.next_if(|e| e.gap == j) {
             if e.to == Loc::Reg(rd.to_preg()) { return None; }
+            if matches!(e.to, Loc::Reg(r) if inputs.contains(&r)) { inputs_kept = false; }
             adjacent = false;
         }
         let mut next = lc.insts[j as usize];
         if is_compare(&next) {
-            // For recomputing the operation itself, its inputs must also
-            // survive. Keep that fold adjacent. CMP of the result only
-            // needs the result to survive the gap.
-            if !adjacent && !matches!(next, MInst::AluRRImm12 { op: AluOp::Subs, rn, imm: 0, .. } if rn == rd) {
+            // CMP of the result only needs the result to survive the gap;
+            // recomputing the operation needs its inputs unchanged too.
+            // Every instruction between keeps the flags and reads none (see
+            // below), so setting them earlier, at the operation, is the same.
+            let of_result = matches!(next, MInst::AluRRImm12 { op: AluOp::Subs, rn, imm: 0, .. } if rn == rd);
+            if !adjacent && !of_result && !inputs_kept {
                 return None;
             }
             let (fused, exact) = alu_with_compare(alu, next, &lc.insts[j as usize + 1..end as usize])?;
@@ -3994,7 +4010,12 @@ fn alu_compare_at(lc: &LowerCtx, edits: &[Edit], i: u32, end: u32) -> Option<(u3
             break;
         }
         let mut changed = false;
-        next.visit_operands(&lc.call_infos, &mut |r, k| changed |= k != OperandKind::Use && *r == rd);
+        next.visit_operands(&lc.call_infos, &mut |r, k| {
+            if k != OperandKind::Use {
+                changed |= *r == rd;
+                inputs_kept &= !inputs.contains(&r.to_preg());
+            }
+        });
         if changed { break; }
         adjacent = false;
     }
@@ -4042,6 +4063,43 @@ fn alu_with_compare(mut alu: MInst, cmp: MInst, after: &[MInst]) -> Option<(MIns
         }
     }
     None
+}
+
+/// An extension or bit-field extraction (`uxtb`, `sxth`, `ubfx`...) into
+/// a register other than its source that repeats one a few instructions
+/// before it in the block, with neither register written since and no
+/// allocator edit between: its destination still holds the result. A
+/// compare lowered again for each of its users extends its operand again
+/// (`uxtb w12, w11; cmp w12, w9, uxtb; csel ...; uxtb w12, w11; cmp w12,
+/// w9, uxtb; csel ...`); without the second extension the second compare is
+/// the first one too, and goes as well (`last_cmp`).
+fn repeated_extension(lc: &LowerCtx, edits: &[Edit], i: u32, start: u32) -> bool {
+    let mi = lc.insts[i as usize];
+    let MInst::Bfm { rd, rn, .. } = mi else { return false };
+    let (d, n) = (rd.to_preg(), rn.to_preg());
+    if d == n || !is_ra_preg(d) || !is_ra_preg(n) {
+        return false;
+    }
+    for p in (start.max(i.saturating_sub(8))..i).rev() {
+        // No edit in the gaps after `p`, up to and including `i`'s.
+        let k = edits.partition_point(|e| e.gap <= p);
+        if edits.get(k).is_some_and(|e| e.gap <= i) {
+            return false;
+        }
+        let mut prev = lc.insts[p as usize];
+        if prev == mi {
+            return true;
+        }
+        if matches!(prev, MInst::Raw { .. }) || prev.clobbers(&lc.call_infos).is_some() {
+            return false;
+        }
+        let mut hit = false;
+        prev.visit_operands(&lc.call_infos, &mut |r, k| hit |= k != OperandKind::Use && (r.to_preg() == d || r.to_preg() == n));
+        if hit {
+            return false;
+        }
+    }
+    false
 }
 
 /// A flag-setting compare with no other effect.
@@ -5724,6 +5782,78 @@ mod post_alloc_tests {
         let ccmp = |cond| MInst::CCmp { sz: Size::X, rn: xr(1), rm: xr(2), nzcv: 4, cond };
         assert!(fused(&block(&[alu, cmp, ccmp(Cond::Ne), sel(Cond::Vs), ret]), &[]));
         assert!(!fused(&block(&[alu, cmp, ccmp(Cond::Hi), ret]), &[]));
+    }
+
+    #[test]
+    fn distant_compares_recompute_the_operation_only_with_its_inputs_intact() {
+        let sub = |sz, d, n, m| MInst::AluRRR { op: AluOp::Sub, sz, rd: xr(d), rn: xr(n), rm: xr(m) };
+        let cmp = MInst::AluRRR { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: xr(1), rm: xr(2) };
+        let sel = |cond| MInst::CSel { op: CselOp::Csel, sz: Size::X, cond, rd: xr(0), rn: xr(9), rm: xr(11) };
+        let mov = |d, s| MInst::Mov { rd: xr(d), rm: xr(s) };
+        let ret = MInst::Ret { info: 0 };
+        let at = |c: &LowerCtx, edits: &[Edit]| alu_compare_at(c, edits, 0, c.insts.len() as u32);
+        // `a.abs_diff(b)`: `sub; sub; cmp; csel` -> `subs; sub; csel`.
+        let abs = [sub(Size::X, 9, 1, 2), sub(Size::X, 11, 2, 1), cmp, sel(Cond::Hs), ret];
+        let subs = MInst::AluRRR { op: AluOp::Subs, sz: Size::X, rd: xr(9), rn: xr(1), rm: xr(2) };
+        assert_eq!(at(&block(&abs), &[]), Some((2, subs, true)));
+        // An allocator edit between that writes none of the registers.
+        assert!(at(&block(&abs), &[edit(1, Loc::Reg(x(9)), Loc::Stack(0))]).is_some());
+        let (words, _) = emit_blocks(&build_blocks(&[&abs]));
+        assert_eq!(&words[..3], &[
+            enc_alu_rrr(AluOp::Subs, Size::X, 9, 1, 2),
+            enc_alu_rrr(AluOp::Sub, Size::X, 11, 2, 1),
+            enc_csel(CselOp::Csel, Size::X, Cond::Hs, 0, 9, 11),
+        ]);
+        assert!(!words.contains(&enc_alu_rrr(AluOp::Subs, Size::X, 31, 1, 2)), "{words:08x?}");
+        // An input written between: the compare reads another value.
+        for gap in [mov(1, 3), mov(2, 3), sub(Size::X, 2, 3, 4)] {
+            assert_eq!(at(&block(&[sub(Size::X, 9, 1, 2), gap, cmp, sel(Cond::Hs), ret]), &[]), None, "{gap:?}");
+        }
+        assert_eq!(at(&block(&abs), &[edit(2, Loc::Stack(0), Loc::Reg(x(2)))]), None);
+        assert_eq!(at(&block(&abs), &[edit(1, Loc::Stack(0), Loc::Reg(x(1)))]), None);
+        // The result overwrites an input (`sub x1, x1, x2; ...; cmp x1, x2`).
+        assert_eq!(at(&block(&[sub(Size::X, 1, 1, 2), sub(Size::X, 11, 2, 1), cmp, sel(Cond::Hs), ret]), &[]), None);
+        // A flag reader or writer between.
+        let adds = MInst::AluRRImm12 { op: AluOp::Adds, sz: Size::X, rd: xr(5), rn: xr(6), imm: 1, lsl12: false };
+        for gap in [sel(Cond::Eq), adds] {
+            assert_eq!(at(&block(&[sub(Size::X, 9, 1, 2), gap, cmp, sel(Cond::Hs), ret]), &[]), None, "{gap:?}");
+        }
+        // Another width, or the operands the other way round.
+        assert_eq!(at(&block(&[sub(Size::W, 9, 1, 2), mov(5, 6), cmp, sel(Cond::Hs), ret]), &[]), None);
+        assert_eq!(at(&block(&[sub(Size::X, 9, 2, 1), mov(5, 6), cmp, sel(Cond::Hs), ret]), &[]), None);
+    }
+
+    #[test]
+    fn repeated_extensions_and_their_compares_are_emitted_once() {
+        let ext = |signed, d, n| MInst::Bfm { signed, sz: Size::W, rd: xr(d), rn: xr(n), immr: 0, imms: 7 };
+        let cmp = MInst::AluRRRExt { op: AluOp::Subs, sz: Size::W, rd: zr(), rn: xr(12), rm: xr(9), ext: ExtOp::Uxtb, amt: 0 };
+        let sel = |d| MInst::CSel { op: CselOp::Csel, sz: Size::W, cond: Cond::Hs, rd: xr(d), rn: xr(9), rm: xr(10) };
+        let ret = MInst::Ret { info: 0 };
+        let uxtb = ext(false, 12, 11);
+        let twice = [uxtb, cmp, sel(23), uxtb, cmp, sel(24), ret];
+        assert!(repeated_extension(&block(&twice), &[], 3, 0));
+        let (words, _) = emit_blocks(&build_blocks(&[&twice]));
+        assert_eq!(&words[..4], &[
+            enc_bfm(false, Size::W, 12, 11, 0, 7),
+            enc_alu_rrr_ext(AluOp::Subs, Size::W, 31, 12, 9, ExtOp::Uxtb, 0),
+            enc_csel(CselOp::Csel, Size::W, Cond::Hs, 23, 9, 10),
+            enc_csel(CselOp::Csel, Size::W, Cond::Hs, 24, 9, 10),
+        ]);
+        // Its source or destination written between (the select's result).
+        for d in [11, 12] {
+            let lc = block(&[uxtb, cmp, sel(d), uxtb, cmp, sel(24), ret]);
+            assert!(!repeated_extension(&lc, &[], 3, 0), "{d}");
+        }
+        // Not the same extension, in place, or after a call or an edit.
+        assert!(!repeated_extension(&block(&[ext(true, 12, 11), cmp, sel(23), uxtb, ret]), &[], 3, 0));
+        let inplace = ext(false, 12, 12);
+        assert!(!repeated_extension(&block(&[inplace, cmp, sel(23), inplace, ret]), &[], 3, 0));
+        let call = MInst::CallInd { rn: xr(3), info: 0 };
+        assert!(!repeated_extension(&block(&[uxtb, cmp, call, uxtb, ret]), &[], 3, 0));
+        assert!(!repeated_extension(&block(&twice), &[edit(3, Loc::Stack(0), Loc::Reg(x(5)))], 3, 0));
+        assert!(!repeated_extension(&block(&twice), &[edit(1, Loc::Reg(x(5)), Loc::Stack(0))], 3, 0));
+        // An edit before the first one does not matter.
+        assert!(repeated_extension(&block(&twice), &[edit(0, Loc::Stack(0), Loc::Reg(x(11)))], 3, 0));
     }
 
     #[test]

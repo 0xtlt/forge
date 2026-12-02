@@ -3452,6 +3452,9 @@ fn reuse_consts(
     gone: &mut Vec<bool>,
 ) {
     const WINDOW: usize = 24;
+    // A zero vector serves fills further apart: vector registers are
+    // seldom short in the integer code around them.
+    const VEC_WINDOW: usize = 64;
     if !fresh.iter().any(|&x| x) {
         return;
     }
@@ -3486,8 +3489,8 @@ fn reuse_consts(
     gone.clear();
     gone.resize(insts.len(), false);
     let mut any = false;
-    // (register contents, register, position)
-    let mut held: SmallVec<[(u64, Reg, usize); 8]> = SmallVec::new();
+    // (register contents, vector register, register, position)
+    let mut held: SmallVec<[(u64, bool, Reg, usize); 8]> = SmallVec::new();
     let mut map: SmallVec<[(Reg, Reg); 8]> = SmallVec::new();
     for (k, mb) in mblocks.iter().enumerate() {
         let (s, e) = (mb.start as usize, mb.end as usize);
@@ -3506,13 +3509,25 @@ fn reuse_consts(
             match insts[i] {
                 MInst::LoadConst { sz, rd, value } if is_fresh(rd) && use_blk[rd.as_vreg().unwrap().0 as usize] == k as u32 => {
                     let bits = if sz == Size::W { value & 0xffff_ffff } else { value };
-                    held.retain(|h| i - h.2 <= WINDOW);
-                    if let Some(&(_, r0, _)) = held.iter().find(|h| h.0 == bits) {
+                    held.retain(|h| i - h.3 <= if h.1 { VEC_WINDOW } else { WINDOW });
+                    if let Some(&(_, _, r0, _)) = held.iter().find(|h| h.0 == bits && !h.1) {
                         map.push((rd, r0));
                         gone[i] = true;
                         any = true;
                     } else {
-                        held.push((bits, rd, i));
+                        held.push((bits, false, rd, i));
+                    }
+                }
+                // The zero vector of an inline zero fill (`lower_memop`):
+                // one `movi` for the fills of a block.
+                MInst::VecLoadConst { rd, bits: [0, 0] } if is_fresh(rd) && use_blk[rd.as_vreg().unwrap().0 as usize] == k as u32 => {
+                    held.retain(|h| i - h.3 <= if h.1 { VEC_WINDOW } else { WINDOW });
+                    if let Some(&(_, _, r0, _)) = held.iter().find(|h| h.1) {
+                        map.push((rd, r0));
+                        gone[i] = true;
+                        any = true;
+                    } else {
+                        held.push((0, true, rd, i));
                     }
                 }
                 ref mi if mi.is_call() => held.clear(),

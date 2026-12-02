@@ -2062,13 +2062,15 @@ impl<'a> Lower<'a> {
                 AMode::RegOff { rn, off } => AMode::RegOff { rn, off: off + o },
                 _ => unreachable!(),
             };
-            if kind == MemOpKind::Set && n >= 64 && self.iconst(src).is_some_and(|b| b & 0xff == 0) {
+            if kind == MemOpKind::Set && self.iconst(src).is_some_and(|b| b & 0xff == 0) && self.vector_zero_fill(inst, n) {
                 // Zeroes: 32 bytes per `stp q` of one zeroed vector register
                 // (16 per `stp xzr, xzr`); the tail is one or two
-                // overlapping 16-byte stores.
+                // overlapping 16-byte stores. The fills of a block share
+                // the register (`reuse_consts`).
                 self.consume(src);
                 let d = self.pair_base(dst, n as i64, inst);
                 let z = self.new_vreg(RegClass::Vector);
+                self.mark_fresh(z);
                 self.emit(MInst::VecLoadConst { rd: z, bits: [0, 0] });
                 let n = n as i64;
                 let mut off = 0i64;
@@ -2164,6 +2166,58 @@ impl<'a> Lower<'a> {
         let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(x(0)), clobbers: caller_saved(self.x18) });
         self.emit(MInst::Call { target: RelocTarget::LibCall(lc), info });
         Ok(())
+    }
+
+    /// Whether an inline fill of `n` zero bytes stores a zeroed vector
+    /// register (`movi`, then `stp q` / `str q`) instead of `xzr` pairs.
+    /// With its `movi`, that takes fewer instructions from 64 bytes and at
+    /// 41-47 and 57-63 (where the `xzr` tail takes two stores), and as many
+    /// at the other sizes from 32 (32: `movi` + `stp q` against two `stp
+    /// xzr`): there only when another zero fill of the block, with no call
+    /// between, can share the register (`reuse_consts`).
+    fn vector_zero_fill(&self, inst: Inst, n: u64) -> bool {
+        if n >= 64 || (n > 32 && n % 16 > 8) {
+            return true;
+        }
+        if n < 32 {
+            return false;
+        }
+        let insts = self.f.block_insts(Block::new(self.cur_block as usize));
+        let Some(at) = insts.iter().position(|&i| i == inst) else { return false };
+        // A fill that shares the register, or a call that ends the search.
+        let probe = |i: Inst| -> Option<bool> {
+            match *self.f.inst(i) {
+                InstData::MemOp { kind, args: [_, src, len] } => {
+                    let limit = match kind {
+                        MemOpKind::Move => 16,
+                        MemOpKind::Copy => 384,
+                        _ => 192,
+                    };
+                    let inline = self.iconst(len).filter(|&l| l <= limit);
+                    match inline {
+                        None => Some(false),
+                        Some(l) => (kind == MemOpKind::Set
+                            && l >= 32
+                            && self.iconst(src).is_some_and(|b| b & 0xff == 0))
+                        .then_some(true),
+                    }
+                }
+                ref d if d.is_call() => Some(false),
+                _ => None,
+            }
+        };
+        let before = insts[..at].iter().rev().find_map(|&i| probe(i));
+        let after = insts[at + 1..].iter().find_map(|&i| probe(i));
+        before == Some(true) || after == Some(true)
+    }
+
+    /// `r` is a constant that `reuse_consts` may share within its block.
+    fn mark_fresh(&mut self, r: Reg) {
+        let k = r.as_vreg().unwrap().0 as usize;
+        if self.c.fresh_const.len() <= k {
+            self.c.fresh_const.resize(k + 1, false);
+        }
+        self.c.fresh_const[k] = true;
     }
 }
 
