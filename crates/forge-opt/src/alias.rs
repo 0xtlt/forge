@@ -135,7 +135,8 @@ fn has_loop_pointer(f: &Function, rpo: &[Block]) -> bool {
             }
             budget -= 1;
             if budget == 0 {
-                return false;
+                // Conservatively treat a deep chain as a possible induction pointer.
+                return true;
             }
             match f.value_inst_data(v) {
                 Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => stack.push(f.resolve(arg)),
@@ -1276,7 +1277,7 @@ impl AliasInfo {
     /// analysis (`FORGE_ALIAS_LB_EAGER=1` computes them for every pass).
     pub fn compute_with_lower_bounds(f: &Function, cx: &crate::PassCtx) -> AliasInfo {
         let ana = crate::util::analyses_rpo(f);
-        let lb = has_loop_pointer(f, ana.rpo());
+        let lb = crate::options().alias_lb_eager || has_loop_pointer(f, ana.rpo());
         Self::compute_lb(f, ana.rpo(), Some(cx), lb)
     }
 
