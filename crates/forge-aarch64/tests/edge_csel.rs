@@ -277,3 +277,49 @@ fn a_stack_address_beyond_16_mb_keeps_its_edge_block() {
     assert_eq!(count(&w, is_csel), 0, "{w:08x?}");
     assert_eq!(count(&w, is_b), 1, "{w:08x?}");
 }
+
+#[test]
+fn a_temporary_clobbers_nothing_the_other_edge_of_the_branch_selects() {
+    // Both edges of `b.eq` convert: E1 selects x9 = x3 and x2 = x0 for J1,
+    // E2 selects x1 = 1234 for J2 through a temporary set before the
+    // branch. The temporary is not x9 (J1 reads it) nor any register E1
+    // reads or selects.
+    let w = compile(
+        "func @f(i64, i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v20 = icmp ult v3, v2
+  brif v20, block5, block1
+block5:
+  v21 = icmp ult v0, v3
+  v30 = iadd v0, v3
+  brif v21, block3(v30, v2), block4(v1)
+block1:
+  v4 = icmp eq v0, v1
+  brif v4, block2, block6
+block2:
+  jump block3(v3, v0)
+block6:
+  v7 = iconst.i64 1234
+  jump block4(v7)
+block3(v8: i64, v9: i64):
+  v10 = iadd v8, v9
+  v11 = iadd v10, v1
+  return v11
+block4(v12: i64):
+  v13 = iadd v2, v12
+  return v13
+}",
+    );
+    assert_eq!(count(&w, is_csel), 3, "{w:08x?}");
+    let model = |[a, b, c, d]: [u64; 4]| match (d < c, a == b, a < d) {
+        (true, _, true) => a.wrapping_add(d).wrapping_add(c).wrapping_add(b),
+        (true, _, false) => c.wrapping_add(b),
+        (false, true, _) => d.wrapping_add(a).wrapping_add(b),
+        (false, false, _) => c.wrapping_add(1234),
+    };
+    // x0 = x1 = 5, x3 = 99: J1 returns 99 + 5 + 5, not 1234 + 5 + 5.
+    assert_eq!(model([5, 5, 0, 99]), 109);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    assert_eq!(Jit::new(&w).call([5, 5, 0, 99]), 109, "{w:08x?}");
+    check(&w, model);
+}

@@ -39,7 +39,9 @@
 //!   select is 64-bit, so the other side keeps all of its register;
 //! - a temporary register is caller-saved, not x16/x17, and dead into both
 //!   sides (post-allocation liveness, where a raw instruction reads every
-//!   register);
+//!   register); when both edges of a branch convert, it is also none of the
+//!   registers either edge reads or selects, nor live into either target
+//!   (it is set on both sides, before every select of the branch);
 //! - a test block that a jump may copy keeps its edge blocks (the copy would
 //!   not carry the selects), and the emitter neither turns the compare into
 //!   a `cbz` nor copies a test that has selects.
@@ -255,6 +257,16 @@ pub(super) fn convert(
         k == l
     };
     let cold = |li: usize| lc.cold_ids.get(lc.mblocks[li].id as usize).copied().unwrap_or(false);
+    // Per branching block, what its edges that may convert read, write and
+    // pass to their targets: when both convert, each temporary register is
+    // set unconditionally before the branch, so it must clobber neither
+    // edge's sources, selected registers nor what either target reads.
+    let mut reserved = vec![0u64; nb];
+    for &(p, _, e) in &cands {
+        let Some(m) = moves[e].as_ref().unwrap().as_ref() else { continue };
+        let t = index_of.get(forward[m.target as usize] as usize).copied().unwrap_or(NONE);
+        reserved[p] |= m.writes | m.reads | if t == NONE { !0 } else { live[t as usize] };
+    }
     // (edge block, branching block, side, its selects)
     // Qualifying sites: (edge block, branching block, side, its selects,
     // whether the branch then goes).
@@ -287,7 +299,7 @@ pub(super) fn convert(
         if m.moves.len() > if join { MAX_SELECTS_JOIN } else { MAX_SELECTS } {
             continue;
         }
-        let free = TEMPS & !(live[si] | live[ji] | m.writes | m.reads);
+        let free = TEMPS & !(live[si] | live[ji] | reserved[p]);
         let cond = if side { c } else { c.invert() };
         let Some(sels) = selects_of(lc, remat_def, m, last, cond, free) else { continue };
         // The selects run on the other side too: not on a hot path for a
