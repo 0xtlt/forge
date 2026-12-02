@@ -547,6 +547,10 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
         if (preds.len() - 1) * keep.len() <= tuples.len() {
             continue;
         }
+        // Parameter indices are `u16` in the IR; never wrap them.
+        if f.block_params(j).len().saturating_add(tuples.len()) > u16::MAX as usize {
+            continue;
+        }
         let preds: SmallVec<[Block; 8]> = preds.iter().copied().collect();
         // The join: its new parameters, constants and stores, in the
         // leader's order.
@@ -1617,6 +1621,7 @@ block4:
             for (val, on) in [("1", false), ("0", true), ("", true)] {
                 let out = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "tailmerge::tests::store_sink_by_env"])
+                    .env_remove("FORGE_OPT_DISABLE")
                     .env(NAME, val)
                     .env("FORGE_STORE_SINK_EXPECT", if on { "1" } else { "0" })
                     .output()
