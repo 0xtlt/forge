@@ -156,30 +156,48 @@ enum Got {
     Closed,
 }
 
+/// Whether the handler of `SIGUSR1` now interrupts a read and stays: not the
+/// default (which ends the process), not ignored, and neither restarting
+/// reads nor reset to the default once it ran (`SA_RESETHAND`: the next
+/// signal would end the process). `None` when there is none yet.
+///
+/// macOS does not report `SA_RESETHAND` (`sigaction` leaves it out of
+/// `sa_flags`), so there a handler that resets itself passes once; [`settle`]
+/// checks again before each signal, and then sees the default.
+///
+/// [`settle`]: PipeShared::settle
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn handler() -> Option<bool> {
+    // SAFETY: `sigaction` only reports into a live structure.
+    unsafe {
+        let mut cur: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGUSR1, std::ptr::null(), &mut cur) != 0 {
+            return Some(false);
+        }
+        match cur.sa_sigaction {
+            libc::SIG_DFL => None,
+            libc::SIG_IGN => Some(false),
+            _ => Some(cur.sa_flags & (libc::SA_RESTART | libc::SA_RESETHAND) == 0),
+        }
+    }
+}
+
 /// Whether `SIGUSR1` interrupts the helper's read: with no handler yet, this
 /// installs one that does nothing and does not restart reads (the one of the
-/// `jobserver` crate is the same); one that is ignored or restarts reads
-/// cannot be used, and then there is no helper.
+/// `jobserver` crate is the same); one that is ignored, restarts reads or
+/// resets itself cannot be used, and then there is no helper.
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 fn interrupts() -> bool {
     extern "C" fn nothing(_: libc::c_int) {}
     static INTERRUPTS: OnceLock<bool> = OnceLock::new();
     // SAFETY: `sigaction` with live structures; the handler does nothing.
-    *INTERRUPTS.get_or_init(|| unsafe {
-        let mut old: libc::sigaction = std::mem::zeroed();
-        if libc::sigaction(libc::SIGUSR1, std::ptr::null(), &mut old) != 0 {
-            return false;
-        }
-        match old.sa_sigaction {
-            libc::SIG_DFL => {
-                let mut new: libc::sigaction = std::mem::zeroed();
-                new.sa_sigaction = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
-                libc::sigemptyset(&mut new.sa_mask);
-                libc::sigaction(libc::SIGUSR1, &new, std::ptr::null_mut()) == 0
-            }
-            libc::SIG_IGN => false,
-            _ => old.sa_flags & libc::SA_RESTART == 0,
-        }
+    *INTERRUPTS.get_or_init(|| {
+        handler().unwrap_or_else(|| unsafe {
+            let mut new: libc::sigaction = std::mem::zeroed();
+            new.sa_sigaction = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            libc::sigemptyset(&mut new.sa_mask);
+            libc::sigaction(libc::SIGUSR1, &new, std::ptr::null_mut()) == 0
+        })
     })
 }
 
@@ -219,17 +237,29 @@ impl PipeShared {
 
     /// Whether the helper should get one more token.
     fn wants(&self, state: &PipeState) -> bool {
-        !state.closing && state.ready.len() < state.wanted && state.ready.len() + state.taken < self.room
+        !state.closing && !state.closed && state.ready.len() < state.wanted && state.ready.len() + state.taken < self.room
     }
 
-    /// Never with the lock held.
+    /// Never with the lock held. (On a description another process made
+    /// non-blocking, a full pipe is waited for: the token is not dropped.)
     fn write(&self, token: u8) {
         use std::os::fd::AsRawFd;
+        let fd = self.write.as_raw_fd();
         loop {
             // SAFETY: one byte from a live buffer to a descriptor this owns.
-            let n = unsafe { libc::write(self.write.as_raw_fd(), (&raw const token).cast(), 1) };
-            if n == 1 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            if unsafe { libc::write(fd, (&raw const token).cast(), 1) } == 1 {
                 return;
+            }
+            match std::io::Error::last_os_error().kind() {
+                std::io::ErrorKind::Interrupted => {}
+                std::io::ErrorKind::WouldBlock => {
+                    let mut poll = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                    // SAFETY: one valid `pollfd`.
+                    if unsafe { libc::poll(&mut poll, 1, -1) } < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                        return;
+                    }
+                }
+                _ => return,
             }
         }
     }
@@ -264,13 +294,19 @@ impl PipeShared {
 
     fn helper(&self) {
         // SAFETY: a live signal set; only unblocks `SIGUSR1` on this thread.
-        unsafe {
+        let unblocked = unsafe {
             let mut set: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut set);
             libc::sigaddset(&mut set, libc::SIGUSR1);
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-        }
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) == 0
+        };
         let mut state = self.lock();
+        if !unblocked {
+            // A read nothing could interrupt: none.
+            state.closed = true;
+            self.changed.notify_all();
+            return;
+        }
         loop {
             while !state.closing && !self.wants(&state) {
                 state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -305,12 +341,22 @@ impl PipeShared {
 
     /// Until the helper is out of its read and has given back what it read,
     /// when no pool wants a token any more.
+    ///
+    /// If something else changed the handler of `SIGUSR1` since
+    /// [`interrupts`] so that the signal would end the process, or not
+    /// interrupt the read, no signal is sent: the helper reads no more after
+    /// the read it is in (`closed`), and this returns with it still `busy`.
     fn settle<'a>(&'a self, mut state: std::sync::MutexGuard<'a, PipeState>) -> std::sync::MutexGuard<'a, PipeState> {
         use std::os::unix::thread::JoinHandleExt;
         while state.busy && (state.wanted == 0 || state.closing) {
+            if handler() != Some(true) {
+                state.closed = true;
+                break;
+            }
             if let Some(helper) = &state.helper {
                 // SAFETY: the helper is running while it is busy, and
-                // `SIGUSR1` has a handler (`interrupts`).
+                // `SIGUSR1` has a handler that interrupts its read (checked
+                // just above).
                 unsafe { libc::pthread_kill(helper.as_pthread_t() as libc::pthread_t, libc::SIGUSR1) };
             }
             state = self.changed.wait_timeout(state, INTERRUPT_EVERY).unwrap_or_else(|e| e.into_inner()).0;
@@ -404,12 +450,15 @@ impl Drop for Pipe {
         shared.changed.notify_all();
         let mut state = shared.settle(state);
         let helper = state.helper.take();
+        // A helper still in a read nothing can interrupt is left to end on
+        // its own (it has its reference to the descriptors).
+        let stuck = state.busy;
         let back = std::mem::take(&mut state.ready);
         drop(state);
         for token in back {
             shared.write(token);
         }
-        if let Some(helper) = helper {
+        if let Some(helper) = helper.filter(|_| !stuck) {
             let _ = helper.join();
         }
     }
@@ -428,10 +477,16 @@ impl Drop for Want<'_> {
         // Tokens no pool takes go back now, not when the process ends.
         let keep = state.ready.len().min(state.wanted);
         let back = state.ready.split_off(keep);
+        // Still the process's until they are in the pipe, as in `give`.
+        state.taken += back.len();
         shared.changed.notify_all();
         drop(shared.settle(state));
-        for token in back {
+        for &token in &back {
             shared.write(token);
+        }
+        if !back.is_empty() {
+            shared.lock().taken -= back.len();
+            shared.changed.notify_all();
         }
     }
 }
@@ -1113,5 +1168,153 @@ mod tests {
         }
         assert!(n == 1 && status.success(), "{status}\n{output}");
         assert_eq!(jobserver.tokens(), b"as");
+    }
+
+    /// Set in the child processes of the signal tests below: the jobserver's
+    /// descriptors.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    const SIGNAL_CHILD: &str = "FORGE_IR_THREADS_TEST_SIGNAL_CHILD";
+
+    /// Runs the test `name` again in a child process that has the pipe of
+    /// `jobserver`, with `SIGUSR1` blocked if `block`; kills it after 30 s.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    fn in_child(name: &str, jobserver: &Jobserver, block: bool) {
+        use std::os::unix::process::CommandExt;
+        let (read, write) = jobserver.fds();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([name, "--exact", "--test-threads=1", "--nocapture"])
+            .env(SIGNAL_CHILD, format!("{read},{write}"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if block {
+            // SAFETY: only `sigemptyset`, `sigaddset` and `sigprocmask`,
+            // which are async-signal-safe, between fork and exec.
+            unsafe {
+                command.pre_exec(|| {
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut set);
+                    libc::sigaddset(&mut set, libc::SIGUSR1);
+                    match libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) {
+                        0 => Ok(()),
+                        _ => Err(std::io::Error::last_os_error()),
+                    }
+                });
+            }
+        }
+        let mut child = command.spawn().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let mut output = String::new();
+        for pipe in [child.stdout.take().map(|o| Box::new(o) as Box<dyn Read>), child.stderr.take().map(|e| Box::new(e) as Box<dyn Read>)] {
+            pipe.unwrap().read_to_string(&mut output).unwrap();
+        }
+        assert!(status.is_some_and(|s| s.success()), "{status:?}\n{output}");
+    }
+
+    /// The jobserver's descriptors in a child of [`in_child`].
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    fn signal_child() -> Option<(i32, i32)> {
+        let fds = std::env::var(SIGNAL_CHILD).ok()?;
+        let (read, write) = fds.split_once(',').unwrap();
+        Some((read.parse().unwrap(), write.parse().unwrap()))
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn an_inherited_blocked_sigusr1_still_interrupts_the_helper() {
+        if let Some(fds) = signal_child() {
+            // SAFETY: only reports the mask of this thread.
+            let blocked = unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut set), 0);
+                libc::sigismember(&set, libc::SIGUSR1) == 1
+            };
+            assert!(blocked, "the child did not inherit a blocked SIGUSR1");
+            let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds) })));
+            assert!(budget.pipe.is_some());
+            // Each pool ends with the helper in a read of the empty pipe: its
+            // only token is with the extra thread.
+            for _ in 0..5 {
+                let next = AtomicUsize::new(0);
+                let used = budget.run(8, || {
+                    while next.fetch_add(1, Ordering::SeqCst) < 20 {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                });
+                assert_eq!(used, 2);
+                assert_settled(budget);
+            }
+            return;
+        }
+        let jobserver = Jobserver::new(b"a");
+        in_child(concat!(module_path!(), "::an_inherited_blocked_sigusr1_still_interrupts_the_helper").split_once("::").unwrap().1, &jobserver, true);
+        assert_eq!(jobserver.tokens(), b"a");
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn a_sigusr1_handler_that_resets_itself_never_ends_the_process() {
+        if let Some(fds) = signal_child() {
+            extern "C" fn once(_: libc::c_int) {}
+            // SAFETY: `sigaction` with live structures; the handler does
+            // nothing.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = once as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESETHAND;
+                libc::sigemptyset(&mut action.sa_mask);
+                assert_eq!(libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()), 0);
+            }
+            // SAFETY: only reports into a live structure.
+            let current = || unsafe {
+                let mut cur: libc::sigaction = std::mem::zeroed();
+                assert_eq!(libc::sigaction(libc::SIGUSR1, std::ptr::null(), &mut cur), 0);
+                cur.sa_sigaction
+            };
+            let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds) })));
+            if cfg!(target_vendor = "apple") {
+                // macOS does not say the handler resets itself: the first
+                // pool that ends with the helper in a read interrupts it
+                // once, which resets the handler; after that no signal is
+                // sent (a second one would end this process), and the pipe
+                // is no longer read.
+                assert!(budget.pipe.is_some());
+                let mut used = Vec::new();
+                for _ in 0..5 {
+                    let next = AtomicUsize::new(0);
+                    used.push(budget.run(8, || {
+                        while next.fetch_add(1, Ordering::SeqCst) < 20 {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }));
+                }
+                assert!(used[0] >= 2, "{used:?}");
+                assert_eq!(*used.last().unwrap(), 1, "{used:?}");
+                assert_eq!(current(), libc::SIG_DFL);
+                assert!(budget.pipe.as_ref().unwrap().shared.lock().closed);
+            } else {
+                assert!(budget.pipe.is_none(), "a helper that a second SIGUSR1 would kill the process for");
+                assert_eq!(budget.cap, 1);
+                assert_eq!(observe(budget, 8, 20), (1, 1));
+                // Nothing sent it a signal: the handler is still there.
+                assert_eq!(current(), once as extern "C" fn(libc::c_int) as libc::sighandler_t);
+            }
+            return;
+        }
+        let jobserver = Jobserver::new(b"abc");
+        in_child(concat!(module_path!(), "::a_sigusr1_handler_that_resets_itself_never_ends_the_process").split_once("::").unwrap().1, &jobserver, false);
+        assert_eq!(jobserver.tokens(), b"abc");
     }
 }

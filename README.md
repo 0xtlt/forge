@@ -228,9 +228,10 @@ optimizer and the code generator take an extra thread per token, like under
 a FIFO: a helper thread waits on the pipe (which stays blocking: it is
 shared with cargo) while a pool could use more threads and the rustc has room
 for one, and every token goes back when its thread ends, also when it panics.
-A pool does not return before the helper is out of its read (`SIGUSR1`
-interrupts it, as in rustc's own jobserver client), so a rustc never ends
-with a token.
+When the last pool that wants threads ends, it does not return before the
+helper is out of its read (`SIGUSR1` interrupts it, as in rustc's own
+jobserver client) and every token not in use is back, so a rustc whose pools
+are done holds none.
 `FORGE_NO_JOBSERVER_THREADS=1` brings back one thread per rustc there. Under
 any other jobserver there is one thread per rustc. Everywhere
 `FORGE_CODEGEN_THREADS=<n>` is the most threads one rustc's pools use. Reading
