@@ -27,7 +27,10 @@
 //! * At O3, the shared copies a caller takes outside loops are charged
 //!   against a footprint budget of its own size (`FOOTPRINT_MIN`); past it,
 //!   only what the arguments cut down still goes in.
-//! * Drop glue larger than `GLUE_THRESHOLD` stays a call outside loops.
+//! * Drop glue larger than `GLUE_THRESHOLD` stays a call outside loops;
+//!   with several call sites, glue larger than `COLD_GLUE_THRESHOLD` does
+//!   too unless it frees what the caller allocated, and shared non-leaf
+//!   callees in rare blocks larger than `RARE_SHARED_THRESHOLD`.
 //! * At O3, a large copy that stays shared on an error path, of drop glue
 //!   or of a recursive type needs a benefit from the call's arguments
 //!   (`BENEFIT_COST`).
@@ -189,6 +192,37 @@ const CLEANUP_THRESHOLD: usize = 45;
 /// 0.5% more and realworld runs 0.7% more instructions; with 25 synbench
 /// runs 3.5% more.
 const GLUE_THRESHOLD: usize = 45;
+
+/// Largest drop glue with several call sites inlined outside loops when
+/// the copy frees nothing the caller allocated (see [`ends_meet`]), and
+/// the limit in a caller past `BIG_CALLER`. Such glue only runs where a
+/// value dies, once per call of its caller: the copy saves a call and
+/// costs its body at every scope exit of every owner. Glue that frees
+/// what the caller allocated keeps `GLUE_THRESHOLD`: that is the hot glue
+/// of a parser (syn's `peek` builds an `Ident`, compares and drops it),
+/// where `heap2stack` and `heapfwd` remove the allocation once both ends
+/// meet. Inside loops glue keeps `GLUE_THRESHOLD` and the loop bonus.
+///
+/// `forge build --release`, with `RARE_SHARED_THRESHOLD`: realworld
+/// `__text` 920,368 -> 904,560 bytes for as many instructions and cycles,
+/// synbench 750,384 -> 739,376 bytes and 0.1 to 0.35% fewer instructions.
+/// 20 for all glue outside loops, without the exemption, saved 14.4 KB of
+/// realworld alone but ran synbench 3.4% more instructions; 12 instead of
+/// 20 with the exemption, 3.5% more. 12 in callers past `BIG_CALLER` saves
+/// 0.6 KB more, for the same instructions.
+const COLD_GLUE_THRESHOLD: usize = 20;
+const BIG_CALLER_GLUE_THRESHOLD: usize = 12;
+
+/// Largest callee with several call sites inlined in a rare block (see
+/// [`rare_blocks`]) outside loops, unless it is a leaf (see [`is_leaf`]).
+/// A rare block runs in at most one call of its function out of eight;
+/// what a copy there takes along (the regex translator's `push` at 27
+/// places behind the arms of its `match`es) is code for a path that
+/// seldom runs. Leaves keep the rare-block limit of `O2_THRESHOLD`: they
+/// are the end of a hot path more often than not (serde_json's
+/// `f64_from_parts` behind three `match`es of the number parser: kept out
+/// of line, realworld runs 0.1% more instructions for 1.7 KB less code).
+const RARE_SHARED_THRESHOLD: usize = 20;
 
 /// Copies of one callee inlined into one caller, when the callee costs
 /// more than `REPEAT_COST`. A function that calls the same helper again
@@ -2543,6 +2577,33 @@ fn inline_into(
                     let limit = MANY_SITES_THRESHOLD + 4 * nconst;
                     choice = choice.filter(|&(cost, partial)| cost <= limit || (!partial && done[callee.index()].get().is_some_and(|d| d.fits(limit))));
                 }
+                // Outside loops: drop glue that frees nothing the caller
+                // allocated, and shared callees in rare blocks (see
+                // `COLD_GLUE_THRESHOLD` and `RARE_SHARED_THRESHOLD`).
+                if level >= OptLevel::O2 && lvl_depth == 0 && choice.is_some()
+                    && let Some(dn) = done.get(callee.index()).and_then(|d| d.get())
+                {
+                    let d = decls.func(callee);
+                    let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
+                    if d.inline != InlineHint::Always && !single && info.call_sites[callee.index()] >= 2 {
+                        let fits = |choice: Option<(usize, bool)>, limit: usize| {
+                            choice.is_some_and(|(cost, partial)| cost <= limit + 4 * nconst || (!partial && dn.fits(limit + 4 * nconst)))
+                        };
+                        if d.drop_glue {
+                            let limit = if orig_size >= BIG_CALLER { BIG_CALLER_GLUE_THRESHOLD } else { COLD_GLUE_THRESHOLD };
+                            if !fits(choice, limit) && !ends_meet(dn, big.get_or_insert_with(|| caller_info(f, fid, decls, info, done))) {
+                                choice = None;
+                            }
+                        }
+                        if rare.get(b.index()).copied().unwrap_or(false)
+                            && !fits(choice, RARE_SHARED_THRESHOLD)
+                            && choice.is_some()
+                            && !is_leaf(&dn.body, decls)
+                        {
+                            choice = None;
+                        }
+                    }
+                }
                 // What survives of the full copy at this site, once asked
                 // (by the footprint rule or a benefit gate), with its cost.
                 let mut survived: Option<(usize, usize)> = charged.and_then(|(c, left)| left.map(|l| (c, l)));
@@ -3521,6 +3582,104 @@ block0(x: i64, y: i64):
             writeln!(body, "  {prefix}{} = iadd {prefix}mul{k}, {a}", k + 1).unwrap();
         }
         body
+    }
+
+    /// Drop glue outside loops (see `COLD_GLUE_THRESHOLD`): a copy that
+    /// frees nothing the caller allocated stays a call; the same glue in a
+    /// loop, or freeing what the caller allocated, is still inlined.
+    #[test]
+    fn cold_drop_glue_stays_a_call_outside_loops() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let mut src = String::from(
+            "decl @sink(i64) import nounwind\n\
+             decl @__rust_alloc(i64, i64) -> i64 import nounwind\ndecl @__rust_dealloc(i64, i64, i64) import nounwind\n",
+        );
+        // 31 at the cost model: between `COLD_GLUE_THRESHOLD` and `GLUE_THRESHOLD`.
+        src += &format!("func @glue(i64, i64) -> i64 local dropglue {{\nblock0(x: i64, y: i64):\n{}  return v15\n}}\n", chain("v", "x", "y", 15));
+        src += &format!(
+            "func @glue_free(i64, i64) -> i64 local dropglue {{\nblock0(p: i64, y: i64):\n  x = load.i64 p\n  eight = iconst.i64 8\n  call @__rust_dealloc(p, eight, eight)\n{}  return v13\n}}\n",
+            chain("v", "x", "y", 13)
+        );
+        for k in 0..3 {
+            src += &format!("func @once{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @glue(x, y)\n  return r\n}}\n");
+            src += &format!(
+                "func @looped{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  one = iconst.i64 1\n  jump block1(x, y)\nblock1(acc: i64, n: i64):\n  r = call @glue(acc, y)\n  next = isub n, one\n  brif next, block1(r, next), block2\nblock2:\n  return r\n}}\n"
+            );
+            src += &format!(
+                "func @frees{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  sz = iconst.i64 8\n  p = call @__rust_alloc(sz, sz)\n  store x, p\n  r = call @glue_free(p, y)\n  return r\n}}\n"
+            );
+        }
+        let (orig, opt) = optimize_early(&src);
+        for k in 0..3 {
+            assert!(calls(&opt, &format!("once{k}"), "glue"), "{opt}");
+            assert!(!calls(&opt, &format!("looped{k}"), "glue"), "{opt}");
+            assert!(!calls(&opt, &format!("frees{k}"), "glue_free"), "{opt}");
+            check_run(&orig, &opt, &format!("once{k}"), &[11, 3]);
+            check_run(&orig, &opt, &format!("looped{k}"), &[11, 3]);
+        }
+    }
+
+    /// A caller past `BIG_CALLER` keeps glue above `BIG_CALLER_GLUE_THRESHOLD`
+    /// out of line; a small caller still takes it.
+    #[test]
+    fn big_callers_keep_mid_size_glue_out_of_line() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let caller = work("q", "x", "y");
+        // 17: between `BIG_CALLER_GLUE_THRESHOLD` and `COLD_GLUE_THRESHOLD`.
+        let mut src = format!("func @glue(i64, i64) -> i64 local dropglue {{\nblock0(x: i64, y: i64):\n{}  return v8\n}}\n", chain("v", "x", "y", 8));
+        for k in 0..2 {
+            src += &format!("func @large{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n{caller}  r = call @glue(q80, y)\n  return r\n}}\n");
+            src += &format!("func @small{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @glue(x, y)\n  return r\n}}\n");
+        }
+        let (orig, opt) = optimize_early(&src);
+        for k in 0..2 {
+            assert!(calls(&opt, &format!("large{k}"), "glue"), "{opt}");
+            assert!(!calls(&opt, &format!("small{k}"), "glue"), "{opt}");
+            check_run(&orig, &opt, &format!("large{k}"), &[11, 3]);
+            check_run(&orig, &opt, &format!("small{k}"), &[11, 3]);
+        }
+    }
+
+    /// In a rare block (one arm of a wide `match`), a shared callee above
+    /// `RARE_SHARED_THRESHOLD` that calls something stays a call; a leaf of
+    /// the same size, and the same callee on a common path or in a loop,
+    /// are inlined.
+    #[test]
+    fn rare_blocks_keep_shared_non_leaf_callees_out_of_line() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let mut src = String::from("decl @sink(i64) import nounwind\n");
+        // 28 and 25 at the cost model.
+        src += &format!("func @helper(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{}  call @sink(v12)\n  return v12\n}}\n", chain("v", "x", "y", 12));
+        src += &format!("func @leaf(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{}  return v12\n}}\n", chain("v", "x", "y", 12));
+        let mut arms = String::new();
+        let mut cases = Vec::new();
+        for k in 3..=9 {
+            cases.push(format!("{}: block{k}", k - 1));
+            writeln!(arms, "block{k}:\n  c{k} = iconst.i64 {k}\n  call @sink(c{k})\n  return x").unwrap();
+        }
+        src += &format!(
+            "func @dispatch(i64, i64, i64) -> i64 export {{\nblock0(tag: i64, x: i64, y: i64):\n  switch tag, block10 [0: block1, 1: block2, {}]\n\
+             block1:\n  r = call @helper(x, y)\n  return r\nblock2:\n  s = call @leaf(x, y)\n  return s\n{arms}block10:\n  return y\n}}\n",
+            cases.join(", ")
+        );
+        src += "func @common(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  r = call @helper(x, y)\n  s = call @leaf(r, y)\n  return s\n}\n";
+        src += "func @looped(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  one = iconst.i64 1\n  jump block1(x, y)\nblock1(acc: i64, n: i64):\n  r = call @helper(acc, y)\n  next = isub n, one\n  brif next, block1(r, next), block2\nblock2:\n  return r\n}\n";
+        let (orig, opt) = optimize_early(&src);
+        assert!(calls(&opt, "dispatch", "helper"), "{opt}");
+        assert!(!calls(&opt, "dispatch", "leaf"), "{opt}");
+        assert!(!calls(&opt, "common", "helper"), "{opt}");
+        assert!(!calls(&opt, "looped", "helper"), "{opt}");
+        for tag in [0, 1, 4, 20] {
+            check_run(&orig, &opt, "dispatch", &[tag, 11, 3]);
+        }
+        check_run(&orig, &opt, "common", &[11, 3]);
+        check_run(&orig, &opt, "looped", &[11, 3]);
     }
 
     /// A recursive caller, which `BIG_CALLER` leaves alone, of `pairs`
