@@ -1533,16 +1533,18 @@ struct CallerInfo {
     allocs: bool,
 }
 
-fn caller_info(f: &Function, fid: FuncId, decls: &ModuleDecls, info: &ModInfo, done: &[OnceLock<Done>]) -> CallerInfo {
+fn caller_info(f: &Function, fid: FuncId, decls: &ModuleDecls, info: &ModInfo, done: &[OnceLock<Done>], orig: &[FuncId]) -> CallerInfo {
     let recursive = info.family_size[info.family[fid.index()] as usize] > 1 || direct_callees(f).any(|g| g == fid);
     let single = decls.func(fid).linkage == Linkage::Local && info.call_sites[fid.index()] == 1 && !info.addr_taken.contains(fid.index());
     // Every block: the ones inlined so far are not in the layout yet. Only
-    // the callees that are final when `f` is processed are looked at (the
-    // others may or may not be done by now).
+    // the callees `f` waited for are looked at (`orig`, its direct callees
+    // in other SCCs before inlining): a callee an inlined body or a
+    // devirtualized call brought may or may not be done by now, depending
+    // on the workers' timing.
     let allocs = f.blocks.iter().flat_map(|b| b.insts.iter()).any(|&i| match *f.inst(i) {
         InstData::Call { callee: g, .. } => {
             crate::heapfwd::callee_is(decls, g, "__rust_alloc")
-                || (info.scc[g.index()] != info.scc[fid.index()] && !info.head.contains(g.index()) && done.get(g.index()).and_then(|d| d.get()).is_some_and(|d| d.allocs))
+                || (info.scc[g.index()] != info.scc[fid.index()] && !info.head.contains(g.index()) && orig.binary_search(&g).is_ok() && done.get(g.index()).and_then(|d| d.get()).is_some_and(|d| d.allocs))
         }
         _ => false,
     });
@@ -2367,6 +2369,10 @@ fn inline_into(
         return None;
     }
     let orig_size = crate::inline::inline_cost(f).max(1);
+    // The callees `f` waited for (see `caller_info`).
+    let mut orig: Vec<FuncId> = direct_callees(f).filter(|g| info.scc[g.index()] != info.scc[fid.index()]).collect();
+    orig.sort_unstable();
+    orig.dedup();
     let max_size = (orig_size * 4).max(orig_size + 3000).min(MAX_CALLER_SIZE);
     let mut size = orig_size;
 
@@ -2469,7 +2475,7 @@ fn inline_into(
                 if level >= OptLevel::O3 && lvl_depth == 0 && size > BIG_CALLER && choice.is_some_and(|(cost, _)| cost > BIG_CALLER_THRESHOLD) {
                     let d = decls.func(callee);
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
-                    let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done));
+                    let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig));
                     let dn = done[callee.index()].get().unwrap();
                     if ci.settled && !(ci.single && size <= BIG_SINGLE_CALLER) && !single && d.inline != InlineHint::Always && !(ends_meet(dn, ci) && choice.is_some_and(|(cost, _)| cost <= BIG_CALLER_MEET)) {
                         let base = if dn.allocs || dn.frees { BIG_CALLER_THRESHOLD } else { BIG_PLAIN_CALLER_THRESHOLD };
@@ -2526,7 +2532,7 @@ fn inline_into(
                         };
                         let limit = if capped { limit.min(shared_limit) } else { limit };
                         let limit = if over { limit.min(FOOTPRINT_LIMIT) } else { limit };
-                        let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done));
+                        let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig));
                         choice = choice
                             .filter(|&(cost, _)| {
                                 dn.predicate_path.is_some() || {
@@ -2591,14 +2597,17 @@ fn inline_into(
                         };
                         if d.drop_glue {
                             let limit = if orig_size >= BIG_CALLER { BIG_CALLER_GLUE_THRESHOLD } else { COLD_GLUE_THRESHOLD };
-                            if !fits(choice, limit) && !ends_meet(dn, big.get_or_insert_with(|| caller_info(f, fid, decls, info, done))) {
+                            if !fits(choice, limit) && !ends_meet(dn, big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig))) {
                                 choice = None;
                             }
                         }
+                        // An allocation and its release brought together keep
+                        // their limit in a rare block too.
                         if rare.get(b.index()).copied().unwrap_or(false)
                             && !fits(choice, RARE_SHARED_THRESHOLD)
                             && choice.is_some()
                             && !is_leaf(&dn.body, decls)
+                            && !(d.drop_glue && ends_meet(dn, big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig))))
                         {
                             choice = None;
                         }
@@ -2633,7 +2642,7 @@ fn inline_into(
                         let benefit = (dn.predicate_path.is_some() && !error) || {
                             let left = survived.filter(|s| s.0 == cost).map_or_else(
                                 || {
-                                    let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done));
+                                    let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig));
                                     surviving_cost(f, f.list(args), dn, &consts, cost, ends_meet(dn, ci), decls)
                                 },
                                 |s| s.1,
@@ -2668,7 +2677,7 @@ fn inline_into(
                     && (2..=O3_FEW_SITES).contains(&info.call_sites[callee.index()])
                     && matches!(decls.func(callee).inline, InlineHint::None)
                     && done[callee.index()].get().is_some_and(|d| !is_leaf(&d.body, decls))
-                    && big.get_or_insert_with(|| caller_info(f, fid, decls, info, done)).settled
+                    && big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig)).settled
                 {
                     let dn = done[callee.index()].get().unwrap();
                     let (cost, _) = choice.unwrap();
@@ -3622,7 +3631,9 @@ block0(x: i64, y: i64):
     }
 
     /// A caller past `BIG_CALLER` keeps glue above `BIG_CALLER_GLUE_THRESHOLD`
-    /// out of line; a small caller still takes it.
+    /// out of line; a small caller still takes it. Three large callers keep
+    /// the glue shared after the early inliner, so the full pipeline keeps
+    /// the calls too.
     #[test]
     fn big_callers_keep_mid_size_glue_out_of_line() {
         if crate::options().inline_threshold.is_some() {
@@ -3631,16 +3642,65 @@ block0(x: i64, y: i64):
         let caller = work("q", "x", "y");
         // 17: between `BIG_CALLER_GLUE_THRESHOLD` and `COLD_GLUE_THRESHOLD`.
         let mut src = format!("func @glue(i64, i64) -> i64 local dropglue {{\nblock0(x: i64, y: i64):\n{}  return v8\n}}\n", chain("v", "x", "y", 8));
-        for k in 0..2 {
+        for k in 0..3 {
             src += &format!("func @large{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n{caller}  r = call @glue(q80, y)\n  return r\n}}\n");
             src += &format!("func @small{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @glue(x, y)\n  return r\n}}\n");
         }
         let (orig, opt) = optimize_early(&src);
-        for k in 0..2 {
+        for k in 0..3 {
             assert!(calls(&opt, &format!("large{k}"), "glue"), "{opt}");
             assert!(!calls(&opt, &format!("small{k}"), "glue"), "{opt}");
             check_run(&orig, &opt, &format!("large{k}"), &[11, 3]);
             check_run(&orig, &opt, &format!("small{k}"), &[11, 3]);
+        }
+        let mut full = orig.clone();
+        crate::optimize_module(&mut full, OptLevel::O3);
+        verify_module(&full).unwrap();
+        for k in 0..3 {
+            assert!(calls(&full, &format!("large{k}"), "glue"), "{full}");
+            check_run(&orig, &full, &format!("large{k}"), &[11, 3]);
+        }
+    }
+
+    /// An allocation and the drop glue that frees it in a rare arm of a wide
+    /// `match`: `ends_meet` lets the glue past both the glue limit and the
+    /// rare-block limit, so the pair meets and is inlined.
+    #[test]
+    fn rare_blocks_still_bring_allocation_and_release_together() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let mut src = String::from(
+            "decl @sink(i64) import nounwind\n\
+             decl @__rust_alloc(i64, i64) -> i64 import nounwind\ndecl @__rust_dealloc(i64, i64, i64) import nounwind\n",
+        );
+        // 31 at the cost model: above `COLD_GLUE_THRESHOLD` and `RARE_SHARED_THRESHOLD`.
+        src += &format!(
+            "func @glue_free(i64, i64) -> i64 local dropglue {{\nblock0(p: i64, y: i64):\n  x = load.i64 p\n  eight = iconst.i64 8\n  call @__rust_dealloc(p, eight, eight)\n{}  return v13\n}}\n",
+            chain("v", "x", "y", 13)
+        );
+        let mut arms = String::new();
+        let mut cases = Vec::new();
+        for k in 2..=9 {
+            cases.push(format!("{}: block{k}", k - 1));
+            writeln!(arms, "block{k}:\n  c{k} = iconst.i64 {k}\n  call @sink(c{k})\n  return x").unwrap();
+        }
+        for d in 0..2 {
+            src += &format!(
+                "func @dispatch{d}(i64, i64, i64) -> i64 export {{\nblock0(tag: i64, x: i64, y: i64):\n  switch tag, block10 [0: block1, {}]\n\
+                 block1:\n  sz = iconst.i64 8\n  p = call @__rust_alloc(sz, sz)\n  store x, p\n  r = call @glue_free(p, y)\n  return r\n{arms}block10:\n  return y\n}}\n",
+                cases.join(", ")
+            );
+        }
+        let (orig, opt) = optimize_early(&src);
+        for d in 0..2 {
+            let name = format!("dispatch{d}");
+            assert!(!calls(&opt, &name, "glue_free"), "{opt}");
+            // Tag 0 calls the imported allocator, which the interpreter
+            // does not model.
+            for tag in [4, 20] {
+                check_run(&orig, &opt, &name, &[tag, 11, 3]);
+            }
         }
     }
 
