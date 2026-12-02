@@ -205,3 +205,30 @@ fn guards_stay_when_the_exit_calls_through_a_register() {
         assert_eq!(w.iter().filter(|&&w| is_ccmp(w)).count(), 1, "{w:08x?}");
     }
 }
+
+#[test]
+fn two_branches_stay_when_their_ret_goes_back_after_a_raw_blr() {
+    // mov x9, x30; adr x10, 1f; blr x10; cset x0, eq; mov x30, x9; ret
+    // 1: cmp x0, x2; b.hs X; cmp x0, x1; b.eq L; X: ret; L: add x0, x0, #100; ret
+    // A raw `blr` is not known to be a call: the helper's `ret` at X goes
+    // back to the `cset`, which reads the Z that `b.hs` was taken with.
+    let caller: Vec<MInst> = [0xaa1e_03e9, 0x1000_00aa, 0xd63f_0140, 0x9a9f_17e0, 0xaa09_03fe].into_iter().map(raw).chain([RET]).collect();
+    let blocks: [&[MInst]; 8] = [
+        &caller,
+        &[cmp(0, 2), br(Cond::Hs, 5, 2)],
+        &[cmp(0, 1), br(Cond::Eq, 6, 7)],
+        &[RET],
+        &[add_imm(0, 0, 100), RET],
+        &[MInst::Jump { target: 3 }],
+        &[MInst::Jump { target: 4 }],
+        &[MInst::Jump { target: 3 }],
+    ];
+    let w = emit(&blocks);
+    // The `adr` (x10 = .+20) points at the helper's first compare.
+    assert_eq!(w[6], 0xeb02_001f, "{w:08x?}");
+    none_fused(&w);
+    // x0 = x2 = 1: `b.hs` taken with Z set, the caller returns 1 (a `ccmp`
+    // would clear Z: 0).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    assert_eq!(Jit::new(&w).call([1, 5, 1, 0]), 1, "{w:08x?}");
+}
