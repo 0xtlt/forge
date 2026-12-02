@@ -160,9 +160,10 @@ pub struct EmitCtx {
     block_cold: Vec<(u32, bool)>,
     /// Code offsets right after a call that does not return, in order.
     dead_ends: Vec<u32>,
-    /// Some `MInst::Raw` emitted a `blr`: unlike the ones Forge emits (ABI
-    /// calls, TLS calls), it may enter local code ([`calls_local_code`]).
-    raw_blr: bool,
+    /// Some `MInst::Raw` emitted a branch to a register ([`is_branch_reg`]:
+    /// `blr`, `blraa`, `br`...): unlike the calls Forge emits (ABI calls, TLS
+    /// calls), it may enter local code ([`calls_local_code`]).
+    raw_branch_reg: bool,
     /// `merge_jump_tails`: per code word, 1 = removed, 2 = kept as the
     /// copy others jump into, 3 = not comparable (fixup, relocation).
     word_state: Vec<u8>,
@@ -279,7 +280,7 @@ struct Emitter<'a> {
     call_sites: &'a mut Vec<(u32, u32, bool)>,
     block_cold: &'a mut Vec<(u32, bool)>,
     dead_ends: &'a mut Vec<u32>,
-    raw_blr: &'a mut bool,
+    raw_branch_reg: &'a mut bool,
     /// `Some(b)`: x16 holds `sp + b` (see [`Emitter::far_disp`]).
     far_base: Option<i64>,
     /// x17 holds this register plus this signed page displacement.
@@ -428,7 +429,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         ec.call_sites.clear();
         ec.block_cold.clear();
         ec.dead_ends.clear();
-        ec.raw_blr = false;
+        ec.raw_branch_reg = false;
         ec.lines.clear();
         ec.win_epilogues.clear();
         ec.win_epilogue_words = 2 + frame.pairs.len() + usize::from(frame.locals > 0 || frame.realign > 0);
@@ -478,7 +479,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             call_sites: &mut ec.call_sites,
             block_cold: &mut ec.block_cold,
             dead_ends: &mut ec.dead_ends,
-            raw_blr: &mut ec.raw_blr,
+            raw_branch_reg: &mut ec.raw_branch_reg,
             far_base: None,
             page_base: None,
             at: 0,
@@ -1644,12 +1645,19 @@ fn flags_dead_at(code: &[u8], at: u32, ret_leaves: bool, jump: impl Fn(u32) -> O
     dead(code, at, ret_leaves, &jump, &mut 64)
 }
 
+/// The "unconditional branch (register)" group: `br`, `blr`, `ret`, their
+/// pointer-authenticated forms (`braa`, `blraaz`, `retab`...), `eret`. Any
+/// of them may enter local code, or set up a `ret` that goes back into it.
+fn is_branch_reg(w: u32) -> bool {
+    w & 0xfe00_0000 == 0xd600_0000
+}
+
 /// Some `bl` in the code that `jump` does not know to be a call (NONE), or
-/// a `blr` that Forge did not emit as a call (`raw_blr`, from
-/// `MInst::Raw`): a call of local code, whose `ret` goes back into this
-/// code.
-fn calls_local_code(code: &[u8], raw_blr: bool, jump: impl Fn(u32) -> Option<u32>) -> bool {
-    raw_blr
+/// a branch to a register that Forge did not emit as a call
+/// (`raw_branch_reg`, from `MInst::Raw`): a call of local code, whose `ret`
+/// goes back into this code.
+fn calls_local_code(code: &[u8], raw_branch_reg: bool, jump: impl Fn(u32) -> Option<u32>) -> bool {
+    raw_branch_reg
         || code
             .chunks_exact(4)
             .enumerate()
@@ -1782,7 +1790,7 @@ fn fuse_ccmp(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &m
         if state[c.at as usize / 4 + 1] != 0 || state[j.at as usize / 4] & 4 != 0 {
             continue;
         }
-        let leaves = *ret_leaves.get_or_insert_with(|| !calls_local_code(&ec.code, ec.raw_blr, jump));
+        let leaves = *ret_leaves.get_or_insert_with(|| !calls_local_code(&ec.code, ec.raw_branch_reg, jump));
         if !flags_dead_at(&ec.code, tc, leaves, jump) {
             continue;
         }
@@ -1885,7 +1893,7 @@ fn fuse_ccmp_guards(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
         q => ec.fixups.get(q as usize)?.target(ec),
     };
     // Whether a `ret` leaves the function ([`calls_local_code`]).
-    let ret_leaves = !calls_local_code(&ec.code, ec.raw_blr, follow);
+    let ret_leaves = !calls_local_code(&ec.code, ec.raw_branch_reg, follow);
     state.clear();
     state.resize(n, 0);
     // (latch word, the fixup of its branch, where the loop body starts,
@@ -4993,8 +5001,8 @@ impl Emitter<'_> {
                 for i in 0..n as usize {
                     word |= h(regs[i]) << shifts[i];
                 }
-                if word & 0xffff_fc1f == 0xd63f_0000 {
-                    *self.raw_blr = true;
+                if is_branch_reg(word) {
+                    *self.raw_branch_reg = true;
                 }
                 self.put(word);
             }
@@ -6270,5 +6278,22 @@ mod ccmp_guard_tests {
         assert!(!calls_local_code(&code(&[0x9100_0400, 0x9400_0000]), false, |p| (p == 4).then_some(NONE)));
         // A `blr` from `MInst::Raw` may enter local code.
         assert!(calls_local_code(&code(&[0x9100_0400, 0xd63f_0120]), true, none));
+        // Authenticated `blr` / `ret` never mean the flags are dead.
+        for w in [0xd63f_095f, 0xd63f_0d5f, 0xd73f_0940, 0xd73f_0d40, 0xd65f_0bff, 0xd65f_0fff] {
+            assert!(!flags_dead_at(&code(&[0x9100_0400, w, 0xeb01_001f]), 0, true, none), "{w:08x}");
+        }
+    }
+
+    #[test]
+    fn every_branch_to_a_register_is_one() {
+        // blr x9, br x9, ret, blraaz x10, blrabz x10, blraa x10, x0,
+        // blrab x10, x0, braa x10, x0, retaa, retab, eret.
+        for w in [0xd63f_0120, 0xd61f_0120, RET, 0xd63f_095f, 0xd63f_0d5f, 0xd73f_0940, 0xd73f_0d40, 0xd71f_0940, 0xd65f_0bff, 0xd65f_0fff, 0xd69f_03e0] {
+            assert!(is_branch_reg(w), "{w:08x}");
+        }
+        // bl, b, b.eq, cbz, add, nop: no.
+        for w in [0x9400_0000, 0x1400_0000, 0x5400_0000, 0xb400_0000, 0x9100_0400, 0xd503_201f] {
+            assert!(!is_branch_reg(w), "{w:08x}");
+        }
     }
 }
