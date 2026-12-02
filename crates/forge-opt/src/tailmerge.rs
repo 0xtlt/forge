@@ -42,6 +42,11 @@
 //! pad passes besides the exception is an operand of the `invoke`. The
 //! shared tail gets a pad of its own that passes the same values (from the
 //! tail's parameters where they differ); the arms' pads and traps go.
+//!
+//! Before that, `sink_stores` moves the stores that every predecessor
+//! of a join makes to the same address, right before jumping to it, into
+//! the join: the stored values that differ become parameters of the join
+//! (`FORGE_NO_STORE_SINK=1` turns this off).
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -360,7 +365,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if f.layout.len() < 3 {
         return false;
     }
-    let mut changed = false;
+    let mut changed = crate::options().store_sink && sink_stores(f);
     for _ in 0..ROUNDS {
         if !round(f, cx.decls) {
             break;
@@ -369,6 +374,219 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         if !forward(f) {
             break;
         }
+    }
+    changed
+}
+
+/// New parameters a join gets for the values its predecessors store, at most.
+const MAX_SINK_PARAMS: usize = 4;
+
+/// Where a store writes, and how.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+struct StoreKey {
+    addr: Value,
+    offset: i32,
+    ty: Type,
+    flags: MemFlags,
+}
+
+/// The store `i` (not a volatile one): where it writes and what.
+fn store_key(f: &Function, i: Inst) -> Option<(StoreKey, Value)> {
+    let InstData::Store { flags, value, addr, offset } = *f.inst(i) else { return None };
+    if flags.contains(MemFlags::VOLATILE) {
+        return None;
+    }
+    let value = f.resolve(value);
+    Some((StoreKey { addr: f.resolve(addr), offset, ty: f.value_type(value), flags }, value))
+}
+
+/// `a` and `b` write apart (the same base, ranges that do not overlap).
+fn disjoint(a: &StoreKey, b: &StoreKey) -> bool {
+    let (a0, b0) = (i64::from(a.offset), i64::from(b.offset));
+    a.addr == b.addr && (a0 + i64::from(a.ty.bytes()) <= b0 || b0 + i64::from(b.ty.bytes()) <= a0)
+}
+
+/// The stores at the end of `p`, last first: those followed only by other
+/// stores and by instructions that neither touch memory nor trap, up to the
+/// terminator. A volatile or atomic store, a load or a call ends them.
+fn tail_stores(f: &Function, p: Block) -> SmallVec<[(Inst, StoreKey, Value); 8]> {
+    let insts = f.block_insts(p);
+    let mut out = SmallVec::new();
+    for &i in insts[..insts.len().saturating_sub(1)].iter().rev() {
+        if let Some((k, v)) = store_key(f, i) {
+            out.push((i, k, v));
+            if out.len() >= MAX_TAIL {
+                break;
+            }
+        } else if !f.inst(i).is_pure() {
+            break;
+        }
+    }
+    out
+}
+
+/// What a sunk store stores.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Stored {
+    /// The same value from every predecessor, defined above the join.
+    Shared(Value),
+    /// The same constant everywhere (the leader's, copied into the join).
+    Const(Value),
+    /// A new parameter of the join, by index.
+    Param(usize),
+}
+
+/// Sinks the stores that end every predecessor of a join into it:
+///
+/// ```text
+/// block1:  store v5, v0+8;  store v6, v0+16; jump block3
+/// block2:  store v7, v0+8;  store v6, v0+16; jump block3
+///   =>
+/// block1:  jump block3(v5)
+/// block2:  jump block3(v7)
+/// block3(v9: i64): store v9, v0+8; store v6, v0+16; ...
+/// ```
+/// Each arm of a `match` that builds the returned value writes its fields
+/// through the `sret` pointer and jumps to the shared epilogue: the join
+/// writes them once. Only into a join (not the entry, not a landing pad)
+/// whose predecessors all end with a plain `jump` to it (no other edge,
+/// no edge from itself), and only stores that each of them makes, once, to
+/// the same address (a base defined in a block that strictly dominates the
+/// join, the same offset), of the same type and flags, and that only
+/// stores and instructions that neither touch memory nor trap follow. A
+/// store moved past another store of its block that stays, or past one
+/// that comes after it in the join but before it in this block, writes
+/// apart from it. Values that differ become parameters of the join (at
+/// most [`MAX_SINK_PARAMS`] new ones, and fewer than the stores it saves).
+/// Volatile and atomic stores never move.
+pub(crate) fn sink_stores(f: &mut Function) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    let ana = crate::util::analyses_dom(f);
+    let dt = ana.dt();
+    let blocks_of = crate::util::inst_blocks(f);
+    let mut changed = false;
+    for li in 0..f.layout.len() {
+        let j = f.layout[li];
+        if j == entry || !dt.is_reachable(j) {
+            continue;
+        }
+        let preds = ana.cfg.preds(j);
+        if preds.len() < 2 || matches!(f.block_insts(j).first().map(|&i| f.inst(i)), Some(InstData::LandingPad)) {
+            continue;
+        }
+        let jumps = |p: Block| p != j && matches!(f.terminator(p).map(|t| *f.inst(t)), Some(InstData::Jump { dest }) if dest.block == j);
+        if !preds.iter().all(|&p| jumps(p)) || (1..preds.len()).any(|k| preds[..k].contains(&preds[k])) {
+            continue;
+        }
+        let above = |v: Value| {
+            let d = match f.value_def(v) {
+                ValueDef::Result(i, _) => blocks_of.get(i.index()).copied().unwrap_or(Block::INVALID),
+                ValueDef::Param(b, _) => b,
+                _ => Block::INVALID,
+            };
+            d.is_valid() && d != j && dt.dominates(d, j)
+        };
+        let tails: Vec<_> = preds.iter().map(|&p| tail_stores(f, p)).collect();
+        let pos = |t: &[(Inst, StoreKey, Value)], k: &StoreKey| t.iter().position(|x| x.1 == *k);
+        // Candidates in the leader's order from its jump back.
+        let mut keep: Vec<StoreKey> = tails[0]
+            .iter()
+            .map(|x| x.1)
+            .filter(|k| above(k.addr) && tails.iter().all(|t| t.iter().filter(|x| x.1 == *k).count() == 1))
+            .collect();
+        let (srcs, tuples) = loop {
+            // What moves past a store must write apart from it: one that
+            // stays, or one that the join stores after it but this block before.
+            loop {
+                let lead = |k: &StoreKey| keep.iter().position(|x| x == k);
+                let ok: Vec<bool> = keep
+                    .iter()
+                    .map(|k| {
+                        let lk = lead(k).unwrap();
+                        tails.iter().all(|t| {
+                            let p = pos(t, k).unwrap();
+                            t[..p].iter().all(|x| lead(&x.1).is_some_and(|lx| lx < lk) || disjoint(&x.1, k))
+                        })
+                    })
+                    .collect();
+                if ok.iter().all(|&o| o) {
+                    break;
+                }
+                let mut n = 0;
+                keep.retain(|_| {
+                    n += 1;
+                    ok[n - 1]
+                });
+            }
+            let mut srcs: Vec<Stored> = Vec::with_capacity(keep.len());
+            let mut tuples: Vec<SmallVec<[Value; 8]>> = Vec::new();
+            for k in &keep {
+                let vals: SmallVec<[Value; 8]> = tails.iter().map(|t| t[pos(t, k).unwrap()].2).collect();
+                let src = if vals.iter().all(|&v| v == vals[0]) && above(vals[0]) {
+                    Stored::Shared(vals[0])
+                } else if konst(f, vals[0]).is_some() && vals.iter().all(|&v| konst(f, v) == konst(f, vals[0])) {
+                    Stored::Const(vals[0])
+                } else {
+                    Stored::Param(tuples.iter().position(|t| *t == vals).unwrap_or_else(|| {
+                        tuples.push(vals);
+                        tuples.len() - 1
+                    }))
+                };
+                srcs.push(src);
+            }
+            if tuples.len() <= MAX_SINK_PARAMS {
+                break (srcs, tuples);
+            }
+            // Too many parameters: the store farthest from the jump that needs one stays.
+            let k = srcs.iter().rposition(|s| matches!(s, Stored::Param(_))).unwrap();
+            keep.remove(k);
+        };
+        // Each store removed from all but one predecessor against what a
+        // new parameter may cost (a move its register allocation does not
+        // coalesce): one store of two arms for one parameter saves nothing.
+        if (preds.len() - 1) * keep.len() <= tuples.len() {
+            continue;
+        }
+        let preds: SmallVec<[Block; 8]> = preds.iter().copied().collect();
+        // The join: its new parameters, constants and stores, in the
+        // leader's order.
+        let params: Vec<Value> = tuples
+            .iter()
+            .map(|t| {
+                let ty = f.value_type(t[0]);
+                f.append_block_param(j, ty)
+            })
+            .collect();
+        let mut head: Vec<Inst> = Vec::new();
+        let mut stores: Vec<Inst> = Vec::new();
+        let mut const_of: FxHashMap<Value, Value> = FxHashMap::default();
+        for (k, s) in keep.iter().zip(&srcs).rev() {
+            let value = match *s {
+                Stored::Shared(v) => v,
+                Stored::Param(p) => params[p],
+                Stored::Const(u) => *const_of.entry(u).or_insert_with(|| {
+                    let d = *f.value_inst_data(u).unwrap();
+                    let ci = f.make_inst(d, &[f.value_type(u)]);
+                    head.push(ci);
+                    f.first_result(ci)
+                }),
+            };
+            stores.push(f.make_inst(InstData::Store { flags: k.flags, value, addr: k.addr, offset: k.offset }, &[]));
+        }
+        head.extend(stores);
+        f.blocks[j.index()].insts.splice(0..0, head);
+        // The predecessors pass what they stored.
+        for (m, &p) in preds.iter().enumerate() {
+            let gone: SmallVec<[Inst; 8]> = keep.iter().map(|k| tails[m][pos(&tails[m], k).unwrap()].0).collect();
+            f.blocks[p.index()].insts.retain(|i| !gone.contains(i));
+            let t = f.terminator(p).unwrap();
+            let InstData::Jump { dest } = *f.inst(t) else { unreachable!() };
+            let mut args: SmallVec<[Value; 8]> = f.list(dest.args).iter().copied().collect();
+            args.extend(tuples.iter().map(|tu| tu[m]));
+            let dest = f.block_call(j, &args);
+            *f.inst_mut(t) = InstData::Jump { dest };
+        }
+        changed = true;
     }
     changed
 }
@@ -1071,6 +1289,350 @@ block9(a9: i64):
                     check_run(&orig, &opt, id, &[tag, mode, x]);
                 }
             }
+        }
+    }
+
+    /// A `match` whose arms fill an `sret` aggregate and jump to the epilogue.
+    const SRET_ARMS: &str = r#"
+func @f(i64, i64, i64) -> i64 export {
+  ss0 = slot 32 align 8
+block0(tag: i64, x: i64, y: i64):
+  out = stack_addr ss0
+  switch tag, block3 [0: block1, 1: block2]
+block1:
+  k1 = iconst.i64 1
+  a1 = iadd x, y
+  store aligned k1, out
+  store aligned a1, out+8
+  store aligned x, out+16
+  store aligned y, out+24
+  jump block4
+block2:
+  k2 = iconst.i64 1
+  a2 = imul x, y
+  store aligned k2, out
+  store aligned a2, out+8
+  store aligned y, out+16
+  store aligned x, out+24
+  jump block4
+block3:
+  k3 = iconst.i64 1
+  a3 = isub x, y
+  store aligned k3, out
+  store aligned a3, out+8
+  store aligned x, out+16
+  store aligned x, out+24
+  jump block4
+block4:
+  l0 = load.i64 aligned out
+  l1 = load.i64 aligned out+8
+  l2 = load.i64 aligned out+16
+  l3 = load.i64 aligned out+24
+  s0 = iadd l0, l1
+  s1 = imul l2, s0
+  s2 = bxor s1, l3
+  return s2
+}
+"#;
+
+    fn stores(f: &Function) -> Vec<Block> {
+        f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).map(|(b, _)| b).collect()
+    }
+
+    const THREE_ARMS: &str = r#"
+func @f(i64, i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(tag: i64, x: i64, y: i64):
+  out = stack_addr ss0
+  switch tag, block3 [0: block1, 1: block2]
+block1:
+  a = iadd x, y
+  store aligned a, out
+  jump block4
+block2:
+  b = imul x, y
+  store aligned b, out
+  jump block4
+block3:
+  c = isub x, y
+  store aligned c, out
+  jump block4
+block4:
+  l = load.i64 aligned out
+  return l
+}
+"#;
+
+    #[test]
+    fn arms_storing_different_values_to_one_place_share_the_store() {
+        let (orig, opt, id, changed) = merge(THREE_ARMS);
+        assert!(changed);
+        let f = opt.body(id).unwrap();
+        let j = *f.layout.last().unwrap();
+        assert_eq!(stores(f), vec![j], "{opt}");
+        assert_eq!(f.block_params(j).len(), 1, "{opt}");
+        for tag in [0, 1, 2] {
+            check_run(&orig, &opt, id, &[tag, 6, 7]);
+        }
+    }
+
+    #[test]
+    fn one_store_of_two_arms_is_not_worth_a_parameter() {
+        let src = THREE_ARMS
+            .replace("switch tag, block3 [0: block1, 1: block2]", "brif tag, block1, block2")
+            .replace("block3:\n  c = isub x, y\n  store aligned c, out\n  jump block4\n", "");
+        assert_ne!(src, THREE_ARMS);
+        let (orig, opt, id, _) = merge(&src);
+        let f = opt.body(id).unwrap();
+        assert_eq!(stores(f).len(), 2, "{opt}");
+        assert!(f.layout.iter().all(|&b| b == f.layout[0] || f.block_params(b).is_empty()), "{opt}");
+        for tag in [0, 1] {
+            check_run(&orig, &opt, id, &[tag, 6, 7]);
+        }
+    }
+
+    #[test]
+    fn sret_fields_stored_by_every_arm_move_to_the_join() {
+        let (orig, opt, id, changed) = merge(SRET_ARMS);
+        assert!(changed);
+        let f = opt.body(id).unwrap();
+        let j = *f.layout.last().unwrap();
+        // One store per field, in the join; the constant tag field needs no
+        // parameter, the three others one each.
+        assert_eq!(stores(f), vec![j; 4], "{opt}");
+        assert_eq!(f.block_params(j).len(), 3, "{opt}");
+        for tag in [0, 1, 2] {
+            check_run(&orig, &opt, id, &[tag, 5, 9]);
+        }
+    }
+
+    #[test]
+    fn sinking_stops_at_the_parameter_limit() {
+        // Six fields that all differ: the four nearest the jump move.
+        let mut src = String::from("func @f(i64, i64, i64) -> i64 export {\n  ss0 = slot 48 align 8\nblock0(tag: i64, x: i64, y: i64):\n  out = stack_addr ss0\n  switch tag, block3 [0: block1, 1: block2]\n");
+        for (b, op) in [(1, "iadd"), (2, "isub"), (3, "imul")] {
+            writeln!(src, "block{b}:").unwrap();
+            for k in 0..6 {
+                writeln!(src, "  c{b}_{k} = iconst.i64 {}\n  v{b}_{k} = {op} x, c{b}_{k}\n  store aligned v{b}_{k}, out+{}", k + 3, 8 * k).unwrap();
+            }
+            writeln!(src, "  jump block4").unwrap();
+        }
+        src.push_str("block4:\n  l0 = load.i64 aligned out\n  l5 = load.i64 aligned out+40\n  r = iadd l0, l5\n  return r\n}\n");
+        let (orig, opt, id, changed) = merge(&src);
+        assert!(changed);
+        let f = opt.body(id).unwrap();
+        let j = *f.layout.last().unwrap();
+        assert_eq!(f.block_params(j).len(), MAX_SINK_PARAMS, "{opt}");
+        assert_eq!(stores(f).iter().filter(|&&b| b == j).count(), MAX_SINK_PARAMS, "{opt}");
+        for tag in [0, 1, 2] {
+            check_run(&orig, &opt, id, &[tag, 5, 9]);
+        }
+    }
+
+    #[test]
+    fn stores_that_may_not_move_stay_in_their_arms() {
+        let volatile: String = SRET_ARMS
+            .lines()
+            .map(|l| if l.ends_with(", out+24") { l.replace("store aligned", "store volatile aligned") } else { l.to_string() })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cases = [
+            volatile,
+            // Another offset (which also overlaps the field before).
+            SRET_ARMS.replacen("store aligned y, out+24", "store aligned y, out+20", 1),
+            // Another type.
+            SRET_ARMS.replacen("store aligned y, out+24", "t = trunc.i32 y\n  store aligned t, out+24", 1),
+            // A load after it.
+            SRET_ARMS.replacen("store aligned y, out+24", "store aligned y, out+24\n  z = load.i64 aligned out", 1),
+        ];
+        for src in cases {
+            assert_ne!(src, SRET_ARMS);
+            let (orig, opt, id, _) = merge(&src);
+            let f = opt.body(id).unwrap();
+            let j = *f.layout.last().unwrap();
+            // The last field stays in every arm.
+            let in_join = f.block_insts(j).iter().any(|&i| matches!(*f.inst(i), InstData::Store { offset: 24, .. }));
+            assert!(!in_join, "{opt}");
+            for tag in [0, 1, 2] {
+                check_run(&orig, &opt, id, &[tag, 5, 9]);
+            }
+        }
+    }
+
+    #[test]
+    fn atomic_stores_stay_in_their_arms() {
+        let src = r#"
+func @f(i64, i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(tag: i64, x: i64, y: i64):
+  out = stack_addr ss0
+  brif tag, block1, block2
+block1:
+  a = iadd x, y
+  atomic_store seqcst a, out
+  jump block3
+block2:
+  b = imul x, y
+  atomic_store seqcst b, out
+  jump block3
+block3:
+  l = load.i64 aligned out
+  return l
+}
+"#;
+        let (orig, opt, id, _) = merge(src);
+        let f = opt.body(id).unwrap();
+        let j = *f.layout.last().unwrap();
+        let atomics: Vec<Block> = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::AtomicStore { .. })).map(|(b, _)| b).collect();
+        assert_eq!(atomics.len(), 2, "{opt}");
+        assert!(!atomics.contains(&j), "{opt}");
+        assert!(f.block_params(j).is_empty(), "{opt}");
+        for tag in [0, 1] {
+            check_run(&orig, &opt, id, &[tag, 5, 9]);
+        }
+    }
+
+    #[test]
+    fn joins_reached_otherwise_than_by_plain_jumps_keep_their_stores() {
+        let cases = [
+            // A conditional branch into the join.
+            THREE_ARMS.replacen("store aligned c, out\n  jump block4", "store aligned c, out\n  brif y, block4, block4", 1),
+            // A base one arm computes for itself (the join is not dominated by it).
+            THREE_ARMS.replacen("a = iadd x, y\n  store aligned a, out", "a = iadd x, y\n  o1 = stack_addr ss1\n  store aligned a, o1", 1).replace("  ss0 = slot 8 align 8\n", "  ss0 = slot 8 align 8\n  ss1 = slot 8 align 8\n"),
+        ];
+        for src in cases {
+            assert_ne!(src, THREE_ARMS);
+            let (orig, opt, id, _) = merge(&src);
+            let f = opt.body(id).unwrap();
+            let j = *f.layout.last().unwrap();
+            assert!(!stores(f).contains(&j), "{opt}");
+            for tag in [0, 1, 2] {
+                check_run(&orig, &opt, id, &[tag, 5, 9]);
+            }
+        }
+        // A join that jumps to itself.
+        let src = r#"
+func @f(i64, i64, i64) export {
+  ss0 = slot 8 align 8
+block0(tag: i64, x: i64, y: i64):
+  out = stack_addr ss0
+  brif tag, block1, block2
+block1:
+  store aligned x, out
+  jump block3
+block2:
+  store aligned y, out
+  jump block3
+block3:
+  store aligned y, out
+  jump block3
+}
+"#;
+        let (_, opt, id, _) = merge(src);
+        let f = opt.body(id).unwrap();
+        assert_eq!(stores(f).len(), 3, "{opt}");
+        assert!(f.layout.iter().all(|&b| f.block_params(b).is_empty() || b == f.layout[0]), "{opt}");
+    }
+
+    #[test]
+    fn a_loop_header_entered_by_plain_jumps_takes_their_stores() {
+        let src = r#"
+func @f(i64, i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(tag: i64, x: i64, y: i64):
+  out = stack_addr ss0
+  store aligned x, out
+  jump block1(tag)
+block1(n: i64):
+  one = iconst.i64 1
+  m = isub n, one
+  brif m, block2, block3
+block2:
+  store aligned x, out
+  jump block1(m)
+block3:
+  l = load.i64 aligned out
+  return l
+}
+"#;
+        let (orig, opt, id, changed) = merge(src);
+        assert!(changed);
+        let f = opt.body(id).unwrap();
+        assert_eq!(stores(f).len(), 1, "{opt}");
+        assert_eq!(stores(f)[0], f.layout[1], "{opt}");
+        for n in [1, 3] {
+            check_run(&orig, &opt, id, &[n, 5, 9]);
+        }
+    }
+
+    #[test]
+    fn invoke_edges_into_a_join_keep_their_stores() {
+        let src = r#"
+unwind
+decl @__forge_test_throw(i64) import
+func @step(i64) local {
+block0(x: i64):
+  brif x, block1, block2
+block1:
+  call @__forge_test_throw(x)
+  trap 1
+block2:
+  return
+}
+func @f(i64, i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(tag: i64, x: i64, y: i64):
+  out = stack_addr ss0
+  brif tag, block1, block2
+block1:
+  a = iadd x, y
+  store aligned a, out
+  call @step(y)
+  invoke block3, catch block4
+block2:
+  b = imul x, y
+  store aligned b, out
+  jump block3
+block3:
+  l = load.i64 aligned out
+  return l
+block4:
+  e = landingpad
+  return e
+}
+"#;
+        let (orig, opt, id, _) = merge(src);
+        let f = opt.body(id).unwrap();
+        assert_eq!(stores(f).len(), 2, "{opt}");
+        for tag in [0, 1] {
+            check_run(&orig, &opt, id, &[tag, 5, 0]);
+        }
+    }
+
+    #[test]
+    fn store_sink_by_env() {
+        // The options are read once per process: again in a child with it set.
+        const NAME: &str = "FORGE_NO_STORE_SINK";
+        if std::env::var_os("FORGE_STORE_SINK_EXPECT").is_none() {
+            for (val, on) in [("1", false), ("0", true), ("", true)] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "tailmerge::tests::store_sink_by_env"])
+                    .env(NAME, val)
+                    .env("FORGE_STORE_SINK_EXPECT", if on { "1" } else { "0" })
+                    .output()
+                    .unwrap();
+                assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{val:?}: {out:?}");
+            }
+            return;
+        }
+        let on = std::env::var("FORGE_STORE_SINK_EXPECT").as_deref() == Ok("1");
+        assert_eq!(crate::options().store_sink, on);
+        let (orig, opt, id, _) = merge(SRET_ARMS);
+        let f = opt.body(id).unwrap();
+        let j = *f.layout.last().unwrap();
+        assert_eq!(stores(f).iter().filter(|&&b| b == j).count(), if on { 4 } else { 0 }, "{opt}");
+        for tag in [0, 1, 2] {
+            check_run(&orig, &opt, id, &[tag, 5, 9]);
         }
     }
 }

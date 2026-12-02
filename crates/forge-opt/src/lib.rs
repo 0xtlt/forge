@@ -411,6 +411,9 @@ pub(crate) struct Options {
     /// pass, not only for LICM on a function with a loop pointer
     /// (`FORGE_ALIAS_LB_EAGER=1`, A/B checks).
     pub alias_lb_eager: bool,
+    /// Sink the stores every predecessor of a join makes to the same place
+    /// into the join (default; `FORGE_NO_STORE_SINK=1` disables).
+    pub store_sink: bool,
     steps: [PipelineStep; PASSES.len()],
 }
 
@@ -450,6 +453,7 @@ pub(crate) fn options() -> &'static Options {
             inline_benefit: env("FORGE_NO_INLINE_BENEFIT").is_none_or(|s| s == "0"),
             few_sites_limit: env("FORGE_NO_FEW_SITES_LIMIT").is_none_or(|s| s == "0"),
             alias_lb_eager: env("FORGE_ALIAS_LB_EAGER").is_some_and(|s| s != "0"),
+            store_sink: env("FORGE_NO_STORE_SINK").is_none_or(|s| s == "0"),
             steps,
         }
     })

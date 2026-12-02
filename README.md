@@ -46,6 +46,10 @@ in `crates/forge-opt/src/inline.rs`),
 pointers for every pass, as it used to, instead of only for LICM on a
 function with a loop pointer; empty or `0` is the default, see
 `compute_with_lower_bounds` in `crates/forge-opt/src/alias.rs`),
+`FORGE_NO_STORE_SINK=1` (`merge_tails` no longer sinks the stores that
+every predecessor of a join makes to the same address right before jumping
+to it into that join; empty or `0` keeps it on, see `sink_stores` in
+`crates/forge-opt/src/tailmerge.rs`),
 `FORGE_NO_ICF=1` (no folding of identical functions and constants in the
 object writer), `FORGE_NO_CONST_KEYS=1` (Mach-O: a crate's anonymous
 constants keep local names, so the linker no longer merges them with the
