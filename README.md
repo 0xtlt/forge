@@ -44,7 +44,11 @@ after its definition whatever reads the slot), `FORGE_NO_FASTPATH=1` (a
 function keeps its frame on the way out that calls nothing: no `f.slow`
 halves, see `crates/forge-opt/README.md`), `FORGE_NO_FALLTHROUGH_REPAIR=1`
 (AArch64: a hot block that a `b` jumps to after branch forwarding stays where
-the block order put it instead of moving right after the jump).
+the block order put it instead of moving right after the jump),
+`FORGE_NO_CCMP_GUARD=1` (AArch64:
+a loop guard split over two blocks keeps its own compare and branch instead
+of becoming a `ccmp` at the latch; the two branches around one compare that
+were already fused still are).
 
 ### Cross-compile for Apple Arm64
 

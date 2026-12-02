@@ -1158,7 +1158,11 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
         removed += chain_runs(ec, &mut state);
     }
     if !long {
-        removed += fuse_ccmp(ec, &mut merges, &mut state);
+        let guards = ccmp_guards();
+        removed += fuse_ccmp(ec, &mut merges, &mut state, guards);
+        if guards {
+            removed += fuse_ccmp_guards(ec, &mut state);
+        }
     }
     removed += fuse_pre_index(ec, &mut merges, &mut state);
     ec.word_state = state;
@@ -1502,6 +1506,124 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
     4 * chained
 }
 
+/// NZCV that makes each condition true (its inverse: false).
+const NZCV_TRUE: [u32; 14] = [4, 0, 2, 0, 8, 0, 1, 0, 2, 0, 0, 8, 0, 4];
+
+/// `FORGE_NO_CCMP_GUARD=1`: no conditional compare for the loop guards
+/// [`fuse_ccmp`] and [`fuse_ccmp_guards`] find beyond two branches around
+/// a compare (a guard ending in a `b`, a guard in its own block).
+fn ccmp_guards() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("FORGE_NO_CCMP_GUARD").is_ok_and(|v| v != "0"))
+}
+
+/// The `ccmp` / `ccmn` (condition and NZCV zero) that compares what `w`
+/// does: a `cmp` / `cmn` of two registers, or of a register and a constant
+/// below 32.
+fn ccmp_of(w: u32) -> Option<u32> {
+    let (sf, rn) = (w & 0x8000_0000, w & 0x3e0);
+    if w & 0x7fe0_fc1f == 0x6b00_001f {
+        Some(0x7a40_0000 | sf | (w & 0x1f_0000) | rn)
+    } else if w & 0x7fe0_fc1f == 0x2b00_001f {
+        Some(0x3a40_0000 | sf | (w & 0x1f_0000) | rn)
+    } else if (w & 0x7fc0_001f == 0x7100_001f || w & 0x7fc0_001f == 0x3100_001f) && (w >> 10) & 0xfff < 32 && rn != 0x3e0 {
+        Some((if w & 0x4000_0000 != 0 { 0x7a40_0800 } else { 0x3a40_0800 }) | sf | ((w >> 10) & 0x1f) << 16 | rn)
+    } else {
+        None
+    }
+}
+
+/// The code at `at` sets the flags before anything reads them: it does not
+/// rely on the NZCV it is entered with. Straight-line code, and both ways
+/// of a `cbz` / `tbz` and the way of a `b` that `jump` knows the target
+/// of (NONE: out of the function, a tail call), for 64 instructions in
+/// all; another branch, an instruction not known here or the end of the
+/// code says no. A call, a return or a trap says yes (NZCV does not
+/// survive a call).
+fn flags_dead_at(code: &[u8], at: u32, jump: impl Fn(u32) -> Option<u32>) -> bool {
+    fn dead(code: &[u8], mut p: u32, jump: &dyn Fn(u32) -> Option<u32>, budget: &mut u32) -> bool {
+        loop {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            let Some(w) = word_at(code, p) else { return false };
+            if w & 0xfc00_0000 == 0x9400_0000 // bl
+                || w & 0xffff_fc1f == 0xd63f_0000 // blr
+                || w & 0xffff_fc1f == 0xd65f_0000 // ret
+                || w & 0xffe0_001f == 0xd420_0000 // brk
+            {
+                return true;
+            }
+            if w & 0xfc00_0000 == 0x1400_0000 {
+                // b
+                match jump(p) {
+                    Some(NONE) => return true,
+                    Some(t) if t != p => {
+                        p = t;
+                        continue;
+                    }
+                    _ => return false,
+                }
+            }
+            if w & 0x7e00_0000 == 0x3400_0000 || w & 0x7e00_0000 == 0x3600_0000 {
+                // cbz / cbnz / tbz / tbnz: both ways.
+                match jump(p) {
+                    Some(t) if t != p && t != NONE && dead(code, t, jump, budget) => {
+                        p += 4;
+                        continue;
+                    }
+                    _ => return false,
+                }
+            }
+            p += 4;
+            if w & 0x0a00_0000 == 0x0800_0000 {
+                // Loads and stores.
+                continue;
+            }
+            if w & 0x1c00_0000 == 0x1000_0000 {
+                // Data processing, immediate: adds / subs and ands set the
+                // flags, nothing reads them.
+                if (w & 0x1f80_0000 == 0x1100_0000 && w & 0x2000_0000 != 0) || (w & 0x1f80_0000 == 0x1200_0000 && w >> 29 & 3 == 3) {
+                    return true;
+                }
+                continue;
+            }
+            if w & 0x1f00_0000 == 0x0a00_0000 {
+                // Logical, shifted register: ands / bics set the flags.
+                if w >> 29 & 3 == 3 {
+                    return true;
+                }
+                continue;
+            }
+            if w & 0x1f00_0000 == 0x0b00_0000 {
+                // Add / subtract, shifted or extended register.
+                if w & 0x2000_0000 != 0 {
+                    return true;
+                }
+                continue;
+            }
+            // One and two sources (`udiv`, `lsl`, `rbit`...), three sources
+            // (`madd`...). Not the ones that read the flags: `adc` / `sbc`,
+            // `ccmp`, `csel` and the like.
+            if w & 0x1fe0_0000 == 0x1ac0_0000 || w & 0x1f00_0000 == 0x1b00_0000 {
+                continue;
+            }
+            // Vector and other SIMD instructions, not scalar floating point
+            // (`fcmp`, `fccmp`, `fcsel`) nor branches, system instructions.
+            if w & 0x0e00_0000 == 0x0e00_0000 && w & 0x5f20_0000 != 0x1e20_0000 {
+                continue;
+            }
+            if w & 0xffff_f01f == 0xd503_201f {
+                // nop and the other hints.
+                continue;
+            }
+            return false;
+        }
+    }
+    dead(code, at, &jump, &mut 64)
+}
+
 /// Two conditional branches around a compare of registers (or of a
 /// register and a constant below 32), where both go to one block or the
 /// first one skips the second: the compare is conditional, and the first
@@ -1520,14 +1642,29 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
 /// The blocks the branches go to have two predecessors or are entered
 /// with the flags of the second compare, as before: no code relies on the
 /// flags of the first compare there. Nothing else leads to the compare or
-/// to the second branch. Returns the number of bytes removed.
-fn fuse_ccmp(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &mut Vec<u8>) -> u32 {
-    // NZCV that makes each condition true (its inverse: false).
-    const TRUE: [u32; 14] = [4, 0, 2, 0, 8, 0, 1, 0, 2, 0, 0, 8, 0, 4];
+/// to the second branch.
+///
+/// With `guards`, also a loop guard whose second branch goes back and
+/// whose first one leaves the loop where a `b` after the second one goes:
+/// as if the first one skipped the second (the code there must set the
+/// flags before it reads them, [`flags_dead_at`]: it is now entered with
+/// the NZCV of the `ccmp` on that way):
+///
+/// ```text
+///     b.eq X                         ccmp x1, x2, #0, ne   (lo if eq)
+///     cmp x1, x2              =>     b.lo 1b
+///     b.lo 1b                        b X
+///     b X
+/// ```
+/// The loop runs one instruction fewer per turn. Returns the number of
+/// bytes removed.
+fn fuse_ccmp(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &mut Vec<u8>, guards: bool) -> u32 {
     let word = |code: &[u8], at: u32| u32::from_le_bytes(code[at as usize..at as usize + 4].try_into().unwrap());
     merges.clear();
     let mut ready = false;
     let mut fix_at: Vec<u32> = Vec::new();
+    // The offsets of the relocations (a `b` with one is a tail call).
+    let mut relocs: Vec<u32> = Vec::new();
     for i in 0..ec.fixups.len() {
         let j = ec.fixups[i];
         if !matches!(j.kind, FixKind::B19) || j.at < 8 {
@@ -1539,18 +1676,7 @@ fn fuse_ccmp(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &m
         if wc & 0xff00_0010 != 0x5400_0000 || wj & 0xff00_0010 != 0x5400_0000 || c1 >= 14 || c2 >= 14 {
             continue;
         }
-        // cmp / cmn of two registers, or of a register and a constant < 32.
-        let w = word(&ec.code, cat + 4);
-        let (sf, rn) = (w & 0x8000_0000, w & 0x3e0);
-        let cc = if w & 0x7fe0_fc1f == 0x6b00_001f {
-            0x7a40_0000 | sf | (w & 0x1f_0000) | rn
-        } else if w & 0x7fe0_fc1f == 0x2b00_001f {
-            0x3a40_0000 | sf | (w & 0x1f_0000) | rn
-        } else if (w & 0x7fc0_001f == 0x7100_001f || w & 0x7fc0_001f == 0x3100_001f) && (w >> 10) & 0xfff < 32 && rn != 0x3e0 {
-            (if w & 0x4000_0000 != 0 { 0x7a40_0800 } else { 0x3a40_0800 }) | sf | ((w >> 10) & 0x1f) << 16 | rn
-        } else {
-            continue;
-        };
+        let Some(cc) = ccmp_of(word(&ec.code, cat + 4)) else { continue };
         if !ready {
             // 3: carries a fixup or a relocation, 4: something leads here.
             ready = true;
@@ -1558,7 +1684,7 @@ fn fuse_ccmp(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &m
             state.resize(ec.code.len() / 4, 0);
             fix_at.resize(ec.code.len() / 4, NONE);
             for (q, f) in ec.fixups.iter().enumerate() {
-                if matches!(f.kind, FixKind::B19) {
+                if matches!(f.kind, FixKind::B19 | FixKind::B19At | FixKind::B14 | FixKind::B14At | FixKind::B26 | FixKind::B26At) {
                     fix_at[f.at as usize / 4] = q as u32;
                 }
             }
@@ -1577,7 +1703,9 @@ fn fuse_ccmp(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &m
             }
             for r in ec.relocs.iter() {
                 state[r.offset as usize / 4] |= 3;
+                relocs.push(r.offset);
             }
+            relocs.sort_unstable();
             for &(_, pad, _) in ec.call_sites.iter() {
                 let t = ec.label_off[ec.forward[pad as usize] as usize];
                 if t != NONE && (t as usize) < ec.code.len() {
@@ -1594,10 +1722,21 @@ fn fuse_ccmp(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &m
         if tc == NONE || tj == NONE {
             continue;
         }
+        // The `b` after the second branch, to where the first one goes.
+        let exit_jump = || {
+            let b = *fix_at.get(j.at as usize / 4 + 1)?;
+            let f = *ec.fixups.get(b as usize)?;
+            (matches!(f.kind, FixKind::B26 | FixKind::B26At) && word(&ec.code, f.at) & 0xfc00_0000 == 0x1400_0000).then(|| f.target(ec))?
+        };
+        // Where a `b` goes, for `flags_dead_at` (NONE: a tail call).
+        let jump = |p: u32| match *fix_at.get(p as usize / 4)? {
+            NONE => relocs.binary_search(&p).is_ok().then_some(NONE),
+            q => ec.fixups.get(q as usize)?.target(ec),
+        };
         let nzcv = if tc == tj {
-            TRUE[c2 as usize]
-        } else if tc == j.at + 4 {
-            TRUE[(c2 ^ 1) as usize]
+            NZCV_TRUE[c2 as usize]
+        } else if tc == j.at + 4 || (guards && tj <= cat && exit_jump() == Some(tc) && flags_dead_at(&ec.code, tc, jump)) {
+            NZCV_TRUE[(c2 ^ 1) as usize]
         } else {
             continue;
         };
@@ -1621,6 +1760,243 @@ fn fuse_ccmp(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &m
         state[m.0 as usize / 4] = 1;
     }
     remove_code(ec, merges, state)
+}
+
+/// A loop guard in a block of its own, a compare of registers and a
+/// branch out of the loop, that only the loop's latch branches to and
+/// that falls into the loop body: its compare is conditional at the latch,
+/// which branches back itself.
+///
+/// ```text
+///         b 2f
+///     1:  cmp x1, x0             2:  ldr w9, [x0, #32]!
+///         b.eq X                     cmp w9, #5
+///     2:  ldr w9, [x0, #32]!  =>     ccmp x1, x0, #4, eq   (eq if ne)
+///         cmp w9, #5                 b.ne 2b
+///         b.eq 1b                    b X
+///         b X
+/// ```
+/// When the latch's condition holds the guard's compare decides, as
+/// before; when it does not, the flags make the guard's condition true and
+/// the loop is left where the latch's `b` went (the guard's branch goes
+/// there too). The guard's registers are the ones at the latch: the
+/// latch's branch is its only way in (nothing else branches to the guard
+/// or to its branch, nothing falls into it), and no code runs between.
+/// The exit is where the `b` after the latch goes (the only way to that
+/// `b`, which stays after the new branch) or the code after the latch.
+/// The exit is entered with the flags the `ccmp` sets where it was
+/// with the latch's: its code must not read them ([`flags_dead_at`]). The
+/// loop is entered by a `b` over the guard, the only branch to its body:
+/// it now goes to the next instruction and goes too. The loop runs one
+/// instruction fewer per turn (`cmp` and two branches become a `ccmp`
+/// and one), as many as before when it is left on the first test (the
+/// `b` in for the `ccmp`), and the code is two instructions shorter. One
+/// pass over the code. Returns the number of bytes removed.
+fn fuse_ccmp_guards(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
+    const DROP: u8 = 1;
+    const LATCH: u8 = 2;
+    const KEEP: u8 = 3;
+    let len = ec.code.len();
+    let n = len / 4;
+    if len % 4 != 0 {
+        return 0;
+    }
+    let word = |code: &[u8], at: u32| u32::from_le_bytes(code[at as usize..at as usize + 4].try_into().unwrap());
+    let is_bcond = |w: u32| w & 0xff00_0010 == 0x5400_0000 && w & 15 < 14;
+    let is_b = |w: u32| w & 0xfc00_0000 == 0x1400_0000;
+    // A conditional branch back: some latch?
+    let any = ec.fixups.iter().any(|f| {
+        matches!(f.kind, FixKind::B19 | FixKind::B19At)
+            && f.at as usize + 8 <= len
+            && is_bcond(word(&ec.code, f.at))
+            && f.target(ec).is_some_and(|t| t < f.at)
+    });
+    if !any {
+        return 0;
+    }
+    // The fixup of the branch at each word, and how many ways lead to
+    // each word (2: two or more, or a landing pad).
+    let mut fix_at: Vec<u32> = vec![NONE; n];
+    let mut ways: Vec<u8> = vec![0; n + 1];
+    for (q, f) in ec.fixups.iter().enumerate() {
+        let Some(t) = f.target(ec) else { continue };
+        if matches!(f.kind, FixKind::B19 | FixKind::B19At | FixKind::B14 | FixKind::B14At | FixKind::B26 | FixKind::B26At) {
+            fix_at[f.at as usize / 4] = q as u32;
+        }
+        if t != NONE && (t as usize) < len {
+            let w = &mut ways[t as usize / 4];
+            *w = (*w + 1).min(2);
+        }
+    }
+    for &(_, pad, _) in ec.call_sites.iter() {
+        let t = ec.label_off[ec.forward[pad as usize] as usize];
+        if t != NONE && (t as usize) < len {
+            ways[t as usize / 4] = 2;
+        }
+    }
+    // The offsets of the relocations (a `b` with one is a tail call).
+    let mut relocs: Vec<u32> = ec.relocs.iter().map(|r| r.offset).collect();
+    relocs.sort_unstable();
+    state.clear();
+    state.resize(n, 0);
+    // (latch word, the fixup of its branch, where the loop body starts,
+    // the new branch, the `ccmp`), and the fixups that go.
+    let mut sites: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
+    let mut gone: Vec<u32> = Vec::new();
+    for i in 0..ec.fixups.len() {
+        let l = ec.fixups[i];
+        if !matches!(l.kind, FixKind::B19 | FixKind::B19At) || l.at as usize + 8 > len {
+            continue;
+        }
+        let (a, wl) = (l.at, word(&ec.code, l.at));
+        let (ai, bi) = (a as usize / 4, a as usize / 4 + 1);
+        if !is_bcond(wl) || state[ai] != 0 {
+            continue;
+        }
+        // The loop's exit: where the `b` after the latch goes, or the
+        // code after it.
+        let xf = fix_at[bi];
+        let jump = xf != NONE && is_b(word(&ec.code, a + 4)) && matches!(ec.fixups[xf as usize].kind, FixKind::B26 | FixKind::B26At);
+        let exit = if jump {
+            if ways[bi] != 0 || state[bi] != 0 {
+                continue;
+            }
+            match ec.fixups[xf as usize].target(ec) {
+                Some(t) => t,
+                None => continue,
+            }
+        } else {
+            a + 4
+        };
+        let Some(guard) = l.target(ec) else { continue };
+        if exit == NONE || guard == NONE {
+            continue;
+        }
+        // The guard: `cmp; b.cond exit`, before the loop body, which
+        // reaches the latch.
+        let body = guard as usize + 8;
+        if guard % 4 != 0 || body > a as usize || exit as usize == body || exit == guard {
+            continue;
+        }
+        let (gi, gbi) = (guard as usize / 4, guard as usize / 4 + 1);
+        if ways[gi] != 1 || ways[gbi] != 0 || state[gi] != 0 || state[gbi] != 0 || !starts_run(&ec.code, guard) {
+            continue;
+        }
+        let Some(cc) = ccmp_of(word(&ec.code, guard)) else { continue };
+        let wg = word(&ec.code, guard + 4);
+        let gf = fix_at[gbi];
+        let follow = |p: u32| match *fix_at.get(p as usize / 4)? {
+            NONE => relocs.binary_search(&p).is_ok().then_some(NONE),
+            q => ec.fixups.get(q as usize)?.target(ec),
+        };
+        if !is_bcond(wg) || gf == NONE || ec.fixups[gf as usize].target(ec) != Some(exit) || !flags_dead_at(&ec.code, exit, follow) {
+            continue;
+        }
+        // The way into the loop: a `b` over the guard to the loop body,
+        // the only branch there (not the `b` of a long conditional branch).
+        // It goes, so that a loop left on its first test runs as many
+        // instructions as before (the `ccmp` and the new branch for the
+        // latch's branch and that `b`), and one fewer on each turn.
+        if gi < 2 || state[gi - 1] != 0 || fix_at[gi - 1] == NONE || ways[body / 4] != 1 {
+            continue;
+        }
+        let jf = fix_at[gi - 1];
+        let j = ec.fixups[jf as usize];
+        if !is_b(word(&ec.code, guard - 4)) || is_hop(word(&ec.code, guard - 8)) || !matches!(j.kind, FixKind::B26 | FixKind::B26At) || j.target(ec) != Some(body as u32) {
+            continue;
+        }
+        let (c1, c2) = (wl & 15, wg & 15);
+        sites.push((a, i as u32, body as u32, 0x5400_0000 | (c2 ^ 1), cc | c1 << 12 | NZCV_TRUE[c2 as usize]));
+        state[ai] = LATCH;
+        if jump {
+            state[bi] = KEEP;
+        }
+        state[gi] = DROP;
+        state[gbi] = DROP;
+        state[gi - 1] = DROP;
+        gone.extend([gf, jf]);
+    }
+    if sites.is_empty() {
+        return 0;
+    }
+    sites.sort_unstable();
+    // The new code, and where each word went (a dropped one: where the
+    // next one went).
+    let mut newpos: Vec<u32> = vec![0; n + 1];
+    let mut out: Vec<u8> = Vec::with_capacity(len + 4 * sites.len());
+    let mut next = 0;
+    for i in 0..n {
+        newpos[i] = out.len() as u32;
+        match state[i] {
+            DROP => {}
+            LATCH => {
+                let (_, _, _, br, cc) = sites[next];
+                next += 1;
+                out.extend_from_slice(&cc.to_le_bytes());
+                out.extend_from_slice(&br.to_le_bytes());
+            }
+            _ => out.extend_from_slice(&ec.code[4 * i..4 * i + 4]),
+        }
+    }
+    newpos[n] = out.len() as u32;
+    // (A position past the end, as a block placed after the code that is
+    // gone, moves with the end.)
+    let map = |p: u32| match newpos.get(p as usize / 4) {
+        Some(&q) => q + p % 4,
+        None => p - len as u32 + newpos[n],
+    };
+    for l in ec.label_off.iter_mut() {
+        if *l != NONE {
+            *l = map(*l);
+        }
+    }
+    for &g in gone.iter() {
+        ec.fixups[g as usize].kind = FixKind::Gone;
+    }
+    for f in ec.fixups.iter_mut() {
+        match &mut f.kind {
+            FixKind::Gone => continue,
+            FixKind::B26At | FixKind::B19At | FixKind::B14At => f.label = map(f.label),
+            FixKind::Jt32 { base } | FixKind::Jt8 { base, .. } | FixKind::Jt16 { base, .. } => *base = map(*base),
+            _ => {}
+        }
+        f.at = map(f.at);
+    }
+    // The latch's branch is now the new one, to the loop body.
+    for &(a, i, body, _, _) in sites.iter() {
+        let f = &mut ec.fixups[i as usize];
+        f.at = map(a) + 4;
+        f.label = map(body);
+        f.kind = FixKind::B19At;
+    }
+    for r in ec.relocs.iter_mut() {
+        r.offset = map(r.offset);
+    }
+    for f in ec.pool_fix.iter_mut() {
+        f.0 = map(f.0);
+    }
+    ec.value_pool.shift_positions(map);
+    for c in ec.call_sites.iter_mut() {
+        if c.0 != NONE {
+            c.0 = map(c.0);
+        }
+    }
+    ec.lines.retain(|l| state.get(l.0 as usize / 4) != Some(&DROP));
+    for l in ec.lines.iter_mut() {
+        l.0 = map(l.0);
+    }
+    for pos in &mut ec.win_epilogues {
+        *pos = map(*pos);
+    }
+    for d in ec.dead_ends.iter_mut() {
+        *d = map(*d);
+    }
+    for b in ec.block_cold.iter_mut() {
+        b.0 = map(b.0);
+    }
+    let removed = (len - out.len()) as u32;
+    ec.code = out;
+    removed
 }
 
 /// Pre-index accesses on the emitted code, for the pairs that only stand
@@ -5793,5 +6169,48 @@ mod branch_tests {
         let plain = |op, rd| MInst::AluRRR { op, sz: Size::W, rd, rn: a, rm: b };
         assert_eq!(fuse(plain(AluOp::Sub, d), plain(AluOp::Subs, zr())), Some(plain(AluOp::Subs, d)));
         assert_eq!(fuse(plain(AluOp::Sub, d), subs(zr(), 0)), None);
+    }
+}
+
+#[cfg(test)]
+mod ccmp_guard_tests {
+    use super::*;
+
+    fn code(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn compares_of_registers_and_small_constants_become_conditional() {
+        assert_eq!(ccmp_of(0xeb01_001f), Some(0xfa41_0000)); // cmp x0, x1
+        assert_eq!(ccmp_of(0xf100_141f), Some(0xfa45_0800)); // cmp x0, #5
+        assert_eq!(ccmp_of(0x3100_0c3f), Some(0x3a43_0820)); // cmn w1, #3
+        assert_eq!(ccmp_of(0xf100_fc1f), None); // cmp x0, #63
+        assert_eq!(ccmp_of(0xeb01_081f), None); // cmp x0, x1, lsl #2
+        assert_eq!(ccmp_of(0xf100_07ff), None); // cmp sp, #1
+        assert_eq!(ccmp_of(0xf940_0009), None); // ldr x9, [x0]
+    }
+
+    #[test]
+    fn flags_are_dead_where_code_sets_them_before_reading() {
+        let none = |_: u32| None;
+        // ldr x9, [x0]; cmp x9, #1 / add x0, x0, #1; ret / tst x0, #1
+        assert!(flags_dead_at(&code(&[0xf940_0009, 0xf100_053f]), 0, none));
+        assert!(flags_dead_at(&code(&[0x9100_0400, RET]), 0, none));
+        assert!(flags_dead_at(&code(&[0xf240_001f]), 0, none));
+        // cinc / b.eq / adc / fcsel read them; the end or `b` nowhere: no.
+        for w in [0x9a80_1400, 0x5400_0000, 0x9a02_0020, 0x1e62_0c20] {
+            assert!(!flags_dead_at(&code(&[0x9100_0400, w]), 0, none), "{w:08x}");
+        }
+        assert!(!flags_dead_at(&code(&[0x9100_0400]), 0, none));
+        assert!(!flags_dead_at(&code(&[0x1400_0000, 0xeb01_001f]), 0, none));
+        // A `b` to a compare, over a reader; a tail call.
+        assert!(flags_dead_at(&code(&[0x1400_0000, 0x9a80_1400, 0xeb01_001f]), 0, |p| (p == 0).then_some(8)));
+        assert!(flags_dead_at(&code(&[0x9100_0400, 0x1400_0000]), 0, |p| (p == 4).then_some(NONE)));
+        // `cbz x0`: both ways set them first, or one reads them.
+        let c = code(&[0xb400_0000, 0xeb01_001f, 0xeb01_001f, 0x9a80_1400]);
+        assert!(flags_dead_at(&c, 0, |p| (p == 0).then_some(8)));
+        assert!(!flags_dead_at(&c, 0, |p| (p == 0).then_some(12)));
+        assert!(!flags_dead_at(&c, 0, |_| None));
     }
 }

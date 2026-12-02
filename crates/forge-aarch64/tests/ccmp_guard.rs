@@ -1,0 +1,104 @@
+//! Loop guards split over two blocks become one conditional compare and
+//! one branch: what they emit, and what that code computes (run on Apple
+//! Arm64 for every pair of conditions, against a model).
+
+mod common;
+
+use common::guards::*;
+use forge_aarch64::inst::*;
+use forge_aarch64::regs::xr;
+
+type Model = fn(Cond, Cond, Option<u64>, [u64; 4], &mut [bool; 4]) -> Option<u64>;
+
+/// Every pair of conditions, a register or a constant on the guard's
+/// right: one `ccmp`, one conditional branch, and the model's results.
+fn check_fused(build: fn(bool, Cond, Cond, MInst, &[MInst]) -> Vec<u32>, model: Model) {
+    let mut seen = [false; 4];
+    let mut runs = 0;
+    for (far, rhs) in [(false, None), (false, Some(7)), (true, None), (true, Some(7))] {
+        let guard = match rhs {
+            None => cmp(0, 1),
+            Some(k) => cmp_imm(0, k as u16),
+        };
+        for c1 in CONDS {
+            for c2 in CONDS {
+                let w = build(far, c1, c2, guard, &[add_imm(0, 0, 100)]);
+                assert_eq!(w.iter().filter(|&&w| is_ccmp(w)).count(), 1, "{c1:?} {c2:?}: {w:08x?}");
+                assert_eq!(w.iter().filter(|&&w| is_bcond(w)).count(), 1, "{c1:?} {c2:?}: {w:08x?}");
+                // Far: the new conditional branch, then the `b` out.
+                let bc = w.iter().position(|&w| is_bcond(w)).unwrap();
+                assert_eq!(far, w[bc + 1] & 0xfc00_0000 == 0x1400_0000, "{c1:?} {c2:?}: {w:08x?}");
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    let jit = Jit::new(&w);
+                    for args in inputs() {
+                        let Some(want) = model(c1, c2, rhs, args, &mut seen) else { continue };
+                        assert_eq!(jit.call(args), want, "{c1:?} {c2:?} {rhs:?} {args:x?}: {w:08x?}");
+                        runs += 1;
+                    }
+                }
+            }
+        }
+    }
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        assert!(runs > 100_000, "{runs}");
+        assert_eq!(seen, [true; 4], "every pair of guard outcomes ran");
+    }
+}
+
+#[test]
+fn guard_after_the_loop_body_becomes_a_conditional_compare_at_the_latch() {
+    check_fused(rotated, rotated_model);
+    // The shape: the `b` over the guard and the guard are gone, the latch
+    // compares, compares again if its condition holds, and branches back.
+    let w = rotated(false, Cond::Eq, Cond::Eq, cmp(1, 0), &[add_imm(0, 0, 100)]);
+    let cbz_x3 = 0xb400_0003;
+    assert_eq!(w[0] & 0xff00_001f, cbz_x3, "{w:08x?}");
+    // add x0, x0, #1; cmp x0, x2; ccmp x1, x0, #4, eq; b.ne -12
+    assert_eq!(&w[1..5], &[0x9100_0400, 0xeb02_001f, 0xfa40_0024, 0x54ff_ffa1], "{w:08x?}");
+}
+
+#[test]
+fn guard_falling_after_the_latch_with_a_jump_out_becomes_a_conditional_compare() {
+    check_fused(adjacent, adjacent_model);
+}
+
+fn none_fused(w: &[u32]) {
+    assert_eq!(w.iter().filter(|&&w| is_ccmp(w)).count(), 0, "{w:08x?}");
+}
+
+#[test]
+fn guards_that_are_not_alone_stay() {
+    let exit = [add_imm(0, 0, 100)];
+    // Two ways into the guard: another block branches there too.
+    none_fused(&rotated_blocks(2, false, Cond::Lo, Cond::Eq, &[cmp(0, 1)], &exit));
+    // Two ways into the loop body: a loop left on its first test from the
+    // entry's branch would run the `ccmp` too, one instruction more.
+    none_fused(&rotated_blocks(3, false, Cond::Lo, Cond::Eq, &[cmp(0, 1)], &exit));
+    // A load in the guard: it would run when the latch's condition fails.
+    let load = MInst::Load { op: LoadOp::X64, rd: xr(9), mem: AMode::RegOff { rn: xr(4), off: 0 } };
+    none_fused(&rotated_blocks(4, true, Cond::Lo, Cond::Eq, &[load, cmp(0, 9)], &exit));
+    none_fused(&adjacent_blocks(true, Cond::Hs, Cond::Eq, &[load, cmp(0, 9)], &exit));
+    // A register written before the compare.
+    none_fused(&rotated_blocks(4, true, Cond::Lo, Cond::Eq, &[add_imm(1, 1, 1), cmp(0, 1)], &exit));
+    none_fused(&adjacent_blocks(true, Cond::Hs, Cond::Eq, &[add_imm(1, 1, 1), cmp(0, 1)], &exit));
+}
+
+#[test]
+fn guards_stay_when_the_exit_reads_the_flags() {
+    // `cinc x0, x0, eq` at the exit reads the flags the latch's compare
+    // set: a `ccmp` would change them on that way out.
+    let cinc = MInst::CSel { op: CselOp::Csinc, sz: Size::X, cond: Cond::Ne, rd: xr(0), rn: xr(0), rm: xr(0) };
+    // (Near, block placement puts the exit right after the guard: two
+    // branches around one compare, fused as before. Their exit has two ways
+    // in, and the emitter never leaves the flags live into such a block.)
+    none_fused(&adjacent(true, Cond::Hs, Cond::Eq, cmp(0, 1), &[cinc]));
+    for far in [false, true] {
+        none_fused(&rotated(far, Cond::Lo, Cond::Eq, cmp(0, 1), &[cinc]));
+        // Setting them first is fine.
+        let w = rotated(far, Cond::Lo, Cond::Eq, cmp(0, 1), &[cmp(0, 2), cinc]);
+        assert_eq!(w.iter().filter(|&&w| is_ccmp(w)).count(), 1, "{w:08x?}");
+        let w = adjacent(far, Cond::Hs, Cond::Eq, cmp(0, 1), &[cmp(0, 2), cinc]);
+        assert_eq!(w.iter().filter(|&&w| is_ccmp(w)).count(), 1, "{w:08x?}");
+    }
+}
