@@ -18,7 +18,21 @@
 use forge_ir::*;
 use smallvec::SmallVec;
 
-use crate::util::iconst_of;
+/// [`crate::util::iconst_of`], inlined: the walks below ask it of most
+/// additions.
+#[inline(always)]
+fn iconst_of(f: &Function, v: Value) -> Option<(Type, u128)> {
+    match f.value_inst_data(v)? {
+        &InstData::Iconst { ty, imm } => Some((ty, crate::util::mask(ty, imm as i128 as u128))),
+        _ => None,
+    }
+}
+
+/// Whether `v` is an `iconst` (`iconst_of(f, v).is_some()`).
+#[inline(always)]
+fn is_iconst(f: &Function, v: Value) -> bool {
+    matches!(f.value_inst_data(v), Some(InstData::Iconst { .. }))
+}
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Base {
@@ -443,9 +457,40 @@ fn span_of(f: &Function, spans: &Spans, v: Value) -> Option<Span> {
 /// integer times a constant), and selects and block params (but not loop
 /// headers) of addresses over one base. Only arithmetic is used: nothing is
 /// assumed of the object the base points to.
-fn spans(f: &Function, rpo: &[Block]) -> Spans {
-    let mut spans = Spans::default();
-    let bound = |v: Value| -> Option<i64> {
+///
+/// The walk goes one block and instruction at a time, along with the other
+/// walks of [`AliasInfo::compute_with_order_cx`].
+struct SpanWalk {
+    spans: Spans,
+    /// Per block: the edges into it seen so far and their number (empty
+    /// when no block but the entry has an `i64` param).
+    edges: Vec<(u32, u32)>,
+    /// Per param: what those edges agree on.
+    joined: rustc_hash::FxHashMap<Value, Option<Span>>,
+    entry: Option<Block>,
+}
+
+impl SpanWalk {
+    fn new(f: &Function, rpo: &[Block]) -> SpanWalk {
+        let entry = rpo.first().copied();
+        let mut edges: Vec<(u32, u32)> = Vec::new();
+        if rpo.iter().any(|&b| Self::carries(f, entry, b)) {
+            edges = vec![(0, 0); f.blocks.len()];
+            for &b in rpo {
+                if let Some(t) = f.terminator(b) {
+                    f.for_each_dest(t, |bc| edges[bc.block.index()].1 += 1);
+                }
+            }
+        }
+        SpanWalk { spans: Spans::default(), edges, joined: rustc_hash::FxHashMap::default(), entry }
+    }
+
+    #[inline]
+    fn carries(f: &Function, entry: Option<Block>, b: Block) -> bool {
+        Some(b) != entry && f.block_params(b).iter().any(|&p| f.value_type(p) == Type::I64)
+    }
+
+    fn bound(f: &Function, v: Value) -> Option<i64> {
         let v = f.resolve(v);
         let m = match f.value_inst_data(v) {
             Some(&InstData::Binary { op: BinaryOp::Imul, args: [x, y] }) => {
@@ -459,87 +504,83 @@ fn spans(f: &Function, rpo: &[Block]) -> Spans {
             _ => crate::instcombine::umax_upto(f, v, 0, 3),
         };
         (m <= MAX_SPAN as u128).then_some(m as i64)
-    };
-    let hull = |a: Span, b: Span| (a.0 == b.0).then(|| (a.0, a.1.min(b.1), a.2.max(b.2)));
-    // Per block: the edges into it seen so far and their number. Per
-    // param: what those edges agree on.
-    let mut edges: Vec<(u32, u32)> = Vec::new();
-    let mut joined: rustc_hash::FxHashMap<Value, Option<Span>> = rustc_hash::FxHashMap::default();
-    let entry = rpo.first().copied();
-    let carries = |b: Block| Some(b) != entry && f.block_params(b).iter().any(|&p| f.value_type(p) == Type::I64);
-    if rpo.iter().any(|&b| carries(b)) {
-        edges = vec![(0, 0); f.blocks.len()];
-        for &b in rpo {
-            if let Some(t) = f.terminator(b) {
-                f.for_each_dest(t, |bc| edges[bc.block.index()].1 += 1);
+    }
+
+    #[inline]
+    fn hull(a: Span, b: Span) -> Option<Span> {
+        (a.0 == b.0).then(|| (a.0, a.1.min(b.1), a.2.max(b.2)))
+    }
+
+    #[inline(always)]
+    fn block_start(&mut self, f: &Function, b: Block) {
+        if !self.edges.is_empty() && self.edges[b.index()].0 == self.edges[b.index()].1 && Self::carries(f, self.entry, b) {
+            for &p in f.block_params(b) {
+                if let Some(&Some(s)) = self.joined.get(&p) {
+                    self.spans.insert(p, s);
+                }
             }
         }
     }
-    for &b in rpo {
-        if !edges.is_empty() && carries(b) && edges[b.index()].0 == edges[b.index()].1 {
-            for &p in f.block_params(b) {
-                if let Some(&Some(s)) = joined.get(&p) {
-                    spans.insert(p, s);
+
+    #[inline(always)]
+    fn inst(&mut self, f: &Function, i: Inst, d: &InstData) {
+        let s = match *d {
+            InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Isub), args: [x, y] } => {
+                let r = f.first_result(i);
+                if f.value_type(r) != Type::I64 || is_iconst(f, y) || is_iconst(f, x) {
+                    return;
+                }
+                let (root, m) = match (Self::bound(f, y), op) {
+                    (Some(m), _) => (x, m),
+                    (None, BinaryOp::Iadd) => match Self::bound(f, x) {
+                        Some(m) => (y, m),
+                        None => return,
+                    },
+                    _ => return,
+                };
+                let (down, up) = if op == BinaryOp::Iadd { (0, m) } else { (m, 0) };
+                // (Both bounds are at most 2^49 in magnitude here.)
+                span_of(f, &self.spans, root).map(|(base, lo, hi)| (base, lo - down, hi + up))
+            }
+            InstData::Select { args: [x, y], .. } if f.value_type(f.first_result(i)) == Type::I64 => {
+                match (span_of(f, &self.spans, x), span_of(f, &self.spans, y)) {
+                    (Some(x), Some(y)) => Self::hull(x, y),
+                    _ => None,
                 }
             }
+            _ => return,
+        };
+        if let Some(s) = s.filter(|s| s.1 >= -MAX_SPAN && s.2 <= MAX_SPAN) {
+            self.spans.insert(f.first_result(i), s);
         }
-        for &i in f.block_insts(b) {
-            let s = match *f.inst(i) {
-                InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Isub), args: [x, y] } => {
-                    let r = f.first_result(i);
-                    if f.value_type(r) != Type::I64 || iconst_of(f, y).is_some() || iconst_of(f, x).is_some() {
-                        continue;
-                    }
-                    let (root, m) = match (bound(y), op) {
-                        (Some(m), _) => (x, m),
-                        (None, BinaryOp::Iadd) => match bound(x) {
-                            Some(m) => (y, m),
-                            None => continue,
-                        },
-                        _ => continue,
-                    };
-                    let (down, up) = if op == BinaryOp::Iadd { (0, m) } else { (m, 0) };
-                    // (Both bounds are at most 2^49 in magnitude here.)
-                    span_of(f, &spans, root).map(|(base, lo, hi)| (base, lo - down, hi + up))
-                }
-                InstData::Select { args: [x, y], .. } if f.value_type(f.first_result(i)) == Type::I64 => {
-                    match (span_of(f, &spans, x), span_of(f, &spans, y)) {
-                        (Some(x), Some(y)) => hull(x, y),
-                        _ => None,
-                    }
-                }
-                _ => continue,
-            };
-            if let Some(s) = s.filter(|s| s.1 >= -MAX_SPAN && s.2 <= MAX_SPAN) {
-                spans.insert(f.first_result(i), s);
-            }
+    }
+
+    #[inline(always)]
+    fn block_end(&mut self, f: &Function, b: Block) {
+        if self.edges.is_empty() {
+            return;
         }
-        if edges.is_empty() {
-            continue;
-        }
-        let Some(t) = f.terminator(b) else { continue };
-        for e in 0..crate::util::num_edges(f, t) {
-            let bc = crate::util::edge(f, t, e);
-            edges[bc.block.index()].0 += 1;
-            if Some(bc.block) == entry {
-                continue;
+        let Some(t) = f.terminator(b) else { return };
+        f.for_each_dest(t, |bc| {
+            self.edges[bc.block.index()].0 += 1;
+            if Some(bc.block) == self.entry {
+                return;
             }
             for (k, &a) in f.list(bc.args).iter().enumerate() {
                 let Some(&p) = f.block_params(bc.block).get(k) else { continue };
-                if f.value_type(p) != Type::I64 || joined.get(&p) == Some(&None) {
+                if f.value_type(p) != Type::I64 || self.joined.get(&p) == Some(&None) {
                     continue;
                 }
-                let s = span_of(f, &spans, a);
-                let s = match (joined.get(&p), s) {
+                let s = span_of(f, &self.spans, a);
+                let s = match (self.joined.get(&p), s) {
                     (None, s) => s,
-                    (Some(&Some(x)), Some(y)) => hull(x, y),
+                    (Some(&Some(x)), Some(y)) => Self::hull(x, y),
                     _ => None,
                 };
-                joined.insert(p, s);
+                self.joined.insert(p, s);
             }
-        }
+        });
     }
-    spans
 }
 
 const ROOT_NONE: u32 = u32::MAX; // not computed / not derived
@@ -548,164 +589,181 @@ const ROOT_MIXED: u32 = u32::MAX - 1; // several roots, or a root and something 
 /// For each value: the `noalias` entry param it is derived from by pointer
 /// arithmetic (`nonnull`, `iadd`/`isub` with a non-pointer operand,
 /// `select` and block params agreeing on one root), as a param index.
-fn noalias_roots(f: &Function, rpo: &[Block]) -> Vec<u32> {
-    // (`root_of` reads a missing entry as `ROOT_NONE`.)
-    if f.noalias_args.is_empty() {
-        return Vec::new();
-    }
-    let mut root = vec![ROOT_NONE; f.values.len()];
-    let Some(entry) = f.entry_block() else { return root };
-    let params = f.block_params(entry);
-    for &i in &f.noalias_args {
-        if let Some(&p) = params.get(i as usize) {
-            root[p.index()] = i;
+///
+/// The rounds go one block and instruction at a time: the first one along
+/// with the other walks of [`AliasInfo::compute_with_order_cx`], the others
+/// (if any) in [`RootWalk::finish`].
+struct RootWalk {
+    root: Vec<u32>,
+    /// Whether some edge carries to a param that has a root (the recheck
+    /// in [`Self::finish`] has nothing to do otherwise).
+    rooted: bool,
+    changed: bool,
+    param_changed: bool,
+}
+
+impl RootWalk {
+    /// `Err` holds the result when there is no walk to make.
+    fn new(f: &Function) -> Result<RootWalk, Vec<u32>> {
+        // (`root_of` reads a missing entry as `ROOT_NONE`.)
+        if f.noalias_args.is_empty() {
+            return Err(Vec::new());
         }
+        let mut root = vec![ROOT_NONE; f.values.len()];
+        let Some(entry) = f.entry_block() else { return Err(root) };
+        let params = f.block_params(entry);
+        for &i in &f.noalias_args {
+            if let Some(&p) = params.get(i as usize) {
+                root[p.index()] = i;
+            }
+        }
+        Ok(RootWalk { root, rooted: false, changed: false, param_changed: false })
     }
+
     // A value is "plain" (no root) unless it is computed from a root; plain
     // values never change, so only rooted ones need the fixpoint.
-    let join = |a: u32, b: u32| if a == ROOT_NONE { b } else if b == ROOT_NONE || a == b { a } else { ROOT_MIXED };
-    // Whether some edge carries to a param that has a root (the recheck
-    // below has nothing to do otherwise).
-    let mut rooted = false;
-    let mut converged = false;
-    for _ in 0..8 {
-        let mut changed = false;
-        let mut param_changed = false;
-        for &b in rpo {
-            for &i in f.block_insts(b) {
-                let r = match *f.inst(i) {
-                    InstData::Unary { op: UnaryOp::NonNull, arg, .. } => root[f.resolve(arg).index()],
-                    InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
-                        let (rx, ry) = (root[f.resolve(x).index()], root[f.resolve(y).index()]);
-                        match (rx, ry) {
-                            (ROOT_NONE, r) | (r, ROOT_NONE) => r,
-                            _ => ROOT_MIXED,
-                        }
-                    }
-                    InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
-                        if root[f.resolve(y).index()] == ROOT_NONE {
-                            root[f.resolve(x).index()]
-                        } else {
-                            ROOT_MIXED
-                        }
-                    }
-                    InstData::Select { args: [x, y], .. } => {
-                        let (rx, ry) = (root[f.resolve(x).index()], root[f.resolve(y).index()]);
-                        if rx == ROOT_NONE || ry == ROOT_NONE { if rx == ry { ROOT_NONE } else { ROOT_MIXED } } else { join(rx, ry) }
-                    }
-                    _ => continue,
-                };
-                let v = f.first_result(i);
-                if r != root[v.index()] && root[v.index()] != ROOT_MIXED {
-                    root[v.index()] = if root[v.index()] == ROOT_NONE { r } else { join(root[v.index()], r) };
-                    changed = true;
+    #[inline]
+    fn join(a: u32, b: u32) -> u32 {
+        if a == ROOT_NONE { b } else if b == ROOT_NONE || a == b { a } else { ROOT_MIXED }
+    }
+
+    /// The root of the result of `d`, if it is pointer arithmetic.
+    #[inline(always)]
+    fn of(f: &Function, root: &[u32], d: &InstData) -> Option<u32> {
+        Some(match *d {
+            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => root[f.resolve(arg).index()],
+            InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                let (rx, ry) = (root[f.resolve(x).index()], root[f.resolve(y).index()]);
+                match (rx, ry) {
+                    (ROOT_NONE, r) | (r, ROOT_NONE) => r,
+                    _ => ROOT_MIXED,
                 }
             }
-            // Block params: all incoming arguments must agree.
-            if let Some(t) = f.terminator(b) {
-                for e in 0..crate::util::num_edges(f, t) {
-                    let bc = crate::util::edge(f, t, e);
-                    for (k, &a) in f.list(bc.args).iter().enumerate() {
-                        let pv = f.block_params(bc.block)[k];
-                        let ra = root[f.resolve(a).index()];
-                        let cur = root[pv.index()];
-                        rooted |= (cur & ra) != ROOT_NONE;
-                        if cur == ROOT_MIXED || ra == cur {
-                            continue;
-                        }
-                        root[pv.index()] = if cur == ROOT_NONE { ra } else { ROOT_MIXED };
-                        changed = true;
-                        param_changed = true;
-                    }
+            InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
+                if root[f.resolve(y).index()] == ROOT_NONE {
+                    root[f.resolve(x).index()]
+                } else {
+                    ROOT_MIXED
                 }
             }
-        }
-        if !changed || !param_changed {
-            converged = true;
-            break;
+            InstData::Select { args: [x, y], .. } => {
+                let (rx, ry) = (root[f.resolve(x).index()], root[f.resolve(y).index()]);
+                if rx == ROOT_NONE || ry == ROOT_NONE { if rx == ry { ROOT_NONE } else { ROOT_MIXED } } else { Self::join(rx, ry) }
+            }
+            _ => return None,
+        })
+    }
+
+    #[inline(always)]
+    fn inst(&mut self, f: &Function, i: Inst, d: &InstData) {
+        let Some(r) = Self::of(f, &self.root, d) else { return };
+        let v = f.first_result(i);
+        let root = &mut self.root;
+        if r != root[v.index()] && root[v.index()] != ROOT_MIXED {
+            root[v.index()] = if root[v.index()] == ROOT_NONE { r } else { Self::join(root[v.index()], r) };
+            self.changed = true;
         }
     }
-    if !converged {
-        return Vec::new();
+
+    /// Block params: all incoming arguments must agree.
+    #[inline(always)]
+    fn block_end(&mut self, f: &Function, b: Block) {
+        let Some(t) = f.terminator(b) else { return };
+        f.for_each_dest(t, |bc| {
+            for (k, &a) in f.list(bc.args).iter().enumerate() {
+                let pv = f.block_params(bc.block)[k];
+                let ra = self.root[f.resolve(a).index()];
+                let cur = self.root[pv.index()];
+                self.rooted |= (cur & ra) != ROOT_NONE;
+                if cur == ROOT_MIXED || ra == cur {
+                    continue;
+                }
+                self.root[pv.index()] = if cur == ROOT_NONE { ra } else { ROOT_MIXED };
+                self.changed = true;
+                self.param_changed = true;
+            }
+        });
     }
-    if !rooted {
-        return root;
-    }
-    // A param that some edge feeds with a plain value is not rooted: the
-    // join above treats "plain" as "unknown yet"; recheck every edge and
-    // propagate any newly mixed params to their derived values.
-    let mut mixed_any = false;
-    for &b in rpo {
-        if let Some(t) = f.terminator(b) {
-            for e in 0..crate::util::num_edges(f, t) {
-                let bc = crate::util::edge(f, t, e);
-                for (k, &a) in f.list(bc.args).iter().enumerate() {
-                    let pv = f.block_params(bc.block)[k];
-                    if root[pv.index()] != ROOT_NONE && root[pv.index()] != ROOT_MIXED && root[f.resolve(a).index()] == ROOT_NONE {
-                        root[pv.index()] = ROOT_MIXED;
-                        mixed_any = true;
+
+    /// The rounds after the first one (made by the caller), and the result.
+    fn finish(mut self, f: &Function, rpo: &[Block]) -> Vec<u32> {
+        let mut converged = false;
+        for round in 0..8 {
+            if round > 0 {
+                self.changed = false;
+                self.param_changed = false;
+                for &b in rpo {
+                    for &i in f.block_insts(b) {
+                        self.inst(f, i, f.inst(i));
                     }
+                    self.block_end(f, b);
                 }
             }
-        }
-    }
-    if mixed_any {
-        let mut prop_converged = false;
-        for _ in 0..8 {
-            let mut changed = false;
-            for &b in rpo {
-                for &i in f.block_insts(b) {
-                    let r = match *f.inst(i) {
-                        InstData::Unary { op: UnaryOp::NonNull, arg, .. } => root[f.resolve(arg).index()],
-                        InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
-                            let (rx, ry) = (root[f.resolve(x).index()], root[f.resolve(y).index()]);
-                            match (rx, ry) {
-                                (ROOT_NONE, r) | (r, ROOT_NONE) => r,
-                                _ => ROOT_MIXED,
-                            }
-                        }
-                        InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
-                            if root[f.resolve(y).index()] == ROOT_NONE {
-                                root[f.resolve(x).index()]
-                            } else {
-                                ROOT_MIXED
-                            }
-                        }
-                        InstData::Select { args: [x, y], .. } => {
-                            let (rx, ry) = (root[f.resolve(x).index()], root[f.resolve(y).index()]);
-                            if rx == ROOT_NONE || ry == ROOT_NONE { if rx == ry { ROOT_NONE } else { ROOT_MIXED } } else { join(rx, ry) }
-                        }
-                        _ => continue,
-                    };
-                    let v = f.first_result(i);
-                    if r == ROOT_MIXED && root[v.index()] != ROOT_MIXED {
-                        root[v.index()] = ROOT_MIXED;
-                        changed = true;
-                    }
-                }
-                if let Some(t) = f.terminator(b) {
-                    for e in 0..crate::util::num_edges(f, t) {
-                        let bc = crate::util::edge(f, t, e);
-                        for (k, &a) in f.list(bc.args).iter().enumerate() {
-                            let pv = f.block_params(bc.block)[k];
-                            if root[f.resolve(a).index()] == ROOT_MIXED && root[pv.index()] != ROOT_MIXED {
-                                root[pv.index()] = ROOT_MIXED;
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if !changed {
-                prop_converged = true;
+            if !self.changed || !self.param_changed {
+                converged = true;
                 break;
             }
         }
-        if !prop_converged {
+        if !converged {
             return Vec::new();
         }
+        let mut root = self.root;
+        if !self.rooted {
+            return root;
+        }
+        // A param that some edge feeds with a plain value is not rooted: the
+        // join above treats "plain" as "unknown yet"; recheck every edge and
+        // propagate any newly mixed params to their derived values.
+        let mut mixed_any = false;
+        for &b in rpo {
+            if let Some(t) = f.terminator(b) {
+                f.for_each_dest(t, |bc| {
+                    for (k, &a) in f.list(bc.args).iter().enumerate() {
+                        let pv = f.block_params(bc.block)[k];
+                        if root[pv.index()] != ROOT_NONE && root[pv.index()] != ROOT_MIXED && root[f.resolve(a).index()] == ROOT_NONE {
+                            root[pv.index()] = ROOT_MIXED;
+                            mixed_any = true;
+                        }
+                    }
+                });
+            }
+        }
+        if mixed_any {
+            let mut prop_converged = false;
+            for _ in 0..8 {
+                let mut changed = false;
+                for &b in rpo {
+                    for &i in f.block_insts(b) {
+                        let Some(r) = Self::of(f, &root, f.inst(i)) else { continue };
+                        let v = f.first_result(i);
+                        if r == ROOT_MIXED && root[v.index()] != ROOT_MIXED {
+                            root[v.index()] = ROOT_MIXED;
+                            changed = true;
+                        }
+                    }
+                    if let Some(t) = f.terminator(b) {
+                        f.for_each_dest(t, |bc| {
+                            for (k, &a) in f.list(bc.args).iter().enumerate() {
+                                let pv = f.block_params(bc.block)[k];
+                                if root[f.resolve(a).index()] == ROOT_MIXED && root[pv.index()] != ROOT_MIXED {
+                                    root[pv.index()] = ROOT_MIXED;
+                                    changed = true;
+                                }
+                            }
+                        });
+                    }
+                }
+                if !changed {
+                    prop_converged = true;
+                    break;
+                }
+            }
+            if !prop_converged {
+                return Vec::new();
+            }
+        }
+        root
     }
-    root
 }
 
 /// What the `noalias` entry params (the first 32 of `f.noalias_args`, one
@@ -718,111 +776,144 @@ fn noalias_roots(f: &Function, rpo: &[Block]) -> Vec<u32> {
 /// is only ever named by the values that carry its bit, so an address
 /// without the bit is not based on it: by `noalias`, the two do not reach
 /// the same memory while one of them writes it.
-fn noalias_taint(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (Vec<u32>, u32) {
-    let Some(&entry) = rpo.first() else { return (Vec::new(), u32::MAX) };
-    let params = f.block_params(entry);
-    let mut taint = vec![0u32; f.values.len()];
-    let mut active = 0u32;
-    for (k, &i) in f.noalias_args.iter().enumerate().take(32) {
-        if let Some(&p) = params.get(i as usize) {
-            taint[p.index()] |= 1 << k;
-            active |= 1 << k;
+///
+/// The rounds go one block and instruction at a time: the first one along
+/// with the other walks of [`AliasInfo::compute_with_order_cx`], the others
+/// (if any) in [`TaintWalk::finish`].
+struct TaintWalk<'a> {
+    cx: Option<&'a crate::PassCtx<'a>>,
+    taint: Vec<u32>,
+    active: u32,
+    seen: Vec<bool>,
+    captured: u32,
+    again: bool,
+}
+
+impl<'a> TaintWalk<'a> {
+    /// `Err` holds the result when there is no walk to make.
+    fn new(f: &Function, rpo: &[Block], cx: Option<&'a crate::PassCtx<'a>>) -> Result<TaintWalk<'a>, (Vec<u32>, u32)> {
+        let Some(&entry) = rpo.first() else { return Err((Vec::new(), u32::MAX)) };
+        let params = f.block_params(entry);
+        let mut taint = vec![0u32; f.values.len()];
+        let mut active = 0u32;
+        for (k, &i) in f.noalias_args.iter().enumerate().take(32) {
+            if let Some(&p) = params.get(i as usize) {
+                taint[p.index()] |= 1 << k;
+                active |= 1 << k;
+            }
         }
-    }
-    if active == 0 {
-        return (Vec::new(), u32::MAX);
-    }
-    let mut seen = vec![false; f.blocks.len()];
-    let mut captured = 0u32;
-    for round in 0.. {
-        if round == 8 {
-            return (Vec::new(), u32::MAX);
+        if active == 0 {
+            return Err((Vec::new(), u32::MAX));
         }
-        let mut again = false;
-        captured = 0;
-        seen.iter_mut().for_each(|s| *s = false);
-        for &b in rpo {
-            seen[b.index()] = true;
-            for &i in f.block_insts(b) {
-                let t = |v: Value| taint[f.resolve(v).index()];
-                match *f.inst(i) {
-                    InstData::Load { .. } | InstData::AtomicLoad { .. } | InstData::Icmp { .. } | InstData::Fcmp { .. } => {}
-                    InstData::Store { value, .. } | InstData::AtomicStore { value, .. } | InstData::AtomicRmw { value, .. } => captured |= t(value),
-                    InstData::AtomicCas { expected, replacement, .. } => captured |= t(expected) | t(replacement),
-                    InstData::MemOp { kind, args: [_, src, len] } => {
-                        captured |= t(len);
-                        if kind == MemOpKind::Set {
-                            captured |= t(src);
-                        }
-                    }
-                    InstData::Call { callee, args } => {
-                        // Nothing of this function runs after a call that
-                        // does not return.
-                        let noreturn = cx.is_some_and(|c| c.decls.func(callee).noreturn);
-                        if !noreturn {
-                            let s = cx.and_then(|c| crate::fnattr::summary_of(c, callee));
-                            for (j, &a) in f.list(args).iter().enumerate() {
-                                if !s.is_some_and(|s| s.arg_nocapture(j)) {
-                                    captured |= t(a);
-                                }
-                            }
-                        }
-                    }
-                    InstData::CallIndirect { sig, callee, args } => {
-                        let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
-                        captured |= t(callee);
-                        for (j, &a) in f.list(args).iter().enumerate() {
-                            if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
-                                captured |= t(a);
-                            }
-                        }
-                    }
-                    InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
-                        for e in 0..crate::util::num_edges(f, i) {
-                            let bc = crate::util::edge(f, i, e);
-                            let ps = f.block_params(bc.block);
-                            for (k, &a) in f.list(bc.args).iter().enumerate() {
-                                let ta = taint[f.resolve(a).index()];
-                                let Some(&pv) = ps.get(k) else { continue };
-                                if ta & !taint[pv.index()] != 0 {
-                                    taint[pv.index()] |= ta;
-                                    // The uses of the param were already
-                                    // looked at: once more.
-                                    again |= seen[bc.block.index()];
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        if f.num_results(i) == 0 {
-                            // Any other consumer (a return aside: nothing
-                            // runs after it) is taken to keep the value.
-                            if !matches!(*f.inst(i), InstData::Return { .. }) {
-                                f.for_each_arg(i, |v| captured |= taint[f.resolve(v).index()]);
-                            }
-                            continue;
-                        }
-                        let mut ta = 0;
-                        f.for_each_arg(i, |v| ta |= taint[f.resolve(v).index()]);
-                        if ta != 0 {
-                            for r in f.inst_results(i) {
-                                taint[r.index()] |= ta;
-                            }
+        Ok(TaintWalk { cx, taint, active, seen: vec![false; f.blocks.len()], captured: 0, again: false })
+    }
+
+    #[inline(always)]
+    fn block_start(&mut self, b: Block) {
+        self.seen[b.index()] = true;
+    }
+
+    #[inline(always)]
+    fn inst(&mut self, f: &Function, i: Inst, d: &InstData) {
+        let cx = self.cx;
+        let taint = &mut self.taint;
+        let captured = &mut self.captured;
+        let t = |taint: &[u32], v: Value| taint[f.resolve(v).index()];
+        match *d {
+            InstData::Load { .. } | InstData::AtomicLoad { .. } | InstData::Icmp { .. } | InstData::Fcmp { .. } => {}
+            InstData::Store { value, .. } | InstData::AtomicStore { value, .. } | InstData::AtomicRmw { value, .. } => *captured |= t(taint, value),
+            InstData::AtomicCas { expected, replacement, .. } => *captured |= t(taint, expected) | t(taint, replacement),
+            InstData::MemOp { kind, args: [_, src, len] } => {
+                *captured |= t(taint, len);
+                if kind == MemOpKind::Set {
+                    *captured |= t(taint, src);
+                }
+            }
+            InstData::Call { callee, args } => {
+                // Nothing of this function runs after a call that
+                // does not return.
+                let noreturn = cx.is_some_and(|c| c.decls.func(callee).noreturn);
+                if !noreturn {
+                    let s = cx.and_then(|c| crate::fnattr::summary_of(c, callee));
+                    for (j, &a) in f.list(args).iter().enumerate() {
+                        if !s.is_some_and(|s| s.arg_nocapture(j)) {
+                            *captured |= t(taint, a);
                         }
                     }
                 }
             }
-        }
-        // Only an uncaptured parameter's bit is queried. Taint grows
-        // monotonically, so later rounds cannot make one private again.
-        if captured == active {
-            return (Vec::new(), u32::MAX);
-        }
-        if !again {
-            break;
+            InstData::CallIndirect { sig, callee, args } => {
+                let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
+                *captured |= t(taint, callee);
+                for (j, &a) in f.list(args).iter().enumerate() {
+                    if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
+                        *captured |= t(taint, a);
+                    }
+                }
+            }
+            InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
+                f.for_each_dest(i, |bc| {
+                    let ps = f.block_params(bc.block);
+                    for (k, &a) in f.list(bc.args).iter().enumerate() {
+                        let ta = taint[f.resolve(a).index()];
+                        let Some(&pv) = ps.get(k) else { continue };
+                        if ta & !taint[pv.index()] != 0 {
+                            taint[pv.index()] |= ta;
+                            // The uses of the param were already
+                            // looked at: once more.
+                            self.again |= self.seen[bc.block.index()];
+                        }
+                    }
+                });
+            }
+            _ => {
+                if f.num_results(i) == 0 {
+                    // Any other consumer (a return aside: nothing
+                    // runs after it) is taken to keep the value.
+                    if !matches!(*d, InstData::Return { .. }) {
+                        f.for_each_arg(i, |v| *captured |= taint[f.resolve(v).index()]);
+                    }
+                    return;
+                }
+                let mut ta = 0;
+                f.for_each_arg(i, |v| ta |= taint[f.resolve(v).index()]);
+                if ta != 0 {
+                    for r in f.inst_results(i) {
+                        taint[r.index()] |= ta;
+                    }
+                }
+            }
         }
     }
-    (taint, captured)
+
+    /// The rounds after the first one (made by the caller), and the result.
+    fn finish(mut self, f: &Function, rpo: &[Block]) -> (Vec<u32>, u32) {
+        for round in 0.. {
+            if round == 8 {
+                return (Vec::new(), u32::MAX);
+            }
+            if round > 0 {
+                self.again = false;
+                self.captured = 0;
+                self.seen.iter_mut().for_each(|s| *s = false);
+                for &b in rpo {
+                    self.block_start(b);
+                    for &i in f.block_insts(b) {
+                        self.inst(f, i, f.inst(i));
+                    }
+                }
+            }
+            // Only an uncaptured parameter's bit is queried. Taint grows
+            // monotonically, so later rounds cannot make one private again.
+            if self.captured == self.active {
+                return (Vec::new(), u32::MAX);
+            }
+            if !self.again {
+                break;
+            }
+        }
+        (self.taint, self.captured)
+    }
 }
 
 struct SlotFacts {
@@ -832,6 +923,8 @@ struct SlotFacts {
     /// See [`slot_objects`]; empty when `slot_of` says it all.
     object: Vec<StackSlot>,
     fresh: Vec<(Value, u32, Block)>,
+    /// Definition numbers when `fresh` is not empty (see `AliasInfo::seq`).
+    seq: Vec<(u32, Block)>,
 }
 
 /// The slot each value points into, also through dynamic offsets, `select`s
@@ -855,9 +948,11 @@ fn slot_objects(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (Ve
     let mut obj = vec![NONE; f.values.len()];
     let entry = rpo.first().copied();
     // The slot of the result of an instruction that carries an address.
-    let carried = |obj: &[StackSlot], i: Inst| -> Option<StackSlot> {
+    #[inline(always)]
+    fn carried(f: &Function, obj: &[StackSlot], d: &InstData) -> Option<StackSlot> {
+        const NONE: StackSlot = StackSlot::INVALID;
         let of = |v: Value| obj[f.resolve(v).index()];
-        Some(match *f.inst(i) {
+        Some(match *d {
             InstData::StackAddr { slot, .. } => slot,
             InstData::Unary { op: UnaryOp::NonNull, arg, .. } => of(arg),
             InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => match (of(x), of(y)) {
@@ -872,22 +967,21 @@ fn slot_objects(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (Ve
             InstData::Select { .. } => NONE,
             _ => return None,
         })
-    };
+    }
     for _ in 0..4 {
         let mut again = false;
         for &b in rpo {
             for &i in f.block_insts(b) {
-                if let Some(s) = carried(&obj, i)
+                if let Some(s) = carried(f, &obj, f.inst(i))
                     && s.is_valid()
                 {
                     obj[f.first_result(i).index()] = s;
                 }
             }
             let Some(t) = f.terminator(b) else { continue };
-            for e in 0..crate::util::num_edges(f, t) {
-                let bc = crate::util::edge(f, t, e);
+            f.for_each_dest(t, |bc| {
                 if Some(bc.block) == entry {
-                    continue;
+                    return;
                 }
                 for (&p, &a) in f.block_params(bc.block).iter().zip(f.list(bc.args)) {
                     let s = obj[f.resolve(a).index()];
@@ -896,7 +990,7 @@ fn slot_objects(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (Ve
                         again = true;
                     }
                 }
-            }
+            });
         }
         if !again {
             break;
@@ -921,7 +1015,7 @@ fn slot_objects(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (Ve
                 InstData::Unary { op: UnaryOp::NonNull, .. } | InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } | InstData::Select { .. } => {
                     // (The result may have been replaced by another value.)
                     let r = obj[f.first_result(i).index()];
-                    let expected = carried(&obj, i).unwrap_or(NONE);
+                    let expected = carried(f, &obj, f.inst(i)).unwrap_or(NONE);
                     let difference = matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Isub, args: [x, y] } if of(x) == of(y));
                     if r != expected || (!expected.is_valid() && !difference) {
                         cap(r);
@@ -967,8 +1061,7 @@ fn slot_objects(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (Ve
                     if let InstData::Brif { cond: v, .. } | InstData::Switch { arg: v, .. } = *f.inst(i) {
                         cap(of(v));
                     }
-                    for e in 0..crate::util::num_edges(f, i) {
-                        let bc = crate::util::edge(f, i, e);
+                    f.for_each_dest(i, |bc| {
                         let ps = f.block_params(bc.block);
                         for (k, &a) in f.list(bc.args).iter().enumerate() {
                             let (s, r) = (of(a), ps.get(k).map_or(NONE, |p| obj[p.index()]));
@@ -977,7 +1070,7 @@ fn slot_objects(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (Ve
                                 cap(r);
                             }
                         }
-                    }
+                    });
                 }
                 _ => f.for_each_arg(i, |v| cap(of(v))),
             }
@@ -993,129 +1086,221 @@ fn slot_objects(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (Ve
 /// are the same with and without function attributes (`cx`). Which slots
 /// are captured is only worked out with `captures`.
 fn slot_facts(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>, captures: bool) -> SlotFacts {
-    let mut escaped = BitSet::new(f.slots.len());
-    let mut captured = BitSet::new(f.slots.len());
-    let mut fresh: Vec<(Value, u32, Block)> = Vec::new();
-    // Definition number of the instruction at hand: one per block, then
-    // one per instruction (the same count as for `seq` below).
-    let mut n = 0u32;
-    let mut slot_of = vec![StackSlot::INVALID; f.values.len()];
-    if f.slots.is_empty() {
-        // No operand can derive from a stack slot. Allocation results still
-        // need their original definition numbers for fresh_apart.
-        if let Some(cx) = cx {
-            for &b in rpo {
+    let mut w = SlotWalk::new(f, cx);
+    if w.walks() {
+        for &b in rpo {
+            w.block_start(f, b);
+            for &i in f.block_insts(b) {
+                w.inst(f, rpo, b, i, f.inst(i));
+            }
+        }
+    }
+    w.finish(f, rpo, captures)
+}
+
+/// The walk of [`slot_facts`], one block and instruction at a time, so that
+/// [`AliasInfo::compute_with_order_cx`] can make it along with the others.
+struct SlotWalk<'a> {
+    cx: Option<&'a crate::PassCtx<'a>>,
+    escaped: BitSet,
+    captured: BitSet,
+    /// Slots that only the arithmetic on their address captured so far, and
+    /// those that something else did.
+    soft: BitSet,
+    slot_of: Vec<StackSlot>,
+    fresh: Vec<(Value, u32, Block)>,
+    /// The definition numbers (`AliasInfo::seq`), from the first
+    /// allocation call on: empty until then.
+    seq: Vec<(u32, Block)>,
+    has_slots: bool,
+    /// Definition number of the instruction at hand: one per block, then
+    /// one per instruction (the same count as for `seq`).
+    n: u32,
+    /// The blocks of the walk started so far.
+    walked: usize,
+}
+
+impl<'a> SlotWalk<'a> {
+    fn new(f: &Function, cx: Option<&'a crate::PassCtx<'a>>) -> SlotWalk<'a> {
+        SlotWalk {
+            cx,
+            escaped: BitSet::new(f.slots.len()),
+            captured: BitSet::new(f.slots.len()),
+            soft: BitSet::new(f.slots.len()),
+            slot_of: vec![StackSlot::INVALID; f.values.len()],
+            fresh: Vec::new(),
+            seq: Vec::new(),
+            has_slots: !f.slots.is_empty(),
+            n: 0,
+            walked: 0,
+        }
+    }
+
+    /// Whether there is anything to walk for: some slot, or (with function
+    /// attributes) allocation calls, whose results still need their
+    /// definition numbers for `fresh_apart`.
+    #[inline]
+    fn walks(&self) -> bool {
+        self.has_slots || self.cx.is_some()
+    }
+
+    #[inline(always)]
+    fn block_start(&mut self, f: &Function, b: Block) {
+        self.n += 1;
+        self.walked += 1;
+        if !self.seq.is_empty() {
+            for &p in f.block_params(b) {
+                self.seq[p.index()] = (self.n, b);
+            }
+        }
+    }
+
+    /// Fills `seq` for the walk so far, up to instruction `upto` (the one
+    /// at hand), when the first allocation call turns up: later
+    /// definitions are numbered as they come.
+    #[cold]
+    fn backfill(f: &Function, rpo: &[Block], walked: usize, upto: Inst, seq: &mut Vec<(u32, Block)>) {
+        *seq = vec![(0, Block::INVALID); f.values.len()];
+        let mut n = 0u32;
+        for &b in &rpo[..walked] {
+            n += 1;
+            for &p in f.block_params(b) {
+                seq[p.index()] = (n, b);
+            }
+            for &i in f.block_insts(b) {
                 n += 1;
-                for &i in f.block_insts(b) {
-                    n += 1;
-                    if let InstData::Call { callee, .. } = *f.inst(i)
-                        && f.num_results(i) == 1
-                        && crate::fnattr::summary_of(cx, callee).is_some_and(|s| s.ret_fresh)
-                    {
-                        fresh.push((f.first_result(i), n, b));
-                    }
+                for r in f.inst_results(i) {
+                    seq[r.index()] = (n, b);
+                }
+                if i == upto {
+                    return;
                 }
             }
         }
-        return SlotFacts { escaped, captured, slot_of, object: Vec::new(), fresh };
     }
-    // Slots that only the arithmetic on their address captured so far, and
-    // those that something else did.
-    let mut soft = BitSet::new(f.slots.len());
-    let derived = |slot_of: &[StackSlot], v: Value| -> Option<StackSlot> {
-        let s = slot_of[f.resolve(v).index()];
-        s.is_valid().then_some(s)
-    };
-    for &b in rpo {
-        n += 1;
-        for &i in f.block_insts(b) {
-            n += 1;
-            let mut esc = |slot_of: &[StackSlot], v: Value| {
+
+    #[inline(always)]
+    fn inst(&mut self, f: &Function, rpo: &[Block], b: Block, i: Inst, d: &InstData) {
+        self.n += 1;
+        let n = self.n;
+        if !self.seq.is_empty() {
+            for r in f.inst_results(i) {
+                self.seq[r.index()] = (n, b);
+            }
+        }
+        if !self.has_slots {
+            // No operand can derive from a stack slot.
+            if let Some(cx) = self.cx
+                && let InstData::Call { callee, .. } = *d
+                && f.num_results(i) == 1
+                && crate::fnattr::summary_of(cx, callee).is_some_and(|s| s.ret_fresh)
+            {
+                if self.seq.is_empty() {
+                    Self::backfill(f, rpo, self.walked, i, &mut self.seq);
+                }
+                self.fresh.push((f.first_result(i), n, b));
+            }
+            return;
+        }
+        let SlotWalk { cx, escaped, captured, soft, slot_of, fresh, seq, walked, .. } = self;
+        let cx = *cx;
+        let derived = |slot_of: &[StackSlot], v: Value| -> Option<StackSlot> {
+            let s = slot_of[f.resolve(v).index()];
+            s.is_valid().then_some(s)
+        };
+        let mut esc = |slot_of: &[StackSlot], v: Value| {
+            if let Some(s) = derived(slot_of, v) {
+                escaped.insert(s.index());
+                captured.insert(s.index());
+            }
+        };
+        match *d {
+            InstData::Call { callee, args } if cx.is_some() => {
+                let cx = cx.unwrap();
+                // Nothing of this function runs after a call that
+                // does not return: it keeps no pointer that matters.
+                // (Unless it unwinds: the cleanup code then runs.)
+                let noreturn = crate::fnattr::ignores_noreturn_call(cx.decls, callee);
+                let s = crate::fnattr::summary_of(cx, callee);
+                if s.is_some_and(|s| s.ret_fresh) && f.num_results(i) == 1 {
+                    if seq.is_empty() {
+                        Self::backfill(f, rpo, *walked, i, seq);
+                    }
+                    fresh.push((f.first_result(i), n, b));
+                }
+                for (j, &a) in f.list(args).iter().enumerate() {
+                    if let Some(sl) = derived(slot_of, a) {
+                        escaped.insert(sl.index());
+                        if !noreturn && !s.is_some_and(|s| s.arg_nocapture(j)) {
+                            captured.insert(sl.index());
+                        }
+                    }
+                }
+            }
+            InstData::StackAddr { slot, .. } => slot_of[f.first_result(i).index()] = slot,
+            InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [x, y] } => {
+                match (derived(slot_of, x), derived(slot_of, y)) {
+                    (Some(s), None) if is_iconst(f, y) => slot_of[f.first_result(i).index()] = s,
+                    (None, Some(s)) if matches!(d, InstData::Binary { op: BinaryOp::Iadd, .. }) && is_iconst(f, x) => {
+                        slot_of[f.first_result(i).index()] = s
+                    }
+                    (sx, sy) => {
+                        for s in sx.into_iter().chain(sy) {
+                            escaped.insert(s.index());
+                            soft.insert(s.index());
+                        }
+                    }
+                }
+            }
+            InstData::CallIndirect { sig, callee, args } if cx.is_some() => {
+                // The ABI alone says what the return slot and
+                // by-reference values are used for.
+                let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
+                esc(slot_of, callee);
+                for (j, &a) in f.list(args).iter().enumerate() {
+                    if let Some(sl) = derived(slot_of, a) {
+                        escaped.insert(sl.index());
+                        if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
+                            captured.insert(sl.index());
+                        }
+                    }
+                }
+            }
+            InstData::Load { .. } | InstData::AtomicLoad { .. } => {}
+            InstData::Store { value, .. } | InstData::AtomicStore { value, .. } => esc(slot_of, value),
+            InstData::AtomicRmw { value, .. } => esc(slot_of, value),
+            InstData::AtomicCas { expected, replacement, .. } => {
+                esc(slot_of, expected);
+                esc(slot_of, replacement);
+            }
+            InstData::MemOp { args, .. } => esc(slot_of, args[2]),
+            InstData::Unary { op: UnaryOp::NonNull, .. }
+            | InstData::Select { .. }
+            | InstData::Icmp { .. }
+            | InstData::Jump { .. }
+            | InstData::Brif { .. }
+            | InstData::Switch { .. }
+            | InstData::Invoke { .. } => f.for_each_arg(i, |v| {
                 if let Some(s) = derived(slot_of, v) {
                     escaped.insert(s.index());
-                    captured.insert(s.index());
+                    soft.insert(s.index());
                 }
-            };
-            match *f.inst(i) {
-                InstData::Call { callee, args } if cx.is_some() => {
-                    let cx = cx.unwrap();
-                    // Nothing of this function runs after a call that
-                    // does not return: it keeps no pointer that matters.
-                    // (Unless it unwinds: the cleanup code then runs.)
-                    let noreturn = crate::fnattr::ignores_noreturn_call(cx.decls, callee);
-                    let s = crate::fnattr::summary_of(cx, callee);
-                    if s.is_some_and(|s| s.ret_fresh) && f.num_results(i) == 1 {
-                        fresh.push((f.first_result(i), n, b));
-                    }
-                    for (j, &a) in f.list(args).iter().enumerate() {
-                        if let Some(sl) = derived(&slot_of, a) {
-                            escaped.insert(sl.index());
-                            if !noreturn && !s.is_some_and(|s| s.arg_nocapture(j)) {
-                                captured.insert(sl.index());
-                            }
-                        }
-                    }
-                }
-                InstData::StackAddr { slot, .. } => slot_of[f.first_result(i).index()] = slot,
-                InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [x, y] } => {
-                    match (derived(&slot_of, x), derived(&slot_of, y)) {
-                        (Some(s), None) if iconst_of(f, y).is_some() => slot_of[f.first_result(i).index()] = s,
-                        (None, Some(s)) if matches!(f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. }) && iconst_of(f, x).is_some() => {
-                            slot_of[f.first_result(i).index()] = s
-                        }
-                        (sx, sy) => {
-                            for s in sx.into_iter().chain(sy) {
-                                escaped.insert(s.index());
-                                soft.insert(s.index());
-                            }
-                        }
-                    }
-                }
-                InstData::CallIndirect { sig, callee, args } if cx.is_some() => {
-                    // The ABI alone says what the return slot and
-                    // by-reference values are used for.
-                    let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
-                    esc(&slot_of, callee);
-                    for (j, &a) in f.list(args).iter().enumerate() {
-                        if let Some(sl) = derived(&slot_of, a) {
-                            escaped.insert(sl.index());
-                            if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
-                                captured.insert(sl.index());
-                            }
-                        }
-                    }
-                }
-                InstData::Load { .. } | InstData::AtomicLoad { .. } => {}
-                InstData::Store { value, .. } | InstData::AtomicStore { value, .. } => esc(&slot_of, value),
-                InstData::AtomicRmw { value, .. } => esc(&slot_of, value),
-                InstData::AtomicCas { expected, replacement, .. } => {
-                    esc(&slot_of, expected);
-                    esc(&slot_of, replacement);
-                }
-                InstData::MemOp { args, .. } => esc(&slot_of, args[2]),
-                InstData::Unary { op: UnaryOp::NonNull, .. }
-                | InstData::Select { .. }
-                | InstData::Icmp { .. }
-                | InstData::Jump { .. }
-                | InstData::Brif { .. }
-                | InstData::Switch { .. }
-                | InstData::Invoke { .. } => f.for_each_arg(i, |v| {
-                    if let Some(s) = derived(&slot_of, v) {
-                        escaped.insert(s.index());
-                        soft.insert(s.index());
-                    }
-                }),
-                _ => f.for_each_arg(i, |v| esc(&slot_of, v)),
-            }
+            }),
+            _ => f.for_each_arg(i, |v| esc(slot_of, v)),
         }
     }
-    // Where the arithmetic is all there is, follow its results.
-    let mut object = Vec::new();
-    if captures && soft.iter().any(|s| !captured.contains(s)) {
-        (object, captured) = slot_objects(f, rpo, cx);
+
+    fn finish(self, f: &Function, rpo: &[Block], captures: bool) -> SlotFacts {
+        let SlotWalk { cx, escaped, mut captured, soft, slot_of, fresh, seq, .. } = self;
+        // Where the arithmetic is all there is, follow its results.
+        let mut object = Vec::new();
+        if captures && !f.slots.is_empty() && soft.iter().any(|s| !captured.contains(s)) {
+            (object, captured) = slot_objects(f, rpo, cx);
+        }
+        SlotFacts { escaped, captured, slot_of, object, fresh, seq }
     }
-    SlotFacts { escaped, captured, slot_of, object, fresh }
 }
+
 
 /// Per-function alias facts.
 #[derive(PartialEq)]
@@ -1134,12 +1319,12 @@ pub struct AliasInfo {
     /// Like `slot_of`, through dynamic offsets and joins as well; empty if
     /// that adds nothing (see [`slot_objects`]).
     object: Vec<StackSlot>,
-    /// Bounded dynamic addresses (see [`spans`]).
+    /// Bounded dynamic addresses (see [`SpanWalk`]).
     spans: Spans,
-    /// `noalias` param root of each value (see `noalias_roots`).
+    /// `noalias` param root of each value (see [`RootWalk`]).
     root: Vec<u32>,
     /// Per value, the `noalias` params it may be computed from, and the
-    /// params the function may keep (see `noalias_taint`); the bit of a
+    /// params the function may keep (see [`TaintWalk`]); the bit of a
     /// param is its position in `noalias_args`.
     taint: Vec<u32>,
     kept: u32,
@@ -1283,31 +1468,59 @@ impl AliasInfo {
 
     fn compute_lb(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>, lb: bool) -> AliasInfo {
         let cx = cx.filter(|c| c.attrs.is_some());
-        let SlotFacts { escaped, captured, slot_of, object, mut fresh } = slot_facts(f, rpo, cx, true);
-        // Definition numbers, only if they will be asked for.
-        let mut seq: Vec<(u32, Block)> = Vec::new();
-        if !fresh.is_empty() {
-            fresh.sort_unstable_by_key(|x| x.0);
-            seq = vec![(0, Block::INVALID); f.values.len()];
-            let mut n = 0u32;
-            for &b in rpo {
-                n += 1;
-                for &p in f.block_params(b) {
-                    seq[p.index()] = (n, b);
+        // The first walks of `slot_facts`, `RootWalk`, `TaintWalk` and
+        // `SpanWalk` are made as one: each instruction is read once.
+        let mut slots = SlotWalk::new(f, cx);
+        let slot_walk = slots.walks();
+        let mut roots = RootWalk::new(f);
+        let mut taint = if f.noalias_args.is_empty() { Err((Vec::new(), u32::MAX)) } else { TaintWalk::new(f, rpo, cx) };
+        let mut span = SpanWalk::new(f, rpo);
+        for &b in rpo {
+            if slot_walk {
+                slots.block_start(f, b);
+            }
+            if let Ok(t) = &mut taint {
+                t.block_start(b);
+            }
+            span.block_start(f, b);
+            for &i in f.block_insts(b) {
+                let d = f.inst(i);
+                if slot_walk {
+                    slots.inst(f, rpo, b, i, d);
                 }
-                for &i in f.block_insts(b) {
-                    n += 1;
-                    for r in f.inst_results(i) {
-                        seq[r.index()] = (n, b);
+                if let Ok(r) = &mut roots {
+                    r.inst(f, i, d);
+                }
+                if let Ok(t) = &mut taint {
+                    t.inst(f, i, d);
+                    // Every param is kept: so much for the taints (see
+                    // `TaintWalk::finish`), the rest of the walk is moot.
+                    if t.captured == t.active {
+                        taint = Err((Vec::new(), u32::MAX));
                     }
                 }
+                span.inst(f, i, d);
             }
+            if let Ok(r) = &mut roots {
+                r.block_end(f, b);
+            }
+            span.block_end(f, b);
         }
-        let root = noalias_roots(f, rpo);
-        let (taint, kept) = if f.noalias_args.is_empty() { (Vec::new(), u32::MAX) } else { noalias_taint(f, rpo, cx) };
+        let SlotFacts { escaped, captured, slot_of, object, mut fresh, seq } = slots.finish(f, rpo, true);
+        // (Definition numbers, only if they will be asked for: `seq` is
+        // empty otherwise.)
+        fresh.sort_unstable_by_key(|x| x.0);
+        let root = match roots {
+            Ok(w) => w.finish(f, rpo),
+            Err(root) => root,
+        };
+        let (taint, kept) = match taint {
+            Ok(w) => w.finish(f, rpo),
+            Err(r) => r,
+        };
         let root_bit = if taint.is_empty() { Vec::new() } else { f.noalias_args.iter().take(32).enumerate().map(|(k, &i)| (i, 1u32 << k)).collect() };
         let lb = if lb || crate::options().alias_lb_eager { lower_bounds(f, rpo) } else { LowerBounds::default() };
-        let spans = spans(f, rpo);
+        let spans = span.spans;
         AliasInfo { escaped, captured, slot_of, object, spans, root, taint, kept, root_bit, fresh, seq, entry: rpo.first().copied().unwrap_or(Block::INVALID), lb }
     }
 
