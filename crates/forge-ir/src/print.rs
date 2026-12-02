@@ -31,7 +31,7 @@ fn write_sig(s: &mut String, sig: &Signature) {
         if i > 0 {
             s.push_str(", ");
         }
-        if sig.variadic_from == Some(i as u16) {
+        if sig.variadic_from.map(usize::from) == Some(i) {
             s.push_str("... ");
         }
         write_param(s, p);

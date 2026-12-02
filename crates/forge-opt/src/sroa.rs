@@ -47,10 +47,14 @@ const MAX_STORE_BACKS_PER_INST: usize = 16;
 
 /// Block params are indexed by `u16`: each promoted variable may add one
 /// param to a join block, so the promoted variables of a function plus the
-/// params a block already has must stay within `u16::MAX`. Past that, the
-/// remaining slots stay in memory.
+/// params a block already has must stay within the `u16::MAX + 1` indices
+/// `u16` can address. Past that, the remaining slots stay in memory.
 fn fits_param_budget(existing_max: usize, promoted: usize, new: usize) -> bool {
-    existing_max + promoted + new <= u16::MAX as usize
+    const MAX_PARAMS: usize = u16::MAX as usize + 1;
+    existing_max
+        .checked_add(promoted)
+        .and_then(|n| n.checked_add(new))
+        .is_some_and(|n| n <= MAX_PARAMS)
 }
 
 const MAX_SLOT_STORE_BACKS: usize = 32;
@@ -1107,10 +1111,12 @@ mod tests {
     #[test]
     fn param_budget_keeps_slots_in_memory_near_u16_max() {
         assert!(fits_param_budget(0, 0, 4));
-        assert!(fits_param_budget(u16::MAX as usize - 4, 0, 4));
-        assert!(!fits_param_budget(u16::MAX as usize - 3, 0, 4));
-        assert!(!fits_param_budget(u16::MAX as usize, 0, 1));
-        assert!(!fits_param_budget(10, u16::MAX as usize - 10, 1));
+        assert!(fits_param_budget(u16::MAX as usize - 3, 0, 4)); // 65_536
+        assert!(!fits_param_budget(u16::MAX as usize - 2, 0, 4)); // 65_537
+        assert!(fits_param_budget(u16::MAX as usize, 0, 1));
+        assert!(!fits_param_budget(u16::MAX as usize + 1, 0, 1));
+        assert!(!fits_param_budget(10, u16::MAX as usize - 9, 1));
+        assert!(!fits_param_budget(usize::MAX, 1, 1));
     }
 
     fn scalarize(src: &str) -> (Module, Module, FuncId) {

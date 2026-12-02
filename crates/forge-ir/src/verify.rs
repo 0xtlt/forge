@@ -73,7 +73,10 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
     }
     for &b in &f.layout {
         for (pi, &p) in f.block_params(b).iter().enumerate() {
-            if f.values[p.index()].def != ValueDef::Param(b, pi as u16) {
+            let Ok(pi16) = u16::try_from(pi) else {
+                return err(format!("{b}: param {pi} exceeds the u16 param index range"));
+            };
+            if f.values[p.index()].def != ValueDef::Param(b, pi16) {
                 return err(format!("{p} is not param {pi} of {b}"));
             }
         }
@@ -187,7 +190,7 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                 InstData::AtomicCas { ty, addr, expected, replacement, .. } => {
                     (t(addr) != Type::PTR || t(expected) != ty || t(replacement) != ty).then(|| "atomic_cas types".into())
                 }
-                InstData::VariadicStart => (f.sig.variadic_from != Some(f.sig.params.len() as u16))
+                InstData::VariadicStart => (f.sig.variadic_from.map(usize::from) != Some(f.sig.params.len()))
                     .then(|| "variadic_start requires a variadic function definition".into()),
                 InstData::StackAddr { slot, .. } => (slot.index() >= f.slots.len()).then(|| "bad stack slot".into()),
                 InstData::MemOp { kind, args } => {
