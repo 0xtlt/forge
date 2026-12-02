@@ -33,6 +33,7 @@ use crate::inst::*;
 use crate::lower::LowerCtx;
 use crate::regs::*;
 
+mod sched;
 mod value_tables;
 
 const NONE: u32 = u32::MAX;
@@ -135,6 +136,8 @@ pub struct EmitCtx {
     code: Vec<u8>,
     slot_off: Vec<u32>,
     dce_uses: Vec<u32>,
+    /// Scratch of the pre-allocation scheduler.
+    sched: sched::Scratch,
     /// vreg -> index of its constant-materializing definition (or NONE).
     remat_def: Vec<u32>,
     /// vreg -> it is an integer constant read only as a block argument of
@@ -389,6 +392,16 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         }
     }
     machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool);
+    if sched::enabled() {
+        // Blocks of a loop that are not cold (the lowering's own blocks,
+        // such as edge moves, are left alone).
+        ec.scratch_bool.clear();
+        ec.scratch_bool.extend(lc.mblocks.iter().map(|mb| {
+            !lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false)
+                && lc.order.get(mb.id as usize).and_then(|b| lc.loop_of.get(b.index())).is_some_and(|&l| l != NONE)
+        }));
+        sched::schedule(&mut lc.insts, &lc.mblocks, &ec.scratch_bool, &ec.dce_uses, &lc.vreg_class, &mut ec.sched);
+    }
     build_ra_func(lc, ec)?;
     ec.regalloc.run(&ec.ra, env, &mut ec.ra_out).map_err(CodegenError::RegAlloc)?;
     // Rewrite virtual registers.

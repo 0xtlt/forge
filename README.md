@@ -48,7 +48,11 @@ the block order put it instead of moving right after the jump),
 `FORGE_NO_CCMP_GUARD=1` (AArch64:
 a loop guard split over two blocks keeps its own compare and branch instead
 of becoming a `ccmp` at the latch; the two branches around one compare that
-were already fused still are).
+were already fused still are),
+`FORGE_NO_INT_SCHED=1` (AArch64:
+loads and multiplies of hot loop blocks are no longer moved up ahead of
+the instructions they do not depend on before register allocation, see
+`crates/forge-aarch64/src/emit/sched.rs`).
 
 ### Cross-compile for Apple Arm64
 
