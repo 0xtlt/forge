@@ -793,6 +793,9 @@ impl Tables {
         reset(&mut t.const_rel, 1024);
         reset(&mut t.upper, 1024);
         t.spare.truncate(64);
+        if t.spare.capacity() > 128 {
+            t.spare.shrink_to(64);
+        }
         for v in &mut t.spare {
             v.clear();
         }
