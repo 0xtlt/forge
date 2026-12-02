@@ -33,6 +33,7 @@ use crate::inst::*;
 use crate::lower::LowerCtx;
 use crate::regs::*;
 
+mod edge_hoist;
 mod sched;
 mod value_tables;
 
@@ -423,6 +424,16 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     fold_result_copies(lc, &mut ec.ra_out.edits);
     let frame = layout_frame(lc, ec, f);
     compute_forwarding(lc, ec);
+    // Moves of edge blocks into the branches before them; the blocks no
+    // branch goes to any more are then skipped.
+    if edge_hoist::enabled() {
+        let mut dropped = Vec::new();
+        // (`add_imm` needs x16 from 16 MB on.)
+        let small = u64::from(frame.locals) + u64::from(frame.cs_size) + u64::from(frame.realign) < 1 << 24;
+        if edge_hoist::hoist(lc, &ec.forward, &mut ec.ra_out.edits, &ec.remat_def, &ec.arg_only, small, &mut dropped) > 0 {
+            edge_hoist::drop_blocks(&mut ec.forward, &dropped);
+        }
+    }
     // 0: short branches; 2: every conditional branch long.
     let mut long = 0u8;
     // A function of 32 KB to 1 MB: the bit tests (by `Emitter::at`) out
