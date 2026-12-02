@@ -33,6 +33,7 @@ use crate::inst::*;
 use crate::lower::LowerCtx;
 use crate::regs::*;
 
+mod edge_csel;
 mod edge_hoist;
 mod sched;
 mod value_tables;
@@ -139,6 +140,8 @@ pub struct EmitCtx {
     dce_uses: Vec<u32>,
     /// Scratch of the pre-allocation scheduler.
     sched: sched::Scratch,
+    /// Selects before conditional branches (see `edge_csel`), by gap.
+    selects: Vec<edge_csel::Select>,
     /// vreg -> index of its constant-materializing definition (or NONE).
     remat_def: Vec<u32>,
     /// vreg -> it is an integer constant read only as a block argument of
@@ -243,6 +246,8 @@ struct Emitter<'a> {
     relocs: &'a mut Vec<Reloc>,
     frame: &'a Frame,
     slot_off: &'a [u32],
+    /// Selects emitted before conditional branches, by gap.
+    selects: &'a [edge_csel::Select],
     /// Every conditional branch hops over a `b` to its target.
     long_branches: bool,
     /// The bit tests that do, by [`Emitter::at`] (sorted): those out of
@@ -432,6 +437,15 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             edge_hoist::drop_blocks(&mut ec.forward, &dropped);
         }
     }
+    // Moves of edge blocks whose registers are live on the branch's other
+    // side: selects before the branch.
+    ec.selects.clear();
+    if edge_csel::enabled() {
+        let mut dropped = Vec::new();
+        if edge_csel::convert(lc, &ec.forward, &mut ec.ra_out.edits, &ec.remat_def, &ec.arg_only, &ec.slot_off, &mut dropped, &mut ec.selects) > 0 {
+            edge_hoist::drop_blocks(&mut ec.forward, &dropped);
+        }
+    }
     // 0: short branches; 2: every conditional branch long.
     let mut long = 0u8;
     // A function of 32 KB to 1 MB: the bit tests (by `Emitter::at`) out
@@ -474,6 +488,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             relocs: &mut ec.relocs,
             frame: &frame,
             slot_off: &slot_off,
+            selects: &ec.selects,
             long_branches: long == 2,
             far_tests: &far_tests,
             jt_wide: &jt_wide,
@@ -2921,7 +2936,9 @@ fn lc_is_merged(direct: &[u32], t: usize) -> bool {
 /// A block that is only a test (a conditional branch, or a compare and
 /// one, with no moves in it) that `emit_body` copies into a jump to it
 /// when one of its sides comes next: its sides and its length.
-fn copyable_test(lc: &LowerCtx, forward: &[u32], edits: &[Edit], index_of: &[u32], t: u32) -> Option<(u32, u32, u32)> {
+fn copyable_test(
+    lc: &LowerCtx, forward: &[u32], edits: &[Edit], index_of: &[u32], t: u32, selects: &[edge_csel::Select],
+) -> Option<(u32, u32, u32)> {
     let ti = *index_of.get(t as usize)?;
     if ti == NONE {
         return None;
@@ -2934,7 +2951,8 @@ fn copyable_test(lc: &LowerCtx, forward: &[u32], edits: &[Edit], index_of: &[u32
     let MInst::CondBr { taken, not_taken, .. } = lc.insts[tb.end as usize - 1] else { return None };
     let (a, b) = (forward[taken as usize], forward[not_taken as usize]);
     let k = edits.partition_point(|e| e.gap < tb.start);
-    (a != b && !(k < edits.len() && edits[k].gap < tb.end)).then_some((a, b, n))
+    // (Selects before the branch are not copied with it.)
+    (a != b && !(k < edits.len() && edits[k].gap < tb.end) && !edge_csel::has_selects(selects, tb.end - 1)).then_some((a, b, n))
 }
 
 /// Place an edge block (its moves and a jump) right before its target,
@@ -2953,7 +2971,9 @@ fn copyable_test(lc: &LowerCtx, forward: &[u32], edits: &[Edit], index_of: &[u32
 /// It only looks at blocks that are emitted (`forward` is resolved).
 /// Loops stay contiguous, hot code stays apart from cold code, and targets
 /// of jump tables stay within the reach of their entries.
-fn place_edge_blocks(lc: &LowerCtx, forward: &[u32], edits: &[Edit], live: &mut Vec<usize>, repair: bool) {
+fn place_edge_blocks(
+    lc: &LowerCtx, forward: &[u32], edits: &[Edit], selects: &[edge_csel::Select], live: &mut Vec<usize>, repair: bool,
+) {
     let main = lc.order.len();
     if live.len() < 4 || (lc.mblocks.len() == main && !repair) {
         return;
@@ -3070,7 +3090,7 @@ fn place_edge_blocks(lc: &LowerCtx, forward: &[u32], edits: &[Edit], live: &mut 
         moved = true;
     }
     if repair {
-        moved |= repair_fallthroughs(lc, forward, edits, live[0], &index_of, &fixed, &owner, &mut next, &mut prev);
+        moved |= repair_fallthroughs(lc, forward, edits, selects, live[0], &index_of, &fixed, &owner, &mut next, &mut prev);
     }
     if moved {
         let mut at = live[0] as u32;
@@ -3110,6 +3130,7 @@ fn repair_fallthroughs(
     lc: &LowerCtx,
     forward: &[u32],
     edits: &[Edit],
+    selects: &[edge_csel::Select],
     entry: usize,
     index_of: &[u32],
     fixed: &[bool],
@@ -3135,7 +3156,7 @@ fn repair_fallthroughs(
         (mb.end > mb.start).then(|| lc.insts[mb.end as usize - 1])
     };
     let id_at = |li: u32| if li == NONE { NONE } else { lc.mblocks[li as usize].id };
-    let test = |id: u32| copyable_test(lc, forward, edits, index_of, id);
+    let test = |id: u32| copyable_test(lc, forward, edits, index_of, id, selects);
     // The instructions that end `a` when `b` comes next (fewest, most):
     // a jump to `b` goes, one to a test copied there becomes the test.
     let cost = |a: u32, b: u32| {
@@ -3293,7 +3314,8 @@ fn emit_body(
     live.clear();
     let _ = nb;
     live.extend(lc.emit_seq.iter().map(|&li| li as usize).filter(|&li| li == 0 || forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id));
-    place_edge_blocks(lc, forward, edits, live, fallthrough_repair());
+    let selects = em.selects;
+    place_edge_blocks(lc, forward, edits, selects, live, fallthrough_repair());
     // Branch predecessors of each block (after forwarding): a block entered
     // only from the block emitted before it starts with that block's flags.
     let mut npreds = vec![0u32; lc.num_mblock_ids as usize];
@@ -3332,7 +3354,7 @@ fn emit_body(
     let copied_test = |mb: &crate::lower::MBlock, next: u32| {
         let Some(&MInst::Jump { target }) = lc.insts[mb.start as usize..mb.end as usize].last() else { return None };
         let t = forward[target as usize];
-        let (a, b, _) = copyable_test(lc, forward, edits, &index_of, t).filter(|_| t != next && !long_branches)?;
+        let (a, b, _) = copyable_test(lc, forward, edits, &index_of, t, selects).filter(|_| t != next && !long_branches)?;
         (a == next || b == next).then(|| (a, b, index_of[t as usize]))
     };
     let mut tg: Vec<u32> = Vec::new();
@@ -3480,6 +3502,20 @@ fn emit_body(
                 }
                 ek += 1;
             }
+            // Selects before the branch (after the allocator's moves).
+            if i + 1 == mb.end && edge_csel::has_selects(selects, i) {
+                let k = selects.partition_point(|s| s.gap < i);
+                for s in selects[k..].iter().take_while(|s| s.gap == i) {
+                    if let edge_csel::SelSrc::Temp(t, v) = s.src {
+                        em.remat(v, Loc::Reg(t))?;
+                        em.last_cmp = None;
+                    }
+                    let mi = s.inst();
+                    em.track_flags(&mi);
+                    em.emit_inst(&mi, next, forward, &lc.jt_targets)?;
+                    em.cp_after(&mi);
+                }
+            }
             let mi = lc.insts[i as usize];
             if i == skip_at {
                 skip_at = NONE;
@@ -3549,6 +3585,7 @@ fn emit_body(
                     && skip_at == NONE
                     && bumped.is_none()
                     && edits.get(ek).is_none_or(|e| e.gap != i + 1)
+                    && !edge_csel::has_selects(selects, i + 1)
                     && let Some(br) = em.zero_test(&mi, &lc.insts[i as usize + 1])
                 {
                     em.emit_inst(&br, next, forward, &lc.jt_targets)?;
@@ -5639,7 +5676,7 @@ mod post_alloc_tests {
         };
         let place = |lc: &LowerCtx, live: &[usize]| {
             let mut live = live.to_vec();
-            place_edge_blocks(lc, &[0, 1, 2, 3, 4], &[], &mut live, false);
+            place_edge_blocks(lc, &[0, 1, 2, 3, 4], &[], &[], &mut live, false);
             live.iter().map(|&li| lc.mblocks[li].id).collect::<Vec<_>>()
         };
         let x = [br(4, 1)];
@@ -5697,7 +5734,7 @@ mod post_alloc_tests {
         };
         let place = |lc: &LowerCtx, forward: &[u32], repair: bool| {
             let mut live: Vec<usize> = (0..lc.mblocks.len()).filter(|&li| li == 0 || forward[li] == li as u32).collect();
-            place_edge_blocks(lc, forward, &[], &mut live, repair);
+            place_edge_blocks(lc, forward, &[], &[], &mut live, repair);
             live.iter().map(|&li| lc.mblocks[li].id).collect::<Vec<_>>()
         };
         let id: [u32; 5] = [0, 1, 2, 3, 4];
@@ -5779,7 +5816,7 @@ mod post_alloc_tests {
     fn placed(lc: &LowerCtx, repair: bool) -> Vec<u32> {
         let forward: Vec<u32> = (0..lc.num_mblock_ids).collect();
         let mut live: Vec<usize> = (0..lc.mblocks.len()).collect();
-        place_edge_blocks(lc, &forward, &[], &mut live, repair);
+        place_edge_blocks(lc, &forward, &[], &[], &mut live, repair);
         live.iter().map(|&li| lc.mblocks[li].id).collect()
     }
 
@@ -5816,6 +5853,7 @@ mod post_alloc_tests {
             relocs: &mut relocs,
             frame: &frame,
             slot_off: &[],
+            selects: &[],
             long_branches: false,
             far_tests: &[],
             jt_wide: &[],

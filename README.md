@@ -68,6 +68,11 @@ were already fused still are),
 block stay in it, behind a `b` to its target, instead of moving before the
 conditional branch to it when what they write is dead on the branch's other
 side, see `crates/forge-aarch64/src/emit/edge_hoist.rs`),
+`FORGE_NO_EDGE_CSEL=1` (AArch64: an edge block whose registers are live
+on the other side of the `b.cond` before it keeps its moves and `b`,
+instead of becoming `csel` / `csinc` / `csinv` before the branch, which
+then goes straight to the target; empty or `0` leaves it on, see
+`crates/forge-aarch64/src/emit/edge_csel.rs`),
 `FORGE_NO_INT_SCHED=1` (AArch64:
 loads and multiplies of hot loop blocks are no longer moved up ahead of
 the instructions they do not depend on before register allocation, see

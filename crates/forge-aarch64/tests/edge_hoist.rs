@@ -28,10 +28,13 @@ fn count(w: &[u32], f: fn(u32) -> bool) -> usize {
     w.iter().filter(|&&w| f(w)).count()
 }
 
-/// `mov x2, x3` comes before the conditional branch.
+/// `mov x2, x3` comes before the conditional branch. (A move whose
+/// register is live on the other side may become a `csel` instead: see
+/// `edge_csel.rs`.)
 fn hoisted(w: &[u32]) -> bool {
-    let at = |p: fn(u32) -> bool| w.iter().position(|&w| p(w)).unwrap();
-    at(|w| w == 0xaa03_03e2) < at(|w| is_bcond(w) || w & 0x7e00_0000 == 0x3400_0000 || w & 0x7e00_0000 == 0x3600_0000)
+    let at = |p: fn(u32) -> bool| w.iter().position(|&w| p(w));
+    let branch = at(|w| is_bcond(w) || w & 0x7e00_0000 == 0x3400_0000 || w & 0x7e00_0000 == 0x3600_0000);
+    at(|w| w == 0xaa03_03e2).is_some_and(|m| branch.is_none_or(|b| m < b))
 }
 
 /// Runs `w` on every input against `model` (Apple Arm64 only).

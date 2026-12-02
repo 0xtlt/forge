@@ -41,7 +41,7 @@ use crate::regs::*;
 
 /// At most this many moves go into the branching block (they run on both
 /// of its sides).
-const MAX_MOVES: usize = 4;
+pub(super) const MAX_MOVES: usize = 4;
 
 /// `FORGE_NO_EDGE_COPY_HOIST=1`: edge blocks keep their moves.
 pub(super) fn enabled() -> bool {
@@ -50,14 +50,14 @@ pub(super) fn enabled() -> bool {
 }
 
 #[inline]
-fn bit(p: PReg) -> u64 {
+pub(super) fn bit(p: PReg) -> u64 {
     if p.0 < 64 { 1 << p.0 } else { 0 }
 }
 
 /// Registers an instruction reads and writes (calls: also what they
 /// clobber). A raw instruction may read registers its operands do not
 /// name: it reads them all.
-fn uses_defs(mi: &MInst, infos: &[CallInfo]) -> (u64, u64) {
+pub(super) fn uses_defs(mi: &MInst, infos: &[CallInfo]) -> (u64, u64) {
     let (mut uses, mut defs) = (0u64, 0u64);
     if matches!(mi, MInst::Raw { .. }) {
         uses = !0;
@@ -84,7 +84,7 @@ fn edit_uses_defs(e: &Edit) -> (u64, u64) {
 
 /// Successors (block ids) of a block's last instruction; `None` when it is
 /// not a known terminator (then everything counts as live after it).
-fn succs(mi: &MInst, jt: &[u32], out: &mut Vec<u32>) -> Option<()> {
+pub(super) fn succs(mi: &MInst, jt: &[u32], out: &mut Vec<u32>) -> Option<()> {
     out.clear();
     match *mi {
         MInst::Jump { target } => out.push(target),
@@ -101,7 +101,7 @@ fn succs(mi: &MInst, jt: &[u32], out: &mut Vec<u32>) -> Option<()> {
 /// allocation: instructions and the allocator's edits. The landing pad of
 /// an `invoke` is reached from its call: the edits between the call and
 /// the `invoke` (and the `invoke`) only run on the normal edge.
-fn live_in(lc: &LowerCtx, edits: &[Edit], index_of: &[u32]) -> Vec<u64> {
+pub(super) fn live_in(lc: &LowerCtx, edits: &[Edit], index_of: &[u32]) -> Vec<u64> {
     let nb = lc.mblocks.len();
     let (mut gen_, mut kill) = (vec![0u64; nb], vec![0u64; nb]);
     let mut out_all = vec![false; nb];
@@ -165,25 +165,25 @@ fn live_in(lc: &LowerCtx, edits: &[Edit], index_of: &[u32]) -> Vec<u64> {
 
 /// An edge block whose moves can run elsewhere: its jump's target (raw id),
 /// the moves in order, the registers they write and read.
-struct EdgeMoves {
-    target: u32,
-    moves: smallvec::SmallVec<[Edit; MAX_MOVES]>,
-    writes: u64,
-    reads: u64,
+pub(super) struct EdgeMoves {
+    pub(super) target: u32,
+    pub(super) moves: smallvec::SmallVec<[Edit; MAX_MOVES]>,
+    pub(super) writes: u64,
+    pub(super) reads: u64,
     /// The first and last edit of the block (`edits[first..last]`).
-    edits: (usize, usize),
+    pub(super) edits: (usize, usize),
     /// Constants only passed on whose register was left alone: set after
     /// all when the target reads it (see [`EdgeMoves::finish`]).
     left: smallvec::SmallVec<[(PReg, u32); 4]>,
 }
 
 impl EdgeMoves {
-    fn empty() -> EdgeMoves {
+    pub(super) fn empty() -> EdgeMoves {
         EdgeMoves { target: 0, moves: smallvec::SmallVec::new(), writes: 0, reads: 0, edits: (0, 0), left: smallvec::SmallVec::new() }
     }
 
     /// Sets the registers of `left` that are live into the target.
-    fn finish(mut self, live_target: u64) -> Option<EdgeMoves> {
+    pub(super) fn finish(mut self, live_target: u64) -> Option<EdgeMoves> {
         for (r, v) in std::mem::take(&mut self.left) {
             if live_target & bit(r) != 0 {
                 if self.moves.len() == MAX_MOVES {
@@ -200,8 +200,8 @@ impl EdgeMoves {
 /// The constants of the function: the definition of each rematerializable
 /// vreg, whether it is only a block argument of its block, and the vreg
 /// each constant instruction defines.
-struct Consts<'a> {
-    remat_def: &'a [u32],
+pub(super) struct Consts<'a> {
+    pub(super) remat_def: &'a [u32],
     arg_only: &'a [bool],
     vreg_of: Vec<u32>,
     /// The offset of each stack slot from `sp`: a stack address moves when
@@ -210,7 +210,18 @@ struct Consts<'a> {
     slot_off: &'a [u32],
 }
 
-impl Consts<'_> {
+impl<'a> Consts<'a> {
+    pub(super) fn new(lc: &LowerCtx, remat_def: &'a [u32], arg_only: &'a [bool], slot_off: &'a [u32]) -> Consts<'a> {
+        let mut consts = Consts { remat_def, arg_only, vreg_of: Vec::new(), slot_off };
+        consts.vreg_of.resize(lc.insts.len(), NONE);
+        for (v, &d) in remat_def.iter().enumerate() {
+            if let Some(x) = consts.vreg_of.get_mut(d as usize) {
+                *x = v as u32;
+            }
+        }
+        consts
+    }
+
     /// An integer constant, or a stack address, that moves as is.
     fn movable(&self, mi: Option<&MInst>) -> bool {
         match mi {
@@ -235,7 +246,7 @@ impl Consts<'_> {
     }
 }
 
-fn edge_moves(lc: &LowerCtx, edits: &[Edit], consts: &Consts, forward: &[u32], li: usize) -> Option<EdgeMoves> {
+pub(super) fn edge_moves(lc: &LowerCtx, edits: &[Edit], consts: &Consts, forward: &[u32], li: usize) -> Option<EdgeMoves> {
     let mb = &lc.mblocks[li];
     if li == 0 || mb.end <= mb.start {
         return None;
@@ -346,13 +357,7 @@ pub(super) fn hoist(
     for (li, mb) in lc.mblocks.iter().enumerate() {
         index_of[mb.id as usize] = li as u32;
     }
-    let mut consts = Consts { remat_def, arg_only, vreg_of: Vec::new(), slot_off };
-    consts.vreg_of.resize(lc.insts.len(), NONE);
-    for (v, &d) in remat_def.iter().enumerate() {
-        if let Some(x) = consts.vreg_of.get_mut(d as usize) {
-            *x = v as u32;
-        }
-    }
+    let consts = Consts::new(lc, remat_def, arg_only, slot_off);
     let emitted = |li: usize| forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id;
     // Candidate edges: (P, taken side?, E) with E's moves.
     let mut cands: Vec<(usize, bool, usize)> = Vec::new();
@@ -449,7 +454,7 @@ pub(super) fn hoist(
             continue;
         }
         // A test that a jump may copy keeps no moves (see `copyable_test`).
-        if jumped_to[mb.id as usize] && copyable_test(lc, forward, edits, &index_of, mb.id).is_some() {
+        if jumped_to[mb.id as usize] && copyable_test(lc, forward, edits, &index_of, mb.id, &[]).is_some() {
             continue;
         }
         // Moves of a cold edge stay off a hot path, and the moves on the
