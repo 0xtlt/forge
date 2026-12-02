@@ -19,9 +19,9 @@
 //!   of the region reads counts as a flag writer, so no flag reader or
 //!   writer lands between the two, and the compare goes right after it
 //!   when it can (`alu_compare_at` folds the two);
-//! * memory: a load never crosses a store, a store never crosses a load or
-//!   another store (volatile accesses are already fenced by
-//!   `CompilerBarrier`, a region boundary);
+//! * memory: a load (a GOT address load included) never crosses a store, a
+//!   store never crosses a load or another store (volatile accesses are
+//!   already fenced by `CompilerBarrier`, a region boundary);
 //! * `add/sub rn, rn, #imm` stays after the accesses based on `rn` before
 //!   it (post-index writeback).
 //!
@@ -33,9 +33,11 @@
 //! core, against 4.7% fewer for this one). Within two bounds: an
 //! instruction moves up at most [`MAX_HOIST`] places, and the number of
 //! live values of each register bank may not exceed the peak of the
-//! original order by more than [`PRESSURE_SLACK`]. Where no candidate fits,
-//! the earliest instruction in the original order goes next, so the
-//! fallback is the original schedule. The new order is kept only when a
+//! original order by more than [`PRESSURE_SLACK`] (a result nothing reads
+//! counts only at the instruction that writes it). Where no candidate fits,
+//! the earliest instruction in the original order goes next; when that
+//! fallback still goes over the cap, the original order stays. The new
+//! order is kept only when a
 //! dual-issue in-order model of the region finishes at least
 //! [`MIN_GAIN`] cycles sooner: every change of order also changes the
 //! allocator's choices, which costs more than a cycle or two of latency on
@@ -178,9 +180,13 @@ fn node_of(mi: &MInst) -> Option<Node> {
             n.uses.extend([rn, rm]);
         }
         MInst::LoadConst { rd, .. } | MInst::StackAddr { rd, .. } => n.defs.push(rd),
-        MInst::SymbolAddr { rd, .. } => {
+        MInst::SymbolAddr { rd, got, .. } => {
             n.defs.push(rd);
             n.lat = 2;
+            // A GOT address is a load from the GOT entry.
+            if got {
+                n.mem = Some(Mem::Load);
+            }
         }
         MInst::Mov { rd, rm } => {
             n.defs.push(rd);
@@ -392,12 +398,20 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
     }
     // A value dies in the region when the region holds all its reads.
     let dies = |v: usize, region_uses: &[u32]| uses.get(v).is_some_and(|&u| u == region_uses[v]);
-    let delta = |n: &Node, remaining: &[u32], region_uses: &[u32]| -> [i32; 2] {
+    // Change of the live count across `n`, and the live count right after
+    // `n` relative to before it: a result nothing reads (the second result
+    // of an `ldp`) holds a register only there.
+    let delta = |n: &Node, remaining: &[u32], region_uses: &[u32]| -> ([i32; 2], [i32; 2]) {
         let mut d = [0i32; 2];
+        let mut dead = [0i32; 2];
         for (x, r) in n.defs.iter().enumerate() {
             if !n.defs[..x].contains(r) {
                 let v = r.as_vreg().unwrap().index();
-                d[bank(vreg_class[v])] += 1;
+                if uses.get(v) == Some(&0) {
+                    dead[bank(vreg_class[v])] += 1;
+                } else {
+                    d[bank(vreg_class[v])] += 1;
+                }
             }
         }
         for (x, r) in n.uses.iter().enumerate() {
@@ -407,15 +421,15 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
                 d[bank(vreg_class[v])] -= 1;
             }
         }
-        d
+        (d, [d[0] + dead[0], d[1] + dead[1]])
     };
     let mut cur = [0i32; 2];
     let mut limit = [0i32; 2];
     for i in 0..k {
-        let d = delta(&s.nodes[i], &s.remaining, &s.region_uses);
-        for (b, x) in d.iter().enumerate() {
-            cur[b] += x;
-            limit[b] = limit[b].max(cur[b]);
+        let (d, high) = delta(&s.nodes[i], &s.remaining, &s.region_uses);
+        for b in 0..2 {
+            limit[b] = limit[b].max(cur[b] + high[b]);
+            cur[b] += d[b];
         }
         for r in &s.nodes[i].uses {
             s.remaining[r.as_vreg().unwrap().index()] -= 1;
@@ -431,6 +445,9 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
     s.order.clear();
     let mut done = 0u64;
     cur = [0; 2];
+    // Peak of the new order: the fallback and the folded compares may go
+    // over the cap, and then the original order stays.
+    let mut peak = [0i32; 2];
     while s.order.len() < k {
         let p = s.order.len();
         let mut best: Option<usize> = None;
@@ -445,8 +462,8 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
             if i > p + MAX_HOIST {
                 continue;
             }
-            let d = delta(&s.nodes[i], &s.remaining, &s.region_uses);
-            let fits = (0..2).all(|b| d[b] <= 0 || cur[b] + d[b] <= limit[b]);
+            let (_, high) = delta(&s.nodes[i], &s.remaining, &s.region_uses);
+            let fits = (0..2).all(|b| cur[b] + high[b] <= limit[b]);
             if fits && best.is_none_or(|b| s.prio(i) > s.prio(b)) {
                 best = Some(i);
             }
@@ -456,9 +473,11 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
             Some(c) if c != u8::MAX && s.preds[c as usize] & !done == 0 => c as usize,
             _ => best.or(first).expect("a ready instruction"),
         };
-        let d = delta(&s.nodes[i], &s.remaining, &s.region_uses);
-        cur[0] += d[0];
-        cur[1] += d[1];
+        let (d, high) = delta(&s.nodes[i], &s.remaining, &s.region_uses);
+        for b in 0..2 {
+            peak[b] = peak[b].max(cur[b] + high[b]);
+            cur[b] += d[b];
+        }
         for r in &s.nodes[i].uses {
             s.remaining[r.as_vreg().unwrap().index()] -= 1;
         }
@@ -469,7 +488,7 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
         s.remaining[v as usize] = 0;
         s.region_uses[v as usize] = 0;
     }
-    if s.order.iter().enumerate().all(|(p, &i)| p == i as usize) {
+    if s.order.iter().enumerate().all(|(p, &i)| p == i as usize) || (0..2).any(|b| peak[b] > limit[b]) {
         return false;
     }
     let new = model_cycles(&s.order, &s.nodes, &s.raw, &mut s.height);
@@ -710,19 +729,21 @@ mod tests {
 
     #[test]
     fn pressure_cap_keeps_original_peak() {
-        // Eight independent loads, each consumed right away: hoisting all of
-        // them would hold eight values at once.
+        // Eight independent loads, each squared into an accumulator right
+        // away (no store orders them): hoisting all of them would hold
+        // eight values at once.
         let mut src = Vec::new();
         for i in 0..8 {
             src.push(ld(10 + i, 1, 8 * i64::from(i)));
             src.push(mul(20 + i, 10 + i, 10 + i));
-            src.push(st(20 + i, 2));
+            src.push(add(30 + i, if i == 0 { 3 } else { 29 + i }, 20 + i));
         }
-        let out = run(&src, &[]);
+        let out = run(&src, &[37]);
         assert_permutation(&src, &out);
         let uses = |r: u32| out.iter().map(|m| node_of(m).unwrap().uses.iter().filter(|u| **u == v(r)).count() as u32).sum::<u32>();
-        let mut live = 0i32;
-        let mut peak = 0;
+        // Live-in: the base v1 and the accumulator's start v3.
+        let mut live = 2i32;
+        let mut peak = live;
         let mut left: Vec<u32> = (0..64).map(uses).collect();
         for m in &out {
             let n = node_of(m).unwrap();
@@ -730,13 +751,44 @@ mod tests {
             for r in &n.uses {
                 let i = r.as_vreg().unwrap().index();
                 left[i] -= 1;
-                if left[i] == 0 && i >= 10 {
+                if left[i] == 0 {
                     live -= 1;
                 }
             }
             peak = peak.max(live);
         }
-        assert!(peak <= 1 + PRESSURE_SLACK, "peak {peak}: {out:?}");
+        // The original order holds the base, the accumulator and one load.
+        assert!(peak <= 3 + PRESSURE_SLACK, "peak {peak}: {out:?}");
+    }
+
+    #[test]
+    fn fallback_over_the_cap_keeps_the_original_order() {
+        // Hoisting the load first leaves only `v3 = v2 + v0` ready, which
+        // no longer fits: the fallback would raise the peak by one.
+        let src = [add(3, 2, 0), add(5, 3, 0), add(7, 2, 3), ld(9, 2, 0)];
+        assert_eq!(run(&src, &[5, 7, 9]), src);
+    }
+
+    fn ldp(rd1: u32, rd2: u32, base: u32) -> MInst {
+        MInst::LoadPair { op: LoadOp::X64, rd1: v(rd1), rd2: v(rd2), mem: AMode::RegOff { rn: v(base), off: 0 } }
+    }
+
+    #[test]
+    fn dead_pair_result_does_not_raise_the_cap() {
+        // v8 is never read: it holds a register only at its `ldp`, so the
+        // original peak leaves no room to hoist the `ldp` chain above the
+        // multiply.
+        let src = [mul(3, 2, 2), add(5, 1, 3), ldp(7, 8, 2), ldp(9, 10, 7)];
+        assert_eq!(run(&src, &[5, 9, 10]), src);
+    }
+
+    #[test]
+    fn got_address_does_not_cross_a_store() {
+        let got = MInst::SymbolAddr { rd: v(10), target: forge_codegen::RelocTarget::Func(forge_ir::FuncId(0)), offset: 0, got: true };
+        assert!(node_of(&got).unwrap().mem == Some(Mem::Load));
+        let src = [ld(1, 2, 0), mul(3, 1, 1), mul(4, 3, 3), st(4, 5), got, ld(11, 10, 0), mul(12, 11, 11), add(13, 12, 4)];
+        let out = run(&src, &[13]);
+        assert!(pos(&out, st(4, 5)) < pos(&out, got), "{out:?}");
     }
 
     #[test]
