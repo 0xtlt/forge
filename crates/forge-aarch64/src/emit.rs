@@ -5072,7 +5072,7 @@ impl Emitter<'_> {
     /// realigned frame does not).
     fn fp_dist(&self, off: i64) -> Option<i64> {
         let fr = self.frame;
-        (fr.needs_frame && fr.realign == 0).then(|| (fr.locals + fr.cs_size) as i64 - off)
+        (fr.needs_frame && fr.realign == 0).then(|| fr.locals as i64 + fr.cs_size as i64 - off)
     }
 
     /// rd = sp + off: from x29 when that takes one instruction and sp two.
