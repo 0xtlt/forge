@@ -34,10 +34,9 @@ alone), `FORGE_NO_TAIL_CALLS=1`, `FORGE_INLINE_THRESHOLD=<n>`,
 `FORGE_NO_INLINE_FOOTPRINT=1` (at O3, a caller no longer charges the shared
 bodies it copies outside loops against a budget of its own size, see
 `FOOTPRINT_MIN` in `crates/forge-opt/src/inline.rs`),
-`FORGE_NO_INLINE_BENEFIT=1` (at O3, large shared copies on error paths,
-of drop glue and recursive types, and of bodies above 300 with three or
-more call sites no longer need a specialization benefit, see
-`BENEFIT_COST` in `crates/forge-opt/src/inline.rs`),
+`FORGE_NO_INLINE_BENEFIT=1` (at O3, large shared copies on error paths
+and of drop glue and recursive types no longer need a specialization
+benefit, see `BENEFIT_COST` in `crates/forge-opt/src/inline.rs`),
 `FORGE_NO_ICF=1` (no folding of identical functions and constants in the
 object writer), `FORGE_NO_CONST_KEYS=1` (Mach-O: a crate's anonymous
 constants keep local names, so the linker no longer merges them with the
