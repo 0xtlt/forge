@@ -99,7 +99,7 @@ pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
     match (t.arch, t.os) {
         (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(forge_aarch64::isa(t)),
         (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa(t)),
-        (Arch::X86_64, Os::Windows) if triple == "x86_64-pc-windows-gnu" => {
+        (Arch::X86_64, Os::Windows) if matches!(triple, "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
                 return Err(Error(format!("target `{triple}` is experimental in Forge: set FORGE_EXPERIMENTAL_WINDOWS=1 to use it")));
             }

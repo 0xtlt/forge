@@ -1593,6 +1593,7 @@ fn compile(ir: &str, triple: &str) -> forge_codegen::CompiledFunction {
 
 const SYSV: &str = "x86_64-unknown-linux-gnu";
 const WIN64: &str = "x86_64-pc-windows-gnu";
+const WIN64_MSVC: &str = "x86_64-pc-windows-msvc";
 
 #[test]
 fn shifts_drop_only_masks_preserving_all_count_bits() {
@@ -1754,4 +1755,62 @@ fn products_and_tests_read_single_use_loads() {
             assert!(!code.windows(bytes.len()).any(|w| w == bytes), "{ty} {body}: {code:02x?}");
         }
     }
+}
+
+#[test]
+fn win64_msvc_large_frame_calls_chkstk_and_emits_seh_unwind() {
+    let ir = r#"
+decl @touch(ptr) import
+func @big() -> i32 export {
+  ss0 = slot 8192 align 16
+block0:
+  p = stack_addr ss0
+  call @touch(p)
+  v = load.i32 p
+  return v
+}
+"#;
+    let msvc = compile(ir, WIN64_MSVC);
+    let gnu = compile(ir, WIN64);
+    assert!(msvc.relocs.iter().any(|r| r.target == forge_codegen::RelocTarget::LibCall(forge_codegen::LibCall::WinChkstkMsvc)));
+    assert!(!msvc.relocs.iter().any(|r| r.target == forge_codegen::RelocTarget::LibCall(forge_codegen::LibCall::WinChkstk)));
+    assert!(gnu.relocs.iter().any(|r| r.target == forge_codegen::RelocTarget::LibCall(forge_codegen::LibCall::WinChkstk)));
+    assert!(!gnu.relocs.iter().any(|r| r.target == forge_codegen::RelocTarget::LibCall(forge_codegen::LibCall::WinChkstkMsvc)));
+    let forge_codegen::UnwindInfo::WindowsX64 { record, code_len } = &msvc.unwind else {
+        panic!("expected WindowsX64 unwind info");
+    };
+    assert_eq!(*code_len as usize, msvc.code.len());
+    assert_eq!(record[0], 1); // Version 1, Flags 0
+    // First unwind code is ALLOC_LARGE (opcode 1, info 0 = scaled u16).
+    assert_eq!(record[5] & 0x0f, 1);
+    let alloc_bytes = u32::from(u16::from_le_bytes([record[6], record[7]])) * 8;
+    assert!(alloc_bytes >= 8192 + 32, "expected frame >= 8224, got {alloc_bytes}");
+}
+
+#[test]
+fn win64_msvc_abi_tls_and_i128_libcall() {
+    let tls_ir = r#"
+data @tl local tls align 8 = "\07\00\00\00\00\00\00\00"
+func @read_tls() -> i64 export {
+block0:
+  p = tls_addr @tl
+  v = load.i64 p
+  return v
+}
+"#;
+    let cf = compile(tls_ir, WIN64_MSVC);
+    assert!(cf.relocs.iter().any(|r| r.target == forge_codegen::RelocTarget::LibCall(forge_codegen::LibCall::WinTlsIndex) && r.kind == forge_codegen::RelocKind::X86PcRel32));
+    assert!(cf.relocs.iter().any(|r| r.kind == forge_codegen::RelocKind::X86SecRel32));
+    // TEB.ThreadLocalStoragePointer load: mov rcx, gs:[0x58]
+    assert!(cf.code.windows(9).any(|w| w == [0x65, 0x48, 0x8b, 0x0c, 0x25, 0x58, 0, 0, 0]));
+
+    let div_ir = r#"
+func @div128(i128, i128) -> i128 export {
+block0(a: i128, b: i128):
+  q = sdiv a, b
+  return q
+}
+"#;
+    let div_cf = compile(div_ir, WIN64_MSVC);
+    assert!(div_cf.relocs.iter().any(|r| r.target == forge_codegen::RelocTarget::LibCall(forge_codegen::LibCall::Divti3) && r.kind == forge_codegen::RelocKind::X86CallPc32));
 }

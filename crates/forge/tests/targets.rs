@@ -70,8 +70,47 @@ fn windows_is_opt_in() {
     if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").is_ok() {
         return;
     }
-    let err = compile("aarch64-pc-windows-msvc").unwrap_err().to_string();
-    assert!(err.contains("experimental") && err.contains("FORGE_EXPERIMENTAL_WINDOWS"), "{err}");
+    for triple in ["aarch64-pc-windows-msvc", "x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc"] {
+        let err = compile(triple).unwrap_err().to_string();
+        assert!(err.contains("experimental") && err.contains("FORGE_EXPERIMENTAL_WINDOWS"), "{triple}: {err}");
+    }
+}
+
+#[test]
+fn x86_64_windows_msvc_writes_coff() {
+    let test = "x86_64_windows_msvc_writes_coff";
+    if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env("FORGE_EXPERIMENTAL_WINDOWS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let ir = r#"
+decl @touch(ptr) import
+data @tl local tls align 8 = "\07\00\00\00\00\00\00\00"
+func @big(i64) -> i64 export {
+  ss0 = slot 8192 align 16
+block0(x: i64):
+  p = stack_addr ss0
+  call @touch(p)
+  tp = tls_addr @tl
+  tv = load.i64 tp
+  r = iadd tv, x
+  return r
+}
+"#;
+    let m = forge::ir::parse::parse_module(ir).unwrap();
+    let opts = forge::CompileOptions { triple: "x86_64-pc-windows-msvc".to_string(), verify: true, threads: 1, ..Default::default() };
+    let obj = forge::compile_module(m, &opts).unwrap();
+    // COFF machine type IMAGE_FILE_MACHINE_AMD64 (0x8664, little-endian).
+    assert_eq!(&obj[..2], &0x8664u16.to_le_bytes());
+    let find = |n: &[u8]| obj.windows(n.len()).any(|w| w == n);
+    assert!(find(b".pdata") && find(b".xdata") && find(b".tls$"));
+    assert!(find(b"_tls_index") && find(b"__chkstk"));
+    assert!(!find(b"___chkstk_ms"));
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! COFF objects for Windows ARM64 MSVC and x86-64 GNU on top of
+//! COFF objects for Windows ARM64 MSVC and x86-64 GNU/MSVC on top of
 //! the `object` crate.
 //!
 //! * Functions and data normally get separate COMDAT sections for linker GC.
@@ -217,7 +217,7 @@ pub(crate) fn write(
             placements[leader].0
         } else if own_section(d.linkage) {
             let sec = if amd64 && d.linkage != Linkage::Weak {
-                // MinGW concatenates dollar-suffixed subsections after ordinary
+                // COFF linkers concatenate dollar-suffixed subsections after ordinary
                 // .text. Keep abort and explicitly cold functions off hot pages.
                 let name = if cold { b".text$z".as_slice() } else { b".text" };
                 obj.add_section(Vec::new(), name.to_vec(), SectionKind::Text)
@@ -427,6 +427,12 @@ pub(crate) fn write(
             }
             _ => None,
         };
+        if !cf.lsda.is_empty() && triple.is_msvc() {
+            return err(format!(
+                "{}: Itanium LSDA unwinding is not supported on Windows MSVC targets (MSVC requires __CxxFrameHandler3 funclets; use -Cpanic=abort)",
+                d.name
+            ));
+        }
         if let Some(mut record) = record {
             let own = own_section(d.linkage);
             let section = |obj: &mut Object<'_>, name: &[u8], slot: &mut Option<SectionId>| {
@@ -1023,5 +1029,89 @@ block0(v0: i64):
         let pdata = relocs(".pdata");
         assert_eq!(pdata.iter().map(|(o, t, _)| (*o, *t)).collect::<Vec<_>>(), [(0, pe::IMAGE_REL_ARM64_ADDR32NB), (4, pe::IMAGE_REL_ARM64_ADDR32NB)]);
         assert_eq!(pdata[0].2, "f");
+    }
+
+    #[test]
+    fn amd64_msvc_chkstk_tls_comdat_and_unwind() {
+        let mut m = forge_ir::Module::new();
+        let f = m.declare_func("f", Default::default(), Linkage::Export);
+        let w = m.declare_func("w", Default::default(), Linkage::Weak);
+        let tl = m.declare_data("tl_var", Linkage::Local, DataKind::ThreadLocal);
+        m.decls.define_data(tl, 8, 7u64.to_le_bytes().to_vec(), Vec::new());
+        let f_body = CompiledFunction {
+            code: vec![0x90; 24],
+            align: 16,
+            num_insts: 5,
+            lines: vec![],
+            relocs: vec![
+                Reloc { offset: 2, kind: K::X86CallPc32, target: RelocTarget::LibCall(forge_codegen::LibCall::WinChkstkMsvc), addend: 0 },
+                Reloc { offset: 8, kind: K::X86PcRel32, target: RelocTarget::LibCall(forge_codegen::LibCall::WinTlsIndex), addend: 0 },
+                Reloc { offset: 16, kind: K::X86SecRel32, target: RelocTarget::Data(tl), addend: 0 },
+            ],
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 14, 3, 0, 14, 0x01, 0x04, 0x04, 1, 0x50, 0, 0], code_len: 24 },
+            lsda: Vec::new(),
+        };
+        let w_body = CompiledFunction {
+            code: vec![0xc3],
+            align: 16,
+            num_insts: 1,
+            unwind: UnwindInfo::None,
+            ..Default::default()
+        };
+        let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let bytes = write(&triple, &m.decls, &[(f, f_body), (w, w_body)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        assert_eq!((obj.format(), obj.architecture()), (BinaryFormat::Coff, Architecture::X86_64));
+        let relocs = |sec_name: &str| {
+            obj.section_by_name(sec_name)
+                .unwrap()
+                .relocations()
+                .map(|(off, r)| {
+                    let RF::Coff { typ } = r.flags() else { panic!() };
+                    let object::RelocationTarget::Symbol(sym) = r.target() else { panic!() };
+                    (off, typ, obj.symbol_by_index(sym).unwrap().name().unwrap().to_string())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            relocs(".text"),
+            vec![
+                (2, pe::IMAGE_REL_AMD64_REL32, "__chkstk".to_string()),
+                (8, pe::IMAGE_REL_AMD64_REL32, "_tls_index".to_string()),
+                (16, pe::IMAGE_REL_AMD64_SECREL, "tl_var".to_string()),
+            ]
+        );
+        assert!(obj.symbol_by_name("___chkstk_ms").is_none());
+        assert!(obj.section_by_name(".tls$").is_some());
+        let weak_sec = obj.section_by_name(".text$w").unwrap();
+        let object::SectionFlags::Coff { characteristics } = weak_sec.flags() else { panic!() };
+        assert_ne!(characteristics & pe::IMAGE_SCN_LNK_COMDAT, 0);
+        assert_eq!(
+            relocs(".pdata"),
+            vec![
+                (0, pe::IMAGE_REL_AMD64_ADDR32NB, "f".to_string()),
+                (4, pe::IMAGE_REL_AMD64_ADDR32NB, "f".to_string()),
+                (8, pe::IMAGE_REL_AMD64_ADDR32NB, ".xdata".to_string()),
+            ]
+        );
+        let xdata = obj.section_by_name(".xdata").unwrap();
+        assert_eq!(xdata.data().unwrap()[0], 1); // Version 1, Flags 0
+        assert!(xdata.relocations().next().is_none());
+        assert!(obj.symbol_by_name("rust_eh_personality").is_none());
+    }
+
+    #[test]
+    fn amd64_msvc_rejects_itanium_lsda() {
+        let mut m = forge_ir::Module::new();
+        let f = m.declare_func("f", Default::default(), Linkage::Export);
+        let body = CompiledFunction {
+            code: vec![0x90; 12],
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 12 },
+            lsda: vec![0xff, 0xff, 1, 0],
+            ..Default::default()
+        };
+        let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let err = write(&triple, &m.decls, &[(f, body)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap_err();
+        assert!(err.0.contains("__CxxFrameHandler3") && err.0.contains("-Cpanic=abort"), "{}", err.0);
     }
 }

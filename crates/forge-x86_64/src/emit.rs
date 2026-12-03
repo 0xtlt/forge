@@ -170,6 +170,7 @@ impl ValueTables {
 
 struct Frame {
     win64: bool,
+    msvc: bool,
     xscratch: u8,
     needs_frame: bool,
     /// Callee-saved registers in push order.
@@ -1135,7 +1136,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
     if needs_frame && saved.len() % 2 == 1 {
         locals += 8;
     }
-    Ok(Frame { win64: lc.win64, xscratch, needs_frame, saved, saved_xmm, locals, realign, spill_off })
+    Ok(Frame { win64: lc.win64, msvc: lc.msvc, xscratch, needs_frame, saved, saved_xmm, locals, realign, spill_off })
 }
 
 /// `FORGE_X86_FRAME_ORDER=1` keeps spill units and slots in their order (for A/B checks).
@@ -1733,7 +1734,8 @@ impl Emitter<'_> {
             self.b(0xe8);
             let at = self.code.len();
             enc::imm32(self.code, 0);
-            self.reloc(at, RelocKind::X86CallPc32, RelocTarget::LibCall(forge_codegen::LibCall::WinChkstk), 0);
+            let probe = if fr.msvc { forge_codegen::LibCall::WinChkstkMsvc } else { forge_codegen::LibCall::WinChkstk };
+            self.reloc(at, RelocKind::X86CallPc32, RelocTarget::LibCall(probe), 0);
         }
         if size != 0 {
             self.grp1_ri(5, Sz::Q, RSPH, size as i32);
@@ -3124,7 +3126,7 @@ impl Emitter<'_> {
 /// literal-pool constants get zero displacements). For encoding tests.
 /// `flags_live`: the condition flags are read after the instruction.
 pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError> {
-    let frame = Frame { win64: false, xscratch: 15, needs_frame: false, saved: Vec::new(), saved_xmm: Vec::new(), locals: 0, realign: 0, spill_off: Vec::new() };
+    let frame = Frame { win64: false, msvc: false, xscratch: 15, needs_frame: false, saved: Vec::new(), saved_xmm: Vec::new(), locals: 0, realign: 0, spill_off: Vec::new() };
     let infos = [CallInfo::default()];
     let (mut code, mut fixups, mut relocs, mut pool, mut pool_fix) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut lines = Vec::new();

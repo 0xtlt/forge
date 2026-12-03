@@ -1,6 +1,6 @@
 //! # forge-x86_64
 //!
-//! The x86-64 backend of Forge (System V on macOS/Linux, Win64 on Windows GNU).
+//! The x86-64 backend of Forge (System V on macOS/Linux, Win64 on Windows GNU/MSVC).
 //!
 //! Pipeline per function, the same as the AArch64 backend: (i128
 //! legalization) -> instruction selection ([`lower`]) -> register
@@ -131,6 +131,7 @@ impl TargetIsa for X64Isa {
         let mut s = ctx.take_isa_scratch::<Scratch>();
         let r = (|| {
             s.lower.win64 = self.triple.format == forge_codegen::BinaryFormat::Coff;
+            s.lower.msvc = self.triple.is_msvc();
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
             emit::finish(&mut s.lower, &mut s.emit, &self.env, func, self.darwin)

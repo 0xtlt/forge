@@ -1244,7 +1244,7 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         if options().verify_each {
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("cold outlining: {e}"));
         }
-        fastpath::run(module, level, triple == "x86_64-pc-windows-gnu");
+        fastpath::run(module, level, triple.starts_with("x86_64") && triple.contains("-windows-"));
         merge_funcs::run(module);
         cold_args::run(module);
         if options().verify_each {

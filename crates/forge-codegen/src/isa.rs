@@ -38,6 +38,8 @@ pub enum LibCall {
     WinTlsIndex,
     /// MinGW stack probe, taking the frame size in rax.
     WinChkstk,
+    /// MSVC x64 stack probe (`__chkstk`), taking the frame size in rax.
+    WinChkstkMsvc,
     /// `__tls_get_addr`: the address of a thread-local variable (ELF
     /// general-dynamic TLS on x86-64); called by its own code sequence.
     TlsGetAddr,
@@ -62,6 +64,7 @@ impl LibCall {
             LibCall::FloatTiSf => "__floattisf",
             LibCall::FloatUnTiSf => "__floatuntisf",
             LibCall::WinChkstk => "___chkstk_ms",
+            LibCall::WinChkstkMsvc => "__chkstk",
             LibCall::WinTlsIndex => "_tls_index",
             LibCall::TlsGetAddr => "__tls_get_addr",
         }

@@ -82,8 +82,8 @@ pub fn libcall_signature(lc: LibCall) -> Signature {
         LibCall::FixSfTi | LibCall::FixUnsSfTi => Signature::new(&[F32], &[I128]),
         LibCall::FloatTiDf | LibCall::FloatUnTiDf => Signature::new(&[I128], &[F64]),
         LibCall::FloatTiSf | LibCall::FloatUnTiSf => Signature::new(&[I128], &[F32]),
-        // A variable, never called.
-        LibCall::WinTlsIndex | LibCall::WinChkstk => Signature::default(),
+        // A variable or probe helper, never called through the legalizer.
+        LibCall::WinTlsIndex | LibCall::WinChkstk | LibCall::WinChkstkMsvc => Signature::default(),
         // Called by the TLS code sequence only.
         LibCall::TlsGetAddr => Signature::new(&[I64], &[I64]),
     }

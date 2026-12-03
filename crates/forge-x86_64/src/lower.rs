@@ -46,6 +46,7 @@ pub struct MBlock {
 #[derive(Default)]
 pub struct LowerCtx {
     pub win64: bool,
+    pub msvc: bool,
     // per value
     vreg_of: Vec<u32>,
     uses: Vec<u32>,
