@@ -292,7 +292,7 @@ pub(crate) fn write(
             if rem != 0 {
                 text_cap += align - rem;
             }
-            text_cap += cf.code.len();
+            text_cap += cf.code.len().max(1);
             text_align = text_align.max(align as u64);
         }
     }
@@ -313,10 +313,12 @@ pub(crate) fn write(
             text_data.resize(text_data.len() + (align - rem), 0);
         }
         let off = text_data.len() as u64;
-        let len = cf.code.len() as u64;
+        // Each symbol needs a distinct subsection, even with no instructions.
+        let len = cf.code.len().max(1);
         text_data.extend_from_slice(&cf.code);
-        obj.set_symbol_data(func_sym(*id), text, off, len);
-        func_off.push((off, len));
+        text_data.resize(off as usize + len, 0);
+        obj.set_symbol_data(func_sym(*id), text, off, len as u64);
+        func_off.push((off, cf.code.len() as u64));
     }
     if !text_data.is_empty() {
         obj.set_section_data(text, text_data, text_align);
@@ -701,6 +703,24 @@ block0(v0: i64):
         ];
         let triple = Triple::parse("aarch64-apple-darwin").unwrap();
         write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, fold_identical: fold }).unwrap()
+    }
+
+    #[test]
+    fn empty_functions_have_distinct_subsections() {
+        let m = forge_ir::parse::parse_module(IR).unwrap();
+        let funcs = ["c", "d"].map(|name| (m.decls.func_by_name(name).unwrap(), CompiledFunction::default()));
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let opts = ObjectOptions { unwind_info: false, fold_identical: false };
+        let bytes = write(&triple, &m.decls, &funcs, &opts).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        assert!(matches!(obj.flags(), object::FileFlags::MachO { flags } if flags & macho::MH_SUBSECTIONS_VIA_SYMBOLS != 0));
+        let text = obj.section_by_name("__text").unwrap();
+        assert_eq!(text.data().unwrap(), &[0; 5]);
+        for (name, offset) in [("_c", 0), ("_d", 4)] {
+            let symbol = obj.symbols().find(|symbol| symbol.name().ok() == Some(name)).unwrap();
+            assert_eq!(symbol.section_index(), Some(text.index()));
+            assert_eq!(symbol.address(), text.address() + offset);
+        }
     }
 
     #[test]

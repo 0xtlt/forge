@@ -1320,6 +1320,11 @@ fn manifest_package_publishes_rlib(pkg_dir: &Path, doc: &toml_edit::Document<Str
 fn fast_workspace_rlib_selection(dir: &Path, workspace: bool) -> Option<bool> {
     let doc = read_manifest(dir)?;
     let ws = doc.get("workspace").and_then(|w| w.as_table());
+    if let Some(exclude) = ws.and_then(|w| w.get("exclude"))
+        && !exclude.as_array()?.is_empty()
+    {
+        return None;
+    }
     if !workspace && doc.get("package").is_some() && ws.is_none_or(|w| w.get("default-members").is_none()) {
         return manifest_package_publishes_rlib(dir, &doc);
     }
@@ -1328,27 +1333,14 @@ fn fast_workspace_rlib_selection(dir: &Path, workspace: bool) -> Option<bool> {
         return None;
     }
     let members = ws.get("members")?.as_array()?;
-    let mut exclude = HashSet::new();
-    if let Some(ex) = ws.get("exclude") {
-        let arr = ex.as_array()?;
-        for item in arr {
-            let pat = item.as_str()?;
-            if pat.contains(['*', '?', '[']) {
-                return None;
-            }
-            exclude.insert(pat.trim_end_matches('/').to_string());
-        }
-    }
     for item in members {
         let pat = item.as_str()?.trim_end_matches('/');
         if !pat.contains(['*', '?', '[']) {
-            if !exclude.contains(pat) {
-                let mdir = dir.join(pat);
-                if let Some(mdoc) = read_manifest(&mdir)
-                    && manifest_package_publishes_rlib(&mdir, &mdoc) == Some(true)
-                {
-                    return Some(true);
-                }
+            let mdir = dir.join(pat);
+            if let Some(mdoc) = read_manifest(&mdir)
+                && manifest_package_publishes_rlib(&mdir, &mdoc) == Some(true)
+            {
+                return Some(true);
             }
         } else if let Some(prefix) = pat.strip_suffix("/*")
             && !prefix.contains(['*', '?', '['])
@@ -1356,13 +1348,10 @@ fn fast_workspace_rlib_selection(dir: &Path, workspace: bool) -> Option<bool> {
         {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if !path.is_dir() {
+                if !path.is_dir() || entry.file_name().to_str().is_none() {
                     continue;
                 }
-                let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
-                let rel = format!("{prefix}/{name}");
-                if !exclude.contains(&rel)
-                    && let Some(mdoc) = read_manifest(&path)
+                if let Some(mdoc) = read_manifest(&path)
                     && manifest_package_publishes_rlib(&path, &mdoc) == Some(true)
                 {
                     return Some(true);
@@ -2594,6 +2583,33 @@ mod tests {
         assert_eq!(args("build -Zbuild-std=core --target x").unwrap(), "build -Zbuild-std=core --target x");
         assert!(args("test").is_err() && args("install --path .").is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn workspace_rlib_shortcut_defers_ancestor_exclusions_to_cargo() {
+        let dir = store::test_dir("workspace-excluded-rlib");
+        let lib = dir.join("crates/lib");
+        fs::create_dir_all(lib.join("src")).unwrap();
+        fs::write(lib.join("Cargo.toml"), "[package]\nname = 'lib'\nversion = '0.1.0'\n").unwrap();
+        fs::write(lib.join("src/lib.rs"), "").unwrap();
+        fs::create_dir_all(dir.join("app/src")).unwrap();
+        fs::write(dir.join("app/Cargo.toml"), "[package]\nname = 'app'\nversion = '0.1.0'\n").unwrap();
+        fs::write(dir.join("app/src/main.rs"), "fn main() {}").unwrap();
+
+        let manifest = dir.join("Cargo.toml");
+        let members = "[workspace]\nresolver = '3'\nmembers = ['app', 'crates/*']\n";
+        fs::write(&manifest, format!("{members}exclude = []\n")).unwrap();
+        assert_eq!(fast_workspace_rlib_selection(&dir, true), Some(true));
+        fs::write(&manifest, format!("{members}exclude = ['crates']\n")).unwrap();
+        assert_eq!(fast_workspace_rlib_selection(&dir, true), None);
+        let tc = Toolchain {
+            cargo: env!("CARGO").into(),
+            rustc: option_env!("RUSTC").unwrap_or("rustc").into(),
+            version: String::new(),
+            source: Source::Nightly,
+        };
+        assert_eq!(workspace_rlib_selection(&tc, &dir, &[], true, &[], RlibRoots::Library), Some(false));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

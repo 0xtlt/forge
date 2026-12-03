@@ -2345,7 +2345,7 @@ impl Unit<'_> {
             return Err(io::Error::other("a reported artifact is missing from the manifest"));
         }
         // Verify the exact clones or copies before publishing any output.
-        let total_size: u64 = m.outputs.iter().map(|o| o.size).sum();
+        let total_size = m.outputs.iter().fold(0u64, |total, o| total.saturating_add(o.size));
         let staged = if m.outputs.len() >= 2 && total_size >= 256 * 1024 {
             let n = m.outputs.len();
             let slots: Vec<std::sync::Mutex<Option<io::Result<store::StagedOutput>>>> =
@@ -2377,24 +2377,23 @@ impl Unit<'_> {
             }
             staged
         };
-        let (mut bytes, mut method) = (0, Method::Clone);
+        let mut method = Method::Clone;
         for (o, staged) in m.outputs.iter().zip(staged) {
             let (dest, restored, md) = staged.publish_with_metadata()?;
             if restored == Method::Copy {
                 method = Method::Copy;
             }
-            // Only record a v3 stamp when `publish` verified that `dest` is
-            // still the exact inode we just verified and renamed into place.
+            // The stamp describes the verified staging file before rename.
+            // If publication changes its ctime, extern_id will hash the file.
             let stamp = md.as_ref().and_then(extern_stamp);
             write_id_with_stamp(&dest, &self.k1, &o.sha, self.complete, stamp.as_deref());
-            bytes += o.size;
         }
         if let (Some((name, _)), Some(text)) = (&m.depinfo, dep) {
             fs::write(self.inv.out_dir.join(name), text.as_bytes())?;
         }
         self.store.touch(manifest);
-        self.store.log_stat("hit", bytes, m.compile_ms, method);
-        session_log(self.ctx, "hit", self.inv, bytes, m.compile_ms, method.name());
+        self.store.log_stat("hit", total_size, m.compile_ms, method);
+        session_log(self.ctx, "hit", self.inv, total_size, m.compile_ms, method.name());
         let _ = io::stdout().write_all(&stdout);
         let _ = io::stderr().write_all(stderr.as_bytes());
         Ok(())
@@ -4841,6 +4840,13 @@ mod tests {
             assert!(fs::read_dir(inv.out_dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".forge-tmp-")));
         }
         store.ingest_bytes(b"metadata").unwrap();
+        m.outputs[1].size = u64::MAX;
+        let error = unit.restore("k1", &manifest, &m).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&old).unwrap(), b"previous output");
+        assert!(!other.exists());
+        assert!(!id_file(&old).exists());
+        m.outputs[1].size = 8;
         unit.restore("k1", &manifest, &m).unwrap();
         assert_eq!(fs::read(&old).unwrap(), b"new output");
         assert_eq!(fs::read(&other).unwrap(), b"metadata");

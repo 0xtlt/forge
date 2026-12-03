@@ -22,7 +22,7 @@ use std::io::{self, Read, Write};
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -237,7 +237,7 @@ fn valid_replay(reference: &str) -> bool {
     valid_blob_id(reference) || inline_parts(reference).is_some()
 }
 
-fn read_verified(path: &Path, sha: &str, size: Option<u64>, bytes: &mut Vec<u8>) -> io::Result<fs::File> {
+fn store_file_metadata(path: &Path, size: Option<u64>) -> io::Result<fs::Metadata> {
     let md = fs::symlink_metadata(path)?;
     if !md.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular store file"));
@@ -245,20 +245,30 @@ fn read_verified(path: &Path, sha: &str, size: Option<u64>, bytes: &mut Vec<u8>)
     if size.is_some_and(|size| size != md.len()) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
     }
+    Ok(md)
+}
+
+fn read_verified(path: &Path, sha: &str, size: Option<u64>, bytes: &mut Vec<u8>) -> io::Result<fs::File> {
+    let md = store_file_metadata(path, size)?;
     read_verified_file(path, sha, md.len(), bytes)
 }
 
 fn read_verified_file(path: &Path, sha: &str, size: u64, bytes: &mut Vec<u8>) -> io::Result<fs::File> {
     let mut file = fs::File::open(path)?;
+    verify_file_contents(&mut file, sha, size, bytes)?;
+    Ok(file)
+}
+
+fn verify_file_contents(file: &mut fs::File, sha: &str, size: u64, bytes: &mut Vec<u8>) -> io::Result<()> {
     bytes.clear();
     let len = usize::try_from(size).map_err(io::Error::other)?;
     bytes.try_reserve_exact(len).map_err(io::Error::other)?;
     // The size is known. Limit the read in case the inode grew in the meantime.
-    Read::by_ref(&mut file).take(size.saturating_add(1)).read_to_end(bytes)?;
+    file.take(size.saturating_add(1)).read_to_end(bytes)?;
     if bytes.len() != len || !sha256::matches(bytes, sha) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "stored blob does not match its hash"));
     }
-    Ok(file)
+    Ok(())
 }
 
 fn verified_bytes(path: &Path, sha: &str) -> io::Result<Vec<u8>> {
@@ -396,7 +406,14 @@ pub(super) struct StagedOutput {
     method: Method,
     published: bool,
     #[cfg(unix)]
-    staged_id: Option<(u64, u64, u64)>,
+    verified_metadata: Option<fs::Metadata>,
+}
+
+#[cfg(unix)]
+fn same_file_version(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev() == b.dev() && a.ino() == b.ino() && a.len() == b.len()
+        && a.mtime() == b.mtime() && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime() && a.ctime_nsec() == b.ctime_nsec()
 }
 
 impl StagedOutput {
@@ -406,17 +423,21 @@ impl StagedOutput {
     }
 
     pub fn publish_with_metadata(mut self) -> io::Result<(PathBuf, Method, Option<fs::Metadata>)> {
-        fs::rename(&self.tmp, &self.dest)?;
-        self.published = true;
         #[cfg(unix)]
-        let md = self.staged_id.and_then(|(dev, ino, len)| {
-            use std::os::unix::fs::MetadataExt;
-            fs::metadata(&self.dest)
-                .ok()
-                .filter(|m| m.dev() == dev && m.ino() == ino && m.len() == len)
-        });
+        let md = if let Some(verified) = self.verified_metadata.take()
+            && let Ok(current) = fs::symlink_metadata(&self.tmp)
+        {
+            if !same_file_version(&verified, &current) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed before publication"));
+            }
+            Some(verified)
+        } else {
+            None
+        };
         #[cfg(not(unix))]
         let md = None;
+        fs::rename(&self.tmp, &self.dest)?;
+        self.published = true;
         Ok((std::mem::take(&mut self.dest), self.method, md))
     }
 }
@@ -677,14 +698,16 @@ impl Store {
             }
         };
         let method = if new_file.is_some() { Method::Copy } else { Method::Clone };
-        let mut staged = StagedOutput {
+        let staged = StagedOutput {
             tmp,
             dest,
             method,
             published: false,
             #[cfg(unix)]
-            staged_id: None,
+            verified_metadata: None,
         };
+        #[cfg(unix)]
+        let mut staged = staged;
         // Windows can restore ordinary artifacts from verified bytes. Keep
         // the native copy for executables and DLLs, and for Unix metadata.
         if direct_write {
@@ -696,17 +719,29 @@ impl Store {
                 drop(file);
                 fs::copy(&blob, &staged.tmp)?;
             }
-            let verified = read_verified(&staged.tmp, &output.sha, Some(output.size), bytes)?;
             #[cfg(unix)]
             {
-                use std::os::unix::fs::MetadataExt;
-                verified.set_permissions(fs::Permissions::from_mode(if output.exec { 0o755 } else { 0o644 }))?;
-                verified.set_modified(SystemTime::now())?;
-                staged.staged_id = verified.metadata().ok().map(|md| (md.dev(), md.ino(), md.len()));
+                store_file_metadata(&staged.tmp, Some(output.size))?;
+                let mut file = fs::File::open(&staged.tmp)?;
+                file.set_permissions(fs::Permissions::from_mode(if output.exec { 0o755 } else { 0o644 }))?;
+                file.set_modified(SystemTime::now())?;
+                // Snapshot the descriptor before reading so its stamp cannot
+                // pick up timestamps from a later write to the verified bytes.
+                let before = file.metadata().ok();
+                verify_file_contents(&mut file, &output.sha, output.size, bytes)?;
+                if let (Some(before), Ok(after)) = (before, file.metadata()) {
+                    if before.len() != output.size || !same_file_version(&before, &after) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed during verification"));
+                    }
+                    staged.verified_metadata = Some(before);
+                }
             }
-            #[cfg(windows)]
-            fs::File::options().write(true).open(&staged.tmp)?.set_modified(SystemTime::now())?;
-            drop(verified);
+            #[cfg(not(unix))]
+            {
+                let _ = read_verified(&staged.tmp, &output.sha, Some(output.size), bytes)?;
+                #[cfg(windows)]
+                fs::File::options().write(true).open(&staged.tmp)?.set_modified(SystemTime::now())?;
+            }
         }
         Ok(staged)
     }
@@ -1125,6 +1160,34 @@ mod tests {
         assert!(materialize(&store, &"0".repeat(64), &dir.join("nope"), false).is_err());
         assert!(!dir.join("nope").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_stamps_only_the_verified_staged_version() {
+        let dir = test_dir("restore-staged-version");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let dest = dir.join("artifact");
+        let sha = store.ingest_bytes(b"original").unwrap();
+        let output = Output { rel: "artifact".into(), sha, size: 8, exec: false };
+        let stage = || store.stage_output(&output, dest.clone(), &mut Vec::new()).unwrap();
+
+        let staged = stage();
+        let before = fs::metadata(&staged.tmp).unwrap();
+        let (_, _, verified) = staged.publish_with_metadata().unwrap();
+        let verified = verified.unwrap();
+        assert!(same_file_version(&before, &verified));
+        fs::write(&dest, b"modified").unwrap();
+        fs::File::open(&dest).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(60)).unwrap();
+        assert!(!same_file_version(&verified, &fs::metadata(&dest).unwrap()));
+
+        let staged = stage();
+        fs::write(&staged.tmp, b"modified").unwrap();
+        fs::File::open(&staged.tmp).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(60)).unwrap();
+        fs::write(&dest, b"previous").unwrap();
+        assert_eq!(staged.publish_with_metadata().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&dest).unwrap(), b"previous");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -735,6 +735,20 @@ impl Drop for WorkerPool {
 }
 
 fn worker_loop(inner: Arc<PoolInner>) {
+    struct WorkerDone<'a> {
+        sync: &'a RunSync,
+        permit: Option<Permit>,
+    }
+
+    impl Drop for WorkerDone<'_> {
+        fn drop(&mut self) {
+            // Stop the grower before it can re-acquire the released permit.
+            self.sync.mark_finished();
+            drop(self.permit.take());
+            self.sync.worker_done();
+        }
+    }
+
     loop {
         let job = {
             let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -751,6 +765,7 @@ fn worker_loop(inner: Arc<PoolInner>) {
             }
         };
         let Job { task, permit, sync } = job;
+        let _done = WorkerDone { sync: &sync, permit: Some(permit) };
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: `Budget::run` waits for `sync.active == 0` before returning.
             unsafe { (*task.0)() };
@@ -759,14 +774,14 @@ fn worker_loop(inner: Arc<PoolInner>) {
             let mut slot = sync.panic.lock().unwrap_or_else(|e| e.into_inner());
             if slot.is_none() {
                 *slot = Some(payload);
+            } else {
+                drop(slot);
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+                    // This payload may also panic when dropped. Keep the worker alive.
+                    std::mem::forget(payload);
+                }
             }
         }
-        // The first thread that returns found the queue empty: stop growing
-        // BEFORE giving the permit back so the grower cannot re-acquire it.
-        sync.mark_finished();
-        // Release the jobserver token BEFORE signaling completion to `Budget::run`.
-        drop(permit);
-        sync.worker_done();
     }
 }
 
@@ -815,19 +830,14 @@ impl Budget {
         if want == 0 {
             return;
         }
-        let mut reserved = 0usize;
-        let _ = self.extra.try_update(Ordering::Acquire, Ordering::Relaxed, |n| {
-            let avail = self.cap.saturating_sub(1).saturating_sub(n);
-            let take = want.min(avail);
-            if take == 0 {
-                return None;
-            }
-            reserved = take;
-            Some(n + take)
-        });
-        if reserved == 0 {
+        let available = |n| self.cap.saturating_sub(1).saturating_sub(n);
+        let Ok(previous) = self.extra.try_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+            let take = want.min(available(n));
+            (take != 0).then_some(n + take)
+        }) else {
             return;
-        }
+        };
+        let reserved = want.min(available(previous));
         if let Some(fifo) = &self.fifo {
             let mut buf = [0u8; 64];
             let mut left = reserved;
@@ -1090,6 +1100,39 @@ mod tests {
     }
 
     #[test]
+    fn contending_batch_reservations_cannot_exceed_the_budget() {
+        let budget = Budget::new(Config { cap: 2, without_fifo: 2, fifo: None, pipe: None });
+        let barrier = std::sync::Barrier::new(4);
+        let acquired = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4).map(|id| {
+                let (budget, barrier, acquired) = (&budget, &barrier, &acquired);
+                scope.spawn(move || {
+                    let mut valid = true;
+                    let mut permits = Vec::with_capacity(1);
+                    for _ in 0..512 {
+                        barrier.wait();
+                        budget.try_permits(2, &mut permits);
+                        acquired.fetch_add(permits.len(), Ordering::Relaxed);
+                        barrier.wait();
+                        if id == 0 {
+                            valid &= acquired.swap(0, Ordering::Relaxed) == 1;
+                            valid &= budget.extra.load(Ordering::Relaxed) == 1;
+                        }
+                        barrier.wait();
+                        permits.clear();
+                    }
+                    valid
+                })
+            }).collect();
+            for handle in handles {
+                assert!(handle.join().unwrap());
+            }
+        });
+        assert_eq!(budget.extra.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn nested_pools_share_the_budget() {
         // The deferred libraries of a link, each compiled by a pool.
         let budget = Budget::new(Config { cap: 4, without_fifo: 4, fifo: None, pipe: None });
@@ -1140,6 +1183,43 @@ mod tests {
         }));
         assert!(result.is_err());
         assert_eq!(budget.extra.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_redundant_panic_payload_cannot_strand_pool_jobs() {
+        struct PanicsOnDrop;
+        impl Drop for PanicsOnDrop {
+            fn drop(&mut self) {
+                panic!("panic payload destructor");
+            }
+        }
+
+        static PANICKING_TASK: &(dyn Fn() + Sync) = &|| std::panic::panic_any(PanicsOnDrop);
+        static FOLLOWUP_TASK: &(dyn Fn() + Sync) = &|| {};
+        let budget = Budget::new(Config { cap: 3, without_fifo: 3, fifo: None, pipe: None });
+        let sync = RunSync::new();
+        *sync.panic.lock().unwrap() = Some(Box::new("first worker panic"));
+        sync.active.store(2, Ordering::Relaxed);
+        let inner = budget.pool.inner.clone();
+        {
+            let mut state = inner.state.lock().unwrap();
+            for task in [PANICKING_TASK, FOLLOWUP_TASK] {
+                state.queue.push_back(Job {
+                    task: TaskPtr(task),
+                    permit: budget.try_permit().unwrap(),
+                    sync: sync.clone(),
+                });
+            }
+            state.closing = true;
+        }
+
+        worker_loop(inner);
+
+        assert_eq!(sync.active.load(Ordering::Relaxed), 0);
+        assert!(sync.finished.load(Ordering::Relaxed));
+        assert_eq!(budget.extra.load(Ordering::Relaxed), 0);
+        let first = sync.panic.lock().unwrap().take().unwrap();
+        assert_eq!(first.downcast_ref::<&str>(), Some(&"first worker panic"));
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
