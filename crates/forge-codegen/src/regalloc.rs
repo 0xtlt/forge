@@ -1560,6 +1560,7 @@ pub struct RegAllocator {
     fixed_scan: Vec<u32>,
     allocatable: PRegSet,
     used_callee: PRegSet,
+    callee_pairs: &'static [(PReg, PReg)],
 
     unhandled: BinaryHeap<Reverse<u64>>,
     active: Vec<u32>,
@@ -2352,6 +2353,26 @@ impl RegAllocator {
         None
     }
 
+    /// Declare callee-saved register pairs that the frame prologue saves and
+    /// restores together (e.g. AArch64 `stp`/`ldp` pairs), so once either
+    /// register in a pair is used its mate incurs no extra prologue/epilogue cost.
+    pub fn set_callee_pairs(&mut self, pairs: &'static [(PReg, PReg)]) {
+        self.callee_pairs = pairs;
+    }
+
+    #[inline]
+    fn callee_mate(&self, reg: PReg) -> Option<PReg> {
+        for &(a, b) in self.callee_pairs {
+            if reg == a {
+                return Some(b);
+            }
+            if reg == b {
+                return Some(a);
+            }
+        }
+        None
+    }
+
     fn assign(&mut self, id: u32, reg: PReg, env: &RegEnv) {
         let it = &mut self.intervals[id as usize];
         it.reg = reg.0;
@@ -2363,6 +2384,9 @@ impl RegAllocator {
         }
         if env.callee_saved.contains(reg) {
             self.used_callee.insert(reg);
+            if let Some(mate) = self.callee_mate(reg) {
+                self.used_callee.insert(mate);
+            }
         }
     }
 
@@ -2594,10 +2618,13 @@ impl RegAllocator {
                 return true;
             }
         }
-        // Partial: register free for the longest prefix.
+        // Partial: register free for the longest prefix. Break ties toward
+        // the register's copy/class hint to avoid an extra move at the split.
+        let hint = self.hint_for(cur.vreg).or_else(|| self.class_hint(cur.vreg));
         let mut best = regs[0];
         for &r in regs {
-            if free_until[r.index()] > free_until[best.index()] {
+            let (fu, bfu) = (free_until[r.index()], free_until[best.index()]);
+            if fu > bfu || (fu == bfu && Some(r) == hint) {
                 best = r;
             }
         }
@@ -3286,10 +3313,17 @@ impl RegAllocator {
     /// without worsening the other. It can coalesce part of a merge even
     /// when any individual argument must stay in its current register.
     fn recolor(&mut self, f: &RaFunc, env: &RegEnv, used: PRegSet) {
-        // Every new assignment to a callee-saved register must reuse
-        // one that already survives spill placement.
+        // Every new assignment to a callee-saved register must reuse one
+        // that already survives spill placement, or its already-saved pair mate.
+        let mut free_saved = used;
+        for &(a, b) in self.callee_pairs {
+            if used.contains(a) || used.contains(b) {
+                free_saved.insert(a);
+                free_saved.insert(b);
+            }
+        }
         let [saved_lo, saved_hi] = env.callee_saved.0;
-        let allowed = self.allocatable.intersect(PRegSet([used.0[0] | !saved_lo, used.0[1] | !saved_hi]));
+        let allowed = self.allocatable.intersect(PRegSet([free_saved.0[0] | !saved_lo, free_saved.0[1] | !saved_hi]));
         self.before_float_recolor.clear();
         if !self.build_affinities(f, env, allowed) {
             return;
@@ -3308,7 +3342,7 @@ impl RegAllocator {
         let mut built = false;
         let mut scores = CopyScores::new();
         let mut displaced = CopyScores::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             let mut changed = false;
             for id in 0..self.intervals.len() as u32 {
                 if self.copy_neighbors(id).is_empty() {
@@ -4428,6 +4462,39 @@ mod copy_optimization_tests {
             assert!(!allocator.swap_copy_group(&mut occ, &[0, 1], 0, 1));
             assert_eq!(allocator.intervals.iter().map(|it| it.reg).collect::<Vec<_>>(), [0, 0, 1, 1]);
         }
+    }
+
+    #[test]
+    fn callee_pair_mate_is_free_for_recolor() {
+        let mut allocator = RegAllocator::default();
+        const PAIRS: &[(PReg, PReg)] = &[(PReg(19), PReg(20))];
+        allocator.set_callee_pairs(PAIRS);
+        assert_eq!(allocator.callee_mate(PReg(19)), Some(PReg(20)));
+        assert_eq!(allocator.callee_mate(PReg(20)), Some(PReg(19)));
+        assert_eq!(allocator.callee_mate(PReg(21)), None);
+        let mut env = RegEnv {
+            allocatable: [vec![PReg(0), PReg(19), PReg(20)], vec![]],
+            callee_saved: PRegSet::EMPTY,
+            partially_saved: PRegSet::EMPTY,
+        };
+        env.callee_saved.insert(PReg(19));
+        env.callee_saved.insert(PReg(20));
+        allocator.intervals.push(Interval {
+            vreg: 0,
+            class: RegClass::Int,
+            reg: NO_REG,
+            spilled: false,
+            ranges: SmallVec::from_slice(&[Range { from: 0, to: 2 }]),
+            use_range: 0..0,
+            scan: 0,
+            lazy_until: 0,
+        });
+        allocator.last_reg = vec![NO_REG];
+        allocator.copy_class = vec![0];
+        allocator.class_reg = vec![NO_REG];
+        allocator.assign(0, PReg(19), &env);
+        assert!(allocator.used_callee.contains(PReg(19)));
+        assert!(allocator.used_callee.contains(PReg(20)));
     }
 }
 
