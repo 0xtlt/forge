@@ -1589,6 +1589,9 @@ block3:
     let f = m.bodies.iter_mut().flatten().next().unwrap();
     let &[entry, else_block, then_block, join] = f.layout.as_slice() else { panic!("expected a diamond") };
 
+    let layout_idx = PASSES.iter().position(|p| p.name == "layout").unwrap();
+    assert!(!options().steps[layout_idx].cfg_preserving);
+
     run_passes(&["layout", "cse"], f, &cx);
 
     assert_eq!(f.layout, [entry, then_block, else_block, join]);
