@@ -150,6 +150,11 @@ pub struct LowerCtx {
     aux_insts: Vec<MInst>,
     cases: Vec<(u64, BlockCall)>,
     stack: Vec<Block>,
+    // Cached IR analyses for the current function (reused across calls).
+    cfg: forge_ir::analysis::Cfg,
+    dt: forge_ir::analysis::DomTree,
+    li: Option<forge_ir::analysis::LoopInfo>,
+    cfg_valid: bool,
 }
 
 struct AuxBlock {
@@ -331,9 +336,12 @@ impl<'a> Lower<'a> {
             && f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::VariadicStart));
         c.tail_call = None;
         c.invoke_call = None;
-        c.has_stack_addr = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. } | InstData::VariadicStart));
+        c.has_stack_addr = (!f.slots.is_empty() || f.sig.variadic_from.is_some())
+            && f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. } | InstData::VariadicStart));
         c.aux.clear();
         c.aux_insts.clear();
+        c.cfg_valid = false;
+        c.li = None;
 
         let Some(entry) = f.entry_block() else { return Err(CodegenError::Invalid("function without blocks".into())) };
         // Reachability (DFS).
@@ -373,28 +381,109 @@ impl<'a> Lower<'a> {
         // Uses, colors, aliases, edges.
         for &b in &c.order {
             let mut color = 0u32;
-            for &inst in f.block_insts(b) {
+            let insts = f.block_insts(b);
+            for &inst in insts {
                 c.inst_block[inst.index()] = b.0;
                 let d = f.inst(inst);
-                if d.writes_memory() || matches!(d, InstData::Trap { .. }) {
+                if d.writes_memory() || matches!(*d, InstData::Trap { .. }) {
                     color += 1;
                 }
                 c.inst_color[inst.index()] = color;
-                f.for_each_arg(inst, |v| c.uses[f.resolve(v).index()] += 1);
-                if let InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } = *d {
-                    let r = f.first_result(inst);
-                    c.alias[r.index()] = f.resolve(arg).0;
+                match *d {
+                    InstData::Iconst { .. }
+                    | InstData::Fconst { .. }
+                    | InstData::Vconst { .. }
+                    | InstData::StackAddr { .. }
+                    | InstData::SymbolAddr { .. }
+                    | InstData::TlsAddr { .. }
+                    | InstData::Trap { .. }
+                    | InstData::LandingPad
+                    | InstData::Fence { .. }
+                    | InstData::VariadicStart => {}
+                    InstData::Unary { op, arg, .. } => {
+                        let ra = f.resolve(arg);
+                        c.uses[ra.index()] += 1;
+                        if matches!(op, UnaryOp::Trunc | UnaryOp::NonNull) {
+                            let r = f.first_result(inst);
+                            c.alias[r.index()] = ra.0;
+                        }
+                    }
+                    InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } | InstData::Splat { arg: addr, .. } => {
+                        c.uses[f.resolve(addr).index()] += 1;
+                    }
+                    InstData::Binary { args: [a, b2], .. }
+                    | InstData::Icmp { args: [a, b2], .. }
+                    | InstData::Fcmp { args: [a, b2], .. }
+                    | InstData::Overflow { args: [a, b2], .. }
+                    | InstData::Store { value: a, addr: b2, .. }
+                    | InstData::AtomicStore { value: a, addr: b2, .. } => {
+                        c.uses[f.resolve(a).index()] += 1;
+                        c.uses[f.resolve(b2).index()] += 1;
+                    }
+                    InstData::Select { cond, args: [a, b2] } => {
+                        c.uses[f.resolve(cond).index()] += 1;
+                        c.uses[f.resolve(a).index()] += 1;
+                        c.uses[f.resolve(b2).index()] += 1;
+                    }
+                    InstData::Call { args, .. } | InstData::Return { args } => {
+                        for &v in f.list(args) {
+                            c.uses[f.resolve(v).index()] += 1;
+                        }
+                    }
+                    InstData::Jump { dest } => {
+                        for &v in f.list(dest.args) {
+                            c.uses[f.resolve(v).index()] += 1;
+                        }
+                    }
+                    InstData::Brif { cond, then_dest, else_dest } => {
+                        c.uses[f.resolve(cond).index()] += 1;
+                        for &v in f.list(then_dest.args) {
+                            c.uses[f.resolve(v).index()] += 1;
+                        }
+                        for &v in f.list(else_dest.args) {
+                            c.uses[f.resolve(v).index()] += 1;
+                        }
+                    }
+                    _ => {
+                        f.for_each_arg(inst, |v| c.uses[f.resolve(v).index()] += 1);
+                    }
                 }
-                f.for_each_dest(inst, |bc| c.in_edges[bc.block.index()] += 1);
+            }
+            if let Some(&t) = insts.last() {
+                match *f.inst(t) {
+                    InstData::Jump { dest } => c.in_edges[dest.block.index()] += 1,
+                    InstData::Brif { then_dest, else_dest, .. } => {
+                        c.in_edges[then_dest.block.index()] += 1;
+                        c.in_edges[else_dest.block.index()] += 1;
+                    }
+                    InstData::Invoke { normal, unwind, .. } => {
+                        c.in_edges[normal.block.index()] += 1;
+                        c.in_edges[unwind.block.index()] += 1;
+                    }
+                    InstData::Switch { table, .. } => {
+                        let sw = &f.switches[table.index()];
+                        for &(_, bc) in &sw.cases {
+                            c.in_edges[bc.block.index()] += 1;
+                        }
+                        c.in_edges[sw.default.block.index()] += 1;
+                    }
+                    _ => {}
+                }
             }
         }
+        let mut has_v128 = false;
         for v in &f.values {
             if v.ty == Type::I128 {
                 return unsupported("i128 values must be legalized before instruction selection");
             }
+            has_v128 |= v.ty == Type::V128;
         }
 
-        self.find_high_vector_uses();
+        if has_v128 {
+            self.find_high_vector_uses();
+        } else {
+            self.c.high_vector.clear();
+        }
         self.plan_constant_hoisting();
 
         self.c.range_facts.clear();
@@ -497,13 +586,11 @@ impl<'a> Lower<'a> {
         // header) go to the end, out of the hot path: the branch then falls
         // through into the loop. The others stay after their block.
         let mut deferred: Vec<u32> = Vec::new();
-        let cfg = forge_ir::analysis::Cfg::compute(f);
-        let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
-        let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
+        let li_ref = c.li.as_ref().filter(|li| !li.loops.is_empty());
         // `t` leaves the innermost loop of `b`.
-        let exits = |b: Block, t: Block| match li.block_loop[b.index()] {
+        let exits = |b: Block, t: Block| match li_ref.and_then(|li| li.block_loop[b.index()].map(|l| (li, l))) {
             None => false,
-            Some(l) => !li.loops[l as usize].blocks.contains(&t),
+            Some((li, l)) => !li.loops[l as usize].blocks.contains(&t),
         };
         for (k, &b) in ord.iter().enumerate() {
             let li = first[c.mblock_of[b.index()] as usize];
@@ -606,10 +693,16 @@ impl<'a> Lower<'a> {
         if !has_loop {
             return;
         }
-        let cfg = forge_ir::analysis::Cfg::compute(f);
-        let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
+        let old_cfg = std::mem::take(&mut self.c.cfg);
+        let cfg = forge_ir::analysis::Cfg::compute_in(f, old_cfg);
+        let old_dt = std::mem::take(&mut self.c.dt);
+        let dt = forge_ir::analysis::DomTree::compute_in(f, &cfg, old_dt);
         let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
+        self.c.cfg = cfg;
+        self.c.cfg_valid = true;
         if li.loops.is_empty() {
+            self.c.dt = dt;
+            self.c.li = Some(li);
             return;
         }
         self.c.loop_of.extend(li.block_loop.iter().map(|l| l.unwrap_or(NONE)));
@@ -679,6 +772,8 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        self.c.dt = dt;
+        self.c.li = Some(li);
     }
 
     /// Is the current block outside every loop that does not contain
@@ -1209,7 +1304,12 @@ impl<'a> Lower<'a> {
             return;
         }
         checks.sort_unstable_by_key(|&(x, lo, hi, ..)| (x.0, lo, hi));
-        let cfg = forge_ir::analysis::Cfg::compute(f);
+        if !self.c.cfg_valid {
+            let old_cfg = std::mem::take(&mut self.c.cfg);
+            self.c.cfg = forge_ir::analysis::Cfg::compute_in(f, old_cfg);
+            self.c.cfg_valid = true;
+        }
+        let cfg = std::mem::take(&mut self.c.cfg);
         let nb = f.blocks.len();
         let mut facts = std::mem::take(&mut self.c.range_facts);
         let mut pool = std::mem::take(&mut self.c.range_blocks);
@@ -1260,6 +1360,7 @@ impl<'a> Lower<'a> {
                 pool.truncate(start);
             }
         }
+        self.c.cfg = cfg;
         self.c.range_facts = facts;
         self.c.range_blocks = pool;
         self.c.range_checks = checks;
@@ -3207,11 +3308,10 @@ fn amode_regs(m: AMode) -> [Option<Reg>; 2] {
 /// None of the live (not `gone`) instructions in `insts` writes a register
 /// of `kept`, nor reads `unread`: an access can move past them all.
 fn clear_of(insts: &[MInst], gone: &[bool], infos: &[CallInfo], kept: &[Option<Reg>], unread: Option<Reg>) -> bool {
-    insts.iter().zip(gone).filter(|&(_, &g)| !g).all(|(&mi, _)| {
-        let mut mi = mi;
+    insts.iter().zip(gone).filter(|&(_, &g)| !g).all(|(mi, _)| {
         let mut hit = false;
-        mi.visit_operands(infos, &mut |o, kind| {
-            hit |= if kind == OperandKind::Use { Some(*o) == unread } else { kept.contains(&Some(*o)) };
+        mi.visit_operands_ref(infos, |o, kind| {
+            hit |= if kind == OperandKind::Use { Some(o) == unread } else { kept.contains(&Some(o)) };
         });
         !hit
     })
@@ -3234,12 +3334,12 @@ fn sink_edge_increments(c: &mut LowerCtx) {
             };
             let mut last = i;
             for j in i + 1..end.min(i + 33) {
-                let mut next = c.insts[j];
-                if mem_effect(&next) == 2 && !matches!(next, MInst::Store { .. } | MInst::StorePair { .. }) { break; }
+                let next = &c.insts[j];
+                if mem_effect(next) == 2 && !matches!(*next, MInst::Store { .. } | MInst::StorePair { .. }) { break; }
                 let (mut reads_old, mut blocked) = (false, false);
-                next.visit_operands(&c.call_infos, &mut |r, kind| {
-                    blocked |= *r == rd || (*r == rn && kind != OperandKind::Use);
-                    reads_old |= *r == rn && kind == OperandKind::Use;
+                next.visit_operands_ref(&c.call_infos, |r, kind| {
+                    blocked |= r == rd || (r == rn && kind != OperandKind::Use);
+                    reads_old |= r == rn && kind == OperandKind::Use;
                 });
                 if blocked { break; }
                 if reads_old { last = j; }
@@ -3645,10 +3745,10 @@ fn reuse_consts(
         }
     };
     for (k, mb) in mblocks.iter().enumerate() {
-        for inst in &mut insts[mb.start as usize..mb.end as usize] {
-            inst.visit_operands(infos, &mut |r, kind| {
+        for inst in &insts[mb.start as usize..mb.end as usize] {
+            inst.visit_operands_ref(infos, |r, kind| {
                 if matches!(kind, OperandKind::Use) {
-                    note(*r, k)
+                    note(r, k)
                 }
             });
         }

@@ -740,21 +740,26 @@ impl MInst {
     /// Calls `f` for each register operand, in a fixed order, skipping
     /// physical registers the allocator does not manage. For moves the
     /// destination comes first.
+    #[inline]
     pub fn visit_operands(&mut self, infos: &[CallInfo], f: &mut impl FnMut(&mut Reg, OperandKind)) {
         use OperandKind::*;
+        #[inline(always)]
+        fn amode_mut(m: &mut AMode, v: &mut impl FnMut(&mut Reg, OperandKind)) {
+            match m {
+                AMode::RegOff { rn, .. } => v(rn, Use),
+                AMode::RegReg { rn, rm, .. } | AMode::RegExt { rn, rm, .. } => {
+                    v(rn, Use);
+                    v(rm, Use)
+                }
+                AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Symbol { .. } => {}
+            }
+        }
         let mut v = |r: &mut Reg, k: OperandKind| {
             if r.is_virtual() || is_ra_preg(r.to_preg()) {
                 f(r, k)
             }
         };
-        let amode = |m: &mut AMode, v: &mut dyn FnMut(&mut Reg, OperandKind)| match m {
-            AMode::RegOff { rn, .. } => v(rn, Use),
-            AMode::RegReg { rn, rm, .. } | AMode::RegExt { rn, rm, .. } => {
-                v(rn, Use);
-                v(rm, Use)
-            }
-            AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Symbol { .. } => {}
-        };
+        let amode = amode_mut;
         match self {
             MInst::AluRRR { rd, rn, rm, .. }
             | MInst::AluRRRShift { rd, rn, rm, .. }
@@ -937,6 +942,224 @@ impl MInst {
                 }
                 for p in ci.defs.iter() {
                     v(&mut Reg::preg(p), Def)
+                }
+            }
+            MInst::CondBr { kind, .. } => match kind {
+                CondBrKind::Cond(_) => {}
+                CondBrKind::Zero(r, _) | CondBrKind::NotZero(r, _) | CondBrKind::TestBit(r, _, _) => v(r, Use),
+            },
+            MInst::JumpTable { idx, .. } => v(idx, Use),
+            MInst::MemInline { dst, src, .. } => {
+                for p in [dst, src] {
+                    if let Place::Reg(r) = p {
+                        v(r, Use)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Read-only version of [`Self::visit_operands`]: avoids copying the
+    /// instruction when callers only inspect operands.
+    #[inline]
+    pub fn visit_operands_ref(&self, infos: &[CallInfo], mut f: impl FnMut(Reg, OperandKind)) {
+        use OperandKind::*;
+        #[inline(always)]
+        fn amode_ref(m: AMode, v: &mut impl FnMut(Reg, OperandKind)) {
+            match m {
+                AMode::RegOff { rn, .. } => v(rn, Use),
+                AMode::RegReg { rn, rm, .. } | AMode::RegExt { rn, rm, .. } => {
+                    v(rn, Use);
+                    v(rm, Use)
+                }
+                AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Symbol { .. } => {}
+            }
+        }
+        let mut v = |r: Reg, k: OperandKind| {
+            if r.is_virtual() || is_ra_preg(r.to_preg()) {
+                f(r, k)
+            }
+        };
+        match *self {
+            MInst::AluRRR { rd, rn, rm, .. }
+            | MInst::AluRRRShift { rd, rn, rm, .. }
+            | MInst::AluRRRExt { rd, rn, rm, .. }
+            | MInst::Extr { rd, rn, rm, .. }
+            | MInst::CSel { rd, rn, rm, .. }
+            | MInst::FpuRRR { rd, rn, rm, .. }
+            | MInst::FpuCsel { rd, rn, rm, .. } => {
+                v(rd, Def);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::AluRRImm12 { rd, rn, .. }
+            | MInst::AluRRImmLogic { rd, rn, .. }
+            | MInst::BitRR { rd, rn, .. }
+            | MInst::Bfm { rd, rn, .. }
+            | MInst::FpuRR { rd, rn, .. }
+            | MInst::MovToFpu { rd, rn, .. }
+            | MInst::MovFromFpu { rd, rn, .. }
+            | MInst::IntToFpu { rd, rn, .. }
+            | MInst::FpuToInt { rd, rn, .. }
+            | MInst::VecCnt { rd, rn }
+            | MInst::VecAddv { rd, rn }
+            | MInst::VecRR { rd, rn, .. }
+            | MInst::VecReduce { rd, rn, .. }
+            | MInst::VecShiftImm { rd, rn, .. }
+            | MInst::VecDupGpr { rd, rn, .. }
+            | MInst::VecDupElem { rd, rn, .. }
+            | MInst::VecUmov { rd, rn, .. }
+            | MInst::VecLd1r { rd, rn, .. }
+            | MInst::VecLane0 { rd, rn } => {
+                v(rd, Def);
+                v(rn, Use)
+            }
+            MInst::VecRRR { rd, rn, rm, .. }
+            | MInst::VecExt { rd, rn, rm, .. }
+            | MInst::VecFmulElem { rd, rn, rm, .. }
+            | MInst::VecInsGpr { rd, rn, rm, .. }
+            | MInst::VecInsElem { rd, rn, rm, .. }
+            | MInst::BfmInsert { rd, base: rn, src: rm, .. } => {
+                v(rd, Def);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::VecBsl { rd, mask, a, b, hint } => {
+                v(rd, Def);
+                match hint {
+                    1 => {
+                        v(a, Use);
+                        v(mask, Use);
+                        v(b, Use)
+                    }
+                    2 => {
+                        v(b, Use);
+                        v(mask, Use);
+                        v(a, Use)
+                    }
+                    _ => {
+                        v(mask, Use);
+                        v(a, Use);
+                        v(b, Use)
+                    }
+                }
+            }
+            MInst::VecMla { rd, acc, rn, rm, .. } => {
+                v(rd, Def);
+                v(acc, Use);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::Raw { regs, n, ndef, tied, .. } => {
+                let (n, ndef) = (n as usize + usize::from(tied != 0), ndef as usize);
+                for (i, &r) in regs.iter().enumerate().take(n) {
+                    v(r, if i < ndef { EarlyDef } else { Use });
+                }
+            }
+            MInst::VecCrypto { rd, acc, rn, rm, .. } => {
+                v(rd, EarlyDef);
+                v(acc, Use);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::VecTbl2 { rd, a, b, ia, ib } => {
+                v(rd, EarlyDef);
+                v(a, Use);
+                v(b, Use);
+                v(ia, Use);
+                v(ib, Use)
+            }
+            MInst::VecLoadConst { rd, .. } | MInst::LoadConst { rd, .. } | MInst::FpuLoadConst { rd, .. } => v(rd, Def),
+            MInst::Mov { rd, rm } => {
+                v(rd, Def);
+                v(rm, Use)
+            }
+            MInst::FMov { rd, rn } | MInst::VMov { rd, rn } | MInst::VecGetHi { rd, rn } => {
+                v(rd, Def);
+                v(rn, Use)
+            }
+            MInst::VecFromHalves { rd, lo, hi } => {
+                v(rd, Def);
+                v(lo, Use);
+                v(hi, Use)
+            }
+            MInst::AluRRRR { rd, rn, rm, ra, .. } => {
+                v(rd, Def);
+                v(rn, Use);
+                v(rm, Use);
+                v(ra, Use)
+            }
+            MInst::CCmp { rn, rm, .. } | MInst::FpuCmp { rn, rm, .. } => {
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::CCmpImm { rn, .. } => v(rn, Use),
+            MInst::Load { rd, mem, .. } => {
+                v(rd, Def);
+                amode_ref(mem, &mut v)
+            }
+            MInst::Store { rt, mem, .. } => {
+                v(rt, Use);
+                amode_ref(mem, &mut v)
+            }
+            MInst::LoadPair { rd1, rd2, mem, .. } => {
+                v(rd1, Def);
+                v(rd2, Def);
+                amode_ref(mem, &mut v)
+            }
+            MInst::StorePair { rt1, rt2, mem, .. } => {
+                v(rt1, Use);
+                v(rt2, Use);
+                amode_ref(mem, &mut v)
+            }
+            MInst::FCopysign { rd, rn, rm, .. } => {
+                v(rd, EarlyDef);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::AtomicRmw { rs, rt, rn, lse, .. } => {
+                v(rt, if lse { Def } else { EarlyDef });
+                v(rs, Use);
+                v(rn, Use)
+            }
+            MInst::AtomicCas { rd, rexp, rnew, rn, lse, .. } => {
+                v(rd, if lse { Def } else { EarlyDef });
+                v(rexp, Use);
+                v(rnew, Use);
+                v(rn, Use)
+            }
+            MInst::AtomicNand { rd, rn, rv, .. } => {
+                v(rd, EarlyDef);
+                v(rn, Use);
+                v(rv, Use)
+            }
+            MInst::LoadAcquire { rt, rn, .. } => {
+                v(rt, Def);
+                v(rn, Use)
+            }
+            MInst::StoreRelease { rt, rn, .. } => {
+                v(rt, Use);
+                v(rn, Use)
+            }
+            MInst::Fence { .. } | MInst::CompilerBarrier | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::Trap { .. } => {}
+            MInst::SymbolAddr { rd, .. } | MInst::StackAddr { rd, .. } => v(rd, Def),
+            MInst::TlsAddr { info, .. } | MInst::Call { info, .. } | MInst::Ret { info } | MInst::TailCall { info, .. } => {
+                let ci = infos[info as usize];
+                for p in ci.uses.iter() {
+                    v(Reg::preg(p), Use)
+                }
+                for p in ci.defs.iter() {
+                    v(Reg::preg(p), Def)
+                }
+            }
+            MInst::CallInd { rn, info } => {
+                v(rn, Use);
+                let ci = infos[info as usize];
+                for p in ci.uses.iter() {
+                    v(Reg::preg(p), Use)
+                }
+                for p in ci.defs.iter() {
+                    v(Reg::preg(p), Def)
                 }
             }
             MInst::CondBr { kind, .. } => match kind {

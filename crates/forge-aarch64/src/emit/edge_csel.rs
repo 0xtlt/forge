@@ -50,7 +50,7 @@
 
 use forge_codegen::{Edit, Loc, PReg, Reg};
 
-use super::edge_hoist::{Consts, EdgeMoves, edge_moves, live_in, succs};
+use super::edge_hoist::{Consts, EdgeMoves, edge_moves, is_candidate_edge_block, live_in, succs};
 use super::{NONE, copyable_test};
 use crate::inst::*;
 use crate::lower::LowerCtx;
@@ -163,6 +163,7 @@ fn selects_of(lc: &LowerCtx, remat_def: &[u32], m: &EdgeMoves, gap: u32, cond: C
 /// blocks it dropped). The selects go to `out` by gap; edge blocks no branch
 /// goes to any more are added to `dropped` with their jump's target (see
 /// [`super::edge_hoist::drop_blocks`]). Returns the edges converted.
+#[cfg(test)]
 pub(super) fn convert(
     lc: &mut LowerCtx,
     forward: &[u32],
@@ -173,17 +174,36 @@ pub(super) fn convert(
     dropped: &mut Vec<(u32, u32)>,
     out: &mut Vec<Select>,
 ) -> u32 {
+    convert_with_live(lc, forward, edits, remat_def, arg_only, slot_off, dropped, out, None)
+}
+
+pub(super) fn convert_with_live(
+    lc: &mut LowerCtx,
+    forward: &[u32],
+    edits: &mut Vec<Edit>,
+    remat_def: &[u32],
+    arg_only: &[bool],
+    slot_off: &[u32],
+    dropped: &mut Vec<(u32, u32)>,
+    out: &mut Vec<Select>,
+    cached_live: Option<&[u64]>,
+) -> u32 {
     out.clear();
     let nb = lc.mblocks.len();
+    if nb < 2 {
+        return 0;
+    }
     let n = lc.num_mblock_ids as usize;
     let emitted = |li: usize| forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id;
     let mut index_of = vec![NONE; n];
     for (li, mb) in lc.mblocks.iter().enumerate() {
         index_of[mb.id as usize] = li as u32;
     }
-    let consts = Consts::new(lc, remat_def, arg_only, slot_off);
+    let mut consts = Consts::new(remat_def, arg_only, slot_off);
+    const NO_MOVES: u32 = NONE - 1;
     let mut cands: Vec<(usize, bool, usize)> = Vec::new();
-    let mut moves: Vec<Option<Option<EdgeMoves>>> = (0..nb).map(|_| None).collect();
+    let mut moves_idx: Vec<u32> = Vec::new();
+    let mut moves_pool: Vec<Option<EdgeMoves>> = Vec::new();
     for p in 0..nb {
         let mb = &lc.mblocks[p];
         if !emitted(p) || mb.end <= mb.start {
@@ -199,12 +219,39 @@ pub(super) fn convert(
                 continue;
             }
             let e = e as usize;
-            let eb = &lc.mblocks[e];
-            if eb.end <= eb.start || !matches!(lc.insts[eb.end as usize - 1], MInst::Jump { .. }) {
+            if moves_idx.get(e).copied().unwrap_or(NONE) == NO_MOVES {
                 continue;
             }
-            let m = moves[e].get_or_insert_with(|| edge_moves(lc, edits, &consts, forward, e));
-            if m.is_some() {
+            let slot = if moves_idx.is_empty() {
+                if !is_candidate_edge_block(lc, e) {
+                    continue;
+                }
+                moves_idx.resize(nb, NONE);
+                NONE
+            } else {
+                moves_idx[e]
+            };
+            let idx = if slot == NONE {
+                if !is_candidate_edge_block(lc, e) {
+                    moves_idx[e] = NO_MOVES;
+                    continue;
+                }
+                match edge_moves(lc, edits, &mut consts, forward, e) {
+                    Some(em) => {
+                        let k = moves_pool.len() as u32;
+                        moves_pool.push(Some(em));
+                        moves_idx[e] = k;
+                        k
+                    }
+                    None => {
+                        moves_idx[e] = NO_MOVES;
+                        continue;
+                    }
+                }
+            } else {
+                slot
+            };
+            if idx != NO_MOVES {
                 cands.push((p, side, e));
             }
         }
@@ -232,12 +279,19 @@ pub(super) fn convert(
             }
         }
     }
-    let live = live_in(lc, edits, &index_of);
-    for m in moves.iter_mut() {
-        if let Some(Some(em)) = m {
+    let live_owned;
+    let live: &[u64] = match cached_live {
+        Some(l) => l,
+        None => {
+            live_owned = live_in(lc, edits, &index_of);
+            &live_owned
+        }
+    };
+    for m in moves_pool.iter_mut() {
+        if let Some(em) = m {
             let t = index_of.get(forward[em.target as usize] as usize).copied().unwrap_or(NONE);
             let live_t = if t == NONE { !0 } else { live[t as usize] };
-            *m = Some(std::mem::replace(em, EdgeMoves::empty()).finish(live_t));
+            *m = std::mem::replace(em, EdgeMoves::empty()).finish(live_t);
         }
     }
     let mut owner = vec![NONE; nb];
@@ -263,7 +317,7 @@ pub(super) fn convert(
     // edge's sources, selected registers nor what either target reads.
     let mut reserved = vec![0u64; nb];
     for &(p, _, e) in &cands {
-        let Some(m) = moves[e].as_ref().unwrap().as_ref() else { continue };
+        let Some(m) = moves_pool[moves_idx[e] as usize].as_ref() else { continue };
         let t = index_of.get(forward[m.target as usize] as usize).copied().unwrap_or(NONE);
         reserved[p] |= m.writes | m.reads | if t == NONE { !0 } else { live[t as usize] };
     }
@@ -272,7 +326,7 @@ pub(super) fn convert(
     // whether the branch then goes).
     let mut sites: Vec<(usize, usize, bool, smallvec::SmallVec<[Select; 4]>, bool)> = Vec::new();
     for &(p, side, e) in &cands {
-        let Some(m) = moves[e].as_ref().unwrap().as_ref() else { continue };
+        let Some(m) = moves_pool[moves_idx[e] as usize].as_ref() else { continue };
         let mb = &lc.mblocks[p];
         let last = mb.end - 1;
         let MInst::CondBr { kind: CondBrKind::Cond(c), taken, not_taken } = lc.insts[last as usize] else { continue };
@@ -326,7 +380,7 @@ pub(super) fn convert(
             k += 1;
         }
         let n = (k - i) as i64;
-        let nm = moves[e].as_ref().unwrap().as_ref().unwrap().moves.len() as i64;
+        let nm = moves_pool[moves_idx[e] as usize].as_ref().unwrap().moves.len() as i64;
         let cost: i64 = sites[i..k].iter().map(|x| x.3.iter().map(|s| 1 + i64::from(matches!(s.src, SelSrc::Temp(..)))).sum::<i64>()).sum();
         let joins = sites[i..k].iter().filter(|x| x.4).count() as i64;
         let gain = nm + 1 + joins - cost;
@@ -349,7 +403,7 @@ pub(super) fn convert(
     let mut gone: Vec<(u32, u32)> = Vec::with_capacity(done.len());
     let mut dropped_e = vec![false; nb];
     for &(e, p, side) in &done {
-        let target = moves[e].as_ref().unwrap().as_ref().unwrap().target;
+        let target = moves_pool[moves_idx[e] as usize].as_ref().unwrap().target;
         let last = lc.mblocks[p].end as usize - 1;
         if let MInst::CondBr { taken, not_taken, .. } = &mut lc.insts[last] {
             *(if side { taken } else { not_taken }) = target;

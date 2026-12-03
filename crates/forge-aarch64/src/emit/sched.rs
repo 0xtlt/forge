@@ -48,7 +48,6 @@
 //! keep their bounds. `FORGE_NO_INT_SCHED=1` turns the pass off.
 
 use forge_codegen::{Reg, RegClass};
-use smallvec::SmallVec;
 
 use crate::inst::*;
 use crate::lower::MBlock;
@@ -80,14 +79,44 @@ enum Mem {
     Store,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy)]
 struct Node {
-    defs: SmallVec<[Reg; 2]>,
-    uses: SmallVec<[Reg; 4]>,
-    mem: Option<Mem>,
+    defs: [Reg; 2],
+    uses: [Reg; 4],
+    ndef: u8,
+    nuse: u8,
+    mem: Mem,
     flags_def: bool,
     flags_use: bool,
     lat: u16,
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        let zr = Reg::preg(XZR);
+        Self { defs: [zr; 2], uses: [zr; 4], ndef: 0, nuse: 0, mem: Mem::None, flags_def: false, flags_use: false, lat: 1 }
+    }
+}
+
+impl Node {
+    #[inline]
+    fn defs(&self) -> &[Reg] {
+        &self.defs[..self.ndef as usize]
+    }
+    #[inline]
+    fn uses(&self) -> &[Reg] {
+        &self.uses[..self.nuse as usize]
+    }
+    #[inline]
+    fn push_def(&mut self, r: Reg) {
+        self.defs[self.ndef as usize] = r;
+        self.ndef += 1;
+    }
+    #[inline]
+    fn push_use(&mut self, r: Reg) {
+        self.uses[self.nuse as usize] = r;
+        self.nuse += 1;
+    }
 }
 
 impl Scratch {
@@ -132,12 +161,12 @@ fn sets_flags(op: AluOp) -> bool {
     matches!(op, AluOp::Adds | AluOp::Subs | AluOp::Ands)
 }
 
-fn amode_regs(m: &AMode, uses: &mut SmallVec<[Reg; 4]>) {
+fn amode_regs(m: &AMode, n: &mut Node) {
     match *m {
-        AMode::RegOff { rn, .. } => uses.push(rn),
+        AMode::RegOff { rn, .. } => n.push_use(rn),
         AMode::RegReg { rn, rm, .. } | AMode::RegExt { rn, rm, .. } => {
-            uses.push(rn);
-            uses.push(rm);
+            n.push_use(rn);
+            n.push_use(rm);
         }
         AMode::Symbol { .. } | AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. } => {}
     }
@@ -146,101 +175,132 @@ fn amode_regs(m: &AMode, uses: &mut SmallVec<[Reg; 4]>) {
 /// Registers, flags and memory effect of a schedulable instruction; `None`
 /// for a region boundary.
 fn node_of(mi: &MInst) -> Option<Node> {
-    let mut n = Node { mem: Some(Mem::None), lat: 1, ..Node::default() };
+    let mut n = Node::default();
     match *mi {
         MInst::AluRRR { op, rd, rn, rm, .. } => {
-            n.defs.push(rd);
-            n.uses.extend([rn, rm]);
+            n.push_def(rd);
+            n.push_use(rn);
+            n.push_use(rm);
             n.flags_def = sets_flags(op);
             n.lat = alu_lat(op);
         }
         MInst::AluRRRShift { op, rd, rn, rm, .. } | MInst::AluRRRExt { op, rd, rn, rm, .. } => {
-            n.defs.push(rd);
-            n.uses.extend([rn, rm]);
+            n.push_def(rd);
+            n.push_use(rn);
+            n.push_use(rm);
             n.flags_def = sets_flags(op);
             n.lat = alu_lat(op).max(2);
         }
         MInst::AluRRImm12 { op, rd, rn, .. } | MInst::AluRRImmLogic { op, rd, rn, .. } => {
-            n.defs.push(rd);
-            n.uses.push(rn);
+            n.push_def(rd);
+            n.push_use(rn);
             n.flags_def = sets_flags(op);
             n.lat = alu_lat(op);
         }
         MInst::AluRRRR { rd, rn, rm, ra, .. } => {
-            n.defs.push(rd);
-            n.uses.extend([rn, rm, ra]);
+            n.push_def(rd);
+            n.push_use(rn);
+            n.push_use(rm);
+            n.push_use(ra);
             n.lat = 3;
         }
         MInst::BitRR { rd, rn, .. } | MInst::Bfm { rd, rn, .. } => {
-            n.defs.push(rd);
-            n.uses.push(rn);
+            n.push_def(rd);
+            n.push_use(rn);
         }
         MInst::BfmInsert { rd, base, src, .. } => {
-            n.defs.push(rd);
-            n.uses.extend([base, src]);
+            n.push_def(rd);
+            n.push_use(base);
+            n.push_use(src);
         }
         MInst::Extr { rd, rn, rm, .. } => {
-            n.defs.push(rd);
-            n.uses.extend([rn, rm]);
+            n.push_def(rd);
+            n.push_use(rn);
+            n.push_use(rm);
         }
-        MInst::LoadConst { rd, .. } | MInst::StackAddr { rd, .. } => n.defs.push(rd),
+        MInst::LoadConst { rd, .. } | MInst::StackAddr { rd, .. } => n.push_def(rd),
         MInst::SymbolAddr { rd, got, .. } => {
-            n.defs.push(rd);
+            n.push_def(rd);
             n.lat = 2;
             // A GOT address is a load from the GOT entry.
             if got {
-                n.mem = Some(Mem::Load);
+                n.mem = Mem::Load;
             }
         }
         MInst::Mov { rd, rm } => {
-            n.defs.push(rd);
-            n.uses.push(rm);
+            n.push_def(rd);
+            n.push_use(rm);
         }
         MInst::CSel { rd, rn, rm, .. } => {
-            n.defs.push(rd);
-            n.uses.extend([rn, rm]);
+            n.push_def(rd);
+            n.push_use(rn);
+            n.push_use(rm);
             n.flags_use = true;
         }
         MInst::CCmp { rn, rm, .. } => {
-            n.uses.extend([rn, rm]);
+            n.push_use(rn);
+            n.push_use(rm);
             n.flags_use = true;
             n.flags_def = true;
         }
         MInst::CCmpImm { rn, .. } => {
-            n.uses.push(rn);
+            n.push_use(rn);
             n.flags_use = true;
             n.flags_def = true;
         }
         MInst::Load { rd, ref mem, .. } => {
-            n.defs.push(rd);
-            amode_regs(mem, &mut n.uses);
-            n.mem = Some(Mem::Load);
+            n.push_def(rd);
+            amode_regs(mem, &mut n);
+            n.mem = Mem::Load;
             n.lat = 4;
         }
         MInst::LoadPair { rd1, rd2, ref mem, .. } => {
-            n.defs.extend([rd1, rd2]);
-            amode_regs(mem, &mut n.uses);
-            n.mem = Some(Mem::Load);
+            n.push_def(rd1);
+            n.push_def(rd2);
+            amode_regs(mem, &mut n);
+            n.mem = Mem::Load;
             n.lat = 4;
         }
         MInst::Store { rt, ref mem, .. } => {
-            n.uses.push(rt);
-            amode_regs(mem, &mut n.uses);
-            n.mem = Some(Mem::Store);
+            n.push_use(rt);
+            amode_regs(mem, &mut n);
+            n.mem = Mem::Store;
         }
         MInst::StorePair { rt1, rt2, ref mem, .. } => {
-            n.uses.extend([rt1, rt2]);
-            amode_regs(mem, &mut n.uses);
-            n.mem = Some(Mem::Store);
+            n.push_use(rt1);
+            n.push_use(rt2);
+            amode_regs(mem, &mut n);
+            n.mem = Mem::Store;
         }
         _ => return None,
     }
     let zr = Reg::preg(XZR);
-    if n.defs.iter().chain(n.uses.iter()).any(|r| !r.is_virtual() && *r != zr) {
-        return None;
+    let mut w = 0u8;
+    for i in 0..n.ndef as usize {
+        let r = n.defs[i];
+        if r == zr {
+            continue;
+        }
+        if !r.is_virtual() {
+            return None;
+        }
+        n.defs[w as usize] = r;
+        w += 1;
     }
-    n.defs.retain(|r| *r != zr);
-    n.uses.retain(|r| *r != zr);
+    n.ndef = w;
+    let mut w = 0u8;
+    for i in 0..n.nuse as usize {
+        let r = n.uses[i];
+        if r == zr {
+            continue;
+        }
+        if !r.is_virtual() {
+            return None;
+        }
+        n.uses[w as usize] = r;
+        w += 1;
+    }
+    n.nuse = w;
     Some(n)
 }
 
@@ -333,8 +393,8 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
     let k = region.len();
     debug_assert_eq!(k, s.nodes.len());
     debug_assert!(k <= 64);
-    // Nothing to overlap without a long-latency instruction.
-    if k < 3 || !s.nodes.iter().any(|n| n.lat >= LONG_LATENCY) {
+    // Nothing to overlap without a hoistable long-latency instruction.
+    if k < 3 || !s.nodes[1..].iter().any(|n| n.lat >= LONG_LATENCY) {
         return false;
     }
     // Instructions a compare of the region folds into join the flag chain
@@ -343,7 +403,7 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
     s.glue.resize(k, u8::MAX);
     for c in 0..k {
         if let Some(src) = compare_source(&region[c])
-            && let Some(j) = (0..c).rev().find(|&j| s.nodes[j].defs.contains(&src))
+            && let Some(j) = (0..c).rev().find(|&j| s.nodes[j].defs().contains(&src))
             && foldable_alu(&region[j])
         {
             s.nodes[j].flags_def = true;
@@ -356,17 +416,22 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
     s.raw.resize(k, 0);
     for i in 0..k {
         let bump = base_bump(&region[i]);
+        let b = s.nodes[i];
+        let b_defs = b.defs();
+        let b_uses = b.uses();
         for j in 0..i {
-            let (a, b) = (&s.nodes[j], &s.nodes[i]);
-            let raw = b.uses.iter().any(|r| a.defs.contains(r));
-            let war = b.defs.iter().any(|r| a.uses.contains(r));
-            let waw = b.defs.iter().any(|r| a.defs.contains(r));
+            let a = s.nodes[j];
+            let a_defs = a.defs();
+            let a_uses = a.uses();
+            let raw = b_uses.iter().any(|r| a_defs.contains(r));
+            let war = b_defs.iter().any(|r| a_uses.contains(r));
+            let waw = b_defs.iter().any(|r| a_defs.contains(r));
             let flags = (a.flags_def && (b.flags_use || b.flags_def)) || (a.flags_use && b.flags_def);
-            let mem = match (a.mem, b.mem) {
-                (Some(Mem::Store), Some(Mem::Load | Mem::Store)) | (Some(Mem::Load), Some(Mem::Store)) => true,
-                _ => false,
-            };
-            let writeback = bump.is_some_and(|rn| a.mem != Some(Mem::None) && a.uses.contains(&rn));
+            let mem = matches!(
+                (a.mem, b.mem),
+                (Mem::Store, Mem::Load | Mem::Store) | (Mem::Load, Mem::Store)
+            );
+            let writeback = bump.is_some_and(|rn| a.mem != Mem::None && a_uses.contains(&rn));
             if raw || war || waw || flags || mem || writeback {
                 s.preds[i] |= 1 << j;
             }
@@ -392,13 +457,13 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
     // the original order.
     s.touched.clear();
     for n in &s.nodes {
-        for r in n.uses.iter().chain(n.defs.iter()) {
+        for r in n.uses().iter().chain(n.defs().iter()) {
             let v = r.as_vreg().unwrap().index();
             if s.region_uses[v] == 0 && s.remaining[v] == 0 {
                 s.touched.push(v as u32);
             }
         }
-        for r in &n.uses {
+        for r in n.uses() {
             s.region_uses[r.as_vreg().unwrap().index()] += 1;
         }
     }
@@ -413,8 +478,10 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
     let delta = |n: &Node, remaining: &[u32], region_uses: &[u32]| -> ([i32; 2], [i32; 2]) {
         let mut d = [0i32; 2];
         let mut dead = [0i32; 2];
-        for (x, r) in n.defs.iter().enumerate() {
-            if !n.defs[..x].contains(r) {
+        let defs = n.defs();
+        let nuses = n.uses();
+        for (x, r) in defs.iter().enumerate() {
+            if !defs[..x].contains(r) {
                 let v = r.as_vreg().unwrap().index();
                 if uses.get(v) == Some(&0) {
                     dead[bank(vreg_class[v])] += 1;
@@ -423,10 +490,10 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
                 }
             }
         }
-        for (x, r) in n.uses.iter().enumerate() {
+        for (x, r) in nuses.iter().enumerate() {
             let v = r.as_vreg().unwrap().index();
-            let seen = n.uses[..x].iter().filter(|q| *q == r).count() as u32;
-            if remaining[v] == seen + 1 && dies(v, region_uses) && !n.defs.contains(r) {
+            let seen = nuses[..x].iter().filter(|q| *q == r).count() as u32;
+            if remaining[v] == seen + 1 && dies(v, region_uses) && !defs.contains(r) {
                 d[bank(vreg_class[v])] -= 1;
             }
         }
@@ -440,7 +507,7 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
             limit[b] = limit[b].max(cur[b] + high[b]);
             cur[b] += d[b];
         }
-        for r in &s.nodes[i].uses {
+        for r in s.nodes[i].uses() {
             s.remaining[r.as_vreg().unwrap().index()] -= 1;
         }
     }
@@ -453,41 +520,48 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
     // List scheduling.
     s.order.clear();
     let mut done = 0u64;
+    let all_mask = if k == 64 { u64::MAX } else { (1u64 << k) - 1 };
     cur = [0; 2];
     // Peak of the new order: the fallback and the folded compares may go
     // over the cap, and then the original order stays.
     let mut peak = [0i32; 2];
     while s.order.len() < k {
         let p = s.order.len();
-        let mut best: Option<usize> = None;
+        let mut best: Option<(usize, u32)> = None;
         let mut first: Option<usize> = None;
-        for i in 0..k {
-            if done >> i & 1 != 0 || s.preds[i] & !done != 0 {
+        let mut rem = all_mask & !done;
+        while rem != 0 {
+            let i = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            if s.preds[i] & !done != 0 {
                 continue;
             }
             if first.is_none() {
                 first = Some(i);
             }
             if i > p + MAX_HOIST {
+                break;
+            }
+            let pr = s.prio(i);
+            if best.is_some_and(|(_, bp)| pr <= bp) {
                 continue;
             }
             let (_, high) = delta(&s.nodes[i], &s.remaining, &s.region_uses);
-            let fits = (0..2).all(|b| cur[b] + high[b] <= limit[b]);
-            if fits && best.is_none_or(|b| s.prio(i) > s.prio(b)) {
-                best = Some(i);
+            if cur[0] + high[0] <= limit[0] && cur[1] + high[1] <= limit[1] {
+                best = Some((i, pr));
             }
         }
         // A compare follows the instruction it folds into when it is ready.
         let i = match s.order.last().map(|&l| s.glue[l as usize]) {
             Some(c) if c != u8::MAX && s.preds[c as usize] & !done == 0 => c as usize,
-            _ => best.or(first).expect("a ready instruction"),
+            _ => best.map(|(b, _)| b).or(first).expect("a ready instruction"),
         };
         let (d, high) = delta(&s.nodes[i], &s.remaining, &s.region_uses);
         for b in 0..2 {
             peak[b] = peak[b].max(cur[b] + high[b]);
             cur[b] += d[b];
         }
-        for r in &s.nodes[i].uses {
+        for r in s.nodes[i].uses() {
             s.remaining[r.as_vreg().unwrap().index()] -= 1;
         }
         done |= 1 << i;
@@ -582,7 +656,7 @@ mod tests {
         let mut uses = vec![0u32; 64];
         for mi in insts {
             if let Some(n) = node_of(mi) {
-                for r in &n.uses {
+                for r in n.uses() {
                     uses[r.as_vreg().unwrap().index()] += 1;
                 }
             }
@@ -749,15 +823,15 @@ mod tests {
         }
         let out = run(&src, &[37]);
         assert_permutation(&src, &out);
-        let uses = |r: u32| out.iter().map(|m| node_of(m).unwrap().uses.iter().filter(|u| **u == v(r)).count() as u32).sum::<u32>();
+        let uses = |r: u32| out.iter().map(|m| node_of(m).unwrap().uses().iter().filter(|u| **u == v(r)).count() as u32).sum::<u32>();
         // Live-in: the base v1 and the accumulator's start v3.
         let mut live = 2i32;
         let mut peak = live;
         let mut left: Vec<u32> = (0..64).map(uses).collect();
         for m in &out {
             let n = node_of(m).unwrap();
-            live += n.defs.len() as i32;
-            for r in &n.uses {
+            live += n.defs().len() as i32;
+            for r in n.uses() {
                 let i = r.as_vreg().unwrap().index();
                 left[i] -= 1;
                 if left[i] == 0 {
@@ -794,7 +868,7 @@ mod tests {
     #[test]
     fn got_address_does_not_cross_a_store() {
         let got = MInst::SymbolAddr { rd: v(10), target: forge_codegen::RelocTarget::Func(forge_ir::FuncId(0)), offset: 0, got: true };
-        assert!(node_of(&got).unwrap().mem == Some(Mem::Load));
+        assert!(node_of(&got).unwrap().mem == Mem::Load);
         let src = [ld(1, 2, 0), mul(3, 1, 1), mul(4, 3, 3), st(4, 5), got, ld(11, 10, 0), mul(12, 11, 11), add(13, 12, 4)];
         let out = run(&src, &[13]);
         assert!(pos(&out, st(4, 5)) < pos(&out, got), "{out:?}");

@@ -57,13 +57,13 @@ pub(super) fn bit(p: PReg) -> u64 {
 /// Registers an instruction reads and writes (calls: also what they
 /// clobber). A raw instruction may read registers its operands do not
 /// name: it reads them all.
+#[inline]
 pub(super) fn uses_defs(mi: &MInst, infos: &[CallInfo]) -> (u64, u64) {
     let (mut uses, mut defs) = (0u64, 0u64);
     if matches!(mi, MInst::Raw { .. }) {
         uses = !0;
     }
-    let mut m = *mi;
-    m.visit_operands(infos, &mut |r, k| {
+    mi.visit_operands_ref(infos, |r, k| {
         if k == OperandKind::Use {
             uses |= bit(r.to_preg());
         } else {
@@ -97,25 +97,61 @@ pub(super) fn succs(mi: &MInst, jt: &[u32], out: &mut Vec<u32>) -> Option<()> {
     Some(())
 }
 
+#[derive(Default)]
+struct LiveInScratch {
+    gen_: Vec<u64>,
+    kill: Vec<u64>,
+    out_all: Vec<bool>,
+    succ_start: Vec<u32>,
+    succ_data: Vec<u32>,
+    pad_of: Vec<u32>,
+    normal_only: Vec<(u64, u64)>,
+    tmp: Vec<u32>,
+}
+
+thread_local! {
+    static LIVE_IN_SCRATCH: std::cell::RefCell<LiveInScratch> = std::cell::RefCell::new(LiveInScratch::default());
+}
+
 /// Physical registers live into each block (by index in `mblocks`), after
 /// allocation: instructions and the allocator's edits. The landing pad of
 /// an `invoke` is reached from its call: the edits between the call and
 /// the `invoke` (and the `invoke`) only run on the normal edge.
 pub(super) fn live_in(lc: &LowerCtx, edits: &[Edit], index_of: &[u32]) -> Vec<u64> {
     let nb = lc.mblocks.len();
-    let (mut gen_, mut kill) = (vec![0u64; nb], vec![0u64; nb]);
-    let mut out_all = vec![false; nb];
-    let mut succ: Vec<Vec<u32>> = vec![Vec::new(); nb];
-    // Blocks ending in `invoke`: the landing pad (index, or NONE) and what
-    // the normal edge alone reads and writes (gen, kill).
-    let mut pad_of = vec![NONE; nb];
-    let mut normal_only = vec![(0u64, 0u64); nb];
-    let mut tmp = Vec::new();
+    let mut sc = LIVE_IN_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    sc.gen_.clear();
+    sc.gen_.resize(nb, 0);
+    sc.kill.clear();
+    sc.kill.resize(nb, 0);
+    sc.out_all.clear();
+    sc.out_all.resize(nb, false);
+    sc.succ_start.clear();
+    sc.succ_start.reserve(nb + 1);
+    sc.succ_data.clear();
+    sc.pad_of.clear();
+    sc.normal_only.clear();
+    let mut has_invoke = false;
+    let mut has_back = false;
     let to_index = |t: u32| index_of.get(t as usize).copied().filter(|&x| x != NONE);
+    let mut edit_cursor = 0usize;
     for (li, mb) in lc.mblocks.iter().enumerate() {
+        sc.succ_start.push(sc.succ_data.len() as u32);
         let (mut g, mut k) = (0u64, 0u64);
         let invoke = mb.end > mb.start && matches!(lc.insts[mb.end as usize - 1], MInst::Invoke { .. });
-        let mut ek = edits.partition_point(|e| e.gap < mb.end);
+        if invoke && !has_invoke {
+            has_invoke = true;
+            sc.pad_of.resize(nb, NONE);
+            sc.normal_only.resize(nb, (0, 0));
+        }
+        let mut ek = if edit_cursor > 0 && edits[edit_cursor - 1].gap >= mb.end {
+            edits.partition_point(|e| e.gap < mb.end)
+        } else {
+            while edit_cursor < edits.len() && edits[edit_cursor].gap < mb.end {
+                edit_cursor += 1;
+            }
+            edit_cursor
+        };
         for i in (mb.start..mb.end).rev() {
             let (u, d) = uses_defs(&lc.insts[i as usize], &lc.call_infos);
             g = (g & !d) | u;
@@ -127,38 +163,72 @@ pub(super) fn live_in(lc: &LowerCtx, edits: &[Edit], index_of: &[u32]) -> Vec<u6
                 k |= d;
             }
             if invoke && i + 1 == mb.end {
-                normal_only[li] = (g, k);
+                sc.normal_only[li] = (g, k);
                 (g, k) = (0, 0);
             }
         }
-        (gen_[li], kill[li]) = (g, k);
-        if mb.end == mb.start || succs(&lc.insts[mb.end as usize - 1], &lc.jt_targets, &mut tmp).is_none() {
-            out_all[li] = true;
+        (sc.gen_[li], sc.kill[li]) = (g, k);
+        if mb.end == mb.start || succs(&lc.insts[mb.end as usize - 1], &lc.jt_targets, &mut sc.tmp).is_none() {
+            sc.out_all[li] = true;
         } else if let MInst::Invoke { normal, pad, .. } = lc.insts[mb.end as usize - 1] {
-            succ[li].extend(to_index(normal));
-            pad_of[li] = to_index(pad).unwrap_or(NONE);
+            if let Some(ni) = to_index(normal) {
+                has_back |= ni as usize <= li;
+                sc.succ_data.push(ni);
+            }
+            let pi = to_index(pad).unwrap_or(NONE);
+            if pi != NONE {
+                has_back |= pi as usize <= li;
+            }
+            sc.pad_of[li] = pi;
         } else {
-            succ[li] = tmp.iter().filter_map(|&t| to_index(t)).collect();
+            for &t in &sc.tmp {
+                if let Some(si) = to_index(t) {
+                    has_back |= si as usize <= li;
+                    sc.succ_data.push(si);
+                }
+            }
         }
     }
-    let mut live = gen_.clone();
-    let mut changed = true;
-    while changed {
-        changed = false;
+    sc.succ_start.push(sc.succ_data.len() as u32);
+    let mut live = sc.gen_.clone();
+    loop {
+        let mut changed = false;
         for li in (0..nb).rev() {
-            let mut out = if out_all[li] { !0 } else { succ[li].iter().fold(0, |a, &s| a | live[s as usize]) };
-            // After the call: the normal edge's own edits, or the pad.
-            let (g, k) = normal_only[li];
-            out = g | (out & !k);
-            if pad_of[li] != NONE {
-                out |= live[pad_of[li] as usize];
+            let mut out = if sc.out_all[li] {
+                !0
+            } else {
+                let s0 = sc.succ_start[li] as usize;
+                let s1 = sc.succ_start[li + 1] as usize;
+                let mut acc = 0u64;
+                for &s in &sc.succ_data[s0..s1] {
+                    acc |= live[s as usize];
+                }
+                acc
+            };
+            if has_invoke {
+                // After the call: the normal edge's own edits, or the pad.
+                let (g, k) = sc.normal_only[li];
+                out = g | (out & !k);
+                let pi = sc.pad_of[li];
+                if pi != NONE {
+                    out |= live[pi as usize];
+                }
             }
-            let v = gen_[li] | (out & !kill[li]);
+            let v = sc.gen_[li] | (out & !sc.kill[li]);
             if v != live[li] {
                 live[li] = v;
                 changed = true;
             }
         }
+        if !changed || !has_back {
+            break;
+        }
+    }
+    if [sc.gen_.capacity(), sc.kill.capacity(), sc.out_all.capacity(), sc.succ_start.capacity(),
+        sc.succ_data.capacity(), sc.pad_of.capacity(), sc.normal_only.capacity(), sc.tmp.capacity()]
+        .into_iter().all(|cap| cap <= 1 << 16)
+    {
+        let _ = LIVE_IN_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
     }
     live
 }
@@ -211,15 +281,8 @@ pub(super) struct Consts<'a> {
 }
 
 impl<'a> Consts<'a> {
-    pub(super) fn new(lc: &LowerCtx, remat_def: &'a [u32], arg_only: &'a [bool], slot_off: &'a [u32]) -> Consts<'a> {
-        let mut consts = Consts { remat_def, arg_only, vreg_of: Vec::new(), slot_off };
-        consts.vreg_of.resize(lc.insts.len(), NONE);
-        for (v, &d) in remat_def.iter().enumerate() {
-            if let Some(x) = consts.vreg_of.get_mut(d as usize) {
-                *x = v as u32;
-            }
-        }
-        consts
+    pub(super) fn new(remat_def: &'a [u32], arg_only: &'a [bool], slot_off: &'a [u32]) -> Consts<'a> {
+        Consts { remat_def, arg_only, vreg_of: Vec::new(), slot_off }
     }
 
     /// An integer constant, or a stack address, that moves as is.
@@ -236,7 +299,15 @@ impl<'a> Consts<'a> {
     }
 
     /// The vreg of what instruction `i` defines, when it moves.
-    fn remat_at(&self, lc: &LowerCtx, i: u32) -> Option<u32> {
+    fn remat_at(&mut self, lc: &LowerCtx, i: u32) -> Option<u32> {
+        if self.vreg_of.is_empty() {
+            self.vreg_of.resize(lc.insts.len(), NONE);
+            for (v, &d) in self.remat_def.iter().enumerate() {
+                if let Some(x) = self.vreg_of.get_mut(d as usize) {
+                    *x = v as u32;
+                }
+            }
+        }
         let v = *self.vreg_of.get(i as usize)?;
         (v != NONE && self.movable(lc.insts.get(i as usize))).then_some(v)
     }
@@ -246,11 +317,42 @@ impl<'a> Consts<'a> {
     }
 }
 
-pub(super) fn edge_moves(lc: &LowerCtx, edits: &[Edit], consts: &Consts, forward: &[u32], li: usize) -> Option<EdgeMoves> {
+/// Fast pre-check that rejects normal basic blocks ending in `Jump` before
+/// touching `edits` or `Consts`: an edge block can only hold moves, constants,
+/// stack addresses, and its trailing `Jump`.
+#[inline]
+pub(super) fn is_candidate_edge_block(lc: &LowerCtx, li: usize) -> bool {
+    if li == 0 {
+        return false;
+    }
     let mb = &lc.mblocks[li];
-    if li == 0 || mb.end <= mb.start {
+    if mb.end <= mb.start {
+        return false;
+    }
+    let last = mb.end as usize - 1;
+    if !matches!(lc.insts[last], MInst::Jump { .. }) {
+        return false;
+    }
+    for i in mb.start as usize..last {
+        if !matches!(
+            lc.insts[i],
+            MInst::Mov { .. }
+                | MInst::FMov { .. }
+                | MInst::VMov { .. }
+                | MInst::LoadConst { .. }
+                | MInst::StackAddr { .. }
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn edge_moves(lc: &LowerCtx, edits: &[Edit], consts: &mut Consts, forward: &[u32], li: usize) -> Option<EdgeMoves> {
+    if !is_candidate_edge_block(lc, li) {
         return None;
     }
+    let mb = &lc.mblocks[li];
     let MInst::Jump { target } = lc.insts[mb.end as usize - 1] else { return None };
     if forward[target as usize] == mb.id {
         return None;
@@ -263,7 +365,7 @@ pub(super) fn edge_moves(lc: &LowerCtx, edits: &[Edit], consts: &Consts, forward
     // `const_arg_forward`): its readers materialize it themselves, and the
     // register itself is left alone. (register, vreg)
     let mut pending: smallvec::SmallVec<[(PReg, u32); 4]> = smallvec::SmallVec::new();
-    let push = |em: &mut EdgeMoves, pending: &mut smallvec::SmallVec<[(PReg, u32); 4]>, mut e: Edit| -> Option<()> {
+    let push = |em: &mut EdgeMoves, pending: &mut smallvec::SmallVec<[(PReg, u32); 4]>, consts: &Consts, mut e: Edit| -> Option<()> {
         if let Loc::Reg(a) = e.from
             && let Some(&(_, v)) = pending.iter().find(|p| p.0 == a)
         {
@@ -287,7 +389,7 @@ pub(super) fn edge_moves(lc: &LowerCtx, edits: &[Edit], consts: &Consts, forward
     let mut k = first;
     for i in mb.start..mb.end {
         while k < last && edits[k].gap == i {
-            push(&mut em, &mut pending, edits[k])?;
+            push(&mut em, &mut pending, consts, edits[k])?;
             k += 1;
         }
         let (rd, rn, class) = match lc.insts[i as usize] {
@@ -301,7 +403,7 @@ pub(super) fn edge_moves(lc: &LowerCtx, edits: &[Edit], consts: &Consts, forward
                     pending.retain(|p| p.0 != r);
                     pending.push((r, v));
                 } else {
-                    push(&mut em, &mut pending, Edit { gap: 0, from: Loc::Remat(v), to: Loc::Reg(r), class: RegClass::Int })?;
+                    push(&mut em, &mut pending, consts, Edit { gap: 0, from: Loc::Remat(v), to: Loc::Reg(r), class: RegClass::Int })?;
                 }
                 continue;
             }
@@ -309,7 +411,7 @@ pub(super) fn edge_moves(lc: &LowerCtx, edits: &[Edit], consts: &Consts, forward
             _ => return None,
         };
         if rd != rn {
-            push(&mut em, &mut pending, Edit { gap: 0, from: Loc::Reg(rn.to_preg()), to: Loc::Reg(rd.to_preg()), class })?;
+            push(&mut em, &mut pending, consts, Edit { gap: 0, from: Loc::Reg(rn.to_preg()), to: Loc::Reg(rd.to_preg()), class })?;
         }
     }
     em.left = pending;
@@ -342,6 +444,7 @@ struct Site {
 /// `compute_forwarding`. Edge blocks no branch goes to any more are added
 /// to `dropped` with their jump's target (see [`drop_blocks`]). Returns the
 /// number of branches redirected.
+#[cfg(test)]
 pub(super) fn hoist(
     lc: &mut LowerCtx,
     forward: &[u32],
@@ -351,17 +454,36 @@ pub(super) fn hoist(
     slot_off: &[u32],
     dropped: &mut Vec<(u32, u32)>,
 ) -> u32 {
+    let mut live_cache = None;
+    hoist_with_live(lc, forward, edits, remat_def, arg_only, slot_off, dropped, &mut live_cache)
+}
+
+pub(super) fn hoist_with_live(
+    lc: &mut LowerCtx,
+    forward: &[u32],
+    edits: &mut Vec<Edit>,
+    remat_def: &[u32],
+    arg_only: &[bool],
+    slot_off: &[u32],
+    dropped: &mut Vec<(u32, u32)>,
+    live_cache: &mut Option<Vec<u64>>,
+) -> u32 {
     let nb = lc.mblocks.len();
+    if nb < 2 {
+        return 0;
+    }
     let n = lc.num_mblock_ids as usize;
     let mut index_of = vec![NONE; n];
     for (li, mb) in lc.mblocks.iter().enumerate() {
         index_of[mb.id as usize] = li as u32;
     }
-    let consts = Consts::new(lc, remat_def, arg_only, slot_off);
+    let mut consts = Consts::new(remat_def, arg_only, slot_off);
     let emitted = |li: usize| forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id;
-    // Candidate edges: (P, taken side?, E) with E's moves.
+    // Candidate edges: (P, taken side?, E) with E's moves stored compactly in `moves_pool`.
+    const NO_MOVES: u32 = NONE - 1;
     let mut cands: Vec<(usize, bool, usize)> = Vec::new();
-    let mut moves: Vec<Option<Option<EdgeMoves>>> = (0..nb).map(|_| None).collect();
+    let mut moves_idx: Vec<u32> = Vec::new();
+    let mut moves_pool: Vec<Option<EdgeMoves>> = Vec::new();
     for p in 0..nb {
         let mb = &lc.mblocks[p];
         if !emitted(p) || mb.end <= mb.start {
@@ -374,11 +496,39 @@ pub(super) fn hoist(
                 continue;
             }
             let e = e as usize;
-            if lc.mblocks[e].end <= lc.mblocks[e].start {
+            if moves_idx.get(e).copied().unwrap_or(NONE) == NO_MOVES {
                 continue;
             }
-            let m = moves[e].get_or_insert_with(|| edge_moves(lc, edits, &consts, forward, e));
-            if m.is_some() {
+            let slot = if moves_idx.is_empty() {
+                if !is_candidate_edge_block(lc, e) {
+                    continue;
+                }
+                moves_idx.resize(nb, NONE);
+                NONE
+            } else {
+                moves_idx[e]
+            };
+            let idx = if slot == NONE {
+                if !is_candidate_edge_block(lc, e) {
+                    moves_idx[e] = NO_MOVES;
+                    continue;
+                }
+                match edge_moves(lc, edits, &mut consts, forward, e) {
+                    Some(em) => {
+                        let k = moves_pool.len() as u32;
+                        moves_pool.push(Some(em));
+                        moves_idx[e] = k;
+                        k
+                    }
+                    None => {
+                        moves_idx[e] = NO_MOVES;
+                        continue;
+                    }
+                }
+            } else {
+                slot
+            };
+            if idx != NO_MOVES {
                 cands.push((p, side, e));
             }
         }
@@ -388,7 +538,7 @@ pub(super) fn hoist(
     }
     // References to each block from the emitted ones (after forwarding):
     // branches, jump tables, landing pads. And the blocks a jump goes to
-    // (a test there may be copied into the jump: see `copied_test`).
+    // (a test there may be copied into it: see `copied_test`).
     let mut refs = vec![0u32; n];
     let mut jumped_to = vec![false; n];
     let mut tmp = Vec::new();
@@ -407,12 +557,12 @@ pub(super) fn hoist(
             }
         }
     }
-    let live = live_in(lc, edits, &index_of);
-    for m in moves.iter_mut() {
-        if let Some(Some(em)) = m {
+    let live = live_cache.get_or_insert_with(|| live_in(lc, edits, &index_of));
+    for m in moves_pool.iter_mut() {
+        if let Some(em) = m {
             let t = index_of.get(forward[em.target as usize] as usize).copied().unwrap_or(NONE);
             let live_t = if t == NONE { !0 } else { live[t as usize] };
-            *m = Some(std::mem::replace(em, EdgeMoves::empty()).finish(live_t));
+            *m = std::mem::replace(em, EdgeMoves::empty()).finish(live_t);
         }
     }
     // The IR block of each machine block (auxiliary blocks belong to the
@@ -441,7 +591,7 @@ pub(super) fn hoist(
         if busy[p] {
             continue;
         }
-        let Some(m) = moves[e].as_ref().unwrap().as_ref() else { continue };
+        let Some(m) = moves_pool[moves_idx[e] as usize].as_ref() else { continue };
         let mb = &lc.mblocks[p];
         let last = mb.end - 1;
         let MInst::CondBr { taken, not_taken, .. } = lc.insts[last as usize] else { unreachable!() };
@@ -514,7 +664,7 @@ pub(super) fn hoist(
             j += 1;
         }
         let k = (j - i) as u32;
-        let nm = moves[e].as_ref().unwrap().as_ref().unwrap().moves.len() as u32;
+        let nm = moves_pool[moves_idx[e] as usize].as_ref().unwrap().moves.len() as u32;
         let all = refs[lc.mblocks[e].id as usize] == k;
         // Code size: `k` copies of the moves against the block (moves and
         // its jump); a single move may be copied for one branch (one taken
@@ -533,7 +683,7 @@ pub(super) fn hoist(
     // Insertions, by gap.
     let mut ins: Vec<Edit> = Vec::new();
     for &(e, s) in &keep {
-        let m = moves[e].as_ref().unwrap().as_ref().unwrap();
+        let m = moves_pool[moves_idx[e] as usize].as_ref().unwrap();
         ins.extend(m.moves.iter().map(|&mv| Edit { gap: s.gap, ..mv }));
     }
     // (One site per branching block, so one run of moves per gap.)
@@ -544,14 +694,14 @@ pub(super) fn hoist(
     let mut acc = 0;
     for &(e, _) in &keep {
         starts.push(acc);
-        acc += moves[e].as_ref().unwrap().as_ref().unwrap().moves.len();
+        acc += moves_pool[moves_idx[e] as usize].as_ref().unwrap().moves.len();
     }
     for &k in &order {
-        let len = moves[keep[k].0].as_ref().unwrap().as_ref().unwrap().moves.len();
+        let len = moves_pool[moves_idx[keep[k].0] as usize].as_ref().unwrap().moves.len();
         sorted_ins.extend_from_slice(&ins[starts[k]..starts[k] + len]);
     }
     // Edits of dropped blocks go.
-    let mut gone: Vec<(usize, usize)> = drop_e.iter().map(|&e| moves[e].as_ref().unwrap().as_ref().unwrap().edits).collect();
+    let mut gone: Vec<(usize, usize)> = drop_e.iter().map(|&e| moves_pool[moves_idx[e] as usize].as_ref().unwrap().edits).collect();
     gone.sort_unstable();
     let old = std::mem::take(edits);
     edits.reserve(old.len() + sorted_ins.len());
@@ -575,7 +725,7 @@ pub(super) fn hoist(
     }
     // Branches go to the jump's target.
     for &(e, s) in &keep {
-        let target = moves[e].as_ref().unwrap().as_ref().unwrap().target;
+        let target = moves_pool[moves_idx[e] as usize].as_ref().unwrap().target;
         let last = lc.mblocks[s.p].end as usize - 1;
         if let MInst::CondBr { taken, not_taken, .. } = &mut lc.insts[last] {
             *(if s.taken { taken } else { not_taken }) = target;
@@ -584,7 +734,7 @@ pub(super) fn hoist(
     // The blocks left behind go where their jump goes (their instructions
     // stay: a constant's definition is what its moves rematerialize).
     for &e in &drop_e {
-        dropped.push((lc.mblocks[e].id, moves[e].as_ref().unwrap().as_ref().unwrap().target));
+        dropped.push((lc.mblocks[e].id, moves_pool[moves_idx[e] as usize].as_ref().unwrap().target));
     }
     keep.len() as u32
 }

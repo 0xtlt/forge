@@ -179,6 +179,13 @@ pub struct EmitCtx {
     /// `merge_jump_tails`: (start, end of the removed words, end of the
     /// tail, end of its copy), by position.
     merges: Vec<(u32, u32, u32, u32)>,
+    /// Reusable per-function buffers for `emit_body`.
+    emit_bound: Vec<u32>,
+    emit_npreds: Vec<u32>,
+    emit_index_of: Vec<u32>,
+    emit_pads: Vec<bool>,
+    emit_tg: Vec<u32>,
+    emit_prev_targets: Vec<u32>,
 }
 
 struct Frame {
@@ -270,8 +277,11 @@ struct Emitter<'a> {
     remat_def: &'a [u32],
     arg_only: &'a [bool],
     /// Within a single-predecessor path, `copies[r]` is the register whose value
-    /// `r` currently duplicates (NO_COPY if unknown).
+    /// `r` currently duplicates (NO_COPY if unknown). `copies_active` /
+    /// `copy_sources` are bitmasks of destinations and sources in `copies`.
     copies: [u8; 64],
+    copies_active: u64,
+    copy_sources: u64,
     constants: IntConstants,
     pub removed_moves: u32,
     code: &'a mut Vec<u8>,
@@ -477,10 +487,12 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     compute_forwarding(lc, ec);
     // Moves of edge blocks into the branches before them; the blocks no
     // branch goes to any more are then skipped.
+    let mut cached_live: Option<Vec<u64>> = None;
     if edge_hoist::enabled() {
         let mut dropped = Vec::new();
-        if edge_hoist::hoist(lc, &ec.forward, &mut ec.ra_out.edits, &ec.remat_def, &ec.arg_only, &ec.slot_off, &mut dropped) > 0 {
+        if edge_hoist::hoist_with_live(lc, &ec.forward, &mut ec.ra_out.edits, &ec.remat_def, &ec.arg_only, &ec.slot_off, &mut dropped, &mut cached_live) > 0 {
             edge_hoist::drop_blocks(&mut ec.forward, &dropped);
+            cached_live = None;
         }
     }
     // Moves of edge blocks whose registers are live on the branch's other
@@ -488,7 +500,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     ec.selects.clear();
     if edge_csel::enabled() {
         let mut dropped = Vec::new();
-        if edge_csel::convert(lc, &ec.forward, &mut ec.ra_out.edits, &ec.remat_def, &ec.arg_only, &ec.slot_off, &mut dropped, &mut ec.selects) > 0 {
+        if edge_csel::convert_with_live(lc, &ec.forward, &mut ec.ra_out.edits, &ec.remat_def, &ec.arg_only, &ec.slot_off, &mut dropped, &mut ec.selects, cached_live.as_deref()) > 0 {
             edge_hoist::drop_blocks(&mut ec.forward, &dropped);
         }
     }
@@ -518,6 +530,14 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         ec.label_off.clear();
         ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
         let slot_off = std::mem::take(&mut ec.slot_off);
+        let mut emit_bound = std::mem::take(&mut ec.emit_bound);
+        emit_bound.clear();
+        emit_bound.resize(lc.num_mblock_ids as usize, NONE);
+        let mut emit_npreds = std::mem::take(&mut ec.emit_npreds);
+        let mut emit_index_of = std::mem::take(&mut ec.emit_index_of);
+        let mut emit_pads = std::mem::take(&mut ec.emit_pads);
+        let mut emit_tg = std::mem::take(&mut ec.emit_tg);
+        let mut emit_prev_targets = std::mem::take(&mut ec.emit_prev_targets);
         let mut em = Emitter {
             insts: &lc.insts,
             infos: &lc.call_infos,
@@ -527,6 +547,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             remat_def: &ec.remat_def,
             arg_only: &ec.arg_only,
             copies: [NO_COPY; 64],
+            copies_active: 0,
+            copy_sources: 0,
             constants: IntConstants::default(),
             removed_moves: 0,
             code: &mut ec.code,
@@ -542,7 +564,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             pool: &mut ec.pool,
             pool_fix: &mut ec.pool_fix,
             no_pool,
-            bound: vec![NONE; lc.num_mblock_ids as usize],
+            bound: emit_bound,
             no_bumped: {
                 static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 *OFF.get_or_init(|| std::env::var_os("FORGE_NO_BUMPED_ACCESS").is_some())
@@ -569,8 +591,27 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             at: 0,
             blk_end: 0,
         };
-        let r = emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks, &mut ec.in_const);
+        let r = emit_body(
+            &mut em,
+            lc,
+            &ec.ra_out,
+            &ec.forward,
+            &mut ec.label_off,
+            &mut ec.live_blocks,
+            &mut emit_npreds,
+            &mut emit_index_of,
+            &mut emit_pads,
+            &mut emit_tg,
+            &mut emit_prev_targets,
+            &mut ec.in_const,
+        );
         let mut num_insts = em.num_insts;
+        ec.emit_bound = em.bound;
+        ec.emit_npreds = emit_npreds;
+        ec.emit_index_of = emit_index_of;
+        ec.emit_pads = emit_pads;
+        ec.emit_tg = emit_tg;
+        ec.emit_prev_targets = emit_prev_targets;
         ec.slot_off = slot_off;
         r?;
         // (A long bit test hops over its `b`: the passes that do not expect
@@ -2795,8 +2836,8 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>) {
     uses.clear();
     uses.resize(nv, 0);
     let infos = std::mem::take(&mut lc.call_infos);
-    for mi in lc.insts.iter_mut() {
-        mi.visit_operands(&infos, &mut |r, k| {
+    for mi in lc.insts.iter() {
+        mi.visit_operands_ref(&infos, |r, k| {
             if k == forge_codegen::OperandKind::Use
                 && let Some(v) = r.as_vreg()
             {
@@ -2817,8 +2858,8 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>) {
                 continue;
             }
             let mut def_dead = false;
-            let mut mi = lc.insts[i];
-            mi.visit_operands(&infos, &mut |r, k| {
+            let mi = &lc.insts[i];
+            mi.visit_operands_ref(&infos, |r, k| {
                 if k != forge_codegen::OperandKind::Use {
                     def_dead = r.as_vreg().is_some_and(|v| uses[v.index()] == 0);
                 }
@@ -2828,7 +2869,7 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>) {
             }
             dead[i] = true;
             changed = true;
-            mi.visit_operands(&infos, &mut |r, k| {
+            mi.visit_operands_ref(&infos, |r, k| {
                 if k == forge_codegen::OperandKind::Use
                     && let Some(v) = r.as_vreg()
                 {
@@ -2921,14 +2962,14 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
         }
         for i in mb.start..mb.end {
             let op_start = ra.operands.len() as u32;
-            let mi = &mut lc.insts[i as usize];
-            mi.visit_operands(&infos, &mut |r, k| {
+            let mi = &lc.insts[i as usize];
+            mi.visit_operands_ref(&infos, |r, k| {
                 if k == forge_codegen::OperandKind::Use
                     && let Some(v) = r.as_vreg()
                 {
                     arg_only[v.index()] = false;
                 }
-                ra.operands.push(Operand::new(*r, k))
+                ra.operands.push(Operand::new(r, k))
             });
             let flags = if mi.is_move() {
                 INST_IS_MOVE_FLAG
@@ -3660,6 +3701,7 @@ fn repair_fallthroughs(
     moved
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_body(
     em: &mut Emitter<'_>,
     lc: &LowerCtx,
@@ -3667,6 +3709,11 @@ fn emit_body(
     forward: &[u32],
     label_off: &mut [u32],
     live: &mut Vec<usize>,
+    npreds: &mut Vec<u32>,
+    index_of: &mut Vec<u32>,
+    pads: &mut Vec<bool>,
+    tg: &mut Vec<u32>,
+    prev_targets: &mut Vec<u32>,
     in_const: &mut Vec<IntConstants>,
 ) -> R<()> {
     em.prologue();
@@ -3681,7 +3728,8 @@ fn emit_body(
     place_edge_blocks(lc, forward, edits, selects, live, fallthrough_repair());
     // Branch predecessors of each block (after forwarding): a block entered
     // only from the block emitted before it starts with that block's flags.
-    let mut npreds = vec![0u32; lc.num_mblock_ids as usize];
+    npreds.clear();
+    npreds.resize(lc.num_mblock_ids as usize, 0);
     let targets_of = |mb: &crate::lower::MBlock, out: &mut Vec<u32>| {
         out.clear();
         for i in mb.start..mb.end {
@@ -3704,7 +3752,8 @@ fn emit_body(
         }
     };
     // Block id -> index in `mblocks`.
-    let mut index_of = vec![NONE; label_off.len()];
+    index_of.clear();
+    index_of.resize(label_off.len(), NONE);
     for (li, mb) in lc.mblocks.iter().enumerate() {
         if let Some(x) = index_of.get_mut(mb.id as usize) {
             *x = li as u32;
@@ -3717,18 +3766,18 @@ fn emit_body(
     let copied_test = |mb: &crate::lower::MBlock, next: u32| {
         let Some(&MInst::Jump { target }) = lc.insts[mb.start as usize..mb.end as usize].last() else { return None };
         let t = forward[target as usize];
-        let (a, b, _) = copyable_test(lc, forward, edits, &index_of, t, selects).filter(|_| t != next && !long_branches)?;
+        let (a, b, _) = copyable_test(lc, forward, edits, index_of, t, selects).filter(|_| t != next && !long_branches)?;
         (a == next || b == next).then(|| (a, b, index_of[t as usize]))
     };
-    let mut tg: Vec<u32> = Vec::new();
+    tg.clear();
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
-        targets_of(mb, &mut tg);
+        targets_of(mb, tg);
         let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
         if let Some((a, b, _)) = copied_test(mb, next) {
             tg.extend([a, b]);
         }
-        for &t in &tg {
+        for &t in tg.iter() {
             npreds[t as usize] += 1;
         }
     }
@@ -3765,9 +3814,14 @@ fn emit_body(
     }
     // A landing pad can also have ordinary predecessors; an unwind edge
     // invalidates any register state inherited from the preceding block.
-    let mut pads = vec![false; lc.num_mblock_ids as usize];
-    for mi in &lc.insts {
-        if let MInst::Invoke { pad, .. } = *mi { pads[forward[pad as usize] as usize] = true; }
+    pads.clear();
+    pads.resize(lc.num_mblock_ids as usize, false);
+    for mb in &lc.mblocks {
+        if mb.end > mb.start
+            && let MInst::Invoke { pad, .. } = lc.insts[mb.end as usize - 1]
+        {
+            pads[forward[pad as usize] as usize] = true;
+        }
     }
     // Count multi-instruction integer constant sites so `int_const` only pays
     // for a literal-pool entry when it saves bytes.
@@ -3809,7 +3863,7 @@ fn emit_body(
     in_const.clear();
     in_const.resize(lc.num_mblock_ids as usize, IntConstants::default());
     let mut seen_preds = vec![0u32; lc.num_mblock_ids as usize];
-    let mut prev_targets: Vec<u32> = Vec::new();
+    prev_targets.clear();
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         let inherits = pos > 0 && npreds[mb.id as usize] == 1 && prev_targets.contains(&mb.id) && !pads[mb.id as usize];
@@ -3879,6 +3933,8 @@ fn emit_body(
             && seen_preds[mb.id as usize] == npreds[mb.id as usize];
         if !inherits {
             em.copies = [NO_COPY; 64];
+            em.copies_active = 0;
+            em.copy_sources = 0;
             em.last_cmp = None;
         }
         if all_preds_seen {
@@ -3886,7 +3942,7 @@ fn emit_body(
         } else if !inherits {
             em.constants.known = 0;
         }
-        targets_of(mb, &mut prev_targets);
+        targets_of(mb, prev_targets);
         let mut last_cond_br: Option<MInst> = None;
         let mut did_copied_test: Option<(u32, u32)> = None;
         let mut skip_at = NONE;
@@ -3903,7 +3959,10 @@ fn emit_body(
                 ek += 1;
             }
             let gap_start = ek;
-            let gap_end = ek + edits[ek..].partition_point(|e| e.gap == i);
+            let mut gap_end = ek;
+            while gap_end < edits.len() && edits[gap_end].gap == i {
+                gap_end += 1;
+            }
             while ek < gap_end {
                 em.last_cmp = None;
                 let e = edits[ek];
@@ -4130,7 +4189,7 @@ fn emit_body(
         };
         if let Some((a, b)) = did_copied_test {
             let empty = IntConstants::default();
-            for &t in &prev_targets {
+            for &t in prev_targets.iter() {
                 prop(t, &empty);
             }
             prop(a, &empty);
@@ -4173,7 +4232,7 @@ fn emit_body(
             } else {
                 None
             };
-            for &t in &prev_targets {
+            for &t in prev_targets.iter() {
                 if let Some((ftgt, r, v)) = fact && t == ftgt {
                     let mut c = em.constants;
                     c.set(r, Some(v));
@@ -4228,7 +4287,7 @@ fn copy_producer(
                     break;
                 }
                 let mut hit = false;
-                mi.visit_operands(&lc.call_infos, &mut |r, _| hit |= touches(r.to_preg()));
+                mi.visit_operands_ref(&lc.call_infos, |r, _| hit |= touches(r.to_preg()));
                 if hit { break; }
             }
             AllocSite::Edit(j) => {
@@ -4309,18 +4368,18 @@ fn overwritten_before_read(lc: &LowerCtx, edits: &[Edit], start: u32, end: u32, 
             if e.to == Loc::Reg(r) { return true; }
             k += 1;
         }
-        let mut mi = lc.insts[j as usize];
-        if matches!(mi, MInst::Mov { rd, rm } if rd == rm) { continue; }
+        let mi = &lc.insts[j as usize];
+        if matches!(*mi, MInst::Mov { rd, rm } if rd == rm) { continue; }
         let (mut used, mut def) = (false, false);
-        mi.visit_operands(&lc.call_infos, &mut |x, kind| {
+        mi.visit_operands_ref(&lc.call_infos, |x, kind| {
             if x.to_preg() == r {
                 if kind == OperandKind::Use { used = true; } else { def = true; }
             }
         });
         if used { return false; }
-        if def || matches!(mi, MInst::Ret { .. } | MInst::TailCall { .. }) { return true; }
+        if def || matches!(*mi, MInst::Ret { .. } | MInst::TailCall { .. }) { return true; }
         if let Some(clobbers) = mi.clobbers(&lc.call_infos) { return clobbers.contains(r); }
-        if matches!(mi, MInst::Jump { .. } | MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. } | MInst::Raw { .. } | MInst::Trap { .. }) {
+        if matches!(*mi, MInst::Jump { .. } | MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. } | MInst::Raw { .. } | MInst::Trap { .. }) {
             return false;
         }
     }
@@ -4512,7 +4571,7 @@ fn alu_compare_at(lc: &LowerCtx, edits: &[Edit], i: u32, end: u32) -> Option<(u3
             if matches!(e.to, Loc::Reg(r) if inputs.contains(&r)) { inputs_kept = false; }
             adjacent = false;
         }
-        let mut next = lc.insts[j as usize];
+        let next = lc.insts[j as usize];
         if is_compare(&next) {
             // CMP of the result only needs the result to survive the gap;
             // recomputing the operation needs its inputs unchanged too.
@@ -4529,9 +4588,9 @@ fn alu_compare_at(lc: &LowerCtx, edits: &[Edit], i: u32, end: u32) -> Option<(u3
             break;
         }
         let mut changed = false;
-        next.visit_operands(&lc.call_infos, &mut |r, k| {
+        next.visit_operands_ref(&lc.call_infos, |r, k| {
             if k != OperandKind::Use {
-                changed |= *r == rd;
+                changed |= r == rd;
                 inputs_kept &= !inputs.contains(&r.to_preg());
             }
         });
@@ -4558,7 +4617,7 @@ fn alu_with_compare(mut alu: MInst, cmp: MInst, after: &[MInst]) -> Option<(MIns
     *cmp_dst = zr();
     if cmp == expected {
         let mut overwritten = false;
-        expected.visit_operands(&[], &mut |r, kind| overwritten |= kind == OperandKind::Use && *r == dst);
+        expected.visit_operands_ref(&[], |r, kind| overwritten |= kind == OperandKind::Use && r == dst);
         return (!overwritten).then_some((alu, true));
     }
     if !matches!(cmp, MInst::AluRRImm12 { op: AluOp::Subs, sz: cmp_sz, rd, rn, imm: 0, .. } if cmp_sz == sz && rd == zr() && rn == dst) {
@@ -4605,15 +4664,15 @@ fn repeated_extension(lc: &LowerCtx, edits: &[Edit], i: u32, start: u32) -> bool
         if edits.get(k).is_some_and(|e| e.gap <= i) {
             return false;
         }
-        let mut prev = lc.insts[p as usize];
-        if prev == mi {
+        let prev = &lc.insts[p as usize];
+        if *prev == mi {
             return true;
         }
-        if matches!(prev, MInst::Raw { .. }) || prev.clobbers(&lc.call_infos).is_some() {
+        if matches!(*prev, MInst::Raw { .. }) || prev.clobbers(&lc.call_infos).is_some() {
             return false;
         }
         let mut hit = false;
-        prev.visit_operands(&lc.call_infos, &mut |r, k| hit |= k != OperandKind::Use && (r.to_preg() == d || r.to_preg() == n));
+        prev.visit_operands_ref(&lc.call_infos, |r, k| hit |= k != OperandKind::Use && (r.to_preg() == d || r.to_preg() == n));
         if hit {
             return false;
         }
@@ -4678,18 +4737,25 @@ impl Emitter<'_> {
     /// Forgets the last compare when `mi` may change the flags or one of
     /// the compare's registers.
     fn track_flags(&mut self, mi: &MInst) {
-        let Some(mut c) = self.last_cmp else { return };
+        let Some(c) = self.last_cmp else { return };
         if !keeps_flags(mi) {
             self.last_cmp = None;
             return;
         }
-        let mut used: smallvec::SmallVec<[PReg; 3]> = smallvec::SmallVec::new();
-        c.visit_operands(self.infos, &mut |r, _| used.push(r.to_preg()));
-        let mut m = *mi;
+        let mut used = 0u64;
+        c.visit_operands_ref(self.infos, |r, _| {
+            let p = r.to_preg().0;
+            if p < 64 {
+                used |= 1u64 << p;
+            }
+        });
         let mut hit = false;
-        m.visit_operands(self.infos, &mut |r, k| {
-            if k != forge_codegen::OperandKind::Use && used.contains(&r.to_preg()) {
-                hit = true;
+        mi.visit_operands_ref(self.infos, |r, k| {
+            if k != forge_codegen::OperandKind::Use {
+                let p = r.to_preg().0;
+                if p < 64 && used & (1u64 << p) != 0 {
+                    hit = true;
+                }
             }
         });
         if hit {
@@ -4724,6 +4790,8 @@ impl Emitter<'_> {
         let value = self.constants.get(s);
         self.cp_def(d);
         self.copies[d.index()] = root.0;
+        self.copies_active |= 1u64 << d.0;
+        self.copy_sources |= 1u64 << root.0;
         self.constants.set(d, value);
         self.mov_preg(d, root);
     }
@@ -4768,40 +4836,58 @@ impl Emitter<'_> {
     }
 
     /// `r` was overwritten: forget every copy relation involving it.
+    #[inline]
     fn cp_def(&mut self, r: PReg) {
         if !is_ra_preg(r) {
             return;
         }
-        self.constants.set(r, None);
-        self.copies[r.index()] = NO_COPY;
-        for c in self.copies.iter_mut() {
-            if *c == r.0 {
-                *c = NO_COPY;
+        let bit = 1u64 << r.0;
+        if r.0 < 32 && self.constants.known & (1u32 << r.0) != 0 {
+            self.constants.set(r, None);
+        }
+        if self.copies_active & bit != 0 {
+            self.copies[r.index()] = NO_COPY;
+            self.copies_active &= !bit;
+        }
+        if self.copy_sources & bit != 0 {
+            let mut active = self.copies_active;
+            while active != 0 {
+                let idx = active.trailing_zeros() as usize;
+                active &= active - 1;
+                if self.copies[idx] == r.0 {
+                    self.copies[idx] = NO_COPY;
+                    self.copies_active &= !(1u64 << idx);
+                }
             }
+            self.copy_sources &= !bit;
         }
     }
 
     /// Updates copy tracking after a non-move instruction.
+    #[inline]
     fn cp_after(&mut self, mi: &MInst) {
+        if self.copies_active == 0 && self.constants.known == 0 {
+            return;
+        }
+        let mut defs = 0u64;
         if let Some(clobbers) = mi.clobbers(self.infos) {
             // Preserve callee-saved GPRs (`x19..x28`) across calls; invalidate
             // clobbered GPRs and all FPRs (`v8..v15` only save low 64 bits).
-            for r in 0..64u8 {
-                let p = PReg(r);
-                if clobbers.contains(p) || is_fpr(p) {
-                    self.cp_def(p);
+            let tracked = self.copies_active | self.copy_sources | u64::from(self.constants.known);
+            defs = (clobbers.0[0] | (u64::MAX << 32)) & tracked;
+        }
+        mi.visit_operands_ref(self.infos, |r, k| {
+            if k != forge_codegen::OperandKind::Use {
+                let p = r.to_preg();
+                if is_ra_preg(p) {
+                    defs |= 1u64 << p.0;
                 }
             }
-        }
-        let mut m = *mi;
-        let mut defs: smallvec::SmallVec<[PReg; 2]> = smallvec::SmallVec::new();
-        m.visit_operands(self.infos, &mut |r, k| {
-            if k != forge_codegen::OperandKind::Use {
-                defs.push(r.to_preg());
-            }
         });
-        for d in defs {
-            self.cp_def(d);
+        while defs != 0 {
+            let p = defs.trailing_zeros() as u8;
+            defs &= defs - 1;
+            self.cp_def(PReg(p));
         }
     }
 
@@ -6709,6 +6795,8 @@ mod post_alloc_tests {
             remat_def,
             arg_only: &[],
             copies: [NO_COPY; 64],
+            copies_active: 0,
+            copy_sources: 0,
             constants: IntConstants::default(),
             removed_moves: 0,
             code: &mut code,
@@ -6764,7 +6852,23 @@ mod post_alloc_tests {
             let mut label_off = vec![NONE; n];
             let mut live = Vec::new();
             let mut in_const = Vec::new();
-            emit_body(em, lc, &RaOutput::default(), &forward, &mut label_off, &mut live, &mut in_const).unwrap();
+            let (mut npreds, mut index_of, mut pads, mut tg, mut prev_targets) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            emit_body(
+                em,
+                lc,
+                &RaOutput::default(),
+                &forward,
+                &mut label_off,
+                &mut live,
+                &mut npreds,
+                &mut index_of,
+                &mut pads,
+                &mut tg,
+                &mut prev_targets,
+                &mut in_const,
+            )
+            .unwrap();
             live
         });
         (words, live.iter().map(|&li| lc.mblocks[li].id).collect())
