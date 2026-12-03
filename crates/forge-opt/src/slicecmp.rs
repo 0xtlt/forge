@@ -33,7 +33,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         let &[a, rhs, len] = f.list(args) else { continue };
         if f.num_results(i) == 1
             && f.value_type(f.first_result(i)) == Type::I32
-            && [a, rhs, len].iter().all(|&v| f.value_type(v) == Type::PTR)
+            && [a, rhs, len].iter().all(|&v| f.value_type(v) == f.ptr_ty())
             && min_length(f, len)
             && !matches!(f.terminator(b).map(|t| f.inst(t)), Some(InstData::Invoke { .. }))
         {

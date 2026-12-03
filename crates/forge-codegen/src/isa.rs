@@ -77,6 +77,12 @@ pub enum RelocTarget {
     Func(FuncId),
     Data(DataId),
     LibCall(LibCall),
+    /// WebAssembly `__stack_pointer` global.
+    WasmStackPointer,
+    /// WebAssembly `__indirect_function_table` table.
+    WasmIndirectTable,
+    /// WebAssembly indirect-call signature index (into the function's `Wasm` metadata).
+    WasmType(u32),
 }
 
 /// Relocation kinds. Names follow the instruction field being patched, not a
@@ -132,6 +138,20 @@ pub enum RelocKind {
     X86TlsGd,
     /// Win64 offset within the image TLS block.
     X86SecRel32,
+    /// WebAssembly `R_WASM_FUNCTION_INDEX_LEB` (5-byte padded ULEB128).
+    WasmFunctionIndexLeb,
+    /// WebAssembly `R_WASM_TABLE_INDEX_SLEB` (5-byte padded SLEB128).
+    WasmTableIndexSleb,
+    /// WebAssembly `R_WASM_MEMORY_ADDR_LEB` (5-byte padded ULEB128, with addend).
+    WasmMemoryAddrLeb,
+    /// WebAssembly `R_WASM_MEMORY_ADDR_SLEB` (5-byte padded SLEB128, with addend).
+    WasmMemoryAddrSleb,
+    /// WebAssembly `R_WASM_TYPE_INDEX_LEB` (5-byte padded ULEB128).
+    WasmTypeIndexLeb,
+    /// WebAssembly `R_WASM_GLOBAL_INDEX_LEB` (5-byte padded ULEB128).
+    WasmGlobalIndexLeb,
+    /// WebAssembly `R_WASM_TABLE_NUMBER_LEB` (5-byte padded ULEB128).
+    WasmTableNumberLeb,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -155,6 +175,13 @@ pub enum UnwindInfo {
     /// Windows ARM64 frame encoding and byte offsets of return/tail-call
     /// epilogues in the final code. Each restores the same set of registers.
     WindowsArm64 { frame: u32, varargs_home: bool, reset_sp: bool, epilogues: Box<[u32]> },
+    /// WebAssembly per-function metadata needed by the Wasm object writer.
+    Wasm {
+        indirect_sigs: Vec<forge_ir::Signature>,
+        uses_stack_pointer: bool,
+        uses_indirect_table: bool,
+        uses_simd: bool,
+    },
 }
 
 /// A literal shared by all loads of its low bits, at their widest width.

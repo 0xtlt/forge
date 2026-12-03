@@ -1024,7 +1024,7 @@ fn canonical_store_addr(f: &Function, addr: Value, offset: i32) -> (StoreBase, i
                 }
                 break;
             }
-            InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if f.value_type(cur) == Type::PTR || f.value_type(cur).bits() == 64 => {
+            InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if f.value_type(cur) == f.ptr_ty() || f.value_type(cur).bits() == 64 => {
                 let step = if let Some(k) = f.iconst_value(b) {
                     Some((a, k))
                 } else if let Some(k) = f.iconst_value(a) {
@@ -1206,7 +1206,8 @@ fn emit_sunk_stores(
         let addr = match k.base {
             StoreBase::Value(v) => v,
             StoreBase::Slot(slot) => *slot_of.entry(slot).or_insert_with(|| {
-                let si = f.make_inst(InstData::StackAddr { slot, offset: 0 }, &[Type::PTR]);
+                let ptr_ty = f.ptr_ty();
+                let si = f.make_inst(InstData::StackAddr { slot, offset: 0 }, &[ptr_ty]);
                 head.push(si);
                 f.first_result(si)
             }),
@@ -1977,7 +1978,8 @@ fn apply(f: &mut Function, members: &[Block], tails: &[Vec<Inst>], srcs: &[Src],
                 if let Some((e, to)) = jump {
                     let p = f.create_block();
                     f.blocks[p.index()].cold = true;
-                    let lp = f.make_inst(InstData::LandingPad, &[Type::PTR]);
+                    let ptr_ty = f.ptr_ty();
+                    let lp = f.make_inst(InstData::LandingPad, &[ptr_ty]);
                     let ne = f.first_result(lp);
                     let mut rest = ops[nu..].iter().copied();
                     let pass: SmallVec<[Value; 8]> = f.list(to.args).iter().map(|&a| if f.resolve(a) == e { ne } else { rest.next().unwrap() }).collect();

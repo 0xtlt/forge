@@ -506,7 +506,8 @@ fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
                 } else if let Some(&nv) = direct.get(&a) {
                     subst.push((a, nv));
                 } else if let Some(&slot) = slots.get(&a) {
-                    let (ai, av) = make1(&mut g, InstData::StackAddr { slot, offset: 0 }, Type::PTR);
+                    let ptr_ty = g.ptr_ty();
+                    let (ai, av) = make1(&mut g, InstData::StackAddr { slot, offset: 0 }, ptr_ty);
                     let (li, lv) = make1(&mut g, InstData::Load { ty: f.value_type(a), flags, addr: av, offset: 0 }, f.value_type(a));
                     new.extend([ai, li]);
                     subst.push((a, lv));
@@ -520,7 +521,8 @@ fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
         g.blocks[b.index()].insts = new;
     }
     let store = |g: &mut Function, v: Value, slot: StackSlot| {
-        let (ai, av) = make1(g, InstData::StackAddr { slot, offset: 0 }, Type::PTR);
+        let ptr_ty = g.ptr_ty();
+        let (ai, av) = make1(g, InstData::StackAddr { slot, offset: 0 }, ptr_ty);
         let si = g.make_inst(InstData::Store { flags, value: v, addr: av, offset: 0 }, &[]);
         [ai, si]
     };

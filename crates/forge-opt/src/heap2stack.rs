@@ -86,10 +86,11 @@ fn build_users(f: &Function, sc: &mut Heap2StackScratch) {
     sc.users.head.clear();
     sc.users.head.resize(f.values.len(), usize::MAX);
     sc.users.entries.clear();
+    let ptr_ty = f.ptr_ty();
     macro_rules! record {
         ($b:expr, $i:expr, $v:expr) => {{
             let raw = $v;
-            if f.values[raw.index()].ty == Type::PTR {
+            if f.values[raw.index()].ty == ptr_ty {
                 let rv = f.resolve(raw);
                 let head = &mut sc.users.head[rv.index()];
                 if !matches!(sc.users.entries.get(*head), Some(&(ub, ui, _)) if (ub, ui) == ($b, $i)) {

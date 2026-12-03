@@ -6,6 +6,7 @@ use std::fmt;
 pub enum Arch {
     Aarch64,
     X86_64,
+    Wasm32,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -14,6 +15,7 @@ pub enum OperatingSystem {
     Darwin,
     Linux,
     Windows,
+    Wasi,
     Unknown,
 }
 
@@ -70,6 +72,7 @@ pub enum BinaryFormat {
     MachO,
     Elf,
     Coff,
+    Wasm,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -91,6 +94,7 @@ impl Triple {
         let arch = match arch_s {
             "aarch64" | "arm64" => Arch::Aarch64,
             "x86_64" | "amd64" => Arch::X86_64,
+            "wasm32" => Arch::Wasm32,
             _ => return Err(format!("unsupported architecture `{arch_s}` in triple `{s}`")),
         };
         let rest: Vec<&str> = parts.collect();
@@ -120,6 +124,7 @@ impl Triple {
                 }
                 "linux" => os = OperatingSystem::Linux,
                 "windows" => os = OperatingSystem::Windows,
+                "wasi" | "wasip" => os = OperatingSystem::Wasi,
                 _ => continue,
             }
             if !ver.is_empty() {
@@ -130,10 +135,14 @@ impl Triple {
         if os == OperatingSystem::Unknown && rest.contains(&"apple") {
             return Err(format!("unsupported Apple platform in triple `{s}`"));
         }
-        let format = match os {
-            OperatingSystem::Darwin => BinaryFormat::MachO,
-            OperatingSystem::Windows => BinaryFormat::Coff,
-            _ => BinaryFormat::Elf,
+        let format = if arch == Arch::Wasm32 {
+            BinaryFormat::Wasm
+        } else {
+            match os {
+                OperatingSystem::Darwin => BinaryFormat::MachO,
+                OperatingSystem::Windows => BinaryFormat::Coff,
+                _ => BinaryFormat::Elf,
+            }
         };
         Ok(Triple { arch, os, format, apple_platform, os_version, text: s.to_string() })
     }
@@ -199,6 +208,12 @@ mod tests {
         assert_eq!((t.arch, t.os, t.format), (Arch::X86_64, OperatingSystem::Windows, BinaryFormat::Coff));
         assert!(t.is_msvc());
         assert!(!Triple::parse("x86_64-pc-windows-gnu").unwrap().is_msvc());
+        let t = Triple::parse("wasm32-unknown-unknown").unwrap();
+        assert_eq!((t.arch, t.os, t.format), (Arch::Wasm32, OperatingSystem::Unknown, BinaryFormat::Wasm));
+        let t = Triple::parse("wasm32-wasip1").unwrap();
+        assert_eq!((t.arch, t.os, t.format), (Arch::Wasm32, OperatingSystem::Wasi, BinaryFormat::Wasm));
+        let t = Triple::parse("wasm32-unknown-wasip1").unwrap();
+        assert_eq!((t.arch, t.os, t.format), (Arch::Wasm32, OperatingSystem::Wasi, BinaryFormat::Wasm));
         assert!(Triple::parse("riscv64-unknown-linux").is_err());
     }
 }

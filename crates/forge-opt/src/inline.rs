@@ -3314,7 +3314,8 @@ fn inline_call_ex(
             let mut builder = forge_ir::builder::FunctionBuilder::new(f, &mut state);
             builder.switch_to_block(b);
             let copy = builder.stack_addr(slot, 0);
-            let len = builder.iconst(Type::PTR, i64::from(size));
+            let ptr_ty = builder.func.ptr_ty();
+            let len = builder.iconst(ptr_ty, i64::from(size));
             builder.memop(MemOpKind::Copy, copy, a, len);
             copy
         } else {

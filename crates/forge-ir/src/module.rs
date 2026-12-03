@@ -383,6 +383,9 @@ pub struct ModuleDecls {
     /// duplicates); `u32::MAX` without a body. Empty otherwise. See
     /// [`ModuleDecls::from_another_module`].
     pub home: Vec<u32>,
+    /// Whether pointers in this module are 32-bit (`Type::I32`) instead of 64-bit (`Type::I64`).
+    #[serde(default)]
+    pub ptr_32: bool,
     /// Source-level debug information (`-Cdebuginfo`); `None` without it.
     pub debug: Option<Box<DebugInfo>>,
     #[serde(skip)]
@@ -395,6 +398,16 @@ pub struct ModuleDecls {
 pub const HOME_SHARED: u32 = u32::MAX - 1;
 
 impl ModuleDecls {
+    #[inline]
+    pub fn ptr_ty(&self) -> Type {
+        if self.ptr_32 { Type::I32 } else { Type::I64 }
+    }
+
+    #[inline]
+    pub fn ptr_bytes(&self) -> u32 {
+        if self.ptr_32 { 4 } else { 8 }
+    }
+
     /// In a merged module: the module that defined `caller` only had a
     /// declaration of `callee`, whose body another module brought. Nothing
     /// could inline that call before the merge.
@@ -733,6 +746,7 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
         out.decls.unwind |= decls.unwind;
         out.decls.no_trap_after_noreturn |= decls.no_trap_after_noreturn;
         out.decls.unreachable_traps |= decls.unreachable_traps;
+        out.decls.ptr_32 |= decls.ptr_32;
         // Function declarations: moved into the result, not copied (a
         // whole program is half a million of them, most seen first here).
         let funcs = std::mem::take(&mut decls.funcs);

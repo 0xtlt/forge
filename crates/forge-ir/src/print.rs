@@ -143,6 +143,9 @@ pub fn module_to_string(m: &Module) -> String {
 }
 
 fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> bool) -> fmt::Result {
+    if d.ptr_32 {
+        writeln!(out, "ptr32")?;
+    }
     if d.unwind {
         writeln!(out, "unwind")?;
     }

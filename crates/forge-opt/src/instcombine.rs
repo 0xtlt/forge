@@ -1281,12 +1281,14 @@ fn fold_const_load(c: &mut Cx, ty: Type, addr: Value, offset: i32) -> Option<Val
     if off < 0 || off + size > dd.bytes.len() as i64 {
         return None;
     }
+    let ptr_ty = c.f.ptr_ty();
+    let ptr_size = ptr_ty.bytes() as i64;
     for r in &dd.relocs {
         let ro = r.offset as i64;
-        if ro < off + size && off < ro + 8 {
-            if ro == off && ty == Type::I64 {
+        if ro < off + size && off < ro + ptr_size {
+            if ro == off && ty == ptr_ty {
                 let offset = i32::try_from(r.addend).ok()?;
-                return Some(c.ins(InstData::SymbolAddr { sym: r.target, offset }, Type::I64));
+                return Some(c.ins(InstData::SymbolAddr { sym: r.target, offset }, ptr_ty));
             }
             return None;
         }

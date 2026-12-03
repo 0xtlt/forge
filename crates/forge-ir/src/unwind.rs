@@ -3,7 +3,6 @@
 use crate::entity::*;
 use crate::function::*;
 use crate::inst::*;
-use crate::types::Type;
 
 impl Function {
     /// Does any block end in an `invoke`?
@@ -176,7 +175,7 @@ pub fn split_unwind_edges(f: &mut Function) -> bool {
             converted.push(u);
             let lp = f.blocks[u.index()].insts.iter().copied().find(|&i| matches!(f.insts[i.index()], InstData::LandingPad));
             if let Some(lp) = lp {
-                let p = f.append_block_param(u, Type::PTR);
+                let p = f.append_block_param(u, f.ptr_ty());
                 let r = f.first_result(lp);
                 f.replace_uses(r, p);
                 f.blocks[u.index()].insts.retain(|&i| i != lp);
@@ -188,7 +187,7 @@ pub fn split_unwind_edges(f: &mut Function) -> bool {
         if !f.emit_order.is_empty() {
             f.emit_order.push(s);
         }
-        let lp = f.make_inst(InstData::LandingPad, &[Type::PTR]);
+        let lp = f.make_inst(InstData::LandingPad, &[f.ptr_ty()]);
         f.append_inst(s, lp);
         let mut args: Vec<Value> = f.list(unwind.args).to_vec();
         if exc_param[u.index()].is_some() {
@@ -217,7 +216,8 @@ pub fn split_unwind_edges(f: &mut Function) -> bool {
             if short.is_empty() {
                 continue;
             }
-            let z = f.make_inst(InstData::Iconst { ty: Type::PTR, imm: 0 }, &[Type::PTR]);
+            let ptr_ty = f.ptr_ty();
+            let z = f.make_inst(InstData::Iconst { ty: ptr_ty, imm: 0 }, &[ptr_ty]);
             let n = f.blocks[b.index()].insts.len();
             let at = if f.invoking_call(b).is_some() { n - 2 } else { n - 1 };
             f.blocks[b.index()].insts.insert(at, z);

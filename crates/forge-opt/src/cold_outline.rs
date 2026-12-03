@@ -136,7 +136,7 @@ fn candidate(fid: FuncId, f: &Function, b: Block, callee: FuncId, decls: &Module
             private_slots.clear();
         }
     }
-    let mut helper = Function::new("", Signature::default());
+    let mut helper = Function::new_with_ptr("", Signature::default(), f.ptr_32);
     helper.aarch64_fp16 = f.aarch64_fp16;
     let mut slot_map: SmallVec<[(StackSlot, StackSlot); 2]> = SmallVec::new();
     for &slot in &private_slots {

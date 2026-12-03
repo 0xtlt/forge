@@ -1391,7 +1391,8 @@ fn merge_loads(
             let addr = match m.loc.base {
                 Base::Val(v) => v,
                 Base::Slot(slot) => {
-                    let (i, v) = make1(f, InstData::StackAddr { slot, offset: 0 }, Type::PTR);
+                    let ptr_ty = f.ptr_ty();
+                    let (i, v) = make1(f, InstData::StackAddr { slot, offset: 0 }, ptr_ty);
                     let insts = &mut f.blocks[p.index()].insts;
                     insts.insert(insts.len() - 1, i);
                     v

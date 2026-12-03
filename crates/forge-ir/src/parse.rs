@@ -484,7 +484,7 @@ impl<'a> P<'a> {
                 let size = u32::try_from(self.int()?).ok();
                 let align = u32::try_from(self.int()?).ok();
                 let (Some(size), Some(align)) = (size, align) else { return self.err("invalid byval size or alignment") };
-                if p.ty != Type::PTR || size == 0 || !align.is_power_of_two() {
+                if !matches!(p.ty, Type::I32 | Type::I64) || size == 0 || !align.is_power_of_two() {
                     return self.err("invalid byval parameter layout");
                 }
                 p.purpose = ArgPurpose::ByVal { size, align };
@@ -557,6 +557,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             p.pos += 1;
             let kw = chunk.word(at, len);
             match kw {
+                "ptr32" => m.decls.ptr_32 = true,
                 "unwind" => m.decls.unwind = true,
                 "no_trap_after_noreturn" => m.decls.no_trap_after_noreturn = true,
                 "unreachable_traps" => m.decls.unreachable_traps = true,
@@ -642,7 +643,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         };
         while p.eat_ident("reloc") {
             let offset: u32 = p.integer("relocation offset")?;
-            if zeroed || bytes.len().saturating_sub(offset as usize) < Type::PTR.bytes() as usize {
+            if zeroed || bytes.len().saturating_sub(offset as usize) < m.decls.ptr_bytes() as usize {
                 return p.err("relocation has no initialized pointer-sized slot");
             }
             let name = p.sym()?;
@@ -750,7 +751,7 @@ impl<'a> FnCtx<'a> {
 }
 
 fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function> {
-    let mut f = Function::new(decl.name.clone(), decl.sig.clone());
+    let mut f = Function::new_with_ptr(decl.name.clone(), decl.sig.clone(), decls.ptr_32);
     let number_limit = match p.lexed.toks[p.pos - 1] {
         Tok::OpenBrace(Some(end)) => end.get() - p.pos,
         _ => 0,
@@ -1123,7 +1124,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let offset = p.offset()?;
             f.make_inst(InstData::Store { flags: fl, value, addr, offset }, &[])
         }
-        "variadic_start" => f.make_inst(InstData::VariadicStart, &[Type::PTR]),
+        "variadic_start" => f.make_inst(InstData::VariadicStart, &[f.ptr_ty()]),
         "stack_addr" => {
             let s = p.ident()?;
             let slot = s.strip_prefix("ss").and_then(|n| n.parse::<usize>().ok()).map_or_else(|| p.err("bad stack slot"), Ok)?;
@@ -1131,15 +1132,15 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
                 return p.err("undefined stack slot");
             }
             let offset = p.offset()?;
-            f.make_inst(InstData::StackAddr { slot: StackSlot::new(slot), offset }, &[Type::PTR])
+            f.make_inst(InstData::StackAddr { slot: StackSlot::new(slot), offset }, &[f.ptr_ty()])
         }
         "symbol_addr" => {
             let sym = symref(p)?;
             let offset = p.offset()?;
-            f.make_inst(InstData::SymbolAddr { sym, offset }, &[Type::PTR])
+            f.make_inst(InstData::SymbolAddr { sym, offset }, &[f.ptr_ty()])
         }
         "tls_addr" => match symref(p)? {
-            Symbol::Data(data) => f.make_inst(InstData::TlsAddr { data }, &[Type::PTR]),
+            Symbol::Data(data) => f.make_inst(InstData::TlsAddr { data }, &[f.ptr_ty()]),
             _ => return p.err("tls_addr needs a data symbol"),
         },
         "call" => {
@@ -1258,7 +1259,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let args = f.make_list(&vals);
             f.make_inst(InstData::Return { args }, &[])
         }
-        "landingpad" => f.make_inst(InstData::LandingPad, &[Type::PTR]),
+        "landingpad" => f.make_inst(InstData::LandingPad, &[f.ptr_ty()]),
         "invoke" => {
             let normal = parse_bc(p, f, cx)?;
             comma!();

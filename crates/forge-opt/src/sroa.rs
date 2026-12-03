@@ -1337,7 +1337,8 @@ fn append_store_backs(f: &mut Function, b: Block, fields: &[FieldBack]) {
         let a = match addr {
             Some((s0, a)) if s0 == slot => a,
             _ => {
-                let (ai, a) = make1(f, InstData::StackAddr { slot, offset: 0 }, Type::PTR);
+                let ptr_ty = f.ptr_ty();
+                let (ai, a) = make1(f, InstData::StackAddr { slot, offset: 0 }, ptr_ty);
                 f.append_inst(b, ai);
                 addr = Some((slot, a));
                 a

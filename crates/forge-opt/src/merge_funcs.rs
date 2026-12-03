@@ -582,8 +582,9 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>) {
         // Reserve callee parameters first to match the thunk argument order.
         let mut indirect = Vec::new();
         for slots in &call_slots {
-            let p = body.append_block_param(entry, Type::PTR);
-            body.sig.params.push(AbiParam::new(Type::PTR));
+            let ptr_ty = body.ptr_ty();
+            let p = body.append_block_param(entry, ptr_ty);
+            body.sig.params.push(AbiParam::new(ptr_ty));
             let target_sig = m.decls.func(rep_sk.calls[slots[0]].1).sig.clone();
             let sig = SigRef::new(body.sigs.len());
             body.sigs.push(target_sig);
@@ -638,13 +639,14 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>) {
         for &si in &group_si {
             let (id, ref sk) = skels[si];
             let d = m.decls.func(id);
-            let mut thunk = Function::new(d.name.clone(), d.sig.clone());
+            let mut thunk = Function::new_with_ptr(d.name.clone(), d.sig.clone(), m.decls.ptr_32);
             thunk.aarch64_fp16 = fp16;
             let b = thunk.append_block();
             let mut vals: Vec<_> = d.sig.params.iter().map(|p| thunk.append_block_param(b, p.ty)).collect();
+            let ptr_ty = thunk.ptr_ty();
             for slots in &call_slots {
                 let target = sk.calls[slots[0]].1;
-                let p = thunk.make_inst(InstData::SymbolAddr { sym: Symbol::Func(target), offset: 0 }, &[Type::PTR]);
+                let p = thunk.make_inst(InstData::SymbolAddr { sym: Symbol::Func(target), offset: 0 }, &[ptr_ty]);
                 thunk.append_inst(b, p);
                 vals.push(thunk.first_result(p));
             }
@@ -1264,7 +1266,7 @@ fn merge_parameterized_with_uses(m: &mut Module) -> (bool, Uses) {
     }
     for (id, helper, extra_args, returns, fp16) in deferred_thunks {
         let d = m.decls.func(id);
-        let mut thunk = Function::new(d.name.clone(), d.sig.clone());
+        let mut thunk = Function::new_with_ptr(d.name.clone(), d.sig.clone(), m.decls.ptr_32);
         thunk.aarch64_fp16 = fp16;
         let b = thunk.append_block();
         let mut vals: Vec<_> = d.sig.params.iter().map(|p| thunk.append_block_param(b, p.ty)).collect();

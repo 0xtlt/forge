@@ -976,7 +976,8 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
         // Merge: the accesses go to the destination, the copy disappears.
         for &(ai, operand, r) in &plan {
             let mut addr_at = |f: &mut Function, offset: i32| {
-                let (ni, nv) = make1(f, InstData::StackAddr { slot: ds, offset }, Type::PTR);
+                let ptr_ty = f.ptr_ty();
+                let (ni, nv) = make1(f, InstData::StackAddr { slot: ds, offset }, ptr_ty);
                 placed.entry(ai).or_default().push(ni);
                 nv
             };

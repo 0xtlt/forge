@@ -197,6 +197,9 @@ impl AbiParam {
     pub fn sret() -> Self {
         AbiParam { ty: Type::PTR, ext: ArgExt::None, purpose: ArgPurpose::StructReturn }
     }
+    pub fn sret_for(ptr_ty: Type) -> Self {
+        AbiParam { ty: ptr_ty, ext: ArgExt::None, purpose: ArgPurpose::StructReturn }
+    }
 }
 
 /// Calling convention. `Default` is the platform C convention, which is also

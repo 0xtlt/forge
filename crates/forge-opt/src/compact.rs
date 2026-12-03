@@ -147,7 +147,7 @@ fn rebuild(f: &mut Function, ninsts: usize) {
 }
 
 fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
-    let mut g = Function::new(std::mem::take(&mut f.name), std::mem::take(&mut f.sig));
+    let mut g = Function::new_with_ptr(std::mem::take(&mut f.name), std::mem::take(&mut f.sig), f.ptr_32);
     g.ro_args = std::mem::take(&mut f.ro_args);
     g.noalias_args = std::mem::take(&mut f.noalias_args);
     g.deref_args = std::mem::take(&mut f.deref_args);

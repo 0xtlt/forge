@@ -107,10 +107,11 @@ pub fn chain_resumes(f: &mut Function, cx: &PassCtx) -> bool {
                 args.push(f.append_block_param(pad, f.value_type(pv)));
             }
             f.blocks[body.index()].params = params;
-            let p = f.append_block_param(body, Type::PTR);
+            let ptr_ty = f.ptr_ty();
+            let p = f.append_block_param(body, ptr_ty);
             f.blocks[body.index()].insts = rest.into_iter().collect();
             f.replace_uses(v, p);
-            let nlp = f.make_inst(InstData::LandingPad, &[Type::PTR]);
+            let nlp = f.make_inst(InstData::LandingPad, &[ptr_ty]);
             let nv = f.first_result(nlp);
             args.push(nv);
             let dest = f.block_call(body, &args);

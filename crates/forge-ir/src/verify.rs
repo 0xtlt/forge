@@ -29,6 +29,12 @@ pub fn verify_module(m: &Module) -> Result<(), VerifyError> {
 
 pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), VerifyError> {
     let err = |msg: String| Err(VerifyError { func: f.name.clone(), msg });
+    let ptr_ty = f.ptr_ty();
+    if let Some(d) = decls
+        && d.ptr_32 != f.ptr_32
+    {
+        return err(format!("function pointer width ({}) != module pointer width ({})", ptr_ty, d.ptr_ty()));
+    }
     let Some(entry) = f.entry_block() else { return err("no entry block".into()) };
 
     // Entry params match the signature.
@@ -38,7 +44,7 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
     }
     for (i, (&v, p)) in ep.iter().zip(&f.sig.params).enumerate() {
         if let ArgPurpose::ByVal { size, align } = p.purpose
-            && (p.ty != Type::PTR || size == 0 || !align.is_power_of_two())
+            && (p.ty != ptr_ty || size == 0 || !align.is_power_of_two())
         {
             return err(format!("invalid byval layout on entry parameter {i}"));
         }
@@ -179,26 +185,43 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                         .then(|| "select operand types".into())
                 }
                 InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => {
-                    (t(addr) != Type::PTR).then(|| "address is not a pointer".into())
+                    (t(addr) != ptr_ty).then(|| "address is not a pointer".into())
                 }
                 InstData::Store { addr, .. } | InstData::AtomicStore { addr, .. } => {
-                    (t(addr) != Type::PTR).then(|| "address is not a pointer".into())
+                    (t(addr) != ptr_ty).then(|| "address is not a pointer".into())
                 }
                 InstData::AtomicRmw { ty, addr, value, .. } => {
-                    (t(addr) != Type::PTR || t(value) != ty || !ty.is_int()).then(|| "atomic_rmw types".into())
+                    (t(addr) != ptr_ty || t(value) != ty || !ty.is_int()).then(|| "atomic_rmw types".into())
                 }
                 InstData::AtomicCas { ty, addr, expected, replacement, .. } => {
-                    (t(addr) != Type::PTR || t(expected) != ty || t(replacement) != ty).then(|| "atomic_cas types".into())
+                    (t(addr) != ptr_ty || t(expected) != ty || t(replacement) != ty).then(|| "atomic_cas types".into())
                 }
-                InstData::VariadicStart => (f.sig.variadic_from.map(usize::from) != Some(f.sig.params.len()))
-                    .then(|| "variadic_start requires a variadic function definition".into()),
-                InstData::StackAddr { slot, .. } => (slot.index() >= f.slots.len()).then(|| "bad stack slot".into()),
+                InstData::VariadicStart => {
+                    if f.sig.variadic_from.map(usize::from) != Some(f.sig.params.len()) {
+                        Some("variadic_start requires a variadic function definition".into())
+                    } else if res(0) != ptr_ty {
+                        Some("variadic_start result must be a pointer".into())
+                    } else {
+                        None
+                    }
+                }
+                InstData::StackAddr { slot, .. } => {
+                    if slot.index() >= f.slots.len() {
+                        Some("bad stack slot".into())
+                    } else if res(0) != ptr_ty {
+                        Some("stack_addr result must be a pointer".into())
+                    } else {
+                        None
+                    }
+                }
+                InstData::SymbolAddr { .. } => (res(0) != ptr_ty).then(|| "symbol_addr result must be a pointer".into()),
+                InstData::TlsAddr { .. } => (res(0) != ptr_ty).then(|| "tls_addr result must be a pointer".into()),
                 InstData::MemOp { kind, args } => {
-                    if t(args[0]) != Type::PTR || t(args[2]) != Type::PTR {
+                    if t(args[0]) != ptr_ty || t(args[2]) != ptr_ty {
                         Some("memop dst/len must be pointer-sized".into())
                     } else if kind == MemOpKind::Set && t(args[1]) != Type::I8 {
                         Some("memset byte must be i8".into())
-                    } else if kind != MemOpKind::Set && t(args[1]) != Type::PTR {
+                    } else if kind != MemOpKind::Set && t(args[1]) != ptr_ty {
                         Some("memcpy src must be a pointer".into())
                     } else {
                         None
@@ -211,7 +234,7 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                 InstData::CallIndirect { sig, callee, args } => {
                     if sig.index() >= f.sigs.len() {
                         Some("bad sig ref".into())
-                    } else if t(callee) != Type::PTR {
+                    } else if t(callee) != ptr_ty {
                         Some("callee is not a pointer".into())
                     } else {
                         check_call(f, &f.sigs[sig.index()], f.list(args), inst)
@@ -230,7 +253,7 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                         check_bc(normal).err().or_else(|| check_bc(unwind).err())
                     }
                 }
-                InstData::LandingPad => (res(0) != Type::PTR).then(|| "landingpad result must be a pointer".into()),
+                InstData::LandingPad => (res(0) != ptr_ty).then(|| "landingpad result must be a pointer".into()),
                 InstData::Brif { cond, ref then_dest, ref else_dest } => {
                     if !t(cond).is_int() {
                         Some("brif condition must be an integer".into())

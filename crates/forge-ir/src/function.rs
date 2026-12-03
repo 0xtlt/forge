@@ -70,6 +70,9 @@ pub struct StackSlotData {
 pub struct Function {
     pub name: String,
     pub sig: Signature,
+    /// Whether pointers in this function are 32-bit (`Type::I32`) instead of 64-bit (`Type::I64`).
+    #[serde(default)]
+    pub ptr_32: bool,
     /// Per-function AArch64 FP16 capability; None uses the ISA baseline.
     pub aarch64_fp16: Option<bool>,
     pub insts: Vec<InstData>,
@@ -124,6 +127,20 @@ pub struct Function {
 impl Function {
     pub fn new(name: impl Into<String>, sig: Signature) -> Self {
         Function { name: name.into(), sig, ..Default::default() }
+    }
+
+    pub fn new_with_ptr(name: impl Into<String>, sig: Signature, ptr_32: bool) -> Self {
+        Function { name: name.into(), sig, ptr_32, ..Default::default() }
+    }
+
+    #[inline]
+    pub fn ptr_ty(&self) -> Type {
+        if self.ptr_32 { Type::I32 } else { Type::I64 }
+    }
+
+    #[inline]
+    pub fn ptr_bytes(&self) -> u32 {
+        if self.ptr_32 { 4 } else { 8 }
     }
 
     // ---------------------------------------------------------------- blocks

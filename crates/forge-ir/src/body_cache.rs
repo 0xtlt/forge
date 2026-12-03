@@ -329,7 +329,8 @@ impl FunctionCache {
             let flags = (d.unwind as u8)
                 | ((d.unreachable_traps as u8) << 1)
                 | ((d.no_trap_after_noreturn as u8) << 2)
-                | ((d.personality.is_some() as u8) << 3);
+                | ((d.personality.is_some() as u8) << 3)
+                | ((d.ptr_32 as u8) << 4);
             w.u8(flags);
             if let Some(p) = d.personality {
                 w.varu32(p.0);
