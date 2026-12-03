@@ -12,7 +12,7 @@ use rustc_abi::BackendRepr;
 use rustc_middle::mir::ConstValue;
 use rustc_middle::mir::interpret::{alloc_range, read_target_uint};
 use rustc_middle::mir::{self, Operand};
-use rustc_middle::ty::layout::{HasTypingEnv, LayoutOf, TyAndLayout};
+use rustc_middle::ty::layout::{HasTypingEnv, TyAndLayout};
 use rustc_middle::ty::{self, Ty};
 use rustc_span::{Span, Spanned, Symbol};
 

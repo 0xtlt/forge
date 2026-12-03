@@ -1,5 +1,8 @@
 //! MIR -> Forge IR lowering of a function body.
 
+use std::cell::RefCell;
+use std::sync::Arc;
+
 use forge_ir::builder::{FunctionBuilder, SsaState};
 use forge_ir::{
     AbiParam, Block, DataId, FuncId, InlineHint, IntCC, Linkage, MemFlags, MemOpKind, Signature, Symbol as IrSym,
@@ -18,8 +21,8 @@ use rustc_middle::ty::layout::{
     self, FnAbiError, FnAbiOf, FnAbiOfHelpers, FnAbiRequest, HasTypingEnv, LayoutError, LayoutOf, LayoutOfHelpers,
     TyAndLayout,
 };
-use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt, TypeFoldable};
-use rustc_span::{BytePos, Span, Spanned};
+use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt, TypeFoldable, TypeVisitableExt};
+use rustc_span::{BytePos, SourceFile, Span, Spanned};
 use rustc_target::callconv::FnAbi;
 use rustc_target::spec::{HasTargetSpec, Target};
 
@@ -46,6 +49,15 @@ pub(crate) struct ModuleCx<'tcx> {
     pub dump_ir: Option<String>,
     /// Source file start in rustc's source map to file index in this CGU's line table.
     debug_files: FxHashMap<BytePos, u32>,
+    /// Last looked-up `(SourceFile, file_index)` to avoid repeated SourceMap binary searches.
+    last_debug_file: Option<(Arc<SourceFile>, u32)>,
+    /// Last looked-up line byte range `(lo, hi, file_index, line_1based)`.
+    last_debug_line: Option<(BytePos, BytePos, u32, u32)>,
+    /// Per-CGU caches for rustc's `layout_of` and `fn_abi_of_instance` queries.
+    layouts: RefCell<FxHashMap<Ty<'tcx>, TyAndLayout<'tcx>>>,
+    fn_abis: RefCell<FxHashMap<Instance<'tcx>, &'tcx FnAbi<'tcx, Ty<'tcx>>>>,
+    /// Hoisted `+fp16` / `-fp16` from `-C target-feature` (AArch64 only).
+    explicit_fp16: Option<bool>,
     /// Panics unwind (`-Cpanic=unwind`): calls get unwind edges to the MIR
     /// cleanup blocks. With `panic=abort` no call unwinds and cleanup
     /// blocks are dead.
@@ -73,6 +85,15 @@ impl<'tcx> ModuleCx<'tcx> {
                 || tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu")
             && matches!(tcx.sess.target.arch, rustc_target::spec::Arch::AArch64 | rustc_target::spec::Arch::X86_64)
             && !crate::env_flag("FORGE_NO_UNWIND");
+        let explicit_fp16 = if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+            tcx.sess.opts.cg.target_feature.split(',').rev().find_map(|f| match f {
+                "+fp16" => Some(true),
+                "-fp16" => Some(false),
+                _ => None,
+            })
+        } else {
+            None
+        };
         let mut module = forge_ir::Module::new();
         module.decls.unwind = unwind;
         module.decls.no_trap_after_noreturn = true;
@@ -100,11 +121,34 @@ impl<'tcx> ModuleCx<'tcx> {
             ssa: SsaState::default(),
             dump_ir,
             debug_files: FxHashMap::default(),
+            last_debug_file: None,
+            last_debug_line: None,
+            layouts: RefCell::new(FxHashMap::default()),
+            fn_abis: RefCell::new(FxHashMap::default()),
+            explicit_fp16,
         }
     }
 
+    #[inline]
+    pub fn layout_of(&self, ty: Ty<'tcx>) -> TyAndLayout<'tcx> {
+        if let Some(&layout) = self.layouts.borrow().get(&ty) {
+            return layout;
+        }
+        let layout = FullyMonomorphizedLayoutCx(self.tcx).layout_of(ty);
+        self.layouts.borrow_mut().insert(ty, layout);
+        layout
+    }
+
     pub fn fn_abi(&self, instance: Instance<'tcx>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
-        crate::abi::native_fn_abi(self.tcx, FullyMonomorphizedLayoutCx(self.tcx).fn_abi_of_instance(instance, ty::List::empty()))
+        if let Some(&abi) = self.fn_abis.borrow().get(&instance) {
+            return abi;
+        }
+        let abi = crate::abi::native_fn_abi(
+            self.tcx,
+            FullyMonomorphizedLayoutCx(self.tcx).fn_abi_of_instance(instance, ty::List::empty()),
+        );
+        self.fn_abis.borrow_mut().insert(instance, abi);
+        abi
     }
 
     /// Declares `instance` with the given linkage (or upgrades an import).
@@ -194,9 +238,8 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub terminate_pads: Vec<(UnwindTerminateReason, Block)>,
     /// The exception pointer on its way from a landing pad to `resume`.
     pub exc_var: Option<forge_ir::builder::Variable>,
-    /// Packed source location of the statement being translated (debug
-    /// info only).
-    pub cur_loc: u32,
+    /// Most recently resolved `(span, packed_loc)` for debug line stamping.
+    last_debug_span: Option<(Span, u32)>,
 }
 
 impl<'tcx> LayoutOfHelpers<'tcx> for FunctionCx<'_, '_, 'tcx> {
@@ -310,10 +353,19 @@ pub(crate) fn try_scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Option<Type> {
 }
 
 impl<'tcx> FunctionCx<'_, '_, 'tcx> {
+    #[inline]
+    pub fn layout_of(&self, ty: Ty<'tcx>) -> TyAndLayout<'tcx> {
+        self.mcx.layout_of(ty)
+    }
+
+    #[inline]
     pub fn monomorphize<T>(&self, value: T) -> T
     where
         T: TypeFoldable<TyCtxt<'tcx>> + Copy,
     {
+        if !value.has_type_flags(ty::TypeFlags::all().difference(ty::TypeFlags::HAS_RE_ERASED)) {
+            return value;
+        }
         self.instance.instantiate_mir_and_normalize_erasing_regions(
             self.tcx,
             self.typing_env(),
@@ -608,17 +660,39 @@ impl<'tcx> Visitor<'tcx> for SsaAnalysis<'_, '_, '_, 'tcx> {
 
 /// Index of the file of `span` in the module's debug info, and its line.
 pub(crate) fn debug_loc(mcx: &mut ModuleCx<'_>, span: Span) -> Option<(u32, u32)> {
-    if span.is_dummy() {
+    if span.is_dummy() || mcx.module.decls.debug.is_none() {
         return None;
+    }
+    let pos = span.lo();
+    if let Some((lo, hi, file, line)) = mcx.last_debug_line
+        && pos >= lo
+        && pos < hi
+    {
+        return Some((file, line));
+    }
+    if let Some((ref sf, file)) = mcx.last_debug_file
+        && pos >= sf.start_pos
+        && pos < sf.end_position()
+    {
+        let line = match sf.lookup_line(sf.relative_position(pos)) {
+            Some(idx) => {
+                let bounds = sf.line_bounds(idx);
+                let line = (idx + 1) as u32;
+                mcx.last_debug_line = Some((bounds.start, bounds.end, file, line));
+                line
+            }
+            None => 0,
+        };
+        return Some((file, line));
     }
     let dbg = mcx.module.decls.debug.as_mut()?;
     // Forge records lines only. Computing the display column also scans the source text.
-    let (source, line) = match mcx.tcx.sess.source_map().lookup_line(span.lo()) {
-        Ok(loc) => (loc.sf, loc.line + 1),
-        Err(empty_file) => (empty_file, 0),
+    let (source, line_idx) = match mcx.tcx.sess.source_map().lookup_line(pos) {
+        Ok(loc) => (loc.sf, Some(loc.line)),
+        Err(empty_file) => (empty_file, None),
     };
     let remapped = !mcx.tcx.sess.opts.remap_path_prefix.is_empty();
-    let file = mcx.debug_files.entry(source.start_pos).or_insert_with(|| {
+    let file = *mcx.debug_files.entry(source.start_pos).or_insert_with(|| {
         // `--remap-path-prefix` decides, as with the other backends. Without
         // it the standard library's sources keep their local names.
         let name = if remapped {
@@ -632,22 +706,46 @@ pub(crate) fn debug_loc(mcx: &mut ModuleCx<'_>, span: Span) -> Option<(u32, u32)
             dbg.files.len() - 1
         }) as u32
     });
-    Some((*file, line as u32))
-}
-
-/// Gives the instructions created since the last call the location that
-/// was current while they were created, and makes `span` the current one.
-fn set_debug_loc(fx: &mut FunctionCx<'_, '_, '_>, span: Span) {
-    let n = fx.bcx.func.insts.len();
-    let cur = fx.cur_loc;
-    fx.bcx.func.locs.resize(n, cur);
-    // A statement from a macro expansion is at the macro's use (what
-    // `#[collapse_debuginfo]` asks for, as with the LLVM backend).
-    let span = if span.is_dummy() { span } else { rustc_span::hygiene::walk_chain_collapsed(span, fx.mir.span) };
-    fx.cur_loc = match debug_loc(fx.mcx, span) {
-        Some((file, line)) => forge_ir::pack_loc(file, line),
+    let line = match line_idx {
+        Some(idx) => {
+            let bounds = source.line_bounds(idx);
+            let line = (idx + 1) as u32;
+            mcx.last_debug_line = Some((bounds.start, bounds.end, file, line));
+            line
+        }
         None => 0,
     };
+    mcx.last_debug_file = Some((source, file));
+    Some((file, line))
+}
+
+/// Stamps instructions in `[before..after)` with the packed source location
+/// of `span` (only called when `after > before`).
+#[inline]
+fn stamp_debug_loc(fx: &mut FunctionCx<'_, '_, '_>, before: usize, after: usize, span: Span) {
+    if fx.bcx.func.locs.len() < before {
+        fx.bcx.func.locs.resize(before, 0);
+    }
+    let loc = if let Some((prev_span, prev_loc)) = fx.last_debug_span
+        && prev_span == span
+    {
+        prev_loc
+    } else {
+        // A statement from a macro expansion is at the macro's use (what
+        // `#[collapse_debuginfo]` asks for, as with the LLVM backend).
+        let collapsed = if span.is_dummy() {
+            span
+        } else {
+            rustc_span::hygiene::walk_chain_collapsed(span, fx.mir.span)
+        };
+        let loc = match debug_loc(fx.mcx, collapsed) {
+            Some((file, line)) => forge_ir::pack_loc(file, line),
+            None => 0,
+        };
+        fx.last_debug_span = Some((span, loc));
+        loc
+    };
+    fx.bcx.func.locs.resize(after, loc);
 }
 
 fn record_debug_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, func: FuncId, symbol_name: &str, span: Span) {
@@ -666,16 +764,20 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
 
     let mut func = forge_ir::Function::new(decl.name.clone(), decl.sig.clone());
     let blocks = mir.basic_blocks.len();
+    let est_stmts: usize = mir.basic_blocks.iter().map(|bb| bb.statements.len() + 1).sum();
+    let est_insts = (est_stmts * 2).max(16);
     func.blocks.reserve(blocks);
     func.layout.reserve(blocks);
+    func.insts.reserve(est_insts);
+    func.results.reserve(est_insts);
+    func.values.reserve(est_insts);
+    func.pool.reserve(est_insts);
     if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
-        let baseline = tcx.asm_target_features(instance.def_id()).iter().any(|f| f.as_str() == "fp16");
-        let explicit = tcx.sess.opts.cg.target_feature.split(',').rev().find_map(|f| match f {
-            "+fp16" => Some(true),
-            "-fp16" => Some(false),
-            _ => None,
-        });
-        func.aarch64_fp16 = Some(explicit.unwrap_or(baseline));
+        let fp16 = match mcx.explicit_fp16 {
+            Some(v) => v,
+            None => tcx.asm_target_features(instance.def_id()).iter().any(|f| f.as_str() == "fp16"),
+        };
+        func.aarch64_fp16 = Some(fp16);
     }
     if mcx.module.decls.debug.is_some() {
         record_debug_fn(mcx, instance, func_id, &func.name, mir.span);
@@ -702,7 +804,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             landing_pads: FxHashMap::default(),
             terminate_pads: Vec::new(),
             exc_var: None,
-            cur_loc: 0,
+            last_debug_span: None,
         };
         codegen_fn_body(&mut fx, start_block);
         fx.bcx.finalize();
@@ -874,18 +976,26 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
             continue;
         }
         let debug = fx.mcx.module.decls.debug.is_some();
-        for stmt in &bb_data.statements {
-            if debug {
-                set_debug_loc(fx, stmt.source_info.span);
+        if debug {
+            for stmt in &bb_data.statements {
+                let before = fx.bcx.func.insts.len();
+                codegen_stmt(fx, stmt);
+                let after = fx.bcx.func.insts.len();
+                if after > before {
+                    stamp_debug_loc(fx, before, after, stmt.source_info.span);
+                }
             }
-            codegen_stmt(fx, stmt);
-        }
-        if debug {
-            set_debug_loc(fx, bb_data.terminator().source_info.span);
-        }
-        codegen_terminator(fx, bb, bb_data);
-        if debug {
-            set_debug_loc(fx, rustc_span::DUMMY_SP);
+            let before = fx.bcx.func.insts.len();
+            codegen_terminator(fx, bb, bb_data);
+            let after = fx.bcx.func.insts.len();
+            if after > before {
+                stamp_debug_loc(fx, before, after, bb_data.terminator().source_info.span);
+            }
+        } else {
+            for stmt in &bb_data.statements {
+                codegen_stmt(fx, stmt);
+            }
+            codegen_terminator(fx, bb, bb_data);
         }
     }
 }

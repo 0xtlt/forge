@@ -57,27 +57,73 @@ struct BlockSsa {
     incomplete: Vec<Variable>,
 }
 
+const VAR_UNDEF: Block = Block(u32::MAX);
+const VAR_MULTI: Block = Block(u32::MAX - 1);
+
 /// Reusable SSA-construction state (keep it around between functions to
 /// avoid reallocations).
 #[derive(Default)]
 pub struct SsaState {
     var_types: Vec<Type>,
+    /// Fast path for variables defined in a single block: `(block, value)`.
+    /// `VAR_UNDEF` = no definition yet; `VAR_MULTI` = spilled to `defs`.
+    var_single: Vec<(Block, Value)>,
     defs: FxHashMap<(Variable, Block), Value>,
     blocks: Vec<BlockSsa>,
+    num_blocks: usize,
 }
 
 impl SsaState {
     pub fn clear(&mut self) {
         self.var_types.clear();
-        self.defs.clear();
-        self.blocks.clear();
+        self.var_single.clear();
+        if !self.defs.is_empty() {
+            self.defs.clear();
+        }
+        for b in &mut self.blocks[..self.num_blocks] {
+            b.sealed = false;
+            b.preds.clear();
+            b.incomplete.clear();
+        }
+        self.num_blocks = 0;
     }
 
     fn block(&mut self, b: Block) -> &mut BlockSsa {
-        if self.blocks.len() <= b.index() {
-            self.blocks.resize_with(b.index() + 1, BlockSsa::default);
+        let idx = b.index();
+        if idx >= self.blocks.len() {
+            self.blocks.resize_with(idx + 1, BlockSsa::default);
         }
-        &mut self.blocks[b.index()]
+        if idx + 1 > self.num_blocks {
+            self.num_blocks = idx + 1;
+        }
+        &mut self.blocks[idx]
+    }
+
+    #[inline]
+    fn record_def(&mut self, var: Variable, b: Block, val: Value) {
+        let slot = &mut self.var_single[var.0 as usize];
+        if slot.0 == VAR_UNDEF || slot.0 == b {
+            *slot = (b, val);
+        } else if slot.0 != VAR_MULTI {
+            let (old_b, old_v) = *slot;
+            *slot = (VAR_MULTI, Value(0));
+            self.defs.insert((var, old_b), old_v);
+            self.defs.insert((var, b), val);
+        } else {
+            self.defs.insert((var, b), val);
+        }
+    }
+
+    #[inline]
+    fn lookup_def(&self, var: Variable, b: Block) -> Option<Value> {
+        let (sb, sv) = self.var_single[var.0 as usize];
+        if sb == b {
+            Some(sv)
+        } else if sb == VAR_MULTI {
+            self.defs.get(&(var, b)).copied()
+        } else {
+            None
+        }
     }
 }
 
@@ -146,6 +192,7 @@ impl<'a> FunctionBuilder<'a> {
     pub fn declare_var(&mut self, ty: Type) -> Variable {
         let v = Variable(self.ssa.var_types.len() as u32);
         self.ssa.var_types.push(ty);
+        self.ssa.var_single.push((VAR_UNDEF, Value(0)));
         v
     }
 
@@ -156,7 +203,7 @@ impl<'a> FunctionBuilder<'a> {
     pub fn def_var(&mut self, var: Variable, val: Value) {
         let b = self.cur.expect("def_var outside of a block");
         debug_assert_eq!(self.func.value_type(val), self.var_type(var), "def_var type mismatch");
-        self.ssa.defs.insert((var, b), val);
+        self.ssa.record_def(var, b, val);
     }
 
     pub fn use_var(&mut self, var: Variable) -> Value {
@@ -165,7 +212,7 @@ impl<'a> FunctionBuilder<'a> {
     }
 
     fn read_var(&mut self, var: Variable, b: Block) -> Value {
-        if let Some(&v) = self.ssa.defs.get(&(var, b)) {
+        if let Some(v) = self.ssa.lookup_def(var, b) {
             return v;
         }
         let ty = self.var_type(var);
@@ -188,11 +235,11 @@ impl<'a> FunctionBuilder<'a> {
             self.func.first_result(inst)
         } else {
             let p = self.func.append_block_param(b, ty);
-            self.ssa.defs.insert((var, b), p);
+            self.ssa.record_def(var, b, p);
             self.add_param_operands(var, b);
             return p;
         };
-        self.ssa.defs.insert((var, b), val);
+        self.ssa.record_def(var, b, val);
         val
     }
 

@@ -7,7 +7,7 @@
 use forge_ir::builder::Variable;
 use forge_ir::{MemFlags, StackSlot, Type, UnaryOp, Value};
 use rustc_abi::{Align, BackendRepr, FieldIdx, Size, VariantIdx};
-use rustc_middle::ty::layout::{LayoutOf, TyAndLayout};
+use rustc_middle::ty::layout::TyAndLayout;
 #[allow(unused_imports)]
 use rustc_index::Idx;
 use rustc_middle::ty::{self, Ty};

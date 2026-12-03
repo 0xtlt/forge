@@ -5,7 +5,7 @@ use forge_ir::{AbiParam, ArgExt, Block, IntCC, MemFlags, Signature, Symbol as Ir
 use rustc_abi::{BackendRepr, CanonAbi, ExternAbi, FieldIdx, Reg, RegKind, Size};
 use rustc_index::IndexVec;
 use rustc_middle::mir::{self, BasicBlock, Local, Operand, Place, RETURN_PLACE};
-use rustc_middle::ty::layout::{FnAbiOf, HasTypingEnv, LayoutOf, TyAndLayout};
+use rustc_middle::ty::layout::{FnAbiOf, HasTypingEnv, TyAndLayout};
 use rustc_index::Idx;
 use rustc_middle::ty::{self, Instance, InstanceKind, ShimKind, Ty, TyCtxt};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;

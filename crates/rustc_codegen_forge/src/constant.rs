@@ -8,7 +8,7 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::interpret::{AllocId, GlobalAlloc, InitChunk, Scalar, alloc_range, read_target_uint};
 use rustc_middle::mir::{ConstOperand, ConstValue};
-use rustc_middle::ty::layout::{FnAbiOf, HasTypingEnv, LayoutOf};
+use rustc_middle::ty::layout::{FnAbiOf, HasTypingEnv};
 use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Ty};
 use rustc_hir::Mutability;
 

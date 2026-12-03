@@ -2,7 +2,6 @@
 
 use forge_ir::{BinaryOp, FloatCC, IntCC, OverflowOp, Type, UnaryOp, Value};
 use rustc_middle::mir::BinOp;
-use rustc_middle::ty::layout::LayoutOf;
 use rustc_middle::ty::{self, Ty};
 
 use crate::base::{FunctionCx, type_sign};

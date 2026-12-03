@@ -6,7 +6,7 @@ use forge_ir::{
 };
 use rustc_abi::{BackendRepr, Size};
 use rustc_middle::mir::{self, BinOp, Operand};
-use rustc_middle::ty::layout::{LayoutOf, ValidityRequirement};
+use rustc_middle::ty::layout::ValidityRequirement;
 use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths};
 use rustc_middle::ty::{self, Instance};
 use rustc_middle::ty::layout::HasTypingEnv;
