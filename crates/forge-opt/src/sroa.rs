@@ -112,11 +112,18 @@ struct Analysis {
     slots: Vec<SlotUses>,
     /// (slot, offset) each derived address value points to.
     derived: Vec<(StackSlot, i64)>,
+    /// Whether an operand seen is an alias (every operand of the reachable
+    /// instructions goes through [`Analysis::derived`]).
+    alias_args: std::cell::Cell<bool>,
 }
 
 impl Analysis {
     fn derived(&self, f: &Function, v: Value) -> Option<(StackSlot, i64)> {
-        let d = self.derived[f.resolve(v).index()];
+        let r = f.resolve(v);
+        if r != v {
+            self.alias_args.set(true);
+        }
+        let d = self.derived[r.index()];
         d.0.is_valid().then_some(d)
     }
 }
@@ -125,6 +132,7 @@ fn analyze(f: &Function, rpo: &[Block]) -> Analysis {
     let mut a = Analysis {
         slots: (0..f.slots.len()).map(|_| SlotUses::default()).collect(),
         derived: vec![(StackSlot::INVALID, 0); f.values.len()],
+        alias_args: std::cell::Cell::new(false),
     };
     for &b in rpo {
         for &i in f.block_insts(b) {
@@ -145,17 +153,20 @@ fn analyze(f: &Function, rpo: &[Block]) -> Analysis {
                 }
                 InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Isub), args: [x, y] } => {
                     let r = f.first_result(i);
-                    match (a.derived(f, x), a.derived(f, y), iconst_of(f, x), iconst_of(f, y)) {
-                        (Some((s, o)), None, _, Some((_, k))) => {
+                    let (dx, dy) = (a.derived(f, x), a.derived(f, y));
+                    match (dx, dy) {
+                        (None, None) => {}
+                        (Some((s, o)), None) if let Some((_, k)) = iconst_of(f, y) => {
                             let k = k as u64 as i64;
                             a.derived[r.index()] = (s, if op == BinaryOp::Iadd { o.wrapping_add(k) } else { o.wrapping_sub(k) });
                         }
-                        (None, Some((s, o)), Some((_, k)), _) if op == BinaryOp::Iadd => {
+                        (None, Some((s, o))) if op == BinaryOp::Iadd && let Some((_, k)) = iconst_of(f, x) => {
                             a.derived[r.index()] = (s, o.wrapping_add(k as u64 as i64));
                         }
                         _ => {
-                            bad(&mut a, x);
-                            bad(&mut a, y);
+                            for (s, _) in [dx, dy].into_iter().flatten() {
+                                a.slots[s.index()].escape(b);
+                            }
                         }
                     }
                 }
@@ -222,35 +233,97 @@ fn analyze(f: &Function, rpo: &[Block]) -> Analysis {
     a
 }
 
+/// The blocks reachable from each block (itself included), computed when
+/// first asked and kept for the other slots of the function: slots often
+/// escape in the same blocks, and a search that reaches a block whose set
+/// is known takes that set instead of walking past it.
+struct Reach {
+    /// Index in `sets` of each block's set, or `u32::MAX`.
+    of: Vec<u32>,
+    sets: Vec<BitSet>,
+    /// Words the kept sets may take in all; past it, sets are still
+    /// computed (from the kept ones) but no longer kept.
+    budget: usize,
+    work: Vec<Block>,
+}
+
+impl Reach {
+    fn new(nb: usize) -> Reach {
+        Reach { of: vec![u32::MAX; nb], sets: Vec::new(), budget: 1 << 18, work: Vec::new() }
+    }
+
+    /// Adds the blocks reachable from `b` to `m`.
+    fn add(&mut self, cfg: &Cfg, b: Block, m: &mut BitSet) {
+        if let Some(k) = self.known(b) {
+            m.union_with(&self.sets[k]);
+            return;
+        }
+        let words = self.of.len().div_ceil(64);
+        if words > self.budget {
+            self.search(cfg, b, m);
+            return;
+        }
+        self.budget -= words;
+        let mut r = BitSet::new(self.of.len());
+        self.search(cfg, b, &mut r);
+        m.union_with(&r);
+        self.of[b.index()] = self.sets.len() as u32;
+        self.sets.push(r);
+    }
+
+    fn known(&self, b: Block) -> Option<usize> {
+        let k = self.of[b.index()];
+        (k != u32::MAX).then_some(k as usize)
+    }
+
+    /// Marks in `m` the blocks reachable from `b`, taking the known sets of
+    /// the blocks it reaches. A block already in `m` has its successors
+    /// there too.
+    fn search(&mut self, cfg: &Cfg, b: Block, m: &mut BitSet) {
+        if !m.insert(b.index()) {
+            return;
+        }
+        let mut work = std::mem::take(&mut self.work);
+        work.clear();
+        work.push(b);
+        while let Some(x) = work.pop() {
+            for &s in cfg.succs(x) {
+                if !m.contains(s.index()) {
+                    match self.known(s) {
+                        Some(k) => {
+                            m.union_with(&self.sets[k]);
+                        }
+                        None => {
+                            m.insert(s.index());
+                            work.push(s);
+                        }
+                    }
+                }
+            }
+        }
+        self.work = work;
+    }
+}
+
 /// Blocks reachable from the slot's escape points (where memory semantics
 /// must be kept). `None` if the slot never escapes.
-fn escaped_region(f: &Function, cfg: &Cfg, su: &SlotUses, work: &mut Vec<Block>) -> Option<BitSet> {
-    if su.escapes.is_empty() {
-        return None;
-    }
+fn escaped_region(f: &Function, cfg: &Cfg, su: &SlotUses, reach: &mut Reach) -> Option<BitSet> {
+    let (&first, rest) = su.escapes.split_first()?;
     let mut m = BitSet::new(f.blocks.len());
-    work.clear();
-    for &b in &su.escapes {
-        if m.insert(b.index()) {
-            work.push(b);
-        }
-    }
-    while let Some(b) = work.pop() {
-        for &s in cfg.succs(b) {
-            if m.insert(s.index()) {
-                work.push(s);
-            }
+    reach.add(cfg, first, &mut m);
+    for &b in rest {
+        if !m.contains(b.index()) {
+            reach.add(cfg, b, &mut m);
         }
     }
     Some(m)
 }
 
 /// Restricts each slot to the accesses outside its escaped region.
-fn restrict(f: &Function, cfg: &Cfg, an: &mut Analysis) -> Vec<Option<BitSet>> {
+fn restrict(f: &Function, cfg: &Cfg, an: &mut Analysis, reach: &mut Reach) -> Vec<Option<BitSet>> {
     let mut regions = Vec::with_capacity(an.slots.len());
-    let mut work: Vec<Block> = Vec::new();
     for su in an.slots.iter_mut() {
-        let r = if su.bad || (su.accesses.is_empty() && su.memops.is_empty()) { None } else { escaped_region(f, cfg, su, &mut work) };
+        let r = if su.bad || (su.accesses.is_empty() && su.memops.is_empty()) { None } else { escaped_region(f, cfg, su, reach) };
         if let Some(m) = &r {
             su.accesses.retain(|a| !m.contains(a.block.index()));
             su.memops.retain(|&(_, b)| !m.contains(b.index()));
@@ -291,7 +364,8 @@ pub fn sroa(f: &mut Function) -> bool {
             relaxed = true;
         }
     }
-    let mut regions = restrict(f, cfg, &mut an);
+    let mut reach = Reach::new(f.blocks.len());
+    let mut regions = restrict(f, cfg, &mut an, &mut reach);
     if an.slots.iter().all(|s| s.bad || (s.accesses.is_empty() && s.memops.is_empty())) {
         return removed || relaxed;
     }
@@ -299,12 +373,12 @@ pub fn sroa(f: &mut Function) -> bool {
     if an.slots.iter().any(|s| !s.bad && !s.memops.is_empty()) && expand_memops(f, &an) {
         changed = true;
         an = analyze(f, rpo);
-        regions = restrict(f, cfg, &mut an);
+        regions = restrict(f, cfg, &mut an, &mut reach);
     }
     if split_overlapping_words(f, &an, &regions) {
         changed = true;
         an = analyze(f, rpo);
-        regions = restrict(f, cfg, &mut an);
+        regions = restrict(f, cfg, &mut an, &mut reach);
     }
     changed |= promote(f, &an, cfg, ana.dt(), &regions);
     if changed {
@@ -564,9 +638,66 @@ fn partition(accs: &[Access], store_back: bool) -> (Vec<Field>, AccessFields) {
     (fields, map)
 }
 
+/// Buffers [`promote`] keeps per thread from one function to the next.
+#[derive(Default)]
+struct Scratch {
+    acc_of: Vec<u32>,
+    live: Vec<u32>,
+    defb: Vec<u32>,
+    placed: Vec<u32>,
+    df: Vec<SmallVec<[Block; 2]>>,
+    phis: Vec<SmallVec<[(u32, Value); 2]>>,
+    out: Vec<Inst>,
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+}
+
+/// The thread's [`Scratch`], given back when dropped (unless a buffer grew
+/// so large that keeping it would hold too much memory).
+struct Kept(Scratch);
+
+impl Kept {
+    fn take() -> Kept {
+        Kept(SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut())))
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        const MAX: usize = 1 << 16;
+        fn trim<T>(v: &mut Vec<T>) {
+            if v.capacity() > MAX {
+                *v = Vec::new();
+            } else {
+                v.clear();
+            }
+        }
+        let mut s = std::mem::take(&mut self.0);
+        trim(&mut s.acc_of);
+        trim(&mut s.live);
+        trim(&mut s.defb);
+        trim(&mut s.placed);
+        trim(&mut s.df);
+        trim(&mut s.phis);
+        trim(&mut s.out);
+        SCRATCH.with(|c| *c.borrow_mut() = s);
+    }
+}
+
+/// `v` cleared and filled with `n` copies of `x`.
+fn reset<T: Clone>(v: &mut Vec<T>, n: usize, x: T) -> &mut Vec<T> {
+    v.clear();
+    v.resize(n, x);
+    v
+}
+
 fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[Option<BitSet>]) -> bool {
+    let mut kept = Kept::take();
+    let Scratch { acc_of, live, defb, placed, df, phis, out } = &mut kept.0;
     let mut var_ty: Vec<Type> = Vec::new();
-    let mut acc_of: Vec<u32> = vec![u32::MAX; f.insts.len()];
+    let acc_of = reset(acc_of, f.insts.len(), u32::MAX);
     let mut accs: Vec<AccInfo> = Vec::new();
     // Per var: the bits some store writes. The others are uninitialized
     // wherever they are read (padding copied along with a value), so a
@@ -603,14 +734,20 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                 }
             }
         }
-        let edges = all_edges.iter().filter(|&&(s, d)| !m.contains(s as usize) && m.contains(d as usize)).count();
+        let pads = pads.get_or_insert_with(|| forge_ir::unwind::cleanup_blocks(f));
+        let (mut edges, mut pad_edges) = (0, 0);
+        for &(s, d) in &all_edges {
+            if !m.contains(s as usize) && m.contains(d as usize) {
+                edges += 1;
+                pad_edges += (!pads.is_empty() && pads[d as usize]) as usize;
+            }
+        }
         // An upper bound on the fields: the accesses.
         let fields = su.accesses.len().min(f.slots[si].size as usize);
         store_backs[si] = edges * fields;
         total += store_backs[si];
-        let pads = pads.get_or_insert_with(|| forge_ir::unwind::cleanup_blocks(f));
         if !pads.is_empty() {
-            pad_backs[si] = fields * all_edges.iter().filter(|&&(s, d)| !m.contains(s as usize) && m.contains(d as usize) && pads[d as usize]).count();
+            pad_backs[si] = fields * pad_edges;
         }
     }
     let over_budget = total > MAX_STORE_BACKS.max(MAX_STORE_BACKS_PER_INST * f.insts.len());
@@ -691,23 +828,41 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
 
     // Store-backs on edges entering a slot's escaped region read the fields:
     // the source blocks are use points (live-out) for those variables.
+    // `enters`: the blocks with an edge into some slot's escaped region.
+    let mut enters = BitSet::new(if partial.is_empty() { 0 } else { nb });
+    let mut srcs: Vec<Block> = Vec::new();
+    let mut seen = vec![u32::MAX; if partial.is_empty() { 0 } else { nb }];
+    let mut stamp = 0u32;
     for (slot, base, fields) in &partial {
         let m = regions[slot.index()].as_ref().unwrap();
+        srcs.clear();
         for &b in &dt.rpo {
             if m.contains(b.index()) || !cfg.succs(b).iter().any(|s| m.contains(s.index())) {
                 continue;
             }
-            for k in 0..fields.len() {
-                let v = *base as usize + k;
-                if !def_blocks[v].contains(&b) && !ue_blocks[v].contains(&b) {
+            srcs.push(b);
+            enters.insert(b.index());
+        }
+        if srcs.is_empty() {
+            continue;
+        }
+        for k in 0..fields.len() {
+            let v = *base as usize + k;
+            for &b in def_blocks[v].iter().chain(&ue_blocks[v]) {
+                seen[b.index()] = stamp;
+            }
+            for &b in &srcs {
+                if seen[b.index()] != stamp {
+                    seen[b.index()] = stamp;
                     ue_blocks[v].push(b);
                 }
             }
+            stamp += 1;
         }
     }
 
     // Dominance frontiers.
-    let mut df: Vec<SmallVec<[Block; 2]>> = vec![SmallVec::new(); nb];
+    let df = reset(df, nb, SmallVec::new());
     for &b in &dt.rpo {
         let preds = cfg.preds(b);
         if preds.len() < 2 {
@@ -729,10 +884,10 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     }
 
     // Param placement (pruned by liveness).
-    let mut phis: Vec<SmallVec<[(u32, Value); 2]>> = vec![SmallVec::new(); nb];
-    let mut live = vec![u32::MAX; nb];
-    let mut defb = vec![u32::MAX; nb];
-    let mut placed = vec![u32::MAX; nb];
+    let phis = reset(phis, nb, SmallVec::new());
+    let live = reset(live, nb, u32::MAX);
+    let defb = reset(defb, nb, u32::MAX);
+    let placed = reset(placed, nb, u32::MAX);
     let mut work: Vec<Block> = Vec::new();
     for v in 0..nvars {
         let tag = v as u32;
@@ -811,8 +966,10 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     }
     let mut stack: Vec<Frame> = Vec::new();
     let mut pending = Some(entry);
-    let mut out: Vec<Inst> = Vec::new();
     let mut shareable: Vec<StoreBack> = Vec::new();
+    // Operands only need resolving once one is an alias: one from before
+    // the pass, or a load replaced earlier in this walk.
+    let mut aliases = an.alias_args.get();
     loop {
         if let Some(b) = pending.take() {
             let mark = log.len();
@@ -820,10 +977,10 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                 log.push((v, cur[v as usize]));
                 cur[v as usize] = p;
             }
-            // The block gets `out`, and its old list is the next `out`.
+            // The new list is built in `out` and copied back into the
+            // block's own vector, so neither is reallocated block after block.
             let mut old = std::mem::take(&mut f.blocks[b.index()].insts);
             out.clear();
-            out.reserve(old.len() + if b == entry { entry_prefix.len() } else { 0 });
             if b == entry {
                 out.append(&mut entry_prefix);
             }
@@ -831,7 +988,9 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                 let ai = acc_of[i.index()];
                 if ai == u32::MAX {
                     // Loads replaced earlier in this walk dominate their uses.
-                    resolve_args(f, i);
+                    if aliases {
+                        resolve_args(f, i);
+                    }
                     if f.inst(i).is_terminator() {
                         let n = num_edges(f, i);
                         for e in 0..n {
@@ -844,7 +1003,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                             // Entering a slot's escaped region: store the
                             // promoted fields back on a split edge.
                             let mut back: SmallVec<[(StackSlot, i64, Value); 4]> = SmallVec::new();
-                            for (slot, base, fields) in &partial {
+                            for (slot, base, fields) in if enters.contains(b.index()) { &partial[..] } else { &[] } {
                                 let m = regions[slot.index()].as_ref().unwrap();
                                 if m.contains(s.index()) && !m.contains(b.index()) {
                                     for (k, fl) in fields.iter().enumerate() {
@@ -894,20 +1053,22 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                     let InstData::Store { value, .. } = *f.inst(i) else { unreachable!() };
                     let value = f.resolve(value);
                     let nv = if a.shift == 0 && a.ty.bytes() == fty.bytes() {
-                        convert(f, &mut out, value, fty)
+                        convert(f, out, value, fty)
                     } else {
-                        insert_bits(f, &mut out, cur[v], value, a.shift, written[v])
+                        insert_bits(f, out, cur[v], value, a.shift, written[v])
                     };
                     log.push((a.var, cur[v]));
                     cur[v] = nv;
                 } else {
-                    let x = extract_bits(f, &mut out, cur[v], a.shift, a.ty);
+                    let x = extract_bits(f, out, cur[v], a.shift, a.ty);
                     let r = f.first_result(i);
                     f.replace_uses(r, x);
+                    aliases = true;
                 }
             }
             old.clear();
-            f.blocks[b.index()].insts = std::mem::replace(&mut out, old);
+            old.extend_from_slice(&out);
+            f.blocks[b.index()].insts = old;
             stack.push(Frame { block: b, child: 0, mark });
         }
         let Some(top) = stack.last_mut() else { break };
