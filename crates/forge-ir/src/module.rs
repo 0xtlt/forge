@@ -1,8 +1,166 @@
-use rustc_hash::FxHashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Mutex;
+
+use rustc_hash::{FxHashMap, FxHasher};
+use smallvec::SmallVec;
 
 use crate::entity::*;
 use crate::function::Function;
 use crate::types::*;
+
+/// Compact open-addressed string -> index map backed by the names already
+/// stored in `ModuleDecls::{funcs, datas}`, avoiding duplicate `String` clones.
+#[derive(Clone, Debug, Default)]
+struct NameIndex {
+    /// `(hash, id)` pairs; `id == u32::MAX` denotes an empty slot.
+    slots: Vec<(u64, u32)>,
+    len: usize,
+}
+
+#[inline]
+fn hash_name(name: &str) -> u64 {
+    let mut h = FxHasher::default();
+    name.hash(&mut h);
+    h.finish()
+}
+
+impl NameIndex {
+    fn clear(&mut self) {
+        if self.len != 0 {
+            self.slots.fill((0, u32::MAX));
+            self.len = 0;
+        }
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        let needed = self.len.saturating_add(additional);
+        if needed == 0 {
+            return;
+        }
+        let target = ((needed.saturating_mul(10)) / 7 + 1).next_power_of_two().max(16);
+        if target > self.slots.len() {
+            self.rehash(target);
+        }
+    }
+
+    fn rehash(&mut self, new_cap: usize) {
+        debug_assert!(new_cap.is_power_of_two());
+        let mask = new_cap - 1;
+        let mut next = vec![(0u64, u32::MAX); new_cap];
+        for &(hash, id) in &self.slots {
+            if id != u32::MAX {
+                let mut pos = (hash as usize) & mask;
+                while next[pos].1 != u32::MAX {
+                    pos = (pos + 1) & mask;
+                }
+                next[pos] = (hash, id);
+            }
+        }
+        self.slots = next;
+    }
+
+    #[inline]
+    fn get<'a>(&self, name: &str, name_of: impl Fn(usize) -> &'a str) -> Option<u32> {
+        if self.len == 0 {
+            return None;
+        }
+        let hash = hash_name(name);
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let (h, id) = self.slots[pos];
+            if id == u32::MAX {
+                return None;
+            }
+            if h == hash && name_of(id as usize) == name {
+                return Some(id);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn contains<'a>(&self, name: &str, name_of: impl Fn(usize) -> &'a str) -> bool {
+        self.get(name, name_of).is_some()
+    }
+
+    /// Inserts `(name, id)` assuming `name` is not already present (or replaces
+    /// an existing entry with the same `name`).
+    fn insert<'a>(&mut self, name: &str, id: u32, name_of: impl Fn(usize) -> &'a str) {
+        debug_assert_ne!(id, u32::MAX);
+        if self.slots.is_empty() || (self.len + 1) * 10 > self.slots.len() * 7 {
+            let next_cap = (self.slots.len() * 2).max(16);
+            self.rehash(next_cap);
+        }
+        let hash = hash_name(name);
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let (h, existing) = self.slots[pos];
+            if existing == u32::MAX {
+                self.slots[pos] = (hash, id);
+                self.len += 1;
+                return;
+            }
+            if h == hash && name_of(existing as usize) == name {
+                self.slots[pos] = (hash, id);
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    /// Inserts `(name, id)` when the caller guarantees `name` is unique (e.g.
+    /// `rebuild_indices` or after a failed lookup).
+    #[inline]
+    fn insert_unique(&mut self, name: &str, id: u32) {
+        debug_assert_ne!(id, u32::MAX);
+        if self.slots.is_empty() || (self.len + 1) * 10 > self.slots.len() * 7 {
+            let next_cap = (self.slots.len() * 2).max(16);
+            self.rehash(next_cap);
+        }
+        let hash = hash_name(name);
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        while self.slots[pos].1 != u32::MAX {
+            pos = (pos + 1) & mask;
+        }
+        self.slots[pos] = (hash, id);
+        self.len += 1;
+    }
+
+    /// Removes the entry with `old_name` and `id` using backward-shift deletion.
+    fn remove(&mut self, old_name: &str, id: u32) {
+        if self.len == 0 {
+            return;
+        }
+        let hash = hash_name(old_name);
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let (_, existing) = self.slots[pos];
+            if existing == u32::MAX {
+                return;
+            }
+            if existing == id {
+                break;
+            }
+            pos = (pos + 1) & mask;
+        }
+        let mut hole = pos;
+        let mut cur = (pos + 1) & mask;
+        while self.slots[cur].1 != u32::MAX {
+            let ideal = (self.slots[cur].0 as usize) & mask;
+            if (hole.wrapping_sub(ideal) & mask) < (cur.wrapping_sub(ideal) & mask) {
+                self.slots[hole] = self.slots[cur];
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        self.slots[hole] = (0, u32::MAX);
+        self.len -= 1;
+    }
+}
 
 /// Symbol linkage and visibility.
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -222,9 +380,9 @@ pub struct ModuleDecls {
     /// Source-level debug information (`-Cdebuginfo`); `None` without it.
     pub debug: Option<Box<DebugInfo>>,
     #[serde(skip)]
-    func_names: FxHashMap<String, FuncId>,
+    func_names: NameIndex,
     #[serde(skip)]
-    data_names: FxHashMap<String, DataId>,
+    data_names: NameIndex,
 }
 
 /// [`ModuleDecls::home`] of a function several modules defined.
@@ -244,7 +402,7 @@ impl ModuleDecls {
     /// Declares a function, or returns the existing declaration with this name.
     /// A definition linkage upgrades an existing `Import`.
     pub fn declare_func(&mut self, name: &str, sig: Signature, linkage: Linkage) -> FuncId {
-        if let Some(&id) = self.func_names.get(name) {
+        if let Some(id) = self.func_by_name(name) {
             let d = &mut self.funcs[id.index()];
             if linkage.supersedes(d.linkage) {
                 d.linkage = linkage;
@@ -263,12 +421,12 @@ impl ModuleDecls {
             nounwind: false,
             drop_glue: false,
         });
-        self.func_names.insert(name.to_string(), id);
+        self.func_names.insert_unique(name, id.0);
         id
     }
 
     pub fn declare_data(&mut self, name: &str, linkage: Linkage, kind: DataKind) -> DataId {
-        if let Some(&id) = self.data_names.get(name) {
+        if let Some(id) = self.data_by_name(name) {
             let d = &mut self.datas[id.index()];
             if linkage.supersedes(d.linkage) {
                 d.linkage = linkage;
@@ -285,7 +443,7 @@ impl ModuleDecls {
             bytes: Vec::new(),
             relocs: Vec::new(),
         });
-        self.data_names.insert(name.to_string(), id);
+        self.data_names.insert_unique(name, id.0);
         id
     }
 
@@ -298,22 +456,26 @@ impl ModuleDecls {
     }
 
     pub fn func_by_name(&self, name: &str) -> Option<FuncId> {
-        self.func_names.get(name).copied()
+        let funcs = &self.funcs;
+        self.func_names.get(name, |i| funcs[i].name.as_str()).map(FuncId)
     }
     pub fn data_by_name(&self, name: &str) -> Option<DataId> {
-        self.data_names.get(name).copied()
+        let datas = &self.datas;
+        self.data_names.get(name, |i| datas[i].name.as_str()).map(DataId)
     }
     /// Rebuilds the name-lookup maps from `funcs` and `datas` (e.g. after deserialization).
     pub fn rebuild_indices(&mut self) {
         self.func_names.clear();
         self.func_names.reserve(self.funcs.len());
-        for (i, f) in self.funcs.iter().enumerate() {
-            self.func_names.insert(f.name.clone(), FuncId::new(i));
+        let funcs = &self.funcs;
+        for (i, f) in funcs.iter().enumerate() {
+            self.func_names.insert(&f.name, i as u32, |j| funcs[j].name.as_str());
         }
         self.data_names.clear();
         self.data_names.reserve(self.datas.len());
-        for (i, d) in self.datas.iter().enumerate() {
-            self.data_names.insert(d.name.clone(), DataId::new(i));
+        let datas = &self.datas;
+        for (i, d) in datas.iter().enumerate() {
+            self.data_names.insert(&d.name, i as u32, |j| datas[j].name.as_str());
         }
     }
     /// Can a call of `id` unwind?
@@ -340,7 +502,7 @@ impl ModuleDecls {
         // Merged modules may already hold any `__forge_anon.N`.
         let name = (self.datas.len()..)
             .map(|n| format!("__forge_anon.{n}"))
-            .find(|n| !self.data_names.contains_key(n))
+            .find(|n| self.data_by_name(n).is_none())
             .unwrap();
         let id = self.declare_data(&name, Linkage::Local, kind);
         self.define_data(id, align, bytes, relocs);
@@ -396,7 +558,7 @@ impl ModuleDecls {
     /// `from` is not an import of this module or `to` is already declared.
     pub fn redirect_import(&mut self, from: &str, to: &str) -> bool {
         let Some(id) = self.func_by_name(from) else { return false };
-        if self.funcs[id.index()].linkage != Linkage::Import || self.func_names.contains_key(to) {
+        if self.funcs[id.index()].linkage != Linkage::Import || self.func_by_name(to).is_some() {
             return false;
         }
         self.rename_func(id, to.to_string());
@@ -404,25 +566,29 @@ impl ModuleDecls {
     }
     /// Renames a declaration (references are by id, so they stay valid).
     fn rename_func(&mut self, id: FuncId, name: String) {
-        let old = std::mem::replace(&mut self.funcs[id.index()].name, name.clone());
-        self.func_names.remove(&old);
-        self.func_names.insert(name, id);
+        let old = std::mem::replace(&mut self.funcs[id.index()].name, name);
+        self.func_names.remove(&old, id.0);
+        let funcs = &self.funcs;
+        self.func_names.insert(&funcs[id.index()].name, id.0, |i| funcs[i].name.as_str());
     }
     fn rename_data(&mut self, id: DataId, name: String) {
-        let old = std::mem::replace(&mut self.datas[id.index()].name, name.clone());
-        self.data_names.remove(&old);
-        self.data_names.insert(name, id);
+        let old = std::mem::replace(&mut self.datas[id.index()].name, name);
+        self.data_names.remove(&old, id.0);
+        let datas = &self.datas;
+        self.data_names.insert(&datas[id.index()].name, id.0, |i| datas[i].name.as_str());
     }
     fn push_func(&mut self, d: FuncDecl) -> FuncId {
         let id = FuncId::new(self.funcs.len());
-        self.func_names.insert(d.name.clone(), id);
         self.funcs.push(d);
+        let funcs = &self.funcs;
+        self.func_names.insert(&funcs[id.index()].name, id.0, |i| funcs[i].name.as_str());
         id
     }
     fn push_data(&mut self, d: DataDecl) -> DataId {
         let id = DataId::new(self.datas.len());
-        self.data_names.insert(d.name.clone(), id);
         self.datas.push(d);
+        let datas = &self.datas;
+        self.data_names.insert(&datas[id.index()].name, id.0, |i| datas[i].name.as_str());
         id
     }
 }
@@ -430,7 +596,12 @@ impl ModuleDecls {
 /// During a merge, names stay occupied: renaming a local is immediately
 /// followed by installing the new symbol at its former name. Resume suffix
 /// searches where the previous collision with this base stopped.
-fn fresh_name<I>(occupied: &FxHashMap<String, I>, next: &mut FxHashMap<String, usize>, base: &str) -> String {
+fn fresh_name<'a>(
+    occupied: &NameIndex,
+    name_of: impl Fn(usize) -> &'a str,
+    next: &mut FxHashMap<String, usize>,
+    base: &str,
+) -> String {
     let suffix = match next.get_mut(base) {
         Some(k) => k,
         None => next.entry(base.to_owned()).or_insert(1),
@@ -438,7 +609,9 @@ fn fresh_name<I>(occupied: &FxHashMap<String, I>, next: &mut FxHashMap<String, u
     loop {
         let name = format!("{base}.m{suffix}");
         *suffix += 1;
-        if !occupied.contains_key(&name) { return name; }
+        if !occupied.contains(&name, &name_of) {
+            return name;
+        }
     }
 }
 
@@ -447,6 +620,62 @@ fn fresh_name<I>(occupied: &FxHashMap<String, I>, next: &mut FxHashMap<String, u
 /// function instantiated in several codegen units).
 fn is_mangled(name: &str) -> bool {
     name.starts_with("_R") || name.starts_with("_ZN")
+}
+
+fn remap_body(
+    body: &mut Function,
+    target_name: &str,
+    fmap: &[FuncId],
+    dmap: &[DataId],
+    placed: &mut BitSet,
+) {
+    let map_sym = |s: Symbol| match s {
+        Symbol::Func(f) => Symbol::Func(fmap[f.index()]),
+        Symbol::Data(d) => Symbol::Data(dmap[d.index()]),
+    };
+    let live_insts: usize = body.layout.iter().map(|b| body.blocks[b.index()].insts.len()).sum();
+    if live_insts == body.insts.len() {
+        for inst in &mut body.insts {
+            match inst {
+                crate::InstData::Call { callee, .. } => *callee = fmap[callee.index()],
+                crate::InstData::SymbolAddr { sym, .. } => *sym = map_sym(*sym),
+                crate::InstData::TlsAddr { data } => *data = dmap[data.index()],
+                _ => {}
+            }
+        }
+    } else {
+        // DCE leaves instruction slots behind. Their symbols may already
+        // have been removed from the declaration tables.
+        placed.reset(body.insts.len());
+        for &b in &body.layout {
+            for &inst in &body.blocks[b.index()].insts {
+                placed.insert(inst.index());
+            }
+        }
+        for (slot, inst) in body.insts.iter_mut().enumerate() {
+            if !placed.contains(slot) {
+                if matches!(
+                    inst,
+                    crate::InstData::Call { .. }
+                        | crate::InstData::SymbolAddr { .. }
+                        | crate::InstData::TlsAddr { .. }
+                ) {
+                    *inst = crate::InstData::Trap { code: crate::TrapCode(0) };
+                }
+                continue;
+            }
+            match inst {
+                crate::InstData::Call { callee, .. } => *callee = fmap[callee.index()],
+                crate::InstData::SymbolAddr { sym, .. } => *sym = map_sym(*sym),
+                crate::InstData::TlsAddr { data } => *data = dmap[data.index()],
+                _ => {}
+            }
+        }
+    }
+    if body.name != target_name {
+        body.name.clear();
+        body.name.push_str(target_name);
+    }
 }
 
 /// Links several modules into one, as the static linker would, so the
@@ -465,6 +694,7 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
     let mut home: Vec<u32> = Vec::new();
     let mut func_suffix = FxHashMap::default();
     let mut data_suffix = FxHashMap::default();
+    let mut placed = BitSet::default();
     let functions = mods.iter().map(|m| m.defined_funcs().count()).sum();
     let data = mods.iter().map(|m| m.decls.datas.iter().filter(|d| d.linkage == Linkage::Local).count()).sum();
     out.decls.funcs.reserve(functions);
@@ -502,14 +732,24 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                         home[e.index()] = HOME_SHARED;
                         e
                     } else if d.linkage == Linkage::Local {
-                        let name = fresh_name(&out.decls.func_names, &mut func_suffix, &d.name);
+                        let name = fresh_name(
+                            &out.decls.func_names,
+                            |idx| out.decls.funcs[idx].name.as_str(),
+                            &mut func_suffix,
+                            &d.name,
+                        );
                         let mut nd = d;
                         nd.name = name;
                         keep[i] = defined;
                         out.decls.push_func(nd)
                     } else if el == Linkage::Local {
                         // Move the earlier private symbol out of the way.
-                        let n = fresh_name(&out.decls.func_names, &mut func_suffix, &d.name);
+                        let n = fresh_name(
+                            &out.decls.func_names,
+                            |idx| out.decls.funcs[idx].name.as_str(),
+                            &mut func_suffix,
+                            &d.name,
+                        );
                         out.decls.rename_func(e, n);
                         if let Some(body) = out.bodies.get_mut(e.index()).and_then(Option::as_mut) {
                             body.name.clone_from(&out.decls.funcs[e.index()].name);
@@ -574,10 +814,20 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                 Some(e) => {
                     let el = out.decls.datas[e.index()].linkage;
                     if d.linkage == Linkage::Local {
-                        d.name = fresh_name(&out.decls.data_names, &mut data_suffix, &d.name);
+                        d.name = fresh_name(
+                            &out.decls.data_names,
+                            |idx| out.decls.datas[idx].name.as_str(),
+                            &mut data_suffix,
+                            &d.name,
+                        );
                         out.decls.push_data(d)
                     } else if el == Linkage::Local {
-                        let n = fresh_name(&out.decls.data_names, &mut data_suffix, &d.name);
+                        let n = fresh_name(
+                            &out.decls.data_names,
+                            |idx| out.decls.datas[idx].name.as_str(),
+                            &mut data_suffix,
+                            &d.name,
+                        );
                         out.decls.rename_data(e, n);
                         out.decls.push_data(d)
                     } else {
@@ -603,40 +853,58 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
             for r in &mut relocs { r.target = map_sym(r.target); }
             out.decls.define_data(id, align, bytes, relocs);
         }
-        for (i, b) in bodies.into_iter().enumerate() {
-            let (true, Some(mut body)) = (keep[i], b) else { continue };
-            // DCE leaves instruction slots behind. Their symbols may already
-            // have been removed from the declaration tables.
-            let mut placed = BitSet::new(body.insts.len());
-            for (_, inst) in body.layout_insts() {
-                placed.insert(inst.index());
-            }
-            for (slot, inst) in body.insts.iter_mut().enumerate() {
-                if !placed.contains(slot) {
-                    if matches!(inst, crate::InstData::Call { .. } | crate::InstData::SymbolAddr { .. } | crate::InstData::TlsAddr { .. }) {
-                        *inst = crate::InstData::Trap { code: crate::TrapCode(0) };
+        if out.bodies.len() < out.decls.funcs.len() {
+            out.bodies.resize_with(out.decls.funcs.len(), || None);
+        }
+        if debug.is_none() && out.decls.debug.is_none() {
+            let mut kept: Vec<(FuncId, Function)> = bodies
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, b)| if keep[i] { b.map(|body| (fmap[i], body)) } else { None })
+                .collect();
+            if kept.len() >= 256 && crate::threads::limit() > 1 {
+                let funcs = &out.decls.funcs;
+                let num_chunks = kept.len().div_ceil(64);
+                let chunks = Mutex::new(kept.chunks_mut(64));
+                crate::threads::run(num_chunks, || {
+                    let mut local_placed = BitSet::default();
+                    loop {
+                        let Some(chunk) = chunks.lock().unwrap().next() else { break };
+                        for (id, body) in chunk {
+                            remap_body(body, &funcs[id.index()].name, &fmap, &dmap, &mut local_placed);
+                            if !body.locs.is_empty() {
+                                body.locs = Vec::new();
+                            }
+                        }
                     }
-                    continue;
-                }
-                match inst {
-                    crate::InstData::Call { callee, .. } => *callee = fmap[callee.index()],
-                    crate::InstData::SymbolAddr { sym, .. } => *sym = map_sym(*sym),
-                    crate::InstData::TlsAddr { data } => *data = dmap[data.index()],
-                    _ => {}
-                }
-            }
-            let name = &out.decls.funcs[fmap[i].index()].name;
-            if body.name != *name { body.name.clone_from(name); }
-            match (&debug, out.decls.debug.as_deref_mut()) {
-                (Some(d), Some(od)) => {
-                    for l in body.locs.iter_mut().filter(|l| **l != 0) {
-                        let (file, line) = unpack_loc(*l);
-                        *l = pack_loc(merged_file(od, &mut files, &mut file_map, d, file), line);
+                });
+            } else {
+                for (id, body) in &mut kept {
+                    remap_body(body, &out.decls.funcs[id.index()].name, &fmap, &dmap, &mut placed);
+                    if !body.locs.is_empty() {
+                        body.locs = Vec::new();
                     }
                 }
-                _ => body.locs = Vec::new(),
             }
-            out.define_func(fmap[i], body);
+            for (id, body) in kept {
+                out.bodies[id.index()] = Some(body);
+            }
+        } else {
+            for (i, b) in bodies.into_iter().enumerate() {
+                let (true, Some(mut body)) = (keep[i], b) else { continue };
+                let id = fmap[i];
+                remap_body(&mut body, &out.decls.funcs[id.index()].name, &fmap, &dmap, &mut placed);
+                match (&debug, out.decls.debug.as_deref_mut()) {
+                    (Some(d), Some(od)) => {
+                        for l in body.locs.iter_mut().filter(|l| **l != 0) {
+                            let (file, line) = unpack_loc(*l);
+                            *l = pack_loc(merged_file(od, &mut files, &mut file_map, d, file), line);
+                        }
+                    }
+                    _ => body.locs = Vec::new(),
+                }
+                out.bodies[id.index()] = Some(body);
+            }
         }
         if let (Some(d), Some(od)) = (debug, out.decls.debug.as_deref_mut()) {
             for df in &d.funcs {
@@ -692,7 +960,9 @@ pub fn remove_datas(m: &mut Module, dead: &BitSet) -> usize {
         return 0;
     }
     let old = std::mem::take(&mut m.decls.datas);
+    m.decls.datas.reserve(next);
     m.decls.data_names.clear();
+    m.decls.data_names.reserve(next);
     for (i, mut d) in old.into_iter().enumerate() {
         if dead.contains(i) {
             continue;
@@ -737,58 +1007,97 @@ fn is_anon_const(d: &DataDecl) -> bool {
 /// loader applies at startup, on a page it has to copy.
 pub fn merge_identical_consts(m: &mut Module) -> usize {
     let n = m.decls.datas.len();
-    let cand: Vec<bool> = m.decls.datas.iter().map(is_anon_const).collect();
     // `rep[i]`: the object `i` is merged into (itself when it stays); always
     // an earlier object.
     let mut rep: Vec<u32> = (0..n as u32).collect();
     let mut removed = 0;
-    let mut first = true;
-    loop {
-        let mut changed = false;
-        {
-            let datas = &m.decls.datas;
-            type DataMergeKey<'a> = (u32, &'a [u8], Vec<(u32, Symbol, i64)>);
-            let mut seen: FxHashMap<DataMergeKey<'_>, u32> = FxHashMap::default();
-            for i in 0..n {
-                let d = &datas[i];
-                // After the first round only objects with pointers can
-                // become equal to another one.
-                if !cand[i] || rep[i] != i as u32 || (!first && d.relocs.is_empty()) {
-                    continue;
-                }
-                let relocs: Vec<(u32, Symbol, i64)> = d
-                    .relocs
-                    .iter()
-                    .map(|r| {
-                        let t = match r.target {
-                            Symbol::Data(t) => Symbol::Data(DataId::new(rep[t.index()] as usize)),
-                            s => s,
-                        };
-                        (r.offset, t, r.addend)
-                    })
-                    .collect();
-                match seen.entry((d.align, &d.bytes[..], relocs)) {
+
+    // Split candidates into zero-reloc (deduplicated once, zero allocations)
+    // and with-relocs (iterated to fixpoint via zero-alloc hash buckets).
+    let mut with_relocs: Vec<usize> = Vec::new();
+    {
+        let datas = &m.decls.datas;
+        let mut zero_seen: FxHashMap<(u32, &[u8]), u32> = FxHashMap::default();
+        for (i, d) in datas.iter().enumerate() {
+            if !is_anon_const(d) {
+                continue;
+            }
+            if d.relocs.is_empty() {
+                match zero_seen.entry((d.align, &d.bytes[..])) {
                     std::collections::hash_map::Entry::Occupied(e) => {
                         rep[i] = *e.get();
                         removed += 1;
-                        changed = true;
                     }
                     std::collections::hash_map::Entry::Vacant(e) => {
                         e.insert(i as u32);
                     }
                 }
+            } else {
+                with_relocs.push(i);
             }
         }
-        if !changed {
-            break;
-        }
-        first = false;
-        // What an object was merged into this round stays for the rest of
-        // the round, so one step resolves the chains of earlier rounds.
-        for i in 0..n {
-            rep[i] = rep[rep[i] as usize];
+    }
+
+    if !with_relocs.is_empty() {
+        let mut by_hash: FxHashMap<u64, SmallVec<[u32; 1]>> =
+            FxHashMap::with_capacity_and_hasher(with_relocs.len(), Default::default());
+        let map_target = |target: Symbol, rep: &[u32]| match target {
+            Symbol::Data(t) => Symbol::Data(DataId::new(rep[t.index()] as usize)),
+            s => s,
+        };
+        let hash_reloc_data = |d: &DataDecl, rep: &[u32]| -> u64 {
+            let mut h = FxHasher::default();
+            d.align.hash(&mut h);
+            d.bytes.hash(&mut h);
+            d.relocs.len().hash(&mut h);
+            for r in &d.relocs {
+                r.offset.hash(&mut h);
+                map_target(r.target, rep).hash(&mut h);
+                r.addend.hash(&mut h);
+            }
+            h.finish()
+        };
+        let same_reloc_data = |a: &DataDecl, b: &DataDecl, rep: &[u32]| -> bool {
+            a.align == b.align
+                && a.bytes == b.bytes
+                && a.relocs.len() == b.relocs.len()
+                && a.relocs.iter().zip(&b.relocs).all(|(ra, rb)| {
+                    ra.offset == rb.offset
+                        && ra.addend == rb.addend
+                        && map_target(ra.target, rep) == map_target(rb.target, rep)
+                })
+        };
+
+        let datas = &m.decls.datas;
+        loop {
+            let mut changed = false;
+            by_hash.clear();
+            for &i in &with_relocs {
+                if rep[i] != i as u32 {
+                    continue;
+                }
+                let d = &datas[i];
+                let h = hash_reloc_data(d, &rep);
+                let bucket = by_hash.entry(h).or_default();
+                if let Some(&prev) = bucket.iter().find(|&&j| same_reloc_data(d, &datas[j as usize], &rep)) {
+                    rep[i] = prev;
+                    removed += 1;
+                    changed = true;
+                } else {
+                    bucket.push(i as u32);
+                }
+            }
+            if !changed {
+                break;
+            }
+            // What an object was merged into this round stays for the rest of
+            // the round, so one step resolves the chains of earlier rounds.
+            for &i in &with_relocs {
+                rep[i] = rep[rep[i] as usize];
+            }
         }
     }
+
     if removed == 0 {
         return 0;
     }
@@ -804,7 +1113,9 @@ pub fn merge_identical_consts(m: &mut Module) -> usize {
         }
     }
     let old = std::mem::take(&mut m.decls.datas);
+    m.decls.datas.reserve(next);
     m.decls.data_names.clear();
+    m.decls.data_names.reserve(next);
     for (i, mut d) in old.into_iter().enumerate() {
         if rep[i] != i as u32 {
             continue;
@@ -816,7 +1127,7 @@ pub fn merge_identical_consts(m: &mut Module) -> usize {
         }
         m.decls.push_data(d);
     }
-    for body in m.bodies.iter_mut().flatten() {
+    let rewrite_body = |body: &mut Function| {
         for inst in body.insts.iter_mut() {
             match inst {
                 crate::InstData::SymbolAddr { sym: Symbol::Data(d), .. } => *d = dmap[d.index()],
@@ -824,6 +1135,53 @@ pub fn merge_identical_consts(m: &mut Module) -> usize {
                 _ => {}
             }
         }
+    };
+    if m.bodies.len() >= 256 && crate::threads::limit() > 1 {
+        let num_chunks = m.bodies.len().div_ceil(64);
+        let chunks = Mutex::new(m.bodies.chunks_mut(64));
+        crate::threads::run(num_chunks, || loop {
+            let Some(chunk) = chunks.lock().unwrap().next() else { break };
+            for body in chunk.iter_mut().flatten() {
+                rewrite_body(body);
+            }
+        });
+    } else {
+        for body in m.bodies.iter_mut().flatten() {
+            rewrite_body(body);
+        }
     }
     removed
+}
+
+#[cfg(test)]
+mod name_index_tests {
+    use super::*;
+
+    #[test]
+    fn name_index_handles_insert_remove_rehash_and_rename() {
+        let mut decls = ModuleDecls::default();
+        let ids: Vec<FuncId> = (0..500)
+            .map(|i| decls.declare_func(&format!("sym_{i}"), Signature::default(), Linkage::Local))
+            .collect();
+        for (i, &id) in ids.iter().enumerate() {
+            assert_eq!(decls.func_by_name(&format!("sym_{i}")), Some(id));
+        }
+        // Rename every even symbol, exercising backward-shift deletion across clusters.
+        for i in (0..500).step_by(2) {
+            decls.rename_func(ids[i], format!("renamed_{i}"));
+        }
+        for i in 0..500 {
+            if i % 2 == 0 {
+                assert_eq!(decls.func_by_name(&format!("sym_{i}")), None);
+                assert_eq!(decls.func_by_name(&format!("renamed_{i}")), Some(ids[i]));
+            } else {
+                assert_eq!(decls.func_by_name(&format!("sym_{i}")), Some(ids[i]));
+            }
+        }
+        decls.rebuild_indices();
+        for i in 0..500 {
+            let expected = if i % 2 == 0 { format!("renamed_{i}") } else { format!("sym_{i}") };
+            assert_eq!(decls.func_by_name(&expected), Some(ids[i]));
+        }
+    }
 }
