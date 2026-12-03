@@ -28,6 +28,7 @@ pub mod threads;
 mod types;
 pub mod unwind;
 pub mod verify;
+pub(crate) mod wire;
 
 pub use entity::*;
 pub use function::*;

@@ -135,15 +135,115 @@ fn hash_value(value: &impl serde::Serialize) -> Digest {
     *digest.finalize().as_bytes()
 }
 
+fn hash_data_decl(d: &crate::DataDecl) -> Digest {
+    let mut buf = Vec::with_capacity(32 + d.name.len() + d.bytes.len() + d.relocs.len() * 20);
+    let mut w = crate::wire::Writer::new(&mut buf);
+    crate::wire::write_data_decl(&mut w, d);
+    *blake3::hash(&buf).as_bytes()
+}
+
+fn hash_function_with(f: &Function, buf: &mut Vec<u8>) -> Digest {
+    buf.clear();
+    let mut w = crate::wire::Writer::new(buf);
+    crate::wire::write_function(&mut w, f, true);
+    let digest = *blake3::hash(buf).as_bytes();
+    if buf.capacity() > (4 << 20) {
+        buf.clear();
+        buf.shrink_to(64 << 10);
+    }
+    digest
+}
+
+#[derive(Default)]
+struct KeyScratch {
+    buf: Vec<u8>,
+    seen: FxHashSet<crate::DataId>,
+    work: Vec<crate::DataId>,
+}
+
+thread_local! {
+    static KEY_SCRATCH: RefCell<KeyScratch> = RefCell::new(KeyScratch::default());
+}
+
 /// Fingerprint the original IR, including SSA numbering and unused entries
-/// that the text printer can omit. Stream large modules in bounded space.
+/// that the text printer can omit. Parallelizes per-function hashing for
+/// large modules while remaining independent of thread count.
 pub fn module_digest(module: &Module, context: impl serde::Serialize) -> Option<[u8; 32]> {
-    use std::io::{BufWriter, Write};
     let mut digest = blake3::Hasher::new();
-    let mut writer = BufWriter::new(&mut digest);
-    bincode::DefaultOptions::new().serialize_into(&mut writer, &(context, module)).ok()?;
-    writer.flush().ok()?;
-    drop(writer);
+    digest.update(b"forge-module-digest-v2");
+    let ctx_bytes = bincode::DefaultOptions::new().with_fixint_encoding().serialize(&context).ok()?;
+    digest.update(&(ctx_bytes.len() as u64).to_le_bytes());
+    digest.update(&ctx_bytes);
+
+    let mut decls_buf = Vec::with_capacity(module.decls.funcs.len() * 64 + module.decls.datas.len() * 64);
+    {
+        let mut w = crate::wire::Writer::new(&mut decls_buf);
+        crate::wire::write_module_decls(&mut w, &module.decls);
+    }
+    digest.update(&(decls_buf.len() as u64).to_le_bytes());
+    digest.update(&decls_buf);
+    drop(decls_buf);
+
+    digest.update(&(module.bodies.len() as u64).to_le_bytes());
+    let defined: Vec<(usize, &Function)> = module
+        .bodies
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| b.as_ref().map(|f| (i, f)))
+        .collect();
+    if defined.len() >= 256 && crate::threads::limit() > 1 {
+        const CHUNK: usize = 64;
+        let chunks: Vec<&[(usize, &Function)]> = defined.chunks(CHUNK).collect();
+        let num_chunks = chunks.len();
+        let slots: Vec<Mutex<Vec<(usize, Digest)>>> =
+            (0..num_chunks).map(|_| Mutex::new(Vec::new())).collect();
+        let next = AtomicUsize::new(0);
+        crate::threads::run(num_chunks, || {
+            let mut buf = Vec::with_capacity(8192);
+            loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                if k >= num_chunks {
+                    break;
+                }
+                let chunk = chunks[k];
+                let mut out = Vec::with_capacity(chunk.len());
+                for &(idx, f) in chunk {
+                    out.push((idx, hash_function_with(f, &mut buf)));
+                }
+                *slots[k].lock().unwrap() = out;
+            }
+        });
+        let mut body_digests: Vec<Option<Digest>> = vec![None; module.bodies.len()];
+        for slot in slots {
+            for (idx, d) in slot.into_inner().unwrap() {
+                body_digests[idx] = Some(d);
+            }
+        }
+        for slot in body_digests {
+            match slot {
+                Some(d) => {
+                    digest.update(&[1]);
+                    digest.update(&d);
+                }
+                None => {
+                    digest.update(&[0]);
+                }
+            }
+        }
+    } else {
+        let mut buf = Vec::with_capacity(4096);
+        for body in &module.bodies {
+            match body {
+                Some(f) => {
+                    digest.update(&[1]);
+                    digest.update(&hash_function_with(f, &mut buf));
+                }
+                None => {
+                    digest.update(&[0]);
+                }
+            }
+        }
+    }
     Some(*digest.finalize().as_bytes())
 }
 
@@ -181,16 +281,27 @@ impl FunctionCache {
         // The declaration and summary of every callee, including those an
         // indirect call may resolve to while being optimized.
         let mut common = blake3::Hasher::new();
+        common.update(b"forge-fn-cache-v2");
         common.update(path.file_name()?.as_encoded_bytes());
-        common.update(&hash_value(&(
-            context(),
-            d.unwind,
-            d.unreachable_traps,
-            d.no_trap_after_noreturn,
-            d.personality,
-            &d.home,
-            &d.funcs,
-        )));
+        common.update(&hash_value(&context()));
+        let mut common_buf = Vec::with_capacity(64 + d.home.len() * 4 + d.funcs.len() * 64);
+        {
+            let mut w = crate::wire::Writer::new(&mut common_buf);
+            let flags = (d.unwind as u8)
+                | ((d.unreachable_traps as u8) << 1)
+                | ((d.no_trap_after_noreturn as u8) << 2)
+                | ((d.personality.is_some() as u8) << 3);
+            w.u8(flags);
+            if let Some(p) = d.personality {
+                w.varu32(p.0);
+            }
+            w.u32_slice(&d.home);
+            w.len(d.funcs.len());
+            for f in &d.funcs {
+                crate::wire::write_func_decl(&mut w, f);
+            }
+        }
+        common.update(blake3::hash(&common_buf).as_bytes());
         let data = (0..d.datas.len()).map(|_| OnceLock::new()).collect();
         let previous = match prefetched.0.take() {
             Some(h) => h.join().ok().flatten().unwrap_or_default(),
@@ -210,41 +321,43 @@ impl FunctionCache {
         if f.insts.len() < 32 {
             return None;
         }
-        let mut h = self.common.clone();
-        h.update(&hash_value(f));
-        // Late passes can read the data a symbol_addr names, and fold a
-        // load of a relocation into a new symbol_addr. Include the entire
-        // reachable data graph, even when a particular pass reads less.
-        let mut seen = FxHashSet::default();
-        let mut work = Vec::new();
-        for d in &f.insts {
-            if let InstData::SymbolAddr {
-                sym: Symbol::Data(id),
-                ..
-            }
-            | InstData::TlsAddr { data: id } = d
-            {
-                if seen.insert(*id) {
-                    work.push(*id);
+        KEY_SCRATCH.with_borrow_mut(|scratch| {
+            let mut h = self.common.clone();
+            h.update(&hash_function_with(f, &mut scratch.buf));
+            // Late passes can read the data a symbol_addr names, and fold a
+            // load of a relocation into a new symbol_addr. Include the entire
+            // reachable data graph, even when a particular pass reads less.
+            scratch.seen.clear();
+            scratch.work.clear();
+            for d in &f.insts {
+                if let InstData::SymbolAddr {
+                    sym: Symbol::Data(id),
+                    ..
                 }
-            }
-        }
-        while let Some(id) = work.pop() {
-            h.update(&id.0.to_le_bytes());
-            // Removed instructions can retain a reference to a stripped
-            // trailing data declaration. Such a body is simply uncached.
-            let slot = self.data.get(id.index())?;
-            let digest = slot.get_or_init(|| hash_value(decls.data(id)));
-            h.update(digest);
-            for r in &decls.data(id).relocs {
-                if let Symbol::Data(dep) = r.target
-                    && seen.insert(dep)
+                | InstData::TlsAddr { data: id } = d
                 {
-                    work.push(dep);
+                    if scratch.seen.insert(*id) {
+                        scratch.work.push(*id);
+                    }
                 }
             }
-        }
-        Some(*h.finalize().as_bytes())
+            while let Some(id) = scratch.work.pop() {
+                h.update(&id.0.to_le_bytes());
+                // Removed instructions can retain a reference to a stripped
+                // trailing data declaration. Such a body is simply uncached.
+                let slot = self.data.get(id.index())?;
+                let digest = slot.get_or_init(|| hash_data_decl(decls.data(id)));
+                h.update(digest);
+                for r in &decls.data(id).relocs {
+                    if let Symbol::Data(dep) = r.target
+                        && scratch.seen.insert(dep)
+                    {
+                        scratch.work.push(dep);
+                    }
+                }
+            }
+            Some(*h.finalize().as_bytes())
+        })
     }
 
     pub fn restore<T: serde::de::DeserializeOwned>(&self, id: FuncId, key: Digest) -> Option<T> {
@@ -253,6 +366,7 @@ impl FunctionCache {
             return None;
         }
         bincode::DefaultOptions::new()
+            .with_fixint_encoding()
             .with_limit(MAX_BYTES)
             .deserialize(&saved.body)
             .ok()
@@ -261,6 +375,7 @@ impl FunctionCache {
     pub fn record(&self, id: FuncId, key: Digest, f: &impl serde::Serialize) {
         let mut body = Vec::new();
         if bincode::DefaultOptions::new()
+            .with_fixint_encoding()
             .serialize_into(&mut body, f)
             .is_ok()
         {

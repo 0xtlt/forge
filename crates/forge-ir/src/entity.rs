@@ -108,6 +108,11 @@ impl BitSet {
     pub fn clear(&mut self) {
         self.words.iter_mut().for_each(|w| *w = 0);
     }
+    pub fn reset(&mut self, n: usize) {
+        let len = n.div_ceil(64);
+        self.words.clear();
+        self.words.resize(len, 0);
+    }
     /// `self |= other`; returns true if anything changed.
     pub fn union_with(&mut self, other: &BitSet) -> bool {
         let mut changed = false;

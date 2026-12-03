@@ -25,7 +25,7 @@ impl Snapshot {
             let private = f.private.clone();
             let asm_syms = f.asm_syms.clone();
             let level = f.level;
-            let module = f.into_module().ok()?;
+            let module = f.into_module_for_merge().ok()?;
             Some(Loaded { module, private, asm_syms, level })
         })
         .into_iter()
@@ -152,6 +152,34 @@ impl Packer {
         // Reserve the snapshot envelope, block length, and binary marker.
         let max_payload = (MAX_PACKED - ENVELOPE - 8 - 4).checked_sub(prefix_len)?;
         let payload = forge_ir::sidecar::encode_pruned_binary(decls, funcs, raw_bodies, keep, max_payload).ok()?;
+        let mut bytes = header.into_bytes();
+        for n in names {
+            bytes.extend_from_slice(n.as_bytes());
+            bytes.push(b'\n');
+        }
+        forge_ir::sidecar::write_binary_body(&mut bytes, &payload).ok()?;
+        self.charge(bytes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn block_wire(
+        &self,
+        private: &[String],
+        asm_syms: &[String],
+        level: u8,
+        decls: &forge_ir::ModuleDecls,
+        funcs: &[forge_ir::sidecar::BinFuncEntry],
+        raw_bodies: &[u8],
+        keep: &[bool],
+    ) -> Option<Vec<u8>> {
+        if self.0.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let header = format!("{} {} {} {}\n", super::MAGIC_WIRE, private.len(), asm_syms.len(), level);
+        let names = private.iter().chain(asm_syms);
+        let prefix_len = names.clone().try_fold(header.len(), |len, name| len.checked_add(name.len())?.checked_add(1))?;
+        let max_payload = (MAX_PACKED - ENVELOPE - 8 - 4).checked_sub(prefix_len)?;
+        let payload = forge_ir::sidecar::encode_pruned_wire(decls, funcs, raw_bodies, keep, max_payload).ok()?;
         let mut bytes = header.into_bytes();
         for n in names {
             bytes.extend_from_slice(n.as_bytes());

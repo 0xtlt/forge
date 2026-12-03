@@ -39,6 +39,7 @@ use crate::backend::ir;
 
 const MAGIC: &str = "forge-lto 2";
 const MAGIC_BIN: &str = "forge-lto 3";
+const MAGIC_WIRE: &str = "forge-lto 4";
 
 /// What the whole-program mode asks of a module.
 #[derive(Clone, Debug, Default)]
@@ -214,8 +215,15 @@ fn deferred_identity(path: &Path) -> Option<String> {
     parse_header(line.strip_suffix('\n')?)?.deferred.map(str::to_owned)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Text,
+    Bin,
+    Wire,
+}
+
 struct Header<'a> {
-    binary: bool,
+    format: Format,
     private: usize,
     asm: usize,
     level: u8,
@@ -225,10 +233,12 @@ struct Header<'a> {
 }
 
 fn parse_header(line: &str) -> Option<Header<'_>> {
-    let (binary, rest) = if let Some(r) = line.strip_prefix(MAGIC_BIN) {
-        (true, r)
+    let (format, rest) = if let Some(r) = line.strip_prefix(MAGIC_WIRE) {
+        (Format::Wire, r)
+    } else if let Some(r) = line.strip_prefix(MAGIC_BIN) {
+        (Format::Bin, r)
     } else if let Some(r) = line.strip_prefix(MAGIC) {
-        (false, r)
+        (Format::Text, r)
     } else {
         return None;
     };
@@ -255,7 +265,7 @@ fn parse_header(line: &str) -> Option<Header<'_>> {
         _ => return None,
     };
     if fields.next().is_some() { return None; }
-    Some(Header { binary, private, asm, level, deferred, target })
+    Some(Header { format, private, asm, level, deferred, target })
 }
 
 // The rlib's symbol table selects the sidecar generation required by this
@@ -420,7 +430,12 @@ fn module_identity(header: &str, target: &str, private: &[String], asm_syms: &[S
     key.hex()
 }
 
-fn module_identity_bin(header: &str, target: &str, private: &[String], asm_syms: &[String], payload: &[u8]) -> String {
+fn module_identity_bin<'a>(
+    header: &str,
+    target: &str,
+    names: impl Iterator<Item = &'a [u8]>,
+    payload: &[u8],
+) -> String {
     use std::fmt::Write as _;
     let mut h = blake3::Hasher::new();
     let mut feed = |data: &[u8]| {
@@ -429,8 +444,8 @@ fn module_identity_bin(header: &str, target: &str, private: &[String], asm_syms:
     };
     feed(header.as_bytes());
     feed(target.as_bytes());
-    for name in private.iter().chain(asm_syms) {
-        feed(name.as_bytes());
+    for name in names {
+        feed(name);
     }
     feed(payload);
     let digest = h.finalize();
@@ -473,11 +488,20 @@ pub(crate) fn write_as(path: &Path, module: &ir::Module, private: &[String], asm
         }
         return Ok(id);
     }
-    let payload = forge_ir::sidecar::encode_binary_module(module)
+    let payload = forge_ir::sidecar::encode_wire_module(module)
         .map_err(|e| format!("cannot encode {}: {e}", path.display()))?;
-    let mut header = format!("{MAGIC_BIN} {} {} {level}", private.len(), asm_syms.len());
+    let mut framed = Vec::with_capacity(payload.len().min(64 << 10) + 16);
+    forge_ir::sidecar::write_binary_body(&mut framed, &payload)
+        .map_err(|e| format!("cannot compress {}: {e}", path.display()))?;
+    drop(payload);
+    let mut header = format!("{MAGIC_WIRE} {} {} {level}", private.len(), asm_syms.len());
     if let Some(target) = deferred_target {
-        id = module_identity_bin(&header, target, private, asm_syms, &payload);
+        id = module_identity_bin(
+            &header,
+            target,
+            private.iter().chain(asm_syms).map(|s| s.as_bytes()),
+            &framed,
+        );
         write!(header, " 1 id={id} target={target}").unwrap();
     }
     header.push('\n');
@@ -488,7 +512,7 @@ pub(crate) fn write_as(path: &Path, module: &ir::Module, private: &[String], asm
     let save = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(header.as_bytes())?;
-        forge_ir::sidecar::write_binary_body(&mut f, &payload)?;
+        f.write_all(&framed)?;
         std::fs::rename(&tmp, path)
     };
     if let Err(e) = save() {
@@ -549,6 +573,7 @@ enum ScanPayload {
         ir: usize,
     },
     Binary {
+        wire: bool,
         bytes: Vec<u8>,
         /// Where the binary payload (`[index_len][BinIndex][bodies]`) begins in `bytes`.
         body_start: usize,
@@ -583,12 +608,28 @@ impl Scan {
     }
 
     fn into_module(self) -> Result<ir::Module, String> {
+        self.into_module_inner(true)
+    }
+
+    pub(super) fn into_module_for_merge(self) -> Result<ir::Module, String> {
+        self.into_module_inner(false)
+    }
+
+    fn into_module_inner(self, rebuild_indices: bool) -> Result<ir::Module, String> {
         match self.payload {
             ScanPayload::Text { text, ir } => ir::parse::parse_module(&text[ir..]).map_err(|e| e.to_string()),
-            ScanPayload::Binary { bytes, body_start, bodies_offset, index } => {
+            ScanPayload::Binary { wire, bytes, body_start, bodies_offset, index } => {
                 if let Some(index) = index {
                     let raw_bodies = bytes.get(bodies_offset..).ok_or_else(|| "truncated binary LTO module".to_string())?;
-                    forge_ir::sidecar::decode_indexed_module(index, raw_bodies, None)
+                    if wire {
+                        forge_ir::sidecar::decode_wire_indexed_module(index, raw_bodies, None, rebuild_indices)
+                    } else {
+                        forge_ir::sidecar::decode_indexed_module(index, raw_bodies, None)
+                    }
+                } else if wire {
+                    let (index, raw_bodies) = forge_ir::sidecar::decode_wire_index(&bytes[body_start..])
+                        .map_err(|e| e.to_string())?;
+                    forge_ir::sidecar::decode_wire_indexed_module(index, raw_bodies, None, rebuild_indices)
                 } else {
                     forge_ir::sidecar::decode_binary_module(&bytes[body_start..])
                 }.map_err(|e| e.to_string())
@@ -643,13 +684,47 @@ fn name_count(private: usize, asm: usize, remaining_bytes: usize) -> Option<usiz
 
 fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
     let (bytes, _) = read_bytes(path, false)?;
-    scan_bytes(path, bytes, eager)
+    scan_bytes_inner(path, bytes, eager, true)
 }
 
 /// The key describes exactly the bytes passed to the scanner, including
 /// when another compiler replaces the path while we are reading it.
 fn read_bytes(path: &Path, keyed: bool) -> Result<(Vec<u8>, Option<String>), String> {
     read_bytes_for(path, keyed, archive_id(path))
+}
+
+fn verify_wire_deferred(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let bad = || format!("{}: not a Forge LTO module", path.display());
+    let Some(nl) = bytes.iter().position(|&b| b == b'\n') else {
+        return Ok(());
+    };
+    let Ok(header_str) = std::str::from_utf8(&bytes[..nl]) else {
+        return Ok(());
+    };
+    let Some(h) = parse_header(header_str) else {
+        return Ok(());
+    };
+    if h.format != Format::Wire {
+        return Ok(());
+    }
+    let Some(id) = h.deferred.filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let mut pos = nl + 1;
+    let count = name_count(h.private, h.asm, bytes.len() - pos).ok_or_else(bad)?;
+    let mut name_slices = Vec::with_capacity(count);
+    for _ in 0..count {
+        let end = bytes[pos..].iter().position(|&b| b == b'\n').map(|n| pos + n).ok_or_else(bad)?;
+        name_slices.push(&bytes[pos..end]);
+        pos = end + 1;
+    }
+    let prefix = header_str.split_once(" 1 id=").ok_or_else(bad)?.0;
+    let target = h.target.ok_or_else(bad)?;
+    let expected = module_identity_bin(prefix, target, name_slices.into_iter(), &bytes[pos..]);
+    if id != expected {
+        return Err(format!("{}: deferred module contents do not match the header", path.display()));
+    }
+    Ok(())
 }
 
 fn read_bytes_for(path: &Path, keyed: bool, expected: Option<&str>) -> Result<(Vec<u8>, Option<String>), String> {
@@ -666,24 +741,30 @@ fn read_bytes_for(path: &Path, keyed: bool, expected: Option<&str>) -> Result<(V
             _ => file_key(&bytes),
         })
     } else { None };
+    verify_wire_deferred(path, &bytes)?;
     let bytes = forge_ir::sidecar::decode(bytes).map_err(err)?;
     Ok((bytes, key))
 }
 
 #[cfg(test)]
 fn scan_text(path: &Path, text: String, eager: bool) -> Result<Scan, String> {
-    scan_bytes(path, text.into_bytes(), eager)
+    scan_bytes_inner(path, text.into_bytes(), eager, false)
 }
 
 fn scan_bytes(path: &Path, bytes: Vec<u8>, eager: bool) -> Result<Scan, String> {
+    scan_bytes_inner(path, bytes, eager, false)
+}
+
+fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_verified: bool) -> Result<Scan, String> {
     let bad = || format!("{}: not a Forge LTO module", path.display());
     let nl = bytes.iter().position(|&b| b == b'\n').ok_or_else(bad)?;
     let header_str = std::str::from_utf8(&bytes[..nl]).map_err(|_| bad())?;
-    let Header { binary, private: np, asm: na, level, deferred, target } = parse_header(header_str).ok_or_else(bad)?;
-    if !binary {
+    let Header { format, private: np, asm: na, level, deferred, target } = parse_header(header_str).ok_or_else(bad)?;
+    if format == Format::Text {
         let text = String::from_utf8(bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         return scan_text_inner(path, text, eager);
     }
+    let wire = format == Format::Wire;
     let mut pos = nl + 1;
     let count = name_count(np, na, bytes.len() - pos).ok_or_else(bad)?;
     let mut names = Vec::new();
@@ -697,16 +778,27 @@ fn scan_bytes(path: &Path, bytes: Vec<u8>, eager: bool) -> Result<Scan, String> 
     let private = names;
     let body_start = pos;
     if let Some(id) = deferred.filter(|s| !s.is_empty()) {
-        let prefix = header_str.split_once(" 1 id=").ok_or_else(bad)?.0;
-        let expected = module_identity_bin(prefix, target.ok_or_else(bad)?, &private, &asm_syms, &bytes[body_start..]);
-        if id != expected {
-            return Err(format!("{}: deferred module contents do not match the header", path.display()));
+        if wire {
+            if !wire_deferred_verified {
+                return Err(format!("{}: unverified deferred wire module", path.display()));
+            }
+        } else {
+            let prefix = header_str.split_once(" 1 id=").ok_or_else(bad)?.0;
+            let expected = module_identity_bin(
+                prefix,
+                target.ok_or_else(bad)?,
+                private.iter().chain(&asm_syms).map(|s| s.as_bytes()),
+                &bytes[body_start..],
+            );
+            if id != expected {
+                return Err(format!("{}: deferred module contents do not match the header", path.display()));
+            }
         }
     }
     let target = target.map(str::to_owned);
     if eager {
         return Ok(Scan {
-            payload: ScanPayload::Binary { bytes, body_start, bodies_offset: 0, index: None },
+            payload: ScanPayload::Binary { wire, bytes, body_start, bodies_offset: 0, index: None },
             private,
             asm_syms,
             level,
@@ -716,7 +808,11 @@ fn scan_bytes(path: &Path, bytes: Vec<u8>, eager: bool) -> Result<Scan, String> 
             datas: Vec::new(),
         });
     }
-    let (index, raw_bodies) = forge_ir::sidecar::decode_binary_index(&bytes[body_start..]).map_err(|_| bad())?;
+    let (index, raw_bodies) = if wire {
+        forge_ir::sidecar::decode_wire_index(&bytes[body_start..]).map_err(|_| bad())?
+    } else {
+        forge_ir::sidecar::decode_binary_index(&bytes[body_start..]).map_err(|_| bad())?
+    };
     let bodies_offset = bytes.len() - raw_bodies.len();
     let internal: rustc_hash::FxHashSet<&str> = private.iter().map(|n| n.as_str()).collect();
     let mut table: rustc_hash::FxHashMap<&str, u32> = Default::default();
@@ -774,7 +870,7 @@ fn scan_bytes(path: &Path, bytes: Vec<u8>, eager: bool) -> Result<Scan, String> 
         syms[id as usize].root = true;
     }
     Ok(Scan {
-        payload: ScanPayload::Binary { bytes, body_start, bodies_offset, index: Some(index) },
+        payload: ScanPayload::Binary { wire, bytes, body_start, bodies_offset, index: Some(index) },
         private,
         asm_syms,
         level,
@@ -1047,9 +1143,10 @@ impl Scans {
                     let block = snapshot.as_ref().and_then(|_| packer.block_text(&text[..ir], private.len(), asm_syms.len(), level, ir_text));
                     Ok((Loaded { module, private, asm_syms, level }, block))
                 }
-                ScanPayload::Binary { bytes, body_start, bodies_offset, index } => {
+                ScanPayload::Binary { wire, bytes, body_start, bodies_offset, index } => {
                     let (idx, raw_bodies) = match index {
                         Some(idx) => (idx, bytes.get(bodies_offset..).ok_or_else(|| "truncated binary LTO module".to_string())?),
+                        None if wire => forge_ir::sidecar::decode_wire_index(&bytes[body_start..]).map_err(|e| format!("a Forge LTO module: {e}"))?,
                         None => forge_ir::sidecar::decode_binary_index(&bytes[body_start..]).map_err(|e| format!("a Forge LTO module: {e}"))?,
                     };
                     let keep: Vec<bool> = if live.is_some() && funcs.len() == idx.funcs.len() {
@@ -1058,10 +1155,18 @@ impl Scans {
                         vec![true; idx.funcs.len()]
                     };
                     let block = snapshot.as_ref().and_then(|_| {
-                        packer.block_binary(&private, &asm_syms, level, &idx.decls, &idx.funcs, raw_bodies, &keep)
+                        if wire {
+                            packer.block_wire(&private, &asm_syms, level, &idx.decls, &idx.funcs, raw_bodies, &keep)
+                        } else {
+                            packer.block_binary(&private, &asm_syms, level, &idx.decls, &idx.funcs, raw_bodies, &keep)
+                        }
                     });
-                    let module = forge_ir::sidecar::decode_indexed_module(idx, raw_bodies, Some(&keep))
-                        .map_err(|e| format!("a Forge LTO module: {e}"))?;
+                    let module = if wire {
+                        forge_ir::sidecar::decode_wire_indexed_module(idx, raw_bodies, Some(&keep), false)
+                    } else {
+                        forge_ir::sidecar::decode_indexed_module(idx, raw_bodies, Some(&keep))
+                    }
+                    .map_err(|e| format!("a Forge LTO module: {e}"))?;
                     Ok((Loaded { module, private, asm_syms, level }, block))
                 }
             }
@@ -1106,7 +1211,7 @@ fn fetch(paths: &[PathBuf], keyed: bool, eager_max: u64) -> Result<(Option<Strin
         inputs.push((path, bytes));
     }
     let eager = !crate::env_flag("FORGE_LTO_PRUNE") && size <= eager_max;
-    let files = par_map(inputs, |_, (p, bytes)| scan_bytes(p, bytes, eager))
+    let files = par_map(inputs, |_, (p, bytes)| scan_bytes_inner(p, bytes, eager, true))
         .into_iter().map(|r| r.unwrap_or_else(|| Err("scanning a Forge LTO module panicked".into())))
         .collect::<Result<_, _>>()?;
     let scans = make_scans(files);
