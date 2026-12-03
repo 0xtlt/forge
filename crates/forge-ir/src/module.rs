@@ -740,7 +740,10 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
 pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
     let mut out = Module::new();
     out.decls.ptr_32 = mods.first().is_some_and(|m| m.decls.ptr_32);
-    if mods.iter().any(|m| m.decls.ptr_32 != out.decls.ptr_32) {
+    if mods.iter().any(|m| {
+        m.decls.ptr_32 != out.decls.ptr_32
+            || m.bodies.iter().flatten().any(|body| body.ptr_32 != out.decls.ptr_32)
+    }) {
         return Err("cannot merge Forge modules with different pointer widths".into());
     }
     let mut files: FxHashMap<String, u32> = FxHashMap::default();

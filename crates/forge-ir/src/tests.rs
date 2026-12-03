@@ -451,6 +451,7 @@ fn rejects_mixed_pointer_widths_when_merging_and_decoding() {
     assert!(crate::try_merge_modules(vec![narrow.clone()]).unwrap().decls.ptr_32);
     let mut broken = narrow;
     broken.bodies[0].as_mut().unwrap().ptr_32 = false;
+    assert!(crate::try_merge_modules(vec![broken.clone()]).unwrap_err().contains("pointer widths"));
     let payload = crate::sidecar::encode_wire_module(&broken).unwrap();
     assert!(crate::sidecar::decode_wire_module(&payload).unwrap_err().to_string().contains("pointer widths"));
 
