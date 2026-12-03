@@ -531,6 +531,8 @@ pub(crate) struct Options {
     /// Sink the stores every predecessor of a join makes to the same place
     /// into the join (default; `FORGE_NO_STORE_SINK=1` disables).
     pub store_sink: bool,
+    /// Merge identical anonymous data (disabled by `FORGE_NO_CONST_MERGE`).
+    pub const_merge: bool,
     /// Move every constant test of a block param that only receives
     /// three-way comparisons (`Ordering`s) to its incoming edges, as
     /// compares of their operands (default; `FORGE_NO_THREEWAY_FOLD=1`
@@ -598,6 +600,7 @@ pub(crate) fn options() -> &'static Options {
             few_sites_limit: env("FORGE_NO_FEW_SITES_LIMIT").is_none_or(|s| s == "0"),
             alias_lb_eager: env("FORGE_ALIAS_LB_EAGER").is_some_and(|s| s != "0"),
             store_sink: env("FORGE_NO_STORE_SINK").is_none_or(|s| s == "0"),
+            const_merge: env("FORGE_NO_CONST_MERGE").is_none_or(|s| s == "0"),
             threeway_fold: env("FORGE_NO_THREEWAY_FOLD").is_none_or(|s| s == "0"),
             adaptive_pipe: env("FORGE_NO_ADAPTIVE_PIPE").is_none_or(|s| s == "0"),
             steps,
@@ -896,7 +899,7 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         if triple.starts_with("x86_64") || (triple.starts_with("aarch64") && triple.contains("linux")) {
             crc::run(module, level);
         }
-        if module.decls.whole_program {
+        if module.decls.whole_program && options().const_merge {
             merge_funcs::dedup_anon_data(module);
         }
         cold_outline::run(module);

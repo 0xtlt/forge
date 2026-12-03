@@ -7,6 +7,52 @@ use forge_ir::analysis::{Cfg, DomTree, LoopInfo, reverse_postorder};
 use forge_ir::*;
 use smallvec::SmallVec;
 
+/// Whether every use of a slot address in this block (or outlined suffix)
+/// stays in the region. All of the slot's `StackAddr`s must be in `insts`, and
+/// `outside` marks values with uses the scan cannot see.
+pub(crate) fn stack_addr_stays_local(
+    f: &Function,
+    block: Block,
+    insts: &[Inst],
+    slot: StackSlot,
+    outside: &[bool],
+    decls: &ModuleDecls,
+    nocapture: impl Fn(FuncId, usize) -> bool,
+) -> bool {
+    let mut derived = SmallVec::<[Value; 8]>::new();
+    let invoking = f.invoking_call(block);
+    for &i in insts {
+        let local = |v| derived.contains(&f.resolve(v));
+        match *f.inst(i) {
+            InstData::StackAddr { slot: s, .. } if s == slot => {}
+            _ if derived.is_empty() || !f.inst_args(i).into_iter().any(local) => continue,
+            InstData::Load { .. } => continue,
+            InstData::Store { value, .. } if !local(value) => continue,
+            InstData::MemOp { kind, args: [_, src, len] }
+                if !local(len) && (kind != MemOpKind::Set || !local(src)) => continue,
+            InstData::Unary { op: UnaryOp::NonNull, .. } => {}
+            InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if !(local(a) && local(b)) => {}
+            InstData::Binary { op: BinaryOp::Isub, args: [_, b] } if !local(b) => {}
+            InstData::Select { cond, .. } if !local(cond) => {}
+            InstData::Call { callee, args } => {
+                let d = decls.func(callee);
+                let terminal = d.noreturn && d.nounwind && invoking != Some(i);
+                if !terminal && f.list(args).iter().enumerate().any(|(k, &a)| local(a) && !nocapture(callee, k)) {
+                    return false;
+                }
+                continue;
+            }
+            _ => return false,
+        }
+        let v = f.first_result(i);
+        if outside[v.index()] {
+            return false;
+        }
+        derived.push(v);
+    }
+    true
+}
+
 // ------------------------------------------------------------------ constants
 
 #[inline]

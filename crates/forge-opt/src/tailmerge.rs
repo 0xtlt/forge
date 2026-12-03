@@ -404,12 +404,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     changed
 }
 
-/// Coalesce stack slots whose `StackAddr` instructions sit in mutually
-/// unreachable blocks. Because no dynamic execution can take the address of
-/// both slots in the same invocation, reusing one slot is sound even when the
-/// address escapes to calls, shrinks stack frames, and lets `sink_stores` /
-/// `tailmerge` merge cold error or match arms that previously wrote to distinct
-/// temporary slots.
+/// Reuse storage for slots that cannot interfere. An escaping slot conflicts
+/// with slots in reachable blocks. A nonescaping single-block slot can only
+/// be observed again if control returns to that block. Sharing the slot ID
+/// also exposes common stores and tails in cold error or match arms.
 fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
     const MAX_BLOCKS: usize = 2048;
     const MAX_ACTIVE: usize = 512;
@@ -434,10 +432,8 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
     if live.len() < 2 {
         return false;
     }
-    // Determine which single-block slots never escape their block (neither via
-    // cross-block SSA uses, nor via stores/returns/capturing calls): such a
-    // slot is dead upon leaving its block and therefore does not conflict with
-    // slots in any other block, even inside a loop.
+    // A nonescaping slot can be observed only within its own block, but its
+    // contents can survive a trip around a loop back to that block.
     let mut outside = vec![false; f.values.len()];
     for &b in &f.layout {
         for &i in f.block_insts(b) {
@@ -451,91 +447,13 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
             });
         }
     }
-    let is_block_local = |s: usize| -> bool {
-        if slot_blocks[s].len() != 1 {
-            return false;
-        }
-        let b = slot_blocks[s][0];
-        let mut derived: SmallVec<[Value; 8]> = SmallVec::new();
-        for &i in f.block_insts(b) {
-            if let InstData::StackAddr { slot, .. } = *f.inst(i)
-                && slot.index() == s
-            {
-                let v = f.first_result(i);
-                if outside[v.index()] {
-                    return false;
-                }
-                derived.push(v);
-                continue;
-            }
-            if derived.is_empty() {
-                continue;
-            }
-            let mut touches = false;
-            f.for_each_arg(i, |a| {
-                if derived.contains(&f.resolve(a)) {
-                    touches = true;
-                }
-            });
-            if !touches {
-                continue;
-            }
-            match *f.inst(i) {
-                InstData::Load { .. } | InstData::Icmp { .. } => {}
-                InstData::Store { value, .. } => {
-                    if derived.contains(&f.resolve(value)) {
-                        return false;
-                    }
-                }
-                InstData::MemOp { args: [_, _, len], .. } => {
-                    if derived.contains(&f.resolve(len)) {
-                        return false;
-                    }
-                }
-                InstData::Unary { op: UnaryOp::NonNull, .. } => {
-                    let r = f.first_result(i);
-                    if outside[r.index()] {
-                        return false;
-                    }
-                    derived.push(r);
-                }
-                InstData::Binary { op: BinaryOp::Iadd, args: [a, b_arg] } => {
-                    if derived.contains(&f.resolve(a)) && derived.contains(&f.resolve(b_arg)) {
-                        return false;
-                    }
-                    let r = f.first_result(i);
-                    if outside[r.index()] {
-                        return false;
-                    }
-                    derived.push(r);
-                }
-                InstData::Binary { op: BinaryOp::Isub, args: [a, b_arg] } => {
-                    if derived.contains(&f.resolve(b_arg)) {
-                        return false;
-                    }
-                    if derived.contains(&f.resolve(a)) {
-                        let r = f.first_result(i);
-                        if outside[r.index()] {
-                            return false;
-                        }
-                        derived.push(r);
-                    }
-                }
-                InstData::Call { callee, args } => {
-                    let nr = cx.decls.func(callee).noreturn;
-                    let sum = cx.attrs.as_ref().and_then(|at| at.get(callee));
-                    for (k, &a) in f.list(args).iter().enumerate() {
-                        if derived.contains(&f.resolve(a)) && !(nr || sum.is_some_and(|sm| sm.arg_nocapture(k))) {
-                            return false;
-                        }
-                    }
-                }
-                _ => return false,
-            }
-        }
-        true
-    };
-    let block_local: Vec<bool> = (0..nslots).map(|s| !slot_blocks[s].is_empty() && is_block_local(s)).collect();
+    let block_local: Vec<bool> = slot_blocks.iter().enumerate().map(|(s, blocks)| {
+        let &[b] = blocks.as_slice() else { return false };
+        crate::util::stack_addr_stays_local(
+            f, b, f.block_insts(b), StackSlot::new(s), &outside, cx.decls,
+            |callee, k| crate::fnattr::summary_of(cx, callee).is_some_and(|s| s.arg_nocapture(k)),
+        )
+    }).collect();
     let mut b_to_act = vec![u32::MAX; f.blocks.len()];
     let mut active: Vec<Block> = Vec::new();
     for &s in &live {
@@ -608,8 +526,17 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
         for &b in &slot_blocks[s] {
             let ai = b_to_act[b.index()] as usize;
             s_blocks[ai / 64] |= 1u64 << (ai % 64);
-            if !block_local[s] {
-                let row = &reach[ai * nwords..(ai + 1) * nwords];
+            let row = &reach[ai * nwords..(ai + 1) * nwords];
+            if block_local[s] {
+                // A reachable block interferes only if it can get back here
+                // and clobber bytes we may still read on the next visit.
+                for (other, back) in reach.chunks_exact(nwords).enumerate() {
+                    let bit = 1u64 << (other % 64);
+                    if row[other / 64] & bit != 0 && back[ai / 64] & (1u64 << (ai % 64)) != 0 {
+                        s_reach[other / 64] |= bit;
+                    }
+                }
+            } else {
                 for (dst, &src) in s_reach.iter_mut().zip(row) {
                     *dst |= src;
                 }
@@ -834,11 +761,26 @@ fn store_key(f: &Function, i: Inst) -> Option<(StoreKey, Value)> {
     Some((StoreKey { base, offset, ty: f.value_type(value), flags }, value))
 }
 
+/// Size and alignment of an access proven to stay inside its stack slot.
+fn in_bounds_slot(f: &Function, key: &StoreKey) -> Option<StackSlotData> {
+    let StoreBase::Slot(slot) = key.base else { return None };
+    let slot = f.slots[slot.index()];
+    let off = i64::from(key.offset);
+    (off >= 0 && off + i64::from(key.ty.bytes()) <= i64::from(slot.size)).then_some(slot)
+}
+
+fn nonfaulting(f: &Function, key: &StoreKey) -> bool {
+    let size = key.ty.bytes();
+    key.flags.contains(MemFlags::NOTRAP) || in_bounds_slot(f, key).is_some_and(|slot| {
+        !key.flags.contains(MemFlags::ALIGNED) || (slot.align >= size && i64::from(key.offset) % i64::from(size) == 0)
+    })
+}
+
 /// `a` and `b` write apart (different stack slots, or same base with ranges
 /// that do not overlap).
-fn disjoint(a: &StoreKey, b: &StoreKey) -> bool {
+fn disjoint(f: &Function, a: &StoreKey, b: &StoreKey) -> bool {
     match (a.base, b.base) {
-        (StoreBase::Slot(s1), StoreBase::Slot(s2)) if s1 != s2 => true,
+        (StoreBase::Slot(s1), StoreBase::Slot(s2)) if s1 != s2 => in_bounds_slot(f, a).is_some() && in_bounds_slot(f, b).is_some(),
         (x, y) if x == y => {
             let (a0, b0) = (i64::from(a.offset), i64::from(b.offset));
             a0 + i64::from(a.ty.bytes()) <= b0 || b0 + i64::from(b.ty.bytes()) <= a0
@@ -889,8 +831,8 @@ fn plan_store_sink(
 ) -> (Vec<StoreKey>, Vec<Stored>, Vec<SmallVec<[Value; 8]>>) {
     let pos = |t: &[(Inst, StoreKey, Value)], k: &StoreKey| t.iter().position(|x| x.1 == *k);
     loop {
-        // What moves past a store must write apart from it: one that
-        // stays, or one that the join stores after it but this block before.
+        // Reordering stores requires disjoint destinations and proof that
+        // neither access can fault before the other write happens.
         loop {
             let lead = |k: &StoreKey| keep.iter().position(|x| x == k);
             let ok: Vec<bool> = keep
@@ -899,7 +841,10 @@ fn plan_store_sink(
                     let lk = lead(k).unwrap();
                     tails.iter().all(|t| {
                         let p = pos(t, k).unwrap();
-                        t[..p].iter().all(|x| lead(&x.1).is_some_and(|lx| lx < lk) || disjoint(&x.1, k))
+                        t[..p].iter().all(|x| {
+                            lead(&x.1).is_some_and(|lx| lx < lk)
+                                || (nonfaulting(f, k) && nonfaulting(f, &x.1) && disjoint(f, &x.1, k))
+                        })
                     })
                 })
                 .collect();
@@ -2286,6 +2231,142 @@ block4:
         assert_eq!(stores(f).iter().filter(|&&b| b == j).count(), if on { 4 } else { 0 }, "{opt}");
         for tag in [0, 1, 2] {
             check_run(&orig, &opt, id, &[tag, 5, 9]);
+        }
+    }
+
+    #[test]
+    fn loop_reentry_keeps_contents_of_nonescaping_slots() {
+        let src = r#"
+func @access(ptr, i64) -> i64 local nounwind {
+block0(p: ptr, first: i64):
+  brif first, block1, block2
+block1:
+  initial = iconst.i64 11
+  store initial, p
+  return initial
+block2:
+  saved = load.i64 p
+  return saved
+}
+func @f() -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0:
+  one = iconst.i64 1
+  zero = iconst.i64 0
+  jump block1(one)
+block1(first: i64):
+  a = stack_addr ss0
+  value = call @access(a, first)
+  brif first, block2, block3
+block2:
+  b = stack_addr ss1
+  other = iconst.i64 22
+  store other, b
+  jump block1(zero)
+block3:
+  return value
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let id = opt.decls.func_by_name("f").unwrap();
+        let access = opt.decls.func_by_name("access").unwrap();
+        let table = crate::fnattr::Summaries::new(&opt.decls);
+        table.set(access, crate::fnattr::Summary { nocapture: 1, ..Default::default() });
+        let attrs = Some(crate::fnattr::AttrView { table: &table, hidden: None });
+        let cx = PassCtx { decls: &opt.decls, level: OptLevel::O3, attrs };
+        assert!(!coalesce_slots(opt.bodies[id.index()].as_mut().unwrap(), &cx), "{opt}");
+        verify_module(&opt).unwrap();
+        check_run(&orig, &opt, id, &[]);
+    }
+
+    #[test]
+    fn noreturn_invoke_can_capture_a_slot_used_by_its_landing_pad() {
+        let src = r#"
+unwind
+data @saved local data align 8 zero 8
+decl @__forge_test_throw(i64) import noreturn
+func @capture(ptr) local noreturn {
+block0(p: ptr):
+  cell = symbol_addr @saved
+  store p, cell
+  tag = iconst.i64 1
+  call @__forge_test_throw(tag)
+  trap 1
+}
+func @f() -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0:
+  a = stack_addr ss0
+  initial = iconst.i64 11
+  store initial, a
+  call @capture(a)
+  invoke block1, catch block2
+block1:
+  trap 1
+block2:
+  exc = landingpad
+  b = stack_addr ss1
+  other = iconst.i64 22
+  store other, b
+  cell = symbol_addr @saved
+  saved = load.ptr cell
+  result = load.i64 saved
+  return result
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let id = opt.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &opt.decls, level: OptLevel::O3, attrs: None };
+        assert!(!coalesce_slots(opt.bodies[id.index()].as_mut().unwrap(), &cx), "{opt}");
+        verify_module(&opt).unwrap();
+        for m in [&orig, &opt] {
+            let mut interp = forge_interp::Interpreter::new(m);
+            interp.register_host("__forge_test_throw", |_, _| Err(forge_interp::Trap::Unwind(1)));
+            assert_eq!(interp.call("f", &[]).unwrap(), [Val::i64(11)]);
+        }
+    }
+
+    #[test]
+    fn store_sinking_requires_both_crossed_stores_to_be_nonfaulting() {
+        for subset in [false, true] {
+            let branch = if subset { "switch tag, block3 [0: block1, 1: block2]" } else { "brif tag, block1, block2" };
+            let extra = if subset { "block3:
+  jump block4
+" } else { "" };
+            for (common, crossed, sinks) in [("notrap ", "", false), ("", "notrap ", false), ("notrap ", "notrap ", true)] {
+                let src = format!(r#"
+func @f(i64, ptr, i64) export {{
+block0(tag: i64, out: ptr, value: i64):
+  {branch}
+block1:
+  store {common}value, out
+  store {common}value, out+8
+  store {crossed}value, out+16
+  jump block4
+block2:
+  store {common}value, out
+  store {common}value, out+8
+  store {crossed}value, out+24
+  jump block4
+{extra}block4:
+  return
+}}
+"#);
+                let mut m = parse_module(&src).unwrap();
+                verify_module(&m).unwrap();
+                let id = m.decls.func_by_name("f").unwrap();
+                let f = m.bodies[id.index()].as_mut().unwrap();
+                assert_eq!(sink_stores(f), sinks, "subset={subset}
+{m}");
+                assert_eq!(stores(m.body(id).unwrap()).len(), if sinks { 4 } else { 6 }, "{m}");
+                verify_module(&m).unwrap();
+            }
         }
     }
 

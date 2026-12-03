@@ -943,7 +943,11 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             && SHARED_COLD_TAIL_COST.contains(&cost)
             && !matches!(decls.func(fid).inline, InlineHint::Always | InlineHint::Never);
         let xcrate_cold = decls.whole_program && partial.is_none() && cost <= COLD_TAIL_MAX;
-        let cold_tail = if level >= OptLevel::O2 && (shared_cold || xcrate_cold) { cold_tail_plan(&body, cost, decls) } else { None };
+        let cold_tail = if level >= OptLevel::O2 && (shared_cold || xcrate_cold) && inline_body_eligible(decls.func(fid), &body) {
+            cold_tail_plan(&body, cost, decls)
+        } else {
+            None
+        };
         let predicate_path = predicate_path_cost(&body);
         let costly_to_duplicate = refine_large_inlining
             && decls.func(fid).inline == InlineHint::None
@@ -1699,13 +1703,37 @@ fn is_cold_block(f: &Function, b: Block, decls: &ModuleDecls) -> bool {
     })
 }
 
+fn inline_body_eligible(d: &FuncDecl, body: &Function) -> bool {
+    d.inline != InlineHint::Never && body.sig.variadic_from.is_none() && body.sig == d.sig && body.entry_block().is_some()
+}
+
+/// Common eligibility for full inlining and every partial plan.
+fn inline_candidate<'a>(
+    caller: FuncId,
+    callee: FuncId,
+    d: &FuncDecl,
+    info: &ModInfo,
+    done: &'a [OnceLock<Done>],
+    loop_depth: u32,
+) -> Option<&'a Done> {
+    if callee == caller || info.head.contains(callee.index()) || info.scc[callee.index()] == info.scc[caller.index()] {
+        return None;
+    }
+    let fam = info.family[callee.index()];
+    if fam == info.family[caller.index()] && info.family_size[fam as usize] > 1 && loop_depth == 0 && info.entry_member.contains(callee.index()) {
+        return None;
+    }
+    let cd = done.get(callee.index())?.get()?;
+    inline_body_eligible(d, &cd.body).then_some(cd)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn should_inline(
     caller: FuncId,
     callee: FuncId,
     decls: &ModuleDecls,
     info: &ModInfo,
-    done: &[OnceLock<Done>],
+    cd: &Done,
     level: OptLevel,
     caller_orig_size: usize,
     cold_site: bool,
@@ -1715,19 +1743,7 @@ fn should_inline(
     pruned_only: bool,
     dropped: bool,
 ) -> Option<(usize, bool)> {
-    if callee == caller || info.head.contains(callee.index()) || info.scc[callee.index()] == info.scc[caller.index()] {
-        return None;
-    }
-    let fam = info.family[callee.index()];
-    if fam == info.family[caller.index()] && info.family_size[fam as usize] > 1 && loop_depth == 0 && info.entry_member.contains(callee.index()) {
-        return None;
-    }
     let d = decls.func(callee);
-    let cd = done.get(callee.index())?.get()?;
-    if d.inline == InlineHint::Never || cd.body.sig.variadic_from.is_some() || cd.body.sig != d.sig {
-        return None;
-    }
-    cd.body.entry_block()?;
     if d.inline == InlineHint::Always && !pruned_only {
         return Some((cd.cost, false));
     }
@@ -2617,21 +2633,23 @@ fn inline_into(
                 if judged(callee) {
                     continue;
                 }
-                let nconst = f.list(args).iter().filter(|&&a| f.value_inst_data(a).is_some_and(|d| matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::SymbolAddr { .. } | InstData::StackAddr { .. }))).count();
                 let lvl_depth = depth.get(b.index()).copied().unwrap_or(0);
+                let d = decls.func(callee);
+                let Some(candidate) = inline_candidate(fid, callee, d, info, done, lvl_depth) else { continue };
+                let nconst = f.list(args).iter().filter(|&&a| f.value_inst_data(a).is_some_and(|d| matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::SymbolAddr { .. } | InstData::StackAddr { .. }))).count();
                 let consts: SmallVec<[(usize, u128); 2]> =
                     f.list(args).iter().enumerate().filter_map(|(k, &a)| Some((k, f.iconst_value(f.resolve(a))? as u128))).collect();
                 if ponly && consts.is_empty() {
                     continue;
                 }
-                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, done, level, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false) };
+                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, candidate, level, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false) };
                 // The partial plan in `choice` is the callee's `cold_tail`.
                 let mut cold_tail = false;
                 if choice.is_none() && !only && !ponly && lvl_depth == 0 && nonhot_few && !cold && !pad
-                    && let Some(dn) = done.get(callee.index()).and_then(|d| d.get())
-                    && dn.partial.is_none()
-                    && (!xcrate(callee) || dn.cost <= COLD_TAIL_MAX)
-                    && let Some(c) = shared_cold_tail_cost(dn, info.call_sites[callee.index()]).filter(|&c| c <= O3_FEW_NONHOT_THRESHOLD)
+                    && !d.cold && !d.noreturn
+                    && candidate.partial.is_none()
+                    && (!xcrate(callee) || candidate.cost <= COLD_TAIL_MAX)
+                    && let Some(c) = shared_cold_tail_cost(candidate, info.call_sites[callee.index()]).filter(|&c| c <= O3_FEW_NONHOT_THRESHOLD)
                 {
                     choice = Some((c, true));
                     cold_tail = true;
@@ -2903,7 +2921,7 @@ fn inline_into(
                     let di = dinfo.get_or_insert_with(|| drop_info(f, decls));
                     let hit = dropped_at_once(f, decls, di, b, pos, i);
                     if hit {
-                        let whole = should_inline(fid, callee, decls, info, done, level, orig_size, cold, lvl_depth, nconst, &consts, false, true).filter(|&(_, partial)| !partial);
+                        let whole = should_inline(fid, callee, decls, info, candidate, level, orig_size, cold, lvl_depth, nconst, &consts, false, true).filter(|&(_, partial)| !partial);
                         dropped = whole.is_some();
                         if dropped {
                             choice = whole;
@@ -3644,6 +3662,53 @@ block2:
                     check_run(&orig, &opt, "looped", &[1, 11, 3]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn cold_tail_inlining_respects_noinline_and_variadic_callees() {
+        for (hint, variadic, hot_prefix, extra_arg) in [
+            ("", "", "", ""),
+            ("noinline", "", "", ""),
+            ("", ", ...", "  ap = variadic_start\n  va = load.i64 ap\n", ", y"),
+        ] {
+            let hot = chain("fast", "x", if variadic.is_empty() { "y" } else { "va" }, 2);
+            let cold = chain("slow", "x", "y", 10);
+            let mut src = format!(r#"
+decl @sink(i64) import cold nounwind
+func @guard(i64, i64, i64{variadic}) -> i64 local {hint} {{
+block0(tag: i64, x: i64, y: i64):
+  brif tag, block1, block2
+block1:
+{hot_prefix}{hot}  return fast2
+block2: cold
+{cold}  call @sink(slow10)
+  trap 1
+}}
+"#);
+            let wrapper = chain("work", "x", "y", 2);
+            for n in 0..4 {
+                src += &format!(r#"
+func @site{n}(i64, i64, i64) -> i64 export {{
+block0(tag: i64, x: i64, y: i64):
+{wrapper}  r = call @guard(tag, work2, y{extra_arg})
+  return r
+}}
+"#);
+            }
+            let mut m = parse_module(&src).unwrap();
+            m.decls.whole_program = true;
+            verify_module(&m).unwrap();
+            optimize_module_staged(&mut m, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+            verify_module(&m).unwrap();
+            let guard = m.decls.func_by_name("guard").unwrap();
+            let f = m.body(m.decls.func_by_name("site0").unwrap()).unwrap();
+            let calls: Vec<_> = f.layout_insts().filter_map(|(b, i)| match *f.inst(i) {
+                InstData::Call { callee, .. } if callee == guard => Some(b),
+                _ => None,
+            }).collect();
+            assert_eq!(calls.len(), 1, "{m}");
+            assert_eq!(f.blocks[calls[0].index()].cold, hint.is_empty() && variadic.is_empty(), "{m}");
         }
     }
 

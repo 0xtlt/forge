@@ -486,7 +486,8 @@ fn merge_shared_callees(m: &mut Module) {
             body.name.push('_');
         }
         let entry = body.entry_block().unwrap();
-        // Rewrite differing direct calls to `CallIndirect` via trailing PTR params.
+        // Reserve callee parameters first to match the thunk argument order.
+        let mut indirect = Vec::new();
         for slots in &call_slots {
             let p = body.append_block_param(entry, Type::PTR);
             body.sig.params.push(AbiParam::new(Type::PTR));
@@ -495,8 +496,7 @@ fn merge_shared_callees(m: &mut Module) {
             body.sigs.push(target_sig);
             for &ci in slots {
                 let inst = rep_sk.insts[rep_sk.calls[ci].0 as usize];
-                let InstData::Call { args, .. } = *body.inst(inst) else { unreachable!() };
-                *body.inst_mut(inst) = InstData::CallIndirect { callee: p, sig, args };
+                indirect.push((inst, p, sig));
             }
         }
         // Rewrite differing constant operands via trailing typed params.
@@ -520,6 +520,14 @@ fn merge_shared_callees(m: &mut Module) {
                     rewrites.get(&(inst, k)).copied().unwrap_or(v)
                 });
             }
+        }
+        // Constant positions were recorded on direct calls. Indirect calls
+        // visit the callee pointer before their argument list.
+        for (inst, callee, sig) in indirect {
+            let InstData::Call { args, .. } = *body.inst(inst) else { unreachable!() };
+            *body.inst_mut(inst) = InstData::CallIndirect { callee, sig, args };
+        }
+        if !const_slots.is_empty() {
             crate::dce::dce(&mut body);
             crate::compact::compact(&mut body);
         }
@@ -1673,25 +1681,63 @@ block0(x: i64):
     }
 
     #[test]
+    fn whole_program_constant_merge_honors_the_environment() {
+        const EXPECT: &str = "FORGE_CONST_MERGE_EXPECT";
+        if std::env::var_os(EXPECT).is_none() {
+            for (flag, expected) in [("1", "2"), ("0", "1"), ("", "1")] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "merge_funcs::tests::whole_program_constant_merge_honors_the_environment"])
+                    .env("FORGE_NO_CONST_MERGE", flag)
+                    .env(EXPECT, expected)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{flag:?}: {out:?}");
+            }
+            return;
+        }
+        let mut m = forge_ir::parse::parse_module(r#"
+data @__forge_alloc.1 local rodata align 4 = "abcd"
+data @__forge_alloc.2 local rodata align 4 = "abcd"
+decl @observe(ptr, ptr) import nounwind
+func @driver() export {
+block0:
+  a = symbol_addr @__forge_alloc.1
+  b = symbol_addr @__forge_alloc.2
+  call @observe(a, b)
+  return
+}
+"#).unwrap();
+        m.decls.whole_program = true;
+        crate::optimize_module(&mut m, crate::OptLevel::O2);
+        let f = m.body(m.decls.func_by_name("driver").unwrap()).unwrap();
+        let distinct: rustc_hash::FxHashSet<_> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
+            InstData::SymbolAddr { sym: Symbol::Data(id), .. } => Some(id),
+            _ => None,
+        }).collect();
+        assert_eq!(distinct.len().to_string(), std::env::var(EXPECT).unwrap(), "{m}");
+    }
+
+    #[test]
     fn shared_callees_merge_with_combined_callee_and_constant_differences() {
         let mut src = String::from("decl @effect(i64) -> i64 import nounwind\n");
         for k in 0..3 {
             src += &format!(
-                "func @leaf{k}(i64) -> i64 local noinline {{\nblock0(x: i64):\n  c = iconst.i64 {}\n  y = iadd x, c\n  z = call @effect(y)\n  return z\n}}\n",
+                "func @leaf{k}(i64, i64) -> i64 local noinline {{\nblock0(x: i64, y: i64):\n  c = iconst.i64 {}\n  scaled = imul x, c\n  diff = isub scaled, y\n  z = call @effect(diff)\n  return z\n}}\n",
                 k + 1
             );
         }
         for k in 0..3 {
-            src += &format!("func @drop{k}(i64) -> i64 local dropglue {{\nblock0(x: i64):\n  k = iconst.i64 {}\n", (k + 1) * 10);
+            src += &format!("func @drop{k}(i64) -> i64 local dropglue {{\nblock0(x: i64):\n  k = iconst.i64 {}\n", (k + 1) * 11);
             src += "  v0 = iadd x, k\n";
             for j in 1..10 {
                 src += &format!("  t{j} = imul v{}, v{}\n  v{j} = iadd t{j}, k\n", j - 1, j - 1);
             }
-            src += &format!("  r = call @leaf{k}(v9)\n  return r\n}}\n");
+            src += &format!("  a = call @leaf{k}(k, v9)\n  r = call @leaf{k}(a, k)\n  return r\n}}\n");
         }
         src += "func @driver(i64) -> i64 export {\nblock0(x: i64):\n  a = call @drop0(x)\n  b = call @drop1(a)\n  c = call @drop2(b)\n  return c\n}\n";
         let mut m = forge_ir::parse::parse_module(&src).unwrap();
         m.decls.whole_program = true;
+        let orig = m.clone();
         merge_shared_callees(&mut m);
         forge_ir::verify::verify_module(&m).unwrap();
         let helpers: Vec<_> = m
@@ -1699,6 +1745,25 @@ block0(x: i64):
             .filter(|(id, _)| m.decls.func(*id).name.starts_with("forge.shared."))
             .collect();
         assert_eq!(helpers.len(), 1, "{m}");
-        assert_eq!(helpers[0].1.sig.params.len(), 3, "{m}");
+        let helper = helpers[0].1;
+        assert_eq!(helper.sig.params.len(), 3, "{m}");
+        let entry = helper.entry_block().unwrap();
+        let params = helper.block_params(entry);
+        let calls: Vec<_> = helper.layout_insts().filter_map(|(_, i)| match *helper.inst(i) {
+            InstData::CallIndirect { callee, args, .. } => Some((callee, helper.list(args))),
+            _ => None,
+        }).collect();
+        assert_eq!(calls.len(), 2, "{m}");
+        assert_eq!([calls[0].0, calls[1].0], [params[1]; 2], "{m}");
+        assert_eq!(calls[0].1[0], params[2], "{m}");
+        assert_eq!(calls[1].1[1], params[2], "{m}");
+        let run = |m: &Module, x| {
+            let mut interp = forge_interp::Interpreter::new(m);
+            interp.register_host("effect", |_, args| Ok(args.to_vec()));
+            interp.call("driver", &[forge_interp::Val::i64(x)]).unwrap()
+        };
+        for x in [0, 1, 5] {
+            assert_eq!(run(&m, x), run(&orig, x));
+        }
     }
 }

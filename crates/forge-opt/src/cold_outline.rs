@@ -1,7 +1,7 @@
 //! Share repeated setup and a terminal cold call after all inlining decisions.
 //!
-//! The helper receives caller-owned stack addresses and forwards the final
-//! call's results. The caller keeps the original call instruction and its
+//! The helper receives addresses for slots that must stay in the caller and
+//! forwards the final call's results. The caller keeps the original call instruction and its
 //! terminator, including both edges when the call can unwind.
 
 use forge_ir::*;
@@ -86,7 +86,7 @@ fn is_caller_stack_addr(d: &InstData, private_slots: &[StackSlot]) -> bool {
     matches!(d, InstData::StackAddr { slot, .. } if !private_slots.contains(slot))
 }
 
-fn candidate(fid: FuncId, f: &Function, b: Block, callee: FuncId, decls: &ModuleDecls, outside: &[bool], slot_uses: &[u32]) -> Option<Group> {
+fn candidate(fid: FuncId, f: &Function, b: Block, callee: FuncId, decls: &ModuleDecls, outside: &[bool], slot_uses: &[u32], summaries: &crate::fnattr::Summaries) -> Option<Group> {
     let insts = f.block_insts(b);
     let (_, body) = insts.split_last()?;
     let (&call, prefix) = body.split_last()?;
@@ -113,22 +113,27 @@ fn candidate(fid: FuncId, f: &Function, b: Block, callee: FuncId, decls: &Module
     // addresses do not escape outside this block: move them into the helper.
     let mut private_slots: SmallVec<[StackSlot; 2]> = SmallVec::new();
     if !f.slots.is_empty() {
-        let mut local_counts: SmallVec<[(StackSlot, u32, bool); 4]> = SmallVec::new();
+        let mut local_counts: SmallVec<[(StackSlot, u32); 4]> = SmallVec::new();
         for &i in &body[start..] {
             if let InstData::StackAddr { slot, .. } = *f.inst(i) {
-                let escaped = f.inst_results(i).any(|v| outside[v.index()]);
                 if let Some(e) = local_counts.iter_mut().find(|e| e.0 == slot) {
                     e.1 += 1;
-                    e.2 |= escaped;
                 } else {
-                    local_counts.push((slot, 1, escaped));
+                    local_counts.push((slot, 1));
                 }
             }
         }
-        for (slot, count, escaped) in local_counts {
-            if !escaped && count == slot_uses[slot.index()] {
+        for (slot, count) in local_counts {
+            if count == slot_uses[slot.index()] && crate::util::stack_addr_stays_local(
+                f, b, &body[start..], slot, outside, decls,
+                |callee, k| summaries.get(callee).is_some_and(|s| s.arg_nocapture(k)),
+            ) {
                 private_slots.push(slot);
             }
+        }
+        if !private_slots.is_empty() && block_can_repeat(f, b) {
+            // A new helper invocation would lose bytes written on an earlier visit.
+            private_slots.clear();
         }
     }
     let mut helper = Function::new("", Signature::default());
@@ -185,6 +190,21 @@ fn candidate(fid: FuncId, f: &Function, b: Block, callee: FuncId, decls: &Module
     let ret = helper.make_inst(InstData::Return { args: returns }, &[]);
     helper.append_inst(entry, ret);
     Some(Group { callee, body: helper, cost, sites: vec![Site { func: fid, block: b, start, args, literals: SmallVec::new(), private_slots }] })
+}
+
+fn block_can_repeat(f: &Function, b: Block) -> bool {
+    let mut seen = BitSet::new(f.blocks.len());
+    let mut work = f.successors(b).to_vec();
+    while let Some(next) = work.pop() {
+        if next == b {
+            return true;
+        }
+        if !seen.contains(next.index()) {
+            seen.insert(next.index());
+            work.extend(f.successors(next));
+        }
+    }
+    false
 }
 
 impl Group {
@@ -286,6 +306,7 @@ pub fn run(m: &mut Module) -> bool {
             error_funcs.insert(fid.index());
         }
     }
+    let summaries = crate::fnattr::Summaries::new(decls);
     let scan_one = |fid: FuncId, f: &Function| -> Vec<Group> {
         let mut cleanup = None;
         let blocks: SmallVec<[_; 4]> = f.layout.iter().filter_map(|&b| Some((b, cold_callee(fid, f, b, decls, &error_funcs, &mut cleanup)?))).collect();
@@ -316,7 +337,7 @@ pub fn run(m: &mut Module) -> bool {
         }
         let mut out = Vec::new();
         for (b, callee) in blocks {
-            if let Some(group) = candidate(fid, f, b, callee, decls, &outside, &slot_uses) {
+            if let Some(group) = candidate(fid, f, b, callee, decls, &outside, &slot_uses, &summaries) {
                 out.push(group);
             }
         }
@@ -567,6 +588,73 @@ block2: cold
             assert_eq!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee == stop)), n == 6);
         }
         assert_eq!(m.defined_funcs().count(), 8);
+    }
+
+    #[test]
+    fn slots_captured_as_derived_pointers_stay_in_the_caller_frame() {
+        for (setup, capture) in [
+            ("", "call @capture(q)"),
+            ("cell = symbol_addr @saved", "store q, cell"),
+        ] {
+            let mut src = String::from(r#"
+data @saved local data align 8 zero 8
+decl @report(i64) import cold nounwind
+func @capture(ptr) local nounwind {
+block0(p: ptr):
+  cell = symbol_addr @saved
+  store p, cell
+  return
+}
+"#);
+            for n in 0..4 {
+                src += &format!(r#"
+func @site{n}(i64) -> i64 export {{
+  ss0 = slot 16 align 8
+block0(x: i64):
+  brif x, block1, block2
+block1:
+  return x
+block2: cold
+  p = stack_addr ss0
+  k = iconst.i64 8
+  q = iadd p, k
+  value = iconst.i64 41
+  store value, q
+  {setup}
+  {capture}
+  y = iadd x, k
+  z = imul y, y
+  call @report(z)
+  jump block3
+block3:
+  loc = symbol_addr @saved
+  saved = load.ptr loc
+  result = load.i64 saved
+  return result
+}}
+"#);
+            }
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            let check = |m: &Module| {
+                let mut interp = Interpreter::new(m);
+                interp.register_host("report", |_, _| Ok(vec![]));
+                for n in 0..4 {
+                    assert_eq!(interp.call(format!("site{n}").as_str(), &[Val::i64(0)]).unwrap(), [Val::i64(41)]);
+                }
+            };
+            forge_ir::verify::verify_module(&m).unwrap();
+            check(&m);
+            assert!(run(&mut m));
+            forge_ir::verify::verify_module(&m).unwrap();
+            let (id, helper) = m.defined_funcs().find(|(id, _)| m.decls.func(*id).name.starts_with("__forge_cold_")).unwrap();
+            assert!(helper.slots.is_empty(), "{m}");
+            for n in 0..4 {
+                let site = m.body(m.decls.func_by_name(&format!("site{n}")).unwrap()).unwrap();
+                assert!(site.layout_insts().any(|(_, i)| matches!(site.inst(i), InstData::StackAddr { .. })), "{m}");
+                assert!(site.layout_insts().any(|(_, i)| matches!(*site.inst(i), InstData::Call { callee, .. } if callee == id)), "{m}");
+            }
+            check(&m);
+        }
     }
 
     #[test]
