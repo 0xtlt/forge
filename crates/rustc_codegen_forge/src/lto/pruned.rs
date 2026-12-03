@@ -146,14 +146,14 @@ impl Packer {
         if self.0.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        let payload = forge_ir::sidecar::encode_pruned_binary(decls, funcs, raw_bodies, keep).ok()?;
-        if payload.len() > MAX_PACKED {
-            self.0.store(0, Ordering::Relaxed);
-            return None;
-        }
-        let mut bytes = Vec::new();
-        writeln!(bytes, "{} {} {} {}", super::MAGIC_BIN, private.len(), asm_syms.len(), level).ok()?;
-        for n in private.iter().chain(asm_syms) {
+        let header = format!("{} {} {} {}\n", super::MAGIC_BIN, private.len(), asm_syms.len(), level);
+        let names = private.iter().chain(asm_syms);
+        let prefix_len = names.clone().try_fold(header.len(), |len, name| len.checked_add(name.len())?.checked_add(1))?;
+        // Reserve the snapshot envelope, block length, and binary marker.
+        let max_payload = (MAX_PACKED - ENVELOPE - 8 - 4).checked_sub(prefix_len)?;
+        let payload = forge_ir::sidecar::encode_pruned_binary(decls, funcs, raw_bodies, keep, max_payload).ok()?;
+        let mut bytes = header.into_bytes();
+        for n in names {
             bytes.extend_from_slice(n.as_bytes());
             bytes.push(b'\n');
         }

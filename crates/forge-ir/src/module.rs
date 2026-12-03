@@ -511,6 +511,9 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                         // Move the earlier private symbol out of the way.
                         let n = fresh_name(&out.decls.func_names, &mut func_suffix, &d.name);
                         out.decls.rename_func(e, n);
+                        if let Some(body) = out.bodies.get_mut(e.index()).and_then(Option::as_mut) {
+                            body.name.clone_from(&out.decls.funcs[e.index()].name);
+                        }
                         keep[i] = defined;
                         out.decls.push_func(d)
                     } else if !d.linkage.is_definition() {
@@ -602,7 +605,19 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
         }
         for (i, b) in bodies.into_iter().enumerate() {
             let (true, Some(mut body)) = (keep[i], b) else { continue };
-            for inst in body.insts.iter_mut() {
+            // DCE leaves instruction slots behind. Their symbols may already
+            // have been removed from the declaration tables.
+            let mut placed = BitSet::new(body.insts.len());
+            for (_, inst) in body.layout_insts() {
+                placed.insert(inst.index());
+            }
+            for (slot, inst) in body.insts.iter_mut().enumerate() {
+                if !placed.contains(slot) {
+                    if matches!(inst, crate::InstData::Call { .. } | crate::InstData::SymbolAddr { .. } | crate::InstData::TlsAddr { .. }) {
+                        *inst = crate::InstData::Trap { code: crate::TrapCode(0) };
+                    }
+                    continue;
+                }
                 match inst {
                     crate::InstData::Call { callee, .. } => *callee = fmap[callee.index()],
                     crate::InstData::SymbolAddr { sym, .. } => *sym = map_sym(*sym),

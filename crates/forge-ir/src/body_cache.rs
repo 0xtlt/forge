@@ -162,13 +162,19 @@ impl FunctionCache {
             let prefetched = scope.prefetched.remove(extension);
             Some((scope.path.with_extension(extension), prefetched))
         })?;
+        struct Prefetch(Option<JoinHandle<Option<FxHashMap<FuncId, Entry>>>>);
+        impl Drop for Prefetch {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let mut prefetched = Prefetch(prefetched);
         if !module.decls.whole_program
             || module.decls.debug.is_some()
             || module.defined_funcs().count() < 512
         {
-            if let Some(h) = prefetched {
-                let _ = h.join();
-            }
             return None;
         }
         let d = &module.decls;
@@ -186,7 +192,7 @@ impl FunctionCache {
             &d.funcs,
         )));
         let data = (0..d.datas.len()).map(|_| OnceLock::new()).collect();
-        let previous = match prefetched {
+        let previous = match prefetched.0.take() {
             Some(h) => h.join().ok().flatten().unwrap_or_default(),
             None => read_snapshot(&path).unwrap_or_default(),
         };

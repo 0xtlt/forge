@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bincode::Options;
 
-use crate::{DataId, FuncId, Function, InstData, Module, ModuleDecls, Symbol};
+use crate::{BitSet, DataId, FuncId, Function, InstData, Module, ModuleDecls, Symbol};
 
 const TAG: &[u8] = b"\xffLZ4";
 // LZ4 blocks have an external size. Bound each allocation made from disk
@@ -33,7 +33,7 @@ fn write_chunks(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid compressed Forge IR")
+    io::Error::new(io::ErrorKind::InvalidData, "invalid Forge IR sidecar")
 }
 
 fn read_size(input: &mut &[u8]) -> io::Result<usize> {
@@ -112,10 +112,23 @@ pub fn decode(data: Vec<u8>) -> io::Result<Vec<u8>> {
 /// Like [`decode`], also returning the byte offset where the decoded body
 /// begins (immediately after the header and symbol name lines).
 pub fn decode_split(data: Vec<u8>) -> io::Result<(Vec<u8>, usize)> {
+    let binary = data.starts_with(b"forge-lto 3 ");
     // 0xff cannot occur in the UTF-8 header or symbol names.
-    let Some(i) = data.iter().position(|&b| b == 0xff) else { return Ok((data, 0)) };
+    let Some(i) = data.iter().position(|&b| b == 0xff) else {
+        return if binary { Err(invalid()) } else { Ok((data, 0)) };
+    };
     if i == 0 || data[i - 1] != b'\n' {
         return Err(invalid());
+    }
+    if binary {
+        let prefix = std::str::from_utf8(&data[..i]).map_err(|_| invalid())?;
+        let (header, names) = prefix.split_once('\n').ok_or_else(invalid)?;
+        let mut counts = header.split_ascii_whitespace().skip(2);
+        let mut count = || counts.next().and_then(|n| n.parse::<usize>().ok()).ok_or_else(invalid);
+        let expected = count()?.checked_add(count()?).ok_or_else(invalid)?;
+        if names.bytes().filter(|&b| b == b'\n').count() != expected {
+            return Err(invalid());
+        }
     }
     if let Some(raw) = data[i..].strip_prefix(RAW) {
         let mut out = Vec::with_capacity(i + raw.len());
@@ -236,70 +249,154 @@ pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decode the [`BinIndex`] and raw body blob slice from a `forge-lto 3` payload.
+fn decode_binary<T: serde::de::DeserializeOwned>(mut bytes: &[u8]) -> io::Result<T> {
+    let len = bytes.len() as u64;
+    // In bincode 1.3 the slice-based deserialize ignores the byte limit.
+    let value = bincode::DefaultOptions::new()
+        .with_limit(len.min(MAX_CHUNKED as u64))
+        .deserialize_from(&mut bytes)
+        .map_err(|_| invalid())?;
+    if !bytes.is_empty() {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+fn body_range(entry: &BinFuncEntry) -> io::Result<std::ops::Range<usize>> {
+    let start = entry.offset as usize;
+    let end = start.checked_add(entry.len as usize).ok_or_else(invalid)?;
+    Ok(start..end)
+}
+
+/// Decode and validate the index before any bodies are deserialized.
 pub fn decode_binary_index(payload: &[u8]) -> io::Result<(BinIndex, &[u8])> {
     let (len_bytes, rest) = payload.split_first_chunk::<4>().ok_or_else(invalid)?;
     let index_len = u32::from_le_bytes(*len_bytes) as usize;
     let (index_slice, bodies) = rest.split_at_checked(index_len).ok_or_else(invalid)?;
-    let index: BinIndex = bincode::DefaultOptions::new()
-        .with_limit(MAX_CHUNKED as u64)
-        .deserialize(index_slice)
-        .map_err(|_| invalid())?;
+    let index: BinIndex = decode_binary(index_slice)?;
+    let decls = &index.decls;
+    let func_in_bounds = |id: FuncId| id.index() < decls.funcs.len();
+    let data_in_bounds = |id: DataId| id.index() < decls.datas.len();
+    if decls.personality.is_some_and(|id| !func_in_bounds(id))
+        || decls.debug.as_ref().is_some_and(|d| d.funcs.iter().any(|f| !func_in_bounds(f.func)))
+        || decls.datas.iter().flat_map(|d| &d.relocs).any(|r| match r.target {
+            Symbol::Func(id) => !func_in_bounds(id),
+            Symbol::Data(id) => !data_in_bounds(id),
+        })
+    {
+        return Err(invalid());
+    }
+
+    let mut seen = BitSet::new(decls.funcs.len());
+    let mut end = 0;
+    for entry in &index.funcs {
+        let range = body_range(entry)?;
+        // Both writers pack the bodies consecutively in index order.
+        if range.start != end || range.is_empty() || range.end > bodies.len()
+            || !func_in_bounds(entry.id) || !seen.insert(entry.id.index())
+            || !entry.func_refs.iter().copied().all(func_in_bounds)
+            || !entry.data_refs.iter().copied().all(data_in_bounds)
+        {
+            return Err(invalid());
+        }
+        end = range.end;
+    }
+    if end != bodies.len() {
+        return Err(invalid());
+    }
     Ok((index, bodies))
 }
 
-/// Deserialize a single [`Function`] body from the `bodies` slice of a `forge-lto 3` payload.
-pub fn decode_binary_func(bodies: &[u8], entry: &BinFuncEntry) -> io::Result<Function> {
-    let start = entry.offset as usize;
-    let end = start.checked_add(entry.len as usize).ok_or_else(invalid)?;
-    let slice = bodies.get(start..end).ok_or_else(invalid)?;
-    bincode::DefaultOptions::new()
-        .with_limit(MAX_CHUNKED as u64)
-        .deserialize(slice)
-        .map_err(|_| invalid())
+fn decode_binary_func(bodies: &[u8], entry: &BinFuncEntry, decls: &ModuleDecls) -> io::Result<Function> {
+    let slice = bodies.get(body_range(entry)?).ok_or_else(invalid)?;
+    let body: Function = decode_binary(slice)?;
+    let decl = decls.funcs.get(entry.id.index()).ok_or_else(invalid)?;
+    if body.name != decl.name || body.sig != decl.sig || body.layout.is_empty()
+        || body.insts.len() != body.results.len()
+    {
+        return Err(invalid());
+    }
+    let mut blocks = BitSet::new(body.blocks.len());
+    let mut insts = BitSet::new(body.insts.len());
+    for block in &body.layout {
+        let data = body.blocks.get(block.index()).ok_or_else(invalid)?;
+        if !blocks.insert(block.index()) {
+            return Err(invalid());
+        }
+        for inst in &data.insts {
+            if inst.index() >= body.insts.len() || !insts.insert(inst.index()) {
+                return Err(invalid());
+            }
+        }
+    }
+    // A forged summary can otherwise hide references during dependency pruning.
+    let (func_refs, data_refs) = collect_body_refs(&body);
+    if func_refs != entry.func_refs || data_refs != entry.data_refs {
+        return Err(invalid());
+    }
+    Ok(body)
 }
 
-/// Build a pruned `forge-lto 3` payload containing only entries where `keep[i]` is true.
-pub fn encode_pruned_binary(decls: &ModuleDecls, funcs: &[BinFuncEntry], bodies: &[u8], keep: &[bool]) -> io::Result<Vec<u8>> {
-    let mut kept_entries = Vec::new();
+/// Build a pruned payload containing only entries where `keep[i]` is true.
+/// Check the complete payload size before allocating or copying any body bytes.
+pub fn encode_pruned_binary(
+    decls: &ModuleDecls,
+    funcs: &[BinFuncEntry],
+    bodies: &[u8],
+    keep: &[bool],
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    if funcs.len() != keep.len() {
+        return Err(invalid());
+    }
+    let mut entries = Vec::new();
     let mut total_bodies = 0usize;
     for (entry, &live) in funcs.iter().zip(keep) {
         if live {
-            let start = entry.offset as usize;
-            let end = start.checked_add(entry.len as usize).ok_or_else(invalid)?;
-            if end > bodies.len() {
+            let offset = u32::try_from(total_bodies).map_err(|_| invalid())?;
+            total_bodies = total_bodies.checked_add(entry.len as usize).ok_or_else(invalid)?;
+            if total_bodies > max_bytes || body_range(entry)?.end > bodies.len() {
                 return Err(invalid());
             }
-            let mut e = entry.clone();
-            e.offset = total_bodies as u32;
-            total_bodies += entry.len as usize;
-            kept_entries.push((e, start..end));
+            entries.push(BinFuncEntry { offset, ..entry.clone() });
         }
     }
-    let entries: Vec<BinFuncEntry> = kept_entries.iter().map(|(e, _)| e.clone()).collect();
-    let index_bytes = bincode::DefaultOptions::new()
-        .serialize(&BinIndexRef { decls, funcs: &entries })
-        .map_err(io::Error::other)?;
-    let mut out = Vec::with_capacity(4 + index_bytes.len() + total_bodies);
-    out.extend_from_slice(&(index_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&index_bytes);
-    for (_, range) in kept_entries {
-        out.extend_from_slice(&bodies[range]);
+    let index = BinIndexRef { decls, funcs: &entries };
+    let options = bincode::DefaultOptions::new();
+    let index_len = u32::try_from(options.serialized_size(&index).map_err(io::Error::other)?).map_err(|_| invalid())?;
+    let size = 4usize.checked_add(index_len as usize)
+        .and_then(|n| n.checked_add(total_bodies))
+        .filter(|&n| n <= max_bytes)
+        .ok_or_else(invalid)?;
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(&index_len.to_le_bytes());
+    options.serialize_into(&mut out, &index).map_err(io::Error::other)?;
+    for (entry, &live) in funcs.iter().zip(keep) {
+        if live {
+            out.extend_from_slice(&bodies[body_range(entry)?]);
+        }
     }
     Ok(out)
 }
 
-/// Reconstruct a full [`Module`] from a `forge-lto 3` payload (all bodies).
+/// Reconstruct a full [`Module`] from a `forge-lto 3` payload.
 pub fn decode_binary_module(payload: &[u8]) -> io::Result<Module> {
-    let (mut index, bodies) = decode_binary_index(payload)?;
+    let (index, bodies) = decode_binary_index(payload)?;
+    decode_indexed_module(index, bodies, None)
+}
+
+/// Reconstruct a module from its validated index, optionally skipping dead bodies.
+pub fn decode_indexed_module(mut index: BinIndex, bodies: &[u8], keep: Option<&[bool]>) -> io::Result<Module> {
+    if keep.is_some_and(|keep| keep.len() != index.funcs.len()) {
+        return Err(invalid());
+    }
     index.decls.rebuild_indices();
     let mut module_bodies: Vec<Option<Function>> = vec![None; index.decls.funcs.len()];
-    for entry in &index.funcs {
-        let idx = entry.id.index();
-        if idx >= module_bodies.len() {
-            return Err(invalid());
+    for (i, entry) in index.funcs.iter().enumerate() {
+        if keep.is_none_or(|keep| keep[i]) {
+            let slot = module_bodies.get_mut(entry.id.index()).ok_or_else(invalid)?;
+            *slot = Some(decode_binary_func(bodies, entry, &index.decls)?);
         }
-        module_bodies[idx] = Some(decode_binary_func(bodies, entry)?);
     }
     Ok(Module { decls: index.decls, bodies: module_bodies })
 }
@@ -344,6 +441,98 @@ mod tests {
     }
 
     #[test]
+    fn binary_o1_body_with_dead_data_references_links() {
+        let mut module = crate::parse::parse_module(r#"
+data @dead local rodata align 1 = "x"
+func @live() -> i64 export {
+block0:
+  v0 = symbol_addr @dead
+  v1 = iconst.i64 7
+  return v1
+}
+"#).unwrap();
+        let body = module.bodies[0].as_mut().unwrap();
+        // DCE drops the address from the layout before global DCE drops its data.
+        body.blocks[0].insts.remove(0);
+        body.make_inst(InstData::TlsAddr { data: DataId::new(0) }, &[crate::Type::PTR]);
+        let mut dead = BitSet::new(1);
+        dead.insert(0);
+        assert_eq!(crate::remove_datas(&mut module, &dead), 1);
+
+        let payload = encode_binary_module(&module).unwrap();
+        let dependency = decode_binary_module(&payload).unwrap();
+        let caller = crate::parse::parse_module(r#"
+decl @live() -> i64 import
+func @main() -> i64 export {
+block0:
+  v0 = call @live()
+  return v0
+}
+"#).unwrap();
+        let linked = crate::merge_modules(vec![caller, dependency]);
+        crate::verify::verify_module(&linked).unwrap();
+        let live = linked.decls.func_by_name("live").unwrap();
+        let body = linked.body(live).unwrap();
+        assert_eq!(body.num_live_insts(), 2);
+        assert!(!body.insts.iter().any(|i| matches!(i, InstData::SymbolAddr { .. } | InstData::TlsAddr { .. })));
+        assert!(linked.decls.datas.is_empty());
+    }
+
+    #[test]
+    fn binary_sidecar_rejects_bad_frames_indices_and_body_owners() {
+        let module = crate::parse::parse_module(r#"
+func @a() local {
+block0:
+  return
+}
+func @b() local {
+block0:
+  return
+}
+"#).unwrap();
+        let payload = encode_binary_module(&module).unwrap();
+        let (index, bodies) = decode_binary_index(&payload).unwrap();
+        for header in [b"forge-lto 3 0 0 1\n".as_slice(), b"forge-lto 3 1 0 1\n"] {
+            let mut unframed = header.to_vec();
+            unframed.extend_from_slice(&payload);
+            assert!(decode_split(unframed).is_err());
+        }
+        let mut displaced = b"forge-lto 3 0 0 1\nextra\n".to_vec();
+        write_binary_body(&mut displaced, &payload).unwrap();
+        assert!(decode_split(displaced).is_err());
+
+        let corrupt = |edit: fn(&mut [BinFuncEntry])| {
+            let mut funcs = index.funcs.clone();
+            edit(&mut funcs);
+            let mut bytes = vec![0; 4];
+            bincode::DefaultOptions::new().serialize_into(&mut bytes, &BinIndexRef { decls: &index.decls, funcs: &funcs }).unwrap();
+            let index_len = (bytes.len() - 4) as u32;
+            bytes[..4].copy_from_slice(&index_len.to_le_bytes());
+            bytes.extend_from_slice(bodies);
+            bytes
+        };
+        assert!(decode_binary_index(&corrupt(|f| f[1].id = f[0].id)).is_err());
+        assert!(decode_binary_index(&corrupt(|f| f[1].offset = f[0].offset)).is_err());
+        assert!(decode_binary_index(&corrupt(|f| f[1].len = u32::MAX)).is_err());
+        assert!(decode_binary_index(&corrupt(|f| f[0].data_refs.push(DataId::new(0)))).is_err());
+        let swapped = corrupt(|f| {
+            f[0].id = FuncId::new(1);
+            f[1].id = FuncId::new(0);
+        });
+        assert!(decode_binary_index(&swapped).is_ok());
+        assert!(decode_binary_module(&swapped).is_err());
+
+        let mut bad_decls = module;
+        let data = bad_decls.declare_data("bad", crate::Linkage::Export, crate::DataKind::Writable);
+        bad_decls.decls.define_data(data, 8, vec![0; 8], vec![crate::DataReloc {
+            offset: 0,
+            target: Symbol::Func(FuncId::new(2)),
+            addend: 0,
+        }]);
+        assert!(decode_binary_index(&encode_binary_module(&bad_decls).unwrap()).is_err());
+    }
+
+    #[test]
     fn binary_sidecar_roundtrips_and_prunes_without_parsing_dead_bodies() {
         let src = r#"
 data @msg local rodata align 1 = "hi"
@@ -372,7 +561,8 @@ block0:
 
         let (index, bodies) = decode_binary_index(&decoded[body_start..]).unwrap();
         assert_eq!(index.funcs.len(), 2);
-        let pruned_payload = encode_pruned_binary(&index.decls, &index.funcs, bodies, &[true, false]).unwrap();
+        let pruned_payload = encode_pruned_binary(&index.decls, &index.funcs, bodies, &[true, false], usize::MAX).unwrap();
+        assert!(encode_pruned_binary(&index.decls, &index.funcs, bodies, &[true, false], pruned_payload.len() - 1).is_err());
         let pruned = decode_binary_module(&pruned_payload).unwrap();
         assert!(pruned.body(pruned.decls.func_by_name("live").unwrap()).is_some());
         assert!(pruned.body(pruned.decls.func_by_name("dead").unwrap()).is_none());

@@ -30,10 +30,33 @@ pub struct Results {
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 pub struct BlockData {
+    #[serde(deserialize_with = "deserialize_block_params")]
     pub params: SmallVec<[Value; 2]>,
     pub insts: Vec<Inst>,
     /// Optimization hint: block is rarely executed (panics, cold paths).
     pub cold: bool,
+}
+
+// Grow from the values actually read. SmallVec's default deserializer
+// would reserve from the untrusted sequence length before reading any values.
+fn deserialize_block_params<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SmallVec<[Value; 2]>, D::Error> {
+    struct Params;
+    impl<'de> serde::de::Visitor<'de> for Params {
+        type Value = SmallVec<[Value; 2]>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a sequence of block parameters")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut params = SmallVec::new();
+            while let Some(value) = seq.next_element()? {
+                params.push(value);
+            }
+            Ok(params)
+        }
+    }
+    d.deserialize_seq(Params)
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]

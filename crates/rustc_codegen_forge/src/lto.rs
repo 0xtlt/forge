@@ -586,21 +586,12 @@ impl Scan {
         match self.payload {
             ScanPayload::Text { text, ir } => ir::parse::parse_module(&text[ir..]).map_err(|e| e.to_string()),
             ScanPayload::Binary { bytes, body_start, bodies_offset, index } => {
-                if let Some(mut index) = index {
+                if let Some(index) = index {
                     let raw_bodies = bytes.get(bodies_offset..).ok_or_else(|| "truncated binary LTO module".to_string())?;
-                    index.decls.rebuild_indices();
-                    let mut bodies = vec![None; index.decls.funcs.len()];
-                    for entry in &index.funcs {
-                        let idx = entry.id.index();
-                        if idx >= bodies.len() {
-                            return Err("invalid function id in binary LTO module".into());
-                        }
-                        bodies[idx] = Some(forge_ir::sidecar::decode_binary_func(raw_bodies, entry).map_err(|e| e.to_string())?);
-                    }
-                    Ok(ir::Module { decls: index.decls, bodies })
+                    forge_ir::sidecar::decode_indexed_module(index, raw_bodies, None)
                 } else {
-                    forge_ir::sidecar::decode_binary_module(&bytes[body_start..]).map_err(|e| e.to_string())
-                }
+                    forge_ir::sidecar::decode_binary_module(&bytes[body_start..])
+                }.map_err(|e| e.to_string())
             }
         }
     }
@@ -748,9 +739,9 @@ fn scan_bytes(path: &Path, bytes: Vec<u8>, eager: bool) -> Result<Scan, String> 
     for (di, d) in index.decls.datas.iter().enumerate() {
         if d.linkage.is_definition() {
             let refs = d.relocs.iter().map(|r| match r.target {
-                ir::Symbol::Func(f) => func_sym[f.index()],
-                ir::Symbol::Data(da) => data_sym[da.index()],
-            }).collect();
+                ir::Symbol::Func(f) => func_sym.get(f.index()).copied().ok_or_else(bad),
+                ir::Symbol::Data(da) => data_sym.get(da.index()).copied().ok_or_else(bad),
+            }).collect::<Result<_, _>>()?;
             datas.push((data_sym[di], refs));
         }
     }
@@ -1057,7 +1048,7 @@ impl Scans {
                     Ok((Loaded { module, private, asm_syms, level }, block))
                 }
                 ScanPayload::Binary { bytes, body_start, bodies_offset, index } => {
-                    let (mut idx, raw_bodies) = match index {
+                    let (idx, raw_bodies) = match index {
                         Some(idx) => (idx, bytes.get(bodies_offset..).ok_or_else(|| "truncated binary LTO module".to_string())?),
                         None => forge_ir::sidecar::decode_binary_index(&bytes[body_start..]).map_err(|e| format!("a Forge LTO module: {e}"))?,
                     };
@@ -1069,22 +1060,8 @@ impl Scans {
                     let block = snapshot.as_ref().and_then(|_| {
                         packer.block_binary(&private, &asm_syms, level, &idx.decls, &idx.funcs, raw_bodies, &keep)
                     });
-                    idx.decls.rebuild_indices();
-                    let mut bodies = vec![None; idx.decls.funcs.len()];
-                    for (entry, &kept) in idx.funcs.iter().zip(&keep) {
-                        if !kept {
-                            continue;
-                        }
-                        let pos = entry.id.index();
-                        if pos >= bodies.len() {
-                            return Err("a Forge LTO module: invalid function id".into());
-                        }
-                        bodies[pos] = Some(
-                            forge_ir::sidecar::decode_binary_func(raw_bodies, entry)
-                                .map_err(|e| format!("a Forge LTO module: {e}"))?,
-                        );
-                    }
-                    let module = ir::Module { decls: idx.decls, bodies };
+                    let module = forge_ir::sidecar::decode_indexed_module(idx, raw_bodies, Some(&keep))
+                        .map_err(|e| format!("a Forge LTO module: {e}"))?;
                     Ok((Loaded { module, private, asm_syms, level }, block))
                 }
             }

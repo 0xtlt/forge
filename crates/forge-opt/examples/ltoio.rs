@@ -10,20 +10,33 @@ mod cputime;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let bytes = std::fs::read(&args[1]).and_then(forge_ir::sidecar::decode).expect("cannot read the module");
-    let text = String::from_utf8(bytes).expect("invalid module text");
+    let (bytes, body_start) = std::fs::read(&args[1])
+        .and_then(forge_ir::sidecar::decode_split)
+        .expect("cannot read the module");
     let reps: usize = args.get(2).and_then(|r| r.parse().ok()).unwrap_or(5);
-    // Header: `forge-lto 1 <private names> <asm names> <level>`, then the names.
-    let (header, mut rest) = text.split_once('\n').unwrap();
-    let counts: Vec<usize> = header.split_whitespace().skip(2).take(2).map(|c| c.parse().unwrap()).collect();
-    for _ in 0..counts[0] + counts[1] {
-        rest = rest.split_once('\n').unwrap().1;
-    }
+    let header = bytes.split(|&b| b == b'\n').next().unwrap();
+    let mut fields = std::str::from_utf8(header).expect("invalid sidecar header").split_ascii_whitespace();
+    assert_eq!(fields.next(), Some("forge-lto"), "invalid sidecar header");
+    let (body_len, parse): (usize, Box<dyn Fn() -> forge_ir::Module>) = match fields.next() {
+        Some("3") => {
+            let payload = &bytes[body_start..];
+            (payload.len(), Box::new(move || forge_ir::sidecar::decode_binary_module(payload).expect("invalid binary module")))
+        }
+        Some("1" | "2") => {
+            let mut count = || fields.next().and_then(|field| field.parse::<usize>().ok()).expect("invalid name count");
+            let names = count().checked_add(count()).expect("invalid name count");
+            let text = std::str::from_utf8(&bytes).expect("invalid module text");
+            let rest = text.splitn(names.checked_add(2).expect("invalid name count"), '\n').nth(names + 1)
+                .expect("missing symbol names");
+            (rest.len(), Box::new(move || forge_ir::parse::parse_module(rest).expect("parse error")))
+        }
+        _ => panic!("unsupported Forge LTO version"),
+    };
     let mut best = [f64::MAX; 4];
     let mut printed = String::new();
     for _ in 0..reps {
         let (t, c) = (Instant::now(), cputime::user_cpu());
-        let m = forge_ir::parse::parse_module(rest).expect("parse error");
+        let m = parse();
         best[0] = best[0].min(t.elapsed().as_secs_f64());
         best[1] = best[1].min(cputime::user_cpu() - c);
         let (t, c) = (Instant::now(), cputime::user_cpu());
@@ -36,7 +49,7 @@ fn main() {
     }
     println!(
         "{} MB: parse wall {:.1} ms cpu {:.1} ms; print wall {:.1} ms cpu {:.1} ms",
-        rest.len() / 1_000_000,
+        body_len / 1_000_000,
         best[0] * 1e3,
         best[1] * 1e3,
         best[2] * 1e3,
