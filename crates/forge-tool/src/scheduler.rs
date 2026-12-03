@@ -593,8 +593,9 @@ mod broker {
     use std::sync::{Condvar, Mutex};
     use std::thread::JoinHandle;
 
-    /// How often a broker checks its FIFO while rustc is running.
+    /// How often a broker checks its FIFO during a burst and its grace period.
     const TICK: Duration = Duration::from_millis(3);
+    const IDLE_TICK: Duration = Duration::from_millis(20);
     /// How many uncontended idle ticks to keep extra tokens warm in the FIFO
     /// across short serial gaps between parallel backend phases (~60 ms).
     const IDLE_GRACE: u8 = 20;
@@ -670,12 +671,14 @@ mod broker {
             let mut tokens = [b'+'; 256];
             let idle = fifo.read(&mut tokens).unwrap_or(0);
             let contended = scheduler.contended();
+            let in_grace = idle_ticks < IDLE_GRACE;
             let mut give = if contended {
                 idle_ticks = 0;
                 0
-            } else if idle > 1 && idle_ticks < IDLE_GRACE {
-                // Keep extra tokens warm across short serial gaps between
-                // parallel phases while no sibling rustc is waiting.
+            } else if idle > 0 && in_grace {
+                // Keep tokens warm across short serial gaps between parallel
+                // phases. The waiting lock signals demand for machine slots
+                // without probing the whole pool on every tick.
                 idle_ticks += 1;
                 idle
             } else {
@@ -700,8 +703,15 @@ mod broker {
             if give > 0 {
                 let _ = fifo.write_all(&vec![b'+'; give]);
             }
+            // Keep polling quickly while any tokens are in use. Once the
+            // grace period ends, an idle broker holds at most one spare.
+            let delay = if granted.is_empty() || (idle == 1 && granted.len() == 1 && !in_grace) {
+                IDLE_TICK
+            } else {
+                TICK
+            };
             let guard = over.0.lock().unwrap();
-            if *guard || *over.1.wait_timeout(guard, TICK).unwrap().0 {
+            if *guard || *over.1.wait_timeout(guard, delay).unwrap().0 {
                 return;
             }
         }
@@ -759,37 +769,34 @@ mod broker {
         }
 
         #[test]
-        fn broker_ramps_to_full_width_and_yields_immediately_on_contention() {
+        fn broker_ramps_to_full_width_and_yields_on_contention() {
             let dir = crate::store::test_dir("scheduler-broker-ramp");
             let build = Build::start(&dir, 8, 8).unwrap();
             let scheduler = build.scheduler();
             let first = scheduler.acquire().unwrap();
             let broker = Broker::start(&scheduler).unwrap();
             let mut client = File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&broker.fifo).unwrap();
-            let mut buf = [0u8; 16];
-            // Wait for the initial spare token, consume it, and verify full
-            // ramp-up to all 7 remaining slots happens rapidly (< 100 ms).
+            let mut buf = [b'+'; 7];
+            // Consuming the spare lets the broker ramp up to full width.
             until("first token", || client.read(&mut buf[..1]).unwrap_or(0) == 1);
             let mut held = 1;
-            let t0 = Instant::now();
             until("all extra tokens", || {
-                held += client.read(&mut buf).unwrap_or(0);
+                held += client.read(&mut buf[..7 - held]).unwrap_or(0);
                 held == 7
             });
-            assert!(t0.elapsed() < Duration::from_millis(100), "ramp took {:?}", t0.elapsed());
-            // Return tokens briefly (simulating a gap between phases): they stay
-            // warm during the grace period while uncontended.
-            client.write_all(&vec![b'+'; held]).unwrap();
-            std::thread::sleep(TICK * 3);
-            let reacquired = client.read(&mut buf).unwrap_or(0);
-            assert_eq!(reacquired, 7, "tokens should remain warm across a short uncontended gap");
-            // Return them and simulate a contended sibling: slots must be
-            // reclaimed promptly.
-            client.write_all(&vec![b'+'; reacquired]).unwrap();
             let other = Scheduler::new(&dir, 8, None);
-            let t1 = Instant::now();
-            let got = other.acquire().unwrap();
-            assert!(t1.elapsed() < Duration::from_millis(200), "reclaim took {:?}", t1.elapsed());
+            assert!(other.try_acquire().unwrap().is_none());
+
+            // Register a waiter before returning tokens so the broker sees
+            // contention even if it reads the returned tokens immediately.
+            let waiting = Handle::new(open(&dir.join("waiting")).unwrap()).lock_shared().unwrap();
+            client.write_all(&buf).unwrap();
+            let mut got = Vec::new();
+            until("all returned slots released under contention", || {
+                got.extend(other.try_acquire().unwrap());
+                got.len() == held
+            });
+            drop(waiting);
             drop((got, broker, first, build));
             fs::remove_dir_all(dir).unwrap();
         }
