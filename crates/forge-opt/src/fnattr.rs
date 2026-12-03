@@ -362,6 +362,22 @@ pub fn summarize(f: &Function, me: FuncId, decls: &ModuleDecls, lookup: &dyn Fn(
     summarize_on_paths(f, me, decls, lookup, None)
 }
 
+#[derive(Default)]
+struct FnAttrScratch {
+    taint: Vec<u32>,
+    seen: Vec<bool>,
+}
+
+thread_local! {
+    static FNATTR_SCRATCH: std::cell::RefCell<FnAttrScratch> = std::cell::RefCell::new(FnAttrScratch::default());
+}
+
+fn recycle_scratch(sc: FnAttrScratch) {
+    if sc.taint.capacity() <= 1 << 16 && sc.seen.capacity() <= 1 << 16 {
+        let _ = FNATTR_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
+    }
+}
+
 fn summarize_on_paths(
     f: &Function,
     me: FuncId,
@@ -381,20 +397,36 @@ fn summarize_on_paths(
             ptrs |= 1 << k;
         }
     }
+    if ptrs == 0 {
+        let assume = Summary { no_write: true, ret_fresh: false, nocapture: 0, readonly: 0 };
+        let s = effects(f, me, decls, lookup, &|_| 0, assume, paths);
+        return Some(Summary { no_write: s.no_write, ret_fresh: false, nocapture: 0, readonly: 0 });
+    }
+    let mut sc = FNATTR_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
     // Taint: which pointer params each value is computed from.
-    let mut taint = vec![0u32; f.values.len()];
+    sc.taint.clear();
+    sc.taint.resize(f.values.len(), 0);
+    let taint = &mut sc.taint;
     for (k, &p) in params.iter().enumerate().take(MAX_ARGS) {
         if ptrs >> k & 1 != 0 {
             taint[p.index()] = 1 << k;
         }
     }
-    if ptrs != 0 {
+    let mut recursive = false;
+    {
+        sc.seen.clear();
+        sc.seen.resize(f.blocks.len(), false);
+        let seen = &mut sc.seen;
         let mut rounds = 0;
         loop {
             let mut changed = false;
+            let mut has_back = false;
             for &b in &f.layout {
                 if paths.is_some_and(|p| !p.live.contains(b.index())) {
                     continue;
+                }
+                if rounds == 0 {
+                    seen[b.index()] = true;
                 }
                 for &i in f.block_insts(b) {
                     let d = f.inst(i);
@@ -403,6 +435,9 @@ fn summarize_on_paths(
                             let count = if paths.is_some_and(|p| p.no_unwind.contains(b.index())) { 1 } else { num_edges(f, i) };
                             for e in 0..count {
                                 let bc = edge(f, i, e);
+                                if rounds == 0 && seen[bc.block.index()] {
+                                    has_back = true;
+                                }
                                 for (k, &a) in f.list(bc.args).iter().enumerate() {
                                     let t = taint[f.resolve(a).index()];
                                     let pv = f.block_params(bc.block)[k];
@@ -414,15 +449,26 @@ fn summarize_on_paths(
                             }
                         }
                         // The result says nothing about where the pointer points.
-                        InstData::Icmp { .. } | InstData::Fcmp { .. } => {}
-                        // Results of memory reads and calls: a captured
-                        // pointer is accounted for where it is captured.
-                        InstData::Load { .. }
+                        InstData::Iconst { .. }
+                        | InstData::Fconst { .. }
+                        | InstData::Vconst { .. }
+                        | InstData::StackAddr { .. }
+                        | InstData::SymbolAddr { .. }
+                        | InstData::TlsAddr { .. }
+                        | InstData::VariadicStart
+                        | InstData::LandingPad
+                        | InstData::Fence { .. }
+                        | InstData::Trap { .. }
+                        | InstData::Icmp { .. }
+                        | InstData::Fcmp { .. }
+                        | InstData::Load { .. }
                         | InstData::AtomicLoad { .. }
                         | InstData::AtomicRmw { .. }
                         | InstData::AtomicCas { .. }
-                        | InstData::Call { .. }
                         | InstData::CallIndirect { .. } => {}
+                        InstData::Call { callee, .. } => {
+                            recursive |= *callee == me;
+                        }
                         _ => {
                             if f.num_results(i) == 0 {
                                 continue;
@@ -441,28 +487,33 @@ fn summarize_on_paths(
                     }
                 }
             }
-            if !changed {
+            if !changed || (rounds == 0 && !has_back) {
                 break;
             }
             rounds += 1;
             if rounds > 32 {
+                recycle_scratch(sc);
                 return Some(Summary::default());
             }
         }
     }
-    let t = |v: Value| taint[f.resolve(v).index()];
     // Self-recursion: assume the best and shrink until stable.
     let mut assume = Summary { no_write: true, ret_fresh: false, nocapture: ptrs, readonly: ptrs };
-    let recursive = f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee == me));
+    let mut res = Summary::default();
     for _ in 0..(2 * MAX_ARGS + 2) {
-        let s = effects(f, me, decls, lookup, &t, assume, paths);
+        let s = {
+            let t = |v: Value| sc.taint[f.resolve(v).index()];
+            effects(f, me, decls, lookup, &t, assume, paths)
+        };
         let s = Summary { no_write: s.no_write && assume.no_write, ret_fresh: false, nocapture: s.nocapture & assume.nocapture, readonly: s.readonly & assume.readonly };
         if !recursive || s == assume {
-            return Some(s);
+            res = s;
+            break;
         }
         assume = s;
     }
-    Some(Summary::default())
+    recycle_scratch(sc);
+    Some(res)
 }
 
 /// One evaluation of the body with `me_sum` assumed for self calls.
@@ -569,6 +620,9 @@ fn effects(
             // Pure computations carry the taint to their results; a branch
             // on a pointer (null test) keeps nothing.
             _ => {}
+        }
+        if writes && captured == ptrs {
+            break;
         }
     }
     let nocapture = ptrs & !captured;

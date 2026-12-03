@@ -156,13 +156,56 @@ pub(crate) fn compare_under_constant(
     None
 }
 
+/// Packs common pure [`InstData`] variants bijectively into `(u64, u64)` (16 bytes)
+/// so `State::pure` uses 24-byte hash entries and 2-word equality instead of
+/// 48-byte `InstData` entries. Rare variants (wide `i128` constants, SIMD ops)
+/// fall back to `State::pure_large`.
+#[inline(always)]
+fn pack_pure_key(d: &InstData) -> Option<(u64, u64)> {
+    match *d {
+        InstData::Iconst { ty, imm } => Some((1u64 | ((ty as u64) << 8), imm as u64)),
+        InstData::Fconst { ty, bits } => Some((2u64 | ((ty as u64) << 8), bits)),
+        InstData::Binary { op, args: [a, b] } => {
+            Some((3u64 | ((op as u64) << 8), (a.0 as u64) | ((b.0 as u64) << 32)))
+        }
+        InstData::Unary { op, ty, arg } => {
+            Some((4u64 | ((op as u64) << 8) | ((ty as u64) << 16), arg.0 as u64))
+        }
+        InstData::Icmp { cc, args: [a, b] } => {
+            Some((5u64 | ((cc as u64) << 8), (a.0 as u64) | ((b.0 as u64) << 32)))
+        }
+        InstData::Fcmp { cc, args: [a, b] } => {
+            Some((6u64 | ((cc as u64) << 8), (a.0 as u64) | ((b.0 as u64) << 32)))
+        }
+        InstData::Overflow { op, args: [a, b] } => {
+            Some((7u64 | ((op as u64) << 8), (a.0 as u64) | ((b.0 as u64) << 32)))
+        }
+        InstData::Select { cond, args: [a, b] } => {
+            Some((8u64 | ((cond.0 as u64) << 32), (a.0 as u64) | ((b.0 as u64) << 32)))
+        }
+        InstData::StackAddr { slot, offset } => {
+            Some((9u64 | ((slot.0 as u64) << 32), offset as u32 as u64))
+        }
+        InstData::SymbolAddr { sym, offset } => {
+            let s = match sym {
+                Symbol::Func(id) => (id.0 as u64) << 1,
+                Symbol::Data(id) => (id.0 as u64) << 1 | 1,
+            };
+            Some((10u64 | (s << 8), offset as u32 as u64))
+        }
+        InstData::VariadicStart => Some((11u64, 0)),
+        _ => None,
+    }
+}
+
 /// Scoped tables without undo logs: every entry remembers the block that
 /// established it and is only valid where that block dominates (O(1) check).
 /// Visiting blocks in dominator-tree pre-order and overwriting only invalid
 /// entries keeps every valid entry reachable.
 struct State<'a> {
-    dt: &'a DomTree,
-    pure: FxHashMap<InstData, (Inst, Block)>,
+    dt: Option<&'a DomTree>,
+    pure: FxHashMap<(u64, u64), (Inst, Block)>,
+    pure_large: FxHashMap<InstData, (Inst, Block)>,
     /// A select must precede its uses in dominator order. If its condition
     /// has never had a fact, scanning operands for that select cannot help.
     /// Collisions in these bit sets only enable the ordinary scan earlier.
@@ -171,6 +214,9 @@ struct State<'a> {
     /// one up).
     overflow_keys: bool,
     fact_conditions: u64,
+    rel_bloom: u64,
+    const_rel_bloom: u64,
+    upper_bloom: u64,
     /// Known truth of condition values.
     facts: FxHashMap<Value, (bool, Block)>,
     /// Known relations `a cc b`.
@@ -186,14 +232,24 @@ fn condition_bit(v: Value) -> u64 {
 }
 
 impl State<'_> {
+    #[inline(always)]
+    fn dominates(&self, a: Block, b: Block) -> bool {
+        a == b || self.dt.is_none_or(|dt| dt.dominates(a, b))
+    }
+    #[inline]
+    fn has_facts(&self) -> bool {
+        self.fact_conditions != 0 || !self.rel.is_empty() || !self.const_rel.is_empty()
+    }
     fn fact(&self, v: Value, cur: Block) -> Option<bool> {
-        self.facts.get(&v).filter(|(_, b)| self.dt.dominates(*b, cur)).map(|x| x.0)
+        self.facts.get(&v).filter(|(_, b)| self.dominates(*b, cur)).map(|x| x.0)
     }
     fn set_fact(&mut self, v: Value, t: bool, at: Block) {
         self.fact_conditions |= condition_bit(v);
+        let dt = self.dt;
         match self.facts.entry(v) {
             Entry::Occupied(mut e) => {
-                if !self.dt.dominates(e.get().1, at) {
+                let pb = e.get().1;
+                if pb != at && dt.is_some_and(|d| !d.dominates(pb, at)) {
                     e.insert((t, at));
                 }
             }
@@ -206,17 +262,20 @@ impl State<'_> {
         if a == b {
             return;
         }
+        self.rel_bloom |= condition_bit(a) | condition_bit(b);
         let dt = self.dt;
+        let dom = |blk: Block| blk == at || dt.is_none_or(|d| d.dominates(blk, at));
         let (key, cc_for_key) = if a < b { ((a, b), cc) } else { ((b, a), cc.swap()) };
         let e = self.rel.entry(key).or_default();
-        e.retain(|(_, blk)| dt.dominates(*blk, at));
+        e.retain(|(_, blk)| dom(*blk));
         if e.iter().any(|&(known, _)| known == cc_for_key) {
             return;
         }
         e.push((cc_for_key, at));
         let mut ub = |x: Value, cc: IntCC, y: Value| {
+            self.upper_bloom |= condition_bit(x);
             let e = self.upper.entry(x).or_default();
-            e.retain(|(_, _, blk)| dt.dominates(*blk, at));
+            e.retain(|(_, _, blk)| dom(*blk));
             if e.len() < MAX_UPPER_BOUNDS {
                 e.push((cc, y, at));
             }
@@ -232,8 +291,10 @@ impl State<'_> {
         }
     }
     fn add_const_rel(&mut self, cc: IntCC, v: Value, k: u128, at: Block) {
+        self.const_rel_bloom |= condition_bit(v);
+        let dt = self.dt;
         let facts = self.const_rel.entry(v).or_default();
-        facts.retain(|(_, _, blk)| self.dt.dominates(*blk, at));
+        facts.retain(|(_, _, blk)| *blk == at || dt.is_none_or(|d| d.dominates(*blk, at)));
         if facts.len() < 4 && !facts.iter().any(|&(old_cc, old_k, _)| (old_cc, old_k) == (cc, k)) {
             facts.push((cc, k, at));
         }
@@ -245,8 +306,9 @@ impl State<'_> {
             debug_assert!(!cc.is_signed());
             return Some(matches!(cc, IntCC::Ult | IntCC::Ule | IntCC::Ne));
         }
-        let facts = self.const_rel.get(&x);
-        let truth = if self.fact_conditions & condition_bit(x) != 0 { self.fact(x, cur) } else { None };
+        let bit = condition_bit(x);
+        let facts = if self.const_rel_bloom & bit != 0 { self.const_rel.get(&x) } else { None };
+        let truth = if self.fact_conditions & bit != 0 { self.fact(x, cur) } else { None };
         if facts.is_none() && truth.is_none() {
             return None;
         }
@@ -267,7 +329,7 @@ impl State<'_> {
             return Some(result);
         }
         for &(known, bound, blk) in facts? {
-            if self.dt.dominates(blk, cur)
+            if self.dominates(blk, cur)
                 && let Some(range) = comparison_range(known, bound, max)
                 && let Some(result) = decide(range)
             {
@@ -284,9 +346,12 @@ impl State<'_> {
         let smax = crate::fold::signed_max_bits(ty);
         let max = if signed { smax } else { umax };
         let source = if signed { x } else { unsigned_source(f, x) };
+        if self.upper_bloom & condition_bit(source) == 0 {
+            return false;
+        }
         let Some(bounds) = self.upper.get(&source) else { return false };
         for &(cc, y, blk) in bounds {
-            if !self.dt.dominates(blk, cur) {
+            if !self.dominates(blk, cur) {
                 continue;
             }
             let strict = matches!(cc, IntCC::Ult | IntCC::Slt);
@@ -321,10 +386,13 @@ impl State<'_> {
         if a == b {
             return Some(order_mask(cc) & 0b010 != 0);
         }
+        if self.rel_bloom & condition_bit(a) == 0 || self.rel_bloom & condition_bit(b) == 0 {
+            return None;
+        }
         let (key, cc) = if a < b { ((a, b), cc) } else { ((b, a), cc.swap()) };
         let mut possible = 0b111;
         for &(known, blk) in self.rel.get(&key)? {
-            if !self.dt.dominates(blk, cur) {
+            if !self.dominates(blk, cur) {
                 continue;
             }
             possible &= orders_in_domain(known, cc.is_signed());
@@ -445,8 +513,11 @@ impl State<'_> {
     /// A two-edge chain is enough for a loop index or subslice with
     /// `i < mid <= len`. Equality can bridge either order.
     fn proves_transitive_order(&self, f: &Function, signed: bool, strict: bool, x: Value, y: Value, cur: Block) -> bool {
+        if self.upper_bloom & condition_bit(x) == 0 {
+            return false;
+        }
         self.upper.get(&x).is_some_and(|bounds| bounds.iter().any(|&(known, mid, at)| {
-            if !self.dt.dominates(at, cur)
+            if !self.dominates(at, cur)
                 || (known != IntCC::Eq && known.is_signed() != signed)
                 || (signed && f.value_type(x) != f.value_type(mid))
             {
@@ -547,51 +618,178 @@ fn unsigned_offset(f: &Function, v: Value) -> Option<(Value, u128)> {
     (k != 0).then(|| (f.resolve(base), k))
 }
 
-/// Normalizes a pure instruction for hashing (in place).
-fn normalize(d: &mut InstData) {
+/// Normalizes a pure instruction for hashing (in place); returns whether it changed.
+#[inline]
+fn normalize(d: &mut InstData) -> bool {
     match d {
         // Float operands are never swapped: NaN payload propagation depends on order.
-        InstData::Binary { op, args } if op.is_commutative() && !op.is_float() && args[0] > args[1] => args.swap(0, 1),
+        InstData::Binary { op, args } if op.is_commutative() && !op.is_float() && args[0] > args[1] => {
+            args.swap(0, 1);
+            true
+        }
         InstData::Overflow { op, args }
             if matches!(op, OverflowOp::Uadd | OverflowOp::Sadd | OverflowOp::Umul | OverflowOp::Smul)
                 && args[0] > args[1] =>
         {
-            args.swap(0, 1)
+            args.swap(0, 1);
+            true
         }
         InstData::Icmp { cc, args } if args[0] > args[1] => {
             args.swap(0, 1);
             *cc = cc.swap();
+            true
         }
         InstData::Fcmp { cc: FloatCC::Eq | FloatCC::Ne | FloatCC::Ord | FloatCC::Uno, args } if args[0] > args[1] => {
-            args.swap(0, 1)
+            args.swap(0, 1);
+            true
         }
         InstData::VBinary { op, shape, args } if op.is_commutative() && !shape.is_float() && args[0] > args[1] => {
-            args.swap(0, 1)
+            args.swap(0, 1);
+            true
         }
         InstData::VIcmp { cc, args, .. } if args[0] > args[1] => {
             args.swap(0, 1);
             *cc = cc.swap();
+            true
         }
         InstData::VFcmp { cc: FloatCC::Eq | FloatCC::Ne | FloatCC::Ord | FloatCC::Uno, args, .. } if args[0] > args[1] => {
-            args.swap(0, 1)
+            args.swap(0, 1);
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
 pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     LAST_NORMALIZED.with(|c| c.set(false));
     let removed = remove_unreachable_blocks(f);
+    if f.layout.is_empty() {
+        return removed;
+    }
+    if f.layout.len() == 1 {
+        let entry = f.layout[0];
+        let insts = f.block_insts(entry);
+        let live = insts.len();
+        let mut loads = 0usize;
+        let mut has_store = false;
+        for &i in insts {
+            match f.inst(i) {
+                InstData::Load { .. } => {
+                    loads += 1;
+                    if loads >= 2 || has_store {
+                        break;
+                    }
+                }
+                InstData::Store { .. } => {
+                    has_store = true;
+                    if loads >= 1 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let has_loads = loads >= 2 || (loads == 1 && has_store);
+        let alias = if has_loads { Some(AliasInfo::shared(f, &[entry], cx, !removed)) } else { None };
+        let mut tables = TABLES.try_with(|t| std::mem::take(&mut *t.borrow_mut())).unwrap_or_default();
+        tables.pure.reserve((live / 2).min(2048));
+        let mut st = State {
+            dt: None,
+            pure: tables.pure,
+            pure_large: tables.pure_large,
+            select_conditions: 0,
+            overflow_keys: false,
+            fact_conditions: 0,
+            rel_bloom: 0,
+            const_rel_bloom: 0,
+            upper_bloom: 0,
+            facts: tables.facts,
+            rel: tables.rel,
+            const_rel: tables.const_rel,
+            upper: tables.upper,
+        };
+        let mut mem: Vec<MemFact> = tables.spare.pop().unwrap_or_default();
+        let mut out = tables.out;
+        let mut alias_bloom = 0u64;
+        let mut has_const_alias = false;
+        let c = process_block(f, cx, entry, &mut st, alias.as_deref(), &mut mem, &mut out, &mut alias_bloom, &mut has_const_alias);
+        if mem.capacity() != 0 {
+            mem.clear();
+            tables.spare.push(mem);
+        }
+        Tables::give_back(Tables {
+            pure: st.pure,
+            pure_large: st.pure_large,
+            facts: st.facts,
+            rel: st.rel,
+            const_rel: st.const_rel,
+            upper: st.upper,
+            spare: tables.spare,
+            out,
+            npreds: tables.npreds,
+            clobbers: tables.clobbers,
+            clobbers_local: tables.clobbers_local,
+            clean: tables.clean,
+            clean_local: tables.clean_local,
+            slot_writes: tables.slot_writes,
+            joins_inst_block: tables.joins_inst_block,
+        });
+        return removed || c;
+    }
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
-    let has_loads = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { .. }));
+    let Some(&entry) = dt.rpo.first() else { return removed };
+    let mut loads = 0usize;
+    let mut load_block = Block::INVALID;
+    let mut has_store = false;
+    let mut live = 0usize;
+    for &b in &dt.rpo {
+        let insts = f.block_insts(b);
+        live += insts.len();
+        if loads < 2 && !(loads == 1 && has_store) {
+            for &i in insts {
+                match f.inst(i) {
+                    InstData::Load { .. } => {
+                        loads += 1;
+                        load_block = b;
+                    }
+                    InstData::Store { .. } => has_store = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let has_loads = loads >= 2 || (loads == 1 && (has_store || cfg.preds(load_block).contains(&load_block)));
     let alias = if has_loads { Some(AliasInfo::shared(f, &dt.rpo, cx, !removed)) } else { None };
     let nblocks = f.blocks.len();
+    // The tables of the previous function on this thread, empty, so that
+    // they are not allocated (and grown) again for every function.
+    let mut tables = TABLES.try_with(|t| std::mem::take(&mut *t.borrow_mut())).unwrap_or_default();
     // Incoming edge counts.
-    let mut npreds = vec![0u32; nblocks];
+    let mut npreds = tables.npreds;
+    npreds.clear();
+    npreds.resize(nblocks, 0);
     for &b in &f.layout {
         if let Some(t) = f.terminator(b) {
-            f.for_each_dest(t, |bc| npreds[bc.block.index()] += 1);
+            match *f.inst(t) {
+                InstData::Jump { dest } => npreds[dest.block.index()] += 1,
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    npreds[then_dest.block.index()] += 1;
+                    npreds[else_dest.block.index()] += 1;
+                }
+                InstData::Invoke { normal, unwind, .. } => {
+                    npreds[normal.block.index()] += 1;
+                    npreds[unwind.block.index()] += 1;
+                }
+                InstData::Switch { table, .. } => {
+                    let sw = &f.switches[table.index()];
+                    for &(_, bc) in &sw.cases {
+                        npreds[bc.block.index()] += 1;
+                    }
+                    npreds[sw.default.block.index()] += 1;
+                }
+                _ => {}
+            }
         }
     }
     // A unique edge from the immediate dominator inherits its memory facts
@@ -601,43 +799,40 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     });
     // Which blocks may write memory, found when first asked (what the pass
     // changes in a block never changes that).
-    let mut clobbers = Clobbers { flags: if needs_regions { vec![CLOBBERS_UNKNOWN; nblocks] } else { Vec::new() } };
-    // Blocks that may write a non-escaping stack slot (calls cannot).
-    let clobbers_local_v: Vec<bool> = match &alias {
-        Some(alias) if needs_regions && alias.escaped.count() < f.slots.len() => (0..nblocks)
-            .map(|b| {
-                f.blocks[b].insts.iter().any(|&i| match *f.inst(i) {
-                    InstData::Store { addr, .. } | InstData::MemOp { args: [addr, ..], .. } => {
-                        let (base, _) = decompose(f, addr, 0);
-                        base == Base::Unknown || alias.is_local(base)
-                    }
-                    InstData::AtomicStore { .. } | InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => true,
-                    _ => false,
-                })
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
+    let mut clobbers_flags = tables.clobbers;
+    clobbers_flags.clear();
+    if needs_regions {
+        clobbers_flags.resize(nblocks, CLOBBERS_UNKNOWN);
+    }
+    let mut clobbers = Clobbers { flags: clobbers_flags };
+    // Blocks that may write a non-escaping stack slot (calls cannot),
+    // computed lazily on demand.
+    let track_local = alias.as_ref().is_some_and(|a| needs_regions && a.escaped.count() < f.slots.len());
+    let mut clobbers_local_flags = tables.clobbers_local;
+    clobbers_local_flags.clear();
+    if track_local {
+        clobbers_local_flags.resize(nblocks, CLOBBERS_UNKNOWN);
+    }
     // Per block, the slots it may write (see [`slot_region_clean`]); only
     // needed when some slot escapes to `nocapture` parameters only, and
-    // computed when a merge first asks.
+    // computed lazily per block when first queried.
     let has_exposed = alias.as_ref().is_some_and(|a| a.has_exposed());
-    let mut slot_writes: Vec<SlotWrites> = Vec::new();
+    let mut slot_writes = tables.slot_writes;
+    slot_writes.clear();
 
-    // Sized for a quarter of the instructions at once, instead of growing
+    // Sized for half the instructions at once, instead of growing
     // (and rehashing) through every power of two up to there.
-    let live: usize = f.layout.iter().map(|&b| f.blocks[b.index()].insts.len()).sum();
-    let Some(&entry) = dt.rpo.first() else { return removed };
-    // The tables of the previous function on this thread, empty, so that
-    // they are not allocated (and grown) again for every function.
-    let mut tables = TABLES.with(|t| std::mem::take(&mut *t.borrow_mut()));
-    tables.pure.reserve((live / 4).min(224));
+    tables.pure.reserve((live / 2).min(2048));
     let mut st = State {
-        dt,
+        dt: Some(dt),
         pure: tables.pure,
+        pure_large: tables.pure_large,
         select_conditions: 0,
         overflow_keys: false,
         fact_conditions: 0,
+        rel_bloom: 0,
+        const_rel_bloom: 0,
+        upper_bloom: 0,
         facts: tables.facts,
         rel: tables.rel,
         const_rel: tables.const_rel,
@@ -654,16 +849,23 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     // Fact lists of the blocks that are done, to be filled again.
     let mut spare: Vec<Vec<MemFact>> = tables.spare;
     let mut out: Vec<Inst> = tables.out;
-    let mut clean = vec![CLEAN_UNKNOWN; clobbers.flags.len()];
-    let mut clean_local = vec![CLEAN_UNKNOWN; clobbers_local_v.len()];
-    let mut clobbers_local = |q: Block| clobbers_local_v[q.index()];
-    let mut replaced = false;
-    let mut joins = JoinCx { budget: 1024 + 4 * live, inst_block: Vec::new() };
+    let mut clean = tables.clean;
+    clean.clear();
+    clean.resize(clobbers.flags.len(), CLEAN_UNKNOWN);
+    let mut clean_local = tables.clean_local;
+    clean_local.clear();
+    clean_local.resize(clobbers_local_flags.len(), CLEAN_UNKNOWN);
+    let mut alias_bloom = 0u64;
+    let mut has_const_alias = false;
+    let mut joins_inst_block = tables.joins_inst_block;
+    joins_inst_block.clear();
+    let mut joins = JoinCx { budget: 1024 + 4 * live, inst_block: joins_inst_block };
 
     let mut pending: Option<(Block, Option<usize>)> = Some((entry, None));
     loop {
         if let Some((b, parent)) = pending.take() {
-            let mut mem: Vec<MemFact> = spare.pop().unwrap_or_default();
+            let mut mem: Vec<MemFact> = Vec::new();
+            let mut got_mem = false;
             if let Some(pi) = parent {
                 let p = stack[pi].block;
                 // Facts from the dominating branch.
@@ -675,69 +877,89 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                     st.record_condition(f, cond, then_dest.block == b, b, 3);
                 }
                 if has_loads {
-                    let pmem = &stack[pi].mem_out;
-                    if !pmem.is_empty() {
+                    if !stack[pi].mem_out.is_empty() {
                         let single = npreds[b.index()] == 1 && cfg.preds(b) == [p];
                         let inherit = single || region_clean(cfg, dt, b, &mut |q| clobbers.get(f, cx, q), &mut clean, 0);
                         if inherit {
-                            // Room for the block's own facts.
-                            mem.reserve(pmem.len() + 4);
-                            mem.extend_from_slice(pmem);
-                        } else if let Some(alias) = &alias
-                            && has_exposed
-                            && pmem.iter().any(|m| alias.is_exposed(m.loc.base))
-                        {
-                            if slot_writes.is_empty() {
-                                slot_writes = (0..nblocks).map(|b| slot_writes_of(f, cx, alias, Block::new(b))).collect();
+                            if stack[pi].child == dt.children[p.index()].len() {
+                                // Last dominator child of `p`: take `mem_out` in O(1) without copying.
+                                mem = std::mem::take(&mut stack[pi].mem_out);
+                                got_mem = true;
+                            } else {
+                                mem = spare.pop().unwrap_or_default();
+                                got_mem = true;
+                                let pmem = &stack[pi].mem_out;
+                                // Room for the block's own facts.
+                                mem.reserve(pmem.len() + 4);
+                                mem.extend_from_slice(pmem);
                             }
-                            // Slots that only `nocapture` parameters were
-                            // given: each keeps its contents if nothing in
-                            // between writes it or passes it on to be
-                            // written (checked for the first few).
-                            let local_ok = pmem.iter().any(|m| alias.is_local(m.loc.base)) && region_clean(cfg, dt, b, &mut clobbers_local, &mut clean_local, 0);
-                            let mut known: SmallVec<[(StackSlot, bool); 4]> = SmallVec::new();
-                            for m in pmem {
-                                let keep = m.readonly
-                                    || (local_ok && alias.is_local(m.loc.base))
-                                    || match m.loc.base {
-                                        Base::Slot(s) if alias.is_exposed(m.loc.base) => match known.iter().find(|k| k.0 == s) {
-                                            Some(k) => k.1,
-                                            None if known.len() < 4 => {
-                                                let ok = slot_region_clean(cfg, dt, b, s, &slot_writes);
-                                                known.push((s, ok));
-                                                ok
-                                            }
-                                            None => false,
-                                        },
-                                        _ => false,
-                                    };
-                                if keep {
-                                    mem.push(*m);
-                                }
-                            }
-                        } else if let Some(alias) = &alias
-                            && pmem.iter().any(|m| alias.is_local(m.loc.base))
-                            && region_clean(cfg, dt, b, &mut clobbers_local, &mut clean_local, 0)
-                        {
-                            // Only calls and stores elsewhere in between:
-                            // non-escaping slots keep their contents.
-                            mem.extend(pmem.iter().filter(|m| m.readonly || alias.is_local(m.loc.base)));
                         } else {
-                            mem.extend(pmem.iter().filter(|m| m.readonly));
-                        }
-                        if !inherit && let Some(alias) = &alias {
-                            changed |= merge_loads(f, cx, alias, cfg, dt, b, p, pmem, &mut mem, &mut clobbers, &mut clean);
+                            mem = spare.pop().unwrap_or_default();
+                            got_mem = true;
+                            let pmem = &stack[pi].mem_out;
+                            if let Some(alias) = &alias
+                                && has_exposed
+                                && pmem.iter().any(|m| alias.is_exposed(m.loc.base))
+                            {
+                                if slot_writes.is_empty() {
+                                    slot_writes.resize_with(nblocks, || None);
+                                }
+                                // Slots that only `nocapture` parameters were
+                                // given: each keeps its contents if nothing in
+                                // between writes it or passes it on to be
+                                // written (checked for the first few).
+                                let local_ok = pmem.iter().any(|m| alias.is_local(m.loc.base))
+                                    && region_clean(cfg, dt, b, &mut |q| clobbers_local_at(f, alias, &mut clobbers_local_flags, q), &mut clean_local, 0);
+                                let mut known: SmallVec<[(StackSlot, bool); 4]> = SmallVec::new();
+                                for m in pmem {
+                                    let keep = m.readonly
+                                        || (local_ok && alias.is_local(m.loc.base))
+                                        || match m.loc.base {
+                                            Base::Slot(s) if alias.is_exposed(m.loc.base) => match known.iter().find(|k| k.0 == s) {
+                                                Some(k) => k.1,
+                                                None if known.len() < 4 => {
+                                                    let ok = slot_region_clean(f, cx, alias, cfg, dt, b, s, &mut slot_writes);
+                                                    known.push((s, ok));
+                                                    ok
+                                                }
+                                                None => false,
+                                            },
+                                            _ => false,
+                                        };
+                                    if keep {
+                                        mem.push(*m);
+                                    }
+                                }
+                            } else if let Some(alias) = &alias
+                                && pmem.iter().any(|m| alias.is_local(m.loc.base))
+                                && region_clean(cfg, dt, b, &mut |q| clobbers_local_at(f, alias, &mut clobbers_local_flags, q), &mut clean_local, 0)
+                            {
+                                // Only calls and stores elsewhere in between:
+                                // non-escaping slots keep their contents.
+                                mem.extend(pmem.iter().filter(|m| m.readonly || alias.is_local(m.loc.base)));
+                            } else {
+                                mem.extend(pmem.iter().filter(|m| m.readonly));
+                            }
+                            if let Some(alias) = &alias {
+                                changed |= merge_loads(f, cx, alias, cfg, dt, b, p, pmem, &mut mem, &mut clobbers, &mut clean);
+                            }
                         }
                     }
                     if npreds[b.index()] >= 2 && let Some(alias) = &alias {
+                        if !got_mem {
+                            mem = spare.pop().unwrap_or_default();
+                            got_mem = true;
+                        }
                         changed |= header_loads(f, cx, alias, cfg, dt, b, &mut mem);
                         changed |= join_loads(f, cx, alias, cfg, dt, b, &mut mem, &mut joins);
                     }
                 }
             }
-            let (c, r) = process_block(f, cx, b, &mut st, alias.as_deref(), &mut mem, &mut out, replaced);
+            if !got_mem && has_loads {
+                mem = spare.pop().unwrap_or_default();
+            }
+            let c = process_block(f, cx, b, &mut st, alias.as_deref(), &mut mem, &mut out, &mut alias_bloom, &mut has_const_alias);
             changed |= c;
-            replaced |= r;
             stack.push(Frame { block: b, child: 0, mem_out: mem });
         }
         let Some(top) = stack.last_mut() else { break };
@@ -759,12 +981,20 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     spare.extend(stack.into_iter().map(|fr| fr.mem_out).filter(|v| v.capacity() != 0));
     Tables::give_back(Tables {
         pure: st.pure,
+        pure_large: st.pure_large,
         facts: st.facts,
         rel: st.rel,
         const_rel: st.const_rel,
         upper: st.upper,
         spare,
         out,
+        npreds,
+        clobbers: clobbers.flags,
+        clobbers_local: clobbers_local_flags,
+        clean,
+        clean_local,
+        slot_writes,
+        joins_inst_block: joins.inst_block,
     });
     // Every use was visited after its definition (dominator pre-order) and
     // resolved, so no aliased operands remain.
@@ -774,13 +1004,21 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
 /// The tables of [`cse`], kept on each thread from one function to the next.
 #[derive(Default)]
 struct Tables {
-    pure: FxHashMap<InstData, (Inst, Block)>,
+    pure: FxHashMap<(u64, u64), (Inst, Block)>,
+    pure_large: FxHashMap<InstData, (Inst, Block)>,
     facts: FxHashMap<Value, (bool, Block)>,
     rel: FxHashMap<(Value, Value), RelationFacts>,
     const_rel: FxHashMap<Value, ConstantFacts>,
     upper: FxHashMap<Value, UpperBounds>,
     spare: Vec<Vec<MemFact>>,
     out: Vec<Inst>,
+    npreds: Vec<u32>,
+    clobbers: Vec<u8>,
+    clobbers_local: Vec<u8>,
+    clean: Vec<u8>,
+    clean_local: Vec<u8>,
+    slot_writes: Vec<Option<SlotWrites>>,
+    joins_inst_block: Vec<Block>,
 }
 
 thread_local! {
@@ -799,10 +1037,12 @@ impl Tables {
             }
         }
         reset(&mut t.pure, 4096);
+        reset(&mut t.pure_large, 512);
         reset(&mut t.facts, 1024);
         reset(&mut t.rel, 1024);
         reset(&mut t.const_rel, 1024);
         reset(&mut t.upper, 1024);
+        t.spare.retain(|v| v.capacity() <= 1024);
         t.spare.truncate(64);
         if t.spare.capacity() > 128 {
             t.spare.shrink_to(64);
@@ -813,7 +1053,15 @@ impl Tables {
         if t.out.capacity() > 1 << 16 {
             t.out = Vec::new();
         }
-        TABLES.with(|c| *c.borrow_mut() = t);
+        t.slot_writes.clear();
+        if t.slot_writes.capacity() > 1024 {
+            t.slot_writes = Vec::new();
+        }
+        if [t.npreds.capacity(), t.clobbers.capacity(), t.clobbers_local.capacity(), t.clean.capacity(),
+            t.clean_local.capacity(), t.joins_inst_block.capacity()].into_iter().all(|cap| cap <= 1 << 16)
+        {
+            let _ = TABLES.try_with(|c| *c.borrow_mut() = t);
+        }
     }
 }
 
@@ -1488,16 +1736,17 @@ fn join_loads(
     // start of `b` reaches those loads.
     let mut wanted: SmallVec<[(Loc, Type); MAX_WANTED]> = SmallVec::new();
     let mut stores: SmallVec<[Loc; 4]> = SmallVec::new();
-    for &i in f.block_insts(b).iter().take(MAX_PREFIX) {
+    let block_insts = f.block_insts(b);
+    for (idx, &i) in block_insts.iter().take(MAX_PREFIX).enumerate() {
         match *f.inst(i) {
             InstData::Load { ty, flags, addr, offset } => {
                 if flags.contains(MemFlags::VOLATILE) || flags.contains(MemFlags::READONLY) {
                     continue;
                 }
                 let l = loc(f, addr, i64::from(offset), u64::from(ty.bytes()));
-                // The address exists on entry.
+                // The address exists on entry (any definition inside `b` must precede `i`).
                 let on_entry = match l.base {
-                    Base::Val(v) => !f.value_inst(v).is_some_and(|d| f.block_insts(b).contains(&d)),
+                    Base::Val(v) => !f.value_inst(v).is_some_and(|d| block_insts[..idx].contains(&d)),
                     Base::Slot(_) => true,
                     _ => false,
                 };
@@ -1622,10 +1871,38 @@ fn slot_writes_of(f: &Function, cx: &PassCtx, alias: &AliasInfo, b: Block) -> Sl
     w
 }
 
+fn clobbers_local_at(f: &Function, alias: &AliasInfo, flags: &mut [u8], q: Block) -> bool {
+    match flags[q.index()] {
+        CLOBBERS_NO => false,
+        CLOBBERS_YES => true,
+        _ => {
+            let w = f.blocks[q.index()].insts.iter().any(|&i| match *f.inst(i) {
+                InstData::Store { addr, .. } | InstData::MemOp { args: [addr, ..], .. } => {
+                    let (base, _) = decompose(f, addr, 0);
+                    base == Base::Unknown || alias.is_local(base)
+                }
+                InstData::AtomicStore { .. } | InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => true,
+                _ => false,
+            });
+            flags[q.index()] = if w { CLOBBERS_YES } else { CLOBBERS_NO };
+            w
+        }
+    }
+}
+
 /// True if no block on a path from the immediate dominator of `b`
 /// (exclusive) to `b` may write slot `s`, a slot that only this function's
 /// accesses and the calls it is passed to can reach. Small regions only.
-fn slot_region_clean(cfg: &forge_ir::analysis::Cfg, dt: &DomTree, b: Block, s: StackSlot, writes: &[SlotWrites]) -> bool {
+fn slot_region_clean(
+    f: &Function,
+    cx: &PassCtx,
+    alias: &AliasInfo,
+    cfg: &forge_ir::analysis::Cfg,
+    dt: &DomTree,
+    b: Block,
+    s: StackSlot,
+    writes: &mut [Option<SlotWrites>],
+) -> bool {
     let Some(d) = dt.idom(b) else { return false };
     let mut seen: SmallVec<[Block; 24]> = SmallVec::new();
     let mut stack: SmallVec<[Block; 8]> = cfg.preds(b).iter().copied().collect();
@@ -1637,7 +1914,7 @@ fn slot_region_clean(cfg: &forge_ir::analysis::Cfg, dt: &DomTree, b: Block, s: S
             return false;
         }
         seen.push(q);
-        let w = &writes[q.index()];
+        let w = writes[q.index()].get_or_insert_with(|| slot_writes_of(f, cx, alias, q));
         if w.unknown || w.slots.contains(&s) {
             return false;
         }
@@ -1730,7 +2007,8 @@ fn region_clean(cfg: &forge_ir::analysis::Cfg, dt: &DomTree, b: Block, clobbers:
     ok
 }
 
-/// Returns `(changed, created aliases)`.
+/// Returns whether the block changed; updates `alias_bloom` on any replacement.
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn process_block(
     f: &mut Function,
@@ -1740,18 +2018,27 @@ fn process_block(
     alias: Option<&AliasInfo>,
     mem: &mut Vec<MemFact>,
     out: &mut Vec<Inst>,
-    replaced_before: bool,
-) -> (bool, bool) {
+    alias_bloom: &mut u64,
+    has_const_alias: &mut bool,
+) -> bool {
     let mut changed = false;
-    let mut replaced = false;
     let mut insts = std::mem::take(&mut f.blocks[b.index()].insts);
-    // `out` is shared by all blocks (kept as large as the largest so far)
-    // and copied back into the block's own buffer.
-    out.clear();
-    out.reserve(insts.len());
-    for &inst in &insts {
-        if replaced_before || replaced {
-            resolve_args(f, inst);
+    // Lazily populate `out` only when an instruction is removed or inserted;
+    // unchanged blocks avoid pushing every instruction and copying `out` back.
+    let mut dirty_out = false;
+    macro_rules! ensure_out {
+        ($idx:expr) => {
+            if !dirty_out {
+                dirty_out = true;
+                out.clear();
+                out.reserve(insts.len());
+                out.extend_from_slice(&insts[..$idx]);
+            }
+        };
+    }
+    for (idx, &inst) in insts.iter().enumerate() {
+        if *alias_bloom != 0 {
+            resolve_args_bloom(f, inst, *alias_bloom);
         }
         // Operands that are `select`s on a condition known here (from a
         // dominating branch) use the chosen arm directly, e.g. the
@@ -1769,8 +2056,13 @@ fn process_block(
                 }
             });
             if !subst.is_empty() {
-                resolve_args(f, inst);
+                if *alias_bloom != 0 {
+                    resolve_args_bloom(f, inst, *alias_bloom);
+                }
                 f.map_args(inst, |v| subst.iter().find(|&&(o, _)| o == v).map_or(v, |&(_, n)| n));
+                if !*has_const_alias && subst.iter().any(|&(_, n)| const_of(f, n).is_some()) {
+                    *has_const_alias = true;
+                }
                 changed = true;
             }
         }
@@ -1779,7 +2071,7 @@ fn process_block(
             // An operation on what the facts made constants is its value
             // (`!locked` under the branch that knows `locked`): no later
             // pass of the late pipeline would fold it.
-            if replaced_before || replaced {
+            if *has_const_alias {
                 let folded = match d {
                     InstData::Unary { op, ty, arg } if ty.is_int() => const_of(f, arg).and_then(|(at, x)| Some((ty, crate::fold::unary(op, at, ty, x)?))),
                     InstData::Binary { op, args: [x, y] } if f.value_type(x).is_int() => match (const_of(f, x), const_of(f, y)) {
@@ -1796,23 +2088,32 @@ fn process_block(
                     && f.value_type(f.first_result(inst)) == ty
                     && let Some((ci, cv)) = make_const(f, ty, bits)
                 {
+                    ensure_out!(idx);
                     out.push(ci);
                     let r = f.first_result(inst);
                     f.replace_uses(r, cv);
+                    *alias_bloom |= 1u64 << (r.0 & 63);
+                    *has_const_alias = true;
                     changed = true;
-                    replaced = true;
                     continue;
                 }
             }
             // Conditions implied by dominating branches.
             let known = match d {
-                InstData::Icmp { cc, args: [x, y] } => st.query_cmp(f, cc, x, y, b),
+                InstData::Icmp { cc, args: [x, y] } if st.has_facts() => st.query_cmp(f, cc, x, y, b),
                 InstData::Select { cond, args } => {
-                    if let Some(t) = st.fact(cond, b) {
+                    if st.fact_conditions & condition_bit(cond) != 0
+                        && let Some(t) = st.fact(cond, b)
+                    {
+                        ensure_out!(idx);
                         let r = f.first_result(inst);
-                        f.replace_uses(r, if t { args[0] } else { args[1] });
+                        let chosen = if t { args[0] } else { args[1] };
+                        f.replace_uses(r, chosen);
+                        *alias_bloom |= 1u64 << (r.0 & 63);
+                        if !*has_const_alias && const_of(f, chosen).is_some() {
+                            *has_const_alias = true;
+                        }
                         changed = true;
-                        replaced = true;
                         continue;
                     }
                     st.select_conditions |= condition_bit(f.resolve(cond));
@@ -1821,16 +2122,20 @@ fn process_block(
                 _ => None,
             };
             if let Some(t) = known {
+                ensure_out!(idx);
                 let (ci, cv) = make_const(f, Type::I8, t as u128).unwrap();
                 out.push(ci);
                 let r = f.first_result(inst);
                 f.replace_uses(r, cv);
+                *alias_bloom |= 1u64 << (r.0 & 63);
+                *has_const_alias = true;
                 changed = true;
-                replaced = true;
                 continue;
             }
             // Overflow flags disproved by dominating bounds (`i + 1` inside `i < n`).
-            if let InstData::Overflow { op: op @ (OverflowOp::Uadd | OverflowOp::Sadd), args: [x, y] } = d {
+            if !st.upper.is_empty()
+                && let InstData::Overflow { op: op @ (OverflowOp::Uadd | OverflowOp::Sadd), args: [x, y] } = d
+            {
                 let flag = f.result(inst, 1);
                 let k = iconst_of(f, y).map(|(t, k)| (k, sext(t, k)));
                 if let Some((k, ks)) = k {
@@ -1843,26 +2148,30 @@ fn process_block(
                         // bound), and an equal operation found there later
                         // would take the 0 with the value.
                         if !matches!(f.values[flag.index()].def, ValueDef::Alias(_)) {
+                            ensure_out!(idx);
                             let (ci, cv) = make_const(f, Type::I8, 0).unwrap();
                             out.push(ci);
                             f.replace_uses(flag, cv);
+                            *alias_bloom |= 1u64 << (flag.0 & 63);
+                            *has_const_alias = true;
                             let sum = f.result(inst, 0);
                             let mut key = InstData::Binary { op: BinaryOp::Iadd, args: [f.resolve(x), f.resolve(y)] };
                             normalize(&mut key);
-                            match st.pure.get(&key) {
-                                Some(&(prev, pb)) if st.dt.dominates(pb, b) => {
+                            let pk = pack_pure_key(&key).unwrap();
+                            match st.pure.get(&pk) {
+                                Some(&(prev, pb)) if st.dominates(pb, b) => {
                                     let pr = f.first_result(prev);
                                     f.replace_uses(sum, pr);
                                 }
                                 _ => {
                                     let (ai, av) = make1(f, key, f.value_type(sum));
                                     f.replace_uses(sum, av);
-                                    st.pure.insert(key, (ai, b));
+                                    st.pure.insert(pk, (ai, b));
                                     out.push(ai);
                                 }
                             }
+                            *alias_bloom |= 1u64 << (sum.0 & 63);
                             changed = true;
-                            replaced = true;
                             continue;
                         }
                     }
@@ -1870,14 +2179,14 @@ fn process_block(
             }
             // `b - a` is not zero where `a != b` is known (`rest.len()` after
             // `i < len`): a branch on it folds.
-            if let InstData::Binary { op: BinaryOp::Isub | BinaryOp::Bxor, args: [x, y] } = d
+            if st.has_facts()
+                && let InstData::Binary { op: BinaryOp::Isub | BinaryOp::Bxor, args: [x, y] } = d
                 && st.query_cmp(f, IntCC::Ne, x, y, b) == Some(true)
             {
                 st.set_fact(f.first_result(inst), true, b);
             }
             let mut key = d;
-            normalize(&mut key);
-            if key != d {
+            if normalize(&mut key) {
                 f.insts[inst.index()] = key;
                 LAST_NORMALIZED.with(|c| c.set(true));
                 // Which operand of a sum an address is taken to be based
@@ -1895,8 +2204,8 @@ fn process_block(
             // already made (`checked_add` tests `add_with_overflow`, then
             // adds unchecked): that value, so the check and the result are
             // one flag-setting instruction.
-            if let InstData::Binary { op, args } = key
-                && st.overflow_keys
+            if st.overflow_keys
+                && let InstData::Binary { op, args } = key
             {
                 let checks: &[OverflowOp] = match op {
                     BinaryOp::Iadd => &[OverflowOp::Uadd, OverflowOp::Sadd],
@@ -1904,45 +2213,75 @@ fn process_block(
                     BinaryOp::Imul => &[OverflowOp::Umul, OverflowOp::Smul],
                     _ => &[],
                 };
-                let prev = checks.iter().find_map(|&op| st.pure.get(&InstData::Overflow { op, args }).filter(|e| st.dt.dominates(e.1, b)).map(|e| e.0));
+                let prev = checks
+                    .iter()
+                    .find_map(|&op| {
+                        let pk = pack_pure_key(&InstData::Overflow { op, args }).unwrap();
+                        st.pure.get(&pk).filter(|e| st.dominates(e.1, b)).map(|e| e.0)
+                    });
                 if let Some(prev) = prev {
-                    f.replace_uses(f.first_result(inst), f.result(prev, 0));
+                    ensure_out!(idx);
+                    let r = f.first_result(inst);
+                    f.replace_uses(r, f.result(prev, 0));
+                    *alias_bloom |= 1u64 << (r.0 & 63);
                     changed = true;
-                    replaced = true;
                     continue;
                 }
             }
             // One hash of the key for the lookup and the insertion.
-            match st.pure.entry(key) {
-                Entry::Occupied(e) if st.dt.dominates(e.get().1, b) => {
-                    let prev = e.get().0;
-                    for k in 0..f.num_results(inst) {
-                        let (r, pr) = (f.result(inst, k), f.result(prev, k));
-                        f.replace_uses(r, pr);
+            let dt = st.dt;
+            let hit = if let Some(pk) = pack_pure_key(&key) {
+                match st.pure.entry(pk) {
+                    Entry::Occupied(e) if e.get().1 == b || dt.is_none_or(|d| d.dominates(e.get().1, b)) => Some(e.get().0),
+                    Entry::Occupied(mut e) => {
+                        e.insert((inst, b));
+                        None
                     }
-                    changed = true;
-                    replaced = true;
-                    continue;
+                    Entry::Vacant(e) => {
+                        e.insert((inst, b));
+                        None
+                    }
                 }
-                Entry::Occupied(mut e) => {
-                    e.insert((inst, b));
+            } else {
+                match st.pure_large.entry(key) {
+                    Entry::Occupied(e) if e.get().1 == b || dt.is_none_or(|d| d.dominates(e.get().1, b)) => Some(e.get().0),
+                    Entry::Occupied(mut e) => {
+                        e.insert((inst, b));
+                        None
+                    }
+                    Entry::Vacant(e) => {
+                        e.insert((inst, b));
+                        None
+                    }
                 }
-                Entry::Vacant(e) => {
-                    e.insert((inst, b));
+            };
+            if let Some(prev) = hit {
+                ensure_out!(idx);
+                for k in 0..f.num_results(inst) {
+                    let (r, pr) = (f.result(inst, k), f.result(prev, k));
+                    f.replace_uses(r, pr);
+                    *alias_bloom |= 1u64 << (r.0 & 63);
                 }
+                changed = true;
+                continue;
             }
             st.overflow_keys |= matches!(key, InstData::Overflow { .. });
-            out.push(inst);
+            if dirty_out {
+                out.push(inst);
+            }
             continue;
         }
         let Some(alias) = alias else {
             if let InstData::Brif { cond, then_dest, else_dest } = d
+                && st.fact_conditions & condition_bit(cond) != 0
                 && let Some(t) = st.fact(cond, b)
             {
                 f.insts[inst.index()] = InstData::Jump { dest: if t { then_dest } else { else_dest } };
                 changed = true;
             }
-            out.push(inst);
+            if dirty_out {
+                out.push(inst);
+            }
             continue;
         };
         match d {
@@ -1950,10 +2289,25 @@ fn process_block(
                 let (base, off) = decompose(f, addr, offset as i64);
                 let l = Loc { base, off, size: ty.bytes() as u64 };
                 if base == Base::Unknown {
-                    out.push(inst);
+                    if dirty_out {
+                        out.push(inst);
+                    }
                     continue;
                 }
-                if let Some(k) = mem.iter().rposition(|m| m.loc == l) {
+                let mut found = None;
+                let mut has_same_base = false;
+                let mut has_v128_same_base = false;
+                for (k, m) in mem.iter().enumerate().rev() {
+                    if m.loc.base == l.base {
+                        if m.loc.off == l.off && m.loc.size == l.size {
+                            found = Some(k);
+                            break;
+                        }
+                        has_same_base = true;
+                        has_v128_same_base |= m.loc.size == 16;
+                    }
+                }
+                if let Some(k) = found {
                     // Most recently used last: the oldest facts go first when
                     // the list is full, and a fact that keeps hitting (the
                     // same field read by every inlined call) must stay.
@@ -1963,76 +2317,111 @@ fn process_block(
                     let vt = f.value_type(v);
                     let r = f.first_result(inst);
                     if vt == ty {
+                        ensure_out!(idx);
                         f.replace_uses(r, v);
+                        *alias_bloom |= 1u64 << (r.0 & 63);
+                        if !*has_const_alias && const_of(f, v).is_some() {
+                            *has_const_alias = true;
+                        }
                         changed = true;
-                        replaced = true;
                         continue;
                     }
                     if vt.bits() == ty.bits() && vt.is_float() != ty.is_float() {
+                        ensure_out!(idx);
                         let (bi, bv) = make1(f, InstData::Unary { op: UnaryOp::Bitcast, ty, arg: v }, ty);
                         out.push(bi);
                         f.replace_uses(r, bv);
+                        *alias_bloom |= 1u64 << (r.0 & 63);
                         changed = true;
-                        replaced = true;
                         continue;
                     }
-                } else if let Some(v) = forward_pieces(f, mem, &l, ty, out).or_else(|| forward_vector(f, mem, &l, ty, out)) {
-                    let r = f.first_result(inst);
-                    f.replace_uses(r, v);
-                    // The assembled value is a memory fact too. Later reads
-                    // reuse it instead of rebuilding the same shifts and ORs;
-                    // intervening writes invalidate it like an ordinary load.
-                    push_fact(mem, MemFact { loc: l, val: v, readonly: flags.contains(MemFlags::READONLY) });
-                    changed = true;
-                    replaced = true;
-                    continue;
+                } else if has_same_base {
+                    let mut tmp: SmallVec<[Inst; 8]> = SmallVec::new();
+                    let fwd = forward_pieces(f, mem, &l, ty, &mut tmp).or_else(|| {
+                        if ty == Type::V128 || has_v128_same_base {
+                            forward_vector(f, mem, &l, ty, &mut tmp)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(v) = fwd {
+                        ensure_out!(idx);
+                        out.extend_from_slice(&tmp);
+                        let r = f.first_result(inst);
+                        f.replace_uses(r, v);
+                        *alias_bloom |= 1u64 << (r.0 & 63);
+                        // The assembled value is a memory fact too. Later reads
+                        // reuse it instead of rebuilding the same shifts and ORs;
+                        // intervening writes invalidate it like an ordinary load.
+                        push_fact(mem, MemFact { loc: l, val: v, readonly: flags.contains(MemFlags::READONLY) });
+                        changed = true;
+                        continue;
+                    }
                 }
                 push_fact(mem, MemFact { loc: l, val: f.first_result(inst), readonly: flags.contains(MemFlags::READONLY) });
             }
             InstData::Store { flags, value, addr, offset } => {
-                let ty = f.value_type(value);
-                let (base, off) = decompose(f, addr, offset as i64);
-                let l = Loc { base, off, size: ty.bytes() as u64 };
-                mem.retain(|m| !may_alias(alias, &m.loc, &l));
-                if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown {
-                    push_fact(mem, MemFact { loc: l, val: value, readonly: false });
+                if !mem.is_empty() || !flags.contains(MemFlags::VOLATILE) {
+                    let ty = f.value_type(value);
+                    let (base, off) = decompose(f, addr, offset as i64);
+                    let l = Loc { base, off, size: ty.bytes() as u64 };
+                    if !mem.is_empty() {
+                        mem.retain(|m| !may_alias(alias, &m.loc, &l));
+                    }
+                    if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown {
+                        push_fact(mem, MemFact { loc: l, val: value, readonly: false });
+                    }
                 }
             }
             InstData::MemOp { args: [dst, _, len], .. } => {
-                let size = iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64);
-                let (base, off) = decompose(f, dst, 0);
-                let l = Loc { base, off, size };
-                mem.retain(|m| !may_alias(alias, &m.loc, &l));
+                if !mem.is_empty() {
+                    let size = iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64);
+                    let (base, off) = decompose(f, dst, 0);
+                    let l = Loc { base, off, size };
+                    mem.retain(|m| !may_alias(alias, &m.loc, &l));
+                }
             }
             InstData::AtomicStore { addr, .. } | InstData::AtomicRmw { addr, .. } | InstData::AtomicCas { addr, .. } => {
-                let (base, off) = decompose(f, addr, 0);
-                let l = Loc { base, off, size: u64::MAX };
-                mem.retain(|m| (m.readonly || !alias.call_may_touch(&m.loc)) && !may_alias(alias, &m.loc, &l));
+                if !mem.is_empty() {
+                    let (base, off) = decompose(f, addr, 0);
+                    let l = Loc { base, off, size: u64::MAX };
+                    mem.retain(|m| (m.readonly || !alias.call_may_touch(&m.loc)) && !may_alias(alias, &m.loc, &l));
+                }
             }
             InstData::Call { .. } | InstData::CallIndirect { .. } => {
-                if cx.attrs.is_some() {
-                    mem.retain(|m| m.readonly || !alias.call_may_write(f, cx, inst, &m.loc));
-                } else {
-                    mem.retain(|m| m.readonly || !alias.call_may_touch(&m.loc));
+                if !mem.is_empty() {
+                    if cx.attrs.is_some() {
+                        mem.retain(|m| m.readonly || !alias.call_may_write(f, cx, inst, &m.loc));
+                    } else {
+                        mem.retain(|m| m.readonly || !alias.call_may_touch(&m.loc));
+                    }
                 }
             }
             InstData::AtomicLoad { .. } | InstData::Fence { .. } => {
-                mem.retain(|m| m.readonly || !alias.call_may_touch(&m.loc));
+                if !mem.is_empty() {
+                    mem.retain(|m| m.readonly || !alias.call_may_touch(&m.loc));
+                }
             }
             InstData::Brif { cond, then_dest, else_dest } => {
-                if let Some(t) = st.fact(cond, b) {
+                if st.fact_conditions & condition_bit(cond) != 0
+                    && let Some(t) = st.fact(cond, b)
+                {
                     f.insts[inst.index()] = InstData::Jump { dest: if t { then_dest } else { else_dest } };
                     changed = true;
                 }
             }
             _ => {}
         }
-        out.push(inst);
+        if dirty_out {
+            out.push(inst);
+        }
     }
-    insts.clear();
-    insts.extend_from_slice(out);
+    if dirty_out {
+        insts.clear();
+        insts.extend_from_slice(out);
+    }
     f.blocks[b.index()].insts = insts;
-    (changed, replaced)
+    changed
 }
 
 /// An integer load whose bytes are all known from wider or neighbouring
@@ -2042,7 +2431,7 @@ fn process_block(
 /// `trunc v`: an enum tag after the enum was moved) and reads that straddle
 /// two stores (`load.i64 p+4`) no longer go through memory, so a copy that
 /// is only read back this way is dead.
-fn forward_pieces(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mut Vec<Inst>) -> Option<Value> {
+fn forward_pieces(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mut SmallVec<[Inst; 8]>) -> Option<Value> {
     const MAX_PIECES: usize = 3;
     if !ty.is_int() || ty.bits() > 64 || mem.is_empty() {
         return None;
@@ -2069,7 +2458,7 @@ fn forward_pieces(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mu
     for (v, skip, at) in pieces {
         let vt = f.value_type(v);
         let mut x = v;
-        let emit = |f: &mut Function, out: &mut Vec<Inst>, d: InstData, ty: Type| {
+        let emit = |f: &mut Function, out: &mut SmallVec<[Inst; 8]>, d: InstData, ty: Type| {
             let (i, r) = make1(f, d, ty);
             out.push(i);
             r
@@ -2100,7 +2489,7 @@ fn forward_pieces(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mu
 /// Loads through a stored vector: a scalar load of one lane of a stored
 /// `v128` is that lane (`transmute::<_, [i32; 4]>(v)[2]`), and a `v128`
 /// load of two stored 8-byte constants is a vector constant.
-fn forward_vector(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mut Vec<Inst>) -> Option<Value> {
+fn forward_vector(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mut SmallVec<[Inst; 8]>) -> Option<Value> {
     if ty == Type::V128 {
         let half = |off: i64| {
             let m = mem.iter().rev().find(|m| m.loc.base == l.base && m.loc.off == off && m.loc.size == 8)?;

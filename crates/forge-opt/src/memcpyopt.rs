@@ -56,10 +56,15 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }) {
         return false;
     }
+    if f.slots.is_empty() {
+        let ana = crate::util::analyses_rpo(f);
+        let alias = AliasInfo::shared(f, ana.rpo(), cx, true);
+        return forward(f, cx, &alias, &ana);
+    }
     // Building in place first: forwarding would turn reads of the final
     // destination into reads of the temporary and keep it alive.
     let mut changed = merge_slots(f);
-    let ana = crate::util::analyses_dom(f);
+    let ana = crate::util::analyses_rpo(f);
     let mut alias = AliasInfo::shared(f, ana.rpo(), cx, !changed);
     if build_in_place(f, cx, &alias, &ana) {
         changed = true;
@@ -93,18 +98,23 @@ fn const_len(f: &Function, v: Value) -> Option<u64> {
 fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) -> bool {
     let cfg = &ana.cfg;
     let rpo = ana.rpo();
-    let mut end_facts: Vec<Option<Vec<Fact>>> = vec![None; f.blocks.len()];
+    let mut end_facts: Vec<SmallVec<[Fact; 4]>> = vec![SmallVec::new(); f.blocks.len()];
     let mut changed = false;
     for &b in rpo {
         let preds = cfg.preds(b);
-        let mut facts: Vec<Fact> = match preds {
-            [p] if *p != b => end_facts[p.index()].clone().unwrap_or_default(),
-            _ => Vec::new(),
+        let mut facts: SmallVec<[Fact; 4]> = match preds {
+            [p] if *p != b && !end_facts[p.index()].is_empty() => end_facts[p.index()].clone(),
+            _ => SmallVec::new(),
         };
         let mut idx = 0;
         while idx < f.blocks[b.index()].insts.len() {
             let i = f.blocks[b.index()].insts[idx];
-            match *f.inst(i) {
+            let d = f.inst(i);
+            if facts.is_empty() && !matches!(*d, InstData::MemOp { kind: MemOpKind::Copy, .. }) {
+                idx += 1;
+                continue;
+            }
+            match *d {
                 InstData::Load { ty, flags, addr, offset } if !facts.is_empty() && !flags.contains(MemFlags::VOLATILE) => {
                     let l = loc(f, addr, offset as i64, ty.bytes() as u64);
                     if let Some(fa) = facts.iter().find(|fa| fa.dst.covers(&l)) {
@@ -128,7 +138,8 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
                 InstData::MemOp { kind, args: [d, s, n] } => {
                     let len = const_len(f, n);
                     let dl = loc(f, d, 0, len.unwrap_or(u64::MAX));
-                    if kind == MemOpKind::Copy
+                    if !facts.is_empty()
+                        && kind == MemOpKind::Copy
                         && let Some(len) = len
                     {
                         let sl = loc(f, s, 0, len);
@@ -158,7 +169,9 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
                         }
                     }
                     // The destination changes.
-                    facts.retain(|fa| !alias.may_alias(&dl, &fa.dst) && !alias.may_alias(&dl, &fa.src_loc));
+                    if !facts.is_empty() {
+                        facts.retain(|fa| !alias.may_alias(&dl, &fa.dst) && !alias.may_alias(&dl, &fa.src_loc));
+                    }
                     if kind == MemOpKind::Copy
                         && let Some(len) = len
                         && let InstData::MemOp { args: [_, s, _], .. } = *f.inst(i)
@@ -184,7 +197,9 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
             }
             idx += 1;
         }
-        end_facts[b.index()] = Some(facts);
+        if !facts.is_empty() {
+            end_facts[b.index()] = facts;
+        }
     }
     changed
 }
@@ -261,7 +276,6 @@ fn source_kept(
 /// See the module docs ("build in place").
 fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) -> bool {
     let (escaped, slots) = (&alias.escaped, &alias.slot_of);
-    let dt = ana.dt();
     let ns = f.slots.len();
     // Per slot: the single copy out of it, and whether it is otherwise read;
     // the single bulk write into it.
@@ -318,7 +332,14 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
             }
         }
     }
+    if !(0..ns).any(|s| !bad.contains(s) && copy_out[s].is_some()) {
+        return false;
+    }
+    let ana_dom = crate::util::analyses_dom(f);
+    let dt = ana_dom.dt();
     let mut changed = false;
+    let mut fresh: Option<AliasInfo> = None;
+    let mut fresh_stale = false;
     for s in 0..ns {
         if bad.contains(s) {
             continue;
@@ -379,8 +400,11 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
                 // the copy's source. Recompute alias facts after rewrites
                 // that may have introduced addresses.
                 let src_loc = loc(f, ms, 0, mlen);
-                let fresh = changed.then(|| AliasInfo::compute_cx(f, cx));
-                let alias = fresh.as_ref().unwrap_or(alias);
+                let alias = if fresh_stale {
+                    fresh.get_or_insert_with(|| AliasInfo::compute_with_order_cx(f, ana.rpo(), Some(cx)))
+                } else {
+                    alias
+                };
                 if alias.may_alias(&dl, &src_loc)
                     || !source_kept(f, cx, alias, &ana.cfg, &slot_of, StackSlot(s as u32), &src_loc, (ob, k), (b, mpos))
                 {
@@ -396,6 +420,8 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
             // it: the 4 KB of stack scratch of every stable sort).
             f.blocks[b.index()].insts.retain(|&x| x != mc);
             changed = true;
+            fresh = None;
+            fresh_stale = true;
             continue;
         }
         stores.sort_unstable_by_key(|&(ci, k, ..)| (ci, k));
@@ -438,6 +464,8 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
         let pos = f.block_insts(b).iter().position(|&x| x == mc).unwrap();
         f.blocks[b.index()].insts.splice(pos..pos + 1, order);
         changed = true;
+        fresh = None;
+        fresh_stale = true;
     }
     changed
 }

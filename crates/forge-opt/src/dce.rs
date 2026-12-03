@@ -39,93 +39,243 @@ fn reader_call(f: &Function, decls: Option<&ModuleDecls>, b: Block, i: Inst) -> 
         && !matches!(f.block_insts(b), [.., c, t] if *c == i && matches!(f.inst(*t), InstData::Invoke { .. }))
 }
 
+#[derive(Default)]
+struct DceScratch {
+    arg_heads: Vec<usize>,
+    arg_lists: Vec<(ValueList, usize)>,
+    live_val: Vec<u64>,
+    live_inst: Vec<u64>,
+    work: Vec<Value>,
+}
+
+thread_local! {
+    static DCE_SCRATCH: std::cell::RefCell<DceScratch> = std::cell::RefCell::new(DceScratch::default());
+}
+
+fn recycle_scratch(sc: DceScratch) {
+    if sc.arg_heads.capacity() <= 1 << 16 && sc.arg_lists.capacity() <= 1 << 16 && sc.live_val.capacity() <= 1 << 16 && sc.live_inst.capacity() <= 1 << 16 && sc.work.capacity() <= 1 << 16 {
+        let _ = DCE_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
+    }
+}
+
+#[inline]
+fn reset_bits(v: &mut Vec<u64>, n: usize) {
+    v.clear();
+    v.resize(n.div_ceil(64), 0);
+}
+
+#[inline]
+fn insert_bit(v: &mut [u64], i: usize) -> bool {
+    let (w, b) = (i / 64, 1u64 << (i % 64));
+    let was = v[w] & b != 0;
+    v[w] |= b;
+    !was
+}
+
+#[inline]
+fn has_bit(v: &[u64], i: usize) -> bool {
+    v[i / 64] & (1u64 << (i % 64)) != 0
+}
+
 fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     if f.layout.len() == 1 && matches!(f.block_insts(entry), [t] if f.inst(*t).is_terminator()) {
         return false;
     }
+    let mut sc = DCE_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
     // For marking a live parameter, only the incoming argument lists matter.
     // Each head is a one-based index so that zero denotes an empty chain.
-    let mut arg_heads = SmallVec::<[usize; 8]>::new();
-    let mut arg_lists = SmallVec::<[(ValueList, usize); 8]>::new();
-    let mut live_val = BitSet::new(f.values.len());
-    let mut live_inst = BitSet::new(f.insts.len());
-    let mut work = SmallVec::<[Value; 16]>::new();
+    sc.arg_heads.clear();
+    sc.arg_lists.clear();
+    reset_bits(&mut sc.live_val, f.values.len());
+    reset_bits(&mut sc.live_inst, f.insts.len());
+    sc.work.clear();
 
     macro_rules! mark {
         ($v:expr) => {{
-            let v = f.resolve($v);
-            if live_val.insert(v.index()) {
-                work.push(v);
+            let v = $v;
+            if insert_bit(&mut sc.live_val, v.index()) {
+                sc.work.push(v);
             }
         }};
     }
 
-    let mut num_insts = 0;
+    macro_rules! mark_inst_args {
+        ($i:expr) => {{
+            match *f.inst($i) {
+                InstData::Iconst { .. }
+                | InstData::Fconst { .. }
+                | InstData::Vconst { .. }
+                | InstData::StackAddr { .. }
+                | InstData::SymbolAddr { .. }
+                | InstData::TlsAddr { .. }
+                | InstData::Trap { .. }
+                | InstData::LandingPad
+                | InstData::Fence { .. }
+                | InstData::VariadicStart => {}
+                InstData::Unary { arg, .. }
+                | InstData::Load { addr: arg, .. }
+                | InstData::AtomicLoad { addr: arg, .. }
+                | InstData::Splat { arg, .. } => mark!(arg),
+                InstData::Binary { args: [a, b2], .. }
+                | InstData::Icmp { args: [a, b2], .. }
+                | InstData::Fcmp { args: [a, b2], .. }
+                | InstData::Overflow { args: [a, b2], .. }
+                | InstData::Store { value: a, addr: b2, .. }
+                | InstData::AtomicStore { value: a, addr: b2, .. } => {
+                    mark!(a);
+                    mark!(b2);
+                }
+                InstData::Select { cond, args: [a, b2] } => {
+                    mark!(cond);
+                    mark!(a);
+                    mark!(b2);
+                }
+                InstData::Call { args, .. } => {
+                    for &a in f.list(args) {
+                        mark!(a);
+                    }
+                }
+                _ => f.for_each_arg($i, |a| mark!(a)),
+            }
+        }};
+    }
+
+    macro_rules! record_dest {
+        ($dest:expr) => {{
+            let dest = $dest;
+            if !dest.args.is_empty() {
+                if sc.arg_heads.is_empty() {
+                    sc.arg_heads.resize(f.blocks.len(), 0);
+                }
+                let head = &mut sc.arg_heads[dest.block.index()];
+                sc.arg_lists.push((dest.args, *head));
+                *head = sc.arg_lists.len();
+            }
+        }};
+    }
+
+    let mut num_insts = 0usize;
+    let mut live_inst_count = 0usize;
     let mut has_overflow = false;
     let mut has_params = false;
     for &b in &f.layout {
         let block = &f.blocks[b.index()];
         num_insts += block.insts.len();
         has_params |= b != entry && !block.params.is_empty();
-        for &i in &block.insts {
-            let d = f.inst(i);
-            if d.is_terminator() {
-                live_inst.insert(i.index());
-                f.for_each_dest(i, |dest| {
-                    if !dest.args.is_empty() {
-                        if arg_heads.is_empty() {
-                            arg_heads.resize(f.blocks.len(), 0);
+        let Some((&last, body)) = block.insts.split_last() else { continue };
+        for &i in body {
+            match *f.inst(i) {
+                InstData::Iconst { .. }
+                | InstData::Fconst { .. }
+                | InstData::Vconst { .. }
+                | InstData::Binary { .. }
+                | InstData::Unary { .. }
+                | InstData::Icmp { .. }
+                | InstData::Fcmp { .. }
+                | InstData::Select { .. }
+                | InstData::StackAddr { .. }
+                | InstData::SymbolAddr { .. }
+                | InstData::TlsAddr { .. } => {}
+                InstData::Load { flags, .. } if !flags.contains(MemFlags::VOLATILE) => {}
+                InstData::Overflow { .. } => has_overflow = true,
+                ref d if d.is_removable_if_unused() => {}
+                _ => {
+                    if !reader_call(f, decls, b, i) {
+                        if insert_bit(&mut sc.live_inst, i.index()) {
+                            live_inst_count += 1;
                         }
-                        let head = &mut arg_heads[dest.block.index()];
-                        arg_lists.push((dest.args, *head));
-                        *head = arg_lists.len();
+                        mark_inst_args!(i);
                     }
-                });
-                match *d {
-                    InstData::Brif { cond, .. } => mark!(cond),
-                    InstData::Switch { arg, .. } => mark!(arg),
-                    InstData::Return { args } => {
-                        for &v in f.list(args) {
-                            mark!(v);
-                        }
-                    }
-                    _ => {}
                 }
-            } else if d.is_removable_if_unused() {
-                has_overflow |= matches!(d, InstData::Overflow { .. });
-            } else if !reader_call(f, decls, b, i) {
-                live_inst.insert(i.index());
-                f.for_each_arg(i, |v| mark!(v));
+            }
+        }
+        let ld = f.inst(last);
+        match *ld {
+            InstData::Jump { dest } => {
+                if insert_bit(&mut sc.live_inst, last.index()) {
+                    live_inst_count += 1;
+                }
+                record_dest!(dest);
+            }
+            InstData::Brif { cond, then_dest, else_dest } => {
+                if insert_bit(&mut sc.live_inst, last.index()) {
+                    live_inst_count += 1;
+                }
+                record_dest!(then_dest);
+                record_dest!(else_dest);
+                mark!(cond);
+            }
+            InstData::Invoke { normal, unwind, .. } => {
+                if insert_bit(&mut sc.live_inst, last.index()) {
+                    live_inst_count += 1;
+                }
+                record_dest!(normal);
+                record_dest!(unwind);
+            }
+            InstData::Switch { arg, table } => {
+                if insert_bit(&mut sc.live_inst, last.index()) {
+                    live_inst_count += 1;
+                }
+                let sw = &f.switches[table.index()];
+                for &(_, bc) in &sw.cases {
+                    record_dest!(bc);
+                }
+                record_dest!(sw.default);
+                mark!(arg);
+            }
+            InstData::Return { args } => {
+                if insert_bit(&mut sc.live_inst, last.index()) {
+                    live_inst_count += 1;
+                }
+                for &v in f.list(args) {
+                    mark!(v);
+                }
+            }
+            InstData::Trap { .. } => {
+                if insert_bit(&mut sc.live_inst, last.index()) {
+                    live_inst_count += 1;
+                }
+            }
+            _ => {
+                if ld.is_removable_if_unused() {
+                    has_overflow |= matches!(ld, InstData::Overflow { .. });
+                } else if !reader_call(f, decls, b, last) {
+                    if insert_bit(&mut sc.live_inst, last.index()) {
+                        live_inst_count += 1;
+                    }
+                    mark_inst_args!(last);
+                }
             }
         }
     }
-    while let Some(v) = work.pop() {
+    while let Some(v) = sc.work.pop() {
         match f.values[v.index()].def {
             ValueDef::Result(i, _) => {
-                if live_inst.insert(i.index()) {
-                    f.for_each_arg(i, |a| mark!(a));
+                if insert_bit(&mut sc.live_inst, i.index()) {
+                    live_inst_count += 1;
+                    mark_inst_args!(i);
                 }
             }
             ValueDef::Param(b, idx) => {
-                let mut cursor = arg_heads.get(b.index()).copied().unwrap_or(0);
+                let mut cursor = sc.arg_heads.get(b.index()).copied().unwrap_or(0);
                 while cursor != 0 {
-                    let (args, next) = arg_lists[cursor - 1];
+                    let (args, next) = sc.arg_lists[cursor - 1];
                     if let Some(&a) = f.list(args).get(idx as usize) {
                         mark!(a);
                     }
                     cursor = next;
                 }
             }
-            ValueDef::Alias(_) => unreachable!(),
+            ValueDef::Alias(t) => mark!(t),
         }
     }
 
-    drop((arg_heads, arg_lists));
     // All marked instructions are placed (a root or the definition of a
     // live operand), and each placed instruction occurs exactly once.
-    let remove_insts = live_inst.count() != num_insts;
+    let remove_insts = live_inst_count != num_insts;
     if !remove_insts && !has_overflow && !has_params {
+        recycle_scratch(sc);
         return false;
     }
 
@@ -139,7 +289,7 @@ fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
         if remove_insts {
             let insts = &mut f.blocks[b.index()].insts;
             let n = insts.len();
-            insts.retain(|i| live_inst.contains(i.index()));
+            insts.retain(|i| has_bit(&sc.live_inst, i.index()));
             changed |= insts.len() != n;
         }
         // Overflow ops whose flag is dead become plain arithmetic.
@@ -147,7 +297,7 @@ fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
             for k in 0..f.blocks[b.index()].insts.len() {
                 let i = f.blocks[b.index()].insts[k];
                 if let InstData::Overflow { op, args } = *f.inst(i)
-                    && !live_val.contains(f.result(i, 1).index())
+                    && !has_bit(&sc.live_val, f.result(i, 1).index())
                 {
                     let bop = match op {
                         OverflowOp::Uadd | OverflowOp::Sadd => BinaryOp::Iadd,
@@ -164,14 +314,15 @@ fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
         }
         if b != entry {
             let params = &f.blocks[b.index()].params;
-            if params.iter().any(|p| !live_val.contains(p.index())) {
-                let keep: SmallVec<[bool; 8]> = params.iter().map(|p| live_val.contains(p.index())).collect();
+            if params.iter().any(|p| !has_bit(&sc.live_val, p.index())) {
+                let keep: SmallVec<[bool; 8]> = params.iter().map(|p| has_bit(&sc.live_val, p.index())).collect();
                 let edges = incoming.get_or_insert_with(|| incoming_edges(f));
                 remove_block_params(f, b, &keep, &edges[b.index()]);
                 changed = true;
             }
         }
     }
+    recycle_scratch(sc);
     if replaced {
         resolve_aliases(f);
     }

@@ -27,13 +27,14 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut need_full = false;
     let mut written_slots = BitSet::new(f.slots.len());
     let mut later: SmallVec<[Loc; 16]> = SmallVec::new();
-    for &b in &f.layout {
+    'scan: for &b in &f.layout {
         let insts = f.block_insts(b);
         let exits = matches!(insts.last().map(|&i| f.inst(i)), Some(InstData::Return { .. } | InstData::Trap { .. }));
         later.clear();
         for &i in insts.iter().rev() {
             let l = match *f.inst(i) {
                 InstData::Store { flags, addr, value, offset } if !flags.contains(MemFlags::VOLATILE) => {
+                    let mut cached_l: Option<Loc> = None;
                     if !may_half || !may_storeback {
                         let mut v = f.resolve(value);
                         if !may_half
@@ -48,18 +49,25 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                             while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
                                 v = f.resolve(arg);
                             }
-                            if let Some(&InstData::Load { ty, flags: lf, .. }) = f.value_inst_data(v)
+                            if let Some(&InstData::Load { ty, flags: lf, addr: la, offset: lo }) = f.value_inst_data(v)
                                 && !lf.contains(MemFlags::VOLATILE)
                                 && ty == f.value_type(value)
                             {
-                                may_storeback = true;
+                                let l = loc(f, addr, i64::from(offset), ty.bytes() as u64);
+                                cached_l = Some(l);
+                                if l.base != Base::Unknown && l == loc(f, la, i64::from(lo), ty.bytes() as u64) {
+                                    may_storeback = true;
+                                }
                             }
                         }
                     }
                     if need_full {
+                        if may_half && may_storeback {
+                            break 'scan;
+                        }
                         continue;
                     }
-                    loc(f, addr, i64::from(offset), f.value_type(value).bytes() as u64)
+                    cached_l.unwrap_or_else(|| loc(f, addr, i64::from(offset), f.value_type(value).bytes() as u64))
                 }
                 InstData::MemOp { args: [dst, _, len], .. } => {
                     if need_full {

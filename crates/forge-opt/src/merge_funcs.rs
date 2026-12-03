@@ -5,6 +5,7 @@
 //! constants or symbol addresses share one that takes them as arguments
 //! (`FORGE_NO_PARAM_MERGE=1` turns this off).
 use std::hash::{Hash, Hasher};
+use std::sync::{OnceLock, atomic::{AtomicUsize, Ordering}};
 
 use forge_ir::*;
 use rustc_hash::{FxHashMap, FxHasher};
@@ -811,36 +812,38 @@ impl Uses {
             })
             .collect();
         for (id, f) in m.defined_funcs() {
-            // Backends recognize a call immediately followed by a return.
-            // Conservatively keep void returns, which can discard a call result.
+            let cold_caller = cold_func[id.index()];
             for &b in &f.layout {
-                let [.., call, ret] = f.block_insts(b) else { continue };
-                if let InstData::Call { callee, .. } = *f.inst(*call)
+                let insts = f.block_insts(b);
+                // Backends recognize a call immediately followed by a return.
+                // Conservatively keep void returns, which can discard a call result.
+                if let [.., call, ret] = insts
+                    && let InstData::Call { callee, .. } = *f.inst(*call)
                     && let InstData::Return { args } = *f.inst(*ret)
                     && (f.list(args).is_empty() || f.inst_results(*call).eq(f.list(args).iter().copied()))
                     && callee.index() < n
                 {
                     u.tail_targets.insert(callee.index());
                 }
-            }
-            let cold_caller = cold_func[id.index()];
-            for (b, i) in f.layout_insts() {
-                let t = match *f.inst(i) {
-                    InstData::SymbolAddr { sym: Symbol::Func(t), .. } => {
-                        u.referenced.insert(t.index());
-                        t
-                    }
-                    InstData::Call { callee, .. } => {
-                        u.sites[callee.index()] += 1;
-                        if callee == id {
-                            u.calls_self.insert(id.index());
+                let warm_block = !cold_caller && !f.blocks[b.index()].cold;
+                for &i in insts {
+                    let t = match *f.inst(i) {
+                        InstData::SymbolAddr { sym: Symbol::Func(t), .. } => {
+                            u.referenced.insert(t.index());
+                            t
                         }
-                        callee
+                        InstData::Call { callee, .. } => {
+                            u.sites[callee.index()] += 1;
+                            if callee == id {
+                                u.calls_self.insert(id.index());
+                            }
+                            callee
+                        }
+                        _ => continue,
+                    };
+                    if warm_block && !cold_func[t.index()] {
+                        u.warm[t.index()] += 1;
                     }
-                    _ => continue,
-                };
-                if !cold_caller && !f.blocks[b.index()].cold && !cold_func[t.index()] {
-                    u.warm[t.index()] += 1;
                 }
             }
         }
@@ -870,35 +873,57 @@ impl Uses {
 /// in cold blocks or cold functions. Returns whether anything changed.
 fn merge_parameterized(m: &mut Module) -> bool {
     let uses = Uses::new(m);
-    let mut skels: Vec<(FuncId, Skeleton)> = Vec::new();
+    let candidates: Vec<_> = m
+        .defined_funcs()
+        .filter_map(|(id, f)| {
+            let decl = m.decls.func(id);
+            if decl.linkage != Linkage::Local
+                || (decl.name.starts_with("__forge_") && !decl.name.starts_with("__forge_cold_"))
+                || decl.name.starts_with("forge.")
+                || uses.warm[id.index()] != 0
+                || uses.calls_self.contains(id.index())
+                || Some(id) == m.decls.personality
+                || decl.name == "rust_eh_personality"
+                || f.insts.len() < MIN_PARAM_INSTS
+                || !f.locs.is_empty()
+                || decl.sig != f.sig
+                || f.sig.variadic_from.is_some()
+                || f.sig.call_conv != CallConv::default()
+                || f.sig.params.len() >= MAX_REG_ARGS
+                || f.entry_block().is_none()
+
+            {
+                return None;
+            }
+            Some((id, f, decl))
+        })
+        .collect();
+    if candidates.len() < 2 {
+        return false;
+    }
+    let build = |&(id, f, decl): &(FuncId, &Function, &FuncDecl)| (id, Skeleton::build(f, decl, None));
+    let threads = forge_ir::threads::limit().min(candidates.len() / 32).max(1);
+    let skels: Vec<_> = if threads > 1 {
+        let slots: Vec<_> = (0..candidates.len()).map(|_| OnceLock::new()).collect();
+        let next = AtomicUsize::new(0);
+        forge_ir::threads::run(threads, || {
+            loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(candidate) = candidates.get(index) else { break };
+                slots[index].get_or_init(|| build(candidate));
+            }
+        });
+        slots.into_iter().map(|slot| slot.into_inner().unwrap()).collect()
+    } else {
+        candidates.iter().map(build).collect()
+    };
     let mut buckets = Vec::<Vec<usize>>::new();
     let mut keys = FxHashMap::<u64, usize>::default();
-    for (id, f) in m.defined_funcs() {
-        let decl = m.decls.func(id);
-        if decl.linkage != Linkage::Local
-            || (decl.name.starts_with("__forge_") && !decl.name.starts_with("__forge_cold_"))
-            || decl.name.starts_with("forge.")
-            || uses.warm[id.index()] != 0
-            || uses.calls_self.contains(id.index())
-            || Some(id) == m.decls.personality
-            || decl.name == "rust_eh_personality"
-            || f.insts.len() < MIN_PARAM_INSTS
-            || !f.locs.is_empty()
-            || decl.sig != f.sig
-            || f.sig.variadic_from.is_some()
-            || f.sig.call_conv != CallConv::default()
-            || f.sig.params.len() >= MAX_REG_ARGS
-            || f.entry_block().is_none()
-        {
-            continue;
-        }
-        let sk = Skeleton::build(f, decl, None);
+    for (si, (_, sk)) in skels.iter().enumerate() {
         if sk.consts.is_empty() {
             continue;
         }
-        let si = skels.len();
         let h = sk.hash;
-        skels.push((id, sk));
         let k = *keys.entry(h).or_insert_with(|| {
             buckets.push(Vec::new());
             buckets.len() - 1
@@ -909,8 +934,8 @@ fn merge_parameterized(m: &mut Module) -> bool {
     // entry in `param_groups` is the list of const-slot indices that share one
     // extra parameter (identical constant tuple across all members of the group).
     type ParamPlan = (Vec<usize>, Vec<SmallVec<[usize; 2]>>);
-    let mut groups: Vec<ParamPlan> = Vec::new();
-    for bucket in buckets.iter().filter(|ids| ids.len() > 1) {
+    let match_bucket = |bucket: &[usize], m: &Module| {
+        let mut groups = Vec::<ParamPlan>::new();
         let mut done = vec![false; bucket.len()];
         for (k, &rep_si) in bucket.iter().enumerate() {
             if done[k] {
@@ -919,7 +944,7 @@ fn merge_parameterized(m: &mut Module) -> bool {
             let (rep, ref rep_sk) = skels[rep_si];
             let f = m.body(rep).unwrap();
             let r = m.decls.func(rep);
-            let size = f.num_live_insts();
+            let mut size = None;
             let nconsts = rep_sk.consts.len();
             let mut group_si = vec![rep_si];
             let mut group_ids = vec![rep];
@@ -985,7 +1010,7 @@ fn merge_parameterized(m: &mut Module) -> bool {
                 }
                 group_si.push(cand_si);
                 group_ids.push(cid);
-                let saved = uses.savings(&group_ids, size, param_slots.len());
+                let saved = uses.savings(&group_ids, *size.get_or_insert_with(|| f.num_live_insts()), param_slots.len());
                 if saved > best.0 {
                     best = (saved, group_si.len(), param_slots);
                 }
@@ -1000,12 +1025,34 @@ fn merge_parameterized(m: &mut Module) -> bool {
             }
             groups.push((group_si, param_slots));
         }
-    }
+        groups
+    };
+    let multi: Vec<_> = buckets.iter().filter(|bucket| bucket.len() > 1).collect();
+    let threads = forge_ir::threads::limit().min(multi.len() / 8).max(1);
+    let groups: Vec<_> = if threads > 1 {
+        let slots: Vec<_> = (0..multi.len()).map(|_| OnceLock::new()).collect();
+        let next = AtomicUsize::new(0);
+        let module: &Module = m;
+        forge_ir::threads::run(threads, || {
+            loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(bucket) = multi.get(index) else { break };
+                slots[index].get_or_init(|| match_bucket(bucket, module));
+            }
+        });
+        slots.into_iter().flat_map(|slot| slot.into_inner().unwrap()).collect()
+    } else {
+        multi.into_iter().flat_map(|bucket| match_bucket(bucket, m)).collect()
+    };
+    // A group that calls or passes the address of a claimed member waits for
+    // the next round, so the planned rewrites remain independent.
     let mut claimed = BitSet::new(m.decls.funcs.len());
     for si in groups.iter().flat_map(|(g, _)| g) {
         claimed.insert(skels[*si].0.index());
     }
     let mut changed = false;
+    let mut call_rewrites = FxHashMap::default();
+    let mut deferred_thunks = Vec::new();
     for (group_si, param_slots) in groups {
         let group: Vec<FuncId> = group_si.iter().map(|&si| skels[si].0).collect();
         let conflict = group_si.iter().any(|&si| {
@@ -1017,20 +1064,70 @@ fn merge_parameterized(m: &mut Module) -> bool {
                 })
         });
         if !conflict {
-            apply_parameterized(m, &group, &group_si, &skels, &param_slots, &uses.referenced);
+            prepare_parameterized(m, &group, &group_si, &skels, &param_slots, &uses.referenced, &mut call_rewrites, &mut deferred_thunks);
             changed = true;
         }
+    }
+    if !call_rewrites.is_empty() {
+        for f in m.bodies.iter_mut().flatten() {
+            for bi in 0..f.layout.len() {
+                let b = f.layout[bi];
+                if !f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::Call { callee, .. } if call_rewrites.contains_key(&callee))) {
+                    continue;
+                }
+                let old = std::mem::take(&mut f.blocks[b.index()].insts);
+                let mut new = Vec::with_capacity(old.len() + MAX_EXTRA);
+                for i in old {
+                    if let InstData::Call { callee, args: list } = *f.inst(i)
+                        && let Some((helper, extra_args)) = call_rewrites.get(&callee)
+                    {
+                        let mut vals: SmallVec<[Value; 8]> = f.list(list).into();
+                        for &(d, ty) in extra_args {
+                            let ni = f.make_inst(d, &[ty]);
+                            new.push(ni);
+                            vals.push(f.first_result(ni));
+                        }
+                        let list = f.make_list(&vals);
+                        *f.inst_mut(i) = InstData::Call { callee: *helper, args: list };
+                    }
+                    new.push(i);
+                }
+                f.blocks[b.index()].insts = new;
+            }
+        }
+    }
+    for (id, helper, extra_args, returns, fp16) in deferred_thunks {
+        let d = m.decls.func(id);
+        let mut thunk = Function::new(d.name.clone(), d.sig.clone());
+        thunk.aarch64_fp16 = fp16;
+        let b = thunk.append_block();
+        let mut vals: Vec<_> = d.sig.params.iter().map(|p| thunk.append_block_param(b, p.ty)).collect();
+        for &(a, ty) in &extra_args {
+            let i = thunk.make_inst(a, &[ty]);
+            thunk.append_inst(b, i);
+            vals.push(thunk.first_result(i));
+        }
+        let list = thunk.make_list(&vals);
+        let call = thunk.make_inst(InstData::Call { callee: helper, args: list }, &returns);
+        thunk.append_inst(b, call);
+        let vals: Vec<_> = thunk.inst_results(call).collect();
+        let list = thunk.make_list(&vals);
+        let ret = thunk.make_inst(InstData::Return { args: list }, &[]);
+        thunk.append_inst(b, ret);
+        m.define_func(id, thunk);
     }
     changed
 }
 
-fn apply_parameterized(
+fn prepare_parameterized(
     m: &mut Module,
     group: &[FuncId],
     group_si: &[usize],
     skels: &[(FuncId, Skeleton)],
     param_slots: &[SmallVec<[usize; 2]>],
     referenced: &BitSet,
+    call_rewrites: &mut FxHashMap<FuncId, (FuncId, SmallVec<[(InstData, Type); MAX_EXTRA]>)>,
+    deferred_thunks: &mut Vec<(FuncId, FuncId, SmallVec<[(InstData, Type); MAX_EXTRA]>, Vec<Type>, Option<bool>)>,
 ) {
     let rep = group[0];
     let rep_sk = &skels[group_si[0]].1;
@@ -1081,56 +1178,13 @@ fn apply_parameterized(
     let returns: Vec<_> = body.sig.returns.iter().map(|p| p.ty).collect();
     let fp16 = body.aarch64_fp16;
     m.define_func(helper, body);
-    let member: FxHashMap<FuncId, usize> = group.iter().enumerate().map(|(n, &id)| (id, n)).collect();
-    let is_member_call = |f: &Function, i: Inst| matches!(*f.inst(i), InstData::Call { callee, .. } if member.contains_key(&callee));
-    for f in m.bodies.iter_mut().flatten() {
-        for b in f.layout.clone() {
-            if !f.block_insts(b).iter().any(|&i| is_member_call(f, i)) {
-                continue;
-            }
-            let old = std::mem::take(&mut f.blocks[b.index()].insts);
-            let mut new = Vec::with_capacity(old.len() + MAX_EXTRA);
-            for i in old {
-                if let InstData::Call { callee, args: list } = *f.inst(i)
-                    && let Some(&n) = member.get(&callee)
-                {
-                    let mut vals: SmallVec<[Value; 8]> = f.list(list).into();
-                    for &(d, ty) in &args[n] {
-                        let ni = f.make_inst(d, &[ty]);
-                        new.push(ni);
-                        vals.push(f.first_result(ni));
-                    }
-                    let list = f.make_list(&vals);
-                    *f.inst_mut(i) = InstData::Call { callee: helper, args: list };
-                }
-                new.push(i);
-            }
-            f.blocks[b.index()].insts = new;
-        }
-    }
-    for (n, &id) in group.iter().enumerate() {
-        if !referenced.contains(id.index()) {
+    for (&id, extra_args) in group.iter().zip(args) {
+        if referenced.contains(id.index()) {
+            deferred_thunks.push((id, helper, extra_args.clone(), returns.clone(), fp16));
+        } else {
             m.bodies[id.index()] = None;
-            continue;
         }
-        let d = m.decls.func(id);
-        let mut thunk = Function::new(d.name.clone(), d.sig.clone());
-        thunk.aarch64_fp16 = fp16;
-        let b = thunk.append_block();
-        let mut vals: Vec<_> = d.sig.params.iter().map(|p| thunk.append_block_param(b, p.ty)).collect();
-        for &(a, ty) in &args[n] {
-            let i = thunk.make_inst(a, &[ty]);
-            thunk.append_inst(b, i);
-            vals.push(thunk.first_result(i));
-        }
-        let list = thunk.make_list(&vals);
-        let call = thunk.make_inst(InstData::Call { callee: helper, args: list }, &returns);
-        thunk.append_inst(b, call);
-        let vals: Vec<_> = thunk.inst_results(call).collect();
-        let list = thunk.make_list(&vals);
-        let ret = thunk.make_inst(InstData::Return { args: list }, &[]);
-        thunk.append_inst(b, ret);
-        m.define_func(id, thunk);
+        call_rewrites.insert(id, (helper, extra_args));
     }
 }
 

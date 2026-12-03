@@ -465,24 +465,80 @@ struct SpanWalk {
     /// Per block: the edges into it seen so far and their number (empty
     /// when no block but the entry has an `i64` param).
     edges: Vec<(u32, u32)>,
-    /// Per param: what those edges agree on.
-    joined: rustc_hash::FxHashMap<Value, Option<Span>>,
+    /// Per param (indexed by `Value::index()`): 0 = unseen, 1 = Some(span), 2 = None.
+    joined_state: Vec<u8>,
+    joined_val: Vec<Span>,
+    joined_dirty: Vec<u32>,
     entry: Option<Block>,
 }
 
+#[derive(Default)]
+struct AliasScratch {
+    taint_seen: Vec<bool>,
+    span_edges: Vec<(u32, u32)>,
+    joined_state: Vec<u8>,
+    joined_val: Vec<Span>,
+    joined_dirty: Vec<u32>,
+    slot_of: Vec<StackSlot>,
+    root: Vec<u32>,
+    taint: Vec<u32>,
+    spans: Spans,
+}
+
+thread_local! {
+    static ALIAS_SCRATCH: std::cell::RefCell<AliasScratch> = std::cell::RefCell::new(AliasScratch::default());
+}
+
 impl SpanWalk {
-    fn new(f: &Function, rpo: &[Block]) -> SpanWalk {
+    fn new(
+        f: &Function,
+        rpo: &[Block],
+        mut spans: Spans,
+        mut edges: Vec<(u32, u32)>,
+        mut joined_state: Vec<u8>,
+        mut joined_val: Vec<Span>,
+        mut joined_dirty: Vec<u32>,
+    ) -> SpanWalk {
         let entry = rpo.first().copied();
-        let mut edges: Vec<(u32, u32)> = Vec::new();
-        if rpo.iter().any(|&b| Self::carries(f, entry, b)) {
-            edges = vec![(0, 0); f.blocks.len()];
-            for &b in rpo {
-                if let Some(t) = f.terminator(b) {
-                    f.for_each_dest(t, |bc| edges[bc.block.index()].1 += 1);
-                }
+        spans.clear();
+        edges.clear();
+        for &idx in &joined_dirty {
+            if let Some(s) = joined_state.get_mut(idx as usize) {
+                *s = 0;
             }
         }
-        SpanWalk { spans: Spans::default(), edges, joined: rustc_hash::FxHashMap::default(), entry }
+        joined_dirty.clear();
+        if rpo.iter().any(|&b| Self::carries(f, entry, b)) {
+            edges.resize(f.blocks.len(), (0, 0));
+            for &b in rpo {
+                if let Some(t) = f.terminator(b) {
+                    match *f.inst(t) {
+                        InstData::Jump { dest } => edges[dest.block.index()].1 += 1,
+                        InstData::Brif { then_dest, else_dest, .. } => {
+                            edges[then_dest.block.index()].1 += 1;
+                            edges[else_dest.block.index()].1 += 1;
+                        }
+                        InstData::Invoke { normal, unwind, .. } => {
+                            edges[normal.block.index()].1 += 1;
+                            edges[unwind.block.index()].1 += 1;
+                        }
+                        InstData::Switch { table, .. } => {
+                            let sw = &f.switches[table.index()];
+                            for &(_, bc) in &sw.cases {
+                                edges[bc.block.index()].1 += 1;
+                            }
+                            edges[sw.default.block.index()].1 += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if joined_state.len() < f.values.len() {
+                joined_state.resize(f.values.len(), 0);
+                joined_val.resize(f.values.len(), (Base::Unknown, 0, 0));
+            }
+        }
+        SpanWalk { spans, edges, joined_state, joined_val, joined_dirty, entry }
     }
 
     #[inline]
@@ -493,6 +549,16 @@ impl SpanWalk {
     fn bound(f: &Function, v: Value) -> Option<i64> {
         let v = f.resolve(v);
         let m = match f.value_inst_data(v) {
+            None
+            | Some(
+                InstData::Call { .. }
+                | InstData::CallIndirect { .. }
+                | InstData::StackAddr { .. }
+                | InstData::SymbolAddr { .. }
+                | InstData::TlsAddr { .. }
+                | InstData::Overflow { .. },
+            ) => return None,
+            Some(&InstData::Load { flags, .. }) if !flags.contains(MemFlags::BOOL) => return None,
             Some(&InstData::Binary { op: BinaryOp::Imul, args: [x, y] }) => {
                 let (x, k) = match (iconst_of(f, x), iconst_of(f, y)) {
                     (_, Some((_, k))) => (x, k),
@@ -515,8 +581,8 @@ impl SpanWalk {
     fn block_start(&mut self, f: &Function, b: Block) {
         if !self.edges.is_empty() && self.edges[b.index()].0 == self.edges[b.index()].1 && Self::carries(f, self.entry, b) {
             for &p in f.block_params(b) {
-                if let Some(&Some(s)) = self.joined.get(&p) {
-                    self.spans.insert(p, s);
+                if self.joined_state[p.index()] == 1 {
+                    self.spans.insert(p, self.joined_val[p.index()]);
                 }
             }
         }
@@ -556,30 +622,52 @@ impl SpanWalk {
     }
 
     #[inline(always)]
-    fn block_end(&mut self, f: &Function, b: Block) {
+    fn edge_dest(&mut self, f: &Function, bc: BlockCall) {
         if self.edges.is_empty() {
             return;
         }
-        let Some(t) = f.terminator(b) else { return };
-        f.for_each_dest(t, |bc| {
-            self.edges[bc.block.index()].0 += 1;
-            if Some(bc.block) == self.entry {
-                return;
+        self.edges[bc.block.index()].0 += 1;
+        if Some(bc.block) == self.entry {
+            return;
+        }
+        let ps = f.block_params(bc.block);
+        if ps.is_empty() {
+            return;
+        }
+        for (k, &a) in f.list(bc.args).iter().enumerate() {
+            let Some(&p) = ps.get(k) else { continue };
+            let pi = p.index();
+            let st = self.joined_state[pi];
+            if st == 2 || f.value_type(p) != Type::I64 {
+                continue;
             }
-            for (k, &a) in f.list(bc.args).iter().enumerate() {
-                let Some(&p) = f.block_params(bc.block).get(k) else { continue };
-                if f.value_type(p) != Type::I64 || self.joined.get(&p) == Some(&None) {
-                    continue;
+            let s = span_of(f, &self.spans, a);
+            if st == 0 {
+                self.joined_dirty.push(pi as u32);
+                match s {
+                    Some(sp) => {
+                        self.joined_state[pi] = 1;
+                        self.joined_val[pi] = sp;
+                    }
+                    None => self.joined_state[pi] = 2,
                 }
-                let s = span_of(f, &self.spans, a);
-                let s = match (self.joined.get(&p), s) {
-                    (None, s) => s,
-                    (Some(&Some(x)), Some(y)) => Self::hull(x, y),
-                    _ => None,
-                };
-                self.joined.insert(p, s);
+            } else {
+                match s.and_then(|y| Self::hull(self.joined_val[pi], y)) {
+                    Some(sp) => self.joined_val[pi] = sp,
+                    None => self.joined_state[pi] = 2,
+                }
             }
-        });
+        }
+    }
+}
+
+#[inline(always)]
+fn res<const RESOLVED: bool>(f: &Function, v: Value) -> Value {
+    if RESOLVED {
+        debug_assert!(!matches!(f.values[v.index()].def, ValueDef::Alias(_)));
+        v
+    } else {
+        f.resolve(v)
     }
 }
 
@@ -604,12 +692,14 @@ struct RootWalk {
 
 impl RootWalk {
     /// `Err` holds the result when there is no walk to make.
-    fn new(f: &Function) -> Result<RootWalk, Vec<u32>> {
+    fn new(f: &Function, mut root: Vec<u32>) -> Result<RootWalk, Vec<u32>> {
         // (`root_of` reads a missing entry as `ROOT_NONE`.)
         if f.noalias_args.is_empty() {
-            return Err(Vec::new());
+            root.clear();
+            return Err(root);
         }
-        let mut root = vec![ROOT_NONE; f.values.len()];
+        root.clear();
+        root.resize(f.values.len(), ROOT_NONE);
         let Some(entry) = f.entry_block() else { return Err(root) };
         let params = f.block_params(entry);
         for &i in &f.noalias_args {
@@ -629,25 +719,25 @@ impl RootWalk {
 
     /// The root of the result of `d`, if it is pointer arithmetic.
     #[inline(always)]
-    fn of(f: &Function, root: &[u32], d: &InstData) -> Option<u32> {
+    fn of<const RESOLVED: bool>(f: &Function, root: &[u32], d: &InstData) -> Option<u32> {
         Some(match *d {
-            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => root[f.resolve(arg).index()],
+            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => root[res::<RESOLVED>(f, arg).index()],
             InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
-                let (rx, ry) = (root[f.resolve(x).index()], root[f.resolve(y).index()]);
+                let (rx, ry) = (root[res::<RESOLVED>(f, x).index()], root[res::<RESOLVED>(f, y).index()]);
                 match (rx, ry) {
                     (ROOT_NONE, r) | (r, ROOT_NONE) => r,
                     _ => ROOT_MIXED,
                 }
             }
             InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
-                if root[f.resolve(y).index()] == ROOT_NONE {
-                    root[f.resolve(x).index()]
+                if root[res::<RESOLVED>(f, y).index()] == ROOT_NONE {
+                    root[res::<RESOLVED>(f, x).index()]
                 } else {
                     ROOT_MIXED
                 }
             }
             InstData::Select { args: [x, y], .. } => {
-                let (rx, ry) = (root[f.resolve(x).index()], root[f.resolve(y).index()]);
+                let (rx, ry) = (root[res::<RESOLVED>(f, x).index()], root[res::<RESOLVED>(f, y).index()]);
                 if rx == ROOT_NONE || ry == ROOT_NONE { if rx == ry { ROOT_NONE } else { ROOT_MIXED } } else { Self::join(rx, ry) }
             }
             _ => return None,
@@ -655,8 +745,8 @@ impl RootWalk {
     }
 
     #[inline(always)]
-    fn inst(&mut self, f: &Function, i: Inst, d: &InstData) {
-        let Some(r) = Self::of(f, &self.root, d) else { return };
+    fn inst<const RESOLVED: bool>(&mut self, f: &Function, i: Inst, d: &InstData) {
+        let Some(r) = Self::of::<RESOLVED>(f, &self.root, d) else { return };
         let v = f.first_result(i);
         let root = &mut self.root;
         if r != root[v.index()] && root[v.index()] != ROOT_MIXED {
@@ -667,26 +757,33 @@ impl RootWalk {
 
     /// Block params: all incoming arguments must agree.
     #[inline(always)]
-    fn block_end(&mut self, f: &Function, b: Block) {
-        let Some(t) = f.terminator(b) else { return };
-        f.for_each_dest(t, |bc| {
-            for (k, &a) in f.list(bc.args).iter().enumerate() {
-                let pv = f.block_params(bc.block)[k];
-                let ra = self.root[f.resolve(a).index()];
-                let cur = self.root[pv.index()];
-                self.rooted |= (cur & ra) != ROOT_NONE;
-                if cur == ROOT_MIXED || ra == cur {
-                    continue;
-                }
-                self.root[pv.index()] = if cur == ROOT_NONE { ra } else { ROOT_MIXED };
-                self.changed = true;
-                self.param_changed = true;
+    fn edge_dest<const RESOLVED: bool>(&mut self, f: &Function, bc: BlockCall) {
+        if bc.args.is_empty() {
+            return;
+        }
+        let ps = f.block_params(bc.block);
+        for (k, &a) in f.list(bc.args).iter().enumerate() {
+            let pv = ps[k];
+            let ra = self.root[res::<RESOLVED>(f, a).index()];
+            let cur = self.root[pv.index()];
+            self.rooted |= (cur & ra) != ROOT_NONE;
+            if cur == ROOT_MIXED || ra == cur {
+                continue;
             }
-        });
+            self.root[pv.index()] = if cur == ROOT_NONE { ra } else { ROOT_MIXED };
+            self.changed = true;
+            self.param_changed = true;
+        }
+    }
+
+    #[inline(always)]
+    fn block_end<const RESOLVED: bool>(&mut self, f: &Function, b: Block) {
+        let Some(t) = f.terminator(b) else { return };
+        f.for_each_dest(t, |bc| self.edge_dest::<RESOLVED>(f, *bc));
     }
 
     /// The rounds after the first one (made by the caller), and the result.
-    fn finish(mut self, f: &Function, rpo: &[Block]) -> Vec<u32> {
+    fn finish<const RESOLVED: bool>(mut self, f: &Function, rpo: &[Block]) -> Vec<u32> {
         let mut converged = false;
         for round in 0..8 {
             if round > 0 {
@@ -694,9 +791,9 @@ impl RootWalk {
                 self.param_changed = false;
                 for &b in rpo {
                     for &i in f.block_insts(b) {
-                        self.inst(f, i, f.inst(i));
+                        self.inst::<RESOLVED>(f, i, f.inst(i));
                     }
-                    self.block_end(f, b);
+                    self.block_end::<RESOLVED>(f, b);
                 }
             }
             if !self.changed || !self.param_changed {
@@ -720,7 +817,7 @@ impl RootWalk {
                 f.for_each_dest(t, |bc| {
                     for (k, &a) in f.list(bc.args).iter().enumerate() {
                         let pv = f.block_params(bc.block)[k];
-                        if root[pv.index()] != ROOT_NONE && root[pv.index()] != ROOT_MIXED && root[f.resolve(a).index()] == ROOT_NONE {
+                        if root[pv.index()] != ROOT_NONE && root[pv.index()] != ROOT_MIXED && root[res::<RESOLVED>(f, a).index()] == ROOT_NONE {
                             root[pv.index()] = ROOT_MIXED;
                             mixed_any = true;
                         }
@@ -734,7 +831,7 @@ impl RootWalk {
                 let mut changed = false;
                 for &b in rpo {
                     for &i in f.block_insts(b) {
-                        let Some(r) = Self::of(f, &root, f.inst(i)) else { continue };
+                        let Some(r) = Self::of::<RESOLVED>(f, &root, f.inst(i)) else { continue };
                         let v = f.first_result(i);
                         if r == ROOT_MIXED && root[v.index()] != ROOT_MIXED {
                             root[v.index()] = ROOT_MIXED;
@@ -745,7 +842,7 @@ impl RootWalk {
                         f.for_each_dest(t, |bc| {
                             for (k, &a) in f.list(bc.args).iter().enumerate() {
                                 let pv = f.block_params(bc.block)[k];
-                                if root[f.resolve(a).index()] == ROOT_MIXED && root[pv.index()] != ROOT_MIXED {
+                                if root[res::<RESOLVED>(f, a).index()] == ROOT_MIXED && root[pv.index()] != ROOT_MIXED {
                                     root[pv.index()] = ROOT_MIXED;
                                     changed = true;
                                 }
@@ -791,10 +888,20 @@ struct TaintWalk<'a> {
 
 impl<'a> TaintWalk<'a> {
     /// `Err` holds the result when there is no walk to make.
-    fn new(f: &Function, rpo: &[Block], cx: Option<&'a crate::PassCtx<'a>>) -> Result<TaintWalk<'a>, (Vec<u32>, u32)> {
-        let Some(&entry) = rpo.first() else { return Err((Vec::new(), u32::MAX)) };
+    fn new(
+        f: &Function,
+        rpo: &[Block],
+        cx: Option<&'a crate::PassCtx<'a>>,
+        mut taint: Vec<u32>,
+        mut seen: Vec<bool>,
+    ) -> Result<TaintWalk<'a>, (Vec<u32>, u32, Vec<bool>)> {
+        let Some(&entry) = rpo.first() else {
+            taint.clear();
+            return Err((taint, u32::MAX, seen));
+        };
         let params = f.block_params(entry);
-        let mut taint = vec![0u32; f.values.len()];
+        taint.clear();
+        taint.resize(f.values.len(), 0u32);
         let mut active = 0u32;
         for (k, &i) in f.noalias_args.iter().enumerate().take(32) {
             if let Some(&p) = params.get(i as usize) {
@@ -803,9 +910,12 @@ impl<'a> TaintWalk<'a> {
             }
         }
         if active == 0 {
-            return Err((Vec::new(), u32::MAX));
+            taint.clear();
+            return Err((taint, u32::MAX, seen));
         }
-        Ok(TaintWalk { cx, taint, active, seen: vec![false; f.blocks.len()], captured: 0, again: false })
+        seen.clear();
+        seen.resize(f.blocks.len(), false);
+        Ok(TaintWalk { cx, taint, active, seen, captured: 0, again: false })
     }
 
     #[inline(always)]
@@ -814,13 +924,26 @@ impl<'a> TaintWalk<'a> {
     }
 
     #[inline(always)]
-    fn inst(&mut self, f: &Function, i: Inst, d: &InstData) {
+    fn inst<const RESOLVED: bool>(&mut self, f: &Function, i: Inst, d: &InstData) {
         let cx = self.cx;
         let taint = &mut self.taint;
         let captured = &mut self.captured;
-        let t = |taint: &[u32], v: Value| taint[f.resolve(v).index()];
+        let t = |taint: &[u32], v: Value| taint[res::<RESOLVED>(f, v).index()];
         match *d {
-            InstData::Load { .. } | InstData::AtomicLoad { .. } | InstData::Icmp { .. } | InstData::Fcmp { .. } => {}
+            InstData::Iconst { .. }
+            | InstData::Fconst { .. }
+            | InstData::Vconst { .. }
+            | InstData::StackAddr { .. }
+            | InstData::SymbolAddr { .. }
+            | InstData::TlsAddr { .. }
+            | InstData::VariadicStart
+            | InstData::LandingPad
+            | InstData::Fence { .. }
+            | InstData::Trap { .. }
+            | InstData::Load { .. }
+            | InstData::AtomicLoad { .. }
+            | InstData::Icmp { .. }
+            | InstData::Fcmp { .. } => {}
             InstData::Store { value, .. } | InstData::AtomicStore { value, .. } | InstData::AtomicRmw { value, .. } => *captured |= t(taint, value),
             InstData::AtomicCas { expected, replacement, .. } => *captured |= t(taint, expected) | t(taint, replacement),
             InstData::MemOp { kind, args: [_, src, len] } => {
@@ -855,7 +978,7 @@ impl<'a> TaintWalk<'a> {
                 f.for_each_dest(i, |bc| {
                     let ps = f.block_params(bc.block);
                     for (k, &a) in f.list(bc.args).iter().enumerate() {
-                        let ta = taint[f.resolve(a).index()];
+                        let ta = taint[res::<RESOLVED>(f, a).index()];
                         let Some(&pv) = ps.get(k) else { continue };
                         if ta & !taint[pv.index()] != 0 {
                             taint[pv.index()] |= ta;
@@ -866,17 +989,34 @@ impl<'a> TaintWalk<'a> {
                     }
                 });
             }
+            InstData::Unary { arg, .. } => {
+                let ta = taint[res::<RESOLVED>(f, arg).index()];
+                if ta != 0 {
+                    taint[f.first_result(i).index()] |= ta;
+                }
+            }
+            InstData::Binary { args: [a, b], .. } => {
+                let ta = taint[res::<RESOLVED>(f, a).index()] | taint[res::<RESOLVED>(f, b).index()];
+                if ta != 0 {
+                    taint[f.first_result(i).index()] |= ta;
+                }
+            }
+            InstData::Select { cond, args: [a, b] } => {
+                let ta = taint[res::<RESOLVED>(f, cond).index()] | taint[res::<RESOLVED>(f, a).index()] | taint[res::<RESOLVED>(f, b).index()];
+                if ta != 0 {
+                    taint[f.first_result(i).index()] |= ta;
+                }
+            }
+            InstData::Return { .. } => {}
             _ => {
                 if f.num_results(i) == 0 {
                     // Any other consumer (a return aside: nothing
                     // runs after it) is taken to keep the value.
-                    if !matches!(*d, InstData::Return { .. }) {
-                        f.for_each_arg(i, |v| *captured |= taint[f.resolve(v).index()]);
-                    }
+                    f.for_each_arg(i, |v| *captured |= taint[res::<RESOLVED>(f, v).index()]);
                     return;
                 }
                 let mut ta = 0;
-                f.for_each_arg(i, |v| ta |= taint[f.resolve(v).index()]);
+                f.for_each_arg(i, |v| ta |= taint[res::<RESOLVED>(f, v).index()]);
                 if ta != 0 {
                     for r in f.inst_results(i) {
                         taint[r.index()] |= ta;
@@ -887,32 +1027,32 @@ impl<'a> TaintWalk<'a> {
     }
 
     /// The rounds after the first one (made by the caller), and the result.
-    fn finish(mut self, f: &Function, rpo: &[Block]) -> (Vec<u32>, u32) {
+    fn finish<const RESOLVED: bool>(mut self, f: &Function, rpo: &[Block]) -> (Vec<u32>, u32, Vec<bool>) {
         for round in 0.. {
             if round == 8 {
-                return (Vec::new(), u32::MAX);
+                return (Vec::new(), u32::MAX, self.seen);
             }
             if round > 0 {
                 self.again = false;
                 self.captured = 0;
-                self.seen.iter_mut().for_each(|s| *s = false);
+                self.seen.fill(false);
                 for &b in rpo {
                     self.block_start(b);
                     for &i in f.block_insts(b) {
-                        self.inst(f, i, f.inst(i));
+                        self.inst::<RESOLVED>(f, i, f.inst(i));
                     }
                 }
             }
             // Only an uncaptured parameter's bit is queried. Taint grows
             // monotonically, so later rounds cannot make one private again.
             if self.captured == self.active {
-                return (Vec::new(), u32::MAX);
+                return (Vec::new(), u32::MAX, self.seen);
             }
             if !self.again {
                 break;
             }
         }
-        (self.taint, self.captured)
+        (self.taint, self.captured, self.seen)
     }
 }
 
@@ -1027,7 +1167,17 @@ fn slot_objects(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (Ve
                 }
                 // Two addresses of one object compare by their offsets.
                 InstData::Icmp { args: [x, y], .. } if of(x) == of(y) => {}
-                InstData::Load { .. } | InstData::AtomicLoad { .. } => {}
+                InstData::Iconst { .. }
+            | InstData::Fconst { .. }
+            | InstData::Vconst { .. }
+            | InstData::SymbolAddr { .. }
+            | InstData::TlsAddr { .. }
+            | InstData::VariadicStart
+            | InstData::LandingPad
+            | InstData::Fence { .. }
+            | InstData::Trap { .. }
+            | InstData::Load { .. }
+            | InstData::AtomicLoad { .. } => {}
                 InstData::Store { value, .. } | InstData::AtomicStore { value, .. } | InstData::AtomicRmw { value, .. } => cap(of(value)),
                 InstData::AtomicCas { expected, replacement, .. } => {
                     cap(of(expected));
@@ -1086,12 +1236,12 @@ fn slot_objects(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (Ve
 /// are the same with and without function attributes (`cx`). Which slots
 /// are captured is only worked out with `captures`.
 fn slot_facts(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>, captures: bool) -> SlotFacts {
-    let mut w = SlotWalk::new(f, cx);
+    let mut w = SlotWalk::new(f, cx, Vec::new());
     if w.walks() {
         for &b in rpo {
             w.block_start(f, b);
             for &i in f.block_insts(b) {
-                w.inst(f, rpo, b, i, f.inst(i));
+                w.inst::<false>(f, rpo, b, i, f.inst(i));
             }
         }
     }
@@ -1121,16 +1271,21 @@ struct SlotWalk<'a> {
 }
 
 impl<'a> SlotWalk<'a> {
-    fn new(f: &Function, cx: Option<&'a crate::PassCtx<'a>>) -> SlotWalk<'a> {
+    fn new(f: &Function, cx: Option<&'a crate::PassCtx<'a>>, mut slot_of: Vec<StackSlot>) -> SlotWalk<'a> {
+        let has_slots = !f.slots.is_empty();
+        slot_of.clear();
+        if has_slots {
+            slot_of.resize(f.values.len(), StackSlot::INVALID);
+        }
         SlotWalk {
             cx,
             escaped: BitSet::new(f.slots.len()),
             captured: BitSet::new(f.slots.len()),
             soft: BitSet::new(f.slots.len()),
-            slot_of: vec![StackSlot::INVALID; f.values.len()],
+            slot_of,
             fresh: Vec::new(),
             seq: Vec::new(),
-            has_slots: !f.slots.is_empty(),
+            has_slots,
             n: 0,
             walked: 0,
         }
@@ -1180,7 +1335,7 @@ impl<'a> SlotWalk<'a> {
     }
 
     #[inline(always)]
-    fn inst(&mut self, f: &Function, rpo: &[Block], b: Block, i: Inst, d: &InstData) {
+    fn inst<const RESOLVED: bool>(&mut self, f: &Function, rpo: &[Block], b: Block, i: Inst, d: &InstData) {
         self.n += 1;
         let n = self.n;
         if !self.seq.is_empty() {
@@ -1205,7 +1360,7 @@ impl<'a> SlotWalk<'a> {
         let SlotWalk { cx, escaped, captured, soft, slot_of, fresh, seq, walked, .. } = self;
         let cx = *cx;
         let derived = |slot_of: &[StackSlot], v: Value| -> Option<StackSlot> {
-            let s = slot_of[f.resolve(v).index()];
+            let s = slot_of[res::<RESOLVED>(f, v).index()];
             s.is_valid().then_some(s)
         };
         let mut esc = |slot_of: &[StackSlot], v: Value| {
@@ -1266,7 +1421,17 @@ impl<'a> SlotWalk<'a> {
                     }
                 }
             }
-            InstData::Load { .. } | InstData::AtomicLoad { .. } => {}
+            InstData::Iconst { .. }
+            | InstData::Fconst { .. }
+            | InstData::Vconst { .. }
+            | InstData::SymbolAddr { .. }
+            | InstData::TlsAddr { .. }
+            | InstData::VariadicStart
+            | InstData::LandingPad
+            | InstData::Fence { .. }
+            | InstData::Trap { .. }
+            | InstData::Load { .. }
+            | InstData::AtomicLoad { .. } => {}
             InstData::Store { value, .. } | InstData::AtomicStore { value, .. } => esc(slot_of, value),
             InstData::AtomicRmw { value, .. } => esc(slot_of, value),
             InstData::AtomicCas { expected, replacement, .. } => {
@@ -1274,13 +1439,67 @@ impl<'a> SlotWalk<'a> {
                 esc(slot_of, replacement);
             }
             InstData::MemOp { args, .. } => esc(slot_of, args[2]),
-            InstData::Unary { op: UnaryOp::NonNull, .. }
-            | InstData::Select { .. }
-            | InstData::Icmp { .. }
-            | InstData::Jump { .. }
-            | InstData::Brif { .. }
-            | InstData::Switch { .. }
-            | InstData::Invoke { .. } => f.for_each_arg(i, |v| {
+            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
+                if let Some(s) = derived(slot_of, arg) {
+                    escaped.insert(s.index());
+                    soft.insert(s.index());
+                }
+            }
+            InstData::Unary { arg, .. } => esc(slot_of, arg),
+            InstData::Icmp { args: [a, b2], .. } => {
+                if let Some(s) = derived(slot_of, a) {
+                    escaped.insert(s.index());
+                    soft.insert(s.index());
+                }
+                if let Some(s) = derived(slot_of, b2) {
+                    escaped.insert(s.index());
+                    soft.insert(s.index());
+                }
+            }
+            InstData::Binary { args: [a, b2], .. } | InstData::Overflow { args: [a, b2], .. } => {
+                esc(slot_of, a);
+                esc(slot_of, b2);
+            }
+            InstData::Select { cond, args: [a, b2] } => {
+                for v in [cond, a, b2] {
+                    if let Some(s) = derived(slot_of, v) {
+                        escaped.insert(s.index());
+                        soft.insert(s.index());
+                    }
+                }
+            }
+            InstData::Jump { dest } => {
+                for &v in f.list(dest.args) {
+                    if let Some(s) = derived(slot_of, v) {
+                        escaped.insert(s.index());
+                        soft.insert(s.index());
+                    }
+                }
+            }
+            InstData::Brif { cond, then_dest, else_dest } => {
+                if let Some(s) = derived(slot_of, cond) {
+                    escaped.insert(s.index());
+                    soft.insert(s.index());
+                }
+                for &v in f.list(then_dest.args) {
+                    if let Some(s) = derived(slot_of, v) {
+                        escaped.insert(s.index());
+                        soft.insert(s.index());
+                    }
+                }
+                for &v in f.list(else_dest.args) {
+                    if let Some(s) = derived(slot_of, v) {
+                        escaped.insert(s.index());
+                        soft.insert(s.index());
+                    }
+                }
+            }
+            InstData::Return { args } => {
+                for &v in f.list(args) {
+                    esc(slot_of, v);
+                }
+            }
+            InstData::Switch { .. } | InstData::Invoke { .. } => f.for_each_arg(i, |v| {
                 if let Some(s) = derived(slot_of, v) {
                     escaped.insert(s.index());
                     soft.insert(s.index());
@@ -1343,6 +1562,27 @@ pub struct AliasInfo {
     lb: LowerBounds,
 }
 
+impl Drop for AliasInfo {
+    fn drop(&mut self) {
+        let _ = ALIAS_SCRATCH.try_with(|s| {
+            if let Ok(mut sc) = s.try_borrow_mut() {
+                if self.slot_of.capacity() > sc.slot_of.capacity() && self.slot_of.capacity() <= 65536 {
+                    sc.slot_of = std::mem::take(&mut self.slot_of);
+                }
+                if self.root.capacity() > sc.root.capacity() && self.root.capacity() <= 65536 {
+                    sc.root = std::mem::take(&mut self.root);
+                }
+                if self.taint.capacity() > sc.taint.capacity() && self.taint.capacity() <= 65536 {
+                    sc.taint = std::mem::take(&mut self.taint);
+                }
+                if self.spans.capacity() > sc.spans.capacity() && self.spans.capacity() <= 4096 {
+                    sc.spans = std::mem::take(&mut self.spans);
+                }
+            }
+        });
+    }
+}
+
 thread_local! {
     /// The facts (with function attributes) of the function the pipeline
     /// is running on this thread, while they hold: `None` unless one of
@@ -1398,15 +1638,15 @@ impl AliasInfo {
                 if let Some(slot) = &mut *c {
                     *slot = None;
                 }
-                return std::rc::Rc::new(Self::compute_with_order_cx(f, rpo, Some(cx)));
+                return std::rc::Rc::new(Self::compute_lb::<true>(f, rpo, Some(cx), false));
             }
             if let Some(Some(a)) = &*c {
                 if crate::options().verify_each {
-                    assert!(**a == Self::compute_with_order_cx(f, rpo, Some(cx)), "forge-opt: stale shared alias facts of {}", f.name);
+                    assert!(**a == Self::compute_lb::<false>(f, rpo, Some(cx), false), "forge-opt: stale shared alias facts of {}", f.name);
                 }
                 return a.clone();
             }
-            let a = std::rc::Rc::new(Self::compute_with_order_cx(f, rpo, Some(cx)));
+            let a = std::rc::Rc::new(Self::compute_lb::<true>(f, rpo, Some(cx), false));
             if let Some(slot) = &mut *c {
                 *slot = Some(a.clone());
             }
@@ -1452,7 +1692,7 @@ impl AliasInfo {
     }
 
     pub fn compute_with_order_cx(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> AliasInfo {
-        Self::compute_lb(f, rpo, cx, false)
+        Self::compute_lb::<false>(f, rpo, cx, false)
     }
 
     /// [`Self::compute_cx`] with the lower bounds of loop pointers (see
@@ -1462,65 +1702,221 @@ impl AliasInfo {
     /// analysis (`FORGE_ALIAS_LB_EAGER=1` computes them for every pass).
     pub fn compute_with_lower_bounds(f: &Function, cx: &crate::PassCtx) -> AliasInfo {
         let ana = crate::util::analyses_rpo(f);
-        let lb = crate::options().alias_lb_eager || has_loop_pointer(f, ana.rpo());
-        Self::compute_lb(f, ana.rpo(), Some(cx), lb)
+        Self::compute_with_lower_bounds_rpo(f, ana.rpo(), cx)
     }
 
-    fn compute_lb(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>, lb: bool) -> AliasInfo {
+    pub fn compute_with_lower_bounds_rpo(f: &Function, rpo: &[Block], cx: &crate::PassCtx) -> AliasInfo {
+        let lb = crate::options().alias_lb_eager || has_loop_pointer(f, rpo);
+        Self::compute_lb::<true>(f, rpo, Some(cx), lb)
+    }
+
+    fn compute_lb<const RESOLVED: bool>(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>, lb: bool) -> AliasInfo {
         let cx = cx.filter(|c| c.attrs.is_some());
+        let mut scratch = ALIAS_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
         // The first walks of `slot_facts`, `RootWalk`, `TaintWalk` and
         // `SpanWalk` are made as one: each instruction is read once.
-        let mut slots = SlotWalk::new(f, cx);
+        let mut slots = SlotWalk::new(f, cx, std::mem::take(&mut scratch.slot_of));
         let slot_walk = slots.walks();
-        let mut roots = RootWalk::new(f);
-        let mut taint = if f.noalias_args.is_empty() { Err((Vec::new(), u32::MAX)) } else { TaintWalk::new(f, rpo, cx) };
-        let mut span = SpanWalk::new(f, rpo);
-        for &b in rpo {
-            if slot_walk {
-                slots.block_start(f, b);
-            }
-            if let Ok(t) = &mut taint {
-                t.block_start(b);
-            }
-            span.block_start(f, b);
-            for &i in f.block_insts(b) {
-                let d = f.inst(i);
+        let has_slots = slots.has_slots;
+        let mut roots = RootWalk::new(f, std::mem::take(&mut scratch.root));
+        let mut taint = if f.noalias_args.is_empty() {
+            scratch.taint.clear();
+            Err((std::mem::take(&mut scratch.taint), u32::MAX, std::mem::take(&mut scratch.taint_seen)))
+        } else {
+            TaintWalk::new(
+                f,
+                rpo,
+                cx,
+                std::mem::take(&mut scratch.taint),
+                std::mem::take(&mut scratch.taint_seen),
+            )
+        };
+        let mut span = SpanWalk::new(
+            f,
+            rpo,
+            std::mem::take(&mut scratch.spans),
+            std::mem::take(&mut scratch.span_edges),
+            std::mem::take(&mut scratch.joined_state),
+            std::mem::take(&mut scratch.joined_val),
+            std::mem::take(&mut scratch.joined_dirty),
+        );
+        let has_span_edges = !span.edges.is_empty();
+        if !has_slots && roots.is_err() && taint.is_err() {
+            for &b in rpo {
                 if slot_walk {
-                    slots.inst(f, rpo, b, i, d);
+                    slots.block_start(f, b);
                 }
-                if let Ok(r) = &mut roots {
-                    r.inst(f, i, d);
+                if has_span_edges {
+                    span.block_start(f, b);
                 }
-                if let Ok(t) = &mut taint {
-                    t.inst(f, i, d);
-                    // Every param is kept: so much for the taints (see
-                    // `TaintWalk::finish`), the rest of the walk is moot.
-                    if t.captured == t.active {
-                        taint = Err((Vec::new(), u32::MAX));
+                for &i in f.block_insts(b) {
+                    let d = f.inst(i);
+                    if slot_walk {
+                        if !slots.seq.is_empty() || matches!(*d, InstData::Call { .. }) {
+                            slots.inst::<RESOLVED>(f, rpo, b, i, d);
+                        } else {
+                            slots.n += 1;
+                        }
+                    }
+                    if matches!(*d, InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } | InstData::Select { .. }) {
+                        span.inst(f, i, d);
                     }
                 }
-                span.inst(f, i, d);
+                if has_span_edges
+                    && let Some(t) = f.terminator(b)
+                {
+                    match *f.inst(t) {
+                        InstData::Jump { dest } => span.edge_dest(f, dest),
+                        InstData::Brif { then_dest, else_dest, .. } => {
+                            span.edge_dest(f, then_dest);
+                            span.edge_dest(f, else_dest);
+                        }
+                        InstData::Invoke { normal, unwind, .. } => {
+                            span.edge_dest(f, normal);
+                            span.edge_dest(f, unwind);
+                        }
+                        InstData::Switch { table, .. } => {
+                            let sw = &f.switches[table.index()];
+                            for &(_, bc) in &sw.cases {
+                                span.edge_dest(f, bc);
+                            }
+                            span.edge_dest(f, sw.default);
+                        }
+                        _ => {}
+                    }
+                }
             }
-            if let Ok(r) = &mut roots {
-                r.block_end(f, b);
+        } else {
+            for &b in rpo {
+                if slot_walk {
+                    slots.block_start(f, b);
+                }
+                if let Ok(t) = &mut taint {
+                    t.block_start(b);
+                }
+                if has_span_edges {
+                    span.block_start(f, b);
+                }
+                for &i in f.block_insts(b) {
+                    let d = f.inst(i);
+                    // Fast skip for instructions ignored by all four walks (except
+                    // slot numbering when `seq` is active).
+                    if matches!(
+                        *d,
+                        InstData::Iconst { .. }
+                            | InstData::Fconst { .. }
+                            | InstData::Vconst { .. }
+                            | InstData::SymbolAddr { .. }
+                            | InstData::TlsAddr { .. }
+                            | InstData::VariadicStart
+                            | InstData::LandingPad
+                            | InstData::Fence { .. }
+                            | InstData::Trap { .. }
+                            | InstData::Load { .. }
+                            | InstData::AtomicLoad { .. }
+                            | InstData::Fcmp { .. }
+                    ) {
+                        if slot_walk {
+                            slots.n += 1;
+                            if !slots.seq.is_empty() {
+                                let n = slots.n;
+                                for r in f.inst_results(i) {
+                                    slots.seq[r.index()] = (n, b);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if slot_walk {
+                        if has_slots || !slots.seq.is_empty() || matches!(*d, InstData::Call { .. }) {
+                            slots.inst::<RESOLVED>(f, rpo, b, i, d);
+                        } else {
+                            slots.n += 1;
+                        }
+                    }
+                    if let Ok(r) = &mut roots
+                        && matches!(
+                            *d,
+                            InstData::Unary { op: UnaryOp::NonNull, .. }
+                                | InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. }
+                                | InstData::Select { .. }
+                        )
+                    {
+                        r.inst::<RESOLVED>(f, i, d);
+                    }
+                    if let Ok(t) = &mut taint {
+                        t.inst::<RESOLVED>(f, i, d);
+                        // Every param is kept: so much for the taints (see
+                        // `TaintWalk::finish`), the rest of the walk is moot.
+                        if t.captured == t.active {
+                            let seen = std::mem::take(&mut t.seen);
+                            let mut tv = std::mem::take(&mut t.taint);
+                            tv.clear();
+                            taint = Err((tv, u32::MAX, seen));
+                        }
+                    }
+                    if matches!(*d, InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } | InstData::Select { .. }) {
+                        span.inst(f, i, d);
+                    }
+                }
+                if (roots.is_ok() || has_span_edges)
+                    && let Some(t) = f.terminator(b)
+                {
+                    macro_rules! do_edge {
+                        ($bc:expr) => {{
+                            if let Ok(r) = &mut roots {
+                                r.edge_dest::<RESOLVED>(f, $bc);
+                            }
+                            if has_span_edges {
+                                span.edge_dest(f, $bc);
+                            }
+                        }};
+                    }
+                    match *f.inst(t) {
+                        InstData::Jump { dest } => do_edge!(dest),
+                        InstData::Brif { then_dest, else_dest, .. } => {
+                            do_edge!(then_dest);
+                            do_edge!(else_dest);
+                        }
+                        InstData::Invoke { normal, unwind, .. } => {
+                            do_edge!(normal);
+                            do_edge!(unwind);
+                        }
+                        InstData::Switch { table, .. } => {
+                            let sw = &f.switches[table.index()];
+                            for &(_, bc) in &sw.cases {
+                                do_edge!(bc);
+                            }
+                            do_edge!(sw.default);
+                        }
+                        _ => {}
+                    }
+                }
             }
-            span.block_end(f, b);
         }
         let SlotFacts { escaped, captured, slot_of, object, mut fresh, seq } = slots.finish(f, rpo, true);
         // (Definition numbers, only if they will be asked for: `seq` is
         // empty otherwise.)
         fresh.sort_unstable_by_key(|x| x.0);
         let root = match roots {
-            Ok(w) => w.finish(f, rpo),
+            Ok(w) => w.finish::<RESOLVED>(f, rpo),
             Err(root) => root,
         };
-        let (taint, kept) = match taint {
-            Ok(w) => w.finish(f, rpo),
+        let (taint, kept, taint_seen) = match taint {
+            Ok(w) => w.finish::<RESOLVED>(f, rpo),
             Err(r) => r,
         };
         let root_bit = if taint.is_empty() { Vec::new() } else { f.noalias_args.iter().take(32).enumerate().map(|(k, &i)| (i, 1u32 << k)).collect() };
         let lb = if lb || crate::options().alias_lb_eager { lower_bounds(f, rpo) } else { LowerBounds::default() };
-        let spans = span.spans;
+        let SpanWalk { spans, edges: span_edges, joined_state, joined_val, joined_dirty, .. } = span;
+        scratch.taint_seen = taint_seen;
+        scratch.span_edges = span_edges;
+        scratch.joined_state = joined_state;
+        scratch.joined_val = joined_val;
+        scratch.joined_dirty = joined_dirty;
+        if scratch.taint_seen.capacity() <= 1 << 16 && scratch.span_edges.capacity() <= 1 << 16 && scratch.joined_state.capacity() <= 1 << 16 && scratch.joined_dirty.capacity() <= 1 << 16 && scratch.joined_val.capacity() <= 1 << 14 {
+            let _ = ALIAS_SCRATCH.try_with(|s| *s.borrow_mut() = scratch);
+        }
         AliasInfo { escaped, captured, slot_of, object, spans, root, taint, kept, root_bit, fresh, seq, entry: rpo.first().copied().unwrap_or(Block::INVALID), lb }
     }
 

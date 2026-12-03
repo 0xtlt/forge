@@ -96,12 +96,17 @@ fn clean_up(f: &mut Function, cx: &PassCtx) {
         Jump,
     }
     use Step::*;
-    let mut epoch = 0;
+    let mut epoch = 0u32;
+    let mut non_dce_epoch = 0u32;
+    let mut cse_clean_non_dce = u32::MAX;
     let mut clean_at = [None; 5];
     for _ in 0..24 {
         let start = epoch;
         for step in [Dce, Cfg, Cse, Dce, Fact, Jump] {
             if clean_at[step as usize] == Some(epoch) {
+                continue;
+            }
+            if matches!(step, Cse) && cse_clean_non_dce == non_dce_epoch {
                 continue;
             }
             let changed = match step {
@@ -113,12 +118,21 @@ fn clean_up(f: &mut Function, cx: &PassCtx) {
             };
             if changed {
                 epoch += 1;
+                if !matches!(step, Dce) {
+                    non_dce_epoch += 1;
+                }
             }
             if matches!(step, Cse) {
                 if !changed && !crate::cse::last_normalized() {
                     clean_at[step as usize] = Some(epoch);
-                } else {
+                    cse_clean_non_dce = non_dce_epoch;
+                } else if changed {
                     clean_at.fill(None);
+                    cse_clean_non_dce = non_dce_epoch;
+                } else {
+                    // Only commutative operand normalization occurred: it cannot
+                    // enable Dce, Cfg, Fact, or Jump, only a future Cse check.
+                    clean_at[Cse as usize] = None;
                 }
             } else if !changed {
                 clean_at[step as usize] = Some(epoch);

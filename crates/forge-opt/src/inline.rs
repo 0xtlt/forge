@@ -299,6 +299,8 @@ struct Done {
     /// Callees of direct calls the early pipeline made out of indirect
     /// ones, here or in a body inlined here (see [`inline_late_calls`]).
     late: SmallVec<[FuncId; 2]>,
+    /// Passes clean at the end of `pipeline_early` (bitmask over `PASSES`).
+    early_clean: u64,
 }
 
 impl Done {
@@ -907,12 +909,12 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         }
         // A body its own crate already took this far (`pre_opt`) is
         // unchanged unless something new was inlined into it.
-        if inlined || !body.pre_opt {
+        let early_clean = if inlined || !body.pre_opt {
             // An indirect call may become a direct one in there (the
             // closure behind a `&mut dyn FnMut` of a callee inlined above).
             let watch = level >= OptLevel::O2 && body.layout_insts().any(|(_, i)| matches!(body.inst(i), InstData::CallIndirect { .. }));
             let before: SmallVec<[FuncId; 8]> = if watch { direct_callees(&body).collect() } else { SmallVec::new() };
-            run_early(&mut body, fid, &cx, early_cache.as_ref());
+            let clean = run_early(&mut body, fid, &cx, early_cache.as_ref());
             if watch {
                 for g in direct_callees(&body) {
                     if g != fid && info.addr_taken.contains(g.index()) && !before.contains(&g) && !late.contains(&g) {
@@ -920,7 +922,10 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                     }
                 }
             }
-        }
+            clean
+        } else {
+            crate::pre_opt_clean_mask(level, decls.unwind && body.has_invoke())
+        };
         let t0 = crate::options().time.then(Instant::now);
         let sum = attrs.and_then(|a| crate::fnattr::summarize(&body, fid, decls, &|g| a.get(g)));
         if let Some(t0) = t0 {
@@ -957,7 +962,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             && costly_to_duplicate(&body, decls, before_inline.is_some_and(|before| before <= cost / 2));
         let specializes = if refine_large_inlining && cost > specialize_above { specializes(&body) } else { Specializes::default() };
         let error_path = info.benefit && cost > BENEFIT_COST && returns_through_cold(&body, decls);
-        let _ = done[fid.index()].set(Done { body, cost, predicate_path, costly_to_duplicate, error_path, specializes, allocs, frees, partial, cold_tail, late });
+        let _ = done[fid.index()].set(Done { body, cost, predicate_path, costly_to_duplicate, error_path, specializes, allocs, frees, partial, cold_tail, late, early_clean });
     };
 
     let threads = forge_ir::threads::limit().min(todo.len() / 4 + 1);
@@ -1103,9 +1108,11 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
 
     if let Some(c) = early_cache { c.publish(); }
     let mut lates: Vec<(FuncId, SmallVec<[FuncId; 2]>)> = Vec::new();
+    let mut early_clean = vec![0u64; nf];
     for (i, d) in done.into_iter().enumerate() {
         if let Some(d) = d.into_inner() {
             m.bodies[i] = Some(d.body);
+            early_clean[i] = d.early_clean;
             if !d.late.is_empty() {
                 lates.push((FuncId::new(i), d.late));
             }
@@ -1113,6 +1120,9 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     }
     if !lates.is_empty() {
         let attrs = |fid: FuncId| (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: Some((&unordered, fid)) });
+        for &(fid, _) in &lates {
+            early_clean[fid.index()] = 0;
+        }
         inline_late_calls(m, &lates, level, &attrs);
     }
     remove_dead_functions(m);
@@ -1141,7 +1151,13 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         }
     }
     if level >= OptLevel::O2 && m.decls.whole_program && std::env::var_os("FORGE_NO_IPCP").is_none() {
-        crate::ipcp::propagate_constant_args(m);
+        let mut ipcp_touched = BitSet::new(nf);
+        crate::ipcp::propagate_constant_args_marked(m, &mut ipcp_touched);
+        for i in 0..nf {
+            if ipcp_touched.contains(i) {
+                early_clean[i] = 0;
+            }
+        }
     }
     // Phase 2: the rest of the pipeline on the surviving functions. Their
     // bodies are all known now: the summaries are solved again as a whole,
@@ -1149,8 +1165,28 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let (_, late) = crate::pipeline_indices(level);
     let decls = &m.decls;
     let t0 = Instant::now();
-    let summaries = if no_attrs { summaries } else { crate::fnattr::solve_module(&m.bodies, decls).unwrap_or(summaries) };
+    let solved = if no_attrs { None } else { crate::fnattr::solve_module(&m.bodies, decls) };
     crate::FNATTR_NANOS[1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let has_useful_summary = |s: &crate::fnattr::Summaries, id: FuncId| {
+        s.get(id) != s.abi_only(id) || (decls.unwind && s.nounwind(id))
+    };
+    let mut attr_changed = BitSet::new(nf);
+    if !no_attrs {
+        for i in 0..nf {
+            let id = FuncId::new(i);
+            let changed = if unordered.contains(i) {
+                solved.as_ref().is_some_and(|s2| has_useful_summary(s2, id))
+            } else {
+                solved.as_ref().is_some_and(|s2| {
+                    summaries.get(id) != s2.get(id) || (decls.unwind && summaries.nounwind(id) != s2.nounwind(id))
+                })
+            };
+            if changed {
+                attr_changed.insert(i);
+            }
+        }
+    }
+    let summaries = solved.unwrap_or(summaries);
     if print_attrs {
         for (i, b) in m.bodies.iter().enumerate() {
             if let (Some(b), Some(s)) = (b, summaries.get(FuncId::new(i))) {
@@ -1176,9 +1212,12 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     // Every summary is final now.
     let attrs = (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: None });
     let cx = PassCtx { decls, level, attrs };
+    let attrs_mask = crate::attrs_pass_mask();
     let finish = |fid: FuncId, f: &mut Function| {
+        let mut clean = early_clean[fid.index()];
         if any_tiny && inline_tiny(f, fid, decls, &tiny) {
             run_passes(TINY_CLEANUP, f, &cx);
+            clean = 0;
         }
         let key = cache.as_ref().and_then(|c| c.key(f, decls));
         if let (Some(c), Some(k)) = (&cache, key)
@@ -1186,12 +1225,17 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             *f = saved;
             return;
         }
+        if clean & attrs_mask != 0
+            && direct_callees(f).any(|g| attr_changed.contains(g.index()) || (g == fid && has_useful_summary(&summaries, fid)))
+        {
+            clean &= !attrs_mask;
+        }
         if f.opt_cap != 0 {
             let lv = crate::capped(level, f);
             let (_, late) = crate::pipeline_indices(lv);
-            crate::run_pass_indices(late.iter().copied(), f, &PassCtx { level: lv, ..cx });
+            crate::run_pass_indices_with_clean(late.iter().copied(), f, &PassCtx { level: lv, ..cx }, clean);
         } else {
-            crate::run_pass_indices(late.iter().copied(), f, &cx);
+            crate::run_pass_indices_with_clean(late.iter().copied(), f, &cx, clean);
         }
         if let (Some(c), Some(k)) = (&cache, key) {
             c.record(fid, k, f);
@@ -1481,12 +1525,11 @@ fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, ski
 /// The bottom-up worker has finished inlining. Its early passes read the
 /// resulting IR, declarations, and the summaries visible to this caller.
 /// Recheck the summaries actually queried by the previous evaluation.
-fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, cache: Option<&forge_ir::body_cache::FunctionCache>) {
+fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, cache: Option<&forge_ir::body_cache::FunctionCache>) -> u64 {
     let (early, _) = crate::pipeline_indices(cx.level);
-    let run = |f: &mut Function| crate::run_pass_indices(early.iter().copied(), f, cx);
+    let run = |f: &mut Function| crate::run_pass_indices_with_clean(early.iter().copied(), f, cx, 0);
     let Some((cache, key)) = cache.and_then(|c| c.key(body, cx.decls).map(|key| (c, key))) else {
-        run(body);
-        return;
+        return run(body);
     };
     let facts = |id| {
         cx.attrs.map_or((0, false), |a| (a.get(id).map_or(0, |s| s.encode()), a.nounwind(id)))
@@ -1495,11 +1538,12 @@ fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, cache: Option<&forg
     if let Some((queries, saved)) = cache.restore::<(Queries, Function)>(fid, key)
         && queries.iter().all(|&(id, before)| facts(id) == before) {
         *body = saved;
-        return;
+        return crate::pre_opt_clean_mask(cx.level, cx.decls.unwind && body.has_invoke());
     }
-    let (_, ids) = crate::fnattr::track_queries(|| run(body));
+    let (clean, ids) = crate::fnattr::track_queries(|| run(body));
     let queries: Queries = ids.into_iter().map(|id| (id, facts(id))).collect();
     cache.record(fid, key, &(queries, &*body));
+    clean
 }
 
 /// `call_indirect` of `symbol_addr @f` with a matching signature becomes a
@@ -3060,6 +3104,25 @@ pub fn inline_call(f: &mut Function, b: Block, pos: usize, call: Inst, callee: &
     inline_call_ex(f, b, pos, call, callee, None, None)
 }
 
+#[derive(Default)]
+struct InlineCloneScratch {
+    bmap: Vec<Block>,
+    vmap: Vec<Value>,
+    smap: Vec<StackSlot>,
+    sigmap: Vec<SigRef>,
+}
+
+thread_local! {
+    static INLINE_CLONE_SCRATCH: std::cell::RefCell<InlineCloneScratch> = const {
+        std::cell::RefCell::new(InlineCloneScratch {
+            bmap: Vec::new(),
+            vmap: Vec::new(),
+            smap: Vec::new(),
+            sigmap: Vec::new(),
+        })
+    };
+}
+
 fn inline_call_ex(
     f: &mut Function,
     b: Block,
@@ -3095,7 +3158,14 @@ fn inline_call_ex(
     f.results.reserve(callee.insts.len() + 2);
     f.values.reserve(callee.values.len());
     f.pool.reserve(callee.pool.len());
-    let mut bmap = vec![Block::INVALID; callee.blocks.len()];
+    let mut sc = INLINE_CLONE_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    sc.bmap.clear();
+    sc.bmap.resize(callee.blocks.len(), Block::INVALID);
+    sc.vmap.clear();
+    sc.vmap.resize(callee.values.len(), Value::INVALID);
+    sc.smap.clear();
+    sc.sigmap.clear();
+    let InlineCloneScratch { mut bmap, mut vmap, mut smap, mut sigmap } = sc;
     let mut blocks: SmallVec<[Block; 4]> = SmallVec::new();
     for &cb in &callee.layout {
         if skip(cb) {
@@ -3137,7 +3207,6 @@ fn inline_call_ex(
         }
         blocks.push(sb);
     }
-    let mut vmap = vec![Value::INVALID; callee.values.len()];
     let centry = callee.layout[0];
     for ((&p, &a), param) in callee.block_params(centry).iter().zip(&args).zip(&callee.sig.params) {
         vmap[p.index()] = if let ArgPurpose::ByVal { size, align } = param.purpose {
@@ -3161,8 +3230,8 @@ fn inline_call_ex(
             vmap[p.index()] = f.append_block_param(bmap[cb.index()], callee.value_type(p));
         }
     }
-    let smap: Vec<StackSlot> = callee.slots.iter().map(|s| f.create_stack_slot(s.size, s.align)).collect();
-    let sigmap: Vec<SigRef> = callee.sigs.iter().map(|s| f.import_signature(s.clone())).collect();
+    smap.extend(callee.slots.iter().map(|s| f.create_stack_slot(s.size, s.align)));
+    sigmap.extend(callee.sigs.iter().map(|s| f.import_signature(s.clone())));
     // Number the instructions and their results in layout order first:
     // an operand can be defined in a block that follows its use in layout.
     let cloned_blocks = || callee.layout.iter().copied().filter(|&cb| !skip(cb));
@@ -3183,7 +3252,8 @@ fn inline_call_ex(
     }
     // Pass 2: remap operands.
     let mv = |v: Value| -> Value {
-        let r = vmap[callee.resolve(v).index()];
+        let r = vmap[v.index()];
+        let r = if r.is_valid() { r } else { vmap[callee.resolve(v).index()] };
         debug_assert!(r.is_valid(), "inline: unmapped value {v} in {}", callee.name);
         r
     };
@@ -3296,12 +3366,16 @@ fn inline_call_ex(
             blocks.insert(k, rest);
         }
     }
+    if [bmap.capacity(), vmap.capacity(), smap.capacity(), sigmap.capacity()].into_iter().all(|cap| cap <= 1 << 16) {
+        let _ = INLINE_CLONE_SCRATCH.try_with(|s| *s.borrow_mut() = InlineCloneScratch { bmap, vmap, smap, sigmap });
+    }
     (blocks, cont)
 }
 
 /// Remaps the inline (non-list) operands. Exhaustive on purpose: a new
 /// instruction kind must decide here how its operands are remapped.
-pub(crate) fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
+#[inline]
+pub(crate) fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
     match d {
         InstData::Unary { arg, .. }
         | InstData::Splat { arg, .. }

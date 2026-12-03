@@ -102,11 +102,28 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     combine(f, cx.decls) | a
 }
 
+#[derive(Default)]
+struct CombineScratch {
+    out: Vec<Inst>,
+    uses: Vec<u32>,
+    memcmp_eq: Vec<Inst>,
+    memcmp_calls: Vec<(Value, Inst, bool)>,
+}
+
+thread_local! {
+    static COMBINE_SCRATCH: std::cell::RefCell<CombineScratch> = std::cell::RefCell::new(CombineScratch::default());
+}
+
 pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
     let folded = crate::options().threeway_fold && fold_ord_params(f);
-    let ana = crate::util::analyses_rpo(f);
-    let order = ana.rpo();
-    let mut changed = simplify_remainder_tests(f) | folded;
+    let mut changed = folded;
+    let ana = if f.layout.len() > 1 { Some(crate::util::analyses_rpo(f)) } else { None };
+    let single_block = if f.layout.len() == 1 { [f.layout[0]] } else { [Block::INVALID] };
+    let order: &[Block] = match &ana {
+        Some(a) => a.rpo(),
+        None if f.layout.len() == 1 => &single_block,
+        None => &[],
+    };
     if order.len() != f.layout.len() {
         // Unreachable blocks are dropped so every remaining use is visited
         // after its definition (RPO) and gets resolved below.
@@ -119,18 +136,84 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
     }
     // Operands only need resolving once something has been replaced (passes
     // leave no aliased operands behind).
-    let mut replaced = false;
-    let mut out: Vec<Inst> = Vec::new();
-    let memcmp_eq = memcmp_eq_only(f, decls);
-    let mut uses = use_counts(f);
+    let mut alias_bloom = 0u64;
+    let mut sc = COMBINE_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    sc.uses.clear();
+    sc.uses.resize(f.values.len(), 0);
+    sc.memcmp_eq.clear();
+    sc.memcmp_calls.clear();
+    let memcmp_id = decls.func_by_name("memcmp");
+    let mut has_rem = false;
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            let d = f.inst(i);
+            match *d {
+                InstData::Iconst { .. }
+                | InstData::Fconst { .. }
+                | InstData::Vconst { .. }
+                | InstData::StackAddr { .. }
+                | InstData::SymbolAddr { .. }
+                | InstData::TlsAddr { .. }
+                | InstData::Trap { .. }
+                | InstData::LandingPad => {}
+                InstData::Unary { arg, .. } | InstData::Load { addr: arg, .. } | InstData::Splat { arg, .. } => {
+                    sc.uses[f.resolve(arg).index()] += 1;
+                }
+                InstData::Binary { op, args: [a, b2] } => {
+                    if matches!(op, BinaryOp::Urem | BinaryOp::Srem) {
+                        has_rem = true;
+                    }
+                    sc.uses[f.resolve(a).index()] += 1;
+                    sc.uses[f.resolve(b2).index()] += 1;
+                }
+                InstData::Icmp { args: [a, b2], .. }
+                | InstData::Fcmp { args: [a, b2], .. }
+                | InstData::Overflow { args: [a, b2], .. }
+                | InstData::Store { value: a, addr: b2, .. } => {
+                    sc.uses[f.resolve(a).index()] += 1;
+                    sc.uses[f.resolve(b2).index()] += 1;
+                }
+                InstData::Select { cond, args: [a, b2] } => {
+                    sc.uses[f.resolve(cond).index()] += 1;
+                    sc.uses[f.resolve(a).index()] += 1;
+                    sc.uses[f.resolve(b2).index()] += 1;
+                }
+                InstData::Call { callee, args } => {
+                    for &v in f.list(args) {
+                        sc.uses[f.resolve(v).index()] += 1;
+                    }
+                    if memcmp_id == Some(callee) && f.num_results(i) == 1 {
+                        sc.memcmp_calls.push((f.first_result(i), i, true));
+                    }
+                }
+                _ => {
+                    f.for_each_arg(i, |v| sc.uses[f.resolve(v).index()] += 1);
+                }
+            }
+        }
+    }
+    if has_rem && simplify_remainder_tests(f) {
+        changed = true;
+        sc.uses.clear();
+        sc.uses.resize(f.values.len(), 0);
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                f.for_each_arg(i, |v| sc.uses[f.resolve(v).index()] += 1);
+            }
+        }
+    }
+    if !sc.memcmp_calls.is_empty() {
+        finish_memcmp_eq_only(f, &mut sc.memcmp_calls, &mut sc.memcmp_eq);
+    }
+    let CombineScratch { mut out, mut uses, memcmp_eq, memcmp_calls } = sc;
     for &b in order {
         let mut old = std::mem::take(&mut f.blocks[b.index()].insts);
         out.clear();
         // `out` is the buffer of an earlier block: grow it once.
         out.reserve(old.len());
         for &inst in &old {
-            if replaced {
-                resolve_args(f, inst);
+            if alias_bloom != 0 {
+                resolve_args_bloom(f, inst, alias_bloom);
             }
             let mut iters = 0;
             loop {
@@ -146,16 +229,16 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
                     Act::Replace(v) => {
                         let r = f.first_result(inst);
                         replace_uses(f, &mut uses, r, v);
+                        alias_bloom |= 1u64 << (r.0 & 63);
                         changed = true;
-                        replaced = true;
                         break;
                     }
                     Act::Replace2(a, b2) => {
                         let (r0, r1) = (f.result(inst, 0), f.result(inst, 1));
                         replace_uses(f, &mut uses, r0, a);
                         replace_uses(f, &mut uses, r1, b2);
+                        alias_bloom |= (1u64 << (r0.0 & 63)) | (1u64 << (r1.0 & 63));
                         changed = true;
-                        replaced = true;
                         break;
                     }
                     Act::Delete => {
@@ -177,6 +260,12 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
         }
         old.clear();
         f.blocks[b.index()].insts = std::mem::replace(&mut out, old);
+    }
+    if out.capacity() > 1 << 16 {
+        out = Vec::new();
+    }
+    if uses.capacity() <= 1 << 16 && memcmp_eq.capacity() <= 1 << 16 && memcmp_calls.capacity() <= 1 << 16 {
+        let _ = COMBINE_SCRATCH.try_with(|s| *s.borrow_mut() = CombineScratch { out, uses, memcmp_eq, memcmp_calls });
     }
     changed
 }
@@ -208,6 +297,33 @@ const ORD_PARAM_TESTS: usize = 2;
 /// `jump_thread`'s `sink_ord_compares` only takes a param with one use.
 fn fold_ord_params(f: &mut Function) -> bool {
     let entry = f.entry_block();
+    // Fast pre-check: an ord3 param requires at least one non-entry block
+    // with an integer param AND at least one incoming edge arg that is an
+    // ord3 expression. This avoids building `incoming_edges` on >99% of functions.
+    if !f.layout.iter().any(|&b| Some(b) != entry && f.block_params(b).iter().any(|&p| f.value_type(p).is_int())) {
+        return false;
+    }
+    let mut has_ord_edge = false;
+    'scan: for &b in &f.layout {
+        let Some(t) = f.terminator(b) else { continue };
+        f.for_each_dest(t, |bc| {
+            if has_ord_edge || Some(bc.block) == entry || bc.args.is_empty() {
+                return;
+            }
+            for &a in f.list(bc.args) {
+                if ord3(f, a, 0).is_some() {
+                    has_ord_edge = true;
+                    return;
+                }
+            }
+        });
+        if has_ord_edge {
+            break 'scan;
+        }
+    }
+    if !has_ord_edge {
+        return false;
+    }
     let mut incoming: Option<IncomingEdges> = None;
     let mut changed = false;
     // One param per round: a rewrite changes the uses the next one sees.
@@ -218,7 +334,7 @@ fn fold_ord_params(f: &mut Function) -> bool {
         changed = true;
     }
     if changed {
-        f.resolve_all_aliases();
+        resolve_aliases(f);
     }
     changed
 }
@@ -236,7 +352,7 @@ struct OrdParam {
 fn find_ord_param(f: &Function, entry: Option<Block>, incoming: &mut Option<IncomingEdges>) -> Option<OrdParam> {
     let mut cands: Vec<(Block, u16, Value)> = Vec::new();
     for &b in &f.layout {
-        if Some(b) == entry || f.block_params(b).is_empty() {
+        if Some(b) == entry || !f.block_params(b).iter().any(|&p| f.value_type(p).is_int()) {
             continue;
         }
         let edges = &incoming.get_or_insert_with(|| incoming_edges(f))[b.index()];
@@ -429,32 +545,33 @@ fn apply_ord_param(f: &mut Function, found: OrdParam, edges: &[(Inst, u32)]) {
 /// loop schedules and regressed cycles despite reducing instruction counts.
 fn simplify_remainder_tests(f: &mut Function) -> bool {
     let mut changed = false;
-    for b in f.layout.clone() {
-        let old = std::mem::take(&mut f.blocks[b.index()].insts);
-        let mut out = Vec::with_capacity(old.len());
-        for i in old {
-            let InstData::Icmp { cc, args: [a, b] } = *f.inst(i) else {
-                out.push(i);
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        let mut idx = 0;
+        while idx < f.blocks[b.index()].insts.len() {
+            let i = f.blocks[b.index()].insts[idx];
+            let InstData::Icmp { cc, args: [a, rhs] } = *f.inst(i) else {
+                idx += 1;
                 continue;
             };
             if cc.is_signed() {
-                out.push(i);
+                idx += 1;
                 continue;
             }
-            let (cc, tested, bound) = if let Some((_, k)) = iconst_of(f, b) {
+            let (cc, tested, bound) = if let Some((_, k)) = iconst_of(f, rhs) {
                 (cc, a, k)
             } else if let Some((_, k)) = iconst_of(f, a) {
-                (cc.swap(), b, k)
+                (cc.swap(), rhs, k)
             } else {
-                out.push(i);
+                idx += 1;
                 continue;
             };
             if bound != 0
                 && let Some(t) = remainder_bound_test(f, cc, tested, bound)
             {
                 f.insts[i.index()] = InstData::Iconst { ty: Type::I8, imm: i64::from(t) };
-                out.push(i);
                 changed = true;
+                idx += 1;
                 continue;
             }
             // Signed and unsigned power-of-two divisors divide the input
@@ -470,7 +587,7 @@ fn simplify_remainder_tests(f: &mut Function) -> bool {
                     && let Some((ki, kv)) = make_const(f, ty, divisor - 1)
                 {
                     let (mi, mv) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [x, kv] }, ty);
-                    out.extend([ki, mi]);
+                    f.blocks[b.index()].insts.splice(idx..idx, [ki, mi]);
                     match &mut f.insts[i.index()] {
                         InstData::Icmp { args, .. } => {
                             for v in args { if *v == tested { *v = mv; } }
@@ -478,11 +595,12 @@ fn simplify_remainder_tests(f: &mut Function) -> bool {
                         _ => unreachable!(),
                     }
                     changed = true;
+                    idx += 3;
+                    continue;
                 }
             }
-            out.push(i);
+            idx += 1;
         }
-        f.blocks[b.index()].insts = out;
     }
     changed
 }
@@ -902,19 +1020,9 @@ fn memcmp_order(c: &mut Cx, a: Value, b: Value, n: u32, rty: Type) -> Act {
     Act::Replace(c.bin(BinaryOp::Isub, gt, lt))
 }
 
-/// `memcmp` calls (by any length) whose result is only used by `icmp eq/ne`
-/// against zero or as a branch condition. Computed before combining: blocks are detached while
-/// they are rewritten, so uses can't be scanned from inside `simplify`.
-fn memcmp_eq_only(f: &Function, decls: &ModuleDecls) -> Vec<Inst> {
-    let is_memcmp = |i: Inst| match f.inst(i) {
-        InstData::Call { callee, .. } => decls.funcs.get(callee.index()).is_some_and(|d| d.name == "memcmp"),
-        _ => false,
-    };
-    let mut calls: Vec<(Value, Inst, bool)> =
-        f.layout_insts().filter(|&(_, i)| is_memcmp(i) && f.num_results(i) == 1).map(|(_, i)| (f.first_result(i), i, true)).collect();
-    if calls.is_empty() {
-        return Vec::new();
-    }
+/// Filters `memcmp` calls (collected during the use-count pass) to those whose
+/// result is only used by `icmp eq/ne` against zero or as a branch condition.
+fn finish_memcmp_eq_only(f: &Function, calls: &mut [(Value, Inst, bool)], out: &mut Vec<Inst>) {
     let is_zero = |v: Value| iconst_of(f, v).is_some_and(|(_, k)| k == 0);
     for (_, i) in f.layout_insts() {
         let ok_use = match *f.inst(i) {
@@ -938,7 +1046,7 @@ fn memcmp_eq_only(f: &Function, decls: &ModuleDecls) -> Vec<Inst> {
             }
         });
     }
-    calls.into_iter().filter(|c| c.2).map(|c| c.1).collect()
+    out.extend(calls.iter().filter(|c| c.2).map(|c| c.1));
 }
 
 /// Constant-length memory operations up to this size become loads/stores.

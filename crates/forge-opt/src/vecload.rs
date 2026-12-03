@@ -237,8 +237,10 @@ pub fn join_words(f: &mut Function) -> bool {
         let b = f.layout[bi];
         let mut k = 2;
         while k < f.blocks[b.index()].insts.len() {
-            if let Some((p, off, flags)) = find_halves(f, b, k) {
-                let l = f.blocks[b.index()].insts[k];
+            let l = f.blocks[b.index()].insts[k];
+            if matches!(*f.inst(l), InstData::Binary { op: BinaryOp::Bor, .. })
+                && let Some((p, off, flags)) = find_halves(f, b, k)
+            {
                 let (ni, nv) = make1(f, InstData::Load { ty: Type::I64, flags, addr: p, offset: off }, Type::I64);
                 let old = f.first_result(l);
                 f.replace_uses(old, nv);

@@ -23,16 +23,16 @@ struct Access {
     /// Result of the load or value written by the store.
     value: Value,
     block: Block,
-    pos: usize,
+    pos: u32,
+    size: u16,
     offset: i64,
-    size: i64,
 }
 
 #[derive(Default)]
 struct Slot {
     bad: bool,
-    stores: smallvec::SmallVec<[Access; 4]>,
-    loads: smallvec::SmallVec<[Access; 4]>,
+    stores: smallvec::SmallVec<[Access; 2]>,
+    loads: smallvec::SmallVec<[Access; 2]>,
 }
 
 fn is_mem_read_call(decls: &ModuleDecls, callee: FuncId) -> bool {
@@ -40,17 +40,68 @@ fn is_mem_read_call(decls: &ModuleDecls, callee: FuncId) -> bool {
     d.linkage == Linkage::Import && matches!(d.name.as_str(), "memcmp" | "bcmp")
 }
 
-fn slot_accesses(f: &Function, decls: &ModuleDecls, rpo: &[Block]) -> Vec<Slot> {
+#[derive(Default)]
+struct SlotFwdScratch {
+    der_index: Vec<u32>,
+    der_data: Vec<(u32, Option<i64>)>,
+    slots: Vec<Slot>,
+    cc_der: Vec<u32>,
+}
+
+thread_local! {
+    static SLOTFWD_SCRATCH: std::cell::RefCell<SlotFwdScratch> = const {
+        std::cell::RefCell::new(SlotFwdScratch {
+            der_index: Vec::new(),
+            der_data: Vec::new(),
+            slots: Vec::new(),
+            cc_der: Vec::new(),
+        })
+    };
+}
+
+fn recycle_scratch(sc: SlotFwdScratch) {
+    if sc.der_index.capacity() <= 1 << 16 && sc.der_data.capacity() <= 1 << 16 && sc.cc_der.capacity() <= 1 << 16 && sc.slots.capacity() <= 512 {
+        let _ = SLOTFWD_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
+    }
+}
+
+fn slot_accesses(f: &Function, decls: &ModuleDecls, rpo: &[Block], sc: &mut SlotFwdScratch) {
+    sc.der_index.clear();
+    sc.der_index.resize(f.values.len(), u32::MAX);
+    sc.der_data.clear();
+    let nslots = f.slots.len();
+    for sl in sc.slots.iter_mut().take(nslots) {
+        sl.bad = false;
+        sl.stores.clear();
+        sl.loads.clear();
+    }
+    if sc.slots.len() < nslots {
+        sc.slots.resize_with(nslots, Slot::default);
+    }
+    let slots = &mut sc.slots[..nslots];
     // Derived addresses: value -> (slot, offset if constant).
-    let mut der = Derived { index: vec![u32::MAX; f.values.len()], data: Vec::new() };
-    let mut slots: Vec<Slot> = (0..f.slots.len()).map(|_| Slot::default()).collect();
+    let mut der = Derived { index: std::mem::take(&mut sc.der_index), data: std::mem::take(&mut sc.der_data) };
+    let mut has_der = false;
     for &b in rpo {
         for (k, &i) in f.block_insts(b).iter().enumerate() {
-            let access = |value, offset, size| Access { value, block: b, pos: k, offset, size };
+            let access = |value, offset, size| Access { value, block: b, pos: k as u32, offset, size: size as u16 };
             match *f.inst(i) {
+                InstData::Iconst { .. }
+                | InstData::Fconst { .. }
+                | InstData::Vconst { .. }
+                | InstData::SymbolAddr { .. }
+                | InstData::TlsAddr { .. }
+                | InstData::VariadicStart
+                | InstData::LandingPad
+                | InstData::Fence { .. }
+                | InstData::Trap { .. }
+                | InstData::Icmp { .. }
+                | InstData::Fcmp { .. } => {}
                 InstData::StackAddr { slot, offset } => {
                     der.insert(f.first_result(i), (slot.0, Some(offset as i64)));
+                    has_der = true;
                 }
+                _ if !has_der => {}
                 InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
                     let (x, y) = (f.resolve(x), f.resolve(y));
                     let ((slot, base), other) = match (der.get(x), der.get(y)) {
@@ -71,11 +122,31 @@ fn slot_accesses(f: &Function, decls: &ModuleDecls, rpo: &[Block]) -> Vec<Slot> 
                         der.insert(f.first_result(i), dv);
                     }
                 }
+                InstData::Unary { arg, .. } => {
+                    if let Some((s, _)) = der.get(f.resolve(arg)) {
+                        slots[s as usize].bad = true;
+                    }
+                }
+                InstData::Binary { args: [x, y], .. } => {
+                    if let Some((s, _)) = der.get(f.resolve(x)) {
+                        slots[s as usize].bad = true;
+                    }
+                    if let Some((s, _)) = der.get(f.resolve(y)) {
+                        slots[s as usize].bad = true;
+                    }
+                }
+                InstData::Select { cond, args: [x, y] } => {
+                    for v in [cond, x, y] {
+                        if let Some((s, _)) = der.get(f.resolve(v)) {
+                            slots[s as usize].bad = true;
+                        }
+                    }
+                }
                 InstData::Load { addr, ty, flags, offset } if !flags.contains(MemFlags::VOLATILE) => {
                     if let Some((s, Some(base))) = der.get(f.resolve(addr)) {
                         let sl = &mut slots[s as usize];
                         if !sl.bad {
-                            sl.loads.push(access(f.first_result(i), base + offset as i64, ty.bytes() as i64));
+                            sl.loads.push(access(f.first_result(i), base + offset as i64, ty.bytes()));
                         }
                     }
                 }
@@ -88,13 +159,12 @@ fn slot_accesses(f: &Function, decls: &ModuleDecls, rpo: &[Block]) -> Vec<Slot> 
                         let sl = &mut slots[s as usize];
                         if !sl.bad {
                             match base {
-                                Some(base) => sl.stores.push(access(value, base + offset as i64, f.value_type(value).bytes() as i64)),
+                                Some(base) => sl.stores.push(access(value, base + offset as i64, f.value_type(value).bytes())),
                                 None => sl.bad = true,
                             }
                         }
                     }
                 }
-                InstData::Icmp { .. } => {}
                 InstData::Call { callee, .. } if is_mem_read_call(decls, callee) => {}
                 InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [dst, _, _] } => {
                     if let Some((s, _)) = der.get(f.resolve(dst)) {
@@ -109,36 +179,45 @@ fn slot_accesses(f: &Function, decls: &ModuleDecls, rpo: &[Block]) -> Vec<Slot> 
             }
         }
     }
-    slots
+    sc.der_index = der.index;
+    sc.der_data = der.data;
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if f.slots.is_empty() {
         return false;
     }
-    let ana = crate::util::analyses_dom(f);
-    let dt = ana.dt();
-    let slots = slot_accesses(f, cx.decls, &dt.rpo);
+    let mut sc = SLOTFWD_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    {
+        let ana = crate::util::analyses_rpo(f);
+        slot_accesses(f, cx.decls, ana.rpo(), &mut sc);
+    }
+    let mut dom: Option<std::rc::Rc<crate::util::Analyses>> = None;
     let mut changed = false;
-    for sl in &slots {
-        if sl.bad {
+    for sl in &sc.slots[..f.slots.len()] {
+        if sl.bad || sl.loads.is_empty() {
             continue;
         }
         for load in &sl.loads {
-            let mut writers = sl.stores.iter().filter(|s| s.offset < load.offset + load.size && load.offset < s.offset + s.size);
+            let lsize = i64::from(load.size);
+            let mut writers = sl.stores.iter().filter(|s| s.offset < load.offset + lsize && load.offset < s.offset + i64::from(s.size));
             let ty = f.value_type(load.value);
             let replacement = match writers.next() {
                 Some(store) => {
-                    if store.offset > load.offset || load.offset + load.size > store.offset + store.size || writers.next().is_some() {
+                    if store.offset > load.offset || load.offset + lsize > store.offset + i64::from(store.size) || writers.next().is_some() {
                         continue;
                     }
                     let Some((_, bits)) = const_of(f, store.value) else { continue };
-                    let dominates = if store.block == load.block { store.pos < load.pos } else { dt.dominates(store.block, load.block) };
+                    let dominates = if store.block == load.block {
+                        store.pos < load.pos
+                    } else {
+                        dom.get_or_insert_with(|| crate::util::analyses_dom(f)).dt().dominates(store.block, load.block)
+                    };
                     if !dominates {
                         continue;
                     }
                     let shift = (load.offset - store.offset) * 8;
-                    let v = (bits >> shift) & (u128::MAX >> (128 - load.size * 8));
+                    let v = (bits >> shift) & (u128::MAX >> (128 - lsize * 8));
                     const_data(ty, v)
                 }
                 // Unwritten bytes, including padding, can be replaced with zero.
@@ -147,13 +226,17 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             };
             let Some(data) = replacement else { continue };
             let (ci, cv) = make1(f, data, ty);
-            f.blocks[load.block.index()].insts[load.pos] = ci;
+            f.blocks[load.block.index()].insts[load.pos as usize] = ci;
             f.replace_uses(load.value, cv);
             changed = true;
         }
     }
+    if sc.slots.capacity() > 512 {
+        sc.slots = Vec::new();
+    }
+    recycle_scratch(sc);
     if changed {
-        f.resolve_all_aliases();
+        resolve_aliases(f);
     }
     changed
 }
@@ -209,8 +292,10 @@ pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
     }
     let ana = crate::util::analyses_rpo(f);
     let rpo = ana.rpo();
-    // Derived addresses: value -> slot.
-    let mut der: Vec<u32> = vec![u32::MAX; f.values.len()];
+    let mut sc = SLOTFWD_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    sc.cc_der.clear();
+    sc.cc_der.resize(f.values.len(), u32::MAX);
+    let der = &mut sc.cc_der;
     let mut state = vec![Filled::No; f.slots.len()];
     let mut addrs: Vec<(Inst, u32)> = Vec::new();
     let mut loads: Vec<(Inst, u32)> = Vec::new();
@@ -219,6 +304,15 @@ pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
         for &i in f.block_insts(b) {
             let d = *f.inst(i);
             match d {
+                InstData::Iconst { .. }
+                | InstData::Fconst { .. }
+                | InstData::Vconst { .. }
+                | InstData::SymbolAddr { .. }
+                | InstData::TlsAddr { .. }
+                | InstData::VariadicStart
+                | InstData::LandingPad
+                | InstData::Fence { .. }
+                | InstData::Trap { .. } => continue,
                 InstData::StackAddr { slot, .. } => {
                     der[f.first_result(i).index()] = slot.0;
                     addrs.push((i, slot.0));
@@ -295,6 +389,7 @@ pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
             });
         }
     }
+    recycle_scratch(sc);
     for &(i, s) in &addrs {
         if let (Filled::By(_, at), &InstData::StackAddr { offset, .. }) = (state[s as usize], f.inst(i))
             && at.checked_add(offset).is_none()

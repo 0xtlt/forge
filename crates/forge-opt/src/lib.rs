@@ -354,12 +354,16 @@ struct PipelineStep {
     idempotent: bool,
     is_dce: bool,
     is_cse: bool,
+    is_compact: bool,
     is_loop_xform: bool,
     is_ifconv: bool,
     is_runroll: bool,
     is_slp: bool,
+    reads_attrs: bool,
     stage_d_kind: u8, // 0: none, 1: sroa, 2: instcombine, 3: cse, 4: mem_clean (memcpyopt/dse/heapfwd)
 }
+
+const _: () = assert!(PASSES.len() <= 64);
 
 pub fn pass_by_name(name: &str) -> Option<&'static Pass> {
     PASSES.iter().find(|p| p.name == name)
@@ -572,10 +576,16 @@ pub(crate) fn options() -> &'static Options {
                 idempotent: matches!(name, "dce" | "cfg_simplify" | "sroa" | "instcombine"),
                 is_dce: name == "dce",
                 is_cse: name == "cse",
+                is_compact: name == "compact",
                 is_loop_xform: matches!(name, "unroll" | "loop_idiom" | "loop_vectorize" | "runroll"),
                 is_ifconv: name == "ifconv",
                 is_runroll: name == "runroll",
                 is_slp: name == "slp",
+                reads_attrs: matches!(
+                    name,
+                    "cse" | "memcpyopt" | "dse" | "heap2stack" | "heapfwd" | "licm"
+                        | "append_copy" | "rewalk" | "slp" | "tagphi" | "loop_vectorize" | "cfg_simplify"
+                ),
                 stage_d_kind: match name {
                     "sroa" => 1,
                     "instcombine" => 2,
@@ -691,9 +701,44 @@ pub fn run_passes(names: &[&str], func: &mut Function, cx: &PassCtx) {
     run_pass_indices(names.iter().map(|name| pass_index(name)), func, cx);
 }
 
+pub(crate) fn attrs_pass_mask() -> u64 {
+    let opts = options();
+    let mut mask = 0u64;
+    for (idx, step) in opts.steps.iter().enumerate() {
+        if step.reads_attrs {
+            mask |= 1u64 << idx;
+        }
+    }
+    mask
+}
+
+/// Passes guaranteed clean on a `pre_opt` function (already ran `pipeline_early`)
+/// when nothing was inlined into it.
+pub(crate) fn pre_opt_clean_mask(level: OptLevel, has_invoke: bool) -> u64 {
+    if level >= OptLevel::O2 {
+        let mut mask = 1u64 << pass_index("compact");
+        if !has_invoke {
+            mask |= 1u64 << pass_index("cfg_simplify");
+        }
+        mask
+    } else {
+        0
+    }
+}
+
 pub(crate) fn run_pass_indices(indices: impl IntoIterator<Item = usize>, func: &mut Function, cx: &PassCtx) {
     let opts = options();
-    run_pipeline(indices, func, cx, opts, &opts.steps);
+    run_pipeline(indices, func, cx, opts, &opts.steps, 0);
+}
+
+pub(crate) fn run_pass_indices_with_clean(
+    indices: impl IntoIterator<Item = usize>,
+    func: &mut Function,
+    cx: &PassCtx,
+    initial_clean: u64,
+) -> u64 {
+    let opts = options();
+    run_pipeline(indices, func, cx, opts, &opts.steps, initial_clean)
 }
 
 fn run_pipeline(
@@ -702,7 +747,8 @@ fn run_pipeline(
     cx: &PassCtx,
     opts: &Options,
     steps: &[PipelineStep; PASSES.len()],
-) {
+    initial_clean: u64,
+) -> u64 {
     if opts.time {
         PIPELINE_INSTS.fetch_add(func.num_live_insts() as u64, Ordering::Relaxed);
     }
@@ -710,9 +756,22 @@ fn run_pipeline(
     let mut non_dce_epoch = 0u32;
     let mut cse_clean_non_dce = u32::MAX;
     let mut clean_at = [u32::MAX; PASSES.len()];
+    let mut noop_at = [u32::MAX; PASSES.len()];
     let mut cached_flags: Option<FuncFlags> = None;
     let vectorize = VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(opts.vectorize);
     let adaptive = opts.adaptive_pipe;
+    if adaptive && initial_clean != 0 {
+        let mut bits = initial_clean;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            clean_at[idx] = 0;
+            noop_at[idx] = 0;
+            if steps[idx].is_cse {
+                cse_clean_non_dce = 0;
+            }
+        }
+    }
     let report_skipped = opts.time || opts.verify_each || opts.print_after.is_some();
     // Incoming IR can still have invoke tails. Once a step checks them,
     // a gated pass cannot create any new ones.
@@ -779,6 +838,7 @@ fn run_pipeline(
         };
         if !run_body && !check_incoming_invoke_tails && !report_skipped {
             clean_at[idx] = epoch;
+            noop_at[idx] = epoch;
             if mark_stage_d {
                 in_stage_d = true;
             }
@@ -788,39 +848,48 @@ fn run_pipeline(
         let made = (func.values.len(), func.insts.len());
         check_incoming_invoke_tails = false;
         if run_pass_at(idx, func, cx, opts, run_body) {
-            epoch += 1;
-            if !step.is_dce {
-                non_dce_epoch += 1;
-            }
-            if adaptive && step.idempotent {
+            if step.is_compact {
+                // Compacting only renumbers live arenas and drops dead entries;
+                // it cannot expose new rewrites for other passes.
                 clean_at[idx] = epoch;
-            }
-            if step.is_cse {
-                cse_clean_non_dce = non_dce_epoch;
-            }
-            if step.is_loop_xform {
-                loop_xform_changed = true;
-            }
-            if step.is_ifconv {
-                ifconv_changed = true;
-            }
-            if in_stage_d {
-                stage_d_changed = true;
-            }
-            alias::share(false);
-            if step.invalidates_flags {
-                // Devirtualization can expose direct allocator or memcmp calls.
-                cached_flags = None;
-            } else if let Some(fl) = &mut cached_flags {
-                if step.adds_memop {
-                    fl.0 |= FuncFlags::MEMOP | FuncFlags::STORE;
+                noop_at[idx] = epoch;
+                alias::share(false);
+            } else {
+                epoch += 1;
+                if !step.is_dce {
+                    non_dce_epoch += 1;
                 }
-                if step.may_drop_loop && fl.has(FuncFlags::LOOP) && (func.layout.len() < 2 || !util::may_have_loops(func)) {
-                    fl.0 &= !FuncFlags::LOOP;
+                if adaptive && step.idempotent {
+                    clean_at[idx] = epoch;
+                }
+                if step.is_cse {
+                    cse_clean_non_dce = non_dce_epoch;
+                }
+                if step.is_loop_xform {
+                    loop_xform_changed = true;
+                }
+                if step.is_ifconv {
+                    ifconv_changed = true;
+                }
+                if in_stage_d {
+                    stage_d_changed = true;
+                }
+                alias::share(false);
+                if step.invalidates_flags {
+                    // Devirtualization can expose direct allocator or memcmp calls.
+                    cached_flags = None;
+                } else if let Some(fl) = &mut cached_flags {
+                    if step.adds_memop {
+                        fl.0 |= FuncFlags::MEMOP | FuncFlags::STORE;
+                    }
+                    if step.may_drop_loop && fl.has(FuncFlags::LOOP) && (func.layout.len() < 2 || !util::may_have_loops(func)) {
+                        fl.0 &= !FuncFlags::LOOP;
+                    }
                 }
             }
         } else {
             clean_at[idx] = epoch;
+            noop_at[idx] = epoch;
             if step.is_cse {
                 cse_clean_non_dce = non_dce_epoch;
             }
@@ -833,6 +902,24 @@ fn run_pipeline(
             in_stage_d = true;
         }
     }
+    let mut out_clean = 0u64;
+    if adaptive {
+        for (idx, step) in steps.iter().enumerate() {
+            if noop_at[idx] == epoch
+                || (step.idempotent && clean_at[idx] == epoch)
+                || (step.is_cse && cse_clean_non_dce == non_dce_epoch)
+            {
+                out_clean |= 1u64 << idx;
+            }
+        }
+    } else {
+        for (idx, _) in steps.iter().enumerate() {
+            if noop_at[idx] == epoch {
+                out_clean |= 1u64 << idx;
+            }
+        }
+    }
+    out_clean
 }
 
 pub fn print_timings() {

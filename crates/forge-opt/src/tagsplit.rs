@@ -59,10 +59,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             break;
         }
         changed = true;
-        crate::run_pass("cfg_simplify", f, cx);
-        crate::run_pass("instcombine", f, cx);
-        crate::run_pass("dce", f, cx);
-        crate::run_pass("cfg_simplify", f, cx);
+        crate::run_passes(&["cfg_simplify", "instcombine", "dce", "cfg_simplify"], f, cx);
     }
     changed
 }
@@ -182,12 +179,31 @@ impl TagUses {
 }
 
 fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
-    let ana = crate::util::analyses_dom(f);
-    let (cfg, dt) = (&ana.cfg, ana.dt());
     let entry = match f.entry_block() {
         Some(e) => e,
         None => return false,
     };
+    // Fast pre-check: some non-entry edge must pass a constant argument to a
+    // block parameter before computing CFG + DomTree.
+    let mut any_const_arg = false;
+    'pre: for &b in &f.layout {
+        let Some(t) = f.terminator(b) else { continue };
+        f.for_each_dest(t, |bc| {
+            if !any_const_arg && bc.block != entry && !bc.args.is_empty() {
+                if f.list(bc.args).iter().any(|&a| iconst_of(f, a).is_some()) {
+                    any_const_arg = true;
+                }
+            }
+        });
+        if any_const_arg {
+            break 'pre;
+        }
+    }
+    if !any_const_arg {
+        return false;
+    }
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
     let mut cleanup = None;
     let mut region = Vec::new();
     let mut hot = Vec::new();

@@ -4,9 +4,27 @@
 //! tables). Run last so the backend gets tight arrays.
 
 use forge_ir::*;
-use smallvec::SmallVec;
 
 use crate::PassCtx;
+
+#[derive(Default)]
+struct CompactScratch {
+    bmap: Vec<Block>,
+    vmap: Vec<Value>,
+    smap: Vec<StackSlot>,
+    sigmap: Vec<SigRef>,
+}
+
+thread_local! {
+    static COMPACT_SCRATCH: std::cell::RefCell<CompactScratch> = const {
+        std::cell::RefCell::new(CompactScratch {
+            bmap: Vec::new(),
+            vmap: Vec::new(),
+            smap: Vec::new(),
+            sigmap: Vec::new(),
+        })
+    };
+}
 
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     compact(f);
@@ -26,9 +44,6 @@ pub fn compact(f: &mut Function) {
 fn is_canonical(f: &Function) -> bool {
     if f.layout.len() != f.blocks.len()
         || f.insts.len() != f.results.len()
-        || !f.slots.is_empty()
-        || !f.sigs.is_empty()
-        || !f.switches.is_empty()
         || (!f.locs.is_empty() && f.locs.len() != f.insts.len())
     {
         return false;
@@ -37,6 +52,9 @@ fn is_canonical(f: &Function) -> bool {
     let mut next_inst = 0;
     let mut next_value = 0;
     let mut next_arg = 0;
+    let mut next_slot = 0;
+    let mut next_sig = 0;
+    let mut next_switch = 0;
     let mut canonical_list = |args: ValueList| {
         if args.is_empty() {
             return args == ValueList::EMPTY;
@@ -74,7 +92,35 @@ fn is_canonical(f: &Function) -> bool {
                 InstData::Jump { dest } => canonical_list(dest.args),
                 InstData::Brif { then_dest, else_dest, .. } => canonical_list(then_dest.args) && canonical_list(else_dest.args),
                 InstData::Invoke { normal, unwind, .. } => canonical_list(normal.args) && canonical_list(unwind.args),
-                InstData::StackAddr { .. } | InstData::CallIndirect { .. } | InstData::Switch { .. } => false,
+                InstData::StackAddr { slot, .. } => {
+                    if slot.index() > next_slot {
+                        false
+                    } else {
+                        if slot.index() == next_slot {
+                            next_slot += 1;
+                        }
+                        true
+                    }
+                }
+                InstData::CallIndirect { sig, args, .. } => {
+                    if sig.index() > next_sig {
+                        false
+                    } else {
+                        if sig.index() == next_sig {
+                            next_sig += 1;
+                        }
+                        canonical_list(args)
+                    }
+                }
+                InstData::Switch { table, .. } => {
+                    if table.index() != next_switch {
+                        false
+                    } else {
+                        next_switch += 1;
+                        let sw = &f.switches[table.index()];
+                        sw.cases.iter().all(|(_, bc)| canonical_list(bc.args)) && canonical_list(sw.default.args)
+                    }
+                }
                 _ => true,
             };
             if !canonical_args {
@@ -84,7 +130,12 @@ fn is_canonical(f: &Function) -> bool {
     }
     // Every value definition was checked, so all operand resolutions are
     // now identity mappings. All blocks survive, including in emit_order.
-    next_inst == f.insts.len() && next_value == f.values.len() && next_arg == f.pool.len()
+    next_inst == f.insts.len()
+        && next_value == f.values.len()
+        && next_arg == f.pool.len()
+        && next_slot == f.slots.len()
+        && next_sig == f.sigs.len()
+        && next_switch == f.switches.len()
 }
 
 fn rebuild(f: &mut Function, ninsts: usize) {
@@ -100,13 +151,23 @@ fn rebuild(f: &mut Function, ninsts: usize) {
     // The new function's tables are filled to known sizes: allocate once.
     let mut layout = std::mem::take(&mut f.layout);
     let mut blocks = Vec::with_capacity(layout.len());
+    let nparams: usize = layout.iter().map(|b| f.blocks[b.index()].params.len()).sum();
     g.insts.reserve(ninsts);
     g.results.reserve(ninsts);
-    g.values.reserve(ninsts);
-    let mut bmap = SmallVec::<[Block; 8]>::from_elem(Block::INVALID, nb);
-    let mut vmap = SmallVec::<[Value; 32]>::from_elem(Value::INVALID, f.values.len());
-    let mut smap = vec![StackSlot::INVALID; f.slots.len()];
-    let mut sigmap = vec![SigRef::INVALID; f.sigs.len()];
+    g.values.reserve(ninsts + nparams);
+    if !f.pool.is_empty() {
+        g.pool.reserve(f.pool.len().min(ninsts * 2 + 16));
+    }
+    let mut sc = COMPACT_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    sc.bmap.clear();
+    sc.bmap.resize(nb, Block::INVALID);
+    sc.vmap.clear();
+    sc.vmap.resize(f.values.len(), Value::INVALID);
+    sc.smap.clear();
+    sc.smap.resize(f.slots.len(), StackSlot::INVALID);
+    sc.sigmap.clear();
+    sc.sigmap.resize(f.sigs.len(), SigRef::INVALID);
+    let (bmap, vmap, smap, sigmap) = (&mut sc.bmap, &mut sc.vmap, &mut sc.smap, &mut sc.sigmap);
 
     // Assign every value before remapping uses, including forward references.
     // Keep the old instruction IDs in the live blocks until that second pass.
@@ -156,7 +217,7 @@ fn rebuild(f: &mut Function, ninsts: usize) {
                 return ValueList::EMPTY;
             }
             let start = g.pool.len() as u32;
-            g.pool.extend(f.list(l).iter().copied().map(mv));
+            g.pool.extend(f.list(l).iter().copied().map(&mv));
             ValueList { start, len: l.len }
         };
         let bc = |g: &mut Function, b: &BlockCall| BlockCall { block: bmap[b.block.index()], args: list(g, b.args) };
@@ -198,11 +259,15 @@ fn rebuild(f: &mut Function, ninsts: usize) {
         };
         g.insts.push(d);
     }
+    if sc.bmap.capacity() <= 1 << 16 && sc.vmap.capacity() <= 1 << 16 && sc.smap.capacity() <= 1 << 16 && sc.sigmap.capacity() <= 1 << 16 {
+        let _ = COMPACT_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
+    }
     g.blocks = blocks;
     *f = g;
 }
 
-fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
+#[inline(always)]
+fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
     match d {
         InstData::Unary { arg, .. }
         | InstData::Splat { arg, .. }

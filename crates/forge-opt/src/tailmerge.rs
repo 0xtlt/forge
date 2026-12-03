@@ -99,7 +99,7 @@ fn shape(f: &Function, i: Inst) -> Option<InstData> {
         InstData::LandingPad | InstData::Switch { .. } | InstData::TlsAddr { .. } => {
             return None;
         }
-        _ => crate::inline::remap_fixed(&mut d, &|_| z),
+        _ => crate::inline::remap_fixed(&mut d, |_| z),
     }
     Some(d)
 }
@@ -236,6 +236,41 @@ enum Src {
     Param,
 }
 
+/// Fast comparison of operand types without allocating two `SmallVec`s in the
+/// common non-`Invoke` case.
+#[inline]
+fn same_operand_types(f: &Function, x: Inst, y: Inst) -> bool {
+    match (*f.inst(x), *f.inst(y)) {
+        (InstData::Store { value: v1, addr: a1, .. }, InstData::Store { value: v2, addr: a2, .. }) => {
+            f.value_type(v1) == f.value_type(v2) && f.value_type(a1) == f.value_type(a2)
+        }
+        (InstData::Load { addr: a1, .. }, InstData::Load { addr: a2, .. }) => {
+            f.value_type(a1) == f.value_type(a2)
+        }
+        (InstData::Binary { args: [a1, b1], .. }, InstData::Binary { args: [a2, b2], .. })
+        | (InstData::Icmp { args: [a1, b1], .. }, InstData::Icmp { args: [a2, b2], .. }) => {
+            f.value_type(a1) == f.value_type(a2) && f.value_type(b1) == f.value_type(b2)
+        }
+        (InstData::Unary { arg: a1, .. }, InstData::Unary { arg: a2, .. }) => {
+            f.value_type(a1) == f.value_type(a2)
+        }
+        (InstData::Select { cond: c1, args: [a1, b1] }, InstData::Select { cond: c2, args: [a2, b2] }) => {
+            f.value_type(c1) == f.value_type(c2) && f.value_type(a1) == f.value_type(a2) && f.value_type(b1) == f.value_type(b2)
+        }
+        (InstData::Call { args: l1, .. }, InstData::Call { args: l2, .. })
+        | (InstData::Return { args: l1 }, InstData::Return { args: l2 }) => {
+            let (s1, s2) = (f.list(l1), f.list(l2));
+            s1.len() == s2.len() && s1.iter().zip(s2).all(|(&u, &v)| f.value_type(u) == f.value_type(v))
+        }
+        (InstData::Jump { dest: d1 }, InstData::Jump { dest: d2 }) => {
+            let (s1, s2) = (f.list(d1.args), f.list(d2.args));
+            s1.len() == s2.len() && s1.iter().zip(s2).all(|(&u, &v)| f.value_type(u) == f.value_type(v))
+        }
+        (InstData::Trap { .. }, InstData::Trap { .. }) => true,
+        _ => operands(f, x).iter().map(|&v| f.value_type(v)).eq(operands(f, y).iter().map(|&v| f.value_type(v))),
+    }
+}
+
 /// Matched non-constant instructions of `a` and `b` from the end (index 0:
 /// the terminators), compared by shape only (invokes by [`invoke_end`]).
 fn walk(f: &Function, a: Block, b: Block, ext: &[bool], out: &mut SmallVec<[(Inst, Inst); 16]>) {
@@ -253,8 +288,12 @@ fn walk(f: &Function, a: Block, b: Block, ext: &[bool], out: &mut SmallVec<[(Ins
             return;
         }
         let (x, y) = (ia[pa - 1], ib[pb - 1]);
+        let (dx, dy) = (f.inst(x), f.inst(y));
+        if std::mem::discriminant(dx) != std::mem::discriminant(dy) {
+            return;
+        }
         // Invokes by where their edges lead, and only with pads that can go.
-        let same = match (*f.inst(x), *f.inst(y)) {
+        let same = match (*dx, *dy) {
             (InstData::Invoke { .. }, InstData::Invoke { .. }) => invoke_end(f, x) == invoke_end(f, y) && pad_local(f, x, ext) && pad_local(f, y, ext),
             (InstData::Switch { table: a, .. }, InstData::Switch { table: b, .. }) => same_switch(f, a, b),
             _ => {
@@ -270,7 +309,7 @@ fn walk(f: &Function, a: Block, b: Block, ext: &[bool], out: &mut SmallVec<[(Ins
         }
         // The same types (a store's width is its value's).
         if !f.inst_results(x).map(|v| f.value_type(v)).eq(f.inst_results(y).map(|v| f.value_type(v)))
-            || !operands(f, x).iter().map(|&v| f.value_type(v)).eq(operands(f, y).iter().map(|&v| f.value_type(v)))
+            || !same_operand_types(f, x, y)
         {
             return;
         }
@@ -938,19 +977,28 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
     if !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Store { .. })) {
         return false;
     }
-    let ana = crate::util::analyses_dom(f);
-    let dt = ana.dt();
-    let blocks_of = crate::util::inst_blocks(f);
+    let cfg_ana = crate::util::analyses(f);
+    let mut dom_ana: Option<std::rc::Rc<crate::util::Analyses>> = None;
+    let mut blocks_of = None;
     let orig_layout = f.layout.clone();
     let mut changed = false;
     for j in orig_layout {
-        if j == entry || !dt.is_reachable(j) {
+        if j == entry || matches!(f.block_insts(j).first().map(|&i| f.inst(i)), Some(InstData::LandingPad)) {
             continue;
         }
-        let preds = ana.cfg.preds(j);
-        if preds.len() < 2 || matches!(f.block_insts(j).first().map(|&i| f.inst(i)), Some(InstData::LandingPad)) {
+        let preds = cfg_ana.cfg.preds(j);
+        let jumps = |f: &Function, p: Block| p != j && matches!(f.terminator(p).map(|t| *f.inst(t)), Some(InstData::Jump { dest }) if dest.block == j);
+        // Both forms need stores from at least two distinct jump predecessors.
+        let mut with_stores = preds.iter().copied().filter(|&p| jumps(f, p) && !tail_stores(f, p).is_empty());
+        let Some(first) = with_stores.next() else { continue };
+        if !with_stores.any(|p| p != first) {
             continue;
         }
+        let dt = dom_ana.get_or_insert_with(|| crate::util::analyses_dom(f)).dt();
+        if !dt.is_reachable(j) {
+            continue;
+        }
+        let blocks_of = blocks_of.get_or_insert_with(|| crate::util::inst_blocks(f));
         let above = |f: &Function, v: Value| {
             let d = match f.value_def(v) {
                 ValueDef::Result(i, _) => blocks_of.get(i.index()).copied().unwrap_or(Block::INVALID),
@@ -963,7 +1011,6 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
             StoreBase::Slot(_) => true,
             StoreBase::Value(v) => above(f, v),
         };
-        let jumps = |f: &Function, p: Block| p != j && matches!(f.terminator(p).map(|t| *f.inst(t)), Some(InstData::Jump { dest }) if dest.block == j);
         let all_plain_jumps = preds.iter().all(|&p| jumps(f, p)) && !(1..preds.len()).any(|k| preds[..k].contains(&preds[k]));
 
         // Step A: sink stores made by EVERY predecessor directly into `j`.
@@ -1238,6 +1285,18 @@ fn forward(f: &mut Function) -> bool {
     any
 }
 
+#[derive(Default)]
+struct TailMergeScratch {
+    inst_block: Vec<u32>,
+    ext: Vec<bool>,
+    tail_pos: Vec<(u32, u16, u8)>,
+    tail_gen: u32,
+}
+
+thread_local! {
+    static TM_SCRATCH: std::cell::RefCell<TailMergeScratch> = std::cell::RefCell::new(TailMergeScratch::default());
+}
+
 /// One round of merges.
 fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
     // A tail includes at least one non-constant instruction before its
@@ -1279,19 +1338,37 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
     if !groups.values().any(|g| g.len() >= 2) {
         return false;
     }
-    // Block of every instruction in the layout, and values used outside
-    // the block that defines them.
-    let mut inst_block = vec![u32::MAX; f.insts.len()];
-    for &b in &f.layout {
-        for &i in f.block_insts(b) {
-            inst_block[i.index()] = b.0;
+    let mut sc = TM_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    // Block of every instruction in candidate blocks (and their landing pads),
+    // and values used outside the block that defines them.
+    sc.inst_block.clear();
+    sc.inst_block.resize(f.insts.len(), u32::MAX);
+    let mut has_pad_group = false;
+    for (&key, g) in &groups {
+        if g.len() < 2 {
+            continue;
+        }
+        let is_pad = matches!(key.0, End::Invoke(e) if matches!(e.unwind, Dest::Pad { .. }));
+        has_pad_group |= is_pad;
+        for &b in g {
+            for &i in f.block_insts(b) {
+                sc.inst_block[i.index()] = b.0;
+            }
+            if is_pad
+                && let Some(t) = f.terminator(b)
+                && let InstData::Invoke { unwind, .. } = *f.inst(t)
+            {
+                for &i in f.block_insts(unwind.block) {
+                    sc.inst_block[i.index()] = unwind.block.0;
+                }
+            }
         }
     }
     // Treat the arguments passed by an invoke's private landing pad like
     // the invoke's own arguments. apply() remaps the pad's jump as part of
     // the tail, so it can use results computed before the moved call.
     let mut pad_sources = FxHashMap::default();
-    if keys.iter().any(|key| matches!(key.0, End::Invoke(e) if matches!(e.unwind, Dest::Pad { .. }))) {
+    if has_pad_group {
         let ana = crate::util::analyses(f);
         for &b in &f.layout {
             let Some(t) = f.terminator(b) else { continue };
@@ -1311,16 +1388,36 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
             }
         }
     }
-    let mut ext = vec![false; f.values.len()];
+    sc.ext.clear();
+    sc.ext.resize(f.values.len(), false);
+    let inst_block = &sc.inst_block;
+    let ext = &mut sc.ext;
+    let has_pads = !pad_sources.is_empty();
     for &b in &f.layout {
-        let pad_source = pad_sources.get(&b).copied();
+        let pad_source = if has_pads { pad_sources.get(&b).copied() } else { None };
         for &i in f.block_insts(b) {
+            if matches!(
+                f.inst(i),
+                InstData::Iconst { .. }
+                    | InstData::Fconst { .. }
+                    | InstData::Vconst { .. }
+                    | InstData::StackAddr { .. }
+                    | InstData::SymbolAddr { .. }
+                    | InstData::TlsAddr { .. }
+                    | InstData::Trap { .. }
+                    | InstData::LandingPad
+                    | InstData::VariadicStart
+                    | InstData::Fence { .. }
+            ) {
+                continue;
+            }
             f.for_each_arg(i, |v| {
                 let v = f.resolve(v);
-                if let ValueDef::Result(d, _) = f.value_def(v)
-                    && inst_block[d.index()] != b.0 && Some(inst_block[d.index()]) != pad_source
-                {
-                    ext[v.index()] = true;
+                if let ValueDef::Result(d, _) = f.value_def(v) {
+                    let ib = inst_block[d.index()];
+                    if ib != u32::MAX && ib != b.0 && Some(ib) != pad_source {
+                        ext[v.index()] = true;
+                    }
                 }
             });
         }
@@ -1329,8 +1426,8 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
     // Landing pads or traps of the merged arms' own were left behind.
     let mut dropped = false;
     let mut pair: SmallVec<[(Inst, Inst); 16]> = SmallVec::new();
-    let mut tail_pos: Vec<(u32, u16, u8)> = Vec::new();
-    let mut tail_gen: u32 = 0;
+    let tail_pos = &mut sc.tail_pos;
+    let mut tail_gen = sc.tail_gen;
     for key in keys {
         let drops = matches!(key.0, End::Invoke(e) if matches!(e.normal, Dest::Trap(_)) || matches!(e.unwind, Dest::Pad { .. }));
         let mut avail = std::mem::take(groups.get_mut(&key).unwrap());
@@ -1445,6 +1542,10 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
     if dropped {
         crate::util::remove_unreachable_blocks(f);
     }
+    sc.tail_gen = tail_gen;
+    if sc.inst_block.capacity() <= 1 << 16 && sc.ext.capacity() <= 1 << 16 && sc.tail_pos.capacity() <= 1 << 16 {
+        let _ = TM_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
+    }
     changed
 }
 
@@ -1554,7 +1655,7 @@ fn apply(f: &mut Function, members: &[Block], tails: &[Vec<Inst>], srcs: &[Src],
             }
             _ => {
                 let n = std::cell::Cell::new(0usize);
-                crate::inline::remap_fixed(&mut d, &|_| {
+                crate::inline::remap_fixed(&mut d, |_| {
                     let i = n.get();
                     n.set(i + 1);
                     ops[i]

@@ -123,7 +123,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         }
         None => SmallVec::new(),
     };
-    let alias = crate::alias::AliasInfo::compute_with_lower_bounds(f, cx);
+    let mut alias: Option<crate::alias::AliasInfo> = None;
     let mut in_loop = BitSet::new(f.blocks.len());
     // Innermost loops first (headers of inner loops come later in RPO).
     for l in li.loops.iter().rev() {
@@ -150,6 +150,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         // Memory the loop may write (for hoisting plain loads).
         let mut writes: SmallVec<[crate::alias::Loc; 8]> = SmallVec::new();
         let mut opaque = false;
+        let mut sync = false;
         let mut has_call = false;
         // Calls that may write memory: each load is asked about them (a
         // callee cannot reach what only a `noalias` argument it was not
@@ -171,38 +172,15 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                     }
                     // Writes, and acquire loads / fences that may make other
                     // threads' writes visible.
-                    ref d if d.writes_memory() || d.is_sync_barrier() => opaque = true,
+                    ref d if d.is_sync_barrier() => {
+                        sync = true;
+                        opaque = true;
+                    }
+                    ref d if d.writes_memory() => opaque = true,
                     _ => {}
                 }
             }
         }
-        // An acquire load or fence in the loop may be what makes a pointer
-        // valid to read (another thread published it).
-        let sync = l.blocks.iter().any(|&b| f.block_insts(b).iter().any(|&i| f.inst(i).is_sync_barrier()));
-        let alias = &alias;
-        // `Some(true)` uses the stack proof, subject to the hoisting limit.
-        let plain_load_ok = |f: &Function, i: Inst, allow_slot: bool| -> Option<bool> {
-            let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return None };
-            if flags.contains(MemFlags::VOLATILE) || opaque || writes.len() > 64 || calls.len() > 16 {
-                return None;
-            }
-            let l = crate::alias::loc(f, addr, offset as i64, ty.bytes() as u64);
-            if writes.iter().any(|w| alias.may_alias(w, &l)) || calls.iter().any(|&c| alias.call_may_write(f, cx, c, &l)) {
-                return None;
-            }
-            let in_arg = matches!(l.base, crate::alias::Base::Val(v) if !ty.is_vector()
-                && deref.iter().any(|&(p, n)| p == v && l.off >= 0 && l.off <= n - ty.bytes() as i64));
-            if in_arg || crate::ifconv::loaded_before_in(f, cfg, dt, i, ph) {
-                return Some(false);
-            }
-            let crate::alias::Base::Slot(s) = l.base else { return None };
-            let slot = &f.slots[s.index()];
-            let size = i64::from(ty.bytes());
-            let aligned = !flags.contains(MemFlags::ALIGNED)
-                || (slot.align >= ty.bytes() && l.off % size == 0);
-            (allow_slot && size <= 8 && alias.is_private(l.base) && aligned
-                && l.off >= 0 && l.off <= i64::from(slot.size) - size).then_some(true)
-        };
         // Blocks with an edge out of the loop: a block dominating all of
         // them runs whenever the loop is entered.
         let exiting: SmallVec<[Block; 4]> =
@@ -255,8 +233,52 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 }
                 let stack_proof = if hoistable(f, &d) && anywhere(f, i, b) {
                     false
-                } else if is_load && let Some(uses_stack_proof) = plain_load_ok(f, i, b == h && !has_call && !stack_hoisted) {
-                    uses_stack_proof
+                } else if let InstData::Load { ty, flags, addr, offset } = d {
+                    if flags.contains(MemFlags::VOLATILE) || opaque || writes.len() > 64 || calls.len() > 16 {
+                        continue;
+                    }
+                    if !invariant(f, &iblock, addr) && const_of(f, addr).is_none() {
+                        continue;
+                    }
+                    let l = crate::alias::loc(f, addr, offset as i64, ty.bytes() as u64);
+                    // Reject loads that obviously overlap a same-base write or fail the
+                    // speculation / slot-alignment checks before computing full AliasInfo.
+                    if writes.iter().any(|w| w.base == l.base && w.base != crate::alias::Base::Unknown && w.overlaps(&l)) {
+                        continue;
+                    }
+                    let in_arg = matches!(l.base, crate::alias::Base::Val(v) if !ty.is_vector()
+                        && deref.iter().any(|&(p, n)| p == v && l.off >= 0 && l.off <= n - ty.bytes() as i64));
+                    let need_stack_proof = if in_arg || crate::ifconv::loaded_before_in(f, cfg, dt, i, ph) {
+                        false
+                    } else {
+                        if b != h || has_call || stack_hoisted {
+                            continue;
+                        }
+                        let crate::alias::Base::Slot(s) = l.base else { continue };
+                        let slot = &f.slots[s.index()];
+                        let size = i64::from(ty.bytes());
+                        let aligned = !flags.contains(MemFlags::ALIGNED)
+                            || (slot.align >= ty.bytes() && l.off % size == 0);
+                        if size > 8 || !aligned || l.off < 0 || l.off > i64::from(slot.size) - size {
+                            continue;
+                        }
+                        true
+                    };
+                    if !writes.is_empty() || !calls.is_empty() {
+                        let a = alias.get_or_insert_with(|| crate::alias::AliasInfo::compute_with_lower_bounds_rpo(f, &dt.rpo, cx));
+                        if writes.iter().any(|w| a.may_alias(w, &l)) || calls.iter().any(|&c| a.call_may_write(f, cx, c, &l)) {
+                            continue;
+                        }
+                        if need_stack_proof && !a.is_private(l.base) {
+                            continue;
+                        }
+                    } else if need_stack_proof {
+                        let a = alias.get_or_insert_with(|| crate::alias::AliasInfo::compute_with_lower_bounds_rpo(f, &dt.rpo, cx));
+                        if !a.is_private(l.base) {
+                            continue;
+                        }
+                    }
+                    need_stack_proof
                 } else {
                     continue;
                 };

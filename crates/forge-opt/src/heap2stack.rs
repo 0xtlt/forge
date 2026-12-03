@@ -55,7 +55,7 @@ pub const MAX_ONE: u32 = 512;
 /// Bytes of allocations moved to the stack per function.
 pub const MAX_TOTAL: u32 = 4096;
 
-/// A dense head per SSA value and one shared buffer for the use chains.
+#[derive(Default)]
 struct Users {
     head: Vec<usize>,
     entries: Vec<(Block, Inst, usize)>,
@@ -72,31 +72,74 @@ impl Users {
     }
 }
 
-type IncomingEdges = Vec<SmallVec<[(Inst, usize); 2]>>;
+#[derive(Default)]
+struct Heap2StackScratch {
+    users: Users,
+    incoming: crate::util::IncomingEdges,
+}
 
-fn users(f: &Function) -> (Users, IncomingEdges) {
-    let mut users = Users { head: vec![usize::MAX; f.values.len()], entries: Vec::new() };
-    let mut incoming: Vec<SmallVec<[(Inst, usize); 2]>> = vec![SmallVec::new(); f.blocks.len()];
+thread_local! {
+    static H2S_SCRATCH: std::cell::RefCell<Heap2StackScratch> = std::cell::RefCell::new(Heap2StackScratch::default());
+}
+
+fn build_users(f: &Function, sc: &mut Heap2StackScratch) {
+    sc.users.head.clear();
+    sc.users.head.resize(f.values.len(), usize::MAX);
+    sc.users.entries.clear();
+    macro_rules! record {
+        ($b:expr, $i:expr, $v:expr) => {{
+            let raw = $v;
+            if f.values[raw.index()].ty == Type::PTR {
+                let rv = f.resolve(raw);
+                let head = &mut sc.users.head[rv.index()];
+                if !matches!(sc.users.entries.get(*head), Some(&(ub, ui, _)) if (ub, ui) == ($b, $i)) {
+                    sc.users.entries.push(($b, $i, *head));
+                    *head = sc.users.entries.len() - 1;
+                }
+            }
+        }};
+    }
     // Prepend in reverse layout order so each chain retains forward use order.
     for &b in f.layout.iter().rev() {
         for &i in f.block_insts(b).iter().rev() {
-            f.for_each_arg(i, |v| {
-                let head = &mut users.head[f.resolve(v).index()];
-                if !matches!(users.entries.get(*head), Some(&(ub, ui, _)) if (ub, ui) == (b, i)) {
-                    users.entries.push((b, i, *head));
-                    *head = users.entries.len() - 1;
+            match *f.inst(i) {
+                InstData::Iconst { .. }
+                | InstData::Fconst { .. }
+                | InstData::Vconst { .. }
+                | InstData::StackAddr { .. }
+                | InstData::SymbolAddr { .. }
+                | InstData::TlsAddr { .. }
+                | InstData::Trap { .. }
+                | InstData::LandingPad
+                | InstData::Fence { .. }
+                | InstData::VariadicStart => {}
+                InstData::Unary { arg, .. }
+                | InstData::Load { addr: arg, .. }
+                | InstData::AtomicLoad { addr: arg, .. }
+                | InstData::Splat { arg, .. } => record!(b, i, arg),
+                InstData::Binary { args: [a, b2], .. }
+                | InstData::Icmp { args: [a, b2], .. }
+                | InstData::Fcmp { args: [a, b2], .. }
+                | InstData::Overflow { args: [a, b2], .. }
+                | InstData::Store { value: a, addr: b2, .. }
+                | InstData::AtomicStore { value: a, addr: b2, .. } => {
+                    record!(b, i, a);
+                    record!(b, i, b2);
                 }
-            });
-        }
-    }
-    for &b in &f.layout {
-        if let Some(i) = f.terminator(b) {
-            for e in 0..num_edges(f, i) {
-                incoming[edge(f, i, e).block.index()].push((i, e));
+                InstData::Select { cond, args: [a, b2] } => {
+                    record!(b, i, cond);
+                    record!(b, i, a);
+                    record!(b, i, b2);
+                }
+                InstData::Call { args, .. } | InstData::Return { args } => {
+                    for &v in f.list(args) {
+                        record!(b, i, v);
+                    }
+                }
+                _ => f.for_each_arg(i, |v| record!(b, i, v)),
             }
         }
     }
-    (users, incoming)
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
@@ -121,7 +164,7 @@ pub(crate) fn run_once(f: &mut Function, cx: &PassCtx) -> bool {
             let InstData::Call { callee, args } = *f.inst(i) else { continue };
             if args.len == 2 && f.num_results(i) == 1 && callee_is(cx.decls, callee, "__rust_alloc") {
                 allocs.push((b, i));
-            } else if !has_dealloc && callee_is(cx.decls, callee, "__rust_dealloc") {
+            } else if !has_dealloc && args.len == 3 && f.num_results(i) == 0 && callee_is(cx.decls, callee, "__rust_dealloc") {
                 has_dealloc = true;
             }
         }
@@ -129,23 +172,35 @@ pub(crate) fn run_once(f: &mut Function, cx: &PassCtx) -> bool {
     if allocs.is_empty() || !has_dealloc {
         return false;
     }
-    let mut index = None;
+    let mut sc = H2S_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    let mut built = false;
+    let mut has_incoming = false;
     let mut changed = false;
     for (ab, ai) in allocs {
         // A previous rewrite may have promoted this allocation in a group.
         if changed && !f.block_insts(ab).contains(&ai) {
             continue;
         }
-        let (us, incoming) = index.get_or_insert_with(|| users(f));
-        if try_one(f, cx, us, incoming, ab, ai) {
-            changed = true;
-            index = None;
+        if !built {
+            build_users(f, &mut sc);
+            built = true;
+            has_incoming = false;
         }
+        if try_one(f, cx, &sc.users, &mut sc.incoming, &mut has_incoming, ab, ai) {
+            changed = true;
+            built = false;
+        }
+    }
+    if sc.users.entries.capacity() > 1 << 16 {
+        sc.users.entries = Vec::new();
+    }
+    if sc.users.head.capacity() <= 1 << 16 && sc.users.entries.capacity() <= 1 << 16 && sc.incoming.capacity() <= 1 << 16 {
+        let _ = H2S_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
     }
     changed
 }
 
-fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &[SmallVec<[(Inst, usize); 2]>], ab: Block, ai: Inst) -> bool {
+fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::util::IncomingEdges, has_incoming: &mut bool, ab: Block, ai: Inst) -> bool {
     let decls = cx.decls;
     let InstData::Call { args, .. } = *f.inst(ai) else { return false };
     let aargs: SmallVec<[Value; 2]> = f.list(args).iter().map(|&v| f.resolve(v)).collect();
@@ -206,11 +261,15 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &[SmallVec<[(In
             }
         }
         let mut grew = false;
+        if !cand.is_empty() && !*has_incoming {
+            incoming_edges_with_args_into(f, incoming);
+            *has_incoming = true;
+        }
         cand.retain(|&(pv, b, k)| {
             let mut off: Option<i64> = None;
             let mut with_const = false;
             let ok = incoming[b.index()].iter().all(|&(t, e)| {
-                let a = f.resolve(f.list(edge(f, t, e).args)[k]);
+                let a = f.resolve(f.list(edge(f, t, e as usize).args)[k]);
                 if a == pv {
                     return true;
                 }
@@ -243,7 +302,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &[SmallVec<[(In
             // A param also fed by another allocation: that one joins.
             for &(pv, b, k) in &cand {
                 for &(t, e) in &incoming[b.index()] {
-                    let mut a = f.resolve(f.list(edge(f, t, e).args)[k]);
+                    let mut a = f.resolve(f.list(edge(f, t, e as usize).args)[k]);
                     if a == pv || set.contains_key(&a) {
                         continue;
                     }

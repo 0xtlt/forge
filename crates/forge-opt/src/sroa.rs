@@ -130,10 +130,12 @@ impl Analysis {
     }
 }
 
-fn analyze(f: &Function, rpo: &[Block]) -> Analysis {
+fn analyze(f: &Function, rpo: &[Block], mut derived: Vec<(StackSlot, i64)>) -> Analysis {
+    derived.clear();
+    derived.resize(f.values.len(), (StackSlot::INVALID, 0));
     let mut a = Analysis {
         slots: (0..f.slots.len()).map(|_| SlotUses::default()).collect(),
-        derived: vec![(StackSlot::INVALID, 0); f.values.len()],
+        derived,
         alias_args: std::cell::Cell::new(false),
     };
     for &b in rpo {
@@ -144,6 +146,15 @@ fn analyze(f: &Function, rpo: &[Block]) -> Analysis {
                 }
             };
             match *f.inst(i) {
+                InstData::Iconst { .. }
+                | InstData::Fconst { .. }
+                | InstData::Vconst { .. }
+                | InstData::SymbolAddr { .. }
+                | InstData::TlsAddr { .. }
+                | InstData::VariadicStart
+                | InstData::LandingPad
+                | InstData::Fence { .. }
+                | InstData::Trap { .. } => {}
                 InstData::StackAddr { slot, offset } => {
                     a.derived[f.first_result(i).index()] = (slot, offset as i64);
                 }
@@ -216,6 +227,18 @@ fn analyze(f: &Function, rpo: &[Block]) -> Analysis {
                             }
                         }
                     }
+                }
+                InstData::Unary { arg, .. } => bad(&mut a, arg),
+                InstData::Binary { args: [x, y], .. }
+                | InstData::Icmp { args: [x, y], .. }
+                | InstData::Fcmp { args: [x, y], .. } => {
+                    bad(&mut a, x);
+                    bad(&mut a, y);
+                }
+                InstData::Select { cond, args: [x, y] } => {
+                    bad(&mut a, cond);
+                    bad(&mut a, x);
+                    bad(&mut a, y);
                 }
                 _ => f.for_each_arg(i, |v| {
                     if let Some((s, _)) = a.derived(f, v) {
@@ -312,22 +335,53 @@ fn escaped_region(f: &Function, cfg: &Cfg, su: &SlotUses, escape_counts: &[u8], 
 }
 
 /// Restricts each slot to the accesses outside its escaped region.
-fn restrict(f: &Function, cfg: &Cfg, an: &mut Analysis, reach: &mut Reach) -> Vec<Option<BitSet>> {
+fn restrict(f: &Function, cfg: &Cfg, entry: Block, an: &mut Analysis, reach: &mut Option<Reach>) -> Vec<Option<BitSet>> {
+    if !an.slots.iter().any(|su| !su.bad && !su.escapes.is_empty() && (!su.accesses.is_empty() || !su.memops.is_empty())) {
+        return vec![None; an.slots.len()];
+    }
+    let mut regions = vec![None; an.slots.len()];
+    // Fast path: slots that escape in the entry block (everything is escaped)
+    // or only have accesses in their single escape block need no BFS at all.
+    let mut need_bfs = false;
+    for su in an.slots.iter_mut() {
+        if su.bad || su.escapes.is_empty() || (su.accesses.is_empty() && su.memops.is_empty()) {
+            continue;
+        }
+        if su.escapes.contains(&entry)
+            || (su.escapes.len() == 1
+                && su.accesses.iter().all(|a| a.block == su.escapes[0])
+                && su.memops.iter().all(|&(_, b)| b == su.escapes[0]))
+        {
+            su.accesses.clear();
+            su.memops.clear();
+        } else {
+            need_bfs = true;
+        }
+    }
+    if !need_bfs {
+        return regions;
+    }
+    let reach = reach.get_or_insert_with(|| Reach::new(f.blocks.len()));
     let mut escape_counts = vec![0u8; f.blocks.len()];
     for su in &an.slots {
+        if su.bad || (su.accesses.is_empty() && su.memops.is_empty()) {
+            continue;
+        }
         for &b in &su.escapes {
             let count = &mut escape_counts[b.index()];
             *count = count.saturating_add(1);
         }
     }
-    let mut regions = Vec::with_capacity(an.slots.len());
-    for su in an.slots.iter_mut() {
-        let r = if su.bad || (su.accesses.is_empty() && su.memops.is_empty()) { None } else { escaped_region(f, cfg, su, &escape_counts, reach) };
+    for (su, reg) in an.slots.iter_mut().zip(regions.iter_mut()) {
+        if su.bad || su.escapes.is_empty() || (su.accesses.is_empty() && su.memops.is_empty()) {
+            continue;
+        }
+        let r = escaped_region(f, cfg, su, &escape_counts, reach);
         if let Some(m) = &r {
             su.accesses.retain(|a| !m.contains(a.block.index()));
             su.memops.retain(|&(_, b)| !m.contains(b.index()));
         }
-        regions.push(r);
+        *reg = r;
     }
     regions
 }
@@ -340,19 +394,24 @@ pub fn sroa(f: &mut Function) -> bool {
     // predecessors into ordinary jumps: a later pad split would lose
     // their exception pointer. Capture it on private pads first.
     let split = forge_ir::unwind::needs_unwind_split(f) && forge_ir::unwind::split_unwind_edges(f);
-    // Slot forwarding normally leaves the dominator tree cached. Its RPO
-    // already identifies all reachable blocks. If the layout shrinks,
-    // refresh the CFG to drop the removed blocks' outgoing edges.
-    let mut ana = crate::util::analyses_dom(f);
-    let pruned = ana.dt().rpo.len() != f.layout.len();
+    // Start with RPO+CFG only; build the dominator tree lazily only when a
+    // slot actually turns out to be promotable.
+    let mut ana = crate::util::analyses_rpo(f);
+    let pruned = ana.rpo().len() != f.layout.len();
     if pruned {
-        f.layout.retain(|b| ana.dt().is_reachable(*b));
-        ana = crate::util::analyses_dom(f);
+        let mut live = BitSet::new(f.blocks.len());
+        for &b in ana.rpo() {
+            live.insert(b.index());
+        }
+        f.layout.retain(|b| live.contains(b.index()));
+        ana = crate::util::analyses_rpo(f);
     }
     let removed = pruned || split;
     let cfg = &ana.cfg;
-    let rpo = &ana.dt().rpo;
-    let mut an = analyze(f, rpo);
+    let rpo = ana.rpo();
+    let entry = rpo.first().copied().unwrap_or(Block::INVALID);
+    let mut kept_derived = DERIVED_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    let mut an = analyze(f, rpo, kept_derived);
     // Local slots seen only through ordinary loads, stores and fixed-size
     // byte copies need at most the alignment of the widest native load.
     // Keep the declared alignment wherever the address itself is observable.
@@ -363,23 +422,32 @@ pub fn sroa(f: &mut Function) -> bool {
             relaxed = true;
         }
     }
-    let mut reach = Reach::new(f.blocks.len());
-    let mut regions = restrict(f, cfg, &mut an, &mut reach);
+    let mut reach: Option<Reach> = None;
+    let mut regions = restrict(f, cfg, entry, &mut an, &mut reach);
     if an.slots.iter().all(|s| s.bad || (s.accesses.is_empty() && s.memops.is_empty())) {
+        kept_derived = an.derived;
+        if kept_derived.capacity() <= (1 << 16) {
+            let _ = DERIVED_SCRATCH.try_with(|s| *s.borrow_mut() = kept_derived);
+        }
         return removed || relaxed;
     }
     let mut changed = removed || relaxed;
     if an.slots.iter().any(|s| !s.bad && !s.memops.is_empty()) && expand_memops(f, &an) {
         changed = true;
-        an = analyze(f, rpo);
-        regions = restrict(f, cfg, &mut an, &mut reach);
+        an = analyze(f, rpo, an.derived);
+        regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
     if split_overlapping_words(f, &an, &regions) {
         changed = true;
-        an = analyze(f, rpo);
-        regions = restrict(f, cfg, &mut an, &mut reach);
+        an = analyze(f, rpo, an.derived);
+        regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
-    changed |= promote(f, &an, cfg, ana.dt(), &regions);
+    let dom_ana = crate::util::analyses_dom(f);
+    changed |= promote(f, &an, &dom_ana.cfg, dom_ana.dt(), &regions);
+    kept_derived = an.derived;
+    if kept_derived.capacity() <= (1 << 16) {
+        let _ = DERIVED_SCRATCH.try_with(|s| *s.borrow_mut() = kept_derived);
+    }
     if changed {
         crate::dce::dce(f);
     }
@@ -647,10 +715,17 @@ struct Scratch {
     df: Vec<SmallVec<[Block; 2]>>,
     phis: Vec<SmallVec<[(u32, Value); 2]>>,
     out: Vec<Inst>,
+    def_blocks: Vec<SmallVec<[Block; 4]>>,
+    ue_blocks: Vec<SmallVec<[Block; 4]>>,
+    def_stamp: Vec<u32>,
+    use_stamp: Vec<u32>,
+    log: Vec<(u32, Value)>,
+    work: Vec<Block>,
 }
 
 thread_local! {
     static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+    static DERIVED_SCRATCH: std::cell::RefCell<Vec<(StackSlot, i64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The thread's [`Scratch`], given back when dropped (unless a buffer grew
@@ -681,6 +756,12 @@ impl Drop for Kept {
         trim(&mut s.df);
         trim(&mut s.phis);
         trim(&mut s.out);
+        trim(&mut s.def_blocks);
+        trim(&mut s.ue_blocks);
+        trim(&mut s.def_stamp);
+        trim(&mut s.use_stamp);
+        trim(&mut s.log);
+        trim(&mut s.work);
         let _ = SCRATCH.try_with(|c| *c.borrow_mut() = s);
     }
 }
@@ -694,7 +775,7 @@ fn reset<T: Clone>(v: &mut Vec<T>, n: usize, x: T) -> &mut Vec<T> {
 
 fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[Option<BitSet>]) -> bool {
     let mut kept = Kept::take();
-    let Scratch { acc_of, live, defb, placed, df, phis, out } = &mut kept.0;
+    let Scratch { acc_of, live, defb, placed, df, phis, out, def_blocks, ue_blocks, def_stamp, use_stamp, log, work } = &mut kept.0;
     let mut var_ty: Vec<Type> = Vec::new();
     let acc_of = reset(acc_of, f.insts.len(), u32::MAX);
     let mut accs: Vec<AccInfo> = Vec::new();
@@ -800,10 +881,10 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     let nb = f.blocks.len();
 
     // Per-var def blocks and upward-exposed use blocks.
-    let mut def_blocks: Vec<SmallVec<[Block; 4]>> = vec![SmallVec::new(); nvars];
-    let mut ue_blocks: Vec<SmallVec<[Block; 4]>> = vec![SmallVec::new(); nvars];
-    let mut def_stamp = vec![u32::MAX; nvars];
-    let mut use_stamp = vec![u32::MAX; nvars];
+    let def_blocks = reset(def_blocks, nvars, SmallVec::new());
+    let ue_blocks = reset(ue_blocks, nvars, SmallVec::new());
+    let def_stamp = reset(def_stamp, nvars, u32::MAX);
+    let use_stamp = reset(use_stamp, nvars, u32::MAX);
     for &b in &dt.rpo {
         let bs = b.0;
         for &i in f.block_insts(b) {
@@ -861,9 +942,23 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     }
 
     // Param placement (pruned by liveness). Skip dominance frontier
-    // construction when no promoted field is read before a local write.
+    // construction when no promoted field can need a block param: either
+    // never read before a local write, or defined in a single block that
+    // strictly dominates all upward-exposed uses.
     let phis = reset(phis, nb, SmallVec::new());
-    if ue_blocks.iter().any(|uses| !uses.is_empty()) {
+    let needs_phi_check = |v: usize| -> bool {
+        if ue_blocks[v].is_empty() || def_blocks[v].is_empty() {
+            return false;
+        }
+        if def_blocks[v].len() == 1 {
+            let d = def_blocks[v][0];
+            if ue_blocks[v].iter().all(|&u| u != d && dt.dominates(d, u)) {
+                return false;
+            }
+        }
+        true
+    };
+    if (0..nvars).any(needs_phi_check) {
         // Dominance frontiers.
         let df = reset(df, nb, SmallVec::new());
         for &b in &dt.rpo {
@@ -889,11 +984,11 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         let live = reset(live, nb, u32::MAX);
         let defb = reset(defb, nb, u32::MAX);
         let placed = reset(placed, nb, u32::MAX);
-        let mut work: Vec<Block> = Vec::new();
+        work.clear();
         for v in 0..nvars {
             let tag = v as u32;
-            if ue_blocks[v].is_empty() {
-                continue; // never read before written in any block: no params needed
+            if !needs_phi_check(v) {
+                continue;
             }
             for &b in &def_blocks[v] {
                 defb[b.index()] = tag;
@@ -960,18 +1055,18 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     }
 
     // Renaming walk over the dominator tree.
-    let mut log: Vec<(u32, Value)> = Vec::new();
+    log.clear();
     struct Frame {
         block: Block,
         child: usize,
         mark: usize,
     }
-    let mut stack: Vec<Frame> = Vec::new();
+    let mut stack: Vec<Frame> = Vec::with_capacity(dt.rpo.len().min(32));
     let mut pending = Some(entry);
     let mut shareable: Vec<StoreBack> = Vec::new();
     // Operands only need resolving once one is an alias: one from before
     // the pass, or a load replaced earlier in this walk.
-    let mut aliases = an.alias_args.get();
+    let mut alias_bloom = if an.alias_args.get() { u64::MAX } else { 0u64 };
     loop {
         if let Some(b) = pending.take() {
             let mark = log.len();
@@ -979,21 +1074,25 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                 log.push((v, cur[v as usize]));
                 cur[v as usize] = p;
             }
-            // The new list is built in `out` and copied back into the
-            // block's own vector, so neither is reallocated block after block.
+            // Lazily populate `out` only when an instruction is removed or inserted;
+            // blocks with no promoted accesses avoid copying every instruction twice.
             let mut old = std::mem::take(&mut f.blocks[b.index()].insts);
-            out.clear();
-            if b == entry {
+            let mut dirty_out = false;
+            if b == entry && !entry_prefix.is_empty() {
+                dirty_out = true;
+                out.clear();
+                out.reserve(old.len() + entry_prefix.len());
                 out.append(&mut entry_prefix);
             }
-            for &i in &old {
+            let last_idx = old.len().saturating_sub(1);
+            for (idx, &i) in old.iter().enumerate() {
                 let ai = acc_of[i.index()];
                 if ai == u32::MAX {
                     // Loads replaced earlier in this walk dominate their uses.
-                    if aliases {
-                        resolve_args(f, i);
+                    if alias_bloom != 0 {
+                        resolve_args_bloom(f, i, alias_bloom);
                     }
-                    if f.inst(i).is_terminator() {
+                    if idx == last_idx && f.inst(i).is_terminator() {
                         let n = num_edges(f, i);
                         for e in 0..n {
                             let s = edge(f, i, e).block;
@@ -1045,8 +1144,16 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                             }
                         }
                     }
-                    out.push(i);
+                    if dirty_out {
+                        out.push(i);
+                    }
                     continue;
+                }
+                if !dirty_out {
+                    dirty_out = true;
+                    out.clear();
+                    out.reserve(old.len());
+                    out.extend_from_slice(&old[..idx]);
                 }
                 let a = accs[ai as usize];
                 let v = a.var as usize;
@@ -1065,11 +1172,13 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                     let x = extract_bits(f, out, cur[v], a.shift, a.ty);
                     let r = f.first_result(i);
                     f.replace_uses(r, x);
-                    aliases = true;
+                    alias_bloom |= 1u64 << (r.0 & 63);
                 }
             }
-            old.clear();
-            old.extend_from_slice(&out);
+            if dirty_out {
+                old.clear();
+                old.extend_from_slice(out);
+            }
             f.blocks[b.index()].insts = old;
             stack.push(Frame { block: b, child: 0, mark });
         }

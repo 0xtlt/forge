@@ -34,6 +34,11 @@ impl Arg {
 
 /// Returns the number of parameters replaced.
 pub fn propagate_constant_args(m: &mut Module) -> usize {
+    let mut touched = forge_ir::BitSet::new(m.decls.funcs.len());
+    propagate_constant_args_marked(m, &mut touched)
+}
+
+pub(crate) fn propagate_constant_args_marked(m: &mut Module, touched: &mut forge_ir::BitSet) -> usize {
     let nf = m.decls.funcs.len();
     m.bodies.resize_with(nf, || None);
     let mut cand: Vec<Option<Vec<Arg>>> = (0..nf)
@@ -162,8 +167,11 @@ pub fn propagate_constant_args(m: &mut Module) -> usize {
             }
             replaced += 1;
         }
-        let ib = &mut body.blocks[entry.index()].insts;
-        ib.splice(0..0, new_insts);
+        if !new_insts.is_empty() {
+            touched.insert(i);
+            let ib = &mut body.blocks[entry.index()].insts;
+            ib.splice(0..0, new_insts);
+        }
     }
     replaced
 }

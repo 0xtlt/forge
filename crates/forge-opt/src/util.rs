@@ -78,8 +78,6 @@ pub fn inst_const_bits(d: &InstData) -> Option<(Type, u128)> {
     }
 }
 
-/// If `v` is an integer constant, its type and (masked) bits.
-#[inline]
 /// True if `v` is provably nonzero (`nonnull` markers, stack/symbol
 /// addresses with strong references, nonzero constants, and selects/extensions of those).
 pub fn known_nonzero(f: &Function, decls: &ModuleDecls, v: Value) -> bool {
@@ -115,6 +113,8 @@ pub fn known_nonzero(f: &Function, decls: &ModuleDecls, v: Value) -> bool {
     go(f, decls, v, 0)
 }
 
+/// If `v` is an integer constant, its type and (masked) bits.
+#[inline(always)]
 pub fn iconst_of(f: &Function, v: Value) -> Option<(Type, u128)> {
     match f.value_inst_data(v)? {
         &InstData::Iconst { ty, imm } => Some((ty, mask(ty, imm as i128 as u128))),
@@ -244,9 +244,16 @@ pub fn num_edges(f: &Function, term: Inst) -> usize {
 
 /// Incoming edges of every block, `(terminator, edge index)`, stored flat:
 /// `edges[b.index()]` is the list of block `b`.
+#[derive(Default)]
 pub struct IncomingEdges {
     start: SmallVec<[u32; 10]>,
     data: SmallVec<[(Inst, u32); 8]>,
+}
+
+impl IncomingEdges {
+    pub(crate) fn capacity(&self) -> usize {
+        self.start.capacity().max(self.data.capacity())
+    }
 }
 
 impl std::ops::Index<usize> for IncomingEdges {
@@ -260,32 +267,149 @@ impl std::ops::Index<usize> for IncomingEdges {
 /// Incoming edges of every block: `(terminator, edge index)`, in layout
 /// order of the source blocks.
 pub fn incoming_edges(f: &Function) -> IncomingEdges {
+    let mut edges = IncomingEdges::default();
+    incoming_edges_into(f, &mut edges);
+    edges
+}
+
+/// Fills `edges` with the incoming edges of every block, reusing its buffers.
+pub fn incoming_edges_into(f: &Function, edges: &mut IncomingEdges) {
     let n = f.blocks.len();
     // Counts at `b + 2`: after the prefix sum `start[b + 1]` is the fill
     // cursor of `b`, and ends up as the start of `b + 1`.
-    let mut start = SmallVec::from_elem(0u32, n + 2);
+    edges.start.clear();
+    edges.start.resize(n + 2, 0);
     for &b in &f.layout {
         if let Some(t) = f.terminator(b) {
-            f.for_each_dest(t, |bc| start[bc.block.index() + 2] += 1);
+            f.for_each_dest(t, |bc| edges.start[bc.block.index() + 2] += 1);
         }
     }
     for i in 1..n + 2 {
-        start[i] += start[i - 1];
+        edges.start[i] += edges.start[i - 1];
     }
-    let mut data = SmallVec::from_elem((Inst::INVALID, 0u32), start[n + 1] as usize);
+    edges.data.clear();
+    edges.data.resize(edges.start[n + 1] as usize, (Inst::INVALID, 0u32));
     for &b in &f.layout {
         if let Some(t) = f.terminator(b) {
             let mut i = 0u32;
             f.for_each_dest(t, |bc| {
-                let at = &mut start[bc.block.index() + 1];
-                data[*at as usize] = (t, i);
+                let at = &mut edges.start[bc.block.index() + 1];
+                edges.data[*at as usize] = (t, i);
                 *at += 1;
                 i += 1;
             });
         }
     }
-    start.pop();
-    IncomingEdges { start, data }
+    edges.start.pop();
+}
+
+/// Like [`incoming_edges_into`], but only records edges carrying arguments
+/// (i.e. targeting blocks with parameters), skipping the 90%+ parameterless edges.
+pub fn incoming_edges_with_args_into(f: &Function, edges: &mut IncomingEdges) {
+    let n = f.blocks.len();
+    edges.start.clear();
+    edges.start.resize(n + 2, 0);
+    for &b in &f.layout {
+        let Some(t) = f.terminator(b) else { continue };
+        match *f.inst(t) {
+            InstData::Jump { dest } => {
+                if !dest.args.is_empty() {
+                    edges.start[dest.block.index() + 2] += 1;
+                }
+            }
+            InstData::Brif { then_dest, else_dest, .. } => {
+                if !then_dest.args.is_empty() {
+                    edges.start[then_dest.block.index() + 2] += 1;
+                }
+                if !else_dest.args.is_empty() {
+                    edges.start[else_dest.block.index() + 2] += 1;
+                }
+            }
+            InstData::Invoke { normal, unwind, .. } => {
+                if !normal.args.is_empty() {
+                    edges.start[normal.block.index() + 2] += 1;
+                }
+                if !unwind.args.is_empty() {
+                    edges.start[unwind.block.index() + 2] += 1;
+                }
+            }
+            InstData::Switch { table, .. } => {
+                let sw = &f.switches[table.index()];
+                for (_, bc) in &sw.cases {
+                    if !bc.args.is_empty() {
+                        edges.start[bc.block.index() + 2] += 1;
+                    }
+                }
+                if !sw.default.args.is_empty() {
+                    edges.start[sw.default.block.index() + 2] += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 1..n + 2 {
+        edges.start[i] += edges.start[i - 1];
+    }
+    edges.data.clear();
+    let total = edges.start[n + 1] as usize;
+    if total == 0 {
+        edges.start.pop();
+        return;
+    }
+    edges.data.resize(total, (Inst::INVALID, 0u32));
+    for &b in &f.layout {
+        let Some(t) = f.terminator(b) else { continue };
+        match *f.inst(t) {
+            InstData::Jump { dest } => {
+                if !dest.args.is_empty() {
+                    let at = &mut edges.start[dest.block.index() + 1];
+                    edges.data[*at as usize] = (t, 0);
+                    *at += 1;
+                }
+            }
+            InstData::Brif { then_dest, else_dest, .. } => {
+                if !then_dest.args.is_empty() {
+                    let at = &mut edges.start[then_dest.block.index() + 1];
+                    edges.data[*at as usize] = (t, 0);
+                    *at += 1;
+                }
+                if !else_dest.args.is_empty() {
+                    let at = &mut edges.start[else_dest.block.index() + 1];
+                    edges.data[*at as usize] = (t, 1);
+                    *at += 1;
+                }
+            }
+            InstData::Invoke { normal, unwind, .. } => {
+                if !normal.args.is_empty() {
+                    let at = &mut edges.start[normal.block.index() + 1];
+                    edges.data[*at as usize] = (t, 0);
+                    *at += 1;
+                }
+                if !unwind.args.is_empty() {
+                    let at = &mut edges.start[unwind.block.index() + 1];
+                    edges.data[*at as usize] = (t, 1);
+                    *at += 1;
+                }
+            }
+            InstData::Switch { table, .. } => {
+                let sw = &f.switches[table.index()];
+                for (i, (_, bc)) in sw.cases.iter().enumerate() {
+                    if !bc.args.is_empty() {
+                        let at = &mut edges.start[bc.block.index() + 1];
+                        edges.data[*at as usize] = (t, i as u32);
+                        *at += 1;
+                    }
+                }
+                if !sw.default.args.is_empty() {
+                    let at = &mut edges.start[sw.default.block.index() + 1];
+                    edges.data[*at as usize] = (t, sw.cases.len() as u32);
+                    *at += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    edges.start.pop();
 }
 
 /// Removes the block params of `b` where `keep[i]` is false and drops the
@@ -333,16 +457,86 @@ pub fn inst_blocks(f: &Function) -> Vec<Block> {
 
 /// Number of uses of every (resolved) value among placed instructions.
 pub fn use_counts(f: &Function) -> Vec<u32> {
+    let mut c = Vec::new();
+    use_counts_into(f, &mut c);
+    c
+}
+
+/// Fills `c` with the number of uses of every (resolved) value among placed instructions.
+pub fn use_counts_into(f: &Function, c: &mut Vec<u32>) {
+    c.clear();
     if f.values.is_empty() {
-        return Vec::new();
+        return;
     }
-    let mut c = vec![0u32; f.values.len()];
+    c.resize(f.values.len(), 0);
     for &b in &f.layout {
         for &i in f.block_insts(b) {
-            f.for_each_arg(i, |v| c[f.resolve(v).index()] += 1);
+            match *f.inst(i) {
+                InstData::Iconst { .. }
+                | InstData::Fconst { .. }
+                | InstData::Vconst { .. }
+                | InstData::StackAddr { .. }
+                | InstData::SymbolAddr { .. }
+                | InstData::TlsAddr { .. }
+                | InstData::Trap { .. }
+                | InstData::LandingPad
+                | InstData::Fence { .. }
+                | InstData::VariadicStart => {}
+                InstData::Unary { arg, .. }
+                | InstData::Load { addr: arg, .. }
+                | InstData::AtomicLoad { addr: arg, .. }
+                | InstData::Splat { arg, .. } => {
+                    c[f.resolve(arg).index()] += 1;
+                }
+                InstData::Binary { args: [a, b2], .. }
+                | InstData::Icmp { args: [a, b2], .. }
+                | InstData::Fcmp { args: [a, b2], .. }
+                | InstData::Overflow { args: [a, b2], .. }
+                | InstData::Store { value: a, addr: b2, .. }
+                | InstData::AtomicStore { value: a, addr: b2, .. } => {
+                    c[f.resolve(a).index()] += 1;
+                    c[f.resolve(b2).index()] += 1;
+                }
+                InstData::Select { cond, args: [a, b2] } => {
+                    c[f.resolve(cond).index()] += 1;
+                    c[f.resolve(a).index()] += 1;
+                    c[f.resolve(b2).index()] += 1;
+                }
+                InstData::Jump { dest } => {
+                    for &v in f.list(dest.args) {
+                        c[f.resolve(v).index()] += 1;
+                    }
+                }
+                InstData::Brif { cond, then_dest, else_dest } => {
+                    c[f.resolve(cond).index()] += 1;
+                    for &v in f.list(then_dest.args) {
+                        c[f.resolve(v).index()] += 1;
+                    }
+                    for &v in f.list(else_dest.args) {
+                        c[f.resolve(v).index()] += 1;
+                    }
+                }
+                InstData::Call { args, .. } | InstData::Return { args } => {
+                    for &v in f.list(args) {
+                        c[f.resolve(v).index()] += 1;
+                    }
+                }
+                _ => {
+                    f.for_each_arg(i, |v| c[f.resolve(v).index()] += 1);
+                }
+            }
         }
     }
-    c
+}
+
+#[derive(Default)]
+struct UnreachScratch {
+    seen: Vec<u64>,
+    stack: Vec<Block>,
+}
+
+thread_local! {
+    static UNREACH_SCRATCH: RefCell<UnreachScratch> = const { RefCell::new(UnreachScratch { seen: Vec::new(), stack: Vec::new() }) };
 }
 
 /// Removes blocks not reachable from the entry. Returns true if any was removed.
@@ -351,25 +545,70 @@ pub fn remove_unreachable_blocks(f: &mut Function) -> bool {
         return false;
     }
     let entry = f.layout[0];
-    let mut seen = BitSet::new(f.blocks.len());
-    let mut stack = SmallVec::<[Block; 16]>::new();
-    stack.push(entry);
-    seen.insert(entry.index());
-    while let Some(b) = stack.pop() {
-        if let Some(t) = f.terminator(b) {
-            f.for_each_dest(t, |bc| {
-                if seen.insert(bc.block.index()) {
-                    stack.push(bc.block);
+    let nb = f.blocks.len();
+    let words = nb.div_ceil(64);
+    let remove = |f: &mut Function, sc: &mut UnreachScratch| {
+        sc.seen.clear();
+        sc.seen.resize(words, 0);
+        sc.stack.clear();
+        let UnreachScratch { seen, stack } = sc;
+        let e = entry.index();
+        seen[e >> 6] |= 1u64 << (e & 63);
+        stack.push(entry);
+        let mut seen_count = 1usize;
+        macro_rules! visit {
+            ($blk:expr) => {{
+                let idx = $blk.index();
+                let w = &mut seen[idx >> 6];
+                let bit = 1u64 << (idx & 63);
+                if *w & bit == 0 {
+                    *w |= bit;
+                    seen_count += 1;
+                    stack.push($blk);
                 }
-            });
+            }};
         }
-    }
-    let before = f.layout.len();
-    if before == f.blocks.len() && seen.count() == before {
-        return false;
-    }
-    f.layout.retain(|b| seen.contains(b.index()));
-    f.layout.len() != before
+        while let Some(b) = stack.pop() {
+            if let Some(t) = f.terminator(b) {
+                match *f.inst(t) {
+                    InstData::Jump { dest } => visit!(dest.block),
+                    InstData::Brif { then_dest, else_dest, .. } => {
+                        visit!(then_dest.block);
+                        visit!(else_dest.block);
+                    }
+                    InstData::Invoke { normal, unwind, .. } => {
+                        visit!(normal.block);
+                        visit!(unwind.block);
+                    }
+                    InstData::Switch { table, .. } => {
+                        let sw = &f.switches[table.index()];
+                        for &(_, bc) in &sw.cases {
+                            visit!(bc.block);
+                        }
+                        visit!(sw.default.block);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let before = f.layout.len();
+        if before == nb && seen_count == before {
+            return false;
+        }
+        f.layout.retain(|b| {
+            let idx = b.index();
+            seen[idx >> 6] & (1u64 << (idx & 63)) != 0
+        });
+        f.layout.len() != before
+    };
+    UNREACH_SCRATCH.try_with(|s| {
+        let mut sc = s.borrow_mut();
+        let changed = remove(f, &mut sc);
+        if sc.seen.capacity() > 1024 || sc.stack.capacity() > 1 << 16 {
+            *sc = UnreachScratch::default();
+        }
+        changed
+    }).unwrap_or_else(|_| remove(f, &mut UnreachScratch::default()))
 }
 
 /// The analyses of one control-flow graph, shared by the passes that run on
@@ -500,24 +739,45 @@ pub fn analyses_loops(f: &Function) -> Rc<Analyses> {
 }
 
 #[inline(always)]
-fn res(values: &[ValueData], mut v: Value) -> Value {
-    while let ValueDef::Alias(t) = values[v.index()].def {
-        v = t;
+fn res_in_place(values: &[ValueData], v: &mut Value) {
+    if let ValueDef::Alias(mut t) = values[v.index()].def {
+        while let ValueDef::Alias(next) = values[t.index()].def {
+            t = next;
+        }
+        *v = t;
     }
-    v
+}
+
+#[inline(always)]
+fn res_in_place_bloom(values: &[ValueData], v: &mut Value, bloom: u64) {
+    if (bloom >> (v.0 & 63)) & 1 != 0
+        && let ValueDef::Alias(mut t) = values[v.index()].def
+    {
+        while let ValueDef::Alias(next) = values[t.index()].def {
+            t = next;
+        }
+        *v = t;
+    }
 }
 
 #[inline]
 fn res_list(values: &[ValueData], pool: &mut [Value], l: ValueList) {
     for v in &mut pool[l.start as usize..(l.start + l.len) as usize] {
-        *v = res(values, *v);
+        res_in_place(values, v);
+    }
+}
+
+#[inline]
+fn res_list_bloom(values: &[ValueData], pool: &mut [Value], l: ValueList, bloom: u64) {
+    for v in &mut pool[l.start as usize..(l.start + l.len) as usize] {
+        res_in_place_bloom(values, v, bloom);
     }
 }
 
 /// Resolves the operands of `inst` in place (no allocation).
 pub fn resolve_args(f: &mut Function, inst: Inst) {
     let Function { insts, values, pool, switches, .. } = f;
-    let r = |v: &mut Value| *v = res(values, *v);
+    let r = |v: &mut Value| res_in_place(values, v);
     match &mut insts[inst.index()] {
         InstData::Iconst { .. }
         | InstData::Fconst { .. }
@@ -534,7 +794,7 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         | InstData::ExtractLane { arg, .. }
         | InstData::VUnary { arg, .. }
         | InstData::VReduce { arg, .. }
-            | InstData::VBitmask { arg, .. } => r(arg),
+        | InstData::VBitmask { arg, .. } => r(arg),
         InstData::VSelect { args } => {
             for a in args.iter_mut() {
                 r(a);
@@ -605,6 +865,102 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
     }
 }
 
+/// Resolves the operands of `inst` in place, skipping `f.values` lookups
+/// for values whose low 6-bit hash is absent from `bloom`.
+#[inline]
+pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
+    if bloom == 0 {
+        return;
+    }
+    let Function { insts, values, pool, switches, .. } = f;
+    let r = |v: &mut Value| res_in_place_bloom(values, v, bloom);
+    match &mut insts[inst.index()] {
+        InstData::Iconst { .. }
+        | InstData::Fconst { .. }
+        | InstData::VariadicStart
+        | InstData::StackAddr { .. }
+        | InstData::SymbolAddr { .. }
+        | InstData::TlsAddr { .. }
+        | InstData::Fence { .. }
+        | InstData::Vconst { .. }
+        | InstData::LandingPad
+        | InstData::Trap { .. } => {}
+        InstData::Unary { arg, .. }
+        | InstData::Splat { arg, .. }
+        | InstData::ExtractLane { arg, .. }
+        | InstData::VUnary { arg, .. }
+        | InstData::VReduce { arg, .. }
+        | InstData::VBitmask { arg, .. } => r(arg),
+        InstData::VSelect { args } => {
+            for a in args.iter_mut() {
+                r(a);
+            }
+        }
+        InstData::Binary { args, .. }
+        | InstData::Overflow { args, .. }
+        | InstData::Icmp { args, .. }
+        | InstData::Fcmp { args, .. }
+        | InstData::InsertLane { args, .. }
+        | InstData::VBinary { args, .. }
+        | InstData::VIcmp { args, .. }
+        | InstData::VFcmp { args, .. }
+        | InstData::Shuffle { args, .. } => {
+            let [a, b] = args;
+            r(a);
+            r(b);
+        }
+        InstData::Select { cond, args } => {
+            r(cond);
+            let [a, b] = args;
+            r(a);
+            r(b);
+        }
+        InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => r(addr),
+        InstData::Store { value, addr, .. } | InstData::AtomicStore { value, addr, .. } => {
+            r(value);
+            r(addr);
+        }
+        InstData::AtomicRmw { addr, value, .. } => {
+            r(addr);
+            r(value);
+        }
+        InstData::AtomicCas { addr, expected, replacement, .. } => {
+            r(addr);
+            r(expected);
+            r(replacement);
+        }
+        InstData::MemOp { args, .. } => {
+            for a in args.iter_mut() {
+                r(a);
+            }
+        }
+        InstData::Call { args, .. } => res_list_bloom(values, pool, *args, bloom),
+        InstData::CallIndirect { callee, args, .. } => {
+            r(callee);
+            res_list_bloom(values, pool, *args, bloom);
+        }
+        InstData::Jump { dest } => res_list_bloom(values, pool, dest.args, bloom),
+        InstData::Brif { cond, then_dest, else_dest } => {
+            r(cond);
+            res_list_bloom(values, pool, then_dest.args, bloom);
+            res_list_bloom(values, pool, else_dest.args, bloom);
+        }
+        InstData::Switch { arg, table } => {
+            r(arg);
+            let t = &switches[table.index()];
+            for (_, bc) in &t.cases {
+                res_list_bloom(values, pool, bc.args, bloom);
+            }
+            res_list_bloom(values, pool, t.default.args, bloom);
+        }
+        InstData::Return { args } => res_list_bloom(values, pool, *args, bloom),
+        InstData::Invoke { normal, unwind, .. } => {
+            res_list_bloom(values, pool, normal.args, bloom);
+            res_list_bloom(values, pool, unwind.args, bloom);
+        }
+    }
+}
+
 /// The invariant every pass maintains: no placed instruction has an
 /// aliased operand (passes rely on it to skip resolution). Returns the first
 /// offending instruction.
@@ -623,6 +979,21 @@ pub fn find_aliased_operand(f: &Function) -> Option<(Block, Inst, Value)> {
         }
     }
     None
+}
+
+/// Resolves every operand of every placed instruction whose low 6-bit hash is
+/// present in `bloom` (skipping `f.values` lookups for all other operands).
+pub fn resolve_aliases_bloom(f: &mut Function, bloom: u64) {
+    if bloom == 0 {
+        return;
+    }
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        for k in 0..f.blocks[b.index()].insts.len() {
+            let i = f.blocks[b.index()].insts[k];
+            resolve_args_bloom(f, i, bloom);
+        }
+    }
 }
 
 /// Resolves every operand of every placed instruction (cheaper than
@@ -798,7 +1169,7 @@ block3:
             let mut actual = f.clone();
             let mut expected = f.clone();
             crate::optimize_function(&mut actual, decls, level);
-            crate::run_pipeline(early.iter().chain(late).copied(), &mut expected, &cx, opts, &unguarded);
+            crate::run_pipeline(early.iter().chain(late).copied(), &mut expected, &cx, opts, &unguarded, 0);
             assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{} at {level:?}", f.name);
         }
     }

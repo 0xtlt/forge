@@ -25,16 +25,45 @@ use crate::PassCtx;
 use crate::fold;
 use crate::util::*;
 
+#[derive(Default)]
+struct ThreadScratch {
+    use_block: Vec<u32>,
+    incoming: IncomingEdges,
+    uses: Vec<u32>,
+}
+
+thread_local! {
+    static THREAD_SCRATCH: std::cell::RefCell<ThreadScratch> = std::cell::RefCell::new(ThreadScratch::default());
+}
+
+fn recycle_scratch(scratch: ThreadScratch) {
+    if scratch.use_block.capacity() <= 1 << 16 && scratch.incoming.capacity() <= 1 << 16 && scratch.uses.capacity() <= 1 << 16 {
+        let _ = THREAD_SCRATCH.try_with(|s| *s.borrow_mut() = scratch);
+    }
+}
+
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     // Every rewrite needs a distinct source and destination block.
     if f.layout.len() < 2 {
         return false;
     }
-    let a = branch_tail_dup(f);
+    let entry = f.entry_block();
+    let has_params = f.layout.iter().any(|&b| Some(b) != entry && !f.blocks[b.index()].params.is_empty());
+    let a = if has_params { branch_tail_dup(f) } else { false };
     let b = eq_thread(f);
     let c = merge_range_checks(f) | bit_tests(f);
-    let d = fold_param_compares(f) | sink_ord_compares(f) | sink_param_truncs(f);
-    let e = jump_thread(f);
+    let (d, e) = if has_params || a || b || c {
+        let has_p = f.layout.iter().any(|&blk| Some(blk) != f.entry_block() && !f.blocks[blk.index()].params.is_empty());
+        if has_p {
+            let d = fold_param_compares(f) | sink_ord_compares(f) | sink_param_truncs(f);
+            let e = jump_thread(f);
+            (d, e)
+        } else {
+            (false, false)
+        }
+    } else {
+        (false, false)
+    };
     // Threading a `None` edge past a niche test leaves tests of one value in
     // a row (`x != '\''` then `x == '='`).
     if e {
@@ -72,10 +101,14 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
 /// hence the predecessors too.
 pub fn ord_switch_dup(f: &mut Function) -> bool {
     let entry = f.entry_block();
-    let mut incoming: Option<IncomingEdges> = None;
+    if !f.layout.iter().any(|&j| Some(j) != entry && f.block_params(j).len() == 1 && f.block_insts(j).len() == 1) {
+        return false;
+    }
+    let mut sc = THREAD_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    let mut has_incoming = false;
     let mut home: Option<Vec<Block>> = None;
     // Of the function as it was on entry: a param's own uses do not change.
-    let mut uses: Option<Vec<u32>> = None;
+    let mut has_uses = false;
     let mut changed = false;
     for j in f.layout.clone() {
         if Some(j) == entry || f.block_params(j).len() != 1 || f.block_insts(j).len() != 1 {
@@ -99,7 +132,14 @@ pub fn ord_switch_dup(f: &mut Function) -> bool {
                     continue;
                 }
                 let InstData::Switch { arg, table } = *f.inst(f.block_insts(k)[0]) else { continue };
-                if f.resolve(arg) != p || incoming.get_or_insert_with(|| incoming_edges(f))[k.index()].len() != 1 {
+                if f.resolve(arg) != p {
+                    continue;
+                }
+                if !has_incoming {
+                    incoming_edges_into(f, &mut sc.incoming);
+                    has_incoming = true;
+                }
+                if sc.incoming[k.index()].len() != 1 {
                     continue;
                 }
                 let t = &f.switches[table.index()];
@@ -113,10 +153,21 @@ pub fn ord_switch_dup(f: &mut Function) -> bool {
         // passed it, would be left without it by a predecessor that goes
         // straight there), and a few predecessors share the switch (each
         // gets up to two compares of its own).
-        if cases.len() > 3 || uses.get_or_insert_with(|| use_counts(f))[p.index()] != own_uses {
+        if cases.len() > 3 {
             continue;
         }
-        let edges: SmallVec<[(Inst, u32); 4]> = SmallVec::from_slice(&incoming.get_or_insert_with(|| incoming_edges(f))[j.index()]);
+        if !has_uses {
+            use_counts_into(f, &mut sc.uses);
+            has_uses = true;
+        }
+        if sc.uses[p.index()] != own_uses {
+            continue;
+        }
+        if !has_incoming {
+            incoming_edges_into(f, &mut sc.incoming);
+            has_incoming = true;
+        }
+        let edges: SmallVec<[(Inst, u32); 4]> = SmallVec::from_slice(&sc.incoming[j.index()]);
         if edges.is_empty() || edges.len() > 4 {
             continue;
         }
@@ -185,9 +236,10 @@ pub fn ord_switch_dup(f: &mut Function) -> bool {
         }
         if changed {
             // The edges of the targets changed.
-            incoming = None;
+            has_incoming = false;
         }
     }
+    recycle_scratch(sc);
     if changed {
         remove_unreachable_blocks(f);
     }
@@ -350,8 +402,9 @@ pub fn fact_thread(f: &mut Function) -> bool {
 pub fn sink_param_truncs(f: &mut Function) -> bool {
     let entry = f.entry_block();
     let mut changed = false;
-    let mut incoming = None;
-    let mut uses: Option<Vec<u32>> = None;
+    let mut sc: Option<ThreadScratch> = None;
+    let mut has_incoming = false;
+    let mut has_uses = false;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         if Some(b) == entry || f.blocks[b.index()].params.is_empty() {
@@ -365,11 +418,20 @@ pub fn sink_param_truncs(f: &mut Function) -> bool {
             if pb != b || !ty.is_int() {
                 continue;
             }
-            if uses.get_or_insert_with(|| use_counts(f))[p.index()] != 1 {
+            let s = sc.get_or_insert_with(|| THREAD_SCRATCH.try_with(|x| std::mem::take(&mut *x.borrow_mut())).unwrap_or_default());
+            if !has_uses {
+                use_counts_into(f, &mut s.uses);
+                has_uses = true;
+            }
+            if s.uses[p.index()] != 1 {
                 continue;
             }
             // These rewrites change edge arguments but preserve terminators and targets.
-            let edges = &incoming.get_or_insert_with(|| incoming_edges(f))[b.index()];
+            if !has_incoming {
+                incoming_edges_with_args_into(f, &mut s.incoming);
+                has_incoming = true;
+            }
+            let edges: SmallVec<[(Inst, u32); 4]> = SmallVec::from_slice(&s.incoming[b.index()]);
             let folds = |f: &Function, a: Value| {
                 iconst_of(f, a).is_some()
                     || matches!(
@@ -386,7 +448,7 @@ pub fn sink_param_truncs(f: &mut Function) -> bool {
             }
             let np = f.append_block_param(b, ty);
             let home = inst_blocks(f);
-            for &(t, e) in edges {
+            for &(t, e) in &edges {
                 let a = arg_of(f, t, e);
                 let pblk = home[t.index()];
                 let (ti, tv) = make1(f, InstData::Unary { op: UnaryOp::Trunc, ty, arg: a }, ty);
@@ -400,11 +462,14 @@ pub fn sink_param_truncs(f: &mut Function) -> bool {
                 f.blocks[pblk.index()].insts.insert(pos, ti);
                 append_edge_args(f, t, e as usize, &[tv]);
             }
-            replace_param_use(f, b, pi, i, np, edges);
+            replace_param_use(f, b, pi, i, np, &edges);
             changed = true;
-            uses = None;
+            has_uses = false;
             break;
         }
+    }
+    if let Some(s) = sc {
+        recycle_scratch(s);
     }
     if changed {
         f.resolve_all_aliases();
@@ -421,10 +486,11 @@ pub fn sink_param_truncs(f: &mut Function) -> bool {
 pub fn sink_ord_compares(f: &mut Function) -> bool {
     let entry = f.entry_block();
     let mut changed = false;
-    let mut incoming = None;
+    let mut sc: Option<ThreadScratch> = None;
+    let mut has_incoming = false;
     // Of the function as it was on entry: the first compare of a param
     // with a constant asks, and nothing is rewritten before one passed.
-    let mut uses = None;
+    let mut has_uses = false;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         if Some(b) == entry || f.blocks[b.index()].params.is_empty() {
@@ -440,11 +506,23 @@ pub fn sink_ord_compares(f: &mut Function) -> bool {
                 _ => continue,
             };
             let ValueDef::Param(pb, pi) = f.values[p.index()].def else { continue };
-            if pb != b || uses.get_or_insert_with(|| use_counts(f))[p.index()] != 1 {
+            if pb != b {
+                continue;
+            }
+            let s = sc.get_or_insert_with(|| THREAD_SCRATCH.try_with(|x| std::mem::take(&mut *x.borrow_mut())).unwrap_or_default());
+            if !has_uses {
+                use_counts_into(f, &mut s.uses);
+                has_uses = true;
+            }
+            if s.uses[p.index()] != 1 {
                 continue;
             }
             // These rewrites change edge arguments but preserve terminators and targets.
-            let edges = &incoming.get_or_insert_with(|| incoming_edges(f))[b.index()];
+            if !has_incoming {
+                incoming_edges_with_args_into(f, &mut s.incoming);
+                has_incoming = true;
+            }
+            let edges: SmallVec<[(Inst, u32); 4]> = SmallVec::from_slice(&s.incoming[b.index()]);
             if edges.is_empty() {
                 continue;
             }
@@ -457,7 +535,7 @@ pub fn sink_ord_compares(f: &mut Function) -> bool {
             }
             let np = f.append_block_param(b, Type::I8);
             let kty = f.value_type(p);
-            for &(t, e) in edges {
+            for &(t, e) in &edges {
                 let a = f.resolve(f.list(edge(f, t, e as usize).args)[pi as usize]);
                 // On an unwind edge the compare must precede the call,
                 // not just the predecessor's terminator.
@@ -473,10 +551,13 @@ pub fn sink_ord_compares(f: &mut Function) -> bool {
                 f.blocks[pblk.index()].insts.insert(pos + 1, ci);
                 append_edge_args(f, t, e as usize, &[cv]);
             }
-            replace_param_use(f, b, pi, i, np, edges);
+            replace_param_use(f, b, pi, i, np, &edges);
             changed = true;
             break;
         }
+    }
+    if let Some(s) = sc {
+        recycle_scratch(s);
     }
     if changed {
         f.resolve_all_aliases();
@@ -499,7 +580,8 @@ fn replace_param_use(f: &mut Function, b: Block, pi: u16, i: Inst, np: Value, ed
 /// passes a decoded value.
 pub fn fold_param_compares(f: &mut Function) -> bool {
     let entry = f.entry_block();
-    let mut incoming: Option<IncomingEdges> = None;
+    let mut sc: Option<ThreadScratch> = None;
+    let mut has_incoming = false;
     let mut changed = false;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
@@ -522,7 +604,12 @@ pub fn fold_param_compares(f: &mut Function) -> bool {
                 continue;
             }
             let ty = f.value_type(p);
-            let inc = incoming.get_or_insert_with(|| incoming_edges(f));
+            let s = sc.get_or_insert_with(|| THREAD_SCRATCH.try_with(|x| std::mem::take(&mut *x.borrow_mut())).unwrap_or_default());
+            if !has_incoming {
+                incoming_edges_with_args_into(f, &mut s.incoming);
+                has_incoming = true;
+            }
+            let inc = &s.incoming;
             let mut res: Option<bool> = None;
             let mut ok = !inc[b.index()].is_empty();
             for &(t, e) in &inc[b.index()] {
@@ -547,6 +634,9 @@ pub fn fold_param_compares(f: &mut Function) -> bool {
             f.replace_uses(old, cv);
             changed = true;
         }
+    }
+    if let Some(s) = sc {
+        recycle_scratch(s);
     }
     if changed {
         f.resolve_all_aliases();
@@ -890,40 +980,51 @@ const UNUSED_BLOCK: u32 = u32::MAX;
 
 /// Moves constants (`iconst`, `symbol_addr`) used in exactly one other
 /// block to the start of that block.
-fn sink_constants(f: &mut Function) -> Vec<u32> {
+fn sink_constants(f: &mut Function, use_block: &mut Vec<u32>) {
     // Per value: the one block using it, `MANY` for several, `UNUSED_BLOCK`.
     const MANY: u32 = u32::MAX - 1;
-    let mut use_block = vec![UNUSED_BLOCK; f.values.len()];
+    use_block.clear();
+    use_block.resize(f.values.len(), UNUSED_BLOCK);
+    let mut consts: SmallVec<[(Block, Inst); 16]> = SmallVec::new();
     for &b in &f.layout {
         for &i in f.block_insts(b) {
-            f.for_each_arg(i, |v| {
-                let u = &mut use_block[f.resolve(v).index()];
-                if *u == UNUSED_BLOCK {
-                    *u = b.0;
-                } else if *u != b.0 {
-                    *u = MANY;
+            match f.inst(i) {
+                InstData::Iconst { .. } | InstData::SymbolAddr { .. } => {
+                    consts.push((b, i));
                 }
-            });
+                InstData::Fconst { .. }
+                | InstData::Vconst { .. }
+                | InstData::StackAddr { .. }
+                | InstData::TlsAddr { .. }
+                | InstData::Trap { .. }
+                | InstData::LandingPad
+                | InstData::VariadicStart
+                | InstData::Fence { .. } => {}
+                _ => {
+                    f.for_each_arg(i, |v| {
+                        let u = &mut use_block[f.resolve(v).index()];
+                        if *u == UNUSED_BLOCK {
+                            *u = b.0;
+                        } else if *u != b.0 {
+                            *u = MANY;
+                        }
+                    });
+                }
+            }
         }
     }
-    let mut moves: Vec<(Block, Inst, Block)> = Vec::new();
-    for &b in &f.layout {
-        for &i in f.block_insts(b) {
-            if !matches!(f.inst(i), InstData::Iconst { .. } | InstData::SymbolAddr { .. }) {
-                continue;
-            }
-            let r = f.first_result(i);
-            let u = use_block[r.index()];
-            if u != UNUSED_BLOCK && u != MANY && u != b.0 {
-                moves.push((b, i, Block(u)));
-            }
+    let mut moves: SmallVec<[(Block, Inst, Block); 8]> = SmallVec::new();
+    for (b, i) in consts {
+        let r = f.first_result(i);
+        let u = use_block[r.index()];
+        if u != UNUSED_BLOCK && u != MANY && u != b.0 {
+            moves.push((b, i, Block(u)));
         }
     }
     for (b, i, u) in moves {
         f.blocks[b.index()].insts.retain(|&x| x != i);
         f.blocks[u.index()].insts.insert(0, i);
     }
-    use_block
 }
 
 /// Threading on known equalities.
@@ -942,7 +1043,8 @@ fn sink_constants(f: &mut Function) -> Vec<u32> {
 /// single-predecessor target of the `== C` edge of a `brif` or `switch`.
 pub fn eq_thread(f: &mut Function) -> bool {
     // Moving operand-free constants leaves the use blocks of every value unchanged.
-    let use_block = sink_constants(f);
+    let mut use_block = THREAD_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().use_block)).unwrap_or_default();
+    sink_constants(f, &mut use_block);
     // `icmp eq/ne` of a value with a constant, either operand order.
     let eq_test = |f: &Function, c: Value| -> Option<(Value, IntCC, u128)> {
         let &InstData::Icmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [a, b] } = f.value_inst_data(c)? else { return None };
@@ -952,59 +1054,11 @@ pub fn eq_thread(f: &mut Function) -> bool {
             _ => None,
         }
     };
-    let ana = crate::util::analyses_dom(f);
-    let (cfg, dt) = (&ana.cfg, ana.dt());
     let nb = f.blocks.len();
-    // Known equality established on entry to each block.
-    let mut fact: Vec<Option<(Value, u128)>> = vec![None; nb];
-    for &b in &f.layout {
-        let [p] = cfg.preds(b) else { continue };
-        let Some(t) = f.terminator(*p) else { continue };
-        match *f.inst(t) {
-            InstData::Brif { cond, then_dest, else_dest } if then_dest.block != else_dest.block => {
-                if let Some((x, cc, k)) = eq_test(f, cond) {
-                    let eq_dest = if cc == IntCC::Eq { then_dest.block } else { else_dest.block };
-                    if eq_dest == b {
-                        fact[b.index()] = Some((x, k));
-                    }
-                }
-            }
-            InstData::Switch { arg, table } => {
-                let sw = &f.switches[table.index()];
-                if sw.default.block != b {
-                    let mut hits = sw.cases.iter().filter(|(_, bc)| bc.block == b);
-                    if let Some(&(k, _)) = hits.next() && hits.next().is_none() {
-                        fact[b.index()] = Some((f.resolve(arg), mask(f.value_type(arg), k as u128)));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let known = |p: Block, x: Value| -> Option<u128> {
-        let mut d = Some(p);
-        let mut n = 0;
-        while let Some(b) = d {
-            if let Some((v, k)) = fact[b.index()]
-                && v == x
-            {
-                return Some(k);
-            }
-            n += 1;
-            if n > 256 {
-                return None;
-            }
-            d = dt.idom(b);
-        }
-        None
-    };
     // Qualifying blocks: no params; only `c = icmp eq/ne x, K` (and
     // constants) feeding `brif c`, nothing defined here used elsewhere.
-    // Without a known equality no edge is decided.
-    if fact.iter().all(|x| x.is_none()) {
-        return false;
-    }
-    let mut q = vec![None; nb];
+    // Check before building DomTree: most functions have no qualifying block.
+    let mut q: Vec<Option<(Value, IntCC, u128, BlockCall, BlockCall)>> = Vec::new();
     for &b in &f.layout {
         if !f.block_params(b).is_empty() {
             continue;
@@ -1030,8 +1084,68 @@ pub fn eq_thread(f: &mut Function) -> bool {
         })) {
             continue;
         }
+        if q.is_empty() {
+            q.resize(nb, None);
+        }
         q[b.index()] = Some((x, cc, k, then_dest, else_dest));
     }
+    if use_block.capacity() <= 1 << 16 {
+        let _ = THREAD_SCRATCH.try_with(|s| s.borrow_mut().use_block = use_block);
+    }
+    if q.is_empty() {
+        return false;
+    }
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
+    // Known equality established on entry to each block.
+    let mut fact: Vec<Option<(Value, u128)>> = vec![None; nb];
+    let mut any_fact = false;
+    for &b in &f.layout {
+        let [p] = cfg.preds(b) else { continue };
+        let Some(t) = f.terminator(*p) else { continue };
+        match *f.inst(t) {
+            InstData::Brif { cond, then_dest, else_dest } if then_dest.block != else_dest.block => {
+                if let Some((x, cc, k)) = eq_test(f, cond) {
+                    let eq_dest = if cc == IntCC::Eq { then_dest.block } else { else_dest.block };
+                    if eq_dest == b {
+                        fact[b.index()] = Some((x, k));
+                        any_fact = true;
+                    }
+                }
+            }
+            InstData::Switch { arg, table } => {
+                let sw = &f.switches[table.index()];
+                if sw.default.block != b {
+                    let mut hits = sw.cases.iter().filter(|(_, bc)| bc.block == b);
+                    if let Some(&(k, _)) = hits.next() && hits.next().is_none() {
+                        fact[b.index()] = Some((f.resolve(arg), mask(f.value_type(arg), k as u128)));
+                        any_fact = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !any_fact {
+        return false;
+    }
+    let known = |p: Block, x: Value| -> Option<u128> {
+        let mut d = Some(p);
+        let mut n = 0;
+        while let Some(b) = d {
+            if let Some((v, k)) = fact[b.index()]
+                && v == x
+            {
+                return Some(k);
+            }
+            n += 1;
+            if n > 256 {
+                return None;
+            }
+            d = dt.idom(b);
+        }
+        None
+    };
     let mut edits: Vec<(Inst, usize, BlockCall)> = Vec::new();
     for &b in &f.layout {
         let Some((x, _, _, _, _)) = q[b.index()] else { continue };
@@ -1517,6 +1631,28 @@ fn thread_target(f: &Function, b: Block, term: Inst, body: &[Inst], cond: Value,
 
 fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadAnalyses>) -> Option<bool> {
     let entry = f.entry_block()?;
+    if analyses.is_none() {
+        let mut any_cand = false;
+        for &b in &f.layout {
+            if b == entry || skip.contains(b.index()) || f.blocks[b.index()].params.is_empty() {
+                continue;
+            }
+            let insts = f.block_insts(b);
+            if insts.len() > MAX_BODY + 1 {
+                continue;
+            }
+            let Some((&term, body)) = insts.split_last() else { continue };
+            if matches!(*f.inst(term), InstData::Brif { .. } | InstData::Switch { .. })
+                && body.iter().all(|&i| f.inst(i).is_pure())
+            {
+                any_cand = true;
+                break;
+            }
+        }
+        if !any_cand {
+            return None;
+        }
+    }
     let (ana, incoming) = analyses.take().unwrap_or_else(|| (crate::util::analyses_dom(f), incoming_edges(f)));
     let (cfg, dt) = (&ana.cfg, ana.dt());
     // Find a candidate.
@@ -1601,50 +1737,79 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
         threaded_targets.insert(succ_blocks[k].index());
     }
     let b_only = |s: Block| cfg.preds(s) == [b];
-    // The child of b in the dominator tree that dominates `ub`, if it is a
-    // successor of b that only b enters.
-    let owner = |ub: Block| -> Option<Block> {
-        let mut x = ub;
-        while dt.idom(x).is_some_and(|d| d != b) {
-            x = dt.idom(x).unwrap();
-        }
-        (dt.idom(x) == Some(b) && succ_blocks.contains(&x) && b_only(x)).then_some(x)
-    };
-    // Body values used outside b (a `trunc` of a param that later blocks
-    // test again) are recomputed at the top of the b-only successor
-    // owning the use, from b's params (carried there below).
+    // Collect all blocks that could possibly use `b`'s values: strictly
+    // dominated blocks (via `dt.children[b]`), plus any unreachable blocks
+    // still in `f.layout` from an earlier round. Each strictly dominated
+    // block already knows its direct child of `b` in O(1).
     let mut outside: SmallVec<[(Inst, Block); 4]> = SmallVec::new();
-    // Only these blocks can use b's values after cloning: the original use
-    // sites and the successors into which their dependencies are copied.
-    let mut owners = vec![None; f.blocks.len()];
+    let mut owners: SmallVec<[(Block, Block); 8]> = SmallVec::new();
+    let mut owned_set: BitSet = BitSet::new(0);
     let can_clone = body.iter().all(|&i| f.num_results(i) == 1);
     let mut bad = false;
-    'uses: for &ub in &f.layout {
-        if ub == b {
-            continue;
+    let has_unreachable = dt.rpo.len() != f.layout.len();
+    let has_children = !dt.children[b.index()].is_empty();
+    if has_children || has_unreachable {
+        let mut candidates: SmallVec<[(Block, Option<Block>); 8]> = SmallVec::new();
+        if has_children {
+            let mut stack: SmallVec<[(Block, Option<Block>); 8]> = SmallVec::new();
+            for &x in &dt.children[b.index()] {
+                let ow = (succ_blocks.contains(&x) && b_only(x)).then_some(x);
+                stack.push((x, ow));
+            }
+            while let Some((u, ow)) = stack.pop() {
+                candidates.push((u, ow));
+                for &c in &dt.children[u.index()] {
+                    stack.push((c, ow));
+                }
+            }
         }
-        for &i in f.block_insts(ub) {
-            let (mut hit, mut param) = (false, false);
-            f.for_each_arg(i, |v| match f.values[f.resolve(v).index()].def {
-                ValueDef::Result(d, _) if body.contains(&d) => hit = true,
-                ValueDef::Param(pb, _) if pb == b => param = true,
-                _ => {}
-            });
-            if hit || param {
-                let Some(x) = owners[ub.index()].or_else(|| owner(ub)) else {
-                    bad = true;
-                    break 'uses;
-                };
-                // A successor still entered only from b keeps b's original
-                // definitions. Cloning into its region would duplicate work.
-                owners[ub.index()] = Some(x);
-                if hit && threaded_targets.contains(x.index()) {
-                    if !can_clone {
+        if has_unreachable {
+            for &ub in &f.layout {
+                if ub != b && !dt.is_reachable(ub) {
+                    candidates.push((ub, None));
+                }
+            }
+        }
+        if candidates.len() > 1 {
+            let mut lpos = vec![u32::MAX; f.blocks.len()];
+            for (idx, &lb) in f.layout.iter().enumerate() {
+                lpos[lb.index()] = idx as u32;
+            }
+            candidates.sort_unstable_by_key(|&(ub, _)| lpos[ub.index()]);
+        }
+        'uses: for &(ub, ow) in &candidates {
+            let mut ub_owned = false;
+            for &i in f.block_insts(ub) {
+                let (mut hit, mut param) = (false, false);
+                f.for_each_arg(i, |v| match f.values[f.resolve(v).index()].def {
+                    ValueDef::Result(d, _) if body.contains(&d) => hit = true,
+                    ValueDef::Param(pb, _) if pb == b => param = true,
+                    _ => {}
+                });
+                if hit || param {
+                    let Some(x) = ow else {
                         bad = true;
                         break 'uses;
+                    };
+                    if !ub_owned {
+                        ub_owned = true;
+                        if owned_set.is_empty() {
+                            owned_set = BitSet::new(f.blocks.len());
+                        }
+                        if owned_set.insert(ub.index()) {
+                            owners.push((ub, x));
+                        }
                     }
-                    owners[x.index()] = Some(x);
-                    outside.push((i, x));
+                    if hit && threaded_targets.contains(x.index()) {
+                        if !can_clone {
+                            bad = true;
+                            break 'uses;
+                        }
+                        if owned_set.insert(x.index()) {
+                            owners.push((x, x));
+                        }
+                        outside.push((i, x));
+                    }
                 }
             }
         }
@@ -1682,8 +1847,14 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
     }
     // needs[s_block] = params of b used in s's region
     let mut needs: Vec<(Block, SmallVec<[usize; 4]>)> = Vec::new();
-    for &ub in &f.layout {
-        let Some(x) = owners[ub.index()] else { continue };
+    if owners.len() > 1 {
+        let mut lpos = vec![u32::MAX; f.blocks.len()];
+        for (idx, &lb) in f.layout.iter().enumerate() {
+            lpos[lb.index()] = idx as u32;
+        }
+        owners.sort_unstable_by_key(|&(ub, _)| lpos[ub.index()]);
+    }
+    for &(ub, x) in &owners {
         if !threaded_targets.contains(x.index()) {
             continue;
         }

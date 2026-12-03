@@ -20,8 +20,7 @@ use crate::PassCtx;
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    let c = simplify_invokes(f, cx);
-    simplify(f) | c
+    simplify_inner(f, Some(cx))
 }
 
 /// A cleanup that ends by resuming into a landing pad of its own function
@@ -208,26 +207,30 @@ fn only_resumes(f: &Function, decls: &ModuleDecls, pad: Block) -> bool {
 }
 
 pub fn simplify(f: &mut Function) -> bool {
+    simplify_inner(f, None)
+}
+
+fn simplify_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
     let mut changed = false;
-    let mut replaced = false;
+    let mut alias_bloom = 0u64;
     let mut round_changed = false;
-    for _ in 0..6 {
-        round_changed = fold_branches(f) | thread_and_merge(f, &mut replaced);
+    for round in 0..6 {
+        let fb = fold_branches_inner(f, if round == 0 { cx } else { None });
+        round_changed = fb | thread_and_merge(f, &mut alias_bloom);
         if !round_changed {
             break;
         }
         changed = true;
     }
-    if remove_trivial_params(f) {
+    if remove_trivial_params_bloom(f, &mut alias_bloom) {
         changed = true;
-        replaced = true;
     }
     // At the iteration limit the last round may have stranded blocks.
     if round_changed {
         remove_unreachable_blocks(f);
     }
-    if replaced {
-        crate::util::resolve_aliases(f);
+    if alias_bloom != 0 {
+        crate::util::resolve_aliases_bloom(f, alias_bloom);
     }
     changed
 }
@@ -239,18 +242,25 @@ fn same_args(f: &Function, a: &BlockCall, b: &BlockCall) -> bool {
     }
 }
 
-/// The outcome of a comparison of two constants, one of them possibly
-/// truncated: what duplicating a block's test into a predecessor that
-/// passes a constant leaves, after the last `instcombine`.
-fn const_icmp(f: &Function, v: Value) -> Option<bool> {
-    let int = |v: Value| match *f.value_inst_data(v)? {
-        InstData::Unary { op: UnaryOp::Trunc, ty, arg } => iconst_of(f, arg).map(|(_, c)| (ty, mask(ty, c))),
-        _ => iconst_of(f, v),
-    };
-    let &InstData::Icmp { cc, args } = f.value_inst_data(v)? else { return None };
-    let (ty, a) = int(args[0])?;
-    let (_, b) = int(args[1])?;
-    Some(crate::fold::icmp(cc, ty, a, b))
+/// The outcome of a constant or comparison of two constants (one possibly
+/// truncated): combines `iconst_of` and `const_icmp` in one value lookup.
+#[inline]
+fn const_brif_cond(f: &Function, cond: Value) -> Option<bool> {
+    let v = f.resolve(cond);
+    let d = f.value_inst_data(v)?;
+    match *d {
+        InstData::Iconst { ty, imm } => Some(mask(ty, imm as u64 as u128) != 0),
+        InstData::Icmp { cc, args } => {
+            let int = |v: Value| match *f.value_inst_data(v)? {
+                InstData::Unary { op: UnaryOp::Trunc, ty, arg } => iconst_of(f, arg).map(|(_, c)| (ty, mask(ty, c))),
+                _ => iconst_of(f, v),
+            };
+            let (ty, a) = int(args[0])?;
+            let (_, b) = int(args[1])?;
+            Some(crate::fold::icmp(cc, ty, a, b))
+        }
+        _ => None,
+    }
 }
 
 /// Test a small set of case labels with one comparison. A consecutive
@@ -306,18 +316,27 @@ fn small_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: SwitchRe
 
 /// Folds terminators whose outcome is known.
 pub fn fold_branches(f: &mut Function) -> bool {
+    fold_branches_inner(f, None)
+}
+
+fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
     let mut changed = false;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         let Some(t) = f.terminator(b) else { continue };
         match f.insts[t.index()] {
-            // No call left in the block: nothing unwinds.
-            InstData::Invoke { normal, .. } if !f.block_insts(b).iter().any(|&i| f.inst(i).is_call()) => {
-                f.insts[t.index()] = InstData::Jump { dest: normal };
-                changed = true;
+            InstData::Invoke { normal, unwind, catch } => {
+                let fold = match f.invoking_call(b) {
+                    None => true,
+                    Some(c) => cx.is_some_and(|cx| !cx.call_may_unwind(f, c) || (!catch && only_resumes(f, cx.decls, unwind.block))),
+                };
+                if fold {
+                    f.insts[t.index()] = InstData::Jump { dest: normal };
+                    changed = true;
+                }
             }
             InstData::Brif { cond, then_dest, else_dest } => {
-                if let Some(taken) = iconst_of(f, cond).map(|(ty, c)| mask(ty, c) != 0).or_else(|| const_icmp(f, cond)) {
+                if let Some(taken) = const_brif_cond(f, cond) {
                     let dest = if taken { then_dest } else { else_dest };
                     f.insts[t.index()] = InstData::Jump { dest };
                     changed = true;
@@ -339,18 +358,19 @@ pub fn fold_branches(f: &mut Function) -> bool {
                 let default = f.switches[table.index()].default;
                 let mut cases = std::mem::take(&mut f.switches[table.index()].cases);
                 let n0 = cases.len();
+                let ty_mask = ty.mask();
                 // A switch takes its first matching label. Removing a
                 // default-equivalent case also shadows later copies of it.
-                let mut to_default = rustc_hash::FxHashSet::default();
+                let mut to_default: Option<rustc_hash::FxHashSet<u64>> = None;
                 cases.retain(|&(v, bc)| {
-                    if v > ty.mask() {
+                    if v > ty_mask {
                         return false;
                     }
                     if same_args(f, &bc, &default) {
-                        to_default.insert(v);
+                        to_default.get_or_insert_with(Default::default).insert(v);
                         return false;
                     }
-                    !to_default.contains(&v)
+                    !to_default.as_ref().is_some_and(|s| s.contains(&v))
                 });
                 changed |= cases.len() != n0;
                 f.switches[table.index()].cases = cases;
@@ -406,146 +426,206 @@ fn subst_params(f: &Function, b: Block, args: &[Value], vals: &[Value], out: &mu
     }
 }
 
+#[derive(Default)]
+struct CfgScratch {
+    npreds: Vec<u32>,
+    incoming: IncomingEdges,
+}
+
+thread_local! {
+    static CFG_SCRATCH: std::cell::RefCell<CfgScratch> = std::cell::RefCell::new(CfgScratch::default());
+}
+
 /// Count incoming edges while dropping blocks unreachable from the entry.
-fn reachable_predecessor_counts(f: &mut Function, entry: Block) -> (Vec<u32>, bool) {
-    let mut npreds = vec![0; f.blocks.len()];
+/// Returns `(has_forwarder, has_jump, has_single_exit)`.
+fn reachable_predecessor_counts(f: &mut Function, entry: Block, npreds: &mut Vec<u32>) -> (bool, bool, bool) {
+    npreds.clear();
+    npreds.resize(f.blocks.len(), 0);
     let mut stack = SmallVec::<[Block; 32]>::new();
     stack.push(entry);
     // An extra predecessor marks the entry as visited, including on backedges.
     npreds[entry.index()] = 1;
     let mut reachable = 0;
     let mut has_forwarder = false;
+    let mut has_jump = false;
+    let mut has_single_exit = false;
+    macro_rules! edge_to {
+        ($blk:expr) => {{
+            let n = &mut npreds[$blk.index()];
+            if *n == 0 {
+                stack.push($blk);
+            }
+            *n += 1;
+        }};
+    }
     while let Some(b) = stack.pop() {
         reachable += 1;
-        if let Some(t) = f.terminator(b) {
-            has_forwarder |= f.block_insts(b).len() == 1 && matches!(f.inst(t), InstData::Jump { .. });
-            f.for_each_dest(t, |bc| {
-                let n = &mut npreds[bc.block.index()];
-                if *n == 0 {
-                    stack.push(bc.block);
+        let insts = f.block_insts(b);
+        if let Some(&t) = insts.last() {
+            match *f.inst(t) {
+                InstData::Jump { dest } => {
+                    has_jump = true;
+                    has_forwarder |= insts.len() == 1;
+                    edge_to!(dest.block);
                 }
-                *n += 1;
-            });
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    edge_to!(then_dest.block);
+                    edge_to!(else_dest.block);
+                }
+                InstData::Invoke { normal, unwind, .. } => {
+                    edge_to!(normal.block);
+                    edge_to!(unwind.block);
+                }
+                InstData::Switch { table, .. } => {
+                    let sw = &f.switches[table.index()];
+                    for &(_, bc) in &sw.cases {
+                        edge_to!(bc.block);
+                    }
+                    edge_to!(sw.default.block);
+                }
+                InstData::Return { .. } | InstData::Trap { .. } => {
+                    has_single_exit |= insts.len() == 1;
+                }
+                _ => {}
+            }
         }
     }
     if reachable != f.layout.len() {
         f.layout.retain(|b| npreds[b.index()] != 0);
     }
     npreds[entry.index()] -= 1;
-    (npreds, has_forwarder)
+    (has_forwarder, has_jump, has_single_exit)
 }
 
-fn thread_and_merge(f: &mut Function, replaced: &mut bool) -> bool {
+fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
     let before = f.layout.len();
     if before <= 1 {
         return false;
     }
     let entry = f.layout[0];
-    let (mut npreds, has_forwarder) = reachable_predecessor_counts(f, entry);
+    let mut npreds = CFG_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().npreds)).unwrap_or_default();
+    let (has_forwarder, has_jump, has_single_exit) = reachable_predecessor_counts(f, entry, &mut npreds);
     let mut changed = f.layout.len() != before;
+    if !has_forwarder && !has_jump {
+        if npreds.capacity() <= 1 << 16 {
+            let _ = CFG_SCRATCH.try_with(|s| s.borrow_mut().npreds = npreds);
+        }
+        return changed;
+    }
     let mut buf: SmallVec<[Value; 8]> = SmallVec::new();
     let mut args_buf: SmallVec<[Value; 8]> = SmallVec::new();
     let mut uses: Option<Vec<u32>> = None;
 
     // 1. Thread edges through forwarding blocks and duplicate return/trap blocks.
-    for bi in 0..f.layout.len() {
-        let p = f.layout[bi];
-        let Some(t) = f.terminator(p) else { continue };
-        // Rewriting an edge or duplicating a return/trap cannot create a forwarding block.
-        let n = if has_forwarder { num_edges(f, t) } else { 0 };
-        for e in 0..n {
-            let mut hops = 0;
-            loop {
-                let bc = edge(f, t, e);
-                if bc.block == entry || bc.block == p || hops > 8 {
-                    break;
-                }
-                let Some(fwd) = forward_target(f, bc.block, &mut uses) else { break };
-                if fwd.block == bc.block || fwd.block == entry {
-                    break;
-                }
-                hops += 1;
-                args_buf.clear();
-                args_buf.extend(f.list(bc.args).iter().copied());
-                subst_params(f, bc.block, &args_buf, f.list(fwd.args), &mut buf);
-                let l = f.make_list(&buf);
-                npreds[bc.block.index()] -= 1;
-                npreds[fwd.block.index()] += 1;
-                *edge_mut(f, t, e) = BlockCall { block: fwd.block, args: l };
-                changed = true;
-            }
-        }
-        // Jump to a block that only returns / traps: duplicate it.
-        if let InstData::Jump { dest } = f.insts[t.index()] {
-            let d = dest.block;
-            if d != p && npreds[d.index()] > 1 && f.block_insts(d).len() == 1 {
-                let di = f.block_insts(d)[0];
-                match f.insts[di.index()] {
-                    InstData::Return { args } => {
-                        // With stack slots a return can expand to several frame
-                        // restores. Keep a shared epilogue for multiway exits,
-                        // but expose call + return so tail calls still lower.
-                        if !f.slots.is_empty() && npreds[d.index()] >= 3 {
-                            let ins = f.block_insts(p);
-                            if ins.len() < 2 || !f.inst(ins[ins.len() - 2]).is_call() {
-                                continue;
-                            }
+    if has_forwarder || (has_jump && has_single_exit) {
+        for bi in 0..f.layout.len() {
+            let p = f.layout[bi];
+            let Some(t) = f.terminator(p) else { continue };
+            // Rewriting an edge or duplicating a return/trap cannot create a forwarding block.
+            if has_forwarder {
+                let n = num_edges(f, t);
+                for e in 0..n {
+                    let mut hops = 0;
+                    loop {
+                        let bc = edge(f, t, e);
+                        if bc.block == entry || bc.block == p || hops > 8 {
+                            break;
                         }
+                        let Some(fwd) = forward_target(f, bc.block, &mut uses) else { break };
+                        if fwd.block == bc.block || fwd.block == entry {
+                            break;
+                        }
+                        hops += 1;
                         args_buf.clear();
-                        args_buf.extend(f.list(dest.args).iter().copied());
-                        subst_params(f, d, &args_buf, f.list(args), &mut buf);
+                        args_buf.extend(f.list(bc.args).iter().copied());
+                        subst_params(f, bc.block, &args_buf, f.list(fwd.args), &mut buf);
                         let l = f.make_list(&buf);
-                        f.insts[t.index()] = InstData::Return { args: l };
-                        npreds[d.index()] -= 1;
+                        npreds[bc.block.index()] -= 1;
+                        npreds[fwd.block.index()] += 1;
+                        *edge_mut(f, t, e) = BlockCall { block: fwd.block, args: l };
                         changed = true;
                     }
-                    InstData::Trap { code } => {
-                        f.insts[t.index()] = InstData::Trap { code };
-                        npreds[d.index()] -= 1;
-                        changed = true;
+                }
+            }
+            // Jump to a block that only returns / traps: duplicate it.
+            if has_single_exit
+                && let InstData::Jump { dest } = f.insts[t.index()]
+            {
+                let d = dest.block;
+                if d != p && npreds[d.index()] > 1 && f.block_insts(d).len() == 1 {
+                    let di = f.block_insts(d)[0];
+                    match f.insts[di.index()] {
+                        InstData::Return { args } => {
+                            // With stack slots a return can expand to several frame
+                            // restores. Keep a shared epilogue for multiway exits,
+                            // but expose call + return so tail calls still lower.
+                            if !f.slots.is_empty() && npreds[d.index()] >= 3 {
+                                let ins = f.block_insts(p);
+                                if ins.len() < 2 || !f.inst(ins[ins.len() - 2]).is_call() {
+                                    continue;
+                                }
+                            }
+                            args_buf.clear();
+                            args_buf.extend(f.list(dest.args).iter().copied());
+                            subst_params(f, d, &args_buf, f.list(args), &mut buf);
+                            let l = f.make_list(&buf);
+                            f.insts[t.index()] = InstData::Return { args: l };
+                            npreds[d.index()] -= 1;
+                            changed = true;
+                        }
+                        InstData::Trap { code } => {
+                            f.insts[t.index()] = InstData::Trap { code };
+                            npreds[d.index()] -= 1;
+                            changed = true;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
     }
 
     // 2. Merge blocks into their single predecessor.
-    let mut removed = BitSet::new(f.blocks.len());
-    for bi in 0..f.layout.len() {
-        let p = f.layout[bi];
-        if removed.contains(p.index()) {
-            continue;
+    if has_jump {
+        let mut removed: Option<BitSet> = None;
+        for bi in 0..f.layout.len() {
+            let p = f.layout[bi];
+            if removed.as_ref().is_some_and(|r| r.contains(p.index())) {
+                continue;
+            }
+            while let Some(t) = f.terminator(p) {
+                let InstData::Jump { dest } = f.insts[t.index()] else { break };
+                let b = dest.block;
+                if b == p || b == entry || npreds[b.index()] != 1 || removed.as_ref().is_some_and(|r| r.contains(b.index())) {
+                    break;
+                }
+                // An `invoke` applies to the last call of its block: `b` must
+                // bring its own (else a call of `p` would get the unwind edge).
+                if matches!(f.terminator(b).map(|t| &f.insts[t.index()]), Some(InstData::Invoke { .. })) && f.invoking_call(b).is_none() {
+                    break;
+                }
+                // Replace b's params by the jump args.
+                let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(b));
+                let args: SmallVec<[Value; 4]> = SmallVec::from_slice(f.list(dest.args));
+                for (&pv, &a) in params.iter().zip(&args) {
+                    f.replace_uses(pv, a);
+                    *alias_bloom |= 1u64 << (pv.0 & 63);
+                }
+                f.blocks[b.index()].params.clear();
+                let moved = std::mem::take(&mut f.blocks[b.index()].insts);
+                let pinsts = &mut f.blocks[p.index()].insts;
+                pinsts.pop();
+                pinsts.extend(moved);
+                removed.get_or_insert_with(|| BitSet::new(f.blocks.len())).insert(b.index());
+                changed = true;
+            }
         }
-        while let Some(t) = f.terminator(p) {
-            let InstData::Jump { dest } = f.insts[t.index()] else { break };
-            let b = dest.block;
-            if b == p || b == entry || npreds[b.index()] != 1 || removed.contains(b.index()) {
-                break;
-            }
-            // An `invoke` applies to the last call of its block: `b` must
-            // bring its own (else a call of `p` would get the unwind edge).
-            if matches!(f.terminator(b).map(|t| &f.insts[t.index()]), Some(InstData::Invoke { .. })) && f.invoking_call(b).is_none() {
-                break;
-            }
-            // Replace b's params by the jump args.
-            let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(b));
-            let args: SmallVec<[Value; 4]> = SmallVec::from_slice(f.list(dest.args));
-            for (&pv, &a) in params.iter().zip(&args) {
-                f.replace_uses(pv, a);
-                *replaced = true;
-            }
-            f.blocks[b.index()].params.clear();
-            let moved = std::mem::take(&mut f.blocks[b.index()].insts);
-            let pinsts = &mut f.blocks[p.index()].insts;
-            pinsts.pop();
-            pinsts.extend(moved);
-            removed.insert(b.index());
-            changed = true;
+        if let Some(removed) = removed {
+            f.layout.retain(|b| !removed.contains(b.index()));
         }
     }
-    if !removed.is_empty() {
-        f.layout.retain(|b| !removed.contains(b.index()));
+    if npreds.capacity() <= 1 << 16 {
+        let _ = CFG_SCRATCH.try_with(|s| s.borrow_mut().npreds = npreds);
     }
     changed
 }
@@ -554,14 +634,20 @@ fn thread_and_merge(f: &mut Function, replaced: &mut bool) -> bool {
 /// the param itself), and params that duplicate another param of their
 /// block. Iterates to a fixpoint (bounded).
 pub fn remove_trivial_params(f: &mut Function) -> bool {
+    let mut bloom = 0u64;
+    remove_trivial_params_bloom(f, &mut bloom)
+}
+
+fn remove_trivial_params_bloom(f: &mut Function, alias_bloom: &mut u64) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     // Nothing to look at without a block param outside the entry.
     if !f.layout.iter().any(|&b| b != entry && !f.blocks[b.index()].params.is_empty()) {
         return false;
     }
+    let mut incoming = CFG_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().incoming)).unwrap_or_default();
     let mut changed = false;
     for _ in 0..8 {
-        let incoming = incoming_edges(f);
+        incoming_edges_with_args_into(f, &mut incoming);
         let mut any = false;
         for bi in 0..f.layout.len() {
             let b = f.layout[bi];
@@ -591,6 +677,7 @@ pub fn remove_trivial_params(f: &mut Function) -> bool {
                 }
                 if trivial && let Some(s) = same {
                     f.replace_uses(p, s);
+                    *alias_bloom |= 1u64 << (p.0 & 63);
                     keep[pi] = false;
                 }
             }
@@ -601,8 +688,9 @@ pub fn remove_trivial_params(f: &mut Function) -> bool {
                     if !keep[j] {
                         continue;
                     }
+                    let tj = f.value_type(params[j]);
                     for i in 0..j {
-                        if !keep[i] {
+                        if !keep[i] || f.value_type(params[i]) != tj {
                             continue;
                         }
                         let same = inc.iter().all(|&(t, e)| {
@@ -610,8 +698,9 @@ pub fn remove_trivial_params(f: &mut Function) -> bool {
                             let (x, y) = (f.resolve(l[i]), f.resolve(l[j]));
                             x == y || (x == params[i] && y == params[j])
                         });
-                        if same && f.value_type(params[i]) == f.value_type(params[j]) {
+                        if same {
                             f.replace_uses(params[j], params[i]);
+                            *alias_bloom |= 1u64 << (params[j].0 & 63);
                             keep[j] = false;
                             break;
                         }
@@ -627,6 +716,9 @@ pub fn remove_trivial_params(f: &mut Function) -> bool {
         if !any {
             break;
         }
+    }
+    if incoming.capacity() <= 1 << 16 {
+        let _ = CFG_SCRATCH.try_with(|s| s.borrow_mut().incoming = incoming);
     }
     changed
 }
