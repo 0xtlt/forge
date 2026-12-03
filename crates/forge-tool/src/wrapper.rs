@@ -1334,14 +1334,74 @@ fn level2_key(k1: &str, inputs: &[(String, String)], env: &[(String, Option<Stri
 /// and in the environment now? `hashes` remembers the files already hashed:
 /// a crate edited many times has many manifests under one `K1`.
 fn inputs_match(m: &Manifest, paths: &Paths, var: impl Fn(&str) -> Option<String>, hashes: &mut HashMap<String, Option<String>>) -> bool {
-    m.env.iter().all(|(k, v)| {
+    if !m.env.iter().all(|(k, v)| {
         let now = var(k);
         now.as_deref().map(|x| paths.norm(x)).as_deref() == v.as_deref()
-    })
-        && m.inputs.iter().all(|(stored, sha)| {
-            let now = hashes.entry(stored.clone()).or_insert_with(|| paths.resolve_input(stored).and_then(|p| file_sha(&p)));
-            now.as_deref() == Some(sha)
-        })
+    }) {
+        return false;
+    }
+    // Check already-hashed files first so a mismatch bails without extra I/O.
+    let mut missing: Vec<usize> = Vec::new();
+    for (idx, (stored, sha)) in m.inputs.iter().enumerate() {
+        if let Some(now) = hashes.get(stored) {
+            if now.as_deref() != Some(sha) {
+                return false;
+            }
+        } else {
+            missing.push(idx);
+        }
+    }
+    if missing.len() >= 16 {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let n = missing.len();
+        let workers = n.div_ceil(8).min(4);
+        let next = AtomicUsize::new(0);
+        let mismatch = AtomicBool::new(false);
+        let results: Vec<std::sync::Mutex<Option<Option<String>>>> =
+            (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    if mismatch.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if k >= n {
+                        break;
+                    }
+                    let (stored, expected) = &m.inputs[missing[k]];
+                    let now = paths.resolve_input(stored).and_then(|p| file_sha(&p));
+                    let ok = now.as_deref() == Some(expected.as_str());
+                    *results[k].lock().unwrap() = Some(now);
+                    if !ok {
+                        mismatch.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                });
+            }
+        });
+        let mut all_ok = !mismatch.load(Ordering::Acquire);
+        for (k, slot) in results.into_iter().enumerate() {
+            if let Some(now) = slot.into_inner().unwrap() {
+                let (stored, expected) = &m.inputs[missing[k]];
+                if now.as_deref() != Some(expected.as_str()) {
+                    all_ok = false;
+                }
+                hashes.insert(stored.clone(), now);
+            }
+        }
+        return all_ok;
+    }
+    for idx in missing {
+        let (stored, sha) = &m.inputs[idx];
+        let now = paths.resolve_input(stored).and_then(|p| file_sha(&p));
+        let ok = now.as_deref() == Some(sha.as_str());
+        hashes.insert(stored.clone(), now);
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 /// Where a unit whose stderr holds diagnostics is stored: `K1` and the
@@ -1702,9 +1762,20 @@ struct Exit {
 }
 
 /// Runs rustc, passing its output through as it comes; `on_line` sees each
-/// stderr line before cargo does. The directories of `paths` that are
-/// remapped in the outputs are real in the messages. Returns how it ended, stderr and stdout.
-fn run_rustc(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, paths: Option<&Paths>, mut on_line: impl FnMut(&[u8])) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
+/// Runs `compiler`, forwarding its stdout and stderr and calling `before_line`
+/// before forwarding a stderr line to cargo and `after_line` after forwarding
+/// it (so non-blocking post-processing like leak scanning does not stall
+/// cargo's pipelined compilation of dependent crates). The directories of
+/// `paths` that are remapped in the outputs are real in the messages.
+fn run_rustc<T>(
+    compiler: &[String],
+    args: &[String],
+    extra: &[String],
+    sdkroot: Option<&str>,
+    paths: Option<&Paths>,
+    mut before_line: impl FnMut(&[u8]) -> T,
+    mut after_line: impl FnMut(T),
+) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
     let mut lease = crate::scheduler::Lease::acquire();
     let mut child = lease.spawn(command(compiler, args, extra, sdkroot).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let mut child_out = child.stdout.take().unwrap();
@@ -1736,8 +1807,11 @@ fn run_rustc(compiler: &[String], args: &[String], extra: &[String], sdkroot: Op
         {
             line = text.into_bytes();
         }
-        on_line(&line);
-        let _ = io::stderr().write_all(&line);
+        let deferred = before_line(&line);
+        let mut err = io::stderr();
+        let _ = err.write_all(&line);
+        let _ = err.flush();
+        after_line(deferred);
         stderr_all.extend_from_slice(&line);
     }
     let status = child.wait()?;
@@ -2279,12 +2353,14 @@ impl Unit<'_> {
         drop(scratch);
         let (mut bytes, mut method) = (0, Method::Clone);
         for (o, staged) in m.outputs.iter().zip(staged) {
-            let (dest, restored) = staged.publish()?;
+            let (dest, restored, md) = staged.publish_with_metadata()?;
             if restored == Method::Copy {
                 method = Method::Copy;
             }
-            // The destination may already have been replaced by another writer.
-            write_id_with_stamp(&dest, &self.k1, &o.sha, self.complete, None);
+            // Only record a v3 stamp when `publish` verified that `dest` is
+            // still the exact inode we just verified and renamed into place.
+            let stamp = md.as_ref().and_then(extern_stamp);
+            write_id_with_stamp(&dest, &self.k1, &o.sha, self.complete, stamp.as_deref());
             bytes += o.size;
         }
         if let (Some((name, _)), Some(text)) = (&m.depinfo, dep) {
@@ -2339,28 +2415,33 @@ impl Unit<'_> {
         }
         let pipelined: std::cell::RefCell<HashMap<PathBuf, PipelinedMeta>> = Default::default();
         // With pipelining, cargo starts the dependents as soon as it sees
-        // the metadata: its id must be on disk before that.
-        let on_line = |line: &[u8]| {
+        // the metadata: write its id BEFORE forwarding the line, then run
+        // leak scanning AFTER forwarding so dependents start immediately.
+        let before_line = |line: &[u8]| -> Option<(PathBuf, Vec<u8>, String, String, SystemTime)> {
             if contains(line, b"\"emit\":\"metadata\"")
                 && let Some(path) = std::str::from_utf8(line).ok().and_then(reported_artifact)
             {
                 let read_started = SystemTime::now();
-                let Ok((data, stamp)) = read_with_stamp(&path) else { return };
+                let Ok((data, stamp)) = read_with_stamp(&path) else { return None };
                 let sha = sha256::hex_of(&data);
                 write_id_with_stamp(&path, &self.k1, &sha, self.complete, stamp.as_deref());
-                if let Some(stamp) = stamp {
-                    let leak = if why_not.is_none() { check_leaks(&data) } else { None };
-                    pipelined.borrow_mut().insert(path, PipelinedMeta { sha, size: data.len() as u64, stamp, read_started, leak });
-                }
+                return stamp.map(|stamp| (path, data, sha, stamp, read_started));
+            }
+            None
+        };
+        let after_line = |pending: Option<(PathBuf, Vec<u8>, String, String, SystemTime)>| {
+            if let Some((path, data, sha, stamp, read_started)) = pending {
+                let leak = if why_not.is_none() { check_leaks(&data) } else { None };
+                pipelined.borrow_mut().insert(path, PipelinedMeta { sha, size: data.len() as u64, stamp, read_started, leak });
             }
         };
-        let mut run = run_rustc(compiler, args, extra, self.sdkroot, Some(self.paths), &on_line);
+        let mut run = run_rustc(compiler, args, extra, self.sdkroot, Some(self.paths), &before_line, &after_line);
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(self.ctx, self.inv, *exit, stderr, started)
         {
             let first = *exit;
             pipelined.borrow_mut().clear();
-            run = run_rustc(compiler, args, extra, self.sdkroot, Some(self.paths), &on_line);
+            run = run_rustc(compiler, args, extra, self.sdkroot, Some(self.paths), &before_line, &after_line);
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
                 session_log(self.ctx, "hostretry", self.inv, 0, 0, &how_it_died(first));
             }
@@ -2461,9 +2542,8 @@ impl Unit<'_> {
         let dep_name = format!("{}.d", self.inv.output_stem());
         let dep_text = fs::read_to_string(self.inv.out_dir.join(&dep_name)).map_err(|_| "no dep-info")?;
         let (files, env_deps) = parse_depinfo(&dep_text);
-        let mut inputs = Vec::with_capacity(files.len());
-        for file in files {
-            let stored = self.paths.norm_input(&file);
+        let hash_one_source = |file: &Cow<'_, str>| -> Result<(String, String), &'static str> {
+            let stored = self.paths.norm_input(file);
             let real = self.paths.resolve_input(&stored).ok_or("unresolvable source path")?;
             let md = fs::metadata(&real).map_err(|_| "missing source file")?;
             // A file written while rustc ran may not be what rustc read.
@@ -2476,11 +2556,61 @@ impl Unit<'_> {
             }
             let sha = sha256::hex_of(&data);
             let stored = match stored {
-                Cow::Borrowed(_) => file.into_owned(),
+                Cow::Borrowed(_) => file.as_ref().to_owned(),
                 Cow::Owned(s) => s,
             };
-            inputs.push((stored, sha));
-        }
+            Ok((stored, sha))
+        };
+        let inputs = if files.len() >= 16 {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            let n = files.len();
+            let workers = n.div_ceil(8).min(4);
+            let next = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let slots: Vec<std::sync::Mutex<Option<Result<(String, String), &'static str>>>> =
+                (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| loop {
+                        if failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        if k >= n {
+                            break;
+                        }
+                        let res = hash_one_source(&files[k]);
+                        if res.is_err() {
+                            failed.store(true, Ordering::Relaxed);
+                        }
+                        *slots[k].lock().unwrap() = Some(res);
+                    });
+                }
+            });
+            let mut out = Vec::with_capacity(n);
+            let mut first_err = None;
+            for slot in slots {
+                match slot.into_inner().unwrap() {
+                    Some(Ok(item)) => out.push(item),
+                    Some(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(files.len());
+            for file in &files {
+                out.push(hash_one_source(file)?);
+            }
+            out
+        };
         // OUT_DIR is in the key by content, not by path.
         let mut env: Vec<_> = env_deps.into_iter().filter(|(k, _)| k != "OUT_DIR").map(|(k, v)| {
             (k, v.map(|v| match self.paths.norm(&v) { Cow::Borrowed(_) => v, Cow::Owned(s) => s }))
@@ -2971,12 +3101,12 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
             return exec_plain(compiler, rargs, &extra, sdkroot);
         }
         let started = SystemTime::now();
-        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, None, |_| {});
+        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, None, |_| {}, |_| {});
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(ctx, inv, *exit, stderr, started)
         {
             let first = *exit;
-            run = run_rustc(compiler, rargs, &extra, sdkroot, None, |_| {});
+            run = run_rustc(compiler, rargs, &extra, sdkroot, None, |_| {}, |_| {});
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
                 session_log(ctx, "hostretry", inv, 0, 0, &how_it_died(first));
             }
@@ -3036,11 +3166,11 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     let unit = Unit { llvm_only_marker: marker, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy };
     if why_not.is_none() {
         let mut hashes = HashMap::new();
-        for key in [unit.k1.clone(), rendered_key(&unit.k1, inv)] {
-            for (path, m) in store.manifests(&key) {
+        let mut try_key = |key: &str| -> bool {
+            for (path, m) in store.manifests(key) {
                 if inputs_match(&m, &paths, |k| std::env::var(k).ok(), &mut hashes) {
-                    match unit.restore(&key, &path, &m) {
-                        Ok(()) => return 0,
+                    match unit.restore(key, &path, &m) {
+                        Ok(()) => return true,
                         // An unsupported destination path or a file locked by
                         // another process does not invalidate a shared entry.
                         Err(e) if e.kind() == io::ErrorKind::NotFound => drop(fs::remove_file(&path)),
@@ -3048,6 +3178,14 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
                     }
                 }
             }
+            false
+        };
+        if try_key(&unit.k1) {
+            return 0;
+        }
+        let rkey = rendered_key(&unit.k1, inv);
+        if try_key(&rkey) {
+            return 0;
         }
     }
     unit.compile(resolved.as_deref().unwrap_or(compiler), rargs, &extra, why_not)

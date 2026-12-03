@@ -395,13 +395,29 @@ pub(super) struct StagedOutput {
     dest: PathBuf,
     method: Method,
     published: bool,
+    #[cfg(unix)]
+    staged_id: Option<(u64, u64, u64)>,
 }
 
 impl StagedOutput {
-    pub fn publish(mut self) -> io::Result<(PathBuf, Method)> {
+    pub fn publish(self) -> io::Result<(PathBuf, Method)> {
+        let (dest, method, _) = self.publish_with_metadata()?;
+        Ok((dest, method))
+    }
+
+    pub fn publish_with_metadata(mut self) -> io::Result<(PathBuf, Method, Option<fs::Metadata>)> {
         fs::rename(&self.tmp, &self.dest)?;
         self.published = true;
-        Ok((std::mem::take(&mut self.dest), self.method))
+        #[cfg(unix)]
+        let md = self.staged_id.and_then(|(dev, ino, len)| {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&self.dest)
+                .ok()
+                .filter(|m| m.dev() == dev && m.ino() == ino && m.len() == len)
+        });
+        #[cfg(not(unix))]
+        let md = None;
+        Ok((std::mem::take(&mut self.dest), self.method, md))
     }
 }
 
@@ -661,7 +677,14 @@ impl Store {
             }
         };
         let method = if new_file.is_some() { Method::Copy } else { Method::Clone };
-        let staged = StagedOutput { tmp, dest, method, published: false };
+        let mut staged = StagedOutput {
+            tmp,
+            dest,
+            method,
+            published: false,
+            #[cfg(unix)]
+            staged_id: None,
+        };
         // Windows can restore ordinary artifacts from verified bytes. Keep
         // the native copy for executables and DLLs, and for Unix metadata.
         if direct_write {
@@ -676,8 +699,10 @@ impl Store {
             let verified = read_verified(&staged.tmp, &output.sha, Some(output.size), bytes)?;
             #[cfg(unix)]
             {
+                use std::os::unix::fs::MetadataExt;
                 verified.set_permissions(fs::Permissions::from_mode(if output.exec { 0o755 } else { 0o644 }))?;
                 verified.set_modified(SystemTime::now())?;
+                staged.staged_id = verified.metadata().ok().map(|md| (md.dev(), md.ino(), md.len()));
             }
             #[cfg(windows)]
             fs::File::options().write(true).open(&staged.tmp)?.set_modified(SystemTime::now())?;

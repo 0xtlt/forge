@@ -223,6 +223,9 @@ pub struct Scheduler {
     root: PathBuf,
     machine: Pool,
     build: Option<Pool>,
+    /// Kept open by brokers so [`Scheduler::contended`] probes `flock` without
+    /// `open`/`close` syscalls on every tick. Never shared with child processes.
+    waiting: Option<Arc<File>>,
 }
 
 impl Scheduler {
@@ -231,12 +234,19 @@ impl Scheduler {
             root: root.into(),
             machine: Pool::new(root.join("slots"), slots),
             build: build.filter(|(dir, _)| dir.is_dir()).map(|(dir, n)| Pool::new(dir.into(), n)),
+            waiting: None,
         }
     }
 
     /// The same, with the files of the slots open.
     fn kept_open(&self) -> io::Result<Scheduler> {
-        Ok(Scheduler { root: self.root.clone(), machine: self.machine.kept_open()?, build: self.build.as_ref().map(Pool::kept_open).transpose()? })
+        let waiting = open(&self.root.join("waiting")).ok().map(Arc::new);
+        Ok(Scheduler {
+            root: self.root.clone(),
+            machine: self.machine.kept_open()?,
+            build: self.build.as_ref().map(Pool::kept_open).transpose()?,
+            waiting,
+        })
     }
 
     fn share_with_children(&self) {
@@ -300,6 +310,12 @@ impl Scheduler {
     fn contended(&self) -> bool {
         // (Two brokers that look at the same time can take each other for
         // one: they are wrong until they look again.)
+        if let Some(f) = &self.waiting {
+            return match try_lock(f) {
+                Ok(true) => f.unlock().is_err(),
+                other => other.is_ok(),
+            };
+        }
         is_locked(&self.root.join("waiting"))
     }
 }
@@ -594,11 +610,11 @@ mod broker {
     use std::thread::JoinHandle;
 
     /// How often a broker checks its FIFO during a burst and its grace period.
-    const TICK: Duration = Duration::from_millis(3);
-    const IDLE_TICK: Duration = Duration::from_millis(20);
+    const TICK: Duration = Duration::from_millis(2);
+    const IDLE_TICK: Duration = Duration::from_millis(5);
     /// How many uncontended idle ticks to keep extra tokens warm in the FIFO
     /// across short serial gaps between parallel backend phases (~60 ms).
-    const IDLE_GRACE: u8 = 20;
+    const IDLE_GRACE: u8 = 30;
 
     /// Serves the jobserver of one rustc.
     #[derive(Debug)]
@@ -701,7 +717,15 @@ mod broker {
                 }
             }
             if give > 0 {
-                let _ = fifo.write_all(&vec![b'+'; give]);
+                const PLUS: [u8; 64] = [b'+'; 64];
+                let mut rem = give;
+                while rem > 0 {
+                    let n = rem.min(PLUS.len());
+                    if fifo.write_all(&PLUS[..n]).is_err() {
+                        break;
+                    }
+                    rem -= n;
+                }
             }
             // Keep polling quickly while any tokens are in use. Once the
             // grace period ends, an idle broker holds at most one spare.

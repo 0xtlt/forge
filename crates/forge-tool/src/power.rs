@@ -54,9 +54,20 @@ pub struct Host;
 
 impl Machine for Host {
     fn on_battery(&self) -> bool {
-        // (The query is 15 ms: `auto` only.)
-        cfg!(target_os = "macos")
-            && Command::new("/usr/bin/pmset").args(["-g", "batt"]).output().is_ok_and(|out| out.status.success() && draws_from_battery(&String::from_utf8_lossy(&out.stdout)))
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(on_batt) = macos_on_battery() {
+                return on_batt;
+            }
+            Command::new("/usr/bin/pmset")
+                .args(["-g", "batt"])
+                .output()
+                .is_ok_and(|out| out.status.success() && draws_from_battery(&String::from_utf8_lossy(&out.stdout)))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 
     fn cores(&self) -> usize {
@@ -69,7 +80,44 @@ impl Machine for Host {
     }
 }
 
+/// Fast macOS battery check via IOKit (`IOPSCopyPowerSourcesInfo`), avoiding a
+/// ~8-15 ms `pmset -g batt` subprocess on every `auto` invocation.
+#[cfg(target_os = "macos")]
+fn macos_on_battery() -> Option<bool> {
+    use std::ffi::{CStr, c_char, c_void};
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPSCopyPowerSourcesInfo() -> *const c_void;
+        fn IOPSGetProvidingPowerSourceType(snapshot: *const c_void) -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+        fn CFStringGetCString(the_string: *const c_void, buffer: *mut c_char, buffer_size: isize, encoding: u32) -> u8;
+    }
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    // SAFETY: IOKit / CoreFoundation C API with null checks and matching CFRelease.
+    unsafe {
+        let info = IOPSCopyPowerSourcesInfo();
+        if info.is_null() {
+            return None;
+        }
+        let kind = IOPSGetProvidingPowerSourceType(info);
+        let mut buf = [0 as c_char; 64];
+        let on_batt = if !kind.is_null()
+            && CFStringGetCString(kind, buf.as_mut_ptr(), buf.len() as isize, K_CF_STRING_ENCODING_UTF8) != 0
+        {
+            Some(CStr::from_ptr(buf.as_ptr()).to_bytes() == b"Battery Power")
+        } else {
+            None
+        };
+        CFRelease(info);
+        on_batt
+    }
+}
+
 /// `pmset -g batt` starts with `Now drawing from 'Battery Power'`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn draws_from_battery(pmset: &str) -> bool {
     pmset.lines().any(|l| l.starts_with("Now drawing from") && l.contains("'Battery Power'"))
 }
