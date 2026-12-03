@@ -2344,9 +2344,7 @@ impl RegAllocator {
                     continue;
                 }
                 let uses_sorted = &self.uses[us.clone()];
-                if let Some(&first) = uses_sorted.first()
-                    && (first >> 1) < dp
-                {
+                if uses_sorted.iter().any(|&u| (u >> 1) < dp) {
                     return Err(format!("vreg %{v} used before its definition"));
                 }
                 let to = uses_sorted.last().map_or(dp, |&u| (u >> 1).max(dp)) + 1;
@@ -2413,6 +2411,10 @@ impl RegAllocator {
                     let first_pos = uses_sorted[0] >> 1;
                     let last_pos = uses_sorted[uses_sorted.len() - 1] >> 1;
                     if first_pos >= dp && last_pos < Self::block_end_pos(f, db) {
+                        // A def can precede a same-instruction use in operand order.
+                        if uses_sorted.iter().any(|&u| (u >> 1) < dp) {
+                            return Err(format!("vreg %{v} used before its definition"));
+                        }
                         ranges.push(Range { from: dp, to: last_pos + 1 });
                         let class = f.vreg_class[v];
                         self.has_vectors |= class == RegClass::Vector;

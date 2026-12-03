@@ -1986,12 +1986,13 @@ fn thread_one(
         }
     }
     if bad {
-        skip.insert(b.index());
         if untouched {
             *analyses = Some(ana);
         } else {
             *incoming_valid = false;
+            skip.clear();
         }
+        skip.insert(b.index());
         return Some(false);
     }
     // Successors receiving threaded edges get params for the b values they use.
@@ -2081,6 +2082,7 @@ fn thread_one(
         }
     }
     *incoming_valid = false;
+    skip.clear();
     Some(true)
 }
 

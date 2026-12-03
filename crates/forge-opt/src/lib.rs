@@ -635,7 +635,7 @@ pub(crate) fn options() -> &'static Options {
                     "ro_args" | "coiv" | "hoist" | "sink" | "bump" | "rotate"
                         | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "layout"
                         | "compact" | "chain_resumes" | "switch_branches" | "merge_ends"
-                        | "merge_tails" | "slice_cmp" | "small_copy" | "append_copy"
+                        | "merge_tails" | "slice_cmp" | "append_copy"
                         | "field_cursor"
                 ),
                 dirties_heap: !matches!(
@@ -653,7 +653,7 @@ pub(crate) fn options() -> &'static Options {
                 ),
                 cfg_preserving: matches!(
                     name,
-                    "ro_args" | "dce" | "dse" | "fsched" | "layout"
+                    "ro_args" | "dce" | "dse" | "fsched"
                         | "memcpyopt" | "heapfwd" | "eqprop" | "coiv"
                         | "slp" | "slp_pairs" | "hoist" | "sink" | "tagphi"
                         | "sroa" | "instcombine" | "cse" | "licm"
@@ -924,10 +924,8 @@ fn run_pipeline(
         }
     }
     let _sharing = Sharing;
-    if opts.verify_each {
-        if let Some((b, i, v)) = util::find_aliased_operand(func) {
-            panic!("forge-opt: pipeline entry had aliased operand {v} in {i} ({b}) of {}", func.name);
-        }
+    if func.has_aliases() {
+        util::resolve_aliases(func);
     }
     let _pipe_fast = util::pipe_fast_enter(func, true);
     for idx in indices {

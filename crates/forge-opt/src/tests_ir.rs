@@ -1545,6 +1545,57 @@ block0(v0: i64):
 }
 
 #[test]
+fn pipeline_dce_keeps_the_definition_of_an_aliased_operand() {
+    let mut m = parse(r#"
+func @f() -> i64 export {
+block0:
+  a = iconst.i64 1
+  b = iconst.i64 2
+  return b
+}
+"#);
+    let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: None };
+    let f = m.bodies.iter_mut().flatten().next().unwrap();
+    let entry = f.entry_block().unwrap();
+    let &[a_inst, b_inst, ret] = f.block_insts(entry) else { panic!("expected two constants and a return") };
+    let a = f.first_result(a_inst);
+    let b = f.first_result(b_inst);
+    f.replace_uses(b, a);
+
+    run_passes(&["dce"], f, &cx);
+
+    assert_eq!(f.block_insts(entry), &[a_inst, ret]);
+    let forge_ir::InstData::Return { args } = *f.inst(ret) else { panic!("expected return") };
+    assert_eq!(f.list(args), &[a]);
+    forge_ir::verify::verify_function(f, Some(cx.decls)).unwrap();
+}
+
+#[test]
+fn pipeline_cse_uses_the_cfg_after_layout_reorders_a_diamond() {
+    let mut m = parse(r#"
+func @f(i8, i64) -> i64 export {
+block0(cond: i8, x: i64):
+  brif cond, block1, block2
+block2:
+  jump block3
+block1:
+  jump block3
+block3:
+  y = iadd x, x
+  return y
+}
+"#);
+    let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: None };
+    let f = m.bodies.iter_mut().flatten().next().unwrap();
+    let &[entry, else_block, then_block, join] = f.layout.as_slice() else { panic!("expected a diamond") };
+
+    run_passes(&["layout", "cse"], f, &cx);
+
+    assert_eq!(f.layout, [entry, then_block, else_block, join]);
+    forge_ir::verify::verify_function(f, Some(cx.decls)).unwrap();
+}
+
+#[test]
 fn layout_moves_cold_blocks_last() {
     let src = r#"
 decl @panic() import cold noreturn

@@ -526,10 +526,12 @@ impl<'a> Lower<'a> {
         self.c.range_checks.clear();
         self.c.range_live = false;
         self.find_zext_params();
-        if has_icmp && has_brif {
+        if has_icmp {
             // Flip high-half `i8` range-check adds (`x + 0x40 <= 0x1f`) to
             // `sub w, x, #0xc0` before range facts so no `uxtb` is needed.
             self.find_range_sub();
+        }
+        if has_icmp && has_brif {
             // Again with the range facts: a param that only receives values
             // bounded by range checks is zero-extended too. (The facts only
             // grow the second fixpoint: they stay true.)
