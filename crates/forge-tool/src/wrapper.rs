@@ -1731,7 +1731,11 @@ fn has_explicit_linker<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> bo
 fn disables_self_contained_musl<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
     let mut enable_static = false;
     let mut disable_static = false;
-    let mut self_contained = true;
+    let mut bulk_off = false;
+    let mut crto_off = false;
+    let mut linker_off = false;
+    let mut libc_off = false;
+    let mut unwind_off = false;
     for (key, value) in codegen_options(args) {
         match key.as_ref() {
             "target-feature" => {
@@ -1743,8 +1747,28 @@ fn disables_self_contained_musl<'a>(args: impl Iterator<Item = (&'a str, &'a str
             "link-self-contained" => {
                 for part in value.unwrap_or("yes").split(',') {
                     match part {
-                        "no" | "n" | "off" | "-crto" | "-crt-objects" | "-linker" | "-libc" | "-unwind" => self_contained = false,
-                        "yes" | "y" | "on" | "+crto" | "+crt-objects" | "+linker" | "+libc" | "+unwind" => self_contained = true,
+                        "no" | "n" | "off" => {
+                            bulk_off = true;
+                            crto_off = false;
+                            linker_off = false;
+                            libc_off = false;
+                            unwind_off = false;
+                        }
+                        "yes" | "y" | "on" => {
+                            bulk_off = false;
+                            crto_off = false;
+                            linker_off = false;
+                            libc_off = false;
+                            unwind_off = false;
+                        }
+                        "-crto" | "-crt-objects" => crto_off = true,
+                        "+crto" | "+crt-objects" => crto_off = false,
+                        "-linker" => linker_off = true,
+                        "+linker" => linker_off = false,
+                        "-libc" => libc_off = true,
+                        "+libc" => libc_off = false,
+                        "-unwind" => unwind_off = true,
+                        "+unwind" => unwind_off = false,
                         _ => {}
                     }
                 }
@@ -1752,7 +1776,7 @@ fn disables_self_contained_musl<'a>(args: impl Iterator<Item = (&'a str, &'a str
             _ => {}
         }
     }
-    (disable_static && !enable_static) || !self_contained
+    (disable_static && !enable_static) || bulk_off || crto_off || linker_off || libc_off || unwind_off
 }
 
 const MUSL_LINKER_FLAGS: [&str; 2] = ["-Clinker=rust-lld", "-Clinker-flavor=ld.lld"];
