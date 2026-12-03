@@ -454,7 +454,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         sched::schedule(&mut lc.insts, &lc.mblocks, &ec.scratch_bool, &ec.dce_uses, &lc.vreg_class, &mut ec.sched);
     }
     build_ra_func(lc, ec)?;
-    ec.regalloc.set_callee_pairs(CALLEE_PAIRS);
+    ec.regalloc.set_callee_pairs(CALLEE_PAIRS, env);
     ec.regalloc.run(&ec.ra, env, &mut ec.ra_out).map_err(CodegenError::RegAlloc)?;
     // Rewrite virtual registers.
     {
@@ -2501,8 +2501,8 @@ fn fold_small_jump_tables(ec: &mut EmitCtx, leaf: bool, num_insts: &mut u32) {
         if entries.get(entries.partition_point(|&p| p <= adr)).is_some_and(|&p| p < end) { continue; }
 
         let targets: SmallVec<[u32; 5]> = table.iter().map(|&f| f.target(ec).unwrap()).collect();
-        let mut code = SmallVec::<[(u32, Option<(u32, FixKind)>); 6]>::new();
-        let test = |bit, set, t| (enc_tbz(set, idx, bit, 0), Some((t, FixKind::B14At)));
+        let mut code = SmallVec::<[(u32, u32, FixKind); 6]>::new();
+        let test = |bit, set, t| (enc_tbz(set, idx, bit, 0), t, FixKind::B14At);
         if n == 3 {
             let (t0, t1, t2) = (targets[0], targets[1], targets[2]);
             if t0 == t1 {
@@ -2511,7 +2511,7 @@ fn fold_small_jump_tables(ec: &mut EmitCtx, leaf: bool, num_insts: &mut u32) {
                 } else {
                     code.push(test(1, true, t2));
                     if t0 != end {
-                        code.push((enc_b(0), Some((t0, FixKind::B26At))));
+                        code.push((enc_b(0), t0, FixKind::B26At));
                     }
                 }
             } else {
@@ -2521,7 +2521,7 @@ fn fold_small_jump_tables(ec: &mut EmitCtx, leaf: bool, num_insts: &mut u32) {
                 } else {
                     code.push(test(0, true, t1));
                     if t0 != end {
-                        code.push((enc_b(0), Some((t0, FixKind::B26At))));
+                        code.push((enc_b(0), t0, FixKind::B26At));
                     }
                 }
             }
@@ -2530,24 +2530,30 @@ fn fold_small_jump_tables(ec: &mut EmitCtx, leaf: bool, num_insts: &mut u32) {
             let swap = targets[..2].contains(&end);
             let (first_pair, last_pair) = if swap { (2, 0) } else { (0, 2) };
             let (f0, f1) = (targets[first_pair], targets[first_pair + 1]);
-            let skip = if f0 == f1 { 8 } else { 12 };
-            code.push((enc_tbz(!swap, idx, 1, skip), None));
+            let split = code.len();
+            code.push(test(1, !swap, end));
             if f0 == f1 {
-                code.push((enc_b(0), Some((f0, FixKind::B26At))));
+                code.push((enc_b(0), f0, FixKind::B26At));
             } else {
                 code.push(test(0, true, f1));
-                code.push((enc_b(0), Some((f0, FixKind::B26At))));
+                code.push((enc_b(0), f0, FixKind::B26At));
             }
+            let last_pair_start = code.len();
             let (even, odd) = (targets[last_pair], targets[last_pair + 1]);
             if even == odd {
                 if even != end {
-                    code.push((enc_b(0), Some((even, FixKind::B26At))));
+                    code.push((enc_b(0), even, FixKind::B26At));
                 }
             } else if odd == end {
                 code.push(test(0, false, even));
             } else {
                 code.push(test(0, true, odd));
-                if even != end { code.push((enc_b(0), Some((even, FixKind::B26At)))); }
+                if even != end { code.push((enc_b(0), even, FixKind::B26At)); }
+            }
+            // If the last pair emits nothing, target the original table end
+            // so the branch follows the next block through code compaction.
+            if last_pair_start < code.len() {
+                code[split].1 = adr + 4 * last_pair_start as u32;
             }
         }
         let is_cold = {
@@ -2557,19 +2563,15 @@ fn fold_small_jump_tables(ec: &mut EmitCtx, leaf: bool, num_insts: &mut u32) {
         if !leaf && !is_cold && code.len() > 3 { continue; }
         let start = adr + 4 * code.len() as u32;
         if start > end { continue; }
-        let fits = code.iter().enumerate().all(|(i, &(w, target))| {
-            target.is_none_or(|(t, _)| {
-                t != NONE && patch_branch(w, i64::from(t) - i64::from(adr + 4 * i as u32)).is_some()
-            })
+        let fits = code.iter().enumerate().all(|(i, &(w, target, _))| {
+            target != NONE && patch_branch(w, i64::from(target) - i64::from(adr + 4 * i as u32)).is_some()
         });
         if !fits { continue; }
         for fx in &mut ec.fixups[first..k] { fx.kind = FixKind::Gone; }
-        for (i, &(w, target)) in code.iter().enumerate() {
+        for (i, &(w, label, kind)) in code.iter().enumerate() {
             let at = adr + 4 * i as u32;
             ec.code[at as usize..at as usize + 4].copy_from_slice(&w.to_le_bytes());
-            if let Some((label, kind)) = target {
-                branches.push(Fixup { at, label, kind, src: NONE });
-            }
+            branches.push(Fixup { at, label, kind, src: NONE });
         }
         *num_insts = (*num_insts as i64 + code.len() as i64 - 4) as u32;
         if start < end { cuts.push((start, end, start, start)); }
@@ -6925,6 +6927,43 @@ mod post_alloc_tests {
         // `cbz x1` in P, `cmp x1, x2` in Q and in Z.
         assert_eq!(code.iter().filter(|&&w| w & 0xff00_001f == 0xb400_0001).count(), 1);
         assert_eq!(code.iter().filter(|&&w| w == 0xeb02_003f).count(), 2);
+    }
+
+    #[test]
+    fn small_jump_table_bit_test_reaches_the_start_of_the_next_block() {
+        let next = 32;
+        let other = 40;
+        let first = 0xd280_0020; // mov x0, #1
+        let mut ec = EmitCtx {
+            code: [
+                enc_adr(16, 16),
+                enc_ldst_reg(ldst_base_load(LoadOp::S32), 17, 16, 0, 3, true),
+                enc_alu_rrr(AluOp::Add, Size::X, 16, 16, 17),
+                enc_br(16),
+                0, 0, 0, 0,
+                first, RET,
+                RET,
+            ].into_iter().flat_map(u32::to_le_bytes).collect(),
+            forward: vec![0, 1],
+            label_off: vec![next, other],
+            fixups: [0, 0, 0, 1].into_iter().enumerate().map(|(i, label)| Fixup {
+                at: 16 + 4 * i as u32,
+                label,
+                kind: FixKind::Jt32 { base: 16 },
+                src: NONE,
+            }).collect(),
+            ..EmitCtx::default()
+        };
+
+        let mut num_insts = 4;
+        fold_small_jump_tables(&mut ec, true, &mut num_insts);
+        assert_eq!(remove_fallthrough_jumps(&mut ec), 1);
+        let test = ec.fixups.iter().find(|f| f.at == 0 && matches!(f.kind, FixKind::B14At)).unwrap();
+        let target = test.target(&ec).unwrap();
+        assert_eq!(target, 8);
+        assert_eq!(target, ec.label_off[0]);
+        assert_eq!(word_at(&ec.code, target), Some(first));
+        assert_eq!(patch_branch(word_at(&ec.code, test.at).unwrap(), i64::from(target)), Some(enc_tbz(false, 0, 1, 8)));
     }
 
     #[test]

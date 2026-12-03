@@ -2356,7 +2356,17 @@ impl RegAllocator {
     /// Declare callee-saved register pairs that the frame prologue saves and
     /// restores together (e.g. AArch64 `stp`/`ldp` pairs), so once either
     /// register in a pair is used its mate incurs no extra prologue/epilogue cost.
-    pub fn set_callee_pairs(&mut self, pairs: &'static [(PReg, PReg)]) {
+    ///
+    /// Panics if a register is out of range, is not callee-saved in `env`,
+    /// or appears more than once.
+    pub fn set_callee_pairs(&mut self, pairs: &'static [(PReg, PReg)], env: &RegEnv) {
+        let mut seen = PRegSet::EMPTY;
+        for reg in pairs.iter().flat_map(|&(a, b)| [a, b]) {
+            assert!(reg.0 < 128, "callee-pair register out of range: {}", reg.0);
+            assert!(env.callee_saved.contains(reg), "callee-pair register is not callee-saved: {}", reg.0);
+            assert!(!seen.contains(reg), "duplicate callee-pair register: {}", reg.0);
+            seen.insert(reg);
+        }
         self.callee_pairs = pairs;
     }
 
@@ -2384,7 +2394,7 @@ impl RegAllocator {
         }
         if env.callee_saved.contains(reg) {
             self.used_callee.insert(reg);
-            if let Some(mate) = self.callee_mate(reg) {
+            if let Some(mate) = self.callee_mate(reg).filter(|&mate| env.callee_saved.contains(mate)) {
                 self.used_callee.insert(mate);
             }
         }
@@ -3317,7 +3327,7 @@ impl RegAllocator {
         // that already survives spill placement, or its already-saved pair mate.
         let mut free_saved = used;
         for &(a, b) in self.callee_pairs {
-            if used.contains(a) || used.contains(b) {
+            if env.callee_saved.contains(a) && env.callee_saved.contains(b) && (used.contains(a) || used.contains(b)) {
                 free_saved.insert(a);
                 free_saved.insert(b);
             }
@@ -4468,10 +4478,6 @@ mod copy_optimization_tests {
     fn callee_pair_mate_is_free_for_recolor() {
         let mut allocator = RegAllocator::default();
         const PAIRS: &[(PReg, PReg)] = &[(PReg(19), PReg(20))];
-        allocator.set_callee_pairs(PAIRS);
-        assert_eq!(allocator.callee_mate(PReg(19)), Some(PReg(20)));
-        assert_eq!(allocator.callee_mate(PReg(20)), Some(PReg(19)));
-        assert_eq!(allocator.callee_mate(PReg(21)), None);
         let mut env = RegEnv {
             allocatable: [vec![PReg(0), PReg(19), PReg(20)], vec![]],
             callee_saved: PRegSet::EMPTY,
@@ -4479,6 +4485,10 @@ mod copy_optimization_tests {
         };
         env.callee_saved.insert(PReg(19));
         env.callee_saved.insert(PReg(20));
+        allocator.set_callee_pairs(PAIRS, &env);
+        assert_eq!(allocator.callee_mate(PReg(19)), Some(PReg(20)));
+        assert_eq!(allocator.callee_mate(PReg(20)), Some(PReg(19)));
+        assert_eq!(allocator.callee_mate(PReg(21)), None);
         allocator.intervals.push(Interval {
             vreg: 0,
             class: RegClass::Int,
