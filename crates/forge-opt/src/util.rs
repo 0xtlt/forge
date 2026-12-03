@@ -763,7 +763,8 @@ block3:
         verify_module(&m).unwrap();
         for (_, f) in m.defined_funcs() {
             let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
-            for pass in crate::PASSES.iter().filter(|p| !Requirement::for_pass(p.name).met(f)) {
+            let flags = Some(crate::FuncFlags::compute(f, &cx));
+            for pass in crate::PASSES.iter().filter(|p| !Requirement::for_pass(p.name).met(f, &cx, flags)) {
                 let mut reference = f.clone();
                 assert!(!(pass.run)(&mut reference, &cx), "{} on {}", pass.name, f.name);
                 assert_eq!(format!("{reference:?}"), format!("{f:?}"), "{} on {}", pass.name, f.name);
@@ -771,14 +772,15 @@ block3:
             compare_pipelines(f, &m.decls);
         }
 
+        let cx_empty = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
         let mut single = function(&m, "single").clone();
         single.emit_order.clone_from(&single.layout);
-        assert!(Requirement::for_pass("layout").met(&single));
+        assert!(Requirement::for_pass("layout").met(&single, &cx_empty, Some(crate::FuncFlags::compute(&single, &cx_empty))));
         compare_pipelines(&single, &m.decls);
 
         let mut acyclic = function(&m, "acyclic").clone();
         assert!(!may_have_loops(&acyclic));
-        assert!(Requirement::for_pass("coiv").met(&acyclic));
+        assert!(Requirement::for_pass("coiv").met(&acyclic, &cx_empty, Some(crate::FuncFlags::compute(&acyclic, &cx_empty))));
         acyclic.layout.swap(1, 2);
         assert!(may_have_loops(&acyclic));
         assert!(analyses_loops(&acyclic).li().loops.is_empty());
@@ -824,10 +826,11 @@ block2: cold
         let idx = crate::pass_index("sroa");
         let opts = crate::options();
         let requirement = opts.steps[idx].requirement;
-        assert!(!requirement.met(&f));
+        let flags = Some(crate::FuncFlags::compute(&f, &cx));
+        assert!(!requirement.met(&f, &cx, flags));
         let mut unguarded = f.clone();
-        assert!(crate::run_pass_at(idx, &mut unguarded, &cx, opts, Requirement::None));
-        assert!(crate::run_pass_at(idx, &mut f, &cx, opts, requirement));
+        assert!(crate::run_pass_at(idx, &mut unguarded, &cx, opts, true));
+        crate::run_passes(&["sroa"], &mut f, &cx);
         assert!(!forge_ir::unwind::has_invoke_tail(&f));
         assert_eq!(format!("{f:?}"), format!("{unguarded:?}"));
     }
@@ -883,5 +886,24 @@ block2: cold
         assert_eq!(f.list(args), [p]);
         assert_eq!(f.values[c.index()].def, ValueDef::Alias(a));
         assert!(find_aliased_operand(&f).is_none());
+    }
+
+    #[test]
+    fn adaptive_pipeline_preserves_semantics_on_generated_ir() {
+        use forge_interp::progen::{GenConfig, generate};
+        use forge_interp::{check_refines, run_outcome};
+
+        for seed in 0..16 {
+            let cfg = GenConfig { loops: seed % 2 == 0, memory: seed % 3 != 0, ..GenConfig::default() };
+            let prog = generate(seed, &cfg);
+            let mut m = prog.module.clone();
+            crate::optimize_module(&mut m, OptLevel::O3);
+            verify_module(&m).unwrap();
+            for &(func, ref args) in &prog.cases {
+                let expected = run_outcome(&prog.module, func, args, 2_000_000);
+                let actual = run_outcome(&m, func, args, 2_000_000);
+                check_refines(&expected, &actual).unwrap_or_else(|e| panic!("seed {seed} ({func}): {e}"));
+            }
+        }
     }
 }

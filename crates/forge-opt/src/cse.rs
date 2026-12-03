@@ -23,6 +23,16 @@ use crate::PassCtx;
 use crate::alias::{AliasInfo, Base, Loc, decompose, loc};
 use crate::util::*;
 
+thread_local! {
+    static LAST_NORMALIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the last [`run`] call on this thread normalized any instruction's
+/// operands in place (without necessarily reporting a change).
+pub(crate) fn last_normalized() -> bool {
+    LAST_NORMALIZED.with(|c| c.get())
+}
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     cse(f, cx)
 }
@@ -570,6 +580,7 @@ fn normalize(d: &mut InstData) {
 }
 
 pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
+    LAST_NORMALIZED.with(|c| c.set(false));
     let removed = remove_unreachable_blocks(f);
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
@@ -1868,6 +1879,7 @@ fn process_block(
             normalize(&mut key);
             if key != d {
                 f.insts[inst.index()] = key;
+                LAST_NORMALIZED.with(|c| c.set(true));
                 // Which operand of a sum an address is taken to be based
                 // on depends on their order unless exactly one is a
                 // constant, and this is no reported change: the facts

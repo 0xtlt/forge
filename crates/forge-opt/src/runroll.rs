@@ -45,17 +45,51 @@ fn guard_distance(ty: Type, step: u128) -> Option<(bool, u128)> {
     (mag != 0 && mask(ty, dist) == dist && const_data(ty, dist).is_some()).then_some((down, dist))
 }
 
+/// True if `f` has a 1- or 2-block loop small enough for runtime unrolling
+/// that contains a `select` (so canonicalizing reductions via `instcombine`
+/// before `find` could actually help).
+fn has_small_loop_with_select(f: &Function) -> bool {
+    let ana = crate::util::analyses_loops(f);
+    ana.li().loops.iter().any(|l| {
+        (l.blocks.len() == 1 || l.blocks.len() == 2)
+            && l.blocks.iter().map(|&b| f.block_insts(b).len()).sum::<usize>() <= MAX_BODY + 8
+            && l.blocks.iter().any(|&b| {
+                f.block_insts(b).iter().any(|&i| matches!(f.inst(i), InstData::Select { .. }))
+            })
+    })
+}
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
         return false;
     }
-    // Canonical reductions (`c ? a + x : a` -> `a + (c ? x : 0)`) first.
-    crate::run_pass("instcombine", f, cx);
-    crate::run_pass("dce", f, cx);
     let mut changed = false;
     let mut done: Vec<Block> = Vec::new();
+    let mut ran_canon = false;
     for _ in 0..8 {
-        let Some(plan) = find(f, &done) else { break };
+        let Some(plan) = find(f, &done) else {
+            // Canonical reductions (`c ? a + x : a` -> `a + (c ? x : 0)`) only
+            // matter when a small candidate loop actually has a `select`.
+            if !ran_canon && has_small_loop_with_select(f) {
+                ran_canon = true;
+                let c = crate::run_pass("instcombine", f, cx);
+                let d = crate::run_pass("dce", f, cx);
+                if c || d {
+                    continue;
+                }
+            }
+            break;
+        };
+        if !ran_canon && has_small_loop_with_select(f) {
+            ran_canon = true;
+            crate::run_pass("instcombine", f, cx);
+            crate::run_pass("dce", f, cx);
+            let Some(plan) = find(f, &done) else { break };
+            done.push(plan.h);
+            apply(f, &plan);
+            changed = true;
+            continue;
+        }
         done.push(plan.h);
         apply(f, &plan);
         changed = true;

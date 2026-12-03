@@ -171,29 +171,40 @@ fn schedule(f: &mut Function, b: Block) -> bool {
 /// so both can share a register (no copy on the back edge) and the backend
 /// can fold the add into the access as a post-index (`ldrb w, [x], #1`).
 fn sink_increments(f: &mut Function) -> bool {
-    let mut home: FxHashMap<Value, (Block, u32)> = FxHashMap::default();
-    let mut nuses: FxHashMap<Value, u32> = FxHashMap::default();
+    let nv = f.values.len();
+    if nv == 0 {
+        return false;
+    }
+    // Flat value-indexed tables instead of two FxHashMaps.
+    let mut home_block = vec![Block::INVALID; nv];
+    let mut home_count = vec![0u32; nv];
+    let mut nuses = vec![0u32; nv];
     for &b in &f.layout {
         for &i in f.block_insts(b) {
             f.for_each_arg(i, |v| {
-                let v = f.resolve(v);
-                *nuses.entry(v).or_default() += 1;
-                let e = home.entry(v).or_insert((b, 0));
-                if e.0 != b {
-                    e.1 = u32::MAX;
+                let idx = f.resolve(v).index();
+                nuses[idx] += 1;
+                if home_block[idx] == Block::INVALID {
+                    home_block[idx] = b;
+                    home_count[idx] = 1;
+                } else if home_block[idx] != b {
+                    home_count[idx] = u32::MAX;
+                } else {
+                    home_count[idx] = home_count[idx].saturating_add(1);
                 }
-                e.1 = e.1.saturating_add(1);
             });
         }
     }
     let mut changed = false;
     let mut moved: rustc_hash::FxHashSet<Inst> = rustc_hash::FxHashSet::default();
-    for b in f.layout.clone() {
+    let mut insts_buf: Vec<Inst> = Vec::new();
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
         let mut k = 0;
         while k < f.blocks[b.index()].insts.len() {
             let i = f.blocks[b.index()].insts[k];
             k += 1;
-            if moved.contains(&i) {
+            if !moved.is_empty() && moved.contains(&i) {
                 continue;
             }
             let InstData::Binary { op, args: [x, y] } = *f.inst(i) else { continue };
@@ -212,11 +223,14 @@ fn sink_increments(f: &mut Function) -> bool {
                 Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => f.resolve(arg),
                 _ => p,
             };
-            let local = |v: Value| home.get(&v).is_some_and(|e| e.0 == b && e.1 != u32::MAX);
+            let local = |v: Value| {
+                let idx = v.index();
+                home_block[idx] == b && home_count[idx] != u32::MAX
+            };
             if !local(p) || !local(root) {
                 continue;
             }
-            let insts = f.block_insts(b).to_vec();
+            let insts = f.block_insts(b);
             let n = insts.len();
             let uses_p = |j: usize| {
                 let mut u = false;
@@ -234,7 +248,7 @@ fn sink_increments(f: &mut Function) -> bool {
             // A load whose only use is an extension is emitted there (fused).
             if matches!(f.inst(insts[last]), InstData::Load { .. }) && f.num_results(insts[last]) == 1 {
                 let r = f.first_result(insts[last]);
-                if nuses.get(&r) == Some(&1)
+                if nuses[r.index()] == 1
                     && let Some(j) = (last + 1..n - 1).find(|&j| {
                         let mut u = false;
                         f.for_each_arg(insts[j], |v| u |= f.resolve(v) == r);
@@ -253,8 +267,8 @@ fn sink_increments(f: &mut Function) -> bool {
             let q = f.first_result(i);
             // `nonnull(q)` views move along; any other use of q before the
             // new place forbids the move.
-            let mut group: Vec<usize> = vec![pos];
-            let mut vals: Vec<Value> = vec![q];
+            let mut group: SmallVec<[usize; 4]> = SmallVec::from_elem(pos, 1);
+            let mut vals: SmallVec<[Value; 4]> = SmallVec::from_elem(q, 1);
             let mut blocked = false;
             for (j, &inst) in insts.iter().enumerate().take(last + 1).skip(pos + 1) {
                 let mut u = false;
@@ -276,11 +290,13 @@ fn sink_increments(f: &mut Function) -> bool {
             if blocked {
                 continue;
             }
+            let target_inst = insts[last];
+            insts_buf.clear();
+            insts_buf.extend(group.iter().map(|&j| insts[j]));
             let v = &mut f.blocks[b.index()].insts;
-            let moving: Vec<Inst> = group.iter().map(|&j| insts[j]).collect();
-            v.retain(|x| !moving.contains(x));
-            let at = v.iter().position(|&x| x == insts[last]).unwrap() + 1;
-            for (o, &m) in moving.iter().enumerate() {
+            v.retain(|x| !insts_buf.contains(x));
+            let at = v.iter().position(|&x| x == target_inst).unwrap() + 1;
+            for (o, &m) in insts_buf.iter().enumerate() {
                 v.insert(at + o, m);
                 moved.insert(m);
             }
@@ -298,22 +314,27 @@ fn sink_increments(f: &mut Function) -> bool {
 /// longer occupies a register through the loop or gets rematerialized at
 /// the header on every iteration.
 fn sink_constants(f: &mut Function) -> bool {
-    
+    if f.layout.len() <= 1 {
+        return false;
+    }
     let ana = crate::util::analyses_loops(f);
     let (_cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
-    let mut home: FxHashMap<Inst, Block> = FxHashMap::default();
     let mut users: FxHashMap<Value, SmallVec<[Block; 4]>> = FxHashMap::default();
     for &b in &f.layout {
         for &i in f.block_insts(b) {
-            home.insert(i, b);
             f.for_each_arg(i, |v| {
                 let v = f.resolve(v);
-                let e = users.entry(v).or_default();
-                if !e.contains(&b) {
-                    e.push(b);
+                if matches!(f.value_inst_data(v), Some(InstData::Iconst { .. } | InstData::Fconst { .. })) {
+                    let e = users.entry(v).or_default();
+                    if e.last() != Some(&b) && !e.contains(&b) {
+                        e.push(b);
+                    }
                 }
             });
         }
+    }
+    if users.is_empty() {
+        return false;
     }
     let mut moves: Vec<(Inst, Block, Block)> = Vec::new();
     for &b in &f.layout {
@@ -382,6 +403,5 @@ fn sink_constants(f: &mut Function) -> bool {
             .min(f.end_insert_pos(to));
         f.blocks[to.index()].insts.insert(at, i);
     }
-    let _ = home;
     changed
 }

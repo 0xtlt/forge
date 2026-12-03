@@ -224,13 +224,13 @@ fn share_literals(m: &Module, bucket: Vec<Group>, out: &mut Vec<Group>) {
 }
 
 pub fn run(m: &mut Module) -> bool {
-    let mut groups = Vec::<Group>::new();
-    let mut seen = FxHashMap::<Key, usize>::default();
-    for (fid, f) in m.defined_funcs() {
+    let funcs: Vec<(FuncId, &Function)> = m.defined_funcs().collect();
+    let decls = &m.decls;
+    let scan_one = |fid: FuncId, f: &Function| -> Vec<Group> {
         let mut cleanup = None;
-        let blocks: SmallVec<[_; 4]> = f.layout.iter().filter_map(|&b| Some((b, cold_callee(f, b, &m.decls, &mut cleanup)?))).collect();
+        let blocks: SmallVec<[_; 4]> = f.layout.iter().filter_map(|&b| Some((b, cold_callee(f, b, decls, &mut cleanup)?))).collect();
         if blocks.is_empty() {
-            continue;
+            return Vec::new();
         }
         let mut home = vec![Block::INVALID; f.values.len()];
         for &b in &f.layout {
@@ -250,15 +250,47 @@ pub fn run(m: &mut Module) -> bool {
                 });
             }
         }
+        let mut out = Vec::new();
         for (b, callee) in blocks {
-            if let Some(group) = candidate(fid, f, b, callee, &m.decls, &outside) {
-                let key = Key::new(&group.body, false);
-                match seen.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(e) => groups[*e.get()].sites.extend(group.sites),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(groups.len());
-                        groups.push(group);
-                    }
+            if let Some(group) = candidate(fid, f, b, callee, decls, &outside) {
+                out.push(group);
+            }
+        }
+        out
+    };
+    let n = funcs.len();
+    let threads = forge_ir::threads::limit().min(n / 32 + 1);
+    let per_func: Vec<Vec<Group>> = if threads <= 1 {
+        funcs.iter().map(|&(fid, f)| scan_one(fid, f)).collect()
+    } else {
+        let slots: Vec<std::sync::Mutex<Vec<Group>>> =
+            (0..n).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        forge_ir::threads::run(threads, || {
+            loop {
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if k >= n {
+                    break;
+                }
+                let (fid, f) = funcs[k];
+                let res = scan_one(fid, f);
+                if !res.is_empty() {
+                    *slots[k].lock().unwrap() = res;
+                }
+            }
+        });
+        slots.into_iter().map(|s| s.into_inner().unwrap()).collect()
+    };
+    let mut groups = Vec::<Group>::new();
+    let mut seen = FxHashMap::<Key, usize>::default();
+    for found in per_func {
+        for group in found {
+            let key = Key::new(&group.body, false);
+            match seen.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => groups[*e.get()].sites.extend(group.sites),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(groups.len());
+                    groups.push(group);
                 }
             }
         }

@@ -75,7 +75,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use forge_ir::{Function, Module, ModuleDecls};
+use forge_ir::{Function, InstData, Module, ModuleDecls};
 
 /// Optimization level, mapped from rustc's `-Copt-level`.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Hash)]
@@ -188,47 +188,153 @@ const VECTORIZERS: &[&str] = &["loop_vectorize", "slp", "slp_pairs"];
 enum Requirement {
     None,
     StackSlot,
+    StackSlotLoop,
     SlotMerge,
     MultipleBlocks,
     ThreeBlocks,
     ParamPair,
     Loop,
+    HasAlloc,
+    HasMemOp,
+    HasStoreOrMemOp,
+    HasMemcmp,
+    HasRoArgs,
+    HasUnwind,
+    HasLoopOrStore,
+    HasFpHeavy,
     BlockLayout,
+}
+
+/// Bitmask of cheap syntactic features present in a function's live instructions,
+/// computed on first demand and updated when a pass exposes new features.
+#[derive(Clone, Copy, Default)]
+struct FuncFlags(u16);
+
+impl FuncFlags {
+    const LOOP: u16 = 1 << 0;
+    const ALLOC: u16 = 1 << 1;
+    const MEMOP: u16 = 1 << 2;
+    const STORE: u16 = 1 << 3;
+    const LOAD: u16 = 1 << 4;
+    const MEMCMP: u16 = 1 << 5;
+    const INVOKE: u16 = 1 << 6;
+    const FP_HEAVY: u16 = 1 << 7;
+
+    fn compute(f: &Function, cx: &PassCtx) -> Self {
+        let mut bits = 0u16;
+        if f.layout.len() >= 2 && util::may_have_loops(f) {
+            bits |= Self::LOOP;
+        }
+        let check_unwind = cx.decls.unwind;
+        let check_load = !f.ro_args.is_empty();
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                match *f.inst(i) {
+                    InstData::Load { .. } | InstData::AtomicLoad { .. } if check_load => bits |= Self::LOAD,
+                    InstData::Store { .. } | InstData::AtomicStore { .. } => bits |= Self::STORE,
+                    InstData::MemOp { .. } => bits |= Self::MEMOP | Self::STORE,
+                    InstData::Invoke { .. } | InstData::LandingPad if check_unwind => bits |= Self::INVOKE,
+                    InstData::Binary { op: forge_ir::BinaryOp::Fdiv, .. }
+                    | InstData::Unary { op: forge_ir::UnaryOp::Sqrt, .. } => bits |= Self::FP_HEAVY,
+                    InstData::Call { callee, .. } if bits & (Self::ALLOC | Self::MEMCMP) != (Self::ALLOC | Self::MEMCMP) => {
+                        let d = cx.decls.func(callee);
+                        if bits & Self::MEMCMP == 0 && d.linkage == forge_ir::Linkage::Import && d.name == "memcmp" {
+                            bits |= Self::MEMCMP;
+                        } else if bits & Self::ALLOC == 0 && heapfwd::callee_is(cx.decls, callee, "__rust_alloc") {
+                            bits |= Self::ALLOC;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    fn has(self, mask: u16) -> bool {
+        self.0 & mask != 0
+    }
 }
 
 impl Requirement {
     fn for_pass(name: &str) -> Self {
         match name {
-            "sroa" | "append_copy" => Self::StackSlot,
+            "sroa" => Self::StackSlot,
+            "append_copy" => Self::StackSlotLoop,
             "tagphi" => Self::SlotMerge,
             // The verifier forbids predecessors of the entry. A lone
             // block therefore has no branches or non-entry parameters.
-            "cfg_simplify" | "deadloop" | "peel" | "tagsplit" | "jump_thread" | "eqprop" | "licm" | "loop_loads"
-            | "unroll" | "runroll" | "branch_dup" | "rotate" | "bump" | "field_cursor" | "chain_resumes" =>
+            "cfg_simplify" | "tagsplit" | "jump_thread" | "eqprop" | "branch_dup" | "switch_branches" =>
                 Self::MultipleBlocks,
             // Distinct branch targets (hoist, sink) or a pair of non-entry
             // blocks to merge.
             "hoist" | "sink" | "merge_ends" | "merge_tails" => Self::ThreeBlocks,
             // coiv also simplifies block parameters on acyclic paths.
             "coiv" => Self::ParamPair,
-            // These two passes look only for two-block cycles. The other
-            // loop passes already check for backward edges themselves.
-            "loop_vectorize" | "loop_idiom" => Self::Loop,
+            // Loop-only passes: skipped immediately on acyclic functions.
+            "deadloop" | "peel" | "licm" | "loop_loads" | "unroll" | "runroll" | "loop_vectorize"
+            | "loop_idiom" | "rotate" | "bump" | "field_cursor" | "rewalk" => Self::Loop,
+            "heap2stack" | "heapfwd" => Self::HasAlloc,
+            "memcpyopt" | "small_copy" => Self::HasMemOp,
+            "dse" => Self::HasStoreOrMemOp,
+            "slice_cmp" => Self::HasMemcmp,
+            "ro_args" => Self::HasRoArgs,
+            "chain_resumes" => Self::HasUnwind,
+            "slp" => Self::HasLoopOrStore,
+            "slp_pairs" => Self::HasFpHeavy,
             "layout" => Self::BlockLayout,
             _ => Self::None,
         }
     }
 
     #[inline]
-    fn met(self, f: &Function) -> bool {
+    fn quick_reject(self, f: &Function, cx: &PassCtx) -> bool {
+        match self {
+            Self::StackSlotLoop => f.slots.is_empty() || f.layout.len() < 2,
+            Self::Loop => f.layout.len() < 2,
+            Self::HasRoArgs => f.ro_args.is_empty(),
+            Self::HasUnwind => !cx.decls.unwind,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn needs_flags(self) -> bool {
+        matches!(
+            self,
+            Self::StackSlotLoop
+                | Self::Loop
+                | Self::HasAlloc
+                | Self::HasMemOp
+                | Self::HasStoreOrMemOp
+                | Self::HasMemcmp
+                | Self::HasRoArgs
+                | Self::HasUnwind
+                | Self::HasLoopOrStore
+                | Self::HasFpHeavy
+        )
+    }
+
+    #[inline]
+    fn met(self, f: &Function, cx: &PassCtx, flags: Option<FuncFlags>) -> bool {
         match self {
             Self::None => true,
             Self::StackSlot => !f.slots.is_empty(),
+            Self::StackSlotLoop => !f.slots.is_empty() && flags.unwrap().has(FuncFlags::LOOP),
             Self::SlotMerge => f.layout.len() >= 3 && !f.slots.is_empty(),
             Self::MultipleBlocks => f.layout.len() >= 2,
             Self::ThreeBlocks => f.layout.len() >= 3,
             Self::ParamPair => f.layout.iter().skip(1).any(|&b| f.block_params(b).len() >= 2),
-            Self::Loop => f.layout.len() >= 2 && util::may_have_loops(f),
+            Self::Loop => flags.unwrap().has(FuncFlags::LOOP),
+            Self::HasAlloc => flags.unwrap().has(FuncFlags::ALLOC),
+            Self::HasMemOp => flags.unwrap().has(FuncFlags::MEMOP),
+            Self::HasStoreOrMemOp => flags.unwrap().has(FuncFlags::STORE),
+            Self::HasMemcmp => flags.unwrap().has(FuncFlags::MEMCMP),
+            Self::HasRoArgs => !f.ro_args.is_empty() && flags.unwrap().has(FuncFlags::LOAD),
+            Self::HasUnwind => cx.decls.unwind && flags.unwrap().has(FuncFlags::INVOKE),
+            Self::HasLoopOrStore => flags.unwrap().has(FuncFlags::LOOP | FuncFlags::STORE),
+            Self::HasFpHeavy => flags.unwrap().has(FuncFlags::FP_HEAVY),
             // Layout clears a previously set emission order even when the
             // entry is the only remaining block.
             Self::BlockLayout => f.layout.len() >= 2 || !f.emit_order.is_empty(),
@@ -242,6 +348,16 @@ struct PipelineStep {
     enabled: bool,
     vectorizer: bool,
     shares_alias: bool,
+    adds_memop: bool,
+    may_drop_loop: bool,
+    idempotent: bool,
+    is_dce: bool,
+    is_cse: bool,
+    is_loop_xform: bool,
+    is_ifconv: bool,
+    is_runroll: bool,
+    is_slp: bool,
+    stage_d_kind: u8, // 0: none, 1: sroa, 2: instcombine, 3: cse, 4: mem_clean (memcpyopt/dse/heapfwd)
 }
 
 pub fn pass_by_name(name: &str) -> Option<&'static Pass> {
@@ -419,6 +535,11 @@ pub(crate) struct Options {
     /// compares of their operands (default; `FORGE_NO_THREEWAY_FOLD=1`
     /// disables, see `instcombine::fold_ord_params`).
     pub threeway_fold: bool,
+    /// Skip redundant passes across fixpoint boundaries, DCE-only changes
+    /// before CSE, and O3's post-loop-opt second scalar cleanup round when
+    /// no loop transformation fired (default; `FORGE_NO_ADAPTIVE_PIPE=1`
+    /// disables).
+    pub adaptive_pipe: bool,
     steps: [PipelineStep; PASSES.len()],
 }
 
@@ -442,6 +563,22 @@ pub(crate) fn options() -> &'static Options {
                 enabled: !disabled.iter().any(|d| d == name),
                 vectorizer: VECTORIZERS.contains(&name),
                 shares_alias: alias::SHARING.contains(&name),
+                adds_memop: matches!(name, "loop_idiom" | "append_copy"),
+                may_drop_loop: matches!(name, "cfg_simplify" | "deadloop" | "unroll" | "loop_idiom" | "loop_vectorize" | "rewalk"),
+                idempotent: matches!(name, "dce" | "cfg_simplify" | "sroa" | "dse" | "instcombine"),
+                is_dce: name == "dce",
+                is_cse: name == "cse",
+                is_loop_xform: matches!(name, "unroll" | "loop_idiom" | "loop_vectorize" | "runroll"),
+                is_ifconv: name == "ifconv",
+                is_runroll: name == "runroll",
+                is_slp: name == "slp",
+                stage_d_kind: match name {
+                    "sroa" => 1,
+                    "instcombine" => 2,
+                    "cse" => 3,
+                    "memcpyopt" | "dse" | "heapfwd" => 4,
+                    _ => 0,
+                },
             }
         });
         Options {
@@ -460,6 +597,7 @@ pub(crate) fn options() -> &'static Options {
             alias_lb_eager: env("FORGE_ALIAS_LB_EAGER").is_some_and(|s| s != "0"),
             store_sink: env("FORGE_NO_STORE_SINK").is_none_or(|s| s == "0"),
             threeway_fold: env("FORGE_NO_THREEWAY_FOLD").is_none_or(|s| s == "0"),
+            adaptive_pipe: env("FORGE_NO_ADAPTIVE_PIPE").is_none_or(|s| s == "0"),
             steps,
         }
     })
@@ -482,7 +620,7 @@ pub fn run_pass(name: &str, func: &mut Function, cx: &PassCtx) -> bool {
     if opts.disabled.iter().any(|d| d == name) {
         return false;
     }
-    run_pass_at(pass_index(name), func, cx, opts, Requirement::None)
+    run_pass_at(pass_index(name), func, cx, opts, true)
 }
 
 fn pass_index(name: &str) -> usize {
@@ -505,10 +643,10 @@ pub(crate) fn pipeline_indices(level: OptLevel) -> (&'static [usize], &'static [
 }
 
 /// [`run_pass`] of `PASSES[idx]`, known to be enabled.
-fn run_pass_at(idx: usize, func: &mut Function, cx: &PassCtx, opts: &Options, requirement: Requirement) -> bool {
+fn run_pass_at(idx: usize, func: &mut Function, cx: &PassCtx, opts: &Options, run_body: bool) -> bool {
     let name = PASSES[idx].name;
     let t0 = opts.time.then(Instant::now);
-    let mut changed = requirement.met(func) && (PASSES[idx].run)(func, cx);
+    let mut changed = run_body && (PASSES[idx].run)(func, cx);
     // Instructions a pass left after an invoking call run on the normal
     // edge only: give them their block, so that the next pass does not
     // take their values for available on the unwind path.
@@ -564,8 +702,20 @@ fn run_pipeline(
         PIPELINE_INSTS.fetch_add(func.num_live_insts() as u64, Ordering::Relaxed);
     }
     let mut epoch = 0u32;
+    let mut non_dce_epoch = 0u32;
+    let mut cse_clean_non_dce = u32::MAX;
     let mut clean_at = [u32::MAX; PASSES.len()];
+    let mut cached_flags: Option<FuncFlags> = None;
     let vectorize = VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(opts.vectorize);
+    let adaptive = opts.adaptive_pipe;
+    let report_skipped = opts.time || opts.verify_each || opts.print_after.is_some();
+    // Incoming IR can still have invoke tails. Once a step checks them,
+    // a gated pass cannot create any new ones.
+    let mut check_incoming_invoke_tails = cx.decls.unwind;
+    let mut in_stage_d = false;
+    let mut loop_xform_changed = false;
+    let mut ifconv_changed = false;
+    let mut stage_d_changed = false;
     // Alias facts are shared between steps of this pipeline only.
     struct Sharing;
     impl Drop for Sharing {
@@ -576,27 +726,103 @@ fn run_pipeline(
     let _sharing = Sharing;
     for idx in indices {
         let step = steps[idx];
+        if step.is_slp {
+            in_stage_d = false;
+        }
+        let mark_stage_d = step.is_runroll;
         if !vectorize && step.vectorizer {
+            if mark_stage_d {
+                in_stage_d = true;
+            }
             continue;
         }
+        if adaptive {
+            if in_stage_d && !loop_xform_changed {
+                let skip = match step.stage_d_kind {
+                    1 => true,
+                    2 => !ifconv_changed,
+                    3 => !ifconv_changed && !stage_d_changed,
+                    4 => !stage_d_changed,
+                    _ => false,
+                };
+                if skip {
+                    continue;
+                }
+            }
+            if step.is_cse && cse_clean_non_dce == non_dce_epoch {
+                continue;
+            }
+        }
         if clean_at[idx] == epoch {
+            if mark_stage_d {
+                in_stage_d = true;
+            }
             continue;
         }
         if !step.enabled {
             clean_at[idx] = epoch;
+            if mark_stage_d {
+                in_stage_d = true;
+            }
+            continue;
+        }
+        let run_body = !step.requirement.quick_reject(func, cx) && {
+            let flags = step.requirement.needs_flags().then(|| {
+                *cached_flags.get_or_insert_with(|| FuncFlags::compute(func, cx))
+            });
+            step.requirement.met(func, cx, flags)
+        };
+        if !run_body && !check_incoming_invoke_tails && !report_skipped {
+            clean_at[idx] = epoch;
+            if mark_stage_d {
+                in_stage_d = true;
+            }
             continue;
         }
         alias::share(step.shares_alias);
         let made = (func.values.len(), func.insts.len());
-        if run_pass_at(idx, func, cx, opts, step.requirement) {
+        check_incoming_invoke_tails = false;
+        if run_pass_at(idx, func, cx, opts, run_body) {
             epoch += 1;
+            if !step.is_dce {
+                non_dce_epoch += 1;
+            }
+            if adaptive && step.idempotent {
+                clean_at[idx] = epoch;
+            }
+            if step.is_cse {
+                cse_clean_non_dce = non_dce_epoch;
+            }
+            if step.is_loop_xform {
+                loop_xform_changed = true;
+            }
+            if step.is_ifconv {
+                ifconv_changed = true;
+            }
+            if in_stage_d {
+                stage_d_changed = true;
+            }
             alias::share(false);
+            if let Some(fl) = &mut cached_flags {
+                if step.adds_memop {
+                    fl.0 |= FuncFlags::MEMOP | FuncFlags::STORE;
+                }
+                if step.may_drop_loop && fl.has(FuncFlags::LOOP) && (func.layout.len() < 2 || !util::may_have_loops(func)) {
+                    fl.0 &= !FuncFlags::LOOP;
+                }
+            }
         } else {
             clean_at[idx] = epoch;
+            if step.is_cse {
+                cse_clean_non_dce = non_dce_epoch;
+            }
             // (Instructions made and left unused are no reported change.)
             if made != (func.values.len(), func.insts.len()) {
                 alias::share(false);
             }
+        }
+        if mark_stage_d {
+            in_stage_d = true;
         }
     }
 }

@@ -152,11 +152,33 @@ fn merge_direct_duplicates(m: &mut Module) {
     // Redirecting calls can expose another layer of equal wrappers.
     for _ in 0..3 {
         buckets.clear();
+        let live_cands: Vec<FuncId> = candidates.iter().copied().filter(|&id| m.body(id).is_some()).collect();
+        let nc = live_cands.len();
+        let threads = forge_ir::threads::limit().min(nc / 64 + 1);
+        let hashes: Vec<u64> = if threads <= 1 {
+            live_cands.iter().map(|&id| exact_fingerprint(m.body(id).unwrap(), m.decls.func(id))).collect()
+        } else {
+            let out: Vec<std::sync::atomic::AtomicU64> = (0..nc).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let m_ref = &*m;
+            forge_ir::threads::run(threads, || {
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if k >= nc {
+                        break;
+                    }
+                    let id = live_cands[k];
+                    let h = exact_fingerprint(m_ref.body(id).unwrap(), m_ref.decls.func(id));
+                    out[k].store(h, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            out.into_iter().map(|a| a.into_inner()).collect()
+        };
         let mut changed = false;
-        for &id in &candidates {
-            let Some(f) = m.body(id) else { continue };
+        for (&id, h) in live_cands.iter().zip(hashes) {
+            let f = m.body(id).unwrap();
             let decl = m.decls.func(id);
-            let bucket = buckets.entry(exact_fingerprint(f, decl)).or_default();
+            let bucket = buckets.entry(h).or_default();
             if let Some(&rep) = bucket.iter().find(|&&rep| {
                 let d = m.decls.func(rep);
                 let g = m.body(rep).unwrap();

@@ -41,7 +41,25 @@ pub(crate) fn callee_is(decls: &ModuleDecls, callee: FuncId, name: &str) -> bool
     if n.len() == name.len() {
         return true;
     }
-    name.starts_with("__rust") && n.starts_with("_R") && n.contains("7___rustc") && n[..n.len() - name.len()].ends_with(&format!("{}_", name.len()))
+    if !name.starts_with("__rust") || !n.starts_with("_R") || !n.contains("7___rustc") {
+        return false;
+    }
+    let prefix = &n.as_bytes()[..n.len() - name.len()];
+    if !prefix.ends_with(b"_") {
+        return false;
+    }
+    // Check decimal length suffix before '_' without heap allocation.
+    let mut digits = &prefix[..prefix.len() - 1];
+    let mut len = name.len();
+    while len > 0 {
+        let Some((&last, rest)) = digits.split_last() else { return false };
+        if last != b'0' + (len % 10) as u8 {
+            return false;
+        }
+        digits = rest;
+        len /= 10;
+    }
+    true
 }
 
 /// Per-function index, rebuilt after each rewrite.

@@ -886,6 +886,83 @@ fn whole_min() -> u32 {
     *V.get_or_init(|| std::env::var("FORGE_SIBLING_WHOLE").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
 }
 
+/// O(1) lookup for whether a code offset has a label or an incoming branch/pad,
+/// replacing repeated linear scans of `label_off`, `fixups`, and `call_sites`.
+struct TargetIndex {
+    has_label: Vec<bool>,
+    refs: Vec<u32>,
+}
+
+impl TargetIndex {
+    #[inline]
+    fn target_of(ec: &EmitCtx, g: Fixup) -> u32 {
+        match g.kind {
+            FixKind::Gone => NONE,
+            FixKind::B26At | FixKind::B19At | FixKind::B14At => g.label,
+            _ => ec.label_off[ec.forward[g.label as usize] as usize],
+        }
+    }
+
+    fn build(ec: &EmitCtx) -> Self {
+        let n = ec.code.len() / 4 + 1;
+        let mut has_label = vec![false; n];
+        for &off in &ec.label_off {
+            if off != NONE {
+                let w = off as usize / 4;
+                if w < n {
+                    has_label[w] = true;
+                }
+            }
+        }
+        let mut refs = vec![0u32; n];
+        for &g in &ec.fixups {
+            let t = Self::target_of(ec, g);
+            if t != NONE {
+                let w = t as usize / 4;
+                if w < n {
+                    refs[w] += 1;
+                }
+            }
+        }
+        for &(_, pad, _) in &ec.call_sites {
+            let t = ec.label_off[ec.forward[pad as usize] as usize];
+            if t != NONE {
+                let w = t as usize / 4;
+                if w < n {
+                    refs[w] += 1;
+                }
+            }
+        }
+        Self { has_label, refs }
+    }
+
+    #[inline]
+    fn has_label(&self, at: u32) -> bool {
+        self.has_label.get(at as usize / 4).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn branched_to(&self, ec: &EmitCtx, skip: usize, at: u32) -> bool {
+        let Some(&c) = self.refs.get(at as usize / 4) else { return false };
+        let self_ref = u32::from(Self::target_of(ec, ec.fixups[skip]) == at);
+        c > self_ref
+    }
+
+    #[inline]
+    fn retarget(&mut self, old_t: u32, new_t: u32) {
+        if old_t != NONE {
+            if let Some(c) = self.refs.get_mut(old_t as usize / 4) {
+                *c -= 1;
+            }
+        }
+        if new_t != NONE {
+            if let Some(c) = self.refs.get_mut(new_t as usize / 4) {
+                *c += 1;
+            }
+        }
+    }
+}
+
 /// Cross-jumping on the emitted code, for what the optimizer's tail
 /// merging cannot see (instructions that are the same only once registers
 /// are assigned, the allocator's moves, single instructions):
@@ -908,6 +985,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
     let mut merges = std::mem::take(&mut ec.merges);
     merges.clear();
     let mut ready = false;
+    let mut targets: Option<TargetIndex> = None;
     for i in 0..ec.fixups.len() {
         let fx = ec.fixups[i];
         let a = fx.at;
@@ -941,10 +1019,12 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
         if k == 0 {
             continue;
         }
+        let ti = targets.get_or_insert_with(|| TargetIndex::build(ec));
         // The `b` is a block of its own that other code branches to (a
         // return after the first one is a `b` to the epilogue; a landing
         // pad that only jumps): those paths do not run the tail.
-        if ec.label_off.contains(&a) && branched_to(ec, i, a) {
+        let labeled = ti.has_label(a);
+        if labeled && ti.branched_to(ec, i, a) {
             continue;
         }
         let start = a - 4 * k;
@@ -955,13 +1035,16 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
         // Nothing falls into the tail and no block starts at the `b`:
         // only the labels of the tail led to it.
         let closed = starts_run(&ec.code, start);
-        if closed && !ec.label_off.contains(&a) {
+        if closed && !labeled {
             state[a as usize / 4] = 1;
+            ti.retarget(t, NONE);
             ec.fixups[i].kind = FixKind::Gone;
             merges.push((start, a + 4, a, t));
         } else {
+            let new_t = t - 4 * k;
+            ti.retarget(t, new_t);
             ec.fixups[i].kind = FixKind::B26At;
-            ec.fixups[i].label = t - 4 * k;
+            ec.fixups[i].label = new_t;
             merges.push((start, a, a, t));
         }
     }
@@ -1027,10 +1110,12 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
                     }
                 }
                 let start = a - 4 * k;
+                let ti = targets.get_or_insert_with(|| TargetIndex::build(ec));
+                let labeled = ti.has_label(a);
                 // Nothing falls into the tail and no block starts at the
                 // `b`: the tail is only reached by branches, which go to
                 // the copy instead at no cost, whatever its length.
-                let closed = k != 0 && whole_min() != 0 && starts_run(&ec.code, start) && !ec.label_off.contains(&a);
+                let closed = k != 0 && whole_min() != 0 && starts_run(&ec.code, start) && !labeled;
                 // In a cold block the extra jump does not count.
                 let min = if cold_min() != 0 && {
                     let b = ec.block_cold.partition_point(|x| x.0 <= a);
@@ -1040,7 +1125,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
                 } else {
                     min
                 };
-                if k == 0 || (!closed && (k < min || (ec.label_off.contains(&a) && branched_to(ec, i as usize, a)))) {
+                if k == 0 || (!closed && (k < min || (labeled && ti.branched_to(ec, i as usize, a)))) {
                     if kept.len() < 8 {
                         kept.push(a);
                     }
@@ -1050,13 +1135,17 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
                     state[(a - 4 * j) as usize / 4] = 1;
                     keep_word(&mut state, a0 - 4 * j);
                 }
+                let old_t = TargetIndex::target_of(ec, ec.fixups[i as usize]);
                 if closed {
                     state[a as usize / 4] = 1;
+                    ti.retarget(old_t, NONE);
                     ec.fixups[i as usize].kind = FixKind::Gone;
                     merges.push((start, a + 4, a, a0));
                 } else {
+                    let new_t = a0 - 4 * k;
+                    ti.retarget(old_t, new_t);
                     ec.fixups[i as usize].kind = FixKind::B26At;
-                    ec.fixups[i as usize].label = a0 - 4 * k;
+                    ec.fixups[i as usize].label = new_t;
                     merges.push((start, a, a, a0));
                 }
                 any = true;
@@ -1067,6 +1156,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
             merges.sort_unstable();
         }
     }
+    drop(targets);
     // Two blocks that end with the same call that does not return, after
     // the same instructions (the panic of one source line in several
     // inlined copies, the allocation failure of one layout): one stays,
@@ -1163,6 +1253,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
     // removed above): the opposite branch to where the `b` goes.
     //     b.eq 1f; b L; 1:    =>    b.ne L
     merges.clear();
+    let mut cond_targets: Option<TargetIndex> = None;
     for i in 1..ec.fixups.len() {
         let (c, j) = (ec.fixups[i - 1], ec.fixups[i]);
         if !matches!(c.kind, FixKind::B19 | FixKind::B14) || c.at + 4 != j.at {
@@ -1180,7 +1271,6 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
             || ec.label_off[ec.forward[c.label as usize] as usize] != j.at + 4
             || dest == NONE
             || dest == j.at
-            || (ec.label_off.contains(&j.at) && branched_to(ec, i, j.at))
         {
             continue;
         }
@@ -1188,10 +1278,16 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
         if matches!(c.kind, FixKind::B14) && (dest as i64 - c.at as i64).abs() >= 1 << 14 {
             continue;
         }
+        let ti = cond_targets.get_or_insert_with(|| TargetIndex::build(ec));
+        if ti.has_label(j.at) && ti.branched_to(ec, i, j.at) {
+            continue;
+        }
         let w = word(&ec.code, c.at);
         // `b.cond`: the condition's low bit; `cbz`/`tbz`: the op bit.
         let w = if w & 0xff00_0010 == 0x5400_0000 { w ^ 1 } else { w ^ (1 << 24) };
         ec.code[c.at as usize..c.at as usize + 4].copy_from_slice(&w.to_le_bytes());
+        ti.retarget(j.at + 4, dest);
+        ti.retarget(dest, NONE);
         ec.fixups[i - 1].label = j.label;
         if matches!(j.kind, FixKind::B26At) {
             ec.fixups[i - 1].kind = if matches!(c.kind, FixKind::B14) { FixKind::B14At } else { FixKind::B19At };
@@ -1305,14 +1401,16 @@ fn thread_jumps(ec: &mut EmitCtx, state: &mut Vec<u8>, merges: &mut Vec<(u32, u3
     if !threaded {
         return 0;
     }
-    // (All decided on the code as it is: a `b` that only an unreachable
-    // `b` before it reached stays.)
+    // Decide in code order, accounting for each removed jump as we go.
     merges.clear();
+    let mut ti = TargetIndex::build(ec);
     for (w, &g) in jump_at.iter().enumerate() {
         let at = 4 * w as u32;
-        if g == NONE || !starts_run(&ec.code, at) || branched_to(&*ec, g as usize, at) {
+        if g == NONE || !starts_run(&ec.code, at) || ti.branched_to(ec, g as usize, at) {
             continue;
         }
+        let old_t = TargetIndex::target_of(ec, ec.fixups[g as usize]);
+        ti.retarget(old_t, NONE);
         ec.fixups[g as usize].kind = FixKind::Gone;
         merges.push((at, at + 4, at, at));
     }
@@ -1325,20 +1423,6 @@ fn thread_jumps(ec: &mut EmitCtx, state: &mut Vec<u8>, merges: &mut Vec<(u32, u3
         state[m.0 as usize / 4] = 1;
     }
     remove_code(ec, merges.as_slice(), state.as_slice())
-}
-
-/// Does a branch other than fixup `skip`, a jump table or an unwind edge
-/// lead to the code at `at`?
-fn branched_to(ec: &EmitCtx, skip: usize, at: u32) -> bool {
-    let bound = |label: u32| ec.label_off[ec.forward[label as usize] as usize];
-    ec.fixups.iter().enumerate().any(|(j, g)| {
-        j != skip
-            && match g.kind {
-                FixKind::Gone => false,
-                FixKind::B26At | FixKind::B19At | FixKind::B14At => g.label == at,
-                _ => bound(g.label) == at,
-            }
-    }) || ec.call_sites.iter().any(|&(_, pad, _)| bound(pad) == at)
 }
 
 /// Block placement on the emitted code. A *run* is the code from one

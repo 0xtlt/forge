@@ -115,7 +115,11 @@ fn clean_up(f: &mut Function, cx: &PassCtx) {
                 epoch += 1;
             }
             if matches!(step, Cse) {
-                clean_at.fill(None);
+                if !changed && !crate::cse::last_normalized() {
+                    clean_at[step as usize] = Some(epoch);
+                } else {
+                    clean_at.fill(None);
+                }
             } else if !changed {
                 clean_at[step as usize] = Some(epoch);
             }

@@ -674,58 +674,127 @@ pub fn run(m: &mut Module, level: OptLevel, win64: bool) -> bool {
 
 /// [`run`] with what a split may cost.
 pub(crate) fn run_with(m: &mut Module, level: OptLevel, max_cost: usize, win64: bool) -> bool {
-    let mut changed = false;
-    for k in 0..m.bodies.len() {
-        let id = FuncId::new(k);
-        let d = m.decls.func(id);
-        if d.noreturn || d.cold || d.name.starts_with("__forge_") || m.bodies[k].as_ref().is_none_or(|f| f.layout.len() < 3 || f.sig.variadic_from.is_some()) {
-            continue;
-        }
-        let nounwind = d.nounwind;
-        let mut f = m.bodies[k].take().unwrap();
-        let mut p = plan(&f, max_cost, win64);
+    let candidates: Vec<usize> = (0..m.bodies.len())
+        .filter(|&k| {
+            let d = m.decls.func(FuncId::new(k));
+            !d.noreturn
+                && !d.cold
+                && !d.name.starts_with("__forge_")
+                && m.bodies[k].as_ref().is_some_and(|f| f.layout.len() >= 3 && f.sig.variadic_from.is_none())
+        })
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    let show_stats = stats();
+    let analyze_one = |k: usize| -> Option<(Option<Function>, Plan)> {
+        let f = m.bodies[k].as_ref().unwrap();
+        let mut p = plan(f, max_cost, win64);
+        let mut replacement = None;
         // An edge that hands a stack address to the rest keeps its block
         // from being kept: try with such edges in blocks of their own.
-        if p.as_ref().is_err_and(|&why| why == ADDRESSES) && passes_address(&f) {
+        if p.as_ref().is_err_and(|&why| why == ADDRESSES) && passes_address(f) {
             let mut split = f.clone();
             split_address_edges(&mut split);
             if let Ok(q) = plan(&split, max_cost, win64) {
-                f = split;
+                replacement = Some(split);
                 p = Ok(q);
             }
         }
-        let name = if p.is_ok() { format!("{}.slow", m.decls.func(id).name) } else { String::new() };
-        let p = match p {
-            Ok(p) if m.decls.func_by_name(&name).is_none() => p,
-            other => {
-                if stats() {
-                    eprintln!("fastpath: {} left alone: {}", f.name, other.err().unwrap_or("its name"));
+        match p {
+            Ok(p) => Some((replacement, p)),
+            Err(why) => {
+                if show_stats {
+                    eprintln!("fastpath: {} left alone: {why}", f.name);
                 }
-                m.bodies[k] = Some(f);
-                continue;
+                None
             }
-        };
-        if stats() {
+        }
+    };
+    let n = candidates.len();
+    let threads = forge_ir::threads::limit().min(n / 16 + 1);
+    let plans: Vec<Option<(Option<Function>, Plan)>> = if threads <= 1 {
+        candidates.iter().map(|&k| analyze_one(k)).collect()
+    } else {
+        let out: Vec<std::sync::Mutex<Option<(Option<Function>, Plan)>>> =
+            (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        forge_ir::threads::run(threads, || {
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                if let Some(res) = analyze_one(candidates[i]) {
+                    *out[i].lock().unwrap() = Some(res);
+                }
+            }
+        });
+        out.into_iter().map(|slot| slot.into_inner().unwrap()).collect()
+    };
+
+    // Materialize split pairs in deterministic FuncId order.
+    let mut work: Vec<(usize, FuncId, Function, Function, bool)> = Vec::new();
+    for (k, planned) in candidates.into_iter().zip(plans) {
+        let Some((replacement, p)) = planned else { continue };
+        let id = FuncId::new(k);
+        let name = format!("{}.slow", m.decls.func(id).name);
+        if m.decls.func_by_name(&name).is_some() {
+            if show_stats {
+                eprintln!("fastpath: {} left alone: its name", m.bodies[k].as_ref().unwrap().name);
+            }
+            continue;
+        }
+        let nounwind = m.decls.func(id).nounwind;
+        let mut f = replacement.unwrap_or_else(|| m.bodies[k].take().unwrap());
+        m.bodies[k] = None;
+        if show_stats {
             eprintln!("fastpath: {} split, targets {} cold {} shared {} kept {} of {} params {}", f.name, p.targets.len(), p.shape.2, p.shape.0, p.shape.1, f.num_live_insts(), p.params.len());
         }
-        let (mut g, slots) = slow_half(&f, &p, &name);
+        let (g, slots) = slow_half(&f, &p, &name);
         let slow = m.declare_func(&name, g.sig.clone(), Linkage::Local);
         m.decls.funcs[slow.index()].inline = InlineHint::Never;
         m.decls.funcs[slow.index()].nounwind = nounwind;
         fast_half(&mut f, &p, slow);
-        let cx = PassCtx { decls: &m.decls, level, attrs: None };
-        // The copy only lost blocks; where it got stack slots they become
-        // block params again. The kept half drops what it computed for the
-        // rest.
-        let passes: [&[&str]; 2] = [if slots { &["sroa", "dce", "cfg_simplify", "layout", "compact"] } else { &["layout", "compact"] }, &["dce", "cfg_simplify", "layout", "compact"]];
-        for (func, list) in [&mut g, &mut f].into_iter().zip(passes) {
+        work.push((k, slow, f, g, slots));
+    }
+    if work.is_empty() {
+        return false;
+    }
+    let decls = &m.decls;
+    let cx = PassCtx { decls, level, attrs: None };
+    let clean_pair = |(_, _, f, g, slots): &mut (usize, FuncId, Function, Function, bool)| {
+        let passes: [&[&str]; 2] = [if *slots { &["sroa", "dce", "cfg_simplify", "layout", "compact"] } else { &["layout", "compact"] }, &["dce", "cfg_simplify", "layout", "compact"]];
+        for (func, list) in [g, f].into_iter().zip(passes) {
             for name in list {
                 (crate::pass_by_name(name).unwrap().run)(func, &cx);
             }
         }
+    };
+    let nw = work.len();
+    let wthreads = forge_ir::threads::limit().min(nw / 2 + 1);
+    if wthreads <= 1 {
+        for item in &mut work {
+            clean_pair(item);
+        }
+    } else {
+        let slots: Vec<std::sync::Mutex<Option<(usize, FuncId, Function, Function, bool)>>> =
+            work.into_iter().map(|w| std::sync::Mutex::new(Some(w))).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        forge_ir::threads::run(wthreads, || {
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(slot) = slots.get(i) else { break };
+                let mut item = slot.lock().unwrap().take().unwrap();
+                clean_pair(&mut item);
+                *slot.lock().unwrap() = Some(item);
+            }
+        });
+        work = slots.into_iter().map(|s| s.into_inner().unwrap().unwrap()).collect();
+    }
+    for (k, slow, f, g, _) in work {
         m.bodies[k] = Some(f);
         m.define_func(slow, g);
-        changed = true;
     }
-    changed
+    true
 }

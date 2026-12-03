@@ -860,71 +860,74 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         }
     }
 
-    // Dominance frontiers.
-    let df = reset(df, nb, SmallVec::new());
-    for &b in &dt.rpo {
-        let preds = cfg.preds(b);
-        if preds.len() < 2 {
-            continue;
-        }
-        let idom = dt.idom[b.index()];
-        for &p in preds {
-            if !dt.is_reachable(p) {
+    // Param placement (pruned by liveness). Skip dominance frontier
+    // construction when no promoted field is read before a local write.
+    let phis = reset(phis, nb, SmallVec::new());
+    if ue_blocks.iter().any(|uses| !uses.is_empty()) {
+        // Dominance frontiers.
+        let df = reset(df, nb, SmallVec::new());
+        for &b in &dt.rpo {
+            let preds = cfg.preds(b);
+            if preds.len() < 2 {
                 continue;
             }
-            let mut r = p;
-            while r != idom && r.is_valid() {
-                if df[r.index()].last() != Some(&b) {
-                    df[r.index()].push(b);
+            let idom = dt.idom[b.index()];
+            for &p in preds {
+                if !dt.is_reachable(p) {
+                    continue;
                 }
-                r = dt.idom[r.index()];
-            }
-        }
-    }
-
-    // Param placement (pruned by liveness).
-    let phis = reset(phis, nb, SmallVec::new());
-    let live = reset(live, nb, u32::MAX);
-    let defb = reset(defb, nb, u32::MAX);
-    let placed = reset(placed, nb, u32::MAX);
-    let mut work: Vec<Block> = Vec::new();
-    for v in 0..nvars {
-        let tag = v as u32;
-        if ue_blocks[v].is_empty() {
-            continue; // never read before written in any block: no params needed
-        }
-        for &b in &def_blocks[v] {
-            defb[b.index()] = tag;
-        }
-        // Live-in blocks.
-        work.clear();
-        for &b in &ue_blocks[v] {
-            if live[b.index()] != tag {
-                live[b.index()] = tag;
-                work.push(b);
-            }
-        }
-        while let Some(b) = work.pop() {
-            for &p in cfg.preds(b) {
-                if live[p.index()] != tag && defb[p.index()] != tag && dt.is_reachable(p) {
-                    live[p.index()] = tag;
-                    work.push(p);
-                }
-            }
-        }
-        // Iterated dominance frontier of the def blocks.
-        work.clear();
-        work.extend_from_slice(&def_blocks[v]);
-        while let Some(x) = work.pop() {
-            for &y in &df[x.index()] {
-                if placed[y.index()] != tag {
-                    placed[y.index()] = tag;
-                    if live[y.index()] == tag {
-                        let p = f.append_block_param(y, var_ty[v]);
-                        phis[y.index()].push((tag, p));
+                let mut r = p;
+                while r != idom && r.is_valid() {
+                    if df[r.index()].last() != Some(&b) {
+                        df[r.index()].push(b);
                     }
-                    if defb[y.index()] != tag {
-                        work.push(y);
+                    r = dt.idom[r.index()];
+                }
+            }
+        }
+
+        let live = reset(live, nb, u32::MAX);
+        let defb = reset(defb, nb, u32::MAX);
+        let placed = reset(placed, nb, u32::MAX);
+        let mut work: Vec<Block> = Vec::new();
+        for v in 0..nvars {
+            let tag = v as u32;
+            if ue_blocks[v].is_empty() {
+                continue; // never read before written in any block: no params needed
+            }
+            for &b in &def_blocks[v] {
+                defb[b.index()] = tag;
+            }
+            // Live-in blocks.
+            work.clear();
+            for &b in &ue_blocks[v] {
+                if live[b.index()] != tag {
+                    live[b.index()] = tag;
+                    work.push(b);
+                }
+            }
+            while let Some(b) = work.pop() {
+                for &p in cfg.preds(b) {
+                    if live[p.index()] != tag && defb[p.index()] != tag && dt.is_reachable(p) {
+                        live[p.index()] = tag;
+                        work.push(p);
+                    }
+                }
+            }
+            // Iterated dominance frontier of the def blocks.
+            work.clear();
+            work.extend_from_slice(&def_blocks[v]);
+            while let Some(x) = work.pop() {
+                for &y in &df[x.index()] {
+                    if placed[y.index()] != tag {
+                        placed[y.index()] = tag;
+                        if live[y.index()] == tag {
+                            let p = f.append_block_param(y, var_ty[v]);
+                            phis[y.index()].push((tag, p));
+                        }
+                        if defb[y.index()] != tag {
+                            work.push(y);
+                        }
                     }
                 }
             }

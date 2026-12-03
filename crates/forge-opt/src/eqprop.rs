@@ -53,6 +53,21 @@ fn rev_index(f: &Function, x: Value) -> Option<(Value, Value)> {
 /// `(n - 1) - i` against `n` is true (`slice::reverse`, `iter().rev()`
 /// indexing): `i < n` means `n >= 1` and `n - 1 - i` in `[0, n - 1]`.
 fn ult_run(f: &mut Function) -> bool {
+    // Only a compare of `(n - 1) - i` or `n - (i + 1)` against `n` can fold.
+    // Most functions have none; avoid allocating/walking the dominator tree.
+    let has_rev_cmp = f.layout_insts().any(|(_, ins)| {
+        let InstData::Icmp { cc, args: [x, y] } = *f.inst(ins) else { return false };
+        let (x, y) = (f.resolve(x), f.resolve(y));
+        let (lhs, rhs) = match cc {
+            IntCC::Ult | IntCC::Uge => (x, y),
+            IntCC::Ugt | IntCC::Ule => (y, x),
+            _ => return false,
+        };
+        rev_index(f, lhs).is_some_and(|(n, _)| n == rhs)
+    });
+    if !has_rev_cmp {
+        return false;
+    }
     // (target block, i, n)
     let mut facts: Vec<(Block, Value, Value)> = Vec::new();
     for &b in &f.layout {
@@ -137,8 +152,8 @@ fn ult_run(f: &mut Function) -> bool {
 }
 
 fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
-    // (target block, value, type, constant bits)
-    let mut facts: Vec<(Block, Value, Type, u128)> = Vec::new();
+    // (target block, value, optional brif cond, type, constant bits)
+    let mut facts: Vec<(Block, Value, Option<Value>, Type, u128)> = Vec::new();
     for &b in &f.layout {
         let Some(term) = f.terminator(b) else { continue };
         match *f.inst(term) {
@@ -153,7 +168,7 @@ fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
                 };
                 let dest = if cc == IntCC::Eq { then_dest } else { else_dest };
                 if then_dest.block != else_dest.block {
-                    facts.push((dest.block, x, f.value_type(x), k));
+                    facts.push((dest.block, x, Some(f.resolve(cond)), f.value_type(x), k));
                 }
             }
             InstData::Switch { arg, table } => {
@@ -166,7 +181,7 @@ fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
                     let unique = bc.block != sw.default.block
                         && sw.cases.iter().enumerate().all(|(j, &(_, o))| j == i || o.block != bc.block);
                     if unique {
-                        facts.push((bc.block, arg, ty, mask(ty, k as u128)));
+                        facts.push((bc.block, arg, None, ty, mask(ty, k as u128)));
                     }
                 }
             }
@@ -176,22 +191,31 @@ fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
     if facts.is_empty() {
         return false;
     }
+    let uses = use_counts(f);
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
     let mut changed = false;
     let mut budget: usize = 200_000;
     let mut stack: Vec<Block> = Vec::new();
-    for (target, x, ty, k) in facts {
+    for (target, x, cond, ty, k) in facts {
         if cfg.preds(target).len() != 1 || dt.idom(target).is_none() {
             continue;
         }
         let x = f.resolve(x);
-        let Some((ci, cv)) = make_const(f, ty, k) else { continue };
+        // If `x` is only used by the branch/switch itself (and, for a brif,
+        // the condition is only used by that brif), nothing in the dominated
+        // subtree can depend on `x` directly or transitively.
+        if uses[x.index()] <= 1 && cond.is_none_or(|c| uses[c.index()] <= 1) {
+            continue;
+        }
+        if const_data(ty, k).is_none() {
+            continue;
+        }
         let mut memo = rustc_hash::FxHashMap::default();
         memo.insert(x, Some(k));
-        let mut constants = vec![ci];
+        let mut base_const: Option<(Inst, Value)> = None;
+        let mut constants: SmallVec<[Inst; 4]> = SmallVec::new();
         let mut replacements = rustc_hash::FxHashMap::default();
-        replacements.insert(x, cv);
         let mut eval_budget = 4096;
         let mut used = false;
         stack.clear();
@@ -203,18 +227,42 @@ fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
                 resolve_args(f, i);
                 let mut args: SmallVec<[Value; 4]> = SmallVec::new();
                 f.for_each_arg(i, |v| args.push(v));
+                let mut any_match = false;
                 for v in args {
-                    if replacements.contains_key(&v) || iconst_of(f, v).is_some() { continue; }
+                    if v == x {
+                        if base_const.is_none() {
+                            let (ci, cv) = make_const(f, ty, k).unwrap();
+                            constants.push(ci);
+                            replacements.insert(x, cv);
+                            base_const = Some((ci, cv));
+                        }
+                        any_match = true;
+                        continue;
+                    }
+                    if replacements.contains_key(&v) {
+                        any_match = true;
+                        continue;
+                    }
+                    if iconst_of(f, v).is_some() {
+                        continue;
+                    }
                     if let Some(bits) = constant_under(f, v, &mut memo, 16, &mut eval_budget)
-                        && let Some((inst, value)) = make_const(f, f.value_type(v), bits) {
+                        && let Some((inst, value)) = make_const(f, f.value_type(v), bits)
+                    {
                         constants.push(inst);
                         replacements.insert(v, value);
+                        any_match = true;
                     }
                 }
-                f.map_args(i, |v| match replacements.get(&v) {
-                    Some(&value) => { used = true; value },
-                    None => v,
-                });
+                if any_match {
+                    f.map_args(i, |v| match replacements.get(&v) {
+                        Some(&value) => {
+                            used = true;
+                            value
+                        }
+                        None => v,
+                    });
+                }
             }
             stack.extend(dt.children[b.index()].iter().copied());
         }
@@ -258,12 +306,13 @@ fn value_eq_run(f: &mut Function) -> bool {
         }
     }
     if facts.is_empty() { return false; }
+    let uses = use_counts(f);
     let ana = analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
     let mut changed = false;
     let mut budget = 200_000usize;
     for (target, from, to) in facts {
-        if cfg.preds(target).len() != 1 || dt.idom(target).is_none() { continue; }
+        if uses[from.index()] <= 1 || cfg.preds(target).len() != 1 || dt.idom(target).is_none() { continue; }
         let mut stack = vec![target];
         while let Some(b) = stack.pop() {
             for idx in 0..f.blocks[b.index()].insts.len() {

@@ -280,41 +280,63 @@ fn walk(f: &Function, a: Block, b: Block, ext: &[bool], out: &mut SmallVec<[(Ins
     }
 }
 
-/// Operand sources of the first `len` instructions of the tail shared by
-/// `tails` (`tails[0]` is the leader's), or `None` if some operand is
-/// computed inside one tail and not at the same place in another.
-fn classify(f: &Function, tails: &[&[Inst]], len: usize) -> Option<Vec<Src>> {
-    let maps: Vec<FxHashMap<Value, (u32, u32)>> = tails
-        .iter()
-        .map(|t| {
-            let mut m = FxHashMap::default();
-            for (k, &i) in t[..len].iter().enumerate() {
-                for (r, v) in f.inst_results(i).enumerate() {
-                    m.insert(v, (k as u32, r as u32));
-                }
-            }
-            m
-        })
-        .collect();
+/// Operand sources and parameter tuples of the first `len` instructions of
+/// the tail shared by `members = 0..n_members` (`0` is the leader), or `None`
+/// if some operand is computed inside one tail and not at the same place in
+/// another, or if more than [`MAX_PARAMS`] parameters would be needed.
+///
+/// `tail_pos[inst.index()] == (gen, m, k)` identifies instruction `inst` at
+/// position `k` of member `m` in O(1) without per-candidate hash maps, using
+/// that candidate blocks (and therefore their instructions) are disjoint.
+fn classify_with_params(
+    f: &Function,
+    all_ops: &[Vec<SmallVec<[Value; 4]>>],
+    tail_pos: &[(u32, u16, u8)],
+    epoch: u32,
+    n_members: usize,
+    len: usize,
+) -> Option<(Vec<Src>, Vec<SmallVec<[Value; 8]>>)> {
+    let internal = |v: Value, m: usize| -> Option<(u32, u32)> {
+        if let ValueDef::Result(di, r) = f.value_def(v)
+            && let Some(&(g, dm, dk)) = tail_pos.get(di.index())
+            && g == epoch
+            && dm as usize == m
+            && (dk as usize) < len
+        {
+            Some((dk as u32, r as u32))
+        } else {
+            None
+        }
+    };
     let mut srcs = Vec::new();
+    let mut tuples: Vec<SmallVec<[Value; 8]>> = Vec::new();
+    let mut tup: SmallVec<[Value; 8]> = SmallVec::new();
     for k in 0..len {
-        let ops: Vec<SmallVec<[Value; 4]>> = tails.iter().map(|t| operands(f, t[k])).collect();
-        for s in 0..ops[0].len() {
-            let u = f.resolve(ops[0][s]);
-            let pu = maps[0].get(&u).copied();
+        let lead_ops = &all_ops[0][k];
+        for s in 0..lead_ops.len() {
+            let u = lead_ops[s];
+            let pu = internal(u, 0);
             let mut src = match pu {
                 Some((p, r)) => Src::Internal(p, r),
                 None => Src::Shared(u),
             };
-            for (m, o) in ops.iter().enumerate().skip(1) {
-                let v = f.resolve(o[s]);
-                let pv = maps[m].get(&v).copied();
+            let mut ku: Option<Option<InstData>> = None;
+            for m in 1..n_members {
+                let v = all_ops[m][k][s];
+                let pv = internal(v, m);
                 match (pu, pv) {
                     (Some(p), Some(q)) if p == q => {}
                     (None, None) => {
                         if u != v {
                             src = match src {
-                                Src::Shared(_) | Src::Const(_) if konst(f, u).is_some() && konst(f, u) == konst(f, v) => Src::Const(u),
+                                Src::Shared(_) | Src::Const(_) => {
+                                    let ku = *ku.get_or_insert_with(|| konst(f, u));
+                                    if ku.is_some() && ku == konst(f, v) {
+                                        Src::Const(u)
+                                    } else {
+                                        Src::Param
+                                    }
+                                }
                                 _ => Src::Param,
                             };
                         }
@@ -322,29 +344,22 @@ fn classify(f: &Function, tails: &[&[Inst]], len: usize) -> Option<Vec<Src>> {
                     _ => return None,
                 }
             }
+            if src == Src::Param {
+                tup.clear();
+                for m in 0..n_members {
+                    tup.push(all_ops[m][k][s]);
+                }
+                if !tuples.contains(&tup) {
+                    if tuples.len() >= MAX_PARAMS {
+                        return None;
+                    }
+                    tuples.push(tup.clone());
+                }
+            }
             srcs.push(src);
         }
     }
-    Some(srcs)
-}
-
-/// Parameters the tail needs: one per distinct tuple of differing operands.
-fn param_tuples(f: &Function, tails: &[&[Inst]], len: usize, srcs: &[Src]) -> Vec<SmallVec<[Value; 8]>> {
-    let mut tuples: Vec<SmallVec<[Value; 8]>> = Vec::new();
-    let mut s = 0;
-    for k in 0..len {
-        let ops: Vec<SmallVec<[Value; 4]>> = tails.iter().map(|t| operands(f, t[k])).collect();
-        for j in 0..ops[0].len() {
-            if srcs[s] == Src::Param {
-                let t: SmallVec<[Value; 8]> = ops.iter().map(|o| f.resolve(o[j])).collect();
-                if !tuples.contains(&t) {
-                    tuples.push(t);
-                }
-            }
-            s += 1;
-        }
-    }
-    tuples
+    Some((srcs, tuples))
 }
 
 /// `b` ends in an `invoke` whose invoking call is right before it: a tail
@@ -461,6 +476,9 @@ enum Stored {
 /// Volatile and atomic stores never move.
 pub(crate) fn sink_stores(f: &mut Function) -> bool {
     let Some(entry) = f.entry_block() else { return false };
+    if !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Store { .. })) {
+        return false;
+    }
     let ana = crate::util::analyses_dom(f);
     let dt = ana.dt();
     let blocks_of = crate::util::inst_blocks(f);
@@ -767,6 +785,8 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
     // Landing pads or traps of the merged arms' own were left behind.
     let mut dropped = false;
     let mut pair: SmallVec<[(Inst, Inst); 16]> = SmallVec::new();
+    let mut tail_pos: Vec<(u32, u16, u8)> = Vec::new();
+    let mut tail_gen: u32 = 0;
     for key in keys {
         let drops = matches!(key.0, End::Invoke(e) if matches!(e.normal, Dest::Trap(_)) || matches!(e.unwind, Dest::Pad { .. }));
         let mut avail = std::mem::take(groups.get_mut(&key).unwrap());
@@ -788,6 +808,39 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
                 continue;
             }
             lens.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+            // Populate O(1) instruction-position table and resolved operands once
+            // for the leader and all matching candidates.
+            if tail_pos.len() < f.insts.len() {
+                tail_pos.resize(f.insts.len(), (0, 0, 0));
+            }
+            tail_gen = tail_gen.wrapping_add(1);
+            if tail_gen == 0 {
+                tail_pos.fill((0, 0, 0));
+                tail_gen = 1;
+            }
+            let resolve_tail = |tail: &[Inst]| -> Vec<SmallVec<[Value; 4]>> {
+                tail.iter()
+                    .map(|&i| {
+                        let mut ops = operands(f, i);
+                        for v in &mut ops {
+                            *v = f.resolve(*v);
+                        }
+                        ops
+                    })
+                    .collect()
+            };
+            let mut all_ops: Vec<Vec<SmallVec<[Value; 4]>>> = Vec::with_capacity(lens.len() + 1);
+            for (k, &inst) in lead_tail.iter().enumerate() {
+                tail_pos[inst.index()] = (tail_gen, 0, k as u8);
+            }
+            all_ops.push(resolve_tail(&lead_tail));
+            for (mi, l) in lens.iter().enumerate() {
+                let member = (mi + 1) as u16;
+                for (k, &inst) in l.2.iter().enumerate() {
+                    tail_pos[inst.index()] = (tail_gen, member, k as u8);
+                }
+                all_ops.push(resolve_tail(&l.2));
+            }
             // What each candidate's invoke has of its own beyond the tail.
             let ends: Vec<isize> = lens.iter().map(|l| own_ends(f, leader, l.1)).collect();
             // Best group: the candidates matching at least `lens[n-1].0`.
@@ -798,44 +851,40 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
                     continue;
                 }
                 let mut len = lens[n - 1].0;
-                let tails: Vec<&[Inst]> = std::iter::once(&lead_tail[..]).chain(lens[..n].iter().map(|l| &l.2[..])).collect();
                 while len >= 2 {
                     // A one-instruction tail only when it is a call (an extra
                     // jump next to it costs little).
-                    if len == 2 && !f.inst(tails[0][1]).is_call() {
+                    if len == 2 && !f.inst(lead_tail[1]).is_call() {
                         break;
                     }
-                    if let Some(srcs) = classify(f, &tails, len) {
-                        let tuples = param_tuples(f, &tails, len, &srcs);
-                        if tuples.len() <= MAX_PARAMS {
-                            // The new block's constants, and a move per member
-                            // for each parameter that is not a constant
-                            // everywhere (a constant is set where it was).
-                            let mut consts: SmallVec<[Value; 4]> = SmallVec::new();
-                            for s in &srcs {
-                                if let Src::Const(u) = *s
-                                    && !consts.contains(&u)
-                                {
-                                    consts.push(u);
-                                }
+                    if let Some((srcs, tuples)) = classify_with_params(f, &all_ops, &tail_pos, tail_gen, n + 1, len) {
+                        // The new block's constants, and a move per member
+                        // for each parameter that is not a constant
+                        // everywhere (a constant is set where it was).
+                        let mut consts: SmallVec<[Value; 4]> = SmallVec::new();
+                        for s in &srcs {
+                            if let Src::Const(u) = *s
+                                && !consts.contains(&u)
+                            {
+                                consts.push(u);
                             }
-                            let members = (n + 1) as isize;
-                            let moves = tuples.iter().filter(|tu| tu.iter().any(|&v| konst(f, v).is_none())).count() as isize;
-                            // Machine instructions, roughly: a call also sets its arguments.
-                            let body: isize = tails[0][1..len]
-                                .iter()
-                                .map(|&i| match f.inst(i) {
-                                    InstData::Call { args, .. } => 2 + args.len as isize / 2,
-                                    InstData::CallIndirect { args, .. } => 3 + args.len as isize / 2,
-                                    _ => 1,
-                                })
-                                .sum();
-                            let saved = (members - 1) * body + ends[..n].iter().sum::<isize>() - consts.len() as isize - members * moves;
-                            if saved >= MIN_SAVED && best.as_ref().is_none_or(|b| saved > b.0) {
-                                best = Some((saved, n, len, srcs, tuples));
-                            }
-                            break;
                         }
+                        let members = (n + 1) as isize;
+                        let moves = tuples.iter().filter(|tu| tu.iter().any(|&v| konst(f, v).is_none())).count() as isize;
+                        // Machine instructions, roughly: a call also sets its arguments.
+                        let body: isize = lead_tail[1..len]
+                            .iter()
+                            .map(|&i| match f.inst(i) {
+                                InstData::Call { args, .. } => 2 + args.len as isize / 2,
+                                InstData::CallIndirect { args, .. } => 3 + args.len as isize / 2,
+                                _ => 1,
+                            })
+                            .sum();
+                        let saved = (members - 1) * body + ends[..n].iter().sum::<isize>() - consts.len() as isize - members * moves;
+                        if saved >= MIN_SAVED && best.as_ref().is_none_or(|b| saved > b.0) {
+                            best = Some((saved, n, len, srcs, tuples));
+                        }
+                        break;
                     }
                     len -= 1;
                 }

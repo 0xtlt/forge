@@ -57,13 +57,17 @@ pub fn run(m: &mut Module) {
     if !m.decls.whole_program || m.decls.debug.is_some() {
         return;
     }
-    let mut index = FxHashMap::default();
-    let mut groups = Vec::<(FuncId, Constants, Vec<(FuncId, Inst)>)>::new();
-    for (id, f) in m.defined_funcs() {
+    let funcs: Vec<(FuncId, &Function)> = m.defined_funcs().collect();
+    if funcs.is_empty() {
+        return;
+    }
+    let decls = &m.decls;
+    let scan_one = |id: FuncId, f: &Function| -> Vec<(FuncId, Constants, FuncId, Inst)> {
+        let mut found = Vec::new();
         for &b in &f.layout {
             for &i in f.block_insts(b) {
                 let InstData::Call { callee, args } = *f.inst(i) else { continue };
-                let d = m.decls.func(callee);
+                let d = decls.func(callee);
                 if !(d.cold || (d.noreturn && f.blocks[b.index()].cold))
                     || d.sig.variadic_from.is_some()
                     || d.sig.params.len() > 8
@@ -73,15 +77,45 @@ pub fn run(m: &mut Module) {
                     continue;
                 }
                 let fixed = suffix(f, args);
-                if fixed.is_empty() {
-                    continue;
+                if !fixed.is_empty() {
+                    found.push((callee, fixed, id, i));
                 }
-                let g = *index.entry((callee, fixed.clone())).or_insert_with(|| {
-                    groups.push((callee, fixed, Vec::new()));
-                    groups.len() - 1
-                });
-                groups[g].2.push((id, i));
             }
+        }
+        found
+    };
+    let n = funcs.len();
+    let threads = forge_ir::threads::limit().min(n / 32 + 1);
+    let per_func: Vec<Vec<(FuncId, Constants, FuncId, Inst)>> = if threads <= 1 {
+        funcs.iter().map(|&(id, f)| scan_one(id, f)).collect()
+    } else {
+        let slots: Vec<std::sync::Mutex<Vec<(FuncId, Constants, FuncId, Inst)>>> =
+            (0..n).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        forge_ir::threads::run(threads, || {
+            loop {
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if k >= n {
+                    break;
+                }
+                let (id, f) = funcs[k];
+                let res = scan_one(id, f);
+                if !res.is_empty() {
+                    *slots[k].lock().unwrap() = res;
+                }
+            }
+        });
+        slots.into_iter().map(|s| s.into_inner().unwrap()).collect()
+    };
+    let mut index = FxHashMap::default();
+    let mut groups = Vec::<(FuncId, Constants, Vec<(FuncId, Inst)>)>::new();
+    for hits in per_func {
+        for (callee, fixed, id, i) in hits {
+            let g = *index.entry((callee, fixed.clone())).or_insert_with(|| {
+                groups.push((callee, fixed, Vec::new()));
+                groups.len() - 1
+            });
+            groups[g].2.push((id, i));
         }
     }
     let mut changed = vec![false; m.bodies.len()];
@@ -99,12 +133,32 @@ pub fn run(m: &mut Module) {
             changed[id.index()] = true;
         }
     }
-    for (id, yes) in changed.into_iter().enumerate() {
-        if yes {
-            let f = m.bodies[id].as_mut().unwrap();
+    let dirty: Vec<&mut Function> = m
+        .bodies
+        .iter_mut()
+        .zip(changed)
+        .filter_map(|(b, yes)| yes.then(|| b.as_mut().unwrap()))
+        .collect();
+    let nd = dirty.len();
+    let cthreads = forge_ir::threads::limit().min(nd / 8 + 1);
+    if cthreads <= 1 {
+        for f in dirty {
             crate::dce::dce(f);
             crate::compact::compact(f);
         }
+    } else {
+        let slots: Vec<std::sync::Mutex<Option<&mut Function>>> =
+            dirty.into_iter().map(|f| std::sync::Mutex::new(Some(f))).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        forge_ir::threads::run(cthreads, || {
+            loop {
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(slot) = slots.get(k) else { break };
+                let f = slot.lock().unwrap().take().unwrap();
+                crate::dce::dce(f);
+                crate::compact::compact(f);
+            }
+        });
     }
 }
 

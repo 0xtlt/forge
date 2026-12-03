@@ -811,6 +811,18 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     }
     let todo: Vec<FuncId> = (0..nf).filter(|&i| m.bodies[i].is_some() && !unreferenced.contains(i)).map(FuncId::new).collect();
     let total_size: usize = m.bodies.iter().flatten().map(|b| b.insts.len()).sum();
+    let own_work: Vec<u32> = (0..nf)
+        .map(|i| match &m.bodies[i] {
+            Some(b) if !unreferenced.contains(i) => {
+                if b.pre_opt && deps[i] == 0 {
+                    4
+                } else {
+                    (b.insts.len().max(1)).min(u32::MAX as usize / 2) as u32
+                }
+            }
+            _ => 0,
+        })
+        .collect();
 
     free_later((0..nf).filter(|&i| unreferenced.contains(i)).filter_map(|i| m.bodies[i].take()).collect());
     let early_cache = forge_ir::body_cache::FunctionCache::open(m, "early", || level as u8);
@@ -900,8 +912,36 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             }
         }
     } else {
+        // Compute bottom-up critical-path weights along the condensed SCC DAG
+        // so leaves on the longest chain into large callers run first instead
+        // of stalling behind unrelated leaves in arbitrary FuncId order.
+        let mut cp = own_work.clone();
+        let mut out_deg: Vec<u32> = rdeps.iter().map(|v| v.len() as u32).collect();
+        let mut rev_q: VecDeque<FuncId> = todo
+            .iter()
+            .copied()
+            .filter(|f| out_deg[f.index()] == 0)
+            .collect();
+        while let Some(c) = rev_q.pop_front() {
+            let c_cp = cp[c.index()];
+            let c_scc = info.scc[c.index()];
+            for &g in &succ[c.index()] {
+                if info.scc[g.index()] != c_scc {
+                    let cand = c_cp.saturating_add(own_work[g.index()]);
+                    if cand > cp[g.index()] {
+                        cp[g.index()] = cand;
+                    }
+                    let d = &mut out_deg[g.index()];
+                    *d = d.saturating_sub(1);
+                    if *d == 0 {
+                        rev_q.push_back(g);
+                    }
+                }
+            }
+        }
+        type ReadyItem = (u32, std::cmp::Reverse<usize>, FuncId);
         struct Sched {
-            ready: VecDeque<FuncId>,
+            ready: std::collections::BinaryHeap<ReadyItem>,
             deps: Vec<u32>,
             remaining: usize,
             /// A worker panicked: the others stop instead of waiting for
@@ -923,17 +963,20 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                 }
             }
         }
-        let ready: VecDeque<FuncId> = todo.iter().copied().filter(|f| deps[f.index()] == 0).collect();
+        let ready: std::collections::BinaryHeap<ReadyItem> = todo
+            .iter()
+            .copied()
+            .filter(|f| deps[f.index()] == 0)
+            .map(|f| (cp[f.index()], std::cmp::Reverse(f.index()), f))
+            .collect();
         let sched = Mutex::new(Sched { ready, deps, remaining: todo.len(), aborted: false });
         let cv = Condvar::new();
         /// Functions a worker takes from the queue at once, at most.
         const MAX_BATCH: usize = 8;
+        /// Approximate instruction budget per batch: heavy or critical-path
+        /// functions run alone so their callers unblock immediately.
+        const BATCH_WORK_BUDGET: u32 = 192;
         forge_ir::threads::run(threads, || {
-            // One critical section per batch: the lock taken to
-            // record the functions just finished is kept to take
-            // the next ones. A batch is this worker's share of a
-            // long queue (the leaves, at the start), one function
-            // when the queue is short.
             let mut batch: Vec<FuncId> = Vec::with_capacity(MAX_BATCH);
             let mut g = sched.lock().unwrap();
             loop {
@@ -941,9 +984,15 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                     if g.aborted {
                         break false;
                     }
-                    if !g.ready.is_empty() {
-                        let n = (g.ready.len() / threads).clamp(1, MAX_BATCH);
-                        batch.extend(g.ready.drain(..n));
+                    if let Some((_, _, first)) = g.ready.pop() {
+                        let max_n = ((g.ready.len() + 1) / threads).clamp(1, MAX_BATCH);
+                        batch.push(first);
+                        let mut work = own_work[first.index()];
+                        while batch.len() < max_n && work < BATCH_WORK_BUDGET {
+                            let Some((_, _, next)) = g.ready.pop() else { break };
+                            work = work.saturating_add(own_work[next.index()]);
+                            batch.push(next);
+                        }
                         break true;
                     }
                     if g.remaining == 0 {
@@ -968,7 +1017,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                     for &c in &rdeps[f.index()] {
                         g.deps[c.index()] -= 1;
                         if g.deps[c.index()] == 0 {
-                            g.ready.push_back(c);
+                            g.ready.push((cp[c.index()], std::cmp::Reverse(c.index()), c));
                             released += 1;
                         }
                     }
