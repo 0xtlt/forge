@@ -304,6 +304,7 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     let cgu = tcx.codegen_unit(cgu_name);
     let mono_items = cgu.items_in_deterministic_order(tcx);
     let mut mcx = ModuleCx::new(tcx);
+    mcx.reserve_mono_items(mono_items.len());
     if let Some(dbg) = mcx.module.decls.debug.as_mut() {
         dbg.name = format!("{}.{}", dbg.name, cgu_name);
     }
@@ -311,18 +312,21 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     let mut private: Vec<String> = Vec::new();
     let mut lto_private: Vec<String> = Vec::new();
     let lto = lto_role(tcx);
+    let mut is_naked: Vec<bool> = vec![false; mono_items.len()];
 
     // Declare all functions of this CGU with their final linkage first so
     // calls between them are direct and local.
-    for &(item, data) in &mono_items {
+    for (idx, &(item, data)) in mono_items.iter().enumerate() {
         if let MonoItem::Fn(instance) = item {
+            let attrs = tcx.codegen_instance_attrs(instance.def);
             // A naked function is defined by the module's assembly.
-            if tcx.codegen_instance_attrs(instance.def).flags.contains(CodegenFnAttrFlags::NAKED) {
-                mcx.declare_instance(instance, crate::backend::ir::Linkage::Import);
+            if attrs.flags.contains(CodegenFnAttrFlags::NAKED) {
+                is_naked[idx] = true;
+                mcx.declare_instance_with_attrs(instance, crate::backend::ir::Linkage::Import, &attrs);
                 continue;
             }
             let linkage = linkage_for(data.linkage, data.visibility, is_compiler_builtins);
-            let id = mcx.declare_instance(instance, linkage);
+            let id = mcx.declare_instance_with_attrs(instance, linkage, &attrs);
             if data.linkage == RLinkage::External && !is_compiler_builtins
                 && (data.visibility == Visibility::Hidden || !matches!(lto, crate::lto::Role::None))
                 && crate_private(tcx, instance)
@@ -338,9 +342,9 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
         }
     }
 
-    for (item, data) in mono_items {
+    for (idx, (item, data)) in mono_items.into_iter().enumerate() {
         match item {
-            MonoItem::Fn(instance) if tcx.codegen_instance_attrs(instance.def).flags.contains(CodegenFnAttrFlags::NAKED) => {
+            MonoItem::Fn(instance) if is_naked[idx] => {
                 crate::asm::codegen_naked_fn(&mut mcx, instance, data.linkage, data.visibility)
             }
             MonoItem::Fn(instance) => crate::base::codegen_fn(&mut mcx, instance),
@@ -619,10 +623,15 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 *cache = None;
             }
             let t1 = t0.elapsed();
-            let mut private: FxHashSet<String> = module.lto_private.drain(..).collect();
-            let mut asm_syms: FxHashSet<String> = module.asm_syms.iter().cloned().collect();
+            let private_cap = module.lto_private.len() + loaded.iter().map(|l| l.private.len()).sum::<usize>();
+            let asm_cap = module.asm_syms.len() + loaded.iter().map(|l| l.asm_syms.len()).sum::<usize>();
+            let mut private = FxHashSet::with_capacity_and_hasher(private_cap, Default::default());
+            private.extend(module.lto_private.drain(..));
+            let mut asm_syms = FxHashSet::with_capacity_and_hasher(asm_cap, Default::default());
+            asm_syms.extend(module.asm_syms.iter().cloned());
             let own = std::mem::take(&mut module.module);
-            let mut parts = vec![own];
+            let mut parts = Vec::with_capacity(1 + loaded.len());
+            parts.push(own);
             let level = level_number(module.opts.opt_level);
             for mut l in loaded {
                 // Each crate keeps its own level (the Forge-built std is
@@ -863,16 +872,6 @@ fn emit_module(
     // A library's module for the whole-program mode: what the optimizer
     // made of it before the late pipeline.
     let stub = crate::lto::stub().filter(|_| module.whole_crate && !module.dump_ir && module.assembly_linker.is_none());
-    let write_lto = |m: &crate::backend::ir::Module| {
-        let crate::lto::Role::Write(path) = module.lto else { return Err("missing library module path".into()) };
-        let t = Instant::now();
-        let target = stub.as_ref().map(|_| module.opts.triple.as_str());
-        let id = crate::lto::write_as(path, m, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level), target)?;
-        if crate::env_flag("FORGE_TIME") {
-            eprintln!("[forge] {name}: wrote LTO module {} in {:?}", path.display(), t.elapsed());
-        }
-        Ok::<_, String>(id)
-    };
     let hooked = module.whole_crate && matches!(module.lto, crate::lto::Role::Write(_)) && !lto_raw(&module);
     let mut library = match module.lto {
         crate::lto::Role::Write(path) if hooked && !module.dump_ir => {
@@ -881,6 +880,27 @@ fn emit_module(
             ).map(|entry| (entry, path))
         }
         _ => None,
+    };
+    let want_digest = library.is_some();
+    let written_digest: std::cell::Cell<Option<[u8; 32]>> = std::cell::Cell::new(None);
+    let write_lto = |m: &crate::backend::ir::Module| {
+        let crate::lto::Role::Write(path) = module.lto else { return Err("missing library module path".into()) };
+        let t = Instant::now();
+        let target = stub.as_ref().map(|_| module.opts.triple.as_str());
+        let (id, digest) = crate::lto::write_as_with_digest(
+            path,
+            m,
+            &module.lto_private,
+            &module.asm_syms,
+            level_number(module.opts.opt_level),
+            target,
+            want_digest,
+        )?;
+        written_digest.set(digest);
+        if crate::env_flag("FORGE_TIME") {
+            eprintln!("[forge] {name}: wrote LTO module {} in {:?}", path.display(), t.elapsed());
+        }
+        Ok::<_, String>(id)
     };
     let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
     let mut obj_written = false;
@@ -931,7 +951,11 @@ fn emit_module(
         bytes
     };
     if let Some((entry, path)) = library {
-        entry.publish(path, &bytes);
+        if let Some(digest) = written_digest.get() {
+            entry.publish_with_digest(&digest, &bytes);
+        } else {
+            entry.publish(path, &bytes);
+        }
     }
     if !obj_written {
         std::fs::write(&tmp_file, &bytes).map_err(|e| format!("error writing object file: {e}"))?;

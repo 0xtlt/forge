@@ -325,7 +325,17 @@ fn folded_aliases(crate_info: &CrateInfo, compiled_modules: &CompiledModules) ->
     use object::read::archive::ArchiveFile;
     use object::{Object as _, ObjectSymbol as _, SymbolKind};
     use rustc_data_structures::fx::FxHashSet as Set;
-    fn scan(data: &[u8], aliases: &mut Vec<Vec<u8>>, locals: &mut Set<Vec<u8>>) {
+    use std::hash::Hasher as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[inline]
+    fn hash_bytes(bytes: &[u8]) -> u64 {
+        let mut h = rustc_hash::FxHasher::default();
+        h.write(bytes);
+        h.finish()
+    }
+
+    fn scan(data: &[u8], aliases: &mut Vec<Vec<u8>>, local_hashes: &mut Set<u64>) {
         let Ok(file) = object::File::parse(data) else { return };
         let mut seen: Set<(Option<object::SectionIndex>, u64)> = Set::default();
         for s in file.symbols() {
@@ -342,38 +352,129 @@ fn folded_aliases(crate_info: &CrateInfo, compiled_modules: &CompiledModules) ->
             }
             let first = seen.insert((s.section_index(), s.address()));
             if s.is_local() {
-                locals.insert(name.to_vec());
+                local_hashes.insert(hash_bytes(name));
             } else if !first && !name.iter().any(|c| b"*?[\\\n".contains(c)) {
                 aliases.push(name.to_vec());
             }
         }
     }
+
+    fn scan_exact_locals(data: &[u8], suspect: &Set<&[u8]>, confirmed: &mut Set<Vec<u8>>) {
+        let Ok(file) = object::File::parse(data) else { return };
+        for s in file.symbols() {
+            if !s.is_definition() || s.kind() != SymbolKind::Text || s.is_weak() || !s.is_local() {
+                continue;
+            }
+            let Ok(name) = s.name_bytes() else { continue };
+            if name.is_empty() || name[0] == b'l' || name[0] == b'L' {
+                continue;
+            }
+            if suspect.contains(name) {
+                confirmed.insert(name.to_vec());
+            }
+        }
+    }
+
     let map = |p: &std::path::Path| {
         let file = std::fs::File::open(p).ok()?;
         // The file is an input of this link: nothing writes to it now.
         unsafe { rustc_data_structures::memmap::Mmap::map(file) }.ok()
     };
+
     let start = std::time::Instant::now();
-    let mut aliases = Vec::new();
-    let mut locals = Set::default();
+    // `(is_rlib, path)` in deterministic order.
+    let mut inputs: Vec<(bool, &std::path::Path)> = Vec::with_capacity(
+        compiled_modules.modules.len() + crate_info.used_crates.len(),
+    );
     for m in &compiled_modules.modules {
-        if let Some(data) = m.object.as_deref().and_then(map) {
-            scan(&data, &mut aliases, &mut locals);
+        if let Some(p) = m.object.as_deref() {
+            inputs.push((false, p));
         }
     }
     for &cnum in &crate_info.used_crates {
-        let Some(rlib) = crate_info.used_crate_source.get(&cnum).and_then(|s| s.rlib.as_ref()) else { continue };
-        let Some(data) = map(rlib) else { continue };
-        let Ok(archive) = ArchiveFile::parse(&*data) else { continue };
-        for member in archive.members().flatten() {
-            if member.name().ends_with(b".o")
-                && let Ok(obj) = member.data(&*data)
-            {
-                scan(obj, &mut aliases, &mut locals);
-            }
+        if let Some(rlib) = crate_info.used_crate_source.get(&cnum).and_then(|s| s.rlib.as_ref()) {
+            inputs.push((true, rlib.as_path()));
         }
     }
-    aliases.retain(|n| !locals.contains(n));
+
+    let scan_input = |(is_rlib, path): (bool, &std::path::Path)| -> (Vec<Vec<u8>>, Set<u64>) {
+        let mut aliases = Vec::new();
+        let mut local_hashes = Set::default();
+        let Some(data) = map(path) else { return (aliases, local_hashes) };
+        if !is_rlib {
+            scan(&data, &mut aliases, &mut local_hashes);
+        } else if let Ok(archive) = ArchiveFile::parse(&*data) {
+            for member in archive.members().flatten() {
+                if member.name().ends_with(b".o")
+                    && let Ok(obj) = member.data(&*data)
+                {
+                    scan(obj, &mut aliases, &mut local_hashes);
+                }
+            }
+        }
+        (aliases, local_hashes)
+    };
+
+    let results: Vec<(Vec<Vec<u8>>, Set<u64>)> = if inputs.len() >= 2 && forge_ir::threads::limit() > 1 {
+        let n = inputs.len();
+        let slots: Vec<std::sync::Mutex<Option<(Vec<Vec<u8>>, Set<u64>)>>> =
+            (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        forge_ir::threads::run(n, || loop {
+            let k = next.fetch_add(1, Ordering::Relaxed);
+            if k >= n {
+                break;
+            }
+            let res = scan_input(inputs[k]);
+            *slots[k].lock().unwrap() = Some(res);
+        });
+        slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+    } else {
+        inputs.iter().copied().map(scan_input).collect()
+    };
+
+    let mut aliases = Vec::new();
+    let mut local_hashes = Set::default();
+    for (a, lh) in &results {
+        aliases.extend(a.iter().cloned());
+        local_hashes.extend(lh.iter().copied());
+    }
+
+    // Only verify exact byte equality for aliases whose 64-bit hash matched a
+    // local text symbol, avoiding heap allocations for the tens of thousands of
+    // non-matching local symbols across std and dependencies.
+    let suspect_hashes: Set<u64> = aliases
+        .iter()
+        .map(|n| hash_bytes(n))
+        .filter(|h| local_hashes.contains(h))
+        .collect();
+    if !suspect_hashes.is_empty() {
+        let suspect: Set<&[u8]> = aliases
+            .iter()
+            .filter(|n| suspect_hashes.contains(&hash_bytes(n)))
+            .map(Vec::as_slice)
+            .collect();
+        let mut confirmed = Set::default();
+        for (&(is_rlib, path), (_, lh)) in inputs.iter().zip(&results) {
+            if !suspect_hashes.iter().any(|h| lh.contains(h)) {
+                continue;
+            }
+            let Some(data) = map(path) else { continue };
+            if !is_rlib {
+                scan_exact_locals(&data, &suspect, &mut confirmed);
+            } else if let Ok(archive) = ArchiveFile::parse(&*data) {
+                for member in archive.members().flatten() {
+                    if member.name().ends_with(b".o")
+                        && let Ok(obj) = member.data(&*data)
+                    {
+                        scan_exact_locals(obj, &suspect, &mut confirmed);
+                    }
+                }
+            }
+        }
+        aliases.retain(|n| !confirmed.contains(n));
+    }
+
     if env_flag("FORGE_TIME") {
         eprintln!("forge: {} folded aliases found in {:?}", aliases.len(), start.elapsed());
     }

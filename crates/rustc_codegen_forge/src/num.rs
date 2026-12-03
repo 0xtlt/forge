@@ -289,7 +289,8 @@ fn codegen_ptr_binop<'tcx>(
     lhs: CValue<'tcx>,
     rhs: CValue<'tcx>,
 ) -> CValue<'tcx> {
-    let is_thin = lhs.layout().ty.builtin_deref(true).map(|t| !fx.type_has_metadata(t)).unwrap_or(true);
+    let is_thin = !matches!(lhs.layout().backend_repr, rustc_abi::BackendRepr::ScalarPair { .. })
+        || lhs.layout().ty.builtin_deref(true).map(|t| !fx.type_has_metadata(t)).unwrap_or(true);
     let bool_layout = fx.layout_of(fx.tcx.types.bool);
     if is_thin {
         match bin_op {

@@ -49,10 +49,16 @@ pub(crate) struct ModuleCx<'tcx> {
     pub dump_ir: Option<String>,
     /// Source file start in rustc's source map to file index in this CGU's line table.
     debug_files: FxHashMap<BytePos, u32>,
+    /// Displayed file name to file index in `module.decls.debug.files`.
+    debug_file_names: FxHashMap<String, u32>,
     /// Last looked-up `(SourceFile, file_index)` to avoid repeated SourceMap binary searches.
     last_debug_file: Option<(Arc<SourceFile>, u32)>,
     /// Last looked-up line byte range `(lo, hi, file_index, line_1based)`.
     last_debug_line: Option<(BytePos, BytePos, u32, u32)>,
+    /// Cached `def_path_str` per `DefId` (shared across monomorphizations of the same item).
+    def_path_names: FxHashMap<rustc_hir::def_id::DefId, String>,
+    /// Cached `fp16` target-feature check per `DefId` (AArch64 only, when `explicit_fp16` is `None`).
+    fp16_defs: FxHashMap<rustc_hir::def_id::DefId, bool>,
     /// Per-CGU caches for rustc's `layout_of` and `fn_abi_of_instance` queries.
     layouts: RefCell<FxHashMap<Ty<'tcx>, TyAndLayout<'tcx>>>,
     fn_abis: RefCell<FxHashMap<Instance<'tcx>, &'tcx FnAbi<'tcx, Ty<'tcx>>>>,
@@ -121,11 +127,23 @@ impl<'tcx> ModuleCx<'tcx> {
             ssa: SsaState::default(),
             dump_ir,
             debug_files: FxHashMap::default(),
+            debug_file_names: FxHashMap::default(),
             last_debug_file: None,
             last_debug_line: None,
+            def_path_names: FxHashMap::default(),
+            fp16_defs: FxHashMap::default(),
             layouts: RefCell::new(FxHashMap::default()),
             fn_abis: RefCell::new(FxHashMap::default()),
             explicit_fp16,
+        }
+    }
+
+    pub fn reserve_mono_items(&mut self, count: usize) {
+        self.instances.reserve(count);
+        self.module.decls.funcs.reserve(count);
+        self.module.bodies.reserve(count);
+        if let Some(dbg) = self.module.decls.debug.as_mut() {
+            dbg.funcs.reserve(count);
         }
     }
 
@@ -153,12 +171,22 @@ impl<'tcx> ModuleCx<'tcx> {
 
     /// Declares `instance` with the given linkage (or upgrades an import).
     pub fn declare_instance(&mut self, instance: Instance<'tcx>, linkage: Linkage) -> FuncId {
+        let attrs = self.tcx.codegen_instance_attrs(instance.def);
+        self.declare_instance_with_attrs(instance, linkage, &attrs)
+    }
+
+    /// Like [`Self::declare_instance`], reusing already-fetched `codegen_instance_attrs`.
+    pub fn declare_instance_with_attrs(
+        &mut self,
+        instance: Instance<'tcx>,
+        linkage: Linkage,
+        attrs: &rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrs,
+    ) -> FuncId {
         let tcx = self.tcx;
         let name = tcx.symbol_name(instance).name;
         let fn_abi = self.fn_abi(instance);
         let sig = crate::abi::sig_from_fn_abi(tcx, fn_abi);
         let id = self.module.declare_func(name, sig, linkage);
-        let attrs = tcx.codegen_instance_attrs(instance.def);
         let decl = &mut self.module.decls.funcs[id.index()];
         use rustc_attr_ir::InlineAttr;
         decl.inline = match attrs.inline {
@@ -701,10 +729,10 @@ pub(crate) fn debug_loc(mcx: &mut ModuleCx<'_>, span: Span) -> Option<(u32, u32)
             source.name.prefer_local_unconditionally().to_string()
         };
         // Different source files can have the same displayed name.
-        dbg.files.iter().rposition(|f| *f == name).unwrap_or_else(|| {
-            dbg.files.push(name);
-            dbg.files.len() - 1
-        }) as u32
+        *mcx.debug_file_names.entry(name).or_insert_with_key(|name| {
+            dbg.files.push(name.clone());
+            (dbg.files.len() - 1) as u32
+        })
     });
     let line = match line_idx {
         Some(idx) => {
@@ -733,7 +761,7 @@ fn stamp_debug_loc(fx: &mut FunctionCx<'_, '_, '_>, before: usize, after: usize,
     } else {
         // A statement from a macro expansion is at the macro's use (what
         // `#[collapse_debuginfo]` asks for, as with the LLVM backend).
-        let collapsed = if span.is_dummy() {
+        let collapsed = if span.is_dummy() || span.ctxt() == fx.mir.span.ctxt() {
             span
         } else {
             rustc_span::hygiene::walk_chain_collapsed(span, fx.mir.span)
@@ -750,7 +778,12 @@ fn stamp_debug_loc(fx: &mut FunctionCx<'_, '_, '_>, before: usize, after: usize,
 
 fn record_debug_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, func: FuncId, symbol_name: &str, span: Span) {
     let Some((file, line)) = debug_loc(mcx, span) else { return };
-    let name = rustc_middle::ty::print::with_no_trimmed_paths!(mcx.tcx.def_path_str(instance.def_id()));
+    let tcx = mcx.tcx;
+    let name = mcx
+        .def_path_names
+        .entry(instance.def_id())
+        .or_insert_with(|| rustc_middle::ty::print::with_no_trimmed_paths!(tcx.def_path_str(instance.def_id())))
+        .clone();
     let dbg = mcx.module.decls.debug.as_mut().unwrap();
     dbg.funcs.push(forge_ir::DebugFunc { func, name, linkage_name: symbol_name.to_string(), file, line });
 }
@@ -775,11 +808,15 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
         let fp16 = match mcx.explicit_fp16 {
             Some(v) => v,
-            None => tcx.asm_target_features(instance.def_id()).iter().any(|f| f.as_str() == "fp16"),
+            None => *mcx
+                .fp16_defs
+                .entry(instance.def_id())
+                .or_insert_with(|| tcx.asm_target_features(instance.def_id()).iter().any(|f| f.as_str() == "fp16")),
         };
         func.aarch64_fp16 = Some(fp16);
     }
     if mcx.module.decls.debug.is_some() {
+        func.locs.reserve(est_insts);
         record_debug_fn(mcx, instance, func_id, &func.name, mir.span);
     }
     let mut ssa = std::mem::take(&mut mcx.ssa);
@@ -849,8 +886,7 @@ fn mark_pointer_params<'tcx>(
     }
     let Some(entry) = func.entry_block() else { return };
     let num_params = func.block_params(entry).len();
-    for (idx, facts) in crate::abi::pointer_facts(fn_abi).into_iter().enumerate().take(num_params) {
-        let idx = idx as u32;
+    crate::abi::for_each_pointer_fact(fn_abi, num_params, |idx, facts| {
         if facts.noalias {
             func.noalias_args.push(idx);
         }
@@ -860,7 +896,7 @@ fn mark_pointer_params<'tcx>(
                 func.ro_args.push((idx, facts.dereferenceable));
             }
         }
-    }
+    });
 }
 
 /// Leaf functions of std's runtime that never unwind. They are not
@@ -1403,11 +1439,12 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
             let operand = codegen_operand(fx, operand);
             let from_ty = operand.layout().ty;
             let to_ty = fx.monomorphize(to_ty);
-            let is_wide = |fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>| {
-                ty.builtin_deref(true).is_some_and(|p| fx.type_has_metadata(p))
+            let is_wide = |fx: &FunctionCx<'_, '_, 'tcx>, layout: TyAndLayout<'tcx>| {
+                matches!(layout.backend_repr, BackendRepr::ScalarPair { .. })
+                    && layout.ty.builtin_deref(true).is_some_and(|p| fx.type_has_metadata(p))
             };
-            if is_wide(fx, from_ty) {
-                if is_wide(fx, to_ty) {
+            if is_wide(fx, operand.layout()) {
+                if is_wide(fx, dest_layout) {
                     lval.write_cvalue(fx, operand.transmute_layout(dest_layout));
                 } else {
                     let (ptr, _) = operand.load_scalar_pair(fx);

@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use rustc_span::{SourceFileHash, SourceFileHashAlgorithm};
 use std::path::{Path, PathBuf};
 
-const MAX_RECORD: usize = 256 << 20;
+pub(super) const MAX_RECORD: usize = 256 << 20;
 const OVERHEAD: usize = 32 + 32 + 32; // input digest, IR blob address, record checksum
 
 pub(crate) struct Entry {
@@ -112,9 +112,16 @@ impl Entry {
             return;
         }
         let Ok(digest) = SourceFileHash::new(SourceFileHashAlgorithm::Sha256, file.take(MAX_RECORD as u64 + 1)) else { return };
+        self.publish_with_digest(digest.hash_bytes(), object);
+    }
+
+    pub(crate) fn publish_with_digest(&self, digest: &[u8], object: &[u8]) {
+        if object.len() > MAX_RECORD - OVERHEAD {
+            return;
+        }
         let mut payload = Vec::with_capacity(64 + object.len());
         payload.extend_from_slice(&self.input);
-        payload.extend_from_slice(digest.hash_bytes());
+        payload.extend_from_slice(digest);
         payload.extend_from_slice(object);
         if let Some(dir) = self.path.parent()
             && fs::create_dir_all(dir).is_ok()

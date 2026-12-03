@@ -188,13 +188,33 @@ fn mode_facts(mode: &PassMode) -> SmallVec<[PointerFacts; 2]> {
 
 /// The facts of every parameter of a (non-variadic) function, in the order
 /// of [`sig_from_fn_abi`]: the return slot first.
-pub(crate) fn pointer_facts<'tcx>(fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> Vec<PointerFacts> {
-    let sret = matches!(fn_abi.ret.mode, PassMode::Indirect { .. }).then(|| PointerFacts {
-        // It starts out uninitialized: there is nothing to preserve.
-        readonly: false,
-        ..mode_facts(&fn_abi.ret.mode)[0]
-    });
-    sret.into_iter().chain(fn_abi.args.iter().flat_map(|arg| mode_facts(&arg.mode))).collect()
+pub(crate) fn for_each_pointer_fact<'tcx>(
+    fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+    limit: usize,
+    mut f: impl FnMut(u32, PointerFacts),
+) {
+    let mut idx = 0usize;
+    if matches!(fn_abi.ret.mode, PassMode::Indirect { .. }) {
+        if idx >= limit {
+            return;
+        }
+        let sret = PointerFacts {
+            // It starts out uninitialized: there is nothing to preserve.
+            readonly: false,
+            ..mode_facts(&fn_abi.ret.mode)[0]
+        };
+        f(idx as u32, sret);
+        idx += 1;
+    }
+    for arg in &fn_abi.args {
+        for facts in mode_facts(&arg.mode) {
+            if idx >= limit {
+                return;
+            }
+            f(idx as u32, facts);
+            idx += 1;
+        }
+    }
 }
 
 #[cfg(test)]

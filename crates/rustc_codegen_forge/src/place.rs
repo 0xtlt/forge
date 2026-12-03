@@ -488,7 +488,7 @@ impl<'tcx> CPlace<'tcx> {
             }
             CPlaceInner::Addr(base, extra) => {
                 let (fptr, fl) = codegen_field(fx, base, extra, layout, field);
-                if fx.type_has_metadata(fl.ty) {
+                if fl.is_unsized() && fx.type_has_metadata(fl.ty) {
                     CPlace::for_ptr_with_extra(fptr, extra.unwrap(), fl)
                 } else {
                     CPlace::for_ptr(fptr, fl)
@@ -528,7 +528,7 @@ impl<'tcx> CPlace<'tcx> {
 
     pub fn place_deref(self, fx: &mut FunctionCx<'_, '_, 'tcx>) -> CPlace<'tcx> {
         let inner_layout = fx.layout_of(self.layout.ty.builtin_deref(true).unwrap());
-        if fx.type_has_metadata(inner_layout.ty) {
+        if inner_layout.is_unsized() && fx.type_has_metadata(inner_layout.ty) {
             let (addr, extra) = self.to_cvalue(fx).load_scalar_pair(fx);
             CPlace::for_ptr_with_extra(Pointer::new(addr), extra, inner_layout)
         } else {
@@ -538,7 +538,7 @@ impl<'tcx> CPlace<'tcx> {
     }
 
     pub fn place_ref(self, fx: &mut FunctionCx<'_, '_, 'tcx>, layout: TyAndLayout<'tcx>) -> CValue<'tcx> {
-        let v = if fx.type_has_metadata(self.layout.ty) {
+        let v = if self.layout.is_unsized() && fx.type_has_metadata(self.layout.ty) {
             let (ptr, extra) = self.to_ptr_unsized();
             CValue::by_val_pair(ptr.get_addr(fx), extra, layout)
         } else {
