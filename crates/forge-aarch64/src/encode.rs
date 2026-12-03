@@ -304,6 +304,8 @@ pub fn enc_alu3(op: Alu3Op, sz: Size, rd: u32, rn: u32, rm: u32, ra: u32) -> u32
         Alu3Op::Msub => 0x1B00_8000 | (sz.sf() << 31),
         Alu3Op::Smaddl => 0x9B20_0000,
         Alu3Op::Umaddl => 0x9BA0_0000,
+        Alu3Op::Smsubl => 0x9B20_8000,
+        Alu3Op::Umsubl => 0x9BA0_8000,
     };
     base | (rm << 16) | (ra << 10) | (rn << 5) | rd
 }
@@ -326,6 +328,10 @@ pub fn enc_bfm(signed: bool, sz: Size, rd: u32, rn: u32, immr: u8, imms: u8) -> 
     (sz.sf() << 31) | (opc << 29) | 0x1300_0000 | (sz.sf() << 22) | ((immr as u32) << 16) | ((imms as u32) << 10) | (rn << 5) | rd
 }
 
+pub fn enc_bfm_insert(sz: Size, rd: u32, rn: u32, immr: u8, imms: u8) -> u32 {
+    (sz.sf() << 31) | (1 << 29) | 0x1300_0000 | (sz.sf() << 22) | ((immr as u32) << 16) | ((imms as u32) << 10) | (rn << 5) | rd
+}
+
 pub fn enc_extr(sz: Size, rd: u32, rn: u32, rm: u32, lsb: u8) -> u32 {
     (sz.sf() << 31) | 0x1380_0000 | (sz.sf() << 22) | (rm << 16) | ((lsb as u32) << 10) | (rn << 5) | rd
 }
@@ -342,6 +348,11 @@ pub fn enc_csel(op: CselOp, sz: Size, cond: Cond, rd: u32, rn: u32, rm: u32) -> 
 
 pub fn enc_ccmp(sz: Size, rn: u32, rm: u32, nzcv: u8, cond: Cond) -> u32 {
     (sz.sf() << 31) | 0x7A40_0000 | (rm << 16) | ((cond as u32) << 12) | (rn << 5) | nzcv as u32
+}
+
+pub fn enc_ccmp_imm(sz: Size, rn: u32, imm: u8, nzcv: u8, cond: Cond) -> u32 {
+    debug_assert!(imm < 32);
+    (sz.sf() << 31) | 0x7A40_0800 | ((imm as u32) << 16) | ((cond as u32) << 12) | (rn << 5) | nzcv as u32
 }
 
 /// Load/store opcode bits for the unsigned-offset form (`size:V:opc` at

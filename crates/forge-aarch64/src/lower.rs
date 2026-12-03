@@ -63,6 +63,10 @@ pub struct LowerCtx {
     range_checks: Vec<(Value, u32, u32, Block, Block)>,
     /// `range_facts` apply to `cur_block`: set while blocks are lowered.
     range_live: bool,
+    /// Per inst: narrow `i8` add/sub of a high-half constant lowered as
+    /// `sub w, x, #(256 - k)` so unsigned range checks `x - m < bound`
+    /// avoid `uxtb`.
+    range_sub: Vec<bool>,
     /// Nonzero for a scalar compare all of whose uses are in its own block
     /// and set the flags from the compare itself (see
     /// `find_flag_only_compares`); zero for every other value.
@@ -290,6 +294,8 @@ impl<'a> Lower<'a> {
         c.reachable.resize(nb, false);
         c.hoist_to.clear();
         c.hoist_to.resize(ni, NONE);
+        c.range_sub.clear();
+        c.range_sub.resize(ni, false);
         c.block_hoist.clear();
         c.block_hoist.resize(nb, NONE);
         c.loop_of.clear();
@@ -395,6 +401,9 @@ impl<'a> Lower<'a> {
         self.c.range_checks.clear();
         self.c.range_live = false;
         self.find_zext_params();
+        // Flip high-half `i8` range-check adds (`x + 0x40 <= 0x1f`) to
+        // `sub w, x, #0xc0` before range facts so no `uxtb` is needed.
+        self.find_range_sub();
         // Again with the range facts: a param that only receives values
         // bounded by range checks is zero-extended too. (The facts only
         // grow the second fixpoint: they stay true.)
@@ -973,7 +982,9 @@ impl<'a> Lower<'a> {
                 InstData::Icmp { .. } | InstData::Fcmp { .. } => true,
                 InstData::Unary { op: UnaryOp::Uext, .. } => true,
                 InstData::Iconst { .. } => true,
-                InstData::Overflow { .. } => n == 1,
+                InstData::Overflow { op, .. } => {
+                    n == 1 || (ty == Type::I32 && !matches!(op, OverflowOp::Smul | OverflowOp::Umul))
+                }
                 InstData::Select { .. } => ty == Type::I32,
                 InstData::Binary { op: BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax, .. } => ty == Type::I32,
                 InstData::AtomicLoad { .. } | InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => true,
@@ -981,7 +992,8 @@ impl<'a> Lower<'a> {
                 InstData::ExtractLane { shape, .. } | InstData::VReduce { shape, .. } => !shape.is_float(),
                 InstData::VBitmask { .. } => true,
                 InstData::Binary { op: BinaryOp::Band, args } => {
-                    ty.bits() <= 32 && (self.iconst(args[0]).is_some() || self.iconst(args[1]).is_some())
+                    (ty == Type::I32 && self.iconst(args[0]) != Some(0xffff_ffff) && self.iconst(args[1]) != Some(0xffff_ffff))
+                        || (ty.bits() < 32 && (self.iconst(args[0]).is_some() || self.iconst(args[1]).is_some()))
                 }
                 // A logical shift right by a constant is `ubfx w` (`lsr w`),
                 // by a register `lsr w` for 32 bits.
@@ -989,11 +1001,20 @@ impl<'a> Lower<'a> {
                     Some(k) => ty.bits() <= 32 && k & (ty.bits() as u64 - 1) != 0,
                     None => ty.bits() == 32,
                 },
-                // 32-bit arithmetic is a `w` instruction, which clears the
-                // upper half of its register.
-                InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul | BinaryOp::Bor | BinaryOp::Bxor, .. } => {
-                    ty.bits() == 32
-                }
+                // 32-bit arithmetic / unary ops emit a `w` instruction, which
+                // clears the upper half of its register.
+                InstData::Binary {
+                    op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul | BinaryOp::Bor | BinaryOp::Bxor
+                        | BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem,
+                    ..
+                } => ty == Type::I32,
+                InstData::Unary {
+                    op: UnaryOp::Sext | UnaryOp::Ineg | UnaryOp::Bnot | UnaryOp::Clz | UnaryOp::Ctz
+                        | UnaryOp::Popcnt | UnaryOp::Bswap | UnaryOp::Bitrev
+                        | UnaryOp::FToSSat | UnaryOp::FToUSat,
+                    ..
+                } => ty == Type::I32,
+                InstData::Unary { op: UnaryOp::Bitcast, arg, .. } => ty == Type::I32 && self.ty(*arg) == Type::F32,
                 _ => false,
             },
             _ => false,
@@ -1094,6 +1115,58 @@ impl<'a> Lower<'a> {
     /// own `x` is a new one (a loop). (A `d` read in a block with the fact
     /// is from the same `x`: `d`'s definition, which `x`'s dominates, comes
     /// after `x`'s on every path to the block.)
+    /// Marks narrow `i8` additions/subtractions that `lower_addsub` would
+    /// emit as `add w, x, #k` (`1 <= k <= 127`) when used in an unsigned
+    /// range check `d <u bound` (`bound <= k`) on a zero-extended `x`.
+    /// Lowering them as `sub w, x, #(256 - k)` keeps identical low 8 bits
+    /// while matching [`Self::range_check_base`] without `uxtb`.
+    fn find_range_sub(&mut self) {
+        if !crate::narrow_peephole() {
+            return;
+        }
+        let f = self.f;
+        for k in 0..self.c.order.len() {
+            let b = self.c.order[k];
+            for &inst in f.block_insts(b) {
+                let InstData::Icmp { cc, args: [d, kv] } = *f.inst(inst) else { continue };
+                if self.ty(d).bits() != 8 {
+                    continue;
+                }
+                let Some(kc) = self.iconst(kv) else { continue };
+                let bound = match cc {
+                    IntCC::Ult | IntCC::Uge => kc,
+                    IntCC::Ule | IntCC::Ugt => kc + 1,
+                    _ => continue,
+                };
+                if bound == 0 || bound >= 256 {
+                    continue;
+                }
+                let d = f.resolve(d);
+                if self.known_zext32(d) {
+                    continue;
+                }
+                let ValueDef::Result(i, 0) = f.value_def(d) else { continue };
+                let (x, mag) = match *f.inst(i) {
+                    InstData::Binary { op: BinaryOp::Iadd, args: [p, q] } => {
+                        let (x, c) = if self.iconst(p).is_some() && self.iconst(q).is_none() { (q, p) } else { (p, q) };
+                        match self.iconst(c) {
+                            Some(c) if sext_bits(c, 8) > 0 => (x, sext_bits(c, 8) as u64),
+                            _ => continue,
+                        }
+                    }
+                    InstData::Binary { op: BinaryOp::Isub, args: [x, c] } => match self.iconst(c) {
+                        Some(c) if sext_bits(c, 8) < 0 => (x, sext_bits(c, 8).unsigned_abs()),
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                if bound <= mag && self.iconst(x).is_none() && self.known_zext32(x) {
+                    self.c.range_sub[i.index()] = true;
+                }
+            }
+        }
+    }
+
     fn find_range_facts(&mut self) {
         self.c.range_facts.clear();
         self.c.range_blocks.clear();
@@ -1205,7 +1278,7 @@ impl<'a> Lower<'a> {
             return None;
         }
         let ValueDef::Result(i, 0) = f.value_def(v) else { return None };
-        let (x, delta) = match *f.inst(i) {
+        let (x, mut delta) = match *f.inst(i) {
             InstData::Binary { op: BinaryOp::Isub, args: [x, c] } => (x, -sext_bits(self.iconst(c)?, bits)),
             InstData::Binary { op: BinaryOp::Iadd, args: [p, q] } => {
                 // As `lower_addsub` swaps them.
@@ -1214,6 +1287,9 @@ impl<'a> Lower<'a> {
             }
             _ => return None,
         };
+        if self.c.range_sub[i.index()] {
+            delta -= 1i64 << bits;
+        }
         // (Not `x + 0`: a `mov` of the whole register, whose upper half
         // `x` may not have clear.)
         (self.iconst(x).is_none() && delta != 0 && delta.unsigned_abs() < 4096).then(|| (f.resolve(x), delta))
@@ -1269,12 +1345,18 @@ impl<'a> Lower<'a> {
         let (x, m) = match *f.inst(i) {
             InstData::Binary { op: BinaryOp::Isub, args: [x, c] } => match self.iconst(c) {
                 Some(c) if sext_bits(c, bits) > 0 => (x, sext_bits(c, bits) as u64),
+                Some(c) if self.c.range_sub[i.index()] && sext_bits(c, bits) < 0 => {
+                    (x, (1u64 << bits) - sext_bits(c, bits).unsigned_abs())
+                }
                 _ => return None,
             },
             InstData::Binary { op: BinaryOp::Iadd, args: [p, q] } => {
                 let (x, c) = if self.iconst(p).is_some() && self.iconst(q).is_none() { (q, p) } else { (p, q) };
                 match self.iconst(c) {
                     Some(c) if sext_bits(c, bits) < 0 => (x, sext_bits(c, bits).unsigned_abs()),
+                    Some(c) if self.c.range_sub[i.index()] && sext_bits(c, bits) > 0 => {
+                        (x, (1u64 << bits) - sext_bits(c, bits) as u64)
+                    }
                     _ => return None,
                 }
             }
@@ -1477,7 +1559,7 @@ impl<'a> Lower<'a> {
             InstData::Binary { op, args: [x, y] } => match op {
                 BinaryOp::Band => w(x).min(w(y)),
                 BinaryOp::Bor | BinaryOp::Bxor => w(x).max(w(y)),
-                BinaryOp::Iadd => {
+                BinaryOp::Iadd if !self.c.range_sub[i.index()] => {
                     let m = w(x).max(w(y)) + 1;
                     if m <= b { m } else { top }
                 }
@@ -2616,11 +2698,26 @@ impl<'a> Lower<'a> {
             },
             _ => return None,
         };
-        let ia = self.fusable(a, inst)?;
-        let ib = self.fusable(b, inst)?;
-        let InstData::Icmp { cc: ca, args: aa } = *self.f.inst(ia) else { return None };
+        let mut ia = self.fusable(a, inst)?;
+        let mut ib = self.fusable(b, inst)?;
+        if constant.is_none()
+            && matches!(self.f.inst(ia), InstData::Icmp { .. })
+            && matches!(self.f.inst(ib), InstData::Fcmp { .. })
+        {
+            std::mem::swap(&mut ia, &mut ib);
+        }
+        let first_cmp = match *self.f.inst(ia) {
+            InstData::Icmp { cc, args } => {
+                if self.ty(args[0]).bits() > 64 {
+                    return None;
+                }
+                Ok((cc, args))
+            }
+            InstData::Fcmp { cc, args } => Err((cc, args)),
+            _ => return None,
+        };
         let InstData::Icmp { cc: cb, args: ab } = *self.f.inst(ib) else { return None };
-        if self.ty(aa[0]).bits() > 64 || self.ty(ab[0]).bits() > 64 {
+        if self.ty(ab[0]).bits() > 64 {
             return None;
         }
         self.fuse(ia);
@@ -2629,15 +2726,37 @@ impl<'a> Lower<'a> {
         // a rematerialized operand must not overwrite the first compare.
         if let Some(v) = constant { self.consume(v); }
         let narrow = self.ty(ab[0]).bits() < 32;
+        let ab_bits = self.ty(ab[0]).bits();
+        let imm5 = self.iconst(ab[1]).and_then(|c| {
+            if narrow && cb.is_signed() {
+                let s = sext_bits(c, ab_bits);
+                (1..32).contains(&s).then_some(s as u8)
+            } else {
+                (1..32).contains(&c).then_some(c as u8)
+            }
+        });
         let rn = if narrow { self.ext32(ab[0], cb.is_signed()) } else { self.reg(ab[0]) };
-        let rm = if narrow { self.ext32(ab[1], cb.is_signed()) } else { self.reg(ab[1]) };
-        let first = self.emit_icmp(ca, aa[0], aa[1], Some(ia));
+        let rm = if imm5.is_some() {
+            self.consume(ab[1]);
+            None
+        } else {
+            Some(if narrow { self.ext32(ab[1], cb.is_signed()) } else { self.reg(ab[1]) })
+        };
+        let first = match first_cmp {
+            Ok((ca, aa)) => self.emit_icmp(ca, aa[0], aa[1], Some(ia)),
+            Err((ca, aa)) => self.emit_fcmp(ca, aa[0], aa[1]),
+        };
         let first = if invert { first.invert() } else { first };
         let second = int_cond(cb);
         const TRUE: [u8; 14] = [4, 0, 2, 0, 8, 0, 1, 0, 2, 0, 0, 8, 0, 4];
         let cond = if or { first.invert() } else { first };
         let nzcv = TRUE[if or { second as usize } else { second.invert() as usize }];
-        self.emit(MInst::CCmp { sz: size_of(self.ty(ab[0])), rn, rm, nzcv, cond });
+        let sz = size_of(self.ty(ab[0]));
+        if let Some(imm) = imm5 {
+            self.emit(MInst::CCmpImm { sz, rn, imm, nzcv, cond });
+        } else {
+            self.emit(MInst::CCmp { sz, rn, rm: rm.unwrap(), nzcv, cond });
+        }
         Some(second)
     }
 
@@ -2664,6 +2783,35 @@ impl<'a> Lower<'a> {
                 InstData::Fcmp { cc, args } => {
                     self.fuse(d);
                     return self.emit_fcmp(cc, args[0], args[1]);
+                }
+                InstData::Binary { op: BinaryOp::Bxor, args: [x, y] } => {
+                    for (inner, one) in [(x, y), (y, x)] {
+                        if self.iconst(one) == Some(1)
+                            && let Some(di) = self.fusable(inner, d)
+                        {
+                            if let Some(c) = self.boolean_compare_flags(di) {
+                                self.fuse(d);
+                                self.consume(one);
+                                self.fuse(di);
+                                return c.invert();
+                            }
+                            match *self.f.inst(di) {
+                                InstData::Icmp { cc, args } => {
+                                    self.fuse(d);
+                                    self.consume(one);
+                                    self.fuse(di);
+                                    return self.emit_icmp(cc, args[0], args[1], Some(di)).invert();
+                                }
+                                InstData::Fcmp { cc, args } => {
+                                    self.fuse(d);
+                                    self.consume(one);
+                                    self.fuse(di);
+                                    return self.emit_fcmp(cc, args[0], args[1]).invert();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -3127,6 +3275,7 @@ fn unsigned_result(mi: MInst) -> Option<(Reg, u8)> {
         | MInst::AluRRRExt { sz: Size::W, rd, .. } | MInst::AluRRImm12 { sz: Size::W, rd, .. }
         | MInst::AluRRImmLogic { sz: Size::W, rd, .. } | MInst::BitRR { sz: Size::W, rd, .. }
         | MInst::CSel { sz: Size::W, rd, .. } | MInst::Extr { sz: Size::W, rd, .. }
+        | MInst::BfmInsert { sz: Size::W, rd, .. }
         | MInst::AluRRRR { op: Alu3Op::Madd | Alu3Op::Msub, sz: Size::W, rd, .. } => Some((rd, 32)),
         _ => None,
     }
@@ -3269,6 +3418,7 @@ fn zero_operands(mi: &mut MInst, from: Reg) -> u32 {
         MInst::AluRRRR { rn, rm, ra, .. } => { zero(rn); zero(rm); zero(ra); }
         MInst::AluRRRExt { rm, .. } => zero(rm),
         MInst::AluRRImmLogic { rn, .. } | MInst::Bfm { rn, .. }
+        | MInst::BfmInsert { src: rn, .. } | MInst::CCmpImm { rn, .. }
         | MInst::BitRR { rn, .. } | MInst::MovToFpu { rn, .. }
         | MInst::IntToFpu { rn, .. } => zero(rn),
         MInst::Store { op: StoreOp::B8 | StoreOp::H16 | StoreOp::W32 | StoreOp::X64, rt, .. }

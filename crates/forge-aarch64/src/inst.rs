@@ -164,6 +164,9 @@ pub enum Alu3Op {
     /// 64 = 32 x 32 signed
     Smaddl,
     Umaddl,
+    /// 64 = ra - 32 x 32 signed/unsigned
+    Smsubl,
+    Umsubl,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -579,6 +582,9 @@ pub enum MInst {
     BitRR { op: BitOp, sz: Size, rd: Reg, rn: Reg },
     /// sbfm (`signed`) / ubfm
     Bfm { signed: bool, sz: Size, rd: Reg, rn: Reg, immr: u8, imms: u8 },
+    /// bfm (bfi / bfxil): inserts bits from `src` into `base` in `rd`
+    /// (destructive on `rd`, wants to reuse `base`).
+    BfmInsert { sz: Size, rd: Reg, base: Reg, src: Reg, immr: u8, imms: u8 },
     Extr { sz: Size, rd: Reg, rn: Reg, rm: Reg, lsb: u8 },
     /// Materialize an integer constant (movz/movn/movk/orr sequence).
     LoadConst { sz: Size, rd: Reg, value: u64 },
@@ -587,6 +593,8 @@ pub enum MInst {
     CSel { op: CselOp, sz: Size, cond: Cond, rd: Reg, rn: Reg, rm: Reg },
     /// ccmp rn, rm, #nzcv, cond
     CCmp { sz: Size, rn: Reg, rm: Reg, nzcv: u8, cond: Cond },
+    /// ccmp rn, #imm5, #nzcv, cond
+    CCmpImm { sz: Size, rn: Reg, imm: u8, nzcv: u8, cond: Cond },
     Load { op: LoadOp, rd: Reg, mem: AMode },
     Store { op: StoreOp, rt: Reg, mem: AMode },
     /// ldp (`op` is X64, F64 or Q128): rd1 = [mem], rd2 = [mem + size]
@@ -787,7 +795,7 @@ impl MInst {
                 v(rm, Use)
             }
             // Destructive on rd: the operand rd should reuse comes second.
-            MInst::VecInsGpr { rd, rn, rm, .. } | MInst::VecInsElem { rd, rn, rm, .. } => {
+            MInst::VecInsGpr { rd, rn, rm, .. } | MInst::VecInsElem { rd, rn, rm, .. } | MInst::BfmInsert { rd, base: rn, src: rm, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
@@ -862,6 +870,7 @@ impl MInst {
                 v(rn, Use);
                 v(rm, Use)
             }
+            MInst::CCmpImm { rn, .. } => v(rn, Use),
             MInst::Load { rd, mem, .. } => {
                 v(rd, Def);
                 amode(mem, &mut v)
@@ -952,7 +961,7 @@ impl MInst {
     /// Destructive two-address instruction whose first operand (a def)
     /// should share the register of its second (a use).
     pub fn wants_reuse(&self) -> bool {
-        matches!(self, MInst::VecInsGpr { .. } | MInst::VecInsElem { .. } | MInst::VecBsl { .. } | MInst::VecMla { .. })
+        matches!(self, MInst::BfmInsert { .. } | MInst::VecInsGpr { .. } | MInst::VecInsElem { .. } | MInst::VecBsl { .. } | MInst::VecMla { .. })
     }
 
     pub fn clobbers(&self, infos: &[CallInfo]) -> Option<PRegSet> {

@@ -175,6 +175,10 @@ fn node_of(mi: &MInst) -> Option<Node> {
             n.defs.push(rd);
             n.uses.push(rn);
         }
+        MInst::BfmInsert { rd, base, src, .. } => {
+            n.defs.push(rd);
+            n.uses.extend([base, src]);
+        }
         MInst::Extr { rd, rn, rm, .. } => {
             n.defs.push(rd);
             n.uses.extend([rn, rm]);
@@ -199,6 +203,11 @@ fn node_of(mi: &MInst) -> Option<Node> {
         }
         MInst::CCmp { rn, rm, .. } => {
             n.uses.extend([rn, rm]);
+            n.flags_use = true;
+            n.flags_def = true;
+        }
+        MInst::CCmpImm { rn, .. } => {
+            n.uses.push(rn);
             n.flags_use = true;
             n.flags_def = true;
         }

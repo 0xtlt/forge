@@ -2716,3 +2716,66 @@ int main(void) {{
     let run = run.unwrap();
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
 }
+
+#[test]
+fn bitfield_insert_and_extract_lower_to_bfi_bfxil_and_extr() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let words = |src: &str, name: &str| -> Vec<u32> {
+        let m = parse_module(src).unwrap();
+        let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+    };
+
+    // `(base & ~0xff00) | ((src & 0xff) << 8)` -> `bfi`
+    let w_bfi = words(
+        "func @ins(i32, i32) -> i32 export {\nblock0(a: i32, b: i32):\n  m1 = iconst.i32 4294902015\n  m2 = iconst.i32 255\n  k = iconst.i32 8\n  c = band a, m1\n  s = band b, m2\n  sh = ishl s, k\n  r = bor c, sh\n  return r\n}\n",
+        "ins",
+    );
+    assert!(w_bfi.iter().any(|&w| w & 0x7f80_0000 == 0x3300_0000), "expected bfi: {w_bfi:#x?}");
+
+    // `(hi << 56) | (lo >> 8)` -> two-source `extr`
+    let w_extr = words(
+        "func @ext(i64, i64) -> i64 export {\nblock0(hi: i64, lo: i64):\n  k1 = iconst.i64 56\n  k2 = iconst.i64 8\n  a = ishl hi, k1\n  b = ushr lo, k2\n  r = bor a, b\n  return r\n}\n",
+        "ext",
+    );
+    assert!(w_extr.iter().any(|&w| w & 0xffe0_0000 == 0x93c0_0000), "expected extr: {w_extr:#x?}");
+
+    // `cset` + `uext` + `shl #8` + `bor` -> `bfi` without `uxtb`
+    let w_pack = words(
+        "func @pack(i32, i8) -> i32 export {\nblock0(x: i32, b: i8):\n  z = iconst.i32 0\n  c = icmp ne x, z\n  c32 = uext.i32 c\n  b32 = uext.i32 b\n  k = iconst.i32 8\n  sh = ishl b32, k\n  r = bor c32, sh\n  return r\n}\n",
+        "pack",
+    );
+    assert!(w_pack.iter().any(|&w| w & 0x7f80_0000 == 0x3300_0000), "expected bfi: {w_pack:#x?}");
+}
+
+#[test]
+fn boolean_compare_uses_ccmp_immediate() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let m = parse_module(
+        "func @both(i64, i64) -> i32 export {\nblock0(a: i64, b: i64):\n  k1 = iconst.i64 3\n  k2 = iconst.i64 7\n  c1 = icmp slt a, k1\n  c2 = icmp eq b, k2\n  ok = band c1, c2\n  t = iconst.i32 1\n  f = iconst.i32 0\n  r = select ok, t, f\n  return r\n}\n",
+    )
+    .unwrap();
+    let f = m.body(m.decls.func_by_name("both").unwrap()).unwrap();
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+    let words: Vec<u32> = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+    assert!(words.iter().any(|&w| w & 0x7fe0_0c10 == 0x7a40_0800), "expected ccmp #imm: {words:#x?}");
+}
+
+#[test]
+fn three_insn_constant_pricing_pools_only_when_reused() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let bits = 0x0000_1234_5678_9abcu64;
+    let m1 = parse_module(&format!("func @one() -> i64 export {{\nblock0:\n  v = iconst.i64 {bits}\n  return v\n}}\n")).unwrap();
+    let f1 = m1.body(m1.decls.func_by_name("one").unwrap()).unwrap();
+    let c1 = isa.compile_function(&m1.decls, f1, &mut CodegenContext::default()).unwrap().code;
+    let w1: Vec<u32> = c1.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+    assert!(!w1.iter().any(|&w| w & 0xff00_0000 == 0x5800_0000), "single-use cost-3 const should stay inline: {w1:#x?}");
+    assert_eq!(c1.len(), 16);
+}

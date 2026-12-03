@@ -415,11 +415,11 @@ impl<'a> Lower<'a> {
     /// Address mode for an access of `size` bytes at `addr + offset`.
     pub(super) fn amode(&mut self, addr: Value, offset: i64, size: u32, user: Inst) -> AMode {
         let addr = self.f.resolve(addr);
-        // `base + (i << log2(size))` shared by several accesses of this
-        // block (a swap's load and store): each access uses `[base, i, lsl]`.
+        // `base + (i << log2(size))` (or `base + ext(i)` for byte accesses)
+        // shared by several accesses of this block (a swap's load and store):
+        // each access uses `[base, i, lsl/uxtw/sxtw]`.
         if offset == 0
             && size.is_power_of_two()
-            && size > 1
             && self.c.uses[addr.index()] > 1
             && let Some(d) = self.f.value_inst(addr)
             && self.c.inst_block[d.index()] == self.c.inst_block[user.index()]
@@ -427,13 +427,52 @@ impl<'a> Lower<'a> {
             && let InstData::Binary { op: BinaryOp::Iadd, args } = *self.f.inst(d)
         {
             let log2 = size.trailing_zeros() as u64;
+            let same_blk = |v: Value| {
+                self.f
+                    .value_inst(v)
+                    .is_some_and(|i| self.c.inst_block[i.index()] == self.c.inst_block[user.index()] && !self.c.fused[i.index()])
+            };
+            let ext32_of = |v: Value| -> Option<(Value, bool)> {
+                let v = self.f.resolve(v);
+                if self.c.alias[v.index()] != NONE || !same_blk(v) {
+                    return None;
+                }
+                let di = self.f.value_inst(v)?;
+                match *self.f.inst(di) {
+                    InstData::Unary { op: op @ (UnaryOp::Uext | UnaryOp::Sext), arg, .. } if self.ty(arg) == Type::I32 => {
+                        Some((self.f.resolve(arg), op == UnaryOp::Sext))
+                    }
+                    _ => None,
+                }
+            };
             for (base, idx) in [(args[0], args[1]), (args[1], args[0])] {
-                if let Some(di) = self.f.value_inst(self.f.resolve(idx))
+                if self.iconst(base).is_some() {
+                    continue;
+                }
+                if size == 1 {
+                    if let Some((arg, signed)) = ext32_of(idx) {
+                        let base = self.f.resolve(base);
+                        self.c.uses[base.index()] += 1;
+                        self.c.uses[arg.index()] += 1;
+                        self.consume(addr);
+                        let rn = self.reg(base);
+                        let rm = self.reg(arg);
+                        return AMode::RegExt { rn, rm, signed, scaled: false };
+                    }
+                } else if let Some(di) = self.f.value_inst(self.f.resolve(idx))
                     && let InstData::Binary { op: BinaryOp::Ishl, args: sa } = *self.f.inst(di)
                     && self.iconst(sa[1]).map(|k| k & 63) == Some(log2)
-                    && self.iconst(base).is_none()
                 {
-                    let (base, x) = (self.f.resolve(base), self.f.resolve(sa[0]));
+                    let base = self.f.resolve(base);
+                    if let Some((arg, signed)) = ext32_of(sa[0]) {
+                        self.c.uses[base.index()] += 1;
+                        self.c.uses[arg.index()] += 1;
+                        self.consume(addr);
+                        let rn = self.reg(base);
+                        let rm = self.reg(arg);
+                        return AMode::RegExt { rn, rm, signed, scaled: true };
+                    }
+                    let x = self.f.resolve(sa[0]);
                     self.c.uses[base.index()] += 1;
                     self.c.uses[x.index()] += 1;
                     self.consume(addr);
@@ -1029,7 +1068,13 @@ impl<'a> Lower<'a> {
             }
             let cv = sext_bits(c, bits.min(64));
             let cv = if bits == 32 { cv as i32 as i64 } else { cv };
-            let (pos, mag) = if cv >= 0 { (is_add, cv as u64) } else { (!is_add, cv.unsigned_abs()) };
+            let (pos, mag) = if self.c.range_sub[inst.index()] {
+                (false, (1u64 << bits) - cv.unsigned_abs())
+            } else if cv >= 0 {
+                (is_add, cv as u64)
+            } else {
+                (!is_add, cv.unsigned_abs())
+            };
             if let Some((imm, lsl12)) = imm12(mag) {
                 self.consume(b);
                 let rn = self.reg(a);
@@ -1118,13 +1163,41 @@ impl<'a> Lower<'a> {
             }
             return;
         }
-        // Multiply-add / multiply-subtract.
+        // Multiply-add / multiply-subtract (including widening 32x32 -> 64).
         let cands: &[(Value, Value)] = if is_add { &[(b, a), (a, b)] } else { &[(b, a)] };
         for &(m, other) in cands {
             if let Some(d) = self.fusable(m, inst)
                 && let InstData::Binary { op: BinaryOp::Imul, args } = *self.f.inst(d)
             {
                 self.fuse(d);
+                if sz == Size::X {
+                    let wide32 = |v: Value| -> Option<(Inst, Value, bool)> {
+                        let di = self.fusable(v, d)?;
+                        match *self.f.inst(di) {
+                            InstData::Unary { op: op @ (UnaryOp::Uext | UnaryOp::Sext), arg, .. } if self.ty(arg) == Type::I32 => {
+                                Some((di, arg, op == UnaryOp::Sext))
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let (Some((dx, ax, sx)), Some((dy, ay, sy))) = (wide32(args[0]), wide32(args[1]))
+                        && sx == sy
+                    {
+                        self.fuse(dx);
+                        self.fuse(dy);
+                        let rn = self.reg(ax);
+                        let rm = self.reg(ay);
+                        let ra = self.reg(other);
+                        let op = match (is_add, sx) {
+                            (true, true) => Alu3Op::Smaddl,
+                            (true, false) => Alu3Op::Umaddl,
+                            (false, true) => Alu3Op::Smsubl,
+                            (false, false) => Alu3Op::Umsubl,
+                        };
+                        self.emit(MInst::AluRRRR { op, sz: Size::X, rd, rn, rm, ra });
+                        return;
+                    }
+                }
                 // `base + (-i) * size` (what `ptr.sub(i)` is for an
                 // element that is not a power of two: a hash table's
                 // bucket) subtracts the product: no negation to make.
@@ -1251,6 +1324,12 @@ impl<'a> Lower<'a> {
                 Some(if depth == 0 { mask } else { self.possible_int_bits(arg, depth - 1).unwrap_or(mask) & mask })
             }
             InstData::Binary { op: BinaryOp::Band, args: [a, b] } => self.iconst(a).or_else(|| self.iconst(b)),
+            InstData::Binary { op: BinaryOp::Ushr, args: [a, b] } => {
+                let k = self.iconst(b)? & (self.ty(v).bits() as u64 - 1);
+                let mask = self.ty(v).mask();
+                let hi = if depth == 0 { mask } else { self.possible_int_bits(a, depth - 1).unwrap_or(mask) & mask };
+                Some(hi >> k)
+            }
             _ => None,
         }
     }
@@ -1263,6 +1342,286 @@ impl<'a> Lower<'a> {
         let sz = size_of(ty);
         if self.crc && op == BinaryOp::Bxor && ty == Type::I32 && self.lower_crc_byte(rd, a, b) {
             return;
+        }
+        // Two-source `extr` and destructive bitfield insert (`bfi` / `bfxil`).
+        if op == BinaryOp::Bor && ty.bits() >= 32 {
+            let bits = ty.bits();
+            let full_mask = ty.mask();
+            for (x, y) in [(a, b), (b, a)] {
+                // `(hi << (W - k)) | (lo >> k)` -> `extr rd, hi, lo, #k`
+                if let Some(dx) = self.fusable(x, inst)
+                    && let Some(dy) = self.fusable(y, inst)
+                    && let InstData::Binary { op: BinaryOp::Ishl, args: [hi, c1] } = *self.f.inst(dx)
+                    && let InstData::Binary { op: BinaryOp::Ushr, args: [lo, c2] } = *self.f.inst(dy)
+                    && let (Some(k1), Some(k2)) = (self.iconst(c1), self.iconst(c2))
+                {
+                    let k1 = (k1 & (bits as u64 - 1)) as u32;
+                    let k2 = (k2 & (bits as u64 - 1)) as u32;
+                    if k1 > 0 && k2 > 0 && k1 + k2 == bits {
+                        self.fuse(dx);
+                        self.fuse(dy);
+                        self.consume(c1);
+                        self.consume(c2);
+                        let rn = self.reg(hi);
+                        let rm = self.reg(lo);
+                        self.emit(MInst::Extr { sz, rd, rn, rm, lsb: k2 as u8 });
+                        return;
+                    }
+                }
+                // `(base & ~mask) | ((src & low_mask) << lsb)` -> `bfi` / `bfxil`
+                // Also peel a single-use `uext` wrapping a narrow `and` (e.g.
+                // UTF-8 `(ch << 6) | (byte & 0x3f) as u32` -> `bfi`).
+                let band_x = if let Some(dx) = self.fusable(x, inst) {
+                    match *self.f.inst(dx) {
+                        InstData::Binary { op: BinaryOp::Band, args: [p, q] } => Some((dx, None, p, q, full_mask)),
+                        InstData::Unary { op: UnaryOp::Uext, arg, .. } => {
+                            if let Some(db) = self.fusable(arg, dx)
+                                && let InstData::Binary { op: BinaryOp::Band, args: [p, q] } = *self.f.inst(db)
+                            {
+                                Some((db, Some(dx), p, q, self.ty(arg).mask()))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some((dx, uext_x, p, q, arg_mask)) = band_x {
+                    for (base, mask_v) in [(p, q), (q, p)] {
+                        let Some(raw_clear) = self.iconst(mask_v) else { continue };
+                        let clear_mask = raw_clear & arg_mask;
+                        if self.iconst(base).is_some() {
+                            continue;
+                        }
+                        let ins_mask = (!clear_mask) & full_mask;
+                        if ins_mask == 0 || ins_mask == full_mask {
+                            continue;
+                        }
+                        let lsb = ins_mask.trailing_zeros();
+                        let field_mask = ins_mask >> lsb;
+                        if field_mask & field_mask.wrapping_add(1) != 0 {
+                            continue;
+                        }
+                        let width = field_mask.trailing_ones();
+                        if lsb > 0 {
+                            if let Some(dy) = self.fusable(y, inst)
+                                && let InstData::Binary { op: BinaryOp::Ishl, args: [val, k_v] } = *self.f.inst(dy)
+                                && self.iconst(k_v).map(|k| (k & (bits as u64 - 1)) as u32) == Some(lsb)
+                            {
+                                let mut src_val = None;
+                                let mut extra_fuse: Option<(Inst, Option<Value>)> = None;
+                                if lsb + width == bits {
+                                    src_val = Some(val);
+                                } else if let Some(du) = self.fusable(val, dy) {
+                                    match *self.f.inst(du) {
+                                        InstData::Unary { op: UnaryOp::Uext, arg, .. } if self.ty(arg).bits() == width => {
+                                            src_val = Some(arg);
+                                            extra_fuse = Some((du, None));
+                                        }
+                                        InstData::Binary { op: BinaryOp::Band, args: [u, v] } => {
+                                            if self.iconst(v) == Some(field_mask) {
+                                                src_val = Some(u);
+                                                extra_fuse = Some((du, Some(v)));
+                                            } else if self.iconst(u) == Some(field_mask) {
+                                                src_val = Some(v);
+                                                extra_fuse = Some((du, Some(u)));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if src_val.is_none()
+                                    && self.possible_int_bits(val, 3).is_some_and(|b| b & !field_mask == 0)
+                                {
+                                    src_val = Some(val);
+                                }
+                                if let Some(sv) = src_val {
+                                    if let Some(du) = uext_x {
+                                        self.fuse(du);
+                                    }
+                                    self.fuse(dx);
+                                    self.consume(mask_v);
+                                    self.fuse(dy);
+                                    self.consume(k_v);
+                                    if let Some((du, ec)) = extra_fuse {
+                                        self.fuse(du);
+                                        if let Some(ec) = ec {
+                                            self.consume(ec);
+                                        }
+                                    }
+                                    let base_r = self.reg(base);
+                                    let src_r = self.reg(sv);
+                                    self.emit(MInst::BfmInsert {
+                                        sz,
+                                        rd,
+                                        base: base_r,
+                                        src: src_r,
+                                        immr: ((bits - lsb) % bits) as u8,
+                                        imms: (width - 1) as u8,
+                                    });
+                                    return;
+                                }
+                            }
+                        } else if uext_x.is_none() {
+                            // `lsb == 0`: `bfxil rd, src, #src_lsb, #width`
+                            let mut matched: Option<(Value, u8, u8, Option<(Inst, Option<Value>)>)> = None;
+                            if let Some(dy) = self.fusable(y, inst) {
+                                match *self.f.inst(dy) {
+                                    InstData::Binary { op: BinaryOp::Ushr, args: [raw, k_v] } => {
+                                        if let Some(k) = self.iconst(k_v) {
+                                            let k = (k & (bits as u64 - 1)) as u32;
+                                            if k > 0
+                                                && k + width <= bits
+                                                && (k + width == bits
+                                                    || self.possible_int_bits(y, 3).is_some_and(|b| b & !field_mask == 0))
+                                            {
+                                                matched = Some((raw, k as u8, (k + width - 1) as u8, Some((dy, Some(k_v)))));
+                                            }
+                                        }
+                                    }
+                                    InstData::Unary { op: UnaryOp::Uext, arg, .. } if self.ty(arg).bits() == width => {
+                                        matched = Some((arg, 0, (width - 1) as u8, Some((dy, None))));
+                                    }
+                                    InstData::Binary { op: BinaryOp::Band, args: [u, v] } => {
+                                        if self.iconst(v) == Some(field_mask) {
+                                            matched = Some((u, 0, (width - 1) as u8, Some((dy, Some(v)))));
+                                        } else if self.iconst(u) == Some(field_mask) {
+                                            matched = Some((v, 0, (width - 1) as u8, Some((dy, Some(u)))));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if matched.is_none()
+                                && self.possible_int_bits(y, 3).is_some_and(|b| b & !field_mask == 0)
+                            {
+                                matched = Some((y, 0, (width - 1) as u8, None));
+                            }
+                            if let Some((sv, immr, imms, fuse_y)) = matched {
+                                self.fuse(dx);
+                                self.consume(mask_v);
+                                if let Some((dy, ec)) = fuse_y {
+                                    self.fuse(dy);
+                                    if let Some(ec) = ec {
+                                        self.consume(ec);
+                                    }
+                                }
+                                let base_r = self.reg(base);
+                                let src_r = self.reg(sv);
+                                self.emit(MInst::BfmInsert { sz, rd, base: base_r, src: src_r, immr, imms });
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            // `base | ((src & low_mask) << lsb)` where `base` already has
+            // zeros in `[lsb, lsb + width)` (e.g. `cset` + `uxtb` + `orr lsl #8`):
+            // runs after `extr` and `Band`-based `bfi` so two-source `extr` keeps
+            // priority. Skip constant `base` (handled by `orr #imm` after shift)
+            // and `Uext` that is already a no-op via `known_zext`.
+            for (x, y) in [(a, b), (b, a)] {
+                if self.iconst(x).is_some() {
+                    continue;
+                }
+                if let Some(dy) = self.fusable(y, inst)
+                    && let InstData::Binary { op: BinaryOp::Ishl, args: [val, k_v] } = *self.f.inst(dy)
+                    && let Some(k) = self.iconst(k_v)
+                {
+                    let lsb = (k & (bits as u64 - 1)) as u32;
+                    if lsb > 0 && let Some(du) = self.fusable(val, dy) {
+                        let narrow_src = match *self.f.inst(du) {
+                            InstData::Unary { op: UnaryOp::Uext, arg, .. } if !self.known_zext(arg) => {
+                                let w = self.ty(arg).bits();
+                                (w < bits && lsb + w <= bits).then_some((arg, w, None))
+                            }
+                            InstData::Binary { op: BinaryOp::Band, args: [u, v] } => {
+                                let find = |s: Value, mv: Value| {
+                                    let m = self.iconst(mv)? & full_mask;
+                                    if m != 0 && m != full_mask && (m & m.wrapping_add(1)) == 0 {
+                                        let w = m.trailing_ones();
+                                        (lsb + w <= bits).then_some((s, w, Some(mv)))
+                                    } else {
+                                        None
+                                    }
+                                };
+                                find(u, v).or_else(|| find(v, u))
+                            }
+                            _ => None,
+                        };
+                        if let Some((sv, width, mask_v)) = narrow_src {
+                            let field_mask = ((1u64 << width) - 1) << lsb;
+                            if lsb + width == bits {
+                                self.fuse(dy);
+                                self.consume(k_v);
+                                self.fuse(du);
+                                if let Some(mv) = mask_v {
+                                    self.consume(mv);
+                                }
+                                let rn = self.reg(x);
+                                let rm = self.reg(sv);
+                                self.emit(MInst::AluRRRShift {
+                                    op: AluOp::Orr,
+                                    sz,
+                                    rd,
+                                    rn,
+                                    rm,
+                                    shift: ShiftOp::Lsl,
+                                    amt: lsb as u8,
+                                });
+                                return;
+                            } else if self.c.uses[x.index()] == 1
+                                && self.possible_int_bits(x, 3).is_some_and(|b| b & field_mask == 0)
+                            {
+                                self.fuse(dy);
+                                self.consume(k_v);
+                                self.fuse(du);
+                                if let Some(mv) = mask_v {
+                                    self.consume(mv);
+                                }
+                                let base_r = self.reg(x);
+                                let src_r = self.reg(sv);
+                                self.emit(MInst::BfmInsert {
+                                    sz,
+                                    rd,
+                                    base: base_r,
+                                    src: src_r,
+                                    immr: ((bits - lsb) % bits) as u8,
+                                    imms: (width - 1) as u8,
+                                });
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if op == BinaryOp::Bxor {
+            for (x, y) in [(a, b), (b, a)] {
+                if self.iconst(y) == Some(1)
+                    && let Some(dx) = self.fusable(x, inst)
+                {
+                    match *self.f.inst(dx) {
+                        InstData::Icmp { cc, args } => {
+                            self.consume(y);
+                            self.fuse(dx);
+                            let c = self.emit_icmp(cc, args[0], args[1], Some(dx));
+                            self.cset(rd, c.invert());
+                            return;
+                        }
+                        InstData::Fcmp { cc, args } => {
+                            self.consume(y);
+                            self.fuse(dx);
+                            let c = self.emit_fcmp(cc, args[0], args[1]);
+                            self.cset(rd, c.invert());
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
         let (aop, nop) = match op {
             BinaryOp::Band => (AluOp::And, AluOp::Bic),
@@ -1684,6 +2043,12 @@ impl<'a> Lower<'a> {
                 let c = self.cond_flags(cond, inst);
                 self.emit(MInst::CSel { op: CselOp::Csinv, sz: size_of(ty), cond: c.invert(), rd, rn: zr(), rm: zr() });
             }
+            (Some(0), Some(m1)) if m1 == mask => {
+                self.consume(a);
+                self.consume(b);
+                let c = self.cond_flags(cond, inst);
+                self.emit(MInst::CSel { op: CselOp::Csinv, sz: size_of(ty), cond: c, rd, rn: zr(), rm: zr() });
+            }
             // Two constants one apart, or each other's complement or
             // negation: one of them, conditionally incremented, inverted
             // or negated (`c.len_utf16()`: 1 or 2).
@@ -1697,17 +2062,73 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::CSel { op, sz: size_of(ty), cond: c, rd, rn, rm: rn });
             }
             // One side is 1 or all ones: the zero register incremented or
-            // inverted.
-            (None, Some(k)) | (Some(k), None) if k == 1 || (k == mask && ty.bits() >= 32) => {
-                let (keep, drop) = if ca.is_none() { (a, b) } else { (b, a) };
-                self.consume(drop);
-                let rn = self.reg(keep);
+            // inverted (covers both `(var, 1|-1)` and `(const, 1|-1)`).
+            (_, Some(k)) if k == 1 || (k == mask && ty.bits() >= 32) => {
+                self.consume(b);
+                let rn = if ca == Some(0) {
+                    self.consume(a);
+                    zr()
+                } else {
+                    self.reg(a)
+                };
                 let c = self.cond_flags(cond, inst);
-                let c = if ca.is_none() { c } else { c.invert() };
+                let op = if k == 1 { CselOp::Csinc } else { CselOp::Csinv };
+                self.emit(MInst::CSel { op, sz: size_of(ty), cond: c, rd, rn, rm: zr() });
+            }
+            (Some(k), _) if k == 1 || (k == mask && ty.bits() >= 32) => {
+                self.consume(a);
+                let rn = if cb == Some(0) {
+                    self.consume(b);
+                    zr()
+                } else {
+                    self.reg(b)
+                };
+                let c = self.cond_flags(cond, inst).invert();
                 let op = if k == 1 { CselOp::Csinc } else { CselOp::Csinv };
                 self.emit(MInst::CSel { op, sz: size_of(ty), cond: c, rd, rn, rm: zr() });
             }
             _ => {
+                // Fold single-use `x + 1`, `~x`, or `-x` on either arm into
+                // `csinc`, `csinv`, or `csneg`.
+                if ty.bits() >= 32 {
+                    for (keep, keep_c, mod_v, inv) in [(a, ca, b, false), (b, cb, a, true)] {
+                        let Some(d) = self.fusable(mod_v, inst) else { continue };
+                        let folded = match *self.f.inst(d) {
+                            InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                                if self.iconst(y) == Some(1) {
+                                    Some((CselOp::Csinc, x, Some(y)))
+                                } else if self.iconst(x) == Some(1) {
+                                    Some((CselOp::Csinc, y, Some(x)))
+                                } else {
+                                    None
+                                }
+                            }
+                            InstData::Unary { op: UnaryOp::Bnot, arg, .. } => Some((CselOp::Csinv, arg, None)),
+                            InstData::Unary { op: UnaryOp::Ineg, arg, .. } => Some((CselOp::Csneg, arg, None)),
+                            InstData::Binary { op: BinaryOp::Isub, args: [x, y] } if self.iconst(x) == Some(0) => {
+                                Some((CselOp::Csneg, y, Some(x)))
+                            }
+                            _ => None,
+                        };
+                        if let Some((op, src, extra_c)) = folded {
+                            self.fuse(d);
+                            if let Some(ec) = extra_c {
+                                self.consume(ec);
+                            }
+                            let rn = if keep_c == Some(0) {
+                                self.consume(keep);
+                                zr()
+                            } else {
+                                self.reg(keep)
+                            };
+                            let rm = self.reg(src);
+                            let c = self.cond_flags(cond, inst);
+                            let c = if inv { c.invert() } else { c };
+                            self.emit(MInst::CSel { op, sz: size_of(ty), cond: c, rd, rn, rm });
+                            return Ok(());
+                        }
+                    }
+                }
                 let rn = if ca == Some(0) {
                     self.consume(a);
                     zr()
