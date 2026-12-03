@@ -1068,8 +1068,9 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathB
             *t = tc.host().to_owned();
         }
     }
-    if targets.iter().map(String::as_str).chain(targets.is_empty().then_some(tc.host())).any(|t| t == crate::wrapper::WINDOWS_GNU)
-        && !crate::wrapper::supported_target(crate::wrapper::WINDOWS_GNU)
+    if let Some(t) = targets.iter().map(String::as_str).chain(targets.is_empty().then_some(tc.host()))
+        .find(|t| crate::wrapper::is_experimental_windows(t))
+        && !crate::wrapper::supported_target(t)
     {
         return Err(Llvm::Expected(crate::wrapper::WINDOWS_OPT_IN.into()));
     }
@@ -1705,7 +1706,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 && publishes_rlib(parsed, &tc, &dir, project.as_ref()) {
                 cmd.env("FORGE_LAZY_LIBS", "0");
             }
-            if panic != "abort" || kind == Kind::Tests || parsed.unwind {
+            let msvc_target = targets.iter().map(String::as_str).chain(targets.is_empty().then_some(tc.host()))
+                .any(|t| t == crate::wrapper::WINDOWS_MSVC);
+            if msvc_target && !parsed.unwind && (panic != "abort" || kind == Kind::Tests) {
+                cmd.env_remove("__FORGE_UNWIND");
+                note("x86_64-pc-windows-msvc unwinding is not supported by Forge yet: pass -Cpanic=abort (or --unwind)");
+            } else if panic != "abort" || kind == Kind::Tests || parsed.unwind {
                 cmd.env("__FORGE_UNWIND", "1");
             } else {
                 cmd.env_remove("__FORGE_UNWIND");

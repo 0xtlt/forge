@@ -1832,6 +1832,28 @@ These checks use the nightly's precompiled standard library. The optional
 frontend routes `compiler_builtins` through LLVM, and retries `proc_macro`
 with LLVM because Forge lacks scalar f16 support.
 
+### Windows x64 MSVC
+
+`x86_64-pc-windows-msvc` shares the Win64 ABI and AMD64 COFF writer (COMDAT
+sections, `.pdata` / `.xdata` unwind records, `.tls$` + `_tls_index` PE TLS,
+DLL data imports via `__imp_*`, and Win64 `i128` / `f128` / `cmpxchg16b`
+lowering) and remains opt-in with `FORGE_EXPERIMENTAL_WINDOWS=1`.
+
+Differences from `x86_64-pc-windows-gnu`:
+
+* Large fixed stack frames probe with MSVC's `__chkstk` instead of MinGW's
+  `___chkstk_ms`.
+* Build with `-Cpanic=abort`. Framed functions emit standard `.pdata` /
+  `.xdata` unwind info for stack unwinding, while `panic=unwind` (which
+  requires MSVC `__CxxFrameHandler3` funclets and `FuncInfo` tables) is not
+  yet implemented; `rustc_codegen_forge` warns and omits cleanup pads when
+  invoked with `panic=unwind`, `forge-object` rejects Itanium LSDAs on MSVC
+  targets, and `forge` keeps unwinding MSVC builds on LLVM unless `--unwind`
+  is passed.
+* When cross-linking `x86_64-pc-windows-msvc` from a non-Windows host without
+  an explicit `-Clinker`, `forge` passes `-Clinker=rust-lld` (`lld-link`
+  flavor).
+
 ## Unwinding
 
 `panic=unwind` works on aarch64-apple-darwin,

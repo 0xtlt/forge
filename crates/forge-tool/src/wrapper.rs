@@ -110,10 +110,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::sha256::{self, Sha256};
 use crate::store::{self, Manifest, Method, Output, Store};
 
-#[cfg(not(all(windows, target_arch = "x86_64", target_env = "gnu")))]
+#[cfg(not(all(windows, target_arch = "x86_64", any(target_env = "gnu", target_env = "msvc"))))]
 pub const HOST_TARGET: &str = "aarch64-apple-darwin";
 #[cfg(all(windows, target_arch = "x86_64", target_env = "gnu"))]
 pub const HOST_TARGET: &str = "x86_64-pc-windows-gnu";
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+pub const HOST_TARGET: &str = "x86_64-pc-windows-msvc";
 
 /// Rust target names accepted by both the front-end and the per-crate wrapper.
 pub const FORGE_TARGETS: &[&str] = &[
@@ -136,10 +138,16 @@ pub const LINUX_MUSL_TARGETS: &[&str] = &[
 
 /// Accepted with `FORGE_EXPERIMENTAL_WINDOWS=1` only.
 pub const WINDOWS_GNU: &str = "x86_64-pc-windows-gnu";
+pub const WINDOWS_MSVC: &str = "x86_64-pc-windows-msvc";
 pub const WINDOWS_OPT_IN: &str = "enable the experimental x64 Windows backend with FORGE_EXPERIMENTAL_WINDOWS=1";
 
+pub fn is_experimental_windows(target: &str) -> bool {
+    matches!(target, WINDOWS_GNU | WINDOWS_MSVC)
+}
+
 pub fn supported_target(target: &str) -> bool {
-    FORGE_TARGETS.contains(&target) || (target == WINDOWS_GNU && std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() == Ok("1"))
+    FORGE_TARGETS.contains(&target)
+        || (is_experimental_windows(target) && std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() == Ok("1"))
 }
 
 /// What the `forge` front-end decided, passed through the environment.
@@ -1070,7 +1078,10 @@ fn mentioned_files<'a>(value: &'a str, cwd: &'a Path) -> impl Iterator<Item = Pa
     value
         .split([',', '='])
         .flat_map(|piece| piece.split_whitespace().chain(piece.contains(char::is_whitespace).then_some(piece)))
-        .flat_map(|piece| [Some(piece), piece.strip_prefix("-T"), piece.strip_prefix("-L")])
+        .flat_map(|piece| {
+            let def = piece.get(..5).filter(|p| p.eq_ignore_ascii_case("/def:") || p.eq_ignore_ascii_case("-def:")).map(|_| &piece[5..]);
+            [Some(piece), piece.strip_prefix("-T"), piece.strip_prefix("-L"), def]
+        })
         .flatten()
         .filter(|piece| piece.contains(['/', '.']) && !piece.starts_with('-'))
         .map(move |p| cwd.join(p))
@@ -1860,8 +1871,21 @@ pub fn run_rustdoc(rustdoc: &OsStr, args: &[OsString]) -> i32 {
 ///
 /// None of this is in the key: it is how the same link is run.
 fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<String>) -> Option<String> {
+    if !inv.is_link() {
+        return None;
+    }
+    // Whoever names a linker, or its flavor, decides.
+    let chosen = has_explicit_linker(inv.hashed.iter().copied());
+    // Cross-linking x86_64-pc-windows-msvc from a non-Windows host uses rustc's
+    // bundled `rust-lld` (`lld-link` flavor) when no linker was specified.
+    if !cfg!(windows) && inv.target == Some(WINDOWS_MSVC) {
+        if !chosen {
+            extra.push("-Clinker=rust-lld".to_string());
+        }
+        return None;
+    }
     let mac = cfg!(target_os = "macos") && inv.target.is_none_or(|t| t.ends_with("-apple-darwin"));
-    if !mac || !inv.is_link() {
+    if !mac {
         return None;
     }
     let host_only = inv.crate_name.starts_with("build_script_") || inv.crate_types.contains(&"proc-macro");
@@ -1873,8 +1897,6 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
     let answers = fs::read_to_string(link_tools_file(ctx.session.as_deref()?)).ok()?;
     let mut answers = answers.lines().map(|l| Some(l.to_string()).filter(|l| l.starts_with('/')));
     let (cc, sdk) = (answers.next().flatten(), answers.next().flatten());
-    // Whoever names a linker, or its flavor, decides.
-    let chosen = has_explicit_linker(inv.hashed.iter().copied());
     if let (Some(cc), false) = (cc, chosen) {
         extra.push(format!("-Clinker={cc}"));
     }
@@ -4031,6 +4053,9 @@ mod tests {
         assert!(!parse_invocation(&base).unwrap().uses_forge(&cross));
         assert!(!forge(&format!("{base} --target wasm32-wasip1")));
         assert!(forge(&format!("{base} --target aarch64-apple-darwin")));
+        assert!(is_experimental_windows("x86_64-pc-windows-gnu"));
+        assert!(is_experimental_windows("x86_64-pc-windows-msvc"));
+        assert!(!is_experimental_windows("aarch64-apple-darwin"));
         assert!(!forge(&base.replace("dep-info,metadata,link", "dep-info,metadata")), "check builds generate no code");
     }
 
@@ -4346,6 +4371,12 @@ mod tests {
         differs("a linker script", f.key_of(&linked));
         fs::write(&script, "SECTIONS { . = 0x1000; }").unwrap();
         differs("the linker script's content", f.key_of(&linked));
+        let def = f.dir.join("exports.def");
+        fs::write(&def, "EXPORTS\n  foo\n").unwrap();
+        let msvc_def = format!("{base} -C link-arg=/DEF:{}", def.display());
+        differs("an MSVC module-definition file", f.key_of(&msvc_def));
+        fs::write(&def, "EXPORTS\n  foo\n  bar\n").unwrap();
+        differs("the module-definition file's content", f.key_of(&msvc_def));
 
         // Build-script output is keyed by content.
         let out = f.dir.join("proj/target/release/build/foo-1/out");
@@ -4937,6 +4968,10 @@ mod tests {
         // The user's linker stays, and so does another target's.
         assert_eq!(step(&f, &(bin.clone() + " -C linker=/my/ld")), (String::new(), sdk.clone()));
         assert_eq!(step(&f, &(bin.clone() + " --target aarch64-unknown-linux-gnu")), (String::new(), None));
+        // Cross-linking x86_64-pc-windows-msvc uses rust-lld unless a linker is chosen.
+        assert_eq!(step(&f, &(bin.clone() + " --target x86_64-pc-windows-msvc")), ("-Clinker=rust-lld".to_string(), None));
+        assert_eq!(step(&f, &(lib.clone() + " --target x86_64-pc-windows-msvc")), (String::new(), None));
+        assert_eq!(step(&f, &(bin.clone() + " --target x86_64-pc-windows-msvc -C linker=lld-link")), (String::new(), None));
         // An answer that is not a path is no answer.
         fs::write(link_tools_file(&session), "\n/sdks/MacOSX.sdk\n").unwrap();
         assert_eq!(step(&f, &bin), (String::new(), sdk));

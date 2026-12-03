@@ -238,10 +238,10 @@ fn store_check(root: &Path) -> Check {
     }
 }
 
-/// Windows GNU hosts: the backend is opt-in there.
+/// Windows x64 hosts: the backend is opt-in there.
 fn windows(host: &str, enabled: bool) -> Option<Check> {
     const WHAT: &str = "windows";
-    (host == wrapper::WINDOWS_GNU).then(|| {
+    wrapper::is_experimental_windows(host).then(|| {
         if enabled {
             return Check::new(Level::Pass, WHAT, "FORGE_EXPERIMENTAL_WINDOWS=1");
         }
@@ -296,11 +296,13 @@ mod tests {
     }
 
     #[test]
-    fn windows_gnu_hosts_are_told_to_opt_in() {
-        let off = windows("x86_64-pc-windows-gnu", false).unwrap();
-        assert_eq!(off.level, Level::Fail);
-        assert!(off.to_string().contains("FORGE_EXPERIMENTAL_WINDOWS=1"), "{off}");
-        assert_eq!(windows("x86_64-pc-windows-gnu", true).unwrap().level, Level::Pass);
+    fn windows_x64_hosts_are_told_to_opt_in() {
+        for host in ["x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc"] {
+            let off = windows(host, false).unwrap();
+            assert_eq!(off.level, Level::Fail);
+            assert!(off.to_string().contains("FORGE_EXPERIMENTAL_WINDOWS=1"), "{off}");
+            assert_eq!(windows(host, true).unwrap().level, Level::Pass);
+        }
         assert!(windows("aarch64-apple-darwin", true).is_none() && windows("aarch64-apple-darwin", false).is_none());
     }
 
