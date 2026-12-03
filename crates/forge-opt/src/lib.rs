@@ -349,6 +349,7 @@ struct PipelineStep {
     vectorizer: bool,
     shares_alias: bool,
     adds_memop: bool,
+    invalidates_flags: bool,
     may_drop_loop: bool,
     idempotent: bool,
     is_dce: bool,
@@ -564,8 +565,9 @@ pub(crate) fn options() -> &'static Options {
                 vectorizer: VECTORIZERS.contains(&name),
                 shares_alias: alias::SHARING.contains(&name),
                 adds_memop: matches!(name, "loop_idiom" | "append_copy"),
+                invalidates_flags: name == "instcombine",
                 may_drop_loop: matches!(name, "cfg_simplify" | "deadloop" | "unroll" | "loop_idiom" | "loop_vectorize" | "rewalk"),
-                idempotent: matches!(name, "dce" | "cfg_simplify" | "sroa" | "dse" | "instcombine"),
+                idempotent: matches!(name, "dce" | "cfg_simplify" | "sroa" | "instcombine"),
                 is_dce: name == "dce",
                 is_cse: name == "cse",
                 is_loop_xform: matches!(name, "unroll" | "loop_idiom" | "loop_vectorize" | "runroll"),
@@ -803,7 +805,10 @@ fn run_pipeline(
                 stage_d_changed = true;
             }
             alias::share(false);
-            if let Some(fl) = &mut cached_flags {
+            if step.invalidates_flags {
+                // Devirtualization can expose direct allocator or memcmp calls.
+                cached_flags = None;
+            } else if let Some(fl) = &mut cached_flags {
                 if step.adds_memop {
                     fl.0 |= FuncFlags::MEMOP | FuncFlags::STORE;
                 }

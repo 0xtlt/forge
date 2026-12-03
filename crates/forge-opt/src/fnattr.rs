@@ -583,8 +583,13 @@ fn effects(
 /// that body reports whatever is assumed of its callees, and the callers'
 /// summaries follow.
 ///
-/// Returns `None` if the work limit is hit (the caller keeps what it has).
+/// If parallel initialization leads to too many visits, restart with the
+/// serial callee-first order. Both orders converge to the same fixpoint.
 pub fn solve_module(bodies: &[Option<Function>], decls: &ModuleDecls) -> Option<Summaries> {
+    solve_module_with_threads(bodies, decls, forge_ir::threads::limit())
+}
+
+fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, thread_limit: usize) -> Option<Summaries> {
     let n = decls.funcs.len();
     let all = (1u32 << MAX_ARGS) - 1;
     let top = Summary { no_write: true, ret_fresh: false, nocapture: all, readonly: all };
@@ -601,7 +606,7 @@ pub fn solve_module(bodies: &[Option<Function>], decls: &ModuleDecls) -> Option<
     let mut callees: Vec<Vec<u32>> = vec![Vec::new(); n];
     let defined: Vec<usize> = (0..n).filter(|&i| bodies.get(i).is_some_and(|b| b.is_some())).collect();
     let nd = defined.len();
-    let threads = forge_ir::threads::limit().min(nd / 32 + 1);
+    let threads = thread_limit.min(nd / 32 + 1);
     let mut queued = BitSet::new(n);
     let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
     if threads <= 1 {
@@ -711,10 +716,12 @@ pub fn solve_module(bodies: &[Option<Function>], decls: &ModuleDecls) -> Option<
     while let Some(fi) = queue.pop_front() {
         let fi = fi as usize;
         queued.remove(fi);
-        if budget == 0 {
-            return None;
+        if threads > 1 {
+            if budget == 0 {
+                return solve_module_with_threads(bodies, decls, 1);
+            }
+            budget -= 1;
         }
-        budget -= 1;
         let body = bodies[fi].as_ref().unwrap();
         let old = cur[fi];
         let paths = if decls.unwind { EffectPaths::new(body, &quiet) } else { None };

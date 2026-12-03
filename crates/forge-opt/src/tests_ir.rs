@@ -10154,6 +10154,27 @@ block0(p: i64, q: i64):
     }
 }
 
+#[test]
+fn repeated_dse_merges_lane_stores_after_removing_a_store_back() {
+    let mut m = parse(r#"
+func @f(i64, v128) export {
+block0(p: i64, v: v128):
+  old = load.i64 p+16
+  lo = extractlane.i64x2 v, 0
+  hi = extractlane.i64x2 v, 1
+  store lo, p
+  store old, p+16
+  store hi, p+8
+  return
+}
+"#);
+    let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+    let f = m.bodies.iter_mut().flatten().next().unwrap();
+    run_passes(&["dse", "dse"], f, &cx);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "store "), 1, "{t}");
+}
+
 /// `(n == 0 ? 5 : y) == 3` is `n != 0 && y == 3`: the select's condition
 /// becomes `n` itself, a byte that is not 0 or 1, and anding it with the
 /// compare would test its low bit only.

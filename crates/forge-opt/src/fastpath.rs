@@ -687,7 +687,7 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, max_cost: usize, win64: 
         return false;
     }
     let show_stats = stats();
-    let analyze_one = |k: usize| -> Option<(Option<Function>, Plan)> {
+    let analyze_one = |k: usize| {
         let f = m.bodies[k].as_ref().unwrap();
         let mut p = plan(f, max_cost, win64);
         let mut replacement = None;
@@ -701,23 +701,14 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, max_cost: usize, win64: 
                 p = Ok(q);
             }
         }
-        match p {
-            Ok(p) => Some((replacement, p)),
-            Err(why) => {
-                if show_stats {
-                    eprintln!("fastpath: {} left alone: {why}", f.name);
-                }
-                None
-            }
-        }
+        p.map(|p| (replacement, p))
     };
     let n = candidates.len();
     let threads = forge_ir::threads::limit().min(n / 16 + 1);
-    let plans: Vec<Option<(Option<Function>, Plan)>> = if threads <= 1 {
+    let plans: Vec<_> = if threads <= 1 {
         candidates.iter().map(|&k| analyze_one(k)).collect()
     } else {
-        let out: Vec<std::sync::Mutex<Option<(Option<Function>, Plan)>>> =
-            (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+        let out: Vec<_> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         forge_ir::threads::run(threads, || {
             loop {
@@ -725,18 +716,25 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, max_cost: usize, win64: 
                 if i >= n {
                     break;
                 }
-                if let Some(res) = analyze_one(candidates[i]) {
-                    *out[i].lock().unwrap() = Some(res);
-                }
+                let result = analyze_one(candidates[i]);
+                *out[i].lock().unwrap() = Some(result);
             }
         });
-        out.into_iter().map(|slot| slot.into_inner().unwrap()).collect()
+        out.into_iter().map(|slot| slot.into_inner().unwrap().unwrap()).collect()
     };
 
     // Materialize split pairs in deterministic FuncId order.
     let mut work: Vec<(usize, FuncId, Function, Function, bool)> = Vec::new();
     for (k, planned) in candidates.into_iter().zip(plans) {
-        let Some((replacement, p)) = planned else { continue };
+        let (replacement, p) = match planned {
+            Ok(plan) => plan,
+            Err(why) => {
+                if show_stats {
+                    eprintln!("fastpath: {} left alone: {why}", m.bodies[k].as_ref().unwrap().name);
+                }
+                continue;
+            }
+        };
         let id = FuncId::new(k);
         let name = format!("{}.slow", m.decls.func(id).name);
         if m.decls.func_by_name(&name).is_some() {
