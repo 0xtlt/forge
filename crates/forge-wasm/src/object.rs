@@ -25,6 +25,7 @@ const WASM_SYM_BINDING_WEAK: u32 = 0x01;
 const WASM_SYM_BINDING_LOCAL: u32 = 0x02;
 const WASM_SYM_VISIBILITY_HIDDEN: u32 = 0x04;
 const WASM_SYM_UNDEFINED: u32 = 0x10;
+const WASM_SYM_EXPLICIT_NAME: u32 = 0x40;
 const WASM_SYM_NO_STRIP: u32 = 0x80;
 
 // Relocation types.
@@ -80,6 +81,9 @@ pub fn write(
     decls: &ModuleDecls,
     funcs: &[(FuncId, CompiledFunction)],
 ) -> Result<Vec<u8>, String> {
+    if !decls.ptr_32 {
+        return Err("wasm32 requires 32-bit module pointers".into());
+    }
     // 1. Scan functions & data to determine needed imports, features, and address-taken functions.
     let mut defined_func_pos: FxHashMap<FuncId, usize> = FxHashMap::default();
     for (i, &(fid, _)) in funcs.iter().enumerate() {
@@ -175,7 +179,7 @@ pub fn write(
     };
 
     // 3. Assign Wasm function indices: imported functions first, then defined functions.
-    let mut imported_funcs: Vec<(String, u32, u32)> = Vec::new(); // (name, type_idx, sym_flags)
+    let mut imported_funcs: Vec<(&str, &str, u32)> = Vec::new(); // (module, import name, type index)
     let mut func_wasm_idx: FxHashMap<FuncId, u32> = FxHashMap::default();
     let mut libcall_wasm_idx: FxHashMap<LibCall, u32> = FxHashMap::default();
 
@@ -184,29 +188,30 @@ pub fn write(
             continue;
         }
         let fdecl = decls.func(fid);
-        let tidx = intern_type(lower_sig(&fdecl.sig).wasm_type);
+        let tidx = intern_type(lower_sig(&fdecl.sig).map_err(|e| e.to_string())?.wasm_type);
         let widx = imported_funcs.len() as u32;
         func_wasm_idx.insert(fid, widx);
-        let flags = linkage_flags(fdecl.linkage) | WASM_SYM_UNDEFINED;
-        imported_funcs.push((fdecl.name.clone(), tidx, flags));
+        let (module, name) = fdecl.wasm_import.as_ref()
+            .map_or(("env", fdecl.name.as_str()), |import| (import.module.as_str(), import.name.as_str()));
+        imported_funcs.push((module, name, tidx));
     }
     for &lc in &ref_libcalls {
-        let tidx = intern_type(lower_sig(&libcall_sig(lc)).wasm_type);
+        let tidx = intern_type(lower_sig(&libcall_sig(lc)).map_err(|e| e.to_string())?.wasm_type);
         let widx = imported_funcs.len() as u32;
         libcall_wasm_idx.insert(lc, widx);
-        imported_funcs.push((lc.symbol_name().to_string(), tidx, WASM_SYM_UNDEFINED));
+        imported_funcs.push(("env", lc.symbol_name(), tidx));
     }
 
     let num_imported_funcs = imported_funcs.len() as u32;
     let mut defined_func_types: Vec<u32> = Vec::with_capacity(funcs.len());
     for (i, &(fid, ref cf)) in funcs.iter().enumerate() {
         let fdecl = decls.func(fid);
-        let tidx = intern_type(lower_sig(&fdecl.sig).wasm_type);
+        let tidx = intern_type(lower_sig(&fdecl.sig).map_err(|e| e.to_string())?.wasm_type);
         defined_func_types.push(tidx);
         func_wasm_idx.insert(fid, num_imported_funcs + i as u32);
         if let UnwindInfo::Wasm { indirect_sigs, .. } = &cf.unwind {
             for sig in indirect_sigs {
-                intern_type(lower_sig(sig).wasm_type);
+                intern_type(lower_sig(sig).map_err(|e| e.to_string())?.wasm_type);
             }
         }
     }
@@ -265,11 +270,13 @@ pub fn write(
         let widx = func_wasm_idx[&fid];
         let sidx = syms.len() as u32;
         func_sym_idx.insert(fid, sidx);
-        syms.push(SymEntry::Func {
-            flags: linkage_flags(fdecl.linkage) | WASM_SYM_UNDEFINED,
-            wasm_index: widx,
-            name: None, // matches import field name
-        });
+        let (explicit_flag, name) = if fdecl.wasm_import.is_some() {
+            (WASM_SYM_EXPLICIT_NAME, Some(fdecl.name.clone()))
+        } else {
+            (0, None)
+        };
+        let flags = linkage_flags(fdecl.linkage) | WASM_SYM_UNDEFINED | explicit_flag;
+        syms.push(SymEntry::Func { flags, wasm_index: widx, name });
     }
     // Imported libcalls.
     for &lc in &ref_libcalls {
@@ -376,11 +383,11 @@ pub fn write(
         uleb32(&mut import_payload, (addr_taken_funcs.len() as u32) + 1);
     }
 
-    for (name, tidx, _) in &imported_funcs {
-        write_str(&mut import_payload, "env");
+    for (module, name, tidx) in imported_funcs {
+        write_str(&mut import_payload, module);
         write_str(&mut import_payload, name);
         import_payload.push(0x00); // func
-        uleb32(&mut import_payload, *tidx);
+        uleb32(&mut import_payload, tidx);
     }
 
     // 8. Encode Function section (id = 3).
@@ -489,7 +496,7 @@ pub fn write(
                             return Err(format!("unexpected type reloc target {:?}", r.target));
                         };
                         let sig = &indirect_sigs[sig_local_idx as usize];
-                        let tidx = type_map[&lower_sig(sig).wasm_type];
+                        let tidx = type_map[&lower_sig(sig).map_err(|e| e.to_string())?.wasm_type];
                         patch_uleb32_padded5(&mut code_payload, abs_off, tidx);
                         code_relocs.push(WasmReloc {
                             kind: R_WASM_TYPE_INDEX_LEB,
@@ -560,6 +567,9 @@ pub fn write(
                         });
                     }
                     Symbol::Func(fid) => {
+                        if rel.addend != 0 {
+                            return Err(format!("wasm32 function-pointer relocation in `{}` has nonzero addend {}", d.name, rel.addend));
+                        }
                         let sidx = func_sym_idx[&fid];
                         let elem_slot = addr_taken_map[&fid];
                         data_payload[abs_off..abs_off + 4].copy_from_slice(&elem_slot.to_le_bytes());
@@ -689,7 +699,6 @@ pub fn write(
     let mut features: Vec<&str> = vec![
         "bulk-memory",
         "call-indirect-overlong",
-        "multivalue",
         "mutable-globals",
         "nontrapping-fptoint",
         "reference-types",
@@ -699,7 +708,12 @@ pub fn write(
         features.push("simd128");
     }
     let mut tf = Vec::new();
-    uleb32(&mut tf, features.len() as u32);
+    uleb32(&mut tf, features.len() as u32 + 2);
+    // Forge lowers atomics to ordinary memory operations on wasm32.
+    for feature in ["atomics", "shared-mem"] {
+        tf.push(b'-');
+        write_str(&mut tf, feature);
+    }
     for feat in features {
         tf.push(b'+');
         write_str(&mut tf, feat);

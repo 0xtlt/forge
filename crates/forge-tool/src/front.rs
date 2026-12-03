@@ -312,7 +312,7 @@ fn doctest_flags(encoded: Option<&str>, plain: Option<&str>, in_config: bool, pl
 }
 
 /// Drop the backend flag Forge added if this rustdoc invocation unwinds
-/// for MSVC. Cargo's rustdoc flags apply to every selected target.
+/// for MSVC or wasm32. Cargo's rustdoc flags apply to every selected target.
 pub(super) fn gate_doctest_backend(args: &mut Vec<OsString>, backend_flag: &OsStr, host: &str) {
     let mut target = host;
     let mut panic_abort = false;
@@ -1741,6 +1741,10 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             }
             let msvc_target = targets.iter().map(String::as_str).chain(targets.is_empty().then_some(tc.host()))
                 .any(|t| t == crate::wrapper::WINDOWS_MSVC);
+            let wasm_target = targets.iter().any(|t| crate::wrapper::is_wasm32(t));
+            if wasm_target && (panic != "abort" || kind == Kind::Tests) {
+                note("wasm32 units without -Cpanic=abort use LLVM");
+            }
             if msvc_target && !parsed.unwind && (panic != "abort" || kind == Kind::Tests) {
                 note("x86_64-pc-windows-msvc unwinding is not supported by Forge yet: pass -Cpanic=abort (or --unwind)");
             }
@@ -1771,7 +1775,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 match doctest_flags(var("CARGO_ENCODED_RUSTDOCFLAGS").as_deref(), var("RUSTDOCFLAGS").as_deref(), in_config, &plugin.to_string_lossy()) {
                     Some((flags, added_backend)) => {
                         let mut forward_flags = true;
-                        if added_backend && msvc_target && !parsed.unwind {
+                        if added_backend && (wasm_target || (msvc_target && !parsed.unwind)) {
                             // LLVM doc tests need the native objects even
                             // when some libraries were built with panic=abort.
                             cmd.env("FORGE_LAZY_LIBS", "0");
@@ -2597,6 +2601,9 @@ mod tests {
         assert!(keeps_backend(gnu, &["--target=x86_64-pc-windows-msvc", "-Cpanic=abort"]));
         assert!(keeps_backend(msvc, &["-C", "panic=abort"]));
         assert!(!keeps_backend(msvc, &["-Cpanic=abort", "--codegen=panic=unwind"]));
+        assert!(!keeps_backend(gnu, &["--target=wasm32-unknown-unknown"]));
+        assert!(keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=abort"]));
+        assert!(!keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=abort", "--codegen=panic=unwind"]));
     }
 
     #[test]

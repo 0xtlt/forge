@@ -657,7 +657,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 parts.push(l.module);
             }
             let n = parts.len();
-            let mut m = crate::backend::ir::merge_modules(parts);
+            let mut m = crate::backend::ir::try_merge_modules(parts)?;
             if !crate::env_flag("FORGE_NO_CONST_MERGE") {
                 crate::backend::ir::merge_identical_consts(&mut m);
             }
@@ -1115,7 +1115,7 @@ impl WriteBackendMethods for ForgeDriver {
         asm_syms.sort();
         let asm: Vec<(String, String)> = parts.iter_mut().flat_map(|p| std::mem::take(&mut p.2)).collect();
         let (mut names, parts): (Vec<_>, Vec<_>) = parts.into_iter().map(|p| (p.0, p.1)).unzip();
-        let mut module = crate::backend::ir::merge_modules(parts);
+        let mut module = crate::backend::ir::try_merge_modules(parts).unwrap_or_else(|err| dcx.fatal(err));
         // Each CGU brought its own copy of the constants it mentions.
         if !crate::env_flag("FORGE_NO_CONST_MERGE") {
             crate::backend::ir::merge_identical_consts(&mut module);

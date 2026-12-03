@@ -439,3 +439,33 @@ fn composite_parameter_layout_survives_text_serialization() {
     let module = parse_module(&format!("decl @c{text} import\n")).unwrap();
     assert_eq!(crate::print::sig_to_string(&module.decls.funcs[0].sig), text);
 }
+
+#[test]
+fn rejects_mixed_pointer_widths_when_merging_and_decoding() {
+    let source = "func @f() export {\nblock0:\n  return\n}\n";
+    let narrow = parse_module(&format!("ptr32\n{source}")).unwrap();
+    let wide = parse_module(source).unwrap();
+    for parts in [vec![narrow.clone(), wide.clone()], vec![wide.clone(), narrow.clone()]] {
+        assert!(crate::try_merge_modules(parts).unwrap_err().contains("pointer widths"));
+    }
+    assert!(crate::try_merge_modules(vec![narrow.clone()]).unwrap().decls.ptr_32);
+    let mut broken = narrow;
+    broken.bodies[0].as_mut().unwrap().ptr_32 = false;
+    let payload = crate::sidecar::encode_wire_module(&broken).unwrap();
+    assert!(crate::sidecar::decode_wire_module(&payload).unwrap_err().to_string().contains("pointer widths"));
+
+    let legacy = crate::sidecar::encode_binary_module(&wide).unwrap();
+    let legacy = crate::sidecar::decode_binary_module(&legacy).unwrap();
+    assert!(!legacy.decls.ptr_32);
+    assert!(!legacy.bodies[0].as_ref().unwrap().ptr_32);
+}
+
+#[test]
+fn wire_function_decl_rejects_reserved_flag() {
+    let m = parse_module("decl @f() import\n").unwrap();
+    let mut bytes = Vec::new();
+    crate::wire::write_func_decl(&mut crate::wire::Writer::new(&mut bytes), &m.decls.funcs[0]);
+    assert!(crate::wire::read_func_decl(&mut crate::wire::Reader::new(&bytes)).is_ok());
+    *bytes.last_mut().unwrap() |= 0x40;
+    assert!(crate::wire::read_func_decl(&mut crate::wire::Reader::new(&bytes)).is_err());
+}

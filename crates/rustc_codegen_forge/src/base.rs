@@ -191,6 +191,16 @@ impl<'tcx> ModuleCx<'tcx> {
         let sig = crate::abi::sig_from_fn_abi(tcx, fn_abi);
         let id = self.module.declare_func(name, sig, linkage);
         let decl = &mut self.module.decls.funcs[id.index()];
+        if tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
+            let def_id = instance.def_id();
+            if linkage.is_definition() && attrs.target_features.iter().any(|f| f.name.as_str() == "atomics") {
+                tcx.dcx().fatal("rustc_codegen_forge: wasm32 +atomics requires LLVM; Forge only supports unshared memory");
+            }
+            if let Some(module) = tcx.wasm_import_module_map(def_id.krate).get(&def_id) {
+                let name = attrs.symbol_name.unwrap_or_else(|| tcx.item_name(def_id));
+                decl.wasm_import = Some(Box::new(forge_ir::WasmImport { module: module.clone(), name: name.to_string() }));
+            }
+        }
         use rustc_attr_ir::InlineAttr;
         decl.inline = match attrs.inline {
             InlineAttr::None => InlineHint::None,

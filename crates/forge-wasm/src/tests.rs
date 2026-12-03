@@ -278,13 +278,13 @@ fn leb128_roundtrips() {
 #[test]
 fn abi_sret_and_varargs_layouts() {
     // Single scalar return: no hidden sret.
-    let s1 = lower_sig(&Signature::new(&[Type::I32, Type::I64], &[Type::I32]));
+    let s1 = lower_sig(&Signature::new(&[Type::I32, Type::I64], &[Type::I32])).unwrap();
     assert!(s1.sret.is_none());
     assert_eq!(s1.wasm_type.params, vec![ValType::I32, ValType::I64]);
     assert_eq!(s1.wasm_type.results, vec![ValType::I32]);
 
     // i128 return: hidden sret at param 0, i128 params split to (i64, i64).
-    let s128 = lower_sig(&Signature::new(&[Type::I128], &[Type::I128]));
+    let s128 = lower_sig(&Signature::new(&[Type::I128], &[Type::I128])).unwrap();
     let sret = s128.sret.as_ref().expect("i128 needs hidden sret");
     assert_eq!(sret.size, 16);
     assert_eq!(sret.fields.as_slice(), &[(0, Type::I128)]);
@@ -292,18 +292,30 @@ fn abi_sret_and_varargs_layouts() {
     assert!(s128.wasm_type.results.is_empty());
 
     // Pair returns match LLVM wasm32 struct offsets.
-    let sp1 = lower_sig(&Signature::new(&[Type::I8, Type::I32], &[Type::I8, Type::I32]));
+    let sp1 = lower_sig(&Signature::new(&[Type::I8, Type::I32], &[Type::I8, Type::I32])).unwrap();
     let sret1 = sp1.sret.as_ref().unwrap();
     assert_eq!(sret1.fields.as_slice(), &[(0, Type::I8), (4, Type::I32)]);
     assert_eq!(sret1.size, 8);
 
-    let sp2 = lower_sig(&Signature::new(&[Type::I8, Type::I16], &[Type::I8, Type::I16]));
+    let sp2 = lower_sig(&Signature::new(&[Type::I8, Type::I16], &[Type::I8, Type::I16])).unwrap();
     let sret2 = sp2.sret.as_ref().unwrap();
     assert_eq!(sret2.fields.as_slice(), &[(0, Type::I8), (2, Type::I16)]);
     assert_eq!(sret2.size, 4);
+    for pair in [sp1, sp2] {
+        assert_eq!(pair.wasm_type.params, vec![ValType::I32; 3]);
+        assert!(pair.wasm_type.results.is_empty());
+    }
+
+    // C ABI aggregate returns already have an explicit return pointer.
+    let mut c = Signature::new(&[Type::I32, Type::I32, Type::I64], &[]);
+    c.params[0] = forge_ir::AbiParam::sret_for(Type::I32);
+    let c = lower_sig(&c).unwrap();
+    assert!(c.sret.is_none());
+    assert_eq!(c.wasm_type.params, vec![ValType::I32, ValType::I32, ValType::I64]);
+    assert!(c.wasm_type.results.is_empty());
 
     // Variadic layout aligns i64 to 8 bytes.
-    let (sz, align, offs) = varargs_layout(&[Type::I32, Type::I64, Type::I8]);
+    let (sz, align, offs) = varargs_layout(&[Type::I32, Type::I64, Type::I8]).unwrap();
     assert_eq!(align, 8);
     assert_eq!(offs.as_slice(), &[0, 8, 16]);
     assert_eq!(sz, 24);
@@ -573,26 +585,28 @@ fn i128_floats_stack_atomics_memops_switches_and_relocs() {
     assert!(parsed.features.contains(&"+nontrapping-fptoint".to_string()));
 }
 
+fn runtime_linker() -> Option<std::path::PathBuf> {
+    use std::process::Command;
+
+    let sysroot = Command::new("rustc").args(["--print", "sysroot"]).output().ok()?;
+    if !sysroot.status.success() || !Command::new("node").arg("--version").output().ok()?.status.success() {
+        return None;
+    }
+    let sysroot = String::from_utf8_lossy(&sysroot.stdout);
+    std::fs::read_dir(std::path::Path::new(sysroot.trim()).join("lib/rustlib"))
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path().join("bin/rust-lld"))
+        .find(|path| path.is_file())
+}
+
 /// Links a Forge-compiled Wasm object with `rust-lld` and executes it in `node`
 /// when both tools are installed, checking exact runtime results for irreducible
 /// loops, parallel-copy cycles, i128 arithmetic, float min/max/round, indirect
 /// calls, switches, and stack slots.
 #[test]
 fn runtime_execution_irreducible_and_primitives() {
-    let sysroot = match std::process::Command::new("rustc").args(["--print", "sysroot"]).output() {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        _ => return,
-    };
-    let host_lib = std::path::Path::new(&sysroot).join("lib/rustlib");
-    let rust_lld = std::fs::read_dir(&host_lib).ok().and_then(|rd| {
-        rd.flatten()
-            .map(|e| e.path().join("bin/rust-lld"))
-            .find(|p| p.is_file())
-    });
-    let Some(rust_lld) = rust_lld else { return };
-    if std::process::Command::new("node").arg("--version").output().is_err() {
-        return;
-    }
+    let Some(rust_lld) = runtime_linker() else { return };
 
     // Build a module with:
     // 1. `irred(c, n) -> i32`: irreducible two-entry loop
@@ -811,20 +825,7 @@ fn runtime_execution_irreducible_and_primitives() {
 
 #[test]
 fn runtime_i8_i16_i128_sparse_switch_stack_and_atomics() {
-    let sysroot = match std::process::Command::new("rustc").args(["--print", "sysroot"]).output() {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        _ => return,
-    };
-    let host_lib = std::path::Path::new(&sysroot).join("lib/rustlib");
-    let rust_lld = std::fs::read_dir(&host_lib).ok().and_then(|rd| {
-        rd.flatten()
-            .map(|e| e.path().join("bin/rust-lld"))
-            .find(|p| p.is_file())
-    });
-    let Some(rust_lld) = rust_lld else { return };
-    if std::process::Command::new("node").arg("--version").output().is_err() {
-        return;
-    }
+    let Some(rust_lld) = runtime_linker() else { return };
 
     let mut m = new_ptr32_module();
     let mut ssa = SsaState::default();
@@ -1025,7 +1026,237 @@ block0:
     let reparsed = forge_ir::parse::parse_module(&printed).expect("reparse ptr32 failed");
     assert!(reparsed.decls.ptr_32);
     forge_ir::verify::verify_module(&reparsed).expect("verify reparsed ptr32 failed");
-    let obj = compile_wasm_module(&reparsed);
-    let parsed = validate_wasm_object(&obj);
-    assert_eq!(parsed.seg_count, 1);
+    let bytes = forge_ir::sidecar::encode_wire_module(&reparsed).unwrap();
+    let decoded = forge_ir::sidecar::decode_wire_module(&bytes).unwrap();
+    assert!(decoded.decls.ptr_32);
+    assert!(decoded.defined_funcs().all(|(_, f)| f.ptr_32));
+    assert_eq!(decoded.to_string(), printed);
+    let obj = compile_wasm_module(&decoded);
+    assert_eq!(validate_wasm_object(&obj).seg_count, 1);
+}
+
+#[test]
+fn explicit_host_import_survives_text_wire_and_object_output() {
+    let ir = r#"
+ptr32
+decl @linked_name(i32) -> i32 import wasmimport "host-api" "host_field"
+func @call_host(i32) -> i32 export {
+block0(x: i32):
+  y = call @linked_name(x)
+  return y
+}
+"#;
+    let m = forge_ir::parse::parse_module(ir).unwrap();
+    let m = forge_ir::parse::parse_module(&m.to_string()).unwrap();
+    let bytes = forge_ir::sidecar::encode_wire_module(&m).unwrap();
+    let m = forge_ir::sidecar::decode_wire_module(&bytes).unwrap();
+    let other = forge_ir::parse::parse_module("ptr32\ndecl @linked_name(i32) -> i32 import\n").unwrap();
+    let m = forge_ir::try_merge_modules(vec![other, m]).unwrap();
+    let f = m.decls.func_by_name("linked_name").unwrap();
+    assert_eq!(m.decls.func(f).wasm_import.as_deref(), Some(&forge_ir::WasmImport {
+        module: "host-api".to_owned(),
+        name: "host_field".to_owned(),
+    }));
+    let obj = compile_wasm_module(&m);
+    let import = b"\x08host-api\x0ahost_field\x00";
+    assert!(obj.windows(import.len()).any(|bytes| bytes == import));
+    let symbol = b"\x00\x50\x00\x0blinked_name"; // function, undefined + explicit name, index 0
+    assert!(obj.windows(symbol.len()).any(|bytes| bytes == symbol));
+    let features = validate_wasm_object(&obj).features;
+    assert!(features.iter().any(|f| f == "-atomics"));
+    assert!(features.iter().any(|f| f == "-shared-mem"));
+}
+
+#[test]
+fn wasm_rejects_function_pointer_data_relocs_with_addends() {
+    let m = forge_ir::parse::parse_module(r#"
+ptr32
+decl @target() import
+data @ptr export rodata align 4 = "\00\00\00\00" reloc 0 @target+1
+"#).unwrap();
+    let triple = Triple::parse("wasm32-unknown-unknown").unwrap();
+    let error = object::write(&triple, &m.decls, &[]).unwrap_err();
+    assert!(error.contains("function-pointer relocation") && error.contains("nonzero addend 1"), "{error}");
+}
+
+#[test]
+fn wasm_rejects_mismatched_pointer_widths() {
+    let mut m = forge_ir::parse::parse_module("ptr32\nfunc @f() export {\nblock0:\n  return\n}\n").unwrap();
+    let mut f = m.bodies[0].take().unwrap();
+    f.ptr_32 = false;
+    assert!(crate::lower::compile_function(&m.decls, &f).unwrap_err().to_string().contains("32-bit pointers"));
+    f.ptr_32 = true;
+    m.decls.ptr_32 = false;
+    assert!(crate::lower::compile_function(&m.decls, &f).unwrap_err().to_string().contains("32-bit pointers"));
+}
+
+#[test]
+fn wasm_checks_stack_frame_size_and_alignment() {
+    let ir = "ptr32\nfunc @f() -> i32 export {\n  ss0 = slot SIZE align ALIGN\nblock0:\n  p = stack_addr ss0\n  return p\n}\n";
+    for (size, align, error) in [
+        ("0", "16", None),
+        ("0", "32", Some("alignment 32")),
+        ("4294967295", "16", Some("stack frame exceeds")),
+    ] {
+        let m = forge_ir::parse::parse_module(&ir.replace("SIZE", size).replace("ALIGN", align)).unwrap();
+        let result = crate::lower::compile_function(&m.decls, m.bodies[0].as_ref().unwrap());
+        if let Some(error) = error {
+            let actual = result.unwrap_err().to_string();
+            assert!(actual.contains(error), "{actual}");
+        } else {
+            assert!(matches!(result.unwrap().unwind, forge_codegen::UnwindInfo::Wasm { uses_stack_pointer: true, .. }));
+        }
+    }
+}
+
+#[test]
+fn wasm_rejects_byval_calls_and_f16_comparisons() {
+    let ir = r#"
+ptr32
+decl @write(i32 byval 4 4) import
+func @f(i32) export {
+block0(p: i32):
+  call @write(p)
+  return
+}
+"#;
+    let m = forge_ir::parse::parse_module(ir).unwrap();
+    let error = crate::lower::compile_function(&m.decls, m.bodies[1].as_ref().unwrap()).unwrap_err().to_string();
+    assert!(error.contains("ByVal"), "{error}");
+
+    for cc in ["ord", "uno"] {
+        let ir = format!("ptr32\nfunc @f(f16, f16) -> i8 export {{\nblock0(a: f16, b: f16):\n  r = fcmp {cc} a, b\n  return r\n}}\n");
+        let m = forge_ir::parse::parse_module(&ir).unwrap();
+        let error = crate::lower::compile_function(&m.decls, m.bodies[0].as_ref().unwrap()).unwrap_err().to_string();
+        assert!(error.contains("fcmp") && error.contains("f16"), "{error}");
+    }
+}
+
+fn sparse_switch_chain_ir() -> String {
+    use std::fmt::Write as _;
+    let mut ir = String::from("func @switch_chain(i32) -> i32 export {\nblock0(x: i32):\n");
+    for i in 0..10 {
+        if i > 0 {
+            writeln!(ir, "block{i}:").unwrap();
+        }
+        let next = i + 1;
+        writeln!(ir, "  switch x, block{next} [1000: block11, 2000: block11, 3000: block11, 4000: block11, \
+            5000: block11, 6000: block11, 7000: block11, 8000: block11]").unwrap();
+    }
+    ir.push_str("block10:\n  miss = iconst.i32 -1\n  return miss\nblock11:\n  hit = iconst.i32 1\n  return hit\n}\n");
+    ir
+}
+
+#[test]
+fn sparse_switch_chain_has_linear_code_size() {
+    let m = forge_ir::parse::parse_module(&format!("ptr32\n{}", sparse_switch_chain_ir())).unwrap();
+    let f = m.bodies[0].as_ref().unwrap();
+    let compiled = crate::lower::compile_function(&m.decls, f).unwrap();
+    assert!(compiled.code.len() < 2048, "{} bytes", compiled.code.len());
+}
+
+#[test]
+fn runtime_wrapping_offsets_switch_keys_host_import_and_simd_minmax() {
+    use std::fmt::Write as _;
+    use std::process::Command;
+
+    let mut ir = String::from(r#"
+ptr32
+decl @host_symbol(i32) -> i32 import wasmimport "host" "increment"
+func @wrapped_store(i32, i32) export {
+block0(p: i32, x: i32):
+  store x, p+8
+  return
+}
+func @wrapped_load(i32) -> i32 export {
+block0(p: i32):
+  r = load.i32 p+8
+  return r
+}
+func @wide_key(i32) -> i32 export {
+block0(x: i32):
+  switch x, block1 [4294967296: block2, 4294967295: block2]
+block1:
+  miss = iconst.i32 0
+  return miss
+block2:
+  hit = iconst.i32 1
+  return hit
+}
+func @host_call(i32) -> i32 export {
+block0(x: i32):
+  r = call @host_symbol(x)
+  return r
+}
+"#);
+    ir.push_str(&sparse_switch_chain_ir());
+    for (shape, ty) in [("f32x4", "f32"), ("f64x2", "f64")] {
+        for op in ["fmin", "fmax"] {
+            writeln!(ir, r#"
+func @{op}_{ty}({ty}, {ty}, i8) -> {ty} export {{
+block0(a: {ty}, b: {ty}, lane: i8):
+  va = splat.{shape} a
+  vb = splat.{shape} b
+  mixed_a = insertlane.{shape} va, b, 1
+  mixed_b = insertlane.{shape} vb, a, 1
+  result = v{op}.{shape} mixed_a, mixed_b
+  lo = extractlane.{shape} result, 0
+  hi = extractlane.{shape} result, 1
+  r = select lane, hi, lo
+  return r
+}}
+"#).unwrap();
+        }
+    }
+    let m = forge_ir::parse::parse_module(&ir).unwrap();
+    let obj = compile_wasm_module(&m);
+
+    let Some(lld) = runtime_linker() else { return };
+    let tmp = std::env::temp_dir().join(format!("forge-wasm-regressions-{}", std::process::id()));
+    std::fs::create_dir(&tmp).unwrap();
+    let obj_path = tmp.join("module.o");
+    let wasm_path = tmp.join("module.wasm");
+    std::fs::write(&obj_path, obj).unwrap();
+    let link = Command::new(lld).args(["-flavor", "wasm", "--no-entry", "--export-all", "--export-memory"])
+        .arg(&obj_path).arg("-o").arg(&wasm_path).output().unwrap();
+    if !link.status.success() {
+        std::fs::remove_dir_all(&tmp).unwrap();
+        panic!("rust-lld failed: {}", String::from_utf8_lossy(&link.stderr));
+    }
+    let js = r#"
+        const assert = require("node:assert/strict");
+        const bytes = require("node:fs").readFileSync(process.argv[1]);
+        const mod = new WebAssembly.Module(bytes);
+        assert.deepEqual(WebAssembly.Module.imports(mod), [
+            { module: "host", name: "increment", kind: "function" }
+        ]);
+        const e = new WebAssembly.Instance(mod, { host: { increment: x => x + 1 } }).exports;
+        const memory = new DataView(e.memory.buffer);
+        e.wrapped_store(-4, 17);
+        assert.equal(memory.getInt32(4, true), 17);
+        memory.setInt32(4, 42, true);
+        assert.equal(e.wrapped_load(-4), 42);
+        assert.equal(e.wide_key(0), 0);
+        assert.equal(e.wide_key(-1), 1);
+        assert.equal(e.switch_chain(0), -1);
+        assert.equal(e.switch_chain(6000), 1);
+        assert.equal(e.host_call(41), 42);
+        for (const ty of ["f32", "f64"]) {
+            const min = e["fmin_" + ty];
+            const max = e["fmax_" + ty];
+            for (const lane of [0, 1]) {
+                assert.equal(min(NaN, 3, lane), 3);
+                assert.equal(max(NaN, 3, lane), 3);
+                assert.equal(min(7, 3, lane), 3);
+                assert.equal(max(7, 3, lane), 7);
+                assert.equal(min(0, -0, lane), -0);
+                assert.equal(max(0, -0, lane), 0);
+                assert.ok(Number.isNaN(min(NaN, NaN, lane)));
+                assert.ok(Number.isNaN(max(NaN, NaN, lane)));
+            }
+        }
+    "#;
+    let run = Command::new("node").args(["-e", js]).arg(&wasm_path).output().unwrap();
+    std::fs::remove_dir_all(&tmp).unwrap();
+    assert!(run.status.success(), "node failed: {}", String::from_utf8_lossy(&run.stderr));
 }

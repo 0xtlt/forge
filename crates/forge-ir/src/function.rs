@@ -71,7 +71,7 @@ pub struct Function {
     pub name: String,
     pub sig: Signature,
     /// Whether pointers in this function are 32-bit (`Type::I32`) instead of 64-bit (`Type::I64`).
-    #[serde(default)]
+    #[serde(skip)]
     pub ptr_32: bool,
     /// Per-function AArch64 FP16 capability; None uses the ISA baseline.
     pub aarch64_fp16: Option<bool>,

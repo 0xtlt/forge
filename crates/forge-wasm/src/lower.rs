@@ -2,12 +2,12 @@
 
 use forge_codegen::{CodegenError, CompiledFunction, LibCall, Reloc, RelocKind, RelocTarget, UnwindInfo};
 use forge_ir::{
-    ArgExt, AtomicRmwOp, BinaryOp, Block, BlockCall, FloatCC, Function, Inst, InstData, IntCC, MemFlags,
+    ArgExt, ArgPurpose, AtomicRmwOp, BinaryOp, Block, BlockCall, FloatCC, Function, Inst, InstData, IntCC, MemFlags,
     MemOpKind, ModuleDecls, OverflowOp, Signature, Symbol, Type, UnaryOp, Value, VecShape,
 };
 use smallvec::SmallVec;
 
-use crate::abi::{WasmSig, align_up, ir_type_to_wasm, libcall_sig, lower_sig, varargs_layout};
+use crate::abi::{WasmSig, checked_align_up, ir_type_to_wasm, libcall_sig, lower_sig, varargs_layout};
 use crate::cfg::{CfgPlan, ReducibleInfo, analyze_cfg};
 use crate::encode::{ValType, op, sleb32, sleb32_padded5, sleb64, uleb32, uleb32_padded5};
 
@@ -77,8 +77,15 @@ struct LowerCx<'a> {
 }
 
 pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<CompiledFunction, CodegenError> {
+    if !decls.ptr_32 || !func.ptr_32 {
+        return Err(CodegenError::Invalid("wasm32 requires 32-bit pointers in the module and function".into()));
+    }
+    if decls.unwind {
+        return Err(CodegenError::Unsupported("wasm32 unwinding requires LLVM or -Cpanic=abort".into()));
+    }
+    check_byval(&func.sig)?;
     let entry = func.entry_block().ok_or_else(|| CodegenError::Invalid("function has no entry block".into()))?;
-    let wasm_sig = lower_sig(&func.sig);
+    let wasm_sig = lower_sig(&func.sig)?;
 
     let mut cx = LowerCx {
         decls,
@@ -105,7 +112,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         scratch_i64: SmallVec::new(),
     };
 
-    cx.layout_frame();
+    cx.layout_frame()?;
     cx.assign_locals(entry);
 
     // Emit shadow stack prologue if frame_size > 0.
@@ -184,16 +191,32 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     })
 }
 
+fn stack_frame_too_large() -> CodegenError {
+    CodegenError::Unsupported("wasm32 stack frame exceeds the 32-bit address space".into())
+}
+
+fn check_byval(sig: &Signature) -> Result<(), CodegenError> {
+    if sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. })) {
+        return Err(CodegenError::Unsupported("wasm32 ByVal parameters require a caller-side copy".into()));
+    }
+    Ok(())
+}
+
 impl<'a> LowerCx<'a> {
     // ------------------------------------------------------------------ frame & locals
 
-    fn layout_frame(&mut self) {
+    fn layout_frame(&mut self) -> Result<(), CodegenError> {
         let mut off = 0u32;
         for slot in &self.func.slots {
+            // The wasm32 ABI guarantees 16-byte stack alignment.
+            if slot.align > 16 {
+                return Err(CodegenError::Unsupported(format!("wasm32 stack slot alignment {} exceeds 16 bytes", slot.align)));
+            }
             let align = slot.align.max(1).next_power_of_two();
-            off = align_up(off, align);
+            off = checked_align_up(off, align).ok_or_else(stack_frame_too_large)?;
             self.slot_offsets.push(off);
-            off += slot.size;
+            // Even a zero-sized slot may have its address taken.
+            off = off.checked_add(slot.size.max(1)).ok_or_else(stack_frame_too_large)?;
         }
 
         // Compute maximum call scratch buffer size needed by any single call
@@ -204,13 +227,13 @@ impl<'a> LowerCx<'a> {
             match *self.func.inst(inst) {
                 InstData::Call { callee, args } => {
                     let sig = &self.decls.func(callee).sig;
-                    let (sz, al) = self.call_scratch_need(sig, self.func.list(args));
+                    let (sz, al) = self.call_scratch_need(sig, self.func.list(args))?;
                     max_call_scratch = max_call_scratch.max(sz);
                     max_call_align = max_call_align.max(al);
                 }
                 InstData::CallIndirect { sig, args, .. } => {
                     let s = &self.func.sigs[sig.index()];
-                    let (sz, al) = self.call_scratch_need(s, self.func.list(args));
+                    let (sz, al) = self.call_scratch_need(s, self.func.list(args))?;
                     max_call_scratch = max_call_scratch.max(sz);
                     max_call_align = max_call_align.max(al);
                 }
@@ -229,19 +252,18 @@ impl<'a> LowerCx<'a> {
         }
 
         if max_call_scratch > 0 {
-            off = align_up(off, max_call_align);
+            off = checked_align_up(off, max_call_align).ok_or_else(stack_frame_too_large)?;
             self.call_scratch_offset = off;
-            off += max_call_scratch;
+            off = off.checked_add(max_call_scratch).ok_or_else(stack_frame_too_large)?;
         }
 
-        if off > 0 {
-            // Wasm32 ABI requires 16-byte stack alignment (`-S128`).
-            self.frame_size = align_up(off, 16);
-        }
+        self.frame_size = checked_align_up(off, 16).ok_or_else(stack_frame_too_large)?;
+        Ok(())
     }
 
-    fn call_scratch_need(&self, sig: &Signature, args: &[Value]) -> (u32, u32) {
-        let wsig = lower_sig(sig);
+    fn call_scratch_need(&self, sig: &Signature, args: &[Value]) -> Result<(u32, u32), CodegenError> {
+        check_byval(sig)?;
+        let wsig = lower_sig(sig)?;
         let mut sz = 0u32;
         let mut al = 1u32;
         if let Some(ref sret) = wsig.sret {
@@ -255,11 +277,11 @@ impl<'a> LowerCx<'a> {
                 .iter()
                 .map(|&v| self.func.value_type(self.func.resolve(v)))
                 .collect();
-            let (va_sz, va_al, _) = varargs_layout(&va_tys);
+            let (va_sz, va_al, _) = varargs_layout(&va_tys).ok_or_else(stack_frame_too_large)?;
             al = al.max(va_al);
-            sz = align_up(sz, va_al) + va_sz;
+            sz = checked_align_up(sz, va_al).and_then(|off| off.checked_add(va_sz)).ok_or_else(stack_frame_too_large)?;
         }
-        (sz, al)
+        Ok((sz, al))
     }
 
     fn assign_locals(&mut self, entry: Block) {
@@ -673,12 +695,18 @@ impl<'a> LowerCx<'a> {
     where
         F: FnMut(&mut Self, &BlockCall) -> Result<(), CodegenError>,
     {
-        if cases.is_empty() {
+        let ty = self.val_ty(arg);
+        let max_key = match ty {
+            Type::I8 => u64::from(u8::MAX),
+            Type::I16 => u64::from(u16::MAX),
+            Type::I32 => u64::from(u32::MAX),
+            Type::I64 => u64::MAX,
+            _ => return Err(CodegenError::Unsupported(format!("switch on {ty}"))),
+        };
+        let mut sorted: Vec<_> = cases.iter().copied().filter(|&(key, _)| key <= max_key).collect();
+        if sorted.is_empty() {
             return emit_branch(self, default);
         }
-
-        let ty = self.val_ty(arg);
-        let mut sorted: Vec<(u64, BlockCall)> = cases.to_vec();
         sorted.sort_unstable_by_key(|&(k, _)| k);
 
         let min_val = sorted.first().unwrap().0;
@@ -745,7 +773,11 @@ impl<'a> LowerCx<'a> {
         }
 
         // Sparse switch: balanced binary search tree (or linear for <= 4 cases).
-        self.emit_switch_bsearch(arg, ty, &sorted, default, &mut emit_branch)?;
+        let default_label = self.labels.len();
+        self.emit_block(Label::Anon);
+        self.emit_switch_bsearch(arg, ty, &sorted, default_label, &mut emit_branch)?;
+        self.emit_end();
+        emit_branch(self, default)?;
         self.emit_op(op::UNREACHABLE);
         Ok(())
     }
@@ -755,7 +787,7 @@ impl<'a> LowerCx<'a> {
         arg: Value,
         ty: Type,
         cases: &[(u64, BlockCall)],
-        default: &BlockCall,
+        default_label: usize,
         emit_branch: &mut F,
     ) -> Result<(), CodegenError>
     where
@@ -769,20 +801,21 @@ impl<'a> LowerCx<'a> {
                 self.emit_op(op::UNREACHABLE);
                 self.emit_end();
             }
-            emit_branch(self, default)?;
+            self.emit_br((self.labels.len() - 1 - default_label) as u32);
             return Ok(());
         }
         let mid = cases.len() / 2;
         let pivot = cases[mid].0;
         self.push_ult_const(arg, ty, pivot);
         self.emit_if();
-        self.emit_switch_bsearch(arg, ty, &cases[..mid], default, emit_branch)?;
+        self.emit_switch_bsearch(arg, ty, &cases[..mid], default_label, emit_branch)?;
         self.emit_else();
         self.push_eq_const(arg, ty, pivot);
         self.emit_if();
         emit_branch(self, &cases[mid].1)?;
+        self.emit_op(op::UNREACHABLE);
         self.emit_else();
-        self.emit_switch_bsearch(arg, ty, &cases[mid + 1..], default, emit_branch)?;
+        self.emit_switch_bsearch(arg, ty, &cases[mid + 1..], default_label, emit_branch)?;
         self.emit_end();
         self.emit_end();
         Ok(())
@@ -1301,14 +1334,13 @@ impl<'a> LowerCx<'a> {
 
     // ------------------------------------------------------------------ memory load / store
 
-    fn push_addr_and_off(&mut self, addr: Value, offset: i32) -> u32 {
+    fn push_addr_with_offset(&mut self, addr: Value, offset: i32) {
         self.emit_local_get(self.slot(addr).lo);
-        if offset >= 0 {
-            offset as u32
-        } else {
+        // Wasm memory immediates use a widened sum. Apply the IR offset
+        // in i32 arithmetic so the effective pointer wraps at 32 bits.
+        if offset != 0 {
             self.emit_i32_const(offset);
             self.emit_op(op::I32_ADD);
-            0
         }
     }
 
@@ -1330,55 +1362,48 @@ impl<'a> LowerCx<'a> {
         let align = Self::natural_align_log2(ty, flags);
         if ty == Type::I128 {
             let base = self.scratch_i32(0);
-            let off = self.push_addr_and_off(addr, offset);
+            self.push_addr_with_offset(addr, offset);
             self.emit_local_tee(base);
             self.emit_op(op::I64_LOAD);
-            self.emit_memarg(align, off);
+            self.emit_memarg(align, 0);
             self.emit_local_set(dst.lo);
 
             self.emit_local_get(base);
-            if let Some(hi_off) = off.checked_add(8) {
-                self.emit_op(op::I64_LOAD);
-                self.emit_memarg(align, hi_off);
-            } else {
-                self.emit_i32_const(off.wrapping_add(8) as i32);
-                self.emit_op(op::I32_ADD);
-                self.emit_op(op::I64_LOAD);
-                self.emit_memarg(align, 0);
-            }
+            self.emit_op(op::I64_LOAD);
+            self.emit_memarg(align, 8);
             self.emit_local_set(dst.hi);
             return Ok(());
         }
 
-        let off = self.push_addr_and_off(addr, offset);
+        self.push_addr_with_offset(addr, offset);
         match ty {
             Type::I8 => {
                 self.emit_op(op::I32_LOAD8_U);
-                self.emit_memarg(0, off);
+                self.emit_memarg(0, 0);
             }
             Type::I16 => {
                 self.emit_op(op::I32_LOAD16_U);
-                self.emit_memarg(align, off);
+                self.emit_memarg(align, 0);
             }
             Type::I32 => {
                 self.emit_op(op::I32_LOAD);
-                self.emit_memarg(align, off);
+                self.emit_memarg(align, 0);
             }
             Type::I64 => {
                 self.emit_op(op::I64_LOAD);
-                self.emit_memarg(align, off);
+                self.emit_memarg(align, 0);
             }
             Type::F32 => {
                 self.emit_op(op::F32_LOAD);
-                self.emit_memarg(align, off);
+                self.emit_memarg(align, 0);
             }
             Type::F64 => {
                 self.emit_op(op::F64_LOAD);
-                self.emit_memarg(align, off);
+                self.emit_memarg(align, 0);
             }
             Type::V128 => {
                 self.emit_fd(op::FD_V128_LOAD);
-                self.emit_memarg(align, off);
+                self.emit_memarg(align, 0);
             }
             Type::F16 => return Err(CodegenError::Unsupported("f16 load on wasm32".into())),
             Type::I128 => unreachable!(),
@@ -1393,57 +1418,49 @@ impl<'a> LowerCx<'a> {
         let val = self.slot(value);
         if ty == Type::I128 {
             let base = self.scratch_i32(0);
-            let off = self.push_addr_and_off(addr, offset);
+            self.push_addr_with_offset(addr, offset);
             self.emit_local_tee(base);
             self.emit_local_get(val.lo);
             self.emit_op(op::I64_STORE);
-            self.emit_memarg(align, off);
+            self.emit_memarg(align, 0);
 
             self.emit_local_get(base);
-            if let Some(hi_off) = off.checked_add(8) {
-                self.emit_local_get(val.hi);
-                self.emit_op(op::I64_STORE);
-                self.emit_memarg(align, hi_off);
-            } else {
-                self.emit_i32_const(off.wrapping_add(8) as i32);
-                self.emit_op(op::I32_ADD);
-                self.emit_local_get(val.hi);
-                self.emit_op(op::I64_STORE);
-                self.emit_memarg(align, 0);
-            }
+            self.emit_local_get(val.hi);
+            self.emit_op(op::I64_STORE);
+            self.emit_memarg(align, 8);
             return Ok(());
         }
 
-        let off = self.push_addr_and_off(addr, offset);
+        self.push_addr_with_offset(addr, offset);
         self.emit_local_get(val.lo);
         match ty {
             Type::I8 => {
                 self.emit_op(op::I32_STORE8);
-                self.emit_memarg(0, off);
+                self.emit_memarg(0, 0);
             }
             Type::I16 => {
                 self.emit_op(op::I32_STORE16);
-                self.emit_memarg(align, off);
+                self.emit_memarg(align, 0);
             }
             Type::I32 => {
                 self.emit_op(op::I32_STORE);
-                self.emit_memarg(align, off);
+                self.emit_memarg(align, 0);
             }
             Type::I64 => {
                 self.emit_op(op::I64_STORE);
-                self.emit_memarg(align, off);
+                self.emit_memarg(align, 0);
             }
             Type::F32 => {
                 self.emit_op(op::F32_STORE);
-                self.emit_memarg(align, off);
+                self.emit_memarg(align, 0);
             }
             Type::F64 => {
                 self.emit_op(op::F64_STORE);
-                self.emit_memarg(align, off);
+                self.emit_memarg(align, 0);
             }
             Type::V128 => {
                 self.emit_fd(op::FD_V128_STORE);
-                self.emit_memarg(align, off);
+                self.emit_memarg(align, 0);
             }
             Type::F16 => return Err(CodegenError::Unsupported("f16 store on wasm32".into())),
             Type::I128 => unreachable!(),
@@ -1574,7 +1591,7 @@ impl<'a> LowerCx<'a> {
         args: &[Value],
         results: &[Value],
     ) -> Result<(), CodegenError> {
-        let wsig = lower_sig(sig);
+        let wsig = lower_sig(sig)?;
         let fp = self.fp_local;
         let scratch_base = self.call_scratch_offset;
 
@@ -1602,8 +1619,10 @@ impl<'a> LowerCx<'a> {
             if args.len() > vf {
                 let va_args = &args[vf..];
                 let va_tys: SmallVec<[Type; 8]> = va_args.iter().map(|&v| self.val_ty(v)).collect();
-                let (_, va_align, va_offs) = varargs_layout(&va_tys);
-                let va_base = align_up(scratch_base + sret_ptr_off, va_align);
+                let (_, va_align, va_offs) = varargs_layout(&va_tys).ok_or_else(stack_frame_too_large)?;
+                let va_base = scratch_base.checked_add(sret_ptr_off)
+                    .and_then(|off| checked_align_up(off, va_align))
+                    .ok_or_else(stack_frame_too_large)?;
                 let fp = fp.expect("variadic call without shadow stack frame");
                 let va_ptr = self.scratch_i32(0);
                 self.emit_local_get(fp);
@@ -3628,6 +3647,9 @@ impl<'a> LowerCx<'a> {
 
     fn emit_fcmp(&mut self, cc: FloatCC, a: Value, b: Value, res: Value) -> Result<(), CodegenError> {
         let ty = self.val_ty(a);
+        if !matches!(ty, Type::F32 | Type::F64) {
+            return Err(CodegenError::Unsupported(format!("fcmp {cc:?} on {ty}")));
+        }
         let sa = self.slot(a);
         let sb = self.slot(b);
         let dst = self.slot(res);
@@ -3893,6 +3915,31 @@ impl<'a> LowerCx<'a> {
         let sa = self.slot(a);
         let sb = self.slot(b);
         let dst = self.slot(res);
+        let minmax = match (shape, bop) {
+            (VecShape::F32x4, BinaryOp::Fmin) => Some((66, 232)),
+            (VecShape::F32x4, BinaryOp::Fmax) => Some((66, 233)),
+            (VecShape::F64x2, BinaryOp::Fmin) => Some((72, 244)),
+            (VecShape::F64x2, BinaryOp::Fmax) => Some((72, 245)),
+            _ => None,
+        };
+        if let Some((ne, minmax)) = minmax {
+            // Per lane: select(a, select(b, wasm_minmax(a, b), a != a), b != b).
+            self.emit_local_get(sa.lo);
+            self.emit_local_get(sb.lo);
+            self.emit_local_get(sa.lo);
+            self.emit_local_get(sb.lo);
+            self.emit_fd(minmax);
+            self.emit_local_get(sa.lo);
+            self.emit_local_get(sa.lo);
+            self.emit_fd(ne);
+            self.emit_fd(op::FD_V128_BITSELECT);
+            self.emit_local_get(sb.lo);
+            self.emit_local_get(sb.lo);
+            self.emit_fd(ne);
+            self.emit_fd(op::FD_V128_BITSELECT);
+            self.emit_local_set(dst.lo);
+            return Ok(());
+        }
         self.emit_local_get(sa.lo);
         self.emit_local_get(sb.lo);
         let subop: u32 = match (shape, bop) {
@@ -3928,14 +3975,10 @@ impl<'a> LowerCx<'a> {
             (VecShape::F32x4, BinaryOp::Fsub) => 229,
             (VecShape::F32x4, BinaryOp::Fmul) => 230,
             (VecShape::F32x4, BinaryOp::Fdiv) => 231,
-            (VecShape::F32x4, BinaryOp::Fmin) => 234, // pmin
-            (VecShape::F32x4, BinaryOp::Fmax) => 235, // pmax
             (VecShape::F64x2, BinaryOp::Fadd) => 240,
             (VecShape::F64x2, BinaryOp::Fsub) => 241,
             (VecShape::F64x2, BinaryOp::Fmul) => 242,
             (VecShape::F64x2, BinaryOp::Fdiv) => 243,
-            (VecShape::F64x2, BinaryOp::Fmin) => 246, // pmin
-            (VecShape::F64x2, BinaryOp::Fmax) => 247, // pmax
             _ => return Err(CodegenError::Unsupported(format!("vbinary {bop:?} on {shape}"))),
         };
         self.emit_fd(subop);

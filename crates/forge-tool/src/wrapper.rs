@@ -146,8 +146,12 @@ pub fn is_experimental_windows(target: &str) -> bool {
     matches!(target, WINDOWS_GNU | WINDOWS_MSVC)
 }
 
+pub(super) fn is_wasm32(target: &str) -> bool {
+    target.starts_with("wasm32-")
+}
+
 pub(super) fn allows_forge_unwind(target: &str, panic_abort: bool, force_unwind: bool) -> bool {
-    target != WINDOWS_MSVC || panic_abort || force_unwind
+    panic_abort || (!is_wasm32(target) && (target != WINDOWS_MSVC || force_unwind))
 }
 
 pub fn supported_target(target: &str) -> bool {
@@ -4126,6 +4130,19 @@ mod tests {
         assert!(is_experimental_windows("x86_64-pc-windows-msvc"));
         assert!(!is_experimental_windows("aarch64-apple-darwin"));
         assert!(!forge(&base.replace("dep-info,metadata,link", "dep-info,metadata")), "check builds generate no code");
+    }
+
+    #[test]
+    fn wasm_unwind_gate_requires_explicit_panic_abort() {
+        let f = Fixture::new("wasm-unwind");
+        let ctx = Ctx { cross: true, unwind: true, force_unwind: true, ..f.ctx.clone() };
+        for target in ["wasm32-wasip1", "wasm32-unknown-unknown"] {
+            let abort = format!("{} --target {target}", f.cmdline());
+            let default = abort.replace("-C panic=abort", "");
+            assert!(parse_invocation(&abort).unwrap().uses_forge(&ctx));
+            assert!(!parse_invocation(&default).unwrap().uses_forge(&ctx));
+            assert!(!parse_invocation(&format!("{abort} -Cpanic=unwind")).unwrap().uses_forge(&ctx));
+        }
     }
 
     #[test]

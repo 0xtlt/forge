@@ -42,7 +42,7 @@ impl TargetIsa for WasmIsa {
     }
 
     fn cache_features(&self) -> Option<u64> {
-        Some(1)
+        Some(2)
     }
 
     fn pointer_bytes(&self) -> u32 {

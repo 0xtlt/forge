@@ -2749,7 +2749,7 @@ fn forward_vector(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mu
 /// known base (there it is exactly whether the ranges overlap).
 #[inline]
 fn may_alias(alias: &AliasInfo, a: &Loc, b: &Loc) -> bool {
-    if a.base == b.base && a.base != Base::Unknown { a.overlaps(b) } else { alias.may_alias(a, b) }
+    if a.base == b.base && a.base != Base::Unknown { a.overlaps(b, alias.ptr_32) } else { alias.may_alias(a, b) }
 }
 
 fn push_fact(mem: &mut Vec<MemFact>, m: MemFact) {

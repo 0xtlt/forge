@@ -1,7 +1,7 @@
 //! WebAssembly 32-bit calling convention matching LLVM's `wasm32-unknown-unknown`
 //! and `wasm32-wasip1` ABI.
 
-use forge_codegen::LibCall;
+use forge_codegen::{CodegenError, LibCall};
 use forge_ir::{Signature, Type};
 use smallvec::{SmallVec, smallvec};
 
@@ -76,8 +76,19 @@ pub fn align_up(val: u32, align: u32) -> u32 {
     (val + align - 1) & !(align - 1)
 }
 
+pub(crate) fn checked_align_up(val: u32, align: u32) -> Option<u32> {
+    debug_assert!(align.is_power_of_two());
+    val.checked_add(val.wrapping_neg() & (align - 1))
+}
+
 /// Lower a Forge IR [`Signature`] to the wasm32 calling convention.
-pub fn lower_sig(sig: &Signature) -> WasmSig {
+///
+/// For the pinned rustc/LLVM ABI, a Rust scalar pair returned as an LLVM
+/// struct is lowered to a hidden pointer even with `+multivalue`. Its
+/// fields keep their natural widths and alignment. The frontend already
+/// represents C aggregate returns and larger Rust returns with an explicit
+/// return pointer, so those signatures have no IR results to legalize.
+pub fn lower_sig(sig: &Signature) -> Result<WasmSig, CodegenError> {
     let total_ret_slots: usize = sig.returns.iter().map(|r| val_slots(r.ty)).sum();
     let (sret, results) = if total_ret_slots <= 1 {
         let mut r = Vec::with_capacity(total_ret_slots);
@@ -86,17 +97,18 @@ pub fn lower_sig(sig: &Signature) -> WasmSig {
         }
         (None, r)
     } else {
+        let too_large = || CodegenError::Unsupported("wasm32 return area exceeds the 32-bit address space".into());
         let mut off = 0u32;
         let mut max_align = 1u32;
         let mut fields = SmallVec::new();
         for ret in &sig.returns {
             let a = abi_align(ret.ty);
             max_align = max_align.max(a);
-            off = align_up(off, a);
+            off = checked_align_up(off, a).ok_or_else(too_large)?;
             fields.push((off, ret.ty));
-            off += ret.ty.bytes();
+            off = off.checked_add(ret.ty.bytes()).ok_or_else(too_large)?;
         }
-        let size = align_up(off, max_align);
+        let size = checked_align_up(off, max_align).ok_or_else(too_large)?;
         (Some(SretLayout { size, align: max_align, fields }), Vec::new())
     };
 
@@ -116,16 +128,16 @@ pub fn lower_sig(sig: &Signature) -> WasmSig {
         params.push(ValType::I32);
     }
 
-    WasmSig {
+    Ok(WasmSig {
         wasm_type: WasmFuncType { params, results },
         sret,
         variadic_from,
-    }
+    })
 }
 
 /// Compute the memory layout for C variadic arguments stored into the shadow-stack
 /// varargs buffer. Returns `(total_size, max_align, offsets_per_arg)`.
-pub fn varargs_layout(arg_tys: &[Type]) -> (u32, u32, SmallVec<[u32; 8]>) {
+pub fn varargs_layout(arg_tys: &[Type]) -> Option<(u32, u32, SmallVec<[u32; 8]>)> {
     let mut off = 0u32;
     let mut max_align = 4u32;
     let mut offsets = SmallVec::with_capacity(arg_tys.len());
@@ -139,11 +151,11 @@ pub fn varargs_layout(arg_tys: &[Type]) -> (u32, u32, SmallVec<[u32; 8]>) {
             Type::I128 | Type::V128 => (16, 16),
         };
         max_align = max_align.max(align);
-        off = align_up(off, align);
+        off = checked_align_up(off, align)?;
         offsets.push(off);
-        off += size;
+        off = off.checked_add(size)?;
     }
-    (align_up(off, max_align), max_align, offsets)
+    Some((checked_align_up(off, max_align)?, max_align, offsets))
 }
 
 /// Forge IR signature for a runtime [`LibCall`] on wasm32.

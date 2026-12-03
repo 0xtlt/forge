@@ -94,6 +94,25 @@ impl CodegenBackend for ForgeCodegenBackend {
         if let Err(e) = backend::check_target(&sess.target.llvm_target) {
             sess.dcx().fatal(format!("rustc_codegen_forge: {e}"));
         }
+        if sess.target.arch == Arch::Wasm32 {
+            if sess.opts.cg.panic.unwrap_or(sess.target.panic_strategy).unwinds() {
+                sess.dcx().fatal("rustc_codegen_forge: wasm32 panic=unwind requires LLVM; use -Cpanic=abort with Forge");
+            }
+            let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+            let atomics = sess.target.features
+                .split(',')
+                .chain(sess.opts.cg.target_feature.split(','))
+                .rev()
+                .find_map(|f| match f {
+                    "+atomics" => Some(true),
+                    "-atomics" => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(cpu == "bleeding-edge");
+            if atomics {
+                sess.dcx().fatal("rustc_codegen_forge: wasm32 +atomics requires LLVM; Forge only supports unshared memory");
+            }
+        }
         // rustc's jobserver client (`jobserver::Proxy`) has installed the
         // `jobserver` crate's `SIGUSR1` handler, which neither restarts
         // reads nor resets itself: macOS cannot report that, so say it.

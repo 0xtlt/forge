@@ -222,6 +222,12 @@ fn write_func_attrs(s: &mut String, f: &FuncDecl) {
     if f.drop_glue {
         s.push_str(" dropglue");
     }
+    if let Some(import) = &f.wasm_import {
+        s.push_str(" wasmimport ");
+        write_bytes(s, import.module.as_bytes());
+        s.push(' ');
+        write_bytes(s, import.name.as_bytes());
+    }
 }
 
 pub fn function_to_string(f: &Function, decls: Option<&ModuleDecls>) -> String {

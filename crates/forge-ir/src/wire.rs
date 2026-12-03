@@ -1136,8 +1136,13 @@ pub(crate) fn write_func_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &
         | ((d.cold as u8) << 2)
         | ((d.noreturn as u8) << 3)
         | ((d.nounwind as u8) << 4)
-        | ((d.drop_glue as u8) << 5);
+        | ((d.drop_glue as u8) << 5)
+        | ((d.wasm_import.is_some() as u8) << 7);
     w.u8(flags);
+    if let Some(import) = &d.wasm_import {
+        w.str(&import.module);
+        w.str(&import.name);
+    }
 }
 
 pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
@@ -1145,9 +1150,14 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
     let sig = read_signature(r)?;
     let linkage = dec_linkage(r.u8()?)?;
     let flags = r.u8()?;
-    if flags & 0x80 != 0 {
+    if flags & 0x40 != 0 {
         return Err(invalid());
     }
+    let wasm_import = if flags & 0x80 != 0 {
+        Some(Box::new(crate::WasmImport { module: r.string()?, name: r.string()? }))
+    } else {
+        None
+    };
     Ok(FuncDecl {
         name,
         sig,
@@ -1157,6 +1167,7 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
         noreturn: (flags & 0x08) != 0,
         nounwind: (flags & 0x10) != 0,
         drop_glue: (flags & 0x20) != 0,
+        wasm_import,
     })
 }
 

@@ -54,15 +54,18 @@ pub struct Loc {
 }
 
 impl Loc {
-    pub fn overlaps(&self, o: &Loc) -> bool {
+    pub fn overlaps(&self, o: &Loc, ptr_32: bool) -> bool {
         if self.size == u64::MAX || o.size == u64::MAX {
             return true;
         }
-        // decompose accumulates offsets modulo the pointer width. A byte
-        // after i64::MAX therefore has offset i64::MIN from the same base.
+        // Compare both distances modulo the pointer width, including ranges
+        // that straddle the boundary between the largest and smallest offsets.
+        let distance = |from: i64, to: i64| {
+            let d = to.wrapping_sub(from);
+            if ptr_32 { u64::from(d as u32) } else { d as u64 }
+        };
         self.size != 0 && o.size != 0
-            && ((o.off.wrapping_sub(self.off) as u64) < self.size
-                || (self.off.wrapping_sub(o.off) as u64) < o.size)
+            && (distance(self.off, o.off) < self.size || distance(o.off, self.off) < o.size)
     }
     /// True if `self` fully contains `o`.
     pub fn covers(&self, o: &Loc) -> bool {
@@ -76,6 +79,7 @@ impl Loc {
 
 /// Decomposes `addr + off` into a base and a constant offset.
 pub fn decompose(f: &Function, addr: Value, off: i64) -> (Base, i64) {
+    let normalize = |off: i64| if f.ptr_32 { i64::from(off as i32) } else { off };
     let mut v = addr;
     let mut off = off;
     let values = &f.values;
@@ -94,9 +98,9 @@ pub fn decompose(f: &Function, addr: Value, off: i64) -> (Base, i64) {
             ValueDef::Result(i, _) => {
                 steps += 1;
                 match insts[i.index()] {
-                    InstData::StackAddr { slot, offset } => return (Base::Slot(slot), off.wrapping_add(i64::from(offset))),
-                    InstData::SymbolAddr { sym, offset } => return (Base::Sym(sym), off.wrapping_add(i64::from(offset))),
-                    InstData::TlsAddr { data } => return (Base::Tls(data), off),
+                    InstData::StackAddr { slot, offset } => return (Base::Slot(slot), normalize(off.wrapping_add(i64::from(offset)))),
+                    InstData::SymbolAddr { sym, offset } => return (Base::Sym(sym), normalize(off.wrapping_add(i64::from(offset)))),
+                    InstData::TlsAddr { data } => return (Base::Tls(data), normalize(off)),
                     InstData::Unary { op: UnaryOp::NonNull, arg, .. } => v = arg,
                     InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
                         if let Some((_, k)) = iconst_of(f, y) {
@@ -122,7 +126,7 @@ pub fn decompose(f: &Function, addr: Value, off: i64) -> (Base, i64) {
             }
         }
     }
-    (Base::Val(v), off)
+    (Base::Val(v), normalize(off))
 }
 
 pub fn loc(f: &Function, addr: Value, off: i64, size: u64) -> Loc {
@@ -521,7 +525,7 @@ impl SpanWalk {
             }
         }
         joined_dirty.clear();
-        if rpo.iter().any(|&b| Self::carries(f, entry, b)) {
+        if !f.ptr_32 && rpo.iter().any(|&b| Self::carries(f, entry, b)) {
             edges.resize(f.blocks.len(), (0, 0));
             for &b in rpo {
                 if let Some(t) = f.terminator(b) {
@@ -1537,6 +1541,7 @@ impl<'a> SlotWalk<'a> {
 /// Per-function alias facts.
 #[derive(PartialEq)]
 pub struct AliasInfo {
+    pub(crate) ptr_32: bool,
     /// Slots whose address escapes: it is used as something else than the
     /// address of a load/store/memop of this function.
     pub escaped: BitSet,
@@ -1823,7 +1828,7 @@ impl AliasInfo {
                             slots.n += 1;
                         }
                     }
-                    if matches!(*d, InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } | InstData::Select { .. }) {
+                    if !f.ptr_32 && matches!(*d, InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } | InstData::Select { .. }) {
                         span.inst(f, i, d);
                     }
                 }
@@ -1920,7 +1925,7 @@ impl AliasInfo {
                             taint = Err((tv, u32::MAX, seen));
                         }
                     }
-                    if matches!(*d, InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } | InstData::Select { .. }) {
+                    if !f.ptr_32 && matches!(*d, InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } | InstData::Select { .. }) {
                         span.inst(f, i, d);
                     }
                 }
@@ -1972,7 +1977,7 @@ impl AliasInfo {
             Err(r) => r,
         };
         let root_bit = if taint.is_empty() { Vec::new() } else { f.noalias_args.iter().take(32).enumerate().map(|(k, &i)| (i, 1u32 << k)).collect() };
-        let lb = if lb || crate::options().alias_lb_eager { lower_bounds(f, rpo) } else { LowerBounds::default() };
+        let lb = if !f.ptr_32 && (lb || crate::options().alias_lb_eager) { lower_bounds(f, rpo) } else { LowerBounds::default() };
         let SpanWalk { spans, edges: span_edges, joined_state, joined_val, joined_dirty, .. } = span;
         scratch.taint_seen = taint_seen;
         scratch.span_edges = span_edges;
@@ -1982,7 +1987,7 @@ impl AliasInfo {
         if scratch.taint_seen.capacity() <= 1 << 16 && scratch.span_edges.capacity() <= 1 << 16 && scratch.joined_state.capacity() <= 1 << 16 && scratch.joined_dirty.capacity() <= 1 << 16 && scratch.joined_val.capacity() <= 1 << 14 {
             let _ = ALIAS_SCRATCH.try_with(|s| *s.borrow_mut() = scratch);
         }
-        AliasInfo { escaped, captured, slot_of, object, spans, root, taint, kept, root_bit, fresh, seq, entry: rpo.first().copied().unwrap_or(Block::INVALID), lb }
+        AliasInfo { ptr_32: f.ptr_32, escaped, captured, slot_of, object, spans, root, taint, kept, root_bit, fresh, seq, entry: rpo.first().copied().unwrap_or(Block::INVALID), lb }
     }
 
     /// A base that only this function can access (non-escaping slot).
@@ -2066,13 +2071,13 @@ impl AliasInfo {
         }
         match (a.base, b.base) {
             (Unknown, _) | (_, Unknown) => true,
-            (Slot(x), Slot(y)) => x == y && a.overlaps(b),
+            (Slot(x), Slot(y)) => x == y && a.overlaps(b, self.ptr_32),
             (Slot(s), Val(v)) if self.slot_lb_apart(s, a, v, b) => false,
             (Val(v), Slot(s)) if self.slot_lb_apart(s, b, v, a) => false,
             (Slot(s), Val(v)) | (Val(v), Slot(s)) => self.captured.contains(s.index()) && self.fresh_of(v).is_none() && self.private_root(v) == 0,
             (Slot(_), _) | (_, Slot(_)) => false,
-            (Sym(x), Sym(y)) => x == y && a.overlaps(b),
-            (Tls(x), Tls(y)) => x == y && a.overlaps(b),
+            (Sym(x), Sym(y)) => x == y && a.overlaps(b, self.ptr_32),
+            (Tls(x), Tls(y)) => x == y && a.overlaps(b, self.ptr_32),
             (Val(x), Val(y)) => {
                 if x != y {
                     // Derived from two different noalias params: disjoint.
@@ -2084,7 +2089,7 @@ impl AliasInfo {
                         && !self.root_apart(y, x)
                         && !self.lb_apart(x, a, y, b)
                 } else {
-                    a.overlaps(b)
+                    a.overlaps(b, self.ptr_32)
                 }
             }
             // A new allocation is no global or thread-local, and neither is
@@ -2312,6 +2317,29 @@ mod tests {
             .collect();
         assert_eq!(a.may_alias(&l[0], &l[1]), a.may_alias(&l[1], &l[0]), "{src}");
         a.may_alias(&l[0], &l[1])
+    }
+
+    #[test]
+    fn ptr32_aliases_wrapping_offsets() {
+        let ir = r#"
+ptr32
+func @f(i32) -> i32 export {
+block0(p: i32):
+  minus_one = iconst.i32 0xffffffff
+  one = iconst.i32 1
+  a = iadd p, minus_one
+  b = isub p, one
+  x = load.i32 a
+  y = load.i32 b
+  r = iadd x, y
+  return r
+}
+"#;
+        assert!(first_two_alias(ir));
+
+        // A four-byte access crosses the signed offset boundary.
+        let ir = ir.replace("0xffffffff", "0x7fffffff").replace("isub p, one", "iadd a, one");
+        assert!(first_two_alias(&ir));
     }
 
     #[test]

@@ -1024,7 +1024,7 @@ fn canonical_store_addr(f: &Function, addr: Value, offset: i32) -> (StoreBase, i
                 }
                 break;
             }
-            InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if f.value_type(cur) == f.ptr_ty() || f.value_type(cur).bits() == 64 => {
+            InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if !f.ptr_32 && f.value_type(cur) == f.ptr_ty() => {
                 let step = if let Some(k) = f.iconst_value(b) {
                     Some((a, k))
                 } else if let Some(k) = f.iconst_value(a) {
@@ -1079,6 +1079,10 @@ fn nonfaulting(f: &Function, key: &StoreKey) -> bool {
 fn disjoint(f: &Function, a: &StoreKey, b: &StoreKey) -> bool {
     match (a.base, b.base) {
         (StoreBase::Slot(s1), StoreBase::Slot(s2)) if s1 != s2 => in_bounds_slot(f, a).is_some() && in_bounds_slot(f, b).is_some(),
+        (x, y) if x == y && f.ptr_32 => {
+            (b.offset.wrapping_sub(a.offset) as u32) >= a.ty.bytes()
+                && (a.offset.wrapping_sub(b.offset) as u32) >= b.ty.bytes()
+        }
         (x, y) if x == y => {
             let (a0, b0) = (i64::from(a.offset), i64::from(b.offset));
             a0 + i64::from(a.ty.bytes()) <= b0 || b0 + i64::from(b.ty.bytes()) <= a0
@@ -2067,6 +2071,26 @@ mod tests {
         let before = run_outcome(orig, id, &args, 10_000);
         assert!(before.result.is_ok(), "{before:?}");
         check_refines(&before, &run_outcome(opt, id, &args, 10_000)).unwrap();
+    }
+
+    #[test]
+    fn ptr32_store_canonicalization_keeps_the_address_add() {
+        let m = parse_module(r#"
+ptr32
+func @f(i32, i32) export {
+block0(p: i32, x: i32):
+  k = iconst.i32 8
+  q = iadd p, k
+  store x, q
+  return
+}
+"#).unwrap();
+        let f = m.bodies[0].as_ref().unwrap();
+        let (addr, offset) = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
+            InstData::Store { addr, offset, .. } => Some((addr, offset)),
+            _ => None,
+        }).unwrap();
+        assert_eq!(canonical_store_addr(f, addr, offset), (StoreBase::Value(addr), 0));
     }
 
     #[test]

@@ -1287,6 +1287,9 @@ fn fold_const_load(c: &mut Cx, ty: Type, addr: Value, offset: i32) -> Option<Val
         let ro = r.offset as i64;
         if ro < off + size && off < ro + ptr_size {
             if ro == off && ty == ptr_ty {
+                if c.f.ptr_32 && matches!(r.target, Symbol::Func(_)) && r.addend != 0 {
+                    return None;
+                }
                 let offset = i32::try_from(r.addend).ok()?;
                 return Some(c.ins(InstData::SymbolAddr { sym: r.target, offset }, ptr_ty));
             }
@@ -1357,14 +1360,15 @@ fn simplify_switch(c: &mut Cx, arg: Value, table: SwitchRef) -> Act {
     Act::Keep
 }
 
-/// Folds `iadd base, const` and `stack_addr`/`symbol_addr` offsets into a
-/// memory access offset.
+/// Folds a constant address addition into a memory access offset where
+/// the target can preserve the effective-address semantics.
 fn fold_addr(c: &Cx, addr: Value, offset: i32) -> Option<(Value, i32)> {
     // Memory accesses don't need the non-null fact: look through it.
     if let Some(InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = c.def(addr) {
         return Some(fold_addr(c, arg, offset).unwrap_or((arg, offset)));
     }
-    if let Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) = c.def(addr)
+    if !c.f.ptr_32
+        && let Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) = c.def(addr)
         && let Some(k) = c.ic(y)
     {
         let o = (offset as i64).checked_add(k as u64 as i64)?;
@@ -3340,6 +3344,40 @@ mod tests {
             assert_eq!(original, optimized, "{args:?}\n{src}\n{ir}");
         }
         ir
+    }
+
+    #[test]
+    fn ptr32_keeps_wrapping_address_additions_and_invalid_function_relocs() {
+        let mut m = parse_module(r#"
+ptr32
+decl @target() import
+data @ptr local rodata align 4 = "\00\00\00\00" reloc 0 @target+1
+func @f(i32, i32) -> i32 export {
+block0(p: i32, x: i32):
+  k = iconst.i32 8
+  q = iadd p, k
+  store x, q
+  y = load.i32 q
+  a = symbol_addr @ptr
+  b = load.i32 a
+  r = iadd y, b
+  return r
+}
+"#).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        crate::run_pass("instcombine", f, &cx);
+        let mut accesses = 0;
+        for (_, i) in f.layout_insts() {
+            if let InstData::Load { addr, offset, .. } | InstData::Store { addr, offset, .. } = *f.inst(i) {
+                assert_eq!(offset, 0);
+                assert!(matches!(f.value_inst_data(addr), Some(InstData::Binary { op: BinaryOp::Iadd, .. }
+                    | InstData::SymbolAddr { sym: Symbol::Data(_), .. })));
+                accesses += 1;
+            }
+        }
+        assert_eq!(accesses, 3);
     }
 
     #[test]

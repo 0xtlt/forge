@@ -496,7 +496,7 @@ impl<'a> P<'a> {
         }
         Ok(p)
     }
-    fn func_attrs(&mut self, d: &mut FuncDecl) {
+    fn func_attrs(&mut self, d: &mut FuncDecl) -> R<()> {
         loop {
             if self.eat_ident("inlinehint") {
                 d.inline = InlineHint::Hint
@@ -512,10 +512,13 @@ impl<'a> P<'a> {
                 d.nounwind = true
             } else if self.eat_ident("dropglue") {
                 d.drop_glue = true
+            } else if self.eat_ident("wasmimport") {
+                d.wasm_import = Some(Box::new(crate::WasmImport { module: self.string()?, name: self.string()? }));
             } else {
                 break;
             }
         }
+        Ok(())
     }
 }
 
@@ -532,7 +535,7 @@ pub fn parse_function(src: &str, decls: &ModuleDecls) -> Result<Function, ParseE
     p.ident()?;
     let id = decls.func_by_name(name).map_or_else(|| p.err(format!("unknown function @{name}")), Ok)?;
     let mut attrs = decls.funcs[id.index()].clone();
-    p.func_attrs(&mut attrs);
+    p.func_attrs(&mut attrs)?;
     p.open_body()?;
     parse_body(&mut p, decls, &decls.funcs[id.index()])
 }
@@ -584,7 +587,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                     let linkage_s = p.ident()?;
                     let linkage = Linkage::from_name(linkage_s).map_or_else(|| p.err("bad linkage"), Ok)?;
                     let id = m.declare_func(name, sig, linkage);
-                    p.func_attrs(&mut m.decls.funcs[id.index()]);
+                    p.func_attrs(&mut m.decls.funcs[id.index()])?;
                     if kw == "func" {
                         let end = p.open_body()?;
                         bodies.push((id, ci, p.pos));

@@ -223,6 +223,9 @@ fn collect_body_refs(f: &Function) -> (Vec<FuncId>, Vec<DataId>) {
 
 /// Encode `module` into the binary `forge-lto 3` payload (`[index_len][BinIndex][bodies]`).
 pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
+    if module.decls.ptr_32 || module.defined_funcs().any(|(_, f)| f.ptr_32) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 requires 64-bit pointers"));
+    }
     let work: Vec<(FuncId, &Function)> = module.defined_funcs().collect();
     let n = work.len();
     let encode_one = |f: &Function| -> io::Result<(Vec<FuncId>, Vec<DataId>, Vec<u8>)> {
@@ -674,6 +677,9 @@ fn decode_wire_func(
     let decl = decls.funcs.get(entry.id.index()).ok_or_else(invalid)?;
     let mut r = crate::wire::Reader::new(slice);
     let (body, has_alias) = crate::wire::read_function(&mut r, Some((decl.name.clone(), decl.sig.clone())))?;
+    if body.ptr_32 != decls.ptr_32 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Forge sidecar function and module pointer widths differ"));
+    }
     if !r.is_empty() || body.layout.is_empty() || body.insts.len() != body.results.len() {
         return Err(invalid());
     }
