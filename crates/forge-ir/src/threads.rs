@@ -970,6 +970,7 @@ impl Budget {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(&worker))
             })
         } else {
+            #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
             drop(want);
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(&worker))
         };

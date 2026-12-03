@@ -939,12 +939,12 @@ fn tree_entries(dir: &Path) -> Option<Vec<(String, TreeEntry)>> {
 }
 
 /// Hash of the names and contents of every file below `dir`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn tree_hash(dir: &Path) -> Option<String> {
     memoized_tree_hash(dir, None)
 }
 
-/// [`tree_hash`], reading the contents once per build: every crate above a
+/// Hash a directory tree, reading its contents once per build: every crate above a
 /// `-sys` crate gets its `-L native=` directory. `memo` is the build's
 /// directory of answers. An answer is named after the directory and the
 /// identity, size and times of everything below it, so a change of any file
@@ -1657,7 +1657,11 @@ fn clippy_key(driver: Option<&Path>, inv: &Invocation, cwd: &Path, env: impl Fn(
                 h.field(sha256::hex_of(&data));
                 Ok(true)
             }
-            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::IsADirectory | io::ErrorKind::NotADirectory) => {
+            Err(e)
+                if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::IsADirectory | io::ErrorKind::NotADirectory)
+                    // Windows reports access denied when reading a directory.
+                    || (e.kind() == io::ErrorKind::PermissionDenied && path.is_dir()) =>
+            {
                 h.field("not a file");
                 Ok(false)
             }
@@ -4398,12 +4402,14 @@ mod tests {
     }
 
     /// A checkout of a workspace with one crate, and the unit of that crate.
+    #[cfg(unix)]
     struct Checkout {
         f: Fixture,
         root: PathBuf,
         cmd: String,
     }
 
+    #[cfg(unix)]
     impl Checkout {
         fn new(name: &str) -> Checkout {
             let mut f = Fixture::new(name);

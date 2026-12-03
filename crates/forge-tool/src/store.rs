@@ -417,6 +417,7 @@ fn same_file_version(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 }
 
 impl StagedOutput {
+    #[cfg(any(unix, test))]
     pub fn publish(self) -> io::Result<(PathBuf, Method)> {
         let (dest, method, _) = self.publish_with_metadata()?;
         Ok((dest, method))

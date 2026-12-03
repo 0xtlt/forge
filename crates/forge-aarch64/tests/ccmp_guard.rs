@@ -12,8 +12,10 @@ type Model = fn(Cond, Cond, Option<u64>, [u64; 4], &mut [bool; 4]) -> Option<u64
 
 /// Every pair of conditions, a register or a constant on the guard's
 /// right: one `ccmp`, one conditional branch, and the model's results.
-fn check_fused(build: fn(bool, Cond, Cond, MInst, &[MInst]) -> Vec<u32>, model: Model) {
+fn check_fused(build: fn(bool, Cond, Cond, MInst, &[MInst]) -> Vec<u32>, _model: Model) {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let mut seen = [false; 4];
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let mut runs = 0;
     for (far, rhs) in [(false, None), (false, Some(7)), (true, None), (true, Some(7))] {
         let guard = match rhs {
@@ -32,7 +34,7 @@ fn check_fused(build: fn(bool, Cond, Cond, MInst, &[MInst]) -> Vec<u32>, model: 
                 {
                     let jit = Jit::new(&w);
                     for args in inputs() {
-                        let Some(want) = model(c1, c2, rhs, args, &mut seen) else { continue };
+                        let Some(want) = _model(c1, c2, rhs, args, &mut seen) else { continue };
                         assert_eq!(jit.call(args), want, "{c1:?} {c2:?} {rhs:?} {args:x?}: {w:08x?}");
                         runs += 1;
                     }
@@ -40,7 +42,8 @@ fn check_fused(build: fn(bool, Cond, Cond, MInst, &[MInst]) -> Vec<u32>, model: 
             }
         }
     }
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
         assert!(runs > 100_000, "{runs}");
         assert_eq!(seen, [true; 4], "every pair of guard outcomes ran");
     }
