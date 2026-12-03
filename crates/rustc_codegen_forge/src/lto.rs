@@ -70,7 +70,7 @@ pub(crate) fn auto() -> bool {
 fn auto_target(target: &rustc_target::spec::Target) -> bool {
     use rustc_target::spec::{Arch, Env, Os};
     deferred_target(target)
-        || (matches!(target.os, Os::Linux) && matches!(target.env, Env::Gnu) && matches!(target.arch, Arch::AArch64 | Arch::X86_64))
+        || (matches!(target.os, Os::Linux) && matches!(target.env, Env::Gnu | Env::Musl) && matches!(target.arch, Arch::AArch64 | Arch::X86_64))
 }
 
 /// Targets where the frontend can also defer native rlib code generation.

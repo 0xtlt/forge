@@ -116,7 +116,7 @@ pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
             }
         }
         _ => Err(Error(format!(
-            "target `{triple}` is not supported by Forge yet (supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-apple-darwin, x86_64-unknown-linux-gnu)"
+            "target `{triple}` is not supported by Forge yet (supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu, aarch64-unknown-linux-musl, x86_64-apple-darwin, x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl)"
         ))),
     }
 }

@@ -42,14 +42,15 @@ fn linux_writes_elf() {
 
 #[test]
 fn x86_64_linux_writes_elf() {
-    let t = "x86_64-unknown-linux-gnu";
-    let obj = compile(t).unwrap();
-    assert_eq!(&obj[..4], b"\x7fELF", "{t}");
-    // ELFCLASS64, little endian, ET_REL, EM_X86_64.
-    assert_eq!((obj[4], obj[5], obj[16], obj[18]), (2, 1, 1, 62), "{t}");
-    // The thread-local is reached through `__tls_get_addr` (general dynamic).
-    let find = |n: &[u8]| obj.windows(n.len()).any(|w| w == n);
-    assert!(find(b"__tls_get_addr\0") && find(b".eh_frame\0") && !find(b"_ext\0"), "{t}");
+    for t in ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"] {
+        let obj = compile(t).unwrap();
+        assert_eq!(&obj[..4], b"\x7fELF", "{t}");
+        // ELFCLASS64, little endian, ET_REL, EM_X86_64.
+        assert_eq!((obj[4], obj[5], obj[16], obj[18]), (2, 1, 1, 62), "{t}");
+        // The thread-local is reached through `__tls_get_addr` (general dynamic).
+        let find = |n: &[u8]| obj.windows(n.len()).any(|w| w == n);
+        assert!(find(b"__tls_get_addr\0") && find(b".eh_frame\0") && !find(b"_ext\0"), "{t}");
+    }
 }
 
 #[test]

@@ -1628,6 +1628,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     rustc_id.field(tc.rustc.as_os_str().as_encoded_bytes());
     let rustc_id = rustc_id.hex();
     cmd.env("__FORGE_RUSTC_ID", &rustc_id);
+    cmd.env("__FORGE_HOST", tc.host());
     cmd.env_remove("__FORGE_CROSS");
     // `--host-macros` / `FORGE_HOST_MACROS=1`: proc-macros and host
     // libraries through Forge too (see `wrapper.rs`, "Host code"). The
