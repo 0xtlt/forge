@@ -294,7 +294,8 @@ fn power_plan(parsed: &CargoArgs, tc: &Toolchain) -> Result<(Budget, Jobs), Stri
 /// with the backend `plugin`, keeping the flags the user gave (`encoded`:
 /// that variable, `plain`: `RUSTDOCFLAGS`, which it replaces). None when
 /// the flags come from a cargo config, which a variable would override.
-fn doctest_flags(encoded: Option<&str>, plain: Option<&str>, in_config: bool, plugin: &str) -> Option<String> {
+/// The boolean indicates whether Forge added a backend of its own.
+fn doctest_flags(encoded: Option<&str>, plain: Option<&str>, in_config: bool, plugin: &str) -> Option<(String, bool)> {
     let mut flags: Vec<&str> = match (encoded, plain) {
         (Some(e), _) => e.split('\x1f').collect(),
         (None, Some(p)) => p.split_whitespace().collect(),
@@ -303,11 +304,42 @@ fn doctest_flags(encoded: Option<&str>, plain: Option<&str>, in_config: bool, pl
     };
     if flags.iter().any(|f| f.starts_with("-Zcodegen-backend") || *f == "codegen-backend" || f.starts_with("codegen-backend=")) {
         // The user chose a backend for the doc tests.
-        return Some(flags.join("\x1f"));
+        return Some((flags.join("\x1f"), false));
     }
     let backend = format!("-Zcodegen-backend={plugin}");
     flags.push(&backend);
-    Some(flags.join("\x1f"))
+    Some((flags.join("\x1f"), true))
+}
+
+/// Drop the backend flag Forge added if this rustdoc invocation unwinds
+/// for MSVC. Cargo's rustdoc flags apply to every selected target.
+pub(super) fn gate_doctest_backend(args: &mut Vec<OsString>, backend_flag: &OsStr, host: &str) {
+    let mut target = host;
+    let mut panic_abort = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let Some(arg) = arg.to_str() else { continue };
+        let explicit_target = match arg {
+            "--target" => iter.next().and_then(|value| value.to_str()),
+            _ => arg.strip_prefix("--target="),
+        };
+        if let Some(value) = explicit_target {
+            target = value;
+            continue;
+        }
+        let codegen = match arg {
+            "-C" | "--codegen" => iter.next().and_then(|value| value.to_str()),
+            _ => arg.strip_prefix("-C").or_else(|| arg.strip_prefix("--codegen=")),
+        };
+        if let Some(value) = codegen.and_then(|option| option.strip_prefix("panic=")) {
+            panic_abort = value == "abort";
+        }
+    }
+    if !crate::wrapper::allows_forge_unwind(target, panic_abort, false)
+        && let Some(index) = args.iter().rposition(|arg| arg == backend_flag)
+    {
+        args.remove(index);
+    }
 }
 
 fn read_manifest(dir: &Path) -> Option<toml_edit::Document<String>> {
@@ -1237,7 +1269,7 @@ fn compilation_config<'a>(
     const SETTINGS: &[&str] = &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"];
     // Only hashed when the option is on: the id of a build without it is
     // what it always was.
-    const OPTIONS: &[&str] = &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE"];
+    const OPTIONS: &[&str] = &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_FORCE_UNWIND"];
     let codegen = |name: &str| {
         (name.starts_with("FORGE_") || name.ends_with("_DEPLOYMENT_TARGET")) && crate::wrapper::tracks_env(name)
     };
@@ -1591,6 +1623,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let bin = tc.rustc.parent().unwrap_or(Path::new(""));
     cmd.env("RUSTC", &tc.rustc);
     let rustdoc = bin.join(format!("rustdoc{}", std::env::consts::EXE_SUFFIX));
+    cmd.env_remove("__FORGE_RUSTDOC").env_remove("__FORGE_RUSTDOC_BACKEND_FLAG");
     if rustdoc.exists() {
         cmd.env("RUSTDOC", &rustdoc);
     }
@@ -1630,7 +1663,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let rustc_id = rustc_id.hex();
     cmd.env("__FORGE_RUSTC_ID", &rustc_id);
     cmd.env("__FORGE_HOST", tc.host());
-    cmd.env_remove("__FORGE_CROSS");
+    cmd.env_remove("__FORGE_CROSS").env_remove("__FORGE_FORCE_UNWIND");
     // `--host-macros` / `FORGE_HOST_MACROS=1`: proc-macros and host
     // libraries through Forge too (see `wrapper.rs`, "Host code"). The
     // wrapper is told with `__FORGE_HOST_MACROS`; the variable itself is
@@ -1709,9 +1742,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             let msvc_target = targets.iter().map(String::as_str).chain(targets.is_empty().then_some(tc.host()))
                 .any(|t| t == crate::wrapper::WINDOWS_MSVC);
             if msvc_target && !parsed.unwind && (panic != "abort" || kind == Kind::Tests) {
-                cmd.env_remove("__FORGE_UNWIND");
                 note("x86_64-pc-windows-msvc unwinding is not supported by Forge yet: pass -Cpanic=abort (or --unwind)");
-            } else if panic != "abort" || kind == Kind::Tests || parsed.unwind {
+            }
+            if msvc_target && parsed.unwind {
+                cmd.env("__FORGE_FORCE_UNWIND", "1");
+            }
+            if panic != "abort" || kind == Kind::Tests || parsed.unwind {
                 cmd.env("__FORGE_UNWIND", "1");
             } else {
                 cmd.env_remove("__FORGE_UNWIND");
@@ -1733,13 +1769,29 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
                 let in_config = cargo_config_mentions(&["rustdocflags"]);
                 match doctest_flags(var("CARGO_ENCODED_RUSTDOCFLAGS").as_deref(), var("RUSTDOCFLAGS").as_deref(), in_config, &plugin.to_string_lossy()) {
-                    Some(flags) => {
+                    Some((flags, added_backend)) => {
+                        let mut forward_flags = true;
+                        if added_backend && msvc_target && !parsed.unwind {
+                            // LLVM doc tests need the native objects even
+                            // when some libraries were built with panic=abort.
+                            cmd.env("FORGE_LAZY_LIBS", "0");
+                            if rustdoc.is_file() && let Ok(exe) = std::env::current_exe() {
+                                cmd.env("RUSTDOC", exe)
+                                    .env("__FORGE_RUSTDOC", &rustdoc)
+                                    .env("__FORGE_RUSTDOC_BACKEND_FLAG", format!("-Zcodegen-backend={}", plugin.display()));
+                            } else {
+                                note("cannot wrap rustdoc: doc tests are compiled with LLVM");
+                                forward_flags = false;
+                            }
+                        }
                         // Another backend's doc tests link the libraries'
                         // own objects.
                         if !flags.split('\x1f').any(|f| f.strip_prefix("-Zcodegen-backend=") == Some(plugin.to_string_lossy().as_ref())) {
                             cmd.env("FORGE_LAZY_LIBS", "0");
                         }
-                        cmd.env("CARGO_ENCODED_RUSTDOCFLAGS", flags);
+                        if forward_flags {
+                            cmd.env("CARGO_ENCODED_RUSTDOCFLAGS", flags);
+                        }
                     }
                     None => {
                         note("rustdocflags are set in a cargo config: doc tests are compiled with LLVM");
@@ -2517,15 +2569,34 @@ mod tests {
 
     #[test]
     fn doc_tests_get_the_backend() {
-        // Doc tests are compiled by rustdoc, which the wrapper never sees.
-        assert_eq!(doctest_flags(None, None, false, "/p/lib f.dylib").as_deref(), Some("-Zcodegen-backend=/p/lib f.dylib"));
+        assert_eq!(doctest_flags(None, None, false, "/p/lib f.dylib"), Some(("-Zcodegen-backend=/p/lib f.dylib".into(), true)));
         // The user's flags stay, in either form; the encoded one wins, as in cargo.
-        assert_eq!(doctest_flags(None, Some("--cfg docsrs  -Dwarnings"), true, "/p").as_deref(), Some("--cfg\x1fdocsrs\x1f-Dwarnings\x1f-Zcodegen-backend=/p"));
-        assert_eq!(doctest_flags(Some("--cfg\x1fa b"), Some("-Dwarnings"), false, "/p").as_deref(), Some("--cfg\x1fa b\x1f-Zcodegen-backend=/p"));
+        assert_eq!(doctest_flags(None, Some("--cfg docsrs  -Dwarnings"), true, "/p"), Some(("--cfg\x1fdocsrs\x1f-Dwarnings\x1f-Zcodegen-backend=/p".into(), true)));
+        assert_eq!(doctest_flags(Some("--cfg\x1fa b"), Some("-Dwarnings"), false, "/p"), Some(("--cfg\x1fa b\x1f-Zcodegen-backend=/p".into(), true)));
         // A backend the user chose is not replaced.
-        assert_eq!(doctest_flags(None, Some("-Zcodegen-backend=cranelift"), false, "/p").as_deref(), Some("-Zcodegen-backend=cranelift"));
+        assert_eq!(doctest_flags(None, Some("-Zcodegen-backend=cranelift"), false, "/p"), Some(("-Zcodegen-backend=cranelift".into(), false)));
         // Flags from a cargo config would be lost behind a variable.
         assert_eq!(doctest_flags(None, None, true, "/p"), None);
+    }
+
+    #[test]
+    fn doctest_backend_gate_uses_each_rustdoc_invocations_target_and_panic_strategy() {
+        let backend_flag = "-Zcodegen-backend=/forge/plugin";
+        let keeps_backend = |host, flags: &[&str]| {
+            let mut args: Vec<OsString> = ["--test", "src/lib.rs"].into_iter()
+                .chain(flags.iter().copied()).chain([backend_flag]).map(OsString::from).collect();
+            gate_doctest_backend(&mut args, OsStr::new(backend_flag), host);
+            assert_eq!(args[1], "src/lib.rs");
+            args.iter().any(|arg| arg == backend_flag)
+        };
+        let msvc = crate::wrapper::WINDOWS_MSVC;
+        let gnu = crate::wrapper::WINDOWS_GNU;
+        assert!(!keeps_backend(gnu, &["--target", msvc]));
+        assert!(keeps_backend(msvc, &["--target", gnu]));
+        assert!(!keeps_backend(msvc, &[]));
+        assert!(keeps_backend(gnu, &["--target=x86_64-pc-windows-msvc", "-Cpanic=abort"]));
+        assert!(keeps_backend(msvc, &["-C", "panic=abort"]));
+        assert!(!keeps_backend(msvc, &["-Cpanic=abort", "--codegen=panic=unwind"]));
     }
 
     #[test]

@@ -421,7 +421,7 @@ fn main() -> ExitCode {
     if let Some(rustdoc) = std::env::var_os("__FORGE_RUSTDOC")
         && args.peek().is_some_and(|arg| arg.as_encoded_bytes().starts_with(b"-"))
     {
-        return child_exit_code(wrapper::run_rustdoc(&rustdoc, &args.collect::<Vec<_>>()));
+        return child_exit_code(wrapper::run_rustdoc(&rustdoc, args.collect()));
     }
     let valid_name = argv0.as_deref().is_none_or(|name| name.to_str().is_some());
     let Some(argv) = valid_name.then(|| args.map(|arg| arg.into_string().ok()).collect::<Option<Vec<String>>>()).flatten() else {

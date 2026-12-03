@@ -145,6 +145,10 @@ pub fn is_experimental_windows(target: &str) -> bool {
     matches!(target, WINDOWS_GNU | WINDOWS_MSVC)
 }
 
+pub(super) fn allows_forge_unwind(target: &str, panic_abort: bool, force_unwind: bool) -> bool {
+    target != WINDOWS_MSVC || panic_abort || force_unwind
+}
+
 pub fn supported_target(target: &str) -> bool {
     FORGE_TARGETS.contains(&target)
         || (is_experimental_windows(target) && std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() == Ok("1"))
@@ -164,6 +168,8 @@ pub struct Ctx {
     /// When false, such units are host code of a `panic = "abort"` build
     /// (build scripts, proc-macro dependencies) and stay on LLVM.
     pub unwind: bool,
+    /// Explicit opt-in via `--unwind`, including for experimental targets.
+    pub force_unwind: bool,
     pub cross: bool,
     /// Host triple reported by `rustc -vV` (defaults to [`HOST_TARGET`]).
     pub host: String,
@@ -193,6 +199,7 @@ impl Ctx {
             backend: var("__FORGE_BACKEND"),
             backend_id: var("__FORGE_BACKEND_ID").unwrap_or_else(|| "llvm".into()),
             unwind: var("__FORGE_UNWIND").is_some(),
+            force_unwind: var("__FORGE_FORCE_UNWIND").is_some(),
             cross: var("__FORGE_CROSS").is_some(),
             host: var("__FORGE_HOST").unwrap_or_else(|| HOST_TARGET.to_string()),
             host_macros: var("__FORGE_HOST_MACROS").is_some(),
@@ -380,6 +387,27 @@ impl<'a> Invocation<'a> {
         links && self.emit.contains(&"link")
     }
 
+    fn effective_target(&self) -> &str {
+        self.target.unwrap_or(HOST_TARGET)
+    }
+
+    fn panic_allows_forge(&self, ctx: &Ctx) -> bool {
+        allows_forge_unwind(self.effective_target(), self.panic_abort, ctx.force_unwind)
+    }
+
+    fn has_explicit_linker(&self) -> bool {
+        self.hashed.iter()
+            .filter(|(flag, _)| matches!(*flag, "-C" | "--codegen"))
+            .any(|&(_, value)| matches!(value.split('=').next(), Some("linker" | "linker-flavor" | "linker_flavor")))
+    }
+
+    fn link_cache_blocker(&self, lib: Option<&OsStr>) -> Option<&'static str> {
+        // The linker can use LIB to resolve both explicit inputs and
+        // /DEFAULTLIB directives embedded in objects or archives.
+        (self.effective_target() == WINDOWS_MSVC && self.is_link() && lib.is_some())
+            .then_some("MSVC LIB search paths are not tracked")
+    }
+
     /// Can a library of this unit's side of the build be without native
     /// code (the plugin's "libraries without native code": its object is a
     /// stub, and the crate that links compiles the module written next to
@@ -464,6 +492,7 @@ impl<'a> Invocation<'a> {
             && (self.panic_abort || ctx.unwind)
             && !self.crate_types.contains(&"proc-macro");
         ctx.backend.is_some()
+            && self.panic_allows_forge(ctx)
             && (target_code || (ctx.host_macros && self.host_code(ctx)))
             // With `-Zbuild-std`: its build script enables the `f16` and
             // `f128` routines from the cfgs of rustc's default backend,
@@ -1078,14 +1107,22 @@ fn mentioned_files<'a>(value: &'a str, cwd: &'a Path) -> impl Iterator<Item = Pa
     value
         .split([',', '='])
         .flat_map(|piece| piece.split_whitespace().chain(piece.contains(char::is_whitespace).then_some(piece)))
-        .flat_map(|piece| {
-            let def = piece.get(..5).filter(|p| p.eq_ignore_ascii_case("/def:") || p.eq_ignore_ascii_case("-def:")).map(|_| &piece[5..]);
-            [Some(piece), piece.strip_prefix("-T"), piece.strip_prefix("-L"), def]
-        })
+        .flat_map(|piece| [Some(piece), piece.strip_prefix("-T"), piece.strip_prefix("-L")])
         .flatten()
         .filter(|piece| piece.contains(['/', '.']) && !piece.starts_with('-'))
         .map(move |p| cwd.join(p))
         .filter(|p| p.is_file())
+}
+
+fn msvc_definition_file(arg: &str) -> Option<&str> {
+    fn unquote(arg: &str) -> &str {
+        arg.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(arg)
+    }
+
+    let arg = unquote(arg);
+    let prefix = arg.get(..5)?;
+    (prefix.eq_ignore_ascii_case("/def:") || prefix.eq_ignore_ascii_case("-def:"))
+        .then(|| unquote(&arg[5..]))
 }
 
 fn id_file(artifact: &Path) -> PathBuf {
@@ -1245,6 +1282,10 @@ pub fn level1_key(
     // The plugin only matters to the units it compiles; the others (host
     // code, checks, tests) are shared with LLVM-only builds.
     h.field(if uses_forge { ctx.backend_id.as_str() } else { "llvm" });
+    if inv.is_link() && inv.has_explicit_linker() {
+        // Older wrappers could inject a linker over an explicit choice.
+        h.field("explicit-linker");
+    }
     h.field(paths.norm_workspace(cwd).as_bytes());
     h.field("args");
     for (flag, value) in &inv.hashed {
@@ -1254,8 +1295,24 @@ pub fn level1_key(
         // A linker script, an object file or a PGO profile named by a flag
         // is an input that no dep-info lists.
         if matches!(*flag, "-C" | "--codegen" | "-Z") {
-            for file in mentioned_files(value, Path::new(cwd)) {
-                hash_inputs(&mut h, file_sha(&file));
+            let mut hash_argument = |arg, linker| {
+                if linker && let Some(def) = msvc_definition_file(arg) {
+                    hash_inputs(&mut h, file_sha(&Path::new(cwd).join(def)));
+                } else {
+                    for file in mentioned_files(arg, Path::new(cwd)) {
+                        hash_inputs(&mut h, file_sha(&file));
+                    }
+                }
+            };
+            let (option, arg) = value.split_once('=').unwrap_or((value, ""));
+            match (*flag, option) {
+                ("-C" | "--codegen", "link-arg" | "link_arg") | ("-Z", "pre-link-arg" | "pre_link_arg") => hash_argument(arg, true),
+                ("-C" | "--codegen", "link-args" | "link_args") | ("-Z", "pre-link-args" | "pre_link_args") => {
+                    for arg in arg.split_whitespace() {
+                        hash_argument(arg, true);
+                    }
+                }
+                _ => hash_argument(value, false),
             }
         }
     }
@@ -1838,10 +1895,13 @@ fn rustdoc_linker_flags<'a>(host: &str, args: impl Iterator<Item = &'a str>) -> 
     if test && target.is_some_and(|target| cross_musl_linker(host, target, &codegen)) { &MUSL_LINKER_FLAGS } else { &[] }
 }
 
-pub fn run_rustdoc(rustdoc: &OsStr, args: &[OsString]) -> i32 {
+pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
     let host = std::env::var("__FORGE_HOST").unwrap_or_else(|_| HOST_TARGET.to_owned());
+    if let Some(flag) = std::env::var_os("__FORGE_RUSTDOC_BACKEND_FLAG") {
+        crate::front::gate_doctest_backend(&mut args, &flag, &host);
+    }
     let extra = rustdoc_linker_flags(&host, args.iter().map(|arg| arg.to_str().unwrap_or_default()));
-    match Command::new(rustdoc).args(extra).args(args).env_remove("__FORGE_RUSTDOC").status() {
+    match Command::new(rustdoc).args(extra).args(args).env_remove("__FORGE_RUSTDOC").env_remove("__FORGE_RUSTDOC_BACKEND_FLAG").status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(e) => {
             eprintln!("forge: cannot run {}: {e}", Path::new(rustdoc).display());
@@ -1875,11 +1935,10 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
         return None;
     }
     // Whoever names a linker, or its flavor, decides.
-    let chosen = has_explicit_linker(inv.hashed.iter().copied());
     // Cross-linking x86_64-pc-windows-msvc from a non-Windows host uses rustc's
     // bundled `rust-lld` (`lld-link` flavor) when no linker was specified.
     if !cfg!(windows) && inv.target == Some(WINDOWS_MSVC) {
-        if !chosen {
+        if !inv.has_explicit_linker() {
             extra.push("-Clinker=rust-lld".to_string());
         }
         return None;
@@ -1897,7 +1956,7 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
     let answers = fs::read_to_string(link_tools_file(ctx.session.as_deref()?)).ok()?;
     let mut answers = answers.lines().map(|l| Some(l.to_string()).filter(|l| l.starts_with('/')));
     let (cc, sdk) = (answers.next().flatten(), answers.next().flatten());
-    if let (Some(cc), false) = (cc, chosen) {
+    if let (Some(cc), false) = (cc, has_explicit_linker(inv.hashed.iter().copied())) {
         extra.push(format!("-Clinker={cc}"));
     }
     sdk.filter(|_| std::env::var_os("SDKROOT").is_none())
@@ -3361,7 +3420,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     }
 
     let out_dir = inv.out_dir.to_string_lossy().into_owned();
-    let mut why_not = inv.uncacheable;
+    let mut why_not = inv.uncacheable.or_else(|| inv.link_cache_blocker(std::env::var_os("LIB").as_deref()));
     if target_dir.is_none() {
         why_not = why_not.or(Some("no target directory"));
     }
@@ -3525,6 +3584,7 @@ mod tests {
                     llvm_threads: None,
                     session: None,
                     unwind: false,
+                    force_unwind: false,
                     cross: false,
                     host: HOST_TARGET.into(),
                     host_macros: false,
@@ -4042,7 +4102,7 @@ mod tests {
         assert!(!forge(&base.replace("-C panic=abort", "")), "host code of a panic=abort build stays on LLVM");
         let unwinding = Ctx { unwind: true, ..f.ctx.clone() };
         let uw = |cmd: &str| parse_invocation(cmd).unwrap().uses_forge(&unwinding);
-        assert!(uw(&base.replace("-C panic=abort", "")), "panic=unwind builds and tests go through Forge");
+        assert_eq!(uw(&base.replace("-C panic=abort", "")), HOST_TARGET != WINDOWS_MSVC);
         assert!(!uw(&base.replace("--crate-type lib", "--crate-type proc-macro")));
         assert!(!forge(&base.replace("--crate-type lib", "--crate-type proc-macro")));
         assert!(forge(&format!("{base} --target x86_64-unknown-linux-gnu")));
@@ -4057,6 +4117,61 @@ mod tests {
         assert!(is_experimental_windows("x86_64-pc-windows-msvc"));
         assert!(!is_experimental_windows("aarch64-apple-darwin"));
         assert!(!forge(&base.replace("dep-info,metadata,link", "dep-info,metadata")), "check builds generate no code");
+    }
+
+    #[test]
+    fn msvc_unwind_gate_only_applies_to_the_current_target() {
+        let f = Fixture::new("msvc-unwind");
+        let ctx = Ctx { cross: true, unwind: true, ..f.ctx.clone() };
+        let forced = Ctx { force_unwind: true, ..ctx.clone() };
+        let abort = f.cmdline();
+        let unwind = abort.replace("-C panic=abort", "");
+        let allowed = |ctx: &Ctx, cmd: &str, target: &str| {
+            parse_invocation(&format!("{cmd} --target={target}")).unwrap().panic_allows_forge(ctx)
+        };
+        assert!(allowed(&ctx, &unwind, WINDOWS_GNU));
+        assert!(!allowed(&ctx, &unwind, WINDOWS_MSVC));
+        assert!(allowed(&ctx, &abort, WINDOWS_MSVC));
+        assert!(allowed(&forced, &unwind, WINDOWS_MSVC));
+        assert_eq!(parse_invocation(&unwind).unwrap().panic_allows_forge(&ctx), HOST_TARGET != WINDOWS_MSVC);
+    }
+
+    #[test]
+    fn msvc_link_cache_bypasses_untracked_lib_search_paths() {
+        let f = Fixture::new("msvc-lib");
+        let base = f.cmdline().replace("--crate-type lib", "--crate-type bin");
+        let msvc = format!("{base} --target={WINDOWS_MSVC}");
+        let gnu = format!("{base} --target={WINDOWS_GNU}");
+        let rlib = msvc.replace("--crate-type bin", "--crate-type rlib");
+        let blocked = |cmd: &str, lib| parse_invocation(cmd).unwrap().link_cache_blocker(lib).is_some();
+        assert!(blocked(&msvc, Some(OsStr::new("sdk;vendor"))));
+        assert!(!blocked(&msvc, None));
+        assert!(!blocked(&gnu, Some(OsStr::new("sdk;vendor"))));
+        assert!(!blocked(&rlib, Some(OsStr::new("sdk;vendor"))));
+        assert_eq!(blocked(&base, Some(OsStr::new("sdk"))), HOST_TARGET == WINDOWS_MSVC);
+    }
+
+    #[test]
+    fn msvc_definition_file_contents_key_the_whole_path() {
+        let f = Fixture::new("msvc-def");
+        let base = f.cmdline().replace("--crate-type lib", "--crate-type bin");
+        for (arg, filename) in [
+            ("/DEF:exports,release.def", "exports,release.def"),
+            (r#"/DEF:"foo.def""#, "foo.def"),
+            (r#"-dEf:"exports = release,64.def""#, "exports = release,64.def"),
+        ] {
+            let option = format!("link-arg={arg}");
+            let inv = Invocation::parse(base.split_whitespace().chain(["-C", &option])).unwrap();
+            let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], false);
+            assert_eq!(key().2, Some("untracked build input"));
+            let file = f.dir.join(filename);
+            fs::write(&file, "EXPORTS\n  foo\n").unwrap();
+            let (before, _, blocker) = key();
+            assert_eq!(blocker, None);
+            fs::write(&file, "EXPORTS\n  bar\n").unwrap();
+            assert_ne!(before, key().0, "{arg}");
+        }
+        assert_eq!(msvc_definition_file(r#"/DEF:"a"b.def""#), Some(r#"a"b.def"#));
     }
 
     /// A unit of host code as cargo asks for it, in a directory of its own.
@@ -4089,7 +4204,7 @@ mod tests {
         let lib = f.cmdline().replace("-C panic=abort ", "");
         let mac = lib.replace("--crate-type lib", "--crate-type proc-macro");
         let script = lib.replace("--crate-type lib", "--crate-type bin").replace("--crate-name foo", "--crate-name build_script_build");
-        let on = |ctx: &Ctx| Ctx { host_macros: true, ..ctx.clone() };
+        let on = |ctx: &Ctx| Ctx { host_macros: true, force_unwind: true, ..ctx.clone() };
         let forge = |ctx: &Ctx, cmd: &str| parse_invocation(cmd).unwrap().uses_forge(ctx);
         let host = |ctx: &Ctx, cmd: &str| parse_invocation(cmd).unwrap().host_code(ctx);
         // A `panic = "abort"` build for this machine: the units without
@@ -4101,7 +4216,7 @@ mod tests {
         assert!(host(&abort, &mac) && host(&abort, &lib) && !host(&abort, &script) && !host(&abort, &f.cmdline()));
         // An unwinding build: the libraries are both sides', and Forge's
         // already; the option adds the proc-macros.
-        let unwind = Ctx { unwind: true, ..f.ctx.clone() };
+        let unwind = Ctx { unwind: true, force_unwind: true, ..f.ctx.clone() };
         assert!(!forge(&unwind, &mac) && forge(&unwind, &lib) && forge(&unwind, &script));
         assert!(forge(&on(&unwind), &mac) && host(&unwind, &mac) && !host(&unwind, &lib));
         // Another target: what has no `--target` is code for this machine.
@@ -4939,6 +5054,29 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn cross_msvc_linker_default_respects_explicit_codegen_options() {
+        let f = Fixture::new("msvc-linker");
+        let lib = f.cmdline() + " --target=x86_64-pc-windows-msvc";
+        let bin = lib.replace("--crate-type lib", "--crate-type bin");
+        let step = |cmdline: &str| {
+            let args = args(cmdline);
+            let inv = Invocation::parse(args.iter().map(String::as_str)).unwrap();
+            let mut extra = Vec::new();
+            assert_eq!(link_step(&f.ctx, &inv, &args, &mut extra), None);
+            extra
+        };
+        assert!(step(&lib).is_empty());
+        assert_eq!(step(&bin), ["-Clinker=rust-lld"]);
+        for option in [
+            "-Clinker=lld-link", "-C linker=lld-link", "--codegen=linker=lld-link", "--codegen linker=lld-link",
+            "-Clinker-flavor=msvc", "-C linker-flavor=msvc", "--codegen=linker-flavor=msvc", "--codegen linker-flavor=msvc",
+        ] {
+            assert!(step(&format!("{bin} {option}")).is_empty(), "{option}");
+        }
+    }
+
+    #[test]
     #[cfg(target_os = "macos")]
     fn link_steps_use_what_the_front_end_found() {
         let mut f = Fixture::new("linkstep");
@@ -4968,10 +5106,6 @@ mod tests {
         // The user's linker stays, and so does another target's.
         assert_eq!(step(&f, &(bin.clone() + " -C linker=/my/ld")), (String::new(), sdk.clone()));
         assert_eq!(step(&f, &(bin.clone() + " --target aarch64-unknown-linux-gnu")), (String::new(), None));
-        // Cross-linking x86_64-pc-windows-msvc uses rust-lld unless a linker is chosen.
-        assert_eq!(step(&f, &(bin.clone() + " --target x86_64-pc-windows-msvc")), ("-Clinker=rust-lld".to_string(), None));
-        assert_eq!(step(&f, &(lib.clone() + " --target x86_64-pc-windows-msvc")), (String::new(), None));
-        assert_eq!(step(&f, &(bin.clone() + " --target x86_64-pc-windows-msvc -C linker=lld-link")), (String::new(), None));
         // An answer that is not a path is no answer.
         fs::write(link_tools_file(&session), "\n/sdks/MacOSX.sdk\n").unwrap();
         assert_eq!(step(&f, &bin), (String::new(), sdk));
