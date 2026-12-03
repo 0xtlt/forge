@@ -396,9 +396,7 @@ impl<'a> Invocation<'a> {
     }
 
     fn has_explicit_linker(&self) -> bool {
-        self.hashed.iter()
-            .filter(|(flag, _)| matches!(*flag, "-C" | "--codegen"))
-            .any(|&(_, value)| matches!(value.split('=').next(), Some("linker" | "linker-flavor" | "linker_flavor")))
+        has_linker_or_flavor(self.hashed.iter().copied())
     }
 
     fn link_cache_blocker(&self, lib: Option<&OsStr>) -> Option<&'static str> {
@@ -1787,6 +1785,10 @@ fn codegen_options<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> impl I
     })
 }
 
+fn has_linker_or_flavor<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+    codegen_options(args).any(|(key, _)| matches!(key.as_ref(), "linker" | "linker-flavor"))
+}
+
 /// Cargo forwards a configured target linker as a codegen option.
 fn has_explicit_linker<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
     codegen_options(args).any(|(key, value)| match key.as_ref() {
@@ -1892,7 +1894,12 @@ fn rustdoc_linker_flags<'a>(host: &str, args: impl Iterator<Item = &'a str>) -> 
             }
         }
     }
-    if test && target.is_some_and(|target| cross_musl_linker(host, target, &codegen)) { &MUSL_LINKER_FLAGS } else { &[] }
+    match target.filter(|_| test) {
+        Some(WINDOWS_MSVC) if !host.split('-').any(|part| part == "windows")
+            && !has_linker_or_flavor(codegen.iter().copied()) => &["-Clinker=rust-lld"],
+        Some(target) if cross_musl_linker(host, target, &codegen) => &MUSL_LINKER_FLAGS,
+        _ => &[],
+    }
 }
 
 pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
@@ -1934,7 +1941,6 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
     if !inv.is_link() {
         return None;
     }
-    // Whoever names a linker, or its flavor, decides.
     // Cross-linking x86_64-pc-windows-msvc from a non-Windows host uses rustc's
     // bundled `rust-lld` (`lld-link` flavor) when no linker was specified.
     if !cfg!(windows) && inv.target == Some(WINDOWS_MSVC) {
@@ -5131,6 +5137,25 @@ mod tests {
             "-Clinker_features=-lld",
         ] {
             assert!(flags(&format!("--test --target {target} src/lib.rs {opt_out}")).is_empty(), "{opt_out}");
+        }
+    }
+
+    #[test]
+    fn rustdoc_defaults_cross_msvc_doctests_to_rust_lld() {
+        let flags = |host, command: &str| rustdoc_linker_flags(host, command.split_whitespace());
+        let host = "aarch64-apple-darwin";
+        let target = "--target=x86_64-pc-windows-msvc";
+        let doctest = format!("--test {target}");
+        assert_eq!(flags(host, &doctest), ["-Clinker=rust-lld"]);
+        assert!(flags(host, target).is_empty());
+        assert!(flags("x86_64-pc-windows-gnu", &doctest).is_empty());
+        for option in [
+            "-Clinker=lld-link",
+            "-C linker=lld-link",
+            "--codegen=linker-flavor=msvc",
+            "--codegen linker_flavor=msvc",
+        ] {
+            assert!(flags(host, &format!("{doctest} {option}")).is_empty(), "{option}");
         }
     }
 
