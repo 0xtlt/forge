@@ -156,7 +156,7 @@ fn remove_store_backs(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
         return false;
     }
     let ana = crate::util::analyses_rpo(f);
-    let alias = AliasInfo::shared(f, ana.rpo(), cx, untouched);
+    let alias = AliasInfo::shared_recycled(f, ana.rpo(), cx, untouched);
     drop(ana);
     let mut changed = false;
     // Loads whose place still holds what they read.
@@ -345,7 +345,7 @@ fn merge_half_stores(f: &mut Function) -> bool {
 /// `untouched`: the pass has not changed the function so far.
 fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
     let ana = crate::util::analyses_rpo(f);
-    let alias = AliasInfo::shared(f, ana.rpo(), cx, untouched);
+    let alias = AliasInfo::shared_recycled(f, ana.rpo(), cx, untouched);
     drop(ana);
     let nslots = f.slots.len();
     let local_slot = |l: &Loc| match l.base {

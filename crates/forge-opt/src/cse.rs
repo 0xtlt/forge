@@ -690,7 +690,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
             }
         }
         let has_loads = loads >= 2 || (loads == 1 && has_store);
-        let alias = if has_loads { Some(AliasInfo::shared(f, &[entry], cx, !removed)) } else { None };
+        let alias = if has_loads { Some(AliasInfo::shared_recycled(f, &[entry], cx, !removed)) } else { None };
         let mut tables = TABLES.try_with(|t| std::mem::take(&mut *t.borrow_mut())).unwrap_or_default();
         tables.pure.reserve((live / 2).min(2048));
         let mut st = State {
@@ -760,7 +760,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         }
     }
     let has_loads = loads >= 2 || (loads == 1 && (has_store || cfg.preds(load_block).contains(&load_block)));
-    let alias = if has_loads { Some(AliasInfo::shared(f, &dt.rpo, cx, !removed)) } else { None };
+    let alias = if has_loads { Some(AliasInfo::shared_recycled(f, &dt.rpo, cx, !removed)) } else { None };
     let nblocks = f.blocks.len();
     // The tables of the previous function on this thread, empty, so that
     // they are not allocated (and grown) again for every function.
@@ -2572,6 +2572,37 @@ block2:
 mod tests {
     use super::*;
     use forge_interp::{Val, run_outcome};
+
+    #[test]
+    fn opaque_call_clobbers_a_stack_slot_passed_through_a_value_alias() {
+        let mut m = forge_ir::parse::parse_module(r#"
+decl @writer(i64) import
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(q: i64):
+  p = stack_addr ss0
+  seven = iconst.i64 7
+  store seven, p
+  call @writer(q)
+  loaded = load.i64 p
+  return loaded
+}
+"#).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let entry = f.layout[0];
+        let q = f.block_params(entry)[0];
+        let p = f.first_result(f.block_insts(entry)[0]);
+        let load = f.block_insts(entry)[4];
+        let loaded = f.first_result(load);
+        f.replace_uses(q, p);
+
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        cse(f, &cx);
+
+        assert!(f.block_insts(entry).contains(&load), "{f}");
+        assert_eq!(f.resolve(loaded), loaded, "{f}");
+    }
 
     fn check<const N: usize>(
         src: &str,

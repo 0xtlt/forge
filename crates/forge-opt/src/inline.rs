@@ -907,8 +907,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         if inlined && crate::options().print_after.as_deref().is_some_and(|p| p == "inline" || p == "all") && crate::options().prints(&body.name) {
             eprintln!("; after inline\n{}", forge_ir::print::function_to_string(&body, Some(decls)));
         }
-        // A body its own crate already took this far (`pre_opt`) is
-        // unchanged unless something new was inlined into it.
+        // A `pre_opt` body may have come from an O1 producer, whose early
+        // pipeline does not run compact.
         let early_clean = if inlined || !body.pre_opt {
             // An indirect call may become a direct one in there (the
             // closure behind a `&mut dyn FnMut` of a callee inlined above).
@@ -924,7 +924,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             }
             clean
         } else {
-            crate::pre_opt_clean_mask(level, decls.unwind && body.has_invoke())
+            crate::early_clean_mask(level, decls.unwind && body.has_invoke(), false)
         };
         let t0 = crate::options().time.then(Instant::now);
         let sum = attrs.and_then(|a| crate::fnattr::summarize(&body, fid, decls, &|g| a.get(g)));
@@ -1538,7 +1538,7 @@ fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, cache: Option<&forg
     if let Some((queries, saved)) = cache.restore::<(Queries, Function)>(fid, key)
         && queries.iter().all(|&(id, before)| facts(id) == before) {
         *body = saved;
-        return crate::pre_opt_clean_mask(cx.level, cx.decls.unwind && body.has_invoke());
+        return crate::early_clean_mask(cx.level, cx.decls.unwind && body.has_invoke(), true);
     }
     let (clean, ids) = crate::fnattr::track_queries(|| run(body));
     let queries: Queries = ids.into_iter().map(|id| (id, facts(id))).collect();
@@ -3252,8 +3252,7 @@ fn inline_call_ex(
     }
     // Pass 2: remap operands.
     let mv = |v: Value| -> Value {
-        let r = vmap[v.index()];
-        let r = if r.is_valid() { r } else { vmap[callee.resolve(v).index()] };
+        let r = vmap[callee.resolve(v).index()];
         debug_assert!(r.is_valid(), "inline: unmapped value {v} in {}", callee.name);
         r
     };
@@ -3571,6 +3570,39 @@ mod tests {
     use forge_ir::{parse::parse_module, verify::verify_module};
 
     use super::*;
+
+    #[test]
+    fn inline_call_uses_the_resolved_callee_return_value() {
+        let mut m = parse_module(r#"
+func @callee() -> i64 local {
+block0:
+  a = iconst.i64 1
+  b = iconst.i64 2
+  return b
+}
+func @caller() -> i64 export {
+block0:
+  r = call @callee()
+  return r
+}
+"#).unwrap();
+        let callee_id = m.decls.func_by_name("callee").unwrap();
+        let caller_id = m.decls.func_by_name("caller").unwrap();
+        let mut callee = m.bodies[callee_id.index()].take().unwrap();
+        let insts = callee.block_insts(callee.layout[0]);
+        let (a, b) = (callee.first_result(insts[0]), callee.first_result(insts[1]));
+        callee.replace_uses(b, a);
+
+        let caller = m.bodies[caller_id.index()].as_mut().unwrap();
+        let entry = caller.layout[0];
+        let call = caller.block_insts(entry)[0];
+        let (cloned, cont) = inline_call(caller, entry, 0, call, &callee);
+        caller.layout.extend(cloned);
+        caller.layout.push(cont);
+
+        verify_module(&m).unwrap();
+        assert_eq!(run_outcome(&m, caller_id, &[], 20).result.unwrap(), vec![Val::i64(1)]);
+    }
 
     /// About 160 instructions at the inliner's cost model.
     fn work(prefix: &str, a: &str, b: &str) -> String {

@@ -1562,8 +1562,28 @@ pub struct AliasInfo {
     lb: LowerBounds,
 }
 
-impl Drop for AliasInfo {
+/// Recycle the buffers once the last internal user lets go of the facts.
+#[derive(Clone)]
+pub(crate) struct SharedAlias(std::rc::Rc<AliasInfo>);
+
+impl std::ops::Deref for SharedAlias {
+    type Target = AliasInfo;
+
+    fn deref(&self) -> &AliasInfo {
+        &self.0
+    }
+}
+
+impl Drop for SharedAlias {
     fn drop(&mut self) {
+        if let Some(facts) = std::rc::Rc::get_mut(&mut self.0) {
+            facts.recycle();
+        }
+    }
+}
+
+impl AliasInfo {
+    fn recycle(&mut self) {
         let _ = ALIAS_SCRATCH.try_with(|s| {
             if let Ok(mut sc) = s.try_borrow_mut() {
                 if self.slot_of.capacity() > sc.slot_of.capacity() && self.slot_of.capacity() <= 65536 {
@@ -1589,7 +1609,7 @@ thread_local! {
     /// the [`SHARING`] passes is running as a step of [`crate::run_passes`]
     /// (or has just run and reported no change), `Some(None)` when none
     /// of them has computed the facts since the function last changed.
-    static SHARED: std::cell::RefCell<Option<Option<std::rc::Rc<AliasInfo>>>> = const { std::cell::RefCell::new(None) };
+    static SHARED: std::cell::RefCell<Option<Option<SharedAlias>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The passes that leave the function as it was when they report no change
@@ -1632,13 +1652,17 @@ impl AliasInfo {
     /// (`FORGE_VERIFY_EACH_PASS=1` checks that what is handed out is what a
     /// fresh computation returns.)
     pub fn shared(f: &Function, rpo: &[Block], cx: &crate::PassCtx, untouched: bool) -> std::rc::Rc<AliasInfo> {
+        Self::shared_recycled(f, rpo, cx, untouched).0.clone()
+    }
+
+    pub(crate) fn shared_recycled(f: &Function, rpo: &[Block], cx: &crate::PassCtx, untouched: bool) -> SharedAlias {
         SHARED.with(|c| {
             let mut c = c.borrow_mut();
             if !untouched {
                 if let Some(slot) = &mut *c {
                     *slot = None;
                 }
-                return std::rc::Rc::new(Self::compute_lb::<true>(f, rpo, Some(cx), false));
+                return SharedAlias(std::rc::Rc::new(Self::compute_with_order_cx(f, rpo, Some(cx))));
             }
             if let Some(Some(a)) = &*c {
                 if crate::options().verify_each {
@@ -1646,7 +1670,7 @@ impl AliasInfo {
                 }
                 return a.clone();
             }
-            let a = std::rc::Rc::new(Self::compute_lb::<true>(f, rpo, Some(cx), false));
+            let a = SharedAlias(std::rc::Rc::new(Self::compute_with_order_cx(f, rpo, Some(cx))));
             if let Some(slot) = &mut *c {
                 *slot = Some(a.clone());
             }
@@ -1692,7 +1716,7 @@ impl AliasInfo {
     }
 
     pub fn compute_with_order_cx(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> AliasInfo {
-        Self::compute_lb::<false>(f, rpo, cx, false)
+        Self::compute_dispatch(f, rpo, cx, false)
     }
 
     /// [`Self::compute_cx`] with the lower bounds of loop pointers (see
@@ -1707,7 +1731,15 @@ impl AliasInfo {
 
     pub fn compute_with_lower_bounds_rpo(f: &Function, rpo: &[Block], cx: &crate::PassCtx) -> AliasInfo {
         let lb = crate::options().alias_lb_eager || has_loop_pointer(f, rpo);
-        Self::compute_lb::<true>(f, rpo, Some(cx), lb)
+        Self::compute_dispatch(f, rpo, Some(cx), lb)
+    }
+
+    fn compute_dispatch(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>, lb: bool) -> AliasInfo {
+        if f.has_aliases() {
+            Self::compute_lb::<false>(f, rpo, cx, lb)
+        } else {
+            Self::compute_lb::<true>(f, rpo, cx, lb)
+        }
     }
 
     fn compute_lb<const RESOLVED: bool>(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>, lb: bool) -> AliasInfo {

@@ -60,7 +60,12 @@ thread_local! {
 }
 
 fn recycle_scratch(sc: SlotFwdScratch) {
-    if sc.der_index.capacity() <= 1 << 16 && sc.der_data.capacity() <= 1 << 16 && sc.cc_der.capacity() <= 1 << 16 && sc.slots.capacity() <= 512 {
+    if sc.der_index.capacity() > 1 << 16 || sc.der_data.capacity() > 1 << 16 || sc.cc_der.capacity() > 1 << 16 || sc.slots.capacity() > 512 {
+        return;
+    }
+    // Include buffers left over from previous functions with more slots.
+    let access_capacity: usize = sc.slots.iter().map(|slot| slot.stores.capacity() + slot.loads.capacity()).sum();
+    if access_capacity <= 1 << 12 {
         let _ = SLOTFWD_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
     }
 }

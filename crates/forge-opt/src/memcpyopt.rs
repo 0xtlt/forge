@@ -58,17 +58,17 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
     if f.slots.is_empty() {
         let ana = crate::util::analyses_rpo(f);
-        let alias = AliasInfo::shared(f, ana.rpo(), cx, true);
+        let alias = AliasInfo::shared_recycled(f, ana.rpo(), cx, true);
         return forward(f, cx, &alias, &ana);
     }
     // Building in place first: forwarding would turn reads of the final
     // destination into reads of the temporary and keep it alive.
     let mut changed = merge_slots(f);
     let ana = crate::util::analyses_rpo(f);
-    let mut alias = AliasInfo::shared(f, ana.rpo(), cx, !changed);
+    let mut alias = AliasInfo::shared_recycled(f, ana.rpo(), cx, !changed);
     if build_in_place(f, cx, &alias, &ana) {
         changed = true;
-        alias = AliasInfo::shared(f, ana.rpo(), cx, false);
+        alias = AliasInfo::shared_recycled(f, ana.rpo(), cx, false);
     }
     // Only reuse the slot facts while the instructions that produced them
     // are unchanged. Forwarding can introduce a new address or remove a copy.

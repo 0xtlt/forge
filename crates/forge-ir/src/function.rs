@@ -515,9 +515,14 @@ impl Function {
         }
     }
 
+    /// Whether a value's definition is an alias.
+    pub fn has_aliases(&self) -> bool {
+        self.values.iter().any(|v| matches!(v.def, ValueDef::Alias(_)))
+    }
+
     /// Replaces every aliased operand with its resolved value.
     pub fn resolve_all_aliases(&mut self) {
-        if !self.values.iter().any(|v| matches!(v.def, ValueDef::Alias(_))) {
+        if !self.has_aliases() {
             return;
         }
         // Compress paths in the operand map. Keep the definitions intact
