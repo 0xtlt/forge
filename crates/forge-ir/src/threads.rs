@@ -36,7 +36,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// How often a pool that could use more threads asks for one.
-const POLL: Duration = Duration::from_millis(1);
+const POLL: Duration = Duration::from_millis(3);
 
 #[derive(Debug, PartialEq, Eq)]
 struct Config {

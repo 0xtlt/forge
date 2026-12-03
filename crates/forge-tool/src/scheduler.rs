@@ -610,11 +610,11 @@ mod broker {
     use std::thread::JoinHandle;
 
     /// How often a broker checks its FIFO during a burst and its grace period.
-    const TICK: Duration = Duration::from_millis(2);
-    const IDLE_TICK: Duration = Duration::from_millis(5);
+    const TICK: Duration = Duration::from_millis(3);
+    const IDLE_TICK: Duration = Duration::from_millis(10);
     /// How many uncontended idle ticks to keep extra tokens warm in the FIFO
     /// across short serial gaps between parallel backend phases (~60 ms).
-    const IDLE_GRACE: u8 = 30;
+    const IDLE_GRACE: u8 = 20;
 
     /// Serves the jobserver of one rustc.
     #[derive(Debug)]

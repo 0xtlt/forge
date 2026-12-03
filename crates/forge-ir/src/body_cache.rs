@@ -195,44 +195,53 @@ pub fn module_digest(module: &Module, context: impl serde::Serialize) -> Option<
     digest.update(&(ctx_bytes.len() as u64).to_le_bytes());
     digest.update(&ctx_bytes);
 
-    let mut decls_buf = Vec::with_capacity(module.decls.funcs.len() * 64 + module.decls.datas.len() * 64);
-    {
-        let mut w = crate::wire::Writer::new(&mut decls_buf);
-        crate::wire::write_module_decls(&mut w, &module.decls);
-    }
-    digest.update(&(decls_buf.len() as u64).to_le_bytes());
-    digest.update(&decls_buf);
-    drop(decls_buf);
-
-    digest.update(&(module.bodies.len() as u64).to_le_bytes());
     let defined: Vec<(usize, &Function)> = module
         .bodies
         .iter()
         .enumerate()
         .filter_map(|(i, b)| b.as_ref().map(|f| (i, f)))
         .collect();
-    if defined.len() >= 256 && crate::threads::limit() > 1 {
-        const CHUNK: usize = 64;
+    if defined.len() >= 64 && crate::threads::limit() > 1 {
+        const CHUNK: usize = 32;
         let chunks: Vec<&[(usize, &Function)]> = defined.chunks(CHUNK).collect();
         let num_chunks = chunks.len();
         let slots: Vec<Mutex<Vec<(usize, Digest)>>> =
             (0..num_chunks).map(|_| Mutex::new(Vec::new())).collect();
+        let decls_slot: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+        // Task 0 encodes `module.decls` concurrently with body hashing chunks.
+        let total_tasks = num_chunks + 1;
         let next = AtomicUsize::new(0);
-        crate::threads::run(num_chunks, || {
+        crate::threads::run(total_tasks, || {
             let mut buf = Vec::with_capacity(8192);
             loop {
                 let k = next.fetch_add(1, Ordering::Relaxed);
-                if k >= num_chunks {
+                if k >= total_tasks {
                     break;
                 }
-                let chunk = chunks[k];
-                let mut out = Vec::with_capacity(chunk.len());
-                for &(idx, f) in chunk {
-                    out.push((idx, hash_function_with(f, &mut buf)));
+                if k == 0 {
+                    let mut decls_buf = Vec::with_capacity(module.decls.funcs.len() * 64 + module.decls.datas.len() * 64);
+                    {
+                        let mut w = crate::wire::Writer::new(&mut decls_buf);
+                        crate::wire::write_module_decls(&mut w, &module.decls);
+                    }
+                    *decls_slot.lock().unwrap() = Some(decls_buf);
+                } else {
+                    let idx_chunk = k - 1;
+                    let chunk = chunks[idx_chunk];
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for &(idx, f) in chunk {
+                        out.push((idx, hash_function_with(f, &mut buf)));
+                    }
+                    *slots[idx_chunk].lock().unwrap() = out;
                 }
-                *slots[k].lock().unwrap() = out;
             }
         });
+        let decls_buf = decls_slot.into_inner().unwrap().unwrap();
+        digest.update(&(decls_buf.len() as u64).to_le_bytes());
+        digest.update(&decls_buf);
+        drop(decls_buf);
+
+        digest.update(&(module.bodies.len() as u64).to_le_bytes());
         let mut body_digests: Vec<Option<Digest>> = vec![None; module.bodies.len()];
         for slot in slots {
             for (idx, d) in slot.into_inner().unwrap() {
@@ -251,6 +260,16 @@ pub fn module_digest(module: &Module, context: impl serde::Serialize) -> Option<
             }
         }
     } else {
+        let mut decls_buf = Vec::with_capacity(module.decls.funcs.len() * 64 + module.decls.datas.len() * 64);
+        {
+            let mut w = crate::wire::Writer::new(&mut decls_buf);
+            crate::wire::write_module_decls(&mut w, &module.decls);
+        }
+        digest.update(&(decls_buf.len() as u64).to_le_bytes());
+        digest.update(&decls_buf);
+        drop(decls_buf);
+
+        digest.update(&(module.bodies.len() as u64).to_le_bytes());
         let mut buf = Vec::with_capacity(4096);
         for body in &module.bodies {
             match body {

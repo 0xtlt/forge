@@ -2345,12 +2345,38 @@ impl Unit<'_> {
             return Err(io::Error::other("a reported artifact is missing from the manifest"));
         }
         // Verify the exact clones or copies before publishing any output.
-        let mut scratch = Vec::new();
-        let mut staged = Vec::with_capacity(m.outputs.len());
-        for o in &m.outputs {
-            staged.push(self.store.stage_output(o, self.inv.out_dir.join(&o.rel), &mut scratch)?);
-        }
-        drop(scratch);
+        let total_size: u64 = m.outputs.iter().map(|o| o.size).sum();
+        let staged = if m.outputs.len() >= 2 && total_size >= 256 * 1024 {
+            let n = m.outputs.len();
+            let slots: Vec<std::sync::Mutex<Option<io::Result<store::StagedOutput>>>> =
+                (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let workers = n.min(4);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        let mut scratch = Vec::new();
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if k >= n {
+                                break;
+                            }
+                            let o = &m.outputs[k];
+                            let res = self.store.stage_output(o, self.inv.out_dir.join(&o.rel), &mut scratch);
+                            *slots[k].lock().unwrap() = Some(res);
+                        }
+                    });
+                }
+            });
+            slots.into_iter().map(|slot| slot.into_inner().unwrap().unwrap()).collect::<io::Result<Vec<_>>>()?
+        } else {
+            let mut scratch = Vec::new();
+            let mut staged = Vec::with_capacity(m.outputs.len());
+            for o in &m.outputs {
+                staged.push(self.store.stage_output(o, self.inv.out_dir.join(&o.rel), &mut scratch)?);
+            }
+            staged
+        };
         let (mut bytes, mut method) = (0, Method::Clone);
         for (o, staged) in m.outputs.iter().zip(staged) {
             let (dest, restored, md) = staged.publish_with_metadata()?;
@@ -2488,6 +2514,8 @@ impl Unit<'_> {
         let mut recorded = Vec::with_capacity(output_count);
         let mut bytes = 0;
         let mut pipelined = pipelined.into_inner();
+        let need_leak_check = why_not.is_none();
+        let mut pending_outputs = Vec::new();
         for OutputFile { rel, path, exec, .. } in outputs {
             if let Some(meta) = pipelined.remove(&path)
                 && let Ok(md) = fs::metadata(&path)
@@ -2501,23 +2529,67 @@ impl Unit<'_> {
                 recorded.push((path, Output { rel, sha: meta.sha, size: meta.size, exec }));
                 continue;
             }
-            let Ok((data, stamp)) = read_with_stamp(&path) else { continue };
+            pending_outputs.push((rel, path, exec));
+        }
+        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(PathBuf, Output, Option<&'static str>)> {
+            let (data, stamp) = read_with_stamp(&path).ok()?;
             let sha = sha256::hex_of(&data);
             write_id_with_stamp(&path, &self.k1, &sha, self.complete, stamp.as_deref());
             let size = data.len() as u64;
-            if why_not.is_none() {
+            let leak = if need_leak_check {
                 // A compressed IR body can still name the old target directory.
                 // Its content address covers the exact on-disk bytes.
                 let data = if path.extension().is_some_and(|ext| ext == "forge-lto") {
-                    let Ok(text) = forge::ir::sidecar::decode(data) else { continue };
-                    text
+                    forge::ir::sidecar::decode(data).ok()?
                 } else {
                     data
                 };
-                why_not = check_leaks(&data);
+                check_leaks(&data)
+            } else {
+                None
+            };
+            Some((path, Output { rel, sha, size, exec }, leak))
+        };
+        if pending_outputs.len() >= 2 {
+            let n = pending_outputs.len();
+            let slots: Vec<std::sync::Mutex<Option<Option<(PathBuf, Output, Option<&'static str>)>>>> =
+                (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+            let items: Vec<std::sync::Mutex<Option<(String, PathBuf, bool)>>> =
+                pending_outputs.into_iter().map(|x| std::sync::Mutex::new(Some(x))).collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let workers = n.min(4);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= n {
+                            break;
+                        }
+                        if let Some(item) = items[k].lock().unwrap().take() {
+                            *slots[k].lock().unwrap() = Some(process_output(item));
+                        }
+                    });
+                }
+            });
+            for slot in slots {
+                if let Some((path, out, leak)) = slot.into_inner().unwrap().flatten() {
+                    if why_not.is_none() {
+                        why_not = leak;
+                    }
+                    bytes += out.size;
+                    recorded.push((path, out));
+                }
             }
-            bytes += size;
-            recorded.push((path, Output { rel, sha, size, exec }));
+        } else {
+            for item in pending_outputs {
+                if let Some((path, out, leak)) = process_output(item) {
+                    if why_not.is_none() {
+                        why_not = leak;
+                    }
+                    bytes += out.size;
+                    recorded.push((path, out));
+                }
+            }
         }
         if recorded.len() != output_count {
             why_not = why_not.or(Some("unreadable outputs"));

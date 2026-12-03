@@ -275,6 +275,11 @@ fn macho_initializer(section: &str) -> Option<DataKind> {
 }
 
 pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definition: bool) -> DataId {
+    if let Some(&(id, was_def)) = mcx.statics.get(&def_id)
+        && (was_def || !definition)
+    {
+        return id;
+    }
     let tcx = mcx.tcx;
     let attrs = tcx.codegen_fn_attrs(def_id);
     let instance = Instance::mono(tcx, def_id);
@@ -286,7 +291,9 @@ pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definiti
         if attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL) {
             tcx.dcx().fatal(format!("extern_weak thread-local static `{symbol_name}` is unsupported in rustc_codegen_forge"));
         }
-        return weak_import_cell(mcx, instance, symbol_name);
+        let id = weak_import_cell(mcx, instance, symbol_name);
+        mcx.statics.insert(def_id, (id, true));
+        return id;
     }
     if attrs.import_linkage.is_some() {
         tcx.dcx().fatal(format!("static `{symbol_name}` with #[linkage] import is not supported by rustc_codegen_forge"));
@@ -312,7 +319,9 @@ pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definiti
     if mcx.module.decls.func_by_name(symbol_name).is_some() {
         tcx.dcx().fatal(format!("`{symbol_name}` declared as both a static and a function"));
     }
-    mcx.module.declare_data(symbol_name, linkage, kind)
+    let id = mcx.module.declare_data(symbol_name, linkage, kind);
+    mcx.statics.insert(def_id, (id, definition));
+    id
 }
 
 pub(crate) fn codegen_static(mcx: &mut ModuleCx<'_>, def_id: DefId) {
