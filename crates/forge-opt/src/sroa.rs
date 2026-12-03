@@ -14,6 +14,8 @@
 //! liveness, and uses are renamed in one dominator-tree walk. Reads of
 //! never-written bytes produce zero.
 
+use std::collections::VecDeque;
+
 use forge_ir::analysis::{Cfg, DomTree};
 use forge_ir::*;
 use smallvec::SmallVec;
@@ -233,42 +235,19 @@ fn analyze(f: &Function, rpo: &[Block]) -> Analysis {
     a
 }
 
-/// The blocks reachable from each block (itself included), computed when
-/// first asked and kept for the other slots of the function: slots often
-/// escape in the same blocks, and a search that reaches a block whose set
-/// is known takes that set instead of walking past it.
+/// Caches forward closures for escape roots shared by multiple slots.
 struct Reach {
     /// Index in `sets` of each block's set, or `u32::MAX`.
     of: Vec<u32>,
     sets: Vec<BitSet>,
-    /// Words the kept sets may take in all; past it, sets are still
-    /// computed (from the kept ones) but no longer kept.
+    /// Words the kept sets may take in all.
     budget: usize,
-    work: Vec<Block>,
+    work: VecDeque<Block>,
 }
 
 impl Reach {
     fn new(nb: usize) -> Reach {
-        Reach { of: vec![u32::MAX; nb], sets: Vec::new(), budget: 1 << 18, work: Vec::new() }
-    }
-
-    /// Adds the blocks reachable from `b` to `m`.
-    fn add(&mut self, cfg: &Cfg, b: Block, m: &mut BitSet) {
-        if let Some(k) = self.known(b) {
-            m.union_with(&self.sets[k]);
-            return;
-        }
-        let words = self.of.len().div_ceil(64);
-        if words > self.budget {
-            self.search(cfg, b, m);
-            return;
-        }
-        self.budget -= words;
-        let mut r = BitSet::new(self.of.len());
-        self.search(cfg, b, &mut r);
-        m.union_with(&r);
-        self.of[b.index()] = self.sets.len() as u32;
-        self.sets.push(r);
+        Reach { of: vec![u32::MAX; nb], sets: Vec::new(), budget: 1 << 18, work: VecDeque::new() }
     }
 
     fn known(&self, b: Block) -> Option<usize> {
@@ -276,54 +255,74 @@ impl Reach {
         (k != u32::MAX).then_some(k as usize)
     }
 
-    /// Marks in `m` the blocks reachable from `b`, taking the known sets of
-    /// the blocks it reaches. A block already in `m` has its successors
-    /// there too.
-    fn search(&mut self, cfg: &Cfg, b: Block, m: &mut BitSet) {
-        if !m.insert(b.index()) {
-            return;
+    /// Adds the closures of any cached roots and caches shared roots while
+    /// the budget permits. Walks the remaining roots together.
+    fn add(&mut self, cfg: &Cfg, roots: &[Block], escape_counts: &[u8], m: &mut BitSet) {
+        let words = self.of.len().div_ceil(64);
+        for &b in roots {
+            if m.contains(b.index()) {
+                continue;
+            }
+            if let Some(k) = self.known(b) {
+                m.union_with(&self.sets[k]);
+            } else if escape_counts[b.index()] >= 2 && words <= self.budget {
+                self.budget -= words;
+                let mut closure = BitSet::new(self.of.len());
+                self.search(cfg, &[b], &mut closure);
+                m.union_with(&closure);
+                self.of[b.index()] = self.sets.len() as u32;
+                self.sets.push(closure);
+            }
         }
-        let mut work = std::mem::take(&mut self.work);
-        work.clear();
-        work.push(b);
-        while let Some(x) = work.pop() {
+        self.search(cfg, roots, m);
+    }
+
+    /// Extends an already forward-closed set from all unmarked roots.
+    /// Marking blocks when queued keeps converging paths from rewalking them.
+    fn search(&mut self, cfg: &Cfg, roots: &[Block], m: &mut BitSet) {
+        for &b in roots {
+            if m.insert(b.index()) {
+                self.work.push_back(b);
+            }
+        }
+        while let Some(x) = self.work.pop_front() {
             for &s in cfg.succs(x) {
                 if !m.contains(s.index()) {
-                    match self.known(s) {
-                        Some(k) => {
-                            m.union_with(&self.sets[k]);
-                        }
-                        None => {
-                            m.insert(s.index());
-                            work.push(s);
-                        }
+                    if let Some(k) = self.known(s) {
+                        m.union_with(&self.sets[k]);
+                    } else {
+                        m.insert(s.index());
+                        self.work.push_back(s);
                     }
                 }
             }
         }
-        self.work = work;
     }
 }
 
 /// Blocks reachable from the slot's escape points (where memory semantics
 /// must be kept). `None` if the slot never escapes.
-fn escaped_region(f: &Function, cfg: &Cfg, su: &SlotUses, reach: &mut Reach) -> Option<BitSet> {
-    let (&first, rest) = su.escapes.split_first()?;
-    let mut m = BitSet::new(f.blocks.len());
-    reach.add(cfg, first, &mut m);
-    for &b in rest {
-        if !m.contains(b.index()) {
-            reach.add(cfg, b, &mut m);
-        }
+fn escaped_region(f: &Function, cfg: &Cfg, su: &SlotUses, escape_counts: &[u8], reach: &mut Reach) -> Option<BitSet> {
+    if su.escapes.is_empty() {
+        return None;
     }
+    let mut m = BitSet::new(f.blocks.len());
+    reach.add(cfg, &su.escapes, escape_counts, &mut m);
     Some(m)
 }
 
 /// Restricts each slot to the accesses outside its escaped region.
 fn restrict(f: &Function, cfg: &Cfg, an: &mut Analysis, reach: &mut Reach) -> Vec<Option<BitSet>> {
+    let mut escape_counts = vec![0u8; f.blocks.len()];
+    for su in &an.slots {
+        for &b in &su.escapes {
+            let count = &mut escape_counts[b.index()];
+            *count = count.saturating_add(1);
+        }
+    }
     let mut regions = Vec::with_capacity(an.slots.len());
     for su in an.slots.iter_mut() {
-        let r = if su.bad || (su.accesses.is_empty() && su.memops.is_empty()) { None } else { escaped_region(f, cfg, su, reach) };
+        let r = if su.bad || (su.accesses.is_empty() && su.memops.is_empty()) { None } else { escaped_region(f, cfg, su, &escape_counts, reach) };
         if let Some(m) = &r {
             su.accesses.retain(|a| !m.contains(a.block.index()));
             su.memops.retain(|&(_, b)| !m.contains(b.index()));
@@ -660,7 +659,7 @@ struct Kept(Scratch);
 
 impl Kept {
     fn take() -> Kept {
-        Kept(SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut())))
+        Kept(SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default())
     }
 }
 
@@ -682,7 +681,7 @@ impl Drop for Kept {
         trim(&mut s.df);
         trim(&mut s.phis);
         trim(&mut s.out);
-        SCRATCH.with(|c| *c.borrow_mut() = s);
+        let _ = SCRATCH.try_with(|c| *c.borrow_mut() = s);
     }
 }
 
