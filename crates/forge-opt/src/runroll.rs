@@ -63,6 +63,12 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
         return false;
     }
+    if cx.decls.func_by_name(&f.name).is_some_and(|id| {
+        let d = cx.decls.func(id);
+        d.cold || d.drop_glue
+    }) {
+        return false;
+    }
     let mut changed = false;
     let mut done: Vec<Block> = Vec::new();
     let mut ran_canon = false;

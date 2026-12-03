@@ -11,6 +11,7 @@ use smallvec::SmallVec;
 #[derive(PartialEq, Eq, Hash)]
 struct Key {
     fp16: Option<bool>,
+    slots: Vec<StackSlotData>,
     insts: Vec<InstData>,
     values: Vec<ValueData>,
     pool: Vec<Value>,
@@ -21,13 +22,13 @@ impl Key {
         let insts = if ignore_literals {
             f.insts.iter().map(|&d| match d {
                 InstData::Iconst { ty, .. } => InstData::Iconst { ty, imm: 0 },
-                InstData::SymbolAddr { sym: Symbol::Data(_), .. } => InstData::SymbolAddr { sym: Symbol::Data(DataId::INVALID), offset: 0 },
+                InstData::SymbolAddr { .. } => InstData::SymbolAddr { sym: Symbol::Data(DataId::INVALID), offset: 0 },
                 _ => d,
             }).collect()
         } else {
             f.insts.clone()
         };
-        Self { fp16: f.aarch64_fp16, insts, values: f.values.clone(), pool: f.pool.clone() }
+        Self { fp16: f.aarch64_fp16, slots: f.slots.clone(), insts, values: f.values.clone(), pool: f.pool.clone() }
     }
 }
 
@@ -35,8 +36,9 @@ struct Site {
     func: FuncId,
     block: Block,
     start: usize,
-    args: SmallVec<[Value; 4]>,
+    args: SmallVec<[Value; 6]>,
     literals: SmallVec<[Inst; MAX_ARGS]>,
+    private_slots: SmallVec<[StackSlot; 2]>,
 }
 
 struct Group {
@@ -46,14 +48,17 @@ struct Group {
     sites: Vec<Site>,
 }
 
-const MIN_INSTS: usize = 5;
-const MAX_INSTS: usize = 40;
-const MAX_ARGS: usize = 4;
+const MIN_INSTS: usize = 4;
+const MAX_INSTS: usize = 48;
+const MAX_ARGS: usize = 6;
 const _: () = assert!(MAX_INSTS <= u64::BITS as usize);
 
-fn cold_callee(f: &Function, b: Block, decls: &ModuleDecls, cleanup: &mut Option<Vec<bool>>) -> Option<FuncId> {
+fn cold_callee(fid: FuncId, f: &Function, b: Block, decls: &ModuleDecls, error_funcs: &BitSet, cleanup: &mut Option<Vec<bool>>) -> Option<FuncId> {
     let insts = f.block_insts(b);
-    if !f.blocks[b.index()].cold || Some(b) == f.entry_block() || insts.len() < MIN_INSTS {
+    let is_cold = f.blocks[b.index()].cold
+        || decls.func(fid).cold
+        || matches!(insts.last().map(|&i| f.inst(i)), Some(InstData::Trap { .. }));
+    if !is_cold || Some(b) == f.entry_block() || insts.len() < MIN_INSTS {
         return None;
     }
     let InstData::Call { callee, .. } = *f.inst(insts[insts.len() - 2]) else { return None };
@@ -61,8 +66,11 @@ fn cold_callee(f: &Function, b: Block, decls: &ModuleDecls, cleanup: &mut Option
     if d.name == "_Unwind_Resume" || d.name.starts_with("__forge_cold_") || d.name.starts_with("forge.cold.return.") {
         return None;
     }
-    let cold = d.cold || d.noreturn || (decls.unwind && d.nounwind
-        && cleanup.get_or_insert_with(|| forge_ir::unwind::cleanup_blocks(f)).get(b.index()) == Some(&true));
+    let cold = d.cold
+        || d.noreturn
+        || error_funcs.contains(callee.index())
+        || (decls.unwind && d.nounwind
+            && cleanup.get_or_insert_with(|| forge_ir::unwind::cleanup_blocks(f)).get(b.index()) == Some(&true));
     cold.then_some(callee)
 }
 
@@ -74,29 +82,70 @@ fn inst_cost(d: InstData) -> usize {
     }
 }
 
-fn candidate(fid: FuncId, f: &Function, b: Block, callee: FuncId, decls: &ModuleDecls, outside: &[bool]) -> Option<Group> {
+fn is_caller_stack_addr(d: &InstData, private_slots: &[StackSlot]) -> bool {
+    matches!(d, InstData::StackAddr { slot, .. } if !private_slots.contains(slot))
+}
+
+fn candidate(fid: FuncId, f: &Function, b: Block, callee: FuncId, decls: &ModuleDecls, outside: &[bool], slot_uses: &[u32]) -> Option<Group> {
     let insts = f.block_insts(b);
     let (_, body) = insts.split_last()?;
     let (&call, prefix) = body.split_last()?;
-    // Earlier calls keep their unwind behavior and landing pads stay in
-    // their original frame. Values needed by a cleanup also stay here.
+    // Earlier unwinding calls keep their unwind behavior and landing pads stay
+    // in their original frame. Values needed by a cleanup also stay here.
     let first = insts.len().saturating_sub(MAX_INSTS);
     let start = prefix[first..].iter().rposition(|&i| {
-        f.inst(i).is_call() || matches!(f.inst(i), InstData::LandingPad | InstData::VariadicStart)
+        let bad_call = match *f.inst(i) {
+            InstData::Call { callee: c, .. } => {
+                let d = decls.func(c);
+                (decls.unwind && !d.nounwind) || d.sig.variadic_from.is_some()
+            }
+            InstData::CallIndirect { .. } => true,
+            _ => false,
+        };
+        bad_call
+            || matches!(f.inst(i), InstData::LandingPad | InstData::VariadicStart)
             || (!matches!(f.inst(i), InstData::StackAddr { .. }) && f.inst_results(i).any(|v| outside[v.index()]))
     }).map_or(first, |i| first + i + 1);
     if insts.len() - start < MIN_INSTS {
         return None;
     }
+    // Find stack slots referenced solely within `body[start..]` whose
+    // addresses do not escape outside this block: move them into the helper.
+    let mut private_slots: SmallVec<[StackSlot; 2]> = SmallVec::new();
+    if !f.slots.is_empty() {
+        let mut local_counts: SmallVec<[(StackSlot, u32, bool); 4]> = SmallVec::new();
+        for &i in &body[start..] {
+            if let InstData::StackAddr { slot, .. } = *f.inst(i) {
+                let escaped = f.inst_results(i).any(|v| outside[v.index()]);
+                if let Some(e) = local_counts.iter_mut().find(|e| e.0 == slot) {
+                    e.1 += 1;
+                    e.2 |= escaped;
+                } else {
+                    local_counts.push((slot, 1, escaped));
+                }
+            }
+        }
+        for (slot, count, escaped) in local_counts {
+            if !escaped && count == slot_uses[slot.index()] {
+                private_slots.push(slot);
+            }
+        }
+    }
     let mut helper = Function::new("", Signature::default());
     helper.aarch64_fp16 = f.aarch64_fp16;
+    let mut slot_map: SmallVec<[(StackSlot, StackSlot); 2]> = SmallVec::new();
+    for &slot in &private_slots {
+        let sd = f.slots[slot.index()];
+        let ns = helper.create_stack_slot(sd.size, sd.align);
+        slot_map.push((slot, ns));
+    }
     let entry = helper.append_block();
     helper.blocks[entry.index()].cold = true;
     let mut map: FxHashMap<Value, Value> = FxHashMap::default();
-    let mut args = SmallVec::<[Value; 4]>::new();
+    let mut args = SmallVec::<[Value; 6]>::new();
     let mut cost = 0;
     for &i in &body[start..] {
-        if matches!(f.inst(i), InstData::StackAddr { .. }) {
+        if is_caller_stack_addr(f.inst(i), &private_slots) {
             continue;
         }
         for a in f.inst_args(i) {
@@ -112,6 +161,10 @@ fn candidate(fid: FuncId, f: &Function, b: Block, callee: FuncId, decls: &Module
         }
         let data = match *f.inst(i) {
             InstData::Call { callee, args } => InstData::Call { callee, args: helper.make_list(f.list(args)) },
+            InstData::StackAddr { slot, offset } => {
+                let ns = slot_map.iter().find(|&&(s, _)| s == slot).unwrap().1;
+                InstData::StackAddr { slot: ns, offset }
+            }
             d => d,
         };
         cost += inst_cost(data);
@@ -131,7 +184,7 @@ fn candidate(fid: FuncId, f: &Function, b: Block, callee: FuncId, decls: &Module
     let returns = helper.make_list(&results);
     let ret = helper.make_inst(InstData::Return { args: returns }, &[]);
     helper.append_inst(entry, ret);
-    Some(Group { callee, body: helper, cost, sites: vec![Site { func: fid, block: b, start, args, literals: SmallVec::new() }] })
+    Some(Group { callee, body: helper, cost, sites: vec![Site { func: fid, block: b, start, args, literals: SmallVec::new(), private_slots }] })
 }
 
 impl Group {
@@ -149,15 +202,15 @@ impl Group {
     }
 
     // Differing literals stay in their caller and become helper parameters.
-    // Instruction positions are in the cloned suffix, which omits stack
-    // addresses. Shared literals still have one copy in the helper.
+    // Instruction positions are in the cloned suffix, which omits caller-owned
+    // stack addresses. Shared literals still have one copy in the helper.
     fn bind_literals(&mut self, m: &Module, mask: u64) {
         let bound = |k| mask & (1u64 << k) != 0;
         for s in &mut self.sites {
             let caller = m.body(s.func).unwrap();
             let insts = caller.block_insts(s.block);
             for (k, &i) in insts[s.start..insts.len() - 1].iter()
-                .filter(|&&i| !matches!(caller.inst(i), InstData::StackAddr { .. }))
+                .filter(|&&i| !is_caller_stack_addr(caller.inst(i), &s.private_slots))
                 .enumerate()
             {
                 if bound(k) {
@@ -226,15 +279,26 @@ fn share_literals(m: &Module, bucket: Vec<Group>, out: &mut Vec<Group>) {
 pub fn run(m: &mut Module) -> bool {
     let funcs: Vec<(FuncId, &Function)> = m.defined_funcs().collect();
     let decls = &m.decls;
+    let mut error_funcs = BitSet::new(decls.funcs.len());
+    for &(fid, f) in &funcs {
+        let d = decls.func(fid);
+        if !d.cold && !d.noreturn && crate::inline::returns_through_cold(f, decls) {
+            error_funcs.insert(fid.index());
+        }
+    }
     let scan_one = |fid: FuncId, f: &Function| -> Vec<Group> {
         let mut cleanup = None;
-        let blocks: SmallVec<[_; 4]> = f.layout.iter().filter_map(|&b| Some((b, cold_callee(f, b, decls, &mut cleanup)?))).collect();
+        let blocks: SmallVec<[_; 4]> = f.layout.iter().filter_map(|&b| Some((b, cold_callee(fid, f, b, decls, &error_funcs, &mut cleanup)?))).collect();
         if blocks.is_empty() {
             return Vec::new();
         }
+        let mut slot_uses = vec![0u32; f.slots.len()];
         let mut home = vec![Block::INVALID; f.values.len()];
         for &b in &f.layout {
             for &i in f.block_insts(b) {
+                if let InstData::StackAddr { slot, .. } = *f.inst(i) {
+                    slot_uses[slot.index()] += 1;
+                }
                 for v in f.inst_results(i) {
                     home[v.index()] = b;
                 }
@@ -252,7 +316,7 @@ pub fn run(m: &mut Module) -> bool {
         }
         let mut out = Vec::new();
         for (b, callee) in blocks {
-            if let Some(group) = candidate(fid, f, b, callee, decls, &outside) {
+            if let Some(group) = candidate(fid, f, b, callee, decls, &outside, &slot_uses) {
                 out.push(group);
             }
         }
@@ -347,7 +411,7 @@ pub fn run(m: &mut Module) -> bool {
             *f.inst_mut(call) = InstData::Call { callee: id, args };
             let (prefix, suffix) = f.block_insts(site.block).split_at(site.start);
             let mut kept = prefix.to_vec();
-            kept.extend(suffix.iter().copied().filter(|&i| site.literals.contains(&i) || matches!(f.inst(i), InstData::StackAddr { .. })));
+            kept.extend(suffix.iter().copied().filter(|&i| site.literals.contains(&i) || is_caller_stack_addr(f.inst(i), &site.private_slots)));
             kept.extend([call, term]);
             f.blocks[site.block.index()].insts = kept;
         }
@@ -415,7 +479,7 @@ block4:
         forge_ir::verify::verify_module(&m).unwrap();
         assert_eq!(outcomes(&m), before);
         assert_eq!(m.defined_funcs().count(), old_funcs + 1);
-        assert_eq!(size(&m), old_size - 13);
+        assert_eq!(size(&m), old_size - 16);
         assert!(!run(&mut m));
     }
 
@@ -464,8 +528,8 @@ block3:
         forge_ir::verify::verify_module(&m).unwrap();
         assert_eq!(m.defined_funcs().count(), 7);
         let helper = m.defined_funcs().last().unwrap().1;
-        assert_eq!(helper.sig.params.len(), 4);
-        assert!(helper.slots.is_empty());
+        assert_eq!(helper.sig.params.len(), 3);
+        assert_eq!(helper.slots.len(), 1);
         assert_eq!(helper.insts.iter().filter(|d| matches!(d, InstData::Iconst { imm: 7, .. })).count(), 1);
         assert!(!helper.insts.iter().any(|d| matches!(d, InstData::SymbolAddr { .. })));
         assert!(m.defined_funcs().map(|(_, f)| f.num_live_insts()).sum::<usize>() < old_size);

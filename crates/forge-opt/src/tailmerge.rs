@@ -56,7 +56,7 @@ use crate::PassCtx;
 /// Longest suffix compared (instructions, the jump included).
 const MAX_TAIL: usize = 64;
 /// Parameters of a shared tail, at most.
-const MAX_PARAMS: usize = 5;
+const MAX_PARAMS: usize = 6;
 /// Instructions a merge must save, at least.
 const MIN_SAVED: isize = 1;
 /// Blocks compared with one leader, at most.
@@ -374,35 +374,453 @@ fn call_before_invoke(f: &Function, b: Block) -> bool {
 /// Merge rounds, at most: a block left with only a jump forwards its
 /// predecessors to the shared tail, and the blocks that branched to it the
 /// same way can share their own tails in the next round.
-const ROUNDS: usize = 3;
+const ROUNDS: usize = 4;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if f.layout.len() < 3 {
         return false;
     }
-    let mut changed = crate::options().store_sink && sink_stores(f);
+    let mut changed = coalesce_slots(f, cx);
+    if crate::options().store_sink && sink_stores(f) {
+        crate::dce::dce(f);
+        changed = true;
+    }
     for _ in 0..ROUNDS {
-        if !round(f, cx.decls) {
+        let mut step = false;
+        if round(f, cx.decls) {
+            step = true;
+            if forward(f) {
+                step = true;
+            }
+        }
+        if merge_const_blocks(f) {
+            step = true;
+        }
+        if !step {
             break;
         }
         changed = true;
-        if !forward(f) {
-            break;
-        }
     }
     changed
+}
+
+/// Coalesce stack slots whose `StackAddr` instructions sit in mutually
+/// unreachable blocks. Because no dynamic execution can take the address of
+/// both slots in the same invocation, reusing one slot is sound even when the
+/// address escapes to calls, shrinks stack frames, and lets `sink_stores` /
+/// `tailmerge` merge cold error or match arms that previously wrote to distinct
+/// temporary slots.
+fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
+    const MAX_BLOCKS: usize = 2048;
+    const MAX_ACTIVE: usize = 512;
+    let nslots = f.slots.len();
+    if nslots < 2 || f.layout.len() < 3 || f.layout.len() > MAX_BLOCKS {
+        return false;
+    }
+    let mut slot_blocks: Vec<SmallVec<[Block; 2]>> = vec![SmallVec::new(); nslots];
+    let mut inst_block = vec![u32::MAX; f.insts.len()];
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            inst_block[i.index()] = b.0;
+            if let InstData::StackAddr { slot, .. } = *f.inst(i) {
+                let list = &mut slot_blocks[slot.index()];
+                if list.last() != Some(&b) {
+                    list.push(b);
+                }
+            }
+        }
+    }
+    let mut live: Vec<usize> = (0..nslots).filter(|&s| !slot_blocks[s].is_empty()).collect();
+    if live.len() < 2 {
+        return false;
+    }
+    // Determine which single-block slots never escape their block (neither via
+    // cross-block SSA uses, nor via stores/returns/capturing calls): such a
+    // slot is dead upon leaving its block and therefore does not conflict with
+    // slots in any other block, even inside a loop.
+    let mut outside = vec![false; f.values.len()];
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                if let ValueDef::Result(def, _) = f.value_def(v)
+                    && inst_block[def.index()] != b.0
+                {
+                    outside[v.index()] = true;
+                }
+            });
+        }
+    }
+    let is_block_local = |s: usize| -> bool {
+        if slot_blocks[s].len() != 1 {
+            return false;
+        }
+        let b = slot_blocks[s][0];
+        let mut derived: SmallVec<[Value; 8]> = SmallVec::new();
+        for &i in f.block_insts(b) {
+            if let InstData::StackAddr { slot, .. } = *f.inst(i)
+                && slot.index() == s
+            {
+                let v = f.first_result(i);
+                if outside[v.index()] {
+                    return false;
+                }
+                derived.push(v);
+                continue;
+            }
+            if derived.is_empty() {
+                continue;
+            }
+            let mut touches = false;
+            f.for_each_arg(i, |a| {
+                if derived.contains(&f.resolve(a)) {
+                    touches = true;
+                }
+            });
+            if !touches {
+                continue;
+            }
+            match *f.inst(i) {
+                InstData::Load { .. } | InstData::Icmp { .. } => {}
+                InstData::Store { value, .. } => {
+                    if derived.contains(&f.resolve(value)) {
+                        return false;
+                    }
+                }
+                InstData::MemOp { args: [_, _, len], .. } => {
+                    if derived.contains(&f.resolve(len)) {
+                        return false;
+                    }
+                }
+                InstData::Unary { op: UnaryOp::NonNull, .. } => {
+                    let r = f.first_result(i);
+                    if outside[r.index()] {
+                        return false;
+                    }
+                    derived.push(r);
+                }
+                InstData::Binary { op: BinaryOp::Iadd, args: [a, b_arg] } => {
+                    if derived.contains(&f.resolve(a)) && derived.contains(&f.resolve(b_arg)) {
+                        return false;
+                    }
+                    let r = f.first_result(i);
+                    if outside[r.index()] {
+                        return false;
+                    }
+                    derived.push(r);
+                }
+                InstData::Binary { op: BinaryOp::Isub, args: [a, b_arg] } => {
+                    if derived.contains(&f.resolve(b_arg)) {
+                        return false;
+                    }
+                    if derived.contains(&f.resolve(a)) {
+                        let r = f.first_result(i);
+                        if outside[r.index()] {
+                            return false;
+                        }
+                        derived.push(r);
+                    }
+                }
+                InstData::Call { callee, args } => {
+                    let nr = cx.decls.func(callee).noreturn;
+                    let sum = cx.attrs.as_ref().and_then(|at| at.get(callee));
+                    for (k, &a) in f.list(args).iter().enumerate() {
+                        if derived.contains(&f.resolve(a)) && !(nr || sum.is_some_and(|sm| sm.arg_nocapture(k))) {
+                            return false;
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    };
+    let block_local: Vec<bool> = (0..nslots).map(|s| !slot_blocks[s].is_empty() && is_block_local(s)).collect();
+    let mut b_to_act = vec![u32::MAX; f.blocks.len()];
+    let mut active: Vec<Block> = Vec::new();
+    for &s in &live {
+        for &b in &slot_blocks[s] {
+            if b_to_act[b.index()] == u32::MAX {
+                if active.len() == MAX_ACTIVE {
+                    return false;
+                }
+                b_to_act[b.index()] = active.len() as u32;
+                active.push(b);
+            }
+        }
+    }
+    if active.len() < 2 {
+        return false;
+    }
+    let nwords = active.len().div_ceil(64);
+    let nb_words = f.blocks.len().div_ceil(64);
+    let mut reach = vec![0u64; active.len() * nwords];
+    let mut vis = vec![0u64; nb_words];
+    let mut queue = Vec::with_capacity(64);
+    for (ai, &start) in active.iter().enumerate() {
+        vis.fill(0);
+        queue.clear();
+        vis[start.index() / 64] |= 1u64 << (start.index() % 64);
+        queue.push(start);
+        let row = &mut reach[ai * nwords..(ai + 1) * nwords];
+        let mut head = 0;
+        while head < queue.len() {
+            let cur = queue[head];
+            head += 1;
+            let a = b_to_act[cur.index()];
+            if a != u32::MAX {
+                row[a as usize / 64] |= 1u64 << (a as usize % 64);
+            }
+            for succ in f.successors(cur) {
+                let si = succ.index();
+                let bit = 1u64 << (si % 64);
+                if vis[si / 64] & bit == 0 {
+                    vis[si / 64] |= bit;
+                    queue.push(succ);
+                }
+            }
+        }
+    }
+    // Sort largest size / align first so compatible smaller slots can also
+    // reuse an existing slot after exact `(size, align)` matching.
+    live.sort_unstable_by(|&a, &b| {
+        let (sa, sb) = (f.slots[a], f.slots[b]);
+        (sb.size, sb.align, a).cmp(&(sa.size, sa.align, b))
+    });
+    let intersects = |a: &[u64], b: &[u64]| a.iter().zip(b).any(|(x, y)| (x & y) != 0);
+    struct Color {
+        rep: StackSlot,
+        size: u32,
+        align: u32,
+        cold: bool,
+        blocks: Vec<u64>,
+        reach: Vec<u64>,
+    }
+    let mut colors: Vec<Color> = Vec::new();
+    let mut remap: Vec<StackSlot> = (0..nslots).map(StackSlot::new).collect();
+    let mut s_blocks = vec![0u64; nwords];
+    let mut s_reach = vec![0u64; nwords];
+    let mut changed = false;
+    for &s in &live {
+        s_blocks.fill(0);
+        s_reach.fill(0);
+        let s_cold = slot_blocks[s].iter().all(|&b| f.blocks[b.index()].cold);
+        for &b in &slot_blocks[s] {
+            let ai = b_to_act[b.index()] as usize;
+            s_blocks[ai / 64] |= 1u64 << (ai % 64);
+            if !block_local[s] {
+                let row = &reach[ai * nwords..(ai + 1) * nwords];
+                for (dst, &src) in s_reach.iter_mut().zip(row) {
+                    *dst |= src;
+                }
+            }
+        }
+        let sd = f.slots[s];
+        let fits = |c: &Color| {
+            c.cold == s_cold
+                && !intersects(&s_blocks, &c.blocks)
+                && !intersects(&s_reach, &c.blocks)
+                && !intersects(&c.reach, &s_blocks)
+        };
+        // Prefer an exact `(size, align)` color so identical-type temporaries
+        // share one slot ID; fall back to any larger/more-aligned color.
+        let picked = colors
+            .iter()
+            .position(|c| c.size == sd.size && c.align == sd.align && fits(c))
+            .or_else(|| colors.iter().position(|c| c.size >= sd.size && c.align >= sd.align && fits(c)));
+        if let Some(ci) = picked {
+            let c = &mut colors[ci];
+            for (dst, &src) in c.blocks.iter_mut().zip(&s_blocks) {
+                *dst |= src;
+            }
+            for (dst, &src) in c.reach.iter_mut().zip(&s_reach) {
+                *dst |= src;
+            }
+            remap[s] = c.rep;
+            changed = true;
+        } else {
+            colors.push(Color {
+                rep: StackSlot::new(s),
+                size: sd.size,
+                align: sd.align,
+                cold: s_cold,
+                blocks: s_blocks.clone(),
+                reach: s_reach.clone(),
+            });
+        }
+    }
+    if !changed {
+        return false;
+    }
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        for ii in 0..f.blocks[b.index()].insts.len() {
+            let i = f.blocks[b.index()].insts[ii];
+            if let InstData::StackAddr { slot, .. } = f.inst_mut(i) {
+                let to = remap[slot.index()];
+                if to != *slot {
+                    *slot = to;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Merge identical parameter-less blocks that contain only constant
+/// materializations and a `Jump`, `Return`, or `Trap` (such as the constant
+/// stubs left behind after `tailmerge` factors out a shared error/call tail).
+fn merge_const_blocks(f: &mut Function) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    let mut inst_block = vec![u32::MAX; f.insts.len()];
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            inst_block[i.index()] = b.0;
+        }
+    }
+    let mut outside = vec![false; f.values.len()];
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                if let ValueDef::Result(def, _) = f.value_def(v)
+                    && inst_block[def.index()] != b.0
+                {
+                    outside[v.index()] = true;
+                }
+            });
+        }
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum ArgKey {
+        Konst(InstData),
+        Val(Value),
+    }
+    let arg_keys = |f: &Function, b: Block, list: ValueList| -> SmallVec<[ArgKey; 4]> {
+        f.list(list)
+            .iter()
+            .map(|&v| {
+                let v = f.resolve(v);
+                if let ValueDef::Result(def, _) = f.value_def(v)
+                    && inst_block[def.index()] == b.0
+                    && let Some(d) = konst(f, v)
+                {
+                    ArgKey::Konst(d)
+                } else {
+                    ArgKey::Val(v)
+                }
+            })
+            .collect()
+    };
+    let mut seen: FxHashMap<(u8, u32, SmallVec<[ArgKey; 4]>), Block> = FxHashMap::default();
+    let mut redir: FxHashMap<Block, Block> = FxHashMap::default();
+    for &b in &f.layout {
+        if b == entry || !f.block_params(b).is_empty() {
+            continue;
+        }
+        let Some((&term, body)) = f.block_insts(b).split_last() else { continue };
+        if !body.iter().all(|&i| is_konst(f.inst(i)) && !f.inst_results(i).any(|v| outside[v.index()])) {
+            continue;
+        }
+        let key = match *f.inst(term) {
+            InstData::Jump { dest } if dest.block != b => (0u8, dest.block.0, arg_keys(f, b, dest.args)),
+            InstData::Return { args } => (1u8, 0u32, arg_keys(f, b, args)),
+            InstData::Trap { code } => (2u8, code.0 as u32, SmallVec::new()),
+            _ => continue,
+        };
+        match seen.entry(key) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(b);
+            }
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let rep = *e.get();
+                redir.insert(b, rep);
+            }
+        }
+    }
+    if redir.is_empty() {
+        return false;
+    }
+    for (&from, &to) in &redir {
+        f.blocks[to.index()].cold &= f.blocks[from.index()].cold;
+    }
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        if redir.contains_key(&b) {
+            continue;
+        }
+        let Some(t) = f.terminator(b) else { continue };
+        f.for_each_dest_mut(t, |bc| {
+            if let Some(&to) = redir.get(&bc.block) {
+                bc.block = to;
+            }
+        });
+    }
+    f.layout.retain(|b| !redir.contains_key(b));
+    true
 }
 
 /// New parameters a join gets for the values its predecessors store, at most.
 const MAX_SINK_PARAMS: usize = 4;
 
+/// Canonical base address of a store: either an SSA value (defined above the
+/// join) or a stack slot (valid anywhere in the function).
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+enum StoreBase {
+    Value(Value),
+    Slot(StackSlot),
+}
+
 /// Where a store writes, and how.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 struct StoreKey {
-    addr: Value,
+    base: StoreBase,
     offset: i32,
     ty: Type,
     flags: MemFlags,
+}
+
+/// Canonicalize `(addr, offset)` through `nonnull`, constant `iadd`s, and
+/// `stack_addr`.
+fn canonical_store_addr(f: &Function, addr: Value, offset: i32) -> (StoreBase, i32) {
+    let mut cur = f.resolve(addr);
+    let mut off = i64::from(offset);
+    for _ in 0..4 {
+        let Some(d) = f.value_inst_data(cur) else { break };
+        match *d {
+            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
+                cur = f.resolve(arg);
+            }
+            InstData::StackAddr { slot, offset: so } => {
+                if let Some(sum) = off.checked_add(i64::from(so))
+                    && let Ok(sum32) = i32::try_from(sum)
+                {
+                    return (StoreBase::Slot(slot), sum32);
+                }
+                break;
+            }
+            InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if f.value_type(cur) == Type::PTR || f.value_type(cur).bits() == 64 => {
+                let step = if let Some(k) = f.iconst_value(b) {
+                    Some((a, k))
+                } else if let Some(k) = f.iconst_value(a) {
+                    Some((b, k))
+                } else {
+                    None
+                };
+                if let Some((other, k)) = step
+                    && let Some(sum) = off.checked_add(k)
+                    && i32::try_from(sum).is_ok()
+                {
+                    cur = f.resolve(other);
+                    off = sum;
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    (StoreBase::Value(cur), off as i32)
 }
 
 /// The store `i` (not a volatile one): where it writes and what.
@@ -412,13 +830,21 @@ fn store_key(f: &Function, i: Inst) -> Option<(StoreKey, Value)> {
         return None;
     }
     let value = f.resolve(value);
-    Some((StoreKey { addr: f.resolve(addr), offset, ty: f.value_type(value), flags }, value))
+    let (base, offset) = canonical_store_addr(f, addr, offset);
+    Some((StoreKey { base, offset, ty: f.value_type(value), flags }, value))
 }
 
-/// `a` and `b` write apart (the same base, ranges that do not overlap).
+/// `a` and `b` write apart (different stack slots, or same base with ranges
+/// that do not overlap).
 fn disjoint(a: &StoreKey, b: &StoreKey) -> bool {
-    let (a0, b0) = (i64::from(a.offset), i64::from(b.offset));
-    a.addr == b.addr && (a0 + i64::from(a.ty.bytes()) <= b0 || b0 + i64::from(b.ty.bytes()) <= a0)
+    match (a.base, b.base) {
+        (StoreBase::Slot(s1), StoreBase::Slot(s2)) if s1 != s2 => true,
+        (x, y) if x == y => {
+            let (a0, b0) = (i64::from(a.offset), i64::from(b.offset));
+            a0 + i64::from(a.ty.bytes()) <= b0 || b0 + i64::from(b.ty.bytes()) <= a0
+        }
+        _ => false,
+    }
 }
 
 /// The stores at the end of `p`, last first: those followed only by other
@@ -451,7 +877,105 @@ enum Stored {
     Param(usize),
 }
 
-/// Sinks the stores that end every predecessor of a join into it:
+/// Filter `keep` to stores that can legally move past all remaining/reordered
+/// stores in every tail, and build their `Stored` sources + parameter tuples.
+fn plan_store_sink(
+    f: &Function,
+    tails: &[&[(Inst, StoreKey, Value)]],
+    mut keep: Vec<StoreKey>,
+    above: &impl Fn(Value) -> bool,
+    base_tuples: &[SmallVec<[Value; 8]>],
+    max_new_params: usize,
+) -> (Vec<StoreKey>, Vec<Stored>, Vec<SmallVec<[Value; 8]>>) {
+    let pos = |t: &[(Inst, StoreKey, Value)], k: &StoreKey| t.iter().position(|x| x.1 == *k);
+    loop {
+        // What moves past a store must write apart from it: one that
+        // stays, or one that the join stores after it but this block before.
+        loop {
+            let lead = |k: &StoreKey| keep.iter().position(|x| x == k);
+            let ok: Vec<bool> = keep
+                .iter()
+                .map(|k| {
+                    let lk = lead(k).unwrap();
+                    tails.iter().all(|t| {
+                        let p = pos(t, k).unwrap();
+                        t[..p].iter().all(|x| lead(&x.1).is_some_and(|lx| lx < lk) || disjoint(&x.1, k))
+                    })
+                })
+                .collect();
+            if ok.iter().all(|&o| o) {
+                break;
+            }
+            let mut n = 0;
+            keep.retain(|_| {
+                n += 1;
+                ok[n - 1]
+            });
+        }
+        let mut srcs: Vec<Stored> = Vec::with_capacity(keep.len());
+        let mut tuples: Vec<SmallVec<[Value; 8]>> = base_tuples.to_vec();
+        for k in &keep {
+            let vals: SmallVec<[Value; 8]> = tails.iter().map(|t| t[pos(t, k).unwrap()].2).collect();
+            let src = if vals.iter().all(|&v| v == vals[0]) && above(vals[0]) {
+                Stored::Shared(vals[0])
+            } else if konst(f, vals[0]).is_some() && vals.iter().all(|&v| konst(f, v) == konst(f, vals[0])) {
+                Stored::Const(vals[0])
+            } else {
+                Stored::Param(tuples.iter().position(|t| *t == vals).unwrap_or_else(|| {
+                    tuples.push(vals);
+                    tuples.len() - 1
+                }))
+            };
+            srcs.push(src);
+        }
+        if tuples.len() - base_tuples.len() <= max_new_params {
+            return (keep, srcs, tuples);
+        }
+        // Too many parameters: the store farthest from the jump that needs one stays.
+        let k = srcs.iter().rposition(|s| matches!(s, Stored::Param(idx) if *idx >= base_tuples.len())).unwrap();
+        keep.remove(k);
+    }
+}
+
+/// Emit `keep` stores (and any needed constants / stack slot addresses) in reverse
+/// leader order into `head` + `stores`.
+fn emit_sunk_stores(
+    f: &mut Function,
+    keep: &[StoreKey],
+    srcs: &[Stored],
+    params: &[Value],
+    head: &mut Vec<Inst>,
+    const_of: &mut FxHashMap<Value, Value>,
+) -> Vec<Inst> {
+    let mut slot_of: FxHashMap<StackSlot, Value> = FxHashMap::default();
+    let mut stores: Vec<Inst> = Vec::with_capacity(keep.len());
+    for (k, s) in keep.iter().zip(srcs).rev() {
+        let value = match *s {
+            Stored::Shared(v) => v,
+            Stored::Param(p) => params[p],
+            Stored::Const(u) => *const_of.entry(u).or_insert_with(|| {
+                let d = *f.value_inst_data(u).unwrap();
+                let ci = f.make_inst(d, &[f.value_type(u)]);
+                head.push(ci);
+                f.first_result(ci)
+            }),
+        };
+        let addr = match k.base {
+            StoreBase::Value(v) => v,
+            StoreBase::Slot(slot) => *slot_of.entry(slot).or_insert_with(|| {
+                let si = f.make_inst(InstData::StackAddr { slot, offset: 0 }, &[Type::PTR]);
+                head.push(si);
+                f.first_result(si)
+            }),
+        };
+        stores.push(f.make_inst(InstData::Store { flags: k.flags, value, addr, offset: k.offset }, &[]));
+    }
+    stores
+}
+
+/// Sinks the stores that end every predecessor of a join into it, and when
+/// only a subset of plain-jump predecessors share tail stores, sinks them
+/// into a shared intermediate block jumping to the join:
 ///
 /// ```text
 /// block1:  store v5, v0+8;  store v6, v0+16; jump block3
@@ -463,17 +987,7 @@ enum Stored {
 /// ```
 /// Each arm of a `match` that builds the returned value writes its fields
 /// through the `sret` pointer and jumps to the shared epilogue: the join
-/// writes them once. Only into a join (not the entry, not a landing pad)
-/// whose predecessors all end with a plain `jump` to it (no other edge,
-/// no edge from itself), and only stores that each of them makes, once, to
-/// the same address (a base defined in a block that strictly dominates the
-/// join, the same offset), of the same type and flags, and that only
-/// stores and instructions that neither touch memory nor trap follow. A
-/// store moved past another store of its block that stays, or past one
-/// that comes after it in the join but before it in this block, writes
-/// apart from it. Values that differ become parameters of the join (at
-/// most [`MAX_SINK_PARAMS`] new ones, and fewer than the stores it saves).
-/// Volatile and atomic stores never move.
+/// writes them once. Volatile and atomic stores never move.
 pub(crate) fn sink_stores(f: &mut Function) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     if !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Store { .. })) {
@@ -482,9 +996,9 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
     let ana = crate::util::analyses_dom(f);
     let dt = ana.dt();
     let blocks_of = crate::util::inst_blocks(f);
+    let orig_layout = f.layout.clone();
     let mut changed = false;
-    for li in 0..f.layout.len() {
-        let j = f.layout[li];
+    for j in orig_layout {
         if j == entry || !dt.is_reachable(j) {
             continue;
         }
@@ -492,11 +1006,7 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
         if preds.len() < 2 || matches!(f.block_insts(j).first().map(|&i| f.inst(i)), Some(InstData::LandingPad)) {
             continue;
         }
-        let jumps = |p: Block| p != j && matches!(f.terminator(p).map(|t| *f.inst(t)), Some(InstData::Jump { dest }) if dest.block == j);
-        if !preds.iter().all(|&p| jumps(p)) || (1..preds.len()).any(|k| preds[..k].contains(&preds[k])) {
-            continue;
-        }
-        let above = |v: Value| {
+        let above = |f: &Function, v: Value| {
             let d = match f.value_def(v) {
                 ValueDef::Result(i, _) => blocks_of.get(i.index()).copied().unwrap_or(Block::INVALID),
                 ValueDef::Param(b, _) => b,
@@ -504,111 +1014,200 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
             };
             d.is_valid() && d != j && dt.dominates(d, j)
         };
-        let tails: Vec<_> = preds.iter().map(|&p| tail_stores(f, p)).collect();
-        let pos = |t: &[(Inst, StoreKey, Value)], k: &StoreKey| t.iter().position(|x| x.1 == *k);
-        // Candidates in the leader's order from its jump back.
-        let mut keep: Vec<StoreKey> = tails[0]
-            .iter()
-            .map(|x| x.1)
-            .filter(|k| above(k.addr) && tails.iter().all(|t| t.iter().filter(|x| x.1 == *k).count() == 1))
-            .collect();
-        let (srcs, tuples) = loop {
-            // What moves past a store must write apart from it: one that
-            // stays, or one that the join stores after it but this block before.
-            loop {
-                let lead = |k: &StoreKey| keep.iter().position(|x| x == k);
-                let ok: Vec<bool> = keep
-                    .iter()
-                    .map(|k| {
-                        let lk = lead(k).unwrap();
-                        tails.iter().all(|t| {
-                            let p = pos(t, k).unwrap();
-                            t[..p].iter().all(|x| lead(&x.1).is_some_and(|lx| lx < lk) || disjoint(&x.1, k))
-                        })
-                    })
-                    .collect();
-                if ok.iter().all(|&o| o) {
-                    break;
-                }
-                let mut n = 0;
-                keep.retain(|_| {
-                    n += 1;
-                    ok[n - 1]
-                });
-            }
-            let mut srcs: Vec<Stored> = Vec::with_capacity(keep.len());
-            let mut tuples: Vec<SmallVec<[Value; 8]>> = Vec::new();
-            for k in &keep {
-                let vals: SmallVec<[Value; 8]> = tails.iter().map(|t| t[pos(t, k).unwrap()].2).collect();
-                let src = if vals.iter().all(|&v| v == vals[0]) && above(vals[0]) {
-                    Stored::Shared(vals[0])
-                } else if konst(f, vals[0]).is_some() && vals.iter().all(|&v| konst(f, v) == konst(f, vals[0])) {
-                    Stored::Const(vals[0])
-                } else {
-                    Stored::Param(tuples.iter().position(|t| *t == vals).unwrap_or_else(|| {
-                        tuples.push(vals);
-                        tuples.len() - 1
-                    }))
-                };
-                srcs.push(src);
-            }
-            if tuples.len() <= MAX_SINK_PARAMS {
-                break (srcs, tuples);
-            }
-            // Too many parameters: the store farthest from the jump that needs one stays.
-            let k = srcs.iter().rposition(|s| matches!(s, Stored::Param(_))).unwrap();
-            keep.remove(k);
+        let base_ok = |f: &Function, b: StoreBase| match b {
+            StoreBase::Slot(_) => true,
+            StoreBase::Value(v) => above(f, v),
         };
-        // Each store removed from all but one predecessor against what a
-        // new parameter may cost (a move its register allocation does not
-        // coalesce): one store of two arms for one parameter saves nothing.
-        if (preds.len() - 1) * keep.len() <= tuples.len() {
+        let jumps = |f: &Function, p: Block| p != j && matches!(f.terminator(p).map(|t| *f.inst(t)), Some(InstData::Jump { dest }) if dest.block == j);
+        let all_plain_jumps = preds.iter().all(|&p| jumps(f, p)) && !(1..preds.len()).any(|k| preds[..k].contains(&preds[k]));
+
+        // Step A: sink stores made by EVERY predecessor directly into `j`.
+        if all_plain_jumps {
+            let tails: Vec<_> = preds.iter().map(|&p| tail_stores(f, p)).collect();
+            let tail_refs: Vec<&[(Inst, StoreKey, Value)]> = tails.iter().map(|t| t.as_slice()).collect();
+            let keep: Vec<StoreKey> = tails[0]
+                .iter()
+                .map(|x| x.1)
+                .filter(|k| base_ok(f, k.base) && tails.iter().all(|t| t.iter().filter(|x| x.1 == *k).count() == 1))
+                .collect();
+            if !keep.is_empty() {
+                let (keep, srcs, tuples) = plan_store_sink(f, &tail_refs, keep, &|v| above(f, v), &[], MAX_SINK_PARAMS);
+                if (preds.len() - 1) * keep.len() > tuples.len()
+                    && f.block_params(j).len().saturating_add(tuples.len()) <= u16::MAX as usize
+                {
+                    let preds_vec: SmallVec<[Block; 8]> = preds.iter().copied().collect();
+                    let params: Vec<Value> = tuples
+                        .iter()
+                        .map(|t| {
+                            let ty = f.value_type(t[0]);
+                            f.append_block_param(j, ty)
+                        })
+                        .collect();
+                    let mut head: Vec<Inst> = Vec::new();
+                    let mut const_of: FxHashMap<Value, Value> = FxHashMap::default();
+                    let stores = emit_sunk_stores(f, &keep, &srcs, &params, &mut head, &mut const_of);
+                    head.extend(stores);
+                    f.blocks[j.index()].insts.splice(0..0, head);
+                    let pos = |t: &[(Inst, StoreKey, Value)], k: &StoreKey| t.iter().position(|x| x.1 == *k).unwrap();
+                    for (m, &p) in preds_vec.iter().enumerate() {
+                        let gone: SmallVec<[Inst; 8]> = keep.iter().map(|k| tails[m][pos(&tails[m], k)].0).collect();
+                        f.blocks[p.index()].insts.retain(|i| !gone.contains(i));
+                        let t = f.terminator(p).unwrap();
+                        let InstData::Jump { dest } = *f.inst(t) else { unreachable!() };
+                        let mut args: SmallVec<[Value; 8]> = f.list(dest.args).iter().copied().collect();
+                        args.extend(tuples.iter().map(|tu| tu[m]));
+                        let dest = f.block_call(j, &args);
+                        *f.inst_mut(t) = InstData::Jump { dest };
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        // Step B: subset-predecessor store sinking into a shared intermediate
+        // block `s -> jump j(...)` when `>= 2` plain-jump predecessors share
+        // tail stores that not all predecessors of `j` share.
+        let mut jp: Vec<Block> = preds.iter().copied().filter(|&p| dt.is_reachable(p) && jumps(f, p)).collect();
+        jp.sort_unstable();
+        jp.dedup();
+        if jp.len() < 2 {
             continue;
         }
-        // Parameter indices are `u16` in the IR; never wrap them.
-        if f.block_params(j).len().saturating_add(tuples.len()) > u16::MAX as usize {
-            continue;
-        }
-        let preds: SmallVec<[Block; 8]> = preds.iter().copied().collect();
-        // The join: its new parameters, constants and stores, in the
-        // leader's order.
-        let params: Vec<Value> = tuples
+        let jp_tails: Vec<_> = jp.iter().map(|&p| tail_stores(f, p)).collect();
+        // Eligible keys per predecessor (occur once in that predecessor, base valid in `s`).
+        let jp_keys: Vec<SmallVec<[StoreKey; 8]>> = jp_tails
             .iter()
             .map(|t| {
-                let ty = f.value_type(t[0]);
-                f.append_block_param(j, ty)
+                t.iter()
+                    .map(|x| x.1)
+                    .filter(|k| base_ok(f, k.base) && t.iter().filter(|x| x.1 == *k).count() == 1)
+                    .collect()
             })
             .collect();
-        let mut head: Vec<Inst> = Vec::new();
-        let mut stores: Vec<Inst> = Vec::new();
-        let mut const_of: FxHashMap<Value, Value> = FxHashMap::default();
-        for (k, s) in keep.iter().zip(&srcs).rev() {
-            let value = match *s {
-                Stored::Shared(v) => v,
-                Stored::Param(p) => params[p],
-                Stored::Const(u) => *const_of.entry(u).or_insert_with(|| {
-                    let d = *f.value_inst_data(u).unwrap();
-                    let ci = f.make_inst(d, &[f.value_type(u)]);
-                    head.push(ci);
-                    f.first_result(ci)
-                }),
-            };
-            stores.push(f.make_inst(InstData::Store { flags: k.flags, value, addr: k.addr, offset: k.offset }, &[]));
+        let mut avail: Vec<usize> = (0..jp.len()).filter(|&idx| !jp_keys[idx].is_empty()).collect();
+        let j_nparams = f.block_params(j).len();
+        while avail.len() >= 2 {
+            let lead_idx = avail.remove(0);
+            // Match each remaining candidate by count of common eligible store keys.
+            let mut cands: Vec<(usize, usize)> = Vec::new();
+            for &ci in avail.iter().take(MAX_CANDS) {
+                let common = jp_keys[lead_idx].iter().filter(|k| jp_keys[ci].contains(k)).count();
+                if common > 0 {
+                    cands.push((common, ci));
+                }
+            }
+            if cands.is_empty() {
+                continue;
+            }
+            cands.sort_by_key(|&(c, _)| std::cmp::Reverse(c));
+            type SubBest = (usize, usize, Vec<StoreKey>, Vec<Stored>, Vec<Stored>, Vec<SmallVec<[Value; 8]>>);
+            let mut best: Option<SubBest> = None;
+            for n in 1..=cands.len() {
+                if n < cands.len() && cands[n].0 == cands[n - 1].0 {
+                    continue;
+                }
+                let members_idx: SmallVec<[usize; 16]> = std::iter::once(lead_idx).chain(cands[..n].iter().map(|&(_, ci)| ci)).collect();
+                let mut common_keys: Vec<StoreKey> = jp_keys[lead_idx]
+                    .iter()
+                    .copied()
+                    .filter(|k| members_idx[1..].iter().all(|&mi| jp_keys[mi].contains(k)))
+                    .collect();
+                if common_keys.is_empty() {
+                    continue;
+                }
+                // Classify forwarded arguments of `jump j(...)`.
+                let mut j_srcs: Vec<Stored> = Vec::with_capacity(j_nparams);
+                let mut base_tuples: Vec<SmallVec<[Value; 8]>> = Vec::new();
+                let mut j_args_ok = true;
+                for k in 0..j_nparams {
+                    let vals: SmallVec<[Value; 8]> = members_idx
+                        .iter()
+                        .map(|&mi| {
+                            let t = f.terminator(jp[mi]).unwrap();
+                            let InstData::Jump { dest } = *f.inst(t) else { unreachable!() };
+                            f.resolve(f.list(dest.args)[k])
+                        })
+                        .collect();
+                    let src = if vals.iter().all(|&v| v == vals[0]) && above(f, vals[0]) {
+                        Stored::Shared(vals[0])
+                    } else if konst(f, vals[0]).is_some() && vals.iter().all(|&v| konst(f, v) == konst(f, vals[0])) {
+                        Stored::Const(vals[0])
+                    } else {
+                        let idx = base_tuples.iter().position(|t| *t == vals).unwrap_or_else(|| {
+                            base_tuples.push(vals);
+                            base_tuples.len() - 1
+                        });
+                        if base_tuples.len() > MAX_SINK_PARAMS + 2 {
+                            j_args_ok = false;
+                            break;
+                        }
+                        Stored::Param(idx)
+                    };
+                    j_srcs.push(src);
+                }
+                if !j_args_ok {
+                    continue;
+                }
+                let tail_refs: Vec<&[(Inst, StoreKey, Value)]> = members_idx.iter().map(|&mi| jp_tails[mi].as_slice()).collect();
+                let (keep, srcs, tuples) = plan_store_sink(f, &tail_refs, std::mem::take(&mut common_keys), &|v| above(f, v), &base_tuples, MAX_SINK_PARAMS);
+                if keep.is_empty() {
+                    continue;
+                }
+                let new_store_params = tuples.len() - base_tuples.len();
+                let gross = (members_idx.len() - 1) * keep.len();
+                // Account for parameter moves and the new intermediate block.
+                let cost = new_store_params + 1;
+                if gross > cost && best.as_ref().is_none_or(|b| gross - cost > b.0) {
+                    best = Some((gross - cost, n, keep, j_srcs, srcs, tuples));
+                }
+            }
+            let Some((_, n, keep, j_srcs, srcs, tuples)) = best else { continue };
+            let members_idx: SmallVec<[usize; 16]> = std::iter::once(lead_idx).chain(cands[..n].iter().map(|&(_, ci)| ci)).collect();
+            let s = f.create_block();
+            f.blocks[s.index()].cold = members_idx.iter().all(|&mi| f.blocks[jp[mi].index()].cold);
+            let params: Vec<Value> = tuples
+                .iter()
+                .map(|t| {
+                    let ty = f.value_type(t[0]);
+                    f.append_block_param(s, ty)
+                })
+                .collect();
+            let mut head: Vec<Inst> = Vec::new();
+            let mut const_of: FxHashMap<Value, Value> = FxHashMap::default();
+            let stores = emit_sunk_stores(f, &keep, &srcs, &params, &mut head, &mut const_of);
+            let j_args: SmallVec<[Value; 8]> = j_srcs
+                .iter()
+                .map(|src| match *src {
+                    Stored::Shared(v) => v,
+                    Stored::Param(p) => params[p],
+                    Stored::Const(u) => *const_of.entry(u).or_insert_with(|| {
+                        let d = *f.value_inst_data(u).unwrap();
+                        let ci = f.make_inst(d, &[f.value_type(u)]);
+                        head.push(ci);
+                        f.first_result(ci)
+                    }),
+                })
+                .collect();
+            head.extend(stores);
+            let dest = f.block_call(j, &j_args);
+            let jmp = f.make_inst(InstData::Jump { dest }, &[]);
+            head.push(jmp);
+            f.blocks[s.index()].insts = head;
+            let pos = |t: &[(Inst, StoreKey, Value)], k: &StoreKey| t.iter().position(|x| x.1 == *k).unwrap();
+            for (m, &mi) in members_idx.iter().enumerate() {
+                let p = jp[mi];
+                let gone: SmallVec<[Inst; 8]> = keep.iter().map(|k| jp_tails[mi][pos(&jp_tails[mi], k)].0).collect();
+                f.blocks[p.index()].insts.retain(|i| !gone.contains(i));
+                let t = f.terminator(p).unwrap();
+                let args: SmallVec<[Value; 8]> = tuples.iter().map(|tu| tu[m]).collect();
+                let dest = f.block_call(s, &args);
+                *f.inst_mut(t) = InstData::Jump { dest };
+            }
+            let jpos = f.layout.iter().position(|&b| b == j).unwrap();
+            f.layout.insert(jpos, s);
+            avail.retain(|idx| !members_idx.contains(idx));
+            changed = true;
         }
-        head.extend(stores);
-        f.blocks[j.index()].insts.splice(0..0, head);
-        // The predecessors pass what they stored.
-        for (m, &p) in preds.iter().enumerate() {
-            let gone: SmallVec<[Inst; 8]> = keep.iter().map(|k| tails[m][pos(&tails[m], k).unwrap()].0).collect();
-            f.blocks[p.index()].insts.retain(|i| !gone.contains(i));
-            let t = f.terminator(p).unwrap();
-            let InstData::Jump { dest } = *f.inst(t) else { unreachable!() };
-            let mut args: SmallVec<[Value; 8]> = f.list(dest.args).iter().copied().collect();
-            args.extend(tuples.iter().map(|tu| tu[m]));
-            let dest = f.block_call(j, &args);
-            *f.inst_mut(t) = InstData::Jump { dest };
-        }
-        changed = true;
     }
     changed
 }
@@ -1687,6 +2286,106 @@ block4:
         assert_eq!(stores(f).iter().filter(|&&b| b == j).count(), if on { 4 } else { 0 }, "{opt}");
         for tag in [0, 1, 2] {
             check_run(&orig, &opt, id, &[tag, 5, 9]);
+        }
+    }
+
+    #[test]
+    fn mutually_unreachable_slots_coalesce_and_merge_const_error_stubs() {
+        let src = r#"
+decl @report(i64, ptr) -> i64 import nounwind
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+  ss2 = slot 16 align 8
+block0(tag: i64, ctx: i64):
+  switch tag, block3 [0: block1, 1: block2]
+block1: cold
+  p1 = stack_addr ss0
+  c1 = iconst.i64 14
+  store c1, p1
+  r1 = call @report(ctx, p1)
+  return r1
+block2: cold
+  p2 = stack_addr ss1
+  c2 = iconst.i64 14
+  store c2, p2
+  r2 = call @report(ctx, p2)
+  return r2
+block3: cold
+  p3 = stack_addr ss2
+  c3 = iconst.i64 5
+  store c3, p3
+  r3 = call @report(ctx, p3)
+  return r3
+}
+"#;
+        let (orig, opt, id, changed) = merge(src);
+        assert!(changed);
+        let f = opt.body(id).unwrap();
+        // All three mutually-unreachable error slots coalesce into one, all
+        // three tails share one call to `@report`, and the two identical
+        // `iconst 14` stubs collapse into a single block.
+        let calls = f.layout_insts().filter(|&(_, i)| f.inst(i).is_call()).count();
+        assert_eq!(calls, 1, "{opt}");
+        let distinct_slots: std::collections::HashSet<_> = f
+            .layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::StackAddr { slot, .. } => Some(slot),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(distinct_slots.len(), 1, "{opt}");
+        assert_eq!(f.layout.len(), 4, "{opt}");
+        let _ = (orig, id);
+    }
+
+    #[test]
+    fn subset_predecessors_sink_shared_slot_stores_into_intermediate_block() {
+        let src = r#"
+func @f(i64, i64, i64) -> i64 export {
+  ss0 = slot 24 align 8
+block0(tag: i64, x: i64, y: i64):
+  switch tag, block4 [0: block1, 1: block2, 2: block3]
+block1:
+  p1 = stack_addr ss0
+  store x, p1
+  store y, p1+8
+  store x, p1+16
+  jump block5(x)
+block2:
+  p2 = stack_addr ss0
+  store y, p2
+  store x, p2+8
+  store y, p2+16
+  jump block5(y)
+block3:
+  p3 = stack_addr ss0
+  store x, p3
+  store x, p3+8
+  store y, p3+16
+  jump block5(x)
+block4:
+  z = iadd x, y
+  jump block5(z)
+block5(res: i64):
+  p5 = stack_addr ss0
+  a = load.i64 p5
+  b = load.i64 p5+8
+  c = load.i64 p5+16
+  s1 = iadd a, b
+  s2 = iadd s1, c
+  out = iadd s2, res
+  return out
+}
+"#;
+        let (orig, opt, id, changed) = merge(src);
+        assert!(changed);
+        let f = opt.body(id).unwrap();
+        // `block1..block3` share the three slot stores into one intermediate block
+        // while `block4` still jumps straight to `block5`.
+        assert_eq!(stores(f).len(), 3, "{opt}");
+        for tag in [0, 1, 2] {
+            check_run(&orig, &opt, id, &[tag, 11, 29]);
         }
     }
 }

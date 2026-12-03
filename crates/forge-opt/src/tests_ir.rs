@@ -8764,9 +8764,20 @@ block0(v0: i64, v1: i64):
   v2 = call @once(v0, v1)
   return v2
 }}
+func @outer_loop(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 1
+  jump block1(v1)
+block1(v3: i64):
+  v4 = call @outer(v0, v3)
+  v5 = isub v3, v2
+  brif v5, block1(v5), block2
+block2:
+  return v4
+}}
 "#,
-        h = stores(220, 200),
-        h2 = stores(220, 500),
+        h = stores(180, 200),
+        h2 = stores(180, 500),
         s = stores(8, 300),
         b = stores(160, 0)
     );
@@ -9086,14 +9097,18 @@ block2: cold
     let unwind = format!("unwind\ndecl @sink_mem(i64, i64) import nounwind\ndecl @_Unwind_Resume(i64) import cold\n{}", src)
         .replace("@panic_bounds", "@__forge_test_throw")
         .replace("  trap 1\n}", "  invoke block3, unwind block4\nblock3:\n  trap 1\nblock4: cold\n  v9 = landingpad\n  v10 = iconst.i64 16\n  call @sink_mem(v2, v10)\n  call @_Unwind_Resume(v9)\n  trap 1\n}");
-    for src in [&src, &unwind] {
+    for (is_unwind, src) in [(false, &src), (true, &unwind)] {
         let mut m = parse(src);
         assert!(crate::cold_outline::run(&mut m));
         verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
         for n in 0..3 {
             let name = format!("cold{n}");
             let t = text(&m, &name);
-            assert_has(&t, "stack_addr");
+            if is_unwind {
+                assert_has(&t, "stack_addr");
+            } else {
+                assert_not(&t, "stack_addr");
+            }
             assert_has(&t, "call @__forge_cold_");
             assert_not(&t, "call @panic_bounds");
             check_runs(src, &m, &[(&name, vec![Val::i64(0), Val::i64(17)]), (&name, vec![Val::i64(1), Val::i64(17)])]);

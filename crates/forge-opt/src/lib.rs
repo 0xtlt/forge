@@ -896,6 +896,9 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         if triple.starts_with("x86_64") || (triple.starts_with("aarch64") && triple.contains("linux")) {
             crc::run(module, level);
         }
+        if module.decls.whole_program {
+            merge_funcs::dedup_anon_data(module);
+        }
         cold_outline::run(module);
         if options().verify_each {
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("cold outlining: {e}"));

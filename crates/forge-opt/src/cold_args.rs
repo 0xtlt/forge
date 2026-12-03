@@ -1,39 +1,54 @@
-//! Share the setup of repeated cold calls. A no-return diagnostic often
-//! receives the same trailing constants at many sites (a message, its
-//! length, a source location). One forwarding function materializes them.
+//! Share the setup of repeated cold calls. A cold or no-return diagnostic
+//! often receives the same constant arguments at many sites (a message, its
+//! length, an element layout, an error code), even when a trailing source
+//! location varies per site. One forwarding tail-call thunk materializes the
+//! shared constants and forwards the remaining dynamic arguments.
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-type Constants = SmallVec<[InstData; 4]>;
+type FixedArgs = SmallVec<[(u8, InstData); 4]>;
 
-fn suffix(f: &Function, args: ValueList) -> Constants {
-    let mut fixed = Constants::new();
-    for &v in f.list(args).iter().rev() {
-        match f.value_inst_data(f.resolve(v)) {
-            Some(&d @ (InstData::Iconst { .. } | InstData::SymbolAddr { .. })) => fixed.push(d),
-            _ => break,
-        }
+fn const_cost(d: InstData) -> usize {
+    match d {
+        InstData::SymbolAddr { .. } => 2,
+        InstData::Iconst { imm, .. } if imm > 0xffff => 2,
+        _ => 1,
     }
-    fixed.reverse();
-    fixed
 }
 
-fn thunk(m: &mut Module, callee: FuncId, fixed: &[InstData]) -> FuncId {
+fn thunk(m: &mut Module, callee: FuncId, fixed: &[(u8, InstData)]) -> FuncId {
     let target = m.decls.func(callee);
-    let mut sig = target.sig.clone();
-    let types = sig.params.split_off(sig.params.len() - fixed.len());
+    let orig_sig = target.sig.clone();
+    let mut fixed_mask = 0u16;
+    for &(pos, _) in fixed {
+        fixed_mask |= 1u16 << pos;
+    }
+    let mut sig = orig_sig.clone();
+    sig.params = orig_sig
+        .params
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| fixed_mask & (1u16 << idx) == 0)
+        .map(|(_, p)| p.clone())
+        .collect();
     let mut name = format!("forge.cold.args.{}", m.decls.funcs.len());
     while m.decls.func_by_name(&name).is_some() || m.decls.data_by_name(&name).is_some() {
         name.push('_');
     }
     let mut f = Function::new(&name, sig.clone());
     let entry = f.append_block();
-    let mut args: Vec<_> = sig.params.iter().map(|p| f.append_block_param(entry, p.ty)).collect();
-    for (&d, p) in fixed.iter().zip(types) {
-        let i = f.make_inst(d, &[p.ty]);
-        f.append_inst(entry, i);
-        args.push(f.first_result(i));
+    let dyn_params: SmallVec<[Value; 8]> = sig.params.iter().map(|p| f.append_block_param(entry, p.ty)).collect();
+    let mut dyn_iter = dyn_params.into_iter();
+    let mut args: SmallVec<[Value; 8]> = SmallVec::with_capacity(orig_sig.params.len());
+    for (idx, p) in orig_sig.params.iter().enumerate() {
+        if let Some(&(_, d)) = fixed.iter().find(|&&(pos, _)| pos as usize == idx) {
+            let i = f.make_inst(d, &[p.ty]);
+            f.append_inst(entry, i);
+            args.push(f.first_result(i));
+        } else {
+            args.push(dyn_iter.next().unwrap());
+        }
     }
     let args = f.make_list(&args);
     let returns: Vec<_> = sig.returns.iter().map(|p| p.ty).collect();
@@ -53,6 +68,21 @@ fn thunk(m: &mut Module, callee: FuncId, fixed: &[InstData]) -> FuncId {
     id
 }
 
+fn net_savings(nparams: usize, fixed: &[(u8, InstData)], nsites: usize) -> isize {
+    if nsites < 2 || fixed.is_empty() {
+        return 0;
+    }
+    let fixed_cost: isize = fixed.iter().map(|&(_, d)| const_cost(d) as isize).sum();
+    let first_fixed = fixed.iter().map(|&(p, _)| p as usize).min().unwrap_or(nparams);
+    let mut mask = 0u16;
+    for &(p, _) in fixed {
+        mask |= 1u16 << p;
+    }
+    // Dynamic arguments after the first fixed slot shift registers in the thunk.
+    let shifted = (first_fixed..nparams).filter(|&i| mask & (1u16 << i) == 0).count() as isize;
+    (nsites as isize - 1) * fixed_cost - shifted - 2
+}
+
 pub fn run(m: &mut Module) {
     if !m.decls.whole_program || m.decls.debug.is_some() {
         return;
@@ -62,23 +92,36 @@ pub fn run(m: &mut Module) {
         return;
     }
     let decls = &m.decls;
-    let scan_one = |id: FuncId, f: &Function| -> Vec<(FuncId, Constants, FuncId, Inst)> {
+    let scan_one = |id: FuncId, f: &Function| -> Vec<(FuncId, FixedArgs, FuncId, Inst)> {
         let mut found = Vec::new();
+        let cold_caller = decls.func(id).cold;
         for &b in &f.layout {
+            let cold_block = cold_caller || f.blocks[b.index()].cold;
             for &i in f.block_insts(b) {
                 let InstData::Call { callee, args } = *f.inst(i) else { continue };
                 let d = decls.func(callee);
-                if !(d.cold || (d.noreturn && f.blocks[b.index()].cold))
+                if !(d.cold || d.noreturn || cold_block)
                     || d.sig.variadic_from.is_some()
+                    || d.sig.call_conv != CallConv::default()
                     || d.sig.params.len() > 8
-                    || d.sig.params.iter().any(|p| p.purpose != ArgPurpose::Normal)
+                    || d.sig.params.iter().any(|p| p.purpose != ArgPurpose::Normal || p.ty.bits() > 64)
                     || d.name.starts_with("__forge_")
+                    || d.name.starts_with("forge.cold.args.")
                 {
                     continue;
                 }
-                let fixed = suffix(f, args);
-                if !fixed.is_empty() {
-                    found.push((callee, fixed, id, i));
+                let list = f.list(args);
+                if list.len() != d.sig.params.len() {
+                    continue;
+                }
+                let mut consts = FixedArgs::new();
+                for (pos, &v) in list.iter().enumerate() {
+                    if let Some(&data @ (InstData::Iconst { .. } | InstData::SymbolAddr { .. })) = f.value_inst_data(f.resolve(v)) {
+                        consts.push((pos as u8, data));
+                    }
+                }
+                if !consts.is_empty() {
+                    found.push((callee, consts, id, i));
                 }
             }
         }
@@ -86,10 +129,10 @@ pub fn run(m: &mut Module) {
     };
     let n = funcs.len();
     let threads = forge_ir::threads::limit().min(n / 32 + 1);
-    let per_func: Vec<Vec<(FuncId, Constants, FuncId, Inst)>> = if threads <= 1 {
+    let per_func: Vec<Vec<(FuncId, FixedArgs, FuncId, Inst)>> = if threads <= 1 {
         funcs.iter().map(|&(id, f)| scan_one(id, f)).collect()
     } else {
-        let slots: Vec<std::sync::Mutex<Vec<(FuncId, Constants, FuncId, Inst)>>> =
+        let slots: Vec<std::sync::Mutex<Vec<(FuncId, FixedArgs, FuncId, Inst)>>> =
             (0..n).map(|_| std::sync::Mutex::new(Vec::new())).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         forge_ir::threads::run(threads, || {
@@ -107,29 +150,94 @@ pub fn run(m: &mut Module) {
         });
         slots.into_iter().map(|s| s.into_inner().unwrap()).collect()
     };
-    let mut index = FxHashMap::default();
-    let mut groups = Vec::<(FuncId, Constants, Vec<(FuncId, Inst)>)>::new();
+    // Group sites by callee first so unique per-site constants (such as
+    // `#[track_caller]` locations) do not split groups of otherwise matching constants.
+    let mut by_callee: FxHashMap<FuncId, Vec<(FixedArgs, FuncId, Inst)>> = FxHashMap::default();
+    let mut callee_order: Vec<FuncId> = Vec::new();
     for hits in per_func {
-        for (callee, fixed, id, i) in hits {
-            let g = *index.entry((callee, fixed.clone())).or_insert_with(|| {
-                groups.push((callee, fixed, Vec::new()));
-                groups.len() - 1
+        for (callee, consts, id, i) in hits {
+            let e = by_callee.entry(callee).or_insert_with(|| {
+                callee_order.push(callee);
+                Vec::new()
             });
-            groups[g].2.push((id, i));
+            e.push((consts, id, i));
+        }
+    }
+    let mut planned: Vec<(FuncId, FixedArgs, Vec<(FuncId, Inst)>)> = Vec::new();
+    for callee in callee_order {
+        let sites = by_callee.remove(&callee).unwrap();
+        if sites.len() < 2 {
+            continue;
+        }
+        let nparams = m.decls.func(callee).sig.params.len();
+        let mut remaining: Vec<Option<(FixedArgs, FuncId, Inst)>> = sites.into_iter().map(Some).collect();
+        // Up to two passes: first group by all shared constants at each site,
+        // then retry leftover singletons dropping the rarest constant position.
+        for round in 0..2 {
+            let mut freq: FxHashMap<(u8, InstData), usize> = FxHashMap::default();
+            for entry in remaining.iter().flatten() {
+                for &kv in &entry.0 {
+                    *freq.entry(kv).or_default() += 1;
+                }
+            }
+            let mut groups_idx: FxHashMap<FixedArgs, usize> = FxHashMap::default();
+            let mut groups: Vec<(FixedArgs, Vec<usize>)> = Vec::new();
+            for (idx, entry) in remaining.iter().enumerate() {
+                let Some((consts, _, _)) = entry else { continue };
+                let mut shared: FixedArgs = consts.iter().copied().filter(|kv| freq.get(kv).copied().unwrap_or(0) >= 2).collect();
+                if shared.is_empty() {
+                    continue;
+                }
+                if round == 1 && shared.len() > 1 {
+                    // Drop the lowest-frequency constant to merge sites that
+                    // only disagree on one constant (e.g. element size).
+                    let min_i = (0..shared.len()).min_by_key(|&k| freq[&shared[k]]).unwrap();
+                    shared.remove(min_i);
+                }
+                let g = *groups_idx.entry(shared.clone()).or_insert_with(|| {
+                    groups.push((shared, Vec::new()));
+                    groups.len() - 1
+                });
+                groups[g].1.push(idx);
+            }
+            let mut any = false;
+            for (fixed, idxs) in groups {
+                if net_savings(nparams, &fixed, idxs.len()) < 2 {
+                    continue;
+                }
+                let mut chosen = Vec::with_capacity(idxs.len());
+                for idx in idxs {
+                    let (_, fid, inst) = remaining[idx].take().unwrap();
+                    chosen.push((fid, inst));
+                }
+                planned.push((callee, fixed, chosen));
+                any = true;
+            }
+            if !any && round == 0 {
+                // Still allow round 1 to merge partial overlaps.
+                continue;
+            }
         }
     }
     let mut changed = vec![false; m.bodies.len()];
-    for (callee, fixed, sites) in groups {
-        let cost: usize = fixed.iter().map(|v| if matches!(v, InstData::SymbolAddr { .. }) { 2 } else { 1 }).sum();
-        if (sites.len() - 1) * cost < 4 {
-            continue;
-        }
+    for (callee, fixed, sites) in planned {
         let helper = thunk(m, callee, &fixed);
+        let mut mask = 0u16;
+        for &(pos, _) in &fixed {
+            mask |= 1u16 << pos;
+        }
         for (id, i) in sites {
             let f = m.bodies[id.index()].as_mut().unwrap();
-            let InstData::Call { callee, args } = &mut f.insts[i.index()] else { unreachable!() };
-            *callee = helper;
-            args.len -= fixed.len() as u32;
+            let InstData::Call { args: old_list, .. } = *f.inst(i) else { unreachable!() };
+            let kept: SmallVec<[Value; 8]> = f
+                .list(old_list)
+                .iter()
+                .enumerate()
+                .filter(|&(pos, _)| mask & (1u16 << pos) == 0)
+                .map(|(_, &v)| v)
+                .collect();
+            let new_list = f.make_list(&kept);
+            *f.inst_mut(i) = InstData::Call { callee: helper, args: new_list };
             changed[id.index()] = true;
         }
     }
@@ -195,6 +303,52 @@ block0(v0: i64):
         assert_eq!(m.decls.funcs.len(), 3);
         assert_eq!(m.decls.funcs[2].sig.params.len(), 1);
         forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(call(&m), expected);
+    }
+
+    #[test]
+    fn non_trailing_shared_constants_factor_past_varying_trailing_arg() {
+        let mut m = forge_ir::parse::parse_module(
+            r#"
+func @cold(i64, i64, i64) -> i64 local cold {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iadd v0, v1
+  v4 = imul v3, v2
+  return v4
+}
+func @caller(i64) -> i64 export {
+block0(v0: i64):
+  k0 = iconst.i64 10
+  k1 = iconst.i64 20
+  loc1 = iconst.i64 101
+  loc2 = iconst.i64 102
+  loc3 = iconst.i64 103
+  loc4 = iconst.i64 104
+  a = call @cold(k0, k1, loc1)
+  b = call @cold(k0, k1, loc2)
+  c = call @cold(k0, k1, loc3)
+  d = call @cold(k0, k1, loc4)
+  s1 = iadd a, b
+  s2 = iadd c, d
+  s3 = iadd s1, s2
+  out = iadd s3, v0
+  return out
+}"#,
+        )
+        .unwrap();
+        m.decls.whole_program = true;
+        let call = |m: &Module| Interpreter::new(m).call("caller", &[Val::i64(7)]).unwrap();
+        let expected = call(&m);
+        run(&mut m);
+        forge_ir::verify::verify_module(&m).unwrap();
+        // Leading constants (k0, k1) factor out while the unique trailing
+        // location argument stays a 1-arg parameter on the helper.
+        let helper = m
+            .defined_funcs()
+            .find(|(id, _)| m.decls.func(*id).name.starts_with("forge.cold."))
+            .map(|(id, _)| id)
+            .expect("helper created");
+        assert_eq!(m.decls.func(helper).sig.params.len(), 1);
         assert_eq!(call(&m), expected);
     }
 }

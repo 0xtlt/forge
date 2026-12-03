@@ -225,18 +225,20 @@ const BIG_CALLER_GLUE_THRESHOLD: usize = 12;
 const RARE_SHARED_THRESHOLD: usize = 20;
 
 /// Copies of one callee inlined into one caller, when the callee costs
-/// more than `REPEAT_COST`. A function that calls the same helper again
-/// and again (the parser's `char()` at 84 places, the translator's `push`
-/// at 41, one boxed constructor per match arm) gets its body that many
-/// times: the first copies make the common path call-free, each further
-/// one adds as much code for a path that is no more likely than the
-/// others. Smaller callees cost about what their call does and are always
-/// taken; `Always` callees and dropped results are not counted.
+/// more than `REPEAT_COST` inside loops or `REPEAT_NOLOOP_COST` outside loops.
+/// A function that calls the same helper again and again (the parser's
+/// `char()` at 84 places, the translator's `push` at 41, one boxed
+/// constructor per match arm) gets its body that many times: the first
+/// copies make the common path call-free, each further one adds as much code
+/// for a path that is no more likely than the others. Smaller callees cost
+/// about what their call does and are always taken; `Always` callees and
+/// dropped results are not counted.
 const REPEAT_MAX: u32 = 2;
 /// A callee up to this many times the threshold is walked for what its
 /// constant arguments leave of it (see [`pruned_cost`]).
 const PRUNED_MAX: usize = 4;
 const REPEAT_COST: usize = 45;
+const REPEAT_NOLOOP_COST: usize = 24;
 
 struct ModInfo {
     /// SCC id per function in the full call graph (before cutting cycles):
@@ -257,6 +259,9 @@ struct ModInfo {
     /// Functions called by a recursive function: what they do runs as
     /// often as the recursion turns.
     rec_called: BitSet,
+    /// Functions called from inside a loop (or through small forwarding
+    /// wrappers called from a loop).
+    loop_called: BitSet,
     /// Shared callees have the limits of [`InlinePolicy::ShareCallees`].
     share_callees: bool,
     /// Shared copies are charged against the caller's footprint budget
@@ -471,9 +476,7 @@ fn replayable_cold_tail(callee: &Done) -> Option<&Partial> {
     let f = &callee.body;
     let (_, guard) = f.block_insts(f.entry_block()?).split_last()?;
     if f.sig.params.iter().any(|p| p.purpose != ArgPurpose::Normal)
-        || !guard.iter().all(|&i| {
-            f.inst(i).is_pure() && !matches!(f.inst(i), InstData::StackAddr { .. } | InstData::VariadicStart)
-        })
+        || !guard.iter().all(|&i| f.inst(i).is_pure() && !matches!(f.inst(i), InstData::StackAddr { .. } | InstData::VariadicStart))
     {
         return None;
     }
@@ -751,6 +754,29 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             }
         }
     }
+    const WRAPPER_PROP_MAX: usize = 64;
+    let propagate_wrappers = |set: &mut BitSet| {
+        for _ in 0..16 {
+            let mut added: SmallVec<[usize; 16]> = SmallVec::new();
+            for f in set.iter() {
+                if sizes[f] <= WRAPPER_PROP_MAX {
+                    for &g in &succ[f] {
+                        let gi = g.index();
+                        let gd = &decls.funcs[gi];
+                        if !set.contains(gi) && !gd.cold && !gd.noreturn && !gd.drop_glue {
+                            added.push(gi);
+                        }
+                    }
+                }
+            }
+            if added.is_empty() {
+                break;
+            }
+            for g in added {
+                set.insert(g);
+            }
+        }
+    };
     // What a recursive function calls runs as often as the recursion turns.
     let mut rec_called = BitSet::new(nf);
     for f in 0..nf {
@@ -760,9 +786,42 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             }
         }
     }
+    if level >= OptLevel::O3 {
+        propagate_wrappers(&mut rec_called);
+    }
     let single: Vec<bool> = (0..nf)
         .map(|g| decls.funcs[g].linkage == Linkage::Local && call_sites[g] == 1 && !addr_taken.contains(g) && !succ[g].contains(&FuncId::new(g)))
         .collect();
+    // Functions called from inside a loop, propagated through small
+    // forwarding wrappers (e.g. trait adapters called in a loop).
+    let mut loop_called = BitSet::new(nf);
+    if level >= OptLevel::O3 {
+        for f in 0..nf {
+            if unreferenced.contains(f) {
+                continue;
+            }
+            let Some(body) = m.bodies[f].as_ref() else { continue };
+            if !crate::util::may_have_loops(body) {
+                continue;
+            }
+            let ana = crate::util::analyses_loops(body);
+            let li = ana.li();
+            if li.loops.is_empty() {
+                continue;
+            }
+            for &b in &body.layout {
+                if li.loop_depth(b) == 0 {
+                    continue;
+                }
+                for &i in body.block_insts(b) {
+                    if let InstData::Call { callee, .. } = *body.inst(i) {
+                        loop_called.insert(callee.index());
+                    }
+                }
+            }
+        }
+        propagate_wrappers(&mut loop_called);
+    }
     let (scc, head, succ) = break_cycles(nf, succ, &sizes, &single);
     // Functions whose summary is not guaranteed final when another one
     // looks at it: cycle heads (cut edges are not dependencies), members
@@ -793,7 +852,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let benefit = level >= OptLevel::O3 && crate::options().inline_benefit && crate::options().inline_threshold.is_none();
     let few_limit = level >= OptLevel::O3 && crate::options().few_sites_limit;
     let few_gate = few_limit && crate::options().inline_threshold.is_none();
-    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called, share_callees, footprint, benefit, few_limit, few_gate };
+    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called, loop_called, share_callees, footprint, benefit, few_limit, few_gate };
 
     // Dependencies: callees in other SCCs.
     let mut deps = vec![0u32; nf];
@@ -1474,7 +1533,11 @@ const O2_THRESHOLD: usize = 45;
 /// the tail of a long parser (`parse_stmt` past its third `?`), the arms
 /// of `Item::fmt`. Back edges are ignored (calls inside loops keep their
 /// threshold anyway). Empty when no block is rare.
-fn rare_blocks(f: &Function, decls: &ModuleDecls) -> Vec<bool> {
+/// Classify blocks by static execution frequency from `switch` splits:
+/// `2` = at most `1 / (1 << RARE_SHIFT)` (1/8) of calls,
+/// `1` = at most `1 / (1 << (RARE_SHIFT - 1))` (1/4) of calls,
+/// `0` = more frequent.
+fn rare_blocks(f: &Function, decls: &ModuleDecls) -> Vec<u8> {
     const ONE: u32 = 1 << 16;
     let is_switch = |b: Block| matches!(f.terminator(b).map(|t| f.inst(t)), Some(InstData::Switch { .. }));
     let Some(entry) = f.entry_block() else { return Vec::new() };
@@ -1520,9 +1583,20 @@ fn rare_blocks(f: &Function, decls: &ModuleDecls) -> Vec<bool> {
             }
         }
     }
-    let rare: Vec<bool> = freq.iter().map(|&x| x <= ONE >> RARE_SHIFT).collect();
+    let rare: Vec<u8> = freq
+        .iter()
+        .map(|&x| {
+            if x <= ONE >> RARE_SHIFT {
+                2
+            } else if x <= ONE >> (RARE_SHIFT - 1) {
+                1
+            } else {
+                0
+            }
+        })
+        .collect();
     // (Blocks out of the layout have no frequency.)
-    if f.layout.iter().any(|&b| rare[b.index()]) { rare } else { Vec::new() }
+    if f.layout.iter().any(|&b| rare[b.index()] != 0) { rare } else { Vec::new() }
 }
 
 /// A caller that has grown past `BIG_CALLER` (its own code and what it
@@ -1633,6 +1707,7 @@ fn should_inline(
     info: &ModInfo,
     done: &[OnceLock<Done>],
     level: OptLevel,
+    caller_orig_size: usize,
     cold_site: bool,
     loop_depth: u32,
     nconst_args: usize,
@@ -1659,24 +1734,43 @@ fn should_inline(
     if cold_site || d.cold || d.noreturn {
         return None;
     }
+    let in_loop_caller = loop_depth > 0 || info.loop_called.contains(caller.index());
+    let rec_caller = info.family_size[info.family[caller.index()] as usize] > 1 || info.rec_called.contains(caller.index());
+    let hot_caller = in_loop_caller || rec_caller;
+    // Tighten few-site copying outside loops when the few-site and benefit
+    // gates are enabled; spare tiny forwarding wrappers (`orig_size < NONHOT_WRAPPER`)
+    // and widely shared callers (`call_sites > O3_FEW_SITES`) to avoid shrinking
+    // a shared helper below `O3_THRESHOLD` and fanning it out to its callers.
+    let nonwrapper = info.few_limit && info.benefit && caller_orig_size >= NONHOT_WRAPPER;
+    let nonhot_few_caller = nonwrapper && !hot_caller && info.call_sites[caller.index()] <= O3_FEW_SITES;
     let base = match level {
         OptLevel::O0 => return None,
         OptLevel::O1 => 6,
         OptLevel::O2 => O2_THRESHOLD,
         // Cold and large callers still use the separate limits below.
         OptLevel::O3 if info.call_sites[callee.index()] > if info.few_limit { O3_FEW_SITES } else { O3_FEW_SITES_WIDE } => O3_THRESHOLD,
-        OptLevel::O3 if loop_depth == 0 => O3_FEW_THRESHOLD,
+        OptLevel::O3 if loop_depth == 0 => {
+            if nonwrapper && !in_loop_caller && d.inline == InlineHint::None {
+                if nonhot_few_caller { O3_FEW_NONHOT_THRESHOLD } else { O3_FEW_NOLOOP_THRESHOLD }
+            } else {
+                O3_FEW_THRESHOLD
+            }
+        }
         OptLevel::O3 if info.few_limit => O3_FEW_LOOP_THRESHOLD,
         OptLevel::O3 => O3_FEW_LOOP_THRESHOLD_WIDE,
     };
     let base = crate::options().inline_threshold.map_or(base, |t| if level >= OptLevel::O2 { t } else { base });
-    let mut threshold = base;
-    if d.inline == InlineHint::Hint {
-        threshold *= 2;
-    }
     let single_site = d.linkage == Linkage::Local
         && info.call_sites[callee.index()] == 1
         && !info.addr_taken.contains(callee.index());
+    let mut threshold = base;
+    if d.inline == InlineHint::Hint {
+        if nonhot_few_caller && loop_depth == 0 && crate::options().inline_threshold.is_none() {
+            threshold = (threshold * 2).min(O3_NONHOT_HINT_CAP);
+        } else {
+            threshold *= 2;
+        }
+    }
     if single_site {
         threshold = threshold.max(match level {
             OptLevel::O1 => 40,
@@ -1707,10 +1801,10 @@ fn should_inline(
     }
     // Partial inlining: the fast side only (never for the function itself:
     // its out-of-line call is the slow side).
-    match &cd.partial {
-        Some(p) if p.fast_cost <= threshold => Some((p.fast_cost, true)),
-        _ => None,
+    if let Some(p) = &cd.partial && p.fast_cost <= threshold {
+        return Some((p.fast_cost, true));
     }
+    None
 }
 
 /// Inlining threshold for a callee whose product the caller destroys at
@@ -1795,6 +1889,17 @@ const O3_THRESHOLD: usize = 110;
 /// instead of 250 in loops took realworld's `__text` from 936,944 to
 /// 928,560 bytes for the same instructions and cycles (synbench +832).
 const O3_FEW_THRESHOLD: usize = 400;
+/// Outside loops, non-hot callers (`!loop_called && !rec_caller`) that are
+/// neither tiny forwarding wrappers (`orig_size >= NONHOT_WRAPPER`) nor widely
+/// shared themselves (`call_sites <= O3_FEW_SITES`) use
+/// `O3_FEW_NONHOT_THRESHOLD` for unhinted few-site callees and cap `#[inline]`
+/// doubling at `O3_NONHOT_HINT_CAP`. Keeping the caller-site guard prevents
+/// shrinking a widely called helper below `O3_THRESHOLD` and triggering a
+/// fan-out cascade into all of its callers.
+const NONHOT_WRAPPER: usize = 6;
+const O3_FEW_NOLOOP_THRESHOLD: usize = 200;
+const O3_FEW_NONHOT_THRESHOLD: usize = O3_THRESHOLD;
+const O3_NONHOT_HINT_CAP: usize = 250;
 const O3_FEW_LOOP_THRESHOLD: usize = 165;
 const O3_FEW_SITES: u32 = 4;
 const O3_FEW_LOOP_THRESHOLD_WIDE: usize = 250;
@@ -1978,7 +2083,7 @@ const BENEFIT_COST: usize = O3_THRESHOLD;
 /// reached that way: what `f` returns is built only on an error path. False
 /// without such a path (a function that loops, or whose only `return` is
 /// unreachable).
-fn returns_through_cold(f: &Function, decls: &ModuleDecls) -> bool {
+pub(crate) fn returns_through_cold(f: &Function, decls: &ModuleDecls) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     let is_return = |b: Block| f.terminator(b).is_some_and(|t| matches!(f.inst(t), InstData::Return { .. }));
     let mut seen = vec![false; f.blocks.len()];
@@ -2437,7 +2542,15 @@ fn inline_into(
     // are cleanup code as well.
     // Rarely executed blocks (see `rare_blocks`); the blocks inlined there
     // are as rare.
-    let mut rare: Vec<bool> = if level >= OptLevel::O3 { rare_blocks(f, decls) } else { Vec::new() };
+    let hot_fn = info.loop_called.contains(fid.index())
+        || info.rec_called.contains(fid.index())
+        || info.family_size[info.family[fid.index()] as usize] > 1;
+    let nonhot_few = info.few_limit && info.benefit && orig_size >= NONHOT_WRAPPER && !hot_fn && info.call_sites[fid.index()] <= O3_FEW_SITES;
+    let mut rare: Vec<u8> = if level >= OptLevel::O3 {
+        rare_blocks(f, decls)
+    } else {
+        Vec::new()
+    };
     let mut in_pad: Vec<bool> = if decls.unwind { forge_ir::unwind::cleanup_blocks(f) } else { Vec::new() };
     let mut after: FxHashMap<Block, SmallVec<[Block; 4]>> = FxHashMap::default();
     let mut work: Vec<Block> = f.layout.iter().rev().copied().collect();
@@ -2511,10 +2624,21 @@ fn inline_into(
                 if ponly && consts.is_empty() {
                     continue;
                 }
-                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, done, level, cold && !pad, lvl_depth, nconst, &consts, ponly, false) };
+                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, done, level, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false) };
                 // The partial plan in `choice` is the callee's `cold_tail`.
                 let mut cold_tail = false;
-                if lvl_depth == 0 && rare.get(b.index()).copied().unwrap_or(false) {
+                if choice.is_none() && !only && !ponly && lvl_depth == 0 && nonhot_few && !cold && !pad
+                    && let Some(dn) = done.get(callee.index()).and_then(|d| d.get())
+                    && dn.partial.is_none()
+                    && (!xcrate(callee) || dn.cost <= COLD_TAIL_MAX)
+                    && let Some(c) = shared_cold_tail_cost(dn, info.call_sites[callee.index()]).filter(|&c| c <= O3_FEW_NONHOT_THRESHOLD)
+                {
+                    choice = Some((c, true));
+                    cold_tail = true;
+                }
+                let rtier = rare.get(b.index()).copied().unwrap_or(0);
+                let is_rare = rtier >= 2 || (rtier >= 1 && nonhot_few);
+                if lvl_depth == 0 && is_rare {
                     let d = decls.func(callee);
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
                     let limit = O2_THRESHOLD * if d.inline == InlineHint::Hint { 2 } else { 1 } + 4 * nconst;
@@ -2652,7 +2776,7 @@ fn inline_into(
                         }
                         // An allocation and its release brought together keep
                         // their limit in a rare block too.
-                        if rare.get(b.index()).copied().unwrap_or(false)
+                        if is_rare
                             && !fits(choice, RARE_SHARED_THRESHOLD)
                             && choice.is_some()
                             && !is_leaf(&dn.body, decls)
@@ -2779,7 +2903,7 @@ fn inline_into(
                     let di = dinfo.get_or_insert_with(|| drop_info(f, decls));
                     let hit = dropped_at_once(f, decls, di, b, pos, i);
                     if hit {
-                        let whole = should_inline(fid, callee, decls, info, done, level, cold, lvl_depth, nconst, &consts, false, true).filter(|&(_, partial)| !partial);
+                        let whole = should_inline(fid, callee, decls, info, done, level, orig_size, cold, lvl_depth, nconst, &consts, false, true).filter(|&(_, partial)| !partial);
                         dropped = whole.is_some();
                         if dropped {
                             choice = whole;
@@ -2787,7 +2911,8 @@ fn inline_into(
                     }
                 }
                 if let Some((cost, _)) = choice {
-                    let counted = cost > REPEAT_COST && !dropped && decls.func(callee).inline != InlineHint::Always;
+                    let rep_cost = if lvl_depth == 0 { REPEAT_NOLOOP_COST } else { REPEAT_COST };
+                    let counted = cost > rep_cost && !dropped && decls.func(callee).inline != InlineHint::Always;
                     if counted && repeats.get(&callee).copied().unwrap_or(0) >= REPEAT_MAX {
                         choice = None;
                     }
@@ -2818,7 +2943,8 @@ fn inline_into(
         let dn = done[callee.index()].get().unwrap();
         let body = &dn.body;
         let slow = if partial { (if cold_tail { &dn.cold_tail } else { &dn.partial }).as_ref().map(|p| (p, callee)) } else { None };
-        if cost > REPEAT_COST && !dropped && decls.func(callee).inline != InlineHint::Always {
+        let rep_cost = if depth.get(b.index()).copied().unwrap_or(0) == 0 { REPEAT_NOLOOP_COST } else { REPEAT_COST };
+        if cost > rep_cost && !dropped && decls.func(callee).inline != InlineHint::Always {
             *repeats.entry(callee).or_insert(0) += 1;
         }
         let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, slow, Some(decls));
@@ -3420,10 +3546,11 @@ block0(x: i64, y: i64):
   jump block1(q80, y)
 block1(acc: i64, n: i64):
   r = call @work(acc, y)
+  c = call @constant(r, n)
   next = isub n, one
-  brif next, block1(r, next), block2
+  brif next, block1(c, next), block2
 block2:
-  return r
+  return c
 }}
 "#);
             let (orig, opt) = optimize_early(&src);
@@ -3557,6 +3684,17 @@ block0(x: i64, y: i64):
 {caller}  r = call @once(q80, y)
   return r
 }}
+func @driver(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  one = iconst.i64 1
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+  r = call @stack(acc, i)
+  next = isub i, one
+  brif next, block1(r, next), block2
+block2:
+  return r
+}}
 "#);
         let (orig, opt) = optimize_early(&src);
         for (name, callee) in [("stack", "work"), ("owner", "once")] {
@@ -3623,7 +3761,13 @@ block0(x: i64, y: i64, cb: i64):
 func @run(i64, i64) export {{
 block0(x: i64, y: i64):
   cb = symbol_addr @sink
-  call @large(x, y, cb)
+  one = iconst.i64 1
+  jump block1(y)
+block1(i: i64):
+  call @large(x, i, cb)
+  next = isub i, one
+  brif next, block1(next), block2
+block2:
   return
 }}
 "#);
@@ -3812,14 +3956,14 @@ block1:
     #[test]
     fn large_recursive_callers_share_bodies_nothing_specializes() {
         let body = chain("v", "x", "y", 130);
-        // Above `LARGE_CALLER_THRESHOLD`, within the footprint budget of a
-        // small caller (`FOOTPRINT_MIN`).
-        let shared = chain("v", "x", "y", 120);
+        // Above `LARGE_CALLER_THRESHOLD`, within `O3_FEW_NOLOOP_THRESHOLD` and
+        // the footprint budget of a small caller (`FOOTPRINT_MIN`).
+        let shared = chain("v", "x", "y", 90);
         let src = format!(r#"
 decl @sink(i64) import nounwind
 func @work(i64, i64) -> i64 local {{
 block0(x: i64, y: i64):
-{shared}  return v120
+{shared}  return v90
 }}
 func @required(i64, i64) -> i64 local alwaysinline {{
 block0(x: i64, y: i64):
@@ -3837,17 +3981,17 @@ block1:
   r = iadd x, mode
   return r
 block2:
-{wide}  return w130
+{wide}  return w90
 }}
 func @fields(i64, ptr) -> i64 local {{
 block0(x: i64, p: ptr):
-{fields}  return s64
+{fields}  return s48
 }}
 func @apply(i64, i64, ptr) -> i64 local {{
   sig0 = (i64)
 block0(x: i64, y: i64, cb: ptr):
-{body}  call_indirect sig0, cb(v130)
-  return v130
+{shared}  call_indirect sig0, cb(v90)
+  return v90
 }}
 {large}{memory}{small}{always}{owner}{constant}{stack}{callback}{looped}
 func @others(i64, i64, ptr) -> i64 export {{
@@ -3859,10 +4003,10 @@ block0(x: i64, y: i64, p: ptr):
   return d
 }}
 "#,
-            wide = chain("w", "x", "mode", 130),
+            wide = chain("w", "x", "mode", 90),
             fields = {
                 let mut t = String::from("  s0 = bxor x, x\n");
-                for k in 0..64 {
+                for k in 0..48 {
                     writeln!(t, "  l{k} = load.i64 p+{}\n  store x, p+{}\n  t{k} = imul s{k}, x\n  s{} = iadd t{k}, l{k}", k * 8, k * 8, k + 1).unwrap();
                 }
                 t
@@ -3873,7 +4017,7 @@ block0(x: i64, y: i64, p: ptr):
             always = recursive("always", 130, "  r = call @required($q, x)\n  return r\n"),
             owner = recursive("owner", 130, "  r = call @once($q, x)\n  return r\n"),
             constant = recursive("constant", 130, "  k = iconst.i64 3\n  r = call @select($q, k)\n  return r\n"),
-            stack = recursive("stack", 130, &((0..64).map(|k| format!("  pp{k} = stack_addr ss0+{}\n  store x, pp{k}\n", k * 8)).collect::<String>() + "  r = call @fields($q, pp0)\n  return r\n")),
+            stack = recursive("stack", 130, &((0..48).map(|k| format!("  pp{k} = stack_addr ss0+{}\n  store x, pp{k}\n", k * 8)).collect::<String>() + "  r = call @fields($q, pp0)\n  return r\n")),
             callback = recursive("callback", 130, "  cb = symbol_addr @sink\n  r = call @apply($q, x, cb)\n  return r\n"),
             looped = recursive("looped", 130, "  jump block3($q, x)\nblock3(acc: i64, n: i64):\n  r = call @work(acc, y)\n  next = isub n, one\n  brif next, block3(r, next), block4\nblock4:\n  return r\n"));
         let (orig, opt) = optimize_early(&src);
@@ -4024,10 +4168,11 @@ block0(x: i64, y: i64):
   jump block1(x, y)
 block1(acc: i64, n: i64):
   r = call @work(acc, y)
+  s = call @stack(r)
   next = isub n, one
-  brif next, block1(r, next), block2
+  brif next, block1(s, next), block2
 block2:
-  return r
+  return s
 }}
 func @others(i64, i64) -> i64 export {{
 block0(x: i64, y: i64):
@@ -4387,9 +4532,10 @@ block0(x: i64, y: i64):
         for k in 0..2 {
             src += &format!(
                 "func @l{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  one = iconst.i64 1\n  jump block1(x, y)\n\
-                 block1(acc: i64, n: i64):\n  r = call @looped(acc, y)\n  n1 = isub n, one\n  brif n1, block1(r, n1), block2\nblock2:\n  return r\n}}\n"
+                 block1(acc: i64, n: i64):\n  r = call @looped(acc, y)\n  h = call @h{k}(r, y)\n  c = call @c{k}(h, y)\n  n1 = isub n, one\n  brif n1, block1(c, n1), block2\nblock2:\n  return c\n}}\n"
             );
         }
+        src += "func @l2(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  one = iconst.i64 1\n  jump block1(x, y)\nblock1(acc: i64, n: i64):\n  h = call @h2(acc, y)\n  c = call @c2(h, y)\n  n1 = isub n, one\n  brif n1, block1(c, n1), block2\nblock2:\n  return c\n}\n";
         src
     }
 
@@ -4777,5 +4923,80 @@ block0(p: i64, x: i64):
         );
         let (_, opt) = optimize_early(&src);
         assert!(!calls(&opt, "peek", "make"), "{opt}");
+    }
+
+    #[test]
+    fn whole_program_loop_wrapper_chain_stays_hot_while_nonhot_stays_compact() {
+        let o = crate::options();
+        if !o.few_sites_limit || o.inline_threshold.is_some() {
+            return;
+        }
+        // `work` costs ~160 (above `O3_FEW_NONHOT_THRESHOLD = 110`, below
+        // `O3_FEW_THRESHOLD = 400`). A 6-hop chain of small wrappers called
+        // from a loop must propagate `loop_called` all the way to `w5`,
+        // inlining `work`, whereas a non-hot few-site caller keeps it a call.
+        let body = chain("v", "x", "y", 78);
+        let src = format!(
+            r#"func @work(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{body}  return v78
+}}
+func @w5(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+  r = call @work(x, y)
+  return r
+}}
+func @w4(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+  r = call @w5(x, y)
+  return r
+}}
+func @w3(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+  r = call @w4(x, y)
+  return r
+}}
+func @w2(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+  r = call @w3(x, y)
+  return r
+}}
+func @w1(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+  r = call @w2(x, y)
+  return r
+}}
+func @driver(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  one = iconst.i64 1
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+  r = call @w1(acc, i)
+  next = isub i, one
+  brif next, block1(r, next), block2
+block2:
+  return r
+}}
+func @cold_caller(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  a = iadd x, y
+  b = imul a, x
+  c = bxor b, y
+  d = iadd c, a
+  e = isub d, b
+  r = call @work(e, y)
+  return r
+}}
+"#
+        );
+        let orig = parse_module(&src).unwrap();
+        let mut opt = orig.clone();
+        opt.decls.whole_program = true;
+        optimize_module_staged(&mut opt, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+        verify_module(&opt).unwrap();
+        assert!(!calls(&opt, "driver", "work"), "{opt}");
+        assert!(calls(&opt, "cold_caller", "work"), "{opt}");
+        check_run(&orig, &opt, "driver", &[5, 3]);
+        check_run(&orig, &opt, "cold_caller", &[5, 3]);
     }
 }
