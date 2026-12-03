@@ -1,0 +1,4058 @@
+//! Lowering of a single `forge_ir::Function` to WebAssembly bytecode + relocations.
+
+use forge_codegen::{CodegenError, CompiledFunction, LibCall, Reloc, RelocKind, RelocTarget, UnwindInfo};
+use forge_ir::{
+    ArgExt, AtomicRmwOp, BinaryOp, Block, BlockCall, FloatCC, Function, Inst, InstData, IntCC, MemFlags,
+    MemOpKind, ModuleDecls, OverflowOp, Signature, Symbol, Type, UnaryOp, Value, VecShape,
+};
+use smallvec::SmallVec;
+
+use crate::abi::{WasmSig, align_up, ir_type_to_wasm, libcall_sig, lower_sig, varargs_layout};
+use crate::cfg::{CfgPlan, ReducibleInfo, analyze_cfg};
+use crate::encode::{ValType, op, sleb32, sleb32_padded5, sleb64, uleb32, uleb32_padded5};
+
+/// Label stack entry for tracking Wasm structured control-flow branch depths.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Label {
+    /// Forward branch target (`block`): branching jumps past its `end`.
+    Block(Block),
+    /// Backward branch target (`loop`): branching jumps to its start.
+    Loop(Block),
+    /// Internal anonymous structured block (e.g. `if`, `switch` arm, or helper block).
+    Anon,
+}
+
+/// Wasm local assignment for a single `forge_ir::Value`.
+#[derive(Copy, Clone, Debug)]
+struct LocalSlot {
+    lo: u32,
+    /// Only valid (`!= u32::MAX`) for `Type::I128`.
+    hi: u32,
+}
+
+impl LocalSlot {
+    const UNASSIGNED: Self = Self { lo: u32::MAX, hi: u32::MAX };
+}
+
+struct LowerCx<'a> {
+    decls: &'a ModuleDecls,
+    func: &'a Function,
+    wasm_sig: WasmSig,
+    code: Vec<u8>,
+    relocs: Vec<Reloc>,
+    num_insts: u32,
+
+    /// Value index -> Wasm local(s).
+    value_locals: Vec<LocalSlot>,
+    /// Types of non-parameter locals (index `i` corresponds to Wasm local `num_params + i`).
+    non_param_locals: Vec<ValType>,
+    num_params: u32,
+
+    /// Local holding hidden sret `i32` pointer (if `wasm_sig.sret.is_some()`).
+    sret_local: Option<u32>,
+    /// Local holding incoming variadic `va_list` pointer (if `wasm_sig.variadic_from.is_some()`).
+    va_local: Option<u32>,
+
+    /// Shadow stack frame size (16-byte aligned; 0 if no frame needed).
+    frame_size: u32,
+    /// Byte offset of each `StackSlot` inside the shadow stack frame.
+    slot_offsets: Vec<u32>,
+    /// Byte offset of the shared call scratch area (hidden sret / varargs) inside the frame.
+    call_scratch_offset: u32,
+    /// Local holding the function's shadow stack frame pointer (`$fp`).
+    fp_local: Option<u32>,
+
+    /// Indirect call signatures used by this function.
+    indirect_sigs: Vec<Signature>,
+    uses_stack_pointer: bool,
+    uses_indirect_table: bool,
+    uses_simd: bool,
+
+    /// Active Wasm structured label stack (top = depth 0).
+    labels: Vec<Label>,
+
+    /// Reusable scratch locals allocated on demand.
+    scratch_i32: SmallVec<[u32; 4]>,
+    scratch_i64: SmallVec<[u32; 12]>,
+}
+
+pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<CompiledFunction, CodegenError> {
+    let entry = func.entry_block().ok_or_else(|| CodegenError::Invalid("function has no entry block".into()))?;
+    let wasm_sig = lower_sig(&func.sig);
+
+    let mut cx = LowerCx {
+        decls,
+        func,
+        wasm_sig,
+        code: Vec::with_capacity(func.insts.len() * 8 + 32),
+        relocs: Vec::new(),
+        num_insts: 0,
+        value_locals: vec![LocalSlot::UNASSIGNED; func.values.len()],
+        non_param_locals: Vec::new(),
+        num_params: 0,
+        sret_local: None,
+        va_local: None,
+        frame_size: 0,
+        slot_offsets: Vec::with_capacity(func.slots.len()),
+        call_scratch_offset: 0,
+        fp_local: None,
+        indirect_sigs: Vec::new(),
+        uses_stack_pointer: false,
+        uses_indirect_table: false,
+        uses_simd: false,
+        labels: Vec::new(),
+        scratch_i32: SmallVec::new(),
+        scratch_i64: SmallVec::new(),
+    };
+
+    cx.layout_frame();
+    cx.assign_locals(entry);
+
+    // Emit shadow stack prologue if frame_size > 0.
+    if cx.frame_size > 0 {
+        let fp = cx.fp_local.unwrap();
+        cx.uses_stack_pointer = true;
+        cx.emit_global_get_sp();
+        cx.emit_i32_const(cx.frame_size as i32);
+        cx.emit_op(op::I32_SUB);
+        cx.emit_local_tee(fp);
+        cx.emit_global_set_sp();
+    }
+
+    // Analyze CFG and emit structured control flow.
+    let plan = analyze_cfg(func);
+    match plan {
+        CfgPlan::Reducible(ref info) => {
+            cx.emit_reducible_tree(info, info.entry)?;
+        }
+        CfgPlan::Irreducible { ref blocks, ref block_to_idx } => {
+            cx.emit_irreducible(blocks, block_to_idx)?;
+        }
+    }
+
+    // Every path through a valid Forge IR function terminates in `return` or
+    // `trap`, so falling off the end of the top-level structured block is
+    // unreachable. Emit `unreachable` so functions with a Wasm return value
+    // validate cleanly.
+    if !cx.wasm_sig.wasm_type.results.is_empty() {
+        cx.emit_op(op::UNREACHABLE);
+    }
+
+    // Function end opcode (`0x0B`).
+    cx.emit_op(op::END);
+
+    // Encode run-length-compressed local declarations prefix.
+    let mut prefix = Vec::with_capacity(16);
+    let mut runs: Vec<(u32, ValType)> = Vec::new();
+    for &vt in &cx.non_param_locals {
+        if let Some(last) = runs.last_mut()
+            && last.1 == vt
+        {
+            last.0 += 1;
+        } else {
+            runs.push((1, vt));
+        }
+    }
+    uleb32(&mut prefix, runs.len() as u32);
+    for (count, vt) in runs {
+        uleb32(&mut prefix, count);
+        prefix.push(vt as u8);
+    }
+
+    let prefix_len = prefix.len() as u32;
+    for r in &mut cx.relocs {
+        r.offset += prefix_len;
+    }
+
+    let mut final_code = Vec::with_capacity(prefix.len() + cx.code.len());
+    final_code.extend_from_slice(&prefix);
+    final_code.extend_from_slice(&cx.code);
+
+    Ok(CompiledFunction {
+        code: final_code,
+        relocs: cx.relocs,
+        align: 1,
+        unwind: UnwindInfo::Wasm {
+            indirect_sigs: cx.indirect_sigs,
+            uses_stack_pointer: cx.uses_stack_pointer,
+            uses_indirect_table: cx.uses_indirect_table,
+            uses_simd: cx.uses_simd,
+        },
+        num_insts: cx.num_insts,
+        lsda: Vec::new(),
+        lines: Vec::new(),
+    })
+}
+
+impl<'a> LowerCx<'a> {
+    // ------------------------------------------------------------------ frame & locals
+
+    fn layout_frame(&mut self) {
+        let mut off = 0u32;
+        for slot in &self.func.slots {
+            let align = slot.align.max(1).next_power_of_two();
+            off = align_up(off, align);
+            self.slot_offsets.push(off);
+            off += slot.size;
+        }
+
+        // Compute maximum call scratch buffer size needed by any single call
+        // (hidden sret return buffer and/or C variadic argument buffer).
+        let mut max_call_scratch = 0u32;
+        let mut max_call_align = 1u32;
+        for (_, inst) in self.func.layout_insts() {
+            match *self.func.inst(inst) {
+                InstData::Call { callee, args } => {
+                    let sig = &self.decls.func(callee).sig;
+                    let (sz, al) = self.call_scratch_need(sig, self.func.list(args));
+                    max_call_scratch = max_call_scratch.max(sz);
+                    max_call_align = max_call_align.max(al);
+                }
+                InstData::CallIndirect { sig, args, .. } => {
+                    let s = &self.func.sigs[sig.index()];
+                    let (sz, al) = self.call_scratch_need(s, self.func.list(args));
+                    max_call_scratch = max_call_scratch.max(sz);
+                    max_call_align = max_call_align.max(al);
+                }
+                InstData::Binary { op: BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem, args } => {
+                    if self.func.value_type(self.func.resolve(args[0])) == Type::I128 {
+                        max_call_scratch = max_call_scratch.max(16);
+                        max_call_align = max_call_align.max(16);
+                    }
+                }
+                InstData::Unary { op: UnaryOp::FToSSat | UnaryOp::FToUSat, ty: Type::I128, .. } => {
+                    max_call_scratch = max_call_scratch.max(16);
+                    max_call_align = max_call_align.max(16);
+                }
+                _ => {}
+            }
+        }
+
+        if max_call_scratch > 0 {
+            off = align_up(off, max_call_align);
+            self.call_scratch_offset = off;
+            off += max_call_scratch;
+        }
+
+        if off > 0 {
+            // Wasm32 ABI requires 16-byte stack alignment (`-S128`).
+            self.frame_size = align_up(off, 16);
+        }
+    }
+
+    fn call_scratch_need(&self, sig: &Signature, args: &[Value]) -> (u32, u32) {
+        let wsig = lower_sig(sig);
+        let mut sz = 0u32;
+        let mut al = 1u32;
+        if let Some(ref sret) = wsig.sret {
+            sz = sret.size;
+            al = sret.align;
+        }
+        if let Some(vf) = wsig.variadic_from
+            && args.len() > vf
+        {
+            let va_tys: SmallVec<[Type; 8]> = args[vf..]
+                .iter()
+                .map(|&v| self.func.value_type(self.func.resolve(v)))
+                .collect();
+            let (va_sz, va_al, _) = varargs_layout(&va_tys);
+            al = al.max(va_al);
+            sz = align_up(sz, va_al) + va_sz;
+        }
+        (sz, al)
+    }
+
+    fn assign_locals(&mut self, entry: Block) {
+        let mut param_idx = 0u32;
+        if self.wasm_sig.sret.is_some() {
+            self.sret_local = Some(param_idx);
+            param_idx += 1;
+        }
+
+        let entry_params = self.func.block_params(entry);
+        let fixed_count = self.wasm_sig.variadic_from.unwrap_or(entry_params.len()).min(entry_params.len());
+        for &v in &entry_params[..fixed_count] {
+            let ty = self.func.value_type(v);
+            if ty == Type::V128 {
+                self.uses_simd = true;
+            }
+            if ty == Type::I128 {
+                self.value_locals[v.index()] = LocalSlot { lo: param_idx, hi: param_idx + 1 };
+                param_idx += 2;
+            } else {
+                self.value_locals[v.index()] = LocalSlot { lo: param_idx, hi: u32::MAX };
+                param_idx += 1;
+            }
+        }
+        if self.wasm_sig.variadic_from.is_some() {
+            self.va_local = Some(param_idx);
+            param_idx += 1;
+        }
+        self.num_params = param_idx;
+
+        if self.frame_size > 0 {
+            self.fp_local = Some(self.alloc_local(ValType::I32));
+        }
+
+        // Pre-allocate non-param SSA values grouped by ValType to minimize local runs.
+        for &vt in &[ValType::I32, ValType::I64, ValType::F32, ValType::F64, ValType::V128] {
+            for (vi, vd) in self.func.values.iter().enumerate() {
+                if self.value_locals[vi].lo != u32::MAX {
+                    continue;
+                }
+                if matches!(vd.def, forge_ir::ValueDef::Alias(_)) {
+                    continue;
+                }
+                let ty = vd.ty;
+                if ty == Type::V128 {
+                    self.uses_simd = true;
+                }
+                let wts = ir_type_to_wasm(ty);
+                if wts[0] != vt {
+                    continue;
+                }
+                if ty == Type::I128 {
+                    let lo = self.alloc_local(ValType::I64);
+                    let hi = self.alloc_local(ValType::I64);
+                    self.value_locals[vi] = LocalSlot { lo, hi };
+                } else {
+                    let lo = self.alloc_local(vt);
+                    self.value_locals[vi] = LocalSlot { lo, hi: u32::MAX };
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn alloc_local(&mut self, vt: ValType) -> u32 {
+        let idx = self.num_params + self.non_param_locals.len() as u32;
+        self.non_param_locals.push(vt);
+        idx
+    }
+
+    fn scratch_i32(&mut self, k: usize) -> u32 {
+        while self.scratch_i32.len() <= k {
+            let l = self.alloc_local(ValType::I32);
+            self.scratch_i32.push(l);
+        }
+        self.scratch_i32[k]
+    }
+
+    fn scratch_i64(&mut self, k: usize) -> u32 {
+        while self.scratch_i64.len() <= k {
+            let l = self.alloc_local(ValType::I64);
+            self.scratch_i64.push(l);
+        }
+        self.scratch_i64[k]
+    }
+
+    #[inline]
+    fn slot(&self, v: Value) -> LocalSlot {
+        let r = self.func.resolve(v);
+        let s = self.value_locals[r.index()];
+        debug_assert_ne!(s.lo, u32::MAX, "unassigned local for {r}");
+        s
+    }
+
+    #[inline]
+    fn val_ty(&self, v: Value) -> Type {
+        self.func.value_type(self.func.resolve(v))
+    }
+
+    // ------------------------------------------------------------------ low-level emitters
+
+    #[inline]
+    fn emit_op(&mut self, byte: u8) {
+        self.code.push(byte);
+        self.num_insts += 1;
+    }
+
+    #[inline]
+    fn emit_fc(&mut self, subop: u32) {
+        self.code.push(op::PREFIX_FC);
+        uleb32(&mut self.code, subop);
+        self.num_insts += 1;
+    }
+
+    #[inline]
+    fn emit_fd(&mut self, subop: u32) {
+        self.uses_simd = true;
+        self.code.push(op::PREFIX_FD);
+        uleb32(&mut self.code, subop);
+        self.num_insts += 1;
+    }
+
+    #[inline]
+    fn emit_local_get(&mut self, idx: u32) {
+        self.emit_op(op::LOCAL_GET);
+        uleb32(&mut self.code, idx);
+    }
+
+    #[inline]
+    fn emit_local_set(&mut self, idx: u32) {
+        self.emit_op(op::LOCAL_SET);
+        uleb32(&mut self.code, idx);
+    }
+
+    #[inline]
+    fn emit_local_tee(&mut self, idx: u32) {
+        self.emit_op(op::LOCAL_TEE);
+        uleb32(&mut self.code, idx);
+    }
+
+    #[inline]
+    fn emit_i32_const(&mut self, v: i32) {
+        self.emit_op(op::I32_CONST);
+        sleb32(&mut self.code, v);
+    }
+
+    #[inline]
+    fn emit_i64_const(&mut self, v: i64) {
+        self.emit_op(op::I64_CONST);
+        sleb64(&mut self.code, v);
+    }
+
+    #[inline]
+    fn emit_f32_const(&mut self, bits: u32) {
+        self.emit_op(op::F32_CONST);
+        self.code.extend_from_slice(&bits.to_le_bytes());
+    }
+
+    #[inline]
+    fn emit_f64_const(&mut self, bits: u64) {
+        self.emit_op(op::F64_CONST);
+        self.code.extend_from_slice(&bits.to_le_bytes());
+    }
+
+    fn emit_global_get_sp(&mut self) {
+        self.uses_stack_pointer = true;
+        self.emit_op(op::GLOBAL_GET);
+        let offset = self.code.len() as u32;
+        uleb32_padded5(&mut self.code, 0);
+        self.relocs.push(Reloc {
+            offset,
+            kind: RelocKind::WasmGlobalIndexLeb,
+            target: RelocTarget::WasmStackPointer,
+            addend: 0,
+        });
+    }
+
+    fn emit_global_set_sp(&mut self) {
+        self.uses_stack_pointer = true;
+        self.emit_op(op::GLOBAL_SET);
+        let offset = self.code.len() as u32;
+        uleb32_padded5(&mut self.code, 0);
+        self.relocs.push(Reloc {
+            offset,
+            kind: RelocKind::WasmGlobalIndexLeb,
+            target: RelocTarget::WasmStackPointer,
+            addend: 0,
+        });
+    }
+
+    #[inline]
+    fn emit_memarg(&mut self, align_log2: u32, offset: u32) {
+        uleb32(&mut self.code, align_log2);
+        uleb32(&mut self.code, offset);
+    }
+
+    #[inline]
+    fn emit_block(&mut self, label: Label) {
+        self.emit_op(op::BLOCK);
+        self.code.push(op::BLOCK_VOID);
+        self.labels.push(label);
+    }
+
+    #[inline]
+    fn emit_loop(&mut self, label: Label) {
+        self.emit_op(op::LOOP);
+        self.code.push(op::BLOCK_VOID);
+        self.labels.push(label);
+    }
+
+    #[inline]
+    fn emit_if(&mut self) {
+        self.emit_op(op::IF);
+        self.code.push(op::BLOCK_VOID);
+        self.labels.push(Label::Anon);
+    }
+
+    #[inline]
+    fn emit_else(&mut self) {
+        self.emit_op(op::ELSE);
+    }
+
+    #[inline]
+    fn emit_end(&mut self) {
+        self.emit_op(op::END);
+        self.labels.pop().expect("label stack underflow");
+    }
+
+    #[inline]
+    fn emit_br(&mut self, depth: u32) {
+        self.emit_op(op::BR);
+        uleb32(&mut self.code, depth);
+    }
+
+    #[inline]
+    fn emit_br_if(&mut self, depth: u32) {
+        self.emit_op(op::BR_IF);
+        uleb32(&mut self.code, depth);
+    }
+
+    fn find_label_depth(&self, target: Label) -> Option<u32> {
+        self.labels.iter().rev().position(|&l| l == target).map(|p| p as u32)
+    }
+
+    // ------------------------------------------------------------------ structured CFG (reducible)
+
+    fn emit_reducible_tree(&mut self, info: &ReducibleInfo, b: Block) -> Result<(), CodegenError> {
+        if info.is_loop_header[b.index()] {
+            self.emit_loop(Label::Loop(b));
+            self.emit_node_within(info, b)?;
+            self.emit_end();
+        } else {
+            self.emit_node_within(info, b)?;
+        }
+        Ok(())
+    }
+
+    fn emit_node_within(&mut self, info: &ReducibleInfo, b: Block) -> Result<(), CodegenError> {
+        let merges = &info.merge_children[b.index()];
+        // Open enclosing `block`s for merge children in reverse RPO order so the
+        // earliest merge child is the innermost block.
+        for &m in merges.iter().rev() {
+            self.emit_block(Label::Block(m));
+        }
+
+        // Emit non-terminator instructions of `b`, then its terminator.
+        self.emit_block_body(b)?;
+        self.emit_reducible_terminator(info, b)?;
+
+        // Close each merge block and emit its dominator subtree.
+        for &m in merges.iter() {
+            self.emit_end();
+            self.emit_reducible_tree(info, m)?;
+        }
+        Ok(())
+    }
+
+    fn emit_reducible_branch(&mut self, info: &ReducibleInfo, from: Block, bc: &BlockCall) -> Result<(), CodegenError> {
+        self.emit_parallel_copy(bc);
+        let dst = bc.block;
+        if info.rpo_pos[dst.index()] <= info.rpo_pos[from.index()] {
+            // Back-edge to enclosing loop header.
+            let depth = self
+                .find_label_depth(Label::Loop(dst))
+                .ok_or_else(|| CodegenError::Invalid(format!("missing loop label for {dst}")))?;
+            self.emit_br(depth);
+        } else if info.is_merge[dst.index()] {
+            // Forward branch to enclosing merge block.
+            let depth = self
+                .find_label_depth(Label::Block(dst))
+                .ok_or_else(|| CodegenError::Invalid(format!("missing block label for {dst}")))?;
+            self.emit_br(depth);
+        } else {
+            // Sole forward predecessor: inline `dst`'s dominator subtree directly once.
+            self.emit_reducible_tree(info, dst)?;
+        }
+        Ok(())
+    }
+
+    fn emit_reducible_terminator(&mut self, info: &ReducibleInfo, b: Block) -> Result<(), CodegenError> {
+        let term = self.func.terminator(b).ok_or_else(|| CodegenError::Invalid(format!("{b} has no terminator")))?;
+        match *self.func.inst(term) {
+            InstData::Jump { ref dest } => {
+                self.emit_reducible_branch(info, b, dest)?;
+            }
+            InstData::Invoke { ref normal, .. } => {
+                // panic=abort on wasm32: unwind edge is never taken.
+                self.emit_reducible_branch(info, b, normal)?;
+            }
+            InstData::Brif { cond, ref then_dest, ref else_dest } => {
+                self.push_cond_i32(cond);
+                self.emit_if();
+                self.emit_reducible_branch(info, b, then_dest)?;
+                self.emit_else();
+                self.emit_reducible_branch(info, b, else_dest)?;
+                self.emit_end();
+                self.emit_op(op::UNREACHABLE);
+            }
+            InstData::Switch { arg, table } => {
+                let sw = &self.func.switches[table.index()];
+                self.emit_switch(arg, &sw.cases, &sw.default, |cx, bc| cx.emit_reducible_branch(info, b, bc))?;
+            }
+            InstData::Return { args } => {
+                self.emit_return(self.func.list(args))?;
+            }
+            InstData::Trap { .. } => {
+                self.emit_op(op::UNREACHABLE);
+            }
+            _ => unreachable!("non-terminator at end of {b}"),
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ irreducible CFG dispatcher
+
+    fn emit_irreducible(&mut self, blocks: &[Block], block_to_idx: &[u32]) -> Result<(), CodegenError> {
+        let pc = self.alloc_local(ValType::I32);
+        self.emit_i32_const(0);
+        self.emit_local_set(pc);
+
+        let n = blocks.len();
+        self.emit_loop(Label::Loop(blocks[0]));
+        let dispatch_loop = Label::Loop(blocks[0]);
+
+        // Open `n` anonymous blocks around `br_table 0 1 ... n-1` (default 0).
+        for _ in 0..n {
+            self.emit_block(Label::Anon);
+        }
+        self.emit_local_get(pc);
+        self.emit_op(op::BR_TABLE);
+        uleb32(&mut self.code, n as u32);
+        for i in 0..n {
+            uleb32(&mut self.code, i as u32);
+        }
+        uleb32(&mut self.code, 0); // default
+
+        for &b in blocks {
+            self.emit_end();
+            self.emit_block_body(b)?;
+            let term = self.func.terminator(b).ok_or_else(|| CodegenError::Invalid(format!("{b} has no terminator")))?;
+            let jump_to = |cx: &mut Self, bc: &BlockCall| -> Result<(), CodegenError> {
+                cx.emit_parallel_copy(bc);
+                let target_idx = block_to_idx[bc.block.index()];
+                cx.emit_i32_const(target_idx as i32);
+                cx.emit_local_set(pc);
+                let depth = cx.find_label_depth(dispatch_loop).unwrap();
+                cx.emit_br(depth);
+                Ok(())
+            };
+            match *self.func.inst(term) {
+                InstData::Jump { ref dest } | InstData::Invoke { normal: ref dest, .. } => {
+                    jump_to(self, dest)?;
+                }
+                InstData::Brif { cond, ref then_dest, ref else_dest } => {
+                    self.push_cond_i32(cond);
+                    self.emit_if();
+                    jump_to(self, then_dest)?;
+                    self.emit_else();
+                    jump_to(self, else_dest)?;
+                    self.emit_end();
+                    self.emit_op(op::UNREACHABLE);
+                }
+                InstData::Switch { arg, table } => {
+                    let sw = &self.func.switches[table.index()];
+                    self.emit_switch(arg, &sw.cases, &sw.default, jump_to)?;
+                }
+                InstData::Return { args } => {
+                    self.emit_return(self.func.list(args))?;
+                }
+                InstData::Trap { .. } => {
+                    self.emit_op(op::UNREACHABLE);
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        self.emit_end(); // loop
+        self.emit_op(op::UNREACHABLE);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ switch lowering
+
+    fn emit_switch<F>(
+        &mut self,
+        arg: Value,
+        cases: &[(u64, BlockCall)],
+        default: &BlockCall,
+        mut emit_branch: F,
+    ) -> Result<(), CodegenError>
+    where
+        F: FnMut(&mut Self, &BlockCall) -> Result<(), CodegenError>,
+    {
+        if cases.is_empty() {
+            return emit_branch(self, default);
+        }
+
+        let ty = self.val_ty(arg);
+        let mut sorted: Vec<(u64, BlockCall)> = cases.to_vec();
+        sorted.sort_unstable_by_key(|&(k, _)| k);
+
+        let min_val = sorted.first().unwrap().0;
+        let max_val = sorted.last().unwrap().0;
+        let span = max_val.wrapping_sub(min_val);
+
+        // Use dense `br_table` when compact enough.
+        if sorted.len() >= 3 && span <= 512 && span <= (sorted.len() as u64) * 4 + 16 {
+            let n_arms = sorted.len(); // arms 0..n_arms are cases, arm n_arms is default
+            // Open (n_arms + 1) blocks: arm 0 innermost, default outermost.
+            for _ in 0..=n_arms {
+                self.emit_block(Label::Anon);
+            }
+            let default_depth = n_arms as u32;
+
+            // Compute `(arg - min_val)` as u32, branching to default if out of range.
+            match ty {
+                Type::I8 | Type::I16 | Type::I32 => {
+                    self.push_zext_i32(arg);
+                    if min_val != 0 {
+                        self.emit_i32_const(min_val as i32);
+                        self.emit_op(op::I32_SUB);
+                    }
+                }
+                Type::I64 => {
+                    let tmp = self.scratch_i64(0);
+                    self.emit_local_get(self.slot(arg).lo);
+                    if min_val != 0 {
+                        self.emit_i64_const(min_val as i64);
+                        self.emit_op(op::I64_SUB);
+                    }
+                    self.emit_local_tee(tmp);
+                    self.emit_i64_const(span as i64);
+                    self.emit_op(op::I64_GT_U);
+                    self.emit_br_if(default_depth);
+                    self.emit_local_get(tmp);
+                    self.emit_op(op::I32_WRAP_I64);
+                }
+                _ => return Err(CodegenError::Unsupported(format!("switch on {ty}"))),
+            }
+
+            // Build dense table mapping offset `0..=span` -> arm depth (0..n_arms or default_depth).
+            let table_len = (span + 1) as usize;
+            let mut table = vec![default_depth; table_len];
+            for (arm_idx, &(val, _)) in sorted.iter().enumerate() {
+                table[(val - min_val) as usize] = arm_idx as u32;
+            }
+            self.emit_op(op::BR_TABLE);
+            uleb32(&mut self.code, table.len() as u32);
+            for d in table {
+                uleb32(&mut self.code, d);
+            }
+            uleb32(&mut self.code, default_depth);
+
+            for (_, bc) in &sorted {
+                self.emit_end();
+                emit_branch(self, bc)?;
+                self.emit_op(op::UNREACHABLE);
+            }
+            self.emit_end();
+            emit_branch(self, default)?;
+            self.emit_op(op::UNREACHABLE);
+            return Ok(());
+        }
+
+        // Sparse switch: balanced binary search tree (or linear for <= 4 cases).
+        self.emit_switch_bsearch(arg, ty, &sorted, default, &mut emit_branch)?;
+        self.emit_op(op::UNREACHABLE);
+        Ok(())
+    }
+
+    fn emit_switch_bsearch<F>(
+        &mut self,
+        arg: Value,
+        ty: Type,
+        cases: &[(u64, BlockCall)],
+        default: &BlockCall,
+        emit_branch: &mut F,
+    ) -> Result<(), CodegenError>
+    where
+        F: FnMut(&mut Self, &BlockCall) -> Result<(), CodegenError>,
+    {
+        if cases.len() <= 4 {
+            for &(val, ref bc) in cases {
+                self.push_eq_const(arg, ty, val);
+                self.emit_if();
+                emit_branch(self, bc)?;
+                self.emit_op(op::UNREACHABLE);
+                self.emit_end();
+            }
+            emit_branch(self, default)?;
+            return Ok(());
+        }
+        let mid = cases.len() / 2;
+        let pivot = cases[mid].0;
+        self.push_ult_const(arg, ty, pivot);
+        self.emit_if();
+        self.emit_switch_bsearch(arg, ty, &cases[..mid], default, emit_branch)?;
+        self.emit_else();
+        self.push_eq_const(arg, ty, pivot);
+        self.emit_if();
+        emit_branch(self, &cases[mid].1)?;
+        self.emit_else();
+        self.emit_switch_bsearch(arg, ty, &cases[mid + 1..], default, emit_branch)?;
+        self.emit_end();
+        self.emit_end();
+        Ok(())
+    }
+
+    fn push_eq_const(&mut self, arg: Value, ty: Type, val: u64) {
+        match ty {
+            Type::I8 | Type::I16 | Type::I32 => {
+                self.push_zext_i32(arg);
+                self.emit_i32_const(val as i32);
+                self.emit_op(op::I32_EQ);
+            }
+            Type::I64 => {
+                self.emit_local_get(self.slot(arg).lo);
+                self.emit_i64_const(val as i64);
+                self.emit_op(op::I64_EQ);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn push_ult_const(&mut self, arg: Value, ty: Type, val: u64) {
+        match ty {
+            Type::I8 | Type::I16 | Type::I32 => {
+                self.push_zext_i32(arg);
+                self.emit_i32_const(val as i32);
+                self.emit_op(op::I32_LT_U);
+            }
+            Type::I64 => {
+                self.emit_local_get(self.slot(arg).lo);
+                self.emit_i64_const(val as i64);
+                self.emit_op(op::I64_LT_U);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // ------------------------------------------------------------------ parallel copy
+
+    fn emit_parallel_copy(&mut self, bc: &BlockCall) {
+        let params = self.func.block_params(bc.block);
+        let args = self.func.list(bc.args);
+        if params.is_empty() {
+            return;
+        }
+        // On a stack machine, pushing all sources first and popping into
+        // destinations in reverse order implements arbitrary parallel copies
+        // (including permutation cycles) with zero temporary locals.
+        let mut moves: SmallVec<[(u32, u32); 8]> = SmallVec::new();
+        for (&arg, &param) in args.iter().zip(params) {
+            let src = self.slot(arg);
+            let dst = self.slot(param);
+            if src.lo != dst.lo {
+                moves.push((src.lo, dst.lo));
+            }
+            if src.hi != u32::MAX && src.hi != dst.hi {
+                moves.push((src.hi, dst.hi));
+            }
+        }
+        for &(src, _) in &moves {
+            self.emit_local_get(src);
+        }
+        for &(_, dst) in moves.iter().rev() {
+            self.emit_local_set(dst);
+        }
+    }
+
+    // ------------------------------------------------------------------ return
+
+    fn emit_epilogue(&mut self) {
+        if self.frame_size > 0 {
+            let fp = self.fp_local.unwrap();
+            self.emit_local_get(fp);
+            self.emit_i32_const(self.frame_size as i32);
+            self.emit_op(op::I32_ADD);
+            self.emit_global_set_sp();
+        }
+    }
+
+    fn emit_return(&mut self, ret_vals: &[Value]) -> Result<(), CodegenError> {
+        if let Some(sret_layout) = self.wasm_sig.sret.clone() {
+            let sret_ptr = self.sret_local.unwrap();
+            for (&v, &(off, ty)) in ret_vals.iter().zip(&sret_layout.fields) {
+                self.emit_store_value_at_local(sret_ptr, off, ty, v, MemFlags::ALIGNED)?;
+            }
+            self.emit_epilogue();
+            self.emit_op(op::RETURN);
+            return Ok(());
+        }
+
+        // Restore shadow stack before pushing direct return value (which lives in a local).
+        self.emit_epilogue();
+        if let Some(&v) = ret_vals.first() {
+            let ret_abi = self.func.sig.returns[0];
+            self.push_abi_arg(v, ret_abi.ty, ret_abi.ext);
+        }
+        self.emit_op(op::RETURN);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ block instructions
+
+    fn emit_block_body(&mut self, b: Block) -> Result<(), CodegenError> {
+        let insts = self.func.block_insts(b);
+        let non_term = insts.len().saturating_sub(1);
+        for &inst in &insts[..non_term] {
+            self.emit_inst(inst)?;
+        }
+        Ok(())
+    }
+
+    fn emit_inst(&mut self, inst: Inst) -> Result<(), CodegenError> {
+        match *self.func.inst(inst) {
+            InstData::Iconst { ty, imm } => {
+                let dst = self.slot(self.func.first_result(inst));
+                match ty {
+                    Type::I8 | Type::I16 | Type::I32 => {
+                        self.emit_i32_const(imm as i32);
+                        self.emit_local_set(dst.lo);
+                    }
+                    Type::I64 => {
+                        self.emit_i64_const(imm);
+                        self.emit_local_set(dst.lo);
+                    }
+                    Type::I128 => {
+                        self.emit_i64_const(imm);
+                        self.emit_local_set(dst.lo);
+                        self.emit_i64_const(imm >> 63);
+                        self.emit_local_set(dst.hi);
+                    }
+                    _ => return Err(CodegenError::Invalid(format!("iconst of {ty}"))),
+                }
+            }
+            InstData::Fconst { ty, bits } => {
+                let dst = self.slot(self.func.first_result(inst));
+                match ty {
+                    Type::F32 => {
+                        self.emit_f32_const(bits as u32);
+                        self.emit_local_set(dst.lo);
+                    }
+                    Type::F64 => {
+                        self.emit_f64_const(bits);
+                        self.emit_local_set(dst.lo);
+                    }
+                    _ => return Err(CodegenError::Unsupported(format!("fconst of {ty}"))),
+                }
+            }
+            InstData::Unary { op: uop, ty, arg } => {
+                let res = self.func.first_result(inst);
+                self.emit_unary(uop, ty, arg, res)?;
+            }
+            InstData::Binary { op: bop, args } => {
+                let res = self.func.first_result(inst);
+                self.emit_binary(bop, args[0], args[1], res)?;
+            }
+            InstData::Overflow { op: oop, args } => {
+                let val_res = self.func.result(inst, 0);
+                let ovf_res = self.func.result(inst, 1);
+                self.emit_overflow(oop, args[0], args[1], val_res, ovf_res)?;
+            }
+            InstData::Icmp { cc, args } => {
+                let res = self.func.first_result(inst);
+                self.emit_icmp(cc, args[0], args[1], res)?;
+            }
+            InstData::Fcmp { cc, args } => {
+                let res = self.func.first_result(inst);
+                self.emit_fcmp(cc, args[0], args[1], res)?;
+            }
+            InstData::Select { cond, args } => {
+                let res = self.func.first_result(inst);
+                let ty = self.val_ty(res);
+                let dst = self.slot(res);
+                let a = self.slot(args[0]);
+                let b = self.slot(args[1]);
+                if ty == Type::I128 {
+                    let c = self.scratch_i32(0);
+                    self.push_cond_i32(cond);
+                    self.emit_local_set(c);
+                    self.emit_local_get(a.lo);
+                    self.emit_local_get(b.lo);
+                    self.emit_local_get(c);
+                    self.emit_op(op::SELECT);
+                    self.emit_local_set(dst.lo);
+                    self.emit_local_get(a.hi);
+                    self.emit_local_get(b.hi);
+                    self.emit_local_get(c);
+                    self.emit_op(op::SELECT);
+                    self.emit_local_set(dst.hi);
+                } else {
+                    self.emit_local_get(a.lo);
+                    self.emit_local_get(b.lo);
+                    self.push_cond_i32(cond);
+                    self.emit_op(op::SELECT);
+                    self.emit_local_set(dst.lo);
+                }
+            }
+            InstData::Load { ty, flags, addr, offset } => {
+                let res = self.func.first_result(inst);
+                self.emit_load(ty, flags, addr, offset, res)?;
+            }
+            InstData::Store { flags, value, addr, offset } => {
+                self.emit_store(flags, value, addr, offset)?;
+            }
+            InstData::StackAddr { slot, offset } => {
+                let res = self.slot(self.func.first_result(inst));
+                let fp = self.fp_local.expect("stack_addr without frame");
+                let total_off = (self.slot_offsets[slot.index()] as i32).wrapping_add(offset);
+                self.emit_local_get(fp);
+                if total_off != 0 {
+                    self.emit_i32_const(total_off);
+                    self.emit_op(op::I32_ADD);
+                }
+                self.emit_local_set(res.lo);
+            }
+            InstData::VariadicStart => {
+                let res = self.slot(self.func.first_result(inst));
+                let va = self.va_local.ok_or_else(|| CodegenError::Invalid("variadic_start in non-variadic function".into()))?;
+                self.emit_local_get(va);
+                self.emit_local_set(res.lo);
+            }
+            InstData::SymbolAddr { sym, offset } => {
+                let res = self.slot(self.func.first_result(inst));
+                self.emit_symbol_addr(sym, offset);
+                self.emit_local_set(res.lo);
+            }
+            InstData::TlsAddr { data } => {
+                // Single-threaded wasm32: TLS statics live in linear memory.
+                let res = self.slot(self.func.first_result(inst));
+                self.emit_symbol_addr(Symbol::Data(data), 0);
+                self.emit_local_set(res.lo);
+            }
+            InstData::Call { callee, args } => {
+                let fdecl = self.decls.func(callee);
+                if fdecl.linkage == forge_ir::Linkage::Import && fdecl.name.starts_with("__forge_is_constant") {
+                    if self.func.num_results(inst) == 1 {
+                        let dst = self.slot(self.func.first_result(inst));
+                        self.emit_i32_const(0);
+                        self.emit_local_set(dst.lo);
+                    }
+                    return Ok(());
+                }
+                let sig = fdecl.sig.clone();
+                let arg_vals: SmallVec<[Value; 8]> = self.func.list(args).iter().copied().collect();
+                let res_vals: SmallVec<[Value; 4]> = self.func.inst_results(inst).collect();
+                self.emit_call(&sig, CallTarget::Direct(callee), &arg_vals, &res_vals)?;
+            }
+            InstData::CallIndirect { sig, callee, args } => {
+                let s = self.func.sigs[sig.index()].clone();
+                let arg_vals: SmallVec<[Value; 8]> = self.func.list(args).iter().copied().collect();
+                let res_vals: SmallVec<[Value; 4]> = self.func.inst_results(inst).collect();
+                self.emit_call(&s, CallTarget::Indirect(callee), &arg_vals, &res_vals)?;
+            }
+            InstData::MemOp { kind, args } => {
+                let [dst, src_or_byte, len] = args;
+                self.emit_local_get(self.slot(dst).lo);
+                self.emit_local_get(self.slot(src_or_byte).lo);
+                self.emit_local_get(self.slot(len).lo);
+                match kind {
+                    MemOpKind::Copy | MemOpKind::Move => {
+                        self.emit_fc(op::FC_MEMORY_COPY);
+                        self.code.push(0x00); // dst mem 0
+                        self.code.push(0x00); // src mem 0
+                    }
+                    MemOpKind::Set => {
+                        self.emit_fc(op::FC_MEMORY_FILL);
+                        self.code.push(0x00); // mem 0
+                    }
+                }
+            }
+            InstData::AtomicLoad { ty, addr, .. } => {
+                let res = self.func.first_result(inst);
+                self.emit_load(ty, MemFlags::ALIGNED, addr, 0, res)?;
+            }
+            InstData::AtomicStore { value, addr, .. } => {
+                self.emit_store(MemFlags::ALIGNED, value, addr, 0)?;
+            }
+            InstData::AtomicRmw { op: rmw_op, ty, addr, value, .. } => {
+                let res = self.func.first_result(inst);
+                self.emit_atomic_rmw(rmw_op, ty, addr, value, res)?;
+            }
+            InstData::AtomicCas { ty, addr, expected, replacement, .. } => {
+                let res = self.func.first_result(inst);
+                self.emit_atomic_cas(ty, addr, expected, replacement, res)?;
+            }
+            InstData::Fence { .. } => {
+                // Single-threaded wasm32: memory fence is a no-op.
+            }
+            InstData::LandingPad => {
+                let res = self.slot(self.func.first_result(inst));
+                self.emit_i32_const(0);
+                self.emit_local_set(res.lo);
+            }
+            InstData::Vconst { bits } => {
+                let res = self.slot(self.func.first_result(inst));
+                self.emit_fd(op::FD_V128_CONST);
+                self.code.extend_from_slice(&bits[0].to_le_bytes());
+                self.code.extend_from_slice(&bits[1].to_le_bytes());
+                self.emit_local_set(res.lo);
+            }
+            InstData::Splat { shape, arg } => {
+                let res = self.slot(self.func.first_result(inst));
+                self.emit_local_get(self.slot(arg).lo);
+                let subop = match shape {
+                    VecShape::I8x16 => op::FD_I8X16_SPLAT,
+                    VecShape::I16x8 => op::FD_I16X8_SPLAT,
+                    VecShape::I32x4 => op::FD_I32X4_SPLAT,
+                    VecShape::I64x2 => op::FD_I64X2_SPLAT,
+                    VecShape::F32x4 => op::FD_F32X4_SPLAT,
+                    VecShape::F64x2 => op::FD_F64X2_SPLAT,
+                };
+                self.emit_fd(subop);
+                self.emit_local_set(res.lo);
+            }
+            InstData::ExtractLane { shape, lane, arg } => {
+                let res = self.slot(self.func.first_result(inst));
+                self.emit_local_get(self.slot(arg).lo);
+                let subop = match shape {
+                    VecShape::I8x16 => op::FD_I8X16_EXTRACT_LANE_U,
+                    VecShape::I16x8 => op::FD_I16X8_EXTRACT_LANE_U,
+                    VecShape::I32x4 => op::FD_I32X4_EXTRACT_LANE,
+                    VecShape::I64x2 => op::FD_I64X2_EXTRACT_LANE,
+                    VecShape::F32x4 => op::FD_F32X4_EXTRACT_LANE,
+                    VecShape::F64x2 => op::FD_F64X2_EXTRACT_LANE,
+                };
+                self.emit_fd(subop);
+                self.code.push(lane);
+                self.emit_local_set(res.lo);
+            }
+            InstData::InsertLane { shape, lane, args } => {
+                let res = self.slot(self.func.first_result(inst));
+                self.emit_local_get(self.slot(args[0]).lo);
+                self.emit_local_get(self.slot(args[1]).lo);
+                let subop = match shape {
+                    VecShape::I8x16 => op::FD_I8X16_REPLACE_LANE,
+                    VecShape::I16x8 => op::FD_I16X8_REPLACE_LANE,
+                    VecShape::I32x4 => op::FD_I32X4_REPLACE_LANE,
+                    VecShape::I64x2 => op::FD_I64X2_REPLACE_LANE,
+                    VecShape::F32x4 => op::FD_F32X4_REPLACE_LANE,
+                    VecShape::F64x2 => op::FD_F64X2_REPLACE_LANE,
+                };
+                self.emit_fd(subop);
+                self.code.push(lane);
+                self.emit_local_set(res.lo);
+            }
+            InstData::VSelect { args } => {
+                // Forge IR: args = [mask, a, b] -> (mask & a) | (!mask & b)
+                // Wasm v128.bitselect: (v1, v2, c) -> (v1 & c) | (v2 & !c)
+                let res = self.slot(self.func.first_result(inst));
+                self.emit_local_get(self.slot(args[1]).lo);
+                self.emit_local_get(self.slot(args[2]).lo);
+                self.emit_local_get(self.slot(args[0]).lo);
+                self.emit_fd(op::FD_V128_BITSELECT);
+                self.emit_local_set(res.lo);
+            }
+            InstData::Shuffle { args, idx } => {
+                let res = self.slot(self.func.first_result(inst));
+                self.emit_local_get(self.slot(args[0]).lo);
+                self.emit_local_get(self.slot(args[1]).lo);
+                self.emit_fd(op::FD_I8X16_SHUFFLE);
+                self.code.extend_from_slice(&idx);
+                self.emit_local_set(res.lo);
+            }
+            InstData::VUnary { op: uop, shape, arg } => {
+                let res = self.func.first_result(inst);
+                self.emit_vunary(uop, shape, arg, res)?;
+            }
+            InstData::VBinary { op: bop, shape, args } => {
+                let res = self.func.first_result(inst);
+                self.emit_vbinary(bop, shape, args[0], args[1], res)?;
+            }
+            InstData::VIcmp { cc, shape, args } => {
+                let res = self.func.first_result(inst);
+                self.emit_vicmp(cc, shape, args[0], args[1], res)?;
+            }
+            InstData::VFcmp { cc, shape, args } => {
+                let res = self.func.first_result(inst);
+                self.emit_vfcmp(cc, shape, args[0], args[1], res)?;
+            }
+            InstData::VReduce { op: bop, shape, arg } => {
+                let res = self.func.first_result(inst);
+                self.emit_vreduce(bop, shape, arg, res)?;
+            }
+            InstData::VBitmask { shape, arg } => {
+                let res = self.slot(self.func.first_result(inst));
+                self.emit_local_get(self.slot(arg).lo);
+                let subop = match shape {
+                    VecShape::I8x16 => 100, // i8x16.bitmask
+                    VecShape::I16x8 => 132, // i16x8.bitmask
+                    VecShape::I32x4 | VecShape::F32x4 => 164, // i32x4.bitmask
+                    VecShape::I64x2 | VecShape::F64x2 => 196, // i64x2.bitmask
+                };
+                self.emit_fd(subop);
+                self.emit_local_set(res.lo);
+            }
+            InstData::Jump { .. }
+            | InstData::Brif { .. }
+            | InstData::Switch { .. }
+            | InstData::Return { .. }
+            | InstData::Trap { .. }
+            | InstData::Invoke { .. } => {
+                unreachable!("terminator inside block body")
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ helper push/normalize
+
+    fn push_cond_i32(&mut self, v: Value) {
+        match self.val_ty(v) {
+            Type::I8 => {
+                self.emit_local_get(self.slot(v).lo);
+                self.emit_i32_const(0xFF);
+                self.emit_op(op::I32_AND);
+            }
+            Type::I16 => {
+                self.emit_local_get(self.slot(v).lo);
+                self.emit_i32_const(0xFFFF);
+                self.emit_op(op::I32_AND);
+            }
+            Type::I32 => {
+                self.emit_local_get(self.slot(v).lo);
+            }
+            Type::I64 => {
+                self.emit_local_get(self.slot(v).lo);
+                self.emit_i64_const(0);
+                self.emit_op(op::I64_NE);
+            }
+            Type::I128 => {
+                let s = self.slot(v);
+                self.emit_local_get(s.lo);
+                self.emit_local_get(s.hi);
+                self.emit_op(op::I64_OR);
+                self.emit_i64_const(0);
+                self.emit_op(op::I64_NE);
+            }
+            t => panic!("condition of non-int type {t}"),
+        }
+    }
+
+    fn push_zext_i32(&mut self, v: Value) {
+        self.emit_local_get(self.slot(v).lo);
+        match self.val_ty(v) {
+            Type::I8 => {
+                self.emit_i32_const(0xFF);
+                self.emit_op(op::I32_AND);
+            }
+            Type::I16 => {
+                self.emit_i32_const(0xFFFF);
+                self.emit_op(op::I32_AND);
+            }
+            Type::I32 => {}
+            t => panic!("push_zext_i32 on {t}"),
+        }
+    }
+
+    fn push_sext_i32(&mut self, v: Value) {
+        self.emit_local_get(self.slot(v).lo);
+        match self.val_ty(v) {
+            Type::I8 => self.emit_op(op::I32_EXTEND8_S),
+            Type::I16 => self.emit_op(op::I32_EXTEND16_S),
+            Type::I32 => {}
+            t => panic!("push_sext_i32 on {t}"),
+        }
+    }
+
+    fn push_abi_arg(&mut self, v: Value, ty: Type, ext: ArgExt) {
+        match ty {
+            Type::I8 | Type::I16 => match ext {
+                ArgExt::Sext => self.push_sext_i32(v),
+                ArgExt::Zext => self.push_zext_i32(v),
+                ArgExt::None => self.emit_local_get(self.slot(v).lo),
+            },
+            Type::I128 => {
+                let s = self.slot(v);
+                self.emit_local_get(s.lo);
+                self.emit_local_get(s.hi);
+            }
+            _ => {
+                self.emit_local_get(self.slot(v).lo);
+            }
+        }
+    }
+
+    fn emit_symbol_addr(&mut self, sym: Symbol, offset: i32) {
+        match sym {
+            Symbol::Data(data_id) => {
+                self.emit_op(op::I32_CONST);
+                let rel_off = self.code.len() as u32;
+                sleb32_padded5(&mut self.code, 0);
+                self.relocs.push(Reloc {
+                    offset: rel_off,
+                    kind: RelocKind::WasmMemoryAddrSleb,
+                    target: RelocTarget::Data(data_id),
+                    addend: i64::from(offset),
+                });
+            }
+            Symbol::Func(func_id) => {
+                self.uses_indirect_table = true;
+                self.emit_op(op::I32_CONST);
+                let rel_off = self.code.len() as u32;
+                sleb32_padded5(&mut self.code, 0);
+                self.relocs.push(Reloc {
+                    offset: rel_off,
+                    kind: RelocKind::WasmTableIndexSleb,
+                    target: RelocTarget::Func(func_id),
+                    addend: 0,
+                });
+                if offset != 0 {
+                    self.emit_i32_const(offset);
+                    self.emit_op(op::I32_ADD);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ memory load / store
+
+    fn push_addr_and_off(&mut self, addr: Value, offset: i32) -> u32 {
+        self.emit_local_get(self.slot(addr).lo);
+        if offset >= 0 {
+            offset as u32
+        } else {
+            self.emit_i32_const(offset);
+            self.emit_op(op::I32_ADD);
+            0
+        }
+    }
+
+    fn natural_align_log2(ty: Type, flags: MemFlags) -> u32 {
+        if !flags.contains(MemFlags::ALIGNED) {
+            return 0;
+        }
+        match ty {
+            Type::I8 => 0,
+            Type::I16 | Type::F16 => 1,
+            Type::I32 | Type::F32 => 2,
+            Type::I64 | Type::F64 | Type::I128 => 3,
+            Type::V128 => 4,
+        }
+    }
+
+    fn emit_load(&mut self, ty: Type, flags: MemFlags, addr: Value, offset: i32, res: Value) -> Result<(), CodegenError> {
+        let dst = self.slot(res);
+        let align = Self::natural_align_log2(ty, flags);
+        if ty == Type::I128 {
+            let base = self.scratch_i32(0);
+            let off = self.push_addr_and_off(addr, offset);
+            self.emit_local_tee(base);
+            self.emit_op(op::I64_LOAD);
+            self.emit_memarg(align, off);
+            self.emit_local_set(dst.lo);
+
+            self.emit_local_get(base);
+            if let Some(hi_off) = off.checked_add(8) {
+                self.emit_op(op::I64_LOAD);
+                self.emit_memarg(align, hi_off);
+            } else {
+                self.emit_i32_const(off.wrapping_add(8) as i32);
+                self.emit_op(op::I32_ADD);
+                self.emit_op(op::I64_LOAD);
+                self.emit_memarg(align, 0);
+            }
+            self.emit_local_set(dst.hi);
+            return Ok(());
+        }
+
+        let off = self.push_addr_and_off(addr, offset);
+        match ty {
+            Type::I8 => {
+                self.emit_op(op::I32_LOAD8_U);
+                self.emit_memarg(0, off);
+            }
+            Type::I16 => {
+                self.emit_op(op::I32_LOAD16_U);
+                self.emit_memarg(align, off);
+            }
+            Type::I32 => {
+                self.emit_op(op::I32_LOAD);
+                self.emit_memarg(align, off);
+            }
+            Type::I64 => {
+                self.emit_op(op::I64_LOAD);
+                self.emit_memarg(align, off);
+            }
+            Type::F32 => {
+                self.emit_op(op::F32_LOAD);
+                self.emit_memarg(align, off);
+            }
+            Type::F64 => {
+                self.emit_op(op::F64_LOAD);
+                self.emit_memarg(align, off);
+            }
+            Type::V128 => {
+                self.emit_fd(op::FD_V128_LOAD);
+                self.emit_memarg(align, off);
+            }
+            Type::F16 => return Err(CodegenError::Unsupported("f16 load on wasm32".into())),
+            Type::I128 => unreachable!(),
+        }
+        self.emit_local_set(dst.lo);
+        Ok(())
+    }
+
+    fn emit_store(&mut self, flags: MemFlags, value: Value, addr: Value, offset: i32) -> Result<(), CodegenError> {
+        let ty = self.val_ty(value);
+        let align = Self::natural_align_log2(ty, flags);
+        let val = self.slot(value);
+        if ty == Type::I128 {
+            let base = self.scratch_i32(0);
+            let off = self.push_addr_and_off(addr, offset);
+            self.emit_local_tee(base);
+            self.emit_local_get(val.lo);
+            self.emit_op(op::I64_STORE);
+            self.emit_memarg(align, off);
+
+            self.emit_local_get(base);
+            if let Some(hi_off) = off.checked_add(8) {
+                self.emit_local_get(val.hi);
+                self.emit_op(op::I64_STORE);
+                self.emit_memarg(align, hi_off);
+            } else {
+                self.emit_i32_const(off.wrapping_add(8) as i32);
+                self.emit_op(op::I32_ADD);
+                self.emit_local_get(val.hi);
+                self.emit_op(op::I64_STORE);
+                self.emit_memarg(align, 0);
+            }
+            return Ok(());
+        }
+
+        let off = self.push_addr_and_off(addr, offset);
+        self.emit_local_get(val.lo);
+        match ty {
+            Type::I8 => {
+                self.emit_op(op::I32_STORE8);
+                self.emit_memarg(0, off);
+            }
+            Type::I16 => {
+                self.emit_op(op::I32_STORE16);
+                self.emit_memarg(align, off);
+            }
+            Type::I32 => {
+                self.emit_op(op::I32_STORE);
+                self.emit_memarg(align, off);
+            }
+            Type::I64 => {
+                self.emit_op(op::I64_STORE);
+                self.emit_memarg(align, off);
+            }
+            Type::F32 => {
+                self.emit_op(op::F32_STORE);
+                self.emit_memarg(align, off);
+            }
+            Type::F64 => {
+                self.emit_op(op::F64_STORE);
+                self.emit_memarg(align, off);
+            }
+            Type::V128 => {
+                self.emit_fd(op::FD_V128_STORE);
+                self.emit_memarg(align, off);
+            }
+            Type::F16 => return Err(CodegenError::Unsupported("f16 store on wasm32".into())),
+            Type::I128 => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn emit_load_from_local(&mut self, base_local: u32, off: u32, ty: Type, dst: LocalSlot, flags: MemFlags) -> Result<(), CodegenError> {
+        let align = Self::natural_align_log2(ty, flags);
+        if ty == Type::I128 {
+            self.emit_local_get(base_local);
+            self.emit_op(op::I64_LOAD);
+            self.emit_memarg(align, off);
+            self.emit_local_set(dst.lo);
+            self.emit_local_get(base_local);
+            self.emit_op(op::I64_LOAD);
+            self.emit_memarg(align, off + 8);
+            self.emit_local_set(dst.hi);
+            return Ok(());
+        }
+        self.emit_local_get(base_local);
+        match ty {
+            Type::I8 => {
+                self.emit_op(op::I32_LOAD8_U);
+                self.emit_memarg(0, off);
+            }
+            Type::I16 => {
+                self.emit_op(op::I32_LOAD16_U);
+                self.emit_memarg(align, off);
+            }
+            Type::I32 => {
+                self.emit_op(op::I32_LOAD);
+                self.emit_memarg(align, off);
+            }
+            Type::I64 => {
+                self.emit_op(op::I64_LOAD);
+                self.emit_memarg(align, off);
+            }
+            Type::F32 => {
+                self.emit_op(op::F32_LOAD);
+                self.emit_memarg(align, off);
+            }
+            Type::F64 => {
+                self.emit_op(op::F64_LOAD);
+                self.emit_memarg(align, off);
+            }
+            Type::V128 => {
+                self.emit_fd(op::FD_V128_LOAD);
+                self.emit_memarg(align, off);
+            }
+            Type::F16 => return Err(CodegenError::Unsupported("f16 load on wasm32".into())),
+            Type::I128 => unreachable!(),
+        }
+        self.emit_local_set(dst.lo);
+        Ok(())
+    }
+
+    fn emit_store_value_at_local(&mut self, base_local: u32, off: u32, ty: Type, v: Value, flags: MemFlags) -> Result<(), CodegenError> {
+        let val = self.slot(v);
+        self.emit_store_slot_at_local(base_local, off, ty, val, flags)
+    }
+
+    fn emit_store_slot_at_local(&mut self, base_local: u32, off: u32, ty: Type, val: LocalSlot, flags: MemFlags) -> Result<(), CodegenError> {
+        let align = Self::natural_align_log2(ty, flags);
+        if ty == Type::I128 {
+            self.emit_local_get(base_local);
+            self.emit_local_get(val.lo);
+            self.emit_op(op::I64_STORE);
+            self.emit_memarg(align, off);
+            self.emit_local_get(base_local);
+            self.emit_local_get(val.hi);
+            self.emit_op(op::I64_STORE);
+            self.emit_memarg(align, off + 8);
+            return Ok(());
+        }
+        self.emit_local_get(base_local);
+        self.emit_local_get(val.lo);
+        match ty {
+            Type::I8 => {
+                self.emit_op(op::I32_STORE8);
+                self.emit_memarg(0, off);
+            }
+            Type::I16 => {
+                self.emit_op(op::I32_STORE16);
+                self.emit_memarg(align, off);
+            }
+            Type::I32 => {
+                self.emit_op(op::I32_STORE);
+                self.emit_memarg(align, off);
+            }
+            Type::I64 => {
+                self.emit_op(op::I64_STORE);
+                self.emit_memarg(align, off);
+            }
+            Type::F32 => {
+                self.emit_op(op::F32_STORE);
+                self.emit_memarg(align, off);
+            }
+            Type::F64 => {
+                self.emit_op(op::F64_STORE);
+                self.emit_memarg(align, off);
+            }
+            Type::V128 => {
+                self.emit_fd(op::FD_V128_STORE);
+                self.emit_memarg(align, off);
+            }
+            Type::F16 => return Err(CodegenError::Unsupported("f16 store on wasm32".into())),
+            Type::I128 => unreachable!(),
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ calls & libcalls
+
+    fn intern_indirect_sig(&mut self, sig: &Signature) -> u32 {
+        if let Some(idx) = self.indirect_sigs.iter().position(|s| s == sig) {
+            return idx as u32;
+        }
+        let idx = self.indirect_sigs.len() as u32;
+        self.indirect_sigs.push(sig.clone());
+        idx
+    }
+
+    fn emit_call(
+        &mut self,
+        sig: &Signature,
+        target: CallTarget,
+        args: &[Value],
+        results: &[Value],
+    ) -> Result<(), CodegenError> {
+        let wsig = lower_sig(sig);
+        let fp = self.fp_local;
+        let scratch_base = self.call_scratch_offset;
+
+        // Hidden sret pointer (if callee returns > 1 Wasm slot).
+        let sret_ptr_off = if wsig.sret.is_some() {
+            let fp = fp.expect("sret call without shadow stack frame");
+            self.emit_local_get(fp);
+            if scratch_base != 0 {
+                self.emit_i32_const(scratch_base as i32);
+                self.emit_op(op::I32_ADD);
+            }
+            wsig.sret.as_ref().unwrap().size
+        } else {
+            0
+        };
+
+        // Push fixed arguments.
+        let fixed_count = wsig.variadic_from.unwrap_or(sig.params.len()).min(args.len());
+        for (&v, p) in args[..fixed_count].iter().zip(&sig.params[..fixed_count]) {
+            self.push_abi_arg(v, p.ty, p.ext);
+        }
+
+        // Push variadic buffer pointer (if C-variadic).
+        if let Some(vf) = wsig.variadic_from {
+            if args.len() > vf {
+                let va_args = &args[vf..];
+                let va_tys: SmallVec<[Type; 8]> = va_args.iter().map(|&v| self.val_ty(v)).collect();
+                let (_, va_align, va_offs) = varargs_layout(&va_tys);
+                let va_base = align_up(scratch_base + sret_ptr_off, va_align);
+                let fp = fp.expect("variadic call without shadow stack frame");
+                let va_ptr = self.scratch_i32(0);
+                self.emit_local_get(fp);
+                if va_base != 0 {
+                    self.emit_i32_const(va_base as i32);
+                    self.emit_op(op::I32_ADD);
+                }
+                self.emit_local_set(va_ptr);
+                for ((&v, &ty), &off) in va_args.iter().zip(&va_tys).zip(&va_offs) {
+                    let store_ty = match ty {
+                        Type::I8 | Type::I16 => Type::I32,
+                        other => other,
+                    };
+                    if matches!(ty, Type::I8 | Type::I16) {
+                        self.emit_local_get(va_ptr);
+                        self.push_zext_i32(v);
+                        self.emit_op(op::I32_STORE);
+                        self.emit_memarg(2, off);
+                    } else {
+                        self.emit_store_value_at_local(va_ptr, off, store_ty, v, MemFlags::ALIGNED)?;
+                    }
+                }
+                self.emit_local_get(va_ptr);
+            } else {
+                self.emit_i32_const(0);
+            }
+        }
+
+        // Emit call instruction + relocation(s).
+        match target {
+            CallTarget::Direct(callee) => {
+                self.emit_op(op::CALL);
+                let rel_off = self.code.len() as u32;
+                uleb32_padded5(&mut self.code, 0);
+                self.relocs.push(Reloc {
+                    offset: rel_off,
+                    kind: RelocKind::WasmFunctionIndexLeb,
+                    target: RelocTarget::Func(callee),
+                    addend: 0,
+                });
+            }
+            CallTarget::Lib(lc) => {
+                self.emit_op(op::CALL);
+                let rel_off = self.code.len() as u32;
+                uleb32_padded5(&mut self.code, 0);
+                self.relocs.push(Reloc {
+                    offset: rel_off,
+                    kind: RelocKind::WasmFunctionIndexLeb,
+                    target: RelocTarget::LibCall(lc),
+                    addend: 0,
+                });
+            }
+            CallTarget::Indirect(callee_val) => {
+                self.uses_indirect_table = true;
+                let sig_idx = self.intern_indirect_sig(sig);
+                self.emit_local_get(self.slot(callee_val).lo);
+                self.emit_op(op::CALL_INDIRECT);
+                let type_off = self.code.len() as u32;
+                uleb32_padded5(&mut self.code, 0);
+                self.relocs.push(Reloc {
+                    offset: type_off,
+                    kind: RelocKind::WasmTypeIndexLeb,
+                    target: RelocTarget::WasmType(sig_idx),
+                    addend: 0,
+                });
+                let tbl_off = self.code.len() as u32;
+                uleb32_padded5(&mut self.code, 0);
+                self.relocs.push(Reloc {
+                    offset: tbl_off,
+                    kind: RelocKind::WasmTableNumberLeb,
+                    target: RelocTarget::WasmIndirectTable,
+                    addend: 0,
+                });
+            }
+        }
+
+        // Collect return values.
+        if let Some(ref sret) = wsig.sret {
+            let fp = fp.expect("sret call without shadow stack frame");
+            for (&r, &(off, ty)) in results.iter().zip(&sret.fields) {
+                let dst = self.slot(r);
+                self.emit_load_from_local(fp, scratch_base + off, ty, dst, MemFlags::ALIGNED)?;
+            }
+        } else if !wsig.wasm_type.results.is_empty() {
+            if let Some(&r) = results.first() {
+                let dst = self.slot(r);
+                self.emit_local_set(dst.lo);
+            } else {
+                self.emit_op(op::DROP);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_libcall(&mut self, lc: LibCall, args: &[Value], res: Value) -> Result<(), CodegenError> {
+        let sig = libcall_sig(lc);
+        self.emit_call(&sig, CallTarget::Lib(lc), args, &[res])
+    }
+
+    // ------------------------------------------------------------------ unary ops
+
+    fn emit_unary(&mut self, uop: UnaryOp, ty: Type, arg: Value, res: Value) -> Result<(), CodegenError> {
+        let src_ty = self.val_ty(arg);
+        let src = self.slot(arg);
+        let dst = self.slot(res);
+
+        match uop {
+            UnaryOp::NonNull => {
+                self.emit_local_get(src.lo);
+                self.emit_local_set(dst.lo);
+                if src.hi != u32::MAX {
+                    self.emit_local_get(src.hi);
+                    self.emit_local_set(dst.hi);
+                }
+            }
+            UnaryOp::Ineg => match ty {
+                Type::I8 | Type::I16 | Type::I32 => {
+                    self.emit_i32_const(0);
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I32_SUB);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I64 => {
+                    self.emit_i64_const(0);
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I64_SUB);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I128 => {
+                    // lo = 0 - a.lo; hi = 0 - a.hi - (a.lo != 0)
+                    self.emit_i64_const(0);
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I64_SUB);
+                    self.emit_local_set(dst.lo);
+
+                    self.emit_i64_const(0);
+                    self.emit_local_get(src.hi);
+                    self.emit_op(op::I64_SUB);
+                    self.emit_local_get(src.lo);
+                    self.emit_i64_const(0);
+                    self.emit_op(op::I64_NE);
+                    self.emit_op(op::I64_EXTEND_I32_U);
+                    self.emit_op(op::I64_SUB);
+                    self.emit_local_set(dst.hi);
+                }
+                _ => return Err(CodegenError::Invalid(format!("ineg on {ty}"))),
+            },
+            UnaryOp::Bnot => match ty {
+                Type::I8 | Type::I16 | Type::I32 => {
+                    self.emit_local_get(src.lo);
+                    self.emit_i32_const(-1);
+                    self.emit_op(op::I32_XOR);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I64 => {
+                    self.emit_local_get(src.lo);
+                    self.emit_i64_const(-1);
+                    self.emit_op(op::I64_XOR);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I128 => {
+                    self.emit_local_get(src.lo);
+                    self.emit_i64_const(-1);
+                    self.emit_op(op::I64_XOR);
+                    self.emit_local_set(dst.lo);
+                    self.emit_local_get(src.hi);
+                    self.emit_i64_const(-1);
+                    self.emit_op(op::I64_XOR);
+                    self.emit_local_set(dst.hi);
+                }
+                _ => return Err(CodegenError::Invalid(format!("bnot on {ty}"))),
+            },
+            UnaryOp::Clz => match ty {
+                Type::I8 => {
+                    self.push_zext_i32(arg);
+                    self.emit_op(op::I32_CLZ);
+                    self.emit_i32_const(24);
+                    self.emit_op(op::I32_SUB);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I16 => {
+                    self.push_zext_i32(arg);
+                    self.emit_op(op::I32_CLZ);
+                    self.emit_i32_const(16);
+                    self.emit_op(op::I32_SUB);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I32 => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I32_CLZ);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I64 => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I64_CLZ);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I128 => {
+                    // hi == 0 ? 64 + clz(lo) : clz(hi)
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I64_CLZ);
+                    self.emit_i64_const(64);
+                    self.emit_op(op::I64_ADD);
+                    self.emit_local_get(src.hi);
+                    self.emit_op(op::I64_CLZ);
+                    self.emit_local_get(src.hi);
+                    self.emit_op(op::I64_EQZ);
+                    self.emit_op(op::SELECT);
+                    self.emit_local_set(dst.lo);
+                    self.emit_i64_const(0);
+                    self.emit_local_set(dst.hi);
+                }
+                _ => return Err(CodegenError::Invalid(format!("clz on {ty}"))),
+            },
+            UnaryOp::Ctz => match ty {
+                Type::I8 => {
+                    self.push_zext_i32(arg);
+                    self.emit_i32_const(0x100);
+                    self.emit_op(op::I32_OR);
+                    self.emit_op(op::I32_CTZ);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I16 => {
+                    self.push_zext_i32(arg);
+                    self.emit_i32_const(0x10000);
+                    self.emit_op(op::I32_OR);
+                    self.emit_op(op::I32_CTZ);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I32 => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I32_CTZ);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I64 => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I64_CTZ);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I128 => {
+                    // lo == 0 ? 64 + ctz(hi) : ctz(lo)
+                    self.emit_local_get(src.hi);
+                    self.emit_op(op::I64_CTZ);
+                    self.emit_i64_const(64);
+                    self.emit_op(op::I64_ADD);
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I64_CTZ);
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I64_EQZ);
+                    self.emit_op(op::SELECT);
+                    self.emit_local_set(dst.lo);
+                    self.emit_i64_const(0);
+                    self.emit_local_set(dst.hi);
+                }
+                _ => return Err(CodegenError::Invalid(format!("ctz on {ty}"))),
+            },
+            UnaryOp::Popcnt => match ty {
+                Type::I8 | Type::I16 => {
+                    self.push_zext_i32(arg);
+                    self.emit_op(op::I32_POPCNT);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I32 => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I32_POPCNT);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I64 => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I64_POPCNT);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I128 => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I64_POPCNT);
+                    self.emit_local_get(src.hi);
+                    self.emit_op(op::I64_POPCNT);
+                    self.emit_op(op::I64_ADD);
+                    self.emit_local_set(dst.lo);
+                    self.emit_i64_const(0);
+                    self.emit_local_set(dst.hi);
+                }
+                _ => return Err(CodegenError::Invalid(format!("popcnt on {ty}"))),
+            },
+            UnaryOp::Bswap => match ty {
+                Type::I8 => {
+                    self.emit_local_get(src.lo);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I16 => {
+                    let t = self.scratch_i32(0);
+                    self.push_zext_i32(arg);
+                    self.emit_local_tee(t);
+                    self.emit_i32_const(8);
+                    self.emit_op(op::I32_SHL);
+                    self.emit_local_get(t);
+                    self.emit_i32_const(8);
+                    self.emit_op(op::I32_SHR_U);
+                    self.emit_op(op::I32_OR);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I32 => {
+                    self.emit_bswap32_local(src.lo, dst.lo);
+                }
+                Type::I64 => {
+                    self.emit_bswap64_local(src.lo, dst.lo);
+                }
+                Type::I128 => {
+                    let t = self.scratch_i64(0);
+                    self.emit_bswap64_local(src.hi, t);
+                    self.emit_bswap64_local(src.lo, dst.hi);
+                    self.emit_local_get(t);
+                    self.emit_local_set(dst.lo);
+                }
+                _ => return Err(CodegenError::Invalid(format!("bswap on {ty}"))),
+            },
+            UnaryOp::Bitrev => match ty {
+                Type::I8 => {
+                    let t = self.scratch_i32(0);
+                    self.emit_bitrev32_local(src.lo, t);
+                    self.emit_local_get(t);
+                    self.emit_i32_const(24);
+                    self.emit_op(op::I32_SHR_U);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I16 => {
+                    let t = self.scratch_i32(0);
+                    self.emit_bitrev32_local(src.lo, t);
+                    self.emit_local_get(t);
+                    self.emit_i32_const(16);
+                    self.emit_op(op::I32_SHR_U);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I32 => {
+                    self.emit_bitrev32_local(src.lo, dst.lo);
+                }
+                Type::I64 => {
+                    self.emit_bitrev64_local(src.lo, dst.lo);
+                }
+                Type::I128 => {
+                    let t = self.scratch_i64(0);
+                    self.emit_bitrev64_local(src.hi, t);
+                    self.emit_bitrev64_local(src.lo, dst.hi);
+                    self.emit_local_get(t);
+                    self.emit_local_set(dst.lo);
+                }
+                _ => return Err(CodegenError::Invalid(format!("bitrev on {ty}"))),
+            },
+            UnaryOp::Sext => match (src_ty, ty) {
+                (Type::I8, Type::I16 | Type::I32) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I32_EXTEND8_S);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I16, Type::I32) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I32_EXTEND16_S);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I8 | Type::I16 | Type::I32, Type::I64) => {
+                    self.push_sext_i32(arg);
+                    self.emit_op(op::I64_EXTEND_I32_S);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I8 | Type::I16 | Type::I32, Type::I128) => {
+                    self.push_sext_i32(arg);
+                    self.emit_op(op::I64_EXTEND_I32_S);
+                    self.emit_local_tee(dst.lo);
+                    self.emit_i64_const(63);
+                    self.emit_op(op::I64_SHR_S);
+                    self.emit_local_set(dst.hi);
+                }
+                (Type::I64, Type::I128) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_local_tee(dst.lo);
+                    self.emit_i64_const(63);
+                    self.emit_op(op::I64_SHR_S);
+                    self.emit_local_set(dst.hi);
+                }
+                _ => return Err(CodegenError::Invalid(format!("sext {src_ty} -> {ty}"))),
+            },
+            UnaryOp::Uext => match (src_ty, ty) {
+                (Type::I8, Type::I16 | Type::I32) => {
+                    self.push_zext_i32(arg);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I16, Type::I32) => {
+                    self.push_zext_i32(arg);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I8 | Type::I16 | Type::I32, Type::I64) => {
+                    self.push_zext_i32(arg);
+                    self.emit_op(op::I64_EXTEND_I32_U);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I8 | Type::I16 | Type::I32, Type::I128) => {
+                    self.push_zext_i32(arg);
+                    self.emit_op(op::I64_EXTEND_I32_U);
+                    self.emit_local_set(dst.lo);
+                    self.emit_i64_const(0);
+                    self.emit_local_set(dst.hi);
+                }
+                (Type::I64, Type::I128) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_local_set(dst.lo);
+                    self.emit_i64_const(0);
+                    self.emit_local_set(dst.hi);
+                }
+                _ => return Err(CodegenError::Invalid(format!("uext {src_ty} -> {ty}"))),
+            },
+            UnaryOp::Trunc => match (src_ty, ty) {
+                (Type::I128, Type::I64) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I128 | Type::I64, Type::I32 | Type::I16 | Type::I8) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I32_WRAP_I64);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I32 | Type::I16, Type::I16 | Type::I8) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_local_set(dst.lo);
+                }
+                _ => return Err(CodegenError::Invalid(format!("trunc {src_ty} -> {ty}"))),
+            },
+            UnaryOp::Fneg | UnaryOp::Fabs | UnaryOp::Sqrt | UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::FTrunc | UnaryOp::Nearest => {
+                self.emit_local_get(src.lo);
+                let opc = match (ty, uop) {
+                    (Type::F32, UnaryOp::Fneg) => op::F32_NEG,
+                    (Type::F32, UnaryOp::Fabs) => op::F32_ABS,
+                    (Type::F32, UnaryOp::Sqrt) => op::F32_SQRT,
+                    (Type::F32, UnaryOp::Floor) => op::F32_FLOOR,
+                    (Type::F32, UnaryOp::Ceil) => op::F32_CEIL,
+                    (Type::F32, UnaryOp::FTrunc) => op::F32_TRUNC,
+                    (Type::F32, UnaryOp::Nearest) => op::F32_NEAREST,
+                    (Type::F64, UnaryOp::Fneg) => op::F64_NEG,
+                    (Type::F64, UnaryOp::Fabs) => op::F64_ABS,
+                    (Type::F64, UnaryOp::Sqrt) => op::F64_SQRT,
+                    (Type::F64, UnaryOp::Floor) => op::F64_FLOOR,
+                    (Type::F64, UnaryOp::Ceil) => op::F64_CEIL,
+                    (Type::F64, UnaryOp::FTrunc) => op::F64_TRUNC,
+                    (Type::F64, UnaryOp::Nearest) => op::F64_NEAREST,
+                    _ => return Err(CodegenError::Unsupported(format!("{uop:?} on {ty}"))),
+                };
+                self.emit_op(opc);
+                self.emit_local_set(dst.lo);
+            }
+            UnaryOp::Round => match ty {
+                // trunc(x + copysign(0.5.next_down(), x)): branchless IEEE-exact round-ties-away.
+                Type::F32 => {
+                    self.emit_local_get(src.lo);
+                    self.emit_f32_const(0x3EFF_FFFF); // 0.5_f32.next_down()
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::F32_COPYSIGN);
+                    self.emit_op(op::F32_ADD);
+                    self.emit_op(op::F32_TRUNC);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::F64 => {
+                    self.emit_local_get(src.lo);
+                    self.emit_f64_const(0x3FDF_FFFF_FFFF_FFFF); // 0.5_f64.next_down()
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::F64_COPYSIGN);
+                    self.emit_op(op::F64_ADD);
+                    self.emit_op(op::F64_TRUNC);
+                    self.emit_local_set(dst.lo);
+                }
+                _ => return Err(CodegenError::Unsupported(format!("round on {ty}"))),
+            },
+            UnaryOp::SToF => match (src_ty, ty) {
+                (Type::I8 | Type::I16 | Type::I32, Type::F32) => {
+                    self.push_sext_i32(arg);
+                    self.emit_op(op::F32_CONVERT_I32_S);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I8 | Type::I16 | Type::I32, Type::F64) => {
+                    self.push_sext_i32(arg);
+                    self.emit_op(op::F64_CONVERT_I32_S);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I64, Type::F32) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::F32_CONVERT_I64_S);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I64, Type::F64) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::F64_CONVERT_I64_S);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I128, Type::F32) => self.emit_libcall(LibCall::FloatTiSf, &[arg], res)?,
+                (Type::I128, Type::F64) => self.emit_libcall(LibCall::FloatTiDf, &[arg], res)?,
+                _ => return Err(CodegenError::Unsupported(format!("stof {src_ty} -> {ty}"))),
+            },
+            UnaryOp::UToF => match (src_ty, ty) {
+                (Type::I8 | Type::I16 | Type::I32, Type::F32) => {
+                    self.push_zext_i32(arg);
+                    self.emit_op(op::F32_CONVERT_I32_U);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I8 | Type::I16 | Type::I32, Type::F64) => {
+                    self.push_zext_i32(arg);
+                    self.emit_op(op::F64_CONVERT_I32_U);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I64, Type::F32) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::F32_CONVERT_I64_U);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I64, Type::F64) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::F64_CONVERT_I64_U);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I128, Type::F32) => self.emit_libcall(LibCall::FloatUnTiSf, &[arg], res)?,
+                (Type::I128, Type::F64) => self.emit_libcall(LibCall::FloatUnTiDf, &[arg], res)?,
+                _ => return Err(CodegenError::Unsupported(format!("utof {src_ty} -> {ty}"))),
+            },
+            UnaryOp::FToSSat => match (src_ty, ty) {
+                (Type::F32, Type::I32) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_fc(op::FC_I32_TRUNC_SAT_F32_S);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::F64, Type::I32) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_fc(op::FC_I32_TRUNC_SAT_F64_S);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::F32, Type::I64) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_fc(op::FC_I64_TRUNC_SAT_F32_S);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::F64, Type::I64) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_fc(op::FC_I64_TRUNC_SAT_F64_S);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::F32 | Type::F64, Type::I8 | Type::I16) => {
+                    let t = self.scratch_i32(0);
+                    let (lo_bound, hi_bound) = if ty == Type::I8 { (-128, 127) } else { (-32768, 32767) };
+                    self.emit_local_get(src.lo);
+                    self.emit_fc(if src_ty == Type::F32 { op::FC_I32_TRUNC_SAT_F32_S } else { op::FC_I32_TRUNC_SAT_F64_S });
+                    self.emit_local_tee(t);
+                    self.emit_i32_const(lo_bound);
+                    self.emit_local_get(t);
+                    self.emit_i32_const(lo_bound);
+                    self.emit_op(op::I32_GE_S);
+                    self.emit_op(op::SELECT);
+                    self.emit_local_tee(t);
+                    self.emit_i32_const(hi_bound);
+                    self.emit_local_get(t);
+                    self.emit_i32_const(hi_bound);
+                    self.emit_op(op::I32_LE_S);
+                    self.emit_op(op::SELECT);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::F32, Type::I128) => self.emit_libcall(LibCall::FixSfTi, &[arg], res)?,
+                (Type::F64, Type::I128) => self.emit_libcall(LibCall::FixDfTi, &[arg], res)?,
+                _ => return Err(CodegenError::Unsupported(format!("ftos_sat {src_ty} -> {ty}"))),
+            },
+            UnaryOp::FToUSat => match (src_ty, ty) {
+                (Type::F32, Type::I32) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_fc(op::FC_I32_TRUNC_SAT_F32_U);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::F64, Type::I32) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_fc(op::FC_I32_TRUNC_SAT_F64_U);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::F32, Type::I64) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_fc(op::FC_I64_TRUNC_SAT_F32_U);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::F64, Type::I64) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_fc(op::FC_I64_TRUNC_SAT_F64_U);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::F32 | Type::F64, Type::I8 | Type::I16) => {
+                    let t = self.scratch_i32(0);
+                    let hi_bound = if ty == Type::I8 { 255 } else { 65535 };
+                    self.emit_local_get(src.lo);
+                    self.emit_fc(if src_ty == Type::F32 { op::FC_I32_TRUNC_SAT_F32_U } else { op::FC_I32_TRUNC_SAT_F64_U });
+                    self.emit_local_tee(t);
+                    self.emit_i32_const(hi_bound);
+                    self.emit_local_get(t);
+                    self.emit_i32_const(hi_bound);
+                    self.emit_op(op::I32_LE_U);
+                    self.emit_op(op::SELECT);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::F32, Type::I128) => self.emit_libcall(LibCall::FixUnsSfTi, &[arg], res)?,
+                (Type::F64, Type::I128) => self.emit_libcall(LibCall::FixUnsDfTi, &[arg], res)?,
+                _ => return Err(CodegenError::Unsupported(format!("ftou_sat {src_ty} -> {ty}"))),
+            },
+            UnaryOp::FPromote => {
+                self.emit_local_get(src.lo);
+                self.emit_op(op::F64_PROMOTE_F32);
+                self.emit_local_set(dst.lo);
+            }
+            UnaryOp::FDemote => {
+                self.emit_local_get(src.lo);
+                self.emit_op(op::F32_DEMOTE_F64);
+                self.emit_local_set(dst.lo);
+            }
+            UnaryOp::Bitcast => match (src_ty, ty) {
+                (Type::I32, Type::F32) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::F32_REINTERPRET_I32);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::F32, Type::I32) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I32_REINTERPRET_F32);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I64, Type::F64) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::F64_REINTERPRET_I64);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::F64, Type::I64) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_op(op::I64_REINTERPRET_F64);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::I128, Type::V128) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_fd(op::FD_I64X2_SPLAT);
+                    self.emit_local_get(src.hi);
+                    self.emit_fd(op::FD_I64X2_REPLACE_LANE);
+                    self.code.push(1);
+                    self.emit_local_set(dst.lo);
+                }
+                (Type::V128, Type::I128) => {
+                    self.emit_local_get(src.lo);
+                    self.emit_fd(op::FD_I64X2_EXTRACT_LANE);
+                    self.code.push(0);
+                    self.emit_local_set(dst.lo);
+                    self.emit_local_get(src.lo);
+                    self.emit_fd(op::FD_I64X2_EXTRACT_LANE);
+                    self.code.push(1);
+                    self.emit_local_set(dst.hi);
+                }
+                (a, b) if a == b => {
+                    self.emit_local_get(src.lo);
+                    self.emit_local_set(dst.lo);
+                    if src.hi != u32::MAX {
+                        self.emit_local_get(src.hi);
+                        self.emit_local_set(dst.hi);
+                    }
+                }
+                _ => return Err(CodegenError::Unsupported(format!("bitcast {src_ty} -> {ty}"))),
+            },
+        }
+        Ok(())
+    }
+
+    fn emit_bswap32_local(&mut self, src: u32, dst: u32) {
+        // ((x & 0xff) << 24) | ((x & 0xff00) << 8) | ((x >>u 8) & 0xff00) | (x >>u 24)
+        let x = self.scratch_i32(1);
+        self.emit_local_get(src);
+        self.emit_local_set(x);
+
+        self.emit_local_get(x);
+        self.emit_i32_const(24);
+        self.emit_op(op::I32_SHL);
+
+        self.emit_local_get(x);
+        self.emit_i32_const(0xFF00);
+        self.emit_op(op::I32_AND);
+        self.emit_i32_const(8);
+        self.emit_op(op::I32_SHL);
+        self.emit_op(op::I32_OR);
+
+        self.emit_local_get(x);
+        self.emit_i32_const(8);
+        self.emit_op(op::I32_SHR_U);
+        self.emit_i32_const(0xFF00);
+        self.emit_op(op::I32_AND);
+        self.emit_op(op::I32_OR);
+
+        self.emit_local_get(x);
+        self.emit_i32_const(24);
+        self.emit_op(op::I32_SHR_U);
+        self.emit_op(op::I32_OR);
+        self.emit_local_set(dst);
+    }
+
+    fn emit_bswap64_local(&mut self, src: u32, dst: u32) {
+        let x = self.scratch_i64(1);
+        self.emit_local_get(src);
+        self.emit_local_set(x);
+        // Step 1: swap adjacent bytes: ((x & 0x00ff...) << 8) | ((x >> 8) & 0x00ff...)
+        let swap = |cx: &mut Self, mask: i64, shift: i64| {
+            cx.emit_local_get(x);
+            cx.emit_i64_const(mask);
+            cx.emit_op(op::I64_AND);
+            cx.emit_i64_const(shift);
+            cx.emit_op(op::I64_SHL);
+            cx.emit_local_get(x);
+            cx.emit_i64_const(shift);
+            cx.emit_op(op::I64_SHR_U);
+            cx.emit_i64_const(mask);
+            cx.emit_op(op::I64_AND);
+            cx.emit_op(op::I64_OR);
+            cx.emit_local_set(x);
+        };
+        swap(self, 0x00FF_00FF_00FF_00FFu64 as i64, 8);
+        swap(self, 0x0000_FFFF_0000_FFFFu64 as i64, 16);
+        self.emit_local_get(x);
+        self.emit_i64_const(32);
+        self.emit_op(op::I64_ROTR);
+        self.emit_local_set(dst);
+    }
+
+    fn emit_bitrev32_local(&mut self, src: u32, dst: u32) {
+        let x = self.scratch_i32(1);
+        self.emit_local_get(src);
+        self.emit_local_set(x);
+        let step = |cx: &mut Self, mask: i32, shift: i32| {
+            cx.emit_local_get(x);
+            cx.emit_i32_const(mask);
+            cx.emit_op(op::I32_AND);
+            cx.emit_i32_const(shift);
+            cx.emit_op(op::I32_SHL);
+            cx.emit_local_get(x);
+            cx.emit_i32_const(shift);
+            cx.emit_op(op::I32_SHR_U);
+            cx.emit_i32_const(mask);
+            cx.emit_op(op::I32_AND);
+            cx.emit_op(op::I32_OR);
+            cx.emit_local_set(x);
+        };
+        step(self, 0x5555_5555u32 as i32, 1);
+        step(self, 0x3333_3333u32 as i32, 2);
+        step(self, 0x0F0F_0F0Fu32 as i32, 4);
+        step(self, 0x00FF_00FFu32 as i32, 8);
+        self.emit_local_get(x);
+        self.emit_i32_const(16);
+        self.emit_op(op::I32_ROTR);
+        self.emit_local_set(dst);
+    }
+
+    fn emit_bitrev64_local(&mut self, src: u32, dst: u32) {
+        let x = self.scratch_i64(1);
+        self.emit_local_get(src);
+        self.emit_local_set(x);
+        let step = |cx: &mut Self, mask: i64, shift: i64| {
+            cx.emit_local_get(x);
+            cx.emit_i64_const(mask);
+            cx.emit_op(op::I64_AND);
+            cx.emit_i64_const(shift);
+            cx.emit_op(op::I64_SHL);
+            cx.emit_local_get(x);
+            cx.emit_i64_const(shift);
+            cx.emit_op(op::I64_SHR_U);
+            cx.emit_i64_const(mask);
+            cx.emit_op(op::I64_AND);
+            cx.emit_op(op::I64_OR);
+            cx.emit_local_set(x);
+        };
+        step(self, 0x5555_5555_5555_5555u64 as i64, 1);
+        step(self, 0x3333_3333_3333_3333u64 as i64, 2);
+        step(self, 0x0F0F_0F0F_0F0F_0F0Fu64 as i64, 4);
+        step(self, 0x00FF_00FF_00FF_00FFu64 as i64, 8);
+        step(self, 0x0000_FFFF_0000_FFFFu64 as i64, 16);
+        self.emit_local_get(x);
+        self.emit_i64_const(32);
+        self.emit_op(op::I64_ROTR);
+        self.emit_local_set(dst);
+    }
+
+    // ------------------------------------------------------------------ binary ops
+
+    fn emit_binary(&mut self, bop: BinaryOp, a: Value, b: Value, res: Value) -> Result<(), CodegenError> {
+        let ty = self.val_ty(res);
+        if ty == Type::I128 {
+            return self.emit_binary_i128(bop, a, b, res);
+        }
+        let sa = self.slot(a);
+        let sb = self.slot(b);
+        let dst = self.slot(res);
+
+        match bop {
+            BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                let opc = match (ty, bop) {
+                    (Type::I8 | Type::I16 | Type::I32, BinaryOp::Iadd) => op::I32_ADD,
+                    (Type::I8 | Type::I16 | Type::I32, BinaryOp::Isub) => op::I32_SUB,
+                    (Type::I8 | Type::I16 | Type::I32, BinaryOp::Imul) => op::I32_MUL,
+                    (Type::I8 | Type::I16 | Type::I32, BinaryOp::Band) => op::I32_AND,
+                    (Type::I8 | Type::I16 | Type::I32, BinaryOp::Bor) => op::I32_OR,
+                    (Type::I8 | Type::I16 | Type::I32, BinaryOp::Bxor) => op::I32_XOR,
+                    (Type::I64, BinaryOp::Iadd) => op::I64_ADD,
+                    (Type::I64, BinaryOp::Isub) => op::I64_SUB,
+                    (Type::I64, BinaryOp::Imul) => op::I64_MUL,
+                    (Type::I64, BinaryOp::Band) => op::I64_AND,
+                    (Type::I64, BinaryOp::Bor) => op::I64_OR,
+                    (Type::I64, BinaryOp::Bxor) => op::I64_XOR,
+                    _ => return Err(CodegenError::Invalid(format!("{bop:?} on {ty}"))),
+                };
+                self.emit_op(opc);
+                self.emit_local_set(dst.lo);
+            }
+            BinaryOp::Sdiv | BinaryOp::Srem => match ty {
+                Type::I8 | Type::I16 | Type::I32 => {
+                    self.push_sext_i32(a);
+                    self.push_sext_i32(b);
+                    self.emit_op(if bop == BinaryOp::Sdiv { op::I32_DIV_S } else { op::I32_REM_S });
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I64 => {
+                    self.emit_local_get(sa.lo);
+                    self.emit_local_get(sb.lo);
+                    self.emit_op(if bop == BinaryOp::Sdiv { op::I64_DIV_S } else { op::I64_REM_S });
+                    self.emit_local_set(dst.lo);
+                }
+                _ => return Err(CodegenError::Invalid(format!("{bop:?} on {ty}"))),
+            },
+            BinaryOp::Udiv | BinaryOp::Urem => match ty {
+                Type::I8 | Type::I16 | Type::I32 => {
+                    self.push_zext_i32(a);
+                    self.push_zext_i32(b);
+                    self.emit_op(if bop == BinaryOp::Udiv { op::I32_DIV_U } else { op::I32_REM_U });
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I64 => {
+                    self.emit_local_get(sa.lo);
+                    self.emit_local_get(sb.lo);
+                    self.emit_op(if bop == BinaryOp::Udiv { op::I64_DIV_U } else { op::I64_REM_U });
+                    self.emit_local_set(dst.lo);
+                }
+                _ => return Err(CodegenError::Invalid(format!("{bop:?} on {ty}"))),
+            },
+            BinaryOp::Ishl => match ty {
+                Type::I8 | Type::I16 => {
+                    self.emit_local_get(sa.lo);
+                    self.emit_local_get(sb.lo);
+                    self.emit_i32_const((ty.bits() - 1) as i32);
+                    self.emit_op(op::I32_AND);
+                    self.emit_op(op::I32_SHL);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I32 => {
+                    self.emit_local_get(sa.lo);
+                    self.emit_local_get(sb.lo);
+                    self.emit_op(op::I32_SHL);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I64 => {
+                    self.emit_local_get(sa.lo);
+                    self.emit_local_get(sb.lo);
+                    self.emit_op(op::I64_SHL);
+                    self.emit_local_set(dst.lo);
+                }
+                _ => return Err(CodegenError::Invalid(format!("ishl on {ty}"))),
+            },
+            BinaryOp::Ushr => match ty {
+                Type::I8 | Type::I16 => {
+                    self.push_zext_i32(a);
+                    self.emit_local_get(sb.lo);
+                    self.emit_i32_const((ty.bits() - 1) as i32);
+                    self.emit_op(op::I32_AND);
+                    self.emit_op(op::I32_SHR_U);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I32 => {
+                    self.emit_local_get(sa.lo);
+                    self.emit_local_get(sb.lo);
+                    self.emit_op(op::I32_SHR_U);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I64 => {
+                    self.emit_local_get(sa.lo);
+                    self.emit_local_get(sb.lo);
+                    self.emit_op(op::I64_SHR_U);
+                    self.emit_local_set(dst.lo);
+                }
+                _ => return Err(CodegenError::Invalid(format!("ushr on {ty}"))),
+            },
+            BinaryOp::Sshr => match ty {
+                Type::I8 | Type::I16 => {
+                    self.push_sext_i32(a);
+                    self.emit_local_get(sb.lo);
+                    self.emit_i32_const((ty.bits() - 1) as i32);
+                    self.emit_op(op::I32_AND);
+                    self.emit_op(op::I32_SHR_S);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I32 => {
+                    self.emit_local_get(sa.lo);
+                    self.emit_local_get(sb.lo);
+                    self.emit_op(op::I32_SHR_S);
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I64 => {
+                    self.emit_local_get(sa.lo);
+                    self.emit_local_get(sb.lo);
+                    self.emit_op(op::I64_SHR_S);
+                    self.emit_local_set(dst.lo);
+                }
+                _ => return Err(CodegenError::Invalid(format!("sshr on {ty}"))),
+            },
+            BinaryOp::Rotl | BinaryOp::Rotr => match ty {
+                Type::I8 | Type::I16 => {
+                    let bits = ty.bits() as i32;
+                    let x = self.scratch_i32(0);
+                    let s = self.scratch_i32(1);
+                    self.push_zext_i32(a);
+                    self.emit_local_set(x);
+                    self.emit_local_get(sb.lo);
+                    self.emit_i32_const(bits - 1);
+                    self.emit_op(op::I32_AND);
+                    self.emit_local_set(s);
+                    let (op1, op2) = if bop == BinaryOp::Rotl {
+                        (op::I32_SHL, op::I32_SHR_U)
+                    } else {
+                        (op::I32_SHR_U, op::I32_SHL)
+                    };
+                    self.emit_local_get(x);
+                    self.emit_local_get(s);
+                    self.emit_op(op1);
+                    self.emit_local_get(x);
+                    self.emit_i32_const(bits);
+                    self.emit_local_get(s);
+                    self.emit_op(op::I32_SUB);
+                    self.emit_i32_const(bits - 1);
+                    self.emit_op(op::I32_AND);
+                    self.emit_op(op2);
+                    self.emit_op(op::I32_OR);
+                    // When s == 0, op2 shifts by 0 so (x | x) == x.
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I32 => {
+                    self.emit_local_get(sa.lo);
+                    self.emit_local_get(sb.lo);
+                    self.emit_op(if bop == BinaryOp::Rotl { op::I32_ROTL } else { op::I32_ROTR });
+                    self.emit_local_set(dst.lo);
+                }
+                Type::I64 => {
+                    self.emit_local_get(sa.lo);
+                    self.emit_local_get(sb.lo);
+                    self.emit_op(if bop == BinaryOp::Rotl { op::I64_ROTL } else { op::I64_ROTR });
+                    self.emit_local_set(dst.lo);
+                }
+                _ => return Err(CodegenError::Invalid(format!("{bop:?} on {ty}"))),
+            },
+            BinaryOp::Umulhi | BinaryOp::Smulhi => {
+                let signed = bop == BinaryOp::Smulhi;
+                match ty {
+                    Type::I8 | Type::I16 => {
+                        if signed {
+                            self.push_sext_i32(a);
+                            self.push_sext_i32(b);
+                        } else {
+                            self.push_zext_i32(a);
+                            self.push_zext_i32(b);
+                        }
+                        self.emit_op(op::I32_MUL);
+                        self.emit_i32_const(ty.bits() as i32);
+                        self.emit_op(op::I32_SHR_U);
+                        self.emit_local_set(dst.lo);
+                    }
+                    Type::I32 => {
+                        self.emit_local_get(sa.lo);
+                        self.emit_op(if signed { op::I64_EXTEND_I32_S } else { op::I64_EXTEND_I32_U });
+                        self.emit_local_get(sb.lo);
+                        self.emit_op(if signed { op::I64_EXTEND_I32_S } else { op::I64_EXTEND_I32_U });
+                        self.emit_op(op::I64_MUL);
+                        self.emit_i64_const(32);
+                        self.emit_op(op::I64_SHR_U);
+                        self.emit_op(op::I32_WRAP_I64);
+                        self.emit_local_set(dst.lo);
+                    }
+                    Type::I64 => {
+                        self.emit_mulhi64(sa.lo, sb.lo, dst.lo, signed);
+                    }
+                    _ => return Err(CodegenError::Invalid(format!("{bop:?} on {ty}"))),
+                }
+            }
+            BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => {
+                let cc = match bop {
+                    BinaryOp::Smin => IntCC::Slt,
+                    BinaryOp::Smax => IntCC::Sgt,
+                    BinaryOp::Umin => IntCC::Ult,
+                    BinaryOp::Umax => IntCC::Ugt,
+                    _ => unreachable!(),
+                };
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.push_icmp(cc, a, b)?;
+                self.emit_op(op::SELECT);
+                self.emit_local_set(dst.lo);
+            }
+            BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv | BinaryOp::Fcopysign => {
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                let opc = match (ty, bop) {
+                    (Type::F32, BinaryOp::Fadd) => op::F32_ADD,
+                    (Type::F32, BinaryOp::Fsub) => op::F32_SUB,
+                    (Type::F32, BinaryOp::Fmul) => op::F32_MUL,
+                    (Type::F32, BinaryOp::Fdiv) => op::F32_DIV,
+                    (Type::F32, BinaryOp::Fcopysign) => op::F32_COPYSIGN,
+                    (Type::F64, BinaryOp::Fadd) => op::F64_ADD,
+                    (Type::F64, BinaryOp::Fsub) => op::F64_SUB,
+                    (Type::F64, BinaryOp::Fmul) => op::F64_MUL,
+                    (Type::F64, BinaryOp::Fdiv) => op::F64_DIV,
+                    (Type::F64, BinaryOp::Fcopysign) => op::F64_COPYSIGN,
+                    _ => return Err(CodegenError::Unsupported(format!("{bop:?} on {ty}"))),
+                };
+                self.emit_op(opc);
+                self.emit_local_set(dst.lo);
+            }
+            BinaryOp::Fmin | BinaryOp::Fmax => {
+                // IEEE minNum / maxNum (NaN-ignoring, matches Rust `f32::min` / `f64::max`):
+                // select(a, select(b, wasm_min(a, b), a != a), b != b)
+                let (ne_op, mm_op) = match (ty, bop) {
+                    (Type::F32, BinaryOp::Fmin) => (op::F32_NE, op::F32_MIN),
+                    (Type::F32, BinaryOp::Fmax) => (op::F32_NE, op::F32_MAX),
+                    (Type::F64, BinaryOp::Fmin) => (op::F64_NE, op::F64_MIN),
+                    (Type::F64, BinaryOp::Fmax) => (op::F64_NE, op::F64_MAX),
+                    _ => return Err(CodegenError::Unsupported(format!("{bop:?} on {ty}"))),
+                };
+                // Outer select: if b != b (b is NaN) -> a (or quiet(a) if a is also NaN, handled via mm_op(a,a)?)
+                // Actually: if both are NaN, `mm_op(a, a)` quiets sNaN; if only b is NaN, `a` is returned unchanged.
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(mm_op);
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sa.lo);
+                self.emit_op(ne_op);
+                self.emit_op(op::SELECT);
+                self.emit_local_get(sb.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(ne_op);
+                self.emit_op(op::SELECT);
+                self.emit_local_set(dst.lo);
+            }
+            BinaryOp::Sqdmulh | BinaryOp::Sqrdmulh | BinaryOp::Swizzle => {
+                return Err(CodegenError::Invalid(format!("vector-only op {bop:?} in scalar binary")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes high 64 bits of 64x64->128 product into `dst` (using scratch_i64 0..=5).
+    fn emit_mulhi64(&mut self, a: u32, b: u32, dst: u32, signed: bool) {
+        let al = self.scratch_i64(0);
+        let ah = self.scratch_i64(1);
+        let bl = self.scratch_i64(2);
+        let bh = self.scratch_i64(3);
+        let p1 = self.scratch_i64(4);
+        let p2 = self.scratch_i64(5);
+
+        // al = a & 0xffffffff; ah = a >>u 32
+        self.emit_local_get(a);
+        self.emit_i64_const(0xFFFF_FFFF);
+        self.emit_op(op::I64_AND);
+        self.emit_local_set(al);
+        self.emit_local_get(a);
+        self.emit_i64_const(32);
+        self.emit_op(op::I64_SHR_U);
+        self.emit_local_set(ah);
+
+        // bl = b & 0xffffffff; bh = b >>u 32
+        self.emit_local_get(b);
+        self.emit_i64_const(0xFFFF_FFFF);
+        self.emit_op(op::I64_AND);
+        self.emit_local_set(bl);
+        self.emit_local_get(b);
+        self.emit_i64_const(32);
+        self.emit_op(op::I64_SHR_U);
+        self.emit_local_set(bh);
+
+        // p1 = al * bh; p2 = ah * bl
+        self.emit_local_get(al);
+        self.emit_local_get(bh);
+        self.emit_op(op::I64_MUL);
+        self.emit_local_set(p1);
+        self.emit_local_get(ah);
+        self.emit_local_get(bl);
+        self.emit_op(op::I64_MUL);
+        self.emit_local_set(p2);
+
+        // mid = ((al * bl) >>u 32) + (p1 & 0xffffffff) + (p2 & 0xffffffff)
+        // umulhi = (ah * bh) + (p1 >>u 32) + (p2 >>u 32) + (mid >>u 32)
+        self.emit_local_get(ah);
+        self.emit_local_get(bh);
+        self.emit_op(op::I64_MUL);
+        self.emit_local_get(p1);
+        self.emit_i64_const(32);
+        self.emit_op(op::I64_SHR_U);
+        self.emit_op(op::I64_ADD);
+        self.emit_local_get(p2);
+        self.emit_i64_const(32);
+        self.emit_op(op::I64_SHR_U);
+        self.emit_op(op::I64_ADD);
+
+        // mid >>u 32
+        self.emit_local_get(al);
+        self.emit_local_get(bl);
+        self.emit_op(op::I64_MUL);
+        self.emit_i64_const(32);
+        self.emit_op(op::I64_SHR_U);
+        self.emit_local_get(p1);
+        self.emit_i64_const(0xFFFF_FFFF);
+        self.emit_op(op::I64_AND);
+        self.emit_op(op::I64_ADD);
+        self.emit_local_get(p2);
+        self.emit_i64_const(0xFFFF_FFFF);
+        self.emit_op(op::I64_AND);
+        self.emit_op(op::I64_ADD);
+        self.emit_i64_const(32);
+        self.emit_op(op::I64_SHR_U);
+        self.emit_op(op::I64_ADD);
+
+        if signed {
+            // smulhi = umulhi - ((a >>s 63) & b) - ((b >>s 63) & a)
+            self.emit_local_get(a);
+            self.emit_i64_const(63);
+            self.emit_op(op::I64_SHR_S);
+            self.emit_local_get(b);
+            self.emit_op(op::I64_AND);
+            self.emit_op(op::I64_SUB);
+
+            self.emit_local_get(b);
+            self.emit_i64_const(63);
+            self.emit_op(op::I64_SHR_S);
+            self.emit_local_get(a);
+            self.emit_op(op::I64_AND);
+            self.emit_op(op::I64_SUB);
+        }
+        self.emit_local_set(dst);
+    }
+
+    // ------------------------------------------------------------------ i128 binary ops
+
+    fn emit_binary_i128(&mut self, bop: BinaryOp, a: Value, b: Value, res: Value) -> Result<(), CodegenError> {
+        let sa = self.slot(a);
+        let sb = self.slot(b);
+        let dst = self.slot(res);
+
+        match bop {
+            BinaryOp::Iadd => {
+                // r_lo = a.lo + b.lo; carry = (r_lo <u a.lo); r_hi = a.hi + b.hi + carry
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_ADD);
+                self.emit_local_tee(dst.lo);
+                self.emit_local_get(sa.lo);
+                self.emit_op(op::I64_LT_U);
+                self.emit_op(op::I64_EXTEND_I32_U);
+                self.emit_local_get(sa.hi);
+                self.emit_local_get(sb.hi);
+                self.emit_op(op::I64_ADD);
+                self.emit_op(op::I64_ADD);
+                self.emit_local_set(dst.hi);
+            }
+            BinaryOp::Isub => {
+                // r_lo = a.lo - b.lo; borrow = (a.lo <u b.lo); r_hi = a.hi - b.hi - borrow
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_SUB);
+                self.emit_local_set(dst.lo);
+                self.emit_local_get(sa.hi);
+                self.emit_local_get(sb.hi);
+                self.emit_op(op::I64_SUB);
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_LT_U);
+                self.emit_op(op::I64_EXTEND_I32_U);
+                self.emit_op(op::I64_SUB);
+                self.emit_local_set(dst.hi);
+            }
+            BinaryOp::Imul => {
+                // r_lo = a.lo * b.lo; r_hi = umulhi64(a.lo, b.lo) + a.lo * b.hi + a.hi * b.lo
+                let hi_part = self.scratch_i64(6);
+                self.emit_mulhi64(sa.lo, sb.lo, hi_part, false);
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_MUL);
+                self.emit_local_set(dst.lo);
+
+                self.emit_local_get(hi_part);
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.hi);
+                self.emit_op(op::I64_MUL);
+                self.emit_op(op::I64_ADD);
+                self.emit_local_get(sa.hi);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_MUL);
+                self.emit_op(op::I64_ADD);
+                self.emit_local_set(dst.hi);
+            }
+            BinaryOp::Umulhi | BinaryOp::Smulhi => {
+                self.emit_mulhi128(sa, sb, dst, bop == BinaryOp::Smulhi);
+            }
+            BinaryOp::Sdiv => self.emit_libcall(LibCall::Divti3, &[a, b], res)?,
+            BinaryOp::Udiv => self.emit_libcall(LibCall::Udivti3, &[a, b], res)?,
+            BinaryOp::Srem => self.emit_libcall(LibCall::Modti3, &[a, b], res)?,
+            BinaryOp::Urem => self.emit_libcall(LibCall::Umodti3, &[a, b], res)?,
+            BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
+                let opc = match bop {
+                    BinaryOp::Band => op::I64_AND,
+                    BinaryOp::Bor => op::I64_OR,
+                    BinaryOp::Bxor => op::I64_XOR,
+                    _ => unreachable!(),
+                };
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(opc);
+                self.emit_local_set(dst.lo);
+                self.emit_local_get(sa.hi);
+                self.emit_local_get(sb.hi);
+                self.emit_op(opc);
+                self.emit_local_set(dst.hi);
+            }
+            BinaryOp::Ishl => {
+                self.emit_i128_shl(sa, sb.lo, dst);
+            }
+            BinaryOp::Ushr => {
+                self.emit_i128_shr(sa, sb.lo, dst, false);
+            }
+            BinaryOp::Sshr => {
+                self.emit_i128_shr(sa, sb.lo, dst, true);
+            }
+            BinaryOp::Rotl | BinaryOp::Rotr => {
+                let s = self.scratch_i64(7);
+                let inv = self.scratch_i64(8);
+                let t1 = LocalSlot { lo: self.scratch_i64(9), hi: self.scratch_i64(10) };
+                let t2 = LocalSlot { lo: self.scratch_i64(11), hi: self.scratch_i64(6) };
+                self.emit_local_get(sb.lo);
+                self.emit_i64_const(127);
+                self.emit_op(op::I64_AND);
+                self.emit_local_tee(s);
+                self.emit_i64_const(0);
+                self.emit_op(op::I64_EQ);
+                self.emit_if();
+                self.emit_local_get(sa.lo);
+                self.emit_local_set(dst.lo);
+                self.emit_local_get(sa.hi);
+                self.emit_local_set(dst.hi);
+                self.emit_else();
+                self.emit_i64_const(128);
+                self.emit_local_get(s);
+                self.emit_op(op::I64_SUB);
+                self.emit_local_set(inv);
+                if bop == BinaryOp::Rotl {
+                    self.emit_i128_shl(sa, s, t1);
+                    self.emit_i128_shr(sa, inv, t2, false);
+                } else {
+                    self.emit_i128_shr(sa, s, t1, false);
+                    self.emit_i128_shl(sa, inv, t2);
+                }
+                self.emit_local_get(t1.lo);
+                self.emit_local_get(t2.lo);
+                self.emit_op(op::I64_OR);
+                self.emit_local_set(dst.lo);
+                self.emit_local_get(t1.hi);
+                self.emit_local_get(t2.hi);
+                self.emit_op(op::I64_OR);
+                self.emit_local_set(dst.hi);
+                self.emit_end();
+            }
+            BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => {
+                let cc = match bop {
+                    BinaryOp::Smin => IntCC::Slt,
+                    BinaryOp::Smax => IntCC::Sgt,
+                    BinaryOp::Umin => IntCC::Ult,
+                    BinaryOp::Umax => IntCC::Ugt,
+                    _ => unreachable!(),
+                };
+                let c = self.scratch_i32(0);
+                self.push_icmp(cc, a, b)?;
+                self.emit_local_set(c);
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_local_get(c);
+                self.emit_op(op::SELECT);
+                self.emit_local_set(dst.lo);
+                self.emit_local_get(sa.hi);
+                self.emit_local_get(sb.hi);
+                self.emit_local_get(c);
+                self.emit_op(op::SELECT);
+                self.emit_local_set(dst.hi);
+            }
+            _ => return Err(CodegenError::Invalid(format!("{bop:?} on i128"))),
+        }
+        Ok(())
+    }
+
+    fn emit_i128_shl(&mut self, a: LocalSlot, shift_local: u32, dst: LocalSlot) {
+        let s = self.scratch_i64(0);
+        self.emit_local_get(shift_local);
+        self.emit_i64_const(127);
+        self.emit_op(op::I64_AND);
+        self.emit_local_tee(s);
+        self.emit_i64_const(0);
+        self.emit_op(op::I64_EQ);
+        self.emit_if();
+        self.emit_local_get(a.lo);
+        self.emit_local_set(dst.lo);
+        self.emit_local_get(a.hi);
+        self.emit_local_set(dst.hi);
+        self.emit_else();
+        self.emit_local_get(s);
+        self.emit_i64_const(64);
+        self.emit_op(op::I64_LT_U);
+        self.emit_if();
+        // 1..63: lo = a.lo << s; hi = (a.hi << s) | (a.lo >>u (64 - s))
+        self.emit_local_get(a.lo);
+        self.emit_local_get(s);
+        self.emit_op(op::I64_SHL);
+        self.emit_local_set(dst.lo);
+        self.emit_local_get(a.hi);
+        self.emit_local_get(s);
+        self.emit_op(op::I64_SHL);
+        self.emit_local_get(a.lo);
+        self.emit_i64_const(64);
+        self.emit_local_get(s);
+        self.emit_op(op::I64_SUB);
+        self.emit_op(op::I64_SHR_U);
+        self.emit_op(op::I64_OR);
+        self.emit_local_set(dst.hi);
+        self.emit_else();
+        // 64..127: lo = 0; hi = a.lo << (s - 64)
+        self.emit_i64_const(0);
+        self.emit_local_set(dst.lo);
+        self.emit_local_get(a.lo);
+        self.emit_local_get(s);
+        self.emit_i64_const(64);
+        self.emit_op(op::I64_SUB);
+        self.emit_op(op::I64_SHL);
+        self.emit_local_set(dst.hi);
+        self.emit_end();
+        self.emit_end();
+    }
+
+    fn emit_i128_shr(&mut self, a: LocalSlot, shift_local: u32, dst: LocalSlot, signed: bool) {
+        let s = self.scratch_i64(0);
+        let shr_hi = if signed { op::I64_SHR_S } else { op::I64_SHR_U };
+        self.emit_local_get(shift_local);
+        self.emit_i64_const(127);
+        self.emit_op(op::I64_AND);
+        self.emit_local_tee(s);
+        self.emit_i64_const(0);
+        self.emit_op(op::I64_EQ);
+        self.emit_if();
+        self.emit_local_get(a.lo);
+        self.emit_local_set(dst.lo);
+        self.emit_local_get(a.hi);
+        self.emit_local_set(dst.hi);
+        self.emit_else();
+        self.emit_local_get(s);
+        self.emit_i64_const(64);
+        self.emit_op(op::I64_LT_U);
+        self.emit_if();
+        // 1..63: lo = (a.lo >>u s) | (a.hi << (64 - s)); hi = a.hi >> s
+        self.emit_local_get(a.lo);
+        self.emit_local_get(s);
+        self.emit_op(op::I64_SHR_U);
+        self.emit_local_get(a.hi);
+        self.emit_i64_const(64);
+        self.emit_local_get(s);
+        self.emit_op(op::I64_SUB);
+        self.emit_op(op::I64_SHL);
+        self.emit_op(op::I64_OR);
+        self.emit_local_set(dst.lo);
+        self.emit_local_get(a.hi);
+        self.emit_local_get(s);
+        self.emit_op(shr_hi);
+        self.emit_local_set(dst.hi);
+        self.emit_else();
+        // 64..127: lo = a.hi >> (s - 64); hi = signed ? (a.hi >>s 63) : 0
+        self.emit_local_get(a.hi);
+        self.emit_local_get(s);
+        self.emit_i64_const(64);
+        self.emit_op(op::I64_SUB);
+        self.emit_op(shr_hi);
+        self.emit_local_set(dst.lo);
+        if signed {
+            self.emit_local_get(a.hi);
+            self.emit_i64_const(63);
+            self.emit_op(op::I64_SHR_S);
+        } else {
+            self.emit_i64_const(0);
+        }
+        self.emit_local_set(dst.hi);
+        self.emit_end();
+        self.emit_end();
+    }
+
+    /// Computes high 128 bits of 128x128->256 product into `dst`.
+    fn emit_mulhi128(&mut self, a: LocalSlot, b: LocalSlot, dst: LocalSlot, signed: bool) {
+        // Scratch slots 6..=11 hold the partial sums/carries while 0..=5 are used by emit_mulhi64.
+        let col1 = self.scratch_i64(6);
+        let c1 = self.scratch_i64(7);
+        let col2 = self.scratch_i64(8);
+        let c2 = self.scratch_i64(9);
+        let tmp = self.scratch_i64(10);
+        let p3_hi = self.scratch_i64(11);
+
+        // col1 = umulhi64(a.lo, b.lo)
+        self.emit_mulhi64(a.lo, b.lo, col1, false);
+        self.emit_i64_const(0);
+        self.emit_local_set(c1);
+
+        // add (a.lo * b.hi) into (col1, c1)
+        self.emit_local_get(a.lo);
+        self.emit_local_get(b.hi);
+        self.emit_op(op::I64_MUL);
+        self.emit_local_set(tmp);
+        self.emit_local_get(col1);
+        self.emit_local_get(tmp);
+        self.emit_op(op::I64_ADD);
+        self.emit_local_tee(col1);
+        self.emit_local_get(tmp);
+        self.emit_op(op::I64_LT_U);
+        self.emit_op(op::I64_EXTEND_I32_U);
+        self.emit_local_set(c1);
+
+        // add (a.hi * b.lo) into (col1, c1)
+        self.emit_local_get(a.hi);
+        self.emit_local_get(b.lo);
+        self.emit_op(op::I64_MUL);
+        self.emit_local_set(tmp);
+        self.emit_local_get(col1);
+        self.emit_local_get(tmp);
+        self.emit_op(op::I64_ADD);
+        self.emit_local_tee(col1);
+        self.emit_local_get(tmp);
+        self.emit_op(op::I64_LT_U);
+        self.emit_op(op::I64_EXTEND_I32_U);
+        self.emit_local_get(c1);
+        self.emit_op(op::I64_ADD);
+        self.emit_local_set(c1);
+
+        // col2 = umulhi64(a.lo, b.hi) + c1, track carry c2
+        self.emit_mulhi64(a.lo, b.hi, col2, false);
+        self.emit_local_get(col2);
+        self.emit_local_get(c1);
+        self.emit_op(op::I64_ADD);
+        self.emit_local_tee(col2);
+        self.emit_local_get(c1);
+        self.emit_op(op::I64_LT_U);
+        self.emit_op(op::I64_EXTEND_I32_U);
+        self.emit_local_set(c2);
+
+        // add umulhi64(a.hi, b.lo) into (col2, c2)
+        self.emit_mulhi64(a.hi, b.lo, tmp, false);
+        self.emit_local_get(col2);
+        self.emit_local_get(tmp);
+        self.emit_op(op::I64_ADD);
+        self.emit_local_tee(col2);
+        self.emit_local_get(tmp);
+        self.emit_op(op::I64_LT_U);
+        self.emit_op(op::I64_EXTEND_I32_U);
+        self.emit_local_get(c2);
+        self.emit_op(op::I64_ADD);
+        self.emit_local_set(c2);
+
+        // add (a.hi * b.hi) into (col2, c2)
+        self.emit_local_get(a.hi);
+        self.emit_local_get(b.hi);
+        self.emit_op(op::I64_MUL);
+        self.emit_local_set(tmp);
+        self.emit_local_get(col2);
+        self.emit_local_get(tmp);
+        self.emit_op(op::I64_ADD);
+        self.emit_local_tee(col2);
+        self.emit_local_get(tmp);
+        self.emit_op(op::I64_LT_U);
+        self.emit_op(op::I64_EXTEND_I32_U);
+        self.emit_local_get(c2);
+        self.emit_op(op::I64_ADD);
+        self.emit_local_set(c2);
+
+        // col3 = umulhi64(a.hi, b.hi) + c2
+        self.emit_mulhi64(a.hi, b.hi, p3_hi, false);
+        self.emit_local_get(p3_hi);
+        self.emit_local_get(c2);
+        self.emit_op(op::I64_ADD);
+        self.emit_local_set(p3_hi);
+
+        if signed {
+            // If a < 0: subtract b from (col2, p3_hi).
+            self.emit_local_get(a.hi);
+            self.emit_i64_const(0);
+            self.emit_op(op::I64_LT_S);
+            self.emit_if();
+            // borrow = col2 <u b.lo
+            self.emit_local_get(col2);
+            self.emit_local_get(b.lo);
+            self.emit_op(op::I64_LT_U);
+            self.emit_op(op::I64_EXTEND_I32_U);
+            self.emit_local_set(tmp);
+            self.emit_local_get(col2);
+            self.emit_local_get(b.lo);
+            self.emit_op(op::I64_SUB);
+            self.emit_local_set(col2);
+            self.emit_local_get(p3_hi);
+            self.emit_local_get(b.hi);
+            self.emit_op(op::I64_SUB);
+            self.emit_local_get(tmp);
+            self.emit_op(op::I64_SUB);
+            self.emit_local_set(p3_hi);
+            self.emit_end();
+
+            // If b < 0: subtract a from (col2, p3_hi).
+            self.emit_local_get(b.hi);
+            self.emit_i64_const(0);
+            self.emit_op(op::I64_LT_S);
+            self.emit_if();
+            self.emit_local_get(col2);
+            self.emit_local_get(a.lo);
+            self.emit_op(op::I64_LT_U);
+            self.emit_op(op::I64_EXTEND_I32_U);
+            self.emit_local_set(tmp);
+            self.emit_local_get(col2);
+            self.emit_local_get(a.lo);
+            self.emit_op(op::I64_SUB);
+            self.emit_local_set(col2);
+            self.emit_local_get(p3_hi);
+            self.emit_local_get(a.hi);
+            self.emit_op(op::I64_SUB);
+            self.emit_local_get(tmp);
+            self.emit_op(op::I64_SUB);
+            self.emit_local_set(p3_hi);
+            self.emit_end();
+        }
+
+        self.emit_local_get(col2);
+        self.emit_local_set(dst.lo);
+        self.emit_local_get(p3_hi);
+        self.emit_local_set(dst.hi);
+    }
+
+    // ------------------------------------------------------------------ overflow ops
+
+    fn emit_overflow(
+        &mut self,
+        oop: OverflowOp,
+        a: Value,
+        b: Value,
+        val_res: Value,
+        ovf_res: Value,
+    ) -> Result<(), CodegenError> {
+        let ty = self.val_ty(val_res);
+        let sa = self.slot(a);
+        let sb = self.slot(b);
+        let dv = self.slot(val_res);
+        let dovf = self.slot(ovf_res);
+
+        match (oop, ty) {
+            (OverflowOp::Uadd, Type::I8 | Type::I16) => {
+                let mask = ty.mask() as i32;
+                self.push_zext_i32(a);
+                self.push_zext_i32(b);
+                self.emit_op(op::I32_ADD);
+                self.emit_local_tee(dv.lo);
+                self.emit_i32_const(mask);
+                self.emit_op(op::I32_GT_U);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Uadd, Type::I32) => {
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I32_ADD);
+                self.emit_local_tee(dv.lo);
+                self.emit_local_get(sa.lo);
+                self.emit_op(op::I32_LT_U);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Uadd, Type::I64) => {
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_ADD);
+                self.emit_local_tee(dv.lo);
+                self.emit_local_get(sa.lo);
+                self.emit_op(op::I64_LT_U);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Uadd, Type::I128) => {
+                let c0 = self.scratch_i64(0);
+                let t = self.scratch_i64(1);
+                // r_lo = a.lo + b.lo; c0 = (r_lo <u a.lo)
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_ADD);
+                self.emit_local_tee(dv.lo);
+                self.emit_local_get(sa.lo);
+                self.emit_op(op::I64_LT_U);
+                self.emit_op(op::I64_EXTEND_I32_U);
+                self.emit_local_set(c0);
+                // t = a.hi + b.hi; c1 = (t <u a.hi)
+                self.emit_local_get(sa.hi);
+                self.emit_local_get(sb.hi);
+                self.emit_op(op::I64_ADD);
+                self.emit_local_tee(t);
+                self.emit_local_get(sa.hi);
+                self.emit_op(op::I64_LT_U);
+                // r_hi = t + c0; c2 = (r_hi <u t)
+                self.emit_local_get(t);
+                self.emit_local_get(c0);
+                self.emit_op(op::I64_ADD);
+                self.emit_local_tee(dv.hi);
+                self.emit_local_get(t);
+                self.emit_op(op::I64_LT_U);
+                self.emit_op(op::I32_OR);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Usub, Type::I8 | Type::I16) => {
+                let ax = self.scratch_i32(0);
+                let bx = self.scratch_i32(1);
+                self.push_zext_i32(a);
+                self.emit_local_set(ax);
+                self.push_zext_i32(b);
+                self.emit_local_set(bx);
+                self.emit_local_get(ax);
+                self.emit_local_get(bx);
+                self.emit_op(op::I32_SUB);
+                self.emit_local_set(dv.lo);
+                self.emit_local_get(ax);
+                self.emit_local_get(bx);
+                self.emit_op(op::I32_LT_U);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Usub, Type::I32) => {
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I32_SUB);
+                self.emit_local_set(dv.lo);
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I32_LT_U);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Usub, Type::I64) => {
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_SUB);
+                self.emit_local_set(dv.lo);
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_LT_U);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Usub, Type::I128) => {
+                let b0 = self.scratch_i32(0);
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_SUB);
+                self.emit_local_set(dv.lo);
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_LT_U);
+                self.emit_local_set(b0);
+                self.emit_local_get(sa.hi);
+                self.emit_local_get(sb.hi);
+                self.emit_op(op::I64_SUB);
+                self.emit_local_get(b0);
+                self.emit_op(op::I64_EXTEND_I32_U);
+                self.emit_op(op::I64_SUB);
+                self.emit_local_set(dv.hi);
+                // ovf = (a.hi <u b.hi) | ((a.hi == b.hi) & b0)
+                self.emit_local_get(sa.hi);
+                self.emit_local_get(sb.hi);
+                self.emit_op(op::I64_LT_U);
+                self.emit_local_get(sa.hi);
+                self.emit_local_get(sb.hi);
+                self.emit_op(op::I64_EQ);
+                self.emit_local_get(b0);
+                self.emit_op(op::I32_AND);
+                self.emit_op(op::I32_OR);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Sadd, Type::I8 | Type::I16) => {
+                let sum = self.scratch_i32(0);
+                self.push_sext_i32(a);
+                self.push_sext_i32(b);
+                self.emit_op(op::I32_ADD);
+                self.emit_local_tee(sum);
+                self.emit_local_set(dv.lo);
+                self.emit_local_get(sum);
+                self.emit_op(if ty == Type::I8 { op::I32_EXTEND8_S } else { op::I32_EXTEND16_S });
+                self.emit_local_get(sum);
+                self.emit_op(op::I32_NE);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Sadd, Type::I32) => {
+                // r = a + b; ovf = ((r ^ a) & (r ^ b)) <s 0
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I32_ADD);
+                self.emit_local_set(dv.lo);
+                self.emit_local_get(dv.lo);
+                self.emit_local_get(sa.lo);
+                self.emit_op(op::I32_XOR);
+                self.emit_local_get(dv.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I32_XOR);
+                self.emit_op(op::I32_AND);
+                self.emit_i32_const(0);
+                self.emit_op(op::I32_LT_S);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Sadd, Type::I64) => {
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_ADD);
+                self.emit_local_set(dv.lo);
+                self.emit_local_get(dv.lo);
+                self.emit_local_get(sa.lo);
+                self.emit_op(op::I64_XOR);
+                self.emit_local_get(dv.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_XOR);
+                self.emit_op(op::I64_AND);
+                self.emit_i64_const(0);
+                self.emit_op(op::I64_LT_S);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Sadd, Type::I128) => {
+                self.emit_binary_i128(BinaryOp::Iadd, a, b, val_res)?;
+                self.emit_local_get(dv.hi);
+                self.emit_local_get(sa.hi);
+                self.emit_op(op::I64_XOR);
+                self.emit_local_get(dv.hi);
+                self.emit_local_get(sb.hi);
+                self.emit_op(op::I64_XOR);
+                self.emit_op(op::I64_AND);
+                self.emit_i64_const(0);
+                self.emit_op(op::I64_LT_S);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Ssub, Type::I8 | Type::I16) => {
+                let diff = self.scratch_i32(0);
+                self.push_sext_i32(a);
+                self.push_sext_i32(b);
+                self.emit_op(op::I32_SUB);
+                self.emit_local_tee(diff);
+                self.emit_local_set(dv.lo);
+                self.emit_local_get(diff);
+                self.emit_op(if ty == Type::I8 { op::I32_EXTEND8_S } else { op::I32_EXTEND16_S });
+                self.emit_local_get(diff);
+                self.emit_op(op::I32_NE);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Ssub, Type::I32) => {
+                // r = a - b; ovf = ((a ^ b) & (a ^ r)) <s 0
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I32_SUB);
+                self.emit_local_set(dv.lo);
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I32_XOR);
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(dv.lo);
+                self.emit_op(op::I32_XOR);
+                self.emit_op(op::I32_AND);
+                self.emit_i32_const(0);
+                self.emit_op(op::I32_LT_S);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Ssub, Type::I64) => {
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_SUB);
+                self.emit_local_set(dv.lo);
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_XOR);
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(dv.lo);
+                self.emit_op(op::I64_XOR);
+                self.emit_op(op::I64_AND);
+                self.emit_i64_const(0);
+                self.emit_op(op::I64_LT_S);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Ssub, Type::I128) => {
+                self.emit_binary_i128(BinaryOp::Isub, a, b, val_res)?;
+                self.emit_local_get(sa.hi);
+                self.emit_local_get(sb.hi);
+                self.emit_op(op::I64_XOR);
+                self.emit_local_get(sa.hi);
+                self.emit_local_get(dv.hi);
+                self.emit_op(op::I64_XOR);
+                self.emit_op(op::I64_AND);
+                self.emit_i64_const(0);
+                self.emit_op(op::I64_LT_S);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Umul, Type::I8 | Type::I16) => {
+                let mask = ty.mask() as i32;
+                self.push_zext_i32(a);
+                self.push_zext_i32(b);
+                self.emit_op(op::I32_MUL);
+                self.emit_local_tee(dv.lo);
+                self.emit_i32_const(mask);
+                self.emit_op(op::I32_GT_U);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Umul, Type::I32) => {
+                let prod = self.scratch_i64(0);
+                self.emit_local_get(sa.lo);
+                self.emit_op(op::I64_EXTEND_I32_U);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_EXTEND_I32_U);
+                self.emit_op(op::I64_MUL);
+                self.emit_local_tee(prod);
+                self.emit_op(op::I32_WRAP_I64);
+                self.emit_local_set(dv.lo);
+                self.emit_local_get(prod);
+                self.emit_i64_const(32);
+                self.emit_op(op::I64_SHR_U);
+                self.emit_i64_const(0);
+                self.emit_op(op::I64_NE);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Umul, Type::I64) => {
+                let hi = self.scratch_i64(6);
+                self.emit_mulhi64(sa.lo, sb.lo, hi, false);
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_MUL);
+                self.emit_local_set(dv.lo);
+                self.emit_local_get(hi);
+                self.emit_i64_const(0);
+                self.emit_op(op::I64_NE);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Umul, Type::I128) => {
+                let hi_lo = self.alloc_local(ValType::I64);
+                let hi_hi = self.alloc_local(ValType::I64);
+                self.emit_mulhi128(sa, sb, LocalSlot { lo: hi_lo, hi: hi_hi }, false);
+                self.emit_binary_i128(BinaryOp::Imul, a, b, val_res)?;
+                self.emit_local_get(hi_lo);
+                self.emit_local_get(hi_hi);
+                self.emit_op(op::I64_OR);
+                self.emit_i64_const(0);
+                self.emit_op(op::I64_NE);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Smul, Type::I8 | Type::I16) => {
+                let prod = self.scratch_i32(0);
+                self.push_sext_i32(a);
+                self.push_sext_i32(b);
+                self.emit_op(op::I32_MUL);
+                self.emit_local_tee(prod);
+                self.emit_local_set(dv.lo);
+                self.emit_local_get(prod);
+                self.emit_op(if ty == Type::I8 { op::I32_EXTEND8_S } else { op::I32_EXTEND16_S });
+                self.emit_local_get(prod);
+                self.emit_op(op::I32_NE);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Smul, Type::I32) => {
+                let prod = self.scratch_i64(0);
+                self.emit_local_get(sa.lo);
+                self.emit_op(op::I64_EXTEND_I32_S);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_EXTEND_I32_S);
+                self.emit_op(op::I64_MUL);
+                self.emit_local_tee(prod);
+                self.emit_op(op::I32_WRAP_I64);
+                self.emit_local_tee(dv.lo);
+                self.emit_op(op::I64_EXTEND_I32_S);
+                self.emit_local_get(prod);
+                self.emit_op(op::I64_NE);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Smul, Type::I64) => {
+                let hi = self.scratch_i64(6);
+                self.emit_mulhi64(sa.lo, sb.lo, hi, true);
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(op::I64_MUL);
+                self.emit_local_tee(dv.lo);
+                self.emit_i64_const(63);
+                self.emit_op(op::I64_SHR_S);
+                self.emit_local_get(hi);
+                self.emit_op(op::I64_NE);
+                self.emit_local_set(dovf.lo);
+            }
+            (OverflowOp::Smul, Type::I128) => {
+                let hi_lo = self.alloc_local(ValType::I64);
+                let hi_hi = self.alloc_local(ValType::I64);
+                let sign = self.scratch_i64(0);
+                self.emit_mulhi128(sa, sb, LocalSlot { lo: hi_lo, hi: hi_hi }, true);
+                self.emit_binary_i128(BinaryOp::Imul, a, b, val_res)?;
+                self.emit_local_get(dv.hi);
+                self.emit_i64_const(63);
+                self.emit_op(op::I64_SHR_S);
+                self.emit_local_tee(sign);
+                self.emit_local_get(hi_lo);
+                self.emit_op(op::I64_NE);
+                self.emit_local_get(sign);
+                self.emit_local_get(hi_hi);
+                self.emit_op(op::I64_NE);
+                self.emit_op(op::I32_OR);
+                self.emit_local_set(dovf.lo);
+            }
+            _ => return Err(CodegenError::Invalid(format!("overflow {oop:?} on {ty}"))),
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ comparisons
+
+    fn emit_icmp(&mut self, cc: IntCC, a: Value, b: Value, res: Value) -> Result<(), CodegenError> {
+        let dst = self.slot(res);
+        self.push_icmp(cc, a, b)?;
+        self.emit_local_set(dst.lo);
+        Ok(())
+    }
+
+    fn push_icmp(&mut self, cc: IntCC, a: Value, b: Value) -> Result<(), CodegenError> {
+        let ty = self.val_ty(a);
+        let sa = self.slot(a);
+        let sb = self.slot(b);
+        match ty {
+            Type::I8 | Type::I16 | Type::I32 => {
+                if cc.is_signed() {
+                    self.push_sext_i32(a);
+                    self.push_sext_i32(b);
+                } else {
+                    self.push_zext_i32(a);
+                    self.push_zext_i32(b);
+                }
+                let opc = match cc {
+                    IntCC::Eq => op::I32_EQ,
+                    IntCC::Ne => op::I32_NE,
+                    IntCC::Slt => op::I32_LT_S,
+                    IntCC::Sle => op::I32_LE_S,
+                    IntCC::Sgt => op::I32_GT_S,
+                    IntCC::Sge => op::I32_GE_S,
+                    IntCC::Ult => op::I32_LT_U,
+                    IntCC::Ule => op::I32_LE_U,
+                    IntCC::Ugt => op::I32_GT_U,
+                    IntCC::Uge => op::I32_GE_U,
+                };
+                self.emit_op(opc);
+            }
+            Type::I64 => {
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                let opc = match cc {
+                    IntCC::Eq => op::I64_EQ,
+                    IntCC::Ne => op::I64_NE,
+                    IntCC::Slt => op::I64_LT_S,
+                    IntCC::Sle => op::I64_LE_S,
+                    IntCC::Sgt => op::I64_GT_S,
+                    IntCC::Sge => op::I64_GE_S,
+                    IntCC::Ult => op::I64_LT_U,
+                    IntCC::Ule => op::I64_LE_U,
+                    IntCC::Ugt => op::I64_GT_U,
+                    IntCC::Uge => op::I64_GE_U,
+                };
+                self.emit_op(opc);
+            }
+            Type::I128 => match cc {
+                IntCC::Eq => {
+                    self.emit_local_get(sa.lo);
+                    self.emit_local_get(sb.lo);
+                    self.emit_op(op::I64_EQ);
+                    self.emit_local_get(sa.hi);
+                    self.emit_local_get(sb.hi);
+                    self.emit_op(op::I64_EQ);
+                    self.emit_op(op::I32_AND);
+                }
+                IntCC::Ne => {
+                    self.emit_local_get(sa.lo);
+                    self.emit_local_get(sb.lo);
+                    self.emit_op(op::I64_NE);
+                    self.emit_local_get(sa.hi);
+                    self.emit_local_get(sb.hi);
+                    self.emit_op(op::I64_NE);
+                    self.emit_op(op::I32_OR);
+                }
+                _ => {
+                    let (hi_op, lo_op) = match cc {
+                        IntCC::Slt => (op::I64_LT_S, op::I64_LT_U),
+                        IntCC::Sle => (op::I64_LT_S, op::I64_LE_U),
+                        IntCC::Sgt => (op::I64_GT_S, op::I64_GT_U),
+                        IntCC::Sge => (op::I64_GT_S, op::I64_GE_U),
+                        IntCC::Ult => (op::I64_LT_U, op::I64_LT_U),
+                        IntCC::Ule => (op::I64_LT_U, op::I64_LE_U),
+                        IntCC::Ugt => (op::I64_GT_U, op::I64_GT_U),
+                        IntCC::Uge => (op::I64_GT_U, op::I64_GE_U),
+                        IntCC::Eq | IntCC::Ne => unreachable!(),
+                    };
+                    // select(lo_cmp(a.lo, b.lo), hi_cmp(a.hi, b.hi), a.hi == b.hi)
+                    self.emit_local_get(sa.lo);
+                    self.emit_local_get(sb.lo);
+                    self.emit_op(lo_op);
+                    self.emit_local_get(sa.hi);
+                    self.emit_local_get(sb.hi);
+                    self.emit_op(hi_op);
+                    self.emit_local_get(sa.hi);
+                    self.emit_local_get(sb.hi);
+                    self.emit_op(op::I64_EQ);
+                    self.emit_op(op::SELECT);
+                }
+            },
+            _ => return Err(CodegenError::Invalid(format!("icmp on {ty}"))),
+        }
+        Ok(())
+    }
+
+    fn emit_fcmp(&mut self, cc: FloatCC, a: Value, b: Value, res: Value) -> Result<(), CodegenError> {
+        let ty = self.val_ty(a);
+        let sa = self.slot(a);
+        let sb = self.slot(b);
+        let dst = self.slot(res);
+        match cc {
+            FloatCC::Ord => {
+                let eq = if ty == Type::F32 { op::F32_EQ } else { op::F64_EQ };
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sa.lo);
+                self.emit_op(eq);
+                self.emit_local_get(sb.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(eq);
+                self.emit_op(op::I32_AND);
+            }
+            FloatCC::Uno => {
+                let ne = if ty == Type::F32 { op::F32_NE } else { op::F64_NE };
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sa.lo);
+                self.emit_op(ne);
+                self.emit_local_get(sb.lo);
+                self.emit_local_get(sb.lo);
+                self.emit_op(ne);
+                self.emit_op(op::I32_OR);
+            }
+            _ => {
+                self.emit_local_get(sa.lo);
+                self.emit_local_get(sb.lo);
+                let opc = match (ty, cc) {
+                    (Type::F32, FloatCC::Eq) => op::F32_EQ,
+                    (Type::F32, FloatCC::Ne) => op::F32_NE,
+                    (Type::F32, FloatCC::Lt) => op::F32_LT,
+                    (Type::F32, FloatCC::Le) => op::F32_LE,
+                    (Type::F32, FloatCC::Gt) => op::F32_GT,
+                    (Type::F32, FloatCC::Ge) => op::F32_GE,
+                    (Type::F64, FloatCC::Eq) => op::F64_EQ,
+                    (Type::F64, FloatCC::Ne) => op::F64_NE,
+                    (Type::F64, FloatCC::Lt) => op::F64_LT,
+                    (Type::F64, FloatCC::Le) => op::F64_LE,
+                    (Type::F64, FloatCC::Gt) => op::F64_GT,
+                    (Type::F64, FloatCC::Ge) => op::F64_GE,
+                    _ => return Err(CodegenError::Unsupported(format!("fcmp {cc:?} on {ty}"))),
+                };
+                self.emit_op(opc);
+            }
+        }
+        self.emit_local_set(dst.lo);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ atomics (single-threaded wasm32)
+
+    fn emit_atomic_rmw(
+        &mut self,
+        rmw_op: AtomicRmwOp,
+        ty: Type,
+        addr: Value,
+        value: Value,
+        res: Value,
+    ) -> Result<(), CodegenError> {
+        // Load old value into `res`, compute new value, store back to `addr`.
+        self.emit_load(ty, MemFlags::ALIGNED, addr, 0, res)?;
+        let old = self.slot(res);
+        let val = self.slot(value);
+        let addr_loc = self.slot(addr).lo;
+
+        if ty == Type::I128 {
+            let new_lo = self.alloc_local(ValType::I64);
+            let new_hi = self.alloc_local(ValType::I64);
+            let new_slot = LocalSlot { lo: new_lo, hi: new_hi };
+            match rmw_op {
+                AtomicRmwOp::Xchg => {
+                    self.emit_local_get(val.lo);
+                    self.emit_local_set(new_lo);
+                    self.emit_local_get(val.hi);
+                    self.emit_local_set(new_hi);
+                }
+                AtomicRmwOp::Add => {
+                    self.emit_local_get(old.lo);
+                    self.emit_local_get(val.lo);
+                    self.emit_op(op::I64_ADD);
+                    self.emit_local_tee(new_lo);
+                    self.emit_local_get(old.lo);
+                    self.emit_op(op::I64_LT_U);
+                    self.emit_op(op::I64_EXTEND_I32_U);
+                    self.emit_local_get(old.hi);
+                    self.emit_local_get(val.hi);
+                    self.emit_op(op::I64_ADD);
+                    self.emit_op(op::I64_ADD);
+                    self.emit_local_set(new_hi);
+                }
+                AtomicRmwOp::Sub => {
+                    self.emit_local_get(old.lo);
+                    self.emit_local_get(val.lo);
+                    self.emit_op(op::I64_SUB);
+                    self.emit_local_set(new_lo);
+                    self.emit_local_get(old.hi);
+                    self.emit_local_get(val.hi);
+                    self.emit_op(op::I64_SUB);
+                    self.emit_local_get(old.lo);
+                    self.emit_local_get(val.lo);
+                    self.emit_op(op::I64_LT_U);
+                    self.emit_op(op::I64_EXTEND_I32_U);
+                    self.emit_op(op::I64_SUB);
+                    self.emit_local_set(new_hi);
+                }
+                AtomicRmwOp::And | AtomicRmwOp::Or | AtomicRmwOp::Xor | AtomicRmwOp::Nand => {
+                    let opc = match rmw_op {
+                        AtomicRmwOp::And | AtomicRmwOp::Nand => op::I64_AND,
+                        AtomicRmwOp::Or => op::I64_OR,
+                        AtomicRmwOp::Xor => op::I64_XOR,
+                        _ => unreachable!(),
+                    };
+                    self.emit_local_get(old.lo);
+                    self.emit_local_get(val.lo);
+                    self.emit_op(opc);
+                    if rmw_op == AtomicRmwOp::Nand {
+                        self.emit_i64_const(-1);
+                        self.emit_op(op::I64_XOR);
+                    }
+                    self.emit_local_set(new_lo);
+                    self.emit_local_get(old.hi);
+                    self.emit_local_get(val.hi);
+                    self.emit_op(opc);
+                    if rmw_op == AtomicRmwOp::Nand {
+                        self.emit_i64_const(-1);
+                        self.emit_op(op::I64_XOR);
+                    }
+                    self.emit_local_set(new_hi);
+                }
+                AtomicRmwOp::Smin | AtomicRmwOp::Smax | AtomicRmwOp::Umin | AtomicRmwOp::Umax => {
+                    let cc = match rmw_op {
+                        AtomicRmwOp::Smin => IntCC::Slt,
+                        AtomicRmwOp::Smax => IntCC::Sgt,
+                        AtomicRmwOp::Umin => IntCC::Ult,
+                        AtomicRmwOp::Umax => IntCC::Ugt,
+                        _ => unreachable!(),
+                    };
+                    let c = self.scratch_i32(0);
+                    self.push_icmp(cc, res, value)?;
+                    self.emit_local_set(c);
+                    self.emit_local_get(old.lo);
+                    self.emit_local_get(val.lo);
+                    self.emit_local_get(c);
+                    self.emit_op(op::SELECT);
+                    self.emit_local_set(new_lo);
+                    self.emit_local_get(old.hi);
+                    self.emit_local_get(val.hi);
+                    self.emit_local_get(c);
+                    self.emit_op(op::SELECT);
+                    self.emit_local_set(new_hi);
+                }
+            }
+            self.emit_store_slot_at_local(addr_loc, 0, ty, new_slot, MemFlags::ALIGNED)?;
+            return Ok(());
+        }
+
+        let new_loc = if ty == Type::I64 { self.scratch_i64(0) } else { self.scratch_i32(0) };
+        match rmw_op {
+            AtomicRmwOp::Xchg => {
+                self.emit_local_get(val.lo);
+            }
+            AtomicRmwOp::Add | AtomicRmwOp::Sub | AtomicRmwOp::And | AtomicRmwOp::Or | AtomicRmwOp::Xor | AtomicRmwOp::Nand => {
+                self.emit_local_get(old.lo);
+                self.emit_local_get(val.lo);
+                let opc = match (ty == Type::I64, rmw_op) {
+                    (false, AtomicRmwOp::Add) => op::I32_ADD,
+                    (false, AtomicRmwOp::Sub) => op::I32_SUB,
+                    (false, AtomicRmwOp::And | AtomicRmwOp::Nand) => op::I32_AND,
+                    (false, AtomicRmwOp::Or) => op::I32_OR,
+                    (false, AtomicRmwOp::Xor) => op::I32_XOR,
+                    (true, AtomicRmwOp::Add) => op::I64_ADD,
+                    (true, AtomicRmwOp::Sub) => op::I64_SUB,
+                    (true, AtomicRmwOp::And | AtomicRmwOp::Nand) => op::I64_AND,
+                    (true, AtomicRmwOp::Or) => op::I64_OR,
+                    (true, AtomicRmwOp::Xor) => op::I64_XOR,
+                    _ => unreachable!(),
+                };
+                self.emit_op(opc);
+                if rmw_op == AtomicRmwOp::Nand {
+                    if ty == Type::I64 {
+                        self.emit_i64_const(-1);
+                        self.emit_op(op::I64_XOR);
+                    } else {
+                        self.emit_i32_const(-1);
+                        self.emit_op(op::I32_XOR);
+                    }
+                }
+            }
+            AtomicRmwOp::Smin | AtomicRmwOp::Smax | AtomicRmwOp::Umin | AtomicRmwOp::Umax => {
+                let cc = match rmw_op {
+                    AtomicRmwOp::Smin => IntCC::Slt,
+                    AtomicRmwOp::Smax => IntCC::Sgt,
+                    AtomicRmwOp::Umin => IntCC::Ult,
+                    AtomicRmwOp::Umax => IntCC::Ugt,
+                    _ => unreachable!(),
+                };
+                self.emit_local_get(old.lo);
+                self.emit_local_get(val.lo);
+                self.push_icmp(cc, res, value)?;
+                self.emit_op(op::SELECT);
+            }
+        }
+        self.emit_local_set(new_loc);
+        self.emit_store_slot_at_local(addr_loc, 0, ty, LocalSlot { lo: new_loc, hi: u32::MAX }, MemFlags::ALIGNED)?;
+        Ok(())
+    }
+
+    fn emit_atomic_cas(
+        &mut self,
+        ty: Type,
+        addr: Value,
+        expected: Value,
+        replacement: Value,
+        res: Value,
+    ) -> Result<(), CodegenError> {
+        self.emit_load(ty, MemFlags::ALIGNED, addr, 0, res)?;
+        self.push_icmp(IntCC::Eq, res, expected)?;
+        self.emit_if();
+        self.emit_store(MemFlags::ALIGNED, replacement, addr, 0)?;
+        self.emit_end();
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ SIMD128 (v128) ops
+
+    fn emit_vunary(&mut self, uop: UnaryOp, shape: VecShape, arg: Value, res: Value) -> Result<(), CodegenError> {
+        let src = self.slot(arg);
+        let dst = self.slot(res);
+        self.emit_local_get(src.lo);
+        let subop: u32 = match (shape, uop) {
+            (_, UnaryOp::Bnot) => op::FD_V128_NOT,
+            (VecShape::I8x16, UnaryOp::Ineg) => 97,
+            (VecShape::I8x16, UnaryOp::Popcnt) => 98,
+            (VecShape::I16x8, UnaryOp::Ineg) => 129,
+            (VecShape::I32x4, UnaryOp::Ineg) => 161,
+            (VecShape::I64x2, UnaryOp::Ineg) => 193,
+            (VecShape::F32x4, UnaryOp::Fabs) => 224,
+            (VecShape::F32x4, UnaryOp::Fneg) => 225,
+            (VecShape::F32x4, UnaryOp::Sqrt) => 227,
+            (VecShape::F32x4, UnaryOp::Ceil) => 103,
+            (VecShape::F32x4, UnaryOp::Floor) => 104,
+            (VecShape::F32x4, UnaryOp::FTrunc) => 105,
+            (VecShape::F32x4, UnaryOp::Nearest) => 106,
+            (VecShape::F64x2, UnaryOp::Fabs) => 236,
+            (VecShape::F64x2, UnaryOp::Fneg) => 237,
+            (VecShape::F64x2, UnaryOp::Sqrt) => 239,
+            (VecShape::F64x2, UnaryOp::Ceil) => 116,
+            (VecShape::F64x2, UnaryOp::Floor) => 117,
+            (VecShape::F64x2, UnaryOp::FTrunc) => 122,
+            (VecShape::F64x2, UnaryOp::Nearest) => 148,
+            (VecShape::F32x4, UnaryOp::SToF) => 250,
+            (VecShape::F32x4, UnaryOp::UToF) => 251,
+            (VecShape::I32x4, UnaryOp::FToSSat) => 248,
+            (VecShape::I32x4, UnaryOp::FToUSat) => 249,
+            _ => return Err(CodegenError::Unsupported(format!("vunary {uop:?} on {shape}"))),
+        };
+        self.emit_fd(subop);
+        self.emit_local_set(dst.lo);
+        Ok(())
+    }
+
+    fn emit_vbinary(&mut self, bop: BinaryOp, shape: VecShape, a: Value, b: Value, res: Value) -> Result<(), CodegenError> {
+        let sa = self.slot(a);
+        let sb = self.slot(b);
+        let dst = self.slot(res);
+        self.emit_local_get(sa.lo);
+        self.emit_local_get(sb.lo);
+        let subop: u32 = match (shape, bop) {
+            (_, BinaryOp::Band) => op::FD_V128_AND,
+            (_, BinaryOp::Bor) => op::FD_V128_OR,
+            (_, BinaryOp::Bxor) => op::FD_V128_XOR,
+            (VecShape::I8x16, BinaryOp::Swizzle) => op::FD_I8X16_SWIZZLE,
+            (VecShape::I8x16, BinaryOp::Iadd) => 110,
+            (VecShape::I8x16, BinaryOp::Isub) => 113,
+            (VecShape::I8x16, BinaryOp::Smin) => 118,
+            (VecShape::I8x16, BinaryOp::Umin) => 119,
+            (VecShape::I8x16, BinaryOp::Smax) => 120,
+            (VecShape::I8x16, BinaryOp::Umax) => 121,
+            (VecShape::I16x8, BinaryOp::Iadd) => 142,
+            (VecShape::I16x8, BinaryOp::Isub) => 145,
+            (VecShape::I16x8, BinaryOp::Imul) => 149,
+            (VecShape::I16x8, BinaryOp::Smin) => 150,
+            (VecShape::I16x8, BinaryOp::Umin) => 151,
+            (VecShape::I16x8, BinaryOp::Smax) => 152,
+            (VecShape::I16x8, BinaryOp::Umax) => 153,
+            (VecShape::I16x8, BinaryOp::Sqrdmulh) => 130,
+            (VecShape::I32x4, BinaryOp::Iadd) => 174,
+            (VecShape::I32x4, BinaryOp::Isub) => 177,
+            (VecShape::I32x4, BinaryOp::Imul) => 181,
+            (VecShape::I32x4, BinaryOp::Smin) => 182,
+            (VecShape::I32x4, BinaryOp::Umin) => 183,
+            (VecShape::I32x4, BinaryOp::Smax) => 184,
+            (VecShape::I32x4, BinaryOp::Umax) => 185,
+            (VecShape::I64x2, BinaryOp::Iadd) => 206,
+            (VecShape::I64x2, BinaryOp::Isub) => 209,
+            (VecShape::I64x2, BinaryOp::Imul) => 213,
+            (VecShape::F32x4, BinaryOp::Fadd) => 228,
+            (VecShape::F32x4, BinaryOp::Fsub) => 229,
+            (VecShape::F32x4, BinaryOp::Fmul) => 230,
+            (VecShape::F32x4, BinaryOp::Fdiv) => 231,
+            (VecShape::F32x4, BinaryOp::Fmin) => 234, // pmin
+            (VecShape::F32x4, BinaryOp::Fmax) => 235, // pmax
+            (VecShape::F64x2, BinaryOp::Fadd) => 240,
+            (VecShape::F64x2, BinaryOp::Fsub) => 241,
+            (VecShape::F64x2, BinaryOp::Fmul) => 242,
+            (VecShape::F64x2, BinaryOp::Fdiv) => 243,
+            (VecShape::F64x2, BinaryOp::Fmin) => 246, // pmin
+            (VecShape::F64x2, BinaryOp::Fmax) => 247, // pmax
+            _ => return Err(CodegenError::Unsupported(format!("vbinary {bop:?} on {shape}"))),
+        };
+        self.emit_fd(subop);
+        self.emit_local_set(dst.lo);
+        Ok(())
+    }
+
+    fn emit_vicmp(&mut self, cc: IntCC, shape: VecShape, a: Value, b: Value, res: Value) -> Result<(), CodegenError> {
+        let sa = self.slot(a);
+        let sb = self.slot(b);
+        let dst = self.slot(res);
+        self.emit_local_get(sa.lo);
+        self.emit_local_get(sb.lo);
+        let subop: u32 = match (shape, cc) {
+            (VecShape::I8x16, IntCC::Eq) => 35,
+            (VecShape::I8x16, IntCC::Ne) => 36,
+            (VecShape::I8x16, IntCC::Slt) => 37,
+            (VecShape::I8x16, IntCC::Ult) => 38,
+            (VecShape::I8x16, IntCC::Sgt) => 39,
+            (VecShape::I8x16, IntCC::Ugt) => 40,
+            (VecShape::I8x16, IntCC::Sle) => 41,
+            (VecShape::I8x16, IntCC::Ule) => 42,
+            (VecShape::I8x16, IntCC::Sge) => 43,
+            (VecShape::I8x16, IntCC::Uge) => 44,
+            (VecShape::I16x8, IntCC::Eq) => 45,
+            (VecShape::I16x8, IntCC::Ne) => 46,
+            (VecShape::I16x8, IntCC::Slt) => 47,
+            (VecShape::I16x8, IntCC::Ult) => 48,
+            (VecShape::I16x8, IntCC::Sgt) => 49,
+            (VecShape::I16x8, IntCC::Ugt) => 50,
+            (VecShape::I16x8, IntCC::Sle) => 51,
+            (VecShape::I16x8, IntCC::Ule) => 52,
+            (VecShape::I16x8, IntCC::Sge) => 53,
+            (VecShape::I16x8, IntCC::Uge) => 54,
+            (VecShape::I32x4, IntCC::Eq) => 55,
+            (VecShape::I32x4, IntCC::Ne) => 56,
+            (VecShape::I32x4, IntCC::Slt) => 57,
+            (VecShape::I32x4, IntCC::Ult) => 58,
+            (VecShape::I32x4, IntCC::Sgt) => 59,
+            (VecShape::I32x4, IntCC::Ugt) => 60,
+            (VecShape::I32x4, IntCC::Sle) => 61,
+            (VecShape::I32x4, IntCC::Ule) => 62,
+            (VecShape::I32x4, IntCC::Sge) => 63,
+            (VecShape::I32x4, IntCC::Uge) => 64,
+            (VecShape::I64x2, IntCC::Eq) => 214,
+            (VecShape::I64x2, IntCC::Ne) => 215,
+            (VecShape::I64x2, IntCC::Slt) => 216,
+            (VecShape::I64x2, IntCC::Sgt) => 217,
+            (VecShape::I64x2, IntCC::Sle) => 218,
+            (VecShape::I64x2, IntCC::Sge) => 219,
+            _ => return Err(CodegenError::Unsupported(format!("vicmp {cc:?} on {shape}"))),
+        };
+        self.emit_fd(subop);
+        self.emit_local_set(dst.lo);
+        Ok(())
+    }
+
+    fn emit_vfcmp(&mut self, cc: FloatCC, shape: VecShape, a: Value, b: Value, res: Value) -> Result<(), CodegenError> {
+        let sa = self.slot(a);
+        let sb = self.slot(b);
+        let dst = self.slot(res);
+        self.emit_local_get(sa.lo);
+        self.emit_local_get(sb.lo);
+        let subop: u32 = match (shape, cc) {
+            (VecShape::F32x4, FloatCC::Eq) => 65,
+            (VecShape::F32x4, FloatCC::Ne) => 66,
+            (VecShape::F32x4, FloatCC::Lt) => 67,
+            (VecShape::F32x4, FloatCC::Gt) => 68,
+            (VecShape::F32x4, FloatCC::Le) => 69,
+            (VecShape::F32x4, FloatCC::Ge) => 70,
+            (VecShape::F64x2, FloatCC::Eq) => 71,
+            (VecShape::F64x2, FloatCC::Ne) => 72,
+            (VecShape::F64x2, FloatCC::Lt) => 73,
+            (VecShape::F64x2, FloatCC::Gt) => 74,
+            (VecShape::F64x2, FloatCC::Le) => 75,
+            (VecShape::F64x2, FloatCC::Ge) => 76,
+            _ => return Err(CodegenError::Unsupported(format!("vfcmp {cc:?} on {shape}"))),
+        };
+        self.emit_fd(subop);
+        self.emit_local_set(dst.lo);
+        Ok(())
+    }
+
+    fn emit_vreduce(&mut self, bop: BinaryOp, shape: VecShape, arg: Value, res: Value) -> Result<(), CodegenError> {
+        let src = self.slot(arg);
+        let dst = self.slot(res);
+        let extract = match shape {
+            VecShape::I8x16 => op::FD_I8X16_EXTRACT_LANE_U,
+            VecShape::I16x8 => op::FD_I16X8_EXTRACT_LANE_U,
+            VecShape::I32x4 => op::FD_I32X4_EXTRACT_LANE,
+            VecShape::I64x2 => op::FD_I64X2_EXTRACT_LANE,
+            VecShape::F32x4 => op::FD_F32X4_EXTRACT_LANE,
+            VecShape::F64x2 => op::FD_F64X2_EXTRACT_LANE,
+        };
+        let lanes = shape.lanes() as u8;
+        self.emit_local_get(src.lo);
+        self.emit_fd(extract);
+        self.code.push(0);
+        for lane in 1..lanes {
+            self.emit_local_get(src.lo);
+            self.emit_fd(extract);
+            self.code.push(lane);
+            match (shape, bop) {
+                (VecShape::I8x16 | VecShape::I16x8 | VecShape::I32x4, BinaryOp::Iadd) => self.emit_op(op::I32_ADD),
+                (VecShape::I64x2, BinaryOp::Iadd) => self.emit_op(op::I64_ADD),
+                (VecShape::F32x4, BinaryOp::Fadd) => self.emit_op(op::F32_ADD),
+                (VecShape::F64x2, BinaryOp::Fadd) => self.emit_op(op::F64_ADD),
+                _ => return Err(CodegenError::Unsupported(format!("vreduce {bop:?} on {shape}"))),
+            }
+        }
+        self.emit_local_set(dst.lo);
+        Ok(())
+    }
+}
+
+enum CallTarget {
+    Direct(forge_ir::FuncId),
+    Lib(LibCall),
+    Indirect(Value),
+}

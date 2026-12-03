@@ -1,0 +1,1031 @@
+use forge_codegen::{CodegenContext, Triple};
+use forge_ir::builder::{FunctionBuilder, SsaState};
+use forge_ir::{
+    AtomicOrdering, AtomicRmwOp, BinaryOp, DataKind, DataReloc, FloatCC, Function, IntCC, Linkage,
+    MemFlags, MemOpKind, Module, OverflowOp, Signature, Symbol, Type, UnaryOp,
+};
+
+use crate::abi::{lower_sig, varargs_layout};
+use crate::cfg::{CfgPlan, analyze_cfg};
+use crate::encode::{
+    ValType, patch_sleb32_padded5, patch_uleb32_padded5, sleb32, sleb32_padded5, sleb64, uleb32,
+    uleb32_padded5,
+};
+use crate::isa;
+use crate::object;
+
+// ------------------------------------------------------------------ binary parser for validation
+
+fn read_uleb(b: &[u8], i: &mut usize) -> u32 {
+    let mut res = 0u32;
+    let mut shift = 0u32;
+    loop {
+        let byte = b[*i];
+        *i += 1;
+        res |= u32::from(byte & 0x7F) << shift;
+        if (byte & 0x80) == 0 {
+            return res;
+        }
+        shift += 7;
+    }
+}
+
+fn read_sleb32(b: &[u8], i: &mut usize) -> i32 {
+    let mut res = 0i32;
+    let mut shift = 0u32;
+    loop {
+        let byte = b[*i];
+        *i += 1;
+        res |= i32::from(byte & 0x7F) << shift;
+        shift += 7;
+        if (byte & 0x80) == 0 {
+            if shift < 32 && (byte & 0x40) != 0 {
+                res |= !0i32 << shift;
+            }
+            return res;
+        }
+    }
+}
+
+fn read_sleb64(b: &[u8], i: &mut usize) -> i64 {
+    let mut res = 0i64;
+    let mut shift = 0u32;
+    loop {
+        let byte = b[*i];
+        *i += 1;
+        res |= i64::from(byte & 0x7F) << shift;
+        shift += 7;
+        if (byte & 0x80) == 0 {
+            if shift < 64 && (byte & 0x40) != 0 {
+                res |= !0i64 << shift;
+            }
+            return res;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ParsedWasmObj {
+    section_ids: Vec<u8>,
+    custom_names: Vec<String>,
+    linking_version: Option<u32>,
+    sym_count: usize,
+    seg_count: usize,
+    code_relocs: Vec<(u8, u32, u32)>,
+    data_relocs: Vec<(u8, u32, u32)>,
+    features: Vec<String>,
+}
+
+fn validate_wasm_object(bytes: &[u8]) -> ParsedWasmObj {
+    assert!(bytes.len() >= 8, "object too short");
+    assert_eq!(&bytes[0..8], b"\0asm\x01\x00\x00\x00", "bad wasm magic/version");
+
+    let mut i = 8;
+    let mut section_ids = Vec::new();
+    let mut custom_names = Vec::new();
+    let mut linking_version = None;
+    let mut sym_count = 0usize;
+    let mut seg_count = 0usize;
+    let mut code_relocs = Vec::new();
+    let mut data_relocs = Vec::new();
+    let mut features = Vec::new();
+    let mut code_sec_idx = None;
+    let mut data_sec_idx = None;
+
+    let mut std_order = 0u8;
+    while i < bytes.len() {
+        let sec_idx = section_ids.len() as u32;
+        let sid = bytes[i];
+        i += 1;
+        let slen = read_uleb(bytes, &mut i) as usize;
+        let end = i + slen;
+        assert!(end <= bytes.len(), "section {sid} overflows object");
+        section_ids.push(sid);
+
+        if sid != 0 {
+            // Standard sections appear in canonical order (with DataCount=12 before Code=10).
+            let ord = match sid {
+                12 => 95,
+                10 => 100,
+                11 => 110,
+                other => other * 10,
+            };
+            assert!(ord > std_order, "out-of-order standard section {sid}");
+            std_order = ord;
+            if sid == 10 {
+                code_sec_idx = Some(sec_idx);
+            } else if sid == 11 {
+                data_sec_idx = Some(sec_idx);
+            }
+        } else {
+            let mut j = i;
+            let nlen = read_uleb(bytes, &mut j) as usize;
+            let name = std::str::from_utf8(&bytes[j..j + nlen]).unwrap().to_string();
+            j += nlen;
+            custom_names.push(name.clone());
+
+            match name.as_str() {
+                "linking" => {
+                    let ver = read_uleb(bytes, &mut j);
+                    linking_version = Some(ver);
+                    assert_eq!(ver, 2, "expected linking version 2");
+                    while j < end {
+                        let sub = bytes[j];
+                        j += 1;
+                        let sublen = read_uleb(bytes, &mut j) as usize;
+                        let subend = j + sublen;
+                        assert!(subend <= end, "linking subsection {sub} overflows");
+                        if sub == 8 {
+                            sym_count = read_uleb(bytes, &mut j) as usize;
+                        } else if sub == 5 {
+                            seg_count = read_uleb(bytes, &mut j) as usize;
+                        }
+                        j = subend;
+                    }
+                }
+                "reloc.CODE" | "reloc.DATA" => {
+                    let target_sec = read_uleb(bytes, &mut j);
+                    if name == "reloc.CODE" {
+                        assert_eq!(Some(target_sec), code_sec_idx, "reloc.CODE section index mismatch");
+                    } else {
+                        assert_eq!(Some(target_sec), data_sec_idx, "reloc.DATA section index mismatch");
+                    }
+                    let count = read_uleb(bytes, &mut j);
+                    let mut prev_off = None;
+                    for _ in 0..count {
+                        let rtype = bytes[j];
+                        j += 1;
+                        let off = read_uleb(bytes, &mut j);
+                        let idx = read_uleb(bytes, &mut j);
+                        if matches!(rtype, 3 | 4 | 5) {
+                            let _addend = read_sleb32(bytes, &mut j);
+                        }
+                        if let Some(p) = prev_off {
+                            assert!(off > p, "relocations in {name} must be strictly sorted by offset");
+                        }
+                        prev_off = Some(off);
+                        if name == "reloc.CODE" {
+                            code_relocs.push((rtype, off, idx));
+                        } else {
+                            data_relocs.push((rtype, off, idx));
+                        }
+                    }
+                    assert_eq!(j, end, "trailing bytes in {name}");
+                }
+                "target_features" => {
+                    let count = read_uleb(bytes, &mut j);
+                    for _ in 0..count {
+                        let prefix = bytes[j] as char;
+                        j += 1;
+                        let flen = read_uleb(bytes, &mut j) as usize;
+                        let fname = std::str::from_utf8(&bytes[j..j + flen]).unwrap();
+                        j += flen;
+                        features.push(format!("{prefix}{fname}"));
+                    }
+                    assert_eq!(j, end, "trailing bytes in target_features");
+                }
+                _ => {}
+            }
+        }
+        i = end;
+    }
+    assert_eq!(i, bytes.len());
+
+    ParsedWasmObj {
+        section_ids,
+        custom_names,
+        linking_version,
+        sym_count,
+        seg_count,
+        code_relocs,
+        data_relocs,
+        features,
+    }
+}
+
+fn compile_wasm_module(m: &Module) -> Vec<u8> {
+    forge_ir::verify::verify_module(m).expect("IR verification failed");
+    let triple = Triple::parse("wasm32-unknown-unknown").unwrap();
+    let backend = isa(triple.clone());
+    assert_eq!(backend.name(), "wasm32");
+    assert_eq!(backend.pointer_bytes(), 4);
+    let mut ctx = CodegenContext::new();
+    let mut compiled = Vec::new();
+    for (id, f) in m.defined_funcs() {
+        let cf = backend.compile_function(&m.decls, f, &mut ctx).expect("compile_function failed");
+        compiled.push((id, cf));
+    }
+    object::write(&triple, &m.decls, &compiled).expect("wasm object write failed")
+}
+
+fn new_ptr32_module() -> Module {
+    let mut m = Module::new();
+    m.decls.ptr_32 = true;
+    m
+}
+
+// ------------------------------------------------------------------ encoding & ABI tests
+
+#[test]
+fn leb128_roundtrips() {
+    for v in [0u32, 1, 127, 128, 16383, 16384, 0x0FFF_FFFF, u32::MAX] {
+        let mut buf = Vec::new();
+        uleb32(&mut buf, v);
+        let mut pos = 0;
+        assert_eq!(read_uleb(&buf, &mut pos), v);
+        assert_eq!(pos, buf.len());
+
+        buf.clear();
+        uleb32_padded5(&mut buf, v);
+        assert_eq!(buf.len(), 5);
+        pos = 0;
+        assert_eq!(read_uleb(&buf, &mut pos), v);
+        assert_eq!(pos, 5);
+
+        let mut patched = [0u8; 5];
+        patch_uleb32_padded5(&mut patched, 0, v);
+        assert_eq!(&patched[..], &buf[..]);
+    }
+
+    for v in [0i32, 1, -1, 63, -64, 64, -65, 100_000, -100_000, i32::MAX, i32::MIN] {
+        let mut buf = Vec::new();
+        sleb32(&mut buf, v);
+        let mut pos = 0;
+        assert_eq!(read_sleb32(&buf, &mut pos), v);
+        assert_eq!(pos, buf.len());
+
+        buf.clear();
+        sleb32_padded5(&mut buf, v);
+        assert_eq!(buf.len(), 5);
+        pos = 0;
+        assert_eq!(read_sleb32(&buf, &mut pos), v);
+        assert_eq!(pos, 5);
+
+        let mut patched = [0u8; 5];
+        patch_sleb32_padded5(&mut patched, 0, v);
+        assert_eq!(&patched[..], &buf[..]);
+    }
+
+    for v in [0i64, 1, -1, i64::MAX, i64::MIN, 0x1234_5678_9ABC_DEF0] {
+        let mut buf = Vec::new();
+        sleb64(&mut buf, v);
+        let mut pos = 0;
+        assert_eq!(read_sleb64(&buf, &mut pos), v);
+        assert_eq!(pos, buf.len());
+    }
+}
+
+#[test]
+fn abi_sret_and_varargs_layouts() {
+    // Single scalar return: no hidden sret.
+    let s1 = lower_sig(&Signature::new(&[Type::I32, Type::I64], &[Type::I32]));
+    assert!(s1.sret.is_none());
+    assert_eq!(s1.wasm_type.params, vec![ValType::I32, ValType::I64]);
+    assert_eq!(s1.wasm_type.results, vec![ValType::I32]);
+
+    // i128 return: hidden sret at param 0, i128 params split to (i64, i64).
+    let s128 = lower_sig(&Signature::new(&[Type::I128], &[Type::I128]));
+    let sret = s128.sret.as_ref().expect("i128 needs hidden sret");
+    assert_eq!(sret.size, 16);
+    assert_eq!(sret.fields.as_slice(), &[(0, Type::I128)]);
+    assert_eq!(s128.wasm_type.params, vec![ValType::I32, ValType::I64, ValType::I64]);
+    assert!(s128.wasm_type.results.is_empty());
+
+    // Pair returns match LLVM wasm32 struct offsets.
+    let sp1 = lower_sig(&Signature::new(&[Type::I8, Type::I32], &[Type::I8, Type::I32]));
+    let sret1 = sp1.sret.as_ref().unwrap();
+    assert_eq!(sret1.fields.as_slice(), &[(0, Type::I8), (4, Type::I32)]);
+    assert_eq!(sret1.size, 8);
+
+    let sp2 = lower_sig(&Signature::new(&[Type::I8, Type::I16], &[Type::I8, Type::I16]));
+    let sret2 = sp2.sret.as_ref().unwrap();
+    assert_eq!(sret2.fields.as_slice(), &[(0, Type::I8), (2, Type::I16)]);
+    assert_eq!(sret2.size, 4);
+
+    // Variadic layout aligns i64 to 8 bytes.
+    let (sz, align, offs) = varargs_layout(&[Type::I32, Type::I64, Type::I8]);
+    assert_eq!(align, 8);
+    assert_eq!(offs.as_slice(), &[0, 8, 16]);
+    assert_eq!(sz, 24);
+}
+
+// ------------------------------------------------------------------ CFG & IR coverage tests
+
+#[test]
+fn cfg_irreducible_loop_detected_and_compiled() {
+    // Build a classic two-entry irreducible loop:
+    //   entry(c, n) -> brif c, L1(n, 0), L2(n, 1)
+    //   L1(k, acc): if k <= 0 -> exit(acc) else -> L2(k - 1, acc + 10)
+    //   L2(k, acc): if k <= 0 -> exit(acc) else -> L1(k - 1, acc + 1)
+    //   exit(res): return res
+    let mut m = new_ptr32_module();
+    let sig = Signature::new(&[Type::I32, Type::I32], &[Type::I32]);
+    let fid = m.declare_func("irred", sig.clone(), Linkage::Export);
+    let mut f = Function::new_with_ptr("irred", sig, true);
+    let mut ssa = SsaState::default();
+    {
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let l1 = b.create_block();
+        let l2 = b.create_block();
+        let exit = b.create_block();
+
+        let c = b.append_block_param(entry, Type::I32);
+        let n = b.append_block_param(entry, Type::I32);
+        let k1 = b.append_block_param(l1, Type::I32);
+        let acc1 = b.append_block_param(l1, Type::I32);
+        let k2 = b.append_block_param(l2, Type::I32);
+        let acc2 = b.append_block_param(l2, Type::I32);
+        let res = b.append_block_param(exit, Type::I32);
+
+        b.switch_to_block(entry);
+        let z0 = b.iconst(Type::I32, 0);
+        let z1 = b.iconst(Type::I32, 1);
+        b.brif(c, l1, &[n, z0], l2, &[n, z1]);
+
+        b.switch_to_block(l1);
+        let done1 = b.icmp_imm(IntCC::Sle, k1, 0);
+        let k1_next = b.iadd_imm(k1, -1);
+        let acc1_next = b.iadd_imm(acc1, 10);
+        b.brif(done1, exit, &[acc1], l2, &[k1_next, acc1_next]);
+
+        b.switch_to_block(l2);
+        let done2 = b.icmp_imm(IntCC::Sle, k2, 0);
+        let k2_next = b.iadd_imm(k2, -1);
+        let acc2_next = b.iadd_imm(acc2, 1);
+        b.brif(done2, exit, &[acc2], l1, &[k2_next, acc2_next]);
+
+        b.switch_to_block(exit);
+        b.ret(&[res]);
+        b.finalize();
+    }
+    assert!(matches!(analyze_cfg(&f), CfgPlan::Irreducible { .. }));
+    m.define_func(fid, f);
+
+    let obj = compile_wasm_module(&m);
+    let parsed = validate_wasm_object(&obj);
+    assert!(parsed.section_ids.contains(&1)); // Type
+    assert!(parsed.section_ids.contains(&2)); // Import
+    assert!(parsed.section_ids.contains(&3)); // Function
+    assert!(parsed.section_ids.contains(&10)); // Code
+    assert_eq!(parsed.linking_version, Some(2));
+    assert_eq!(parsed.sym_count, 1);
+    assert!(parsed.custom_names.contains(&"target_features".to_string()));
+}
+
+#[test]
+fn cfg_reducible_loop_parallel_copy_swap() {
+    // Fibonacci using simultaneous block-param swap `(a, b) := (b, a + b)`.
+    let mut m = new_ptr32_module();
+    let sig = Signature::new(&[Type::I32], &[Type::I32]);
+    let fid = m.declare_func("swap_loop", sig.clone(), Linkage::Export);
+    let mut f = Function::new_with_ptr("swap_loop", sig, true);
+    let mut ssa = SsaState::default();
+    {
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let head = b.create_block();
+        let body = b.create_block();
+        let done = b.create_block();
+
+        let n = b.append_block_param(entry, Type::I32);
+        let i = b.append_block_param(head, Type::I32);
+        let x = b.append_block_param(head, Type::I32);
+        let y = b.append_block_param(head, Type::I32);
+
+        b.switch_to_block(entry);
+        let c1 = b.iconst(Type::I32, 10);
+        let c2 = b.iconst(Type::I32, 20);
+        b.jump(head, &[n, c1, c2]);
+
+        b.switch_to_block(head);
+        let cond = b.icmp_imm(IntCC::Sgt, i, 0);
+        b.brif(cond, body, &[], done, &[]);
+
+        b.switch_to_block(body);
+        let next_i = b.iadd_imm(i, -1);
+        // True swap cycle: x <- y, y <- x!
+        b.jump(head, &[next_i, y, x]);
+
+        b.switch_to_block(done);
+        b.ret(&[x]);
+        b.finalize();
+    }
+    assert!(matches!(analyze_cfg(&f), CfgPlan::Reducible(_)));
+    m.define_func(fid, f);
+
+    let obj = compile_wasm_module(&m);
+    let parsed = validate_wasm_object(&obj);
+    assert!(parsed.section_ids.contains(&1)); // Type
+    assert!(parsed.section_ids.contains(&2)); // Import
+    assert!(parsed.section_ids.contains(&3)); // Function
+    assert!(parsed.section_ids.contains(&10)); // Code
+    assert_eq!(parsed.linking_version, Some(2));
+}
+
+#[test]
+fn i128_floats_stack_atomics_memops_switches_and_relocs() {
+    let mut m = new_ptr32_module();
+
+    // Global data with a data->data reloc and a data->func reloc.
+    let d_target = m.declare_data("target_val", Linkage::Export, DataKind::ReadOnly);
+    m.decls.define_data(d_target, 4, 0x1122_3344u32.to_le_bytes().to_vec(), vec![]);
+
+    let helper_sig = Signature::new(&[Type::I32], &[Type::I32]);
+    let helper_id = m.declare_func("helper_fn", helper_sig.clone(), Linkage::Export);
+    let mut hf = Function::new_with_ptr("helper_fn", helper_sig.clone(), true);
+    let mut ssa = SsaState::default();
+    {
+        let mut b = FunctionBuilder::new(&mut hf, &mut ssa);
+        let e = b.create_block();
+        let x = b.append_block_param(e, Type::I32);
+        b.switch_to_block(e);
+        let r = b.iadd_imm(x, 7);
+        b.ret(&[r]);
+        b.finalize();
+    }
+    m.define_func(helper_id, hf);
+
+    let d_table = m.declare_data("ptr_table", Linkage::Export, DataKind::Writable);
+    m.decls.define_data(
+        d_table,
+        4,
+        vec![0u8; 8],
+        vec![
+            DataReloc { offset: 0, target: Symbol::Data(d_target), addend: 0 },
+            DataReloc { offset: 4, target: Symbol::Func(helper_id), addend: 0 },
+        ],
+    );
+
+    // Comprehensive function exercising i128, floats, stack slots, memop, atomics,
+    // indirect calls, switches, symbol_addr, and overflow ops.
+    let sig = Signature::new(&[Type::I128, Type::I128, Type::F64, Type::I32], &[Type::I128]);
+    let fid = m.declare_func("kitchen_sink", sig.clone(), Linkage::Export);
+    let mut f = Function::new_with_ptr("kitchen_sink", sig, true);
+    {
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let b_case0 = b.create_block();
+        let b_case1 = b.create_block();
+        let b_case2 = b.create_block();
+        let b_def = b.create_block();
+        let b_join = b.create_block();
+
+        let a = b.append_block_param(entry, Type::I128);
+        let bval = b.append_block_param(entry, Type::I128);
+        let flt = b.append_block_param(entry, Type::F64);
+        let sel = b.append_block_param(entry, Type::I32);
+        let join_res = b.append_block_param(b_join, Type::I128);
+
+        let slot = b.func.create_stack_slot(32, 16);
+        let sig_ref = b.func.import_signature(helper_sig);
+
+        b.switch_to_block(entry);
+        let sp = b.stack_addr(slot, 0);
+        let sp2 = b.stack_addr(slot, 16);
+        // MemOp Set + Copy + Move
+        let byte = b.iconst(Type::I8, 0x5A);
+        let len16 = b.iconst(Type::I32, 16);
+        b.memop(MemOpKind::Set, sp, byte, len16);
+        b.memop(MemOpKind::Copy, sp2, sp, len16);
+        b.memop(MemOpKind::Move, sp, sp2, len16);
+
+        // Store & Load i128 with negative offset
+        b.store(MemFlags::ALIGNED, a, sp2, -16);
+        let loaded = b.load(Type::I128, MemFlags::ALIGNED, sp, 0);
+
+        // Atomics on stack slot
+        let _old = b.atomic_rmw(AtomicRmwOp::Add, AtomicOrdering::SeqCst, sp, bval);
+        let _cas = b.atomic_cas(AtomicOrdering::AcqRel, sp, loaded, a);
+        b.fence(AtomicOrdering::SeqCst);
+
+        // i128 ops: add, sub, mul, umulhi, smulhi, shifts, rotates, clz/ctz/popcnt/bswap/bitrev, overflow
+        let s1 = b.binary(BinaryOp::Iadd, a, bval);
+        let s2 = b.binary(BinaryOp::Imul, s1, bval);
+        let s3 = b.binary(BinaryOp::Umulhi, s2, a);
+        let s4 = b.binary(BinaryOp::Smulhi, s3, bval);
+        let s5 = b.binary(BinaryOp::Rotl, s4, a);
+        let s6 = b.unary(UnaryOp::Bswap, Type::I128, s5);
+        let s7 = b.unary(UnaryOp::Bitrev, Type::I128, s6);
+        let s8 = b.unary(UnaryOp::Clz, Type::I128, s7);
+        let s9 = b.unary(UnaryOp::Ctz, Type::I128, s8);
+        let s10 = b.unary(UnaryOp::Popcnt, Type::I128, s9);
+        let (ov_v, ov_f) = b.overflow(OverflowOp::Smul, s10, a);
+        let _div = b.binary(BinaryOp::Udiv, a, bval);
+
+        // Float ops: fmin, fmax, round, fcmp Ord/Uno, trunc_sat
+        let f2 = b.fconst_bits(Type::F64, 2.5f64.to_bits());
+        let fm = b.binary(BinaryOp::Fmin, flt, f2);
+        let fr = b.unary(UnaryOp::Round, Type::F64, fm);
+        let ord = b.fcmp(FloatCC::Ord, fr, f2);
+        let sat = b.unary(UnaryOp::FToSSat, Type::I32, fr);
+
+        // Indirect call via loaded function pointer from data reloc
+        let tbl_addr = b.symbol_addr(Symbol::Data(d_table), 4);
+        let fp = b.load(Type::I32, MemFlags::ALIGNED, tbl_addr, 0);
+        let ci = b.call_indirect(sig_ref, fp, &[sat]);
+        let ci_res = b.func.first_result(ci);
+        let _comb = b.select(ord, ci_res, sel);
+        let _cond_sel = b.select(ov_f, ov_v, s1);
+
+        // Dense switch
+        b.switch(sel, &[(0, b_case0), (1, b_case1), (2, b_case2)], b_def);
+
+        b.switch_to_block(b_case0);
+        b.jump(b_join, &[a]);
+
+        b.switch_to_block(b_case1);
+        b.jump(b_join, &[bval]);
+
+        b.switch_to_block(b_case2);
+        b.jump(b_join, &[ov_v]);
+
+        b.switch_to_block(b_def);
+        b.jump(b_join, &[_cond_sel]);
+
+        b.switch_to_block(b_join);
+        b.ret(&[join_res]);
+        b.finalize();
+    }
+    m.define_func(fid, f);
+
+    let obj = compile_wasm_module(&m);
+    let parsed = validate_wasm_object(&obj);
+    assert!(parsed.section_ids.contains(&1)); // Type
+    assert!(parsed.section_ids.contains(&2)); // Import
+    assert!(parsed.section_ids.contains(&3)); // Function
+    assert!(parsed.section_ids.contains(&9)); // Element
+    assert!(parsed.section_ids.contains(&12)); // DataCount
+    assert!(parsed.section_ids.contains(&10)); // Code
+    assert!(parsed.section_ids.contains(&11)); // Data
+    assert_eq!(parsed.linking_version, Some(2));
+    assert_eq!(parsed.seg_count, 2);
+    assert!(parsed.code_relocs.iter().any(|&(k, _, _)| k == 7), "missing R_WASM_GLOBAL_INDEX_LEB");
+    assert!(parsed.code_relocs.iter().any(|&(k, _, _)| k == 0), "missing R_WASM_FUNCTION_INDEX_LEB");
+    assert!(parsed.code_relocs.iter().any(|&(k, _, _)| k == 4), "missing R_WASM_MEMORY_ADDR_SLEB");
+    assert!(parsed.code_relocs.iter().any(|&(k, _, _)| k == 6), "missing R_WASM_TYPE_INDEX_LEB");
+    assert!(parsed.code_relocs.iter().any(|&(k, _, _)| k == 20), "missing R_WASM_TABLE_NUMBER_LEB");
+    assert_eq!(parsed.data_relocs.len(), 2);
+    assert!(parsed.data_relocs.iter().any(|&(k, _, _)| k == 5), "missing R_WASM_MEMORY_ADDR_I32");
+    assert!(parsed.data_relocs.iter().any(|&(k, _, _)| k == 2), "missing R_WASM_TABLE_INDEX_I32");
+    assert!(parsed.features.contains(&"+bulk-memory".to_string()));
+    assert!(parsed.features.contains(&"+sign-ext".to_string()));
+    assert!(parsed.features.contains(&"+nontrapping-fptoint".to_string()));
+}
+
+/// Links a Forge-compiled Wasm object with `rust-lld` and executes it in `node`
+/// when both tools are installed, checking exact runtime results for irreducible
+/// loops, parallel-copy cycles, i128 arithmetic, float min/max/round, indirect
+/// calls, switches, and stack slots.
+#[test]
+fn runtime_execution_irreducible_and_primitives() {
+    let sysroot = match std::process::Command::new("rustc").args(["--print", "sysroot"]).output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => return,
+    };
+    let host_lib = std::path::Path::new(&sysroot).join("lib/rustlib");
+    let rust_lld = std::fs::read_dir(&host_lib).ok().and_then(|rd| {
+        rd.flatten()
+            .map(|e| e.path().join("bin/rust-lld"))
+            .find(|p| p.is_file())
+    });
+    let Some(rust_lld) = rust_lld else { return };
+    if std::process::Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+
+    // Build a module with:
+    // 1. `irred(c, n) -> i32`: irreducible two-entry loop
+    // 2. `swap_loop(n) -> i32`: parallel-copy cycle `(x, y) := (y, x)`
+    // 3. `fmin_nan(a, b) -> f64`: IEEE NaN-ignoring min
+    // 4. `fround(x) -> f64`: ties-away-from-zero round
+    // 5. `indirect(sel, x) -> i32`: FuncAddr + CallIndirect
+    let mut m = new_ptr32_module();
+    let mut ssa = SsaState::default();
+
+    // 1. irred
+    let sig_ii_i = Signature::new(&[Type::I32, Type::I32], &[Type::I32]);
+    let f_irred = m.declare_func("irred", sig_ii_i.clone(), Linkage::Export);
+    let mut func = Function::new_with_ptr("irred", sig_ii_i.clone(), true);
+    {
+        let mut b = FunctionBuilder::new(&mut func, &mut ssa);
+        let entry = b.create_block();
+        let l1 = b.create_block();
+        let l2 = b.create_block();
+        let exit = b.create_block();
+        let c = b.append_block_param(entry, Type::I32);
+        let n = b.append_block_param(entry, Type::I32);
+        let k1 = b.append_block_param(l1, Type::I32);
+        let a1 = b.append_block_param(l1, Type::I32);
+        let k2 = b.append_block_param(l2, Type::I32);
+        let a2 = b.append_block_param(l2, Type::I32);
+        let res = b.append_block_param(exit, Type::I32);
+
+        b.switch_to_block(entry);
+        let z0 = b.iconst(Type::I32, 0);
+        let z1 = b.iconst(Type::I32, 1);
+        b.brif(c, l1, &[n, z0], l2, &[n, z1]);
+
+        b.switch_to_block(l1);
+        let d1 = b.icmp_imm(IntCC::Sle, k1, 0);
+        let kn1 = b.iadd_imm(k1, -1);
+        let an1 = b.iadd_imm(a1, 10);
+        b.brif(d1, exit, &[a1], l2, &[kn1, an1]);
+
+        b.switch_to_block(l2);
+        let d2 = b.icmp_imm(IntCC::Sle, k2, 0);
+        let kn2 = b.iadd_imm(k2, -1);
+        let an2 = b.iadd_imm(a2, 1);
+        b.brif(d2, exit, &[a2], l1, &[kn2, an2]);
+
+        b.switch_to_block(exit);
+        b.ret(&[res]);
+        b.finalize();
+    }
+    m.define_func(f_irred, func);
+
+    // 2. swap_loop
+    let sig_i_i = Signature::new(&[Type::I32], &[Type::I32]);
+    let f_swap = m.declare_func("swap_loop", sig_i_i.clone(), Linkage::Export);
+    let mut func = Function::new_with_ptr("swap_loop", sig_i_i.clone(), true);
+    {
+        let mut b = FunctionBuilder::new(&mut func, &mut ssa);
+        let entry = b.create_block();
+        let head = b.create_block();
+        let body = b.create_block();
+        let done = b.create_block();
+        let n = b.append_block_param(entry, Type::I32);
+        let i = b.append_block_param(head, Type::I32);
+        let x = b.append_block_param(head, Type::I32);
+        let y = b.append_block_param(head, Type::I32);
+        b.switch_to_block(entry);
+        let c1 = b.iconst(Type::I32, 10);
+        let c2 = b.iconst(Type::I32, 20);
+        b.jump(head, &[n, c1, c2]);
+        b.switch_to_block(head);
+        let cond = b.icmp_imm(IntCC::Sgt, i, 0);
+        b.brif(cond, body, &[], done, &[]);
+        b.switch_to_block(body);
+        let ni = b.iadd_imm(i, -1);
+        b.jump(head, &[ni, y, x]);
+        b.switch_to_block(done);
+        b.ret(&[x]);
+        b.finalize();
+    }
+    m.define_func(f_swap, func);
+
+    // 3. fmin_nan
+    let sig_ff_f = Signature::new(&[Type::F64, Type::F64], &[Type::F64]);
+    let f_min = m.declare_func("fmin_nan", sig_ff_f.clone(), Linkage::Export);
+    let mut func = Function::new_with_ptr("fmin_nan", sig_ff_f, true);
+    {
+        let mut b = FunctionBuilder::new(&mut func, &mut ssa);
+        let e = b.create_block();
+        let a = b.append_block_param(e, Type::F64);
+        let bv = b.append_block_param(e, Type::F64);
+        b.switch_to_block(e);
+        let r = b.binary(BinaryOp::Fmin, a, bv);
+        b.ret(&[r]);
+        b.finalize();
+    }
+    m.define_func(f_min, func);
+
+    // 4. fround
+    let sig_f_f = Signature::new(&[Type::F64], &[Type::F64]);
+    let f_round = m.declare_func("fround", sig_f_f.clone(), Linkage::Export);
+    let mut func = Function::new_with_ptr("fround", sig_f_f, true);
+    {
+        let mut b = FunctionBuilder::new(&mut func, &mut ssa);
+        let e = b.create_block();
+        let x = b.append_block_param(e, Type::F64);
+        b.switch_to_block(e);
+        let r = b.unary(UnaryOp::Round, Type::F64, x);
+        b.ret(&[r]);
+        b.finalize();
+    }
+    m.define_func(f_round, func);
+
+    // 5. indirect
+    let f_add1 = m.declare_func("add1", sig_i_i.clone(), Linkage::Local);
+    let mut func = Function::new_with_ptr("add1", sig_i_i.clone(), true);
+    {
+        let mut b = FunctionBuilder::new(&mut func, &mut ssa);
+        let e = b.create_block();
+        let x = b.append_block_param(e, Type::I32);
+        b.switch_to_block(e);
+        let r = b.iadd_imm(x, 1);
+        b.ret(&[r]);
+        b.finalize();
+    }
+    m.define_func(f_add1, func);
+
+    let f_mul3 = m.declare_func("mul3", sig_i_i.clone(), Linkage::Local);
+    let mut func = Function::new_with_ptr("mul3", sig_i_i.clone(), true);
+    {
+        let mut b = FunctionBuilder::new(&mut func, &mut ssa);
+        let e = b.create_block();
+        let x = b.append_block_param(e, Type::I32);
+        b.switch_to_block(e);
+        let r = b.imul_imm(x, 3);
+        b.ret(&[r]);
+        b.finalize();
+    }
+    m.define_func(f_mul3, func);
+
+    let f_ind = m.declare_func("indirect", sig_ii_i.clone(), Linkage::Export);
+    let mut func = Function::new_with_ptr("indirect", sig_ii_i, true);
+    {
+        let mut b = FunctionBuilder::new(&mut func, &mut ssa);
+        let e = b.create_block();
+        let sel = b.append_block_param(e, Type::I32);
+        let x = b.append_block_param(e, Type::I32);
+        let sref = b.func.import_signature(sig_i_i);
+        b.switch_to_block(e);
+        let p1 = b.symbol_addr(Symbol::Func(f_add1), 0);
+        let p2 = b.symbol_addr(Symbol::Func(f_mul3), 0);
+        let fp = b.select(sel, p1, p2);
+        let c = b.call_indirect(sref, fp, &[x]);
+        let r = b.func.first_result(c);
+        b.ret(&[r]);
+        b.finalize();
+    }
+    m.define_func(f_ind, func);
+
+    let obj = compile_wasm_module(&m);
+    let tmp = std::env::temp_dir().join(format!("forge-wasm-unit-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let obj_path = tmp.join("test.o");
+    let wasm_path = tmp.join("test.wasm");
+    std::fs::write(&obj_path, &obj).unwrap();
+
+    let link = std::process::Command::new(&rust_lld)
+        .args([
+            "-flavor",
+            "wasm",
+            "--no-entry",
+            "--export=irred",
+            "--export=swap_loop",
+            "--export=fmin_nan",
+            "--export=fround",
+            "--export=indirect",
+        ])
+        .arg(&obj_path)
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .expect("failed to run rust-lld");
+    assert!(link.status.success(), "rust-lld failed: {}", String::from_utf8_lossy(&link.stderr));
+
+    let js = format!(
+        r#"
+        const fs = require("fs");
+        const assert = require("assert");
+        (async () => {{
+          const m = await WebAssembly.instantiate(fs.readFileSync({:?}));
+          const e = m.instance.exports;
+          // irred(1, 4): L1(4,0)->L2(3,10)->L1(2,11)->L2(1,21)->L1(0,22)->22
+          assert.strictEqual(e.irred(1, 4), 22);
+          // irred(0, 4): L2(4,1)->L1(3,2)->L2(2,12)->L1(1,13)->L2(0,23)->23
+          assert.strictEqual(e.irred(0, 4), 23);
+          assert.strictEqual(e.swap_loop(0), 10);
+          assert.strictEqual(e.swap_loop(1), 20);
+          assert.strictEqual(e.swap_loop(5), 20);
+          assert.strictEqual(e.swap_loop(6), 10);
+          assert.strictEqual(e.fmin_nan(NaN, 3.5), 3.5);
+          assert.strictEqual(e.fmin_nan(3.5, NaN), 3.5);
+          assert.strictEqual(Object.is(e.fmin_nan(-0.0, 0.0), -0.0), true);
+          assert.strictEqual(e.fround(0.5), 1.0);
+          assert.strictEqual(e.fround(-0.5), -1.0);
+          assert.strictEqual(e.fround(2.5), 3.0);
+          assert.strictEqual(e.fround(-2.5), -3.0);
+          assert.strictEqual(e.indirect(1, 9), 10);
+          assert.strictEqual(e.indirect(0, 9), 27);
+        }})().catch(err => {{ console.error(err); process.exit(1); }});
+        "#,
+        wasm_path.to_string_lossy()
+    );
+    let run = std::process::Command::new("node").args(["-e", &js]).output().expect("failed to run node");
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(run.status.success(), "node test failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn runtime_i8_i16_i128_sparse_switch_stack_and_atomics() {
+    let sysroot = match std::process::Command::new("rustc").args(["--print", "sysroot"]).output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => return,
+    };
+    let host_lib = std::path::Path::new(&sysroot).join("lib/rustlib");
+    let rust_lld = std::fs::read_dir(&host_lib).ok().and_then(|rd| {
+        rd.flatten()
+            .map(|e| e.path().join("bin/rust-lld"))
+            .find(|p| p.is_file())
+    });
+    let Some(rust_lld) = rust_lld else { return };
+    if std::process::Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+
+    let mut m = new_ptr32_module();
+    let mut ssa = SsaState::default();
+
+    // 1. i8 ops with dirty upper bits: wrap(a) = (a + 200), then clz/ctz/popcnt/rotl/sdiv
+    let sig_i32_i32 = Signature::new(&[Type::I32], &[Type::I32]);
+    let f_i8 = m.declare_func("test_i8", sig_i32_i32.clone(), Linkage::Export);
+    let mut func = Function::new_with_ptr("test_i8", sig_i32_i32.clone(), true);
+    {
+        let mut b = FunctionBuilder::new(&mut func, &mut ssa);
+        let e = b.create_block();
+        let x = b.append_block_param(e, Type::I32);
+        b.switch_to_block(e);
+        let x8 = b.unary(UnaryOp::Trunc, Type::I8, x);
+        let c1 = b.unary(UnaryOp::Clz, Type::I8, x8);
+        let c2 = b.unary(UnaryOp::Ctz, Type::I8, x8);
+        let c3 = b.unary(UnaryOp::Popcnt, Type::I8, x8);
+        let k2 = b.iconst(Type::I8, 2);
+        let r = b.binary(BinaryOp::Rotl, x8, k2);
+        let u1 = b.unary(UnaryOp::Uext, Type::I32, c1);
+        let u2 = b.unary(UnaryOp::Uext, Type::I32, c2);
+        let u3 = b.unary(UnaryOp::Uext, Type::I32, c3);
+        let u4 = b.unary(UnaryOp::Uext, Type::I32, r);
+        // pack: (u1 << 24) | (u2 << 16) | (u3 << 8) | u4
+        let s24 = b.iconst(Type::I32, 24);
+        let s16 = b.iconst(Type::I32, 16);
+        let s8 = b.iconst(Type::I32, 8);
+        let p1 = b.binary(BinaryOp::Ishl, u1, s24);
+        let p2 = b.binary(BinaryOp::Ishl, u2, s16);
+        let p3 = b.binary(BinaryOp::Ishl, u3, s8);
+        let t1 = b.binary(BinaryOp::Bor, p1, p2);
+        let t2 = b.binary(BinaryOp::Bor, t1, p3);
+        let out = b.binary(BinaryOp::Bor, t2, u4);
+        b.ret(&[out]);
+        b.finalize();
+    }
+    m.define_func(f_i8, func);
+
+    // 2. i128 mul + overflow check: takes (a_lo, a_hi, b_lo, b_hi) -> i32 (1 if smul overflows)
+    let sig_4i64_i32 = Signature::new(&[Type::I64, Type::I64, Type::I64, Type::I64], &[Type::I32]);
+    let f_ovf = m.declare_func("i128_smul_ovf", sig_4i64_i32.clone(), Linkage::Export);
+    let mut func = Function::new_with_ptr("i128_smul_ovf", sig_4i64_i32, true);
+    {
+        let mut b = FunctionBuilder::new(&mut func, &mut ssa);
+        let e = b.create_block();
+        let alo = b.append_block_param(e, Type::I64);
+        let ahi = b.append_block_param(e, Type::I64);
+        let blo = b.append_block_param(e, Type::I64);
+        let bhi = b.append_block_param(e, Type::I64);
+        b.switch_to_block(e);
+        let s64 = b.iconst(Type::I128, 64);
+        let al = b.unary(UnaryOp::Uext, Type::I128, alo);
+        let ah = b.unary(UnaryOp::Uext, Type::I128, ahi);
+        let ahs = b.binary(BinaryOp::Ishl, ah, s64);
+        let a = b.binary(BinaryOp::Bor, al, ahs);
+        let bl = b.unary(UnaryOp::Uext, Type::I128, blo);
+        let bh = b.unary(UnaryOp::Uext, Type::I128, bhi);
+        let bhs = b.binary(BinaryOp::Ishl, bh, s64);
+        let bv = b.binary(BinaryOp::Bor, bl, bhs);
+        let (_, ovf) = b.overflow(OverflowOp::Smul, a, bv);
+        let r = b.unary(UnaryOp::Uext, Type::I32, ovf);
+        b.ret(&[r]);
+        b.finalize();
+    }
+    m.define_func(f_ovf, func);
+
+    // 3. Sparse 64-bit switch (10 cases -> exercises binary search tree)
+    let sig_i64_i32 = Signature::new(&[Type::I64], &[Type::I32]);
+    let f_sw = m.declare_func("sparse_switch", sig_i64_i32.clone(), Linkage::Export);
+    let mut func = Function::new_with_ptr("sparse_switch", sig_i64_i32, true);
+    {
+        let mut b = FunctionBuilder::new(&mut func, &mut ssa);
+        let e = b.create_block();
+        let x = b.append_block_param(e, Type::I64);
+        let keys: [u64; 10] = [0, 7, 100, 1000, 10_000, 1_000_000, 1u64 << 40, 1u64 << 50, 1u64 << 62, u64::MAX];
+        let mut cases = Vec::new();
+        let def = b.create_block();
+        for (idx, &k) in keys.iter().enumerate() {
+            let blk = b.create_block();
+            cases.push((k, blk));
+            b.switch_to_block(blk);
+            let r = b.iconst(Type::I32, (idx as i64) + 1);
+            b.ret(&[r]);
+        }
+        b.switch_to_block(def);
+        let minus1 = b.iconst(Type::I32, -1);
+        b.ret(&[minus1]);
+        b.switch_to_block(e);
+        b.switch(x, &cases, def);
+        b.finalize();
+    }
+    m.define_func(f_sw, func);
+
+    // 4. Stack slot + MemOp + AtomicRmw + AtomicCas
+    let f_mem = m.declare_func("stack_mem_atomic", sig_i32_i32.clone(), Linkage::Export);
+    let mut func = Function::new_with_ptr("stack_mem_atomic", sig_i32_i32, true);
+    {
+        let mut b = FunctionBuilder::new(&mut func, &mut ssa);
+        let e = b.create_block();
+        let x = b.append_block_param(e, Type::I32);
+        let slot = b.func.create_stack_slot(16, 8);
+        b.switch_to_block(e);
+        let p0 = b.stack_addr(slot, 0);
+        let p4 = b.stack_addr(slot, 4);
+        let z = b.iconst(Type::I8, 0);
+        let n16 = b.iconst(Type::I32, 16);
+        b.memop(MemOpKind::Set, p0, z, n16);
+        b.store(MemFlags::ALIGNED, x, p0, 0);
+        let n4 = b.iconst(Type::I32, 4);
+        b.memop(MemOpKind::Copy, p4, p0, n4);
+        let c5 = b.iconst(Type::I32, 5);
+        let _old = b.atomic_rmw(AtomicRmwOp::Add, AtomicOrdering::SeqCst, p4, c5);
+        let expected = b.iadd_imm(x, 5);
+        let c99 = b.iconst(Type::I32, 99);
+        let cas_old = b.atomic_cas(AtomicOrdering::SeqCst, p4, expected, c99);
+        let final_v = b.load(Type::I32, MemFlags::ALIGNED, p4, 0);
+        let sum = b.iadd(cas_old, final_v);
+        b.ret(&[sum]);
+        b.finalize();
+    }
+    m.define_func(f_mem, func);
+
+    let obj = compile_wasm_module(&m);
+    let tmp = std::env::temp_dir().join(format!("forge-wasm-unit2-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let obj_path = tmp.join("test2.o");
+    let wasm_path = tmp.join("test2.wasm");
+    std::fs::write(&obj_path, &obj).unwrap();
+
+    let link = std::process::Command::new(&rust_lld)
+        .args([
+            "-flavor",
+            "wasm",
+            "--no-entry",
+            "--export=test_i8",
+            "--export=i128_smul_ovf",
+            "--export=sparse_switch",
+            "--export=stack_mem_atomic",
+        ])
+        .arg(&obj_path)
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .expect("failed to run rust-lld");
+    assert!(link.status.success(), "rust-lld failed: {}", String::from_utf8_lossy(&link.stderr));
+
+    let js = format!(
+        r#"
+        const fs = require("fs");
+        const assert = require("assert");
+        (async () => {{
+          const m = await WebAssembly.instantiate(fs.readFileSync({:?}));
+          const e = m.instance.exports;
+          // test_i8(0x12340081): low byte is 0x81 = 0b1000_0001
+          // clz=0, ctz=0, popcnt=2, rotl(0x81, 2)=0x06 -> 0x00_00_02_06
+          assert.strictEqual(e.test_i8(0x12340081), 0x00000206);
+          // test_i8(0xFFFFFF00): low byte is 0x00 -> clz=8, ctz=8, popcnt=0, rotl=0 -> 0x08080000
+          assert.strictEqual(e.test_i8(0xFFFFFF00 | 0), 0x08080000);
+          // i128_smul_ovf: 2^62 * 2^62 = 2^124 (fits in i128!) -> 0
+          assert.strictEqual(e.i128_smul_ovf(1n << 62n, 0n, 1n << 62n, 0n), 0);
+          // 2^63 * 2^64 = 2^127 (overflows signed i128!) -> 1
+          assert.strictEqual(e.i128_smul_ovf(1n << 63n, 0n, 0n, 1n), 1);
+          // -1 * -1 = 1 -> 0
+          assert.strictEqual(e.i128_smul_ovf(-1n, -1n, -1n, -1n), 0);
+          // sparse_switch
+          assert.strictEqual(e.sparse_switch(0n), 1);
+          assert.strictEqual(e.sparse_switch(1000n), 4);
+          assert.strictEqual(e.sparse_switch(1n << 50n), 8);
+          assert.strictEqual(e.sparse_switch(-1n), 10);
+          assert.strictEqual(e.sparse_switch(999n), -1);
+          // stack_mem_atomic(10): cas_old=15, final_v=99 -> 114
+          assert.strictEqual(e.stack_mem_atomic(10), 114);
+        }})().catch(err => {{ console.error(err); process.exit(1); }});
+        "#,
+        wasm_path.to_string_lossy()
+    );
+    let run = std::process::Command::new("node").args(["-e", &js]).output().expect("failed to run node");
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(run.status.success(), "node test failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn ptr32_ir_parse_print_and_wire_roundtrip() {
+    let ir = r#"
+ptr32
+data @msg export rodata align 1 = "hi\00"
+func @addr() -> i32 export {
+block0:
+  v0 = symbol_addr @msg
+  return v0
+}
+"#;
+    let m = forge_ir::parse::parse_module(ir).expect("parse ptr32 failed");
+    assert!(m.decls.ptr_32);
+    forge_ir::verify::verify_module(&m).expect("verify ptr32 failed");
+    let printed = m.to_string();
+    assert!(printed.starts_with("ptr32\n"));
+    let reparsed = forge_ir::parse::parse_module(&printed).expect("reparse ptr32 failed");
+    assert!(reparsed.decls.ptr_32);
+    forge_ir::verify::verify_module(&reparsed).expect("verify reparsed ptr32 failed");
+    let obj = compile_wasm_module(&reparsed);
+    let parsed = validate_wasm_object(&obj);
+    assert_eq!(parsed.seg_count, 1);
+}

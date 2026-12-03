@@ -107,6 +107,7 @@ dependencies = [
  "forge-ir",
  "forge-object",
  "forge-opt",
+ "forge-wasm",
  "forge-x86_64",
  "object 0.37.3",
 ]
@@ -161,6 +162,7 @@ version = "0.1.0"
 dependencies = [
  "forge-codegen",
  "forge-ir",
+ "forge-wasm",
  "object 0.37.3",
  "rustc-demangle",
  "rustc-hash",
@@ -187,6 +189,16 @@ dependencies = [
  "memchr",
  "serde_json",
  "toml_edit",
+]
+
+[[package]]
+name = "forge-wasm"
+version = "0.1.0"
+dependencies = [
+ "forge-codegen",
+ "forge-ir",
+ "rustc-hash",
+ "smallvec",
 ]
 
 [[package]]
