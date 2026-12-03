@@ -143,9 +143,17 @@ pub(crate) fn write(
         // ld suffix-compresses the final string table. Put the slow-path
         // marker before the full Mach-O name so its source function can
         // refer to the same string. Keep debug and public names intact.
-        let parent = d.name.strip_suffix(".slow").filter(|p| {
-            defined[i] && decls.whole_program && decls.debug.is_none() && d.linkage == Linkage::Local
-                && d.inline == forge_ir::InlineHint::Never && decls.func_by_name(p).is_some_and(|id| defined[id.index()])
+        let parent = d.name.strip_suffix(".slow").and_then(|p| {
+            if defined[i]
+                && decls.whole_program
+                && decls.debug.is_none()
+                && d.linkage == Linkage::Local
+                && d.inline == forge_ir::InlineHint::Never
+            {
+                decls.func_by_name(p).filter(|id| defined[id.index()]).map(|id| (p, id))
+            } else {
+                None
+            }
         });
         let symbol_name = local_names.get(&FuncId::new(i)).copied().unwrap_or(&d.name);
         let linker_private = d.linkage == Linkage::Local
@@ -154,8 +162,7 @@ pub(crate) fn write(
         let name = if linker_private {
             Vec::new()
         } else {
-            parent.map_or_else(|| symbol_name.as_bytes().to_vec(), |parent| {
-                let parent_id = decls.func_by_name(parent).unwrap();
+            parent.map_or_else(|| symbol_name.as_bytes().to_vec(), |(parent, parent_id)| {
                 let parent = local_names.get(&parent_id).copied().unwrap_or(parent);
                 format!("slow._{parent}").into_bytes()
             })
@@ -199,7 +206,7 @@ pub(crate) fn write(
     } else {
         vec![None; decls.datas.len()]
     };
-    let mut by_key: FxHashMap<u128, usize> = FxHashMap::default();
+    let mut by_key: FxHashMap<u128, usize> = FxHashMap::with_capacity_and_hasher(decls.datas.len(), Default::default());
     // Not folded, but has the key of an earlier constant.
     let mut same_key = vec![false; decls.datas.len()];
     let mut data_sym: Vec<Option<SymbolId>> = Vec::with_capacity(decls.datas.len());
@@ -274,7 +281,22 @@ pub(crate) fn write(
     }
     let data_sym = |d: usize| data_sym[d].expect("a data object that is defined or referenced has a symbol");
 
-    // Code.
+    // Code. Build the `__text` buffer once with exact pre-sized capacity
+    // instead of growing `object`'s internal section buffer incrementally.
+    let mut text_cap = 0usize;
+    let mut text_align = 4u64;
+    for (k, (_, cf)) in funcs.iter().enumerate() {
+        if fcanon[k] == k as u32 {
+            let align = cf.align.max(4) as usize;
+            let rem = text_cap % align;
+            if rem != 0 {
+                text_cap += align - rem;
+            }
+            text_cap += cf.code.len();
+            text_align = text_align.max(align as u64);
+        }
+    }
+    let mut text_data = Vec::with_capacity(text_cap);
     let mut func_off: Vec<(u64, u64)> = Vec::with_capacity(funcs.len());
     for (k, (id, cf)) in funcs.iter().enumerate() {
         if fcanon[k] != k as u32 {
@@ -285,8 +307,19 @@ pub(crate) fn write(
             func_off.push((off, len));
             continue;
         }
-        let off = obj.add_symbol_data(func_sym(*id), text, &cf.code, cf.align.max(4) as u64);
-        func_off.push((off, cf.code.len() as u64));
+        let align = cf.align.max(4) as usize;
+        let rem = text_data.len() % align;
+        if rem != 0 {
+            text_data.resize(text_data.len() + (align - rem), 0);
+        }
+        let off = text_data.len() as u64;
+        let len = cf.code.len() as u64;
+        text_data.extend_from_slice(&cf.code);
+        obj.set_symbol_data(func_sym(*id), text, off, len);
+        func_off.push((off, len));
+    }
+    if !text_data.is_empty() {
+        obj.set_section_data(text, text_data, text_align);
     }
 
     // Data contents.
@@ -471,7 +504,7 @@ pub(crate) fn write(
         let mut lsda_relocs: Vec<(u64, usize)> = Vec::new();
         let mut personality_relocs: Vec<u64> = Vec::new();
         let mut data = Vec::with_capacity(funcs.len() * 32);
-        let mut relocs = Vec::new();
+        let mut relocs = Vec::with_capacity(funcs.len());
         for (k, (_, cf)) in funcs.iter().enumerate() {
             if fcanon[k] != k as u32 {
                 continue;
@@ -517,7 +550,7 @@ pub(crate) fn write(
             // Call-site and landing-pad offsets are relative to each function.
             // Equal tables can use one atom even when their functions differ.
             let keyed = opts.fold_identical && std::env::var_os("FORGE_NO_LSDA_KEYS").is_none();
-            let mut tables = FxHashMap::default();
+            let mut tables = FxHashMap::with_capacity_and_hasher(lsda_relocs.len(), Default::default());
             for (at, k) in lsda_relocs {
                 let table = funcs[k].1.lsda.as_slice();
                 // The tables have no relocations: another object's table
@@ -573,7 +606,7 @@ pub(crate) fn write(
 
     if let Some(dbg) = &decls.debug {
         let dbg_text = obj.section_symbol(text);
-        let mut at: FxHashMap<FuncId, usize> = FxHashMap::default();
+        let mut at: FxHashMap<FuncId, usize> = FxHashMap::with_capacity_and_hasher(funcs.len(), Default::default());
         for (k, (id, _)) in funcs.iter().enumerate() {
             if fcanon[k] == k as u32 {
                 at.insert(*id, k);

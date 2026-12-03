@@ -207,7 +207,8 @@ pub(crate) fn write(
     }
 
     if let Some(dbg) = &decls.debug {
-        let mut at: rustc_hash::FxHashMap<forge_ir::FuncId, usize> = Default::default();
+        let mut at: rustc_hash::FxHashMap<forge_ir::FuncId, usize> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(funcs.len(), Default::default());
         for (k, (id, _)) in funcs.iter().enumerate() {
             if fcanon[k] == k as u32 {
                 at.insert(*id, k);

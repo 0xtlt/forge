@@ -103,7 +103,7 @@ fn refine(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], slot: &[u32
         }
     }
     {
-        let mut seen = FxHashMap::default();
+        let mut seen = FxHashMap::with_capacity_and_hasher(nd, Default::default());
         for (i, d) in decls.datas.iter().enumerate() {
             if !d_ok[i] {
                 continue;

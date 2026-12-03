@@ -52,8 +52,14 @@ fn sleb(out: &mut Vec<u8>, mut v: i64) {
     }
 }
 
+#[inline]
 fn cstr(out: &mut Vec<u8>, s: &str) {
-    out.extend(s.bytes().filter(|&b| b != 0));
+    let bytes = s.as_bytes();
+    if !bytes.contains(&0) {
+        out.extend_from_slice(bytes);
+    } else {
+        out.extend(bytes.iter().copied().filter(|&b| b != 0));
+    }
     out.push(0);
 }
 
@@ -169,7 +175,10 @@ pub(crate) fn emit(
     obj.append_section_data(abbrev_sec, &abbrev, 1);
 
     // ---- .debug_line
-    let mut line = Vec::with_capacity(64 + fns.len() * 24);
+    let line_cap = 64
+        + dbg.files.iter().map(|f| f.len() + 4).sum::<usize>()
+        + fns.iter().map(|r| 20 + r.rows.len() * 4).sum::<usize>();
+    let mut line = Vec::with_capacity(line_cap);
     line.extend_from_slice(&[0; 4]); // unit_length
     line.extend_from_slice(&4u16.to_le_bytes());
     line.extend_from_slice(&[0; 4]); // header_length
@@ -200,7 +209,12 @@ pub(crate) fn emit(
     }
 
     // ---- .debug_info
-    let mut info = Vec::with_capacity(128 + fns.len() * 96);
+    let info_cap = 128
+        + dbg.producer.len()
+        + dbg.name.len()
+        + dbg.comp_dir.len()
+        + fns.iter().map(|r| 24 + r.func.name.len() + r.func.linkage_name.len()).sum::<usize>();
+    let mut info = Vec::with_capacity(info_cap);
     info.extend_from_slice(&[0; 4]); // unit_length
     info.extend_from_slice(&4u16.to_le_bytes());
     let abbrev_at = info.len() as u64;
