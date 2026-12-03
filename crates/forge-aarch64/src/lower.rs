@@ -94,6 +94,17 @@ pub struct LowerCtx {
     late_consts: Vec<(u32, u128, Reg)>,
     /// Scratch of the load/store pairing pass.
     pair_gone: Vec<bool>,
+    /// Reusable scratch for `fold_into_users`, `plan_emission`, `plan_constant_hoisting`.
+    fold_uses: Vec<u32>,
+    fold_defs: Vec<u32>,
+    fold_edge: Vec<bool>,
+    plan_seen: Vec<bool>,
+    plan_ord: Vec<Block>,
+    plan_first: Vec<u32>,
+    plan_epos: Vec<u32>,
+    plan_deferred: Vec<u32>,
+    hoist_edge_uses: Vec<u32>,
+    hoist_has_call: Vec<bool>,
     /// Per vreg: defined by a constant rematerialized for one use (see
     /// `reuse_consts`).
     fresh_const: Vec<bool>,
@@ -336,8 +347,8 @@ impl<'a> Lower<'a> {
             && f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::VariadicStart));
         c.tail_call = None;
         c.invoke_call = None;
-        c.has_stack_addr = (!f.slots.is_empty() || f.sig.variadic_from.is_some())
-            && f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. } | InstData::VariadicStart));
+        c.has_stack_addr = false;
+        let check_stack_addr = !f.slots.is_empty() || f.sig.variadic_from.is_some();
         c.aux.clear();
         c.aux_insts.clear();
         c.cfg_valid = false;
@@ -378,7 +389,18 @@ impl<'a> Lower<'a> {
         c.cold_ids.extend(c.order.iter().map(|&b| f.blocks[b.index()].cold && b != entry));
         c.num_mblock_ids = c.order.len() as u32;
 
-        // Uses, colors, aliases, edges.
+        // Uses, colors, aliases, edges (also collecting cheap presence flags
+        // to skip unnecessary pre-lowering passes).
+        let has_aliases = f.has_aliases();
+        let mut has_uext = false;
+        let mut has_icmp = false;
+        let mut has_fcmp = false;
+        let mut has_brif = false;
+        macro_rules! res_v {
+            ($v:expr) => {
+                if has_aliases { f.resolve($v) } else { $v }
+            };
+        }
         for &b in &c.order {
             let mut color = 0u32;
             let insts = f.block_insts(b);
@@ -390,62 +412,76 @@ impl<'a> Lower<'a> {
                 }
                 c.inst_color[inst.index()] = color;
                 match *d {
+                    InstData::StackAddr { .. } | InstData::VariadicStart => {
+                        if check_stack_addr {
+                            c.has_stack_addr = true;
+                        }
+                    }
                     InstData::Iconst { .. }
                     | InstData::Fconst { .. }
                     | InstData::Vconst { .. }
-                    | InstData::StackAddr { .. }
                     | InstData::SymbolAddr { .. }
                     | InstData::TlsAddr { .. }
                     | InstData::Trap { .. }
                     | InstData::LandingPad
-                    | InstData::Fence { .. }
-                    | InstData::VariadicStart => {}
+                    | InstData::Fence { .. } => {}
                     InstData::Unary { op, arg, .. } => {
-                        let ra = f.resolve(arg);
+                        let ra = res_v!(arg);
                         c.uses[ra.index()] += 1;
                         if matches!(op, UnaryOp::Trunc | UnaryOp::NonNull) {
                             let r = f.first_result(inst);
                             c.alias[r.index()] = ra.0;
+                        } else if op == UnaryOp::Uext {
+                            has_uext = true;
                         }
                     }
                     InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } | InstData::Splat { arg: addr, .. } => {
-                        c.uses[f.resolve(addr).index()] += 1;
+                        c.uses[res_v!(addr).index()] += 1;
+                    }
+                    InstData::Icmp { args: [a, b2], .. } => {
+                        has_icmp = true;
+                        c.uses[res_v!(a).index()] += 1;
+                        c.uses[res_v!(b2).index()] += 1;
+                    }
+                    InstData::Fcmp { args: [a, b2], .. } => {
+                        has_fcmp = true;
+                        c.uses[res_v!(a).index()] += 1;
+                        c.uses[res_v!(b2).index()] += 1;
                     }
                     InstData::Binary { args: [a, b2], .. }
-                    | InstData::Icmp { args: [a, b2], .. }
-                    | InstData::Fcmp { args: [a, b2], .. }
                     | InstData::Overflow { args: [a, b2], .. }
                     | InstData::Store { value: a, addr: b2, .. }
                     | InstData::AtomicStore { value: a, addr: b2, .. } => {
-                        c.uses[f.resolve(a).index()] += 1;
-                        c.uses[f.resolve(b2).index()] += 1;
+                        c.uses[res_v!(a).index()] += 1;
+                        c.uses[res_v!(b2).index()] += 1;
                     }
                     InstData::Select { cond, args: [a, b2] } => {
-                        c.uses[f.resolve(cond).index()] += 1;
-                        c.uses[f.resolve(a).index()] += 1;
-                        c.uses[f.resolve(b2).index()] += 1;
+                        c.uses[res_v!(cond).index()] += 1;
+                        c.uses[res_v!(a).index()] += 1;
+                        c.uses[res_v!(b2).index()] += 1;
                     }
                     InstData::Call { args, .. } | InstData::Return { args } => {
                         for &v in f.list(args) {
-                            c.uses[f.resolve(v).index()] += 1;
+                            c.uses[res_v!(v).index()] += 1;
                         }
                     }
                     InstData::Jump { dest } => {
                         for &v in f.list(dest.args) {
-                            c.uses[f.resolve(v).index()] += 1;
+                            c.uses[res_v!(v).index()] += 1;
                         }
                     }
                     InstData::Brif { cond, then_dest, else_dest } => {
-                        c.uses[f.resolve(cond).index()] += 1;
+                        has_brif = true;
+                        c.uses[res_v!(cond).index()] += 1;
                         for &v in f.list(then_dest.args) {
-                            c.uses[f.resolve(v).index()] += 1;
+                            c.uses[res_v!(v).index()] += 1;
                         }
                         for &v in f.list(else_dest.args) {
-                            c.uses[f.resolve(v).index()] += 1;
+                            c.uses[res_v!(v).index()] += 1;
                         }
                     }
                     _ => {
-                        f.for_each_arg(inst, |v| c.uses[f.resolve(v).index()] += 1);
+                        f.for_each_arg(inst, |v| c.uses[res_v!(v).index()] += 1);
                     }
                 }
             }
@@ -490,29 +526,37 @@ impl<'a> Lower<'a> {
         self.c.range_checks.clear();
         self.c.range_live = false;
         self.find_zext_params();
-        // Flip high-half `i8` range-check adds (`x + 0x40 <= 0x1f`) to
-        // `sub w, x, #0xc0` before range facts so no `uxtb` is needed.
-        self.find_range_sub();
-        // Again with the range facts: a param that only receives values
-        // bounded by range checks is zero-extended too. (The facts only
-        // grow the second fixpoint: they stay true.)
-        self.find_range_facts();
-        if !self.c.range_checks.is_empty() {
-            self.find_zext_params();
+        if has_icmp && has_brif {
+            // Flip high-half `i8` range-check adds (`x + 0x40 <= 0x1f`) to
+            // `sub w, x, #0xc0` before range facts so no `uxtb` is needed.
+            self.find_range_sub();
+            // Again with the range facts: a param that only receives values
+            // bounded by range checks is zero-extended too. (The facts only
+            // grow the second fixpoint: they stay true.)
+            self.find_range_facts();
+            if !self.c.range_checks.is_empty() {
+                self.find_zext_params();
+            }
         }
-        self.find_flag_only_compares();
+        if has_icmp || has_fcmp {
+            self.find_flag_only_compares();
+        } else {
+            self.c.flag_uses.clear();
+        }
 
         // A zero-extension of a value whose register already holds it
         // zero-extended is that register (no copy for the allocator to
         // coalesce, or not: the byte just loaded is often still live).
-        for k in 0..self.c.order.len() {
-            let b = self.c.order[k];
-            for &inst in self.f.block_insts(b) {
-                if let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *self.f.inst(inst)
-                    && self.known_zext(arg)
-                {
-                    let r = self.f.first_result(inst);
-                    self.c.alias[r.index()] = self.f.resolve(arg).0;
+        if has_uext {
+            for k in 0..self.c.order.len() {
+                let b = self.c.order[k];
+                for &inst in self.f.block_insts(b) {
+                    if let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *self.f.inst(inst)
+                        && self.known_zext(arg)
+                    {
+                        let r = self.f.first_result(inst);
+                        self.c.alias[r.index()] = if has_aliases { self.f.resolve(arg).0 } else { arg.0 };
+                    }
                 }
             }
         }
@@ -553,47 +597,46 @@ impl<'a> Lower<'a> {
             return;
         }
         let norder = c.order.len() as u32;
-        let mut seen = vec![false; f.blocks.len()];
-        let mut ord: Vec<Block> = Vec::with_capacity(c.order.len());
+        c.plan_seen.clear();
+        c.plan_seen.resize(f.blocks.len(), false);
+        c.plan_ord.clear();
+        c.plan_ord.reserve(c.order.len());
         for &b in f.emit_order.iter().chain(c.order.iter()) {
-            if b.index() < seen.len() && !seen[b.index()] && c.mblock_of[b.index()] != NONE {
-                seen[b.index()] = true;
-                ord.push(b);
+            if b.index() < c.plan_seen.len() && !c.plan_seen[b.index()] && c.mblock_of[b.index()] != NONE {
+                c.plan_seen[b.index()] = true;
+                c.plan_ord.push(b);
             }
         }
-        if let Some(k) = ord.iter().position(|&b| b == entry)
+        if let Some(k) = c.plan_ord.iter().position(|&b| b == entry)
             && k != 0
         {
-            ord.remove(k);
-            ord.insert(0, entry);
+            c.plan_ord.remove(k);
+            c.plan_ord.insert(0, entry);
         }
         // (The preferred order is already loop-rotated.)
         // First mblock index of each main block (ids < norder are main blocks).
-        let mut first = vec![NONE; norder as usize];
+        c.plan_first.clear();
+        c.plan_first.resize(norder as usize, NONE);
         for (li, mb) in c.mblocks.iter().enumerate() {
             if mb.id < norder {
-                first[mb.id as usize] = li as u32;
+                c.plan_first[mb.id as usize] = li as u32;
             }
         }
         // Position of each main block in the emission order.
-        let mut epos = vec![u32::MAX; norder as usize];
-        for (k, &b) in ord.iter().enumerate() {
-            epos[c.mblock_of[b.index()] as usize] = k as u32;
+        c.plan_epos.clear();
+        c.plan_epos.resize(norder as usize, u32::MAX);
+        for (k, &b) in c.plan_ord.iter().enumerate() {
+            c.plan_epos[c.mblock_of[b.index()] as usize] = k as u32;
         }
-        // Edge blocks leaving their loop for a block that is not emitted
-        // next (loop exits with constant arguments: error and `None`
-        // results; an inner loop's exit carrying values back to the outer
-        // header) go to the end, out of the hot path: the branch then falls
-        // through into the loop. The others stay after their block.
-        let mut deferred: Vec<u32> = Vec::new();
+        c.plan_deferred.clear();
         let li_ref = c.li.as_ref().filter(|li| !li.loops.is_empty());
         // `t` leaves the innermost loop of `b`.
         let exits = |b: Block, t: Block| match li_ref.and_then(|li| li.block_loop[b.index()].map(|l| (li, l))) {
             None => false,
             Some((li, l)) => !li.loops[l as usize].blocks.contains(&t),
         };
-        for (k, &b) in ord.iter().enumerate() {
-            let li = first[c.mblock_of[b.index()] as usize];
+        for (k, &b) in c.plan_ord.iter().enumerate() {
+            let li = c.plan_first[c.mblock_of[b.index()] as usize];
             if li == NONE {
                 continue;
             }
@@ -602,16 +645,16 @@ impl<'a> Lower<'a> {
             while j < c.mblocks.len() && c.mblocks[j].id >= norder {
                 let mb = &c.mblocks[j];
                 let far_forward = mb.end > mb.start
-                    && matches!(c.insts[mb.end as usize - 1], MInst::Jump { target } if target < norder && epos[target as usize] != u32::MAX && epos[target as usize] != k as u32 + 1 && exits(b, c.order[target as usize]));
+                    && matches!(c.insts[mb.end as usize - 1], MInst::Jump { target } if target < norder && c.plan_epos[target as usize] != u32::MAX && c.plan_epos[target as usize] != k as u32 + 1 && exits(b, c.order[target as usize]));
                 if far_forward && !f.blocks[b.index()].cold {
-                    deferred.push(j as u32);
+                    c.plan_deferred.push(j as u32);
                 } else {
                     c.emit_seq.push(j as u32);
                 }
                 j += 1;
             }
         }
-        c.emit_seq.extend(deferred);
+        c.emit_seq.extend_from_slice(&c.plan_deferred);
         debug_assert_eq!(c.emit_seq.len(), c.mblocks.len());
         debug_assert_eq!(c.emit_seq.first(), Some(&0));
     }
@@ -709,30 +752,24 @@ impl<'a> Lower<'a> {
         self.c.loop_parent.extend(li.loops.iter().map(|l| l.parent.unwrap_or(NONE)));
         // Loops containing a call: a constant hoisted above one lives across
         // the call (callee-saved register or rematerialized in the loop).
-        let has_call: Vec<bool> = li
-            .loops
-            .iter()
-            .map(|lp| {
-                lp.blocks.iter().any(|&b| {
-                    f.block_insts(b).iter().any(|&i| match f.inst(i) {
-                        InstData::Call { .. } | InstData::CallIndirect { .. } => true,
-                        InstData::MemOp { args, .. } => f.value_inst_data(args[2]).is_none_or(|d| !matches!(d, InstData::Iconst { .. })),
-                        _ => false,
-                    })
+        let mut has_call = std::mem::take(&mut self.c.hoist_has_call);
+        has_call.clear();
+        has_call.extend(li.loops.iter().map(|lp| {
+            lp.blocks.iter().any(|&b| {
+                f.block_insts(b).iter().any(|&i| match f.inst(i) {
+                    InstData::Call { .. } | InstData::CallIndirect { .. } => true,
+                    InstData::MemOp { args, .. } => f.value_inst_data(args[2]).is_none_or(|d| !matches!(d, InstData::Iconst { .. })),
+                    _ => false,
                 })
             })
-            .collect();
+        }));
         self.c.loop_has_call.extend(has_call.iter().copied());
         // (Per function: the environment is read once.)
         static CALL_AWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let call_aware = *CALL_AWARE.get_or_init(|| std::env::var_os("FORGE_HOIST_OUTERMOST").is_none());
-        // Uses as arguments of a block call. A cheap constant that is only
-        // passed to block params stays where it is: the edge then sets the
-        // param with one `mov #imm`, where the hoisted constant costs the
-        // same one move and a register through the whole loop (the flags
-        // and counters each copy of an unrolled body passes on: a dozen
-        // callee-saved registers for the prologue to save).
-        let mut edge_uses: Vec<u32> = vec![0; f.values.len()];
+        let mut edge_uses = std::mem::take(&mut self.c.hoist_edge_uses);
+        edge_uses.clear();
+        edge_uses.resize(f.values.len(), 0);
         for &b in &self.c.order {
             if let Some(t) = f.terminator(b) {
                 f.for_each_dest(t, |bc| {
@@ -772,6 +809,8 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        self.c.hoist_has_call = has_call;
+        self.c.hoist_edge_uses = edge_uses;
         self.c.dt = dt;
         self.c.li = Some(li);
     }
@@ -3446,9 +3485,23 @@ fn combine_extracts(c: &mut LowerCtx) {
 /// in the block ([`increments`]). (Before `pair_accesses` and
 /// `sink_edge_increments`, which see the folded readers.)
 fn fold_into_users(c: &mut LowerCtx) {
+    let any_cand = c.insts.iter().any(|mi| {
+        matches!(
+            *mi,
+            MInst::LoadConst { value: 0, .. }
+                | MInst::CondBr { kind: CondBrKind::Zero(..) | CondBrKind::NotZero(..), .. }
+        ) || matches!(*mi, MInst::Bfm { signed: false, immr, imms, .. } if immr == imms + 1)
+    });
+    if !any_cand {
+        return;
+    }
     let n = c.vreg_class.len();
-    let mut uses = vec![0u32; n];
-    let mut defs = vec![0u32; n];
+    let mut uses = std::mem::take(&mut c.fold_uses);
+    uses.clear();
+    uses.resize(n, 0);
+    let mut defs = std::mem::take(&mut c.fold_defs);
+    defs.clear();
+    defs.resize(n, 0);
     for i in 0..c.insts.len() {
         let mut mi = c.insts[i];
         mi.visit_operands(&c.call_infos, &mut |r, kind| {
@@ -3472,7 +3525,9 @@ fn fold_into_users(c: &mut LowerCtx) {
     }
     // Block arguments (the results of the increments `sink_edge_increments`
     // moves).
-    let mut edge = vec![false; n];
+    let mut edge = std::mem::take(&mut c.fold_edge);
+    edge.clear();
+    edge.resize(n, false);
     for v in &c.args_pool {
         if let Some(e) = edge.get_mut(v.index()) {
             *e = true;
@@ -3497,6 +3552,9 @@ fn fold_into_users(c: &mut LowerCtx) {
             }
         }
     }
+    c.fold_uses = uses;
+    c.fold_defs = defs;
+    c.fold_edge = edge;
 }
 
 /// Use ZR directly where register 31 denotes zero. Immediate adds and

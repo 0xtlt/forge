@@ -479,6 +479,7 @@ pub(super) fn hoist_with_live(
     }
     let mut consts = Consts::new(remat_def, arg_only, slot_off);
     let emitted = |li: usize| forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id;
+    let cold = |li: usize| lc.cold_ids.get(lc.mblocks[li].id as usize).copied().unwrap_or(false);
     // Candidate edges: (P, taken side?, E) with E's moves stored compactly in `moves_pool`.
     const NO_MOVES: u32 = NONE - 1;
     let mut cands: Vec<(usize, bool, usize)> = Vec::new();
@@ -490,12 +491,16 @@ pub(super) fn hoist_with_live(
             continue;
         }
         let MInst::CondBr { taken, not_taken, .. } = lc.insts[mb.end as usize - 1] else { continue };
-        for (side, t) in [(true, taken), (false, not_taken)] {
+        let p_cold = cold(p);
+        for (side, t, other) in [(true, taken, not_taken), (false, not_taken, taken)] {
             let e = index_of.get(forward[t as usize] as usize).copied().unwrap_or(NONE);
             if e == NONE || e as usize == p {
                 continue;
             }
             let e = e as usize;
+            if (!p_cold && cold(e)) || forward[other as usize] == lc.mblocks[e].id {
+                continue;
+            }
             if moves_idx.get(e).copied().unwrap_or(NONE) == NO_MOVES {
                 continue;
             }

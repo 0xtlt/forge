@@ -414,30 +414,59 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
     s.preds.resize(k, 0);
     s.raw.clear();
     s.raw.resize(k, 0);
+    let mut flag_defs = 0u64;
+    let mut flag_uses = 0u64;
+    let mut mem_loads = 0u64;
+    let mut mem_stores = 0u64;
     for i in 0..k {
         let bump = base_bump(&region[i]);
         let b = s.nodes[i];
         let b_defs = b.defs();
         let b_uses = b.uses();
+        let mut p = 0u64;
+        if b.flags_def {
+            p |= flag_defs | flag_uses;
+        } else if b.flags_use {
+            p |= flag_defs;
+        }
+        match b.mem {
+            Mem::Store => p |= mem_loads | mem_stores,
+            Mem::Load => p |= mem_stores,
+            Mem::None => {}
+        }
+        let mut r = 0u64;
         for j in 0..i {
             let a = s.nodes[j];
             let a_defs = a.defs();
-            let a_uses = a.uses();
-            let raw = b_uses.iter().any(|r| a_defs.contains(r));
-            let war = b_defs.iter().any(|r| a_uses.contains(r));
-            let waw = b_defs.iter().any(|r| a_defs.contains(r));
-            let flags = (a.flags_def && (b.flags_use || b.flags_def)) || (a.flags_use && b.flags_def);
-            let mem = matches!(
-                (a.mem, b.mem),
-                (Mem::Store, Mem::Load | Mem::Store) | (Mem::Load, Mem::Store)
-            );
-            let writeback = bump.is_some_and(|rn| a.mem != Mem::None && a_uses.contains(&rn));
-            if raw || war || waw || flags || mem || writeback {
-                s.preds[i] |= 1 << j;
-            }
+            let raw = !a_defs.is_empty() && !b_uses.is_empty() && b_uses.iter().any(|reg| a_defs.contains(reg));
             if raw {
-                s.raw[i] |= 1 << j;
+                r |= 1 << j;
+                p |= 1 << j;
+                continue;
             }
+            if (p >> j) & 1 != 0 {
+                continue;
+            }
+            let a_uses = a.uses();
+            let war = !b_defs.is_empty() && !a_uses.is_empty() && b_defs.iter().any(|reg| a_uses.contains(reg));
+            let waw = !b_defs.is_empty() && !a_defs.is_empty() && b_defs.iter().any(|reg| a_defs.contains(reg));
+            let writeback = bump.is_some_and(|rn| a.mem != Mem::None && a_uses.contains(&rn));
+            if war || waw || writeback {
+                p |= 1 << j;
+            }
+        }
+        s.preds[i] = p;
+        s.raw[i] = r;
+        if b.flags_def {
+            flag_defs |= 1 << i;
+        }
+        if b.flags_use {
+            flag_uses |= 1 << i;
+        }
+        match b.mem {
+            Mem::Store => mem_stores |= 1 << i,
+            Mem::Load => mem_loads |= 1 << i,
+            Mem::None => {}
         }
     }
     // Latency height to the end of the region.

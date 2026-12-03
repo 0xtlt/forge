@@ -453,15 +453,20 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         }
     }
     machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool);
-    if sched::enabled() {
+    if sched::enabled() && !lc.loop_of.is_empty() {
         // Blocks of a loop that are not cold (the lowering's own blocks,
         // such as edge moves, are left alone).
         ec.scratch_bool.clear();
-        ec.scratch_bool.extend(lc.mblocks.iter().map(|mb| {
-            !lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false)
-                && lc.order.get(mb.id as usize).and_then(|b| lc.loop_of.get(b.index())).is_some_and(|&l| l != NONE)
-        }));
-        sched::schedule(&mut lc.insts, &lc.mblocks, &ec.scratch_bool, &ec.dce_uses, &lc.vreg_class, &mut ec.sched);
+        let mut any_sched = false;
+        for mb in &lc.mblocks {
+            let yes = !lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false)
+                && lc.order.get(mb.id as usize).and_then(|b| lc.loop_of.get(b.index())).is_some_and(|&l| l != NONE);
+            any_sched |= yes;
+            ec.scratch_bool.push(yes);
+        }
+        if any_sched {
+            sched::schedule(&mut lc.insts, &lc.mblocks, &ec.scratch_bool, &ec.dce_uses, &lc.vreg_class, &mut ec.sched);
+        }
     }
     build_ra_func(lc, ec)?;
     ec.regalloc.set_callee_pairs(CALLEE_PAIRS, env);
@@ -492,7 +497,6 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         let mut dropped = Vec::new();
         if edge_hoist::hoist_with_live(lc, &ec.forward, &mut ec.ra_out.edits, &ec.remat_def, &ec.arg_only, &ec.slot_off, &mut dropped, &mut cached_live) > 0 {
             edge_hoist::drop_blocks(&mut ec.forward, &dropped);
-            cached_live = None;
         }
     }
     // Moves of edge blocks whose registers are live on the branch's other
@@ -616,14 +620,18 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         r?;
         // (A long bit test hops over its `b`: the passes that do not expect
         // that stay off, as for long branches.)
-        num_insts -= merge_jump_tails(ec, long != 0 || !far_tests.is_empty());
-        num_insts -= fold_uniform_jump_tables(ec);
-        num_insts -= value_tables::fold(ec, !frame.needs_frame, !no_pool);
-        fold_small_jump_tables(ec, !lc.has_calls, &mut num_insts);
-        if long == 0 && far_tests.is_empty() {
+        if !ec.fixups.is_empty() || ec.dead_ends.len() >= 2 {
+            num_insts -= merge_jump_tails(ec, long != 0 || !far_tests.is_empty());
+        }
+        if !lc.jt_targets.is_empty() {
+            num_insts -= fold_uniform_jump_tables(ec);
+            num_insts -= value_tables::fold(ec, !frame.needs_frame, !no_pool);
+            fold_small_jump_tables(ec, !lc.has_calls, &mut num_insts);
+        }
+        if long == 0 && far_tests.is_empty() && !ec.fixups.is_empty() {
             num_insts -= remove_fallthrough_jumps(ec);
         }
-        if !frame.needs_frame {
+        if !frame.needs_frame && !ec.fixups.is_empty() {
             num_insts -= fold_leaf_returns(ec);
         }
         // Resolve fixups.
@@ -1177,6 +1185,10 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
             while e < cand.len() && cand[e].0 == cand[g].0 && cand[e].1 == cand[g].1 {
                 e += 1;
             }
+            if e - g < 2 {
+                g = e;
+                continue;
+            }
             // The jumps of the group whose tails stay (the first one, and
             // each one that shares too little with those before it).
             let mut kept: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
@@ -1313,6 +1325,10 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
             let mut e = g + 1;
             while e < ends.len() && ends[e].0 == ends[g].0 {
                 e += 1;
+            }
+            if e - g < 2 {
+                g = e;
+                continue;
             }
             for x in g..e {
                 let (_, ex, len) = ends[x];
@@ -2774,58 +2790,65 @@ fn remove_code(ec: &mut EmitCtx, merges: &[(u32, u32, u32, u32)], state: &[u8]) 
     removed
 }
 
-/// Side-effect-free instructions whose only effect is their register def.
-fn is_pure_def(mi: &MInst) -> bool {
+/// Side-effect-free instructions whose only effect is their single register def,
+/// returning the defined `VReg` if virtual.
+#[inline]
+fn pure_def_vreg(mi: &MInst) -> Option<forge_codegen::VReg> {
     let s = |op: AluOp| !matches!(op, AluOp::Adds | AluOp::Subs | AluOp::Ands);
-    match *mi {
-        MInst::AluRRR { op, .. }
-        | MInst::AluRRRShift { op, .. }
-        | MInst::AluRRRExt { op, .. }
-        | MInst::AluRRImm12 { op, .. }
-        | MInst::AluRRImmLogic { op, .. } => s(op),
-        MInst::AluRRRR { .. }
-        | MInst::BitRR { .. }
-        | MInst::Bfm { .. }
-        | MInst::BfmInsert { .. }
-        | MInst::Extr { .. }
-        | MInst::LoadConst { .. }
-        | MInst::Mov { .. }
-        | MInst::CSel { .. }
-        | MInst::FpuRR { .. }
-        | MInst::FpuRRR { .. }
-        | MInst::FMov { .. }
-        | MInst::VMov { .. }
-        | MInst::VecFromHalves { .. }
-        | MInst::VecGetHi { .. }
-        | MInst::FpuLoadConst { .. }
-        | MInst::MovToFpu { .. }
-        | MInst::MovFromFpu { .. }
-        | MInst::IntToFpu { .. }
-        | MInst::FpuToInt { .. }
-        | MInst::FCopysign { .. }
-        | MInst::VecCnt { .. }
-        | MInst::VecAddv { .. }
-        | MInst::VecRRR { .. }
-        | MInst::VecRR { .. }
-        | MInst::VecReduce { .. }
-        | MInst::VecShiftImm { .. }
-        | MInst::VecExt { .. }
-        | MInst::VecDupGpr { .. }
-        | MInst::VecDupElem { .. }
-        | MInst::VecFmulElem { .. }
-        | MInst::VecUmov { .. }
-        | MInst::VecInsGpr { .. }
-        | MInst::VecInsElem { .. }
-        | MInst::VecBsl { .. }
-        | MInst::VecTbl2 { .. }
-        | MInst::VecMla { .. }
-        | MInst::VecCrypto { .. }
-        | MInst::VecLoadConst { .. }
-        | MInst::VecLane0 { .. }
-        | MInst::StackAddr { .. }
-        | MInst::SymbolAddr { .. } => true,
-        _ => false,
-    }
+    let rd = match *mi {
+        MInst::AluRRR { op, rd, .. }
+        | MInst::AluRRRShift { op, rd, .. }
+        | MInst::AluRRRExt { op, rd, .. }
+        | MInst::AluRRImm12 { op, rd, .. }
+        | MInst::AluRRImmLogic { op, rd, .. }
+            if s(op) =>
+        {
+            rd
+        }
+        MInst::AluRRRR { rd, .. }
+        | MInst::BitRR { rd, .. }
+        | MInst::Bfm { rd, .. }
+        | MInst::BfmInsert { rd, .. }
+        | MInst::Extr { rd, .. }
+        | MInst::LoadConst { rd, .. }
+        | MInst::Mov { rd, .. }
+        | MInst::CSel { rd, .. }
+        | MInst::FpuRR { rd, .. }
+        | MInst::FpuRRR { rd, .. }
+        | MInst::FMov { rd, .. }
+        | MInst::VMov { rd, .. }
+        | MInst::VecFromHalves { rd, .. }
+        | MInst::VecGetHi { rd, .. }
+        | MInst::FpuLoadConst { rd, .. }
+        | MInst::MovToFpu { rd, .. }
+        | MInst::MovFromFpu { rd, .. }
+        | MInst::IntToFpu { rd, .. }
+        | MInst::FpuToInt { rd, .. }
+        | MInst::FCopysign { rd, .. }
+        | MInst::VecCnt { rd, .. }
+        | MInst::VecAddv { rd, .. }
+        | MInst::VecRRR { rd, .. }
+        | MInst::VecRR { rd, .. }
+        | MInst::VecReduce { rd, .. }
+        | MInst::VecShiftImm { rd, .. }
+        | MInst::VecExt { rd, .. }
+        | MInst::VecDupGpr { rd, .. }
+        | MInst::VecDupElem { rd, .. }
+        | MInst::VecFmulElem { rd, .. }
+        | MInst::VecUmov { rd, .. }
+        | MInst::VecInsGpr { rd, .. }
+        | MInst::VecInsElem { rd, .. }
+        | MInst::VecBsl { rd, .. }
+        | MInst::VecTbl2 { rd, .. }
+        | MInst::VecMla { rd, .. }
+        | MInst::VecCrypto { rd, .. }
+        | MInst::VecLoadConst { rd, .. }
+        | MInst::VecLane0 { rd, .. }
+        | MInst::StackAddr { rd, .. }
+        | MInst::SymbolAddr { rd, .. } => rd,
+        _ => return None,
+    };
+    rd.as_vreg()
 }
 
 /// Removes pure instructions whose virtual-register result is never used
@@ -2833,6 +2856,9 @@ fn is_pure_def(mi: &MInst) -> bool {
 /// blocks were all folded into immediates).
 fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>) {
     let nv = lc.vreg_class.len();
+    if nv == 0 || lc.insts.is_empty() {
+        return;
+    }
     uses.clear();
     uses.resize(nv, 0);
     let infos = std::mem::take(&mut lc.call_infos);
@@ -2852,33 +2878,33 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>) {
     dead.resize(lc.insts.len(), false);
     let mut any = false;
     for _round in 0..3 {
-        let mut changed = false;
+        let mut any_zeroed = false;
         for i in (0..lc.insts.len()).rev() {
-            if dead[i] || !is_pure_def(&lc.insts[i]) {
+            if dead[i] {
                 continue;
             }
-            let mut def_dead = false;
             let mi = &lc.insts[i];
-            mi.visit_operands_ref(&infos, |r, k| {
-                if k != forge_codegen::OperandKind::Use {
-                    def_dead = r.as_vreg().is_some_and(|v| uses[v.index()] == 0);
-                }
-            });
-            if !def_dead {
+            let Some(v) = pure_def_vreg(mi) else {
+                continue;
+            };
+            if uses[v.index()] != 0 {
                 continue;
             }
             dead[i] = true;
-            changed = true;
+            any = true;
             mi.visit_operands_ref(&infos, |r, k| {
                 if k == forge_codegen::OperandKind::Use
-                    && let Some(v) = r.as_vreg()
+                    && let Some(u) = r.as_vreg()
                 {
-                    uses[v.index()] -= 1;
+                    let c = &mut uses[u.index()];
+                    *c -= 1;
+                    if *c == 0 {
+                        any_zeroed = true;
+                    }
                 }
             });
         }
-        any |= changed;
-        if !changed {
+        if !any_zeroed {
             break;
         }
     }
@@ -4306,10 +4332,18 @@ fn copy_producer(
 fn fold_result_copies(lc: &mut LowerCtx, edits: &mut Vec<Edit>) {
     let int = |r: PReg| is_ra_preg(r) && !is_fpr(r);
     const WINDOW: usize = 16;
-    let mut recent = std::collections::VecDeque::with_capacity(WINDOW);
+    let mut recent_buf = [AllocSite::Inst(0); WINDOW];
+    let mut k = 0usize;
     for mb in &lc.mblocks {
-        recent.clear();
-        let mut k = edits.partition_point(|e| e.gap < mb.start);
+        let mut r_head = 0usize;
+        let mut r_len = 0usize;
+        if k > 0 && edits[k - 1].gap >= mb.start {
+            k = edits.partition_point(|e| e.gap < mb.start);
+        } else {
+            while k < edits.len() && edits[k].gap < mb.start {
+                k += 1;
+            }
+        }
         for i in mb.start..mb.end {
             let first = k;
             while k < edits.len() && edits[k].gap == i { k += 1; }
@@ -4327,28 +4361,34 @@ fn fold_result_copies(lc: &mut LowerCtx, edits: &mut Vec<Edit>) {
                 };
                 if let Some((d, s)) = copy {
                     if d == s { continue; }
-                    if int(d) && int(s)
-                        && let Some(producer) = copy_producer(recent.iter().rev().copied(), lc, edits, s, d)
-                    {
-                        let (start, rest) = match site {
-                            AllocSite::Inst(_) => (i + 1, &edits[k..]),
-                            AllocSite::Edit(j) => (i, &edits[j + 1..]),
-                        };
-                        if overwritten_before_read(lc, rest, start, mb.end.min(start.saturating_add(32)), s) {
-                            match producer {
-                                AllocSite::Inst(j) => *copyable_result(&mut lc.insts[j]).unwrap() = Reg::preg(d),
-                                AllocSite::Edit(j) => edits[j].to = Loc::Reg(d),
+                    if int(d) && int(s) {
+                        let rev_iter = (0..r_len).rev().map(|o| recent_buf[(r_head + o) % WINDOW]);
+                        if let Some(producer) = copy_producer(rev_iter, lc, edits, s, d) {
+                            let (start, rest) = match site {
+                                AllocSite::Inst(_) => (i + 1, &edits[k..]),
+                                AllocSite::Edit(j) => (i, &edits[j + 1..]),
+                            };
+                            if overwritten_before_read(lc, rest, start, mb.end.min(start.saturating_add(32)), s) {
+                                match producer {
+                                    AllocSite::Inst(j) => *copyable_result(&mut lc.insts[j]).unwrap() = Reg::preg(d),
+                                    AllocSite::Edit(j) => edits[j].to = Loc::Reg(d),
+                                }
+                                match site {
+                                    AllocSite::Inst(j) => lc.insts[j] = MInst::Mov { rd: Reg::preg(d), rm: Reg::preg(d) },
+                                    AllocSite::Edit(j) => edits[j].from = Loc::Reg(d),
+                                }
+                                continue;
                             }
-                            match site {
-                                AllocSite::Inst(j) => lc.insts[j] = MInst::Mov { rd: Reg::preg(d), rm: Reg::preg(d) },
-                                AllocSite::Edit(j) => edits[j].from = Loc::Reg(d),
-                            }
-                            continue;
                         }
                     }
                 }
-                if recent.len() == WINDOW { recent.pop_front(); }
-                recent.push_back(site);
+                if r_len == WINDOW {
+                    recent_buf[r_head] = site;
+                    r_head = (r_head + 1) % WINDOW;
+                } else {
+                    recent_buf[(r_head + r_len) % WINDOW] = site;
+                    r_len += 1;
+                }
             }
         }
     }
