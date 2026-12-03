@@ -102,6 +102,7 @@ impl<'tcx> ModuleCx<'tcx> {
             None
         };
         let mut module = forge_ir::Module::new();
+        module.decls.ptr_32 = tcx.sess.target.pointer_width == 32;
         module.decls.unwind = unwind;
         module.decls.no_trap_after_noreturn = true;
         module.decls.unreachable_traps = !crate::env_flag("FORGE_KEEP_UNREACHABLE");
@@ -361,6 +362,11 @@ pub(crate) fn scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Type {
     })
 }
 
+#[inline]
+pub(crate) fn ptr_ty(tcx: TyCtxt<'_>) -> Type {
+    if tcx.sess.target.pointer_width == 32 { Type::I32 } else { Type::I64 }
+}
+
 pub(crate) fn try_scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Option<Type> {
     use rustc_abi::{Float, Integer};
     Some(match s.primitive() {
@@ -378,7 +384,7 @@ pub(crate) fn try_scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Option<Type> {
             Float::F128 if crate::is_win64(&tcx.sess.target) => Type::V128,
             _ => return None,
         },
-        Primitive::Pointer(_) => Type::PTR,
+        Primitive::Pointer(_) => ptr_ty(tcx),
     })
 }
 
@@ -401,6 +407,11 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
             self.typing_env(),
             ty::EarlyBinder::bind(self.tcx, value),
         )
+    }
+
+    #[inline]
+    pub fn ptr_ty(&self) -> Type {
+        ptr_ty(self.tcx)
     }
 
     #[inline]
@@ -514,10 +525,11 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
                 self.tcx.sess.dcx().fatal(format!("stack slot of {size} bytes aligned to {align} exceeds 4 GiB"))
             });
             let ss = self.bcx.func.create_stack_slot(padded, 16);
+            let ptr_ty = self.ptr_ty();
             let base = self.bcx.stack_addr(ss, 0);
-            let mask = self.bcx.iconst(Type::PTR, (align - 1) as i64);
+            let mask = self.bcx.iconst(ptr_ty, (align - 1) as i64);
             let t = self.bcx.iadd(base, mask);
-            let m = self.bcx.iconst(Type::PTR, !((align as i64) - 1));
+            let m = self.bcx.iconst(ptr_ty, !((align as i64) - 1));
             Pointer::new(self.bcx.band(t, m))
         }
     }
@@ -564,7 +576,8 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
         // AArch64 (like x86-64) handles unaligned accesses in hardware, so use
         // the widest chunks regardless of alignment: 8, then 4/2/1 for the tail.
         let unaligned_ok = self.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
-            || self.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64;
+            || self.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+            || self.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32;
         if size <= 64 {
             let mut off = 0;
             while off < size {
@@ -583,7 +596,7 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
         }
         let d = dst.get_addr(self);
         let s = src.get_addr(self);
-        let len = self.bcx.iconst(Type::PTR, size as i64);
+        let len = self.bcx.iconst(self.ptr_ty(), size as i64);
         self.bcx.memop(MemOpKind::Copy, d, s, len);
     }
 
@@ -797,7 +810,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     let fn_abi = mcx.fn_abi(instance);
     let decl = mcx.module.decls.func(func_id);
 
-    let mut func = forge_ir::Function::new(decl.name.clone(), decl.sig.clone());
+    let mut func = forge_ir::Function::new_with_ptr(decl.name.clone(), decl.sig.clone(), mcx.module.decls.ptr_32);
     let blocks = mir.basic_blocks.len();
     let est_stmts: usize = mir.basic_blocks.iter().map(|bb| bb.statements.len() + 1).sum();
     let est_insts = (est_stmts * 2).max(16);
@@ -1043,7 +1056,7 @@ fn exc_var(fx: &mut FunctionCx<'_, '_, '_>) -> forge_ir::builder::Variable {
     if let Some(v) = fx.exc_var {
         return v;
     }
-    let v = fx.bcx.declare_var(Type::PTR);
+    let v = fx.bcx.declare_var(fx.ptr_ty());
     fx.exc_var = Some(v);
     v
 }
@@ -1275,7 +1288,8 @@ fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'
             fx.bcx.set_cold(b);
             let var = exc_var(fx);
             let e = fx.bcx.use_var(var);
-            let id = fx.mcx.lib_func("_Unwind_Resume", &[Type::PTR], &[]);
+            let ptr = fx.ptr_ty();
+            let id = fx.mcx.lib_func("_Unwind_Resume", &[ptr], &[]);
             fx.mcx.module.decls.funcs[id.index()].cold = true;
             fx.bcx.call(id, &[e], &[]);
             fx.bcx.trap(1);
@@ -1505,7 +1519,7 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
                     if bits == int.size().truncate(u128::from_le_bytes([byte; 16])) {
                         let dst = lval.to_ptr().get_addr(fx);
                         let v = fx.bcx.iconst(Type::I8, i64::from(byte));
-                        let len = fx.bcx.iconst(Type::PTR, dest_layout.size.bytes() as i64);
+                        let len = fx.bcx.iconst(fx.ptr_ty(), dest_layout.size.bytes() as i64);
                         fx.bcx.memop(MemOpKind::Set, dst, v, len);
                         return;
                     }
@@ -1529,7 +1543,7 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
                     ptr.load(fx, Type::I8, forge_ir::MemFlags::default())
                 };
                 let addr = lval.to_ptr().get_addr(fx);
-                let len = fx.bcx.iconst(Type::PTR, times as i64);
+                let len = fx.bcx.iconst(fx.ptr_ty(), times as i64);
                 fx.bcx.memop(MemOpKind::Set, addr, val, len);
             } else if times <= 8 {
                 for i in 0..times {
@@ -1540,8 +1554,9 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
                 let loop_block = fx.bcx.create_block();
                 let body = fx.bcx.create_block();
                 let done = fx.bcx.create_block();
-                let index = fx.bcx.append_block_param(loop_block, Type::PTR);
-                let zero = fx.bcx.iconst(Type::PTR, 0);
+                let ptr = fx.ptr_ty();
+                let index = fx.bcx.append_block_param(loop_block, ptr);
+                let zero = fx.bcx.iconst(ptr, 0);
                 fx.bcx.jump(loop_block, &[zero]);
                 fx.bcx.switch_to_block(loop_block);
                 let c = fx.bcx.icmp_imm(IntCC::Eq, index, times as i64);
@@ -1614,7 +1629,7 @@ fn codegen_array_len<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, place: CPlace<'tcx
     match *place.layout().ty.kind() {
         ty::Array(_, len) => {
             let len = fx.monomorphize(len).try_to_target_usize(fx.tcx).expect("monomorphic const") as i64;
-            fx.bcx.iconst(Type::PTR, len)
+            fx.bcx.iconst(fx.ptr_ty(), len)
         }
         ty::Slice(_) | ty::Str => place.to_ptr_unsized().1,
         _ => bug(format_args!("array len of {:?}", place.layout().ty)),
@@ -1685,7 +1700,7 @@ pub(crate) fn codegen_operand<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operand: 
 
 pub(crate) fn codegen_panic_nounwind<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, msg_str: &str, span: Span) {
     let msg_ptr = crate::constant::pointer_for_anonymous_str(fx, msg_str);
-    let msg_len = fx.bcx.iconst(Type::PTR, msg_str.len() as i64);
+    let msg_len = fx.bcx.iconst(fx.ptr_ty(), msg_str.len() as i64);
     codegen_panic_inner(fx, LangItem::PanicNounwind, &[msg_ptr, msg_len], span);
 }
 
@@ -1835,7 +1850,8 @@ pub(crate) fn vtable_flags() -> MemFlags {
 }
 
 pub(crate) fn vtable_entry(fx: &mut FunctionCx<'_, '_, '_>, vtable: Value, idx: usize) -> Value {
-    fx.bcx.load(Type::PTR, vtable_flags(), vtable, (idx * 8) as i32)
+    let ptr = fx.ptr_ty();
+    fx.bcx.load(ptr, vtable_flags(), vtable, (idx * ptr.bytes() as usize) as i32)
 }
 
 /// Computes `(size, align)` of a possibly unsized value.
@@ -1844,10 +1860,11 @@ pub(crate) fn size_and_align_of<'tcx>(
     layout: TyAndLayout<'tcx>,
     info: Option<Value>,
 ) -> (Value, Value) {
+    let ptr = fx.ptr_ty();
     if layout.is_sized() {
         return (
-            fx.bcx.iconst(Type::PTR, layout.size.bytes() as i64),
-            fx.bcx.iconst(Type::PTR, layout.align.bytes() as i64),
+            fx.bcx.iconst(ptr, layout.size.bytes() as i64),
+            fx.bcx.iconst(ptr, layout.align.bytes() as i64),
         );
     }
     let ty = layout.ty;
@@ -1860,19 +1877,19 @@ pub(crate) fn size_and_align_of<'tcx>(
             let unit = layout.field(fx, 0);
             (
                 fx.bcx.imul_imm(info.unwrap(), unit.size.bytes() as i64),
-                fx.bcx.iconst(Type::PTR, unit.align.bytes() as i64),
+                fx.bcx.iconst(ptr, unit.align.bytes() as i64),
             )
         }
         ty::Adt(..) | ty::Tuple(..) => {
             let i = layout.fields.count() - 1;
-            let unsized_offset_unadjusted = fx.bcx.iconst(Type::PTR, layout.fields.offset(i).bytes() as i64);
-            let sized_align = fx.bcx.iconst(Type::PTR, layout.align.bytes() as i64);
+            let unsized_offset_unadjusted = fx.bcx.iconst(ptr, layout.fields.offset(i).bytes() as i64);
+            let sized_align = fx.bcx.iconst(ptr, layout.align.bytes() as i64);
             let field_layout = layout.field(fx, i);
             let (unsized_size, mut unsized_align) = size_and_align_of(fx, field_layout, info);
             if let ty::Adt(def, _) = ty.kind()
                 && let Some(packed) = def.repr().pack
             {
-                let packed = fx.bcx.iconst(Type::PTR, packed.bytes() as i64);
+                let packed = fx.bcx.iconst(ptr, packed.bytes() as i64);
                 let cmp = fx.bcx.icmp(IntCC::Ult, unsized_align, packed);
                 unsized_align = fx.bcx.select(cmp, unsized_align, packed);
             }
@@ -1881,7 +1898,7 @@ pub(crate) fn size_and_align_of<'tcx>(
             let full_size = fx.bcx.iadd(unsized_offset_unadjusted, unsized_size);
             let addend = fx.bcx.iadd_imm(full_align, -1);
             let add = fx.bcx.iadd(full_size, addend);
-            let neg = fx.bcx.unary(UnaryOp::Ineg, Type::PTR, full_align);
+            let neg = fx.bcx.unary(UnaryOp::Ineg, ptr, full_align);
             let full_size = fx.bcx.band(add, neg);
             (full_size, full_align)
         }
@@ -1893,7 +1910,7 @@ fn unsized_info<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, source: Ty<'tcx>, targe
     let (source, target) = fx.tcx.struct_lockstep_tails_for_codegen(source, target, fx.typing_env());
     match (&source.kind(), &target.kind()) {
         (&ty::Array(_, len), &ty::Slice(_)) => {
-            fx.bcx.iconst(Type::PTR, len.try_to_target_usize(fx.tcx).expect("monomorphic const") as i64)
+            fx.bcx.iconst(fx.ptr_ty(), len.try_to_target_usize(fx.tcx).expect("monomorphic const") as i64)
         }
         (&ty::Dynamic(data_a, _), &ty::Dynamic(data_b, _)) => {
             let old_info = old_info.expect("missing old info for trait upcasting");

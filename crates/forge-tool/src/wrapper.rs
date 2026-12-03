@@ -127,6 +127,7 @@ pub const FORGE_TARGETS: &[&str] = &[
     "aarch64-apple-tvos", "aarch64-apple-tvos-sim",
     "aarch64-apple-watchos", "aarch64-apple-watchos-sim",
     "aarch64-apple-visionos", "aarch64-apple-visionos-sim",
+    "wasm32-unknown-unknown", "wasm32-wasip1",
 ];
 
 /// Linux musl targets that ship self-contained CRT/libc/libunwind in rustup
@@ -4117,7 +4118,9 @@ mod tests {
         let android = format!("{base} --target aarch64-linux-android");
         assert!(parse_invocation(&android).unwrap().uses_forge(&cross));
         assert!(!parse_invocation(&base).unwrap().uses_forge(&cross));
-        assert!(!forge(&format!("{base} --target wasm32-wasip1")));
+        assert!(forge(&format!("{base} --target wasm32-wasip1")));
+        assert!(forge(&format!("{base} --target wasm32-unknown-unknown")));
+        assert!(!forge(&format!("{base} --target riscv64gc-unknown-linux-gnu")));
         assert!(forge(&format!("{base} --target aarch64-apple-darwin")));
         assert!(is_experimental_windows("x86_64-pc-windows-gnu"));
         assert!(is_experimental_windows("x86_64-pc-windows-msvc"));

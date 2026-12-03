@@ -99,6 +99,7 @@ pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
     match (t.arch, t.os) {
         (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(forge_aarch64::isa(t)),
         (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa(t)),
+        (Arch::Wasm32, Os::Unknown | Os::Wasi) => Ok(forge_wasm::isa(t)),
         (Arch::X86_64, Os::Windows) if matches!(triple, "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
                 return Err(Error(format!("target `{triple}` is experimental in Forge: set FORGE_EXPERIMENTAL_WINDOWS=1 to use it")));
@@ -116,7 +117,7 @@ pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
             }
         }
         _ => Err(Error(format!(
-            "target `{triple}` is not supported by Forge yet (supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu, aarch64-unknown-linux-musl, x86_64-apple-darwin, x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl)"
+            "target `{triple}` is not supported by Forge yet (supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu, aarch64-unknown-linux-musl, x86_64-apple-darwin, x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl, wasm32-unknown-unknown, wasm32-wasip1)"
         ))),
     }
 }
@@ -271,6 +272,7 @@ pub fn deferred_symbol(rlib: &std::path::Path, crate_marker: Option<&str>) -> Op
 /// The object [`compile_module_deferred`] returns.
 pub fn stub_object(isa: &dyn TargetIsa, marker: &str) -> Result<Vec<u8>, Error> {
     let mut stub = ir::Module::new();
+    stub.decls.ptr_32 = isa.pointer_bytes() == 4;
     let id = stub.decls.declare_data(marker, ir::Linkage::Export, ir::DataKind::ReadOnly);
     stub.decls.define_data(id, 1, vec![0], Vec::new());
     let object_opts = forge_object::ObjectOptions { unwind_info: true, fold_identical: false };

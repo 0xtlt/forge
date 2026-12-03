@@ -124,7 +124,7 @@ pub(crate) fn codegen_const_value<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, const
                 let base = match fx.tcx.global_alloc(alloc_id) {
                     GlobalAlloc::Memory(alloc) => {
                         if alloc.inner().len() == 0 {
-                            fx.bcx.iconst(Type::PTR, alloc.inner().align.bytes() as i64)
+                            fx.bcx.iconst(fx.ptr_ty(), alloc.inner().align.bytes() as i64)
                         } else {
                             let id = data_id_for_alloc_id(fx.mcx, alloc_id, alloc.inner().mutability);
                             fx.symbol_addr(IrSym::Data(id))
@@ -152,7 +152,7 @@ pub(crate) fn codegen_const_value<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, const
                             let name = format!("__imp_{}", fx.mcx.module.decls.data(id).name);
                             let slot = fx.mcx.module.declare_data(&name, Linkage::Import, DataKind::ReadOnly);
                             let addr = fx.symbol_addr(IrSym::Data(slot));
-                            fx.bcx.load(Type::PTR, forge_ir::MemFlags::trusted(), addr, 0)
+                            fx.bcx.load(fx.ptr_ty(), forge_ir::MemFlags::trusted(), addr, 0)
                         } else {
                             fx.symbol_addr(IrSym::Data(id))
                         }
@@ -168,7 +168,7 @@ pub(crate) fn codegen_const_value<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, const
         }
         ConstValue::Slice { alloc_id, meta } => {
             let ptr = pointer_for_allocation(fx, alloc_id);
-            let len = fx.bcx.iconst(Type::PTR, meta as i64);
+            let len = fx.bcx.iconst(fx.ptr_ty(), meta as i64);
             CValue::by_val_pair(ptr, len, layout)
         }
     }
@@ -285,8 +285,8 @@ pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definiti
     let instance = Instance::mono(tcx, def_id);
     let symbol_name = tcx.symbol_name(instance).name;
     if attrs.import_linkage == Some(RLinkage::ExternalWeak) {
-        if tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
-            tcx.dcx().fatal(format!("extern_weak static `{symbol_name}` requires ELF in rustc_codegen_forge"));
+        if !matches!(tcx.sess.target.binary_format, rustc_target::spec::BinaryFormat::Elf | rustc_target::spec::BinaryFormat::Wasm) {
+            tcx.dcx().fatal(format!("extern_weak static `{symbol_name}` requires ELF or Wasm in rustc_codegen_forge"));
         }
         if attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL) {
             tcx.dcx().fatal(format!("extern_weak thread-local static `{symbol_name}` is unsupported in rustc_codegen_forge"));
@@ -337,7 +337,7 @@ pub(crate) fn codegen_tls_ref<'tcx>(
     let ptr = if !def_id.is_local() && fx.tcx.needs_thread_local_shim(def_id) {
         let instance = ty::Instance { def: ty::InstanceKind::Shim(ty::ShimKind::ThreadLocal(def_id)), args: ty::GenericArgs::empty() };
         let id = fx.mcx.get_func(instance);
-        let inst = fx.bcx.call(id, &[], &[Type::PTR]);
+        let inst = fx.bcx.call(id, &[], &[fx.ptr_ty()]);
         fx.bcx.func.first_result(inst)
     } else {
         let id = data_id_for_static(fx.mcx, def_id, false);

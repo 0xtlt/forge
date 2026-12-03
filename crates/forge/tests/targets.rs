@@ -54,8 +54,33 @@ fn x86_64_linux_writes_elf() {
 }
 
 #[test]
+fn wasm32_writes_wasm_object() {
+    let ir32 = r#"
+ptr32
+decl @ext(i32) -> i32 import
+data @tl local tls align 4 = "\07\00\00\00"
+func @f(i32) -> i32 export {
+block0(v0: i32):
+  v1 = tls_addr @tl
+  v2 = load.i32 v1
+  v3 = call @ext(v2)
+  v4 = iadd v3, v0
+  return v4
+}
+"#;
+    for t in ["wasm32-unknown-unknown", "wasm32-wasip1"] {
+        let m = forge::ir::parse::parse_module(ir32).unwrap();
+        let opts = forge::CompileOptions { triple: t.to_string(), verify: true, threads: 1, ..Default::default() };
+        let obj = forge::compile_module(m, &opts).unwrap();
+        assert_eq!(&obj[..8], b"\0asm\x01\x00\x00\x00", "{t}");
+        let find = |n: &[u8]| obj.windows(n.len()).any(|w| w == n);
+        assert!(find(b"linking") && find(b"reloc.CODE") && find(b"target_features"), "{t}");
+    }
+}
+
+#[test]
 fn unsupported_targets_are_refused() {
-    for t in ["aarch64-unknown-none", "aarch64-unknown-freebsd", "aarch64-unknown-uefi", "riscv64gc-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+    for t in ["aarch64-unknown-none", "aarch64-unknown-freebsd", "aarch64-unknown-uefi", "riscv64gc-unknown-linux-gnu", "powerpc64-unknown-linux-gnu"] {
         let err = match forge::lookup_isa(t) {
             Ok(_) => panic!("{t} was accepted"),
             Err(e) => e.to_string(),

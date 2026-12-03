@@ -124,6 +124,14 @@ impl CodegenBackend for ForgeCodegenBackend {
             // but `core::arch` code selected by wider features would call
             // LLVM intrinsics the frontend does not know.)
             Arch::X86_64 => vec![Symbol::intern("x87"), Symbol::intern("fxsr"), Symbol::intern("sse"), sym::sse2],
+            Arch::Wasm32 => vec![
+                Symbol::intern("bulk-memory"),
+                Symbol::intern("multivalue"),
+                Symbol::intern("mutable-globals"),
+                Symbol::intern("nontrapping-fptoint"),
+                Symbol::intern("reference-types"),
+                Symbol::intern("sign-ext"),
+            ],
             _ => vec![],
         };
         TargetConfig {

@@ -50,7 +50,7 @@ impl Pointer {
                     fx.bcx.iadd_imm(a, self.offset)
                 }
             }
-            PointerBase::Dangling(align) => fx.bcx.iconst(Type::PTR, align.bytes() as i64 + self.offset),
+            PointerBase::Dangling(align) => fx.bcx.iconst(fx.ptr_ty(), align.bytes() as i64 + self.offset),
         }
     }
 
@@ -77,7 +77,7 @@ impl Pointer {
                 Pointer { base: PointerBase::Addr(a), offset: self.offset }
             }
             PointerBase::Dangling(align) => {
-                let a = fx.bcx.iconst(Type::PTR, align.bytes() as i64);
+                let a = fx.bcx.iconst(fx.ptr_ty(), align.bytes() as i64);
                 let a = fx.bcx.iadd(a, extra);
                 Pointer { base: PointerBase::Addr(a), offset: self.offset }
             }
@@ -570,17 +570,18 @@ pub(crate) fn codegen_field<'tcx>(
     // Unsized tail (dyn Trait): align the offset dynamically.
     let unaligned_offset = field_offset.bytes();
     let (_, mut unsized_align) = crate::base::size_and_align_of(fx, field_layout, extra);
+    let ptr = fx.ptr_ty();
     if let ty::Adt(def, _) = layout.ty.kind()
         && let Some(packed) = def.repr().pack
     {
-        let packed = fx.bcx.iconst(Type::PTR, packed.bytes() as i64);
+        let packed = fx.bcx.iconst(ptr, packed.bytes() as i64);
         let cmp = fx.bcx.icmp(forge_ir::IntCC::Ult, unsized_align, packed);
         unsized_align = fx.bcx.select(cmp, unsized_align, packed);
     }
-    let one = fx.bcx.iconst(Type::PTR, 1);
+    let one = fx.bcx.iconst(ptr, 1);
     let align_sub_1 = fx.bcx.isub(unsized_align, one);
     let and_lhs = fx.bcx.iadd_imm(align_sub_1, unaligned_offset as i64);
-    let zero = fx.bcx.iconst(Type::PTR, 0);
+    let zero = fx.bcx.iconst(ptr, 0);
     let and_rhs = fx.bcx.isub(zero, unsized_align);
     let offset = fx.bcx.band(and_lhs, and_rhs);
     (base.offset_value(fx, offset), field_layout)

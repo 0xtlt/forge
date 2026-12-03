@@ -13,7 +13,7 @@ use rustc_span::Spanned;
 use rustc_target::callconv::{ArgAbi, ArgAttribute, ArgAttributes, ArgExtension, CastTarget, FnAbi, IndirectMode, PassMode};
 use smallvec::{SmallVec, smallvec};
 
-use crate::base::{FunctionCx, LocalInfo, codegen_operand, codegen_place, scalar_to_ir};
+use crate::base::{FunctionCx, LocalInfo, codegen_operand, codegen_place, ptr_ty, scalar_to_ir};
 use crate::place::{CPlace, CValue, Pointer, bug};
 
 fn reg_type(reg: Reg) -> Type {
@@ -115,13 +115,14 @@ fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> Smal
             v
         }
         PassMode::Indirect { attrs, mode, .. } => {
+            let ptr = ptr_ty(tcx);
             if mode == IndirectMode::OnStack {
                 if tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 || tcx.sess.target.is_like_windows {
                     tcx.dcx().fatal("rustc_codegen_forge: byval arguments require a SysV x86-64 target");
                 }
                 let size = u32::try_from(arg.layout.size.bytes()).unwrap_or_else(|_| tcx.dcx().fatal("byval argument too large"));
                 let align = attrs.pointee_align.unwrap_or(arg.layout.align).bytes() as u32;
-                return smallvec![AbiParam { ty: Type::PTR, ext: ArgExt::None, purpose: forge_ir::ArgPurpose::ByVal { size, align } }];
+                return smallvec![AbiParam { ty: ptr, ext: ArgExt::None, purpose: forge_ir::ArgPurpose::ByVal { size, align } }];
             }
             // rustc: the callee "can capture the address of the argument,
             // but not the provenance".
@@ -130,15 +131,18 @@ fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> Smal
             } else {
                 forge_ir::ArgPurpose::Normal
             };
-            smallvec![AbiParam { ty: Type::PTR, ext: ext_of(attrs), purpose }]
+            smallvec![AbiParam { ty: ptr, ext: ext_of(attrs), purpose }]
         }
-        PassMode::IndirectUnsized { .. } => smallvec![AbiParam::new(Type::PTR), AbiParam::new(Type::PTR)],
+        PassMode::IndirectUnsized { .. } => {
+            let ptr = ptr_ty(tcx);
+            smallvec![AbiParam::new(ptr), AbiParam::new(ptr)]
+        }
     }
 }
 
 fn ret_abi_params<'tcx>(tcx: TyCtxt<'tcx>, ret: &ArgAbi<'tcx, Ty<'tcx>>) -> (Option<AbiParam>, Vec<AbiParam>) {
     match ret.mode {
-        PassMode::Indirect { .. } => (Some(AbiParam::sret()), vec![]),
+        PassMode::Indirect { .. } => (Some(AbiParam::sret_for(ptr_ty(tcx))), vec![]),
         PassMode::IndirectUnsized { .. } => bug(format_args!("unsized return value")),
         _ => (None, arg_abi_params(tcx, ret).into_vec()),
     }
@@ -394,6 +398,7 @@ fn cvalue_for_param<'tcx>(
 pub(crate) fn has_pointer_varargs(tcx: TyCtxt<'_>) -> bool {
     (tcx.sess.target.is_like_darwin || tcx.sess.target.is_like_windows) && tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
         || crate::is_win64(&tcx.sess.target)
+        || tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32
 }
 
 pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, locals: IndexVec<Local, LocalInfo<'tcx>>) {

@@ -1132,7 +1132,7 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             let lane = if let Some(c) = fx.bcx.func.iconst_value(idx) {
                 read_lane(fx, pv, &l, c as u64 & 0xffff_ffff)
             } else {
-                let i = fx.bcx.int_cast(idx, Type::PTR, false);
+                let i = fx.bcx.int_cast(idx, fx.ptr_ty(), false);
                 let off = fx.bcx.imul_imm(i, l.layout.size.bytes() as i64);
                 pv.offset_value(fx, off).load(fx, l.ty, MemFlags::default())
             };
@@ -1148,7 +1148,7 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             if let Some(c) = fx.bcx.func.iconst_value(idx) {
                 write_lane(fx, d.ptr, &l, c as u64 & 0xffff_ffff, x);
             } else {
-                let i = fx.bcx.int_cast(idx, Type::PTR, false);
+                let i = fx.bcx.int_cast(idx, fx.ptr_ty(), false);
                 let off = fx.bcx.imul_imm(i, l.layout.size.bytes() as i64);
                 d.ptr.offset_value(fx, off).store(fx, x, MemFlags::default());
             }
@@ -1453,7 +1453,7 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
                 let size = v.layout().size.bytes() as i64;
                 let src = mem(fx, v).get_addr(fx);
                 let dst = fx.bcx.iadd_imm(addr, offset);
-                let len = fx.bcx.iconst(Type::PTR, size);
+                let len = fx.bcx.iconst(fx.ptr_ty(), size);
                 fx.bcx.memop(forge_ir::MemOpKind::Copy, dst, src, len);
                 offset += size;
             }
@@ -1609,7 +1609,7 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             let tbase = pt.get_addr(fx);
             for i in 0..il.count {
                 let k = read_lane(fx, pi, &il, i);
-                let k64 = fx.bcx.int_cast(k, Type::PTR, false);
+                let k64 = fx.bcx.int_cast(k, fx.ptr_ty(), false);
                 let inb = fx.bcx.icmp_imm(IntCC::Ult, k64, tl.count as i64);
                 let clamped = fx.bcx.band_imm(k64, (tl.count - 1) as i64);
                 let a = fx.bcx.iadd(tbase, clamped);
@@ -2100,7 +2100,7 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // The 128-bit form returns four half lanes and clears the upper
         // four lanes of its i16x8 result.
         let z = fx.bcx.iconst(Type::I8, 0);
-        let len = fx.bcx.iconst(Type::PTR, ret.layout().size.bytes() as i64);
+        let len = fx.bcx.iconst(fx.ptr_ty(), ret.layout().size.bytes() as i64);
         fx.bcx.memop(forge_ir::MemOpKind::Set, dst, z, len);
         crate::asm::x86_f16_convert(fx, false, count, round, src, dst);
         finish_dest(fx, d);
@@ -2277,9 +2277,10 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let d = dest(fx, ret);
             let (tbase, kbase, dbase) = (px.get_addr(fx), py.get_addr(fx), d.ptr.get_addr(fx));
             let head = fx.bcx.create_block();
-            let i = fx.bcx.append_block_param(head, Type::PTR);
+            let ptr = fx.ptr_ty();
+            let i = fx.bcx.append_block_param(head, ptr);
             let exit = fx.bcx.create_block();
-            let start = fx.bcx.iconst(Type::PTR, 0);
+            let start = fx.bcx.iconst(ptr, 0);
             fx.bcx.jump(head, &[start]);
             fx.bcx.switch_to_block(head);
             let ka = fx.bcx.iadd(kbase, i);

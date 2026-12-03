@@ -55,15 +55,16 @@ pub fn write_object(
     funcs: &[(FuncId, CompiledFunction)],
     opts: &ObjectOptions,
 ) -> Result<Vec<u8>, ObjectError> {
-    if triple.format != BinaryFormat::Elf
+    if !matches!(triple.format, BinaryFormat::Elf | BinaryFormat::Wasm)
         && (decls.funcs.iter().any(|f| f.linkage == forge_ir::Linkage::WeakImport)
             || decls.datas.iter().any(|d| d.linkage == forge_ir::Linkage::WeakImport))
     {
-        return Err(ObjectError(format!("weak imports require ELF (target format {:?})", triple.format)));
+        return Err(ObjectError(format!("weak imports require ELF or Wasm (target format {:?})", triple.format)));
     }
     match triple.format {
         BinaryFormat::MachO => macho::write(triple, decls, funcs, opts),
         BinaryFormat::Elf => elf::write(triple, decls, funcs, opts),
         BinaryFormat::Coff => coff::write(triple, decls, funcs, opts),
+        BinaryFormat::Wasm => forge_wasm::object::write(triple, decls, funcs).map_err(ObjectError),
     }
 }

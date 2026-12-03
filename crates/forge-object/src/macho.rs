@@ -113,6 +113,7 @@ pub(crate) fn write(
                 RelocTarget::LibCall(call) => {
                     runtime_names.insert(call.symbol_name(), None);
                 }
+                RelocTarget::WasmStackPointer | RelocTarget::WasmIndirectTable | RelocTarget::WasmType(_) => {}
             }
         }
     }
@@ -413,6 +414,9 @@ pub(crate) fn write(
                         flags: SymbolFlags::None,
                     })
                 })
+            }
+            RelocTarget::WasmStackPointer | RelocTarget::WasmIndirectTable | RelocTarget::WasmType(_) => {
+                unreachable!("Wasm relocation target in Mach-O writer")
             }
         }
     };

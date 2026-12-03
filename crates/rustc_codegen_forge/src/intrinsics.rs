@@ -84,7 +84,7 @@ fn element_distance(fx: &mut FunctionCx<'_, '_, '_>, diff: Value, stride: u64, u
     match NonZero::new(stride) {
         Some(stride) => exact_div(fx, diff, stride, unsigned),
         None => {
-            let zero = fx.bcx.iconst(Type::PTR, 0);
+            let zero = fx.bcx.iconst(fx.ptr_ty(), 0);
             fx.bcx.binary(if unsigned { BinaryOp::Udiv } else { BinaryOp::Sdiv }, diff, zero)
         }
     }
@@ -494,8 +494,9 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 let neon = fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64;
                 vector_eq(&mut fx.bcx, neon, l, r, size.bytes())
             } else {
-                let n = fx.bcx.iconst(Type::PTR, size.bytes() as i64);
-                let c = fx.lib_call("memcmp", &[Type::PTR, Type::PTR, Type::PTR], &[Type::I32], &[l, r, n])[0];
+                let ptr = fx.ptr_ty();
+                let n = fx.bcx.iconst(ptr, size.bytes() as i64);
+                let c = fx.lib_call("memcmp", &[ptr, ptr, ptr], &[Type::I32], &[l, r, n])[0];
                 fx.bcx.icmp_imm(IntCC::Eq, c, 0)
             };
             ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
@@ -503,7 +504,8 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
         sym::compare_bytes => {
             args!(fx, args => (lhs, rhs, n));
             let (l, r, n) = (lhs.load_scalar(fx), rhs.load_scalar(fx), n.load_scalar(fx));
-            let c = fx.lib_call("memcmp", &[Type::PTR, Type::PTR, Type::PTR], &[Type::I32], &[l, r, n])[0];
+            let ptr = fx.ptr_ty();
+            let c = fx.lib_call("memcmp", &[ptr, ptr, ptr], &[Type::I32], &[l, r, n])[0];
             ret.write_cvalue(fx, CValue::by_val(c, ret.layout()));
         }
         sym::is_val_statically_known => {
@@ -545,7 +547,8 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             let f = f.load_scalar(fx);
             let data = data.load_scalar(fx);
             let catch_fn = catch_fn.load_scalar(fx);
-            let sig = forge_ir::Signature::new(&[Type::PTR], &[]);
+            let ptr = fx.ptr_ty();
+            let sig = forge_ir::Signature::new(&[ptr], &[]);
             let sig = fx.bcx.func.import_signature(sig);
             fx.bcx.call_indirect(sig, f, &[data]);
             let result = |fx: &mut FunctionCx<'_, '_, 'tcx>, v: i64| {
@@ -571,7 +574,8 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 fx.bcx.seal_block(caught);
                 fx.bcx.switch_to_block(caught);
                 let e = fx.bcx.landingpad();
-                let sig2 = forge_ir::Signature::new(&[Type::PTR, Type::PTR], &[]);
+                let ptr = fx.ptr_ty();
+                let sig2 = forge_ir::Signature::new(&[ptr, ptr], &[]);
                 let sig2 = fx.bcx.func.import_signature(sig2);
                 fx.bcx.call_indirect(sig2, catch_fn, &[data, e]);
                 result(fx, 1);
@@ -588,17 +592,19 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             args!(fx, args => (list));
             let list = list.load_scalar(fx);
             let arg = ret.layout();
-            let mut next = fx.bcx.load(Type::PTR, MemFlags::default(), list, 0);
+            let ptr = fx.ptr_ty();
+            let mut next = fx.bcx.load(ptr, MemFlags::default(), list, 0);
             let align = arg.align.bytes() as i64;
             let win64 = crate::is_win64(&fx.tcx.sess.target);
-            if !win64 && align > 8 {
+            let min_slot = ptr.bytes() as u64;
+            if !win64 && align > min_slot as i64 {
                 let rounded = fx.bcx.iadd_imm(next, align - 1);
                 next = fx.bcx.band_imm(rounded, -align);
             }
-            let stride = if win64 { 8 } else { arg.size.bytes().next_multiple_of(8) as i64 };
+            let stride = if win64 { 8 } else { arg.size.bytes().next_multiple_of(min_slot) as i64 };
             let after = fx.bcx.iadd_imm(next, stride);
             if win64 && !matches!(arg.size.bytes(), 1 | 2 | 4 | 8) {
-                next = fx.bcx.load(Type::PTR, MemFlags::default(), next, 0);
+                next = fx.bcx.load(ptr, MemFlags::default(), next, 0);
             }
             fx.bcx.store(MemFlags::default(), after, list, 0);
             ret.write_cvalue(fx, CValue::by_ref(Pointer::new(next), arg));
@@ -679,7 +685,7 @@ fn escape_and_reload<'tcx>(
             let a = ptr.get_addr(fx);
             let slot = fx.create_stack_slot(8, 8).get_addr(fx);
             fx.bcx.store(MemFlags::VOLATILE, a, slot, 0);
-            let p = fx.bcx.load(Type::PTR, MemFlags::VOLATILE, slot, 0);
+            let p = fx.bcx.load(fx.ptr_ty(), MemFlags::VOLATILE, slot, 0);
             CValue::by_ref(Pointer::new(p), layout)
         }
     }
@@ -716,8 +722,9 @@ fn wide_slot(fx: &mut FunctionCx<'_, '_, '_>) -> Value {
 fn wide_atomic_call(fx: &mut FunctionCx<'_, '_, '_>, name: &str, ptrs: &[Value]) {
     let mut tys = vec![Type::I32];
     let mut vals = vec![fx.bcx.iconst(Type::I32, 16)];
+    let ptr = fx.ptr_ty();
     for &p in ptrs {
-        tys.push(Type::PTR);
+        tys.push(ptr);
         vals.push(p);
     }
     tys.push(Type::I32);
@@ -729,7 +736,8 @@ fn wide_atomic_call(fx: &mut FunctionCx<'_, '_, '_>, name: &str, ptrs: &[Value])
 fn wide_atomic_cas(fx: &mut FunctionCx<'_, '_, '_>, p: Value, expected: Value, new: Value) -> Value {
     let size = fx.bcx.iconst(Type::I32, 16);
     let order = fx.bcx.iconst(Type::I32, 5);
-    let tys = [Type::I32, Type::PTR, Type::PTR, Type::PTR, Type::I32, Type::I32];
+    let ptr = fx.ptr_ty();
+    let tys = [Type::I32, ptr, ptr, ptr, Type::I32, Type::I32];
     fx.lib_call("__atomic_compare_exchange", &tys, &[Type::I32], &[size, p, expected, new, order, order])[0]
 }
 
@@ -1033,7 +1041,7 @@ mod volatile {
         access: impl FnOnce(&mut FunctionBuilder<'_>, Value),
     ) -> Value {
         let (head, body, done) = (bcx.create_block(), bcx.create_block(), bcx.create_block());
-        let off = bcx.append_block_param(head, Type::PTR);
+        let off = bcx.append_block_param(head, bcx.func.ptr_ty());
         bcx.jump(head, &[start]);
         bcx.switch_to_block(head);
         let left = bcx.isub(end, off);
@@ -1059,7 +1067,7 @@ mod volatile {
         access: impl FnOnce(&mut FunctionBuilder<'_>, Value),
     ) -> Value {
         let (head, body, done) = (bcx.create_block(), bcx.create_block(), bcx.create_block());
-        let left = bcx.append_block_param(head, Type::PTR);
+        let left = bcx.append_block_param(head, bcx.func.ptr_ty());
         bcx.jump(head, &[end]);
         bcx.switch_to_block(head);
         let more = bcx.icmp_imm(IntCC::Uge, left, step as i64);
@@ -1095,7 +1103,8 @@ mod volatile {
             }
         };
         let forward = |bcx: &mut FunctionBuilder<'_>| {
-            let mut off = bcx.iconst(Type::PTR, 0);
+            let ptr = bcx.func.ptr_ty();
+            let mut off = bcx.iconst(ptr, 0);
             for step in steps(known, elem, align) {
                 off = ascending(bcx, off, bytes, step, access(step));
             }
@@ -1140,7 +1149,8 @@ mod volatile {
         }
         let bytes = bcx.imul_imm(count, elem as i64);
         let known = bcx.func.iconst_value(count);
-        let mut off = bcx.iconst(Type::PTR, 0);
+        let ptr = bcx.func.ptr_ty();
+        let mut off = bcx.iconst(ptr, 0);
         for step in steps(known, elem, align) {
             let v = fill(bcx, int_of(step));
             off = ascending(bcx, off, bytes, step, |bcx, off| {
