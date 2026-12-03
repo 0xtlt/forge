@@ -695,8 +695,8 @@ fn scan_plugin_driver(data: &[u8]) -> Option<String> {
     const PREFIX: &[u8] = b"rustc_driver-";
     let find_in = |slice: &[u8]| {
         memchr::memmem::find_iter(slice, PREFIX).find_map(|at| {
-            let hash = slice.get(at + PREFIX.len()..)?.iter().take_while(|b| b.is_ascii_hexdigit()).count();
-            (hash >= 8).then(|| String::from_utf8_lossy(&slice[at..at + PREFIX.len() + hash]).into_owned())
+            let hash = data[at + PREFIX.len()..].iter().take_while(|b| b.is_ascii_hexdigit()).count();
+            (hash >= 8).then(|| String::from_utf8_lossy(&data[at..at + PREFIX.len() + hash]).into_owned())
         })
     };
     // Mach-O LC_LOAD_DYLIB and ELF dynamic headers sit near the start of the
@@ -709,7 +709,7 @@ fn plugin_meta_key(canon: &Path, md: &fs::Metadata) -> Option<String> {
     #[cfg(unix)]
     {
         let mut h = Sha256::new();
-        h.field("forge-plugin-meta-v1");
+        h.field("forge-plugin-meta-v2");
         #[cfg(target_arch = "x86_64")]
         h.field("blake3");
         #[cfg(not(target_arch = "x86_64"))]
@@ -2131,6 +2131,15 @@ fn install_binary(source: &Path, dest: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_driver_hash_crosses_the_prefix_boundary() {
+        const DRIVER: &str = "rustc_driver-0123456789abcdef";
+        let mut data = vec![0; (64 << 10) - "rustc_driver-0123456789".len()];
+        data.extend_from_slice(DRIVER.as_bytes());
+        data.push(0);
+        assert_eq!(scan_plugin_driver(&data).as_deref(), Some(DRIVER));
+    }
 
     #[cfg(windows)]
     #[test]

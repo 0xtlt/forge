@@ -7,7 +7,7 @@
 //! Avoids Serde/bincode's double-pass `SizeChecker` and `IoReader` dispatch
 //! while producing smaller payloads than `forge-lto 3` for faster LZ4
 //! compression and decompression. Every decode strictly bounds allocations by
-//! the remaining input slice so malformed disk data fails cleanly without OOM.
+//! the remaining input slice and a decoded-size budget.
 
 use std::io;
 
@@ -26,46 +26,79 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid Forge IR binary data")
 }
 
-pub(crate) struct Writer<'a> {
-    pub(crate) buf: &'a mut Vec<u8>,
+pub(crate) struct Writer<'a, const COUNT: bool = false> {
+    buf: &'a mut Vec<u8>,
+    len: usize,
 }
 
 impl<'a> Writer<'a> {
     #[inline]
     pub(crate) fn new(buf: &'a mut Vec<u8>) -> Self {
-        Self { buf }
+        Self { buf, len: 0 }
+    }
+}
+
+impl<'a> Writer<'a, true> {
+    pub(crate) fn counting(buf: &'a mut Vec<u8>) -> Self {
+        Self { buf, len: 0 }
+    }
+
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.len
+    }
+}
+
+impl<const COUNT: bool> Writer<'_, COUNT> {
+    #[inline(always)]
+    fn extend(&mut self, data: &[u8]) {
+        if COUNT {
+            self.len = self.len.saturating_add(data.len());
+        } else {
+            self.buf.extend_from_slice(data);
+        }
+    }
+
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        if !COUNT {
+            self.buf.reserve(additional);
+        }
     }
 
     #[inline(always)]
     pub(crate) fn u8(&mut self, v: u8) {
-        self.buf.push(v);
+        if COUNT {
+            self.len = self.len.saturating_add(1);
+        } else {
+            self.buf.push(v);
+        }
     }
 
     #[inline(always)]
     pub(crate) fn bool(&mut self, v: bool) {
-        self.buf.push(v as u8);
+        self.u8(v as u8);
     }
 
     #[inline(always)]
     pub(crate) fn varu16(&mut self, v: u16) {
         if v < 251 {
-            self.buf.push(v as u8);
+            self.u8(v as u8);
         } else {
             let b = v.to_le_bytes();
-            self.buf.extend_from_slice(&[251, b[0], b[1]]);
+            self.extend(&[251, b[0], b[1]]);
         }
     }
 
     #[inline(always)]
     pub(crate) fn varu32(&mut self, v: u32) {
         if v < 251 {
-            self.buf.push(v as u8);
+            self.u8(v as u8);
         } else if v <= u16::MAX as u32 {
             let b = (v as u16).to_le_bytes();
-            self.buf.extend_from_slice(&[251, b[0], b[1]]);
+            self.extend(&[251, b[0], b[1]]);
         } else {
             let b = v.to_le_bytes();
-            self.buf.extend_from_slice(&[252, b[0], b[1], b[2], b[3]]);
+            self.extend(&[252, b[0], b[1], b[2], b[3]]);
         }
     }
 
@@ -78,16 +111,16 @@ impl<'a> Writer<'a> {
     #[inline(always)]
     pub(crate) fn varu64(&mut self, v: u64) {
         if v < 251 {
-            self.buf.push(v as u8);
+            self.u8(v as u8);
         } else if v <= u16::MAX as u64 {
             let b = (v as u16).to_le_bytes();
-            self.buf.extend_from_slice(&[251, b[0], b[1]]);
+            self.extend(&[251, b[0], b[1]]);
         } else if v <= u32::MAX as u64 {
             let b = (v as u32).to_le_bytes();
-            self.buf.extend_from_slice(&[252, b[0], b[1], b[2], b[3]]);
+            self.extend(&[252, b[0], b[1], b[2], b[3]]);
         } else {
             let b = v.to_le_bytes();
-            self.buf.extend_from_slice(&[253, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            self.extend(&[253, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
         }
     }
 
@@ -99,7 +132,7 @@ impl<'a> Writer<'a> {
 
     #[inline(always)]
     pub(crate) fn u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.extend(&v.to_le_bytes());
     }
 
     #[inline(always)]
@@ -110,7 +143,7 @@ impl<'a> Writer<'a> {
     #[inline]
     pub(crate) fn bytes(&mut self, data: &[u8]) {
         self.len(data.len());
-        self.buf.extend_from_slice(data);
+        self.extend(data);
     }
 
     #[inline]
@@ -121,7 +154,7 @@ impl<'a> Writer<'a> {
     #[inline]
     pub(crate) fn u32_slice(&mut self, vals: &[u32]) {
         self.len(vals.len());
-        self.buf.reserve(vals.len());
+        self.reserve(vals.len());
         for &v in vals {
             self.varu32(v);
         }
@@ -130,12 +163,17 @@ impl<'a> Writer<'a> {
 
 pub(crate) struct Reader<'a> {
     data: &'a [u8],
+    allocation_left: usize,
 }
+
+// Limit decoded allocations for one index/body and eager reservation per table.
+pub(crate) const MAX_DECODE_BYTES: usize = 512 << 20;
+const MAX_INITIAL_RESERVE: usize = 1 << 20;
 
 impl<'a> Reader<'a> {
     #[inline]
     pub(crate) fn new(data: &'a [u8]) -> Self {
-        Self { data }
+        Self { data, allocation_left: MAX_DECODE_BYTES }
     }
 
     #[inline]
@@ -257,31 +295,52 @@ impl<'a> Reader<'a> {
     }
 
     #[inline]
-    pub(crate) fn len_min(&mut self, min_item_bytes: usize) -> io::Result<usize> {
+    fn len_min(&mut self, min_item_bytes: usize) -> io::Result<usize> {
         let n = self.varu32()? as usize;
-        if min_item_bytes > 0 && n > self.data.len() / min_item_bytes {
+        if n > self.data.len() / min_item_bytes {
             return Err(invalid());
         }
         Ok(n)
     }
 
     #[inline]
+    fn charge(&mut self, bytes: usize) -> io::Result<()> {
+        self.allocation_left = self.allocation_left.checked_sub(bytes).ok_or_else(invalid)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn collection_len<T>(&mut self, min_item_bytes: usize) -> io::Result<(usize, usize)> {
+        let n = self.len_min(min_item_bytes)?;
+        let item_size = std::mem::size_of::<T>();
+        self.charge(n.checked_mul(item_size).ok_or_else(invalid)?)?;
+        Ok((n, n.min(MAX_INITIAL_RESERVE / item_size.max(1))))
+    }
+
+    #[inline]
+    pub(crate) fn vec<T>(&mut self, min_item_bytes: usize) -> io::Result<(usize, Vec<T>)> {
+        let (n, initial) = self.collection_len::<T>(min_item_bytes)?;
+        Ok((n, Vec::with_capacity(initial)))
+    }
+
+    #[inline]
     pub(crate) fn bytes(&mut self) -> io::Result<Vec<u8>> {
         let n = self.len_min(1)?;
+        self.charge(n)?;
         Ok(self.take(n)?.to_vec())
     }
 
     #[inline]
     pub(crate) fn string(&mut self) -> io::Result<String> {
         let n = self.len_min(1)?;
+        self.charge(n)?;
         let s = std::str::from_utf8(self.take(n)?).map_err(|_| invalid())?;
         Ok(s.to_owned())
     }
 
     #[inline]
     pub(crate) fn u32_vec(&mut self) -> io::Result<Vec<u32>> {
-        let n = self.len_min(1)?;
-        let mut out = Vec::with_capacity(n);
+        let (n, mut out) = self.vec(1)?;
         for _ in 0..n {
             out.push(self.varu32()?);
         }
@@ -604,7 +663,7 @@ fn dec_data_kind(b: u8) -> io::Result<DataKind> {
 }
 
 #[inline]
-fn enc_symbol(w: &mut Writer<'_>, sym: Symbol) {
+fn enc_symbol<const COUNT: bool>(w: &mut Writer<'_, COUNT>, sym: Symbol) {
     match sym {
         Symbol::Func(id) => {
             w.u8(0);
@@ -627,7 +686,7 @@ fn dec_symbol(r: &mut Reader<'_>) -> io::Result<Symbol> {
 }
 
 #[inline]
-fn enc_abiparam(w: &mut Writer<'_>, p: AbiParam) {
+fn enc_abiparam<const COUNT: bool>(w: &mut Writer<'_, COUNT>, p: AbiParam) {
     let ext = match p.ext {
         ArgExt::None => 0u8,
         ArgExt::Zext => 1,
@@ -683,7 +742,7 @@ fn dec_abiparam(r: &mut Reader<'_>) -> io::Result<AbiParam> {
     Ok(AbiParam { ty, ext, purpose })
 }
 
-pub(crate) fn write_signature(w: &mut Writer<'_>, sig: &Signature) {
+pub(crate) fn write_signature<const COUNT: bool>(w: &mut Writer<'_, COUNT>, sig: &Signature) {
     w.len(sig.params.len());
     for &p in &sig.params {
         enc_abiparam(w, p);
@@ -708,13 +767,11 @@ pub(crate) fn write_signature(w: &mut Writer<'_>, sig: &Signature) {
 }
 
 pub(crate) fn read_signature(r: &mut Reader<'_>) -> io::Result<Signature> {
-    let np = r.len_min(1)?;
-    let mut params = Vec::with_capacity(np);
+    let (np, mut params) = r.vec(1)?;
     for _ in 0..np {
         params.push(dec_abiparam(r)?);
     }
-    let nr = r.len_min(1)?;
-    let mut returns = Vec::with_capacity(nr);
+    let (nr, mut returns) = r.vec(1)?;
     for _ in 0..nr {
         returns.push(dec_abiparam(r)?);
     }
@@ -1071,7 +1128,7 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
     })
 }
 
-pub(crate) fn write_func_decl(w: &mut Writer<'_>, d: &FuncDecl) {
+pub(crate) fn write_func_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &FuncDecl) {
     w.str(&d.name);
     write_signature(w, &d.sig);
     w.u8(enc_linkage(d.linkage));
@@ -1103,7 +1160,7 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
     })
 }
 
-pub(crate) fn write_data_decl(w: &mut Writer<'_>, d: &DataDecl) {
+pub(crate) fn write_data_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &DataDecl) {
     w.str(&d.name);
     w.u8(enc_linkage(d.linkage));
     w.u8(enc_data_kind(d.kind));
@@ -1123,8 +1180,7 @@ pub(crate) fn read_data_decl(r: &mut Reader<'_>) -> io::Result<DataDecl> {
     let kind = dec_data_kind(r.u8()?)?;
     let align = r.varu32()?;
     let bytes = r.bytes()?;
-    let nr = r.len_min(4)?;
-    let mut relocs = Vec::with_capacity(nr);
+    let (nr, mut relocs) = r.vec(4)?;
     for _ in 0..nr {
         let offset = r.varu32()?;
         let target = dec_symbol(r)?;
@@ -1134,7 +1190,7 @@ pub(crate) fn read_data_decl(r: &mut Reader<'_>) -> io::Result<DataDecl> {
     Ok(DataDecl { name, linkage, kind, align, bytes, relocs })
 }
 
-pub(crate) fn write_module_decls(w: &mut Writer<'_>, decls: &ModuleDecls) {
+pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, decls: &ModuleDecls) {
     w.len(decls.funcs.len());
     for f in &decls.funcs {
         write_func_decl(w, f);
@@ -1174,13 +1230,11 @@ pub(crate) fn write_module_decls(w: &mut Writer<'_>, decls: &ModuleDecls) {
 }
 
 pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
-    let nf = r.len_min(6)?;
-    let mut funcs = Vec::with_capacity(nf);
+    let (nf, mut funcs) = r.vec(6)?;
     for _ in 0..nf {
         funcs.push(read_func_decl(r)?);
     }
-    let nd = r.len_min(6)?;
-    let mut datas = Vec::with_capacity(nd);
+    let (nd, mut datas) = r.vec(6)?;
     for _ in 0..nd {
         datas.push(read_data_decl(r)?);
     }
@@ -1194,13 +1248,11 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
         let producer = r.string()?;
         let name = r.string()?;
         let comp_dir = r.string()?;
-        let nfiles = r.len_min(1)?;
-        let mut files = Vec::with_capacity(nfiles);
+        let (nfiles, mut files) = r.vec(1)?;
         for _ in 0..nfiles {
             files.push(r.string()?);
         }
-        let nfuncs = r.len_min(5)?;
-        let mut dfuncs = Vec::with_capacity(nfuncs);
+        let (nfuncs, mut dfuncs) = r.vec(5)?;
         for _ in 0..nfuncs {
             let func = FuncId(r.varu32()?);
             let name = r.string()?;
@@ -1418,39 +1470,36 @@ pub(crate) fn read_function(
     let has_tail = (flags & 0x08) != 0;
     let opt_cap = r.u8()?;
 
-    let n_insts = r.len_min(1)?;
-    let mut insts = Vec::with_capacity(n_insts);
+    let (n_insts, mut insts) = r.vec(1)?;
     for _ in 0..n_insts {
         insts.push(dec_inst(r)?);
     }
 
-    let n_results = r.len_min(1)?;
-    let mut results = Vec::with_capacity(n_results);
+    let (n_results, mut results) = r.vec(1)?;
     let mut cursor = 0u32;
     for _ in 0..n_results {
         match r.u8()? {
             0 => results.push(Results { first: 0, len: 0 }),
             1 => {
                 results.push(Results { first: cursor, len: 1 });
-                cursor = cursor.wrapping_add(1);
+                cursor = cursor.checked_add(1).ok_or_else(invalid)?;
             }
             2 => {
                 results.push(Results { first: cursor, len: 2 });
-                cursor = cursor.wrapping_add(2);
+                cursor = cursor.checked_add(2).ok_or_else(invalid)?;
             }
             3 => results.push(Results { first: cursor, len: 0 }),
             4 => {
                 let first = r.varu32()?;
                 let len = r.varu16()?;
                 results.push(Results { first, len });
-                cursor = first.wrapping_add(len as u32);
+                cursor = first.checked_add(len as u32).ok_or_else(invalid)?;
             }
             _ => return Err(invalid()),
         }
     }
 
-    let n_values = r.len_min(1)?;
-    let mut values = Vec::with_capacity(n_values);
+    let (n_values, mut values) = r.vec(1)?;
     let mut next_inst = 0u32;
     for _ in 0..n_values {
         let tb = r.u8()?;
@@ -1495,23 +1544,20 @@ pub(crate) fn read_function(
         values.push(ValueData { ty, def });
     }
 
-    let n_pool = r.len_min(1)?;
-    let mut pool = Vec::with_capacity(n_pool);
+    let (n_pool, mut pool) = r.vec(1)?;
     for _ in 0..n_pool {
         pool.push(Value(r.varu32()?));
     }
 
-    let n_blocks = r.len_min(3)?;
-    let mut blocks = Vec::with_capacity(n_blocks);
+    let (n_blocks, mut blocks) = r.vec(3)?;
     for _ in 0..n_blocks {
         let cold = r.bool()?;
-        let np = r.len_min(1)?;
-        let mut params = SmallVec::with_capacity(np);
+        let (np, initial) = r.collection_len::<Value>(1)?;
+        let mut params = SmallVec::with_capacity(initial);
         for _ in 0..np {
             params.push(Value(r.varu32()?));
         }
-        let ni = r.len_min(1)?;
-        let mut binsts = Vec::with_capacity(ni);
+        let (ni, mut binsts) = r.vec(1)?;
         let mut prev = 0u32;
         for _ in 0..ni {
             let delta = r.vars32()?;
@@ -1522,8 +1568,7 @@ pub(crate) fn read_function(
         blocks.push(BlockData { params, insts: binsts, cold });
     }
 
-    let n_layout = r.len_min(1)?;
-    let mut layout = Vec::with_capacity(n_layout);
+    let (n_layout, mut layout) = r.vec(1)?;
     let mut prev_b = 0u32;
     for _ in 0..n_layout {
         let delta = r.vars32()?;
@@ -1536,23 +1581,19 @@ pub(crate) fn read_function(
         if has_tail {
             let heap_promoted = r.varu32()?;
 
-            let n_slots = r.len_min(2)?;
-            let mut slots = Vec::with_capacity(n_slots);
+            let (n_slots, mut slots) = r.vec(2)?;
             for _ in 0..n_slots {
                 slots.push(StackSlotData { size: r.varu32()?, align: r.varu32()? });
             }
 
-            let n_sigs = r.len_min(3)?;
-            let mut sigs = Vec::with_capacity(n_sigs);
+            let (n_sigs, mut sigs) = r.vec(3)?;
             for _ in 0..n_sigs {
                 sigs.push(read_signature(r)?);
             }
 
-            let n_switches = r.len_min(3)?;
-            let mut switches = Vec::with_capacity(n_switches);
+            let (n_switches, mut switches) = r.vec(3)?;
             for _ in 0..n_switches {
-                let nc = r.len_min(3)?;
-                let mut cases = Vec::with_capacity(nc);
+                let (nc, mut cases) = r.vec(3)?;
                 for _ in 0..nc {
                     let val = r.varu64()?;
                     let bc = dec_block_call(r)?;
@@ -1562,20 +1603,17 @@ pub(crate) fn read_function(
                 switches.push(SwitchData { cases, default });
             }
 
-            let n_ro = r.len_min(2)?;
-            let mut ro_args = Vec::with_capacity(n_ro);
+            let (n_ro, mut ro_args) = r.vec(2)?;
             for _ in 0..n_ro {
                 ro_args.push((r.varu32()?, r.varu32()?));
             }
             let noalias_args = r.u32_vec()?;
-            let n_deref = r.len_min(2)?;
-            let mut deref_args = Vec::with_capacity(n_deref);
+            let (n_deref, mut deref_args) = r.vec(2)?;
             for _ in 0..n_deref {
                 deref_args.push((r.varu32()?, r.varu32()?));
             }
 
-            let n_emit = r.len_min(1)?;
-            let mut emit_order = Vec::with_capacity(n_emit);
+            let (n_emit, mut emit_order) = r.vec(1)?;
             let mut prev_e = 0u32;
             for _ in 0..n_emit {
                 let delta = r.vars32()?;

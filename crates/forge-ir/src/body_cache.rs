@@ -147,11 +147,15 @@ fn hash_function_with(f: &Function, buf: &mut Vec<u8>) -> Digest {
     let mut w = crate::wire::Writer::new(buf);
     crate::wire::write_function(&mut w, f, true);
     let digest = *blake3::hash(buf).as_bytes();
+    trim_hash_buffer(buf);
+    digest
+}
+
+fn trim_hash_buffer(buf: &mut Vec<u8>) {
     if buf.capacity() > (4 << 20) {
         buf.clear();
         buf.shrink_to(64 << 10);
     }
-    digest
 }
 
 #[derive(Default)]
@@ -159,6 +163,22 @@ struct KeyScratch {
     buf: Vec<u8>,
     seen: FxHashSet<crate::DataId>,
     work: Vec<crate::DataId>,
+}
+
+struct RetainScratch<'a>(&'a mut KeyScratch);
+
+impl Drop for RetainScratch<'_> {
+    fn drop(&mut self) {
+        const MAX_RETAINED_IDS: usize = 64 << 10;
+        let scratch = &mut *self.0;
+        trim_hash_buffer(&mut scratch.buf);
+        if scratch.seen.capacity() > MAX_RETAINED_IDS {
+            scratch.seen = FxHashSet::default();
+        }
+        if scratch.work.capacity() > MAX_RETAINED_IDS {
+            scratch.work = Vec::new();
+        }
+    }
 }
 
 thread_local! {
@@ -321,7 +341,9 @@ impl FunctionCache {
         if f.insts.len() < 32 {
             return None;
         }
-        KEY_SCRATCH.with_borrow_mut(|scratch| {
+        let key = |scratch: &mut KeyScratch| {
+            let guard = RetainScratch(scratch);
+            let scratch = &mut *guard.0;
             let mut h = self.common.clone();
             h.update(&hash_function_with(f, &mut scratch.buf));
             // Late passes can read the data a symbol_addr names, and fold a
@@ -357,7 +379,9 @@ impl FunctionCache {
                 }
             }
             Some(*h.finalize().as_bytes())
-        })
+        };
+        KEY_SCRATCH.try_with(|scratch| key(&mut scratch.borrow_mut()))
+            .unwrap_or_else(|_| key(&mut KeyScratch::default()))
     }
 
     pub fn restore<T: serde::de::DeserializeOwned>(&self, id: FuncId, key: Digest) -> Option<T> {

@@ -710,17 +710,19 @@ fn verify_wire_deferred(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let Some(id) = h.deferred.filter(|s| !s.is_empty()) else {
         return Ok(());
     };
-    let mut pos = nl + 1;
-    let count = name_count(h.private, h.asm, bytes.len() - pos).ok_or_else(bad)?;
-    let mut name_slices = Vec::with_capacity(count);
-    for _ in 0..count {
-        let end = bytes[pos..].iter().position(|&b| b == b'\n').map(|n| pos + n).ok_or_else(bad)?;
-        name_slices.push(&bytes[pos..end]);
-        pos = end + 1;
-    }
+    let rest = &bytes[nl + 1..];
+    let count = name_count(h.private, h.asm, rest.len()).ok_or_else(bad)?;
+    let names_len = if count == 0 {
+        0
+    } else {
+        rest.iter().enumerate().filter_map(|(i, &b)| (b == b'\n').then_some(i))
+            .nth(count - 1).ok_or_else(bad)? + 1
+    };
+    let (names, payload) = rest.split_at(names_len);
+    let name_slices = names.split(|&b| b == b'\n').take(count);
     let prefix = header_str.split_once(" 1 id=").ok_or_else(bad)?.0;
     let target = h.target.ok_or_else(bad)?;
-    let expected = module_identity_bin(prefix, target, name_slices.into_iter(), &bytes[pos..]);
+    let expected = module_identity_bin(prefix, target, name_slices, payload);
     if id != expected {
         return Err(format!("{}: deferred module contents do not match the header", path.display()));
     }

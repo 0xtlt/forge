@@ -1134,7 +1134,8 @@ fn read_with_stamp(path: &Path) -> io::Result<(Vec<u8>, Option<String>)> {
     Ok((data, stamp))
 }
 
-/// Records the identity of an output file next to it (see module doc).
+/// Records the identity of a test output file next to it.
+#[cfg(test)]
 fn write_id(artifact: &Path, k1: &str, sha: &str, complete: bool) {
     let stamp = fs::metadata(artifact).ok().and_then(|md| extern_stamp(&md));
     write_id_with_stamp(artifact, k1, sha, complete, stamp.as_deref());
@@ -2282,7 +2283,8 @@ impl Unit<'_> {
             if restored == Method::Copy {
                 method = Method::Copy;
             }
-            write_id(&dest, &self.k1, &o.sha, self.complete);
+            // The destination may already have been replaced by another writer.
+            write_id_with_stamp(&dest, &self.k1, &o.sha, self.complete, None);
             bytes += o.size;
         }
         if let (Some((name, _)), Some(text)) = (&m.depinfo, dep) {
@@ -2332,6 +2334,7 @@ impl Unit<'_> {
             sha: String,
             size: u64,
             stamp: String,
+            read_started: SystemTime,
             leak: Option<&'static str>,
         }
         let pipelined: std::cell::RefCell<HashMap<PathBuf, PipelinedMeta>> = Default::default();
@@ -2340,13 +2343,14 @@ impl Unit<'_> {
         let on_line = |line: &[u8]| {
             if contains(line, b"\"emit\":\"metadata\"")
                 && let Some(path) = std::str::from_utf8(line).ok().and_then(reported_artifact)
-                && let Ok((data, stamp)) = read_with_stamp(&path)
             {
+                let read_started = SystemTime::now();
+                let Ok((data, stamp)) = read_with_stamp(&path) else { return };
                 let sha = sha256::hex_of(&data);
                 write_id_with_stamp(&path, &self.k1, &sha, self.complete, stamp.as_deref());
                 if let Some(stamp) = stamp {
                     let leak = if why_not.is_none() { check_leaks(&data) } else { None };
-                    pipelined.borrow_mut().insert(path, PipelinedMeta { sha, size: data.len() as u64, stamp, leak });
+                    pipelined.borrow_mut().insert(path, PipelinedMeta { sha, size: data.len() as u64, stamp, read_started, leak });
                 }
             }
         };
@@ -2405,7 +2409,9 @@ impl Unit<'_> {
         let mut pipelined = pipelined.into_inner();
         for OutputFile { rel, path, exec, .. } in outputs {
             if let Some(meta) = pipelined.remove(&path)
-                && fs::metadata(&path).ok().and_then(|md| extern_stamp(&md)).as_deref() == Some(meta.stamp.as_str())
+                && let Ok(md) = fs::metadata(&path)
+                && store::settled(&md, meta.read_started)
+                && extern_stamp(&md).as_deref() == Some(meta.stamp.as_str())
             {
                 if why_not.is_none() {
                     why_not = meta.leak;
