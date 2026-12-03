@@ -5,7 +5,7 @@ use crate::function::Function;
 use crate::types::*;
 
 /// Symbol linkage and visibility.
-#[derive(serde::Serialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Linkage {
     /// Defined elsewhere.
     Import,
@@ -57,7 +57,7 @@ impl Linkage {
     }
 }
 
-#[derive(serde::Serialize, Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub enum InlineHint {
     #[default]
     None,
@@ -66,7 +66,7 @@ pub enum InlineHint {
     Never,
 }
 
-#[derive(serde::Serialize, Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct FuncDecl {
     pub name: String,
     pub sig: Signature,
@@ -82,7 +82,7 @@ pub struct FuncDecl {
     pub drop_glue: bool,
 }
 
-#[derive(serde::Serialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum DataKind {
     /// Read-only constant data.
     ReadOnly,
@@ -127,14 +127,14 @@ impl DataKind {
 }
 
 /// An absolute pointer-sized relocation inside a data object.
-#[derive(serde::Serialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct DataReloc {
     pub offset: u32,
     pub target: Symbol,
     pub addend: i64,
 }
 
-#[derive(serde::Serialize, Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct DataDecl {
     pub name: String,
     pub linkage: Linkage,
@@ -148,7 +148,7 @@ pub struct DataDecl {
 
 /// Source-level debug information of a module: what the object writer
 /// turns into DWARF line tables.
-#[derive(serde::Serialize, Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct DebugInfo {
     pub producer: String,
     /// Name of the compile unit.
@@ -160,7 +160,7 @@ pub struct DebugInfo {
     pub funcs: Vec<DebugFunc>,
 }
 
-#[derive(serde::Serialize, Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct DebugFunc {
     pub func: FuncId,
     /// Source-level name.
@@ -189,7 +189,7 @@ pub fn unpack_loc(loc: u32) -> (u32, u32) {
 
 /// Declarations of everything a module can reference. Shared read-only by
 /// all function compilations, so codegen can run on many threads at once.
-#[derive(serde::Serialize, Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct ModuleDecls {
     pub funcs: Vec<FuncDecl>,
     pub datas: Vec<DataDecl>,
@@ -221,7 +221,9 @@ pub struct ModuleDecls {
     pub home: Vec<u32>,
     /// Source-level debug information (`-Cdebuginfo`); `None` without it.
     pub debug: Option<Box<DebugInfo>>,
+    #[serde(skip)]
     func_names: FxHashMap<String, FuncId>,
+    #[serde(skip)]
     data_names: FxHashMap<String, DataId>,
 }
 
@@ -300,6 +302,19 @@ impl ModuleDecls {
     }
     pub fn data_by_name(&self, name: &str) -> Option<DataId> {
         self.data_names.get(name).copied()
+    }
+    /// Rebuilds the name-lookup maps from `funcs` and `datas` (e.g. after deserialization).
+    pub fn rebuild_indices(&mut self) {
+        self.func_names.clear();
+        self.func_names.reserve(self.funcs.len());
+        for (i, f) in self.funcs.iter().enumerate() {
+            self.func_names.insert(f.name.clone(), FuncId::new(i));
+        }
+        self.data_names.clear();
+        self.data_names.reserve(self.datas.len());
+        for (i, d) in self.datas.iter().enumerate() {
+            self.data_names.insert(d.name.clone(), DataId::new(i));
+        }
     }
     /// Can a call of `id` unwind?
     #[inline]

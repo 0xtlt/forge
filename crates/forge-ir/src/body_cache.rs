@@ -4,27 +4,70 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::JoinHandle;
 
 use crate::{FuncId, Function, InstData, Module, ModuleDecls, Symbol};
 use bincode::Options;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+struct Scope {
+    path: PathBuf,
+    prefetched: FxHashMap<String, JoinHandle<Option<FxHashMap<FuncId, Entry>>>>,
+    pending_publishes: FxHashMap<String, JoinHandle<()>>,
+}
+
+impl Scope {
+    fn new(path: PathBuf) -> Self {
+        let mut prefetched = FxHashMap::default();
+        // Prefetch existing phase snapshots in the background while earlier
+        // phases run so edit builds do not stall on disk I/O + LZ4 + bincode.
+        for ext in ["early", "bodies", "codegen"] {
+            let p = path.with_extension(ext);
+            if p.is_file() {
+                if let Ok(handle) = std::thread::Builder::new()
+                    .name(format!("forge-cache-read-{ext}"))
+                    .spawn(move || read_snapshot(&p))
+                {
+                    prefetched.insert(ext.to_string(), handle);
+                }
+            }
+        }
+        Self {
+            path,
+            prefetched,
+            pending_publishes: FxHashMap::default(),
+        }
+    }
+
+    fn finish(self) {
+        for (_, h) in self.prefetched {
+            let _ = h.join();
+        }
+        for (_, h) in self.pending_publishes {
+            let _ = h.join();
+        }
+    }
+}
+
 thread_local! {
-    static PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
 }
 
 /// The rustc driver supplies a store generation for this compiler, target,
 /// crate and set of dependency modules. Other optimizer callers run normally.
 pub fn with_body_cache<R>(path: Option<PathBuf>, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<PathBuf>);
+    struct Restore(Option<Scope>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            PATH.replace(self.0.take());
+            if let Some(current) = SCOPE.replace(self.0.take()) {
+                current.finish();
+            }
         }
     }
-    let _restore = Restore(PATH.replace(path));
+    let next = path.map(Scope::new);
+    let _restore = Restore(SCOPE.replace(next));
     f()
 }
 
@@ -72,23 +115,24 @@ const ENTRY_BUDGET: usize = MAX_BYTES as usize - 9;
 
 pub struct FunctionCache {
     path: PathBuf,
+    extension: String,
     common: blake3::Hasher,
-    data: Vec<Digest>,
+    /// Lazily computed per-`DataId` hashes (only referenced data decls are hashed).
+    data: Vec<OnceLock<Digest>>,
     previous: FxHashMap<FuncId, Entry>,
     changed: Mutex<Changes>,
 }
 
 fn hash_value(value: &impl serde::Serialize) -> Digest {
-    thread_local! {
-        static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    }
-    BUFFER.with_borrow_mut(|buf| {
-        buf.clear();
-        bincode::DefaultOptions::new()
-            .serialize_into(&mut *buf, value)
-            .expect("in-memory IR serialization");
-        *blake3::hash(buf).as_bytes()
-    })
+    use std::io::{BufWriter, Write};
+    let mut digest = blake3::Hasher::new();
+    let mut writer = BufWriter::with_capacity(4096, &mut digest);
+    bincode::DefaultOptions::new()
+        .serialize_into(&mut writer, value)
+        .expect("in-memory IR serialization");
+    writer.flush().expect("blake3 flush");
+    drop(writer);
+    *digest.finalize().as_bytes()
 }
 
 /// Fingerprint the original IR, including SSA numbering and unused entries
@@ -109,11 +153,22 @@ impl FunctionCache {
         extension: &str,
         context: impl FnOnce() -> C,
     ) -> Option<Self> {
-        let path = PATH.with_borrow(Clone::clone)?.with_extension(extension);
+        let (path, prefetched) = SCOPE.with_borrow_mut(|scope| {
+            let scope = scope.as_mut()?;
+            // Wait if an earlier publish for this same extension is still running.
+            if let Some(h) = scope.pending_publishes.remove(extension) {
+                let _ = h.join();
+            }
+            let prefetched = scope.prefetched.remove(extension);
+            Some((scope.path.with_extension(extension), prefetched))
+        })?;
         if !module.decls.whole_program
             || module.decls.debug.is_some()
             || module.defined_funcs().count() < 512
         {
+            if let Some(h) = prefetched {
+                let _ = h.join();
+            }
             return None;
         }
         let d = &module.decls;
@@ -130,10 +185,14 @@ impl FunctionCache {
             &d.home,
             &d.funcs,
         )));
-        let data = d.datas.iter().map(hash_value).collect();
-        let previous = read_snapshot(&path).unwrap_or_default();
+        let data = (0..d.datas.len()).map(|_| OnceLock::new()).collect();
+        let previous = match prefetched {
+            Some(h) => h.join().ok().flatten().unwrap_or_default(),
+            None => read_snapshot(&path).unwrap_or_default(),
+        };
         Some(Self {
             path,
+            extension: extension.to_string(),
             common,
             data,
             previous,
@@ -168,7 +227,9 @@ impl FunctionCache {
             h.update(&id.0.to_le_bytes());
             // Removed instructions can retain a reference to a stripped
             // trailing data declaration. Such a body is simply uncached.
-            h.update(self.data.get(id.index())?);
+            let slot = self.data.get(id.index())?;
+            let digest = slot.get_or_init(|| hash_value(decls.data(id)));
+            h.update(digest);
             for r in &decls.data(id).relocs {
                 if let Symbol::Data(dep) = r.target
                     && seen.insert(dep)
@@ -202,47 +263,74 @@ impl FunctionCache {
     }
 
     pub fn publish(self) {
-        use std::io::Write;
-        let mut changes = self.changed.into_inner().unwrap();
+        let changes = self.changed.into_inner().unwrap();
         // A handful of misses costs less to redo than replacing a large snapshot.
         if changes.entries.len() <= self.previous.len() / 100 && changes.cutoff.is_none() {
             return;
         }
-        for (id, entry) in self.previous {
-            if !changes.entries.contains_key(&id) {
-                changes.insert(id, entry, ENTRY_BUDGET);
+        let path = self.path;
+        let previous = self.previous;
+        let extension = self.extension;
+        let fallback = SCOPE.with_borrow_mut(|scope| {
+            let Some(scope) = scope.as_mut() else {
+                return Some((path, changes, previous));
+            };
+            if let Some(prev) = scope.pending_publishes.remove(&extension) {
+                let _ = prev.join();
             }
+            match std::thread::Builder::new()
+                .name(format!("forge-cache-write-{extension}"))
+                .spawn(move || publish_sync(path, changes, previous))
+            {
+                Ok(handle) => {
+                    scope.pending_publishes.insert(extension, handle);
+                    None
+                }
+                Err(_) => None,
+            }
+        });
+        if let Some((path, changes, previous)) = fallback {
+            publish_sync(path, changes, previous);
         }
-        let Ok(bytes) = bincode::DefaultOptions::new()
-            .with_limit(MAX_BYTES)
-            .serialize(&changes.entries)
-        else {
-            return;
-        };
-        drop(changes);
-        let Some(dir) = self.path.parent() else {
-            return;
-        };
-        if std::fs::create_dir_all(dir).is_err() {
-            return;
+    }
+}
+
+fn publish_sync(path: PathBuf, mut changes: Changes, previous: FxHashMap<FuncId, Entry>) {
+    use std::io::Write;
+    for (id, entry) in previous {
+        if !changes.entries.contains_key(&id) {
+            changes.insert(id, entry, ENTRY_BUDGET);
         }
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let tmp = self.path.with_extension(format!(
-            "tmp{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let save = || -> std::io::Result<()> {
-            let mut out = std::fs::File::create_new(&tmp)?;
-            let payload = pack_snapshot(bytes);
-            out.write_all(blake3::hash(&payload).as_bytes())?;
-            out.write_all(&payload)?;
-            drop(out);
-            std::fs::rename(&tmp, &self.path)
-        };
-        if save().is_err() {
-            let _ = std::fs::remove_file(tmp);
-        }
+    }
+    let Ok(bytes) = bincode::DefaultOptions::new()
+        .with_limit(MAX_BYTES)
+        .serialize(&changes.entries)
+    else {
+        return;
+    };
+    drop(changes);
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let tmp = path.with_extension(format!(
+        "tmp{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let save = || -> std::io::Result<()> {
+        let mut out = std::fs::File::create_new(&tmp)?;
+        let payload = pack_snapshot(bytes);
+        out.write_all(blake3::hash(&payload).as_bytes())?;
+        out.write_all(&payload)?;
+        drop(out);
+        std::fs::rename(&tmp, &path)
+    };
+    if save().is_err() {
+        let _ = std::fs::remove_file(tmp);
     }
 }
 
@@ -426,6 +514,46 @@ mod tests {
             assert!(snapshot(&m, 3).key(m.body(id).unwrap(), &m.decls).is_none());
             m.decls.debug = Some(Default::default());
             assert!(FunctionCache::open(&m, "bodies", || 3).is_none());
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn async_publish_and_prefetch_roundtrip_across_scopes() {
+        let dir = std::env::temp_dir().join(format!("forge-body-cache-async-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unit.bodies");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("early"));
+        let _ = std::fs::remove_file(path.with_extension("codegen"));
+
+        let mut m = Module::new();
+        m.decls.whole_program = true;
+        for i in 0..512 {
+            let name = format!("f{i}");
+            let id = m.declare_func(&name, Signature::default(), Linkage::Local);
+            m.define_func(id, Function::new(name, Signature::default()));
+        }
+        let id = FuncId::new(0);
+        m.bodies[0].as_mut().unwrap().insts.resize(32, InstData::Trap { code: crate::TrapCode(1) });
+
+        let mut keys = [Digest::default(); 3];
+        with_body_cache(Some(path.clone()), || {
+            for (i, ext) in ["early", "bodies", "codegen"].iter().enumerate() {
+                let c = FunctionCache::open(&m, ext, || i as u8).unwrap();
+                let k = c.key(m.body(id).unwrap(), &m.decls).unwrap();
+                keys[i] = k;
+                c.record(id, k, &vec![i as u8; 16]);
+                c.publish();
+            }
+        });
+        // Second scope triggers background prefetch of all three extensions.
+        with_body_cache(Some(path.clone()), || {
+            for (i, ext) in ["early", "bodies", "codegen"].iter().enumerate() {
+                let c = FunctionCache::open(&m, ext, || i as u8).unwrap();
+                let restored: Vec<u8> = c.restore(id, keys[i]).unwrap();
+                assert_eq!(restored, vec![i as u8; 16]);
+            }
         });
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -38,6 +38,7 @@ use rustc_structures::CrateType;
 use crate::backend::ir;
 
 const MAGIC: &str = "forge-lto 2";
+const MAGIC_BIN: &str = "forge-lto 3";
 
 /// What the whole-program mode asks of a module.
 #[derive(Clone, Debug, Default)]
@@ -214,6 +215,7 @@ fn deferred_identity(path: &Path) -> Option<String> {
 }
 
 struct Header<'a> {
+    binary: bool,
     private: usize,
     asm: usize,
     level: u8,
@@ -223,7 +225,14 @@ struct Header<'a> {
 }
 
 fn parse_header(line: &str) -> Option<Header<'_>> {
-    let mut fields = line.strip_prefix(MAGIC)?.strip_prefix(' ')?.split_ascii_whitespace();
+    let (binary, rest) = if let Some(r) = line.strip_prefix(MAGIC_BIN) {
+        (true, r)
+    } else if let Some(r) = line.strip_prefix(MAGIC) {
+        (false, r)
+    } else {
+        return None;
+    };
+    let mut fields = rest.strip_prefix(' ')?.split_ascii_whitespace();
     let private = fields.next()?.parse().ok()?;
     let asm = fields.next()?.parse().ok()?;
     let level = fields.next()?.parse::<u8>().ok().filter(|&n| n <= 3)?;
@@ -246,7 +255,7 @@ fn parse_header(line: &str) -> Option<Header<'_>> {
         _ => return None,
     };
     if fields.next().is_some() { return None; }
-    Some(Header { private, asm, level, deferred, target })
+    Some(Header { binary, private, asm, level, deferred, target })
 }
 
 // The rlib's symbol table selects the sidecar generation required by this
@@ -321,7 +330,7 @@ pub(crate) fn missing_native_code(sess: &rustc_session::Session, why: String) ->
 pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions, out: &Path, wait: bool, config: Option<&std::ffi::OsStr>) -> Result<bool, String> {
     let scan = scan(module, true)?;
     let mut key = Key::new();
-    key.field(scan.text.as_bytes());
+    key.field(scan.raw_bytes());
     key.field(base.triple.as_bytes());
     key.field(&[base.verify as u8, base.function_sections as u8]);
     // The configuration includes the plugin identity and backend flags.
@@ -347,12 +356,14 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
             return Ok(true);
         }
     }
-    let m = ir::parse::parse_module(&scan.text[scan.ir..]).map_err(|e| format!("{}: {e}", module.display()))?;
+    let target = scan.target.clone();
+    let level = scan.level;
+    let m = scan.into_module().map_err(|e| format!("{}: {e}", module.display()))?;
     let mut opts = base.clone();
-    if let Some(target) = scan.target {
+    if let Some(target) = target {
         opts.triple = target;
     }
-    opts.opt_level = match scan.level {
+    opts.opt_level = match level {
         0 => crate::backend::OptLevel::O0,
         1 => crate::backend::OptLevel::O1,
         2 => crate::backend::OptLevel::O2,
@@ -409,16 +420,64 @@ fn module_identity(header: &str, target: &str, private: &[String], asm_syms: &[S
     key.hex()
 }
 
+fn module_identity_bin(header: &str, target: &str, private: &[String], asm_syms: &[String], payload: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut h = blake3::Hasher::new();
+    let mut feed = |data: &[u8]| {
+        h.update(&(data.len() as u64).to_le_bytes());
+        h.update(data);
+    };
+    feed(header.as_bytes());
+    feed(target.as_bytes());
+    for name in private.iter().chain(asm_syms) {
+        feed(name.as_bytes());
+    }
+    feed(payload);
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &digest.as_bytes()[..16] {
+        write!(hex, "{b:02x}").unwrap();
+    }
+    hex
+}
+
 /// Return the identity to include in the archive symbol. The header also
 /// records the producer's target for native fallback.
 pub(crate) fn write_as(path: &Path, module: &ir::Module, private: &[String], asm_syms: &[String], level: u8, deferred_target: Option<&str>) -> Result<String, String> {
     use std::fmt::Write as _;
     use std::io::Write as _;
-    let text = ir::print::module_to_string(module);
-    let mut header = format!("{MAGIC} {} {} {level}", private.len(), asm_syms.len());
+    let text_mode = crate::env_flag("FORGE_LTO_TEXT");
     let mut id = String::new();
+    let tmp = path.with_extension(format!("forge-lto.tmp{}", std::process::id()));
+    if text_mode {
+        let text = ir::print::module_to_string(module);
+        let mut header = format!("{MAGIC} {} {} {level}", private.len(), asm_syms.len());
+        if let Some(target) = deferred_target {
+            id = module_identity(&header, target, private, asm_syms, &text);
+            write!(header, " 1 id={id} target={target}").unwrap();
+        }
+        header.push('\n');
+        for n in private.iter().chain(asm_syms) {
+            header.push_str(n);
+            header.push('\n');
+        }
+        let save = || -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(header.as_bytes())?;
+            forge_ir::sidecar::write_body(&mut f, &text)?;
+            std::fs::rename(&tmp, path)
+        };
+        if let Err(e) = save() {
+            let _ = std::fs::remove_file(tmp);
+            return Err(format!("cannot write {}: {e}", path.display()));
+        }
+        return Ok(id);
+    }
+    let payload = forge_ir::sidecar::encode_binary_module(module)
+        .map_err(|e| format!("cannot encode {}: {e}", path.display()))?;
+    let mut header = format!("{MAGIC_BIN} {} {} {level}", private.len(), asm_syms.len());
     if let Some(target) = deferred_target {
-        id = module_identity(&header, target, private, asm_syms, &text);
+        id = module_identity_bin(&header, target, private, asm_syms, &payload);
         write!(header, " 1 id={id} target={target}").unwrap();
     }
     header.push('\n');
@@ -426,12 +485,10 @@ pub(crate) fn write_as(path: &Path, module: &ir::Module, private: &[String], asm
         header.push_str(n);
         header.push('\n');
     }
-    // Publish the header and IR together without copying the IR string.
-    let tmp = path.with_extension(format!("forge-lto.tmp{}", std::process::id()));
     let save = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(header.as_bytes())?;
-        forge_ir::sidecar::write_body(&mut f, &text)?;
+        forge_ir::sidecar::write_binary_body(&mut f, &payload)?;
         std::fs::rename(&tmp, path)
     };
     if let Err(e) = save() {
@@ -485,10 +542,24 @@ struct FuncItem {
     refs: Vec<u32>,
 }
 
+enum ScanPayload {
+    Text {
+        text: String,
+        /// Where the module itself begins in `text`.
+        ir: usize,
+    },
+    Binary {
+        bytes: Vec<u8>,
+        /// Where the binary payload (`[index_len][BinIndex][bodies]`) begins in `bytes`.
+        body_start: usize,
+        /// Where the concatenated body bytes begin in `bytes` (set when `index` is `Some`).
+        bodies_offset: usize,
+        index: Option<forge_ir::sidecar::BinIndex>,
+    },
+}
+
 struct Scan {
-    text: String,
-    /// Where the module itself begins in `text`.
-    ir: usize,
+    payload: ScanPayload,
     private: Vec<String>,
     asm_syms: Vec<String>,
     level: u8,
@@ -497,6 +568,42 @@ struct Scan {
     funcs: Vec<FuncItem>,
     /// The data objects defined here: the symbol, what its relocations name.
     datas: Vec<(u32, Vec<u32>)>,
+}
+
+impl Scan {
+    fn raw_bytes(&self) -> &[u8] {
+        match &self.payload {
+            ScanPayload::Text { text, .. } => text.as_bytes(),
+            ScanPayload::Binary { bytes, .. } => bytes,
+        }
+    }
+
+    fn raw_len(&self) -> usize {
+        self.raw_bytes().len()
+    }
+
+    fn into_module(self) -> Result<ir::Module, String> {
+        match self.payload {
+            ScanPayload::Text { text, ir } => ir::parse::parse_module(&text[ir..]).map_err(|e| e.to_string()),
+            ScanPayload::Binary { bytes, body_start, bodies_offset, index } => {
+                if let Some(mut index) = index {
+                    let raw_bodies = bytes.get(bodies_offset..).ok_or_else(|| "truncated binary LTO module".to_string())?;
+                    index.decls.rebuild_indices();
+                    let mut bodies = vec![None; index.decls.funcs.len()];
+                    for entry in &index.funcs {
+                        let idx = entry.id.index();
+                        if idx >= bodies.len() {
+                            return Err("invalid function id in binary LTO module".into());
+                        }
+                        bodies[idx] = Some(forge_ir::sidecar::decode_binary_func(raw_bodies, entry).map_err(|e| e.to_string())?);
+                    }
+                    Ok(ir::Module { decls: index.decls, bodies })
+                } else {
+                    forge_ir::sidecar::decode_binary_module(&bytes[body_start..]).map_err(|e| e.to_string())
+                }
+            }
+        }
+    }
 }
 
 fn name_hash(name: &str) -> u64 {
@@ -544,17 +651,17 @@ fn name_count(private: usize, asm: usize, remaining_bytes: usize) -> Option<usiz
 }
 
 fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
-    let (text, _) = read_text(path, false)?;
-    scan_text(path, text, eager)
+    let (bytes, _) = read_bytes(path, false)?;
+    scan_bytes(path, bytes, eager)
 }
 
 /// The key describes exactly the bytes passed to the scanner, including
 /// when another compiler replaces the path while we are reading it.
-fn read_text(path: &Path, keyed: bool) -> Result<(String, Option<String>), String> {
-    read_text_for(path, keyed, archive_id(path))
+fn read_bytes(path: &Path, keyed: bool) -> Result<(Vec<u8>, Option<String>), String> {
+    read_bytes_for(path, keyed, archive_id(path))
 }
 
-fn read_text_for(path: &Path, keyed: bool, expected: Option<&str>) -> Result<(String, Option<String>), String> {
+fn read_bytes_for(path: &Path, keyed: bool, expected: Option<&str>) -> Result<(Vec<u8>, Option<String>), String> {
     let err = |e| format!("cannot read {}: {e}", path.display());
     let bytes = std::fs::read(path).map_err(err)?;
     let key = if keyed || expected.is_some() {
@@ -569,14 +676,128 @@ fn read_text_for(path: &Path, keyed: bool, expected: Option<&str>) -> Result<(St
         })
     } else { None };
     let bytes = forge_ir::sidecar::decode(bytes).map_err(err)?;
-    let text = String::from_utf8(bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    Ok((text, key))
+    Ok((bytes, key))
 }
 
+#[cfg(test)]
 fn scan_text(path: &Path, text: String, eager: bool) -> Result<Scan, String> {
+    scan_bytes(path, text.into_bytes(), eager)
+}
+
+fn scan_bytes(path: &Path, bytes: Vec<u8>, eager: bool) -> Result<Scan, String> {
+    let bad = || format!("{}: not a Forge LTO module", path.display());
+    let nl = bytes.iter().position(|&b| b == b'\n').ok_or_else(bad)?;
+    let header_str = std::str::from_utf8(&bytes[..nl]).map_err(|_| bad())?;
+    let Header { binary, private: np, asm: na, level, deferred, target } = parse_header(header_str).ok_or_else(bad)?;
+    if !binary {
+        let text = String::from_utf8(bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        return scan_text_inner(path, text, eager);
+    }
+    let mut pos = nl + 1;
+    let count = name_count(np, na, bytes.len() - pos).ok_or_else(bad)?;
+    let mut names = Vec::new();
+    for _ in 0..count {
+        let end = bytes[pos..].iter().position(|&b| b == b'\n').map(|n| pos + n).ok_or_else(bad)?;
+        let name = std::str::from_utf8(&bytes[pos..end]).map_err(|_| bad())?;
+        names.push(name.to_string());
+        pos = end + 1;
+    }
+    let asm_syms = names.split_off(np);
+    let private = names;
+    let body_start = pos;
+    if let Some(id) = deferred.filter(|s| !s.is_empty()) {
+        let prefix = header_str.split_once(" 1 id=").ok_or_else(bad)?.0;
+        let expected = module_identity_bin(prefix, target.ok_or_else(bad)?, &private, &asm_syms, &bytes[body_start..]);
+        if id != expected {
+            return Err(format!("{}: deferred module contents do not match the header", path.display()));
+        }
+    }
+    let target = target.map(str::to_owned);
+    if eager {
+        return Ok(Scan {
+            payload: ScanPayload::Binary { bytes, body_start, bodies_offset: 0, index: None },
+            private,
+            asm_syms,
+            level,
+            target,
+            syms: Vec::new(),
+            funcs: Vec::new(),
+            datas: Vec::new(),
+        });
+    }
+    let (index, raw_bodies) = forge_ir::sidecar::decode_binary_index(&bytes[body_start..]).map_err(|_| bad())?;
+    let bodies_offset = bytes.len() - raw_bodies.len();
+    let internal: rustc_hash::FxHashSet<&str> = private.iter().map(|n| n.as_str()).collect();
+    let mut table: rustc_hash::FxHashMap<&str, u32> = Default::default();
+    let mut syms: Vec<Sym> = Vec::with_capacity(index.decls.funcs.len() + index.decls.datas.len());
+    let mut func_sym: Vec<u32> = Vec::with_capacity(index.decls.funcs.len());
+    for d in &index.decls.funcs {
+        let id = intern(&mut table, &mut syms, &d.name);
+        syms[id as usize].own = d.linkage == ir::Linkage::Local && !is_mangled(&d.name);
+        func_sym.push(id);
+    }
+    let mut data_sym: Vec<u32> = Vec::with_capacity(index.decls.datas.len());
+    let mut datas = Vec::new();
+    for d in &index.decls.datas {
+        let id = intern(&mut table, &mut syms, &d.name);
+        let s = &mut syms[id as usize];
+        s.own = d.linkage == ir::Linkage::Local;
+        s.root |= d.linkage.is_definition() && (d.linkage != ir::Linkage::Local || d.kind.is_macho_initializer());
+        data_sym.push(id);
+    }
+    for (di, d) in index.decls.datas.iter().enumerate() {
+        if d.linkage.is_definition() {
+            let refs = d.relocs.iter().map(|r| match r.target {
+                ir::Symbol::Func(f) => func_sym[f.index()],
+                ir::Symbol::Data(da) => data_sym[da.index()],
+            }).collect();
+            datas.push((data_sym[di], refs));
+        }
+    }
+    let mut funcs = Vec::with_capacity(index.funcs.len());
+    for entry in &index.funcs {
+        let fi = entry.id.index();
+        let d = index.decls.funcs.get(fi).ok_or_else(bad)?;
+        let sid = func_sym[fi];
+        let s = &mut syms[sid as usize];
+        s.root |= match d.linkage {
+            ir::Linkage::Local => false,
+            ir::Linkage::Hidden | ir::Linkage::Export => !internal.contains(d.name.as_str()),
+            _ => true,
+        };
+        let mut refs = Vec::with_capacity(entry.func_refs.len() + entry.data_refs.len());
+        for &fr in &entry.func_refs {
+            refs.push(*func_sym.get(fr.index()).ok_or_else(bad)?);
+        }
+        for &dr in &entry.data_refs {
+            refs.push(*data_sym.get(dr.index()).ok_or_else(bad)?);
+        }
+        funcs.push(FuncItem { sym: sid, start: 0, brace: 0, end: 0, refs });
+    }
+    if let Some(p) = index.decls.personality {
+        let sid = *func_sym.get(p.index()).ok_or_else(bad)?;
+        syms[sid as usize].root = true;
+    }
+    for name in &asm_syms {
+        let id = intern(&mut table, &mut syms, name);
+        syms[id as usize].root = true;
+    }
+    Ok(Scan {
+        payload: ScanPayload::Binary { bytes, body_start, bodies_offset, index: Some(index) },
+        private,
+        asm_syms,
+        level,
+        target,
+        syms,
+        funcs,
+        datas,
+    })
+}
+
+fn scan_text_inner(path: &Path, text: String, eager: bool) -> Result<Scan, String> {
     let bad = || format!("{}: not a Forge LTO module", path.display());
     let (header, mut rest) = text.split_once('\n').ok_or_else(bad)?;
-    let Header { private: np, asm: na, level, deferred, target } = parse_header(header).ok_or_else(bad)?;
+    let Header { private: np, asm: na, level, deferred, target, .. } = parse_header(header).ok_or_else(bad)?;
     let count = name_count(np, na, rest.len()).ok_or_else(bad)?;
     // Grow from the names actually read instead of reserving a count from disk.
     let mut names = Vec::new();
@@ -597,11 +818,20 @@ fn scan_text(path: &Path, text: String, eager: bool) -> Result<Scan, String> {
     let target = target.map(str::to_owned);
     let ir = text.len() - rest.len();
 
-    let mut scan = Scan { text, ir, private, asm_syms, level, target, syms: Vec::new(), funcs: Vec::new(), datas: Vec::new() };
+    let mut scan = Scan {
+        payload: ScanPayload::Text { text, ir },
+        private,
+        asm_syms,
+        level,
+        target,
+        syms: Vec::new(),
+        funcs: Vec::new(),
+        datas: Vec::new(),
+    };
     if eager {
         return Ok(scan);
     }
-    let text = &scan.text;
+    let ScanPayload::Text { text, .. } = &scan.payload else { unreachable!() };
     // The names this module's functions keep for other objects.
     let internal: rustc_hash::FxHashSet<&str> = scan.private.iter().map(|n| n.as_str()).collect();
     let mut table: rustc_hash::FxHashMap<&str, u32> = Default::default();
@@ -804,24 +1034,60 @@ impl Scans {
         let packer = pruned::Packer::new();
         let results = par_map(self.files, |fi, f| {
             let dead = |item: &FuncItem| live.as_ref().is_some_and(|l| !l[nodes[fi][item.sym as usize] as usize]);
-            let mut pruned = String::new();
-            let text = if f.funcs.iter().any(dead) {
-                let mut at = f.ir;
-                for item in f.funcs.iter().filter(|i| dead(i)) {
-                    pruned.push_str(&f.text[at..item.start]);
-                    pruned.push_str("decl");
-                    pruned.push_str(&f.text[item.start + 4..item.brace]);
-                    pruned.push('\n');
-                    at = item.end;
+            let Scan { payload, private, asm_syms, level, funcs, .. } = f;
+            match payload {
+                ScanPayload::Text { text, ir } => {
+                    let mut pruned = String::new();
+                    let ir_text = if funcs.iter().any(dead) {
+                        let mut at = ir;
+                        for item in funcs.iter().filter(|i| dead(i)) {
+                            pruned.push_str(&text[at..item.start]);
+                            pruned.push_str("decl");
+                            pruned.push_str(&text[item.start + 4..item.brace]);
+                            pruned.push('\n');
+                            at = item.end;
+                        }
+                        pruned.push_str(&text[at..]);
+                        &pruned
+                    } else {
+                        &text[ir..]
+                    };
+                    let module = ir::parse::parse_module(ir_text).map_err(|e| format!("a Forge LTO module: {e}"))?;
+                    let block = snapshot.as_ref().and_then(|_| packer.block_text(&text[..ir], private.len(), asm_syms.len(), level, ir_text));
+                    Ok((Loaded { module, private, asm_syms, level }, block))
                 }
-                pruned.push_str(&f.text[at..]);
-                &pruned
-            } else {
-                &f.text[f.ir..]
-            };
-            let module = ir::parse::parse_module(text).map_err(|e| format!("a Forge LTO module: {e}"))?;
-            let block = snapshot.as_ref().and_then(|_| packer.block(&f, text));
-            Ok((Loaded { module, private: f.private, asm_syms: f.asm_syms, level: f.level }, block))
+                ScanPayload::Binary { bytes, body_start, bodies_offset, index } => {
+                    let (mut idx, raw_bodies) = match index {
+                        Some(idx) => (idx, bytes.get(bodies_offset..).ok_or_else(|| "truncated binary LTO module".to_string())?),
+                        None => forge_ir::sidecar::decode_binary_index(&bytes[body_start..]).map_err(|e| format!("a Forge LTO module: {e}"))?,
+                    };
+                    let keep: Vec<bool> = if live.is_some() && funcs.len() == idx.funcs.len() {
+                        funcs.iter().map(|item| !dead(item)).collect()
+                    } else {
+                        vec![true; idx.funcs.len()]
+                    };
+                    let block = snapshot.as_ref().and_then(|_| {
+                        packer.block_binary(&private, &asm_syms, level, &idx.decls, &idx.funcs, raw_bodies, &keep)
+                    });
+                    idx.decls.rebuild_indices();
+                    let mut bodies = vec![None; idx.decls.funcs.len()];
+                    for (entry, &kept) in idx.funcs.iter().zip(&keep) {
+                        if !kept {
+                            continue;
+                        }
+                        let pos = entry.id.index();
+                        if pos >= bodies.len() {
+                            return Err("a Forge LTO module: invalid function id".into());
+                        }
+                        bodies[pos] = Some(
+                            forge_ir::sidecar::decode_binary_func(raw_bodies, entry)
+                                .map_err(|e| format!("a Forge LTO module: {e}"))?,
+                        );
+                    }
+                    let module = ir::Module { decls: idx.decls, bodies };
+                    Ok((Loaded { module, private, asm_syms, level }, block))
+                }
+            }
         }).into_iter().map(|r| r.unwrap_or_else(|| Err("reading a Forge LTO module panicked".into())))
             .collect::<Result<Vec<_>, String>>()?;
         let (modules, blocks): (Vec<_>, Vec<_>) = results.into_iter().unzip();
@@ -851,19 +1117,19 @@ const EAGER_MAX: u64 = 64 << 20;
 
 /// Reads the modules at `paths` for [`prefetch`].
 fn fetch(paths: &[PathBuf], keyed: bool, eager_max: u64) -> Result<(Option<String>, Deps), String> {
-    let read = par_map(paths.iter().collect(), |_, path| read_text(path, keyed));
+    let read = par_map(paths.iter().collect(), |_, path| read_bytes(path, keyed));
     let mut inputs = Vec::with_capacity(paths.len());
     let mut size = 0u64;
     let mut keys = Key::new();
     keys.field(MAGIC.as_bytes());
     for (path, input) in paths.iter().zip(read) {
-        let (text, key) = input.ok_or("reading a Forge LTO module panicked")??;
-        size = size.saturating_add(text.len() as u64);
+        let (bytes, key) = input.ok_or("reading a Forge LTO module panicked")??;
+        size = size.saturating_add(bytes.len() as u64);
         if let Some(key) = key { keys.field(key.as_bytes()); }
-        inputs.push((path, text));
+        inputs.push((path, bytes));
     }
     let eager = !crate::env_flag("FORGE_LTO_PRUNE") && size <= eager_max;
-    let files = par_map(inputs, |_, (p, text)| scan_text(p, text, eager))
+    let files = par_map(inputs, |_, (p, bytes)| scan_bytes(p, bytes, eager))
         .into_iter().map(|r| r.unwrap_or_else(|| Err("scanning a Forge LTO module panicked".into())))
         .collect::<Result<_, _>>()?;
     let scans = make_scans(files);
@@ -986,7 +1252,7 @@ pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str
     let loaded = match deps {
         Deps::Parsed(loaded) => loaded,
         Deps::Scanned(scans) => {
-            let large = scans.files.iter().map(|f| f.text.len() as u64).sum::<u64>() > EAGER_MAX;
+            let large = scans.files.iter().map(|f| f.raw_len() as u64).sum::<u64>() > EAGER_MAX;
             let snapshot = key.as_deref().filter(|_| large).and_then(pruned::Location::for_deps);
             scans.load(&own, snapshot)?
         }
@@ -1257,10 +1523,12 @@ fn a_module_says_whether_its_rlib_has_native_code() {
     for (path, level, asm) in [(&plain, 3, 0), (&deferred, 2, 1)] {
         let s = scan(path, true).unwrap();
         assert_eq!((s.level, s.private.len(), s.asm_syms.len()), (level, 1, asm));
-        assert!(ir::parse::parse_module(&s.text[s.ir..]).is_ok());
+        assert!(s.into_module().is_ok());
     }
-    let old = std::fs::read_to_string(&deferred).unwrap();
-    std::fs::write(&deferred, old.replace("func @f", "func @g")).unwrap();
+    let mut old = std::fs::read(&deferred).unwrap();
+    let last = old.len() - 1;
+    old[last] ^= 1;
+    std::fs::write(&deferred, &old).unwrap();
     assert!(scan(&deferred, false).is_err(), "check the body against the published identity");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1440,8 +1708,8 @@ fn a_replaced_sidecar_cannot_supply_code_for_an_earlier_archive() {
     let original = publish("a");
     let replacement = publish("b");
     for keyed in [false, true] {
-        assert!(read_text_for(&path, keyed, Some(&original)).is_err());
-        assert!(read_text_for(&path, keyed, Some(&replacement)).is_ok());
+        assert!(read_bytes_for(&path, keyed, Some(&original)).is_err());
+        assert!(read_bytes_for(&path, keyed, Some(&replacement)).is_ok());
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

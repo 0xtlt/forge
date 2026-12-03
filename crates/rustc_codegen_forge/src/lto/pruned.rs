@@ -1,7 +1,7 @@
 //! The text of the dependency modules that a previous large link kept.
 //! A source edit can use the same selection when both its roots and the
 //! dependency generation match. Each block is ordinary, parseable Forge IR.
-use super::{Loaded, Scan, par_map, scan_text};
+use super::{Loaded, par_map, scan_bytes};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,9 +21,12 @@ impl Snapshot {
     pub(super) fn parse(&self, paths: &[PathBuf]) -> Option<Vec<Loaded>> {
         par_map(paths.iter().collect(), |i, path| {
             let bytes = forge_ir::sidecar::decode(self.bytes[self.blocks[i].clone()].to_vec()).ok()?;
-            let f = scan_text(path, String::from_utf8(bytes).ok()?, true).ok()?;
-            let module = forge_ir::parse::parse_module(&f.text[f.ir..]).ok()?;
-            Some(Loaded { module, private: f.private, asm_syms: f.asm_syms, level: f.level })
+            let f = scan_bytes(path, bytes, true).ok()?;
+            let private = f.private.clone();
+            let asm_syms = f.asm_syms.clone();
+            let level = f.level;
+            let module = f.into_module().ok()?;
+            Some(Loaded { module, private, asm_syms, level })
         })
         .into_iter()
         .map(Option::flatten)
@@ -115,17 +118,50 @@ impl Packer {
         Self(AtomicUsize::new(MAX_PACKED - ENVELOPE))
     }
 
-    pub(super) fn block(&self, f: &Scan, ir: &str) -> Option<Vec<u8>> {
-        let (_, names) = f.text[..f.ir].split_once('\n')?;
+    pub(super) fn block_text(&self, header_and_names: &str, private: usize, asm_syms: usize, level: u8, ir: &str) -> Option<Vec<u8>> {
+        let (_, names) = header_and_names.split_once('\n')?;
         // write_body stores inputs above 256 MiB verbatim.
         if ir.len() > MAX_PACKED || self.0.load(Ordering::Relaxed) <= names.len() {
             self.0.store(0, Ordering::Relaxed);
             return None;
         }
         let mut bytes = Vec::new();
-        writeln!(bytes, "{} {} {} {}", super::MAGIC, f.private.len(), f.asm_syms.len(), f.level).ok()?;
+        writeln!(bytes, "{} {} {} {}", super::MAGIC, private, asm_syms, level).ok()?;
         bytes.extend_from_slice(names.as_bytes());
         forge_ir::sidecar::write_body(&mut bytes, ir).ok()?;
+        self.charge(bytes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn block_binary(
+        &self,
+        private: &[String],
+        asm_syms: &[String],
+        level: u8,
+        decls: &forge_ir::ModuleDecls,
+        funcs: &[forge_ir::sidecar::BinFuncEntry],
+        raw_bodies: &[u8],
+        keep: &[bool],
+    ) -> Option<Vec<u8>> {
+        if self.0.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let payload = forge_ir::sidecar::encode_pruned_binary(decls, funcs, raw_bodies, keep).ok()?;
+        if payload.len() > MAX_PACKED {
+            self.0.store(0, Ordering::Relaxed);
+            return None;
+        }
+        let mut bytes = Vec::new();
+        writeln!(bytes, "{} {} {} {}", super::MAGIC_BIN, private.len(), asm_syms.len(), level).ok()?;
+        for n in private.iter().chain(asm_syms) {
+            bytes.extend_from_slice(n.as_bytes());
+            bytes.push(b'\n');
+        }
+        forge_ir::sidecar::write_binary_body(&mut bytes, &payload).ok()?;
+        self.charge(bytes)
+    }
+
+    fn charge(&self, bytes: Vec<u8>) -> Option<Vec<u8>> {
         let cost = bytes.len() + 8;
         let before = self.0.update(Ordering::Relaxed, Ordering::Relaxed, |left| left.saturating_sub(cost));
         (cost <= before).then_some(bytes)
@@ -144,6 +180,7 @@ pub(super) fn root_key(names: &[&str]) -> Digest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::scan_text;
 
     #[test]
     fn selection_requires_matching_inputs_and_complete_frames() {
@@ -154,10 +191,11 @@ mod tests {
         let path = PathBuf::from("answer.forge-lto");
         let ir = "func @answer() -> i64 export {\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}\n";
         let scan = scan_text(&path, format!("{} 1 0 3\nanswer\n{ir}", super::super::MAGIC), false).unwrap();
-        let block = Packer::new().block(&scan, ir).unwrap();
+        let super::super::ScanPayload::Text { text, ir: ir_off } = &scan.payload else { unreachable!() };
+        let block = Packer::new().block_text(&text[..*ir_off], scan.private.len(), scan.asm_syms.len(), scan.level, ir).unwrap();
         let one_block = Packer(AtomicUsize::new(8 + block.len()));
-        assert!(one_block.block(&scan, ir).is_some());
-        assert!(one_block.block(&scan, ir).is_none());
+        assert!(one_block.block_text(&text[..*ir_off], scan.private.len(), scan.asm_syms.len(), scan.level, ir).is_some());
+        assert!(one_block.block_text(&text[..*ir_off], scan.private.len(), scan.asm_syms.len(), scan.level, ir).is_none());
         loc.write(roots, vec![block]);
         let snapshot = loc.read(1).unwrap();
         assert_eq!(snapshot.roots, roots);

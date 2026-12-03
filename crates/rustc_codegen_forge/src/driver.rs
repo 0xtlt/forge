@@ -458,7 +458,8 @@ fn whole_program_cache(module: &ForgeModule, name: &str) -> Option<(PathBuf, Pat
         k.field(sym.as_bytes());
         k.field(text.as_bytes());
     }
-    k.field(crate::backend::ir::print::module_to_string(&module.module).as_bytes());
+    let own_digest = forge_ir::body_cache::module_digest(&module.module, "forge-whole-program-own 1")?;
+    k.field(&own_digest);
     let found = crate::lto::cache_paths(&deps, &k.hex(), crate::lto::hint());
     if crate::env_flag("FORGE_TIME") {
         eprintln!("[forge] {name}: whole-program key in {:?}", t.elapsed());
@@ -881,6 +882,8 @@ fn emit_module(
         }
         _ => None,
     };
+    let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
+    let mut obj_written = false;
     let bytes = if let Some(bytes) = library.as_ref().and_then(|(entry, path)| entry.restore(path)) {
         library = None;
         if crate::env_flag("FORGE_TIME") {
@@ -903,21 +906,35 @@ fn emit_module(
             key.field(name.as_bytes());
             Some(object.with_file_name(format!("{}.bodies", key.hex())))
         });
+        let mut write_err: Option<std::io::Error> = None;
         let (bytes, _) = prof.generic_activity_with_arg("forge compile module", &*name)
-            .run(|| forge_ir::body_cache::with_body_cache(body_cache, || crate::backend::compile_module_hooked(module.module, &module.opts, hook)))
+            .run(|| forge_ir::body_cache::with_body_cache(body_cache, || {
+                let res = crate::backend::compile_module_hooked(module.module, &module.opts, hook);
+                if let Ok((bytes, _)) = &res {
+                    if let (Some((object, hint)), true) = (&cache, is_whole_program) {
+                        crate::lto::cache_put(object, hint, bytes);
+                    }
+                    // Overlap writing the object file to disk with any
+                    // background FunctionCache publish threads.
+                    match std::fs::write(&tmp_file, bytes) {
+                        Ok(()) => obj_written = true,
+                        Err(e) => write_err = Some(e),
+                    }
+                }
+                res
+            }))
             .map_err(|e| format!("forge failed to compile {name}: {e}"))?;
+        if let Some(e) = write_err {
+            return Err(format!("error writing object file: {e}"));
+        }
         written?;
         bytes
     };
     if let Some((entry, path)) = library {
         entry.publish(path, &bytes);
     }
-    let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
-    std::fs::write(&tmp_file, &bytes).map_err(|e| format!("error writing object file: {e}"))?;
-    // Only a whole program: without one (`whole_program` gave up on a
-    // module it could not read) the object is the crate's alone.
-    if let (Some((object, hint)), true) = (&cache, is_whole_program) {
-        crate::lto::cache_put(object, hint, &bytes);
+    if !obj_written {
+        std::fs::write(&tmp_file, &bytes).map_err(|e| format!("error writing object file: {e}"))?;
     }
     let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_object, module.assembly_linker.as_deref(), &module.opts.triple, save_temps)?;
     if crate::env_flag("FORGE_TIME") {
