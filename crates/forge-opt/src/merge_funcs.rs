@@ -1,7 +1,9 @@
 //! Merge equivalent local monomorphizations after the per-function pipeline,
 //! on compact, numbered SSA. Direct-only duplicates can share an entry point.
 //! A body specialized on one callee can also be shared through wrappers that
-//! bind that callee to an extra pointer argument.
+//! bind that callee to an extra pointer argument. Bodies that differ in a few
+//! constants or symbol addresses share one that takes them as arguments
+//! (`FORGE_NO_PARAM_MERGE=1` turns this off).
 use std::hash::{Hash, Hasher};
 
 use forge_ir::*;
@@ -334,6 +336,347 @@ pub fn run(m: &mut Module) {
             }
         }
     }
+    if std::env::var_os("FORGE_NO_PARAM_MERGE").is_none() {
+        // A merge rewrites its members' callers, so groups whose members
+        // call each other wait for the next round.
+        for _ in 0..3 {
+            if !merge_parameterized(m) {
+                break;
+            }
+        }
+    }
+}
+
+/// Operands a parameterized body may take from its callers, at most.
+const MAX_EXTRA: usize = 5;
+/// Smallest body worth sharing (instructions, dead ones included).
+const MIN_PARAM_INSTS: usize = 8;
+/// Live instructions a merge must save, net of argument setup and thunks.
+const MIN_PARAM_SAVED: isize = 6;
+/// Arguments AArch64 and x86-64 pass in registers, about.
+const MAX_REG_ARGS: usize = 8;
+
+/// A position where members of a group may differ: an integer constant or
+/// a symbol address. (Differing callees would become indirect calls, which
+/// cost too much even in `#[cold]` functions such as `reserve`'s.)
+fn variant_slot(d: InstData) -> bool {
+    match d {
+        InstData::Iconst { ty, .. } => ty.is_int() && ty.bits() <= 64,
+        InstData::SymbolAddr { .. } => true,
+        _ => false,
+    }
+}
+
+/// `d` with what a group may vary blanked out.
+fn blank_variant(d: InstData) -> InstData {
+    match d {
+        InstData::Iconst { ty, .. } if variant_slot(d) => InstData::Iconst { ty, imm: 0 },
+        InstData::SymbolAddr { .. } => InstData::SymbolAddr { sym: Symbol::Data(DataId::INVALID), offset: 0 },
+        d => d,
+    }
+}
+
+fn variant_fingerprint(f: &Function, decl: &FuncDecl) -> u64 {
+    let mut h = FxHasher::default();
+    f.sig.hash(&mut h);
+    f.aarch64_fp16.hash(&mut h);
+    (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.inline).hash(&mut h);
+    f.pool.hash(&mut h);
+    for &d in &f.insts {
+        blank_variant(d).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// The live positions (in the instruction table) where `g` differs from
+/// `f`, or None if a difference cannot become an argument. Dead
+/// instructions keep `f`'s version.
+fn variant_mask(f: &Function, g: &Function, live: &[bool]) -> Option<SmallVec<[usize; MAX_EXTRA]>> {
+    let mut out = SmallVec::new();
+    for (k, (&a, &b)) in f.insts.iter().zip(&g.insts).enumerate() {
+        if a == b || !live[k] {
+            continue;
+        }
+        if !variant_slot(a) || !variant_slot(b) || blank_variant(a) != blank_variant(b) {
+            return None;
+        }
+        if out.len() == MAX_EXTRA {
+            return None;
+        }
+        out.push(k);
+    }
+    Some(out)
+}
+
+/// What a caller computes for position `k` of member `g`, and its type.
+fn variant_arg(g: &Function, k: usize) -> (InstData, Type) {
+    (g.insts[k], g.value_type(g.first_result(Inst::new(k))))
+}
+
+struct Uses {
+    /// Named by a data relocation, the personality, or a `symbol_addr`.
+    referenced: BitSet,
+    /// Direct calls in the layout.
+    sites: Vec<u32>,
+    /// Direct calls and `symbol_addr`s in blocks that are not cold, of
+    /// functions that are not cold.
+    warm: Vec<u32>,
+    calls_self: BitSet,
+}
+
+impl Uses {
+    fn new(m: &Module) -> Self {
+        let n = m.decls.funcs.len();
+        let mut u = Uses { referenced: BitSet::new(n), sites: vec![0; n], warm: vec![0; n], calls_self: BitSet::new(n) };
+        if let Some(id) = m.decls.personality {
+            u.referenced.insert(id.index());
+        }
+        for data in &m.decls.datas {
+            for reloc in &data.relocs {
+                if let Symbol::Func(id) = reloc.target {
+                    u.referenced.insert(id.index());
+                }
+            }
+        }
+        for (id, f) in m.defined_funcs() {
+            let cold_caller = m.decls.func(id).cold;
+            for (b, i) in f.layout_insts() {
+                let t = match *f.inst(i) {
+                    InstData::SymbolAddr { sym: Symbol::Func(t), .. } => {
+                        u.referenced.insert(t.index());
+                        t
+                    }
+                    InstData::Call { callee, .. } => {
+                        u.sites[callee.index()] += 1;
+                        if callee == id {
+                            u.calls_self.insert(id.index());
+                        }
+                        callee
+                    }
+                    _ => continue,
+                };
+                if !cold_caller && !f.blocks[b.index()].cold {
+                    u.warm[t.index()] += 1;
+                }
+            }
+        }
+        u
+    }
+
+    /// Live instructions saved by sharing one body of `size` between
+    /// `group`, which passes `extra` operands: each direct call sets them
+    /// up, and each member whose address escapes keeps a thunk.
+    fn savings(&self, group: &[FuncId], size: usize, extra: usize) -> isize {
+        let calls: isize = group.iter().map(|id| self.sites[id.index()] as isize).sum();
+        let thunks = group.iter().filter(|id| self.referenced.contains(id.index())).count() as isize;
+        let extra = extra as isize;
+        (group.len() as isize - 1) * size as isize - (calls - 1) * extra - thunks * (extra + 2)
+    }
+}
+
+/// Monomorphizations that differ only in a few integer constants or symbol
+/// addresses (`Debug` impls naming different types and fields, trait
+/// methods of generic wrappers, error constructors) share one body that
+/// takes those operands as extra trailing arguments.
+///
+/// Direct callers pass the operands themselves; a member whose address
+/// escapes (a vtable entry) keeps its name as a thunk that adds them. Both
+/// cost each call a few instructions, so only functions that nothing warm
+/// calls or names take part: whose direct calls and address uses all sit
+/// in cold blocks or cold functions. Returns whether anything changed.
+fn merge_parameterized(m: &mut Module) -> bool {
+    let uses = Uses::new(m);
+    let mut buckets = Vec::<Vec<FuncId>>::new();
+    let mut keys = FxHashMap::<u64, usize>::default();
+    for (id, f) in m.defined_funcs() {
+        let decl = m.decls.func(id);
+        if decl.linkage != Linkage::Local
+            || decl.name.starts_with("__forge_")
+            || decl.name.starts_with("forge.")
+            || uses.warm[id.index()] != 0
+            || uses.calls_self.contains(id.index())
+            || f.insts.len() < MIN_PARAM_INSTS
+            || !f.locs.is_empty()
+            || decl.sig != f.sig
+            || f.sig.variadic_from.is_some()
+            || f.sig.call_conv != CallConv::default()
+            || f.sig.params.len() >= MAX_REG_ARGS
+            || f.entry_block().is_none()
+        {
+            continue;
+        }
+        let k = *keys.entry(variant_fingerprint(f, decl)).or_insert_with(|| {
+            buckets.push(Vec::new());
+            buckets.len() - 1
+        });
+        buckets[k].push(id);
+    }
+    let mut groups = Vec::new();
+    for ids in buckets.iter().filter(|ids| ids.len() > 1) {
+        let mut done = vec![false; ids.len()];
+        for (k, &rep) in ids.iter().enumerate() {
+            if done[k] {
+                continue;
+            }
+            let f = m.body(rep).unwrap();
+            let r = m.decls.func(rep);
+            let size = f.num_live_insts();
+            let mut live = vec![false; f.insts.len()];
+            for (_, i) in f.layout_insts() {
+                live[i.index()] = true;
+            }
+            let mut mask = SmallVec::<[usize; MAX_EXTRA]>::new();
+            let mut group = vec![rep];
+            let mut best = (0, 0, SmallVec::<[usize; MAX_EXTRA]>::new());
+            for j in k + 1..ids.len() {
+                let (g, d) = (m.body(ids[j]).unwrap(), m.decls.func(ids[j]));
+                if done[j]
+                    || !same_tables(f, g)
+                    || f.emit_order != g.emit_order
+                    || (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.inline) != (r.nounwind, r.noreturn, r.cold, r.drop_glue, r.inline)
+                {
+                    continue;
+                }
+                let Some(diff) = variant_mask(f, g, &live) else { continue };
+                let mut union = mask.clone();
+                for p in diff {
+                    if !union.contains(&p) {
+                        union.push(p);
+                    }
+                }
+                if union.len() > MAX_EXTRA || f.sig.params.len() + union.len() > MAX_REG_ARGS {
+                    continue;
+                }
+                mask = union;
+                group.push(ids[j]);
+                let saved = uses.savings(&group, size, mask.len());
+                if saved > best.0 {
+                    best = (saved, group.len(), mask.clone());
+                }
+            }
+            // Equal bodies are left to the exact merges.
+            let (saved, len, mut mask) = best;
+            if saved < MIN_PARAM_SAVED || mask.is_empty() {
+                continue;
+            }
+            group.truncate(len);
+            for &id in &group[1..] {
+                done[ids.iter().position(|&x| x == id).unwrap()] = true;
+            }
+            mask.sort_unstable();
+            groups.push((group, mask));
+        }
+    }
+    // Positions were compared before any rewrite and `uses` predates every
+    // merge of this round. A group whose members call a member of any
+    // group, or that would pass the address of one, waits for the next.
+    let mut claimed = BitSet::new(m.decls.funcs.len());
+    for id in groups.iter().flat_map(|(group, _)| group) {
+        claimed.insert(id.index());
+    }
+    let mut changed = false;
+    for (group, mask) in groups {
+        let conflict = group.iter().any(|&a| {
+            let f = m.body(a).unwrap();
+            f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if claimed.contains(callee.index())))
+                || mask.iter().any(|&k| matches!(variant_arg(f, k).0, InstData::SymbolAddr { sym: Symbol::Func(t), .. } if claimed.contains(t.index())))
+        });
+        if !conflict {
+            apply_parameterized(m, &group, &mask, &uses.referenced);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn apply_parameterized(m: &mut Module, group: &[FuncId], mask: &[usize], referenced: &BitSet) {
+    let rep = group[0];
+    // What each member passes, in `mask` order.
+    let args: Vec<SmallVec<[(InstData, Type); MAX_EXTRA]>> = group.iter().map(|&id| {
+        let g = m.body(id).unwrap();
+        mask.iter().map(|&k| variant_arg(g, k)).collect()
+    }).collect();
+    let mut body = m.body(rep).unwrap().clone();
+    // Facts about one member's arguments need not hold for the others'.
+    body.ro_args.clear();
+    body.noalias_args.clear();
+    body.deref_args.clear();
+    body.name = format!("forge.param.{}", rep.0);
+    while m.decls.func_by_name(&body.name).is_some() || m.decls.data_by_name(&body.name).is_some() {
+        body.name.push('_');
+    }
+    let entry = body.entry_block().unwrap();
+    let mut removed = Vec::new();
+    for &k in mask {
+        let v = body.first_result(Inst::new(k));
+        let ty = body.value_type(v);
+        let p = body.append_block_param(entry, ty);
+        body.sig.params.push(AbiParam::new(ty));
+        body.replace_uses(v, p);
+        removed.push(Inst::new(k));
+    }
+    for b in body.layout.clone() {
+        body.blocks[b.index()].insts.retain(|i| !removed.contains(i));
+    }
+    crate::compact::compact(&mut body);
+    let r = m.decls.func(rep).clone();
+    let helper = m.declare_func(&body.name, body.sig.clone(), Linkage::Local);
+    let d = &mut m.decls.funcs[helper.index()];
+    (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.inline) = (r.nounwind, r.noreturn, r.cold, r.drop_glue, r.inline);
+    let returns: Vec<_> = body.sig.returns.iter().map(|p| p.ty).collect();
+    let fp16 = body.aarch64_fp16;
+    m.define_func(helper, body);
+    let member: FxHashMap<FuncId, usize> = group.iter().enumerate().map(|(n, &id)| (id, n)).collect();
+    let is_member_call = |f: &Function, i: Inst| matches!(*f.inst(i), InstData::Call { callee, .. } if member.contains_key(&callee));
+    for f in m.bodies.iter_mut().flatten() {
+        for b in f.layout.clone() {
+            if !f.block_insts(b).iter().any(|&i| is_member_call(f, i)) {
+                continue;
+            }
+            let old = std::mem::take(&mut f.blocks[b.index()].insts);
+            let mut new = Vec::with_capacity(old.len() + MAX_EXTRA);
+            for i in old {
+                if let InstData::Call { callee, args: list } = *f.inst(i)
+                    && let Some(&n) = member.get(&callee)
+                {
+                    let mut vals: SmallVec<[Value; 8]> = f.list(list).into();
+                    for &(d, ty) in &args[n] {
+                        let ni = f.make_inst(d, &[ty]);
+                        new.push(ni);
+                        vals.push(f.first_result(ni));
+                    }
+                    let list = f.make_list(&vals);
+                    *f.inst_mut(i) = InstData::Call { callee: helper, args: list };
+                }
+                new.push(i);
+            }
+            f.blocks[b.index()].insts = new;
+        }
+    }
+    for (n, &id) in group.iter().enumerate() {
+        if !referenced.contains(id.index()) {
+            m.bodies[id.index()] = None;
+            continue;
+        }
+        let d = m.decls.func(id);
+        let mut thunk = Function::new(d.name.clone(), d.sig.clone());
+        thunk.aarch64_fp16 = fp16;
+        let b = thunk.append_block();
+        let mut vals: Vec<_> = d.sig.params.iter().map(|p| thunk.append_block_param(b, p.ty)).collect();
+        for &(a, ty) in &args[n] {
+            let i = thunk.make_inst(a, &[ty]);
+            thunk.append_inst(b, i);
+            vals.push(thunk.first_result(i));
+        }
+        let list = thunk.make_list(&vals);
+        let call = thunk.make_inst(InstData::Call { callee: helper, args: list }, &returns);
+        thunk.append_inst(b, call);
+        let vals: Vec<_> = thunk.inst_results(call).collect();
+        let list = thunk.make_list(&vals);
+        let ret = thunk.make_inst(InstData::Return { args: list }, &[]);
+        thunk.append_inst(b, ret);
+        m.define_func(id, thunk);
+    }
 }
 
 #[cfg(test)]
@@ -562,5 +905,199 @@ block2:
         run(&mut m);
         assert_eq!(m.decls.funcs.len(), n);
         forge_ir::verify::verify_module(&m).unwrap();
+    }
+
+    /// `fmt0..fmtN`: equal bodies but for a string and an integer constant.
+    /// `driver` calls each with `x` (directly, or through a table of entry
+    /// points), from a function that is `cold` or not, and sums the results.
+    fn variant_module(n: usize, ty: &str, attrs: &str, driver: &str, through_table: bool) -> Module {
+        let mut src = String::from("decl @effect(i64) -> i64 import\n");
+        for k in 0..n {
+            let text = ["alpha", "bravo", "c", "delta", "echo"][k];
+            src += &format!(r#"
+data @s{k} local rodata align 1 = "{text}"
+func @fmt{k}(i64) -> i64 local {attrs} {{
+block0(x: i64):
+  p = symbol_addr @s{k}
+  c = load.i8 p
+  w = uext.i64 c
+  k = iconst.{ty} {imm}
+  kk = {widen}
+  a = iadd x, kk
+  b = imul a, w
+  d = bxor b, kk
+  e = iadd d, x
+  f = imul e, kk
+  g = bxor f, w
+  h = call @effect(g)
+  i = iadd h, a
+  return i
+}}
+"#, imm = 3 + 7 * k, widen = if ty == "i64" { "iadd k, k".to_string() } else { "trunc.i64 k".to_string() });
+        }
+        if through_table {
+            src += &format!("data @table local rodata align 8 zero {}", 8 * n);
+            for k in 0..n {
+                src += &format!(" reloc {} @fmt{k}", 8 * k);
+            }
+            src += "\n";
+        }
+        let (driver, entry) = match driver {
+            "coldblock" => ("", "  jump block1\nblock1: cold\n"),
+            d => (d, ""),
+        };
+        src += &format!("func @driver(i64) -> i64 export {driver} {{\n  sig0 = (i64) -> i64\nblock0(x: i64):\n{entry}  t = symbol_addr @table\n  acc0 = iconst.i64 0\n");
+        if !through_table {
+            src = src.replace("  t = symbol_addr @table\n", "");
+        }
+        for k in 0..n {
+            if through_table {
+                src += &format!("  fp{k} = load.i64 t+{}\n  r{k} = call_indirect sig0, fp{k}(x)\n", 8 * k);
+            } else {
+                src += &format!("  r{k} = call @fmt{k}(x)\n");
+            }
+            src += &format!("  acc{} = iadd acc{k}, r{k}\n", k + 1);
+        }
+        src += &format!("  return acc{n}\n}}\n");
+        let mut m = forge_ir::parse::parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        m.decls.whole_program = true;
+        m
+    }
+
+    fn effect_trace(m: &Module, x: i64) -> (Vec<Val>, Vec<u64>) {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut interp = Interpreter::new(m);
+        interp.register_host("effect", |_, args| {
+            seen.borrow_mut().push(args[0].bits as u64);
+            Ok(vec![Val::i64(args[0].bits as i64 ^ 5)])
+        });
+        let r = interp.call("driver", &[Val::i64(x)]).unwrap();
+        (r, seen.take())
+    }
+
+    fn shared_bodies(m: &Module) -> Vec<&Function> {
+        m.defined_funcs().filter(|(id, _)| m.decls.func(*id).name.starts_with("forge.param.")).map(|(_, f)| f).collect()
+    }
+
+    fn live_size(m: &Module) -> usize {
+        m.defined_funcs().map(|(_, f)| f.num_live_insts()).sum()
+    }
+
+    #[test]
+    fn bodies_differing_in_constants_share_one_body_called_with_them() {
+        let mut m = variant_module(4, "i64", "", "cold", false);
+        let before: Vec<_> = [0, 9, -4].map(|x| effect_trace(&m, x)).into();
+        let old = live_size(&m);
+        assert!(merge_parameterized(&mut m));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let shared = shared_bodies(&m);
+        assert_eq!(shared.len(), 1, "{m}");
+        // One argument for the string, one for the constant.
+        assert_eq!(shared[0].sig.params.len(), 3);
+        for k in 0..4 {
+            assert!(m.body(m.decls.func_by_name(&format!("fmt{k}")).unwrap()).is_none(), "{m}");
+        }
+        assert_eq!([0, 9, -4].map(|x| effect_trace(&m, x)).to_vec(), before);
+        assert!(live_size(&m) < old, "{} -> {}", old, live_size(&m));
+        assert!(!merge_parameterized(&mut m));
+    }
+
+    #[test]
+    fn escaping_entry_points_stay_behind_thunks() {
+        let mut m = variant_module(5, "i64", "", "", true);
+        let before = effect_trace(&m, 17);
+        assert!(merge_parameterized(&mut m));
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(shared_bodies(&m).len(), 1, "{m}");
+        for k in 0..5 {
+            let thunk = m.body(m.decls.func_by_name(&format!("fmt{k}")).unwrap()).unwrap();
+            assert!(thunk.num_live_insts() <= 5, "{thunk}");
+        }
+        assert_eq!(effect_trace(&m, 17), before);
+    }
+
+    #[test]
+    fn warm_direct_callers_keep_their_constants_inline() {
+        let mut m = variant_module(4, "i64", "", "", false);
+        assert!(!merge_parameterized(&mut m));
+        // The same calls from a cold block are fair game.
+        let mut m = variant_module(4, "i64", "", "coldblock", false);
+        let before = effect_trace(&m, 2);
+        assert!(merge_parameterized(&mut m));
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(effect_trace(&m, 2), before);
+    }
+
+    #[test]
+    fn wide_constants_are_not_parameters() {
+        let mut m = variant_module(3, "i128", "", "cold", false);
+        assert!(!merge_parameterized(&mut m), "{m}");
+    }
+
+    /// `w0..w2` differ in which `fmt` they call, so they cannot share a body
+    /// at first; the `fmt` group merges, which turns those calls into calls
+    /// of one body with different constants, and they merge next.
+    #[test]
+    fn callers_of_a_group_merge_in_a_later_round() {
+        let mut m = variant_module(3, "i64", "cold", "cold", false);
+        let mut src = m.to_string();
+        for k in 0..3 {
+            src += &format!("func @w{k}(i64) -> i64 local cold {{\nblock0(x: i64):\n");
+            for j in 1..10 {
+                src += &format!("  v{j} = imul x, x\n  x{j} = iadd v{j}, x\n");
+            }
+            src += &format!("  y = call @fmt{k}(x9)\n  z = iadd y, x1\n  return z\n}}\n");
+        }
+        for k in 0..3 {
+            src = src.replace(&format!("r{k} = call @fmt{k}(x)"), &format!("r{k} = call @w{k}(x)"));
+        }
+        m = forge_ir::parse::parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        m.decls.whole_program = true;
+        let before = effect_trace(&m, 6);
+        run(&mut m);
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(shared_bodies(&m).len(), 2, "{m}");
+        assert_eq!(effect_trace(&m, 6), before);
+    }
+
+    #[test]
+    fn bodies_calling_different_functions_stay_apart() {
+        let mut src = String::from("decl @effect(i64) -> i64 import\n");
+        for k in 0..3 {
+            src += &format!("func @leaf{k}(i64) -> i64 local noinline {{\nblock0(x: i64):\n  c = iconst.i64 {k}\n  y = iadd x, c\n  z = call @effect(y)\n  return z\n}}\n");
+        }
+        for k in 0..3 {
+            src += &format!("func @body{k}(i64) -> i64 local ATTR {{\nblock0(x: i64):\n");
+            for j in 1..10 {
+                src += &format!("  v{j} = imul x, x\n  x{j} = iadd v{j}, x\n");
+            }
+            src += &format!("  y = call @leaf{k}(x9)\n  z = call @effect(y)\n  return z\n}}\n");
+        }
+        src += "func @driver(i64) -> i64 export cold {\nblock0(x: i64):\n  a = call @body0(x)\n  b = call @body1(a)\n  c = call @body2(b)\n  return c\n}\n";
+        let parse = |attr: &str| {
+            let mut m = forge_ir::parse::parse_module(&src.replace("ATTR", attr)).unwrap();
+            m.decls.whole_program = true;
+            m
+        };
+        // Not even in cold functions: the shared body would call indirectly.
+        for attr in ["", "cold", "dropglue"] {
+            assert!(!merge_parameterized(&mut parse(attr)), "{attr}");
+        }
+    }
+
+    #[test]
+    fn a_recursive_body_keeps_its_own_entry() {
+        let text = variant_module(3, "i64", "", "cold", false).to_string();
+        let start = text.find("func @fmt0").unwrap();
+        let end = start + text[start..].find("\n}\n").unwrap();
+        let src = format!("{}{}{}", &text[..start], text[start..end].replace("call @effect", "call @fmt0"), &text[end..]);
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        m.decls.whole_program = true;
+        assert!(merge_parameterized(&mut m), "{m}");
+        forge_ir::verify::verify_module(&m).unwrap();
+        // fmt1 and fmt2 share a body; fmt0, which calls itself, keeps its own.
+        assert!(m.body(m.decls.func_by_name("fmt0").unwrap()).is_some());
+        assert_eq!(shared_bodies(&m).len(), 1);
+        assert_eq!(shared_bodies(&m)[0].sig.params.len(), 3);
     }
 }

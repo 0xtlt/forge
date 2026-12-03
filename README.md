@@ -56,7 +56,10 @@ tests of a block param that only receives three-way comparisons, the
 of their operands; empty or `0` keeps it on, see `fold_ord_params` in
 `crates/forge-opt/src/instcombine.rs`),
 `FORGE_NO_ICF=1` (no folding of identical functions and constants in the
-object writer), `FORGE_NO_CONST_KEYS=1` (Mach-O: a crate's anonymous
+object writer), `FORGE_NO_PARAM_MERGE=1` (local functions that differ only
+in a few constants or symbol addresses no longer share one body taking them
+as arguments, see `merge_parameterized` in
+`crates/forge-opt/src/merge_funcs.rs`), `FORGE_NO_CONST_KEYS=1` (Mach-O: a crate's anonymous
 constants keep local names, so the linker no longer merges them with the
 identical ones of other crates), `FORGE_NO_ALLOC_REDIRECT=1` (an executable's allocations go
 through the `__rust_alloc` shim again instead of straight to `__rdl_alloc`),
