@@ -17,6 +17,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::install::Json;
@@ -690,15 +691,119 @@ fn has_driver(sysroot: &Path, driver: &str) -> bool {
         .any(|e| e.file_name().to_string_lossy().contains(driver))
 }
 
+fn scan_plugin_driver(data: &[u8]) -> Option<String> {
+    const PREFIX: &[u8] = b"rustc_driver-";
+    let find_in = |slice: &[u8]| {
+        memchr::memmem::find_iter(slice, PREFIX).find_map(|at| {
+            let hash = slice.get(at + PREFIX.len()..)?.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+            (hash >= 8).then(|| String::from_utf8_lossy(&slice[at..at + PREFIX.len() + hash]).into_owned())
+        })
+    };
+    // Mach-O LC_LOAD_DYLIB and ELF dynamic headers sit near the start of the
+    // plugin; scan the first 64 KiB before scanning the entire ~10 MB image.
+    let head = data.len().min(64 << 10);
+    find_in(&data[..head]).or_else(|| if head < data.len() { find_in(data) } else { None })
+}
+
+fn plugin_meta_key(canon: &Path, md: &fs::Metadata) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let mut h = Sha256::new();
+        h.field("forge-plugin-meta-v1");
+        #[cfg(target_arch = "x86_64")]
+        h.field("blake3");
+        #[cfg(not(target_arch = "x86_64"))]
+        h.field("sha256");
+        h.field(canon.as_os_str().as_encoded_bytes());
+        h.field(md.dev().to_string());
+        h.field(md.ino().to_string());
+        h.field(md.len().to_string());
+        h.field(format!("{}:{}", md.mtime(), md.mtime_nsec()));
+        h.field(format!("{}:{}", md.ctime(), md.ctime_nsec()));
+        Some(h.hex())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (canon, md);
+        None
+    }
+}
+
+fn valid_plugin_digest(digest: &str) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        digest.strip_prefix("blake3-").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+}
+
+fn compute_plugin_digest(data: &[u8]) -> String {
+    #[cfg(target_arch = "x86_64")]
+    {
+        format!("blake3-{}", blake3::hash(data).to_hex())
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        crate::sha256::hex_of(data)
+    }
+}
+
+/// Returns `(rustc_driver_name, backend_digest)` for `plugin`, reading the
+/// ~10 MB shared library at most once on a miss and zero times when the
+/// plugin is settled and matches `$FORGE_HOME/cache/plugin-meta-v1`.
+fn plugin_info(plugin: &Path) -> std::io::Result<(Option<String>, String)> {
+    static CACHE: Mutex<Option<(String, Option<String>, String)>> = Mutex::new(None);
+    let started = SystemTime::now();
+    let canon = plugin.canonicalize().unwrap_or_else(|_| plugin.to_path_buf());
+    let md = fs::metadata(&canon)?;
+    let settled = store::settled(&md, started);
+    let meta_key = if settled { plugin_meta_key(&canon, &md) } else { None };
+    if let Some(ref key) = meta_key {
+        if let Some((k, driver, digest)) = CACHE.lock().unwrap().as_ref()
+            && k == key
+        {
+            return Ok((driver.clone(), digest.clone()));
+        }
+        let cache_path = store::forge_home().join("cache").join("plugin-meta-v1");
+        if let Ok(text) = fs::read_to_string(&cache_path)
+            && let Some(rest) = text.trim_end_matches('\n').strip_prefix("v1\t")
+        {
+            let mut parts = rest.split('\t');
+            if let (Some(k), Some(digest), Some(driver), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+                && k == key
+                && valid_plugin_digest(digest)
+            {
+                let driver = (!driver.is_empty()).then(|| driver.to_string());
+                let digest = digest.to_string();
+                *CACHE.lock().unwrap() = Some((key.clone(), driver.clone(), digest.clone()));
+                return Ok((driver, digest));
+            }
+        }
+    }
+    let data = fs::read(&canon)?;
+    let driver = scan_plugin_driver(&data);
+    let digest = compute_plugin_digest(&data);
+    if let Some(key) = meta_key
+        && fs::metadata(&canon).ok().and_then(|now| plugin_meta_key(&canon, &now)).as_deref() == Some(key.as_str())
+    {
+        *CACHE.lock().unwrap() = Some((key.clone(), driver.clone(), digest.clone()));
+        let cache_path = store::forge_home().join("cache").join("plugin-meta-v1");
+        let driver_str = driver.as_deref().unwrap_or("");
+        if !driver_str.contains(['\t', '\n', '\r']) {
+            let _ = crate::wrapper::write_artifact_record(&cache_path, &format!("v1\t{key}\t{digest}\t{driver_str}\n"));
+        }
+    }
+    Ok((driver, digest))
+}
+
 /// The compiler library the plugin links against, `rustc_driver-<hash>`: the
 /// hash is another one in every build of rustc.
 fn plugin_driver(plugin: &Path) -> Option<String> {
-    const PREFIX: &[u8] = b"rustc_driver-";
-    let data = fs::read(plugin).ok()?;
-    memchr::memmem::find_iter(&data, PREFIX).find_map(|at| {
-        let hash = data.get(at + PREFIX.len()..)?.iter().take_while(|b| b.is_ascii_hexdigit()).count();
-        (hash >= 8).then(|| String::from_utf8_lossy(&data[at..at + PREFIX.len() + hash]).into_owned())
-    })
+    plugin_info(plugin).ok().and_then(|(driver, _)| driver)
 }
 
 /// Why `plugin` does not load into the rustc of `tc`: for builds and for
@@ -739,20 +844,9 @@ pub(crate) fn find_plugin() -> Option<PathBuf> {
     candidates.into_iter().flatten().find(|p| p.is_file())
 }
 
-/// Hash the entire backend on each invocation. BLAKE3 streams efficiently
-/// on x86, including CPUs without SHA extensions.
-#[cfg(target_arch = "x86_64")]
+/// Digest of the backend plugin, cached by settled file metadata when possible.
 fn backend_digest(plugin: &Path) -> std::io::Result<String> {
-    let file = fs::File::open(plugin)?;
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
-    Ok(format!("blake3-{}", hash.finalize().to_hex()))
-}
-
-// Keep the native SHA-256 fast path and its existing cache generation on Arm.
-#[cfg(not(target_arch = "x86_64"))]
-fn backend_digest(plugin: &Path) -> std::io::Result<String> {
-    fs::read(plugin).map(|data| crate::sha256::hex_of(&data))
+    plugin_info(plugin).map(|(_, digest)| digest)
 }
 
 fn version_marker(plugin: &Path) -> PathBuf {

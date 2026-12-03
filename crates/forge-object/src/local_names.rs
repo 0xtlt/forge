@@ -13,12 +13,14 @@ fn item_path(name: &str) -> Option<&str> {
     // crate-root) or as a backreference. Validate both complete paths with
     // the v0 parser: these letters can also occur inside an identifier.
     let candidates = [name.rfind("Cs"), name.rfind('B')];
+    let mut name_valid = None;
     for at in candidates.into_iter().flatten() {
         let prefix = &name[..at];
-        if rustc_demangle::try_demangle(prefix).is_ok()
-            && rustc_demangle::try_demangle(name).is_ok()
-        {
-            return Some(prefix);
+        if rustc_demangle::try_demangle(prefix).is_ok() {
+            if *name_valid.get_or_insert_with(|| rustc_demangle::try_demangle(name).is_ok()) {
+                return Some(prefix);
+            }
+            return None;
         }
     }
     None
@@ -27,13 +29,17 @@ fn item_path(name: &str) -> Option<&str> {
 pub(crate) fn local_names<'a>(
     decls: &'a ModuleDecls,
     funcs: &[(FuncId, CompiledFunction)],
+    fcanon: &[u32],
 ) -> FxHashMap<FuncId, &'a str> {
     let mut names = FxHashMap::default();
     if !decls.whole_program || decls.debug.is_some() {
         return names;
     }
     let mut owners = FxHashMap::default();
-    for (id, _) in funcs {
+    for (k, (id, _)) in funcs.iter().enumerate() {
+        if fcanon[k] != k as u32 {
+            continue;
+        }
         let d = decls.func(*id);
         if d.linkage == Linkage::Local
             && let Some(path) = item_path(&d.name)
@@ -84,7 +90,8 @@ mod tests {
                 (id, CompiledFunction::default())
             })
             .collect();
-        let short = local_names(&m.decls, &funcs);
+        let fcanon: Vec<u32> = (0..funcs.len() as u32).collect();
+        let short = local_names(&m.decls, &funcs, &fcanon);
         assert_eq!(short.len(), 3);
         // One of the instantiations can use the path. Its sibling retains
         // its full spelling, so addresses remain distinguishable by name.
@@ -99,6 +106,6 @@ mod tests {
             );
         }
         m.decls.debug = Some(Default::default());
-        assert!(local_names(&m.decls, &funcs).is_empty());
+        assert!(local_names(&m.decls, &funcs, &fcanon).is_empty());
     }
 }

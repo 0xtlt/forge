@@ -148,10 +148,10 @@ pub(crate) fn write(
 ) -> Result<Vec<u8>, ObjectError> {
     let amd64 = triple.arch == Arch::X86_64;
     let arch = if amd64 { Architecture::X86_64 } else { Architecture::Aarch64 };
-    let local_names = crate::local_names::local_names(decls, funcs);
     let mut obj = Object::new(BinaryFormat::Coff, arch, Endianness::Little);
     let mut syms = Symbols::new(decls, SymbolScope::Linkage);
     let (fcanon, dcanon) = fold_identical(decls, funcs, amd64 && opts.fold_identical);
+    let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
     // Count canonical definitions. A frameless leaf has no unwind sections, and a
     // folded alias adds a symbol to its representative's existing section.
     let defined_datas = decls.datas.iter().enumerate().filter(|(i, d)| d.linkage != Linkage::Import && dcanon[*i] as usize == *i).count();

@@ -1096,26 +1096,91 @@ pub(crate) fn write_artifact_record(path: &Path, text: &str) -> io::Result<()> {
     result
 }
 
+/// Stable per-file identity stamp on Unix (including ctime, which user-space
+/// cannot reset when preserving mtime). Used only when [`store::settled`] holds.
+fn extern_stamp(md: &fs::Metadata) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            md.dev(),
+            md.ino(),
+            md.len(),
+            md.mtime(),
+            md.mtime_nsec(),
+            md.ctime(),
+            md.ctime_nsec(),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        None
+    }
+}
+
+/// Reads `path` and returns its bytes together with a verified stamp taken
+/// from the same open file descriptor when the path still points to it.
+fn read_with_stamp(path: &Path) -> io::Result<(Vec<u8>, Option<String>)> {
+    let mut file = fs::File::open(path)?;
+    let md = file.metadata()?;
+    let mut data = Vec::with_capacity(md.len() as usize);
+    file.read_to_end(&mut data)?;
+    let stamp = extern_stamp(&md).filter(|st| {
+        data.len() as u64 == md.len()
+            && fs::metadata(path).ok().and_then(|now| extern_stamp(&now)).as_deref() == Some(st.as_str())
+    });
+    Ok((data, stamp))
+}
+
 /// Records the identity of an output file next to it (see module doc).
 fn write_id(artifact: &Path, k1: &str, sha: &str, complete: bool) {
+    let stamp = fs::metadata(artifact).ok().and_then(|md| extern_stamp(&md));
+    write_id_with_stamp(artifact, k1, sha, complete, stamp.as_deref());
+}
+
+fn write_id_with_stamp(artifact: &Path, k1: &str, sha: &str, complete: bool, stamp: Option<&str>) {
     // The plugin reads the Forge IR directly. Cargo never passes it as
     // --extern, so no downstream wrapper will consult an id for it.
     if artifact.extension().is_some_and(|ext| ext == "forge-lto") {
         return;
     }
-    let _ = write_artifact_record(&id_file(artifact), &format!("2\t{sha}\t{k1}\t{}\n", complete as u8));
+    let record = match stamp {
+        Some(st) => format!("3\t{sha}\t{k1}\t{}\t{st}\n", complete as u8),
+        None => format!("2\t{sha}\t{k1}\t{}\n", complete as u8),
+    };
+    let _ = write_artifact_record(&id_file(artifact), &record);
 }
 
 /// The identity of a file passed as `--extern`, and whether it covers the
 /// object code of everything below it.
 fn extern_id(artifact: &Path) -> (String, bool) {
-    let Some(sha) = file_sha(artifact) else { return ("missing".into(), false) };
-    if let Ok(text) = fs::read_to_string(id_file(artifact))
-        && let Some((recorded, rest)) = text.trim_end().strip_prefix("2\t").and_then(|s| s.split_once('\t'))
-        && recorded == sha
-        && let Some((k1, complete)) = rest.split_once('\t')
+    let started = SystemTime::now();
+    let Ok(md) = fs::metadata(artifact) else { return ("missing".into(), false) };
+    let id_text = fs::read_to_string(id_file(artifact)).ok();
+    if let Some(text) = id_text.as_deref()
+        && let Some(rest) = text.trim_end().strip_prefix("3\t")
     {
-        return (unit_id(k1, &sha), complete == "1");
+        let mut parts = rest.split('\t');
+        if let (Some(recorded), Some(k1), Some(complete), Some(recorded_stamp), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+            && store::settled(&md, started)
+            && extern_stamp(&md).as_deref() == Some(recorded_stamp)
+        {
+            return (unit_id(k1, recorded), complete == "1");
+        }
+    }
+    let Some(sha) = file_sha(artifact) else { return ("missing".into(), false) };
+    if let Some(text) = id_text.as_deref()
+        && let Some(rest) = text.trim_end().strip_prefix("3\t").or_else(|| text.trim_end().strip_prefix("2\t"))
+    {
+        let mut parts = rest.split('\t');
+        if let (Some(recorded), Some(k1), Some(complete)) = (parts.next(), parts.next(), parts.next())
+            && recorded == sha
+        {
+            return (unit_id(k1, &sha), complete == "1");
+        }
     }
     (format!("raw:{sha}"), false)
 }
@@ -2244,22 +2309,54 @@ impl Unit<'_> {
         #[cfg(not(windows))]
         let before = None;
         let clock = Instant::now();
+        let needle = memchr::memmem::Finder::new(self.paths.target_dir.as_bytes());
+        #[cfg(windows)]
+        let other_spellings = {
+            let slash = self.paths.target_dir.replace('\\', "/");
+            let wide = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+            [wide(&self.paths.target_dir), wide(&slash), slash.into_bytes()]
+        };
+        let check_leaks = |data: &[u8]| -> Option<&'static str> {
+            let embeds_target = !self.paths.target_dir.is_empty() && needle.find(data).is_some();
+            #[cfg(windows)]
+            let embeds_target = embeds_target || other_spellings.iter().any(|n| contains(data, n));
+            if embeds_target {
+                Some("output embeds the target directory")
+            } else if self.paths.workspace.as_ref().is_some_and(|ws| ws.leaks_into(data)) {
+                Some("output embeds the workspace path")
+            } else {
+                None
+            }
+        };
+        struct PipelinedMeta {
+            sha: String,
+            size: u64,
+            stamp: String,
+            leak: Option<&'static str>,
+        }
+        let pipelined: std::cell::RefCell<HashMap<PathBuf, PipelinedMeta>> = Default::default();
         // With pipelining, cargo starts the dependents as soon as it sees
         // the metadata: its id must be on disk before that.
         let on_line = |line: &[u8]| {
             if contains(line, b"\"emit\":\"metadata\"")
                 && let Some(path) = std::str::from_utf8(line).ok().and_then(reported_artifact)
-                && let Some(sha) = file_sha(&path)
+                && let Ok((data, stamp)) = read_with_stamp(&path)
             {
-                write_id(&path, &self.k1, &sha, self.complete);
+                let sha = sha256::hex_of(&data);
+                write_id_with_stamp(&path, &self.k1, &sha, self.complete, stamp.as_deref());
+                if let Some(stamp) = stamp {
+                    let leak = if why_not.is_none() { check_leaks(&data) } else { None };
+                    pipelined.borrow_mut().insert(path, PipelinedMeta { sha, size: data.len() as u64, stamp, leak });
+                }
             }
         };
-        let mut run = run_rustc(compiler, args, extra, self.sdkroot, Some(self.paths), on_line);
+        let mut run = run_rustc(compiler, args, extra, self.sdkroot, Some(self.paths), &on_line);
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(self.ctx, self.inv, *exit, stderr, started)
         {
             let first = *exit;
-            run = run_rustc(compiler, args, extra, self.sdkroot, Some(self.paths), on_line);
+            pipelined.borrow_mut().clear();
+            run = run_rustc(compiler, args, extra, self.sdkroot, Some(self.paths), &on_line);
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
                 session_log(self.ctx, "hostretry", self.inv, 0, 0, &how_it_died(first));
             }
@@ -2299,41 +2396,38 @@ impl Unit<'_> {
             }
         };
         // Hash the outputs: for their ids, and for the store.
-        let needle = memchr::memmem::Finder::new(self.paths.target_dir.as_bytes());
-        #[cfg(windows)]
-        let other_spellings = {
-            let slash = self.paths.target_dir.replace('\\', "/");
-            let wide = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
-            [wide(&self.paths.target_dir), wide(&slash), slash.into_bytes()]
-        };
         let output_count = outputs.len();
         if reported.iter().any(|rel| outputs.iter().all(|o| o.rel != *rel)) {
             why_not = why_not.or(Some("a reported artifact is missing"));
         }
         let mut recorded = Vec::with_capacity(output_count);
         let mut bytes = 0;
+        let mut pipelined = pipelined.into_inner();
         for OutputFile { rel, path, exec, .. } in outputs {
-            let Ok(data) = fs::read(&path) else { continue };
-            let sha = sha256::hex_of(&data);
-            write_id(&path, &self.k1, &sha, self.complete);
-            let size = data.len() as u64;
-            // A compressed IR body can still name the old target directory.
-            // Its content address covers the exact on-disk bytes.
-            let data = if path.extension().is_some_and(|ext| ext == "forge-lto") {
-                let Ok(text) = forge::ir::sidecar::decode(data) else { continue };
-                text
-            } else {
-                data
-            };
-            if why_not.is_none() {
-                let embeds_target = !self.paths.target_dir.is_empty() && needle.find(&data).is_some();
-                #[cfg(windows)]
-                let embeds_target = embeds_target || other_spellings.iter().any(|n| contains(&data, n));
-                if embeds_target {
-                    why_not = Some("output embeds the target directory");
-                } else if self.paths.workspace.as_ref().is_some_and(|ws| ws.leaks_into(&data)) {
-                    why_not = Some("output embeds the workspace path");
+            if let Some(meta) = pipelined.remove(&path)
+                && fs::metadata(&path).ok().and_then(|md| extern_stamp(&md)).as_deref() == Some(meta.stamp.as_str())
+            {
+                if why_not.is_none() {
+                    why_not = meta.leak;
                 }
+                bytes += meta.size;
+                recorded.push((path, Output { rel, sha: meta.sha, size: meta.size, exec }));
+                continue;
+            }
+            let Ok((data, stamp)) = read_with_stamp(&path) else { continue };
+            let sha = sha256::hex_of(&data);
+            write_id_with_stamp(&path, &self.k1, &sha, self.complete, stamp.as_deref());
+            let size = data.len() as u64;
+            if why_not.is_none() {
+                // A compressed IR body can still name the old target directory.
+                // Its content address covers the exact on-disk bytes.
+                let data = if path.extension().is_some_and(|ext| ext == "forge-lto") {
+                    let Ok(text) = forge::ir::sidecar::decode(data) else { continue };
+                    text
+                } else {
+                    data
+                };
+                why_not = check_leaks(&data);
             }
             bytes += size;
             recorded.push((path, Output { rel, sha, size, exec }));

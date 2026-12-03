@@ -50,7 +50,6 @@ pub(crate) fn write(
 ) -> Result<Vec<u8>, ObjectError> {
     let x86 = triple.arch == Arch::X86_64;
     let arch = if x86 { Architecture::X86_64 } else { Architecture::Aarch64 };
-    let local_names = crate::local_names::local_names(decls, funcs);
     let mut obj = Object::new(BinaryFormat::MachO, arch, Endianness::Little);
     obj.set_subsections_via_symbols();
     let mut bv = MachOBuildVersion::default();
@@ -84,6 +83,7 @@ pub(crate) fn write(
         defined[id.index()] = true;
     }
     let (fcanon, dcanon) = fold_identical(decls, funcs, opts.fold_identical);
+    let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
     // A folded local function has no symbol of its own: references go to
     // its representative. Other folded functions are aliases of it.
     let mut folded_local = vec![FuncId::INVALID; decls.funcs.len()];
@@ -148,11 +148,18 @@ pub(crate) fn write(
                 && d.inline == forge_ir::InlineHint::Never && decls.func_by_name(p).is_some_and(|id| defined[id.index()])
         });
         let symbol_name = local_names.get(&FuncId::new(i)).copied().unwrap_or(&d.name);
-        let name = parent.map_or_else(|| symbol_name.as_bytes().to_vec(), |parent| {
-            let parent_id = decls.func_by_name(parent).unwrap();
-            let parent = local_names.get(&parent_id).copied().unwrap_or(parent);
-            format!("slow._{parent}").into_bytes()
-        });
+        let linker_private = d.linkage == Linkage::Local
+            && decls.debug.is_none()
+            && (d.name.starts_with("forge.cold.args.") || d.name.starts_with("forge.shared."));
+        let name = if linker_private {
+            Vec::new()
+        } else {
+            parent.map_or_else(|| symbol_name.as_bytes().to_vec(), |parent| {
+                let parent_id = decls.func_by_name(parent).unwrap();
+                let parent = local_names.get(&parent_id).copied().unwrap_or(parent);
+                format!("slow._{parent}").into_bytes()
+            })
+        };
         let sym = obj.add_symbol(Symbol {
             name,
             value: 0,
@@ -165,10 +172,11 @@ pub(crate) fn write(
         });
         // Compiler-generated forwarding functions need atoms for dead
         // stripping but no additional name in the linked symbol table.
-        if d.linkage == Linkage::Local && decls.debug.is_none()
-            && (d.name.starts_with("forge.cold.args.") || d.name.starts_with("forge.shared."))
-        {
-            obj.symbol_mut(sym).name.insert(0, b'l');
+        if linker_private {
+            let sname = &mut obj.symbol_mut(sym).name;
+            sname.reserve_exact(2 + symbol_name.len());
+            sname.extend_from_slice(b"l_");
+            sname.extend_from_slice(symbol_name.as_bytes());
         }
         record_name(&d.name, sym);
         func_syms.push(Some(sym));
@@ -224,10 +232,18 @@ pub(crate) fn write(
         } else {
             None
         };
+        let anon_private = keys[i].is_none()
+            && local_suffix.is_none()
+            && d.linkage == Linkage::Local
+            && d.name.starts_with(ANON_DATA_PREFIX);
         let sym = obj.add_symbol(Symbol {
             // add_symbol mangles and indexes nonempty names. Skip that work
             // when supplying a linker-private spelling below.
-            name: if keys[i].is_some() || local_suffix.is_some() { Vec::new() } else { d.name.as_bytes().to_vec() },
+            name: if keys[i].is_some() || local_suffix.is_some() || anon_private {
+                Vec::new()
+            } else {
+                d.name.as_bytes().to_vec()
+            },
             value: 0,
             size: 0,
             kind: if tls { SymbolKind::Tls } else { SymbolKind::Data },
@@ -247,8 +263,11 @@ pub(crate) fn write(
             name.reserve_exact(3 + suffix.len());
             name.extend_from_slice(b"lA.");
             name.extend_from_slice(suffix.as_bytes());
-        } else if d.linkage == Linkage::Local && d.name.starts_with(ANON_DATA_PREFIX) {
-            obj.symbol_mut(sym).name.insert(0, b'l');
+        } else if anon_private {
+            let name = &mut obj.symbol_mut(sym).name;
+            name.reserve_exact(2 + d.name.len());
+            name.extend_from_slice(b"l_");
+            name.extend_from_slice(d.name.as_bytes());
         }
         record_name(&d.name, sym);
         data_sym.push(Some(sym));
@@ -503,10 +522,9 @@ pub(crate) fn write(
                 let table = funcs[k].1.lsda.as_slice();
                 // The tables have no relocations: another object's table
                 // with the same bytes is the same table.
-                let key = keyed.then(|| crate::fold::bytes_key(table));
                 let sym = *tables.entry(table).or_insert_with(|| {
                     let sym = obj.add_symbol(Symbol {
-                        name: format!("GCC_except_table{k}").into_bytes(),
+                        name: Vec::new(),
                         value: 0,
                         size: 0,
                         kind: SymbolKind::Data,
@@ -517,8 +535,8 @@ pub(crate) fn write(
                     });
                     // Linker-private: not in the linked symbol table.
                     let s = obj.symbol_mut(sym);
-                    if let Some(key) = key {
-                        s.name = keyed_name(b"l_forge.e.", key);
+                    if keyed {
+                        s.name = keyed_name(b"l_forge.e.", crate::fold::bytes_key(table));
                         s.scope = SymbolScope::Linkage;
                         s.weak = true;
                     } else {

@@ -132,35 +132,62 @@ fn refine(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], slot: &[u32
         (0..class.len()).filter(|&n| can_split[class[n] as usize]).collect()
     };
     let mut next = Vec::with_capacity(candidates.len());
-    let mut sig: Vec<u32> = Vec::new();
+    // Flat signature pool + intrusive hash chains avoid per-class Vec allocations.
+    let mut sig_pool: Vec<u32> = Vec::with_capacity(candidates.len() * 4);
+    let mut entries: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(candidates.len());
+    let mut heads: FxHashMap<u64, u32> = FxHashMap::with_capacity_and_hasher(candidates.len(), Default::default());
     for _ in 0..MAX_ROUNDS {
-        let mut seen: FxHashMap<Vec<u32>, u32> = FxHashMap::default();
+        sig_pool.clear();
+        entries.clear();
+        heads.clear();
         let mut changed = false;
         next.clear();
         for &n in &candidates {
-            sig.clear();
-            sig.push(class[n]);
+            let start = sig_pool.len();
+            sig_pool.push(class[n]);
             if n < nf {
                 for r in &funcs[n].1.relocs {
                     match r.target {
-                        RelocTarget::Func(f) if slot[f.index()] != u32::MAX => sig.push(class[slot[f.index()] as usize]),
-                        RelocTarget::Data(d) => sig.push(class[nf + d.index()]),
+                        RelocTarget::Func(f) if slot[f.index()] != u32::MAX => sig_pool.push(class[slot[f.index()] as usize]),
+                        RelocTarget::Data(d) => sig_pool.push(class[nf + d.index()]),
                         _ => {}
                     }
                 }
             } else {
                 for r in &decls.datas[n - nf].relocs {
                     match r.target {
-                        IrSymbol::Func(f) if slot[f.index()] != u32::MAX => sig.push(class[slot[f.index()] as usize]),
-                        IrSymbol::Data(d) => sig.push(class[nf + d.index()]),
+                        IrSymbol::Func(f) if slot[f.index()] != u32::MAX => sig_pool.push(class[slot[f.index()] as usize]),
+                        IrSymbol::Data(d) => sig_pool.push(class[nf + d.index()]),
                         _ => {}
                     }
                 }
             }
-            let c = match seen.get(&sig) {
-                Some(&c) => c,
+            let slice = &sig_pool[start..];
+            let mut h = rustc_hash::FxHasher::default();
+            slice.hash(&mut h);
+            let hash = h.finish();
+            let mut found = None;
+            if let Some(&head) = heads.get(&hash) {
+                let mut cur = head;
+                while cur != u32::MAX {
+                    let (es, el, rep, nxt) = entries[cur as usize];
+                    if &sig_pool[es as usize..es as usize + el as usize] == slice {
+                        found = Some(rep);
+                        break;
+                    }
+                    cur = nxt;
+                }
+            }
+            let c = match found {
+                Some(c) => {
+                    sig_pool.truncate(start);
+                    c
+                }
                 None => {
-                    seen.insert(sig.clone(), n as u32);
+                    let prev_head = heads.get(&hash).copied().unwrap_or(u32::MAX);
+                    let idx = entries.len() as u32;
+                    entries.push((start as u32, (sig_pool.len() - start) as u32, n as u32, prev_head));
+                    heads.insert(hash, idx);
                     n as u32
                 }
             };
@@ -291,13 +318,14 @@ pub(crate) fn content_keys(decls: &ModuleDecls, dcanon: &[u32]) -> Vec<Option<u1
         Busy,
         Done(Option<u128>),
     }
-    fn key(decls: &ModuleDecls, dcanon: &[u32], state: &mut [State], i: usize, depth: u32) -> Option<u128> {
+    fn key(decls: &ModuleDecls, dcanon: &[u32], state: &mut [State], meta: &mut Vec<u8>, i: usize, depth: u32) -> Option<u128> {
         match state[i] {
             State::Done(k) => return k,
             State::Busy => return None,
             State::New => {}
         }
         state[i] = State::Busy;
+        let base = meta.len();
         let k = (|| {
             let d = &decls.datas[i];
             if !is_anon_const(d) || depth > 100 {
@@ -306,7 +334,6 @@ pub(crate) fn content_keys(decls: &ModuleDecls, dcanon: &[u32]) -> Vec<Option<u1
             // Everything but the bytes, as fixed-size fields and
             // length-prefixed names: hashed in one call (a hasher call
             // costs more than hashing a few bytes).
-            let mut meta: Vec<u8> = Vec::with_capacity(24 + 32 * d.relocs.len());
             meta.extend_from_slice(&d.align.to_le_bytes());
             meta.extend_from_slice(&(d.bytes.len() as u64).to_le_bytes());
             meta.extend_from_slice(&(d.relocs.len() as u64).to_le_bytes());
@@ -324,19 +351,19 @@ pub(crate) fn content_keys(decls: &ModuleDecls, dcanon: &[u32]) -> Vec<Option<u1
                         if f.linkage == Linkage::Local {
                             return None;
                         }
-                        name(&mut meta, b'f', &f.name);
+                        name(meta, b'f', &f.name);
                     }
                     IrSymbol::Data(t) => {
                         let t = dcanon[t.index()] as usize;
                         let td = &decls.datas[t];
                         if is_anon_const(td) {
-                            let k = key(decls, dcanon, state, t, depth + 1)?;
+                            let k = key(decls, dcanon, state, meta, t, depth + 1)?;
                             meta.push(b'c');
                             meta.extend_from_slice(&k.to_le_bytes());
                         } else if td.linkage == Linkage::Local {
                             return None;
                         } else {
-                            name(&mut meta, b'd', &td.name);
+                            name(meta, b'd', &td.name);
                         }
                     }
                 }
@@ -345,18 +372,21 @@ pub(crate) fn content_keys(decls: &ModuleDecls, dcanon: &[u32]) -> Vec<Option<u1
             // prefixes: a 128-bit key.
             let mut h = [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
             h[1].write_u8(0x5a);
+            let slice = &meta[base..];
             for h in &mut h {
-                h.write(&meta);
+                h.write(slice);
                 h.write(&d.bytes);
             }
             Some(((h[0].finish() as u128) << 64) | h[1].finish() as u128)
         })();
+        meta.truncate(base);
         state[i] = State::Done(k);
         k
     }
     let mut state = vec![State::New; decls.datas.len()];
+    let mut meta = Vec::with_capacity(256);
     (0..decls.datas.len())
-        .map(|i| if dcanon[i] == i as u32 { key(decls, dcanon, &mut state, i, 0) } else { None })
+        .map(|i| if dcanon[i] == i as u32 { key(decls, dcanon, &mut state, &mut meta, i, 0) } else { None })
         .collect()
 }
 

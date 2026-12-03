@@ -48,11 +48,11 @@ pub(crate) fn write(
     };
     let arch = if x86 { Architecture::X86_64 } else { Architecture::Aarch64 };
     let abs64 = if x86 { elf::R_X86_64_64 } else { elf::R_AARCH64_ABS64 };
-    let local_names = crate::local_names::local_names(decls, funcs);
     let mut obj = Object::new(BinaryFormat::Elf, arch, Endianness::Little);
     let mut syms = Symbols::new(decls, SymbolScope::Unknown);
 
     let (fcanon, dcanon) = fold_identical(decls, funcs, opts.fold_identical);
+    let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
 
     // Functions: one section each.
     let mut func_sec: Vec<SectionId> = Vec::with_capacity(funcs.len());
