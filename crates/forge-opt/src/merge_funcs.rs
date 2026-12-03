@@ -118,7 +118,7 @@ fn merge_direct_duplicates(m: &mut Module) {
     // These entry points may be named by something other than a direct
     // call, even when they have local linkage.
     let mut address_taken = BitSet::new(m.decls.funcs.len());
-    if let Some(id) = m.decls.personality {
+    if let Some(id) = m.decls.personality.or_else(|| m.decls.func_by_name("rust_eh_personality")) {
         address_taken.insert(id.index());
     }
     for data in &m.decls.datas {
@@ -259,6 +259,8 @@ pub fn run(m: &mut Module) {
     for (id, f) in m.defined_funcs() {
         let decl = m.decls.func(id);
         if !(decl.drop_glue || decl.cold)
+            || Some(id) == m.decls.personality
+            || decl.name == "rust_eh_personality"
             || f.insts.len() < 32
             || !f.locs.is_empty()
             || f.sig.variadic_from.is_some()
@@ -391,13 +393,13 @@ fn variant_fingerprint(f: &Function, decl: &FuncDecl) -> u64 {
 /// The live positions (in the instruction table) where `g` differs from
 /// `f`, or None if a difference cannot become an argument. Dead
 /// instructions keep `f`'s version.
-fn variant_mask(f: &Function, g: &Function, live: &[bool]) -> Option<SmallVec<[usize; MAX_EXTRA]>> {
+fn variant_mask(f: &Function, g: &Function, live: &[bool], fixed: &BitSet) -> Option<SmallVec<[usize; MAX_EXTRA]>> {
     let mut out = SmallVec::new();
     for (k, (&a, &b)) in f.insts.iter().zip(&g.insts).enumerate() {
         if a == b || !live[k] {
             continue;
         }
-        if !variant_slot(a) || !variant_slot(b) || blank_variant(a) != blank_variant(b) {
+        if fixed.contains(k) || !variant_slot(a) || !variant_slot(b) || blank_variant(a) != blank_variant(b) {
             return None;
         }
         if out.len() == MAX_EXTRA {
@@ -422,12 +424,13 @@ struct Uses {
     /// functions that are not cold.
     warm: Vec<u32>,
     calls_self: BitSet,
+    tail_targets: BitSet,
 }
 
 impl Uses {
     fn new(m: &Module) -> Self {
         let n = m.decls.funcs.len();
-        let mut u = Uses { referenced: BitSet::new(n), sites: vec![0; n], warm: vec![0; n], calls_self: BitSet::new(n) };
+        let mut u = Uses { referenced: BitSet::new(n), sites: vec![0; n], warm: vec![0; n], calls_self: BitSet::new(n), tail_targets: BitSet::new(n) };
         if let Some(id) = m.decls.personality {
             u.referenced.insert(id.index());
         }
@@ -439,6 +442,18 @@ impl Uses {
             }
         }
         for (id, f) in m.defined_funcs() {
+            // Backends recognize a call immediately followed by a return.
+            // Conservatively keep void returns, which can discard a call result.
+            for &b in &f.layout {
+                let [.., call, ret] = f.block_insts(b) else { continue };
+                if let InstData::Call { callee, .. } = *f.inst(*call)
+                    && let InstData::Return { args } = *f.inst(*ret)
+                    && (f.list(args).is_empty() || f.inst_results(*call).eq(f.list(args).iter().copied()))
+                    && callee.index() < n
+                {
+                    u.tail_targets.insert(callee.index());
+                }
+            }
             let cold_caller = m.decls.func(id).cold;
             for (b, i) in f.layout_insts() {
                 let t = match *f.inst(i) {
@@ -495,6 +510,9 @@ fn merge_parameterized(m: &mut Module) -> bool {
             || decl.name.starts_with("forge.")
             || uses.warm[id.index()] != 0
             || uses.calls_self.contains(id.index())
+            || uses.tail_targets.contains(id.index())
+            || Some(id) == m.decls.personality
+            || decl.name == "rust_eh_personality"
             || f.insts.len() < MIN_PARAM_INSTS
             || !f.locs.is_empty()
             || decl.sig != f.sig
@@ -522,8 +540,16 @@ fn merge_parameterized(m: &mut Module) -> bool {
             let r = m.decls.func(rep);
             let size = f.num_live_insts();
             let mut live = vec![false; f.insts.len()];
+            let mut fixed = BitSet::new(f.insts.len());
             for (_, i) in f.layout_insts() {
                 live[i.index()] = true;
+                // Lowering uses a literal length to expand small memory operations inline.
+                if let InstData::MemOp { args: [_, _, len], .. } = *f.inst(i)
+                    && let ValueDef::Result(def, _) = f.value_def(f.resolve(len))
+                    && matches!(f.inst(def), InstData::Iconst { .. })
+                {
+                    fixed.insert(def.index());
+                }
             }
             let mut mask = SmallVec::<[usize; MAX_EXTRA]>::new();
             let mut group = vec![rep];
@@ -537,7 +563,7 @@ fn merge_parameterized(m: &mut Module) -> bool {
                 {
                     continue;
                 }
-                let Some(diff) = variant_mask(f, g, &live) else { continue };
+                let Some(diff) = variant_mask(f, g, &live, &fixed) else { continue };
                 let mut union = mask.clone();
                 for p in diff {
                     if !union.contains(&p) {
@@ -910,7 +936,7 @@ block2:
     /// `fmt0..fmtN`: equal bodies but for a string and an integer constant.
     /// `driver` calls each with `x` (directly, or through a table of entry
     /// points), from a function that is `cold` or not, and sums the results.
-    fn variant_module(n: usize, ty: &str, attrs: &str, driver: &str, through_table: bool) -> Module {
+    fn variant_source(n: usize, ty: &str, attrs: &str, driver: &str, through_table: bool) -> String {
         let mut src = String::from("decl @effect(i64) -> i64 import\n");
         for k in 0..n {
             let text = ["alpha", "bravo", "c", "delta", "echo"][k];
@@ -959,6 +985,11 @@ block0(x: i64):
             src += &format!("  acc{} = iadd acc{k}, r{k}\n", k + 1);
         }
         src += &format!("  return acc{n}\n}}\n");
+        src
+    }
+
+    fn variant_module(n: usize, ty: &str, attrs: &str, driver: &str, through_table: bool) -> Module {
+        let src = variant_source(n, ty, attrs, driver, through_table);
         let mut m = forge_ir::parse::parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
         m.decls.whole_program = true;
         m
@@ -1026,6 +1057,70 @@ block0(x: i64):
         assert!(merge_parameterized(&mut m));
         forge_ir::verify::verify_module(&m).unwrap();
         assert_eq!(effect_trace(&m, 2), before);
+    }
+
+    #[test]
+    fn memory_operation_lengths_stay_constant() {
+        let src = variant_source(2, "i64", "", "cold", false);
+        for op in ["memcpy x, p, k", "memmove x, p, k", "memset x, c, k"] {
+            let src = src.replace("  kk = ", &format!("  {op}\n  kk = "));
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap();
+            assert!(!merge_parameterized(&mut m), "{op}: {m}");
+        }
+    }
+
+    #[test]
+    fn fallback_personality_keeps_its_body() {
+        let src = variant_source(2, "i64", "", "cold", false)
+            .replace("@fmt1", "@rust_eh_personality");
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        let id = m.decls.func_by_name("rust_eh_personality").unwrap();
+        assert!(m.decls.personality.is_none());
+        let before = m.body(id).unwrap().to_string();
+        assert!(!merge_parameterized(&mut m));
+        assert_eq!(m.body(id).unwrap().to_string(), before);
+
+        let mut m = forge_ir::parse::parse_module(r#"
+func @other() local {
+block0:
+  return
+}
+func @rust_eh_personality() local {
+block0:
+  return
+}
+"#).unwrap();
+        let id = m.decls.func_by_name("rust_eh_personality").unwrap();
+        merge_direct_duplicates(&mut m);
+        assert!(m.body(id).is_some());
+        crate::inline::remove_dead_functions(&mut m);
+        assert!(m.body(id).is_some());
+    }
+
+    #[test]
+    fn tail_call_target_keeps_its_register_arguments() {
+        let mut src = variant_source(2, "i64", "", "cold", false);
+        for name in ["fmt0", "fmt1"] {
+            src = src.replace(&format!("func @{name}(i64)"), &format!("func @{name}(i64, i64, i64, i64, i64)"))
+                .replace(&format!("call @{name}(x)"), &format!("call @{name}(x, x, x, x, x)"));
+        }
+        src = src.replacen("block0(x: i64):", "block0(x: i64, a0: i64, a1: i64, a2: i64, a3: i64):", 2);
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert!(merge_parameterized(&mut m));
+        assert_eq!(shared_bodies(&m)[0].sig.params.len(), 7);
+
+        src += r#"
+func @tail(i64) -> i64 export cold {
+block0(x: i64):
+  r = call @fmt1(x, x, x, x, x)
+  return r
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        assert!(!merge_parameterized(&mut m), "{m}");
+        forge_ir::verify::verify_module(&m).unwrap();
     }
 
     #[test]

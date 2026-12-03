@@ -3200,7 +3200,7 @@ fn reachable(m: &Module) -> (BitSet, BitSet) {
             work_f.push(i);
         }
     }
-    if let Some(p) = m.decls.personality
+    if let Some(p) = m.decls.personality.or_else(|| m.decls.func_by_name("rust_eh_personality"))
         && live_f.insert(p.index())
     {
         work_f.push(p.index());

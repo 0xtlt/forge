@@ -55,7 +55,7 @@ pub fn propagate_constant_args(m: &mut Module) -> usize {
             }
         }
     }
-    if let Some(p) = m.decls.personality {
+    if let Some(p) = m.decls.personality.or_else(|| m.decls.func_by_name("rust_eh_personality")) {
         cand[p.index()] = None;
     }
     type Param = (usize, usize);
