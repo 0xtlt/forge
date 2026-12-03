@@ -375,7 +375,7 @@ pub(crate) fn try_scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Option<Type> {
             Float::F16 if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 => Type::F16,
             Float::F32 => Type::F32,
             Float::F64 => Type::F64,
-            Float::F128 if tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" => Type::V128,
+            Float::F128 if crate::is_win64(&tcx.sess.target) => Type::V128,
             _ => return None,
         },
         Primitive::Pointer(_) => Type::PTR,
@@ -2061,9 +2061,9 @@ fn codegen_inline_asm<'tcx>(
             return;
         }
     }
-    // MinGW uses the same hardware feature detection as its prebuilt std.
+    // Windows x64 uses the same hardware feature detection as its prebuilt std.
     // Preserve the full instruction template, including CPUID and XGETBV.
-    let native_detection = fx.tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu";
+    let native_detection = crate::is_win64(&fx.tcx.sess.target);
     // `__cpuid_count`: the instruction, with the features Forge cannot
     // compile code for hidden (see `codegen_cpuid`).
     if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64

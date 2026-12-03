@@ -349,7 +349,7 @@ fn saturating_ops_compile_on_x86() {
 /// compilation explicitly targets AVX2. The default executable stays portable.
 fn win_avx2(fx: &FunctionCx<'_, '_, '_>) -> bool {
     let sess = fx.tcx.sess;
-    if sess.target.llvm_target != "x86_64-pc-windows-gnu" { return false }
+    if !crate::is_win64(&sess.target) { return false }
     if fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "avx2") { return true }
     let mut enabled = false;
     #[cfg(all(target_arch = "x86_64", target_os = "windows"))]

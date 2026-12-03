@@ -112,7 +112,7 @@ pub(crate) fn codegen_int_binop<'tcx>(
         _ => bug(format_args!("int binop {bin_op:?}")),
     };
     let b = if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr) { fx.bcx.int_cast(b, ty, false) } else { b };
-    if fx.tcx.sess.target.llvm_target != "x86_64-pc-windows-gnu" && ty == Type::I128 && matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem) {
+    if !crate::is_win64(&fx.tcx.sess.target) && ty == Type::I128 && matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem) {
         let name = match op {
             BinaryOp::Sdiv => "__divti3",
             BinaryOp::Udiv => "__udivti3",
@@ -244,7 +244,7 @@ pub(crate) fn codegen_float_binop<'tcx>(
     lhs: CValue<'tcx>,
     rhs: CValue<'tcx>,
 ) -> CValue<'tcx> {
-    if matches!(lhs.layout().ty.kind(), ty::Float(ty::FloatTy::F128)) && fx.tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" {
+    if matches!(lhs.layout().ty.kind(), ty::Float(ty::FloatTy::F128)) && crate::is_win64(&fx.tcx.sess.target) {
         return quad_binop(fx, bin_op, lhs, rhs);
     }
     let a = lhs.load_scalar(fx);
@@ -430,7 +430,7 @@ pub(crate) fn int_or_float_cast(
             std::cmp::Ordering::Equal => from,
         },
         (true, false) => {
-            if from_ty == Type::I128 && fx.tcx.sess.target.llvm_target != "x86_64-pc-windows-gnu" {
+            if from_ty == Type::I128 && !crate::is_win64(&fx.tcx.sess.target) {
                 let name = match (from_signed, to) {
                     (true, Type::F32) => "__floattisf",
                     (true, _) => "__floattidf",
@@ -482,7 +482,7 @@ fn float_to_i128_sat(fx: &mut FunctionCx<'_, '_, '_>, from: Value, signed: bool)
         (false, Type::F32) => "__fixunssfti",
         (false, _) => "__fixunsdfti",
     };
-    let raw = if fx.tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" {
+    let raw = if crate::is_win64(&fx.tcx.sess.target) {
         fx.bcx.unary(if signed { UnaryOp::FToSSat } else { UnaryOp::FToUSat }, Type::I128, from)
     } else {
         fx.lib_call(name, &[fty], &[Type::I128], &[from])[0]

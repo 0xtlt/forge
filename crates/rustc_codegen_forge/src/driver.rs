@@ -228,7 +228,7 @@ pub(crate) fn system_malloc_fast_path(tcx: TyCtxt<'_>) -> bool {
 
 /// Use the process heap only for the ordinary allocator supplied by std.
 pub(crate) fn windows_heap_shim(tcx: TyCtxt<'_>) -> bool {
-    tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu"
+    crate::is_win64(&tcx.sess.target)
         && tcx.crate_types() == [rustc_structures::CrateType::Executable]
         && tcx.allocator_kind(()) == Some(rustc_ast::expand::allocator::AllocatorKind::Default)
         && tcx.crates(()).iter().any(|&c| tcx.crate_name(c) == rustc_span::sym::std)
@@ -356,7 +356,7 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
             MonoItem::Fn(instance) => crate::base::codegen_fn(&mut mcx, instance),
             MonoItem::Static(def_id) => {
                 crate::constant::codegen_static(&mut mcx, def_id);
-                if tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu"
+                if crate::is_win64(&tcx.sess.target)
                     && !matches!(lto, crate::lto::Role::None) && !is_compiler_builtins
                     && tcx.sess.opts.cg.link_dead_code != Some(true)
                     && def_id.as_local().is_some_and(|id| !tcx.effective_visibilities(()).is_exported(id))
@@ -754,7 +754,14 @@ fn assemble_text(
     let object = output_filenames.temp_path_ext_for_cgu("asm.o", name);
     let source = output_filenames.temp_path_ext_for_cgu("asm.s", name);
     std::fs::write(&source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
-    let mut cmd = std::process::Command::new(std::env::var("CC").unwrap_or_else(|_| if cfg!(windows) { "gcc" } else { "cc" }.to_string()));
+    let default_cc = if cfg!(all(windows, target_env = "msvc")) {
+        "clang"
+    } else if cfg!(windows) {
+        "gcc"
+    } else {
+        "cc"
+    };
+    let mut cmd = std::process::Command::new(std::env::var("CC").unwrap_or_else(|_| default_cc.to_string()));
     // Apple's `cc` is clang, an assembler for every target; elsewhere
     // `cc` is taken to be the target's own.
     if cfg!(target_vendor = "apple") || triple.contains("apple") {

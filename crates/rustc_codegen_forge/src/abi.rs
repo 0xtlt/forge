@@ -296,7 +296,7 @@ fn call_arg_abi<'a, 'tcx>(
 /// LLVM legalizes a direct fp128 in the Rust ABI to a Win64 pointer (sret
 /// for results). rustc already makes the same adjustment for extern "C".
 pub(crate) fn native_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, abi: &'tcx FnAbi<'tcx, Ty<'tcx>>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
-    if tcx.sess.target.llvm_target != "x86_64-pc-windows-gnu" {
+    if !crate::is_win64(&tcx.sess.target) {
         return abi;
     }
     let direct_quad = |a: &ArgAbi<'tcx, Ty<'tcx>>| matches!(a.mode, PassMode::Direct(_))
@@ -393,7 +393,7 @@ fn cvalue_for_param<'tcx>(
 
 pub(crate) fn has_pointer_varargs(tcx: TyCtxt<'_>) -> bool {
     (tcx.sess.target.is_like_darwin || tcx.sess.target.is_like_windows) && tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
-        || tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu"
+        || crate::is_win64(&tcx.sess.target)
 }
 
 pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, locals: IndexVec<Local, LocalInfo<'tcx>>) {

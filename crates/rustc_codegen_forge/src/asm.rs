@@ -1262,7 +1262,7 @@ pub(crate) fn codegen_global_asm<'tcx>(mcx: &mut crate::base::ModuleCx<'tcx>, it
     let item = tcx.hir_item(item_id);
     let rustc_hir::ItemKind::GlobalAsm { asm, .. } = item.kind else { unreachable!() };
     let prefix = if tcx.sess.target.is_like_darwin { "_" } else { "" };
-    let win64 = tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu";
+    let win64 = crate::is_win64(&tcx.sess.target);
     let mut text = String::new();
     if win64 {
         text.push_str("\t.text\n");
@@ -1330,7 +1330,7 @@ pub(crate) fn codegen_naked_fn<'tcx>(
     let env = ty::TypingEnv::fully_monomorphized();
     let darwin = tcx.sess.target.is_like_darwin;
     let coff = tcx.sess.target.binary_format == rustc_target::spec::BinaryFormat::Coff;
-    let win64 = tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu";
+    let win64 = crate::is_win64(&tcx.sess.target);
     if !darwin && !coff && tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
         tcx.dcx().fatal("naked functions are not supported by rustc_codegen_forge on this target yet");
     }

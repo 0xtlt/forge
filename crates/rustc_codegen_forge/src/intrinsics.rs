@@ -590,7 +590,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             let arg = ret.layout();
             let mut next = fx.bcx.load(Type::PTR, MemFlags::default(), list, 0);
             let align = arg.align.bytes() as i64;
-            let win64 = fx.tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu";
+            let win64 = crate::is_win64(&fx.tcx.sess.target);
             if !win64 && align > 8 {
                 let rounded = fx.bcx.iadd_imm(next, align - 1);
                 next = fx.bcx.band_imm(rounded, -align);
@@ -738,7 +738,7 @@ fn wide_atomic_cas(fx: &mut FunctionCx<'_, '_, '_>, p: Value, expected: Value, n
 fn outlined_atomics(fx: &FunctionCx<'_, '_, '_>) -> bool {
     use rustc_target::spec::{Arch, Os};
     let target = &fx.tcx.sess.target;
-    target.llvm_target == "x86_64-pc-windows-gnu"
+    crate::is_win64(target)
         || (target.arch == Arch::AArch64 && (matches!(target.os, Os::Linux | Os::Android) || (target.os == Os::Windows && target.is_like_msvc)))
 }
 
@@ -758,7 +758,7 @@ fn outlined_update<'m, 'f, 'tcx>(
     fx.bcx.jump(retry, &[zero]);
     fx.bcx.switch_to_block(retry);
     let new = update(fx, old);
-    let observed = if fx.tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" {
+    let observed = if crate::is_win64(&fx.tcx.sess.target) {
         let expected = wide_slot(fx);
         let desired = wide_slot(fx);
         fx.bcx.store(MemFlags::NOTRAP, old, expected, 0);

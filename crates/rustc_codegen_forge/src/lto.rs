@@ -75,7 +75,7 @@ fn auto_target(target: &rustc_target::spec::Target) -> bool {
 
 /// Targets where the frontend can also defer native rlib code generation.
 fn deferred_target(target: &rustc_target::spec::Target) -> bool {
-    target.is_like_darwin || target.llvm_target == "x86_64-pc-windows-gnu"
+    target.is_like_darwin || crate::is_win64(target)
 }
 
 fn sidecar(rlib: &Path) -> PathBuf {
@@ -147,7 +147,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     }
     deps.sort();
     if deps.is_empty() { return Role::None; }
-    let localize_statics = tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu"
+    let localize_statics = crate::is_win64(&tcx.sess.target)
         && tcx.sess.opts.debuginfo == rustc_session::config::DebugInfo::None
         && tcx.sess.opts.cg.link_dead_code != Some(true)
         && !tcx.sess.opts.unstable_opts.export_executable_symbols

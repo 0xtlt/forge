@@ -206,7 +206,7 @@ pub(crate) fn codegen<'tcx>(
         return false;
     }
     let darwin = fx.tcx.sess.target.is_like_darwin;
-    let win64 = fx.tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu";
+    let win64 = crate::is_win64(&fx.tcx.sess.target);
     if !darwin && !win64 && fx.tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
         return false;
     }
@@ -554,7 +554,7 @@ pub(crate) fn f16_convert(
         lanes
     );
     if !fx.mcx.asm.iter().any(|(n, _)| *n == name) {
-        let win64 = fx.tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu";
+        let win64 = crate::is_win64(&fx.tcx.sess.target);
         let w = f16_body(from_half, lanes, rounding, win64);
         let darwin = fx.tcx.sess.target.is_like_darwin;
         let sym = if darwin {

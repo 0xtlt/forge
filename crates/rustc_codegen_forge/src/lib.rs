@@ -70,6 +70,12 @@ use rustc_target::spec::{Arch, Env, Os};
 
 pub struct ForgeCodegenBackend;
 
+/// Whether `target` uses the x86-64 Win64 ABI and COFF format (`x86_64-pc-windows-gnu`
+/// or `x86_64-pc-windows-msvc`).
+pub(crate) fn is_win64(target: &rustc_target::spec::Target) -> bool {
+    target.arch == Arch::X86_64 && target.is_like_windows
+}
+
 impl CodegenBackend for ForgeCodegenBackend {
     fn name(&self) -> &'static str {
         "forge"
@@ -150,6 +156,14 @@ impl CodegenBackend for ForgeCodegenBackend {
         // For the tests of what `forge` does when the plugin panics.
         if std::env::var("FORGE_TEST_PANIC").is_ok_and(|c| c == tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str()) {
             panic!("FORGE_TEST_PANIC: asked to panic in this crate");
+        }
+        if tcx.sess.target.llvm_target == "x86_64-pc-windows-msvc"
+            && tcx.sess.panic_strategy().unwinds()
+            && !env_flag("FORGE_NO_UNWIND")
+        {
+            tcx.sess.dcx().warn(
+                "rustc_codegen_forge: panic=unwind (__CxxFrameHandler3 funclets) is not yet implemented for x86_64-pc-windows-msvc; cleanup pads are omitted (build with -Cpanic=abort)",
+            );
         }
         driver::note_deferred_deps(tcx);
         if let lto::Role::Link { paths, .. } = driver::lto_role(tcx)

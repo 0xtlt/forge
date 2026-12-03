@@ -217,7 +217,7 @@ fn dllimport_static(tcx: ty::TyCtxt<'_>, def_id: DefId) -> bool {
         return tcx.native_library(def_id).is_some_and(|lib| lib.kind.is_dllimport());
     }
     // An upstream Rust crate can be linked as either an rlib or a DLL.
-    tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu"
+    crate::is_win64(&tcx.sess.target)
         && !def_id.is_local()
         && !tcx.sess.opts.cg.linker_plugin_lto.enabled()
         && !tcx.is_codegened_item(def_id)
@@ -372,7 +372,7 @@ pub(crate) fn define_all_allocs(mcx: &mut ModuleCx<'_>) {
                 // The same import works with static linkage: the rlib supplies
                 // an address cell for each externally visible definition.
                 let decl = mcx.module.decls.data(id);
-                if tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu"
+                if crate::is_win64(&tcx.sess.target)
                     && !tcx.sess.opts.cg.linker_plugin_lto.enabled()
                     && (tcx.crate_types().contains(&rustc_structures::CrateType::Rlib)
                         || tcx.sess.lto() == rustc_session::config::Lto::Thin)
