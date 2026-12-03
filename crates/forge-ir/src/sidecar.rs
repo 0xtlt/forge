@@ -86,6 +86,32 @@ pub fn write_binary_body(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     write_raw_body(out, bytes, true)
 }
 
+/// Like [`write_binary_body`], compressing directly into `out` to avoid an
+/// intermediate compressed buffer copy on the common LZ4 path.
+pub fn append_binary_body(out: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() > MAX_BODY && bytes.len() <= MAX_CHUNKED {
+        return write_chunks(out, bytes);
+    }
+    if (MIN_BODY..=MAX_BODY).contains(&bytes.len()) {
+        let base = out.len();
+        let max_out = lz4_flex::block::get_maximum_output_size(bytes.len());
+        out.reserve(TAG.len() + 4 + max_out);
+        out.extend_from_slice(TAG);
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        let data_start = out.len();
+        out.resize(data_start + max_out, 0);
+        let compressed_len = lz4_flex::block::compress_into(bytes, &mut out[data_start..]).map_err(io::Error::other)?;
+        if TAG.len() + 4 + compressed_len < bytes.len() {
+            out.truncate(data_start + compressed_len);
+            return Ok(());
+        }
+        out.truncate(base);
+    }
+    out.extend_from_slice(RAW);
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
 fn write_raw_body(out: &mut impl Write, bytes: &[u8], tag_raw: bool) -> io::Result<()> {
     if bytes.len() > MAX_BODY && bytes.len() <= MAX_CHUNKED {
         return write_chunks(out, bytes);
@@ -412,13 +438,11 @@ fn write_wire_index(out: &mut Vec<u8>, decls: &ModuleDecls, entries: &[BinFuncEn
     );
 }
 
-fn write_wire_index_to<'a, const COUNT: bool>(
+fn write_wire_entries_to<'a, const COUNT: bool>(
     w: &mut crate::wire::Writer<'_, COUNT>,
-    decls: &ModuleDecls,
     count: usize,
     entries: impl Iterator<Item = (&'a BinFuncEntry, u32)>,
 ) {
-    crate::wire::write_module_decls(w, decls);
     w.len(count);
     let mut prev_id = 0u32;
     for (entry, offset) in entries {
@@ -439,6 +463,16 @@ fn write_wire_index_to<'a, const COUNT: bool>(
             prev_d = dr.0.wrapping_add(1);
         }
     }
+}
+
+fn write_wire_index_to<'a, const COUNT: bool>(
+    w: &mut crate::wire::Writer<'_, COUNT>,
+    decls: &ModuleDecls,
+    count: usize,
+    entries: impl Iterator<Item = (&'a BinFuncEntry, u32)>,
+) {
+    crate::wire::write_module_decls(w, decls);
+    write_wire_entries_to(w, count, entries);
 }
 
 fn read_wire_index(bytes: &[u8]) -> io::Result<BinIndex> {
@@ -515,7 +549,7 @@ fn validate_wire_index(index: &BinIndex, bodies_len: usize) -> io::Result<()> {
 pub fn encode_wire_module(module: &Module) -> io::Result<Vec<u8>> {
     let work: Vec<(FuncId, &Function)> = module.defined_funcs().collect();
     let n = work.len();
-    const CHUNK_FUNCS: usize = 64;
+    const CHUNK_FUNCS: usize = 32;
 
     let encode_chunk = |chunk: &[(FuncId, &Function)]| -> io::Result<(Vec<BinFuncEntry>, Vec<u8>)> {
         let mut entries = Vec::with_capacity(chunk.len());
@@ -533,22 +567,33 @@ pub fn encode_wire_module(module: &Module) -> io::Result<Vec<u8>> {
         Ok((entries, blob))
     };
 
-    let (entries, blobs, total_bodies) = if n >= 128 && crate::threads::limit() > 1 {
+    let (decls_bytes, entries, blobs, total_bodies) = if n >= 64 && crate::threads::limit() > 1 {
         let chunks: Vec<&[(FuncId, &Function)]> = work.chunks(CHUNK_FUNCS).collect();
         let num_chunks = chunks.len();
         let slots: Vec<std::sync::Mutex<Option<io::Result<(Vec<BinFuncEntry>, Vec<u8>)>>>> =
             (0..num_chunks).map(|_| std::sync::Mutex::new(None)).collect();
+        let decls_slot: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+        // Task 0 encodes `module.decls` concurrently with the function chunks.
+        let total_tasks = num_chunks + 1;
         let next = AtomicUsize::new(0);
-        crate::threads::run(num_chunks, || {
+        crate::threads::run(total_tasks, || {
             loop {
                 let k = next.fetch_add(1, Ordering::Relaxed);
-                if k >= num_chunks {
+                if k >= total_tasks {
                     break;
                 }
-                let res = encode_chunk(chunks[k]);
-                *slots[k].lock().unwrap() = Some(res);
+                if k == 0 {
+                    let mut buf = Vec::with_capacity(module.decls.funcs.len() * 64 + module.decls.datas.len() * 64);
+                    crate::wire::write_module_decls(&mut crate::wire::Writer::new(&mut buf), &module.decls);
+                    *decls_slot.lock().unwrap() = Some(buf);
+                } else {
+                    let idx = k - 1;
+                    let res = encode_chunk(chunks[idx]);
+                    *slots[idx].lock().unwrap() = Some(res);
+                }
             }
         });
+        let decls_bytes = decls_slot.into_inner().unwrap().unwrap();
         let mut entries = Vec::with_capacity(n);
         let mut blobs = Vec::with_capacity(num_chunks);
         let mut total_bodies = 0usize;
@@ -565,16 +610,29 @@ pub fn encode_wire_module(module: &Module) -> io::Result<Vec<u8>> {
             entries.extend(chunk_entries);
             blobs.push(blob);
         }
-        (entries, blobs, total_bodies)
+        (Some(decls_bytes), entries, blobs, total_bodies)
     } else {
         let (entries, blob) = encode_chunk(&work)?;
         let total = blob.len();
-        (entries, vec![blob], total)
+        (None, entries, vec![blob], total)
     };
 
-    let mut out = Vec::with_capacity(4 + module.decls.funcs.len() * 64 + total_bodies);
-    out.extend_from_slice(&0u32.to_le_bytes());
-    write_wire_index(&mut out, &module.decls, &entries);
+    let mut out = if let Some(decls_bytes) = decls_bytes {
+        let mut out = Vec::with_capacity(4 + decls_bytes.len() + entries.len() * 16 + total_bodies);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&decls_bytes);
+        write_wire_entries_to(
+            &mut crate::wire::Writer::new(&mut out),
+            entries.len(),
+            entries.iter().map(|entry| (entry, entry.offset)),
+        );
+        out
+    } else {
+        let mut out = Vec::with_capacity(4 + module.decls.funcs.len() * 64 + total_bodies);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        write_wire_index(&mut out, &module.decls, &entries);
+        out
+    };
     let index_len = out.len() - 4;
     if index_len > u32::MAX as usize {
         return Err(io::Error::other("wire LTO index exceeds 4 GiB"));
@@ -615,11 +673,11 @@ fn decode_wire_func(
     let slice = bodies.get(body_range(entry)?).ok_or_else(invalid)?;
     let decl = decls.funcs.get(entry.id.index()).ok_or_else(invalid)?;
     let mut r = crate::wire::Reader::new(slice);
-    let body = crate::wire::read_function(&mut r, Some((decl.name.clone(), decl.sig.clone())))?;
+    let (body, has_alias) = crate::wire::read_function(&mut r, Some((decl.name.clone(), decl.sig.clone())))?;
     if !r.is_empty() || body.layout.is_empty() || body.insts.len() != body.results.len() {
         return Err(invalid());
     }
-    validate_wire_value_ranges(&body, &mut scratch.aliases)?;
+    validate_wire_value_ranges(&body, has_alias, &mut scratch.aliases)?;
     scratch.blocks.reset(body.blocks.len());
     scratch.insts.reset(body.insts.len());
     scratch.frefs.clear();
@@ -655,7 +713,7 @@ fn decode_wire_func(
     Ok(body)
 }
 
-fn validate_wire_value_ranges(body: &Function, aliases: &mut Vec<u8>) -> io::Result<()> {
+fn validate_wire_value_ranges(body: &Function, has_alias: bool, aliases: &mut Vec<u8>) -> io::Result<()> {
     let list_in_bounds = |list: ValueList| {
         list.start.checked_add(list.len).is_some_and(|end| end as usize <= body.pool.len())
     };
@@ -688,6 +746,10 @@ fn validate_wire_value_ranges(body: &Function, aliases: &mut Vec<u8>) -> io::Res
         res.first.checked_add(u32::from(res.len)).is_none_or(|end| end as usize > body.values.len())
     }) {
         return Err(invalid());
+    }
+
+    if !has_alias {
+        return Ok(());
     }
 
     // Mark each chain while walking it, then mark the whole chain as validated.
@@ -797,8 +859,8 @@ pub fn decode_wire_indexed_module(
         Some(keep) => (0..index.funcs.len()).filter(|&i| keep[i]).collect(),
         None => (0..index.funcs.len()).collect(),
     };
-    if live.len() >= 128 && crate::threads::limit() > 1 {
-        const CHUNK_FUNCS: usize = 64;
+    if live.len() >= 64 && crate::threads::limit() > 1 {
+        const CHUNK_FUNCS: usize = 32;
         let chunks: Vec<&[usize]> = live.chunks(CHUNK_FUNCS).collect();
         let num_chunks = chunks.len();
         let slots: Vec<std::sync::Mutex<Option<io::Result<Vec<(FuncId, Function)>>>>> =

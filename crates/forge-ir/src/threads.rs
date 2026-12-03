@@ -25,16 +25,18 @@
 //!
 //! What is compiled does not depend on any of this.
 
+use std::any::Any;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// How often a pool that could use more threads asks for one.
-const POLL: Duration = Duration::from_millis(2);
+const POLL: Duration = Duration::from_millis(1);
 
 #[derive(Debug, PartialEq, Eq)]
 struct Config {
@@ -552,47 +554,253 @@ impl Pipe {
 }
 
 struct Budget {
+    /// Persistent workers are dropped first so every worker exits before
+    /// `fifo` / `pipe` are closed (matters for non-`'static` test budgets).
+    pool: WorkerPool,
     cap: usize,
     /// Threads the pools added to the ones that called them.
-    extra: AtomicUsize,
-    fifo: Option<File>,
-    pipe: Option<Pipe>,
+    extra: Arc<AtomicUsize>,
+    fifo: Option<Arc<File>>,
+    pipe: Option<Arc<Pipe>>,
 }
 
 /// The right to run one more thread.
-struct Permit<'a> {
-    budget: &'a Budget,
+struct Permit {
+    extra: Arc<AtomicUsize>,
+    fifo: Option<Arc<File>>,
+    pipe: Option<Arc<Pipe>>,
     token: Option<u8>,
 }
 
-impl Drop for Permit<'_> {
+impl Drop for Permit {
     fn drop(&mut self) {
         if let Some(token) = self.token {
-            if let Some(mut fifo) = self.budget.fifo.as_ref() {
-                let _ = fifo.write_all(&[token]);
-            } else if let Some(pipe) = &self.budget.pipe {
+            if let Some(fifo) = &self.fifo {
+                let mut f = &**fifo;
+                let _ = f.write_all(&[token]);
+            } else if let Some(pipe) = &self.pipe {
                 pipe.give(token);
             }
         }
-        self.budget.extra.fetch_sub(1, Ordering::Release);
+        self.extra.fetch_sub(1, Ordering::Release);
+    }
+}
+
+struct RunSync {
+    active: AtomicUsize,
+    finished: AtomicBool,
+    panic: Mutex<Option<Box<dyn Any + Send>>>,
+    done_lock: Mutex<()>,
+    done_cv: Condvar,
+    /// Notifies a waiting grower thread as soon as the calling thread or any
+    /// worker finishes.
+    grow_lock: Mutex<bool>,
+    grow_cv: Condvar,
+}
+
+impl RunSync {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: AtomicUsize::new(0),
+            finished: AtomicBool::new(false),
+            panic: Mutex::new(None),
+            done_lock: Mutex::new(()),
+            done_cv: Condvar::new(),
+            grow_lock: Mutex::new(false),
+            grow_cv: Condvar::new(),
+        })
+    }
+
+    fn mark_finished(&self) {
+        if !self.finished.swap(true, Ordering::Release) {
+            *self.grow_lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.grow_cv.notify_all();
+        }
+    }
+
+    fn worker_done(&self) {
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _g = self.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.done_cv.notify_all();
+        }
+    }
+
+    fn wait_all(&self) {
+        if self.active.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut g = self.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.active.load(Ordering::Acquire) != 0 {
+            g = self.done_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TaskPtr(*const (dyn Fn() + Sync));
+
+// SAFETY: points to a `Sync` closure on the calling thread's stack, alive for
+// the entire `Budget::run` call, which joins the grower and waits for
+// `sync.active == 0` before returning.
+unsafe impl Send for TaskPtr {}
+
+struct Job {
+    task: TaskPtr,
+    permit: Permit,
+    sync: Arc<RunSync>,
+}
+
+struct PoolState {
+    queue: VecDeque<Job>,
+    idle: usize,
+    spawned: usize,
+    closing: bool,
+}
+
+struct PoolInner {
+    max_workers: usize,
+    state: Mutex<PoolState>,
+    wake: Condvar,
+}
+
+struct WorkerPool {
+    inner: Arc<PoolInner>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl WorkerPool {
+    fn new(max_workers: usize) -> Self {
+        Self {
+            inner: Arc::new(PoolInner {
+                max_workers,
+                state: Mutex::new(PoolState {
+                    queue: VecDeque::new(),
+                    idle: 0,
+                    spawned: 0,
+                    closing: false,
+                }),
+                wake: Condvar::new(),
+            }),
+            threads: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn dispatch(&self, job: Job) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let need_spawn = state.queue.len() >= state.idle && state.spawned < self.inner.max_workers && !state.closing;
+        if need_spawn {
+            state.spawned += 1;
+        }
+        state.queue.push_back(job);
+        if !need_spawn {
+            self.inner.wake.notify_one();
+            return;
+        }
+        drop(state);
+
+        let inner = self.inner.clone();
+        match std::thread::Builder::new().name("forge-worker".into()).spawn(move || worker_loop(inner)) {
+            Ok(handle) => {
+                self.threads.lock().unwrap_or_else(|e| e.into_inner()).push(handle);
+            }
+            Err(_) => {
+                let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.spawned -= 1;
+                if let Some(job) = state.queue.pop_back() {
+                    drop(state);
+                    // Drop permit before signaling worker_done.
+                    let sync = job.sync;
+                    drop(job.permit);
+                    sync.worker_done();
+                } else {
+                    self.inner.wake.notify_one();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closing = true;
+            self.inner.wake.notify_all();
+        }
+        let threads = std::mem::take(&mut *self.threads.lock().unwrap_or_else(|e| e.into_inner()));
+        for handle in threads {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn worker_loop(inner: Arc<PoolInner>) {
+    loop {
+        let job = {
+            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = state.queue.pop_front() {
+                    break job;
+                }
+                if state.closing {
+                    return;
+                }
+                state.idle += 1;
+                state = inner.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                state.idle -= 1;
+            }
+        };
+        let Job { task, permit, sync } = job;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `Budget::run` waits for `sync.active == 0` before returning.
+            unsafe { (*task.0)() };
+        }));
+        if let Err(payload) = res {
+            let mut slot = sync.panic.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(payload);
+            }
+        }
+        // The first thread that returns found the queue empty: stop growing
+        // BEFORE giving the permit back so the grower cannot re-acquire it.
+        sync.mark_finished();
+        // Release the jobserver token BEFORE signaling completion to `Budget::run`.
+        drop(permit);
+        sync.worker_done();
     }
 }
 
 impl Budget {
     fn new(config: Config) -> Budget {
-        let fifo = config.fifo.as_deref().and_then(open_fifo);
-        let pipe = if fifo.is_none() { config.pipe.and_then(|fds| Pipe::open(fds, config.cap.saturating_sub(1))) } else { None };
+        let fifo = config.fifo.as_deref().and_then(open_fifo).map(Arc::new);
+        let pipe = if fifo.is_none() { config.pipe.and_then(|fds| Pipe::open(fds, config.cap.saturating_sub(1))).map(Arc::new) } else { None };
         let cap = if fifo.is_some() || pipe.is_some() { config.cap } else { config.without_fifo };
-        Budget { cap, extra: AtomicUsize::new(0), fifo, pipe }
+        Budget {
+            pool: WorkerPool::new(cap.saturating_sub(1)),
+            cap,
+            extra: Arc::new(AtomicUsize::new(0)),
+            fifo,
+            pipe,
+        }
+    }
+
+    fn make_permit(&self, token: Option<u8>) -> Permit {
+        Permit {
+            extra: self.extra.clone(),
+            fifo: self.fifo.clone(),
+            pipe: self.pipe.clone(),
+            token,
+        }
     }
 
     /// Does not wait.
-    fn try_permit(&self) -> Option<Permit<'_>> {
+    fn try_permit(&self) -> Option<Permit> {
         self.extra.try_update(Ordering::Acquire, Ordering::Relaxed, |n| (n + 1 < self.cap).then_some(n + 1)).ok()?;
-        let mut permit = Permit { budget: self, token: None };
-        if let Some(mut fifo) = self.fifo.as_ref() {
+        let mut permit = self.make_permit(None);
+        if let Some(fifo) = &self.fifo {
+            let mut f = &**fifo;
             let mut byte = [0];
-            match fifo.read(&mut byte) {
+            match f.read(&mut byte) {
                 Ok(1) => permit.token = Some(byte[0]),
                 _ => return None,
             }
@@ -600,6 +808,69 @@ impl Budget {
             permit.token = Some(pipe.take()?);
         }
         Some(permit)
+    }
+
+    /// Acquire up to `want` permits without blocking (single syscall for FIFO).
+    fn try_permits(&self, want: usize, out: &mut Vec<Permit>) {
+        if want == 0 {
+            return;
+        }
+        let mut reserved = 0usize;
+        let _ = self.extra.try_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+            let avail = self.cap.saturating_sub(1).saturating_sub(n);
+            let take = want.min(avail);
+            if take == 0 {
+                return None;
+            }
+            reserved = take;
+            Some(n + take)
+        });
+        if reserved == 0 {
+            return;
+        }
+        if let Some(fifo) = &self.fifo {
+            let mut buf = [0u8; 64];
+            let mut left = reserved;
+            let mut got = 0usize;
+            let mut f = &**fifo;
+            while left > 0 {
+                let chunk = left.min(buf.len());
+                match f.read(&mut buf[..chunk]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        for &tok in &buf[..n] {
+                            out.push(self.make_permit(Some(tok)));
+                        }
+                        got += n;
+                        left -= n;
+                        if n < chunk {
+                            break;
+                        }
+                    }
+                }
+            }
+            if got < reserved {
+                self.extra.fetch_sub(reserved - got, Ordering::Release);
+            }
+        } else if let Some(pipe) = &self.pipe {
+            let mut got = 0usize;
+            for _ in 0..reserved {
+                match pipe.take() {
+                    Some(tok) => {
+                        out.push(self.make_permit(Some(tok)));
+                        got += 1;
+                    }
+                    None => break,
+                }
+            }
+            if got < reserved {
+                self.extra.fetch_sub(reserved - got, Ordering::Release);
+            }
+        } else {
+            for _ in 0..reserved {
+                out.push(self.make_permit(None));
+            }
+        }
     }
 
     /// `f` on a thread of its own, which has its permit until it ends.
@@ -619,51 +890,90 @@ impl Budget {
             worker();
             return 1;
         }
-        let started = &AtomicUsize::new(1);
-        let finished = &(Mutex::new(false), Condvar::new());
-        /// The first thread that returns found the queue empty: the pool
-        /// does not grow any more. (Also when a worker panics: the scope
-        /// waits for the monitor.)
-        struct Finish<'a>(&'a (Mutex<bool>, Condvar));
-        impl Drop for Finish<'_> {
+        let sync = RunSync::new();
+        let started = AtomicUsize::new(1);
+        let task_ref: &(dyn Fn() + Sync) = &worker;
+        // Erase lifetime for dispatch into the persistent worker pool.
+        // SAFETY: `WaitAll` below guarantees `sync.wait_all()` runs before
+        // `Budget::run` exits on both normal return and unwind.
+        let task_ptr = TaskPtr(unsafe {
+            std::mem::transmute::<*const (dyn Fn() + Sync), *const (dyn Fn() + Sync)>(task_ref as *const _)
+        });
+
+        let dispatch_permits = |permits: &mut Vec<Permit>| {
+            for permit in permits.drain(..) {
+                started.fetch_add(1, Ordering::Relaxed);
+                sync.active.fetch_add(1, Ordering::AcqRel);
+                self.pool.dispatch(Job { task: task_ptr, permit, sync: sync.clone() });
+            }
+        };
+
+        let want = self.pipe.as_deref().map(Pipe::want);
+        let mut permits = Vec::with_capacity(max - 1);
+        self.try_permits(max - 1, &mut permits);
+        dispatch_permits(&mut permits);
+
+        struct WaitAll<'a>(&'a RunSync);
+        impl Drop for WaitAll<'_> {
             fn drop(&mut self) {
-                *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                self.0.1.notify_all();
+                self.0.mark_finished();
+                self.0.wait_all();
             }
         }
-        let worker = &worker;
-        std::thread::scope(|s| {
-            let grow = move || {
-                while started.load(Ordering::Relaxed) < max {
-                    let Some(permit) = self.try_permit() else { return };
-                    started.fetch_add(1, Ordering::Relaxed);
-                    s.spawn(move || {
-                        let _permit = permit;
-                        let _finish = Finish(finished);
-                        worker();
-                    });
-                }
-            };
-            // Until the pool stops growing.
-            let want = self.pipe.as_ref().map(Pipe::want);
-            grow();
-            let _finish = Finish(finished);
-            if started.load(Ordering::Relaxed) < max {
+        struct MarkFinished<'a>(&'a RunSync);
+        impl Drop for MarkFinished<'_> {
+            fn drop(&mut self) {
+                self.0.mark_finished();
+            }
+        }
+
+        // Declared outside `std::thread::scope` so that if a grower thread is
+        // spawned, `scope` joins the grower (after `_mark` signals it) BEFORE
+        // `_wait` waits for all dispatched pool workers to finish.
+        let _wait = WaitAll(&sync);
+
+        let caller_res = if started.load(Ordering::Relaxed) < max {
+            let sync_ref = &sync;
+            let started_ref = &started;
+            std::thread::scope(|s| {
                 s.spawn(move || {
                     let _want = want;
-                    let mut over = finished.0.lock().unwrap_or_else(|e| e.into_inner());
-                    while !*over && started.load(Ordering::Relaxed) < max {
-                        over = finished.1.wait_timeout(over, POLL).unwrap_or_else(|e| e.into_inner()).0;
-                        if !*over {
-                            grow();
+                    let mut more = Vec::new();
+                    let mut over = sync_ref.grow_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*over && started_ref.load(Ordering::Relaxed) < max {
+                        over = sync_ref.grow_cv.wait_timeout(over, POLL).unwrap_or_else(|e| e.into_inner()).0;
+                        if *over {
+                            break;
+                        }
+                        let cur = started_ref.load(Ordering::Relaxed);
+                        if cur < max {
+                            self.try_permits(max - cur, &mut more);
+                            for permit in more.drain(..) {
+                                started_ref.fetch_add(1, Ordering::Relaxed);
+                                sync_ref.active.fetch_add(1, Ordering::AcqRel);
+                                self.pool.dispatch(Job { task: task_ptr, permit, sync: sync_ref.clone() });
+                            }
                         }
                     }
                 });
-            } else {
-                drop(want);
-            }
-            worker();
-        });
+                let _mark = MarkFinished(&sync);
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(&worker))
+            })
+        } else {
+            drop(want);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(&worker))
+        };
+
+        drop(_wait);
+
+        // `WaitAll` has dropped, so all pool workers have finished and released
+        // their permits.
+        if let Err(payload) = caller_res {
+            std::panic::resume_unwind(payload);
+        }
+        if let Some(payload) = sync.panic.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            std::panic::resume_unwind(payload);
+        }
         started.load(Ordering::Relaxed)
     }
 }

@@ -1282,6 +1282,16 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
 /// where `name` and `sig` are already in `decls.funcs[entry.id]`), omit `name`
 /// and `sig` to avoid duplicate bytes and string allocations on decode.
 pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: bool) {
+    // Pre-reserve a conservative estimate for the body to avoid repeated
+    // reallocations across instructions, results, values, pool, and blocks.
+    w.reserve(
+        f.insts.len() * 6
+            + f.results.len()
+            + f.values.len()
+            + f.pool.len()
+            + f.blocks.len() * 4
+            + 16,
+    );
     if include_header {
         w.str(&f.name);
         write_signature(w, &f.sig);
@@ -1451,7 +1461,7 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
 pub(crate) fn read_function(
     r: &mut Reader<'_>,
     header: Option<(String, Signature)>,
-) -> io::Result<Function> {
+) -> io::Result<(Function, bool)> {
     let (name, sig) = match header {
         Some(h) => h,
         None => (r.string()?, read_signature(r)?),
@@ -1501,6 +1511,7 @@ pub(crate) fn read_function(
 
     let (n_values, mut values) = r.vec(1)?;
     let mut next_inst = 0u32;
+    let mut has_alias = false;
     for _ in 0..n_values {
         let tb = r.u8()?;
         let ty = dec_type(tb & 0x0f)?;
@@ -1538,7 +1549,10 @@ pub(crate) fn read_function(
             }
             0x60 => ValueDef::Param(Block(r.varu32()?), 0),
             0x70 => ValueDef::Param(Block(r.varu32()?), r.varu16()?),
-            0x80 => ValueDef::Alias(Value(r.varu32()?)),
+            0x80 => {
+                has_alias = true;
+                ValueDef::Alias(Value(r.varu32()?))
+            }
             _ => return Err(invalid()),
         };
         values.push(ValueData { ty, def });
@@ -1627,26 +1641,29 @@ pub(crate) fn read_function(
             (0, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
 
-    Ok(Function {
-        name,
-        sig,
-        aarch64_fp16,
-        insts,
-        results,
-        values,
-        pool,
-        blocks,
-        layout,
-        slots,
-        sigs,
-        switches,
-        ro_args,
-        noalias_args,
-        deref_args,
-        emit_order,
-        heap_promoted,
-        opt_cap,
-        pre_opt,
-        locs,
-    })
+    Ok((
+        Function {
+            name,
+            sig,
+            aarch64_fp16,
+            insts,
+            results,
+            values,
+            pool,
+            blocks,
+            layout,
+            slots,
+            sigs,
+            switches,
+            ro_args,
+            noalias_args,
+            deref_args,
+            emit_order,
+            heap_promoted,
+            opt_cap,
+            pre_opt,
+            locs,
+        },
+        has_alias,
+    ))
 }

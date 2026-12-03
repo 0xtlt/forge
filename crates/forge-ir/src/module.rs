@@ -64,7 +64,14 @@ impl NameIndex {
         if self.len == 0 {
             return None;
         }
-        let hash = hash_name(name);
+        self.get_with_hash(name, hash_name(name), name_of)
+    }
+
+    #[inline]
+    fn get_with_hash<'a>(&self, name: &str, hash: u64, name_of: impl Fn(usize) -> &'a str) -> Option<u32> {
+        if self.len == 0 {
+            return None;
+        }
         let mask = self.slots.len() - 1;
         let mut pos = (hash as usize) & mask;
         loop {
@@ -110,16 +117,15 @@ impl NameIndex {
         }
     }
 
-    /// Inserts `(name, id)` when the caller guarantees `name` is unique (e.g.
-    /// `rebuild_indices` or after a failed lookup).
+    /// Inserts `(hash, id)` when the caller guarantees `name` is unique (e.g.
+    /// after a failed lookup or compaction).
     #[inline]
-    fn insert_unique(&mut self, name: &str, id: u32) {
+    fn insert_unique_with_hash(&mut self, hash: u64, id: u32) {
         debug_assert_ne!(id, u32::MAX);
         if self.slots.is_empty() || (self.len + 1) * 10 > self.slots.len() * 7 {
             let next_cap = (self.slots.len() * 2).max(16);
             self.rehash(next_cap);
         }
-        let hash = hash_name(name);
         let mask = self.slots.len() - 1;
         let mut pos = (hash as usize) & mask;
         while self.slots[pos].1 != u32::MAX {
@@ -402,7 +408,9 @@ impl ModuleDecls {
     /// Declares a function, or returns the existing declaration with this name.
     /// A definition linkage upgrades an existing `Import`.
     pub fn declare_func(&mut self, name: &str, sig: Signature, linkage: Linkage) -> FuncId {
-        if let Some(id) = self.func_by_name(name) {
+        let hash = hash_name(name);
+        let funcs = &self.funcs;
+        if let Some(id) = self.func_names.get_with_hash(name, hash, |i| funcs[i].name.as_str()).map(FuncId) {
             let d = &mut self.funcs[id.index()];
             if linkage.supersedes(d.linkage) {
                 d.linkage = linkage;
@@ -421,12 +429,14 @@ impl ModuleDecls {
             nounwind: false,
             drop_glue: false,
         });
-        self.func_names.insert_unique(name, id.0);
+        self.func_names.insert_unique_with_hash(hash, id.0);
         id
     }
 
     pub fn declare_data(&mut self, name: &str, linkage: Linkage, kind: DataKind) -> DataId {
-        if let Some(id) = self.data_by_name(name) {
+        let hash = hash_name(name);
+        let datas = &self.datas;
+        if let Some(id) = self.data_names.get_with_hash(name, hash, |i| datas[i].name.as_str()).map(DataId) {
             let d = &mut self.datas[id.index()];
             if linkage.supersedes(d.linkage) {
                 d.linkage = linkage;
@@ -443,7 +453,7 @@ impl ModuleDecls {
             bytes: Vec::new(),
             relocs: Vec::new(),
         });
-        self.data_names.insert_unique(name, id.0);
+        self.data_names.insert_unique_with_hash(hash, id.0);
         id
     }
 
@@ -577,18 +587,24 @@ impl ModuleDecls {
         let datas = &self.datas;
         self.data_names.insert(&datas[id.index()].name, id.0, |i| datas[i].name.as_str());
     }
-    fn push_func(&mut self, d: FuncDecl) -> FuncId {
+    fn push_func_unique(&mut self, d: FuncDecl) -> FuncId {
+        let hash = hash_name(&d.name);
+        self.push_func_unique_hash(d, hash)
+    }
+    fn push_func_unique_hash(&mut self, d: FuncDecl, hash: u64) -> FuncId {
         let id = FuncId::new(self.funcs.len());
         self.funcs.push(d);
-        let funcs = &self.funcs;
-        self.func_names.insert(&funcs[id.index()].name, id.0, |i| funcs[i].name.as_str());
+        self.func_names.insert_unique_with_hash(hash, id.0);
         id
     }
-    fn push_data(&mut self, d: DataDecl) -> DataId {
+    fn push_data_unique(&mut self, d: DataDecl) -> DataId {
+        let hash = hash_name(&d.name);
+        self.push_data_unique_hash(d, hash)
+    }
+    fn push_data_unique_hash(&mut self, d: DataDecl, hash: u64) -> DataId {
         let id = DataId::new(self.datas.len());
         self.datas.push(d);
-        let datas = &self.datas;
-        self.data_names.insert(&datas[id.index()].name, id.0, |i| datas[i].name.as_str());
+        self.data_names.insert_unique_with_hash(hash, id.0);
         id
     }
 }
@@ -627,6 +643,7 @@ fn remap_body(
     target_name: &str,
     fmap: &[FuncId],
     dmap: &[DataId],
+    identity_map: bool,
     placed: &mut BitSet,
 ) {
     let map_sym = |s: Symbol| match s {
@@ -635,12 +652,14 @@ fn remap_body(
     };
     let live_insts: usize = body.layout.iter().map(|b| body.blocks[b.index()].insts.len()).sum();
     if live_insts == body.insts.len() {
-        for inst in &mut body.insts {
-            match inst {
-                crate::InstData::Call { callee, .. } => *callee = fmap[callee.index()],
-                crate::InstData::SymbolAddr { sym, .. } => *sym = map_sym(*sym),
-                crate::InstData::TlsAddr { data } => *data = dmap[data.index()],
-                _ => {}
+        if !identity_map {
+            for inst in &mut body.insts {
+                match inst {
+                    crate::InstData::Call { callee, .. } => *callee = fmap[callee.index()],
+                    crate::InstData::SymbolAddr { sym, .. } => *sym = map_sym(*sym),
+                    crate::InstData::TlsAddr { data } => *data = dmap[data.index()],
+                    _ => {}
+                }
             }
         }
     } else {
@@ -664,11 +683,13 @@ fn remap_body(
                 }
                 continue;
             }
-            match inst {
-                crate::InstData::Call { callee, .. } => *callee = fmap[callee.index()],
-                crate::InstData::SymbolAddr { sym, .. } => *sym = map_sym(*sym),
-                crate::InstData::TlsAddr { data } => *data = dmap[data.index()],
-                _ => {}
+            if !identity_map {
+                match inst {
+                    crate::InstData::Call { callee, .. } => *callee = fmap[callee.index()],
+                    crate::InstData::SymbolAddr { sym, .. } => *sym = map_sym(*sym),
+                    crate::InstData::TlsAddr { data } => *data = dmap[data.index()],
+                    _ => {}
+                }
             }
         }
     }
@@ -717,13 +738,16 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
         let funcs = std::mem::take(&mut decls.funcs);
         bodies.resize_with(funcs.len(), || None);
         let mut fmap = Vec::with_capacity(funcs.len());
+        let mut fmap_is_identity = true;
         let mut keep = vec![false; funcs.len()];
         for (i, d) in funcs.into_iter().enumerate() {
             let defined = bodies[i].is_some();
-            let id = match out.decls.func_by_name(&d.name) {
+            let hash = hash_name(&d.name);
+            let existing = out.decls.func_names.get_with_hash(&d.name, hash, |idx| out.decls.funcs[idx].name.as_str()).map(FuncId);
+            let id = match existing {
                 None => {
                     keep[i] = defined;
-                    out.decls.push_func(d)
+                    out.decls.push_func_unique_hash(d, hash)
                 }
                 Some(e) => {
                     let ed = &out.decls.funcs[e.index()];
@@ -741,7 +765,7 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                         let mut nd = d;
                         nd.name = name;
                         keep[i] = defined;
-                        out.decls.push_func(nd)
+                        out.decls.push_func_unique(nd)
                     } else if el == Linkage::Local {
                         // Move the earlier private symbol out of the way.
                         let n = fresh_name(
@@ -755,7 +779,7 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                             body.name.clone_from(&out.decls.funcs[e.index()].name);
                         }
                         keep[i] = defined;
-                        out.decls.push_func(d)
+                        out.decls.push_func_unique_hash(d, hash)
                     } else if !d.linkage.is_definition() {
                         // A regular import makes an unresolved reference strong.
                         let ed = &mut out.decls.funcs[e.index()];
@@ -796,6 +820,9 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
             if keep[i] {
                 home[id.index()] = number as u32;
             }
+            if id.index() != i {
+                fmap_is_identity = false;
+            }
             fmap.push(id);
         }
         if let Some(p) = decls.personality {
@@ -803,14 +830,17 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
         }
         // Move declarations now; remap the kept definitions once every ID is known.
         let mut dmap = Vec::with_capacity(decls.datas.len());
+        let mut dmap_is_identity = true;
         let mut definitions = Vec::new();
-        for mut d in decls.datas {
+        for (di, mut d) in decls.datas.into_iter().enumerate() {
             let align = d.align;
             let bytes = std::mem::take(&mut d.bytes);
             let relocs = std::mem::take(&mut d.relocs);
             let mut keep = d.linkage.is_definition();
-            let id = match out.decls.data_by_name(&d.name) {
-                None => out.decls.push_data(d),
+            let hash = hash_name(&d.name);
+            let existing = out.decls.data_names.get_with_hash(&d.name, hash, |idx| out.decls.datas[idx].name.as_str()).map(DataId);
+            let id = match existing {
+                None => out.decls.push_data_unique_hash(d, hash),
                 Some(e) => {
                     let el = out.decls.datas[e.index()].linkage;
                     if d.linkage == Linkage::Local {
@@ -820,7 +850,7 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                             &mut data_suffix,
                             &d.name,
                         );
-                        out.decls.push_data(d)
+                        out.decls.push_data_unique(d)
                     } else if el == Linkage::Local {
                         let n = fresh_name(
                             &out.decls.data_names,
@@ -829,7 +859,7 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                             &d.name,
                         );
                         out.decls.rename_data(e, n);
-                        out.decls.push_data(d)
+                        out.decls.push_data_unique_hash(d, hash)
                     } else {
                         if d.linkage.supersedes(el) {
                             let ed = &mut out.decls.datas[e.index()];
@@ -843,68 +873,87 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                 }
             };
             if keep { definitions.push((id, align, bytes, relocs)); }
+            if id.index() != di {
+                dmap_is_identity = false;
+            }
             dmap.push(id);
         }
+        let identity_map = fmap_is_identity && dmap_is_identity;
         let map_sym = |s: Symbol| match s {
             Symbol::Func(f) => Symbol::Func(fmap[f.index()]),
             Symbol::Data(d) => Symbol::Data(dmap[d.index()]),
         };
         for (id, align, bytes, mut relocs) in definitions {
-            for r in &mut relocs { r.target = map_sym(r.target); }
+            if !identity_map {
+                for r in &mut relocs { r.target = map_sym(r.target); }
+            }
             out.decls.define_data(id, align, bytes, relocs);
         }
         if out.bodies.len() < out.decls.funcs.len() {
             out.bodies.resize_with(out.decls.funcs.len(), || None);
         }
-        if debug.is_none() && out.decls.debug.is_none() {
-            let mut kept: Vec<(FuncId, Function)> = bodies
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, b)| if keep[i] { b.map(|body| (fmap[i], body)) } else { None })
-                .collect();
-            if kept.len() >= 256 && crate::threads::limit() > 1 {
-                let funcs = &out.decls.funcs;
-                let num_chunks = kept.len().div_ceil(64);
-                let chunks = Mutex::new(kept.chunks_mut(64));
-                crate::threads::run(num_chunks, || {
-                    let mut local_placed = BitSet::default();
-                    loop {
-                        let Some(chunk) = chunks.lock().unwrap().next() else { break };
-                        for (id, body) in chunk {
-                            remap_body(body, &funcs[id.index()].name, &fmap, &dmap, &mut local_placed);
-                            if !body.locs.is_empty() {
-                                body.locs = Vec::new();
+        let mut kept: Vec<(FuncId, Function)> = bodies
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, b)| if keep[i] { b.map(|body| (fmap[i], body)) } else { None })
+            .collect();
+        let remap_debug_locs = match (&debug, out.decls.debug.as_deref_mut()) {
+            (Some(d), Some(od)) => {
+                // Pre-populate `file_map` in deterministic body order so the
+                // parallel remap pass only reads `file_map`.
+                for (_, body) in &kept {
+                    for &l in &body.locs {
+                        if l != 0 {
+                            let (file, _) = unpack_loc(l);
+                            if file_map.get(file as usize).copied() == Some(u32::MAX) {
+                                merged_file(od, &mut files, &mut file_map, d, file);
                             }
                         }
                     }
-                });
-            } else {
-                for (id, body) in &mut kept {
-                    remap_body(body, &out.decls.funcs[id.index()].name, &fmap, &dmap, &mut placed);
-                    if !body.locs.is_empty() {
-                        body.locs = Vec::new();
-                    }
                 }
+                true
             }
-            for (id, body) in kept {
-                out.bodies[id.index()] = Some(body);
-            }
-        } else {
-            for (i, b) in bodies.into_iter().enumerate() {
-                let (true, Some(mut body)) = (keep[i], b) else { continue };
-                let id = fmap[i];
-                remap_body(&mut body, &out.decls.funcs[id.index()].name, &fmap, &dmap, &mut placed);
-                match (&debug, out.decls.debug.as_deref_mut()) {
-                    (Some(d), Some(od)) => {
-                        for l in body.locs.iter_mut().filter(|l| **l != 0) {
-                            let (file, line) = unpack_loc(*l);
-                            *l = pack_loc(merged_file(od, &mut files, &mut file_map, d, file), line);
+            _ => false,
+        };
+        if kept.len() >= 128 && crate::threads::limit() > 1 {
+            let funcs = &out.decls.funcs;
+            let file_map_ref = &file_map;
+            let num_chunks = kept.len().div_ceil(32);
+            let chunks = Mutex::new(kept.chunks_mut(32));
+            crate::threads::run(num_chunks, || {
+                let mut local_placed = BitSet::default();
+                loop {
+                    let Some(chunk) = chunks.lock().unwrap().next() else { break };
+                    for (id, body) in chunk {
+                        remap_body(body, &funcs[id.index()].name, &fmap, &dmap, identity_map, &mut local_placed);
+                        if remap_debug_locs {
+                            for l in body.locs.iter_mut().filter(|l| **l != 0) {
+                                let (file, line) = unpack_loc(*l);
+                                let mapped = file_map_ref.get(file as usize).copied().unwrap_or(u32::MAX);
+                                *l = pack_loc(mapped, line);
+                            }
+                        } else if !body.locs.is_empty() {
+                            body.locs = Vec::new();
                         }
                     }
-                    _ => body.locs = Vec::new(),
                 }
-                out.bodies[id.index()] = Some(body);
+            });
+        } else {
+            for (id, body) in &mut kept {
+                remap_body(body, &out.decls.funcs[id.index()].name, &fmap, &dmap, identity_map, &mut placed);
+                if remap_debug_locs {
+                    for l in body.locs.iter_mut().filter(|l| **l != 0) {
+                        let (file, line) = unpack_loc(*l);
+                        let mapped = file_map.get(file as usize).copied().unwrap_or(u32::MAX);
+                        *l = pack_loc(mapped, line);
+                    }
+                } else if !body.locs.is_empty() {
+                    body.locs = Vec::new();
+                }
             }
+        }
+        for (id, body) in kept {
+            out.bodies[id.index()] = Some(body);
         }
         if let (Some(d), Some(od)) = (debug, out.decls.debug.as_deref_mut()) {
             for df in &d.funcs {
@@ -972,7 +1021,7 @@ pub fn remove_datas(m: &mut Module, dead: &BitSet) -> usize {
                 r.target = Symbol::Data(dmap[t.index()]);
             }
         }
-        m.decls.push_data(d);
+        m.decls.push_data_unique(d);
     }
     let last = next.saturating_sub(1);
     for body in m.bodies.iter_mut().flatten() {
@@ -1125,7 +1174,7 @@ pub fn merge_identical_consts(m: &mut Module) -> usize {
                 r.target = Symbol::Data(dmap[t.index()]);
             }
         }
-        m.decls.push_data(d);
+        m.decls.push_data_unique(d);
     }
     let rewrite_body = |body: &mut Function| {
         for inst in body.insts.iter_mut() {
@@ -1136,9 +1185,9 @@ pub fn merge_identical_consts(m: &mut Module) -> usize {
             }
         }
     };
-    if m.bodies.len() >= 256 && crate::threads::limit() > 1 {
-        let num_chunks = m.bodies.len().div_ceil(64);
-        let chunks = Mutex::new(m.bodies.chunks_mut(64));
+    if m.bodies.len() >= 128 && crate::threads::limit() > 1 {
+        let num_chunks = m.bodies.len().div_ceil(32);
+        let chunks = Mutex::new(m.bodies.chunks_mut(32));
         crate::threads::run(num_chunks, || loop {
             let Some(chunk) = chunks.lock().unwrap().next() else { break };
             for body in chunk.iter_mut().flatten() {
