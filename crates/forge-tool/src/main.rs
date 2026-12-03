@@ -416,6 +416,13 @@ fn main() -> ExitCode {
     if let Some(status) = argv0.as_deref().and_then(|name| native_cache::run(name, &mut args)) {
         return ExitCode::from(status);
     }
+    let mut args = args.peekable();
+    // Cargo starts rustdoc with options, and rustc wrappers with the compiler path.
+    if let Some(rustdoc) = std::env::var_os("__FORGE_RUSTDOC")
+        && args.peek().is_some_and(|arg| arg.as_encoded_bytes().starts_with(b"-"))
+    {
+        return child_exit_code(wrapper::run_rustdoc(&rustdoc, &args.collect::<Vec<_>>()));
+    }
     let valid_name = argv0.as_deref().is_none_or(|name| name.to_str().is_some());
     let Some(argv) = valid_name.then(|| args.map(|arg| arg.into_string().ok()).collect::<Option<Vec<String>>>()).flatten() else {
         // An argument that is not Unicode: nothing here can parse or key
