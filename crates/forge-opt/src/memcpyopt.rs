@@ -51,33 +51,79 @@ use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // Each transformation starts from a copy with a known, nonzero length.
-    if !f.layout_insts().any(|(_, i)| {
-        matches!(*f.inst(i), InstData::MemOp { kind: MemOpKind::Copy, args: [_, _, n] } if const_len(f, n).is_some())
-    }) {
+    let mut has_copy = false;
+    let mut has_slot_to_slot = false;
+    let has_slots = !f.slots.is_empty();
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            if let InstData::MemOp { kind: MemOpKind::Copy, args: [d, s, n] } = *f.inst(i)
+                && const_len(f, n).is_some()
+            {
+                has_copy = true;
+                if !has_slots {
+                    break;
+                }
+                if !has_slot_to_slot
+                    && let (Base::Slot(ss), _) = decompose(f, s, 0)
+                    && let (Base::Slot(sd), _) = decompose(f, d, 0)
+                    && ss != sd
+                {
+                    has_slot_to_slot = true;
+                }
+            }
+        }
+        if has_copy && (!has_slots || has_slot_to_slot) {
+            break;
+        }
+    }
+    if !has_copy {
         return false;
     }
-    if f.slots.is_empty() {
+    if !has_slots {
         let ana = crate::util::analyses_rpo(f);
-        let alias = AliasInfo::shared_recycled(f, ana.rpo(), cx, true);
-        return forward(f, cx, &alias, &ana);
+        let shared = AliasInfo::try_shared(f, true);
+        let owned;
+        let alias: &AliasInfo = match &shared {
+            Some(s) => s,
+            None => {
+                owned = AliasInfo::shared_recycled(f, ana.rpo(), cx, true);
+                &owned
+            }
+        };
+        return forward(f, cx, alias, &ana);
     }
     // Building in place first: forwarding would turn reads of the final
     // destination into reads of the temporary and keep it alive.
-    let mut changed = merge_slots(f);
+    let mut changed = has_slot_to_slot && merge_slots(f);
     let ana = crate::util::analyses_rpo(f);
-    let mut alias = AliasInfo::shared_recycled(f, ana.rpo(), cx, !changed);
-    if build_in_place(f, cx, &alias, &ana) {
+    let shared = AliasInfo::try_shared(f, !changed);
+    let mut owned = None;
+    let alias_ref: &AliasInfo = match &shared {
+        Some(s) => s,
+        None => owned.insert(AliasInfo::shared_recycled(f, ana.rpo(), cx, !changed)),
+    };
+    let built = build_in_place(f, cx, alias_ref, &ana);
+    if built {
+        drop(shared);
         changed = true;
-        alias = AliasInfo::shared_recycled(f, ana.rpo(), cx, false);
+        owned = Some(AliasInfo::shared_recycled(f, ana.rpo(), cx, false));
+        let alias = owned.as_ref().unwrap();
+        if forward(f, cx, alias, &ana) {
+            let (escaped, slots) = AliasInfo::slots(f);
+            narrow_copies(f, &escaped, &slots);
+            return true;
+        }
+        return narrow_copies(f, &alias.escaped, &alias.slot_of) || changed;
     }
     // Only reuse the slot facts while the instructions that produced them
     // are unchanged. Forwarding can introduce a new address or remove a copy.
-    if forward(f, cx, &alias, &ana) {
+    if forward(f, cx, alias_ref, &ana) {
+        drop(shared);
         let (escaped, slots) = AliasInfo::slots(f);
         narrow_copies(f, &escaped, &slots);
         return true;
     }
-    narrow_copies(f, &alias.escaped, &alias.slot_of) || changed
+    narrow_copies(f, &alias_ref.escaped, &alias_ref.slot_of) || changed
 }
 
 #[derive(Copy, Clone)]
@@ -277,6 +323,9 @@ fn source_kept(
 fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) -> bool {
     let (escaped, slots) = (&alias.escaped, &alias.slot_of);
     let ns = f.slots.len();
+    if escaped.count() == ns {
+        return false;
+    }
     // Per slot: the single copy out of it, and whether it is otherwise read;
     // the single bulk write into it.
     let mut bulk_in: Vec<Option<(Block, Inst)>> = vec![None; ns];
@@ -483,6 +532,9 @@ const NARROW_CALL: i64 = 256;
 
 /// See the module docs ("narrow copies").
 fn narrow_copies(f: &mut Function, escaped: &BitSet, slots: &[StackSlot]) -> bool {
+    if escaped.count() == f.slots.len() {
+        return false;
+    }
     let slot_of = |f: &Function, v: Value| {
         let s = slots.get(f.resolve(v).index()).copied().unwrap_or(StackSlot::INVALID);
         (s.is_valid() && !escaped.contains(s.index())).then_some(s)

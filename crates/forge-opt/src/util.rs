@@ -599,7 +599,11 @@ pub fn remove_unreachable_blocks(f: &mut Function) -> bool {
             let idx = b.index();
             seen[idx >> 6] & (1u64 << (idx & 63)) != 0
         });
-        f.layout.len() != before
+        let changed = f.layout.len() != before;
+        if changed {
+            pipe_fast_mark_cfg_dirty();
+        }
+        changed
     };
     UNREACH_SCRATCH.try_with(|s| {
         let mut sc = s.borrow_mut();
@@ -677,6 +681,78 @@ thread_local! {
     /// thread. Most passes rewrite instructions and leave the blocks and
     /// edges alone, so the next pass asks about the same graph.
     static ANALYSES: RefCell<Option<Rc<Analyses>>> = const { RefCell::new(None) };
+    /// Pipeline-scoped fast-path state for the function currently being
+    /// optimized on this thread:
+    /// - `func_ptr`: address of `f` (`0` outside a pipeline)
+    /// - `cfg_cached`: `true` once `ANALYSES` was computed/verified for `f`
+    /// - `cfg_fast`: `true` when `ANALYSES` is known current for `f` without
+    ///   re-walking terminators (`Cfg::is_current`)
+    /// - `cfg_preserving`: `true` while a pass that cannot mutate the CFG runs
+    /// - `operands_resolved`: `true` when placed operands are guaranteed alias-free
+    static PIPE_FAST: std::cell::Cell<(usize, bool, bool, bool, bool)> = const { std::cell::Cell::new((0, false, false, false, false)) };
+}
+
+pub(crate) struct PipeFastGuard((usize, bool, bool, bool, bool));
+
+impl Drop for PipeFastGuard {
+    fn drop(&mut self) {
+        let _ = PIPE_FAST.try_with(|c| c.set(self.0));
+    }
+}
+
+#[inline]
+pub(crate) fn pipe_fast_enter(f: &Function, operands_resolved: bool) -> PipeFastGuard {
+    let prev = PIPE_FAST
+        .try_with(|c| c.replace((f as *const Function as usize, false, false, false, operands_resolved)))
+        .unwrap_or((0, false, false, false, false));
+    PipeFastGuard(prev)
+}
+
+#[inline]
+pub(crate) fn pipe_fast_before_pass(cfg_preserving: bool, cfg_read_first: bool) {
+    let _ = PIPE_FAST.try_with(|c| {
+        let (ptr, cached, fast, _, res) = c.get();
+        let next_fast = fast && (cfg_preserving || cfg_read_first);
+        c.set((ptr, cached, next_fast, cfg_preserving, res));
+    });
+}
+
+#[inline]
+pub(crate) fn pipe_fast_after_pass(f: &Function, changed: bool, cfg_preserving: bool, is_compact: bool) {
+    let _ = PIPE_FAST.try_with(|c| {
+        let (ptr, cached, fast, _, res) = c.get();
+        if ptr == f as *const Function as usize {
+            let (next_cached, next_fast) = if is_compact {
+                (false, false)
+            } else if !changed {
+                (cached, cached)
+            } else if cfg_preserving {
+                (cached, fast)
+            } else {
+                (false, false)
+            };
+            let next_res = res || is_compact;
+            c.set((ptr, next_cached, next_fast, false, next_res));
+        }
+    });
+}
+
+#[inline]
+pub(crate) fn pipe_fast_mark_cfg_dirty() {
+    let _ = PIPE_FAST.try_with(|c| {
+        let (ptr, _, _, pres, res) = c.get();
+        c.set((ptr, false, false, pres, res));
+    });
+}
+
+#[inline]
+pub(crate) fn pipe_operands_resolved(f: &Function) -> bool {
+    PIPE_FAST
+        .try_with(|c| {
+            let (ptr, _, _, _, res) = c.get();
+            res && ptr == f as *const Function as usize
+        })
+        .unwrap_or(false)
 }
 
 /// The CFG of `f`, from the cache if the blocks, the entry and the edges of
@@ -685,15 +761,41 @@ thread_local! {
 /// changed, and the result is always what a fresh computation returns: the
 /// `Cfg`, `DomTree` and `LoopInfo` are functions of exactly those inputs.
 pub fn analyses(f: &Function) -> Rc<Analyses> {
+    let fptr = f as *const Function as usize;
+    let fast_hit = PIPE_FAST
+        .try_with(|c| {
+            let (ptr, cached, fast, pres, res) = c.get();
+            if ptr == fptr && fast {
+                if !pres {
+                    // A non-CFG-preserving pass may mutate the CFG before asking again.
+                    c.set((ptr, cached, false, false, res));
+                }
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
     ANALYSES.with(|c| {
         let mut c = c.borrow_mut();
         if let Some(a) = &*c
-            && a.nblocks == f.blocks.len() && a.entry == f.entry_block() && a.cfg.is_current(f) {
-                if crate::options().verify_each {
-                    a.verify(f);
-                }
-                return a.clone();
+            && a.nblocks == f.blocks.len()
+            && a.entry == f.entry_block()
+            && (fast_hit || a.cfg.is_current(f))
+        {
+            if crate::options().verify_each {
+                a.verify(f);
             }
+            if !fast_hit {
+                let _ = PIPE_FAST.try_with(|p| {
+                    let (ptr, _, _, pres, res) = p.get();
+                    if ptr == fptr {
+                        p.set((ptr, true, pres, pres, res));
+                    }
+                });
+            }
+            return a.clone();
+        }
         // The analyses of the graph as it was are computed again in their
         // own vectors, if no pass still holds them.
         let (old_cfg, old_dt) = match c.take().map(Rc::try_unwrap) {
@@ -710,6 +812,12 @@ pub fn analyses(f: &Function) -> Rc<Analyses> {
             old_dt: std::cell::Cell::new(old_dt),
         });
         *c = Some(a.clone());
+        let _ = PIPE_FAST.try_with(|p| {
+            let (ptr, _, _, pres, res) = p.get();
+            if ptr == fptr {
+                p.set((ptr, true, pres, pres, res));
+            }
+        });
         a
     })
 }
@@ -1246,7 +1354,7 @@ block2: cold
         let flags = Some(crate::FuncFlags::compute(&f, &cx));
         assert!(!requirement.met(&f, &cx, flags));
         let mut unguarded = f.clone();
-        assert!(crate::run_pass_at(idx, &mut unguarded, &cx, opts, true));
+        assert!(crate::run_pass_at(idx, &mut unguarded, &cx, opts, true, true, true));
         crate::run_passes(&["sroa"], &mut f, &cx);
         assert!(!forge_ir::unwind::has_invoke_tail(&f));
         assert_eq!(format!("{f:?}"), format!("{unguarded:?}"));

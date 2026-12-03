@@ -745,6 +745,7 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
                 *round1[k].lock().unwrap() = Some((new, f_callees));
             }
         });
+        let mut wave: Vec<u32> = Vec::new();
         let mut changed_r1 = Vec::new();
         for (k, slot) in round1.into_iter().enumerate() {
             let fi = defined[k];
@@ -760,16 +761,86 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
         }
         for fi in changed_r1 {
             for &c in &callers[fi] {
-                if queued.insert(c as usize) {
-                    queue.push_back(c);
+                let ci = c as usize;
+                if cur[ci] != abi_only(ci) && queued.insert(ci) {
+                    wave.push(c);
                 }
             }
+        }
+        // Wave-parallel Jacobi refinement while enough functions are dirty.
+        // Because the operator is monotone on a finite lattice, synchronous
+        // waves converge to the exact same greatest fixpoint.
+        let mut wave_budget = 16 * nd + 1024;
+        while wave.len() >= 16 {
+            if wave_budget < wave.len() {
+                return solve_module_with_threads(bodies, decls, 1);
+            }
+            wave_budget -= wave.len();
+            for &c in &wave {
+                queued.remove(c as usize);
+            }
+            let nw = wave.len();
+            let w_threads = threads.min(nw / 8 + 1);
+            let cur_ref = &cur;
+            let wave_ref = &wave;
+            let out_wave: Vec<std::sync::Mutex<Option<Option<Summary>>>> =
+                (0..nw).map(|_| std::sync::Mutex::new(None)).collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            forge_ir::threads::run(w_threads, || {
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if k >= nw {
+                        break;
+                    }
+                    let fi = wave_ref[k] as usize;
+                    let old = cur_ref[fi];
+                    if old == abi_only(fi) {
+                        continue;
+                    }
+                    let body = bodies[fi].as_ref().unwrap();
+                    let paths = if decls.unwind { EffectPaths::new(body, &quiet) } else { None };
+                    let s = summarize_on_paths(body, FuncId::new(fi), decls, &|g| cur_ref.get(g.index()).copied().flatten(), paths.as_ref());
+                    let new = match (s, old) {
+                        (Some(s), Some(o)) => Some(Summary {
+                            no_write: s.no_write && o.no_write,
+                            ret_fresh: false,
+                            nocapture: (s.nocapture & o.nocapture) | abi[fi],
+                            readonly: s.readonly & o.readonly,
+                        }),
+                        _ => abi_only(fi),
+                    };
+                    if new != old {
+                        *out_wave[k].lock().unwrap() = Some(new);
+                    }
+                }
+            });
+            let mut next_wave: Vec<u32> = Vec::new();
+            for (k, slot) in out_wave.into_iter().enumerate() {
+                if let Some(new) = slot.into_inner().unwrap() {
+                    let fi = wave[k] as usize;
+                    cur[fi] = new;
+                    for &c in &callers[fi] {
+                        let ci = c as usize;
+                        if cur[ci] != abi_only(ci) && queued.insert(ci) {
+                            next_wave.push(c);
+                        }
+                    }
+                }
+            }
+            wave = next_wave;
+        }
+        for c in wave {
+            queue.push_back(c);
         }
     }
     let mut budget = 16 * nd + 1024;
     while let Some(fi) = queue.pop_front() {
         let fi = fi as usize;
         queued.remove(fi);
+        let old = cur[fi];
+        if old == abi_only(fi) {
+            continue;
+        }
         if threads > 1 {
             if budget == 0 {
                 return solve_module_with_threads(bodies, decls, 1);
@@ -777,7 +848,6 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
             budget -= 1;
         }
         let body = bodies[fi].as_ref().unwrap();
-        let old = cur[fi];
         let paths = if decls.unwind { EffectPaths::new(body, &quiet) } else { None };
         let s = summarize_on_paths(body, FuncId::new(fi), decls, &|g| cur.get(g.index()).copied().flatten(), paths.as_ref());
         let new = match (s, old) {
@@ -792,7 +862,8 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
         if new != old {
             cur[fi] = new;
             for &c in &callers[fi] {
-                if queued.insert(c as usize) {
+                let ci = c as usize;
+                if cur[ci] != abi_only(ci) && queued.insert(ci) {
                     queue.push_back(c);
                 }
             }

@@ -389,7 +389,7 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
 
 /// Is `b` a forwarding block: only `jump c(args)` with `c != b`, and its
 /// params are used nowhere else?
-fn forward_target(f: &Function, b: Block, uses: &mut Option<Vec<u32>>) -> Option<BlockCall> {
+fn forward_target(f: &Function, b: Block, uses: &mut Vec<u32>, has_uses: &mut bool) -> Option<BlockCall> {
     let insts = f.block_insts(b);
     if insts.len() != 1 {
         return None;
@@ -400,7 +400,10 @@ fn forward_target(f: &Function, b: Block, uses: &mut Option<Vec<u32>>) -> Option
             if f.block_params(b).is_empty() {
                 return Some(dest);
             }
-            let uses = uses.get_or_insert_with(|| use_counts(f));
+            if !*has_uses {
+                use_counts_into(f, uses);
+                *has_uses = true;
+            }
             for &p in f.block_params(b) {
                 let local = args.iter().filter(|&&a| f.resolve(a) == p).count() as u32;
                 if uses[p.index()] != local {
@@ -430,6 +433,7 @@ fn subst_params(f: &Function, b: Block, args: &[Value], vals: &[Value], out: &mu
 struct CfgScratch {
     npreds: Vec<u32>,
     incoming: IncomingEdges,
+    uses: Vec<u32>,
 }
 
 thread_local! {
@@ -503,18 +507,18 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
         return false;
     }
     let entry = f.layout[0];
-    let mut npreds = CFG_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().npreds)).unwrap_or_default();
-    let (has_forwarder, has_jump, has_single_exit) = reachable_predecessor_counts(f, entry, &mut npreds);
+    let mut sc = CFG_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    let (has_forwarder, has_jump, has_single_exit) = reachable_predecessor_counts(f, entry, &mut sc.npreds);
     let mut changed = f.layout.len() != before;
     if !has_forwarder && !has_jump {
-        if npreds.capacity() <= 1 << 16 {
-            let _ = CFG_SCRATCH.try_with(|s| s.borrow_mut().npreds = npreds);
+        if sc.npreds.capacity() <= 1 << 16 && sc.incoming.capacity() <= 1 << 16 && sc.uses.capacity() <= 1 << 16 {
+            let _ = CFG_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
         }
         return changed;
     }
     let mut buf: SmallVec<[Value; 8]> = SmallVec::new();
     let mut args_buf: SmallVec<[Value; 8]> = SmallVec::new();
-    let mut uses: Option<Vec<u32>> = None;
+    let mut has_uses = false;
 
     // 1. Thread edges through forwarding blocks and duplicate return/trap blocks.
     if has_forwarder || (has_jump && has_single_exit) {
@@ -528,10 +532,10 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
                     let mut hops = 0;
                     loop {
                         let bc = edge(f, t, e);
-                        if bc.block == entry || bc.block == p || hops > 8 {
+                        if bc.block == entry || bc.block == p || hops > 8 || f.blocks[bc.block.index()].insts.len() != 1 {
                             break;
                         }
-                        let Some(fwd) = forward_target(f, bc.block, &mut uses) else { break };
+                        let Some(fwd) = forward_target(f, bc.block, &mut sc.uses, &mut has_uses) else { break };
                         if fwd.block == bc.block || fwd.block == entry {
                             break;
                         }
@@ -540,8 +544,8 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
                         args_buf.extend(f.list(bc.args).iter().copied());
                         subst_params(f, bc.block, &args_buf, f.list(fwd.args), &mut buf);
                         let l = f.make_list(&buf);
-                        npreds[bc.block.index()] -= 1;
-                        npreds[fwd.block.index()] += 1;
+                        sc.npreds[bc.block.index()] -= 1;
+                        sc.npreds[fwd.block.index()] += 1;
                         *edge_mut(f, t, e) = BlockCall { block: fwd.block, args: l };
                         changed = true;
                     }
@@ -552,14 +556,14 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
                 && let InstData::Jump { dest } = f.insts[t.index()]
             {
                 let d = dest.block;
-                if d != p && npreds[d.index()] > 1 && f.block_insts(d).len() == 1 {
+                if d != p && sc.npreds[d.index()] > 1 && f.block_insts(d).len() == 1 {
                     let di = f.block_insts(d)[0];
                     match f.insts[di.index()] {
                         InstData::Return { args } => {
                             // With stack slots a return can expand to several frame
                             // restores. Keep a shared epilogue for multiway exits,
                             // but expose call + return so tail calls still lower.
-                            if !f.slots.is_empty() && npreds[d.index()] >= 3 {
+                            if !f.slots.is_empty() && sc.npreds[d.index()] >= 3 {
                                 let ins = f.block_insts(p);
                                 if ins.len() < 2 || !f.inst(ins[ins.len() - 2]).is_call() {
                                     continue;
@@ -570,12 +574,12 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
                             subst_params(f, d, &args_buf, f.list(args), &mut buf);
                             let l = f.make_list(&buf);
                             f.insts[t.index()] = InstData::Return { args: l };
-                            npreds[d.index()] -= 1;
+                            sc.npreds[d.index()] -= 1;
                             changed = true;
                         }
                         InstData::Trap { code } => {
                             f.insts[t.index()] = InstData::Trap { code };
-                            npreds[d.index()] -= 1;
+                            sc.npreds[d.index()] -= 1;
                             changed = true;
                         }
                         _ => {}
@@ -596,7 +600,7 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
             while let Some(t) = f.terminator(p) {
                 let InstData::Jump { dest } = f.insts[t.index()] else { break };
                 let b = dest.block;
-                if b == p || b == entry || npreds[b.index()] != 1 || removed.as_ref().is_some_and(|r| r.contains(b.index())) {
+                if b == p || b == entry || sc.npreds[b.index()] != 1 || removed.as_ref().is_some_and(|r| r.contains(b.index())) {
                     break;
                 }
                 // An `invoke` applies to the last call of its block: `b` must
@@ -624,8 +628,8 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
             f.layout.retain(|b| !removed.contains(b.index()));
         }
     }
-    if npreds.capacity() <= 1 << 16 {
-        let _ = CFG_SCRATCH.try_with(|s| s.borrow_mut().npreds = npreds);
+    if sc.npreds.capacity() <= 1 << 16 && sc.incoming.capacity() <= 1 << 16 && sc.uses.capacity() <= 1 << 16 {
+        let _ = CFG_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
     }
     changed
 }
@@ -645,9 +649,9 @@ fn remove_trivial_params_bloom(f: &mut Function, alias_bloom: &mut u64) -> bool 
         return false;
     }
     let mut incoming = CFG_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().incoming)).unwrap_or_default();
+    incoming_edges_with_args_into(f, &mut incoming);
     let mut changed = false;
     for _ in 0..8 {
-        incoming_edges_with_args_into(f, &mut incoming);
         let mut any = false;
         for bi in 0..f.layout.len() {
             let b = f.layout[bi];

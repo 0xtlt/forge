@@ -22,21 +22,26 @@ use crate::util::*;
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // Fast single-pass scan over live blocks to see which sub-passes can apply:
     // avoids 3 separate full-function walks on the 95%+ of calls that are no-ops.
+    let resolved = crate::util::pipe_operands_resolved(f);
+    let has_slots = !f.slots.is_empty();
     let mut may_half = false;
     let mut may_storeback = false;
     let mut need_full = false;
     let mut written_slots = BitSet::new(f.slots.len());
-    let mut later: SmallVec<[Loc; 16]> = SmallVec::new();
+    let mut exit_slots = BitSet::new(f.slots.len());
+    let mut later: SmallVec<[Loc; 32]> = SmallVec::new();
     'scan: for &b in &f.layout {
         let insts = f.block_insts(b);
-        let exits = matches!(insts.last().map(|&i| f.inst(i)), Some(InstData::Return { .. } | InstData::Trap { .. }));
+        let exits = has_slots
+            && matches!(insts.last().map(|&i| f.inst(i)), Some(InstData::Return { .. } | InstData::Trap { .. }));
         later.clear();
+        let mut first_write: Option<Inst> = None;
         for &i in insts.iter().rev() {
             let l = match *f.inst(i) {
                 InstData::Store { flags, addr, value, offset } if !flags.contains(MemFlags::VOLATILE) => {
                     let mut cached_l: Option<Loc> = None;
                     if !may_half || !may_storeback {
-                        let mut v = f.resolve(value);
+                        let mut v = if resolved { value } else { f.resolve(value) };
                         if !may_half
                             && matches!(
                                 f.value_inst_data(v),
@@ -47,7 +52,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                         }
                         if !may_storeback {
                             while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
-                                v = f.resolve(arg);
+                                v = if resolved { arg } else { f.resolve(arg) };
                             }
                             if let Some(&InstData::Load { ty, flags: lf, addr: la, offset: lo }) = f.value_inst_data(v)
                                 && !lf.contains(MemFlags::VOLATILE)
@@ -67,11 +72,43 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                         }
                         continue;
                     }
+                    if !has_slots && first_write.is_none() {
+                        first_write = Some(i);
+                        continue;
+                    }
+                    if let Some(prev) = first_write.take() {
+                        let pl = match *f.inst(prev) {
+                            InstData::Store { addr: pa, value: pv, offset: po, .. } => {
+                                loc(f, pa, i64::from(po), f.value_type(pv).bytes() as u64)
+                            }
+                            InstData::MemOp { args: [pd, _, pl], .. } => loc(f, pd, 0, memop_size(f, pl)),
+                            _ => unreachable!(),
+                        };
+                        if pl.size != u64::MAX && pl.base != Base::Unknown {
+                            later.push(pl);
+                        }
+                    }
                     cached_l.unwrap_or_else(|| loc(f, addr, i64::from(offset), f.value_type(value).bytes() as u64))
                 }
                 InstData::MemOp { args: [dst, _, len], .. } => {
                     if need_full {
                         continue;
+                    }
+                    if !has_slots && first_write.is_none() {
+                        first_write = Some(i);
+                        continue;
+                    }
+                    if let Some(prev) = first_write.take() {
+                        let pl = match *f.inst(prev) {
+                            InstData::Store { addr: pa, value: pv, offset: po, .. } => {
+                                loc(f, pa, i64::from(po), f.value_type(pv).bytes() as u64)
+                            }
+                            InstData::MemOp { args: [pd, _, pl], .. } => loc(f, pd, 0, memop_size(f, pl)),
+                            _ => unreachable!(),
+                        };
+                        if pl.size != u64::MAX && pl.base != Base::Unknown {
+                            later.push(pl);
+                        }
                     }
                     loc(f, dst, 0, memop_size(f, len))
                 }
@@ -79,8 +116,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             };
             if let Base::Slot(slot) = l.base {
                 if exits {
-                    need_full = true;
-                    continue;
+                    exit_slots.insert(slot.index());
                 }
                 written_slots.insert(slot.index());
             }
@@ -89,7 +125,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                 continue;
             }
             if l.size != u64::MAX && l.base != Base::Unknown {
-                if later.len() == later.inline_size() {
+                if later.len() == 48 {
                     need_full = true;
                 } else {
                     later.push(l);
@@ -104,20 +140,35 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if merged {
         // Re-check whether full DSE is needed after half-store merging or store-back removal.
         written_slots.clear();
+        exit_slots.clear();
         need_full = f.layout.iter().any(|&b| may_need_full_dse(f, b, &mut written_slots));
     }
     if !need_full {
-        if written_slots.is_empty() {
+        if written_slots.is_empty() && exit_slots.is_empty() {
             return merged;
         }
-        // Only writes to globally unread, non-escaping slots could be dead.
-        let (escaped, slot_of) = AliasInfo::shared_slots(f, !merged);
-        if written_slots.iter().all(|s| escaped.contains(s)) {
-            return merged;
-        }
-        let read = read_slots(f, &slot_of);
-        if written_slots.iter().all(|s| escaped.contains(s) || read.contains(s)) {
-            return merged;
+        // Only writes to globally unread, non-escaping slots (or private slots at exits) could be dead.
+        if let Some(alias) = AliasInfo::try_shared(f, !merged) {
+            let exit_hit = !exit_slots.is_empty()
+                && exit_slots.iter().any(|s| alias.is_private(Base::Slot(StackSlot::new(s))));
+            if !exit_hit {
+                if written_slots.iter().all(|s| alias.escaped.contains(s)) {
+                    return merged;
+                }
+                let read = read_slots(f, &alias.slot_of);
+                if written_slots.iter().all(|s| alias.escaped.contains(s) || read.contains(s)) {
+                    return merged;
+                }
+            }
+        } else if exit_slots.is_empty() {
+            let (escaped, slot_of) = AliasInfo::slots(f);
+            if written_slots.iter().all(|s| escaped.contains(s)) {
+                return merged;
+            }
+            let read = read_slots(f, &slot_of);
+            if written_slots.iter().all(|s| escaped.contains(s) || read.contains(s)) {
+                return merged;
+            }
         }
     }
     dse(f, cx, !merged) | merged
@@ -456,21 +507,22 @@ fn read_slots(f: &Function, slots: &[StackSlot]) -> BitSet {
     if f.slots.is_empty() {
         return read;
     }
-    let slot_of = |v: Value| {
-        let s = slots.get(f.resolve(v).index()).copied().unwrap_or(StackSlot::INVALID);
-        s.is_valid().then_some(s)
-    };
-    for (_, i) in f.layout_insts() {
-        let a = match *f.inst(i) {
-            InstData::Load { addr, .. }
-            | InstData::AtomicLoad { addr, .. }
-            | InstData::AtomicRmw { addr, .. }
-            | InstData::AtomicCas { addr, .. } => Some(addr),
-            InstData::MemOp { kind, args: [_, src, _] } if kind != MemOpKind::Set => Some(src),
-            _ => None,
-        };
-        if let Some(s) = a.and_then(slot_of) {
-            read.insert(s.index());
+    let resolved = crate::util::pipe_operands_resolved(f);
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            let a = match *f.inst(i) {
+                InstData::Load { addr, .. }
+                | InstData::AtomicLoad { addr, .. }
+                | InstData::AtomicRmw { addr, .. }
+                | InstData::AtomicCas { addr, .. } => addr,
+                InstData::MemOp { kind, args: [_, src, _] } if kind != MemOpKind::Set => src,
+                _ => continue,
+            };
+            let v = if resolved { a } else { f.resolve(a) };
+            let s = slots.get(v.index()).copied().unwrap_or(StackSlot::INVALID);
+            if s.is_valid() {
+                read.insert(s.index());
+            }
         }
     }
     read

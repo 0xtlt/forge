@@ -443,6 +443,32 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     changed
 }
 
+#[derive(Default)]
+struct CoalesceScratch {
+    inst_block: Vec<u32>,
+    outside: Vec<bool>,
+    b_to_act: Vec<u32>,
+    block_reach: Vec<u64>,
+    s_blocks: Vec<u64>,
+    s_reach: Vec<u64>,
+}
+
+thread_local! {
+    static COALESCE_SCRATCH: std::cell::RefCell<CoalesceScratch> = std::cell::RefCell::new(CoalesceScratch::default());
+}
+
+fn recycle_coalesce_scratch(sc: CoalesceScratch) {
+    if sc.inst_block.capacity() <= 1 << 16
+        && sc.outside.capacity() <= 1 << 16
+        && sc.b_to_act.capacity() <= 1 << 14
+        && sc.block_reach.capacity() <= 1 << 15
+        && sc.s_blocks.capacity() <= 64
+        && sc.s_reach.capacity() <= 64
+    {
+        let _ = COALESCE_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
+    }
+}
+
 /// Reuse storage for slots that cannot interfere. An escaping slot conflicts
 /// with slots in reachable blocks. A nonescaping single-block slot can only
 /// be observed again if control returns to that block. Sharing the slot ID
@@ -455,10 +481,12 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
         return false;
     }
     let mut slot_blocks: Vec<SmallVec<[Block; 2]>> = vec![SmallVec::new(); nslots];
-    let mut inst_block = vec![u32::MAX; f.insts.len()];
+    let mut sc = COALESCE_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    sc.inst_block.clear();
+    sc.inst_block.resize(f.insts.len(), u32::MAX);
     for &b in &f.layout {
         for &i in f.block_insts(b) {
-            inst_block[i.index()] = b.0;
+            sc.inst_block[i.index()] = b.0;
             if let InstData::StackAddr { slot, .. } = *f.inst(i) {
                 let list = &mut slot_blocks[slot.index()];
                 if list.last() != Some(&b) {
@@ -469,71 +497,171 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
     }
     let mut live: Vec<usize> = (0..nslots).filter(|&s| !slot_blocks[s].is_empty()).collect();
     if live.len() < 2 {
+        recycle_coalesce_scratch(sc);
         return false;
     }
-    // A nonescaping slot can be observed only within its own block, but its
-    // contents can survive a trip around a loop back to that block.
-    let mut outside = vec![false; f.values.len()];
-    for &b in &f.layout {
-        for &i in f.block_insts(b) {
-            f.for_each_arg(i, |v| {
-                let v = f.resolve(v);
-                if let ValueDef::Result(def, _) = f.value_def(v)
-                    && inst_block[def.index()] != b.0
-                {
-                    outside[v.index()] = true;
-                }
-            });
-        }
-    }
-    let block_local: Vec<bool> = slot_blocks.iter().enumerate().map(|(s, blocks)| {
-        let &[b] = blocks.as_slice() else { return false };
-        crate::util::stack_addr_stays_local(
-            f, b, f.block_insts(b), StackSlot::new(s), &outside, cx.decls,
-            |callee, k| crate::fnattr::summary_of(cx, callee).is_some_and(|s| s.arg_nocapture(k)),
-        )
-    }).collect();
-    let mut b_to_act = vec![u32::MAX; f.blocks.len()];
+    sc.b_to_act.clear();
+    sc.b_to_act.resize(f.blocks.len(), u32::MAX);
     let mut active: Vec<Block> = Vec::new();
     for &s in &live {
         for &b in &slot_blocks[s] {
-            if b_to_act[b.index()] == u32::MAX {
+            if sc.b_to_act[b.index()] == u32::MAX {
                 if active.len() == MAX_ACTIVE {
+                    recycle_coalesce_scratch(sc);
                     return false;
                 }
-                b_to_act[b.index()] = active.len() as u32;
+                sc.b_to_act[b.index()] = active.len() as u32;
                 active.push(b);
             }
         }
     }
     if active.len() < 2 {
+        recycle_coalesce_scratch(sc);
         return false;
     }
-    let nwords = active.len().div_ceil(64);
-    let nb_words = f.blocks.len().div_ceil(64);
-    let mut reach = vec![0u64; active.len() * nwords];
-    let mut vis = vec![0u64; nb_words];
-    let mut queue = Vec::with_capacity(64);
-    for (ai, &start) in active.iter().enumerate() {
-        vis.fill(0);
-        queue.clear();
-        vis[start.index() / 64] |= 1u64 << (start.index() % 64);
-        queue.push(start);
-        let row = &mut reach[ai * nwords..(ai + 1) * nwords];
-        let mut head = 0;
-        while head < queue.len() {
-            let cur = queue[head];
-            head += 1;
-            let a = b_to_act[cur.index()];
-            if a != u32::MAX {
-                row[a as usize / 64] |= 1u64 << (a as usize % 64);
+    // A nonescaping slot can be observed only within its own block, but its
+    // contents can survive a trip around a loop back to that block.
+    // Only scan for cross-block uses when at least one live slot is single-block.
+    let has_single_block = live.iter().any(|&s| slot_blocks[s].len() == 1);
+    let block_local: Vec<bool> = if has_single_block {
+        sc.outside.clear();
+        sc.outside.resize(f.values.len(), false);
+        let resolved = crate::util::pipe_operands_resolved(f);
+        let inst_block = &sc.inst_block;
+        let outside = &mut sc.outside;
+        macro_rules! mark_out {
+            ($v:expr, $b:expr) => {{
+                let v = if resolved { $v } else { f.resolve($v) };
+                if let ValueDef::Result(def, _) = f.value_def(v)
+                    && inst_block[def.index()] != $b.0
+                {
+                    outside[v.index()] = true;
+                }
+            }};
+        }
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                match *f.inst(i) {
+                    InstData::Iconst { .. }
+                    | InstData::Fconst { .. }
+                    | InstData::Vconst { .. }
+                    | InstData::StackAddr { .. }
+                    | InstData::SymbolAddr { .. }
+                    | InstData::TlsAddr { .. }
+                    | InstData::Trap { .. }
+                    | InstData::LandingPad
+                    | InstData::VariadicStart
+                    | InstData::Fence { .. } => {}
+                    InstData::Unary { arg, .. }
+                    | InstData::Load { addr: arg, .. }
+                    | InstData::AtomicLoad { addr: arg, .. }
+                    | InstData::Splat { arg, .. } => mark_out!(arg, b),
+                    InstData::Binary { args: [a, b2], .. }
+                    | InstData::Icmp { args: [a, b2], .. }
+                    | InstData::Fcmp { args: [a, b2], .. }
+                    | InstData::Overflow { args: [a, b2], .. }
+                    | InstData::Store { value: a, addr: b2, .. }
+                    | InstData::AtomicStore { value: a, addr: b2, .. } => {
+                        mark_out!(a, b);
+                        mark_out!(b2, b);
+                    }
+                    InstData::Select { cond, args: [a, b2] } => {
+                        mark_out!(cond, b);
+                        mark_out!(a, b);
+                        mark_out!(b2, b);
+                    }
+                    InstData::Call { args, .. } | InstData::Return { args } => {
+                        for &v in f.list(args) {
+                            mark_out!(v, b);
+                        }
+                    }
+                    InstData::Jump { dest } => {
+                        for &v in f.list(dest.args) {
+                            mark_out!(v, b);
+                        }
+                    }
+                    InstData::Brif { cond, then_dest, else_dest } => {
+                        mark_out!(cond, b);
+                        for &v in f.list(then_dest.args) {
+                            mark_out!(v, b);
+                        }
+                        for &v in f.list(else_dest.args) {
+                            mark_out!(v, b);
+                        }
+                    }
+                    _ => f.for_each_arg(i, |v| mark_out!(v, b)),
+                }
             }
-            for succ in f.successors(cur) {
-                let si = succ.index();
-                let bit = 1u64 << (si % 64);
-                if vis[si / 64] & bit == 0 {
-                    vis[si / 64] |= bit;
-                    queue.push(succ);
+        }
+        slot_blocks
+            .iter()
+            .enumerate()
+            .map(|(s, blocks)| {
+                let &[b] = blocks.as_slice() else { return false };
+                crate::util::stack_addr_stays_local(
+                    f, b, f.block_insts(b), StackSlot::new(s), &sc.outside, cx.decls,
+                    |callee, k| crate::fnattr::summary_of(cx, callee).is_some_and(|s| s.arg_nocapture(k)),
+                )
+            })
+            .collect()
+    } else {
+        vec![false; nslots]
+    };
+    let nwords = active.len().div_ceil(64);
+    let nb = f.blocks.len();
+    sc.block_reach.clear();
+    sc.block_reach.resize(nb * nwords, 0);
+    for (ai, &b) in active.iter().enumerate() {
+        sc.block_reach[b.index() * nwords + ai / 64] |= 1u64 << (ai % 64);
+    }
+    // Compute exact all-pairs reachability over `active` via backward postorder
+    // bitset propagation (`reach[b] |= reach[succ]`): 1 pass on DAGs, ~2 on loops.
+    {
+        let ana = crate::util::analyses_rpo(f);
+        let cfg = &ana.cfg;
+        let rpo = ana.rpo();
+        let order: &[Block] = if rpo.len() == f.layout.len() { rpo } else { &f.layout };
+        if nwords == 1 {
+            loop {
+                let mut prop_changed = false;
+                for &b in order.iter().rev() {
+                    let bi = b.index();
+                    let mut cur = sc.block_reach[bi];
+                    for &s in cfg.succs(b) {
+                        cur |= sc.block_reach[s.index()];
+                    }
+                    if cur != sc.block_reach[bi] {
+                        sc.block_reach[bi] = cur;
+                        prop_changed = true;
+                    }
+                }
+                if !prop_changed {
+                    break;
+                }
+            }
+        } else {
+            loop {
+                let mut prop_changed = false;
+                for &b in order.iter().rev() {
+                    let bi = b.index() * nwords;
+                    for &s in cfg.succs(b) {
+                        let si = s.index() * nwords;
+                        if si == bi {
+                            continue;
+                        }
+                        for w in 0..nwords {
+                            let src = sc.block_reach[si + w];
+                            let dst = &mut sc.block_reach[bi + w];
+                            let next = *dst | src;
+                            if next != *dst {
+                                *dst = next;
+                                prop_changed = true;
+                            }
+                        }
+                    }
+                }
+                if !prop_changed {
+                    break;
                 }
             }
         }
@@ -550,43 +678,56 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
         size: u32,
         align: u32,
         cold: bool,
-        blocks: Vec<u64>,
-        reach: Vec<u64>,
+        blocks: SmallVec<[u64; 2]>,
+        reach: SmallVec<[u64; 2]>,
     }
     let mut colors: Vec<Color> = Vec::new();
     let mut remap: Vec<StackSlot> = (0..nslots).map(StackSlot::new).collect();
-    let mut s_blocks = vec![0u64; nwords];
-    let mut s_reach = vec![0u64; nwords];
+    sc.s_blocks.clear();
+    sc.s_blocks.resize(nwords, 0);
+    sc.s_reach.clear();
+    sc.s_reach.resize(nwords, 0);
     let mut changed = false;
     for &s in &live {
-        s_blocks.fill(0);
-        s_reach.fill(0);
+        sc.s_blocks.fill(0);
+        sc.s_reach.fill(0);
         let s_cold = slot_blocks[s].iter().all(|&b| f.blocks[b.index()].cold);
         for &b in &slot_blocks[s] {
-            let ai = b_to_act[b.index()] as usize;
-            s_blocks[ai / 64] |= 1u64 << (ai % 64);
-            let row = &reach[ai * nwords..(ai + 1) * nwords];
+            let ai = sc.b_to_act[b.index()] as usize;
+            sc.s_blocks[ai / 64] |= 1u64 << (ai % 64);
+            let row_start = b.index() * nwords;
             if block_local[s] {
                 // A reachable block interferes only if it can get back here
                 // and clobber bytes we may still read on the next visit.
-                for (other, back) in reach.chunks_exact(nwords).enumerate() {
-                    let bit = 1u64 << (other % 64);
-                    if row[other / 64] & bit != 0 && back[ai / 64] & (1u64 << (ai % 64)) != 0 {
-                        s_reach[other / 64] |= bit;
+                let ai_word = ai / 64;
+                let ai_bit = 1u64 << (ai % 64);
+                for w in 0..nwords {
+                    let mut bits = sc.block_reach[row_start + w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let other = w * 64 + tz;
+                        let ob = active[other].index();
+                        if sc.block_reach[ob * nwords + ai_word] & ai_bit != 0 {
+                            sc.s_reach[w] |= 1u64 << tz;
+                        }
                     }
                 }
             } else {
-                for (dst, &src) in s_reach.iter_mut().zip(row) {
+                let row = &sc.block_reach[row_start..row_start + nwords];
+                for (dst, &src) in sc.s_reach.iter_mut().zip(row) {
                     *dst |= src;
                 }
             }
         }
         let sd = f.slots[s];
+        let s_blocks = &sc.s_blocks;
+        let s_reach = &sc.s_reach;
         let fits = |c: &Color| {
             c.cold == s_cold
-                && !intersects(&s_blocks, &c.blocks)
-                && !intersects(&s_reach, &c.blocks)
-                && !intersects(&c.reach, &s_blocks)
+                && !intersects(s_blocks, &c.blocks)
+                && !intersects(s_reach, &c.blocks)
+                && !intersects(&c.reach, s_blocks)
         };
         // Prefer an exact `(size, align)` color so identical-type temporaries
         // share one slot ID; fall back to any larger/more-aligned color.
@@ -596,10 +737,10 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
             .or_else(|| colors.iter().position(|c| c.size >= sd.size && c.align >= sd.align && fits(c)));
         if let Some(ci) = picked {
             let c = &mut colors[ci];
-            for (dst, &src) in c.blocks.iter_mut().zip(&s_blocks) {
+            for (dst, &src) in c.blocks.iter_mut().zip(s_blocks) {
                 *dst |= src;
             }
-            for (dst, &src) in c.reach.iter_mut().zip(&s_reach) {
+            for (dst, &src) in c.reach.iter_mut().zip(s_reach) {
                 *dst |= src;
             }
             remap[s] = c.rep;
@@ -610,11 +751,12 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
                 size: sd.size,
                 align: sd.align,
                 cold: s_cold,
-                blocks: s_blocks.clone(),
-                reach: s_reach.clone(),
+                blocks: SmallVec::from_slice(s_blocks),
+                reach: SmallVec::from_slice(s_reach),
             });
         }
     }
+    recycle_coalesce_scratch(sc);
     if !changed {
         return false;
     }
@@ -638,25 +780,142 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
 /// stubs left behind after `tailmerge` factors out a shared error/call tail).
 fn merge_const_blocks(f: &mut Function) -> bool {
     let Some(entry) = f.entry_block() else { return false };
-    let mut inst_block = vec![u32::MAX; f.insts.len()];
+    // Collect candidate parameter-less constant-only blocks grouped by
+    // (terminator kind, target/code, arg count). Only buckets with >= 2
+    // blocks can merge; most functions have none and skip all value/use scans.
+    let mut cands: SmallVec<[(u64, Block); 8]> = SmallVec::new();
     for &b in &f.layout {
-        for &i in f.block_insts(b) {
-            inst_block[i.index()] = b.0;
+        if b == entry || !f.block_params(b).is_empty() {
+            continue;
+        }
+        let Some((&term, body)) = f.block_insts(b).split_last() else { continue };
+        let bucket_key = match *f.inst(term) {
+            InstData::Jump { dest } if dest.block != b => {
+                (0u64 << 60) | ((dest.args.len as u64) << 32) | (dest.block.0 as u64)
+            }
+            InstData::Return { args } => (1u64 << 60) | ((args.len as u64) << 32),
+            InstData::Trap { code } => (2u64 << 60) | (code.0 as u64),
+            _ => continue,
+        };
+        if body.iter().all(|&i| is_konst(f.inst(i))) {
+            cands.push((bucket_key, b));
         }
     }
-    let mut outside = vec![false; f.values.len()];
-    for &b in &f.layout {
-        for &i in f.block_insts(b) {
-            f.for_each_arg(i, |v| {
-                let v = f.resolve(v);
-                if let ValueDef::Result(def, _) = f.value_def(v)
-                    && inst_block[def.index()] != b.0
-                {
-                    outside[v.index()] = true;
+    if cands.len() < 2 {
+        return false;
+    }
+    // Retain only blocks sharing a bucket key with at least one other block.
+    let mut dup_keys: SmallVec<[u64; 8]> = cands.iter().map(|&(k, _)| k).collect();
+    dup_keys.sort_unstable();
+    let mut any_dup = false;
+    for w in dup_keys.windows(2) {
+        if w[0] == w[1] {
+            any_dup = true;
+            break;
+        }
+    }
+    if !any_dup {
+        return false;
+    }
+    let mut kept_cands: SmallVec<[Block; 8]> = SmallVec::new();
+    for &(k, b) in &cands {
+        let p = dup_keys.partition_point(|&x| x < k);
+        if p + 1 < dup_keys.len() && dup_keys[p + 1] == k {
+            kept_cands.push(b);
+        }
+    }
+    let cands = kept_cands;
+    let mut sc = TM_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    sc.inst_block.clear();
+    sc.inst_block.resize(f.insts.len(), u32::MAX);
+    let mut any_const_body = false;
+    for &b in &cands {
+        let insts = f.block_insts(b);
+        if insts.len() > 1 {
+            any_const_body = true;
+            for &i in &insts[..insts.len() - 1] {
+                sc.inst_block[i.index()] = b.0;
+            }
+        }
+    }
+    sc.ext.clear();
+    if any_const_body {
+        sc.ext.resize(f.values.len(), false);
+        let resolved = crate::util::pipe_operands_resolved(f);
+        let inst_block = &sc.inst_block;
+        let ext = &mut sc.ext;
+        macro_rules! check_ext {
+            ($v:expr, $b:expr) => {{
+                let v = if resolved { $v } else { f.resolve($v) };
+                if let ValueDef::Result(def, _) = f.value_def(v) {
+                    let ib = inst_block[def.index()];
+                    if ib != u32::MAX && ib != $b.0 {
+                        ext[v.index()] = true;
+                    }
                 }
-            });
+            }};
+        }
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                match *f.inst(i) {
+                    InstData::Iconst { .. }
+                    | InstData::Fconst { .. }
+                    | InstData::Vconst { .. }
+                    | InstData::StackAddr { .. }
+                    | InstData::SymbolAddr { .. }
+                    | InstData::TlsAddr { .. }
+                    | InstData::Trap { .. }
+                    | InstData::LandingPad
+                    | InstData::VariadicStart
+                    | InstData::Fence { .. } => {}
+                    InstData::Unary { arg, .. }
+                    | InstData::Load { addr: arg, .. }
+                    | InstData::AtomicLoad { addr: arg, .. }
+                    | InstData::Splat { arg, .. } => check_ext!(arg, b),
+                    InstData::Binary { args: [a, b2], .. }
+                    | InstData::Icmp { args: [a, b2], .. }
+                    | InstData::Fcmp { args: [a, b2], .. }
+                    | InstData::Overflow { args: [a, b2], .. }
+                    | InstData::Store { value: a, addr: b2, .. }
+                    | InstData::AtomicStore { value: a, addr: b2, .. } => {
+                        check_ext!(a, b);
+                        check_ext!(b2, b);
+                    }
+                    InstData::Select { cond, args: [a, b2] } => {
+                        check_ext!(cond, b);
+                        check_ext!(a, b);
+                        check_ext!(b2, b);
+                    }
+                    InstData::Call { args, .. } | InstData::Return { args } => {
+                        for &v in f.list(args) {
+                            check_ext!(v, b);
+                        }
+                    }
+                    InstData::Jump { dest } => {
+                        for &v in f.list(dest.args) {
+                            check_ext!(v, b);
+                        }
+                    }
+                    InstData::Brif { cond, then_dest, else_dest } => {
+                        check_ext!(cond, b);
+                        for &v in f.list(then_dest.args) {
+                            check_ext!(v, b);
+                        }
+                        for &v in f.list(else_dest.args) {
+                            check_ext!(v, b);
+                        }
+                    }
+                    _ => {
+                        f.for_each_arg(i, |v| {
+                            check_ext!(v, b);
+                        });
+                    }
+                }
+            }
         }
     }
+    let inst_block = &sc.inst_block;
+    let outside = &sc.ext;
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     enum ArgKey {
         Konst(InstData),
@@ -680,16 +939,13 @@ fn merge_const_blocks(f: &mut Function) -> bool {
     };
     let mut seen: FxHashMap<(u8, u32, SmallVec<[ArgKey; 4]>), Block> = FxHashMap::default();
     let mut redir: FxHashMap<Block, Block> = FxHashMap::default();
-    for &b in &f.layout {
-        if b == entry || !f.block_params(b).is_empty() {
-            continue;
-        }
-        let Some((&term, body)) = f.block_insts(b).split_last() else { continue };
-        if !body.iter().all(|&i| is_konst(f.inst(i)) && !f.inst_results(i).any(|v| outside[v.index()])) {
+    for &b in &cands {
+        let (&term, body) = f.block_insts(b).split_last().unwrap();
+        if any_const_body && body.iter().any(|&i| f.inst_results(i).any(|v| outside[v.index()])) {
             continue;
         }
         let key = match *f.inst(term) {
-            InstData::Jump { dest } if dest.block != b => (0u8, dest.block.0, arg_keys(f, b, dest.args)),
+            InstData::Jump { dest } => (0u8, dest.block.0, arg_keys(f, b, dest.args)),
             InstData::Return { args } => (1u8, 0u32, arg_keys(f, b, args)),
             InstData::Trap { code } => (2u8, code.0 as u32, SmallVec::new()),
             _ => continue,
@@ -703,6 +959,9 @@ fn merge_const_blocks(f: &mut Function) -> bool {
                 redir.insert(b, rep);
             }
         }
+    }
+    if sc.inst_block.capacity() <= 1 << 16 && sc.ext.capacity() <= 1 << 16 && sc.tail_pos.capacity() <= 1 << 16 {
+        let _ = TM_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
     }
     if redir.is_empty() {
         return false;
@@ -972,28 +1231,60 @@ fn emit_sunk_stores(
 /// Each arm of a `match` that builds the returned value writes its fields
 /// through the `sret` pointer and jumps to the shared epilogue: the join
 /// writes them once. Volatile and atomic stores never move.
+fn has_tail_store(f: &Function, p: Block) -> bool {
+    let insts = f.block_insts(p);
+    for &i in insts[..insts.len().saturating_sub(1)].iter().rev() {
+        match *f.inst(i) {
+            InstData::Store { flags, .. } => return !flags.contains(MemFlags::VOLATILE),
+            d if d.is_pure() => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub(crate) fn sink_stores(f: &mut Function) -> bool {
     let Some(entry) = f.entry_block() else { return false };
-    if !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Store { .. })) {
+    // Pre-scan for join blocks targeted by >= 2 distinct jump predecessors that
+    // actually end with a non-volatile store. Most functions have none and avoid
+    // building CFG, cloning layout, or canonicalizing store addresses.
+    let mut store_jumps = vec![0u32; f.blocks.len()];
+    let mut cand_joins: SmallVec<[Block; 8]> = SmallVec::new();
+    for &p in &f.layout {
+        let Some(t) = f.terminator(p) else { continue };
+        let InstData::Jump { dest } = *f.inst(t) else { continue };
+        let j = dest.block;
+        if j == entry || j == p {
+            continue;
+        }
+        if matches!(f.block_insts(j).first().map(|&i| f.inst(i)), Some(InstData::LandingPad)) {
+            continue;
+        }
+        if has_tail_store(f, p) {
+            let c = &mut store_jumps[j.index()];
+            *c += 1;
+            if *c == 2 {
+                cand_joins.push(j);
+            }
+        }
+    }
+    if cand_joins.is_empty() {
         return false;
+    }
+    // Preserve layout order of join blocks for deterministic behavior.
+    let mut joins_in_layout: SmallVec<[Block; 8]> = SmallVec::new();
+    for &b in &f.layout {
+        if store_jumps[b.index()] >= 2 {
+            joins_in_layout.push(b);
+        }
     }
     let cfg_ana = crate::util::analyses(f);
     let mut dom_ana: Option<std::rc::Rc<crate::util::Analyses>> = None;
     let mut blocks_of = None;
-    let orig_layout = f.layout.clone();
     let mut changed = false;
-    for j in orig_layout {
-        if j == entry || matches!(f.block_insts(j).first().map(|&i| f.inst(i)), Some(InstData::LandingPad)) {
-            continue;
-        }
+    for j in joins_in_layout {
         let preds = cfg_ana.cfg.preds(j);
         let jumps = |f: &Function, p: Block| p != j && matches!(f.terminator(p).map(|t| *f.inst(t)), Some(InstData::Jump { dest }) if dest.block == j);
-        // Both forms need stores from at least two distinct jump predecessors.
-        let mut with_stores = preds.iter().copied().filter(|&p| jumps(f, p) && !tail_stores(f, p).is_empty());
-        let Some(first) = with_stores.next() else { continue };
-        if !with_stores.any(|p| p != first) {
-            continue;
-        }
         let dt = dom_ana.get_or_insert_with(|| crate::util::analyses_dom(f)).dt();
         if !dt.is_reachable(j) {
             continue;
@@ -1393,33 +1684,75 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
     let inst_block = &sc.inst_block;
     let ext = &mut sc.ext;
     let has_pads = !pad_sources.is_empty();
+    let resolved = crate::util::pipe_operands_resolved(f);
+    macro_rules! mark_round_ext {
+        ($v:expr, $b:expr, $pad_source:expr) => {{
+            let v = if resolved { $v } else { f.resolve($v) };
+            if let ValueDef::Result(d, _) = f.value_def(v) {
+                let ib = inst_block[d.index()];
+                if ib != u32::MAX && ib != $b.0 && Some(ib) != $pad_source {
+                    ext[v.index()] = true;
+                }
+            }
+        }};
+    }
     for &b in &f.layout {
         let pad_source = if has_pads { pad_sources.get(&b).copied() } else { None };
         for &i in f.block_insts(b) {
-            if matches!(
-                f.inst(i),
+            match *f.inst(i) {
                 InstData::Iconst { .. }
-                    | InstData::Fconst { .. }
-                    | InstData::Vconst { .. }
-                    | InstData::StackAddr { .. }
-                    | InstData::SymbolAddr { .. }
-                    | InstData::TlsAddr { .. }
-                    | InstData::Trap { .. }
-                    | InstData::LandingPad
-                    | InstData::VariadicStart
-                    | InstData::Fence { .. }
-            ) {
-                continue;
-            }
-            f.for_each_arg(i, |v| {
-                let v = f.resolve(v);
-                if let ValueDef::Result(d, _) = f.value_def(v) {
-                    let ib = inst_block[d.index()];
-                    if ib != u32::MAX && ib != b.0 && Some(ib) != pad_source {
-                        ext[v.index()] = true;
+                | InstData::Fconst { .. }
+                | InstData::Vconst { .. }
+                | InstData::StackAddr { .. }
+                | InstData::SymbolAddr { .. }
+                | InstData::TlsAddr { .. }
+                | InstData::Trap { .. }
+                | InstData::LandingPad
+                | InstData::VariadicStart
+                | InstData::Fence { .. } => {}
+                InstData::Unary { arg, .. }
+                | InstData::Load { addr: arg, .. }
+                | InstData::AtomicLoad { addr: arg, .. }
+                | InstData::Splat { arg, .. } => mark_round_ext!(arg, b, pad_source),
+                InstData::Binary { args: [a, b2], .. }
+                | InstData::Icmp { args: [a, b2], .. }
+                | InstData::Fcmp { args: [a, b2], .. }
+                | InstData::Overflow { args: [a, b2], .. }
+                | InstData::Store { value: a, addr: b2, .. }
+                | InstData::AtomicStore { value: a, addr: b2, .. } => {
+                    mark_round_ext!(a, b, pad_source);
+                    mark_round_ext!(b2, b, pad_source);
+                }
+                InstData::Select { cond, args: [a, b2] } => {
+                    mark_round_ext!(cond, b, pad_source);
+                    mark_round_ext!(a, b, pad_source);
+                    mark_round_ext!(b2, b, pad_source);
+                }
+                InstData::Call { args, .. } | InstData::Return { args } => {
+                    for &v in f.list(args) {
+                        mark_round_ext!(v, b, pad_source);
                     }
                 }
-            });
+                InstData::Jump { dest } => {
+                    for &v in f.list(dest.args) {
+                        mark_round_ext!(v, b, pad_source);
+                    }
+                }
+                InstData::Brif { cond, then_dest, else_dest } => {
+                    mark_round_ext!(cond, b, pad_source);
+                    for &v in f.list(then_dest.args) {
+                        mark_round_ext!(v, b, pad_source);
+                    }
+                    for &v in f.list(else_dest.args) {
+                        mark_round_ext!(v, b, pad_source);
+                    }
+                }
+                _ => {
+                    f.for_each_arg(i, |v| {
+                        mark_round_ext!(v, b, pad_source);
+                    });
+                }
+            }
         }
     }
     let mut changed = false;
@@ -1463,8 +1796,10 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
                 tail.iter()
                     .map(|&i| {
                         let mut ops = operands(f, i);
-                        for v in &mut ops {
-                            *v = f.resolve(*v);
+                        if !resolved {
+                            for v in &mut ops {
+                                *v = f.resolve(*v);
+                            }
                         }
                         ops
                     })

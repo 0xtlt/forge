@@ -78,6 +78,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         if !replay_loops(f, cx) {
             break;
         }
+        crate::util::pipe_fast_mark_cfg_dirty();
         changed = true;
         clean_up(f, cx);
     }
@@ -113,8 +114,20 @@ fn clean_up(f: &mut Function, cx: &PassCtx) {
                 Dce => crate::run_pass("dce", f, cx),
                 Cfg => crate::run_pass("cfg_simplify", f, cx),
                 Cse => crate::run_pass("cse", f, cx),
-                Fact => crate::thread::fact_thread(f),
-                Jump => crate::thread::jump_thread(f),
+                Fact => {
+                    let c = crate::thread::fact_thread(f);
+                    if c {
+                        crate::util::pipe_fast_mark_cfg_dirty();
+                    }
+                    c
+                }
+                Jump => {
+                    let c = crate::thread::jump_thread(f);
+                    if c {
+                        crate::util::pipe_fast_mark_cfg_dirty();
+                    }
+                    c
+                }
             };
             if changed {
                 epoch += 1;
@@ -142,7 +155,9 @@ fn clean_up(f: &mut Function, cx: &PassCtx) {
             break;
         }
     }
-    crate::run_pass("cfg_simplify", f, cx);
+    if clean_at[Cfg as usize] != Some(epoch) {
+        crate::run_pass("cfg_simplify", f, cx);
+    }
 }
 
 struct Cand {

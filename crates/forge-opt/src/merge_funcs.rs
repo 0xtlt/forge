@@ -202,10 +202,45 @@ fn merge_direct_duplicates(m: &mut Module) {
             }
         }
     }
-    for (_, f) in m.defined_funcs() {
-        for (_, i) in f.layout_insts() {
-            if let InstData::SymbolAddr { sym: Symbol::Func(id), .. } = *f.inst(i) {
-                address_taken.insert(id.index());
+    let live_funcs: Vec<&Function> = m.defined_funcs().map(|(_, f)| f).collect();
+    let addr_threads = forge_ir::threads::limit().min(live_funcs.len() / 64 + 1);
+    if addr_threads <= 1 {
+        for f in &live_funcs {
+            for (_, i) in f.layout_insts() {
+                if let InstData::SymbolAddr { sym: Symbol::Func(id), .. } = *f.inst(i) {
+                    address_taken.insert(id.index());
+                }
+            }
+        }
+    } else {
+        let chunk = live_funcs.len().div_ceil(addr_threads);
+        let partials: Vec<std::sync::Mutex<Vec<usize>>> = (0..addr_threads).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        let next_chunk = AtomicUsize::new(0);
+        let funcs_ref = &live_funcs;
+        forge_ir::threads::run(addr_threads, || {
+            loop {
+                let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+                if cid >= addr_threads {
+                    break;
+                }
+                let start = (cid * chunk).min(funcs_ref.len());
+                let end = (start + chunk).min(funcs_ref.len());
+                let mut hit = Vec::new();
+                for &f in &funcs_ref[start..end] {
+                    for &b in &f.layout {
+                        for &i in &f.blocks[b.index()].insts {
+                            if let InstData::SymbolAddr { sym: Symbol::Func(id), .. } = f.insts[i.index()] {
+                                hit.push(id.index());
+                            }
+                        }
+                    }
+                }
+                *partials[cid].lock().unwrap() = hit;
+            }
+        });
+        for p in partials {
+            for x in p.into_inner().unwrap() {
+                address_taken.insert(x);
             }
         }
     }
@@ -296,17 +331,30 @@ pub fn run(m: &mut Module) {
     if !m.decls.whole_program {
         return;
     }
+    let mut cached_uses = None;
     if std::env::var_os("FORGE_NO_PARAM_MERGE").is_none() {
         // Run constant-parameterized merging first so callers of a merged
         // group stay direct calls rather than becoming indirect through a
         // callee-parameterized helper.
         for _ in 0..3 {
-            if !merge_parameterized(m) {
+            let (changed, uses) = merge_parameterized_with_uses(m);
+            if !changed {
+                cached_uses = Some(uses);
                 break;
             }
         }
     }
-    merge_shared_callees(m);
+    merge_shared_callees_with_uses(m, cached_uses);
+}
+
+#[cfg(test)]
+fn merge_shared_callees(m: &mut Module) {
+    merge_shared_callees_with_uses(m, None);
+}
+
+#[cfg(test)]
+fn merge_parameterized(m: &mut Module) -> bool {
+    merge_parameterized_with_uses(m).0
 }
 
 /// Share cold / drop-glue / non-warm local bodies that have the same
@@ -314,41 +362,63 @@ pub fn run(m: &mut Module) {
 /// optionally a few integer constants or symbol addresses). Each member
 /// becomes a small tail-call thunk binding its callees and constants into
 /// trailing arguments of one `forge.shared.*` helper.
-fn merge_shared_callees(m: &mut Module) {
-    let uses = Uses::new(m);
-    let mut skels: Vec<(FuncId, Skeleton)> = Vec::new();
+fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>) {
+    let uses = cached_uses.unwrap_or_else(|| Uses::new(m));
+    let candidates: Vec<(FuncId, &Function, &FuncDecl)> = m
+        .defined_funcs()
+        .filter_map(|(id, f)| {
+            let decl = m.decls.func(id);
+            if !(decl.drop_glue || decl.cold || uses.warm[id.index()] == 0)
+                || Some(id) == m.decls.personality
+                || decl.name == "rust_eh_personality"
+                || (decl.name.starts_with("__forge_") && !decl.name.starts_with("__forge_cold_"))
+                || decl.name.starts_with("forge.")
+                || uses.calls_self.contains(id.index())
+                || f.insts.len() < 16
+                || !f.locs.is_empty()
+                || decl.sig != f.sig
+                || f.sig.variadic_from.is_some()
+                || f.sig.call_conv != CallConv::default()
+                || f.sig.params.len() >= 7
+                || f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }))
+                || decl.linkage != Linkage::Local
+            {
+                return None;
+            }
+            let entry = f.entry_block()?;
+            if f.layout.iter().any(|&b| f.successors(b).contains(&entry)) {
+                return None;
+            }
+            Some((id, f, decl))
+        })
+        .collect();
+    if candidates.len() < 2 {
+        return;
+    }
+    let decls = &m.decls;
+    let build = |&(id, f, decl): &(FuncId, &Function, &FuncDecl)| (id, Skeleton::build(f, decl, Some(decls)));
+    let threads = forge_ir::threads::limit().min(candidates.len() / 32).max(1);
+    let skels: Vec<(FuncId, Skeleton)> = if threads > 1 {
+        let slots: Vec<_> = (0..candidates.len()).map(|_| OnceLock::new()).collect();
+        let next = AtomicUsize::new(0);
+        forge_ir::threads::run(threads, || {
+            loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(candidate) = candidates.get(index) else { break };
+                slots[index].get_or_init(|| build(candidate));
+            }
+        });
+        slots.into_iter().map(|slot| slot.into_inner().unwrap()).collect()
+    } else {
+        candidates.iter().map(build).collect()
+    };
     let mut buckets = Vec::<Vec<usize>>::new();
     let mut keys = FxHashMap::<u64, usize>::default();
-    for (id, f) in m.defined_funcs() {
-        let decl = m.decls.func(id);
-        if !(decl.drop_glue || decl.cold || uses.warm[id.index()] == 0)
-            || Some(id) == m.decls.personality
-            || decl.name == "rust_eh_personality"
-            || (decl.name.starts_with("__forge_") && !decl.name.starts_with("__forge_cold_"))
-            || decl.name.starts_with("forge.")
-            || uses.calls_self.contains(id.index())
-            || f.insts.len() < 16
-            || !f.locs.is_empty()
-            || decl.sig != f.sig
-            || f.sig.variadic_from.is_some()
-            || f.sig.call_conv != CallConv::default()
-            || f.sig.params.len() >= 7
-            || f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }))
-            || decl.linkage != Linkage::Local
-        {
-            continue;
-        }
-        let Some(entry) = f.entry_block() else { continue };
-        if f.layout.iter().any(|&b| f.successors(b).contains(&entry)) {
-            continue;
-        }
-        let sk = Skeleton::build(f, decl, Some(&m.decls));
+    for (si, (_, sk)) in skels.iter().enumerate() {
         if sk.calls.is_empty() {
             continue;
         }
-        let si = skels.len();
         let h = sk.hash;
-        skels.push((id, sk));
         let k = *keys.entry(h).or_insert_with(|| {
             buckets.push(Vec::new());
             buckets.len() - 1
@@ -356,8 +426,9 @@ fn merge_shared_callees(m: &mut Module) {
         buckets[k].push(si);
     }
     const MAX_SHARED_CALLEES: usize = 2;
-    let mut plans: Vec<(Vec<usize>, Vec<SmallVec<[usize; 2]>>, Vec<SmallVec<[usize; 2]>>)> = Vec::new();
-    for bucket in buckets.iter().filter(|b| b.len() > 1) {
+    type SharedPlan = (Vec<usize>, Vec<SmallVec<[usize; 2]>>, Vec<SmallVec<[usize; 2]>>);
+    let match_bucket = |bucket: &[usize], m: &Module| -> Vec<SharedPlan> {
+        let mut out = Vec::new();
         let mut done = vec![false; bucket.len()];
         for (k, &rep_si) in bucket.iter().enumerate() {
             if done[k] {
@@ -472,9 +543,30 @@ fn merge_shared_callees(m: &mut Module) {
             for &si in &group_si[1..] {
                 done[bucket.iter().position(|&x| x == si).unwrap()] = true;
             }
-            plans.push((group_si, call_slots, const_slots));
+            out.push((group_si, call_slots, const_slots));
         }
-    }
+        out
+    };
+    let multi: Vec<_> = buckets.iter().filter(|b| b.len() > 1).collect();
+    let b_threads = forge_ir::threads::limit().min(multi.len()).max(1);
+    let plans: Vec<SharedPlan> = if b_threads > 1 {
+        let mut order: Vec<usize> = (0..multi.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(multi[i].len()));
+        let slots: Vec<_> = (0..multi.len()).map(|_| OnceLock::new()).collect();
+        let next = AtomicUsize::new(0);
+        let module: &Module = m;
+        let order_ref = &order;
+        forge_ir::threads::run(b_threads, || {
+            loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&index) = order_ref.get(k) else { break };
+                slots[index].get_or_init(|| match_bucket(multi[index], module));
+            }
+        });
+        slots.into_iter().flat_map(|slot| slot.into_inner().unwrap()).collect()
+    } else {
+        multi.into_iter().flat_map(|bucket| match_bucket(bucket, m)).collect()
+    };
     for (group_si, call_slots, const_slots) in plans {
         let rep = skels[group_si[0]].0;
         let rep_sk = &skels[group_si[0]].1;
@@ -805,45 +897,116 @@ impl Uses {
                 }
             }
         }
+        let funcs: Vec<(FuncId, &Function)> = m.defined_funcs().collect();
+        let nf = funcs.len();
+        let threads = forge_ir::threads::limit().min(nf / 64 + 1);
         let cold_func: Vec<bool> = (0..n)
             .map(|i| {
                 let d = &m.decls.funcs[i];
                 d.cold || d.noreturn || m.bodies[i].as_ref().is_some_and(|b| crate::inline::returns_through_cold(b, &m.decls))
             })
             .collect();
-        for (id, f) in m.defined_funcs() {
-            let cold_caller = cold_func[id.index()];
-            for &b in &f.layout {
-                let insts = f.block_insts(b);
-                // Backends recognize a call immediately followed by a return.
-                // Conservatively keep void returns, which can discard a call result.
-                if let [.., call, ret] = insts
-                    && let InstData::Call { callee, .. } = *f.inst(*call)
-                    && let InstData::Return { args } = *f.inst(*ret)
-                    && (f.list(args).is_empty() || f.inst_results(*call).eq(f.list(args).iter().copied()))
-                    && callee.index() < n
-                {
-                    u.tail_targets.insert(callee.index());
-                }
-                let warm_block = !cold_caller && !f.blocks[b.index()].cold;
-                for &i in insts {
-                    let t = match *f.inst(i) {
-                        InstData::SymbolAddr { sym: Symbol::Func(t), .. } => {
-                            u.referenced.insert(t.index());
-                            t
-                        }
-                        InstData::Call { callee, .. } => {
-                            u.sites[callee.index()] += 1;
-                            if callee == id {
-                                u.calls_self.insert(id.index());
-                            }
-                            callee
-                        }
-                        _ => continue,
-                    };
-                    if warm_block && !cold_func[t.index()] {
-                        u.warm[t.index()] += 1;
+        if threads <= 1 {
+            for &(id, f) in &funcs {
+                let cold_caller = cold_func[id.index()];
+                for &b in &f.layout {
+                    let insts = f.block_insts(b);
+                    // Backends recognize a call immediately followed by a return.
+                    // Conservatively keep void returns, which can discard a call result.
+                    if let [.., call, ret] = insts
+                        && let InstData::Call { callee, .. } = *f.inst(*call)
+                        && let InstData::Return { args } = *f.inst(*ret)
+                        && (f.list(args).is_empty() || f.inst_results(*call).eq(f.list(args).iter().copied()))
+                        && callee.index() < n
+                    {
+                        u.tail_targets.insert(callee.index());
                     }
+                    let warm_block = !cold_caller && !f.blocks[b.index()].cold;
+                    for &i in insts {
+                        let t = match *f.inst(i) {
+                            InstData::SymbolAddr { sym: Symbol::Func(t), .. } => {
+                                u.referenced.insert(t.index());
+                                t
+                            }
+                            InstData::Call { callee, .. } => {
+                                u.sites[callee.index()] += 1;
+                                if callee == id {
+                                    u.calls_self.insert(id.index());
+                                }
+                                callee
+                            }
+                            _ => continue,
+                        };
+                        if warm_block && !cold_func[t.index()] {
+                            u.warm[t.index()] += 1;
+                        }
+                    }
+                }
+            }
+        } else {
+            let chunk = nf.div_ceil(threads);
+            let partials: Vec<std::sync::Mutex<Option<(Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>)>>> =
+                (0..threads).map(|_| std::sync::Mutex::new(None)).collect();
+            let next_chunk = AtomicUsize::new(0);
+            let cold_ref = &cold_func;
+            let funcs_ref = &funcs;
+            forge_ir::threads::run(threads, || {
+                loop {
+                    let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if cid >= threads {
+                        break;
+                    }
+                    let start = (cid * chunk).min(nf);
+                    let end = (start + chunk).min(nf);
+                    let mut referenced = Vec::new();
+                    let mut calls = Vec::new();
+                    let mut warm = Vec::new();
+                    let mut calls_self = Vec::new();
+                    let mut tail_targets = Vec::new();
+                    for &(id, f) in &funcs_ref[start..end] {
+                        let cold_caller = cold_ref[id.index()];
+                        for &b in &f.layout {
+                            let insts = f.block_insts(b);
+                            if let [.., call, ret] = insts
+                                && let InstData::Call { callee, .. } = *f.inst(*call)
+                                && let InstData::Return { args } = *f.inst(*ret)
+                                && (f.list(args).is_empty() || f.inst_results(*call).eq(f.list(args).iter().copied()))
+                                && callee.index() < n
+                            {
+                                tail_targets.push(callee.index());
+                            }
+                            let warm_block = !cold_caller && !f.blocks[b.index()].cold;
+                            for &i in insts {
+                                let t = match *f.inst(i) {
+                                    InstData::SymbolAddr { sym: Symbol::Func(t), .. } => {
+                                        referenced.push(t.index());
+                                        t
+                                    }
+                                    InstData::Call { callee, .. } => {
+                                        calls.push(callee.index());
+                                        if callee == id {
+                                            calls_self.push(id.index());
+                                        }
+                                        callee
+                                    }
+                                    _ => continue,
+                                };
+                                if warm_block && !cold_ref[t.index()] {
+                                    warm.push(t.index());
+                                }
+                            }
+                        }
+                    }
+                    *partials[cid].lock().unwrap() = Some((referenced, calls, warm, calls_self, tail_targets));
+                }
+            });
+            for p in partials {
+                if let Some((referenced, calls, warm, calls_self, tail_targets)) = p.into_inner().unwrap() {
+                    for x in referenced { u.referenced.insert(x); }
+                    for x in calls { u.sites[x] += 1; }
+                    for x in warm { u.warm[x] += 1; }
+                    for x in calls_self { u.calls_self.insert(x); }
+                    for x in tail_targets { u.tail_targets.insert(x); }
                 }
             }
         }
@@ -871,7 +1034,7 @@ impl Uses {
 /// cost each call a few instructions, so only functions that nothing warm
 /// calls or names take part: whose direct calls and address uses all sit
 /// in cold blocks or cold functions. Returns whether anything changed.
-fn merge_parameterized(m: &mut Module) -> bool {
+fn merge_parameterized_with_uses(m: &mut Module) -> (bool, Uses) {
     let uses = Uses::new(m);
     let candidates: Vec<_> = m
         .defined_funcs()
@@ -899,7 +1062,7 @@ fn merge_parameterized(m: &mut Module) -> bool {
         })
         .collect();
     if candidates.len() < 2 {
-        return false;
+        return (false, uses);
     }
     let build = |&(id, f, decl): &(FuncId, &Function, &FuncDecl)| (id, Skeleton::build(f, decl, None));
     let threads = forge_ir::threads::limit().min(candidates.len() / 32).max(1);
@@ -1028,16 +1191,19 @@ fn merge_parameterized(m: &mut Module) -> bool {
         groups
     };
     let multi: Vec<_> = buckets.iter().filter(|bucket| bucket.len() > 1).collect();
-    let threads = forge_ir::threads::limit().min(multi.len() / 8).max(1);
+    let threads = forge_ir::threads::limit().min(multi.len()).max(1);
     let groups: Vec<_> = if threads > 1 {
+        let mut order: Vec<usize> = (0..multi.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(multi[i].len()));
         let slots: Vec<_> = (0..multi.len()).map(|_| OnceLock::new()).collect();
         let next = AtomicUsize::new(0);
         let module: &Module = m;
+        let order_ref = &order;
         forge_ir::threads::run(threads, || {
             loop {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some(bucket) = multi.get(index) else { break };
-                slots[index].get_or_init(|| match_bucket(bucket, module));
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&index) = order_ref.get(k) else { break };
+                slots[index].get_or_init(|| match_bucket(multi[index], module));
             }
         });
         slots.into_iter().flat_map(|slot| slot.into_inner().unwrap()).collect()
@@ -1116,7 +1282,7 @@ fn merge_parameterized(m: &mut Module) -> bool {
         thunk.append_inst(b, ret);
         m.define_func(id, thunk);
     }
-    changed
+    (changed, uses)
 }
 
 fn prepare_parameterized(

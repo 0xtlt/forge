@@ -95,6 +95,7 @@ fn make_preheaders(f: &mut Function, cfg: &Cfg, li: &LoopInfo) -> bool {
             layout.push(b);
         }
         f.layout = layout;
+        crate::util::pipe_fast_mark_cfg_dirty();
     }
     created
 }

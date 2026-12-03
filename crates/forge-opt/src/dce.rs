@@ -46,6 +46,9 @@ struct DceScratch {
     live_val: Vec<u64>,
     live_inst: Vec<u64>,
     work: Vec<Value>,
+    unmarked_blocks: Vec<Block>,
+    param_blocks: Vec<Block>,
+    overflow_blocks: Vec<Block>,
 }
 
 thread_local! {
@@ -53,7 +56,15 @@ thread_local! {
 }
 
 fn recycle_scratch(sc: DceScratch) {
-    if sc.arg_heads.capacity() <= 1 << 16 && sc.arg_lists.capacity() <= 1 << 16 && sc.live_val.capacity() <= 1 << 16 && sc.live_inst.capacity() <= 1 << 16 && sc.work.capacity() <= 1 << 16 {
+    if sc.arg_heads.capacity() <= 1 << 16
+        && sc.arg_lists.capacity() <= 1 << 16
+        && sc.live_val.capacity() <= 1 << 16
+        && sc.live_inst.capacity() <= 1 << 16
+        && sc.work.capacity() <= 1 << 16
+        && sc.unmarked_blocks.capacity() <= 1 << 16
+        && sc.param_blocks.capacity() <= 1 << 16
+        && sc.overflow_blocks.capacity() <= 1 << 16
+    {
         let _ = DCE_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
     }
 }
@@ -77,31 +88,71 @@ fn has_bit(v: &[u64], i: usize) -> bool {
     v[i / 64] & (1u64 << (i % 64)) != 0
 }
 
+#[inline]
+fn set_bit(v: &mut [u64], i: usize) {
+    v[i / 64] |= 1u64 << (i % 64);
+}
+
 fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     if f.layout.len() == 1 && matches!(f.block_insts(entry), [t] if f.inst(*t).is_terminator()) {
         return false;
     }
     let mut sc = DCE_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
-    // For marking a live parameter, only the incoming argument lists matter.
-    // Each head is a one-based index so that zero denotes an empty chain.
+    let changed = if crate::util::pipe_operands_resolved(f) || !f.has_aliases() {
+        dce_inner::<true>(f, decls, entry, &mut sc)
+    } else {
+        dce_inner::<false>(f, decls, entry, &mut sc)
+    };
+    recycle_scratch(sc);
+    changed
+}
+
+/// Unified reverse-layout sweep + residual worklist DCE.
+///
+/// Walking `f.layout` and each block's instructions in reverse resolves almost
+/// all def->use chains sequentially in a single pass with zero worklist pushes
+/// or `f.values` definition lookups. Only backedges, out-of-order dominators,
+/// and block-param cycles touch the residual worklist.
+fn dce_inner<const RESOLVED: bool>(
+    f: &mut Function,
+    decls: Option<&ModuleDecls>,
+    entry: Block,
+    sc: &mut DceScratch,
+) -> bool {
     sc.arg_heads.clear();
     sc.arg_lists.clear();
     reset_bits(&mut sc.live_val, f.values.len());
     reset_bits(&mut sc.live_inst, f.insts.len());
     sc.work.clear();
+    sc.unmarked_blocks.clear();
+    sc.param_blocks.clear();
+    sc.overflow_blocks.clear();
 
-    macro_rules! mark {
+    macro_rules! resolve {
         ($v:expr) => {{
-            let v = $v;
+            if RESOLVED { $v } else { f.resolve($v) }
+        }};
+    }
+
+    macro_rules! mark_val {
+        ($v:expr) => {{
+            let v = resolve!($v);
+            set_bit(&mut sc.live_val, v.index());
+        }};
+    }
+
+    macro_rules! mark_work {
+        ($v:expr) => {{
+            let v = resolve!($v);
             if insert_bit(&mut sc.live_val, v.index()) {
                 sc.work.push(v);
             }
         }};
     }
 
-    macro_rules! mark_inst_args {
-        ($i:expr) => {{
+    macro_rules! mark_inst_args_with {
+        ($i:expr, $mark:ident) => {{
             match *f.inst($i) {
                 InstData::Iconst { .. }
                 | InstData::Fconst { .. }
@@ -116,32 +167,32 @@ fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
                 InstData::Unary { arg, .. }
                 | InstData::Load { addr: arg, .. }
                 | InstData::AtomicLoad { addr: arg, .. }
-                | InstData::Splat { arg, .. } => mark!(arg),
+                | InstData::Splat { arg, .. } => $mark!(arg),
                 InstData::Binary { args: [a, b2], .. }
                 | InstData::Icmp { args: [a, b2], .. }
                 | InstData::Fcmp { args: [a, b2], .. }
                 | InstData::Overflow { args: [a, b2], .. }
                 | InstData::Store { value: a, addr: b2, .. }
                 | InstData::AtomicStore { value: a, addr: b2, .. } => {
-                    mark!(a);
-                    mark!(b2);
+                    $mark!(a);
+                    $mark!(b2);
                 }
                 InstData::Select { cond, args: [a, b2] } => {
-                    mark!(cond);
-                    mark!(a);
-                    mark!(b2);
+                    $mark!(cond);
+                    $mark!(a);
+                    $mark!(b2);
                 }
                 InstData::Call { args, .. } => {
                     for &a in f.list(args) {
-                        mark!(a);
+                        $mark!(a);
                     }
                 }
-                _ => f.for_each_arg($i, |a| mark!(a)),
+                _ => f.for_each_arg($i, |a| $mark!(a)),
             }
         }};
     }
 
-    macro_rules! record_dest {
+    macro_rules! record_and_mark_dest {
         ($dest:expr) => {{
             let dest = $dest;
             if !dest.args.is_empty() {
@@ -151,149 +202,262 @@ fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
                 let head = &mut sc.arg_heads[dest.block.index()];
                 sc.arg_lists.push((dest.args, *head));
                 *head = sc.arg_lists.len();
+                let params = &f.blocks[dest.block.index()].params;
+                let args = f.list(dest.args);
+                for (&p, &a) in params.iter().zip(args.iter()) {
+                    if has_bit(&sc.live_val, p.index()) {
+                        mark_val!(a);
+                    }
+                }
             }
         }};
     }
 
     let mut num_insts = 0usize;
     let mut live_inst_count = 0usize;
-    let mut has_overflow = false;
-    let mut has_params = false;
-    for &b in &f.layout {
+
+    // Pass 1: reverse sweep over `f.layout` and each block's instructions.
+    for bi in (0..f.layout.len()).rev() {
+        let b = f.layout[bi];
         let block = &f.blocks[b.index()];
-        num_insts += block.insts.len();
-        has_params |= b != entry && !block.params.is_empty();
-        let Some((&last, body)) = block.insts.split_last() else { continue };
-        for &i in body {
-            match *f.inst(i) {
-                InstData::Iconst { .. }
-                | InstData::Fconst { .. }
-                | InstData::Vconst { .. }
-                | InstData::Binary { .. }
-                | InstData::Unary { .. }
-                | InstData::Icmp { .. }
-                | InstData::Fcmp { .. }
-                | InstData::Select { .. }
-                | InstData::StackAddr { .. }
-                | InstData::SymbolAddr { .. }
-                | InstData::TlsAddr { .. } => {}
-                InstData::Load { flags, .. } if !flags.contains(MemFlags::VOLATILE) => {}
-                InstData::Overflow { .. } => has_overflow = true,
-                ref d if d.is_removable_if_unused() => {}
-                _ => {
-                    if !reader_call(f, decls, b, i) {
-                        if insert_bit(&mut sc.live_inst, i.index()) {
-                            live_inst_count += 1;
-                        }
-                        mark_inst_args!(i);
-                    }
-                }
-            }
+        let n_insts = block.insts.len();
+        num_insts += n_insts;
+        if b != entry && !block.params.is_empty() {
+            sc.param_blocks.push(b);
         }
-        let ld = f.inst(last);
-        match *ld {
+        if n_insts == 0 {
+            continue;
+        }
+        let mut block_unmarked = false;
+        let mut block_overflow = false;
+        let last = block.insts[n_insts - 1];
+        let mut is_invoke = false;
+        match *f.inst(last) {
             InstData::Jump { dest } => {
-                if insert_bit(&mut sc.live_inst, last.index()) {
-                    live_inst_count += 1;
-                }
-                record_dest!(dest);
+                set_bit(&mut sc.live_inst, last.index());
+                live_inst_count += 1;
+                record_and_mark_dest!(dest);
             }
             InstData::Brif { cond, then_dest, else_dest } => {
-                if insert_bit(&mut sc.live_inst, last.index()) {
-                    live_inst_count += 1;
-                }
-                record_dest!(then_dest);
-                record_dest!(else_dest);
-                mark!(cond);
+                set_bit(&mut sc.live_inst, last.index());
+                live_inst_count += 1;
+                record_and_mark_dest!(then_dest);
+                record_and_mark_dest!(else_dest);
+                mark_val!(cond);
             }
             InstData::Invoke { normal, unwind, .. } => {
-                if insert_bit(&mut sc.live_inst, last.index()) {
-                    live_inst_count += 1;
-                }
-                record_dest!(normal);
-                record_dest!(unwind);
+                is_invoke = true;
+                set_bit(&mut sc.live_inst, last.index());
+                live_inst_count += 1;
+                record_and_mark_dest!(normal);
+                record_and_mark_dest!(unwind);
             }
             InstData::Switch { arg, table } => {
-                if insert_bit(&mut sc.live_inst, last.index()) {
-                    live_inst_count += 1;
-                }
+                set_bit(&mut sc.live_inst, last.index());
+                live_inst_count += 1;
                 let sw = &f.switches[table.index()];
                 for &(_, bc) in &sw.cases {
-                    record_dest!(bc);
+                    record_and_mark_dest!(bc);
                 }
-                record_dest!(sw.default);
-                mark!(arg);
+                record_and_mark_dest!(sw.default);
+                mark_val!(arg);
             }
             InstData::Return { args } => {
-                if insert_bit(&mut sc.live_inst, last.index()) {
-                    live_inst_count += 1;
-                }
+                set_bit(&mut sc.live_inst, last.index());
+                live_inst_count += 1;
                 for &v in f.list(args) {
-                    mark!(v);
+                    mark_val!(v);
                 }
             }
             InstData::Trap { .. } => {
-                if insert_bit(&mut sc.live_inst, last.index()) {
+                set_bit(&mut sc.live_inst, last.index());
+                live_inst_count += 1;
+            }
+            ref d => {
+                let res = f.results[last.index()];
+                let res_live = if res.len == 1 {
+                    has_bit(&sc.live_val, res.first as usize)
+                } else if res.len == 0 {
+                    false
+                } else {
+                    (res.first..res.first + res.len as u32).any(|v| has_bit(&sc.live_val, v as usize))
+                };
+                if matches!(d, InstData::Overflow { .. }) {
+                    block_overflow = true;
+                }
+                if res_live || !(d.is_removable_if_unused() || reader_call(f, decls, b, last)) {
+                    set_bit(&mut sc.live_inst, last.index());
                     live_inst_count += 1;
+                    mark_inst_args_with!(last, mark_val);
+                } else {
+                    block_unmarked = true;
                 }
             }
-            _ => {
-                if ld.is_removable_if_unused() {
-                    has_overflow |= matches!(ld, InstData::Overflow { .. });
-                } else if !reader_call(f, decls, b, last) {
-                    if insert_bit(&mut sc.live_inst, last.index()) {
-                        live_inst_count += 1;
+        }
+
+        let body_len = n_insts - 1;
+        let insts_slice = &f.blocks[b.index()].insts[..body_len];
+        for k in (0..body_len).rev() {
+            let i = insts_slice[k];
+            let res = f.results[i.index()];
+            let res_live = if res.len == 1 {
+                has_bit(&sc.live_val, res.first as usize)
+            } else if res.len == 0 {
+                false
+            } else {
+                (res.first..res.first + res.len as u32).any(|v| has_bit(&sc.live_val, v as usize))
+            };
+            if res_live {
+                set_bit(&mut sc.live_inst, i.index());
+                live_inst_count += 1;
+                if matches!(*f.inst(i), InstData::Overflow { .. }) {
+                    block_overflow = true;
+                }
+                mark_inst_args_with!(i, mark_val);
+            } else {
+                let removable = match *f.inst(i) {
+                    InstData::Iconst { .. }
+                    | InstData::Fconst { .. }
+                    | InstData::Vconst { .. }
+                    | InstData::Binary { .. }
+                    | InstData::Unary { .. }
+                    | InstData::Icmp { .. }
+                    | InstData::Fcmp { .. }
+                    | InstData::Select { .. }
+                    | InstData::StackAddr { .. }
+                    | InstData::SymbolAddr { .. }
+                    | InstData::TlsAddr { .. } => true,
+                    InstData::Overflow { .. } => {
+                        block_overflow = true;
+                        true
                     }
-                    mark_inst_args!(last);
+                    InstData::Load { flags, .. } => !flags.contains(MemFlags::VOLATILE),
+                    ref d if d.is_removable_if_unused() => true,
+                    _ => !(is_invoke && k + 1 == body_len) && reader_call(f, decls, b, i),
+                };
+                if removable {
+                    block_unmarked = true;
+                } else {
+                    set_bit(&mut sc.live_inst, i.index());
+                    live_inst_count += 1;
+                    mark_inst_args_with!(i, mark_val);
+                }
+            }
+        }
+
+        if block_unmarked {
+            sc.unmarked_blocks.push(b);
+        }
+        if block_overflow {
+            sc.overflow_blocks.push(b);
+        }
+    }
+
+    // Fast exit: every instruction and block param is already live, and no
+    // overflow flag could be dead.
+    let all_params_live = sc.param_blocks.iter().all(|&b| {
+        f.blocks[b.index()].params.iter().all(|p| has_bit(&sc.live_val, p.index()))
+    });
+    if live_inst_count == num_insts && sc.overflow_blocks.is_empty() && all_params_live {
+        return false;
+    }
+
+    // Seed residual worklist from live non-entry block params (catches backedges
+    // and out-of-order predecessors into `b`).
+    if !sc.param_blocks.is_empty() && !sc.arg_heads.is_empty() {
+        for pi in 0..sc.param_blocks.len() {
+            let b = sc.param_blocks[pi];
+            let head = sc.arg_heads[b.index()];
+            if head == 0 {
+                continue;
+            }
+            for (idx, &p) in f.blocks[b.index()].params.iter().enumerate() {
+                if has_bit(&sc.live_val, p.index()) {
+                    let mut cursor = head;
+                    while cursor != 0 {
+                        let (args, next) = sc.arg_lists[cursor - 1];
+                        if let Some(&a) = f.list(args).get(idx) {
+                            mark_work!(a);
+                        }
+                        cursor = next;
+                    }
                 }
             }
         }
     }
+
+    // Revive any unmarked instruction whose result became live from an earlier
+    // block in `f.layout` (out-of-order dominator) or from the param seed above.
+    if !sc.unmarked_blocks.is_empty() {
+        for ui in 0..sc.unmarked_blocks.len() {
+            let b = sc.unmarked_blocks[ui];
+            let insts = &f.blocks[b.index()].insts;
+            for &i in insts.iter().rev() {
+                if has_bit(&sc.live_inst, i.index()) {
+                    continue;
+                }
+                let res = f.results[i.index()];
+                let res_live = if res.len == 1 {
+                    has_bit(&sc.live_val, res.first as usize)
+                } else if res.len == 0 {
+                    false
+                } else {
+                    (res.first..res.first + res.len as u32).any(|v| has_bit(&sc.live_val, v as usize))
+                };
+                if res_live {
+                    set_bit(&mut sc.live_inst, i.index());
+                    live_inst_count += 1;
+                    mark_inst_args_with!(i, mark_work);
+                }
+            }
+        }
+    }
+
+    // Drain residual worklist (only values newly marked after Pass 1).
     while let Some(v) = sc.work.pop() {
         match f.values[v.index()].def {
             ValueDef::Result(i, _) => {
                 if insert_bit(&mut sc.live_inst, i.index()) {
                     live_inst_count += 1;
-                    mark_inst_args!(i);
+                    mark_inst_args_with!(i, mark_work);
                 }
             }
             ValueDef::Param(b, idx) => {
-                let mut cursor = sc.arg_heads.get(b.index()).copied().unwrap_or(0);
-                while cursor != 0 {
-                    let (args, next) = sc.arg_lists[cursor - 1];
-                    if let Some(&a) = f.list(args).get(idx as usize) {
-                        mark!(a);
+                if b != entry {
+                    let mut cursor = sc.arg_heads.get(b.index()).copied().unwrap_or(0);
+                    while cursor != 0 {
+                        let (args, next) = sc.arg_lists[cursor - 1];
+                        if let Some(&a) = f.list(args).get(idx as usize) {
+                            mark_work!(a);
+                        }
+                        cursor = next;
                     }
-                    cursor = next;
                 }
             }
-            ValueDef::Alias(t) => mark!(t),
+            ValueDef::Alias(t) => mark_work!(t),
         }
     }
 
-    // All marked instructions are placed (a root or the definition of a
-    // live operand), and each placed instruction occurs exactly once.
     let remove_insts = live_inst_count != num_insts;
-    if !remove_insts && !has_overflow && !has_params {
-        recycle_scratch(sc);
+    let has_dead_params = sc.param_blocks.iter().any(|&b| {
+        f.blocks[b.index()].params.iter().any(|p| !has_bit(&sc.live_val, p.index()))
+    });
+    if !remove_insts && sc.overflow_blocks.is_empty() && !has_dead_params {
         return false;
     }
 
-    // Only a parameter deletion needs the terminators and edge indices.
-    // The sweep changes arguments but keeps every terminator and destination.
-    let mut incoming = None;
     let mut changed = false;
-    let mut replaced = false;
-    for bi in 0..f.layout.len() {
-        let b = f.layout[bi];
-        if remove_insts {
+    if remove_insts {
+        for &b in &sc.unmarked_blocks {
             let insts = &mut f.blocks[b.index()].insts;
             let n = insts.len();
             insts.retain(|i| has_bit(&sc.live_inst, i.index()));
             changed |= insts.len() != n;
         }
-        // Overflow ops whose flag is dead become plain arithmetic.
-        if has_overflow {
+    }
+    let mut replaced = false;
+    if !sc.overflow_blocks.is_empty() {
+        for &b in &sc.overflow_blocks {
             for k in 0..f.blocks[b.index()].insts.len() {
                 let i = f.blocks[b.index()].insts[k];
                 if let InstData::Overflow { op, args } = *f.inst(i)
@@ -312,7 +476,10 @@ fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
                 }
             }
         }
-        if b != entry {
+    }
+    if has_dead_params {
+        let mut incoming = None;
+        for &b in &sc.param_blocks {
             let params = &f.blocks[b.index()].params;
             if params.iter().any(|p| !has_bit(&sc.live_val, p.index())) {
                 let keep: SmallVec<[bool; 8]> = params.iter().map(|p| has_bit(&sc.live_val, p.index())).collect();
@@ -322,7 +489,6 @@ fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
             }
         }
     }
-    recycle_scratch(sc);
     if replaced {
         resolve_aliases(f);
     }

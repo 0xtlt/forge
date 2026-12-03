@@ -693,24 +693,79 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let mut succ: Vec<Vec<FuncId>> = vec![Vec::new(); nf];
     let mut call_sites = vec![0u32; nf];
     let mut addr_taken = BitSet::new(nf);
-    for id in 0..nf {
-        match m.bodies[id].as_mut() {
-            Some(f) => devirtualize(f, &m.decls),
-            None => continue,
-        }
-        let f = m.bodies[id].as_ref().unwrap();
-        for (_, i) in f.layout_insts() {
-            match f.inst(i) {
-                InstData::Call { callee, .. } => {
-                    call_sites[callee.index()] += 1;
-                    if m.bodies[callee.index()].is_some() && !succ[id].contains(callee) {
-                        succ[id].push(*callee);
+    {
+        let defined_count = m.bodies.iter().filter(|b| b.is_some()).count();
+        let scan_threads = forge_ir::threads::limit().min(defined_count / 32 + 1);
+        let decls = &m.decls;
+        if scan_threads <= 1 {
+            for id in 0..nf {
+                match m.bodies[id].as_mut() {
+                    Some(f) => devirtualize(f, decls),
+                    None => continue,
+                }
+                let f = m.bodies[id].as_ref().unwrap();
+                for (_, i) in f.layout_insts() {
+                    match f.inst(i) {
+                        InstData::Call { callee, .. } => {
+                            call_sites[callee.index()] += 1;
+                            if m.bodies[callee.index()].is_some() && !succ[id].contains(callee) {
+                                succ[id].push(*callee);
+                            }
+                        }
+                        InstData::SymbolAddr { sym: Symbol::Func(g), .. } => {
+                            addr_taken.insert(g.index());
+                        }
+                        _ => {}
                     }
                 }
-                InstData::SymbolAddr { sym: Symbol::Func(g), .. } => {
-                    addr_taken.insert(g.index());
+            }
+        } else {
+            let has_body: Vec<bool> = m.bodies.iter().map(Option::is_some).collect();
+            let slots: Vec<Mutex<Option<(usize, &mut Function)>>> = m
+                .bodies
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(id, b)| b.as_mut().map(|f| Mutex::new(Some((id, f)))))
+                .collect();
+            let ns = slots.len();
+            let results: Vec<Mutex<Option<(usize, Vec<FuncId>, Vec<FuncId>, Vec<usize>)>>> =
+                (0..ns).map(|_| Mutex::new(None)).collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            forge_ir::threads::run(scan_threads, || {
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(slot) = slots.get(k) else { break };
+                    let (id, f) = slot.lock().unwrap().take().unwrap();
+                    devirtualize(f, decls);
+                    let mut f_succ: Vec<FuncId> = Vec::new();
+                    let mut f_calls: Vec<FuncId> = Vec::new();
+                    let mut f_addr: Vec<usize> = Vec::new();
+                    for (_, i) in f.layout_insts() {
+                        match *f.inst(i) {
+                            InstData::Call { callee, .. } => {
+                                f_calls.push(callee);
+                                if has_body[callee.index()] && !f_succ.contains(&callee) {
+                                    f_succ.push(callee);
+                                }
+                            }
+                            InstData::SymbolAddr { sym: Symbol::Func(g), .. } => {
+                                f_addr.push(g.index());
+                            }
+                            _ => {}
+                        }
+                    }
+                    *results[k].lock().unwrap() = Some((id, f_succ, f_calls, f_addr));
                 }
-                _ => {}
+            });
+            for r in results {
+                let (id, f_succ, f_calls, f_addr) = r.into_inner().unwrap().unwrap();
+                succ[id] = f_succ;
+                for c in f_calls {
+                    call_sites[c.index()] += 1;
+                }
+                for a in f_addr {
+                    addr_taken.insert(a);
+                }
             }
         }
     }
@@ -798,27 +853,71 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     // forwarding wrappers (e.g. trait adapters called in a loop).
     let mut loop_called = BitSet::new(nf);
     if level >= OptLevel::O3 {
-        for f in 0..nf {
-            if unreferenced.contains(f) {
-                continue;
-            }
-            let Some(body) = m.bodies[f].as_ref() else { continue };
-            if !crate::util::may_have_loops(body) {
-                continue;
-            }
-            let ana = crate::util::analyses_loops(body);
-            let li = ana.li();
-            if li.loops.is_empty() {
-                continue;
-            }
-            for &b in &body.layout {
-                if li.loop_depth(b) == 0 {
+        // Only functions that call at least one defined callee and can contain
+        // a loop can contribute to `loop_called` (queried only on defined funcs).
+        let loop_cands: Vec<usize> = (0..nf)
+            .filter(|&f| {
+                !unreferenced.contains(f)
+                    && !succ[f].is_empty()
+                    && m.bodies[f].as_ref().is_some_and(crate::util::may_have_loops)
+            })
+            .collect();
+        let lc_threads = forge_ir::threads::limit().min(loop_cands.len() / 16 + 1);
+        if lc_threads <= 1 {
+            for f in loop_cands {
+                let body = m.bodies[f].as_ref().unwrap();
+                let ana = crate::util::analyses_loops(body);
+                let li = ana.li();
+                if li.loops.is_empty() {
                     continue;
                 }
-                for &i in body.block_insts(b) {
-                    if let InstData::Call { callee, .. } = *body.inst(i) {
-                        loop_called.insert(callee.index());
+                for &b in &body.layout {
+                    if li.loop_depth(b) == 0 {
+                        continue;
                     }
+                    for &i in body.block_insts(b) {
+                        if let InstData::Call { callee, .. } = *body.inst(i) {
+                            loop_called.insert(callee.index());
+                        }
+                    }
+                }
+            }
+        } else {
+            let nc = loop_cands.len();
+            let slots: Vec<Mutex<SmallVec<[usize; 8]>>> = (0..nc).map(|_| Mutex::new(SmallVec::new())).collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let bodies_ref = &m.bodies;
+            forge_ir::threads::run(lc_threads, || {
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if k >= nc {
+                        break;
+                    }
+                    let body = bodies_ref[loop_cands[k]].as_ref().unwrap();
+                    let ana = crate::util::analyses_loops(body);
+                    let li = ana.li();
+                    if li.loops.is_empty() {
+                        continue;
+                    }
+                    let mut hit: SmallVec<[usize; 8]> = SmallVec::new();
+                    for &b in &body.layout {
+                        if li.loop_depth(b) == 0 {
+                            continue;
+                        }
+                        for &i in body.block_insts(b) {
+                            if let InstData::Call { callee, .. } = *body.inst(i) {
+                                hit.push(callee.index());
+                            }
+                        }
+                    }
+                    if !hit.is_empty() {
+                        *slots[k].lock().unwrap() = hit;
+                    }
+                }
+            });
+            for s in slots {
+                for g in s.into_inner().unwrap() {
+                    loop_called.insert(g);
                 }
             }
         }
@@ -3244,54 +3343,73 @@ fn inline_call_ex(
             let ni = Inst::new(f.results.len());
             let results = callee.results[ci.index()];
             f.results.push(Results { first: f.values.len() as u32, len: results.len });
-            for k in 0..results.len {
-                let r = Value(results.first + u32::from(k));
-                vmap[r.index()] = f.make_value(callee.value_type(r), ValueDef::Result(ni, k));
+            if results.len == 1 {
+                let r = Value(results.first);
+                vmap[r.index()] = f.make_value(callee.value_type(r), ValueDef::Result(ni, 0));
+            } else {
+                for k in 0..results.len {
+                    let r = Value(results.first + u32::from(k));
+                    vmap[r.index()] = f.make_value(callee.value_type(r), ValueDef::Result(ni, k));
+                }
             }
         }
     }
-    // Pass 2: remap operands.
-    let mv = |v: Value| -> Value {
-        let r = vmap[callee.resolve(v).index()];
-        debug_assert!(r.is_valid(), "inline: unmapped value {v} in {}", callee.name);
-        r
-    };
-    let mut buf: SmallVec<[Value; 8]> = SmallVec::new();
-    for &ci in cloned_blocks().flat_map(|cb| callee.block_insts(cb)) {
-        let list = |f: &mut Function, l: ValueList, buf: &mut SmallVec<[Value; 8]>| -> ValueList {
-            buf.clear();
-            buf.extend(callee.list(l).iter().map(|&v| mv(v)));
-            f.make_list(buf)
+    // Pass 2: remap operands directly into `f.pool` (specializing on whether
+    // `callee` has aliases so compacted callees skip `callee.resolve`).
+    #[inline(always)]
+    fn remap_cloned_inst<const HAS_ALIASES: bool>(
+        f: &mut Function,
+        callee: &Function,
+        ci: Inst,
+        bmap: &[Block],
+        vmap: &[Value],
+        smap: &[StackSlot],
+        sigmap: &[SigRef],
+        cont: Block,
+    ) -> InstData {
+        let mv = |v: Value| -> Value {
+            let src = if HAS_ALIASES { callee.resolve(v) } else { v };
+            let r = vmap[src.index()];
+            debug_assert!(r.is_valid(), "inline: unmapped value {v} in {}", callee.name);
+            r
         };
-        let d = match *callee.inst(ci) {
-            InstData::Call { callee: g, args } => InstData::Call { callee: g, args: list(f, args, &mut buf) },
+        let list = |f: &mut Function, l: ValueList| -> ValueList {
+            if l.is_empty() {
+                return ValueList::EMPTY;
+            }
+            let start = f.pool.len() as u32;
+            f.pool.extend(callee.list(l).iter().map(|&v| mv(v)));
+            ValueList { start, len: l.len }
+        };
+        match *callee.inst(ci) {
+            InstData::Call { callee: g, args } => InstData::Call { callee: g, args: list(f, args) },
             InstData::CallIndirect { sig, callee: c, args } => {
-                InstData::CallIndirect { sig: sigmap[sig.index()], callee: mv(c), args: list(f, args, &mut buf) }
+                InstData::CallIndirect { sig: sigmap[sig.index()], callee: mv(c), args: list(f, args) }
             }
             InstData::Jump { dest } => {
-                InstData::Jump { dest: BlockCall { block: bmap[dest.block.index()], args: list(f, dest.args, &mut buf) } }
+                InstData::Jump { dest: BlockCall { block: bmap[dest.block.index()], args: list(f, dest.args) } }
             }
             InstData::Brif { cond, then_dest, else_dest } => InstData::Brif {
                 cond: mv(cond),
-                then_dest: BlockCall { block: bmap[then_dest.block.index()], args: list(f, then_dest.args, &mut buf) },
-                else_dest: BlockCall { block: bmap[else_dest.block.index()], args: list(f, else_dest.args, &mut buf) },
+                then_dest: BlockCall { block: bmap[then_dest.block.index()], args: list(f, then_dest.args) },
+                else_dest: BlockCall { block: bmap[else_dest.block.index()], args: list(f, else_dest.args) },
             },
             InstData::Switch { arg, table } => {
                 let t = &callee.switches[table.index()];
                 let mut cases = Vec::with_capacity(t.cases.len());
                 for &(v, bc) in &t.cases {
-                    cases.push((v, BlockCall { block: bmap[bc.block.index()], args: list(f, bc.args, &mut buf) }));
+                    cases.push((v, BlockCall { block: bmap[bc.block.index()], args: list(f, bc.args) }));
                 }
-                let default = BlockCall { block: bmap[t.default.block.index()], args: list(f, t.default.args, &mut buf) };
+                let default = BlockCall { block: bmap[t.default.block.index()], args: list(f, t.default.args) };
                 let table = f.create_switch(SwitchData { cases, default });
                 InstData::Switch { arg: mv(arg), table }
             }
             InstData::Return { args } => {
-                InstData::Jump { dest: BlockCall { block: cont, args: list(f, args, &mut buf) } }
+                InstData::Jump { dest: BlockCall { block: cont, args: list(f, args) } }
             }
             InstData::Invoke { normal, unwind, catch } => InstData::Invoke {
-                normal: BlockCall { block: bmap[normal.block.index()], args: list(f, normal.args, &mut buf) },
-                unwind: BlockCall { block: bmap[unwind.block.index()], args: list(f, unwind.args, &mut buf) },
+                normal: BlockCall { block: bmap[normal.block.index()], args: list(f, normal.args) },
+                unwind: BlockCall { block: bmap[unwind.block.index()], args: list(f, unwind.args) },
                 catch,
             },
             InstData::StackAddr { slot, offset } => InstData::StackAddr { slot: smap[slot.index()], offset },
@@ -3305,8 +3423,18 @@ fn inline_call_ex(
                 remap_fixed(&mut d, &mv);
                 d
             }
-        };
-        f.insts.push(d);
+        }
+    }
+    if callee.has_aliases() {
+        for &ci in cloned_blocks().flat_map(|cb| callee.block_insts(cb)) {
+            let d = remap_cloned_inst::<true>(f, callee, ci, &bmap, &vmap, &smap, &sigmap, cont);
+            f.insts.push(d);
+        }
+    } else {
+        for &ci in cloned_blocks().flat_map(|cb| callee.block_insts(cb)) {
+            let d = remap_cloned_inst::<false>(f, callee, ci, &bmap, &vmap, &smap, &sigmap, cont);
+            f.insts.push(d);
+        }
     }
     // Enter the inlined body.
     let entry_call = f.block_call(bmap[centry.index()], &[]);
@@ -3477,22 +3605,108 @@ fn reachable(m: &Module) -> (BitSet, BitSet) {
             work_d.push(i);
         }
     }
+    // Parallel pre-extraction of per-function symbol references when the module
+    // is large enough; the BFS itself then only touches compact adjacency lists.
+    let threads = forge_ir::threads::limit().min(nf / 64 + 1);
+    let body_refs: Option<Vec<(SmallVec<[u32; 8]>, SmallVec<[u32; 4]>)>> = if threads > 1 && nf >= 128 {
+        let mut live_ids: Vec<usize> = Vec::with_capacity(nf);
+        for (i, b) in m.bodies.iter().enumerate() {
+            if b.is_some() {
+                live_ids.push(i);
+            }
+        }
+        let nl = live_ids.len();
+        if nl >= 128 {
+            let eff_threads = threads.min(nl / 32 + 1);
+            if eff_threads > 1 {
+                let mut refs: Vec<(SmallVec<[u32; 8]>, SmallVec<[u32; 4]>)> =
+                    vec![(SmallVec::new(), SmallVec::new()); nf];
+                let slots: Vec<Mutex<Vec<(usize, SmallVec<[u32; 8]>, SmallVec<[u32; 4]>)>>> =
+                    (0..eff_threads).map(|_| Mutex::new(Vec::new())).collect();
+                let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+                let chunk = nl.div_ceil(eff_threads);
+                let bodies = &m.bodies;
+                let live_ids_ref = &live_ids;
+                forge_ir::threads::run(eff_threads, || {
+                    loop {
+                        let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+                        if cid >= eff_threads {
+                            break;
+                        }
+                        let start = (cid * chunk).min(nl);
+                        let end = (start + chunk).min(nl);
+                        let mut local = Vec::with_capacity(end - start);
+                        for &fi in &live_ids_ref[start..end] {
+                            let f = bodies[fi].as_ref().unwrap();
+                            let mut frefs = SmallVec::<[u32; 8]>::new();
+                            let mut drefs = SmallVec::<[u32; 4]>::new();
+                            for &b in &f.layout {
+                                for &inst in &f.blocks[b.index()].insts {
+                                    match f.insts[inst.index()] {
+                                        InstData::Call { callee: g, .. }
+                                        | InstData::SymbolAddr { sym: Symbol::Func(g), .. } => {
+                                            frefs.push(g.0);
+                                        }
+                                        InstData::SymbolAddr { sym: Symbol::Data(d), .. }
+                                        | InstData::TlsAddr { data: d } => {
+                                            drefs.push(d.0);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            if !frefs.is_empty() || !drefs.is_empty() {
+                                local.push((fi, frefs, drefs));
+                            }
+                        }
+                        *slots[cid].lock().unwrap() = local;
+                    }
+                });
+                for s in slots {
+                    for (fi, frefs, drefs) in s.into_inner().unwrap() {
+                        refs[fi] = (frefs, drefs);
+                    }
+                }
+                Some(refs)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     loop {
         if let Some(i) = work_f.pop() {
-            let Some(f) = m.bodies.get(i).and_then(|b| b.as_ref()) else { continue };
-            for (_, inst) in f.layout_insts() {
-                match f.inst(inst) {
-                    InstData::Call { callee: g, .. } | InstData::SymbolAddr { sym: Symbol::Func(g), .. } => {
-                        if live_f.insert(g.index()) {
-                            work_f.push(g.index());
-                        }
+            if let Some(refs) = &body_refs {
+                let (frefs, drefs) = &refs[i];
+                for &g in frefs {
+                    if live_f.insert(g as usize) {
+                        work_f.push(g as usize);
                     }
-                    InstData::SymbolAddr { sym: Symbol::Data(d), .. } | InstData::TlsAddr { data: d } => {
-                        if live_d.insert(d.index()) {
-                            work_d.push(d.index());
-                        }
+                }
+                for &d in drefs {
+                    if live_d.insert(d as usize) {
+                        work_d.push(d as usize);
                     }
-                    _ => {}
+                }
+            } else {
+                let Some(f) = m.bodies.get(i).and_then(|b| b.as_ref()) else { continue };
+                for (_, inst) in f.layout_insts() {
+                    match f.inst(inst) {
+                        InstData::Call { callee: g, .. } | InstData::SymbolAddr { sym: Symbol::Func(g), .. } => {
+                            if live_f.insert(g.index()) {
+                                work_f.push(g.index());
+                            }
+                        }
+                        InstData::SymbolAddr { sym: Symbol::Data(d), .. } | InstData::TlsAddr { data: d } => {
+                            if live_d.insert(d.index()) {
+                                work_d.push(d.index());
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         } else if let Some(i) = work_d.pop() {

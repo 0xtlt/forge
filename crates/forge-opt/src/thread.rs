@@ -30,6 +30,7 @@ struct ThreadScratch {
     use_block: Vec<u32>,
     incoming: IncomingEdges,
     uses: Vec<u32>,
+    lpos: Vec<u32>,
 }
 
 thread_local! {
@@ -37,7 +38,11 @@ thread_local! {
 }
 
 fn recycle_scratch(scratch: ThreadScratch) {
-    if scratch.use_block.capacity() <= 1 << 16 && scratch.incoming.capacity() <= 1 << 16 && scratch.uses.capacity() <= 1 << 16 {
+    if scratch.use_block.capacity() <= 1 << 16
+        && scratch.incoming.capacity() <= 1 << 16
+        && scratch.uses.capacity() <= 1 << 16
+        && scratch.lpos.capacity() <= 1 << 16
+    {
         let _ = THREAD_SCRATCH.try_with(|s| *s.borrow_mut() = scratch);
     }
 }
@@ -983,12 +988,24 @@ const UNUSED_BLOCK: u32 = u32::MAX;
 fn sink_constants(f: &mut Function, use_block: &mut Vec<u32>) {
     // Per value: the one block using it, `MANY` for several, `UNUSED_BLOCK`.
     const MANY: u32 = u32::MAX - 1;
+    let resolved = crate::util::pipe_operands_resolved(f);
     use_block.clear();
     use_block.resize(f.values.len(), UNUSED_BLOCK);
     let mut consts: SmallVec<[(Block, Inst); 16]> = SmallVec::new();
+    macro_rules! mark_val {
+        ($v:expr, $b:expr) => {{
+            let v = if resolved { $v } else { f.resolve($v) };
+            let u = &mut use_block[v.index()];
+            if *u == UNUSED_BLOCK {
+                *u = $b.0;
+            } else if *u != $b.0 {
+                *u = MANY;
+            }
+        }};
+    }
     for &b in &f.layout {
         for &i in f.block_insts(b) {
-            match f.inst(i) {
+            match *f.inst(i) {
                 InstData::Iconst { .. } | InstData::SymbolAddr { .. } => {
                     consts.push((b, i));
                 }
@@ -1000,14 +1017,46 @@ fn sink_constants(f: &mut Function, use_block: &mut Vec<u32>) {
                 | InstData::LandingPad
                 | InstData::VariadicStart
                 | InstData::Fence { .. } => {}
+                InstData::Unary { arg, .. }
+                | InstData::Load { addr: arg, .. }
+                | InstData::AtomicLoad { addr: arg, .. }
+                | InstData::Splat { arg, .. } => mark_val!(arg, b),
+                InstData::Binary { args: [a, b2], .. }
+                | InstData::Icmp { args: [a, b2], .. }
+                | InstData::Fcmp { args: [a, b2], .. }
+                | InstData::Overflow { args: [a, b2], .. }
+                | InstData::Store { value: a, addr: b2, .. }
+                | InstData::AtomicStore { value: a, addr: b2, .. } => {
+                    mark_val!(a, b);
+                    mark_val!(b2, b);
+                }
+                InstData::Select { cond, args: [a, b2] } => {
+                    mark_val!(cond, b);
+                    mark_val!(a, b);
+                    mark_val!(b2, b);
+                }
+                InstData::Call { args, .. } | InstData::Return { args } => {
+                    for &v in f.list(args) {
+                        mark_val!(v, b);
+                    }
+                }
+                InstData::Jump { dest } => {
+                    for &v in f.list(dest.args) {
+                        mark_val!(v, b);
+                    }
+                }
+                InstData::Brif { cond, then_dest, else_dest } => {
+                    mark_val!(cond, b);
+                    for &v in f.list(then_dest.args) {
+                        mark_val!(v, b);
+                    }
+                    for &v in f.list(else_dest.args) {
+                        mark_val!(v, b);
+                    }
+                }
                 _ => {
                     f.for_each_arg(i, |v| {
-                        let u = &mut use_block[f.resolve(v).index()];
-                        if *u == UNUSED_BLOCK {
-                            *u = b.0;
-                        } else if *u != b.0 {
-                            *u = MANY;
-                        }
+                        mark_val!(v, b);
                     });
                 }
             }
@@ -1280,13 +1329,18 @@ pub fn jump_thread(f: &mut Function) -> bool {
     }
     let mut changed = false;
     let mut skip = BitSet::new(f.blocks.len());
-    let mut analyses: Option<ThreadAnalyses> = None;
+    let mut analyses: Option<std::rc::Rc<crate::util::Analyses>> = None;
+    let mut incoming = THREAD_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().incoming)).unwrap_or_default();
+    let mut incoming_valid = false;
     for _ in 0..MAX_ROUNDS {
-        match thread_one(f, &mut skip, &mut analyses) {
+        match thread_one(f, &mut skip, &mut analyses, &mut incoming, &mut incoming_valid) {
             Some(true) => changed = true,
             Some(false) => continue,
             None => break,
         }
+    }
+    if incoming.capacity() <= 1 << 16 {
+        let _ = THREAD_SCRATCH.try_with(|s| s.borrow_mut().incoming = incoming);
     }
     if changed {
         remove_unreachable_blocks(f);
@@ -1481,10 +1535,6 @@ fn lift_constants(f: &mut Function, b: Block, entry: Block) -> bool {
 
 /// Returns `Some(true)` if a block was threaded, `Some(false)` if a
 /// candidate was rejected (marked in `skip`), `None` if nothing is left.
-/// CFG, dominator tree and incoming edges of the function, handed from one
-/// [`thread_one`] round to the next when the round left the function as it
-/// was (it only ruled a candidate out).
-type ThreadAnalyses = (std::rc::Rc<crate::util::Analyses>, IncomingEdges);
 
 #[derive(Clone, Copy)]
 enum EdgeTest {
@@ -1629,10 +1679,16 @@ fn thread_target(f: &Function, b: Block, term: Inst, body: &[Inst], cond: Value,
     }
 }
 
-fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadAnalyses>) -> Option<bool> {
+fn thread_one(
+    f: &mut Function,
+    skip: &mut BitSet,
+    analyses: &mut Option<std::rc::Rc<crate::util::Analyses>>,
+    incoming: &mut IncomingEdges,
+    incoming_valid: &mut bool,
+) -> Option<bool> {
     let entry = f.entry_block()?;
     if analyses.is_none() {
-        let mut any_cand = false;
+        let mut cands: SmallVec<[Block; 8]> = SmallVec::new();
         for &b in &f.layout {
             if b == entry || skip.contains(b.index()) || f.blocks[b.index()].params.is_empty() {
                 continue;
@@ -1645,15 +1701,56 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
             if matches!(*f.inst(term), InstData::Brif { .. } | InstData::Switch { .. })
                 && body.iter().all(|&i| f.inst(i).is_pure())
             {
-                any_cand = true;
-                break;
+                cands.push(b);
             }
         }
-        if !any_cand {
+        if cands.is_empty() {
+            return None;
+        }
+        if !*incoming_valid {
+            incoming_edges_into(f, incoming);
+            *incoming_valid = true;
+        }
+        // Pre-screen candidates using only `incoming` before paying for DomTree:
+        // blocks whose incoming edges never evaluate the branch or expose a
+        // guard test can be skipped immediately.
+        let mut any_viable = false;
+        for &b in &cands {
+            let insts = f.block_insts(b);
+            let (&term, body) = insts.split_last().unwrap();
+            let (is_brif, cond) = match *f.inst(term) {
+                InstData::Brif { cond, .. } => (true, cond),
+                InstData::Switch { arg, .. } => (false, arg),
+                _ => continue,
+            };
+            let mut viable = false;
+            for &(pt, e) in &incoming[b.index()] {
+                if e == 1 && matches!(f.inst(pt), InstData::Invoke { .. }) {
+                    continue;
+                }
+                let args = f.list(edge(f, pt, e as usize).args);
+                if thread_target(f, b, term, body, cond, args).is_some()
+                    || (is_brif && incoming_test(f, b, body, cond, args).is_some())
+                {
+                    viable = true;
+                    break;
+                }
+            }
+            if viable {
+                any_viable = true;
+            } else {
+                skip.insert(b.index());
+            }
+        }
+        if !any_viable {
             return None;
         }
     }
-    let (ana, incoming) = analyses.take().unwrap_or_else(|| (crate::util::analyses_dom(f), incoming_edges(f)));
+    if !*incoming_valid {
+        incoming_edges_into(f, incoming);
+        *incoming_valid = true;
+    }
+    let ana = analyses.take().unwrap_or_else(|| crate::util::analyses_dom(f));
     let (cfg, dt) = (&ana.cfg, ana.dt());
     // Find a candidate.
     type TaggedLoads = SmallVec<[(Inst, u32, usize); 4]>;
@@ -1699,7 +1796,7 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
                     return None;
                 }
                 let query = incoming_test(f, b, body, cond, args)?;
-                thread_from_guard(f, &incoming, dt, from?, (pt, e), query)
+                thread_from_guard(f, incoming, dt, from?, (pt, e), query)
             });
             let Some(target) = target else { continue };
             // Args of the target edge must be computable on the threaded edge.
@@ -1771,11 +1868,16 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
             }
         }
         if candidates.len() > 1 {
-            let mut lpos = vec![u32::MAX; f.blocks.len()];
+            let mut lpos = THREAD_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().lpos)).unwrap_or_default();
+            lpos.clear();
+            lpos.resize(f.blocks.len(), u32::MAX);
             for (idx, &lb) in f.layout.iter().enumerate() {
                 lpos[lb.index()] = idx as u32;
             }
             candidates.sort_unstable_by_key(|&(ub, _)| lpos[ub.index()]);
+            if lpos.capacity() <= 1 << 16 {
+                let _ = THREAD_SCRATCH.try_with(|s| s.borrow_mut().lpos = lpos);
+            }
         }
         'uses: for &(ub, ow) in &candidates {
             let mut ub_owned = false;
@@ -1821,7 +1923,7 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
         if !lifted {
             skip.insert(b.index());
         }
-        *analyses = Some((ana, incoming));
+        *analyses = Some(ana);
         return Some(lifted);
     }
     let untouched = outside.is_empty();
@@ -1848,11 +1950,16 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
     // needs[s_block] = params of b used in s's region
     let mut needs: Vec<(Block, SmallVec<[usize; 4]>)> = Vec::new();
     if owners.len() > 1 {
-        let mut lpos = vec![u32::MAX; f.blocks.len()];
+        let mut lpos = THREAD_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().lpos)).unwrap_or_default();
+        lpos.clear();
+        lpos.resize(f.blocks.len(), u32::MAX);
         for (idx, &lb) in f.layout.iter().enumerate() {
             lpos[lb.index()] = idx as u32;
         }
         owners.sort_unstable_by_key(|&(ub, _)| lpos[ub.index()]);
+        if lpos.capacity() <= 1 << 16 {
+            let _ = THREAD_SCRATCH.try_with(|s| s.borrow_mut().lpos = lpos);
+        }
     }
     for &(ub, x) in &owners {
         if !threaded_targets.contains(x.index()) {
@@ -1881,7 +1988,9 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
     if bad {
         skip.insert(b.index());
         if untouched {
-            *analyses = Some((ana, incoming));
+            *analyses = Some(ana);
+        } else {
+            *incoming_valid = false;
         }
         return Some(false);
     }
@@ -1908,14 +2017,14 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
             append_edge_args(f, term, k, &vals);
         }
     }
-    // Rewrite uses inside the successors' regions.
+    // Rewrite uses inside the successors' regions (only blocks in `owners`
+    // actually reference `b`'s params inside `*s`'s dominator subtree).
     for (s, np) in &new_params {
         if np.is_empty() {
             continue;
         }
-        for bi in 0..f.layout.len() {
-            let ub = f.layout[bi];
-            if ub == b || !dt.dominates(*s, ub) {
+        for &(ub, x) in &owners {
+            if x != *s || ub == b {
                 continue;
             }
             for k in 0..f.blocks[ub.index()].insts.len() {
@@ -1971,6 +2080,7 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
             f.blocks[pb.index()].insts.splice(pos..pos, consts);
         }
     }
+    *incoming_valid = false;
     Some(true)
 }
 

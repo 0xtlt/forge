@@ -21,15 +21,17 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // Converting an inner diamond can make the one around it convertible
     // (`if x == y { if z ^ x { c } else { b } } else { a }`).
     let mut a = false;
-    for _ in 0..3 {
-        if !ifconv(f) {
-            break;
+    if f.layout.len() >= 2 {
+        for _ in 0..3 {
+            if !ifconv(f) {
+                break;
+            }
+            a = true;
         }
-        a = true;
-    }
-    if a {
-        // Merge the blocks left behind so both loads of a swap meet.
-        crate::run_pass("cfg_simplify", f, cx);
+        if a {
+            // Merge the blocks left behind so both loads of a swap meet.
+            crate::run_pass("cfg_simplify", f, cx);
+        }
     }
     let b = swap_loads(f);
     if b {
@@ -66,8 +68,27 @@ fn select_addr(f: &Function, addr: Value) -> Option<(Value, Address, Address)> {
 /// load them first and select the values, so the loads do not wait for the
 /// compare.
 fn swap_loads(f: &mut Function) -> bool {
+    let mut has_select = false;
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            if matches!(f.inst(i), InstData::Select { .. }) {
+                has_select = true;
+                break;
+            }
+        }
+        if has_select {
+            break;
+        }
+    }
+    if !has_select {
+        return false;
+    }
     let mut changed = false;
-    for b in f.layout.clone() {
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        if f.blocks[b.index()].insts.len() < 4 {
+            continue;
+        }
         let mut k = 0;
         while k < f.blocks[b.index()].insts.len() {
             let i1 = f.blocks[b.index()].insts[k];

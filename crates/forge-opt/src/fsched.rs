@@ -29,6 +29,36 @@ use smallvec::SmallVec;
 
 use crate::PassCtx;
 
+#[derive(Default)]
+struct FschedScratch {
+    home_block: Vec<Block>,
+    home_count: Vec<u32>,
+    nuses: Vec<u32>,
+    const_def: Vec<Block>,
+    const_ncd: Vec<Block>,
+    const_list: Vec<(Inst, Block)>,
+    fp_heavy: Vec<bool>,
+    insts_buf: Vec<Inst>,
+}
+
+thread_local! {
+    static FSCHED_SCRATCH: std::cell::RefCell<FschedScratch> = std::cell::RefCell::new(FschedScratch::default());
+}
+
+fn recycle_scratch(sc: FschedScratch) {
+    if sc.home_block.capacity() <= 1 << 16
+        && sc.home_count.capacity() <= 1 << 16
+        && sc.nuses.capacity() <= 1 << 16
+        && sc.const_def.capacity() <= 1 << 16
+        && sc.const_ncd.capacity() <= 1 << 16
+        && sc.const_list.capacity() <= 1 << 15
+        && sc.fp_heavy.capacity() <= 1 << 14
+        && sc.insts_buf.capacity() <= 1 << 14
+    {
+        let _ = FSCHED_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
+    }
+}
+
 const CAP: usize = 6;
 const MAX_INSTS: usize = 2000;
 
@@ -43,22 +73,19 @@ fn expensive(d: &InstData) -> bool {
 }
 
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
-    let mut changed = sink_constants(f);
-    changed |= sink_increments(f);
-    for b in f.layout.clone() {
+    let mut sc = FSCHED_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    let mut changed = sink_constants(f, &mut sc);
+    changed |= sink_increments(f, &mut sc);
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
         let insts = f.block_insts(b);
         if insts.len() < 8 || insts.len() > MAX_INSTS || insts.iter().filter(|&&i| expensive(f.inst(i))).count() < 2 {
             continue;
         }
         changed |= schedule(f, b);
     }
+    recycle_scratch(sc);
     changed
-}
-
-/// Blocks `fsched` reorders (several divisions / square roots): their
-/// measured instruction order is kept.
-fn fp_heavy(f: &Function, b: Block) -> bool {
-    f.block_insts(b).iter().filter(|&&i| expensive(f.inst(i))).count() >= 2
 }
 
 fn schedule(f: &mut Function, b: Block) -> bool {
@@ -170,34 +197,108 @@ fn schedule(f: &mut Function, b: Block) -> bool {
 /// is in this block (not its terminator): `p` then dies where `q` is born,
 /// so both can share a register (no copy on the back edge) and the backend
 /// can fold the add into the access as a post-index (`ldrb w, [x], #1`).
-fn sink_increments(f: &mut Function) -> bool {
+fn sink_increments(f: &mut Function, sc: &mut FschedScratch) -> bool {
     let nv = f.values.len();
     if nv == 0 {
         return false;
     }
+    let resolved = crate::util::pipe_operands_resolved(f);
     // Flat value-indexed tables instead of two FxHashMaps.
-    let mut home_block = vec![Block::INVALID; nv];
-    let mut home_count = vec![0u32; nv];
-    let mut nuses = vec![0u32; nv];
-    for &b in &f.layout {
-        for &i in f.block_insts(b) {
-            f.for_each_arg(i, |v| {
-                let idx = f.resolve(v).index();
-                nuses[idx] += 1;
-                if home_block[idx] == Block::INVALID {
-                    home_block[idx] = b;
-                    home_count[idx] = 1;
-                } else if home_block[idx] != b {
-                    home_count[idx] = u32::MAX;
-                } else {
-                    home_count[idx] = home_count[idx].saturating_add(1);
+    sc.home_block.clear();
+    sc.home_block.resize(nv, Block::INVALID);
+    sc.home_count.clear();
+    sc.home_count.resize(nv, 0);
+    sc.nuses.clear();
+    sc.nuses.resize(nv, 0);
+    let mut has_inc_cand = false;
+    {
+        let home_block = &mut sc.home_block;
+        let home_count = &mut sc.home_count;
+        let nuses = &mut sc.nuses;
+        for &b in &f.layout {
+            macro_rules! rec {
+                ($v:expr) => {{
+                    let idx = if resolved { $v.index() } else { f.resolve($v).index() };
+                    nuses[idx] += 1;
+                    if home_block[idx] == Block::INVALID {
+                        home_block[idx] = b;
+                        home_count[idx] = 1;
+                    } else if home_block[idx] != b {
+                        home_count[idx] = u32::MAX;
+                    } else {
+                        home_count[idx] = home_count[idx].saturating_add(1);
+                    }
+                }};
+            }
+            for &i in f.block_insts(b) {
+                match *f.inst(i) {
+                    InstData::Iconst { .. }
+                    | InstData::Fconst { .. }
+                    | InstData::Vconst { .. }
+                    | InstData::StackAddr { .. }
+                    | InstData::SymbolAddr { .. }
+                    | InstData::TlsAddr { .. }
+                    | InstData::Trap { .. }
+                    | InstData::LandingPad
+                    | InstData::Fence { .. }
+                    | InstData::VariadicStart => {}
+                    InstData::Unary { arg, .. }
+                    | InstData::Load { addr: arg, .. }
+                    | InstData::AtomicLoad { addr: arg, .. }
+                    | InstData::Splat { arg, .. } => rec!(arg),
+                    InstData::Binary { op, args: [x, y] } => {
+                        if !has_inc_cand && matches!(op, BinaryOp::Iadd | BinaryOp::Isub) && f.value_type(x) == Type::I64 {
+                            has_inc_cand = true;
+                        }
+                        rec!(x);
+                        rec!(y);
+                    }
+                    InstData::Icmp { args: [a, b2], .. }
+                    | InstData::Fcmp { args: [a, b2], .. }
+                    | InstData::Overflow { args: [a, b2], .. }
+                    | InstData::Store { value: a, addr: b2, .. }
+                    | InstData::AtomicStore { value: a, addr: b2, .. } => {
+                        rec!(a);
+                        rec!(b2);
+                    }
+                    InstData::Select { cond, args: [a, b2] } => {
+                        rec!(cond);
+                        rec!(a);
+                        rec!(b2);
+                    }
+                    InstData::Jump { dest } => {
+                        for &v in f.list(dest.args) {
+                            rec!(v);
+                        }
+                    }
+                    InstData::Brif { cond, then_dest, else_dest } => {
+                        rec!(cond);
+                        for &v in f.list(then_dest.args) {
+                            rec!(v);
+                        }
+                        for &v in f.list(else_dest.args) {
+                            rec!(v);
+                        }
+                    }
+                    InstData::Call { args, .. } | InstData::Return { args } => {
+                        for &v in f.list(args) {
+                            rec!(v);
+                        }
+                    }
+                    _ => f.for_each_arg(i, |v| rec!(v)),
                 }
-            });
+            }
         }
     }
+    if !has_inc_cand {
+        return false;
+    }
+    let home_block = &sc.home_block;
+    let home_count = &sc.home_count;
+    let nuses = &sc.nuses;
+    let insts_buf = &mut sc.insts_buf;
     let mut changed = false;
     let mut moved: rustc_hash::FxHashSet<Inst> = rustc_hash::FxHashSet::default();
-    let mut insts_buf: Vec<Inst> = Vec::new();
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         let mut k = 0;
@@ -313,56 +414,148 @@ fn sink_increments(f: &mut Function) -> bool {
 /// header but used on a rare path (the lexer's `//` and `/*` tests) no
 /// longer occupies a register through the loop or gets rematerialized at
 /// the header on every iteration.
-fn sink_constants(f: &mut Function) -> bool {
-    if f.layout.len() <= 1 {
+fn sink_constants(f: &mut Function, sc: &mut FschedScratch) -> bool {
+    if f.layout.len() <= 1 || f.values.is_empty() {
         return false;
     }
-    let ana = crate::util::analyses_loops(f);
-    let (_cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
-    let mut users: FxHashMap<Value, SmallVec<[Block; 4]>> = FxHashMap::default();
+    let resolved = crate::util::pipe_operands_resolved(f);
+    let nv = f.values.len();
+    let nb = f.blocks.len();
+    sc.const_def.clear();
+    sc.const_def.resize(nv, Block::INVALID);
+    sc.const_ncd.clear();
+    sc.const_ncd.resize(nv, Block::INVALID);
+    sc.const_list.clear();
+    sc.fp_heavy.clear();
+    sc.fp_heavy.resize(nb, false);
     for &b in &f.layout {
+        let mut exp_count = 0u32;
         for &i in f.block_insts(b) {
-            f.for_each_arg(i, |v| {
-                let v = f.resolve(v);
-                if matches!(f.value_inst_data(v), Some(InstData::Iconst { .. } | InstData::Fconst { .. })) {
-                    let e = users.entry(v).or_default();
-                    if e.last() != Some(&b) && !e.contains(&b) {
-                        e.push(b);
-                    }
-                }
-            });
+            let d = f.inst(i);
+            if matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. }) {
+                let r = f.first_result(i);
+                sc.const_def[r.index()] = b;
+                sc.const_list.push((i, b));
+            } else if exp_count < 2 && expensive(d) {
+                exp_count += 1;
+            }
+        }
+        if exp_count >= 2 {
+            sc.fp_heavy[b.index()] = true;
         }
     }
-    if users.is_empty() {
+    if sc.const_list.is_empty() {
+        return false;
+    }
+    let mut dom: Option<std::rc::Rc<crate::util::Analyses>> = None;
+    let mut any_candidate = false;
+    {
+        let const_def = &sc.const_def;
+        let const_ncd = &mut sc.const_ncd;
+        for &b in &f.layout {
+            macro_rules! visit_use {
+                ($v:expr) => {{
+                    let idx = if resolved { $v.index() } else { f.resolve($v).index() };
+                    let def_b = const_def[idx];
+                    if def_b.is_valid() {
+                        let cur = const_ncd[idx];
+                        if cur != def_b {
+                            if b == def_b {
+                                const_ncd[idx] = def_b;
+                            } else if !cur.is_valid() {
+                                const_ncd[idx] = b;
+                                any_candidate = true;
+                            } else if cur != b {
+                                let dt = dom.get_or_insert_with(|| crate::util::analyses_dom(f)).dt();
+                                if !dt.is_reachable(b) || !dt.is_reachable(cur) {
+                                    const_ncd[idx] = def_b;
+                                } else {
+                                    let mut ncd = cur;
+                                    while !dt.dominates(ncd, b) {
+                                        match dt.idom(ncd) {
+                                            Some(p) => ncd = p,
+                                            None => break,
+                                        }
+                                    }
+                                    const_ncd[idx] = ncd;
+                                }
+                            }
+                        }
+                    }
+                }};
+            }
+            for &i in f.block_insts(b) {
+                match *f.inst(i) {
+                    InstData::Iconst { .. }
+                    | InstData::Fconst { .. }
+                    | InstData::Vconst { .. }
+                    | InstData::StackAddr { .. }
+                    | InstData::SymbolAddr { .. }
+                    | InstData::TlsAddr { .. }
+                    | InstData::Trap { .. }
+                    | InstData::LandingPad
+                    | InstData::Fence { .. }
+                    | InstData::VariadicStart => {}
+                    InstData::Unary { arg, .. }
+                    | InstData::Load { addr: arg, .. }
+                    | InstData::AtomicLoad { addr: arg, .. }
+                    | InstData::Splat { arg, .. } => visit_use!(arg),
+                    InstData::Binary { args: [a, b2], .. }
+                    | InstData::Icmp { args: [a, b2], .. }
+                    | InstData::Fcmp { args: [a, b2], .. }
+                    | InstData::Overflow { args: [a, b2], .. }
+                    | InstData::Store { value: a, addr: b2, .. }
+                    | InstData::AtomicStore { value: a, addr: b2, .. } => {
+                        visit_use!(a);
+                        visit_use!(b2);
+                    }
+                    InstData::Select { cond, args: [a, b2] } => {
+                        visit_use!(cond);
+                        visit_use!(a);
+                        visit_use!(b2);
+                    }
+                    InstData::Jump { dest } => {
+                        for &v in f.list(dest.args) {
+                            visit_use!(v);
+                        }
+                    }
+                    InstData::Brif { cond, then_dest, else_dest } => {
+                        visit_use!(cond);
+                        for &v in f.list(then_dest.args) {
+                            visit_use!(v);
+                        }
+                        for &v in f.list(else_dest.args) {
+                            visit_use!(v);
+                        }
+                    }
+                    InstData::Call { args, .. } | InstData::Return { args } => {
+                        for &v in f.list(args) {
+                            visit_use!(v);
+                        }
+                    }
+                    _ => f.for_each_arg(i, |v| visit_use!(v)),
+                }
+            }
+        }
+    }
+    if !any_candidate {
         return false;
     }
     let mut moves: Vec<(Inst, Block, Block)> = Vec::new();
-    for &b in &f.layout {
-        if !dt.is_reachable(b) {
+    let mut loops_ana: Option<std::rc::Rc<crate::util::Analyses>> = None;
+    let may_loop = crate::util::may_have_loops(f);
+    for &(i, b) in &sc.const_list {
+        let r = f.first_result(i);
+        let ncd = sc.const_ncd[r.index()];
+        if !ncd.is_valid() || ncd == b || sc.fp_heavy[b.index()] || sc.fp_heavy[ncd.index()] {
             continue;
         }
-        for &i in f.block_insts(b) {
-            if !matches!(f.inst(i), InstData::Iconst { .. } | InstData::Fconst { .. }) {
-                continue;
-            }
-            let Some(us) = users.get(&f.first_result(i)) else { continue };
-            if us.iter().any(|&u| !dt.is_reachable(u)) {
-                continue;
-            }
-            // Nearest common dominator.
-            let mut ncd = us[0];
-            for &u in &us[1..] {
-                while !dt.dominates(ncd, u) {
-                    match dt.idom(ncd) {
-                        Some(p) => ncd = p,
-                        None => break,
-                    }
-                }
-            }
-            if ncd == b || !dt.dominates(b, ncd) || fp_heavy(f, ncd) || fp_heavy(f, b) {
-                continue;
-            }
-            // Never into a loop that does not contain `b`.
+        let dt = dom.get_or_insert_with(|| crate::util::analyses_dom(f)).dt();
+        if !dt.is_reachable(b) || !dt.is_reachable(ncd) || !dt.dominates(b, ncd) {
+            continue;
+        }
+        if may_loop {
+            let li = loops_ana.get_or_insert_with(|| crate::util::analyses_loops(f)).li();
             let inner_ok = match li.block_loop[ncd.index()] {
                 None => true,
                 Some(l) => {
@@ -381,12 +574,22 @@ fn sink_constants(f: &mut Function) -> bool {
             if !inner_ok {
                 continue;
             }
-            moves.push((i, b, ncd));
         }
+        moves.push((i, b, ncd));
     }
-    let changed = !moves.is_empty();
-    for (i, from, to) in moves {
-        f.blocks[from.index()].insts.retain(|&x| x != i);
+    if moves.is_empty() {
+        return false;
+    }
+    let mut removed = BitSet::new(f.insts.len());
+    let mut touched_from = BitSet::new(nb);
+    for &(i, from, _) in &moves {
+        removed.insert(i.index());
+        touched_from.insert(from.index());
+    }
+    for from_idx in touched_from.iter() {
+        f.blocks[from_idx].insts.retain(|x| !removed.contains(x.index()));
+    }
+    for (i, _, to) in moves {
         // Right before its first use in `to` (or at its end, before the
         // terminator, when only dominated blocks use it).
         let r = f.first_result(i);
@@ -395,7 +598,7 @@ fn sink_constants(f: &mut Function) -> bool {
             .iter()
             .position(|&j| {
                 let mut u = false;
-                f.for_each_arg(j, |v| u |= f.resolve(v) == r);
+                f.for_each_arg(j, |v| u |= (if resolved { v } else { f.resolve(v) }) == r);
                 u
             })
             .unwrap_or(insts.len() - 1)
@@ -403,5 +606,5 @@ fn sink_constants(f: &mut Function) -> bool {
             .min(f.end_insert_pos(to));
         f.blocks[to.index()].insts.insert(at, i);
     }
-    changed
+    true
 }

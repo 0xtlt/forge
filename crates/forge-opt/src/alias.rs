@@ -76,37 +76,50 @@ impl Loc {
 
 /// Decomposes `addr + off` into a base and a constant offset.
 pub fn decompose(f: &Function, addr: Value, off: i64) -> (Base, i64) {
-    let mut v = f.resolve(addr);
+    let mut v = addr;
     let mut off = off;
-    for step in 0..=64 {
-        if step == 64 {
+    let values = &f.values;
+    let insts = &f.insts;
+    let mut steps = 0u32;
+    loop {
+        if steps == 64 {
             return (Base::Unknown, 0);
         }
-        match f.value_inst_data(v) {
-            Some(&InstData::StackAddr { slot, offset }) => return (Base::Slot(slot), off.wrapping_add(i64::from(offset))),
-            Some(&InstData::SymbolAddr { sym, offset }) => return (Base::Sym(sym), off.wrapping_add(i64::from(offset))),
-            Some(&InstData::TlsAddr { data }) => return (Base::Tls(data), off),
-            Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => v = f.resolve(arg),
-            Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
-                if let Some((_, k)) = iconst_of(f, y) {
-                    off = off.wrapping_add(k as u64 as i64);
-                    v = f.resolve(x);
-                } else if let Some((_, k)) = iconst_of(f, x) {
-                    off = off.wrapping_add(k as u64 as i64);
-                    v = f.resolve(y);
-                } else {
-                    break;
+        match values[v.index()].def {
+            ValueDef::Alias(t) => {
+                v = t;
+                continue;
+            }
+            ValueDef::Param(..) => break,
+            ValueDef::Result(i, _) => {
+                steps += 1;
+                match insts[i.index()] {
+                    InstData::StackAddr { slot, offset } => return (Base::Slot(slot), off.wrapping_add(i64::from(offset))),
+                    InstData::SymbolAddr { sym, offset } => return (Base::Sym(sym), off.wrapping_add(i64::from(offset))),
+                    InstData::TlsAddr { data } => return (Base::Tls(data), off),
+                    InstData::Unary { op: UnaryOp::NonNull, arg, .. } => v = arg,
+                    InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                        if let Some((_, k)) = iconst_of(f, y) {
+                            off = off.wrapping_add(k as u64 as i64);
+                            v = x;
+                        } else if let Some((_, k)) = iconst_of(f, x) {
+                            off = off.wrapping_add(k as u64 as i64);
+                            v = y;
+                        } else {
+                            break;
+                        }
+                    }
+                    InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
+                        if let Some((_, k)) = iconst_of(f, y) {
+                            off = off.wrapping_sub(k as u64 as i64);
+                            v = x;
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
                 }
             }
-            Some(&InstData::Binary { op: BinaryOp::Isub, args: [x, y] }) => {
-                if let Some((_, k)) = iconst_of(f, y) {
-                    off = off.wrapping_sub(k as u64 as i64);
-                    v = f.resolve(x);
-                } else {
-                    break;
-                }
-            }
-            _ => break,
         }
     }
     (Base::Val(v), off)
@@ -1704,6 +1717,22 @@ impl AliasInfo {
         Self::slots(f)
     }
 
+    /// Borrow a cached `AliasInfo` if available and `untouched`, without cloning.
+    pub(crate) fn try_shared(f: &Function, untouched: bool) -> Option<SharedAlias> {
+        if !untouched {
+            return None;
+        }
+        let facts = SHARED.with_borrow(|s| s.as_ref().and_then(Clone::clone))?;
+        if crate::options().verify_each {
+            assert!((&facts.escaped, &facts.slot_of) == {
+                let s = Self::slots(f);
+                assert!(facts.escaped == s.0 && facts.slot_of == s.1);
+                (&facts.escaped, &facts.slot_of)
+            });
+        }
+        Some(facts)
+    }
+
     /// [`Self::compute`] with the function attributes of `cx`.
     pub fn compute_cx(f: &Function, cx: &crate::PassCtx) -> AliasInfo {
         let ana = crate::util::analyses_rpo(f);
@@ -1735,10 +1764,14 @@ impl AliasInfo {
     }
 
     fn compute_dispatch(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>, lb: bool) -> AliasInfo {
-        if f.has_aliases() {
-            Self::compute_lb::<false>(f, rpo, cx, lb)
+        if crate::util::pipe_operands_resolved(f) || !f.has_aliases() {
+            let res = Self::compute_lb::<true>(f, rpo, cx, lb);
+            if crate::options().verify_each {
+                assert!(res == Self::compute_lb::<false>(f, rpo, cx, lb), "forge-opt: resolved alias fast path diverged in {}", f.name);
+            }
+            res
         } else {
-            Self::compute_lb::<true>(f, rpo, cx, lb)
+            Self::compute_lb::<false>(f, rpo, cx, lb)
         }
     }
 

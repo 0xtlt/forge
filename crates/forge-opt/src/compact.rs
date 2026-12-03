@@ -139,6 +139,14 @@ fn is_canonical(f: &Function) -> bool {
 }
 
 fn rebuild(f: &mut Function, ninsts: usize) {
+    if crate::util::pipe_operands_resolved(f) || !f.has_aliases() {
+        rebuild_inner::<true>(f, ninsts);
+    } else {
+        rebuild_inner::<false>(f, ninsts);
+    }
+}
+
+fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
     let mut g = Function::new(std::mem::take(&mut f.name), std::mem::take(&mut f.sig));
     g.ro_args = std::mem::take(&mut f.ro_args);
     g.noalias_args = std::mem::take(&mut f.noalias_args);
@@ -185,9 +193,14 @@ fn rebuild(f: &mut Function, ninsts: usize) {
             let ni = Inst::new(g.results.len());
             let results = f.results[i.index()];
             g.results.push(Results { first: g.values.len() as u32, len: results.len });
-            for k in 0..results.len {
-                let old = Value(results.first + u32::from(k));
-                vmap[old.index()] = g.make_value(f.value_type(old), ValueDef::Result(ni, k));
+            if results.len == 1 {
+                let old = Value(results.first);
+                vmap[old.index()] = g.make_value(f.value_type(old), ValueDef::Result(ni, 0));
+            } else {
+                for k in 0..results.len {
+                    let old = Value(results.first + u32::from(k));
+                    vmap[old.index()] = g.make_value(f.value_type(old), ValueDef::Result(ni, k));
+                }
             }
         }
         blocks.push(block);
@@ -202,7 +215,8 @@ fn rebuild(f: &mut Function, ninsts: usize) {
         g.locs.reserve(ninsts);
     }
     let mv = |v: Value| -> Value {
-        let r = vmap[f.resolve(v).index()];
+        let rv = if RESOLVED { v } else { f.resolve(v) };
+        let r = vmap[rv.index()];
         debug_assert!(r.is_valid(), "compact: dangling value {v}");
         r
     };

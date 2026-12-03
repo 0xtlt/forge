@@ -210,6 +210,7 @@ struct State<'a> {
     /// has never had a fact, scanning operands for that select cannot help.
     /// Collisions in these bit sets only enable the ordinary scan earlier.
     select_conditions: u64,
+    select_vals_bloom: u64,
     /// Whether `pure` has ever held an overflow check (else no sum looks
     /// one up).
     overflow_keys: bool,
@@ -619,7 +620,7 @@ fn unsigned_offset(f: &Function, v: Value) -> Option<(Value, u128)> {
 }
 
 /// Normalizes a pure instruction for hashing (in place); returns whether it changed.
-#[inline]
+#[inline(always)]
 fn normalize(d: &mut InstData) -> bool {
     match d {
         // Float operands are never swapped: NaN payload propagation depends on order.
@@ -698,6 +699,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
             pure: tables.pure,
             pure_large: tables.pure_large,
             select_conditions: 0,
+            select_vals_bloom: 0,
             overflow_keys: false,
             fact_conditions: 0,
             rel_bloom: 0,
@@ -712,7 +714,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         let mut out = tables.out;
         let mut alias_bloom = 0u64;
         let mut has_const_alias = false;
-        let c = process_block(f, cx, entry, &mut st, alias.as_deref(), &mut mem, &mut out, &mut alias_bloom, &mut has_const_alias);
+        let c = process_block(f, cx, entry, &mut st, alias.as_deref(), &mut mem, &mut out, &mut alias_bloom, &mut has_const_alias, true);
         if mem.capacity() != 0 {
             mem.clear();
             tables.spare.push(mem);
@@ -733,12 +735,21 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
             clean_local: tables.clean_local,
             slot_writes: tables.slot_writes,
             joins_inst_block: tables.joins_inst_block,
+            block_has_load: tables.block_has_load,
+            subtree_has_load: tables.subtree_has_load,
         });
         return removed || c;
     }
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
     let Some(&entry) = dt.rpo.first() else { return removed };
+    let nblocks = f.blocks.len();
+    // The tables of the previous function on this thread, empty, so that
+    // they are not allocated (and grown) again for every function.
+    let mut tables = TABLES.try_with(|t| std::mem::take(&mut *t.borrow_mut())).unwrap_or_default();
+    let mut block_has_load = tables.block_has_load;
+    block_has_load.clear();
+    block_has_load.resize(nblocks, false);
     let mut loads = 0usize;
     let mut load_block = Block::INVALID;
     let mut has_store = false;
@@ -746,25 +757,44 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     for &b in &dt.rpo {
         let insts = f.block_insts(b);
         live += insts.len();
-        if loads < 2 && !(loads == 1 && has_store) {
-            for &i in insts {
-                match f.inst(i) {
-                    InstData::Load { .. } => {
-                        loads += 1;
-                        load_block = b;
+        let mut b_load = false;
+        for &i in insts {
+            match f.inst(i) {
+                InstData::Load { .. } => {
+                    loads += 1;
+                    load_block = b;
+                    b_load = true;
+                    if loads >= 2 {
+                        break;
                     }
-                    InstData::Store { .. } => has_store = true,
-                    _ => {}
                 }
+                InstData::Store { .. } => {
+                    has_store = true;
+                    if b_load {
+                        break;
+                    }
+                }
+                _ => {}
             }
+        }
+        if b_load {
+            block_has_load[b.index()] = true;
         }
     }
     let has_loads = loads >= 2 || (loads == 1 && (has_store || cfg.preds(load_block).contains(&load_block)));
+    let mut subtree_has_load = tables.subtree_has_load;
+    subtree_has_load.clear();
+    if has_loads {
+        subtree_has_load.extend_from_slice(&block_has_load);
+        for &b in dt.rpo.iter().rev() {
+            if subtree_has_load[b.index()]
+                && let Some(p) = dt.idom(b)
+            {
+                subtree_has_load[p.index()] = true;
+            }
+        }
+    }
     let alias = if has_loads { Some(AliasInfo::shared_recycled(f, &dt.rpo, cx, !removed)) } else { None };
-    let nblocks = f.blocks.len();
-    // The tables of the previous function on this thread, empty, so that
-    // they are not allocated (and grown) again for every function.
-    let mut tables = TABLES.try_with(|t| std::mem::take(&mut *t.borrow_mut())).unwrap_or_default();
     // Incoming edge counts.
     let mut npreds = tables.npreds;
     npreds.clear();
@@ -828,6 +858,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         pure: tables.pure,
         pure_large: tables.pure_large,
         select_conditions: 0,
+        select_vals_bloom: 0,
         overflow_keys: false,
         fact_conditions: 0,
         rel_bloom: 0,
@@ -844,6 +875,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         block: Block,
         child: usize,
         mem_out: Vec<MemFact>,
+        prev_bloom: u64,
     }
     let mut stack: Vec<Frame> = Vec::with_capacity(dt.rpo.len().min(16));
     // Fact lists of the blocks that are done, to be filled again.
@@ -866,6 +898,8 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         if let Some((b, parent)) = pending.take() {
             let mut mem: Vec<MemFact> = Vec::new();
             let mut got_mem = false;
+            let track_mem = has_loads && subtree_has_load[b.index()];
+            let is_leaf = dt.children[b.index()].is_empty();
             if let Some(pi) = parent {
                 let p = stack[pi].block;
                 // Facts from the dominating branch.
@@ -876,7 +910,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                 {
                     st.record_condition(f, cond, then_dest.block == b, b, 3);
                 }
-                if has_loads {
+                if track_mem {
                     if !stack[pi].mem_out.is_empty() {
                         let single = npreds[b.index()] == 1 && cfg.preds(b) == [p];
                         let inherit = single || region_clean(cfg, dt, b, &mut |q| clobbers.get(f, cx, q), &mut clean, 0);
@@ -950,17 +984,41 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                             mem = spare.pop().unwrap_or_default();
                             got_mem = true;
                         }
-                        changed |= header_loads(f, cx, alias, cfg, dt, b, &mut mem);
-                        changed |= join_loads(f, cx, alias, cfg, dt, b, &mut mem, &mut joins);
+                        if block_has_load[b.index()] || cfg.preds(b).len() == 2 {
+                            changed |= header_loads(f, cx, alias, cfg, dt, b, &mut mem);
+                        }
+                        if block_has_load[b.index()] {
+                            changed |= join_loads(f, cx, alias, cfg, dt, &npreds, b, &mut mem, &mut joins);
+                        }
                     }
                 }
             }
-            if !got_mem && has_loads {
+            if !got_mem && track_mem {
                 mem = spare.pop().unwrap_or_default();
             }
-            let c = process_block(f, cx, b, &mut st, alias.as_deref(), &mut mem, &mut out, &mut alias_bloom, &mut has_const_alias);
+            let prev_bloom = alias_bloom;
+            let c = process_block(
+                f,
+                cx,
+                b,
+                &mut st,
+                if track_mem { alias.as_deref() } else { None },
+                &mut mem,
+                &mut out,
+                &mut alias_bloom,
+                &mut has_const_alias,
+                is_leaf,
+            );
             changed |= c;
-            stack.push(Frame { block: b, child: 0, mem_out: mem });
+            if is_leaf {
+                alias_bloom = prev_bloom;
+                if mem.capacity() != 0 {
+                    mem.clear();
+                    spare.push(mem);
+                }
+            } else {
+                stack.push(Frame { block: b, child: 0, mem_out: mem, prev_bloom });
+            }
         }
         let Some(top) = stack.last_mut() else { break };
         let b = top.block;
@@ -970,11 +1028,13 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
             pending = Some((c, Some(stack.len() - 1)));
             continue;
         }
-        if let Some(mut done) = stack.pop().map(|fr| fr.mem_out)
-            && done.capacity() != 0
-        {
-            done.clear();
-            spare.push(done);
+        if let Some(fr) = stack.pop() {
+            alias_bloom = fr.prev_bloom;
+            let mut done = fr.mem_out;
+            if done.capacity() != 0 {
+                done.clear();
+                spare.push(done);
+            }
         }
     }
     // Fact lists still on the stack go back to the spares too.
@@ -995,6 +1055,8 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         clean_local,
         slot_writes,
         joins_inst_block: joins.inst_block,
+        block_has_load,
+        subtree_has_load,
     });
     // Every use was visited after its definition (dominator pre-order) and
     // resolved, so no aliased operands remain.
@@ -1019,6 +1081,8 @@ struct Tables {
     clean_local: Vec<u8>,
     slot_writes: Vec<Option<SlotWrites>>,
     joins_inst_block: Vec<Block>,
+    block_has_load: Vec<bool>,
+    subtree_has_load: Vec<bool>,
 }
 
 thread_local! {
@@ -1058,7 +1122,7 @@ impl Tables {
             t.slot_writes = Vec::new();
         }
         if [t.npreds.capacity(), t.clobbers.capacity(), t.clobbers_local.capacity(), t.clean.capacity(),
-            t.clean_local.capacity(), t.joins_inst_block.capacity()].into_iter().all(|cap| cap <= 1 << 16)
+            t.clean_local.capacity(), t.joins_inst_block.capacity(), t.block_has_load.capacity(), t.subtree_has_load.capacity()].into_iter().all(|cap| cap <= 1 << 16)
         {
             let _ = TABLES.try_with(|c| *c.borrow_mut() = t);
         }
@@ -1531,6 +1595,7 @@ struct Reaching<'a> {
     alias: &'a AliasInfo,
     cfg: &'a forge_ir::analysis::Cfg,
     dt: &'a DomTree,
+    npreds: &'a [u32],
     start: Block,
     want: Loc,
     ty: Type,
@@ -1570,11 +1635,15 @@ impl Reaching<'_> {
             return None;
         }
         let f = self.f;
+        let base_inst = match l.base {
+            Base::Val(v) => f.value_inst(v),
+            _ => None,
+        };
         for &i in f.block_insts(b).iter().rev() {
             self.shared.budget = self.shared.budget.checked_sub(1)?;
             // Above its definition, the address is the one of an earlier
             // round of a loop.
-            if matches!(l.base, Base::Val(v) if f.value_inst(v) == Some(i)) {
+            if Some(i) == base_inst {
                 return None;
             }
             match *f.inst(i) {
@@ -1627,8 +1696,52 @@ impl Reaching<'_> {
         }
         let f = self.f;
         let preds = self.cfg.preds(b);
-        if preds.is_empty() || preds.len() > 6 || Some(b) == f.entry_block() {
+        let ne = self.npreds[b.index()];
+        if ne == 0 || ne > 8 || preds.is_empty() || preds.len() > 6 || Some(b) == f.entry_block() {
             return None;
+        }
+        // Common linear predecessor chain: single incoming edge, no join
+        // tracking or edge-list allocation needed.
+        if ne == 1 {
+            let p = preds[0];
+            let t = f.terminator(p)?;
+            let e = match *f.inst(t) {
+                InstData::Jump { dest } if dest.block == b => 0,
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    if then_dest.block == b {
+                        0
+                    } else if else_dest.block == b {
+                        1
+                    } else {
+                        return None;
+                    }
+                }
+                InstData::Invoke { normal, unwind, .. } => {
+                    if normal.block == b {
+                        0
+                    } else if unwind.block == b {
+                        1
+                    } else {
+                        return None;
+                    }
+                }
+                InstData::Switch { table, .. } => {
+                    let sw = &f.switches[table.index()];
+                    if let Some(idx) = sw.cases.iter().position(|&(_, bc)| bc.block == b) {
+                        idx
+                    } else if sw.default.block == b {
+                        sw.cases.len()
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            };
+            let r = self.edge_value(p, t, e, l, depth + 1)?;
+            if matches!(r.0, Reach::Val(v) if matches!(f.value_def(v), ValueDef::Param(pb, _) if pb == b)) {
+                return None;
+            }
+            return Some(r);
         }
         if let Some(j) = self.joins.iter().position(|j| j.0 == b) {
             // (With another address: one is enough.)
@@ -1720,6 +1833,7 @@ fn join_loads(
     alias: &AliasInfo,
     cfg: &forge_ir::analysis::Cfg,
     dt: &DomTree,
+    npreds: &[u32],
     b: Block,
     mem: &mut Vec<MemFact>,
     shared: &mut JoinCx,
@@ -1728,8 +1842,12 @@ fn join_loads(
     const MAX_NEW: usize = 3;
     const MAX_WANTED: usize = 4;
     const MAX_PREFIX: usize = 48;
+    let ne = npreds[b.index()];
+    if !(2..=8).contains(&ne) || shared.budget == 0 || Some(b) == f.entry_block() {
+        return false;
+    }
     let preds = cfg.preds(b);
-    if preds.len() > 6 || shared.budget == 0 || Some(b) == f.entry_block() {
+    if preds.len() > 6 {
         return false;
     }
     // What `b` loads before anything that may write it: a fact at the
@@ -1778,9 +1896,20 @@ fn join_loads(
     let can_add = edges.iter().all(|&(_, t, _)| matches!(f.inst(t), InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. }));
     let mut added = 0;
     for (l, ty) in wanted {
-        let mut search = Reaching { f, cx, alias, cfg, dt, start: b, want: l, ty, joins: SmallVec::new(), blocks: 0, shared };
-        let found: Option<SmallVec<[Reach; 6]>> = edges.iter().map(|&(p, t, e)| search.edge_value(p, t, e, l, 0).map(|r| r.0)).collect();
-        let Some(vals) = found else { continue };
+        let mut search = Reaching { f, cx, alias, cfg, dt, npreds, start: b, want: l, ty, joins: SmallVec::new(), blocks: 0, shared };
+        let mut vals: SmallVec<[Reach; 6]> = SmallVec::with_capacity(edges.len());
+        let mut all_ok = true;
+        for &(p, t, e) in &edges {
+            if let Some(r) = search.edge_value(p, t, e, l, 0) {
+                vals.push(r.0);
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+        if !all_ok {
+            continue;
+        }
         let value = |r: &Reach| if let Reach::Val(v) = *r { Some(v) } else { None };
         if vals.contains(&Reach::Cycle) {
             continue;
@@ -2009,7 +2138,6 @@ fn region_clean(cfg: &forge_ir::analysis::Cfg, dt: &DomTree, b: Block, clobbers:
 
 /// Returns whether the block changed; updates `alias_bloom` on any replacement.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn process_block(
     f: &mut Function,
     cx: &PassCtx,
@@ -2020,6 +2148,7 @@ fn process_block(
     out: &mut Vec<Inst>,
     alias_bloom: &mut u64,
     has_const_alias: &mut bool,
+    is_leaf: bool,
 ) -> bool {
     let mut changed = false;
     let mut insts = std::mem::take(&mut f.blocks[b.index()].insts);
@@ -2037,18 +2166,85 @@ fn process_block(
         };
     }
     for (idx, &inst) in insts.iter().enumerate() {
+        let mut d = *f.inst(inst);
+        // Zero-operand packed pure instructions need neither operand resolution,
+        // select substitution, constant folding, fact queries, nor normalization.
+        let fast_pk = match d {
+            InstData::Iconst { ty, imm } => Some((1u64 | ((ty as u64) << 8), imm as u64)),
+            InstData::Fconst { ty, bits } => Some((2u64 | ((ty as u64) << 8), bits)),
+            InstData::StackAddr { slot, offset } => Some((9u64 | ((slot.0 as u64) << 32), offset as u32 as u64)),
+            InstData::SymbolAddr { sym, offset } => {
+                let s = match sym {
+                    Symbol::Func(id) => (id.0 as u64) << 1,
+                    Symbol::Data(id) => (id.0 as u64) << 1 | 1,
+                };
+                Some((10u64 | (s << 8), offset as u32 as u64))
+            }
+            _ => None,
+        };
+        if let Some(pk) = fast_pk {
+            let dt = st.dt;
+            let insert_pure = !(is_leaf && idx + 2 >= insts.len());
+            let hit = if insert_pure {
+                match st.pure.entry(pk) {
+                    Entry::Occupied(e) if e.get().1 == b || dt.is_none_or(|d| d.dominates(e.get().1, b)) => Some(e.get().0),
+                    Entry::Occupied(mut e) => {
+                        e.insert((inst, b));
+                        None
+                    }
+                    Entry::Vacant(e) => {
+                        e.insert((inst, b));
+                        None
+                    }
+                }
+            } else {
+                st.pure
+                    .get(&pk)
+                    .filter(|&&(_, pb)| pb == b || dt.is_none_or(|d| d.dominates(pb, b)))
+                    .map(|&(prev, _)| prev)
+            };
+            if let Some(prev) = hit {
+                ensure_out!(idx);
+                let (r, pr) = (f.first_result(inst), f.first_result(prev));
+                f.replace_uses(r, pr);
+                *alias_bloom |= 1u64 << (r.0 & 63);
+                changed = true;
+                continue;
+            }
+            if dirty_out {
+                out.push(inst);
+            }
+            continue;
+        }
         if *alias_bloom != 0 {
             resolve_args_bloom(f, inst, *alias_bloom);
+            d = *f.inst(inst);
         }
         // Operands that are `select`s on a condition known here (from a
         // dominating branch) use the chosen arm directly, e.g. the
         // `select(done, null, p)` of an inlined `Iterator::next()` inside the
         // loop body where `done` is false.
-        if st.select_conditions & st.fact_conditions != 0 {
+        if st.select_conditions & st.fact_conditions != 0
+            && !matches!(
+                d,
+                InstData::Iconst { .. }
+                    | InstData::Fconst { .. }
+                    | InstData::Vconst { .. }
+                    | InstData::StackAddr { .. }
+                    | InstData::SymbolAddr { .. }
+                    | InstData::TlsAddr { .. }
+                    | InstData::Trap { .. }
+                    | InstData::LandingPad
+                    | InstData::Fence { .. }
+                    | InstData::VariadicStart
+            )
+        {
             let mut subst: SmallVec<[(Value, Value); 2]> = SmallVec::new();
+            let sb = st.select_vals_bloom;
             f.for_each_arg(inst, |v| {
                 let v = f.resolve(v);
-                if let Some(&InstData::Select { cond, args }) = f.value_inst_data(v)
+                if sb & (1u64 << (v.0 & 63)) != 0
+                    && let Some(&InstData::Select { cond, args }) = f.value_inst_data(v)
                     && let Some(t) = st.fact(f.resolve(cond), b)
                     && !subst.iter().any(|&(o, _)| o == v)
                 {
@@ -2063,10 +2259,10 @@ fn process_block(
                 if !*has_const_alias && subst.iter().any(|&(_, n)| const_of(f, n).is_some()) {
                     *has_const_alias = true;
                 }
+                d = *f.inst(inst);
                 changed = true;
             }
         }
-        let d = *f.inst(inst);
         if d.is_pure() {
             // An operation on what the facts made constants is its value
             // (`!locked` under the branch that knows `locked`): no later
@@ -2117,6 +2313,7 @@ fn process_block(
                         continue;
                     }
                     st.select_conditions |= condition_bit(f.resolve(cond));
+                    st.select_vals_bloom |= 1u64 << (f.first_result(inst).0 & 63);
                     None
                 }
                 _ => None,
@@ -2229,20 +2426,30 @@ fn process_block(
                 }
             }
             // One hash of the key for the lookup and the insertion.
+            // In a leaf block, the last non-terminator instruction cannot be
+            // matched by any subsequent instruction, so only look up without inserting.
             let dt = st.dt;
+            let insert_pure = !(is_leaf && idx + 2 >= insts.len());
             let hit = if let Some(pk) = pack_pure_key(&key) {
-                match st.pure.entry(pk) {
-                    Entry::Occupied(e) if e.get().1 == b || dt.is_none_or(|d| d.dominates(e.get().1, b)) => Some(e.get().0),
-                    Entry::Occupied(mut e) => {
-                        e.insert((inst, b));
-                        None
+                if insert_pure {
+                    match st.pure.entry(pk) {
+                        Entry::Occupied(e) if e.get().1 == b || dt.is_none_or(|d| d.dominates(e.get().1, b)) => Some(e.get().0),
+                        Entry::Occupied(mut e) => {
+                            e.insert((inst, b));
+                            None
+                        }
+                        Entry::Vacant(e) => {
+                            e.insert((inst, b));
+                            None
+                        }
                     }
-                    Entry::Vacant(e) => {
-                        e.insert((inst, b));
-                        None
-                    }
+                } else {
+                    st.pure
+                        .get(&pk)
+                        .filter(|&&( _, pb)| pb == b || dt.is_none_or(|d| d.dominates(pb, b)))
+                        .map(|&(prev, _)| prev)
                 }
-            } else {
+            } else if insert_pure {
                 match st.pure_large.entry(key) {
                     Entry::Occupied(e) if e.get().1 == b || dt.is_none_or(|d| d.dominates(e.get().1, b)) => Some(e.get().0),
                     Entry::Occupied(mut e) => {
@@ -2254,6 +2461,11 @@ fn process_block(
                         None
                     }
                 }
+            } else {
+                st.pure_large
+                    .get(&key)
+                    .filter(|&&(_, pb)| pb == b || dt.is_none_or(|d| d.dominates(pb, b)))
+                    .map(|&(prev, _)| prev)
             };
             if let Some(prev) = hit {
                 ensure_out!(idx);
@@ -2277,6 +2489,7 @@ fn process_block(
                 && let Some(t) = st.fact(cond, b)
             {
                 f.insts[inst.index()] = InstData::Jump { dest: if t { then_dest } else { else_dest } };
+                crate::util::pipe_fast_mark_cfg_dirty();
                 changed = true;
             }
             if dirty_out {
@@ -2407,6 +2620,7 @@ fn process_block(
                     && let Some(t) = st.fact(cond, b)
                 {
                     f.insts[inst.index()] = InstData::Jump { dest: if t { then_dest } else { else_dest } };
+                    crate::util::pipe_fast_mark_cfg_dirty();
                     changed = true;
                 }
             }

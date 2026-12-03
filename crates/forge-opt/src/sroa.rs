@@ -120,17 +120,36 @@ struct Analysis {
 }
 
 impl Analysis {
+    #[inline(always)]
     fn derived(&self, f: &Function, v: Value) -> Option<(StackSlot, i64)> {
-        let r = f.resolve(v);
-        if r != v {
-            self.alias_args.set(true);
-        }
+        self.derived_of::<false>(f, v)
+    }
+
+    #[inline(always)]
+    fn derived_of<const RESOLVED: bool>(&self, f: &Function, v: Value) -> Option<(StackSlot, i64)> {
+        let r = if RESOLVED {
+            v
+        } else {
+            let r = f.resolve(v);
+            if r != v {
+                self.alias_args.set(true);
+            }
+            r
+        };
         let d = self.derived[r.index()];
         d.0.is_valid().then_some(d)
     }
 }
 
-fn analyze(f: &Function, rpo: &[Block], mut derived: Vec<(StackSlot, i64)>) -> Analysis {
+fn analyze(f: &Function, rpo: &[Block], derived: Vec<(StackSlot, i64)>) -> Analysis {
+    if crate::util::pipe_operands_resolved(f) {
+        analyze_inner::<true>(f, rpo, derived)
+    } else {
+        analyze_inner::<false>(f, rpo, derived)
+    }
+}
+
+fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived: Vec<(StackSlot, i64)>) -> Analysis {
     derived.clear();
     derived.resize(f.values.len(), (StackSlot::INVALID, 0));
     let mut a = Analysis {
@@ -138,10 +157,11 @@ fn analyze(f: &Function, rpo: &[Block], mut derived: Vec<(StackSlot, i64)>) -> A
         derived,
         alias_args: std::cell::Cell::new(false),
     };
+    let mut has_der = false;
     for &b in rpo {
         for &i in f.block_insts(b) {
             let bad = |a: &mut Analysis, v: Value| {
-                if let Some((s, _)) = a.derived(f, v) {
+                if let Some((s, _)) = a.derived_of::<RESOLVED>(f, v) {
                     a.slots[s.index()].escape(b);
                 }
             };
@@ -157,16 +177,18 @@ fn analyze(f: &Function, rpo: &[Block], mut derived: Vec<(StackSlot, i64)>) -> A
                 | InstData::Trap { .. } => {}
                 InstData::StackAddr { slot, offset } => {
                     a.derived[f.first_result(i).index()] = (slot, offset as i64);
+                    has_der = true;
                 }
+                _ if RESOLVED && !has_der => {}
                 // `nonnull(addr)` is the same address.
                 InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
-                    if let Some(d) = a.derived(f, arg) {
+                    if let Some(d) = a.derived_of::<RESOLVED>(f, arg) {
                         a.derived[f.first_result(i).index()] = d;
                     }
                 }
                 InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Isub), args: [x, y] } => {
                     let r = f.first_result(i);
-                    let (dx, dy) = (a.derived(f, x), a.derived(f, y));
+                    let (dx, dy) = (a.derived_of::<RESOLVED>(f, x), a.derived_of::<RESOLVED>(f, y));
                     match (dx, dy) {
                         (None, None) => {}
                         (Some((s, o)), None) if let Some((_, k)) = iconst_of(f, y) => {
@@ -184,7 +206,7 @@ fn analyze(f: &Function, rpo: &[Block], mut derived: Vec<(StackSlot, i64)>) -> A
                     }
                 }
                 InstData::Load { ty, flags, addr, offset } => {
-                    if let Some((s, o)) = a.derived(f, addr) {
+                    if let Some((s, o)) = a.derived_of::<RESOLVED>(f, addr) {
                         let su = &mut a.slots[s.index()];
                         if flags.contains(MemFlags::VOLATILE) {
                             su.bad = true;
@@ -195,7 +217,7 @@ fn analyze(f: &Function, rpo: &[Block], mut derived: Vec<(StackSlot, i64)>) -> A
                 }
                 InstData::Store { flags, value, addr, offset } => {
                     bad(&mut a, value);
-                    if let Some((s, o)) = a.derived(f, addr) {
+                    if let Some((s, o)) = a.derived_of::<RESOLVED>(f, addr) {
                         let ty = f.value_type(value);
                         let su = &mut a.slots[s.index()];
                         if flags.contains(MemFlags::VOLATILE) {
@@ -216,7 +238,7 @@ fn analyze(f: &Function, rpo: &[Block], mut derived: Vec<(StackSlot, i64)>) -> A
                         bad(&mut a, src);
                     }
                     for v in sides {
-                        if let Some((s, _)) = a.derived(f, v) {
+                        if let Some((s, _)) = a.derived_of::<RESOLVED>(f, v) {
                             let su = &mut a.slots[s.index()];
                             if small {
                                 if !su.memops.iter().any(|&(m, _)| m == i) {
@@ -241,7 +263,7 @@ fn analyze(f: &Function, rpo: &[Block], mut derived: Vec<(StackSlot, i64)>) -> A
                     bad(&mut a, y);
                 }
                 _ => f.for_each_arg(i, |v| {
-                    if let Some((s, _)) = a.derived(f, v) {
+                    if let Some((s, _)) = a.derived_of::<RESOLVED>(f, v) {
                         a.slots[s.index()].escape(b);
                     }
                 }),
@@ -394,6 +416,9 @@ pub fn sroa(f: &mut Function) -> bool {
     // predecessors into ordinary jumps: a later pad split would lose
     // their exception pointer. Capture it on private pads first.
     let split = forge_ir::unwind::needs_unwind_split(f) && forge_ir::unwind::split_unwind_edges(f);
+    if split {
+        crate::util::pipe_fast_mark_cfg_dirty();
+    }
     // Start with RPO+CFG only; build the dominator tree lazily only when a
     // slot actually turns out to be promotable.
     let mut ana = crate::util::analyses_rpo(f);
@@ -404,6 +429,7 @@ pub fn sroa(f: &mut Function) -> bool {
             live.insert(b.index());
         }
         f.layout.retain(|b| live.contains(b.index()));
+        crate::util::pipe_fast_mark_cfg_dirty();
         ana = crate::util::analyses_rpo(f);
     }
     let removed = pruned || split;
@@ -431,27 +457,27 @@ pub fn sroa(f: &mut Function) -> bool {
         }
         return removed || relaxed;
     }
-    let mut changed = removed || relaxed;
+    let mut ir_changed = removed;
     if an.slots.iter().any(|s| !s.bad && !s.memops.is_empty()) && expand_memops(f, &an) {
-        changed = true;
+        ir_changed = true;
         an = analyze(f, rpo, an.derived);
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
     if split_overlapping_words(f, &an, &regions) {
-        changed = true;
+        ir_changed = true;
         an = analyze(f, rpo, an.derived);
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
     let dom_ana = crate::util::analyses_dom(f);
-    changed |= promote(f, &an, &dom_ana.cfg, dom_ana.dt(), &regions);
+    ir_changed |= promote(f, &an, &dom_ana.cfg, dom_ana.dt(), &regions);
     kept_derived = an.derived;
     if kept_derived.capacity() <= (1 << 16) {
         let _ = DERIVED_SCRATCH.try_with(|s| *s.borrow_mut() = kept_derived);
     }
-    if changed {
+    if ir_changed {
         crate::dce::dce(f);
     }
-    changed
+    ir_changed || relaxed
 }
 
 // ------------------------------------------------------------ memop expansion
@@ -832,11 +858,13 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     }
     let over_budget = total > MAX_STORE_BACKS.max(MAX_STORE_BACKS_PER_INST * f.insts.len());
     let max_params = (0..f.blocks.len()).map(|b| f.block_params(Block::new(b)).len()).max().unwrap_or(0);
+    let mut acc_blocks = BitSet::new(f.blocks.len());
+    let mut acc_list: Vec<(Block, u32)> = Vec::new();
     for (si, su) in an.slots.iter().enumerate() {
         if su.bad || !su.memops.is_empty() || su.accesses.is_empty() {
             continue;
         }
-        let (fields, map) = partition(&su.accesses, regions[si].is_some());
+        let (fields, mut map) = partition(&su.accesses, regions[si].is_some());
         if fields.is_empty() {
             continue;
         }
@@ -864,10 +892,18 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         if regions[si].is_some() {
             partial.push((StackSlot::new(si), base, fields.clone()));
         }
+        if map.len() > 1 {
+            // `partition` groups by `(off, bytes)`; restore `su.accesses`
+            // (exact RPO + block instruction) order for def/use scanning.
+            map.sort_unstable_by_key(|&(index, _, _)| index);
+        }
         written.resize(var_ty.len(), 0);
         for (index, fi, shift) in map {
             let a = &su.accesses[index];
-            acc_of[a.inst.index()] = accs.len() as u32;
+            let ai = accs.len() as u32;
+            acc_of[a.inst.index()] = ai;
+            acc_blocks.insert(a.block.index());
+            acc_list.push((a.block, ai));
             accs.push(AccInfo { var: base + fi as u32, shift, ty: a.ty, store: a.store });
             if a.store {
                 written[base as usize + fi] |= bits_mask(a.ty) << shift;
@@ -881,28 +917,26 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     let nb = f.blocks.len();
 
     // Per-var def blocks and upward-exposed use blocks.
+    // Within each slot, `su.accesses` is already in `(rpo_block, inst)` order,
+    // and distinct slots map to disjoint variable indices `v`, so iterating
+    // `acc_list` visits every variable's accesses in exact RPO + block order
+    // without scanning non-access instructions across the function.
     let def_blocks = reset(def_blocks, nvars, SmallVec::new());
     let ue_blocks = reset(ue_blocks, nvars, SmallVec::new());
     let def_stamp = reset(def_stamp, nvars, u32::MAX);
     let use_stamp = reset(use_stamp, nvars, u32::MAX);
-    for &b in &dt.rpo {
+    for &(b, ai) in &acc_list {
         let bs = b.0;
-        for &i in f.block_insts(b) {
-            let ai = acc_of[i.index()];
-            if ai == u32::MAX {
-                continue;
-            }
-            let a = accs[ai as usize];
-            let v = a.var as usize;
-            let full = a.store && written[v] & !(bits_mask(a.ty) << a.shift) == 0;
-            if !full && def_stamp[v] != bs && use_stamp[v] != bs {
-                use_stamp[v] = bs;
-                ue_blocks[v].push(b);
-            }
-            if a.store && def_stamp[v] != bs {
-                def_stamp[v] = bs;
-                def_blocks[v].push(b);
-            }
+        let a = accs[ai as usize];
+        let v = a.var as usize;
+        let full = a.store && written[v] & !(bits_mask(a.ty) << a.shift) == 0;
+        if !full && def_stamp[v] != bs && use_stamp[v] != bs {
+            use_stamp[v] = bs;
+            ue_blocks[v].push(b);
+        }
+        if a.store && def_stamp[v] != bs {
+            def_stamp[v] = bs;
+            def_blocks[v].push(b);
         }
     }
 
@@ -946,6 +980,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     // never read before a local write, or defined in a single block that
     // strictly dominates all upward-exposed uses.
     let phis = reset(phis, nb, SmallVec::new());
+    let mut has_phis = false;
     let needs_phi_check = |v: usize| -> bool {
         if ue_blocks[v].is_empty() || def_blocks[v].is_empty() {
             return false;
@@ -1019,6 +1054,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                         if live[y.index()] == tag {
                             let p = f.append_block_param(y, var_ty[v]);
                             phis[y.index()].push((tag, p));
+                            has_phis = true;
                         }
                         if defb[y.index()] != tag {
                             work.push(y);
@@ -1060,6 +1096,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         block: Block,
         child: usize,
         mark: usize,
+        prev_bloom: u64,
     }
     let mut stack: Vec<Frame> = Vec::with_capacity(dt.rpo.len().min(32));
     let mut pending = Some(entry);
@@ -1070,9 +1107,79 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     loop {
         if let Some(b) = pending.take() {
             let mark = log.len();
+            let prev_bloom = alias_bloom;
+            let is_leaf = dt.children[b.index()].is_empty();
             for &(v, p) in &phis[b.index()] {
                 log.push((v, cur[v as usize]));
                 cur[v as usize] = p;
+            }
+            // Fast path: when this block has no promoted accesses (and no entry
+            // prefix to prepend), avoid taking/copying `insts` or querying `acc_of`.
+            if !acc_blocks.contains(b.index()) && !(b == entry && !entry_prefix.is_empty()) {
+                if alias_bloom != 0 {
+                    let n_insts = f.blocks[b.index()].insts.len();
+                    for k in 0..n_insts {
+                        let i = f.blocks[b.index()].insts[k];
+                        resolve_args_bloom(f, i, alias_bloom);
+                    }
+                }
+                if (has_phis || enters.contains(b.index()))
+                    && let Some(i) = f.terminator(b)
+                {
+                    let n = num_edges(f, i);
+                    for e in 0..n {
+                        let s = edge(f, i, e).block;
+                        if !phis[s.index()].is_empty() {
+                            let vals: SmallVec<[Value; 4]> =
+                                phis[s.index()].iter().map(|&(v, _)| cur[v as usize]).collect();
+                            append_edge_args(f, i, e, &vals);
+                        }
+                        if enters.contains(b.index()) {
+                            let mut back: SmallVec<[(StackSlot, i64, Value); 4]> = SmallVec::new();
+                            for (slot, base, fields) in &partial[..] {
+                                let m = regions[slot.index()].as_ref().unwrap();
+                                if m.contains(s.index()) && !m.contains(b.index()) {
+                                    for (k, fl) in fields.iter().enumerate() {
+                                        let fv = *base as usize + k;
+                                        if zero_of[var_ty[fv] as usize] == Some(cur[fv]) {
+                                            continue;
+                                        }
+                                        back.push((*slot, fl.off, cur[fv]));
+                                    }
+                                }
+                            }
+                            if !back.is_empty() && !matches!(f.inst(i), InstData::Invoke { .. }) {
+                                shareable.push(StoreBack { term: i, edge: e, dest: s, fields: back });
+                            } else if !back.is_empty() {
+                                let bc = edge(f, i, e);
+                                let sb = f.create_block();
+                                f.blocks[sb.index()].cold = f.blocks[s.index()].cold;
+                                f.layout.push(sb);
+                                crate::util::pipe_fast_mark_cfg_dirty();
+                                if matches!(f.inst(i), InstData::Invoke { unwind, .. } if unwind.block == s && e == 1)
+                                    && let Some(lp) = f.blocks[s.index()].insts.iter().copied().find(|&i| matches!(f.inst(i), InstData::LandingPad))
+                                {
+                                    f.blocks[s.index()].insts.retain(|&i| i != lp);
+                                    f.append_inst(sb, lp);
+                                }
+                                append_store_backs(f, sb, &back);
+                                let j = f.make_inst(InstData::Jump { dest: bc }, &[]);
+                                f.append_inst(sb, j);
+                                *edge_mut(f, i, e) = BlockCall { block: sb, args: ValueList::EMPTY };
+                            }
+                        }
+                    }
+                }
+                if is_leaf {
+                    alias_bloom = prev_bloom;
+                    while log.len() > mark {
+                        let (v, old) = log.pop().unwrap();
+                        cur[v as usize] = old;
+                    }
+                } else {
+                    stack.push(Frame { block: b, child: 0, mark, prev_bloom });
+                }
+                continue;
             }
             // Lazily populate `out` only when an instruction is removed or inserted;
             // blocks with no promoted accesses avoid copying every instruction twice.
@@ -1092,7 +1199,10 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                     if alias_bloom != 0 {
                         resolve_args_bloom(f, i, alias_bloom);
                     }
-                    if idx == last_idx && f.inst(i).is_terminator() {
+                    if idx == last_idx
+                        && (has_phis || enters.contains(b.index()))
+                        && f.inst(i).is_terminator()
+                    {
                         let n = num_edges(f, i);
                         for e in 0..n {
                             let s = edge(f, i, e).block;
@@ -1128,6 +1238,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                                 let sb = f.create_block();
                                 f.blocks[sb.index()].cold = f.blocks[s.index()].cold;
                                 f.layout.push(sb);
+                                crate::util::pipe_fast_mark_cfg_dirty();
                                 // A unique pad may itself be the escaped
                                 // region. Capture its exception before the
                                 // stores, on the actual unwind destination.
@@ -1180,7 +1291,15 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                 old.extend_from_slice(out);
             }
             f.blocks[b.index()].insts = old;
-            stack.push(Frame { block: b, child: 0, mark });
+            if is_leaf {
+                alias_bloom = prev_bloom;
+                while log.len() > mark {
+                    let (v, old) = log.pop().unwrap();
+                    cur[v as usize] = old;
+                }
+            } else {
+                stack.push(Frame { block: b, child: 0, mark, prev_bloom });
+            }
         }
         let Some(top) = stack.last_mut() else { break };
         let b = top.block;
@@ -1190,6 +1309,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
             continue;
         }
         let fr = stack.pop().unwrap();
+        alias_bloom = fr.prev_bloom;
         while log.len() > fr.mark {
             let (v, old) = log.pop().unwrap();
             cur[v as usize] = old;
@@ -1239,6 +1359,7 @@ fn store_back_block(f: &mut Function, dest: Block, fields: &[FieldBack]) -> Bloc
     let sb = f.create_block();
     f.blocks[sb.index()].cold = f.blocks[dest.index()].cold;
     f.layout.push(sb);
+    crate::util::pipe_fast_mark_cfg_dirty();
     let tys: SmallVec<[Type; 4]> = f.block_params(dest).iter().map(|&p| f.value_type(p)).collect();
     let args: SmallVec<[Value; 4]> = tys.iter().map(|&ty| f.append_block_param(sb, ty)).collect();
     append_store_backs(f, sb, fields);
@@ -1261,6 +1382,7 @@ fn insert_store_backs(f: &mut Function, mut todo: Vec<StoreBack>) {
             let sb = f.create_block();
             f.blocks[sb.index()].cold = f.blocks[x.dest.index()].cold;
             f.layout.push(sb);
+            crate::util::pipe_fast_mark_cfg_dirty();
             append_store_backs(f, sb, &x.fields);
             let dest = edge(f, x.term, x.edge);
             let j = f.make_inst(InstData::Jump { dest }, &[]);

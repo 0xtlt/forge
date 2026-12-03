@@ -37,15 +37,62 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     if f.slots.is_empty() || f.layout.len() < 3 {
         return false;
     }
-    let has_load = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { addr, .. } if matches!(decompose(f, *addr, 0).0, Base::Slot(_))));
-    if !has_load {
+    let entry = f.entry_block();
+    // Fast pre-check: at least one non-entry block must have a non-volatile
+    // integer load from a stack slot before its first write/call/terminator.
+    let mut cand_blocks: SmallVec<[Block; 8]> = SmallVec::new();
+    for &b in &f.layout {
+        if Some(b) == entry {
+            continue;
+        }
+        for &i in f.block_insts(b) {
+            let d = *f.inst(i);
+            if d.writes_memory() || d.is_call() || d.is_terminator() {
+                break;
+            }
+            if let InstData::Load { ty, flags, addr, .. } = d
+                && ty.is_int()
+                && !flags.contains(MemFlags::VOLATILE)
+                && matches!(decompose(f, addr, 0).0, Base::Slot(_))
+            {
+                cand_blocks.push(b);
+                break;
+            }
+        }
+    }
+    if cand_blocks.is_empty() {
         return false;
     }
     let (escaped, slots) = AliasInfo::slots(f);
+    if escaped.count() == f.slots.len() {
+        return false;
+    }
     let slot_of = |f: &Function, v: Value| {
         let s = slots.get(f.resolve(v).index()).copied().unwrap_or(StackSlot::INVALID);
         (s.is_valid() && !escaped.contains(s.index())).then_some(s)
     };
+    // Verify at least one candidate block actually loads from a non-escaped slot
+    // before building incoming edges and terminator-to-block mapping.
+    cand_blocks.retain(|b| {
+        let b = *b;
+        for &i in f.block_insts(b) {
+            let d = *f.inst(i);
+            if d.writes_memory() || d.is_call() || d.is_terminator() {
+                break;
+            }
+            if let InstData::Load { ty, flags, addr, .. } = d
+                && ty.is_int()
+                && !flags.contains(MemFlags::VOLATILE)
+                && slot_of(f, addr).is_some()
+            {
+                return true;
+            }
+        }
+        false
+    });
+    if cand_blocks.is_empty() {
+        return false;
+    }
     let incoming = incoming_edges(f);
     let term_block = {
         let mut m = rustc_hash::FxHashMap::default();
@@ -56,12 +103,10 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         }
         m
     };
-    let entry = f.entry_block();
     let mut changed = false;
-    for bi in 0..f.layout.len() {
-        let b = f.layout[bi];
+    for b in cand_blocks {
         let inc = &incoming[b.index()];
-        if Some(b) == entry || inc.len() < 2 || inc.len() > MAX_EDGES {
+        if inc.len() < 2 || inc.len() > MAX_EDGES {
             continue;
         }
         // Plain branches only: an edge argument is added to each, and a

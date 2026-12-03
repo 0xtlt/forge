@@ -53,22 +53,8 @@ fn rev_index(f: &Function, x: Value) -> Option<(Value, Value)> {
 /// `(n - 1) - i` against `n` is true (`slice::reverse`, `iter().rev()`
 /// indexing): `i < n` means `n >= 1` and `n - 1 - i` in `[0, n - 1]`.
 fn ult_run(f: &mut Function) -> bool {
-    // Only a compare of `(n - 1) - i` or `n - (i + 1)` against `n` can fold.
-    // Most functions have none; avoid allocating/walking the dominator tree.
-    let has_rev_cmp = f.layout_insts().any(|(_, ins)| {
-        let InstData::Icmp { cc, args: [x, y] } = *f.inst(ins) else { return false };
-        let (x, y) = (f.resolve(x), f.resolve(y));
-        let (lhs, rhs) = match cc {
-            IntCC::Ult | IntCC::Uge => (x, y),
-            IntCC::Ugt | IntCC::Ule => (y, x),
-            _ => return false,
-        };
-        rev_index(f, lhs).is_some_and(|(n, _)| n == rhs)
-    });
-    if !has_rev_cmp {
-        return false;
-    }
-    // (target block, i, n)
+    // Check branch terminators first (10x fewer than instructions): only a
+    // `brif` on an unsigned comparison can produce an `i < n` fact.
     let mut facts: Vec<(Block, Value, Value)> = Vec::new();
     for &b in &f.layout {
         let Some(term) = f.terminator(b) else { continue };
@@ -90,6 +76,21 @@ fn ult_run(f: &mut Function) -> bool {
         }
     }
     if facts.is_empty() {
+        return false;
+    }
+    // Only a compare of `(n - 1) - i` or `n - (i + 1)` against `n` can fold.
+    // Most functions have none; avoid allocating/walking the dominator tree.
+    let has_rev_cmp = f.layout_insts().any(|(_, ins)| {
+        let InstData::Icmp { cc, args: [x, y] } = *f.inst(ins) else { return false };
+        let (x, y) = (f.resolve(x), f.resolve(y));
+        let (lhs, rhs) = match cc {
+            IntCC::Ult | IntCC::Uge => (x, y),
+            IntCC::Ugt | IntCC::Ule => (y, x),
+            _ => return false,
+        };
+        rev_index(f, lhs).is_some_and(|(n, _)| n == rhs)
+    });
+    if !has_rev_cmp {
         return false;
     }
     let ana = crate::util::analyses_dom(f);
@@ -244,6 +245,21 @@ fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
             for idx in 0..f.blocks[b.index()].insts.len() {
                 let i = f.blocks[b.index()].insts[idx];
                 budget = budget.saturating_sub(1);
+                if matches!(
+                    f.inst(i),
+                    InstData::Iconst { .. }
+                        | InstData::Fconst { .. }
+                        | InstData::Vconst { .. }
+                        | InstData::StackAddr { .. }
+                        | InstData::SymbolAddr { .. }
+                        | InstData::TlsAddr { .. }
+                        | InstData::Trap { .. }
+                        | InstData::LandingPad
+                        | InstData::Fence { .. }
+                        | InstData::VariadicStart
+                ) {
+                    continue;
+                }
                 let mut args: SmallVec<[Value; 4]> = SmallVec::new();
                 f.for_each_arg(i, |v| args.push(f.resolve(v)));
                 let mut any_match = false;
@@ -262,7 +278,12 @@ fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
                         any_match = true;
                         continue;
                     }
-                    if !matches!(f.values[v.index()].def, ValueDef::Result(..)) || iconst_of(f, v).is_some() {
+                    if !f.value_type(v).is_int()
+                        || !matches!(
+                            f.value_inst_data(v),
+                            Some(InstData::Unary { .. } | InstData::Binary { .. } | InstData::Icmp { .. } | InstData::Select { .. })
+                        )
+                    {
                         continue;
                     }
                     if let Some(bits) = constant_under(f, v, &mut sc.memo, 16, &mut eval_budget)
@@ -353,9 +374,16 @@ fn value_eq_run(f: &mut Function) -> bool {
                 if budget == 0 { break 'facts; }
                 budget -= 1;
                 let i = f.blocks[b.index()].insts[idx];
-                let cancels = matches!(f.inst(i), InstData::Binary { op: BinaryOp::Bxor | BinaryOp::Isub, args: [a, b] }
-                    if (f.resolve(*a) == from && f.resolve(*b) == to) || (f.resolve(*a) == to && f.resolve(*b) == from));
-                if cancels || matches!(f.inst(i), InstData::Icmp { .. } | InstData::Switch { .. }) {
+                let has_from = match *f.inst(i) {
+                    InstData::Binary { op: BinaryOp::Bxor | BinaryOp::Isub, args: [a, b] } => {
+                        let (ra, rb) = (f.resolve(a), f.resolve(b));
+                        (ra == from && rb == to) || (ra == to && rb == from)
+                    }
+                    InstData::Icmp { args: [a, b], .. } => f.resolve(a) == from || f.resolve(b) == from,
+                    InstData::Switch { arg, .. } => f.resolve(arg) == from,
+                    _ => false,
+                };
+                if has_from {
                     resolve_args(f, i);
                     f.map_args(i, |v| if v == from { changed = true; to } else { v });
                 }
@@ -499,6 +527,7 @@ fn niche_eq_run(f: &mut Function) -> bool {
             let insts = &mut f.blocks[block.index()].insts;
             insts.insert(insts.len() - 1, cmp);
             f.insts[term.index()] = InstData::Brif { cond: value, then_dest, else_dest };
+            crate::util::pipe_fast_mark_cfg_dirty();
             changed = true;
         }
     }
@@ -527,6 +556,7 @@ fn niche_switch_run(f: &mut Function) -> bool {
         cases.sort_unstable_by_key(|c| c.0);
         let table = f.create_switch(SwitchData { cases, default });
         f.insts[term.index()] = InstData::Switch { arg: tag.raw, table };
+        crate::util::pipe_fast_mark_cfg_dirty();
         changed = true;
     }
     changed

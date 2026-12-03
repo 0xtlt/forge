@@ -957,12 +957,31 @@ fn emit(f: &mut Function, blk: Block, lp: Option<&LoopCx>, g: Parts, plan: &Plan
 // ------------------------------------------------------------- store seeds
 
 /// Packs runs of consecutive stores, block by block.
+#[inline]
+fn is_slp_store_val(f: &Function, value: Value) -> bool {
+    match f.value_inst_data(value) {
+        Some(InstData::Binary { .. }) => true,
+        Some(InstData::Unary { op, .. }) => !matches!(op, UnaryOp::Bitcast | UnaryOp::NonNull),
+        _ => false,
+    }
+}
+
 fn slp_stores(f: &mut Function) -> bool {
-    let mut cand_blocks: Vec<Block> = Vec::new();
+    let mut cand_blocks: SmallVec<[Block; 8]> = SmallVec::new();
     for &b in &f.layout {
-        let n = f.block_insts(b).iter().filter(|&&i| matches!(f.inst(i), InstData::Store { value, .. } if matches!(f.value_type(*value).bits(), 32 | 64))).count();
-        if n >= 2 {
-            cand_blocks.push(b);
+        let mut n = 0usize;
+        for &i in f.block_insts(b) {
+            if let InstData::Store { flags, value, .. } = *f.inst(i)
+                && !flags.contains(MemFlags::VOLATILE)
+                && matches!(f.value_type(value).bits(), 32 | 64)
+                && is_slp_store_val(f, value)
+            {
+                n += 1;
+                if n >= 2 {
+                    cand_blocks.push(b);
+                    break;
+                }
+            }
         }
     }
     if cand_blocks.is_empty() {
@@ -979,7 +998,11 @@ fn slp_stores(f: &mut Function) -> bool {
         for &i in f.block_insts(b) {
             if let InstData::Store { flags, value, addr, offset } = *f.inst(i) {
                 let ty = f.value_type(value);
-                if flags.contains(MemFlags::VOLATILE) || !(ty.is_int() || ty.is_float()) || !matches!(ty.bits(), 32 | 64) {
+                if flags.contains(MemFlags::VOLATILE)
+                    || !(ty.is_int() || ty.is_float())
+                    || !matches!(ty.bits(), 32 | 64)
+                    || !is_slp_store_val(f, value)
+                {
                     continue;
                 }
                 let (base, off) = decompose(f, addr, offset as i64);
@@ -1276,7 +1299,13 @@ fn slp_pairs_block(f: &mut Function, b: Block, roots: bool) -> bool {
 
 fn slp_loops(f: &mut Function) -> bool {
     let loops = crate::vectorize::two_block_loops(f);
-    let mut changed = retype_float_params(f, &loops);
+    if loops.is_empty() {
+        return false;
+    }
+    let has_fp_bitcast = f.layout_insts().any(|(_, i)| {
+        matches!(f.inst(i), InstData::Unary { op: UnaryOp::Bitcast, ty, .. } if matches!(ty, Type::F32 | Type::F64))
+    });
+    let mut changed = has_fp_bitcast && retype_float_params(f, &loops);
     for (h, b) in loops {
         if f.block_params(h).len() >= 2 && slp_loop(f, h, b) {
             changed = true;

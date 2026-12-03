@@ -98,8 +98,7 @@ fn replace_uses(f: &mut Function, uses: &mut [u32], from: Value, to: Value) {
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    let a = crate::vecload::run(f) | crate::vecload::join_words(f);
-    combine(f, cx.decls) | a
+    combine_inner(f, cx.decls, true)
 }
 
 #[derive(Default)]
@@ -115,8 +114,149 @@ thread_local! {
 }
 
 pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
-    let folded = crate::options().threeway_fold && fold_ord_params(f);
-    let mut changed = folded;
+    combine_inner(f, decls, false)
+}
+
+fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bool {
+    let mut sc = COMBINE_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    let memcmp_id = decls.func_by_name("memcmp");
+    let threeway = crate::options().threeway_fold;
+    let entry = f.entry_block();
+    let mut changed = false;
+
+    // Single fused scan: count uses AND detect whether `vecload::run`,
+    // `vecload::join_words`, `fold_ord_params`, `simplify_remainder_tests`, or
+    // `memcmp` eq-only analysis could apply. On >95% of calls none of the
+    // pre-passes apply, eliminating 3 full-function walks.
+    let mut resolved = crate::util::pipe_operands_resolved(f);
+    let mut has_v128_cand = false;
+    let mut has_bor64 = false;
+    let mut has_rem = false;
+    let mut has_non_entry_int_param = false;
+
+    let scan_uses = |f: &Function,
+                     sc: &mut CombineScratch,
+                     resolved: bool,
+                     check_pre: bool,
+                     has_v128_cand: &mut bool,
+                     has_bor64: &mut bool,
+                     has_rem: &mut bool,
+                     has_non_entry_int_param: &mut bool| {
+        sc.uses.clear();
+        sc.uses.resize(f.values.len(), 0);
+        sc.memcmp_eq.clear();
+        sc.memcmp_calls.clear();
+        macro_rules! bump {
+            ($v:expr) => {{
+                let v = if resolved { $v } else { f.resolve($v) };
+                sc.uses[v.index()] += 1;
+            }};
+        }
+        for &b in &f.layout {
+            if check_pre && threeway && !*has_non_entry_int_param && Some(b) != entry {
+                *has_non_entry_int_param = f.block_params(b).iter().any(|&p| f.value_type(p).is_int());
+            }
+            for &i in f.block_insts(b) {
+                match *f.inst(i) {
+                    InstData::Iconst { .. }
+                    | InstData::Fconst { .. }
+                    | InstData::Vconst { .. }
+                    | InstData::StackAddr { .. }
+                    | InstData::SymbolAddr { .. }
+                    | InstData::TlsAddr { .. }
+                    | InstData::Trap { .. }
+                    | InstData::LandingPad
+                    | InstData::Fence { .. }
+                    | InstData::VariadicStart => {}
+                    InstData::Unary { arg, .. } | InstData::Splat { arg, .. } => bump!(arg),
+                    InstData::Load { ty, addr, .. } => {
+                        if check_pre && run_vecload && ty == Type::V128 {
+                            *has_v128_cand = true;
+                        }
+                        bump!(addr);
+                    }
+                    InstData::AtomicLoad { addr, .. } => bump!(addr),
+                    InstData::Binary { op, args: [a, b2] } => {
+                        if matches!(op, BinaryOp::Urem | BinaryOp::Srem) {
+                            *has_rem = true;
+                        } else if check_pre && run_vecload && op == BinaryOp::Bor && !*has_bor64 && f.value_type(a) == Type::I64 {
+                            *has_bor64 = true;
+                        }
+                        bump!(a);
+                        bump!(b2);
+                    }
+                    InstData::Icmp { args: [a, b2], .. }
+                    | InstData::Fcmp { args: [a, b2], .. }
+                    | InstData::Overflow { args: [a, b2], .. }
+                    | InstData::Store { value: a, addr: b2, .. }
+                    | InstData::AtomicStore { value: a, addr: b2, .. } => {
+                        bump!(a);
+                        bump!(b2);
+                    }
+                    InstData::Select { cond, args: [a, b2] } => {
+                        bump!(cond);
+                        bump!(a);
+                        bump!(b2);
+                    }
+                    InstData::InsertLane { shape, args: [a, b2], .. } => {
+                        if check_pre && run_vecload && matches!(shape, VecShape::I32x4 | VecShape::I64x2) {
+                            *has_v128_cand = true;
+                        }
+                        bump!(a);
+                        bump!(b2);
+                    }
+                    InstData::Call { callee, args } => {
+                        for &v in f.list(args) {
+                            bump!(v);
+                        }
+                        if memcmp_id == Some(callee) && f.num_results(i) == 1 {
+                            sc.memcmp_calls.push((f.first_result(i), i, true));
+                        }
+                    }
+                    InstData::Jump { dest } => {
+                        for &v in f.list(dest.args) {
+                            bump!(v);
+                        }
+                    }
+                    InstData::Brif { cond, then_dest, else_dest } => {
+                        bump!(cond);
+                        for &v in f.list(then_dest.args) {
+                            bump!(v);
+                        }
+                        for &v in f.list(else_dest.args) {
+                            bump!(v);
+                        }
+                    }
+                    InstData::Return { args } => {
+                        for &v in f.list(args) {
+                            bump!(v);
+                        }
+                    }
+                    _ => {
+                        f.for_each_arg(i, |v| bump!(v));
+                    }
+                }
+            }
+        }
+    };
+
+    scan_uses(f, &mut sc, resolved, true, &mut has_v128_cand, &mut has_bor64, &mut has_rem, &mut has_non_entry_int_param);
+    let mut pre_changed = false;
+    if has_v128_cand && crate::vecload::run(f) {
+        pre_changed = true;
+    }
+    if has_bor64 && crate::vecload::join_words(f) {
+        pre_changed = true;
+    }
+    if has_non_entry_int_param && fold_ord_params(f) {
+        pre_changed = true;
+    }
+    if pre_changed {
+        changed = true;
+        resolved = false;
+        has_rem = false;
+    }
+
     let ana = if f.layout.len() > 1 { Some(crate::util::analyses_rpo(f)) } else { None };
     let single_block = if f.layout.len() == 1 { [f.layout[0]] } else { [Block::INVALID] };
     let order: &[Block] = match &ana {
@@ -132,98 +272,100 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
             keep.insert(b.index());
         }
         f.layout.retain(|b| keep.contains(b.index()));
+        crate::util::pipe_fast_mark_cfg_dirty();
         changed = true;
+        pre_changed = true;
+    }
+    if pre_changed {
+        let (mut d1, mut d2, mut d3) = (false, false, false);
+        scan_uses(f, &mut sc, resolved, false, &mut d1, &mut d2, &mut has_rem, &mut d3);
+    }
+    if has_rem && simplify_remainder_tests(f) {
+        changed = true;
+        let (mut d1, mut d2, mut d3, mut d4) = (false, false, false, false);
+        scan_uses(f, &mut sc, false, false, &mut d1, &mut d2, &mut d3, &mut d4);
+    }
+    if !sc.memcmp_calls.is_empty() {
+        finish_memcmp_eq_only(f, &mut sc.memcmp_calls, &mut sc.memcmp_eq);
     }
     // Operands only need resolving once something has been replaced (passes
     // leave no aliased operands behind).
     let mut alias_bloom = 0u64;
-    let mut sc = COMBINE_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
-    sc.uses.clear();
-    sc.uses.resize(f.values.len(), 0);
-    sc.memcmp_eq.clear();
-    sc.memcmp_calls.clear();
-    let memcmp_id = decls.func_by_name("memcmp");
-    let mut has_rem = false;
-    for &b in &f.layout {
-        for &i in f.block_insts(b) {
-            let d = f.inst(i);
-            match *d {
-                InstData::Iconst { .. }
-                | InstData::Fconst { .. }
+    let CombineScratch { mut out, mut uses, memcmp_eq, memcmp_calls } = sc;
+    for &b in order {
+        let mut old = std::mem::take(&mut f.blocks[b.index()].insts);
+        let mut dirty_out = false;
+        out.clear();
+        for (idx, &inst) in old.iter().enumerate() {
+            if alias_bloom != 0 {
+                resolve_args_bloom(f, inst, alias_bloom);
+            }
+            // Fast skip for instruction kinds `simplify` never transforms.
+            let skip = match *f.inst(inst) {
+                InstData::Fconst { .. }
                 | InstData::Vconst { .. }
                 | InstData::StackAddr { .. }
                 | InstData::SymbolAddr { .. }
                 | InstData::TlsAddr { .. }
                 | InstData::Trap { .. }
-                | InstData::LandingPad => {}
-                InstData::Unary { arg, .. } | InstData::Load { addr: arg, .. } | InstData::Splat { arg, .. } => {
-                    sc.uses[f.resolve(arg).index()] += 1;
+                | InstData::LandingPad
+                | InstData::Fence { .. }
+                | InstData::VariadicStart
+                | InstData::Jump { .. }
+                | InstData::Return { .. }
+                | InstData::Invoke { .. } => true,
+                InstData::Iconst { ty, imm } => {
+                    matches!(ty, Type::I64 | Type::I128) || (imm >= 0 && (imm as u64) <= ty.mask())
                 }
-                InstData::Binary { op, args: [a, b2] } => {
-                    if matches!(op, BinaryOp::Urem | BinaryOp::Srem) {
-                        has_rem = true;
-                    }
-                    sc.uses[f.resolve(a).index()] += 1;
-                    sc.uses[f.resolve(b2).index()] += 1;
+                InstData::Load { addr, .. } => {
+                    let a = if resolved { addr } else { f.resolve(addr) };
+                    !matches!(
+                        f.value_inst_data(a),
+                        Some(
+                            InstData::SymbolAddr { .. }
+                                | InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. }
+                                | InstData::Unary { op: UnaryOp::NonNull | UnaryOp::Bitcast, .. }
+                        )
+                    )
                 }
-                InstData::Icmp { args: [a, b2], .. }
-                | InstData::Fcmp { args: [a, b2], .. }
-                | InstData::Overflow { args: [a, b2], .. }
-                | InstData::Store { value: a, addr: b2, .. } => {
-                    sc.uses[f.resolve(a).index()] += 1;
-                    sc.uses[f.resolve(b2).index()] += 1;
+                InstData::Store { addr, .. } => {
+                    let a = if resolved { addr } else { f.resolve(addr) };
+                    !matches!(
+                        f.value_inst_data(a),
+                        Some(
+                            InstData::Binary { op: BinaryOp::Iadd, .. }
+                                | InstData::Unary { op: UnaryOp::NonNull, .. }
+                        )
+                    )
                 }
-                InstData::Select { cond, args: [a, b2] } => {
-                    sc.uses[f.resolve(cond).index()] += 1;
-                    sc.uses[f.resolve(a).index()] += 1;
-                    sc.uses[f.resolve(b2).index()] += 1;
+                _ => false,
+            };
+            if skip {
+                if dirty_out {
+                    out.push(inst);
                 }
-                InstData::Call { callee, args } => {
-                    for &v in f.list(args) {
-                        sc.uses[f.resolve(v).index()] += 1;
-                    }
-                    if memcmp_id == Some(callee) && f.num_results(i) == 1 {
-                        sc.memcmp_calls.push((f.first_result(i), i, true));
-                    }
-                }
-                _ => {
-                    f.for_each_arg(i, |v| sc.uses[f.resolve(v).index()] += 1);
-                }
-            }
-        }
-    }
-    if has_rem && simplify_remainder_tests(f) {
-        changed = true;
-        sc.uses.clear();
-        sc.uses.resize(f.values.len(), 0);
-        for &b in &f.layout {
-            for &i in f.block_insts(b) {
-                f.for_each_arg(i, |v| sc.uses[f.resolve(v).index()] += 1);
-            }
-        }
-    }
-    if !sc.memcmp_calls.is_empty() {
-        finish_memcmp_eq_only(f, &mut sc.memcmp_calls, &mut sc.memcmp_eq);
-    }
-    let CombineScratch { mut out, mut uses, memcmp_eq, memcmp_calls } = sc;
-    for &b in order {
-        let mut old = std::mem::take(&mut f.blocks[b.index()].insts);
-        out.clear();
-        // `out` is the buffer of an earlier block: grow it once.
-        out.reserve(old.len());
-        for &inst in &old {
-            if alias_bloom != 0 {
-                resolve_args_bloom(f, inst, alias_bloom);
+                continue;
             }
             let mut iters = 0;
             loop {
+                let prev_len = out.len();
                 let act = {
                     let mut c = Cx { f, out: &mut out, decls, memcmp_eq: &memcmp_eq, uses: &mut uses };
                     simplify(&mut c, inst)
                 };
+                if !dirty_out && (out.len() != prev_len || !matches!(act, Act::Keep)) {
+                    dirty_out = true;
+                    let added = out.len();
+                    out.reserve(old.len().saturating_sub(idx) + idx);
+                    out.resize(idx + added, Inst::INVALID);
+                    out.copy_within(0..added, idx);
+                    out[..idx].copy_from_slice(&old[..idx]);
+                }
                 match act {
                     Act::Keep => {
-                        out.push(inst);
+                        if dirty_out {
+                            out.push(inst);
+                        }
                         break;
                     }
                     Act::Replace(v) => {
@@ -246,6 +388,9 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
                         break;
                     }
                     Act::Rewrite(d) => {
+                        if d.is_terminator() {
+                            crate::util::pipe_fast_mark_cfg_dirty();
+                        }
                         f.insts[inst.index()] = d;
                         count_new_uses(f, &mut uses, inst);
                         changed = true;
@@ -258,8 +403,12 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
                 }
             }
         }
-        old.clear();
-        f.blocks[b.index()].insts = std::mem::replace(&mut out, old);
+        if dirty_out {
+            old.clear();
+            f.blocks[b.index()].insts = std::mem::replace(&mut out, old);
+        } else {
+            f.blocks[b.index()].insts = old;
+        }
     }
     if out.capacity() > 1 << 16 {
         out = Vec::new();
@@ -742,7 +891,7 @@ pub fn umax_upto(f: &Function, v: Value, depth: u32, limit: u32) -> u128 {
     }
     let Some(d) = f.value_inst_data(v) else { return full };
     let r = match *d {
-        InstData::Iconst { .. } => iconst_of(f, v).unwrap().1,
+        InstData::Iconst { ty, imm } => mask(ty, imm as i128 as u128),
         InstData::Icmp { .. } | InstData::Fcmp { .. } => 1,
         InstData::VBitmask { shape, .. } => (1 << shape.lanes()) - 1,
         InstData::Load { flags, .. } if flags.contains(MemFlags::BOOL) => 1,
@@ -756,10 +905,15 @@ pub fn umax_upto(f: &Function, v: Value, depth: u32, limit: u32) -> u128 {
         }
         InstData::Unary { op: UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt, ty, .. } => ty.bits() as u128,
         InstData::Binary { op, args: [a, b] } => match op {
-            BinaryOp::Band => umax_of(f, a, depth + 1).min(umax_of(f, b, depth + 1)),
-            BinaryOp::Umin => umax_of(f, a, depth + 1).min(umax_of(f, b, depth + 1)),
+            BinaryOp::Band | BinaryOp::Umin => {
+                let ma = umax_of(f, a, depth + 1);
+                if ma == 0 { 0 } else { ma.min(umax_of(f, b, depth + 1)) }
+            }
             BinaryOp::Urem => match iconst_of(f, b) {
-                Some((_, c)) if c != 0 => (c - 1).min(umax_of(f, a, depth + 1)),
+                Some((_, c)) if c != 0 => {
+                    let bound = c - 1;
+                    if bound == 0 { 0 } else { bound.min(umax_of(f, a, depth + 1)) }
+                }
                 _ => umax_of(f, a, depth + 1),
             },
             BinaryOp::Ushr => match iconst_of(f, b) {
@@ -778,19 +932,32 @@ pub fn umax_upto(f: &Function, v: Value, depth: u32, limit: u32) -> u128 {
                 _ => umax_of(f, a, depth + 1),
             },
             BinaryOp::Bor | BinaryOp::Bxor => {
-                let m = umax_of(f, a, depth + 1).max(umax_of(f, b, depth + 1));
-                if m == 0 { 0 } else { full >> (m.leading_zeros() - (128 - ty.bits())) }
+                let ma = umax_of(f, a, depth + 1);
+                if ma == full {
+                    full
+                } else {
+                    let m = ma.max(umax_of(f, b, depth + 1));
+                    if m == 0 { 0 } else { full >> (m.leading_zeros() - (128 - ty.bits())) }
+                }
             }
             BinaryOp::Iadd => {
-                let (x, y) = (umax_of(f, a, depth + 1), umax_of(f, b, depth + 1));
-                match x.checked_add(y) {
-                    Some(s) if s <= full => s,
-                    _ => full,
+                let x = umax_of(f, a, depth + 1);
+                if x >= full {
+                    full
+                } else {
+                    let y = umax_of(f, b, depth + 1);
+                    match x.checked_add(y) {
+                        Some(s) if s <= full => s,
+                        _ => full,
+                    }
                 }
             }
             _ => full,
         },
-        InstData::Select { args: [a, b], .. } => umax_of(f, a, depth + 1).max(umax_of(f, b, depth + 1)),
+        InstData::Select { args: [a, b], .. } => {
+            let ma = umax_of(f, a, depth + 1);
+            if ma >= full { full } else { ma.max(umax_of(f, b, depth + 1)) }
+        }
         _ => full,
     };
     r.min(full)

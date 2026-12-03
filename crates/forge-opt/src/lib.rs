@@ -194,7 +194,8 @@ enum Requirement {
     ThreeBlocks,
     ParamPair,
     Loop,
-    HasAlloc,
+    HasAllocDealloc,
+    HasAllocMemOp,
     HasMemOp,
     HasStoreOrMemOp,
     HasMemcmp,
@@ -219,6 +220,8 @@ impl FuncFlags {
     const MEMCMP: u16 = 1 << 5;
     const INVOKE: u16 = 1 << 6;
     const FP_HEAVY: u16 = 1 << 7;
+    const DEALLOC: u16 = 1 << 8;
+    const CALL_INDIRECT: u16 = 1 << 9;
 
     fn compute(f: &Function, cx: &PassCtx) -> Self {
         let mut bits = 0u16;
@@ -227,6 +230,7 @@ impl FuncFlags {
         }
         let check_unwind = cx.decls.unwind;
         let check_load = !f.ro_args.is_empty();
+        const CALL_FLAGS: u16 = FuncFlags::ALLOC | FuncFlags::DEALLOC | FuncFlags::MEMCMP;
         for &b in &f.layout {
             for &i in f.block_insts(b) {
                 match *f.inst(i) {
@@ -236,12 +240,15 @@ impl FuncFlags {
                     InstData::Invoke { .. } | InstData::LandingPad if check_unwind => bits |= Self::INVOKE,
                     InstData::Binary { op: forge_ir::BinaryOp::Fdiv, .. }
                     | InstData::Unary { op: forge_ir::UnaryOp::Sqrt, .. } => bits |= Self::FP_HEAVY,
-                    InstData::Call { callee, .. } if bits & (Self::ALLOC | Self::MEMCMP) != (Self::ALLOC | Self::MEMCMP) => {
+                    InstData::CallIndirect { .. } => bits |= Self::CALL_INDIRECT,
+                    InstData::Call { callee, .. } if bits & CALL_FLAGS != CALL_FLAGS => {
                         let d = cx.decls.func(callee);
                         if bits & Self::MEMCMP == 0 && d.linkage == forge_ir::Linkage::Import && d.name == "memcmp" {
                             bits |= Self::MEMCMP;
                         } else if bits & Self::ALLOC == 0 && heapfwd::callee_is(cx.decls, callee, "__rust_alloc") {
                             bits |= Self::ALLOC;
+                        } else if bits & Self::DEALLOC == 0 && heapfwd::callee_is(cx.decls, callee, "__rust_dealloc") {
+                            bits |= Self::DEALLOC;
                         }
                     }
                     _ => {}
@@ -254,6 +261,11 @@ impl FuncFlags {
     #[inline]
     fn has(self, mask: u16) -> bool {
         self.0 & mask != 0
+    }
+
+    #[inline]
+    fn has_all(self, mask: u16) -> bool {
+        self.0 & mask == mask
     }
 }
 
@@ -275,7 +287,8 @@ impl Requirement {
             // Loop-only passes: skipped immediately on acyclic functions.
             "deadloop" | "peel" | "licm" | "loop_loads" | "unroll" | "runroll" | "loop_vectorize"
             | "loop_idiom" | "rotate" | "bump" | "field_cursor" | "rewalk" => Self::Loop,
-            "heap2stack" | "heapfwd" => Self::HasAlloc,
+            "heap2stack" => Self::HasAllocDealloc,
+            "heapfwd" => Self::HasAllocMemOp,
             "memcpyopt" | "small_copy" => Self::HasMemOp,
             "dse" => Self::HasStoreOrMemOp,
             "slice_cmp" => Self::HasMemcmp,
@@ -305,7 +318,8 @@ impl Requirement {
             self,
             Self::StackSlotLoop
                 | Self::Loop
-                | Self::HasAlloc
+                | Self::HasAllocDealloc
+                | Self::HasAllocMemOp
                 | Self::HasMemOp
                 | Self::HasStoreOrMemOp
                 | Self::HasMemcmp
@@ -327,7 +341,8 @@ impl Requirement {
             Self::ThreeBlocks => f.layout.len() >= 3,
             Self::ParamPair => f.layout.iter().skip(1).any(|&b| f.block_params(b).len() >= 2),
             Self::Loop => flags.unwrap().has(FuncFlags::LOOP),
-            Self::HasAlloc => flags.unwrap().has(FuncFlags::ALLOC),
+            Self::HasAllocDealloc => flags.unwrap().has_all(FuncFlags::ALLOC | FuncFlags::DEALLOC),
+            Self::HasAllocMemOp => flags.unwrap().has_all(FuncFlags::ALLOC | FuncFlags::MEMOP),
             Self::HasMemOp => flags.unwrap().has(FuncFlags::MEMOP),
             Self::HasStoreOrMemOp => flags.unwrap().has(FuncFlags::STORE),
             Self::HasMemcmp => flags.unwrap().has(FuncFlags::MEMCMP),
@@ -359,7 +374,21 @@ struct PipelineStep {
     is_ifconv: bool,
     is_runroll: bool,
     is_slp: bool,
+    is_cfg_simplify: bool,
+    is_sroa: bool,
+    is_jump_thread: bool,
+    is_memcpyopt: bool,
+    is_dse: bool,
+    is_heap2stack: bool,
+    is_heapfwd: bool,
+    dirties_slots: bool,
+    dirties_thread: bool,
+    dirties_mem: bool,
+    dirties_heap: bool,
     reads_attrs: bool,
+    cfg_preserving: bool,
+    cfg_read_first: bool,
+    compact_preserving: bool,
     stage_d_kind: u8, // 0: none, 1: sroa, 2: instcombine, 3: cse, 4: mem_clean (memcpyopt/dse/heapfwd)
 }
 
@@ -581,11 +610,61 @@ pub(crate) fn options() -> &'static Options {
                 is_ifconv: name == "ifconv",
                 is_runroll: name == "runroll",
                 is_slp: name == "slp",
+                is_cfg_simplify: name == "cfg_simplify",
+                is_sroa: name == "sroa",
+                is_jump_thread: name == "jump_thread",
+                is_memcpyopt: name == "memcpyopt",
+                is_dse: name == "dse",
+                is_heap2stack: name == "heap2stack",
+                is_heapfwd: name == "heapfwd",
+                dirties_slots: !matches!(
+                    name,
+                    "ro_args" | "dse" | "fsched"
+                        | "layout" | "compact" | "coiv" | "hoist" | "sink"
+                        | "bump" | "rotate" | "branch_dup" | "slp" | "slp_pairs"
+                ),
+                dirties_thread: !matches!(
+                    name,
+                    "ro_args" | "dce" | "dse" | "memcpyopt" | "heap2stack" | "heapfwd"
+                        | "fsched" | "layout" | "compact" | "hoist" | "sink"
+                        | "bump" | "rotate" | "branch_dup" | "slp" | "slp_pairs"
+                        | "small_copy" | "slice_cmp"
+                ),
+                dirties_mem: !matches!(
+                    name,
+                    "ro_args" | "coiv" | "hoist" | "sink" | "bump" | "rotate"
+                        | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "layout"
+                        | "compact" | "chain_resumes" | "switch_branches" | "merge_ends"
+                        | "merge_tails" | "slice_cmp" | "small_copy" | "append_copy"
+                        | "field_cursor"
+                ),
+                dirties_heap: !matches!(
+                    name,
+                    "ro_args" | "dse" | "coiv" | "hoist" | "sink" | "bump" | "rotate"
+                        | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "layout"
+                        | "compact" | "chain_resumes" | "switch_branches" | "merge_ends"
+                        | "merge_tails" | "slice_cmp" | "small_copy" | "append_copy"
+                        | "field_cursor"
+                ),
                 reads_attrs: matches!(
                     name,
                     "cse" | "memcpyopt" | "dse" | "heap2stack" | "heapfwd" | "licm"
                         | "append_copy" | "rewalk" | "slp" | "tagphi" | "loop_vectorize" | "cfg_simplify"
                 ),
+                cfg_preserving: matches!(
+                    name,
+                    "ro_args" | "dce" | "dse" | "fsched" | "layout"
+                        | "memcpyopt" | "heapfwd" | "eqprop" | "coiv"
+                        | "slp" | "slp_pairs" | "hoist" | "sink" | "tagphi"
+                        | "sroa" | "instcombine" | "cse" | "licm"
+                ),
+                cfg_read_first: matches!(
+                    name,
+                    "cse" | "licm" | "deadloop" | "unroll" | "runroll" | "rotate"
+                        | "loop_loads" | "bump" | "hoist" | "sink" | "heap2stack" | "heapfwd"
+                        | "memcpyopt" | "slp" | "tagsplit" | "peel" | "rewalk" | "layout"
+                ),
+                compact_preserving: matches!(name, "layout" | "ro_args"),
                 stage_d_kind: match name {
                     "sroa" => 1,
                     "instcombine" => 2,
@@ -635,7 +714,12 @@ pub fn run_pass(name: &str, func: &mut Function, cx: &PassCtx) -> bool {
     if opts.disabled.iter().any(|d| d == name) {
         return false;
     }
-    run_pass_at(pass_index(name), func, cx, opts, true)
+    let idx = pass_index(name);
+    let step = opts.steps[idx];
+    util::pipe_fast_before_pass(step.cfg_preserving, step.cfg_read_first);
+    let changed = run_pass_at(idx, func, cx, opts, true, cx.decls.unwind, cx.decls.unwind);
+    util::pipe_fast_after_pass(func, changed, step.cfg_preserving, step.is_compact);
+    changed
 }
 
 fn pass_index(name: &str) -> usize {
@@ -658,15 +742,26 @@ pub(crate) fn pipeline_indices(level: OptLevel) -> (&'static [usize], &'static [
 }
 
 /// [`run_pass`] of `PASSES[idx]`, known to be enabled.
-fn run_pass_at(idx: usize, func: &mut Function, cx: &PassCtx, opts: &Options, run_body: bool) -> bool {
+fn run_pass_at(
+    idx: usize,
+    func: &mut Function,
+    cx: &PassCtx,
+    opts: &Options,
+    run_body: bool,
+    force_invoke_check: bool,
+    may_have_invoke: bool,
+) -> bool {
     let name = PASSES[idx].name;
     let t0 = opts.time.then(Instant::now);
     let mut changed = run_body && (PASSES[idx].run)(func, cx);
     // Instructions a pass left after an invoking call run on the normal
     // edge only: give them their block, so that the next pass does not
     // take their values for available on the unwind path.
-    if cx.decls.unwind && forge_ir::unwind::has_invoke_tail(func) {
-        changed |= forge_ir::unwind::split_invoke_tails(func);
+    if (force_invoke_check || (changed && may_have_invoke)) && forge_ir::unwind::has_invoke_tail(func) {
+        if forge_ir::unwind::split_invoke_tails(func) {
+            util::pipe_fast_mark_cfg_dirty();
+            changed = true;
+        }
     }
     if let Some(t0) = t0 {
         let ns = t0.elapsed().as_nanos() as u64;
@@ -758,6 +853,20 @@ fn run_pipeline(
     let mut epoch = 0u32;
     let mut non_dce_epoch = 0u32;
     let mut cse_clean_non_dce = u32::MAX;
+    let mut cfg_epoch = 0u32;
+    let mut cfg_clean_epoch = u32::MAX;
+    let mut compact_epoch = 0u32;
+    let mut compact_clean_epoch = u32::MAX;
+    let mut slot_epoch = 0u32;
+    let mut slot_clean_epoch = u32::MAX;
+    let mut thread_epoch = 0u32;
+    let mut thread_clean_epoch = u32::MAX;
+    let mut mem_epoch = 0u32;
+    let mut memcpyopt_clean_epoch = u32::MAX;
+    let mut dse_clean_epoch = u32::MAX;
+    let mut heap_epoch = 0u32;
+    let mut heap2stack_clean_epoch = u32::MAX;
+    let mut heapfwd_clean_epoch = u32::MAX;
     let mut clean_at = [u32::MAX; PASSES.len()];
     let mut noop_at = [u32::MAX; PASSES.len()];
     let mut cached_flags: Option<FuncFlags> = None;
@@ -772,6 +881,30 @@ fn run_pipeline(
             noop_at[idx] = 0;
             if steps[idx].is_cse {
                 cse_clean_non_dce = 0;
+            }
+            if steps[idx].is_cfg_simplify {
+                cfg_clean_epoch = 0;
+            }
+            if steps[idx].is_compact {
+                compact_clean_epoch = 0;
+            }
+            if steps[idx].is_sroa {
+                slot_clean_epoch = 0;
+            }
+            if steps[idx].is_jump_thread {
+                thread_clean_epoch = 0;
+            }
+            if steps[idx].is_memcpyopt {
+                memcpyopt_clean_epoch = 0;
+            }
+            if steps[idx].is_dse {
+                dse_clean_epoch = 0;
+            }
+            if steps[idx].is_heap2stack {
+                heap2stack_clean_epoch = 0;
+            }
+            if steps[idx].is_heapfwd {
+                heapfwd_clean_epoch = 0;
             }
         }
     }
@@ -791,6 +924,12 @@ fn run_pipeline(
         }
     }
     let _sharing = Sharing;
+    if opts.verify_each {
+        if let Some((b, i, v)) = util::find_aliased_operand(func) {
+            panic!("forge-opt: pipeline entry had aliased operand {v} in {i} ({b}) of {}", func.name);
+        }
+    }
+    let _pipe_fast = util::pipe_fast_enter(func, true);
     for idx in indices {
         let step = steps[idx];
         if step.is_slp {
@@ -817,6 +956,30 @@ fn run_pipeline(
                 }
             }
             if step.is_cse && cse_clean_non_dce == non_dce_epoch {
+                continue;
+            }
+            if step.is_cfg_simplify && cfg_clean_epoch == cfg_epoch {
+                continue;
+            }
+            if step.is_compact && compact_clean_epoch == compact_epoch {
+                continue;
+            }
+            if step.is_sroa && slot_clean_epoch == slot_epoch {
+                continue;
+            }
+            if step.is_jump_thread && thread_clean_epoch == thread_epoch {
+                continue;
+            }
+            if step.is_memcpyopt && memcpyopt_clean_epoch == mem_epoch {
+                continue;
+            }
+            if step.is_dse && dse_clean_epoch == mem_epoch {
+                continue;
+            }
+            if step.is_heap2stack && heap2stack_clean_epoch == heap_epoch {
+                continue;
+            }
+            if step.is_heapfwd && heapfwd_clean_epoch == heap_epoch {
                 continue;
             }
         }
@@ -849,24 +1012,75 @@ fn run_pipeline(
         }
         alias::share(step.shares_alias);
         let made = (func.values.len(), func.insts.len());
+        let dce_cfg_sig = if adaptive && step.is_dce && cfg_clean_epoch == cfg_epoch {
+            let mut params = 0usize;
+            let mut single = 0usize;
+            for &b in &func.layout {
+                params += func.blocks[b.index()].params.len();
+                single += usize::from(func.blocks[b.index()].insts.len() <= 1);
+            }
+            Some((params, single))
+        } else {
+            None
+        };
+        let force_invoke = cx.decls.unwind && check_incoming_invoke_tails;
+        let may_have_invoke = cx.decls.unwind && cached_flags.is_none_or(|fl| fl.has(FuncFlags::INVOKE));
         check_incoming_invoke_tails = false;
-        if run_pass_at(idx, func, cx, opts, run_body) {
+        util::pipe_fast_before_pass(step.cfg_preserving, step.cfg_read_first);
+        let pass_changed = run_pass_at(idx, func, cx, opts, run_body, force_invoke, may_have_invoke);
+        util::pipe_fast_after_pass(func, pass_changed, step.cfg_preserving, step.is_compact);
+        if pass_changed {
             if step.is_compact {
                 // Compacting only renumbers live arenas and drops dead entries;
                 // it cannot expose new rewrites for other passes.
                 clean_at[idx] = epoch;
                 noop_at[idx] = epoch;
+                compact_clean_epoch = compact_epoch;
                 alias::share(false);
             } else {
                 epoch += 1;
                 if !step.is_dce {
                     non_dce_epoch += 1;
+                    cfg_epoch += 1;
+                } else if let Some((params_before, single_before)) = dce_cfg_sig {
+                    let mut params = 0usize;
+                    let mut single = 0usize;
+                    for &b in &func.layout {
+                        params += func.blocks[b.index()].params.len();
+                        single += usize::from(func.blocks[b.index()].insts.len() <= 1);
+                    }
+                    if params != params_before || single != single_before {
+                        cfg_epoch += 1;
+                    }
+                } else {
+                    cfg_epoch += 1;
+                }
+                if !step.compact_preserving {
+                    compact_epoch += 1;
+                }
+                if step.dirties_slots {
+                    slot_epoch += 1;
+                }
+                if step.dirties_thread {
+                    thread_epoch += 1;
+                }
+                if step.dirties_mem {
+                    mem_epoch += 1;
+                }
+                if step.dirties_heap {
+                    heap_epoch += 1;
                 }
                 if adaptive && step.idempotent {
                     clean_at[idx] = epoch;
                 }
                 if step.is_cse {
                     cse_clean_non_dce = non_dce_epoch;
+                }
+                if step.is_cfg_simplify {
+                    cfg_clean_epoch = cfg_epoch;
+                }
+                if step.is_sroa {
+                    slot_clean_epoch = slot_epoch;
                 }
                 if step.is_loop_xform {
                     loop_xform_changed = true;
@@ -879,8 +1093,11 @@ fn run_pipeline(
                 }
                 alias::share(false);
                 if step.invalidates_flags {
-                    // Devirtualization can expose direct allocator or memcmp calls.
-                    cached_flags = None;
+                    // Devirtualization can expose direct allocator or memcmp calls,
+                    // which only happens when a CallIndirect was present.
+                    if cached_flags.is_some_and(|fl| fl.has(FuncFlags::CALL_INDIRECT)) {
+                        cached_flags = None;
+                    }
                 } else if let Some(fl) = &mut cached_flags {
                     if step.adds_memop {
                         fl.0 |= FuncFlags::MEMOP | FuncFlags::STORE;
@@ -896,8 +1113,33 @@ fn run_pipeline(
             if step.is_cse {
                 cse_clean_non_dce = non_dce_epoch;
             }
+            if step.is_cfg_simplify {
+                cfg_clean_epoch = cfg_epoch;
+            }
+            if step.is_compact {
+                compact_clean_epoch = compact_epoch;
+            }
+            if step.is_sroa {
+                slot_clean_epoch = slot_epoch;
+            }
+            if step.is_jump_thread {
+                thread_clean_epoch = thread_epoch;
+            }
+            if step.is_memcpyopt {
+                memcpyopt_clean_epoch = mem_epoch;
+            }
+            if step.is_dse {
+                dse_clean_epoch = mem_epoch;
+            }
+            if step.is_heap2stack {
+                heap2stack_clean_epoch = heap_epoch;
+            }
+            if step.is_heapfwd {
+                heapfwd_clean_epoch = heap_epoch;
+            }
             // (Instructions made and left unused are no reported change.)
             if made != (func.values.len(), func.insts.len()) {
+                compact_epoch += 1;
                 alias::share(false);
             }
         }
@@ -911,6 +1153,14 @@ fn run_pipeline(
             if noop_at[idx] == epoch
                 || (step.idempotent && clean_at[idx] == epoch)
                 || (step.is_cse && cse_clean_non_dce == non_dce_epoch)
+                || (step.is_cfg_simplify && cfg_clean_epoch == cfg_epoch)
+                || (step.is_compact && compact_clean_epoch == compact_epoch)
+                || (step.is_sroa && slot_clean_epoch == slot_epoch)
+                || (step.is_jump_thread && thread_clean_epoch == thread_epoch)
+                || (step.is_memcpyopt && memcpyopt_clean_epoch == mem_epoch)
+                || (step.is_dse && dse_clean_epoch == mem_epoch)
+                || (step.is_heap2stack && heap2stack_clean_epoch == heap_epoch)
+                || (step.is_heapfwd && heapfwd_clean_epoch == heap_epoch)
             {
                 out_clean |= 1u64 << idx;
             }
