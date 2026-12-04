@@ -347,7 +347,7 @@ block0(v0: i64):
 fn debug_info_round_trip_and_merge() {
     let unit = |dir: &str, f: &str, files: &[&str], file: u32| {
         let dfiles: String = files.iter().map(|n| format!("dfile \"{n}\"\n")).collect();
-        let (l1, l2) = (pack_loc(file, 7, 5), pack_loc(file, 9, 0));
+        let (l1, l2) = (format!("{file} 7 5"), format!("{file} 9 0"));
         format!(
             "debug \"forge\" \"{f}\" \"{dir}\"\n{dfiles}dfunc @{f} \"m::{f}\" {file} 6\ndfunc @dead_{f} \"m::dead\" 0 1\n\
              decl @dead_{f}(i64) -> i64 import\n\n\
@@ -438,6 +438,31 @@ fn composite_parameter_layout_survives_text_serialization() {
     let text = "(f32 aggregate 3 4, f32, f32, i64 aggregate 2 8, i64)";
     let module = parse_module(&format!("decl @c{text} import\n")).unwrap();
     assert_eq!(crate::print::sig_to_string(&module.decls.funcs[0].sig), text);
+}
+
+/// Text written before columns: `loc` and one number, the file index (14
+/// bits) and the line (18 bits). It is the same file and line today.
+#[test]
+fn legacy_text_locations_are_converted() {
+    let old = |file: u32, line: u32| file << 18 | line;
+    let src = format!(
+        "debug \"forge\" \"unit\" \"/src\"\ndfile \"a.rs\"\ndfile \"b.rs\"\ndfunc @f \"m::f\" 1 6\n\n\
+         func @f(i64) -> i64 export {{\nblock0(v0: i64):\n  loc {}\n  v1 = iconst.i64 1\n  loc {}\n  v2 = iadd v0, v1\n  loc 0\n  v3 = iadd v2, v1\n  loc {}\n  return v3\n}}\n",
+        old(1, 7), old(0, 200_000), old(16_383, 262_143),
+    );
+    let m = parse_module(&src).unwrap();
+    let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+    assert_eq!(f.locs.iter().map(|&l| unpack_loc(l)).collect::<Vec<_>>(), [(1, 7, 0), (0, 200_000, 0), (0, 0, 0), (16_383, 262_143, 0)]);
+    assert_eq!(legacy_loc(old(1, 7)), pack_loc(1, 7, 0));
+    // It is written with columns, and read back unchanged.
+    let text = module_to_string(&m);
+    assert!(text.contains("\n  loc 1 7 0\n") && text.contains("\n  loc 0 200000 0\n") && text.contains("\n  loc 0\n"), "{text}");
+    let again = parse_module(&text).unwrap();
+    assert_eq!(again.body(again.decls.func_by_name("f").unwrap()).unwrap().locs, f.locs);
+    // No location of either format.
+    for bad in ["loc 4294967296", "loc 268435456 1 1", "loc 1 16777216 1", "loc 1 1 4096", "loc 1 1"] {
+        assert!(parse_module(&src.replacen(&format!("loc {}", old(1, 7)), bad, 1)).is_err(), "{bad}");
+    }
 }
 
 #[test]

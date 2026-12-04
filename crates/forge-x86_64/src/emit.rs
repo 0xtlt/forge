@@ -1286,6 +1286,10 @@ fn emit_body(
     let edits = &ra.edits;
     live.clear();
     live.extend(lc.emit_seq.iter().map(|&li| li as usize).filter(|&li| li == 0 || forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id));
+    // The source location of each instruction: none without debug info,
+    // and then nothing is looked up per instruction.
+    let inst_locs = em.inst_locs;
+    let dbg = !inst_locs.is_empty();
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         let mut ek = edits.partition_point(|e| e.gap < mb.start);
@@ -1321,9 +1325,9 @@ fn emit_body(
         // A line-table row where the block starts, whatever the row before
         // it is: the first location of its instructions. (The prologue
         // keeps the function's line.)
-        if !em.inst_locs.is_empty() {
+        if dbg {
             em.cur_row = 0;
-            let loc = em.inst_locs[mb.start as usize..mb.end as usize].iter().copied().find(|&l| l != 0).unwrap_or(0);
+            let loc = inst_locs[mb.start as usize..mb.end as usize].iter().copied().find(|&l| l != 0).unwrap_or(0);
             if !em.code.is_empty() {
                 em.row(loc);
             }
@@ -1334,8 +1338,8 @@ fn emit_body(
             em.scratch_busy = false;
             em.xscratch_busy = false;
             // A line-table row where the source location changes.
-            if let Some(&loc) = em.inst_locs.get(i as usize) {
-                em.row(loc);
+            if dbg {
+                em.row(inst_locs[i as usize]);
             }
             while ek < edits.len() && edits[ek].gap < i {
                 ek += 1;

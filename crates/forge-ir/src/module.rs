@@ -363,6 +363,14 @@ const FILE_BITS: u32 = 28;
 const LINE_BITS: u32 = 24;
 const COL_BITS: u32 = 12;
 
+/// A location of the format before columns (32 bits: file index in 14
+/// bits, line in 18) as a [`pack_loc`] location, without a column. The
+/// sidecars and the text written then are still read.
+#[inline]
+pub fn legacy_loc(old: u32) -> u64 {
+    if old == 0 { 0 } else { pack_loc(old >> 18, old & ((1 << 18) - 1), 0) }
+}
+
 /// File index, line and column of a [`pack_loc`] location.
 #[inline]
 pub fn unpack_loc(loc: u64) -> (u32, u32, u32) {

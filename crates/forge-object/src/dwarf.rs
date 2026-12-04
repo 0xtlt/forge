@@ -82,15 +82,23 @@ const CONST_ADD_PC: u32 = (255 - OPCODE_BASE) / LINE_RANGE;
 /// The rows `(code offset, packed location)` of a function of `size` bytes,
 /// after its `DW_LNE_set_address`, and the end of the sequence. `head` is
 /// the function's own location (its row is at offset 0; no line: none).
-fn line_sequence(line: &mut Vec<u8>, head: u64, rows: impl Iterator<Item = (u32, u64)>, size: u64) {
+/// A location in none of the unit's `files` is no location.
+fn line_sequence(line: &mut Vec<u8>, files: u32, head: u64, rows: impl Iterator<Item = (u32, u64)>, size: u64) {
     let (mut file, mut ln, mut col, mut at) = (1u32, 1u32, 0u32, 0u32);
     // Rows written: the first one of the code (the one after the
     // function's own) ends the prologue.
     let mut written = 0u32;
-    let body = u32::from(forge_ir::unpack_loc(head).1 != 0);
+    let (head_file, head_line, _) = forge_ir::unpack_loc(head);
+    let body = u32::from(head_line != 0 && head_file < files);
     for (k, (off, loc)) in std::iter::once((0, head)).chain(rows).enumerate() {
         let (f, l, c) = forge_ir::unpack_loc(loc);
-        if l == 0 || (written != 0 && f + 1 == file && l == ln && c == col) {
+        if l == 0 || f >= files {
+            continue;
+        }
+        // (The row that ends the prologue is written even where it
+        // repeats the function's own: a debugger stops there.)
+        let prologue_end = k != 0 && written == body;
+        if written != 0 && !prologue_end && f + 1 == file && l == ln && c == col {
             continue;
         }
         if f + 1 != file {
@@ -103,7 +111,7 @@ fn line_sequence(line: &mut Vec<u8>, head: u64, rows: impl Iterator<Item = (u32,
             uleb(line, c as u64);
             col = c;
         }
-        if k != 0 && written == body {
+        if prologue_end {
             line.push(10); // DW_LNS_set_prologue_end
         }
         written += 1;
@@ -215,7 +223,7 @@ pub(crate) fn emit(
         line_relocs.push((line.len() as u64, r.sym, r.addend));
         line.extend_from_slice(&[0; 8]);
         let head = forge_ir::pack_loc(r.func.file, r.func.line, 0);
-        line_sequence(&mut line, head, r.rows.iter().copied(), r.size);
+        line_sequence(&mut line, dbg.files.len() as u32, head, r.rows.iter().copied(), r.size);
     }
     let len = (line.len() - 4) as u32;
     line[0..4].copy_from_slice(&len.to_le_bytes());
@@ -256,7 +264,8 @@ pub(crate) fn emit(
         info.extend_from_slice(&(r.size as u32).to_le_bytes());
         cstr(&mut info, &r.func.name);
         cstr(&mut info, &r.func.linkage_name);
-        uleb(&mut info, r.func.file as u64 + 1);
+        // (0: no file, for an index that is none of the unit's files.)
+        uleb(&mut info, if (r.func.file as usize) < dbg.files.len() { r.func.file as u64 + 1 } else { 0 });
         uleb(&mut info, r.func.line as u64);
     }
     info.push(0); // end of the unit's children
@@ -331,27 +340,35 @@ mod tests {
     }
 
     /// The rows `line_sequence` must describe.
-    fn expected(head: u64, rows: &[(u32, u64)], size: u64) -> (Vec<Row>, i64) {
+    fn expected(files: u32, head: u64, rows: &[(u32, u64)], size: u64) -> (Vec<Row>, i64) {
         let (mut at, mut last, mut out) = (0, None, Vec::<Row>::new());
-        let body = usize::from(unpack_loc(head).1 != 0);
+        let body = usize::from(unpack_loc(head).1 != 0 && unpack_loc(head).0 < files);
         for (k, &(off, loc)) in std::iter::once(&(0, head)).chain(rows).enumerate() {
             let (f, l, c) = unpack_loc(loc);
             let pos = (i64::from(f) + 1, i64::from(l), i64::from(c));
-            if l == 0 || last == Some(pos) {
+            let prologue_end = k != 0 && out.len() == body;
+            if l == 0 || f >= files || (last == Some(pos) && !prologue_end) {
                 continue;
             }
             at = at.max(i64::from(off));
             last = Some(pos);
-            out.push((at, pos.0, pos.1, pos.2, k != 0 && out.len() == body));
+            out.push((at, pos.0, pos.1, pos.2, prologue_end));
         }
         (out, at.max(size as i64))
     }
 
-    fn check_from(head: u64, rows: &[(u32, u64)], size: u64) -> Vec<u8> {
+    /// The files of the unit of the tests.
+    const FILES: u32 = 4;
+
+    fn check_files(files: u32, head: u64, rows: &[(u32, u64)], size: u64) -> Vec<u8> {
         let mut p = Vec::new();
-        line_sequence(&mut p, head, rows.iter().copied(), size);
-        assert_eq!(decode(&p), expected(head, rows, size), "{head} {rows:?}");
+        line_sequence(&mut p, files, head, rows.iter().copied(), size);
+        assert_eq!(decode(&p), expected(files, head, rows, size), "{files} {head} {rows:?}");
         p
+    }
+
+    fn check_from(head: u64, rows: &[(u32, u64)], size: u64) -> Vec<u8> {
+        check_files(FILES, head, rows, size)
     }
 
     fn check(rows: &[(u32, u64)], size: u64) -> Vec<u8> {
@@ -402,6 +419,43 @@ mod tests {
     }
 
     #[test]
+    fn the_prologue_ends_at_the_first_row_of_the_code_even_where_it_repeats_the_function_s() {
+        let row = |off, line, col| (off, pack_loc(0, line, col));
+        // A one-line function: its code is on its own line, without a
+        // column. The row is written again, with `prologue_end`.
+        let p = check_from(pack_loc(0, 7, 0), &[row(8, 7, 0), row(12, 7, 0), row(16, 8, 3)], 24);
+        assert_eq!(p, [
+            18 + 6, // line 7
+            10, 18 + 8 * 14, // prologue end, +8 bytes
+            5, 3, 18 + 1 + 8 * 14, // column 3, +8 bytes and +1 line (the row at 12 is a repeat)
+            2, 8, 0, 1, 1,
+        ]);
+        assert_eq!(decode(&p).0, [(0, 1, 7, 0, false), (8, 1, 7, 0, true), (16, 1, 8, 3, false)]);
+        // The only row of the code, at the function's first byte.
+        let p = check_from(pack_loc(0, 7, 0), &[row(0, 7, 0)], 4);
+        assert_eq!(decode(&p).0, [(0, 1, 7, 0, false), (0, 1, 7, 0, true)]);
+        // Rows without a line before it are not the first row of the code.
+        let p = check_from(pack_loc(0, 7, 0), &[row(0, 0, 0), row(4, 7, 0), row(8, 7, 0)], 12);
+        assert_eq!(decode(&p).0, [(0, 1, 7, 0, false), (4, 1, 7, 0, true)]);
+    }
+
+    #[test]
+    fn a_file_index_out_of_the_table_is_no_location() {
+        let row = |off, file, line| (off, pack_loc(file, line, 1));
+        // Two files: indices 0 and 1 (files 1 and 2 of the table).
+        let p = check_files(2, pack_loc(1, 7, 0), &[row(4, 2, 8), row(8, 1, 9), row(12, 70_000, 10), row(16, 0, 11)], 20);
+        assert_eq!(decode(&p).0, [(0, 2, 7, 0, false), (8, 2, 9, 1, true), (16, 1, 11, 1, false)]);
+        assert!(!p.windows(2).any(|w| w[0] == 4 && w[1] > 2), "no `DW_LNS_set_file` past the table: {p:?}");
+        // The function's own file: no row for it, and the first row of
+        // the code ends the prologue.
+        let p = check_files(2, pack_loc(2, 7, 0), &[row(4, 0, 8)], 8);
+        assert_eq!(decode(&p).0, [(4, 1, 8, 1, true)]);
+        // No file at all.
+        let p = check_files(0, pack_loc(0, 7, 0), &[row(4, 0, 8)], 8);
+        assert_eq!(decode(&p), (vec![], 8));
+    }
+
+    #[test]
     fn decoded_rows_are_unchanged() {
         // Every line step and address step around the limits.
         for line in -20i64..=20 {
@@ -430,7 +484,8 @@ mod tests {
                 line = (line + i64::from(next(40)) - 20).max(0);
                 (off, pack_loc(next(3), line as u32, [0, 5, 9, 200][next(4) as usize]))
             }).collect();
-            check_from(head, &rows, u64::from(off + next(50)));
+            // (Sometimes a file of the rows is not in the table.)
+            check_files(2 + next(2), head, &rows, u64::from(off + next(50)));
         }
     }
 }

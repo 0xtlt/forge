@@ -770,7 +770,20 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
         }
         let first = p.ident()?;
         if first == "loc" && matches!(p.peek(), Some(Tok::Int(_))) {
-            loc = p.integer("source location")?;
+            // `loc <file> <line> <column>`; one number is a location of
+            // before columns (file and line in 32 bits; 0: none).
+            let first: u32 = p.integer("source location")?;
+            loc = if matches!(p.peek(), Some(Tok::Int(_))) {
+                let line: u32 = p.integer("source line")?;
+                let col: u32 = p.integer("source column")?;
+                let l = crate::pack_loc(first, line, col);
+                if crate::unpack_loc(l) != (first, line, col) {
+                    return p.err("source location out of range");
+                }
+                l
+            } else {
+                crate::legacy_loc(first)
+            };
             continue;
         }
         // slot / sig decls

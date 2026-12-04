@@ -3454,7 +3454,11 @@ fn sink_edge_increments(c: &mut LowerCtx) {
                 if blocked { break; }
                 if reads_old { last = j; }
             }
-            if last != i { c.insts[i..=last].rotate_left(1); }
+            if last != i {
+                c.insts[i..=last].rotate_left(1);
+                // The source locations move with their instructions.
+                if let Some(locs) = c.inst_locs.get_mut(i..=last) { locs.rotate_left(1); }
+            }
         }
     }
 }
@@ -4929,6 +4933,39 @@ mod zero_store_tests {
         assert!(offs.contains(&i64::MAX), "{offs:?}");
         assert!(offs.contains(&0), "{offs:?}");
         assert_eq!(zero_store(&zb(p, i64::MAX)), None);
+    }
+}
+
+#[cfg(test)]
+mod sink_tests {
+    use super::*;
+
+    /// The increment of a block argument goes after the instructions that
+    /// read the old value: its source location goes with it.
+    #[test]
+    fn a_sunk_increment_keeps_its_source_location() {
+        let [old, new, base, other] = [0, 1, 2, 3].map(|n| Reg::vreg(VReg(n)));
+        let inc = MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: new, rn: old, imm: 1, lsl12: false };
+        let store = MInst::Store { op: StoreOp::X64, rt: old, mem: AMode::RegOff { rn: base, off: 0 } };
+        let after = MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: other, rn: base, imm: 8, lsl12: false };
+        let (l_inc, l_store, l_after) = (pack_loc(0, 7, 5), pack_loc(0, 8, 9), pack_loc(0, 9, 1));
+        let mut c = LowerCtx {
+            insts: vec![inc, store, after],
+            inst_locs: vec![l_inc, l_store, l_after],
+            mblocks: vec![MBlock { start: 0, end: 3, ..Default::default() }],
+            vreg_class: vec![RegClass::Int; 4],
+            args_pool: vec![new.as_vreg().unwrap()],
+            ..Default::default()
+        };
+        sink_edge_increments(&mut c);
+        assert_eq!(c.insts, [store, inc, after]);
+        assert_eq!(c.inst_locs, [l_store, l_inc, l_after]);
+        // Without debug info there is no table.
+        c.insts = vec![inc, store, after];
+        c.inst_locs.clear();
+        sink_edge_increments(&mut c);
+        assert_eq!(c.insts, [store, inc, after]);
+        assert!(c.inst_locs.is_empty());
     }
 }
 

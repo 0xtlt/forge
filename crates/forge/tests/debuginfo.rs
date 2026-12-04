@@ -11,7 +11,7 @@
 //!   per function: the function's own line, then its code from a
 //!   `prologue_end` row on.
 
-use forge::ir::{pack_loc, unpack_loc};
+use forge::ir::unpack_loc;
 use object::{Object, ObjectSection};
 
 const TRIPLES: [&str; 4] = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu"];
@@ -22,7 +22,7 @@ const WORK: [(u32, u32, u32); 5] = [(0, 11, 5), (0, 12, 9), (0, 13, 5), (0, 14, 
 const LEAF: [(u32, u32, u32); 2] = [(1, 4, 5), (1, 5, 9)];
 
 fn module(debug: bool) -> forge::ir::Module {
-    let loc = |(file, line, col): (u32, u32, u32)| if debug { format!("  loc {}\n", pack_loc(file, line, col)) } else { String::new() };
+    let loc = |(file, line, col): (u32, u32, u32)| if debug { format!("  loc {file} {line} {col}\n") } else { String::new() };
     let header = if debug {
         "debug \"forge\" \"unit\" \"/src\"\ndfile \"lib.rs\"\ndfile \"other.rs\"\ndfunc @work \"m::work\" 0 10\ndfunc @leaf \"m::leaf\" 1 3\n"
     } else {

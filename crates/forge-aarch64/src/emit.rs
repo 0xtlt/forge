@@ -3898,6 +3898,10 @@ fn emit_body(
     in_const.resize(lc.num_mblock_ids as usize, IntConstants::default());
     let mut seen_preds = vec![0u32; lc.num_mblock_ids as usize];
     prev_targets.clear();
+    // The source location of each instruction: none without debug info,
+    // and then nothing is looked up per instruction.
+    let inst_locs = em.inst_locs;
+    let dbg = !inst_locs.is_empty();
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         let inherits = pos > 0 && npreds[mb.id as usize] == 1 && prev_targets.contains(&mb.id) && !pads[mb.id as usize];
@@ -3956,11 +3960,11 @@ fn emit_body(
         // before it is (code moves after emission, block by block): the
         // block's location, or the first one of its instructions. (The
         // prologue keeps the function's line.)
-        if !lc.block_locs.is_empty() || !em.inst_locs.is_empty() {
+        if dbg || !lc.block_locs.is_empty() {
             em.cur_row = 0;
             let loc = match lc.block_locs.get(mb.id as usize) {
                 Some(&loc) if loc != 0 => loc,
-                _ => em.inst_locs.get(mb.start as usize..mb.end as usize).and_then(|l| l.iter().copied().find(|&l| l != 0)).unwrap_or(0),
+                _ => inst_locs.get(mb.start as usize..mb.end as usize).and_then(|l| l.iter().copied().find(|&l| l != 0)).unwrap_or(0),
             };
             if !em.code.is_empty() {
                 em.row(loc);
@@ -3996,8 +4000,8 @@ fn emit_body(
         for i in mb.start..mb.end {
             em.at = i;
             // A line-table row where the source location changes.
-            if let Some(&loc) = em.inst_locs.get(i as usize) {
-                em.row(loc);
+            if dbg {
+                em.row(inst_locs[i as usize]);
             }
             while ek < edits.len() && edits[ek].gap < i {
                 ek += 1;

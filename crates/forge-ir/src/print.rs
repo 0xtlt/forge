@@ -284,7 +284,9 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
         write_sig(out, s);
         out.push('\n');
     }
-    // The source location of the instructions that follow (`loc 0`: none).
+    // The source location of the instructions that follow: `loc <file>
+    // <line> <column>` (`loc 0`: none). (`loc` and one number other than
+    // 0 is a location of before columns: read, never written.)
     let mut loc = 0u64;
     for &b in &f.layout {
         write!(out, "{b}")?;
@@ -308,7 +310,12 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
             if !f.locs.is_empty() {
                 let l = f.locs.get(inst.index()).copied().unwrap_or(0);
                 if l != loc {
-                    writeln!(out, "  loc {l}")?;
+                    if l == 0 {
+                        out.push_str("  loc 0\n");
+                    } else {
+                        let (file, line, col) = crate::unpack_loc(l);
+                        writeln!(out, "  loc {file} {line} {col}")?;
+                    }
                     loc = l;
                 }
             }

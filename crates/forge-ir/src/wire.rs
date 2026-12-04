@@ -1291,6 +1291,14 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     Ok(decls)
 }
 
+/// Function flag: the source locations are 64 bits wide (file, line and
+/// column, see [`pack_loc`](crate::pack_loc)), each written as its
+/// difference (xor) with the one before. Without it they are the 32-bit
+/// locations of before columns ([`legacy_loc`](crate::legacy_loc)), one
+/// `varu32` each: such a body is still read, and a reader of that format
+/// rejects the flag.
+pub(crate) const LOCS_COLUMNS: u8 = 0x20;
+
 /// Encode a `Function`. When `include_header` is false (e.g. sidecar bodies
 /// where `name` and `sig` are already in `decls.funcs[entry.id]`), omit `name`
 /// and `sig` to avoid duplicate bytes and string allocations on decode.
@@ -1323,7 +1331,10 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
         || !f.emit_order.is_empty()
         || !f.locs.is_empty()
         || f.heap_promoted != 0;
-    w.u8(fp16 | ((f.pre_opt as u8) << 2) | ((has_tail as u8) << 3) | ((f.ptr_32 as u8) << 4));
+    // (Bit 5: the locations have a column, see `LOCS_COLUMNS`. Set with
+    // locations only: a body without debug info is the bytes it was.)
+    let locs_flag = if f.locs.is_empty() { 0 } else { LOCS_COLUMNS };
+    w.u8(fp16 | ((f.pre_opt as u8) << 2) | ((has_tail as u8) << 3) | ((f.ptr_32 as u8) << 4) | locs_flag);
     w.u8(f.opt_cap);
 
     w.len(f.insts.len());
@@ -1487,7 +1498,9 @@ pub(crate) fn read_function(
         None => (r.string()?, read_signature(r)?),
     };
     let flags = r.u8()?;
-    if flags & 0xe0 != 0 {
+    let has_tail = (flags & 0x08) != 0;
+    let locs_columns = (flags & LOCS_COLUMNS) != 0;
+    if flags & 0xc0 != 0 || (locs_columns && !has_tail) {
         return Err(invalid());
     }
     let aarch64_fp16 = match flags & 0x03 {
@@ -1497,7 +1510,6 @@ pub(crate) fn read_function(
         _ => return Err(invalid()),
     };
     let pre_opt = (flags & 0x04) != 0;
-    let has_tail = (flags & 0x08) != 0;
     let ptr_32 = (flags & 0x10) != 0;
     let opt_cap = r.u8()?;
 
@@ -1656,12 +1668,22 @@ pub(crate) fn read_function(
                 emit_order.push(Block(id));
                 prev_e = id.wrapping_add(1);
             }
-            let (n_locs, mut locs) = r.vec(1)?;
-            let mut prev_l = 0u64;
-            for _ in 0..n_locs {
-                prev_l ^= r.varu64()?;
-                locs.push(prev_l);
-            }
+            let locs = if locs_columns {
+                let (n_locs, mut locs) = r.vec(1)?;
+                let mut prev_l = 0u64;
+                for _ in 0..n_locs {
+                    prev_l ^= r.varu64()?;
+                    locs.push(prev_l);
+                }
+                locs
+            } else {
+                // Written before columns: absolute 32-bit locations.
+                let (n_locs, mut locs) = r.vec(1)?;
+                for _ in 0..n_locs {
+                    locs.push(crate::legacy_loc(r.varu32()?));
+                }
+                locs
+            };
             (heap_promoted, slots, sigs, switches, ro_args, noalias_args, deref_args, emit_order, locs)
         } else {
             (0, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
