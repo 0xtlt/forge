@@ -2360,3 +2360,194 @@ block0(x: i32, y: i32):
     assert_eq!(tags.len(), 2);
     assert_ne!(tags[0], tags[1], "different sret layouts must never share an ICF tag");
 }
+
+#[test]
+fn runtime_folded_addr_multi_use_not_deferred_into_child_arm() {
+    // Regression tests for two P0 miscompiles where `next = base + 12` was
+    // folded into `load notrap next - 8` / `next - 12` (so `push_mem_base`
+    // never emitted `local.get next`). Because `plan_values` still counted
+    // those folded loads as `first_user[next]`, `next` stayed `Pending` past
+    // the block's terminator and was emitted only inside the first child arm,
+    // leaving sibling arms reading an unset local (0):
+    //   1. `scan_loop`: loop cursor `next = ptr + 12` read on the non-matching
+    //      else arm became 0, causing an infinite loop.
+    //   2. `multi_arm_copy`: `next = cur + 12` was emitted only inside the
+    //      `memcpy` arm (`len > 16`), so smaller-copy sibling arms saw 0.
+    //   3. `tree_folded_load` and `brif_cond_folded_load`: folded load inside
+    //      an expression tree or `brif` condition must likewise not count as
+    //      the defining read of `next`.
+    //   4. `frame_folded_multi_use`: stack-frame folding (`stack_addr + 4`
+    //      folded into `fp + off`) with sibling-arm uses.
+    //   5. `self_store_folded`: `store v, v-8` folds `addr` but still reads
+    //      `value`, and `degenerate_switch` / `const_query` never leave a
+    //      deferred value unconsumed.
+    let ir = r#"
+decl @__forge_is_constant_i32(i32) -> i32 import
+
+func @scan_loop(i32, i32) -> i32 export {
+block0(start: i32, end: i32):
+  z = iconst.i32 0
+  c0 = icmp ne start, end
+  brif c0, block1(start, z), block4(z)
+block1(ptr: i32, hits: i32):
+  k12 = iconst.i32 12
+  next = iadd ptr, k12
+  val = load.i32 notrap next-12
+  len = load.i32 notrap next-8
+  k11 = iconst.i32 11
+  is11 = icmp eq len, k11
+  brif is11, block2, block3
+block2:
+  hits2 = iadd hits, val
+  c2 = icmp ne next, end
+  brif c2, block1(next, hits2), block4(hits2)
+block3:
+  c3 = icmp ne next, end
+  brif c3, block1(next, hits), block4(hits)
+block4(res: i32):
+  return res
+}
+
+func @multi_arm_copy(i32, i32) -> i32 export {
+block0(cur: i32, dst: i32):
+  k12 = iconst.i32 12
+  next = iadd cur, k12
+  src = load.i32 notrap next-8
+  len = load.i32 notrap next-4
+  k16 = iconst.i32 16
+  big = icmp ugt len, k16
+  brif big, block1, block2
+block1:
+  memcpy dst, src, len
+  jump block5(next)
+block2:
+  k8 = iconst.i32 8
+  med = icmp uge len, k8
+  brif med, block3, block4
+block3:
+  w = load.i64 src
+  store w, dst
+  jump block5(next)
+block4:
+  b = load.i8 src
+  store b, dst
+  jump block5(next)
+block5(out: i32):
+  return out
+}
+
+func @tree_folded_load(i32, i32) -> i32 export {
+block0(p: i32, flag: i32):
+  k12 = iconst.i32 12
+  next = iadd p, k12
+  x = load.i32 notrap next-8
+  y = iadd x, flag
+  k1 = iconst.i32 1
+  cond = icmp eq y, k1
+  brif cond, block1, block2
+block1:
+  k100 = iconst.i32 100
+  r1 = iadd next, k100
+  return r1
+block2:
+  k200 = iconst.i32 200
+  r2 = iadd next, k200
+  return r2
+}
+
+func @brif_cond_folded_load(i32) -> i32 export {
+block0(p: i32):
+  k12 = iconst.i32 12
+  next = iadd p, k12
+  tag = load.i32 notrap next-8
+  brif tag, block1, block2
+block1:
+  k1 = iconst.i32 1
+  r1 = iadd next, k1
+  return r1
+block2:
+  k2 = iconst.i32 2
+  r2 = iadd next, k2
+  return r2
+}
+
+func @frame_folded_multi_use(i32, i32) -> i32 export {
+  ss0 = slot 16 align 4
+block0(val: i32, flag: i32):
+  base = stack_addr ss0
+  k4 = iconst.i32 4
+  addr = iadd base, k4
+  store notrap val, addr
+  got = load.i32 notrap addr
+  brif flag, block1, block2
+block1:
+  x = load.i32 addr
+  r1 = iadd x, got
+  return r1
+block2:
+  y = load.i32 addr
+  k10 = iconst.i32 10
+  r2 = iadd y, k10
+  return r2
+}
+
+func @self_store_and_misc(i32, i32) -> i32 export {
+block0(p: i32, x: i32):
+  k8 = iconst.i32 8
+  v = iadd p, k8
+  store notrap v, v-8
+  c = iadd x, k8
+  _q = call @__forge_is_constant_i32(c)
+  k1 = iconst.i32 1
+  d = iadd x, k1
+  switch d, block1(v) [0: block1(v), 1: block1(v)]
+block1(out: i32):
+  return out
+}
+"#;
+    run_in_node("folded_addr_defer", ir, r#"
+        // 1. scan_loop: 3 records of 12 bytes at base; only record 1 has len == 11.
+        // Record 0 has len == 6 (takes else arm on first iteration -> hung before fix).
+        const base = 1024 * 48;
+        memory.setInt32(base + 0, 10, true);
+        memory.setInt32(base + 4, 6, true);
+        memory.setInt32(base + 12, 42, true);
+        memory.setInt32(base + 16, 11, true);
+        memory.setInt32(base + 24, 99, true);
+        memory.setInt32(base + 28, 3, true);
+        assert.equal(e.scan_loop(base, base + 36), 42);
+        // No matching len == 11 at all (every iteration takes else arm).
+        memory.setInt32(base + 16, 5, true);
+        assert.equal(e.scan_loop(base, base + 36), 0);
+
+        // 2. multi_arm_copy: exercise len > 16 (memcpy), 8 <= len <= 16, and len < 8.
+        const rec = 1024 * 50;
+        const src = 1024 * 52;
+        const dst = 1024 * 54;
+        for (let i = 0; i < 24; i++) memory.setUint8(src + i, 0x30 + i);
+        memory.setInt32(rec + 4, src, true);
+        for (const len of [20, 8, 3]) {
+            memory.setInt32(rec + 8, len, true);
+            assert.equal(e.multi_arm_copy(rec, dst), rec + 12);
+            assert.equal(memory.getUint8(dst), 0x30);
+        }
+
+        // 3. tree_folded_load and brif_cond_folded_load: both branches must see p + 12.
+        const p = 1024 * 56;
+        memory.setInt32(p + 4, 0, true);
+        assert.equal(e.tree_folded_load(p, 1), p + 12 + 100);
+        assert.equal(e.tree_folded_load(p, 0), p + 12 + 200);
+        assert.equal(e.brif_cond_folded_load(p), p + 12 + 2);
+        memory.setInt32(p + 4, 1, true);
+        assert.equal(e.brif_cond_folded_load(p), p + 12 + 1);
+
+        // 4. frame_folded_multi_use: both branches must read stored value via addr.
+        assert.equal(e.frame_folded_multi_use(7, 1), 14);
+        assert.equal(e.frame_folded_multi_use(7, 0), 17);
+
+        // 5. self_store_and_misc: stores p + 8 at memory[p] and returns p + 8.
+        const q = 1024 * 58;
+        assert.equal(e.self_store_and_misc(q, 5), q + 8);
+        assert.equal(memory.getInt32(q, true), q + 8);
+    "#);
+}

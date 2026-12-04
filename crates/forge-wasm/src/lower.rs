@@ -770,9 +770,26 @@ impl<'a> LowerCx<'a> {
         }
         for &b in &f.layout {
             for &i in f.block_insts(b) {
+                let mut folded_once = self.folded_addr(i);
+                if let Some(a) = folded_once {
+                    folded[a.index()] += 1;
+                }
+                let no_read = self.is_const_query(i);
                 f.for_each_arg(i, |v| {
                     let v = f.resolve(v);
                     uses[v.index()] += 1;
+                    if no_read {
+                        return;
+                    }
+                    if folded_once == Some(v) {
+                        // One use of `v` in `i` is the address operand folded
+                        // into a memarg by `push_mem_base`, which never emits
+                        // `local.get v` for it. Clear `folded_once` so another
+                        // operand of `i` reading the same value (e.g.
+                        // `store v, v`) still counts as a real read.
+                        folded_once = None;
+                        return;
+                    }
                     user[v.index()] = i.index() as u32;
                     if let Some(d) = f.value_inst(v)
                         && pos[d.index()].0 == pos[i.index()].0
@@ -785,15 +802,6 @@ impl<'a> LowerCx<'a> {
                         }
                     }
                 });
-                let (addr, offset, size, flags) = match *f.inst(i) {
-                    InstData::Load { ty, addr, offset, flags } => (addr, offset, ty.bytes(), flags),
-                    InstData::Store { value, addr, offset, flags } => (addr, offset, self.val_ty(value).bytes(), flags),
-                    _ => continue,
-                };
-                let (base, at) = self.fold_addr(addr, offset);
-                if self.frame_access(base, at, size).is_some() || (base != f.resolve(addr) && Self::memarg_offset(flags, at)) {
-                    folded[f.resolve(addr).index()] += 1;
-                }
             }
         }
 
@@ -864,13 +872,17 @@ impl<'a> LowerCx<'a> {
                 if f.resolve(v) != v {
                     continue;
                 }
-                match uses[v.index()] {
+                match uses[v.index()] - folded[v.index()] {
                     0 if f.inst(i).is_removable_if_unused() => self.skip[i.index()] = true,
                     1 => {
                         let u = user[v.index()] as usize;
+                        if u == u32::MAX as usize {
+                            continue;
+                        }
+                        let ui = Inst::new(u);
                         // A user that is never emitted (an address folded
                         // into its memory accesses) does not read it.
-                        if (self.skip[u] && !self.deferred[u]) || self.reads_halves(Inst::new(u)) {
+                        if (self.skip[u] && !self.deferred[u]) || self.reads_halves(ui) || !self.terminator_reads_value(ui, v) {
                             continue;
                         }
                         let (ub, uk) = pos[u];
@@ -1012,9 +1024,73 @@ impl<'a> LowerCx<'a> {
             return false;
         }
         match *f.inst(inst) {
+            InstData::Call { .. } if self.is_const_query(inst) => false,
             InstData::Store { .. } | InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::MemOp { .. } => true,
             InstData::Binary { op: BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem, .. } => true,
             _ => self.deferrable(inst).is_some(),
+        }
+    }
+
+    /// If `inst` is a memory access whose `addr` operand is folded into its
+    /// memarg by [`Self::push_mem_base`] (so `emit_local_get(addr)` is never
+    /// emitted for that operand), returns the resolved `addr` value.
+    fn folded_addr(&self, inst: Inst) -> Option<Value> {
+        let f = self.func;
+        let (addr, offset, size, flags) = match *f.inst(inst) {
+            InstData::Load { ty, addr, offset, flags } => (addr, offset, ty.bytes(), flags),
+            InstData::Store { value, addr, offset, flags } => (addr, offset, self.val_ty(value).bytes(), flags),
+            InstData::AtomicLoad { ty, addr, .. } | InstData::AtomicCas { ty, addr, .. } => (addr, 0, ty.bytes(), MemFlags::ALIGNED),
+            InstData::AtomicStore { value, addr, .. } => (addr, 0, self.val_ty(value).bytes(), MemFlags::ALIGNED),
+            _ => return None,
+        };
+        let resolved = f.resolve(addr);
+        let (base, at) = self.fold_addr(addr, offset);
+        (self.frame_access(base, at, size).is_some() || (base != resolved && Self::memarg_offset(flags, at))).then_some(resolved)
+    }
+
+    /// Whether `inst` is an imported `__forge_is_constant*` intrinsic lowered
+    /// directly to `0` without reading its arguments.
+    fn is_const_query(&self, inst: Inst) -> bool {
+        matches!(
+            *self.func.inst(inst),
+            InstData::Call { callee, .. }
+                if self.decls.func(callee).linkage == forge_ir::Linkage::Import
+                    && self.decls.func(callee).name.starts_with("__forge_is_constant")
+        )
+    }
+
+    /// For a terminator `inst` that may drop unreachable edges (`Invoke`'s
+    /// unwind edge on panic=abort, or `Switch`'s out-of-range / default-equal
+    /// cases), whether lowering `inst` actually reads `v`.
+    fn terminator_reads_value(&self, inst: Inst, v: Value) -> bool {
+        let f = self.func;
+        match *f.inst(inst) {
+            InstData::Invoke { ref normal, .. } => f.list(normal.args).iter().any(|&a| f.resolve(a) == v),
+            InstData::Switch { arg, table } => {
+                let sw = &f.switches[table.index()];
+                let max_key = match self.val_ty(arg) {
+                    Type::I8 => u64::from(u8::MAX),
+                    Type::I16 => u64::from(u16::MAX),
+                    Type::I32 => u64::from(u32::MAX),
+                    Type::I64 => u64::MAX,
+                    _ => return false,
+                };
+                let same = |a: &BlockCall, b: &BlockCall| a.block == b.block && f.list(a.args) == f.list(b.args);
+                let mut has_live_case = false;
+                let mut in_live_case = false;
+                for &(key, ref bc) in &sw.cases {
+                    if key <= max_key && !same(bc, &sw.default) {
+                        has_live_case = true;
+                        if f.list(bc.args).iter().any(|&a| f.resolve(a) == v) {
+                            in_live_case = true;
+                        }
+                    }
+                }
+                (has_live_case && f.resolve(arg) == v)
+                    || in_live_case
+                    || f.list(sw.default.args).iter().any(|&a| f.resolve(a) == v)
+            }
+            _ => true,
         }
     }
 
@@ -1583,12 +1659,41 @@ impl<'a> LowerCx<'a> {
         }
     }
 
+    fn debug_assert_no_pending_multi_use(&self, b: Block) {
+        if cfg!(debug_assertions) {
+            for &inst in self.func.block_insts(b) {
+                if self.multi_use[inst.index()] {
+                    let dst = self.slot(self.func.first_result(inst)).lo;
+                    debug_assert!(
+                        !matches!(self.local_src.get(dst as usize), Some(LocalSrc::Pending(_))),
+                        "multi-use deferred instruction {inst} in {b} was not emitted before branching"
+                    );
+                }
+            }
+        }
+    }
+
+    fn debug_assert_no_pending(&self, b: Block) {
+        if cfg!(debug_assertions) {
+            for &inst in self.func.block_insts(b) {
+                if self.deferred[inst.index()] {
+                    let dst = self.slot(self.func.first_result(inst)).lo;
+                    debug_assert!(
+                        !matches!(self.local_src.get(dst as usize), Some(LocalSrc::Pending(_))),
+                        "deferred instruction {inst} in {b} was not consumed before leaving {b}"
+                    );
+                }
+            }
+        }
+    }
+
     fn emit_reducible_tree(&mut self, info: &ReducibleInfo, b: Block) -> Result<(), CodegenError> {
         if info.is_loop_header[b.index()]
             && let Some((cond, stays, body, exit)) = self.rotation(info, b)
         {
             self.emit_block_body(b)?;
             self.push_loop_test(cond, stays)?;
+            self.debug_assert_no_pending(b);
             self.emit_if();
             *self.labels.last_mut().unwrap() = Label::LoopExit(b);
             self.emit_loop(Label::Loop(b));
@@ -1640,6 +1745,7 @@ impl<'a> LowerCx<'a> {
                 let (cond, stays, _, _) = self.rotation(info, dst).expect("rotated loop");
                 self.emit_block_body(dst)?;
                 self.push_loop_test(cond, stays)?;
+                self.debug_assert_no_pending(dst);
                 self.emit_br_if(depth);
                 self.emit_br(exit);
                 return Ok(());
@@ -1687,10 +1793,12 @@ impl<'a> LowerCx<'a> {
         let term = self.func.terminator(b).ok_or_else(|| CodegenError::Invalid(format!("{b} has no terminator")))?;
         match *self.func.inst(term) {
             InstData::Jump { ref dest } => {
+                self.debug_assert_no_pending_multi_use(b);
                 self.emit_reducible_branch(info, b, dest)?;
             }
             InstData::Invoke { ref normal, .. } => {
                 // panic=abort on wasm32: unwind edge is never taken.
+                self.debug_assert_no_pending_multi_use(b);
                 self.emit_reducible_branch(info, b, normal)?;
             }
             InstData::Brif { cond, ref then_dest, ref else_dest } => {
@@ -1699,16 +1807,19 @@ impl<'a> LowerCx<'a> {
                 // so nothing is needed after the `if` either.
                 if let Some(label) = self.bare_branch(info, b, then_dest) {
                     self.push_cond_i32(cond);
+                    self.debug_assert_no_pending_multi_use(b);
                     let depth = self.find_label_depth(label).ok_or_else(|| CodegenError::Invalid(format!("missing label for {}", then_dest.block)))?;
                     self.emit_br_if(depth);
                     self.emit_reducible_branch(info, b, else_dest)?;
                 } else if let Some(label) = self.bare_branch(info, b, else_dest) {
                     self.push_not_cond_i32(cond)?;
+                    self.debug_assert_no_pending_multi_use(b);
                     let depth = self.find_label_depth(label).ok_or_else(|| CodegenError::Invalid(format!("missing label for {}", else_dest.block)))?;
                     self.emit_br_if(depth);
                     self.emit_reducible_branch(info, b, then_dest)?;
                 } else {
                     self.push_cond_i32(cond);
+                    self.debug_assert_no_pending_multi_use(b);
                     self.emit_if();
                     self.emit_reducible_branch(info, b, then_dest)?;
                     if matches!(self.last_op, op::RETURN | op::UNREACHABLE | op::BR | op::BR_TABLE) {
@@ -1724,6 +1835,7 @@ impl<'a> LowerCx<'a> {
                 }
             }
             InstData::Switch { arg, table } => {
+                self.debug_assert_no_pending_multi_use(b);
                 let sw = &self.func.switches[table.index()];
                 self.emit_switch(arg, &sw.cases, &sw.default, |cx, bc| cx.emit_reducible_branch(info, b, bc), |cx, bc| cx.bare_branch(info, b, bc))?;
             }
@@ -1731,10 +1843,12 @@ impl<'a> LowerCx<'a> {
                 self.emit_return(self.func.list(args))?;
             }
             InstData::Trap { .. } => {
+                self.debug_assert_no_pending_multi_use(b);
                 self.emit_exit(op::UNREACHABLE);
             }
             _ => unreachable!("non-terminator at end of {b}"),
         }
+        self.debug_assert_no_pending(b);
         Ok(())
     }
 
@@ -1772,10 +1886,12 @@ impl<'a> LowerCx<'a> {
             };
             match *self.func.inst(term) {
                 InstData::Jump { ref dest } | InstData::Invoke { normal: ref dest, .. } => {
+                    self.debug_assert_no_pending_multi_use(b);
                     jump_to(self, dest)?;
                 }
                 InstData::Brif { cond, ref then_dest, ref else_dest } => {
                     self.push_cond_i32(cond);
+                    self.debug_assert_no_pending_multi_use(b);
                     self.emit_if();
                     jump_to(self, then_dest)?;
                     self.emit_else();
@@ -1783,6 +1899,7 @@ impl<'a> LowerCx<'a> {
                     self.emit_end();
                 }
                 InstData::Switch { arg, table } => {
+                    self.debug_assert_no_pending_multi_use(b);
                     let sw = &self.func.switches[table.index()];
                     self.emit_switch(arg, &sw.cases, &sw.default, jump_to, |_, _| None)?;
                 }
@@ -1790,10 +1907,12 @@ impl<'a> LowerCx<'a> {
                     self.emit_return(self.func.list(args))?;
                 }
                 InstData::Trap { .. } => {
+                    self.debug_assert_no_pending_multi_use(b);
                     self.emit_exit(op::UNREACHABLE);
                 }
                 _ => unreachable!(),
             }
+            self.debug_assert_no_pending(b);
         }
 
         self.emit_end(); // loop

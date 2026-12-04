@@ -178,6 +178,19 @@ fn hash128(i128s: &[i128]) -> u128 {
     h
 }
 
+#[inline(never)]
+fn scan_and_join_tags(csv: &str, needle: &str) -> (usize, bool, String) {
+    let tags: Vec<String> = csv.split(',').map(|x| x.trim().to_string()).collect();
+    let mut hit = false;
+    for t in &tags {
+        if t.as_str() == "no-discount" || t.as_str() == needle {
+            hit = true;
+        }
+    }
+    let joined = tags.join(",");
+    (tags.len(), hit, joined)
+}
+
 fn main() {
     let i128s = [0i128, 1, -1, 2, -2, 3, 10, i64::MAX as i128, i64::MIN as i128, u64::MAX as i128, i128::MAX, i128::MIN, i128::MAX - 1, i128::MIN + 1, 0x1234_5678_9abc_def0_0fed_cba9_8765_4321, -0x7654_3210_fedc_ba98_0123_4567_89ab_cdef, 1 << 64, -(1 << 64), (1 << 100) + 12345];
     let h = hash128(&i128s);
@@ -198,5 +211,13 @@ fn main() {
     for i in 0..7 { println!("statics {:?}", statics(bb(i))); }
     for &x in &[0.0f64, -0.0, 1.5, -2.5, 3.99e9, -3.99e9, 1e19, -1e19, 1e39, -1e39, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 255.7, -128.9, 65535.5] {
         println!("floats {:?}", floats(bb(x), bb(x as f32)));
+    }
+    for &(csv, needle) in &[
+        ("summer,cotton", "vip"),
+        ("a,bb,ccc,dddd,no-discount,super-long-tag-over-sixteen-bytes", "vip"),
+        ("alpha,beta,gamma,delta", "gamma"),
+        ("", "no-discount"),
+    ] {
+        println!("tags {:?}", scan_and_join_tags(bb(csv), bb(needle)));
     }
 }
