@@ -29,7 +29,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::audit::{Lockfile, Paint, cargo_home, find_upwards, pad, parse_lockfile};
+use crate::audit::{Lockfile, Paint, cargo_home, find_upwards, pad, parse_lockfile, valid_crate_name};
 use crate::semver::{Version, VersionReq};
 
 // ---------------------------------------------------------------- manifests
@@ -92,8 +92,14 @@ impl Dep {
 #[derive(Debug)]
 pub struct Package {
     pub name: String,
+    /// `package.version` when written out (not inherited).
+    pub version: Option<String>,
     pub manifest: PathBuf,
     pub deps: Vec<Dep>,
+    /// The build script (`build.rs`, or `package.build`), if any.
+    pub build_script: Option<PathBuf>,
+    /// `[[test]]`, `[[bench]]` and `[[example]]` paths named in the manifest.
+    pub dev_targets: Vec<PathBuf>,
     /// From `[package.metadata.forge.unused]` (and cargo-machete's table).
     pub ignored: HashSet<String>,
 }
@@ -223,7 +229,20 @@ pub fn load_package(manifest: &Path, ws: Option<&Workspace>) -> Result<Package, 
     if let Some(w) = ws {
         ignored.extend(w.ignored.iter().cloned());
     }
-    Ok(Package { name, manifest: manifest.to_path_buf(), deps, ignored })
+    let dir = manifest.parent().unwrap_or(Path::new("."));
+    let build_script = match pkg.get("build") {
+        Some(b) if b.as_bool() == Some(false) => None,
+        Some(b) if b.as_str().is_some() => b.as_str().map(|p| dir.join(p)),
+        _ => Some(dir.join("build.rs")).filter(|p| p.is_file()),
+    };
+    let mut dev_targets = Vec::new();
+    for section in ["test", "bench", "example"] {
+        if let Some(list) = doc.get(section).and_then(|t| t.as_array_of_tables()) {
+            dev_targets.extend(list.iter().filter_map(|t| t.get("path").and_then(|p| p.as_str())).map(|p| dir.join(p)));
+        }
+    }
+    let version = pkg.get("version").and_then(|v| v.as_str()).map(str::to_string);
+    Ok(Package { name, version, manifest: manifest.to_path_buf(), deps, build_script, dev_targets, ignored })
 }
 
 /// A `members` pattern: `*` and `?` match within one path component.
@@ -324,6 +343,13 @@ pub fn targets(manifest_path: Option<&Path>, workspace: bool) -> Result<(Option<
 /// comments: doctests use the crate's dependencies too. String and char
 /// literals are kept as they are and skipped over.
 pub fn strip_comments(src: &str) -> String {
+    scan_comments(src).0
+}
+
+/// `strip_comments`, and the byte ranges of the doc comments (the output
+/// keeps every offset of the input).
+fn scan_comments(src: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut docs = Vec::new();
     let b = src.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -337,6 +363,7 @@ pub fn strip_comments(src: &str) -> String {
                 // The text of a doc comment is code (doctests).
                 out.extend_from_slice(b"   ");
                 out.extend_from_slice(&b[i + 3..end]);
+                docs.push(i..end);
             } else {
                 blank(&mut out, &b[i..end]);
             }
@@ -361,9 +388,13 @@ pub fn strip_comments(src: &str) -> String {
             }
             let j = j.min(b.len());
             if doc {
+                let start = out.len();
                 out.extend_from_slice(b"   ");
                 out.extend_from_slice(&b[(i + 3).min(j)..j.saturating_sub(2).max(i + 3).min(j)]);
                 out.extend_from_slice(b"  ");
+                // Keep every offset, whatever an unterminated comment left.
+                out.resize(start + (j - i), b' ');
+                docs.push(i..j);
             } else {
                 blank(&mut out, &b[i..j]);
             }
@@ -405,7 +436,88 @@ pub fn strip_comments(src: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8(out).unwrap_or_default()
+    (String::from_utf8(out).unwrap_or_default(), docs)
+}
+
+/// The end of the item that starts at or after `i` (skipping attributes):
+/// just past its `;` or its closing `}`.
+fn item_end(b: &[u8], mut i: usize) -> usize {
+    let mut depth = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            b';' if depth == 0 => return i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    b.len()
+}
+
+/// The parts of a library or binary source that only tests compile: the
+/// items under `#[cfg(test)]` (or a `cfg` that needs `test`) and the doc
+/// comments (doctests). Everything else is blanked, offsets kept.
+pub fn test_only_text(src: &str) -> String {
+    let (stripped, docs) = scan_comments(src);
+    let b = stripped.as_bytes();
+    let mut keep = vec![false; b.len()];
+    for r in docs {
+        keep[r.start.min(b.len())..r.end.min(b.len())].fill(true);
+    }
+    let mut i = 0;
+    while let Some(p) = b[i..].iter().position(|&c| c == b'#') {
+        let at = i + p;
+        i = at + 1;
+        let mut j = at + 1;
+        if b.get(j) == Some(&b'!') {
+            continue;
+        }
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if b.get(j) != Some(&b'[') {
+            continue;
+        }
+        // The attribute, brackets balanced.
+        let mut depth = 0;
+        let mut end = j;
+        while end < b.len() {
+            match b[end] {
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            end += 1;
+        }
+        let attr: String = stripped[j + 1..end.min(b.len())].chars().filter(|c| !c.is_whitespace()).collect();
+        let needs_test = attr.starts_with("cfg(") && !attr.contains("not(") && attr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == "test");
+        if !needs_test {
+            continue;
+        }
+        let stop = item_end(b, (end + 1).min(b.len()));
+        keep[at..stop].fill(true);
+        i = stop.max(at + 1);
+    }
+    b.iter().zip(&keep).map(|(&c, &k)| if k || c == b'\n' { c as char } else { ' ' }).collect::<String>()
 }
 
 /// Words before `::` that are not crate names.
@@ -579,30 +691,61 @@ pub struct Unused<'a> {
     pub deps: Vec<&'a Dep>,
 }
 
-/// The dependencies of `pkg` that none of its sources name.
+/// Which dependency table a source file may use: the build script only
+/// sees `[build-dependencies]`; `tests/`, `benches/`, `examples/` (and
+/// the targets the manifest lists there) see the dev-dependencies; library,
+/// binary and proc-macro sources see the normal ones.
+fn file_kind(pkg: &Package, dir: &Path, file: &Path) -> Kind {
+    let same = |a: &Path, b: &Path| a == b || a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b);
+    if pkg.build_script.as_deref().is_some_and(|b| same(b, file)) {
+        return Kind::Build;
+    }
+    if pkg.dev_targets.iter().any(|t| same(t, file)) {
+        return Kind::Dev;
+    }
+    let first = file.strip_prefix(dir).ok().and_then(|r| r.components().next()).map(|c| c.as_os_str().to_string_lossy().into_owned());
+    match first.as_deref() {
+        Some("tests" | "benches" | "examples") => Kind::Dev,
+        _ => Kind::Normal,
+    }
+}
+
+/// The dependencies of `pkg` that none of the sources allowed to use them
+/// name (see `file_kind`; `#[cfg(test)]` items and doc comments of the
+/// library and binaries count for dev-dependencies).
 pub fn find_unused(pkg: &Package) -> Vec<&Dep> {
     let dir = pkg.manifest.parent().unwrap_or(Path::new("."));
-    let mut used = HashMap::new();
+    let mut used: HashMap<Kind, HashMap<String, usize>> = HashMap::new();
     for f in rust_files(dir) {
-        if let Ok(src) = fs::read_to_string(&f) {
-            referenced_names(&src, &mut used);
+        let Ok(src) = fs::read_to_string(&f) else { continue };
+        let kind = file_kind(pkg, dir, &f);
+        referenced_names(&src, used.entry(kind).or_default());
+        if kind == Kind::Normal {
+            referenced_names(&test_only_text(&src), used.entry(Kind::Dev).or_default());
         }
     }
+    let empty = HashMap::new();
+    let names = |k: Kind| used.get(&k).unwrap_or(&empty);
+    // A dev-dependency that repeats a normal one (for extra features in
+    // tests) is used wherever the normal one is.
+    let normal_keys: HashSet<&str> = pkg.deps.iter().filter(|d| d.kind == Kind::Normal).map(|d| d.key.as_str()).collect();
     let mut registries: Option<Vec<PathBuf>> = None;
     let mut out = Vec::new();
     for d in &pkg.deps {
         if d.ignored || pkg.ignored.contains(&d.key) || pkg.ignored.contains(&d.package) {
             continue;
         }
+        let mut scopes = vec![names(d.kind)];
+        if d.kind == Kind::Dev && normal_keys.contains(d.key.as_str()) {
+            scopes.push(names(Kind::Normal));
+        }
         let name = d.key.replace('-', "_");
-        if used.contains_key(&name) {
+        if scopes.iter().any(|u| u.contains_key(&name)) {
             continue;
         }
-        // The same dependency may be listed twice (a target table, or both
-        // normal and dev): one use covers every entry.
         if !d.renamed() {
             let regs = registries.get_or_insert_with(|| fs::read_dir(cargo_home().join("registry/src")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default());
-            if registry_lib_names(&d.package, regs).iter().any(|lib| used.contains_key(lib)) {
+            if registry_lib_names(&d.package, regs).iter().any(|lib| scopes.iter().any(|u| u.contains_key(lib))) {
                 continue;
             }
         }
@@ -737,14 +880,19 @@ fn unused(o: &UnusedOpts) -> Result<i32, String> {
 // ---------------------------------------------------------------- outdated
 
 /// The sparse index path of a crate: `1/a`, `2/ab`, `3/a/abc`, `se/rd/serde`.
-pub fn index_path(name: &str) -> String {
+/// `None` for a name Cargo would not accept: names come from the project's
+/// manifests and lock file, and never reach a URL or a path unchecked.
+pub fn index_path(name: &str) -> Option<String> {
+    if !valid_crate_name(name) {
+        return None;
+    }
     let n = name.to_ascii_lowercase();
-    match n.len() {
+    Some(match n.len() {
         1 => format!("1/{n}"),
         2 => format!("2/{n}"),
         3 => format!("3/{}/{n}", &n[..1]),
         _ => format!("{}/{}/{n}", &n[..2], &n[2..4]),
-    }
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -770,6 +918,13 @@ pub fn parse_index(text: &str) -> Vec<Release> {
 /// Cargo's cache of a sparse index file: a version byte, a u32 index
 /// version, a header (ETag) and NUL-separated `version, JSON` pairs.
 pub fn parse_cargo_cache(data: &[u8]) -> Option<String> {
+    // Cargo's `CURRENT_CACHE_VERSION` and `INDEX_V_MAX`: another layout is
+    // not read at all.
+    const CACHE_VERSION: u8 = 3;
+    const INDEX_VERSION: u32 = 2;
+    if *data.first()? != CACHE_VERSION || u32::from_le_bytes(data.get(1..5)?.try_into().ok()?) != INDEX_VERSION {
+        return None;
+    }
     let rest = data.get(5..)?;
     let mut parts = rest.split(|&b| b == 0);
     parts.next()?;
@@ -785,22 +940,21 @@ pub fn parse_cargo_cache(data: &[u8]) -> Option<String> {
 }
 
 fn cargo_cache_files(name: &str) -> Vec<PathBuf> {
-    let rel = index_path(name);
+    let Some(rel) = index_path(name) else { return Vec::new() };
     fs::read_dir(cargo_home().join("registry/index"))
         .map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("index.crates.io-")).map(|e| e.path().join(".cache").join(&rel)).filter(|p| p.is_file()).collect())
         .unwrap_or_default()
 }
 
-fn forge_cache(name: &str) -> PathBuf {
-    crate::store::forge_home().join("index-cache").join(index_path(name))
+fn forge_cache(name: &str) -> Option<PathBuf> {
+    Some(crate::store::forge_home().join("index-cache").join(index_path(name)?))
 }
 
 /// The freshest cached copy: forge's own cache or Cargo's.
 fn cached_index(name: &str) -> Option<Vec<Release>> {
     let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
     let mut candidates: Vec<(Option<std::time::SystemTime>, bool, PathBuf)> = Vec::new();
-    let own = forge_cache(name);
-    if own.is_file() {
+    if let Some(own) = forge_cache(name).filter(|p| p.is_file()) {
         candidates.push((mtime(&own), false, own));
     }
     for p in cargo_cache_files(name) {
@@ -815,34 +969,60 @@ fn cached_index(name: &str) -> Option<Vec<Release>> {
     })
 }
 
-/// Downloads the index files of `names` into forge's cache, with one
-/// `curl --parallel` run. Names that fail keep their old cache.
+/// The sparse index base URL (`FORGE_INDEX_URL`, crates.io by default):
+/// an `https`, `http` or `file` URL without spaces, quotes or controls.
+fn index_base_url(configured: Option<String>) -> Result<String, String> {
+    let base = configured.unwrap_or_else(|| "https://index.crates.io".into());
+    let base = base.trim_end_matches('/').to_string();
+    let scheme_ok = ["https://", "http://", "file://"].iter().any(|s| base.len() > s.len() && base[..s.len()].eq_ignore_ascii_case(s));
+    if !scheme_ok || base.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\')) {
+        return Err(format!("invalid index URL {base:?} (FORGE_INDEX_URL must be an https, http or file URL)"));
+    }
+    Ok(base)
+}
+
+/// The `curl` command line for `jobs` (output file, crate name): every
+/// transfer is an argument (no config file to inject into), the outputs
+/// pair with the URLs in order, and `--` ends the options before them.
+/// Invalid crate names are left out.
+fn curl_args(base: &str, jobs: &[(PathBuf, String)]) -> Vec<std::ffi::OsString> {
+    // `-q` first: no ~/.curlrc.
+    let mut args: Vec<std::ffi::OsString> = ["-q", "--silent", "--fail", "--location", "--compressed", "--max-time", "60", "--parallel", "--parallel-max", "16"].iter().map(Into::into).collect();
+    let valid: Vec<(&PathBuf, String)> = jobs.iter().filter_map(|(out, n)| Some((out, index_path(n)?))).collect();
+    for (out, _) in &valid {
+        args.push("--output".into());
+        args.push(out.as_os_str().to_owned());
+    }
+    args.push("--".into());
+    args.extend(valid.iter().map(|(_, rel)| format!("{base}/{rel}").into()));
+    args
+}
+
+/// Downloads the index files of `names` into forge's cache with `curl
+/// --parallel`. Names that fail keep their old cache.
 fn fetch_index(names: &[String]) -> Result<(), String> {
+    let names: Vec<&String> = names.iter().filter(|n| valid_crate_name(n)).collect();
     if names.is_empty() {
         return Ok(());
     }
-    let base = std::env::var("FORGE_INDEX_URL").unwrap_or_else(|_| "https://index.crates.io".into());
-    let base = base.trim_end_matches('/');
+    let base = index_base_url(std::env::var("FORGE_INDEX_URL").ok())?;
     let dir = crate::private_tmp::PrivateDir::new("index").map_err(|e| e.to_string())?;
-    let mut config = String::new();
-    for (i, n) in names.iter().enumerate() {
-        let out = dir.path().join(format!("{i}"));
-        let _ = writeln!(config, "url = \"{base}/{}\"\noutput = \"{}\"", index_path(n), out.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
+    let jobs: Vec<(PathBuf, String)> = names.iter().enumerate().map(|(i, n)| (dir.path().join(format!("{i}")), n.to_string())).collect();
+    let mut failure = None;
+    // A bounded command line, whatever the number of crates.
+    for chunk in jobs.chunks(200) {
+        let status = Command::new("curl").args(curl_args(&base, chunk)).status().map_err(|e| format!("curl: {e}"))?;
+        if !status.success() {
+            failure = Some(status);
+        }
     }
-    dir.create_file("curl.cfg").and_then(|mut f| std::io::Write::write_all(&mut f, config.as_bytes())).map_err(|e| e.to_string())?;
-    let status = Command::new("curl")
-        .args(["--silent", "--fail", "--location", "--compressed", "--max-time", "60", "--parallel", "--parallel-max", "16", "--config"])
-        .arg(dir.path().join("curl.cfg"))
-        .status()
-        .map_err(|e| format!("curl: {e}"))?;
     let mut fetched = 0;
-    for (i, n) in names.iter().enumerate() {
-        let tmp = dir.path().join(format!("{i}"));
-        let Ok(text) = fs::read_to_string(&tmp) else { continue };
+    for (tmp, n) in &jobs {
+        let Ok(text) = fs::read_to_string(tmp) else { continue };
         if parse_index(&text).is_empty() {
             continue;
         }
-        let dest = forge_cache(n);
+        let Some(dest) = forge_cache(n) else { continue };
         if let Some(p) = dest.parent() {
             let _ = fs::create_dir_all(p);
         }
@@ -852,10 +1032,10 @@ fn fetch_index(names: &[String]) -> Result<(), String> {
         }
         fetched += 1;
     }
-    if fetched == 0 && !status.success() {
-        return Err(format!("could not reach {base} (curl exited with {status})"));
+    match failure {
+        Some(status) if fetched == 0 => Err(format!("could not reach {base} (curl exited with {status})")),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -885,10 +1065,35 @@ pub fn classify(name: &str, project: Option<Version>, req: &VersionReq, releases
     Outdated { name: name.to_string(), project, compat, latest }
 }
 
-/// The locked version of a dependency: the newest one of that name the
-/// requirement accepts.
-fn locked_version(lock: Option<&Lockfile>, name: &str, req: Option<&VersionReq>) -> Option<Version> {
-    lock?.packages.iter().filter(|p| p.name == name && p.is_crates_io()).filter_map(|p| Version::parse(&p.version)).filter(|v| req.is_none_or(|r| r.matches(v) || r.contains(v))).max()
+/// The lock file entry of a workspace member: a path package of that
+/// name (and version, when two share the name).
+fn lock_owner(lock: &Lockfile, pkg: &Package) -> Option<usize> {
+    let local: Vec<usize> = lock.packages.iter().enumerate().filter(|(_, p)| p.source.is_none() && p.name == pkg.name).map(|(i, _)| i).collect();
+    match local.as_slice() {
+        [i] => Some(*i),
+        _ => local.into_iter().find(|&i| pkg.version.as_deref() == Some(lock.packages[i].version.as_str())),
+    }
+}
+
+/// The locked version of a dependency: the crates.io package of that name
+/// among the owning member's `dependencies` edges in `Cargo.lock`. When the
+/// member depends on several versions (renamed aliases, target or build
+/// tables), the one the requirement accepts; when the member is not in the
+/// lock file, the lock file's only candidate. Anything ambiguous is `None`.
+fn locked_version(lock: &Lockfile, edges: &[Vec<usize>], owner: Option<usize>, package: &str, req: &VersionReq) -> Option<Version> {
+    let unambiguous = |candidates: &mut dyn Iterator<Item = usize>| -> Option<Version> {
+        let mut versions: Vec<Version> = candidates.filter(|&i| lock.packages[i].name == package && lock.packages[i].is_crates_io()).filter_map(|i| Version::parse(&lock.packages[i].version)).collect();
+        versions.sort();
+        versions.dedup();
+        if versions.len() > 1 {
+            versions.retain(|v| req.matches(v));
+        }
+        (versions.len() == 1).then(|| versions.remove(0))
+    };
+    match owner {
+        Some(o) if edges[o].iter().any(|&i| lock.packages[i].name == package) => unambiguous(&mut edges[o].iter().copied()),
+        _ => unambiguous(&mut (0..lock.packages.len())),
+    }
 }
 
 struct OutdatedOpts {
@@ -938,6 +1143,7 @@ pub fn outdated_cmd(args: &[String]) -> i32 {
 struct Row {
     package: Option<String>,
     kind: Option<Kind>,
+    target: Option<String>,
     result: Outdated,
 }
 
@@ -991,23 +1197,26 @@ fn outdated(o: &OutdatedOpts) -> Result<i32, String> {
         }
     }
 
+    let lock_edges = lock.as_ref().map(|l| l.edges()).unwrap_or_default();
     let mut rows = Vec::new();
     for p in &packages {
+        let owner = lock.as_ref().and_then(|l| lock_owner(l, p));
+        // Only exact repeats go: renamed aliases and target tables keep their row.
         let mut seen = HashSet::new();
         for d in p.deps.iter().filter(|d| d.source == Source::Registry) {
-            if !seen.insert((d.package.clone(), d.kind)) {
+            if !seen.insert((d.key.clone(), d.package.clone(), d.kind, d.target.clone(), d.req.clone())) {
                 continue;
             }
             let Some(releases) = index.get(d.package.as_str()) else { continue };
             let req = d.req.as_deref().and_then(VersionReq::parse).unwrap_or_else(|| VersionReq::parse("*").unwrap());
-            let project = locked_version(lock.as_ref(), &d.package, Some(&req));
-            rows.push(Row { package: Some(p.name.clone()), kind: Some(d.kind), result: classify(&d.key, project, &req, releases) });
+            let project = lock.as_ref().and_then(|l| locked_version(l, &lock_edges, owner, &d.package, &req));
+            rows.push(Row { package: Some(p.name.clone()), kind: Some(d.kind), target: d.target.clone(), result: classify(&d.key, project, &req, releases) });
         }
     }
     for (name, v) in &transitive {
         let Some(releases) = index.get(name.as_str()) else { continue };
         let req = VersionReq::parse(&format!("^{v}")).unwrap_or_else(|| VersionReq::parse("*").unwrap());
-        rows.push(Row { package: None, kind: None, result: classify(name, Some(v.clone()), &req, releases) });
+        rows.push(Row { package: None, kind: None, target: None, result: classify(name, Some(v.clone()), &req, releases) });
     }
 
     let outdated_count = rows.iter().filter(|r| r.result.is_outdated()).count();
@@ -1018,6 +1227,7 @@ fn outdated(o: &OutdatedOpts) -> Result<i32, String> {
                 "name": r.result.name,
                 "package": r.package,
                 "kind": r.kind.map(Kind::label),
+                "target": r.target,
                 "transitive": r.package.is_none(),
                 "project": vs(&r.result.project),
                 "compat": vs(&r.result.compat),
@@ -1069,7 +1279,11 @@ fn outdated(o: &OutdatedOpts) -> Result<i32, String> {
             let latest = cell(&r.result.latest, &r.result.project);
             let compat_c = if compat == "---" { c.dim(&compat) } else { c.green(&compat) };
             let latest_c = if latest == "---" { c.dim(&latest) } else if r.result.latest != r.result.compat { c.red(&latest) } else { c.yellow(&latest) };
-            let kind = r.kind.map_or("transitive", Kind::label);
+            let kind = match (r.kind, &r.target) {
+                (None, _) => "transitive".to_string(),
+                (Some(k), None) => k.label().to_string(),
+                (Some(k), Some(t)) => format!("{} ({t})", k.label()),
+            };
             let _ = writeln!(
                 out,
                 "{}  {}  {}  {}  {}",
@@ -1077,7 +1291,7 @@ fn outdated(o: &OutdatedOpts) -> Result<i32, String> {
                 pad(&project, project.len(), w_ver),
                 pad(&compat_c, compat.len(), w_ver),
                 pad(&latest_c, latest.len(), w_ver),
-                c.dim(kind)
+                c.dim(&kind)
             );
         }
     }
@@ -1134,10 +1348,39 @@ async fn main() {
 
     #[test]
     fn index_paths_follow_the_sparse_layout() {
-        assert_eq!(index_path("a"), "1/a");
-        assert_eq!(index_path("ab"), "2/ab");
-        assert_eq!(index_path("abc"), "3/a/abc");
-        assert_eq!(index_path("Serde_JSON"), "se/rd/serde_json");
+        assert_eq!(index_path("a").as_deref(), Some("1/a"));
+        assert_eq!(index_path("ab").as_deref(), Some("2/ab"));
+        assert_eq!(index_path("abc").as_deref(), Some("3/a/abc"));
+        assert_eq!(index_path("Serde_JSON").as_deref(), Some("se/rd/serde_json"));
+    }
+
+    #[test]
+    fn crafted_crate_names_never_reach_curl_or_the_cache() {
+        let crafted = ["", "..", "../../etc/passwd", "a/b", "x\"\noutput = \"/tmp/pwned", "foo bar", "-o", "a\\b", "caf\u{e9}"];
+        for n in crafted {
+            assert_eq!(index_path(n), None, "{n:?}");
+            assert!(forge_cache(n).is_none(), "{n:?}");
+            assert!(cargo_cache_files(n).is_empty(), "{n:?}");
+        }
+        let jobs: Vec<(PathBuf, String)> = ["serde"].iter().chain(crafted.iter()).enumerate().map(|(i, n)| (PathBuf::from(format!("/out/{i}")), n.to_string())).collect();
+        let args: Vec<String> = curl_args("https://index.example", &jobs).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let dash = args.iter().position(|a| a == "--").unwrap();
+        // One transfer: the valid name, its URL after `--`, its output before.
+        assert_eq!(&args[dash + 1..], ["https://index.example/se/rd/serde"]);
+        assert_eq!(args.iter().filter(|a| *a == "--output").count(), 1);
+        assert_eq!(args[0], "-q");
+        assert!(!args.iter().any(|a| a.contains("pwned") || a.contains("passwd") || a.contains("--config")), "{args:?}");
+    }
+
+    #[test]
+    fn index_urls_are_validated() {
+        let check = |v: &str| index_base_url(Some(v.to_string()));
+        assert_eq!(index_base_url(None).unwrap(), "https://index.crates.io");
+        assert_eq!(check("https://index.crates.io/").unwrap(), "https://index.crates.io");
+        assert!(check("file:///tmp/index").is_ok());
+        for bad in ["ftp://x", "-K/etc/passwd", "https://x\"\nurl = \"y", "https://a b", "index.crates.io"] {
+            assert!(check(bad).is_err(), "{bad:?}");
+        }
     }
 
     const INDEX: &str = r#"{"name":"rand","vers":"0.8.4","deps":[],"cksum":"x","features":{},"yanked":false}
@@ -1181,6 +1424,126 @@ async fn main() {
         let text = parse_cargo_cache(&data).unwrap();
         assert_eq!(parse_index(&text).len(), 2);
         assert!(parse_cargo_cache(&[3, 2]).is_none());
+        // Another cache or index layout version is not read.
+        let mut other = data.clone();
+        other[0] = 4;
+        assert!(parse_cargo_cache(&other).is_none());
+        let mut other = data.clone();
+        other[1] = 1;
+        assert!(parse_cargo_cache(&other).is_none());
+    }
+
+    const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+    #[test]
+    fn locked_versions_follow_the_owners_lock_edges() {
+        let lock = parse_lockfile(&format!(
+            r#"version = 4
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["foo 0.1.5", "foo 0.2.3", "bar"]
+
+[[package]]
+name = "other"
+version = "0.1.0"
+dependencies = ["bar 2.0.0"]
+
+[[package]]
+name = "foo"
+version = "0.1.5"
+source = "{CRATES_IO}"
+
+[[package]]
+name = "foo"
+version = "0.2.3"
+source = "{CRATES_IO}"
+
+[[package]]
+name = "foo"
+version = "0.2.9"
+source = "{CRATES_IO}"
+
+[[package]]
+name = "bar"
+version = "1.0.0"
+source = "{CRATES_IO}"
+
+[[package]]
+name = "bar"
+version = "2.0.0"
+source = "{CRATES_IO}"
+"#
+        ))
+        .unwrap();
+        let edges = lock.edges();
+        let req = |r: &str| VersionReq::parse(r).unwrap();
+        let v = |s: &str| Some(Version::parse(s).unwrap());
+        // `foo = "0.1"` and `foo2 = { package = "foo", version = "0.2" }`.
+        assert_eq!(locked_version(&lock, &edges, Some(0), "foo", &req("0.1")), v("0.1.5"));
+        assert_eq!(locked_version(&lock, &edges, Some(0), "foo", &req("0.2")), v("0.2.3"), "not the newest 0.2 of the lock file");
+        // `bar` resolves through app's edge (1.0.0), even with a loose requirement.
+        assert_eq!(locked_version(&lock, &edges, Some(0), "bar", &req("*")), v("1.0.0"));
+        assert_eq!(locked_version(&lock, &edges, Some(1), "bar", &req("*")), v("2.0.0"));
+        // No owner: only an unambiguous candidate.
+        assert_eq!(locked_version(&lock, &edges, None, "bar", &req("*")), None);
+        assert_eq!(locked_version(&lock, &edges, None, "bar", &req("1")), v("1.0.0"));
+        assert_eq!(locked_version(&lock, &edges, None, "foo", &req("0.2")), None);
+    }
+
+    #[test]
+    fn unused_scopes_each_table_to_its_targets() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-scope-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "scoped"
+version = "0.1.0"
+
+[dependencies]
+fx-only-build = "1"
+fx-lib = "1"
+fx-test-only = "1"
+fx-shared = "1"
+
+[dev-dependencies]
+fx-cfg-test = "1"
+fx-doc = "1"
+fx-dev-in-lib = "1"
+fx-shared = { version = "1", features = ["x"] }
+fx-example = "1"
+
+[build-dependencies]
+fx-cc = "1"
+fx-lib-in-build = "1"
+"#,
+        );
+        write("build.rs", "fn main() { fx_cc::Build::new(); fx_only_build::go(); }\n");
+        write(
+            "src/lib.rs",
+            "//! ```\n//! fx_doc::run();\n//! ```\npub fn f() { fx_lib::x(); fx_dev_in_lib::x(); fx_lib_in_build::x(); fx_shared::x(); }\n\n#[cfg(test)]\nmod tests {\n    use fx_cfg_test::Thing;\n    #[test]\n    fn t() { let s = \"}\"; }\n}\n\nfn after() { let _ = 1; }\n",
+        );
+        write("tests/it.rs", "use fx_test_only::*;\n");
+        write("examples/demo.rs", "fn main() { fx_example::run(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        assert_eq!(pkg.build_script.as_deref(), Some(root.join("build.rs").as_path()));
+        let unused: Vec<String> = find_unused(&pkg).iter().map(|d| format!("{} {}", d.key, d.kind.label())).collect();
+        assert_eq!(unused, ["fx-only-build normal", "fx-test-only normal", "fx-dev-in-lib dev", "fx-lib-in-build build"]);
+    }
+
+    #[test]
+    fn test_only_text_keeps_cfg_test_items_and_doc_comments() {
+        let src = "/// doc_a::x\nfn f() { real_b::x(); }\n#[cfg(test)]\nmod t { fn g() { test_c::x(); } }\n#[cfg(not(test))]\nfn h() { not_test_d::x(); }\n#[cfg(all(test, unix))]\nuse test_e::Y;\nfn z() { after_f::x(); }\n";
+        let t = test_only_text(src);
+        assert_eq!(t.len(), src.len());
+        assert_eq!(t.lines().count(), src.lines().count());
+        assert_eq!(names(&t), set(&["doc_a", "test_c", "test_e"]));
     }
 
     #[test]

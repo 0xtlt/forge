@@ -197,6 +197,24 @@ fn audit_errors_are_clear() {
     assert!(out.stderr.contains("no Cargo.lock"), "{}", out.stderr);
 }
 
+#[test]
+fn audit_fails_on_malformed_advisories() {
+    let f = audit_fixture("malformed");
+    // The closing fence is missing: the file cannot be read as an advisory.
+    f.write("db/crates/smallvec/RUSTSEC-2099-0001.md", "```toml\n[advisory]\nid = \"RUSTSEC-2099-0001\"\npackage = \"smallvec\"\n");
+    let db = f.0.join("db");
+    for json in [false, true] {
+        let mut args = vec!["audit", "--db", db.to_str().unwrap(), "--no-fetch"];
+        if json {
+            args.push("--json");
+        }
+        let out = f.forge("proj", &args, &[]);
+        assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+        assert!(out.stderr.contains("1 advisory file") && out.stderr.contains("RUSTSEC-2099-0001.md") && out.stderr.contains("unterminated"), "{}", out.stderr);
+        assert!(out.stdout.is_empty(), "{}", out.stdout);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn audit_clones_and_refreshes_the_database() {

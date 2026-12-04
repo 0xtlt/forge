@@ -253,18 +253,34 @@ pub struct Advisory {
 impl Advisory {
     /// Vulnerable: neither patched nor unaffected.
     pub fn affects(&self, v: &Version) -> bool {
-        !self.withdrawn && !self.patched.iter().chain(&self.unaffected).any(|r| r.contains(v))
+        !self.withdrawn && !self.patched.iter().chain(&self.unaffected).any(|r| r.rustsec_contains(v))
     }
+}
+
+/// The TOML between a ```` ```toml ```` line and the next line that is
+/// only ```` ``` ````, and the Markdown after it. A fence inside a TOML
+/// string (`description = "use ``` here"`) does not close the block.
+fn markdown_front_matter(text: &str) -> Result<(&str, &str), String> {
+    let mut offset = 0;
+    let mut start = None;
+    for line in text.split_inclusive('\n') {
+        let end = offset + line.len();
+        let bare = line.trim_end_matches(['\n', '\r']).trim_end();
+        match start {
+            None if bare.trim_start() == "```toml" => start = Some(end),
+            None if !bare.trim().is_empty() => return Err("the file does not start with a ```toml front matter block".into()),
+            Some(s) if bare.trim_start() == "```" => return Ok((&text[s..offset], &text[end..])),
+            _ => {}
+        }
+        offset = end;
+    }
+    Err(if start.is_some() { "unterminated ```toml front matter (no closing ``` line)".into() } else { "no ```toml front matter".into() })
 }
 
 /// One advisory file: the TOML front matter of a `.md` (title from its `#`
 /// heading), or a legacy `.toml`.
 pub fn parse_advisory(text: &str, markdown: bool) -> Result<Advisory, String> {
-    let (toml, body) = if markdown {
-        let start = text.find("```toml").ok_or("no ```toml front matter")? + "```toml".len();
-        let len = text[start..].find("```").ok_or("unterminated front matter")?;
-        (&text[start..start + len], &text[start + len + 3..])
-    } else {
+    let (toml, body) = if markdown { markdown_front_matter(text)? } else {
         (text, "")
     };
     let doc = toml_edit::Document::parse(toml).map_err(|e| e.to_string())?;
@@ -309,9 +325,27 @@ pub fn load_database(dir: &Path) -> Result<Database, String> {
     let entries = fs::read_dir(&crates).map_err(|e| format!("{}: {e} (not a RustSec advisory database?)", crates.display()))?;
     let mut db = Database { advisories: Vec::new(), errors: Vec::new() };
     let mut files = Vec::new();
-    for entry in entries.flatten() {
-        if let Ok(inner) = fs::read_dir(entry.path()) {
-            files.extend(inner.flatten().map(|e| e.path()));
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                db.errors.push(format!("{}: {e}", crates.display()));
+                continue;
+            }
+        };
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        match fs::read_dir(entry.path()) {
+            Ok(inner) => {
+                for e in inner {
+                    match e {
+                        Ok(e) => files.push(e.path()),
+                        Err(e) => db.errors.push(format!("{}: {e}", entry.path().display())),
+                    }
+                }
+            }
+            Err(e) => db.errors.push(format!("{}: {e}", entry.path().display())),
         }
     }
     files.sort();
@@ -331,6 +365,10 @@ pub fn load_database(dir: &Path) -> Result<Database, String> {
 
 /// Clones or refreshes the database in `dir` (shallow, at most hourly).
 pub fn fetch_database(dir: &Path, url: &str) -> Result<(), String> {
+    // `--` keeps the URL a URL, but an option-looking one is refused outright.
+    if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
+        return Err(format!("invalid advisory database URL {url:?}"));
+    }
     let git = |args: &[&str], cwd: Option<&Path>| -> Result<(), String> {
         let mut cmd = Command::new("git");
         if let Some(d) = cwd {
@@ -345,7 +383,7 @@ pub fn fetch_database(dir: &Path, url: &str) -> Result<(), String> {
         if fresh {
             return Ok(());
         }
-        git(&["fetch", "--quiet", "--depth", "1", url, "HEAD"], Some(dir))?;
+        git(&["fetch", "--quiet", "--depth", "1", "--", url, "HEAD"], Some(dir))?;
         git(&["reset", "--quiet", "--hard", "FETCH_HEAD"], Some(dir))?;
     } else {
         if dir.exists() {
@@ -357,7 +395,7 @@ pub fn fetch_database(dir: &Path, url: &str) -> Result<(), String> {
         let tmp = parent.join(format!(".advisory-db.tmp-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let tmp_str = tmp.to_str().ok_or("non-UTF-8 path")?;
-        let cloned = git(&["clone", "--quiet", "--depth", "1", url, tmp_str], None);
+        let cloned = git(&["clone", "--quiet", "--depth", "1", "--", url, tmp_str], None);
         if let Err(e) = cloned {
             let _ = fs::remove_dir_all(&tmp);
             return Err(e);
@@ -440,76 +478,185 @@ impl LicenseKind {
     }
 }
 
-fn classify_id(id: &str) -> LicenseKind {
-    let id = id.trim_end_matches('+');
-    const PERMISSIVE: &[&str] = &[
-        "MIT", "MIT-0", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSD-3-Clause-Clear", "0BSD", "ISC", "Zlib", "Unlicense", "CC0-1.0", "BSL-1.0", "Unicode-DFS-2016", "Unicode-3.0",
-        "CDLA-Permissive-2.0", "BlueOak-1.0.0", "NCSA", "Python-2.0", "PSF-2.0", "X11", "curl", "OpenSSL", "WTFPL", "Apache-1.1", "PostgreSQL", "MIT-CMU", "bzip2-1.0.6", "libpng-2.0",
-        "Zlib-acknowledgement", "UPL-1.0", "CC-BY-4.0", "CC-BY-3.0", "Artistic-2.0",
-    ];
-    const WEAK: &[&str] = &["MPL-2.0", "MPL-1.1", "LGPL-2.0", "LGPL-2.1", "LGPL-3.0", "LGPL-2.0-only", "LGPL-2.0-or-later", "LGPL-2.1-only", "LGPL-2.1-or-later", "LGPL-3.0-only", "LGPL-3.0-or-later", "EPL-1.0", "EPL-2.0", "CDDL-1.0", "CDDL-1.1", "CC-BY-SA-4.0", "OFL-1.1"];
-    if PERMISSIVE.contains(&id) {
-        LicenseKind::Permissive
-    } else if WEAK.contains(&id) {
-        LicenseKind::WeakCopyleft
-    } else if ["GPL-", "AGPL-", "SSPL-", "EUPL-", "OSL-", "CPAL-"].iter().any(|p| id.starts_with(p)) {
-        LicenseKind::Copyleft
-    } else {
-        LicenseKind::Unknown
+const PERMISSIVE: &[&str] = &[
+    "MIT", "MIT-0", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSD-3-Clause-Clear", "0BSD", "ISC", "Zlib", "Unlicense", "CC0-1.0", "BSL-1.0", "Unicode-DFS-2016", "Unicode-3.0",
+    "CDLA-Permissive-2.0", "BlueOak-1.0.0", "NCSA", "Python-2.0", "PSF-2.0", "X11", "curl", "OpenSSL", "WTFPL", "Apache-1.1", "PostgreSQL", "MIT-CMU", "bzip2-1.0.6", "libpng-2.0",
+    "Zlib-acknowledgement", "UPL-1.0", "CC-BY-4.0", "CC-BY-3.0", "Artistic-2.0", "BSD-1-Clause", "BSD-2-Clause-Patent", "BSD-3-Clause-LBNL", "Apache-1.0", "MIT-Modern-Variant",
+    "Unicode-DFS-2015", "ICU", "MS-PL", "Beerware", "FSFAP", "HPND", "JSON", "Libpng", "OpenSSL-standalone", "SSLeay-standalone", "W3C", "Xnet", "ZPL-2.1", "AFL-3.0", "ECL-2.0",
+];
+const WEAK_COPYLEFT: &[&str] = &[
+    "MPL-1.0", "MPL-1.1", "MPL-2.0", "MPL-2.0-no-copyleft-exception", "LGPL-2.0", "LGPL-2.1", "LGPL-3.0", "LGPL-2.0+", "LGPL-2.1+", "LGPL-3.0+", "LGPL-2.0-only", "LGPL-2.0-or-later",
+    "LGPL-2.1-only", "LGPL-2.1-or-later", "LGPL-3.0-only", "LGPL-3.0-or-later", "EPL-1.0", "EPL-2.0", "CDDL-1.0", "CDDL-1.1", "CC-BY-SA-3.0", "CC-BY-SA-4.0", "OFL-1.1", "MS-RL",
+    "CECILL-C", "CPL-1.0",
+];
+const COPYLEFT: &[&str] = &[
+    "GPL-1.0", "GPL-2.0", "GPL-3.0", "GPL-1.0+", "GPL-2.0+", "GPL-3.0+", "GPL-1.0-only", "GPL-1.0-or-later", "GPL-2.0-only", "GPL-2.0-or-later", "GPL-3.0-only", "GPL-3.0-or-later",
+    "AGPL-1.0", "AGPL-3.0", "AGPL-1.0-only", "AGPL-1.0-or-later", "AGPL-3.0-only", "AGPL-3.0-or-later", "SSPL-1.0", "EUPL-1.0", "EUPL-1.1", "EUPL-1.2", "OSL-1.0", "OSL-2.0",
+    "OSL-2.1", "OSL-3.0", "CPAL-1.0", "CECILL-2.1", "RPL-1.5", "Sleepycat",
+];
+/// Common SPDX license exceptions (`WITH ...`).
+const EXCEPTIONS: &[&str] = &[
+    "LLVM-exception", "Classpath-exception-2.0", "GCC-exception-2.0", "GCC-exception-3.1", "Autoconf-exception-2.0", "Autoconf-exception-3.0", "Bison-exception-2.2", "Font-exception-2.0",
+    "OpenJDK-assembly-exception-1.0", "Qt-GPL-exception-1.0", "Qt-LGPL-exception-1.1", "u-boot-exception-2.0", "Linux-syscall-note", "WxWindows-exception-3.1", "GPL-3.0-linking-exception",
+    "LGPL-3.0-linking-exception", "Swift-exception", "Universal-FOSS-exception-1.0", "eCos-exception-2.0", "freertos-exception-2.0", "mif-exception", "OCaml-LGPL-linking-exception",
+];
+
+fn find_ci<'a>(list: &[&'a str], id: &str) -> Option<&'a str> {
+    list.iter().copied().find(|k| k.eq_ignore_ascii_case(id))
+}
+
+/// SPDX `idstring`: letters, digits, `.` and `-`.
+fn is_idstring(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+/// A license reference: `LicenseRef-x` or `DocumentRef-y:LicenseRef-x`.
+fn is_license_ref(s: &str) -> bool {
+    let s = match s.split_once(':') {
+        Some((doc, rest)) => match doc.strip_prefix("DocumentRef-") {
+            Some(d) if is_idstring(d) => rest,
+            _ => return false,
+        },
+        None => s,
+    };
+    s.strip_prefix("LicenseRef-").is_some_and(is_idstring)
+}
+
+/// One license term of an expression: its kind, and its canonical SPDX
+/// spelling when it is on the SPDX license list (or a `LicenseRef-`).
+/// `None` when the token is not a syntactically valid license id.
+fn license_term(token: &str) -> Option<(LicenseKind, Option<String>)> {
+    if is_license_ref(token) {
+        return Some((LicenseKind::Unknown, Some(token.to_string())));
     }
+    if token.contains(':') || token.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("LicenseRef-")) || token.get(..12).is_some_and(|p| p.eq_ignore_ascii_case("DocumentRef-")) {
+        return None;
+    }
+    let (id, plus) = match token.strip_suffix('+') {
+        Some(id) => (id, "+"),
+        None => (token, ""),
+    };
+    if !is_idstring(id) {
+        return None;
+    }
+    // `GPL-2.0+` is on the list itself; `MIT+` is `MIT` or later.
+    let lookup = |list: &[&str]| find_ci(list, token).map(str::to_string).or_else(|| find_ci(list, id).map(|k| format!("{k}{plus}")));
+    Some(if let Some(k) = lookup(PERMISSIVE) {
+        (LicenseKind::Permissive, Some(k))
+    } else if let Some(k) = lookup(WEAK_COPYLEFT) {
+        (LicenseKind::WeakCopyleft, Some(k))
+    } else if let Some(k) = lookup(COPYLEFT) {
+        (LicenseKind::Copyleft, Some(k))
+    } else if ["GPL-", "AGPL-", "SSPL-", "EUPL-", "OSL-", "CPAL-"].iter().any(|p| id.len() > p.len() && id[..p.len()].eq_ignore_ascii_case(p)) {
+        (LicenseKind::Copyleft, None)
+    } else {
+        (LicenseKind::Unknown, None)
+    })
+}
+
+/// A parsed SPDX expression: its classification and, when every license
+/// and exception is a known SPDX id, the normalized expression.
+struct Spdx {
+    kind: LicenseKind,
+    normalized: Option<String>,
+}
+
+/// Parses an SPDX license expression (SPDX 2.3 annex D): license ids,
+/// `LicenseRef-`s, `+`, `WITH` exceptions, `AND`, `OR` and parentheses,
+/// with the legacy `/` separator read as `OR`. Each token is checked, so a
+/// stray comma or quote makes the expression invalid.
+fn parse_spdx(expr: &str) -> Option<Spdx> {
+    let spaced = expr.replace('(', " ( ").replace(')', " ) ").replace('/', " OR ");
+    let tokens: Vec<&str> = spaced.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let is_op = |w: &str| ["AND", "OR", "WITH"].iter().any(|op| w.eq_ignore_ascii_case(op));
+    // (kind, normalized text, is an `OR` list: parenthesized inside `AND`)
+    type Node = (LicenseKind, Option<String>, bool);
+    fn or(t: &[&str], i: &mut usize, is_op: &dyn Fn(&str) -> bool) -> Option<Node> {
+        let mut parts = vec![and(t, i, is_op)?];
+        while t.get(*i).is_some_and(|w| w.eq_ignore_ascii_case("OR")) {
+            *i += 1;
+            parts.push(and(t, i, is_op)?);
+        }
+        if parts.len() == 1 {
+            return parts.pop();
+        }
+        let kind = parts.iter().map(|p| p.0).min()?;
+        let text: Option<Vec<String>> = parts.into_iter().map(|p| p.1).collect();
+        Some((kind, text.map(|t| t.join(" OR ")), true))
+    }
+    fn and(t: &[&str], i: &mut usize, is_op: &dyn Fn(&str) -> bool) -> Option<Node> {
+        let mut parts = vec![atom(t, i, is_op)?];
+        while t.get(*i).is_some_and(|w| w.eq_ignore_ascii_case("AND")) {
+            *i += 1;
+            parts.push(atom(t, i, is_op)?);
+        }
+        if parts.len() == 1 {
+            return parts.pop();
+        }
+        let kind = parts.iter().map(|p| p.0).max()?;
+        let text: Option<Vec<String>> = parts.into_iter().map(|(_, n, is_or)| n.map(|s| if is_or { format!("({s})") } else { s })).collect();
+        Some((kind, text.map(|t| t.join(" AND ")), false))
+    }
+    fn atom(t: &[&str], i: &mut usize, is_op: &dyn Fn(&str) -> bool) -> Option<Node> {
+        let w = *t.get(*i)?;
+        *i += 1;
+        if w == "(" {
+            let node = or(t, i, is_op)?;
+            (t.get(*i) == Some(&")")).then_some(())?;
+            *i += 1;
+            return Some(node);
+        }
+        if w == ")" || is_op(w) {
+            return None;
+        }
+        let (k, mut n) = license_term(w)?;
+        if t.get(*i).is_some_and(|w| w.eq_ignore_ascii_case("WITH")) {
+            let exception = *t.get(*i + 1)?;
+            if is_op(exception) || !is_idstring(exception) {
+                return None;
+            }
+            *i += 2;
+            n = n.zip(find_ci(EXCEPTIONS, exception)).map(|(l, e)| format!("{l} WITH {e}"));
+        }
+        Some((k, n, false))
+    }
+    let mut i = 0;
+    let (kind, normalized, _) = or(&tokens, &mut i, &is_op)?;
+    (i == tokens.len()).then_some(Spdx { kind, normalized })
 }
 
 /// Classifies an SPDX expression: `OR` takes the most permissive choice,
 /// `AND` the most restrictive, `WITH` exceptions keep their license. The
-/// legacy `/` separator means `OR`. `None` when it does not parse.
+/// legacy `/` separator means `OR`. `None` when it is not a valid
+/// expression; ids that are well formed but not on the SPDX list are
+/// `Unknown`.
 pub fn classify_license(expr: &str) -> Option<LicenseKind> {
-    let spaced = expr.replace('(', " ( ").replace(')', " ) ").replace('/', " OR ");
-    let tokens: Vec<&str> = spaced.split_whitespace().collect();
-    fn or(t: &[&str], i: &mut usize) -> Option<LicenseKind> {
-        let mut k = and(t, i)?;
-        while t.get(*i).is_some_and(|w| w.eq_ignore_ascii_case("OR")) {
-            *i += 1;
-            k = k.min(and(t, i)?);
-        }
-        Some(k)
-    }
-    fn and(t: &[&str], i: &mut usize) -> Option<LicenseKind> {
-        let mut k = atom(t, i)?;
-        while t.get(*i).is_some_and(|w| w.eq_ignore_ascii_case("AND")) {
-            *i += 1;
-            k = k.max(atom(t, i)?);
-        }
-        Some(k)
-    }
-    fn atom(t: &[&str], i: &mut usize) -> Option<LicenseKind> {
-        let w = *t.get(*i)?;
-        *i += 1;
-        let k = if w == "(" {
-            let k = or(t, i)?;
-            (t.get(*i) == Some(&")")).then_some(())?;
-            *i += 1;
-            k
-        } else if w == ")" || ["AND", "OR", "WITH"].iter().any(|op| w.eq_ignore_ascii_case(op)) {
-            return None;
-        } else {
-            classify_id(w)
-        };
-        if t.get(*i).is_some_and(|w| w.eq_ignore_ascii_case("WITH")) {
-            *i += 2;
-            (*i <= t.len()).then_some(())?;
-        }
-        Some(k)
-    }
-    let mut i = 0;
-    let k = or(&tokens, &mut i)?;
-    (i == tokens.len()).then_some(k)
+    parse_spdx(expr).map(|s| s.kind)
 }
 
-/// A normalized expression for an SBOM: `/` written as `OR`, or `None` if
-/// it is not a valid expression.
+/// A normalized SPDX expression for an SBOM (`/` written as `OR`, ids in
+/// their SPDX spelling), or `None` unless it is valid and every license and
+/// exception is a known SPDX id or a `LicenseRef-`.
 pub fn spdx_expression(expr: &str) -> Option<String> {
-    classify_license(expr)?;
-    Some(expr.split('/').map(str::trim).collect::<Vec<_>>().join(" OR "))
+    parse_spdx(expr)?.normalized
+}
+
+/// The full identity of a lock file package: two registries (or a registry
+/// and a git source) may ship the same name and version.
+pub type PackageKey = (String, String, Option<String>);
+
+pub fn package_key(p: &LockPackage) -> PackageKey {
+    (p.name.clone(), p.version.clone(), p.source.clone())
+}
+
+/// A registry crate name as crates.io accepts it: an ASCII letter, then
+/// letters, digits, `_` and `-` (at most 64). Anything else never reaches
+/// a URL, a command line or a path.
+pub fn valid_crate_name(name: &str) -> bool {
+    name.len() <= 64 && name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 #[derive(Clone, Debug, Default)]
@@ -574,7 +721,7 @@ fn local_manifests(root: &Path) -> HashMap<String, PathBuf> {
 
 /// Where each lock file package's manifest is: under the workspace, or
 /// in Cargo's registry sources. Packages not downloaded yet are absent.
-pub fn package_metas(lock: &Lockfile, root: &Path) -> HashMap<(String, String), PackageMeta> {
+pub fn package_metas(lock: &Lockfile, root: &Path) -> HashMap<PackageKey, PackageMeta> {
     let ws = fs::read_to_string(root.join("Cargo.toml")).ok().and_then(|t| toml_edit::Document::parse(t).ok());
     let local = local_manifests(root);
     let registries: Vec<PathBuf> = fs::read_dir(cargo_home().join("registry/src")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
@@ -582,13 +729,15 @@ pub fn package_metas(lock: &Lockfile, root: &Path) -> HashMap<(String, String), 
     for p in &lock.packages {
         let manifest = match &p.source {
             None => local.get(&p.name).cloned(),
-            Some(src) if src.starts_with("registry+") || src.starts_with("sparse+") => {
-                registries.iter().map(|r| r.join(format!("{}-{}/Cargo.toml", p.name, p.version))).find(|m| m.is_file())
+            // Cargo unpacks crates.io sources under `registry/src`; other
+            // registries are not told apart there, so they are left out.
+            Some(src) if is_crates_io(src) && valid_crate_name(&p.name) && Version::parse(&p.version).is_some() => {
+                registries.iter().filter(|r| r.file_name().is_some_and(|n| n.to_string_lossy().starts_with("index.crates.io-") || n.to_string_lossy().starts_with("github.com-"))).map(|r| r.join(format!("{}-{}/Cargo.toml", p.name, p.version))).find(|m| m.is_file())
             }
             Some(_) => None,
         };
         if let Some((_, meta)) = manifest.and_then(|m| package_meta(&m, ws.as_ref())) {
-            out.insert((p.name.clone(), p.version.clone()), meta);
+            out.insert(package_key(p), meta);
         }
     }
     out
@@ -647,7 +796,7 @@ fn sbom_order(lock: &Lockfile, root_name: Option<&str>) -> Vec<usize> {
     order
 }
 
-pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMap<(String, String), PackageMeta>, root_name: Option<&str>) -> Value {
+pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMap<PackageKey, PackageMeta>, root_name: Option<&str>) -> Value {
     let edges = lock.edges();
     let order = sbom_order(lock, root_name);
     // Unique references: two packages may share name and version.
@@ -663,7 +812,7 @@ pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMa
         }
         refs[i] = r;
     }
-    let meta = |i: usize| metas.get(&(lock.packages[i].name.clone(), lock.packages[i].version.clone()));
+    let meta = |i: usize| metas.get(&package_key(&lock.packages[i]));
     let uuid = content_uuid(lock_text.as_bytes());
     let tool_version = env!("CARGO_PKG_VERSION");
     let root = root_name.and_then(|n| order.iter().copied().find(|&i| lock.packages[i].name == n && lock.packages[i].source.is_none()));
@@ -676,8 +825,12 @@ pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMa
                     c["hashes"] = json!([{ "alg": "SHA-256", "content": sum }]);
                 }
                 if let Some(m) = meta(i) {
-                    if let Some(expr) = m.license.as_deref().and_then(spdx_expression) {
-                        c["licenses"] = json!([{ "expression": expr }]);
+                    if let Some(raw) = m.license.as_deref() {
+                        // Not a valid SPDX expression of known ids: a named license.
+                        c["licenses"] = match spdx_expression(raw) {
+                            Some(expr) => json!([{ "expression": expr }]),
+                            None => json!([{ "license": { "name": raw.trim() } }]),
+                        };
                     }
                     if let Some(d) = &m.description {
                         c["description"] = json!(d.trim());
@@ -934,8 +1087,17 @@ fn audit(o: &Opts) -> Result<i32, String> {
         }
     }
     let db = load_database(&db_dir)?;
-    if !db.errors.is_empty() && !o.json {
-        eprintln!("forge audit: warning: skipped {} unreadable advisories (first: {})", db.errors.len(), db.errors[0]);
+    if !db.errors.is_empty() {
+        // A skipped advisory could hide a vulnerability: never pass silently.
+        let shown: Vec<&str> = db.errors.iter().take(5).map(String::as_str).collect();
+        let more = if db.errors.len() > shown.len() { format!("\n  ... and {} more", db.errors.len() - shown.len()) } else { String::new() };
+        return Err(format!(
+            "{} advisory {} in {} could not be read or parsed; the audit would be incomplete:\n  {}{more}",
+            db.errors.len(),
+            if db.errors.len() == 1 { "file" } else { "files" },
+            db_dir.display(),
+            shown.join("\n  ")
+        ));
     }
 
     let mut ignore: HashSet<String> = o.ignore.iter().cloned().collect();
@@ -974,7 +1136,7 @@ fn audit(o: &Opts) -> Result<i32, String> {
     let mut license_issues = Vec::new();
     if o.licenses {
         for (i, p) in lock.packages.iter().enumerate() {
-            let meta = metas.get(&(p.name.clone(), p.version.clone()));
+            let meta = metas.get(&package_key(p));
             let issue = match meta {
                 None => Some("not downloaded"),
                 Some(m) => match m.license.as_deref() {
@@ -1220,9 +1382,49 @@ A bug in `insert_many` ...
         assert_eq!(a.informational.as_deref(), Some("unmaintained"));
         assert!(a.affects(&Version::new(9, 9, 9)));
         assert!(parse_advisory("```toml\n[advisory]\nid = \"X\"\npackage = \"p\"\n[versions]\npatched = [\"what\"]\n```", true).is_err());
+        // RustSec bounds: missing version parts are 0.
+        let a = parse_advisory("```toml\n[advisory]\nid = \"X\"\npackage = \"p\"\n[versions]\nunaffected = [\"<= 1.2\"]\n```\n", true).unwrap();
+        assert!(!a.affects(&Version::new(1, 2, 0)));
+        assert!(a.affects(&Version::new(1, 2, 1)), "`<= 1.2` caps at 1.2.0");
+        let a = parse_advisory("```toml\n[advisory]\nid = \"X\"\npackage = \"p\"\n[versions]\npatched = [\"> 1.2\"]\n```\n", true).unwrap();
+        assert!(!a.affects(&Version::new(1, 2, 1)), "`> 1.2` includes 1.2.1");
+        assert!(a.affects(&Version::new(1, 2, 0)));
         let withdrawn = ADVISORY.replace("[versions]", "withdrawn = \"2021-02-01\"\n[versions]");
         // `withdrawn` lands in [advisory] only before [versions].
         assert!(!parse_advisory(&withdrawn, true).unwrap().affects(&Version::new(1, 0, 0)));
+    }
+
+    #[test]
+    fn front_matter_closes_only_on_a_fence_line() {
+        let text = "```toml\n[advisory]\nid = \"X\"\npackage = \"p\"\ndescription = \"wrap code in ``` fences\"\n[versions]\npatched = [\">= 1.0.0\"]\n```\n\n# Title\n";
+        let a = parse_advisory(text, true).unwrap();
+        assert_eq!(a.title, "Title");
+        assert_eq!(a.patched.len(), 1);
+        // No closing line: an error, not a truncated advisory.
+        assert!(parse_advisory("```toml\n[advisory]\nid = \"X\" # ```\npackage = \"p\"\n", true).unwrap_err().contains("unterminated"));
+        assert!(parse_advisory("# Title\n```toml\n[advisory]\n```\n", true).is_err());
+    }
+
+    #[test]
+    fn malformed_advisories_are_load_errors() {
+        let dir = crate::private_tmp::PrivateDir::new("advisory-db-test").unwrap();
+        let crates = dir.path().join("crates/p");
+        fs::create_dir_all(&crates).unwrap();
+        fs::write(crates.join("RUSTSEC-0000-0001.md"), ADVISORY).unwrap();
+        fs::write(crates.join("RUSTSEC-0000-0002.md"), "```toml\n[advisory]\nid = \"RUSTSEC-0000-0002\"\n").unwrap();
+        fs::write(crates.join("README.txt"), "not an advisory").unwrap();
+        let db = load_database(dir.path()).unwrap();
+        assert_eq!(db.advisories.len(), 1);
+        assert_eq!(db.errors.len(), 1);
+        assert!(db.errors[0].contains("RUSTSEC-0000-0002.md"), "{:?}", db.errors);
+    }
+
+    #[test]
+    fn git_urls_cannot_be_options() {
+        let dir = crate::private_tmp::PrivateDir::new("advisory-url-test").unwrap();
+        let err = fetch_database(&dir.path().join("db"), "--upload-pack=touch /tmp/x").unwrap_err();
+        assert!(err.contains("invalid advisory database URL"), "{err}");
+        assert!(!dir.path().join("db").exists());
     }
 
     #[test]
@@ -1258,15 +1460,54 @@ A bug in `insert_many` ...
     }
 
     #[test]
+    fn validates_spdx_tokens_and_structure() {
+        // Tokens that are not SPDX idstrings make the expression invalid.
+        assert_eq!(classify_license("MIT, Apache-2.0"), None);
+        assert_eq!(classify_license("\"MIT\""), None);
+        assert_eq!(classify_license("MIT OR Apache 2.0 license"), None);
+        assert_eq!(classify_license("Apache-2.0 WITH"), None);
+        assert_eq!(classify_license("Apache-2.0 WITH OR MIT"), None);
+        assert_eq!(classify_license("MIT AND"), None);
+        assert_eq!(classify_license(""), None);
+        assert_eq!(classify_license("()"), None);
+        // Well-formed but not on the SPDX list: unknown, and not emitted as SPDX.
+        assert_eq!(classify_license("Proprietary-Thing"), Some(LicenseKind::Unknown));
+        assert_eq!(spdx_expression("Proprietary-Thing"), None);
+        assert_eq!(spdx_expression("MIT OR Proprietary-Thing"), None);
+        assert_eq!(spdx_expression("Apache-2.0 WITH Made-Up-exception"), None);
+        // Known ids and references are normalized.
+        assert_eq!(spdx_expression("mit or apache-2.0").as_deref(), Some("MIT OR Apache-2.0"));
+        assert_eq!(spdx_expression("Apache-2.0 WITH LLVM-exception").as_deref(), Some("Apache-2.0 WITH LLVM-exception"));
+        assert_eq!(spdx_expression("(MIT OR Apache-2.0) AND Unicode-3.0").as_deref(), Some("(MIT OR Apache-2.0) AND Unicode-3.0"));
+        assert_eq!(spdx_expression("LicenseRef-Custom AND MIT").as_deref(), Some("LicenseRef-Custom AND MIT"));
+        assert_eq!(spdx_expression("GPL-2.0+").as_deref(), Some("GPL-2.0+"));
+        assert_eq!(classify_license("DocumentRef-x:LicenseRef-y"), Some(LicenseKind::Unknown));
+        assert_eq!(classify_license("LicenseRef-"), None);
+        assert_eq!(classify_license("DocumentRef-x:MIT"), None);
+    }
+
+    #[test]
+    fn crate_names_are_validated() {
+        assert!(valid_crate_name("serde_json"));
+        assert!(valid_crate_name("md-5"));
+        for bad in ["", "-o", "_x", "1a", "../etc", "a/b", "a\"b", "a\nb", "a b", "a.b", "é", &"x".repeat(65)] {
+            assert!(!valid_crate_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn formats_utc_timestamps() {
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(rfc3339(1_798_761_599), "2026-12-31T23:59:59Z");
     }
 
-    fn metas() -> HashMap<(String, String), PackageMeta> {
+    fn metas() -> HashMap<PackageKey, PackageMeta> {
         let mut m = HashMap::new();
-        m.insert(("smallvec".into(), "1.6.0".into()), PackageMeta { license: Some("MIT/Apache-2.0".into()), ..Default::default() });
+        let src = Some("registry+https://github.com/rust-lang/crates.io-index".to_string());
+        m.insert(("smallvec".into(), "1.6.0".into(), src), PackageMeta { license: Some("MIT/Apache-2.0".into()), ..Default::default() });
+        // Same name and version from another source: never mixed up.
+        m.insert(("time".into(), "0.1.45".into(), Some("registry+https://example.com/index".into())), PackageMeta { license: Some("GPL-3.0-only".into()), ..Default::default() });
         m
     }
 
@@ -1286,6 +1527,9 @@ A bug in `insert_many` ...
         assert_eq!(sv["hashes"][0]["alg"], "SHA-256");
         assert_eq!(sv["hashes"][0]["content"], "aa");
         assert_eq!(sv["licenses"][0]["expression"], "MIT OR Apache-2.0");
+        // The other `time 0.1.45` comes from another registry: its license is not this one's.
+        let time = comps.iter().find(|c| c["name"] == "time" && c["version"] == "0.1.45").unwrap();
+        assert!(time.get("licenses").is_none(), "{time}");
         let deps = b["dependencies"].as_array().unwrap();
         let app = deps.iter().find(|d| d["ref"] == "pkg:cargo/app@0.1.0").unwrap();
         assert_eq!(app["dependsOn"], json!(["pkg:cargo/smallvec@1.6.0", "pkg:cargo/time@0.1.45"]));

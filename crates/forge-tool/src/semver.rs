@@ -201,50 +201,144 @@ fn parse_comparator(s: &str) -> Option<Option<Comparator>> {
     Some(Some(Comparator { op, major, minor, patch, pre }))
 }
 
+/// An end of a RustSec range: what `rustsec` builds from a comparator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Bound {
+    Unbounded,
+    Inclusive(Version),
+    Exclusive(Version),
+}
+
+/// Compares pre-release tags the semver way: none sorts after any.
+fn cmp_pre(a: &[Ident], b: &[Ident]) -> Ordering {
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => a.cmp(b),
+    }
+}
+
 impl Comparator {
+    /// The version the comparator names, missing parts as 0.
     fn lower(&self) -> Version {
         Version { major: self.major, minor: self.minor.unwrap_or(0), patch: self.patch.unwrap_or(0), pre: self.pre.clone() }
     }
 
-    /// Whether `v` lies in the range (pre-release rules aside).
-    fn contains(&self, v: &Version) -> bool {
-        let (major, minor, patch) = (self.major, self.minor, self.patch);
-        let lo = self.lower();
-        // The first version past `major.minor` / `major`.
-        let next_minor = |m: u64| Version::new(major, m + 1, 0);
-        let next_major = || Version::new(major + 1, 0, 0);
-        let below = |hi: Version| *v < hi && !(v.is_pre() && (v.major, v.minor, v.patch) == (hi.major, hi.minor, hi.patch) && hi.pre.is_empty());
+    /// Cargo's comparator test (`semver::Comparator::matches`, pre-release
+    /// rule aside): a partial comparator compares only the parts it names,
+    /// so `>1.2` accepts `1.3.0-alpha` and `<2` rejects `2.0.0-alpha`.
+    fn matches_cargo(&self, v: &Version) -> bool {
+        let exact = || {
+            v.major == self.major && self.minor.is_none_or(|m| v.minor == m) && self.patch.is_none_or(|p| v.patch == p) && cmp_pre(&v.pre, &self.pre) == Ordering::Equal
+        };
+        // The order of the first named part that differs (pre-release last),
+        // or `Err` when the comparator runs out of parts before one does.
+        let cmp_parts = || -> Result<Ordering, ()> {
+            if v.major != self.major {
+                return Ok(v.major.cmp(&self.major));
+            }
+            let Some(minor) = self.minor else { return Err(()) };
+            if v.minor != minor {
+                return Ok(v.minor.cmp(&minor));
+            }
+            let Some(patch) = self.patch else { return Err(()) };
+            if v.patch != patch {
+                return Ok(v.patch.cmp(&patch));
+            }
+            Ok(cmp_pre(&v.pre, &self.pre))
+        };
+        let greater = || cmp_parts() == Ok(Ordering::Greater);
+        let less = || cmp_parts() == Ok(Ordering::Less);
         match self.op {
-            Op::Exact | Op::Wildcard => match (minor, patch) {
-                (Some(_), Some(_)) => *v == lo,
-                (Some(m), None) => *v >= lo && below(next_minor(m)),
-                (None, _) => *v >= lo && below(next_major()),
-            },
-            Op::Greater => match (minor, patch) {
-                (Some(_), Some(_)) => *v > lo,
-                (Some(m), None) => *v >= next_minor(m),
-                (None, _) => *v >= next_major(),
-            },
-            Op::GreaterEq => *v >= lo,
-            Op::Less => *v < lo,
-            Op::LessEq => match (minor, patch) {
-                (Some(_), Some(_)) => *v <= lo,
-                (Some(m), None) => below(next_minor(m)),
-                (None, _) => below(next_major()),
-            },
-            Op::Tilde => match minor {
-                Some(m) => *v >= lo && below(next_minor(m)),
-                None => *v >= lo && below(next_major()),
-            },
+            Op::Exact => exact(),
+            Op::Greater => greater(),
+            Op::GreaterEq => exact() || greater(),
+            Op::Less => less(),
+            Op::LessEq => exact() || less(),
+            Op::Wildcard => v.major == self.major && self.minor.is_none_or(|m| v.minor == m),
+            Op::Tilde => {
+                if v.major != self.major || self.minor.is_some_and(|m| v.minor != m) {
+                    return false;
+                }
+                if let Some(p) = self.patch
+                    && v.patch != p
+                {
+                    return v.patch > p;
+                }
+                cmp_pre(&v.pre, &self.pre) != Ordering::Less
+            }
             Op::Caret => {
-                let hi = match (major, minor, patch) {
-                    (0, Some(0), Some(p)) => Version::new(0, 0, p + 1),
-                    (0, Some(m), _) => Version::new(0, m + 1, 0),
-                    _ => next_major(),
+                if v.major != self.major {
+                    return false;
+                }
+                let Some(minor) = self.minor else { return true };
+                let Some(patch) = self.patch else {
+                    return if self.major > 0 { v.minor >= minor } else { v.minor == minor };
                 };
-                *v >= lo && below(hi)
+                if self.major > 0 {
+                    if v.minor != minor {
+                        return v.minor > minor;
+                    }
+                    if v.patch != patch {
+                        return v.patch > patch;
+                    }
+                } else if minor > 0 {
+                    if v.minor != minor {
+                        return false;
+                    }
+                    if v.patch != patch {
+                        return v.patch > patch;
+                    }
+                } else if v.minor != minor || v.patch != patch {
+                    return false;
+                }
+                cmp_pre(&v.pre, &self.pre) != Ordering::Less
             }
         }
+    }
+
+    /// The range RustSec reads a comparator as (`rustsec::osv`): missing
+    /// parts are 0, so `<= 1.2` ends at `1.2.0` and `> 1.2` starts after
+    /// `1.2.0`; caret and tilde end before the next breaking version.
+    /// Membership is plain version order, pre-releases included.
+    fn rustsec_bounds(&self) -> (Bound, Bound) {
+        let lo = self.lower();
+        let major = self.major;
+        let caret_end = || match (self.minor, self.patch) {
+            (Some(m), Some(p)) if major == 0 && m == 0 => Version::new(0, 0, p + 1),
+            (Some(m), _) if major == 0 => Version::new(0, m + 1, 0),
+            _ => Version::new(major + 1, 0, 0),
+        };
+        let tilde_end = || match self.minor {
+            Some(m) => Version::new(major, m + 1, 0),
+            None => Version::new(major + 1, 0, 0),
+        };
+        match self.op {
+            Op::Exact => (Bound::Inclusive(lo.clone()), Bound::Inclusive(lo)),
+            Op::Greater => (Bound::Exclusive(lo), Bound::Unbounded),
+            Op::GreaterEq => (Bound::Inclusive(lo), Bound::Unbounded),
+            Op::Less => (Bound::Unbounded, Bound::Exclusive(lo)),
+            Op::LessEq => (Bound::Unbounded, Bound::Inclusive(lo)),
+            Op::Caret => (Bound::Inclusive(lo), Bound::Exclusive(caret_end())),
+            // `1.2.*` is not valid in RustSec; read it as `~1.2`.
+            Op::Tilde | Op::Wildcard => (Bound::Inclusive(lo), Bound::Exclusive(tilde_end())),
+        }
+    }
+
+    fn rustsec_contains(&self, v: &Version) -> bool {
+        let (start, end) = self.rustsec_bounds();
+        let after_start = match &start {
+            Bound::Unbounded => true,
+            Bound::Inclusive(s) => v >= s,
+            Bound::Exclusive(s) => v > s,
+        };
+        let before_end = match &end {
+            Bound::Unbounded => true,
+            Bound::Inclusive(e) => v <= e,
+            Bound::Exclusive(e) => v < e,
+        };
+        after_start && before_end
     }
 }
 
@@ -266,19 +360,22 @@ impl VersionReq {
         Some(VersionReq { alternatives, text: s.trim().to_string() })
     }
 
-    /// Cargo's semantics: a pre-release only matches a comparator set that
-    /// names a pre-release of the same `major.minor.patch`.
+    /// Cargo's semantics (the `semver` crate): every comparator holds, and
+    /// a pre-release only matches a comparator set that names a pre-release
+    /// of the same `major.minor.patch`.
     pub fn matches(&self, v: &Version) -> bool {
         self.alternatives.iter().any(|set| {
-            set.iter().all(|c| c.contains(v))
+            set.iter().all(|c| c.matches_cargo(v))
                 && (!v.is_pre() || set.iter().any(|c| !c.pre.is_empty() && (c.major, c.minor, c.patch) == (v.major, Some(v.minor), Some(v.patch))))
         })
     }
 
-    /// Pure range membership, pre-releases included (RustSec ranges: a
-    /// pre-release of a vulnerable line is vulnerable too).
-    pub fn contains(&self, v: &Version) -> bool {
-        self.alternatives.iter().any(|set| set.iter().all(|c| c.contains(v)))
+    /// RustSec's reading of a `patched` / `unaffected` range: each
+    /// comparator becomes a bounded range (see `Comparator::rustsec_bounds`)
+    /// and the version is tested by plain order, pre-releases included.
+    /// Kept apart from `matches`, which is Cargo's resolver rule.
+    pub fn rustsec_contains(&self, v: &Version) -> bool {
+        self.alternatives.iter().any(|set| set.iter().all(|c| c.rustsec_contains(v)))
     }
 
     pub fn as_str(&self) -> &str {
@@ -381,11 +478,48 @@ mod tests {
         assert!(m("^1.0.0-beta.1", "1.0.0-beta.2"));
         assert!(!m("^1.0.0-beta.1", "1.0.1-beta.1"));
         assert!(!m(">= 1.0.0", "2.0.0-rc.1"));
-        // RustSec ranges: plain membership.
-        let r = VersionReq::parse(">= 1.0.0").unwrap();
-        assert!(r.contains(&v("2.0.0-rc.1")));
-        assert!(!r.contains(&v("1.0.0-rc.1")));
-        // A caret range stops before the next major's pre-releases.
-        assert!(!VersionReq::parse("^1.2").unwrap().contains(&v("2.0.0-alpha")));
+    }
+
+    #[test]
+    fn partial_comparators_with_pre_releases_follow_cargo() {
+        // `>1.2` compares major.minor only: 1.3.0-alpha is greater.
+        assert!(m(">1.2, >=1.3.0-alpha", "1.3.0-alpha"));
+        // `<2` compares the major only: 2.0.0-alpha is not less.
+        assert!(!m("<2, >=2.0.0-alpha", "2.0.0-alpha"));
+        assert!(m("<2, >=1.9.0-alpha", "1.9.0-alpha"));
+        assert!(!m("<=1.2, >=1.3.0-alpha", "1.3.0-alpha"));
+        assert!(m(">=1.2, <=1.3.0-beta", "1.3.0-alpha"));
+        assert!(m("~1.2.3-alpha", "1.2.3-beta"));
+        assert!(!m("~1.2.3-beta", "1.2.3-alpha"));
+        assert!(m("=1.2.3-alpha", "1.2.3-alpha"));
+    }
+
+    fn rs(req: &str, ver: &str) -> bool {
+        VersionReq::parse(req).unwrap().rustsec_contains(&v(ver))
+    }
+
+    #[test]
+    fn rustsec_ranges_fill_missing_parts_with_zero() {
+        // `<= 1.2` stops at 1.2.0; `> 1.2` starts right after it.
+        assert!(rs("<= 1.2", "1.2.0"));
+        assert!(!rs("<= 1.2", "1.2.1"));
+        assert!(rs("> 1.2", "1.2.1"));
+        assert!(!rs("> 1.2", "1.2.0"));
+        assert!(rs("= 1.2", "1.2.0"));
+        assert!(!rs("= 1.2", "1.2.5"));
+        assert!(!rs("< 1.2", "1.2.0"));
+        // Plain order: pre-releases are inside a range like any version.
+        assert!(rs(">= 1.0.0", "2.0.0-rc.1"));
+        assert!(!rs(">= 1.0.0", "1.0.0-rc.1"));
+        assert!(rs("^1.2", "1.9.0"));
+        assert!(!rs("^1.2", "2.0.0"));
+        assert!(rs("^0.2.3", "0.2.9"));
+        assert!(!rs("^0.2.3", "0.3.0"));
+        assert!(rs("^0.0.3", "0.0.3"));
+        assert!(!rs("^0.0.3", "0.0.4"));
+        assert!(rs("~1.2.3", "1.2.9"));
+        assert!(!rs("~1.2.3", "1.3.0"));
+        assert!(rs(">= 0.6.14, < 1.0.0", "0.9.0"));
+        assert!(!rs(">= 0.6.14, < 1.0.0", "1.0.0"));
     }
 }
