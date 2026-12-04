@@ -298,7 +298,10 @@ def check(seed, args, out):
             continue
         got = run_exe(exe)
         if got is None:
-            print(f"seed {seed} O{opt}: skipped, runs longer than {RUN_TIMEOUT} s", flush=True)
+            if opt == "0":
+                print(f"seed {seed} O{opt}: skipped, runs longer than {RUN_TIMEOUT} s", flush=True)
+            else:
+                problems.append(f"seed {seed} O{opt}: Forge binary timed out after {RUN_TIMEOUT} s (possible infinite-loop miscompile)")
             exe.unlink(missing_ok=True)
             continue
         if (got.stdout, got.returncode) != (want.stdout, want.returncode):
