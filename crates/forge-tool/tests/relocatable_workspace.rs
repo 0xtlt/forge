@@ -67,6 +67,7 @@ impl Sandbox {
                 cmd.env_remove(name);
             }
         }
+        cmd.env_remove("CI");
         cmd.args(args).current_dir(cwd);
         match backend {
             Some(plugin) => drop(cmd.env("FORGE_BACKEND", plugin)),
