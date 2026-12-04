@@ -633,7 +633,7 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
     }
     entry_paths(root_doc.get("replace").and_then(|r| r.as_table_like()), &mut patches);
     let mut real_queue = Vec::new();
-    for (name, p) in root_paths.into_iter().chain(patches.iter().cloned()) {
+    for (name, p) in root_paths.iter().cloned().chain(patches.iter().cloned()) {
         let is_patch = patches.iter().any(|(n, q)| *n == name && *q == p);
         match normalize(Path::new(&p)) {
             Some(dir) => {
@@ -646,7 +646,15 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
         }
     }
 
-    // The patches and what they depend on by path: kept whole.
+    let mut ws_dep_paths: BTreeMap<String, String> = BTreeMap::new();
+    for (name, p) in &root_paths {
+        if let Some(dir) = normalize(Path::new(p)) {
+            ws_dep_paths.insert(name.clone(), dir);
+        }
+    }
+
+    // The patches and what they depend on by path (including `workspace = true`
+    // path dependencies inherited from `[workspace.dependencies]`): kept whole.
     let mut real = BTreeSet::new();
     while let Some(dir) = real_queue.pop() {
         if !real.insert(dir.clone()) {
@@ -655,6 +663,25 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
         let manifest_rel = join(&dir, "Cargo.toml");
         if let Ok((_, doc)) = read_toml(&root.join(&manifest_rel)) {
             real_queue.extend(dependency_dirs(&dir, &doc, &manifest_rel));
+            let mut add_ws = |table: Option<&dyn toml_edit::TableLike>| {
+                for (dep_key, item) in table.into_iter().flat_map(|t| t.iter()) {
+                    if item.as_table_like().and_then(|t| t.get("workspace")).and_then(|w| w.as_bool()) == Some(true)
+                        && let Some(dep_dir) = ws_dep_paths.get(dep_key)
+                    {
+                        real_queue.push(dep_dir.clone());
+                    }
+                }
+            };
+            for sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                add_ws(doc.get(sec).and_then(|v| v.as_table_like()));
+            }
+            if let Some(targets) = doc.get("target").and_then(|t| t.as_table_like()) {
+                for (_, cfg) in targets.iter() {
+                    for sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                        add_ws(cfg.as_table_like().and_then(|t| t.get(sec)).and_then(|v| v.as_table_like()));
+                    }
+                }
+            }
         }
     }
 
@@ -907,9 +934,21 @@ fn forget_workspace(profile_dir: &Path, recipe: &Recipe, root: &Path) -> usize {
             }
         }
     }
+    if !fs::symlink_metadata(profile_dir).is_ok_and(|m| m.is_dir()) {
+        return 0;
+    }
     let entries = |dir: &Path| -> Vec<(String, PathBuf)> {
-        let mut v: Vec<(String, PathBuf)> =
-            fs::read_dir(dir).map(|rd| rd.flatten().filter_map(|e| Some((e.file_name().into_string().ok()?, e.path()))).collect()).unwrap_or_default();
+        if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+            return Vec::new();
+        }
+        let mut v: Vec<(String, PathBuf)> = fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.file_type().is_ok_and(|ft| !ft.is_symlink()))
+                    .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
+                    .collect()
+            })
+            .unwrap_or_default();
         v.sort();
         v
     };
@@ -942,7 +981,11 @@ fn forget_workspace(profile_dir: &Path, recipe: &Recipe, root: &Path) -> usize {
 
     let mut removed = 0;
     let mut remove = |path: PathBuf| {
-        let ok = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+        let Ok(md) = fs::symlink_metadata(&path) else { return };
+        if md.file_type().is_symlink() {
+            return;
+        }
+        let ok = if md.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
         if ok.is_ok() {
             removed += 1;
         }
@@ -1117,9 +1160,20 @@ fn cook_cmd(args: &[String]) -> Result<(), String> {
     // (the final outputs) and the build directory (the intermediate ones).
     let mut dirs: Vec<PathBuf> = Vec::new();
     for base in [Some(c.target_dir(root)), c.build_dir(root)].into_iter().flatten() {
-        dirs.push(base.join(&profile));
+        if !fs::symlink_metadata(&base).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let direct = base.join(&profile);
+        if fs::symlink_metadata(&direct).is_ok_and(|m| m.is_dir()) {
+            dirs.push(direct);
+        }
         if let Ok(rd) = fs::read_dir(&base) {
-            let mut sub: Vec<PathBuf> = rd.flatten().map(|e| e.path().join(&profile)).filter(|p| p.is_dir()).collect();
+            let mut sub: Vec<PathBuf> = rd
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+                .map(|e| e.path().join(&profile))
+                .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+                .collect();
             sub.sort();
             dirs.extend(sub);
         }
