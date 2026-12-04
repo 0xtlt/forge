@@ -3393,6 +3393,19 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     }
     default_cross_linker(ctx, inv, &mut extra);
     let mut hashed_extra = extra.clone();
+    // Apple's linker embeds the absolute path of every input object in the
+    // final binary as an N_OSO stab (the debug map Mach-O uses to point at
+    // the `.o` files rustc produced). Those paths are rooted at the target
+    // directory, so a debug binary is otherwise not portable. Tell the
+    // linker to strip the target directory prefix from every OSO entry;
+    // the option is ignored by rustc when no linker is invoked (rlib and
+    // rmeta), and the prefix itself is not part of the key: a stored unit
+    // stays reusable from another checkout's target directory.
+    if cfg!(target_os = "macos") && !ctx.no_store && !inv.crate_types.contains(&"proc-macro")
+        && let Some(t) = target_dir.as_deref()
+    {
+        extra.push(format!("-Clink-arg=-Wl,-oso_prefix,{t}/"));
+    }
     if workspace.is_some() {
         // How the root is spelled is not part of the key. Before the other
         // mapping: rustc uses the last one that fits, and OUT_DIR's is

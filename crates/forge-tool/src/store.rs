@@ -1807,6 +1807,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_fifo_in_a_blob_slot_does_not_hang() {
+        use std::os::unix::ffi::OsStrExt as _;
         use std::sync::mpsc;
         let dir = test_dir("store-fifo");
         let store = Store::open(&dir.join("store")).unwrap();

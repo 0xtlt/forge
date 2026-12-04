@@ -286,6 +286,7 @@ fn debug_info_names_the_workspace_not_the_checkout() {
     let root = sandbox.checkout("ws").canonicalize().unwrap();
     let link = root.parent().unwrap().join("link");
     std::os::unix::fs::symlink(&root, &link).unwrap();
+    let dwarfdump = dwarfdump_bin();
     for (i, spelled) in [&root, &link].into_iter().enumerate() {
         // Its own store: both are compiled.
         let home = sandbox.0.join(format!("home-{i}"));
@@ -295,11 +296,15 @@ fn debug_info_names_the_workspace_not_the_checkout() {
         let (_, misses) = sandbox.build(&sandbox.0, &args, &[("FORGE_HOME", home.to_str().unwrap())]);
         for (name, source) in [("base", "/forge-workspace/crates/base/src/lib.rs"), ("generated", "/forge-out-dir/generated/gen.rs")] {
             assert!(misses.iter().any(|m| m == &(name.into(), "stored".into())), "{misses:?}");
-            // dwarfdump prints the path it is given.
+            // Apple's own `dwarfdump` refuses `.rlib` archives on macOS 15
+            // and up. Extract one of the archive's object files and dump
+            // that instead (every unit shares a compilation directory, so
+            // either member answers the test).
             let rlib = sandbox.0.join("inspected.rlib");
             fs::copy(find_rlib(&root.join("target/debug"), name).unwrap(), &rlib).unwrap();
+            let inspected = extract_first_object(&rlib);
             let dump = |section: &str| {
-                let out = Command::new("dwarfdump").arg(section).arg(&rlib).output().unwrap();
+                let out = Command::new(&dwarfdump).arg(section).arg(&inspected).output().unwrap();
                 assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
                 String::from_utf8_lossy(&out.stdout).into_owned()
             };
@@ -316,6 +321,63 @@ fn debug_info_names_the_workspace_not_the_checkout() {
             }
         }
     }
+}
+
+/// `llvm-dwarfdump` from the rustup `llvm-tools` component, when present.
+/// Apple's `/usr/bin/dwarfdump` no longer reads `.rlib` archives on macOS
+/// 15+, so prefer the rustup-shipped one that goes with the rest of the
+/// Rust toolchain. Falls back to the system name on PATH.
+#[cfg(target_os = "macos")]
+fn dwarfdump_bin() -> PathBuf {
+    let sysroot = Command::new("rustc").arg("--print").arg("sysroot").output().ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| PathBuf::from(s.trim().to_owned()));
+    if let Some(sr) = sysroot {
+        let rustlib = sr.join("lib/rustlib");
+        if let Ok(entries) = fs::read_dir(&rustlib) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("bin").join("llvm-dwarfdump");
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    PathBuf::from("dwarfdump")
+}
+
+/// The first object file in a `.rlib` ar-archive, written next to it.
+#[cfg(target_os = "macos")]
+fn extract_first_object(rlib: &Path) -> PathBuf {
+    let bytes = fs::read(rlib).unwrap();
+    assert!(bytes.starts_with(b"!<arch>\n"), "not an archive: {}", rlib.display());
+    let mut i = 8;
+    while i + 60 <= bytes.len() {
+        let header = &bytes[i..i + 60];
+        let name = std::str::from_utf8(&header[0..16]).unwrap().trim_end();
+        let size: usize = std::str::from_utf8(&header[48..58]).unwrap().trim_end().parse().unwrap();
+        i += 60;
+        let (data_start, data_end) = (i, i + size);
+        // GNU-style short name, or BSD-style long name "#1/<len>" where
+        // the real name is at the start of the data.
+        if name.ends_with(".o") {
+            let out = rlib.with_extension("o");
+            fs::write(&out, &bytes[data_start..data_end]).unwrap();
+            return out;
+        }
+        if let Some(rest) = name.strip_prefix("#1/") {
+            let nlen: usize = rest.trim().parse().unwrap();
+            let full = std::str::from_utf8(&bytes[data_start..data_start + nlen]).unwrap().trim_end_matches('\0');
+            if full.ends_with(".o") {
+                let out = rlib.with_extension("o");
+                fs::write(&out, &bytes[data_start + nlen..data_end]).unwrap();
+                return out;
+            }
+        }
+        i = data_end + (data_end & 1);
+    }
+    panic!("no object file in {}", rlib.display());
 }
 
 /// The library of `name` below `dir`, in any of cargo's layouts.
