@@ -466,6 +466,10 @@ fn apply(f: &mut Function, cfg: &Cfg, dt: &DomTree, l: &Loop, in_loop: &BitSet, 
     for &b in &blocks {
         f.blocks[b.index()].insts.retain(|i| !dead.contains(i));
     }
+    // The loads' results are aliases of the promoted value now. Passes hand
+    // over operands with no alias left: `compact` in the pipeline relies on
+    // it and would map an aliased operand to no value.
+    resolve_aliases(f);
     if new_blocks {
         pipe_fast_mark_cfg_dirty();
     }
@@ -496,6 +500,7 @@ mod tests {
         let f = m.bodies[id.index()].as_mut().unwrap();
         let changed = run(f, &cx);
         let text = forge_ir::print::function_to_string(f, Some(&decls));
+        assert_eq!(find_aliased_operand(f), None, "promote left an aliased operand\n{text}");
         forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{text}"));
         if let Some(main) = orig.decls.func_by_name("main") {
             for &n in mains {
@@ -562,6 +567,62 @@ block3:
         let body = &body[..body.find("\nblock").unwrap()];
         assert!(!body.contains("load") && !body.contains("store"), "{t}");
         assert_eq!(t.matches("store").count(), 1, "{t}");
+    }
+
+    /// A load after a store of the same turn becomes the stored value, and
+    /// every promoted load becomes an alias of the value it reads. Passes
+    /// hand over operands with no alias left: inside the pipeline `compact`
+    /// trusts that and maps an aliased operand to no value at all. O2
+    /// crashed later (`fastpath`, value index u32::MAX) on a loop of
+    /// `checked_*` calls on i128 constants (tests/rust_torture/int.rs).
+    const STORE_LOAD_STORE: &str = r#"
+func @f(i64, i64) local {
+  deref_args 0 16
+  noalias_args 0
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v20 = icmp ult v2, v1
+  brif v20, block4, block3
+block4:
+  jump block1(v2)
+block1(v3: i64):
+  v4 = load.i64 v0
+  v5 = iconst.i64 3
+  v6 = imul v4, v5
+  v7 = iadd v6, v3
+  store v7, v0
+  v30 = load.i64 v0
+  v31 = iconst.i64 1
+  v32 = bxor v30, v31
+  store v32, v0
+  v9 = iadd v3, v31
+  v10 = icmp ult v9, v1
+  brif v10, block1(v9), block3
+block3:
+  return
+}
+"#;
+
+    #[test]
+    fn promoted_loads_leave_no_alias_for_compact() {
+        let src = format!("{STORE_LOAD_STORE}{MAIN}");
+        let (t, changed) = promote(&src, &[0, 1, 7]);
+        assert!(changed, "{t}");
+        let orig = forge_ir::parse::parse_module(&src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let decls = m.decls.clone();
+        let cx = PassCtx { decls: &decls, level: crate::OptLevel::O3, attrs: None };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        crate::run_passes(&["promote", "compact"], f, &cx);
+        let text = forge_ir::print::function_to_string(f, Some(&decls));
+        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        let main = orig.decls.func_by_name("main").unwrap();
+        for n in [0, 1, 7] {
+            let a = run_outcome(&orig, main, &[Val::i64(n)], 100_000);
+            let b = run_outcome(&m, main, &[Val::i64(n)], 100_000);
+            check_refines(&a, &b).unwrap_or_else(|e| panic!("main({n}): {e}\n{text}"));
+        }
     }
 
     /// Without the argument facts, the first access of the loop still runs
