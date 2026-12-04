@@ -15,12 +15,14 @@
 //!
 //! A change stops the command that is running (SIGTERM to its process
 //! group, see `child.rs`) and starts the chain again from its first step.
+//! A command that ends takes what it left running with it, in the same
+//! way, before the next one starts.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::child;
@@ -80,9 +82,9 @@ impl Step {
                 cmd
             }
         };
-        // A group in the background cannot read the terminal.
+        // It leads its own group (`child::Group`), in the background: it
+        // cannot read the terminal.
         cmd.stdin(Stdio::null());
-        child::own_group(&mut cmd);
         cmd
     }
 }
@@ -279,7 +281,17 @@ struct Rule {
 
 impl Rule {
     fn parse(line: &str) -> Option<Rule> {
-        let line = line.trim();
+        // As in a .gitignore: spaces at the end do not count unless a
+        // backslash quotes them (`name\ `), spaces at the start do, and
+        // `\#` and `\!` start a name. The glob reads the backslashes.
+        let mut line = line.strip_suffix('\r').unwrap_or(line);
+        while let Some(rest) = line.strip_suffix(' ') {
+            let backslashes = rest.len() - rest.trim_end_matches('\\').len();
+            if backslashes % 2 == 1 {
+                break;
+            }
+            line = rest;
+        }
         if line.is_empty() || line.starts_with('#') {
             return None;
         }
@@ -483,8 +495,8 @@ mod fsevents {
     struct Context {
         version: isize,
         info: *mut c_void,
-        retain: *const c_void,
-        release: *const c_void,
+        retain: Option<extern "C" fn(info: *const c_void) -> *const c_void>,
+        release: Option<extern "C" fn(info: *const c_void)>,
         copy_description: *const c_void,
     }
 
@@ -532,8 +544,24 @@ mod fsevents {
         shared: Arc<Shared>,
     }
 
+    /// The stream takes a reference to the `Shared` it calls back with...
+    extern "C" fn retain_shared(info: *const c_void) -> *const c_void {
+        // SAFETY: `info` is the `Arc<Shared>` of `Stream::new`, alive: its
+        // caller holds a reference.
+        unsafe { Arc::increment_strong_count(info as *const Shared) };
+        info
+    }
+
+    /// ... and gives it back when it is freed: nothing is leaked, and
+    /// nothing is freed under a callback that still runs.
+    extern "C" fn release_shared(info: *const c_void) {
+        // SAFETY: gives back one reference `retain_shared` took.
+        unsafe { Arc::decrement_strong_count(info as *const Shared) };
+    }
+
     extern "C" fn on_events(_stream: *const c_void, info: *mut c_void, count: usize, paths: *mut c_void, _flags: *const u32, _ids: *const u64) {
-        // SAFETY: `info` is the `Shared` leaked in `Stream::new`; without
+        // SAFETY: `info` is the `Shared` the stream holds a reference to
+        // (`retain_shared`); without
         // `kFSEventStreamCreateFlagUseCFTypes`, `paths` is `count` C strings.
         let shared = unsafe { &*(info as *const Shared) };
         let paths = unsafe { std::slice::from_raw_parts(paths as *const *const c_char, count) };
@@ -567,9 +595,10 @@ mod fsevents {
                     return None;
                 }
                 // The callback may still run while the stream is torn
-                // down: its state is never freed.
-                let info = Arc::into_raw(shared.clone()) as *mut c_void;
-                let context = Context { version: 0, info, retain: std::ptr::null(), release: std::ptr::null(), copy_description: std::ptr::null() };
+                // down: the stream has its own reference to the state,
+                // taken and given back through the context's callbacks.
+                let info = Arc::as_ptr(&shared) as *mut c_void;
+                let context = Context { version: 0, info, retain: Some(retain_shared), release: Some(release_shared), copy_description: std::ptr::null() };
                 let stream = FSEventStreamCreate(std::ptr::null(), on_events, &context, array, SINCE_NOW, 0.02, FLAGS);
                 CFRelease(array);
                 if stream.is_null() {
@@ -615,12 +644,39 @@ mod fsevents {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::Instant;
+
+        /// The stream holds its callback's state while it lives, and no
+        /// longer.
+        #[test]
+        fn a_stream_gives_back_what_it_holds() {
+            let dir = crate::private_tmp::PrivateDir::new("watch-fsevents").unwrap();
+            let Some(stream) = Stream::new(&[dir.path().canonicalize().unwrap()]) else {
+                eprintln!("no FSEvents here");
+                return;
+            };
+            let shared = stream.shared.clone();
+            // This one, the stream's handle, and the system's.
+            assert_eq!(Arc::strong_count(&shared), 3);
+            drop(stream);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Arc::strong_count(&shared) > 1 {
+                assert!(Instant::now() < deadline, "{} references are left", Arc::strong_count(&shared));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod inotify {
     //! An inotify descriptor, used as a wake-up call only.
 
+    use std::collections::{HashMap, HashSet};
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -629,31 +685,59 @@ mod inotify {
 
     const MASK: u32 = libc::IN_MODIFY | libc::IN_CLOSE_WRITE | libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
 
-    pub struct Watches(OwnedFd);
+    pub struct Watches {
+        fd: OwnedFd,
+        /// The watch descriptor of every directory that is watched.
+        watched: HashMap<PathBuf, i32>,
+    }
 
     impl Watches {
         pub fn new() -> Option<Watches> {
             // SAFETY: a new descriptor, owned from here on.
             let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-            (fd >= 0).then(|| Watches(unsafe { OwnedFd::from_raw_fd(fd) }))
+            (fd >= 0).then(|| Watches { fd: unsafe { OwnedFd::from_raw_fd(fd) }, watched: HashMap::new() })
         }
 
-        /// Watches every directory of `dirs`. Watching one again changes
-        /// nothing, and the kernel forgets the ones that are gone. False
-        /// when the kernel refuses (`fs.inotify.max_user_watches`).
-        pub fn watch(&self, dirs: &[PathBuf]) -> bool {
-            dirs.iter().all(|dir| {
-                let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else { return true };
+        /// Watches the directories of `dirs`, and only them: one that is
+        /// no longer there (gone, or ignored now) is no longer watched.
+        /// Watching one again changes nothing. False when the kernel
+        /// refuses (`fs.inotify.max_user_watches`).
+        pub fn watch(&mut self, dirs: &[PathBuf]) -> bool {
+            let mut watched = HashMap::with_capacity(dirs.len());
+            for dir in dirs {
+                let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else { continue };
                 // SAFETY: `path` is a C string that outlives the call.
-                let added = unsafe { libc::inotify_add_watch(self.0.as_raw_fd(), path.as_ptr(), MASK) };
-                // A directory that just went away is not a refusal.
-                added >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSPC)
-            })
+                let descriptor = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), path.as_ptr(), MASK) };
+                if descriptor >= 0 {
+                    watched.insert(dir.clone(), descriptor);
+                } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSPC) {
+                    // (A directory that just went away is not a refusal.)
+                    return false;
+                }
+            }
+            // A directory that was renamed keeps its descriptor under its
+            // new name: only the descriptors nothing has anymore go. The
+            // kernel already forgot the ones of deleted directories, and
+            // says so here, harmlessly.
+            let live: HashSet<i32> = watched.values().copied().collect();
+            for descriptor in self.watched.values().filter(|descriptor| !live.contains(descriptor)) {
+                // SAFETY: a descriptor `inotify_add_watch` returned for this instance.
+                unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), *descriptor) };
+            }
+            self.watched = watched;
+            true
+        }
+
+        /// How many directories the kernel watches for this instance.
+        #[cfg(test)]
+        pub fn kernel_count(&self) -> usize {
+            let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", self.fd.as_raw_fd())).unwrap();
+            info.lines().filter(|line| line.starts_with("inotify ")).count()
         }
 
         /// Whether something changed, now or within `timeout`.
         pub fn wait(&self, timeout: Duration) -> bool {
-            let mut poll = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let mut poll = libc::pollfd { fd: self.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
             // SAFETY: one valid `pollfd`.
             if unsafe { libc::poll(&mut poll, 1, millis) } <= 0 {
@@ -662,7 +746,7 @@ mod inotify {
             // The events only say that something happened: drop them.
             let mut buffer = [0u8; 4096];
             // SAFETY: reads at most the buffer's length; the descriptor does not block.
-            while unsafe { libc::read(self.0.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
+            while unsafe { libc::read(self.fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
             true
         }
     }
@@ -810,43 +894,54 @@ struct Run<'a> {
     steps: &'a [Step],
     forge: &'a Path,
     index: usize,
-    child: Option<Child>,
+    child: Option<child::Group>,
+    /// The exit code, once the chain is over.
+    code: Option<i32>,
     started: Instant,
 }
 
 impl<'a> Run<'a> {
     fn start(steps: &'a [Step], forge: &'a Path) -> Run<'a> {
         child::set_busy(true);
-        Run { steps, forge, index: 0, child: None, started: Instant::now() }
+        Run { steps, forge, index: 0, child: None, code: None, started: Instant::now() }
     }
 
     /// Moves the chain forward. The exit code once it is over: the first
     /// failure, or 0 after the last step.
     fn poll(&mut self) -> Option<i32> {
-        loop {
-            if let Some(child) = &mut self.child {
-                match child.try_wait() {
-                    Ok(None) => return None,
-                    Ok(Some(status)) if status.success() => {
-                        self.child = None;
-                        self.index += 1;
-                    }
-                    Ok(Some(status)) => return Some(status.code().unwrap_or(1)),
-                    Err(_) => return Some(1),
+        while self.code.is_none() {
+            if let Some(group) = &mut self.child {
+                if !group.leader_exited() {
+                    return None;
                 }
+                // The step is over. What it left running (a server it put
+                // in the background) is stopped before the next step, and
+                // before its handle is gone: nothing would stop it later.
+                let status = group.stop(STOP_GRACE);
+                self.child = None;
+                match status {
+                    Ok(status) if status.success() => self.index += 1,
+                    Ok(status) => self.code = Some(status.code().unwrap_or(1)),
+                    Err(_) => self.code = Some(1),
+                }
+                continue;
             }
-            let Some(step) = self.steps.get(self.index) else { return Some(0) };
+            let Some(step) = self.steps.get(self.index) else {
+                self.code = Some(0);
+                break;
+            };
             if self.steps.len() > 1 {
                 status(&format!("[{}/{}] {}", self.index + 1, self.steps.len(), step.label()));
             }
-            match step.command(self.forge).spawn() {
-                Ok(child) => self.child = Some(child),
+            match child::Group::spawn(&mut step.command(self.forge)) {
+                Ok(group) => self.child = Some(group),
                 Err(e) => {
                     status(&format!("cannot run `{}`: {e}", step.label()));
-                    return Some(127);
+                    self.code = Some(127);
                 }
             }
         }
+        self.code
     }
 
     /// How soon to look at the child again: often at first, for a short
@@ -860,8 +955,8 @@ impl<'a> Run<'a> {
     }
 
     fn stop(mut self) {
-        if let Some(child) = &mut self.child {
-            let _ = child::terminate(child, STOP_GRACE);
+        if let Some(group) = &mut self.child {
+            let _ = group.stop(STOP_GRACE);
         }
         child::set_busy(false);
     }
@@ -909,6 +1004,8 @@ fn watch(opts: &Options, forge: &Path, cwd: &Path, default_root: &Path) -> Resul
         status("waiting for a change");
     }
     let mut next_scan = Instant::now() + watcher.idle_interval();
+    // A run was stopped for the changes that are pending.
+    let mut restarting = false;
     loop {
         if child::interrupted() {
             if let Some(run) = run.take() {
@@ -943,10 +1040,23 @@ fn watch(opts: &Options, forge: &Path, cwd: &Path, default_root: &Path) -> Resul
             next_scan = now + debounce.remaining(now).unwrap_or_else(|| watcher.idle_interval());
         }
         if let Some(changed) = debounce.take_ready(Instant::now()) {
-            let restarted = run.is_some();
             if let Some(run) = run.take() {
                 run.stop();
+                restarting = true;
+                // Stopping takes time, and the command may write while it
+                // ends: what changed meanwhile belongs to this restart.
+                // Starting now would run on a tree that is still moving,
+                // and start over at the next scan.
+                let late = watcher.rescan(opts);
+                if !late.is_empty() {
+                    let now = Instant::now();
+                    debounce.add(changed, now);
+                    debounce.add(late, now);
+                    next_scan = now + debounce.remaining(now).unwrap_or_else(|| watcher.idle_interval());
+                    continue;
+                }
             }
+            let restarted = std::mem::take(&mut restarting);
             if opts.clear {
                 // Clears the screen and what scrolled out of it.
                 eprint!("\x1b[2J\x1b[3J\x1b[H");
@@ -1068,6 +1178,32 @@ mod tests {
         // -i.
         assert!(ignored("tests/x.snap", false) && ignored("tests/fixtures", true) && ignored("fixtures", false));
         assert!(!ignored("src/main.rs", false) && !ignored("src", true) && !ignored(".cargo/config.toml", false));
+    }
+
+    /// Spaces are part of a name: at its start, and at its end when a
+    /// backslash says so.
+    #[test]
+    fn ignore_rules_keep_the_spaces_that_count() {
+        let rule = |line: &str| Rule::parse(line).map(|rule| rule.glob);
+        assert_eq!(rule("name  ").as_deref(), Some("name"));
+        assert_eq!(rule("  name").as_deref(), Some("  name"));
+        assert_eq!(rule("name\\ ").as_deref(), Some("name\\ "));
+        assert_eq!(rule("name\\   ").as_deref(), Some("name\\ "));
+        // (The backslash itself is quoted: the space after it is not.)
+        assert_eq!(rule("name\\\\ ").as_deref(), Some("name\\\\"));
+        assert_eq!(rule("a b").as_deref(), Some("a b"));
+        assert_eq!(rule("name\t").as_deref(), Some("name\t"));
+        assert_eq!(rule("name\r").as_deref(), Some("name"));
+        assert_eq!((rule(""), rule("   "), rule("# comment"), rule("!"), rule("/")), (None, None, None, None, None));
+        assert_eq!(rule(" # not a comment").as_deref(), Some(" # not a comment"));
+
+        let ignore = Ignore::new(" leading.txt\ntrailing\\ \nplain   \n\\#hash\n\\!bang\n", &args(&[" custom "]));
+        let ignored = |name: &str| ignore.matches(name, name, false);
+        assert!(ignored(" leading.txt") && !ignored("leading.txt"));
+        assert!(ignored("trailing ") && !ignored("trailing"));
+        assert!(ignored("plain") && !ignored("plain   "));
+        assert!(ignored("#hash") && ignored("!bang"));
+        assert!(ignored(" custom") && !ignored("custom"));
     }
 
     #[test]
@@ -1289,6 +1425,91 @@ mod tests {
         // A command that cannot start ends the chain too.
         assert_eq!(run_chain(&[Step::Forge(args(&["check"])), say("never", 0)]), 127);
         assert_eq!(fs::read_to_string(&log).unwrap(), "one\ntwo\n");
+    }
+
+    /// A step that ends leaves nothing running: what it put in the
+    /// background is stopped before the next step starts.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_ends_takes_its_children_with_it() {
+        let dir = PrivateDir::new("watch-left").unwrap();
+        let (pid_file, seen) = (dir.path().join("pid"), dir.path().join("seen"));
+        // The second step sees whether the first one's child still runs.
+        let steps = [
+            Step::Shell(format!("sleep 60 & echo $! > '{}'; exit 0", pid_file.display())),
+            // (Without an init to reap it, what was killed is a zombie.)
+            Step::Shell(format!(
+                "pid=$(cat '{}'); if kill -0 $pid 2> /dev/null && ! grep -q ') Z ' /proc/$pid/stat 2> /dev/null; then echo running; else echo gone; fi > '{}'",
+                pid_file.display(),
+                seen.display()
+            )),
+        ];
+        let start = Instant::now();
+        assert_eq!(run_chain(&steps), 0);
+        assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
+        assert_eq!(fs::read_to_string(&seen).unwrap(), "gone\n");
+
+        // After a step that fails, too; and the chain is over for good.
+        fs::remove_file(&pid_file).unwrap();
+        let steps = [Step::Shell(format!("sleep 60 & echo $! > '{}'; exit 4", pid_file.display())), Step::Shell("exit 0".into())];
+        let forge = PathBuf::from("/no/forge/here");
+        let mut run = Run::start(&steps, &forge);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while run.poll().is_none() {
+            assert!(Instant::now() < deadline, "the chain never ended");
+            std::thread::sleep(run.tick());
+        }
+        assert_eq!((run.poll(), run.poll()), (Some(4), Some(4)));
+        let left: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert!((0..1000).any(|_| {
+            std::thread::sleep(Duration::from_millis(2));
+            (unsafe { libc::kill(left, 0) }) != 0 || fs::read_to_string(format!("/proc/{left}/stat")).is_ok_and(|stat| stat.contains(") Z "))
+        }));
+        run.stop();
+    }
+
+    /// What is no longer read is no longer watched by the kernel.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inotify_forgets_what_is_gone_or_ignored() {
+        let dir = PrivateDir::new("watch-inotify").unwrap();
+        let d = dir.path();
+        for file in ["src/a/x.rs", "src/b/x.rs", "gen/deep/x.rs", "old/x.rs"] {
+            write(d, file, "one");
+        }
+        let opts = options(&[]);
+        let mut watcher = Watcher::new(&opts, d).unwrap();
+        let count = |watcher: &Watcher| match &watcher.notifier {
+            Notifier::Inotify(watches) => Some(watches.kernel_count()),
+            _ => None,
+        };
+        if count(&watcher).is_none() {
+            eprintln!("no inotify here");
+            return;
+        }
+        // The root, src, src/a, src/b, gen, gen/deep, old.
+        assert_eq!(count(&watcher), Some(7));
+        // Ignored from now on: two directories less (the new rules apply
+        // at the scan after the one that sees the .gitignore).
+        write(d, ".gitignore", "/gen\n");
+        watcher.rescan(&opts);
+        watcher.rescan(&opts);
+        assert_eq!(count(&watcher), Some(5));
+        // Gone, renamed, and new.
+        fs::remove_dir_all(d.join("old")).unwrap();
+        fs::rename(d.join("src/a"), d.join("src/c")).unwrap();
+        write(d, "src/new/x.rs", "one");
+        watcher.rescan(&opts);
+        assert_eq!(count(&watcher), Some(5));
+        // The renamed directory is still watched, under its new name.
+        while watcher.notifier.wait(Duration::from_millis(200)) {}
+        write(d, "src/c/x.rs", "longer");
+        assert!(watcher.notifier.wait(Duration::from_secs(20)));
+        // Nothing accumulates.
+        for _ in 0..3 {
+            watcher.rescan(&opts);
+        }
+        assert_eq!(count(&watcher), Some(5));
     }
 
     #[cfg(unix)]

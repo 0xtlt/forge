@@ -8,21 +8,28 @@
 //!    the test binaries (with the Forge backend and the store, like any
 //!    `forge test`) and names them on its standard output.
 //! 2. `<binary> --list --format terse` lists the tests of each binary, and
-//!    the same with `--ignored` tells which ones are ignored.
+//!    the same with `--ignored` tells which ones are ignored. A binary that
+//!    does not answer like the standard harness (`harness = false`) is one
+//!    test: itself.
 //! 3. Each test runs alone, as `<binary> --exact <name> --nocapture`, in its
 //!    own process group: a test that crashes, hangs or leaks a child takes
 //!    nothing else with it. A pool of `-j` workers runs them.
 //!
+//! The binaries run as cargo runs them: with the target's `runner`, and
+//! with the library directories of the build scripts in the dynamic
+//! linker's path.
+//!
 //! Plain `forge test` is cargo's own runner, untouched. Doctests have no
 //! binary to list, and are not run here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::child;
@@ -35,6 +42,8 @@ const TIMEOUT_GRACE: Duration = Duration::from_millis(500);
 /// How long the output of a test that ended may stay open (a child of the
 /// test still writes) before that child is killed.
 const LEAK_GRACE: Duration = Duration::from_millis(200);
+/// How long a binary gets to list its tests.
+const LIST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The name of a binary run as one test.
 const WHOLE: &str = "(the whole binary)";
@@ -249,6 +258,31 @@ pub struct Binary {
     pub cwd: PathBuf,
     /// What cargo sets for it.
     pub env: Vec<(OsString, OsString)>,
+    /// What runs it, when its target has a `runner`: a program and its
+    /// first arguments.
+    pub runner: Vec<String>,
+}
+
+impl Binary {
+    /// The binary (through its runner), where and how cargo runs it.
+    fn command(&self) -> Command {
+        let mut cmd = match self.runner.split_first() {
+            Some((program, args)) => {
+                let mut cmd = Command::new(program);
+                cmd.args(args).arg(&self.exe);
+                cmd
+            }
+            None => Command::new(&self.exe),
+        };
+        cmd.current_dir(&self.cwd).envs(self.env.iter().map(|(k, v)| (k, v)));
+        cmd
+    }
+
+    /// The target directory the binary is in: cargo marks it. None for a
+    /// binary that is not where cargo builds.
+    fn target_dir(&self) -> Option<PathBuf> {
+        self.exe.ancestors().skip(1).find(|dir| dir.join("CACHEDIR.TAG").is_file()).map(Path::to_path_buf)
+    }
 }
 
 /// `(name, version)` from a package id: `path+file:///work/app#0.1.0`,
@@ -289,16 +323,48 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
         let manifest = Path::new(message["manifest_path"].as_str().unwrap_or(""));
         let cwd = manifest.parent().filter(|dir| dir.is_dir()).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         let env = vec![("CARGO_MANIFEST_DIR".into(), cwd.clone().into_os_string()), ("CARGO_PKG_NAME".into(), package.into()), ("CARGO_PKG_VERSION".into(), version.into())];
-        binaries.push(Binary { id, exe, cwd, env });
+        binaries.push(Binary { id, exe, cwd, env, runner: Vec::new() });
     }
     binaries.sort_by(|a, b| (&a.id, &a.exe).cmp(&(&b.id, &b.exe)));
     binaries
 }
 
-/// Where the dynamic linker looks for libraries, with the toolchain's (a
-/// test may link `std` or the compiler dynamically) and the binary's own
-/// directory, as cargo does.
-fn library_path(exe: &Path, sysroot: Option<(&Path, &str)>) -> (&'static str, OsString) {
+/// The library directories the build scripts gave rustc (`cargo:
+/// rustc-link-search`), from cargo's JSON messages, in their order.
+pub fn parse_linked_paths(stdout: &str) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for line in stdout.lines().filter(|l| l.starts_with('{')) {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if message["reason"] != "build-script-executed" {
+            continue;
+        }
+        for path in message["linked_paths"].as_array().into_iter().flatten().filter_map(|p| p.as_str()) {
+            // `native=/dir`, or `/dir`.
+            let path = match path.split_once('=') {
+                Some(("native" | "crate" | "dependency" | "framework" | "all", path)) => path,
+                _ => path,
+            };
+            if !paths.iter().any(|p| p == Path::new(path)) {
+                paths.push(PathBuf::from(path));
+            }
+        }
+    }
+    paths
+}
+
+/// The triple `binary` was built for: one of `targets` (the `--target`s of
+/// the build) when its directory is in the binary's path
+/// (`target/<triple>/debug/deps`), `host` otherwise.
+fn triple_of<'a>(binary: &Binary, targets: &'a [String], host: &'a str) -> &'a str {
+    targets.iter().find(|target| binary.exe.components().any(|c| c.as_os_str() == target.as_str())).map_or(host, String::as_str)
+}
+
+/// Where the dynamic linker looks for libraries, as with cargo: what the
+/// build scripts linked from the target directory (`linked`), the
+/// binary's own directory, its profile's (`target/debug`, where `deps` is
+/// in the layout that has one), then the toolchain's for `triple` (a
+/// test may link `std` or the compiler dynamically).
+fn library_path(binary: &Binary, target_dir: Option<&Path>, linked: &[PathBuf], sysroot: Option<&Path>, triple: &str) -> (&'static str, OsString) {
     let var = if cfg!(windows) {
         "PATH"
     } else if cfg!(target_os = "macos") {
@@ -306,9 +372,27 @@ fn library_path(exe: &Path, sysroot: Option<(&Path, &str)>) -> (&'static str, Os
     } else {
         "LD_LIBRARY_PATH"
     };
-    let mut dirs: Vec<PathBuf> = exe.parent().map(Path::to_path_buf).into_iter().collect();
-    if let Some((sysroot, host)) = sysroot {
-        dirs.push(sysroot.join("lib/rustlib").join(host).join("lib"));
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    // Like cargo, nothing from outside the target directory: a system
+    // directory there would hide the libraries every other program finds.
+    dirs.extend(target_dir.into_iter().flat_map(|target_dir| linked.iter().filter(move |dir| dir.starts_with(target_dir)).cloned()));
+    dirs.extend(binary.exe.parent().map(Path::to_path_buf));
+    // `<target>/debug`, or `<target>/<triple>/debug` in a build for a target.
+    let below = target_dir.and_then(|target_dir| Some((target_dir, binary.exe.strip_prefix(target_dir).ok()?.components())));
+    if let Some((target_dir, mut below)) = below
+        && let Some(first) = below.next()
+    {
+        let mut root = target_dir.join(first);
+        if first.as_os_str() == triple {
+            root.extend(below.next());
+        }
+        if binary.exe.starts_with(root.join("examples")) {
+            dirs.push(root.join("deps"));
+        }
+        dirs.push(root);
+    }
+    if let Some(sysroot) = sysroot {
+        dirs.push(sysroot.join("lib/rustlib").join(triple).join("lib"));
         dirs.push(sysroot.join(if cfg!(windows) { "bin" } else { "lib" }));
     }
     match std::env::var_os(var) {
@@ -320,13 +404,53 @@ fn library_path(exe: &Path, sysroot: Option<(&Path, &str)>) -> (&'static str, Os
         }
         None => {}
     }
+    let mut seen = HashSet::new();
+    dirs.retain(|dir| seen.insert(dir.clone()));
     (var, std::env::join_paths(dirs).unwrap_or_default())
 }
 
-/// The names `<binary> --list --format terse` prints: `name: test` lines
-/// (benchmarks, `name: benchmark`, are not tests).
-pub fn parse_terse(output: &str) -> Vec<String> {
-    output.lines().filter_map(|line| line.strip_suffix(": test")).map(str::to_string).collect()
+/// `3 tests, 1 benchmark`, the last line of the standard harness's list.
+fn parse_list_summary(line: &str) -> Option<(usize, usize)> {
+    let count = |text: &str, word: &str| {
+        let (number, name) = text.split_once(' ')?;
+        (name == word || name.strip_suffix('s') == Some(word)).then(|| number.parse::<usize>().ok())?
+    };
+    let (tests, benchmarks) = line.split_once(", ")?;
+    Some((count(tests, "test")?, count(benchmarks, "benchmark")?))
+}
+
+/// What `<binary> --list` prints, with `--format terse` or not: `name:
+/// test` lines (benchmarks, `name: benchmark`, are not tests), then, when
+/// not terse, how many there are.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub tests: Vec<String>,
+    /// The harness counted them: only the standard one does.
+    pub counted: bool,
+}
+
+/// Reads the list of a harness; none when this is not one (a line is
+/// something else, a count is wrong): the binary has its own harness,
+/// which did whatever it does with arguments it does not know.
+pub fn parse_list(output: &str) -> Option<Listed> {
+    let mut tests = Vec::new();
+    let mut benchmarks = 0;
+    let mut summary = None;
+    for line in output.lines().map(|line| line.trim_end_matches('\r')).filter(|line| !line.is_empty()) {
+        if summary.is_some() {
+            return None;
+        } else if let Some(name) = line.strip_suffix(": test") {
+            tests.push(name.to_string());
+        } else if line.ends_with(": benchmark") {
+            benchmarks += 1;
+        } else {
+            summary = Some(parse_list_summary(line)?);
+        }
+    }
+    if summary.is_some_and(|counts| counts != (tests.len(), benchmarks)) {
+        return None;
+    }
+    Some(Listed { tests, counted: summary.is_some() })
 }
 
 /// A test to run.
@@ -342,20 +466,37 @@ pub struct Case {
 }
 
 /// The tests of a binary, in the harness's order, each with whether it is
-/// ignored.
+/// ignored. An error says why the binary is not one of the standard
+/// harness: it is to be run as one test.
+///
+/// Listing runs the binary: like a test, in its own process group, for a
+/// limited time, and stopped by an interrupt.
 fn list_tests(binary: &Binary) -> Result<Vec<(String, bool)>, String> {
-    let list = |extra: &[&str]| -> Result<Vec<String>, String> {
-        let mut cmd = Command::new(&binary.exe);
-        cmd.args(["--list", "--format", "terse"]).args(extra).current_dir(&binary.cwd).envs(binary.env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null());
-        let out = cmd.output().map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(format!("`--list --format terse` ended with {}: {}", describe(out.status), String::from_utf8_lossy(&out.stderr).trim()));
+    let list = |options: &[&str]| -> Result<Listed, String> {
+        let asked = format!("`--list{}`", options.iter().map(|o| format!(" {o}")).collect::<String>());
+        let mut cmd = binary.command();
+        cmd.arg("--list").args(options);
+        let ended = start(cmd, Capture::Apart)?.wait(Some(LIST_TIMEOUT), LIST_TIMEOUT, &mut |_| {});
+        match ended.status {
+            _ if ended.timed_out => Err(format!("{asked} did not end in {}s", LIST_TIMEOUT.as_secs())),
+            _ if ended.interrupted => Err("interrupted".to_string()),
+            Some(status) if status.success() => parse_list(&String::from_utf8_lossy(&ended.output)).ok_or_else(|| format!("{asked} did not print a list of tests")),
+            Some(status) => Err(format!("{asked} ended with {}: {}", describe(status), String::from_utf8_lossy(&ended.errors).trim())),
+            None => Err(format!("{asked}: its exit status was lost")),
         }
-        Ok(parse_terse(&String::from_utf8_lossy(&out.stdout)))
     };
-    let ignored: HashSet<String> = list(&["--ignored"])?.into_iter().collect();
-    let all = list(&[])?;
-    Ok(all.into_iter().map(|name| (ignored.contains(&name), name)).map(|(ignored, name)| (name, ignored)).collect())
+    let all = list(&["--format", "terse"])?;
+    if all.tests.is_empty() && !all.counted {
+        // Nothing printed, and a success: the standard harness of a
+        // binary without tests, or any program that ignores `--list`.
+        // Only the first one counts its tests when asked for the long list.
+        if !list(&[])?.counted {
+            return Err("`--list` did not print a list of tests".to_string());
+        }
+        return Ok(Vec::new());
+    }
+    let ignored: HashSet<String> = list(&["--format", "terse", "--ignored"])?.tests.into_iter().collect();
+    Ok(all.tests.into_iter().map(|name| (ignored.contains(&name), name)).map(|(ignored, name)| (name, ignored)).collect())
 }
 
 /// Does the command line ask for this test?
@@ -439,95 +580,165 @@ fn describe(status: ExitStatus) -> String {
     "an unknown status".to_string()
 }
 
-/// Runs `cmd` to its end, or to `timeout`. `slow` is called once if it
-/// still runs after `slow_after`.
-fn run_once(mut cmd: Command, capture: bool, timeout: Option<Duration>, slow_after: Duration, slow: &mut dyn FnMut(Duration)) -> Attempt {
+/// What becomes of the output of a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Capture {
+    /// It goes where the runner's does.
+    No,
+    /// One pipe for both: the output reads as it would in a terminal.
+    Together,
+    /// Standard output and standard error, each on its own.
+    Apart,
+}
+
+/// A command that runs, in its own process group.
+struct Running {
+    group: child::Group,
+    start: Instant,
+    /// What was read from each pipe (by index), once it ended.
+    outputs: mpsc::Receiver<(usize, Vec<u8>)>,
+    pipes: usize,
+}
+
+/// How a command ended.
+struct Ended {
+    /// None when it was lost, or when the command was stopped.
+    status: Option<ExitStatus>,
+    timed_out: bool,
+    interrupted: bool,
+    duration: Duration,
+    /// Standard output, or everything with [`Capture::Together`].
+    output: Vec<u8>,
+    /// Standard error with [`Capture::Apart`].
+    errors: Vec<u8>,
+}
+
+/// Starts `cmd`. An error says what kept it from starting.
+fn start(mut cmd: Command, capture: Capture) -> Result<Running, String> {
     let start = Instant::now();
-    let failed = |why: String| Attempt { outcome: Outcome::Failed(why), duration: start.elapsed(), output: Vec::new() };
     cmd.stdin(Stdio::null());
-    child::own_group(&mut cmd);
-    let mut reader = None;
-    if capture {
-        // One pipe for both: the output reads as it would in a terminal.
-        match std::io::pipe().and_then(|(reader, writer)| Ok((reader, writer.try_clone()?, writer))) {
-            Ok((read, out, err)) => {
-                cmd.stdout(out).stderr(err);
-                reader = Some(read);
-            }
-            Err(e) => return failed(format!("cannot create a pipe: {e}")),
+    let mut readers = Vec::new();
+    let pipes = || std::io::pipe().map_err(|e| format!("cannot create a pipe: {e}"));
+    match capture {
+        Capture::No => {}
+        Capture::Together => {
+            let (reader, writer) = pipes()?;
+            cmd.stdout(writer.try_clone().map_err(|e| format!("cannot create a pipe: {e}"))?).stderr(writer);
+            readers.push(reader);
+        }
+        Capture::Apart => {
+            let ((out_reader, out), (err_reader, err)) = (pipes()?, pipes()?);
+            cmd.stdout(out).stderr(err);
+            readers.extend([out_reader, err_reader]);
         }
     }
-    let spawned = cmd.spawn();
-    // The command holds the pipe's other end: the output would never end.
+    let spawned = child::Group::spawn(&mut cmd);
+    // The command holds the pipes' other ends: the output would never end.
     drop(cmd);
-    let mut child = match spawned {
-        Ok(child) => child,
-        Err(e) => return failed(format!("cannot start: {e}")),
-    };
-    let (sender, output_end) = mpsc::channel();
-    if let Some(mut reader) = reader {
+    let group = spawned.map_err(|e| format!("cannot start: {e}"))?;
+    let (sender, outputs) = mpsc::channel();
+    let pipes = readers.len();
+    for (index, mut reader) in readers.into_iter().enumerate() {
+        let sender = sender.clone();
         std::thread::spawn(move || {
             let mut output = Vec::new();
             let _ = reader.read_to_end(&mut output);
-            let _ = sender.send(output);
+            let _ = sender.send((index, output));
         });
-    } else {
-        drop(sender);
     }
-    let mut output: Option<Vec<u8>> = None;
-    let mut slow_due = Some(slow_after);
-    let mut pause = Duration::from_micros(100);
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {}
-            Err(_) => break None,
-        }
-        let elapsed = start.elapsed();
-        if child::interrupted() {
-            let _ = child::terminate(&mut child, TIMEOUT_GRACE);
-            break None;
-        }
-        if timeout.is_some_and(|limit| elapsed >= limit) {
-            timed_out = true;
-            let _ = child::terminate(&mut child, TIMEOUT_GRACE);
-            break None;
-        }
-        if slow_due.is_some_and(|due| elapsed >= due) {
-            slow_due = None;
-            slow(elapsed);
-        }
-        let next = [timeout, slow_due].into_iter().flatten().map(|at| at.saturating_sub(elapsed)).min();
-        let wait = next.map_or(Duration::from_millis(50), |next| next.min(Duration::from_millis(50)));
-        if output.is_none() {
-            // The output ends when the test does: no need to poll for it.
-            match output_end.recv_timeout(wait) {
-                Ok(bytes) => output = Some(bytes),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => output = Some(Vec::new()),
+    Ok(Running { group, start, outputs, pipes })
+}
+
+impl Running {
+    /// Waits for the command's end, or stops it at `timeout` and when the
+    /// user interrupts. `slow` is called once if it still runs after
+    /// `slow_after`. Nothing of its process group is left behind.
+    fn wait(mut self, timeout: Option<Duration>, slow_after: Duration, slow: &mut dyn FnMut(Duration)) -> Ended {
+        let mut outputs: [Option<Vec<u8>>; 2] = [None, None];
+        let mut missing = self.pipes;
+        let mut slow_due = Some(slow_after);
+        let mut pause = Duration::from_micros(100);
+        let (mut timed_out, mut interrupted) = (false, false);
+        // (The leader is not reaped here: its group can still be signalled.)
+        while !self.group.leader_exited() {
+            let elapsed = self.start.elapsed();
+            interrupted = child::interrupted();
+            timed_out = !interrupted && timeout.is_some_and(|limit| elapsed >= limit);
+            if interrupted || timed_out {
+                let _ = self.group.stop(TIMEOUT_GRACE);
+                break;
             }
-        } else {
-            std::thread::sleep(pause.min(wait));
-            pause = (pause * 2).min(Duration::from_millis(5));
+            if slow_due.is_some_and(|due| elapsed >= due) {
+                slow_due = None;
+                slow(elapsed);
+            }
+            let next = [timeout, slow_due].into_iter().flatten().map(|at| at.saturating_sub(elapsed)).min();
+            let wait = next.map_or(Duration::from_millis(50), |next| next.min(Duration::from_millis(50)));
+            if missing > 0 {
+                // The output ends when the command does: no need to poll for it.
+                match self.outputs.recv_timeout(wait) {
+                    Ok((index, bytes)) => {
+                        outputs[index] = Some(bytes);
+                        missing -= 1;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => missing = 0,
+                }
+            } else {
+                std::thread::sleep(pause.min(wait));
+                pause = (pause * 2).min(Duration::from_millis(5));
+            }
         }
-    };
-    let duration = start.elapsed();
-    let output = output.unwrap_or_else(|| {
-        // The test is over, its output is not: something it started
-        // still holds the pipe.
-        output_end.recv_timeout(LEAK_GRACE).unwrap_or_else(|_| {
-            child::kill_group(&mut child);
-            output_end.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
-        })
-    });
-    let outcome = match status {
-        _ if timed_out => Outcome::TimedOut,
-        Some(status) if status.success() => Outcome::Passed,
-        Some(status) => Outcome::Failed(describe(status)),
-        None => Outcome::Failed("interrupted".to_string()),
-    };
-    Attempt { outcome, duration, output }
+        let duration = self.start.elapsed();
+        let mut receive = |missing: &mut usize, patience: Duration| {
+            let deadline = Instant::now() + patience;
+            while *missing > 0 {
+                match self.outputs.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok((index, bytes)) => {
+                        outputs[index] = Some(bytes);
+                        *missing -= 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+        };
+        // The command is over, its output may not be: something it started
+        // still holds the pipe, and gets a moment to finish.
+        receive(&mut missing, LEAK_GRACE);
+        // Whatever it left running goes with it, while the leader's id is
+        // still its group's; then the leader is reaped.
+        let stopped = timed_out || interrupted;
+        let status = self.group.stop(LEAK_GRACE).ok().filter(|_| !stopped);
+        receive(&mut missing, Duration::from_secs(2));
+        let [output, errors] = outputs.map(Option::unwrap_or_default);
+        Ended { status, timed_out, interrupted, duration, output, errors }
+    }
+
+    fn attempt(self, timeout: Option<Duration>, slow_after: Duration, slow: &mut dyn FnMut(Duration)) -> Attempt {
+        let ended = self.wait(timeout, slow_after, slow);
+        let outcome = match ended.status {
+            _ if ended.timed_out => Outcome::TimedOut,
+            _ if ended.interrupted => Outcome::Failed("interrupted".to_string()),
+            Some(status) if status.success() => Outcome::Passed,
+            Some(status) => Outcome::Failed(describe(status)),
+            None => Outcome::Failed("its exit status was lost".to_string()),
+        };
+        Attempt { outcome, duration: ended.duration, output: ended.output }
+    }
+}
+
+/// The run of a command that [`start`] started, or could not.
+fn finish(started: Result<Running, String>, timeout: Option<Duration>, slow_after: Duration, slow: &mut dyn FnMut(Duration)) -> Attempt {
+    match started {
+        Ok(running) => running.attempt(timeout, slow_after, slow),
+        Err(why) => Attempt { outcome: Outcome::Failed(why), duration: Duration::ZERO, output: Vec::new() },
+    }
+}
+
+/// Runs `cmd` to its end, or to `timeout`.
+#[cfg(all(test, unix))]
+fn run_once(cmd: Command, capture: bool, timeout: Option<Duration>, slow_after: Duration, slow: &mut dyn FnMut(Duration)) -> Attempt {
+    finish(start(cmd, if capture { Capture::Together } else { Capture::No }), timeout, slow_after, slow)
 }
 
 // ---------------------------------------------------------------------
@@ -544,14 +755,14 @@ pub enum Event {
 }
 
 fn test_command(binary: &Binary, case: &Case, opts: &Options) -> Command {
-    let mut cmd = Command::new(&binary.exe);
+    let mut cmd = binary.command();
     if !case.whole {
         cmd.args(["--exact", &case.name, "--nocapture"]);
     }
     if case.ignored {
         cmd.arg("--ignored");
     }
-    cmd.args(&opts.harness).current_dir(&binary.cwd).envs(binary.env.iter().map(|(k, v)| (k, v)));
+    cmd.args(&opts.harness);
     cmd
 }
 
@@ -560,31 +771,49 @@ fn test_command(binary: &Binary, case: &Case, opts: &Options) -> Command {
 /// a test that was not started (a failure with `--fail-fast`, an interrupt).
 pub fn execute(binaries: &[Binary], cases: &[Case], opts: &Options, jobs: usize, report: &mut dyn FnMut(&Event)) -> Vec<Vec<Attempt>> {
     let next = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
+    // Whether the run is over (`--fail-fast`). A test or a retry is only
+    // started with this lock held, and a failure only ends the run with it
+    // held: once it did, no worker starts anything.
+    let stopped = Mutex::new(false);
     let mut runs: Vec<Vec<Attempt>> = cases.iter().map(|_| Vec::new()).collect();
     let (events, inbox) = mpsc::channel();
     std::thread::scope(|scope| {
         for _ in 0..jobs.clamp(1, cases.len().max(1)) {
             let events = events.clone();
-            let (next, stop) = (&next, &stop);
+            let (next, stopped) = (&next, &stopped);
             scope.spawn(move || {
-                while !stop.load(Ordering::SeqCst) && !child::interrupted() {
-                    let index = next.fetch_add(1, Ordering::SeqCst);
-                    let Some(case) = cases.get(index) else { break };
+                let capture = if opts.no_capture { Capture::No } else { Capture::Together };
+                let begin = |case: &Case| start(test_command(&binaries[case.binary], case, opts), capture);
+                loop {
+                    let (index, case, mut started) = {
+                        let stopped = stopped.lock().unwrap_or_else(PoisonError::into_inner);
+                        if *stopped || child::interrupted() {
+                            return;
+                        }
+                        let index = next.fetch_add(1, Ordering::SeqCst);
+                        let Some(case) = cases.get(index) else { return };
+                        (index, case, begin(case))
+                    };
                     for run in 0..=opts.retries {
-                        let cmd = test_command(&binaries[case.binary], case, opts);
-                        let attempt = run_once(cmd, !opts.no_capture, opts.timeout, opts.slow, &mut |elapsed| drop(events.send(Event::Slow(index, elapsed))));
+                        let attempt = finish(started, opts.timeout, opts.slow, &mut |elapsed| drop(events.send(Event::Slow(index, elapsed))));
                         if child::interrupted() {
                             return;
                         }
-                        let failed = attempt.outcome != Outcome::Passed;
-                        let retrying = failed && run < opts.retries && !stop.load(Ordering::SeqCst);
-                        if failed && !retrying && opts.fail_fast {
-                            stop.store(true, Ordering::SeqCst);
-                        }
-                        let _ = events.send(Event::Ran { case: index, run: run + 1, attempt, retrying });
-                        if !retrying {
-                            break;
+                        let again = if attempt.outcome == Outcome::Passed {
+                            None
+                        } else {
+                            let mut stopped = stopped.lock().unwrap_or_else(PoisonError::into_inner);
+                            if run < opts.retries && !*stopped {
+                                Some(begin(case))
+                            } else {
+                                *stopped |= opts.fail_fast;
+                                None
+                            }
+                        };
+                        let _ = events.send(Event::Ran { case: index, run: run + 1, attempt, retrying: again.is_some() });
+                        match again {
+                            Some(retry) => started = retry,
+                            None => break,
                         }
                     }
                 }
@@ -861,14 +1090,33 @@ pub fn run(args: &[String]) -> i32 {
         let toolchain = scope.spawn(|| crate::front::find_toolchain(opts.toolchain.as_deref()).ok());
         (compile(&opts), toolchain.join().ok().flatten())
     });
-    let mut binaries = match built {
-        Ok(stdout) => parse_artifacts(&stdout),
+    let (mut binaries, linked) = match built {
+        Ok(stdout) => (parse_artifacts(&stdout), parse_linked_paths(&stdout)),
         Err(code) => return code,
     };
-    let sysroot = toolchain.as_ref().map(|tc| (tc.sysroot(), tc.host()));
+    // As cargo runs them: with the libraries of their target, and through
+    // its runner.
+    let parsed = crate::front::parse_cargo_args(&opts.cargo);
+    let targets = toolchain.as_ref().map_or_else(|| parsed.targets.clone(), |tc| crate::front::build_targets(&parsed, tc));
+    let host = toolchain.as_ref().map_or("", |tc| tc.host());
+    let mut runners: HashMap<&str, Vec<String>> = HashMap::new();
     for binary in &mut binaries {
-        let (var, value) = library_path(&binary.exe, sysroot);
+        let triple = triple_of(binary, &targets, host);
+        let (var, value) = library_path(binary, binary.target_dir().as_deref(), &linked, toolchain.as_ref().map(|tc| tc.sysroot()), triple);
         binary.env.push((var.into(), value));
+        binary.runner = match runners.get(triple) {
+            Some(runner) => runner.clone(),
+            None => {
+                let runner = match crate::front::target_runner(&parsed, toolchain.as_ref(), triple) {
+                    Ok(runner) => runner.unwrap_or_default(),
+                    Err(e) => {
+                        eprintln!("forge test --fast: cannot read the runner of {triple}, its tests run without one: {e}");
+                        Vec::new()
+                    }
+                };
+                runners.entry(triple).or_insert(runner).clone()
+            }
+        };
     }
     let printer = Printer::new();
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
@@ -1082,10 +1330,33 @@ mod tests {
     }
 
     #[test]
-    fn terse_lists_are_read() {
-        let output = "tests::adds: test\ntests::with space: test\nbenches::fast: benchmark\nmod::test: test\n\n3 tests, 1 benchmark\n";
-        assert_eq!(parse_terse(output), ["tests::adds", "tests::with space", "mod::test"]);
-        assert!(parse_terse("0 tests, 0 benchmarks\n").is_empty());
+    fn lists_are_read() {
+        let listed = |tests: &[&str], counted: bool| Some(Listed { tests: args(tests), counted });
+        let terse = "tests::adds: test\ntests::with space: test\nbenches::fast: benchmark\nmod::test: test\n";
+        assert_eq!(parse_list(terse), listed(&["tests::adds", "tests::with space", "mod::test"], false));
+        assert_eq!(parse_list(&format!("{terse}\n3 tests, 1 benchmark\n")), listed(&["tests::adds", "tests::with space", "mod::test"], true));
+        assert_eq!(parse_list("a: test\r\n\r\n1 test, 0 benchmarks\r\n"), listed(&["a"], true));
+        assert_eq!(parse_list("0 tests, 0 benchmarks\n"), listed(&[], true));
+        assert_eq!(parse_list("b: benchmark\n\n0 tests, 1 benchmark\n"), listed(&[], true));
+        assert_eq!(parse_list(""), listed(&[], false));
+        // Not a list: what a program that knows nothing of `--list` prints.
+        for other in ["custom harness ran\n", "a: test\nall good\n", "a: test\n\n2 tests, 0 benchmarks\n", "a: test\n\n1 test, 0 benchmarks\nmore\n", "1 test\n", "one test, 0 benchmarks\n", "1 tests passed, 0 benchmarks\n"] {
+            assert_eq!(parse_list(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn linked_paths_come_from_build_scripts() {
+        let stdout = [
+            r#"{"reason":"build-script-executed","package_id":"a","linked_libs":["z"],"linked_paths":["native=/t/debug/build/a-1/out","/t/debug/build/a-1/out/lib","framework=/Library/Frameworks"],"cfgs":[],"env":[],"out_dir":"/t/debug/build/a-1/out"}"#,
+            r#"{"reason":"build-script-executed","package_id":"b","linked_libs":[],"linked_paths":["dependency=/t/debug/build/a-1/out","all=/usr/local/lib","odd=/kept/as/it/is"],"cfgs":[],"env":[],"out_dir":"/t/debug/build/b-1/out"}"#,
+            r#"{"reason":"compiler-artifact","linked_paths":["/not/a/build/script"]}"#,
+            r#"{"reason":"build-script-executed","package_id":"c"}"#,
+        ]
+        .join("\n");
+        let paths: Vec<PathBuf> = ["/t/debug/build/a-1/out", "/t/debug/build/a-1/out/lib", "/Library/Frameworks", "/usr/local/lib", "odd=/kept/as/it/is"].iter().map(PathBuf::from).collect();
+        assert_eq!(parse_linked_paths(&stdout), paths);
+        assert!(parse_linked_paths("").is_empty());
     }
 
     #[test]
@@ -1102,14 +1373,80 @@ mod tests {
         assert!(chosen(&exact, "a::b", false) && !chosen(&exact, "a::bc", false));
     }
 
+    fn binary_at(exe: &str) -> Binary {
+        Binary { id: "app".into(), exe: PathBuf::from(exe), cwd: PathBuf::from("."), env: Vec::new(), runner: Vec::new() }
+    }
+
     #[test]
-    fn the_library_path_has_the_toolchain_and_the_binary() {
-        let (var, value) = library_path(Path::new("/t/debug/deps/app-1"), Some((Path::new("/rust"), "host-triple")));
+    fn the_library_path_is_cargos() {
+        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let target = Some(Path::new("/t"));
+        let dirs = |exe: &str, target_dir: Option<&Path>, linked: &[&str], sysroot: Option<&Path>, triple: &str| {
+            std::env::split_paths(&library_path(&binary_at(exe), target_dir, &paths(linked), sysroot, triple).1).collect::<Vec<_>>()
+        };
+        let (var, _) = library_path(&binary_at("/t/debug/deps/app-1"), target, &[], None, "host");
         assert_eq!(var, if cfg!(windows) { "PATH" } else if cfg!(target_os = "macos") { "DYLD_FALLBACK_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" });
-        let dirs: Vec<PathBuf> = std::env::split_paths(&value).collect();
-        assert_eq!(dirs[..2], [PathBuf::from("/t/debug/deps"), Path::new("/rust/lib/rustlib/host-triple/lib").to_path_buf()]);
-        assert_eq!(dirs[2], Path::new("/rust").join(if cfg!(windows) { "bin" } else { "lib" }));
-        assert_eq!(std::env::split_paths(&library_path(Path::new("/t/app"), None).1).next(), Some(PathBuf::from("/t")));
+
+        // What the build scripts linked in the target directory, the
+        // binary's directory, the profile's, the toolchain's.
+        let linked = ["/t/debug/build/z-1/out", "/usr/local/lib/not", "/t/debug/build/z-1/out", "/elsewhere/t/debug"];
+        let found = dirs("/t/debug/deps/app-1", target, &linked, Some(Path::new("/rust")), "host-triple");
+        assert_eq!(found[..4], paths(&["/t/debug/build/z-1/out", "/t/debug/deps", "/t/debug", "/rust/lib/rustlib/host-triple/lib"]));
+        assert_eq!(found[4], Path::new("/rust").join(if cfg!(windows) { "bin" } else { "lib" }));
+        assert!(!found.contains(&PathBuf::from("/elsewhere/t/debug")) && !found.contains(&PathBuf::from("/usr/local/lib/not")));
+        // An example is next to `deps`.
+        assert_eq!(dirs("/t/debug/examples/demo", target, &[], None, "host")[..3], paths(&["/t/debug/examples", "/t/debug/deps", "/t/debug"]));
+        // Cargo's other layout: every unit in a directory of its own.
+        assert_eq!(dirs("/t/debug/build/app/1a2b/out/app-1a2b", target, &["/t/debug/build/z/3c4d/out/lib"], None, "host")[..3], paths(&["/t/debug/build/z/3c4d/out/lib", "/t/debug/build/app/1a2b/out", "/t/debug"]));
+        // A build for another target: its directory is one deeper, and
+        // what the host's build scripts made is in the same target directory.
+        let cross = dirs("/t/wasm32-wasip1/debug/deps/app-1.wasm", target, &["/t/debug/build/z-1/out", "/t/wasm32-wasip1/debug/build/y-1/out", "/opt/lib"], Some(Path::new("/rust")), "wasm32-wasip1");
+        assert_eq!(cross[..5], paths(&["/t/debug/build/z-1/out", "/t/wasm32-wasip1/debug/build/y-1/out", "/t/wasm32-wasip1/debug/deps", "/t/wasm32-wasip1/debug", "/rust/lib/rustlib/wasm32-wasip1/lib"]));
+        // Not in a target directory: the binary's own directory.
+        assert_eq!(dirs("/t/app", None, &["/t/lib"], None, "host")[0], PathBuf::from("/t"));
+        assert!(!dirs("/t/app", None, &["/t/lib"], None, "host").contains(&PathBuf::from("/t/lib")));
+    }
+
+    #[test]
+    fn the_target_directory_is_the_one_cargo_marked() {
+        let dir = PrivateDir::new("runner-target").unwrap();
+        let exe = dir.path().join("target/debug/deps/app-1");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        assert_eq!(binary_at(exe.to_str().unwrap()).target_dir(), None);
+        std::fs::write(dir.path().join("target/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+        assert_eq!(binary_at(exe.to_str().unwrap()).target_dir(), Some(dir.path().join("target")));
+    }
+
+    #[test]
+    fn a_binary_is_of_the_target_in_its_path() {
+        let targets = args(&["wasm32-wasip1", "x86_64-unknown-linux-musl"]);
+        assert_eq!(triple_of(&binary_at("/t/wasm32-wasip1/debug/deps/app-1.wasm"), &targets, "host"), "wasm32-wasip1");
+        assert_eq!(triple_of(&binary_at("/t/x86_64-unknown-linux-musl/release/deps/app-1"), &targets, "host"), "x86_64-unknown-linux-musl");
+        assert_eq!(triple_of(&binary_at("/t/debug/deps/app-1"), &targets, "host"), "host");
+        assert_eq!(triple_of(&binary_at("/t/debug/deps/app-1"), &[], "host"), "host");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_binary_runs_through_its_runner() {
+        let dir = PrivateDir::new("runner-runner").unwrap();
+        let mut binary = binary_at("/no/such/dir/deps/app-1");
+        binary.cwd = dir.path().to_path_buf();
+        binary.env.push(("SAID".into(), "hello".into()));
+        // The runner gets the binary, then what the binary would get.
+        binary.runner = args(&["sh", "-c", "echo \"$SAID $*\"; test \"$2\" != --list", "runner"]);
+        let whole = Case { binary: 0, name: WHOLE.into(), ignored: false, whole: true };
+        let named = Case { binary: 0, name: "tests::adds".into(), ignored: true, whole: false };
+        let cmd = test_command(&binary, &named, &options(&["test", "--fast"]));
+        assert_eq!(cmd.get_program(), "sh");
+        assert_eq!(cmd.get_args().skip(3).collect::<Vec<_>>(), ["/no/such/dir/deps/app-1", "--exact", "tests::adds", "--nocapture", "--ignored"]);
+        let opts = options(&["test", "--fast"]);
+        let runs = execute(std::slice::from_ref(&binary), &[whole, named], &opts, 1, &mut |_| {});
+        assert_eq!(runs.iter().map(|r| verdict(r)).collect::<Vec<_>>(), [Verdict::Passed, Verdict::Passed]);
+        assert_eq!((text(&runs[0][0]).trim(), text(&runs[1][0]).trim()), ("hello /no/such/dir/deps/app-1", "hello /no/such/dir/deps/app-1 --exact tests::adds --nocapture --ignored"));
+        // Listing goes through it too: this runner fails it.
+        let why = list_tests(&binary).unwrap_err();
+        assert!(why.starts_with("`--list --format terse` ended with exit code 1"), "{why}");
     }
 
     #[test]
@@ -1160,7 +1497,7 @@ mod tests {
 
     #[test]
     fn the_junit_report_has_every_test() {
-        let binary = |id: &str| Binary { id: id.to_string(), exe: PathBuf::from(id), cwd: PathBuf::from("."), env: Vec::new() };
+        let binary = |id: &str| Binary { id: id.to_string(), ..binary_at(id) };
         let binaries = [binary("app"), binary("app::it"), binary("app::empty")];
         let case = |binary: usize, name: &str| Case { binary, name: name.to_string(), ignored: false, whole: false };
         let cases = [case(0, "tests::adds"), case(0, "tests::<T>::generic"), case(1, "fails"), case(1, "flaky"), case(1, "hangs"), case(1, "never_started")];
@@ -1249,6 +1586,16 @@ mod tests {
         }
     }
 
+    /// Fails like `helper_fails`, but late.
+    #[test]
+    #[ignore = "a helper of the runner's own tests"]
+    fn helper_fails_late() {
+        if helper("fails") {
+            std::thread::sleep(Duration::from_millis(1500));
+            panic!("the helper failed late as asked");
+        }
+    }
+
     /// Passes only if another one runs at the same time.
     #[test]
     #[ignore = "a helper of the runner's own tests"]
@@ -1268,7 +1615,7 @@ mod tests {
     fn this_binary(helper: &str, marker: &Path) -> Binary {
         let exe = std::env::current_exe().unwrap();
         let env = vec![(OsString::from(HELPER), OsString::from(helper)), ("FORGE_RUNNER_MARKER".into(), marker.into())];
-        Binary { id: "forge-tool".into(), exe, cwd: std::env::current_dir().unwrap(), env }
+        Binary { id: "forge-tool".into(), exe, cwd: std::env::current_dir().unwrap(), env, runner: Vec::new() }
     }
 
     fn case(name: &str) -> Case {
@@ -1303,7 +1650,76 @@ mod tests {
         // Not a test harness.
         let mut not_one = this_binary("", Path::new(""));
         not_one.exe = PathBuf::from("/no/such/binary");
-        assert!(list_tests(&not_one).is_err());
+        assert!(list_tests(&not_one).unwrap_err().starts_with("cannot start"));
+    }
+
+    /// A program that is not the standard harness: `list_tests` on it.
+    #[cfg(unix)]
+    fn list_of(script: &str) -> Result<Vec<(String, bool)>, String> {
+        let mut binary = binary_at("/no/such/dir/deps/custom-1");
+        binary.runner = args(&["sh", "-c", script, "runner"]);
+        list_tests(&binary)
+    }
+
+    /// A harness of its own that succeeds whatever it is asked has no
+    /// tests to list: it is not a binary without tests.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_ignores_list_is_not_a_harness() {
+        let not_a_list = Err("`--list` did not print a list of tests".to_string());
+        // It says something else, on its standard output or not at all.
+        assert_eq!(list_of("echo custom harness ran"), Err("`--list --format terse` did not print a list of tests".to_string()));
+        assert_eq!(list_of("exit 0"), not_a_list);
+        assert_eq!(list_of("echo all good >&2"), not_a_list);
+        // Lines that look like tests, and a count that is wrong.
+        assert_eq!(list_of("case \"$*\" in *terse*) ;; *) echo 'a: test'; echo; echo '3 tests, 0 benchmarks';; esac"), not_a_list);
+        assert_eq!(list_of("echo boom >&2; exit 2"), Err("`--list --format terse` ended with exit code 2: boom".to_string()));
+
+        // The standard harness of a binary without tests: nothing when
+        // terse, a count otherwise.
+        assert_eq!(list_of("case \"$*\" in *terse*) ;; *) echo; echo '0 tests, 0 benchmarks';; esac"), Ok(Vec::new()));
+        // A harness of its own that lists like the standard one.
+        let lists = "case \"$*\" in *--ignored*) echo 'b: test';; *) echo 'a: test'; echo 'b: test';; esac";
+        assert_eq!(list_of(lists), Ok(vec![("a".to_string(), false), ("b".to_string(), true)]));
+    }
+
+    /// Listing is run like a test: a program that never answers does not
+    /// hold the runner, nor does what it started.
+    #[cfg(unix)]
+    #[test]
+    fn a_list_that_hangs_is_stopped() {
+        let dir = PrivateDir::new("runner-list").unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &format!("sleep 600 & echo $! > '{}'; echo 'a: test'; wait", pid_file.display())]);
+        let start_time = Instant::now();
+        let ended = start(cmd, Capture::Apart).unwrap().wait(Some(Duration::from_millis(300)), Duration::from_secs(60), &mut |_| {});
+        assert!(ended.timed_out && !ended.interrupted && ended.status.is_none());
+        assert_eq!((String::from_utf8_lossy(&ended.output).trim(), ended.errors.len()), ("a: test", 0));
+        assert!(ended.duration >= Duration::from_millis(300) && start_time.elapsed() < Duration::from_secs(30), "{:?}", start_time.elapsed());
+        let child: i32 = fs_pid(&pid_file);
+        assert!((0..1000).any(|_| {
+            std::thread::sleep(Duration::from_millis(2));
+            (unsafe { libc::kill(child, 0) }) != 0 || std::fs::read_to_string(format!("/proc/{child}/stat")).is_ok_and(|stat| stat.contains(") Z "))
+        }));
+
+        // Both outputs, each on its own.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo out; echo err >&2; exit 4"]);
+        let ended = start(cmd, Capture::Apart).unwrap().wait(None, Duration::from_secs(60), &mut |_| {});
+        assert_eq!((ended.status.and_then(|s| s.code()), ended.output.as_slice(), ended.errors.as_slice()), (Some(4), &b"out\n"[..], &b"err\n"[..]));
+    }
+
+    #[cfg(unix)]
+    fn fs_pid(file: &Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(pid) = std::fs::read_to_string(file).ok().and_then(|s| s.trim().parse().ok()) {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "no pid in {}", file.display());
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -1367,10 +1783,27 @@ mod tests {
         assert_eq!(runs.iter().map(|r| verdict(r)).collect::<Vec<_>>(), [Verdict::Failed, Verdict::Passed, Verdict::Passed]);
     }
 
+    /// Once a failure ended the run, nothing starts: not a test, and not
+    /// the retry of a test that was running then.
+    #[test]
+    fn nothing_starts_after_the_failure_that_ends_the_run() {
+        // The first test has failed twice, for good, long before the
+        // second fails for the first time.
+        let cases = [case("helper_fails"), case("helper_fails_late"), case("helper_passes"), case("helper_passes")];
+        let (runs, events) = execute_helpers("fails", Path::new(""), &cases, &["--retries", "1"], 2);
+        assert_eq!(runs.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1, 0, 0], "{events:?}");
+        assert_eq!(events, ["FAIL 0 retrying", "FAIL 0", "FAIL 1"]);
+        assert!(text(&runs[1][0]).contains("the helper failed late as asked"));
+
+        // Without `--fail-fast`, the retry is run, and so is the rest.
+        let (runs, _) = execute_helpers("fails", Path::new(""), &cases, &["--retries", "1", "--no-fail-fast"], 2);
+        assert_eq!(runs.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2, 1, 1]);
+    }
+
     #[test]
     fn a_binary_with_its_own_harness_is_one_test() {
         let whole = Case { binary: 0, name: WHOLE.into(), ignored: false, whole: true };
-        let own = Binary { id: "app::custom".into(), exe: PathBuf::from("sh"), cwd: PathBuf::from("."), env: Vec::new() };
+        let own = Binary { id: "app::custom".into(), ..binary_at("sh") };
         let cmd = test_command(&own, &whole, &options(&["test", "--fast"]));
         assert_eq!(cmd.get_args().count(), 0);
         let cmd = test_command(&own, &case("helper_fails"), &options(&["test", "--fast", "--", "--color", "never"]));
@@ -1387,6 +1820,18 @@ mod tests {
         let attempt = run_once(cmd, true, None, Duration::from_secs(60), &mut |_| {});
         assert_eq!((attempt.outcome, String::from_utf8_lossy(&attempt.output).trim()), (Outcome::Passed, "started"));
         assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
+
+        // One that keeps its output to itself is stopped too.
+        let dir = PrivateDir::new("runner-leak").unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut quiet = Command::new("sh");
+        quiet.args(["-c", &format!("sleep 600 > /dev/null 2>&1 & echo $! > '{}'", pid_file.display())]);
+        assert_eq!(run_once(quiet, true, None, Duration::from_secs(60), &mut |_| {}).outcome, Outcome::Passed);
+        let left = fs_pid(&pid_file);
+        assert!((0..1000).any(|_| {
+            std::thread::sleep(Duration::from_millis(2));
+            (unsafe { libc::kill(left, 0) }) != 0 || std::fs::read_to_string(format!("/proc/{left}/stat")).is_ok_and(|stat| stat.contains(") Z "))
+        }));
 
         let attempt = run_once(Command::new("/no/such/program"), true, None, Duration::from_secs(60), &mut |_| {});
         assert!(matches!(attempt.outcome, Outcome::Failed(why) if why.starts_with("cannot start")));

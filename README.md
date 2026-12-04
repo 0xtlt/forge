@@ -209,6 +209,7 @@ on a timer elsewhere (`--poll` forces that). Target directories, `.git`,
 editors' temporary files and what the root `.gitignore` names are ignored,
 with `-i GLOB` for more and `-w PATH` to watch something else. An edit
 during a run stops it (SIGTERM to the whole process group) and starts over;
+a command that ends takes what it left in the background with it.
 `--debounce-ms N` (150), `--clear`, `--postpone` and `--once` are there too.
 
 `forge test --fast` (like cargo-nextest) builds the test binaries as
@@ -216,7 +217,11 @@ during a run stops it (SIGTERM to the whole process group) and starts over;
 process, `-j N` at a time: `--retries N` for flaky tests, `--timeout SECS`,
 `--no-fail-fast`, `--junit PATH`, `--filter SUBSTR`, `--ignored`,
 `--include-ignored`, `--list`, `--no-capture`. It exits with 100 when a
-test fails. Doctests are not run; plain `forge test` is cargo's runner.
+test fails. The binaries run as cargo runs them: through the target's
+`runner`, with the library directories of the build scripts. A binary with
+its own harness (`harness = false`) that does not list its tests like the
+standard one is run as one test. Doctests are not run; plain `forge test`
+is cargo's runner.
 
 `forge`'s own flags: `--llvm` (compile with LLVM), `--no-store`,
 `--power auto|eco|max` (see "Power and CPU use"),

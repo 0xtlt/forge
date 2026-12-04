@@ -88,6 +88,64 @@ fn main() {
 }
 "#;
 
+/// Its own harness, which succeeds whatever it is asked: what it prints
+/// for `--list` is not a list.
+const LOOSE: &str = r#"
+fn main() {
+    println!("custom harness ran, {} arguments", std::env::args().len() - 1);
+}
+"#;
+
+/// Its own harness, which says nothing and succeeds when it is asked
+/// something, like a binary without tests would; run as it is, it fails.
+const SILENT: &str = r#"
+fn main() {
+    if std::env::args().len() > 1 {
+        return;
+    }
+    eprintln!("the silent harness found a failure");
+    std::process::exit(1);
+}
+"#;
+
+/// Tells where the dynamic linker looks, and what ran it.
+const ENV: &str = r#"
+#[test]
+fn libraries_are_where_cargo_puts_them() {
+    let var = if cfg!(target_os = "macos") { "DYLD_FALLBACK_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
+    let dirs: Vec<_> = std::env::split_paths(&std::env::var_os(var).unwrap_or_default()).collect();
+    let at = |end: &str| dirs.iter().position(|d| d.ends_with(end)).unwrap_or_else(|| panic!("no {end} in {dirs:?}"));
+    // What the build script linked, where the binary is, the profile's directory.
+    let own = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let own = dirs.iter().position(|d| *d == own).unwrap_or_else(|| panic!("no {own:?} in {dirs:?}"));
+    assert!(at("out/libs") < own && own < at("debug"), "{dirs:?}");
+    assert!(!dirs.iter().any(|d| d.ends_with("forge-test-not-there")), "{dirs:?}");
+}
+
+#[test]
+fn runs() {
+    println!("ran by {}", std::env::var("RAN_BY").unwrap_or_default());
+}
+"#;
+
+const BUILD: &str = r#"
+fn main() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::create_dir_all(format!("{out}/libs")).unwrap();
+    println!("cargo:rustc-link-search=native={out}/libs");
+    println!("cargo:rustc-link-search=/usr/lib/forge-test-not-there");
+}
+"#;
+
+/// A runner: says who it is (its first argument) and what it runs.
+const RUNNER: &str = r#"
+RAN_BY="$1"
+shift
+export RAN_BY
+echo "$RAN_BY: $*" >> "$(dirname "$0")/runner.log"
+exec "$@"
+"#;
+
 struct Project(PathBuf);
 
 impl Drop for Project {
@@ -122,6 +180,11 @@ impl Project {
 
     /// `forge test <args>`, with `--fast` among them or not.
     fn test(&self, args: &[&str]) -> Run {
+        self.test_with(args, &[])
+    }
+
+    /// The same, with these variables set.
+    fn test_with(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
         let backend = std::env::var_os("FORGE_BACKEND");
         for (name, _) in std::env::vars_os() {
@@ -137,7 +200,7 @@ impl Project {
         }
         cmd.env("FORGE_CARGO", std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into()));
         cmd.env("FORGE_HOME", self.0.join("home")).env("FORGE_NATIVE_CACHE", "0").env("CARGO_NET_OFFLINE", "true").env("NO_COLOR", "1");
-        let out = cmd.args(args).output().unwrap();
+        let out = cmd.args(args).envs(env.iter().copied()).output().unwrap();
         Run { code: out.status.code(), stdout: String::from_utf8(out.stdout).unwrap(), stderr: String::from_utf8(out.stderr).unwrap() }
     }
 }
@@ -237,12 +300,80 @@ fn a_build_failure_runs_nothing() {
     assert!(help.code == Some(0) && help.stdout.contains("usage: forge test --fast"), "{}", help.stdout);
 }
 
-/// A test target with `harness = false` is one test: the binary.
+/// A test target with `harness = false` is one test: the binary. Whether
+/// it refuses `--list`, answers it with something else, or with nothing.
 #[test]
 fn a_binary_with_its_own_harness_is_one_test() {
-    let project = Project::new("custom", "\n[[test]]\nname = \"custom\"\nharness = false\n");
+    let targets: String = ["custom", "loose", "silent"].iter().map(|name| format!("\n[[test]]\nname = \"{name}\"\nharness = false\n")).collect();
+    let project = Project::new("custom", &targets);
     project.write("tests/custom.rs", CUSTOM);
+    project.write("tests/loose.rs", LOOSE);
+    project.write("tests/silent.rs", SILENT);
     let run = project.test(&["--fast", "--test", "custom"]);
     assert_eq!((run.code, run.statuses()), (Some(0), vec!["PASS demo::custom (the whole binary)".to_string()]), "{}", run.stderr);
     assert!(run.stderr.contains("demo::custom is run as one test"), "{}", run.stderr);
+
+    // A success that is not a list of tests is not "no tests".
+    let run = project.test(&["--fast", "--test", "loose"]);
+    assert_eq!((run.code, run.statuses(), run.summary()), (Some(0), vec!["PASS demo::loose (the whole binary)".to_string()], "1 test run: 1 passed"), "{}", run.stderr);
+    assert!(run.stderr.contains("demo::loose is run as one test, it does not list its own: `--list --format terse` did not print a list of tests"), "{}", run.stderr);
+
+    // Nor is a silent one: the binary runs, and its failure is seen.
+    let run = project.test(&["--fast", "--test", "silent"]);
+    assert_eq!((run.code, run.statuses(), run.summary()), (Some(100), vec!["FAIL demo::silent (the whole binary)".to_string()], "1 test run: 0 passed, 1 failed"), "{}", run.stderr);
+    assert!(run.stderr.contains("the silent harness found a failure"), "{}", run.stderr);
+
+    // With the others: nothing is lost, nothing passes for free.
+    let all = project.test(&["--fast", "--no-fail-fast", "--test", "custom", "--test", "loose", "--test", "silent", "--test", "it", "--", "--skip", "a_fails"]);
+    assert_eq!(all.code, Some(100), "{}", all.stderr);
+    assert_eq!(
+        all.statuses(),
+        ["FAIL demo::silent (the whole binary)", "PASS demo::custom (the whole binary)", "PASS demo::it passes", "PASS demo::it runs_where_cargo_runs_it", "PASS demo::loose (the whole binary)"],
+        "{}",
+        all.stderr
+    );
+    let listed = project.test(&["--fast", "--list", "--test", "loose", "--test", "silent"]);
+    assert_eq!((listed.code, listed.stdout.lines().collect::<Vec<_>>()), (Some(0), vec!["demo::loose (the whole binary)", "demo::silent (the whole binary)"]), "{}", listed.stderr);
+}
+
+/// The binaries run as cargo runs them: with the library directories of
+/// the build scripts, and through the target's runner.
+#[test]
+fn tests_run_with_cargos_libraries_and_runner() {
+    let project = Project::new("env", "build = \"build.rs\"\n");
+    project.write("build.rs", BUILD);
+    project.write("tests/env.rs", ENV);
+    project.write("runner.sh", RUNNER);
+    let run = project.test(&["--fast", "--test", "env"]);
+    assert_eq!((run.code, run.summary()), (Some(0), "2 tests run: 2 passed"), "{}", run.stderr);
+    let log = || fs::read_to_string(project.0.join("runner.log")).unwrap_or_default();
+    assert_eq!(log(), "");
+
+    // The runner of a `[target.'cfg(...)']` table: for the list, and for each test.
+    let runner = project.0.join("runner.sh");
+    project.write(".cargo/config.toml", &format!("[target.'cfg(all(unix, not(target_os = \"none\")))']\nrunner = [\"sh\", \"{}\", \"the config\"]\n", runner.display()));
+    let run = project.test(&["--fast", "--test", "env", "--no-capture", "runs"]);
+    assert_eq!((run.code, run.summary()), (Some(0), "1 test run: 1 passed, 1 skipped"), "{}", run.stderr);
+    assert!(run.stdout.contains("ran by the config"), "{}{}", run.stdout, run.stderr);
+    let lines = log();
+    let asked: Vec<&str> = lines.lines().filter_map(|line| line.strip_prefix("the config: ")).map(|line| line.split_once(' ').map_or("", |(_, args)| args)).collect();
+    assert_eq!(asked, ["--list --format terse", "--list --format terse --ignored", "--exact runs --nocapture"], "{lines}");
+    assert!(lines.lines().all(|line| line.contains("/env-")), "{lines}");
+
+    // The variable wins over the files.
+    fs::remove_file(project.0.join("runner.log")).unwrap();
+    let rustc = Command::new("rustc").arg("-vV").output().unwrap();
+    let version = String::from_utf8(rustc.stdout).unwrap();
+    let host = version.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
+    let variable = format!("CARGO_TARGET_{}_RUNNER", host.to_uppercase().replace('-', "_"));
+    let run = project.test_with(&["--fast", "--test", "env", "--no-capture", "runs"], &[(&variable, &format!("sh {} variable", runner.display()))]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(run.stdout.contains("ran by variable"), "{}{}", run.stdout, run.stderr);
+    assert!(log().lines().count() == 3 && log().lines().all(|line| line.starts_with("variable: ")), "{}", log());
+
+    // A runner that cannot run: the tests fail, they are not skipped.
+    project.write(".cargo/config.toml", "[target.'cfg(unix)']\nrunner = \"/no/such/runner --flag\"\n");
+    let run = project.test(&["--fast", "--test", "env"]);
+    assert_eq!((run.code, run.statuses()), (Some(100), vec!["FAIL demo::env (the whole binary)".to_string()]), "{}", run.stderr);
+    assert!(run.stderr.contains("cannot start"), "{}", run.stderr);
 }

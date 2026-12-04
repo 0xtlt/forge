@@ -253,6 +253,39 @@ fn a_change_restarts_and_an_interrupt_stops() {
     wait_for("the second run to be gone", || !alive(pids[2]) && !alive(pids[3]));
 }
 
+/// What a command writes while it is being stopped is part of the same
+/// restart: the next run starts once, on the tree as it is then.
+#[test]
+fn changes_made_while_stopping_do_not_restart_twice() {
+    let project = Project::new("teardown");
+    let watch = project.watch(&["--debounce-ms", "100", "-i", "/log", "-s", "trap 'echo late >> src/late.rs; exit 0' TERM; echo run >> log; sleep 300 & wait"]);
+    wait_for("the first run", || project.log().lines().count() == 1);
+    project.write("src/lib.rs", "pub fn one() -> u32 { 3 }\n");
+    wait_for("the second run", || project.log().lines().count() == 2);
+    // Long enough for a second restart, if one was coming.
+    std::thread::sleep(Duration::from_millis(2500));
+    let stderr = watch.stderr();
+    assert_eq!(project.log().lines().count(), 2, "{stderr}");
+    assert_eq!(stderr.matches("changed ").count(), 1, "{stderr}");
+    assert!(stderr.contains("changed src/late.rs, src/lib.rs: restarting"), "{stderr}");
+    assert_eq!(fs::read_to_string(project.0.join("src/late.rs")).unwrap(), "late\n");
+
+    watch.signal("-INT");
+    let (code, _, stderr) = watch.finish();
+    assert_eq!(code, Some(130), "{stderr}");
+}
+
+/// A command that ends leaves nothing running behind it.
+#[test]
+fn a_step_that_ends_takes_its_children_with_it() {
+    let project = Project::new("left");
+    // (Without an init to reap it, what was killed is a zombie.)
+    let seen = "pid=$(cat log); if kill -0 $pid 2> /dev/null && ! grep -q ') Z ' /proc/$pid/stat 2> /dev/null; then echo running; else echo gone; fi > seen";
+    let (code, _, stderr) = project.watch(&["--once", "-s", "sleep 300 & echo $! > log", "-s", seen]).finish();
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(fs::read_to_string(project.0.join("seen")).unwrap(), "gone\n", "{stderr}");
+}
+
 /// With nothing running, an interrupt is the default one.
 #[test]
 fn an_idle_watch_ends_on_sigterm() {

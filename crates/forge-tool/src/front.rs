@@ -977,6 +977,120 @@ fn effective_targets(args: &CargoArgs, tc: &Toolchain) -> Result<Vec<String>, St
     }
 }
 
+/// The targets of a build ([`effective_targets`]); none when cargo builds
+/// for the host, or when they could not be told.
+pub(crate) fn build_targets(args: &CargoArgs, tc: &Toolchain) -> Vec<String> {
+    effective_targets(args, tc).unwrap_or_else(|_| args.targets.clone())
+}
+
+/// A `runner` value: a command line in one string, or its words.
+fn runner_words(value: &Json) -> Option<Vec<String>> {
+    let words: Vec<String> = match value {
+        Json::Str(line) => line.split_whitespace().map(str::to_owned).collect(),
+        Json::Arr(words) => words.iter().map(|w| if let Json::Str(w) = w { Some(w.clone()) } else { None }).collect::<Option<_>>()?,
+        _ => return None,
+    };
+    (!words.is_empty()).then_some(words)
+}
+
+/// Evaluates what is inside a `cfg(...)` (`unix`, `target_os = "linux"`,
+/// `all(...)`, `any(...)`, `not(...)`) against `rustc --print cfg` lines.
+/// None: not an expression.
+pub(crate) fn cfg_matches(expression: &str, cfgs: &[String]) -> Option<bool> {
+    fn eval(text: &mut &str, cfgs: &[String]) -> Option<bool> {
+        *text = text.trim_start();
+        let end = text.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(text.len());
+        let (name, rest) = text.split_at(end);
+        if name.is_empty() {
+            return None;
+        }
+        *text = rest.trim_start();
+        if let Some(rest) = text.strip_prefix('(') {
+            *text = rest;
+            let mut values = Vec::new();
+            loop {
+                *text = text.trim_start();
+                if let Some(rest) = text.strip_prefix(')') {
+                    *text = rest;
+                    break;
+                }
+                values.push(eval(text, cfgs)?);
+                *text = text.trim_start();
+                match text.strip_prefix(',') {
+                    Some(rest) => *text = rest,
+                    None if text.starts_with(')') => {}
+                    None => return None,
+                }
+            }
+            return match name {
+                "all" => Some(values.iter().all(|v| *v)),
+                "any" => Some(values.iter().any(|v| *v)),
+                "not" if values.len() == 1 => Some(!values[0]),
+                _ => None,
+            };
+        }
+        if let Some(rest) = text.strip_prefix('=') {
+            let (value, rest) = rest.trim_start().strip_prefix('"')?.split_once('"')?;
+            *text = rest;
+            return Some(cfgs.iter().any(|cfg| cfg.strip_prefix(name).and_then(|c| c.strip_prefix("=\"")).and_then(|c| c.strip_suffix('"')) == Some(value)));
+        }
+        Some(cfgs.iter().any(|cfg| cfg == name))
+    }
+    let mut text = expression;
+    let value = eval(&mut text, cfgs)?;
+    text.trim().is_empty().then_some(value)
+}
+
+/// The runner among cargo's `target` tables for `triple`: the one of
+/// `[target.<triple>]`, or of a `[target.'cfg(...)']` that `cfgs` (asked
+/// for only when needed) matches.
+fn runner_in(tables: &[(String, Json)], triple: &str, cfgs: impl FnOnce() -> Vec<String>) -> Option<Vec<String>> {
+    let runner = |table: &Json| match table {
+        Json::Obj(keys) => keys.iter().find(|(key, _)| key == "runner").and_then(|(_, value)| runner_words(value)),
+        _ => None,
+    };
+    if let Some(words) = tables.iter().find(|(key, _)| key == triple).and_then(|(_, table)| runner(table)) {
+        return Some(words);
+    }
+    let conditional: Vec<(&str, Vec<String>)> =
+        tables.iter().filter_map(|(key, table)| Some((key.strip_prefix("cfg(")?.strip_suffix(')')?, runner(table)?))).collect();
+    if conditional.is_empty() {
+        return None;
+    }
+    let cfgs = cfgs();
+    conditional.into_iter().find(|(expression, _)| cfg_matches(expression, &cfgs) == Some(true)).map(|(_, words)| words)
+}
+
+/// What cargo runs the binaries of `triple` with, if anything: the
+/// program and first arguments of `CARGO_TARGET_<TRIPLE>_RUNNER`, or of
+/// `target.<triple>.runner` / `target.'cfg(...)'.runner` in cargo's
+/// configuration (`--config` included: cargo itself is asked).
+///
+/// A runner is used as it is written: a path that cargo would read from
+/// the directory of its configuration file is read from where the binary
+/// runs.
+pub(crate) fn target_runner(args: &CargoArgs, tc: Option<&Toolchain>, triple: &str) -> Result<Option<Vec<String>>, String> {
+    if triple.is_empty() {
+        return Ok(None);
+    }
+    let variable = format!("CARGO_TARGET_{}_RUNNER", triple.to_uppercase().replace(['-', '.'], "_"));
+    if let Some(words) = std::env::var(&variable).ok().and_then(|line| runner_words(&Json::Str(line))) {
+        return Ok(Some(words));
+    }
+    // Most builds have no runner: cargo is only asked when a file may name one.
+    let plain = args.config_args.overrides.is_empty() && args.config_args.directory.is_none();
+    if plain && !cargo_config_mentions(&["runner", "include"]) {
+        return Ok(None);
+    }
+    let Some(tc) = tc else { return Err("no toolchain to ask".into()) };
+    let place = ConfigPlace::of(args)?;
+    let Some(Json::Obj(tables)) = query_config(tc, &args.config_args, &place, "target")? else { return Ok(None) };
+    Ok(runner_in(&tables, triple, || {
+        let out = Command::new(&tc.rustc).args(["--print", "cfg", "--target", triple]).output().ok().filter(|o| o.status.success());
+        out.map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_owned).collect()).unwrap_or_default()
+    }))
+}
+
 /// `None` leaves resolution to Cargo. A list may have more entries in a
 /// lower-priority config, so finish walking the hierarchy before using it.
 fn read_targets(dirs: impl Iterator<Item = PathBuf>, env_target: Option<&OsStr>) -> Result<Option<Vec<String>>, String> {
@@ -2760,5 +2874,42 @@ mod tests {
         assert_eq!(parse_size("2g"), Some(2_000_000_000));
         assert_eq!(parse_size("1024"), Some(1024));
         assert_eq!(parse_size("x"), None);
+    }
+
+    #[test]
+    fn cfg_expressions_are_evaluated() {
+        let cfgs: Vec<String> = ["unix", "target_os=\"linux\"", "target_arch=\"x86_64\"", "target_feature=\"sse\"", "target_feature=\"sse2\"", "debug_assertions"].iter().map(|s| s.to_string()).collect();
+        for yes in ["unix", " unix ", "target_os = \"linux\"", "target_os=\"linux\"", "target_feature = \"sse2\"", "all()", "all(unix, target_arch = \"x86_64\")", "any(windows, unix)", "not(windows)", "all(unix, not(any(windows, target_os = \"macos\")),)"] {
+            assert_eq!(cfg_matches(yes, &cfgs), Some(true), "{yes}");
+        }
+        for no in ["windows", "target_os = \"macos\"", "target_os", "uni", "any()", "all(unix, windows)", "not(unix)", "target_feature = \"ss\""] {
+            assert_eq!(cfg_matches(no, &cfgs), Some(false), "{no}");
+        }
+        for bad in ["", "unix)", "all(unix", "not(unix, windows)", "some(unix)", "target_os = linux", "unix windows", "all(unix windows)"] {
+            assert_eq!(cfg_matches(bad, &cfgs), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_runner_is_the_triples_or_a_matching_cfgs() {
+        let tables = |text: &str| match Json::parse(text) {
+            Some(Json::Obj(tables)) => tables,
+            other => panic!("{other:?}"),
+        };
+        let words = |list: &[&str]| Some(list.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let unix = || vec!["unix".to_string(), "target_os=\"linux\"".to_string()];
+        let never = || -> Vec<String> { panic!("no cfg is needed") };
+
+        let config = tables(r#"{"wasm32-wasip1":{"runner":"wasmtime  run --dir=."},"cfg(windows)":{"runner":"wine"},"cfg(unix)":{"linker":"cc","runner":["env","A=1 2"]},"x86_64-unknown-linux-gnu":{"linker":"cc"},"cfg(not a cfg":{"runner":"x"}}"#);
+        // The triple's own table wins, and rustc is not asked for its cfgs.
+        assert_eq!(runner_in(&config, "wasm32-wasip1", never), words(&["wasmtime", "run", "--dir=."]));
+        // A table without a runner leaves it to the cfg ones; an array keeps its words whole.
+        assert_eq!(runner_in(&config, "x86_64-unknown-linux-gnu", unix), words(&["env", "A=1 2"]));
+        assert_eq!(runner_in(&config, "x86_64-pc-windows-msvc", || vec!["windows".to_string()]), words(&["wine"]));
+        assert_eq!(runner_in(&config, "thumbv7em-none-eabi", Vec::new), None);
+        // Nothing to run with: no runner at all.
+        let none = tables(r#"{"cfg(unix)":{"linker":"cc"},"aarch64-apple-darwin":{"runner":""},"cfg(all())":{"runner":[]},"cfg(any())":{"runner":["a",1]}}"#);
+        assert_eq!(runner_in(&none, "aarch64-apple-darwin", never), None);
+        assert_eq!(runner_in(&[], "aarch64-apple-darwin", never), None);
     }
 }
