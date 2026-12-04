@@ -158,14 +158,22 @@ impl CodegenBackend for ForgeCodegenBackend {
             // but `core::arch` code selected by wider features would call
             // LLVM intrinsics the frontend does not know.)
             Arch::X86_64 => vec![Symbol::intern("x87"), Symbol::intern("fxsr"), Symbol::intern("sse"), sym::sse2],
-            Arch::Wasm32 => vec![
-                Symbol::intern("bulk-memory"),
-                Symbol::intern("multivalue"),
-                Symbol::intern("mutable-globals"),
-                Symbol::intern("nontrapping-fptoint"),
-                Symbol::intern("reference-types"),
-                Symbol::intern("sign-ext"),
-            ],
+            Arch::Wasm32 => {
+                let mut features = vec![
+                    Symbol::intern("bulk-memory"),
+                    Symbol::intern("multivalue"),
+                    Symbol::intern("mutable-globals"),
+                    Symbol::intern("nontrapping-fptoint"),
+                    Symbol::intern("reference-types"),
+                    Symbol::intern("sign-ext"),
+                ];
+                // One answer for `cfg(target_feature = "simd128")` and the
+                // vectorizers (`base.rs` reads it back from the session).
+                if wasm_simd_enabled(sess) {
+                    features.push(Symbol::intern("simd128"));
+                }
+                features
+            }
             _ => vec![],
         };
         TargetConfig {
@@ -663,6 +671,26 @@ fn hide_rust_symbols_of_executable(sess: &Session, crate_info: &mut CrateInfo) {
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
     Box::new(ForgeCodegenBackend)
+}
+
+/// Whether wasm32 code may use SIMD128: `-Ctarget-feature=+simd128` (or
+/// `+relaxed-simd`, or `-Ctarget-cpu=bleeding-edge`), the last of
+/// `+simd128`/`-simd128` winning, as with LLVM. Off by default, like the
+/// wasm32 targets' base features. `FORGE_WASM_SIMD=1`/`0` overrides it.
+pub(crate) fn wasm_simd_enabled(sess: &EarlySession) -> bool {
+    if let Some(v) = std::env::var_os("FORGE_WASM_SIMD") {
+        return !v.is_empty() && v != "0";
+    }
+    let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+    let mut on = cpu == "bleeding-edge";
+    for f in sess.target.features.split(',').chain(sess.opts.cg.target_feature.split(',')) {
+        match f.trim() {
+            "+simd128" | "+relaxed-simd" => on = true,
+            "-simd128" => on = false,
+            _ => {}
+        }
+    }
+    on
 }
 
 pub(crate) fn env_flag(name: &str) -> bool {

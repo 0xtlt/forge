@@ -195,3 +195,62 @@ fn machine_code_cache_respects_aarch64_lse() {
     let warm = forge::ir::body_cache::with_body_cache(Some(path.into()), build);
     assert!(cold == warm, "cached atomic code differs from a clean build");
 }
+
+/// Every SIMD op the vectorizers may emit on wasm32
+/// (`forge_opt::vectorize::wasm_simd_ok`) lowers to SIMD128.
+#[test]
+fn wasm32_vectorizer_ops_all_lower() {
+    use forge::ir::{BinaryOp, FloatCC, InstData, IntCC, UnaryOp, Value, VecShape};
+    let z = Value::INVALID;
+    let mut cases: Vec<(InstData, String, &str)> = Vec::new();
+    for &shape in VecShape::ALL {
+        let lane = shape.lane_ty();
+        for &op in BinaryOp::ALL {
+            cases.push((InstData::VBinary { op, shape, args: [z, z] }, format!("v{}.{shape} a, b", op.name()), "v128"));
+            cases.push((InstData::VReduce { op, shape, arg: z }, format!("vreduce_{}.{shape} a", op.name()), lane.name()));
+        }
+        for &op in UnaryOp::ALL {
+            cases.push((InstData::VUnary { op, shape, arg: z }, format!("v{}.{shape} a", op.name()), "v128"));
+        }
+        for &cc in IntCC::ALL {
+            cases.push((InstData::VIcmp { cc, shape, args: [z, z] }, format!("vicmp.{shape} {} a, b", cc.name()), "v128"));
+        }
+        for &cc in FloatCC::ALL {
+            cases.push((InstData::VFcmp { cc, shape, args: [z, z] }, format!("vfcmp.{shape} {} a, b", cc.name()), "v128"));
+        }
+    }
+    let mut allowed = 0;
+    for (d, inst, ret) in cases {
+        if !forge_opt::vectorize::wasm_simd_ok(&d) {
+            continue;
+        }
+        let ir = format!("ptr32\nfunc @f(v128, v128) -> {ret} export {{\nblock0(a: v128, b: v128):\n  r = {inst}\n  return r\n}}\n");
+        let m = forge::ir::parse::parse_module(&ir).unwrap_or_else(|e| panic!("{inst}: {e}"));
+        // Not IR at all (`vband.f32x4`): never emitted.
+        if forge::ir::verify::verify_module(&m).is_err() {
+            continue;
+        }
+        allowed += 1;
+        let opts = forge::CompileOptions { triple: "wasm32-wasip1".to_string(), verify: true, threads: 1, ..Default::default() };
+        if let Err(e) = forge::compile_module(m, &opts) {
+            panic!("{inst} is allowed on wasm32 but does not lower: {e}");
+        }
+    }
+    assert!(allowed > 50, "{allowed}");
+    // What the review found missing from the SIMD128 lowering stays out.
+    let no = [
+        InstData::VBinary { op: BinaryOp::Ushr, shape: VecShape::I32x4, args: [z, z] },
+        InstData::VBinary { op: BinaryOp::Imul, shape: VecShape::I8x16, args: [z, z] },
+        InstData::VBinary { op: BinaryOp::Smax, shape: VecShape::I64x2, args: [z, z] },
+        InstData::VBinary { op: BinaryOp::Fcopysign, shape: VecShape::F64x2, args: [z, z] },
+        InstData::VReduce { op: BinaryOp::Smax, shape: VecShape::I32x4, arg: z },
+        InstData::VIcmp { cc: IntCC::Ult, shape: VecShape::I64x2, args: [z, z] },
+        InstData::VFcmp { cc: FloatCC::Uno, shape: VecShape::F64x2, args: [z, z] },
+        InstData::VUnary { op: UnaryOp::Round, shape: VecShape::F32x4, arg: z },
+        InstData::VUnary { op: UnaryOp::SToF, shape: VecShape::F64x2, arg: z },
+        InstData::VUnary { op: UnaryOp::FToSSat, shape: VecShape::I64x2, arg: z },
+    ];
+    for d in no {
+        assert!(!forge_opt::vectorize::wasm_simd_ok(&d), "{d:?}");
+    }
+}

@@ -412,6 +412,11 @@ pub struct ModuleDecls {
     /// Whether pointers in this module are 32-bit (`Type::I32`) instead of 64-bit (`Type::I64`).
     #[serde(skip)]
     pub ptr_32: bool,
+    /// wasm32: the module may use SIMD128 beyond what its source asked for
+    /// (the vectorizers run). Set when `simd128` is an enabled target
+    /// feature, so it agrees with `cfg(target_feature = "simd128")`.
+    #[serde(skip)]
+    pub wasm_simd: bool,
     /// Source-level debug information (`-Cdebuginfo`); `None` without it.
     pub debug: Option<Box<DebugInfo>>,
     #[serde(skip)]
@@ -757,6 +762,8 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
 pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
     let mut out = Module::new();
     out.decls.ptr_32 = mods.first().is_some_and(|m| m.decls.ptr_32);
+    // The first module's (the crate being compiled, for the link step).
+    out.decls.wasm_simd = mods.first().is_some_and(|m| m.decls.wasm_simd);
     if mods.iter().any(|m| {
         m.decls.ptr_32 != out.decls.ptr_32
             || m.bodies.iter().flatten().any(|body| body.ptr_32 != out.decls.ptr_32)

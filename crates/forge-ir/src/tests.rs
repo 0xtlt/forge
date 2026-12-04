@@ -487,6 +487,25 @@ fn rejects_mixed_pointer_widths_when_merging_and_decoding() {
 }
 
 #[test]
+fn wasm_simd_survives_text_wire_merge_and_cache_keys() {
+    let source = "ptr32\nwasm_simd\nfunc @f() export {\nblock0:\n  return\n}\n";
+    let m = parse_module(source).unwrap();
+    assert!(m.decls.wasm_simd);
+    assert!(module_to_string(&m).starts_with("ptr32\nwasm_simd\n"));
+    let payload = crate::sidecar::encode_wire_module(&m).unwrap();
+    assert!(crate::sidecar::decode_wire_module(&payload).unwrap().decls.wasm_simd);
+    let scalar = parse_module(&source.replace("wasm_simd\n", "")).unwrap();
+    let payload = crate::sidecar::encode_wire_module(&scalar).unwrap();
+    assert!(!crate::sidecar::decode_wire_module(&payload).unwrap().decls.wasm_simd);
+    // The crate being compiled (first) decides for the link step.
+    assert!(crate::try_merge_modules(vec![m.clone(), scalar.clone()]).unwrap().decls.wasm_simd);
+    assert!(!crate::try_merge_modules(vec![scalar.clone(), m.clone()]).unwrap().decls.wasm_simd);
+    // `+simd128` and `-simd128` modules never share cached results.
+    let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
+    assert_ne!(digest(&m), digest(&scalar));
+}
+
+#[test]
 fn wire_function_decl_rejects_reserved_flag() {
     let m = parse_module("decl @f() import\n").unwrap();
     let mut bytes = Vec::new();

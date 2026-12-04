@@ -15,8 +15,6 @@
 //!   (`FORGE_PRINT_FUNC=substr` limits it to matching function names).
 //! * `FORGE_OPT_TIME=1`: print per-pass timings at the end of `optimize_module`.
 //! * `FORGE_VECTORIZE=0`: keep `loop_vectorize` and `slp` out of the pipelines.
-//! * `FORGE_WASM_SIMD=0`: no SIMD128 vectorization on wasm32 (scalar code
-//!   for engines without the SIMD proposal).
 //! * `FORGE_NO_FNATTR=1`: no inferred function attributes ([`fnattr`]): every
 //!   call is opaque again. `FORGE_PRINT_FNATTR=1` prints the summaries.
 
@@ -560,10 +558,6 @@ pub(crate) struct Options {
     pub xcrate_inline: Option<usize>,
     /// Run the vectorizers in the pipelines (default; `FORGE_VECTORIZE=0` disables).
     pub vectorize: bool,
-    /// Let the vectorizers emit SIMD128 on wasm32 at O2/O3 (default;
-    /// `FORGE_WASM_SIMD=0` keeps wasm32 code scalar, for engines without
-    /// the SIMD proposal).
-    pub wasm_simd: bool,
     /// Charge shared inline copies against the caller's footprint budget
     /// (default; `FORGE_NO_INLINE_FOOTPRINT=1` disables).
     pub inline_footprint: bool,
@@ -704,7 +698,6 @@ pub(crate) fn options() -> &'static Options {
             unwind_call_cost: env("FORGE_UNWIND_CALL_COST").and_then(|s| s.parse().ok()),
             xcrate_inline: env("FORGE_XCRATE_INLINE").and_then(|s| s.parse().ok()),
             vectorize: env("FORGE_VECTORIZE").is_none_or(|s| s != "0"),
-            wasm_simd: env("FORGE_WASM_SIMD").is_none_or(|s| s != "0"),
             inline_footprint: env("FORGE_NO_INLINE_FOOTPRINT").is_none_or(|s| s == "0"),
             inline_benefit: env("FORGE_NO_INLINE_BENEFIT").is_none_or(|s| s == "0"),
             few_sites_limit: env("FORGE_NO_FEW_SITES_LIMIT").is_none_or(|s| s == "0"),
@@ -934,7 +927,8 @@ fn run_pipeline(
     let mut clean_at = [u32::MAX; PASSES.len()];
     let mut noop_at = [u32::MAX; PASSES.len()];
     let mut cached_flags: Option<FuncFlags> = None;
-    let vectorize = (!cx.decls.ptr_32 || opts.wasm_simd) && VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(opts.vectorize);
+    // wasm32 vectorizes only with `simd128` enabled (`ModuleDecls::wasm_simd`).
+    let vectorize = (!cx.decls.ptr_32 || cx.decls.wasm_simd) && VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(opts.vectorize);
     let adaptive = opts.adaptive_pipe;
     if adaptive && initial_clean != 0 {
         let mut bits = initial_clean;

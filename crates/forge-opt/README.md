@@ -32,7 +32,10 @@ callees never pay for it). `optimize_function` runs both phases.
 The vectorizers run after if-conversion (single-block bodies) and full
 unrolling (straight-line code for SLP), like LLVM's late placement;
 `FORGE_VECTORIZE=0` takes them out of the pipelines. Together they cost
-about 1% of optimizer time (synbench, regex + serde_json).
+about 1% of optimizer time (synbench, regex + serde_json). On wasm32 they
+run only in modules marked `wasm_simd` (`-Ctarget-feature=+simd128`, as
+`cfg(target_feature = "simd128")` sees it), at speed levels, and emit only
+what the SIMD128 lowering has (`vectorize::wasm_simd_ok`).
 
 Before inlining, `call_indirect` of a known function is devirtualized. A pass
 that already ran without changing anything is skipped if nothing changed

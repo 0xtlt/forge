@@ -7,6 +7,10 @@
 #   OPTS=3 tests/run_wasm.sh          # one level
 #   SIZES=out.tsv tests/run_wasm.sh   # also record the size of each module
 #
+# Without `-Ctarget-feature=+simd128` Forge's modules must hold no SIMD128
+# instruction. At -O2/-O3 a few programs are also built with `+simd128`
+# (vectorized: SIMD128 instructions, same output) and `-simd128` (none).
+#
 # Needs `node` and the nightly's wasm32-wasip1 / wasm32-unknown-unknown std
 # (`rustup target add wasm32-wasip1 wasm32-unknown-unknown`).
 set -eu
@@ -17,6 +21,7 @@ TOOLCHAIN=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.tom
 RUSTC="$HOME/.cargo/bin/rustc +${TOOLCHAIN:-nightly} --edition=2021 -Cpanic=abort -Cstrip=debuginfo -Awarnings"
 WASI="$ROOT/tests/rust/arith.rs $ROOT/tests/rust/semantics.rs
 $ROOT/tests/rust/regress.rs $ROOT/tests/rust/pointer_distance.rs $ROOT/tests/rust/wasm_edge.rs
+$ROOT/tests/rust/wasm_simd.rs
 $ROOT/bench/programs/binary_trees.rs:12 $ROOT/bench/programs/dyn_dispatch.rs:2000
 $ROOT/bench/programs/fannkuch.rs:8 $ROOT/bench/programs/hashmap.rs:20000
 $ROOT/bench/programs/mandelbrot.rs:200 $ROOT/bench/programs/matmul.rs:60
@@ -26,6 +31,8 @@ $ROOT/bench/programs/spectral_norm.rs:100 $ROOT/bench/programs/strings.rs:2000"
 rm -rf "$OUT"
 mkdir -p "$OUT"
 size() { wc -c < "$1" | tr -d ' '; }
+simd_ops() { node --no-warnings "$ROOT/tests/wasm/simd_ops.mjs" "$1"; }
+SIMD_PROGRAMS="$ROOT/tests/rust/wasm_simd.rs $ROOT/bench/programs/matmul.rs:60 $ROOT/bench/programs/nbody.rs:20000"
 total=0
 for opt in ${OPTS:-0 3}; do
     for entry in ${PROGRAMS:-$WASI}; do
@@ -42,6 +49,11 @@ for opt in ${OPTS:-0 3}; do
             node --no-warnings "$ROOT/tests/wasm/run_wasi.mjs" "$OUT/$name-$backend-$opt.wasm" $arg > "$OUT/$name-$backend-$opt.txt"
         done
         cmp "$OUT/$name-llvm-$opt.txt" "$OUT/$name-forge-$opt.txt"
+        v=$(simd_ops "$OUT/$name-forge-$opt.wasm")
+        if [ "$v" != 0 ]; then
+            echo "wasm32-wasip1 $name O$opt: $v SIMD128 instructions without +simd128" >&2
+            exit 1
+        fi
         n=$(size "$OUT/$name-forge-$opt.wasm")
         total=$((total + n))
         [ -z "${SIZES:-}" ] || printf '%s\tO%s\t%s\n' "$name" "$opt" "$n" >> "$SIZES"
@@ -60,6 +72,36 @@ for opt in ${OPTS:-0 3}; do
     total=$((total + n))
     [ -z "${SIZES:-}" ] || printf '%s\tO%s\t%s\n' exports "$opt" "$n" >> "$SIZES"
     echo "wasm32-unknown-unknown exports O$opt: LLVM and Forge match ($n bytes)"
+    # `-Ctarget-feature=±simd128`: `cfg(target_feature = "simd128")` (printed
+    # by wasm_simd.rs) and the vectorizers follow it.
+    case $opt in 2 | 3) ;; *) continue ;; esac
+    for feature in +simd128 -simd128; do
+        for entry in $SIMD_PROGRAMS; do
+            src=${entry%%:*}
+            arg=
+            [ "$src" = "$entry" ] || arg=${entry#*:}
+            name=$(basename "$src" .rs)$feature
+            for backend in llvm forge; do
+                set --
+                [ "$backend" = llvm ] || set -- "-Zcodegen-backend=$PLUGIN"
+                # shellcheck disable=SC2086
+                $RUSTC --target wasm32-wasip1 -Copt-level="$opt" -Ctarget-feature="$feature" "$@" "$src" -o "$OUT/$name-$backend-$opt.wasm"
+                # shellcheck disable=SC2086
+                node --no-warnings "$ROOT/tests/wasm/run_wasi.mjs" "$OUT/$name-$backend-$opt.wasm" $arg > "$OUT/$name-$backend-$opt.txt"
+            done
+            cmp "$OUT/$name-llvm-$opt.txt" "$OUT/$name-forge-$opt.txt"
+            v=$(simd_ops "$OUT/$name-forge-$opt.wasm")
+            if [ "$feature" = -simd128 ] && [ "$v" != 0 ]; then
+                echo "wasm32-wasip1 $name O$opt: $v SIMD128 instructions with -simd128" >&2
+                exit 1
+            fi
+            if [ "$feature" = +simd128 ] && [ "$v" = 0 ]; then
+                echo "wasm32-wasip1 $name O$opt: not vectorized with +simd128" >&2
+                exit 1
+            fi
+            echo "wasm32-wasip1 $name O$opt: LLVM and Forge match ($v SIMD128 instructions)"
+        done
+    done
 done
 echo "wasm: all programs match, $total bytes of Forge modules"
 [ -n "${KEEP:-}" ] || rm -rf "$OUT"
