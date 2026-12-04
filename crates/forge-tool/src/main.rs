@@ -40,6 +40,8 @@ mod deps;
 mod dist;
 mod docker;
 mod doctor;
+#[cfg(target_os = "macos")]
+mod framework;
 mod front;
 mod install;
 #[cfg(unix)]

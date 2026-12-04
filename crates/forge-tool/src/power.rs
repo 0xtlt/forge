@@ -132,36 +132,41 @@ fn cpu_list_len(list: &str) -> Option<usize> {
 
 /// Fast macOS battery check via IOKit (`IOPSCopyPowerSourcesInfo`), avoiding a
 /// ~8-15 ms `pmset -g batt` subprocess on every `auto` invocation.
+///
+/// The frameworks are opened here, not linked: every rustc wrapper process
+/// would load them at startup for nothing (see `crate::framework`).
 #[cfg(target_os = "macos")]
 fn macos_on_battery() -> Option<bool> {
+    use crate::framework::Framework;
     use std::ffi::{CStr, c_char, c_void};
-    #[link(name = "IOKit", kind = "framework")]
-    unsafe extern "C" {
-        fn IOPSCopyPowerSourcesInfo() -> *const c_void;
-        fn IOPSGetProvidingPowerSourceType(snapshot: *const c_void) -> *const c_void;
-    }
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFRelease(cf: *const c_void);
-        fn CFStringGetCString(the_string: *const c_void, buffer: *mut c_char, buffer_size: isize, encoding: u32) -> u8;
-    }
+    type CopyPowerSourcesInfo = unsafe extern "C" fn() -> *const c_void;
+    type GetProvidingPowerSourceType = unsafe extern "C" fn(snapshot: *const c_void) -> *const c_void;
+    type Release = unsafe extern "C" fn(cf: *const c_void);
+    type StringGetCString = unsafe extern "C" fn(the_string: *const c_void, buffer: *mut c_char, buffer_size: isize, encoding: u32) -> u8;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    // SAFETY: IOKit / CoreFoundation C API with null checks and matching CFRelease.
+    let iokit = Framework::open(c"/System/Library/Frameworks/IOKit.framework/IOKit")?;
+    let core_foundation = Framework::open(c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")?;
+    // SAFETY: IOKit / CoreFoundation C API, each symbol with its documented
+    // signature, with null checks and matching CFRelease.
     unsafe {
-        let info = IOPSCopyPowerSourcesInfo();
+        let copy_power_sources_info: CopyPowerSourcesInfo = iokit.symbol(c"IOPSCopyPowerSourcesInfo")?;
+        let get_providing_power_source_type: GetProvidingPowerSourceType = iokit.symbol(c"IOPSGetProvidingPowerSourceType")?;
+        let release: Release = core_foundation.symbol(c"CFRelease")?;
+        let string_get_c_string: StringGetCString = core_foundation.symbol(c"CFStringGetCString")?;
+        let info = copy_power_sources_info();
         if info.is_null() {
             return None;
         }
-        let kind = IOPSGetProvidingPowerSourceType(info);
+        let kind = get_providing_power_source_type(info);
         let mut buf = [0 as c_char; 64];
         let on_batt = if !kind.is_null()
-            && CFStringGetCString(kind, buf.as_mut_ptr(), buf.len() as isize, K_CF_STRING_ENCODING_UTF8) != 0
+            && string_get_c_string(kind, buf.as_mut_ptr(), buf.len() as isize, K_CF_STRING_ENCODING_UTF8) != 0
         {
             Some(CStr::from_ptr(buf.as_ptr()).to_bytes() == b"Battery Power")
         } else {
             None
         };
-        CFRelease(info);
+        release(info);
         on_batt
     }
 }

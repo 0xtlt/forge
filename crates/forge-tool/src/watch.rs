@@ -507,18 +507,44 @@ mod fsevents {
 
     type Callback = extern "C" fn(stream: *const c_void, info: *mut c_void, count: usize, paths: *mut c_void, flags: *const u32, ids: *const u64);
 
-    #[link(name = "CoreServices", kind = "framework")]
-    unsafe extern "C" {
-        static kCFTypeArrayCallBacks: Opaque;
-        fn CFStringCreateWithBytes(allocator: *const c_void, bytes: *const u8, len: isize, encoding: u32, external: u8) -> *const c_void;
-        fn CFArrayCreate(allocator: *const c_void, values: *const *const c_void, count: isize, callbacks: *const Opaque) -> *const c_void;
-        fn CFRelease(object: *const c_void);
-        fn FSEventStreamCreate(allocator: *const c_void, callback: Callback, context: *const Context, paths: *const c_void, since: u64, latency: f64, flags: u32) -> *mut c_void;
-        fn FSEventStreamSetDispatchQueue(stream: *mut c_void, queue: *mut c_void);
-        fn FSEventStreamStart(stream: *mut c_void) -> u8;
-        fn FSEventStreamStop(stream: *mut c_void);
-        fn FSEventStreamInvalidate(stream: *mut c_void);
-        fn FSEventStreamRelease(stream: *mut c_void);
+    /// What the stream needs of CoreServices (FSEvents and the
+    /// CoreFoundation it re-exports), found when a stream is made: the
+    /// framework is not linked, so that the processes that never watch
+    /// (every rustc wrapper) do not load it at startup (see
+    /// `crate::framework`).
+    #[derive(Clone, Copy)]
+    struct Api {
+        type_array_callbacks: *const Opaque,
+        string_create_with_bytes: unsafe extern "C" fn(allocator: *const c_void, bytes: *const u8, len: isize, encoding: u32, external: u8) -> *const c_void,
+        array_create: unsafe extern "C" fn(allocator: *const c_void, values: *const *const c_void, count: isize, callbacks: *const Opaque) -> *const c_void,
+        release: unsafe extern "C" fn(object: *const c_void),
+        stream_create: unsafe extern "C" fn(allocator: *const c_void, callback: Callback, context: *const Context, paths: *const c_void, since: u64, latency: f64, flags: u32) -> *mut c_void,
+        stream_set_dispatch_queue: unsafe extern "C" fn(stream: *mut c_void, queue: *mut c_void),
+        stream_start: unsafe extern "C" fn(stream: *mut c_void) -> u8,
+        stream_stop: unsafe extern "C" fn(stream: *mut c_void),
+        stream_invalidate: unsafe extern "C" fn(stream: *mut c_void),
+        stream_release: unsafe extern "C" fn(stream: *mut c_void),
+    }
+
+    impl Api {
+        fn load() -> Option<Api> {
+            let lib = crate::framework::Framework::open(c"/System/Library/Frameworks/CoreServices.framework/CoreServices")?;
+            // SAFETY: each symbol with the type of its C declaration.
+            unsafe {
+                Some(Api {
+                    type_array_callbacks: lib.symbol(c"kCFTypeArrayCallBacks")?,
+                    string_create_with_bytes: lib.symbol(c"CFStringCreateWithBytes")?,
+                    array_create: lib.symbol(c"CFArrayCreate")?,
+                    release: lib.symbol(c"CFRelease")?,
+                    stream_create: lib.symbol(c"FSEventStreamCreate")?,
+                    stream_set_dispatch_queue: lib.symbol(c"FSEventStreamSetDispatchQueue")?,
+                    stream_start: lib.symbol(c"FSEventStreamStart")?,
+                    stream_stop: lib.symbol(c"FSEventStreamStop")?,
+                    stream_invalidate: lib.symbol(c"FSEventStreamInvalidate")?,
+                    stream_release: lib.symbol(c"FSEventStreamRelease")?,
+                })
+            }
+        }
     }
 
     unsafe extern "C" {
@@ -539,6 +565,7 @@ mod fsevents {
     }
 
     pub struct Stream {
+        api: Api,
         stream: *mut c_void,
         queue: *mut c_void,
         shared: Arc<Shared>,
@@ -579,18 +606,19 @@ mod fsevents {
     impl Stream {
         /// Watches the directories `dirs` and everything below them.
         pub fn new(dirs: &[PathBuf]) -> Option<Stream> {
+            let api = Api::load()?;
             let shared = Arc::new(Shared { woken: Mutex::new(false), wake: Condvar::new(), pruned: RwLock::new(Vec::new()) });
             // SAFETY: plain CoreFoundation calls; every object created here
             // is released, and the stream keeps what it needs.
             unsafe {
                 let strings: Vec<*const c_void> =
-                    dirs.iter().map(|dir| dir.as_os_str().as_bytes()).map(|bytes| CFStringCreateWithBytes(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize, UTF8, 0)).collect();
+                    dirs.iter().map(|dir| dir.as_os_str().as_bytes()).map(|bytes| (api.string_create_with_bytes)(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize, UTF8, 0)).collect();
                 if strings.iter().any(|s| s.is_null()) || strings.is_empty() {
-                    strings.iter().filter(|s| !s.is_null()).for_each(|&s| CFRelease(s));
+                    strings.iter().filter(|s| !s.is_null()).for_each(|&s| (api.release)(s));
                     return None;
                 }
-                let array = CFArrayCreate(std::ptr::null(), strings.as_ptr(), strings.len() as isize, &raw const kCFTypeArrayCallBacks);
-                strings.iter().for_each(|&s| CFRelease(s));
+                let array = (api.array_create)(std::ptr::null(), strings.as_ptr(), strings.len() as isize, api.type_array_callbacks);
+                strings.iter().for_each(|&s| (api.release)(s));
                 if array.is_null() {
                     return None;
                 }
@@ -599,20 +627,20 @@ mod fsevents {
                 // taken and given back through the context's callbacks.
                 let info = Arc::as_ptr(&shared) as *mut c_void;
                 let context = Context { version: 0, info, retain: Some(retain_shared), release: Some(release_shared), copy_description: std::ptr::null() };
-                let stream = FSEventStreamCreate(std::ptr::null(), on_events, &context, array, SINCE_NOW, 0.02, FLAGS);
-                CFRelease(array);
+                let stream = (api.stream_create)(std::ptr::null(), on_events, &context, array, SINCE_NOW, 0.02, FLAGS);
+                (api.release)(array);
                 if stream.is_null() {
                     return None;
                 }
                 let queue = dispatch_queue_create(c"forge.watch".as_ptr(), std::ptr::null());
-                FSEventStreamSetDispatchQueue(stream, queue);
-                if FSEventStreamStart(stream) == 0 {
-                    FSEventStreamInvalidate(stream);
-                    FSEventStreamRelease(stream);
+                (api.stream_set_dispatch_queue)(stream, queue);
+                if (api.stream_start)(stream) == 0 {
+                    (api.stream_invalidate)(stream);
+                    (api.stream_release)(stream);
                     dispatch_release(queue);
                     return None;
                 }
-                Some(Stream { stream, queue, shared })
+                Some(Stream { api, stream, queue, shared })
             }
         }
 
@@ -637,9 +665,9 @@ mod fsevents {
         fn drop(&mut self) {
             // SAFETY: the stream and its queue were created in `new`.
             unsafe {
-                FSEventStreamStop(self.stream);
-                FSEventStreamInvalidate(self.stream);
-                FSEventStreamRelease(self.stream);
+                (self.api.stream_stop)(self.stream);
+                (self.api.stream_invalidate)(self.stream);
+                (self.api.stream_release)(self.stream);
                 dispatch_release(self.queue);
             }
         }
