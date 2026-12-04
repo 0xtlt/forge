@@ -484,7 +484,10 @@ fn list_tests(binary: &Binary) -> Discovery {
         let asked = format!("`--list{}`", options.iter().map(|o| format!(" {o}")).collect::<String>());
         let mut cmd = binary.command();
         cmd.arg("--list").args(options);
-        let group = start(cmd, Capture::Apart).map_err(ProbeErr::Failed)?;
+        // A runner that cannot start: the binary is run as one test, which
+        // then fails with the reason instead of being left out. A missing
+        // binary is a discovery failure.
+        let group = start(cmd, Capture::Apart).map_err(|e| if binary.runner.is_empty() { ProbeErr::Failed(e) } else { ProbeErr::CustomHarness(e) })?;
         let ended = group.wait(Some(LIST_TIMEOUT), LIST_TIMEOUT, &mut |_| {});
         match ended.status {
             _ if ended.timed_out => Err(ProbeErr::Failed(format!("{asked} did not end in {}s", LIST_TIMEOUT.as_secs()))),
