@@ -313,3 +313,78 @@ fn setcc_zeroes_its_register_before_the_compare() {
     })).collect();
     run("setcc", &refs);
 }
+
+/// `sbb r32, 0` (`83 /3 00`).
+fn sbb0(f: &CompiledFunction) -> usize {
+    f.code.windows(3).filter(|w| w[0] == 0x83 && w[1] & 0xf8 == 0xd8 && w[2] == 0).count()
+}
+
+#[test]
+fn an_unsigned_three_way_compare_subtracts_the_carry() {
+    let mut funcs = Vec::new();
+    for (ty, gt, lt, carry) in [("i32", "ugt", "ult", true), ("i8", "ugt", "ult", true), ("i32", "sgt", "slt", false)] {
+        let ext = "sext.i64";
+        let src = if ty == "i8" {
+            format!(
+                "func @f(i64, i64) -> i64 export {{\nblock0(a: i64, b: i64):\n g = icmp {gt} a, b\n l = icmp {lt} a, b\n d = isub g, l\n r = {ext} d\n return r\n}}\n"
+            )
+        } else {
+            format!(
+                "func @f(i64, i64) -> i64 export {{\nblock0(a: i64, b: i64):\n g = icmp {gt} a, b\n l = icmp {lt} a, b\n x = uext.i32 g\n y = uext.i32 l\n d = isub x, y\n r = {ext} d\n return r\n}}\n"
+            )
+        };
+        let f = compile(&src);
+        assert_eq!(sbb0(&f), usize::from(carry), "{ty} {gt}: {:02x?}", f.code);
+        let want = |a: u64, b: u64| -> u64 {
+            let o = if carry { a.cmp(&b) } else { (a as i64).cmp(&(b as i64)) };
+            o as i64 as u64
+        };
+        funcs.push((f, Run::Values(operands().into_iter().map(|(a, b)| (a, b, want(a, b))).collect())));
+    }
+    let refs: Vec<_> = funcs.iter().map(|(f, r)| (f, match r {
+        Run::Values(v) => Run::Values(v.clone()),
+        Run::Buffer(b, r) => Run::Buffer(*b, *r),
+    })).collect();
+    run("three-way", &refs);
+}
+
+#[test]
+fn a_zero_extension_only_tested_tests_the_narrow_register() {
+    // (narrow type, compare, constant, the `movzx` goes, model)
+    type Model = fn(u64) -> bool;
+    let cases: [(&str, &str, u64, bool, Model); 7] = [
+        ("i8", "eq", 0, true, |x| x as u8 == 0),
+        ("i8", "ne", 0, true, |x| x as u8 != 0),
+        ("i8", "ult", 200, true, |x| (x as u8) < 200),
+        ("i8", "ugt", 0x7f, true, |x| x as u8 > 0x7f),
+        ("i16", "uge", 0x8000, true, |x| x as u16 >= 0x8000),
+        // Signed readers see SF and OF, which differ between the widths.
+        ("i8", "slt", 100, false, |x| ((x as u8) as i32) < 100),
+        ("i8", "sgt", 0, false, |x| ((x as u8) as i32) > 0),
+    ];
+    let mut funcs = Vec::new();
+    for (ty, cc, k, narrow, model) in cases {
+        let f = compile(&format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(a: i64, b: i64):\n x = trunc.{ty} a\n z = uext.i32 x\n k = iconst.i32 {k}\n \
+             c = icmp {cc} z, k\n brif c, block1, block2\nblock1:\n o = iconst.i64 11\n return o\nblock2:\n t = iconst.i64 22\n return t\n}}\n"
+        ));
+        let ext = count(&f.code, &[0x0f, 0xb6]) + count(&f.code, &[0x0f, 0xb7]);
+        assert_eq!(ext == 0, narrow, "{ty} {cc} {k}: {:02x?}", f.code);
+        let xs = [0u64, 1, 0x7f, 0x80, 0xff, 0x100, 0x7fff, 0x8000, 0xffff, 0x1_0000, 0xdead_beef_0000_ff00, 0xffff_ffff_ffff_ff80, u64::MAX, 0x1234_5678_9abc_de01];
+        let runs = xs.iter().map(|&x| (x, 0, if model(x) { 11 } else { 22 })).collect();
+        funcs.push((f, Run::Values(runs)));
+    }
+    // The extended value is also used: the `movzx` stays.
+    let f = compile(
+        "func @f(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n x = trunc.i8 a\n z = uext.i32 x\n k = iconst.i32 0\n \
+         c = icmp eq z, k\n brif c, block1, block2\nblock1:\n o = iconst.i64 11\n return o\nblock2:\n w = uext.i64 z\n return w\n}\n",
+    );
+    assert_eq!(movzx(&f), 1, "{:02x?}", f.code);
+    let runs = [0u64, 1, 0x100, 0xff, 0xdead_beef_0000_ff00].iter().map(|&x| (x, 0, if x as u8 == 0 { 11 } else { u64::from(x as u8) })).collect();
+    funcs.push((f, Run::Values(runs)));
+    let refs: Vec<_> = funcs.iter().map(|(f, r)| (f, match r {
+        Run::Values(v) => Run::Values(v.clone()),
+        Run::Buffer(b, r) => Run::Buffer(*b, *r),
+    })).collect();
+    run("narrow-test", &refs);
+}

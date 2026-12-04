@@ -388,7 +388,7 @@ fn cases() -> Vec<Case> {
     t.c(alui(Add, Q, false, r12, r12, -129), "add r12, -129");
     t.c(alui(Add, Q, false, rax, rcx, 16), "lea rax, [rcx + 16]");
     t.c(alui(Add, L, false, rax, r12, -4), "lea eax, [r12 - 4]");
-    t.c(alui(Add, Q, false, rdx, r13, 0), "lea rdx, [r13]");
+    t.c(alui(Add, Q, false, rdx, r13, 0), "mov rdx, r13");
     t.c(alui(Add, Q, false, rsi, rdi, 0x12345), "lea rsi, [rdi + 0x12345]");
     t.c(alui(Add, L, false, r9, rbx, -0x1000), "lea r9d, [rbx - 0x1000]");
     t.c(alui(Add, Q, true, rax, rcx, 16), "mov rax, rcx; add rax, 16");
@@ -613,11 +613,25 @@ fn cases() -> Vec<Case> {
     t.c(shi(ShOp::Shl, L, r15, rbx, 2), "lea r15d, [rbx*4]");
 
     // ---------------------------------------------------------------- Lea
+    // `[rsp]`, `[rbp]`, `[r12]`, `[r13]` take a SIB or a displacement byte:
+    // a `mov` of the base is shorter.
+    let base_only = |mem: AMode| match mem {
+        AMode::Base { base, disp: 0 } if hwn(base) & 7 >= 4 => Some(base),
+        _ => None,
+    };
     for (k, &(mem, text)) in ams.iter().enumerate() {
         let rd = gp(k + 3);
-        t.c(MInst::Lea { sz: Q, rd, mem }, format!("lea {}, {text}", q(rd)));
+        let asm = match base_only(mem) {
+            Some(b) if b != rd => format!("mov {}, {}", q(rd), q(b)),
+            _ => format!("lea {}, {text}", q(rd)),
+        };
+        t.c(MInst::Lea { sz: Q, rd, mem }, asm);
         let rd = gp(k + 8);
-        t.c(MInst::Lea { sz: L, rd, mem }, format!("lea {}, {text}", d(rd)));
+        let asm = match base_only(mem) {
+            Some(b) if b != rd => format!("mov {}, {}", d(rd), d(b)),
+            _ => format!("lea {}, {text}", d(rd)),
+        };
+        t.c(MInst::Lea { sz: L, rd, mem }, asm);
     }
 
     // ---------------------------------------------------------------- Ext

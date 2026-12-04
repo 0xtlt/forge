@@ -903,6 +903,10 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
             }
         }
     }
+    if peepholes() {
+        any |= three_way_sbb(lc, &infos, uses, dead);
+        any |= narrow_ext_tests(lc, &infos, uses, dead);
+    }
     if !lc.volatile_imm_store && peepholes() {
         any |= merge_zero_stores(lc, &infos, dead);
     }
@@ -926,8 +930,141 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
     forge_codegen::lines::compact_locs(&mut lc.inst_locs, dead, w);
 }
 
-/// `FORGE_X86_NO_PEEPHOLE=1` turns off [`merge_zero_stores`] and the zeroed
-/// `setcc` destination (see [`setcc_zero_first`]).
+/// `movzx r32, x8; test r32, r32` (or `cmp r32, imm` with an unsigned
+/// immediate of the narrow width) when nothing else reads `r32`: `test
+/// x8, x8` (`cmp x8, imm`). CF, ZF and PF agree between the widths; only
+/// readers of those are allowed (not SF or OF).
+fn narrow_ext_tests(lc: &mut LowerCtx, infos: &[CallInfo], uses: &mut [u32], dead: &mut [bool]) -> bool {
+    let mut any = false;
+    for mb in &lc.mblocks {
+        let (start, end) = (mb.start as usize, mb.end as usize);
+        for i in start..end {
+            if dead[i] {
+                continue;
+            }
+            let MInst::Ext { signed: false, from: from @ (Sz::B | Sz::W), to: Sz::L | Sz::Q, rd, rn } = lc.insts[i] else { continue };
+            let (Some(d), Some(_)) = (rd.as_vreg(), rn.as_vreg()) else { continue };
+            if !matches!(uses[d.index()], 1 | 2) {
+                continue;
+            }
+            // The user, in this block, before anything redefines `rn`.
+            let mut user = None;
+            for j in i + 1..end.min(i + 8) {
+                if dead[j] {
+                    continue;
+                }
+                let mut mi = lc.insts[j];
+                let mut reads = false;
+                let mut redef = false;
+                mi.visit_operands(infos, &mut |r, k| {
+                    reads |= *r == rd && k == OperandKind::Use;
+                    redef |= (*r == rn || *r == rd) && k != OperandKind::Use;
+                });
+                if reads {
+                    user = Some(j);
+                    break;
+                }
+                if redef {
+                    break;
+                }
+            }
+            let Some(j) = user else { continue };
+            let narrow = match lc.insts[j] {
+                MInst::Test { sz: Sz::L | Sz::Q, rn: a, rm: b } if a == rd && b == rd && uses[d.index()] == 2 => {
+                    MInst::Test { sz: from, rn, rm: rn }
+                }
+                MInst::CmpImm { sz: Sz::L | Sz::Q, rn: a, imm } if a == rd && uses[d.index()] == 1 && imm >= 0 && u64::from(imm as u32) < 1u64 << from.bits() => {
+                    MInst::CmpImm { sz: from, rn, imm }
+                }
+                _ => continue,
+            };
+            // Every reader of these flags, up to the next writer.
+            let mut ok = true;
+            for k in j + 1..end {
+                if dead[k] {
+                    continue;
+                }
+                let mi = lc.insts[k];
+                if mi.reads_flags() {
+                    ok &= match mi {
+                        MInst::Setcc { cc, .. } | MInst::Cmov { cc, .. } | MInst::CondBr { cc, .. } => {
+                            matches!(cc, Cc::B | Cc::Ae | Cc::E | Cc::Ne | Cc::Be | Cc::A | Cc::P | Cc::Np)
+                        }
+                        _ => false,
+                    };
+                }
+                if !ok || !mi.keeps_flags() {
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            lc.insts[j] = narrow;
+            dead[i] = true;
+            uses[d.index()] = 0;
+            any = true;
+        }
+    }
+    any
+}
+
+/// An unsigned three-way comparison, `(a > b) - (a < b)`: `seta r1;
+/// setb r2; sub r1, r2` is `seta r1; sbb r1, 0`, the carry of the
+/// comparison being `a < b` (`Ord::cmp` on unsigned integers).
+fn three_way_sbb(lc: &mut LowerCtx, infos: &[CallInfo], uses: &mut [u32], dead: &mut [bool]) -> bool {
+    let mut any = false;
+    for mb in &lc.mblocks {
+        let (start, end) = (mb.start as usize, mb.end as usize);
+        for i in start..end {
+            if dead[i] {
+                continue;
+            }
+            let MInst::Alu { op: AluOp::Sub, sz, flags: false, rd, rn, rm } = lc.insts[i] else { continue };
+            if rn == rm || rm.as_vreg().is_none_or(|v| uses[v.index()] != 1) {
+                continue;
+            }
+            // Back to `setb rm` and then `seta rn`, over instructions that
+            // keep the flags and leave both alone.
+            let mut below = None;
+            let mut ok = false;
+            for j in (start..i).rev() {
+                if dead[j] {
+                    continue;
+                }
+                let mut mi = lc.insts[j];
+                match (mi, below) {
+                    (MInst::Setcc { cc: Cc::B, rd: r }, None) if r == rm => below = Some(j),
+                    (MInst::Setcc { cc: Cc::A, rd: r }, Some(_)) if r == rn => {
+                        ok = true;
+                        break;
+                    }
+                    _ => {
+                        if !mi.keeps_flags() || (mi.reads_flags() && !matches!(mi, MInst::Setcc { .. })) {
+                            break;
+                        }
+                        let mut hit = false;
+                        mi.visit_operands(infos, &mut |r, k| hit |= k != OperandKind::Use && (*r == rn || *r == rm));
+                        if hit {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let (true, Some(j)) = (ok, below) {
+                dead[j] = true;
+                uses[rm.as_vreg().unwrap().index()] = 0;
+                lc.insts[i] = MInst::AluImm { op: AluOp::Sbb, sz, flags: false, rd, rn, imm: 0 };
+                any = true;
+            }
+        }
+    }
+    any
+}
+
+/// `FORGE_X86_NO_PEEPHOLE=1` turns off [`merge_zero_stores`], the zeroed
+/// `setcc` destination (see [`setcc_zero_first`]), [`three_way_sbb`] and
+/// [`narrow_ext_tests`].
 fn peepholes() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("FORGE_X86_NO_PEEPHOLE").is_ok_and(|v| !v.is_empty() && v != "0"))
@@ -1788,6 +1925,11 @@ impl Emitter<'_> {
         }
     }
     fn lea(&mut self, sz: Sz, d: u8, m: Mem) {
+        // `lea d, [b]` (4 bytes with rsp, r12 or r13 as base) is `mov d, b`.
+        if m.base != enc::NONE && m.base & 7 >= 4 && m.index == enc::NONE && m.disp == 0 && m.base != d {
+            self.mov_rr(if sz == Sz::Q { Sz::Q } else { Sz::L }, d, m.base);
+            return;
+        }
         enc::rm(self.code, 0, sz == Sz::Q, 0x8D, d, m, false);
     }
     /// 64-bit load / store of a GPR.

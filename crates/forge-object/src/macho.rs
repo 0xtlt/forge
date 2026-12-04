@@ -785,6 +785,45 @@ block0(v0: i64):
         assert_eq!(tables("a", 0xd63f0000, 4, false), "lGCC_except_table0");
     }
 
+    /// The same on x86-64, where each CGU is its own object: two objects
+    /// whose functions differ but whose call-site tables are equal define
+    /// one weak private atom of the same name, which ld64 coalesces; the
+    /// compact-unwind entry of each still points at it.
+    #[test]
+    fn x86_64_exception_tables_coalesce_across_objects() {
+        let m = forge_ir::parse::parse_module(IR).unwrap();
+        let triple = Triple::parse("x86_64-apple-darwin").unwrap();
+        let object = |name: &str, code: &[u8], pad: u32| {
+            let cf = CompiledFunction {
+                code: code.to_vec(),
+                align: 16,
+                unwind: UnwindInfo::CompactUnwind(0x0100_0000),
+                lsda: forge_codegen::build_lsda(&mut [forge_codegen::CallSite { start: 0, len: 1, pad, catch: false }], 8),
+                ..Default::default()
+            };
+            let funcs = [(m.decls.func_by_name(name).unwrap(), cf)];
+            write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical: true }).unwrap()
+        };
+        let table = |bytes: &[u8]| {
+            let obj = object::File::parse(bytes).unwrap();
+            let sec = obj.section_by_name("__gcc_except_tab").unwrap();
+            let syms: Vec<_> = obj.symbols().filter(|s| s.section_index() == Some(sec.index())).collect();
+            assert_eq!(syms.len(), 1);
+            assert!(syms[0].is_weak() && syms[0].scope() == SymbolScope::Linkage);
+            // The unwind entry's LSDA field is relocated against that atom.
+            let cu = obj.section_by_name("__compact_unwind").unwrap();
+            let lsda: Vec<_> = cu.relocations().filter(|(at, _)| at % 32 == 24).map(|(_, r)| r.target()).collect();
+            assert_eq!(lsda, [object::RelocationTarget::Symbol(syms[0].index())]);
+            (syms[0].name().unwrap().to_string(), sec.data().unwrap().to_vec())
+        };
+        let (a, ta) = table(&object("a", &[0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3], 4));
+        let (b, tb) = table(&object("d", &[0x55, 0x48, 0x89, 0xe5, 0x90, 0x5d, 0xc3], 4));
+        assert!(a.starts_with("l_forge.e."), "{a}");
+        assert_eq!((a.as_str(), ta.as_slice()), (b.as_str(), tb.as_slice()));
+        let (c, _) = table(&object("d", &[0x55, 0x48, 0x89, 0xe5, 0x90, 0x5d, 0xc3], 5));
+        assert_ne!(a, c);
+    }
+
     #[test]
     fn identical_code_folding() {
         let section_size = |obj: &object::File<'_>, name: &str| obj.section_by_name(name).unwrap().size();
