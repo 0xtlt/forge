@@ -1597,7 +1597,7 @@ struct OutputFile {
     rel: String,
     path: PathBuf,
     exec: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     modified: SystemTime,
 }
 
@@ -1620,7 +1620,7 @@ fn collect_outputs(inv: &Invocation<'_>, since: SystemTime, reported: &HashSet<S
                 let exec = std::os::unix::fs::PermissionsExt::mode(&md.permissions()) & 0o111 != 0;
                 #[cfg(windows)]
                 let exec = false;
-                out.push(OutputFile { rel, path, exec, #[cfg(windows)] modified });
+                out.push(OutputFile { rel, path, exec, #[cfg(any(windows, target_os = "linux"))] modified });
             }
         } else {
             return Err(io::Error::other("unsupported file type in rustc output"));
@@ -2696,13 +2696,14 @@ impl Unit<'_> {
     /// stores them.
     fn compile(&self, compiler: &[String], args: &[String], extra: &[String], mut why_not: Option<&'static str>) -> i32 {
         let started = SystemTime::now();
-        // NTFS can timestamp a new output just before SystemTime::now().
-        // Snapshot this unit's names so such outputs still reach the manifest.
-        #[cfg(windows)]
+        // NTFS and Linux coarse-clock filesystems (CLOCK_REALTIME_COARSE) can
+        // timestamp a new output just before SystemTime::now(). Snapshot this
+        // unit's names so such outputs still reach the manifest.
+        #[cfg(any(windows, target_os = "linux"))]
         let before = collect_outputs(self.inv, UNIX_EPOCH, &HashSet::new(), None).ok().map(|files| {
             files.into_iter().map(|file| (file.path, file.modified)).collect::<HashMap<_, _>>()
         });
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let before = None;
         let clock = Instant::now();
         let needle = memchr::memmem::Finder::new(self.paths.target_dir.as_bytes());
