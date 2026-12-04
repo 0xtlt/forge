@@ -49,6 +49,40 @@ enum LocalSrc {
     Pending(Inst),
 }
 
+/// An `i64` that the lowering handles as its two `i32` halves
+/// ([`LowerCx::plan_pairs`]).
+#[derive(Copy, Clone, Debug)]
+enum Pair {
+    /// A load whose result is only read as halves, each read in the
+    /// load's block with no memory write in between: each half is an
+    /// `i32.load` where it is read, and the `i64` is never loaded.
+    LoadAtUse,
+    /// A load whose result is only read as halves: `i32.load`s of the
+    /// halves that are read, into these locals (`u32::MAX`: not read).
+    LoadSplit { lo: u32, hi: u32 },
+    /// `zext(lo) | zext(hi) << 32`: its halves are these `i32` values.
+    /// With `split`, its stores are two `i32.store`s of the halves.
+    Pack { lo: Half, hi: Half, split: bool },
+}
+
+/// One half of a [`Pair::Pack`].
+#[derive(Copy, Clone, Debug)]
+enum Half {
+    /// A value of at most 32 bits, zero-extended.
+    Value(Value),
+    Const(u32),
+}
+
+/// What an instruction reads of a [`Pair`].
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum PairUse {
+    None,
+    /// `trunc` of the pair defined by this instruction: its low half.
+    Lo(Inst),
+    /// `trunc` of the pair shifted right by 32: its high half.
+    Hi(Inst),
+}
+
 /// A deferred chain longer than this is cut: the emission recurses once
 /// per link.
 const MAX_DEFER_DEPTH: u32 = 48;
@@ -107,6 +141,10 @@ struct LowerCx<'a> {
     /// Instruction index -> a deferred instruction (the others of `skip`
     /// are never emitted from their block).
     deferred: Vec<bool>,
+    /// Instruction index -> the pair its result is ([`Pair`]).
+    pairs: Vec<Option<Pair>>,
+    /// Instruction index -> the half of a pair it reads.
+    pair_use: Vec<PairUse>,
     /// Instruction index -> a deferred instruction whose result has
     /// several uses: emitted at the first, its local read by the others.
     multi_use: Vec<bool>,
@@ -163,6 +201,8 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         skip: vec![false; func.insts.len()],
         deferred: vec![false; func.insts.len()],
         multi_use: vec![false; func.insts.len()],
+        pairs: vec![None; func.insts.len()],
+        pair_use: vec![PairUse::None; func.insts.len()],
         ctl_ops: Vec::new(),
         ctl_targets: Vec::new(),
         zext: Vec::new(),
@@ -174,6 +214,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     cx.layout_frame()?;
     cx.assign_locals(entry);
     cx.plan_zext();
+    cx.plan_pairs();
     cx.plan_values();
 
     // Emit shadow stack prologue if frame_size > 0.
@@ -423,6 +464,226 @@ impl<'a> LowerCx<'a> {
         }
     }
 
+    /// Finds the `i64`s that are pairs of `i32`s on wasm32 (a Rust
+    /// `(ptr, len)` or a struct of two `u32`s, loaded, stored or passed
+    /// whole) and only read as halves: `trunc x` (the low half),
+    /// `trunc (x >> 32)` (the high half) and, for a packed one, stores.
+    /// Their halves are loaded, stored and read as `i32`s, without the
+    /// `i64.extend_i32_u` / `i64.shl` / `i64.or` / `i64.shr_u` /
+    /// `i32.wrap_i64` that build and take apart the `i64`.
+    fn plan_pairs(&mut self) {
+        let f = self.func;
+        let mut users: Vec<SmallVec<[Inst; 2]>> = vec![SmallVec::new(); f.values.len()];
+        let mut pos = vec![(u32::MAX, 0u32); f.insts.len()];
+        // Memory writes before each instruction of its block.
+        let mut writes_before = vec![0u32; f.insts.len()];
+        for (bi, &b) in f.layout.iter().enumerate() {
+            let mut w = 0u32;
+            for (k, &i) in f.block_insts(b).iter().enumerate() {
+                pos[i.index()] = (bi as u32, k as u32);
+                writes_before[i.index()] = w;
+                w += u32::from(matches!(
+                    *f.inst(i),
+                    InstData::Store { .. }
+                        | InstData::Call { .. }
+                        | InstData::CallIndirect { .. }
+                        | InstData::MemOp { .. }
+                        | InstData::AtomicStore { .. }
+                        | InstData::AtomicRmw { .. }
+                        | InstData::AtomicCas { .. }
+                ));
+                f.for_each_arg(i, |v| {
+                    let v = f.resolve(v);
+                    if !users[v.index()].contains(&i) {
+                        users[v.index()].push(i);
+                    }
+                });
+            }
+        }
+        let mut uses: Vec<u32> = users.iter().map(|u| u.len() as u32).collect();
+        let is_i64 = |v: Value| f.value_type(f.resolve(v)) == Type::I64;
+        let trunc32 = |i: Inst| matches!(*f.inst(i), InstData::Unary { op: UnaryOp::Trunc, ty: Type::I8 | Type::I16 | Type::I32, .. });
+        // `x >> 32` whose every user is a `trunc`.
+        let high_shift = |i: Inst, x: Value| match *f.inst(i) {
+            InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [a, c] } => {
+                f.resolve(a) == x
+                    && f.resolve(c) != x
+                    && f.iconst_value(f.resolve(c)) == Some(32)
+                    && !users[f.first_result(i).index()].is_empty()
+                    && users[f.first_result(i).index()].iter().all(|&t| trunc32(t))
+            }
+            _ => false,
+        };
+        // A value of at most 32 bits zero-extended to `i64`, as a half.
+        let half = |v: Value| -> Option<Half> {
+            let v = f.resolve(v);
+            match *f.value_inst_data(v)? {
+                InstData::Iconst { imm, .. } if (0..=i64::from(u32::MAX)).contains(&imm) => Some(Half::Const(imm as u32)),
+                InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg } if matches!(f.value_type(f.resolve(arg)), Type::I8 | Type::I16 | Type::I32) => {
+                    Some(Half::Value(f.resolve(arg)))
+                }
+                _ => None,
+            }
+        };
+        // A half shifted into the high 32 bits.
+        let high_half = |v: Value| -> Option<Half> {
+            match *f.value_inst_data(f.resolve(v))? {
+                InstData::Iconst { imm, .. } if imm as u64 & 0xFFFF_FFFF == 0 => Some(Half::Const((imm as u64 >> 32) as u32)),
+                InstData::Binary { op: BinaryOp::Ishl, args: [a, c] } if f.iconst_value(f.resolve(c)) == Some(32) => half(a),
+                _ => None,
+            }
+        };
+
+        let mut kill: Vec<Inst> = Vec::new();
+        for (_, i) in f.layout_insts() {
+            if f.num_results(i) != 1 {
+                continue;
+            }
+            let x = f.first_result(i);
+            if f.resolve(x) != x || !is_i64(x) || users[x.index()].is_empty() {
+                continue;
+            }
+            match *f.inst(i) {
+                InstData::Load { ty: Type::I64, flags, offset, .. } => {
+                    if flags.contains(MemFlags::VOLATILE) || offset.checked_add(4).is_none() {
+                        continue;
+                    }
+                    // Every user a half.
+                    let mut halves: SmallVec<[(Inst, bool); 4]> = SmallVec::new();
+                    let mut ok = true;
+                    for &u in &users[x.index()] {
+                        if trunc32(u) {
+                            halves.push((u, false));
+                        } else if high_shift(u, x) {
+                            halves.extend(users[f.first_result(u).index()].iter().map(|&t| (t, true)));
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let (bi, k) = pos[i.index()];
+                    let at_use = halves.iter().all(|&(t, _)| {
+                        let (tb, tk) = pos[t.index()];
+                        tb == bi && tk > k && writes_before[t.index()] == writes_before[i.index()]
+                    });
+                    // `writes_before[i]` counts the writes before the load;
+                    // none may sit between it and a half.
+                    let pair = if at_use {
+                        Pair::LoadAtUse
+                    } else {
+                        let lo = if halves.iter().any(|&(_, h)| !h) { self.alloc_local(ValType::I32) } else { u32::MAX };
+                        let hi = if halves.iter().any(|&(_, h)| h) { self.alloc_local(ValType::I32) } else { u32::MAX };
+                        Pair::LoadSplit { lo, hi }
+                    };
+                    self.pairs[i.index()] = Some(pair);
+                    for &(t, h) in &halves {
+                        self.pair_use[t.index()] = if h { PairUse::Hi(i) } else { PairUse::Lo(i) };
+                    }
+                    for &u in &users[x.index()] {
+                        if !trunc32(u) {
+                            self.skip[u.index()] = true;
+                        }
+                    }
+                    if at_use {
+                        self.skip[i.index()] = true;
+                    }
+                }
+                InstData::Binary { op: BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd, args: [a, b] } => {
+                    let parts = match (half(a), high_half(b)) {
+                        (Some(lo), Some(hi)) => Some((lo, hi, b)),
+                        _ => half(b).zip(high_half(a)).map(|(lo, hi)| (lo, hi, a)),
+                    };
+                    let Some((lo, hi, high)) = parts else { continue };
+                    // A split store writes the high half as an `i32`, which
+                    // only pays when the `i64` shift goes (a high half shared
+                    // with other pairs is cheaper or'ed in).
+                    let split = match f.value_inst_data(f.resolve(high)) {
+                        Some(InstData::Binary { op: BinaryOp::Ishl, .. }) => uses[f.resolve(high).index()] == 1,
+                        _ => true,
+                    };
+                    self.pairs[i.index()] = Some(Pair::Pack { lo, hi, split });
+                    // Halves read from their sources, stores split; the
+                    // `i64` is built only for its other users.
+                    let mut rest = 0u32;
+                    for &u in &users[x.index()] {
+                        if trunc32(u) {
+                            self.pair_use[u.index()] = PairUse::Lo(i);
+                        } else if high_shift(u, x) {
+                            for &t in &users[f.first_result(u).index()] {
+                                self.pair_use[t.index()] = PairUse::Hi(i);
+                            }
+                            self.skip[u.index()] = true;
+                        } else if split && matches!(*f.inst(u), InstData::Store { value, addr, .. } if f.resolve(value) == x && f.resolve(addr) != x) {
+                        } else {
+                            rest += 1;
+                        }
+                    }
+                    if rest == 0 {
+                        kill.push(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // What only the pairs that are never built read goes with them.
+        while let Some(i) = kill.pop() {
+            self.skip[i.index()] = true;
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                uses[v.index()] = uses[v.index()].saturating_sub(1);
+                if uses[v.index()] == 0
+                    && let Some(d) = f.value_inst(v)
+                    && !self.skip[d.index()]
+                    && matches!(*f.inst(d), InstData::Unary { op: UnaryOp::Uext, .. } | InstData::Binary { op: BinaryOp::Ishl, .. })
+                {
+                    kill.push(d);
+                }
+            });
+        }
+    }
+
+    /// Whether `inst` reads the halves of a pair in place of its operand
+    /// (which a result deferred to it would then never be emitted for).
+    fn reads_halves(&self, inst: Inst) -> bool {
+        self.pair_use[inst.index()] != PairUse::None
+            || matches!(*self.func.inst(inst), InstData::Store { value, offset, .. } if offset.checked_add(4).is_some() && self.packed(value).is_some())
+    }
+
+    /// A pair whose stores are split ([`Pair::Pack`]).
+    fn packed(&self, v: Value) -> Option<(Half, Half)> {
+        let d = self.func.value_inst(self.func.resolve(v))?;
+        match self.pairs[d.index()]? {
+            Pair::Pack { lo, hi, split: true } => Some((lo, hi)),
+            _ => None,
+        }
+    }
+
+    fn push_half(&mut self, h: Half) {
+        match h {
+            Half::Value(v) => self.push_zext_i32(v),
+            Half::Const(c) => self.emit_i32_const(c as i32),
+        }
+    }
+
+    /// The half of a pair that `inst` (a `trunc`) reads.
+    fn emit_pair_half(&mut self, inst: Inst, def: Inst, high: bool) -> Result<(), CodegenError> {
+        let dst = self.slot(self.func.first_result(inst)).lo;
+        match self.pairs[def.index()].expect("pair use without pair") {
+            Pair::LoadAtUse => {
+                let InstData::Load { flags, addr, offset, .. } = *self.func.inst(def) else { unreachable!() };
+                let off = self.push_mem_base(addr, offset + if high { 4 } else { 0 }, 4, flags);
+                self.emit_op(op::I32_LOAD);
+                self.emit_memarg(Self::natural_align_log2(Type::I32, flags), off);
+            }
+            Pair::LoadSplit { lo, hi } => self.emit_local_get(if high { hi } else { lo }),
+            Pair::Pack { lo, hi, .. } => self.push_half(if high { hi } else { lo }),
+        }
+        self.emit_local_set(dst);
+        Ok(())
+    }
+
     /// Decides which results never get a `local.set` where the IR defines
     /// them (`skip`): values written again at each use, single-use results
     /// emitted at their use, and unused ones.
@@ -540,7 +801,7 @@ impl<'a> LowerCx<'a> {
                         let u = user[v.index()] as usize;
                         // A user that is never emitted (an address folded
                         // into its memory accesses) does not read it.
-                        if self.skip[u] && !self.deferred[u] {
+                        if (self.skip[u] && !self.deferred[u]) || self.reads_halves(Inst::new(u)) {
                             continue;
                         }
                         let (ub, uk) = pos[u];
@@ -566,7 +827,7 @@ impl<'a> LowerCx<'a> {
                     // so the local is set before any other use reads it.
                     _ => {
                         let u = first_user[v.index()] as usize;
-                        if u == u32::MAX as usize || self.skip[u] || !self.straight_line_user(Inst::new(u)) {
+                        if u == u32::MAX as usize || self.skip[u] || self.reads_halves(Inst::new(u)) || !self.straight_line_user(Inst::new(u)) {
                             continue;
                         }
                         let uk = pos[u].1 as usize;
@@ -642,6 +903,9 @@ impl<'a> LowerCx<'a> {
     /// load, memory.
     fn deferrable(&self, inst: Inst) -> Option<bool> {
         let f = self.func;
+        if let PairUse::Lo(p) | PairUse::Hi(p) = self.pair_use[inst.index()] {
+            return Some(matches!(self.pairs[p.index()], Some(Pair::LoadAtUse)));
+        }
         if f.num_results(inst) != 1 {
             return None;
         }
@@ -1579,6 +1843,11 @@ impl<'a> LowerCx<'a> {
     }
 
     fn emit_inst(&mut self, inst: Inst) -> Result<(), CodegenError> {
+        match self.pair_use[inst.index()] {
+            PairUse::Lo(p) => return self.emit_pair_half(inst, p, false),
+            PairUse::Hi(p) => return self.emit_pair_half(inst, p, true),
+            PairUse::None => {}
+        }
         match *self.func.inst(inst) {
             InstData::Iconst { ty, imm } => {
                 let dst = self.slot(self.func.first_result(inst));
@@ -1672,9 +1941,30 @@ impl<'a> LowerCx<'a> {
                     self.emit_local_set(dst.lo);
                 }
             }
+            InstData::Load { flags, addr, offset, .. } if let Some(Pair::LoadSplit { lo, hi }) = self.pairs[inst.index()] => {
+                let align = Self::natural_align_log2(Type::I32, flags);
+                for (local, at) in [(lo, offset), (hi, offset + 4)] {
+                    if local != u32::MAX {
+                        let off = self.push_mem_base(addr, at, 4, flags);
+                        self.emit_op(op::I32_LOAD);
+                        self.emit_memarg(align, off);
+                        self.emit_local_set(local);
+                    }
+                }
+            }
             InstData::Load { ty, flags, addr, offset } => {
                 let res = self.func.first_result(inst);
                 self.emit_load(ty, flags, addr, offset, res)?;
+            }
+            InstData::Store { flags, value, addr, offset } if let Some((lo, hi)) = self.packed(value) && offset.checked_add(4).is_some() => {
+                // Two `i32` stores of the halves of a pair.
+                let align = Self::natural_align_log2(Type::I32, flags);
+                for (h, at) in [(lo, offset), (hi, offset + 4)] {
+                    let off = self.push_mem_base(addr, at, 4, flags);
+                    self.push_half(h);
+                    self.emit_op(op::I32_STORE);
+                    self.emit_memarg(align, off);
+                }
             }
             InstData::Store { flags, value, addr, offset } => {
                 self.emit_store(flags, value, addr, offset)?;
