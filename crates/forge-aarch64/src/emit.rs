@@ -3559,6 +3559,9 @@ fn place_edge_blocks(
     }
     if repair {
         moved |= repair_fallthroughs(lc, forward, edits, selects, live[0], &index_of, &fixed, &owner, &mut next, &mut prev);
+        if call_sinking() {
+            moved |= sink_call_blocks(lc, forward, live[0], &fixed, &owner, &mut next, &mut prev);
+        }
     }
     if moved {
         let mut at = live[0] as u32;
@@ -3574,6 +3577,107 @@ fn place_edge_blocks(
 fn fallthrough_repair() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var_os("FORGE_NO_FALLTHROUGH_REPAIR").is_none())
+}
+
+/// `FORGE_NO_CALL_SINKING=1`: no `sink_call_blocks`.
+fn call_sinking() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("FORGE_NO_CALL_SINKING").is_none())
+}
+
+/// In a loop, a block that makes a call on one side of a branch and then
+/// rejoins the block after it goes to the end of the function:
+///
+/// ```text
+///     X:  b.ne J                 X:  b.eq C
+///     C:  mov x0, x21            J:  ...
+///         bl grow_one                b.ne X
+///     J:  ...             =>         ...
+///         b.ne X                 C:  mov x0, x21
+///                                    bl grow_one
+///                                    b J
+/// ```
+/// Only when the call is on the side where two values are equal (or one is
+/// zero), which is the rare one: `len == capacity` in `Vec::push`, but not
+/// the `Some` of `if let Some(b) = x { drop(b) }`. The path that skips the
+/// call (`Vec::push` with room left) then runs one taken branch per turn
+/// of the loop instead of two; the path through the call, which already
+/// takes two for `bl` and `ret`, gets one more and the function one `b`.
+/// `X`, `C` and `J` are hot main blocks of one innermost loop, `C` is no
+/// landing pad or table target.
+fn sink_call_blocks(
+    lc: &LowerCtx,
+    forward: &[u32],
+    entry: usize,
+    fixed: &[bool],
+    owner: &[u32],
+    next: &mut [u32],
+    prev: &mut [u32],
+) -> bool {
+    if lc.loop_of.is_empty() {
+        return false;
+    }
+    let main = lc.order.len() as u32;
+    let id = |li: u32| lc.mblocks[li as usize].id;
+    let cold = |li: u32| lc.cold_ids.get(id(li) as usize).copied().unwrap_or(false);
+    let last = |li: u32| {
+        let mb = &lc.mblocks[li as usize];
+        (mb.end > mb.start).then(|| lc.insts[mb.end as usize - 1])
+    };
+    let loop_of = |li: u32| lc.loop_of.get(owner[li as usize] as usize).copied().unwrap_or(NONE);
+    let calls = |li: u32| {
+        let mb = &lc.mblocks[li as usize];
+        lc.insts[mb.start as usize..mb.end as usize].iter().any(|mi| matches!(mi, MInst::Call { .. } | MInst::CallInd { .. }))
+    };
+    let mut tail = entry as u32;
+    while next[tail as usize] != NONE {
+        tail = next[tail as usize];
+    }
+    let mut moved = false;
+    let mut x = entry as u32;
+    while x != NONE {
+        let c = next[x as usize];
+        if c == NONE {
+            break;
+        }
+        let j = next[c as usize];
+        let sink = j != NONE
+            && id(x) < main
+            && id(c) < main
+            && id(j) < main
+            && !fixed[id(c) as usize]
+            && !cold(x)
+            && !cold(c)
+            && !cold(j)
+            && loop_of(x) != NONE
+            && loop_of(c) == loop_of(x)
+            && loop_of(j) == loop_of(x)
+            && match last(x) {
+                Some(MInst::CondBr { kind, taken, not_taken }) => {
+                    let (t, n) = (forward[taken as usize], forward[not_taken as usize]);
+                    let equal = |k| matches!(k, CondBrKind::Cond(Cond::Eq) | CondBrKind::Zero(..));
+                    (t == id(c) && n == id(j) && equal(kind)) || (t == id(j) && n == id(c) && equal(kind.invert()))
+                }
+                _ => false,
+            }
+            && match last(c) {
+                Some(MInst::Jump { target }) | Some(MInst::Invoke { normal: target, noreturn: false, .. }) => forward[target as usize] == id(j),
+                _ => false,
+            }
+            && calls(c);
+        if !sink {
+            x = c;
+            continue;
+        }
+        next[x as usize] = j;
+        prev[j as usize] = x;
+        (prev[c as usize], next[c as usize]) = (tail, NONE);
+        next[tail as usize] = c;
+        tail = c;
+        moved = true;
+        x = j;
+    }
+    moved
 }
 
 /// Move a hot block right after a hot block that jumps to it, when the
@@ -6792,6 +6896,66 @@ mod post_alloc_tests {
         assert_eq!(place(&lc, &all), [0, 1, 4, 2, 3]);
         lc.loop_of = vec![NONE, NONE, 0, 0];
         assert_eq!(place(&lc, &all), [0, 1, 4, 2, 3]);
+    }
+
+    #[test]
+    fn calls_on_the_equal_side_of_a_loop_branch_go_out_of_line() {
+        let jump = |target| MInst::Jump { target };
+        let mov = MInst::Mov { rd: xr(1), rm: xr(2) };
+        let call = MInst::Call { target: RelocTarget::LibCall(forge_codegen::LibCall::Memcpy), info: 0 };
+        let ret = MInst::Ret { info: 0 };
+        // Main blocks: E (entry), X (the test), C (the call), J (the join
+        // and latch), R (the return); X, C and J form a loop.
+        let build = |kind: CondBrKind, taken: u32, not_taken: u32, c: &[MInst]| {
+            let blocks: [&[MInst]; 5] = [
+                &[jump(1)],
+                &[mov, MInst::CondBr { kind, taken, not_taken }],
+                c,
+                &[mov, MInst::CondBr { kind: CondBrKind::Zero(xr(3), Size::X), taken: 4, not_taken: 1 }],
+                &[ret],
+            ];
+            let mut lc = LowerCtx::default();
+            for (id, insts) in blocks.iter().enumerate() {
+                let start = lc.insts.len() as u32;
+                lc.insts.extend_from_slice(insts);
+                lc.mblocks.push(MBlock { id: id as u32, start, end: lc.insts.len() as u32, ..Default::default() });
+            }
+            lc.order = (0..5).map(forge_ir::Block::new).collect();
+            lc.num_mblock_ids = 5;
+            lc.loop_parent = vec![NONE];
+            lc.loop_of = vec![NONE, 0, 0, 0, NONE];
+            lc
+        };
+        let place = |lc: &LowerCtx| {
+            let mut live: Vec<usize> = (0..5).collect();
+            place_edge_blocks(lc, &[0, 1, 2, 3, 4], &[], &[], &mut live, true);
+            live.iter().map(|&li| lc.mblocks[li].id).collect::<Vec<_>>()
+        };
+        let zero = CondBrKind::Zero(xr(0), Size::X);
+        let eq = CondBrKind::Cond(Cond::Eq);
+        let c = [mov, call, jump(3)];
+        let sunk = [0, 1, 3, 4, 2];
+        let kept = [0, 1, 2, 3, 4];
+        // The call when x0 is zero, or when the flags say equal, either way
+        // round.
+        assert_eq!(place(&build(zero, 2, 3, &c)), sunk);
+        assert_eq!(place(&build(zero.invert(), 3, 2, &c)), sunk);
+        assert_eq!(place(&build(eq, 2, 3, &c)), sunk);
+        // The call on the side that is not equal, or not a call.
+        assert_eq!(place(&build(zero, 3, 2, &c)), kept);
+        assert_eq!(place(&build(CondBrKind::Cond(Cond::Lo), 2, 3, &c)), kept);
+        assert_eq!(place(&build(zero, 2, 3, &[mov, mov, jump(3)])), kept);
+        // Not in a loop, or cold, or a landing pad.
+        let mut lc = build(zero, 2, 3, &c);
+        lc.loop_of = vec![NONE; 5];
+        assert_eq!(place(&lc), kept);
+        let mut lc = build(zero, 2, 3, &c);
+        lc.cold_ids = vec![false, false, true, false, false];
+        assert_eq!(place(&lc), kept);
+        let mut lc = build(zero, 2, 3, &c);
+        lc.insts.push(MInst::Invoke { normal: 4, pad: 2, noreturn: false, catch: false });
+        lc.mblocks[4].end += 1;
+        assert_eq!(place(&lc), kept);
     }
 
     #[test]
