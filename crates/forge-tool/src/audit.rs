@@ -561,6 +561,9 @@ struct Spdx {
     normalized: Option<String>,
 }
 
+/// Deepest parenthesis nesting [`parse_spdx`] accepts.
+const MAX_SPDX_DEPTH: usize = 64;
+
 /// Parses an SPDX license expression (SPDX 2.3 annex D): license ids,
 /// `LicenseRef-`s, `+`, `WITH` exceptions, `AND`, `OR` and parentheses,
 /// with the legacy `/` separator read as `OR`. Each token is checked, so a
@@ -570,6 +573,20 @@ fn parse_spdx(expr: &str) -> Option<Spdx> {
     let tokens: Vec<&str> = spaced.split_whitespace().collect();
     if tokens.is_empty() {
         return None;
+    }
+    // The parser recurses once per `(`: a crafted `license` field of
+    // thousands of parentheses in some dependency's manifest would
+    // overflow the stack. Real expressions nest two or three deep.
+    let mut depth = 0usize;
+    for &t in &tokens {
+        depth = match t {
+            "(" => depth + 1,
+            ")" => depth.saturating_sub(1),
+            _ => depth,
+        };
+        if depth > MAX_SPDX_DEPTH {
+            return None;
+        }
     }
     let is_op = |w: &str| ["AND", "OR", "WITH"].iter().any(|op| w.eq_ignore_ascii_case(op));
     // (kind, normalized text, is an `OR` list: parenthesized inside `AND`)
@@ -1563,5 +1580,49 @@ A bug in `insert_many` ...
         assert_eq!(rels.iter().filter(|r| r["relationshipType"] == "DEPENDS_ON").count(), 2);
         assert!(rels.iter().all(|r| r["spdxElementId"] == "SPDXRef-DOCUMENT" || ids.contains(r["spdxElementId"].as_str().unwrap())));
         assert!(rels.iter().all(|r| ids.contains(r["relatedSpdxElement"].as_str().unwrap())));
+    }
+
+    #[test]
+    fn lockfiles_advisories_and_licenses_survive_adversarial_input() {
+        use crate::fuzz::{adversarial, no_panic};
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        for (k, seed) in [LOCK_V4, LOCK_V1].iter().enumerate() {
+            for input in adversarial(seed.as_bytes(), 1500, 0x10c + k as u64) {
+                if let Ok(l) = no_panic("parse_lockfile", &input, || parse_lockfile(&text(&input))) {
+                    no_panic("Lockfile::edges", &input, || {
+                        let edges = l.edges();
+                        (0..l.packages.len()).for_each(|i| drop(l.path_to_root(i, &edges)));
+                    });
+                }
+            }
+        }
+        for input in adversarial(ADVISORY.as_bytes(), 1500, 0xad5) {
+            let t = text(&input);
+            let _ = no_panic("parse_advisory", &input, || (parse_advisory(&t, true), parse_advisory(&t, false)));
+        }
+        for (k, seed) in ["MIT OR (Apache-2.0 WITH LLVM-exception AND GPL-2.0+)", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H", ">= 1.2.3, < 2 || ^0.4.0-alpha.1+b"]
+            .iter()
+            .enumerate()
+        {
+            for input in adversarial(seed.as_bytes(), 1500, 0x5bd + k as u64) {
+                let t = text(&input);
+                no_panic("license/cvss/semver", &input, || {
+                    (classify_license(&t), spdx_expression(&t), cvss3_score(&t), VersionReq::parse(&t), Version::parse(&t))
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn deeply_nested_documents_fail_cleanly() {
+        // One stack frame per `(` used to overflow on a crafted `license`.
+        let deep = format!("{}MIT{}", "(".repeat(200_000), ")".repeat(200_000));
+        assert_eq!(classify_license(&deep), None);
+        assert_eq!(classify_license(&format!("{}MIT{}", "(".repeat(MAX_SPDX_DEPTH), ")".repeat(MAX_SPDX_DEPTH))), Some(LicenseKind::Permissive));
+        // TOML nesting is bounded by the parser itself.
+        for doc in [format!("a = {}{}", "[".repeat(100_000), "]".repeat(100_000)), format!("a = {}", "{ b = ".repeat(100_000)), "[[package]]\n".repeat(100_000)] {
+            let _ = parse_lockfile(&doc);
+            let _ = parse_advisory(&doc, false);
+        }
     }
 }

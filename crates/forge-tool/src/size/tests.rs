@@ -612,3 +612,65 @@ fn sizes_do_not_overflow() {
     assert_eq!(r.code_total(), u64::MAX);
     let _ = render(&r, &View { sections: true, crates: true, functions: true, top: 1 });
 }
+
+/// A fat (universal) Mach-O wrapping `thin` (cputype arm64) at offset 4096.
+fn fat_of(thin: &[u8]) -> Vec<u8> {
+    let mut f = vec![0u8; 4096];
+    f[..4].copy_from_slice(&0xcafe_babe_u32.to_be_bytes());
+    f[4..8].copy_from_slice(&1u32.to_be_bytes());
+    for (k, x) in [0x0100_000c_u32, 0, 4096, thin.len() as u32, 12].into_iter().enumerate() {
+        f[8 + 4 * k..12 + 4 * k].copy_from_slice(&x.to_be_bytes());
+    }
+    f.extend_from_slice(thin);
+    f
+}
+
+#[test]
+fn binaries_survive_adversarial_input() {
+    use crate::fuzz::{adversarial, no_panic};
+    let macho = object("aarch64-apple-darwin");
+    let mut seeds = vec![
+        object("x86_64-unknown-linux-gnu"),
+        object("aarch64-unknown-linux-gnu"),
+        object("x86_64-apple-darwin"),
+        fat_of(&macho),
+        macho,
+        object("wasm32-unknown-unknown"),
+    ];
+    let triple = forge::Triple::parse("x86_64-pc-windows-msvc").unwrap();
+    let isa = forge_x86_64::isa(triple);
+    let mut m = module();
+    forge::optimize_module(&mut m, forge::OptLevel::O0);
+    let (funcs, _) = forge::compile_functions(&*isa, &m, 1).unwrap();
+    seeds.push(forge::codegen_object(&*isa, &m, &funcs));
+    for (k, seed) in seeds.iter().enumerate() {
+        assert!(parse(seed).is_ok(), "seed {k}");
+        for input in adversarial(seed, 1500, 0xb1f + k as u64) {
+            if let Ok(bin) = no_panic("size::binfmt::parse", &input, || parse(&input)) {
+                no_panic("size::Report::of", &input, || Report::of("fuzz", &bin));
+            }
+        }
+    }
+}
+
+#[test]
+fn huge_counts_and_offsets_are_refused() {
+    use crate::fuzz::no_panic;
+    // Headers alone, claiming u32::MAX sections / commands / symbols.
+    let mut elf = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0".to_vec();
+    elf.resize(64, 0xff);
+    let mut macho = 0xfeed_facf_u32.to_le_bytes().to_vec();
+    macho.resize(32, 0xff);
+    let mut fat = 0xcafe_babe_u32.to_be_bytes().to_vec();
+    fat.extend_from_slice(&[0x7f, 0xff, 0xff, 0xff]);
+    let mut coff = vec![0x64, 0x86, 0xff, 0xff];
+    coff.resize(20, 0xff);
+    let mut pe = b"MZ".to_vec();
+    pe.resize(0x40, 0);
+    pe[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut wasm = b"\0asm\x01\0\0\0\x00".to_vec();
+    wasm.extend_from_slice(&[0xff; 10]);
+    for input in [elf, macho, fat, coff, pe, wasm] {
+        assert!(no_panic("size::binfmt::parse", &input, || parse(&input)).is_err(), "{input:02x?}");
+    }
+}
