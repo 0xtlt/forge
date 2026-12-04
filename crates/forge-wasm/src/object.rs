@@ -87,15 +87,24 @@ pub struct Folding<'a> {
 
 /// The WebAssembly function type of each entry of `funcs`, as a small
 /// integer: two functions with the same code fold only when their types
-/// are the same (the body does not encode its own type).
+/// are the same (the body does not encode its own type). For local
+/// multi-value functions, the IR return types are included too so two
+/// functions with different `sret` store layouts (e.g. `(i8, i8)` vs
+/// `(i32, i32)`) never share an `sret` thunk.
 pub fn func_type_tags(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)]) -> Result<Vec<u32>, String> {
-    let mut map: FxHashMap<WasmFuncType, u32> = FxHashMap::default();
+    let mut map: FxHashMap<(WasmFuncType, Vec<forge_ir::Type>), u32> = FxHashMap::default();
     funcs
         .iter()
         .map(|(fid, _)| {
-            let ty = lower_decl_sig(decls.func(*fid)).map_err(|e| e.to_string())?.wasm_type;
+            let decl = decls.func(*fid);
+            let ty = lower_decl_sig(decl).map_err(|e| e.to_string())?.wasm_type;
+            let sret_returns = if multivalue_returns(decl) {
+                decl.sig.returns.iter().map(|p| p.ty).collect()
+            } else {
+                Vec::new()
+            };
             let n = map.len() as u32;
-            Ok(*map.entry(ty).or_insert(n))
+            Ok(*map.entry((ty, sret_returns)).or_insert(n))
         })
         .collect()
 }

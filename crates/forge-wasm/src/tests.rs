@@ -2327,3 +2327,36 @@ block0(p: i32, a: i32, b: i32):
     // no `local.set` at all.
     assert!(!code.contains(&0x21), "{code:02x?}");
 }
+
+#[test]
+fn func_type_tags_distinguish_multivalue_sret_layouts() {
+    let ir = r#"
+func @a(i8, i8) -> i8, i8 local {
+block0(x: i8, y: i8):
+  return x, y
+}
+func @b(i32, i32) -> i32, i32 local {
+block0(x: i32, y: i32):
+  return x, y
+}
+"#;
+    let mut m = forge_ir::parse::parse_module(ir).unwrap();
+    m.decls.ptr_32 = true;
+    let isa = crate::isa(Triple::parse("wasm32-unknown-unknown").unwrap());
+    let mut cx = CodegenContext::default();
+    let funcs: Vec<_> = m
+        .decls
+        .funcs
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let fid = forge_ir::FuncId::new(i);
+            let f = m.bodies[i].as_mut().unwrap();
+            f.ptr_32 = true;
+            (fid, isa.compile_function(&m.decls, f, &mut cx).unwrap())
+        })
+        .collect();
+    let tags = crate::object::func_type_tags(&m.decls, &funcs).unwrap();
+    assert_eq!(tags.len(), 2);
+    assert_ne!(tags[0], tags[1], "different sret layouts must never share an ICF tag");
+}
