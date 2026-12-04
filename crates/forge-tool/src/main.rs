@@ -11,6 +11,8 @@
 //! forge du [DIR]                     # real disk use of a target dir
 //! forge setup [--backend PATH]       # install plugin + binary in ~/.forge
 //! forge doctor                       # check that installation
+//! forge docker init | build          # Dockerfile with cached dependency layers
+//! forge docker prepare | cook        # its two steps (recipe.json, then dependencies)
 //! ```
 //!
 //! Forge IR tools (like llc/opt):
@@ -23,6 +25,7 @@
 //! forge gen     out.fir [N]          # synthetic benchmark module (N functions)
 //! ```
 
+mod docker;
 mod doctor;
 mod front;
 mod install;
@@ -73,7 +76,13 @@ fn usage() -> ExitCode {
          \x20 forge du [DIR]                     real disk use of a target dir\n\
          \x20 forge worktree seed [FROM] [--force]   clone another worktree's dependencies into target\n\
          \x20 forge setup [--backend PATH]       install the plugin and forge under ~/.forge\n\
-         \x20 forge doctor                       check the installation (exits with 1 if it is broken)\n\n\
+         \x20 forge doctor                       check the installation (exits with 1 if it is broken)\n\
+         \x20 forge docker init [--target musl|gnu|T] [--base scratch|distroless|alpine|debian] [--bin N]\n\
+         \x20                  [--port P] [--output PATH] [--force]   multi-stage Dockerfile + .dockerignore\n\
+         \x20 forge docker build [-t TAG] [-f FILE] [--platform P] [--forge-src DIR] [CONTEXT] [-- docker args]\n\
+         \x20 forge docker prepare [--recipe-path recipe.json]   the manifests and lockfile, no sources\n\
+         \x20 forge docker cook [--recipe-path recipe.json] [--release] [--target T] [build args]\n\
+         \x20                  compile the recipe's dependencies only\n\n\
          environment: FORGE_STORE (default ~/.forge/store), FORGE_HOME, FORGE_BACKEND, FORGE_THREADS,\n\
          \x20 FORGE_JOBS (cargo's -j), FORGE_CODEGEN_THREADS (per rustc), FORGE_SCHEDULER=0 (do not\n\
          \x20 share the CPU budget with the other builds of the machine),\n\
@@ -448,6 +457,7 @@ fn main() -> ExitCode {
         Some("worktree") => return child_exit_code(worktree::cmd(&argv[1..])),
         Some("du") => return child_exit_code(front::du_cmd(&argv[1..])),
         Some("doctor") => return child_exit_code(doctor::run(&argv[1..])),
+        Some("docker") => return child_exit_code(docker::cmd(&argv[1..])),
         Some("setup") => return child_exit_code(front::setup_cmd(&argv[1..])),
         Some(_) => return child_exit_code(front::cargo(&argv)),
     }

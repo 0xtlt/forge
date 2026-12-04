@@ -198,6 +198,7 @@ forge store status                # size, units, space saved
 forge store gc [--older-than DAYS] [--max-size 5G] [--all]
 forge du                          # what ./target really costs on disk
 forge worktree seed [FROM]        # start a git worktree with the dependencies built in another
+forge docker init && forge docker build   # cached Docker builds, see "Docker images"
 ```
 
 `forge`'s own flags: `--llvm` (compile with LLVM), `--no-store`,
@@ -213,6 +214,56 @@ was not stored), `FORGE_KEY_TRACE=<dir>` (what went into each key),
 "Workspace crates in several checkouts"),
 `FORGE_NO_PROBE_CACHE=1` (cargo's questions to rustc, `-vV` and
 `--print=cfg`, go to rustc every time instead of `$FORGE_HOME/cache`).
+
+### Docker images
+
+Two commands give a project a multi-stage Dockerfile whose dependency layer
+stays cached until a manifest or `Cargo.lock` changes:
+
+```sh
+forge docker init                 # Dockerfile + .dockerignore (static musl, distroless, non-root)
+forge docker build                # docker build with BuildKit (DOCKER_BUILDKIT=1), tagged <package>:latest
+```
+
+`forge docker init` options: `--target musl|gnu|TRIPLE` (`musl`, the
+default, is a static executable for the image's architecture, linked with
+`rust-lld`), `--base scratch|distroless|alpine|debian`, `--bin NAME` (found
+when the workspace has one binary, or from `default-run`), `--port PORT`
+(`EXPOSE`), `--output PATH`, `--force`. `forge docker build [-t TAG] [-f
+FILE] [--platform P] [--forge-src DIR] [CONTEXT] [-- <docker build args>]`.
+
+The image builds Forge from `FORGE_SRC` (a build argument, default
+`https://github.com/0xtlt/forge.git#main`). From a private repository, pass
+a token: `forge docker build -- --secret id=GIT_AUTH_TOKEN,env=GITHUB_TOKEN`.
+`--forge-src DIR` builds it from a local checkout instead (a clean one: its
+`target/` would be sent to Docker too).
+
+The Dockerfile's stages, as `cargo-chef` splits them:
+
+1. **forge-src**, **forge**: build the Forge backend and `forge` with
+   `FORGE_TOOLCHAIN`, once (a layer, and a cache mount for its `target/`).
+2. **planner**: `forge docker prepare` writes `recipe.json`: the manifests,
+   `Cargo.lock`, `.cargo/config.toml`, `rust-toolchain.toml`, and the path of
+   every target (libraries, proc-macros, binaries, examples, tests, benches,
+   build scripts) of every member and path dependency. Never a source
+   file's content: editing `src/main.rs` gives the same bytes, so Docker
+   keeps the next layer.
+3. **builder**: `forge docker cook --release` writes the workspace again from
+   the recipe with empty sources, builds it, then removes the stubs and what
+   was compiled from them. Only the dependencies stay, in `target/` (the
+   layer) and in the store, a BuildKit cache mount
+   (`--mount=type=cache,id=forge-store,target=/root/.forge/store`, next to
+   cargo's registry and git caches) that survives a lockfile change. Then
+   `COPY . .` and `forge build --release` compile the workspace's crates, and
+   only those, whatever the modification times of the copied files.
+4. **runtime**: the stripped executable alone, as a non-root user, on
+   `scratch`, `distroless` (`static` for musl, `cc` for glibc), `alpine` or
+   `debian:bookworm-slim`.
+
+`forge docker cook` takes `forge build`'s selection flags (`--target`,
+`--bin`, `-p`, `--features`, `--all-features`, `--no-default-features`,
+`--profile`, `--locked`, `--offline`, `--llvm`, ...) and `--no-build` (write
+the skeleton only). It never replaces a file that already exists.
 
 ### Power and CPU use
 
