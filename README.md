@@ -1967,28 +1967,45 @@ linkage name, address range, declaration line). Mach-O objects carry them
 in `__DWARF` (the linker's debug map and `dsymutil` do the rest); ELF
 objects in `.debug_*` sections.
 
-* Panic backtraces show file:line of Forge-compiled frames, and
-  `b file.rs:N` resolves in lldb.
-* A row starts at each call and at each block but the entry (aarch64; on
-  x86-64 at each call): a frame has the exact line of its call, and code
-  between two rows has the line of the row before it. A statement from a
-  macro expansion has the line of the macro's use.
-* Locations are per IR instruction (`Function::locs`) and best effort
-  through the optimizer: instructions it creates or inlines have none.
+* Panic backtraces show file:line:column of Forge-compiled frames, the
+  positions rustc gives LLVM, and `b file.rs:N` resolves in lldb.
+* A row starts wherever the location changes, on both backends: at each
+  machine instruction whose IR instruction has another line or column
+  than the one before it, and at the start of each block (blocks are
+  laid out after they are lowered). A function's first row is its
+  declaration line; the first row of its code ends the prologue
+  (`DW_LNS_set_prologue_end`). A statement from a macro expansion has
+  the position of the macro's use.
+* Locations are per IR instruction (`Function::locs`, a table beside the
+  instructions: 28 bits of file, 24 of line, 12 of column; empty without
+  debug info) and follow the instructions through the optimizer and the
+  machine passes (dead code removal, pairing, scheduling). Inlined code
+  keeps the callee's file and line, copies (unrolling, peeling, jump
+  threading, tail merging) keep their original's, and an instruction a
+  pass creates has the location of the instruction before it in its
+  block. The out-of-line half of a split function (`name.slow`) has its
+  parent's entry.
+* There are no inlined-function records: a frame of inlined code is
+  named after the function it was inlined into, with the callee's line.
+  Cold code shared between functions (`__forge_cold_N`) has no line.
 * The whole-program mode keeps them: a library's module
   (`lib*.forge-lto`) carries its file table, its functions' entries and
   the instructions' locations (`loc` lines), and the executable's one
   object has one compile unit with the files its kept functions name
   (`debug = "line-tables-only"` or `debug = true` in the release profile:
-  backtraces, `atos`, `dwarfdump --debug-line`, lldb breakpoints). A
-  frame inlined across crates has the line of the caller's statement.
+  backtraces, `atos`, `dwarfdump --debug-line`, lldb breakpoints).
 * Without `-Cdebuginfo` nothing changes: release binaries are
-  byte-identical. A dev build of `bench/realworld` takes about 6% more
-  CPU with it than with `debug = 0`.
-* `tests/run_debuginfo.sh` checks `dwarfdump --verify`, the backtrace
-  lines and an lldb breakpoint, for DWARF in the objects and in a .dSYM,
-  then the same for a two-crate workspace built by `forge build --release`
-  (the whole-program step).
+  byte-identical, and so is the compiler's work (forge-opt built by
+  Forge: the same 97.0 billion instructions with and without the
+  location tables in the plugin). With `debug = "line-tables-only"` the
+  same build takes 1.0% more instructions and its rlib is 45% larger
+  (4.1 to 6.0 MB).
+* `tests/run_debuginfo.sh` checks `dwarfdump --verify`, the frames'
+  file:line:column in the backtrace and an lldb breakpoint, at opt-level
+  0 and 2, for DWARF in the objects and in a .dSYM, then the same for a
+  two-crate workspace built by `forge build --release` (the whole-program
+  step). `crates/forge/tests/debuginfo.rs` decodes the line programs of
+  the four targets' objects (aarch64 and x86-64, Mach-O and ELF).
 
 ## Not supported yet
 

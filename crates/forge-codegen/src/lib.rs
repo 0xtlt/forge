@@ -18,6 +18,7 @@
 
 pub mod isa;
 pub mod legalize;
+pub mod lines;
 pub mod moves;
 pub mod reg;
 pub mod regalloc;

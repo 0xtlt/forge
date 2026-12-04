@@ -238,7 +238,7 @@ pub struct CompiledFunction {
     pub lsda: Vec<u8>,
     /// Line-table rows: `(code offset, packed source location)` by
     /// increasing offset; empty without debug info.
-    pub lines: Vec<(u32, u32)>,
+    pub lines: Vec<(u32, u64)>,
 }
 
 /// A call instruction with an unwind edge: byte offsets in the function's code.

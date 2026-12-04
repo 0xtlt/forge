@@ -345,19 +345,28 @@ pub struct DebugFunc {
     pub line: u32,
 }
 
-/// A source location in 32 bits: file index (14 bits: a whole program has
-/// the files of all its crates) and line (18 bits); 0 is "no location"
-/// (lines are 1-based).
+/// A source location in 64 bits: file index (28 bits: a whole program has
+/// the files of all its crates), line (24 bits) and column (12 bits, in
+/// bytes; 0: unknown, as is a column too large for the field). Lines and
+/// columns are 1-based; 0 is "no location".
 #[inline]
-pub fn pack_loc(file: u32, line: u32) -> u32 {
-    if file >= 1 << (32 - LINE_BITS) { 0 } else { file << LINE_BITS | line.min((1 << LINE_BITS) - 1) }
+pub fn pack_loc(file: u32, line: u32, col: u32) -> u64 {
+    if file >= 1 << FILE_BITS {
+        return 0;
+    }
+    let line = line.min((1 << LINE_BITS) - 1);
+    let col = if col >= 1 << COL_BITS { 0 } else { col };
+    u64::from(file) << (LINE_BITS + COL_BITS) | u64::from(line) << COL_BITS | u64::from(col)
 }
 
-const LINE_BITS: u32 = 18;
+const FILE_BITS: u32 = 28;
+const LINE_BITS: u32 = 24;
+const COL_BITS: u32 = 12;
 
+/// File index, line and column of a [`pack_loc`] location.
 #[inline]
-pub fn unpack_loc(loc: u32) -> (u32, u32) {
-    (loc >> LINE_BITS, loc & ((1 << LINE_BITS) - 1))
+pub fn unpack_loc(loc: u64) -> (u32, u32, u32) {
+    ((loc >> (LINE_BITS + COL_BITS)) as u32, (loc >> COL_BITS) as u32 & ((1 << LINE_BITS) - 1), loc as u32 & ((1 << COL_BITS) - 1))
 }
 
 /// Declarations of everything a module can reference. Shared read-only by
@@ -945,7 +954,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                 for (_, body) in &kept {
                     for &l in &body.locs {
                         if l != 0 {
-                            let (file, _) = unpack_loc(l);
+                            let (file, ..) = unpack_loc(l);
                             if file_map.get(file as usize).copied() == Some(u32::MAX) {
                                 merged_file(od, &mut files, &mut file_map, d, file);
                             }
@@ -969,9 +978,9 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         remap_body(body, &funcs[id.index()].name, &fmap, &dmap, identity_map, &mut local_placed);
                         if remap_debug_locs {
                             for l in body.locs.iter_mut().filter(|l| **l != 0) {
-                                let (file, line) = unpack_loc(*l);
+                                let (file, line, col) = unpack_loc(*l);
                                 let mapped = file_map_ref.get(file as usize).copied().unwrap_or(u32::MAX);
-                                *l = pack_loc(mapped, line);
+                                *l = pack_loc(mapped, line, col);
                             }
                         } else if !body.locs.is_empty() {
                             body.locs = Vec::new();
@@ -984,9 +993,9 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                 remap_body(body, &out.decls.funcs[id.index()].name, &fmap, &dmap, identity_map, &mut placed);
                 if remap_debug_locs {
                     for l in body.locs.iter_mut().filter(|l| **l != 0) {
-                        let (file, line) = unpack_loc(*l);
+                        let (file, line, col) = unpack_loc(*l);
                         let mapped = file_map.get(file as usize).copied().unwrap_or(u32::MAX);
-                        *l = pack_loc(mapped, line);
+                        *l = pack_loc(mapped, line, col);
                     }
                 } else if !body.locs.is_empty() {
                     body.locs = Vec::new();

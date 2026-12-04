@@ -81,7 +81,7 @@ enum FixKind {
 pub struct EmitCtx {
     seh_record: Vec<u8>,
     /// (offset of a call, packed source location): line-table rows.
-    lines: Vec<(u32, u32)>,
+    lines: Vec<(u32, u64)>,
     pub ra: RaFunc,
     pub ra_out: RaOutput,
     pub regalloc: RegAllocator,
@@ -188,8 +188,12 @@ struct Emitter<'a> {
     seh_record: &'a mut Vec<u8>,
     insts: &'a [MInst],
     infos: &'a [CallInfo],
-    call_locs: &'a [u32],
-    lines: &'a mut Vec<(u32, u32)>,
+    call_locs: &'a [u64],
+    /// Source location of each instruction (empty without debug info),
+    /// and the location of the line-table row in effect.
+    inst_locs: &'a [u64],
+    cur_row: u64,
+    lines: &'a mut Vec<(u32, u64)>,
     remat_def: &'a [u32],
     table_values: &'a [u64],
     value_tables: &'a mut ValueTables,
@@ -457,6 +461,8 @@ fn emit_once(
         insts: &lc.insts,
         infos: &lc.call_infos,
         call_locs: &lc.call_locs,
+        inst_locs: if lc.inst_locs.len() == lc.insts.len() { &lc.inst_locs } else { &[] },
+        cur_row: 0,
         lines: &mut ec.lines,
         remat_def: &ec.remat_def,
         table_values: &lc.table_values,
@@ -873,6 +879,7 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
         mb.end = w as u32;
     }
     lc.insts.truncate(w);
+    forge_codegen::lines::compact_locs(&mut lc.inst_locs, dead, w);
 }
 
 fn term_succs(mi: &MInst, jt: &[u32], out: &mut smallvec::SmallVec<[u32; 4]>) {
@@ -1311,11 +1318,25 @@ fn emit_body(
         }
         label_off[mb.id as usize] = em.code.len() as u32;
         em.bound[mb.id as usize] = em.code.len() as u32;
+        // A line-table row where the block starts, whatever the row before
+        // it is: the first location of its instructions. (The prologue
+        // keeps the function's line.)
+        if !em.inst_locs.is_empty() {
+            em.cur_row = 0;
+            let loc = em.inst_locs[mb.start as usize..mb.end as usize].iter().copied().find(|&l| l != 0).unwrap_or(0);
+            if !em.code.is_empty() {
+                em.row(loc);
+            }
+        }
         let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
         let mut packed = None;
         for i in mb.start..mb.end {
             em.scratch_busy = false;
             em.xscratch_busy = false;
+            // A line-table row where the source location changes.
+            if let Some(&loc) = em.inst_locs.get(i as usize) {
+                em.row(loc);
+            }
             while ek < edits.len() && edits[ek].gap < i {
                 ek += 1;
             }
@@ -1366,12 +1387,17 @@ impl Emitter<'_> {
 
     /// A line-table row at the call being emitted.
     fn line_row(&mut self, info: u32) {
-        if let Some(&loc) = self.call_locs.get(info as usize)
-            && loc != 0
-        {
-            let at = self.pos();
-            self.lines.push((at, loc));
+        if let Some(&loc) = self.call_locs.get(info as usize) {
+            self.row(loc);
         }
+    }
+
+    /// A line-table row for the code that follows, unless `loc` (none: 0)
+    /// is already in effect.
+    #[inline]
+    fn row(&mut self, loc: u64) {
+        let at = self.code.len() as u32;
+        forge_codegen::lines::line_row(self.lines, &mut self.cur_row, at, loc);
     }
 
     fn pos(&self) -> u32 {
@@ -3135,6 +3161,8 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
         insts: std::slice::from_ref(mi),
         infos: &infos,
         call_locs: &[],
+        inst_locs: &[],
+        cur_row: 0,
         lines: &mut lines,
         remat_def: &[],
         table_values: &[],

@@ -1467,7 +1467,14 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
             w.vars32(b.0.wrapping_sub(prev_e) as i32);
             prev_e = b.0.wrapping_add(1);
         }
-        w.u32_slice(&f.locs);
+        // Most instructions have the location of the one before them: the
+        // difference is one byte.
+        w.len(f.locs.len());
+        let mut prev_l = 0u64;
+        for &l in &f.locs {
+            w.varu64(l ^ prev_l);
+            prev_l = l;
+        }
     }
 }
 
@@ -1649,7 +1656,12 @@ pub(crate) fn read_function(
                 emit_order.push(Block(id));
                 prev_e = id.wrapping_add(1);
             }
-            let locs = r.u32_vec()?;
+            let (n_locs, mut locs) = r.vec(1)?;
+            let mut prev_l = 0u64;
+            for _ in 0..n_locs {
+                prev_l ^= r.varu64()?;
+                locs.push(prev_l);
+            }
             (heap_promoted, slots, sigs, switches, ro_args, noalias_args, deref_args, emit_order, locs)
         } else {
             (0, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())

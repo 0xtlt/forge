@@ -3235,6 +3235,9 @@ fn inline_call_ex(
     let skip = |cb: Block| partial.is_some_and(|(p, _)| p.region[cb.index()]);
     let args: SmallVec<[Value; 8]> = f.list(args).iter().map(|&v| f.resolve(v)).collect();
     let cold = f.blocks[b.index()].cold;
+    // Debug info: the source location of the call (0: none, as without
+    // debug info).
+    let call_loc = f.locs.get(call.index()).copied().unwrap_or(0);
 
     // Split the block after the call.
     let tail = f.blocks[b.index()].insts.split_off(pos + 1);
@@ -3287,6 +3290,7 @@ fn inline_call_ex(
         let la = f.make_list(&args);
         let tys: SmallVec<[Type; 2]> = callee.sig.returns.iter().map(|a| a.ty).collect();
         let ci = f.make_inst(InstData::Call { callee: fid, args: la }, &tys);
+        f.copy_loc(call, ci);
         f.append_inst(sb, ci);
         if p.diverges {
             // Nothing is live across a call that does not come back.
@@ -3426,6 +3430,7 @@ fn inline_call_ex(
             }
         }
     }
+    let first_clone = f.insts.len();
     if callee.has_aliases() {
         for &ci in cloned_blocks().flat_map(|cb| callee.block_insts(cb)) {
             let d = remap_cloned_inst::<true>(f, callee, ci, &bmap, &vmap, &smap, &sigmap, cont);
@@ -3436,6 +3441,17 @@ fn inline_call_ex(
             let d = remap_cloned_inst::<false>(f, callee, ci, &bmap, &vmap, &smap, &sigmap, cont);
             f.insts.push(d);
         }
+    }
+    // Debug info: an instruction of the body keeps its source location
+    // (the line table has the callee's line; the frame is the caller's,
+    // there are no inlined-subroutine records), or has the call's.
+    if call_loc != 0 || !callee.locs.is_empty() {
+        f.locs.resize(first_clone, 0);
+        f.locs.extend(
+            cloned_blocks()
+                .flat_map(|cb| callee.block_insts(cb))
+                .map(|&ci| callee.locs.get(ci.index()).copied().filter(|&l| l != 0).unwrap_or(call_loc)),
+        );
     }
     // Enter the inlined body.
     let entry_call = f.block_call(bmap[centry.index()], &[]);

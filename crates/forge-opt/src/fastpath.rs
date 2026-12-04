@@ -727,6 +727,8 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, max_cost: usize, win64: 
 
     // Materialize split pairs in deterministic FuncId order.
     let mut work: Vec<(usize, FuncId, Function, Function, bool)> = Vec::new();
+    // Debug info: where each function's entry is (built for the first split).
+    let mut debug_at: Option<FxHashMap<FuncId, usize>> = None;
     for (k, planned) in candidates.into_iter().zip(plans) {
         let (replacement, p) = match planned {
             Ok(plan) => plan,
@@ -755,6 +757,16 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, max_cost: usize, win64: 
         let slow = m.declare_func(&name, g.sig.clone(), Linkage::Local);
         m.decls.funcs[slow.index()].inline = InlineHint::Never;
         m.decls.funcs[slow.index()].nounwind = nounwind;
+        // Debug info: the slow half is code of the function it was split
+        // from (its instructions keep their locations): a line table for
+        // it too, under its own symbol.
+        if let Some(dbg) = m.decls.debug.as_deref_mut() {
+            let at = debug_at.get_or_insert_with(|| dbg.funcs.iter().enumerate().map(|(i, d)| (d.func, i)).collect());
+            if let Some(&i) = at.get(&id) {
+                let entry = DebugFunc { func: slow, linkage_name: name.clone(), ..dbg.funcs[i].clone() };
+                dbg.funcs.push(entry);
+            }
+        }
         fast_half(&mut f, &p, slow);
         work.push((k, slow, f, g, slots));
     }

@@ -119,9 +119,12 @@ pub struct Function {
     pub pre_opt: bool,
     /// Source location per instruction (indexed by `Inst`, see
     /// [`pack_loc`](crate::pack_loc); 0 or past the end: none). Empty
-    /// without debug info. Best effort: instructions the optimizer creates
-    /// have none.
-    pub locs: Vec<u32>,
+    /// without debug info. Best effort: an instruction the optimizer
+    /// copies (inlining, unrolling, peeling, tail duplication) keeps its
+    /// location ([`Function::copy_loc`]); one it creates has none, and
+    /// code generation gives it the location of the instruction before it
+    /// in its block.
+    pub locs: Vec<u64>,
 }
 
 impl Function {
@@ -276,6 +279,21 @@ impl Function {
         }
         self.results.push(Results { first, len: result_tys.len() as u16 });
         inst
+    }
+
+    /// Gives `to` the source location of `from` (debug info: nothing to do
+    /// without it, or when `from` has none). For a pass that copies or
+    /// replaces an instruction.
+    #[inline]
+    pub fn copy_loc(&mut self, from: Inst, to: Inst) {
+        if let Some(&loc) = self.locs.get(from.index())
+            && loc != 0
+        {
+            if self.locs.len() <= to.index() {
+                self.locs.resize(to.index() + 1, 0);
+            }
+            self.locs[to.index()] = loc;
+        }
     }
 
     #[inline]

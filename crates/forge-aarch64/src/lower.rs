@@ -13,6 +13,7 @@
 //! be zero-extended (narrow loads, compare results, `uext`, masked `and`,
 //! constants) skip that extension.
 
+use forge_codegen::lines::compact_locs;
 use forge_codegen::{CodegenError, OperandKind, PReg, PRegSet, Reg, RegClass, RelocTarget, VReg};
 use forge_ir::*;
 use smallvec::SmallVec;
@@ -129,11 +130,14 @@ pub struct LowerCtx {
     pub call_infos: Vec<CallInfo>,
     /// Source location of each call (parallel to `call_infos`; empty
     /// without debug info), and of the instruction being lowered.
-    pub call_locs: Vec<u32>,
+    pub call_locs: Vec<u64>,
     /// Source location of the first instruction of each block that has
     /// one, by block label id (empty without debug info).
-    pub block_locs: Vec<u32>,
-    pub cur_loc: u32,
+    pub block_locs: Vec<u64>,
+    pub cur_loc: u64,
+    /// Source location of each machine instruction (parallel to `insts`;
+    /// empty without debug info, see [`forge_codegen::lines`]).
+    pub inst_locs: Vec<u64>,
     pub vreg_class: Vec<RegClass>,
     pub num_mblock_ids: u32,
     pub outgoing_size: u32,
@@ -157,6 +161,11 @@ pub struct LowerCtx {
     // scratch
     cur: Vec<MInst>,
     rev: Vec<MInst>,
+    /// Parallel to `rev` (with debug info).
+    rev_locs: Vec<u64>,
+    /// Source location of each instruction of the block being lowered
+    /// (with debug info).
+    blk_locs: Vec<u64>,
     aux: Vec<AuxBlock>,
     aux_insts: Vec<MInst>,
     cases: Vec<(u64, BlockCall)>,
@@ -173,6 +182,8 @@ struct AuxBlock {
     start: u32,
     end: u32,
     args: (u32, u32),
+    /// Source location of the instruction it was lowered for.
+    loc: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -335,6 +346,7 @@ impl<'a> Lower<'a> {
         c.call_locs.clear();
         c.block_locs.clear();
         c.cur_loc = 0;
+        c.inst_locs.clear();
         c.vreg_class.clear();
         c.fresh_const.clear();
         c.zf_block = u32::MAX;
@@ -575,13 +587,18 @@ impl<'a> Lower<'a> {
         self.c.range_live = false;
         self.insert_late_consts();
         let c = &mut *self.c;
+        // (The passes that remove instructions leave their mask in
+        // `pair_gone`: the instructions' source locations follow.)
         reuse_consts(&mut c.insts, &mut c.mblocks, &mut c.args_pool, &c.call_infos, &c.fresh_const, &mut c.pair_gone);
+        compact_locs(&mut c.inst_locs, &c.pair_gone, c.insts.len());
         combine_extracts(c);
         // (Before `sink_edge_increments`: an increment goes after the
         // instructions that read the old value, including the folded ones.)
         fold_into_users(c);
         merge_zero_stores(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &c.call_infos);
+        compact_locs(&mut c.inst_locs, &c.pair_gone, c.insts.len());
         pair_accesses(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &mut c.vreg_class, &c.call_infos);
+        compact_locs(&mut c.inst_locs, &c.pair_gone, c.insts.len());
         sink_edge_increments(c);
         self.plan_emission(entry);
         Ok(())
@@ -671,6 +688,11 @@ impl<'a> Lower<'a> {
         let consts = std::mem::take(&mut c.late_consts);
         let old = std::mem::take(&mut c.insts);
         let mut out = Vec::with_capacity(old.len() + consts.len());
+        // The constants have the source location of the terminator they
+        // go before.
+        let old_locs = std::mem::take(&mut c.inst_locs);
+        let dbg = !old_locs.is_empty() && old_locs.len() == old.len();
+        let mut locs = Vec::with_capacity(if dbg { old.len() + consts.len() } else { 0 });
         for mb in c.mblocks.iter_mut() {
             let start = out.len() as u32;
             let (s, e) = (mb.start as usize, mb.end as usize);
@@ -681,13 +703,21 @@ impl<'a> Lower<'a> {
                     out.push(MInst::VecLoadConst { rd, bits: [bits as u64, (bits >> 64) as u64] });
                 }
                 out.push(old[e - 1]);
+                if dbg {
+                    locs.extend_from_slice(&old_locs[s..e - 1]);
+                    locs.resize(out.len(), old_locs[e - 1]);
+                }
             } else {
                 out.extend_from_slice(&old[s..e]);
+                if dbg {
+                    locs.extend_from_slice(&old_locs[s..e]);
+                }
             }
             mb.start = start;
             mb.end = out.len() as u32;
         }
         c.insts = out;
+        c.inst_locs = locs;
         c.late_consts = consts;
         c.late_consts.clear();
     }
@@ -1873,17 +1903,40 @@ impl<'a> Lower<'a> {
         self.c.cur = cur;
         self.c.cur.clear();
         let end = self.c.aux_insts.len() as u32;
-        self.c.aux.push(AuxBlock { id, start, end, args });
+        self.c.aux.push(AuxBlock { id, start, end, args, loc: self.c.cur_loc });
     }
 
     fn lower_block(&mut self, b: Block, is_entry: bool) -> R<()> {
         let f = self.f;
         self.cur_block = b.0;
         self.c.rev.clear();
+        self.c.rev_locs.clear();
         self.c.aux.clear();
         self.c.aux_insts.clear();
+        // With debug info every machine instruction has the location of
+        // the instruction it was lowered for.
+        let dbg = !f.locs.is_empty();
         let mut block_args = (self.c.args_pool.len() as u32, self.c.args_pool.len() as u32);
         let insts = f.block_insts(b);
+        if dbg {
+            // An instruction without a location (one the optimizer made)
+            // has the location of the instruction before it in the block;
+            // before the first one that has a location, that one's.
+            let locs = &mut self.c.blk_locs;
+            locs.clear();
+            let mut last = 0;
+            locs.extend(insts.iter().map(|i| {
+                match f.locs.get(i.index()) {
+                    Some(&l) if l != 0 => last = l,
+                    _ => {}
+                }
+                last
+            }));
+            if let Some(k) = locs.iter().position(|&l| l != 0) {
+                let first = locs[k];
+                locs[..k].fill(first);
+            }
+        }
         for (k, &inst) in insts.iter().enumerate().rev() {
             let is_term = k + 1 == insts.len();
             if !is_term {
@@ -1902,8 +1955,8 @@ impl<'a> Lower<'a> {
                 }
             }
             self.c.cur.clear();
-            if !f.locs.is_empty() {
-                self.c.cur_loc = f.locs.get(inst.index()).copied().unwrap_or(0);
+            if dbg {
+                self.c.cur_loc = self.c.blk_locs[k];
             }
             if is_term {
                 block_args = self.lower_terminator(inst)?;
@@ -1913,6 +1966,9 @@ impl<'a> Lower<'a> {
             let cur = std::mem::take(&mut self.c.cur);
             self.c.rev.extend(cur.iter().rev());
             self.c.cur = cur;
+            if dbg {
+                self.c.rev_locs.resize(self.c.rev.len(), self.c.cur_loc);
+            }
             if is_term && !self.c.hoisted[b.index()].is_empty() {
                 // Constants hoisted into this block go just before its
                 // terminator (dead ones are removed by machine DCE).
@@ -1928,6 +1984,9 @@ impl<'a> Lower<'a> {
                 let cur = std::mem::take(&mut self.c.cur);
                 self.c.rev.extend(cur.iter().rev());
                 self.c.cur = cur;
+                if dbg {
+                    self.c.rev_locs.resize(self.c.rev.len(), self.c.cur_loc);
+                }
             }
         }
         if is_entry {
@@ -1936,12 +1995,19 @@ impl<'a> Lower<'a> {
             let cur = std::mem::take(&mut self.c.cur);
             self.c.rev.extend(cur.iter().rev());
             self.c.cur = cur;
+            if dbg {
+                // (The function's own line.)
+                self.c.rev_locs.resize(self.c.rev.len(), 0);
+            }
         }
         // Main block.
         let start = self.c.insts.len() as u32;
         let rev = std::mem::take(&mut self.c.rev);
         self.c.insts.extend(rev.iter().rev());
         self.c.rev = rev;
+        if dbg {
+            self.c.inst_locs.extend(self.c.rev_locs.iter().rev());
+        }
         let end = self.c.insts.len() as u32;
         let p0 = self.c.params_pool.len() as u32;
         if !is_entry {
@@ -1953,8 +2019,8 @@ impl<'a> Lower<'a> {
         }
         let p1 = self.c.params_pool.len() as u32;
         let id = self.mblock(b);
-        if !f.locs.is_empty() {
-            let loc = f.block_insts(b).iter().map(|i| f.locs.get(i.index()).copied().unwrap_or(0)).find(|&l| l != 0).unwrap_or(0);
+        if dbg {
+            let loc = self.c.blk_locs.first().copied().unwrap_or(0);
             if self.c.block_locs.len() <= id as usize {
                 self.c.block_locs.resize(id as usize + 1, 0);
             }
@@ -1964,13 +2030,16 @@ impl<'a> Lower<'a> {
         // Auxiliary blocks (edge blocks, switch trees).
         for k in 0..self.c.aux.len() {
             let a = &self.c.aux[k];
-            let (id, s, e, args) = (a.id, a.start, a.end, a.args);
+            let (id, s, e, args, loc) = (a.id, a.start, a.end, a.args, a.loc);
             let start = self.c.insts.len() as u32;
             for i in s..e {
                 let mi = self.c.aux_insts[i as usize];
                 self.c.insts.push(mi);
             }
             let end = self.c.insts.len() as u32;
+            if dbg {
+                self.c.inst_locs.resize(end as usize, loc);
+            }
             let np = self.c.params_pool.len() as u32;
             self.c.mblocks.push(MBlock { id, start, end, params: (np, np), args });
         }

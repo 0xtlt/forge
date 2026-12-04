@@ -285,7 +285,7 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
         out.push('\n');
     }
     // The source location of the instructions that follow (`loc 0`: none).
-    let mut loc = 0u32;
+    let mut loc = 0u64;
     for &b in &f.layout {
         write!(out, "{b}")?;
         let params = f.block_params(b);

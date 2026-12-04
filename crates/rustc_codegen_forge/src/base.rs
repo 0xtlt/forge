@@ -280,7 +280,7 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     /// The exception pointer on its way from a landing pad to `resume`.
     pub exc_var: Option<forge_ir::builder::Variable>,
     /// Most recently resolved `(span, packed_loc)` for debug line stamping.
-    last_debug_span: Option<(Span, u32)>,
+    last_debug_span: Option<(Span, u64)>,
 }
 
 impl<'tcx> LayoutOfHelpers<'tcx> for FunctionCx<'_, '_, 'tcx> {
@@ -711,8 +711,11 @@ impl<'tcx> Visitor<'tcx> for SsaAnalysis<'_, '_, '_, 'tcx> {
 
 // =================================================================== codegen_fn
 
-/// Index of the file of `span` in the module's debug info, and its line.
-pub(crate) fn debug_loc(mcx: &mut ModuleCx<'_>, span: Span) -> Option<(u32, u32)> {
+/// Index of the file of `span` in the module's debug info, its line and
+/// its column (1-based, in bytes from the start of the line, as with the
+/// LLVM backend: no scan of the source text; 0 for a position without a
+/// line).
+pub(crate) fn debug_loc(mcx: &mut ModuleCx<'_>, span: Span) -> Option<(u32, u32, u32)> {
     if span.is_dummy() || mcx.module.decls.debug.is_none() {
         return None;
     }
@@ -721,25 +724,24 @@ pub(crate) fn debug_loc(mcx: &mut ModuleCx<'_>, span: Span) -> Option<(u32, u32)
         && pos >= lo
         && pos < hi
     {
-        return Some((file, line));
+        return Some((file, line, (pos - lo).0 + 1));
     }
     if let Some((ref sf, file)) = mcx.last_debug_file
         && pos >= sf.start_pos
         && pos < sf.end_position()
     {
-        let line = match sf.lookup_line(sf.relative_position(pos)) {
+        let (line, col) = match sf.lookup_line(sf.relative_position(pos)) {
             Some(idx) => {
                 let bounds = sf.line_bounds(idx);
                 let line = (idx + 1) as u32;
                 mcx.last_debug_line = Some((bounds.start, bounds.end, file, line));
-                line
+                (line, (pos - bounds.start).0 + 1)
             }
-            None => 0,
+            None => (0, 0),
         };
-        return Some((file, line));
+        return Some((file, line, col));
     }
     let dbg = mcx.module.decls.debug.as_mut()?;
-    // Forge records lines only. Computing the display column also scans the source text.
     let (source, line_idx) = match mcx.tcx.sess.source_map().lookup_line(pos) {
         Ok(loc) => (loc.sf, Some(loc.line)),
         Err(empty_file) => (empty_file, None),
@@ -759,17 +761,17 @@ pub(crate) fn debug_loc(mcx: &mut ModuleCx<'_>, span: Span) -> Option<(u32, u32)
             (dbg.files.len() - 1) as u32
         })
     });
-    let line = match line_idx {
+    let (line, col) = match line_idx {
         Some(idx) => {
             let bounds = source.line_bounds(idx);
             let line = (idx + 1) as u32;
             mcx.last_debug_line = Some((bounds.start, bounds.end, file, line));
-            line
+            (line, (pos - bounds.start).0 + 1)
         }
-        None => 0,
+        None => (0, 0),
     };
     mcx.last_debug_file = Some((source, file));
-    Some((file, line))
+    Some((file, line, col))
 }
 
 /// Stamps instructions in `[before..after)` with the packed source location
@@ -792,7 +794,7 @@ fn stamp_debug_loc(fx: &mut FunctionCx<'_, '_, '_>, before: usize, after: usize,
             rustc_span::hygiene::walk_chain_collapsed(span, fx.mir.span)
         };
         let loc = match debug_loc(fx.mcx, collapsed) {
-            Some((file, line)) => forge_ir::pack_loc(file, line),
+            Some((file, line, col)) => forge_ir::pack_loc(file, line, col),
             None => 0,
         };
         fx.last_debug_span = Some((span, loc));
@@ -802,7 +804,7 @@ fn stamp_debug_loc(fx: &mut FunctionCx<'_, '_, '_>, before: usize, after: usize,
 }
 
 fn record_debug_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, func: FuncId, symbol_name: &str, span: Span) {
-    let Some((file, line)) = debug_loc(mcx, span) else { return };
+    let Some((file, line, _)) = debug_loc(mcx, span) else { return };
     let tcx = mcx.tcx;
     let name = mcx
         .def_path_names

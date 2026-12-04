@@ -347,7 +347,7 @@ block0(v0: i64):
 fn debug_info_round_trip_and_merge() {
     let unit = |dir: &str, f: &str, files: &[&str], file: u32| {
         let dfiles: String = files.iter().map(|n| format!("dfile \"{n}\"\n")).collect();
-        let (l1, l2) = (pack_loc(file, 7), pack_loc(file, 9));
+        let (l1, l2) = (pack_loc(file, 7, 5), pack_loc(file, 9, 0));
         format!(
             "debug \"forge\" \"{f}\" \"{dir}\"\n{dfiles}dfunc @{f} \"m::{f}\" {file} 6\ndfunc @dead_{f} \"m::dead\" 0 1\n\
              decl @dead_{f}(i64) -> i64 import\n\n\
@@ -358,7 +358,7 @@ fn debug_info_round_trip_and_merge() {
     let a = parse_module(&ta).unwrap();
     assert_eq!(module_to_string(&a), ta);
     let f = a.body(a.decls.func_by_name("f").unwrap()).unwrap();
-    assert_eq!(f.locs.iter().map(|&l| unpack_loc(l)).collect::<Vec<_>>(), [(1, 7), (1, 7), (1, 9)]);
+    assert_eq!(f.locs.iter().map(|&l| unpack_loc(l)).collect::<Vec<_>>(), [(1, 7, 5), (1, 7, 5), (1, 9, 0)]);
     let b = parse_module(&unit("/b", "g", &["src/lib.rs", "/abs/x.rs"], 1)).unwrap();
     let c = parse_module(&unit("/a", "h", &["src/lib.rs"], 0)).unwrap();
     let m = crate::merge_modules(vec![a, b, c]);
@@ -372,9 +372,9 @@ fn debug_info_round_trip_and_merge() {
         let df = d.funcs.iter().find(|x| x.func == id).unwrap();
         (df.file, df.line, m.body(id).unwrap().locs.iter().map(|&l| unpack_loc(l)).collect::<Vec<_>>())
     };
-    assert_eq!(lines("f"), (0, 6, vec![(0, 7), (0, 7), (0, 9)]));
-    assert_eq!(lines("g"), (1, 6, vec![(1, 7), (1, 7), (1, 9)]));
-    assert_eq!(lines("h"), (0, 6, vec![(0, 7), (0, 7), (0, 9)]));
+    assert_eq!(lines("f"), (0, 6, vec![(0, 7, 5), (0, 7, 5), (0, 9, 0)]));
+    assert_eq!(lines("g"), (1, 6, vec![(1, 7, 5), (1, 7, 5), (1, 9, 0)]));
+    assert_eq!(lines("h"), (0, 6, vec![(0, 7, 5), (0, 7, 5), (0, 9, 0)]));
     assert_eq!(d.funcs.len(), 3);
     // Without debug info nothing is printed.
     assert!(!module_to_string(&parse_module(SAMPLE).unwrap()).contains("\n  loc "));

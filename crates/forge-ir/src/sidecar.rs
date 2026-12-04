@@ -1139,6 +1139,26 @@ block0:
         assert!(decode_split(unframed).is_err());
     }
 
+    /// Debug info through the compact codec: the file table, the
+    /// functions' entries and each instruction's location (file, line and
+    /// column: more than 32 bits).
+    #[test]
+    fn wire_sidecar_roundtrips_source_locations() {
+        let (a, b) = (crate::pack_loc(1, 7, 5), crate::pack_loc(70_000, 1 << 20, 4000));
+        assert!(b > u64::from(u32::MAX));
+        let src = format!(
+            "debug \"forge\" \"unit\" \"/src\"\ndfile \"lib.rs\"\ndfile \"other.rs\"\ndfunc @f \"m::f\" 1 6\n\n\
+             func @f(i64) -> i64 export {{\nblock0(v0: i64):\n  v1 = iconst.i64 1\n  loc {a}\n  v2 = iadd v0, v1\n  v3 = iadd v2, v1\n  loc {b}\n  v4 = imul v3, v0\n  loc 0\n  return v4\n}}\n"
+        );
+        let m = crate::parse::parse_module(&src).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        assert_eq!(f.locs, [0, a, a, b]);
+        let full = decode_wire_module(&encode_wire_module(&m).unwrap()).unwrap();
+        assert_eq!(full.to_string(), m.to_string());
+        assert_eq!(full.body(full.decls.func_by_name("f").unwrap()).unwrap().locs, [0, a, a, b]);
+        assert_eq!(full.decls.debug.as_ref().unwrap().files, ["lib.rs", "other.rs"]);
+    }
+
     #[test]
     fn wire_sidecar_rejects_bad_value_ranges_and_alias_chains() {
         let module = crate::parse::parse_module(r#"

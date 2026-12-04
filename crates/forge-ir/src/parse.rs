@@ -761,7 +761,7 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
     };
     let mut cx = FnCtx { numbered: Vec::new(), number_limit, vals: FxHashMap::default(), pending: FxHashMap::default(), blocks: FxHashMap::default(), forward_values: false };
     let mut cur: Option<Block> = None;
-    let mut loc = 0u32;
+    let mut loc = 0u64;
     let mut results = Vec::new();
     loop {
         p.skip_nl();
