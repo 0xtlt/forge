@@ -1249,13 +1249,45 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             b.pre_opt = false;
         }
     }
-    if level >= OptLevel::O2 && m.decls.whole_program && std::env::var_os("FORGE_NO_IPCP").is_none() {
+    let devirt = crate::options().devirt;
+    if level >= OptLevel::O2 && (m.decls.whole_program || devirt) && std::env::var_os("FORGE_NO_IPCP").is_none() {
         let mut ipcp_touched = BitSet::new(nf);
-        crate::ipcp::propagate_constant_args_marked(m, &mut ipcp_touched);
-        for i in 0..nf {
-            if ipcp_touched.contains(i) {
-                early_clean[i] = 0;
+        // The calls a known function pointer made direct, by caller.
+        let mut direct: Vec<(FuncId, FuncId)> = Vec::new();
+        crate::ipcp::propagate_constant_args_marked(m, &mut ipcp_touched, m.decls.whole_program, devirt, &mut direct);
+        // A body that names its vtable now calls the methods directly once
+        // the loads are folded: here, while such a call can still take the
+        // callee's body (as the calls the early pipeline devirtualized did).
+        let decls = &m.decls;
+        for i in ipcp_touched.iter() {
+            early_clean[i] = 0;
+            let (fid, Some(f)) = (FuncId::new(i), m.bodies[i].as_mut()) else { continue };
+            if !f.layout_insts().any(|(_, x)| matches!(f.inst(x), InstData::CallIndirect { .. })) {
+                continue;
             }
+            let before: SmallVec<[FuncId; 8]> = direct_callees(f).collect();
+            run_passes(&["instcombine"], f, &PassCtx { decls, level: crate::capped(level, f), attrs: None });
+            for g in direct_callees(f) {
+                if !before.contains(&g) && !direct.contains(&(fid, g)) {
+                    direct.push((fid, g));
+                }
+            }
+        }
+        let mut lates: Vec<(FuncId, SmallVec<[FuncId; 2]>)> = Vec::new();
+        direct.sort_unstable_by_key(|&(f, g)| (f.index(), g.index()));
+        direct.dedup();
+        for (f, g) in direct {
+            if f == g {
+                continue;
+            }
+            match lates.last_mut() {
+                Some((last, gs)) if *last == f => gs.push(g),
+                _ => lates.push((f, SmallVec::from_slice(&[g]))),
+            }
+        }
+        if !lates.is_empty() {
+            let attrs = |fid: FuncId| (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: Some((&unordered, fid)) });
+            inline_late_calls(m, &lates, level, &attrs);
         }
     }
     // Phase 2: the rest of the pipeline on the surviving functions. Their
