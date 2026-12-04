@@ -2035,3 +2035,64 @@ block3:
     );
     assert!(!sum.code.contains(&0x0C) && contains(&sum.code, &[0x49, 0x0D, 0x00]), "{:02x?}", sum.code);
 }
+
+#[test]
+fn runtime_defer_and_pack_soundness() {
+    let ir = r#"
+func @load_fed_multi_use(i32, i32, i32) -> i32 export {
+block0(p: i32, x: i32, q: i32):
+  old = load.i32 p
+  one = iconst.i32 1
+  t = iadd old, one
+  store x, p
+  store t, q
+  return t
+}
+func @half_load_fed_multi_use(i32, i32, i32) -> i32 export {
+block0(p: i32, x: i32, q: i32):
+  w = load.i64 p
+  lo = trunc.i32 w
+  one = iconst.i32 1
+  t = iadd lo, one
+  store x, p
+  store t, q
+  return t
+}
+func @pack_large_offset(i32, i32, i32) export {
+block0(base: i32, a: i32, b: i32):
+  s = iconst.i64 32
+  a64 = uext.i64 a
+  b64 = uext.i64 b
+  bhi = ishl b64, s
+  w = bor a64, bhi
+  store w, base+2147483646
+  return
+}
+"#;
+    run_in_node("defer_and_pack_soundness", ir, r#"
+        const p = 1024 * 60;
+        const q = p + 16;
+        memory.setInt32(p, 5, true);
+        assert.equal(e.load_fed_multi_use(p, 9, q), 6);
+        assert.equal(memory.getInt32(p, true), 9);
+        assert.equal(memory.getInt32(q, true), 6);
+
+        memory.setBigInt64(p, 0x1122334400000005n, true);
+        assert.equal(e.half_load_fed_multi_use(p, 9, q), 6);
+        assert.equal(memory.getInt32(q, true), 6);
+
+        // base + 2147483646 wraps in i32 to p (e.g. p - 2147483646 mod 2^32).
+        const base = (p - 2147483646) | 0;
+        memory.setBigInt64(p, 0n, true);
+        e.pack_large_offset(base, 0x12345678, 0x9abcdef0 | 0);
+        assert.equal(memory.getUint32(p, true), 0x12345678);
+        assert.equal(memory.getUint32(p + 4, true), 0x9abcdef0);
+    "#);
+    // Volatile store of a packed i64 must stay a single `i64.store` (0x37),
+    // never split into two `i32.store`s.
+    let vol = lowered(
+        "func @vol_pack(i32, i32, i32) export {\nblock0(p: i32, a: i32, b: i32):\n  s = iconst.i64 32\n  a64 = uext.i64 a\n  b64 = uext.i64 b\n  bhi = ishl b64, s\n  w = bor a64, bhi\n  store volatile w, p\n  return\n}\n",
+    );
+    assert!(vol.code.contains(&0x37), "expected i64.store for volatile pack: {:02x?}", vol.code);
+    assert!(!vol.code.contains(&0x36), "unexpected i32.store for volatile pack: {:02x?}", vol.code);
+}

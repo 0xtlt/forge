@@ -627,7 +627,16 @@ impl<'a> LowerCx<'a> {
                                 self.pair_use[t.index()] = PairUse::Hi(i);
                             }
                             self.skip[u.index()] = true;
-                        } else if split && matches!(*f.inst(u), InstData::Store { value, addr, .. } if f.resolve(value) == x && f.resolve(addr) != x) {
+                        } else if split
+                            && matches!(
+                                *f.inst(u),
+                                InstData::Store { flags, value, addr, offset }
+                                    if !flags.contains(MemFlags::VOLATILE)
+                                        && offset.checked_add(4).is_some()
+                                        && f.resolve(value) == x
+                                        && f.resolve(addr) != x
+                            )
+                        {
                         } else {
                             rest += 1;
                         }
@@ -660,7 +669,11 @@ impl<'a> LowerCx<'a> {
     /// (which a result deferred to it would then never be emitted for).
     fn reads_halves(&self, inst: Inst) -> bool {
         self.pair_use[inst.index()] != PairUse::None
-            || matches!(*self.func.inst(inst), InstData::Store { value, offset, .. } if offset.checked_add(4).is_some() && self.packed(value).is_some())
+            || matches!(
+                *self.func.inst(inst),
+                InstData::Store { flags, value, offset, .. }
+                    if !flags.contains(MemFlags::VOLATILE) && offset.checked_add(4).is_some() && self.packed(value).is_some()
+            )
     }
 
     /// A pair whose stores are split ([`Pair::Pack`]).
@@ -895,6 +908,7 @@ impl<'a> LowerCx<'a> {
                         self.skip[i.index()] = true;
                         self.deferred[i.index()] = true;
                         self.multi_use[i.index()] = true;
+                        root[k] = r as u32;
                         depth[k] = 1;
                     }
                 }
@@ -2138,7 +2152,10 @@ impl<'a> LowerCx<'a> {
                 let res = self.func.first_result(inst);
                 self.emit_load(ty, flags, addr, offset, res)?;
             }
-            InstData::Store { flags, value, addr, offset } if let Some((lo, hi)) = self.packed(value) && offset.checked_add(4).is_some() => {
+            InstData::Store { flags, value, addr, offset }
+                if !flags.contains(MemFlags::VOLATILE) && offset.checked_add(4).is_some() && self.packed(value).is_some() =>
+            {
+                let (lo, hi) = self.packed(value).unwrap();
                 // Two `i32` stores of the halves of a pair.
                 let align = Self::natural_align_log2(Type::I32, flags);
                 for (h, high) in [(lo, false), (hi, true)] {
