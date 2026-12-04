@@ -8,12 +8,22 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const FORGE: &str = env!("CARGO_BIN_EXE_forge");
+#[cfg(not(target_os = "linux"))]
 const PLUGIN: &str = "librustc_codegen_forge.dylib";
+#[cfg(target_os = "linux")]
+const PLUGIN: &str = "librustc_codegen_forge.so";
+/// `dylib` or `so`: what rustc's own libraries end with.
+const DLL: &str = std::env::consts::DLL_EXTENSION;
 const PINNED: &str = "nightly-2026-11-13";
 
 /// The host `forge` accepts (`HOST_TARGET` in `wrapper.rs`), whatever runs
 /// the tests: the toolchains are stand-ins.
+#[cfg(not(all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 const HOST: &str = "aarch64-apple-darwin";
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
+const HOST: &str = "aarch64-unknown-linux-gnu";
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+const HOST: &str = "x86_64-unknown-linux-gnu";
 
 struct Fixture(PathBuf);
 
@@ -47,7 +57,7 @@ impl Fixture {
         fs::write(f.0.join("project/src/lib.rs"), "").unwrap();
         // `cc` and `ccache` are found here, nothing else.
         fs::create_dir_all(f.0.join("path")).unwrap();
-        fs::write(f.0.join(PLUGIN), b"\0@rpath/librustc_driver-0011223344556677.dylib\0").unwrap();
+        fs::write(f.0.join(PLUGIN), format!("\0@rpath/librustc_driver-0011223344556677.{DLL}\0")).unwrap();
         // A private copy of forge: no plugin built next to Cargo's binary leaks in.
         fs::create_dir_all(f.0.join("bin")).unwrap();
         fs::copy(FORGE, f.exe()).unwrap();
@@ -76,7 +86,7 @@ impl Fixture {
              exec \"$RUSTC_WRAPPER\" \"$RUSTC\" --crate-name demo --edition=2021 src/lib.rs --crate-type lib --emit=link -C metadata=0 --out-dir \"$PWD/target\"",
         );
         fs::create_dir_all(dir.join("lib")).unwrap();
-        fs::write(dir.join("lib").join(format!("librustc_driver-{driver}.dylib")), "").unwrap();
+        fs::write(dir.join("lib").join(format!("librustc_driver-{driver}.{DLL}")), "").unwrap();
     }
 
     fn exe(&self) -> PathBuf {
@@ -323,19 +333,21 @@ fn a_launcher_outside_of_the_toolchain_is_its_rustc() {
 fn another_host_is_not_one_of_the_plugin_s() {
     let f = Fixture::new("host");
     f.setup();
-    for host in ["x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+    let hosts = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"];
+    for host in hosts.into_iter().filter(|&h| h != HOST) {
         let name = format!("nightly-2026-11-13-{host}");
         f.toolchain_for(host, &f.0.join("rustup/toolchains").join(&name), "8eb778d04", "0011223344556677");
         let env = [("RUSTUP_TOOLCHAIN", name.as_str())];
         let out = f.doctor(&env);
-        assert!(out.code == 1 && line(&out, "FAIL", "toolchain").contains(&format!("for {host} instead of {HOST}")), "{}", out.stdout);
+        assert!(out.code == 1 && line(&out, "FAIL", "toolchain").contains(&format!("requires a {HOST} host (host is {host})")), "{}", out.stdout);
         // The user's choice: LLVM, with a note.
         let out = f.forge(&["build", "--no-store"], &env);
         assert!(out.code == 0 && warnings(&out).is_empty() && out.stdout.contains(" backend= "), "{}{}", out.stdout, out.stderr);
         assert!(out.stderr.contains(&format!("requires a {HOST} host (host is {host})")), "{}", out.stderr);
     }
     // By accident: what is installed as the plugin's is another host's.
-    f.toolchain_for("x86_64-unknown-linux-gnu", &f.toolchain_dir(PINNED), "8eb778d04", "0011223344556677");
+    let other = if HOST == "x86_64-unknown-linux-gnu" { "aarch64-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" };
+    f.toolchain_for(other, &f.toolchain_dir(PINNED), "8eb778d04", "0011223344556677");
     broken(&f.forge(&["build", "--no-store"], &[]), &format!("requires a {HOST} host"));
 }
 
@@ -346,6 +358,11 @@ fn doctor_passes_a_complete_installation() {
     let out = f.doctor(&[]);
     assert_eq!(out.code, 0, "{}", out.stdout);
     line(&out, "pass", "PATH");
+    assert!(line(&out, "pass", "host").contains(&format!("{HOST}: ")) && line(&out, "pass", "host").ends_with(PLUGIN), "{}", out.stdout);
+    if HOST.contains("-linux-") {
+        assert!(line(&out, "pass", "host").contains("native Linux host"));
+        line(&out, "pass", "linker");
+    }
     assert!(line(&out, "pass", "toolchain").contains(&format!("{PINNED} (pinned by `forge setup`): rustc 1.102.0-nightly (8eb778d04)")));
     assert!(line(&out, "pass", "plugin").contains("built for this rustc"));
     line(&out, "pass", "ccache");
@@ -438,7 +455,7 @@ fn forge_home_prefers_its_backend_over_a_plugin_next_to_forge() {
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(fs::read(f.home().join("backend").join(PLUGIN)).unwrap(), fs::read(&sibling).unwrap());
     // A sibling built for another rustc does not hide the installed plugin.
-    fs::write(&sibling, b"\0@rpath/librustc_driver-deadbeefdeadbeef.dylib\0").unwrap();
+    fs::write(&sibling, format!("\0@rpath/librustc_driver-deadbeefdeadbeef.{DLL}\0")).unwrap();
     let out = f.doctor(&[]);
     assert_eq!(out.code, 0, "{}", out.stdout);
     assert!(line(&out, "pass", "plugin").contains("built for this rustc"));

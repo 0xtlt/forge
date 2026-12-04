@@ -525,7 +525,8 @@ the plugin panic in a crate, for the test of this in
 `forge build --host-macros` (or `FORGE_HOST_MACROS=1`) also gives the Forge
 backend the proc-macros and the libraries of the host side: what a
 proc-macro or a build script links (`proc-macro2`, `quote`, `syn`, ...).
-Build scripts themselves stay on LLVM. Only on an Apple Arm64 host with the
+Build scripts themselves stay on LLVM. Only on an Apple Arm64 or a glibc
+Linux (Arm64, x86-64) host with the
 plugin in use (`build`, `run`, `test`...; not `check`, not `--llvm`). Host
 code has no `--target`: it is code for the machine that builds whatever the
 build's target, and a cross build compiles the very units of a native one.
@@ -1603,6 +1604,34 @@ CARGO_TARGET_DIR=target-backend-nightly ~/.cargo/bin/cargo test --release \
 ```
 
 ## Linux and experimental Windows targets
+
+### Native Linux hosts
+
+`forge` and the plugin also run on Linux itself, `aarch64-unknown-linux-gnu`
+and `x86_64-unknown-linux-gnu` (a Linux machine, CI, or a Docker container):
+rustc for that host loads `librustc_codegen_forge.so`, so builds there use
+Forge, not LLVM. The commands are the same as on a Mac:
+
+```sh
+~/.cargo/bin/cargo build --release -p rustc_codegen_forge -p forge-tool
+target/release/forge setup        # librustc_codegen_forge.so + forge -> ~/.forge
+forge doctor                      # host, toolchain, plugin, linker (`cc`), store
+forge build --release             # or run / test / --host-macros
+```
+
+`forge setup` and `forge doctor` read the rustc the plugin links against from
+its ELF dynamic section (`DT_NEEDED librustc_driver-<hash>.so`), and pick the
+installed toolchain that ships that library. rustc links with the system's
+`cc`: `forge doctor` fails with the package to install when a slim image has
+none. On battery (`/sys/class/power_supply`) `--power auto` is `eco`, as on a
+Mac; hybrid Intel CPUs count their P-cores from `/sys/devices/cpu_core/cpus`.
+`scripts/linux/native-host.sh` (`FORGE_LINUX_ARCH=amd64` for x86-64) checks
+all of it in a throwaway container: builds the plugin there, runs `forge
+setup` and `forge doctor`, then builds, runs and tests a crate with Forge and
+checks the binary differs from LLVM's; the container and its volumes are
+removed afterwards.
+
+### Cross-compiling for Linux from a Mac
 
 `aarch64-unknown-linux-gnu` is a second target: ELF objects with
 `.eh_frame` and `.gcc_except_table`, AAPCS64 variadic calls, TLS descriptors, GOT access for

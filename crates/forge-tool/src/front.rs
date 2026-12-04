@@ -27,10 +27,29 @@ use crate::sha256::Sha256;
 use crate::store::{self, GcOpts, Store, human};
 use crate::wrapper::{FORGE_TARGETS, HOST_TARGET};
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 const PLUGIN: &str = "librustc_codegen_forge.dylib";
+#[cfg(target_os = "linux")]
+const PLUGIN: &str = "librustc_codegen_forge.so";
 #[cfg(windows)]
 const PLUGIN: &str = "rustc_codegen_forge.dll";
+
+/// Can Forge compile the host's proc-macros (`--host-macros`) here: the
+/// shared libraries rustc loads into itself.
+const HOST_MACRO_HOST: bool = cfg!(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")),
+));
+
+/// The file cargo builds the plugin as, and `forge setup` installs, on a
+/// host running `os` ([`std::env::consts::OS`]).
+pub(crate) fn plugin_file_name(os: &str) -> &'static str {
+    match os {
+        "windows" => "rustc_codegen_forge.dll",
+        "macos" | "ios" => "librustc_codegen_forge.dylib",
+        _ => "librustc_codegen_forge.so",
+    }
+}
 
 /// How `forge` treats a cargo subcommand.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -723,7 +742,75 @@ fn has_driver(sysroot: &Path, driver: &str) -> bool {
         .any(|e| e.file_name().to_string_lossy().contains(driver))
 }
 
+/// The `DT_NEEDED` entries of a 64-bit little-endian ELF shared object
+/// (Linux Arm64 and x64), the libraries the dynamic loader opens with it.
+/// None: not such an ELF file, or a malformed one.
+fn elf_needed(data: &[u8]) -> Option<Vec<&str>> {
+    const PT_LOAD: u32 = 1;
+    const PT_DYNAMIC: u32 = 2;
+    const DT_NULL: u64 = 0;
+    const DT_NEEDED: u64 = 1;
+    const DT_STRTAB: u64 = 5;
+    // ELF magic, ELFCLASS64, ELFDATA2LSB.
+    if data.get(..6)? != b"\x7fELF\x02\x01" {
+        return None;
+    }
+    let u16_at = |at: usize| Some(u16::from_le_bytes(data.get(at..at.checked_add(2)?)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(data.get(at..at.checked_add(4)?)?.try_into().ok()?));
+    let u64_at = |at: usize| Some(u64::from_le_bytes(data.get(at..at.checked_add(8)?)?.try_into().ok()?));
+    let (phoff, phentsize, phnum) = (usize::try_from(u64_at(0x20)?).ok()?, usize::from(u16_at(0x36)?), usize::from(u16_at(0x38)?));
+    if phentsize < 0x38 {
+        return None;
+    }
+    let mut loads = Vec::new();
+    let mut dynamic = None;
+    for i in 0..phnum {
+        let ph = phoff.checked_add(i.checked_mul(phentsize)?)?;
+        let (offset, vaddr, filesz) = (u64_at(ph + 0x08)?, u64_at(ph + 0x10)?, u64_at(ph + 0x20)?);
+        match u32_at(ph)? {
+            PT_LOAD => loads.push((vaddr, offset, filesz)),
+            PT_DYNAMIC => dynamic = Some((offset, filesz)),
+            _ => {}
+        }
+    }
+    let (dyn_offset, dyn_size) = dynamic?;
+    // `DT_STRTAB` is an address: where the segment that holds it is in the file.
+    let file_offset = |addr: u64| {
+        loads.iter().find(|&&(vaddr, _, size)| addr >= vaddr && addr - vaddr < size).and_then(|&(vaddr, offset, _)| usize::try_from(addr - vaddr + offset).ok())
+    };
+    let (mut needed, mut strtab) = (Vec::new(), None);
+    let start = usize::try_from(dyn_offset).ok()?;
+    for entry in (start..start.checked_add(usize::try_from(dyn_size).ok()?)?).step_by(16) {
+        match (u64_at(entry)?, u64_at(entry + 8)?) {
+            (DT_NULL, _) => break,
+            (DT_NEEDED, name) => needed.push(name),
+            (DT_STRTAB, addr) => strtab = Some(addr),
+            _ => {}
+        }
+    }
+    let strtab = file_offset(strtab?)?;
+    needed.into_iter().map(|name| {
+        let rest = data.get(strtab.checked_add(usize::try_from(name).ok()?)?..)?;
+        std::str::from_utf8(&rest[..memchr::memchr(0, rest)?]).ok()
+    }).collect()
+}
+
+/// `rustc_driver-<hash>` from the ELF plugin's `librustc_driver-<hash>.so`
+/// dependency.
+fn elf_plugin_driver(data: &[u8]) -> Option<String> {
+    elf_needed(data)?.into_iter().find_map(|lib| {
+        let driver = lib.strip_prefix("lib")?.strip_suffix(".so")?;
+        let hash = driver.strip_prefix("rustc_driver-")?;
+        (hash.len() >= 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| driver.to_owned())
+    })
+}
+
 fn scan_plugin_driver(data: &[u8]) -> Option<String> {
+    // An ELF plugin says exactly: its dynamic section. (Mach-O and PE:
+    // the name is near the start, in the load commands or imports.)
+    if let Some(driver) = elf_plugin_driver(data) {
+        return Some(driver);
+    }
     const PREFIX: &[u8] = b"rustc_driver-";
     let find_in = |slice: &[u8]| {
         memchr::memmem::find_iter(slice, PREFIX).find_map(|at| {
@@ -1078,6 +1165,15 @@ impl From<String> for Llvm {
     }
 }
 
+/// Why a rustc whose host is `host` cannot load the plugin this `forge`
+/// goes with: the plugin is built for the machine `forge` runs on.
+pub(crate) fn host_mismatch(host: &str) -> Option<String> {
+    if !crate::wrapper::host_supported(HOST_TARGET) {
+        return Some(format!("the Forge plugin does not run on {HOST_TARGET} hosts"));
+    }
+    (host != HOST_TARGET).then(|| format!("the Forge plugin requires a {HOST_TARGET} host (host is {host})"))
+}
+
 /// The backend and effective target list for this build, or why LLVM is used.
 fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathBuf, Vec<String>), Llvm> {
     if args.llvm {
@@ -1091,8 +1187,8 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathB
     if !tc.nightly() {
         return Err(toolchain("the Forge backend needs a nightly toolchain".into()));
     }
-    if tc.host() != HOST_TARGET {
-        return Err(toolchain(format!("the Forge plugin requires a {HOST_TARGET} host (host is {})", tc.host())));
+    if let Some(why) = host_mismatch(tc.host()) {
+        return Err(toolchain(why));
     }
     let mut targets = effective_targets(args, tc)?;
     for t in &mut targets {
@@ -1761,12 +1857,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             cmd.env("__FORGE_BACKEND", &plugin).env("__FORGE_BACKEND_ID", &backend_id);
             // Host code is compiled for the machine that builds: the one
             // the plugin runs on (`choose_backend` checked the toolchain's).
-            if host_macros && cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            if host_macros && HOST_MACRO_HOST {
                 let state = (Store::default_root(), rustc_id.clone(), backend_id);
                 cmd.env("__FORGE_HOST_MACROS", crate::wrapper::host_generation(&state.0, &state.1, &state.2));
                 host_state = Some(state);
             } else if host_macros {
-                note("--host-macros needs an Apple Arm64 host: proc-macros and host libraries are compiled with LLVM");
+                note("--host-macros needs an Apple Arm64 or Linux (glibc, Arm64/x64) host: proc-macros and host libraries are compiled with LLVM");
             }
             // Doc tests: rustdoc compiles them itself, without the wrapper.
             if kind == Kind::Tests {
@@ -2283,6 +2379,117 @@ fn install_binary(source: &Path, dest: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A minimal 64-bit little-endian ELF shared object whose dynamic
+    /// section needs `needed`: the string table is in a segment loaded at
+    /// another address than its file offset, as in real ones.
+    fn fake_elf(needed: &[&str], padding: usize) -> Vec<u8> {
+        const VADDR: u64 = 0x10000;
+        let phoff = 64usize;
+        let strtab = phoff + 2 * 56 + padding;
+        let mut strings = vec![0u8];
+        let mut offsets = Vec::new();
+        for (i, name) in needed.iter().enumerate() {
+            // Symbol names first, as a linker writes them.
+            strings.extend_from_slice(format!("_ZN4sym{i}rustc_driver-zz\0").as_bytes());
+            offsets.push(strings.len() as u64);
+            strings.extend_from_slice(name.as_bytes());
+            strings.push(0);
+        }
+        let dynamic = (strtab + strings.len()).next_multiple_of(8);
+        let mut entries: Vec<(u64, u64)> = offsets.iter().map(|&o| (1, o)).collect();
+        entries.extend([(14, 0), (5, VADDR + strtab as u64), (0, 0)]);
+        let end = dynamic + entries.len() * 16;
+        let mut data = vec![0u8; end];
+        data[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        data[0x10..0x12].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        data[0x20..0x28].copy_from_slice(&(phoff as u64).to_le_bytes());
+        data[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        data[0x38..0x3a].copy_from_slice(&2u16.to_le_bytes());
+        let ph = |data: &mut [u8], at: usize, kind: u32, offset: u64, vaddr: u64, size: u64| {
+            data[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+            data[at + 0x08..at + 0x10].copy_from_slice(&offset.to_le_bytes());
+            data[at + 0x10..at + 0x18].copy_from_slice(&vaddr.to_le_bytes());
+            data[at + 0x20..at + 0x28].copy_from_slice(&size.to_le_bytes());
+        };
+        ph(&mut data, phoff, 1, 0, VADDR, end as u64);
+        ph(&mut data, phoff + 56, 2, dynamic as u64, VADDR + dynamic as u64, (entries.len() * 16) as u64);
+        data[strtab..strtab + strings.len()].copy_from_slice(&strings);
+        for (i, (tag, value)) in entries.iter().enumerate() {
+            let at = dynamic + i * 16;
+            data[at..at + 8].copy_from_slice(&tag.to_le_bytes());
+            data[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn the_linux_plugin_is_a_shared_object() {
+        assert_eq!(plugin_file_name("linux"), "librustc_codegen_forge.so");
+        assert_eq!(plugin_file_name("macos"), "librustc_codegen_forge.dylib");
+        assert_eq!(plugin_file_name("windows"), "rustc_codegen_forge.dll");
+        assert_eq!(PLUGIN, plugin_file_name(std::env::consts::OS));
+        #[cfg(target_os = "linux")]
+        assert!(PLUGIN.ends_with(".so"));
+    }
+
+    #[test]
+    fn elf_plugins_name_their_rustc_driver_in_the_dynamic_section() {
+        const DRIVER: &str = "rustc_driver-0123456789abcdef";
+        let libs = ["libstd-fedcba9876543210.so", &format!("lib{DRIVER}.so"), "libc.so.6"];
+        for padding in [0, 128 << 10] {
+            let elf = fake_elf(&libs, padding);
+            assert_eq!(elf_needed(&elf), Some(libs.to_vec()));
+            // Not the symbol names before it, even past the first 64 KiB.
+            assert_eq!(elf_plugin_driver(&elf).as_deref(), Some(DRIVER));
+            assert_eq!(scan_plugin_driver(&elf).as_deref(), Some(DRIVER));
+        }
+        // An ELF plugin without the driver, a truncated one, and Mach-O.
+        let without = fake_elf(&["libstd-fedcba9876543210.so", "librustc_driver-xyz.so"], 0);
+        assert_eq!(elf_plugin_driver(&without), None);
+        let full = fake_elf(&libs, 0);
+        for cut in [3, 16, 64, 100, full.len() - 20] {
+            assert_eq!(elf_plugin_driver(&full[..cut]), None, "cut at {cut}");
+        }
+        let mut big_endian = full.clone();
+        big_endian[5] = 2;
+        assert_eq!(elf_needed(&big_endian), None);
+        let macho = b"\xcf\xfa\xed\xfe....@rpath/librustc_driver-0123456789abcdef.dylib\0";
+        assert_eq!(elf_needed(macho), None);
+        assert_eq!(scan_plugin_driver(macho).as_deref(), Some(DRIVER));
+    }
+
+    #[test]
+    fn an_elf_plugin_finds_the_toolchain_with_its_driver() {
+        let home = store::test_dir("elf-driver");
+        let lib = home.join("toolchains/nightly-2026-11-13-x86_64-unknown-linux-gnu/lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("librustc_driver-0123456789abcdef.so"), "").unwrap();
+        let sysroot = lib.parent().unwrap();
+        assert!(has_driver(sysroot, "rustc_driver-0123456789abcdef"));
+        assert!(!has_driver(sysroot, "rustc_driver-fedcba9876543210"));
+        let elf = fake_elf(&["librustc_driver-0123456789abcdef.so"], 0);
+        assert!(has_driver(sysroot, &elf_plugin_driver(&elf).unwrap()));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn only_this_host_s_rustc_loads_the_plugin() {
+        assert_eq!(host_mismatch(HOST_TARGET), None);
+        let other = if HOST_TARGET == "x86_64-unknown-linux-gnu" { "aarch64-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" };
+        assert!(host_mismatch(other).unwrap().contains(&format!("requires a {HOST_TARGET} host (host is {other})")));
+        for host in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            assert!(crate::wrapper::host_supported(host), "{host}");
+            assert!(crate::wrapper::supported_target(host), "{host}");
+        }
+        for host in ["aarch64-unknown-linux-musl", "riscv64gc-unknown-linux-gnu", "x86_64-apple-darwin", "i686-unknown-linux-gnu"] {
+            assert!(!crate::wrapper::host_supported(host), "{host}");
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
+        assert_eq!(HOST_TARGET, "aarch64-unknown-linux-gnu");
+        #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+        assert_eq!(HOST_TARGET, "x86_64-unknown-linux-gnu");
+    }
 
     #[test]
     fn plugin_driver_hash_crosses_the_prefix_boundary() {

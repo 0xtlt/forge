@@ -64,7 +64,11 @@ impl Machine for Host {
                 .output()
                 .is_ok_and(|out| out.status.success() && draws_from_battery(&String::from_utf8_lossy(&out.stdout)))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            linux_on_battery(Path::new(POWER_SUPPLY))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             false
         }
@@ -76,8 +80,54 @@ impl Machine for Host {
 
     fn p_cores(&self) -> usize {
         // A process limited to fewer cores has no more P-cores than that.
-        sysctl_int(c"hw.perflevel0.physicalcpu").map_or(self.cores(), |n| n.min(self.cores()))
+        #[cfg(target_os = "linux")]
+        let p_cores = std::fs::read_to_string(HYBRID_P_CORES).ok().and_then(|list| cpu_list_len(&list));
+        #[cfg(not(target_os = "linux"))]
+        let p_cores = sysctl_int(c"hw.perflevel0.physicalcpu");
+        p_cores.map_or(self.cores(), |n| n.min(self.cores()))
     }
+}
+
+/// Where Linux lists the machine's power sources.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const POWER_SUPPLY: &str = "/sys/class/power_supply";
+
+/// The performance cores of a hybrid Intel CPU, as a CPU list (`0-7`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const HYBRID_P_CORES: &str = "/sys/devices/cpu_core/cpus";
+
+/// Linux runs on its battery when no mains adapter (or USB-C supply) is
+/// online and a system battery is discharging. A desktop, a server or a
+/// container without `/sys/class/power_supply` is on mains.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_on_battery(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let read = |dir: &Path, name: &str| std::fs::read_to_string(dir.join(name)).map(|v| v.trim().to_owned()).unwrap_or_default();
+    let (mut external, mut discharging) = (false, false);
+    for entry in entries.flatten() {
+        let supply = entry.path();
+        match read(&supply, "type").as_str() {
+            // `scope` is `Device` for a mouse's or a headset's battery.
+            "Battery" if read(&supply, "scope") != "Device" => discharging |= read(&supply, "status") == "Discharging",
+            "Mains" | "USB" | "USB_C" | "USB_PD" | "Wireless" => external |= read(&supply, "online") == "1",
+            _ => {}
+        }
+    }
+    discharging && !external
+}
+
+/// The number of CPUs in a Linux CPU list (`0-3,8,10-11`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn cpu_list_len(list: &str) -> Option<usize> {
+    let list = list.trim();
+    if list.is_empty() {
+        return None;
+    }
+    list.split(',').try_fold(0, |n, range| {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        let (first, last): (usize, usize) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
+        Some(n + last.checked_sub(first)? + 1)
+    }).filter(|&n| n > 0)
 }
 
 /// Fast macOS battery check via IOKit (`IOPSCopyPowerSourcesInfo`), avoiding a
@@ -135,7 +185,7 @@ fn sysctl_int(name: &std::ffi::CStr) -> Option<usize> {
     (failed == 0 && len == size_of::<c_int>() && value > 0).then_some(value as usize)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn sysctl_int(_: &std::ffi::CStr) -> Option<usize> {
     None
 }
@@ -311,6 +361,48 @@ pub fn clamped(cmd: &Command) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_cpu_lists_count_their_cpus() {
+        assert_eq!(cpu_list_len("0-7\n"), Some(8));
+        assert_eq!(cpu_list_len("0-3,8,10-11"), Some(7));
+        assert_eq!(cpu_list_len("5"), Some(1));
+        for bad in ["", "\n", "x", "3-1", "0-", "1,,2"] {
+            assert_eq!(cpu_list_len(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn linux_power_supplies_say_when_the_battery_is_used() {
+        let dir = crate::store::test_dir("power-supply");
+        let supply = |name: &str, fields: &[(&str, &str)]| {
+            let d = dir.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            for (field, value) in fields {
+                std::fs::write(d.join(field), format!("{value}\n")).unwrap();
+            }
+        };
+        // No power supplies (a server, a container): mains.
+        assert!(!linux_on_battery(&dir));
+        assert!(!linux_on_battery(&dir.join("missing")));
+        supply("BAT0", &[("type", "Battery"), ("status", "Discharging"), ("scope", "System")]);
+        assert!(linux_on_battery(&dir));
+        supply("AC", &[("type", "Mains"), ("online", "0")]);
+        assert!(linux_on_battery(&dir));
+        supply("AC", &[("type", "Mains"), ("online", "1")]);
+        assert!(!linux_on_battery(&dir));
+        supply("AC", &[("type", "Mains"), ("online", "0")]);
+        supply("ucsi-source-psy-0", &[("type", "USB"), ("online", "1")]);
+        assert!(!linux_on_battery(&dir));
+        std::fs::remove_dir_all(dir.join("ucsi-source-psy-0")).unwrap();
+        supply("BAT0", &[("type", "Battery"), ("status", "Charging")]);
+        assert!(!linux_on_battery(&dir));
+        // A wireless mouse's battery is not the machine's.
+        supply("BAT0", &[("type", "Battery"), ("status", "Full")]);
+        supply("hid-mouse-battery", &[("type", "Battery"), ("status", "Discharging"), ("scope", "Device")]);
+        assert!(!linux_on_battery(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     struct Fake {
         battery: bool,

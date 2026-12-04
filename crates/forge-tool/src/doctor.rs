@@ -152,8 +152,8 @@ fn toolchain(tc: &Result<Toolchain, String>, marker: Option<&Marker>) -> Check {
     if !tc.nightly() {
         return Check::new(Level::Fail, WHAT, format!("{found}, not a nightly")).fix(install);
     }
-    if tc.host() != HOST_TARGET {
-        return Check::new(Level::Fail, WHAT, format!("{found}, for {} instead of {HOST_TARGET}", tc.host())).fix(install);
+    if let Some(why) = front::host_mismatch(tc.host()) {
+        return Check::new(Level::Fail, WHAT, format!("{found}: {why}")).fix(install);
     }
     if (tc.source == Source::Marker && name != "nightly") || tc.source.chosen() {
         return Check::new(Level::Pass, WHAT, found);
@@ -238,6 +238,30 @@ fn store_check(root: &Path) -> Check {
     }
 }
 
+/// The machine `forge` runs on, and what loads the plugin there.
+fn host(host: &str, plugin: &str) -> Check {
+    const WHAT: &str = "host";
+    if wrapper::is_linux_gnu_host(host) {
+        Check::new(Level::Pass, WHAT, format!("{host}: native Linux host, rustc loads {plugin}"))
+    } else if wrapper::host_supported(host) {
+        Check::new(Level::Pass, WHAT, format!("{host}: rustc loads {plugin}"))
+    } else {
+        Check::new(Level::Fail, WHAT, format!("{host}: the Forge plugin does not run here, everything is compiled with LLVM"))
+            .fix(format!("build on {}", wrapper::NATIVE_HOSTS.join(", ")))
+    }
+}
+
+/// Linux hosts: rustc links with the system's C compiler driver (`cc`),
+/// which a slim container image may not have.
+fn linux_linker(host: &str, cc: Option<&Path>) -> Option<Check> {
+    const WHAT: &str = "linker";
+    wrapper::is_linux_gnu_host(host).then(|| match cc {
+        Some(cc) => Check::new(Level::Pass, WHAT, cc.display().to_string()),
+        None => Check::new(Level::Fail, WHAT, "no `cc` on PATH: rustc cannot link executables, build scripts or proc-macros")
+            .fix("install a C toolchain (Debian/Ubuntu: apt install gcc libc6-dev; Fedora: dnf install gcc)"),
+    })
+}
+
 /// Windows x64 hosts: the backend is opt-in there.
 fn windows(host: &str, enabled: bool) -> Option<Check> {
     const WHAT: &str = "windows";
@@ -260,12 +284,14 @@ pub fn run(args: &[String]) -> i32 {
     let marker = found.as_deref().and_then(Marker::read);
     let tc = front::find_toolchain(None);
     let mut checks: Vec<Check> = forge_on_path().into_iter().collect();
+    checks.push(host(HOST_TARGET, front::plugin_file_name(std::env::consts::OS)));
     checks.push(toolchain(&tc, marker.as_ref()));
     if let (Ok(tc), Ok(dir)) = (&tc, std::env::current_dir()) {
         checks.extend(project(tc, &dir));
     }
     checks.push(plugin(&tc, found.as_deref(), marker.as_ref()));
     checks.extend(windows(HOST_TARGET, wrapper::supported_target(HOST_TARGET)));
+    checks.extend(linux_linker(HOST_TARGET, on_path("cc").as_deref()));
     checks.extend(ccache());
     checks.push(store_check(&Store::default_root()));
     for check in &checks {
@@ -304,6 +330,29 @@ mod tests {
             assert_eq!(windows(host, true).unwrap().level, Level::Pass);
         }
         assert!(windows("aarch64-apple-darwin", true).is_none() && windows("aarch64-apple-darwin", false).is_none());
+    }
+
+    #[test]
+    fn linux_gnu_hosts_are_native_and_need_a_linker() {
+        for linux in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+            let check = host(linux, "librustc_codegen_forge.so");
+            assert_eq!(check.level, Level::Pass);
+            assert!(check.to_string().contains("native Linux host") && check.to_string().contains(".so"), "{check}");
+            assert_eq!(linux_linker(linux, Some(Path::new("/usr/bin/cc"))).unwrap().level, Level::Pass);
+            let missing = linux_linker(linux, None).unwrap();
+            assert_eq!(missing.level, Level::Fail);
+            assert!(missing.to_string().contains("apt install gcc"), "{missing}");
+            // Not opt-in, unlike Windows.
+            assert!(windows(linux, false).is_none());
+        }
+        assert_eq!(host("aarch64-apple-darwin", "librustc_codegen_forge.dylib").level, Level::Pass);
+        assert!(linux_linker("aarch64-apple-darwin", None).is_none());
+        for other in ["riscv64gc-unknown-linux-gnu", "aarch64-unknown-linux-musl", "x86_64-apple-darwin"] {
+            let check = host(other, "p");
+            assert_eq!(check.level, Level::Fail, "{other}");
+            assert!(check.to_string().contains("aarch64-unknown-linux-gnu"), "{check}");
+            assert!(linux_linker(other, None).is_none());
+        }
     }
 
     #[test]
