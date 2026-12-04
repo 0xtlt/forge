@@ -62,9 +62,13 @@ fn check_runs(src: &str, m: &Module, runs: &[(&str, Vec<Val>)]) {
 
 /// Applies a list of passes to every function.
 fn passes(src: &str, list: &[&str]) -> Module {
+    passes_at(src, list, OptLevel::O2)
+}
+
+fn passes_at(src: &str, list: &[&str], level: OptLevel) -> Module {
     let mut m = parse(src);
     let decls = m.decls.clone();
-    let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
+    let cx = PassCtx { decls: &decls, level, attrs: None };
     for b in m.bodies.iter_mut().flatten() {
         for p in list {
             run_pass(p, b, &cx);
@@ -11170,6 +11174,61 @@ block0(a: i64, b: i64, n: i64, k: i64):
         let block_with = |op: &str| f.layout_insts().find(|&(_, i)| f.inst(i).opcode_name() == op).unwrap().0;
         assert_eq!(block_with("call") == block_with("select"), folded);
     }
+}
+
+#[test]
+fn slice_order_compares_short_prefixes_without_memcmp_at_o3() {
+    let src = r#"
+decl @memcmp(i64, i64, i64) -> i32 import nounwind
+func @order(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 export {
+  ss0 = slot 24 align 8
+  ss1 = slot 24 align 8
+block0(a0: i64, a1: i64, a2: i64, b0: i64, b1: i64, b2: i64, n: i64, k: i64):
+  left = stack_addr ss0
+  right = stack_addr ss1
+  store a0, left
+  store a1, left+8
+  store a2, left+16
+  store b0, right
+  store b1, right+8
+  store b2, right+16
+  diff = isub n, k
+  len = umin n, k
+  raw = call @memcmp(left, right, len)
+  wide = sext.i64 raw
+  order = select wide, wide, diff
+  zero = iconst.i64 0
+  neg = icmp slt order, zero
+  pos = icmp sgt order, zero
+  neg64 = uext.i64 neg
+  pos64 = uext.i64 pos
+  result = isub pos64, neg64
+  return result
+}"#;
+    let m = passes_at(src, &["slice_cmp"], OptLevel::O3);
+    let t = text(&m, "order");
+    assert_eq!(count(&t, "call @memcmp"), 1);
+    assert_has(&t, "bswap");
+    let words = |bytes: &[u8; 24]| [0, 8, 16].map(|o| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap()));
+    let base: [u8; 24] = std::array::from_fn(|i| 0x40 + i as u8);
+    let mut runs = Vec::new();
+    for at in [None, Some(0), Some(2), Some(3), Some(5), Some(7), Some(8), Some(11), Some(15), Some(16), Some(20)] {
+        for delta in [1u8, 0xff] {
+            let mut other = base;
+            if let Some(at) = at {
+                other[at] = other[at].wrapping_add(delta);
+            }
+            let [a, b] = [words(&base), words(&other)];
+            for (n, k) in [(0, 0), (1, 1), (3, 3), (4, 4), (5, 9), (7, 7), (8, 8), (9, 8), (12, 12), (15, 16), (16, 16), (17, 17), (24, 20)] {
+                let mut args: Vec<Val> = a.iter().chain(&b).map(|&w| Val::u64(w)).collect();
+                args.extend([Val::u64(n), Val::u64(k)]);
+                runs.push(("order", args));
+            }
+        }
+    }
+    check_runs(src, &m, &runs);
+    // O2 keeps the call on the fallback path.
+    assert_not(&text(&passes(src, &["slice_cmp"]), "order"), "bswap");
 }
 
 #[test]
