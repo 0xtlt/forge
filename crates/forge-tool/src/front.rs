@@ -1034,12 +1034,12 @@ pub(crate) fn trusted_dir(dir: &Path) -> Result<PathBuf, String> {
 
 /// Why another local user could change what is in the directory `dir`, or
 /// `None` (the rules of [`trusted_plugin`]).
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 pub(crate) fn untrusted_dir(dir: &Path) -> Option<String> {
     trusted_dir(dir).err()
 }
 
-#[cfg(not(unix))]
+#[cfg(all(test, not(unix)))]
 pub(crate) fn untrusted_dir(_dir: &Path) -> Option<String> {
     None
 }

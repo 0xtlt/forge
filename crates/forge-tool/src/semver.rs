@@ -44,6 +44,7 @@ fn num(s: &str) -> Option<u64> {
 }
 
 impl Version {
+    #[cfg(test)]
     pub fn new(major: u64, minor: u64, patch: u64) -> Version {
         Version { major, minor, patch, pre: Vec::new() }
     }
