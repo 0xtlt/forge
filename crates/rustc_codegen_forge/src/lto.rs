@@ -20,11 +20,19 @@
 //!   an archive member for an undefined symbol, and the module defines
 //!   everything they did.
 //!
+//! * A Rust `dylib`, with `FORGE_DYLIB_LTO=1`, does what an executable does
+//!   with the crates it links statically (its dependency format; the
+//!   dylibs it links dynamically stay boundaries), under its export
+//!   contract ([`Exports`]: what rustc lists for the linker as the dylib's
+//!   exported symbols, metadata symbol included). Those names are roots of
+//!   the walk that selects bodies, and are never made local; every other
+//!   function only Rust code references is.
+//!
 //! Crates without such a file (the prebuilt std, LLVM-compiled crates) are
 //! boundaries. A boundary that is not from the sysroot could reference a
 //! dependency's function the module made local, and pull that dependency's
-//! object in next to the module's copy: the executable is then built
-//! without the whole-program step.
+//! object in next to the module's copy: the executable (or dylib) is then
+//! built without the whole-program step.
 
 pub(crate) mod library;
 mod pruned;
@@ -49,11 +57,81 @@ pub(crate) enum Role {
     /// Write the crate module to this path.
     Write(PathBuf),
     /// Link the modules at these paths into the crate module.
-    Link { paths: Vec<PathBuf>, localize_statics: bool },
+    ///
+    /// `exports` is `None` for an executable: nothing outside the program
+    /// names a function only Rust code references. A Rust `dylib` gives the
+    /// names other images link against ([`Exports`]): they stay roots of
+    /// the reachability walk and keep their linkage.
+    Link { paths: Vec<PathBuf>, localize_statics: bool, exports: Option<Exports> },
+}
+
+/// The export contract of a Rust `dylib` linked by the whole-program step
+/// (`FORGE_DYLIB_LTO=1`): what rustc hands the linker as the dylib's
+/// exported symbols (`CrateInfo::exported_symbols`), i.e. the Rust-level
+/// exports of this crate and of every crate it links statically (public
+/// items, what their inline and generic functions reach, shared generics),
+/// the `#[no_mangle]`/`extern` symbols, and the crate metadata symbol.
+/// Sorted and deduplicated: it is part of the cache keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Exports(Vec<String>);
+
+impl Exports {
+    pub(crate) fn new(names: impl IntoIterator<Item = String>) -> Exports {
+        let mut names: Vec<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
+        names.sort_unstable();
+        names.dedup();
+        Exports(names)
+    }
+
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.0.binary_search_by(|n| n.as_str().cmp(name)).is_ok()
+    }
+
+    pub(crate) fn names(&self) -> &[String] {
+        &self.0
+    }
+
+    /// Adds the contract to a cache key.
+    pub(crate) fn key_into(&self, k: &mut Key) {
+        k.field(b"dylib exports 1");
+        k.field(&(self.0.len() as u64).to_le_bytes());
+        for n in &self.0 {
+            k.field(n.as_bytes());
+        }
+    }
+}
+
+/// Whether the whole-program step may make the definition `name` local:
+/// only Rust code references it (`private`), no assembly names it, and,
+/// in a Rust `dylib`, it is not part of the export contract.
+pub(crate) fn internalizable<S: std::hash::BuildHasher>(
+    name: &str,
+    private: &std::collections::HashSet<String, S>,
+    asm_syms: &std::collections::HashSet<String, S>,
+    exports: Option<&Exports>,
+) -> bool {
+    private.contains(name) && !asm_syms.contains(name) && !exports.is_some_and(|e| e.contains(name))
 }
 
 pub(crate) fn enabled() -> bool {
     crate::env_flag("FORGE_LTO")
+}
+
+/// `FORGE_DYLIB_LTO=1`: a Rust `dylib` (with `FORGE_LTO` on) links the
+/// modules of the crates it links statically, like an executable, under
+/// its export contract ([`Exports`]).
+pub(crate) fn dylib_enabled() -> bool {
+    crate::env_flag("FORGE_DYLIB_LTO")
+}
+
+/// The export contract of this `dylib` (see [`Exports`]).
+fn dylib_exports(tcx: TyCtxt<'_>) -> Exports {
+    let info = rustc_codegen_ssa::CrateInfo::new(tcx, tcx.sess.target.cpu.to_string());
+    let listed = info.exported_symbols.get(&CrateType::Dylib).into_iter().flatten();
+    let names = listed.flat_map(|e| std::iter::once(e.name.clone()).chain(e.link_name.clone()));
+    // (Listed already, outside wasm: the metadata section must survive.)
+    let metadata = rustc_middle::middle::exported_symbols::metadata_symbol_name(tcx);
+    Exports::new(names.chain(std::iter::once(metadata)))
 }
 
 /// `FORGE_LTO=auto`, what `forge` sets for a release build whose profile
@@ -122,18 +200,24 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
             _ => Role::None,
         };
     }
-    if types != [CrateType::Executable] || (auto() && tcx.sess.opts.test) {
+    let dylib = types == [CrateType::Dylib] && dylib_enabled();
+    if !dylib && (types != [CrateType::Executable] || (auto() && tcx.sess.opts.test)) {
         return Role::None;
     }
+    let crate_type = if dylib { CrateType::Dylib } else { CrateType::Executable };
     use rustc_middle::middle::dependency_format::Linkage;
     let formats = tcx.dependency_formats(());
-    let Some(list) = formats.get(&CrateType::Executable) else { return Role::None };
+    let Some(list) = formats.get(&crate_type) else { return Role::None };
     let mut deps = Vec::new();
     let sysroot_libs = tcx.sess.opts.sysroot.path().join("lib").join("rustlib");
     for &cnum in tcx.crates(()) {
         match list.get(cnum) {
             Some(Linkage::Static) => {}
             Some(Linkage::NotLinked) | None => continue,
+            // A dylib's dynamic dependencies (and the crates they carry)
+            // are other images, linked before this one: they resolve none
+            // of its symbols, and it only declares theirs.
+            Some(Linkage::Dynamic | Linkage::IncludedFromDylib) if dylib => continue,
             Some(_) => return note(tcx, "a dependency is linked dynamically"),
         }
         let src = tcx.used_crate_source(cnum);
@@ -147,12 +231,17 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     }
     deps.sort();
     if deps.is_empty() { return Role::None; }
+    if dylib {
+        // Statics keep their linkage: the export contract names data too,
+        // and a dylib's import cells are not this step's to fold.
+        return Role::Link { paths: deps, localize_statics: false, exports: Some(dylib_exports(tcx)) };
+    }
     let localize_statics = crate::is_win64(&tcx.sess.target)
         && tcx.sess.opts.debuginfo == rustc_session::config::DebugInfo::None
         && tcx.sess.opts.cg.link_dead_code != Some(true)
         && !tcx.sess.opts.unstable_opts.export_executable_symbols
         && tcx.sess.opts.cg.link_args.is_empty();
-    Role::Link { paths: deps, localize_statics }
+    Role::Link { paths: deps, localize_statics, exports: None }
 }
 
 // ---- libraries without native code ----
@@ -1426,7 +1515,7 @@ pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str
 /// what it changes or prints is not in the key.
 pub(crate) fn cache_root() -> Option<PathBuf> {
     const KNOWN: &[&str] = &[
-        "FORGE_LTO", "FORGE_LAZY_LIBS", "FORGE_TIME", "FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_VERIFY", "FORGE_HOME", "FORGE_BACKEND",
+        "FORGE_LTO", "FORGE_DYLIB_LTO", "FORGE_LAZY_LIBS", "FORGE_TIME", "FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_VERIFY", "FORGE_HOME", "FORGE_BACKEND",
         "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CARGO", "FORGE_RUSTC",
         "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_BUILD_STD", "FORGE_EXPERIMENTAL_WINDOWS",
         // These configure Cargo's native compiler cache or the Docker linker
@@ -1863,4 +1952,73 @@ fn a_replaced_sidecar_cannot_supply_code_for_an_earlier_archive() {
         assert!(read_bytes_for(&path, keyed, Some(&replacement)).is_ok());
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_dylib_keeps_its_export_contract_global() {
+    let e = Exports::new(["b".to_string(), "a".to_string(), "b".to_string(), String::new()]);
+    assert_eq!(e.names(), ["a", "b"]);
+    assert!(e.contains("a") && e.contains("b") && !e.contains("c"));
+    let set = |names: &[&str]| -> rustc_hash::FxHashSet<String> { names.iter().map(|s| s.to_string()).collect() };
+    let (private, asm) = (set(&["a", "c", "both"]), set(&["both"]));
+    // An executable: every name only Rust code references, but what assembly names.
+    assert!(internalizable("a", &private, &asm, None));
+    assert!(internalizable("c", &private, &asm, None));
+    assert!(!internalizable("both", &private, &asm, None));
+    assert!(!internalizable("b", &private, &asm, None));
+    // A dylib: not what other images link against either.
+    assert!(!internalizable("a", &private, &asm, Some(&e)));
+    assert!(internalizable("c", &private, &asm, Some(&e)));
+    assert!(!internalizable("both", &private, &asm, Some(&e)));
+    assert!(!internalizable("b", &private, &asm, Some(&e)));
+    assert!(internalizable("c", &private, &asm, Some(&Exports::default())));
+}
+
+#[test]
+fn a_dylib_export_contract_seeds_the_bodies_it_reads() {
+    let dir = std::env::temp_dir().join(format!("forge-dylib-seeds-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("libhelper.forge-lto");
+    // Three functions only Rust code references; `api` calls `inner`.
+    let m = ir::parse::parse_module(concat!(
+        "func @inner() -> i64 export {\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}\n",
+        "func @api() -> i64 export {\nblock0:\n  v0 = call @inner()\n  return v0\n}\n",
+        "func @unused() -> i64 export {\nblock0:\n  v0 = iconst.i64 9\n  return v0\n}\n",
+    )).unwrap();
+    let private = ["api", "inner", "unused"].map(String::from);
+    write(&path, &m, &private, &[], 3).unwrap();
+    let bodies = |own: &[&str]| -> Vec<String> {
+        let scans = make_scans(vec![scan(&path, false).unwrap()]);
+        let loaded = scans.load(own, None).unwrap();
+        let m = &loaded[0].module;
+        let mut names: Vec<String> = m.defined_funcs().map(|(id, _)| m.decls.func(id).name.clone()).collect();
+        names.sort();
+        names
+    };
+    // An executable that names none of them reads no body.
+    assert!(bodies(&["main"]).is_empty());
+    // A dylib that exports `api` reads it and what it reaches, not the rest.
+    let exports = Exports::new(["api".to_string()]);
+    let own: Vec<&str> = std::iter::once("main").chain(exports.names().iter().map(String::as_str)).collect();
+    assert_eq!(bodies(&own), ["api", "inner"]);
+    // So the pruned selection of one is not the other's.
+    assert_ne!(pruned::root_key(&["main"]), pruned::root_key(&own));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `tests/run_forge_dylib_lto.sh` with the plugin `FORGE_BACKEND` names
+/// (skipped without one): helper rlibs, the Rust dylib built from their
+/// modules, and an executable linked against it.
+#[cfg(unix)]
+#[test]
+fn a_rust_dylib_links_its_rlibs_end_to_end() {
+    let Some(plugin) = std::env::var_os("FORGE_BACKEND") else {
+        eprintln!("skipped: FORGE_BACKEND names no plugin");
+        return;
+    };
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/run_forge_dylib_lto.sh");
+    let out = std::process::Command::new("sh").arg(script).arg(plugin).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("all passed"), "{stdout}");
 }

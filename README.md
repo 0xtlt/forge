@@ -642,6 +642,16 @@ and so are test harnesses unless it was. With `FORGE_BUILD_STD=1`, std is
 part of the program too, each crate keeping its own optimization level
 (std at -O2). Numbers in "Whole program" below. See
 `crates/rustc_codegen_forge/src/lto.rs`.
+A Rust `dylib` (`crate-type = ["dylib"]`, like `librustc_driver`) gets the
+same step with `FORGE_DYLIB_LTO=1` next to `FORGE_LTO`: it links the
+modules of the crates it links statically (the dylibs it links dynamically,
+std under `-C prefer-dynamic` among them, stay boundaries) and keeps
+global what rustc exports from it, the Rust ABI of every crate it carries,
+`#[no_mangle]` symbols and its metadata symbol. Everything else only Rust
+code references becomes local. A dylib re-exporting `forge-opt` and
+`forge-ir` (15 crates, 1,056 exported symbols): `__text` 3,457,060 →
+3,351,860 bytes (−3.0%), the same exported symbols, the same behavior
+(`tests/run_forge_dylib_lto.sh` checks a small one end to end).
 `scripts/forge-sysroot.sh` builds the same std as a sysroot for
 `rustc --sysroot` (`SYSROOT=dir tests/run_unwind.sh`,
 `bench/run.py --sysroot dir`).

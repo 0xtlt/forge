@@ -447,19 +447,39 @@ fn lto_raw(module: &ForgeModule) -> bool {
 /// local or keeps, the assembly, the options, and the identity of rustc
 /// and of the plugin (`__FORGE_LTO_CACHE_ID`).
 fn whole_program_cache(module: &ForgeModule, name: &str) -> Option<(PathBuf, PathBuf)> {
-    let crate::lto::Role::Link { paths, localize_statics } = module.lto else { return None };
+    let crate::lto::Role::Link { paths, .. } = module.lto else { return None };
     if !module.whole_crate || module.dump_ir {
         return None;
     }
     crate::lto::cache_root()?;
     let t = Instant::now();
     let deps = crate::lto::deps_key(paths)?;
+    let id = std::env::var_os("__FORGE_LTO_CACHE_ID")?;
+    let lto = std::env::var_os("FORGE_LTO").unwrap_or_default();
+    let key = whole_program_key(module, name, id.as_encoded_bytes(), lto.as_encoded_bytes())?;
+    let found = crate::lto::cache_paths(&deps, &key, crate::lto::hint());
+    if crate::env_flag("FORGE_TIME") {
+        eprintln!("[forge] {name}: whole-program key in {:?}", t.elapsed());
+    }
+    found
+}
+
+/// The part of [`whole_program_cache`]'s key that is not the dependencies'
+/// modules: `cache_id` is the compiler's identity, `lto` the mode's
+/// setting. A dylib's export contract is in it: the same module internalizes
+/// differently under another contract, and an executable not at all alike.
+fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u8]) -> Option<String> {
+    let crate::lto::Role::Link { localize_statics, exports, .. } = module.lto else { return None };
     let mut k = crate::lto::Key::new();
     k.field(b"forge-whole-program 1");
-    k.field(std::env::var_os("__FORGE_LTO_CACHE_ID")?.as_encoded_bytes());
-    k.field(std::env::var_os("FORGE_LTO").unwrap_or_default().as_encoded_bytes());
+    k.field(cache_id);
+    k.field(lto);
     k.field(name.as_bytes());
     k.field(&[u8::from(*localize_statics)]);
+    // (Nothing for an executable: its keys stay what they were.)
+    if let Some(exports) = exports {
+        exports.key_into(&mut k);
+    }
     let o = &module.opts;
     k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc)).as_bytes());
     for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {
@@ -475,11 +495,7 @@ fn whole_program_cache(module: &ForgeModule, name: &str) -> Option<(PathBuf, Pat
     }
     let own_digest = forge_ir::body_cache::module_digest(&module.module, "forge-whole-program-own 1")?;
     k.field(&own_digest);
-    let found = crate::lto::cache_paths(&deps, &k.hex(), crate::lto::hint());
-    if crate::env_flag("FORGE_TIME") {
-        eprintln!("[forge] {name}: whole-program key in {:?}", t.elapsed());
-    }
-    found
+    Some(k.hex())
 }
 
 /// The dependencies' modules the whole-program step linked into this
@@ -601,7 +617,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 }
             }
         }
-        crate::lto::Role::Link { paths, localize_statics } => {
+        crate::lto::Role::Link { paths, localize_statics, exports } => {
             // Debugging aid (with FORGE_LTO_NO_INTERNALIZE=1): link only the
             // dependencies whose path contains one of these words.
             let only: Option<Vec<String>> = std::env::var("FORGE_LTO_ONLY").ok().map(|v| v.split(',').map(str::to_string).collect());
@@ -611,11 +627,14 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             // mode was not asked for by name, the executable is linked the
             // usual way, from the objects the rlibs always carry.
             // What the executable's own code names is what it can reach
-            // of the dependencies.
+            // of the dependencies; a dylib's export contract, what other
+            // images can (the walk's roots, and so in the key of the
+            // pruned selection, see `lto::pruned::root_key`).
             let decls = &module.module.decls;
             let mut own = decls.funcs.iter().map(|d| d.name.as_str())
                 .chain(decls.datas.iter().map(|d| d.name.as_str()))
-                .chain(module.asm_syms.iter().map(String::as_str));
+                .chain(module.asm_syms.iter().map(String::as_str))
+                .chain(exports.iter().flat_map(|e| e.names()).map(String::as_str));
             let (loaded, actual_key) = match crate::lto::take_or_read(&paths, &mut own) {
                 Ok(loaded) => loaded,
                 Err(e) if crate::lto::auto() => {
@@ -664,11 +683,11 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             let mut internalized = 0;
             // (Read once: the lookup was 2% of this step for carnet's bench.)
             let internalize = !crate::env_flag("FORGE_LTO_NO_INTERNALIZE");
+            let exports = exports.as_ref();
             for (i, d) in m.decls.funcs.iter_mut().enumerate() {
                 if internalize && matches!(d.linkage, Linkage::Hidden | Linkage::Export)
                     && m.bodies.get(i).is_some_and(|b| b.is_some())
-                    && private.contains(&d.name)
-                    && !asm_syms.contains(&d.name)
+                    && crate::lto::internalizable(&d.name, &private, &asm_syms, exports)
                 {
                     d.linkage = Linkage::Local;
                     internalized += 1;
@@ -679,7 +698,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             if internalize && *localize_statics && only.is_none() {
                 for d in &m.decls.datas {
                     if matches!(d.linkage, Linkage::Hidden | Linkage::Export)
-                        && private.contains(&d.name) && !asm_syms.contains(&d.name)
+                        && crate::lto::internalizable(&d.name, &private, &asm_syms, exports)
                     {
                         module.opts.private_statics.push(d.name.clone());
                     }
@@ -690,8 +709,9 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             module.module = m;
             module.opts.threads = 0;
             if crate::env_flag("FORGE_TIME") {
+                let kind = exports.map_or(String::new(), |e| format!(", dylib exporting {}", e.names().len()));
                 eprintln!(
-                    "[forge] {name}: whole program of {n} crates ({} fns, {internalized} made local): read {t1:?}, linked {:?}",
+                    "[forge] {name}: whole program of {n} crates ({} fns, {internalized} made local{kind}): read {t1:?}, linked {:?}",
                     module.module.defined_funcs().count(),
                     t0.elapsed()
                 );
@@ -761,6 +781,33 @@ fn msvc_assembly_uses_a_targeted_clang_driver() {
         assert_eq!(cmd.get_program(), program);
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-target", triple]);
     }
+}
+
+#[test]
+fn whole_program_keys_follow_the_export_contract() {
+    use crate::lto::{Exports, Role};
+    let m = crate::backend::ir::parse::parse_module("func @f() -> i64 export {\nblock0:\n  v0 = iconst.i64 1\n  return v0\n}\n").unwrap();
+    let role = |exports: Option<&[&str]>| -> &'static Role {
+        let exports = exports.map(|e| Exports::new(e.iter().map(|s| s.to_string())));
+        Box::leak(Box::new(Role::Link { paths: Vec::new(), localize_statics: false, exports }))
+    };
+    let key = |lto: &'static Role| {
+        let mut fm = ForgeModule::new(m.clone(), crate::backend::CompileOptions::default());
+        fm.lto = lto;
+        whole_program_key(&fm, "cgu", b"compiler", b"1")
+    };
+    let exe = key(role(None)).unwrap();
+    let dylib = key(role(Some(&["f"]))).unwrap();
+    assert_eq!(key(role(None)).unwrap(), exe);
+    // The same module under a dylib's contract is another program.
+    assert_ne!(exe, dylib);
+    // The contract is a set: its order and repeats do not matter.
+    assert_eq!(key(role(Some(&["f", "f"]))).unwrap(), dylib);
+    assert_eq!(key(role(Some(&["g", "f"]))).unwrap(), key(role(Some(&["f", "g"]))).unwrap());
+    assert_ne!(key(role(Some(&["f", "g"]))).unwrap(), dylib);
+    // An empty contract is still a dylib's.
+    assert_ne!(key(role(Some(&[]))).unwrap(), exe);
+    assert!(key(&Role::None).is_none());
 }
 
 /// Assembles the module's assembly text (`global_asm!` and the wrappers of
