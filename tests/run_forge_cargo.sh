@@ -15,7 +15,7 @@ export FORGE_BACKEND=${2:-$ROOT/target-plugin/release/librustc_codegen_forge.dyl
 # The nightly the plugin is built for (and forge builds with), not rustup's
 # floating `nightly`: cargo's own install records that rustc's version.
 TOOLCHAIN=${FORGE_TEST_TOOLCHAIN:-$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml" 2>/dev/null)}
-TOOLCHAIN=${TOOLCHAIN:-nightly}
+[ -n "$TOOLCHAIN" ] || { echo "cannot read toolchain channel from $ROOT/rust-toolchain.toml" >&2; exit 2; }
 unset FORGE_TEST_TOOLCHAIN
 CARGO="$HOME/.cargo/bin/cargo +$TOOLCHAIN"
 T=$(mktemp -d "${TMPDIR:-/tmp}/forge-cargo-test.XXXXXX")
