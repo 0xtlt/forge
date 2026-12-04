@@ -1876,6 +1876,7 @@ bench/run.py --dir tests/rust     # correctness programs
 tests/run_torture.sh              # tests/rust_torture vs LLVM -O2, Forge -O0..-O3 (TARGET=x86_64-apple-darwin: Rosetta 2)
 tests/torture_gen.py --seeds 0:200 # random UB-free Rust programs, LLVM vs Forge -O0..-O3
 tests/run_interop.sh              # Forge <-> LLVM ABI interop
+tests/run_wasm.sh                 # wasm32-wasip1 programs and wasm32-unknown-unknown exports in Node, LLVM vs Forge -O0 and -O3
 tests/run_unwind.sh               # panic=unwind programs + libtest, -Copt-level 0..3
 tests/run_stack_protector.sh      # -Zstack-protector=none/strong/all: canary aborts an overflow (+ x86-64 under Rosetta 2)
 TARGET=x86_64-apple-darwin tests/run_unwind.sh   # the same for x86-64 (runs under Rosetta 2)
