@@ -16,6 +16,7 @@ export FORGE_BACKEND=${2:-$ROOT/target-plugin/release/librustc_codegen_forge.dyl
 # floating `nightly`: cargo's own install records that rustc's version.
 TOOLCHAIN=${FORGE_TEST_TOOLCHAIN:-$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml" 2>/dev/null)}
 TOOLCHAIN=${TOOLCHAIN:-nightly}
+unset FORGE_TEST_TOOLCHAIN
 CARGO="$HOME/.cargo/bin/cargo +$TOOLCHAIN"
 T=$(mktemp -d "${TMPDIR:-/tmp}/forge-cargo-test.XXXXXX")
 T=$(cd "$T" && pwd -P)
