@@ -6,7 +6,7 @@
 //! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store] [--host-macros]
 //!             [--power auto|eco|max]
 //! forge <any other cargo command>    # passed to cargo unchanged
-//! forge store status | gc | path     # the shared build store
+//! forge store status | gc | verify | path  # the shared build store
 //! forge worktree seed [FROM]         # reuse another worktree's target dir
 //! forge du [DIR]                     # real disk use of a target dir
 //! forge setup [--backend PATH]       # install plugin + binary in ~/.forge
@@ -68,11 +68,12 @@ fn usage() -> ExitCode {
          \x20                  unless the profile says panic = \"abort\")\n\
          \x20     --no-store   do not read or write the shared store\n\
          \x20     --host-macros  compile proc-macros and host libraries with Forge too (Apple Arm64\n\
-         \x20                  hosts; also FORGE_HOST_MACROS=1; one that rustc cannot load goes back to LLVM)\n\
+         \x20                  and Linux glibc hosts; also FORGE_HOST_MACROS=1; one that rustc cannot\n\
+         \x20                  load goes back to LLVM)\n\
          \x20     --power auto|eco|max  how much of the machine to use (also FORGE_POWER): auto leaves\n\
          \x20                  4 cores free, and is eco on battery: half the P-cores, low clocks\n\
          \x20 forge <any other cargo command>   (passed to cargo unchanged)\n\
-         \x20 forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | path\n\
+         \x20 forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path\n\
          \x20 forge du [DIR]                     real disk use of a target dir\n\
          \x20 forge worktree seed [FROM] [--force]   clone another worktree's dependencies into target\n\
          \x20 forge setup [--backend PATH]       install the plugin and forge under ~/.forge\n\
@@ -87,7 +88,9 @@ fn usage() -> ExitCode {
          \x20 FORGE_JOBS (cargo's -j), FORGE_CODEGEN_THREADS (per rustc), FORGE_SCHEDULER=0 (do not\n\
          \x20 share the CPU budget with the other builds of the machine),\n\
          \x20 FORGE_BUILD_STD=1 (build and run: compile std with Forge too, once per toolchain and flags)\n\
-         \x20 FORGE_NATIVE_CACHE=0 (do not cache C/C++ objects; 1: without ccache even if it is installed)\n\n\
+         \x20 FORGE_NATIVE_CACHE=0 (do not cache C/C++ objects; 1: without ccache even if it is installed),\n\
+         \x20 FORGE_STORE_VERIFY=1 (quarantine store entries that fail verification, and say so),\n\
+         \x20 FORGE_ALLOW_UNTRUSTED_BACKEND=1 (load a plugin that other users could have replaced)\n\n\
          IR tools:\n  forge compile in.fir -o out.o [-O0..-O3] [--verify] [--target T] [-j N]\n  forge disasm in.fir [-O..]\n  forge opt in.fir [-O..]          (print optimized IR)\n  forge bench in.fir [-O..] [-n ITERS] [-j N]\n  forge gen out.fir [NUM_FUNCS] [--big]"
     );
     ExitCode::from(2)

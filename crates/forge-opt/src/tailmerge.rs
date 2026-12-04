@@ -2005,6 +2005,7 @@ fn apply(f: &mut Function, members: &[Block], tails: &[Vec<Inst>], srcs: &[Src],
         }
         let tys: SmallVec<[Type; 2]> = f.inst_results(x).map(|v| f.value_type(v)).collect();
         let ni = f.make_inst(d, &tys);
+        f.copy_loc(x, ni);
         res[k] = f.inst_results(ni).collect();
         body.push(ni);
     }

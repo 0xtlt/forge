@@ -329,8 +329,21 @@ fn keep(dir: &Path) -> Option<Slot> {
     owner.exists().then_some(slot)
 }
 
-/// Is one of these processes stopped (`^Z`, SIGSTOP)?
-#[cfg(unix)]
+/// Is one of these processes stopped (`^Z`, SIGSTOP)? On Linux, from
+/// `/proc` (a slim container has no `ps`).
+#[cfg(target_os = "linux")]
+fn stopped(pids: &[u32]) -> bool {
+    pids.iter().any(|pid| fs::read(format!("/proc/{pid}/stat")).is_ok_and(|bytes| proc_stat_stopped(&String::from_utf8_lossy(&bytes))))
+}
+
+/// The state in `/proc/<pid>/stat` follows the command name, which is in
+/// parentheses and may hold any character: `T` stopped, `t` traced.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn proc_stat_stopped(stat: &str) -> bool {
+    stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with(['T', 't']))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 fn stopped(pids: &[u32]) -> bool {
     let list: Vec<String> = pids.iter().map(u32::to_string).collect();
     !list.is_empty()
@@ -1145,11 +1158,21 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn proc_stat_names_the_state_after_the_command() {
+        assert!(proc_stat_stopped("1234 (sleep) T 1 1234 1234 0 -1"));
+        assert!(proc_stat_stopped("1234 (a) b) t 1 1234"));
+        assert!(!proc_stat_stopped("1234 (rustc) S 1 1234 1234 0 -1"));
+        assert!(!proc_stat_stopped("1234 (T) R 1"));
+        assert!(!proc_stat_stopped("garbage"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_stopped_process_is_noticed() {
         let mut child = Command::new("sleep").arg("60").spawn().unwrap();
-        let signal = |name: &str| assert!(Command::new("kill").args([name, &child.id().to_string()]).status().unwrap().success());
+        // The shell's `kill`: a slim Linux image has no `/bin/kill`.
+        let signal = |name: &str| assert!(Command::new("sh").args(["-c", &format!("kill {name} {}", child.id())]).status().unwrap().success());
         assert!(!stopped(&[child.id()]));
         signal("-STOP");
         let t = Instant::now();

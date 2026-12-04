@@ -128,10 +128,21 @@ impl TargetIsa for X64Isa {
         let func = split.as_ref().unwrap_or(func);
         let legal = forge_codegen::legalize::legalize_i128(func, decls, &mut ctx.legalize)?;
         let func = legal.as_ref().unwrap_or(func);
+        // Stack protector: the canary checks are ordinary IR from here on;
+        // the guard load and the canary's place in the frame are ours.
+        let fail = if self.triple.is_msvc() {
+            forge_codegen::stack_protect::FailHandler::SecurityCheckCookie
+        } else {
+            forge_codegen::stack_protect::FailHandler::StackChkFail
+        };
+        let protected = forge_codegen::stack_protect::protect(func, fail);
+        let canary_slot = protected.as_ref().map(|(_, slot)| slot.0);
+        let func = protected.as_ref().map_or(func, |(f, _)| f);
         let mut s = ctx.take_isa_scratch::<Scratch>();
         let r = (|| {
             s.lower.win64 = self.triple.format == forge_codegen::BinaryFormat::Coff;
             s.lower.msvc = self.triple.is_msvc();
+            s.lower.canary_slot = canary_slot;
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
             emit::finish(&mut s.lower, &mut s.emit, &self.env, func, self.darwin)

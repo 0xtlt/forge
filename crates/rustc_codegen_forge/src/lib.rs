@@ -113,6 +113,13 @@ impl CodegenBackend for ForgeCodegenBackend {
                 sess.dcx().fatal("rustc_codegen_forge: wasm32 +atomics requires LLVM; Forge only supports unshared memory");
             }
         }
+        // Exploit mitigations Forge does not implement must not vanish
+        // silently: say which ones the code compiled here lacks.
+        for missing in unsupported_mitigations(&sess.opts) {
+            sess.dcx().warn(format!(
+                "rustc_codegen_forge: {missing} is not implemented by the Forge backend; this crate's code is built without it (use `forge build --llvm`, or drop the flag)"
+            ));
+        }
         // rustc's jobserver client (`jobserver::Proxy`) has installed the
         // `jobserver` crate's `SIGUSR1` handler, which neither restarts
         // reads nor resets itself: macOS cannot report that, so say it.
@@ -253,6 +260,32 @@ impl CodegenBackend for ForgeCodegenBackend {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// The hardening flags of `opts` whose code generation Forge lacks. The
+/// linker-level ones (`relro-level`, PIE, NX stack, `/DYNAMICBASE`,
+/// `/NXCOMPAT`) are rustc's linker arguments and apply as with LLVM;
+/// overflow checks and debug assertions are MIR, which Forge compiles.
+fn unsupported_mitigations(opts: &rustc_session::config::Options) -> Vec<&'static str> {
+    use rustc_session::config::{CFGuard, CFProtection};
+    use rustc_target::spec::StackProtector;
+    let mut missing = Vec::new();
+    if opts.unstable_opts.stack_protector != StackProtector::None {
+        missing.push("-Z stack-protector");
+    }
+    if opts.cg.control_flow_guard != CFGuard::Disabled {
+        missing.push("-C control-flow-guard");
+    }
+    if opts.unstable_opts.cf_protection != CFProtection::None {
+        missing.push("-Z cf-protection");
+    }
+    if opts.unstable_opts.branch_protection.is_some() {
+        missing.push("-Z branch-protection");
+    }
+    if !opts.unstable_opts.sanitizer.is_empty() {
+        missing.push("-Z sanitizer");
+    }
+    missing
 }
 
 /// For optimized, stripped executables, use the archive prepared from the

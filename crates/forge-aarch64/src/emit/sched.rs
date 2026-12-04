@@ -140,6 +140,7 @@ pub struct Scratch {
     /// Per node: the compare that folds into it (`u8::MAX`: none).
     glue: Vec<u8>,
     tmp: Vec<MInst>,
+    locs_tmp: Vec<u64>,
     /// Per vreg: operand reads still to schedule in the region.
     remaining: Vec<u32>,
     /// Per vreg: reads in the region.
@@ -349,9 +350,11 @@ fn bank(class: RegClass) -> usize {
 /// Schedules every region of the blocks `hot` selects (by index in
 /// `mblocks`); returns the number of regions whose order changed. `uses`
 /// counts the reads of each vreg in the whole function (block arguments
-/// included).
+/// included). `locs` is the source location of each instruction (empty
+/// without debug info): it moves with its instruction.
 pub(crate) fn schedule(
     insts: &mut [MInst],
+    locs: &mut [u64],
     mblocks: &[MBlock],
     hot: &[bool],
     uses: &[u32],
@@ -380,6 +383,11 @@ pub(crate) fn schedule(
             }
             if schedule_region(&mut insts[start..i], uses, vreg_class, s) {
                 changed += 1;
+                if let Some(region) = locs.get_mut(start..i) {
+                    s.locs_tmp.clear();
+                    s.locs_tmp.extend(s.order.iter().map(|&k| region[k as usize]));
+                    region.copy_from_slice(&s.locs_tmp);
+                }
             }
             start = i;
         }
@@ -695,7 +703,7 @@ mod tests {
         }
         let classes = vec![RegClass::Int; 64];
         let mb = [MBlock { id: 0, start: 0, end: out.len() as u32, ..Default::default() }];
-        schedule(&mut out, &mb, &[true], &uses, &classes, &mut Scratch::default());
+        schedule(&mut out, &mut [], &mb, &[true], &uses, &classes, &mut Scratch::default());
         out
     }
 
@@ -821,13 +829,19 @@ mod tests {
         let blk = [ld(10, 1, 0), add(11, 10, 3), ld(12, 11, 0), ld(20, 2, 0), add(21, 20, 3), ld(22, 21, 0), add(30, 12, 22)];
         let mut insts: Vec<MInst> = blk.iter().chain(blk.iter()).copied().collect();
         let orig = insts.clone();
+        // The source location of each instruction: its place.
+        let mut locs: Vec<u64> = (0..14).collect();
         let uses = vec![2u32; 64];
         let mbs = [MBlock { id: 0, start: 0, end: 7, ..Default::default() }, MBlock { id: 1, start: 7, end: 14, ..Default::default() }];
-        let n = schedule(&mut insts, &mbs, &[true, false], &uses, &[RegClass::Int; 64], &mut Scratch::default());
+        let n = schedule(&mut insts, &mut locs, &mbs, &[true, false], &uses, &[RegClass::Int; 64], &mut Scratch::default());
         assert_eq!(n, 1);
         assert_permutation(&orig[..7], &insts[..7]);
         assert_ne!(orig[..7], insts[..7]);
         assert_eq!(orig[7..], insts[7..]);
+        // The locations moved with the instructions.
+        for (mi, &at) in insts.iter().zip(&locs) {
+            assert_eq!(*mi, orig[at as usize]);
+        }
     }
 
     #[test]
@@ -936,9 +950,9 @@ mod tests {
         let mb = [MBlock { id: 0, start: 0, end: src.len() as u32, ..Default::default() }];
         let mut a = src.clone();
         let mut b = src.clone();
-        schedule(&mut a, &mb, &[true], &uses, &classes, &mut Scratch::default());
+        schedule(&mut a, &mut [], &mb, &[true], &uses, &classes, &mut Scratch::default());
         let mut s = Scratch::default();
-        schedule(&mut b, &mb, &[true], &uses, &classes, &mut s);
+        schedule(&mut b, &mut [], &mb, &[true], &uses, &classes, &mut s);
         assert_eq!(a, b);
         assert_permutation(&src, &a);
         // Nothing leaves its region of MAX_REGION instructions.

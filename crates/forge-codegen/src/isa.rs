@@ -43,6 +43,17 @@ pub enum LibCall {
     /// `__tls_get_addr`: the address of a thread-local variable (ELF
     /// general-dynamic TLS on x86-64); called by its own code sequence.
     TlsGetAddr,
+    /// Not a function: the stack-protector guard `__stack_chk_guard`. A
+    /// `call` of its reserved id is the guard load of
+    /// [`crate::stack_protect`], which the ISA expands in place.
+    StackChkGuard,
+    /// `__stack_chk_fail()`: a stack-protector canary was overwritten.
+    StackChkFail,
+    /// Not a function: the Windows stack-protector guard
+    /// `__security_cookie`.
+    SecurityCookie,
+    /// `__security_check_cookie(cookie)` (Windows MSVC).
+    SecurityCheckCookie,
 }
 
 impl LibCall {
@@ -67,7 +78,21 @@ impl LibCall {
             LibCall::WinChkstkMsvc => "__chkstk",
             LibCall::WinTlsIndex => "_tls_index",
             LibCall::TlsGetAddr => "__tls_get_addr",
+            LibCall::StackChkGuard => "__stack_chk_guard",
+            LibCall::StackChkFail => "__stack_chk_fail",
+            LibCall::SecurityCookie => "__security_cookie",
+            LibCall::SecurityCheckCookie => "__security_check_cookie",
         }
+    }
+
+    /// The symbol names a data object, not a function.
+    pub fn is_data(self) -> bool {
+        matches!(self, LibCall::WinTlsIndex | LibCall::StackChkGuard | LibCall::SecurityCookie)
+    }
+
+    /// Calls never return.
+    pub fn noreturn(self) -> bool {
+        matches!(self, LibCall::StackChkFail)
     }
 }
 
@@ -238,7 +263,7 @@ pub struct CompiledFunction {
     pub lsda: Vec<u8>,
     /// Line-table rows: `(code offset, packed source location)` by
     /// increasing offset; empty without debug info.
-    pub lines: Vec<(u32, u32)>,
+    pub lines: Vec<(u32, u64)>,
 }
 
 /// A call instruction with an unwind edge: byte offsets in the function's code.
