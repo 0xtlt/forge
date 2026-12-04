@@ -18,7 +18,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
 OUT=${OUT:-$ROOT/target-tests/wasm}
 TOOLCHAIN=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")
-RUSTC="$HOME/.cargo/bin/rustc +${TOOLCHAIN:-nightly} --edition=2021 -Cpanic=abort -Cstrip=debuginfo -Awarnings"
+RUSTC_BIN=${RUSTC_BIN:-$([ -x "$HOME/.cargo/bin/rustc" ] && echo "$HOME/.cargo/bin/rustc" || command -v rustc)}
+RUSTC="$RUSTC_BIN +${TOOLCHAIN:-nightly} --edition=2021 -Cpanic=abort -Cstrip=debuginfo -Awarnings"
 WASI="$ROOT/tests/rust/arith.rs $ROOT/tests/rust/semantics.rs
 $ROOT/tests/rust/regress.rs $ROOT/tests/rust/pointer_distance.rs $ROOT/tests/rust/wasm_edge.rs
 $ROOT/tests/rust/wasm_simd.rs
