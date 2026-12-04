@@ -213,7 +213,9 @@ fn split_load(
             None => match reloaded.iter().find(|x| x.0 == p) {
                 Some(x) => x.1,
                 None => {
-                    let (ai, a) = make1(f, InstData::StackAddr { slot: s, offset: 0 }, Type::I64);
+                    // A pointer of the target's width (`i32` on wasm32).
+                    let ptr_ty = f.ptr_ty();
+                    let (ai, a) = make1(f, InstData::StackAddr { slot: s, offset: 0 }, ptr_ty);
                     let (li, v) = make1(f, InstData::Load { ty, flags, addr: a, offset: soff }, ty);
                     let at = f.block_insts(p).len() - 1;
                     f.blocks[p.index()].insts.splice(at..at, [ai, li]);

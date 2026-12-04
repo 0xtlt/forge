@@ -130,6 +130,8 @@ struct Outline {
     /// Sections the shrinker never rewrites (Memory, Global, Data,
     /// DataCount, Table, custom), by position in `order`.
     fixed: Vec<Vec<u8>>,
+    /// Number of types: `Some(0)` without a Type section, `None` when the
+    /// Type section holds a form [`parse_type_section`] does not read.
     types: Option<usize>,
     /// (module, name, kind) of every import.
     imports: Vec<(Vec<u8>, Vec<u8>, u8)>,
@@ -219,7 +221,12 @@ fn outline(bytes: &[u8]) -> Result<Outline, String> {
                         }
                         0x02 => skip_limits(&mut c).ok_or_else(|| bad("import"))?,
                         0x03 => {
-                            c.take(2)?;
+                            // A plain value type and a mutability flag;
+                            // typed references are longer and not read.
+                            let (ty, mutable) = (c.byte()?, c.byte()?);
+                            if !is_valtype(ty) || mutable > 1 {
+                                return Err(bad("import"));
+                            }
                         }
                         _ => return Err(bad("import")),
                     }
@@ -274,6 +281,9 @@ fn outline(bytes: &[u8]) -> Result<Outline, String> {
             _ => o.fixed.push(payload.to_vec()),
         }
     }
+    if !o.order.iter().any(|&(id, _)| id == 1) {
+        o.types = Some(0);
+    }
     if o.funcs.len() != o.bodies.len() && (has_func_section || !o.bodies.is_empty()) {
         return Err(format!("{} functions but {} bodies", o.funcs.len(), o.bodies.len()));
     }
@@ -305,6 +315,11 @@ pub fn check_shrunk(before: &[u8], after: &[u8]) -> Result<(), String> {
     }
     if a.elem_lens != b.elem_lens || a.start.is_some() != b.start.is_some() {
         return Err("the element segments or the start function changed".into());
+    }
+    // A Type section that read before reads after: a failed parse of
+    // `after` must not skip the index checks below.
+    if a.types.is_some() != b.types.is_some() {
+        return Err("the Type section no longer parses".into());
     }
     if b.funcs.len() > a.funcs.len() || b.types > a.types {
         return Err("the module gained functions or types".into());
@@ -1653,6 +1668,24 @@ mod tests {
         let mem1 = module(&[(5, vec![1, 0, 1])]);
         let mem2 = module(&[(5, vec![1, 0, 2])]);
         assert!(check_shrunk(&mem1, &mem2).is_err());
+        // A Type section that no longer parses would skip the type and
+        // body index checks.
+        let unparsed = module(&[(1, vec![1, 0x5F, 0, 0]), (3, vec![1, 7]), (10, code(&[vec![0, 0x10, 9, 0x0B]]))]);
+        assert!(check_shrunk(&good, &unparsed).is_err());
+        // Without a Type section, a function names a type past the end.
+        let typeless = module(&[(3, vec![1, 0]), (10, code(&[vec![0, 0x0B]]))]);
+        assert!(check_shrunk(&typeless, &typeless).is_err());
+    }
+
+    #[test]
+    fn check_shrunk_reads_imported_globals() {
+        // (import "m" "g" (global i32)) and (global (mut i64)).
+        let globals = |t: u8, m: u8| module(&[(2, vec![2, 1, b'm', 1, b'g', 3, 0x7F, 0, 1, b'm', 1, b'h', 3, t, m])]);
+        let ok = globals(0x7E, 1);
+        check_shrunk(&ok, &ok).unwrap();
+        // Not a value type, or a mutability flag that is neither 0 nor 1.
+        assert!(check_shrunk(&ok, &globals(0x40, 0)).is_err());
+        assert!(check_shrunk(&ok, &globals(0x7E, 2)).is_err());
     }
 
     #[test]

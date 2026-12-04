@@ -121,6 +121,16 @@ fn const_operand_bytes<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &Operand<'tc
     }
 }
 
+/// The memory index of `llvm.wasm.memory.{size,grow}`, if a constant.
+fn wasm_memory_index<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &Operand<'tcx>) -> Option<u128> {
+    let c = op.constant()?;
+    let cv = fx.monomorphize(c.const_);
+    match cv.eval(fx.tcx, fx.typing_env(), c.span).ok()? {
+        ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Int(i)) => Some(i.to_bits(i.size())),
+        _ => None,
+    }
+}
+
 /// A SIMD type that maps onto (the low half of) one `v128` register.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VecTy {
@@ -1341,7 +1351,8 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
     }
     // `core::arch::wasm32::memory_{size,grow}` (dlmalloc, std's allocator
     // on wasm32-unknown-unknown): imports the wasm backend lowers to the
-    // instructions. Memory 0: Forge does not target multi-memory.
+    // instructions. Memory 0: Forge does not target multi-memory, so the
+    // memory index (a const generic, LLVM's `immarg`) must be 0.
     if fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32
         && let Some(lib) = match name {
             "llvm.wasm.memory.size.i32" => Some(crate::WASM_MEMORY_SIZE),
@@ -1349,6 +1360,11 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             _ => None,
         }
     {
+        match args.first().map(|a| wasm_memory_index(fx, &a.node)) {
+            Some(Some(0)) => {}
+            Some(Some(m)) => fx.tcx.dcx().span_fatal(span, format!("`{name}` of memory {m}: rustc_codegen_forge only supports memory 0")),
+            _ => fx.tcx.dcx().span_fatal(span, format!("`{name}` needs a constant memory index")),
+        }
         let values: Vec<_> = (1..args.len()).map(|i| op(fx, i).load_scalar(fx)).collect();
         let params = vec![Type::I32; values.len()];
         let r = fx.lib_call(lib, &params, &[Type::I32], &values)[0];

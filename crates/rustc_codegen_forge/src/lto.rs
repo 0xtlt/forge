@@ -183,7 +183,10 @@ pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
         };
         for (_, inst) in f.layout_insts() {
             let reads = |v: ir::Value| match *f.inst(inst) {
-                InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => f.resolve(addr) == f.resolve(v),
+                // A volatile load is an access the program performs, not
+                // a read to fold (LLVM's `globalopt` keeps those too).
+                InstData::Load { addr, flags, .. } => !flags.contains(MemFlags::VOLATILE) && f.resolve(addr) == f.resolve(v),
+                InstData::AtomicLoad { addr, .. } => f.resolve(addr) == f.resolve(v),
                 InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [dst, src, len] } => {
                     let v = f.resolve(v);
                     f.resolve(src) == v && f.resolve(dst) != v && f.resolve(len) != v
@@ -2273,6 +2276,7 @@ fn statics_nothing_live_writes_become_read_only() {
         "data @table local rodata align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\" reloc 0 @held\n",
         "data @public hidden bss align 4 zero 4\n",
         "data @big local bss align 1 zero 4096\n",
+        "data @volatile local bss align 4 zero 4\n",
         "func @set_used() local {\nblock0:\n  v0 = symbol_addr @used\n  v1 = iconst.i8 1\n  atomic_store relaxed v1, v0\n  return\n}\n",
         "func @sink(i64) export {\nblock0(v0: i64):\n  return\n}\n",
         "func @main() -> i64 export {\nblock0:\n",
@@ -2283,6 +2287,7 @@ fn statics_nothing_live_writes_become_read_only() {
         "  v6 = symbol_addr @table\n  v7 = load.i64 notrap aligned v6\n",
         "  v8 = symbol_addr @public\n  v9 = load.i32 notrap aligned v8\n",
         "  v10 = symbol_addr @big\n  v11 = load.i32 notrap aligned v10\n",
+        "  v13 = symbol_addr @volatile\n  v14 = load.i32 volatile v13\n",
         "  v12 = iconst.i64 0\n  return v12\n}\n",
     )).unwrap();
     let private: std::collections::HashSet<String> = ["read"].map(String::from).into();
@@ -2291,7 +2296,7 @@ fn statics_nothing_live_writes_become_read_only() {
     // `set_used` is never called: its store does not count.
     assert_eq!(kind("used"), ir::DataKind::ReadOnly);
     assert_eq!(kind("read"), ir::DataKind::ReadOnly);
-    for n in ["written", "escapes", "held", "public", "big"] {
+    for n in ["written", "escapes", "held", "public", "big", "volatile"] {
         assert_eq!(kind(n), ir::DataKind::Zeroed, "{n}");
     }
     // The atomic load of a constant is a plain load.

@@ -112,7 +112,17 @@ pub(crate) fn codegen_int_binop<'tcx>(
         _ => bug(format_args!("int binop {bin_op:?}")),
     };
     let b = if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr) { fx.bcx.int_cast(b, ty, false) } else { b };
-    if !crate::is_win64(&fx.tcx.sess.target) && ty == Type::I128 && matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem) {
+    // On wasm32 the IR operation stays: `forge-wasm` calls the helper with
+    // the C ABI's `sret` pointer that compiler_builtins defines it with,
+    // where a call to `__udivti3(i128, i128) -> i128` would not match that
+    // definition (invalid IR in compiler_builtins itself, or once LTO
+    // merges it).
+    let wasm = fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32;
+    if !crate::is_win64(&fx.tcx.sess.target)
+        && !wasm
+        && ty == Type::I128
+        && matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem)
+    {
         let name = match op {
             BinaryOp::Sdiv => "__divti3",
             BinaryOp::Udiv => "__udivti3",

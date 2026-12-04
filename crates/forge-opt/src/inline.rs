@@ -1944,10 +1944,12 @@ fn inline_body_eligible(d: &FuncDecl, body: &Function) -> bool {
 }
 
 /// Whether the call `i` passes what `sig` takes and expects what it
-/// returns. Not always so: on wasm32 the helper calls that lower 128-bit
-/// division name `__udivti3(i128, i128) -> i128`, which compiler_builtins
-/// defines with the C ABI's `sret` pointer instead (the linker matches the
-/// two; a copy of the body would read parameters the call does not pass).
+/// returns. Not always so: a runtime helper declared with the IR's types
+/// (`__udivti3(i128, i128) -> i128`) can meet a definition with the C
+/// ABI's `sret` pointer instead (compiler_builtins on wasm32; the linker
+/// matches the two, and a copy of the body would read parameters the call
+/// does not pass). The frontend no longer emits that call on wasm32; this
+/// stays for IR from elsewhere.
 fn call_matches_signature(f: &Function, i: Inst, args: ValueList, sig: &Signature) -> bool {
     let args = f.list(args);
     args.len() == sig.params.len()

@@ -10160,6 +10160,44 @@ block0(v0: i64, v1: i64):
 }
 
 #[test]
+fn tagphi_reloads_through_a_pointer_of_the_target_width() {
+    // On wasm32 a reload at the end of a predecessor takes the slot's
+    // address as an `i32`; an `i64` `stack_addr` does not verify there
+    // (`FORGE_VERIFY_EACH_PASS=1` on std for wasm32).
+    let src = r#"ptr32
+func @copied(i32, i32) -> i32 export {
+  ss0 = slot 16 align 4
+block0(v0: i32, v1: i32):
+  v2 = stack_addr ss0
+  brif v1, block1, block2
+block1:
+  v9 = iconst.i32 8
+  memcpy v2, v0, v9
+  jump block3
+block2:
+  v3 = iconst.i32 0
+  store v3, v2
+  jump block3
+block3:
+  v4 = load.i32 v2
+  brif v4, block4, block5
+block4:
+  v5 = load.i32 v2+4
+  return v5
+block5:
+  v7 = iconst.i32 77
+  return v7
+}
+"#;
+    let m = passes(src, &["tagphi"]);
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{}", text(&m, "copied")));
+    let t = text(&m, "copied");
+    // The constant on one edge, a reload after the copy on the other.
+    assert_has(&t, "store v4, v2\n  jump block3(v4)");
+    assert_eq!(count(&t, "stack_addr ss0"), 2, "{t}");
+}
+
+#[test]
 fn build_in_place_keeps_volatile_stores_at_their_original_address() {
     // The volatile access itself is observable, even when nobody reads
     // the temporary until the copy. Moving it to the copy changes its

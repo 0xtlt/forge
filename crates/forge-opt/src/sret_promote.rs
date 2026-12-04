@@ -61,8 +61,9 @@ type Group = (u32, u32, SmallVec<[Access; 4]>);
 /// Accesses that overlap form one field (the variants of an enum: an `i8`
 /// tag and an `i32` at offset 0, an `i64` and an `f64` payload): of their
 /// type when they all agree, else an integer as wide as the bytes they
-/// cover (at most 8, rounded up to a power of two), which SROA reads and
-/// writes with bitcasts, shifts and masks.
+/// cover (1, 2, 4 or 8 of them; any other width is rejected rather than
+/// rounded up), which SROA reads and writes with bitcasts, shifts and
+/// masks.
 fn plan_callee(f: &Function, p: Value) -> Result<Plan, &'static str> {
     let mut accesses: SmallVec<[Access; 16]> = SmallVec::new();
     for (_, i) in f.layout_insts() {
@@ -124,7 +125,14 @@ fn plan_callee(f: &Function, p: Value) -> Result<Plan, &'static str> {
         let ty = if uniform && acc.iter().all(|a| a.1 == first) {
             first
         } else {
-            let size = (end - start).next_power_of_two();
+            // Exactly the bytes the group covers: rounding up to a power
+            // of two would have every call store bytes no path of the
+            // callee writes (an interior hole), clobbering what the
+            // caller keeps there (`ArgPurpose::StructReturn`).
+            let size = end - start;
+            if !size.is_power_of_two() {
+                return Err("overlapping fields of no integer width");
+            }
             let next = groups.get(k + 1).map_or(u32::MAX, |g| g.0);
             if size > 8 || start + size > next {
                 return Err("overlapping fields");
@@ -576,6 +584,24 @@ block2:
             check_refines(&a, &b).unwrap_or_else(|e| panic!("main({x}): {e}\n{m}"));
         }
         (m, touched)
+    }
+
+    #[test]
+    fn overlapping_fields_are_not_widened_over_a_hole() {
+        // An `i16` at 0 and at 1 cover three bytes, an `i32` follows at 4:
+        // an `i32` field at 0 would have every call store byte 3, an
+        // interior hole no path of the callee writes.
+        let plan = |b: u32| {
+            let src = format!(
+                "ptr32\nfunc @f(i32 sret, i32) local noinline {{\nblock0(v0: i32, v1: i32):\n  v2 = trunc.i16 v1\n  store notrap v1, v0+4\n  brif v1, block1, block2\nblock1:\n  store notrap v2, v0\n  return\nblock2:\n  store notrap v2, v0+{b}\n  return\n}}\n"
+            );
+            let m = parse(&src);
+            let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+            plan_callee(f, f.block_params(f.entry_block().unwrap())[0]).map(|p| p.fields.iter().map(|x| (x.off, x.ty)).collect::<Vec<_>>())
+        };
+        assert!(plan(1).is_err());
+        // Two bytes apart they do not overlap: two `i16` fields.
+        assert_eq!(plan(2).unwrap(), vec![(0, Type::I16), (2, Type::I16), (4, Type::I32)]);
     }
 
     #[test]

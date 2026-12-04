@@ -1551,9 +1551,15 @@ fn build_std_args(parsed: &CargoArgs, tc: &Toolchain, targets: &[String]) -> Res
         return Err("the toolchain has no `rust-src` component (`rustup component add rust-src`)".into());
     }
     // WebAssembly only aborts: `panic_unwind` does not build there, and
-    // cargo builds what the program needs from `std,panic_abort`.
-    let wasm = targets.iter().map(String::as_str).chain(targets.is_empty().then_some(tc.host())).all(|t| t.starts_with("wasm32"));
-    let crates = if wasm { "std,panic_abort" } else { "std,panic_unwind,panic_abort" };
+    // cargo builds what the program needs from `std,panic_abort`. One
+    // `-Zbuild-std` list serves every target of the build, so wasm32 next
+    // to a native target (which needs `panic_unwind`) has none that fits.
+    let all = || targets.iter().map(String::as_str).chain(targets.is_empty().then_some(tc.host()));
+    let wasm = all().filter(|t| t.starts_with("wasm32")).count();
+    if wasm != 0 && wasm != all().count() {
+        return Err("wasm32 and native targets in one build (build them separately)".into());
+    }
+    let crates = if wasm != 0 { "std,panic_abort" } else { "std,panic_unwind,panic_abort" };
     let mut extra = vec![format!("-Zbuild-std={crates}")];
     if targets.is_empty() {
         // `-Zbuild-std` needs an explicit target: the binary goes to
@@ -3413,8 +3419,12 @@ mod tests {
         assert_eq!(args("build -Zbuild-std=core --target x").unwrap(), "build -Zbuild-std=core --target x");
         let wasm = build_std_args(&parse("build --release"), &tc, &["wasm32-wasip1".into()]).unwrap();
         assert_eq!(wasm.join(" "), "build --release -Zbuild-std=std,panic_abort");
-        let mixed = build_std_args(&parse("build"), &tc, &["wasm32-unknown-unknown".into(), "aarch64-apple-darwin".into()]).unwrap();
-        assert_eq!(mixed.join(" "), "build -Zbuild-std=std,panic_unwind,panic_abort");
+        // No `-Zbuild-std` list fits wasm32 and a native target at once:
+        // `panic_unwind` does not build for wasm32, the native one needs it.
+        let mixed = build_std_args(&parse("build"), &tc, &["wasm32-unknown-unknown".into(), "aarch64-apple-darwin".into()]);
+        assert!(mixed.unwrap_err().contains("wasm32 and native"));
+        let both = build_std_args(&parse("build"), &tc, &["wasm32-unknown-unknown".into(), "wasm32-wasip1".into()]).unwrap();
+        assert_eq!(both.join(" "), "build -Zbuild-std=std,panic_abort");
         assert!(args("test").is_err() && args("install --path .").is_err());
         fs::remove_dir_all(&dir).unwrap();
     }

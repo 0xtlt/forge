@@ -165,6 +165,14 @@ pub enum ArgPurpose {
     #[default]
     Normal,
     /// Pointer to caller-allocated return storage (x8 on AArch64, first arg on x86-64 SysV).
+    ///
+    /// The contract the optimizer relies on (`sret_promote`, `memcpyopt`):
+    /// the storage is at least as large as the returned value and does not
+    /// alias any other argument or memory the callee reaches; the callee
+    /// keeps no usable pointer to it after returning (as for `ByRef`); and
+    /// it may write any byte of the value on some path. A byte that no path
+    /// of the callee writes (padding, a hole between fields) keeps what the
+    /// caller had there, so a rewrite must never store over it.
     StructReturn,
     /// The first register-sized piece of an AArch64 by-value composite.
     /// All pieces travel in consecutive registers or in one stack slot.
