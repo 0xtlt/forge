@@ -113,17 +113,29 @@ impl Fixture {
                 cmd.env_remove(&name);
             }
         }
-        let out = cmd
-            .args(args)
+        cmd.args(args)
             .current_dir(self.0.join("project"))
             .env("FORGE_HOME", self.home())
             .env("RUSTUP_HOME", self.0.join("rustup"))
             .env("CARGO_HOME", self.0.join("cargo-home"))
             .env("PATH", format!("{}:/usr/bin:/bin", self.0.join("path").display()))
             .env("SHELL", "/bin/zsh")
-            .envs(env.iter().copied())
-            .output()
-            .unwrap();
+            .envs(env.iter().copied());
+        // On Linux, a sibling test thread's fork() can briefly hold a writable
+        // fd to a freshly-copied test executable before exec() closes it.
+        let out = {
+            let mut tries = 0;
+            loop {
+                match cmd.output() {
+                    Ok(o) => break o,
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        };
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         Out { code: out.status.code().unwrap(), stdout: text(&out.stdout), stderr: text(&out.stderr) }
     }
