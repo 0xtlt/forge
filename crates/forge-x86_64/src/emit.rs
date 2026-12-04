@@ -23,7 +23,7 @@
 
 use forge_codegen::{Literal, append_literals, intern_literal};
 use forge_codegen::regalloc::{
-    INST_IS_MOVE as INST_IS_MOVE_FLAG, INST_REUSE_HINT as INST_REUSE_HINT_FLAG, INST_UNWINDS as INST_UNWINDS_FLAG, NO_CLOBBER as NO_CLOBBER_ID,
+    INST_IS_MOVE as INST_IS_MOVE_FLAG, INST_REUSE_COMMUTES as INST_REUSE_COMMUTES_FLAG, INST_REUSE_HINT as INST_REUSE_HINT_FLAG, INST_UNWINDS as INST_UNWINDS_FLAG, NO_CLOBBER as NO_CLOBBER_ID,
 };
 use forge_codegen::{
     CodegenError, CompiledFunction, Loc, Operand, OperandKind, PReg, RaFunc, RaOutput, Reg, RegAllocator, RegClass, RegEnv, Reloc,
@@ -935,7 +935,7 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
             let flags = if mi.is_move() {
                 INST_IS_MOVE_FLAG
             } else if mi.wants_reuse() {
-                INST_REUSE_HINT_FLAG
+                if mi.reuse_commutes() { INST_REUSE_HINT_FLAG | INST_REUSE_COMMUTES_FLAG } else { INST_REUSE_HINT_FLAG }
             } else if matches!(mi, MInst::Invoke { .. }) {
                 INST_UNWINDS_FLAG
             } else {

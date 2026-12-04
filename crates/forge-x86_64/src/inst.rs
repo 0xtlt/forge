@@ -818,6 +818,18 @@ impl MInst {
         )
     }
 
+    /// With [`MInst::wants_reuse`]: `rd` may take `rm`'s register as well
+    /// as `rn`'s, because the emitter then swaps the inputs (`op rd, rn`).
+    pub fn reuse_commutes(&self) -> bool {
+        match self {
+            MInst::Alu { op, .. } => op.commutes(),
+            MInst::VAlu { comm, .. } => *comm,
+            // `cmov` inverts its condition when `rd` holds `rn`.
+            MInst::Cmov { cc, .. } => !matches!(cc, Cc::FEq | Cc::FNe),
+            _ => false,
+        }
+    }
+
     pub fn clobbers(&self, infos: &[CallInfo]) -> Option<PRegSet> {
         match self {
             MInst::Call { info, .. } | MInst::RawCall { info, .. } | MInst::CallInd { info, .. } | MInst::TlsAddr { info, .. } => {
