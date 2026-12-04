@@ -1099,6 +1099,18 @@ impl<'a> LowerCx<'a> {
         (base, at)
     }
 
+    /// Whether the local of `v` holds a value below `n` (a power of two):
+    /// a constant, or the `and` of a mask below it.
+    fn below(&self, v: Value, n: u32) -> bool {
+        let f = self.func;
+        let fits = |v: Value| f.iconst_value(f.resolve(v)).is_some_and(|c| (c as u64 & f.value_type(f.resolve(v)).mask()) < u64::from(n));
+        match f.value_inst_data(f.resolve(v)) {
+            Some(InstData::Iconst { .. }) => fits(v),
+            Some(&InstData::Binary { op: BinaryOp::Band, args: [a, b] }) => fits(a) || fits(b),
+            _ => false,
+        }
+    }
+
     /// True if the local of `v` holds no bit above the width of its `i8` /
     /// `i16` type ([`LowerCx::plan_zext`]).
     #[inline]
@@ -1144,7 +1156,8 @@ impl<'a> LowerCx<'a> {
                         InstData::Binary { op: BinaryOp::Band, args: [a, b] } => z(a) || z(b),
                         InstData::Binary { op: BinaryOp::Bor | BinaryOp::Bxor, args: [a, b] } => z(a) && z(b),
                         InstData::Select { args: [a, b], .. } => z(a) && z(b),
-                        InstData::Unary { op: UnaryOp::Uext, .. } => true,
+                        // At most the width of the operand: 16.
+                        InstData::Unary { op: UnaryOp::Uext | UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt, .. } => true,
                         InstData::Call { callee, .. } if f.num_results(i) == 1 => {
                             let sig = &self.decls.func(callee).sig;
                             sig.returns.len() == 1 && sig.returns[0].ext == ArgExt::Zext
@@ -3749,8 +3762,10 @@ impl<'a> LowerCx<'a> {
                 Type::I8 | Type::I16 => {
                     self.emit_local_get(sa.lo);
                     self.emit_local_get(sb.lo);
-                    self.emit_i32_const((ty.bits() - 1) as i32);
-                    self.emit_op(op::I32_AND);
+                    if !self.below(b, ty.bits()) {
+                        self.emit_i32_const((ty.bits() - 1) as i32);
+                        self.emit_op(op::I32_AND);
+                    }
                     self.emit_op(op::I32_SHL);
                     self.emit_local_set(dst.lo);
                 }
@@ -3772,8 +3787,10 @@ impl<'a> LowerCx<'a> {
                 Type::I8 | Type::I16 => {
                     self.push_zext_i32(a);
                     self.emit_local_get(sb.lo);
-                    self.emit_i32_const((ty.bits() - 1) as i32);
-                    self.emit_op(op::I32_AND);
+                    if !self.below(b, ty.bits()) {
+                        self.emit_i32_const((ty.bits() - 1) as i32);
+                        self.emit_op(op::I32_AND);
+                    }
                     self.emit_op(op::I32_SHR_U);
                     self.emit_local_set(dst.lo);
                 }
@@ -3795,8 +3812,10 @@ impl<'a> LowerCx<'a> {
                 Type::I8 | Type::I16 => {
                     self.push_sext_i32(a);
                     self.emit_local_get(sb.lo);
-                    self.emit_i32_const((ty.bits() - 1) as i32);
-                    self.emit_op(op::I32_AND);
+                    if !self.below(b, ty.bits()) {
+                        self.emit_i32_const((ty.bits() - 1) as i32);
+                        self.emit_op(op::I32_AND);
+                    }
                     self.emit_op(op::I32_SHR_S);
                     self.emit_local_set(dst.lo);
                 }
