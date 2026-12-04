@@ -26,6 +26,7 @@ callees never pay for it). `optimize_function` runs both phases.
 | O0 | none (identity) | – | – |
 | O1 | `alwaysinline`, tiny callees (cost ≤ 6), single-call-site local callees (cost ≤ 40) | `cfg_simplify sroa instcombine cse dce cfg_simplify` | `layout compact` |
 | O2 | threshold 45 (×2 `inlinehint`, ≥1000 for single-call-site local, +50% in loops, +4 per constant argument) | `cfg_simplify sroa instcombine cse dce jump_thread cfg_simplify compact` | `licm coiv instcombine cse dse ifconv dce cfg_simplify loop_vectorize slp instcombine dce cfg_simplify layout compact` |
+| O2, size (`-Copt-level=s` / `z`) | as O2, threshold 20 / 15 (`InlinePolicy::Size` / `MinSize`) | as O2 | as O2 |
 | O3 | as O2, threshold 110 | as O2 | `licm coiv unroll cfg_simplify sroa instcombine cse dse ifconv dce cfg_simplify loop_vectorize sroa instcombine cse dse slp dce slp_pairs cfg_simplify layout compact` |
 
 The vectorizers run after if-conversion (single-block bodies) and full

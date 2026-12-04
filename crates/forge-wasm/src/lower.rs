@@ -10,7 +10,7 @@ use smallvec::SmallVec;
 use crate::abi::{WasmSig, checked_align_up, ir_type_to_wasm, libcall_sig, lower_sig, varargs_layout};
 use crate::cfg::{CfgPlan, ReducibleInfo, analyze_cfg};
 use crate::encode::{ValType, op, sleb32, sleb32_padded5, sleb64, uleb32, uleb32_padded5};
-use crate::locals::{LocalOp, LocalOpKind};
+use crate::locals::{Ctl, CtlOp, LocalOp, LocalOpKind};
 
 /// Label stack entry for tracking Wasm structured control-flow branch depths.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -52,6 +52,9 @@ enum LocalSrc {
 /// A deferred chain longer than this is cut: the emission recurses once
 /// per link.
 const MAX_DEFER_DEPTH: u32 = 48;
+
+/// Offsets below this go in a memarg ([`LowerCx::push_mem_base`]).
+const LOW_MEMORY: i64 = 1024;
 
 struct LowerCx<'a> {
     decls: &'a ModuleDecls,
@@ -104,9 +107,12 @@ struct LowerCx<'a> {
     /// Instruction index -> a deferred instruction (the others of `skip`
     /// are never emitted from their block).
     deferred: Vec<bool>,
-    /// Value index -> defined and only used by the instructions of one
-    /// block (its locals are `mergeable` for [`crate::locals::compact`]).
-    block_local: Vec<bool>,
+    /// Every control instruction of `code`, in order ([`crate::locals::compact`]).
+    ctl_ops: Vec<CtlOp>,
+    /// The depths of the `br_table`s of `ctl_ops`.
+    ctl_targets: Vec<u32>,
+    /// Value index -> its local holds no bit above its narrow type.
+    zext: Vec<bool>,
     /// Last opcode written.
     last_op: u8,
     /// Offset and depth of the last `br` written.
@@ -153,7 +159,9 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         local_src: Vec::new(),
         skip: vec![false; func.insts.len()],
         deferred: vec![false; func.insts.len()],
-        block_local: vec![false; func.values.len()],
+        ctl_ops: Vec::new(),
+        ctl_targets: Vec::new(),
+        zext: Vec::new(),
         last_op: op::NOP,
         last_br: (usize::MAX, 0),
         deferred_err: None,
@@ -161,6 +169,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
 
     cx.layout_frame()?;
     cx.assign_locals(entry);
+    cx.plan_zext();
     cx.plan_values();
 
     // Emit shadow stack prologue if frame_size > 0.
@@ -196,25 +205,20 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     if cx.last_op == op::RETURN {
         // A `return` that ends the body: the results are what is on the stack.
         cx.code.pop();
+        cx.ctl_ops.pop();
         cx.num_insts -= 1;
     } else if !cx.wasm_sig.wasm_type.results.is_empty() && !matches!(cx.last_op, op::UNREACHABLE | op::BR | op::BR_TABLE) {
-        cx.emit_op(op::UNREACHABLE);
+        cx.emit_exit(op::UNREACHABLE);
     }
 
     // Function end opcode (`0x0B`).
+    cx.ctl_ops.push(CtlOp { off: cx.code.len() as u32, kind: Ctl::End });
     cx.emit_op(op::END);
 
-    let mut mergeable = vec![false; cx.num_params as usize + cx.non_param_locals.len()];
-    for (v, slot) in cx.value_locals.iter().enumerate() {
-        if cx.block_local[v] {
-            for local in [slot.lo, slot.hi] {
-                if local != u32::MAX && local >= cx.num_params {
-                    mergeable[local as usize] = true;
-                }
-            }
-        }
-    }
-    let compacted = crate::locals::compact(&cx.code, &mut cx.relocs, &cx.local_ops, cx.num_params, &cx.non_param_locals, &mergeable);
+    let mut types = cx.wasm_sig.wasm_type.params.clone();
+    debug_assert_eq!(types.len(), cx.num_params as usize);
+    types.extend_from_slice(&cx.non_param_locals);
+    let compacted = crate::locals::compact(&cx.code, &mut cx.relocs, &cx.local_ops, &cx.ctl_ops, &cx.ctl_targets, cx.num_params, &types);
     cx.code = compacted.code;
     cx.num_insts -= compacted.removed;
 
@@ -427,35 +431,25 @@ impl<'a> LowerCx<'a> {
         let mut user = vec![u32::MAX; f.values.len()];
         // Instruction -> (index of its block in the layout, index in the block).
         let mut pos = vec![(u32::MAX, 0u32); f.insts.len()];
-        // Value -> index of the block of the instruction that defines it.
-        let mut def_block = vec![u32::MAX; f.values.len()];
         for (bi, &b) in f.layout.iter().enumerate() {
             for (k, &i) in f.block_insts(b).iter().enumerate() {
                 pos[i.index()] = (bi as u32, k as u32);
-                for r in f.inst_results(i) {
-                    if f.resolve(r) == r {
-                        def_block[r.index()] = bi as u32;
-                        self.block_local[r.index()] = true;
-                    }
-                }
             }
         }
-        for (bi, &b) in f.layout.iter().enumerate() {
+        for &b in &f.layout {
             for &i in f.block_insts(b) {
                 f.for_each_arg(i, |v| {
                     let v = f.resolve(v);
                     uses[v.index()] += 1;
                     user[v.index()] = i.index() as u32;
-                    if def_block[v.index()] != bi as u32 {
-                        self.block_local[v.index()] = false;
-                    }
                 });
-                let (addr, offset, size) = match *f.inst(i) {
-                    InstData::Load { ty, addr, offset, .. } => (addr, offset, ty.bytes()),
-                    InstData::Store { value, addr, offset, .. } => (addr, offset, self.val_ty(value).bytes()),
+                let (addr, offset, size, flags) = match *f.inst(i) {
+                    InstData::Load { ty, addr, offset, flags } => (addr, offset, ty.bytes(), flags),
+                    InstData::Store { value, addr, offset, flags } => (addr, offset, self.val_ty(value).bytes(), flags),
                     _ => continue,
                 };
-                if self.frame_access(addr, offset, size).is_some() {
+                let (base, at) = self.fold_addr(addr, offset);
+                if self.frame_access(base, at, size).is_some() || (base != f.resolve(addr) && Self::memarg_offset(flags, at)) {
                     folded[f.resolve(addr).index()] += 1;
                 }
             }
@@ -474,6 +468,17 @@ impl<'a> LowerCx<'a> {
             if n * cost <= cost + 2 + 2 * n {
                 self.skip[i.index()] = true;
                 self.local_src[self.value_locals[v.index()].lo as usize] = LocalSrc::Remat(i);
+            }
+        }
+
+        // An address `base + constant` that every user folds into its
+        // memarg offset is never computed.
+        for (_, i) in f.layout_insts() {
+            if let InstData::Binary { op: BinaryOp::Iadd, .. } = *f.inst(i) {
+                let v = f.first_result(i);
+                if f.resolve(v) == v && uses[v.index()] != 0 && uses[v.index()] == folded[v.index()] {
+                    self.skip[i.index()] = true;
+                }
             }
         }
 
@@ -520,7 +525,13 @@ impl<'a> LowerCx<'a> {
                 match uses[v.index()] {
                     0 if f.inst(i).is_removable_if_unused() => self.skip[i.index()] = true,
                     1 => {
-                        let (ub, uk) = pos[user[v.index()] as usize];
+                        let u = user[v.index()] as usize;
+                        // A user that is never emitted (an address folded
+                        // into its memory accesses) does not read it.
+                        if self.skip[u] && !self.deferred[u] {
+                            continue;
+                        }
+                        let (ub, uk) = pos[u];
                         let uk = uk as usize;
                         if ub != bi as u32 || uk <= k || depth[uk] >= MAX_DEFER_DEPTH {
                             continue;
@@ -662,26 +673,111 @@ impl<'a> LowerCx<'a> {
     /// `addr + offset`, when `addr` is a `stack_addr` and the access stays
     /// inside the frame: `fp + offset` then cannot wrap, so the offset can
     /// go in the memarg (which, unlike the IR's offset, does not wrap).
-    fn frame_access(&self, addr: Value, offset: i32, size: u32) -> Option<u32> {
+    fn frame_access(&self, addr: Value, offset: i64, size: u32) -> Option<u32> {
         self.fp_local?;
         let InstData::StackAddr { slot, offset: slot_off } = *self.func.value_inst_data(addr)? else { return None };
-        let at = i64::from(self.slot_offsets[slot.index()]) + i64::from(slot_off) + i64::from(offset);
+        let at = i64::from(self.slot_offsets[slot.index()]) + i64::from(slot_off) + offset;
         (at >= 0 && at + i64::from(size) <= i64::from(self.frame_size)).then_some(at as u32)
     }
 
-    /// True if the local of `v` holds no bit above the width of its `i8` /
-    /// `i16` type: comparison and overflow flags are 0 or 1, narrow loads
-    /// are zero-extended.
-    fn is_zero_extended(&self, v: Value) -> bool {
-        let v = self.func.resolve(v);
-        let forge_ir::ValueDef::Result(inst, n) = self.func.values[v.index()].def else { return false };
-        match *self.func.inst(inst) {
-            InstData::Icmp { .. } | InstData::Fcmp { .. } => true,
-            InstData::Overflow { .. } => n == 1,
-            InstData::Load { ty: Type::I8 | Type::I16, .. } => true,
-            InstData::Iconst { ty, imm } => imm >= 0 && imm as u64 <= ty.mask(),
-            _ => false,
+    /// `addr + offset` as a value and the sum of the constants added to it
+    /// on the way (`iadd x, c`, a few deep), without wrapping.
+    fn fold_addr(&self, addr: Value, offset: i32) -> (Value, i64) {
+        let f = self.func;
+        let (mut base, mut at) = (f.resolve(addr), i64::from(offset));
+        for _ in 0..4 {
+            let Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }) = f.value_inst_data(base) else { break };
+            let (a, b) = (f.resolve(a), f.resolve(b));
+            let (x, c) = match (f.iconst_value(a), f.iconst_value(b)) {
+                (_, Some(c)) => (a, c),
+                (Some(c), None) => (b, c),
+                (None, None) => break,
+            };
+            // Small steps only: the total stays far from wrapping.
+            let c = i64::from(c as i32);
+            if !(-LOW_MEMORY..LOW_MEMORY).contains(&c) {
+                break;
+            }
+            base = x;
+            at += c;
         }
+        (base, at)
+    }
+
+    /// True if the local of `v` holds no bit above the width of its `i8` /
+    /// `i16` type ([`LowerCx::plan_zext`]).
+    #[inline]
+    fn is_zero_extended(&self, v: Value) -> bool {
+        self.zext[self.func.resolve(v).index()]
+    }
+
+    /// Which `i8` / `i16` values have locals that hold no bit above their
+    /// width: comparison and overflow flags (0 or 1), narrow loads
+    /// (`load8_u` / `load16_u`), small constants, parameters and call
+    /// results the ABI zero-extends, bitwise operations of such values,
+    /// and block parameters whose arguments all are (assumed of all of
+    /// them at first, then dropped until nothing changes).
+    fn plan_zext(&mut self) {
+        let f = self.func;
+        let narrow = |v: Value| matches!(f.value_type(v), Type::I8 | Type::I16);
+        let mut zext: Vec<bool> = (0..f.values.len()).map(|v| narrow(Value::new(v))).collect();
+        if let Some(entry) = f.entry_block() {
+            let params = f.block_params(entry);
+            for (k, &v) in params.iter().enumerate() {
+                let abi = f.sig.params.get(k).filter(|_| params.len() == f.sig.params.len());
+                zext[v.index()] &= abi.is_some_and(|p| p.ext == ArgExt::Zext && p.purpose == ArgPurpose::Normal);
+            }
+        }
+        loop {
+            let mut changed = false;
+            let mut clear = |zext: &mut Vec<bool>, v: Value| {
+                if zext[v.index()] {
+                    zext[v.index()] = false;
+                    changed = true;
+                }
+            };
+            for &b in &f.layout {
+                for &i in f.block_insts(b) {
+                    let z = |v: Value| zext[f.resolve(v).index()];
+                    let ok = match *f.inst(i) {
+                        InstData::Icmp { .. } | InstData::Fcmp { .. } | InstData::Load { ty: Type::I8 | Type::I16, .. } => true,
+                        InstData::Overflow { .. } => {
+                            clear(&mut zext, f.result(i, 0));
+                            true
+                        }
+                        InstData::Iconst { ty, imm } => imm >= 0 && imm as u64 <= ty.mask(),
+                        InstData::Binary { op: BinaryOp::Band, args: [a, b] } => z(a) || z(b),
+                        InstData::Binary { op: BinaryOp::Bor | BinaryOp::Bxor, args: [a, b] } => z(a) && z(b),
+                        InstData::Select { args: [a, b], .. } => z(a) && z(b),
+                        InstData::Unary { op: UnaryOp::Uext, .. } => true,
+                        InstData::Call { callee, .. } if f.num_results(i) == 1 => {
+                            let sig = &self.decls.func(callee).sig;
+                            sig.returns.len() == 1 && sig.returns[0].ext == ArgExt::Zext
+                        }
+                        InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
+                            f.for_each_dest(i, |bc| {
+                                for (&arg, &param) in f.list(bc.args).iter().zip(f.block_params(bc.block)) {
+                                    if !zext[f.resolve(arg).index()] {
+                                        clear(&mut zext, param);
+                                    }
+                                }
+                            });
+                            continue;
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        for r in f.inst_results(i) {
+                            clear(&mut zext, r);
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.zext = zext;
     }
 
     #[inline]
@@ -857,7 +953,34 @@ impl<'a> LowerCx<'a> {
     }
 
     #[inline]
+    fn emit_ctl(&mut self, kind: Ctl) {
+        self.ctl_ops.push(CtlOp { off: self.code.len() as u32, kind });
+    }
+
+    /// `return` or `unreachable`.
+    #[inline]
+    fn emit_exit(&mut self, opcode: u8) {
+        self.emit_ctl(Ctl::Exit);
+        self.emit_op(opcode);
+    }
+
+    /// `br_table` over `depths`, then `default`.
+    fn emit_br_table(&mut self, depths: &[u32], default: u32) {
+        let start = self.ctl_targets.len() as u32;
+        self.ctl_targets.extend_from_slice(depths);
+        self.ctl_targets.push(default);
+        self.emit_ctl(Ctl::BrTable { start, len: depths.len() as u32 + 1 });
+        self.emit_op(op::BR_TABLE);
+        uleb32(&mut self.code, depths.len() as u32);
+        for &d in depths {
+            uleb32(&mut self.code, d);
+        }
+        uleb32(&mut self.code, default);
+    }
+
+    #[inline]
     fn emit_block(&mut self, label: Label) {
+        self.emit_ctl(Ctl::Block);
         self.emit_op(op::BLOCK);
         self.code.push(op::BLOCK_VOID);
         self.labels.push(label);
@@ -865,6 +988,7 @@ impl<'a> LowerCx<'a> {
 
     #[inline]
     fn emit_loop(&mut self, label: Label) {
+        self.emit_ctl(Ctl::Loop);
         self.emit_op(op::LOOP);
         self.code.push(op::BLOCK_VOID);
         self.labels.push(label);
@@ -872,6 +996,7 @@ impl<'a> LowerCx<'a> {
 
     #[inline]
     fn emit_if(&mut self) {
+        self.emit_ctl(Ctl::If);
         self.emit_op(op::IF);
         self.code.push(op::BLOCK_VOID);
         self.labels.push(Label::Anon);
@@ -879,6 +1004,7 @@ impl<'a> LowerCx<'a> {
 
     #[inline]
     fn emit_else(&mut self) {
+        self.emit_ctl(Ctl::Else);
         self.emit_op(op::ELSE);
     }
 
@@ -887,8 +1013,11 @@ impl<'a> LowerCx<'a> {
         // `br 0` to the end of the block it closes: falling through does the same.
         if self.last_op == op::BR && self.last_br == (self.code.len() - 2, 0) && !matches!(self.labels.last(), Some(Label::Loop(_))) {
             self.code.truncate(self.code.len() - 2);
+            let br = self.ctl_ops.pop();
+            debug_assert!(matches!(br, Some(CtlOp { kind: Ctl::Br(0), .. })));
             self.num_insts -= 1;
         }
+        self.emit_ctl(Ctl::End);
         self.emit_op(op::END);
         self.labels.pop().expect("label stack underflow");
     }
@@ -896,12 +1025,14 @@ impl<'a> LowerCx<'a> {
     #[inline]
     fn emit_br(&mut self, depth: u32) {
         self.last_br = (self.code.len(), depth);
+        self.emit_ctl(Ctl::Br(depth));
         self.emit_op(op::BR);
         uleb32(&mut self.code, depth);
     }
 
     #[inline]
     fn emit_br_if(&mut self, depth: u32) {
+        self.emit_ctl(Ctl::BrIf(depth));
         self.emit_op(op::BR_IF);
         uleb32(&mut self.code, depth);
     }
@@ -1028,13 +1159,13 @@ impl<'a> LowerCx<'a> {
             }
             InstData::Switch { arg, table } => {
                 let sw = &self.func.switches[table.index()];
-                self.emit_switch(arg, &sw.cases, &sw.default, |cx, bc| cx.emit_reducible_branch(info, b, bc))?;
+                self.emit_switch(arg, &sw.cases, &sw.default, |cx, bc| cx.emit_reducible_branch(info, b, bc), |cx, bc| cx.bare_branch(info, b, bc))?;
             }
             InstData::Return { args } => {
                 self.emit_return(self.func.list(args))?;
             }
             InstData::Trap { .. } => {
-                self.emit_op(op::UNREACHABLE);
+                self.emit_exit(op::UNREACHABLE);
             }
             _ => unreachable!("non-terminator at end of {b}"),
         }
@@ -1057,12 +1188,8 @@ impl<'a> LowerCx<'a> {
             self.emit_block(Label::Anon);
         }
         self.emit_local_get(pc);
-        self.emit_op(op::BR_TABLE);
-        uleb32(&mut self.code, n as u32);
-        for i in 0..n {
-            uleb32(&mut self.code, i as u32);
-        }
-        uleb32(&mut self.code, 0); // default
+        let depths: Vec<u32> = (0..n as u32).collect();
+        self.emit_br_table(&depths, 0);
 
         for &b in blocks {
             self.emit_end();
@@ -1091,13 +1218,13 @@ impl<'a> LowerCx<'a> {
                 }
                 InstData::Switch { arg, table } => {
                     let sw = &self.func.switches[table.index()];
-                    self.emit_switch(arg, &sw.cases, &sw.default, jump_to)?;
+                    self.emit_switch(arg, &sw.cases, &sw.default, jump_to, |_, _| None)?;
                 }
                 InstData::Return { args } => {
                     self.emit_return(self.func.list(args))?;
                 }
                 InstData::Trap { .. } => {
-                    self.emit_op(op::UNREACHABLE);
+                    self.emit_exit(op::UNREACHABLE);
                 }
                 _ => unreachable!(),
             }
@@ -1109,15 +1236,20 @@ impl<'a> LowerCx<'a> {
 
     // ------------------------------------------------------------------ switch lowering
 
-    fn emit_switch<F>(
+    /// Lowers `switch arg`. `emit_branch` emits an edge (it never falls
+    /// through) and `bare` gives the label an edge is a plain `br` to,
+    /// when it is one.
+    fn emit_switch<F, B>(
         &mut self,
         arg: Value,
         cases: &[(u64, BlockCall)],
         default: &BlockCall,
         mut emit_branch: F,
+        bare: B,
     ) -> Result<(), CodegenError>
     where
         F: FnMut(&mut Self, &BlockCall) -> Result<(), CodegenError>,
+        B: Fn(&Self, &BlockCall) -> Option<Label>,
     {
         let ty = self.val_ty(arg);
         let max_key = match ty {
@@ -1127,26 +1259,52 @@ impl<'a> LowerCx<'a> {
             Type::I64 => u64::MAX,
             _ => return Err(CodegenError::Unsupported(format!("switch on {ty}"))),
         };
-        let mut sorted: Vec<_> = cases.iter().copied().filter(|&(key, _)| key <= max_key).collect();
+        let same = |a: &BlockCall, b: &BlockCall| a.block == b.block && self.func.list(a.args) == self.func.list(b.args);
+        // Cases that go where the default goes are the default.
+        let mut sorted: Vec<_> = cases.iter().copied().filter(|&(key, ref bc)| key <= max_key && !same(bc, default)).collect();
         if sorted.is_empty() {
             return emit_branch(self, default);
         }
         sorted.sort_unstable_by_key(|&(k, _)| k);
 
-        let min_val = sorted.first().unwrap().0;
+        let n = sorted.len() as u64;
+        let mut min_val = sorted.first().unwrap().0;
         let max_val = sorted.last().unwrap().0;
+        // A table that starts at a small key saves the subtraction.
+        if ty != Type::I64 && min_val <= 4 {
+            min_val = 0;
+        }
         let span = max_val.wrapping_sub(min_val);
 
-        // Use dense `br_table` when compact enough.
-        if sorted.len() >= 3 && span <= 512 && span <= (sorted.len() as u64) * 4 + 16 {
-            let n_arms = sorted.len(); // arms 0..n_arms are cases, arm n_arms is default
-            // Open (n_arms + 1) blocks: arm 0 innermost, default outermost.
-            for _ in 0..=n_arms {
+        // A `br_table` costs a byte per entry, a comparison about seven:
+        // dense enough, the table is smaller, and always faster.
+        if n >= 2 && span < 1024 && span < 8 * n + 8 {
+            // One arm per distinct edge that is more than a `br`, the
+            // default's outermost; a `br` edge is taken by the table itself.
+            let mut arms: Vec<BlockCall> = Vec::new();
+            for (_, bc) in &sorted {
+                if bare(self, bc).is_none() && !arms.iter().any(|a| same(a, bc)) {
+                    arms.push(*bc);
+                }
+            }
+            let default_arm = bare(self, default).is_none();
+            for _ in 0..arms.len() + usize::from(default_arm) {
                 self.emit_block(Label::Anon);
             }
-            let default_depth = n_arms as u32;
+            let depth_of = |cx: &Self, bc: &BlockCall| -> Result<u32, CodegenError> {
+                if let Some(i) = arms.iter().position(|a| same(a, bc)) {
+                    return Ok(i as u32);
+                }
+                if same(bc, default) && default_arm {
+                    return Ok(arms.len() as u32);
+                }
+                let label = bare(cx, bc).expect("an edge without arm is bare");
+                cx.find_label_depth(label).ok_or_else(|| CodegenError::Invalid(format!("missing label for {}", bc.block)))
+            };
+            let default_depth = depth_of(self, default)?;
 
-            // Compute `(arg - min_val)` as u32, branching to default if out of range.
+            // `arg - min_val` as an `i32`: a key out of range is an index
+            // past the table, which takes the default.
             match ty {
                 Type::I8 | Type::I16 | Type::I32 => {
                     self.push_zext_i32(arg);
@@ -1172,52 +1330,53 @@ impl<'a> LowerCx<'a> {
                 _ => return Err(CodegenError::Unsupported(format!("switch on {ty}"))),
             }
 
-            // Build dense table mapping offset `0..=span` -> arm depth (0..n_arms or default_depth).
-            let table_len = (span + 1) as usize;
-            let mut table = vec![default_depth; table_len];
-            for (arm_idx, &(val, _)) in sorted.iter().enumerate() {
-                table[(val - min_val) as usize] = arm_idx as u32;
+            let mut table = vec![default_depth; (span + 1) as usize];
+            for (val, bc) in &sorted {
+                table[(val - min_val) as usize] = depth_of(self, bc)?;
             }
-            self.emit_op(op::BR_TABLE);
-            uleb32(&mut self.code, table.len() as u32);
-            for d in table {
-                uleb32(&mut self.code, d);
-            }
-            uleb32(&mut self.code, default_depth);
+            self.emit_br_table(&table, default_depth);
 
             // No arm falls through: each ends in a branch, a return or a trap.
-            for (_, bc) in &sorted {
+            for bc in &arms {
                 self.emit_end();
                 emit_branch(self, bc)?;
             }
-            self.emit_end();
-            emit_branch(self, default)?;
+            if default_arm {
+                self.emit_end();
+                emit_branch(self, default)?;
+            }
             return Ok(());
         }
 
         // Sparse switch: balanced binary search tree (or linear for <= 4 cases).
         let default_label = self.labels.len();
         self.emit_block(Label::Anon);
-        self.emit_switch_bsearch(arg, ty, &sorted, default_label, &mut emit_branch)?;
+        self.emit_switch_bsearch(arg, ty, &sorted, default_label, &mut emit_branch, &bare)?;
         self.emit_end();
         emit_branch(self, default)?;
         Ok(())
     }
 
-    fn emit_switch_bsearch<F>(
+    fn emit_switch_bsearch<F, B>(
         &mut self,
         arg: Value,
         ty: Type,
         cases: &[(u64, BlockCall)],
         default_label: usize,
         emit_branch: &mut F,
+        bare: &B,
     ) -> Result<(), CodegenError>
     where
         F: FnMut(&mut Self, &BlockCall) -> Result<(), CodegenError>,
+        B: Fn(&Self, &BlockCall) -> Option<Label>,
     {
         if cases.len() <= 4 {
             for &(val, ref bc) in cases {
                 self.push_eq_const(arg, ty, val);
+                if let Some(depth) = bare(self, bc).and_then(|l| self.find_label_depth(l)) {
+                    self.emit_br_if(depth);
+                    continue;
+                }
                 self.emit_if();
                 emit_branch(self, bc)?;
                 self.emit_end();
@@ -1229,13 +1388,13 @@ impl<'a> LowerCx<'a> {
         let pivot = cases[mid].0;
         self.push_ult_const(arg, ty, pivot);
         self.emit_if();
-        self.emit_switch_bsearch(arg, ty, &cases[..mid], default_label, emit_branch)?;
+        self.emit_switch_bsearch(arg, ty, &cases[..mid], default_label, emit_branch, bare)?;
         self.emit_else();
         self.push_eq_const(arg, ty, pivot);
         self.emit_if();
         emit_branch(self, &cases[mid].1)?;
         self.emit_else();
-        self.emit_switch_bsearch(arg, ty, &cases[mid + 1..], default_label, emit_branch)?;
+        self.emit_switch_bsearch(arg, ty, &cases[mid + 1..], default_label, emit_branch, bare)?;
         self.emit_end();
         self.emit_end();
         Ok(())
@@ -1295,10 +1454,27 @@ impl<'a> LowerCx<'a> {
                 moves.push((src.hi, dst.hi));
             }
         }
+        // A source still to be computed (a deferred instruction) reads
+        // other locals, which the moves may overwrite: those are all
+        // computed first and their destinations written last.
+        type Moves = SmallVec<[(u32, u32); 8]>;
+        let (late, mut moves): (Moves, Moves) =
+            moves.into_iter().partition(|&(src, _)| matches!(self.local_src.get(src as usize), Some(LocalSrc::Pending(_))));
+        for &(src, _) in &late {
+            self.emit_local_get(src);
+        }
+        // A move whose destination no other move reads goes first, as its
+        // own `local.get; local.set` (which the local coalescing can
+        // delete). What is left are cycles.
+        while let Some(k) = (0..moves.len()).find(|&k| !moves.iter().any(|&(src, _)| src == moves[k].1)) {
+            let (src, dst) = moves.remove(k);
+            self.emit_local_get(src);
+            self.emit_local_set(dst);
+        }
         for &(src, _) in &moves {
             self.emit_local_get(src);
         }
-        for &(_, dst) in moves.iter().rev() {
+        for &(_, dst) in moves.iter().rev().chain(late.iter().rev()) {
             self.emit_local_set(dst);
         }
     }
@@ -1322,7 +1498,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_store_value_at_local(sret_ptr, off, ty, v, MemFlags::ALIGNED)?;
             }
             self.emit_epilogue();
-            self.emit_op(op::RETURN);
+            self.emit_exit(op::RETURN);
             return Ok(());
         }
 
@@ -1333,7 +1509,7 @@ impl<'a> LowerCx<'a> {
             self.push_abi_arg(v, ret_abi.ty, ret_abi.ext);
         }
         self.emit_epilogue();
-        self.emit_op(op::RETURN);
+        self.emit_exit(op::RETURN);
         Ok(())
     }
 
@@ -1797,11 +1973,16 @@ impl<'a> LowerCx<'a> {
     /// wraps, so it only takes what cannot wrap: an offset inside the
     /// frame. The offset from a symbol goes in the relocation addend, and
     /// any other is added in `i32` arithmetic.
-    fn push_mem_base(&mut self, addr: Value, offset: i32, size: u32) -> u32 {
-        if let Some(at) = self.frame_access(addr, offset, size) {
+    fn push_mem_base(&mut self, addr: Value, offset: i32, size: u32, flags: MemFlags) -> u32 {
+        let (base, at) = self.fold_addr(addr, offset);
+        if let Some(at) = self.frame_access(base, at, size) {
             let fp = self.fp_local.unwrap();
             self.emit_local_get(fp);
             return at;
+        }
+        if Self::memarg_offset(flags, at) && (base != self.func.resolve(addr) || !self.is_symbol_addr(base)) {
+            self.emit_local_get(self.slot(base).lo);
+            return at as u32;
         }
         // A symbol's address read only here: one relocated constant.
         let base = self.slot(addr).lo;
@@ -1826,6 +2007,27 @@ impl<'a> LowerCx<'a> {
         0
     }
 
+    /// Whether an access with `flags` takes the offset `at` from its base
+    /// in its memarg, which adds it without wrapping. The access must be
+    /// `notrap` (its address is in a live object; LLVM folds the offsets
+    /// of in-bounds addresses the same way) and the offset small: the sums
+    /// then only differ when the base is within `LOW_MEMORY` of the top of
+    /// the address space and the object within `LOW_MEMORY` of address 0,
+    /// at the bottom of the shadow stack (the linker's `--stack-first`
+    /// layout), which only a stack about to overflow reaches. Any other
+    /// access keeps the IR's wrapping addition.
+    fn memarg_offset(flags: MemFlags, at: i64) -> bool {
+        flags.contains(MemFlags::NOTRAP) && (0..LOW_MEMORY).contains(&at)
+    }
+
+    /// Is `v` the address of a data symbol rebuilt at each use, which
+    /// takes the access offset in its relocation addend?
+    fn is_symbol_addr(&self, v: Value) -> bool {
+        let base = self.slot(v).lo;
+        matches!(self.local_src.get(base as usize), Some(&LocalSrc::Remat(inst))
+            if matches!(*self.func.inst(inst), InstData::SymbolAddr { sym: Symbol::Data(_), .. } | InstData::TlsAddr { .. }))
+    }
+
     fn natural_align_log2(ty: Type, flags: MemFlags) -> u32 {
         if !flags.contains(MemFlags::ALIGNED) {
             return 0;
@@ -1843,11 +2045,11 @@ impl<'a> LowerCx<'a> {
         let dst = self.slot(res);
         let align = Self::natural_align_log2(ty, flags);
         if ty == Type::I128 {
-            if let Some(at) = self.frame_access(addr, offset, 16) {
+            if let Some(at) = self.frame_access(addr, i64::from(offset), 16) {
                 return self.emit_load_from_local(self.fp_local.unwrap(), at, ty, dst, flags);
             }
             let base = self.scratch_i32(0);
-            let off = self.push_mem_base(addr, offset, 16);
+            let off = self.push_mem_base(addr, offset, 16, flags);
             self.emit_local_tee(base);
             self.emit_op(op::I64_LOAD);
             self.emit_memarg(align, off);
@@ -1863,7 +2065,7 @@ impl<'a> LowerCx<'a> {
         if ty == Type::F16 {
             return Err(CodegenError::Unsupported("f16 load on wasm32".into()));
         }
-        let off = self.push_mem_base(addr, offset, ty.bytes());
+        let off = self.push_mem_base(addr, offset, ty.bytes(), flags);
         match ty {
             Type::I8 => {
                 self.emit_op(op::I32_LOAD8_U);
@@ -1904,11 +2106,11 @@ impl<'a> LowerCx<'a> {
         let align = Self::natural_align_log2(ty, flags);
         let val = self.slot(value);
         if ty == Type::I128 {
-            if let Some(at) = self.frame_access(addr, offset, 16) {
+            if let Some(at) = self.frame_access(addr, i64::from(offset), 16) {
                 return self.emit_store_slot_at_local(self.fp_local.unwrap(), at, ty, val, flags);
             }
             let base = self.scratch_i32(0);
-            let off = self.push_mem_base(addr, offset, 16);
+            let off = self.push_mem_base(addr, offset, 16, flags);
             self.emit_local_tee(base);
             self.emit_local_get(val.lo);
             self.emit_op(op::I64_STORE);
@@ -1924,7 +2126,7 @@ impl<'a> LowerCx<'a> {
         if ty == Type::F16 {
             return Err(CodegenError::Unsupported("f16 store on wasm32".into()));
         }
-        let off = self.push_mem_base(addr, offset, ty.bytes());
+        let off = self.push_mem_base(addr, offset, ty.bytes(), flags);
         self.emit_local_get(val.lo);
         match ty {
             Type::I8 => {

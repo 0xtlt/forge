@@ -594,7 +594,7 @@ fn unreachable_default(f: &mut Function, t: Inst, table: SwitchRef) -> bool {
 /// ```
 /// A set fitting in one word needs no selection.
 #[allow(clippy::too_many_arguments)]
-fn bit_test(f: &mut Function, b: Block, t: Inst, x: Value, base: u64, top: u64, set: u128, hit: BlockCall, miss: BlockCall) {
+fn bit_test(f: &mut Function, b: Block, t: Inst, x: Value, base: u64, top: u64, set: u128, hit: BlockCall, miss: BlockCall, word32: bool) {
     let ty = f.value_type(x);
     let mut new: Vec<Inst> = Vec::new();
     let d = if base == 0 {
@@ -617,14 +617,16 @@ fn bit_test(f: &mut Function, b: Block, t: Inst, x: Value, base: u64, top: u64, 
     let br = f.make_inst(InstData::Brif { cond: qv, then_dest: tc, else_dest: mc }, &[]);
     let p = f.block_insts(b).iter().position(|&i| i == t).unwrap();
     f.blocks[b.index()].insts.splice(p..p + 1, new.into_iter().chain(std::iter::once(br)));
-    let d64 = if ty == Type::I64 {
+    // A set of 32 bits fits an `i32` word; wasm32 then needs no `i64`.
+    let wty = if word32 && top < 32 && ty != Type::I64 { Type::I32 } else { Type::I64 };
+    let d64 = if ty == wty {
         d
     } else {
-        let (i, v) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: d }, Type::I64);
+        let (i, v) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: wty, arg: d }, wty);
         f.append_inst(tb, i);
         v
     };
-    let (si, low) = make_const(f, Type::I64, set as u64 as u128).unwrap();
+    let (si, low) = make_const(f, wty, (set as u64 & wty.mask()) as u128).unwrap();
     f.append_inst(tb, si);
     let word = if top < 64 {
         low
@@ -639,9 +641,9 @@ fn bit_test(f: &mut Function, b: Block, t: Inst, x: Value, base: u64, top: u64, 
         word
     };
     // Integer shifts in Forge reduce the count modulo the word width.
-    let (hi, hv) = make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [word, d64] }, Type::I64);
-    let (oi, ov) = make_const(f, Type::I64, 1).unwrap();
-    let (bi, bv) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [hv, ov] }, Type::I64);
+    let (hi, hv) = make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [word, d64] }, wty);
+    let (oi, ov) = make_const(f, wty, 1).unwrap();
+    let (bi, bv) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [hv, ov] }, wty);
     for i in [hi, oi, bi] {
         f.append_inst(tb, i);
     }
@@ -845,12 +847,18 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
             let base = if max < 64 || (two_words && max < 128) { 0 } else { min };
             if max <= ty.mask() && (max - base < 64 || two_words) {
                 let set = cases.iter().fold(0u128, |s, c| s | 1 << (c.0 - base));
-                bit_test(f, b, t, arg, base, max - base, set, clusters[0].2, data.default);
+                bit_test(f, b, t, arg, base, max - base, set, clusters[0].2, data.default, cx.decls.ptr_32);
                 changed = true;
                 continue;
             }
         }
         if clusters.len() > 3 {
+            continue;
+        }
+        // wasm32 (the only target with 32-bit pointers) lowers a dense
+        // switch to one `br_table`: smaller and faster than the chain.
+        let (min, max) = (cases[0].0, cases[cases.len() - 1].0);
+        if cx.decls.ptr_32 && clusters.len() >= 2 && max - min < 8 * cases.len() as u64 + 8 {
             continue;
         }
         // Build the chain: block b tests cluster 0, new blocks the others.

@@ -8,17 +8,23 @@
 //!   into `local.tee $x` when `$x` is read again later;
 //! * turns a `local.set` of a local nobody reads into `drop`, and removes a
 //!   `local.tee` of one;
-//! * lets locals that are never live together share one index
-//!   (`mergeable`, see [`compact`]);
+//! * computes which locals are live where, over the structured control
+//!   flow of the body (loops included), and from that which locals
+//!   interfere: a local written while another one is live;
+//! * coalesces the two sides of a copy (`local.get $a; local.set $b`: block
+//!   arguments, mostly) that do not interfere, which deletes the copy, then
+//!   colours the remaining locals so that locals of one type that never
+//!   interfere share an index;
 //! * drops the locals left without any access from the declarations and
 //!   renumbers the others so the most used ones get a one-byte index.
 //!
 //! It never decodes instructions: the lowering records where each local
-//! access sits ([`LocalOp`]), and everything else is copied through.
-//! `set`/`get` are only paired when their bytes are adjacent, so no label
-//! (a `block`/`loop`/`end`, all instructions of their own) separates them.
+//! access ([`LocalOp`]) and each control instruction ([`CtlOp`]) sits, and
+//! everything else is copied through. `set`/`get` are only paired when their
+//! bytes are adjacent, so no label separates them.
 
 use forge_codegen::Reloc;
+use smallvec::SmallVec;
 
 use crate::encode::{ValType, op, uleb32};
 
@@ -42,6 +48,30 @@ impl LocalOp {
     fn len(self) -> u32 {
         1 + uleb_len(self.idx)
     }
+}
+
+/// A control instruction of the body, for the liveness of the locals.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Ctl {
+    Block,
+    Loop,
+    If,
+    Else,
+    /// The `end` of a `block` / `loop` / `if`, or of the function.
+    End,
+    Br(u32),
+    BrIf(u32),
+    /// `br_table`: its depths, default last, are `targets[start..start + len]`.
+    BrTable { start: u32, len: u32 },
+    /// `return` or `unreachable`: control leaves the function.
+    Exit,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct CtlOp {
+    /// Offset of the opcode byte in the body.
+    pub off: u32,
+    pub kind: Ctl,
 }
 
 fn uleb_len(v: u32) -> u32 {
@@ -70,17 +100,16 @@ pub(crate) struct Compacted {
     pub removed: u32,
 }
 
-/// Rewrites `code` (a body without its local declarations, `ops` in offset
-/// order) and moves the offsets of `relocs` along.
-///
-/// `mergeable[x]` says every access of local `x` is emitted with one IR
-/// block, whose code is entered at its start only and, up to its last read
-/// of `x`, only moves forward, and that the block writes `x` before reading
-/// it. `x` is then dead whenever control is outside the bytes from its
-/// first to its last access, so two such locals whose byte ranges do not
-/// overlap can be one.
-pub(crate) fn compact(code: &[u8], relocs: &mut [Reloc], ops: &[LocalOp], num_params: u32, locals: &[ValType], mergeable: &[bool]) -> Compacted {
-    let total = num_params as usize + locals.len();
+/// Above this many words of liveness or interference bits, the locals keep
+/// their own index (the analysis would take too long or too much memory).
+const MAX_WORDS: usize = 1 << 21;
+
+/// Rewrites `code` (a body without its local declarations, `ops` and `ctl`
+/// in offset order) and moves the offsets of `relocs` along. `types` holds
+/// the type of every local, parameters first.
+pub(crate) fn compact(code: &[u8], relocs: &mut [Reloc], ops: &[LocalOp], ctl: &[CtlOp], targets: &[u32], num_params: u32, types: &[ValType]) -> Compacted {
+    let total = types.len();
+    let np = num_params as usize;
     let mut gets = vec![0u32; total];
     for o in ops {
         if o.kind == LocalOpKind::Get {
@@ -113,40 +142,47 @@ pub(crate) fn compact(code: &[u8], relocs: &mut [Reloc], ops: &[LocalOp], num_pa
         }
     }
 
-    const TYPES: [ValType; 5] = [ValType::I32, ValType::I64, ValType::F32, ValType::F64, ValType::V128];
-    let rank = |t: ValType| TYPES.iter().position(|&x| x == t).unwrap();
-    let np = num_params as usize;
+    // The accesses left, and the local each ends up in.
+    let kept: Vec<usize> = (0..ops.len()).filter(|&k| matches!(actions[k], Action::Keep | Action::Tee)).collect();
+    let color = assign(ops, &kept, ctl, targets, np, types).unwrap_or_else(|| (0..total as u32).collect());
 
-    // Accesses left on each local, and the range of them (as indices in `ops`).
-    let mut uses = vec![0u32; total];
-    let mut range = vec![(u32::MAX, 0u32); total];
-    for (k, (o, a)) in ops.iter().zip(&actions).enumerate() {
-        if matches!(a, Action::Keep | Action::Tee) {
-            let x = o.idx as usize;
-            uses[x] += 1;
-            range[x] = (range[x].0.min(k as u32), k as u32);
+    // After colouring, `local.get $c; local.set $c` is no copy at all, and
+    // `local.set $c; local.get $c` is a `local.tee $c`.
+    for i in 1..kept.len() {
+        let (a, b) = (kept[i - 1], kept[i]);
+        if !matches!(actions[a], Action::Keep | Action::Tee) || !matches!(actions[b], Action::Keep | Action::Tee) {
+            continue;
+        }
+        let (x, y) = (ops[a], ops[b]);
+        if x.off + x.len() != y.off || color[x.idx as usize] != color[y.idx as usize] {
+            continue;
+        }
+        let a_tee = x.kind == LocalOpKind::Tee || actions[a] == Action::Tee;
+        let b_tee = y.kind == LocalOpKind::Tee || actions[b] == Action::Tee;
+        if x.kind == LocalOpKind::Get && y.kind != LocalOpKind::Get {
+            // The value read is written back where it was: a `tee` goes,
+            // a `set` goes with the read.
+            actions[b] = Action::Remove;
+            removed += 1;
+            if !b_tee {
+                actions[a] = Action::Remove;
+                removed += 1;
+            }
+        } else if x.kind == LocalOpKind::Set && !a_tee && y.kind == LocalOpKind::Get {
+            actions[a] = Action::Tee;
+            actions[b] = Action::Remove;
+            removed += 1;
         }
     }
 
-    // Interval colouring of the mergeable locals, by increasing start: each
-    // takes the local of its type that was released first, if it has been.
-    let mut merged: Vec<u32> = (0..total as u32).collect();
-    let mut by_start: Vec<u32> = (num_params..total as u32).filter(|&x| uses[x as usize] != 0 && mergeable.get(x as usize) == Some(&true)).collect();
-    by_start.sort_unstable_by_key(|&x| range[x as usize].0);
-    let mut released: [std::collections::BinaryHeap<std::cmp::Reverse<(u32, u32)>>; 5] = Default::default();
-    for x in by_start {
-        let (start, end) = range[x as usize];
-        let free = &mut released[rank(locals[x as usize - np])];
-        if let Some(&std::cmp::Reverse((last, to))) = free.peek()
-            && last < start
-        {
-            free.pop();
-            merged[x as usize] = to;
-            uses[to as usize] += uses[x as usize];
-            uses[x as usize] = 0;
-            free.push(std::cmp::Reverse((end, to)));
-        } else {
-            free.push(std::cmp::Reverse((end, x)));
+    const TYPES: [ValType; 5] = [ValType::I32, ValType::I64, ValType::F32, ValType::F64, ValType::V128];
+    let rank = |t: ValType| TYPES.iter().position(|&x| x == t).unwrap();
+
+    // Accesses left on each colour.
+    let mut uses = vec![0u32; total];
+    for (o, a) in ops.iter().zip(&actions) {
+        if matches!(a, Action::Keep | Action::Tee) {
+            uses[color[o.idx as usize] as usize] += 1;
         }
     }
 
@@ -154,20 +190,20 @@ pub(crate) fn compact(code: &[u8], relocs: &mut [Reloc], ops: &[LocalOp], num_pa
     // byte, so the most used locals take those, whatever their type; inside
     // each of the two ranges the locals are grouped by type (one
     // declaration run each).
-    let mut order: Vec<u32> = (0..locals.len() as u32).filter(|&i| uses[np + i as usize] != 0).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(uses[np + i as usize]), i));
+    let mut order: Vec<u32> = (num_params..total as u32).filter(|&i| uses[i as usize] != 0).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(uses[i as usize]), i));
     let short = order.len().min(128usize.saturating_sub(np));
     let (one_byte, longer) = order.split_at_mut(short);
     for part in [one_byte, longer] {
-        part.sort_by_key(|&i| (rank(locals[i as usize]), std::cmp::Reverse(uses[np + i as usize]), i));
+        part.sort_by_key(|&i| (rank(types[i as usize]), std::cmp::Reverse(uses[i as usize]), i));
     }
     let mut renumber: Vec<u32> = (0..total as u32).collect();
     let mut new_locals = Vec::with_capacity(order.len());
     for (new, &old) in order.iter().enumerate() {
-        renumber[np + old as usize] = num_params + new as u32;
-        new_locals.push(locals[old as usize]);
+        renumber[old as usize] = num_params + new as u32;
+        new_locals.push(types[old as usize]);
     }
-    let renumber = |x: u32| renumber[merged[x as usize] as usize];
+    let renumber = |x: u32| renumber[color[x as usize] as usize];
 
     let mut out = Vec::with_capacity(code.len());
     let mut cursor = 0usize;
@@ -202,4 +238,332 @@ pub(crate) fn compact(code: &[u8], relocs: &mut [Reloc], ops: &[LocalOp], num_pa
     }
     copy(&mut out, &mut cursor, code.len(), relocs);
     Compacted { code: out, locals: new_locals, removed }
+}
+
+/// Bit set rows of `w` words.
+struct Rows {
+    w: usize,
+    bits: Vec<u64>,
+}
+
+impl Rows {
+    fn new(n: usize, w: usize) -> Self {
+        Self { w, bits: vec![0; n * w] }
+    }
+    #[inline]
+    fn row(&self, r: usize) -> &[u64] {
+        &self.bits[r * self.w..(r + 1) * self.w]
+    }
+    #[inline]
+    fn row_mut(&mut self, r: usize) -> &mut [u64] {
+        &mut self.bits[r * self.w..(r + 1) * self.w]
+    }
+    #[inline]
+    fn get(&self, r: usize, x: usize) -> bool {
+        self.bits[r * self.w + x / 64] >> (x % 64) & 1 != 0
+    }
+    #[inline]
+    fn set(&mut self, r: usize, x: usize) {
+        self.bits[r * self.w + x / 64] |= 1 << (x % 64);
+    }
+    #[inline]
+    fn clear(&mut self, r: usize, x: usize) {
+        self.bits[r * self.w + x / 64] &= !(1 << (x % 64));
+    }
+    /// `self[r] |= other`.
+    fn or_into(&mut self, r: usize, other: &[u64]) {
+        for (a, b) in self.row_mut(r).iter_mut().zip(other) {
+            *a |= b;
+        }
+    }
+}
+
+#[inline]
+fn bit(set: &[u64], x: usize) -> bool {
+    set[x / 64] >> (x % 64) & 1 != 0
+}
+
+/// The colour (the local it is merged into) of every local, from the
+/// liveness of the accesses `kept` (indices in `ops`). Parameters keep
+/// their index. `None` when the function is too large to analyse.
+fn assign(ops: &[LocalOp], kept: &[usize], ctl: &[CtlOp], targets: &[u32], np: usize, types: &[ValType]) -> Option<Vec<u32>> {
+    let n = types.len();
+    let w = n.div_ceil(64);
+    // Segment `s`: the accesses between control instructions `s - 1` and `s`.
+    let nseg = ctl.len() + 1;
+    if n <= np || w.saturating_mul(nseg) > MAX_WORDS || w.saturating_mul(n) > MAX_WORDS {
+        return None;
+    }
+
+    // The `end` (and `else`) matching each `block` / `loop` / `if`.
+    let mut end_of = vec![u32::MAX; ctl.len()];
+    let mut else_of = vec![u32::MAX; ctl.len()];
+    let mut opener_of_else = vec![u32::MAX; ctl.len()];
+    let mut stack: Vec<u32> = Vec::new();
+    for (j, c) in ctl.iter().enumerate() {
+        match c.kind {
+            Ctl::Block | Ctl::Loop | Ctl::If => stack.push(j as u32),
+            Ctl::Else => {
+                let o = *stack.last()?;
+                else_of[o as usize] = j as u32;
+                opener_of_else[j] = o;
+            }
+            Ctl::End => {
+                // The last `end` closes the function.
+                if let Some(o) = stack.pop() {
+                    end_of[o as usize] = j as u32;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        return None;
+    }
+
+    // Successor segments of each segment.
+    let mut succs: Vec<SmallVec<[u32; 2]>> = vec![SmallVec::new(); nseg];
+    let target = |stack: &[u32], d: u32| -> Option<u32> {
+        // Past the outermost label: the function's, whose end returns.
+        let o = *stack.get(stack.len().checked_sub(1 + d as usize)?)? as usize;
+        Some(if ctl[o].kind == Ctl::Loop { o as u32 + 1 } else { end_of[o] + 1 })
+    };
+    stack.clear();
+    for (j, c) in ctl.iter().enumerate() {
+        let s = &mut succs[j];
+        let next = j as u32 + 1;
+        match c.kind {
+            Ctl::Block | Ctl::Loop => {
+                stack.push(j as u32);
+                s.push(next);
+            }
+            Ctl::If => {
+                stack.push(j as u32);
+                s.push(next);
+                s.push(if else_of[j] != u32::MAX { else_of[j] + 1 } else { end_of[j] + 1 });
+            }
+            Ctl::Else => s.push(end_of[opener_of_else[j] as usize] + 1),
+            Ctl::End => {
+                stack.pop();
+                s.push(next);
+            }
+            Ctl::Br(d) => s.extend(target(&stack, d)),
+            Ctl::BrIf(d) => {
+                s.push(next);
+                s.extend(target(&stack, d));
+            }
+            Ctl::BrTable { start, len } => {
+                for &d in &targets[start as usize..(start + len) as usize] {
+                    if let Some(t) = target(&stack, d)
+                        && !s.contains(&t)
+                    {
+                        s.push(t);
+                    }
+                }
+            }
+            Ctl::Exit => {}
+        }
+    }
+
+    // Segment of each kept access.
+    let mut seg_of = Vec::with_capacity(kept.len());
+    let mut j = 0usize;
+    for &k in kept {
+        while j < ctl.len() && ctl[j].off < ops[k].off {
+            j += 1;
+        }
+        seg_of.push(j as u32);
+    }
+    let is_def = |k: usize| ops[k].kind != LocalOpKind::Get;
+    // `k` writes the value of the `local.get` just before it (a copy):
+    // the local read. That `get` may have been removed, its value left on
+    // the stack by a `tee` of the same local: still a copy.
+    let copy_src = |i: usize| -> Option<usize> {
+        let k = kept[i];
+        if k == 0 || !is_def(k) {
+            return None;
+        }
+        let g = ops[k - 1];
+        (g.kind == LocalOpKind::Get && g.off + g.len() == ops[k].off).then_some(g.idx as usize)
+    };
+
+    // Upward-exposed reads and writes of each segment.
+    let mut uses = Rows::new(nseg, w);
+    let mut defs = Rows::new(nseg, w);
+    for (i, &k) in kept.iter().enumerate() {
+        let (s, x) = (seg_of[i] as usize, ops[k].idx as usize);
+        if is_def(k) {
+            defs.set(s, x);
+        } else if !defs.get(s, x) {
+            uses.set(s, x);
+        }
+    }
+
+    // Live-in sets, to a fixed point (backwards, so loops take few rounds).
+    let mut live_in = Rows::new(nseg, w);
+    let mut out = vec![0u64; w];
+    loop {
+        let mut changed = false;
+        for s in (0..nseg).rev() {
+            out.iter_mut().for_each(|x| *x = 0);
+            for &t in &succs[s] {
+                for (a, b) in out.iter_mut().zip(live_in.row(t as usize)) {
+                    *a |= b;
+                }
+            }
+            let (u, d) = (uses.row(s), defs.row(s));
+            let base = s * w;
+            for q in 0..w {
+                let v = u[q] | (out[q] & !d[q]);
+                if v != live_in.bits[base + q] {
+                    live_in.bits[base + q] = v;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Interference: a local written while another is live (but for the
+    // local a copy reads, which holds the same value).
+    let mut inter = Rows::new(n, w);
+    let mut first = vec![usize::MAX; n];
+    let mut live = vec![0u64; w];
+    let mut i_end = kept.len();
+    for s in (0..nseg).rev() {
+        let mut i_start = i_end;
+        while i_start > 0 && seg_of[i_start - 1] as usize == s {
+            i_start -= 1;
+        }
+        live.iter_mut().for_each(|x| *x = 0);
+        for &t in &succs[s] {
+            for (a, b) in live.iter_mut().zip(live_in.row(t as usize)) {
+                *a |= b;
+            }
+        }
+        for i in (i_start..i_end).rev() {
+            let k = kept[i];
+            let x = ops[k].idx as usize;
+            first[x] = first[x].min(i);
+            if is_def(k) {
+                let src = copy_src(i);
+                let had = src.is_some_and(|a| inter.get(x, a));
+                inter.or_into(x, &live);
+                inter.clear(x, x);
+                if let Some(a) = src
+                    && !had
+                {
+                    inter.clear(x, a);
+                }
+                live[x / 64] &= !(1 << (x % 64));
+            } else {
+                live[x / 64] |= 1 << (x % 64);
+            }
+        }
+        i_end = i_start;
+    }
+    // The parameters are written on entry.
+    let entry: Vec<u64> = live_in.row(0).to_vec();
+    for p in 0..np {
+        inter.or_into(p, &entry);
+        inter.clear(p, p);
+        for q in 0..np {
+            if q != p {
+                inter.set(p, q);
+            }
+        }
+    }
+    // Symmetric.
+    for x in 0..n {
+        for q in 0..w {
+            let mut word = inter.bits[x * w + q];
+            while word != 0 {
+                let y = q * 64 + word.trailing_zeros() as usize;
+                word &= word - 1;
+                inter.set(y, x);
+            }
+        }
+    }
+
+    // Coalescing: the two sides of a copy become one class when no member
+    // of one interferes with a member of the other. `inter[rep]` is the
+    // union of its members' rows.
+    let mut rep: Vec<u32> = (0..n as u32).collect();
+    let mut members: Vec<SmallVec<[u32; 2]>> = (0..n as u32).map(|x| SmallVec::from_elem(x, 1)).collect();
+    fn find(rep: &mut [u32], mut x: u32) -> u32 {
+        while rep[x as usize] != x {
+            rep[x as usize] = rep[rep[x as usize] as usize];
+            x = rep[x as usize];
+        }
+        x
+    }
+    for i in 0..kept.len() {
+        let Some(a) = copy_src(i) else { continue };
+        let x = ops[kept[i]].idx as usize;
+        if types[a] != types[x] {
+            continue;
+        }
+        let (ra, rx) = (find(&mut rep, a as u32) as usize, find(&mut rep, x as u32) as usize);
+        if ra == rx || (ra < np && rx < np) {
+            continue;
+        }
+        // The parameter, if any, stays the representative.
+        let (keep, gone) = if rx < np || (ra >= np && members[rx].len() > members[ra].len()) { (rx, ra) } else { (ra, rx) };
+        if members[gone].iter().any(|&m| bit(inter.row(keep), m as usize)) {
+            continue;
+        }
+        let row: Vec<u64> = inter.row(gone).to_vec();
+        inter.or_into(keep, &row);
+        let moved = std::mem::take(&mut members[gone]);
+        members[keep].extend(moved);
+        rep[gone] = keep as u32;
+        first[keep] = first[keep].min(first[gone]);
+    }
+
+    // Colouring of the classes by first access: each takes the first colour
+    // of its type that no local it interferes with has. The parameters are
+    // colours of their own from the start.
+    let mut color: Vec<u32> = (0..n as u32).collect();
+    // Colour of each local (an index in `colors`), once it has one.
+    let mut assigned = vec![u32::MAX; n];
+    let mut colors: Vec<(u32, ValType)> = Vec::new();
+    for (p, &ty) in types.iter().enumerate().take(np) {
+        let r = find(&mut rep, p as u32) as usize;
+        for &m in &members[r] {
+            assigned[m as usize] = p as u32;
+            color[m as usize] = p as u32;
+        }
+        colors.push((p as u32, ty));
+    }
+    let mut classes: Vec<usize> = (np..n).filter(|&x| rep[x] == x as u32 && first[x] != usize::MAX).collect();
+    classes.sort_unstable_by_key(|&x| first[x]);
+    let mut stamp: Vec<usize> = Vec::new();
+    for r in classes {
+        stamp.resize(colors.len(), usize::MAX);
+        for (q, &word) in inter.row(r).iter().enumerate() {
+            let mut word = word;
+            while word != 0 {
+                let y = q * 64 + word.trailing_zeros() as usize;
+                word &= word - 1;
+                if assigned[y] != u32::MAX {
+                    stamp[assigned[y] as usize] = r;
+                }
+            }
+        }
+        let c = match (0..colors.len()).find(|&c| colors[c].1 == types[r] && stamp[c] != r) {
+            Some(c) => c,
+            None => {
+                colors.push((r as u32, types[r]));
+                colors.len() - 1
+            }
+        };
+        let local = colors[c].0;
+        for &m in &members[r] {
+            assigned[m as usize] = c as u32;
+            color[m as usize] = local;
+        }
+    }
+    Some(color)
 }
