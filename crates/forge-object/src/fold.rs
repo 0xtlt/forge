@@ -6,7 +6,7 @@ use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
 
-type FunctionKey<'a> = (&'a [u8], Vec<forge_codegen::Reloc>, &'a UnwindInfo, &'a [u8], u32);
+type FunctionKey<'a> = (&'a [u8], Vec<forge_codegen::Reloc>, &'a UnwindInfo, &'a [u8], u32, u32);
 
 /// A hash-map key over a borrowed relocation list. Normalizing its targets
 /// on traversal avoids allocating and retaining a copy of every list.
@@ -57,6 +57,18 @@ pub(crate) const ANON_DATA_PREFIX: &str = "__forge_alloc.";
 /// type, a recursive visitor, instantiated by several crates), each of
 /// which names another target.
 pub(crate) fn fold_identical(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], enabled: bool) -> (Vec<u32>, Vec<u32>) {
+    fold_identical_tagged(decls, funcs, enabled, &[])
+}
+
+/// [`fold_identical`] where functions also fold only when their `tags`
+/// are equal (the WebAssembly function type, which the code does not
+/// encode). An empty `tags` tags every function 0.
+pub(crate) fn fold_identical_tagged(
+    decls: &ModuleDecls,
+    funcs: &[(FuncId, CompiledFunction)],
+    enabled: bool,
+    tags: &[u32],
+) -> (Vec<u32>, Vec<u32>) {
     if !enabled || std::env::var_os("FORGE_NO_ICF").is_some() {
         return ((0..funcs.len() as u32).collect(), (0..decls.datas.len() as u32).collect());
     }
@@ -68,7 +80,8 @@ pub(crate) fn fold_identical(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunc
     let f_ok: Vec<bool> =
         funcs.iter().map(|(id, cf)| decls.func(*id).linkage != Linkage::Weak && !cf.code.is_empty()).collect();
     let d_ok: Vec<bool> = decls.datas.iter().map(is_anon_const).collect();
-    refine(decls, funcs, &slot, &f_ok, &d_ok).unwrap_or_else(|| fixed_point(decls, funcs, &slot, &f_ok, &d_ok))
+    let tag = |k: usize| tags.get(k).copied().unwrap_or(0);
+    refine(decls, funcs, &slot, &f_ok, &d_ok, &tag).unwrap_or_else(|| fixed_point(decls, funcs, &slot, &f_ok, &d_ok, &tag))
 }
 
 /// Folding by partition refinement: the functions (and constants) that
@@ -78,7 +91,14 @@ pub(crate) fn fold_identical(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunc
 /// nothing splits is the same code once every class is one symbol,
 /// whatever cycles the references make. `None` when that takes more
 /// rounds than a chain of references in real code is long.
-fn refine(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], slot: &[u32], f_ok: &[bool], d_ok: &[bool]) -> Option<(Vec<u32>, Vec<u32>)> {
+fn refine(
+    decls: &ModuleDecls,
+    funcs: &[(FuncId, CompiledFunction)],
+    slot: &[u32],
+    f_ok: &[bool],
+    d_ok: &[bool],
+    tag: &dyn Fn(usize) -> u32,
+) -> Option<(Vec<u32>, Vec<u32>)> {
     const MAX_ROUNDS: usize = 64;
     let (nf, nd) = (funcs.len(), decls.datas.len());
     // Classes are named by their first member: functions then constants.
@@ -99,7 +119,7 @@ fn refine(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], slot: &[u32
                 };
                 r
             }));
-            class[k] = *seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align)).or_insert(k as u32);
+            class[k] = *seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align, tag(k))).or_insert(k as u32);
         }
     }
     {
@@ -208,7 +228,14 @@ fn refine(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], slot: &[u32
 
 /// Folding to a fixed point from below: what is identical folds, then
 /// what became identical. It misses the cycles.
-fn fixed_point(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], slot: &[u32], f_ok: &[bool], d_ok: &[bool]) -> (Vec<u32>, Vec<u32>) {
+fn fixed_point(
+    decls: &ModuleDecls,
+    funcs: &[(FuncId, CompiledFunction)],
+    slot: &[u32],
+    f_ok: &[bool],
+    d_ok: &[bool],
+    tag: &dyn Fn(usize) -> u32,
+) -> (Vec<u32>, Vec<u32>) {
     let mut fcanon: Vec<u32> = (0..funcs.len() as u32).collect();
     let mut dcanon: Vec<u32> = (0..decls.datas.len() as u32).collect();
     for _ in 0..8 {
@@ -236,7 +263,7 @@ fn fixed_point(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], slot: 
                         r
                     })
                     .collect();
-                match seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align)) {
+                match seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align, tag(k))) {
                     Entry::Occupied(e) => {
                         fcanon[k] = *e.get();
                         changed = true;
@@ -451,7 +478,7 @@ mod tests {
         assert_eq!(fcanon, [0, 0, 2, 3, 2, 3, 6, 7, 8, 9, 6]);
         // The fixed point from below folds none of the cycles.
         let slot: Vec<u32> = (0..d.funcs.len()).map(|i| funcs.iter().position(|f| f.0.index() == i).map_or(u32::MAX, |k| k as u32)).collect();
-        let (fcanon, _) = fixed_point(d, &funcs, &slot, &vec![true; funcs.len()], &[]);
+        let (fcanon, _) = fixed_point(d, &funcs, &slot, &vec![true; funcs.len()], &[], &|_| 0);
         assert_eq!(fcanon, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 6]);
     }
 }

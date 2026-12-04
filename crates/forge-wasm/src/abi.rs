@@ -2,7 +2,7 @@
 //! and `wasm32-wasip1` ABI.
 
 use forge_codegen::{CodegenError, LibCall};
-use forge_ir::{Signature, Type};
+use forge_ir::{FuncDecl, Linkage, Signature, Type};
 use smallvec::{SmallVec, smallvec};
 
 use crate::encode::ValType;
@@ -133,6 +133,30 @@ pub fn lower_sig(sig: &Signature) -> Result<WasmSig, CodegenError> {
         sret,
         variadic_from,
     })
+}
+
+/// Whether calls of `decl` take its results on the operand stack
+/// (`+multivalue`) instead of through a hidden sret pointer: a function
+/// local to its object with more than one result slot. Every direct call
+/// is in the object, which also gives its address (the table) and its
+/// runtime-library name a thunk with the sret convention
+/// ([`crate::object::write`]).
+pub fn multivalue_returns(decl: &FuncDecl) -> bool {
+    decl.linkage == Linkage::Local
+        && decl.sig.variadic_from.is_none()
+        && decl.wasm_import.is_none()
+        && decl.sig.returns.iter().map(|r| val_slots(r.ty)).sum::<usize>() > 1
+}
+
+/// The wasm32 signature of the function `decl`: [`lower_sig`], with the
+/// results on the operand stack when [`multivalue_returns`].
+pub fn lower_decl_sig(decl: &FuncDecl) -> Result<WasmSig, CodegenError> {
+    let mut wsig = lower_sig(&decl.sig)?;
+    if multivalue_returns(decl) && wsig.sret.take().is_some() {
+        wsig.wasm_type.params.remove(0);
+        wsig.wasm_type.results = decl.sig.returns.iter().flat_map(|r| ir_type_to_wasm(r.ty)).collect();
+    }
+    Ok(wsig)
 }
 
 /// Compute the memory layout for C variadic arguments stored into the shadow-stack

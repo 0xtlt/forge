@@ -215,7 +215,7 @@ fn compile_wasm_module(m: &Module) -> Vec<u8> {
         let cf = backend.compile_function(&m.decls, f, &mut ctx).expect("compile_function failed");
         compiled.push((id, cf));
     }
-    object::write(&triple, &m.decls, &compiled).expect("wasm object write failed")
+    object::write(&triple, &m.decls, &compiled, None).expect("wasm object write failed")
 }
 
 fn new_ptr32_module() -> Module {
@@ -1075,7 +1075,7 @@ decl @target() import
 data @ptr export rodata align 4 = "\00\00\00\00" reloc 0 @target+1
 "#).unwrap();
     let triple = Triple::parse("wasm32-unknown-unknown").unwrap();
-    let error = object::write(&triple, &m.decls, &[]).unwrap_err();
+    let error = object::write(&triple, &m.decls, &[], None).unwrap_err();
     assert!(error.contains("function-pointer relocation") && error.contains("nonzero addend 1"), "{error}");
 }
 
@@ -2095,4 +2095,235 @@ block0(base: i32, a: i32, b: i32):
     );
     assert!(vol.code.contains(&0x37), "expected i64.store for volatile pack: {:02x?}", vol.code);
     assert!(!vol.code.contains(&0x36), "unexpected i32.store for volatile pack: {:02x?}", vol.code);
+}
+
+#[test]
+fn narrow_loads_extend_and_truncations_store_in_one_access() {
+    // `load8; extend8_s` is `i32.load8_s`.
+    let s8 = lowered("func @f(i32) -> i32 export {\nblock0(p: i32):\n  x = load.i8 p\n  y = sext.i32 x\n  return y\n}\n");
+    assert!(contains(&s8.code, &[0x2C, 0x00, 0x00]) && !s8.code.contains(&0xC0), "{:02x?}", s8.code);
+    // `load; i64.extend_i32_u` is `i64.load32_u`, `load16; extend` `i64.load16_s`.
+    let u32_64 = lowered("func @f(i32) -> i64 export {\nblock0(p: i32):\n  x = load.i32 p\n  y = uext.i64 x\n  return y\n}\n");
+    assert!(contains(&u32_64.code, &[0x35, 0x00, 0x00]) && !u32_64.code.contains(&0xAD), "{:02x?}", u32_64.code);
+    let s16_64 = lowered("func @f(i32) -> i64 export {\nblock0(p: i32):\n  x = load.i16 p\n  y = sext.i64 x\n  return y\n}\n");
+    assert!(contains(&s16_64.code, &[0x32, 0x00, 0x00]) && !s16_64.code.contains(&0xAC), "{:02x?}", s16_64.code);
+    // `i32.wrap_i64; i32.store8` is `i64.store8`.
+    let st = lowered("func @f(i32, i64) export {\nblock0(p: i32, x: i64):\n  t = trunc.i8 x\n  store t, p\n  return\n}\n");
+    assert!(contains(&st.code, &[0x3C, 0x00, 0x00]) && !st.code.contains(&0xA7), "{:02x?}", st.code);
+}
+
+#[test]
+fn runtime_extending_loads_and_truncating_stores() {
+    let ir = r#"
+func @s8(i32) -> i32 export {
+block0(p: i32):
+  x = load.i8 p
+  y = sext.i32 x
+  return y
+}
+func @s8cmp(i32, i32) -> i32 export {
+block0(p: i32, q: i32):
+  x = load.i8 p
+  y = load.i8 q
+  c = icmp slt x, y
+  r = uext.i32 c
+  return r
+}
+func @u16_64(i32) -> i64 export {
+block0(p: i32):
+  x = load.i16 p
+  y = uext.i64 x
+  return y
+}
+func @s16_64(i32) -> i64 export {
+block0(p: i32):
+  x = load.i16 p
+  y = sext.i64 x
+  return y
+}
+func @s32_64(i32) -> i64 export {
+block0(p: i32):
+  x = load.i32 p
+  y = sext.i64 x
+  return y
+}
+func @u32_64(i32) -> i64 export {
+block0(p: i32):
+  x = load.i32 p
+  y = uext.i64 x
+  return y
+}
+func @s8_f64(i32) -> f64 export {
+block0(p: i32):
+  x = load.i8 p
+  y = stof.f64 x
+  return y
+}
+func @pack(i32) -> i64 export {
+block0(p: i32):
+  x = load.i32 p
+  lo = uext.i64 x
+  s = iconst.i64 32
+  hi = ishl lo, s
+  r = bor lo, hi
+  return r
+}
+func @st8(i32, i64) export {
+block0(p: i32, x: i64):
+  t = trunc.i8 x
+  store t, p
+  return
+}
+func @st16(i32, i64) export {
+block0(p: i32, x: i64):
+  t = trunc.i16 x
+  store t, p+2
+  return
+}
+func @st32(i32, i64) export {
+block0(p: i32, x: i64):
+  t = trunc.i32 x
+  store t, p+4
+  return
+}
+"#;
+    run_in_node("extload", ir, r#"
+        const at = 1024 * 60;
+        memory.setBigInt64(at, 0x80F1_7FFE_8000_00FFn, true);
+        assert.equal(e.s8(at), -1);
+        assert.equal(e.s8(at + 1), 0);
+        assert.equal(e.s8cmp(at, at + 1), 1);
+        assert.equal(e.s8cmp(at + 1, at), 0);
+        assert.equal(e.u16_64(at + 4), 0x7FFEn);
+        assert.equal(e.s16_64(at + 6), BigInt.asIntN(16, 0x80F1n));
+        assert.equal(e.s32_64(at + 4), BigInt.asIntN(32, 0x80F1_7FFEn));
+        assert.equal(e.u32_64(at + 4), 0x80F1_7FFEn);
+        assert.equal(e.s8_f64(at), -1);
+        assert.equal(e.pack(at + 4), BigInt.asIntN(64, 0x80F1_7FFE_80F1_7FFEn));
+        memory.setBigInt64(at, 0n, true);
+        e.st8(at, 0x1234_5678_9ABC_DEF0n);
+        e.st16(at, -2n);
+        e.st32(at, 0x7777_8888_9999_AAAAn);
+        assert.equal(memory.getBigInt64(at, true), BigInt.asIntN(64, 0x9999_AAAA_FFFE_00F0n));
+    "#);
+}
+
+#[test]
+fn zero_tests_invert_onto_loop_back_edges() {
+    // `x != 0` closing a loop: `br_if 0` on `x` itself, no `eqz` nor `br`.
+    let count = lowered(
+        "func @f(i32) -> i32 export {\nblock0(n: i32):\n  zero = iconst.i32 0\n  jump block1(n, zero)\n\
+         block1(i: i32, acc: i32):\n  one = iconst.i32 1\n  i2 = isub i, one\n  acc2 = iadd acc, i\n  done = icmp eq i2, zero\n  brif done, block2, block1(i2, acc2)\n\
+         block2:\n  return acc2\n}\n",
+    );
+    let code = &count.code;
+    assert!(!code.contains(&0x0C), "a `br` is left: {code:02x?}");
+    assert!(!contains(code, &[0x45, 0x0D]), "an `i32.eqz; br_if` is left: {code:02x?}");
+}
+
+#[test]
+fn local_functions_return_several_values_on_the_operand_stack() {
+    let ir = "ptr32\nfunc @pair(i32) -> i32, i64 local {\nblock0(x: i32):\n  y = uext.i64 x\n  return x, y\n}\n\
+              func @f(i32) -> i64 export {\nblock0(x: i32):\n  a, b = call @pair(x)\n  c = uext.i64 a\n  r = iadd b, c\n  return r\n}\n";
+    let m = forge_ir::parse::parse_module(ir).unwrap();
+    let obj = compile_wasm_module(&m);
+    let parsed = validate_wasm_object(&obj);
+    assert!(parsed.features.iter().any(|f| f == "+multivalue"), "{:?}", parsed.features);
+    // Neither function needs a shadow-stack frame.
+    assert!(!contains(&obj, b"__stack_pointer"));
+}
+
+#[test]
+fn runtime_multivalue_returns_and_their_sret_thunks() {
+    let ir = r#"
+func @divmod(i32, i32) -> i32, i32 local {
+block0(a: i32, b: i32):
+  q = udiv a, b
+  r = urem a, b
+  return q, r
+}
+func @wide(i64, i64) -> i128, i8 local {
+block0(lo: i64, hi: i64):
+  a = uext.i128 lo
+  b = uext.i128 hi
+  s = iconst.i128 64
+  c = ishl b, s
+  w = bor a, c
+  k = iconst.i8 -3
+  return w, k
+}
+func @mix(i32, i32) -> i32 export {
+block0(a: i32, b: i32):
+  q, r = call @divmod(a, b)
+  t = iconst.i32 1000
+  u = imul q, t
+  v = iadd u, r
+  return v
+}
+func @wide_hi(i64, i64) -> i64 export {
+block0(lo: i64, hi: i64):
+  w, k = call @wide(lo, hi)
+  s = iconst.i128 64
+  h = ushr w, s
+  t = trunc.i64 h
+  x = sext.i64 k
+  r = iadd t, x
+  return r
+}
+func @via_table(i32, i32) -> i32 export {
+  sig0 = (i32, i32) -> i32, i32
+block0(a: i32, b: i32):
+  f = symbol_addr @divmod
+  q, r = call_indirect sig0, f(a, b)
+  t = iconst.i32 1000
+  u = imul q, t
+  v = iadd u, r
+  return v
+}
+"#;
+    run_in_node("multivalue", ir, r#"
+        assert.equal(e.mix(47, 5), 9002);
+        assert.equal(e.via_table(47, 5), 9002);
+        assert.equal(e.via_table(1000, 7), 142006);
+        assert.equal(e.wide_hi(1n, 5n), 2n);
+        assert.throws(() => e.mix(1, 0), WebAssembly.RuntimeError);
+    "#);
+}
+
+#[test]
+fn runtime_values_read_twice_in_one_expression_tree() {
+    // `dx*dx + dy*dy`: each difference is computed where the tree first
+    // reads it and kept for its second read.
+    let ir = r#"
+func @dist2(f64, f64, f64, f64) -> f64 export {
+block0(x0: f64, y0: f64, x1: f64, y1: f64):
+  dx = fsub x1, x0
+  dy = fsub y1, y0
+  a = fmul dx, dx
+  b = fmul dy, dy
+  r = fadd a, b
+  return r
+}
+func @mixed(i32, i32, i32) -> i32 export {
+block0(p: i32, a: i32, b: i32):
+  x = load.i32 p
+  s = iadd x, a
+  t = isub x, b
+  u = imul s, t
+  y = iadd u, x
+  store y, p
+  return y
+}
+"#;
+    run_in_node("tree_multi_use", ir, r#"
+        assert.equal(e.dist2(1, 2, 4, 6), 25);
+        const at = 1024 * 60;
+        memory.setInt32(at, 7, true);
+        assert.equal(e.mixed(at, 3, 2), (7 + 3) * (7 - 2) + 7);
+        assert.equal(memory.getInt32(at, true), 57);
+    "#);
+    let code = lowered("func @dist2(f64, f64, f64, f64) -> f64 export {\nblock0(x0: f64, y0: f64, x1: f64, y1: f64):\n  dx = fsub x1, x0\n  dy = fsub y1, y0\n  a = fmul dx, dx\n  b = fmul dy, dy\n  r = fadd a, b\n  return r\n}\n").code;
+    // `local.get; local.get; f64.sub; local.tee; local.get; f64.mul` twice:
+    // no `local.set` at all.
+    assert!(!code.contains(&0x21), "{code:02x?}");
 }

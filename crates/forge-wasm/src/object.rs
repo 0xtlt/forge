@@ -5,9 +5,9 @@ use forge_codegen::{CompiledFunction, LibCall, RelocKind, RelocTarget, Triple, U
 use forge_ir::{DataId, DataKind, FuncId, Linkage, ModuleDecls, Symbol};
 use rustc_hash::FxHashMap;
 
-use crate::abi::{WasmFuncType, align_up, libcall_sig, lower_sig};
+use crate::abi::{WasmFuncType, align_up, ir_type_to_wasm, libcall_sig, lower_decl_sig, lower_sig, multivalue_returns};
 use crate::encode::{
-    ValType, patch_sleb32_padded5, patch_uleb32_padded5, sec, sleb32, uleb32, write_custom_section,
+    ValType, op, patch_sleb32_padded5, patch_uleb32_padded5, sec, sleb32, uleb32, write_custom_section,
     write_section, write_str,
 };
 
@@ -75,15 +75,71 @@ fn linkage_flags(linkage: Linkage) -> u32 {
     }
 }
 
+/// Identical code folding decided by the caller (`forge-object`'s
+/// partition refinement): per entry of `funcs` and per data declaration,
+/// the index of the entry it is emitted as (itself when not folded; a
+/// representative always comes first).
+#[derive(Clone, Copy, Debug)]
+pub struct Folding<'a> {
+    pub funcs: &'a [u32],
+    pub datas: &'a [u32],
+}
+
+/// The WebAssembly function type of each entry of `funcs`, as a small
+/// integer: two functions with the same code fold only when their types
+/// are the same (the body does not encode its own type).
+pub fn func_type_tags(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)]) -> Result<Vec<u32>, String> {
+    let mut map: FxHashMap<WasmFuncType, u32> = FxHashMap::default();
+    funcs
+        .iter()
+        .map(|(fid, _)| {
+            let ty = lower_decl_sig(decls.func(*fid)).map_err(|e| e.to_string())?.wasm_type;
+            let n = map.len() as u32;
+            Ok(*map.entry(ty).or_insert(n))
+        })
+        .collect()
+}
+
 /// Write a relocatable WebAssembly object file (`.o`) for `decls` and `funcs`.
+///
+/// With `fold`, a folded function's body is not emitted: references to it
+/// name its representative, and a non-local folded function stays an
+/// alias symbol of the representative's code. A folded constant's segment
+/// is dropped and references to it name the representative's.
 pub fn write(
     _triple: &Triple,
     decls: &ModuleDecls,
-    funcs: &[(FuncId, CompiledFunction)],
+    all_funcs: &[(FuncId, CompiledFunction)],
+    fold: Option<Folding<'_>>,
 ) -> Result<Vec<u8>, String> {
     if !decls.ptr_32 {
         return Err("wasm32 requires 32-bit module pointers".into());
     }
+    // 0. Folding: what is emitted, and what every reference names.
+    let mut func_canon: Vec<FuncId> = (0..decls.funcs.len()).map(FuncId::new).collect();
+    let mut data_canon: Vec<DataId> = (0..decls.datas.len()).map(DataId::new).collect();
+    let mut func_aliases: Vec<(FuncId, FuncId)> = Vec::new();
+    let mut keep: Vec<bool> = vec![true; all_funcs.len()];
+    if let Some(f) = fold
+        && f.funcs.len() == all_funcs.len()
+        && f.datas.len() == decls.datas.len()
+    {
+        for (k, &(fid, _)) in all_funcs.iter().enumerate() {
+            let rep = all_funcs[f.funcs[k] as usize].0;
+            if rep != fid {
+                keep[k] = false;
+                func_canon[fid.index()] = rep;
+                func_aliases.push((fid, rep));
+            }
+        }
+        for (i, &c) in f.datas.iter().enumerate() {
+            data_canon[i] = DataId::new(c as usize);
+        }
+    }
+    let funcs: Vec<(FuncId, &CompiledFunction)> =
+        all_funcs.iter().zip(&keep).filter(|(_, k)| **k).map(|((fid, cf), _)| (*fid, cf)).collect();
+    let cfunc = |fid: FuncId| func_canon[fid.index()];
+    let cdata = |did: DataId| data_canon[did.index()];
     // 1. Scan functions & data to determine needed imports, features, and address-taken functions.
     let mut defined_func_pos: FxHashMap<FuncId, usize> = FxHashMap::default();
     for (i, &(fid, _)) in funcs.iter().enumerate() {
@@ -101,6 +157,9 @@ pub fn write(
     let mut ref_datas_seen: FxHashMap<DataId, ()> = FxHashMap::default();
     let mut addr_taken_funcs: Vec<FuncId> = Vec::new();
     let mut addr_taken_map: FxHashMap<FuncId, u32> = FxHashMap::default();
+    // Defined functions called by their runtime-library name, with the
+    // library's signature.
+    let mut libcall_funcs: Vec<FuncId> = Vec::new();
 
     let mut note_func = |fid: FuncId, addr_taken: bool| {
         if ref_funcs_seen.insert(fid, ()).is_none() {
@@ -113,7 +172,7 @@ pub fn write(
         }
     };
 
-    for &(_, ref cf) in funcs {
+    for &(_, cf) in &funcs {
         if let UnwindInfo::Wasm { uses_stack_pointer: sp, uses_indirect_table: tbl, uses_simd: simd, .. } = &cf.unwind {
             uses_stack_pointer |= *sp;
             uses_indirect_table |= *tbl;
@@ -122,16 +181,20 @@ pub fn write(
         for r in &cf.relocs {
             match r.target {
                 RelocTarget::Func(fid) => {
-                    note_func(fid, r.kind == RelocKind::WasmTableIndexSleb);
+                    note_func(cfunc(fid), r.kind == RelocKind::WasmTableIndexSleb);
                 }
                 RelocTarget::Data(did) => {
+                    let did = cdata(did);
                     if ref_datas_seen.insert(did, ()).is_none() {
                         ref_datas.push(did);
                     }
                 }
                 RelocTarget::LibCall(lc) => {
                     if let Some(fid) = decls.func_by_name(lc.symbol_name()) {
-                        note_func(fid, false);
+                        note_func(cfunc(fid), false);
+                        if !libcall_funcs.contains(&cfunc(fid)) {
+                            libcall_funcs.push(cfunc(fid));
+                        }
                     } else if ref_libcalls_seen.insert(lc, ()).is_none() {
                         ref_libcalls.push(lc);
                     }
@@ -147,15 +210,16 @@ pub fn write(
     let mut defined_datas: Vec<DataId> = Vec::new();
     for (i, d) in decls.datas.iter().enumerate() {
         let did = DataId::new(i);
-        if d.linkage.is_definition() {
+        if d.linkage.is_definition() && cdata(did) == did {
             defined_datas.push(did);
             for rel in &d.relocs {
                 match rel.target {
                     Symbol::Func(fid) => {
                         uses_indirect_table = true;
-                        note_func(fid, true);
+                        note_func(cfunc(fid), true);
                     }
                     Symbol::Data(tdid) => {
+                        let tdid = cdata(tdid);
                         if ref_datas_seen.insert(tdid, ()).is_none() {
                             ref_datas.push(tdid);
                         }
@@ -188,7 +252,7 @@ pub fn write(
             continue;
         }
         let fdecl = decls.func(fid);
-        let tidx = intern_type(lower_sig(&fdecl.sig).map_err(|e| e.to_string())?.wasm_type);
+        let tidx = intern_type(lower_decl_sig(fdecl).map_err(|e| e.to_string())?.wasm_type);
         let widx = imported_funcs.len() as u32;
         func_wasm_idx.insert(fid, widx);
         let (module, name) = fdecl.wasm_import.as_ref()
@@ -204,9 +268,9 @@ pub fn write(
 
     let num_imported_funcs = imported_funcs.len() as u32;
     let mut defined_func_types: Vec<u32> = Vec::with_capacity(funcs.len());
-    for (i, &(fid, ref cf)) in funcs.iter().enumerate() {
+    for (i, &(fid, cf)) in funcs.iter().enumerate() {
         let fdecl = decls.func(fid);
-        let tidx = intern_type(lower_sig(&fdecl.sig).map_err(|e| e.to_string())?.wasm_type);
+        let tidx = intern_type(lower_decl_sig(fdecl).map_err(|e| e.to_string())?.wasm_type);
         defined_func_types.push(tidx);
         func_wasm_idx.insert(fid, num_imported_funcs + i as u32);
         if let UnwindInfo::Wasm { indirect_sigs, .. } = &cf.unwind {
@@ -214,6 +278,24 @@ pub fn write(
                 intern_type(lower_sig(sig).map_err(|e| e.to_string())?.wasm_type);
             }
         }
+    }
+
+    // 3b. A function that returns its results on the operand stack
+    // (`abi::multivalue_returns`) has, for its address (the table) and its
+    // runtime-library name, a thunk with the sret convention that calls it.
+    let mut thunks: Vec<FuncId> = Vec::new();
+    let mut thunk_of: FxHashMap<FuncId, usize> = FxHashMap::default();
+    for &fid in addr_taken_funcs.iter().chain(&libcall_funcs) {
+        if defined_func_pos.contains_key(&fid) && multivalue_returns(decls.func(fid)) && !thunk_of.contains_key(&fid) {
+            thunk_of.insert(fid, thunks.len());
+            thunks.push(fid);
+        }
+    }
+    let mut thunk_wasm_idx: Vec<u32> = Vec::with_capacity(thunks.len());
+    for (t, &fid) in thunks.iter().enumerate() {
+        let tidx = intern_type(lower_sig(&decls.func(fid).sig).map_err(|e| e.to_string())?.wasm_type);
+        defined_func_types.push(tidx);
+        thunk_wasm_idx.push(num_imported_funcs + (funcs.len() + t) as u32);
     }
 
     // 4. Layout Data segments (virtual offsets inside object) & build segment info.
@@ -250,7 +332,7 @@ pub fn write(
     let mut data_sym_idx: FxHashMap<DataId, u32> = FxHashMap::default();
 
     // Defined functions.
-    for &(fid, _) in funcs {
+    for &(fid, _) in &funcs {
         let fdecl = decls.func(fid);
         let widx = func_wasm_idx[&fid];
         let sidx = syms.len() as u32;
@@ -259,6 +341,29 @@ pub fn write(
             flags: linkage_flags(fdecl.linkage),
             wasm_index: widx,
             name: Some(fdecl.name.clone()),
+        });
+    }
+    // Folded functions that other objects may name: aliases of the code
+    // they fold into. A local one has no symbol (every reference here
+    // names its representative).
+    for &(fid, rep) in &func_aliases {
+        let fdecl = decls.func(fid);
+        if fdecl.linkage == Linkage::Local {
+            continue;
+        }
+        syms.push(SymEntry::Func {
+            flags: linkage_flags(fdecl.linkage),
+            wasm_index: func_wasm_idx[&rep],
+            name: Some(fdecl.name.clone()),
+        });
+    }
+    let mut thunk_sym_idx: Vec<u32> = Vec::with_capacity(thunks.len());
+    for (t, &fid) in thunks.iter().enumerate() {
+        thunk_sym_idx.push(syms.len() as u32);
+        syms.push(SymEntry::Func {
+            flags: WASM_SYM_BINDING_LOCAL,
+            wasm_index: thunk_wasm_idx[t],
+            name: Some(format!("{}.sret", decls.func(fid).name)),
         });
     }
     // Imported functions (from decls.funcs).
@@ -336,6 +441,12 @@ pub fn write(
         None
     };
 
+    // What the table and a runtime-library call name for a function.
+    let table_func = |fid: FuncId| match thunk_of.get(&fid) {
+        Some(&t) => (thunk_sym_idx[t], thunk_wasm_idx[t]),
+        None => (func_sym_idx[&fid], func_wasm_idx[&fid]),
+    };
+
     // 6. Encode Type section (id = 1).
     let mut type_payload = Vec::new();
     uleb32(&mut type_payload, types.len() as u32);
@@ -407,7 +518,7 @@ pub fn write(
         elem_payload.push(0x0B); // end
         uleb32(&mut elem_payload, addr_taken_funcs.len() as u32);
         for &fid in &addr_taken_funcs {
-            uleb32(&mut elem_payload, func_wasm_idx[&fid]);
+            uleb32(&mut elem_payload, table_func(fid).1);
         }
     }
 
@@ -421,8 +532,8 @@ pub fn write(
     let mut code_payload = Vec::new();
     let mut code_relocs: Vec<WasmReloc> = Vec::new();
     if !funcs.is_empty() {
-        uleb32(&mut code_payload, funcs.len() as u32);
-        for &(_, ref cf) in funcs {
+        uleb32(&mut code_payload, (funcs.len() + thunks.len()) as u32);
+        for &(_, cf) in &funcs {
             uleb32(&mut code_payload, cf.code.len() as u32);
             let body_base = code_payload.len();
             code_payload.extend_from_slice(&cf.code);
@@ -437,10 +548,13 @@ pub fn write(
                 match r.kind {
                     RelocKind::WasmFunctionIndexLeb => {
                         let (sidx, widx) = match r.target {
-                            RelocTarget::Func(fid) => (func_sym_idx[&fid], func_wasm_idx[&fid]),
+                            RelocTarget::Func(fid) => {
+                                let fid = cfunc(fid);
+                                (func_sym_idx[&fid], func_wasm_idx[&fid])
+                            }
                             RelocTarget::LibCall(lc) => {
                                 if let Some(fid) = decls.func_by_name(lc.symbol_name()) {
-                                    (func_sym_idx[&fid], func_wasm_idx[&fid])
+                                    table_func(cfunc(fid))
                                 } else {
                                     (libcall_sym_idx[&lc], libcall_wasm_idx[&lc])
                                 }
@@ -459,7 +573,8 @@ pub fn write(
                         let RelocTarget::Func(fid) = r.target else {
                             return Err(format!("unexpected table-index reloc target {:?}", r.target));
                         };
-                        let sidx = func_sym_idx[&fid];
+                        let fid = cfunc(fid);
+                        let sidx = table_func(fid).0;
                         let elem_slot = addr_taken_map[&fid];
                         patch_sleb32_padded5(&mut code_payload, abs_off, elem_slot as i32);
                         code_relocs.push(WasmReloc {
@@ -473,6 +588,7 @@ pub fn write(
                         let RelocTarget::Data(did) = r.target else {
                             return Err(format!("unexpected memory-addr reloc target {:?}", r.target));
                         };
+                        let did = cdata(did);
                         let sidx = data_sym_idx[&did];
                         let base_vaddr = data_vaddr_map.get(&did).copied().unwrap_or(0);
                         let addend = r.addend as i32;
@@ -530,6 +646,14 @@ pub fn write(
             }
         }
     }
+    for &fid in &thunks {
+        let (body, call_at) = sret_thunk(decls.func(fid))?;
+        uleb32(&mut code_payload, body.len() as u32);
+        let abs_off = code_payload.len() + call_at;
+        code_payload.extend_from_slice(&body);
+        patch_uleb32_padded5(&mut code_payload, abs_off, func_wasm_idx[&fid]);
+        code_relocs.push(WasmReloc { kind: R_WASM_FUNCTION_INDEX_LEB, offset: abs_off as u32, index: func_sym_idx[&fid], addend: None });
+    }
     code_relocs.sort_by_key(|r| r.offset);
 
     // 12. Encode Data section (id = 11) + collect reloc.DATA entries.
@@ -554,6 +678,7 @@ pub fn write(
                 }
                 match rel.target {
                     Symbol::Data(tdid) => {
+                        let tdid = cdata(tdid);
                         let sidx = data_sym_idx[&tdid];
                         let base_vaddr = data_vaddr_map.get(&tdid).copied().unwrap_or(0);
                         let addend = rel.addend as i32;
@@ -570,7 +695,8 @@ pub fn write(
                         if rel.addend != 0 {
                             return Err(format!("wasm32 function-pointer relocation in `{}` has nonzero addend {}", d.name, rel.addend));
                         }
-                        let sidx = func_sym_idx[&fid];
+                        let fid = cfunc(fid);
+                        let sidx = table_func(fid).0;
                         let elem_slot = addr_taken_map[&fid];
                         data_payload[abs_off..abs_off + 4].copy_from_slice(&elem_slot.to_le_bytes());
                         data_relocs.push(WasmReloc {
@@ -707,6 +833,9 @@ pub fn write(
     if uses_simd {
         features.push("simd128");
     }
+    if types.iter().any(|t| t.results.len() > 1) {
+        features.push("multivalue");
+    }
     let mut tf = Vec::new();
     uleb32(&mut tf, features.len() as u32 + 2);
     // Forge lowers atomics to ordinary memory operations on wasm32.
@@ -721,6 +850,75 @@ pub fn write(
     write_custom_section(&mut out, "target_features", &tf);
 
     Ok(out)
+}
+
+/// The body of the sret-convention thunk of `decl` (a function whose
+/// results are on the operand stack): it calls the function with its
+/// arguments and stores the results where its hidden first parameter
+/// points. Also returns the offset of the `call`'s function index.
+fn sret_thunk(decl: &forge_ir::FuncDecl) -> Result<(Vec<u8>, usize), String> {
+    let sret = lower_sig(&decl.sig).map_err(|e| e.to_string())?;
+    let layout = sret.sret.as_ref().ok_or("sret thunk of a function without sret")?;
+    let num_params = sret.wasm_type.params.len() as u32;
+    let results: Vec<ValType> = decl.sig.returns.iter().flat_map(|r| ir_type_to_wasm(r.ty)).collect();
+    let mut body = Vec::with_capacity(32 + 8 * results.len());
+    // Locals: one per result slot, in runs.
+    let mut runs: Vec<(u32, ValType)> = Vec::new();
+    for &vt in &results {
+        match runs.last_mut() {
+            Some(last) if last.1 == vt => last.0 += 1,
+            _ => runs.push((1, vt)),
+        }
+    }
+    uleb32(&mut body, runs.len() as u32);
+    for (n, vt) in runs {
+        uleb32(&mut body, n);
+        body.push(vt as u8);
+    }
+    for p in 1..num_params {
+        body.push(op::LOCAL_GET);
+        uleb32(&mut body, p);
+    }
+    body.push(op::CALL);
+    let call_at = body.len();
+    body.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x00]);
+    for k in (0..results.len() as u32).rev() {
+        body.push(op::LOCAL_SET);
+        uleb32(&mut body, num_params + k);
+    }
+    let mut slot = num_params;
+    let mut store = |body: &mut Vec<u8>, opc: u8, prefixed: bool, align: u32, off: u32| {
+        body.push(op::LOCAL_GET);
+        uleb32(body, 0);
+        body.push(op::LOCAL_GET);
+        uleb32(body, slot);
+        slot += 1;
+        if prefixed {
+            body.push(0xFD);
+            uleb32(body, u32::from(opc));
+        } else {
+            body.push(opc);
+        }
+        uleb32(body, align);
+        uleb32(body, off);
+    };
+    for &(off, ty) in &layout.fields {
+        match ty {
+            forge_ir::Type::I8 => store(&mut body, op::I32_STORE8, false, 0, off),
+            forge_ir::Type::I16 | forge_ir::Type::F16 => store(&mut body, op::I32_STORE16, false, 1, off),
+            forge_ir::Type::I32 => store(&mut body, op::I32_STORE, false, 2, off),
+            forge_ir::Type::F32 => store(&mut body, op::F32_STORE, false, 2, off),
+            forge_ir::Type::I64 => store(&mut body, op::I64_STORE, false, 3, off),
+            forge_ir::Type::F64 => store(&mut body, op::F64_STORE, false, 3, off),
+            forge_ir::Type::I128 => {
+                store(&mut body, op::I64_STORE, false, 3, off);
+                store(&mut body, op::I64_STORE, false, 3, off + 8);
+            }
+            forge_ir::Type::V128 => store(&mut body, op::FD_V128_STORE as u8, true, 4, off),
+        }
+    }
+    body.push(op::END);
+    Ok((body, call_at))
 }
 
 fn encode_reloc_section(target_sec_idx: u32, relocs: &[WasmReloc]) -> Vec<u8> {

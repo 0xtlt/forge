@@ -7,7 +7,7 @@ use forge_ir::{
 };
 use smallvec::SmallVec;
 
-use crate::abi::{WasmSig, checked_align_up, ir_type_to_wasm, libcall_sig, lower_sig, varargs_layout};
+use crate::abi::{WasmSig, checked_align_up, ir_type_to_wasm, libcall_sig, lower_decl_sig, lower_sig, varargs_layout};
 use crate::cfg::{CfgPlan, ReducibleInfo, analyze_cfg};
 use crate::encode::{ValType, op, sleb32, sleb32_padded5, sleb64, uleb32, uleb32_padded5};
 use crate::locals::{Ctl, CtlOp, LocalOp, LocalOpKind};
@@ -151,13 +151,16 @@ struct LowerCx<'a> {
     pairs: Vec<Option<Pair>>,
     /// Instruction index -> the half of a pair it reads.
     pair_use: Vec<PairUse>,
+    /// Value index -> the half of a [`Pair::Pack`], whose local the pair's
+    /// users read besides the value's own users.
+    pair_half: Vec<bool>,
     /// Instruction index -> a deferred instruction whose result has
     /// several uses: emitted at the first, its local read by the others.
     multi_use: Vec<bool>,
     /// Every control instruction of `code`, in order ([`crate::locals::compact`]).
     ctl_ops: Vec<CtlOp>,
-    /// Offsets of the integer comparisons, which `locals::compact` may
-    /// invert when one ends up just before a `br_if`.
+    /// Offsets of the integer comparisons and `eqz`s, which
+    /// `locals::compact` may invert when one ends up just before a `br_if`.
     brif_cmps: Vec<u32>,
     /// The depths of the `br_table`s of `ctl_ops`.
     ctl_targets: Vec<u32>,
@@ -180,7 +183,12 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     }
     check_byval(&func.sig)?;
     let entry = func.entry_block().ok_or_else(|| CodegenError::Invalid("function has no entry block".into()))?;
-    let wasm_sig = lower_sig(&func.sig)?;
+    // A local function returns its results on the operand stack
+    // ([`crate::abi::multivalue_returns`]).
+    let wasm_sig = match decls.func_by_name(&func.name) {
+        Some(id) if decls.func(id).sig == func.sig => lower_decl_sig(decls.func(id))?,
+        _ => lower_sig(&func.sig)?,
+    };
 
     let mut cx = LowerCx {
         decls,
@@ -213,6 +221,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         sink: vec![false; func.insts.len()],
         pairs: vec![None; func.insts.len()],
         pair_use: vec![PairUse::None; func.insts.len()],
+        pair_half: vec![false; func.values.len()],
         ctl_ops: Vec::new(),
         ctl_targets: Vec::new(),
         brif_cmps: Vec::new(),
@@ -357,8 +366,11 @@ impl<'a> LowerCx<'a> {
         for (_, inst) in self.func.layout_insts() {
             match *self.func.inst(inst) {
                 InstData::Call { callee, args } => {
-                    let sig = &self.decls.func(callee).sig;
-                    let (sz, al) = self.call_scratch_need(sig, self.func.list(args))?;
+                    let decl = self.decls.func(callee);
+                    if crate::abi::multivalue_returns(decl) {
+                        continue;
+                    }
+                    let (sz, al) = self.call_scratch_need(&decl.sig, self.func.list(args))?;
                     max_call_scratch = max_call_scratch.max(sz);
                     max_call_align = max_call_align.max(al);
                 }
@@ -616,6 +628,11 @@ impl<'a> LowerCx<'a> {
                         _ => true,
                     };
                     self.pairs[i.index()] = Some(Pair::Pack { lo, hi, split });
+                    for h in [lo, hi] {
+                        if let Half::Value(v) = h {
+                            self.pair_half[v.index()] = true;
+                        }
+                    }
                     // Halves read from their sources, stores split; the
                     // `i64` is built only for its other users.
                     let mut rest = 0u32;
@@ -892,6 +909,12 @@ impl<'a> LowerCx<'a> {
                         // in the block).
                         let r = if !self.skip[u] && self.straight_line_user(Inst::new(u)) {
                             uk
+                        } else if let Some(r) = self.tree_root(f, insts, k, uk, &root, &depth) {
+                            // The first user is in the expression tree of
+                            // an instruction emitted where it is (`dx*dx`
+                            // in `dx*dx + dy*dy`): emitted there, at the
+                            // first read of the tree.
+                            r
                         } else if self.deferred[u]
                             && !self.multi_use[u]
                             && root[uk] as usize == n - 1
@@ -909,7 +932,7 @@ impl<'a> LowerCx<'a> {
                         self.deferred[i.index()] = true;
                         self.multi_use[i.index()] = true;
                         root[k] = r as u32;
-                        depth[k] = 1;
+                        depth[k] = if r == uk { 1 } else { depth[uk] + 1 };
                     }
                 }
             }
@@ -939,6 +962,42 @@ impl<'a> LowerCx<'a> {
                 }
             }
         }
+    }
+
+    /// For a result of `insts[k]` with several uses whose first user,
+    /// `insts[uk]`, is deferred into the expression tree of `insts[r]`
+    /// ([`LowerCx::plan_values`]): `r`, when the tree reads the result
+    /// before anything else may. The root must be emitted where it is and
+    /// read its operands unconditionally (as every deferred instruction
+    /// of its tree does), and no other user of the result in the block
+    /// may be emitted before it: whichever read of the tree comes first
+    /// then computes the result, on every path, and keeps it in its local
+    /// for the others.
+    fn tree_root(&self, f: &Function, insts: &[Inst], k: usize, uk: usize, root: &[u32], depth: &[u32]) -> Option<usize> {
+        const MAX_SCAN: usize = 512;
+        let u = insts[uk];
+        if !self.deferred[u.index()] || self.multi_use[u.index()] || depth[uk] + 1 >= MAX_DEFER_DEPTH {
+            return None;
+        }
+        let n = insts.len();
+        let r = root[uk] as usize;
+        let ri = insts[r];
+        // A `return` of the values themselves pushes each once, in order.
+        let returned = r + 1 == n && self.wasm_sig.sret.is_none() && matches!(*f.inst(ri), InstData::Return { .. });
+        if n - k > MAX_SCAN || root[r] as usize != r || self.skip[ri.index()] {
+            return None;
+        }
+        if !returned && (r + 1 >= n || !self.straight_line_user(ri)) {
+            return None;
+        }
+        let v = f.first_result(insts[k]);
+        let mut ok = true;
+        for (w, &wi) in insts.iter().enumerate().skip(k + 1) {
+            if (root[w] as usize) < r {
+                f.for_each_arg(wi, |a| ok &= f.resolve(a) != v);
+            }
+        }
+        ok.then_some(r)
     }
 
     /// Whether the lowering of `inst` reads each operand once, outside of
@@ -1284,6 +1343,13 @@ impl<'a> LowerCx<'a> {
             }
         }
         self.emit_local_op(LocalOpKind::Get, op::LOCAL_GET, idx);
+    }
+
+    /// `i32.eqz` / `i64.eqz` of a condition: recorded with the comparisons
+    /// so `locals::compact` may drop or invert it before a `br_if`.
+    fn emit_eqz(&mut self, opc: u8) {
+        self.brif_cmps.push(self.code.len() as u32);
+        self.emit_op(opc);
     }
 
     #[inline]
@@ -2002,10 +2068,9 @@ impl<'a> LowerCx<'a> {
             return Ok(());
         }
 
-        // The return value waits on the operand stack while the shadow
+        // The return values wait on the operand stack while the shadow
         // stack is restored.
-        if let Some(&v) = ret_vals.first() {
-            let ret_abi = self.func.sig.returns[0];
+        for (&v, ret_abi) in ret_vals.iter().zip(self.func.sig.returns.clone()) {
             self.push_abi_arg(v, ret_abi.ty, ret_abi.ext);
         }
         self.emit_epilogue();
@@ -2405,15 +2470,15 @@ impl<'a> LowerCx<'a> {
         match self.val_ty(x) {
             Type::I64 => {
                 self.emit_local_get(self.slot(x).lo);
-                self.emit_op(op::I64_EQZ);
+                self.emit_eqz(op::I64_EQZ);
                 if !zero {
-                    self.emit_op(op::I32_EQZ);
+                    self.emit_eqz(op::I32_EQZ);
                 }
             }
             _ => {
                 self.push_zext_i32(x);
                 if zero {
-                    self.emit_op(op::I32_EQZ);
+                    self.emit_eqz(op::I32_EQZ);
                 }
             }
         }
@@ -2442,16 +2507,16 @@ impl<'a> LowerCx<'a> {
             }
             Type::I64 => {
                 self.emit_local_get(self.slot(v).lo);
-                self.emit_op(op::I64_EQZ);
-                self.emit_op(op::I32_EQZ);
+                self.emit_eqz(op::I64_EQZ);
+                self.emit_eqz(op::I32_EQZ);
             }
             Type::I128 => {
                 let s = self.slot(v);
                 self.emit_local_get(s.lo);
                 self.emit_local_get(s.hi);
                 self.emit_op(op::I64_OR);
-                self.emit_op(op::I64_EQZ);
-                self.emit_op(op::I32_EQZ);
+                self.emit_eqz(op::I64_EQZ);
+                self.emit_eqz(op::I32_EQZ);
             }
             t => panic!("condition of non-int type {t}"),
         }
@@ -2482,21 +2547,89 @@ impl<'a> LowerCx<'a> {
         match self.val_ty(v) {
             Type::I64 => {
                 self.emit_local_get(local);
-                self.emit_op(op::I64_EQZ);
+                self.emit_eqz(op::I64_EQZ);
             }
             Type::I128 => {
                 let s = self.slot(v);
                 self.emit_local_get(s.lo);
                 self.emit_local_get(s.hi);
                 self.emit_op(op::I64_OR);
-                self.emit_op(op::I64_EQZ);
+                self.emit_eqz(op::I64_EQZ);
             }
             _ => {
                 self.push_cond_i32(v);
-                self.emit_op(op::I32_EQZ);
+                self.emit_eqz(op::I32_EQZ);
             }
         }
         Ok(())
+    }
+
+    /// The narrow integer load waiting for this, its only use
+    /// ([`LocalSrc::Pending`]): its type, flags, address and offset.
+    fn pending_load(&self, v: Value) -> Option<(Type, MemFlags, Value, i32)> {
+        if self.pair_half[self.func.resolve(v).index()] {
+            return None;
+        }
+        let local = self.slot(v).lo;
+        let Some(&LocalSrc::Pending(inst)) = self.local_src.get(local as usize) else { return None };
+        if self.multi_use[inst.index()] || self.pair_use[inst.index()] != PairUse::None {
+            return None;
+        }
+        match *self.func.inst(inst) {
+            InstData::Load { ty: ty @ (Type::I8 | Type::I16 | Type::I32), flags, addr, offset } => Some((ty, flags, addr, offset)),
+            _ => None,
+        }
+    }
+
+    /// Consumes the load [`Self::pending_load`] found for `v` and pushes its
+    /// value extended (`signed` or not) to `i32`, or to `i64` with `wide`,
+    /// in one extending load. False (nothing emitted) when there is no
+    /// such load, or it already loads what is asked (`i32` to `i32`).
+    ///
+    /// The load's local is never set: only a lowering that reads `v` once
+    /// may call this.
+    fn push_ext_load(&mut self, v: Value, signed: bool, wide: bool) -> bool {
+        let Some((ty, flags, addr, offset)) = self.pending_load(v) else { return false };
+        let opc = match (ty, signed, wide) {
+            (Type::I8, false, false) => op::I32_LOAD8_U,
+            (Type::I8, true, false) => op::I32_LOAD8_S,
+            (Type::I16, false, false) => op::I32_LOAD16_U,
+            (Type::I16, true, false) => op::I32_LOAD16_S,
+            (Type::I8, false, true) => op::I64_LOAD8_U,
+            (Type::I8, true, true) => op::I64_LOAD8_S,
+            (Type::I16, false, true) => op::I64_LOAD16_U,
+            (Type::I16, true, true) => op::I64_LOAD16_S,
+            (Type::I32, false, true) => op::I64_LOAD32_U,
+            (Type::I32, true, true) => op::I64_LOAD32_S,
+            _ => return false,
+        };
+        let local = self.slot(v).lo;
+        self.local_src[local as usize] = LocalSrc::Local;
+        let off = self.push_mem_base(addr, offset, ty.bytes(), flags);
+        self.emit_op(opc);
+        self.emit_memarg(Self::natural_align_log2(ty, flags), off);
+        true
+    }
+
+    /// The `i64` (or `i128`, whose low half it is) that `v` truncates, when
+    /// `v` is an `i32` or narrower `trunc` waiting for this, its only use.
+    fn pending_trunc64(&self, v: Value) -> Option<Value> {
+        if self.pair_half[self.func.resolve(v).index()] {
+            return None;
+        }
+        let local = self.slot(v).lo;
+        let Some(&LocalSrc::Pending(inst)) = self.local_src.get(local as usize) else { return None };
+        if self.multi_use[inst.index()] || self.pair_use[inst.index()] != PairUse::None {
+            return None;
+        }
+        match *self.func.inst(inst) {
+            InstData::Unary { op: UnaryOp::Trunc, ty: Type::I8 | Type::I16 | Type::I32, arg }
+                if matches!(self.val_ty(arg), Type::I64 | Type::I128) =>
+            {
+                Some(arg)
+            }
+            _ => None,
+        }
     }
 
     fn push_zext_i32(&mut self, v: Value) {
@@ -2515,6 +2648,14 @@ impl<'a> LowerCx<'a> {
             }
             Type::I32 => {}
             t => panic!("push_zext_i32 on {t}"),
+        }
+    }
+
+    /// [`Self::push_sext_i32`] for a lowering that reads `v` only here: a
+    /// narrow load waiting for it is a sign-extending load.
+    fn push_sext_i32_once(&mut self, v: Value) {
+        if !self.push_ext_load(v, true, false) {
+            self.push_sext_i32(v);
         }
     }
 
@@ -2742,6 +2883,19 @@ impl<'a> LowerCx<'a> {
             return Err(CodegenError::Unsupported("f16 store on wasm32".into()));
         }
         let off = self.push_mem_base(addr, offset, ty.bytes(), flags);
+        // The low bits of an `i64` stored by a truncating store.
+        if let Some(wide) = self.pending_trunc64(value) {
+            self.local_src[val.lo as usize] = LocalSrc::Local;
+            self.emit_local_get(self.slot(wide).lo);
+            let opc = match ty {
+                Type::I8 => op::I64_STORE8,
+                Type::I16 => op::I64_STORE16,
+                _ => op::I64_STORE32,
+            };
+            self.emit_op(opc);
+            self.emit_memarg(align, off);
+            return Ok(());
+        }
         self.emit_local_get(val.lo);
         match ty {
             Type::I8 => {
@@ -2900,7 +3054,10 @@ impl<'a> LowerCx<'a> {
         args: &[Value],
         results: &[Value],
     ) -> Result<(), CodegenError> {
-        let wsig = lower_sig(sig)?;
+        let wsig = match target {
+            CallTarget::Direct(callee) => lower_decl_sig(self.decls.func(callee))?,
+            _ => lower_sig(sig)?,
+        };
         let fp = self.fp_local;
         let scratch_base = self.call_scratch_offset;
 
@@ -3014,6 +3171,15 @@ impl<'a> LowerCx<'a> {
             for (&r, &(off, ty)) in results.iter().zip(&sret.fields) {
                 let dst = self.slot(r);
                 self.emit_load_from_local(fp, scratch_base + off, ty, dst, MemFlags::ALIGNED)?;
+            }
+        } else if wsig.wasm_type.results.len() > 1 {
+            // Multi-value: the last result is on top.
+            for &r in results.iter().rev() {
+                let dst = self.slot(r);
+                if dst.hi != u32::MAX {
+                    self.emit_local_set(dst.hi);
+                }
+                self.emit_local_set(dst.lo);
             }
         } else if !wsig.wasm_type.results.is_empty() {
             if let Some(&r) = results.first() {
@@ -3281,24 +3447,22 @@ impl<'a> LowerCx<'a> {
                 _ => return Err(CodegenError::Invalid(format!("bitrev on {ty}"))),
             },
             UnaryOp::Sext => match (src_ty, ty) {
-                (Type::I8, Type::I16 | Type::I32) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::I32_EXTEND8_S);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::I16, Type::I32) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::I32_EXTEND16_S);
+                (Type::I8, Type::I16 | Type::I32) | (Type::I16, Type::I32) => {
+                    self.push_sext_i32_once(arg);
                     self.emit_local_set(dst.lo);
                 }
                 (Type::I8 | Type::I16 | Type::I32, Type::I64) => {
-                    self.push_sext_i32(arg);
-                    self.emit_op(op::I64_EXTEND_I32_S);
+                    if !self.push_ext_load(arg, true, true) {
+                        self.push_sext_i32(arg);
+                        self.emit_op(op::I64_EXTEND_I32_S);
+                    }
                     self.emit_local_set(dst.lo);
                 }
                 (Type::I8 | Type::I16 | Type::I32, Type::I128) => {
-                    self.push_sext_i32(arg);
-                    self.emit_op(op::I64_EXTEND_I32_S);
+                    if !self.push_ext_load(arg, true, true) {
+                        self.push_sext_i32(arg);
+                        self.emit_op(op::I64_EXTEND_I32_S);
+                    }
                     self.emit_local_tee(dst.lo);
                     self.emit_i64_const(63);
                     self.emit_op(op::I64_SHR_S);
@@ -3323,13 +3487,17 @@ impl<'a> LowerCx<'a> {
                     self.emit_local_set(dst.lo);
                 }
                 (Type::I8 | Type::I16 | Type::I32, Type::I64) => {
-                    self.push_zext_i32(arg);
-                    self.emit_op(op::I64_EXTEND_I32_U);
+                    if !self.push_ext_load(arg, false, true) {
+                        self.push_zext_i32(arg);
+                        self.emit_op(op::I64_EXTEND_I32_U);
+                    }
                     self.emit_local_set(dst.lo);
                 }
                 (Type::I8 | Type::I16 | Type::I32, Type::I128) => {
-                    self.push_zext_i32(arg);
-                    self.emit_op(op::I64_EXTEND_I32_U);
+                    if !self.push_ext_load(arg, false, true) {
+                        self.push_zext_i32(arg);
+                        self.emit_op(op::I64_EXTEND_I32_U);
+                    }
                     self.emit_local_set(dst.lo);
                     self.emit_i64_const(0);
                     self.emit_local_set(dst.hi);
@@ -3404,12 +3572,12 @@ impl<'a> LowerCx<'a> {
             },
             UnaryOp::SToF => match (src_ty, ty) {
                 (Type::I8 | Type::I16 | Type::I32, Type::F32) => {
-                    self.push_sext_i32(arg);
+                    self.push_sext_i32_once(arg);
                     self.emit_op(op::F32_CONVERT_I32_S);
                     self.emit_local_set(dst.lo);
                 }
                 (Type::I8 | Type::I16 | Type::I32, Type::F64) => {
-                    self.push_sext_i32(arg);
+                    self.push_sext_i32_once(arg);
                     self.emit_op(op::F64_CONVERT_I32_S);
                     self.emit_local_set(dst.lo);
                 }
@@ -4876,10 +5044,10 @@ impl<'a> LowerCx<'a> {
             if let Some(x) = x {
                 if ty == Type::I64 {
                     self.emit_local_get(self.slot(x).lo);
-                    self.emit_op(op::I64_EQZ);
+                    self.emit_eqz(op::I64_EQZ);
                 } else {
                     self.push_zext_i32(x);
-                    self.emit_op(op::I32_EQZ);
+                    self.emit_eqz(op::I32_EQZ);
                 }
                 return Ok(());
             }
@@ -4889,8 +5057,8 @@ impl<'a> LowerCx<'a> {
         match ty {
             Type::I8 | Type::I16 | Type::I32 => {
                 if cc.is_signed() {
-                    self.push_sext_i32(a);
-                    self.push_sext_i32(b);
+                    self.push_sext_i32_once(a);
+                    self.push_sext_i32_once(b);
                 } else {
                     self.push_zext_i32(a);
                     self.push_zext_i32(b);

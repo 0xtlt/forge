@@ -108,8 +108,8 @@ const MAX_WORDS: usize = 1 << 21;
 /// in offset order) and moves the offsets of `relocs` along. `types` holds
 /// the type of every local, parameters first.
 ///
-/// `cmps` holds the offsets of the integer comparisons written just before
-/// a `br_if`, which [`fold_ifs`] may invert.
+/// `cmps` holds the offsets of the integer comparisons and `eqz`s written
+/// just before a `br_if`, which [`fold_ifs`] may invert.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compact(
     code: &[u8],
@@ -291,13 +291,18 @@ pub(crate) fn compact(
     Compacted { code: out, locals: new_locals, removed: removed + folded }
 }
 
-/// The comparison that is true when `opcode` (an integer comparison) is false.
-fn inverse_cmp(opcode: u8) -> Option<u8> {
+/// What computes the negation of `opcode` (an integer comparison or
+/// `eqz`) as a branch condition: the inverse comparison, nothing for an
+/// `i32.eqz` (the `br_if` tests the value itself), and `i64.eqz; i32.eqz`
+/// for an `i64.eqz`.
+fn inverse_cmp(opcode: u8) -> Option<SmallVec<[u8; 6]>> {
     // eq ne lt_s lt_u gt_s gt_u le_s le_u ge_s ge_u
     const INV: [u8; 10] = [1, 0, 8, 9, 6, 7, 4, 5, 2, 3];
     match opcode {
-        op::I32_EQ..=op::I32_GE_U => Some(op::I32_EQ + INV[(opcode - op::I32_EQ) as usize]),
-        op::I64_EQ..=op::I64_GE_U => Some(op::I64_EQ + INV[(opcode - op::I64_EQ) as usize]),
+        op::I32_EQ..=op::I32_GE_U => Some(SmallVec::from_slice(&[op::I32_EQ + INV[(opcode - op::I32_EQ) as usize]])),
+        op::I64_EQ..=op::I64_GE_U => Some(SmallVec::from_slice(&[op::I64_EQ + INV[(opcode - op::I64_EQ) as usize]])),
+        op::I32_EQZ => Some(SmallVec::new()),
+        op::I64_EQZ => Some(SmallVec::from_slice(&[op::I64_EQZ, op::I32_EQZ])),
         _ => None,
     }
 }
@@ -335,15 +340,13 @@ fn fold_ifs(code: Vec<u8>, relocs: &mut [Reloc], ctl: &[CtlOp], cmps: &[u32]) ->
             && b.off == a.off + 1 + uleb_len(x)
             && falls_to(j + 2, b.off + 1 + uleb_len(y), x, &open)
             && cmps.binary_search(&(a.off - 1)).is_ok()
-            && let Some(inv) = inverse_cmp(code[a.off as usize - 1])
+            && let Some(mut rep) = inverse_cmp(code[a.off as usize - 1])
         {
             // `cmp; br_if $x; br $y` where falling through goes to `$x`.
-            let mut rep = SmallVec::new();
-            rep.push(inv);
+            removed += 2 - rep.len() as u32;
             rep.push(op::BR_IF);
             uleb32_small(&mut rep, y);
             edits.push((a.off as usize - 1, (b.off + 1 + uleb_len(y) - (a.off - 1)) as usize, rep));
-            removed += 1;
             j += 2;
             continue;
         }
@@ -384,15 +387,13 @@ fn fold_ifs(code: Vec<u8>, relocs: &mut [Reloc], ctl: &[CtlOp], cmps: &[u32]) ->
             && let Ctl::Br(d) = br.kind
             && br.off == end.off + 1
             && cmps.binary_search(&(a.off - 1)).is_ok()
-            && let Some(inv) = inverse_cmp(code[at - 1])
+            && let Some(mut rep) = inverse_cmp(code[at - 1])
         {
-            let mut rep = SmallVec::new();
-            rep.push(inv);
+            removed += 3 - rep.len() as u32;
             rep.push(op::BR_IF);
             uleb32_small(&mut rep, d);
             edits.push((at - 1, 3, rep));
             edits.push((end.off as usize, (2 + uleb_len(d)) as usize, SmallVec::new()));
-            removed += 2;
             open.pop();
             j += 4;
             continue;
