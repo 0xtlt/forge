@@ -269,6 +269,7 @@ impl CodegenBackend for ForgeCodegenBackend {
         let strip_list = strip_local_labels(sess, &mut crate_info, &compiled_modules, outputs);
         #[cfg(forge_sectioned_std)]
         let _sectioned = windows_std_archive(sess, &mut crate_info);
+        let wasm_outputs = wasm_shrink_targets(sess, &crate_info, outputs);
         rustc_codegen_ssa::back::link::link_binary(
             sess,
             &rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder,
@@ -281,10 +282,55 @@ impl CodegenBackend for ForgeCodegenBackend {
         if let Some(p) = strip_list {
             let _ = std::fs::remove_file(p);
         }
+        shrink_wasm_outputs(sess, &wasm_outputs);
         if let Some((krate, start)) = link_started {
             timings::linked(&krate, start);
         }
     }
+}
+
+/// The linked `.wasm` files to shrink after `link_binary`: executables and
+/// cdylibs of an optimized `wasm32` build, unless `FORGE_NO_WASM_SHRINK=1`.
+fn wasm_shrink_targets(sess: &Session, crate_info: &CrateInfo, outputs: &OutputFilenames) -> Vec<std::path::PathBuf> {
+    use rustc_structures::CrateType;
+    if !cfg!(feature = "backend")
+        || !sess.target.is_like_wasm
+        || sess.opts.optimize == rustc_session::config::OptLevel::No
+        || env_flag("FORGE_NO_WASM_SHRINK")
+    {
+        return Vec::new();
+    }
+    crate_info
+        .crate_types
+        .iter()
+        .filter(|&&t| matches!(t, CrateType::Executable | CrateType::Cdylib))
+        .filter_map(|&t| {
+            match rustc_session::output::out_filename(sess, t, outputs, crate_info.local_crate_name) {
+                rustc_session::config::OutFileName::Real(p) => Some(p),
+                rustc_session::config::OutFileName::Stdout => None,
+            }
+        })
+        .collect()
+}
+
+/// Re-encode the padded LEB128s `wasm-ld` leaves in each linked module
+/// (`forge_wasm::shrink`). A module that fails to parse is left as linked.
+fn shrink_wasm_outputs(sess: &Session, paths: &[std::path::PathBuf]) {
+    #[cfg(feature = "backend")]
+    for p in paths {
+        let Ok(bytes) = std::fs::read(p) else { continue };
+        match forge_wasm::shrink::shrink_wasm(&bytes) {
+            Ok(out) if out.len() < bytes.len() => {
+                if let Err(e) = std::fs::write(p, out) {
+                    sess.dcx().fatal(format!("rustc_codegen_forge: writing {}: {e}", p.display()));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => sess.dcx().warn(format!("rustc_codegen_forge: not shrinking {}: {e}", p.display())),
+        }
+    }
+    #[cfg(not(feature = "backend"))]
+    let _ = (sess, paths);
 }
 
 /// The hardening flags of `opts` whose code generation Forge lacks. The

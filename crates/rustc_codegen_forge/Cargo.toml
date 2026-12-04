@@ -10,6 +10,7 @@ crate-type = ["dylib"]
 
 [dependencies]
 forge = { workspace = true, optional = true }
+forge-wasm = { workspace = true, optional = true }
 forge-ir.workspace = true
 smallvec.workspace = true
 rustc-hash.workspace = true
@@ -27,7 +28,7 @@ rustc_private = true
 [features]
 default = ["backend"]
 # Link the real Forge backend. Disable to type-check the frontend alone.
-backend = ["dep:forge"]
+backend = ["dep:forge", "dep:forge-wasm"]
 
 [target.'cfg(all(windows, target_arch = "x86_64", target_env = "gnu"))'.build-dependencies]
 object = { workspace = true, features = ["read_core", "archive", "unaligned"] }

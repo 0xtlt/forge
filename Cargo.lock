@@ -337,6 +337,7 @@ dependencies = [
  "blake3",
  "forge",
  "forge-ir",
+ "forge-wasm",
  "object 0.37.3",
  "rustc-hash",
  "smallvec",

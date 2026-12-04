@@ -10,6 +10,7 @@ pub mod encode;
 mod locals;
 pub mod lower;
 pub mod object;
+pub mod shrink;
 
 #[cfg(test)]
 mod tests;
