@@ -1075,9 +1075,14 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
         u += 1;
         items.push((c, 8 * (u - start) as u32, 8, It::Spill(start, u)));
     }
+    // The stack-protector canary is placed above everything else (below).
+    let canary = lc.canary_slot.map(|c| c as usize);
     for (i, &(size, align)) in slots.iter().enumerate() {
-        items.push((scount[i], size, align.max(1), It::Slot(i)));
+        if Some(i) != canary {
+            items.push((scount[i], size, align.max(1), It::Slot(i)));
+        }
     }
+    let canary_bytes = if canary.is_some() { 8 } else { 0 };
     let max_align = slots.iter().map(|s| s.1.max(1)).fold(lc.outgoing_align, u32::max);
     let realign = if max_align > 16 { max_align } else { 0 };
     // 0: bottom window, 1: middle, 2: top window.
@@ -1089,9 +1094,9 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
         // The top window loses the callee-saved pushes and the padding
         // that aligns the frame (as estimated from the sizes; alignment
         // gaps may push the last items out).
-        let est = items.iter().fold(outgoing, |o, it| align_up(o, it.2) + it.1);
+        let est = align_up(items.iter().fold(outgoing, |o, it| align_up(o, it.2) + it.1), 8) + canary_bytes;
         let pad = align_up(est, 16) - est + if saved.len() % 2 == 1 { 8 } else { 0 };
-        let mut top_cap: i64 = if realign == 0 { 128 - 8 * saved.len() as i64 - pad as i64 } else { 0 };
+        let mut top_cap: i64 = if realign == 0 { 128 - 8 * saved.len() as i64 - pad as i64 - canary_bytes as i64 } else { 0 };
         let mut bot_cap: i64 = 128 - outgoing as i64;
         for i in order {
             let sz = align_up(items[i].1, items[i].2) as i64;
@@ -1128,6 +1133,14 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
             It::Slot(sl) => ec.slot_off[sl] = off,
         }
         off += size;
+    }
+    if let Some(c) = canary {
+        // Highest slot, right below the callee-saved pushes, the saved rbp
+        // and the return address: a buffer overflowing upward reaches it
+        // first.
+        off = align_up(off, 8);
+        ec.slot_off[c] = off;
+        off = off.checked_add(8).ok_or_else(|| CodegenError::Abi("stack frame too large".into()))?;
     }
     let needs_frame = lc.has_calls || off > 0 || !saved.is_empty();
     // After `push rbp` the stack is 16-byte aligned; keep it so below the
@@ -2307,6 +2320,13 @@ impl Emitter<'_> {
             }
             MInst::Load { op, rd, mem } => {
                 self.load_reg(op, h(rd), self.amode(mem));
+            }
+            MInst::LoadFs { rd, disp } => {
+                // fs: REX.W 8B /r with a SIB of no base and no index: an
+                // absolute disp32 in the fs segment.
+                let d = h(rd);
+                self.code.extend_from_slice(&[0x64, 0x48 | (d >> 3) << 2, 0x8B, (d & 7) << 3 | 4, 0x25]);
+                self.code.extend_from_slice(&disp.to_le_bytes());
             }
             MInst::LoadSymbol { op, rd, target, offset } => {
                 let at = self.load_reg(op, h(rd), Mem::rip());

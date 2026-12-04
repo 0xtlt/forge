@@ -65,6 +65,50 @@ pub struct StackSlotData {
     pub align: u32,
 }
 
+/// Stack-smashing protection requested for a function (rustc's
+/// `-Z stack-protector`). The backend decides from the final body whether
+/// the function gets a canary (see `forge_codegen::stack_protect`):
+///
+/// * `Basic`: a stack slot that looks like a byte buffer (alignment 1, at
+///   least 8 bytes), the closest the IR comes to LLVM's "char array".
+/// * `Strong`: any stack slot (Forge keeps only arrays, aggregates and
+///   address-taken locals in memory).
+/// * `All`: every function that returns.
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub enum StackProtector {
+    #[default]
+    None,
+    Basic,
+    Strong,
+    All,
+}
+
+impl StackProtector {
+    pub const ALL: [StackProtector; 4] = [StackProtector::None, StackProtector::Basic, StackProtector::Strong, StackProtector::All];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            StackProtector::None => "none",
+            StackProtector::Basic => "basic",
+            StackProtector::Strong => "strong",
+            StackProtector::All => "all",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<StackProtector> {
+        StackProtector::ALL.into_iter().find(|p| p.name() == s)
+    }
+
+    /// Two-bit encoding (wire format).
+    pub fn bits(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_bits(b: u8) -> StackProtector {
+        StackProtector::ALL[(b & 3) as usize]
+    }
+}
+
 /// A function body in SSA form.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct Function {
@@ -75,6 +119,11 @@ pub struct Function {
     pub ptr_32: bool,
     /// Per-function AArch64 FP16 capability; None uses the ISA baseline.
     pub aarch64_fp16: Option<bool>,
+    /// Stack-smashing protection requested for this function. Carried by
+    /// the text and wire (`forge-lto 4`) formats; the legacy bincode
+    /// `forge-lto 3` bodies predate it and keep their layout.
+    #[serde(skip)]
+    pub stack_protector: StackProtector,
     pub insts: Vec<InstData>,
     /// Indexed by `Inst`.
     pub results: Vec<Results>,

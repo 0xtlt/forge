@@ -91,7 +91,7 @@ impl<'a> Symbols<'a> {
                 if let Some(&s) = self.extra.get(n) {
                     return s;
                 }
-                let kind = if lc == forge_codegen::LibCall::WinTlsIndex { SymbolKind::Data } else { SymbolKind::Text };
+                let kind = if lc.is_data() { SymbolKind::Data } else { SymbolKind::Text };
                 let s = obj.add_symbol(self.undefined(n, kind, false));
                 self.extra.insert(n, s);
                 s

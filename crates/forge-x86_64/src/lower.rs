@@ -95,6 +95,9 @@ pub struct LowerCtx {
     /// Scratch stack slots of the lowering `(size, align)`, numbered after
     /// the function's own slots.
     pub extra_slots: Vec<(u32, u32)>,
+    /// The stack-protector canary slot (`forge_codegen::stack_protect`):
+    /// the frame layout puts it above every other slot.
+    pub canary_slot: Option<u32>,
     // scratch
     cur: Vec<MInst>,
     rev: Vec<MInst>,
@@ -1504,7 +1507,10 @@ impl<'a> Lower<'a> {
     /// unwind into its caller's landing pads and is not `noreturn`.
     fn never_returns(&self, inst: Inst, before_unreachable: bool) -> bool {
         match *self.f.inst(inst) {
-            InstData::Call { callee, .. } => self.decls.func(callee).noreturn || (before_unreachable && self.decls.unreachable_traps),
+            InstData::Call { callee, .. } => {
+                forge_codegen::legalize::func_id_libcall(callee).map_or_else(|| self.decls.func(callee).noreturn, |lc| lc.noreturn())
+                    || (before_unreachable && self.decls.unreachable_traps)
+            }
             InstData::CallIndirect { .. } => before_unreachable && self.decls.unreachable_traps,
             _ => false,
         }

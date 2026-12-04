@@ -110,6 +110,7 @@ fn canonical_inst(mut d: InstData) -> InstData {
 fn same_tables(f: &Function, g: &Function) -> bool {
     f.sig == g.sig
         && f.aarch64_fp16 == g.aarch64_fp16
+        && f.stack_protector == g.stack_protector
         && f.insts.len() == g.insts.len()
         && f.values == g.values
         && f.results == g.results
@@ -125,6 +126,7 @@ fn exact_fingerprint(f: &Function, decl: &FuncDecl) -> u64 {
     let mut h = FxHasher::default();
     f.sig.hash(&mut h);
     f.aarch64_fp16.hash(&mut h);
+    f.stack_protector.hash(&mut h);
     (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue).hash(&mut h);
     f.pool.hash(&mut h);
     for &d in &f.insts {
@@ -633,14 +635,14 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>) {
         hd.nounwind = r.nounwind;
         hd.noreturn = r.noreturn;
         hd.drop_glue = r.drop_glue;
-        let fp16 = body.aarch64_fp16;
+        let fp16 = (body.aarch64_fp16, body.stack_protector);
         let returns: Vec<_> = body.sig.returns.iter().map(|p| p.ty).collect();
         m.define_func(helper, body);
         for &si in &group_si {
             let (id, ref sk) = skels[si];
             let d = m.decls.func(id);
             let mut thunk = Function::new_with_ptr(d.name.clone(), d.sig.clone(), m.decls.ptr_32);
-            thunk.aarch64_fp16 = fp16;
+            (thunk.aarch64_fp16, thunk.stack_protector) = fp16;
             let b = thunk.append_block();
             let mut vals: Vec<_> = d.sig.params.iter().map(|p| thunk.append_block_param(b, p.ty)).collect();
             let ptr_ty = thunk.ptr_ty();
@@ -849,6 +851,7 @@ impl Skeleton {
         let mut h = FxHasher::default();
         f.sig.hash(&mut h);
         f.aarch64_fp16.hash(&mut h);
+        f.stack_protector.hash(&mut h);
         (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue).hash(&mut h);
         f.slots.hash(&mut h);
         block_shapes.hash(&mut h);
@@ -863,6 +866,7 @@ impl Skeleton {
     fn same_structure(&self, other: &Self, f: &Function, g: &Function) -> bool {
         f.sig == g.sig
             && f.aarch64_fp16 == g.aarch64_fp16
+            && f.stack_protector == g.stack_protector
             && f.slots == g.slots
             && self.block_shapes == other.block_shapes
             && self.ops == other.ops
@@ -1267,7 +1271,7 @@ fn merge_parameterized_with_uses(m: &mut Module) -> (bool, Uses) {
     for (id, helper, extra_args, returns, fp16) in deferred_thunks {
         let d = m.decls.func(id);
         let mut thunk = Function::new_with_ptr(d.name.clone(), d.sig.clone(), m.decls.ptr_32);
-        thunk.aarch64_fp16 = fp16;
+        (thunk.aarch64_fp16, thunk.stack_protector) = fp16;
         let b = thunk.append_block();
         let mut vals: Vec<_> = d.sig.params.iter().map(|p| thunk.append_block_param(b, p.ty)).collect();
         for &(a, ty) in &extra_args {
@@ -1295,7 +1299,7 @@ fn prepare_parameterized(
     param_slots: &[SmallVec<[usize; 2]>],
     referenced: &BitSet,
     call_rewrites: &mut FxHashMap<FuncId, (FuncId, SmallVec<[(InstData, Type); MAX_EXTRA]>)>,
-    deferred_thunks: &mut Vec<(FuncId, FuncId, SmallVec<[(InstData, Type); MAX_EXTRA]>, Vec<Type>, Option<bool>)>,
+    deferred_thunks: &mut Vec<(FuncId, FuncId, SmallVec<[(InstData, Type); MAX_EXTRA]>, Vec<Type>, (Option<bool>, forge_ir::StackProtector))>,
 ) {
     let rep = group[0];
     let rep_sk = &skels[group_si[0]].1;
@@ -1344,7 +1348,7 @@ fn prepare_parameterized(
     let d = &mut m.decls.funcs[helper.index()];
     (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.inline) = (r.nounwind, r.noreturn, r.cold, r.drop_glue, r.inline);
     let returns: Vec<_> = body.sig.returns.iter().map(|p| p.ty).collect();
-    let fp16 = body.aarch64_fp16;
+    let fp16 = (body.aarch64_fp16, body.stack_protector);
     m.define_func(helper, body);
     for (&id, extra_args) in group.iter().zip(args) {
         if referenced.contains(id.index()) {

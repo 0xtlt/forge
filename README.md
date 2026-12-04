@@ -1589,6 +1589,7 @@ bench/run.py --opt 3              # runtime + compile time, 10 programs
 bench/run.py --dir tests/rust     # correctness programs
 tests/run_interop.sh              # Forge <-> LLVM ABI interop
 tests/run_unwind.sh               # panic=unwind programs + libtest, -Copt-level 0..3
+tests/run_stack_protector.sh      # -Zstack-protector=none/strong/all: canary aborts an overflow (+ x86-64 under Rosetta 2)
 TARGET=x86_64-apple-darwin tests/run_unwind.sh   # the same for x86-64 (runs under Rosetta 2)
 tests/bootstrap.sh                # Forge builds Forge: test suite, same objects, stage 2 = stage 3
 tests/corpus/run.py               # 185 registry crates + 13 programs, LLVM vs Forge (offline)
@@ -1989,6 +1990,28 @@ objects in `.debug_*` sections.
   lines and an lldb breakpoint, for DWARF in the objects and in a .dSYM,
   then the same for a two-crate workspace built by `forge build --release`
   (the whole-program step).
+
+## Stack protector
+
+`-Zstack-protector=strong` and `=all` work like with LLVM. The frontend
+gives every function the mode (`stack_protector` in Forge IR text; `basic`
+exists in the IR for hand-written modules); after optimization the backend
+decides from the final body: `strong` protects functions that keep any
+stack slot (arrays, aggregates, address-taken locals; including those
+inlined from other functions), `all` every function that returns, `basic`
+byte buffers of 8 bytes or more.
+
+* The prologue stores the guard in a canary slot placed above every other
+  slot, right below the callee-saved registers and the frame record; each
+  `return` first compares it with the guard and branches to a cold call of
+  the failure handler. A protected function makes no tail calls.
+* Guard: `__stack_chk_guard` through the GOT on Darwin (both
+  architectures) and Linux AArch64, `%fs:0x28` on Linux x86-64,
+  `__security_cookie` with `__security_check_cookie` on Windows MSVC,
+  `__stack_chk_guard` on MinGW. Failure: `__stack_chk_fail`.
+* See `crates/forge-codegen/src/stack_protect.rs`. `tests/run_stack_protector.sh`
+  builds a program with an unchecked copy into a stack buffer for each mode:
+  in bounds it runs, past the buffer it aborts in `__stack_chk_fail`.
 
 ## Not supported yet
 

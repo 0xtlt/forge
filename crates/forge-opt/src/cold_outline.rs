@@ -138,6 +138,7 @@ fn candidate(fid: FuncId, f: &Function, b: Block, callee: FuncId, decls: &Module
     }
     let mut helper = Function::new_with_ptr("", Signature::default(), f.ptr_32);
     helper.aarch64_fp16 = f.aarch64_fp16;
+    helper.stack_protector = f.stack_protector;
     let mut slot_map: SmallVec<[(StackSlot, StackSlot); 2]> = SmallVec::new();
     for &slot in &private_slots {
         let sd = f.slots[slot.index()];

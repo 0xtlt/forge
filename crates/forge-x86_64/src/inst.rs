@@ -477,6 +477,9 @@ pub enum MInst {
     Ext { signed: bool, from: Sz, to: Sz, rd: Reg, rn: Reg },
     Load { op: LoadOp, rd: Reg, mem: AMode },
     LoadSymbol { op: LoadOp, rd: Reg, target: RelocTarget, offset: i32 },
+    /// `mov rd, qword ptr fs:[disp]` (the stack-protector guard of the
+    /// Linux thread control block).
+    LoadFs { rd: Reg, disp: i32 },
     Store { op: StoreOp, rs: Reg, mem: AMode },
     StoreImm { sz: Sz, imm: i32, mem: AMode },
     /// rd = cc ? 1 : 0 (zero-extended to 32 bits)
@@ -631,6 +634,7 @@ impl MInst {
             | MInst::FConst { rd, .. }
             | MInst::VConst { rd, .. }
             | MInst::LoadSymbol { rd, .. }
+            | MInst::LoadFs { rd, .. }
             | MInst::SymbolAddr { rd, .. }
             | MInst::StackAddr { rd, .. } => v(rd, Def),
             MInst::Alu { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } => {
@@ -854,6 +858,7 @@ impl MInst {
                 | MInst::Lea { .. }
                 | MInst::Ext { .. }
                 | MInst::LoadSymbol { .. }
+                | MInst::LoadFs { .. }
                 | MInst::LoadTable { .. }
                 | MInst::Load { .. }
                 | MInst::Store { .. }

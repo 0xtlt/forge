@@ -65,6 +65,9 @@ pub(crate) struct ModuleCx<'tcx> {
     fn_abis: RefCell<FxHashMap<Instance<'tcx>, &'tcx FnAbi<'tcx, Ty<'tcx>>>>,
     /// Hoisted `+fp16` / `-fp16` from `-C target-feature` (AArch64 only).
     explicit_fp16: Option<bool>,
+    /// `-Z stack-protector`, given to every function (the backend decides
+    /// from the optimized body which ones get a canary).
+    stack_protector: forge_ir::StackProtector,
     /// Panics unwind (`-Cpanic=unwind`): calls get unwind edges to the MIR
     /// cleanup blocks. With `panic=abort` no call unwinds and cleanup
     /// blocks are dead.
@@ -100,6 +103,14 @@ impl<'tcx> ModuleCx<'tcx> {
             })
         } else {
             None
+        };
+        // `Session::stack_protector` is `None` on targets without support
+        // (rustc warns about the flag there). This rustc has no `basic`
+        // mode; the IR's `Basic` serves Forge IR written by hand.
+        let stack_protector = match tcx.sess.stack_protector() {
+            rustc_target::spec::StackProtector::None => forge_ir::StackProtector::None,
+            rustc_target::spec::StackProtector::Strong => forge_ir::StackProtector::Strong,
+            rustc_target::spec::StackProtector::All => forge_ir::StackProtector::All,
         };
         let mut module = forge_ir::Module::new();
         module.decls.ptr_32 = tcx.sess.target.pointer_width == 32;
@@ -138,6 +149,7 @@ impl<'tcx> ModuleCx<'tcx> {
             layouts: RefCell::new(FxHashMap::default()),
             fn_abis: RefCell::new(FxHashMap::default()),
             explicit_fp16,
+            stack_protector,
         }
     }
 
@@ -840,6 +852,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
         };
         func.aarch64_fp16 = Some(fp16);
     }
+    func.stack_protector = mcx.stack_protector;
     if mcx.module.decls.debug.is_some() {
         func.locs.reserve(est_insts);
         record_debug_fn(mcx, instance, func_id, &func.name, mir.span);

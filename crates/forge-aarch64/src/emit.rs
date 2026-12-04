@@ -3099,7 +3099,14 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
         }
     }
     let align_of = |i: usize| f.slots[i].align.max(store_align[i]).max(if vector_slots.contains(i) { 16 } else { 1 });
+    // The stack-protector canary goes above all the other slots (placed
+    // last, below).
+    let canary = lc.canary_slot.map(|c| c as usize);
     for (i, s) in f.slots.iter().enumerate() {
+        if Some(i) == canary {
+            ec.slot_off.push(0);
+            continue;
+        }
         let a = align_of(i);
         max_align = max_align.max(a);
         let at = (off as u64).next_multiple_of(a as u64);
@@ -3145,6 +3152,9 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
                 weight[slot as usize] += if op == StoreOp::Q128 { 2 } else { 1 };
             }
         }
+        if let Some(c) = canary {
+            weight[c] = 0;
+        }
         if weight.iter().any(|&w| w != 0) {
             let mut hot: Vec<u32> = (0..f.slots.len() as u32).filter(|&i| weight[i as usize] != 0).collect();
             hot.sort_by_key(|&i| {
@@ -3172,7 +3182,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
                 k += 1;
             }
             for i in 0..f.slots.len() as u32 {
-                if weight[i as usize] == 0 {
+                if weight[i as usize] == 0 && Some(i as usize) != canary {
                     place(i, &mut cand);
                 }
             }
@@ -3184,6 +3194,17 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
                 off = cand as u32;
             }
         }
+    }
+    if let Some(c) = canary {
+        // Highest slot, right below the callee-saved registers and the
+        // frame record: a buffer overflowing upward reaches it first.
+        let at = (off as u64).next_multiple_of(8);
+        let end = at + 8;
+        if end > FRAME_MAX {
+            return too_big();
+        }
+        ec.slot_off[c] = at as u32;
+        off = end as u32;
     }
     if !fits(off as u64) {
         return too_big();

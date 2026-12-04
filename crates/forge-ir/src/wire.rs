@@ -1323,7 +1323,9 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
         || !f.emit_order.is_empty()
         || !f.locs.is_empty()
         || f.heap_promoted != 0;
-    w.u8(fp16 | ((f.pre_opt as u8) << 2) | ((has_tail as u8) << 3) | ((f.ptr_32 as u8) << 4));
+    // Bits 5-6: the stack protector mode (zero, `none`, in data written
+    // before it existed).
+    w.u8(fp16 | ((f.pre_opt as u8) << 2) | ((has_tail as u8) << 3) | ((f.ptr_32 as u8) << 4) | (f.stack_protector.bits() << 5));
     w.u8(f.opt_cap);
 
     w.len(f.insts.len());
@@ -1480,9 +1482,10 @@ pub(crate) fn read_function(
         None => (r.string()?, read_signature(r)?),
     };
     let flags = r.u8()?;
-    if flags & 0xe0 != 0 {
+    if flags & 0x80 != 0 {
         return Err(invalid());
     }
+    let stack_protector = crate::StackProtector::from_bits(flags >> 5);
     let aarch64_fp16 = match flags & 0x03 {
         0 => None,
         1 => Some(false),
@@ -1661,6 +1664,7 @@ pub(crate) fn read_function(
             sig,
             ptr_32,
             aarch64_fp16,
+            stack_protector,
             insts,
             results,
             values,

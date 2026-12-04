@@ -470,3 +470,34 @@ fn wire_function_decl_rejects_reserved_flag() {
     *bytes.last_mut().unwrap() |= 0x40;
     assert!(crate::wire::read_func_decl(&mut crate::wire::Reader::new(&bytes)).is_err());
 }
+
+#[test]
+fn stack_protector_mode_roundtrips_through_text_and_wire() {
+    use crate::StackProtector;
+    for mode in StackProtector::ALL {
+        let attr = if mode == StackProtector::None { String::new() } else { format!("  stack_protector {}\n", mode.name()) };
+        let src = format!("func @f() -> i64 export {{\n{attr}  ss0 = slot 16 align 1\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}}\n");
+        let m = parse_module(&src).unwrap();
+        crate::verify::verify_module(&m).unwrap();
+        assert_eq!(m.bodies[0].as_ref().unwrap().stack_protector, mode);
+        // Text.
+        let text = crate::print::module_to_string(&m);
+        assert_eq!(text.contains("stack_protector"), mode != StackProtector::None, "{text}");
+        let again = parse_module(&text).unwrap();
+        assert_eq!(again.bodies[0].as_ref().unwrap().stack_protector, mode);
+        // Wire (`forge-lto 4`).
+        let payload = crate::sidecar::encode_wire_module(&m).unwrap();
+        let decoded = crate::sidecar::decode_wire_module(&payload).unwrap();
+        assert_eq!(decoded.bodies[0].as_ref().unwrap().stack_protector, mode);
+        // Function encoding only: the mode lives in bits 5-6 of the flags.
+        let f = m.bodies[0].as_ref().unwrap();
+        let mut bytes = Vec::new();
+        crate::wire::write_function(&mut crate::wire::Writer::new(&mut bytes), f, false);
+        let (g, _) = crate::wire::read_function(&mut crate::wire::Reader::new(&bytes), Some((f.name.clone(), f.sig.clone()))).unwrap();
+        assert_eq!(g.stack_protector, mode);
+        // The top flag bit stays reserved.
+        bytes[0] |= 0x80;
+        assert!(crate::wire::read_function(&mut crate::wire::Reader::new(&bytes), Some((f.name.clone(), f.sig.clone()))).is_err());
+    }
+    assert!(parse_module("func @f() export {\n  stack_protector sometimes\nblock0:\n  return\n}\n").is_err());
+}

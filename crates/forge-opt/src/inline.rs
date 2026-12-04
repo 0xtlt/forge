@@ -3331,6 +3331,9 @@ fn inline_call_ex(
         }
     }
     smap.extend(callee.slots.iter().map(|s| f.create_stack_slot(s.size, s.align)));
+    // The callee's buffers now live in the caller's frame: the caller is
+    // protected at least as strongly as the callee asked to be.
+    f.stack_protector = f.stack_protector.max(callee.stack_protector);
     sigmap.extend(callee.sigs.iter().map(|s| f.import_signature(s.clone())));
     // Number the instructions and their results in layout order first:
     // an operand can be defined in a block that follows its use in layout.
@@ -3817,6 +3820,44 @@ block0:
 
         verify_module(&m).unwrap();
         assert_eq!(run_outcome(&m, caller_id, &[], 20).result.unwrap(), vec![Val::i64(1)]);
+    }
+
+    #[test]
+    fn inlining_a_protected_callee_protects_the_caller() {
+        let m = parse_module(r#"
+func @callee(i64) -> i64 local {
+  stack_protector strong
+  ss0 = slot 16 align 1
+block0(v0: i64):
+  v1 = stack_addr ss0
+  store.i64 v0, v1
+  v2 = load.i64 v1
+  return v2
+}
+func @caller(i64) -> i64 export {
+block0(v0: i64):
+  v1 = call @callee(v0)
+  return v1
+}
+"#).unwrap();
+        let callee_id = m.decls.func_by_name("callee").unwrap();
+        let caller_id = m.decls.func_by_name("caller").unwrap();
+        let callee = m.bodies[callee_id.index()].clone().unwrap();
+        let mut caller = m.bodies[caller_id.index()].clone().unwrap();
+        assert_eq!(caller.stack_protector, forge_ir::StackProtector::None);
+        let entry = caller.layout[0];
+        let call = caller.block_insts(entry)[0];
+        let (cloned, cont) = inline_call(&mut caller, entry, 0, call, &callee);
+        caller.layout.extend(cloned);
+        caller.layout.push(cont);
+        assert_eq!(caller.stack_protector, forge_ir::StackProtector::Strong, "the callee's buffer moved into the caller's frame");
+        // A stronger caller keeps its mode.
+        let mut all = m.bodies[caller_id.index()].clone().unwrap();
+        all.stack_protector = forge_ir::StackProtector::All;
+        let entry = all.layout[0];
+        let call = all.block_insts(entry)[0];
+        let _ = inline_call(&mut all, entry, 0, call, &callee);
+        assert_eq!(all.stack_protector, forge_ir::StackProtector::All);
     }
 
     /// About 160 instructions at the inliner's cost model.
