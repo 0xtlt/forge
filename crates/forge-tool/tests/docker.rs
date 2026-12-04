@@ -180,7 +180,7 @@ fn init_writes_a_dockerfile_and_a_dockerignore() {
         let df = fs::read_to_string(project.join("Dockerfile")).unwrap();
         assert!(df.starts_with("# syntax=docker/dockerfile:1\n"));
         assert!(df.contains("--mount=type=cache,id=forge-store,target=/root/.forge/store"));
-        assert!(df.contains("forge docker cook --release") && !df.contains("cook --release --locked"), "no Cargo.lock: no --locked\n{df}");
+        assert!(df.contains("forge docker cook --release --llvm") && !df.contains("cook --release --llvm --locked"), "no Cargo.lock: no --locked\n{df}");
         assert!(df.lines().any(|l| l.starts_with(from) && l.ends_with("AS runtime")), "{base} {target}\n{df}");
         assert!(df.contains("EXPOSE 3000") && df.contains("ENTRYPOINT [\"/usr/local/bin/app\"]"));
         let ignore = fs::read_to_string(project.join(".dockerignore")).unwrap();

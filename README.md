@@ -240,8 +240,10 @@ a token: `forge docker build -- --secret id=GIT_AUTH_TOKEN,env=GITHUB_TOKEN`.
 
 The Dockerfile's stages, as `cargo-chef` splits them:
 
-1. **forge-src**, **forge**: build the Forge backend and `forge` with
-   `FORGE_TOOLCHAIN`, once (a layer, and a cache mount for its `target/`).
+1. **forge-src**, **forge-build**, **forge**: build `forge` once with
+   `FORGE_TOOLCHAIN` and copy it alone into `RUST_IMAGE`. The Forge backend
+   runs on Apple Arm64 hosts only, so in a Linux container `forge` drives
+   cargo with LLVM (`--llvm`), the shared store and `cook`.
 2. **planner**: `forge docker prepare` writes `recipe.json`: the manifests,
    `Cargo.lock`, `.cargo/config.toml`, `rust-toolchain.toml`, and the path of
    every target (libraries, proc-macros, binaries, examples, tests, benches,
