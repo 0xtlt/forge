@@ -107,6 +107,9 @@ struct LowerCx<'a> {
     /// Instruction index -> a deferred instruction (the others of `skip`
     /// are never emitted from their block).
     deferred: Vec<bool>,
+    /// Instruction index -> a deferred instruction whose result has
+    /// several uses: emitted at the first, its local read by the others.
+    multi_use: Vec<bool>,
     /// Every control instruction of `code`, in order ([`crate::locals::compact`]).
     ctl_ops: Vec<CtlOp>,
     /// The depths of the `br_table`s of `ctl_ops`.
@@ -159,6 +162,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         local_src: Vec::new(),
         skip: vec![false; func.insts.len()],
         deferred: vec![false; func.insts.len()],
+        multi_use: vec![false; func.insts.len()],
         ctl_ops: Vec::new(),
         ctl_targets: Vec::new(),
         zext: Vec::new(),
@@ -429,6 +433,8 @@ impl<'a> LowerCx<'a> {
         // Uses as the address of a frame access, folded into its memarg.
         let mut folded = vec![0u32; f.values.len()];
         let mut user = vec![u32::MAX; f.values.len()];
+        // The first user of a value in the block that defines it.
+        let mut first_user = vec![u32::MAX; f.values.len()];
         // Instruction -> (index of its block in the layout, index in the block).
         let mut pos = vec![(u32::MAX, 0u32); f.insts.len()];
         for (bi, &b) in f.layout.iter().enumerate() {
@@ -442,6 +448,12 @@ impl<'a> LowerCx<'a> {
                     let v = f.resolve(v);
                     uses[v.index()] += 1;
                     user[v.index()] = i.index() as u32;
+                    if first_user[v.index()] == u32::MAX
+                        && let Some(d) = f.value_inst(v)
+                        && pos[d.index()].0 == pos[i.index()].0
+                    {
+                        first_user[v.index()] = i.index() as u32;
+                    }
                 });
                 let (addr, offset, size, flags) = match *f.inst(i) {
                     InstData::Load { ty, addr, offset, flags } => (addr, offset, ty.bytes(), flags),
@@ -547,9 +559,45 @@ impl<'a> LowerCx<'a> {
                         root[k] = r as u32;
                         depth[k] = depth[uk] + 1;
                     }
-                    _ => {}
+                    // Several uses: computed at the first, which keeps it
+                    // in its local (`local.tee`) for the others. That user
+                    // must be emitted where the IR has it, before the
+                    // terminator, and read its operands unconditionally,
+                    // so the local is set before any other use reads it.
+                    _ => {
+                        let u = first_user[v.index()] as usize;
+                        if u == u32::MAX as usize || self.skip[u] || !self.straight_line_user(Inst::new(u)) {
+                            continue;
+                        }
+                        let uk = pos[u].1 as usize;
+                        if uk <= k || uk + 1 == n || (is_load && clobbers[uk] != clobbers[k + 1]) {
+                            continue;
+                        }
+                        self.skip[i.index()] = true;
+                        self.deferred[i.index()] = true;
+                        self.multi_use[i.index()] = true;
+                        depth[k] = 1;
+                    }
                 }
             }
+        }
+    }
+
+    /// Whether the lowering of `inst` reads each operand once, outside of
+    /// any `if` it emits: the first read of a value computed there is then
+    /// executed whenever `inst` is.
+    fn straight_line_user(&self, inst: Inst) -> bool {
+        let f = self.func;
+        let wide = f.inst_results(inst).any(|r| matches!(f.value_type(r), Type::I128 | Type::V128 | Type::F16));
+        let mut wide_arg = false;
+        f.for_each_arg(inst, |v| wide_arg |= matches!(self.val_ty(v), Type::I128 | Type::V128 | Type::F16));
+        if wide || wide_arg {
+            return false;
+        }
+        match *f.inst(inst) {
+            InstData::Store { .. } | InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::MemOp { .. } => true,
+            InstData::Binary { op: BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem, .. } => true,
+            _ => self.deferrable(inst).is_some(),
         }
     }
 
@@ -1607,6 +1655,15 @@ impl<'a> LowerCx<'a> {
                     self.emit_local_get(c);
                     self.emit_op(op::SELECT);
                     self.emit_local_set(dst.hi);
+                } else if let Some((false, x)) = self.pending_zero_test(cond)
+                    && self.val_ty(x) == Type::I64
+                {
+                    // `x != 0 ? a : b` is `x == 0 ? b : a`: one `i64.eqz`.
+                    self.emit_local_get(b.lo);
+                    self.emit_local_get(a.lo);
+                    self.push_zero_test(cond, x, true);
+                    self.emit_op(op::SELECT);
+                    self.emit_local_set(dst.lo);
                 } else {
                     self.emit_local_get(a.lo);
                     self.emit_local_get(b.lo);
@@ -1827,7 +1884,56 @@ impl<'a> LowerCx<'a> {
 
     // ------------------------------------------------------------------ helper push/normalize
 
+    /// `v` when it is a single-use `icmp eq|ne x, 0` waiting for its use:
+    /// whether it is `eq`, and `x`.
+    fn pending_zero_test(&self, v: Value) -> Option<(bool, Value)> {
+        let local = self.slot(v).lo;
+        let Some(&LocalSrc::Pending(inst)) = self.local_src.get(local as usize) else { return None };
+        if self.multi_use[inst.index()] {
+            return None;
+        }
+        let InstData::Icmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [a, b] } = *self.func.inst(inst) else { return None };
+        let ty = self.val_ty(a);
+        if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+            return None;
+        }
+        let zero = |v: Value| self.func.iconst_value(self.func.resolve(v)).is_some_and(|c| c as u64 & ty.mask() == 0);
+        let x = if zero(b) {
+            a
+        } else if zero(a) {
+            b
+        } else {
+            return None;
+        };
+        Some((cc == IntCC::Eq, x))
+    }
+
+    /// Consumes the comparison [`Self::pending_zero_test`] found and pushes
+    /// `x == 0` (`zero`) or a value that is non-zero when `x` is.
+    fn push_zero_test(&mut self, v: Value, x: Value, zero: bool) {
+        let local = self.slot(v).lo;
+        self.local_src[local as usize] = LocalSrc::Local;
+        match self.val_ty(x) {
+            Type::I64 => {
+                self.emit_local_get(self.slot(x).lo);
+                self.emit_op(op::I64_EQZ);
+                if !zero {
+                    self.emit_op(op::I32_EQZ);
+                }
+            }
+            _ => {
+                self.push_zext_i32(x);
+                if zero {
+                    self.emit_op(op::I32_EQZ);
+                }
+            }
+        }
+    }
+
     fn push_cond_i32(&mut self, v: Value) {
+        if let Some((eq, x)) = self.pending_zero_test(v) {
+            return self.push_zero_test(v, x, eq);
+        }
         match self.val_ty(v) {
             Type::I8 | Type::I16 if self.is_zero_extended(v) => {
                 self.emit_local_get(self.slot(v).lo);
@@ -1847,16 +1953,16 @@ impl<'a> LowerCx<'a> {
             }
             Type::I64 => {
                 self.emit_local_get(self.slot(v).lo);
-                self.emit_i64_const(0);
-                self.emit_op(op::I64_NE);
+                self.emit_op(op::I64_EQZ);
+                self.emit_op(op::I32_EQZ);
             }
             Type::I128 => {
                 let s = self.slot(v);
                 self.emit_local_get(s.lo);
                 self.emit_local_get(s.hi);
                 self.emit_op(op::I64_OR);
-                self.emit_i64_const(0);
-                self.emit_op(op::I64_NE);
+                self.emit_op(op::I64_EQZ);
+                self.emit_op(op::I32_EQZ);
             }
             t => panic!("condition of non-int type {t}"),
         }
@@ -1864,9 +1970,14 @@ impl<'a> LowerCx<'a> {
 
     /// Pushes 1 if `v` is zero, else 0.
     fn push_not_cond_i32(&mut self, v: Value) -> Result<(), CodegenError> {
+        if let Some((eq, x)) = self.pending_zero_test(v) {
+            self.push_zero_test(v, x, !eq);
+            return Ok(());
+        }
         // A comparison waiting for this use is emitted inverted.
         let local = self.slot(v).lo;
         if let Some(&LocalSrc::Pending(inst)) = self.local_src.get(local as usize)
+            && !self.multi_use[inst.index()]
             && let InstData::Icmp { cc, args } = *self.func.inst(inst)
         {
             self.local_src[local as usize] = LocalSrc::Local;
@@ -1879,8 +1990,23 @@ impl<'a> LowerCx<'a> {
             self.emit_i32_const(i32::from(imm as u64 & ty.mask() == 0));
             return Ok(());
         }
-        self.push_cond_i32(v);
-        self.emit_op(op::I32_EQZ);
+        match self.val_ty(v) {
+            Type::I64 => {
+                self.emit_local_get(local);
+                self.emit_op(op::I64_EQZ);
+            }
+            Type::I128 => {
+                let s = self.slot(v);
+                self.emit_local_get(s.lo);
+                self.emit_local_get(s.hi);
+                self.emit_op(op::I64_OR);
+                self.emit_op(op::I64_EQZ);
+            }
+            _ => {
+                self.push_cond_i32(v);
+                self.emit_op(op::I32_EQZ);
+            }
+        }
         Ok(())
     }
 
@@ -4248,6 +4374,21 @@ impl<'a> LowerCx<'a> {
 
     fn push_icmp(&mut self, cc: IntCC, a: Value, b: Value) -> Result<(), CodegenError> {
         let ty = self.val_ty(a);
+        // `x == 0`: `eqz`.
+        if cc == IntCC::Eq && matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+            let zero = |v: Value| self.func.iconst_value(self.func.resolve(v)).is_some_and(|c| c as u64 & ty.mask() == 0);
+            let x = if zero(b) { Some(a) } else if zero(a) { Some(b) } else { None };
+            if let Some(x) = x {
+                if ty == Type::I64 {
+                    self.emit_local_get(self.slot(x).lo);
+                    self.emit_op(op::I64_EQZ);
+                } else {
+                    self.push_zext_i32(x);
+                    self.emit_op(op::I32_EQZ);
+                }
+                return Ok(());
+            }
+        }
         let sa = self.slot(a);
         let sb = self.slot(b);
         match ty {

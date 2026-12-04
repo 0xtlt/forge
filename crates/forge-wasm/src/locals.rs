@@ -159,7 +159,12 @@ pub(crate) fn compact(code: &[u8], relocs: &mut [Reloc], ops: &[LocalOp], ctl: &
         }
         let a_tee = x.kind == LocalOpKind::Tee || actions[a] == Action::Tee;
         let b_tee = y.kind == LocalOpKind::Tee || actions[b] == Action::Tee;
-        if x.kind == LocalOpKind::Get && y.kind != LocalOpKind::Get {
+        if a_tee && y.kind != LocalOpKind::Get {
+            // `local.tee $c; local.set $c` (or `tee`): the second write
+            // stores the same value.
+            actions[a] = Action::Remove;
+            removed += 1;
+        } else if x.kind == LocalOpKind::Get && y.kind != LocalOpKind::Get {
             // The value read is written back where it was: a `tee` goes,
             // a `set` goes with the read.
             actions[b] = Action::Remove;
@@ -205,6 +210,9 @@ pub(crate) fn compact(code: &[u8], relocs: &mut [Reloc], ops: &[LocalOp], ctl: &
     }
     let renumber = |x: u32| renumber[color[x as usize] as usize];
 
+    // How many bytes each kept access shrinks by, to move the control
+    // instructions along ([`fold_ifs`]).
+    let mut shrink: Vec<(u32, u32)> = Vec::with_capacity(ops.len());
     let mut out = Vec::with_capacity(code.len());
     let mut cursor = 0usize;
     let mut next_reloc = 0usize;
@@ -224,8 +232,12 @@ pub(crate) fn compact(code: &[u8], relocs: &mut [Reloc], ops: &[LocalOp], ctl: &
         copy(&mut out, &mut cursor, o.off as usize, relocs);
         cursor += o.len() as usize;
         let opcode = match (a, o.kind) {
-            (Action::Remove, _) => continue,
+            (Action::Remove, _) => {
+                shrink.push((o.off, o.len()));
+                continue;
+            }
             (Action::Drop, _) => {
+                shrink.push((o.off, o.len() - 1));
                 out.push(op::DROP);
                 continue;
             }
@@ -234,10 +246,99 @@ pub(crate) fn compact(code: &[u8], relocs: &mut [Reloc], ops: &[LocalOp], ctl: &
             (Action::Keep, LocalOpKind::Set) => op::LOCAL_SET,
         };
         out.push(opcode);
-        uleb32(&mut out, renumber(o.idx));
+        let new_idx = renumber(o.idx);
+        uleb32(&mut out, new_idx);
+        shrink.push((o.off, o.len() - 1 - uleb_len(new_idx)));
     }
     copy(&mut out, &mut cursor, code.len(), relocs);
-    Compacted { code: out, locals: new_locals, removed }
+
+    // The control instructions where they now are.
+    let mut moved: Vec<CtlOp> = Vec::with_capacity(ctl.len());
+    let (mut k, mut gone) = (0usize, 0u32);
+    for c in ctl {
+        while k < shrink.len() && shrink[k].0 < c.off {
+            gone += shrink[k].1;
+            k += 1;
+        }
+        moved.push(CtlOp { off: c.off - gone, kind: c.kind });
+    }
+    let (out, folded) = fold_ifs(out, relocs, &moved);
+    Compacted { code: out, locals: new_locals, removed: removed + folded }
+}
+
+/// `if; br $d; end` (the copies of a branch's block arguments that used to
+/// sit before the `br` deleted) is `br_if $d-1`, and `if; end` is `drop`.
+/// Returns the new body and how many instructions went.
+fn fold_ifs(code: Vec<u8>, relocs: &mut [Reloc], ctl: &[CtlOp]) -> (Vec<u8>, u32) {
+    // (offset, bytes replaced, replacement)
+    let mut edits: Vec<(usize, usize, SmallVec<[u8; 6]>)> = Vec::new();
+    let mut removed = 0u32;
+    let mut j = 0;
+    while j + 1 < ctl.len() {
+        let (a, b) = (ctl[j], ctl[j + 1]);
+        if a.kind != Ctl::If {
+            j += 1;
+            continue;
+        }
+        let at = a.off as usize;
+        debug_assert_eq!(code[at], op::IF);
+        if b.kind == Ctl::End && b.off == a.off + 2 {
+            edits.push((at, 3, SmallVec::from_slice(&[op::DROP])));
+            removed += 1;
+            j += 2;
+            continue;
+        }
+        if let Ctl::Br(d) = b.kind
+            && d >= 1
+            && b.off == a.off + 2
+            && let Some(c) = ctl.get(j + 2)
+            && c.kind == Ctl::End
+            && c.off == b.off + 1 + uleb_len(d)
+        {
+            let mut rep = SmallVec::new();
+            rep.push(op::BR_IF);
+            uleb32_small(&mut rep, d - 1);
+            edits.push((at, (c.off + 1 - a.off) as usize, rep));
+            removed += 2;
+            j += 3;
+            continue;
+        }
+        j += 1;
+    }
+    if edits.is_empty() {
+        return (code, 0);
+    }
+    let mut out = Vec::with_capacity(code.len());
+    let mut cursor = 0usize;
+    let mut r = 0usize;
+    let mut shift = 0isize;
+    for (at, len, rep) in edits {
+        while r < relocs.len() && (relocs[r].offset as usize) < at {
+            relocs[r].offset = (relocs[r].offset as isize + shift) as u32;
+            r += 1;
+        }
+        out.extend_from_slice(&code[cursor..at]);
+        out.extend_from_slice(&rep);
+        cursor = at + len;
+        shift += rep.len() as isize - len as isize;
+    }
+    for rel in &mut relocs[r..] {
+        rel.offset = (rel.offset as isize + shift) as u32;
+    }
+    out.extend_from_slice(&code[cursor..]);
+    (out, removed)
+}
+
+fn uleb32_small(out: &mut SmallVec<[u8; 6]>, mut v: u32) {
+    loop {
+        let byte = (v & 0x7F) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
 }
 
 /// Bit set rows of `w` words.
