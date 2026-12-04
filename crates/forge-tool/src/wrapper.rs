@@ -4991,6 +4991,7 @@ mod tests {
         assert_eq!(store.manifests(&k1).count(), 0);
         let mut named = Checkout::new("share-link");
         let link = named.f.dir.join("link");
+        std::os::unix::fs::symlink(&named.root, &link).unwrap();
         named.f.paths.workspace.as_mut().unwrap().spelled = link.to_str().unwrap().into();
         assert_eq!(named.compile(&format!("<{}/src>", link.display()), ""), "output embeds the workspace path");
 
