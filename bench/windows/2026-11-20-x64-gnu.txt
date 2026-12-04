@@ -23,4 +23,4 @@ cargo test, warm      wall   0.07 s   cpu   0.06 s
 forge test, cold      wall   3.94 s   cpu   4.44 s
 forge test, warm      wall   0.25 s   cpu   0.23 s
 
-work dir: C:\Users\invitessh\agents\forge\b1
+work dir: C:\forge\b1

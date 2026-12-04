@@ -268,7 +268,9 @@ fn known_targets_are_direct_calls() {
         assert_eq!(indirect(b), 0, "{direct}:\n{b}");
     }
     assert!(seen >= 4, "{dis}");
-    for kept in ["differ_join", "rw_join", "dynamic", "helper_rw.slow"] {
+    // `helper_rw` is not split by `fastpath`: its loop comes back to the
+    // test the fast way would keep.
+    for kept in ["differ_join", "rw_join", "dynamic", "helper_rw"] {
         let b = body(&dis, kept).unwrap_or_else(|| panic!("no {kept} in:\n{dis}"));
         assert_eq!(indirect(b), 1, "{kept}:\n{b}");
     }

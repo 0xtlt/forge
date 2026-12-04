@@ -24,10 +24,14 @@
 //! block the kept ones leave for needs one or is cold: no way that could
 //! have done without the frame pays for the split. A function is split
 //! when that costs little code ([`MAX_COST`]): one or two ways into the
-//! rest and next to nothing shared. Larger splits pay too (an iterator
-//! whose refill comes back to the test of the fast way: all of the loop is
-//! in both halves), but measured on a real application they bought a
-//! quarter more run time for twenty times the code.
+//! rest and nothing shared ([`MAX_SHARED`]). Larger splits pay too (an
+//! iterator whose refill comes back to the test of the fast way: all of the
+//! loop is in both halves), but measured on a real application they bought
+//! a quarter more run time for twenty times the code. Most splits that
+//! share a few instructions are a loop's entry test: the kept part is the
+//! loop that runs zero times, and the copy holds the test again (bench/
+//! realworld: 42 such splits, +860 bytes; none of `bench/programs` runs
+//! faster with them).
 
 use forge_ir::*;
 use rustc_hash::FxHashMap;
@@ -39,6 +43,16 @@ use crate::{OptLevel, PassCtx};
 /// and three for each block of the rest the kept part enters (the tail
 /// call there, and its way into the copy).
 const MAX_COST: usize = 8;
+/// Instructions of the kept part that the rest comes back to, and that both
+/// halves therefore hold.
+const MAX_SHARED: usize = 0;
+/// What a split may cost: [`MAX_COST`] and [`MAX_SHARED`].
+#[derive(Clone, Copy)]
+pub(crate) struct Budget {
+    pub cost: usize,
+    pub shared: usize,
+}
+
 /// Arguments passed in registers, per register file.
 const MAX_REGS: usize = 8;
 
@@ -46,6 +60,12 @@ const MAX_REGS: usize = 8;
 fn max_cost() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("FORGE_FASTPATH_COST").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_COST))
+}
+
+/// `FORGE_FASTPATH_SHARED=<n>` (tuning): [`MAX_SHARED`].
+fn max_shared() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("FORGE_FASTPATH_SHARED").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_SHARED))
 }
 
 /// `FORGE_FASTPATH_STATS=1` says what the pass did with each function.
@@ -158,16 +178,16 @@ fn reaches_return(f: &Function, set: &BitSet) -> BitSet {
 /// would use the address of a stack slot ([`split_address_edges`] may help).
 const ADDRESSES: &str = "stack addresses";
 
-fn plan(f: &Function, max_cost: usize, win64: bool) -> Result<Plan, &'static str> {
+fn plan(f: &Function, budget: Budget, win64: bool) -> Result<Plan, &'static str> {
     let entry = f.entry_block().ok_or("no body")?;
     if f.block_insts(entry).iter().any(|&i| needs_frame(f, i)) {
         return Err("the entry needs a frame");
     }
     let mut addresses = false;
-    plan_in(f, entry, max_cost, win64, &mut addresses).map_err(|why| if addresses { ADDRESSES } else { why })
+    plan_in(f, entry, budget, win64, &mut addresses).map_err(|why| if addresses { ADDRESSES } else { why })
 }
 
-fn plan_in(f: &Function, entry: Block, max_cost: usize, win64: bool, addresses: &mut bool) -> Result<Plan, &'static str> {
+fn plan_in(f: &Function, entry: Block, budget: Budget, win64: bool, addresses: &mut bool) -> Result<Plan, &'static str> {
     let n = f.blocks.len();
     // The blocks the entry reaches through blocks that need no frame and
     // are not cold. Only those, and the ones they leave for, are looked at:
@@ -237,7 +257,7 @@ fn plan_in(f: &Function, entry: Block, max_cost: usize, win64: bool, addresses: 
             }
         }
     }
-    if ways == 0 || 3 * ways > max_cost {
+    if ways == 0 || 3 * ways > budget.cost {
         return Err(if ways == 0 { "nothing needs a frame" } else { "costs too much" });
     }
     let targets: Vec<Block> = f.layout.iter().copied().filter(|b| rest.contains(b.index())).collect();
@@ -250,7 +270,7 @@ fn plan_in(f: &Function, entry: Block, max_cost: usize, win64: bool, addresses: 
         }
     }
     let shared = keep.iter().filter(|&b| rest.contains(b)).map(|b| f.blocks[b].insts.len()).sum::<usize>();
-    if shared + 3 * targets.len() > max_cost {
+    if shared + 3 * targets.len() > budget.cost || shared > budget.shared {
         return Err("costs too much");
     }
     // The rest must be what needs the frame; a function whose calls are all
@@ -671,11 +691,11 @@ fn split_address_edges(f: &mut Function) -> bool {
 }
 
 pub fn run(m: &mut Module, level: OptLevel, win64: bool) -> bool {
-    !disabled() && run_with(m, level, max_cost(), win64)
+    !disabled() && run_with(m, level, Budget { cost: max_cost(), shared: max_shared() }, win64)
 }
 
 /// [`run`] with what a split may cost.
-pub(crate) fn run_with(m: &mut Module, level: OptLevel, max_cost: usize, win64: bool) -> bool {
+pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: bool) -> bool {
     let candidates: Vec<usize> = (0..m.bodies.len())
         .filter(|&k| {
             let d = m.decls.func(FuncId::new(k));
@@ -691,14 +711,14 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, max_cost: usize, win64: 
     let show_stats = stats();
     let analyze_one = |k: usize| {
         let f = m.bodies[k].as_ref().unwrap();
-        let mut p = plan(f, max_cost, win64);
+        let mut p = plan(f, budget, win64);
         let mut replacement = None;
         // An edge that hands a stack address to the rest keeps its block
         // from being kept: try with such edges in blocks of their own.
         if p.as_ref().is_err_and(|&why| why == ADDRESSES) && passes_address(f) {
             let mut split = f.clone();
             split_address_edges(&mut split);
-            if let Ok(q) = plan(&split, max_cost, win64) {
+            if let Ok(q) = plan(&split, budget, win64) {
                 replacement = Some(split);
                 p = Ok(q);
             }

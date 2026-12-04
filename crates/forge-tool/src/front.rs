@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use crate::install::Json;
 use crate::power::{self, Budget, Host, JobSettings, Jobs, Machine, Mode};
@@ -2018,6 +2018,15 @@ fn windows_session(path: &Path) -> std::io::Result<fs::File> {
         .or_else(|_| fs::File::create_new(path))
 }
 
+/// A fresh private directory for one build's session, and the log in it.
+/// The log's siblings (`wrapper::link_tools_file`, `wrapper::memo_dir`)
+/// are named after it, so they land in the same directory.
+fn private_session() -> Option<(crate::private_tmp::PrivateDir, PathBuf)> {
+    let dir = crate::private_tmp::PrivateDir::new("session").ok()?;
+    let log = dir.path().join("session.log");
+    Some((dir, log))
+}
+
 /// Runs the cargo command `parsed` with the backend, the store and the
 /// parallel frontend set up. A path install builds only its selected
 /// binaries and consumes Cargo's JSON artifact messages.
@@ -2041,15 +2050,18 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             return CargoRun { code: 101, stdout: String::new(), rustc_version: String::new() };
         }
     };
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let session_path = std::env::temp_dir().join(format!("forge-session-{}-{nanos}", std::process::id()));
-    let link_tools = LinkTools::find(&session_path);
+    // The session log, its link-tool answers and memos live in a fresh
+    // private directory: a predictable name in a shared `/tmp` could be a
+    // symlink planted by another user (see `private_tmp`).
+    let session_dir = private_session();
+    let session_path = session_dir.as_ref().map(|(_, log)| log.clone());
+    let link_tools = session_path.as_deref().map_or(LinkTools(None), LinkTools::find);
     #[cfg(windows)]
-    let owner = windows_session(&session_path).ok();
+    let owner = session_path.as_deref().and_then(|path| windows_session(path).ok());
     #[cfg(windows)]
-    let session = owner.as_ref().map(|_| session_path.as_path());
+    let session = owner.as_ref().and(session_path.as_deref());
     #[cfg(not(windows))]
-    let session = Some(session_path.as_path());
+    let session = session_path.as_deref();
     let read_log = || session.and_then(|path| fs::read_to_string(path).ok()).unwrap_or_default();
     let mut cmd = Command::new(&tc.cargo);
     if let Some(log) = &parsed.timings_log {
@@ -2084,15 +2096,20 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // in a temporary directory it does not mark as a target directory,
     // which the wrapper needs to find to use the store. Give it one.
     let elsewhere = parsed.subcommand.as_deref() == Some("install") && parsed.project.is_none();
-    let mut temp_target = None;
+    let mut temp_target: Option<crate::private_tmp::PrivateDir> = None;
     let has_target_dir = || ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"].iter().any(|v| std::env::var_os(v).is_some())
         || parsed.cargo.iter().any(|a| a.starts_with("--target-dir") || a == "--list")
         || cargo_config_mentions(&["target-dir", "build-dir"]);
     if elsewhere && !has_target_dir() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("forge-install-{}-{nanos}", std::process::id()));
-        cmd.env("CARGO_TARGET_DIR", &dir);
-        temp_target = Some(dir);
+        // Private and fresh: another user cannot pre-create it and swap
+        // the binaries cargo is about to install.
+        match crate::private_tmp::PrivateDir::new("install") {
+            Ok(dir) => {
+                cmd.env("CARGO_TARGET_DIR", dir.path());
+                temp_target = Some(dir);
+            }
+            Err(e) => note(&format!("no private temporary target directory ({e}); cargo picks its own")),
+        }
     }
 
     let mut rustc_id = Sha256::new();
@@ -2476,10 +2493,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     }
     link_tools.remove();
     drop(scheduled);
-    if let Some(dir) = temp_target {
-        // The store keeps what was compiled.
-        let _ = fs::remove_dir_all(dir);
-    }
+    // The store keeps what was compiled; dropping the directory removes it.
+    drop(temp_target);
     CargoRun { code: finish(status), stdout, rustc_version: tc.version }
 }
 
@@ -3039,6 +3054,25 @@ mod tests {
         data.extend_from_slice(DRIVER.as_bytes());
         data.push(0);
         assert_eq!(scan_plugin_driver(&data).as_deref(), Some(DRIVER));
+    }
+
+    #[test]
+    fn session_files_live_in_a_fresh_private_directory() {
+        let (dir, log) = private_session().unwrap();
+        let tmp = std::env::temp_dir();
+        // Not a guessable name straight in the shared temporary directory.
+        assert_ne!(log.parent(), Some(tmp.as_path()));
+        assert_eq!(log.parent(), Some(dir.path()));
+        for sibling in [crate::wrapper::link_tools_file(&log), crate::wrapper::memo_dir(&log)] {
+            assert_eq!(sibling.parent(), Some(dir.path()), "{}", sibling.display());
+        }
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(dir.path()).unwrap().mode() & 0o777, 0o700);
+        let (other, _) = private_session().unwrap();
+        assert_ne!(other.path(), dir.path());
+        let path = dir.path().to_path_buf();
+        drop(dir);
+        assert!(!path.exists());
     }
 
     #[cfg(windows)]

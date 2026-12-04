@@ -2621,3 +2621,213 @@ fn zero_extended_multi_value_results_take_no_mask() {
     let code = lowered(&ir.replace("i8 zext", "i8")).code;
     assert!(contains(&code, &[0x41, 0xFF, 0x01, 0x71]), "{code:02x?}");
 }
+
+#[test]
+fn merges_with_one_param_take_their_argument_on_the_stack() {
+    // Both edges compute their argument at the branch: the merge's `block`
+    // has a result (`block (result i32)`) and no `local.set` carries it.
+    let ir = "func @pick(i32, i32) -> i32 export {\nblock0(a: i32, b: i32):\n  c = icmp slt a, b\n  brif c, block1, block2\n\
+              block1:\n  k = iconst.i32 7\n  jump block3(k)\nblock2:\n  x = iadd a, b\n  jump block3(x)\n\
+              block3(r: i32):\n  y = imul r, a\n  return y\n}\n";
+    let code = lowered(ir).code;
+    assert!(contains(&code, &[0x02, 0x7F]), "{code:02x?}");
+    assert!(!code.contains(&0x21), "{code:02x?}");
+    assert_eq!(declared_locals(&code), 0, "{code:02x?}");
+
+    // An argument already in a local (a parameter) would cost a `local.get`
+    // where the copy coalesces away: the block stays untyped.
+    let ir = "func @pass(i32, i32) -> i32 export {\nblock0(a: i32, b: i32):\n  brif a, block1, block2\n\
+              block1:\n  jump block3(b)\nblock2:\n  x = iadd a, b\n  store x, a\n  jump block3(b)\n\
+              block3(r: i32):\n  return r\n}\n";
+    let code = lowered(ir).code;
+    assert!(!contains(&code, &[0x02, 0x7F]), "{code:02x?}");
+}
+
+#[test]
+fn runtime_typed_merges() {
+    // `@nested`: the edges into block5 leave from inside an `if` whose
+    // arms both branch out, so the `end` of the typed block follows a void
+    // `if` (an `unreachable` keeps it valid). `@wide`: i64, f64 and a
+    // switch into one merge.
+    let ir = r#"
+func @nested(i32, i32) -> i32 export {
+block0(a: i32, b: i32):
+  brif a, block1, block4
+block1:
+  brif b, block2, block3
+block2:
+  k = iconst.i32 10
+  s = iadd a, k
+  jump block5(s)
+block3:
+  m = imul a, b
+  t = iconst.i32 3
+  u = iadd m, t
+  jump block5(u)
+block4:
+  z = iconst.i32 99
+  jump block5(z)
+block5(r: i32):
+  q = imul r, r
+  return q
+}
+func @wide(i32, i64) -> f64 export {
+block0(sel: i32, x: i64):
+  switch sel, block4 [0: block1, 1: block2, 2: block3]
+block1:
+  c1 = iconst.i64 5
+  y1 = iadd x, c1
+  jump block5(y1)
+block2:
+  c2 = iconst.i64 3
+  y2 = imul x, c2
+  jump block5(y2)
+block3:
+  y3 = iconst.i64 -1
+  jump block5(y3)
+block4:
+  y4 = iconst.i64 1000
+  jump block5(y4)
+block5(v: i64):
+  f = stof.f64 v
+  h = fconst.f64 0x3FE0000000000000
+  g = fmul f, h
+  return g
+}
+"#;
+    let m = forge_ir::parse::parse_module(&format!("ptr32\n{ir}")).unwrap();
+    forge_ir::verify::verify_module(&m).expect("IR verification failed");
+    run_in_node("typed-merges", ir, r#"
+        assert.equal(e.nested(5, 1), 225);
+        assert.equal(e.nested(5, 0), 9);
+        assert.equal(e.nested(4, 2), 196);
+        assert.equal(e.nested(0, 7), 9801);
+        assert.equal(e.wide(0, 7n), 6);
+        assert.equal(e.wide(1, 7n), 10.5);
+        assert.equal(e.wide(2, 7n), -0.5);
+        assert.equal(e.wide(9, 7n), 500);
+    "#);
+}
+
+/// The shadow stack frame of `@slow` and `@exit`, used past their early
+/// return only.
+const DEFERRED_FRAME_IR: &str = r#"
+decl @fill(i32, i32) import
+func @slow(i32) -> i32 export {
+  ss0 = slot 64 align 8
+block0(n: i32):
+  zero = iconst.i32 0
+  small = icmp slt n, zero
+  brif small, block1, block2
+block1:
+  return n
+block2:
+  p = stack_addr ss0
+  call @fill(p, n)
+  r = load.i32 p+12
+  return r
+}
+func @exit(i32) -> i32 export {
+  ss0 = slot 16 align 4
+block0(n: i32):
+  zero = iconst.i32 0
+  small = icmp slt n, zero
+  brif small, block3(n), block2
+block2:
+  p = stack_addr ss0
+  call @fill(p, n)
+  r = load.i32 p+12
+  jump block3(r)
+block3(v: i32):
+  one = iconst.i32 1
+  w = iadd v, one
+  return w
+}
+"#;
+
+#[test]
+fn shadow_stack_frames_are_allocated_where_first_used() {
+    let f = lowered(DEFERRED_FRAME_IR);
+    // Past the local declarations, the body does not start with
+    // `global.get $__stack_pointer`: the early return takes no frame.
+    let mut i = 0;
+    for _ in 0..read_uleb(&f.code, &mut i) {
+        read_uleb(&f.code, &mut i);
+        i += 1;
+    }
+    assert_ne!(f.code[i], 0x23, "{:02x?}", f.code);
+    // One prologue (`global.set` after `local.tee`) and one epilogue.
+    assert_eq!(f.code.windows(2).filter(|w| w[1] == 0x24 && w[0] != 0x41).count(), 2, "{:02x?}", f.code);
+}
+
+#[test]
+fn runtime_deferred_shadow_stack_frames() {
+    // `@fill` writes the frame, so a frame freed early or never restored
+    // shows: the stack pointer must be back where it was after each call,
+    // early return or not, also when leaving through `@exit`'s shared block.
+    let ir = format!(
+        "{}\nfunc @fill(i32, i32) export {{\nblock0(p: i32, n: i32):\n  store n, p+12\n  return\n}}\n",
+        DEFERRED_FRAME_IR.replace("decl @fill(i32, i32) import\n", "")
+    );
+    let m = forge_ir::parse::parse_module(&format!("ptr32\n{ir}")).unwrap();
+    forge_ir::verify::verify_module(&m).expect("IR verification failed");
+    run_in_node("deferred-frame", &ir, r#"
+        for (let i = 0; i < 10000; i++) {
+            assert.equal(e.slow(-3), -3);
+            assert.equal(e.slow(i), i);
+            assert.equal(e.exit(-5), -4);
+            assert.equal(e.exit(i), i + 1);
+        }
+        const sp = e.__stack_pointer.value;
+        e.slow(1); e.slow(-1); e.exit(1); e.exit(-1);
+        assert.equal(e.__stack_pointer.value, sp);
+    "#);
+}
+
+#[test]
+fn locals_start_at_zero() {
+    // `acc` starts at 0: the local already holds it.
+    let ir = "func @sum(i32) -> i32 export {\nblock0(n: i32):\n  zero = iconst.i32 0\n  one = iconst.i32 1\n  jump block1(one, zero)\n\
+              block1(i: i32, acc: i32):\n  done = icmp ugt i, n\n  brif done, block3, block2\n\
+              block2:\n  i2 = iadd i, one\n  acc2 = iadd acc, i\n  jump block1(i2, acc2)\nblock3:\n  return acc\n}\n";
+    let code = lowered(ir).code;
+    assert!(!contains(&code, &[0x41, 0x00, 0x21]), "{code:02x?}");
+}
+
+#[test]
+fn runtime_zero_initializations_inside_loops_stay() {
+    // The inner sum starts again at 0 on each outer iteration: that write
+    // is not the local's first, a later one in the loop reaches it.
+    let ir = r#"
+func @tri_sums(i32) -> i32 export {
+block0(n: i32):
+  zero = iconst.i32 0
+  one = iconst.i32 1
+  jump block1(zero, zero)
+block1(i: i32, total: i32):
+  done = icmp eq i, n
+  brif done, block5, block2
+block2:
+  jump block3(zero, zero)
+block3(j: i32, s: i32):
+  inner_done = icmp ugt j, i
+  brif inner_done, block4, block6
+block6:
+  j2 = iadd j, one
+  s2 = iadd s, j
+  jump block3(j2, s2)
+block4:
+  i2 = iadd i, one
+  t2 = iadd total, s
+  jump block1(i2, t2)
+block5:
+  return total
+}
+"#;
+    run_in_node("zero-init", ir, r#"
+        assert.equal(e.tri_sums(0), 0);
+        assert.equal(e.tri_sums(1), 0);
+        assert.equal(e.tri_sums(4), 0 + 1 + 3 + 6);
+        assert.equal(e.tri_sums(10), 165);
+    "#);
+}

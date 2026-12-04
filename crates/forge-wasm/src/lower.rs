@@ -162,6 +162,9 @@ struct LowerCx<'a> {
     /// Offsets of the integer comparisons and `eqz`s, which
     /// `locals::compact` may invert when one ends up just before a `br_if`.
     brif_cmps: Vec<u32>,
+    /// Offsets of the `const 0`s (of any type), which `locals::compact`
+    /// drops where they only initialize a local still zero.
+    zero_consts: Vec<u32>,
     /// The depths of the `br_table`s of `ctl_ops`.
     ctl_targets: Vec<u32>,
     /// Value index -> its local holds no bit above its narrow type.
@@ -172,6 +175,18 @@ struct LowerCx<'a> {
     last_br: (usize, u32),
     /// First error of an instruction emitted from `emit_local_get`.
     deferred_err: Option<CodegenError>,
+    /// Block index -> a merge whose `block` has a result
+    /// ([`LowerCx::plan_typed_merges`]): its forward edges leave their argument
+    /// on the operand stack and `br` it out, and the param is set once
+    /// after the `end`.
+    typed_merge: Vec<bool>,
+    /// Where the shadow stack frame is allocated when that is not the
+    /// function's entry ([`LowerCx::plan_frame_home`]): `Some(None)` when
+    /// no instruction uses the frame at all.
+    frame_home: Option<Option<Block>>,
+    /// Block index -> dominated by the frame's home: the frame is live
+    /// there and its `return`s free it.
+    in_frame: Vec<bool>,
 }
 
 pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<CompiledFunction, CodegenError> {
@@ -225,10 +240,14 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         ctl_ops: Vec::new(),
         ctl_targets: Vec::new(),
         brif_cmps: Vec::new(),
+        zero_consts: Vec::new(),
         zext: Vec::new(),
         last_op: op::NOP,
         last_br: (usize::MAX, 0),
         deferred_err: None,
+        typed_merge: vec![false; func.blocks.len()],
+        frame_home: None,
+        in_frame: Vec::new(),
     };
 
     cx.layout_frame()?;
@@ -237,21 +256,22 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     cx.plan_pairs();
     cx.plan_values();
 
-    // Emit shadow stack prologue if frame_size > 0.
-    if cx.frame_size > 0 {
-        let fp = cx.fp_local.unwrap();
-        cx.uses_stack_pointer = true;
-        cx.emit_global_get_sp();
-        cx.emit_i32_const(cx.frame_size as i32);
-        cx.emit_op(op::I32_SUB);
-        cx.emit_local_tee(fp);
-        cx.emit_global_set_sp();
-    }
-
     // Analyze CFG and emit structured control flow.
     let plan = analyze_cfg(func);
+    if let CfgPlan::Reducible(ref info) = plan
+        && cx.frame_size > 0
+    {
+        cx.plan_frame_home(info)?;
+    }
+
+    // Emit shadow stack prologue if frame_size > 0 (unless it goes later).
+    if cx.frame_size > 0 && cx.frame_home.is_none() {
+        cx.emit_prologue();
+    }
+
     match plan {
         CfgPlan::Reducible(ref info) => {
+            cx.plan_typed_merges(info);
             cx.emit_reducible_tree(info, info.entry)?;
         }
         CfgPlan::Irreducible { ref blocks, ref block_to_idx } => {
@@ -284,7 +304,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     debug_assert_eq!(types.len(), cx.num_params as usize);
     types.extend_from_slice(&cx.non_param_locals);
     let compacted =
-        crate::locals::compact(&cx.code, &mut cx.relocs, &cx.local_ops, &cx.ctl_ops, &cx.ctl_targets, &cx.brif_cmps, cx.num_params, &types);
+        crate::locals::compact(&cx.code, &mut cx.relocs, &cx.local_ops, &cx.ctl_ops, &cx.ctl_targets, &cx.brif_cmps, &cx.zero_consts, cx.num_params, &types);
     cx.code = compacted.code;
     cx.num_insts -= compacted.removed;
 
@@ -364,34 +384,9 @@ impl<'a> LowerCx<'a> {
         let mut max_call_scratch = 0u32;
         let mut max_call_align = 1u32;
         for (_, inst) in self.func.layout_insts() {
-            match *self.func.inst(inst) {
-                InstData::Call { callee, args } => {
-                    let decl = self.decls.func(callee);
-                    if crate::abi::multivalue_returns(decl) {
-                        continue;
-                    }
-                    let (sz, al) = self.call_scratch_need(&decl.sig, self.func.list(args))?;
-                    max_call_scratch = max_call_scratch.max(sz);
-                    max_call_align = max_call_align.max(al);
-                }
-                InstData::CallIndirect { sig, args, .. } => {
-                    let s = &self.func.sigs[sig.index()];
-                    let (sz, al) = self.call_scratch_need(s, self.func.list(args))?;
-                    max_call_scratch = max_call_scratch.max(sz);
-                    max_call_align = max_call_align.max(al);
-                }
-                InstData::Binary { op: BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem, args } => {
-                    if self.func.value_type(self.func.resolve(args[0])) == Type::I128 {
-                        max_call_scratch = max_call_scratch.max(16);
-                        max_call_align = max_call_align.max(16);
-                    }
-                }
-                InstData::Unary { op: UnaryOp::FToSSat | UnaryOp::FToUSat, ty: Type::I128, .. } => {
-                    max_call_scratch = max_call_scratch.max(16);
-                    max_call_align = max_call_align.max(16);
-                }
-                _ => {}
-            }
+            let (sz, al) = self.inst_scratch_need(inst)?;
+            max_call_scratch = max_call_scratch.max(sz);
+            max_call_align = max_call_align.max(al);
         }
 
         if max_call_scratch > 0 {
@@ -401,6 +396,144 @@ impl<'a> LowerCx<'a> {
         }
 
         self.frame_size = checked_align_up(off, 16).ok_or_else(stack_frame_too_large)?;
+        Ok(())
+    }
+
+    /// Bytes and alignment of the frame's call scratch area `inst` uses
+    /// (`(0, 1)`: none).
+    fn inst_scratch_need(&self, inst: Inst) -> Result<(u32, u32), CodegenError> {
+        Ok(match *self.func.inst(inst) {
+            InstData::Call { callee, args } => {
+                let decl = self.decls.func(callee);
+                if crate::abi::multivalue_returns(decl) {
+                    return Ok((0, 1));
+                }
+                self.call_scratch_need(&decl.sig, self.func.list(args))?
+            }
+            InstData::CallIndirect { sig, args, .. } => self.call_scratch_need(&self.func.sigs[sig.index()], self.func.list(args))?,
+            InstData::Binary { op: BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem, args }
+                if self.func.value_type(self.func.resolve(args[0])) == Type::I128 =>
+            {
+                (16, 16)
+            }
+            InstData::Unary { op: UnaryOp::FToSSat | UnaryOp::FToUSat, ty: Type::I128, .. } => (16, 16),
+            _ => (0, 1),
+        })
+    }
+
+    /// Allocates the shadow stack frame where it is first needed rather
+    /// than at entry: at the nearest common dominator `D` of the blocks
+    /// that use it (a `stack_addr`, an address derived from one, a call
+    /// that takes call scratch), when no path leaves the blocks `D`
+    /// dominates but to return. Those blocks' `return`s free it; the paths
+    /// that never reach `D` (an early return, a fast path) neither
+    /// allocate nor free it. An edge may leave for a block outside that
+    /// only computes and returns (no memory access): it frees the frame
+    /// on the way, which costs what a `return` of the region would.
+    fn plan_frame_home(&mut self, info: &ReducibleInfo) -> Result<(), CodegenError> {
+        let f = self.func;
+        let dom = &info.dom;
+        let reachable = |b: Block| info.rpo_pos[b.index()] != u32::MAX;
+        // Values that hold a frame address: `stack_addr`s and the `iadd`s
+        // of one (which `push_mem_base` folds back to the frame pointer).
+        let mut derived = vec![false; f.values.len()];
+        let mut uses_frame = vec![false; f.blocks.len()];
+        let mut order: Vec<Block> = f.layout.iter().copied().filter(|&b| reachable(b)).collect();
+        order.sort_by_key(|b| info.rpo_pos[b.index()]);
+        for &b in &order {
+            for &i in f.block_insts(b) {
+                let mut reads = false;
+                f.for_each_arg(i, |v| reads |= derived[f.resolve(v).index()]);
+                let frame_def = match *f.inst(i) {
+                    InstData::StackAddr { .. } => true,
+                    InstData::Binary { op: BinaryOp::Iadd, .. } => reads,
+                    _ => false,
+                };
+                if frame_def {
+                    for r in f.inst_results(i) {
+                        derived[r.index()] = true;
+                    }
+                }
+                if frame_def || reads || self.inst_scratch_need(i)?.0 > 0 {
+                    uses_frame[b.index()] = true;
+                }
+            }
+        }
+        // A value can only become derived from a definition earlier in
+        // RPO, except through a loop: a second pass catches what a back
+        // edge carries (block params are never derived, their copies are
+        // in the predecessor, already marked as a user).
+        for &b in &order {
+            for &i in f.block_insts(b) {
+                let mut reads = false;
+                f.for_each_arg(i, |v| reads |= derived[f.resolve(v).index()]);
+                if reads {
+                    uses_frame[b.index()] = true;
+                    if matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. }) {
+                        for r in f.inst_results(i) {
+                            derived[r.index()] = true;
+                        }
+                    }
+                }
+            }
+        }
+        let users: Vec<Block> = order.iter().copied().filter(|b| uses_frame[b.index()]).collect();
+        let Some(&first) = users.first() else {
+            self.frame_home = Some(None);
+            return Ok(());
+        };
+        // Nearest common dominator.
+        let mut d = first;
+        for &u in &users[1..] {
+            while !dom.dominates(d, u) {
+                d = dom.idom(d).expect("the entry dominates every reachable block");
+            }
+        }
+        // A block outside that only computes and returns.
+        let pure_return = |b: Block| {
+            let insts = f.block_insts(b);
+            let Some((&term, body)) = insts.split_last() else { return false };
+            matches!(*f.inst(term), InstData::Return { .. })
+                && body.iter().all(|&i| f.inst(i).is_pure() && !matches!(*f.inst(i), InstData::StackAddr { .. } | InstData::VariadicStart))
+        };
+        // Climb until no edge leaves the region but to such a block.
+        while d != info.entry {
+            let mut closed = true;
+            let mut exits = 0usize;
+            let mut returns_outside = 0usize;
+            for &b in &order {
+                let inside = dom.dominates(d, b);
+                let Some(term) = f.terminator(b) else { continue };
+                if !inside {
+                    returns_outside += usize::from(matches!(*f.inst(term), InstData::Return { .. }));
+                    continue;
+                }
+                f.for_each_dest(term, |bc| {
+                    let s = bc.block;
+                    if reachable(s) && !dom.dominates(d, s) {
+                        if pure_return(s) {
+                            exits += 1;
+                        } else {
+                            closed = false;
+                        }
+                    }
+                });
+                if !closed {
+                    break;
+                }
+            }
+            if closed {
+                // Each exit frees the frame as a `return` would.
+                if exits > returns_outside {
+                    break;
+                }
+
+                self.in_frame = (0..f.blocks.len()).map(|k| dom.dominates(d, Block::new(k)) && reachable(Block::new(k))).collect();
+                self.frame_home = Some(Some(d));
+                return Ok(());
+            }
+            d = dom.idom(d).expect("a block other than the entry has an idom");
+        }
         Ok(())
     }
 
@@ -1507,24 +1640,36 @@ impl<'a> LowerCx<'a> {
 
     #[inline]
     fn emit_i32_const(&mut self, v: i32) {
+        if v == 0 {
+            self.zero_consts.push(self.code.len() as u32);
+        }
         self.emit_op(op::I32_CONST);
         sleb32(&mut self.code, v);
     }
 
     #[inline]
     fn emit_i64_const(&mut self, v: i64) {
+        if v == 0 {
+            self.zero_consts.push(self.code.len() as u32);
+        }
         self.emit_op(op::I64_CONST);
         sleb64(&mut self.code, v);
     }
 
     #[inline]
     fn emit_f32_const(&mut self, bits: u32) {
+        if bits == 0 {
+            self.zero_consts.push(self.code.len() as u32);
+        }
         self.emit_op(op::F32_CONST);
         self.code.extend_from_slice(&bits.to_le_bytes());
     }
 
     #[inline]
     fn emit_f64_const(&mut self, bits: u64) {
+        if bits == 0 {
+            self.zero_consts.push(self.code.len() as u32);
+        }
         self.emit_op(op::F64_CONST);
         self.code.extend_from_slice(&bits.to_le_bytes());
     }
@@ -1733,6 +1878,9 @@ impl<'a> LowerCx<'a> {
     }
 
     fn emit_reducible_tree(&mut self, info: &ReducibleInfo, b: Block) -> Result<(), CodegenError> {
+        if self.frame_home == Some(Some(b)) {
+            self.emit_prologue();
+        }
         if info.is_loop_header[b.index()]
             && let Some((cond, stays, body, exit)) = self.rotation(info, b)
         {
@@ -1762,7 +1910,15 @@ impl<'a> LowerCx<'a> {
         // Open enclosing `block`s for merge children in reverse RPO order so the
         // earliest merge child is the innermost block.
         for &m in merges.iter().rev() {
-            self.emit_block(Label::Block(m));
+            match self.typed_merge[m.index()].then(|| self.merge_type(m)).flatten() {
+                Some(vt) => {
+                    self.emit_ctl(Ctl::Block);
+                    self.emit_op(op::BLOCK);
+                    self.code.push(vt as u8);
+                    self.labels.push(Label::Block(m));
+                }
+                None => self.emit_block(Label::Block(m)),
+            }
         }
 
         // Emit non-terminator instructions of `b`, then its terminator.
@@ -1771,15 +1927,108 @@ impl<'a> LowerCx<'a> {
 
         // Close each merge block and emit its dominator subtree.
         for &m in merges.iter() {
-            self.emit_end();
+            if self.typed_merge[m.index()] {
+                // Every edge into `m` ends in a `br` (the one that falls
+                // through lost its `br 0`, its argument is on the stack);
+                // anything else before the `end` (a void `if` both arms of
+                // which branch out) is never run past.
+                if !matches!(self.last_op, op::BR | op::BR_TABLE | op::RETURN | op::UNREACHABLE) {
+                    self.emit_exit(op::UNREACHABLE);
+                }
+                self.emit_end();
+                let p = self.slot(self.func.block_params(m)[0]).lo;
+                self.emit_local_set(p);
+            } else {
+                self.emit_end();
+            }
             self.emit_reducible_tree(info, m)?;
         }
         Ok(())
     }
 
+    /// The Wasm type of the single param of `m`, when it is one value.
+    fn merge_type(&self, m: Block) -> Option<ValType> {
+        let params = self.func.block_params(m);
+        if params.len() != 1 {
+            return None;
+        }
+        let tys = ir_type_to_wasm(self.val_ty(params[0]));
+        (tys.len() == 1).then(|| tys[0])
+    }
+
+    /// Picks the merges whose `block` gets a result: a single param of one
+    /// Wasm value, which the forward edges carry on the operand stack
+    /// (`value; br $m`) instead of each writing the param's local, set once
+    /// after the `end` (where `locals::compact` keeps it on the stack for
+    /// its first reader). That saves a `local.set` per edge and the
+    /// `local.get` after the `end` when every edge computes its argument
+    /// right at the branch: a constant, a value emitted where it is read
+    /// (deferred), or the last value its block computes before a `jump`.
+    /// An argument already in a local (a param, a value read again) would
+    /// cost a `local.get` there, where the untyped copy often coalesces
+    /// away and leaves a bare `br_if`.
+    fn plan_typed_merges(&mut self, info: &ReducibleInfo) {
+        let f = self.func;
+        let mut uses = vec![0u32; f.values.len()];
+        for (_, i) in f.layout_insts() {
+            f.for_each_arg(i, |v| uses[f.resolve(v).index()] += 1);
+        }
+        // Block index -> bytes the result saves (`None`: no candidate).
+        let mut score: Vec<Option<i32>> = vec![None; f.blocks.len()];
+        for &b in &f.layout {
+            if info.rpo_pos[b.index()] == u32::MAX {
+                continue;
+            }
+            let Some(term) = f.terminator(b) else { continue };
+            let is_jump = matches!(*f.inst(term), InstData::Jump { .. });
+            f.for_each_dest(term, |bc| {
+                let m = bc.block;
+                if !info.is_merge[m.index()] || info.rpo_pos[m.index()] <= info.rpo_pos[b.index()] || self.merge_type(m).is_none() {
+                    return;
+                }
+                let v = f.resolve(f.list(bc.args)[0]);
+                let friendly = matches!(self.local_src.get(self.value_locals[v.index()].lo as usize), Some(LocalSrc::Remat(_)))
+                    || f.value_inst(v).is_some_and(|d| {
+                        uses[v.index()] == 1
+                            && f.block_insts(b).contains(&d)
+                            && ((self.deferred[d.index()] && !self.multi_use[d.index()])
+                                || (is_jump && self.last_emitted(b) == Some(d)))
+                    });
+                // A friendly edge saves its `local.set`; another one costs a
+                // `local.get` where its copy would often have coalesced
+                // away, and may cost the `br_if` the bare branch was.
+                *score[m.index()].get_or_insert(2) += if friendly { 2 } else { -4 };
+            });
+        }
+        for (t, sc) in self.typed_merge.iter_mut().zip(score) {
+            *t = sc.is_some_and(|sc| sc > 0);
+        }
+    }
+
+    /// The instruction of `b`'s body that [`LowerCx::emit_block_body`]
+    /// emits last.
+    fn last_emitted(&self, b: Block) -> Option<Inst> {
+        let insts = self.func.block_insts(b);
+        let body = &insts[..insts.len().saturating_sub(1)];
+        body.iter()
+            .rev()
+            .find(|&&i| self.sink[i.index()])
+            .or_else(|| body.iter().rev().find(|&&i| !self.skip[i.index()]))
+            .copied()
+    }
+
     fn emit_reducible_branch(&mut self, info: &ReducibleInfo, from: Block, bc: &BlockCall) -> Result<(), CodegenError> {
-        self.emit_parallel_copy(bc);
         let dst = bc.block;
+        if self.typed_merge[dst.index()] && info.rpo_pos[dst.index()] > info.rpo_pos[from.index()] {
+            // The argument goes out on the stack ([`LowerCx::plan_typed_merges`]).
+            let arg = self.func.list(bc.args)[0];
+            self.emit_local_get(self.slot(arg).lo);
+        } else {
+            self.emit_parallel_copy(bc);
+        }
+        if self.leaves_frame(from, dst) {
+            self.emit_epilogue();
+        }
         if info.rpo_pos[dst.index()] <= info.rpo_pos[from.index()] {
             // Back-edge to enclosing loop header.
             let depth = self
@@ -1812,6 +2061,9 @@ impl<'a> LowerCx<'a> {
     /// The label an edge branches to when it is nothing but a `br`: no
     /// block argument to copy, and a target that is not emitted in place.
     fn bare_branch(&self, info: &ReducibleInfo, from: Block, bc: &BlockCall) -> Option<Label> {
+        if self.leaves_frame(from, bc.block) {
+            return None;
+        }
         let params = self.func.block_params(bc.block);
         let args = self.func.list(bc.args);
         if args.iter().zip(params).any(|(&arg, &param)| {
@@ -1827,7 +2079,8 @@ impl<'a> LowerCx<'a> {
                 return None;
             }
             Some(Label::Loop(dst))
-        } else if info.is_merge[dst.index()] {
+        } else if info.is_merge[dst.index()] && !self.typed_merge[dst.index()] {
+            // A typed merge takes its argument on the stack: never bare.
             Some(Label::Block(dst))
         } else {
             None
@@ -1885,7 +2138,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_switch(arg, &sw.cases, &sw.default, |cx, bc| cx.emit_reducible_branch(info, b, bc), |cx, bc| cx.bare_branch(info, b, bc))?;
             }
             InstData::Return { args } => {
-                self.emit_return(self.func.list(args))?;
+                self.emit_return(b, self.func.list(args))?;
             }
             InstData::Trap { .. } => {
                 self.debug_assert_no_pending_multi_use(b);
@@ -1949,7 +2202,7 @@ impl<'a> LowerCx<'a> {
                     self.emit_switch(arg, &sw.cases, &sw.default, jump_to, |_, _| None)?;
                 }
                 InstData::Return { args } => {
-                    self.emit_return(self.func.list(args))?;
+                    self.emit_return(b, self.func.list(args))?;
                 }
                 InstData::Trap { .. } => {
                     self.debug_assert_no_pending_multi_use(b);
@@ -2220,6 +2473,32 @@ impl<'a> LowerCx<'a> {
 
     // ------------------------------------------------------------------ return
 
+    fn emit_prologue(&mut self) {
+        let fp = self.fp_local.unwrap();
+        self.uses_stack_pointer = true;
+        self.emit_global_get_sp();
+        self.emit_i32_const(self.frame_size as i32);
+        self.emit_op(op::I32_SUB);
+        self.emit_local_tee(fp);
+        self.emit_global_set_sp();
+    }
+
+    /// Whether the edge `from -> to` leaves the blocks the frame is
+    /// allocated in ([`LowerCx::plan_frame_home`]), and frees it.
+    fn leaves_frame(&self, from: Block, to: Block) -> bool {
+        matches!(self.frame_home, Some(Some(_))) && self.in_frame[from.index()] && !self.in_frame[to.index()]
+    }
+
+    /// Whether the frame is allocated while `b` runs.
+    fn frame_live(&self, b: Block) -> bool {
+        self.frame_size > 0
+            && match self.frame_home {
+                None => true,
+                Some(None) => false,
+                Some(Some(_)) => self.in_frame[b.index()],
+            }
+    }
+
     fn emit_epilogue(&mut self) {
         if self.frame_size > 0 {
             let fp = self.fp_local.unwrap();
@@ -2230,13 +2509,16 @@ impl<'a> LowerCx<'a> {
         }
     }
 
-    fn emit_return(&mut self, ret_vals: &[Value]) -> Result<(), CodegenError> {
+    fn emit_return(&mut self, b: Block, ret_vals: &[Value]) -> Result<(), CodegenError> {
+        let frame = self.frame_live(b);
         if let Some(sret_layout) = self.wasm_sig.sret.clone() {
             let sret_ptr = self.sret_local.unwrap();
             for (&v, &(off, ty)) in ret_vals.iter().zip(&sret_layout.fields) {
                 self.emit_store_value_at_local(sret_ptr, off, ty, v, MemFlags::ALIGNED)?;
             }
-            self.emit_epilogue();
+            if frame {
+                self.emit_epilogue();
+            }
             self.emit_exit(op::RETURN);
             return Ok(());
         }
@@ -2246,7 +2528,9 @@ impl<'a> LowerCx<'a> {
         for (&v, ret_abi) in ret_vals.iter().zip(self.func.sig.returns.clone()) {
             self.push_abi_arg(v, ret_abi.ty, ret_abi.ext);
         }
-        self.emit_epilogue();
+        if frame {
+            self.emit_epilogue();
+        }
         self.emit_exit(op::RETURN);
         Ok(())
     }

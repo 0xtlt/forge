@@ -11,9 +11,11 @@
 
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# The plugin links against the pinned nightly's rustc (rust-toolchain.toml), not whatever `nightly` is today.
+TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}
 FORGE=${1:-$ROOT/target-plugin/release/forge}
 export FORGE_BACKEND=${2:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
-CARGO="$HOME/.cargo/bin/cargo +nightly"
+CARGO="$HOME/.cargo/bin/cargo +$TOOLCHAIN"
 TRIPLE=aarch64-apple-darwin
 T=$(mktemp -d "${TMPDIR:-/tmp}/forge-lazy-test.XXXXXX")
 T=$(cd "$T" && pwd -P)
@@ -223,7 +225,7 @@ check "... native objects throughout their dependency closure" "" "$(stubs $D)"
 check "the cdylib+rlib has the code" 3 "$(/usr/bin/python3 -c "import ctypes; print(ctypes.CDLL('$D/libboth.dylib').both_len())" 2>&1)"
 printf 'fn main() { println!("{}", mid::summary(2)); }\n' > "$T/external.rs"
 base_dir=$(dirname "$(find "$D" -name 'libbase-*.rlib' -not -path '*/.forge-ids/*' | head -1)")
-"$HOME/.cargo/bin/rustc" +nightly --edition=2021 "$T/external.rs" --extern mid="$(find "$D" -name 'libmid-*.rmeta' -not -path '*/.forge-ids/*' | head -1)" --extern mid="$(find "$D" -name 'libmid-*.rlib' -not -path '*/.forge-ids/*' | head -1)" -L "dependency=$base_dir" -o "$T/external"
+"$HOME/.cargo/bin/rustc" +$TOOLCHAIN --edition=2021 "$T/external.rs" --extern mid="$(find "$D" -name 'libmid-*.rmeta' -not -path '*/.forge-ids/*' | head -1)" --extern mid="$(find "$D" -name 'libmid-*.rlib' -not -path '*/.forge-ids/*' | head -1)" -L "dependency=$base_dir" -o "$T/external"
 check "plain rustc links the published library" 0 $?
 check "... its transitive library runs" "two/9/7" "$("$T/external" 2>&1)"
 
@@ -237,7 +239,7 @@ base_dir=$(dirname "$(find "$example_target" -name 'libbase-*.rlib' -not -path '
 echo 'fn main() { println!("{}", published::answer()); }' > "$T/example-main.rs"
 set -- --extern "published=$example_rlib"
 [ ! -f "${example_rlib%.rlib}.rmeta" ] || set -- "$@" --extern "published=${example_rlib%.rlib}.rmeta"
-"$HOME/.cargo/bin/rustc" +nightly --edition=2021 "$T/example-main.rs" "$@" -L "dependency=$base_dir" -o "$T/example-main"
+"$HOME/.cargo/bin/rustc" +$TOOLCHAIN --edition=2021 "$T/example-main.rs" "$@" -L "dependency=$base_dir" -o "$T/example-main"
 check "plain rustc links the rlib example with its dependency" 0 $?
 check "the external example consumer runs" "two" "$("$T/example-main" 2>&1)"
 

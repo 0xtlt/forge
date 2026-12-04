@@ -105,3 +105,7 @@ Per-crate notes: [`forge-opt`](crates/forge-opt/README.md) (optimizer passes) an
 Forge needs a nightly toolchain, because it loads into rustc through `-Zcodegen-backend`. Anything Forge cannot compile yet falls back to LLVM, one crate at a time, with one `forge: warning:` line naming the crate and the reason. That fallback covers build scripts, proc-macros by default, and a few crates such as `portable-atomic`'s 128-bit atomics. `forge build --llvm` compiles everything with LLVM.
 
 To develop Forge itself, use the [mise](https://mise.jdx.dev/) tasks: `mise run dev`, `mise run test`, `mise run build` and `mise run clean`.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option. Report security issues as described in [SECURITY.md](SECURITY.md).

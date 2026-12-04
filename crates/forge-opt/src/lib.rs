@@ -154,6 +154,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "memcpyopt", run: memcpyopt::run },
     Pass { name: "licm", run: licm::run },
     Pass { name: "coiv", run: coiv::run },
+    Pass { name: "modiv", run: coiv::run_urem },
     Pass { name: "ifconv", run: ifconv::run },
     Pass { name: "jump_thread", run: thread::run },
     Pass { name: "eqprop", run: eqprop::run },
@@ -294,7 +295,7 @@ impl Requirement {
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
             "deadloop" | "peel" | "licm" | "loop_loads" | "unroll" | "runroll" | "loop_vectorize"
-            | "loop_idiom" | "rotate" | "promote" | "bump" | "field_cursor" | "rewalk" => Self::Loop,
+            | "loop_idiom" | "rotate" | "promote" | "bump" | "field_cursor" | "rewalk" | "modiv" => Self::Loop,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
             "memcpyopt" | "small_copy" => Self::HasMemOp,
@@ -437,6 +438,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "ro_args",
             "licm",
             "coiv",
+            "modiv",
             "instcombine",
             "loop_loads",
             "cse",
@@ -483,6 +485,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "ro_args",
             "licm",
             "coiv",
+            "modiv",
             "unroll",
             "cfg_simplify",
             "sroa",
@@ -638,7 +641,7 @@ pub(crate) fn options() -> &'static Options {
                 dirties_slots: !matches!(
                     name,
                     "ro_args" | "dse" | "fsched"
-                        | "layout" | "compact" | "coiv" | "hoist" | "sink"
+                        | "layout" | "compact" | "coiv" | "modiv" | "hoist" | "sink"
                         | "bump" | "rotate" | "branch_dup" | "slp" | "slp_pairs"
                 ),
                 dirties_thread: !matches!(
@@ -650,7 +653,7 @@ pub(crate) fn options() -> &'static Options {
                 ),
                 dirties_mem: !matches!(
                     name,
-                    "ro_args" | "coiv" | "hoist" | "sink" | "bump" | "rotate"
+                    "ro_args" | "coiv" | "modiv" | "hoist" | "sink" | "bump" | "rotate"
                         | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "layout"
                         | "compact" | "chain_resumes" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "append_copy"
@@ -658,7 +661,7 @@ pub(crate) fn options() -> &'static Options {
                 ),
                 dirties_heap: !matches!(
                     name,
-                    "ro_args" | "dse" | "coiv" | "hoist" | "sink" | "bump" | "rotate"
+                    "ro_args" | "dse" | "coiv" | "modiv" | "hoist" | "sink" | "bump" | "rotate"
                         | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "layout"
                         | "compact" | "chain_resumes" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "small_copy" | "append_copy"
@@ -672,7 +675,7 @@ pub(crate) fn options() -> &'static Options {
                 cfg_preserving: matches!(
                     name,
                     "ro_args" | "dce" | "dse" | "fsched"
-                        | "memcpyopt" | "heapfwd" | "eqprop" | "coiv"
+                        | "memcpyopt" | "heapfwd" | "eqprop" | "coiv" | "modiv"
                         | "slp" | "slp_pairs" | "hoist" | "sink" | "tagphi"
                         | "sroa" | "instcombine" | "cse" | "licm"
                 ),
@@ -978,6 +981,13 @@ fn run_pipeline(
     let mut loop_xform_changed = false;
     let mut ifconv_changed = false;
     let mut stage_d_changed = false;
+    // `heap2stack` made a slot of an allocation since the last `sroa`. Its
+    // own cleanup runs `sroa` before `instcombine` folds the tests of the
+    // allocation's address (`brif`, `nonnull`), which keep the slot in
+    // memory: the `sroa` and `instcombine` after the loop transforms are
+    // where it is promoted (`Box::new` in a loop's preheader, then a load
+    // and a store of the box on every iteration).
+    let mut new_slots = false;
     // Alias facts are shared between steps of this pipeline only.
     struct Sharing;
     impl Drop for Sharing {
@@ -1005,8 +1015,8 @@ fn run_pipeline(
         if adaptive {
             if in_stage_d && !loop_xform_changed {
                 let skip = match step.stage_d_kind {
-                    1 => true,
-                    2 => !ifconv_changed,
+                    1 => !new_slots,
+                    2 => !ifconv_changed && !new_slots,
                     3 => !ifconv_changed && !stage_d_changed,
                     4 => !stage_d_changed,
                     _ => false,
@@ -1148,6 +1158,11 @@ fn run_pipeline(
                 if step.is_ifconv {
                     ifconv_changed = true;
                 }
+                if step.is_heap2stack && !func.slots.is_empty() {
+                    new_slots = true;
+                } else if step.is_sroa {
+                    new_slots = false;
+                }
                 if in_stage_d {
                     stage_d_changed = true;
                 }
@@ -1181,6 +1196,7 @@ fn run_pipeline(
             }
             if step.is_sroa {
                 slot_clean_epoch = slot_epoch;
+                new_slots = false;
             }
             if step.is_jump_thread {
                 thread_clean_epoch = thread_epoch;

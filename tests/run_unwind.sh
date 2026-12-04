@@ -10,10 +10,12 @@
 #   TARGET=x86_64-apple-darwin tests/run_unwind.sh         # runs under Rosetta 2
 #   SYSROOT=dir tests/run_unwind.sh     # Forge's builds link the std of scripts/forge-sysroot.sh
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# The plugin links against the pinned nightly's rustc (rust-toolchain.toml), not whatever `nightly` is today.
+TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}
 PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
 OUT=${OUT:-$ROOT/bench/out/unwind}
 OPTS=${OPTS:-0 1 2 3}
-RUSTC="$HOME/.cargo/bin/rustc +nightly --edition=2021"
+RUSTC="$HOME/.cargo/bin/rustc +$TOOLCHAIN --edition=2021"
 RUNNER=
 case "$TARGET" in
 *-apple-darwin)

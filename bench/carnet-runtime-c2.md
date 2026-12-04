@@ -83,9 +83,9 @@ Docker returned EPERM for hardware instruction counters on both Linux architectu
 Run from this checkout on the Mac once the PC is reachable. The two streamed archives stage the committed source and the benchmark inputs in the dedicated agent directory. `S` is the shared scratchpad from the round. The commands use the existing Windows environment script and 16 Cargo jobs.
 
 ```sh
-W=/Users/thomas/.t3/prism-windows/win.sh
-S='/private/tmp/claude-501/-Users-thomas--t3-scratch-2026-11-13-rebuild-a-llvm-like-tool-dc7ddc42/452b0056-e285-48aa-905d-e7d6d6e730d9/scratchpad'
-T='C:\Users\invitessh\agents\forge\c2-runtime'
+W=path/to/win.sh
+S='path/to/scratch'
+T='C:\forge\c2-runtime'
 "$W" run forge 'if not exist c2-runtime mkdir c2-runtime'
 git archive HEAD | "$W" ssh "tar -xf - -C $T"
 tar -C "$S" -cf - big.rs | "$W" ssh "tar -xf - -C $T"

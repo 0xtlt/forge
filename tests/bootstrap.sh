@@ -17,8 +17,10 @@
 #   STAGE1 (target dir of the LLVM build, default target-plugin), KEEP=1 keeps the stage 2 target dir.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-CARGO="$HOME/.cargo/bin/cargo +nightly"
-RUSTC="$HOME/.cargo/bin/rustc +nightly"
+# The plugin links against the pinned nightly's rustc (rust-toolchain.toml), not whatever `nightly` is today.
+TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}
+CARGO="$HOME/.cargo/bin/cargo +$TOOLCHAIN"
+RUSTC="$HOME/.cargo/bin/rustc +$TOOLCHAIN"
 OUT=${OUT:-$ROOT/target-bootstrap}
 STAGE1=${STAGE1:-$ROOT/target-plugin}
 fail=0

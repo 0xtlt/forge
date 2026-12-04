@@ -43,6 +43,8 @@ pub struct ReducibleInfo {
     /// `else` edge, the other one leaving the loop. See
     /// `LowerCx::rotation`.
     pub loop_side: Vec<Option<bool>>,
+    /// The dominator tree of the function.
+    pub dom: Box<DomTree>,
 }
 
 /// Analyze `func`'s CFG and produce a sound [`CfgPlan`].
@@ -134,6 +136,7 @@ pub fn analyze_cfg(func: &Function) -> CfgPlan {
         merge_children,
         rpo_pos,
         loop_side,
+        dom: Box::new(dom),
     })
 }
 
