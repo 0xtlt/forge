@@ -500,7 +500,7 @@ pub enum MInst {
     VMov { rd: Reg, rn: Reg },
     /// Scalar float constant (literal pool; `xorps` for +0).
     FConst { sz: FSz, rd: Reg, bits: u64 },
-    /// 128-bit constant (literal pool; `pxor` / `pcmpeqd` for 0 / all ones).
+    /// 128-bit constant (literal pool; `xorps` / `pcmpeqd` for 0 / all ones).
     VConst { rd: Reg, bits: [u64; 2] },
     /// Destructive SSE op: rd = rn op rm.
     VAlu { op: SseOp, comm: bool, rd: Reg, rn: Reg, rm: Reg },

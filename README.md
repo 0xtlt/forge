@@ -89,6 +89,11 @@ on the other side of the `b.cond` before it keeps its moves and `b`,
 instead of becoming `csel` / `csinc` / `csinv` before the branch, which
 then goes straight to the target; empty or `0` leaves it on, see
 `crates/forge-aarch64/src/emit/edge_csel.rs`),
+`FORGE_X86_NO_PEEPHOLE=1` (x86-64: two adjacent stores of eight zero bytes
+stay two `mov qword [..], 0` instead of one `movups` of a zeroed vector
+register, and `setcc` keeps its `movzx` instead of an `xor` of its register
+before the compare; empty or `0` leaves them on, see `merge_zero_stores` and
+`setcc_zero_first` in `crates/forge-x86_64/src/emit.rs`),
 `FORGE_NO_INT_SCHED=1` (AArch64:
 loads and multiplies of hot loop blocks are no longer moved up ahead of
 the instructions they do not depend on before register allocation, see

@@ -59,13 +59,14 @@ impl<'a> Lower<'a> {
                 self.lower_load(rd, ty, addr, offset, inst)?;
             }
             InstData::Store { .. } if self.pair_copy(inst) => {}
-            InstData::Store { value, addr, offset, .. } => {
+            InstData::Store { flags, value, addr, offset } => {
                 let ty = self.ty(value);
                 if ty.is_int()
                     && let Some(imm) = self.imm(value)
                 {
                     self.consume(value);
                     let mem = self.amode(addr, offset as i64, inst);
+                    self.c.volatile_imm_store |= flags.contains(MemFlags::VOLATILE);
                     self.emit(MInst::StoreImm { sz: nat_sz(ty), imm, mem });
                 } else {
                     let rs = self.reg(value);
