@@ -339,8 +339,8 @@ fn table_files(dump: &str) -> Vec<String> {
         if line.starts_with("debug_line[") {
             // Before DWARF 5, directory 0 is the compilation directory.
             dirs = vec![(0, "/forge-workspace".to_owned())];
-        } else if line.starts_with("include_directories[") {
-            let index: usize = line["include_directories[".len()..].split(']').next().unwrap().trim().parse().unwrap();
+        } else if let Some(rest) = line.strip_prefix("include_directories[") {
+            let index: usize = rest.split(']').next().unwrap().trim().parse().unwrap();
             dirs.retain(|(i, _)| *i != index);
             dirs.push((index, quoted(line)));
         } else if line.starts_with("name:") {

@@ -5,13 +5,18 @@
 #   tests/run_forge_cargo.sh [path/to/forge] [path/to/librustc_codegen_forge.dylib]
 #
 # Works in a temporary directory with its own store; needs the crates of
-# bench/realworld in cargo's registry cache (or network access).
+# bench/realworld in cargo's registry cache (or network access). The reference
+# builds use the toolchain of rust-toolchain.toml (FORGE_TEST_TOOLCHAIN overrides).
 
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 FORGE=${1:-$ROOT/target-plugin/release/forge}
 export FORGE_BACKEND=${2:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
-CARGO="$HOME/.cargo/bin/cargo +nightly"
+# The nightly the plugin is built for (and forge builds with), not rustup's
+# floating `nightly`: cargo's own install records that rustc's version.
+TOOLCHAIN=${FORGE_TEST_TOOLCHAIN:-$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml" 2>/dev/null)}
+TOOLCHAIN=${TOOLCHAIN:-nightly}
+CARGO="$HOME/.cargo/bin/cargo +$TOOLCHAIN"
 T=$(mktemp -d "${TMPDIR:-/tmp}/forge-cargo-test.XXXXXX")
 T=$(cd "$T" && pwd -P)
 export FORGE_HOME=$T/home
@@ -374,7 +379,7 @@ if [ "$(uname -s)" = Darwin ]; then
   log=$($FORGE build --release 2>&1) || echo "$log" | tail -5
   check "whole program: the dependency changed back, nothing new" "$((n + 1))" "$(wholes)"
   check "whole program: ... and the old code again" 41 "$(./target/release/wpapp)"
-  if "$HOME/.cargo/bin/rustup" target list --installed --toolchain nightly | grep -qx x86_64-apple-darwin; then
+  if "$HOME/.cargo/bin/rustup" target list --installed --toolchain "$TOOLCHAIN" | grep -qx x86_64-apple-darwin; then
     log=$($FORGE build --release --target x86_64-apple-darwin 2>&1)
     check "Intel macOS uses Forge for the target library" yes "$(find target/x86_64-apple-darwin -name 'libwpdep-*.forge-lto' | grep -q . && echo yes)"
     check "Intel macOS links the whole program" "$((n + 2))" "$(wholes)"
@@ -409,8 +414,8 @@ check "a profile with LTO: same output as cargo's binary" "$($T/ref2/release/rea
 
 # FORGE_BUILD_STD=1: std is compiled by Forge too (cargo -Zbuild-std), once
 # for the projects that share a profile.
-HOST=$($HOME/.cargo/bin/rustc +nightly -vV | sed -n 's/^host: //p')
-if [ -f "$($HOME/.cargo/bin/rustc +nightly --print sysroot)/lib/rustlib/src/rust/library/std/Cargo.toml" ]; then
+HOST=$($HOME/.cargo/bin/rustc +$TOOLCHAIN -vV | sed -n 's/^host: //p')
+if [ -f "$($HOME/.cargo/bin/rustc +$TOOLCHAIN --print sysroot)/lib/rustlib/src/rust/library/std/Cargo.toml" ]; then
   cd $T/one && log=$(FORGE_BUILD_STD=1 $FORGE build --release 2>&1); check "FORGE_BUILD_STD: the build succeeds" 0 $?
   contains "FORGE_BUILD_STD: std is compiled" "Compiling std " "$log"
   check "FORGE_BUILD_STD: same output as cargo's binary" "$($T/ref2/release/realworld | md5)" "$(./target/$HOST/release/realworld | md5)"
