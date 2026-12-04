@@ -500,6 +500,71 @@ pub fn compile_functions(
 mod tests {
     use super::*;
 
+    /// `syn` 2's `PrivateIter::advance_back_by` after inlining: `promote`
+    /// left the `brif` condition an alias, `compact` mapped it to no value
+    /// and the AArch64 lowering indexed its use counts with u32::MAX
+    /// (`forge-aarch64/src/lower.rs`, the `Brif` arm). Compiles it end to
+    /// end for both native targets at every optimizing level.
+    #[test]
+    fn syn_advance_back_by_compiles_on_every_target() {
+        const IR: &str = r#"
+func @advance_back_by(i64, i64) -> i64 export {
+  deref_args 0 24
+  noalias_args 0
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  brif v1, block1, block7
+block1:
+  v3 = nonnull.i64 v1
+  jump block2(v3)
+block2(v4: i64):
+  v5 = load.i64 notrap v0+16
+  store notrap v2, v0+16
+  brif v5, block5, block3
+block3:
+  v6 = load.i64 notrap v0+8
+  v7 = load.i64 notrap v0
+  v8 = nonnull.i64 v7
+  v9 = icmp eq v6, v8
+  brif v9, block6, block4
+block4:
+  v10 = nonnull.i64 v6
+  v11 = iconst.i64 -320
+  v12 = iadd v10, v11
+  store notrap v12, v0+8
+  jump block5
+block5:
+  v13 = nonnull.i64 v4
+  v14 = iconst.i64 -1
+  v15 = iadd v13, v14
+  brif v15, block2(v15), block7
+block6:
+  v16 = nonnull.i64 v4
+  return v16
+block7:
+  return v2
+}
+"#;
+        for triple in ["arm64-apple-macosx11.0.0", "x86_64-apple-darwin"] {
+            for opt_level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+                let module = ir::parse::parse_module(IR).unwrap();
+                let opts = CompileOptions {
+                    triple: triple.to_string(),
+                    opt_level,
+                    verify: true,
+                    threads: 1,
+                    function_sections: false,
+                    import_redirects: Vec::new(),
+                    system_alloc: None,
+                    private_statics: Vec::new(),
+                    inline_policy: Default::default(),
+                };
+                let object = compile_module(module, &opts).unwrap_or_else(|e| panic!("{triple} {opt_level:?}: {e}"));
+                assert!(!object.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn allocator_fast_path_respects_existing_libc_declarations() {
         let source = r#"

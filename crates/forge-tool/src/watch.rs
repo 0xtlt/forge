@@ -678,6 +678,14 @@ mod fsevents {
         use super::*;
         use std::time::Instant;
 
+        /// Every symbol of CoreServices resolves: a typo in one name would
+        /// make `Api::load` return `None`, and `forge watch` would fall back
+        /// to polling without a word.
+        #[test]
+        fn core_services_symbols_all_resolve() {
+            assert!(Api::load().is_some(), "CoreServices or one of its FSEvents symbols did not load");
+        }
+
         /// The stream holds its callback's state while it lives, and no
         /// longer.
         #[test]

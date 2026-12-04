@@ -218,7 +218,12 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
     let mv = |v: Value| -> Value {
         let rv = if RESOLVED { v } else { f.resolve(v) };
         let r = vmap[rv.index()];
-        debug_assert!(r.is_valid(), "compact: dangling value {v}");
+        // A hard check, in release builds too: a dangling operand (an alias
+        // a pass left, a value whose definition was deleted) would become
+        // `u32::MAX` here and crash much later, far from its cause (the
+        // AArch64 lowering's use counts on syn 2). One predictable branch
+        // per operand.
+        assert!(r.is_valid(), "compact: dangling value {v}");
         r
     };
     for slot in blocks.iter_mut().flat_map(|b| &mut b.insts) {

@@ -625,6 +625,66 @@ block3:
         }
     }
 
+    /// `syn` 2's `PrivateIter::advance_back_by` after inlining (a
+    /// `Punctuated` iterator walked from the back): the load of the pending
+    /// last element is promoted and its result, an alias, is the condition
+    /// of the loop's `brif`. Before the fix `compact` mapped that condition
+    /// to no value, and the AArch64 lowering panicked at the `brif`
+    /// (`c.uses[cond]`, index u32::MAX) on syn 2 compiled as a non-deferred
+    /// library. Runs the whole function pipeline, where `compact` follows.
+    const SYN_ADVANCE_BACK_BY: &str = r#"
+func @advance_back_by(i64, i64) -> i64 export {
+  deref_args 0 24
+  noalias_args 0
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  brif v1, block1, block7
+block1:
+  v3 = nonnull.i64 v1
+  jump block2(v3)
+block2(v4: i64):
+  v5 = load.i64 notrap v0+16
+  store notrap v2, v0+16
+  brif v5, block5, block3
+block3:
+  v6 = load.i64 notrap v0+8
+  v7 = load.i64 notrap v0
+  v8 = nonnull.i64 v7
+  v9 = icmp eq v6, v8
+  brif v9, block6, block4
+block4:
+  v10 = nonnull.i64 v6
+  v11 = iconst.i64 -320
+  v12 = iadd v10, v11
+  store notrap v12, v0+8
+  jump block5
+block5:
+  v13 = nonnull.i64 v4
+  v14 = iconst.i64 -1
+  v15 = iadd v13, v14
+  brif v15, block2(v15), block7
+block6:
+  v16 = nonnull.i64 v4
+  return v16
+block7:
+  return v2
+}
+"#;
+
+    #[test]
+    fn syn_advance_back_by_keeps_its_branch_condition() {
+        for level in [crate::OptLevel::O1, crate::OptLevel::O2, crate::OptLevel::O3] {
+            let mut m = forge_ir::parse::parse_module(SYN_ADVANCE_BACK_BY).unwrap();
+            let id = m.decls.func_by_name("advance_back_by").unwrap();
+            let decls = m.decls.clone();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            crate::optimize_function(f, &decls, level);
+            let text = forge_ir::print::function_to_string(f, Some(&decls));
+            assert_eq!(find_aliased_operand(f), None, "{level:?}: aliased operand left\n{text}");
+            forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{level:?}: {e}\n{text}"));
+        }
+    }
+
     /// Without the argument facts, the first access of the loop still runs
     /// on every turn before anything else that may stop it: the load moves
     /// to the preheader all the same.

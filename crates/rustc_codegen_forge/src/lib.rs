@@ -278,11 +278,8 @@ impl CodegenBackend for ForgeCodegenBackend {
 /// overflow checks and debug assertions are MIR, which Forge compiles.
 fn unsupported_mitigations(opts: &rustc_session::config::Options) -> Vec<&'static str> {
     use rustc_session::config::{CFGuard, CFProtection};
-    use rustc_target::spec::StackProtector;
+    // `-Z stack-protector` is implemented (`forge_codegen::stack_protect`).
     let mut missing = Vec::new();
-    if opts.unstable_opts.stack_protector != StackProtector::None {
-        missing.push("-Z stack-protector");
-    }
     if opts.cg.control_flow_guard != CFGuard::Disabled {
         missing.push("-C control-flow-guard");
     }

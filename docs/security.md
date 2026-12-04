@@ -66,7 +66,7 @@ The prologue stores the guard in a canary slot placed above every other slot. Ea
 | Windows MSVC | `__security_cookie` | `__security_check_cookie` |
 | MinGW | `__stack_chk_guard` | `__stack_chk_fail` |
 
-`tests/run_stack_protector.sh` builds a program with an unchecked copy into a stack buffer for each mode. In bounds it runs, and past the buffer it aborts in `__stack_chk_fail`. The plugin still prints its generic "`-Z stack-protector` is not implemented" warning at start-up, but the protection is applied. The implementation is in `crates/forge-codegen/src/stack_protect.rs`.
+`tests/run_stack_protector.sh` builds a program with an unchecked copy into a stack buffer for each mode. In bounds it runs, and past the buffer it aborts in `__stack_chk_fail`. The implementation is in `crates/forge-codegen/src/stack_protect.rs`.
 
 ## Debug info
 
