@@ -1,0 +1,158 @@
+#!/bin/sh
+# Forge installer.
+#
+#   curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
+#   curl -fsSL .../install.sh | sh -s -- --version v0.1.0
+#   curl -fsSL .../install.sh | sh -s -- --nightly
+#
+# Environment:
+#   FORGE_VERSION  release tag (v0.1.0), `latest` (default) or `nightly`
+#   FORGE_HOME     install root (default ~/.forge)
+#   FORGE_REPO     GitHub repository (default 0xtlt/forge)
+#
+# Downloads forge-<tag>-<target>.tar.gz and SHA256SUMS.txt from the GitHub
+# release, checks the archive's SHA-256, unpacks it into $FORGE_HOME and runs
+# `forge setup`. Updates later: `forge self-update`.
+set -eu
+
+FORGE_REPO=${FORGE_REPO:-0xtlt/forge}
+FORGE_HOME=${FORGE_HOME:-$HOME/.forge}
+VERSION=${FORGE_VERSION:-latest}
+
+say() { printf 'forge-install: %s\n' "$*" >&2; }
+die() { say "error: $*"; exit 1; }
+
+usage() {
+    cat <<'USAGE'
+usage: install.sh [--version TAG | --nightly] [--help]
+  --version TAG   install that release (v0.1.0; also FORGE_VERSION)
+  --nightly       install the rolling nightly pre-release (FORGE_VERSION=nightly)
+environment: FORGE_HOME (default ~/.forge), FORGE_REPO (default 0xtlt/forge)
+USAGE
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --version) [ $# -ge 2 ] || die "--version needs a tag"; VERSION=$2; shift 2 ;;
+        --version=*) VERSION=${1#--version=}; shift ;;
+        --nightly) VERSION=nightly; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; die "unknown argument: $1" ;;
+    esac
+done
+
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required"; }
+need curl
+need tar
+need uname
+need mktemp
+
+case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64|Darwin-aarch64) TARGET=aarch64-apple-darwin; EXT=dylib ;;
+    Linux-x86_64|Linux-amd64) TARGET=x86_64-unknown-linux-gnu; EXT=so ;;
+    Linux-aarch64|Linux-arm64) TARGET=aarch64-unknown-linux-gnu; EXT=so ;;
+    *) die "no prebuilt Forge for $(uname -s) $(uname -m): build it from source (https://github.com/$FORGE_REPO#quick-start)" ;;
+esac
+if [ "$TARGET" != aarch64-apple-darwin ] && command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+    die "the Linux release needs glibc; build Forge from source on musl systems"
+fi
+
+fetch() { curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$@"; }
+
+case "$VERSION" in
+    latest|stable|"")
+        url=$(fetch -o /dev/null -w '%{url_effective}' "https://github.com/$FORGE_REPO/releases/latest") \
+            || die "could not reach github.com/$FORGE_REPO"
+        case "$url" in
+            */releases/tag/*) TAG=${url##*/releases/tag/} ;;
+            *) die "$FORGE_REPO has no stable release yet; try --nightly" ;;
+        esac
+        ;;
+    nightly|NIGHTLY) TAG=nightly ;;
+    [0-9]*) TAG=v$VERSION ;;
+    *) TAG=$VERSION ;;
+esac
+case "$TAG" in
+    *[!A-Za-z0-9._+-]*|-*|.*) die "not a release tag: $TAG" ;;
+esac
+
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$1" | cut -d' ' -f1; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
+else
+    die "sha256sum or shasum is required to verify the download"
+fi
+
+ASSET="forge-$TAG-$TARGET.tar.gz"
+BASE="https://github.com/$FORGE_REPO/releases/download/$TAG"
+
+# Private, and on the same file system as $FORGE_HOME so the final moves
+# are renames.
+umask 077
+mkdir -p "$FORGE_HOME"
+chmod 700 "$FORGE_HOME"
+STAGE=$(mktemp -d "$FORGE_HOME/.install.XXXXXX")
+trap 'rm -rf "$STAGE"' EXIT INT TERM HUP
+
+say "installing Forge $TAG for $TARGET into $FORGE_HOME"
+fetch -o "$STAGE/SHA256SUMS.txt" "$BASE/SHA256SUMS.txt" || die "could not download $BASE/SHA256SUMS.txt"
+fetch -o "$STAGE/$ASSET" "$BASE/$ASSET" || die "could not download $BASE/$ASSET"
+
+expected=$(awk -v f="$ASSET" '{ n = $2; sub(/^\*/, "", n); if (n == f) { print tolower($1); exit } }' "$STAGE/SHA256SUMS.txt")
+[ -n "$expected" ] || die "SHA256SUMS.txt does not list $ASSET"
+actual=$(sha256 "$STAGE/$ASSET" | tr 'A-F' 'a-f')
+if [ "$expected" != "$actual" ]; then
+    die "SHA-256 MISMATCH for $ASSET
+  expected $expected
+  got      $actual
+The download is corrupt or has been tampered with. Nothing was installed."
+fi
+say "SHA-256 verified ($actual)"
+
+mkdir "$STAGE/unpacked"
+tar -xzf "$STAGE/$ASSET" -C "$STAGE/unpacked" || die "could not unpack $ASSET"
+PLUGIN="librustc_codegen_forge.$EXT"
+for f in bin/forge "backend/$PLUGIN"; do
+    [ -f "$STAGE/unpacked/$f" ] && [ ! -L "$STAGE/unpacked/$f" ] || die "$ASSET has no $f"
+done
+chmod 755 "$STAGE/unpacked/bin/forge"
+chmod 644 "$STAGE/unpacked/backend/$PLUGIN"
+"$STAGE/unpacked/bin/forge" --forge-version >/dev/null 2>&1 || die "the forge binary in $ASSET does not run on this machine"
+
+# Each mv is a rename over the old file: a build that runs meanwhile loads
+# the old file or the new one, never half of one.
+mkdir -p "$FORGE_HOME/bin" "$FORGE_HOME/backend"
+mv -f "$STAGE/unpacked/backend/$PLUGIN" "$FORGE_HOME/backend/$PLUGIN"
+mv -f "$STAGE/unpacked/bin/forge" "$FORGE_HOME/bin/forge"
+mv -f "$STAGE/unpacked/manifest.json" "$FORGE_HOME/manifest.json" 2>/dev/null || true
+
+# The backend loads into the nightly rustc it was built against.
+TOOLCHAIN=$(sed -n 's/.*"rustc_toolchain": *"\([^"]*\)".*/\1/p' "$FORGE_HOME/manifest.json" 2>/dev/null || true)
+if [ -n "$TOOLCHAIN" ]; then
+    if command -v rustup >/dev/null 2>&1; then
+        say "installing the $TOOLCHAIN toolchain the backend needs (rustup)"
+        rustup toolchain install "$TOOLCHAIN" --profile minimal --component rust-src >&2 \
+            || say "warning: rustup could not install $TOOLCHAIN"
+    else
+        say "warning: rustup not found; Forge needs the $TOOLCHAIN toolchain (https://rustup.rs)"
+    fi
+fi
+
+umask 022
+"$FORGE_HOME/bin/forge" setup --backend "$FORGE_HOME/backend/$PLUGIN" \
+    || die "forge setup failed; run \`$FORGE_HOME/bin/forge doctor\` for details"
+
+say "Forge $TAG is installed."
+case ":${PATH:-}:" in
+    *":$FORGE_HOME/bin:"*) ;;
+    *)
+        case "${SHELL:-}" in
+            */fish) rc="$HOME/.config/fish/config.fish"; line="fish_add_path $FORGE_HOME/bin" ;;
+            */zsh) rc="$HOME/.zshrc"; line="export PATH=\"$FORGE_HOME/bin:\$PATH\"" ;;
+            *) rc="$HOME/.bashrc or $HOME/.profile"; line="export PATH=\"$FORGE_HOME/bin:\$PATH\"" ;;
+        esac
+        printf '\nAdd Forge to your PATH (in %s):\n\n    %s\n\n' "$rc" "$line"
+        ;;
+esac
+printf "Then run \`forge doctor\`. Update later with \`forge self-update\`.\n"

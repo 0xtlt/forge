@@ -15,6 +15,8 @@
 //! forge cross TARGET [build|test|..] # a cargo command for another target
 //! forge setup [--backend PATH]       # install plugin + binary in ~/.forge
 //! forge doctor                       # check that installation
+//! forge self-update [--version V | --nightly] [--check]  # install a GitHub release
+//! forge --forge-version              # Forge's version, commit and channel
 //! forge audit [--licenses] [--sbom cyclonedx|spdx]   # RustSec advisories, licenses, SBOM
 //! forge unused [--workspace]         # dependencies no source file names
 //! forge outdated [--root-deps-only]  # newer releases on crates.io
@@ -53,6 +55,7 @@ mod native_objects;
 mod power;
 mod private_tmp;
 mod scheduler;
+mod self_update;
 mod semver;
 mod sha256;
 mod size;
@@ -111,6 +114,9 @@ fn usage() -> ExitCode {
          \x20 forge cross TARGET [build|check|test|...]   that cargo command for the target (linux-x64, wasm32...)\n\
          \x20 forge setup [--backend PATH]       install the plugin and forge under ~/.forge\n\
          \x20 forge doctor                       check the installation (exits with 1 if it is broken)\n\
+         \x20 forge self-update [--version vX.Y.Z | --nightly] [--check] [--force]\n\
+         \x20                                    install the latest (or that) release from GitHub in ~/.forge\n\
+         \x20 forge --forge-version              Forge's version, commit and release channel\n\
          \x20 forge audit [--lockfile P] [--db DIR] [--no-fetch] [--ignore ID].. [--deny-warnings]\n\
          \x20             [--licenses] [--sbom cyclonedx|spdx] [--sbom-out P] [--json]\n\
          \x20                                  RustSec advisories, licenses and SBOMs for Cargo.lock\n\
@@ -514,6 +520,11 @@ fn main() -> ExitCode {
         Some("unused") => return child_exit_code(deps::unused_cmd(&argv[1..])),
         Some("outdated") => return child_exit_code(deps::outdated_cmd(&argv[1..])),
         Some("docker") => return child_exit_code(docker::cmd(&argv[1..])),
+        Some("self-update") => return child_exit_code(self_update::cmd(&argv[1..])),
+        Some("--forge-version") => {
+            println!("{}", self_update::BuildInfo::current().describe());
+            return ExitCode::SUCCESS;
+        }
         Some("setup") => return child_exit_code(front::setup_cmd(&argv[1..])),
         Some("size" | "bloat") => return child_exit_code(size::cmd(&argv[1..])),
         Some("timings") => return child_exit_code(timings::cmd(&argv[1..])),

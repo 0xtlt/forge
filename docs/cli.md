@@ -4,7 +4,7 @@
 
 - [Cargo commands](#cargo-commands) · [Forge flags](#forge-flags) · [Power and CPU use](#power-and-cpu-use) · [Toolchain selection](#toolchain-selection)
 - Built-in tools: [`watch`](#forge-watch) · [`test --fast`](#forge-test---fast) · [`size`](#forge-size--forge-bloat) · [`timings`](#forge-timings) · [`audit`](#forge-audit) · [`unused`](#forge-unused) · [`outdated`](#forge-outdated) · [`dist`](#forge-dist) · [`cross`](#forge-cross) · [`docker`](docker.md)
-- Store and setup: [`store`](#forge-store) · [`worktree seed`](#forge-worktree-seed) · [`du`](#forge-du) · [`install`](#forge-install) · [`setup`](#forge-setup) · [`doctor`](#forge-doctor)
+- Store and setup: [`store`](#forge-store) · [`worktree seed`](#forge-worktree-seed) · [`du`](#forge-du) · [`install`](#forge-install) · [`setup`](#forge-setup) · [`doctor`](#forge-doctor) · [`self-update`](#forge-self-update)
 - [IR tools](#ir-tools): `compile`, `disasm`, `opt`, `bench`, `gen`
 - [Environment variables](#environment-variables)
 
@@ -304,6 +304,21 @@ Installs the plugin and the `forge` binary under `~/.forge` (or `FORGE_HOME`) an
 ## `forge doctor`
 
 Checks the installation and prints one `pass`, `warn` or `FAIL` line per check, with the fix below it. It checks: `forge` on `PATH`, the toolchain a build here would use (and the project's `rust-toolchain.toml`), the plugin and whether it matches that rustc, the C/C++ object cache (`ccache` or the built-in one), the linker on Linux, the store, and on Windows `FORGE_EXPERIMENTAL_WINDOWS=1`. Exits 1 when a check fails. Warnings do not count.
+
+## `forge self-update`
+
+```sh
+forge self-update                    # the latest stable release
+forge self-update --version v0.1.0   # that release (`0.1.0` works too)
+forge self-update --nightly          # the rolling `nightly` pre-release, built from `main` every day
+forge self-update --check            # installed vs available version; changes nothing
+forge self-update --force            # reinstall even if that version is installed
+forge --forge-version                # Forge's version, commit, release channel and pinned toolchain
+```
+
+Downloads `forge-<tag>-<target>.tar.gz` and `SHA256SUMS.txt` from the GitHub release with `curl`, refuses the archive unless its SHA-256 matches, unpacks it with `tar` inside `FORGE_HOME` (default `~/.forge`), checks that the new binary runs, then renames the new `bin/forge` and `backend/` plugin over the old ones and runs `forge setup` with them. A build running at that moment sees the old file or the new one, never half of one. Prebuilt releases exist for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (glibc). `FORGE_REPO` (default `0xtlt/forge`) points at another repository.
+
+The stable channel compares release tags, the nightly channel compares the commit in the release's `manifest.json`. A build from source reports the `dev` channel, so `forge self-update` always replaces it.
 
 ## IR tools
 

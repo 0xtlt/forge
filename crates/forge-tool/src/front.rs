@@ -28,11 +28,11 @@ use crate::store::{self, GcOpts, Store, human};
 use crate::wrapper::{FORGE_TARGETS, HOST_TARGET};
 
 #[cfg(not(any(windows, target_os = "linux")))]
-const PLUGIN: &str = "librustc_codegen_forge.dylib";
+pub(crate) const PLUGIN: &str = "librustc_codegen_forge.dylib";
 #[cfg(target_os = "linux")]
-const PLUGIN: &str = "librustc_codegen_forge.so";
+pub(crate) const PLUGIN: &str = "librustc_codegen_forge.so";
 #[cfg(windows)]
-const PLUGIN: &str = "rustc_codegen_forge.dll";
+pub(crate) const PLUGIN: &str = "rustc_codegen_forge.dll";
 
 /// Can Forge compile the host's proc-macros (`--host-macros`) here: the
 /// shared libraries rustc loads into itself.

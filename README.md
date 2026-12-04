@@ -11,9 +11,32 @@
 
 Forge is a code generation backend for `rustc`, written in Rust, plus a `forge` CLI that wraps Cargo. Your `Cargo.toml`, `Cargo.lock` and workspaces stay as they are. `forge build --release` runs the real Cargo, compiles your code with Forge instead of LLVM, and shares every compiled crate through a content-addressed store in `~/.forge/store`.
 
-## Quick start
+## Install
 
-Forge is built from source. `rust-toolchain.toml` pins the nightly it needs (`nightly-2026-11-13`). rustup installs it on first use.
+Prebuilt for macOS on Apple Silicon and Linux (glibc) on x86-64 and arm64:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
+```
+
+The script downloads the release archive and `SHA256SUMS.txt`, checks the archive's SHA-256 (it stops on a mismatch), unpacks `forge` and the backend into `~/.forge`, installs the pinned nightly with rustup, runs `forge setup`, and prints the `PATH` line to add.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s -- --version v0.1.0   # a pinned release
+curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s -- --nightly          # built from main every day
+```
+
+`FORGE_VERSION` (`v0.1.0`, `latest`, `nightly`), `FORGE_HOME` (default `~/.forge`) and `FORGE_REPO` do the same from the environment. Later:
+
+```sh
+forge self-update            # the latest stable release
+forge self-update --nightly  # or the nightly channel, or --version v0.1.0
+forge self-update --check    # what is installed and what is available
+```
+
+### From source
+
+`rust-toolchain.toml` pins the nightly Forge needs (`nightly-2026-11-13`). rustup installs it on first use.
 
 ```sh
 git clone https://github.com/0xtlt/forge.git && cd forge
@@ -22,7 +45,9 @@ target/release/forge setup     # installs the plugin and forge in ~/.forge, and 
 forge doctor                   # one pass/warn/FAIL line per check, exits 1 if the install is broken
 ```
 
-Then, in any Rust project:
+## Quick start
+
+In any Rust project:
 
 ```sh
 forge build --release          # cargo build, with the Forge backend and the shared store
