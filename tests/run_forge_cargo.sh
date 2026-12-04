@@ -5,14 +5,18 @@
 #   tests/run_forge_cargo.sh [path/to/forge] [path/to/librustc_codegen_forge.dylib]
 #
 # Works in a temporary directory with its own store; needs the crates of
-# bench/realworld in cargo's registry cache (or network access).
+# bench/realworld in cargo's registry cache (or network access). The reference
+# builds use the toolchain of rust-toolchain.toml (FORGE_TEST_TOOLCHAIN overrides).
 
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-# The plugin links against the pinned nightly's rustc (rust-toolchain.toml), not whatever `nightly` is today.
-TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}
 FORGE=${1:-$ROOT/target-plugin/release/forge}
 export FORGE_BACKEND=${2:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
+# The nightly the plugin is built for (and forge builds with), not rustup's
+# floating `nightly`: cargo's own install records that rustc's version.
+TOOLCHAIN=${FORGE_TEST_TOOLCHAIN:-$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml" 2>/dev/null)}
+TOOLCHAIN=${TOOLCHAIN:-nightly}
+unset FORGE_TEST_TOOLCHAIN
 CARGO="$HOME/.cargo/bin/cargo +$TOOLCHAIN"
 T=$(mktemp -d "${TMPDIR:-/tmp}/forge-cargo-test.XXXXXX")
 T=$(cd "$T" && pwd -P)
@@ -376,7 +380,7 @@ if [ "$(uname -s)" = Darwin ]; then
   log=$($FORGE build --release 2>&1) || echo "$log" | tail -5
   check "whole program: the dependency changed back, nothing new" "$((n + 1))" "$(wholes)"
   check "whole program: ... and the old code again" 41 "$(./target/release/wpapp)"
-  if "$HOME/.cargo/bin/rustup" target list --installed --toolchain nightly | grep -qx x86_64-apple-darwin; then
+  if "$HOME/.cargo/bin/rustup" target list --installed --toolchain "$TOOLCHAIN" | grep -qx x86_64-apple-darwin; then
     log=$($FORGE build --release --target x86_64-apple-darwin 2>&1)
     check "Intel macOS uses Forge for the target library" yes "$(find target/x86_64-apple-darwin -name 'libwpdep-*.forge-lto' | grep -q . && echo yes)"
     check "Intel macOS links the whole program" "$((n + 2))" "$(wholes)"

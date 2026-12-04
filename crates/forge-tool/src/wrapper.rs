@@ -614,7 +614,7 @@ impl Workspace {
 
     /// The spellings of the root, the ones that can hold another first.
     fn spellings(&self) -> impl Iterator<Item = (&str, &'static str)> {
-        let spelled = Some((self.spelled.as_str(), "$FORGE{WORKSPACE}")).filter(|_| self.spelled != self.real);
+        let spelled = (self.spelled != self.real).then_some((self.spelled.as_str(), "$FORGE{WORKSPACE}"));
         let real = (self.real.as_str(), if spelled.is_some() { "$FORGE{WORKSPACE_REAL}" } else { "$FORGE{WORKSPACE}" });
         let (first, second) = match spelled {
             Some(s) if s.0.len() > real.0.len() => (s, Some(real)),
@@ -944,6 +944,10 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
     "SDKROOT", "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
     "TVOS_DEPLOYMENT_TARGET", "WATCHOS_DEPLOYMENT_TARGET", "XROS_DEPLOYMENT_TARGET",
 ];
+
+/// Settings the front-end has already acted on before cargo runs the
+/// wrapper. The plugin does not know them, and they are not in the key.
+const FRONT_END_ONLY_ENV: &[&str] = &["FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS"];
 
 /// The environment variables that go into the key: what cargo sets for the
 /// crate, what the linker reads, and the Forge plugin's knobs.
@@ -1354,7 +1358,7 @@ pub fn level1_key(
     }
     h.field("externs");
     for e in &inv.externs {
-        h.field(&e.spec);
+        h.field(e.spec);
         match &e.path {
             Some(p) => {
                 let p = Path::new(p);
@@ -1407,9 +1411,63 @@ pub fn level1_key(
     (key, complete && uncacheable.is_none(), uncacheable)
 }
 
+/// `f` applied to each of `items` on up to `workers` threads (none of its
+/// own for one), the results in the order of the items. Once `stop` holds
+/// for a result, the items not started yet are left out (None).
+fn parallel_map<T: Send, R: Send>(
+    items: Vec<T>,
+    workers: usize,
+    f: impl Fn(T) -> R + Sync,
+    stop: impl Fn(&R) -> bool + Sync,
+) -> Vec<Option<R>> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    if workers <= 1 || items.len() <= 1 {
+        let mut out = Vec::with_capacity(items.len());
+        let mut stopped = false;
+        for item in items {
+            out.push((!stopped).then(|| f(item)));
+            stopped = stopped || out.last().and_then(Option::as_ref).is_some_and(&stop);
+        }
+        return out;
+    }
+    let n = items.len();
+    let items: Vec<Mutex<Option<T>>> = items.into_iter().map(|x| Mutex::new(Some(x))).collect();
+    let (next, stopped) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let mut out: Vec<Option<R>> = (0..n).map(|_| None).collect();
+    std::thread::scope(|s| {
+        let threads: Vec<_> = (0..workers.min(n))
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    while !stopped.load(Ordering::Relaxed) {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(k).and_then(|m| m.lock().unwrap().take()) else { break };
+                        let r = f(item);
+                        if stop(&r) {
+                            stopped.store(true, Ordering::Relaxed);
+                        }
+                        done.push((k, r));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for t in threads {
+            for (k, r) in t.join().unwrap() {
+                out[k] = Some(r);
+            }
+        }
+    });
+    out
+}
+
+/// A tracked environment variable and its value (None: unset).
+type EnvDep = (String, Option<String>);
+
 /// Source files and tracked environment variables from a rustc dep-info
 /// file.
-fn parse_depinfo(text: &str) -> (Vec<Cow<'_, str>>, Vec<(String, Option<String>)>) {
+fn parse_depinfo(text: &str) -> (Vec<Cow<'_, str>>, Vec<EnvDep>) {
     let (mut files, mut env) = (Vec::new(), Vec::new());
     for line in text.lines() {
         if let Some(dep) = line.strip_prefix("# env-dep:") {
@@ -1463,57 +1521,21 @@ fn inputs_match(m: &Manifest, paths: &Paths, var: impl Fn(&str) -> Option<String
             missing.push(idx);
         }
     }
-    if missing.len() >= 16 {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let n = missing.len();
-        let workers = n.div_ceil(8).min(4);
-        let next = AtomicUsize::new(0);
-        let mismatch = AtomicBool::new(false);
-        let results: Vec<std::sync::Mutex<Option<Option<String>>>> =
-            (0..n).map(|_| std::sync::Mutex::new(None)).collect();
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| loop {
-                    if mismatch.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let k = next.fetch_add(1, Ordering::Relaxed);
-                    if k >= n {
-                        break;
-                    }
-                    let (stored, expected) = &m.inputs[missing[k]];
-                    let now = paths.resolve_input(stored).and_then(|p| file_sha(&p));
-                    let ok = now.as_deref() == Some(expected.as_str());
-                    *results[k].lock().unwrap() = Some(now);
-                    if !ok {
-                        mismatch.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                });
-            }
-        });
-        let mut all_ok = !mismatch.load(Ordering::Acquire);
-        for (k, slot) in results.into_iter().enumerate() {
-            if let Some(now) = slot.into_inner().unwrap() {
-                let (stored, expected) = &m.inputs[missing[k]];
-                if now.as_deref() != Some(expected.as_str()) {
-                    all_ok = false;
-                }
-                hashes.insert(stored.clone(), now);
-            }
-        }
-        return all_ok;
-    }
-    for idx in missing {
-        let (stored, sha) = &m.inputs[idx];
+    // Hashing pays for its threads from 16 files on; the first mismatch
+    // stops the rest. Every file hashed is remembered for the next manifest.
+    let workers = if missing.len() >= 16 { missing.len().div_ceil(8).min(4) } else { 1 };
+    let hash = |idx: usize| {
+        let (stored, expected) = &m.inputs[idx];
         let now = paths.resolve_input(stored).and_then(|p| file_sha(&p));
-        let ok = now.as_deref() == Some(sha.as_str());
+        let ok = now.as_deref() == Some(expected.as_str());
+        (stored, now, ok)
+    };
+    let mut all_ok = true;
+    for (stored, now, ok) in parallel_map(missing, workers, hash, |&(_, _, ok)| !ok).into_iter().flatten() {
+        all_ok &= ok;
         hashes.insert(stored.clone(), now);
-        if !ok {
-            return false;
-        }
     }
-    true
+    all_ok
 }
 
 /// Where a unit whose stderr holds diagnostics is stored: `K1` and the
@@ -2820,46 +2842,13 @@ impl Unit<'_> {
             };
             Some((path, Output { rel, sha, size, exec }, leak))
         };
-        if pending_outputs.len() >= 2 {
-            let n = pending_outputs.len();
-            let slots: Vec<std::sync::Mutex<Option<Option<(PathBuf, Output, Option<&'static str>)>>>> =
-                (0..n).map(|_| std::sync::Mutex::new(None)).collect();
-            let items: Vec<std::sync::Mutex<Option<(String, PathBuf, bool)>>> =
-                pending_outputs.into_iter().map(|x| std::sync::Mutex::new(Some(x))).collect();
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let workers = n.min(4);
-            std::thread::scope(|s| {
-                for _ in 0..workers {
-                    s.spawn(|| loop {
-                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if k >= n {
-                            break;
-                        }
-                        if let Some(item) = items[k].lock().unwrap().take() {
-                            *slots[k].lock().unwrap() = Some(process_output(item));
-                        }
-                    });
-                }
-            });
-            for slot in slots {
-                if let Some((path, out, leak)) = slot.into_inner().unwrap().flatten() {
-                    if why_not.is_none() {
-                        why_not = leak;
-                    }
-                    bytes += out.size;
-                    recorded.push((path, out));
-                }
+        let workers = pending_outputs.len().min(4);
+        for (path, out, leak) in parallel_map(pending_outputs, workers, process_output, |_| false).into_iter().flatten().flatten() {
+            if why_not.is_none() {
+                why_not = leak;
             }
-        } else {
-            for item in pending_outputs {
-                if let Some((path, out, leak)) = process_output(item) {
-                    if why_not.is_none() {
-                        why_not = leak;
-                    }
-                    bytes += out.size;
-                    recorded.push((path, out));
-                }
-            }
+            bytes += out.size;
+            recorded.push((path, out));
         }
         if recorded.len() != output_count {
             why_not = why_not.or(Some("unreadable outputs"));
@@ -2903,56 +2892,13 @@ impl Unit<'_> {
             };
             Ok((stored, sha))
         };
-        let inputs = if files.len() >= 16 {
-            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-            let n = files.len();
-            let workers = n.div_ceil(8).min(4);
-            let next = AtomicUsize::new(0);
-            let failed = AtomicBool::new(false);
-            let slots: Vec<std::sync::Mutex<Option<Result<(String, String), &'static str>>>> =
-                (0..n).map(|_| std::sync::Mutex::new(None)).collect();
-            std::thread::scope(|s| {
-                for _ in 0..workers {
-                    s.spawn(|| loop {
-                        if failed.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let k = next.fetch_add(1, Ordering::Relaxed);
-                        if k >= n {
-                            break;
-                        }
-                        let res = hash_one_source(&files[k]);
-                        if res.is_err() {
-                            failed.store(true, Ordering::Relaxed);
-                        }
-                        *slots[k].lock().unwrap() = Some(res);
-                    });
-                }
-            });
-            let mut out = Vec::with_capacity(n);
-            let mut first_err = None;
-            for slot in slots {
-                match slot.into_inner().unwrap() {
-                    Some(Ok(item)) => out.push(item),
-                    Some(Err(e)) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                    None => {}
-                }
-            }
-            if let Some(e) = first_err {
-                return Err(e);
-            }
-            out
-        } else {
-            let mut out = Vec::with_capacity(files.len());
-            for file in &files {
-                out.push(hash_one_source(file)?);
-            }
-            out
-        };
+        // Hashing pays for its threads from 16 files on; the first failure
+        // stops the rest.
+        let workers = if files.len() >= 16 { files.len().div_ceil(8).min(4) } else { 1 };
+        let inputs = parallel_map(files.iter().collect(), workers, hash_one_source, Result::is_err)
+            .into_iter()
+            .flatten()
+            .collect::<Result<Vec<_>, _>>()?;
         // OUT_DIR is in the key by content, not by path.
         let mut env: Vec<_> = env_deps.into_iter().filter(|(k, _)| k != "OUT_DIR").map(|(k, v)| {
             (k, v.map(|v| match self.paths.norm(&v) { Cow::Borrowed(_) => v, Cow::Owned(s) => s }))
@@ -3534,6 +3480,12 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
         unsafe {
             std::env::set_var("__FORGE_LTO_CACHE", store.lto_dir());
             std::env::set_var("__FORGE_LTO_CACHE_ID", h.hex());
+            // The plugin turns its cache off when it sees a `FORGE_*`
+            // variable it does not know. The front-end's own settings are
+            // not in the key (`tracks_env`), so rustc need not see them.
+            for name in FRONT_END_ONLY_ENV {
+                std::env::remove_var(name);
+            }
         }
     }
     let unit = Unit { llvm_only_marker: marker, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy };
@@ -4364,7 +4316,7 @@ mod tests {
             f.cmdline().replace("--crate-name foo", "--crate-name user")
         );
         let user = parse_invocation(&user).unwrap();
-        fs::create_dir_all(&user.out_dir).unwrap();
+        fs::create_dir_all(user.out_dir).unwrap();
         let reach = |inv: &Invocation| host_macros_in_reach(inv).iter().map(|r| r.crate_name.clone()).collect::<Vec<_>>();
         assert_eq!(reach(&user), ["two", "one"]);
         assert!(reach(&one).is_empty(), "a library is not a proc-macro");
@@ -4863,6 +4815,24 @@ mod tests {
         assert_ne!(a.key_in(&a.cmd, &a.root), b.key_in(&b.cmd, &b.root));
         assert!(!tracks_env("FORGE_RELOCATE_WORKSPACE") && !tracks_env("__FORGE_WORKSPACE_ROOT"));
         assert!(!tracks_env(crate::timings::ENV));
+        // What rustc no longer sees cannot have been in the key.
+        assert!(FRONT_END_ONLY_ENV.iter().all(|name| !tracks_env(name)));
+    }
+
+    #[test]
+    fn parallel_map_keeps_the_order_and_stops_after_a_failure() {
+        for workers in [1, 4] {
+            let all = parallel_map((0..40).collect(), workers, |x: u32| x * 2, |_| false);
+            assert_eq!(all, (0..40).map(|x| Some(x * 2)).collect::<Vec<_>>());
+            // Results before the failure are all there; the one after it,
+            // with one thread, is never computed.
+            let stopped = parallel_map((0..40).collect(), workers, |x: u32| x, |&x| x == 10);
+            assert!(stopped[..=10].iter().all(Option::is_some));
+            if workers == 1 {
+                assert!(stopped[11..].iter().all(Option::is_none));
+            }
+        }
+        assert!(parallel_map(Vec::<u8>::new(), 4, |x| x, |_| false).is_empty());
     }
 
     #[test]
