@@ -418,6 +418,7 @@ impl State<'_> {
     fn record_cmp(&mut self, f: &Function, cc: IntCC, x: Value, y: Value, at: Block) {
         let (a, b) = comparison_sources(f, cc, x, y);
         self.add_rel(cc, a, b, at);
+        self.record_min_max(f, cc, a, b, at, 2);
         if matches!(cc, IntCC::Eq | IntCC::Ne) && (a, b) != (x, y) {
             // Equality facts also apply to signed tests on the wide values.
             self.add_rel(cc, x, y, at);
@@ -485,6 +486,192 @@ impl State<'_> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `x < min(p, q)` gives `x < p` and `x < q`; `max(p, q) < y` gives
+    /// `p < y` and `q < y` (in the order of the comparison, a loop over
+    /// `0..a.len().min(b.len())` indexing both slices).
+    fn record_min_max(&mut self, f: &Function, cc: IntCC, a: Value, b: Value, at: Block, depth: u8) {
+        let (lo, cc, hi) = match cc {
+            IntCC::Ult | IntCC::Ule | IntCC::Slt | IntCC::Sle => (a, cc, b),
+            IntCC::Ugt | IntCC::Uge | IntCC::Sgt | IntCC::Sge => (b, cc.swap(), a),
+            _ => return,
+        };
+        let signed = cc.is_signed();
+        let (min, max) = if signed { (BinaryOp::Smin, BinaryOp::Smax) } else { (BinaryOp::Umin, BinaryOp::Umax) };
+        let parts = |v: Value, want: BinaryOp| match f.value_inst_data(v) {
+            Some(&InstData::Binary { op, args: [p, q] }) if op == want => Some([f.resolve(p), f.resolve(q)]),
+            _ => None,
+        };
+        let ty = f.value_type(lo);
+        if let Some(args) = parts(hi, min) {
+            for p in args {
+                if f.value_type(p) == ty || !signed {
+                    let (l, r) = comparison_sources(f, cc, lo, p);
+                    self.add_rel(cc, l, r, at);
+                    if depth > 1 {
+                        self.record_min_max(f, cc, l, r, at, depth - 1);
+                    }
+                }
+            }
+        }
+        if let Some(args) = parts(lo, max) {
+            for p in args {
+                if f.value_type(p) == f.value_type(hi) || !signed {
+                    let (l, r) = comparison_sources(f, cc, p, hi);
+                    self.add_rel(cc, l, r, at);
+                    if depth > 1 {
+                        self.record_min_max(f, cc, l, r, at, depth - 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Facts at a loop header `h` that hold on every iteration, by
+    /// induction over its incoming edges (the facts of the blocks above
+    /// `h` are known; those inside the loop are found from the branches
+    /// that dominate each back edge):
+    /// * `p <=u B` for a parameter `p` and a bound `B` defined above `h`,
+    ///   when each entry value is at most `B` and each back edge passes
+    ///   `p` itself, a value it tested `<= B` / `< B`, or `p + 1` after
+    ///   `p < B` or `p != B` (with `p <= B` assumed, `p != B` is `p < B`).
+    /// * `p >=u c` when every entry value is a constant of at least `c`
+    ///   and each back edge passes `p` or `p + 1` after a test `p < X`
+    ///   (for some `X`) or `p != B` with `p <= B`: the `+ 1` cannot wrap.
+    fn record_inductive(&mut self, f: &Function, cfg: &forge_ir::analysis::Cfg, dt: &DomTree, joins: &mut JoinCx, h: Block) {
+        const MAX_EDGES: usize = 8;
+        let preds = cfg.preds(h);
+        if preds.len() > MAX_EDGES || !preds.iter().any(|&p| dt.dominates(h, p)) {
+            return;
+        }
+        // Incoming edges: (from, is back edge, its conditions as `(lhs, kind, rhs)`).
+        let mut edges: SmallVec<[(Block, bool, EdgeConds); 4]> = SmallVec::new();
+        for (n, &pr) in preds.iter().enumerate() {
+            if preds[..n].contains(&pr) {
+                continue;
+            }
+            let back = dt.dominates(h, pr);
+            let mut conds = SmallVec::new();
+            if back {
+                let Some(t) = f.terminator(pr) else { return };
+                if let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) {
+                    if then_dest.block == else_dest.block {
+                        // Both edges reach `h`: no condition, and each
+                        // edge has its own arguments.
+                        return;
+                    }
+                    edge_conditions(f, cond, then_dest.block == h, &mut conds, 2);
+                }
+                let mut d = pr;
+                let mut steps = 0;
+                while d != h && steps < 32 {
+                    let Some(s) = dt.idom(d) else { return };
+                    if cfg.preds(d) == [s]
+                        && let Some(t) = f.terminator(s)
+                        && let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t)
+                        && then_dest.block != else_dest.block
+                    {
+                        edge_conditions(f, cond, then_dest.block == d, &mut conds, 2);
+                    }
+                    d = s;
+                    steps += 1;
+                }
+                if d != h {
+                    return;
+                }
+            }
+            edges.push((pr, back, conds));
+        }
+        let arg = |pr: Block, k: usize| -> Option<Value> {
+            let t = f.terminator(pr)?;
+            let mut found: Option<Option<Value>> = None;
+            f.for_each_dest(t, |bc| {
+                if bc.block == h {
+                    let a = f.list(bc.args).get(k).map(|&a| f.resolve(a));
+                    // Two edges with different values: give up.
+                    found = Some(match found {
+                        None => a,
+                        Some(prev) if prev == a => a,
+                        Some(_) => None,
+                    });
+                }
+            });
+            found.flatten()
+        };
+        let invariant = |joins: &mut JoinCx, v: Value| {
+            iconst_of(f, v).is_some() || joins.def_block(f, v).is_some_and(|b| b != h && dt.dominates(b, h))
+        };
+        for (k, &p) in f.block_params(h).iter().enumerate() {
+            let ty = f.value_type(p);
+            if f.resolve(p) != p || !ty.is_int() || ty.bits() > 64 {
+                continue;
+            }
+            let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+            for e in &edges {
+                match arg(e.0, k) {
+                    Some(a) if f.value_type(a) == ty => args.push(a),
+                    _ => break,
+                }
+            }
+            if args.len() != edges.len() {
+                continue;
+            }
+            let has = |conds: &[(Value, Kind, Value)], l: Value, kind: Kind, r: Value| conds.contains(&(l, kind, r));
+            let plus_one = |a: Value| unsigned_offset(f, a) == Some((p, 1));
+            // Candidate bounds, from the first back edge.
+            let mut bounds: SmallVec<[Value; 4]> = SmallVec::new();
+            if let Some((i, e)) = edges.iter().enumerate().find(|(_, e)| e.1) {
+                let a = args[i];
+                for &(l, kind, r) in &e.2 {
+                    let ok = (l == a && matches!(kind, Kind::Lt | Kind::Le)) || (l == p && plus_one(a) && matches!(kind, Kind::Lt | Kind::Ne));
+                    if ok && r != p && f.value_type(r) == ty && !bounds.contains(&r) && invariant(joins, r) {
+                        bounds.push(r);
+                    }
+                }
+            }
+            let mut upper: Option<Value> = None;
+            for &b in &bounds {
+                let holds = edges.iter().zip(&args).all(|(e, &a)| {
+                    if !e.1 {
+                        a == b
+                            || iconst_of(f, a).is_some_and(|(_, c)| c == 0)
+                            || self.proves_order(f, false, false, a, b, h)
+                    } else {
+                        a == p
+                            || has(&e.2, a, Kind::Le, b)
+                            || has(&e.2, a, Kind::Lt, b)
+                            || (plus_one(a) && (has(&e.2, p, Kind::Lt, b) || has(&e.2, p, Kind::Ne, b)))
+                    }
+                });
+                if holds {
+                    self.add_rel(IntCC::Ule, p, b, h);
+                    self.fact_conditions |= condition_bit(p);
+                    upper = Some(b);
+                    break;
+                }
+            }
+            // A lower bound above zero.
+            let mut low = u128::MAX;
+            let lower = edges.iter().zip(&args).all(|(e, &a)| {
+                if !e.1 {
+                    iconst_of(f, a).is_some_and(|(_, c)| {
+                        low = low.min(c);
+                        true
+                    })
+                } else {
+                    a == p
+                        || (plus_one(a)
+                            && e.2.iter().any(|&(l, kind, r)| {
+                                l == p && (kind == Kind::Lt || (kind == Kind::Ne && Some(r) == upper))
+                            }))
+                }
+            });
+            if lower && low != 0 && low != u128::MAX {
+                self.add_const_rel(IntCC::Uge, p, low, h);
+                self.fact_conditions |= condition_bit(p);
+            }
         }
     }
 
@@ -556,6 +743,72 @@ impl State<'_> {
         None
     }
 
+    /// `base + k < y` (`<= y` unless `strict`), from `base < top - c`
+    /// (or `<=`) with `top >= c` and `top <= y`: then `base + k <= top - c
+    /// + k - 1`, below `top` for every `k <= c` (and no sum wraps). The
+    /// bound of a loop over `0..len - 3` that reads `a[i + 3]`.
+    fn below_offset_bound(&self, f: &Function, base: Value, k: u128, strict: bool, y: Value, cur: Block) -> bool {
+        let ty = f.value_type(base);
+        let max = mask(ty, u128::MAX);
+        if k > max >> 1 || self.upper_bloom & condition_bit(base) == 0 {
+            return false;
+        }
+        let Some(bounds) = self.upper.get(&base) else { return false };
+        bounds.iter().any(|&(cc, mid, at)| {
+            if !matches!(cc, IntCC::Ult | IntCC::Ule) || !self.dominates(at, cur) || f.value_type(mid) != ty {
+                return false;
+            }
+            // mid = top + m with m = 2^w - c: top - c.
+            let Some((top, m)) = unsigned_offset(f, mid) else { return false };
+            let c = max - m + 1;
+            if c > max >> 1 || f.value_type(top) != ty {
+                return false;
+            }
+            let slack = c + u128::from(cc == IntCC::Ult);
+            k + u128::from(strict) <= slack
+                && self.query_constant(f, IntCC::Uge, top, c, cur) == Some(true)
+                && (top == y || self.query_base(f, IntCC::Ule, top, y, cur) == Some(true))
+        })
+    }
+
+    /// `(p << s) + k < y` with `k < 2^s` (also `|` for `+`), from
+    /// `p < (top >> s)` and `top <= y`: `p << s <= top - 2^s` then (and
+    /// nothing wraps). A loop over `0..len / 2` that reads `a[2 * i + 1]`.
+    fn below_scaled_bound(&self, f: &Function, x: Value, y: Value, cur: Block) -> bool {
+        let shifted = |v: Value| match f.value_inst_data(v) {
+            Some(&InstData::Binary { op: BinaryOp::Ishl, args: [p, s] }) => {
+                iconst_of(f, f.resolve(s)).map(|(_, s)| (f.resolve(p), s))
+            }
+            _ => None,
+        };
+        let ty = f.value_type(x);
+        let (p, s, k) = if let Some((p, s)) = shifted(x) {
+            (p, s, 0)
+        } else {
+            let Some(&InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Bor, args: [a, b] }) = f.value_inst_data(x) else { return false };
+            let (a, b) = (f.resolve(a), f.resolve(b));
+            let (sh, k) = match (iconst_of(f, a), iconst_of(f, b)) {
+                (None, Some((_, k))) => (a, k),
+                (Some((_, k)), None) => (b, k),
+                _ => return false,
+            };
+            let Some((p, s)) = shifted(sh) else { return false };
+            (p, s, k)
+        };
+        if s == 0 || s >= u128::from(ty.bits()) || k >> s != 0 || f.value_type(p) != ty || self.upper_bloom & condition_bit(p) == 0 {
+            return false;
+        }
+        let Some(bounds) = self.upper.get(&p) else { return false };
+        bounds.iter().any(|&(cc, mid, at)| {
+            cc == IntCC::Ult
+                && self.dominates(at, cur)
+                && matches!(f.value_inst_data(mid), Some(&InstData::Binary { op: BinaryOp::Ushr, args: [top, sh] })
+                    if iconst_of(f, f.resolve(sh)).is_some_and(|(_, t)| t == s)
+                        && f.value_type(top) == ty
+                        && (f.resolve(top) == y || self.query_base(f, IntCC::Ule, f.resolve(top), y, cur) == Some(true)))
+        })
+    }
+
     fn proves_unsigned_order(&self, f: &Function, strict: bool, x: Value, y: Value, cur: Block) -> bool {
         // A narrow or masked index fits when a lower bound on the length
         // covers the entire range of the index.
@@ -578,9 +831,15 @@ impl State<'_> {
             // A guarded subtraction is no greater than its left operand.
             return true;
         }
+        if self.below_scaled_bound(f, x, y, cur) {
+            return true;
+        }
         if let Some((base, k)) = unsigned_offset(f, x) {
             // base < y implies base + 1 <= y, without overflow.
             if k == 1 && !strict && self.proves_order(f, false, true, base, y, cur) {
+                return true;
+            }
+            if self.below_offset_bound(f, base, k, strict, y, cur) {
                 return true;
             }
             // Adding k lowers the value exactly when it wraps. For
@@ -602,6 +861,56 @@ impl State<'_> {
                 || crate::instcombine::umax_upto(f, base, 0, 2) <= limit;
         }
         false
+    }
+}
+
+/// An unsigned order between two values, as a branch establishes it.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Kind {
+    Lt,
+    Le,
+    Ne,
+}
+
+/// Comparisons known on an edge, as [`edge_conditions`] lists them.
+type EdgeConds = SmallVec<[(Value, Kind, Value); 8]>;
+
+/// The unsigned comparisons that hold when `cond` is `truth`, as
+/// `(lhs, kind, rhs)`: `a > b` is `(b, Lt, a)`, `a == b` both `a <= b`
+/// and `b <= a`; a true AND (a false OR) holds both of its operands.
+fn edge_conditions(f: &Function, cond: Value, truth: bool, out: &mut EdgeConds, depth: u8) {
+    let cond = f.resolve(cond);
+    match f.value_inst_data(cond).copied() {
+        Some(InstData::Icmp { cc, args: [x, y] }) => {
+            let cc = if truth { cc } else { cc.inverse() };
+            let (x, y) = (f.resolve(x), f.resolve(y));
+            let mut push = |e| {
+                if out.len() < out.inline_size() * 2 {
+                    out.push(e);
+                }
+            };
+            match cc {
+                IntCC::Ult => push((x, Kind::Lt, y)),
+                IntCC::Ugt => push((y, Kind::Lt, x)),
+                IntCC::Ule => push((x, Kind::Le, y)),
+                IntCC::Uge => push((y, Kind::Le, x)),
+                IntCC::Ne => {
+                    push((x, Kind::Ne, y));
+                    push((y, Kind::Ne, x));
+                }
+                IntCC::Eq => {
+                    push((x, Kind::Le, y));
+                    push((y, Kind::Le, x));
+                }
+                _ => {}
+            }
+        }
+        Some(InstData::Binary { op, args }) if depth > 0 && op == if truth { BinaryOp::Band } else { BinaryOp::Bor } => {
+            for a in args {
+                edge_conditions(f, a, truth, out, depth - 1);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -909,6 +1218,9 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                     && then_dest.block != else_dest.block
                 {
                     st.record_condition(f, cond, then_dest.block == b, b, 3);
+                }
+                if !f.block_params(b).is_empty() && cfg.preds(b).len() >= 2 {
+                    st.record_inductive(f, cfg, dt, &mut joins, b);
                 }
                 if track_mem {
                     if !stack[pi].mem_out.is_empty() {
@@ -2922,6 +3234,325 @@ block3:
             let cases = pairs().flat_map(|[a, b]| [0, 1, 2, 127, -128, -1].map(move |c| [a, b, Val::i8(c)]));
             check(&src, 2, &[expected], cases);
         }
+    }
+
+    /// Runs `cse` on `@f` and checks what the `brif` ending block `block`
+    /// tests: the constant it folded to, or `None` (still computed). Then
+    /// runs the original and the result on every `(x, y)` with `x` over
+    /// all 256 `i8` values (wrap-around included) and `y` over `ys`.
+    fn check_brif(src: &str, block: usize, expected: Option<u128>, ys: &[i8]) {
+        let original = forge_ir::parse::parse_module(src).unwrap();
+        let mut m = original.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        cse(f, &cx);
+        let term = f.terminator(f.layout[block]).unwrap();
+        let InstData::Brif { cond, .. } = *f.inst(term) else { panic!("{f}") };
+        assert_eq!(iconst_of(f, f.resolve(cond)).map(|(_, k)| k), expected, "{f}");
+        forge_ir::verify::verify_module(&m).unwrap();
+        for x in i8::MIN..=i8::MAX {
+            for &y in ys {
+                let args = [Val::i8(x), Val::i8(y)];
+                let before = run_outcome(&original, id, &args, 20_000).result;
+                let after = run_outcome(&m, id, &args, 20_000).result;
+                assert_eq!(format!("{before:?}"), format!("{after:?}"), "{args:?}\n{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn offset_bound_covers_the_reads_of_an_unrolled_window() {
+        // for i in 0..len - c { a[i + k] }, after `len >= guard`.
+        for (guard, fact, k, expected) in [
+            (4, "ult", 3, Some(1)),
+            (4, "ult", 1, Some(1)),
+            (3, "ult", 3, Some(1)),
+            // `len - 3` may wrap: no bound.
+            (2, "ult", 3, None),
+            (0, "ult", 1, None),
+            // One past the slack.
+            (4, "ult", 4, None),
+            (4, "ule", 3, None),
+            (4, "ule", 2, Some(1)),
+            // A "negative" k is `i - 1`, which wraps at 0.
+            (4, "ult", 255, None),
+        ] {
+            let src = format!(r#"
+func @f(i8, i8) -> i8 export {{
+block0(len: i8, unused: i8):
+  zero = iconst.i8 0
+  g = iconst.i8 {guard}
+  small = icmp ult len, g
+  brif small, block5, block1
+block1:
+  m3 = iconst.i8 -3
+  top = iadd len, m3
+  jump block2(zero)
+block2(i: i8):
+  c = icmp {fact} i, top
+  brif c, block3, block5
+block3:
+  k = iconst.i8 {k}
+  j = iadd i, k
+  r = icmp ult j, len
+  brif r, block4, block6
+block4:
+  one = iconst.i8 1
+  n = iadd i, one
+  jump block2(n)
+block5:
+  return zero
+block6:
+  bad = iconst.i8 99
+  return bad
+}}
+"#);
+            check_brif(&src, 3, expected, &[0]);
+        }
+    }
+
+    #[test]
+    fn scaled_bound_covers_both_halves_of_a_pair() {
+        // for i in 0..len >> s { a[(i << s) + k] }
+        for (fact, s, ts, op, k, expected) in [
+            ("ult", 1, 1, "iadd", 1, Some(1)),
+            ("ult", 1, 1, "bor", 1, Some(1)),
+            ("ult", 2, 2, "iadd", 3, Some(1)),
+            ("ult", 1, 1, "iadd", 0, Some(1)),
+            // k reaches the next pair.
+            ("ult", 1, 1, "iadd", 2, None),
+            // Not strict: `i == len >> 1` reads past an even length.
+            ("ule", 1, 1, "iadd", 1, None),
+            // Shift amounts that differ.
+            ("ult", 1, 2, "iadd", 1, None),
+            ("ult", 2, 1, "iadd", 1, None),
+        ] {
+            let src = format!(r#"
+func @f(i8, i8) -> i8 export {{
+block0(i: i8, len: i8):
+  zero = iconst.i8 0
+  ts = iconst.i8 {ts}
+  half = ushr len, ts
+  c = icmp {fact} i, half
+  brif c, block1, block2
+block1:
+  s = iconst.i8 {s}
+  k = iconst.i8 {k}
+  sh = ishl i, s
+  j = {op} sh, k
+  r = icmp ult j, len
+  brif r, block2, block3
+block2:
+  return zero
+block3:
+  bad = iconst.i8 99
+  return bad
+}}
+"#);
+            check_brif(&src, 1, expected, &[0, 1, 2, 3, 4, 5, 7, 8, 127, -128, -2, -1]);
+        }
+    }
+
+    #[test]
+    fn min_and_max_bounds_split_into_their_operands() {
+        for (fact, query, expected) in [
+            ("ult i, m", "ult i, len", Some(1)),
+            ("ugt m, i", "ult i, other", Some(1)),
+            ("ule i, m", "ule i, len", Some(1)),
+            ("ule i, m", "ult i, len", None),
+            // A maximum bounds neither operand from above.
+            ("ult i, x", "ult i, len", None),
+            // ... but is above both.
+            ("ult x, i", "ugt i, len", Some(1)),
+            ("ult x, i", "ugt i, other", Some(1)),
+            // Signed facts on an unsigned minimum say nothing.
+            ("slt i, m", "slt i, len", None),
+        ] {
+            let src = format!(r#"
+func @f(i8, i8) -> i8 export {{
+block0(i: i8, len: i8):
+  zero = iconst.i8 0
+  five = iconst.i8 5
+  other = iadd len, five
+  m = umin len, other
+  x = umax len, other
+  c = icmp {fact}
+  brif c, block1, block2
+block1:
+  r = icmp {query}
+  brif r, block2, block3
+block2:
+  return zero
+block3:
+  bad = iconst.i8 99
+  return bad
+}}
+"#);
+            check_brif(&src, 1, expected, &[0, 1, 2, 3, 4, 5, 7, 8, 127, -128, -2, -1]);
+        }
+    }
+
+    #[test]
+    fn loop_index_from_one_reads_the_previous_element() {
+        // for i in start..len { a[i - 1] }: `i - 1` stays below `len`
+        // only when the index starts above zero and steps by one.
+        for (start, step, header, expected) in [
+            (1, 1, "ult i, len", Some(1)),
+            (2, 1, "ult i, len", Some(1)),
+            (1, 1, "ugt len, i", Some(1)),
+            // From zero `i - 1` wraps.
+            (0, 1, "ult i, len", None),
+            // Step 2 may wrap past `len` back to 0, 1.
+            (1, 2, "ult i, len", None),
+            // `ne` only bounds the index with `i <= len` from the start.
+            (1, 1, "ne i, len", None),
+        ] {
+            let src = format!(r#"
+func @f(i8, i8) -> i8 export {{
+block0(len: i8, unused: i8):
+  zero = iconst.i8 0
+  start = iconst.i8 {start}
+  jump block1(start)
+block1(i: i8):
+  c = icmp {header}
+  brif c, block2, block4
+block2:
+  m1 = iconst.i8 -1
+  j = iadd i, m1
+  r = icmp ult j, len
+  brif r, block3, block5
+block3:
+  step = iconst.i8 {step}
+  n = iadd i, step
+  jump block1(n)
+block4:
+  return zero
+block5:
+  bad = iconst.i8 99
+  return bad
+}}
+"#);
+            check_brif(&src, 2, expected, &[0]);
+        }
+    }
+
+    #[test]
+    fn loop_index_tested_with_ne_stays_at_most_its_bound() {
+        // for (i = start; i != len; i++) { a[i] }: `i <= len` holds by
+        // induction only when it holds on entry.
+        for (start, guard, expected) in [
+            ("zero", "", Some(1)),
+            // Starting at 1, `len = 0` runs `i` around the whole range.
+            ("one", "", None),
+            // ... unless the entry is known to be within the bound.
+            ("one", "ok = icmp uge len, one\n  brif ok, block6, block4\nblock6:", Some(1)),
+        ] {
+            let src = format!(r#"
+func @f(i8, i8) -> i8 export {{
+block0(len: i8, unused: i8):
+  zero = iconst.i8 0
+  one = iconst.i8 1
+  {guard}
+  jump block1({start})
+block1(i: i8):
+  c = icmp ne i, len
+  brif c, block2, block4
+block2:
+  r = icmp ult i, len
+  brif r, block3, block5
+block3:
+  n = iadd i, one
+  jump block1(n)
+block4:
+  return zero
+block5:
+  bad = iconst.i8 99
+  return bad
+}}
+"#);
+            let block = if guard.is_empty() { 2 } else { 3 };
+            check_brif(&src, block, expected, &[0]);
+        }
+    }
+
+    #[test]
+    fn inductive_bounds_need_an_invariant_bound_and_guarded_steps() {
+        // The bound moves with the index: no `i <= m` at the exit.
+        let src = r#"
+func @f(i8, i8) -> i8 export {
+block0(len: i8, unused: i8):
+  zero = iconst.i8 0
+  jump block1(zero, len)
+block1(i: i8, m: i8):
+  c = icmp ult i, m
+  brif c, block2, block3
+block2:
+  one = iconst.i8 1
+  n = iadd i, one
+  m1 = iconst.i8 -1
+  mm = iadd m, m1
+  jump block1(n, mm)
+block3:
+  r = icmp ule i, m
+  brif r, block4, block5
+block4:
+  return zero
+block5:
+  bad = iconst.i8 99
+  return bad
+}
+"#;
+        check_brif(src, 3, None, &[0]);
+        // A step of two past `i < len` may wrap: no `i <= len` at the exit.
+        let src = r#"
+func @f(i8, i8) -> i8 export {
+block0(len: i8, unused: i8):
+  zero = iconst.i8 0
+  jump block1(zero)
+block1(i: i8):
+  c = icmp ult i, len
+  brif c, block2, block3
+block2:
+  two = iconst.i8 2
+  n = iadd i, two
+  ok = icmp ugt n, i
+  brif ok, block1(n), block3
+block3:
+  r = icmp ule i, len
+  brif r, block4, block5
+block4:
+  return zero
+block5:
+  bad = iconst.i8 99
+  return bad
+}
+"#;
+        check_brif(src, 3, None, &[0]);
+        // A step of one after `i < len` stays at most `len`.
+        let src = r#"
+func @f(i8, i8) -> i8 export {
+block0(len: i8, unused: i8):
+  zero = iconst.i8 0
+  jump block1(zero)
+block1(i: i8):
+  c = icmp ult i, len
+  brif c, block2, block3
+block2:
+  one = iconst.i8 1
+  n = iadd i, one
+  jump block1(n)
+block3:
+  r = icmp ule i, len
+  brif r, block4, block5
+block4:
+  return zero
+block5:
+  bad = iconst.i8 99
+  return bad
+}
+"#;
+        check_brif(src, 3, Some(1), &[0]);
     }
 
     #[test]

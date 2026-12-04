@@ -603,7 +603,13 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
         // On wasm32 an 8-byte chunk of a 4-aligned aggregate straddles two
         // `usize` fields (a `Range`, a slice iterator): SROA would then pack
         // both into one `i64` and hide the loop index from the loop passes.
-        let widest = if self.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 { align.clamp(4, 8) } else { 8 };
+        // Only copies between stack slots (what SROA promotes) are split,
+        // and only at O2/O3, where the loop vectorizer runs: elsewhere the
+        // wider chunks are fewer instructions.
+        use rustc_session::config::OptLevel;
+        let stack_copy = matches!((dst.base, src.base), (crate::place::PointerBase::Stack(_), crate::place::PointerBase::Stack(_)));
+        let speed = matches!(self.tcx.sess.opts.optimize, OptLevel::More | OptLevel::Aggressive);
+        let widest = if self.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 && stack_copy && speed { align.clamp(4, 8) } else { 8 };
         if size <= 64 {
             let mut off = 0;
             while off < size {
