@@ -333,7 +333,7 @@ fn keep(dir: &Path) -> Option<Slot> {
 /// `/proc` (a slim container has no `ps`).
 #[cfg(target_os = "linux")]
 fn stopped(pids: &[u32]) -> bool {
-    pids.iter().any(|pid| fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| proc_stat_stopped(&stat)))
+    pids.iter().any(|pid| fs::read(format!("/proc/{pid}/stat")).is_ok_and(|bytes| proc_stat_stopped(&String::from_utf8_lossy(&bytes))))
 }
 
 /// The state in `/proc/<pid>/stat` follows the command name, which is in

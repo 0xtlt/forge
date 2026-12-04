@@ -9,16 +9,20 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 ARCH=${FORGE_LINUX_ARCH:-arm64}
-NAME=forge-native-host-$ARCH-$$
+NAME=forge-native-host-$ARCH-$(date +%s)-$$
 IMAGE=${FORGE_LINUX_IMAGE:-rust:slim-bookworm}
+CREATED=0
 cleanup() {
-    docker rm -f "$NAME" >/dev/null 2>&1 || true
-    docker volume rm "$NAME-target" "$NAME-rustup" >/dev/null 2>&1 || true
+    if [ "$CREATED" = 1 ]; then
+        docker rm -f "$NAME" >/dev/null 2>&1 || true
+        docker volume rm "$NAME-target" "$NAME-rustup" >/dev/null 2>&1 || true
+    fi
 }
 trap cleanup EXIT INT TERM
 docker run -d --rm --name "$NAME" --platform "linux/$ARCH" \
     -v "$ROOT:/src:ro" -v "$NAME-target:/target" -v "$NAME-rustup:/usr/local/rustup" \
     -e CARGO_TARGET_DIR=/target -w /src "$IMAGE" sleep infinity >/dev/null
+CREATED=1
 docker exec -i "$NAME" sh -eu <<'IN'
 toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
 rustup toolchain install "$toolchain" --profile minimal -c rustc-dev,llvm-tools,rust-src >/dev/null 2>&1
@@ -40,11 +44,15 @@ fn main() {
 fn fib_is_right() { assert_eq!(fib(20), 6765); }
 RS
 forge doctor
-forge run --release 2>&1 | grep -q 'fib(25)=75025 sums=\[0, 499500, 999000, 1498500\] caught=true'
+out=$(forge run --release 2>&1)
+printf '%s\n' "$out" | grep -q 'fib(25)=75025 sums=\[0, 499500, 999000, 1498500\] caught=true'
 forge test --release -q
 forge build --release --llvm -q
 cp target/release/demo /tmp/demo-llvm
 forge build --release -q
-! cmp -s target/release/demo /tmp/demo-llvm
+if cmp -s target/release/demo /tmp/demo-llvm; then
+    echo "error: Forge binary is identical to LLVM binary" >&2
+    exit 1
+fi
 echo "forge: native $(uname -m) Linux host: plugin, setup, doctor, run and test pass"
 IN

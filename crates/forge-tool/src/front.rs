@@ -751,6 +751,7 @@ fn elf_needed(data: &[u8]) -> Option<Vec<&str>> {
     const DT_NULL: u64 = 0;
     const DT_NEEDED: u64 = 1;
     const DT_STRTAB: u64 = 5;
+    const DT_STRSZ: u64 = 10;
     // ELF magic, ELFCLASS64, ELFDATA2LSB.
     if data.get(..6)? != b"\x7fELF\x02\x01" {
         return None;
@@ -766,7 +767,11 @@ fn elf_needed(data: &[u8]) -> Option<Vec<&str>> {
     let mut dynamic = None;
     for i in 0..phnum {
         let ph = phoff.checked_add(i.checked_mul(phentsize)?)?;
-        let (offset, vaddr, filesz) = (u64_at(ph + 0x08)?, u64_at(ph + 0x10)?, u64_at(ph + 0x20)?);
+        let (offset, vaddr, filesz) = (
+            u64_at(ph.checked_add(0x08)?)?,
+            u64_at(ph.checked_add(0x10)?)?,
+            u64_at(ph.checked_add(0x20)?)?,
+        );
         match u32_at(ph)? {
             PT_LOAD => loads.push((vaddr, offset, filesz)),
             PT_DYNAMIC => dynamic = Some((offset, filesz)),
@@ -776,21 +781,31 @@ fn elf_needed(data: &[u8]) -> Option<Vec<&str>> {
     let (dyn_offset, dyn_size) = dynamic?;
     // `DT_STRTAB` is an address: where the segment that holds it is in the file.
     let file_offset = |addr: u64| {
-        loads.iter().find(|&&(vaddr, _, size)| addr >= vaddr && addr - vaddr < size).and_then(|&(vaddr, offset, _)| usize::try_from(addr - vaddr + offset).ok())
+        loads.iter().find(|&&(vaddr, _, size)| addr >= vaddr && addr - vaddr < size).and_then(|&(vaddr, offset, _)| {
+            usize::try_from((addr - vaddr).checked_add(offset)?).ok()
+        })
     };
-    let (mut needed, mut strtab) = (Vec::new(), None);
+    let (mut needed, mut strtab, mut strsz) = (Vec::new(), None, None);
     let start = usize::try_from(dyn_offset).ok()?;
-    for entry in (start..start.checked_add(usize::try_from(dyn_size).ok()?)?).step_by(16) {
+    let dyn_end = start.checked_add(usize::try_from(dyn_size).ok()?)?;
+    let mut entry = start;
+    while entry.checked_add(16).is_some_and(|end| end <= dyn_end) {
         match (u64_at(entry)?, u64_at(entry + 8)?) {
             (DT_NULL, _) => break,
             (DT_NEEDED, name) => needed.push(name),
             (DT_STRTAB, addr) => strtab = Some(addr),
+            (DT_STRSZ, sz) => strsz = Some(sz),
             _ => {}
         }
+        entry += 16;
     }
     let strtab = file_offset(strtab?)?;
+    let strtab_slice = match strsz {
+        Some(sz) => data.get(strtab..strtab.checked_add(usize::try_from(sz).ok()?)?)?,
+        None => data.get(strtab..)?,
+    };
     needed.into_iter().map(|name| {
-        let rest = data.get(strtab.checked_add(usize::try_from(name).ok()?)?..)?;
+        let rest = strtab_slice.get(usize::try_from(name).ok()?..)?;
         std::str::from_utf8(&rest[..memchr::memchr(0, rest)?]).ok()
     }).collect()
 }
@@ -806,10 +821,10 @@ fn elf_plugin_driver(data: &[u8]) -> Option<String> {
 }
 
 fn scan_plugin_driver(data: &[u8]) -> Option<String> {
-    // An ELF plugin says exactly: its dynamic section. (Mach-O and PE:
-    // the name is near the start, in the load commands or imports.)
-    if let Some(driver) = elf_plugin_driver(data) {
-        return Some(driver);
+    // An ELF plugin says exactly: its dynamic section (never fall back to a
+    // raw byte scan on ELF files). Mach-O and PE: the name is near the start.
+    if data.starts_with(b"\x7fELF") {
+        return elf_plugin_driver(data);
     }
     const PREFIX: &[u8] = b"rustc_driver-";
     let find_in = |slice: &[u8]| {
