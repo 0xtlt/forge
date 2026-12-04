@@ -309,7 +309,8 @@ pub fn decode_binary_index(payload: &[u8]) -> io::Result<(BinIndex, &[u8])> {
     let decls = &index.decls;
     let func_in_bounds = |id: FuncId| id.index() < decls.funcs.len();
     let data_in_bounds = |id: DataId| id.index() < decls.datas.len();
-    if decls.personality.is_some_and(|id| !func_in_bounds(id))
+    if crate::verify::check_decls(decls).is_err()
+        || decls.personality.is_some_and(|id| !func_in_bounds(id))
         || decls.debug.as_ref().is_some_and(|d| d.funcs.iter().any(|f| !func_in_bounds(f.func)))
         || decls.datas.iter().flat_map(|d| &d.relocs).any(|r| match r.target {
             Symbol::Func(id) => !func_in_bounds(id),
@@ -345,6 +346,8 @@ fn decode_binary_func(bodies: &[u8], entry: &BinFuncEntry, decls: &ModuleDecls) 
     let decl = decls.funcs.get(entry.id.index()).ok_or_else(invalid)?;
     if body.name != decl.name || body.sig != decl.sig || body.layout.is_empty()
         || body.insts.len() != body.results.len()
+        // bincode restores any index: every later reader trusts them.
+        || crate::verify::check_indices(&body, Some(decls)).is_err()
     {
         return Err(invalid());
     }
@@ -518,7 +521,8 @@ fn validate_wire_index(index: &BinIndex, bodies_len: usize) -> io::Result<()> {
     let decls = &index.decls;
     let func_in_bounds = |id: FuncId| id.index() < decls.funcs.len();
     let data_in_bounds = |id: DataId| id.index() < decls.datas.len();
-    if decls.personality.is_some_and(|id| !func_in_bounds(id))
+    if crate::verify::check_decls(decls).is_err()
+        || decls.personality.is_some_and(|id| !func_in_bounds(id))
         || decls.debug.as_ref().is_some_and(|d| d.funcs.iter().any(|f| !func_in_bounds(f.func)))
         || decls.datas.iter().flat_map(|d| &d.relocs).any(|r| match r.target {
             Symbol::Func(id) => !func_in_bounds(id),
