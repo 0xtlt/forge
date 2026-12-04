@@ -184,6 +184,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "forge",
+ "forge-x86_64",
  "libc",
  "lz4_flex",
  "memchr",

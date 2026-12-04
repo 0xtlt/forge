@@ -1,0 +1,606 @@
+//! `forge size` (alias `forge bloat`): what takes the space in a binary,
+//! by section, crate and function, and how that changed since a baseline.
+//!
+//! ```text
+//! forge size [PATH] [--release] [--bin NAME] [--target T] [--crates] [--sections]
+//!            [-n TOP] [--filter SUBSTR] [--diff BASELINE_OR_BIN] [--save-baseline FILE] [--json]
+//! ```
+//!
+//! Without `PATH`, the project's binary is built (`forge build`) first.
+//! ELF (32/64-bit), Mach-O (64-bit), PE/COFF and WebAssembly files are read
+//! directly (see `binfmt`), and Rust symbols demangled (see `demangle`).
+
+mod binfmt;
+mod demangle;
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+pub use binfmt::{Binary, SectionKind, parse};
+pub use demangle::demangle;
+
+/// What `forge size` measured, and what a baseline holds.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Report {
+    pub file: String,
+    pub format: String,
+    pub arch: String,
+    pub file_size: u64,
+    pub sections: Vec<Entry>,
+    /// Code by crate (`[unknown]`: symbols that are not Rust's).
+    pub crates: Vec<Entry>,
+    /// Code by function, demangled; instances with the same name together.
+    pub functions: Vec<Function>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    pub size: u64,
+    /// `code`, `data`... for sections; the number of functions for crates.
+    pub kind: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Function {
+    pub name: String,
+    pub krate: String,
+    pub size: u64,
+    pub count: u64,
+}
+
+pub const UNKNOWN_CRATE: &str = "[unknown]";
+
+impl Report {
+    pub fn of(file: &str, bin: &Binary) -> Report {
+        let sections = bin
+            .sections
+            .iter()
+            .map(|s| Entry { name: s.name.clone(), size: s.size, kind: s.kind.name().into(), count: 0 })
+            .collect();
+        let mut funcs: HashMap<String, Function> = HashMap::new();
+        for sym in &bin.symbols {
+            if bin.sections.get(sym.section).is_none_or(|s| s.kind != SectionKind::Code) {
+                continue;
+            }
+            let d = demangle(&sym.name);
+            let f = funcs.entry(d.name.clone()).or_insert_with(|| Function {
+                name: d.name,
+                krate: d.krate.unwrap_or_else(|| UNKNOWN_CRATE.into()),
+                size: 0,
+                count: 0,
+            });
+            f.size += sym.size;
+            f.count += 1;
+        }
+        let mut functions: Vec<Function> = funcs.into_values().collect();
+        sort_functions(&mut functions);
+        let mut crates: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+        for f in &functions {
+            let c = crates.entry(f.krate.as_str()).or_default();
+            c.0 += f.size;
+            c.1 += f.count;
+        }
+        let mut crates: Vec<Entry> = crates
+            .into_iter()
+            .map(|(name, (size, count))| Entry { name: name.into(), size, kind: String::new(), count })
+            .collect();
+        crates.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+        Report {
+            file: file.to_string(),
+            format: bin.format.clone(),
+            arch: bin.arch.clone(),
+            file_size: bin.file_size,
+            sections,
+            crates,
+            functions,
+            note: bin.note.clone(),
+        }
+    }
+
+    pub fn section_total(&self) -> u64 {
+        self.sections.iter().map(|s| s.size).sum()
+    }
+
+    pub fn code_total(&self) -> u64 {
+        self.sections.iter().filter(|s| s.kind == "code").map(|s| s.size).sum()
+    }
+
+    /// Keeps the functions (and crates) whose name contains `filter`.
+    pub fn filtered(mut self, filter: &str) -> Report {
+        self.functions.retain(|f| f.name.contains(filter) || f.krate.contains(filter));
+        self.crates.retain(|c| c.name.contains(filter) || self.functions.iter().any(|f| f.krate == c.name));
+        let sizes: HashMap<&str, (u64, u64)> = self.functions.iter().fold(HashMap::new(), |mut m, f| {
+            let e = m.entry(f.krate.as_str()).or_default();
+            e.0 += f.size;
+            e.1 += f.count;
+            m
+        });
+        for c in &mut self.crates {
+            let (size, count) = sizes.get(c.name.as_str()).copied().unwrap_or_default();
+            c.size = size;
+            c.count = count;
+        }
+        self.crates.retain(|c| c.size > 0);
+        self
+    }
+
+    /// `top`: how many functions to keep (0: all).
+    pub fn to_json(&self, top: usize) -> Value {
+        let take = if top == 0 { usize::MAX } else { top };
+        json!({
+            "file": self.file,
+            "format": self.format,
+            "arch": self.arch,
+            "file_size": self.file_size,
+            "section_total": self.section_total(),
+            "code_total": self.code_total(),
+            "note": self.note,
+            "sections": self.sections.iter().map(|s| json!({"name": s.name, "size": s.size, "kind": s.kind})).collect::<Vec<_>>(),
+            "crates": self.crates.iter().map(|c| json!({"name": c.name, "size": c.size, "functions": c.count})).collect::<Vec<_>>(),
+            "functions": self.functions.iter().take(take).map(|f| json!({"name": f.name, "crate": f.krate, "size": f.size, "count": f.count})).collect::<Vec<_>>(),
+            "functions_total": self.functions.len(),
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Result<Report, String> {
+        let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+        let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).unwrap_or_default();
+        let list = |k: &str| v.get(k).and_then(Value::as_array).ok_or_else(|| format!("baseline: no `{k}` list"));
+        let mut functions: Vec<Function> = list("functions")?
+            .iter()
+            .map(|f| Function { name: s(f, "name"), krate: s(f, "crate"), size: n(f, "size"), count: n(f, "count").max(1) })
+            .collect();
+        sort_functions(&mut functions);
+        Ok(Report {
+            file: s(v, "file"),
+            format: s(v, "format"),
+            arch: s(v, "arch"),
+            file_size: n(v, "file_size"),
+            sections: list("sections")?.iter().map(|e| Entry { name: s(e, "name"), size: n(e, "size"), kind: s(e, "kind"), count: 0 }).collect(),
+            crates: list("crates")?.iter().map(|e| Entry { name: s(e, "name"), size: n(e, "size"), kind: String::new(), count: n(e, "functions") }).collect(),
+            functions,
+            note: v.get("note").and_then(Value::as_str).map(str::to_string),
+        })
+    }
+}
+
+fn sort_functions(f: &mut [Function]) {
+    f.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+}
+
+// ------------------------------------------------------------------ diff
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Delta {
+    pub name: String,
+    pub old: u64,
+    pub new: u64,
+}
+
+impl Delta {
+    pub fn change(&self) -> i64 {
+        self.new as i64 - self.old as i64
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Diff {
+    pub file_size: Delta,
+    pub sections: Vec<Delta>,
+    pub crates: Vec<Delta>,
+    pub functions: Vec<Delta>,
+}
+
+fn deltas<'a>(old: impl Iterator<Item = (&'a str, u64)>, new: impl Iterator<Item = (&'a str, u64)>) -> Vec<Delta> {
+    let mut map: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    for (k, v) in old {
+        map.entry(k).or_default().0 += v;
+    }
+    for (k, v) in new {
+        map.entry(k).or_default().1 += v;
+    }
+    let mut out: Vec<Delta> = map
+        .into_iter()
+        .filter(|(_, (o, n))| o != n)
+        .map(|(k, (old, new))| Delta { name: k.to_string(), old, new })
+        .collect();
+    out.sort_by(|a, b| b.change().unsigned_abs().cmp(&a.change().unsigned_abs()).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+pub fn diff(old: &Report, new: &Report) -> Diff {
+    Diff {
+        file_size: Delta { name: "file".into(), old: old.file_size, new: new.file_size },
+        sections: deltas(old.sections.iter().map(|s| (s.name.as_str(), s.size)), new.sections.iter().map(|s| (s.name.as_str(), s.size))),
+        crates: deltas(old.crates.iter().map(|s| (s.name.as_str(), s.size)), new.crates.iter().map(|s| (s.name.as_str(), s.size))),
+        functions: deltas(old.functions.iter().map(|s| (s.name.as_str(), s.size)), new.functions.iter().map(|s| (s.name.as_str(), s.size))),
+    }
+}
+
+impl Diff {
+    pub fn to_json(&self, top: usize) -> Value {
+        let take = if top == 0 { usize::MAX } else { top };
+        let list = |d: &[Delta], n: usize| {
+            d.iter().take(n).map(|d| json!({"name": d.name, "old": d.old, "new": d.new, "delta": d.change()})).collect::<Vec<_>>()
+        };
+        json!({
+            "file_size": {"old": self.file_size.old, "new": self.file_size.new, "delta": self.file_size.change()},
+            "sections": list(&self.sections, usize::MAX),
+            "crates": list(&self.crates, usize::MAX),
+            "functions": list(&self.functions, take),
+        })
+    }
+}
+
+// -------------------------------------------------------------- printing
+
+/// `1.5 KiB`, `12.0 MiB`, `512 B`.
+pub fn human(n: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut v = n as f64 / 1024.0;
+    let mut u = 0;
+    while v >= 1024.0 && u + 1 < UNITS.len() {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("{v:.1} {}", UNITS[u])
+}
+
+/// `+12.4 KiB`, `-48.2 KiB`, `0 B`.
+pub fn signed_human(d: i64) -> String {
+    match d.signum() {
+        1 => format!("+{}", human(d as u64)),
+        -1 => format!("-{}", human(d.unsigned_abs())),
+        _ => "0 B".into(),
+    }
+}
+
+fn pct(part: u64, whole: u64) -> String {
+    if whole == 0 { "-".into() } else { format!("{:.1}%", part as f64 * 100.0 / whole as f64) }
+}
+
+fn delta_pct(d: &Delta) -> String {
+    match (d.old, d.new) {
+        (0, _) => "new".into(),
+        (_, 0) => "removed".into(),
+        (o, _) => format!("{:+.1}%", d.change() as f64 * 100.0 / o as f64),
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}
+
+/// A row of a table: columns right-aligned to `widths`, the last one free.
+fn row(out: &mut String, cells: &[&str], widths: &[usize]) {
+    for (i, c) in cells.iter().enumerate() {
+        if i + 1 == cells.len() {
+            let _ = writeln!(out, "{c}");
+        } else if i == 0 && widths[0] == 0 {
+            let _ = write!(out, "{c}  ");
+        } else {
+            let _ = write!(out, "{c:>w$}  ", w = widths[i]);
+        }
+    }
+}
+
+pub struct View {
+    pub sections: bool,
+    pub crates: bool,
+    pub functions: bool,
+    pub top: usize,
+}
+
+pub fn render(r: &Report, view: &View) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{}: {} {}, {}", r.file, r.format, r.arch, human(r.file_size));
+    if let Some(note) = &r.note {
+        let _ = writeln!(out, "note: {note}");
+    }
+    let total = r.section_total();
+    let code = r.code_total();
+    if view.sections {
+        let _ = writeln!(out, "\n{:>10}  {:>6}  {:<7} Section", "Size", "%", "Kind");
+        for s in &r.sections {
+            let _ = writeln!(out, "{:>10}  {:>6}  {:<7} {}", human(s.size), pct(s.size, total), s.kind, s.name);
+        }
+        let _ = writeln!(out, "{:>10}  {:>6}  {:<7} (all sections)", human(total), "100%", "");
+    }
+    if view.crates {
+        let attributed: u64 = r.crates.iter().map(|c| c.size).sum();
+        let _ = writeln!(out, "\n{:>10}  {:>6}  {:>6}  Crate  ({} of code in named functions)", "Size", "%code", "Fns", pct(attributed, code));
+        let shown = if view.top == 0 { r.crates.len() } else { view.top };
+        for c in r.crates.iter().take(shown) {
+            row(&mut out, &[&human(c.size), &pct(c.size, code), &c.count.to_string(), &c.name], &[10, 6, 6]);
+        }
+        if r.crates.len() > shown {
+            let rest: u64 = r.crates[shown..].iter().map(|c| c.size).sum();
+            let _ = writeln!(out, "{:>10}  {:>6}  {:>6}  ({} more crates)", human(rest), pct(rest, code), "", r.crates.len() - shown);
+        }
+    }
+    if view.functions {
+        let _ = writeln!(out, "\n{:>10}  {:>6}  Crate                Function", "Size", "%code");
+        let shown = if view.top == 0 { r.functions.len() } else { view.top };
+        for f in r.functions.iter().take(shown) {
+            let name = if f.count > 1 { format!("{} (×{})", f.name, f.count) } else { f.name.clone() };
+            let _ = writeln!(out, "{:>10}  {:>6}  {:<20} {}", human(f.size), pct(f.size, code), truncate(&f.krate, 20), truncate(&name, 120));
+        }
+        if r.functions.len() > shown {
+            let rest: u64 = r.functions[shown..].iter().map(|f| f.size).sum();
+            let _ = writeln!(out, "{:>10}  {:>6}  ({} more functions)", human(rest), pct(rest, code), r.functions.len() - shown);
+        }
+    }
+    out
+}
+
+pub fn render_diff(old: &Report, new: &Report, d: &Diff, view: &View) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{} → {}", if old.file.is_empty() { "baseline" } else { &old.file }, new.file);
+    let _ = writeln!(
+        out,
+        "file size: {} → {} ({}, {})",
+        human(d.file_size.old),
+        human(d.file_size.new),
+        signed_human(d.file_size.change()),
+        delta_pct(&d.file_size)
+    );
+    let table = |out: &mut String, title: &str, list: &[Delta], top: usize| {
+        let _ = writeln!(out, "\n{:>11}  {:>8}  {:>10}  {:>10}  {title}", "Delta", "%", "Old", "New");
+        if list.is_empty() {
+            let _ = writeln!(out, "{:>11}", "(no change)");
+        }
+        let shown = if top == 0 { list.len() } else { top };
+        for x in list.iter().take(shown) {
+            let _ = writeln!(
+                out,
+                "{:>11}  {:>8}  {:>10}  {:>10}  {}",
+                signed_human(x.change()),
+                delta_pct(x),
+                human(x.old),
+                human(x.new),
+                truncate(&x.name, 120)
+            );
+        }
+        if list.len() > shown {
+            let rest: i64 = list[shown..].iter().map(Delta::change).sum();
+            let _ = writeln!(out, "{:>11}  ({} more)", signed_human(rest), list.len() - shown);
+        }
+    };
+    if view.sections {
+        table(&mut out, "Section", &d.sections, 0);
+    }
+    if view.crates {
+        table(&mut out, "Crate", &d.crates, view.top);
+    }
+    if view.functions {
+        table(&mut out, "Function", &d.functions, view.top);
+    }
+    out
+}
+
+// ------------------------------------------------------------------- CLI
+
+#[derive(Debug, Default, PartialEq)]
+struct Opts {
+    path: Option<String>,
+    release: bool,
+    bin: Option<String>,
+    target: Option<String>,
+    crates: bool,
+    sections: bool,
+    top: usize,
+    filter: Option<String>,
+    diff: Option<String>,
+    save_baseline: Option<String>,
+    json: bool,
+    /// Passed to the build as they are.
+    cargo: Vec<String>,
+}
+
+fn parse_opts(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts { top: 20, ..Opts::default() };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = |name: &str| -> Result<String, String> {
+            match a.split_once('=') {
+                Some((_, v)) => Ok(v.to_string()),
+                None => it.next().cloned().ok_or_else(|| format!("{name} needs a value")),
+            }
+        };
+        let key = a.split_once('=').map_or(a.as_str(), |(k, _)| k);
+        match key {
+            "--release" | "-r" => o.release = true,
+            "--bin" => o.bin = Some(value("--bin")?),
+            "--target" => o.target = Some(value("--target")?),
+            "--crates" => o.crates = true,
+            "--sections" => o.sections = true,
+            "-n" | "--top" => o.top = value("-n")?.parse().map_err(|_| "-n needs a number".to_string())?,
+            "--filter" => o.filter = Some(value("--filter")?),
+            "--diff" => o.diff = Some(value("--diff")?),
+            "--save-baseline" => o.save_baseline = Some(value("--save-baseline")?),
+            "--json" => o.json = true,
+            "--profile" | "--features" | "-F" | "--manifest-path" | "-p" | "--package" => {
+                let v = value(key)?;
+                o.cargo.push(format!("{key}={v}"));
+            }
+            "--all-features" | "--no-default-features" | "--locked" | "--offline" | "--frozen" => o.cargo.push(a.clone()),
+            _ if a.starts_with('-') => return Err(format!("unknown option {a}")),
+            _ if o.path.is_none() => o.path = Some(a.clone()),
+            _ => return Err(format!("unexpected argument {a}")),
+        }
+    }
+    Ok(o)
+}
+
+/// A report of the binary at `path`.
+pub fn analyze(path: &Path) -> Result<Report, String> {
+    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bin = parse(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Report::of(&path.display().to_string(), &bin))
+}
+
+/// A baseline (`--save-baseline` / `--json` output) or another binary.
+fn load_baseline(path: &str) -> Result<Report, String> {
+    let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if data.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+        let v: Value = serde_json::from_slice(&data).map_err(|e| format!("{path}: {e}"))?;
+        Report::from_json(&v).map_err(|e| format!("{path}: {e}"))
+    } else {
+        let bin = parse(&data).map_err(|e| format!("{path}: {e}"))?;
+        Ok(Report::of(path, &bin))
+    }
+}
+
+/// The binaries among cargo's JSON messages: (target name, executable).
+fn built_executables(messages: &str) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    for line in messages.lines().filter(|l| l.contains("\"compiler-artifact\"")) {
+        let Ok(msg) = serde_json::from_str::<Value>(line) else { continue };
+        let Some(exe) = msg.get("executable").and_then(Value::as_str) else { continue };
+        let target = msg.get("target");
+        let is_bin = target
+            .and_then(|t| t.get("kind"))
+            .and_then(Value::as_array)
+            .is_some_and(|k| k.iter().any(|k| k.as_str() == Some("bin")));
+        let name = target.and_then(|t| t.get("name")).and_then(Value::as_str).unwrap_or_default();
+        if is_bin {
+            out.push((name.to_string(), PathBuf::from(exe)));
+        }
+    }
+    out
+}
+
+/// Builds the project with `forge build` and returns its executable.
+fn build(o: &Opts) -> Result<PathBuf, i32> {
+    let mut args = vec!["build".to_string(), "--message-format=json-render-diagnostics".to_string()];
+    if o.release {
+        args.push("--release".into());
+    }
+    if let Some(b) = &o.bin {
+        args.push(format!("--bin={b}"));
+    }
+    if let Some(t) = &o.target {
+        args.push(format!("--target={t}"));
+    }
+    args.extend(o.cargo.iter().cloned());
+    let parsed = crate::front::parse_cargo_args(&args);
+    let run = crate::front::run_cargo(&parsed, crate::front::Kind::Codegen, true);
+    if run.code != 0 {
+        return Err(run.code);
+    }
+    let exes = built_executables(&run.stdout);
+    let pick = match &o.bin {
+        Some(b) => exes.iter().find(|(n, _)| n == b),
+        None => {
+            if exes.len() > 1 {
+                let names: Vec<&str> = exes.iter().map(|(n, _)| n.as_str()).collect();
+                eprintln!("forge size: several binaries ({}): measuring `{}` (choose with --bin)", names.join(", "), names[0]);
+            }
+            exes.first()
+        }
+    };
+    match pick {
+        Some((_, p)) => Ok(p.clone()),
+        None => {
+            eprintln!("forge size: the build made no executable (give a PATH, or --bin NAME)");
+            Err(1)
+        }
+    }
+}
+
+pub fn cmd(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        eprintln!(
+            "usage: forge size [PATH] [--release] [--bin NAME] [--target T] [--crates] [--sections]\n\
+             \x20                 [-n TOP] [--filter SUBSTR] [--diff BASELINE_OR_BIN] [--save-baseline FILE] [--json]\n\n\
+             Without PATH, builds the project's binary with `forge build` and measures it.\n\
+             Reads ELF (32/64-bit), Mach-O (64-bit), PE/COFF and WebAssembly files.\n\
+             \x20 --crates          code size by crate (instead of the largest functions)\n\
+             \x20 --sections        sections only\n\
+             \x20 -n TOP            rows of the function and crate tables (default 20; 0: all)\n\
+             \x20 --filter SUBSTR   functions and crates whose name contains SUBSTR\n\
+             \x20 --diff FILE       compare with a baseline (--save-baseline, --json) or another binary\n\
+             \x20 --save-baseline F write every section, crate and function to F (JSON)\n\
+             \x20 --json            machine-readable output"
+        );
+        return 0;
+    }
+    let o = match parse_opts(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("forge size: {e} (see forge size --help)");
+            return 2;
+        }
+    };
+    let path = match &o.path {
+        Some(p) => PathBuf::from(p),
+        None => match build(&o) {
+            Ok(p) => p,
+            Err(code) => return code,
+        },
+    };
+    let report = match analyze(&path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("forge size: {e}");
+            return 1;
+        }
+    };
+    if let Some(file) = &o.save_baseline {
+        let text = serde_json::to_string_pretty(&report.to_json(0)).unwrap_or_default();
+        if let Err(e) = std::fs::write(file, text + "\n") {
+            eprintln!("forge size: {file}: {e}");
+            return 1;
+        }
+        if !o.json {
+            eprintln!("forge size: baseline saved to {file}");
+        }
+    }
+    let filter = |r: Report| match &o.filter {
+        Some(f) => r.filtered(f),
+        None => r,
+    };
+    let view = View { sections: o.sections || !o.crates, crates: o.crates, functions: !o.crates && !o.sections, top: o.top };
+    let report = filter(report);
+    if let Some(base) = &o.diff {
+        let old = match load_baseline(base) {
+            Ok(r) => filter(r),
+            Err(e) => {
+                eprintln!("forge size: {e}");
+                return 1;
+            }
+        };
+        let d = diff(&old, &report);
+        if o.json {
+            println!("{}", serde_json::to_string_pretty(&d.to_json(o.top)).unwrap_or_default());
+        } else {
+            let view = View { crates: true, functions: !o.sections, ..view };
+            print!("{}", render_diff(&old, &report, &d, &view));
+        }
+        return 0;
+    }
+    if o.json {
+        println!("{}", serde_json::to_string_pretty(&report.to_json(o.top)).unwrap_or_default());
+    } else {
+        print!("{}", render(&report, &view));
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests;

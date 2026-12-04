@@ -3,7 +3,7 @@
 //! type-checked while the backend crates are being worked on).
 
 #[cfg(feature = "backend")]
-pub(crate) use forge::{CompileOptions, InlinePolicy, OptLevel, SystemAlloc, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, compile_module_hooked, ir};
+pub(crate) use forge::{CompileOptions, InlinePolicy, OptLevel, SystemAlloc, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, compile_module_hooked, ir, phase_times};
 
 /// Whether Forge has a backend for the LLVM-style `triple`.
 #[cfg(feature = "backend")]
@@ -72,6 +72,10 @@ mod stub {
 
     pub(crate) fn compile_module(_m: ir::Module, _o: &CompileOptions) -> Result<Vec<u8>, String> {
         Ok(Vec::new())
+    }
+
+    pub(crate) fn phase_times() -> (std::time::Duration, std::time::Duration) {
+        Default::default()
     }
 
     pub(crate) const DEFERRED_SYMBOL_PREFIX: &str = "__forge_deferred_native_code_";

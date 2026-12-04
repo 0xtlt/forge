@@ -198,7 +198,25 @@ forge store status                # size, units, space saved
 forge store gc [--older-than DAYS] [--max-size 5G] [--all]
 forge du                          # what ./target really costs on disk
 forge worktree seed [FROM]        # start a git worktree with the dependencies built in another
+forge size [PATH] [--crates]      # what takes the space in a binary (alias: bloat)
+forge timings [--html t.html]     # where a build's time goes: crates, phases, store hits
 ```
+
+**`forge size`** (alias `forge bloat`) reads ELF (32/64-bit), Mach-O, PE/COFF
+and WebAssembly files itself and demangles Rust symbols (legacy and v0):
+sections, the largest functions (`-n 20`), or code by crate (`--crates`).
+Without a path it builds the project's binary first (`--release`, `--bin`,
+`--target`). `--save-baseline base.json` keeps every section, crate and
+function; `--diff base.json` (or `--diff other-binary`) shows what grew and
+shrank (`+12.4 KiB`, `-48.2 KiB`). `--json` for scripts.
+
+**`forge timings`** runs `forge build` (arguments after `--` go to cargo)
+and times every rustc invocation: store hit or compile, the backend's
+phases (frontend, backend, opt, codegen, link), C/C++ objects from the
+native cache, CPU use and an estimated critical path. `--html PATH` writes
+a self-contained timeline; `--json` the data. The events go through
+`FORGE_TIMINGS_LOG`, which is not part of any store key: a timed build
+shares the store with the others.
 
 `forge`'s own flags: `--llvm` (compile with LLVM), `--no-store`,
 `--power auto|eco|max` (see "Power and CPU use"),

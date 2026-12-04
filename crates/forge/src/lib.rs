@@ -122,6 +122,21 @@ pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
     }
 }
 
+static OPT_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CODEGEN_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Time spent optimizing and generating code (instruction selection to
+/// object file) by the compilations of this process so far, summed over
+/// threads: the phases `forge timings` reports.
+pub fn phase_times() -> (std::time::Duration, std::time::Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (std::time::Duration::from_nanos(OPT_NANOS.load(Relaxed)), std::time::Duration::from_nanos(CODEGEN_NANOS.load(Relaxed)))
+}
+
+fn add_phase_time(counter: &std::sync::atomic::AtomicU64, since: std::time::Instant) {
+    counter.fetch_add(since.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Statistics of one [`compile_module_with_stats`] run.
 #[derive(Clone, Debug, Default)]
 pub struct CompileStats {
@@ -165,7 +180,9 @@ pub fn compile_module_hooked(
     if opts.verify {
         ir::verify::verify_module(&module).map_err(|e| Error(e.to_string()))?;
     }
+    let started = std::time::Instant::now();
     forge_opt::optimize_module_hooked_for_target(&mut module, opts.opt_level, after_inline, &opts.triple, opts.inline_policy);
+    add_phase_time(&OPT_NANOS, started);
     lap("optimize");
     if opts.verify {
         ir::verify::verify_module(&module).map_err(|e| Error(format!("after optimization: {e}")))?;
@@ -190,11 +207,13 @@ pub fn compile_module_hooked(
         forge_opt::inline::remove_dead_functions(&mut module);
     }
     lap("prepare");
+    let started = std::time::Instant::now();
     let (funcs, mut stats) = compile_functions(&*isa, &module, opts.threads)?;
     lap("codegen");
     let object_opts = forge_object::ObjectOptions { unwind_info: true, fold_identical: opts.opt_level != OptLevel::O0 };
     let obj = forge_object::write_object(isa.triple(), &module.decls, &funcs, &object_opts)
         .map_err(|e| Error(e.to_string()))?;
+    add_phase_time(&CODEGEN_NANOS, started);
     lap("object");
     stats.code_bytes = funcs.iter().map(|(_, f)| f.code.len()).sum();
     // The object is written: a large module and its code are freed on
@@ -244,7 +263,9 @@ pub fn compile_module_deferred_with_marker(
         ir::verify::verify_module(&module).map_err(|e| Error(e.to_string()))?;
     }
     let mut marker = Err("deferred module was not written".to_owned());
+    let started = std::time::Instant::now();
     forge_opt::optimize_module_early(&mut module, opts.opt_level, &mut |m| marker = after_inline(m));
+    add_phase_time(&OPT_NANOS, started);
     stub_object(&*isa, &marker.map_err(Error)?)
 }
 

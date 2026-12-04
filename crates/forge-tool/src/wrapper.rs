@@ -932,7 +932,9 @@ pub(super) fn tracks_env(name: &str) -> bool {
     // compiles does not depend on it).
     const NOT: &[&str] =
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
-          "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE"];
+          "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE",
+          // Where `forge timings` collects events: what is built does not depend on it.
+          crate::timings::ENV];
     (EXACT.contains(&name) || APPLE_TOOL_ENV.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))) && !NOT.contains(&name)
 }
 
@@ -1598,6 +1600,7 @@ fn session_log(ctx: &Ctx, kind: &str, inv: &Invocation, bytes: u64, ms: u64, det
 }
 
 fn session_line(ctx: &Ctx, kind: &str, crate_name: &str, bytes: u64, ms: u64, detail: &str) {
+    crate::timings::note(kind, detail);
     let Some(path) = &ctx.session else { return };
     if let Ok(mut f) = fs::File::options().create(!cfg!(windows)).append(true).open(path) {
         let _ = f.write_all(format!("{kind}\t{crate_name}\t{bytes}\t{ms}\t{detail}\n").as_bytes());
@@ -3200,7 +3203,15 @@ pub fn run(args: &[String]) -> i32 {
 
     let depinfo = inv.emit.contains(&"dep-info").then(|| inv.out_dir.join(format!("{}.d", inv.output_stem())));
     let apple = inv.target.map_or(cfg!(target_vendor = "apple"), |t| t.contains("-apple-"));
+    // `forge timings`: one line per unit, written when it is done.
+    let timed = crate::timings::enabled().then(|| {
+        let target = inv.target.map_or_else(|| ctx.host.clone(), str::to_string);
+        (crate::timings::now_us(), inv.crate_name.to_string(), target, inv.crate_types.join(","))
+    });
     let code = run_invocation(ctx, inv, compiler, rargs, expanded);
+    if let Some((start, name, target, types)) = timed {
+        crate::timings::record_unit(&name, &target, &types, start);
+    }
     if code == 0 && let Some(path) = depinfo {
         let mut deps = vec![("__FORGE_CONFIG_ID", std::env::var("__FORGE_CONFIG_ID").ok())];
         if apple {
@@ -3285,6 +3296,7 @@ fn record_config_dependencies(path: &Path, deps: &[(&str, Option<String>)]) -> i
 fn run_invocation(ctx: Ctx, inv: Invocation, compiler: &[String], rargs: &[String], expanded: &[String]) -> i32 {
     let marker = inv.uses_forge(&ctx).then(|| llvm_only_marker(&ctx, &inv));
     let uses_forge = marker.as_ref().is_some_and(|m| !m.exists());
+    crate::timings::note_backend(uses_forge);
     if let Some(m) = marker.as_ref().filter(|_| !uses_forge) {
         // An earlier build gave up on this unit: the front-end says so in
         // every build that has it, a program is not all Forge's code.
@@ -4795,6 +4807,7 @@ mod tests {
         b.f.paths.workspace = None;
         assert_ne!(a.key_in(&a.cmd, &a.root), b.key_in(&b.cmd, &b.root));
         assert!(!tracks_env("FORGE_RELOCATE_WORKSPACE") && !tracks_env("__FORGE_WORKSPACE_ROOT"));
+        assert!(!tracks_env(crate::timings::ENV));
     }
 
     #[test]

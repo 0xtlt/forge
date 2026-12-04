@@ -406,7 +406,7 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
     let store = Store::new(&root);
     for key in [&key.shared, &key.exact] {
         if let Some(stderr) = restore(&store, key, &output) {
-            log("cc-hit", &c.source);
+            log("cc-hit", &c.source, started);
             let _ = std::io::stderr().write_all(&stderr);
             return Some(0);
         }
@@ -417,7 +417,7 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
     let out = Command::new(compiler).args(args).stdin(Stdio::inherit()).output().ok()?;
     let _ = std::io::stdout().write_all(&out.stdout);
     let _ = std::io::stderr().write_all(&out.stderr);
-    log("cc-miss", &c.source);
+    log("cc-miss", &c.source, started);
     if !out.status.success() {
         use std::os::unix::process::ExitStatusExt;
         return Some(out.status.code().unwrap_or_else(|| 128 + out.status.signal().unwrap_or(1)) as u8);
@@ -468,9 +468,13 @@ fn save(store: &Store, key: &Key, prefixes: &[(String, &str)], output: &Path, st
     Some(())
 }
 
-fn log(kind: &str, source: &str) {
-    let Some(session) = std::env::var_os("__FORGE_SESSION") else { return };
+fn log(kind: &str, source: &str, started: SystemTime) {
     let name = Path::new(source).file_name().unwrap_or_default().to_string_lossy().replace(['\t', '\n'], " ");
+    if crate::timings::enabled() {
+        let start = started.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
+        crate::timings::record_native(&name, start, kind == "cc-hit");
+    }
+    let Some(session) = std::env::var_os("__FORGE_SESSION") else { return };
     if let Ok(mut f) = fs::File::options().append(true).create(true).open(session) {
         let _ = f.write_all(format!("{kind}\t{name}\t0\t0\t\n").as_bytes());
     }

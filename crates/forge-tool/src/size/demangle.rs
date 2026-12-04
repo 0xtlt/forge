@@ -1,0 +1,649 @@
+//! Rust symbol demangling (legacy `_ZN…E` and v0 `_R…`), and the crate a
+//! symbol belongs to: enough for `forge size` to name functions and group
+//! them, without a dependency.
+
+/// A demangled symbol: its readable name and the crate that defines it
+/// (`None`: not a Rust symbol).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Demangled {
+    pub name: String,
+    pub krate: Option<String>,
+}
+
+/// Demangles `sym` (with or without Mach-O's extra leading underscore). A
+/// symbol that is not Rust's comes back as it is, without a crate.
+pub fn demangle(sym: &str) -> Demangled {
+    // LLVM and linkers add suffixes: `.llvm.123`, `.cold`, `$got`...
+    let base = sym.split_once(".llvm.").map_or(sym, |(b, _)| b);
+    for prefix in ["_R", "__R"] {
+        if let Some(rest) = base.strip_prefix(prefix)
+            && rest.starts_with(|c: char| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && let Some(d) = v0(rest)
+        {
+            return d;
+        }
+    }
+    for prefix in ["_ZN", "__ZN"] {
+        if let Some(rest) = base.strip_prefix(prefix)
+            && let Some(name) = legacy(rest)
+        {
+            let krate = crate_of_legacy(&name);
+            return Demangled { name, krate };
+        }
+    }
+    Demangled { name: sym.to_string(), krate: None }
+}
+
+// ---------------------------------------------------------------- legacy
+
+fn legacy(mut s: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    loop {
+        if let Some(rest) = s.strip_prefix('E') {
+            // Anything after `E` but a `.suffix` is a C++ signature.
+            if !(rest.is_empty() || rest.starts_with('.') || rest.starts_with('$')) {
+                return None;
+            }
+            break;
+        }
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        let len: usize = s[..digits].parse().ok()?;
+        let ident = s.get(digits..digits + len)?;
+        s = &s[digits + len..];
+        parts.push(ident.to_string());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if parts.len() > 1 && is_legacy_hash(parts.last()?) {
+        parts.pop();
+    }
+    Some(parts.iter().map(|p| unescape_legacy(p)).collect::<Vec<_>>().join("::"))
+}
+
+fn is_legacy_hash(s: &str) -> bool {
+    s.len() == 17 && s.starts_with('h') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn unescape_legacy(ident: &str) -> String {
+    let ident = if ident.starts_with("_$") { &ident[1..] } else { ident };
+    let mut out = String::with_capacity(ident.len());
+    let mut rest = ident;
+    while let Some(c) = rest.chars().next() {
+        if c == '.' {
+            if rest.starts_with("..") {
+                out.push_str("::");
+                rest = &rest[2..];
+            } else {
+                out.push('.');
+                rest = &rest[1..];
+            }
+            continue;
+        }
+        if c == '$'
+            && let Some(end) = rest[1..].find('$')
+        {
+            let code = &rest[1..1 + end];
+            let rep = match code {
+                "SP" => Some('@'),
+                "BP" => Some('*'),
+                "RF" => Some('&'),
+                "LT" => Some('<'),
+                "GT" => Some('>'),
+                "LP" => Some('('),
+                "RP" => Some(')'),
+                "C" => Some(','),
+                _ => code.strip_prefix('u').and_then(|h| u32::from_str_radix(h, 16).ok()).and_then(char::from_u32),
+            };
+            if let Some(r) = rep {
+                out.push(r);
+                rest = &rest[2 + end..];
+                continue;
+            }
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+const STD_CRATES: &[&str] = &["std", "core", "alloc", "proc_macro", "test"];
+
+/// The crate of a legacy-demangled name. In `<A as B>::f`, A's crate, unless
+/// A is a standard or primitive type and B is someone else's trait.
+fn crate_of_legacy(name: &str) -> Option<String> {
+    if let Some(inner) = name.strip_prefix('<') {
+        let (ty, trait_) = split_as(inner);
+        let ty_crate = path_root(ty);
+        let tr_crate = trait_.and_then(path_root);
+        return match (ty_crate, tr_crate) {
+            (Some(t), Some(tr)) if STD_CRATES.contains(&t.as_str()) && !STD_CRATES.contains(&tr.as_str()) => Some(tr),
+            (Some(t), _) => Some(t),
+            (None, tr) => tr,
+        };
+    }
+    path_root(name)
+}
+
+/// `A as B>::rest` → (`A`, `B`), at the outer nesting level.
+fn split_as(s: &str) -> (&str, Option<&str>) {
+    let mut depth = 0i32;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' if depth == 0 => return (&s[..i], None),
+            b'>' | b')' | b']' => depth -= 1,
+            b' ' if depth == 0 && s[i..].starts_with(" as ") => {
+                let rest = &s[i + 4..];
+                let mut d = 0i32;
+                let end = rest
+                    .char_indices()
+                    .find(|&(_, c)| {
+                        match c {
+                            '<' | '(' | '[' => d += 1,
+                            '>' if d == 0 => return true,
+                            '>' | ')' | ']' => d -= 1,
+                            _ => {}
+                        }
+                        false
+                    })
+                    .map_or(rest.len(), |(j, _)| j);
+                return (&s[..i], Some(&rest[..end]));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (s, None)
+}
+
+fn path_root(path: &str) -> Option<String> {
+    let first = path.split("::").next()?;
+    let first = first.split('<').next()?;
+    (!first.is_empty() && first.chars().all(|c| c.is_alphanumeric() || c == '_') && !first.starts_with(|c: char| c.is_ascii_digit()))
+        .then(|| first.to_string())
+}
+
+// -------------------------------------------------------------------- v0
+
+/// Demangles the part of a v0 symbol after `_R`.
+fn v0(s: &str) -> Option<Demangled> {
+    let mut p = V0 { s: s.as_bytes(), pos: 0, out: String::new(), krate: None, depth: 0 };
+    // An encoding version (decimal) precedes the path when not 0.
+    if p.peek()?.is_ascii_digit() {
+        return None;
+    }
+    p.path(true)?;
+    // An instantiating crate may follow; it is not printed.
+    Some(Demangled { name: p.out, krate: p.krate })
+}
+
+struct V0<'a> {
+    s: &'a [u8],
+    pos: usize,
+    out: String,
+    krate: Option<String>,
+    depth: u32,
+}
+
+impl V0<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<u8> {
+        let c = self.peek()?;
+        self.pos += 1;
+        Some(c)
+    }
+
+    fn eat(&mut self, c: u8) -> bool {
+        if self.peek() == Some(c) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn base62(&mut self) -> Option<u64> {
+        if self.eat(b'_') {
+            return Some(0);
+        }
+        let mut x: u64 = 0;
+        loop {
+            let c = self.next()?;
+            if c == b'_' {
+                return x.checked_add(1);
+            }
+            let d = match c {
+                b'0'..=b'9' => c - b'0',
+                b'a'..=b'z' => 10 + c - b'a',
+                b'A'..=b'Z' => 36 + c - b'A',
+                _ => return None,
+            };
+            x = x.checked_mul(62)?.checked_add(d as u64)?;
+        }
+    }
+
+    fn opt_base62(&mut self, tag: u8) -> Option<u64> {
+        if self.eat(tag) { self.base62().and_then(|x| x.checked_add(1)) } else { Some(0) }
+    }
+
+    fn decimal(&mut self) -> Option<usize> {
+        let start = self.pos;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        std::str::from_utf8(&self.s[start..self.pos]).ok()?.parse().ok()
+    }
+
+    fn ident(&mut self) -> Option<(String, u64)> {
+        let dis = self.opt_base62(b's')?;
+        let name = self.undisambiguated_ident()?;
+        Some((name, dis))
+    }
+
+    fn undisambiguated_ident(&mut self) -> Option<String> {
+        let puny = self.eat(b'u');
+        let len = self.decimal()?;
+        self.eat(b'_');
+        let bytes = self.s.get(self.pos..self.pos + len)?;
+        self.pos += len;
+        let text = std::str::from_utf8(bytes).ok()?;
+        Some(if puny { format!("{{punycode:{text}}}") } else { text.to_string() })
+    }
+
+    fn enter(&mut self) -> Option<()> {
+        self.depth += 1;
+        (self.depth < 200).then_some(())
+    }
+
+    fn backref<F: FnOnce(&mut Self) -> Option<()>>(&mut self, f: F) -> Option<()> {
+        let target = self.base62()? as usize;
+        // The position counts from the start of the symbol, after `_R`.
+        if target >= self.pos {
+            return None;
+        }
+        let saved = self.pos;
+        self.pos = target;
+        self.enter()?;
+        let r = f(self);
+        self.depth -= 1;
+        self.pos = saved;
+        r
+    }
+
+    fn path(&mut self, top: bool) -> Option<()> {
+        self.enter()?;
+        let tag = self.next()?;
+        match tag {
+            b'C' => {
+                let (name, _) = self.ident()?;
+                if self.krate.is_none() {
+                    self.krate = Some(name.clone());
+                }
+                self.out.push_str(&name);
+            }
+            b'M' => {
+                self.impl_path()?;
+                self.out.push('<');
+                self.ty()?;
+                self.out.push('>');
+            }
+            b'X' => {
+                self.impl_path()?;
+                self.out.push('<');
+                self.ty()?;
+                self.out.push_str(" as ");
+                self.path(false)?;
+                self.out.push('>');
+            }
+            b'Y' => {
+                self.out.push('<');
+                self.ty()?;
+                self.out.push_str(" as ");
+                self.path(false)?;
+                self.out.push('>');
+            }
+            b'N' => {
+                let ns = self.next()?;
+                self.path(false)?;
+                let (name, dis) = self.ident()?;
+                match ns {
+                    b'C' => self.out.push_str(&format!("::{{closure#{dis}}}")),
+                    b'S' => {
+                        self.out.push_str("::{shim");
+                        if !name.is_empty() {
+                            self.out.push(':');
+                            self.out.push_str(&name);
+                        }
+                        self.out.push_str(&format!("#{dis}}}"));
+                    }
+                    b'A'..=b'Z' => self.out.push_str(&format!("::{{{}:{name}#{dis}}}", ns as char)),
+                    _ => {
+                        if !name.is_empty() {
+                            self.out.push_str("::");
+                            self.out.push_str(&name);
+                        }
+                    }
+                }
+            }
+            b'I' => {
+                self.path(false)?;
+                // Generic arguments of a value path take a turbofish.
+                if top {
+                    self.out.push_str("::");
+                }
+                self.out.push('<');
+                let mut first = true;
+                while !self.eat(b'E') {
+                    if !first {
+                        self.out.push_str(", ");
+                    }
+                    first = false;
+                    self.generic_arg()?;
+                }
+                self.out.push('>');
+            }
+            b'B' => self.backref(|p| p.path(top))?,
+            _ => return None,
+        }
+        self.depth -= 1;
+        Some(())
+    }
+
+    fn impl_path(&mut self) -> Option<()> {
+        // The impl's own path is not printed; its crate is the symbol's.
+        self.opt_base62(b's')?;
+        let saved = std::mem::take(&mut self.out);
+        let r = self.path(false);
+        self.out = saved;
+        r
+    }
+
+    fn generic_arg(&mut self) -> Option<()> {
+        if self.eat(b'L') {
+            let l = self.base62()?;
+            self.lifetime(l);
+            Some(())
+        } else if self.eat(b'K') {
+            self.konst()
+        } else {
+            self.ty()
+        }
+    }
+
+    fn lifetime(&mut self, l: u64) {
+        self.out.push_str(if l == 0 { "'_" } else { "'a" });
+    }
+
+    fn basic(c: u8) -> Option<&'static str> {
+        Some(match c {
+            b'a' => "i8",
+            b'b' => "bool",
+            b'c' => "char",
+            b'd' => "f64",
+            b'e' => "str",
+            b'f' => "f32",
+            b'h' => "u8",
+            b'i' => "isize",
+            b'j' => "usize",
+            b'l' => "i32",
+            b'm' => "u32",
+            b'n' => "i128",
+            b'o' => "u128",
+            b's' => "i16",
+            b't' => "u16",
+            b'u' => "()",
+            b'v' => "...",
+            b'x' => "i64",
+            b'y' => "u64",
+            b'z' => "!",
+            b'p' => "_",
+            _ => return None,
+        })
+    }
+
+    fn ty(&mut self) -> Option<()> {
+        self.enter()?;
+        let c = self.peek()?;
+        if let Some(b) = Self::basic(c) {
+            self.pos += 1;
+            self.out.push_str(b);
+            self.depth -= 1;
+            return Some(());
+        }
+        self.pos += 1;
+        match c {
+            b'R' | b'Q' => {
+                self.out.push('&');
+                if self.eat(b'L') {
+                    let l = self.base62()?;
+                    if l != 0 {
+                        self.lifetime(l);
+                        self.out.push(' ');
+                    }
+                }
+                if c == b'Q' {
+                    self.out.push_str("mut ");
+                }
+                self.ty()?;
+            }
+            b'P' => {
+                self.out.push_str("*const ");
+                self.ty()?;
+            }
+            b'O' => {
+                self.out.push_str("*mut ");
+                self.ty()?;
+            }
+            b'A' => {
+                self.out.push('[');
+                self.ty()?;
+                self.out.push_str("; ");
+                self.konst()?;
+                self.out.push(']');
+            }
+            b'S' => {
+                self.out.push('[');
+                self.ty()?;
+                self.out.push(']');
+            }
+            b'T' => {
+                self.out.push('(');
+                let mut n = 0;
+                while !self.eat(b'E') {
+                    if n > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.ty()?;
+                    n += 1;
+                }
+                if n == 1 {
+                    self.out.push(',');
+                }
+                self.out.push(')');
+            }
+            b'F' => {
+                self.opt_base62(b'G')?;
+                if self.eat(b'U') {
+                    self.out.push_str("unsafe ");
+                }
+                if self.eat(b'K') {
+                    if self.eat(b'C') {
+                        self.out.push_str("extern \"C\" ");
+                    } else {
+                        let abi = self.undisambiguated_ident()?;
+                        self.out.push_str(&format!("extern \"{}\" ", abi.replace('_', "-")));
+                    }
+                }
+                self.out.push_str("fn(");
+                let mut n = 0;
+                while !self.eat(b'E') {
+                    if n > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.ty()?;
+                    n += 1;
+                }
+                self.out.push(')');
+                if self.peek() == Some(b'u') {
+                    self.pos += 1;
+                } else {
+                    self.out.push_str(" -> ");
+                    self.ty()?;
+                }
+            }
+            b'D' => {
+                self.out.push_str("dyn ");
+                self.opt_base62(b'G')?;
+                let mut n = 0;
+                while !self.eat(b'E') {
+                    if n > 0 {
+                        self.out.push_str(" + ");
+                    }
+                    self.dyn_trait()?;
+                    n += 1;
+                }
+                // The object lifetime bound.
+                if !self.eat(b'L') {
+                    return None;
+                }
+                self.base62()?;
+            }
+            b'B' => self.backref(|p| p.ty())?,
+            _ => {
+                // A named type: a path.
+                self.pos -= 1;
+                self.path(false)?;
+            }
+        }
+        self.depth -= 1;
+        Some(())
+    }
+
+    fn dyn_trait(&mut self) -> Option<()> {
+        self.path(false)?;
+        let mut first = true;
+        while self.eat(b'p') {
+            // Associated type bindings: `Trait<Item = T>`.
+            if first && self.out.ends_with('>') {
+                self.out.pop();
+                self.out.push_str(", ");
+            } else if first {
+                self.out.push('<');
+            } else {
+                self.out.push_str(", ");
+            }
+            first = false;
+            let name = self.undisambiguated_ident()?;
+            self.out.push_str(&name);
+            self.out.push_str(" = ");
+            self.ty()?;
+        }
+        if !first {
+            self.out.push('>');
+        }
+        Some(())
+    }
+
+    fn konst(&mut self) -> Option<()> {
+        self.enter()?;
+        let c = self.next()?;
+        match c {
+            b'p' => self.out.push('_'),
+            b'B' => self.backref(|p| p.konst())?,
+            b'a' | b'h' | b'i' | b'j' | b'l' | b'm' | b'n' | b'o' | b's' | b't' | b'x' | b'y' | b'b' | b'c' => {
+                let neg = self.eat(b'n');
+                let start = self.pos;
+                while self.peek().is_some_and(|d| d.is_ascii_hexdigit()) {
+                    self.pos += 1;
+                }
+                let hex = std::str::from_utf8(&self.s[start..self.pos]).ok()?;
+                if !self.eat(b'_') {
+                    return None;
+                }
+                let v = if hex.is_empty() { 0 } else { u128::from_str_radix(hex, 16).ok()? };
+                match c {
+                    b'b' => self.out.push_str(if v == 0 { "false" } else { "true" }),
+                    b'c' => self.out.push_str(&format!("{:?}", char::from_u32(v as u32)?)),
+                    _ => {
+                        if neg {
+                            self.out.push('-');
+                        }
+                        self.out.push_str(&v.to_string());
+                    }
+                }
+            }
+            _ => return None,
+        }
+        self.depth -= 1;
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[track_caller]
+    fn check(sym: &str, name: &str, krate: Option<&str>) {
+        let d = demangle(sym);
+        assert_eq!(d.name, name, "{sym}");
+        assert_eq!(d.krate.as_deref(), krate, "{sym}");
+    }
+
+    #[test]
+    fn legacy_symbols() {
+        check("_ZN4core3fmt5write17h0123456789abcdefE", "core::fmt::write", Some("core"));
+        check("__ZN3std2rt10lang_start17h0123456789abcdefE", "std::rt::lang_start", Some("std"));
+        check(
+            "_ZN70_$LT$alloc..vec..Vec$LT$T$C$A$GT$$u20$as$u20$core..ops..drop..Drop$GT$4drop17h1111111111111111E",
+            "<alloc::vec::Vec<T,A> as core::ops::drop::Drop>::drop",
+            Some("alloc"),
+        );
+        // A standard type, with the trait of another crate: that crate's.
+        check(
+            "_ZN58_$LT$alloc..string..String$u20$as$u20$serde..Serialize$GT$9serialize17h2222222222222222E",
+            "<alloc::string::String as serde::Serialize>::serialize",
+            Some("serde"),
+        );
+        check("_ZN42_$LT$$RF$T$u20$as$u20$core..fmt..Debug$GT$3fmt17h3333333333333333E", "<&T as core::fmt::Debug>::fmt", Some("core"));
+        check("_ZN6my_app4main17h0123456789abcdefE.llvm.12345", "my_app::main", Some("my_app"));
+        check("_ZN3foo3bar17h0123456789abcdefE", "foo::bar", Some("foo"));
+        // C++ (a signature after `E`) and C stay as they are.
+        check("_ZN3foo3barEv", "_ZN3foo3barEv", None);
+        check("malloc", "malloc", None);
+        check("_main", "_main", None);
+    }
+
+    #[test]
+    fn v0_symbols() {
+        // From the v0 RFC and rustc's tests.
+        check("_RNvCs1234_7mycrate3foo", "mycrate::foo", Some("mycrate"));
+        check("_RNvNtCs1234_7mycrate3bar3baz", "mycrate::bar::baz", Some("mycrate"));
+        check("__RNvCsdjJBDNaxZG_6my_app4main", "my_app::main", Some("my_app"));
+        check("_RNCNvCs1234_7mycrate3foo0", "mycrate::foo::{closure#0}", Some("mycrate"));
+        check("_RNCNvCs1234_7mycrate3foos_0", "mycrate::foo::{closure#1}", Some("mycrate"));
+        // Generic function: `mycrate::foo::<u8, &str>`.
+        check("_RINvCs1234_7mycrate3foohReE", "mycrate::foo::<u8, &str>", Some("mycrate"));
+        // Inherent impl: `<mycrate::Foo>::new`, with the impl in mycrate.
+        check("_RNvMs_Cs1234_7mycrateNtB4_3Foo3new", "<mycrate::Foo>::new", Some("mycrate"));
+        // Trait impl in crate `app`: `<u32 as core::fmt::Debug>::fmt`.
+        check("_RNvXCs1234_3appmNtNtCs5678_4core3fmt5Debug3fmt", "<u32 as core::fmt::Debug>::fmt", Some("app"));
+        // Tuples, slices, arrays and function pointers.
+        check("_RINvCs1234_1a1fTlmEE", "a::f::<(i32, u32)>", Some("a"));
+        check("_RINvCs1234_1a1fShE", "a::f::<[u8]>", Some("a"));
+        check("_RINvCs1234_1a1fAhj4_E", "a::f::<[u8; 4]>", Some("a"));
+        check("_RINvCs1234_1a1fFlEuE", "a::f::<fn(i32)>", Some("a"));
+        check("_RINvCs1234_1a1fFKCEmE", "a::f::<extern \"C\" fn() -> u32>", Some("a"));
+        // A truncated symbol stays mangled.
+        check("_RNvCs1234_7mycra", "_RNvCs1234_7mycra", None);
+    }
+}
