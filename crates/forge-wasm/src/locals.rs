@@ -162,38 +162,54 @@ pub(crate) fn compact(
     let kept: Vec<usize> = (0..ops.len()).filter(|&k| matches!(actions[k], Action::Keep | Action::Tee)).collect();
     let color = assign(ops, &kept, ctl, targets, np, types).unwrap_or_else(|| (0..total as u32).collect());
 
-    // After colouring, `local.get $c; local.set $c` is no copy at all, and
-    // `local.set $c; local.get $c` is a `local.tee $c`.
-    for i in 1..kept.len() {
-        let (a, b) = (kept[i - 1], kept[i]);
-        if !matches!(actions[a], Action::Keep | Action::Tee) || !matches!(actions[b], Action::Keep | Action::Tee) {
+    // After colouring, `local.get $c; local.set $c` is no copy at all,
+    // `local.set $c; local.get $c` is a `local.tee $c`, and `local.tee $c;
+    // local.set $c` drops the redundant `tee`. Track the last surviving op and
+    // the end offset of the contiguous run (including removed ops) so chained
+    // `set; get; set` folds cleanly into a single `set`.
+    let mut prev: Option<(usize, u32)> = None;
+    for &b in &kept {
+        if !matches!(actions[b], Action::Keep | Action::Tee) {
+            prev = None;
             continue;
         }
-        let (x, y) = (ops[a], ops[b]);
-        if x.off + x.len() != y.off || color[x.idx as usize] != color[y.idx as usize] {
-            continue;
-        }
-        let a_tee = x.kind == LocalOpKind::Tee || actions[a] == Action::Tee;
-        let b_tee = y.kind == LocalOpKind::Tee || actions[b] == Action::Tee;
-        if a_tee && y.kind != LocalOpKind::Get {
-            // `local.tee $c; local.set $c` (or `tee`): the second write
-            // stores the same value.
-            actions[a] = Action::Remove;
-            removed += 1;
-        } else if x.kind == LocalOpKind::Get && y.kind != LocalOpKind::Get {
-            // The value read is written back where it was: a `tee` goes,
-            // a `set` goes with the read.
-            actions[b] = Action::Remove;
-            removed += 1;
-            if !b_tee {
+        let y = ops[b];
+        if let Some((a, prev_end)) = prev
+            && prev_end == y.off
+            && color[ops[a].idx as usize] == color[y.idx as usize]
+        {
+            let x = ops[a];
+            let a_tee = x.kind == LocalOpKind::Tee || actions[a] == Action::Tee;
+            let b_tee = y.kind == LocalOpKind::Tee || actions[b] == Action::Tee;
+            if a_tee && y.kind != LocalOpKind::Get {
+                // `local.tee $c; local.set $c` (or `tee`): the second write
+                // stores the same value.
                 actions[a] = Action::Remove;
                 removed += 1;
+                prev = Some((b, y.off + y.len()));
+                continue;
+            } else if x.kind == LocalOpKind::Get && y.kind != LocalOpKind::Get {
+                // The value read is written back where it was: a `tee` goes,
+                // a `set` goes with the read.
+                actions[b] = Action::Remove;
+                removed += 1;
+                if !b_tee {
+                    actions[a] = Action::Remove;
+                    removed += 1;
+                    prev = None;
+                } else {
+                    prev = Some((a, y.off + y.len()));
+                }
+                continue;
+            } else if x.kind == LocalOpKind::Set && !a_tee && y.kind == LocalOpKind::Get {
+                actions[a] = Action::Tee;
+                actions[b] = Action::Remove;
+                removed += 1;
+                prev = Some((a, y.off + y.len()));
+                continue;
             }
-        } else if x.kind == LocalOpKind::Set && !a_tee && y.kind == LocalOpKind::Get {
-            actions[a] = Action::Tee;
-            actions[b] = Action::Remove;
-            removed += 1;
         }
+        prev = Some((b, y.off + y.len()));
     }
 
     const TYPES: [ValType; 5] = [ValType::I32, ValType::I64, ValType::F32, ValType::F64, ValType::V128];

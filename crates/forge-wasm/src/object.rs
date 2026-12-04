@@ -158,6 +158,7 @@ pub fn write(
     let mut uses_stack_pointer = false;
     let mut uses_indirect_table = false;
     let mut uses_simd = false;
+    let mut uses_umulhi64 = false;
     let mut ref_funcs: Vec<FuncId> = Vec::new();
     let mut ref_funcs_seen: FxHashMap<FuncId, ()> = FxHashMap::default();
     let mut ref_libcalls: Vec<LibCall> = Vec::new();
@@ -211,6 +212,7 @@ pub fn write(
                 RelocTarget::WasmStackPointer => uses_stack_pointer = true,
                 RelocTarget::WasmIndirectTable => uses_indirect_table = true,
                 RelocTarget::WasmType(_) => {}
+                RelocTarget::WasmUmulhi64 => uses_umulhi64 = true,
             }
         }
     }
@@ -306,6 +308,16 @@ pub fn write(
         defined_func_types.push(tidx);
         thunk_wasm_idx.push(num_imported_funcs + (funcs.len() + t) as u32);
     }
+    let umulhi_wasm_idx: Option<u32> = if uses_umulhi64 {
+        let tidx = intern_type(WasmFuncType {
+            params: vec![ValType::I64, ValType::I64],
+            results: vec![ValType::I64],
+        });
+        defined_func_types.push(tidx);
+        Some(num_imported_funcs + (funcs.len() + thunks.len()) as u32)
+    } else {
+        None
+    };
 
     // 4. Layout Data segments (virtual offsets inside object) & build segment info.
     let mut segs: Vec<SegInfo> = Vec::with_capacity(defined_datas.len());
@@ -375,6 +387,15 @@ pub fn write(
             name: Some(format!("{}.sret", decls.func(fid).name)),
         });
     }
+    let umulhi_sym_idx: Option<u32> = umulhi_wasm_idx.map(|widx| {
+        let sidx = syms.len() as u32;
+        syms.push(SymEntry::Func {
+            flags: WASM_SYM_BINDING_LOCAL,
+            wasm_index: widx,
+            name: Some("__forge_umulhi64".into()),
+        });
+        sidx
+    });
     // Imported functions (from decls.funcs).
     for &fid in &ref_funcs {
         if func_sym_idx.contains_key(&fid) {
@@ -541,7 +562,7 @@ pub fn write(
     let mut code_payload = Vec::new();
     let mut code_relocs: Vec<WasmReloc> = Vec::new();
     if !funcs.is_empty() {
-        uleb32(&mut code_payload, (funcs.len() + thunks.len()) as u32);
+        uleb32(&mut code_payload, (funcs.len() + thunks.len() + usize::from(umulhi_wasm_idx.is_some())) as u32);
         for &(_, cf) in &funcs {
             uleb32(&mut code_payload, cf.code.len() as u32);
             let body_base = code_payload.len();
@@ -567,6 +588,12 @@ pub fn write(
                                 } else {
                                     (libcall_sym_idx[&lc], libcall_wasm_idx[&lc])
                                 }
+                            }
+                            RelocTarget::WasmUmulhi64 => {
+                                (
+                                    umulhi_sym_idx.ok_or_else(|| "missing __forge_umulhi64 symbol".to_string())?,
+                                    umulhi_wasm_idx.ok_or_else(|| "missing __forge_umulhi64 index".to_string())?,
+                                )
                             }
                             other => return Err(format!("unexpected func reloc target {other:?}")),
                         };
@@ -662,6 +689,11 @@ pub fn write(
         code_payload.extend_from_slice(&body);
         patch_uleb32_padded5(&mut code_payload, abs_off, func_wasm_idx[&fid]);
         code_relocs.push(WasmReloc { kind: R_WASM_FUNCTION_INDEX_LEB, offset: abs_off as u32, index: func_sym_idx[&fid], addend: None });
+    }
+    if umulhi_wasm_idx.is_some() {
+        let body = umulhi64_helper();
+        uleb32(&mut code_payload, body.len() as u32);
+        code_payload.extend_from_slice(&body);
     }
     code_relocs.sort_by_key(|r| r.offset);
 
@@ -928,6 +960,45 @@ fn sret_thunk(decl: &forge_ir::FuncDecl) -> Result<(Vec<u8>, usize), String> {
     }
     body.push(op::END);
     Ok((body, call_at))
+}
+
+/// Object-local unsigned 64x64->high64 multiply helper: `(a: i64, b: i64) -> i64`.
+fn umulhi64_helper() -> Vec<u8> {
+    use crate::encode::sleb64;
+    let mut b = Vec::with_capacity(96);
+    // 1 local run: 6 x i64 (2=al, 3=ah, 4=bl, 5=bh, 6=p1, 7=p2)
+    b.extend_from_slice(&[1, 6, ValType::I64 as u8]);
+    let emit_const = |b: &mut Vec<u8>, v: i64| {
+        b.push(op::I64_CONST);
+        sleb64(b, v);
+    };
+    // al = a & 0xffffffff; ah = a >>u 32
+    b.extend_from_slice(&[op::LOCAL_GET, 0]);
+    emit_const(&mut b, 0xFFFF_FFFF);
+    b.extend_from_slice(&[op::I64_AND, op::LOCAL_SET, 2]);
+    b.extend_from_slice(&[op::LOCAL_GET, 0, op::I64_CONST, 32, op::I64_SHR_U, op::LOCAL_SET, 3]);
+    // bl = b & 0xffffffff; bh = b >>u 32
+    b.extend_from_slice(&[op::LOCAL_GET, 1]);
+    emit_const(&mut b, 0xFFFF_FFFF);
+    b.extend_from_slice(&[op::I64_AND, op::LOCAL_SET, 4]);
+    b.extend_from_slice(&[op::LOCAL_GET, 1, op::I64_CONST, 32, op::I64_SHR_U, op::LOCAL_SET, 5]);
+    // p1 = al * bh; p2 = ah * bl
+    b.extend_from_slice(&[op::LOCAL_GET, 2, op::LOCAL_GET, 5, op::I64_MUL, op::LOCAL_SET, 6]);
+    b.extend_from_slice(&[op::LOCAL_GET, 3, op::LOCAL_GET, 4, op::I64_MUL, op::LOCAL_SET, 7]);
+    // (ah * bh) + (p1 >>u 32) + (p2 >>u 32)
+    b.extend_from_slice(&[op::LOCAL_GET, 3, op::LOCAL_GET, 5, op::I64_MUL]);
+    b.extend_from_slice(&[op::LOCAL_GET, 6, op::I64_CONST, 32, op::I64_SHR_U, op::I64_ADD]);
+    b.extend_from_slice(&[op::LOCAL_GET, 7, op::I64_CONST, 32, op::I64_SHR_U, op::I64_ADD]);
+    // + ((((al * bl) >>u 32) + (p1 & 0xffffffff) + (p2 & 0xffffffff)) >>u 32)
+    b.extend_from_slice(&[op::LOCAL_GET, 2, op::LOCAL_GET, 4, op::I64_MUL, op::I64_CONST, 32, op::I64_SHR_U]);
+    b.extend_from_slice(&[op::LOCAL_GET, 6]);
+    emit_const(&mut b, 0xFFFF_FFFF);
+    b.extend_from_slice(&[op::I64_AND, op::I64_ADD]);
+    b.extend_from_slice(&[op::LOCAL_GET, 7]);
+    emit_const(&mut b, 0xFFFF_FFFF);
+    b.extend_from_slice(&[op::I64_AND, op::I64_ADD]);
+    b.extend_from_slice(&[op::I64_CONST, 32, op::I64_SHR_U, op::I64_ADD, op::END]);
+    b
 }
 
 fn encode_reloc_section(target_sec_idx: u32, relocs: &[WasmReloc]) -> Vec<u8> {

@@ -4297,76 +4297,20 @@ impl<'a> LowerCx<'a> {
         Ok(())
     }
 
-    /// Computes high 64 bits of 64x64->128 product into `dst` (using scratch_i64 0..=5).
+    /// Computes high 64 bits of 64x64->128 product into `dst` via the
+    /// object-local `__forge_umulhi64` helper (saving ~150 bytes per call site).
     fn emit_mulhi64(&mut self, a: u32, b: u32, dst: u32, signed: bool) {
-        let al = self.scratch_i64(0);
-        let ah = self.scratch_i64(1);
-        let bl = self.scratch_i64(2);
-        let bh = self.scratch_i64(3);
-        let p1 = self.scratch_i64(4);
-        let p2 = self.scratch_i64(5);
-
-        // al = a & 0xffffffff; ah = a >>u 32
         self.emit_local_get(a);
-        self.emit_i64_const(0xFFFF_FFFF);
-        self.emit_op(op::I64_AND);
-        self.emit_local_set(al);
-        self.emit_local_get(a);
-        self.emit_i64_const(32);
-        self.emit_op(op::I64_SHR_U);
-        self.emit_local_set(ah);
-
-        // bl = b & 0xffffffff; bh = b >>u 32
         self.emit_local_get(b);
-        self.emit_i64_const(0xFFFF_FFFF);
-        self.emit_op(op::I64_AND);
-        self.emit_local_set(bl);
-        self.emit_local_get(b);
-        self.emit_i64_const(32);
-        self.emit_op(op::I64_SHR_U);
-        self.emit_local_set(bh);
-
-        // p1 = al * bh; p2 = ah * bl
-        self.emit_local_get(al);
-        self.emit_local_get(bh);
-        self.emit_op(op::I64_MUL);
-        self.emit_local_set(p1);
-        self.emit_local_get(ah);
-        self.emit_local_get(bl);
-        self.emit_op(op::I64_MUL);
-        self.emit_local_set(p2);
-
-        // mid = ((al * bl) >>u 32) + (p1 & 0xffffffff) + (p2 & 0xffffffff)
-        // umulhi = (ah * bh) + (p1 >>u 32) + (p2 >>u 32) + (mid >>u 32)
-        self.emit_local_get(ah);
-        self.emit_local_get(bh);
-        self.emit_op(op::I64_MUL);
-        self.emit_local_get(p1);
-        self.emit_i64_const(32);
-        self.emit_op(op::I64_SHR_U);
-        self.emit_op(op::I64_ADD);
-        self.emit_local_get(p2);
-        self.emit_i64_const(32);
-        self.emit_op(op::I64_SHR_U);
-        self.emit_op(op::I64_ADD);
-
-        // mid >>u 32
-        self.emit_local_get(al);
-        self.emit_local_get(bl);
-        self.emit_op(op::I64_MUL);
-        self.emit_i64_const(32);
-        self.emit_op(op::I64_SHR_U);
-        self.emit_local_get(p1);
-        self.emit_i64_const(0xFFFF_FFFF);
-        self.emit_op(op::I64_AND);
-        self.emit_op(op::I64_ADD);
-        self.emit_local_get(p2);
-        self.emit_i64_const(0xFFFF_FFFF);
-        self.emit_op(op::I64_AND);
-        self.emit_op(op::I64_ADD);
-        self.emit_i64_const(32);
-        self.emit_op(op::I64_SHR_U);
-        self.emit_op(op::I64_ADD);
+        self.emit_op(op::CALL);
+        let reloc_off = self.code.len() as u32;
+        uleb32_padded5(&mut self.code, 0);
+        self.relocs.push(Reloc {
+            offset: reloc_off,
+            kind: RelocKind::WasmFunctionIndexLeb,
+            target: RelocTarget::WasmUmulhi64,
+            addend: 0,
+        });
 
         if signed {
             // smulhi = umulhi - ((a >>s 63) & b) - ((b >>s 63) & a)

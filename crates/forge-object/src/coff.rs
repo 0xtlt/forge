@@ -88,7 +88,7 @@ fn retention_groups(
                         independent[nf + dcanon[d.index()] as usize] = true;
                     }
                 }
-                RelocTarget::WasmStackPointer | RelocTarget::WasmIndirectTable | RelocTarget::WasmType(_) => {}
+                RelocTarget::WasmStackPointer | RelocTarget::WasmIndirectTable | RelocTarget::WasmType(_) | RelocTarget::WasmUmulhi64 => {}
             }
         }
     }

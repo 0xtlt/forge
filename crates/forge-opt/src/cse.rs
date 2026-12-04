@@ -2383,6 +2383,49 @@ fn process_block(
             {
                 st.set_fact(f.first_result(inst), true, b);
             }
+            // A narrow truncation of a wide value still live in `mem` (e.g.
+            // `trunc.i8 (load.i64 p)` after an earlier `v = load.i8 p`, or
+            // `trunc (ushr wide, k*8)`) equals any live narrow fact for those
+            // exact bytes (little-endian). Reusing the earlier value lets
+            // downstream branch/switch pruning see they are the same tag.
+            if !mem.is_empty()
+                && let InstData::Unary { op: UnaryOp::Trunc, ty, arg } = d
+                && ty.is_int()
+                && ty.bits() <= 64
+            {
+                let (wide, byte_off) = match f.value_inst_data(arg) {
+                    Some(&InstData::Binary { op: BinaryOp::Ushr, args: [x, sh] })
+                        if iconst_of(f, sh).is_some_and(|(_, k)| k % 8 == 0 && k / 8 < 8) =>
+                    {
+                        (f.resolve(x), (iconst_of(f, sh).unwrap().1 / 8) as i64)
+                    }
+                    _ => (arg, 0),
+                };
+                let nsz = ty.bytes() as u64;
+                if let Some(mw) = mem.iter().rev().find(|m| {
+                    m.val == wide && m.loc.size <= 8 && (byte_off as u64) + nsz <= m.loc.size
+                }) {
+                    let want_off = mw.loc.off.wrapping_add(byte_off);
+                    let want_base = mw.loc.base;
+                    if let Some(mn) = mem.iter().rev().find(|m| {
+                        m.loc.base == want_base
+                            && m.loc.off == want_off
+                            && m.loc.size == nsz
+                            && f.value_type(m.val) == ty
+                    }) {
+                        ensure_out!(idx);
+                        let r = f.first_result(inst);
+                        let v = mn.val;
+                        f.replace_uses(r, v);
+                        *alias_bloom |= 1u64 << (r.0 & 63);
+                        if !*has_const_alias && const_of(f, v).is_some() {
+                            *has_const_alias = true;
+                        }
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
             let mut key = d;
             if normalize(&mut key) {
                 f.insts[inst.index()] = key;

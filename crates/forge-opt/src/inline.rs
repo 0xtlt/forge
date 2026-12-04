@@ -2008,6 +2008,7 @@ fn should_inline(
     // a shared helper below `O3_THRESHOLD` and fanning it out to its callers.
     let nonwrapper = info.few_limit && info.benefit && caller_orig_size >= NONHOT_WRAPPER;
     let nonhot_few_caller = nonwrapper && !hot_caller && info.call_sites[caller.index()] <= O3_FEW_SITES;
+    let wasm32 = decls.ptr_32;
     let base = match level {
         OptLevel::O0 => return None,
         OptLevel::O1 => 6,
@@ -2018,7 +2019,12 @@ fn should_inline(
         // Cold and large callers still use the separate limits below.
         OptLevel::O3 if info.call_sites[callee.index()] > if info.few_limit { O3_FEW_SITES } else { O3_FEW_SITES_WIDE } => O3_THRESHOLD,
         OptLevel::O3 if loop_depth == 0 => {
-            if nonwrapper && !in_loop_caller && d.inline == InlineHint::None {
+            if wasm32 {
+                // On wasm32, non-loop calls have no prologue/callee-save cost,
+                // while duplicating large multi-site `#[inline]` bodies across
+                // monomorphizations bloats module size past runtime caps.
+                O3_THRESHOLD
+            } else if nonwrapper && !in_loop_caller && d.inline == InlineHint::None {
                 if nonhot_few_caller { O3_FEW_NONHOT_THRESHOLD } else { O3_FEW_NOLOOP_THRESHOLD }
             } else {
                 O3_FEW_THRESHOLD

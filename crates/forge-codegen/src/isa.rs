@@ -108,6 +108,8 @@ pub enum RelocTarget {
     WasmIndirectTable,
     /// WebAssembly indirect-call signature index (into the function's `Wasm` metadata).
     WasmType(u32),
+    /// WebAssembly object-local unsigned 64x64->high64 multiply helper.
+    WasmUmulhi64,
 }
 
 /// Relocation kinds. Names follow the instruction field being patched, not a

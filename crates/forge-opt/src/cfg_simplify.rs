@@ -226,6 +226,9 @@ fn simplify_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
     if remove_trivial_params_bloom(f, &mut alias_bloom) {
         changed = true;
     }
+    if f.ptr_32 && split_packed_i64_params(f) {
+        changed = true;
+    }
     // At the iteration limit the last round may have stranded blocks.
     if round_changed {
         remove_unreachable_blocks(f);
@@ -958,6 +961,282 @@ pub fn merge_ends(f: &mut Function, _cx: &PassCtx) -> bool {
     true
 }
 
+#[derive(Copy, Clone)]
+enum PackedHalf {
+    Val(Value),
+    Const(u32),
+}
+
+/// Matches a 64-bit integer built from two 32-bit halves (`(lo & 0xFFFF_FFFF) | (hi << 32)`).
+fn unpack_i64_pair(f: &Function, v: Value) -> Option<(PackedHalf, PackedHalf)> {
+    let v = f.resolve(v);
+    let &InstData::Binary { op: BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd, args: [a, b] } =
+        f.value_inst_data(v)?
+    else {
+        return None;
+    };
+    let lo_half = |x: Value| -> Option<PackedHalf> {
+        let x = f.resolve(x);
+        match *f.value_inst_data(x)? {
+            InstData::Iconst { imm, .. } if (0..=i64::from(u32::MAX)).contains(&imm) => {
+                Some(PackedHalf::Const(imm as u32))
+            }
+            InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg }
+                if matches!(f.value_type(f.resolve(arg)), Type::I8 | Type::I16 | Type::I32) =>
+            {
+                Some(PackedHalf::Val(f.resolve(arg)))
+            }
+            _ => None,
+        }
+    };
+    let hi_half = |x: Value| -> Option<PackedHalf> {
+        let x = f.resolve(x);
+        match *f.value_inst_data(x)? {
+            InstData::Iconst { imm, .. } if (imm as u64) & 0xFFFF_FFFF == 0 => {
+                Some(PackedHalf::Const(((imm as u64) >> 32) as u32))
+            }
+            InstData::Binary { op: BinaryOp::Ishl, args: [y, sh] }
+                if iconst_of(f, sh).is_some_and(|(_, k)| k == 32) =>
+            {
+                lo_half(y)
+            }
+            _ => None,
+        }
+    };
+    match (lo_half(a), hi_half(b)) {
+        (Some(lo), Some(hi)) => Some((lo, hi)),
+        _ => lo_half(b).zip(hi_half(a)),
+    }
+}
+
+/// On 32-bit pointer targets (`wasm32`), slices and 2x32-bit structs are
+/// often carried across loop/join block parameters packed into a single `i64`
+/// (`bor (uext lo), (ishl (uext hi), 32)`). When every user of such an `i64`
+/// block parameter only extracts its 32-bit halves (`trunc` and `trunc (ushr 32)`),
+/// split it into two `i32` block parameters so the loop body avoids re-packing
+/// and unpacking on every iteration and exposes the `i32` induction variables
+/// to downstream passes.
+fn split_packed_i64_params(f: &mut Function) -> bool {
+    if f.layout.len() < 2 {
+        return false;
+    }
+    let has_i64_param = f.layout.iter().skip(1).any(|&b| {
+        f.block_params(b).iter().any(|&p| f.value_type(p) == Type::I64)
+    });
+    if !has_i64_param {
+        return false;
+    }
+    let mut any_changed = false;
+    for _ in 0..8 {
+        let mut users: Vec<SmallVec<[Inst; 4]>> = vec![SmallVec::new(); f.values.len()];
+        let mut inc: Vec<SmallVec<[(Block, Inst, usize); 4]>> = vec![SmallVec::new(); f.blocks.len()];
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                f.for_each_arg(i, |v| {
+                    let v = f.resolve(v);
+                    if !users[v.index()].contains(&i) {
+                        users[v.index()].push(i);
+                    }
+                });
+            }
+            if let Some(t) = f.terminator(b) {
+                for e in 0..num_edges(f, t) {
+                    let dst = edge(f, t, e).block;
+                    inc[dst.index()].push((b, t, e));
+                }
+            }
+        }
+        let mut split_one = None;
+        'find: for &b in f.layout.iter().skip(1) {
+            let nparams = f.block_params(b).len();
+            if nparams == 0 || nparams >= 32 || inc[b.index()].is_empty() {
+                continue;
+            }
+            if !inc[b.index()].iter().all(|&(_, t, _)| {
+                matches!(f.inst(t), InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. })
+            }) {
+                continue;
+            }
+            for k in 0..nparams {
+                let p = f.block_params(b)[k];
+                if f.value_type(p) != Type::I64 || users[p.index()].is_empty() {
+                    continue;
+                }
+                let has_packed = inc[b.index()].iter().any(|&(_, t, e)| {
+                    let arg = f.list(edge(f, t, e).args)[k];
+                    unpack_i64_pair(f, arg).is_some()
+                });
+                if !has_packed {
+                    continue;
+                }
+                let mut lo_users: SmallVec<[Inst; 4]> = SmallVec::new();
+                let mut hi_shifts: SmallVec<[Inst; 4]> = SmallVec::new();
+                let mut hi_users: SmallVec<[Inst; 4]> = SmallVec::new();
+                let mut ok = true;
+                for &u in &users[p.index()] {
+                    match *f.inst(u) {
+                        InstData::Unary { op: UnaryOp::Trunc, ty: Type::I8 | Type::I16 | Type::I32, arg }
+                            if f.resolve(arg) == p =>
+                        {
+                            lo_users.push(u);
+                        }
+                        InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [x, sh] }
+                            if f.resolve(x) == p
+                                && f.resolve(sh) != p
+                                && iconst_of(f, sh).is_some_and(|(_, c)| c == 32) =>
+                        {
+                            let sr = f.first_result(u);
+                            if users[sr.index()].is_empty() {
+                                ok = false;
+                                break;
+                            }
+                            hi_shifts.push(u);
+                            for &tu in &users[sr.index()] {
+                                if matches!(
+                                    *f.inst(tu),
+                                    InstData::Unary { op: UnaryOp::Trunc, ty: Type::I8 | Type::I16 | Type::I32, arg }
+                                        if f.resolve(arg) == sr
+                                ) {
+                                    hi_users.push(tu);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if !ok {
+                                break;
+                            }
+                        }
+                        InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } => {
+                            let cond_uses_p = match *f.inst(u) {
+                                InstData::Brif { cond, .. } => f.resolve(cond) == p,
+                                InstData::Switch { arg, .. } => f.resolve(arg) == p,
+                                _ => false,
+                            };
+                            if cond_uses_p {
+                                ok = false;
+                                break;
+                            }
+                            for e in 0..num_edges(f, u) {
+                                let bc = edge(f, u, e);
+                                for (ai, &av) in f.list(bc.args).iter().enumerate() {
+                                    if f.resolve(av) == p && !(bc.block == b && ai == k) {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if !ok {
+                                    break;
+                                }
+                            }
+                            if !ok {
+                                break;
+                            }
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && (!lo_users.is_empty() || !hi_users.is_empty()) {
+                    split_one = Some((b, k, p, lo_users, hi_shifts, hi_users, inc[b.index()].clone()));
+                    break 'find;
+                }
+            }
+        }
+        let Some((b, k, p, lo_users, hi_shifts, hi_users, edges)) = split_one else {
+            break;
+        };
+        let hi_idx = f.blocks[b.index()].params.len();
+        let p_lo = f.make_value(Type::I32, ValueDef::Param(b, k as u16));
+        let p_hi = f.make_value(Type::I32, ValueDef::Param(b, hi_idx as u16));
+        f.blocks[b.index()].params[k] = p_lo;
+        f.blocks[b.index()].params.push(p_hi);
+
+        let materialize_half = |f: &mut Function, pb: Block, h: PackedHalf| -> Value {
+            let pos = f.blocks[pb.index()].insts.len() - 1;
+            match h {
+                PackedHalf::Const(c) => {
+                    let (ci, cv) = make_const(f, Type::I32, c as u128).unwrap();
+                    f.blocks[pb.index()].insts.insert(pos, ci);
+                    cv
+                }
+                PackedHalf::Val(v) => {
+                    if f.value_type(v) == Type::I32 {
+                        v
+                    } else {
+                        let (ei, ev) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: Type::I32, arg: v }, Type::I32);
+                        f.blocks[pb.index()].insts.insert(pos, ei);
+                        ev
+                    }
+                }
+            }
+        };
+
+        for (pb, t, e) in edges {
+            let old_args: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(edge(f, t, e).args));
+            let arg = f.resolve(old_args[k]);
+            let (lo_v, hi_v) = if arg == p {
+                (p_lo, p_hi)
+            } else if let Some((lo_h, hi_h)) = unpack_i64_pair(f, arg) {
+                (materialize_half(f, pb, lo_h), materialize_half(f, pb, hi_h))
+            } else if let Some((_, c)) = iconst_of(f, arg) {
+                (
+                    materialize_half(f, pb, PackedHalf::Const(c as u32)),
+                    materialize_half(f, pb, PackedHalf::Const((c >> 32) as u32)),
+                )
+            } else {
+                let pos = f.blocks[pb.index()].insts.len() - 1;
+                let (li, lv) = make1(f, InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg }, Type::I32);
+                let (c32i, c32v) = make_const(f, Type::I64, 32).unwrap();
+                let (shi, shv) = make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [arg, c32v] }, Type::I64);
+                let (hi, hv) = make1(f, InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg: shv }, Type::I32);
+                f.blocks[pb.index()].insts.splice(pos..pos, [li, c32i, shi, hi]);
+                (lv, hv)
+            };
+            let mut new_args = old_args;
+            new_args[k] = lo_v;
+            new_args.push(hi_v);
+            let bc = f.block_call(b, &new_args);
+            *edge_mut(f, t, e) = bc;
+        }
+
+        let mut dead_insts: SmallVec<[Inst; 4]> = hi_shifts;
+        for u in lo_users {
+            if let InstData::Unary { op: UnaryOp::Trunc, ty, arg } = &mut f.insts[u.index()] {
+                if *ty == Type::I32 {
+                    f.replace_uses(f.first_result(u), p_lo);
+                    dead_insts.push(u);
+                } else {
+                    *arg = p_lo;
+                }
+            }
+        }
+        for u in hi_users {
+            if let InstData::Unary { op: UnaryOp::Trunc, ty, arg } = &mut f.insts[u.index()] {
+                if *ty == Type::I32 {
+                    f.replace_uses(f.first_result(u), p_hi);
+                    dead_insts.push(u);
+                } else {
+                    *arg = p_hi;
+                }
+            }
+        }
+        if !dead_insts.is_empty() {
+            for &blk in &f.layout {
+                let insts = &mut f.blocks[blk.index()].insts;
+                if insts.iter().any(|i| dead_insts.contains(i)) {
+                    insts.retain(|i| !dead_insts.contains(i));
+                }
+            }
+        }
+        resolve_aliases(f);
+        any_changed = true;
+    }
+    any_changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1076,5 +1355,53 @@ block1(result: i64):
             [0, 1, 2, 1 << 63, (1 << 63) + 1, u64::MAX]);
         check_switch(Type::I64, "18446744073709551615: block1(yes), 18446744073709551614: block1(yes)", "icmp uge",
             [0, u64::MAX - 2, u64::MAX - 1, u64::MAX]);
+    }
+
+    #[test]
+    fn splits_packed_i64_loop_param_on_ptr32() {
+        let orig = parse_module(r#"
+func @f(i32, i32) -> i32 export {
+block0(p0: i32, n0: i32):
+  c32 = iconst.i64 32
+  c8 = iconst.i32 8
+  lo0 = uext.i64 p0
+  hi0 = uext.i64 n0
+  sh0 = ishl hi0, c32
+  pk0 = bor lo0, sh0
+  jump block1(pk0)
+block1(pk: i64):
+  sh = ushr pk, c32
+  rem = trunc.i32 sh
+  ok = icmp uge rem, c8
+  brif ok, block2, block3
+block2:
+  ptr = trunc.i32 pk
+  ptr1 = iadd ptr, c8
+  rem1 = isub rem, c8
+  lo1 = uext.i64 ptr1
+  hi1 = uext.i64 rem1
+  sh1 = ishl hi1, c32
+  pk1 = bor lo1, sh1
+  jump block1(pk1)
+block3:
+  res = trunc.i32 pk
+  return res
+}
+"#).unwrap();
+        let mut m = orig.clone();
+        m.decls.ptr_32 = true;
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        f.ptr_32 = true;
+        assert!(simplify(f));
+        assert!(crate::dce::dce(f));
+        let text = forge_ir::print::function_to_string(f, None);
+        verify_module(&m).unwrap();
+        assert!(!text.contains("ishl"), "packed i64 shifts should disappear:\n{text}");
+        assert!(!text.contains("ushr"), "packed i64 unpacks should disappear:\n{text}");
+        for (p0, n0) in [(100i32, 0i32), (100, 7), (100, 8), (100, 25)] {
+            let args = [Val::i32(p0), Val::i32(n0)];
+            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
     }
 }

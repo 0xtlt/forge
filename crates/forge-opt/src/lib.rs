@@ -1291,11 +1291,12 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("cold outlining: {e}"));
         }
         // A frameless fast path is a copy of what both halves reach: not
-        // under `-Copt-level=s`/`z`.
-        if policy.size_level() == 0 {
+        // under `-Copt-level=s`/`z`, and not on wasm32 (`ptr_32`), where
+        // ordinary calls and bulk memory ops need no shadow-stack frame.
+        if policy.size_level() == 0 && !module.decls.ptr_32 {
             fastpath::run(module, level, triple.starts_with("x86_64") && triple.contains("-windows-"));
         }
-        merge_funcs::run(module);
+        merge_funcs::run_sized(module, policy.size_level());
         cold_args::run(module);
         if options().verify_each {
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("late module optimization: {e}"));

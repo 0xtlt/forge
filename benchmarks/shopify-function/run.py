@@ -203,7 +203,9 @@ def main():
     a = ap.parse_args()
     forge = find_forge(a.forge)
     runner = Runner()
-    run(["rustup", "target", "add", TARGET, "--toolchain", a.toolchain], capture_output=True)
+    sysroot = run(["rustc", f"+{a.toolchain}", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
+    if not (Path(sysroot) / "lib" / "rustlib" / TARGET).is_dir():
+        run(["rustup", "target", "add", TARGET, "--toolchain", a.toolchain], capture_output=True)
     carts = {n: make_cart(n) for n in CART_SIZES}
 
     tmp = Path(tempfile.mkdtemp(prefix="forge-shopify-bench-"))

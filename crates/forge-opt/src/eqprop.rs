@@ -21,7 +21,8 @@ use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let a = niche_eq_run(f) | niche_switch_run(f) | value_eq_run(f) | eq_run(f, cx);
-    ult_run(f) | a
+    let b = neq_switch_run(f);
+    ult_run(f) | a | b
 }
 
 /// `x` as `(n - 1) - i` or `n - (i + 1)`: returns `(n, i)`.
@@ -560,4 +561,158 @@ fn niche_switch_run(f: &mut Function) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Negative facts from a `switch` default edge (`x != c_i` for every case
+/// `c_i`) or a `brif` on `icmp eq/ne x, C` prune impossible cases from any
+/// dominated `switch` on `x` (e.g. `serde_json::JsonUnexpected::fmt` handling
+/// `Unexpected::Float` before delegating to `Unexpected::fmt`).
+fn neq_switch_run(f: &mut Function) -> bool {
+    if !f.layout.iter().any(|&b| f.terminator(b).is_some_and(|t| matches!(f.inst(t), InstData::Switch { .. }))) {
+        return false;
+    }
+    let mut facts: Vec<(Block, Value, SmallVec<[u64; 8]>)> = Vec::new();
+    for &b in &f.layout {
+        let Some(term) = f.terminator(b) else { continue };
+        match *f.inst(term) {
+            InstData::Switch { arg, table } => {
+                let x = f.resolve(arg);
+                if iconst_of(f, x).is_some() {
+                    continue;
+                }
+                let sw = &f.switches[table.index()];
+                let def_blk = sw.default.block;
+                if sw.cases.is_empty() || sw.cases.iter().any(|&(_, bc)| bc.block == def_blk) {
+                    continue;
+                }
+                let ty = f.value_type(x);
+                let vals: SmallVec<[u64; 8]> = sw.cases.iter().map(|&(k, _)| mask(ty, k as u128) as u64).collect();
+                facts.push((def_blk, x, vals));
+            }
+            InstData::Brif { cond, then_dest, else_dest } => {
+                if then_dest.block == else_dest.block {
+                    continue;
+                }
+                let Some(&InstData::Icmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [a, b_arg] }) = f.value_inst_data(f.resolve(cond)) else {
+                    continue;
+                };
+                let (x, k) = match (iconst_of(f, a), iconst_of(f, b_arg)) {
+                    (None, Some((ty, k))) => (f.resolve(a), mask(ty, k) as u64),
+                    (Some((ty, k)), None) => (f.resolve(b_arg), mask(ty, k) as u64),
+                    _ => continue,
+                };
+                let ne_dest = if cc == IntCC::Eq { else_dest.block } else { then_dest.block };
+                facts.push((ne_dest, x, smallvec::smallvec![k]));
+            }
+            _ => {}
+        }
+    }
+    if facts.is_empty() {
+        return false;
+    }
+    let mut sc = EQ_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    use_counts_into(f, &mut sc.uses);
+    facts.retain(|&(_, x, _)| sc.uses[x.index()] > 1);
+    if facts.is_empty() {
+        recycle_scratch(sc);
+        return false;
+    }
+    let ana = analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let mut changed = false;
+    let mut budget = 100_000usize;
+    for (target, x, excluded) in facts {
+        if cfg.preds(target).len() != 1 || dt.idom(target).is_none() {
+            continue;
+        }
+        let ty = f.value_type(x);
+        sc.stack.clear();
+        sc.stack.push(target);
+        while let Some(b) = sc.stack.pop() {
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            if let Some(term) = f.terminator(b)
+                && let InstData::Switch { arg, table } = *f.inst(term)
+                && f.resolve(arg) == x
+            {
+                let sw = &f.switches[table.index()];
+                if sw.cases.iter().any(|&(k, _)| excluded.contains(&(mask(ty, k as u128) as u64))) {
+                    let cases: Vec<_> = sw
+                        .cases
+                        .iter()
+                        .copied()
+                        .filter(|&(k, _)| !excluded.contains(&(mask(ty, k as u128) as u64)))
+                        .collect();
+                    let default = sw.default;
+                    if cases.is_empty() {
+                        f.insts[term.index()] = InstData::Jump { dest: default };
+                    } else {
+                        let new_table = f.create_switch(SwitchData { cases, default });
+                        f.insts[term.index()] = InstData::Switch { arg, table: new_table };
+                    }
+                    crate::util::pipe_fast_mark_cfg_dirty();
+                    changed = true;
+                }
+            }
+            sc.stack.extend(dt.children[b.index()].iter().copied());
+        }
+        if budget == 0 {
+            break;
+        }
+    }
+    recycle_scratch(sc);
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::OptLevel;
+    use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn cse_and_eqprop_prune_impossible_switch_cases_through_wide_load_trunc() {
+        let mut m = parse_module(r#"
+func @f(i64) -> i32 export {
+block0(p: i64):
+  tag = load.i8 p
+  switch tag, block1 [3: block2, 7: block3]
+block1:
+  word = load.i64 p
+  tag2 = trunc.i8 word
+  switch tag2, block4 [0: block5, 3: block6, 7: block7]
+block2:
+  r2 = iconst.i32 20
+  return r2
+block3:
+  r3 = iconst.i32 30
+  return r3
+block4:
+  r4 = iconst.i32 40
+  return r4
+block5:
+  r5 = iconst.i32 50
+  return r5
+block6:
+  r6 = iconst.i32 60
+  return r6
+block7:
+  r7 = iconst.i32 70
+  return r7
+}
+"#).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: None };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(crate::cse::run(f, &cx));
+        assert!(run(f, &cx));
+        assert!(crate::cfg_simplify::run(f, &cx));
+        let text = forge_ir::print::function_to_string(f, None);
+        verify_module(&m).unwrap();
+        assert!(!text.contains("iconst.i32 60"), "dead case 3 arm survived:\n{text}");
+        assert!(!text.contains("iconst.i32 70"), "dead case 7 arm survived:\n{text}");
+        assert!(text.contains("iconst.i32 50"), "live case 0 arm missing:\n{text}");
+    }
 }

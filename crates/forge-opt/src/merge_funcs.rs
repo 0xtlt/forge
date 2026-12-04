@@ -323,40 +323,50 @@ fn merge_direct_duplicates(m: &mut Module) {
     }
 }
 
+#[cfg(test)]
 pub fn run(m: &mut Module) {
+    run_sized(m, 0);
+}
+
+/// Like [`run`], also allowing parameterized and shared-callee merging on
+/// warm local functions (and in single-crate builds) under `-Os`/`-Oz`
+/// (`size_level > 0`).
+pub fn run_sized(m: &mut Module, size_level: u8) {
     if m.decls.debug.is_some() {
         return;
     }
     if std::env::var_os("FORGE_NO_ICF").is_none() {
         merge_direct_duplicates(m);
     }
-    if !m.decls.whole_program {
+    if !m.decls.whole_program && size_level == 0 {
         return;
     }
+    let allow_warm_param = size_level >= 1;
+    let allow_warm_shared = size_level >= 2;
     let mut cached_uses = None;
     if std::env::var_os("FORGE_NO_PARAM_MERGE").is_none() {
         // Run constant-parameterized merging first so callers of a merged
         // group stay direct calls rather than becoming indirect through a
         // callee-parameterized helper.
         for _ in 0..3 {
-            let (changed, uses) = merge_parameterized_with_uses(m);
+            let (changed, uses) = merge_parameterized_with_uses(m, allow_warm_param);
             if !changed {
                 cached_uses = Some(uses);
                 break;
             }
         }
     }
-    merge_shared_callees_with_uses(m, cached_uses);
+    merge_shared_callees_with_uses(m, cached_uses, allow_warm_shared);
 }
 
 #[cfg(test)]
 fn merge_shared_callees(m: &mut Module) {
-    merge_shared_callees_with_uses(m, None);
+    merge_shared_callees_with_uses(m, None, false);
 }
 
 #[cfg(test)]
 fn merge_parameterized(m: &mut Module) -> bool {
-    merge_parameterized_with_uses(m).0
+    merge_parameterized_with_uses(m, false).0
 }
 
 /// Share cold / drop-glue / non-warm local bodies that have the same
@@ -364,13 +374,14 @@ fn merge_parameterized(m: &mut Module) -> bool {
 /// optionally a few integer constants or symbol addresses). Each member
 /// becomes a small tail-call thunk binding its callees and constants into
 /// trailing arguments of one `forge.shared.*` helper.
-fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>) {
+fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, allow_warm: bool) {
     let uses = cached_uses.unwrap_or_else(|| Uses::new(m));
     let candidates: Vec<(FuncId, &Function, &FuncDecl)> = m
         .defined_funcs()
         .filter_map(|(id, f)| {
             let decl = m.decls.func(id);
-            if !(decl.drop_glue || decl.cold || uses.warm[id.index()] == 0)
+            let warm_ok = allow_warm && f.insts.len() >= 40;
+            if !(decl.drop_glue || decl.cold || uses.warm[id.index()] == 0 || warm_ok)
                 || Some(id) == m.decls.personality
                 || decl.name == "rust_eh_personality"
                 || (decl.name.starts_with("__forge_") && !decl.name.starts_with("__forge_cold_"))
@@ -1040,7 +1051,7 @@ impl Uses {
 /// cost each call a few instructions, so only functions that nothing warm
 /// calls or names take part: whose direct calls and address uses all sit
 /// in cold blocks or cold functions. Returns whether anything changed.
-fn merge_parameterized_with_uses(m: &mut Module) -> (bool, Uses) {
+fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Uses) {
     let uses = Uses::new(m);
     let candidates: Vec<_> = m
         .defined_funcs()
@@ -1049,7 +1060,7 @@ fn merge_parameterized_with_uses(m: &mut Module) -> (bool, Uses) {
             if decl.linkage != Linkage::Local
                 || (decl.name.starts_with("__forge_") && !decl.name.starts_with("__forge_cold_"))
                 || decl.name.starts_with("forge.")
-                || uses.warm[id.index()] != 0
+                || (!allow_warm && uses.warm[id.index()] != 0)
                 || uses.calls_self.contains(id.index())
                 || Some(id) == m.decls.personality
                 || decl.name == "rust_eh_personality"
