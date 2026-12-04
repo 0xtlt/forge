@@ -2118,10 +2118,19 @@ impl<'a> LowerCx<'a> {
 
     fn push_eq_const(&mut self, arg: Value, ty: Type, val: u64) {
         match ty {
+            // A case 0 (`None`, the first variant): `eqz`.
+            Type::I8 | Type::I16 | Type::I32 if val & ty.mask() == 0 => {
+                self.push_zext_i32(arg);
+                self.emit_op(op::I32_EQZ);
+            }
             Type::I8 | Type::I16 | Type::I32 => {
                 self.push_zext_i32(arg);
                 self.emit_i32_const(val as i32);
                 self.emit_op(op::I32_EQ);
+            }
+            Type::I64 if val == 0 => {
+                self.emit_local_get(self.slot(arg).lo);
+                self.emit_op(op::I64_EQZ);
             }
             Type::I64 => {
                 self.emit_local_get(self.slot(arg).lo);
