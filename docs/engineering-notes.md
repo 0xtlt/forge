@@ -643,6 +643,18 @@ LLVM's, more than the unwind tables a `panic = "abort"` std saves) and take
 about 3% more cycles (`__rdl_alloc` gets a frame, `memchr`, `fmt::write`).
 The sysroot crates are compiled at -O2: Forge's -O3 made them larger still
 (binaries +5-6%) and no faster.
+On `wasm32-*` the crates are `std,panic_abort` (WebAssembly only aborts).
+The target's `proc_macro`, which cargo builds with std, stays on LLVM there
+(its `Literal::f16_suffixed` takes an `f16`, which Forge only has on
+AArch64; nothing links it into the program). The sources are remapped to
+`/rustc/<commit>`, as in the prebuilt std: no home directory in panic
+locations, and the store shares the crates between users. On the Shopify
+Function benchmark (`benchmarks/shopify-function`), `Oz` with the
+whole-program step goes from 131.0 KB to 127.4 KB with std in the program
+(LLVM's fat LTO: 119.0 KB), 3.75M instructions on the 200-line cart (LLVM
+4.19M); at `O3` it is 4 KB larger than without (std at -O2 inlined into the
+program). What is left is the size of Forge's code, not dead std code: the
+two binaries hold the same std functions (the default panic hook included).
 **Whole-program mode** (Forge's fat LTO) is what `forge` does for the
 executables of a release profile (`release`, `bench`, and the profiles that
 inherit from them) on Darwin and on Linux (aarch64 and x86_64, glibc);
@@ -662,7 +674,14 @@ callee that became local with one call site moves into it (the functions
 one other crate calls once, which then disappear). The executable's own
 code inlines the libraries' functions as it would its own; constant
 propagation of arguments (`ipcp`), dead-function removal and
-identical-code folding cross crates. `FORGE_LTO_RAW=1` makes the
+identical-code folding cross crates. A static only Rust code names and
+that nothing the program can run writes (its address is only ever loaded
+from, or copied from) becomes read-only data before optimizing, as LLVM's
+`globalopt` does: its loads fold to its contents, and the paths they
+guarded go (std's alloc-error hook, `Backtrace`'s cache, `std_detect`'s;
+6 statics in the Shopify Function with std built by Forge for
+wasm32-wasip1, 16 for wasm32-unknown-unknown).
+`FORGE_NO_FREEZE_STATICS=1` turns that off. `FORGE_LTO_RAW=1` makes the
 libraries write their unoptimized modules instead, and the executable
 optimizes everything from scratch (more cross-crate inlining, larger
 code, nearly twice the work). A crate without the file (the

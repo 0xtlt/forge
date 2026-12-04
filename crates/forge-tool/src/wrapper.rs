@@ -522,6 +522,11 @@ impl<'a> Invocation<'a> {
             // `f128` routines from the cfgs of rustc's default backend,
             // and the plugin has neither type.
             && self.crate_name != "compiler_builtins"
+            // `proc_macro`, which `-Zbuild-std=std` always builds for the
+            // target too: `Literal::f16_suffixed` takes an `f16`, which
+            // Forge only has on AArch64. Nothing links it into the
+            // program (proc-macros load the host's), so LLVM's is as good.
+            && !(self.crate_name == "proc_macro" && self.target.is_some_and(|t| !t.starts_with("aarch64") && !t.starts_with("arm64")))
             && self.target.is_none_or(supported_target)
             && self.emit.contains(&"link")
     }
@@ -3001,6 +3006,16 @@ fn is_sysroot_crate(args: &[String]) -> bool {
     args.windows(2).any(|w| w[0] == "-Z" && w[1] == "force-unstable-if-unmarked") || args.iter().any(|a| a == "-Zforce-unstable-if-unmarked")
 }
 
+/// `<sysroot>/lib/rustlib/src/rust` when the crate's root source is in it
+/// (the `rust-src` component, which `-Zbuild-std` builds from).
+fn rust_src_root(args: &[String]) -> Option<&str> {
+    args.iter().filter(|a| a.ends_with(".rs")).find_map(|a| {
+        ["/lib/rustlib/src/rust/library/", "\\lib\\rustlib\\src\\rust\\library\\"]
+            .iter()
+            .find_map(|marker| a.find(marker).map(|at| &a[..at + "/lib/rustlib/src/rust".len()]))
+    })
+}
+
 /// Is standard input the null device (nothing to read)?
 #[cfg(windows)]
 fn stdin_is_null() -> bool {
@@ -3403,6 +3418,17 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
         && template_safe_path(real) && (workspace.is_some() || !real.contains(' '))
     {
         extra.push(format!("--remap-path-prefix={real}={remapped}"));
+    }
+    // The standard library of `-Zbuild-std` names its sources where the
+    // toolchain is installed (in panic locations, `file!()`): the prebuilt
+    // one says `/rustc/<commit>/library`. Say the same, so that no home
+    // directory is written into the program and the store shares the
+    // crates between users.
+    if is_sysroot_crate(expanded)
+        && let Some(src) = rust_src_root(expanded)
+        && let Some(commit) = std::env::var("__FORGE_RUSTC_COMMIT").ok().filter(|c| !c.is_empty())
+    {
+        extra.push(format!("--remap-path-prefix={src}=/rustc/{commit}"));
     }
     // A dylib records its own path as its install name. rustc loads a
     // proc-macro by path and nothing links against it, so give it a fixed
@@ -5382,5 +5408,15 @@ mod tests {
         assert_eq!(fs::read(&old).unwrap(), b"new output");
         assert_eq!(fs::read(&other).unwrap(), b"metadata");
         assert_eq!(extern_id(&old), (unit_id("k1", &m.outputs[0].sha), true));
+    }
+
+    #[test]
+    fn the_rust_src_root_of_a_build_std_crate() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let std = args(&["--crate-name", "std", "/h/.rustup/tc/lib/rustlib/src/rust/library/std/src/lib.rs", "-Zforce-unstable-if-unmarked"]);
+        assert_eq!(rust_src_root(&std), Some("/h/.rustup/tc/lib/rustlib/src/rust"));
+        let win = args(&["C:\\tc\\lib\\rustlib\\src\\rust\\library\\core\\src\\lib.rs"]);
+        assert_eq!(rust_src_root(&win), Some("C:\\tc\\lib\\rustlib\\src\\rust"));
+        assert_eq!(rust_src_root(&args(&["src/main.rs"])), None);
     }
 }

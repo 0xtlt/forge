@@ -10,6 +10,8 @@ python3 benchmarks/shopify-function/run.py
 
 Options: `--forge PATH` (default: `forge` on PATH, then `~/.forge/bin/forge`), `--toolchain NAME` (LLVM builds, default `nightly-2026-11-13`), `--profiles O3,Oz+LTO`, `--keep` (keep the build dir).
 
+Two Forge-only profiles, `O3+LTO+std` and `Oz+LTO+std`, build the same with `FORGE_BUILD_STD=1`: `core`, `alloc` and `std` are compiled by Forge too (`-Zbuild-std=std,panic_abort`, needs the `rust-src` component), so the whole-program step sees them. Ask for them by name: `--profiles Oz+LTO,Oz+LTO+std`.
+
 Needs: `rustup`, the `forge` CLI (`forge setup`), and one wasm runner:
 
 1. Shopify [`function-runner`](https://github.com/Shopify/function-runner) on PATH (preferred: reports the same instruction count Shopify enforces), or

@@ -370,8 +370,9 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
             MonoItem::Fn(instance) => crate::base::codegen_fn(&mut mcx, instance),
             MonoItem::Static(def_id) => {
                 crate::constant::codegen_static(&mut mcx, def_id);
-                if crate::is_win64(&tcx.sess.target)
-                    && !matches!(lto, crate::lto::Role::None) && !is_compiler_builtins
+                // Statics only this crate names: the whole-program step
+                // makes read-only those nothing writes, and on Win64 local.
+                if !matches!(lto, crate::lto::Role::None) && !is_compiler_builtins
                     && tcx.sess.opts.cg.link_dead_code != Some(true)
                     && def_id.as_local().is_some_and(|id| !tcx.effective_visibilities(()).is_exported(id))
                     && matches!(data.linkage, RLinkage::Internal | RLinkage::External)
@@ -721,6 +722,13 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                     }
                 }
             }
+            // (Not with `FORGE_LTO_ONLY`: the dependencies left out may
+            // write them.)
+            let frozen = if internalize && only.is_none() {
+                crate::lto::freeze_unwritten_statics(&mut m, &private, &asm_syms, exports)
+            } else {
+                0
+            };
             m.decls.whole_program = true;
             MERGED.lock().unwrap().extend(paths.iter().cloned());
             module.module = m;
@@ -728,7 +736,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             if crate::env_flag("FORGE_TIME") {
                 let kind = exports.map_or(String::new(), |e| format!(", dylib exporting {}", e.names().len()));
                 eprintln!(
-                    "[forge] {name}: whole program of {n} crates ({} fns, {internalized} made local{kind}): read {t1:?}, linked {:?}",
+                    "[forge] {name}: whole program of {n} crates ({} fns, {internalized} made local, {frozen} statics read-only{kind}): read {t1:?}, linked {:?}",
                     module.module.defined_funcs().count(),
                     t0.elapsed()
                 );

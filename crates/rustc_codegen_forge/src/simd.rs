@@ -1339,6 +1339,22 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
         }
         return;
     }
+    // `core::arch::wasm32::memory_{size,grow}` (dlmalloc, std's allocator
+    // on wasm32-unknown-unknown): imports the wasm backend lowers to the
+    // instructions. Memory 0: Forge does not target multi-memory.
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32
+        && let Some(lib) = match name {
+            "llvm.wasm.memory.size.i32" => Some(crate::WASM_MEMORY_SIZE),
+            "llvm.wasm.memory.grow.i32" => Some(crate::WASM_MEMORY_GROW),
+            _ => None,
+        }
+    {
+        let values: Vec<_> = (1..args.len()).map(|i| op(fx, i).load_scalar(fx)).collect();
+        let params = vec![Type::I32; values.len()];
+        let r = fx.lib_call(lib, &params, &[Type::I32], &values)[0];
+        ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        return;
+    }
     // x86: spin-loop hint and fences.
     match name {
         "llvm.x86.sse2.pause" => return,

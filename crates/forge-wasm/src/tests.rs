@@ -2553,6 +2553,38 @@ block1(out: i32):
 }
 
 #[test]
+fn runtime_memory_size_and_grow_imports_are_the_instructions() {
+    let ir = r#"
+decl @__forge_wasm_memory_size() -> i32 import
+decl @__forge_wasm_memory_grow(i32) -> i32 import
+
+func @size() -> i32 export {
+block0:
+  n = call @__forge_wasm_memory_size()
+  return n
+}
+
+func @grow_then_size(i32) -> i32 export {
+block0(d: i32):
+  old = call @__forge_wasm_memory_grow(d)
+  now = call @__forge_wasm_memory_size()
+  k16 = iconst.i32 16
+  hi = ishl old, k16
+  r = bor hi, now
+  return r
+}
+"#;
+    run_in_node("memory_grow", ir, r#"
+        const before = e.size();
+        assert.ok(before > 0);
+        assert.equal(e.grow_then_size(2), (before << 16) | (before + 2));
+        assert.equal(e.size(), before + 2);
+        // A request the engine refuses: -1, nothing grows.
+        assert.equal(e.grow_then_size(70000), (-1 << 16) | (before + 2));
+    "#);
+}
+
+#[test]
 fn runtime_folded_addr_base_not_deferred_into_sibling_arm() {
     let ir = r#"
 func @hidden_base(i32, i32, i32) -> i32 export {

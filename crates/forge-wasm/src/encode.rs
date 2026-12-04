@@ -78,6 +78,8 @@ pub mod op {
     pub const I64_STORE32: u8 = 0x3E;
 
     // Constants
+    pub const MEMORY_SIZE: u8 = 0x3F;
+    pub const MEMORY_GROW: u8 = 0x40;
     pub const I32_CONST: u8 = 0x41;
     pub const I64_CONST: u8 = 0x42;
     pub const F32_CONST: u8 = 0x43;

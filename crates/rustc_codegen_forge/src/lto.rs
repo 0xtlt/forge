@@ -125,6 +125,164 @@ pub(crate) fn internalizable<S: std::hash::BuildHasher>(
     private.contains(name) && !asm_syms.contains(name) && !exports.is_some_and(|e| e.contains(name))
 }
 
+/// The largest zeroed static [`freeze_unwritten_statics`] moves to
+/// read-only data.
+const MAX_FROZEN_ZEROED: usize = 256;
+
+/// Makes read-only the statics of a whole program that nothing writes
+/// (LLVM's `globalopt` does the same): a Rust-private, writable or zeroed
+/// static whose address is only ever the address of a plain or atomic
+/// load, or the source of a copy, in a function the program can run, and
+/// is held by no data it can reach. Its loads then fold to its contents,
+/// and what they guarded goes: std's alloc-error `HOOK` (never set: the
+/// default hook is called directly), `Backtrace`'s and `std_detect`'s
+/// caches on wasm. The atomic loads of such a static become plain loads:
+/// no store publishes anything through it. Returns how many statics
+/// changed.
+pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
+    m: &mut ir::Module,
+    private: &std::collections::HashSet<String, S>,
+    asm_syms: &std::collections::HashSet<String, S>,
+    exports: Option<&Exports>,
+) -> usize {
+    use ir::{DataKind, InstData, Linkage, MemFlags, MemOpKind, Symbol};
+    if crate::env_flag("FORGE_NO_FREEZE_STATICS") {
+        return 0;
+    }
+    let datas = &m.decls.datas;
+    let mut frozen: Vec<bool> = datas
+        .iter()
+        .map(|d| {
+            // (A large zeroed one would take its size in the file.)
+            (d.kind == DataKind::Writable || (d.kind == DataKind::Zeroed && d.bytes.len() <= MAX_FROZEN_ZEROED))
+                && matches!(d.linkage, Linkage::Local | Linkage::Hidden | Linkage::Export)
+                && (d.linkage == Linkage::Local || internalizable(&d.name, private, asm_syms, exports))
+        })
+        .collect();
+    // What the program can run (LLVM's `globaldce` before `globalopt`): a
+    // store in a function nothing calls (std's `set_output_capture`, for
+    // the test harness) writes nothing.
+    let (live_f, live_d) = live(m);
+    // An address held in data can be loaded and written through.
+    for (_, d) in datas.iter().enumerate().filter(|(i, _)| live_d[*i]) {
+        for r in &d.relocs {
+            if let Symbol::Data(t) = r.target {
+                frozen[t.index()] = false;
+            }
+        }
+    }
+    if !frozen.contains(&true) {
+        return 0;
+    }
+    // Every use of each address must only read through it.
+    let mut bad = Vec::new();
+    for f in m.bodies.iter().enumerate().filter(|(i, _)| live_f[*i]).filter_map(|(_, b)| b.as_ref()) {
+        let target = |v: ir::Value| match *f.inst(f.value_inst(v)?) {
+            InstData::SymbolAddr { sym: Symbol::Data(d), .. } if frozen[d.index()] => Some(d),
+            _ => None,
+        };
+        for (_, inst) in f.layout_insts() {
+            let reads = |v: ir::Value| match *f.inst(inst) {
+                InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => f.resolve(addr) == f.resolve(v),
+                InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [dst, src, len] } => {
+                    let v = f.resolve(v);
+                    f.resolve(src) == v && f.resolve(dst) != v && f.resolve(len) != v
+                }
+                _ => false,
+            };
+            f.for_each_arg(inst, |v| {
+                if let Some(d) = target(v)
+                    && !reads(v)
+                {
+                    bad.push(d);
+                }
+            });
+        }
+    }
+    for d in bad {
+        frozen[d.index()] = false;
+    }
+    let mut count = 0;
+    for (d, _) in frozen.iter().enumerate().filter(|(_, f)| **f) {
+        let dd = &mut m.decls.datas[d];
+        if dd.kind == DataKind::Zeroed {
+            dd.bytes.iter_mut().for_each(|b| *b = 0);
+        }
+        dd.kind = DataKind::ReadOnly;
+        // Constant folding only reads a definition no other object can
+        // replace; only Rust code names it.
+        if dd.linkage == Linkage::Export {
+            dd.linkage = Linkage::Hidden;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return 0;
+    }
+    for f in m.bodies.iter_mut().flatten() {
+        let loads: Vec<_> = f
+            .layout_insts()
+            .filter_map(|(_, inst)| match *f.inst(inst) {
+                InstData::AtomicLoad { ty, addr, .. } => match *f.inst(f.value_inst(addr)?) {
+                    InstData::SymbolAddr { sym: Symbol::Data(d), .. } if frozen[d.index()] => Some((inst, ty, addr)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        for (inst, ty, addr) in loads {
+            *f.inst_mut(inst) = InstData::Load { ty, flags: MemFlags::NOTRAP.with(MemFlags::ALIGNED), addr, offset: 0 };
+        }
+    }
+    count
+}
+
+/// The functions and data the roots of a whole program reach (what
+/// another object can name, the personality routine, Mach-O
+/// initializers): through calls, addresses taken and relocations.
+fn live(m: &ir::Module) -> (Vec<bool>, Vec<bool>) {
+    use ir::{InstData, Linkage, Symbol};
+    let decls = &m.decls;
+    let mut live_f = vec![false; decls.funcs.len()];
+    let mut live_d = vec![false; decls.datas.len()];
+    let mut work = Vec::new();
+    let personality = decls.personality.or_else(|| decls.func_by_name("rust_eh_personality"));
+    for (i, d) in decls.funcs.iter().enumerate() {
+        if d.linkage != Linkage::Local || personality.is_some_and(|p| p.index() == i) {
+            work.push(Symbol::Func(ir::FuncId::new(i)));
+        }
+    }
+    for (i, d) in decls.datas.iter().enumerate() {
+        if d.linkage != Linkage::Local || d.kind.is_macho_initializer() {
+            work.push(Symbol::Data(ir::DataId::new(i)));
+        }
+    }
+    while let Some(sym) = work.pop() {
+        match sym {
+            Symbol::Func(g) => {
+                if std::mem::replace(&mut live_f[g.index()], true) {
+                    continue;
+                }
+                let Some(f) = m.bodies.get(g.index()).and_then(Option::as_ref) else { continue };
+                for (_, inst) in f.layout_insts() {
+                    match *f.inst(inst) {
+                        InstData::Call { callee, .. } => work.push(Symbol::Func(callee)),
+                        InstData::SymbolAddr { sym, .. } => work.push(sym),
+                        InstData::TlsAddr { data } => work.push(Symbol::Data(data)),
+                        _ => {}
+                    }
+                }
+            }
+            Symbol::Data(d) => {
+                if !std::mem::replace(&mut live_d[d.index()], true) {
+                    work.extend(decls.datas[d.index()].relocs.iter().map(|r| r.target));
+                }
+            }
+        }
+    }
+    (live_f, live_d)
+}
+
 pub(crate) fn enabled() -> bool {
     crate::env_flag("FORGE_LTO")
 }
@@ -2102,6 +2260,43 @@ fn a_dylib_export_contract_seeds_the_bodies_it_reads() {
     // So the pruned selection of one is not the other's.
     assert_ne!(pruned::root_key(&["main"]), pruned::root_key(&own));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn statics_nothing_live_writes_become_read_only() {
+    let mut m = ir::parse::parse_module(concat!(
+        "data @used local bss align 1 zero 1\n",
+        "data @read hidden bss align 4 zero 4\n",
+        "data @written local bss align 4 zero 4\n",
+        "data @escapes local bss align 4 zero 4\n",
+        "data @held local bss align 4 zero 4\n",
+        "data @table local rodata align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\" reloc 0 @held\n",
+        "data @public hidden bss align 4 zero 4\n",
+        "data @big local bss align 1 zero 4096\n",
+        "func @set_used() local {\nblock0:\n  v0 = symbol_addr @used\n  v1 = iconst.i8 1\n  atomic_store relaxed v1, v0\n  return\n}\n",
+        "func @sink(i64) export {\nblock0(v0: i64):\n  return\n}\n",
+        "func @main() -> i64 export {\nblock0:\n",
+        "  v0 = symbol_addr @used\n  v1 = atomic_load.i8 relaxed v0\n",
+        "  v2 = symbol_addr @read\n  v3 = load.i32 notrap aligned v2\n",
+        "  v4 = symbol_addr @written\n  store aligned v3, v4\n",
+        "  v5 = symbol_addr @escapes\n  call @sink(v5)\n",
+        "  v6 = symbol_addr @table\n  v7 = load.i64 notrap aligned v6\n",
+        "  v8 = symbol_addr @public\n  v9 = load.i32 notrap aligned v8\n",
+        "  v10 = symbol_addr @big\n  v11 = load.i32 notrap aligned v10\n",
+        "  v12 = iconst.i64 0\n  return v12\n}\n",
+    )).unwrap();
+    let private: std::collections::HashSet<String> = ["read"].map(String::from).into();
+    assert_eq!(freeze_unwritten_statics(&mut m, &private, &Default::default(), None), 2);
+    let kind = |n: &str| m.decls.data(m.decls.data_by_name(n).unwrap()).kind;
+    // `set_used` is never called: its store does not count.
+    assert_eq!(kind("used"), ir::DataKind::ReadOnly);
+    assert_eq!(kind("read"), ir::DataKind::ReadOnly);
+    for n in ["written", "escapes", "held", "public", "big"] {
+        assert_eq!(kind(n), ir::DataKind::Zeroed, "{n}");
+    }
+    // The atomic load of a constant is a plain load.
+    let text = ir::print::module_to_string(&m);
+    assert!(text.contains("v1 = load.i8 notrap aligned v0"), "{text}");
 }
 
 /// `tests/run_forge_dylib_lto.sh` with the plugin `FORGE_BACKEND` names

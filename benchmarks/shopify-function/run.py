@@ -36,6 +36,9 @@ PROFILES = {
     "Oz": {"OPT_LEVEL": "z", "LTO": "false"},
     "Oz+LTO": {"OPT_LEVEL": "z", "LTO": "fat"},
 }
+# Forge only: std, core and alloc compiled by Forge too (FORGE_BUILD_STD=1,
+# `-Zbuild-std=std,panic_abort`), so the whole-program step sees them.
+STD_PROFILES = {"O3+LTO+std": "O3+LTO", "Oz+LTO+std": "Oz+LTO"}
 
 CONFIG = {
     "tiers": [
@@ -99,6 +102,9 @@ def find_forge(arg):
 def build(tool, toolchain, prof, target_dir, touch=False):
     env = {k: v for k, v in os.environ.items() if k not in ("RUSTFLAGS", "CARGO_TARGET_DIR", "RUSTC_WRAPPER")}
     env["CARGO_TARGET_DIR"] = str(target_dir)
+    if prof in STD_PROFILES:
+        prof = STD_PROFILES[prof]
+        env["FORGE_BUILD_STD"] = "1"
     for k, v in PROFILES[prof].items():
         env[f"CARGO_PROFILE_RELEASE_{k}"] = v
     if tool == "llvm":
@@ -198,7 +204,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--forge", help="path to the forge CLI (default: PATH, then ~/.forge/bin/forge)")
     ap.add_argument("--toolchain", default="nightly-2026-11-13", help="rustup toolchain for the LLVM builds")
-    ap.add_argument("--profiles", default=",".join(PROFILES), help="comma-separated subset of profiles")
+    ap.add_argument("--profiles", default=",".join(PROFILES),
+                    help=f"comma-separated profiles (also, Forge only: {', '.join(STD_PROFILES)})")
     ap.add_argument("--keep", action="store_true", help="keep the temp build dir")
     a = ap.parse_args()
     forge = find_forge(a.forge)
@@ -213,6 +220,8 @@ def main():
     try:
         for prof in a.profiles.split(","):
             for tool, label in (("llvm", "LLVM"), (forge, "Forge")):
+                if tool == "llvm" and prof in STD_PROFILES:
+                    continue
                 td = tmp / f"{label}-{prof}".replace("+", "_")
                 print(f"building {label} {prof} ...", file=sys.stderr)
                 clean_t, wasm = build(tool, a.toolchain, prof, td)

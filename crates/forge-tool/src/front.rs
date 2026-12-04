@@ -1550,7 +1550,11 @@ fn build_std_args(parsed: &CargoArgs, tc: &Toolchain, targets: &[String]) -> Res
     if !sysroot.join("lib/rustlib/src/rust/library/std/Cargo.toml").exists() {
         return Err("the toolchain has no `rust-src` component (`rustup component add rust-src`)".into());
     }
-    let mut extra = vec!["-Zbuild-std=std,panic_unwind,panic_abort".to_string()];
+    // WebAssembly only aborts: `panic_unwind` does not build there, and
+    // cargo builds what the program needs from `std,panic_abort`.
+    let wasm = targets.iter().map(String::as_str).chain(targets.is_empty().then_some(tc.host())).all(|t| t.starts_with("wasm32"));
+    let crates = if wasm { "std,panic_abort" } else { "std,panic_unwind,panic_abort" };
+    let mut extra = vec![format!("-Zbuild-std={crates}")];
     if targets.is_empty() {
         // `-Zbuild-std` needs an explicit target: the binary goes to
         // `target/<triple>/<profile>` instead of `target/<profile>`.
@@ -2091,6 +2095,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let rustc_id = rustc_id.hex();
     cmd.env("__FORGE_RUSTC_ID", &rustc_id);
     cmd.env("__FORGE_HOST", tc.host());
+    cmd.env("__FORGE_RUSTC_COMMIT", tc.version.lines().find_map(|l| l.strip_prefix("commit-hash: ")).unwrap_or(""));
     cmd.env_remove("__FORGE_CROSS").env_remove("__FORGE_FORCE_UNWIND");
     // `--host-macros` / `FORGE_HOST_MACROS=1`: proc-macros and host
     // libraries through Forge too (see `wrapper.rs`, "Host code"). The
@@ -3406,6 +3411,10 @@ mod tests {
             "run --target aarch64-apple-darwin -Zbuild-std=std,panic_unwind,panic_abort -- --flag x"
         );
         assert_eq!(args("build -Zbuild-std=core --target x").unwrap(), "build -Zbuild-std=core --target x");
+        let wasm = build_std_args(&parse("build --release"), &tc, &["wasm32-wasip1".into()]).unwrap();
+        assert_eq!(wasm.join(" "), "build --release -Zbuild-std=std,panic_abort");
+        let mixed = build_std_args(&parse("build"), &tc, &["wasm32-unknown-unknown".into(), "aarch64-apple-darwin".into()]).unwrap();
+        assert_eq!(mixed.join(" "), "build -Zbuild-std=std,panic_unwind,panic_abort");
         assert!(args("test").is_err() && args("install --path .").is_err());
         fs::remove_dir_all(&dir).unwrap();
     }

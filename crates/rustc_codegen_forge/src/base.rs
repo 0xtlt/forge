@@ -379,7 +379,11 @@ impl<'tcx> HasTargetSpec for FullyMonomorphizedLayoutCx<'tcx> {
 
 pub(crate) fn scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Type {
     try_scalar_to_ir(tcx, s).unwrap_or_else(|| match s.primitive() {
-        Primitive::Float(rustc_abi::Float::F16) => tcx.dcx().fatal("Forge scalar f16 is currently supported only on AArch64; x86_64 f16 lowering is not implemented"),
+        // Names the plugin: the wrapper then compiles the crate with LLVM.
+        Primitive::Float(rustc_abi::Float::F16) => tcx.dcx().fatal(format!(
+            "rustc_codegen_forge: scalar f16 is only supported on AArch64 targets, not `{}`",
+            tcx.sess.target.llvm_target
+        )),
         other => tcx.dcx().fatal(format!("{other:?} is not supported by rustc_codegen_forge")),
     })
 }

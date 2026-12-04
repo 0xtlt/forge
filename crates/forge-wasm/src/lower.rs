@@ -2406,6 +2406,23 @@ impl<'a> LowerCx<'a> {
                     }
                     return Ok(());
                 }
+                // `core::arch::wasm32::memory_{size,grow}` of memory 0 (the
+                // frontend's imports for the LLVM intrinsics).
+                let memory = match fdecl.name.as_str() {
+                    "__forge_wasm_memory_size" => Some(op::MEMORY_SIZE),
+                    "__forge_wasm_memory_grow" => Some(op::MEMORY_GROW),
+                    _ => None,
+                };
+                if fdecl.linkage == forge_ir::Linkage::Import && let Some(opcode) = memory {
+                    for &a in self.func.list(args) {
+                        self.emit_local_get(self.slot(a).lo);
+                    }
+                    self.emit_op(opcode);
+                    self.emit_op(0);
+                    let dst = self.slot(self.func.first_result(inst));
+                    self.emit_local_set(dst.lo);
+                    return Ok(());
+                }
                 let sig = fdecl.sig.clone();
                 let arg_vals: SmallVec<[Value; 8]> = self.func.list(args).iter().copied().collect();
                 let res_vals: SmallVec<[Value; 4]> = self.func.inst_results(inst).collect();
