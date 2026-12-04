@@ -189,10 +189,10 @@ python3 bench/carnet_rebuild.py --target aarch64-apple-darwin --runs 3 \
 
 ### Native Windows commands pending
 
-The SSH key agent declined the single signing request. On the Windows PC, use the matched nightly from `forge-round-env.cmd`. These commands run inside `C:\Users\invitessh\agents\forge`, with the candidate at the checkout root, baseline `7808343` under `target\p1-before-src`, the locked portable carnet source under `target\carnet-src`, and the synbench input under `target\big.rs`. The carnet checkout must have its pathfinder patch available locally. From the Mac the Windows command lines can be sent individually with `/Users/thomas/.t3/prism-windows/win.sh run forge 'call forge-round-env.cmd && ...'`.
+The SSH key agent declined the single signing request. On the Windows PC, use the matched nightly from `forge-round-env.cmd`. These commands run inside `C:\forge`, with the candidate at the checkout root, baseline `7808343` under `target\p1-before-src`, the locked portable carnet source under `target\carnet-src`, and the synbench input under `target\big.rs`. The carnet checkout must have its pathfinder patch available locally. From the Mac the Windows command lines can be sent individually with `path/to/win.sh run forge 'call forge-round-env.cmd && ...'`.
 
 ```bat
-cd /d C:\Users\invitessh\agents\forge
+cd /d C:\forge
 call forge-round-env.cmd
 set CARGO_BUILD_JOBS=16
 set FORGE_EXPERIMENTAL_WINDOWS=1

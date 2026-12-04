@@ -84,11 +84,11 @@ For carnet, use `bench -p carnet-bench --bench perf --no-run --target aarch64-ap
 From the candidate worktree on the Mac, stage both revisions beneath the assigned Windows directory. The commands assume the prepared `forge-round-env.cmd` and private Python are available there. Commands use 16 Cargo jobs.
 
 ```sh
-WIN=/Users/thomas/.t3/prism-windows/win.sh
+WIN=path/to/win.sh
 "$WIN" run forge 'call forge-round-env.cmd && mkdir p4\before p4\after p4\tmp'
-git archive bb7a9e2 | "$WIN" ssh 'tar.exe -xf - -C C:\Users\invitessh\agents\forge\p4\before'
-git archive HEAD | "$WIN" ssh 'tar.exe -xf - -C C:\Users\invitessh\agents\forge\p4\after'
-ROUND_ENV='call forge-round-env.cmd && set "CARGO_HOME=C:\Users\invitessh\agents\forge\p4\cargo" && set "FORGE_HOME=C:\Users\invitessh\agents\forge\p4\home" && set "FORGE_STORE=C:\Users\invitessh\agents\forge\p4\store" && set "TEMP=C:\Users\invitessh\agents\forge\p4\tmp" && set "TMP=C:\Users\invitessh\agents\forge\p4\tmp" && set "CARGO_BUILD_JOBS=16" && set "FORGE_EXPERIMENTAL_WINDOWS=1" && set "CARGO_TARGET_DIR="'
+git archive bb7a9e2 | "$WIN" ssh 'tar.exe -xf - -C C:\forge\p4\before'
+git archive HEAD | "$WIN" ssh 'tar.exe -xf - -C C:\forge\p4\after'
+ROUND_ENV='call forge-round-env.cmd && set "CARGO_HOME=C:\forge\p4\cargo" && set "FORGE_HOME=C:\forge\p4\home" && set "FORGE_STORE=C:\forge\p4\store" && set "TEMP=C:\forge\p4\tmp" && set "TMP=C:\forge\p4\tmp" && set "CARGO_BUILD_JOBS=16" && set "FORGE_EXPERIMENTAL_WINDOWS=1" && set "CARGO_TARGET_DIR="'
 for version in before after; do
   "$WIN" run forge "$ROUND_ENV && cd p4\\$version && cargo build --release -p forge-tool -p rustc_codegen_forge -j 16"
 done

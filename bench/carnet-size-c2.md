@@ -82,11 +82,11 @@ Under Wine, 66 of 68 Windows Rust/unwind comparisons matched, including two isol
 
 ## Physical Windows follow-up
 
-The SSH probe timed out. Run the following from this branch after the box is accessible. The helper confines remote work to `C:\Users\invitessh\agents\forge`. Stage the same benchmark input and carnet checkout under that directory.
+The SSH probe timed out. Run the following from this branch after the box is accessible. The helper confines remote work to `C:\forge`. Stage the same benchmark input and carnet checkout under that directory.
 
 ```sh
-W=/Users/thomas/.t3/prism-windows/win.sh
-S=/private/tmp/claude-501/-Users-thomas--t3-scratch-2026-11-13-rebuild-a-llvm-like-tool-dc7ddc42/452b0056-e285-48aa-905d-e7d6d6e730d9/scratchpad
+W=path/to/win.sh
+S=path/to/scratch
 git archive HEAD | "$W" run forge 'tar.exe -xf -'
 COPYFILE_DISABLE=1 tar --no-mac-metadata -C "$S" --exclude=.git --exclude=target -cf - big.rs carnet/src carnet/pathfinder_simd | "$W" run forge 'tar.exe -xf -'
 "$W" run forge 'call forge-round-env.cmd && set CARGO_BUILD_JOBS=16&& cargo build --release -p forge-tool -p rustc_codegen_forge -j 16 && cargo test --release -p forge-object -p forge-x86_64 -p forge-codegen -j 16'
