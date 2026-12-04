@@ -1,0 +1,1197 @@
+//! `forge unused` and `forge outdated`: dependency hygiene without plugins.
+//!
+//! ```text
+//! forge unused   [--manifest-path PATH] [--workspace] [--json]
+//! forge outdated [--manifest-path PATH] [--workspace] [--root-deps-only] [--offline] [--json]
+//! ```
+//!
+//! `unused` (like cargo-machete) reads each package's dependency tables and
+//! looks for every dependency's crate name in the package's Rust sources:
+//! paths (`name::item`, `::name`), `use` trees, `extern crate`, attribute
+//! paths (`#[name::main]`) and string paths (`with = "name"`). Doc comments
+//! count (doctests use dev-dependencies); other comments do not. Nothing is
+//! compiled, so a dependency that is only needed for its side effects
+//! (features, linking) is reported: list it under
+//! `[package.metadata.forge.unused] ignored = [...]` or end its line with
+//! `# forge-unused: ignore`.
+//!
+//! `outdated` (like cargo-outdated) compares each crates.io dependency's
+//! locked version with the newest release its requirement accepts
+//! (Compat) and the newest stable release (Latest), from the crates.io
+//! sparse index. Responses are cached in `$FORGE_HOME/index-cache`;
+//! `--offline` reads that cache and Cargo's own index cache instead.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+use crate::audit::{Lockfile, Paint, cargo_home, find_upwards, pad, parse_lockfile};
+use crate::semver::{Version, VersionReq};
+
+// ---------------------------------------------------------------- manifests
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Kind {
+    Normal,
+    Dev,
+    Build,
+}
+
+impl Kind {
+    fn table(self) -> &'static str {
+        match self {
+            Kind::Normal => "dependencies",
+            Kind::Dev => "dev-dependencies",
+            Kind::Build => "build-dependencies",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Kind::Normal => "normal",
+            Kind::Dev => "dev",
+            Kind::Build => "build",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    Registry,
+    /// An alternative registry (not crates.io).
+    OtherRegistry,
+    Path,
+    Git,
+}
+
+#[derive(Clone, Debug)]
+pub struct Dep {
+    /// The key in the table: the name the code uses (with `_` for `-`).
+    pub key: String,
+    /// The crate on the registry (`package = "..."`, or the key).
+    pub package: String,
+    pub kind: Kind,
+    pub req: Option<String>,
+    pub source: Source,
+    pub target: Option<String>,
+    pub line: usize,
+    /// `# forge-unused: ignore` on its line or the line before.
+    pub ignored: bool,
+}
+
+impl Dep {
+    pub fn renamed(&self) -> bool {
+        self.key != self.package
+    }
+}
+
+#[derive(Debug)]
+pub struct Package {
+    pub name: String,
+    pub manifest: PathBuf,
+    pub deps: Vec<Dep>,
+    /// From `[package.metadata.forge.unused]` (and cargo-machete's table).
+    pub ignored: HashSet<String>,
+}
+
+/// `[workspace.dependencies]` and the workspace's own ignore list.
+#[derive(Debug, Default)]
+pub struct Workspace {
+    pub manifest: PathBuf,
+    pub deps: BTreeMap<String, Dep>,
+    pub ignored: HashSet<String>,
+    pub members: Vec<PathBuf>,
+}
+
+fn line_of(text: &str, offset: usize) -> usize {
+    text[..offset.min(text.len())].bytes().filter(|&b| b == b'\n').count() + 1
+}
+
+fn has_ignore_comment(lines: &[&str], line: usize) -> bool {
+    let marked = |n: usize| n >= 1 && lines.get(n - 1).is_some_and(|l| l.contains("forge-unused: ignore") || l.contains("forge-unused:ignore"));
+    // Its own line, or a comment line just above it.
+    marked(line) || (marked(line.wrapping_sub(1)) && lines.get(line.wrapping_sub(2)).is_some_and(|l| l.trim_start().starts_with('#')))
+}
+
+fn string_list(item: Option<&toml_edit::Item>) -> Vec<String> {
+    item.and_then(|i| i.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+fn metadata_ignores(table: Option<&toml_edit::Item>) -> HashSet<String> {
+    let Some(meta) = table.and_then(|t| t.get("metadata")) else { return HashSet::new() };
+    let mut out = HashSet::new();
+    for path in [&["forge", "unused"][..], &["cargo-machete"][..]] {
+        let mut item = Some(meta);
+        for p in path {
+            item = item.and_then(|i| i.get(p));
+        }
+        out.extend(string_list(item.and_then(|i| i.get("ignored"))));
+        out.extend(string_list(item.and_then(|i| i.get("ignore"))));
+    }
+    out
+}
+
+fn parse_dep(key: &str, item: &toml_edit::Item, kind: Kind, target: Option<&str>, line: usize, ws: Option<&Workspace>) -> Dep {
+    let mut dep = Dep { key: key.to_string(), package: key.to_string(), kind, req: None, source: Source::Registry, target: target.map(str::to_string), line, ignored: false };
+    if let Some(req) = item.as_str() {
+        dep.req = Some(req.to_string());
+        return dep;
+    }
+    let Some(t) = item.as_table_like() else { return dep };
+    let s = |k: &str| t.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    if t.get("workspace").and_then(|v| v.as_bool()) == Some(true)
+        && let Some(w) = ws.and_then(|w| w.deps.get(key))
+    {
+        dep.package = w.package.clone();
+        dep.req = w.req.clone();
+        dep.source = w.source.clone();
+    }
+    if let Some(p) = s("package") {
+        dep.package = p;
+    }
+    if let Some(v) = s("version") {
+        dep.req = Some(v);
+    }
+    if t.get("path").is_some() {
+        dep.source = Source::Path;
+    } else if t.get("git").is_some() {
+        dep.source = Source::Git;
+    } else if t.get("registry").is_some() || t.get("registry-index").is_some() {
+        dep.source = Source::OtherRegistry;
+    }
+    dep
+}
+
+fn dep_tables(doc: &toml_edit::Document<String>) -> Vec<(Kind, Option<String>, &dyn toml_edit::TableLike)> {
+    let mut out = Vec::new();
+    for kind in [Kind::Normal, Kind::Dev, Kind::Build] {
+        let names: &[&str] = match kind {
+            Kind::Normal => &["dependencies"],
+            Kind::Dev => &["dev-dependencies", "dev_dependencies"],
+            Kind::Build => &["build-dependencies", "build_dependencies"],
+        };
+        for n in names {
+            if let Some(t) = doc.get(n).and_then(|t| t.as_table_like()) {
+                out.push((kind, None, t));
+            }
+        }
+        if let Some(targets) = doc.get("target").and_then(|t| t.as_table_like()) {
+            for (cfg, item) in targets.iter() {
+                for n in names {
+                    if let Some(t) = item.get(n).and_then(|t| t.as_table_like()) {
+                        out.push((kind, Some(cfg.to_string()), t));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn read_doc(path: &Path) -> Result<(String, toml_edit::Document<String>), String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let doc = toml_edit::Document::parse(text.clone()).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((text, doc))
+}
+
+fn table_deps(text: &str, table: &dyn toml_edit::TableLike, kind: Kind, target: Option<&str>, ws: Option<&Workspace>) -> Vec<Dep> {
+    let lines: Vec<&str> = text.lines().collect();
+    table
+        .iter()
+        .map(|(key, item)| {
+            let line = table.get_key_value(key).and_then(|(k, _)| k.span()).or_else(|| item.span()).map_or(0, |s| line_of(text, s.start));
+            let mut dep = parse_dep(key, item, kind, target, line, ws);
+            dep.ignored = line > 0 && has_ignore_comment(&lines, line);
+            dep
+        })
+        .collect()
+}
+
+pub fn load_package(manifest: &Path, ws: Option<&Workspace>) -> Result<Package, String> {
+    let (text, doc) = read_doc(manifest)?;
+    let pkg = doc.get("package").ok_or_else(|| format!("{}: no [package]", manifest.display()))?;
+    let name = pkg.get("name").and_then(|n| n.as_str()).unwrap_or("?").to_string();
+    let mut deps = Vec::new();
+    for (kind, target, table) in dep_tables(&doc) {
+        deps.extend(table_deps(&text, table, kind, target.as_deref(), ws));
+    }
+    let mut ignored = metadata_ignores(Some(pkg));
+    if let Some(w) = ws {
+        ignored.extend(w.ignored.iter().cloned());
+    }
+    Ok(Package { name, manifest: manifest.to_path_buf(), deps, ignored })
+}
+
+/// A `members` pattern: `*` and `?` match within one path component.
+fn glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
+    fn matches(p: &[u8], s: &[u8]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => matches(&p[1..], s) || (!s.is_empty() && matches(p, &s[1..])),
+            (Some(b'?'), Some(_)) => matches(&p[1..], &s[1..]),
+            (Some(a), Some(b)) if a == b => matches(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    let mut dirs = vec![root.to_path_buf()];
+    for part in pattern.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        let mut next = Vec::new();
+        for d in &dirs {
+            if part.contains(['*', '?']) {
+                let Ok(entries) = fs::read_dir(d) else { continue };
+                let mut found: Vec<PathBuf> = entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && matches(part.as_bytes(), e.file_name().as_encoded_bytes())).map(|e| e.path()).collect();
+                found.sort();
+                next.extend(found);
+            } else {
+                next.push(d.join(part));
+            }
+        }
+        dirs = next;
+    }
+    dirs
+}
+
+pub fn load_workspace(manifest: &Path) -> Result<Workspace, String> {
+    let (text, doc) = read_doc(manifest)?;
+    let root = manifest.parent().unwrap_or(Path::new("."));
+    let mut w = Workspace { manifest: manifest.to_path_buf(), ..Default::default() };
+    let Some(ws) = doc.get("workspace") else { return Ok(w) };
+    if let Some(t) = ws.get("dependencies").and_then(|t| t.as_table_like()) {
+        for d in table_deps(&text, t, Kind::Normal, None, None) {
+            w.deps.insert(d.key.clone(), d);
+        }
+    }
+    w.ignored = metadata_ignores(Some(ws));
+    let exclude: Vec<PathBuf> = string_list(ws.get("exclude")).iter().flat_map(|p| glob(root, p)).collect();
+    let mut members = Vec::new();
+    if doc.get("package").is_some() {
+        members.push(manifest.to_path_buf());
+    }
+    for pattern in string_list(ws.get("members")) {
+        for dir in glob(root, &pattern) {
+            let m = dir.join("Cargo.toml");
+            if m.is_file() && !exclude.contains(&dir) && !members.contains(&m) {
+                members.push(m);
+            }
+        }
+    }
+    w.members = members;
+    Ok(w)
+}
+
+/// The workspace root manifest above (or at) `manifest`, if any.
+fn workspace_root(manifest: &Path) -> Option<PathBuf> {
+    let start = manifest.parent()?;
+    start.ancestors().map(|d| d.join("Cargo.toml")).find(|m| m.is_file() && read_doc(m).is_ok_and(|(_, d)| d.get("workspace").is_some()))
+}
+
+/// The packages a command looks at: the manifest's package, or every member
+/// with `--workspace` (or for a virtual manifest).
+pub fn targets(manifest_path: Option<&Path>, workspace: bool) -> Result<(Option<Workspace>, Vec<Package>), String> {
+    let manifest = match manifest_path {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            find_upwards(&cwd, "Cargo.toml").ok_or("no Cargo.toml here or in a parent directory")?
+        }
+    };
+    let manifest = manifest.canonicalize().map_err(|e| format!("{}: {e}", manifest.display()))?;
+    let (_, doc) = read_doc(&manifest)?;
+    let virtual_manifest = doc.get("package").is_none();
+    let ws = workspace_root(&manifest).map(|m| load_workspace(&m)).transpose()?;
+    let manifests = if workspace || virtual_manifest {
+        match &ws {
+            Some(w) => w.members.clone(),
+            None => vec![manifest.clone()],
+        }
+    } else {
+        vec![manifest.clone()]
+    };
+    let packages = manifests.iter().map(|m| load_package(m, ws.as_ref())).collect::<Result<Vec<_>, _>>()?;
+    if packages.is_empty() {
+        return Err(format!("{}: no packages (a workspace without members?)", manifest.display()));
+    }
+    Ok((ws, packages))
+}
+
+// ---------------------------------------------------------------- unused
+
+/// Blanks `//` and `/* */` comments (keeping newlines), but keeps doc
+/// comments: doctests use the crate's dependencies too. String and char
+/// literals are kept as they are and skipped over.
+pub fn strip_comments(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    let blank = |out: &mut Vec<u8>, s: &[u8]| out.extend(s.iter().map(|&c| if c == b'\n' { b'\n' } else { b' ' }));
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            let end = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |p| i + p);
+            let doc = (b.get(i + 2) == Some(&b'/') && b.get(i + 3) != Some(&b'/')) || b.get(i + 2) == Some(&b'!');
+            if doc {
+                // The text of a doc comment is code (doctests).
+                out.extend_from_slice(b"   ");
+                out.extend_from_slice(&b[i + 3..end]);
+            } else {
+                blank(&mut out, &b[i..end]);
+            }
+            i = end;
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let doc = matches!(b.get(i + 2), Some(b'!')) || (b.get(i + 2) == Some(&b'*') && !matches!(b.get(i + 3), Some(b'*' | b'/')));
+            let mut depth = 0;
+            let mut j = i;
+            while j < b.len() {
+                if b[j] == b'/' && b.get(j + 1) == Some(&b'*') {
+                    depth += 1;
+                    j += 2;
+                } else if b[j] == b'*' && b.get(j + 1) == Some(&b'/') {
+                    depth -= 1;
+                    j += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            let j = j.min(b.len());
+            if doc {
+                out.extend_from_slice(b"   ");
+                out.extend_from_slice(&b[(i + 3).min(j)..j.saturating_sub(2).max(i + 3).min(j)]);
+                out.extend_from_slice(b"  ");
+            } else {
+                blank(&mut out, &b[i..j]);
+            }
+            i = j;
+        } else if c == b'"' || (c == b'r' && matches!(b.get(i + 1), Some(b'"' | b'#')) && (i == 0 || !is_ident(b[i - 1]))) {
+            // String literal (raw strings: r"..", r#".."#).
+            let start = i;
+            if c == b'r' {
+                let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
+                if b.get(i + 1 + hashes) != Some(&b'"') {
+                    out.push(c);
+                    i += 1;
+                    continue;
+                }
+                let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
+                let body = i + 2 + hashes;
+                i = b[body..].windows(close.len()).position(|w| w == close.as_slice()).map_or(b.len(), |p| body + p + close.len());
+            } else {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i = (i + 1).min(b.len());
+            }
+            out.extend_from_slice(&b[start..i]);
+        } else if c == b'\'' {
+            // A char literal ('x', '\n', '\u{..}'), or a lifetime.
+            let end = if b.get(i + 1) == Some(&b'\\') {
+                b[i + 2..].iter().position(|&c| c == b'\'').map(|p| i + 3 + p)
+            } else {
+                let ch_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
+                (b.get(i + 1 + ch_len) == Some(&b'\'')).then_some(i + 2 + ch_len)
+            };
+            let end = end.unwrap_or(i + 1).min(b.len());
+            out.extend_from_slice(&b[i..end]);
+            i = end;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Words before `::` that are not crate names.
+const KEYWORDS: &[&[u8]] = &[b"use", b"pub", b"in", b"as", b"return", b"let", b"mut", b"ref", b"const", b"static", b"type", b"impl", b"for", b"where", b"dyn", b"match", b"if", b"else", b"move", b"crate", b"self", b"super", b"Self"];
+
+fn is_ident(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80
+}
+
+/// The crate names a source file refers to: path roots, `use` roots,
+/// `extern crate`, and quoted paths. A superset: `x::` counts whatever `x`
+/// is, so a dependency is never called unused by mistake for that.
+pub fn referenced_names(src: &str, into: &mut HashMap<String, usize>) {
+    let text = strip_comments(src);
+    let b = text.as_bytes();
+    let skip_ws = |mut i: usize| {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let back_ws = |mut i: usize| {
+        while i > 0 && b[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        i
+    };
+    let ident_at = |i: usize| -> Option<(usize, usize)> {
+        let i = skip_ws(i);
+        let i = if b.get(i..i + 2) == Some(b"r#") { i + 2 } else { i };
+        let end = b[i..].iter().position(|&c| !is_ident(c)).map_or(b.len(), |p| i + p);
+        (end > i && !b[i].is_ascii_digit()).then_some((i, end))
+    };
+    let newlines: Vec<usize> = b.iter().enumerate().filter(|(_, c)| **c == b'\n').map(|(i, _)| i).collect();
+    let add = |name: &[u8], at: usize, into: &mut HashMap<String, usize>| {
+        if let Ok(n) = std::str::from_utf8(name) {
+            let line = newlines.partition_point(|&nl| nl < at) + 1;
+            into.entry(n.to_string()).or_insert(line);
+        }
+    };
+    let mut i = 0;
+    let mut prev_word: &[u8] = b"";
+    while i < b.len() {
+        if !is_ident(b[i]) || (i > 0 && is_ident(b[i - 1])) || b[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let end = b[i..].iter().position(|&c| !is_ident(c)).map_or(b.len(), |p| i + p);
+        let word = &b[i..end];
+        let after = skip_ws(end);
+        // A path root: `x::` not preceded by `y::` (but `::x::` is a root).
+        // (Not a turbofish `f::<T>`, a method `.f::<T>`, or a keyword.)
+        if b.get(after..after + 2) == Some(b"::") && b.get(skip_ws(after + 2)) != Some(&b'<') && !KEYWORDS.contains(&word) {
+            let before = back_ws(i);
+            let root = if before >= 1 && b[before - 1] == b'.' {
+                false
+            } else if before >= 2 && &b[before - 2..before] == b"::" {
+                let p = back_ws(before - 2);
+                p == 0 || !(is_ident(b[p - 1]) || matches!(b[p - 1], b'>' | b')'))
+            } else {
+                true
+            };
+            if root {
+                add(word, i, into);
+            }
+        }
+        // `"x"`: a path in an attribute string (`with = "x"`).
+        if i > 0 && b[i - 1] == b'"' && b.get(end) == Some(&b'"') {
+            add(word, i, into);
+        }
+        if word == b"crate"
+            && prev_word == b"extern"
+            && let Some((s, e)) = ident_at(end)
+        {
+            add(&b[s..e], s, into);
+        }
+        if word == b"use" {
+            // `use x;`, `use x as y;`, `use ::x;`, `use {x, y::z};`
+            let mut j = skip_ws(end);
+            if b.get(j..j + 2) == Some(b"::") {
+                j = skip_ws(j + 2);
+            }
+            if b.get(j) == Some(&b'{') {
+                let mut depth = 0;
+                let mut expect = true;
+                while j < b.len() {
+                    match b[j] {
+                        b'{' => {
+                            depth += 1;
+                            expect = depth == 1;
+                        }
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        b',' if depth == 1 => expect = true,
+                        b';' => break,
+                        c if expect && depth == 1 && is_ident(c) => {
+                            if let Some((s, e)) = ident_at(j) {
+                                add(&b[s..e], s, into);
+                                j = e;
+                                expect = false;
+                                continue;
+                            }
+                        }
+                        c if !c.is_ascii_whitespace() && c != b':' => expect = false,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+            } else if let Some((s, e)) = ident_at(j) {
+                add(&b[s..e], s, into);
+            }
+        }
+        prev_word = word;
+        i = end;
+    }
+}
+
+/// The `.rs` files of a package, nested packages and `target` left out.
+fn rust_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            let path = e.path();
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let Ok(ty) = e.file_type() else { continue };
+            if ty.is_dir() {
+                if name.starts_with('.') || name == "target" || path.join("Cargo.toml").is_file() {
+                    continue;
+                }
+                stack.push(path);
+            } else if name.ends_with(".rs") {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The `[lib] name` of a crate in Cargo's registry sources, when it is not
+/// the package name (`md-5` is `md5`).
+fn registry_lib_names(package: &str, registries: &[PathBuf]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let prefix = format!("{package}-");
+    for r in registries {
+        let Ok(entries) = fs::read_dir(r) else { continue };
+        for e in entries.flatten() {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            if n.strip_prefix(&prefix).is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+                && let Ok((_, doc)) = read_doc(&e.path().join("Cargo.toml"))
+                && let Some(lib) = doc.get("lib").and_then(|l| l.get("name")).and_then(|n| n.as_str())
+            {
+                out.insert(lib.replace('-', "_"));
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug)]
+pub struct Unused<'a> {
+    pub package: &'a Package,
+    pub deps: Vec<&'a Dep>,
+}
+
+/// The dependencies of `pkg` that none of its sources name.
+pub fn find_unused(pkg: &Package) -> Vec<&Dep> {
+    let dir = pkg.manifest.parent().unwrap_or(Path::new("."));
+    let mut used = HashMap::new();
+    for f in rust_files(dir) {
+        if let Ok(src) = fs::read_to_string(&f) {
+            referenced_names(&src, &mut used);
+        }
+    }
+    let mut registries: Option<Vec<PathBuf>> = None;
+    let mut out = Vec::new();
+    for d in &pkg.deps {
+        if d.ignored || pkg.ignored.contains(&d.key) || pkg.ignored.contains(&d.package) {
+            continue;
+        }
+        let name = d.key.replace('-', "_");
+        if used.contains_key(&name) {
+            continue;
+        }
+        // The same dependency may be listed twice (a target table, or both
+        // normal and dev): one use covers every entry.
+        if !d.renamed() {
+            let regs = registries.get_or_insert_with(|| fs::read_dir(cargo_home().join("registry/src")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default());
+            if registry_lib_names(&d.package, regs).iter().any(|lib| used.contains_key(lib)) {
+                continue;
+            }
+        }
+        out.push(d);
+    }
+    out
+}
+
+struct UnusedOpts {
+    manifest: Option<PathBuf>,
+    workspace: bool,
+    json: bool,
+}
+
+const UNUSED_USAGE: &str = "usage: forge unused [--manifest-path PATH] [--workspace] [--json]\n\n\
+\x20 Lists dependencies that no Rust source of the package names. Silence one with\n\
+\x20 `# forge-unused: ignore` on its line, or [package.metadata.forge.unused] ignored = [..].\n\
+\x20 exit status: 1 when unused dependencies are found";
+
+pub fn unused_cmd(args: &[String]) -> i32 {
+    let mut o = UnusedOpts { manifest: None, workspace: false, json: false };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--manifest-path" => match it.next() {
+                Some(p) => o.manifest = Some(p.into()),
+                None => return usage_error(UNUSED_USAGE, "--manifest-path needs a value"),
+            },
+            _ if a.starts_with("--manifest-path=") => o.manifest = Some(a["--manifest-path=".len()..].into()),
+            "--workspace" | "--all" => o.workspace = true,
+            "--json" => o.json = true,
+            "-h" | "--help" => {
+                eprintln!("{UNUSED_USAGE}");
+                return 0;
+            }
+            _ => return usage_error(UNUSED_USAGE, &format!("unknown option {a}")),
+        }
+    }
+    match unused(&o) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("forge unused: {e}");
+            2
+        }
+    }
+}
+
+fn usage_error(usage: &str, msg: &str) -> i32 {
+    eprintln!("forge: {msg}\n{usage}");
+    2
+}
+
+fn relative(path: &Path) -> String {
+    let cwd = std::env::current_dir().ok().and_then(|c| c.canonicalize().ok());
+    cwd.and_then(|c| path.strip_prefix(c).ok().map(|p| p.display().to_string())).unwrap_or_else(|| path.display().to_string())
+}
+
+fn unused(o: &UnusedOpts) -> Result<i32, String> {
+    let (ws, packages) = targets(o.manifest.as_deref(), o.workspace)?;
+    let results: Vec<Unused> = packages.iter().map(|p| Unused { package: p, deps: find_unused(p) }).collect();
+    // `[workspace.dependencies]` that no member inherits.
+    let mut ws_unused: Vec<&Dep> = Vec::new();
+    if let Some(w) = &ws
+        && (o.workspace || packages.len() > 1 || packages.iter().any(|p| p.manifest == w.manifest))
+        && packages.len() == w.members.len()
+    {
+        let manifests: Vec<String> = w.members.iter().filter_map(|m| fs::read_to_string(m).ok()).collect();
+        for d in w.deps.values() {
+            if d.ignored || w.ignored.contains(&d.key) {
+                continue;
+            }
+            let inherited = manifests.iter().any(|text| {
+                toml_edit::Document::parse(text.clone()).is_ok_and(|doc| dep_tables(&doc).iter().any(|(_, _, t)| t.get(&d.key).and_then(|i| i.as_table_like()).and_then(|t| t.get("workspace")).and_then(|v| v.as_bool()) == Some(true)))
+            });
+            if !inherited {
+                ws_unused.push(d);
+            }
+        }
+    }
+    let total: usize = results.iter().map(|r| r.deps.len()).sum::<usize>() + ws_unused.len();
+    if o.json {
+        let dep = |d: &Dep, manifest: &Path| json!({ "name": d.key, "package": d.package, "kind": d.kind.table(), "target": d.target, "manifest": manifest.display().to_string(), "line": d.line });
+        let out = json!({
+            "packages": results.iter().map(|r| json!({
+                "name": r.package.name,
+                "manifest": r.package.manifest.display().to_string(),
+                "unused": r.deps.iter().map(|d| dep(d, &r.package.manifest)).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "workspace_unused": ws.as_ref().map(|w| ws_unused.iter().map(|d| dep(d, &w.manifest)).collect::<Vec<_>>()).unwrap_or_default(),
+            "unused_count": total,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+        return Ok(i32::from(total > 0));
+    }
+    let c = Paint::stdout();
+    let mut out = String::new();
+    let width = results.iter().flat_map(|r| &r.deps).chain(&ws_unused).map(|d| d.key.len()).max().unwrap_or(0);
+    let row = |out: &mut String, d: &Dep, manifest: &Path| {
+        let kind = match &d.target {
+            Some(t) => format!("{} ({t})", d.kind.table()),
+            None => d.kind.table().to_string(),
+        };
+        let _ = writeln!(out, "  {}  {}  {}", pad(&c.yellow(&d.key), d.key.len(), width), pad(&kind, kind.len(), 20), c.dim(&format!("{}:{}", relative(manifest), d.line)));
+    };
+    for r in results.iter().filter(|r| !r.deps.is_empty()) {
+        let _ = writeln!(out, "{} {}", c.bold(&r.package.name), c.dim(&relative(&r.package.manifest)));
+        for d in &r.deps {
+            row(&mut out, d, &r.package.manifest);
+        }
+    }
+    if let (Some(w), false) = (&ws, ws_unused.is_empty()) {
+        let _ = writeln!(out, "{} {}", c.bold("[workspace.dependencies]"), c.dim("not inherited by any member"));
+        for d in &ws_unused {
+            row(&mut out, d, &w.manifest);
+        }
+    }
+    if total == 0 {
+        let _ = writeln!(out, "{}", c.green(&format!("ok: no unused dependencies in {} {}", packages.len(), if packages.len() == 1 { "package" } else { "packages" })));
+    } else {
+        let hit = results.iter().filter(|r| !r.deps.is_empty()).count();
+        let _ = writeln!(
+            out,
+            "\n{}",
+            c.yellow(&format!("{total} unused {} in {hit} of {} {}", if total == 1 { "dependency" } else { "dependencies" }, packages.len(), if packages.len() == 1 { "package" } else { "packages" }))
+        );
+        let _ = writeln!(out, "{}", c.dim("false positive? add `# forge-unused: ignore` to its line, or list it in [package.metadata.forge.unused] ignored"));
+    }
+    print!("{out}");
+    Ok(i32::from(total > 0))
+}
+
+// ---------------------------------------------------------------- outdated
+
+/// The sparse index path of a crate: `1/a`, `2/ab`, `3/a/abc`, `se/rd/serde`.
+pub fn index_path(name: &str) -> String {
+    let n = name.to_ascii_lowercase();
+    match n.len() {
+        1 => format!("1/{n}"),
+        2 => format!("2/{n}"),
+        3 => format!("3/{}/{n}", &n[..1]),
+        _ => format!("{}/{}/{n}", &n[..2], &n[2..4]),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub version: Version,
+    pub yanked: bool,
+}
+
+/// The releases in a sparse index file (one JSON object per line).
+pub fn parse_index(text: &str) -> Vec<Release> {
+    let mut out: Vec<Release> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| {
+            let v: Value = serde_json::from_str(l).ok()?;
+            Some(Release { version: Version::parse(v.get("vers")?.as_str()?)?, yanked: v.get("yanked").and_then(Value::as_bool).unwrap_or(false) })
+        })
+        .collect();
+    out.sort_by(|a, b| a.version.cmp(&b.version));
+    out
+}
+
+/// Cargo's cache of a sparse index file: a version byte, a u32 index
+/// version, a header (ETag) and NUL-separated `version, JSON` pairs.
+pub fn parse_cargo_cache(data: &[u8]) -> Option<String> {
+    let rest = data.get(5..)?;
+    let mut parts = rest.split(|&b| b == 0);
+    parts.next()?;
+    let mut text = String::new();
+    while let (Some(_vers), Some(line)) = (parts.next(), parts.next()) {
+        if line.is_empty() {
+            continue;
+        }
+        text.push_str(std::str::from_utf8(line).ok()?);
+        text.push('\n');
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+fn cargo_cache_files(name: &str) -> Vec<PathBuf> {
+    let rel = index_path(name);
+    fs::read_dir(cargo_home().join("registry/index"))
+        .map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("index.crates.io-")).map(|e| e.path().join(".cache").join(&rel)).filter(|p| p.is_file()).collect())
+        .unwrap_or_default()
+}
+
+fn forge_cache(name: &str) -> PathBuf {
+    crate::store::forge_home().join("index-cache").join(index_path(name))
+}
+
+/// The freshest cached copy: forge's own cache or Cargo's.
+fn cached_index(name: &str) -> Option<Vec<Release>> {
+    let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    let mut candidates: Vec<(Option<std::time::SystemTime>, bool, PathBuf)> = Vec::new();
+    let own = forge_cache(name);
+    if own.is_file() {
+        candidates.push((mtime(&own), false, own));
+    }
+    for p in cargo_cache_files(name) {
+        candidates.push((mtime(&p), true, p));
+    }
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
+    candidates.into_iter().find_map(|(_, cargo, p)| {
+        let data = fs::read(&p).ok()?;
+        let text = if cargo { parse_cargo_cache(&data)? } else { String::from_utf8(data).ok()? };
+        let r = parse_index(&text);
+        (!r.is_empty()).then_some(r)
+    })
+}
+
+/// Downloads the index files of `names` into forge's cache, with one
+/// `curl --parallel` run. Names that fail keep their old cache.
+fn fetch_index(names: &[String]) -> Result<(), String> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let base = std::env::var("FORGE_INDEX_URL").unwrap_or_else(|_| "https://index.crates.io".into());
+    let base = base.trim_end_matches('/');
+    let dir = crate::private_tmp::PrivateDir::new("index").map_err(|e| e.to_string())?;
+    let mut config = String::new();
+    for (i, n) in names.iter().enumerate() {
+        let out = dir.path().join(format!("{i}"));
+        let _ = writeln!(config, "url = \"{base}/{}\"\noutput = \"{}\"", index_path(n), out.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
+    }
+    dir.create_file("curl.cfg").and_then(|mut f| std::io::Write::write_all(&mut f, config.as_bytes())).map_err(|e| e.to_string())?;
+    let status = Command::new("curl")
+        .args(["--silent", "--fail", "--location", "--compressed", "--max-time", "60", "--parallel", "--parallel-max", "16", "--config"])
+        .arg(dir.path().join("curl.cfg"))
+        .status()
+        .map_err(|e| format!("curl: {e}"))?;
+    let mut fetched = 0;
+    for (i, n) in names.iter().enumerate() {
+        let tmp = dir.path().join(format!("{i}"));
+        let Ok(text) = fs::read_to_string(&tmp) else { continue };
+        if parse_index(&text).is_empty() {
+            continue;
+        }
+        let dest = forge_cache(n);
+        if let Some(p) = dest.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let staged = dest.with_extension(format!("tmp-{}", std::process::id()));
+        if fs::write(&staged, &text).is_ok() && fs::rename(&staged, &dest).is_err() {
+            let _ = fs::remove_file(&staged);
+        }
+        fetched += 1;
+    }
+    if fetched == 0 && !status.success() {
+        return Err(format!("could not reach {base} (curl exited with {status})"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outdated {
+    pub name: String,
+    pub project: Option<Version>,
+    pub compat: Option<Version>,
+    pub latest: Option<Version>,
+}
+
+impl Outdated {
+    pub fn is_outdated(&self) -> bool {
+        match &self.project {
+            Some(p) => self.latest.as_ref().is_some_and(|l| l > p) || self.compat.as_ref().is_some_and(|c| c > p),
+            None => false,
+        }
+    }
+}
+
+/// Compat: the newest release `req` accepts. Latest: the newest stable
+/// release (or the newest pre-release if there is no stable one). Yanked
+/// releases count for neither.
+pub fn classify(name: &str, project: Option<Version>, req: &VersionReq, releases: &[Release]) -> Outdated {
+    let live = || releases.iter().filter(|r| !r.yanked).map(|r| &r.version);
+    let compat = live().filter(|v| req.matches(v)).max().cloned();
+    let latest = live().filter(|v| !v.is_pre()).max().or_else(|| live().max()).cloned();
+    Outdated { name: name.to_string(), project, compat, latest }
+}
+
+/// The locked version of a dependency: the newest one of that name the
+/// requirement accepts.
+fn locked_version(lock: Option<&Lockfile>, name: &str, req: Option<&VersionReq>) -> Option<Version> {
+    lock?.packages.iter().filter(|p| p.name == name && p.is_crates_io()).filter_map(|p| Version::parse(&p.version)).filter(|v| req.is_none_or(|r| r.matches(v) || r.contains(v))).max()
+}
+
+struct OutdatedOpts {
+    manifest: Option<PathBuf>,
+    workspace: bool,
+    root_only: bool,
+    offline: bool,
+    json: bool,
+}
+
+const OUTDATED_USAGE: &str = "usage: forge outdated [--manifest-path PATH] [--workspace] [--root-deps-only] [--offline] [--json]\n\n\
+\x20 Compares the locked version of each crates.io dependency (Project) with the newest\n\
+\x20 release its requirement accepts (Compat) and the newest stable release (Latest).\n\
+\x20 --root-deps-only  leave out the transitive dependencies from Cargo.lock\n\
+\x20 --offline         use the cached index only ($FORGE_HOME/index-cache, Cargo's cache)";
+
+pub fn outdated_cmd(args: &[String]) -> i32 {
+    let mut o = OutdatedOpts { manifest: None, workspace: false, root_only: false, offline: false, json: false };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--manifest-path" => match it.next() {
+                Some(p) => o.manifest = Some(p.into()),
+                None => return usage_error(OUTDATED_USAGE, "--manifest-path needs a value"),
+            },
+            _ if a.starts_with("--manifest-path=") => o.manifest = Some(a["--manifest-path=".len()..].into()),
+            "--workspace" | "-w" => o.workspace = true,
+            "--root-deps-only" | "-R" => o.root_only = true,
+            "--offline" | "-o" => o.offline = true,
+            "--json" => o.json = true,
+            "-h" | "--help" => {
+                eprintln!("{OUTDATED_USAGE}");
+                return 0;
+            }
+            _ => return usage_error(OUTDATED_USAGE, &format!("unknown option {a}")),
+        }
+    }
+    match outdated(&o) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("forge outdated: {e}");
+            2
+        }
+    }
+}
+
+struct Row {
+    package: Option<String>,
+    kind: Option<Kind>,
+    result: Outdated,
+}
+
+fn outdated(o: &OutdatedOpts) -> Result<i32, String> {
+    let (ws, packages) = targets(o.manifest.as_deref(), o.workspace)?;
+    let lock_dir = ws.as_ref().map(|w| w.manifest.clone()).unwrap_or_else(|| packages[0].manifest.clone());
+    let lock = lock_dir.parent().map(|d| d.join("Cargo.lock")).and_then(|p| fs::read_to_string(p).ok()).map(|t| parse_lockfile(&t)).transpose()?;
+    let local: HashSet<&str> = lock.iter().flat_map(|l| &l.packages).filter(|p| p.source.is_none()).map(|p| p.name.as_str()).collect();
+
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for p in &packages {
+        names.extend(p.deps.iter().filter(|d| d.source == Source::Registry).map(|d| d.package.clone()));
+    }
+    // Transitive: every crates.io package of the lock file that the
+    // selected packages reach.
+    let mut transitive: Vec<(String, Version)> = Vec::new();
+    if !o.root_only && let Some(l) = &lock {
+        let edges = l.edges();
+        let selected: HashSet<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+        let mut stack: Vec<usize> = l.packages.iter().enumerate().filter(|(_, p)| p.source.is_none() && selected.contains(p.name.as_str())).map(|(i, _)| i).collect();
+        let mut seen: HashSet<usize> = stack.iter().copied().collect();
+        while let Some(i) = stack.pop() {
+            for &d in &edges[i] {
+                if seen.insert(d) {
+                    stack.push(d);
+                }
+            }
+        }
+        let direct: HashSet<&str> = packages.iter().flat_map(|p| &p.deps).map(|d| d.package.as_str()).collect();
+        let mut t: Vec<(String, Version)> =
+            seen.iter().map(|&i| &l.packages[i]).filter(|p| p.is_crates_io() && !direct.contains(p.name.as_str())).filter_map(|p| Some((p.name.clone(), Version::parse(&p.version)?))).collect();
+        t.sort();
+        t.dedup();
+        names.extend(t.iter().map(|(n, _)| n.clone()));
+        transitive = t;
+    }
+    let names: Vec<String> = names.into_iter().filter(|n| !local.contains(n.as_str())).collect();
+    if !o.offline
+        && let Err(e) = fetch_index(&names)
+    {
+        eprintln!("forge outdated: warning: {e}; using the cached index");
+    }
+    let mut index: HashMap<&str, Vec<Release>> = HashMap::new();
+    let mut missing = Vec::new();
+    for n in &names {
+        match cached_index(n) {
+            Some(r) => {
+                index.insert(n.as_str(), r);
+            }
+            None => missing.push(n.clone()),
+        }
+    }
+
+    let mut rows = Vec::new();
+    for p in &packages {
+        let mut seen = HashSet::new();
+        for d in p.deps.iter().filter(|d| d.source == Source::Registry) {
+            if !seen.insert((d.package.clone(), d.kind)) {
+                continue;
+            }
+            let Some(releases) = index.get(d.package.as_str()) else { continue };
+            let req = d.req.as_deref().and_then(VersionReq::parse).unwrap_or_else(|| VersionReq::parse("*").unwrap());
+            let project = locked_version(lock.as_ref(), &d.package, Some(&req));
+            rows.push(Row { package: Some(p.name.clone()), kind: Some(d.kind), result: classify(&d.key, project, &req, releases) });
+        }
+    }
+    for (name, v) in &transitive {
+        let Some(releases) = index.get(name.as_str()) else { continue };
+        let req = VersionReq::parse(&format!("^{v}")).unwrap_or_else(|| VersionReq::parse("*").unwrap());
+        rows.push(Row { package: None, kind: None, result: classify(name, Some(v.clone()), &req, releases) });
+    }
+
+    let outdated_count = rows.iter().filter(|r| r.result.is_outdated()).count();
+    let vs = |v: &Option<Version>| v.as_ref().map(|v| v.to_string());
+    if o.json {
+        let out = json!({
+            "dependencies": rows.iter().map(|r| json!({
+                "name": r.result.name,
+                "package": r.package,
+                "kind": r.kind.map(Kind::label),
+                "transitive": r.package.is_none(),
+                "project": vs(&r.result.project),
+                "compat": vs(&r.result.compat),
+                "latest": vs(&r.result.latest),
+                "outdated": r.result.is_outdated(),
+            })).collect::<Vec<_>>(),
+            "outdated_count": outdated_count,
+            "not_in_index": missing,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+        return Ok(0);
+    }
+
+    let c = Paint::stdout();
+    let mut out = String::new();
+    if !missing.is_empty() {
+        eprintln!("forge outdated: warning: no index data for {} (offline and not cached?)", missing.join(", "));
+    }
+    let shown: Vec<&Row> = rows.iter().filter(|r| r.result.is_outdated()).collect();
+    if shown.is_empty() {
+        let _ = writeln!(out, "{}", c.green(&format!("ok: all {} dependencies are up to date", rows.len())));
+        print!("{out}");
+        return Ok(0);
+    }
+    let cell = |v: &Option<Version>, project: &Option<Version>| match v {
+        Some(v) if Some(v) != project.as_ref() => v.to_string(),
+        _ => "---".to_string(),
+    };
+    let mut groups: Vec<(String, Vec<&Row>)> = Vec::new();
+    for r in &shown {
+        let title = r.package.clone().unwrap_or_else(|| "transitive dependencies (Cargo.lock)".into());
+        match groups.iter_mut().find(|(t, _)| *t == title) {
+            Some((_, g)) => g.push(r),
+            None => groups.push((title, vec![r])),
+        }
+    }
+    let w_name = shown.iter().map(|r| r.result.name.len()).max().unwrap_or(0).max(4);
+    let w_ver = shown.iter().flat_map(|r| [&r.result.project, &r.result.compat, &r.result.latest]).map(|v| v.as_ref().map_or(3, |v| v.to_string().len())).max().unwrap_or(0).max(7);
+    for (gi, (title, group)) in groups.iter().enumerate() {
+        if gi > 0 {
+            out.push('\n');
+        }
+        let _ = writeln!(out, "{}", c.bold(title));
+        let header = format!("{:w_name$}  {:w_ver$}  {:w_ver$}  {:w_ver$}  Kind", "Name", "Project", "Compat", "Latest");
+        let _ = writeln!(out, "{}", c.dim(&header));
+        for r in group {
+            let project = r.result.project.as_ref().map_or("---".to_string(), |v| v.to_string());
+            let compat = cell(&r.result.compat, &r.result.project);
+            let latest = cell(&r.result.latest, &r.result.project);
+            let compat_c = if compat == "---" { c.dim(&compat) } else { c.green(&compat) };
+            let latest_c = if latest == "---" { c.dim(&latest) } else if r.result.latest != r.result.compat { c.red(&latest) } else { c.yellow(&latest) };
+            let kind = r.kind.map_or("transitive", Kind::label);
+            let _ = writeln!(
+                out,
+                "{}  {}  {}  {}  {}",
+                pad(&r.result.name, r.result.name.len(), w_name),
+                pad(&project, project.len(), w_ver),
+                pad(&compat_c, compat.len(), w_ver),
+                pad(&latest_c, latest.len(), w_ver),
+                c.dim(kind)
+            );
+        }
+    }
+    let _ = writeln!(out, "\n{}", c.yellow(&format!("{outdated_count} of {} dependencies can be updated (Compat: `forge update`; Latest: edit Cargo.toml)", rows.len())));
+    print!("{out}");
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(src: &str) -> BTreeSet<String> {
+        let mut m = HashMap::new();
+        referenced_names(src, &mut m);
+        m.into_keys().collect()
+    }
+
+    fn set(list: &[&str]) -> BTreeSet<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn finds_crate_references() {
+        let src = r#"
+use serde::Deserialize;
+use anyhow;
+use ::log as logging;
+use {rand::Rng, regex::Regex};
+extern crate libc;
+#[tokio::main]
+async fn main() {
+    let _ = std::collections::HashMap::<u8, u8>::new();
+    let x: Vec<u8> = itertools::repeat_n(0, 3).collect();
+    <Vec<u8>>::new();
+    foo.bar::<u8>();
+    #[serde(with = "humantime_serde")]
+    let s = "not_a_crate here";
+    once_cell :: sync::Lazy::new(|| 0);
+}
+"#;
+        assert_eq!(names(src), set(&["anyhow", "humantime_serde", "itertools", "libc", "log", "once_cell", "rand", "regex", "serde", "std", "tokio"]));
+    }
+
+    #[test]
+    fn comments_do_not_count_but_doc_comments_do() {
+        let src = "// uses fake_one::x\n/* fake_two::y /* nested */ fake_three::z */\n/// ```\n/// doc_crate::run();\n/// ```\n//! inner_doc::x\n/** block_doc::x */\nfn f() { let c = '\"'; let s = \"a // b\"; real::x(); }\n";
+        assert_eq!(names(src), set(&["block_doc", "doc_crate", "inner_doc", "real"]));
+        // Line numbers survive comment removal.
+        let mut m = HashMap::new();
+        referenced_names(src, &mut m);
+        assert_eq!(m["real"], 8);
+    }
+
+    #[test]
+    fn index_paths_follow_the_sparse_layout() {
+        assert_eq!(index_path("a"), "1/a");
+        assert_eq!(index_path("ab"), "2/ab");
+        assert_eq!(index_path("abc"), "3/a/abc");
+        assert_eq!(index_path("Serde_JSON"), "se/rd/serde_json");
+    }
+
+    const INDEX: &str = r#"{"name":"rand","vers":"0.8.4","deps":[],"cksum":"x","features":{},"yanked":false}
+{"name":"rand","vers":"0.8.5","deps":[],"cksum":"x","features":{},"yanked":false}
+{"name":"rand","vers":"0.8.6","deps":[],"cksum":"x","features":{},"yanked":true}
+{"name":"rand","vers":"0.9.0","deps":[],"cksum":"x","features":{},"yanked":false}
+{"name":"rand","vers":"0.9.1","deps":[],"cksum":"x","features":{},"yanked":false}
+{"name":"rand","vers":"0.10.0-rc.1","deps":[],"cksum":"x","features":{},"yanked":false}
+"#;
+
+    #[test]
+    fn parses_index_lines_and_classifies() {
+        let r = parse_index(INDEX);
+        assert_eq!(r.len(), 6);
+        assert!(r[2].yanked);
+        let v = |s: &str| Some(Version::parse(s).unwrap());
+        let c = classify("rand", v("0.8.4"), &VersionReq::parse("0.8").unwrap(), &r);
+        assert_eq!((c.compat.clone(), c.latest.clone()), (v("0.8.5"), v("0.9.1")));
+        assert!(c.is_outdated());
+        let c = classify("rand", v("0.9.1"), &VersionReq::parse("0.9").unwrap(), &r);
+        assert_eq!((c.compat.clone(), c.latest.clone()), (v("0.9.1"), v("0.9.1")));
+        assert!(!c.is_outdated());
+        // Pre-releases only when asked for.
+        let c = classify("rand", v("0.10.0-rc.1"), &VersionReq::parse("^0.10.0-rc.1").unwrap(), &r);
+        assert_eq!(c.compat, v("0.10.0-rc.1"));
+        let only_pre = parse_index("{\"vers\":\"1.0.0-alpha\"}\n");
+        assert_eq!(classify("x", None, &VersionReq::parse("*").unwrap(), &only_pre).latest, v("1.0.0-alpha"));
+    }
+
+    #[test]
+    fn reads_cargos_index_cache() {
+        let mut data = vec![3u8, 2, 0, 0, 0];
+        data.extend_from_slice(b"etag: \"abc\"\0");
+        for line in INDEX.lines().take(2) {
+            let vers = serde_json::from_str::<Value>(line).unwrap()["vers"].as_str().unwrap().to_string();
+            data.extend_from_slice(vers.as_bytes());
+            data.push(0);
+            data.extend_from_slice(line.as_bytes());
+            data.push(0);
+        }
+        let text = parse_cargo_cache(&data).unwrap();
+        assert_eq!(parse_index(&text).len(), 2);
+        assert!(parse_cargo_cache(&[3, 2]).is_none());
+    }
+
+    #[test]
+    fn globs_members() {
+        let dir = crate::private_tmp::PrivateDir::new("glob-test").unwrap();
+        for d in ["crates/a", "crates/b", "crates/bb", "tools/x"] {
+            fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
+        let rel = |v: Vec<PathBuf>| v.iter().map(|p| p.strip_prefix(dir.path()).unwrap().display().to_string()).collect::<Vec<_>>();
+        assert_eq!(rel(glob(dir.path(), "crates/*")), ["crates/a", "crates/b", "crates/bb"]);
+        assert_eq!(rel(glob(dir.path(), "crates/b?")), ["crates/bb"]);
+        assert_eq!(rel(glob(dir.path(), "tools/x")), ["tools/x"]);
+    }
+}
