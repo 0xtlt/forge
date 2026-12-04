@@ -110,11 +110,37 @@ fn page_multiples_and_residuals_are_probed() {
 #[test]
 fn realigned_frames_probe_the_alignment_gap() {
     // `and sp, #-65536` can drop sp by 64 KiB - 16: a loop touches each
-    // page of the gap down to the new sp.
+    // page of the gap down to the new sp using a non-destructive load.
     let csel = 0x9a91_8210u32;
+    let ldr_xzr_x16 = 0xf940_021fu32;
+    let ldr_xzr_sp = 0xf940_03ffu32;
     for t in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
         let w = a64_words(&compile(&frame_ir(64, 65536), t));
         assert!(w.contains(&csel), "{t}: {w:08x?}");
+        assert!(w.contains(&ldr_xzr_x16), "{t}: {w:08x?}");
+    }
+    // Zero-size over-aligned slots (locals == 0) must never use a destructive
+    // store probe, which would clobber saved x29 when sp is already aligned.
+    let zst_align = |align: u32| {
+        format!(
+            "decl @sink(i64) import
+func @zst() -> i64 export {{
+  ss0 = slot 0 align {align}
+block0:
+  v0 = stack_addr ss0
+  call @sink(v0)
+  return v0
+}}
+"
+        )
+    };
+    for t in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+        let w4k = a64_words(&compile(&zst_align(4096), t));
+        assert!(w4k.contains(&ldr_xzr_sp), "{t}: {w4k:08x?}");
+        assert!(!w4k.contains(&A64_PROBE_SP), "{t}: {w4k:08x?}");
+        let w64k = a64_words(&compile(&zst_align(65536), t));
+        assert!(w64k.contains(&ldr_xzr_x16), "{t}: {w64k:08x?}");
+        assert!(!w64k.contains(&A64_PROBE_SP), "{t}: {w64k:08x?}");
     }
     for t in X86 {
         let code = compile(&frame_ir(64, 65536), t);

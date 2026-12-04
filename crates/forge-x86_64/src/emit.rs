@@ -1262,6 +1262,17 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
     let canary_bytes = if canary.is_some() { 8 } else { 0 };
     let max_align = slots.iter().map(|s| s.1.max(1)).fold(lc.outgoing_align, u32::max);
     let realign = if max_align > 16 { max_align } else { 0 };
+    let too_big = || CodegenError::Abi(format!("stack frame of `{}` exceeds 2 GiB", f.name));
+    let raw_sum = items.iter().try_fold(outgoing as u64, |o, &(_, size, align, _)| {
+        if u64::from(align) > X86_FRAME_MAX {
+            return None;
+        }
+        let next = o.checked_add(u64::from(size))?;
+        (next <= X86_FRAME_MAX).then_some(next)
+    });
+    if raw_sum.is_none_or(|t| t + canary_bytes as u64 + 8 * saved.len() as u64 + u64::from(realign) > X86_FRAME_MAX) {
+        return Err(too_big());
+    }
     // 0: bottom window, 1: middle, 2: top window.
     let mut place = vec![1u8; items.len()];
     if !env_flag_frame_order() {
@@ -1271,12 +1282,13 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
         // The top window loses the callee-saved pushes and the padding
         // that aligns the frame (as estimated from the sizes; alignment
         // gaps may push the last items out).
-        let est = align_up(items.iter().fold(outgoing, |o, it| align_up(o, it.2) + it.1), 8) + canary_bytes;
-        let pad = align_up(est, 16) - est + if saved.len() % 2 == 1 { 8 } else { 0 };
+        let align_up_u64 = |v: u64, a: u64| v.div_ceil(a) * a;
+        let est = align_up_u64(items.iter().fold(outgoing as u64, |o, it| align_up_u64(o, it.2 as u64) + it.1 as u64), 8) + canary_bytes as u64;
+        let pad = align_up_u64(est, 16) - est + if saved.len() % 2 == 1 { 8 } else { 0 };
         let mut top_cap: i64 = if realign == 0 { 128 - 8 * saved.len() as i64 - pad as i64 - canary_bytes as i64 } else { 0 };
         let mut bot_cap: i64 = 128 - outgoing as i64;
         for i in order {
-            let sz = align_up(items[i].1, items[i].2) as i64;
+            let sz = align_up_u64(items[i].1 as u64, items[i].2 as u64) as i64;
             if sz <= top_cap {
                 top_cap -= sz;
                 place[i] = 2;
@@ -1300,7 +1312,6 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
     // Every rsp/rbp-relative access takes an i32 displacement: a frame past
     // 2 GiB (or one whose layout overflows u32) is refused instead of
     // wrapping into a frame smaller than its slots.
-    let too_big = || CodegenError::Abi(format!("stack frame of `{}` exceeds 2 GiB", f.name));
     let total = seq.iter().try_fold(outgoing as u64, |o, &i| {
         let (_, size, align, _) = items[i];
         let end = (o.div_ceil(align as u64) * align as u64) + size as u64;

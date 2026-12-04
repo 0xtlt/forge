@@ -415,6 +415,8 @@ const STACK_PROBE_PAGE: u32 = 4096;
 const STACK_PROBE_MAX_UNPROBED: u32 = 1024;
 /// `str xzr, [sp]`: touches the page at sp (a guard page faults).
 const STR_XZR_SP: u32 = 0xf900_03ff;
+/// `ldr xzr, [sp]`: non-destructive page probe (safe even if sp == saved x29).
+const LDR_XZR_SP: u32 = 0xf940_03ff;
 /// `cmp x16, x17` (`subs xzr, x16, x17`).
 const CMP_X16_X17: u32 = 0xeb11_021f;
 /// `csel x16, x16, x17, hi`.
@@ -5121,20 +5123,22 @@ impl Emitter<'_> {
             let bits = logical_imm(!(fr.realign as u64 - 1), 64).unwrap();
             self.put(enc_logic_imm(AluOp::And, Size::X, 31, 16, bits));
             if fr.realign > STACK_PROBE_PAGE {
-                // Touch every page from the old sp (x16) down to the new one:
+                // Touch every page from the old sp (x16) down to the new one
+                // with a non-destructive load (if locals == 0 and sp was
+                // already aligned, sp still points at the saved frame record):
                 //   mov x17, sp
                 //   top: sub x16, x16, #1, lsl #12 ; cmp x16, x17
-                //        csel x16, x16, x17, hi ; str xzr, [x16] ; b.hi top
+                //        csel x16, x16, x17, hi ; ldr xzr, [x16] ; b.hi top
                 self.put(enc_alu_imm12(AluOp::Add, Size::X, 17, 31, 0, false));
                 let top = self.pos();
                 self.put(enc_alu_imm12(AluOp::Sub, Size::X, 16, 16, 1, true));
                 self.put(CMP_X16_X17);
                 self.put(CSEL_X16_X16_X17_HI);
-                self.put(enc_ldst_uimm(ldst_base_store(StoreOp::X64), 31, 16, 0));
+                self.put(enc_ldst_uimm(ldst_base_load(LoadOp::X64), 31, 16, 0));
                 let off = top as i64 - self.pos() as i64;
                 self.put(enc_bcond(Cond::Hi, off));
             } else if l + slack > STACK_PROBE_MAX_UNPROBED {
-                self.put(STR_XZR_SP);
+                self.put(LDR_XZR_SP);
             }
         }
     }
