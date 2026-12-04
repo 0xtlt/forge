@@ -314,13 +314,19 @@ fn wasm_shrink_targets(sess: &Session, crate_info: &CrateInfo, outputs: &OutputF
 }
 
 /// Re-encode the padded LEB128s `wasm-ld` leaves in each linked module
-/// (`forge_wasm::shrink`). A module that fails to parse is left as linked.
+/// (`forge_wasm::shrink`). A module that fails to parse, or whose shrunk
+/// copy fails the structural check against it
+/// (`forge_wasm::shrink::check_shrunk`), is left as linked.
 fn shrink_wasm_outputs(sess: &Session, paths: &[std::path::PathBuf]) {
     #[cfg(feature = "backend")]
     for p in paths {
         let Ok(bytes) = std::fs::read(p) else { continue };
         match forge_wasm::shrink::shrink_wasm(&bytes) {
             Ok(out) if out.len() < bytes.len() => {
+                if let Err(e) = forge_wasm::shrink::check_shrunk(&bytes, &out) {
+                    sess.dcx().warn(format!("rustc_codegen_forge: not shrinking {}: the result fails its check: {e}", p.display()));
+                    continue;
+                }
                 if let Err(e) = std::fs::write(p, out) {
                     sess.dcx().fatal(format!("rustc_codegen_forge: writing {}: {e}", p.display()));
                 }

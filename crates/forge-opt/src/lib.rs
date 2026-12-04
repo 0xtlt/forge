@@ -17,6 +17,9 @@
 //! * `FORGE_VECTORIZE=0`: keep `loop_vectorize` and `slp` out of the pipelines.
 //! * `FORGE_NO_FNATTR=1`: no inferred function attributes ([`fnattr`]): every
 //!   call is opaque again. `FORGE_PRINT_FNATTR=1` prints the summaries.
+//! * `FORGE_NO_SRET_PROMOTE=1`: keep wasm32 `sret` results in memory
+//!   ([`sret_promote`]); `FORGE_SRET_RULE=all` promotes only callees all
+//!   of whose calls gain; `FORGE_PRINT_SRET=1` prints its decisions.
 
 pub mod alias;
 pub mod argfacts;
@@ -60,6 +63,7 @@ pub mod runroll;
 pub mod slotfwd;
 pub mod slicecmp;
 pub mod smallcopy;
+pub mod sret_promote;
 pub mod vecload;
 pub mod fsched;
 pub mod idiom;
@@ -1298,6 +1302,7 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         }
         merge_funcs::run_sized(module, policy.size_level());
         cold_args::run(module);
+        sret_promote_and_clean(module, level);
         if options().verify_each {
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("late module optimization: {e}"));
         }
@@ -1307,6 +1312,25 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
     }
     if options().time {
         print_timings();
+    }
+}
+
+/// Passes run on the functions [`sret_promote`] changed: the callee's
+/// private slot and the callers' destination slots become SSA values.
+const SRET_CLEANUP: &[&str] = &["sroa", "instcombine", "cse", "dse", "dce", "cfg_simplify", "dce", "layout", "compact"];
+
+/// [`sret_promote::run`] (wasm32 only), then [`SRET_CLEANUP`] on what it changed.
+fn sret_promote_and_clean(module: &mut Module, level: OptLevel) {
+    let touched = sret_promote::run(module);
+    let decls = &module.decls;
+    for id in touched {
+        if let Some(f) = module.bodies[id.index()].as_mut() {
+            let before = f.slots.len();
+            run_passes(SRET_CLEANUP, f, &PassCtx { decls, level: capped(level, f), attrs: None });
+            if std::env::var_os("FORGE_PRINT_SRET").is_some() {
+                eprintln!("sret_promote: {} keeps {} of {before} slots", f.name, f.slots.len());
+            }
+        }
     }
 }
 

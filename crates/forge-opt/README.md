@@ -142,6 +142,33 @@ the tail call in a function with a struct-return pointer when the callee
 is handed that pointer as its own (it returns it in `rax`, as the caller
 must).
 
+## Small `sret` results in registers on wasm32 (`sret_promote.rs`)
+
+rustc returns anything larger than a scalar pair (`Option<(usize, usize)>`,
+`Result<(u32, u32), E>`, a `String`) through a hidden `sret` pointer to a
+slot of the caller, which on `wasm32` costs every caller a shadow-stack
+frame. `sret_promote` runs once per `ptr_32` module at O2/O3, after
+`cold_args`, and rewrites a `Local` function whose address is never taken
+when:
+
+* its `sret` pointer is only the address of plain loads and stores at
+  constant offsets: overlapping accesses (an enum's variants) form one
+  field, an integer as wide as the bytes they cover when their types
+  differ (at most 8 bytes); at most 4 fields, 16 bytes;
+* every call is direct, not an invoking call, and passes a stack slot of
+  the caller big enough for the fields, or the caller's own `sret`;
+* most calls gain (`FORGE_SRET_RULE=all`: every one): their destination
+  slot is otherwise only loaded and stored at constant offsets (or handed
+  to other promoted calls), so that SROA removes them.
+
+The callee drops the parameter, works on a private slot and returns the
+fields (multi-value: `forge-wasm` keeps several results of a local
+function on the operand stack); each call stores the results where the
+pointer pointed. `sroa`, `instcombine`, `cse`, `dse`, `dce`,
+`cfg_simplify`, `layout` and `compact` then run on the functions changed.
+`FORGE_NO_SRET_PROMOTE=1` disables it, `FORGE_PRINT_SRET=1` prints each
+decision.
+
 ## Call targets known through a join or a call (`devirt.rs`, `ipcp.rs`)
 
 `instcombine` already calls a function directly when the callee of a

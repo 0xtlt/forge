@@ -31,7 +31,13 @@
 //!   `linking`, `reloc.*`) is returned unchanged, since moving code would
 //!   invalidate them;
 //! * function-index renumbering and ICF are skipped when index-bearing custom
-//!   sections (such as `name`) are present so symbol/name tables stay valid.
+//!   sections (such as `name`) are present so symbol/name tables stay valid;
+//! * type dedup, ICF and renumbering are skipped when the module has a
+//!   section they do not rewrite (a Tag section, a table with an
+//!   initializer expression or a typed reference type, ...), and each one
+//!   commits all of its sections at once or none;
+//! * [`check_shrunk`] compares the result with its input structurally, for
+//!   callers to keep the input when it disagrees.
 
 use rustc_hash::FxHashMap;
 
@@ -115,6 +121,215 @@ pub fn shrink_wasm(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+// ------------------------------------------------------------------ sanity check
+
+/// What [`check_shrunk`] compares between a module and its shrunk copy.
+struct Outline {
+    /// Section ids in order, with the name of each custom section.
+    order: Vec<(u8, Vec<u8>)>,
+    /// Sections the shrinker never rewrites (Memory, Global, Data,
+    /// DataCount, Table, custom), by position in `order`.
+    fixed: Vec<Vec<u8>>,
+    types: Option<usize>,
+    /// (module, name, kind) of every import.
+    imports: Vec<(Vec<u8>, Vec<u8>, u8)>,
+    imported_funcs: u32,
+    /// Type index of every defined function.
+    funcs: Vec<u32>,
+    /// (name, kind) of every export, and the function index of the
+    /// function exports.
+    exports: Vec<(Vec<u8>, u8)>,
+    export_funcs: Vec<u32>,
+    start: Option<u32>,
+    /// Length of each element segment, and every function it holds.
+    elem_lens: Vec<usize>,
+    elem_funcs: Vec<u32>,
+    bodies: Vec<Vec<u8>>,
+}
+
+fn outline(bytes: &[u8]) -> Result<Outline, String> {
+    if bytes.len() < 8 || &bytes[..4] != b"\0asm" || bytes[4..8] != [1, 0, 0, 0] {
+        return Err("not a WebAssembly 1.0 module".into());
+    }
+    // Section order of the spec (DataCount before Code, Tag after Memory).
+    let rank = |id: u8| -> Option<u8> {
+        Some(match id {
+            1..=5 => id,
+            13 => 6,
+            6..=9 => id + 1,
+            12 => 11,
+            10 => 12,
+            11 => 13,
+            _ => return None,
+        })
+    };
+    let mut o = Outline {
+        order: Vec::new(),
+        fixed: Vec::new(),
+        types: None,
+        imports: Vec::new(),
+        imported_funcs: 0,
+        funcs: Vec::new(),
+        exports: Vec::new(),
+        export_funcs: Vec::new(),
+        start: None,
+        elem_lens: Vec::new(),
+        elem_funcs: Vec::new(),
+        bodies: Vec::new(),
+    };
+    let mut last_rank = 0u8;
+    let mut has_func_section = false;
+    let mut r = Reader { b: bytes, p: 8 };
+    while !r.done() {
+        let id = r.byte()?;
+        let size = r.u32()? as usize;
+        let payload = r.take(size)?;
+        if id == 0 {
+            let mut c = Reader { b: payload, p: 0 };
+            let len = c.u32()? as usize;
+            o.order.push((0, c.take(len)?.to_vec()));
+            o.fixed.push(payload.to_vec());
+            continue;
+        }
+        let rk = rank(id).ok_or_else(|| format!("unknown section {id}"))?;
+        if rk <= last_rank {
+            return Err(format!("section {id} out of order"));
+        }
+        last_rank = rk;
+        o.order.push((id, Vec::new()));
+        let bad = |what: &str| format!("malformed {what} section");
+        match id {
+            1 => o.types = parse_type_section(payload).map(|t| t.len()),
+            2 => {
+                let mut c = Reader { b: payload, p: 0 };
+                for _ in 0..c.u32()? {
+                    let ml = c.u32()? as usize;
+                    let module = c.take(ml)?.to_vec();
+                    let nl = c.u32()? as usize;
+                    let name = c.take(nl)?.to_vec();
+                    let kind = c.byte()?;
+                    match kind {
+                        0x00 => {
+                            c.u32()?;
+                            o.imported_funcs += 1;
+                        }
+                        0x01 => {
+                            c.byte()?;
+                            skip_limits(&mut c).ok_or_else(|| bad("import"))?;
+                        }
+                        0x02 => skip_limits(&mut c).ok_or_else(|| bad("import"))?,
+                        0x03 => {
+                            c.take(2)?;
+                        }
+                        _ => return Err(bad("import")),
+                    }
+                    o.imports.push((module, name, kind));
+                }
+                if !c.done() {
+                    return Err(bad("import"));
+                }
+            }
+            3 => {
+                o.funcs = parse_function_section(payload).ok_or_else(|| bad("function"))?;
+                has_func_section = true;
+            }
+            7 => {
+                for e in parse_exports(payload).ok_or_else(|| bad("export"))? {
+                    if e.kind == 0 {
+                        o.export_funcs.push(e.index);
+                    }
+                    o.exports.push((e.name, e.kind));
+                }
+            }
+            8 => {
+                let mut c = Reader { b: payload, p: 0 };
+                o.start = Some(c.u32()?);
+                if !c.done() {
+                    return Err(bad("start"));
+                }
+            }
+            9 => {
+                // Forms the shrinker does not read are left as they were
+                // (`fixed` compares them).
+                match parse_elems(payload) {
+                    Some(segs) => {
+                        for seg in segs {
+                            o.elem_lens.push(seg.funcs.len());
+                            o.elem_funcs.extend(seg.funcs);
+                        }
+                    }
+                    None => o.fixed.push(payload.to_vec()),
+                }
+            }
+            10 => {
+                let mut c = Reader { b: payload, p: 0 };
+                for _ in 0..c.u32()? {
+                    let n = c.u32()? as usize;
+                    o.bodies.push(c.take(n)?.to_vec());
+                }
+                if !c.done() {
+                    return Err(bad("code"));
+                }
+            }
+            _ => o.fixed.push(payload.to_vec()),
+        }
+    }
+    if o.funcs.len() != o.bodies.len() && (has_func_section || !o.bodies.is_empty()) {
+        return Err(format!("{} functions but {} bodies", o.funcs.len(), o.bodies.len()));
+    }
+    Ok(o)
+}
+
+/// A structural check of `after`, the result of [`shrink_wasm`] on
+/// `before`, for callers to keep `before` when it fails: both parse; the
+/// sections come in the spec's order; the imports, exports (by name and
+/// kind), section sequence and every section the shrinker does not rewrite
+/// (Memory, Global, Data, Table, custom ones) are unchanged; there are no
+/// more functions than before; every type, function, export, start and
+/// element index is in range; and every body that decoded before decodes
+/// after.
+pub fn check_shrunk(before: &[u8], after: &[u8]) -> Result<(), String> {
+    let a = outline(before)?;
+    let b = outline(after)?;
+    if a.order != b.order {
+        return Err("the section sequence changed".into());
+    }
+    if a.fixed != b.fixed {
+        return Err("a section the shrinker keeps changed".into());
+    }
+    if a.imports != b.imports || a.imported_funcs != b.imported_funcs {
+        return Err("the imports changed".into());
+    }
+    if a.exports != b.exports {
+        return Err("the exports changed".into());
+    }
+    if a.elem_lens != b.elem_lens || a.start.is_some() != b.start.is_some() {
+        return Err("the element segments or the start function changed".into());
+    }
+    if b.funcs.len() > a.funcs.len() || b.types > a.types {
+        return Err("the module gained functions or types".into());
+    }
+    let nfuncs = b.imported_funcs as usize + b.funcs.len();
+    let func_ok = |f: &u32| (*f as usize) < nfuncs;
+    if !b.export_funcs.iter().all(func_ok) || !b.elem_funcs.iter().all(func_ok) || !b.start.iter().all(func_ok) {
+        return Err("a function index is out of range".into());
+    }
+    if let Some(nt) = b.types {
+        if b.funcs.iter().any(|&t| t as usize >= nt) {
+            return Err("a type index is out of range".into());
+        }
+        let types: Vec<u32> = (0..nt as u32).collect();
+        let funcs: Vec<u32> = (0..nfuncs as u32).collect();
+        let decoded_before = a.bodies.iter().all(|x| rewrite_body(x, None, None).is_some());
+        for (k, body) in b.bodies.iter().enumerate() {
+            if decoded_before && rewrite_body(body, Some(&types), Some(&funcs)).is_none() {
+                return Err(format!("body {k} does not decode or names an index out of range"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn shrink_code_bodies(payload: &[u8]) -> Result<(Vec<Vec<u8>>, bool), String> {
     let mut r = Reader { b: payload, p: 0 };
     let count = r.u32()?;
@@ -150,7 +365,43 @@ fn encode_code_section(bodies: &[Vec<u8>]) -> Vec<u8> {
 
 // ------------------------------------------------------------------ type dedup
 
+/// Whether every section is one the structural passes ([`dedup_types`],
+/// [`fold_and_sort_funcs`]) fully account for: the MVP sections and
+/// DataCount, tables of plain `funcref`/`externref` without an
+/// initializer expression, and an Element section [`parse_elems`] reads.
+/// A Tag section (13), typed references or anything newer may hold type
+/// or function indices they would not remap.
+fn sections_understood(sections: &[(u8, Vec<u8>)]) -> bool {
+    sections.iter().all(|(id, p)| match id {
+        0 | 1 | 2 | 3 | 5 | 6 | 7 | 8 | 10 | 11 | 12 => true,
+        4 => plain_tables(p).is_some(),
+        9 => parse_elems(p).is_some(),
+        _ => false,
+    })
+}
+
+/// A Table section of `funcref`/`externref` tables with limits only (no
+/// `0x40 0x00` initializer-expression form).
+fn plain_tables(payload: &[u8]) -> Option<()> {
+    let mut r = Reader { b: payload, p: 0 };
+    let count = r.u32().ok()?;
+    for _ in 0..count {
+        if !matches!(r.byte().ok()?, 0x70 | 0x6F) {
+            return None;
+        }
+        skip_limits(&mut r)?;
+    }
+    r.done().then_some(())
+}
+
 fn dedup_types(sections: &mut [(u8, Vec<u8>)], bodies: &mut Option<Vec<Vec<u8>>>) -> Option<()> {
+    if !sections_understood(sections) {
+        return None;
+    }
+    // Globals of a typed reference type would name a type index.
+    if let Some((_, p)) = sections.iter().find(|(id, _)| *id == 6) {
+        check_globals_no_funcref(p)?;
+    }
     let type_pos = sections.iter().position(|(id, _)| *id == 1)?;
     let raw_types = parse_type_section(&sections[type_pos].1)?;
     if raw_types.len() < 2 {
@@ -265,7 +516,9 @@ fn remap_import_types(payload: &[u8], type_map: &[u32]) -> Option<Vec<u8>> {
             0x01 => {
                 // table: reftype + limits
                 let start = r.p;
-                let _reftype = r.byte().ok()?;
+                if !matches!(r.byte().ok()?, 0x70 | 0x6F) {
+                    return None;
+                }
                 skip_limits(&mut r)?;
                 out.extend_from_slice(&payload[start..r.p]);
             }
@@ -300,7 +553,9 @@ fn count_imported_funcs(payload: &[u8]) -> Option<u32> {
                 nfuncs += 1;
             }
             0x01 => {
-                r.byte().ok()?;
+                if !matches!(r.byte().ok()?, 0x70 | 0x6F) {
+                    return None;
+                }
                 skip_limits(&mut r)?;
             }
             0x02 => skip_limits(&mut r)?,
@@ -526,7 +781,26 @@ fn encode_elems(segs: &[ElemSeg]) -> Vec<u8> {
     out
 }
 
+/// Whole-module ICF, then the frequency sort. Atomic: it works on copies
+/// of `bodies` and of the sections it rewrites, and commits them together
+/// only once every step succeeded, so a module it cannot fully rewrite is
+/// left exactly as it came.
 fn fold_and_sort_funcs(sections: &mut [(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>) -> Option<()> {
+    if !sections_understood(sections) {
+        return None;
+    }
+    let mut work = bodies.clone();
+    let commit = fold_and_sort_funcs_in(sections, &mut work)?;
+    for (pos, payload) in commit {
+        sections[pos].1 = payload;
+    }
+    *bodies = work;
+    Some(())
+}
+
+/// [`fold_and_sort_funcs`] on `bodies`, returning the new payloads of the
+/// sections by position (empty: nothing changed) without touching them.
+fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>) -> Option<Vec<(usize, Vec<u8>)>> {
     let func_pos = sections.iter().position(|(id, _)| *id == 3)?;
     let mut func_types = parse_function_section(&sections[func_pos].1)?;
     if func_types.len() != bodies.len() || bodies.is_empty() {
@@ -684,21 +958,22 @@ fn fold_and_sort_funcs(sections: &mut [(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>
         }
     }
 
+    let mut commit = Vec::new();
     if any_changed {
-        sections[func_pos].1 = encode_function_section(&func_types);
+        commit.push((func_pos, encode_function_section(&func_types)));
         if let (Some(pos), Some(exps)) = (export_pos, exports) {
-            sections[pos].1 = encode_exports(&exps);
+            commit.push((pos, encode_exports(&exps)));
         }
         if let (Some(pos), Some(s)) = (start_pos, start_fn) {
             let mut buf = Vec::new();
             uleb(&mut buf, s as u64);
-            sections[pos].1 = buf;
+            commit.push((pos, buf));
         }
         if let (Some(pos), Some(segs)) = (elem_pos, elems) {
-            sections[pos].1 = encode_elems(&segs);
+            commit.push((pos, encode_elems(&segs)));
         }
     }
-    Some(())
+    Some(commit)
 }
 
 // ------------------------------------------------------------------ body decoder / rewriter
@@ -1280,6 +1555,104 @@ mod tests {
             unpadded_len += b.len() + if b.len() < 128 { 1 } else { 2 };
         }
         assert!(s.len() + 45 < unpadded_len, "expected >=45 B saved from 1-byte hot calls ({} vs {})", s.len(), unpadded_len);
+    }
+
+    /// The module of `dedups_types_and_folds_identical_functions`, with
+    /// `extra` sections inserted before the Export section.
+    fn foldable(extra: &[(u8, Vec<u8>)], table: Vec<u8>) -> Vec<u8> {
+        let types = vec![2, 0x60, 0, 1, 0x7F, 0x60, 0, 1, 0x7F];
+        let funcs = vec![3, 0, 1, 1];
+        let mut exports = vec![2];
+        exports.extend_from_slice(&[1, b'a', 0, 1, 1, b'b', 0, 2]);
+        let elem = vec![1, 0, 0x41, 0, 0x0B, 2, 0, 1];
+        let b0 = vec![0, 0x41, 42, 0x0B];
+        let b2 = vec![0, 0x10, 1, 0x0B];
+        let mut secs = vec![(1, types), (3, funcs), (4, table)];
+        secs.extend(extra.iter().cloned());
+        secs.extend([(7, exports), (9, elem), (10, code(&[b0.clone(), b0, b2]))]);
+        module(&secs)
+    }
+
+    /// Function and Type sections of a shrunk module, as the input had them.
+    fn type_and_func_sections_kept(m: &[u8], s: &[u8]) {
+        let (a, b) = (outline(m).unwrap(), outline(s).unwrap());
+        assert_eq!(a.types, b.types);
+        assert_eq!(a.funcs, b.funcs);
+        assert_eq!(a.export_funcs, b.export_funcs);
+        check_shrunk(m, s).unwrap();
+    }
+
+    #[test]
+    fn tag_section_disables_type_dedup_and_folding() {
+        // Tag section (13, between Memory and Global): one tag of type 1.
+        let m = foldable(&[(13, vec![1, 0, 1])], vec![1, 0x70, 0x01, 2, 2]);
+        let s = shrink_wasm(&m).unwrap();
+        type_and_func_sections_kept(&m, &s);
+    }
+
+    #[test]
+    fn table_initializer_or_typed_reference_disables_folding() {
+        // `0x40 0x00`: a table with an initializer expression (`ref.func 1`).
+        let init = vec![1, 0x40, 0x00, 0x70, 0x01, 2, 2, 0xD2, 1, 0x0B];
+        let m = foldable(&[], init);
+        let s = shrink_wasm(&m).unwrap();
+        type_and_func_sections_kept(&m, &s);
+        // A table of `(ref null 0)`: a typed reference names type 0.
+        let typed = vec![1, 0x63, 0x00, 0x01, 2, 2];
+        let m = foldable(&[], typed);
+        let s = shrink_wasm(&m).unwrap();
+        type_and_func_sections_kept(&m, &s);
+    }
+
+    #[test]
+    fn failed_fold_leaves_bodies_and_sections_untouched() {
+        let m = foldable(&[], vec![1, 0x70, 0x01, 2, 2]);
+        let mut r = Reader { b: &m, p: 8 };
+        let mut sections = Vec::new();
+        while !r.done() {
+            let id = r.byte().unwrap();
+            let n = r.u32().unwrap() as usize;
+            sections.push((id, r.take(n).unwrap().to_vec()));
+        }
+        // An export naming a function past the end makes the remap fail
+        // after ICF has already folded bodies in its work copy.
+        let exports = sections.iter_mut().find(|(id, _)| *id == 7).unwrap();
+        exports.1 = vec![1, 1, b'a', 0, 9];
+        // One type for all three, as type dedup would leave them.
+        sections.iter_mut().find(|(id, _)| *id == 3).unwrap().1 = vec![3, 0, 0, 0];
+        let before = sections.clone();
+        let mut bodies = vec![vec![0, 0x41, 42, 0x0B], vec![0, 0x41, 42, 0x0B], vec![0, 0x10, 1, 0x0B]];
+        let bodies_before = bodies.clone();
+        assert!(fold_and_sort_funcs(&mut sections, &mut bodies).is_none());
+        assert_eq!(sections, before);
+        assert_eq!(bodies, bodies_before);
+    }
+
+    #[test]
+    fn check_shrunk_accepts_shrink_output_and_catches_damage() {
+        let m = foldable(&[], vec![1, 0x70, 0x01, 2, 2]);
+        let s = shrink_wasm(&m).unwrap();
+        check_shrunk(&m, &s).unwrap();
+        check_shrunk(&m, &m).unwrap();
+        // A body that calls a function past the end.
+        let bad_call = module(&[
+            (1, vec![1, 0x60, 0, 0]),
+            (3, vec![1, 0]),
+            (10, code(&[vec![0, 0x10, 7, 0x0B]])),
+        ]);
+        let good = module(&[(1, vec![1, 0x60, 0, 0]), (3, vec![1, 0]), (10, code(&[vec![0, 0x10, 0, 0x0B]]))]);
+        assert!(check_shrunk(&good, &bad_call).is_err());
+        // Bodies and functions out of step, a lost export, sections out of order.
+        assert!(check_shrunk(&good, &module(&[(1, vec![1, 0x60, 0, 0]), (3, vec![2, 0, 0]), (10, code(&[vec![0, 0x0B]]))])).is_err());
+        let exported = module(&[(1, vec![1, 0x60, 0, 0]), (3, vec![1, 0]), (7, vec![1, 1, b'f', 0, 0]), (10, code(&[vec![0, 0x0B]]))]);
+        let unexported = module(&[(1, vec![1, 0x60, 0, 0]), (3, vec![1, 0]), (7, vec![0]), (10, code(&[vec![0, 0x0B]]))]);
+        assert!(check_shrunk(&exported, &unexported).is_err());
+        let swapped = module(&[(3, vec![1, 0]), (1, vec![1, 0x60, 0, 0]), (10, code(&[vec![0, 0x0B]]))]);
+        assert!(check_shrunk(&good, &swapped).is_err());
+        // A changed Memory section.
+        let mem1 = module(&[(5, vec![1, 0, 1])]);
+        let mem2 = module(&[(5, vec![1, 0, 2])]);
+        assert!(check_shrunk(&mem1, &mem2).is_err());
     }
 
     #[test]
