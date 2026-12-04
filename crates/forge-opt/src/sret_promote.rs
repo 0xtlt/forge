@@ -440,7 +440,17 @@ fn rewrite_callee(f: &mut Function, plan: &Plan) {
         insts.splice(at..at, loads);
     }
     f.sig.params.remove(0);
-    f.sig.returns = plan.fields.iter().map(|x| AbiParam::new(x.ty)).collect();
+    // Narrow fields come back zero-extended, as rustc's own `u8`/`bool`
+    // results do: the return extends what is not already (a load, a
+    // compare), and the callers' tests of a tag skip their masks.
+    f.sig.returns = plan
+        .fields
+        .iter()
+        .map(|x| match x.ty {
+            Type::I8 | Type::I16 => AbiParam::ext(x.ty, ArgExt::Zext),
+            ty => AbiParam::new(ty),
+        })
+        .collect();
 }
 
 fn rewrite_calls(f: &mut Function, plans: &[Option<Plan>]) -> bool {
@@ -583,7 +593,7 @@ block2:
         let (m, touched) = promote(&format!("{PARSE}{MAIN}"), &[0, 3, 9, 10, 11, 1000]);
         assert_eq!(touched.len(), 2);
         let callee = text(&m, "parse");
-        assert!(callee.starts_with("func @parse(i32) -> i8, i8, i32, i32"), "{callee}");
+        assert!(callee.starts_with("func @parse(i32) -> i8 zext, i8 zext, i32, i32"), "{callee}");
         // The private slot became SSA values: no memory left in either.
         assert!(!callee.contains("slot") && !callee.contains("store") && !callee.contains("load"), "{callee}");
         let caller = text(&m, "main");
@@ -846,7 +856,7 @@ block0(v0: i32):
             check_refines(&a, &b).unwrap_or_else(|e| panic!("main({x}): {e}\n{m}"));
         }
         let t = text(&m, "parse");
-        assert!(t.starts_with("func @parse(i32) -> i8, i8, i32, i32"), "{t}");
+        assert!(t.starts_with("func @parse(i32) -> i8 zext, i8 zext, i32, i32"), "{t}");
         let t = text(&m, "main");
         assert!(!t.contains("slot") && !t.contains("load"), "{t}");
     }

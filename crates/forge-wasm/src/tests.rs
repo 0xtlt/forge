@@ -2608,3 +2608,16 @@ block2:
         assert.equal(e.hidden_base(p, q, 0), 777);
     "#);
 }
+
+#[test]
+fn zero_extended_multi_value_results_take_no_mask() {
+    // A tag returned beside its payload (`sret_promote`), zero-extended by
+    // the signature: testing it reads it as it is.
+    let ir = "func @f(i32) -> i32 export {\nblock0(a: i32):\n  t, v = call @g(a)\n  brif t, block1, block2\nblock1:\n  return v\nblock2:\n  return a\n}\n\
+              func @g(i32) -> i8 zext, i32 local noinline {\nblock0(a: i32):\n  z = iconst.i32 0\n  c = icmp eq a, z\n  return c, a\n}\n";
+    let code = lowered(ir).code;
+    assert!(!contains(&code, &[0x41, 0xFF, 0x01, 0x71]), "{code:02x?}");
+    // Without `zext` the tag is masked.
+    let code = lowered(&ir.replace("i8 zext", "i8")).code;
+    assert!(contains(&code, &[0x41, 0xFF, 0x01, 0x71]), "{code:02x?}");
+}
