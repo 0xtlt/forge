@@ -12473,3 +12473,90 @@ block0(v0: i64):
         assert_eq!(count(&t, "store"), 1, "{t}");
     }
 }
+
+#[test]
+fn threading_a_peeked_none_into_a_shared_successor() {
+    // `while let Some(b @ (b' ' | b'\n')) = peek() { pos += 1 }` then
+    // `match peek() { None => eof, Some(b'}') => .., Some(_) => .. }`: the
+    // `None` edge of the peek skips the tag test into the block that the
+    // value tests also reach.
+    let src = r#"
+func @f(i32, i32) -> i32 export {
+block0(v0: i32, v1: i32):
+  jump block1(v0)
+block1(v7: i32):
+  v10 = icmp ult v7, v1
+  brif v10, block2, block3
+block2:
+  v12 = iconst.i8 1
+  v14 = trunc.i8 v7
+  jump block4(v12, v14)
+block3:
+  v15 = iconst.i8 0
+  jump block4(v15, v15)
+block4(v16: i8, v17: i8):
+  brif v16, block5, block8
+block5:
+  v18 = iconst.i8 3
+  v19 = icmp ule v17, v18
+  brif v19, block7, block8
+block7:
+  v25 = iconst.i32 1
+  v26 = iadd v7, v25
+  jump block1(v26)
+block8:
+  switch v16, block9 [0: block10]
+block9:
+  v27 = uext.i32 v17
+  return v27
+block10:
+  v28 = iconst.i32 99
+  return v28
+}
+"#;
+    let args: Vec<Vec<Val>> = vec![vec![Val::i32(0), Val::i32(10)], vec![Val::i32(0), Val::i32(2)], vec![Val::i32(5), Val::i32(5)]];
+    let calls: Vec<(&str, Vec<Val>)> = args.iter().map(|a| ("f", a.clone())).collect();
+    let m = passes(src, &["jump_thread", "cfg_simplify", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "switch");
+    let _ = opt(src, OptLevel::O2, &calls);
+}
+
+#[test]
+fn swar_byte_tests_share_one_not() {
+    // serde_json's `skip_to_escape`: `(c - 0x20..) & !c | (q - 0x01..) & !q
+    // | (b - 0x01..) & !b`, masked with 0x80.., with `q = c ^ 0x22..` and
+    // `b = c ^ 0x5c..`: the tested bytes have no top bit, so `!q` and `!b`
+    // are `!c` under the mask, and the three masks become one.
+    let src = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 -2314885530818453536
+  v2 = iadd v0, v1
+  v3 = bnot.i64 v0
+  v4 = band v2, v3
+  v5 = iconst.i64 2459565876494606882
+  v6 = bxor v0, v5
+  v7 = iconst.i64 -72340172838076673
+  v8 = iadd v6, v7
+  v9 = bnot.i64 v6
+  v10 = band v8, v9
+  v11 = iconst.i64 6655295901103053916
+  v12 = bxor v0, v11
+  v13 = iadd v12, v7
+  v14 = bnot.i64 v12
+  v15 = band v13, v14
+  v16 = bor v4, v10
+  v17 = bor v15, v16
+  v18 = iconst.i64 -9187201950435737472
+  v19 = band v17, v18
+  return v19
+}
+"#;
+    let inputs: Vec<i64> = vec![0, 0x4141_4141_4141_4141, 0x4122_4141_4141_4141, 0x415c_4141_4141_4141, 0x0141_4141_4141_4141, -1, 0x2223_5c5d_1f20_7f80];
+    let calls: Vec<(&str, Vec<Val>)> = inputs.iter().map(|&x| ("f", vec![Val::i64(x)])).collect();
+    let m = opt(src, OptLevel::O2, &calls);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "bnot"), 1, "{t}");
+    assert_eq!(count(&t, "band"), 2, "{t}");
+}

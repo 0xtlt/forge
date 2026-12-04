@@ -1821,7 +1821,7 @@ fn thread_one(
         cand = Some((b, threads));
         break;
     }
-    let (b, threads) = cand?;
+    let (b, mut threads) = cand?;
     let insts: SmallVec<[Inst; 8]> = SmallVec::from_slice(f.block_insts(b));
     let (&term, body) = insts.split_last().unwrap();
     let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(b));
@@ -1829,11 +1829,53 @@ fn thread_one(
     // For each successor edge index: the B-only successor block owning uses.
     let nsucc = num_edges(f, term);
     let succ_blocks: SmallVec<[Block; 4]> = (0..nsucc).map(|k| edge(f, term, k).block).collect();
+    // A target that other successors of `b` also reach (see `shared_ok`)
+    // and whose region uses `b`'s values goes first: the edges into those
+    // other successors wait for the next round.
+    if threads.len() > 1 {
+        let mut wait: SmallVec<[Block; 4]> = SmallVec::new();
+        for &(_, _, k) in &threads {
+            let s = succ_blocks[k];
+            if cfg.preds(s) == [b] || !dt.is_reachable(s) || !dt.dominates(b, s) {
+                continue;
+            }
+            let mut ys: SmallVec<[Block; 4]> = SmallVec::new();
+            let covered = cfg.preds(s).iter().all(|&q| {
+                q == b
+                    || (dt.is_reachable(q)
+                        && succ_blocks.iter().find(|&&y| y != s && cfg.preds(y) == [b] && dt.dominates(y, q)).is_some_and(|&y| {
+                            ys.push(y);
+                            true
+                        }))
+            });
+            if covered && region_uses(f, dt, s, b, body) {
+                wait.extend(ys);
+            }
+        }
+        if !wait.is_empty() {
+            threads.retain(|t| !wait.contains(&succ_blocks[t.2]));
+        }
+    }
     let mut threaded_targets = BitSet::new(f.blocks.len());
     for &(_, _, k) in &threads {
         threaded_targets.insert(succ_blocks[k].index());
     }
     let b_only = |s: Block| cfg.preds(s) == [b];
+    // A threaded target entered from elsewhere too qualifies when each
+    // other predecessor lies under a `b`-only successor that takes no
+    // threaded edge: those stay dominated by `b` and pass its params
+    // (the `None` arm of a peeked `Option` that the arms of a test of
+    // the `Some` value also reach).
+    let shared_ok = |s: Block| {
+        threaded_targets.contains(s.index())
+            && cfg.preds(s).iter().all(|&q| {
+                q == b
+                    || (dt.is_reachable(q)
+                        && succ_blocks.iter().any(|&y| {
+                            y != s && b_only(y) && !threaded_targets.contains(y.index()) && dt.dominates(y, q)
+                        }))
+            })
+    };
     // Collect all blocks that could possibly use `b`'s values: strictly
     // dominated blocks (via `dt.children[b]`), plus any unreachable blocks
     // still in `f.layout` from an earlier round. Each strictly dominated
@@ -1850,7 +1892,7 @@ fn thread_one(
         if has_children {
             let mut stack: SmallVec<[(Block, Option<Block>); 8]> = SmallVec::new();
             for &x in &dt.children[b.index()] {
-                let ow = (succ_blocks.contains(&x) && b_only(x)).then_some(x);
+                let ow = (succ_blocks.contains(&x) && (b_only(x) || shared_ok(x))).then_some(x);
                 stack.push((x, ow));
             }
             while let Some((u, ow)) = stack.pop() {
@@ -2010,12 +2052,30 @@ fn thread_one(
         }
         new_params.push((s, np));
     }
-    // b's own edges to those successors pass its params.
+    // b's own edges to those successors pass its params, and so do the
+    // other predecessors of a shared target (dominated by `b`).
     for k in 0..nsucc {
         let s = succ_blocks[k];
         if let Some((_, np)) = new_params.iter().find(|(x, _)| *x == s) {
             let vals: SmallVec<[Value; 4]> = np.iter().map(|&(pi, _)| params[pi]).collect();
             append_edge_args(f, term, k, &vals);
+        }
+    }
+    for (s, np) in &new_params {
+        if np.is_empty() {
+            continue;
+        }
+        let vals: SmallVec<[Value; 4]> = np.iter().map(|&(pi, _)| params[pi]).collect();
+        let mut qs: SmallVec<[Block; 4]> = cfg.preds(*s).iter().copied().filter(|&q| q != b).collect();
+        qs.sort_unstable();
+        qs.dedup();
+        for q in qs {
+            let Some(qt) = f.terminator(q) else { continue };
+            for k in 0..num_edges(f, qt) {
+                if edge(f, qt, k).block == *s {
+                    append_edge_args(f, qt, k, &vals);
+                }
+            }
         }
     }
     // Rewrite uses inside the successors' regions (only blocks in `owners`
@@ -2084,6 +2144,27 @@ fn thread_one(
     *incoming_valid = false;
     skip.clear();
     Some(true)
+}
+
+/// Does an instruction in the dominator subtree of `s` use a param of `b`
+/// or a value defined by `body`?
+fn region_uses(f: &Function, dt: &forge_ir::analysis::DomTree, s: Block, b: Block, body: &[Inst]) -> bool {
+    let mut stack: SmallVec<[Block; 8]> = SmallVec::from_slice(&[s]);
+    while let Some(u) = stack.pop() {
+        for &i in f.block_insts(u) {
+            let mut hit = false;
+            f.for_each_arg(i, |v| match f.values[f.resolve(v).index()].def {
+                ValueDef::Result(d, _) if body.contains(&d) => hit = true,
+                ValueDef::Param(pb, _) if pb == b => hit = true,
+                _ => {}
+            });
+            if hit {
+                return true;
+            }
+        }
+        stack.extend(dt.children[u.index()].iter().copied());
+    }
+    false
 }
 
 /// Gives instruction `i` private copies of its value lists.

@@ -917,6 +917,72 @@ fn demanded(f: &Function, v: Value, want: u128, depth: u32) -> Demanded {
     }
 }
 
+/// A value that agrees with `v` on the bits of `want`, rebuilt without
+/// the `xor`, `or` and `and` constants that cannot change those bits
+/// anywhere in the tree of bit operations (`and`, `or`, `xor`, `not`)
+/// that only feeds the bits read. `!(x ^ k) & m` is `!x & m` when `k`
+/// has no bit of `m`: the SWAR test of a byte, `(c ^ b) - 0x01.. & !(c
+/// ^ b) & 0x80..`, whose tested byte has its top bit clear. `None` when
+/// nothing is left out. Only single-use nodes are rebuilt.
+fn narrow_demanded(c: &mut Cx, v: Value, want: u128, depth: u32) -> Option<Value> {
+    let v = c.f.resolve(v);
+    if depth > 8 || !c.f.value_type(v).is_int() {
+        return None;
+    }
+    let d = c.def(v)?;
+    // An operand that leaves the wanted bits as they are: no new node.
+    if let InstData::Binary { op: op @ (BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Band), args: [x, y] } = d
+        && let Some(k) = c.ic(y)
+    {
+        let skip = match op {
+            BinaryOp::Band => k & want == want,
+            _ => k & want == 0,
+        };
+        if skip {
+            let x = c.f.resolve(x);
+            return Some(narrow_demanded(c, x, want, depth + 1).unwrap_or(x));
+        }
+    }
+    if !c.single_use(v) {
+        return None;
+    }
+    match d {
+        InstData::Binary { op: op @ (BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Band), args: [x, y] } => {
+            let (wx, wy) = if op == BinaryOp::Band {
+                (want & possible_bits(c.f, y, 0), want & possible_bits(c.f, x, 0))
+            } else {
+                (want, want)
+            };
+            let nx = narrow_demanded(c, x, wx, depth + 1);
+            let ny = narrow_demanded(c, y, wy, depth + 1);
+            if nx.is_none() && ny.is_none() {
+                return None;
+            }
+            Some(c.bin(op, nx.unwrap_or(x), ny.unwrap_or(y)))
+        }
+        InstData::Unary { op: UnaryOp::Bnot, ty, arg } => {
+            let n = narrow_demanded(c, arg, want, depth + 1)?;
+            Some(c.ins(InstData::Unary { op: UnaryOp::Bnot, ty, arg: n }, ty))
+        }
+        _ => None,
+    }
+}
+
+/// Do `a` and `b` hold the same value: the same value, or the same pure
+/// operation on the same operands (`!x` written twice)?
+fn same_value(f: &Function, a: Value, b: Value) -> bool {
+    let (a, b) = (f.resolve(a), f.resolve(b));
+    if a == b {
+        return true;
+    }
+    match (f.value_inst_data(a), f.value_inst_data(b)) {
+        (Some(&InstData::Unary { op, ty, arg }), Some(&InstData::Unary { op: op2, ty: ty2, arg: arg2 })) => {
+            op == op2 && ty == ty2 && f.resolve(arg) == f.resolve(arg2) && op == UnaryOp::Bnot
+        }
+        _ => false,
+    }
+}
+
 /// An upper bound on the unsigned value of `v`.
 pub fn umax_of(f: &Function, v: Value, depth: u32) -> u128 {
     umax_upto(f, v, depth, 4)
@@ -1717,6 +1783,22 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             }
         }
     }
+    // A common operand of two masks is taken out: `(p & n) | (q & n)` is
+    // `(p | q) & n`, the same with `^` (the `!x` of several SWAR byte
+    // tests, `(x - k) & !x`, once the tested bytes are dropped from it).
+    if matches!(op, Bor | Bxor)
+        && c.single_use(a)
+        && c.single_use(b)
+        && let Some(InstData::Binary { op: Band, args: [p0, p1] }) = da
+        && let Some(InstData::Binary { op: Band, args: [q0, q1] }) = db
+    {
+        for (p, n, q, m) in [(p0, p1, q0, q1), (p1, p0, q0, q1), (p0, p1, q1, q0), (p1, p0, q1, q0)] {
+            if same_value(c.f, n, m) {
+                let pq = c.bin(op, p, q);
+                return Act::Rewrite(InstData::Binary { op: Band, args: [pq, n] });
+            }
+        }
+    }
     // The low bits of a slot address follow from the slot's alignment
     // (`fmt::Arguments` tags the low bit of the pointer to its pieces).
     if op == Band
@@ -1918,6 +2000,11 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
                     }
                 }
                 _ => {}
+            }
+            // The same deeper in a tree of bit operations that only feeds
+            // this mask.
+            if let Some(x) = narrow_demanded(c, a, k, 0) {
+                return Act::Rewrite(InstData::Binary { op, args: [x, b] });
             }
             reassoc_bitop(c, op, a, k, da)
         }
