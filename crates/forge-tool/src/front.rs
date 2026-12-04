@@ -27,10 +27,29 @@ use crate::sha256::Sha256;
 use crate::store::{self, GcOpts, Store, human};
 use crate::wrapper::{FORGE_TARGETS, HOST_TARGET};
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 const PLUGIN: &str = "librustc_codegen_forge.dylib";
+#[cfg(target_os = "linux")]
+const PLUGIN: &str = "librustc_codegen_forge.so";
 #[cfg(windows)]
 const PLUGIN: &str = "rustc_codegen_forge.dll";
+
+/// Can Forge compile the host's proc-macros (`--host-macros`) here: the
+/// shared libraries rustc loads into itself.
+const HOST_MACRO_HOST: bool = cfg!(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")),
+));
+
+/// The file cargo builds the plugin as, and `forge setup` installs, on a
+/// host running `os` ([`std::env::consts::OS`]).
+pub(crate) fn plugin_file_name(os: &str) -> &'static str {
+    match os {
+        "windows" => "rustc_codegen_forge.dll",
+        "macos" | "ios" => "librustc_codegen_forge.dylib",
+        _ => "librustc_codegen_forge.so",
+    }
+}
 
 /// How `forge` treats a cargo subcommand.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -91,6 +110,9 @@ pub struct CargoArgs {
     /// The directory of the package the command is about, when it is not
     /// the current one: `--manifest-path`, or `install --path`.
     pub project: Option<PathBuf>,
+    /// `forge timings`: the event log cargo and every process it starts
+    /// get as `FORGE_TIMINGS_LOG` (set on the child, not on this process).
+    pub timings_log: Option<PathBuf>,
 }
 
 pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
@@ -470,6 +492,10 @@ impl Toolchain {
         Toolchain::new(tool_in(dir, "cargo"), tool_in(dir, "rustc"), source)
     }
 
+    pub(crate) fn cargo(&self) -> &Path {
+        &self.cargo
+    }
+
     pub(crate) fn sysroot(&self) -> &Path {
         self.rustc.parent().and_then(Path::parent).unwrap_or(Path::new(""))
     }
@@ -723,7 +749,90 @@ fn has_driver(sysroot: &Path, driver: &str) -> bool {
         .any(|e| e.file_name().to_string_lossy().contains(driver))
 }
 
+/// The `DT_NEEDED` entries of a 64-bit little-endian ELF shared object
+/// (Linux Arm64 and x64), the libraries the dynamic loader opens with it.
+/// None: not such an ELF file, or a malformed one.
+fn elf_needed(data: &[u8]) -> Option<Vec<&str>> {
+    const PT_LOAD: u32 = 1;
+    const PT_DYNAMIC: u32 = 2;
+    const DT_NULL: u64 = 0;
+    const DT_NEEDED: u64 = 1;
+    const DT_STRTAB: u64 = 5;
+    const DT_STRSZ: u64 = 10;
+    // ELF magic, ELFCLASS64, ELFDATA2LSB.
+    if data.get(..6)? != b"\x7fELF\x02\x01" {
+        return None;
+    }
+    let u16_at = |at: usize| Some(u16::from_le_bytes(data.get(at..at.checked_add(2)?)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(data.get(at..at.checked_add(4)?)?.try_into().ok()?));
+    let u64_at = |at: usize| Some(u64::from_le_bytes(data.get(at..at.checked_add(8)?)?.try_into().ok()?));
+    let (phoff, phentsize, phnum) = (usize::try_from(u64_at(0x20)?).ok()?, usize::from(u16_at(0x36)?), usize::from(u16_at(0x38)?));
+    if phentsize < 0x38 {
+        return None;
+    }
+    let mut loads = Vec::new();
+    let mut dynamic = None;
+    for i in 0..phnum {
+        let ph = phoff.checked_add(i.checked_mul(phentsize)?)?;
+        let (offset, vaddr, filesz) = (
+            u64_at(ph.checked_add(0x08)?)?,
+            u64_at(ph.checked_add(0x10)?)?,
+            u64_at(ph.checked_add(0x20)?)?,
+        );
+        match u32_at(ph)? {
+            PT_LOAD => loads.push((vaddr, offset, filesz)),
+            PT_DYNAMIC => dynamic = Some((offset, filesz)),
+            _ => {}
+        }
+    }
+    let (dyn_offset, dyn_size) = dynamic?;
+    // `DT_STRTAB` is an address: where the segment that holds it is in the file.
+    let file_offset = |addr: u64| {
+        loads.iter().find(|&&(vaddr, _, size)| addr >= vaddr && addr - vaddr < size).and_then(|&(vaddr, offset, _)| {
+            usize::try_from((addr - vaddr).checked_add(offset)?).ok()
+        })
+    };
+    let (mut needed, mut strtab, mut strsz) = (Vec::new(), None, None);
+    let start = usize::try_from(dyn_offset).ok()?;
+    let dyn_end = start.checked_add(usize::try_from(dyn_size).ok()?)?;
+    let mut entry = start;
+    while entry.checked_add(16).is_some_and(|end| end <= dyn_end) {
+        match (u64_at(entry)?, u64_at(entry + 8)?) {
+            (DT_NULL, _) => break,
+            (DT_NEEDED, name) => needed.push(name),
+            (DT_STRTAB, addr) => strtab = Some(addr),
+            (DT_STRSZ, sz) => strsz = Some(sz),
+            _ => {}
+        }
+        entry += 16;
+    }
+    let strtab = file_offset(strtab?)?;
+    let strtab_slice = match strsz {
+        Some(sz) => data.get(strtab..strtab.checked_add(usize::try_from(sz).ok()?)?)?,
+        None => data.get(strtab..)?,
+    };
+    needed.into_iter().map(|name| {
+        let rest = strtab_slice.get(usize::try_from(name).ok()?..)?;
+        std::str::from_utf8(&rest[..memchr::memchr(0, rest)?]).ok()
+    }).collect()
+}
+
+/// `rustc_driver-<hash>` from the ELF plugin's `librustc_driver-<hash>.so`
+/// dependency.
+fn elf_plugin_driver(data: &[u8]) -> Option<String> {
+    elf_needed(data)?.into_iter().find_map(|lib| {
+        let driver = lib.strip_prefix("lib")?.strip_suffix(".so")?;
+        let hash = driver.strip_prefix("rustc_driver-")?;
+        (hash.len() >= 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| driver.to_owned())
+    })
+}
+
 fn scan_plugin_driver(data: &[u8]) -> Option<String> {
+    // An ELF plugin says exactly: its dynamic section (never fall back to a
+    // raw byte scan on ELF files). Mach-O and PE: the name is near the start.
+    if data.starts_with(b"\x7fELF") {
+        return elf_plugin_driver(data);
+    }
     const PREFIX: &[u8] = b"rustc_driver-";
     let find_in = |slice: &[u8]| {
         memchr::memmem::find_iter(slice, PREFIX).find_map(|at| {
@@ -874,6 +983,154 @@ pub(crate) fn find_plugin() -> Option<PathBuf> {
     // back to the plugin built next to forge (setup and dev builds need it).
     let candidates = if std::env::var_os("FORGE_HOME").is_some() { [installed, sibling] } else { [sibling, installed] };
     candidates.into_iter().flatten().find(|p| p.is_file())
+}
+
+pub(crate) fn allow_untrusted_plugin() -> bool {
+    std::env::var_os("FORGE_ALLOW_UNTRUSTED_BACKEND").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Where the plugin at `path` really is (every symbolic link resolved), if
+/// no other local user could replace it there; otherwise why. Each
+/// component of the path, and of every link target met on the way, is
+/// inspected in turn: the file and every directory it is reached through
+/// must belong to this user or to root, and must not be writable by others:
+/// by every user (a sticky directory like `/tmp` excepted, where only an
+/// entry's owner can rename it) or by a group other users can be in (only
+/// root's group and this user's private group are trusted). Anything that
+/// cannot be inspected is untrusted. Load the returned path, not `path`: no
+/// one else can change what it leads to.
+#[cfg(unix)]
+pub(crate) fn trusted_plugin(path: &Path) -> Result<PathBuf, String> {
+    // SAFETY: neither call has preconditions or can fail.
+    let euid = unsafe { libc::geteuid() };
+    resolve_trusted(path, false, euid, &|gid| gid == 0)
+        .map_err(|why| format!("the Forge plugin is untrusted: {why}"))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn trusted_plugin(path: &Path) -> Result<PathBuf, String> {
+    Ok(path.to_path_buf())
+}
+
+/// Why another local user could replace the plugin at `path`, or `None`
+/// (see [`trusted_plugin`]).
+pub(crate) fn untrusted_plugin(path: &Path) -> Option<String> {
+    trusted_plugin(path).err()
+}
+
+/// Why another local user could change what is in the directory `dir`, or
+/// the resolved trusted path (the rules of [`trusted_plugin`]).
+#[cfg(unix)]
+pub(crate) fn trusted_dir(dir: &Path) -> Result<PathBuf, String> {
+    // SAFETY: as in `trusted_plugin`.
+    let euid = unsafe { libc::geteuid() };
+    resolve_trusted(dir, true, euid, &|gid| gid == 0)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn trusted_dir(dir: &Path) -> Result<PathBuf, String> {
+    Ok(dir.to_path_buf())
+}
+
+/// Why another local user could change what is in the directory `dir`, or
+/// `None` (the rules of [`trusted_plugin`]).
+#[cfg(unix)]
+pub(crate) fn untrusted_dir(dir: &Path) -> Option<String> {
+    trusted_dir(dir).err()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn untrusted_dir(_dir: &Path) -> Option<String> {
+    None
+}
+
+/// [`trusted_plugin`] (`want_dir`: of a directory) for the user `euid`,
+/// `trusted_group` saying which groups may write.
+#[cfg(unix)]
+fn resolve_trusted(path: &Path, want_dir: bool, euid: u32, trusted_group: &dyn Fn(u32) -> bool) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let check = |p: &Path, md: &fs::Metadata| -> Result<(), String> {
+        let mode = md.mode();
+        let dir = md.is_dir();
+        let sticky = dir && mode & 0o1000 != 0;
+        let what = if dir { "the directory " } else { "" };
+        if md.uid() != euid && md.uid() != 0 {
+            Err(format!("{what}{} belongs to another user (uid {})", p.display(), md.uid()))
+        } else if mode & 0o002 != 0 && !sticky {
+            Err(format!("{what}{} is writable by every user (mode {:o})", p.display(), mode & 0o7777))
+        } else if mode & 0o020 != 0 && !sticky && !trusted_group(md.gid()) {
+            Err(format!("{what}{} is writable by group {}, which other users can be in (mode {:o})", p.display(), md.gid(), mode & 0o7777))
+        } else {
+            Ok(())
+        }
+    };
+    let inspect = |p: &Path| fs::symlink_metadata(p).map_err(|e| format!("cannot inspect {}: {e}", p.display()));
+    enum Part {
+        Root,
+        Up,
+        Name(std::ffi::OsString),
+    }
+    // What is left to walk, next component last.
+    let push = |todo: &mut Vec<Part>, p: &Path| {
+        let parts: Vec<Part> = p.components().filter_map(|c| match c {
+            Component::RootDir => Some(Part::Root),
+            Component::ParentDir => Some(Part::Up),
+            Component::Normal(name) => Some(Part::Name(name.to_os_string())),
+            _ => None,
+        }).collect();
+        todo.extend(parts.into_iter().rev());
+    };
+    let abs = std::path::absolute(path).map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    let mut todo = Vec::new();
+    push(&mut todo, &abs);
+    let mut resolved = PathBuf::from("/");
+    let mut last = None;
+    let mut links = 0;
+    while let Some(part) = todo.pop() {
+        match part {
+            Part::Root => {
+                resolved = PathBuf::from("/");
+                let md = inspect(&resolved)?;
+                check(&resolved, &md)?;
+                last = Some(md);
+            }
+            // `resolved` has no links left: its parent was checked on the way.
+            Part::Up => {
+                resolved.pop();
+                last = Some(inspect(&resolved)?);
+            }
+            Part::Name(name) => {
+                let next = resolved.join(name);
+                let md = inspect(&next)?;
+                if md.file_type().is_symlink() {
+                    // Even in a sticky directory, another user can create a
+                    // symlink pointing anywhere; only trust links owned by
+                    // this user or root.
+                    if md.uid() != euid && md.uid() != 0 {
+                        return Err(format!("symbolic link {} belongs to another user (uid {})", next.display(), md.uid()));
+                    }
+                    links += 1;
+                    if links > 40 {
+                        return Err(format!("too many symbolic links in {}", path.display()));
+                    }
+                    let target = fs::read_link(&next).map_err(|e| format!("cannot inspect {}: {e}", next.display()))?;
+                    push(&mut todo, &target);
+                    continue;
+                }
+                check(&next, &md)?;
+                if !md.is_dir() && !todo.is_empty() {
+                    return Err(format!("{} is not a directory", next.display()));
+                }
+                resolved = next;
+                last = Some(md);
+            }
+        }
+    }
+    match last {
+        Some(md) if md.is_dir() == want_dir && (want_dir || md.is_file()) => Ok(resolved),
+        _ if want_dir => Err(format!("{} is not a directory", resolved.display())),
+        _ => Err(format!("{} is not a regular file", resolved.display())),
+    }
 }
 
 /// Digest of the backend plugin, cached by settled file metadata when possible.
@@ -1213,6 +1470,15 @@ impl From<String> for Llvm {
     }
 }
 
+/// Why a rustc whose host is `host` cannot load the plugin this `forge`
+/// goes with: the plugin is built for the machine `forge` runs on.
+pub(crate) fn host_mismatch(host: &str) -> Option<String> {
+    if !crate::wrapper::host_supported(HOST_TARGET) {
+        return Some(format!("the Forge plugin does not run on {HOST_TARGET} hosts"));
+    }
+    (host != HOST_TARGET).then(|| format!("the Forge plugin requires a {HOST_TARGET} host (host is {host})"))
+}
+
 /// The backend and effective target list for this build, or why LLVM is used.
 fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathBuf, Vec<String>), Llvm> {
     if args.llvm {
@@ -1226,8 +1492,8 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathB
     if !tc.nightly() {
         return Err(toolchain("the Forge backend needs a nightly toolchain".into()));
     }
-    if tc.host() != HOST_TARGET {
-        return Err(toolchain(format!("the Forge plugin requires a {HOST_TARGET} host (host is {})", tc.host())));
+    if let Some(why) = host_mismatch(tc.host()) {
+        return Err(toolchain(why));
     }
     let mut targets = effective_targets(args, tc)?;
     for t in &mut targets {
@@ -1245,12 +1511,25 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathB
         return Err(Llvm::Expected(format!("the Forge backend only targets {} (not {t})", FORGE_TARGETS.join(", "))));
     }
     let plugin = find_plugin().ok_or_else(|| Llvm::Broken("the Forge plugin is missing".into()))?;
+    // rustc runs the plugin's code: one that another user could have
+    // replaced is not loaded unless the user says so. rustc gets the path
+    // that was checked, with no link left in it that could be swapped.
+    let checked = match trusted_plugin(&plugin) {
+        Ok(checked) => checked,
+        Err(why) => {
+            if !allow_untrusted_plugin() {
+                return Err(Llvm::Broken(format!("{why}: not loading it (set FORGE_ALLOW_UNTRUSTED_BACKEND=1 to load it anyway)")));
+            }
+            eprintln!("forge: warning: {why}; loading it because FORGE_ALLOW_UNTRUSTED_BACKEND is set");
+            plugin.clone()
+        }
+    };
     // The plugin links against rustc's internals: it only loads into the
     // exact rustc it was built for.
     if let Some(why) = plugin_mismatch(&plugin, tc) {
         return Err(Llvm::Broken(why));
     }
-    Ok((plugin, targets))
+    Ok((checked, targets))
 }
 
 /// `FORGE_BUILD_STD=1`: the cargo arguments that also build the standard
@@ -1364,13 +1643,24 @@ fn summarize(text: &str) -> Option<String> {
 
 /// Runs cargo for `args` (everything after `forge`). Returns the exit code.
 pub fn cargo(args: &[String]) -> i32 {
-    let parsed = parse_cargo_args(args);
+    cargo_with(args, None)
+}
+
+/// [`cargo`], with `FORGE_TIMINGS_LOG` set to `timings_log` in the
+/// environment of cargo (and so of every process it starts).
+pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
+    let mut parsed = parse_cargo_args(args);
+    parsed.timings_log = timings_log.map(Path::to_path_buf);
     let kind = parsed.subcommand.as_deref().map_or(Kind::Plain, kind_of);
     if kind == Kind::Plain {
         // Nothing to accelerate: this is exactly `cargo <args>`.
         // (With every argument as given: `--llvm` may mean something to a
         // third-party subcommand.)
-        return finish(Command::new(proxy("cargo")).args(args).status());
+        let mut cmd = Command::new(proxy("cargo"));
+        if let Some(log) = timings_log {
+            cmd.env(crate::timings::ENV, log);
+        }
+        return finish(cmd.args(args).status());
     }
     if parsed.subcommand.as_deref() == Some("install") {
         // `install --path`: the project's release build, and a copy.
@@ -1752,6 +2042,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let session = Some(session_path.as_path());
     let read_log = || session.and_then(|path| fs::read_to_string(path).ok()).unwrap_or_default();
     let mut cmd = Command::new(&tc.cargo);
+    if let Some(log) = &parsed.timings_log {
+        cmd.env(crate::timings::ENV, log);
+    }
     let mut cargo_args = parsed.cargo.clone();
     // Run the toolchain's binaries directly: no rustup proxy in front of
     // each of the hundreds of rustc processes.
@@ -1896,12 +2189,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             cmd.env("__FORGE_BACKEND", &plugin).env("__FORGE_BACKEND_ID", &backend_id);
             // Host code is compiled for the machine that builds: the one
             // the plugin runs on (`choose_backend` checked the toolchain's).
-            if host_macros && cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            if host_macros && HOST_MACRO_HOST {
                 let state = (Store::default_root(), rustc_id.clone(), backend_id);
                 cmd.env("__FORGE_HOST_MACROS", crate::wrapper::host_generation(&state.0, &state.1, &state.2));
                 host_state = Some(state);
             } else if host_macros {
-                note("--host-macros needs an Apple Arm64 host: proc-macros and host libraries are compiled with LLVM");
+                note("--host-macros needs an Apple Arm64 or Linux (glibc, Arm64/x64) host: proc-macros and host libraries are compiled with LLVM");
             }
             // Doc tests: rustdoc compiles them itself, without the wrapper.
             if kind == Kind::Tests {
@@ -2213,7 +2506,7 @@ fn parse_age(s: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(days * 86400.0).ok()
 }
 
-/// `forge store status | gc | path`.
+/// `forge store status | gc | verify | path`.
 pub fn store_cmd(args: &[String]) -> i32 {
     let root = Store::default_root();
     let open = || Store::open(&root).map_err(|e| eprintln!("forge: cannot open the store at {}: {e}", root.display()));
@@ -2274,8 +2567,64 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 println!("removed {} C/C++ objects ({}); {} left ({})", r.units_removed, human(r.bytes_freed), r.units_kept, human(r.bytes_left));
             }
         }
+        Some("verify") => {
+            let dry_run = match &args[1..] {
+                [] => false,
+                [flag] if flag == "--dry-run" => true,
+                _ => {
+                    eprintln!("usage: forge store verify [--dry-run]");
+                    return 2;
+                }
+            };
+            let mut stores = vec![("store", root.clone())];
+            #[cfg(unix)]
+            stores.push(("C/C++ objects", crate::native_objects::default_root()));
+            let (mut problems, mut moved, mut gone, mut left) = (0, 0, 0, 0);
+            for (what, root) in stores {
+                // A `v1` that is a link (even a dangling one) is a problem
+                // `verify` reports, not an empty store. Only skip NotFound;
+                // permission or I/O errors must fail the audit.
+                match fs::symlink_metadata(root.join("v1")) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        eprintln!("forge: cannot inspect {}: {e}", root.join("v1").display());
+                        problems += 1;
+                        continue;
+                    }
+                    Ok(_) => {}
+                }
+                let r = Store::new(&root).verify(dry_run);
+                for line in &r.problems {
+                    eprintln!("forge: {line}");
+                }
+                problems += r.problems.len();
+                moved += r.quarantined;
+                gone += r.vanished;
+                left += r.not_moved;
+                println!(
+                    "{what:<16} {}: {} files verified, {} damaged; {} units verified, {} damaged; {} quarantined",
+                    root.display(), r.blobs_ok, r.blobs_bad, r.units_ok, r.units_bad, r.quarantined
+                );
+            }
+            if problems > 0 {
+                if dry_run {
+                    eprintln!("forge: {problems} problem(s) found; run `forge store verify` to quarantine them");
+                } else {
+                    let mut summary = format!("forge: {problems} problem(s) found: {moved} moved to the quarantine");
+                    if gone > 0 {
+                        summary += &format!(", {gone} already gone");
+                    }
+                    if left > 0 {
+                        summary += &format!(", {left} left in place (see above)");
+                    }
+                    eprintln!("{summary}; affected units will be rebuilt");
+                }
+                return 1;
+            }
+
+        }
         Some(other) => {
-            eprintln!("forge store: unknown command `{other}` (status, gc, path)");
+            eprintln!("forge store: unknown command `{other}` (status, gc, verify, path)");
             return 2;
         }
     }
@@ -2340,6 +2689,39 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         eprintln!("forge: {PLUGIN} not found. Build it in Forge's checkout with\n  cargo build --release -p rustc_codegen_forge\nand pass --backend <path>.");
         return 1;
     };
+    let source = match trusted_plugin(&plugin) {
+        Ok(checked) => checked,
+        Err(why) => {
+            if !allow_untrusted_plugin() {
+                eprintln!("forge: {why}: not installing it (set FORGE_ALLOW_UNTRUSTED_BACKEND=1 to install it anyway)");
+                return 1;
+            }
+            eprintln!("forge: warning: {why}; installing it because FORGE_ALLOW_UNTRUSTED_BACKEND is set");
+            plugin.clone()
+        }
+    };
+    // Where it goes must be no one else's to change either: builds load
+    // whatever is there. Checked before anything is written, and we write
+    // through the resolved trusted directories rather than the raw paths.
+    let home = store::forge_home();
+    let check_dest = |dir: PathBuf| -> Result<PathBuf, i32> {
+        if let Err(e) = store::create_private_dir_all(&dir) {
+            eprintln!("forge: setup failed: {}: {e}", dir.display());
+            return Err(1);
+        }
+        match trusted_dir(&dir) {
+            Ok(resolved) => Ok(resolved),
+            Err(why) => {
+                eprintln!(
+                    "forge: {} is untrusted: {why}: not installing there (make it private to you, e.g. `chmod 700 {}`, or choose another FORGE_HOME)",
+                    dir.display(), dir.display()
+                );
+                Err(1)
+            }
+        }
+    };
+    let Ok(backend_dir) = check_dest(home.join("backend")) else { return 1 };
+    let Ok(bin_dir) = check_dest(home.join("bin")) else { return 1 };
     // What the plugin links against decides: the marker must not name the
     // toolchain of another rustc, whatever is selected here.
     let mut tc = find_toolchain_for(None, Some(&plugin));
@@ -2362,18 +2744,20 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         }
     };
     let marker = Marker { version: tc.version.clone(), toolchain: tc.pinned_name() };
-    let home = store::forge_home();
-    let dest = home.join("backend").join(PLUGIN);
-    let bin_dir = home.join("bin");
+    let dest = backend_dir.join(PLUGIN);
     let bin = bin_dir.join(format!("forge{}", std::env::consts::EXE_SUFFIX));
     let step = || -> std::io::Result<()> {
-        fs::create_dir_all(home.join("backend"))?;
-        fs::create_dir_all(&bin_dir)?;
-        install_binary(&plugin, &dest)?;
+        store::create_private_dir_all(&backend_dir)?;
+        store::create_private_dir_all(&bin_dir)?;
+        install_binary(&source, &dest)?;
+
         // Replaced in one go: a build that runs now reads one or the other.
-        let tmp = version_marker(&dest).with_added_extension(std::process::id().to_string());
-        fs::write(&tmp, marker.to_text())?;
-        fs::rename(&tmp, version_marker(&dest))?;
+        let tmp = store::temp_sibling(&version_marker(&dest));
+        let written = store::create_private_file(&tmp).and_then(|mut f| std::io::Write::write_all(&mut f, marker.to_text().as_bytes()));
+        if let Err(e) = written.and_then(|()| fs::rename(&tmp, version_marker(&dest))) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         install_binary(&std::env::current_exe()?, &bin)
     };
     if let Err(e) = step() {
@@ -2399,9 +2783,24 @@ fn install_binary(source: &Path, dest: &Path) -> std::io::Result<()> {
     if source.canonicalize()? == dest.canonicalize().unwrap_or_default() {
         return Ok(());
     }
-    let copy = |from: &Path, to: &Path| {
-        let _ = fs::remove_file(to);
-        fs::copy(from, to)
+    // Into a fresh file beside the destination, renamed over it: a build
+    // that runs now loads the old file or the whole new one, and a link
+    // planted at the destination is replaced rather than written through.
+    let copy = |from: &Path, to: &Path| -> std::io::Result<()> {
+        let tmp = store::temp_sibling(to);
+        let result = store::copy_new(from, &tmp).and_then(|_| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&tmp)?.permissions().mode();
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(mode & 0o755))?;
+            }
+            fs::rename(&tmp, to)
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     };
     copy(source, dest)?;
     // The GNU release package keeps the matching DWARF beside each binary.
@@ -2418,6 +2817,209 @@ fn install_binary(source: &Path, dest: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A minimal 64-bit little-endian ELF shared object whose dynamic
+    /// section needs `needed`: the string table is in a segment loaded at
+    /// another address than its file offset, as in real ones.
+    fn fake_elf(needed: &[&str], padding: usize) -> Vec<u8> {
+        const VADDR: u64 = 0x10000;
+        let phoff = 64usize;
+        let strtab = phoff + 2 * 56 + padding;
+        let mut strings = vec![0u8];
+        let mut offsets = Vec::new();
+        for (i, name) in needed.iter().enumerate() {
+            // Symbol names first, as a linker writes them.
+            strings.extend_from_slice(format!("_ZN4sym{i}rustc_driver-zz\0").as_bytes());
+            offsets.push(strings.len() as u64);
+            strings.extend_from_slice(name.as_bytes());
+            strings.push(0);
+        }
+        let dynamic = (strtab + strings.len()).next_multiple_of(8);
+        let mut entries: Vec<(u64, u64)> = offsets.iter().map(|&o| (1, o)).collect();
+        entries.extend([(14, 0), (5, VADDR + strtab as u64), (0, 0)]);
+        let end = dynamic + entries.len() * 16;
+        let mut data = vec![0u8; end];
+        data[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        data[0x10..0x12].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        data[0x20..0x28].copy_from_slice(&(phoff as u64).to_le_bytes());
+        data[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        data[0x38..0x3a].copy_from_slice(&2u16.to_le_bytes());
+        let ph = |data: &mut [u8], at: usize, kind: u32, offset: u64, vaddr: u64, size: u64| {
+            data[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+            data[at + 0x08..at + 0x10].copy_from_slice(&offset.to_le_bytes());
+            data[at + 0x10..at + 0x18].copy_from_slice(&vaddr.to_le_bytes());
+            data[at + 0x20..at + 0x28].copy_from_slice(&size.to_le_bytes());
+        };
+        ph(&mut data, phoff, 1, 0, VADDR, end as u64);
+        ph(&mut data, phoff + 56, 2, dynamic as u64, VADDR + dynamic as u64, (entries.len() * 16) as u64);
+        data[strtab..strtab + strings.len()].copy_from_slice(&strings);
+        for (i, (tag, value)) in entries.iter().enumerate() {
+            let at = dynamic + i * 16;
+            data[at..at + 8].copy_from_slice(&tag.to_le_bytes());
+            data[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn the_linux_plugin_is_a_shared_object() {
+        assert_eq!(plugin_file_name("linux"), "librustc_codegen_forge.so");
+        assert_eq!(plugin_file_name("macos"), "librustc_codegen_forge.dylib");
+        assert_eq!(plugin_file_name("windows"), "rustc_codegen_forge.dll");
+        assert_eq!(PLUGIN, plugin_file_name(std::env::consts::OS));
+        #[cfg(target_os = "linux")]
+        assert!(PLUGIN.ends_with(".so"));
+    }
+
+    #[test]
+    fn elf_plugins_name_their_rustc_driver_in_the_dynamic_section() {
+        const DRIVER: &str = "rustc_driver-0123456789abcdef";
+        let libs = ["libstd-fedcba9876543210.so", &format!("lib{DRIVER}.so"), "libc.so.6"];
+        for padding in [0, 128 << 10] {
+            let elf = fake_elf(&libs, padding);
+            assert_eq!(elf_needed(&elf), Some(libs.to_vec()));
+            // Not the symbol names before it, even past the first 64 KiB.
+            assert_eq!(elf_plugin_driver(&elf).as_deref(), Some(DRIVER));
+            assert_eq!(scan_plugin_driver(&elf).as_deref(), Some(DRIVER));
+        }
+        // An ELF plugin without the driver, a truncated one, and Mach-O.
+        let without = fake_elf(&["libstd-fedcba9876543210.so", "librustc_driver-xyz.so"], 0);
+        assert_eq!(elf_plugin_driver(&without), None);
+        let full = fake_elf(&libs, 0);
+        for cut in [3, 16, 64, 100, full.len() - 20] {
+            assert_eq!(elf_plugin_driver(&full[..cut]), None, "cut at {cut}");
+        }
+        let mut big_endian = full.clone();
+        big_endian[5] = 2;
+        assert_eq!(elf_needed(&big_endian), None);
+        let macho = b"\xcf\xfa\xed\xfe....@rpath/librustc_driver-0123456789abcdef.dylib\0";
+        assert_eq!(elf_needed(macho), None);
+        assert_eq!(scan_plugin_driver(macho).as_deref(), Some(DRIVER));
+    }
+
+    #[test]
+    fn an_elf_plugin_finds_the_toolchain_with_its_driver() {
+        let home = store::test_dir("elf-driver");
+        let lib = home.join("toolchains/nightly-2026-11-13-x86_64-unknown-linux-gnu/lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("librustc_driver-0123456789abcdef.so"), "").unwrap();
+        let sysroot = lib.parent().unwrap();
+        assert!(has_driver(sysroot, "rustc_driver-0123456789abcdef"));
+        assert!(!has_driver(sysroot, "rustc_driver-fedcba9876543210"));
+        let elf = fake_elf(&["librustc_driver-0123456789abcdef.so"], 0);
+        assert!(has_driver(sysroot, &elf_plugin_driver(&elf).unwrap()));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn only_this_host_s_rustc_loads_the_plugin() {
+        assert_eq!(host_mismatch(HOST_TARGET), None);
+        let other = if HOST_TARGET == "x86_64-unknown-linux-gnu" { "aarch64-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" };
+        assert!(host_mismatch(other).unwrap().contains(&format!("requires a {HOST_TARGET} host (host is {other})")));
+        for host in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            assert!(crate::wrapper::host_supported(host), "{host}");
+            assert!(crate::wrapper::supported_target(host), "{host}");
+        }
+        for host in ["aarch64-unknown-linux-musl", "riscv64gc-unknown-linux-gnu", "x86_64-apple-darwin", "i686-unknown-linux-gnu"] {
+            assert!(!crate::wrapper::host_supported(host), "{host}");
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
+        assert_eq!(HOST_TARGET, "aarch64-unknown-linux-gnu");
+        #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+        assert_eq!(HOST_TARGET, "x86_64-unknown-linux-gnu");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugins_other_users_could_replace_are_untrusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = store::test_dir("plugin-trust").canonicalize().unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let md = fs::metadata(&dir).unwrap();
+        let (uid, gid) = (md.uid(), md.gid());
+        // The test's group stands for this user's private group.
+        let own_group = |g: u32| g == gid || g == 0;
+        let check = |path: &Path| resolve_trusted(path, false, uid, &own_group).err();
+        let chmod = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        let plugin = dir.join(PLUGIN);
+        fs::write(&plugin, "plugin").unwrap();
+        chmod(&plugin, 0o644);
+        assert_eq!(check(&plugin), None);
+        assert_eq!(resolve_trusted(&plugin, false, uid, &own_group), Ok(plugin.clone()));
+        if uid != 0 {
+            assert!(resolve_trusted(&plugin, false, uid + 1, &own_group).unwrap_err().contains("belongs to another user"));
+        }
+        chmod(&plugin, 0o666);
+        assert!(check(&plugin).unwrap().contains("writable by every user"));
+        // The user's private group may write; a shared one (macOS's
+        // `staff`) or another group may not.
+        chmod(&plugin, 0o664);
+        assert_eq!(check(&plugin), None);
+        assert!(resolve_trusted(&plugin, false, uid, &|g| g == 0).unwrap_err().contains("writable by group"));
+        chmod(&plugin, 0o644);
+        // A directory above it that everyone can write to, unless it is sticky.
+        chmod(&dir, 0o777);
+        assert!(check(&plugin).unwrap().contains("the directory"));
+        chmod(&dir, 0o1777);
+        assert_eq!(check(&plugin), None);
+        chmod(&dir, 0o755);
+        // A trusted link to a plugin in an open directory, and an open
+        // directory holding a link to a trusted plugin.
+        let open = dir.join("open");
+        fs::create_dir(&open).unwrap();
+        chmod(&open, 0o777);
+        let elsewhere = open.join(PLUGIN);
+        fs::write(&elsewhere, "plugin").unwrap();
+        chmod(&elsewhere, 0o644);
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        assert!(check(&link).unwrap().contains("open"));
+        fs::remove_file(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&plugin, &elsewhere).unwrap();
+        assert!(check(&elsewhere).unwrap().contains("open"));
+        // An intermediate link: `dir/via` -> `open/sub`, a directory others
+        // could swap, even though the file it reaches is trusted.
+        let sub = open.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join(PLUGIN), "plugin").unwrap();
+        std::os::unix::fs::symlink(&sub, dir.join("via")).unwrap();
+        assert!(check(&dir.join("via").join(PLUGIN)).unwrap().contains("open"));
+        // A relative link through a trusted directory resolves to the real
+        // path, which is what rustc gets.
+        chmod(&open, 0o755);
+        std::os::unix::fs::symlink(format!("open/../open/sub/{PLUGIN}"), dir.join("relative")).unwrap();
+        assert_eq!(resolve_trusted(&dir.join("relative"), false, uid, &own_group), Ok(sub.join(PLUGIN)));
+        // What cannot be inspected is not trusted.
+        assert!(check(&dir.join("missing")).unwrap().contains("cannot inspect"));
+        std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
+        assert!(check(&dir.join("loop")).unwrap().contains("too many symbolic links"));
+        assert!(check(&dir).unwrap().contains("not a regular file"));
+        assert_eq!(resolve_trusted(&dir, true, uid, &own_group), Ok(dir.clone()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The usual places on this machine pass with the real rules: root's
+    /// directories, `/tmp` (a link to `/private/tmp` on macOS), the temporary
+    /// directory (under `/var`, a link to `/private/var` on macOS) and home.
+    #[cfg(unix)]
+    #[test]
+    fn standard_directories_are_trusted() {
+        let temp = std::env::temp_dir();
+        for dir in [Path::new("/"), Path::new("/tmp"), temp.as_path()] {
+            assert_eq!(untrusted_dir(dir), None, "{}", dir.display());
+        }
+        let dir = store::test_dir("plugin-trust-standard");
+        let plugin = dir.join(PLUGIN);
+        fs::write(&plugin, "plugin").unwrap();
+        assert_eq!(trusted_plugin(&plugin), Ok(plugin.canonicalize().unwrap()));
+        fs::remove_dir_all(dir).unwrap();
+        if let Some(home) = std::env::home_dir() {
+            // CI homes can be anything; only check one that looks private.
+            if fs::metadata(&home).is_ok_and(|md| md.uid() == unsafe { libc::geteuid() } && md.mode() & 0o022 == 0) {
+                assert_eq!(untrusted_dir(&home), None);
+            }
+        }
+    }
 
     #[test]
     fn plugin_driver_hash_crosses_the_prefix_boundary() {

@@ -761,7 +761,7 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
     };
     let mut cx = FnCtx { numbered: Vec::new(), number_limit, vals: FxHashMap::default(), pending: FxHashMap::default(), blocks: FxHashMap::default(), forward_values: false };
     let mut cur: Option<Block> = None;
-    let mut loc = 0u32;
+    let mut loc = 0u64;
     let mut results = Vec::new();
     loop {
         p.skip_nl();
@@ -770,7 +770,20 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
         }
         let first = p.ident()?;
         if first == "loc" && matches!(p.peek(), Some(Tok::Int(_))) {
-            loc = p.integer("source location")?;
+            // `loc <file> <line> <column>`; one number is a location of
+            // before columns (file and line in 32 bits; 0: none).
+            let first: u32 = p.integer("source location")?;
+            loc = if matches!(p.peek(), Some(Tok::Int(_))) {
+                let line: u32 = p.integer("source line")?;
+                let col: u32 = p.integer("source column")?;
+                let l = crate::pack_loc(first, line, col);
+                if crate::unpack_loc(l) != (first, line, col) {
+                    return p.err("source location out of range");
+                }
+                l
+            } else {
+                crate::legacy_loc(first)
+            };
             continue;
         }
         // slot / sig decls
@@ -790,6 +803,14 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             let enabled: u8 = p.integer("FP16 capability")?;
             if enabled > 1 { return p.err("invalid FP16 capability"); }
             f.aarch64_fp16 = Some(enabled != 0);
+            continue;
+        }
+        if first == "stack_protector" && cur.is_none() {
+            let mode = p.ident()?;
+            let Some(mode) = crate::StackProtector::from_name(mode) else {
+                return p.err(format!("unknown stack protector mode `{mode}` (none, basic, strong, all)"));
+            };
+            f.stack_protector = mode;
             continue;
         }
         if first == "opt_cap" && cur.is_none() {

@@ -1,0 +1,315 @@
+//! Emitter peepholes: adjacent zero stores written as one vector store, and
+//! the `setcc` destination zeroed before its comparison.
+//!
+//! The shape of the code is checked everywhere. The functions also run
+//! (under Rosetta on an Apple host) where that is possible, on a buffer
+//! whose every byte is known: a store that moved past an access it may
+//! not pass shows in the buffer or in the result.
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::process::Command;
+
+use forge_codegen::{CompiledFunction, Triple};
+
+fn compile(ir: &str) -> CompiledFunction {
+    let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+    forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+    let (_, body) = module.defined_funcs().next().unwrap();
+    let isa = forge_x86_64::isa(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
+    let f = isa.compile_function(&module.decls, body, &mut Default::default()).unwrap_or_else(|e| panic!("{e:?}\n{ir}"));
+    assert!(f.relocs.is_empty());
+    f
+}
+
+fn count(code: &[u8], bytes: &[u8]) -> usize {
+    code.windows(bytes.len()).filter(|w| *w == bytes).count()
+}
+
+/// `mov qword ptr [..], imm32` through a register without REX.B (the
+/// functions here address through `rdi`, `rsp` and `rbp`).
+fn imm_q_stores(f: &CompiledFunction) -> usize {
+    count(&f.code, &[0x48, 0xc7])
+}
+/// `movups [..], xmm` (also the tail of `movss` / `movsd` stores).
+fn sse_stores(f: &CompiledFunction) -> usize {
+    count(&f.code, &[0x0f, 0x11])
+}
+fn xorps(f: &CompiledFunction) -> usize {
+    count(&f.code, &[0x0f, 0x57])
+}
+/// `movzx r32, r8`.
+fn movzx(f: &CompiledFunction) -> usize {
+    count(&f.code, &[0x0f, 0xb6])
+}
+
+/// The eight quadwords `on a buffer` functions get: byte `k` of word `i` is
+/// `0x11 * (i + 1)`.
+fn word(i: usize) -> u64 {
+    0x1111_1111_1111_1111 * (i as u64 + 1)
+}
+fn buffer(changes: &[(usize, u64)]) -> [u64; 8] {
+    let mut b: [u64; 8] = std::array::from_fn(word);
+    for &(i, v) in changes {
+        b[i] = v;
+    }
+    b
+}
+
+enum Run {
+    /// `f(buffer, buffer)`: the buffer afterwards and, when given, the result.
+    Buffer([u64; 8], Option<u64>),
+    /// `f(a, b) == want` for each `(a, b, want)`.
+    Values(Vec<(u64, u64, u64)>),
+}
+
+/// Runs the functions (System V, two integer arguments, an integer result)
+/// in one program. Quietly skipped without a C compiler for the target or
+/// a way to run its programs.
+fn run(name: &str, funcs: &[(&CompiledFunction, Run)]) {
+    let mut asm = String::from(".text\n");
+    let mut c = String::from("#include <stdio.h>\n#include <stdint.h>\n");
+    let mut main = String::from("int main(void) {\n int bad = 0;\n");
+    for (i, (f, run)) in funcs.iter().enumerate() {
+        let sym = if cfg!(target_os = "macos") { format!("_f{i}") } else { format!("f{i}") };
+        let bytes: Vec<_> = f.code.iter().map(|b| b.to_string()).collect();
+        writeln!(asm, ".globl {sym}\n.p2align 4\n{sym}: .byte {}", bytes.join(",")).unwrap();
+        writeln!(c, "uint64_t f{i}(uint64_t, uint64_t);").unwrap();
+        match run {
+            Run::Buffer(want, result) => {
+                let list: Vec<_> = want.iter().map(|w| format!("{w}ull")).collect();
+                writeln!(c, "static const uint64_t w{i}[8] = {{{}}};", list.join(", ")).unwrap();
+                writeln!(
+                    main,
+                    " {{ uint64_t b[8]; for (int k = 0; k < 8; k++) b[k] = 0x1111111111111111ull * (k + 1);\n\
+                     uint64_t r = f{i}((uint64_t)b, (uint64_t)b);\n\
+                     for (int k = 0; k < 8; k++) if (b[k] != w{i}[k]) {{ bad = 1;\n\
+                     printf(\"f{i}: word %d = %llx, not %llx\\n\", k, (long long)b[k], (long long)w{i}[k]); }}"
+                )
+                .unwrap();
+                if let Some(r) = result {
+                    writeln!(main, " if (r != {r}ull) {{ bad = 1; printf(\"f{i} = %llx, not %llx\\n\", (long long)r, {r}ull); }}").unwrap();
+                }
+                writeln!(main, " (void)r; }}").unwrap();
+            }
+            Run::Values(cases) => {
+                writeln!(c, "static const uint64_t t{i}[][3] = {{").unwrap();
+                for (a, b, want) in cases {
+                    writeln!(c, "{{{a}ull, {b}ull, {want}ull}},").unwrap();
+                }
+                writeln!(c, "}};").unwrap();
+                writeln!(
+                    main,
+                    " for (int k = 0; k < {}; k++) {{ uint64_t y = f{i}(t{i}[k][0], t{i}[k][1]); if (y != t{i}[k][2]) {{ bad = 1;\n\
+                     printf(\"f{i}(%llx, %llx) = %llx, not %llx\\n\", (long long)t{i}[k][0], (long long)t{i}[k][1], (long long)y, (long long)t{i}[k][2]); }} }}",
+                    cases.len()
+                )
+                .unwrap();
+            }
+        }
+    }
+    c += &main;
+    c += " if (!bad) puts(\"ok\");\n return bad;\n}\n";
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let [s, o, exe] = ["s", "c", "exe"].map(|e| dir.join(format!("x64-peephole-{name}.{e}")));
+    std::fs::write(&s, asm).unwrap();
+    std::fs::write(&o, c).unwrap();
+    let arch: &[&str] = if cfg!(target_os = "macos") {
+        &["-arch", "x86_64"]
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        &[]
+    } else {
+        return;
+    };
+    let built = Command::new("cc").args(arch).arg("-w").arg(&s).arg(&o).arg("-o").arg(&exe).output();
+    if built.is_ok_and(|b| b.status.success())
+        && let Ok(out) = Command::new(&exe).output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text == "ok\n", "{}\n{text}{}", out.status, String::from_utf8_lossy(&out.stderr));
+    } else {
+        eprintln!("x86-64 programs do not run here: {name} only compiled");
+    }
+    for f in [s, o, exe] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+/// `f(p, q)` with `z` a zero quadword; `q2` is `q` in a register the
+/// lowering cannot tell from `p`.
+fn on_buffer(body: &str) -> CompiledFunction {
+    compile(&format!(
+        "func @f(i64, i64) -> i64 export {{\nblock0(p: i64, q: i64):\n z = iconst.i64 0\n n = bxor p, p\n q2 = iadd q, n\n{body}}}\n"
+    ))
+}
+
+#[test]
+fn adjacent_zero_quadwords_are_one_vector_store() {
+    // Either order, and the pairs after the first share the register.
+    let up = on_buffer(" store z, p+8\n store z, p+16\n return z\n");
+    let down = on_buffer(" store z, p+16\n store z, p+8\n return z\n");
+    let two = on_buffer(" store z, p\n store z, p+8\n store z, p+24\n store z, p+32\n return z\n");
+    for f in [&up, &down] {
+        assert_eq!((imm_q_stores(f), sse_stores(f), xorps(f)), (0, 1, 1), "{:02x?}", f.code);
+    }
+    assert_eq!((imm_q_stores(&two), sse_stores(&two), xorps(&two)), (0, 2, 1), "{:02x?}", two.code);
+    // With the register at hand, lone zero stores of 8 and 4 bytes use
+    // its low half: word 6 keeps its low four bytes.
+    let singles = on_buffer(" z4 = iconst.i32 0\n store z, p+8\n store z, p+16\n store z, p+40\n store z4, p+52\n return z\n");
+    assert_eq!((imm_q_stores(&singles), sse_stores(&singles), xorps(&singles)), (0, 3, 1), "{:02x?}", singles.code);
+    assert_eq!(count(&singles.code, &[0xf2, 0x0f, 0x11]) + count(&singles.code, &[0xf3, 0x0f, 0x11]), 2);
+    // A store to other bytes of the same base stays where it is, between.
+    let apart = on_buffer(" k = iconst.i64 7\n store z, p+8\n store k, p+32\n store z, p+16\n return z\n");
+    assert_eq!((sse_stores(&apart), xorps(&apart)), (1, 1), "{:02x?}", apart.code);
+    // Stack slots: the stores of another slot are apart too.
+    let slots = compile(
+        "func @f(i64, i64) -> i64 export {\n ss0 = slot 32 align 8\n ss1 = slot 8 align 8\nblock0(p: i64, q: i64):\n z = iconst.i64 0\n k = iconst.i64 9\n \
+         a = stack_addr ss0\n b = stack_addr ss1\n store z, a\n store k, b\n store z, a+8\n store z, a+16\n store z, a+24\n store k, a+8\n \
+         x = load.i64 a\n y = load.i64 a+8\n w = load.i64 a+24\n v = load.i64 b\n r0 = iadd x, y\n r1 = iadd r0, w\n r = iadd r1, v\n return r\n}\n",
+    );
+    assert_eq!((sse_stores(&slots), xorps(&slots)), (2, 1), "{:02x?}", slots.code);
+    run(
+        "pairs",
+        &[
+            (&up, Run::Buffer(buffer(&[(1, 0), (2, 0)]), Some(0))),
+            (&down, Run::Buffer(buffer(&[(1, 0), (2, 0)]), Some(0))),
+            (&two, Run::Buffer(buffer(&[(0, 0), (1, 0), (3, 0), (4, 0)]), Some(0))),
+            (&singles, Run::Buffer(buffer(&[(1, 0), (2, 0), (5, 0), (6, word(6) & 0xffff_ffff)]), Some(0))),
+            (&apart, Run::Buffer(buffer(&[(1, 0), (2, 0), (4, 7)]), Some(0))),
+            (&slots, Run::Buffer(buffer(&[]), Some(18))),
+        ],
+    );
+}
+
+#[test]
+fn zero_stores_that_are_not_adjacent_quadwords_stay() {
+    for body in [
+        // A gap, a lone store, narrower stores, a constant that is not zero.
+        " store z, p+8\n store z, p+24\n return z\n",
+        " store z, p+8\n return z\n",
+        " z4 = iconst.i32 0\n store z4, p+8\n store z4, p+12\n return z\n",
+        " k = iconst.i64 1\n store k, p+8\n store k, p+16\n return z\n",
+    ] {
+        let f = on_buffer(body);
+        assert_eq!((sse_stores(&f), xorps(&f)), (0, 0), "{body}{:02x?}", f.code);
+    }
+}
+
+#[test]
+fn a_zero_store_does_not_move_past_what_may_observe_it() {
+    // A store into its bytes: word 1 ends as 0x7fffffff_00000000 only when
+    // the zero comes first.
+    let overlap = on_buffer(" k = iconst.i32 2147483647\n store z, p+8\n store k, p+12\n store z, p+16\n return z\n");
+    // A store through another register, which is the same address here.
+    let alias = on_buffer(" k = iconst.i64 5\n store z, p+8\n store k, q2+8\n store z, p+16\n return z\n");
+    // A load of its bytes: the result is the zero just stored.
+    let load = on_buffer(" store z, p+8\n v = load.i64 p+8\n store z, p+16\n return v\n");
+    // A load through another register may read them as well.
+    let load_alias = on_buffer(" store z, p+8\n v = load.i64 q2+8\n store z, p+16\n return v\n");
+    // An atomic store publishes the plain stores before it.
+    let atomic = on_buffer(" k = iconst.i64 3\n o = iconst.i64 40\n a = iadd q2, o\n store z, p+8\n atomic_store release k, a\n store z, p+16\n return z\n");
+    for (name, f) in [("overlap", &overlap), ("alias", &alias), ("load", &load), ("load_alias", &load_alias), ("atomic", &atomic)] {
+        assert_eq!((sse_stores(f), xorps(f)), (0, 0), "{name}: {:02x?}", f.code);
+        assert!(imm_q_stores(f) >= 2, "{name}: {:02x?}", f.code);
+    }
+    // The address register is redefined between the two stores: they are
+    // 16 bytes apart, not 8.
+    let rebase = compile(
+        "func @f(i64, i64) -> i64 export {\nblock0(p: i64, q: i64):\n z = iconst.i64 0\n k = iconst.i64 8\n store z, p+8\n p2 = iadd p, k\n store z, p2+16\n return z\n}\n",
+    );
+    assert_eq!((sse_stores(&rebase), xorps(&rebase)), (0, 0), "{:02x?}", rebase.code);
+    run(
+        "barriers",
+        &[
+            (&overlap, Run::Buffer(buffer(&[(1, 0x7fff_ffff_0000_0000), (2, 0)]), Some(0))),
+            (&alias, Run::Buffer(buffer(&[(1, 5), (2, 0)]), Some(0))),
+            (&load, Run::Buffer(buffer(&[(1, 0), (2, 0)]), Some(0))),
+            (&load_alias, Run::Buffer(buffer(&[(1, 0), (2, 0)]), Some(0))),
+            (&atomic, Run::Buffer(buffer(&[(1, 0), (2, 0), (5, 3)]), Some(0))),
+            (&rebase, Run::Buffer(buffer(&[(1, 0), (3, 0)]), Some(0))),
+        ],
+    );
+}
+
+#[test]
+fn volatile_and_atomic_zero_stores_keep_their_width() {
+    // One volatile immediate store keeps every immediate store of the
+    // function as written (its width and its order with the others are
+    // observable).
+    let volatile = on_buffer(" store volatile z, p+8\n store volatile z, p+16\n store z, p+32\n store z, p+40\n return z\n");
+    assert_eq!((imm_q_stores(&volatile), sse_stores(&volatile), xorps(&volatile)), (4, 0, 0), "{:02x?}", volatile.code);
+    let atomic = on_buffer(" k = iconst.i64 8\n a = iadd p, k\n b = iadd a, k\n atomic_store relaxed z, a\n atomic_store relaxed z, b\n return z\n");
+    assert_eq!((sse_stores(&atomic), xorps(&atomic)), (0, 0), "{:02x?}", atomic.code);
+    run(
+        "volatile",
+        &[
+            (&volatile, Run::Buffer(buffer(&[(1, 0), (2, 0), (4, 0), (5, 0)]), Some(0))),
+            (&atomic, Run::Buffer(buffer(&[(1, 0), (2, 0)]), Some(0))),
+        ],
+    );
+}
+
+/// Operands around every boundary of signed and unsigned order, with all
+/// the upper bits in use.
+fn operands() -> Vec<(u64, u64)> {
+    let v = [0u64, 1, 2, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 1 << 32, i64::MAX as u64, 1 << 63, u64::MAX - 1, u64::MAX];
+    v.iter().flat_map(|&a| v.iter().map(move |&b| (a, b))).collect()
+}
+
+#[test]
+fn setcc_zeroes_its_register_before_the_compare() {
+    type Pred = fn(u64, u64) -> bool;
+    let preds: [(&str, Pred); 10] = [
+        ("eq", |a, b| a == b),
+        ("ne", |a, b| a != b),
+        ("slt", |a, b| (a as i64) < b as i64),
+        ("sle", |a, b| a as i64 <= b as i64),
+        ("sgt", |a, b| a as i64 > b as i64),
+        ("sge", |a, b| a as i64 >= b as i64),
+        ("ult", |a, b| a < b),
+        ("ule", |a, b| a <= b),
+        ("ugt", |a, b| a > b),
+        ("uge", |a, b| a >= b),
+    ];
+    let mut funcs = Vec::new();
+    for (cc, pred) in preds {
+        // The result alone: `xor; cmp; setcc`, no `movzx`.
+        let f = compile(&format!("func @f(i64, i64) -> i64 export {{\nblock0(a: i64, b: i64):\n c = icmp {cc} a, b\n r = uext.i64 c\n return r\n}}\n"));
+        assert_eq!(movzx(&f), 0, "{cc}: {:02x?}", f.code);
+        funcs.push((f, Run::Values(operands().into_iter().map(|(a, b)| (a, b, u64::from(pred(a, b)))).collect())));
+        // The flags also feed a select, and the operands are read after
+        // the compare: the zeroed register is none of theirs.
+        let f = compile(&format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(a: i64, b: i64):\n c = icmp {cc} a, b\n s = select c, a, b\n e = uext.i64 c\n \
+             t = iadd s, e\n u = bxor t, a\n r = iadd u, b\n return r\n}}\n"
+        ));
+        let want = |a: u64, b: u64| ((if pred(a, b) { a } else { b }).wrapping_add(u64::from(pred(a, b))) ^ a).wrapping_add(b);
+        funcs.push((f, Run::Values(operands().into_iter().map(|(a, b)| (a, b, want(a, b))).collect())));
+    }
+    // Float compares: `eq` and `ne` combine two `setcc`.
+    type FPred = fn(f64, f64) -> bool;
+    let fpreds: [(&str, FPred); 8] = [
+        ("eq", |a, b| a == b),
+        ("ne", |a, b| a != b),
+        ("lt", |a, b| a < b),
+        ("le", |a, b| a <= b),
+        ("gt", |a, b| a > b),
+        ("ge", |a, b| a >= b),
+        ("ord", |a, b| !a.is_nan() && !b.is_nan()),
+        ("uno", |a, b| a.is_nan() || b.is_nan()),
+    ];
+    let floats = [0.0f64, -0.0, 1.5, -1.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 3.0e300];
+    for (cc, pred) in fpreds {
+        let f = compile(&format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(a: i64, b: i64):\n x = bitcast.f64 a\n y = bitcast.f64 b\n c = fcmp {cc} x, y\n r = uext.i64 c\n return r\n}}\n"
+        ));
+        assert_eq!(movzx(&f), 0, "{cc}: {:02x?}", f.code);
+        let cases = floats.iter().flat_map(|&a| floats.iter().map(move |&b| (a.to_bits(), b.to_bits(), u64::from(pred(a, b))))).collect();
+        funcs.push((f, Run::Values(cases)));
+    }
+    let refs: Vec<_> = funcs.iter().map(|(f, r)| (f, match r {
+        Run::Values(v) => Run::Values(v.clone()),
+        Run::Buffer(b, r) => Run::Buffer(*b, *r),
+    })).collect();
+    run("setcc", &refs);
+}

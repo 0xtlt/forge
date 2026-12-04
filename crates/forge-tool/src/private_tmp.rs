@@ -121,7 +121,7 @@ fn check_parent(_parent: &Path) -> io::Result<()> {
 /// 128 unpredictable bits: from `/dev/urandom` on Unix, otherwise (or if
 /// that fails) from the per-process random keys of [`RandomState`] mixed
 /// with the process id, a counter and the time.
-fn random_u128() -> u128 {
+pub(crate) fn random_u128() -> u128 {
     #[cfg(unix)]
     {
         let mut bytes = [0u8; 16];

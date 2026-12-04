@@ -11,6 +11,7 @@ use smallvec::SmallVec;
 #[derive(PartialEq, Eq, Hash)]
 struct Key {
     fp16: Option<bool>,
+    stack_protector: StackProtector,
     slots: Vec<StackSlotData>,
     insts: Vec<InstData>,
     values: Vec<ValueData>,
@@ -28,7 +29,7 @@ impl Key {
         } else {
             f.insts.clone()
         };
-        Self { fp16: f.aarch64_fp16, slots: f.slots.clone(), insts, values: f.values.clone(), pool: f.pool.clone() }
+        Self { fp16: f.aarch64_fp16, stack_protector: f.stack_protector, slots: f.slots.clone(), insts, values: f.values.clone(), pool: f.pool.clone() }
     }
 }
 
@@ -138,6 +139,8 @@ fn candidate(fid: FuncId, f: &Function, b: Block, callee: FuncId, decls: &Module
     }
     let mut helper = Function::new_with_ptr("", Signature::default(), f.ptr_32);
     helper.aarch64_fp16 = f.aarch64_fp16;
+    helper.stack_protector = f.stack_protector;
+    helper.stack_protector = f.stack_protector;
     let mut slot_map: SmallVec<[(StackSlot, StackSlot); 2]> = SmallVec::new();
     for &slot in &private_slots {
         let sd = f.slots[slot.index()];
