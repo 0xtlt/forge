@@ -2551,3 +2551,28 @@ block1(out: i32):
         assert.equal(memory.getInt32(q, true), q + 8);
     "#);
 }
+
+#[test]
+fn runtime_folded_addr_base_not_deferred_into_sibling_arm() {
+    let ir = r#"
+func @hidden_base(i32, i32, i32) -> i32 export {
+block0(p: i32, q: i32, c: i32):
+  x = iadd p, q
+  k8 = iconst.i32 8
+  v = iadd x, k8
+  brif c, block1(v), block2
+block1(out: i32):
+  return out
+block2:
+  l = load.i32 notrap v
+  return l
+}
+"#;
+    run_in_node("hidden_base", ir, r#"
+        const p = 1024 * 50;
+        const q = 16;
+        memory.setInt32(p + q + 8, 777, true);
+        assert.equal(e.hidden_base(p, q, 1), p + q + 8);
+        assert.equal(e.hidden_base(p, q, 0), 777);
+    "#);
+}

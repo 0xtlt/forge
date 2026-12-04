@@ -754,8 +754,12 @@ impl<'a> LowerCx<'a> {
         let f = self.func;
         self.local_src = vec![LocalSrc::Local; self.num_params as usize + self.non_param_locals.len()];
         let mut uses = vec![0u32; f.values.len()];
-        // Uses as the address of a frame access, folded into its memarg.
+        // Uses as the address of a frame or memarg-folded access.
         let mut folded = vec![0u32; f.values.len()];
+        // Values read directly by `push_mem_base` when a derived address is
+        // folded into a memarg; never deferred because the hidden read is not
+        // tracked in `user`/`first_user`.
+        let mut hidden_read = vec![false; f.values.len()];
         let mut user = vec![u32::MAX; f.values.len()];
         // The first user of a value in the block that defines it, and how
         // many of its users there are not terminators.
@@ -770,10 +774,16 @@ impl<'a> LowerCx<'a> {
         }
         for &b in &f.layout {
             for &i in f.block_insts(b) {
-                let mut folded_once = self.folded_addr(i);
-                if let Some(a) = folded_once {
-                    folded[a.index()] += 1;
-                }
+                let mut folded_once = match self.folded_addr(i) {
+                    Some((a, hidden_base)) => {
+                        folded[a.index()] += 1;
+                        if let Some(hb) = hidden_base {
+                            hidden_read[hb.index()] = true;
+                        }
+                        Some(a)
+                    }
+                    None => None,
+                };
                 let no_read = self.is_const_query(i);
                 f.for_each_arg(i, |v| {
                     let v = f.resolve(v);
@@ -869,7 +879,7 @@ impl<'a> LowerCx<'a> {
                 }
                 let Some(is_load) = self.deferrable(i) else { continue };
                 let v = f.first_result(i);
-                if f.resolve(v) != v {
+                if f.resolve(v) != v || hidden_read[v.index()] {
                     continue;
                 }
                 match uses[v.index()] - folded[v.index()] {
@@ -1034,7 +1044,7 @@ impl<'a> LowerCx<'a> {
     /// If `inst` is a memory access whose `addr` operand is folded into its
     /// memarg by [`Self::push_mem_base`] (so `emit_local_get(addr)` is never
     /// emitted for that operand), returns the resolved `addr` value.
-    fn folded_addr(&self, inst: Inst) -> Option<Value> {
+    fn folded_addr(&self, inst: Inst) -> Option<(Value, Option<Value>)> {
         let f = self.func;
         let (addr, offset, size, flags) = match *f.inst(inst) {
             InstData::Load { ty, addr, offset, flags } => (addr, offset, ty.bytes(), flags),
@@ -1045,7 +1055,13 @@ impl<'a> LowerCx<'a> {
         };
         let resolved = f.resolve(addr);
         let (base, at) = self.fold_addr(addr, offset);
-        (self.frame_access(base, at, size).is_some() || (base != resolved && Self::memarg_offset(flags, at))).then_some(resolved)
+        if self.frame_access(base, at, size).is_some() {
+            Some((resolved, None))
+        } else if base != resolved && Self::memarg_offset(flags, at) {
+            Some((resolved, Some(base)))
+        } else {
+            None
+        }
     }
 
     /// Whether `inst` is an imported `__forge_is_constant*` intrinsic lowered
