@@ -59,13 +59,14 @@ impl<'a> Lower<'a> {
                 self.lower_load(rd, ty, addr, offset, inst)?;
             }
             InstData::Store { .. } if self.pair_copy(inst) => {}
-            InstData::Store { value, addr, offset, .. } => {
+            InstData::Store { flags, value, addr, offset } => {
                 let ty = self.ty(value);
                 if ty.is_int()
                     && let Some(imm) = self.imm(value)
                 {
                     self.consume(value);
                     let mem = self.amode(addr, offset as i64, inst);
+                    self.c.volatile_imm_store |= flags.contains(MemFlags::VOLATILE);
                     self.emit(MInst::StoreImm { sz: nat_sz(ty), imm, mem });
                 } else {
                     let rs = self.reg(value);
@@ -104,7 +105,9 @@ impl<'a> Lower<'a> {
             }
             InstData::Call { callee, args } => {
                 let args: SmallVec<[Value; 8]> = f.list(args).iter().copied().collect();
-                if forge_codegen::legalize::func_id_libcall(callee).is_none()
+                if callee == forge_codegen::legalize::libcall_func_id(forge_codegen::stack_protect::GUARD_CALL) {
+                    self.lower_stack_guard(inst);
+                } else if forge_codegen::legalize::func_id_libcall(callee).is_none()
                     && self.decls.func(callee).name.starts_with("__forge_is_constant")
                 {
                     // `is_val_statically_known` not decided by the optimizer: false.
@@ -263,6 +266,24 @@ impl<'a> Lower<'a> {
     fn through_got(&self, l: Linkage) -> bool {
         if self.c.win64 { return false; }
         matches!(l, Linkage::Import | Linkage::Weak) || (!self.darwin && matches!(l, Linkage::Export | Linkage::WeakImport))
+    }
+
+    /// The stack-protector guard value (`forge_codegen::stack_protect`):
+    /// `%fs:0x28` on Linux (the TCB's `stack_guard`, glibc and musl),
+    /// `___stack_chk_guard` through the GOT on Darwin, `__security_cookie`
+    /// (MSVC) or `__stack_chk_guard` (MinGW) on Windows.
+    fn lower_stack_guard(&mut self, inst: Inst) {
+        let rd = self.vreg(self.f.first_result(inst));
+        if self.c.win64 {
+            let target = if self.c.msvc { LibCall::SecurityCookie } else { LibCall::StackChkGuard };
+            self.emit(MInst::LoadSymbol { op: LoadOp::Q64, rd, target: RelocTarget::LibCall(target), offset: 0 });
+        } else if self.darwin {
+            let addr = self.new_int();
+            self.emit(MInst::SymbolAddr { rd: addr, target: RelocTarget::LibCall(LibCall::StackChkGuard), offset: 0, got: true });
+            self.emit(MInst::Load { op: LoadOp::Q64, rd, mem: AMode::Base { base: addr, disp: 0 } });
+        } else {
+            self.emit(MInst::LoadFs { rd, disp: 0x28 });
+        }
     }
 
     fn symbol_target(&self, sym: Symbol) -> R<(RelocTarget, bool)> {

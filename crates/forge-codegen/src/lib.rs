@@ -18,9 +18,11 @@
 
 pub mod isa;
 pub mod legalize;
+pub mod lines;
 pub mod moves;
 pub mod reg;
 pub mod regalloc;
+pub mod stack_protect;
 pub mod triple;
 
 pub use isa::*;

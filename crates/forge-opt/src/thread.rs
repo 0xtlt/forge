@@ -2106,6 +2106,7 @@ fn clone_body_value(f: &mut Function, body: &[Inst], x: Block, v: Value, clones:
     let data = *f.inst(d);
     let ty = f.value_type(v);
     let (ni, nv) = make1(f, data, ty);
+    f.copy_loc(d, ni);
     resolve_args(f, ni);
     f.map_args(ni, |a| map.iter().find(|&&(o, _)| o == a).map_or(a, |&(_, n)| n));
     // After the copies it depends on (inserted at the top before it).

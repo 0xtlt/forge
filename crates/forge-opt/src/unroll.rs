@@ -834,6 +834,7 @@ fn apply(f: &mut Function, p: &Plan, dt: &DomTree) {
                 }
                 let tys: SmallVec<[Type; 2]> = f.inst_results(i).map(|v| f.value_type(v)).collect();
                 let ni = f.make_inst(d, &tys);
+                f.copy_loc(i, ni);
                 let olds: SmallVec<[Value; 2]> = f.inst_results(i).collect();
                 for (r, o) in olds.iter().enumerate() {
                     let nr = f.result(ni, r);

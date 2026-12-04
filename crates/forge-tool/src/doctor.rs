@@ -205,6 +205,11 @@ fn plugin(tc: &Result<Toolchain, String>, plugin: Option<&Path>, marker: Option<
         return Check::new(Level::Fail, WHAT, found).fix(build);
     };
     let path = plugin.display();
+    if let Some(why) = front::untrusted_plugin(plugin) {
+        let level = if front::allow_untrusted_plugin() { Level::Warn } else { Level::Fail };
+        return Check::new(level, WHAT, why)
+            .fix("make the plugin and its directories writable by you only (chmod go-w), or set FORGE_ALLOW_UNTRUSTED_BACKEND=1");
+    }
     let Ok(tc) = tc else { return Check::new(Level::Fail, WHAT, format!("{path}: no rustc to load it")) };
     if let Some(why) = front::plugin_mismatch(plugin, tc) {
         let check = Check::new(Level::Fail, WHAT, format!("{path}: {why}"));

@@ -141,6 +141,51 @@ the tail call in a function with a struct-return pointer when the callee
 is handed that pointer as its own (it returns it in `rax`, as the caller
 must).
 
+## Call targets known through a join or a call (`devirt.rs`, `ipcp.rs`)
+
+`instcombine` already calls a function directly when the callee of a
+`call_indirect` is a literal `symbol_addr`, and reads a word of read-only
+data at a literal address. A `dyn Trait` call is a `load` at a constant
+offset of the vtable followed by a `call_indirect`; these two passes reach
+the ones whose vtable is known only through something else.
+
+* In a function (`devirt::run`, a pre-pass of `instcombine` in functions
+  with a `call_indirect` or a symbol address on an edge): the symbols a
+  pointer can be are collected through block params (every incoming edge,
+  cycles included: a table carried around a loop), `select`, `nonnull`,
+  constant `iadd`/`isub` and loads of read-only tables, up to 4 symbols
+  and 512 values. A block param with one possible address becomes that
+  `symbol_addr`; a load whose tables all hold the same word at its offset
+  becomes that word (two vtables of types sharing a method); a
+  `call_indirect` with one possible callee of the same signature becomes a
+  `call`. The call keeps its arguments, its `invoke` edges and its place.
+* Across calls (`ipcp`, at O2 and O3): a pointer parameter of a `local`
+  function whose address is not taken, given the same symbol address by
+  every caller (directly or through a caller's own such parameter), and a
+  pointer result of a `local` or `hidden` function that is the same symbol
+  address on every `return`. Their loads and indirect calls are rewritten
+  in the body, the bodies that still hold an indirect call get
+  `instcombine` again, and the callees that became direct calls are given
+  to the inliner's late-call round.
+  Integer constants are still propagated in whole-program modules only.
+
+A table is read only when it is defined in the module, `rodata` and not
+`weak`, at an offset inside it; a relocated word only when the load is
+exactly that pointer; never by a volatile load. Two different callees at
+a join stay one indirect call: a guarded call of each grows the code and
+needs a profile to pay. `FORGE_NO_DEVIRT=1` turns both parts off.
+
+`bench/programs/dyn_dispatch.rs` at O3, indirect calls 16 → 5 (LLVM: 5):
+the ones left pick among two types at run time or read the vtable from
+memory the function was given. A helper's loop over a known `dyn Trait`
+runs 30 → 20 ms, a static table of function pointers 50 → 20 ms.
+`bench/realworld` and synbench are unchanged (322 and 354 `blr`): their
+vtables come out of heap objects. One kernel is slower, 30 → 66 ms: the
+closure of `callback`, now inlined into `each`, keeps its accumulator in
+memory through the loop (a load, the operation and a store per turn,
+where the call hid the store from the next load). Nothing here promotes a
+captured variable to a register across a loop yet.
+
 ## Passes
 
 | name | what it does | guarantees / limits |
@@ -295,6 +340,8 @@ Environment variables (read once):
 * `FORGE_OPT_TIME=1`: per-pass timings at the end of `optimize_module`.
 * `FORGE_VECTORIZE=0`: no `loop_vectorize`/`slp` in the pipelines (they
   still run when named explicitly, e.g. by tests or `optfile`).
+* `FORGE_NO_DEVIRT=1`: vtables and function pointers known through a
+  join, a parameter or a result are not followed (see above).
 
 Examples (all `cargo run --release -p forge-opt --example <name> -- ...`):
 

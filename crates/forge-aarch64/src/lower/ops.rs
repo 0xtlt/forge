@@ -115,7 +115,9 @@ impl<'a> Lower<'a> {
             InstData::Call { callee, args } => {
                 let args: SmallVec<[Value; 8]> = f.list(args).iter().copied().collect();
                 let decls = self.decls;
-                if forge_codegen::legalize::func_id_libcall(callee).is_none()
+                if callee == forge_codegen::legalize::libcall_func_id(forge_codegen::stack_protect::GUARD_CALL) {
+                    self.lower_stack_guard(inst);
+                } else if forge_codegen::legalize::func_id_libcall(callee).is_none()
                     && let Some(name) = decls.func(callee).name.strip_prefix(crate::A64_INTRINSIC_PREFIX)
                 {
                     self.lower_a64_intrinsic(inst, name, &args)?;
@@ -292,6 +294,20 @@ impl<'a> Lower<'a> {
             Platform::Linux => matches!(l, Linkage::Import | Linkage::WeakImport | Linkage::Weak | Linkage::Export),
             Platform::Windows => false,
         }
+    }
+
+    /// The stack-protector guard value (`forge_codegen::stack_protect`):
+    /// `___stack_chk_guard` (Darwin) or `__stack_chk_guard` (Linux) through
+    /// the GOT, `__security_cookie` on Windows.
+    fn lower_stack_guard(&mut self, inst: Inst) {
+        let rd = self.vreg(self.f.first_result(inst));
+        let (target, got) = match self.platform {
+            Platform::Windows => (LibCall::SecurityCookie, false),
+            Platform::Darwin | Platform::Linux => (LibCall::StackChkGuard, true),
+        };
+        let addr = self.new_int();
+        self.emit(MInst::SymbolAddr { rd: addr, target: RelocTarget::LibCall(target), offset: 0, got });
+        self.emit_access(MInst::Load { op: LoadOp::X64, rd, mem: AMode::RegOff { rn: addr, off: 0 } }, true);
     }
 
     fn symbol_target(&self, sym: Symbol) -> R<(RelocTarget, bool)> {
