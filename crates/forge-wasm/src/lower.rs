@@ -676,13 +676,34 @@ impl<'a> LowerCx<'a> {
         }
     }
 
+    /// Pushes the base of the low (or high) half of the 8 bytes at
+    /// `addr + offset` and returns its memarg offset: the high half is 4
+    /// past the low one in the memarg, which only traps where the whole
+    /// `i64` access would.
+    fn push_half_base(&mut self, addr: Value, offset: i32, high: bool, flags: MemFlags) -> u32 {
+        // The base and offset the whole access would take: whatever the
+        // base, the low half is at that offset.
+        let low_off = self.push_mem_base(addr, offset, 8, flags);
+        if !high {
+            return low_off;
+        }
+        match low_off.checked_add(4) {
+            Some(off) => off,
+            None => {
+                self.emit_i32_const(low_off as i32);
+                self.emit_op(op::I32_ADD);
+                4
+            }
+        }
+    }
+
     /// The half of a pair that `inst` (a `trunc`) reads.
     fn emit_pair_half(&mut self, inst: Inst, def: Inst, high: bool) -> Result<(), CodegenError> {
         let dst = self.slot(self.func.first_result(inst)).lo;
         match self.pairs[def.index()].expect("pair use without pair") {
             Pair::LoadAtUse => {
                 let InstData::Load { flags, addr, offset, .. } = *self.func.inst(def) else { unreachable!() };
-                let off = self.push_mem_base(addr, offset + if high { 4 } else { 0 }, 4, flags);
+                let off = self.push_half_base(addr, offset, high, flags);
                 self.emit_op(op::I32_LOAD);
                 self.emit_memarg(Self::natural_align_log2(Type::I32, flags), off);
             }
@@ -703,8 +724,10 @@ impl<'a> LowerCx<'a> {
         // Uses as the address of a frame access, folded into its memarg.
         let mut folded = vec![0u32; f.values.len()];
         let mut user = vec![u32::MAX; f.values.len()];
-        // The first user of a value in the block that defines it.
+        // The first user of a value in the block that defines it, and how
+        // many of its users there are not terminators.
         let mut first_user = vec![u32::MAX; f.values.len()];
+        let mut block_users = vec![0u32; f.values.len()];
         // Instruction -> (index of its block in the layout, index in the block).
         let mut pos = vec![(u32::MAX, 0u32); f.insts.len()];
         for (bi, &b) in f.layout.iter().enumerate() {
@@ -718,11 +741,15 @@ impl<'a> LowerCx<'a> {
                     let v = f.resolve(v);
                     uses[v.index()] += 1;
                     user[v.index()] = i.index() as u32;
-                    if first_user[v.index()] == u32::MAX
-                        && let Some(d) = f.value_inst(v)
+                    if let Some(d) = f.value_inst(v)
                         && pos[d.index()].0 == pos[i.index()].0
                     {
-                        first_user[v.index()] = i.index() as u32;
+                        if first_user[v.index()] == u32::MAX {
+                            first_user[v.index()] = i.index() as u32;
+                        }
+                        if !f.inst(i).is_terminator() {
+                            block_users[v.index()] += 1;
+                        }
                     }
                 });
                 let (addr, offset, size, flags) = match *f.inst(i) {
@@ -836,11 +863,30 @@ impl<'a> LowerCx<'a> {
                     // so the local is set before any other use reads it.
                     _ => {
                         let u = first_user[v.index()] as usize;
-                        if u == u32::MAX as usize || self.skip[u] || self.reads_halves(Inst::new(u)) || !self.straight_line_user(Inst::new(u)) {
+                        if u == u32::MAX as usize || self.reads_halves(Inst::new(u)) {
                             continue;
                         }
                         let uk = pos[u].1 as usize;
-                        if uk <= k || uk + 1 == n || (is_load && clobbers[uk] != clobbers[k + 1]) {
+                        if uk <= k || uk + 1 == n {
+                            continue;
+                        }
+                        // The first user is emitted where it is, or it is
+                        // the condition of the block's `brif`, which pushes
+                        // it before anything else (and then the only user
+                        // in the block).
+                        let r = if !self.skip[u] && self.straight_line_user(Inst::new(u)) {
+                            uk
+                        } else if self.deferred[u]
+                            && !self.multi_use[u]
+                            && root[uk] as usize == n - 1
+                            && block_users[v.index()] == 1
+                            && matches!(*f.inst(insts[n - 1]), InstData::Brif { cond, .. } if f.resolve(cond) == f.first_result(Inst::new(u)))
+                        {
+                            n - 1
+                        } else {
+                            continue;
+                        };
+                        if is_load && clobbers[r] != clobbers[k + 1] {
                             continue;
                         }
                         self.skip[i.index()] = true;
@@ -1985,9 +2031,9 @@ impl<'a> LowerCx<'a> {
             }
             InstData::Load { flags, addr, offset, .. } if let Some(Pair::LoadSplit { lo, hi }) = self.pairs[inst.index()] => {
                 let align = Self::natural_align_log2(Type::I32, flags);
-                for (local, at) in [(lo, offset), (hi, offset + 4)] {
+                for (local, high) in [(lo, false), (hi, true)] {
                     if local != u32::MAX {
-                        let off = self.push_mem_base(addr, at, 4, flags);
+                        let off = self.push_half_base(addr, offset, high, flags);
                         self.emit_op(op::I32_LOAD);
                         self.emit_memarg(align, off);
                         self.emit_local_set(local);
@@ -2001,8 +2047,8 @@ impl<'a> LowerCx<'a> {
             InstData::Store { flags, value, addr, offset } if let Some((lo, hi)) = self.packed(value) && offset.checked_add(4).is_some() => {
                 // Two `i32` stores of the halves of a pair.
                 let align = Self::natural_align_log2(Type::I32, flags);
-                for (h, at) in [(lo, offset), (hi, offset + 4)] {
-                    let off = self.push_mem_base(addr, at, 4, flags);
+                for (h, high) in [(lo, false), (hi, true)] {
+                    let off = self.push_half_base(addr, offset, high, flags);
                     self.push_half(h);
                     self.emit_op(op::I32_STORE);
                     self.emit_memarg(align, off);

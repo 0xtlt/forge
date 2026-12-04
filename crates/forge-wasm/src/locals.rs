@@ -304,6 +304,7 @@ fn inverse_cmp(opcode: u8) -> Option<u8> {
 /// * `if; br $d; end` (the copies of a branch's block arguments that used
 ///   to sit before the `br` deleted) is `br_if $d-1`, and `if; end` is
 ///   `drop`;
+/// * `cmp; if; ..; return; end; br $d` is `!cmp; br_if $d; ..; return`;
 /// * `cmp; br_if $x; br $y` where falling through leads where `$x` goes
 ///   (a loop that ends in `cmp; br_if 1; br 0; end; end`, most often) is
 ///   `!cmp; br_if $y`, and a `br` that falls through goes.
@@ -371,6 +372,28 @@ fn fold_ifs(code: Vec<u8>, relocs: &mut [Reloc], ctl: &[CtlOp], cmps: &[u32]) ->
         open.push(Ctl::If);
         let at = a.off as usize;
         debug_assert_eq!(code[at], op::IF);
+        // `cmp; if; ..; return; end; br $d`: `!cmp; br_if $d; ..; return`.
+        if b.kind == Ctl::Exit
+            && let Some(&end) = ctl.get(j + 2)
+            && end.kind == Ctl::End
+            && end.off == b.off + 1
+            && let Some(&br) = ctl.get(j + 3)
+            && let Ctl::Br(d) = br.kind
+            && br.off == end.off + 1
+            && cmps.binary_search(&(a.off - 1)).is_ok()
+            && let Some(inv) = inverse_cmp(code[at - 1])
+        {
+            let mut rep = SmallVec::new();
+            rep.push(inv);
+            rep.push(op::BR_IF);
+            uleb32_small(&mut rep, d);
+            edits.push((at - 1, 3, rep));
+            edits.push((end.off as usize, (2 + uleb_len(d)) as usize, SmallVec::new()));
+            removed += 2;
+            open.pop();
+            j += 4;
+            continue;
+        }
         if b.kind == Ctl::End && b.off == a.off + 2 {
             edits.push((at, 3, SmallVec::from_slice(&[op::DROP])));
             removed += 1;

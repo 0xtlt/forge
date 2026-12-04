@@ -1709,3 +1709,250 @@ block0(al: i64, ah: i64, bl: i64, bh: i64):
         }
     "#);
 }
+
+#[test]
+fn runtime_br_table_arms_block_arguments_and_i64_key_range() {
+    // Dense switches are `br_table`s: arms that pass block arguments, edges
+    // shared by several keys (one arm), the same block with other arguments
+    // (another arm), and i64 keys out of the table on both sides, including
+    // keys whose low 32 bits are in it.
+    let ir = r#"
+func @arms(i32, i32, i32) -> i32 export {
+block0(k: i32, x: i32, y: i32):
+  switch k, block9(y) [0: block1(x), 1: block2(y), 2: block1(x), 3: block3, 4: block2(x), 5: block3, 6: block1(y)]
+block1(a: i32):
+  one = iconst.i32 1
+  r1 = iadd a, one
+  return r1
+block2(b: i32):
+  two = iconst.i32 2
+  r2 = imul b, two
+  return r2
+block3:
+  c = iconst.i32 77
+  return c
+block9(d: i32):
+  m = iconst.i32 1
+  r9 = isub d, m
+  return r9
+}
+func @wide(i64) -> i32 export {
+block0(k: i64):
+  switch k, block9 [100: block1, 101: block2, 102: block1, 103: block3, 105: block2, 106: block3]
+block1:
+  r1 = iconst.i32 1
+  return r1
+block2:
+  r2 = iconst.i32 2
+  return r2
+block3:
+  r3 = iconst.i32 3
+  return r3
+block9:
+  r9 = iconst.i32 9
+  return r9
+}
+func @low(i64) -> i32 export {
+block0(k: i64):
+  switch k, block9 [0: block1, 1: block2, 2: block1, 3: block2]
+block1:
+  r1 = iconst.i32 1
+  return r1
+block2:
+  r2 = iconst.i32 2
+  return r2
+block9:
+  r9 = iconst.i32 9
+  return r9
+}
+func @count(i32) -> i32 export {
+block0(n: i32):
+  zero = iconst.i32 0
+  jump block1(zero, zero)
+block1(i: i32, acc: i32):
+  done = icmp eq i, n
+  brif done, block5, block2
+block2:
+  three = iconst.i32 3
+  r = urem i, three
+  one = iconst.i32 1
+  i2 = iadd i, one
+  switch r, block1(i2, acc) [0: block3(i2, acc), 1: block1(i2, i2), 2: block4(i2)]
+block3(j: i32, a: i32):
+  ten = iconst.i32 10
+  a2 = iadd a, ten
+  jump block1(j, a2)
+block4(j4: i32):
+  jump block1(j4, acc)
+block5:
+  return acc
+}
+"#;
+    run_in_node("br-table", ir, r#"
+        const arms = [[0, 11], [1, 40], [2, 11], [3, 77], [4, 20], [5, 77], [6, 21], [7, 19], [-1, 19], [1000, 19]];
+        for (const [k, want] of arms) assert.equal(e.arms(k, 10, 20), want, `arms(${k})`);
+        const wide = [[100n, 1], [101n, 2], [102n, 1], [103n, 3], [104n, 9], [105n, 2], [106n, 3],
+            [99n, 9], [0n, 9], [-1n, 9], [107n, 9], [1000n, 9], [-9223372036854775808n, 9], [9223372036854775807n, 9],
+            [(1n << 32n) + 100n, 9], [(1n << 32n) + 101n, 9], [-(1n << 32n) + 103n, 9], [(1n << 63n) + 100n - (1n << 64n), 9]];
+        for (const [k, want] of wide) assert.equal(e.wide(k), want, `wide(${k})`);
+        const low = [[0n, 1], [1n, 2], [2n, 1], [3n, 2], [4n, 9], [-1n, 9], [(1n << 32n), 9], [(1n << 32n) + 1n, 9]];
+        for (const [k, want] of low) assert.equal(e.low(k), want, `low(${k})`);
+        // i % 3: 0 adds 10 (at i = 0, 3, ...), 1 sets acc to i + 1, 2 keeps it.
+        const count = n => { let acc = 0; for (let i = 0; i < n; i++) { if (i % 3 === 0) acc += 10; else if (i % 3 === 1) acc = i + 1; } return acc; };
+        for (const n of [0, 1, 2, 3, 4, 7, 10, 31]) assert.equal(e.count(n), count(n), `count(${n})`);
+    "#);
+}
+
+#[test]
+fn runtime_i64_pairs_load_store_and_forward_their_halves() {
+    // An i64 only read as halves is loaded as i32s (at the uses when no
+    // write comes in between, else where the IR loads it); a packed one is
+    // stored as two i32s and its halves are read from their sources.
+    let ir = r#"
+func @halves_at_use(i32) -> i32 export {
+block0(p: i32):
+  w = load.i64 p+8
+  lo = trunc.i32 w
+  k = iconst.i64 32
+  s = ushr w, k
+  hi = trunc.i32 s
+  r = isub lo, hi
+  return r
+}
+func @halves_before_store(i32, i32) -> i32 export {
+block0(p: i32, x: i32):
+  w = load.i64 p
+  store x, p
+  store x, p+4
+  lo = trunc.i32 w
+  k = iconst.i64 32
+  s = sshr w, k
+  hi = trunc.i32 s
+  r = isub lo, hi
+  return r
+}
+func @halves_in_other_blocks(i32, i32) -> i32 export {
+block0(p: i32, c: i32):
+  w = load.i64 p
+  store c, p
+  brif c, block1, block2
+block1:
+  lo = trunc.i32 w
+  return lo
+block2:
+  k = iconst.i64 32
+  s = ushr w, k
+  hi = trunc.i32 s
+  return hi
+}
+func @pack_store(i32, i32, i32) export {
+block0(p: i32, a: i32, b: i32):
+  wa = uext.i64 a
+  wb = uext.i64 b
+  k = iconst.i64 32
+  sb = ishl wb, k
+  w = bor sb, wa
+  store w, p+4
+  return
+}
+func @pack_const_store(i32, i32) export {
+block0(p: i32, a: i32):
+  wa = uext.i64 a
+  hi = iconst.i64 30064771072
+  w = bor wa, hi
+  store w, p
+  return
+}
+func @pack_forward(i32, i32) -> i32 export {
+block0(a: i32, b: i32):
+  wa = uext.i64 a
+  wb = uext.i64 b
+  k = iconst.i64 32
+  sb = ishl wb, k
+  w = bor wa, sb
+  lo = trunc.i32 w
+  s = ushr w, k
+  hi = trunc.i32 s
+  r = isub lo, hi
+  return r
+}
+func @pack_kept(i32, i32) -> i64 export {
+block0(a: i32, b: i32):
+  wa = uext.i64 a
+  wb = uext.i64 b
+  k = iconst.i64 32
+  sb = ishl wb, k
+  w = bor wa, sb
+  lo = trunc.i32 w
+  wl = uext.i64 lo
+  r = iadd w, wl
+  return r
+}
+func @multi_use_load_then_store(i32, i32) -> i32 export {
+block0(p: i32, x: i32):
+  old = load.i32 p
+  two = iadd old, old
+  store x, p
+  r = iadd two, old
+  return r
+}
+"#;
+    run_in_node("pairs", ir, r#"
+        const at = 1024 * 60;
+        memory.setInt32(at + 8, 50, true); memory.setInt32(at + 12, 8, true);
+        assert.equal(e.halves_at_use(at), 42);
+        memory.setInt32(at, 50, true); memory.setInt32(at + 4, -8, true);
+        assert.equal(e.halves_before_store(at, 1), 58);
+        assert.equal(memory.getInt32(at, true), 1); assert.equal(memory.getInt32(at + 4, true), 1);
+        memory.setInt32(at, 5, true); memory.setInt32(at + 4, 6, true);
+        assert.equal(e.halves_in_other_blocks(at, 1), 5);
+        memory.setInt32(at, 5, true); memory.setInt32(at + 4, 6, true);
+        assert.equal(e.halves_in_other_blocks(at, 0), 6);
+        e.pack_store(at, 0x11223344, -2);
+        assert.equal(memory.getInt32(at + 4, true), 0x11223344); assert.equal(memory.getInt32(at + 8, true), -2);
+        e.pack_const_store(at, -5);
+        assert.equal(memory.getInt32(at, true), -5); assert.equal(memory.getInt32(at + 4, true), 7);
+        assert.equal(e.pack_forward(50, 8), 42);
+        assert.equal(e.pack_kept(3, 1), (1n << 32n) + 6n);
+        memory.setInt32(at, 5, true);
+        assert.equal(e.multi_use_load_then_store(at, 9), 15); assert.equal(memory.getInt32(at, true), 9);
+    "#);
+}
+
+#[test]
+fn i64_pairs_never_build_the_i64() {
+    // `local.get 0; i32.const 8; i32.add; i32.load; local.get 0;
+    // i32.const 8; i32.add; i32.load offset=4; i32.sub; end`: no
+    // `i64.load`, `i64.shr_u` nor `i32.wrap_i64` (the IR's offset wraps,
+    // the 4 to the high half traps where the `i64` access would).
+    let halves = lowered(
+        "func @f(i32) -> i32 export {\nblock0(p: i32):\n  w = load.i64 p+8\n  lo = trunc.i32 w\n  k = iconst.i64 32\n  s = ushr w, k\n  hi = trunc.i32 s\n  r = isub lo, hi\n  return r\n}\n",
+    );
+    assert_eq!(
+        halves.code,
+        [0x00, 0x20, 0x00, 0x41, 0x08, 0x6A, 0x28, 0x00, 0x00, 0x20, 0x00, 0x41, 0x08, 0x6A, 0x28, 0x00, 0x04, 0x6B, 0x0B],
+        "{:02x?}",
+        halves.code
+    );
+
+    // `p[0] = a; p[1] = b` for `store (zext a | zext b << 32), p`.
+    let pack = lowered(
+        "func @f(i32, i32, i32) export {\nblock0(p: i32, a: i32, b: i32):\n  wa = uext.i64 a\n  wb = uext.i64 b\n  k = iconst.i64 32\n  sb = ishl wb, k\n  w = bor sb, wa\n  store w, p\n  return\n}\n",
+    );
+    assert_eq!(pack.code, [0x00, 0x20, 0x00, 0x20, 0x01, 0x36, 0x00, 0x00, 0x20, 0x00, 0x20, 0x02, 0x36, 0x00, 0x04, 0x0B], "{:02x?}", pack.code);
+}
+
+#[test]
+fn loop_back_edges_take_the_inverted_exit_test() {
+    // `i + 1` is computed after the load that reads `i`, so the block
+    // argument shares its local, and the loop's last test branches back:
+    // no `br` in the loop.
+    let sum = lowered(
+        "func @f(i32, i32) -> i32 export {\nblock0(p: i32, n: i32):\n  zero = iconst.i32 0\n  jump block1(zero, zero)\n\
+         block1(i: i32, acc: i32):\n  four = iconst.i32 4\n  off = imul i, four\n  a = iadd p, off\n  x = load.i32 a\n  one = iconst.i32 1\n  i2 = iadd i, one\n  acc2 = iadd acc, x\n  done = icmp eq i2, n\n  brif done, block2, block1(i2, acc2)\n\
+         block2:\n  return acc2\n}\n",
+    );
+    let code = &sum.code;
+    assert!(!code.contains(&0x0C), "a `br` is left: {code:02x?}");
+    assert!(contains(code, &[0x47, 0x0D, 0x00]), "no `i32.ne; br_if 0`: {code:02x?}");
+}
