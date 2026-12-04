@@ -99,8 +99,18 @@ impl Lower<'_> {
 
     /// Sorts the cases into ranges and counts their keys; `discard` gets
     /// the edges that no range keeps.
-    fn switch_ranges(&self, ty: Type, data: &SwitchData, mut discard: impl FnMut(BlockCall)) -> (SmallVec<[SwitchRange; 16]>, u64) {
+    /// With `exp`, the keys inside the type (all powers of two) are
+    /// replaced by their exponents.
+    fn switch_ranges(&self, ty: Type, data: &SwitchData, exp: bool, mut discard: impl FnMut(BlockCall)) -> (SmallVec<[SwitchRange; 16]>, u64) {
         let mut cases: SmallVec<[(u64, BlockCall); 16]> = data.cases.iter().copied().collect();
+        let mut key_mask = ty.mask();
+        if exp {
+            for c in cases.iter_mut().filter(|c| c.0 <= key_mask) {
+                c.0 = u64::from(c.0.trailing_zeros());
+            }
+            key_mask = u64::from(ty.bits()) - 1;
+        }
+        // Stable: the first occurrence of a key still wins.
         cases.sort_by_key(|c| c.0);
         let mut prev = None;
         let mut ranges = SmallVec::<[SwitchRange; 16]>::new();
@@ -109,7 +119,7 @@ impl Lower<'_> {
             // The first occurrence wins. Out-of-width cases cannot match.
             let duplicate = prev == Some(key);
             prev = Some(key);
-            if duplicate || key > ty.mask() || self.same_switch_edge(dest, data.default) {
+            if duplicate || key > key_mask || self.same_switch_edge(dest, data.default) {
                 discard(dest);
                 continue;
             }
@@ -163,7 +173,7 @@ impl Lower<'_> {
         if !data.cases.iter().all(|c| args_of(c.1).is_some()) {
             return None;
         }
-        let (ranges, n) = self.switch_ranges(self.ty(arg), data, |_| {});
+        let (ranges, n) = self.switch_ranges(self.ty(arg), data, false, |_| {});
         let (mut lo, hi) = (ranges.first()?.lo, ranges.last()?.hi);
         let span = hi - lo;
         if ranges.len() < 3 || (span >= 3 * n && span >= 64) || span >= 1 << 12 {
@@ -298,20 +308,36 @@ impl Lower<'_> {
         let f = self.f;
         let data = &f.switches[table.index()];
         let default = data.default;
+        let pow2 = self.pow2_switch(arg, data);
         let mut discarded = SmallVec::<[BlockCall; 16]>::new();
-        let (ranges, n) = self.switch_ranges(self.ty(arg), data, |d| discarded.push(d));
+        let (ranges, n) = self.switch_ranges(self.ty(arg), data, pow2.is_some(), |d| discarded.push(d));
         for d in discarded {
             self.discard_switch_edge(d);
         }
         let Some(first) = ranges.first() else {
             self.consume(arg);
+            if let Some(Pow2Sel::Count(n)) = pow2 {
+                self.consume(n);
+            }
             let target = self.edge_target(default);
             self.emit(MInst::Jump { target });
             return;
         };
-        let (sel, sz) = self.switch_selector(arg);
-        let span = ranges.last().unwrap().hi - first.lo;
         let exhaustive = self.unreachable_default(default);
+        let (sel, sz) = match pow2 {
+            Some(Pow2Sel::Count(count)) => {
+                // `1 << n` is `2^k` exactly when `n` modulo the width is `k`.
+                self.consume(arg);
+                let rn = self.reg(count);
+                let rd = self.new_int();
+                let imm = self.ty(arg).bits() as i32 - 1;
+                self.emit(MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: false, rd, rn, imm });
+                (rd, Sz::L)
+            }
+            Some(Pow2Sel::Ctz) => self.pow2_exponent(arg, exhaustive),
+            None => self.switch_selector(arg),
+        };
+        let span = ranges.last().unwrap().hi - first.lo;
         let second = ranges.iter().position(|r| !self.same_switch_edge(r.dest, first.dest));
         let full = span.checked_add(1) == Some(n);
         if n >= 3
@@ -331,6 +357,78 @@ impl Lower<'_> {
         } else {
             self.switch_tree(sel, sz, &ranges, default);
         }
+    }
+
+    /// A switch whose keys inside the type are all powers of two can go
+    /// on their exponents, which are dense and small: a table or a bitmap
+    /// instead of a tree of compares. On `1 << n` (an `ishl` in this
+    /// block: `1 << bits.trailing_zeros()` matched against the variants of
+    /// a flags enum, as `regex_syntax`'s `LookSet` does), on `n` modulo the
+    /// width; on another value with enough keys to pay for the test of a
+    /// single bit (`regex_automata`'s `match look { Look::Start => .. }`
+    /// over 18 variants), on its trailing zeros. Only when the exponents
+    /// are dense enough for a table. Counts the new use of `n`.
+    fn pow2_switch(&mut self, arg: Value, data: &SwitchData) -> Option<Pow2Sel> {
+        if pow2_switch_off() {
+            return None;
+        }
+        let ty = self.ty(arg);
+        if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+            return None;
+        }
+        let mut keys: SmallVec<[u64; 16]> = SmallVec::new();
+        for &(key, _) in data.cases.iter() {
+            if key > ty.mask() {
+                continue;
+            }
+            if !key.is_power_of_two() {
+                return None;
+            }
+            keys.push(u64::from(key.trailing_zeros()));
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.len() < 3 || keys[keys.len() - 1] - keys[0] >= 3 * keys.len() as u64 {
+            return None;
+        }
+        let f = self.f;
+        if let Some(d) = f.value_inst(f.resolve(arg))
+            && self.c.inst_block[d.index()] == self.cur_block
+            && !self.c.fused[d.index()]
+            && let InstData::Binary { op: BinaryOp::Ishl, args: [one, n] } = *f.inst(d)
+            && self.iconst(one) == Some(1)
+            && matches!(self.ty(n), Type::I8 | Type::I16 | Type::I32 | Type::I64)
+        {
+            let n = f.resolve(n);
+            self.c.uses[n.index()] += 1;
+            return Some(Pow2Sel::Count(n));
+        }
+        (keys.len() >= pow2_ctz_min()).then_some(Pow2Sel::Ctz)
+    }
+
+    /// The exponent of `arg` when it has a single bit set, as a 32-bit
+    /// index; another value (none or several bits) gets an index above
+    /// every exponent, which the range check sends to the default. With no
+    /// default, only powers of two get here: a bare `bsf`.
+    fn pow2_exponent(&mut self, arg: Value, exhaustive: bool) -> (Reg, Sz) {
+        let (x, sz) = self.switch_selector(arg);
+        let k = self.new_int();
+        if exhaustive {
+            self.emit(MInst::Bit { op: BitOp::CtzNonZero, sz, rd: k, rn: x });
+            return (k, Sz::L);
+        }
+        // `bsf` sets ZF for 0, whose index is then `~0`; `x & (x - 1)` is
+        // not 0 for several bits.
+        let m = self.load_const(Sz::L, u64::from(u32::MAX));
+        self.emit(MInst::Bit { op: BitOp::CtzNonZero, sz, rd: k, rn: x });
+        let k1 = self.new_int();
+        self.emit(MInst::Cmov { sz: Sz::L, cc: Cc::E, rd: k1, rn: m, rm: k });
+        let t = self.new_int();
+        self.emit(MInst::Lea { sz, rd: t, mem: AMode::Base { base: x, disp: -1 } });
+        self.emit(MInst::Test { sz, rn: t, rm: x });
+        let rd = self.new_int();
+        self.emit(MInst::Cmov { sz: Sz::L, cc: Cc::E, rd, rn: k1, rm: m });
+        (rd, Sz::L)
     }
 
     /// Subtract the first key modulo the selector width, so a single
@@ -523,4 +621,26 @@ impl Lower<'_> {
         self.tree_nodes(&ranges[..mid], default, force, left, nodes, ndef);
         self.tree_nodes(&ranges[mid..], default, force, right, nodes, ndef);
     }
+}
+
+/// How a switch on powers of two finds the exponent of its selector.
+#[derive(Copy, Clone)]
+enum Pow2Sel {
+    /// The selector is `1 << n`: `n` modulo the width.
+    Count(Value),
+    /// Its trailing zeros, when it has a single bit set.
+    Ctz,
+}
+
+/// Keys a switch on powers of two needs to go on trailing zeros
+/// (`FORGE_POW2_CTZ_MIN`, default 6).
+fn pow2_ctz_min() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("FORGE_POW2_CTZ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(6))
+}
+
+/// `FORGE_NO_POW2_SWITCH=1`: no switch on the exponents of powers of two.
+fn pow2_switch_off() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("FORGE_NO_POW2_SWITCH").is_some())
 }
