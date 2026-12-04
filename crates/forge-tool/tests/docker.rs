@@ -4,6 +4,8 @@
 //!
 //! Compiles with LLVM, or with the plugin `FORGE_BACKEND` names. The one
 //! registry dependency comes from a local directory source: no network.
+//! `init` writes a Dockerfile that compiles with the Forge backend, or with
+//! LLVM for `--llvm`; `scripts/linux/docker-native.sh` builds one for real.
 #![cfg(unix)]
 
 use std::fs;
@@ -174,18 +176,56 @@ fn init_writes_a_dockerfile_and_a_dockerignore() {
         ("debian", "gnu", "FROM debian:bookworm-slim"),
         ("debian", "x86_64-unknown-linux-musl", "FROM debian:bookworm-slim"),
     ] {
-        let _ = fs::remove_file(project.join("Dockerfile"));
-        let _ = fs::remove_file(project.join(".dockerignore"));
-        ok(&s.forge(&project, &["docker", "init", "--base", base, "--target", target, "--port", "3000"], &[]));
-        let df = fs::read_to_string(project.join("Dockerfile")).unwrap();
-        assert!(df.starts_with("# syntax=docker/dockerfile:1\n"));
-        assert!(df.contains("--mount=type=cache,id=forge-store,target=/root/.forge/store"));
-        assert!(df.contains("forge docker cook --release --llvm") && !df.contains("cook --release --llvm --locked"), "no Cargo.lock: no --locked\n{df}");
-        assert!(df.lines().any(|l| l.starts_with(from) && l.ends_with("AS runtime")), "{base} {target}\n{df}");
-        assert!(df.contains("EXPOSE 3000") && df.contains("ENTRYPOINT [\"/usr/local/bin/app\"]"));
-        let ignore = fs::read_to_string(project.join(".dockerignore")).unwrap();
-        assert!(ignore.lines().any(|l| l == "target") && ignore.lines().any(|l| l == ".git"));
+        // The Forge backend unless `--llvm` asks for LLVM.
+        for llvm in [false, true] {
+            let _ = fs::remove_file(project.join("Dockerfile"));
+            let _ = fs::remove_file(project.join(".dockerignore"));
+            let mut args = vec!["docker", "init", "--base", base, "--target", target, "--port", "3000"];
+            if llvm {
+                args.push("--llvm");
+            }
+            let said = ok(&s.forge(&project, &args, &[]));
+            assert!(said.contains(if llvm { "compiled with LLVM" } else { "compiled with the Forge backend" }), "{said}");
+            let df = fs::read_to_string(project.join("Dockerfile")).unwrap();
+            assert!(df.starts_with("# syntax=docker/dockerfile:1\n"));
+            for id in ["forge-store,target=/root/.forge/store", "cargo-registry,target=/usr/local/cargo/registry", "cargo-git,target=/usr/local/cargo/git"] {
+                assert_eq!(df.matches(&format!("--mount=type=cache,id={id}")).count(), if id.starts_with("forge-store") { 2 } else { 3 }, "{id}\n{df}");
+            }
+            // What Docker runs: not the comments.
+            let commands: Vec<&str> = df.lines().filter(|l| !l.starts_with('#')).collect();
+            let has = |needle: &str| commands.iter().any(|l| l.contains(needle));
+            // No Cargo.lock: no --locked.
+            assert!(!has("cook --release --locked") && !has("cook --release --llvm --locked"), "{df}");
+            if llvm {
+                assert!(has("forge docker cook --release --llvm ") && has("forge build --release --llvm "), "{df}");
+                assert!(has("-p forge-tool \\") && !has("rustc_codegen_forge") && !has("forge setup"), "{df}");
+                assert!(has("COPY --from=forge-build /root/.forge/bin/forge /root/.forge/bin/forge"), "{df}");
+            } else {
+                assert!(!has("--llvm"), "the Forge backend compiles, not LLVM\n{df}");
+                assert!(has("forge docker cook --release --") && has("forge build --release --"), "{df}");
+                assert!(has("-p forge-tool -p rustc_codegen_forge"), "{df}");
+                assert!(has("/opt/forge/forge setup --backend /opt/forge/librustc_codegen_forge.so"), "{df}");
+                assert!(has("&& forge doctor"), "{df}");
+                assert!(has("rustup component add --toolchain \"$FORGE_TOOLCHAIN\" rustc-dev"), "{df}");
+            }
+            // The standard library of a `--target` goes to the toolchain that compiles.
+            let musl = "\"$(uname -m)-unknown-linux-musl\"";
+            let triple = if target == "musl" { musl } else { target };
+            let add = if llvm { format!("RUN rustup target add {triple}") } else { format!("RUN rustup target add --toolchain \"$FORGE_TOOLCHAIN\" {triple}") };
+            assert_eq!(commands.contains(&add.as_str()), target != "gnu", "{add}\n{df}");
+            assert_eq!(has("rustup target add"), target != "gnu", "{df}");
+            assert!(df.lines().any(|l| l.starts_with(from) && l.ends_with("AS runtime")), "{base} {target}\n{df}");
+            assert!(df.contains("EXPOSE 3000") && df.contains("ENTRYPOINT [\"/usr/local/bin/app\"]"));
+            // One file for linux/arm64 and linux/amd64, but for an explicit triple.
+            assert!(target.starts_with("x86_64") || !commands.iter().any(|l| l.contains("x86_64") || l.contains("aarch64")), "{df}");
+            let ignore = fs::read_to_string(project.join(".dockerignore")).unwrap();
+            assert!(ignore.lines().any(|l| l == "target") && ignore.lines().any(|l| l == ".git"));
+        }
     }
+    // `--llvm` takes no value.
+    let out = s.forge(&project, &["docker", "init", "--llvm=yes", "--output", "Dockerfile.bad"], &[]);
+    assert!(!out.status.success() && !project.join("Dockerfile.bad").exists(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unexpected argument --llvm=yes"));
 
     // Not replaced without --force; a custom .dockerignore is kept.
     fs::write(project.join(".dockerignore"), "mine\n").unwrap();
@@ -194,6 +234,18 @@ fn init_writes_a_dockerfile_and_a_dockerignore() {
     ok(&s.forge(&project, &["docker", "init", "--output", "Dockerfile.prod"], &[]));
     assert_eq!(fs::read_to_string(project.join(".dockerignore")).unwrap(), "mine\n");
     assert!(project.join("Dockerfile.prod").is_file());
+    // A lockfile: both commands of either Dockerfile are `--locked`.
+    ok(&s.forge(&project, &["generate-lockfile", "--offline"], &[]));
+    for (flag, cook, build) in [
+        (None, "forge docker cook --release --locked --target", "forge build --release --locked --target"),
+        (Some("--llvm"), "forge docker cook --release --llvm --locked --target", "forge build --release --llvm --locked --target"),
+    ] {
+        let mut args = vec!["docker", "init", "--output", "Dockerfile.locked", "--force"];
+        args.extend(flag);
+        ok(&s.forge(&project, &args, &[]));
+        let df = fs::read_to_string(project.join("Dockerfile.locked")).unwrap();
+        assert!(df.contains(cook) && df.contains(build), "{df}");
+    }
     ok(&s.forge(&project, &["docker", "init", "--force"], &[]));
     assert!(fs::read_to_string(project.join(".dockerignore")).unwrap().contains("**/target"));
 }

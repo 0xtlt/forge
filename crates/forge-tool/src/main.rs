@@ -20,7 +20,7 @@
 //! forge outdated [--root-deps-only]  # newer releases on crates.io
 //! forge size [PATH] [--crates] [--diff BASE]  # what takes the space in a binary (alias: bloat)
 //! forge timings [--html PATH] [-- ARGS]       # where a build's time goes
-//! forge docker init | build          # Dockerfile with cached dependency layers
+//! forge docker init | build          # Dockerfile with cached dependency layers, compiled by Forge
 //! forge docker prepare | cook        # its two steps (recipe.json, then dependencies)
 //! ```
 //!
@@ -121,7 +121,9 @@ fn usage() -> ExitCode {
          \x20 forge timings [--release] [--html PATH] [--json] [--top N] [-- cargo build args]\n\
          \x20                                    build with per-crate timings: store hits, phases, critical path\n\
          \x20 forge docker init [--target musl|gnu|T] [--base scratch|distroless|alpine|debian] [--bin N]\n\
-         \x20                  [--port P] [--output PATH] [--force]   multi-stage Dockerfile + .dockerignore\n\
+         \x20                  [--port P] [--llvm] [--output PATH] [--force]\n\
+         \x20                                    multi-stage Dockerfile + .dockerignore, compiled in the image\n\
+         \x20                                    by the Forge backend (--llvm: by LLVM)\n\
          \x20 forge docker build [-t TAG] [-f FILE] [--platform P] [--forge-src DIR] [CONTEXT] [-- docker args]\n\
          \x20 forge docker prepare [--recipe-path recipe.json]   the manifests and lockfile, no sources\n\
          \x20 forge docker cook [--recipe-path recipe.json] [--release] [--target T] [build args]\n\

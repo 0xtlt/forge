@@ -292,18 +292,26 @@ is quarantined and reported, see "Security"),
 ### Docker images
 
 Two commands give a project a multi-stage Dockerfile whose dependency layer
-stays cached until a manifest or `Cargo.lock` changes:
+stays cached until a manifest or `Cargo.lock` changes, and whose code the
+Forge backend compiles, not LLVM, in the Linux container:
 
 ```sh
 forge docker init                 # Dockerfile + .dockerignore (static musl, distroless, non-root)
 forge docker build                # docker build with BuildKit (DOCKER_BUILDKIT=1), tagged <package>:latest
+forge docker init --llvm          # the same Dockerfile, compiled with LLVM
 ```
+
+The same Dockerfile builds for `linux/arm64` and `linux/amd64` (`forge
+docker build --platform linux/amd64`): the image's host is a native Forge
+host, `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu` (see "Native
+Linux hosts").
 
 `forge docker init` options: `--target musl|gnu|TRIPLE` (`musl`, the
 default, is a static executable for the image's architecture, linked with
 `rust-lld`), `--base scratch|distroless|alpine|debian`, `--bin NAME` (found
 when the workspace has one binary, or from `default-run`), `--port PORT`
-(`EXPOSE`), `--output PATH`, `--force`. `forge docker build [-t TAG] [-f
+(`EXPOSE`), `--llvm` (compile with LLVM: the image builds `forge` alone, not
+its backend), `--output PATH`, `--force`. `forge docker build [-t TAG] [-f
 FILE] [--platform P] [--forge-src DIR] [CONTEXT] [-- <docker build args>]`.
 
 The image builds Forge from `FORGE_SRC` (a build argument, default
@@ -314,17 +322,24 @@ a token: `forge docker build -- --secret id=GIT_AUTH_TOKEN,env=GITHUB_TOKEN`.
 
 The Dockerfile's stages, as `cargo-chef` splits them:
 
-1. **forge-src**, **forge-build**, **forge**: build `forge` once with
-   `FORGE_TOOLCHAIN` and copy it alone into `RUST_IMAGE`. The Forge backend
-   runs on Apple Arm64 hosts only, so in a Linux container `forge` drives
-   cargo with LLVM (`--llvm`), the shared store and `cook`.
+1. **forge-src**, **forge-toolchain**, **forge-build**, **forge**: install
+   `FORGE_TOOLCHAIN` in `RUST_IMAGE` (the nightly the backend links
+   against), build `forge` and `librustc_codegen_forge.so` once with it and
+   its `rustc-dev` component, then `forge setup --backend` installs both
+   under `/root/.forge` and `forge doctor` fails the build if rustc cannot
+   load the backend. Forge's checkout and its `target/` (a cache mount) stay
+   out of the image. With `--llvm`, `forge` alone is built and copied into
+   `RUST_IMAGE`: it drives cargo with LLVM (`--llvm`), the shared store and
+   `cook`.
 2. **planner**: `forge docker prepare` writes `recipe.json`: the manifests,
    `Cargo.lock`, `.cargo/config.toml`, `rust-toolchain.toml`, and the path of
    every target (libraries, proc-macros, binaries, examples, tests, benches,
    build scripts) of every member and path dependency. Never a source
    file's content: editing `src/main.rs` gives the same bytes, so Docker
    keeps the next layer.
-3. **builder**: `forge docker cook --release` writes the workspace again from
+3. **builder**: `rustup target add` gives the toolchain that compiles (the
+   backend's nightly, or with `--llvm` the image's own) the standard library
+   of the target. `forge docker cook --release` writes the workspace again from
    the recipe with empty sources, builds it, then removes the stubs and what
    was compiled from them. Only the dependencies stay, in `target/` (the
    layer) and in the store, a BuildKit cache mount
@@ -340,6 +355,15 @@ The Dockerfile's stages, as `cargo-chef` splits them:
 `--bin`, `-p`, `--features`, `--all-features`, `--no-default-features`,
 `--profile`, `--locked`, `--offline`, `--llvm`, ...) and `--no-build` (write
 the skeleton only). It never replaces a file that already exists.
+
+`scripts/linux/docker-native.sh [FORGE]` (`FORGE_LINUX_ARCH=amd64` for
+x86-64) checks all of it with a real `docker build` of a small crate, from
+this checkout: the image builds and installs the backend, `forge doctor`
+passes there, `cook` and `forge build` compile without `--llvm` (and the
+executable is not the one of the `--llvm` Dockerfile), an edit of
+`src/main.rs` keeps `recipe.json` and the `cook` layer, and the `scratch`
+image runs. Its buildx builder, cache mounts and images are removed
+afterwards.
 
 ### Release archives: `forge dist` and `forge cross`
 
