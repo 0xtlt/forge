@@ -188,6 +188,9 @@ fn dry_run_plans_every_target_and_builds_nothing() {
     refused(&["--bin", "other"], "has no binary `other`");
     refused(&["--package", "other"], "no package `other`");
     refused(&["--format", "rar"], "unknown format `rar`");
+    refused(&["--out-dir", "--dry-run"], "missing value for --out-dir: `--dry-run` is an option");
+    refused(&["--dry-run", "--version", "../../1.0"], "`../../1.0` cannot be the version in a file name");
+    refused(&["--dry-run", "--targets", "linux-x64", "--", "--target", "wasi"], "`--target wasi` after `--` conflicts with the targets to build (x86_64-unknown-linux-musl)");
     assert_eq!(names(&project), ["Cargo.toml", "LICENSE", "README.md", "notes.txt", "src"]);
 
     // `forge cross` without a target is `forge dist`.
@@ -205,6 +208,28 @@ fn a_wrong_metadata_table_is_refused() {
     let out = sandbox.dist(&["--dry-run"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(text(&out.stderr).contains("metadata.forge.dist: unknown key `target`"), "{}", text(&out.stderr));
+
+    // `include` names files of the package, not what is around it.
+    fs::write(sandbox.0.join("secret.txt"), "not the package's\n").unwrap();
+    std::os::unix::fs::symlink(sandbox.0.join("secret.txt"), sandbox.project().join("NOTICE")).unwrap();
+    let absolute = sandbox.0.join("secret.txt").display().to_string();
+    for (include, why) in [
+        ("../secret.txt", "`..` leaves the package's directory"),
+        (absolute.as_str(), "not a path from the package's directory"),
+        ("NOTICE", "a symbolic link leads out of the package"),
+        ("src/../../secret.txt", "`..` leaves the package's directory"),
+    ] {
+        fs::write(&manifest, format!("{}include = [\"{include}\"]\n", FILES[0].1)).unwrap();
+        let out = sandbox.dist(&["--dry-run"]);
+        assert_eq!(out.status.code(), Some(2), "{include}");
+        assert!(text(&out.stderr).contains(&format!("metadata.forge.dist: include `{include}`: {why}")), "{include}: {}", text(&out.stderr));
+    }
+    // A document under the name of the binary would hide it in the archive.
+    fs::write(sandbox.project().join("src/distdemo"), "not the binary\n").unwrap();
+    fs::write(&manifest, format!("{}include = [\"src/distdemo\"]\n", FILES[0].1)).unwrap();
+    let out = sandbox.dist(&["--dry-run", "--targets", "linux-x64"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out.stderr).contains("`distdemo` is the name of a binary of the archive"), "{}", text(&out.stderr));
 }
 
 #[test]
@@ -260,6 +285,8 @@ fn the_host_is_built_packed_and_checksummed() {
     assert!(row.contains(&triple) && row.contains(&hash[..12]) && row.trim_end().ends_with("ok"), "{row}");
     assert!(table.contains(&format!("checksums: {}", out_dir.join("SHA256SUMS").display())), "{table}");
     assert_eq!(system_sha256(&out_dir, &archive), hash);
+    // No temporary file and no lock stay with the artifacts.
+    assert_eq!(names(&out_dir), ["SHA256SUMS".to_string(), archive.clone(), format!("{archive}.sha256")]);
 
     // A zip with the symbols left in, under another version: SHA256SUMS
     // keeps the first archive's line.
@@ -287,6 +314,14 @@ fn the_host_is_built_packed_and_checksummed() {
     assert_eq!(names(&bare_dir), ["SHA256SUMS".to_string(), bare.clone()]);
     assert_eq!(run(&bare_dir, bare_dir.join(&bare).to_str().unwrap(), &[]), "hello from distdemo 0.4.2\n");
     assert_eq!(sums(&bare_dir), [(system_sha256(&bare_dir, &bare), bare.clone())]);
+
+    // The archive is replaced by one with other bytes (the symbols stay),
+    // without --checksums: the .sha256 of the first run follows it.
+    sandbox.build(&["--targets", "host", "--out-dir", out_arg, "--no-strip"]);
+    let replaced = system_sha256(&out_dir, &archive);
+    assert_eq!(fs::read_to_string(out_dir.join(format!("{archive}.sha256"))).unwrap(), format!("{replaced}  {archive}\n"));
+    assert!(sums(&out_dir).contains(&(replaced, archive.clone())));
+    assert_eq!(names(&out_dir), ["SHA256SUMS".to_string(), archive.clone(), format!("{archive}.sha256"), zipped.clone()]);
 }
 
 #[test]

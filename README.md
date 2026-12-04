@@ -256,15 +256,28 @@ forge dist: demo 1.2.3 (profile release) -> /work/demo/dist
   the bare `<bin>-<version>-<triple>.wasm` for WebAssembly (`--format
   tar.gz|zip|none` decides otherwise). The binaries are copies stripped with
   the toolchain's `llvm-strip` (`--no-strip` keeps the symbols); the target
-  directory keeps the originals.
+  directory keeps the originals. For a target specification
+  (`--targets specs/board.json`) the name has the file's stem, `board`. A
+  version, a package or a target whose name would lead out of the output
+  directory (`/`, `\`, `..`) is refused.
+* **Only what was planned is packed**: the package's own binaries by their
+  names (or, for WebAssembly without a binary, the `.wasm` of its `cdylib`),
+  one build per target. A `--target` after `--` that names another target than
+  the plan's is refused.
 * **`SHA256SUMS`** (read by `sha256sum -c` and `shasum -a 256 -c`) lists the
   artifacts of the run and keeps the lines of earlier runs whose files are
   still there, so targets built one machine at a time add up. `--checksums`
-  also writes `<artifact>.sha256`.
+  also writes `<artifact>.sha256`; one that is already there is rewritten when
+  its artifact is replaced. Artifacts are written under a fresh temporary name
+  and renamed (a symbolic link in the output directory is replaced, never
+  written through), and runs that share an output directory take turns
+  (`.SHA256SUMS.lock`, while they write).
 * **Archives are reproducible**: written by `forge` itself (no `tar` or `zip`
   needed), entries in a fixed order, no owner, one time stamp
   (`SOURCE_DATE_EPOCH`, else 2006-07-24 like cargo's `.crate` files). The same
-  binaries give the same checksums.
+  binaries give the same checksums. A name too long for ustar (over 100
+  bytes) is in a PAX header; a `.zip` stays under the limits of the format
+  without ZIP64 (65,534 files, 4 GiB) or is refused.
 
 Defaults can live in the manifest (`[workspace.metadata.forge.dist]` works
 too):
@@ -277,6 +290,11 @@ out-dir = "dist"               # from the package's directory
 include = ["CHANGELOG.md"]     # more files for the archives
 strip = true
 ```
+
+`include` takes files inside the package, by a path from its directory: an
+absolute path, `..` and a symbolic link that leads out of the package are
+refused, and so is a file under the name of a binary or of another document
+of the archive.
 
 The toolchain needs the standard library of each target (`rustup target add
 <triple>`; the plan says which are missing), and
