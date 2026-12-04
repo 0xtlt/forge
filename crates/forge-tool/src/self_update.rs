@@ -242,6 +242,21 @@ fn manifest_sha(json: &str) -> Option<String> {
     Json::parse(json)?.str("git_sha").map(String::from)
 }
 
+fn manifest_toolchain(json: &str) -> Option<String> {
+    Json::parse(json)?.str("rustc_toolchain").map(str::trim).filter(|t| !t.is_empty()).map(String::from)
+}
+
+/// `owner/repo` with GitHub's name charset.
+pub fn valid_repo(repo: &str) -> bool {
+    let ok = |p: &str| !p.is_empty() && !p.starts_with('.') && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    matches!(repo.split_once('/'), Some((o, r)) if ok(o) && ok(r))
+}
+
+/// A rustup toolchain name: no spaces, flags or path separators.
+fn valid_toolchain(tc: &str) -> bool {
+    !tc.is_empty() && !tc.starts_with('-') && tc.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 pub fn cmd(args: &[String]) -> i32 {
     let opts = match parse_args(args) {
         Ok(o) => o,
@@ -264,6 +279,9 @@ pub fn cmd(args: &[String]) -> i32 {
 
 fn run(opts: &Options) -> Result<(), String> {
     let repo = std::env::var("FORGE_REPO").ok().filter(|r| !r.is_empty()).unwrap_or_else(|| DEFAULT_REPO.into());
+    if !valid_repo(&repo) {
+        return Err(format!("FORGE_REPO must look like owner/repo, got {repo:?}"));
+    }
     let target = crate::wrapper::HOST_TARGET;
     if !RELEASE_TARGETS.contains(&target) {
         return Err(format!("no prebuilt release for {target}: build Forge from source (see README.md)"));
@@ -284,7 +302,7 @@ fn run(opts: &Options) -> Result<(), String> {
     let fresh = up_to_date(&current, &opts.request, &tag, remote_sha.as_deref());
     if opts.check {
         println!("installed  {}", current.describe().lines().next().unwrap_or(""));
-        let short = remote_sha.as_deref().map(|s| format!(" ({})", &s[..s.len().min(12)])).unwrap_or_default();
+        let short = remote_sha.as_deref().map(|s| format!(" ({})", s.chars().take(12).collect::<String>())).unwrap_or_default();
         println!("available  {tag}{short} for {target}");
         println!("{}", if fresh { "up to date" } else { "update available: forge self-update" });
         return Ok(());
@@ -325,6 +343,25 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
         return Err(format!("the forge binary in {asset} does not run on this machine"));
     }
 
+    // The backend loads into the rustc it was built against: install that
+    // toolchain before touching the current install, so a failure leaves
+    // the old Forge in place.
+    let manifest = unpacked.join("manifest.json");
+    let toolchain = fs::read_to_string(&manifest).ok().and_then(|j| manifest_toolchain(&j));
+    if let Some(tc) = &toolchain {
+        if !valid_toolchain(tc) {
+            return Err(format!("manifest.json names an invalid toolchain {tc:?}; nothing was changed"));
+        }
+        eprintln!("forge: installing the {tc} toolchain the backend needs (rustup)");
+        let ok = Command::new("rustup")
+            .args(["toolchain", "install", tc, "--profile", "minimal", "--component", "rustc-dev", "--component", "llvm-tools", "--component", "rust-src"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return Err(format!("rustup could not install the {tc} toolchain; nothing was changed"));
+        }
+    }
+
     let bin_dir = home.join("bin");
     let backend_dir = home.join("backend");
     for dir in [&bin_dir, &backend_dir] {
@@ -337,7 +374,6 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
     for (from, to) in [(&new_backend, &installed_backend), (&new_bin, &installed_bin)] {
         fs::rename(from, to).map_err(|e| io(to, e))?;
     }
-    let manifest = unpacked.join("manifest.json");
     if manifest.is_file() {
         let _ = fs::rename(&manifest, home.join("manifest.json"));
     }
@@ -365,6 +401,16 @@ mod tests {
 
     fn args(s: &[&str]) -> Vec<String> {
         s.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn repo_and_toolchain_validation() {
+        assert!(valid_repo("0xtlt/forge") && valid_repo("a-b/c_d.e"));
+        for bad in ["", "forge", "a/b/c", "/b", "a/", "a b/c", "a/..", "a/b?x", "a/\"b"] {
+            assert!(!valid_repo(bad), "{bad}");
+        }
+        assert_eq!(manifest_toolchain(r#"{"rustc_toolchain":"nightly-2026-11-01"}"#).as_deref(), Some("nightly-2026-11-01"));
+        assert!(valid_toolchain("nightly-2026-11-01") && !valid_toolchain("--x") && !valid_toolchain("a b"));
     }
 
     #[test]

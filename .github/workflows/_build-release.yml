@@ -20,7 +20,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -31,6 +31,8 @@ jobs:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    permissions:
+      contents: read
     strategy:
       fail-fast: true
       matrix:
@@ -45,6 +47,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
+          persist-credentials: false
       - uses: ./.github/actions/setup-toolchain
       - name: Build forge and the backend
         env:
@@ -74,6 +77,8 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -117,14 +122,16 @@ jobs:
           GIT_SHA: ${{ inputs.ref }}
         run: |
           set -eu
-          git tag -f nightly "$GIT_SHA"
-          git push -f origin refs/tags/nightly
           # shellcheck disable=SC2016 # literal backticks in the notes
           notes=$(printf 'Rolling nightly build of `main`.\n\nCommit: %s\nBuilt: %s\n\nInstall:\n\n    curl -fsSL https://raw.githubusercontent.com/%s/main/install.sh | sh -s -- --nightly\n' \
             "$GIT_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$GITHUB_REPOSITORY")
+          # Assets first, tag last: nightly.yml skips a build only when the
+          # tag already points at main, so a failed upload is retried next run.
           if gh release view nightly >/dev/null 2>&1; then
-            gh release edit nightly --prerelease --title "Forge nightly" --notes "$notes"
             gh release upload nightly dist/* --clobber
+            gh release edit nightly --prerelease --title "Forge nightly" --notes "$notes"
           else
-            gh release create nightly dist/* --prerelease --title "Forge nightly" --notes "$notes"
+            gh release create nightly dist/* --prerelease --title "Forge nightly" --notes "$notes" --target "$GIT_SHA"
           fi
+          git tag -f nightly "$GIT_SHA"
+          git push -f origin refs/tags/nightly

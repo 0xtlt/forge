@@ -30,7 +30,9 @@ done
 mkdir -p "$OUT_DIR"
 OUT_DIR=$(cd "$OUT_DIR" && pwd)
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/forge-package.XXXXXX")
-trap 'rm -rf "$STAGE"' EXIT INT TERM
+trap 'rm -rf "$STAGE"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -p "$STAGE/bin" "$STAGE/backend"
 cp "$TARGET_DIR/forge" "$STAGE/bin/forge"
