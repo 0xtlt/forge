@@ -62,7 +62,7 @@ pub fn parse(data: &[u8]) -> Result<Binary, String> {
     } else if data.starts_with(b"MZ") {
         pe(data)
     } else if data.len() >= 4 && matches!(u32::from_le_bytes(data[..4].try_into().unwrap()), 0xfeed_facf | 0xfeed_face) {
-        macho(data, 0)
+        macho(data)
     } else if data.len() >= 4 && matches!(u32::from_be_bytes(data[..4].try_into().unwrap()), 0xcafe_babe | 0xcafe_babf) {
         fat_macho(data)
     } else if data.len() >= 20 && coff_machine(u16::from_le_bytes([data[0], data[1]])).is_some() {
@@ -77,6 +77,20 @@ pub fn parse(data: &[u8]) -> Result<Binary, String> {
     Ok(bin)
 }
 
+fn out_of_range() -> String {
+    "offset out of range (malformed file)".to_string()
+}
+
+/// `a + b`, or an error: offsets and sizes come from the file.
+fn add(a: u64, b: u64) -> Result<u64, String> {
+    a.checked_add(b).ok_or_else(out_of_range)
+}
+
+/// `a * b`, or an error.
+fn mul(a: u64, b: u64) -> Result<u64, String> {
+    a.checked_mul(b).ok_or_else(out_of_range)
+}
+
 /// Bounds-checked little/big-endian reads.
 #[derive(Clone, Copy)]
 struct Reader<'a> {
@@ -86,8 +100,16 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn bytes(&self, off: u64, len: u64) -> Result<&'a [u8], String> {
-        let end = off.checked_add(len).ok_or("truncated file")?;
-        self.d.get(off as usize..end as usize).ok_or_else(|| format!("truncated file (needs {end} bytes, has {})", self.d.len()))
+        let end = add(off, len)?;
+        let range = usize::try_from(off).ok().zip(usize::try_from(end).ok());
+        range
+            .and_then(|(s, e)| self.d.get(s..e))
+            .ok_or_else(|| format!("truncated file (needs {end} bytes, has {})", self.d.len()))
+    }
+    /// The `len` bytes at `off`, as a reader of their own: what is read
+    /// through it stays within them.
+    fn sub(&self, off: u64, len: u64) -> Result<Reader<'a>, String> {
+        Ok(Reader { d: self.bytes(off, len)?, be: self.be })
     }
     fn u8(&self, off: u64) -> Result<u8, String> {
         Ok(self.bytes(off, 1)?[0])
@@ -104,9 +126,22 @@ impl<'a> Reader<'a> {
         let b: [u8; 8] = self.bytes(off, 8)?.try_into().unwrap();
         Ok(if self.be { u64::from_be_bytes(b) } else { u64::from_le_bytes(b) })
     }
-    /// A NUL-terminated string at `off` (empty when out of range).
-    fn cstr(&self, off: u64) -> Cow<'a, str> {
-        let Some(rest) = self.d.get(off as usize..) else { return Cow::Borrowed("") };
+    /// A string table of `len` bytes at `off`; empty when it is not in the
+    /// file (its names are then empty, as with no table).
+    fn strtab(&self, off: u64, len: u64) -> StrTab<'a> {
+        StrTab(self.bytes(off, len).unwrap_or_default())
+    }
+}
+
+/// A string table: a name is read within it, never past its end.
+#[derive(Clone, Copy, Default)]
+struct StrTab<'a>(&'a [u8]);
+
+impl<'a> StrTab<'a> {
+    /// The NUL-terminated string at `off` (empty when out of range; cut at
+    /// the table's end).
+    fn get(&self, off: u64) -> Cow<'a, str> {
+        let Some(rest) = usize::try_from(off).ok().and_then(|o| self.0.get(o..)) else { return Cow::Borrowed("") };
         let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
         String::from_utf8_lossy(&rest[..end])
     }
@@ -193,6 +228,10 @@ fn elf(data: &[u8]) -> Result<Binary, String> {
     if shoff == 0 {
         return Err("ELF: no section headers".into());
     }
+    // The fields read below end at 0x40 (64-bit) or 0x28 (32-bit).
+    if shentsize < if is64 { 0x40 } else { 0x28 } {
+        return Err("ELF: bad section header size".into());
+    }
     struct Sh {
         name: u32,
         ty: u32,
@@ -203,18 +242,18 @@ fn elf(data: &[u8]) -> Result<Binary, String> {
         entsize: u64,
     }
     let sh = |i: u64| -> Result<Sh, String> {
-        let o = shoff + i * shentsize;
+        let h = r.sub(add(shoff, mul(i, shentsize)?)?, shentsize)?;
         Ok(if is64 {
-            Sh { name: r.u32(o)?, ty: r.u32(o + 4)?, flags: r.u64(o + 8)?, offset: r.u64(o + 0x18)?, size: r.u64(o + 0x20)?, link: r.u32(o + 0x28)?, entsize: r.u64(o + 0x38)? }
+            Sh { name: h.u32(0)?, ty: h.u32(4)?, flags: h.u64(8)?, offset: h.u64(0x18)?, size: h.u64(0x20)?, link: h.u32(0x28)?, entsize: h.u64(0x38)? }
         } else {
             Sh {
-                name: r.u32(o)?,
-                ty: r.u32(o + 4)?,
-                flags: r.u32(o + 8)? as u64,
-                offset: r.u32(o + 0x10)? as u64,
-                size: r.u32(o + 0x14)? as u64,
-                link: r.u32(o + 0x18)?,
-                entsize: r.u32(o + 0x24)? as u64,
+                name: h.u32(0)?,
+                ty: h.u32(4)?,
+                flags: h.u32(8)? as u64,
+                offset: h.u32(0x10)? as u64,
+                size: h.u32(0x14)? as u64,
+                link: h.u32(0x18)?,
+                entsize: h.u32(0x24)? as u64,
             }
         })
     };
@@ -229,7 +268,8 @@ fn elf(data: &[u8]) -> Result<Binary, String> {
         return Err("ELF: too many sections".into());
     }
     let headers: Vec<Sh> = (0..shnum).map(sh).collect::<Result<_, _>>()?;
-    let strtab_off = headers.get(shstrndx as usize).map_or(0, |s| s.offset);
+    let table_of = |i: u64| usize::try_from(i).ok().and_then(|i| headers.get(i)).map_or_else(StrTab::default, |h| r.strtab(h.offset, h.size));
+    let shstrtab = table_of(shstrndx);
     // Section indexes (ELF's) → ours; SHT_NULL is skipped.
     let mut map = vec![usize::MAX; headers.len()];
     let mut sections = Vec::new();
@@ -237,7 +277,7 @@ fn elf(data: &[u8]) -> Result<Binary, String> {
         if h.ty == 0 {
             continue;
         }
-        let name = r.cstr(strtab_off + h.name as u64).into_owned();
+        let name = shstrtab.get(h.name as u64).into_owned();
         const SHF_WRITE: u64 = 1;
         const SHF_ALLOC: u64 = 2;
         const SHF_EXECINSTR: u64 = 4;
@@ -261,14 +301,19 @@ fn elf(data: &[u8]) -> Result<Binary, String> {
     let symtab = headers.iter().find(|h| h.ty == 2).or_else(|| headers.iter().find(|h| h.ty == 11));
     let mut syms = Vec::new();
     if let Some(st) = symtab {
-        let str_off = headers.get(st.link as usize).map_or(0, |s| s.offset);
-        let ent = if st.entsize != 0 { st.entsize } else if is64 { 24 } else { 16 };
+        let strtab = table_of(st.link as u64);
+        let min = if is64 { 24 } else { 16 };
+        let ent = if st.entsize != 0 { st.entsize } else { min };
+        if ent < min {
+            return Err("ELF: bad symbol size".into());
+        }
+        let table = r.sub(st.offset, st.size)?;
         for i in 1..st.size / ent {
-            let o = st.offset + i * ent;
+            let e = table.sub(mul(i, ent)?, ent)?;
             let (name, info, shndx, value, size) = if is64 {
-                (r.u32(o)?, r.u8(o + 4)?, r.u16(o + 6)?, r.u64(o + 8)?, r.u64(o + 16)?)
+                (e.u32(0)?, e.u8(4)?, e.u16(6)?, e.u64(8)?, e.u64(16)?)
             } else {
-                (r.u32(o)?, r.u8(o + 12)?, r.u16(o + 14)?, r.u32(o + 4)? as u64, r.u32(o + 8)? as u64)
+                (e.u32(0)?, e.u8(12)?, e.u16(14)?, e.u32(4)? as u64, e.u32(8)? as u64)
             };
             let ty = info & 0xf;
             // Functions, objects and TLS objects defined in a section.
@@ -276,7 +321,7 @@ fn elf(data: &[u8]) -> Result<Binary, String> {
                 continue;
             }
             let Some(&sec) = map.get(shndx as usize).filter(|&&s| s != usize::MAX) else { continue };
-            let name = r.cstr(str_off + name as u64);
+            let name = strtab.get(name as u64);
             if name.is_empty() {
                 continue;
             }
@@ -315,53 +360,62 @@ fn fat_macho(data: &[u8]) -> Result<Binary, String> {
     let host: u32 = if cfg!(target_arch = "aarch64") { 0x0100_000c } else { 0x0100_0007 };
     let mut chosen = None;
     for i in 0..n.min(64) as u64 {
-        let o = 8 + i * entry;
-        let cpu = r.u32(o)?;
-        let offset = if wide { r.u64(o + 8)? } else { r.u32(o + 8)? as u64 };
+        let a = r.sub(8 + i * entry, entry)?;
+        let cpu = a.u32(0)?;
+        let (offset, size) = if wide { (a.u64(8)?, a.u64(16)?) } else { (a.u32(8)? as u64, a.u32(12)? as u64) };
         if chosen.is_none() || cpu == host {
-            chosen = Some(offset);
+            chosen = Some((offset, size));
         }
     }
-    let off = chosen.ok_or("universal binary without architectures")?;
-    let mut bin = macho(data, off)?;
+    let (off, size) = chosen.ok_or("universal binary without architectures")?;
+    // The architecture's slice only: what it says is relative to its start,
+    // and nothing in it may point past its end.
+    let mut bin = macho(r.bytes(off, size)?)?;
     bin.format = "Mach-O universal (64-bit slice)".into();
     Ok(bin)
 }
 
-fn macho(data: &[u8], base: u64) -> Result<Binary, String> {
+fn macho(data: &[u8]) -> Result<Binary, String> {
     let r = Reader { d: data, be: false };
-    let magic = r.u32(base)?;
+    let magic = r.u32(0)?;
     if magic == 0xfeed_face {
         return Err("32-bit Mach-O files are not supported".into());
     }
-    let cpu = r.u32(base + 4)?;
-    let filetype = r.u32(base + 12)?;
-    let ncmds = r.u32(base + 16)?;
-    let mut off = base + 32;
+    if magic != 0xfeed_facf {
+        return Err("Mach-O: bad magic".into());
+    }
+    let cpu = r.u32(4)?;
+    let filetype = r.u32(12)?;
+    let ncmds = r.u32(16)?;
+    let sizeofcmds = r.u32(20)? as u64;
+    // Every load command lies within `sizeofcmds`, each within its `cmdsize`.
+    let cmds = r.sub(32, sizeofcmds)?;
+    let mut off = 0u64;
     let mut sections: Vec<Section> = Vec::new();
     let mut sect_range: Vec<(u64, u64)> = Vec::new();
     let mut symtab = None;
     let mut linkedit = None;
     for _ in 0..ncmds {
-        let cmd = r.u32(off)?;
-        let size = r.u32(off + 4)? as u64;
+        let cmd = cmds.u32(off)?;
+        let size = cmds.u32(add(off, 4)?)? as u64;
         if size < 8 {
             return Err("Mach-O: bad load command".into());
         }
+        let c = cmds.sub(off, size)?;
         match cmd {
             0x19 => {
-                let segname = String::from_utf8_lossy(r.bytes(off + 8, 16)?).trim_end_matches('\0').to_string();
-                let nsects = r.u32(off + 64)? as u64;
+                let segname = String::from_utf8_lossy(c.bytes(8, 16)?).trim_end_matches('\0').to_string();
+                let nsects = c.u32(64)? as u64;
                 if segname == "__LINKEDIT" {
-                    linkedit = Some(r.u64(off + 48)?);
+                    linkedit = Some(c.u64(48)?);
                 }
                 for s in 0..nsects {
-                    let so = off + 72 + s * 80;
-                    let sect = String::from_utf8_lossy(r.bytes(so, 16)?).trim_end_matches('\0').to_string();
-                    let seg = String::from_utf8_lossy(r.bytes(so + 16, 16)?).trim_end_matches('\0').to_string();
-                    let addr = r.u64(so + 32)?;
-                    let size = r.u64(so + 40)?;
-                    let flags = r.u32(so + 64)?;
+                    let sc = c.sub(add(72, mul(s, 80)?)?, 80)?;
+                    let sect = String::from_utf8_lossy(sc.bytes(0, 16)?).trim_end_matches('\0').to_string();
+                    let seg = String::from_utf8_lossy(sc.bytes(16, 16)?).trim_end_matches('\0').to_string();
+                    let addr = sc.u64(32)?;
+                    let size = sc.u64(40)?;
+                    let flags = sc.u32(64)?;
                     let kind = if seg == "__DWARF" {
                         SectionKind::Debug
                     } else if matches!(flags & 0xff, 0x1 | 0xc | 0x12) {
@@ -378,31 +432,33 @@ fn macho(data: &[u8], base: u64) -> Result<Binary, String> {
                     // Objects (MH_OBJECT) put every section in one unnamed segment.
                     let name = if seg.is_empty() { sect } else { format!("{seg},{sect}") };
                     sections.push(Section { name, size, kind });
-                    sect_range.push((addr, addr + size));
+                    sect_range.push((addr, addr.saturating_add(size)));
                 }
             }
-            0x2 => symtab = Some((r.u32(off + 8)? as u64, r.u32(off + 12)? as u64, r.u32(off + 16)? as u64)),
+            0x2 => symtab = Some((c.u32(8)? as u64, c.u32(12)? as u64, c.u32(16)? as u64, c.u32(20)? as u64)),
             _ => {}
         }
-        off += size;
+        off = add(off, size)?;
     }
     if let Some(size) = linkedit.filter(|&s| s > 0) {
         // Not a section, but often a large part of an executable.
         sections.push(Section { name: "__LINKEDIT".into(), size, kind: SectionKind::Other });
     }
     let mut syms = Vec::new();
-    if let Some((symoff, nsyms, stroff)) = symtab {
+    if let Some((symoff, nsyms, stroff, strsize)) = symtab {
+        let table = r.sub(symoff, mul(nsyms, 16)?)?;
+        let strtab = r.strtab(stroff, strsize);
         for i in 0..nsyms {
-            let o = base + symoff + i * 16;
-            let strx = r.u32(o)? as u64;
-            let ty = r.u8(o + 4)?;
-            let sect = r.u8(o + 5)? as usize;
-            let value = r.u64(o + 8)?;
+            let e = table.sub(i * 16, 16)?;
+            let strx = e.u32(0)? as u64;
+            let ty = e.u8(4)?;
+            let sect = e.u8(5)? as usize;
+            let value = e.u64(8)?;
             // Defined in a section (N_SECT), not a debugging (stab) entry.
             if ty & 0xe0 != 0 || ty & 0x0e != 0x0e || sect == 0 || sect > sect_range.len() {
                 continue;
             }
-            let name = r.cstr(base + stroff + strx);
+            let name = strtab.get(strx);
             if name.is_empty() {
                 continue;
             }
@@ -450,22 +506,29 @@ fn coff(data: &[u8], hdr: u64, image: bool, format: &str) -> Result<Binary, Stri
     let symptr = r.u32(hdr + 8)? as u64;
     let nsyms = r.u32(hdr + 12)? as u64;
     let opt_size = r.u16(hdr + 16)? as u64;
-    let strtab = symptr + nsyms * 18;
-    let long_name = |off: u64| r.cstr(strtab + off).into_owned();
+    // The string table follows the symbols; its size (first 4 bytes)
+    // counts itself. No symbols, no table.
+    let strtab = if symptr == 0 {
+        StrTab::default()
+    } else {
+        let at = add(symptr, mul(nsyms, 18)?)?;
+        r.u32(at).map_or_else(|_| StrTab::default(), |size| r.strtab(at, size as u64))
+    };
+    let long_name = |off: u64| strtab.get(off).into_owned();
     let mut sections = Vec::new();
     let mut ends = Vec::new();
-    let table = hdr + 20 + opt_size;
+    let table = add(hdr + 20, opt_size)?;
     for i in 0..nsections {
-        let o = table + i * 40;
-        let raw = r.bytes(o, 8)?;
+        let sh = r.sub(add(table, i * 40)?, 40)?;
+        let raw = sh.bytes(0, 8)?;
         let short = String::from_utf8_lossy(raw).trim_end_matches('\0').to_string();
         let name = match short.strip_prefix('/').and_then(|n| n.parse::<u64>().ok()) {
             Some(off) if symptr != 0 => long_name(off),
             _ => short,
         };
-        let vsize = r.u32(o + 8)? as u64;
-        let raw_size = r.u32(o + 16)? as u64;
-        let flags = r.u32(o + 36)?;
+        let vsize = sh.u32(8)? as u64;
+        let raw_size = sh.u32(16)? as u64;
+        let flags = sh.u32(36)?;
         let size = if image && vsize != 0 { vsize } else { raw_size };
         let kind = if name.starts_with(".debug") {
             SectionKind::Debug
@@ -489,17 +552,17 @@ fn coff(data: &[u8], hdr: u64, image: bool, format: &str) -> Result<Binary, Stri
     let mut syms = Vec::new();
     let mut i = 0;
     while symptr != 0 && i < nsyms {
-        let o = symptr + i * 18;
-        let raw = r.bytes(o, 8)?;
+        let e = r.sub(add(symptr, i * 18)?, 18)?;
+        let raw = e.bytes(0, 8)?;
         let name = if raw[..4] == [0, 0, 0, 0] {
             long_name(u32::from_le_bytes(raw[4..8].try_into().unwrap()) as u64)
         } else {
             String::from_utf8_lossy(raw).trim_end_matches('\0').to_string()
         };
-        let value = r.u32(o + 8)? as u64;
-        let secnum = r.u16(o + 12)? as i16;
-        let class = r.u8(o + 16)?;
-        let aux = r.u8(o + 17)? as u64;
+        let value = e.u32(8)? as u64;
+        let secnum = e.u16(12)? as i16;
+        let class = e.u8(16)?;
+        let aux = e.u8(17)? as u64;
         i += 1 + aux;
         // External (2) or static (3) symbols in a section; not the
         // section symbols themselves.
@@ -554,7 +617,7 @@ impl<'a> Leb<'a> {
         }
     }
     fn bytes(&mut self, n: u64) -> Result<&'a [u8], String> {
-        let end = self.pos.checked_add(n as usize).filter(|&e| e <= self.d.len()).ok_or("wasm: truncated")?;
+        let end = usize::try_from(n).ok().and_then(|n| self.pos.checked_add(n)).filter(|&e| e <= self.d.len()).ok_or("wasm: truncated")?;
         let b = &self.d[self.pos..end];
         self.pos = end;
         Ok(b)
@@ -678,20 +741,11 @@ fn wasm(data: &[u8]) -> Result<Binary, String> {
                 ("code".into(), SectionKind::Code)
             }
             11 => {
+                // Only the number of segments is needed (the `linking`
+                // section's data symbols name them by index); the segments
+                // themselves, offset expressions included, are not decoded.
                 data_section = Some(sections.len());
-                for _ in 0..s.uleb()? {
-                    let flags = s.uleb()?;
-                    if flags == 2 {
-                        s.uleb()?;
-                    }
-                    if flags != 1 {
-                        // The offset expression, up to `end`.
-                        while s.u8()? != 0x0b {}
-                    }
-                    let n = s.uleb()?;
-                    s.bytes(n)?;
-                    segments += 1;
-                }
+                segments = s.uleb()?;
                 ("data".into(), SectionKind::Data)
             }
             1 | 3 | 4 | 5 | 6 | 8 | 9 | 12 | 13 => (wasm_section_name(id).into(), SectionKind::Other),

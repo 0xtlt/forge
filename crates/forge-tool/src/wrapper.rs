@@ -1781,6 +1781,10 @@ fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Opti
     if let Some(sdk) = sdkroot {
         cmd.env("SDKROOT", sdk);
     }
+    // `forge timings`: the plugin tags its lines with this wrapper's id.
+    if crate::timings::enabled() {
+        cmd.env(crate::timings::ID_ENV, crate::timings::invocation_id());
+    }
     if std::env::var_os("__FORGE_CLAMP").is_some() { crate::power::clamped(&cmd) } else { cmd }
 }
 

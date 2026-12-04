@@ -91,6 +91,9 @@ pub struct CargoArgs {
     /// The directory of the package the command is about, when it is not
     /// the current one: `--manifest-path`, or `install --path`.
     pub project: Option<PathBuf>,
+    /// `forge timings`: the event log cargo and every process it starts
+    /// get as `FORGE_TIMINGS_LOG` (set on the child, not on this process).
+    pub timings_log: Option<PathBuf>,
 }
 
 pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
@@ -1229,13 +1232,24 @@ fn summarize(text: &str) -> Option<String> {
 
 /// Runs cargo for `args` (everything after `forge`). Returns the exit code.
 pub fn cargo(args: &[String]) -> i32 {
-    let parsed = parse_cargo_args(args);
+    cargo_with(args, None)
+}
+
+/// [`cargo`], with `FORGE_TIMINGS_LOG` set to `timings_log` in the
+/// environment of cargo (and so of every process it starts).
+pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
+    let mut parsed = parse_cargo_args(args);
+    parsed.timings_log = timings_log.map(Path::to_path_buf);
     let kind = parsed.subcommand.as_deref().map_or(Kind::Plain, kind_of);
     if kind == Kind::Plain {
         // Nothing to accelerate: this is exactly `cargo <args>`.
         // (With every argument as given: `--llvm` may mean something to a
         // third-party subcommand.)
-        return finish(Command::new(proxy("cargo")).args(args).status());
+        let mut cmd = Command::new(proxy("cargo"));
+        if let Some(log) = timings_log {
+            cmd.env(crate::timings::ENV, log);
+        }
+        return finish(cmd.args(args).status());
     }
     if parsed.subcommand.as_deref() == Some("install") {
         // `install --path`: the project's release build, and a copy.
@@ -1617,6 +1631,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let session = Some(session_path.as_path());
     let read_log = || session.and_then(|path| fs::read_to_string(path).ok()).unwrap_or_default();
     let mut cmd = Command::new(&tc.cargo);
+    if let Some(log) = &parsed.timings_log {
+        cmd.env(crate::timings::ENV, log);
+    }
     let mut cargo_args = parsed.cargo.clone();
     // Run the toolchain's binaries directly: no rustup proxy in front of
     // each of the hundreds of rustc processes.

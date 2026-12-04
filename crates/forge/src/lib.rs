@@ -133,8 +133,24 @@ pub fn phase_times() -> (std::time::Duration, std::time::Duration) {
     (std::time::Duration::from_nanos(OPT_NANOS.load(Relaxed)), std::time::Duration::from_nanos(CODEGEN_NANOS.load(Relaxed)))
 }
 
-fn add_phase_time(counter: &std::sync::atomic::AtomicU64, since: std::time::Instant) {
-    counter.fetch_add(since.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+static PHASE_TIMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns on [`phase_times`] for this process. Off by default: a build that
+/// does not ask for them reads no clock for them.
+pub fn enable_phase_times() {
+    PHASE_TIMES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// When the phase starts, if [`phase_times`] are on.
+fn phase_start() -> Option<std::time::Instant> {
+    PHASE_TIMES.load(std::sync::atomic::Ordering::Relaxed).then(std::time::Instant::now)
+}
+
+fn add_phase_time(counter: &std::sync::atomic::AtomicU64, since: Option<std::time::Instant>) {
+    if let Some(since) = since {
+        let nanos = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        counter.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Statistics of one [`compile_module_with_stats`] run.
@@ -180,7 +196,7 @@ pub fn compile_module_hooked(
     if opts.verify {
         ir::verify::verify_module(&module).map_err(|e| Error(e.to_string()))?;
     }
-    let started = std::time::Instant::now();
+    let started = phase_start();
     forge_opt::optimize_module_hooked_for_target(&mut module, opts.opt_level, after_inline, &opts.triple, opts.inline_policy);
     add_phase_time(&OPT_NANOS, started);
     lap("optimize");
@@ -207,7 +223,7 @@ pub fn compile_module_hooked(
         forge_opt::inline::remove_dead_functions(&mut module);
     }
     lap("prepare");
-    let started = std::time::Instant::now();
+    let started = phase_start();
     let (funcs, mut stats) = compile_functions(&*isa, &module, opts.threads)?;
     lap("codegen");
     let object_opts = forge_object::ObjectOptions { unwind_info: true, fold_identical: opts.opt_level != OptLevel::O0 };
@@ -263,7 +279,7 @@ pub fn compile_module_deferred_with_marker(
         ir::verify::verify_module(&module).map_err(|e| Error(e.to_string()))?;
     }
     let mut marker = Err("deferred module was not written".to_owned());
-    let started = std::time::Instant::now();
+    let started = phase_start();
     forge_opt::optimize_module_early(&mut module, opts.opt_level, &mut |m| marker = after_inline(m));
     add_phase_time(&OPT_NANOS, started);
     stub_object(&*isa, &marker.map_err(Error)?)

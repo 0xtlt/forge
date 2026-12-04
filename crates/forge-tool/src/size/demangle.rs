@@ -51,8 +51,9 @@ fn legacy(mut s: &str) -> Option<String> {
             return None;
         }
         let len: usize = s[..digits].parse().ok()?;
-        let ident = s.get(digits..digits + len)?;
-        s = &s[digits + len..];
+        let end = digits.checked_add(len)?;
+        let ident = s.get(digits..end)?;
+        s = &s[end..];
         parts.push(ident.to_string());
     }
     if parts.is_empty() {
@@ -171,9 +172,15 @@ fn path_root(path: &str) -> Option<String> {
 
 // -------------------------------------------------------------------- v0
 
+/// The most a v0 symbol may print: backreferences can make a short symbol
+/// expand exponentially, so the work and the output are bounded (a symbol
+/// over either stays mangled).
+const MAX_OUTPUT: usize = 16 * 1024;
+const MAX_STEPS: u32 = 100_000;
+
 /// Demangles the part of a v0 symbol after `_R`.
 fn v0(s: &str) -> Option<Demangled> {
-    let mut p = V0 { s: s.as_bytes(), pos: 0, out: String::new(), krate: None, depth: 0 };
+    let mut p = V0 { s: s.as_bytes(), pos: 0, out: String::new(), krate: None, depth: 0, steps: 0 };
     // An encoding version (decimal) precedes the path when not 0.
     if p.peek()?.is_ascii_digit() {
         return None;
@@ -189,6 +196,8 @@ struct V0<'a> {
     out: String,
     krate: Option<String>,
     depth: u32,
+    /// Nodes decoded so far, backreferences included.
+    steps: u32,
 }
 
 impl V0<'_> {
@@ -253,19 +262,21 @@ impl V0<'_> {
         let puny = self.eat(b'u');
         let len = self.decimal()?;
         self.eat(b'_');
-        let bytes = self.s.get(self.pos..self.pos + len)?;
-        self.pos += len;
+        let end = self.pos.checked_add(len)?;
+        let bytes = self.s.get(self.pos..end)?;
+        self.pos = end;
         let text = std::str::from_utf8(bytes).ok()?;
         Some(if puny { format!("{{punycode:{text}}}") } else { text.to_string() })
     }
 
     fn enter(&mut self) -> Option<()> {
         self.depth += 1;
-        (self.depth < 200).then_some(())
+        self.steps += 1;
+        (self.depth < 200 && self.steps <= MAX_STEPS && self.out.len() <= MAX_OUTPUT).then_some(())
     }
 
     fn backref<F: FnOnce(&mut Self) -> Option<()>>(&mut self, f: F) -> Option<()> {
-        let target = self.base62()? as usize;
+        let target = usize::try_from(self.base62()?).ok()?;
         // The position counts from the start of the symbol, after `_R`.
         if target >= self.pos {
             return None;
@@ -645,5 +656,50 @@ mod tests {
         check("_RINvCs1234_1a1fFKCEmE", "a::f::<extern \"C\" fn() -> u32>", Some("a"));
         // A truncated symbol stays mangled.
         check("_RNvCs1234_7mycra", "_RNvCs1234_7mycra", None);
+        // A length that overflows stays mangled.
+        check("_RNvCs1234_18446744073709551615x3foo", "_RNvCs1234_18446744073709551615x3foo", None);
+        check("_ZN18446744073709551615xE", "_ZN18446744073709551615xE", None);
+    }
+
+    /// Each tuple repeats the previous one twice through backreferences:
+    /// the output doubles with every level. Demangling stops at its bounds
+    /// and returns quickly, with the symbol as it is.
+    #[test]
+    fn v0_backreference_blowup_is_bounded() {
+        // `a::f::<T>` with T = (((u8, u8), (u8, u8)), ...): each level `TB<x>_B<x>_E`
+        // points at the previous level twice.
+        let mut sym = String::from("_RINvCs1234_1a1f");
+        let mut prev = sym.len() - 2; // position after `_R` of the first type
+        sym.push('h');
+        for _ in 0..60 {
+            let here = sym.len() - 2;
+            let b = base62(prev);
+            sym.push_str(&format!("TB{b}B{b}E"));
+            prev = here;
+        }
+        sym.push('E');
+        let started = std::time::Instant::now();
+        let d = demangle(&sym);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(d.name.len() <= MAX_OUTPUT + 1024 || d.name == sym, "{} bytes", d.name.len());
+        assert_eq!(d.name, sym, "over the bounds: left mangled");
+    }
+
+    fn base62(n: usize) -> String {
+        if n == 0 {
+            return "_".into();
+        }
+        let digits = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let mut x = n - 1;
+        let mut out = Vec::new();
+        loop {
+            out.push(digits[x % 62]);
+            x /= 62;
+            if x == 0 {
+                break;
+            }
+        }
+        out.reverse();
+        String::from_utf8(out).unwrap() + "_"
     }
 }

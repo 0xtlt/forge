@@ -312,14 +312,15 @@ fn garbage_is_refused() {
 fn report(sections: &[(&str, u64)], funcs: &[(&str, &str, u64)]) -> Report {
     let mut r = Report {
         file: "x".into(),
-        file_size: sections.iter().map(|s| s.1).sum(),
+        file_size: sum_sizes(sections.iter().map(|s| s.1)),
         sections: sections.iter().map(|(n, s)| Entry { name: n.to_string(), size: *s, kind: "code".into(), count: 0 }).collect(),
         functions: funcs.iter().map(|(n, c, s)| Function { name: n.to_string(), krate: c.to_string(), size: *s, count: 1 }).collect(),
         ..Report::default()
     };
     let mut crates: BTreeMap<&str, u64> = BTreeMap::new();
     for (_, c, s) in funcs {
-        *crates.entry(c).or_default() += s;
+        let e = crates.entry(c).or_default();
+        *e = e.saturating_add(*s);
     }
     r.crates = crates.into_iter().map(|(n, s)| Entry { name: n.into(), size: s, kind: String::new(), count: 1 }).collect();
     r.crates.sort_by_key(|c| std::cmp::Reverse(c.size));
@@ -414,4 +415,200 @@ fn filters_and_sizes() {
 {"reason":"compiler-artifact","target":{"kind":["bin"],"name":"app"},"executable":"/t/debug/app"}
 {"reason":"build-finished","success":true}"#;
     assert_eq!(built_executables(msgs), [("app".to_string(), PathBuf::from("/t/debug/app"))]);
+}
+
+/// An active data segment whose offset is `i32.const 11`: the immediate
+/// is the byte 0x0b, as `end` is. Only the section's size and its number of
+/// segments are read.
+#[test]
+fn wasm_data_segments_are_not_scanned() {
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    // Three segments: active (memory 0), passive, active with a memory
+    // index; immediates 11 (0x0b) and 0x0b0b.
+    let data = [3, 0, 0x41, 0x0b, 0x0b, 2, 0x0b, 0x0b, 1, 1, 0x0b, 2, 0, 0x41, 0x8b, 0x16, 0x0b, 1, 0x0b];
+    wasm_section(&mut m, 11, &data);
+    let bin = parse(&m).unwrap();
+    assert_eq!(bin.sections.len(), 1);
+    assert_eq!((bin.sections[0].name.as_str(), bin.sections[0].size), ("data", 2 + data.len() as u64));
+}
+
+fn put64(v: &mut [u8], o: usize, x: u64) {
+    v[o..o + 8].copy_from_slice(&x.to_le_bytes());
+}
+fn get16(v: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes(v[o..o + 2].try_into().unwrap())
+}
+fn get32(v: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(v[o..o + 4].try_into().unwrap())
+}
+fn get64(v: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(v[o..o + 8].try_into().unwrap())
+}
+
+/// Offsets and sizes that overflow or point past the file are refused, not
+/// a panic; string tables are read within their own bounds.
+#[test]
+fn malformed_elf() {
+    let good = object("x86_64-unknown-linux-gnu");
+    let (shoff, shentsize, shnum, shstrndx) = (get64(&good, 0x28) as usize, get16(&good, 0x3a) as usize, get16(&good, 0x3c) as usize, get16(&good, 0x3e) as usize);
+    let header = |i: usize| shoff + i * shentsize;
+    // Section headers at the end of the address space.
+    let mut bad = good.clone();
+    put64(&mut bad, 0x28, u64::MAX - 8);
+    assert!(parse(&bad).is_err());
+    // A section header size too small for its fields.
+    let mut bad = good.clone();
+    put16(&mut bad, 0x3a, 0);
+    assert!(parse(&bad).is_err());
+    // A symbol table whose offset overflows.
+    let symtab = (0..shnum).find(|&i| get32(&good, header(i) + 4) == 2).unwrap();
+    let mut bad = good.clone();
+    put64(&mut bad, header(symtab) + 0x18, u64::MAX - 4);
+    assert!(parse(&bad).is_err());
+    // Section names: the table cut to its first byte. The names are empty,
+    // not read from what follows it.
+    let mut cut = good.clone();
+    put64(&mut cut, header(shstrndx) + 0x20, 1);
+    let bin = parse(&cut).unwrap();
+    assert!(bin.sections.iter().all(|s| s.name.is_empty()), "{:?}", bin.sections);
+    // Symbol names: an empty string table, no symbols.
+    let strtab = get32(&good, header(symtab) + 0x28) as usize;
+    let mut cut = good.clone();
+    put64(&mut cut, header(strtab) + 0x20, 0);
+    assert!(parse(&cut).unwrap().symbols.is_empty());
+}
+
+#[test]
+fn malformed_macho() {
+    let good = object("aarch64-apple-darwin");
+    assert!(parse(&good).is_ok());
+    // The first load command (a segment with sections) says it is 72 bytes:
+    // its sections are not read past it.
+    assert_eq!(get32(&good, 32), 0x19);
+    assert!(get32(&good, 32 + 64) > 0);
+    let mut bad = good.clone();
+    put32(&mut bad, 36, 72);
+    assert!(parse(&bad).is_err());
+    // Load commands longer than `sizeofcmds`.
+    let mut bad = good.clone();
+    put32(&mut bad, 20, 16);
+    assert!(parse(&bad).is_err());
+    // A symbol table at the end of the address space, with many symbols.
+    let mut off = 32;
+    let symtab = loop {
+        if get32(&good, off) == 2 {
+            break off;
+        }
+        off += get32(&good, off + 4) as usize;
+    };
+    let mut bad = good.clone();
+    put32(&mut bad, symtab + 8, u32::MAX);
+    put32(&mut bad, symtab + 12, u32::MAX);
+    assert!(parse(&bad).is_err());
+    // Its string table cut to nothing: no names, no symbols.
+    let mut cut = good.clone();
+    put32(&mut cut, symtab + 20, 0);
+    assert!(parse(&cut).unwrap().symbols.is_empty());
+
+    // A universal binary: the slice is cut to its declared size.
+    let fat = |size: u32| {
+        let mut f = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 1];
+        f.extend_from_slice(&0x0100_000cu32.to_be_bytes());
+        f.extend_from_slice(&0u32.to_be_bytes());
+        f.extend_from_slice(&28u32.to_be_bytes());
+        f.extend_from_slice(&size.to_be_bytes());
+        f.extend_from_slice(&0u32.to_be_bytes());
+        f.extend_from_slice(&good);
+        f
+    };
+    let whole = parse(&fat(good.len() as u32)).unwrap();
+    assert_eq!(whole.format, "Mach-O universal (64-bit slice)");
+    assert!(!whole.symbols.is_empty());
+    // Its header and load commands only: what they point at is past it.
+    let sizeofcmds = get32(&good, 20);
+    assert!(parse(&fat(32 + sizeofcmds)).is_err());
+    // Past the end of the file.
+    assert!(parse(&fat(good.len() as u32 + 1)).is_err());
+}
+
+#[test]
+fn malformed_coff() {
+    let triple = forge::Triple::parse("x86_64-pc-windows-msvc").unwrap();
+    let isa = forge_x86_64::isa(triple);
+    let mut m = module();
+    forge::optimize_module(&mut m, forge::OptLevel::O0);
+    let (funcs, _) = forge::compile_functions(&*isa, &m, 1).unwrap();
+    let good = forge::codegen_object(&*isa, &m, &funcs);
+    let (symptr, nsyms) = (get32(&good, 8) as usize, get32(&good, 12) as usize);
+    // The string table says it is only its size field: long names are
+    // empty, not read past it (our Rust names are long: no functions).
+    let mut cut = good.clone();
+    put32(&mut cut, symptr + nsyms * 18, 4);
+    let r = Report::of("t.obj", &parse(&cut).unwrap());
+    assert!(r.functions.iter().all(|f| !f.name.contains("my_app")), "{:?}", r.functions);
+    // A symbol table past the end of the file.
+    let mut bad = good.clone();
+    put32(&mut bad, 8, u32::MAX - 4);
+    assert!(parse(&bad).is_err());
+    // An optional header that puts the sections past the end.
+    let mut bad = good.clone();
+    put16(&mut bad, 16, u16::MAX);
+    assert!(parse(&bad).is_err());
+}
+
+/// More functions than `-n` shows: the baseline keeps all of them, and a
+/// binary compared with its own baseline has not changed.
+#[test]
+fn baselines_keep_every_function() {
+    let funcs: Vec<(String, u64)> = (0..50).map(|i| (format!("a::f{i}"), 100 + i)).collect();
+    let funcs: Vec<(&str, &str, u64)> = funcs.iter().map(|(n, s)| (n.as_str(), "a", *s)).collect();
+    let mut r = report(&[(".text", 100_000)], &funcs);
+    sort_functions(&mut r.functions);
+    let saved = Report::from_json(&serde_json::from_str(&serde_json::to_string(&r.to_baseline_json()).unwrap()).unwrap()).unwrap();
+    assert_eq!(saved.functions.len(), 50);
+    assert_eq!(saved.functions_total, None);
+    let d = diff(&saved, &r);
+    assert!(d.sections.is_empty() && d.crates.is_empty() && d.functions.is_empty(), "{d:?}");
+    // `--json -n 5` output as the baseline: only its functions compared.
+    let cut = Report::from_json(&r.to_json(5)).unwrap();
+    assert_eq!((cut.functions.len(), cut.functions_total), (5, Some(50)));
+    assert!(diff(&cut, &r).functions.is_empty());
+    let mut grown = r.clone();
+    grown.functions[0].size += 10;
+    let d = diff(&cut, &grown);
+    assert_eq!(d.functions.iter().map(|d| (d.name.as_str(), d.change())).collect::<Vec<_>>(), [("a::f49", 10)]);
+}
+
+/// `--diff F --save-baseline F`: F is read before it is replaced.
+#[test]
+fn diff_reads_the_baseline_before_saving_it() {
+    let dir = crate::store::test_dir("size-same-baseline");
+    let a = dir.join("a.o");
+    std::fs::write(&a, object("x86_64-unknown-linux-gnu")).unwrap();
+    let base = dir.join("base.json");
+    let s = |p: &std::path::Path| p.display().to_string();
+    // A broken baseline: the command fails, and leaves it as it was.
+    std::fs::write(&base, "{ not json").unwrap();
+    assert_eq!(cmd(&[s(&a), "--diff".into(), s(&base), "--save-baseline".into(), s(&base)]), 1);
+    assert_eq!(std::fs::read_to_string(&base).unwrap(), "{ not json");
+    // A baseline of something else: compared with, then replaced.
+    let empty = Report { file: "old".into(), ..Report::default() };
+    std::fs::write(&base, serde_json::to_string(&empty.to_baseline_json()).unwrap()).unwrap();
+    assert_eq!(cmd(&[s(&a), "--diff".into(), s(&base), "--save-baseline".into(), s(&base), "--json".into()]), 0);
+    let now = load_baseline(&s(&base)).unwrap();
+    assert!(diff(&now, &analyze(&a).unwrap()).functions.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sizes_do_not_overflow() {
+    let d = Delta { name: "x".into(), old: u64::MAX, new: 0 };
+    assert_eq!(d.change(), -i128::from(u64::MAX));
+    assert!(signed_human(d.change()).starts_with('-'));
+    let j = Diff { file_size: d.clone(), sections: vec![d.clone()], crates: vec![], functions: vec![] }.to_json(0);
+    assert!(j["file_size"]["delta"].as_f64().unwrap() < -1e19);
+    let r = report(&[(".text", u64::MAX), (".text2", u64::MAX)], &[("a::f", "a", u64::MAX), ("a::g", "a", 1)]);
+    assert_eq!(r.section_total(), u64::MAX);
+    assert_eq!(r.code_total(), u64::MAX);
+    let _ = render(&r, &View { sections: true, crates: true, functions: true, top: 1 });
 }

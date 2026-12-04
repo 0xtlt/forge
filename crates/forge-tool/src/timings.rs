@@ -8,31 +8,50 @@
 //! tab-separated line per event to that file (one `write`, in append mode):
 //!
 //! ```text
-//! unit    CRATE TARGET TYPES START END STATUS BACKEND DETAIL   the wrapper: one rustc invocation
-//! phase   CRATE NAME START END                                 the plugin: backend / link, wall time
-//! work    CRATE NAME MICROS AT                                 the plugin: opt / codegen, summed over threads
-//! native  FILE START END hit|miss                              the C/C++ object cache
-//! build   START END EXIT                                       `forge timings` itself
+//! unit    CRATE TARGET TYPES START END STATUS BACKEND DETAIL INV   the wrapper: one rustc invocation
+//! phase   CRATE NAME START END INV                                 the plugin: backend / link, wall time
+//! work    CRATE NAME MICROS AT INV                                 the plugin: opt / codegen, summed over threads
+//! native  FILE START END hit|miss                                  the C/C++ object cache
+//! build   START END EXIT                                           `forge timings` itself
 //! ```
 //!
 //! Times are microseconds since the Unix epoch. `STATUS` is `hit` (taken
 //! from the store), `miss` (compiled, then stored if it could be) or `local`
-//! (compiled, the store not involved). The variable is not part of any
-//! store key: a timed build shares the store with the others.
+//! (compiled, the store not involved). `INV` identifies the wrapper process
+//! (its pid): the wrapper hands it to its rustc as `__FORGE_TIMINGS_ID`, and
+//! the plugin's lines carry it, so they reach their own unit even while
+//! another unit of the same crate name runs (host and target, lib and bin).
+//! Older logs without it are matched by crate name and time. The variable is
+//! not part of any store key: a timed build shares the store with the others.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 pub const ENV: &str = "FORGE_TIMINGS_LOG";
+/// The wrapper's invocation id, for the plugin in its rustc.
+pub const ID_ENV: &str = "__FORGE_TIMINGS_ID";
 
 // --------------------------------------------------------------- writing
 
+/// The log of this process, read once: a build without it does no timing
+/// work at all (no clock reads, no allocation, no locking).
+fn log_path() -> Option<&'static std::path::Path> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os(ENV).filter(|v| !v.is_empty()).map(PathBuf::from)).as_deref()
+}
+
 pub fn enabled() -> bool {
-    std::env::var_os(ENV).is_some_and(|v| !v.is_empty())
+    log_path().is_some()
+}
+
+/// This wrapper's id in the log (see the module's documentation).
+pub fn invocation_id() -> String {
+    std::process::id().to_string()
 }
 
 pub fn now_us() -> u64 {
@@ -43,18 +62,7 @@ fn clean(s: &str) -> String {
     s.replace(['\t', '\n', '\r'], " ")
 }
 
-fn log_path() -> Option<std::ffi::OsString> {
-    std::env::var_os(ENV).filter(|v| !v.is_empty())
-}
-
-/// Appends one line to the log, if this build keeps one.
-pub fn append(fields: &[&str]) {
-    if let Some(path) = log_path() {
-        append_to(path.as_ref(), fields);
-    }
-}
-
-fn append_to(path: &std::path::Path, fields: &[&str]) {
+fn append_to(path: &Path, fields: &[&str]) {
     let line = fields.iter().map(|f| clean(f)).collect::<Vec<_>>().join("\t") + "\n";
     if let Ok(mut f) = std::fs::File::options().append(true).create(true).open(path) {
         let _ = f.write_all(line.as_bytes());
@@ -73,6 +81,12 @@ static STATE: Mutex<UnitState> = Mutex::new(UnitState { status: None, backend: N
 
 /// An event of the wrapper's session log (`hit`, `miss`, `llvm`, ...).
 pub fn note(kind: &str, detail: &str) {
+    if enabled() {
+        note_state(kind, detail);
+    }
+}
+
+fn note_state(kind: &str, detail: &str) {
     let Ok(mut s) = STATE.lock() else { return };
     match kind {
         "hit" | "miss" => {
@@ -90,6 +104,12 @@ pub fn note(kind: &str, detail: &str) {
 }
 
 pub fn note_backend(forge: bool) {
+    if enabled() {
+        note_backend_state(forge);
+    }
+}
+
+fn note_backend_state(forge: bool) {
     if let Ok(mut s) = STATE.lock() {
         s.backend.get_or_insert(if forge { "forge" } else { "llvm" });
     }
@@ -98,26 +118,26 @@ pub fn note_backend(forge: bool) {
 /// The wrapper's unit is done: one `unit` line.
 pub fn record_unit(krate: &str, target: &str, types: &str, start: u64) {
     if let Some(path) = log_path() {
-        record_unit_to(path.as_ref(), krate, target, types, start);
+        record_unit_to(path, krate, target, types, start, &invocation_id());
     }
 }
 
-fn record_unit_to(path: &std::path::Path, krate: &str, target: &str, types: &str, start: u64) {
+fn record_unit_to(path: &Path, krate: &str, target: &str, types: &str, start: u64, inv: &str) {
     let end = now_us();
     let s = STATE.lock().map(|s| (s.status.unwrap_or("local"), s.backend.unwrap_or("llvm"), s.detail.clone()));
     let (status, backend, detail) = s.unwrap_or(("local", "llvm", String::new()));
     let backend = if status == "hit" { "store" } else { backend };
-    append_to(path, &["unit", krate, target, types, &start.to_string(), &end.to_string(), status, backend, &detail]);
+    append_to(path, &["unit", krate, target, types, &start.to_string(), &end.to_string(), status, backend, &detail, inv]);
 }
 
 /// A C/C++ object of a build script: compiled, or from the cache.
 pub fn record_native(file: &str, start: u64, hit: bool) {
     if let Some(path) = log_path() {
-        record_native_to(path.as_ref(), file, start, hit);
+        record_native_to(path, file, start, hit);
     }
 }
 
-fn record_native_to(path: &std::path::Path, file: &str, start: u64, hit: bool) {
+fn record_native_to(path: &Path, file: &str, start: u64, hit: bool) {
     append_to(path, &["native", file, &start.to_string(), &now_us().to_string(), if hit { "hit" } else { "miss" }]);
 }
 
@@ -134,6 +154,8 @@ pub struct Unit {
     pub status: String,
     pub backend: String,
     pub detail: String,
+    /// The wrapper's invocation id (empty in older logs).
+    pub inv: String,
     /// (phase, microseconds): `frontend`, `backend`, `link` (wall);
     /// `opt`, `codegen` (summed over the backend's threads).
     pub phases: Vec<(String, u64)>,
@@ -170,8 +192,11 @@ pub fn parse_log(text: &str) -> Timeline {
     let num = |s: Option<&&str>| s.and_then(|s| s.parse::<u64>().ok());
     let mut units = Vec::new();
     let mut natives = Vec::new();
-    let mut phases: Vec<(String, String, u64, u64)> = Vec::new();
-    let mut work: Vec<(String, String, u64, u64)> = Vec::new();
+    // (crate, name, start, end, invocation)
+    let mut phases: Vec<(String, String, u64, u64, String)> = Vec::new();
+    // (crate, name, µs, at, invocation)
+    let mut work: Vec<(String, String, u64, u64, String)> = Vec::new();
+    let inv = |f: &[&str], i: usize| f.get(i).map_or(String::new(), |s| s.to_string());
     let mut build: Option<(u64, u64, Option<i32>)> = None;
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
@@ -187,17 +212,18 @@ pub fn parse_log(text: &str) -> Timeline {
                     status: f[6].into(),
                     backend: f[7].into(),
                     detail: f[8].into(),
+                    inv: inv(&f, 9),
                     phases: Vec::new(),
                 });
             }
             Some("phase") if f.len() >= 5 => {
                 if let (Some(s), Some(e)) = (num(f.get(3)), num(f.get(4))) {
-                    phases.push((f[1].into(), f[2].into(), s, e.max(s)));
+                    phases.push((f[1].into(), f[2].into(), s, e.max(s), inv(&f, 5)));
                 }
             }
             Some("work") if f.len() >= 5 => {
                 if let (Some(us), Some(at)) = (num(f.get(3)), num(f.get(4))) {
-                    work.push((f[1].into(), f[2].into(), us, at));
+                    work.push((f[1].into(), f[2].into(), us, at, inv(&f, 5)));
                 }
             }
             Some("native") if f.len() >= 5 => {
@@ -213,27 +239,30 @@ pub fn parse_log(text: &str) -> Timeline {
             _ => {}
         }
     }
-    // A plugin event belongs to the unit of its crate that was running then
-    // (the shortest, should a build script share the name).
-    let owner = |units: &[Unit], krate: &str, at: u64| {
+    // A plugin event belongs to the unit of the wrapper that ran its rustc
+    // (same invocation id, running then: a pid is only reused later). An
+    // event of an older log, without the id, goes to the unit of its crate
+    // that was running then (the shortest, should a build script share the
+    // name).
+    let owner = |units: &[Unit], krate: &str, at: u64, inv: &str| {
         units
             .iter()
             .enumerate()
-            .filter(|(_, u)| u.name == krate && u.start <= at && at <= u.end)
+            .filter(|(_, u)| u.name == krate && u.start <= at && at <= u.end && (inv.is_empty() || u.inv == inv))
             .min_by_key(|(_, u)| u.duration())
             .map(|(i, _)| i)
     };
-    for (krate, name, s, e) in phases {
-        if let Some(i) = owner(&units, &krate, s) {
+    for (krate, name, s, e, inv) in phases {
+        if let Some(i) = owner(&units, &krate, s, &inv) {
             let u = &mut units[i];
             if name == "backend" && u.phase("frontend").is_none() {
                 u.phases.push(("frontend".into(), s.saturating_sub(u.start)));
             }
-            add_phase(&mut u.phases, &name, e - s);
+            add_phase(&mut u.phases, &name, e.saturating_sub(s));
         }
     }
-    for (krate, name, us, at) in work {
-        if let Some(i) = owner(&units, &krate, at) {
+    for (krate, name, us, at, inv) in work {
+        if let Some(i) = owner(&units, &krate, at, &inv) {
             add_phase(&mut units[i].phases, &name, us);
         }
     }
@@ -259,7 +288,7 @@ pub fn parse_log(text: &str) -> Timeline {
 
 fn add_phase(phases: &mut Vec<(String, u64)>, name: &str, us: u64) {
     match phases.iter_mut().find(|p| p.0 == name) {
-        Some(p) => p.1 += us,
+        Some(p) => p.1 = p.1.saturating_add(us),
         None => phases.push((name.to_string(), us)),
     }
 }
@@ -298,7 +327,7 @@ impl Summary {
     }
     pub fn critical_time(&self, t: &Timeline) -> u64 {
         match (self.critical_path.first(), self.critical_path.last()) {
-            (Some(&a), Some(&b)) => t.units[b].end - t.units[a].start,
+            (Some(&a), Some(&b)) => t.units[b].end.saturating_sub(t.units[a].start),
             _ => 0,
         }
     }
@@ -491,7 +520,7 @@ pub fn to_json(t: &Timeline, s: &Summary) -> Value {
 // ------------------------------------------------------------------ HTML
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
 /// Lanes for a Gantt chart: each unit goes to the first lane free when it
@@ -730,18 +759,16 @@ fn timed_build(o: &Opts) -> Result<(String, i32), String> {
     let dir = crate::private_tmp::PrivateDir::new("timings").map_err(|e| format!("cannot create a temporary directory: {e}"))?;
     let path = dir.path().join("log");
     dir.create_file("log").map_err(|e| format!("{}: {e}", path.display()))?;
-    // SAFETY: no other thread runs yet; cargo and every process it starts
-    // inherit the variable.
-    unsafe { std::env::set_var(ENV, &path) };
     let mut argv = vec!["build".to_string()];
     if o.release {
         argv.push("--release".into());
     }
     argv.extend(o.cargo.iter().cloned());
     let start = now_us();
-    let code = crate::front::cargo(&argv);
-    append(&["build", &start.to_string(), &now_us().to_string(), &code.to_string()]);
-    unsafe { std::env::remove_var(ENV) };
+    // Set on cargo's environment (and so of every process it starts), not
+    // on this one: no `set_var` while threads may run.
+    let code = crate::front::cargo_with(&argv, Some(&path));
+    append_to(&path, &["build", &start.to_string(), &now_us().to_string(), &code.to_string()]);
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((text, code))
 }
@@ -917,7 +944,7 @@ mod tests {
 
     #[test]
     fn lanes_reuse_free_slots() {
-        let u = |s, e| Unit { name: "x".into(), target: String::new(), types: String::new(), start: s, end: e, status: "miss".into(), backend: "forge".into(), detail: String::new(), phases: vec![] };
+        let u = |s, e| Unit { name: "x".into(), target: String::new(), types: String::new(), start: s, end: e, status: "miss".into(), backend: "forge".into(), detail: String::new(), inv: String::new(), phases: vec![] };
         let (lane, n) = lanes(&[u(0, 10), u(1, 5), u(5, 8), u(9, 12), u(11, 20)]);
         assert_eq!((lane, n), (vec![0, 1, 1, 1, 0], 2));
     }
@@ -947,17 +974,63 @@ mod tests {
     fn the_wrapper_state_becomes_a_unit_line() {
         let dir = crate::store::test_dir("timings-log");
         let path = dir.join("log");
-        note_backend(true);
-        note("miss", "stored");
-        record_unit_to(&path, "mycrate", "wasm32-unknown-unknown", "lib", now_us() - 10_000);
+        note_backend_state(true);
+        note_state("miss", "stored");
+        record_unit_to(&path, "mycrate", "wasm32-unknown-unknown", "lib", now_us() - 10_000, "4242");
         record_native_to(&path, "x\tc", now_us(), true);
         let t = parse_log(&std::fs::read_to_string(&path).unwrap());
         assert_eq!(t.units.len(), 1);
         let u = &t.units[0];
         assert_eq!((u.name.as_str(), u.target.as_str(), u.status.as_str(), u.backend.as_str(), u.detail.as_str()), ("mycrate", "wasm32-unknown-unknown", "miss", "forge", "stored"));
         assert!(u.duration() >= 10_000);
+        assert_eq!(u.inv, "4242");
         assert_eq!(t.natives[0].name, "x c");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two units of `foo` at once (the host's for a build script, the
+    /// target's): each plugin line goes to its own invocation, not to the
+    /// shorter unit.
+    #[test]
+    fn overlapping_units_of_one_crate() {
+        let lines = [
+            "unit\tfoo\thost\tlib\t1000\t9000\tmiss\tforge\t\t11",
+            "unit\tfoo\twasm32-unknown-unknown\tlib\t2000\t5000\tmiss\tforge\t\t22",
+            // The long (host) unit's backend runs while the short one does.
+            "phase\tfoo\tbackend\t3000\t8000\t11",
+            "work\tfoo\topt\t700\t8000\t11",
+            "phase\tfoo\tbackend\t4000\t4500\t22",
+            "work\tfoo\tcodegen\t300\t4500\t22",
+        ];
+        let t = parse_log(&lines.join("\n"));
+        let host = t.units.iter().find(|u| u.target == "host").unwrap();
+        let wasm = t.units.iter().find(|u| u.target != "host").unwrap();
+        assert_eq!((host.inv.as_str(), wasm.inv.as_str()), ("11", "22"));
+        assert_eq!(host.phase("backend"), Some(5000));
+        assert_eq!(host.phase("frontend"), Some(2000));
+        assert_eq!(host.phase("opt"), Some(700));
+        assert_eq!(host.phase("codegen"), None);
+        assert_eq!(wasm.phase("backend"), Some(500));
+        assert_eq!(wasm.phase("frontend"), Some(2000));
+        assert_eq!(wasm.phase("codegen"), Some(300));
+        assert_eq!(wasm.phase("opt"), None);
+        // An unknown invocation goes nowhere; without one (an older log),
+        // to the shortest unit of the crate running then.
+        let t = parse_log(&[lines[0], lines[1], "phase\tfoo\tlink\t4000\t4100\t99", "phase\tfoo\tlink\t4000\t4200"].join("\n"));
+        assert_eq!(t.units.iter().find(|u| u.target == "host").unwrap().phase("link"), None);
+        assert_eq!(t.units.iter().find(|u| u.target != "host").unwrap().phase("link"), Some(200));
+    }
+
+    #[test]
+    fn html_escapes_names() {
+        let line = "unit\t<script>alert('x')</script>\t\"t\"&\tlib\t0\t100\tmiss\tforge\t<b>detail</b>\t1";
+        let t = parse_log(line);
+        let html = render_html(&t, &summarize(&t, 1));
+        assert!(!html.contains("<script>alert"), "{html}");
+        assert!(!html.contains("<b>detail"), "{html}");
+        assert!(html.contains("&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;"), "{html}");
+        assert!(html.contains("&quot;t&quot;&amp;"), "{html}");
+        assert_eq!(esc("a<'\">&"), "a&lt;&#39;&quot;&gt;&amp;");
     }
 
     #[test]
