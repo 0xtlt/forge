@@ -948,17 +948,18 @@ fn narrow_demanded(c: &mut Cx, v: Value, want: u128, depth: u32) -> Option<Value
     }
     match d {
         InstData::Binary { op: op @ (BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Band), args: [x, y] } => {
-            let (wx, wy) = if op == BinaryOp::Band {
-                (want & possible_bits(c.f, y, 0), want & possible_bits(c.f, x, 0))
-            } else {
-                (want, want)
-            };
+            // For `band`, narrow `x` using `y`'s known-zero bits first, then
+            // compute `y`'s demand from the *narrowed* `x` so both sides
+            // never drop the same zeroing mask simultaneously.
+            let wx = if op == BinaryOp::Band { want & possible_bits(c.f, y, 0) } else { want };
             let nx = narrow_demanded(c, x, wx, depth + 1);
+            let x_after = nx.unwrap_or(x);
+            let wy = if op == BinaryOp::Band { want & possible_bits(c.f, x_after, 0) } else { want };
             let ny = narrow_demanded(c, y, wy, depth + 1);
             if nx.is_none() && ny.is_none() {
                 return None;
             }
-            Some(c.bin(op, nx.unwrap_or(x), ny.unwrap_or(y)))
+            Some(c.bin(op, x_after, ny.unwrap_or(y)))
         }
         InstData::Unary { op: UnaryOp::Bnot, ty, arg } => {
             let n = narrow_demanded(c, arg, want, depth + 1)?;
@@ -3893,5 +3894,26 @@ block0(x: i32):
             .collect();
         let ir = check_ord(&ord_chain("i8", true, false, "sext", IntCC::Slt, 0), &inputs);
         assert_eq!(!ir.contains("isub"), on, "{ir}");
+    }
+
+    #[test]
+    fn narrow_demanded_band_does_not_drop_both_zeroing_masks() {
+        let src = r#"
+func @f(i32, i32) -> i32 export {
+block0(v0: i32, v1: i32):
+  v2 = iconst.i32 65534
+  v3 = band v0, v2
+  v4 = band v1, v2
+  v5 = band v3, v4
+  v6 = iconst.i32 255
+  v7 = band v5, v6
+  return v7
+}
+"#;
+        let inputs: Vec<Vec<Val>> = [0u128, 1, 2, 3, 255, 0x101]
+            .into_iter()
+            .flat_map(|a| [0u128, 1, 2, 3, 255, 0x101].into_iter().map(move |b| vec![Val::new(Type::I32, a), Val::new(Type::I32, b)]))
+            .collect();
+        let _ = check_ord(src, &inputs);
     }
 }
