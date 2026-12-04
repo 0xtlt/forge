@@ -3401,7 +3401,10 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     // the option is ignored by rustc when no linker is invoked (rlib and
     // rmeta), and the prefix itself is not part of the key: a stored unit
     // stays reusable from another checkout's target directory.
-    if cfg!(target_os = "macos") && !ctx.no_store && !inv.crate_types.contains(&"proc-macro")
+    if cfg!(target_os = "macos")
+        && !ctx.no_store
+        && !inv.crate_types.contains(&"proc-macro")
+        && inv.target.is_none_or(|t| t.contains("-apple-"))
         && let Some(t) = target_dir.as_deref()
     {
         extra.push(format!("-Clink-arg=-Wl,-oso_prefix,{t}/"));
