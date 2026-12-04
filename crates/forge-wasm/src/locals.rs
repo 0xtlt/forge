@@ -109,7 +109,8 @@ const MAX_WORDS: usize = 1 << 21;
 /// the type of every local, parameters first.
 ///
 /// `cmps` holds the offsets of the integer comparisons and `eqz`s written
-/// just before a `br_if`, which [`fold_ifs`] may invert.
+/// just before a `br_if`, which [`fold_ifs`] may invert, and `zeros` the
+/// offsets of the `const 0`s, which [`zero_inits`] may drop.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compact(
     code: &[u8],
@@ -118,6 +119,7 @@ pub(crate) fn compact(
     ctl: &[CtlOp],
     targets: &[u32],
     cmps: &[u32],
+    zeros: &[u32],
     num_params: u32,
     types: &[ValType],
 ) -> Compacted {
@@ -167,13 +169,20 @@ pub(crate) fn compact(
     // local.set $c` drops the redundant `tee`. Track the last surviving op and
     // the end offset of the contiguous run (including removed ops) so chained
     // `set; get; set` folds cleanly into a single `set`.
+    //
+    // An access the first pass removed (a `set; get` pair, a `tee` of a
+    // local nobody reads) leaves the stack as it was: it does not break
+    // the run.
     let mut prev: Option<(usize, u32)> = None;
-    for &b in &kept {
+    for b in 0..ops.len() {
+        let y = ops[b];
         if !matches!(actions[b], Action::Keep | Action::Tee) {
-            prev = None;
+            prev = match (actions[b], prev) {
+                (Action::Remove, Some((a, end))) if end == y.off => Some((a, end + y.len())),
+                _ => None,
+            };
             continue;
         }
-        let y = ops[b];
         if let Some((a, prev_end)) = prev
             && prev_end == y.off
             && color[ops[a].idx as usize] == color[y.idx as usize]
@@ -211,6 +220,10 @@ pub(crate) fn compact(
         }
         prev = Some((b, y.off + y.len()));
     }
+
+    // `const 0; local.set $c` where `$c` still holds the zero it starts with.
+    let zero_len = zero_inits(code, ops, &mut actions, ctl, zeros, np, &|x| color[x as usize]);
+    removed += 2 * zero_len.iter().filter(|&&n| n != 0).count() as u32;
 
     const TYPES: [ValType; 5] = [ValType::I32, ValType::I64, ValType::F32, ValType::F64, ValType::V128];
     let rank = |t: ValType| TYPES.iter().position(|&x| x == t).unwrap();
@@ -260,9 +273,16 @@ pub(crate) fn compact(
         out.extend_from_slice(&code[*cursor..upto]);
         *cursor = upto;
     };
-    for (o, &a) in ops.iter().zip(&actions) {
+    for (k, (o, &a)) in ops.iter().zip(&actions).enumerate() {
         copy(&mut out, &mut cursor, o.off as usize, relocs);
         cursor += o.len() as usize;
+        if zero_len[k] != 0 {
+            // The `const 0` before it goes too (no relocation in it).
+            let n = zero_len[k];
+            out.truncate(out.len() - n as usize);
+            shrink.push((o.off - n, n + o.len()));
+            continue;
+        }
         let opcode = match (a, o.kind) {
             (Action::Remove, _) => {
                 shrink.push((o.off, o.len()));
@@ -307,6 +327,81 @@ pub(crate) fn compact(
     Compacted { code: out, locals: new_locals, removed: removed + folded }
 }
 
+/// Byte length of the `const 0` at `off` of `code`.
+fn zero_const_len(code: &[u8], off: usize) -> u32 {
+    match code[off] {
+        op::I32_CONST | op::I64_CONST => 2,
+        op::F32_CONST => 5,
+        op::F64_CONST => 9,
+        _ => 0,
+    }
+}
+
+/// A local other than a parameter starts at zero: the first write of
+/// one, `const 0; local.set $c`, is not needed when no other write of `$c`
+/// can come before it (none earlier in the body, and none later inside a
+/// loop around it). Returns, per access of `ops`, the length of the
+/// `const` that goes with it (0: kept).
+fn zero_inits(code: &[u8], ops: &[LocalOp], actions: &mut [Action], ctl: &[CtlOp], zeros: &[u32], np: usize, color: &dyn Fn(u32) -> u32) -> Vec<u32> {
+    let mut len = vec![0u32; ops.len()];
+    if zeros.is_empty() {
+        return len;
+    }
+    // The extent of each `loop`: [opcode, its `end`].
+    let mut loops: Vec<(u32, u32)> = Vec::new();
+    let mut open: Vec<(Ctl, u32)> = Vec::new();
+    for c in ctl {
+        match c.kind {
+            Ctl::Block | Ctl::Loop | Ctl::If => open.push((c.kind, c.off)),
+            Ctl::End => {
+                if let Some((Ctl::Loop, start)) = open.pop() {
+                    loops.push((start, c.off));
+                }
+            }
+            _ => {}
+        }
+    }
+    // The accesses left that write their local (a `set` may have become a
+    // `tee`, never a `get`).
+    let writes: Vec<bool> =
+        (0..ops.len()).map(|k| matches!(actions[k], Action::Keep | Action::Tee) && ops[k].kind != LocalOpKind::Get).collect();
+    // Colour -> offsets of its writes.
+    let mut seen: Vec<bool> = Vec::new();
+    let mut all_writes: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for k in 0..ops.len() {
+        if writes[k] {
+            all_writes.entry(color(ops[k].idx)).or_default().push(ops[k].off);
+        }
+    }
+    for k in 0..ops.len() {
+        if !writes[k] {
+            continue;
+        }
+        let o = ops[k];
+        let c = color(o.idx);
+        if seen.len() <= c as usize {
+            seen.resize(c as usize + 1, false);
+        }
+        let first = !std::mem::replace(&mut seen[c as usize], true);
+        if !first || (c as usize) < np || o.kind != LocalOpKind::Set || actions[k] != Action::Keep {
+            continue;
+        }
+        // The `const 0` just before.
+        let Some(n) = [2u32, 5, 9].into_iter().find(|&n| {
+            o.off >= n && zeros.binary_search(&(o.off - n)).is_ok() && zero_const_len(code, (o.off - n) as usize) == n
+        }) else {
+            continue;
+        };
+        let w = &all_writes[&c];
+        if loops.iter().any(|&(s, e)| s < o.off && o.off < e && w.iter().any(|&x| x > o.off && x < e)) {
+            continue;
+        }
+        actions[k] = Action::Remove;
+        len[k] = n;
+    }
+    len
+}
+
 /// What computes the negation of `opcode` (an integer comparison or
 /// `eqz`) as a branch condition: the inverse comparison, nothing for an
 /// `i32.eqz` (the `br_if` tests the value itself), and `i64.eqz; i32.eqz`
@@ -338,22 +433,28 @@ fn fold_ifs(code: Vec<u8>, relocs: &mut [Reloc], ctl: &[CtlOp], cmps: &[u32]) ->
     // (offset, bytes replaced, replacement)
     let mut edits: Vec<(usize, usize, SmallVec<[u8; 6]>)> = Vec::new();
     let mut removed = 0u32;
-    // The kinds of the open `block` / `loop` / `if`s.
-    let mut open: Vec<Ctl> = Vec::new();
+    // The kinds of the open `block` / `loop` / `if`s, and whether each
+    // has a result (a `br` to it carries a value: it cannot be dropped
+    // where it would leave that value in a void construct).
+    let mut open: Vec<(Ctl, bool)> = Vec::new();
+    let typed = |open: &[(Ctl, bool)], d: u32| open.len() > d as usize && open[open.len() - 1 - d as usize].1;
     let mut j = 0;
     while j + 1 < ctl.len() {
         let (a, b) = (ctl[j], ctl[j + 1]);
         // Whether the `end`s from `ctl[k]` on, the first at `off`, lead out
         // of the construct `d` deep: a `br $d` there is falling through.
-        let falls_to = |k: usize, off: u32, d: u32, open: &[Ctl]| {
+        let falls_to = |k: usize, off: u32, d: u32, open: &[(Ctl, bool)]| {
             let d = d as usize;
             open.len() > d
-                && open[open.len() - 1 - d] != Ctl::Loop
+                && open[open.len() - 1 - d].0 != Ctl::Loop
+                && (d == 0 || !open[open.len() - 1 - d].1)
                 && (0..=d).all(|t| ctl.get(k + t).is_some_and(|c| c.kind == Ctl::End && c.off == off + t as u32))
         };
         if let Ctl::BrIf(x) = a.kind
             && let Ctl::Br(y) = b.kind
             && b.off == a.off + 1 + uleb_len(x)
+            && !typed(&open, x)
+            && !typed(&open, y)
             && falls_to(j + 2, b.off + 1 + uleb_len(y), x, &open)
             && cmps.binary_search(&(a.off - 1)).is_ok()
             && let Some(mut rep) = inverse_cmp(code[a.off as usize - 1])
@@ -376,7 +477,7 @@ fn fold_ifs(code: Vec<u8>, relocs: &mut [Reloc], ctl: &[CtlOp], cmps: &[u32]) ->
         }
         match a.kind {
             Ctl::Block | Ctl::Loop => {
-                open.push(a.kind);
+                open.push((a.kind, code[a.off as usize + 1] != op::BLOCK_VOID));
                 j += 1;
                 continue;
             }
@@ -391,7 +492,7 @@ fn fold_ifs(code: Vec<u8>, relocs: &mut [Reloc], ctl: &[CtlOp], cmps: &[u32]) ->
                 continue;
             }
         }
-        open.push(Ctl::If);
+        open.push((Ctl::If, code[a.off as usize + 1] != op::BLOCK_VOID));
         let at = a.off as usize;
         debug_assert_eq!(code[at], op::IF);
         // `cmp; if; ..; return; end; br $d`: `!cmp; br_if $d; ..; return`.
@@ -402,6 +503,7 @@ fn fold_ifs(code: Vec<u8>, relocs: &mut [Reloc], ctl: &[CtlOp], cmps: &[u32]) ->
             && let Some(&br) = ctl.get(j + 3)
             && let Ctl::Br(d) = br.kind
             && br.off == end.off + 1
+            && !typed(&open, d + 1)
             && cmps.binary_search(&(a.off - 1)).is_ok()
             && let Some(mut rep) = inverse_cmp(code[at - 1])
         {
