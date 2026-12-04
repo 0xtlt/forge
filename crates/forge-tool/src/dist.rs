@@ -405,6 +405,9 @@ struct Project {
     dir: PathBuf,
     workspace_root: PathBuf,
     bins: Vec<String>,
+    /// Binary targets that declare non-empty `required-features` (skipped by
+    /// cargo's default build when those features are not enabled).
+    gated_bins: BTreeSet<String>,
     /// The file names of its `cdylib`s: what a WebAssembly library ships.
     cdylibs: Vec<String>,
     config: Config,
@@ -465,8 +468,15 @@ impl Project {
         let text = |key: &str| package.get(key).and_then(Value::as_str).map(str::to_string).ok_or_else(|| format!("cargo metadata: a package without `{key}`"));
         let manifest = PathBuf::from(text("manifest_path")?);
         let dir = manifest.parent().unwrap_or(Path::new("")).to_path_buf();
-        let targets = package.get("targets").and_then(Value::as_array).into_iter().flatten();
-        let cdylibs = targets.filter(|t| strs(t, "kind").any(|k| k == "cdylib")).filter_map(|t| t.get("name")?.as_str()).map(|n| n.replace('-', "_")).collect();
+        let targets: Vec<&Value> = package.get("targets").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
+        let cdylibs = targets.iter().copied().filter(|t| strs(t, "kind").any(|k| k == "cdylib")).filter_map(|t| t.get("name")?.as_str()).map(|n| n.replace('-', "_")).collect();
+        let gated_bins: BTreeSet<String> = targets
+            .iter()
+            .copied()
+            .filter(|t| strs(t, "kind").any(|k| k == "bin"))
+            .filter(|t| t.get("required-features").and_then(Value::as_array).is_some_and(|rf| !rf.is_empty()))
+            .filter_map(|t| t.get("name")?.as_str().map(str::to_string))
+            .collect();
         let own = parse_config(package.get("metadata").unwrap_or(&Value::Null))?;
         let config = match own {
             Some(config) => config,
@@ -477,6 +487,7 @@ impl Project {
             version: text("version")?,
             workspace_root: metadata.get("workspace_root").and_then(Value::as_str).map_or_else(|| dir.clone(), PathBuf::from),
             bins: bins_of(package),
+            gated_bins,
             cdylibs,
             manifest,
             dir,
@@ -570,6 +581,9 @@ enum Kind {
 struct Product {
     name: String,
     kind: Kind,
+    /// True for feature-gated binaries included implicitly (when `--bin` was
+    /// not passed): cargo skips them if their `required-features` are off.
+    optional: bool,
 }
 
 /// One target of the plan.
@@ -613,11 +627,12 @@ struct Plan {
 
 /// What a target has to pack: the binaries, or the `.wasm` of a library.
 fn products(project: &Project, bins: &[String], target: &Target) -> Result<Vec<Product>, String> {
-    let of = |names: &[String], kind: Kind| -> Vec<Product> {
+    let of = |names: &[String], kind: Kind, allow_optional: bool| -> Vec<Product> {
         let mut products: Vec<Product> = Vec::new();
         for name in names {
             if !products.iter().any(|p| p.name == *name) {
-                products.push(Product { name: name.clone(), kind });
+                let optional = allow_optional && kind == Kind::Bin && project.gated_bins.contains(name);
+                products.push(Product { name: name.clone(), kind, optional });
             }
         }
         products
@@ -626,13 +641,13 @@ fn products(project: &Project, bins: &[String], target: &Target) -> Result<Vec<P
         return Err(format!("package `{}` has no binary `{missing}` (binaries: {})", project.name, project.bins.join(", ")));
     }
     if !bins.is_empty() {
-        return Ok(of(bins, Kind::Bin));
+        return Ok(of(bins, Kind::Bin, false));
     }
     if !project.bins.is_empty() {
-        return Ok(of(&project.bins, Kind::Bin));
+        return Ok(of(&project.bins, Kind::Bin, true));
     }
     if is_wasm(&target.label) && !project.cdylibs.is_empty() {
-        return Ok(of(&project.cdylibs, Kind::Cdylib));
+        return Ok(of(&project.cdylibs, Kind::Cdylib, false));
     }
     Err(format!("package `{}` has no binary target to pack for {} (--package names another member of the workspace)", project.name, target.triple))
 }
@@ -1206,12 +1221,16 @@ fn built_products(messages: &str, manifest: &Path, products: &[Product], suffix:
         let what = if product.kind == Kind::Bin { "binary" } else { "library" };
         match paths.len() {
             1 => built.extend(paths.pop()),
+            0 if product.optional => {}
             0 => return Err(format!("the build left no {what} `{}` of the package", product.name)),
             _ => {
                 let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
                 return Err(format!("the build left the {what} `{}` more than once ({})", product.name, paths.join(", ")));
             }
         }
+    }
+    if !products.is_empty() && built.is_empty() {
+        return Err("the build left no binary or library of the package".into());
     }
     Ok(built)
 }
@@ -1293,14 +1312,35 @@ struct Packed {
 fn publish(out_dir: &Path, packed: &[Packed], sidecars: bool) -> Result<Vec<Artifact>, String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     let _lock = OutLock::acquire(out_dir)?;
+    // Collect planned artifact names and previously published artifact names
+    // (from SHA256SUMS) so a `.sha256` sidecar can never overwrite another
+    // artifact whose name happens to end in `.sha256`.
+    let existing_artifacts: BTreeSet<String> = fs::read_to_string(out_dir.join("SHA256SUMS"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(parse_sum_line)
+        .map(|(_, name)| name.to_lowercase())
+        .collect();
+    let planned_names: BTreeSet<String> = packed.iter().map(|f| f.name.to_lowercase()).collect();
+    if sidecars {
+        for file in packed {
+            let sidecar_lower = format!("{}.sha256", file.name).to_lowercase();
+            if planned_names.contains(&sidecar_lower) || existing_artifacts.contains(&sidecar_lower) {
+                return Err(format!("checksum sidecar `{}.sha256` collides with an artifact in {}", file.name, out_dir.display()));
+            }
+        }
+    }
     let mut artifacts: Vec<Artifact> = Vec::new();
     let mut failure = None;
     for file in packed {
         let written = write_artifact(out_dir, &file.name, &file.data, file.executable).and_then(|artifact| {
             // Listed even when its sidecar cannot be written.
             artifacts.push(artifact.clone());
-            let sidecar = out_dir.join(format!("{}.sha256", artifact.name));
-            if sidecars || fs::symlink_metadata(&sidecar).is_ok() {
+            let sidecar_name = format!("{}.sha256", artifact.name);
+            let sidecar_lower = sidecar_name.to_lowercase();
+            let sidecar = out_dir.join(&sidecar_name);
+            let is_other_artifact = planned_names.contains(&sidecar_lower) || existing_artifacts.contains(&sidecar_lower);
+            if sidecars || (!is_other_artifact && fs::symlink_metadata(&sidecar).is_ok()) {
                 write_atomic(&sidecar, format!("{}  {}\n", artifact.sha256, artifact.name).as_bytes(), false)?;
             }
             Ok(())
@@ -1989,7 +2029,7 @@ mod tests {
         assert_eq!(configured.out_dir, dir.join("release"));
         assert!(!configured.strip);
         assert_eq!(configured.docs.last().unwrap().name, "CHANGELOG.md");
-        assert_eq!(configured.targets[5].products, [Product { name: "demo".into(), kind: Kind::Bin }, Product { name: "demo-admin".into(), kind: Kind::Bin }]);
+        assert_eq!(configured.targets[5].products, [Product { name: "demo".into(), kind: Kind::Bin, optional: false }, Product { name: "demo-admin".into(), kind: Kind::Bin, optional: false }]);
 
         let asked = plan(
             &["+nightly", "--targets", "linux-x64,windows-gnu", "--bin", "demo", "--out-dir", "out", "--profile", "dist", "--version", "9.9", "--format", "none", "--checksums", "--", "--locked"],
@@ -2164,11 +2204,11 @@ mod tests {
         let lib = Project { name: "engine".into(), version: "1.0.0".into(), cdylibs: strings(&["engine_core"]), ..Project::default() };
         let wasm = plan(&["--targets", "wasm"], &lib).unwrap();
         assert_eq!(wasm.targets[0].outputs, ["engine_core-1.0.0-wasm32-unknown-unknown.wasm"]);
-        assert_eq!(wasm.targets[0].products, [Product { name: "engine_core".into(), kind: Kind::Cdylib }]);
+        assert_eq!(wasm.targets[0].products, [Product { name: "engine_core".into(), kind: Kind::Cdylib, optional: false }]);
         // With a binary, the binary is what ships: one planned file.
         let both = Project { bins: strings(&["engine"]), ..Project { name: "engine".into(), version: "1.0.0".into(), cdylibs: strings(&["engine"]), ..Project::default() } };
         let wasm = plan(&["--targets", "wasm"], &both).unwrap();
-        assert_eq!(wasm.targets[0].products, [Product { name: "engine".into(), kind: Kind::Bin }]);
+        assert_eq!(wasm.targets[0].products, [Product { name: "engine".into(), kind: Kind::Bin, optional: false }]);
         assert_eq!(wasm.targets[0].outputs, ["engine-1.0.0-wasm32-unknown-unknown.wasm"]);
         let err = plan(&["--targets", "wasm,linux-x64"], &lib).unwrap_err();
         assert!(err.contains("has no binary target to pack for x86_64-unknown-linux-musl"), "{err}");
@@ -2600,8 +2640,8 @@ mod tests {
             json!({ "reason": "compiler-artifact", "manifest_path": manifest, "target": { "kind": [kind], "crate_types": [if kind == "example" { "cdylib" } else { kind }], "name": name }, "filenames": files, "executable": exe }).to_string()
         };
         let dep = dir.join("dep/Cargo.toml");
-        let bin = |name: &str| Product { name: name.to_string(), kind: Kind::Bin };
-        let lib = |name: &str| Product { name: name.to_string(), kind: Kind::Cdylib };
+        let bin = |name: &str| Product { name: name.to_string(), kind: Kind::Bin, optional: false };
+        let lib = |name: &str| Product { name: name.to_string(), kind: Kind::Cdylib, optional: false };
         let messages = [
             // Another member with a binary of the same name.
             artifact(&dep, "bin", "alpha", &["/t/dep/alpha"], Some("/t/dep/alpha")),
@@ -2650,8 +2690,8 @@ mod tests {
             record(&["cdylib", "rlib"], &["/t/wasm32-wasip1/release/deps/engine.wasm", "/t/wasm32-wasip1/release/libengine.rlib"], None),
             record(&["bin"], &["/t/wasm32-wasip1/release/engine.wasm"], Some("/t/wasm32-wasip1/release/engine.wasm")),
         ].join("\n");
-        let bin = [Product { name: "engine".into(), kind: Kind::Bin }];
-        let lib = [Product { name: "engine".into(), kind: Kind::Cdylib }];
+        let bin = [Product { name: "engine".into(), kind: Kind::Bin, optional: false }];
+        let lib = [Product { name: "engine".into(), kind: Kind::Cdylib, optional: false }];
         assert_eq!(built_products(&messages, &manifest, &bin, ".wasm").unwrap(), [Path::new("/t/wasm32-wasip1/release/engine.wasm")]);
         assert_eq!(built_products(&messages, &manifest, &lib, ".wasm").unwrap(), [Path::new("/t/wasm32-wasip1/release/deps/engine.wasm")]);
         // A cargo that names no `executable` for WebAssembly: the binary's
