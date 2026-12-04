@@ -27,6 +27,8 @@ mod stub {
     pub(crate) enum InlinePolicy {
         Default,
         ShareCallees,
+        Size,
+        MinSize,
     }
 
     #[derive(Clone, Debug)]

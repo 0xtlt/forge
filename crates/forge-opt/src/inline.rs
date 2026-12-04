@@ -15,6 +15,10 @@
 //!   raised for single-call-site local functions and calls inside loops;
 //!   caller growth is capped, and so are the copies of one callee in one
 //!   caller (`REPEAT_MAX`).
+//! * Under `InlinePolicy::Size`/`MinSize` (`-Copt-level=s`/`z`, at O2),
+//!   callees shared by more than `SIZE_FEW_SITES` call sites have a
+//!   threshold about the size of their call (`SIZE_THRESHOLD`,
+//!   `MIN_SIZE_THRESHOLD`).
 //! * At O3, a call site estimated to run in at most one call of its
 //!   function out of eight (`rare_blocks`) gets the O2 threshold.
 //! * At O3, large callers have tighter limits outside loops (`BIG_CALLER`).
@@ -275,6 +279,8 @@ struct ModInfo {
     few_limit: bool,
     /// Mid-size few-site copies need a benefit (see [`FEW_BENEFIT_COST`]).
     few_gate: bool,
+    /// [`InlinePolicy::size_level`] at O2 (0 otherwise).
+    size: u8,
 }
 
 struct Done {
@@ -651,6 +657,25 @@ pub enum InlinePolicy {
     /// modules of a crate: most of what it inlines is compiled again by the
     /// others. Nothing in a whole program, or with `FORGE_INLINE_THRESHOLD`.
     ShareCallees,
+    /// `-Copt-level=s`: the O2 pipeline with a lower threshold for callees
+    /// shared by more than [`SIZE_FEW_SITES`] call sites
+    /// ([`SIZE_THRESHOLD`]), none of the larger copies taken for a result
+    /// the caller drops at once, and no frameless fast paths (`fastpath`).
+    Size,
+    /// `-Copt-level=z`: as [`InlinePolicy::Size`] with
+    /// [`MIN_SIZE_THRESHOLD`], and no bonus for calls in loops.
+    MinSize,
+}
+
+impl InlinePolicy {
+    /// 0 for speed, 1 for `Size`, 2 for `MinSize`.
+    pub fn size_level(self) -> u8 {
+        match self {
+            InlinePolicy::Default | InlinePolicy::ShareCallees => 0,
+            InlinePolicy::Size => 1,
+            InlinePolicy::MinSize => 2,
+        }
+    }
 }
 
 pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
@@ -954,7 +979,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let benefit = level >= OptLevel::O3 && crate::options().inline_benefit && crate::options().inline_threshold.is_none();
     let few_limit = level >= OptLevel::O3 && crate::options().few_sites_limit;
     let few_gate = few_limit && crate::options().inline_threshold.is_none();
-    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called, loop_called, share_callees, footprint, benefit, few_limit, few_gate };
+    let size = if level == OptLevel::O2 { policy.size_level() } else { 0 };
+    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called, loop_called, share_callees, footprint, benefit, few_limit, few_gate, size };
 
     // Dependencies: callees in other SCCs.
     let mut deps = vec![0u32; nf];
@@ -986,7 +1012,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         .collect();
 
     free_later((0..nf).filter(|&i| unreferenced.contains(i)).filter_map(|i| m.bodies[i].take()).collect());
-    let early_cache = forge_ir::body_cache::FunctionCache::open(m, "early", || level as u8);
+    let early_cache = forge_ir::body_cache::FunctionCache::open(m, "early", || level as u8 | info.size << 4);
     let inputs: Vec<Mutex<Option<Function>>> = m.bodies.iter_mut().map(|b| Mutex::new(b.take())).collect();
     let done: Vec<OnceLock<Done>> = (0..nf).map(|_| OnceLock::new()).collect();
 
@@ -1624,7 +1650,9 @@ fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, ski
         }
         let looped = in_loop.get(b.index()).copied().unwrap_or(false);
         let pick = f.block_insts(b).iter().enumerate().find_map(|(pos, &i)| match *f.inst(i) {
-            InstData::Call { callee, .. } => body_of(callee, looped).map(|body| (pos, i, body)),
+            InstData::Call { callee, args } => {
+                body_of(callee, looped).filter(|body| call_matches_signature(f, i, args, &body.sig)).map(|body| (pos, i, body))
+            }
             _ => None,
         });
         let Some((pos, call, body)) = pick else { continue };
@@ -1714,6 +1742,25 @@ pub fn devirtualize(f: &mut Function, decls: &ModuleDecls) {
 /// there is that much less often, what it costs in size is the same.
 const RARE_SHIFT: u32 = 3;
 const O2_THRESHOLD: usize = 45;
+/// Under `-Copt-level=s` and `z`, a callee with at most this many call
+/// sites keeps the O2 threshold: two copies of a body hardly cost more
+/// than the function, and taking it is what lets the callers' constants
+/// and unused results delete paths (a `cdylib` whose exports parse a few
+/// numbers: 4,926 bytes of wasm32 with this, 27,185 without, the parsing
+/// helpers out of line keeping `fmt` and the allocator alive).
+const SIZE_FEW_SITES: u32 = 2;
+/// The O2 threshold under [`InlinePolicy::Size`] (`-Copt-level=s`), for
+/// callees with more than [`SIZE_FEW_SITES`] call sites.
+const SIZE_THRESHOLD: usize = 20;
+/// The O2 threshold under [`InlinePolicy::MinSize`] (`-Copt-level=z`), for
+/// callees with more than [`SIZE_FEW_SITES`] call sites. Measured on
+/// wasm32-wasip1 (code section), with `SIZE_FEW_SITES` at 2: the 17
+/// programs of `tests/run_wasm.sh` total 1,170,964 bytes at the O2
+/// threshold, 1,161,838 at 6, 1,163,265 at 10, 1,169,679 at 14; a
+/// serde_json program linked whole (`lto = true`) has 148,604 at the O2
+/// threshold, 134,226 at 6 and 135,782 at 10 (4 sites at 10: 1,164,282 and
+/// 140,223).
+const MIN_SIZE_THRESHOLD: usize = 6;
 
 /// The blocks of `f` that run in at most one call of `f` out of
 /// `1 << RARE_SHIFT`, by a static estimate: every `switch` (a `match` on
@@ -1896,6 +1943,19 @@ fn inline_body_eligible(d: &FuncDecl, body: &Function) -> bool {
     d.inline != InlineHint::Never && body.sig.variadic_from.is_none() && body.sig == d.sig && body.entry_block().is_some()
 }
 
+/// Whether the call `i` passes what `sig` takes and expects what it
+/// returns. Not always so: on wasm32 the helper calls that lower 128-bit
+/// division name `__udivti3(i128, i128) -> i128`, which compiler_builtins
+/// defines with the C ABI's `sret` pointer instead (the linker matches the
+/// two; a copy of the body would read parameters the call does not pass).
+fn call_matches_signature(f: &Function, i: Inst, args: ValueList, sig: &Signature) -> bool {
+    let args = f.list(args);
+    args.len() == sig.params.len()
+        && args.iter().zip(&sig.params).all(|(&a, p)| f.value_type(a) == p.ty)
+        && f.inst_results(i).count() == sig.returns.len()
+        && f.inst_results(i).zip(&sig.returns).all(|(r, p)| f.value_type(r) == p.ty)
+}
+
 /// Common eligibility for full inlining and every partial plan.
 fn inline_candidate<'a>(
     caller: FuncId,
@@ -1951,6 +2011,9 @@ fn should_inline(
     let base = match level {
         OptLevel::O0 => return None,
         OptLevel::O1 => 6,
+        OptLevel::O2 if info.size > 0 && info.call_sites[callee.index()] <= SIZE_FEW_SITES => O2_THRESHOLD,
+        OptLevel::O2 if info.size >= 2 => MIN_SIZE_THRESHOLD,
+        OptLevel::O2 if info.size == 1 => SIZE_THRESHOLD,
         OptLevel::O2 => O2_THRESHOLD,
         // Cold and large callers still use the separate limits below.
         OptLevel::O3 if info.call_sites[callee.index()] > if info.few_limit { O3_FEW_SITES } else { O3_FEW_SITES_WIDE } => O3_THRESHOLD,
@@ -1969,6 +2032,7 @@ fn should_inline(
         && info.call_sites[callee.index()] == 1
         && !info.addr_taken.contains(callee.index());
     let mut threshold = base;
+    let min_size = info.size >= 2;
     if d.inline == InlineHint::Hint {
         if nonhot_few_caller && loop_depth == 0 && crate::options().inline_threshold.is_none() {
             threshold = (threshold * 2).min(O3_NONHOT_HINT_CAP);
@@ -1983,12 +2047,14 @@ fn should_inline(
         });
     }
     if loop_depth > 0 {
-        threshold += threshold / 2;
+        if !min_size {
+            threshold += threshold / 2;
+        }
     } else if d.drop_glue && !single_site {
         threshold = threshold.min(GLUE_THRESHOLD);
     }
     threshold += 4 * nconst_args;
-    if dropped {
+    if dropped && info.size == 0 {
         threshold = threshold.max(DROPPED_RESULT_THRESHOLD);
     }
     if cd.fits(threshold) && !pruned_only {
@@ -2825,6 +2891,9 @@ fn inline_into(
                 let lvl_depth = depth.get(b.index()).copied().unwrap_or(0);
                 let d = decls.func(callee);
                 let Some(candidate) = inline_candidate(fid, callee, d, info, done, lvl_depth) else { continue };
+                if !call_matches_signature(f, i, args, &candidate.body.sig) {
+                    continue;
+                }
                 let nconst = f.list(args).iter().filter(|&&a| f.value_inst_data(a).is_some_and(|d| matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::SymbolAddr { .. } | InstData::StackAddr { .. }))).count();
                 let consts: SmallVec<[(usize, u128); 2]> =
                     f.list(args).iter().enumerate().filter_map(|(k, &a)| Some((k, f.iconst_value(f.resolve(a))? as u128))).collect();
@@ -3850,6 +3919,93 @@ mod tests {
     use forge_ir::{parse::parse_module, verify::verify_module};
 
     use super::*;
+
+    /// On wasm32, 128-bit division lowers to `__udivti3(i128, i128) -> i128`
+    /// while compiler_builtins defines it with an `sret` pointer: the call
+    /// stays (the linker matches the two), and the inliner does not read
+    /// parameters it is not passed.
+    #[test]
+    fn a_call_that_does_not_match_the_body_signature_is_not_inlined() {
+        let mut m = parse_module(r#"
+func @div(i64, i64) -> i64 local {
+block0(a: i64, b: i64):
+  q = udiv a, b
+  return q
+}
+func @caller(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  r = call @div(a, b)
+  return r
+}
+"#).unwrap();
+        // The definition that replaced the declaration the call was made for.
+        let mut def = parse_module(r#"
+func @div(i32 sret, i64, i64) local {
+block0(p: i32, a: i64, b: i64):
+  q = udiv a, b
+  store q, p
+  return
+}
+"#).unwrap();
+        let div = m.decls.func_by_name("div").unwrap();
+        let def_id = def.decls.func_by_name("div").unwrap();
+        m.decls.funcs[div.index()].sig = def.decls.func(def_id).sig.clone();
+        m.bodies[div.index()] = def.bodies[def_id.index()].take();
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let mut copy = m.clone();
+            optimize_module_staged(&mut copy, level, None, false, InlinePolicy::Default);
+            let caller = copy.decls.func_by_name("caller").unwrap();
+            let text = forge_ir::print::function_to_string(copy.body(caller).unwrap(), Some(&copy.decls));
+            assert!(text.contains("call @div"), "{text}");
+        }
+        optimize_module_staged(&mut m, OptLevel::O2, None, false, InlinePolicy::MinSize);
+    }
+
+    /// `-Copt-level=z` copies a body of a few instructions that `-O2` takes
+    /// into each of its callers; one call site still moves the body.
+    #[test]
+    fn min_size_keeps_a_shared_mid_size_body_out_of_line() {
+        let mut body = String::new();
+        for i in 0..24 {
+            let _ = writeln!(body, "  x{} = imul x{i}, x{i}", i + 1);
+        }
+        let src = format!(r#"
+func @mid(i64) -> i64 local {{
+block0(x0: i64):
+{body}  return x24
+}}
+func @once(i64) -> i64 local {{
+block0(x0: i64):
+{body}  return x24
+}}
+func @a(i64) -> i64 export {{
+block0(v: i64):
+  r = call @mid(v)
+  s = call @once(r)
+  return s
+}}
+func @b(i64) -> i64 export {{
+block0(v: i64):
+  r = call @mid(v)
+  return r
+}}
+func @c(i64) -> i64 export {{
+block0(v: i64):
+  r = call @mid(v)
+  return r
+}}
+"#);
+        let calls = |policy: InlinePolicy| {
+            let mut m = parse_module(&src).unwrap();
+            verify_module(&m).unwrap();
+            optimize_module_staged(&mut m, OptLevel::O2, None, false, policy);
+            let a = m.decls.func_by_name("a").unwrap();
+            let text = forge_ir::print::function_to_string(m.body(a).unwrap(), Some(&m.decls));
+            (text.contains("call @mid"), text.contains("call @once"))
+        };
+        assert_eq!(calls(InlinePolicy::Default), (false, false));
+        assert_eq!(calls(InlinePolicy::MinSize), (true, false));
+    }
 
     #[test]
     fn inline_call_uses_the_resolved_callee_return_value() {

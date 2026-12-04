@@ -204,6 +204,18 @@ fn opt_level(tcx: TyCtxt<'_>) -> crate::backend::OptLevel {
     }
 }
 
+/// `-Copt-level=s` and `z` run the O2 pipeline with the inlining limits
+/// of [`crate::backend::InlinePolicy::Size`] and `MinSize`
+/// (`FORGE_OPT` set: the level it names, for speed).
+fn size_policy(tcx: TyCtxt<'_>) -> crate::backend::InlinePolicy {
+    match tcx.sess.opts.optimize {
+        _ if std::env::var_os("FORGE_OPT").is_some() => crate::backend::InlinePolicy::Default,
+        OptLevel::Size => crate::backend::InlinePolicy::Size,
+        OptLevel::SizeMin => crate::backend::InlinePolicy::MinSize,
+        _ => crate::backend::InlinePolicy::Default,
+    }
+}
+
 fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
     crate::backend::CompileOptions {
         triple: rustc_codegen_ssa::back::versioned_llvm_target(tcx.sess).into_owned(),
@@ -214,7 +226,7 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         function_sections: tcx.sess.opts.unstable_opts.function_sections.unwrap_or(tcx.sess.target.function_sections),
         import_redirects: allocator_redirects(tcx),
         private_statics: Vec::new(),
-        inline_policy: crate::backend::InlinePolicy::Default,
+        inline_policy: size_policy(tcx),
         system_alloc: system_alloc(tcx),
     }
 }
@@ -481,7 +493,7 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
         exports.key_into(&mut k);
     }
     let o = &module.opts;
-    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc)).as_bytes());
+    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy)).as_bytes());
     for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {
         k.field(&(list.len() as u64).to_le_bytes());
         for n in list {
@@ -501,6 +513,11 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
 /// The dependencies' modules the whole-program step linked into this
 /// crate's object: their code needs nothing from the rlibs.
 static MERGED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// The modules (`.forge-lto` paths) of [`MERGED`].
+pub(crate) fn merged() -> Vec<PathBuf> {
+    MERGED.lock().unwrap().clone()
+}
 
 /// What [`deferred_objects`] needs, found while the `TyCtxt` is there.
 static DEFERRED: std::sync::Mutex<Option<(Vec<(String, PathBuf)>, crate::backend::CompileOptions)>> = std::sync::Mutex::new(None);
@@ -637,7 +654,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 .chain(exports.iter().flat_map(|e| e.names()).map(String::as_str));
             let (loaded, actual_key) = match crate::lto::take_or_read(&paths, &mut own) {
                 Ok(loaded) => loaded,
-                Err(e) if crate::lto::auto() => {
+                Err(e) if crate::lto::lenient() => {
                     if crate::env_flag("FORGE_TIME") {
                         eprintln!("[forge] {name}: no whole-program step: {e}");
                     }
@@ -773,6 +790,75 @@ fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
     cmd
 }
 
+/// The CGUs of the crate linked into one module (rustc's local ThinLTO,
+/// `-C lto`), named after the first CGU in name order.
+fn link_cgus(dcx: rustc_errors::DiagCtxtHandle<'_>, modules: Vec<(String, ForgeModule)>) -> (String, ForgeModule) {
+    let t0 = Instant::now();
+    let mut parts = Vec::new();
+    let mut opts = None;
+    let mut dump_ir = false;
+    let mut private = FxHashSet::default();
+    let mut asm_syms: Vec<String> = Vec::new();
+    let mut lto = &crate::lto::Role::None;
+    let mut lto_private: Vec<String> = Vec::new();
+    let mut assembly_linker = None;
+    for (name, m) in modules {
+        opts.get_or_insert(m.opts);
+        assembly_linker = assembly_linker.or(m.assembly_linker);
+        dump_ir |= m.dump_ir;
+        private.extend(m.crate_private);
+        asm_syms.extend(m.asm_syms);
+        if !matches!(m.lto, crate::lto::Role::None) {
+            lto = m.lto;
+        }
+        lto_private.extend(m.lto_private);
+        parts.push((name, m.module, m.asm));
+    }
+    // The CGUs arrive in the order their codegen finished: merge them
+    // in name order, so that the module (function numbering, hence
+    // every tie the optimizer breaks by index) does not depend on
+    // thread timing. Nor do the lists of names written next to the
+    // module in the whole-program mode.
+    parts.sort_by(|a, b| a.0.cmp(&b.0));
+    lto_private.sort();
+    asm_syms.sort();
+    let asm: Vec<(String, String)> = parts.iter_mut().flat_map(|p| std::mem::take(&mut p.2)).collect();
+    let (mut names, parts): (Vec<_>, Vec<_>) = parts.into_iter().map(|p| (p.0, p.1)).unzip();
+    let mut module = crate::backend::ir::try_merge_modules(parts).unwrap_or_else(|err| dcx.fatal(err));
+    // Each CGU brought its own copy of the constants it mentions.
+    if !crate::env_flag("FORGE_NO_CONST_MERGE") {
+        crate::backend::ir::merge_identical_consts(&mut module);
+    }
+    // Every CGU of the crate is in the module: what only they could
+    // reference is local now (dead once inlined everywhere, and free to
+    // change its calling convention).
+    if !crate::env_flag("FORGE_NO_INTERNALIZE") {
+        for (i, d) in module.decls.funcs.iter_mut().enumerate() {
+            if d.linkage == crate::backend::ir::Linkage::Hidden
+                && module.bodies.get(i).is_some_and(|b| b.is_some())
+                && private.contains(&d.name)
+                && asm_syms.binary_search(&d.name).is_err()
+            {
+                d.linkage = crate::backend::ir::Linkage::Local;
+            }
+        }
+    }
+    let mut opts = opts.expect("no modules");
+    opts.threads = 0;
+    if crate::env_flag("FORGE_TIME") {
+        eprintln!("[forge] linked {} CGUs into one module in {:?}", names.len(), t0.elapsed());
+    }
+    let mut fm = ForgeModule::new(module, opts);
+    fm.dump_ir = dump_ir;
+    fm.asm = asm;
+    fm.asm_syms = asm_syms;
+    fm.assembly_linker = assembly_linker;
+    fm.lto = lto;
+    fm.lto_private = lto_private;
+    fm.whole_crate = true;
+    (names.swap_remove(0), fm)
+}
+
 #[test]
 fn msvc_assembly_uses_a_targeted_clang_driver() {
     let triple = "x86_64-pc-windows-msvc";
@@ -888,6 +974,9 @@ fn finish_assembly(
 /// copy the bodies they share, which makes a large unwinding program much
 /// larger for hardly any speed. Only where this is measured: AArch64 macOS.
 fn inline_policy(module: &ForgeModule) -> crate::backend::InlinePolicy {
+    if matches!(module.opts.inline_policy, crate::backend::InlinePolicy::Size | crate::backend::InlinePolicy::MinSize) {
+        return module.opts.inline_policy;
+    }
     let decls = &module.module.decls;
     let triple = &module.opts.triple;
     let measured = (triple.starts_with("arm64") || triple.starts_with("aarch64")) && triple.contains("-apple-macosx");
@@ -1105,16 +1194,29 @@ impl WriteBackendMethods for ForgeDriver {
         Arc::new(|_, _| ())
     }
 
+    /// `-C lto=fat` (cargo's `lto = true`): every CGU of the crate, and its
+    /// allocator shim, in one module, which the whole-program step (see
+    /// `crate::lto`) links with its dependencies' Forge IR. What has none
+    /// is linked from its rlib (`crate::lto::relink_upstream_objects`).
     fn optimize_and_codegen_fat_lto(
-        _sess: &Session,
-        _cgcx: &CodegenContext,
-        _shared_emitter: &SharedEmitter,
+        sess: &Session,
+        cgcx: &CodegenContext,
+        shared_emitter: &SharedEmitter,
         _tm_factory: TargetMachineFactoryFn<Self>,
         _exported_symbols_for_lto: &[String],
         _each_linked_rlib_for_lto: &[PathBuf],
-        _modules: Vec<FatLtoInput<Self>>,
+        modules: Vec<FatLtoInput<Self>>,
     ) -> CompiledModule {
-        unreachable!()
+        let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
+        let dcx = dcx.handle();
+        let _timer = sess.prof.generic_activity("forge_link_cgus");
+        let inputs = modules.into_iter().map(|input| match input {
+            FatLtoInput::InMemory(m) => (m.name, m.module_llvm),
+            FatLtoInput::Serialized { .. } => dcx.fatal("rustc_codegen_forge: cached LTO modules are not supported"),
+        }).collect();
+        let (name, module) = link_cgus(dcx, inputs);
+        emit_module(&cgcx.output_filenames, cgcx.save_temps, &sess.prof, module, ModuleKind::Regular, name)
+            .unwrap_or_else(|err| dcx.fatal(err))
     }
 
     fn run_thin_lto(
@@ -1127,75 +1229,15 @@ impl WriteBackendMethods for ForgeDriver {
         modules: Vec<ThinLtoInput<Self>>,
     ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>) {
         let _timer = prof.generic_activity("forge_link_cgus");
-        let t0 = Instant::now();
-        let mut parts = Vec::new();
-        let mut opts = None;
-        let mut dump_ir = false;
-        let mut private = FxHashSet::default();
-        let mut asm_syms: Vec<String> = Vec::new();
-        let mut lto = &crate::lto::Role::None;
-        let mut lto_private: Vec<String> = Vec::new();
-        let mut assembly_linker = None;
-        for input in modules {
+        let inputs = modules.into_iter().map(|input| {
             let ThinLtoInput::Red { name, buffer: SerializedModule::Local(buf) } = input else {
                 dcx.fatal("rustc_codegen_forge: cached LTO modules are not supported");
             };
-            let m = buf.0.into_inner().unwrap().expect("module taken twice");
-            opts.get_or_insert(m.opts);
-            assembly_linker = assembly_linker.or(m.assembly_linker);
-            dump_ir |= m.dump_ir;
-            private.extend(m.crate_private);
-            asm_syms.extend(m.asm_syms);
-            if !matches!(m.lto, crate::lto::Role::None) {
-                lto = m.lto;
-            }
-            lto_private.extend(m.lto_private);
-            parts.push((name, m.module, m.asm));
-        }
-        // The CGUs arrive in the order their codegen finished: merge them
-        // in name order, so that the module (function numbering, hence
-        // every tie the optimizer breaks by index) does not depend on
-        // thread timing. Nor do the lists of names written next to the
-        // module in the whole-program mode.
-        parts.sort_by(|a, b| a.0.cmp(&b.0));
-        lto_private.sort();
-        asm_syms.sort();
-        let asm: Vec<(String, String)> = parts.iter_mut().flat_map(|p| std::mem::take(&mut p.2)).collect();
-        let (mut names, parts): (Vec<_>, Vec<_>) = parts.into_iter().map(|p| (p.0, p.1)).unzip();
-        let mut module = crate::backend::ir::try_merge_modules(parts).unwrap_or_else(|err| dcx.fatal(err));
-        // Each CGU brought its own copy of the constants it mentions.
-        if !crate::env_flag("FORGE_NO_CONST_MERGE") {
-            crate::backend::ir::merge_identical_consts(&mut module);
-        }
-        // Every CGU of the crate is in the module: what only they could
-        // reference is local now (dead once inlined everywhere, and free to
-        // change its calling convention).
-        if !crate::env_flag("FORGE_NO_INTERNALIZE") {
-            for (i, d) in module.decls.funcs.iter_mut().enumerate() {
-                if d.linkage == crate::backend::ir::Linkage::Hidden
-                    && module.bodies.get(i).is_some_and(|b| b.is_some())
-                    && private.contains(&d.name)
-                    && asm_syms.binary_search(&d.name).is_err()
-                {
-                    d.linkage = crate::backend::ir::Linkage::Local;
-                }
-            }
-        }
-        let mut opts = opts.expect("no modules");
-        opts.threads = 0;
-        if crate::env_flag("FORGE_TIME") {
-            eprintln!("[forge] linked {} CGUs into one module in {:?}", names.len(), t0.elapsed());
-        }
-        let mut fm = ForgeModule::new(module, opts);
-        fm.dump_ir = dump_ir;
-        fm.asm = asm;
-        fm.asm_syms = asm_syms;
-        fm.assembly_linker = assembly_linker;
-        fm.lto = lto;
-        fm.lto_private = lto_private;
-        fm.whole_crate = true;
+            (name, buf.0.into_inner().unwrap().expect("module taken twice"))
+        }).collect();
+        let (name, fm) = link_cgus(dcx, inputs);
         let merged = ForgeBuffer(std::sync::Mutex::new(Some(fm)));
-        let name = std::ffi::CString::new(names.swap_remove(0)).unwrap();
+        let name = std::ffi::CString::new(name).unwrap();
         let shared = Arc::new(ThinShared { data: (), modules: vec![SerializedModule::Local(merged)], module_names: vec![name] });
         (vec![ThinModule { shared, idx: 0 }], vec![])
     }

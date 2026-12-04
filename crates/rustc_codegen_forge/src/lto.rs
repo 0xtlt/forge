@@ -28,6 +28,18 @@
 //!   the walk that selects bodies, and are never made local; every other
 //!   function only Rust code references is.
 //!
+//! * A WebAssembly `cdylib` does what an executable does, under the
+//!   contract of its exports (`#[no_mangle]`, `#[export_name]`, what its
+//!   dependencies export): those names stay roots and keep their linkage.
+//!
+//! * `-C lto` (cargo's `lto = true`, "fat" or "thin") turns the mode on for
+//!   the crate that links, as `FORGE_LTO=1` does, but quietly falls back
+//!   like `FORGE_LTO=auto`; cargo builds its dependencies with
+//!   `-C linker-plugin-lto`, which makes a library write its module (its
+//!   CGUs then become one, see `partition_mono_items`). rustc links no Rust
+//!   object of an rlib under `-C lto`: the ones whose code the step did not
+//!   merge are linked again from their rlibs ([`relink_upstream_objects`]).
+//!
 //! Crates without such a file (the prebuilt std, LLVM-compiled crates) are
 //! boundaries. A boundary that is not from the sysroot could reference a
 //! dependency's function the module made local, and pull that dependency's
@@ -117,6 +129,32 @@ pub(crate) fn enabled() -> bool {
     crate::env_flag("FORGE_LTO")
 }
 
+/// `-C lto` (`yes`, `fat`, `thin`): what cargo passes the crate that links
+/// for a profile with `lto = true`, "fat" or "thin". The whole-program
+/// mode is on for it, as with `FORGE_LTO=1`, but a dependency without
+/// Forge IR only means building without the step (as `FORGE_LTO=auto`).
+pub(crate) fn cli_requested(sess: &rustc_session::Session) -> bool {
+    use rustc_session::config::LtoCli;
+    matches!(sess.opts.cg.lto, LtoCli::Yes | LtoCli::Fat | LtoCli::NoParam | LtoCli::Thin)
+}
+
+/// Whether a library writes its module for a dependent that asked for LTO:
+/// cargo builds the dependencies of a `lto = true` profile with
+/// `-C linker-plugin-lto` (only for that dependent) or with bitcode
+/// embedded (for it and others), and every other one with
+/// `-C embed-bitcode=no`.
+fn bitcode_requested(sess: &rustc_session::Session) -> bool {
+    sess.opts.cg.linker_plugin_lto.enabled()
+        || (sess.opts.cg.embed_bitcode && std::env::var_os("CARGO_CRATE_NAME").is_some())
+}
+
+/// A module the step cannot use leaves the crate to be built the usual
+/// way, without a word: under `forge`'s automatic mode and under `-C lto`
+/// (`FORGE_LTO=1` asks for the step by name and fails instead).
+pub(crate) fn lenient() -> bool {
+    auto() || !enabled()
+}
+
 /// `FORGE_DYLIB_LTO=1`: a Rust `dylib` (with `FORGE_LTO` on) links the
 /// modules of the crates it links statically, like an executable, under
 /// its export contract ([`Exports`]).
@@ -124,10 +162,10 @@ pub(crate) fn dylib_enabled() -> bool {
     crate::env_flag("FORGE_DYLIB_LTO")
 }
 
-/// The export contract of this `dylib` (see [`Exports`]).
-fn dylib_exports(tcx: TyCtxt<'_>) -> Exports {
+/// The export contract of this `dylib` or `cdylib` (see [`Exports`]).
+fn dylib_exports(tcx: TyCtxt<'_>, crate_type: CrateType) -> Exports {
     let info = rustc_codegen_ssa::CrateInfo::new(tcx, tcx.sess.target.cpu.to_string());
-    let listed = info.exported_symbols.get(&CrateType::Dylib).into_iter().flatten();
+    let listed = info.exported_symbols.get(&crate_type).into_iter().flatten();
     let names = listed.flat_map(|e| std::iter::once(e.name.clone()).chain(e.link_name.clone()));
     // (Listed already, outside wasm: the metadata section must survive.)
     let metadata = rustc_middle::middle::exported_symbols::metadata_symbol_name(tcx);
@@ -149,6 +187,7 @@ fn auto_target(target: &rustc_target::spec::Target) -> bool {
     use rustc_target::spec::{Arch, Env, Os};
     deferred_target(target)
         || (matches!(target.os, Os::Linux) && matches!(target.env, Env::Gnu | Env::Musl) && matches!(target.arch, Arch::AArch64 | Arch::X86_64))
+        || target.arch == Arch::Wasm32
 }
 
 /// Targets where the frontend can also defer native rlib code generation.
@@ -177,7 +216,8 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
             let _ = std::fs::remove_file(sidecar(&p));
         }
     }
-    if !enabled() || tcx.sess.opts.optimize == rustc_session::config::OptLevel::No || tcx.sess.opts.incremental.is_some() {
+    let asked = enabled() || cli_requested(tcx.sess) || (library && bitcode_requested(tcx.sess));
+    if !asked || tcx.sess.opts.optimize == rustc_session::config::OptLevel::No || tcx.sess.opts.incremental.is_some() {
         return Role::None;
     }
     if auto() && !auto_target(&tcx.sess.target) {
@@ -201,10 +241,13 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         };
     }
     let dylib = types == [CrateType::Dylib] && dylib_enabled();
-    if !dylib && (types != [CrateType::Executable] || (auto() && tcx.sess.opts.test)) {
+    // A WebAssembly `cdylib` (a module whose exports JavaScript or a host
+    // calls) is a whole program under the contract of its exports.
+    let cdylib = types == [CrateType::Cdylib] && tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32;
+    if !dylib && !cdylib && (types != [CrateType::Executable] || (auto() && tcx.sess.opts.test)) {
         return Role::None;
     }
-    let crate_type = if dylib { CrateType::Dylib } else { CrateType::Executable };
+    let crate_type = if dylib { CrateType::Dylib } else if cdylib { CrateType::Cdylib } else { CrateType::Executable };
     use rustc_middle::middle::dependency_format::Linkage;
     let formats = tcx.dependency_formats(());
     let Some(list) = formats.get(&crate_type) else { return Role::None };
@@ -231,10 +274,10 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     }
     deps.sort();
     if deps.is_empty() { return Role::None; }
-    if dylib {
+    if dylib || cdylib {
         // Statics keep their linkage: the export contract names data too,
         // and a dylib's import cells are not this step's to fold.
-        return Role::Link { paths: deps, localize_statics: false, exports: Some(dylib_exports(tcx)) };
+        return Role::Link { paths: deps, localize_statics: false, exports: Some(dylib_exports(tcx, crate_type)) };
     }
     let localize_statics = crate::is_win64(&tcx.sess.target)
         && tcx.sess.opts.debuginfo == rustc_session::config::DebugInfo::None
@@ -431,7 +474,7 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
     let mut key = Key::new();
     key.field(scan.raw_bytes());
     key.field(base.triple.as_bytes());
-    key.field(&[base.verify as u8, base.function_sections as u8]);
+    key.field(&[base.verify as u8, base.function_sections as u8, base.inline_policy as u8]);
     // The configuration includes the plugin identity and backend flags.
     // Outside the Forge driver no such identity is available.
     if let Some(id) = config {
@@ -495,7 +538,7 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
 }
 
 fn note(tcx: TyCtxt<'_>, why: &str) -> Role {
-    if auto() {
+    if lenient() {
         return Role::None;
     }
     tcx.sess.dcx().warn(format!("FORGE_LTO: {why}: building without the whole-program step"));
@@ -2021,4 +2064,63 @@ fn a_rust_dylib_links_its_rlibs_end_to_end() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
     assert!(stdout.contains("all passed"), "{stdout}");
+}
+
+/// Under `-C lto` (fat, or thin without `-C linker-plugin-lto`) rustc links
+/// none of the Rust objects of the rlibs: it expects the crate's own
+/// object to hold the whole program. Forge's holds what the whole-program
+/// step merged (the crates whose modules it read); the others (the
+/// prebuilt std, a crate without Forge IR, or all of them when the step
+/// did not run) are linked from their rlibs as usual, after the crate's
+/// objects. A GNU-style ELF linker reads them as a group: rustc's object
+/// that breaks the cycles inside std is not made under LTO either.
+pub(crate) fn relink_upstream_objects(sess: &rustc_session::Session, info: &mut rustc_codegen_ssa::CrateInfo) {
+    use rustc_middle::middle::dependency_format::Linkage;
+    use rustc_session::config::Lto;
+    use rustc_structures::NativeLibKind;
+    let lto = sess.lto();
+    let dropped = lto == Lto::Fat || (lto == Lto::Thin && !sess.opts.cg.linker_plugin_lto.enabled());
+    if !dropped {
+        return;
+    }
+    let merged = crate::driver::merged();
+    let mut rlibs: Vec<PathBuf> = Vec::new();
+    for ty in info.crate_types.iter().filter(|t| **t != CrateType::Rlib) {
+        let Some(list) = info.dependency_formats.get(ty) else { continue };
+        for &cnum in &info.used_crates {
+            if list.get(cnum) != Some(&Linkage::Static)
+                || info.compiler_builtins == Some(cnum)
+                || info.is_no_builtins.contains(&cnum)
+            {
+                // (rustc links those itself, LTO or not.)
+                continue;
+            }
+            let Some(rlib) = info.used_crate_source.get(&cnum).and_then(|s| s.rlib.clone()) else { continue };
+            if merged.contains(&sidecar(&rlib)) || rlibs.contains(&rlib) {
+                continue;
+            }
+            rlibs.push(rlib);
+        }
+    }
+    if rlibs.is_empty() {
+        return;
+    }
+    let target = &sess.target;
+    let group = target.binary_format == rustc_target::spec::BinaryFormat::Elf && target.arch != rustc_target::spec::Arch::Wasm32;
+    let arg = |a: &str| rustc_codegen_ssa::NativeLib {
+        kind: NativeLibKind::LinkArg,
+        name: rustc_span::Symbol::intern(a),
+        cfg: None,
+        verbatim: false,
+        dll_imports: Vec::new(),
+    };
+    if group {
+        info.used_libraries.push(arg("--start-group"));
+    }
+    for rlib in &rlibs {
+        info.used_libraries.push(arg(&rlib.to_string_lossy()));
+    }
+    if group {
+        info.used_libraries.push(arg("--end-group"));
+    }
 }

@@ -85,11 +85,17 @@ impl CodegenBackend for ForgeCodegenBackend {
 
     fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {
         use rustc_session::config::LtoCli;
+        // `-C lto` (cargo's `lto = true`, "fat", "thin") is Forge's
+        // whole-program mode (see `lto`): the crate that links reads the
+        // Forge IR its dependencies wrote next to their rlibs (cargo builds
+        // them with `-C linker-plugin-lto`) and links what has none (the
+        // prebuilt std) from its rlib.
         match (sess.target.requires_lto, sess.early_lto()) {
-            (true, _) | (false, LtoCli::Yes | LtoCli::Fat | LtoCli::NoParam | LtoCli::Thin) => {
-                sess.dcx().fatal("LTO is not supported by rustc_codegen_forge")
+            (true, _) => sess.dcx().fatal("rustc_codegen_forge does not support targets that require LTO"),
+            (false, LtoCli::Yes | LtoCli::Fat | LtoCli::NoParam | LtoCli::Thin) if sess.opts.incremental.is_some() => {
+                sess.dcx().fatal("rustc_codegen_forge: `-C lto` needs a non-incremental build (set `incremental = false` in the profile)")
             }
-            (false, LtoCli::Unspecified | LtoCli::No) => {}
+            (false, _) => {}
         }
         // Refuse targets Forge has no ABI / object format for before any
         // code is generated.
@@ -180,6 +186,11 @@ impl CodegenBackend for ForgeCodegenBackend {
         mnemonic == "ret"
     }
 
+    fn provide(&self, providers: &mut rustc_middle::util::Providers) {
+        let _ = DEFAULT_PARTITION.set(providers.queries.collect_and_partition_mono_items);
+        providers.queries.collect_and_partition_mono_items = partition_mono_items;
+    }
+
     fn target_cpu(&self, sess: &Session) -> String {
         match sess.opts.cg.target_cpu {
             Some(ref name) => name,
@@ -251,6 +262,7 @@ impl CodegenBackend for ForgeCodegenBackend {
     ) {
         let link_started = timings::enabled().then(|| (crate_info.local_crate_name.to_string(), timings::now_us()));
         hide_rust_symbols_of_executable(sess, &mut crate_info);
+        lto::relink_upstream_objects(sess, &mut crate_info);
         let strip_list = strip_local_labels(sess, &mut crate_info, &compiled_modules, outputs);
         #[cfg(forge_sectioned_std)]
         let _sectioned = windows_std_archive(sess, &mut crate_info);
@@ -611,4 +623,33 @@ pub(crate) fn env_flag(name: &str) -> bool {
 #[allow(dead_code)]
 pub(crate) fn sym_name(s: Symbol) -> String {
     s.as_str().to_string()
+}
+
+type PartitionFn = for<'tcx> fn(TyCtxt<'tcx>, ()) -> rustc_middle::mono::MonoItemPartitions<'tcx>;
+
+/// rustc's `collect_and_partition_mono_items`.
+static DEFAULT_PARTITION: std::sync::OnceLock<PartitionFn> = std::sync::OnceLock::new();
+
+/// rustc's partitioning, except for a library that writes its module for
+/// the whole-program mode (see `lto`) while rustc will not link its CGUs
+/// into one (`-C linker-plugin-lto`, what cargo passes the dependencies of
+/// a `lto = true` profile): its CGUs become one, so that the module holds
+/// the whole crate (and is optimized as one, as without the flag).
+fn partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> rustc_middle::mono::MonoItemPartitions<'_> {
+    use rustc_middle::mono::{CodegenUnit, MonoItemPartitions};
+    let parts = DEFAULT_PARTITION.get().expect("rustc's partitioning")(tcx, ());
+    let sess = tcx.sess;
+    if parts.codegen_units.len() <= 1
+        || !sess.opts.cg.linker_plugin_lto.enabled()
+        || !matches!(driver::lto_role(tcx), lto::Role::Write(_))
+    {
+        return parts;
+    }
+    let mut one = CodegenUnit::new(parts.codegen_units[0].name());
+    for cgu in parts.codegen_units {
+        one.items_mut().extend(cgu.items().iter().map(|(k, v)| (*k, *v)));
+    }
+    one.compute_size_estimate();
+    one.make_primary();
+    MonoItemPartitions { codegen_units: tcx.arena.alloc_from_iter([one]), all_mono_items: parts.all_mono_items }
 }
