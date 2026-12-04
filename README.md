@@ -60,6 +60,9 @@ of their operands; empty or `0` keeps it on, see `fold_ord_params` in
 `FORGE_NO_DEVIRT=1` (a vtable or a function pointer known only through a
 join, a helper's parameter or a function's result stays an indirect call,
 see `crates/forge-opt/README.md`),
+`FORGE_NO_ARGFACTS=1` (a pointer parameter of a local function that every
+caller hands a private stack slot is no longer made `noalias` and
+dereferenceable, see `crates/forge-opt/src/argfacts.rs`),
 `FORGE_NO_ICF=1` (no folding of identical functions and constants in the
 object writer), `FORGE_NO_PARAM_MERGE=1` (local functions that differ only
 in a few constants or symbol addresses no longer share one body taking them

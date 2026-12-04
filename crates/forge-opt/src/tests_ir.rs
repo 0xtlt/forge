@@ -12358,3 +12358,59 @@ block0(v0: i64):
     assert_has(&t, "band");
     assert_has(&t, "ishl");
 }
+
+/// `callback` hands `each` the address of its closure's environment, a
+/// slot holding `&mut acc`. The environment is the caller's own: `each`'s
+/// param becomes `noalias` and dereferenceable (`argfacts`), so the store
+/// to `acc` cannot change it; its load leaves the loop, the loop is
+/// rotated, and `acc` lives in a register until the loop leaves.
+#[test]
+fn a_closure_accumulator_behind_its_private_environment_leaves_the_loop() {
+    let src = r#"
+func @each(i64, i64) local noinline {
+block0(v0: i64, v1: i64):
+  v3 = iconst.i64 0
+  jump block1(v3)
+block1(v4: i64):
+  v5 = icmp ugt v0, v4
+  brif v5, block2, block3
+block2:
+  v6 = iconst.i64 1
+  v7 = iadd v4, v6
+  v8 = load.i64 notrap v1
+  v9 = load.i64 notrap v8
+  v10 = iconst.i64 3
+  v11 = rotl v9, v10
+  v12 = iconst.i64 -7046029254386353131
+  v13 = imul v4, v12
+  v14 = bxor v11, v13
+  store notrap v14, v8
+  jump block1(v7)
+block3:
+  return
+}
+func @callback(i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = stack_addr ss0
+  store notrap stack v1, v2
+  v3 = stack_addr ss1
+  store notrap stack v2, v3
+  call @each(v0, v3)
+  v5 = load.i64 notrap stack v2
+  return v5
+}
+"#;
+    for level in [OptLevel::O2, OptLevel::O3] {
+        let m = opt(src, level, &[("callback", vec![Val::i64(5)]), ("callback", vec![Val::i64(0)]), ("callback", vec![Val::i64(1)])]);
+        let t = text(&m, "each");
+        assert_has(&t, "noalias_args 1");
+        let body = &t[t.find("rotl").unwrap()..];
+        let body = &body[..body.find("\nblock").unwrap()];
+        assert_not(body, "load");
+        assert_not(body, "store");
+        assert_eq!(count(&t, "store"), 1, "{t}");
+    }
+}

@@ -19,6 +19,7 @@
 //!   call is opaque again. `FORGE_PRINT_FNATTR=1` prints the summaries.
 
 pub mod alias;
+pub mod argfacts;
 pub mod cfg_simplify;
 pub mod coiv;
 pub mod compact;
@@ -50,6 +51,7 @@ mod merge_funcs;
 pub mod memcpyopt;
 pub mod peel;
 pub mod rewalk;
+pub mod promote;
 pub mod rotate;
 mod bump;
 pub mod sink;
@@ -161,6 +163,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "loop_idiom", run: idiom::run },
     Pass { name: "switch_branches", run: idiom::switch_to_branches },
     Pass { name: "rotate", run: rotate::run },
+    Pass { name: "promote", run: promote::run },
     Pass { name: "loop_loads", run: loop_loads::run },
     Pass { name: "hoist", run: hoist::run },
     Pass { name: "bump", run: bump::run },
@@ -287,7 +290,7 @@ impl Requirement {
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
             "deadloop" | "peel" | "licm" | "loop_loads" | "unroll" | "runroll" | "loop_vectorize"
-            | "loop_idiom" | "rotate" | "bump" | "field_cursor" | "rewalk" => Self::Loop,
+            | "loop_idiom" | "rotate" | "promote" | "bump" | "field_cursor" | "rewalk" => Self::Loop,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
             "memcpyopt" | "small_copy" => Self::HasMemOp,
@@ -448,6 +451,9 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "jump_thread",
             "branch_dup",
             "rotate",
+            // Rotated loops run their body at least once: what they keep
+            // storing to one location is stored once on exit.
+            "promote",
             "hoist",
             "bump",
             "sink",
@@ -506,6 +512,9 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "jump_thread",
             "branch_dup",
             "rotate",
+            // Rotated loops run their body at least once: what they keep
+            // storing to one location is stored once on exit.
+            "promote",
             "hoist",
             "bump",
             "sink",

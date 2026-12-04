@@ -1290,6 +1290,11 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             inline_late_calls(m, &lates, level, &attrs);
         }
     }
+    // The calls are final: parameters that always receive a private slot
+    // of their caller become `noalias` and dereferenceable.
+    if level >= OptLevel::O2 && std::env::var_os("FORGE_NO_ARGFACTS").is_none() {
+        crate::argfacts::run(m);
+    }
     // Phase 2: the rest of the pipeline on the surviving functions. Their
     // bodies are all known now: the summaries are solved again as a whole,
     // which settles the recursive families.

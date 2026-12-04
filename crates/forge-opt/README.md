@@ -168,6 +168,16 @@ the ones whose vtable is known only through something else.
   `instcombine` again, and the callees that became direct calls are given
   to the inliner's late-call round.
   Integer constants are still propagated in whole-program modules only.
+* Pointer facts from the callers (`argfacts`, at O2 and O3, after `ipcp`):
+  a pointer parameter of a `local` function whose address is not taken
+  becomes `noalias` and dereferenceable for the slot's remaining bytes when
+  every call passes the address of a stack slot the caller never lets go
+  (only loads and stores through it, and this one argument), and the
+  callee never lets the pointer go either (only loads, stores and compares
+  through values computed from it). A closure's environment handed to a
+  helper (`each(n, &mut |i| acc ^= i)`) is the shape: the store to `acc`
+  then cannot change the environment, whose load leaves the loop, and
+  `promote` keeps `acc` in a register. `FORGE_NO_ARGFACTS=1` turns it off.
 
 A table is read only when it is defined in the module, `rodata` and not
 `weak`, at an offset inside it; a relocated word only when the load is
@@ -200,6 +210,7 @@ captured variable to a register across a loop yet.
 | `dce` | aggressive DCE from side-effect roots; removes dead instructions and dead block params (including dead loop-carried cycles) | loads, divisions and `tls_addr` are removable when unused |
 | `dse` | stores/memops into never-read non-escaping slots; stores overwritten later in the same block with no possible read in between; stores to non-escaping slots not read before a `return`/`trap` | calls, atomics and fences block elimination of non-local stores (they may read memory or not return) |
 | `licm` | creates preheaders, hoists (innermost loops first) pure loop-invariant instructions (including `splat` and `vconst`), division by constants other than 0/−1, `readonly`+`notrap` loads, and plain loads the loop cannot write that cannot fault in the preheader (already read before the loop, or within an argument's dereferenceable bytes: `Function::deref_args`, e.g. `self.table`'s pointer under `&mut self`) | constants are copied, not moved; never hoists stores, calls, other plain loads, possibly trapping divisions |
+| `promote` | (O2/O3, after `rotate`) loop scalar promotion: a location `(base, offset, type)` with an address made outside the loop, that the loop loads and stores, lives in a block param for the length of the loop: loads become the value, stores update it, and every edge leaving the loop stores it (in a block of its own when the exit has other predecessors). Needs one preheader; every access that may touch the bytes (`AliasInfo`) is a plain load/store of exactly that location and type, no call may read or write it; a store runs on every path from the header to each exit; the value from before the loop is loaded in the preheader only if a load may read it, and only where that cannot fault (a slot or a dereferenceable argument in bounds, already read before the loop, or accessed on every turn of an innermost loop before any call or trap) | no unwinding call, `invoke`, atomic, fence or volatile access in the loop; a `while` loop is promoted once `rotate` made it a `do`/`while` behind its test |
 | `coiv` | two integer block params that stay a constant apart (on every incoming edge their arguments are the same value plus constants with one difference, or both params advanced by the same constant; looks through `nonnull`) become one: `q = iadd p, c`, so addresses through them are disjoint by offset | blocks with more than 32 params or 16 incoming edges are skipped; the difference must be a compile-time constant |
 | `sink` | moves a pure instruction into the successor that dominates all its uses when that successor has no other predecessor (the remainder of a slice computed in a scan loop for its exit only): the other paths out of the block do not compute it or keep it in a register | never into a loop (a single-predecessor block is no loop header); constants and addresses are left to `fsched`; loads are not moved |
 | `jump_thread` | threads predecessors whose arguments make the block's branch condition constant (also by their known bits: a `None` tag `bor`ed into a word) straight to the known successor (inlined `Option`-returning `next()` followed by `match`) | only blocks with ≤4 pure instructions, not loop headers; body values used later are recomputed in the (single-predecessor) successor; params used later are re-plumbed through new params of the (single-predecessor) successor; 32 rounds max |
