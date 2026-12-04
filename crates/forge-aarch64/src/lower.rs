@@ -3113,7 +3113,16 @@ impl<'a> Lower<'a> {
         cases.sort_by_key(|c| c.0);
         let default = data.default;
         let ty = self.ty(arg);
-        let key_mask = ty.mask();
+        let mut key_mask = ty.mask();
+        let count = self.pow2_switch_count(arg, &cases);
+        if count.is_some() {
+            for c in cases.iter_mut() {
+                if c.0 <= key_mask {
+                    c.0 = c.0.trailing_zeros() as u64;
+                }
+            }
+            key_mask = ty.bits() as u64 - 1;
+        }
         let mut prev = None;
         let mut ranges = SmallVec::<[SwitchRange; 16]>::new();
         let mut n = 0u64;
@@ -3142,8 +3151,18 @@ impl<'a> Lower<'a> {
             self.emit(MInst::Jump { target });
             return;
         };
-        let sz = size_of(ty);
-        let sel = if sz == Size::X { self.reg(arg) } else { self.ext32(arg, false) };
+        let (sz, sel) = if let Some(count) = count {
+            // `1 << n` is `2^k` exactly when `n` modulo the width is `k`.
+            self.consume(arg);
+            let rn = self.reg(count);
+            let rd = self.new_int();
+            let bits = logical_imm(key_mask, 32).unwrap();
+            self.emit(MInst::AluRRImmLogic { op: AluOp::And, sz: Size::W, rd, rn, bits });
+            (Size::W, rd)
+        } else {
+            let sz = size_of(ty);
+            (sz, if sz == Size::X { self.reg(arg) } else { self.ext32(arg, false) })
+        };
         let span = ranges.last().unwrap().hi - first.lo;
         let default_insts = f.block_insts(default.block);
         let exhaustive = self.decls.unreachable_traps && default.args.is_empty()
@@ -3164,6 +3183,51 @@ impl<'a> Lower<'a> {
         } else {
             self.switch_tree(sel, sz, &ranges, default);
         }
+    }
+
+    /// The count `n` of a switch on `1 << n` (`ishl` in this block) whose
+    /// keys inside the type are all powers of two: the switch can go on `n`
+    /// modulo the width, with each key's exponent as its key. The keys
+    /// are then dense and small: a table or a bitmap instead of a tree of
+    /// compares (`1 << bits.trailing_zeros()` matched against the variants
+    /// of a flags enum, as `regex_syntax`'s `LookSet` does). Only when the
+    /// exponents make a table or a bitmap: in a tree the `and` would be
+    /// one more instruction. Counts the new use of `n`.
+    fn pow2_switch_count(&mut self, arg: Value, cases: &[(u64, BlockCall)]) -> Option<Value> {
+        if pow2_switch_off() {
+            return None;
+        }
+        let ty = self.ty(arg);
+        if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+            return None;
+        }
+        let d = self.f.value_inst(self.f.resolve(arg))?;
+        if self.c.inst_block[d.index()] != self.cur_block || self.c.fused[d.index()] {
+            return None;
+        }
+        let InstData::Binary { op: BinaryOp::Ishl, args: [one, n] } = *self.f.inst(d) else { return None };
+        if self.iconst(one) != Some(1) || !matches!(self.ty(n), Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+            return None;
+        }
+        let mut keys: SmallVec<[u64; 16]> = SmallVec::new();
+        for &(key, _) in cases {
+            if key > ty.mask() {
+                continue;
+            }
+            if !key.is_power_of_two() {
+                return None;
+            }
+            keys.push(key.trailing_zeros() as u64);
+        }
+        keys.dedup();
+        // As `lower_switch` chooses: at least a bitmap's three keys, or a
+        // jump table's four, within a span it accepts (all under 64).
+        if keys.len() < 3 || keys[keys.len() - 1] - keys[0] >= 3 * keys.len() as u64 {
+            return None;
+        }
+        let n = self.f.resolve(n);
+        self.c.uses[n.index()] += 1;
+        Some(n)
     }
 
     /// Subtract the first key modulo the selector width, so a single
@@ -5168,4 +5232,10 @@ mod pair_tests {
         let z = zeroed(&out[1..]);
         assert_eq!(out, [zpair(at(base, 0)), MInst::VecLoadConst { rd: z, bits: [0, 0] }, qpair(z, at(base, 0)), qpair(z, at(base, 32))]);
     }
+}
+
+/// `FORGE_NO_POW2_SWITCH=1`: no switch on the count of `1 << n`.
+fn pow2_switch_off() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("FORGE_NO_POW2_SWITCH").is_some())
 }
