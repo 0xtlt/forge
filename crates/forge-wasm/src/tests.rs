@@ -1290,10 +1290,11 @@ fn single_use_values_stay_on_the_operand_stack() {
     let add = lowered("func @add(i32, i32) -> i32 export {\nblock0(a: i32, b: i32):\n  r = iadd a, b\n  return r\n}\n");
     assert_eq!(add.code, [0x00, 0x20, 0x00, 0x20, 0x01, 0x6A, 0x0B]);
 
-    // A value read twice is written with `local.tee`:
-    // `local.get 0; local.get 1; i32.add; local.tee 2; local.get 2; i32.mul; end`.
+    // A value read twice is written with `local.tee`, here to the local of
+    // `a`, dead by then: `local.get 0; local.get 1; i32.add; local.tee 0;
+    // local.get 0; i32.mul; end`.
     let square = lowered("func @sq(i32, i32) -> i32 export {\nblock0(a: i32, b: i32):\n  x = iadd a, b\n  y = imul x, x\n  return y\n}\n");
-    assert_eq!(square.code, [0x01, 0x01, 0x7F, 0x20, 0x00, 0x20, 0x01, 0x6A, 0x22, 0x02, 0x20, 0x02, 0x6C, 0x0B]);
+    assert_eq!(square.code, [0x00, 0x20, 0x00, 0x20, 0x01, 0x6A, 0x22, 0x00, 0x20, 0x00, 0x6C, 0x0B]);
 
     // A result nobody reads is dropped, and its local is not declared.
     let unused = lowered("decl @g() -> i32 import\nfunc @f() export {\nblock0:\n  r = call @g()\n  return\n}\n");
@@ -1310,7 +1311,8 @@ fn locals_of_values_that_are_never_live_together_are_shared() {
         writeln!(ir, "  t{i} = imul u{i}, b\n  u{} = iadd t{i}, t{i}", i + 1).unwrap();
     }
     ir.push_str("  return u20\n}\n");
-    assert_eq!(declared_locals(&lowered(&ir).code), 1);
+    // All in the local of `a`, dead after the first addition.
+    assert_eq!(declared_locals(&lowered(&ir).code), 0);
 }
 
 #[test]
@@ -1338,6 +1340,73 @@ fn constant_offsets_fold_only_where_the_address_cannot_wrap() {
     // local.get 1; i32.store offset=0`).
     let wrapping = lowered("func @store(i32, i32) export {\nblock0(p: i32, x: i32):\n  store x, p+8\n  return\n}\n");
     assert_eq!(wrapping.code, [0x00, 0x20, 0x00, 0x41, 0x08, 0x6A, 0x20, 0x01, 0x36, 0x00, 0x00, 0x0B]);
+
+    // Unless the access cannot fault: its address is in an object, and a
+    // small offset goes in the memarg (`local.get 0; local.get 1;
+    // i32.store offset=8`).
+    let notrap = lowered("func @store(i32, i32) export {\nblock0(p: i32, x: i32):\n  store notrap x, p+8\n  return\n}\n");
+    assert_eq!(notrap.code, [0x00, 0x20, 0x00, 0x20, 0x01, 0x36, 0x00, 0x08, 0x0B]);
+
+    // So do the constants added to the base on the way, and the addition
+    // then goes (`local.get 0; i32.load offset=20`).
+    let chain = lowered("func @load(i32) -> i32 export {\nblock0(p: i32):\n  k = iconst.i32 16\n  q = iadd p, k\n  r = load.i32 notrap q+4\n  return r\n}\n");
+    assert_eq!(chain.code, [0x00, 0x20, 0x00, 0x28, 0x00, 0x14, 0x0B]);
+
+    // A large or negative offset keeps the addition.
+    for off in ["4096", "-4"] {
+        let far = lowered(&format!("func @load(i32) -> i32 export {{\nblock0(p: i32):\n  r = load.i32 notrap p+{off}\n  return r\n}}\n").replace("+-", "-"));
+        assert!(contains(&far.code, &[0x6A, 0x28, 0x00, 0x00]), "{off}: {:02x?}", far.code);
+    }
+}
+
+#[test]
+fn dense_switches_are_one_br_table_of_the_targets_labels() {
+    // Three keys and a default, every target a join: `br_table` branches to
+    // the labels of the joins themselves, without a block per case and
+    // without comparisons.
+    let ir = "func @class(i32, i32) -> i32 export {\nblock0(x: i32, y: i32):\n  switch x, block4 [0: block1, 1: block2, 3: block1]\n\
+              block1:\n  jump block3\nblock2:\n  jump block3\nblock4:\n  jump block3\nblock3:\n  return y\n}\n";
+    let code = lowered(ir).code;
+    assert!(contains(&code, &[0x0E]), "{code:02x?}");
+    assert!(!contains(&code, &[0x46]), "{code:02x?}");
+}
+
+#[test]
+fn block_arguments_share_the_locals_of_their_parameters() {
+    // A counted loop: `i` and `acc` and their next values take two locals,
+    // and the jump back copies nothing (no `local.get; local.set` pair).
+    let ir = "func @sum(i32) -> i32 export {\nblock0(n: i32):\n  zero = iconst.i32 0\n  jump block1(zero, zero)\n\
+              block1(i: i32, acc: i32):\n  done = icmp eq i, n\n  brif done, block3, block2\n\
+              block2:\n  one = iconst.i32 1\n  i2 = iadd i, one\n  acc2 = iadd acc, i\n  jump block1(i2, acc2)\nblock3:\n  return acc\n}\n";
+    let code = lowered(ir).code;
+    assert_eq!(declared_locals(&code), 2, "{code:02x?}");
+    assert!(!code.windows(4).any(|w| w[0] == 0x20 && w[2] == 0x21 && w[1] != w[3]), "{code:02x?}");
+}
+
+#[test]
+fn block_parameters_of_flags_take_no_mask() {
+    // `c` is 0 or 1 on both edges: branching on it reads it as it is.
+    let ir = "func @f(i32, i32) -> i32 export {\nblock0(a: i32, b: i32):\n  lt = icmp slt a, b\n  eq = icmp eq a, b\n  brif lt, block1(lt), block1(eq)\n\
+              block1(c: i8):\n  brif c, block2, block3\nblock2:\n  return a\nblock3:\n  return b\n}\n";
+    let code = lowered(ir).code;
+    assert!(!contains(&code, &[0x41, 0xFF, 0x01, 0x71]), "{code:02x?}");
+}
+
+#[test]
+fn runtime_block_arguments_read_their_operands_before_the_copies() {
+    // `acc2` is computed where it is copied, from `i`, which the copy of
+    // `i2` overwrites: it must be computed first.
+    let ir = "func @tri(i32) -> i32 export {\nblock0(n: i32):\n  zero = iconst.i32 0\n  jump block1(zero, zero)\n\
+              block1(i: i32, acc: i32):\n  done = icmp eq i, n\n  brif done, block3, block2\n\
+              block2:\n  one = iconst.i32 1\n  i2 = iadd i, one\n  acc2 = iadd acc, i\n  jump block1(i2, acc2)\nblock3:\n  return acc\n}\n\
+              func @swap(i32, i32) -> i32 export {\nblock0(a: i32, b: i32):\n  three = iconst.i32 3\n  jump block1(a, b, three)\n\
+              block1(x: i32, y: i32, k: i32):\n  one = iconst.i32 1\n  k2 = isub k, one\n  zero = iconst.i32 0\n  done = icmp eq k, zero\n  brif done, block3, block2\n\
+              block2:\n  ten = iconst.i32 10\n  y2 = imul y, ten\n  jump block1(y2, x, k2)\nblock3:\n  r = isub x, y\n  return r\n}\n";
+    run_in_node("parallel-copy", ir, r#"
+        assert.equal(e.tri(5), 10);
+        assert.equal(e.tri(100), 4950);
+        assert.equal(e.swap(1, 2), 190);
+    "#);
 }
 
 #[test]

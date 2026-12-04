@@ -214,7 +214,12 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         function_sections: tcx.sess.opts.unstable_opts.function_sections.unwrap_or(tcx.sess.target.function_sections),
         import_redirects: allocator_redirects(tcx),
         private_statics: Vec::new(),
-        inline_policy: crate::backend::InlinePolicy::Default,
+        // Forge has no size levels: `s` and `z` are O2 with less inlining.
+        inline_policy: match tcx.sess.opts.optimize {
+            OptLevel::Size => crate::backend::InlinePolicy::Size,
+            OptLevel::SizeMin => crate::backend::InlinePolicy::MinSize,
+            _ => crate::backend::InlinePolicy::Default,
+        },
         system_alloc: system_alloc(tcx),
     }
 }
@@ -482,6 +487,10 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
     }
     let o = &module.opts;
     k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc)).as_bytes());
+    // (Nothing without a size policy: those keys stay what they were.)
+    if matches!(o.inline_policy, crate::backend::InlinePolicy::Size | crate::backend::InlinePolicy::MinSize) {
+        k.field(format!("{:?}", o.inline_policy).as_bytes());
+    }
     for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {
         k.field(&(list.len() as u64).to_le_bytes());
         for n in list {
@@ -888,6 +897,9 @@ fn finish_assembly(
 /// copy the bodies they share, which makes a large unwinding program much
 /// larger for hardly any speed. Only where this is measured: AArch64 macOS.
 fn inline_policy(module: &ForgeModule) -> crate::backend::InlinePolicy {
+    if matches!(module.opts.inline_policy, crate::backend::InlinePolicy::Size | crate::backend::InlinePolicy::MinSize) {
+        return module.opts.inline_policy;
+    }
     let decls = &module.module.decls;
     let triple = &module.opts.triple;
     let measured = (triple.starts_with("arm64") || triple.starts_with("aarch64")) && triple.contains("-apple-macosx");

@@ -273,6 +273,8 @@ struct ModInfo {
     /// The tighter few-site limits (see [`O3_FEW_SITES`]); with
     /// `FORGE_NO_FEW_SITES_LIMIT=1`, the older `O3_FEW_SITES_WIDE` ones.
     few_limit: bool,
+    /// The O2 threshold of a size policy ([`InlinePolicy::Size`]).
+    size_threshold: Option<usize>,
     /// Mid-size few-site copies need a benefit (see [`FEW_BENEFIT_COST`]).
     few_gate: bool,
 }
@@ -651,6 +653,11 @@ pub enum InlinePolicy {
     /// modules of a crate: most of what it inlines is compiled again by the
     /// others. Nothing in a whole program, or with `FORGE_INLINE_THRESHOLD`.
     ShareCallees,
+    /// Optimize for size (`-Copt-level=s`): at O2, callees are inlined up
+    /// to `SIZE_THRESHOLD` instead of `O2_THRESHOLD`.
+    Size,
+    /// Optimize harder for size (`-Copt-level=z`): `MIN_SIZE_THRESHOLD`.
+    MinSize,
 }
 
 pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
@@ -954,7 +961,12 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let benefit = level >= OptLevel::O3 && crate::options().inline_benefit && crate::options().inline_threshold.is_none();
     let few_limit = level >= OptLevel::O3 && crate::options().few_sites_limit;
     let few_gate = few_limit && crate::options().inline_threshold.is_none();
-    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called, loop_called, share_callees, footprint, benefit, few_limit, few_gate };
+    let size_threshold = match policy {
+        InlinePolicy::Size => Some(SIZE_THRESHOLD),
+        InlinePolicy::MinSize => Some(MIN_SIZE_THRESHOLD),
+        InlinePolicy::Default | InlinePolicy::ShareCallees => None,
+    };
+    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called, loop_called, share_callees, footprint, benefit, few_limit, few_gate, size_threshold };
 
     // Dependencies: callees in other SCCs.
     let mut deps = vec![0u32; nf];
@@ -1714,6 +1726,13 @@ pub fn devirtualize(f: &mut Function, decls: &ModuleDecls) {
 /// there is that much less often, what it costs in size is the same.
 const RARE_SHIFT: u32 = 3;
 const O2_THRESHOLD: usize = 45;
+/// The O2 threshold for size (`-Copt-level=s`). On the `serde_json` decoder
+/// of a wasm32 Shopify Function, 20 instead of 45 takes 5% off the code for
+/// 1% more instructions run; under 15 the code hardly shrinks any more and
+/// runs much slower.
+const SIZE_THRESHOLD: usize = 20;
+/// The O2 threshold for minimal size (`-Copt-level=z`).
+const MIN_SIZE_THRESHOLD: usize = 15;
 
 /// The blocks of `f` that run in at most one call of `f` out of
 /// `1 << RARE_SHIFT`, by a static estimate: every `switch` (a `match` on
@@ -1951,7 +1970,7 @@ fn should_inline(
     let base = match level {
         OptLevel::O0 => return None,
         OptLevel::O1 => 6,
-        OptLevel::O2 => O2_THRESHOLD,
+        OptLevel::O2 => info.size_threshold.unwrap_or(O2_THRESHOLD),
         // Cold and large callers still use the separate limits below.
         OptLevel::O3 if info.call_sites[callee.index()] > if info.few_limit { O3_FEW_SITES } else { O3_FEW_SITES_WIDE } => O3_THRESHOLD,
         OptLevel::O3 if loop_depth == 0 => {
