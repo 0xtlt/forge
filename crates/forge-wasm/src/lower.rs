@@ -10,6 +10,7 @@ use smallvec::SmallVec;
 use crate::abi::{WasmSig, checked_align_up, ir_type_to_wasm, libcall_sig, lower_sig, varargs_layout};
 use crate::cfg::{CfgPlan, ReducibleInfo, analyze_cfg};
 use crate::encode::{ValType, op, sleb32, sleb32_padded5, sleb64, uleb32, uleb32_padded5};
+use crate::locals::{LocalOp, LocalOpKind};
 
 /// Label stack entry for tracking Wasm structured control-flow branch depths.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -33,6 +34,24 @@ struct LocalSlot {
 impl LocalSlot {
     const UNASSIGNED: Self = Self { lo: u32::MAX, hi: u32::MAX };
 }
+
+/// Where the value read by a `local.get` comes from.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum LocalSrc {
+    /// The local: its definition was emitted where the IR has it.
+    Local,
+    /// A constant or an address of the frame or of a symbol, written again
+    /// at each use: the local is never set.
+    Remat(Inst),
+    /// The single-use result of an instruction of the block being emitted
+    /// that waits for its use: the first read emits it in place, so its
+    /// value goes from the operand stack straight to its user.
+    Pending(Inst),
+}
+
+/// A deferred chain longer than this is cut: the emission recurses once
+/// per link.
+const MAX_DEFER_DEPTH: u32 = 48;
 
 struct LowerCx<'a> {
     decls: &'a ModuleDecls,
@@ -74,6 +93,26 @@ struct LowerCx<'a> {
     /// Reusable scratch locals allocated on demand.
     scratch_i32: SmallVec<[u32; 4]>,
     scratch_i64: SmallVec<[u32; 12]>,
+
+    /// Every local access of `code`, in order ([`crate::locals::compact`]).
+    local_ops: Vec<LocalOp>,
+    /// Local index -> where its value comes from (absent: [`LocalSrc::Local`]).
+    local_src: Vec<LocalSrc>,
+    /// Instruction index -> not emitted in its block: rematerialized,
+    /// deferred to its use, or unused.
+    skip: Vec<bool>,
+    /// Instruction index -> a deferred instruction (the others of `skip`
+    /// are never emitted from their block).
+    deferred: Vec<bool>,
+    /// Value index -> defined and only used by the instructions of one
+    /// block (its locals are `mergeable` for [`crate::locals::compact`]).
+    block_local: Vec<bool>,
+    /// Last opcode written.
+    last_op: u8,
+    /// Offset and depth of the last `br` written.
+    last_br: (usize, u32),
+    /// First error of an instruction emitted from `emit_local_get`.
+    deferred_err: Option<CodegenError>,
 }
 
 pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<CompiledFunction, CodegenError> {
@@ -110,10 +149,19 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         labels: Vec::new(),
         scratch_i32: SmallVec::new(),
         scratch_i64: SmallVec::new(),
+        local_ops: Vec::with_capacity(func.insts.len() * 3),
+        local_src: Vec::new(),
+        skip: vec![false; func.insts.len()],
+        deferred: vec![false; func.insts.len()],
+        block_local: vec![false; func.values.len()],
+        last_op: op::NOP,
+        last_br: (usize::MAX, 0),
+        deferred_err: None,
     };
 
     cx.layout_frame()?;
     cx.assign_locals(entry);
+    cx.plan_values();
 
     // Emit shadow stack prologue if frame_size > 0.
     if cx.frame_size > 0 {
@@ -137,21 +185,43 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         }
     }
 
+    if let Some(e) = cx.deferred_err.take() {
+        return Err(e);
+    }
+
     // Every path through a valid Forge IR function terminates in `return` or
     // `trap`, so falling off the end of the top-level structured block is
-    // unreachable. Emit `unreachable` so functions with a Wasm return value
-    // validate cleanly.
-    if !cx.wasm_sig.wasm_type.results.is_empty() {
+    // unreachable. A function with a Wasm return value whose body ends in a
+    // structured `end` needs an `unreachable` there to validate.
+    if cx.last_op == op::RETURN {
+        // A `return` that ends the body: the results are what is on the stack.
+        cx.code.pop();
+        cx.num_insts -= 1;
+    } else if !cx.wasm_sig.wasm_type.results.is_empty() && !matches!(cx.last_op, op::UNREACHABLE | op::BR | op::BR_TABLE) {
         cx.emit_op(op::UNREACHABLE);
     }
 
     // Function end opcode (`0x0B`).
     cx.emit_op(op::END);
 
+    let mut mergeable = vec![false; cx.num_params as usize + cx.non_param_locals.len()];
+    for (v, slot) in cx.value_locals.iter().enumerate() {
+        if cx.block_local[v] {
+            for local in [slot.lo, slot.hi] {
+                if local != u32::MAX && local >= cx.num_params {
+                    mergeable[local as usize] = true;
+                }
+            }
+        }
+    }
+    let compacted = crate::locals::compact(&cx.code, &mut cx.relocs, &cx.local_ops, cx.num_params, &cx.non_param_locals, &mergeable);
+    cx.code = compacted.code;
+    cx.num_insts -= compacted.removed;
+
     // Encode run-length-compressed local declarations prefix.
     let mut prefix = Vec::with_capacity(16);
     let mut runs: Vec<(u32, ValType)> = Vec::new();
-    for &vt in &cx.non_param_locals {
+    for &vt in &compacted.locals {
         if let Some(last) = runs.last_mut()
             && last.1 == vt
         {
@@ -345,6 +415,275 @@ impl<'a> LowerCx<'a> {
         }
     }
 
+    /// Decides which results never get a `local.set` where the IR defines
+    /// them (`skip`): values written again at each use, single-use results
+    /// emitted at their use, and unused ones.
+    fn plan_values(&mut self) {
+        let f = self.func;
+        self.local_src = vec![LocalSrc::Local; self.num_params as usize + self.non_param_locals.len()];
+        let mut uses = vec![0u32; f.values.len()];
+        // Uses as the address of a frame access, folded into its memarg.
+        let mut folded = vec![0u32; f.values.len()];
+        let mut user = vec![u32::MAX; f.values.len()];
+        // Instruction -> (index of its block in the layout, index in the block).
+        let mut pos = vec![(u32::MAX, 0u32); f.insts.len()];
+        // Value -> index of the block of the instruction that defines it.
+        let mut def_block = vec![u32::MAX; f.values.len()];
+        for (bi, &b) in f.layout.iter().enumerate() {
+            for (k, &i) in f.block_insts(b).iter().enumerate() {
+                pos[i.index()] = (bi as u32, k as u32);
+                for r in f.inst_results(i) {
+                    if f.resolve(r) == r {
+                        def_block[r.index()] = bi as u32;
+                        self.block_local[r.index()] = true;
+                    }
+                }
+            }
+        }
+        for (bi, &b) in f.layout.iter().enumerate() {
+            for &i in f.block_insts(b) {
+                f.for_each_arg(i, |v| {
+                    let v = f.resolve(v);
+                    uses[v.index()] += 1;
+                    user[v.index()] = i.index() as u32;
+                    if def_block[v.index()] != bi as u32 {
+                        self.block_local[v.index()] = false;
+                    }
+                });
+                let (addr, offset, size) = match *f.inst(i) {
+                    InstData::Load { ty, addr, offset, .. } => (addr, offset, ty.bytes()),
+                    InstData::Store { value, addr, offset, .. } => (addr, offset, self.val_ty(value).bytes()),
+                    _ => continue,
+                };
+                if self.frame_access(addr, offset, size).is_some() {
+                    folded[f.resolve(addr).index()] += 1;
+                }
+            }
+        }
+
+        // A value that does not depend on where it is computed is written
+        // again at each use when that takes no more bytes than a local
+        // (`local.set` once, `local.get` per use).
+        for (_, i) in f.layout_insts() {
+            let Some(cost) = self.remat_cost(i) else { continue };
+            let v = f.first_result(i);
+            if f.resolve(v) != v {
+                continue;
+            }
+            let n = uses[v.index()] - folded[v.index()];
+            if n * cost <= cost + 2 + 2 * n {
+                self.skip[i.index()] = true;
+                self.local_src[self.value_locals[v.index()].lo as usize] = LocalSrc::Remat(i);
+            }
+        }
+
+        // A result with one use, later in its block, is emitted where it is
+        // read. Blocks are walked backwards so the instruction that ends up
+        // emitting the user (its `root`) is known.
+        let mut clobbers: Vec<u32> = Vec::new();
+        let mut root: Vec<u32> = Vec::new();
+        let mut depth: Vec<u32> = Vec::new();
+        for (bi, &b) in f.layout.iter().enumerate() {
+            let insts = f.block_insts(b);
+            let n = insts.len();
+            // `clobbers[k]`: instructions of `insts[..k]` that may write memory.
+            clobbers.clear();
+            clobbers.push(0);
+            for &i in insts {
+                let writes = matches!(
+                    *f.inst(i),
+                    InstData::Store { .. }
+                        | InstData::Call { .. }
+                        | InstData::CallIndirect { .. }
+                        | InstData::MemOp { .. }
+                        | InstData::AtomicStore { .. }
+                        | InstData::AtomicRmw { .. }
+                        | InstData::AtomicCas { .. }
+                );
+                clobbers.push(clobbers[clobbers.len() - 1] + u32::from(writes));
+            }
+            root.clear();
+            root.resize(n, 0);
+            depth.clear();
+            depth.resize(n, 0);
+            for k in (0..n).rev() {
+                root[k] = k as u32;
+                let i = insts[k];
+                if k + 1 == n || self.skip[i.index()] {
+                    continue;
+                }
+                let Some(is_load) = self.deferrable(i) else { continue };
+                let v = f.first_result(i);
+                if f.resolve(v) != v {
+                    continue;
+                }
+                match uses[v.index()] {
+                    0 if f.inst(i).is_removable_if_unused() => self.skip[i.index()] = true,
+                    1 => {
+                        let (ub, uk) = pos[user[v.index()] as usize];
+                        let uk = uk as usize;
+                        if ub != bi as u32 || uk <= k || depth[uk] >= MAX_DEFER_DEPTH {
+                            continue;
+                        }
+                        let r = root[uk] as usize;
+                        // The load runs when `insts[r]` reads its operands:
+                        // nothing emitted before that may write memory.
+                        if is_load && clobbers[r] != clobbers[k + 1] {
+                            continue;
+                        }
+                        self.skip[i.index()] = true;
+                        self.deferred[i.index()] = true;
+                        root[k] = r as u32;
+                        depth[k] = depth[uk] + 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Bytes it takes to write the result of `inst` at a use, for the
+    /// values that can be: constants and addresses of the frame or of a
+    /// symbol, the same wherever they are computed.
+    fn remat_cost(&self, inst: Inst) -> Option<u32> {
+        let sleb_len = |v: i64| {
+            let mut buf = Vec::with_capacity(10);
+            sleb64(&mut buf, v);
+            buf.len() as u32
+        };
+        Some(match *self.func.inst(inst) {
+            InstData::Iconst { ty: Type::I8 | Type::I16 | Type::I32, imm } => 1 + sleb_len(i64::from(imm as i32)),
+            InstData::Iconst { ty: Type::I64, imm } => 1 + sleb_len(imm),
+            InstData::Fconst { ty: Type::F32, .. } => 5,
+            InstData::Fconst { ty: Type::F64, .. } => 9,
+            InstData::StackAddr { slot, offset } => {
+                self.fp_local?;
+                match (self.slot_offsets[slot.index()] as i32).wrapping_add(offset) {
+                    0 => 2,
+                    off => 4 + sleb_len(i64::from(off)),
+                }
+            }
+            // A relocated `i32.const` keeps its five-byte immediate.
+            InstData::SymbolAddr { sym: Symbol::Data(_), .. } | InstData::TlsAddr { .. } => 6,
+            InstData::SymbolAddr { sym: Symbol::Func(_), offset } => {
+                if offset == 0 { 6 } else { 8 + sleb_len(i64::from(offset)) }
+            }
+            _ => return None,
+        })
+    }
+
+    /// Whether `inst` may be emitted at the single use of its result
+    /// instead of where the IR has it, and if so whether it reads memory.
+    ///
+    /// Its lowering must be straight-line, end in one `local.set` of the
+    /// result, and use no scratch local nor the call scratch area: it is
+    /// emitted in the middle of its user's lowering, which may hold values
+    /// in both. It must also not depend on anything but its operands
+    /// (locals nothing reassigns before the end of the block) and, for a
+    /// load, memory.
+    fn deferrable(&self, inst: Inst) -> Option<bool> {
+        let f = self.func;
+        if f.num_results(inst) != 1 {
+            return None;
+        }
+        let ty = f.value_type(f.first_result(inst));
+        let scalar = !matches!(ty, Type::I128 | Type::V128 | Type::F16);
+        let pure = match *f.inst(inst) {
+            InstData::Binary { op, .. } => {
+                scalar
+                    && match op {
+                        BinaryOp::Iadd
+                        | BinaryOp::Isub
+                        | BinaryOp::Imul
+                        | BinaryOp::Band
+                        | BinaryOp::Bor
+                        | BinaryOp::Bxor
+                        | BinaryOp::Ishl
+                        | BinaryOp::Ushr
+                        | BinaryOp::Sshr
+                        | BinaryOp::Smin
+                        | BinaryOp::Smax
+                        | BinaryOp::Umin
+                        | BinaryOp::Umax
+                        | BinaryOp::Fadd
+                        | BinaryOp::Fsub
+                        | BinaryOp::Fmul
+                        | BinaryOp::Fdiv
+                        | BinaryOp::Fmin
+                        | BinaryOp::Fmax
+                        | BinaryOp::Fcopysign => true,
+                        // The narrow rotates and the 64-bit high products go through scratch locals.
+                        BinaryOp::Rotl | BinaryOp::Rotr => matches!(ty, Type::I32 | Type::I64),
+                        BinaryOp::Umulhi | BinaryOp::Smulhi => matches!(ty, Type::I8 | Type::I16 | Type::I32),
+                        // The divisions trap: they stay where they are.
+                        _ => false,
+                    }
+            }
+            InstData::Unary { op, arg, .. } => {
+                let from = self.val_ty(arg);
+                scalar
+                    && match op {
+                        UnaryOp::NonNull
+                        | UnaryOp::Ineg
+                        | UnaryOp::Bnot
+                        | UnaryOp::Clz
+                        | UnaryOp::Ctz
+                        | UnaryOp::Popcnt
+                        | UnaryOp::Sext
+                        | UnaryOp::Uext
+                        | UnaryOp::Trunc
+                        | UnaryOp::Fneg
+                        | UnaryOp::Fabs
+                        | UnaryOp::Sqrt
+                        | UnaryOp::Floor
+                        | UnaryOp::Ceil
+                        | UnaryOp::FTrunc
+                        | UnaryOp::Nearest
+                        | UnaryOp::Round
+                        | UnaryOp::FPromote
+                        | UnaryOp::FDemote => true,
+                        UnaryOp::Bitcast => !matches!(from, Type::I128 | Type::V128),
+                        // From and to 128 bits these are library calls,
+                        // and the narrow saturations use a scratch local.
+                        UnaryOp::SToF | UnaryOp::UToF => from != Type::I128,
+                        UnaryOp::FToSSat | UnaryOp::FToUSat => matches!(ty, Type::I32 | Type::I64),
+                        _ => false,
+                    }
+            }
+            InstData::Icmp { .. } | InstData::Fcmp { .. } => true,
+            InstData::Select { .. } => scalar,
+            InstData::Load { flags, .. } => return (scalar && !flags.contains(MemFlags::VOLATILE)).then_some(true),
+            _ => false,
+        };
+        pure.then_some(false)
+    }
+
+    /// Offset from the frame pointer of an access of `size` bytes at
+    /// `addr + offset`, when `addr` is a `stack_addr` and the access stays
+    /// inside the frame: `fp + offset` then cannot wrap, so the offset can
+    /// go in the memarg (which, unlike the IR's offset, does not wrap).
+    fn frame_access(&self, addr: Value, offset: i32, size: u32) -> Option<u32> {
+        self.fp_local?;
+        let InstData::StackAddr { slot, offset: slot_off } = *self.func.value_inst_data(addr)? else { return None };
+        let at = i64::from(self.slot_offsets[slot.index()]) + i64::from(slot_off) + i64::from(offset);
+        (at >= 0 && at + i64::from(size) <= i64::from(self.frame_size)).then_some(at as u32)
+    }
+
+    /// True if the local of `v` holds no bit above the width of its `i8` /
+    /// `i16` type: comparison and overflow flags are 0 or 1, narrow loads
+    /// are zero-extended.
+    fn is_zero_extended(&self, v: Value) -> bool {
+        let v = self.func.resolve(v);
+        let forge_ir::ValueDef::Result(inst, n) = self.func.values[v.index()].def else { return false };
+        match *self.func.inst(inst) {
+            InstData::Icmp { .. } | InstData::Fcmp { .. } => true,
+            InstData::Overflow { .. } => n == 1,
+            InstData::Load { ty: Type::I8 | Type::I16, .. } => true,
+            InstData::Iconst { ty, imm } => imm >= 0 && imm as u64 <= ty.mask(),
+            _ => false,
+        }
+    }
+
     #[inline]
     fn alloc_local(&mut self, vt: ValType) -> u32 {
         let idx = self.num_params + self.non_param_locals.len() as u32;
@@ -387,39 +726,78 @@ impl<'a> LowerCx<'a> {
     fn emit_op(&mut self, byte: u8) {
         self.code.push(byte);
         self.num_insts += 1;
+        self.last_op = byte;
     }
 
     #[inline]
     fn emit_fc(&mut self, subop: u32) {
-        self.code.push(op::PREFIX_FC);
+        self.emit_op(op::PREFIX_FC);
         uleb32(&mut self.code, subop);
-        self.num_insts += 1;
     }
 
     #[inline]
     fn emit_fd(&mut self, subop: u32) {
         self.uses_simd = true;
-        self.code.push(op::PREFIX_FD);
+        self.emit_op(op::PREFIX_FD);
         uleb32(&mut self.code, subop);
-        self.num_insts += 1;
     }
 
     #[inline]
-    fn emit_local_get(&mut self, idx: u32) {
-        self.emit_op(op::LOCAL_GET);
+    fn emit_local_op(&mut self, kind: LocalOpKind, opcode: u8, idx: u32) {
+        self.local_ops.push(LocalOp { off: self.code.len() as u32, idx, kind });
+        self.emit_op(opcode);
         uleb32(&mut self.code, idx);
+    }
+
+    /// Pushes the value of local `idx`: the local itself, or what stands
+    /// for it ([`LocalSrc`]).
+    fn emit_local_get(&mut self, idx: u32) {
+        match self.local_src.get(idx as usize).copied().unwrap_or(LocalSrc::Local) {
+            LocalSrc::Local => {}
+            LocalSrc::Remat(inst) => return self.emit_remat(inst),
+            LocalSrc::Pending(inst) => {
+                // The instruction ends in `local.set idx`, which the read
+                // below cancels (`locals::compact`) unless the user reads
+                // the value again.
+                self.local_src[idx as usize] = LocalSrc::Local;
+                if let Err(e) = self.emit_inst(inst) {
+                    self.deferred_err.get_or_insert(e);
+                }
+            }
+        }
+        self.emit_local_op(LocalOpKind::Get, op::LOCAL_GET, idx);
     }
 
     #[inline]
     fn emit_local_set(&mut self, idx: u32) {
-        self.emit_op(op::LOCAL_SET);
-        uleb32(&mut self.code, idx);
+        self.emit_local_op(LocalOpKind::Set, op::LOCAL_SET, idx);
     }
 
     #[inline]
     fn emit_local_tee(&mut self, idx: u32) {
-        self.emit_op(op::LOCAL_TEE);
-        uleb32(&mut self.code, idx);
+        self.emit_local_op(LocalOpKind::Tee, op::LOCAL_TEE, idx);
+    }
+
+    /// Writes a rematerialized value ([`LocalSrc::Remat`]) at its use.
+    fn emit_remat(&mut self, inst: Inst) {
+        match *self.func.inst(inst) {
+            InstData::Iconst { ty: Type::I64, imm } => self.emit_i64_const(imm),
+            InstData::Iconst { imm, .. } => self.emit_i32_const(imm as i32),
+            InstData::Fconst { ty: Type::F32, bits } => self.emit_f32_const(bits as u32),
+            InstData::Fconst { bits, .. } => self.emit_f64_const(bits),
+            InstData::StackAddr { slot, offset } => {
+                let fp = self.fp_local.expect("stack_addr without frame");
+                let total_off = (self.slot_offsets[slot.index()] as i32).wrapping_add(offset);
+                self.emit_local_get(fp);
+                if total_off != 0 {
+                    self.emit_i32_const(total_off);
+                    self.emit_op(op::I32_ADD);
+                }
+            }
+            InstData::SymbolAddr { sym, offset } => self.emit_symbol_addr(sym, offset),
+            InstData::TlsAddr { data } => self.emit_symbol_addr(Symbol::Data(data), 0),
+            ref other => unreachable!("not rematerializable: {other:?}"),
+        }
     }
 
     #[inline]
@@ -506,12 +884,18 @@ impl<'a> LowerCx<'a> {
 
     #[inline]
     fn emit_end(&mut self) {
+        // `br 0` to the end of the block it closes: falling through does the same.
+        if self.last_op == op::BR && self.last_br == (self.code.len() - 2, 0) && !matches!(self.labels.last(), Some(Label::Loop(_))) {
+            self.code.truncate(self.code.len() - 2);
+            self.num_insts -= 1;
+        }
         self.emit_op(op::END);
         self.labels.pop().expect("label stack underflow");
     }
 
     #[inline]
     fn emit_br(&mut self, depth: u32) {
+        self.last_br = (self.code.len(), depth);
         self.emit_op(op::BR);
         uleb32(&mut self.code, depth);
     }
@@ -581,6 +965,27 @@ impl<'a> LowerCx<'a> {
         Ok(())
     }
 
+    /// The label an edge branches to when it is nothing but a `br`: no
+    /// block argument to copy, and a target that is not emitted in place.
+    fn bare_branch(&self, info: &ReducibleInfo, from: Block, bc: &BlockCall) -> Option<Label> {
+        let params = self.func.block_params(bc.block);
+        let args = self.func.list(bc.args);
+        if args.iter().zip(params).any(|(&arg, &param)| {
+            let (src, dst) = (self.slot(arg), self.slot(param));
+            src.lo != dst.lo || src.hi != dst.hi
+        }) {
+            return None;
+        }
+        let dst = bc.block;
+        if info.rpo_pos[dst.index()] <= info.rpo_pos[from.index()] {
+            Some(Label::Loop(dst))
+        } else if info.is_merge[dst.index()] {
+            Some(Label::Block(dst))
+        } else {
+            None
+        }
+    }
+
     fn emit_reducible_terminator(&mut self, info: &ReducibleInfo, b: Block) -> Result<(), CodegenError> {
         let term = self.func.terminator(b).ok_or_else(|| CodegenError::Invalid(format!("{b} has no terminator")))?;
         match *self.func.inst(term) {
@@ -592,13 +997,34 @@ impl<'a> LowerCx<'a> {
                 self.emit_reducible_branch(info, b, normal)?;
             }
             InstData::Brif { cond, ref then_dest, ref else_dest } => {
-                self.push_cond_i32(cond);
-                self.emit_if();
-                self.emit_reducible_branch(info, b, then_dest)?;
-                self.emit_else();
-                self.emit_reducible_branch(info, b, else_dest)?;
-                self.emit_end();
-                self.emit_op(op::UNREACHABLE);
+                // An arm that is a bare `br` needs no `if`: `br_if` takes
+                // it and the other arm follows. Neither arm falls through,
+                // so nothing is needed after the `if` either.
+                if let Some(label) = self.bare_branch(info, b, then_dest) {
+                    self.push_cond_i32(cond);
+                    let depth = self.find_label_depth(label).ok_or_else(|| CodegenError::Invalid(format!("missing label for {}", then_dest.block)))?;
+                    self.emit_br_if(depth);
+                    self.emit_reducible_branch(info, b, else_dest)?;
+                } else if let Some(label) = self.bare_branch(info, b, else_dest) {
+                    self.push_not_cond_i32(cond)?;
+                    let depth = self.find_label_depth(label).ok_or_else(|| CodegenError::Invalid(format!("missing label for {}", else_dest.block)))?;
+                    self.emit_br_if(depth);
+                    self.emit_reducible_branch(info, b, then_dest)?;
+                } else {
+                    self.push_cond_i32(cond);
+                    self.emit_if();
+                    self.emit_reducible_branch(info, b, then_dest)?;
+                    if matches!(self.last_op, op::RETURN | op::UNREACHABLE | op::BR | op::BR_TABLE) {
+                        // The arm leaves before its end: the other one
+                        // needs no `else`, it follows the `if`.
+                        self.emit_end();
+                        self.emit_reducible_branch(info, b, else_dest)?;
+                    } else {
+                        self.emit_else();
+                        self.emit_reducible_branch(info, b, else_dest)?;
+                        self.emit_end();
+                    }
+                }
             }
             InstData::Switch { arg, table } => {
                 let sw = &self.func.switches[table.index()];
@@ -662,7 +1088,6 @@ impl<'a> LowerCx<'a> {
                     self.emit_else();
                     jump_to(self, else_dest)?;
                     self.emit_end();
-                    self.emit_op(op::UNREACHABLE);
                 }
                 InstData::Switch { arg, table } => {
                     let sw = &self.func.switches[table.index()];
@@ -679,7 +1104,6 @@ impl<'a> LowerCx<'a> {
         }
 
         self.emit_end(); // loop
-        self.emit_op(op::UNREACHABLE);
         Ok(())
     }
 
@@ -761,14 +1185,13 @@ impl<'a> LowerCx<'a> {
             }
             uleb32(&mut self.code, default_depth);
 
+            // No arm falls through: each ends in a branch, a return or a trap.
             for (_, bc) in &sorted {
                 self.emit_end();
                 emit_branch(self, bc)?;
-                self.emit_op(op::UNREACHABLE);
             }
             self.emit_end();
             emit_branch(self, default)?;
-            self.emit_op(op::UNREACHABLE);
             return Ok(());
         }
 
@@ -778,7 +1201,6 @@ impl<'a> LowerCx<'a> {
         self.emit_switch_bsearch(arg, ty, &sorted, default_label, &mut emit_branch)?;
         self.emit_end();
         emit_branch(self, default)?;
-        self.emit_op(op::UNREACHABLE);
         Ok(())
     }
 
@@ -798,7 +1220,6 @@ impl<'a> LowerCx<'a> {
                 self.push_eq_const(arg, ty, val);
                 self.emit_if();
                 emit_branch(self, bc)?;
-                self.emit_op(op::UNREACHABLE);
                 self.emit_end();
             }
             self.emit_br((self.labels.len() - 1 - default_label) as u32);
@@ -813,7 +1234,6 @@ impl<'a> LowerCx<'a> {
         self.push_eq_const(arg, ty, pivot);
         self.emit_if();
         emit_branch(self, &cases[mid].1)?;
-        self.emit_op(op::UNREACHABLE);
         self.emit_else();
         self.emit_switch_bsearch(arg, ty, &cases[mid + 1..], default_label, emit_branch)?;
         self.emit_end();
@@ -906,12 +1326,13 @@ impl<'a> LowerCx<'a> {
             return Ok(());
         }
 
-        // Restore shadow stack before pushing direct return value (which lives in a local).
-        self.emit_epilogue();
+        // The return value waits on the operand stack while the shadow
+        // stack is restored.
         if let Some(&v) = ret_vals.first() {
             let ret_abi = self.func.sig.returns[0];
             self.push_abi_arg(v, ret_abi.ty, ret_abi.ext);
         }
+        self.emit_epilogue();
         self.emit_op(op::RETURN);
         Ok(())
     }
@@ -922,7 +1343,13 @@ impl<'a> LowerCx<'a> {
         let insts = self.func.block_insts(b);
         let non_term = insts.len().saturating_sub(1);
         for &inst in &insts[..non_term] {
-            self.emit_inst(inst)?;
+            if !self.skip[inst.index()] {
+                self.emit_inst(inst)?;
+            } else if self.deferred[inst.index()] {
+                // Emitted by the first read of its result.
+                let dst = self.slot(self.func.first_result(inst)).lo;
+                self.local_src[dst as usize] = LocalSrc::Pending(inst);
+            }
         }
         Ok(())
     }
@@ -1226,6 +1653,9 @@ impl<'a> LowerCx<'a> {
 
     fn push_cond_i32(&mut self, v: Value) {
         match self.val_ty(v) {
+            Type::I8 | Type::I16 if self.is_zero_extended(v) => {
+                self.emit_local_get(self.slot(v).lo);
+            }
             Type::I8 => {
                 self.emit_local_get(self.slot(v).lo);
                 self.emit_i32_const(0xFF);
@@ -1256,8 +1686,33 @@ impl<'a> LowerCx<'a> {
         }
     }
 
+    /// Pushes 1 if `v` is zero, else 0.
+    fn push_not_cond_i32(&mut self, v: Value) -> Result<(), CodegenError> {
+        // A comparison waiting for this use is emitted inverted.
+        let local = self.slot(v).lo;
+        if let Some(&LocalSrc::Pending(inst)) = self.local_src.get(local as usize)
+            && let InstData::Icmp { cc, args } = *self.func.inst(inst)
+        {
+            self.local_src[local as usize] = LocalSrc::Local;
+            return self.push_icmp(cc.inverse(), args[0], args[1]);
+        }
+        // So is a constant that is rebuilt at each use.
+        if let Some(&LocalSrc::Remat(inst)) = self.local_src.get(local as usize)
+            && let InstData::Iconst { ty, imm } = *self.func.inst(inst)
+        {
+            self.emit_i32_const(i32::from(imm as u64 & ty.mask() == 0));
+            return Ok(());
+        }
+        self.push_cond_i32(v);
+        self.emit_op(op::I32_EQZ);
+        Ok(())
+    }
+
     fn push_zext_i32(&mut self, v: Value) {
         self.emit_local_get(self.slot(v).lo);
+        if self.is_zero_extended(v) {
+            return;
+        }
         match self.val_ty(v) {
             Type::I8 => {
                 self.emit_i32_const(0xFF);
@@ -1334,14 +1789,41 @@ impl<'a> LowerCx<'a> {
 
     // ------------------------------------------------------------------ memory load / store
 
-    fn push_addr_with_offset(&mut self, addr: Value, offset: i32) {
-        self.emit_local_get(self.slot(addr).lo);
-        // Wasm memory immediates use a widened sum. Apply the IR offset
-        // in i32 arithmetic so the effective pointer wraps at 32 bits.
+    /// Pushes the base address of an access of `size` bytes at
+    /// `addr + offset` and returns the offset left for the memarg.
+    ///
+    /// The memarg offset is added without wrapping (the access traps when
+    /// the sum leaves the 32-bit address space) while the IR's offset
+    /// wraps, so it only takes what cannot wrap: an offset inside the
+    /// frame. The offset from a symbol goes in the relocation addend, and
+    /// any other is added in `i32` arithmetic.
+    fn push_mem_base(&mut self, addr: Value, offset: i32, size: u32) -> u32 {
+        if let Some(at) = self.frame_access(addr, offset, size) {
+            let fp = self.fp_local.unwrap();
+            self.emit_local_get(fp);
+            return at;
+        }
+        // A symbol's address read only here: one relocated constant.
+        let base = self.slot(addr).lo;
+        if let Some(&LocalSrc::Remat(inst)) = self.local_src.get(base as usize) {
+            match *self.func.inst(inst) {
+                InstData::SymbolAddr { sym: sym @ Symbol::Data(_), offset: sym_off } => {
+                    self.emit_symbol_addr(sym, sym_off.wrapping_add(offset));
+                    return 0;
+                }
+                InstData::TlsAddr { data } => {
+                    self.emit_symbol_addr(Symbol::Data(data), offset);
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+        self.emit_local_get(base);
         if offset != 0 {
             self.emit_i32_const(offset);
             self.emit_op(op::I32_ADD);
         }
+        0
     }
 
     fn natural_align_log2(ty: Type, flags: MemFlags) -> u32 {
@@ -1361,52 +1843,57 @@ impl<'a> LowerCx<'a> {
         let dst = self.slot(res);
         let align = Self::natural_align_log2(ty, flags);
         if ty == Type::I128 {
+            if let Some(at) = self.frame_access(addr, offset, 16) {
+                return self.emit_load_from_local(self.fp_local.unwrap(), at, ty, dst, flags);
+            }
             let base = self.scratch_i32(0);
-            self.push_addr_with_offset(addr, offset);
+            let off = self.push_mem_base(addr, offset, 16);
             self.emit_local_tee(base);
             self.emit_op(op::I64_LOAD);
-            self.emit_memarg(align, 0);
+            self.emit_memarg(align, off);
             self.emit_local_set(dst.lo);
 
             self.emit_local_get(base);
             self.emit_op(op::I64_LOAD);
-            self.emit_memarg(align, 8);
+            self.emit_memarg(align, off + 8);
             self.emit_local_set(dst.hi);
             return Ok(());
         }
 
-        self.push_addr_with_offset(addr, offset);
+        if ty == Type::F16 {
+            return Err(CodegenError::Unsupported("f16 load on wasm32".into()));
+        }
+        let off = self.push_mem_base(addr, offset, ty.bytes());
         match ty {
             Type::I8 => {
                 self.emit_op(op::I32_LOAD8_U);
-                self.emit_memarg(0, 0);
+                self.emit_memarg(0, off);
             }
             Type::I16 => {
                 self.emit_op(op::I32_LOAD16_U);
-                self.emit_memarg(align, 0);
+                self.emit_memarg(align, off);
             }
             Type::I32 => {
                 self.emit_op(op::I32_LOAD);
-                self.emit_memarg(align, 0);
+                self.emit_memarg(align, off);
             }
             Type::I64 => {
                 self.emit_op(op::I64_LOAD);
-                self.emit_memarg(align, 0);
+                self.emit_memarg(align, off);
             }
             Type::F32 => {
                 self.emit_op(op::F32_LOAD);
-                self.emit_memarg(align, 0);
+                self.emit_memarg(align, off);
             }
             Type::F64 => {
                 self.emit_op(op::F64_LOAD);
-                self.emit_memarg(align, 0);
+                self.emit_memarg(align, off);
             }
             Type::V128 => {
                 self.emit_fd(op::FD_V128_LOAD);
-                self.emit_memarg(align, 0);
+                self.emit_memarg(align, off);
             }
-            Type::F16 => return Err(CodegenError::Unsupported("f16 load on wasm32".into())),
-            Type::I128 => unreachable!(),
+            Type::F16 | Type::I128 => unreachable!(),
         }
         self.emit_local_set(dst.lo);
         Ok(())
@@ -1417,53 +1904,58 @@ impl<'a> LowerCx<'a> {
         let align = Self::natural_align_log2(ty, flags);
         let val = self.slot(value);
         if ty == Type::I128 {
+            if let Some(at) = self.frame_access(addr, offset, 16) {
+                return self.emit_store_slot_at_local(self.fp_local.unwrap(), at, ty, val, flags);
+            }
             let base = self.scratch_i32(0);
-            self.push_addr_with_offset(addr, offset);
+            let off = self.push_mem_base(addr, offset, 16);
             self.emit_local_tee(base);
             self.emit_local_get(val.lo);
             self.emit_op(op::I64_STORE);
-            self.emit_memarg(align, 0);
+            self.emit_memarg(align, off);
 
             self.emit_local_get(base);
             self.emit_local_get(val.hi);
             self.emit_op(op::I64_STORE);
-            self.emit_memarg(align, 8);
+            self.emit_memarg(align, off + 8);
             return Ok(());
         }
 
-        self.push_addr_with_offset(addr, offset);
+        if ty == Type::F16 {
+            return Err(CodegenError::Unsupported("f16 store on wasm32".into()));
+        }
+        let off = self.push_mem_base(addr, offset, ty.bytes());
         self.emit_local_get(val.lo);
         match ty {
             Type::I8 => {
                 self.emit_op(op::I32_STORE8);
-                self.emit_memarg(0, 0);
+                self.emit_memarg(0, off);
             }
             Type::I16 => {
                 self.emit_op(op::I32_STORE16);
-                self.emit_memarg(align, 0);
+                self.emit_memarg(align, off);
             }
             Type::I32 => {
                 self.emit_op(op::I32_STORE);
-                self.emit_memarg(align, 0);
+                self.emit_memarg(align, off);
             }
             Type::I64 => {
                 self.emit_op(op::I64_STORE);
-                self.emit_memarg(align, 0);
+                self.emit_memarg(align, off);
             }
             Type::F32 => {
                 self.emit_op(op::F32_STORE);
-                self.emit_memarg(align, 0);
+                self.emit_memarg(align, off);
             }
             Type::F64 => {
                 self.emit_op(op::F64_STORE);
-                self.emit_memarg(align, 0);
+                self.emit_memarg(align, off);
             }
             Type::V128 => {
                 self.emit_fd(op::FD_V128_STORE);
-                self.emit_memarg(align, 0);
+                self.emit_memarg(align, off);
             }
-            Type::F16 => return Err(CodegenError::Unsupported("f16 store on wasm32".into())),
-            Type::I128 => unreachable!(),
+            Type::F16 | Type::I128 => unreachable!(),
         }
         Ok(())
     }

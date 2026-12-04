@@ -1260,3 +1260,383 @@ block0(a: {ty}, b: {ty}, lane: i8):
     std::fs::remove_dir_all(&tmp).unwrap();
     assert!(run.status.success(), "node failed: {}", String::from_utf8_lossy(&run.stderr));
 }
+
+// ------------------------------------------------------------------ code shape
+
+/// The code of the first function of `ir`: local declarations, then body.
+fn lowered(ir: &str) -> forge_codegen::CompiledFunction {
+    let m = forge_ir::parse::parse_module(&format!("ptr32\n{ir}")).unwrap();
+    forge_ir::verify::verify_module(&m).expect("IR verification failed");
+    crate::lower::compile_function(&m.decls, m.bodies.iter().flatten().next().unwrap()).unwrap()
+}
+
+/// The number of locals the body declares after its parameters.
+fn declared_locals(code: &[u8]) -> u32 {
+    let mut i = 0;
+    (0..read_uleb(code, &mut i)).map(|_| {
+        let n = read_uleb(code, &mut i);
+        i += 1;
+        n
+    }).sum()
+}
+
+fn contains(code: &[u8], pat: &[u8]) -> bool {
+    code.windows(pat.len()).any(|w| w == pat)
+}
+
+#[test]
+fn single_use_values_stay_on_the_operand_stack() {
+    // No local at all: `local.get 0; local.get 1; i32.add; end`.
+    let add = lowered("func @add(i32, i32) -> i32 export {\nblock0(a: i32, b: i32):\n  r = iadd a, b\n  return r\n}\n");
+    assert_eq!(add.code, [0x00, 0x20, 0x00, 0x20, 0x01, 0x6A, 0x0B]);
+
+    // A value read twice is written with `local.tee`:
+    // `local.get 0; local.get 1; i32.add; local.tee 2; local.get 2; i32.mul; end`.
+    let square = lowered("func @sq(i32, i32) -> i32 export {\nblock0(a: i32, b: i32):\n  x = iadd a, b\n  y = imul x, x\n  return y\n}\n");
+    assert_eq!(square.code, [0x01, 0x01, 0x7F, 0x20, 0x00, 0x20, 0x01, 0x6A, 0x22, 0x02, 0x20, 0x02, 0x6C, 0x0B]);
+
+    // A result nobody reads is dropped, and its local is not declared.
+    let unused = lowered("decl @g() -> i32 import\nfunc @f() export {\nblock0:\n  r = call @g()\n  return\n}\n");
+    assert_eq!(declared_locals(&unused.code), 0);
+    assert_eq!(unused.code[unused.code.len() - 2..], [0x1A, 0x0B]);
+}
+
+#[test]
+fn locals_of_values_that_are_never_live_together_are_shared() {
+    use std::fmt::Write as _;
+    // Twenty values read twice each, one dead before the next is written.
+    let mut ir = String::from("func @chain(i32, i32) -> i32 export {\nblock0(a: i32, b: i32):\n  u0 = iadd a, b\n");
+    for i in 0..20 {
+        writeln!(ir, "  t{i} = imul u{i}, b\n  u{} = iadd t{i}, t{i}", i + 1).unwrap();
+    }
+    ir.push_str("  return u20\n}\n");
+    assert_eq!(declared_locals(&lowered(&ir).code), 1);
+}
+
+#[test]
+fn constant_offsets_fold_only_where_the_address_cannot_wrap() {
+    // A frame access: the offsets of `stack_addr` and of the access go in
+    // the memarg (`i32.store offset=12`, `i32.load offset=12`).
+    let frame = lowered(
+        "func @frame(i32) -> i32 export {\n  ss0 = slot 16 align 4\nblock0(a: i32):\n  p = stack_addr ss0+4\n  store a, p+8\n  r = load.i32 p+8\n  return r\n}\n",
+    );
+    assert!(contains(&frame.code, &[0x36, 0x00, 0x0C]), "{:02x?}", frame.code);
+    assert!(contains(&frame.code, &[0x28, 0x00, 0x0C]), "{:02x?}", frame.code);
+
+    // A symbol: the offset goes in the relocation addend.
+    let sym = lowered(
+        "data @table export rodata align 4 = \"\\01\\00\\00\\00\\02\\00\\00\\00\\03\\00\\00\\00\"\n\
+         func @third() -> i32 export {\nblock0:\n  base = symbol_addr @table\n  r = load.i32 base+8\n  return r\n}\n",
+    );
+    assert_eq!(sym.relocs.len(), 1);
+    assert_eq!(sym.relocs[0].addend, 8);
+    assert!(contains(&sym.code, &[0x28, 0x00, 0x00]), "{:02x?}", sym.code);
+    assert!(!contains(&sym.code, &[0x6A]), "{:02x?}", sym.code);
+
+    // Any other base: IR addresses wrap at 32 bits and a memarg offset does
+    // not, so the addition stays (`local.get 0; i32.const 8; i32.add;
+    // local.get 1; i32.store offset=0`).
+    let wrapping = lowered("func @store(i32, i32) export {\nblock0(p: i32, x: i32):\n  store x, p+8\n  return\n}\n");
+    assert_eq!(wrapping.code, [0x00, 0x20, 0x00, 0x41, 0x08, 0x6A, 0x20, 0x01, 0x36, 0x00, 0x00, 0x0B]);
+}
+
+#[test]
+fn branches_on_comparisons_take_no_mask_and_no_wrapper() {
+    // The i8 flag of a comparison is 0 or 1, so no `i32.const 255; i32.and`,
+    // and an arm that returns needs no `else`: `local.get 0; local.get 1;
+    // i32.lt_s; if; local.get 0; return; end; local.get 1; end`.
+    let pick = lowered(
+        "func @pick(i32, i32) -> i32 export {\nblock0(a: i32, b: i32):\n  c = icmp slt a, b\n  brif c, block1, block2\nblock1:\n  return a\nblock2:\n  return b\n}\n",
+    );
+    assert_eq!(pick.code, [0x00, 0x20, 0x00, 0x20, 0x01, 0x48, 0x04, 0x40, 0x20, 0x00, 0x0F, 0x0B, 0x20, 0x01, 0x0B]);
+
+    // An arm that is only a branch is a `br_if`, and the jump to the block
+    // that follows falls through: `block; local.get 1; i32.const 0; i32.lt_s;
+    // br_if 0; local.get 0; local.get 1; i32.store; end; local.get 1; end`.
+    let skip = lowered(
+        "func @skip(i32, i32) -> i32 export {\nblock0(p: i32, x: i32):\n  zero = iconst.i32 0\n  neg = icmp slt x, zero\n  brif neg, block2, block1\nblock1:\n  store x, p\n  jump block2\nblock2:\n  return x\n}\n",
+    );
+    assert_eq!(skip.code, [
+        0x00, 0x02, 0x40, 0x20, 0x01, 0x41, 0x00, 0x48, 0x0D, 0x00, 0x20, 0x00, 0x20, 0x01, 0x36, 0x00, 0x00, 0x0B, 0x20, 0x01, 0x0B,
+    ]);
+}
+
+/// Links `ir` with `rust-lld` and runs `js` on the exports (`e`) and the
+/// memory (`memory`, a `DataView`) in `node`, when both tools are installed.
+fn run_in_node(name: &str, ir: &str, js: &str) {
+    use std::process::Command;
+
+    let m = forge_ir::parse::parse_module(&format!("ptr32\n{ir}")).unwrap();
+    let obj = compile_wasm_module(&m);
+    validate_wasm_object(&obj);
+    let Some(lld) = runtime_linker() else { return };
+    let tmp = std::env::temp_dir().join(format!("forge-wasm-{name}-{}", std::process::id()));
+    std::fs::create_dir(&tmp).unwrap();
+    let obj_path = tmp.join("module.o");
+    let wasm_path = tmp.join("module.wasm");
+    std::fs::write(&obj_path, obj).unwrap();
+    let link = Command::new(lld).args(["-flavor", "wasm", "--no-entry", "--export-all", "--export-memory", "--export-table"])
+        .arg(&obj_path).arg("-o").arg(&wasm_path).output().unwrap();
+    if !link.status.success() {
+        std::fs::remove_dir_all(&tmp).unwrap();
+        panic!("rust-lld failed: {}", String::from_utf8_lossy(&link.stderr));
+    }
+    let js = format!(
+        r#"const assert = require("node:assert/strict");
+        const mod = new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1]));
+        const e = new WebAssembly.Instance(mod, {{}}).exports;
+        const memory = new DataView(e.memory.buffer);
+        {js}"#
+    );
+    let run = Command::new("node").args(["-e", &js]).arg(&wasm_path).output().unwrap();
+    std::fs::remove_dir_all(&tmp).unwrap();
+    assert!(run.status.success(), "node failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn runtime_deferred_loads_keep_their_place() {
+    // A load whose only use comes later is emitted at that use, unless
+    // something in between may write memory.
+    let ir = r#"
+data @table export rodata align 4 = "\01\00\00\00\02\00\00\00\03\00\00\00\04\00\00\00\05\00\00\00"
+func @poke(i32) export {
+block0(p: i32):
+  k = iconst.i32 99
+  store k, p
+  return
+}
+func @load_then_store(i32, i32) -> i32 export {
+block0(p: i32, x: i32):
+  old = load.i32 p
+  store x, p
+  return old
+}
+func @load_chain_then_store(i32, i32) -> i32 export {
+block0(p: i32, x: i32):
+  old = load.i32 p
+  sum = iadd old, x
+  twice = iadd sum, sum
+  store x, p
+  return twice
+}
+func @load_then_call(i32) -> i32 export {
+block0(p: i32):
+  old = load.i32 p
+  call @poke(p)
+  return old
+}
+func @load_then_memset(i32) -> i32 export {
+block0(p: i32):
+  old = load.i32 p
+  fill = iconst.i8 7
+  len = iconst.i32 4
+  memset p, fill, len
+  return old
+}
+func @frame(i32, i32) -> i32 export {
+  ss0 = slot 16 align 4
+  ss1 = slot 8 align 8
+block0(a: i32, b: i32):
+  p = stack_addr ss0+4
+  q = stack_addr ss1
+  store a, p+8
+  store b, q+4
+  x = load.i32 p+8
+  store b, p+8
+  y = load.i32 q+4
+  r = isub x, y
+  return r
+}
+func @sym_index(i32) -> i32 export {
+block0(i: i32):
+  base = symbol_addr @table+4
+  four = iconst.i32 4
+  off = imul i, four
+  p = iadd base, off
+  r = load.i32 p+4
+  return r
+}
+func @sym_fixed() -> i32 export {
+block0:
+  base = symbol_addr @table+4
+  r = load.i32 base+12
+  return r
+}
+"#;
+    run_in_node("deferred", ir, r#"
+        const at = 1024 * 60;
+        const set = v => memory.setInt32(at, v, true);
+        set(5); assert.equal(e.load_then_store(at, 9), 5); assert.equal(memory.getInt32(at, true), 9);
+        set(5); assert.equal(e.load_chain_then_store(at, 9), 28); assert.equal(memory.getInt32(at, true), 9);
+        set(5); assert.equal(e.load_then_call(at), 5); assert.equal(memory.getInt32(at, true), 99);
+        set(5); assert.equal(e.load_then_memset(at), 5); assert.equal(memory.getInt32(at, true), 0x07070707);
+        assert.equal(e.frame(50, 8), 42);
+        assert.equal(e.sym_index(0), 3);
+        assert.equal(e.sym_index(2), 5);
+        assert.equal(e.sym_index(-2), 1);
+        assert.equal(e.sym_fixed(), 5);
+    "#);
+}
+
+#[test]
+fn runtime_branches_division_traps_indirect_calls_and_stack_alignment() {
+    use std::fmt::Write as _;
+
+    let mut ir = String::from(r#"
+func @sum_odd(i32) -> i32 export {
+block0(n: i32):
+  zero = iconst.i32 0
+  jump block1(zero, zero)
+block1(i: i32, acc: i32):
+  more = icmp slt i, n
+  brif more, block2, block4
+block2:
+  one = iconst.i32 1
+  bit = band i, one
+  next = iadd i, one
+  brif bit, block3, block1(next, acc)
+block3:
+  acc2 = iadd acc, i
+  jump block1(next, acc2)
+block4:
+  return acc
+}
+func @narrow_cond(i32) -> i32 export {
+block0(x: i32):
+  c = trunc.i8 x
+  brif c, block1, block2
+block1:
+  one = iconst.i32 1
+  return one
+block2:
+  zero = iconst.i32 0
+  return zero
+}
+func @narrow_not(i32, i32) -> i32 export {
+block0(x: i32, y: i32):
+  c = trunc.i8 x
+  brif c, block1, block2(y)
+block1:
+  seven = iconst.i32 7
+  jump block2(seven)
+block2(r: i32):
+  return r
+}
+func @inc(i32) -> i32 export {
+block0(x: i32):
+  one = iconst.i32 1
+  r = iadd x, one
+  return r
+}
+func @wide(i64) -> i64 export {
+block0(x: i64):
+  return x
+}
+func @via32(i32, i32) -> i32 export {
+  sig0 = (i32) -> i32
+block0(sel: i32, x: i32):
+  a = symbol_addr @inc
+  b = symbol_addr @wide
+  f = select sel, b, a
+  r = call_indirect sig0, f(x)
+  return r
+}
+func @aligned(i32) -> i32 export {
+  ss0 = slot 24 align 16
+block0(n: i32):
+  p = stack_addr ss0
+  store n, p+16
+  zero = iconst.i32 0
+  stop = icmp eq n, zero
+  brif stop, block1, block2
+block1:
+  return p
+block2:
+  one = iconst.i32 1
+  m = isub n, one
+  q = call @aligned(m)
+  back = load.i32 p+16
+  diff = bxor back, n
+  both = bor q, p
+  fifteen = iconst.i32 15
+  low = band both, fifteen
+  r = bor low, diff
+  return r
+}
+func @wide_math(i64, i64, i64, i64) -> i64 export {
+block0(al: i64, ah: i64, bl: i64, bh: i64):
+  s = iconst.i128 64
+  a0 = uext.i128 al
+  a1 = uext.i128 ah
+  a1s = ishl a1, s
+  a = bor a0, a1s
+  b0 = uext.i128 bl
+  b1 = uext.i128 bh
+  b1s = ishl b1, s
+  b = bor b0, b1s
+  sum = iadd a, b
+  prod = imul sum, b
+  diff = isub prod, a
+  hi = ushr diff, s
+  h = trunc.i64 hi
+  l = trunc.i64 diff
+  r = bxor h, l
+  return r
+}
+"#);
+    for (ty, bits) in [("i8", 8), ("i16", 16), ("i32", 32), ("i64", 64)] {
+        for op in ["sdiv", "udiv", "srem", "urem"] {
+            writeln!(ir, "func @{op}{bits}({ty}, {ty}) -> {ty} export {{\nblock0(a: {ty}, b: {ty}):\n  r = {op} a, b\n  return r\n}}").unwrap();
+        }
+    }
+    run_in_node("hardening", &ir, r#"
+        assert.equal(e.sum_odd(10), 25);
+        assert.equal(e.sum_odd(0), 0);
+        assert.equal(e.narrow_cond(1), 1);
+        assert.equal(e.narrow_cond(256), 0);
+        assert.equal(e.narrow_not(256, 3), 3);
+        assert.equal(e.narrow_not(257, 3), 7);
+
+        assert.equal(e.via32(0, 41), 42);
+        assert.throws(() => e.via32(1, 41), WebAssembly.RuntimeError);
+
+        const top = e.aligned(0);
+        assert.equal(top % 16, 0);
+        assert.equal(e.aligned(0), top);
+        assert.equal(e.aligned(9), 0);
+        assert.equal(e.aligned(0), top);
+
+        const M = (1n << 128n) - 1n;
+        const wide = (a, b) => {
+            const d = ((((a + b) & M) * b) - a) & M;
+            return BigInt.asIntN(64, (d >> 64n) ^ (d & 0xFFFFFFFFFFFFFFFFn));
+        };
+        const half = v => [BigInt.asIntN(64, v), BigInt.asIntN(64, v >> 64n)];
+        for (const [a, b] of [[1n, 1n], [M, 2n], [0xFFFFFFFFFFFFFFFFn, 0xFFFFFFFFFFFFFFFFn],
+                              [0x123456789ABCDEF0FEDCBA9876543210n, 0x0FEDCBA987654321123456789ABCDEFn], [1n << 127n, M]]) {
+            assert.equal(e.wide_math(...half(a), ...half(b)), wide(a, b));
+        }
+
+        // Division: wasm traps on a zero divisor and on `MIN / -1`, and
+        // `MIN % -1` is 0.
+        const s = (v, bits) => bits === 64 ? BigInt.asIntN(64, BigInt(v)) : (Number(v) << (32 - bits)) >> (32 - bits);
+        const u = (v, bits) => bits === 64 ? BigInt.asUintN(64, BigInt(v)) : Number(BigInt.asUintN(bits, BigInt(v)));
+        const arg = (v, bits) => bits === 64 ? BigInt(v) : Number(v);
+        for (const bits of [8, 16, 32, 64]) {
+            const [sdiv, udiv, srem, urem] = ["sdiv", "udiv", "srem", "urem"].map(n => e[n + bits]);
+            const min = -(1n << BigInt(bits - 1));
+            for (const f of [sdiv, udiv, srem, urem]) {
+                assert.throws(() => f(arg(7, bits), arg(0, bits)), WebAssembly.RuntimeError);
+            }
+            assert.equal(s(sdiv(arg(-7, bits), arg(2, bits)), bits), s(-3, bits));
+            assert.equal(s(srem(arg(-7, bits), arg(2, bits)), bits), s(-1, bits));
+            assert.equal(s(sdiv(arg(min, bits), arg(1, bits)), bits), s(min, bits));
+            assert.equal(u(udiv(arg(-1, bits), arg(2, bits)), bits), u((1n << BigInt(bits - 1)) - 1n, bits));
+            assert.equal(u(urem(arg(-1, bits), arg(16, bits)), bits), u(15, bits));
+            assert.equal(s(srem(arg(min, bits), arg(-1, bits)), bits), s(0, bits));
+            if (bits >= 32) {
+                assert.throws(() => sdiv(arg(min, bits), arg(-1, bits)), WebAssembly.RuntimeError);
+            }
+        }
+    "#);
+}
