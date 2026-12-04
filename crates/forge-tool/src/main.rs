@@ -9,6 +9,8 @@
 //! forge store status | gc | path     # the shared build store
 //! forge worktree seed [FROM]         # reuse another worktree's target dir
 //! forge du [DIR]                     # real disk use of a target dir
+//! forge dist [--targets LIST]        # release archives + SHA256SUMS per target
+//! forge cross TARGET [build|test|..] # a cargo command for another target
 //! forge setup [--backend PATH]       # install plugin + binary in ~/.forge
 //! forge doctor                       # check that installation
 //! ```
@@ -23,6 +25,7 @@
 //! forge gen     out.fir [N]          # synthetic benchmark module (N functions)
 //! ```
 
+mod dist;
 mod doctor;
 mod front;
 mod install;
@@ -72,6 +75,11 @@ fn usage() -> ExitCode {
          \x20 forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | path\n\
          \x20 forge du [DIR]                     real disk use of a target dir\n\
          \x20 forge worktree seed [FROM] [--force]   clone another worktree's dependencies into target\n\
+         \x20 forge dist [--targets LIST] [--out-dir DIR] [--format auto|tar.gz|zip|none] [--dry-run] [--json]\n\
+         \x20                                    build the package for each target (macos-arm64, linux-x64,\n\
+         \x20                                    windows-x64, wasi, all-desktop, a triple...) and pack the\n\
+         \x20                                    release archives with SHA256SUMS (forge dist --help)\n\
+         \x20 forge cross TARGET [build|check|test|...]   that cargo command for the target (linux-x64, wasm32...)\n\
          \x20 forge setup [--backend PATH]       install the plugin and forge under ~/.forge\n\
          \x20 forge doctor                       check the installation (exits with 1 if it is broken)\n\n\
          environment: FORGE_STORE (default ~/.forge/store), FORGE_HOME, FORGE_BACKEND, FORGE_THREADS,\n\
@@ -447,6 +455,8 @@ fn main() -> ExitCode {
         #[cfg(unix)]
         Some("worktree") => return child_exit_code(worktree::cmd(&argv[1..])),
         Some("du") => return child_exit_code(front::du_cmd(&argv[1..])),
+        Some("dist") => return child_exit_code(dist::dist_cmd(&argv[1..])),
+        Some("cross") => return child_exit_code(dist::cross_cmd(&argv[1..])),
         Some("doctor") => return child_exit_code(doctor::run(&argv[1..])),
         Some("setup") => return child_exit_code(front::setup_cmd(&argv[1..])),
         Some(_) => return child_exit_code(front::cargo(&argv)),

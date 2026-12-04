@@ -198,6 +198,8 @@ forge store status                # size, units, space saved
 forge store gc [--older-than DAYS] [--max-size 5G] [--all]
 forge du                          # what ./target really costs on disk
 forge worktree seed [FROM]        # start a git worktree with the dependencies built in another
+forge dist --targets all-desktop  # release archives + SHA256SUMS, one per target
+forge cross linux-x64 test        # a cargo command for another target, by a short name
 ```
 
 `forge`'s own flags: `--llvm` (compile with LLVM), `--no-store`,
@@ -213,6 +215,78 @@ was not stored), `FORGE_KEY_TRACE=<dir>` (what went into each key),
 "Workspace crates in several checkouts"),
 `FORGE_NO_PROBE_CACHE=1` (cargo's questions to rustc, `-vV` and
 `--print=cfg`, go to rustc every time instead of `$FORGE_HOME/cache`).
+
+### Release archives: `forge dist` and `forge cross`
+
+`forge dist` builds one package for several targets and packs what a release
+needs, in one command:
+
+```sh
+forge dist                                  # the host, or the manifest's targets -> ./dist
+forge dist --targets all-desktop,wasi       # five desktop archives and a .wasm
+forge dist --targets linux-x64 --dry-run    # the plan (add --json for scripts); nothing is compiled
+forge dist --bin cli --out-dir release --version 1.2.0 --checksums -- --locked --features tls
+```
+
+```text
+forge dist: demo 1.2.3 (profile release) -> /work/demo/dist
+  target                      artifact                                          size  sha256        time  status
+  aarch64-apple-darwin        demo-1.2.3-aarch64-apple-darwin.tar.gz        146.7 kB  17c001ef67b3  0.4s  ok
+  x86_64-unknown-linux-musl   demo-1.2.3-x86_64-unknown-linux-musl.tar.gz   214.5 kB  8418c8e46794  0.4s  ok
+  wasm32-wasip1               demo-1.2.3-wasm32-wasip1.wasm                  52.0 kB  3deba5d65209  0.3s  ok
+  checksums: /work/demo/dist/SHA256SUMS
+```
+
+* **Targets** are Rust triples or short names: `macos-arm64`, `macos-x64`,
+  `linux-x64` and `linux-arm64` (musl; `-gnu` for glibc), `windows-x64`
+  (`windows-msvc`), `windows-gnu`, `wasm` (`wasm32-unknown-unknown`), `wasi`
+  (`wasm32-wasip1`), `host`, `macos` / `linux` / `linux-musl` / `linux-gnu`
+  (the host's architecture) and `all-desktop` (`macos-arm64`, `macos-x64`,
+  `linux-x64`, `linux-arm64`, `windows-x64`). A name rustc does not know is
+  refused before anything is built.
+* **Each target is a plain `forge build --release --target <TRIPLE>`** of the
+  package: the same target directory and store keys as a build by hand, so a
+  target that is already built costs a fingerprint check. A target that fails
+  does not stop the others; the command then exits with 1.
+* **The package** is the current one, `--package`, or the only workspace
+  member with a binary. Its name, version, binaries (`--bin` picks some) and
+  its `README*` / `LICENSE*` / `COPYING*` files (the workspace's when it has
+  none) are found with `cargo metadata`.
+* **Artifacts**: `<name>-<version>-<triple>.tar.gz`, `.zip` for Windows, and
+  the bare `<bin>-<version>-<triple>.wasm` for WebAssembly (`--format
+  tar.gz|zip|none` decides otherwise). The binaries are copies stripped with
+  the toolchain's `llvm-strip` (`--no-strip` keeps the symbols); the target
+  directory keeps the originals.
+* **`SHA256SUMS`** (read by `sha256sum -c` and `shasum -a 256 -c`) lists the
+  artifacts of the run and keeps the lines of earlier runs whose files are
+  still there, so targets built one machine at a time add up. `--checksums`
+  also writes `<artifact>.sha256`.
+* **Archives are reproducible**: written by `forge` itself (no `tar` or `zip`
+  needed), entries in a fixed order, no owner, one time stamp
+  (`SOURCE_DATE_EPOCH`, else 2006-07-24 like cargo's `.crate` files). The same
+  binaries give the same checksums.
+
+Defaults can live in the manifest (`[workspace.metadata.forge.dist]` works
+too):
+
+```toml
+[package.metadata.forge.dist]
+targets = ["all-desktop", "wasi"]
+format = "auto"                # auto | tar.gz | zip | none
+out-dir = "dist"               # from the package's directory
+include = ["CHANGELOG.md"]     # more files for the archives
+strip = true
+```
+
+The toolchain needs the standard library of each target (`rustup target add
+<triple>`; the plan says which are missing), and
+`x86_64-pc-windows-msvc` from another system also needs the Windows SDK's
+import libraries, like any cross-link to MSVC.
+
+`forge cross <TARGET> [build|check|test|run|...]` is that cargo command with
+`--target <TRIPLE>`, by the same short names: `forge cross linux-musl`,
+`forge cross wasm32 check`, `forge cross --target windows-x64 build
+--release`. Without a target, `forge cross` is `forge dist`.
 
 ### Power and CPU use
 

@@ -470,7 +470,11 @@ impl Toolchain {
         Toolchain::new(tool_in(dir, "cargo"), tool_in(dir, "rustc"), source)
     }
 
-    fn sysroot(&self) -> &Path {
+    pub(crate) fn cargo(&self) -> &Path {
+        &self.cargo
+    }
+
+    pub(crate) fn sysroot(&self) -> &Path {
         self.rustc.parent().and_then(Path::parent).unwrap_or(Path::new(""))
     }
 
