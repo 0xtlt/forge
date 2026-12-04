@@ -153,6 +153,9 @@ struct LowerCx<'a> {
     multi_use: Vec<bool>,
     /// Every control instruction of `code`, in order ([`crate::locals::compact`]).
     ctl_ops: Vec<CtlOp>,
+    /// Offsets of the integer comparisons, which `locals::compact` may
+    /// invert when one ends up just before a `br_if`.
+    brif_cmps: Vec<u32>,
     /// The depths of the `br_table`s of `ctl_ops`.
     ctl_targets: Vec<u32>,
     /// Value index -> its local holds no bit above its narrow type.
@@ -209,6 +212,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         pair_use: vec![PairUse::None; func.insts.len()],
         ctl_ops: Vec::new(),
         ctl_targets: Vec::new(),
+        brif_cmps: Vec::new(),
         zext: Vec::new(),
         last_op: op::NOP,
         last_br: (usize::MAX, 0),
@@ -267,7 +271,8 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     let mut types = cx.wasm_sig.wasm_type.params.clone();
     debug_assert_eq!(types.len(), cx.num_params as usize);
     types.extend_from_slice(&cx.non_param_locals);
-    let compacted = crate::locals::compact(&cx.code, &mut cx.relocs, &cx.local_ops, &cx.ctl_ops, &cx.ctl_targets, cx.num_params, &types);
+    let compacted =
+        crate::locals::compact(&cx.code, &mut cx.relocs, &cx.local_ops, &cx.ctl_ops, &cx.ctl_targets, &cx.brif_cmps, cx.num_params, &types);
     cx.code = compacted.code;
     cx.num_insts -= compacted.removed;
 
@@ -4739,6 +4744,7 @@ impl<'a> LowerCx<'a> {
                     IntCC::Ugt => op::I32_GT_U,
                     IntCC::Uge => op::I32_GE_U,
                 };
+                self.brif_cmps.push(self.code.len() as u32);
                 self.emit_op(opc);
             }
             Type::I64 => {
@@ -4756,6 +4762,7 @@ impl<'a> LowerCx<'a> {
                     IntCC::Ugt => op::I64_GT_U,
                     IntCC::Uge => op::I64_GE_U,
                 };
+                self.brif_cmps.push(self.code.len() as u32);
                 self.emit_op(opc);
             }
             Type::I128 => match cc {
