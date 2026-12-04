@@ -1956,3 +1956,82 @@ fn loop_back_edges_take_the_inverted_exit_test() {
     assert!(!code.contains(&0x0C), "a `br` is left: {code:02x?}");
     assert!(contains(code, &[0x47, 0x0D, 0x00]), "no `i32.ne; br_if 0`: {code:02x?}");
 }
+
+#[test]
+fn runtime_rotated_loops() {
+    // Loops whose header is only their test run it again at each back
+    // edge (`br_if` to the body); two back edges, a test on a loaded value,
+    // an exit on `false`, and loops that run zero times.
+    let ir = r#"
+func @sum(i32) -> i32 export {
+block0(n: i32):
+  zero = iconst.i32 0
+  jump block1(zero, zero)
+block1(i: i32, acc: i32):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  one = iconst.i32 1
+  i2 = iadd i, one
+  acc2 = iadd acc, i
+  jump block1(i2, acc2)
+block3:
+  return acc
+}
+func @two_latches(i32) -> i32 export {
+block0(n: i32):
+  zero = iconst.i32 0
+  jump block1(zero, zero)
+block1(i: i32, acc: i32):
+  done = icmp eq i, n
+  brif done, block5, block2
+block2:
+  one = iconst.i32 1
+  i2 = iadd i, one
+  two = iconst.i32 2
+  r = urem i, two
+  brif r, block3, block4
+block3:
+  acc3 = iadd acc, i
+  jump block1(i2, acc3)
+block4:
+  ten = iconst.i32 10
+  acc4 = iadd acc, ten
+  jump block1(i2, acc4)
+block5:
+  return acc
+}
+func @strlen(i32) -> i32 export {
+block0(p: i32):
+  jump block1(p)
+block1(q: i32):
+  c = load.i8 q
+  brif c, block2, block3
+block2:
+  one = iconst.i32 1
+  q2 = iadd q, one
+  jump block1(q2)
+block3:
+  r = isub q, p
+  return r
+}
+"#;
+    run_in_node("rotated", ir, r#"
+        for (const n of [0, 1, 2, 10, 100]) assert.equal(e.sum(n), n ? n * (n - 1) / 2 : 0, `sum(${n})`);
+        const two = n => { let acc = 0; for (let i = 0; i < n; i++) acc += i % 2 ? i : 10; return acc; };
+        for (const n of [0, 1, 2, 7, 30]) assert.equal(e.two_latches(n), two(n), `two_latches(${n})`);
+        const at = 1024 * 60;
+        for (const s of ["", "a", "hello"]) {
+            for (let k = 0; k < s.length; k++) memory.setUint8(at + k, s.charCodeAt(k));
+            memory.setUint8(at + s.length, 0);
+            assert.equal(e.strlen(at), s.length, `strlen(${s})`);
+        }
+    "#);
+    // `sum`: the test is a guard `if` and a `br_if` back: no `br`.
+    let sum = lowered(
+        "func @sum(i32) -> i32 export {\nblock0(n: i32):\n  zero = iconst.i32 0\n  jump block1(zero, zero)\n\
+         block1(i: i32, acc: i32):\n  more = icmp ult i, n\n  brif more, block2, block3\n\
+         block2:\n  one = iconst.i32 1\n  i2 = iadd i, one\n  acc2 = iadd acc, i\n  jump block1(i2, acc2)\nblock3:\n  return acc\n}\n",
+    );
+    assert!(!sum.code.contains(&0x0C) && contains(&sum.code, &[0x49, 0x0D, 0x00]), "{:02x?}", sum.code);
+}

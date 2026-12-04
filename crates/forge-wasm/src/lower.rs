@@ -19,6 +19,9 @@ enum Label {
     Block(Block),
     /// Backward branch target (`loop`): branching jumps to its start.
     Loop(Block),
+    /// The `if` around a rotated loop ([`LowerCx::rotation`]): branching
+    /// leaves the loop.
+    LoopExit(Block),
     /// Internal anonymous structured block (e.g. `if`, `switch` arm, or helper block).
     Anon,
 }
@@ -1435,7 +1438,72 @@ impl<'a> LowerCx<'a> {
 
     // ------------------------------------------------------------------ structured CFG (reducible)
 
+    /// A loop emitted rotated: its header `h` (a test and a few
+    /// instructions, run again where each back edge leaves) guards a
+    /// `loop` around the body, whose back edges end in `br_if` to it, and
+    /// the exit follows the `if`. Each iteration then takes one `br_if`
+    /// where it took an `if` and a `br`. Returns the condition and whether
+    /// the loop goes on when it is true, the edge into the body and the
+    /// exit edge.
+    fn rotation(&self, info: &ReducibleInfo, h: Block) -> Option<(Value, bool, BlockCall, BlockCall)> {
+        let stays_on_then = info.loop_side[h.index()]?;
+        let f = self.func;
+        let term = f.terminator(h)?;
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { return None };
+        if !f.list(then_dest.args).is_empty() || !f.list(else_dest.args).is_empty() {
+            return None;
+        }
+        // A header that is its test (and an instruction), without side
+        // effects, is cheap to run again; a longer one costs more bytes
+        // than the branch it saves is worth.
+        let insts = f.block_insts(h);
+        let body = &insts[..insts.len() - 1];
+        let emitted = body.iter().filter(|&&i| !self.skip[i.index()] || self.deferred[i.index()]).count();
+        if emitted > 1
+            || body.iter().any(|&i| {
+                !matches!(
+                    *f.inst(i),
+                    InstData::Iconst { .. }
+                        | InstData::Fconst { .. }
+                        | InstData::Unary { .. }
+                        | InstData::Binary { .. }
+                        | InstData::Icmp { .. }
+                        | InstData::Fcmp { .. }
+                        | InstData::Select { .. }
+                        | InstData::Load { .. }
+                        | InstData::StackAddr { .. }
+                        | InstData::SymbolAddr { .. }
+                )
+            })
+        {
+            return None;
+        }
+        Some(if stays_on_then { (cond, true, then_dest, else_dest) } else { (cond, false, else_dest, then_dest) })
+    }
+
+    fn push_loop_test(&mut self, cond: Value, stays_on_true: bool) -> Result<(), CodegenError> {
+        if stays_on_true {
+            self.push_cond_i32(cond);
+            Ok(())
+        } else {
+            self.push_not_cond_i32(cond)
+        }
+    }
+
     fn emit_reducible_tree(&mut self, info: &ReducibleInfo, b: Block) -> Result<(), CodegenError> {
+        if info.is_loop_header[b.index()]
+            && let Some((cond, stays, body, exit)) = self.rotation(info, b)
+        {
+            self.emit_block_body(b)?;
+            self.push_loop_test(cond, stays)?;
+            self.emit_if();
+            *self.labels.last_mut().unwrap() = Label::LoopExit(b);
+            self.emit_loop(Label::Loop(b));
+            self.emit_reducible_branch(info, b, &body)?;
+            self.emit_end();
+            self.emit_end();
+            return self.emit_reducible_branch(info, b, &exit);
+        }
         if info.is_loop_header[b.index()] {
             self.emit_loop(Label::Loop(b));
             self.emit_node_within(info, b)?;
@@ -1474,6 +1542,15 @@ impl<'a> LowerCx<'a> {
             let depth = self
                 .find_label_depth(Label::Loop(dst))
                 .ok_or_else(|| CodegenError::Invalid(format!("missing loop label for {dst}")))?;
+            if let Some(exit) = self.find_label_depth(Label::LoopExit(dst)) {
+                // A rotated loop: the header runs here, then the test.
+                let (cond, stays, _, _) = self.rotation(info, dst).expect("rotated loop");
+                self.emit_block_body(dst)?;
+                self.push_loop_test(cond, stays)?;
+                self.emit_br_if(depth);
+                self.emit_br(exit);
+                return Ok(());
+            }
             self.emit_br(depth);
         } else if info.is_merge[dst.index()] {
             // Forward branch to enclosing merge block.
@@ -1501,6 +1578,10 @@ impl<'a> LowerCx<'a> {
         }
         let dst = bc.block;
         if info.rpo_pos[dst.index()] <= info.rpo_pos[from.index()] {
+            // The back edges of a rotated loop run its header first.
+            if self.find_label_depth(Label::LoopExit(dst)).is_some() {
+                return None;
+            }
             Some(Label::Loop(dst))
         } else if info.is_merge[dst.index()] {
             Some(Label::Block(dst))

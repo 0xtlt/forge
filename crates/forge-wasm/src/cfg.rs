@@ -38,6 +38,11 @@ pub struct ReducibleInfo {
     pub merge_children: Vec<SmallVec<[Block; 4]>>,
     /// RPO position of each block (`u32::MAX` if unreachable).
     pub rpo_pos: Vec<u32>,
+    /// For a loop header that ends in `brif` and may be rotated: whether
+    /// the loop goes on through its `then` edge (`Some(true)`) or its
+    /// `else` edge, the other one leaving the loop. See
+    /// `LowerCx::rotation`.
+    pub loop_side: Vec<Option<bool>>,
 }
 
 /// Analyze `func`'s CFG and produce a sound [`CfgPlan`].
@@ -98,12 +103,37 @@ pub fn analyze_cfg(func: &Function) -> CfgPlan {
     // `rpo` is already in ascending RPO order, so each `merge_children[p]` is
     // naturally sorted in strictly ascending RPO order.
 
+    // A loop whose header tests and either stays (the side that dominates
+    // every back-edge source) or leaves (a block only the header enters).
+    let mut loop_side = vec![None; nb];
+    for &h in &rpo {
+        if !is_loop_header[h.index()] || !merge_children[h.index()].is_empty() {
+            continue;
+        }
+        let Some(term) = func.terminator(h) else { continue };
+        let forge_ir::InstData::Brif { ref then_dest, ref else_dest, .. } = *func.inst(term) else { continue };
+        let latches: SmallVec<[Block; 2]> =
+            cfg.preds(h).iter().copied().filter(|&p| rpo_pos[p.index()] != u32::MAX && dom.dominates(h, p)).collect();
+        if latches.is_empty() || latches.len() > 2 {
+            continue;
+        }
+        let (t, e) = (then_dest.block, else_dest.block);
+        let stays = |s: Block| s != h && latches.iter().all(|&l| dom.dominates(s, l));
+        let leaves = |x: Block| x != h && !is_merge[x.index()] && latches.iter().all(|&l| !dom.dominates(x, l));
+        if stays(t) && leaves(e) {
+            loop_side[h.index()] = Some(true);
+        } else if stays(e) && leaves(t) {
+            loop_side[h.index()] = Some(false);
+        }
+    }
+
     CfgPlan::Reducible(ReducibleInfo {
         entry,
         is_loop_header,
         is_merge,
         merge_children,
         rpo_pos,
+        loop_side,
     })
 }
 

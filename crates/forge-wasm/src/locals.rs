@@ -143,15 +143,18 @@ pub(crate) fn compact(
         }
     }
     for (o, a) in ops.iter().zip(&mut actions) {
-        if *a == Action::Keep && gets[o.idx as usize] == 0 {
-            match o.kind {
-                LocalOpKind::Set => *a = Action::Drop,
-                LocalOpKind::Tee => {
-                    *a = Action::Remove;
-                    removed += 1;
-                }
-                LocalOpKind::Get => {}
+        if gets[o.idx as usize] != 0 {
+            continue;
+        }
+        match (*a, o.kind) {
+            (Action::Keep, LocalOpKind::Set) => *a = Action::Drop,
+            // A `tee` (or a `set` whose read was removed, its value left on
+            // the stack) of a local nobody reads any more.
+            (Action::Keep, LocalOpKind::Tee) | (Action::Tee, _) => {
+                *a = Action::Remove;
+                removed += 1;
             }
+            _ => {}
         }
     }
 
