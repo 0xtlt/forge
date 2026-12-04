@@ -465,38 +465,62 @@ pub struct Case {
     pub whole: bool,
 }
 
+enum Discovery {
+    Tests(Vec<(String, bool)>),
+    CustomHarness(String),
+    Failed(String),
+}
+
 /// The tests of a binary, in the harness's order, each with whether it is
-/// ignored. An error says why the binary is not one of the standard
-/// harness: it is to be run as one test.
-///
-/// Listing runs the binary: like a test, in its own process group, for a
-/// limited time, and stopped by an interrupt.
-fn list_tests(binary: &Binary) -> Result<Vec<(String, bool)>, String> {
-    let list = |options: &[&str]| -> Result<Listed, String> {
+/// ignored. Distinguishes a custom harness (`harness = false`) from a real
+/// discovery failure (spawn error, timeout, interrupt) so failures cannot be
+/// hidden by filters and produce a false green.
+fn list_tests(binary: &Binary) -> Discovery {
+    enum ProbeErr {
+        CustomHarness(String),
+        Failed(String),
+    }
+    let list = |options: &[&str]| -> Result<Listed, ProbeErr> {
         let asked = format!("`--list{}`", options.iter().map(|o| format!(" {o}")).collect::<String>());
         let mut cmd = binary.command();
         cmd.arg("--list").args(options);
-        let ended = start(cmd, Capture::Apart)?.wait(Some(LIST_TIMEOUT), LIST_TIMEOUT, &mut |_| {});
+        let group = start(cmd, Capture::Apart).map_err(ProbeErr::Failed)?;
+        let ended = group.wait(Some(LIST_TIMEOUT), LIST_TIMEOUT, &mut |_| {});
         match ended.status {
-            _ if ended.timed_out => Err(format!("{asked} did not end in {}s", LIST_TIMEOUT.as_secs())),
-            _ if ended.interrupted => Err("interrupted".to_string()),
-            Some(status) if status.success() => parse_list(&String::from_utf8_lossy(&ended.output)).ok_or_else(|| format!("{asked} did not print a list of tests")),
-            Some(status) => Err(format!("{asked} ended with {}: {}", describe(status), String::from_utf8_lossy(&ended.errors).trim())),
-            None => Err(format!("{asked}: its exit status was lost")),
+            _ if ended.timed_out => Err(ProbeErr::Failed(format!("{asked} did not end in {}s", LIST_TIMEOUT.as_secs()))),
+            _ if ended.interrupted => Err(ProbeErr::Failed("interrupted".to_string())),
+            Some(status) if status.success() => parse_list(&String::from_utf8_lossy(&ended.output))
+                .ok_or_else(|| ProbeErr::CustomHarness(format!("{asked} did not print a list of tests"))),
+            Some(status) => Err(ProbeErr::CustomHarness(format!(
+                "{asked} ended with {}: {}",
+                describe(status),
+                String::from_utf8_lossy(&ended.errors).trim()
+            ))),
+            None => Err(ProbeErr::Failed(format!("{asked}: its exit status was lost"))),
         }
     };
-    let all = list(&["--format", "terse"])?;
+    let all = match list(&["--format", "terse"]) {
+        Ok(listed) => listed,
+        Err(ProbeErr::CustomHarness(why)) => return Discovery::CustomHarness(why),
+        Err(ProbeErr::Failed(why)) => return Discovery::Failed(why),
+    };
     if all.tests.is_empty() && !all.counted {
         // Nothing printed, and a success: the standard harness of a
         // binary without tests, or any program that ignores `--list`.
         // Only the first one counts its tests when asked for the long list.
-        if !list(&[])?.counted {
-            return Err("`--list` did not print a list of tests".to_string());
+        match list(&[]) {
+            Ok(long) if long.counted => return Discovery::Tests(Vec::new()),
+            Ok(_) => return Discovery::CustomHarness("`--list` did not print a list of tests".to_string()),
+            Err(ProbeErr::CustomHarness(why)) => return Discovery::CustomHarness(why),
+            Err(ProbeErr::Failed(why)) => return Discovery::Failed(why),
         }
-        return Ok(Vec::new());
     }
-    let ignored: HashSet<String> = list(&["--format", "terse", "--ignored"])?.tests.into_iter().collect();
-    Ok(all.tests.into_iter().map(|name| (ignored.contains(&name), name)).map(|(ignored, name)| (name, ignored)).collect())
+    let ignored: HashSet<String> = match list(&["--format", "terse", "--ignored"]) {
+        Ok(listed) => listed.tests.into_iter().collect(),
+        Err(ProbeErr::CustomHarness(why)) => return Discovery::CustomHarness(why),
+        Err(ProbeErr::Failed(why)) => return Discovery::Failed(why),
+    };
+    Discovery::Tests(all.tests.into_iter().map(|name| (ignored.contains(&name), name)).map(|(ignored, name)| (name, ignored)).collect())
 }
 
 /// Does the command line ask for this test?
@@ -1126,9 +1150,10 @@ pub fn run(args: &[String]) -> i32 {
 
     let mut cases = Vec::new();
     let mut skipped = Vec::new();
+    let mut discovery_failed = false;
     for (index, listed) in parallel(&binaries, opts.jobs.unwrap_or(cores), list_tests).into_iter().enumerate() {
         match listed {
-            Ok(tests) => {
+            Discovery::Tests(tests) => {
                 for (name, ignored) in tests {
                     if selected(&name, ignored, &opts) {
                         cases.push(Case { binary: index, name, ignored, whole: false });
@@ -1138,7 +1163,7 @@ pub fn run(args: &[String]) -> i32 {
                 }
             }
             // Its own harness (`harness = false`): one test, the binary.
-            Err(e) => {
+            Discovery::CustomHarness(e) => {
                 eprintln!("forge test --fast: {} is run as one test, it does not list its own: {e}", binaries[index].id);
                 let name = WHOLE.to_string();
                 if selected(&name, false, &opts) {
@@ -1147,10 +1172,19 @@ pub fn run(args: &[String]) -> i32 {
                     skipped.push((index, name));
                 }
             }
+            Discovery::Failed(e) => {
+                if !child::interrupted() {
+                    eprintln!("forge test --fast: failed to list tests in {}: {e}", binaries[index].id);
+                }
+                discovery_failed = true;
+            }
         }
     }
     if child::interrupted() {
         return child::INTERRUPTED_CODE;
+    }
+    if discovery_failed {
+        return 101;
     }
     let name = |case: &Case| format!("{} {}", binaries[case.binary].id, case.name);
     if opts.list {
@@ -1445,7 +1479,7 @@ mod tests {
         assert_eq!(runs.iter().map(|r| verdict(r)).collect::<Vec<_>>(), [Verdict::Passed, Verdict::Passed]);
         assert_eq!((text(&runs[0][0]).trim(), text(&runs[1][0]).trim()), ("hello /no/such/dir/deps/app-1", "hello /no/such/dir/deps/app-1 --exact tests::adds --nocapture --ignored"));
         // Listing goes through it too: this runner fails it.
-        let why = list_tests(&binary).unwrap_err();
+        let Discovery::CustomHarness(why) = list_tests(&binary) else { panic!("expected custom harness") };
         assert!(why.starts_with("`--list --format terse` ended with exit code 1"), "{why}");
     }
 
@@ -1643,14 +1677,15 @@ mod tests {
 
     #[test]
     fn the_tests_of_a_binary_are_listed() {
-        let tests = list_tests(&this_binary("", Path::new(""))).unwrap();
+        let Discovery::Tests(tests) = list_tests(&this_binary("", Path::new(""))) else { panic!("expected test list") };
         let find = |name: &str| tests.iter().find(|(n, _)| n == &format!("test_runner::tests::{name}")).map(|(_, ignored)| *ignored);
         assert_eq!((find("helper_passes"), find("helper_fails"), find("the_tests_of_a_binary_are_listed"), find("no_such_test")), (Some(false), Some(true), Some(false), None));
         assert!(tests.len() > 20, "{}", tests.len());
-        // Not a test harness.
+        // Missing binary is a discovery failure, not a custom harness.
         let mut not_one = this_binary("", Path::new(""));
         not_one.exe = PathBuf::from("/no/such/binary");
-        assert!(list_tests(&not_one).unwrap_err().starts_with("cannot start"));
+        let Discovery::Failed(why) = list_tests(&not_one) else { panic!("expected discovery failure") };
+        assert!(why.starts_with("cannot start"), "{why}");
     }
 
     /// A program that is not the standard harness: `list_tests` on it.
@@ -1658,7 +1693,10 @@ mod tests {
     fn list_of(script: &str) -> Result<Vec<(String, bool)>, String> {
         let mut binary = binary_at("/no/such/dir/deps/custom-1");
         binary.runner = args(&["sh", "-c", script, "runner"]);
-        list_tests(&binary)
+        match list_tests(&binary) {
+            Discovery::Tests(t) => Ok(t),
+            Discovery::CustomHarness(why) | Discovery::Failed(why) => Err(why),
+        }
     }
 
     /// A harness of its own that succeeds whatever it is asked has no

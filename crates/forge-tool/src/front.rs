@@ -1073,9 +1073,22 @@ pub(crate) fn target_runner(args: &CargoArgs, tc: Option<&Toolchain>, triple: &s
     if triple.is_empty() {
         return Ok(None);
     }
+    let resolve_runner = |mut words: Vec<String>, base: Option<&Path>| -> Vec<String> {
+        if let Some(program) = words.first_mut() {
+            let p = Path::new(program.as_str());
+            if p.is_relative() && (program.contains('/') || program.contains('\\')) {
+                if let Some(dir) = base {
+                    *program = dir.join(p).to_string_lossy().into_owned();
+                } else if let Ok(cwd) = std::env::current_dir() {
+                    *program = cwd.join(p).to_string_lossy().into_owned();
+                }
+            }
+        }
+        words
+    };
     let variable = format!("CARGO_TARGET_{}_RUNNER", triple.to_uppercase().replace(['-', '.'], "_"));
     if let Some(words) = std::env::var(&variable).ok().and_then(|line| runner_words(&Json::Str(line))) {
-        return Ok(Some(words));
+        return Ok(Some(resolve_runner(words, None)));
     }
     // Most builds have no runner: cargo is only asked when a file may name one.
     let plain = args.config_args.overrides.is_empty() && args.config_args.directory.is_none();
@@ -1085,10 +1098,18 @@ pub(crate) fn target_runner(args: &CargoArgs, tc: Option<&Toolchain>, triple: &s
     let Some(tc) = tc else { return Err("no toolchain to ask".into()) };
     let place = ConfigPlace::of(args)?;
     let Some(Json::Obj(tables)) = query_config(tc, &args.config_args, &place, "target")? else { return Ok(None) };
-    Ok(runner_in(&tables, triple, || {
+    let found = runner_in(&tables, triple, || {
         let out = Command::new(&tc.rustc).args(["--print", "cfg", "--target", triple]).output().ok().filter(|o| o.status.success());
         out.map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_owned).collect()).unwrap_or_default()
-    }))
+    });
+    // Cargo resolves config-relative runner paths (those with a path
+    // separator) against the directory holding `.cargo/config.toml` (falling
+    // back to the invocation directory). Resolve before `test_runner` switches
+    // cwd into individual workspace members.
+    let config_root = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| cwd.ancestors().find(|a| config_file(a).is_file()).map(Path::to_path_buf));
+    Ok(found.map(|words| resolve_runner(words, config_root.as_deref())))
 }
 
 /// `None` leaves resolution to Cargo. A list may have more entries in a

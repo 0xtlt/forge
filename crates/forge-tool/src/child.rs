@@ -178,7 +178,10 @@ impl Group {
         if self.id().is_none() {
             // Not a group this may signal: the leader alone.
             let _ = self.child.kill();
-        } else if self.alive() {
+        } else {
+            // Signal unconditionally before reaping: on Linux a `/proc` scan
+            // can miss a descendant forked mid-scan and wrongly report the
+            // group empty.
             self.signal(libc::SIGTERM);
             let deadline = Instant::now() + grace;
             let mut pause = Duration::from_micros(200);
@@ -193,6 +196,9 @@ impl Group {
                 }
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_millis(10));
+            }
+            if !again && self.leader_exited() {
+                self.signal(libc::SIGTERM);
             }
             if self.alive() {
                 self.signal(libc::SIGKILL);
