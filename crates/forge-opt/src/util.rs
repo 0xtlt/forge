@@ -182,6 +182,7 @@ pub fn make1(f: &mut Function, d: InstData, ty: Type) -> (Inst, Value) {
 // ---------------------------------------------------------------------- edges
 
 /// The `idx`-th successor edge of terminator `term`.
+#[inline]
 pub fn edge(f: &Function, term: Inst, idx: usize) -> BlockCall {
     match f.insts[term.index()] {
         InstData::Jump { dest } => dest,
@@ -207,6 +208,7 @@ pub fn edge(f: &Function, term: Inst, idx: usize) -> BlockCall {
     }
 }
 
+#[inline]
 pub fn edge_mut(f: &mut Function, term: Inst, idx: usize) -> &mut BlockCall {
     if let InstData::Switch { table, .. } = f.insts[term.index()] {
         let t = &mut f.switches[table.index()];
@@ -233,6 +235,7 @@ pub fn edge_mut(f: &mut Function, term: Inst, idx: usize) -> &mut BlockCall {
     }
 }
 
+#[inline]
 pub fn num_edges(f: &Function, term: Inst) -> usize {
     match f.insts[term.index()] {
         InstData::Jump { .. } => 1,

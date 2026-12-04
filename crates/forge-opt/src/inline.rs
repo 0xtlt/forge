@@ -93,6 +93,7 @@ pub(crate) fn callee_cost(f: &Function, decls: &ModuleDecls, per_call: usize) ->
     inline_cost(f) + calls * per_call
 }
 
+#[inline]
 fn inst_cost(f: &Function, i: Inst) -> usize {
     match f.inst(i) {
         // (An `invoke` falls through to its normal edge.)
@@ -1875,6 +1876,7 @@ fn ends_meet(callee: &Done, caller: &CallerInfo) -> bool {
     callee.allocs || (callee.frees && caller.allocs)
 }
 
+#[inline]
 fn is_cold_block(f: &Function, b: Block, decls: &ModuleDecls) -> bool {
     if f.blocks[b.index()].cold {
         return true;

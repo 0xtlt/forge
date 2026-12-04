@@ -1587,7 +1587,14 @@ struct TailMergeScratch {
     ext: Vec<bool>,
     tail_pos: Vec<(u32, u16, u8)>,
     tail_gen: u32,
+    /// The blocks of each tail shape, and the shapes in layout order.
+    groups: FxHashMap<(End, InstData), SmallVec<[Block; 4]>>,
+    keys: Vec<(End, InstData)>,
 }
+
+/// A larger table of tail shapes is freed after its round: emptying it
+/// costs its capacity, whatever the next function's size.
+const MAX_KEPT_GROUPS: usize = 1 << 10;
 
 thread_local! {
     static TM_SCRATCH: std::cell::RefCell<TailMergeScratch> = std::cell::RefCell::new(TailMergeScratch::default());
@@ -1598,8 +1605,13 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
     // A tail includes at least one non-constant instruction before its
     // terminator. Use both shapes to keep unrelated arms from filling the
     // comparison window in large groups with the same exit.
-    let mut groups: FxHashMap<(End, InstData), Vec<Block>> = FxHashMap::default();
-    let mut keys = Vec::new();
+    // Most rounds find no two blocks of one shape: the table is kept between
+    // rounds, and a shape's few blocks are stored in its entry.
+    let mut sc = TM_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    let mut groups = std::mem::take(&mut sc.groups);
+    let mut keys = std::mem::take(&mut sc.keys);
+    groups.clear();
+    keys.clear();
     for &b in &f.layout {
         let Some(t) = f.terminator(b) else { continue };
         let end = match *f.inst(t) {
@@ -1632,9 +1644,13 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
         g.push(b);
     }
     if !groups.values().any(|g| g.len() >= 2) {
+        if groups.capacity() <= MAX_KEPT_GROUPS {
+            sc.groups = groups;
+            sc.keys = keys;
+        }
+        let _ = TM_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
         return false;
     }
-    let mut sc = TM_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
     // Block of every instruction in candidate blocks (and their landing pads),
     // and values used outside the block that defines them.
     sc.inst_block.clear();
@@ -1766,7 +1782,7 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
     let mut pair: SmallVec<[(Inst, Inst); 16]> = SmallVec::new();
     let tail_pos = &mut sc.tail_pos;
     let mut tail_gen = sc.tail_gen;
-    for key in keys {
+    for &key in &keys {
         let drops = matches!(key.0, End::Invoke(e) if matches!(e.normal, Dest::Trap(_)) || matches!(e.unwind, Dest::Pad { .. }));
         let mut avail = std::mem::take(groups.get_mut(&key).unwrap());
         while avail.len() >= 2 {
@@ -1883,6 +1899,10 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
         crate::util::remove_unreachable_blocks(f);
     }
     sc.tail_gen = tail_gen;
+    if groups.capacity() <= MAX_KEPT_GROUPS {
+        sc.groups = groups;
+        sc.keys = keys;
+    }
     if sc.inst_block.capacity() <= 1 << 16 && sc.ext.capacity() <= 1 << 16 && sc.tail_pos.capacity() <= 1 << 16 {
         let _ = TM_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
     }

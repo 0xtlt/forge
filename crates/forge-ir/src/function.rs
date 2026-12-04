@@ -730,6 +730,7 @@ impl Function {
     }
 
     /// Successor blocks of `block` (may contain duplicates).
+    #[inline]
     pub fn successors(&self, block: Block) -> SmallVec<[Block; 2]> {
         let mut out = SmallVec::new();
         if let Some(t) = self.terminator(block) {
