@@ -1,0 +1,1312 @@
+//! `forge watch`: run forge commands again when the sources change.
+//!
+//! ```text
+//! forge watch [-x CMD]... [-s SHELL]... [-w PATH]... [-i GLOB]...
+//!             [--debounce-ms N] [--clear] [--postpone] [--once] [--poll] [-- FORGE ARGS]
+//! ```
+//!
+//! What changed is decided by comparing two snapshots of the watched trees
+//! (the modification time and size of every file that is not ignored).
+//! The operating system only says *when* to look: FSEvents on macOS and
+//! inotify on Linux wake the loop, so an idle watch costs nothing, and a
+//! rare timed scan makes up for an event that was lost. Elsewhere, and
+//! with `--poll`, the trees are scanned on a timer that slows down on big
+//! trees to stay under a few percent of one core.
+//!
+//! A change stops the command that is running (SIGTERM to its process
+//! group, see `child.rs`) and starts the chain again from its first step.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::child;
+
+/// How long a stopped command gets to end after SIGTERM.
+const STOP_GRACE: Duration = Duration::from_secs(3);
+
+const HELP: &str = "\
+forge watch: run forge commands again when the sources change
+
+usage: forge watch [options] [-- <forge args>]
+  -x, --exec <CMD>       forge command to run (default: check); several run in order and
+                         stop at the first that fails: -x check -x test -x \"run -- --port 1\"
+  -s, --shell <CMD>      shell command to run, in order with the -x ones
+  -w, --watch <PATH>     file or directory to watch (default: the workspace)
+  -i, --ignore <GLOB>    ignore these paths, like a .gitignore line: \"*.snap\", docs, gen/**
+      --debounce-ms <N>  run once nothing changed for N ms (default 150)
+  -c, --clear            clear the screen before each run
+      --postpone         wait for the first change before the first run
+      --once             stop after the first complete run, with its exit code
+      --poll             scan on a timer instead of using FSEvents / inotify
+      --no-vcs-ignores   do not read the .gitignore of the watched directories
+  -- <forge args>        one more command, given as is: forge watch -- test -p app -- --nocapture
+
+always ignored: target directories (anything with a CACHEDIR.TAG), .git, .hg, .svn, .jj,
+.forge, node_modules, and the temporary files of editors. A command that writes into the
+watched tree (a report, generated code) starts itself again: ignore what it writes with -i.";
+
+/// One command of the chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// `forge <args>`.
+    Forge(Vec<String>),
+    /// `sh -c <text>`.
+    Shell(String),
+}
+
+impl Step {
+    fn label(&self) -> String {
+        match self {
+            Step::Forge(args) => format!("forge {}", args.join(" ")),
+            Step::Shell(text) => text.clone(),
+        }
+    }
+
+    fn command(&self, forge: &Path) -> Command {
+        let mut cmd = match self {
+            Step::Forge(args) => {
+                let mut cmd = Command::new(forge);
+                cmd.args(args);
+                cmd
+            }
+            Step::Shell(text) => {
+                let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
+                let mut cmd = Command::new(shell);
+                cmd.args([flag, text]);
+                cmd
+            }
+        };
+        // A group in the background cannot read the terminal.
+        cmd.stdin(Stdio::null());
+        child::own_group(&mut cmd);
+        cmd
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Options {
+    pub steps: Vec<Step>,
+    pub roots: Vec<PathBuf>,
+    pub ignores: Vec<String>,
+    pub debounce: Duration,
+    pub clear: bool,
+    pub postpone: bool,
+    pub once: bool,
+    pub poll: bool,
+    pub vcs_ignores: bool,
+    pub help: bool,
+}
+
+/// Splits a command like a shell does: blanks separate words, quotes and
+/// backslashes keep them.
+pub fn split_words(text: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                started = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(c) => word.push(c),
+                        None => return Err(format!("unbalanced ' in `{text}`")),
+                    }
+                }
+            }
+            '"' => {
+                started = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(c @ ('"' | '\\' | '$' | '`')) => word.push(c),
+                            Some(c) => word.extend(['\\', c]),
+                            None => return Err(format!("unbalanced \" in `{text}`")),
+                        },
+                        Some(c) => word.push(c),
+                        None => return Err(format!("unbalanced \" in `{text}`")),
+                    }
+                }
+            }
+            '\\' => {
+                started = true;
+                word.push(chars.next().ok_or_else(|| format!("`{text}` ends with a backslash"))?);
+            }
+            c if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            c => {
+                started = true;
+                word.push(c);
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    Ok(words)
+}
+
+pub fn parse(args: &[String]) -> Result<Options, String> {
+    let mut o = Options {
+        steps: Vec::new(),
+        roots: Vec::new(),
+        ignores: Vec::new(),
+        debounce: Duration::from_millis(150),
+        clear: false,
+        postpone: false,
+        once: false,
+        poll: std::env::var_os("FORGE_WATCH_POLL").is_some_and(|v| v != "0"),
+        vcs_ignores: true,
+        help: false,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        i += 1;
+        if arg == "--" {
+            if i < args.len() {
+                o.steps.push(Step::Forge(args[i..].to_vec()));
+            }
+            break;
+        }
+        // `--flag value`, `--flag=value`, `-f value` and `-fvalue`.
+        let (flag, attached) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_string())),
+            _ if arg.len() > 2 && arg.is_char_boundary(2) && arg.starts_with('-') && !arg.starts_with("--") => (&arg[..2], Some(arg[2..].to_string())),
+            _ => (arg, None),
+        };
+        let mut value = || match attached.clone() {
+            Some(value) => Ok(value),
+            None => {
+                i += 1;
+                args.get(i - 1).cloned().ok_or_else(|| format!("{flag} needs a value"))
+            }
+        };
+        match flag {
+            "-x" | "--exec" => {
+                let words = split_words(&value()?)?;
+                if words.is_empty() {
+                    return Err("-x needs a command".into());
+                }
+                // `-x "cargo test"` and `-x "forge test"`, out of habit.
+                let skip = matches!(words[0].as_str(), "cargo" | "forge") as usize;
+                o.steps.push(Step::Forge(words[skip..].to_vec()));
+            }
+            "-s" | "--shell" => o.steps.push(Step::Shell(value()?)),
+            "-w" | "--watch" => o.roots.push(PathBuf::from(value()?)),
+            "-i" | "--ignore" => o.ignores.push(value()?),
+            "--debounce-ms" => {
+                let text = value()?;
+                o.debounce = Duration::from_millis(text.parse().map_err(|_| format!("--debounce-ms: `{text}` is not a number of milliseconds"))?);
+            }
+            "-c" | "--clear" if attached.is_none() => o.clear = true,
+            "--postpone" if attached.is_none() => o.postpone = true,
+            "--once" if attached.is_none() => o.once = true,
+            "--poll" if attached.is_none() => o.poll = true,
+            "--no-vcs-ignores" if attached.is_none() => o.vcs_ignores = false,
+            "-h" | "--help" if attached.is_none() => o.help = true,
+            _ => return Err(format!("unknown option `{arg}` (see forge watch --help)")),
+        }
+    }
+    if o.steps.is_empty() {
+        o.steps.push(Step::Forge(vec!["check".into()]));
+    }
+    Ok(o)
+}
+
+// ---------------------------------------------------------------------
+// What is ignored.
+
+/// Matches `text` against a glob: `?`, `*` (within a path component),
+/// `**` (across them) and `[a-z]` / `[!a-z]` classes.
+pub fn glob(pattern: &[u8], text: &[u8]) -> bool {
+    match pattern {
+        [] => text.is_empty(),
+        [b'*', b'*', b'/', rest @ ..] => glob(rest, text) || text.iter().enumerate().any(|(i, &c)| c == b'/' && glob(rest, &text[i + 1..])),
+        [b'*', b'*', rest @ ..] => (0..=text.len()).any(|i| glob(rest, &text[i..])),
+        [b'*', rest @ ..] => (0..=text.len()).take_while(|&i| i == 0 || text[i - 1] != b'/').any(|i| glob(rest, &text[i..])),
+        [b'?', rest @ ..] => text.first().is_some_and(|&c| c != b'/') && glob(rest, &text[1..]),
+        [b'[', rest @ ..] if rest.iter().skip(1).any(|&c| c == b']') => {
+            let Some((&c, text)) = text.split_first() else { return false };
+            let (negated, mut class) = match rest {
+                [b'!' | b'^', class @ ..] => (true, class),
+                class => (false, class),
+            };
+            let mut found = false;
+            let mut first = true;
+            loop {
+                match class {
+                    [b']', after @ ..] if !first => return found != negated && c != b'/' && glob(after, text),
+                    [low, b'-', high, after @ ..] if *high != b']' => {
+                        found |= (*low..=*high).contains(&c);
+                        class = after;
+                    }
+                    [one, after @ ..] => {
+                        found |= *one == c;
+                        class = after;
+                    }
+                    [] => return false,
+                }
+                first = false;
+            }
+        }
+        [b'\\', literal, rest @ ..] | [literal, rest @ ..] => text.first() == Some(literal) && glob(rest, &text[1..]),
+    }
+}
+
+/// One line of a `.gitignore`, or one `-i`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Rule {
+    glob: String,
+    /// `!pattern`: what matches is watched after all.
+    negated: bool,
+    /// `pattern/`: directories only.
+    dir_only: bool,
+    /// A `/` in the pattern: matched against the whole path, not the name.
+    anchored: bool,
+}
+
+impl Rule {
+    fn parse(line: &str) -> Option<Rule> {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return None;
+        }
+        let (negated, line) = line.strip_prefix('!').map_or((false, line), |rest| (true, rest));
+        let (dir_only, line) = line.strip_suffix('/').map_or((false, line), |rest| (true, rest));
+        let anchored = line.contains('/');
+        let glob = line.strip_prefix('/').unwrap_or(line).to_string();
+        (!glob.is_empty()).then_some(Rule { glob, negated, dir_only, anchored })
+    }
+
+    fn matches(&self, rel: &str, name: &str, is_dir: bool) -> bool {
+        (is_dir || !self.dir_only) && glob(self.glob.as_bytes(), if self.anchored { rel } else { name }.as_bytes())
+    }
+}
+
+/// What an editor or a tool writes next to a file while saving it.
+fn temporary(name: &str) -> bool {
+    let swap = name.len() > 4 && name.as_bytes()[name.len() - 4..name.len() - 1] == *b".sw";
+    name.ends_with('~')
+        || name.starts_with(".#")
+        || (name.starts_with('#') && name.ends_with('#'))
+        || swap
+        || [".tmp", ".temp", ".crswap", ".kate-swp", "___jb_tmp___", "___jb_old___"].iter().any(|s| name.ends_with(s))
+        || name.starts_with(".goutputstream-")
+        || matches!(name, ".DS_Store" | "4913")
+}
+
+/// The ignore rules of one watched root.
+#[derive(Debug, Default)]
+pub struct Ignore {
+    rules: Vec<Rule>,
+}
+
+impl Ignore {
+    /// `.gitignore` lines first, then the `-i` globs: the last rule that
+    /// matches decides.
+    pub fn new(gitignore: &str, custom: &[String]) -> Ignore {
+        Ignore { rules: gitignore.lines().chain(custom.iter().map(String::as_str)).filter_map(Rule::parse).collect() }
+    }
+
+    /// `rel` is the path below the root, with `/` between its components;
+    /// `name` is its last one.
+    pub fn matches(&self, rel: &str, name: &str, is_dir: bool) -> bool {
+        let builtin = if is_dir {
+            matches!(name, ".git" | ".hg" | ".svn" | ".jj" | ".forge" | "node_modules") || rel == "target"
+        } else {
+            temporary(name)
+        };
+        builtin || self.rules.iter().rev().find(|rule| rule.matches(rel, name, is_dir)).is_some_and(|rule| !rule.negated)
+    }
+}
+
+// ---------------------------------------------------------------------
+// Snapshots.
+
+/// What tells that a file changed.
+type Stamp = (Option<SystemTime>, u64);
+
+fn stamp(meta: &fs::Metadata) -> Stamp {
+    (meta.modified().ok(), meta.len())
+}
+
+struct Root {
+    /// Canonical: what FSEvents reports.
+    path: PathBuf,
+    ignore: Ignore,
+}
+
+impl Root {
+    fn load_ignore(path: &Path, opts: &Options) -> Ignore {
+        let gitignore = if opts.vcs_ignores { fs::read_to_string(path.join(".gitignore")).unwrap_or_default() } else { String::new() };
+        Ignore::new(&gitignore, &opts.ignores)
+    }
+}
+
+/// The state of the watched trees.
+#[derive(Default)]
+struct Scan {
+    files: HashMap<PathBuf, Stamp>,
+    /// Every directory that was read (and the roots that are files).
+    dirs: Vec<PathBuf>,
+    /// The directories that were skipped.
+    pruned: Vec<PathBuf>,
+}
+
+fn scan(roots: &[Root]) -> Scan {
+    let mut out = Scan::default();
+    for root in roots {
+        let Ok(meta) = fs::metadata(&root.path) else { continue };
+        if !meta.is_dir() {
+            out.files.insert(root.path.clone(), stamp(&meta));
+            out.dirs.push(root.path.clone());
+            continue;
+        }
+        let mut stack = vec![(root.path.clone(), String::new())];
+        while let Some((dir, rel)) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            let (mut files, mut subdirs, mut pruned) = (Vec::new(), Vec::new(), Vec::new());
+            let mut cache = false;
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                // What cargo marks its target directories with.
+                if name == "CACHEDIR.TAG" && !rel.is_empty() {
+                    cache = true;
+                    break;
+                }
+                let Ok(kind) = entry.file_type() else { continue };
+                // A link to a file is that file; a link to a directory is
+                // not followed (it can loop).
+                let linked = if kind.is_symlink() {
+                    match fs::metadata(entry.path()) {
+                        Ok(meta) if meta.is_file() => Some(meta),
+                        _ => continue,
+                    }
+                } else {
+                    None
+                };
+                let is_dir = kind.is_dir();
+                let below = if rel.is_empty() { name.to_string() } else { format!("{rel}/{name}") };
+                if root.ignore.matches(&below, name, is_dir) {
+                    if is_dir {
+                        pruned.push(entry.path());
+                    }
+                } else if is_dir {
+                    subdirs.push((entry.path(), below));
+                } else if let Some(meta) = linked.or_else(|| entry.metadata().ok()) {
+                    files.push((entry.path(), stamp(&meta)));
+                }
+            }
+            if cache {
+                out.pruned.push(dir);
+                continue;
+            }
+            out.dirs.push(dir);
+            out.files.extend(files);
+            out.pruned.extend(pruned);
+            stack.extend(subdirs);
+        }
+    }
+    out
+}
+
+/// The files that are new, gone or different, sorted.
+fn diff(old: &HashMap<PathBuf, Stamp>, new: &HashMap<PathBuf, Stamp>) -> Vec<PathBuf> {
+    let mut changed: Vec<PathBuf> = new.iter().filter(|(path, stamp)| old.get(*path) != Some(stamp)).map(|(path, _)| path.clone()).collect();
+    changed.extend(old.keys().filter(|path| !new.contains_key(*path)).cloned());
+    changed.sort();
+    changed
+}
+
+/// Collects changes until nothing changed for a while.
+#[derive(Debug)]
+pub struct Debounce {
+    quiet: Duration,
+    pending: BTreeSet<PathBuf>,
+    last: Option<Instant>,
+}
+
+impl Debounce {
+    pub fn new(quiet: Duration) -> Debounce {
+        Debounce { quiet, pending: BTreeSet::new(), last: None }
+    }
+
+    pub fn add(&mut self, changed: Vec<PathBuf>, now: Instant) {
+        if !changed.is_empty() {
+            self.pending.extend(changed);
+            self.last = Some(now);
+        }
+    }
+
+    /// How long until the pending changes are due, if there are any.
+    pub fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.last.map(|last| (last + self.quiet).saturating_duration_since(now))
+    }
+
+    /// The pending changes, once they are due.
+    pub fn take_ready(&mut self, now: Instant) -> Option<Vec<PathBuf>> {
+        if self.remaining(now)? > Duration::ZERO {
+            return None;
+        }
+        self.last = None;
+        Some(std::mem::take(&mut self.pending).into_iter().collect())
+    }
+}
+
+// ---------------------------------------------------------------------
+// What says when to look.
+
+#[cfg(target_os = "macos")]
+mod fsevents {
+    //! A stream of FSEvents, used as a wake-up call only.
+
+    use std::ffi::{CStr, OsStr, c_char, c_void};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+    use std::time::Duration;
+
+    #[repr(C)]
+    struct Context {
+        version: isize,
+        info: *mut c_void,
+        retain: *const c_void,
+        release: *const c_void,
+        copy_description: *const c_void,
+    }
+
+    #[repr(C)]
+    struct Opaque {
+        _private: [u8; 0],
+    }
+
+    type Callback = extern "C" fn(stream: *const c_void, info: *mut c_void, count: usize, paths: *mut c_void, flags: *const u32, ids: *const u64);
+
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeArrayCallBacks: Opaque;
+        fn CFStringCreateWithBytes(allocator: *const c_void, bytes: *const u8, len: isize, encoding: u32, external: u8) -> *const c_void;
+        fn CFArrayCreate(allocator: *const c_void, values: *const *const c_void, count: isize, callbacks: *const Opaque) -> *const c_void;
+        fn CFRelease(object: *const c_void);
+        fn FSEventStreamCreate(allocator: *const c_void, callback: Callback, context: *const Context, paths: *const c_void, since: u64, latency: f64, flags: u32) -> *mut c_void;
+        fn FSEventStreamSetDispatchQueue(stream: *mut c_void, queue: *mut c_void);
+        fn FSEventStreamStart(stream: *mut c_void) -> u8;
+        fn FSEventStreamStop(stream: *mut c_void);
+        fn FSEventStreamInvalidate(stream: *mut c_void);
+        fn FSEventStreamRelease(stream: *mut c_void);
+    }
+
+    unsafe extern "C" {
+        fn dispatch_queue_create(label: *const c_char, attributes: *const c_void) -> *mut c_void;
+        fn dispatch_release(object: *mut c_void);
+    }
+
+    const UTF8: u32 = 0x0800_0100;
+    const SINCE_NOW: u64 = u64::MAX;
+    /// `kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagFileEvents`.
+    const FLAGS: u32 = 0x2 | 0x10;
+
+    struct Shared {
+        woken: Mutex<bool>,
+        wake: Condvar,
+        /// Events below these directories do not count.
+        pruned: RwLock<Vec<PathBuf>>,
+    }
+
+    pub struct Stream {
+        stream: *mut c_void,
+        queue: *mut c_void,
+        shared: Arc<Shared>,
+    }
+
+    extern "C" fn on_events(_stream: *const c_void, info: *mut c_void, count: usize, paths: *mut c_void, _flags: *const u32, _ids: *const u64) {
+        // SAFETY: `info` is the `Shared` leaked in `Stream::new`; without
+        // `kFSEventStreamCreateFlagUseCFTypes`, `paths` is `count` C strings.
+        let shared = unsafe { &*(info as *const Shared) };
+        let paths = unsafe { std::slice::from_raw_parts(paths as *const *const c_char, count) };
+        let pruned = shared.pruned.read().unwrap_or_else(PoisonError::into_inner);
+        let counts = paths.iter().any(|&path| {
+            let path = Path::new(OsStr::from_bytes(unsafe { CStr::from_ptr(path) }.to_bytes()));
+            !pruned.iter().any(|dir| path.starts_with(dir))
+        });
+        if counts {
+            *shared.woken.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            shared.wake.notify_all();
+        }
+    }
+
+    impl Stream {
+        /// Watches the directories `dirs` and everything below them.
+        pub fn new(dirs: &[PathBuf]) -> Option<Stream> {
+            let shared = Arc::new(Shared { woken: Mutex::new(false), wake: Condvar::new(), pruned: RwLock::new(Vec::new()) });
+            // SAFETY: plain CoreFoundation calls; every object created here
+            // is released, and the stream keeps what it needs.
+            unsafe {
+                let strings: Vec<*const c_void> =
+                    dirs.iter().map(|dir| dir.as_os_str().as_bytes()).map(|bytes| CFStringCreateWithBytes(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize, UTF8, 0)).collect();
+                if strings.iter().any(|s| s.is_null()) || strings.is_empty() {
+                    strings.iter().filter(|s| !s.is_null()).for_each(|&s| CFRelease(s));
+                    return None;
+                }
+                let array = CFArrayCreate(std::ptr::null(), strings.as_ptr(), strings.len() as isize, &raw const kCFTypeArrayCallBacks);
+                strings.iter().for_each(|&s| CFRelease(s));
+                if array.is_null() {
+                    return None;
+                }
+                // The callback may still run while the stream is torn
+                // down: its state is never freed.
+                let info = Arc::into_raw(shared.clone()) as *mut c_void;
+                let context = Context { version: 0, info, retain: std::ptr::null(), release: std::ptr::null(), copy_description: std::ptr::null() };
+                let stream = FSEventStreamCreate(std::ptr::null(), on_events, &context, array, SINCE_NOW, 0.02, FLAGS);
+                CFRelease(array);
+                if stream.is_null() {
+                    return None;
+                }
+                let queue = dispatch_queue_create(c"forge.watch".as_ptr(), std::ptr::null());
+                FSEventStreamSetDispatchQueue(stream, queue);
+                if FSEventStreamStart(stream) == 0 {
+                    FSEventStreamInvalidate(stream);
+                    FSEventStreamRelease(stream);
+                    dispatch_release(queue);
+                    return None;
+                }
+                Some(Stream { stream, queue, shared })
+            }
+        }
+
+        pub fn set_pruned(&self, pruned: &[PathBuf]) {
+            let mut current = self.shared.pruned.write().unwrap_or_else(PoisonError::into_inner);
+            if *current != pruned {
+                *current = pruned.to_vec();
+            }
+        }
+
+        /// Whether something changed, now or within `timeout`.
+        pub fn wait(&self, timeout: Duration) -> bool {
+            let mut woken = self.shared.woken.lock().unwrap_or_else(PoisonError::into_inner);
+            if !*woken {
+                woken = self.shared.wake.wait_timeout(woken, timeout).unwrap_or_else(PoisonError::into_inner).0;
+            }
+            std::mem::take(&mut *woken)
+        }
+    }
+
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            // SAFETY: the stream and its queue were created in `new`.
+            unsafe {
+                FSEventStreamStop(self.stream);
+                FSEventStreamInvalidate(self.stream);
+                FSEventStreamRelease(self.stream);
+                dispatch_release(self.queue);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod inotify {
+    //! An inotify descriptor, used as a wake-up call only.
+
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    const MASK: u32 = libc::IN_MODIFY | libc::IN_CLOSE_WRITE | libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+
+    pub struct Watches(OwnedFd);
+
+    impl Watches {
+        pub fn new() -> Option<Watches> {
+            // SAFETY: a new descriptor, owned from here on.
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            (fd >= 0).then(|| Watches(unsafe { OwnedFd::from_raw_fd(fd) }))
+        }
+
+        /// Watches every directory of `dirs`. Watching one again changes
+        /// nothing, and the kernel forgets the ones that are gone. False
+        /// when the kernel refuses (`fs.inotify.max_user_watches`).
+        pub fn watch(&self, dirs: &[PathBuf]) -> bool {
+            dirs.iter().all(|dir| {
+                let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else { return true };
+                // SAFETY: `path` is a C string that outlives the call.
+                let added = unsafe { libc::inotify_add_watch(self.0.as_raw_fd(), path.as_ptr(), MASK) };
+                // A directory that just went away is not a refusal.
+                added >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSPC)
+            })
+        }
+
+        /// Whether something changed, now or within `timeout`.
+        pub fn wait(&self, timeout: Duration) -> bool {
+            let mut poll = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+            // SAFETY: one valid `pollfd`.
+            if unsafe { libc::poll(&mut poll, 1, millis) } <= 0 {
+                return false;
+            }
+            // The events only say that something happened: drop them.
+            let mut buffer = [0u8; 4096];
+            // SAFETY: reads at most the buffer's length; the descriptor does not block.
+            while unsafe { libc::read(self.0.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
+            true
+        }
+    }
+}
+
+/// What wakes the loop up.
+enum Notifier {
+    /// Nothing: the trees are scanned on a timer.
+    Poll,
+    #[cfg(target_os = "macos")]
+    FsEvents(fsevents::Stream),
+    #[cfg(target_os = "linux")]
+    Inotify(inotify::Watches),
+}
+
+impl Notifier {
+    fn new(roots: &[Root], poll: bool) -> Notifier {
+        if poll {
+            return Notifier::Poll;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // A file is watched through its directory.
+            let dirs: Vec<PathBuf> = roots.iter().map(|root| if root.path.is_dir() { root.path.clone() } else { root.path.parent().unwrap_or(&root.path).to_path_buf() }).collect();
+            if let Some(stream) = fsevents::Stream::new(&dirs) {
+                return Notifier::FsEvents(stream);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(watches) = inotify::Watches::new() {
+            return Notifier::Inotify(watches);
+        }
+        let _ = roots;
+        Notifier::Poll
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Notifier::Poll => "polling",
+            #[cfg(target_os = "macos")]
+            Notifier::FsEvents(_) => "fsevents",
+            #[cfg(target_os = "linux")]
+            Notifier::Inotify(_) => "inotify",
+        }
+    }
+
+    /// Tells the notifier what the last scan read and skipped.
+    fn update(&mut self, scan: &Scan) {
+        match self {
+            Notifier::Poll => {}
+            #[cfg(target_os = "macos")]
+            Notifier::FsEvents(stream) => stream.set_pruned(&scan.pruned),
+            #[cfg(target_os = "linux")]
+            Notifier::Inotify(watches) => {
+                if !watches.watch(&scan.dirs) {
+                    status("too many directories for inotify (fs.inotify.max_user_watches): polling instead");
+                    *self = Notifier::Poll;
+                }
+            }
+        }
+        let _ = scan;
+    }
+
+    /// Waits for `timeout`, or less if the system reports a change
+    /// (returns true).
+    fn wait(&self, timeout: Duration) -> bool {
+        match self {
+            Notifier::Poll => {
+                std::thread::sleep(timeout);
+                false
+            }
+            #[cfg(target_os = "macos")]
+            Notifier::FsEvents(stream) => stream.wait(timeout),
+            #[cfg(target_os = "linux")]
+            Notifier::Inotify(watches) => watches.wait(timeout),
+        }
+    }
+}
+
+/// The watched trees, and what they looked like at the last scan.
+struct Watcher {
+    roots: Vec<Root>,
+    notifier: Notifier,
+    files: HashMap<PathBuf, Stamp>,
+    last_scan: Instant,
+    /// How long the last scan took.
+    cost: Duration,
+}
+
+impl Watcher {
+    fn new(opts: &Options, default_root: &Path) -> Result<Watcher, String> {
+        let paths = if opts.roots.is_empty() { vec![default_root.to_path_buf()] } else { opts.roots.clone() };
+        let mut roots = Vec::new();
+        for path in paths {
+            let path = path.canonicalize().map_err(|e| format!("cannot watch {}: {e}", path.display()))?;
+            let ignore = Root::load_ignore(&path, opts);
+            roots.push(Root { path, ignore });
+        }
+        // The notifier first: what changes during the first scan is reported.
+        let notifier = Notifier::new(&roots, opts.poll);
+        let mut watcher = Watcher { roots, notifier, files: HashMap::new(), last_scan: Instant::now(), cost: Duration::ZERO };
+        watcher.rescan(opts);
+        Ok(watcher)
+    }
+
+    /// Scans again, and returns what changed since the last scan.
+    fn rescan(&mut self, opts: &Options) -> Vec<PathBuf> {
+        let start = Instant::now();
+        let mut new = scan(&self.roots);
+        let changed = diff(&self.files, &new.files);
+        // New rules apply from the next scan on, like the edit of any file.
+        for root in &mut self.roots {
+            if changed.contains(&root.path.join(".gitignore")) {
+                root.ignore = Root::load_ignore(&root.path, opts);
+            }
+        }
+        self.files = std::mem::take(&mut new.files);
+        self.notifier.update(&new);
+        self.last_scan = Instant::now();
+        self.cost = self.last_scan - start;
+        changed
+    }
+
+    /// The least time between two scans the system asks for.
+    fn min_gap(&self) -> Duration {
+        (self.cost * 10).max(Duration::from_millis(5))
+    }
+
+    /// The time between two scans nothing asks for: a safety net with a
+    /// notifier, the only way to see a change without one.
+    fn idle_interval(&self) -> Duration {
+        match self.notifier {
+            Notifier::Poll => (self.cost * 20).clamp(Duration::from_millis(100), Duration::from_secs(5)),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            _ => (self.cost * 50).clamp(Duration::from_secs(2), Duration::from_secs(30)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// The commands.
+
+/// One run of the chain.
+struct Run<'a> {
+    steps: &'a [Step],
+    forge: &'a Path,
+    index: usize,
+    child: Option<Child>,
+    started: Instant,
+}
+
+impl<'a> Run<'a> {
+    fn start(steps: &'a [Step], forge: &'a Path) -> Run<'a> {
+        child::set_busy(true);
+        Run { steps, forge, index: 0, child: None, started: Instant::now() }
+    }
+
+    /// Moves the chain forward. The exit code once it is over: the first
+    /// failure, or 0 after the last step.
+    fn poll(&mut self) -> Option<i32> {
+        loop {
+            if let Some(child) = &mut self.child {
+                match child.try_wait() {
+                    Ok(None) => return None,
+                    Ok(Some(status)) if status.success() => {
+                        self.child = None;
+                        self.index += 1;
+                    }
+                    Ok(Some(status)) => return Some(status.code().unwrap_or(1)),
+                    Err(_) => return Some(1),
+                }
+            }
+            let Some(step) = self.steps.get(self.index) else { return Some(0) };
+            if self.steps.len() > 1 {
+                status(&format!("[{}/{}] {}", self.index + 1, self.steps.len(), step.label()));
+            }
+            match step.command(self.forge).spawn() {
+                Ok(child) => self.child = Some(child),
+                Err(e) => {
+                    status(&format!("cannot run `{}`: {e}", step.label()));
+                    return Some(127);
+                }
+            }
+        }
+    }
+
+    /// How soon to look at the child again: often at first, for a short
+    /// command, then rarely, for a server.
+    fn tick(&self) -> Duration {
+        Duration::from_millis(if self.started.elapsed() < Duration::from_secs(2) { 4 } else { 40 })
+    }
+
+    fn label(&self) -> String {
+        self.steps.get(self.index.min(self.steps.len() - 1)).map_or_else(String::new, Step::label)
+    }
+
+    fn stop(mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child::terminate(child, STOP_GRACE);
+        }
+        child::set_busy(false);
+    }
+}
+
+fn colors() -> bool {
+    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+fn status(text: &str) {
+    if colors() {
+        eprintln!("\x1b[1;36mforge watch:\x1b[0m {text}");
+    } else {
+        eprintln!("forge watch: {text}");
+    }
+}
+
+fn paint(text: &str, color: &str) -> String {
+    if colors() { format!("\x1b[{color}m{text}\x1b[0m") } else { text.to_string() }
+}
+
+fn seconds(d: Duration) -> String {
+    format!("{:.2}s", d.as_secs_f64())
+}
+
+/// `a.rs, b.rs (+3 more)`, relative to `base` when below it.
+fn describe(changed: &[PathBuf], base: &Path) -> String {
+    const SHOWN: usize = 3;
+    let mut text = changed.iter().take(SHOWN).map(|p| p.strip_prefix(base).unwrap_or(p).display().to_string()).collect::<Vec<_>>().join(", ");
+    if changed.len() > SHOWN {
+        text += &format!(" (+{} more)", changed.len() - SHOWN);
+    }
+    text
+}
+
+/// Watches until the user stops it (or, with `--once`, a run completes).
+fn watch(opts: &Options, forge: &Path, cwd: &Path, default_root: &Path) -> Result<i32, String> {
+    let mut watcher = Watcher::new(opts, default_root)?;
+    let commands = opts.steps.iter().map(|s| format!("`{}`", s.label())).collect::<Vec<_>>().join(", ");
+    let places = watcher.roots.iter().map(|r| if r.path == cwd { ".".to_string() } else { r.path.strip_prefix(cwd).unwrap_or(&r.path).display().to_string() }).collect::<Vec<_>>().join(", ");
+    status(&format!("watching {places} ({} files, {}) to run {commands}", watcher.files.len(), watcher.notifier.name()));
+    let mut debounce = Debounce::new(opts.debounce);
+    let mut run = (!opts.postpone).then(|| Run::start(&opts.steps, forge));
+    if run.is_none() {
+        status("waiting for a change");
+    }
+    let mut next_scan = Instant::now() + watcher.idle_interval();
+    loop {
+        if child::interrupted() {
+            if let Some(run) = run.take() {
+                run.stop();
+            }
+            return Ok(child::INTERRUPTED_CODE);
+        }
+        if let Some(current) = &mut run
+            && let Some(code) = current.poll()
+        {
+            let (label, took) = (current.label(), seconds(current.started.elapsed()));
+            run = None;
+            child::set_busy(false);
+            match code {
+                0 => status(&format!("{} in {took}: {commands}", paint("ok", "1;32"))),
+                _ => status(&format!("{} in {took}: `{label}` exited with {code}", paint("failed", "1;31"))),
+            }
+            if opts.once {
+                return Ok(code);
+            }
+            status("waiting for a change");
+        }
+        let now = Instant::now();
+        let until = run.as_ref().map_or(next_scan, |run| next_scan.min(now + run.tick()));
+        if watcher.notifier.wait(until.saturating_duration_since(now)) {
+            next_scan = next_scan.min(watcher.last_scan + watcher.min_gap());
+        }
+        if Instant::now() >= next_scan {
+            let changed = watcher.rescan(opts);
+            let now = Instant::now();
+            debounce.add(changed, now);
+            next_scan = now + debounce.remaining(now).unwrap_or_else(|| watcher.idle_interval());
+        }
+        if let Some(changed) = debounce.take_ready(Instant::now()) {
+            let restarted = run.is_some();
+            if let Some(run) = run.take() {
+                run.stop();
+            }
+            if opts.clear {
+                // Clears the screen and what scrolled out of it.
+                eprint!("\x1b[2J\x1b[3J\x1b[H");
+            }
+            status(&format!("{} {}{}", paint("changed", "1;33"), describe(&changed, cwd), if restarted { ": restarting" } else { "" }));
+            run = Some(Run::start(&opts.steps, forge));
+        }
+    }
+}
+
+/// `forge watch <args>`. Returns the exit code.
+pub fn cmd(args: &[String]) -> i32 {
+    let opts = match parse(args) {
+        Ok(opts) => opts,
+        Err(e) => {
+            eprintln!("forge watch: {e}");
+            return 2;
+        }
+    };
+    if opts.help {
+        println!("{HELP}");
+        return 0;
+    }
+    let (forge, cwd) = match (std::env::current_exe(), std::env::current_dir().and_then(|d| d.canonicalize())) {
+        (Ok(forge), Ok(cwd)) => (forge, cwd),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("forge watch: {e}");
+            return 1;
+        }
+    };
+    // The whole workspace: an edit in a sibling crate counts.
+    let root = crate::front::workspace_root(&cwd).unwrap_or_else(|| cwd.clone());
+    child::catch_interrupts();
+    match watch(&opts, &forge, &cwd, &root) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("forge watch: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::private_tmp::PrivateDir;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn forge(list: &[&str]) -> Step {
+        Step::Forge(args(list))
+    }
+
+    fn write(dir: &Path, file: &str, text: &str) {
+        let path = dir.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn options(list: &[&str]) -> Options {
+        parse(&args(list)).unwrap()
+    }
+
+    #[test]
+    fn words_split_like_a_shell() {
+        assert_eq!(split_words("run -- --port 1").unwrap(), ["run", "--", "--port", "1"]);
+        assert_eq!(split_words("  test  'a b'  \"c \\\"d\\\"\" e\\ f ''").unwrap(), ["test", "a b", "c \"d\"", "e f", ""]);
+        assert_eq!(split_words("").unwrap(), Vec::<String>::new());
+        assert!(split_words("test 'open").is_err());
+        assert!(split_words("test \"open").is_err());
+    }
+
+    #[test]
+    fn options_are_parsed() {
+        let o = options(&[]);
+        assert_eq!(o.steps, [forge(&["check"])]);
+        assert_eq!((o.debounce, o.clear, o.postpone, o.once, o.vcs_ignores), (Duration::from_millis(150), false, false, false, true));
+
+        // The commands keep their order, whatever they are.
+        let o = options(&["-x", "check", "-s", "echo done", "--exec=test -p app", "-xclippy", "-x", "cargo doc", "--", "run", "--", "a b"]);
+        assert_eq!(o.steps, [forge(&["check"]), Step::Shell("echo done".into()), forge(&["test", "-p", "app"]), forge(&["clippy"]), forge(&["doc"]), forge(&["run", "--", "a b"])]);
+
+        let o = options(&["-w", "src", "--watch=Cargo.toml", "-i", "*.snap", "--ignore", "docs", "--debounce-ms", "20", "-c", "--postpone", "--once", "--poll", "--no-vcs-ignores"]);
+        assert_eq!(o.roots, [PathBuf::from("src"), PathBuf::from("Cargo.toml")]);
+        assert_eq!(o.ignores, ["*.snap", "docs"]);
+        assert_eq!((o.debounce, o.clear, o.postpone, o.once, o.poll, o.vcs_ignores), (Duration::from_millis(20), true, true, true, true, false));
+
+        for bad in [&["-x"][..], &["--debounce-ms", "soon"], &["--frobnicate"], &["check"], &["-x", ""], &["--once=1"]] {
+            assert!(parse(&args(bad)).is_err(), "{bad:?}");
+        }
+        assert!(options(&["--help"]).help);
+    }
+
+    #[test]
+    fn globs_match() {
+        let yes = [("*.rs", "main.rs"), ("*", "a"), ("a?c", "abc"), ("src/*.rs", "src/a.rs"), ("src/**", "src/a/b.rs"), ("**/gen", "gen"), ("**/gen", "a/b/gen"), ("a/**/z", "a/z"), ("a/**/z", "a/b/c/z"), ("[a-c]x", "bx"), ("[!a-c]x", "dx"), ("*.sw[a-p]", "x.swp"), ("a\\*", "a*"), ("", "")];
+        for (pattern, text) in yes {
+            assert!(glob(pattern.as_bytes(), text.as_bytes()), "{pattern} should match {text}");
+        }
+        let no = [("*.rs", "src/main.rs"), ("a?c", "a/c"), ("src/*.rs", "src/a/b.rs"), ("**/gen", "regen"), ("[a-c]x", "dx"), ("[!a-c]x", "bx"), ("a\\*", "ab"), ("a", "ab"), ("ab", "a")];
+        for (pattern, text) in no {
+            assert!(!glob(pattern.as_bytes(), text.as_bytes()), "{pattern} should not match {text}");
+        }
+    }
+
+    #[test]
+    fn ignore_rules_follow_gitignore() {
+        let ignore = Ignore::new("# comment\n*.log\n!keep.log\n/dist/\ndocs/gen\nbuild/\n", &args(&["*.snap", "fixtures"]));
+        let ignored = |rel: &str, is_dir: bool| ignore.matches(rel, rel.rsplit('/').next().unwrap(), is_dir);
+        // By name anywhere, unless a later rule takes it back.
+        assert!(ignored("a.log", false) && ignored("deep/down/a.log", false));
+        assert!(!ignored("keep.log", false) && !ignored("deep/keep.log", false));
+        // Anchored patterns match the whole path.
+        assert!(ignored("dist", true) && !ignored("sub/dist", true) && !ignored("dist", false));
+        assert!(ignored("docs/gen", true) && !ignored("other/docs/gen", true));
+        assert!(ignored("a/build", true) && !ignored("a/build", false));
+        // -i.
+        assert!(ignored("tests/x.snap", false) && ignored("tests/fixtures", true) && ignored("fixtures", false));
+        assert!(!ignored("src/main.rs", false) && !ignored("src", true) && !ignored(".cargo/config.toml", false));
+    }
+
+    #[test]
+    fn build_and_editor_files_are_always_ignored() {
+        let ignore = Ignore::new("!target\n!.git\n", &[]);
+        for dir in [".git", "a/.git", ".hg", ".svn", ".jj", ".forge", "web/node_modules", "target"] {
+            assert!(ignore.matches(dir, dir.rsplit('/').next().unwrap(), true), "{dir}");
+        }
+        // A module named `target` is not cargo's directory.
+        assert!(!ignore.matches("src/target", "target", true));
+        for file in ["main.rs~", ".#main.rs", "#main.rs#", ".main.rs.swp", "main.rs.swx", "x.tmp", ".DS_Store", "4913", "main.rs___jb_tmp___", ".goutputstream-AB12"] {
+            assert!(temporary(file) && ignore.matches(file, file, false), "{file}");
+        }
+        for file in ["main.rs", ".gitignore", ".env", "sw", "a.swift", "tmp", "notes.txt"] {
+            assert!(!temporary(file), "{file}");
+        }
+    }
+
+    fn roots(dir: &Path, opts: &Options) -> Vec<Root> {
+        let path = dir.canonicalize().unwrap();
+        vec![Root { ignore: Root::load_ignore(&path, opts), path }]
+    }
+
+    fn names(dir: &Path, paths: &[PathBuf]) -> Vec<String> {
+        let dir = dir.canonicalize().unwrap();
+        paths.iter().map(|p| p.strip_prefix(&dir).unwrap().to_str().unwrap().replace('\\', "/")).collect()
+    }
+
+    #[test]
+    fn scans_skip_what_is_ignored() {
+        let dir = PrivateDir::new("watch-scan").unwrap();
+        let d = dir.path();
+        for file in ["Cargo.toml", "src/main.rs", "src/target/mod.rs", "src/deep/er/x.rs", ".cargo/config.toml"] {
+            write(d, file, "x");
+        }
+        for file in ["target/debug/app", ".git/HEAD", ".forge/x", "out/CACHEDIR.TAG", "out/debug/app.d", "src/main.rs~", "src/.main.rs.swp", "gen/a.rs", "notes.snap", "web/node_modules/p/index.js"] {
+            write(d, file, "x");
+        }
+        write(d, ".gitignore", "/gen\n");
+        let opts = options(&["-i", "*.snap"]);
+        let found = scan(&roots(d, &opts));
+        let mut files = names(d, &found.files.keys().cloned().collect::<Vec<_>>());
+        files.sort();
+        assert_eq!(files, [".cargo/config.toml", ".gitignore", "Cargo.toml", "src/deep/er/x.rs", "src/main.rs", "src/target/mod.rs"]);
+        let mut pruned = names(d, &found.pruned);
+        pruned.sort();
+        assert_eq!(pruned, [".forge", ".git", "gen", "out", "target", "web/node_modules"]);
+        assert!(found.dirs.contains(&d.canonicalize().unwrap().join("src/deep/er")));
+
+        // Without the .gitignore, `gen` is watched.
+        let found = scan(&roots(d, &options(&["--no-vcs-ignores"])));
+        assert!(found.files.contains_key(&d.canonicalize().unwrap().join("gen/a.rs")));
+    }
+
+    #[test]
+    fn a_file_can_be_a_root() {
+        let dir = PrivateDir::new("watch-file").unwrap();
+        write(dir.path(), "Cargo.toml", "a");
+        write(dir.path(), "other.txt", "a");
+        let file = dir.path().canonicalize().unwrap().join("Cargo.toml");
+        let root = vec![Root { path: file.clone(), ignore: Ignore::default() }];
+        let before = scan(&root);
+        assert_eq!(before.files.keys().collect::<Vec<_>>(), [&file]);
+        write(dir.path(), "Cargo.toml", "longer");
+        write(dir.path(), "other.txt", "longer");
+        assert_eq!(diff(&before.files, &scan(&root).files), [file]);
+    }
+
+    #[test]
+    fn changes_are_detected() {
+        let dir = PrivateDir::new("watch-diff").unwrap();
+        let d = dir.path();
+        for file in ["a.rs", "b.rs", "sub/c.rs", "sub/d.rs"] {
+            write(d, file, "one");
+        }
+        let opts = options(&[]);
+        let roots = roots(d, &opts);
+        let before = scan(&roots).files;
+        assert_eq!(diff(&before, &scan(&roots).files), Vec::<PathBuf>::new());
+
+        // Another size, another time, a new file, a file that is gone; an
+        // ignored file does not count.
+        write(d, "a.rs", "longer");
+        let later = fs::File::options().write(true).open(d.join("b.rs")).unwrap();
+        later.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+        write(d, "sub/new.rs", "one");
+        fs::remove_file(d.join("sub/d.rs")).unwrap();
+        write(d, "target/debug/x", "one");
+        write(d, "sub/c.rs~", "one");
+        let after = scan(&roots).files;
+        assert_eq!(names(d, &diff(&before, &after)), ["a.rs", "b.rs", "sub/d.rs", "sub/new.rs"]);
+        assert_eq!(diff(&after, &scan(&roots).files), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn debounce_waits_for_quiet() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let mut d = Debounce::new(ms(100));
+        assert_eq!((d.remaining(t0), d.take_ready(t0)), (None, None));
+        d.add(Vec::new(), t0);
+        assert_eq!(d.remaining(t0), None);
+
+        d.add(paths(&["b", "a"]), t0);
+        assert_eq!((d.remaining(t0 + ms(30)), d.take_ready(t0 + ms(99))), (Some(ms(70)), None));
+        // Another change starts the wait again; a file counts once.
+        d.add(paths(&["a", "c"]), t0 + ms(60));
+        assert_eq!(d.take_ready(t0 + ms(120)), None);
+        assert_eq!(d.remaining(t0 + ms(120)), Some(ms(40)));
+        assert_eq!(d.take_ready(t0 + ms(160)), Some(paths(&["a", "b", "c"])));
+        assert_eq!((d.remaining(t0 + ms(160)), d.take_ready(t0 + ms(500))), (None, None));
+
+        // No delay: due at once.
+        let mut d = Debounce::new(Duration::ZERO);
+        d.add(paths(&["a"]), t0);
+        assert_eq!(d.take_ready(t0), Some(paths(&["a"])));
+    }
+
+    #[test]
+    fn changed_files_are_described() {
+        let base = Path::new("/work/app");
+        let paths: Vec<PathBuf> = ["/work/app/src/a.rs", "/work/app/b.rs", "/elsewhere/c.rs", "/work/app/d.rs", "/work/app/e.rs"].iter().map(PathBuf::from).collect();
+        assert_eq!(describe(&paths[..2], base).replace('\\', "/"), "src/a.rs, b.rs");
+        assert_eq!(describe(&paths, base).replace('\\', "/"), "src/a.rs, b.rs, /elsewhere/c.rs (+2 more)");
+    }
+
+    /// Scans until `watcher` reports a change.
+    fn next_change(watcher: &mut Watcher, opts: &Options) -> Vec<PathBuf> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            watcher.notifier.wait(Duration::from_millis(20));
+            let changed = watcher.rescan(opts);
+            if !changed.is_empty() {
+                return changed;
+            }
+            assert!(Instant::now() < deadline, "no change was seen");
+        }
+    }
+
+    #[test]
+    fn the_watcher_sees_edits_and_new_ignore_rules() {
+        let dir = PrivateDir::new("watch-live").unwrap();
+        let d = dir.path();
+        write(d, "src/lib.rs", "one");
+        write(d, "gen/out.rs", "one");
+        let opts = options(&["--poll"]);
+        let mut watcher = Watcher::new(&opts, d).unwrap();
+        assert_eq!(watcher.notifier.name(), "polling");
+        assert_eq!(watcher.files.len(), 2);
+        write(d, "src/lib.rs", "three");
+        assert_eq!(names(d, &next_change(&mut watcher, &opts)), ["src/lib.rs"]);
+        // The .gitignore is read again when it changes.
+        write(d, ".gitignore", "gen\n");
+        assert_eq!(names(d, &next_change(&mut watcher, &opts)), [".gitignore"]);
+        assert_eq!(names(d, &next_change(&mut watcher, &opts)), ["gen/out.rs"]);
+        write(d, "gen/out.rs", "longer");
+        write(d, "src/new.rs", "one");
+        assert_eq!(names(d, &next_change(&mut watcher, &opts)), ["src/new.rs"]);
+        assert!(Watcher::new(&options(&["-w", "/no/such/place"]), d).is_err());
+    }
+
+    /// The system's notifier wakes the loop up for a watched file, in a
+    /// directory made after the watch started too.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_system_reports_changes() {
+        let dir = PrivateDir::new("watch-native").unwrap();
+        let d = dir.path();
+        write(d, "src/lib.rs", "one");
+        write(d, "target/CACHEDIR.TAG", "");
+        let opts = options(&[]);
+        let mut watcher = Watcher::new(&opts, d).unwrap();
+        if watcher.notifier.name() == "polling" {
+            eprintln!("no notifier here: only polling was tested");
+            return;
+        }
+        // Events from before the watch can still arrive.
+        while watcher.notifier.wait(Duration::from_millis(300)) {}
+        let woken_by = |watcher: &mut Watcher, file: &str| {
+            write(d, file, "more text");
+            let woken = watcher.notifier.wait(Duration::from_secs(20));
+            let changed = if woken { next_change(watcher, &opts) } else { Vec::new() };
+            while watcher.notifier.wait(Duration::from_millis(300)) {}
+            (woken, names(d, &changed))
+        };
+        assert_eq!(woken_by(&mut watcher, "src/lib.rs"), (true, vec!["src/lib.rs".to_string()]));
+        assert_eq!(woken_by(&mut watcher, "src/new/deep/mod.rs"), (true, vec!["src/new/deep/mod.rs".to_string()]));
+        assert_eq!(woken_by(&mut watcher, "src/new/deep/mod.rs"), (true, vec!["src/new/deep/mod.rs".to_string()]));
+    }
+
+    /// Runs the chain to its end, like the loop does.
+    #[cfg(unix)]
+    fn run_chain(steps: &[Step]) -> i32 {
+        let forge = PathBuf::from("/no/forge/here");
+        let mut run = Run::start(steps, &forge);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(code) = run.poll() {
+                run.stop();
+                return code;
+            }
+            assert!(Instant::now() < deadline, "the chain never ended");
+            std::thread::sleep(run.tick());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commands_run_in_order_until_one_fails() {
+        let dir = PrivateDir::new("watch-chain").unwrap();
+        let log = dir.path().join("log");
+        let say = |word: &str, code: i32| Step::Shell(format!("echo {word} >> '{}'; exit {code}", log.display()));
+        assert_eq!(run_chain(&[say("one", 0), say("two", 0), say("three", 0)]), 0);
+        assert_eq!(fs::read_to_string(&log).unwrap(), "one\ntwo\nthree\n");
+        fs::remove_file(&log).unwrap();
+        assert_eq!(run_chain(&[say("one", 0), say("two", 3), say("three", 0)]), 3);
+        assert_eq!(fs::read_to_string(&log).unwrap(), "one\ntwo\n");
+        // A command that cannot start ends the chain too.
+        assert_eq!(run_chain(&[Step::Forge(args(&["check"])), say("never", 0)]), 127);
+        assert_eq!(fs::read_to_string(&log).unwrap(), "one\ntwo\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_running_command_is_stopped_with_its_children() {
+        let dir = PrivateDir::new("watch-stop").unwrap();
+        let marker = dir.path().join("started");
+        let steps = [Step::Shell(format!("touch '{}'; sleep 60 & wait", marker.display())), Step::Shell("exit 9".into())];
+        let forge = PathBuf::from("/no/forge/here");
+        let mut run = Run::start(&steps, &forge);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !marker.exists() {
+            assert_eq!(run.poll(), None);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let start = Instant::now();
+        run.stop();
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+}

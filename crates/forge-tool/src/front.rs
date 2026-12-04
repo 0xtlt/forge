@@ -368,7 +368,7 @@ fn workspace_manifest<'a>(start: &Path, project: Option<&'a toml_edit::Document<
 /// [`workspace_manifest`] finds its manifest. Canonical. What counts is
 /// that the workspace's crates are below it: a root that is too high up
 /// only means that fewer checkouts share units.
-fn workspace_root(start: &Path) -> Option<PathBuf> {
+pub(crate) fn workspace_root(start: &Path) -> Option<PathBuf> {
     let mut nearest = None;
     for dir in start.ancestors() {
         if let Some(doc) = read_manifest(dir) {
@@ -470,7 +470,7 @@ impl Toolchain {
         Toolchain::new(tool_in(dir, "cargo"), tool_in(dir, "rustc"), source)
     }
 
-    fn sysroot(&self) -> &Path {
+    pub(crate) fn sysroot(&self) -> &Path {
         self.rustc.parent().and_then(Path::parent).unwrap_or(Path::new(""))
     }
 

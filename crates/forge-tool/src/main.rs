@@ -6,6 +6,8 @@
 //! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store] [--host-macros]
 //!             [--power auto|eco|max]
 //! forge <any other cargo command>    # passed to cargo unchanged
+//! forge watch [-x CMD]... [-w PATH]  # run forge commands again when sources change
+//! forge test --fast [-j N] ...       # every test in its own process, in parallel
 //! forge store status | gc | path     # the shared build store
 //! forge worktree seed [FROM]         # reuse another worktree's target dir
 //! forge du [DIR]                     # real disk use of a target dir
@@ -23,6 +25,7 @@
 //! forge gen     out.fir [N]          # synthetic benchmark module (N functions)
 //! ```
 
+mod child;
 mod doctor;
 mod front;
 mod install;
@@ -35,6 +38,8 @@ mod private_tmp;
 mod scheduler;
 mod sha256;
 mod store;
+mod test_runner;
+mod watch;
 #[cfg(unix)]
 mod worktree;
 mod wrapper;
@@ -69,6 +74,12 @@ fn usage() -> ExitCode {
          \x20     --power auto|eco|max  how much of the machine to use (also FORGE_POWER): auto leaves\n\
          \x20                  4 cores free, and is eco on battery: half the P-cores, low clocks\n\
          \x20 forge <any other cargo command>   (passed to cargo unchanged)\n\
+         \x20 forge watch [-x CMD]... [-s SHELL]... [-w PATH]... [-i GLOB]... [--debounce-ms N] [--clear]\n\
+         \x20             [--postpone] [--once] [--poll] [-- ARGS]   run `forge CMD` (default: check) again\n\
+         \x20                  when the sources change (forge watch --help)\n\
+         \x20 forge test --fast [-j N] [--retries N] [--timeout SECS] [--no-fail-fast] [--junit PATH]\n\
+         \x20             [--filter SUBSTR] [--ignored | --include-ignored] [--list] [--no-capture]\n\
+         \x20                  every test in its own process, in parallel (forge test --fast --help)\n\
          \x20 forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | path\n\
          \x20 forge du [DIR]                     real disk use of a target dir\n\
          \x20 forge worktree seed [FROM] [--force]   clone another worktree's dependencies into target\n\
@@ -449,6 +460,8 @@ fn main() -> ExitCode {
         Some("du") => return child_exit_code(front::du_cmd(&argv[1..])),
         Some("doctor") => return child_exit_code(doctor::run(&argv[1..])),
         Some("setup") => return child_exit_code(front::setup_cmd(&argv[1..])),
+        Some("watch") => return child_exit_code(watch::cmd(&argv[1..])),
+        Some(_) if test_runner::wanted(&argv) => return child_exit_code(test_runner::run(&argv)),
         Some(_) => return child_exit_code(front::cargo(&argv)),
     }
     let Some(a) = parse_args(argv.into_iter()) else { return usage() };

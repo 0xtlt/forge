@@ -198,7 +198,25 @@ forge store status                # size, units, space saved
 forge store gc [--older-than DAYS] [--max-size 5G] [--all]
 forge du                          # what ./target really costs on disk
 forge worktree seed [FROM]        # start a git worktree with the dependencies built in another
+forge watch -x check -x test      # run them again when a source file changes
+forge test --fast                 # every test in its own process, in parallel
 ```
+
+`forge watch` (in place of cargo-watch) runs `forge check`, or each `-x CMD`
+in order, when a file of the workspace changes: FSEvents on macOS and
+inotify on Linux wake it up, so it uses no CPU while it waits, and it scans
+on a timer elsewhere (`--poll` forces that). Target directories, `.git`,
+editors' temporary files and what the root `.gitignore` names are ignored,
+with `-i GLOB` for more and `-w PATH` to watch something else. An edit
+during a run stops it (SIGTERM to the whole process group) and starts over;
+`--debounce-ms N` (150), `--clear`, `--postpone` and `--once` are there too.
+
+`forge test --fast` (like cargo-nextest) builds the test binaries as
+`forge test --no-run` does, lists their tests and runs each one in its own
+process, `-j N` at a time: `--retries N` for flaky tests, `--timeout SECS`,
+`--no-fail-fast`, `--junit PATH`, `--filter SUBSTR`, `--ignored`,
+`--include-ignored`, `--list`, `--no-capture`. It exits with 100 when a
+test fails. Doctests are not run; plain `forge test` is cargo's runner.
 
 `forge`'s own flags: `--llvm` (compile with LLVM), `--no-store`,
 `--power auto|eco|max` (see "Power and CPU use"),
