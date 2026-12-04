@@ -127,10 +127,15 @@ fn main() {
         h.add(b.compare_exchange(true, false, SeqCst, SeqCst).is_ok() as u128);
     }
     drop(h);
-    let mut h = Hash::new("threads");
-    let (c, s, n) = threads();
-    h.add(c as u128 ^ (s as u128) << 64 ^ n as u128);
-    drop(h);
+    if cfg!(target_os = "wasi") {
+        // wasm32-wasip1 has no threads.
+        println!("threads skip");
+    } else {
+        let mut h = Hash::new("threads");
+        let (c, s, n) = threads();
+        h.add(c as u128 ^ (s as u128) << 64 ^ n as u128);
+        drop(h);
+    }
     let mut h = Hash::new("volatile");
     let mut buf = [0u32; 8];
     for k in 0..20 {

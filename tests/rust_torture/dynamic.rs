@@ -215,6 +215,11 @@ fn main() {
         h.add(v as u128);
     }
     drop(h);
+    if cfg!(panic = "abort") {
+        // wasm32-wasip1: a panic aborts, nothing to catch.
+        println!("unwind skip");
+        return;
+    }
     let mut h = Hash::new("unwind");
     for k in 0..16 {
         let r = catch_unwind(|| nested_catch(bb(k)));

@@ -14,6 +14,12 @@ the outputs must be identical.
   tests/torture_gen.py --seeds 0:200                  # Forge O0..O3 on aarch64
   tests/torture_gen.py --seeds 0:50 --target x86_64-apple-darwin
   tests/torture_gen.py --seed 17 --print              # the program of one seed
+  tests/torture_gen.py --seeds 0:250 --target wasm32-wasip1 --opts "0 2 3 s z 3+simd128"
+An opt is a level with optional `+simd128` (-Ctarget-feature=+simd128) and
+`+lto` (FORGE_LTO=1) suffixes. wasm32-wasip1 modules must pass
+`WebAssembly.validate` and run under Node's WASI (tests/wasm/run_wasi.mjs).
+A build that runs past the timeout fails at every level but 0 (an infinite
+loop LLVM's build does not have).
 Failing programs are kept in target-tests/torture-gen/fail-<seed>.rs.
 """
 
@@ -28,7 +34,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 # The plugin links against the pinned nightly's rustc.
 TOOLCHAIN = next(l.split('"')[1] for l in (ROOT / "rust-toolchain.toml").read_text().splitlines() if l.startswith("channel"))
-RUN_TIMEOUT = 30
+RUN_TIMEOUT = int(os.environ.get("TORTURE_TIMEOUT", "30"))
 RUSTC = [str(Path.home() / ".cargo/bin/rustc"), f"+{TOOLCHAIN}", "--edition=2021", "-Cdebuginfo=0", "-Coverflow-checks=on"]
 
 INTS = ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "u128", "i128", "usize", "isize"]
@@ -37,9 +43,11 @@ FLOATS = ["f32", "f64"]
 
 
 class Gen:
-    def __init__(self, seed):
+    def __init__(self, seed, ptr_bits=64):
         self.r = random.Random(seed)
+        self.bits = dict(BITS, usize=ptr_bits, isize=ptr_bits)
         self.funcs = []  # (name, [param types], ret type)
+        self.helpers = []  # source of the tuple-returning functions
         self.n = 0
 
     def fresh(self, p="v"):
@@ -50,7 +58,7 @@ class Gen:
         r = self.r
         if t in FLOATS:
             return r.choice(["0.0", "-0.0", "1.5", "-2.25", "1e10", "-3e-5", "255.75", "65536.5", "-129.5", "4294967296.0", f"{r.uniform(-1e6, 1e6):.3f}"]) + f"_{t}"
-        b = BITS[t]
+        b = self.bits[t]
         signed = t.startswith("i")
         c = r.random()
         if c < 0.3:
@@ -139,7 +147,7 @@ class Gen:
             for v in vals:
                 if t.startswith("u") and v < 0:
                     continue
-                if v >= (1 << (BITS[t] - 1)) - 1:
+                if v >= (1 << (self.bits[t] - 1)) - 1:
                     continue
                 arms.append(f"{v} => {self.expr(t, env, d + 2)},")
             return f"(match {a} {{ {' '.join(arms)} _ => {self.expr(t, env, d + 2)} }})"
@@ -176,7 +184,7 @@ class Gen:
         out = []
         env = dict(env)
         for _ in range(r.randrange(2, 7)):
-            k = r.randrange(10)
+            k = r.randrange(12)
             p = "    " * ind
             if k < 3 or not env:
                 t = r.choice(INTS + FLOATS)
@@ -223,6 +231,49 @@ class Gen:
                 env[v] = t
             elif k == 9 and loop and r.random() < 0.5:
                 out.append(f"{p}if {self.cond(env, 2)} {{ {r.choice(['break', 'continue'])} {loop}; }}")
+            elif k == 10 and depth < 3:
+                # Element-wise loops over arrays (vectorizable) and a reduction.
+                t = r.choice(INTS + FLOATS)
+                n = r.randrange(1, 40)
+                a, b = self.fresh("va"), self.fresh("vb")
+                out.append(f"{p}let mut {a}: [{t}; {n}] = core::array::from_fn(|j| (j as {t}) * {self.lit(t)} + {self.lit(t)});" if t in FLOATS else
+                           f"{p}let mut {a}: [{t}; {n}] = core::array::from_fn(|j| (j as {t}).wrapping_mul({self.lit(t)}) ^ {self.lit(t)});")
+                out.append(f"{p}let {b}: [{t}; {n}] = core::array::from_fn(|j| bb({a}[({n} - 1 - j)]));")
+                x = self.expr(t, env)
+                j = self.fresh("j")
+                if t in FLOATS:
+                    op = r.choice(["+", "-", "*"])
+                    out.append(f"{p}for {j} in 0..{n} {{ {a}[{j}] = {a}[{j}] {op} {b}[{j}] * ({x}); }}")
+                    v = self.fresh()
+                    out.append(f"{p}let mut {v}: {t} = {a}.iter().fold(0.0, |s, &e| s + e);")
+                else:
+                    op = r.choice(["wrapping_add", "wrapping_sub", "wrapping_mul", "min", "max", "saturating_add", "saturating_sub"])
+                    bit = r.choice(["&", "|", "^"])
+                    out.append(f"{p}for {j} in 0..{n} {{ {a}[{j}] = {a}[{j}].{op}({b}[{j}]) {bit} ({x}); }}")
+                    if r.random() < 0.5:
+                        out.append(f"{p}for e in {a}.iter_mut() {{ *e = e.wrapping_shl({r.randrange(0, 70)}); }}")
+                    v = self.fresh()
+                    red = r.choice(["s.wrapping_add(e)", "s ^ e", "s.max(e)", "s.min(e)"])
+                    out.append(f"{p}let mut {v}: {t} = {a}.iter().fold({self.lit(t)}, |s, &e| {red});")
+                out.append(f"{p}h = mix(h, {v} as u64 ^ ({v} as u128 >> 64) as u64);" if t not in FLOATS else f"{p}h = mix(h, fbits({v} as f64));")
+                env[v] = t
+            elif k == 11:
+                # Tuples and arrays returned by value (multi-value results, sret).
+                ta, tb = r.choice(INTS), r.choice(INTS)
+                m = r.randrange(0, 6)
+                name = f"pair{len(self.helpers)}"
+                arr = f", [{ta}; {m}]" if m else ""
+                arrv = f", [a.wrapping_add(b as {ta}); {m}]" if m else ""
+                self.helpers.append(
+                    f"#[inline(never)]\nfn {name}(a: {ta}, b: {tb}) -> ({tb}, {ta}, u64{arr}) {{ "
+                    f"(b.rotate_left(a as u32) ^ (a as {tb}), a.wrapping_mul(b as {ta}).swap_bytes(), (a as u64).wrapping_add(b as u64){arrv}) }}")
+                x, y, z = self.fresh(), self.fresh(), self.fresh()
+                rest = ", w" if m else ""
+                out.append(f"{p}let ({x}, {y}, {z}{rest}) = {name}({self.expr(ta, env)}, {self.expr(tb, env)});")
+                if m:
+                    out.append(f"{p}for e in w.iter() {{ h = mix(h, *e as u64); }}")
+                out.append(f"{p}let mut {x} = {x}; let mut {y} = {y}; let mut {z} = {z};")
+                env.update({x: tb, y: ta, z: "u64"})
         return out
 
     def function(self, idx):
@@ -252,6 +303,7 @@ class Gen:
             "#[inline(always)] fn mix(h: u64, v: u64) -> u64 { (h ^ v).wrapping_mul(0x100000001b3).rotate_left(5) }",
             "#[inline(always)] fn fbits(x: f64) -> u64 { if x.is_nan() { 7 } else { (x + 0.0).to_bits() } }",
         ]
+        out += self.helpers
         out += fs
         out.append("fn main() {")
         for name, params, ret in self.funcs:
@@ -266,45 +318,100 @@ def run(cmd, timeout=600):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
-def run_exe(exe):
+def is_wasm(target):
+    return target.startswith("wasm32")
+
+
+def run_exe(exe, target=""):
     """Runs a generated program; None when it takes too long. Calls inside
     nested loops can make a program that LLVM's -O2 reduces to nothing
-    run for minutes unoptimized (LLVM's own -O0 build too)."""
+    run for minutes unoptimized (LLVM's own -O0 build too). A wasm32-wasip1
+    module runs under Node's WASI (tests/wasm/run_wasi.mjs)."""
+    cmd = [str(exe)]
+    if is_wasm(target):
+        cmd = ["node", "--no-warnings", str(ROOT / "tests/wasm/run_wasi.mjs"), str(exe)]
     try:
-        return run([str(exe)], timeout=RUN_TIMEOUT)
+        return run(cmd, timeout=RUN_TIMEOUT)
     except subprocess.TimeoutExpired:
         return None
 
 
+def wasm_invalid(module):
+    """`WebAssembly.validate`'s complaint about a module, or "" when valid."""
+    js = "const m=require('fs').readFileSync(process.argv[1]);try{new WebAssembly.Module(m)}catch(e){console.log(e.message);process.exit(1)}"
+    p = run(["node", "--no-warnings", "-e", js, str(module)])
+    return "" if p.returncode == 0 else (p.stdout.strip() or "invalid")
+
+
+def config(spec):
+    """Rustc flags and environment of an opt configuration: a level with
+    optional `+simd128` (-Ctarget-feature=+simd128) and `+lto` (FORGE_LTO=1)
+    suffixes, as in `3+simd128`."""
+    level, *extra = spec.split("+")
+    flags, env = [f"-Copt-level={level}"], dict(os.environ)
+    env.pop("FORGE_LTO", None)
+    for e in extra:
+        if e == "lto":
+            env["FORGE_LTO"] = "1"
+        else:
+            flags.append(f"-Ctarget-feature=+{e}")
+    return level, flags, env
+
+
 def check(seed, args, out):
     src = out / f"g{seed}.rs"
-    src.write_text(Gen(seed).program())
+    wasm = is_wasm(args.target)
+    src.write_text(Gen(seed, 32 if wasm else 64).program())
     tgt = ["--target", args.target] if args.target else []
-    ref = out / f"g{seed}-llvm"
+    ext = ".wasm" if wasm else ""
+    ref = out / f"g{seed}-llvm{ext}"
     p = run(RUSTC + tgt + ["-Copt-level=2", str(src), "-o", str(ref)])
     if p.returncode != 0:
         return f"seed {seed}: generator made a program LLVM rejects\n{p.stderr[-2000:]}"
-    want = run_exe(ref)
+    want = run_exe(ref, args.target)
     if want is None:
         src.unlink(missing_ok=True)
         ref.unlink(missing_ok=True)
-        return ""
+        return None
     problems = []
+    unopt = []  # LLVM's -O0 build, the arbiter when Forge's output differs
+
+    def llvm_o0():
+        if not unopt:
+            exe = out / f"g{seed}-llvm0{ext}"
+            p = run(RUSTC + tgt + ["-Copt-level=0", str(src), "-o", str(exe)])
+            unopt.append(run_exe(exe, args.target) if p.returncode == 0 else None)
+            exe.unlink(missing_ok=True)
+        return unopt[0]
+
     for opt in args.opts.split():
-        exe = out / f"g{seed}-forge{opt}"
-        p = run(RUSTC + tgt + [f"-Zcodegen-backend={args.plugin}", f"-Copt-level={opt}", str(src), "-o", str(exe)])
+        level, flags, env = config(opt)
+        exe = out / f"g{seed}-forge{opt}{ext}"
+        p = subprocess.run(RUSTC + tgt + [f"-Zcodegen-backend={args.plugin}", *flags, str(src), "-o", str(exe)], capture_output=True, text=True, timeout=600, env=env)
         if p.returncode != 0:
             problems.append(f"seed {seed} O{opt}: Forge build failed\n{p.stderr[-1500:]}")
             continue
-        got = run_exe(exe)
+        if wasm and (why := wasm_invalid(exe)):
+            problems.append(f"seed {seed} O{opt}: WebAssembly.validate rejects the module: {why}")
+            exe.unlink(missing_ok=True)
+            continue
+        got = run_exe(exe, args.target)
         if got is None:
-            if opt == "0":
+            if level == "0":
                 print(f"seed {seed} O{opt}: skipped, runs longer than {RUN_TIMEOUT} s", flush=True)
             else:
                 problems.append(f"seed {seed} O{opt}: Forge binary timed out after {RUN_TIMEOUT} s (possible infinite-loop miscompile)")
             exe.unlink(missing_ok=True)
             continue
         if (got.stdout, got.returncode) != (want.stdout, want.returncode):
+            o0 = llvm_o0()
+            if o0 is not None and (o0.stdout, o0.returncode) == (got.stdout, got.returncode):
+                # LLVM's -O2 build disagrees with its own -O0 build, and Forge
+                # prints what -O0 prints: an LLVM miscompile (as
+                # `0.0 / (x as f32)` folded to a signed zero when x is 0).
+                print(f"seed {seed} O{opt}: matches LLVM -O0, not LLVM -O2 (LLVM -O2 miscompiles)", flush=True)
+                exe.unlink(missing_ok=True)
+                continue
             diff = [f"  llvm {a!r}\n  forge {b!r}" for a, b in zip(want.stdout.splitlines(), got.stdout.splitlines()) if a != b][:3]
             problems.append(f"seed {seed} O{opt}: output differs (exit {want.returncode} vs {got.returncode})\n" + "\n".join(diff) + got.stderr[-500:])
         exe.unlink(missing_ok=True)
@@ -326,18 +433,20 @@ def main():
     ap.add_argument("--plugin", default=str(ROOT / "target-plugin/release/librustc_codegen_forge.dylib"))
     args = ap.parse_args()
     if args.seed is not None and args.print:
-        sys.stdout.write(Gen(args.seed).program())
+        sys.stdout.write(Gen(args.seed, 32 if is_wasm(args.target) else 64).program())
         return 0
     a, b = (args.seed, args.seed + 1) if args.seed is not None else map(int, args.seeds.split(":"))
     out = ROOT / "target-tests" / ("torture-gen" + (f"-{args.target}" if args.target else ""))
     out.mkdir(parents=True, exist_ok=True)
-    fails = 0
+    fails = skipped = 0
     with ThreadPoolExecutor(args.jobs) as ex:
         for seed, res in zip(range(a, b), ex.map(lambda s: check(s, args, out), range(a, b))):
-            if res:
+            if res is None:
+                skipped += 1
+            elif res:
                 fails += 1
                 print(res, flush=True)
-    print(f"{b - a} programs, {fails} failing")
+    print(f"{b - a} programs, {fails} failing, {skipped} skipped (LLVM's build runs longer than {RUN_TIMEOUT} s)")
     return 1 if fails else 0
 
 
