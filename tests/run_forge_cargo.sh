@@ -9,9 +9,11 @@
 
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# The plugin links against the pinned nightly's rustc (rust-toolchain.toml), not whatever `nightly` is today.
+TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}
 FORGE=${1:-$ROOT/target-plugin/release/forge}
 export FORGE_BACKEND=${2:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
-CARGO="$HOME/.cargo/bin/cargo +nightly"
+CARGO="$HOME/.cargo/bin/cargo +$TOOLCHAIN"
 T=$(mktemp -d "${TMPDIR:-/tmp}/forge-cargo-test.XXXXXX")
 T=$(cd "$T" && pwd -P)
 export FORGE_HOME=$T/home
@@ -409,8 +411,8 @@ check "a profile with LTO: same output as cargo's binary" "$($T/ref2/release/rea
 
 # FORGE_BUILD_STD=1: std is compiled by Forge too (cargo -Zbuild-std), once
 # for the projects that share a profile.
-HOST=$($HOME/.cargo/bin/rustc +nightly -vV | sed -n 's/^host: //p')
-if [ -f "$($HOME/.cargo/bin/rustc +nightly --print sysroot)/lib/rustlib/src/rust/library/std/Cargo.toml" ]; then
+HOST=$($HOME/.cargo/bin/rustc +$TOOLCHAIN -vV | sed -n 's/^host: //p')
+if [ -f "$($HOME/.cargo/bin/rustc +$TOOLCHAIN --print sysroot)/lib/rustlib/src/rust/library/std/Cargo.toml" ]; then
   cd $T/one && log=$(FORGE_BUILD_STD=1 $FORGE build --release 2>&1); check "FORGE_BUILD_STD: the build succeeds" 0 $?
   contains "FORGE_BUILD_STD: std is compiled" "Compiling std " "$log"
   check "FORGE_BUILD_STD: same output as cargo's binary" "$($T/ref2/release/realworld | md5)" "$(./target/$HOST/release/realworld | md5)"

@@ -13,13 +13,14 @@
 #
 #   tests/run_debuginfo.sh
 #   DEBUG="line-tables-only" OPT=3 tests/run_debuginfo.sh
-#   TOOLCHAIN=nightly-2026-11-13 tests/run_debuginfo.sh   (the plugin's toolchain)
+#   FORGE_TOOLCHAIN=nightly-YYYY-MM-DD tests/run_debuginfo.sh   (default: rust-toolchain.toml)
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
 OUT=${OUT:-$ROOT/bench/out/debuginfo}
 DEBUG=${DEBUG:-2 line-tables-only}
 OPT=${OPT:-0 2}
-TOOLCHAIN=${TOOLCHAIN:-nightly}
+# The plugin links against the pinned nightly's rustc (rust-toolchain.toml), not whatever `nightly` is today.
+TOOLCHAIN=${FORGE_TOOLCHAIN:-${TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}}
 RUSTC="$HOME/.cargo/bin/rustc +$TOOLCHAIN --edition=2021"
 SRC=$ROOT/tests/rust_debuginfo/panic.rs
 fail=0

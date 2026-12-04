@@ -18,9 +18,11 @@
 
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# The plugin links against the pinned nightly's rustc (rust-toolchain.toml), not whatever `nightly` is today.
+TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}
 FORGE=${1:-$ROOT/target-plugin/release/forge}
 export FORGE_BACKEND=${2:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
-CARGO="$HOME/.cargo/bin/cargo +nightly"
+CARGO="$HOME/.cargo/bin/cargo +$TOOLCHAIN"
 T=$(mktemp -d "${TMPDIR:-/tmp}/forge-host-test.XXXXXX")
 T=$(cd "$T" && pwd -P)
 export FORGE_HOME=$T/home
