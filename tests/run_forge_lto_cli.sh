@@ -1,0 +1,86 @@
+#!/bin/sh
+# `-C lto` with the Forge backend on the host (what cargo passes the crate
+# that links for `lto = true`; its dependencies get `-C linker-plugin-lto`):
+#
+# * an executable runs the whole-program step over a dependency's module;
+# * a dependency with `global_asm!` (whose code is only in its rlib, which
+#   rustc does not link under `-C lto`) keeps the executable working: it
+#   is built from the rlibs, without the step;
+# * a staticlib, a native cdylib and a dylib are refused with a clear
+#   error (rustc links no upstream Rust object under `-C lto`, and Forge
+#   cannot put them back there soundly).
+#
+#   tests/run_forge_lto_cli.sh [path/to/librustc_codegen_forge.{dylib,so}]
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+case "$(uname -s)" in Darwin) EXT=dylib ;; *) EXT=so ;; esac
+PLUGIN=${1:-${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.$EXT}}
+TOOLCHAIN=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")
+[ -f "$PLUGIN" ] || { echo "no plugin at $PLUGIN"; exit 2; }
+T=$(mktemp -d "${TMPDIR:-/tmp}/forge-lto-cli.XXXXXX")
+if [ -z "${FORGE_TEST_KEEP:-}" ]; then trap 'rm -rf "$T"' EXIT; else echo "keeping $T"; fi
+unset RUSTFLAGS FORGE_LTO FORGE_DYLIB_LTO __FORGE_LTO_CACHE __FORGE_LTO_CACHE_ID __FORGE_LAZY_LIB
+cd "$T"
+rustc() { "$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort -Zcodegen-backend="$PLUGIN" "$@"; }
+fails=0
+ok() { echo "ok    $1"; }
+fail() { echo "FAIL  $1"; fails=$((fails + 1)); }
+
+cat > plain.rs <<'RS'
+#[inline(never)] pub fn mix(a: u64, b: u64) -> u64 { a.wrapping_mul(0x9e3779b97f4a7c15) ^ b.rotate_left(17) }
+RS
+cat > asm.rs <<'RS'
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(".globl {s}", "{s}:", "add x0, x0, x1", "ret", s = sym_name!());
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(".globl {s}", "{s}:", "lea rax, [rdi + rsi]", "ret", s = sym_name!());
+RS
+# The symbol of the assembly function, with the platform's prefix.
+if [ "$(uname -s)" = Darwin ]; then SYM=_forge_asm_add; else SYM=forge_asm_add; fi
+sed -i.bak "s/s = sym_name!()/s = const 0/; s/{s}/$SYM/g; s/, s = const 0//" asm.rs
+cat >> asm.rs <<'RS'
+extern "C" { fn forge_asm_add(a: u64, b: u64) -> u64; }
+pub fn add(a: u64, b: u64) -> u64 { unsafe { forge_asm_add(a, b) } }
+RS
+cat > main.rs <<'RS'
+fn main() {
+    let mut x = 1u64;
+    for i in 0..1000 { x = asm::add(plain::mix(x, i), i); }
+    println!("{x}");
+}
+RS
+rustc --crate-type rlib -Clinker-plugin-lto plain.rs
+rustc --crate-type rlib -Clinker-plugin-lto asm.rs
+"$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort --crate-type rlib plain.rs --out-dir llvm
+"$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort --crate-type rlib asm.rs --out-dir llvm
+"$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort main.rs -L llvm --extern plain=llvm/libplain.rlib --extern asm=llvm/libasm.rlib -o want
+want=$(./want)
+
+# The dependency with assembly: built from the rlibs, and it runs.
+FORGE_TIME=1 rustc -Clto main.rs -L . --extern plain=libplain.rlib --extern asm=libasm.rlib -o got-asm 2> asm.log || { cat asm.log; fail "exe with an assembly dependency: build"; }
+if [ -x got-asm ] && [ "$(./got-asm)" = "$want" ]; then ok "exe with an assembly dependency runs"; else fail "exe with an assembly dependency: wrong output"; fi
+if grep -q "whole program of" asm.log; then fail "exe with an assembly dependency: merged it"; else ok "assembly dependency is not merged"; fi
+
+# Without it: the whole-program step runs.
+cat > main2.rs <<'RS'
+fn main() { let mut x = 1u64; for i in 0..1000 { x = plain::mix(x, i); } println!("{x}"); }
+RS
+"$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort main2.rs --extern plain=llvm/libplain.rlib -o want2
+for lto in fat thin; do
+    FORGE_TIME=1 rustc -Clto=$lto main2.rs --extern plain=libplain.rlib -o got2 2> plain.log || { cat plain.log; fail "-Clto=$lto exe: build"; continue; }
+    if [ "$(./got2)" = "$(./want2)" ] && grep -q "whole program of 2 crates" plain.log; then ok "-Clto=$lto exe: whole program, same output"; else cat plain.log; fail "-Clto=$lto exe"; fi
+done
+
+# Refused crate types.
+echo 'pub extern "C" fn f() -> u64 { plain::mix(1, 2) }' > lib.rs
+for ty in staticlib cdylib dylib; do
+    if rustc -Clto --crate-type $ty lib.rs --extern plain=libplain.rlib -o "out-$ty" 2> "$ty.log"; then
+        fail "-Clto $ty: accepted"
+    elif grep -q "\`-C lto\` is supported for executables" "$ty.log"; then
+        ok "-Clto $ty: refused"
+    else
+        cat "$ty.log"; fail "-Clto $ty: other error"
+    fi
+done
+[ "$fails" = 0 ] || { echo "$fails failures"; exit 1; }
+echo "-C lto: all checks pass"

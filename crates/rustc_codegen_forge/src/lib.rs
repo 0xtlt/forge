@@ -200,6 +200,9 @@ impl CodegenBackend for ForgeCodegenBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
+        if let Err(e) = lto::check_cli_crate_types(tcx.sess, tcx.crate_types()) {
+            tcx.dcx().fatal(e);
+        }
         // For the tests of what `forge` does when the plugin panics.
         if std::env::var("FORGE_TEST_PANIC").is_ok_and(|c| c == tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str()) {
             panic!("FORGE_TEST_PANIC: asked to panic in this crate");

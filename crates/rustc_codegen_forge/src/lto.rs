@@ -138,6 +138,54 @@ pub(crate) fn cli_requested(sess: &rustc_session::Session) -> bool {
     matches!(sess.opts.cg.lto, LtoCli::Yes | LtoCli::Fat | LtoCli::NoParam | LtoCli::Thin)
 }
 
+/// The crate types `-C lto` is supported for: an executable, and a
+/// WebAssembly `cdylib`. Under `-C lto` rustc links no Rust object of an
+/// rlib, and the objects Forge links again ([`relink_upstream_objects`])
+/// are archives the linker takes members from only for undefined symbols.
+/// An executable needs nothing else; a wasm32 `cdylib`'s exports are
+/// `--export` arguments, which make the linker take those members. A
+/// native `cdylib` or `dylib` would lose the `#[no_mangle]` and `#[used]`
+/// items of dependencies nothing references (rustc's `symbols.o`, which
+/// holds them, is not made under LTO), and a `staticlib` is an archive,
+/// which no linker argument reaches.
+pub(crate) fn check_cli_crate_types(sess: &rustc_session::Session, types: &[CrateType]) -> Result<(), String> {
+    if !cli_requested(sess) {
+        return Ok(());
+    }
+    let wasm = sess.target.arch == rustc_target::spec::Arch::Wasm32;
+    match types.iter().find(|&&t| !(t == CrateType::Executable || t == CrateType::Rlib || (t == CrateType::Cdylib && wasm))) {
+        None => Ok(()),
+        Some(t) => Err(format!(
+            "rustc_codegen_forge: `-C lto` is supported for executables{} only, not for a `{t}`; \
+             build without it (cargo: `lto = false`) or with `FORGE_LTO=1`",
+            if wasm { " and cdylibs" } else { " (and wasm32 cdylibs)" },
+        )),
+    }
+}
+
+/// Whether the module `ir` of `rlib` comes with assembly (`global_asm!`, naked
+/// functions, out-of-line `asm!`), or cannot be read. That code is in an
+/// object of the rlib, not in the module.
+fn has_assembly(rlib: &Path, ir: &Path) -> bool {
+    use object::read::{ReadCache, archive::ArchiveFile};
+    use std::io::{BufRead, Read};
+    let mut line = String::new();
+    let Ok(f) = std::fs::File::open(ir) else { return true };
+    if std::io::BufReader::new(f).take(1024).read_line(&mut line).is_err() {
+        return true;
+    }
+    if parse_header(line.trim_end_matches('\n')).is_none_or(|h| h.asm > 0) {
+        return true;
+    }
+    // `global_asm!` and naked functions with literal symbol names need no
+    // symbol from the module, so only the archive tells: Forge writes their
+    // text as a separate `.rcgu.asm.o` member.
+    let Ok(f) = std::fs::File::open(rlib) else { return true };
+    let file = ReadCache::new(f);
+    let Ok(archive) = ArchiveFile::parse(&file) else { return true };
+    archive.members().any(|m| m.map_or(true, |m| m.name().ends_with(b".asm.o")))
+}
+
 /// Whether a library writes its module for a dependent that asked for LTO:
 /// cargo builds the dependencies of a `lto = true` profile with
 /// `-C linker-plugin-lto` (only for that dependent) or with bitcode
@@ -267,6 +315,13 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         let Some(rlib) = src.rlib.as_ref() else { continue };
         let ir = sidecar(rlib);
         if ir.is_file() {
+            // Under `-C lto` rustc drops the rlib's objects, its assembly
+            // object with them, and putting that one back would bring the
+            // crate's code twice: such a crate is linked from its rlib,
+            // and so is the whole program (see `note`).
+            if cli_requested(tcx.sess) && has_assembly(rlib, &ir) {
+                return note(tcx, &format!("crate `{}` has assembly", tcx.crate_name(cnum)));
+            }
             deps.push(ir);
         } else if !(rlib.starts_with(&sysroot_libs) || tcx.is_compiler_builtins(cnum)) {
             return note(tcx, &format!("crate `{}` has no Forge IR", tcx.crate_name(cnum)));
@@ -2106,7 +2161,10 @@ pub(crate) fn relink_upstream_objects(sess: &rustc_session::Session, info: &mut 
         return;
     }
     let target = &sess.target;
-    let group = target.binary_format == rustc_target::spec::BinaryFormat::Elf && target.arch != rustc_target::spec::Arch::Wasm32;
+    // (GNU ld for ELF and for MinGW's COFF; not wasm-ld, ld64 or link.exe.)
+    let group = target.arch != rustc_target::spec::Arch::Wasm32
+        && (target.binary_format == rustc_target::spec::BinaryFormat::Elf
+            || (target.binary_format == rustc_target::spec::BinaryFormat::Coff && !target.is_like_msvc));
     let arg = |a: &str| rustc_codegen_ssa::NativeLib {
         kind: NativeLibKind::LinkArg,
         name: rustc_span::Symbol::intern(a),
