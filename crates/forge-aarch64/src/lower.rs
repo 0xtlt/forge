@@ -3114,8 +3114,12 @@ impl<'a> Lower<'a> {
         let default = data.default;
         let ty = self.ty(arg);
         let mut key_mask = ty.mask();
-        let count = self.pow2_switch_count(arg, &cases);
-        if count.is_some() {
+        let default_insts = f.block_insts(default.block);
+        let exhaustive = self.decls.unreachable_traps && default.args.is_empty()
+            && default_insts.len() == 1
+            && matches!(*f.inst(default_insts[0]), InstData::Trap { code } if code.0 == 1);
+        let pow2 = self.pow2_switch(arg, &cases);
+        if pow2.is_some() {
             for c in cases.iter_mut() {
                 if c.0 <= key_mask {
                     c.0 = c.0.trailing_zeros() as u64;
@@ -3151,23 +3155,44 @@ impl<'a> Lower<'a> {
             self.emit(MInst::Jump { target });
             return;
         };
-        let (sz, sel) = if let Some(count) = count {
-            // `1 << n` is `2^k` exactly when `n` modulo the width is `k`.
-            self.consume(arg);
-            let rn = self.reg(count);
-            let rd = self.new_int();
-            let bits = logical_imm(key_mask, 32).unwrap();
-            self.emit(MInst::AluRRImmLogic { op: AluOp::And, sz: Size::W, rd, rn, bits });
-            (Size::W, rd)
-        } else {
-            let sz = size_of(ty);
-            (sz, if sz == Size::X { self.reg(arg) } else { self.ext32(arg, false) })
+        let (sz, sel) = match pow2 {
+            Some(Pow2Sel::Count(count)) => {
+                // `1 << n` is `2^k` exactly when `n` modulo the width is `k`.
+                self.consume(arg);
+                let rn = self.reg(count);
+                let rd = self.new_int();
+                let bits = logical_imm(key_mask, 32).unwrap();
+                self.emit(MInst::AluRRImmLogic { op: AluOp::And, sz: Size::W, rd, rn, bits });
+                (Size::W, rd)
+            }
+            Some(Pow2Sel::Ctz) => {
+                // `x` is `2^k` exactly when it has one bit set, the `k`th.
+                // Another value (none or several bits) gets the index
+                // `~0`, which the range check of the table or the bitmap
+                // sends to the default; with no default there is none.
+                let sz = size_of(ty);
+                let x = if sz == Size::X { self.reg(arg) } else { self.ext32(arg, false) };
+                let r = self.new_int();
+                self.emit(MInst::BitRR { op: BitOp::Rbit, sz, rd: r, rn: x });
+                let k = self.new_int();
+                self.emit(MInst::BitRR { op: BitOp::Clz, sz, rd: k, rn: r });
+                if exhaustive {
+                    (sz, k)
+                } else {
+                    let t = self.new_int();
+                    self.emit(MInst::AluRRImm12 { op: AluOp::Sub, sz, rd: t, rn: x, imm: 1, lsl12: false });
+                    self.emit(MInst::AluRRR { op: AluOp::Ands, sz, rd: zr(), rn: x, rm: t });
+                    let rd = self.new_int();
+                    self.emit(MInst::CSel { op: CselOp::Csinv, sz, cond: Cond::Eq, rd, rn: k, rm: zr() });
+                    (sz, rd)
+                }
+            }
+            None => {
+                let sz = size_of(ty);
+                (sz, if sz == Size::X { self.reg(arg) } else { self.ext32(arg, false) })
+            }
         };
         let span = ranges.last().unwrap().hi - first.lo;
-        let default_insts = f.block_insts(default.block);
-        let exhaustive = self.decls.unreachable_traps && default.args.is_empty()
-            && default_insts.len() == 1
-            && matches!(*f.inst(default_insts[0]), InstData::Trap { code } if code.0 == 1);
         let second = ranges.iter().position(|r| !self.same_switch_edge(r.dest, first.dest));
         let full = span.checked_add(1) == Some(n);
         if n >= 3 && ranges.len() > 1 && span < 64
@@ -3185,28 +3210,21 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The count `n` of a switch on `1 << n` (`ishl` in this block) whose
-    /// keys inside the type are all powers of two: the switch can go on `n`
-    /// modulo the width, with each key's exponent as its key. The keys
-    /// are then dense and small: a table or a bitmap instead of a tree of
-    /// compares (`1 << bits.trailing_zeros()` matched against the variants
-    /// of a flags enum, as `regex_syntax`'s `LookSet` does). Only when the
-    /// exponents make a table or a bitmap: in a tree the `and` would be
-    /// one more instruction. Counts the new use of `n`.
-    fn pow2_switch_count(&mut self, arg: Value, cases: &[(u64, BlockCall)]) -> Option<Value> {
+    /// A switch whose keys inside the type are all powers of two can go
+    /// on their exponents, which are dense and small: a table or a bitmap
+    /// instead of a tree of compares. On `1 << n` (an `ishl` in this
+    /// block: `1 << bits.trailing_zeros()` matched against the variants of
+    /// a flags enum, as `regex_syntax`'s `LookSet` does), on `n` modulo the
+    /// width; on another value with enough keys to pay for the test of a
+    /// single bit (`regex_automata`'s `match look { Look::Start => .. }`
+    /// over 18 variants), on its trailing zeros. Only when the exponents
+    /// are dense enough for a table. Counts the new use of `n`.
+    fn pow2_switch(&mut self, arg: Value, cases: &[(u64, BlockCall)]) -> Option<Pow2Sel> {
         if pow2_switch_off() {
             return None;
         }
         let ty = self.ty(arg);
         if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
-            return None;
-        }
-        let d = self.f.value_inst(self.f.resolve(arg))?;
-        if self.c.inst_block[d.index()] != self.cur_block || self.c.fused[d.index()] {
-            return None;
-        }
-        let InstData::Binary { op: BinaryOp::Ishl, args: [one, n] } = *self.f.inst(d) else { return None };
-        if self.iconst(one) != Some(1) || !matches!(self.ty(n), Type::I8 | Type::I16 | Type::I32 | Type::I64) {
             return None;
         }
         let mut keys: SmallVec<[u64; 16]> = SmallVec::new();
@@ -3220,14 +3238,21 @@ impl<'a> Lower<'a> {
             keys.push(key.trailing_zeros() as u64);
         }
         keys.dedup();
-        // As `lower_switch` chooses: at least a bitmap's three keys, or a
-        // jump table's four, within a span it accepts (all under 64).
         if keys.len() < 3 || keys[keys.len() - 1] - keys[0] >= 3 * keys.len() as u64 {
             return None;
         }
-        let n = self.f.resolve(n);
-        self.c.uses[n.index()] += 1;
-        Some(n)
+        if let Some(d) = self.f.value_inst(self.f.resolve(arg))
+            && self.c.inst_block[d.index()] == self.cur_block
+            && !self.c.fused[d.index()]
+            && let InstData::Binary { op: BinaryOp::Ishl, args: [one, n] } = *self.f.inst(d)
+            && self.iconst(one) == Some(1)
+            && matches!(self.ty(n), Type::I8 | Type::I16 | Type::I32 | Type::I64)
+        {
+            let n = self.f.resolve(n);
+            self.c.uses[n.index()] += 1;
+            return Some(Pow2Sel::Count(n));
+        }
+        (keys.len() >= pow2_ctz_min()).then_some(Pow2Sel::Ctz)
     }
 
     /// Subtract the first key modulo the selector width, so a single
@@ -5234,7 +5259,23 @@ mod pair_tests {
     }
 }
 
-/// `FORGE_NO_POW2_SWITCH=1`: no switch on the count of `1 << n`.
+/// How a switch on powers of two finds the exponent of its selector.
+#[derive(Copy, Clone)]
+enum Pow2Sel {
+    /// The selector is `1 << n`: `n` modulo the width.
+    Count(Value),
+    /// Its trailing zeros, when it has a single bit set.
+    Ctz,
+}
+
+/// Keys a switch on powers of two needs to go on trailing zeros
+/// (`FORGE_POW2_CTZ_MIN`, default 6).
+fn pow2_ctz_min() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("FORGE_POW2_CTZ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(6))
+}
+
+/// `FORGE_NO_POW2_SWITCH=1`: no switch on the exponents of powers of two.
 fn pow2_switch_off() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var_os("FORGE_NO_POW2_SWITCH").is_some())

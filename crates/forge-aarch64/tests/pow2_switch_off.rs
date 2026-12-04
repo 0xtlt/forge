@@ -1,4 +1,4 @@
-//! `FORGE_NO_POW2_SWITCH=1` keeps a switch on `1 << n` on the value. (A
+//! `FORGE_NO_POW2_SWITCH=1` keeps a switch on powers of two on the value. (A
 //! test binary of its own: the knob is read once.)
 
 mod common;
