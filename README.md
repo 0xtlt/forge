@@ -27,6 +27,8 @@ RUSTFLAGS="-Zcodegen-backend=$PWD/target/release/librustc_codegen_forge.dylib" \
 Passing `--target` keeps build scripts and proc-macros on LLVM (they run
 inside the compiler). Debug knobs: `FORGE_DUMP_IR=1` (+ `FORGE_DUMP_FILTER`),
 `FORGE_VERIFY=1`, `FORGE_OPT=0..3`, `FORGE_TIME=1`, `FORGE_PRINT_AFTER=<pass>`,
+`FORGE_RA_EDIT_STATS=1` (one `raedits` line per function: the register
+allocator's copies and moves by kind and place, with their loop weight),
 `FORGE_VECTORIZE=0`, `FORGE_NO_VECTOR_SIMD=1`, `FORGE_PRINT_FUNC=<substr>`
 (limits `FORGE_PRINT_AFTER`), `FORGE_NO_CRATE_OPT=1` (optimize each CGU
 alone), `FORGE_NO_TAIL_CALLS=1`, `FORGE_INLINE_THRESHOLD=<n>`,
@@ -55,6 +57,9 @@ tests of a block param that only receives three-way comparisons, the
 `Ordering`s of lexicographic `cmp` chains, to its incoming edges as compares
 of their operands; empty or `0` keeps it on, see `fold_ord_params` in
 `crates/forge-opt/src/instcombine.rs`),
+`FORGE_NO_DEVIRT=1` (a vtable or a function pointer known only through a
+join, a helper's parameter or a function's result stays an indirect call,
+see `crates/forge-opt/README.md`),
 `FORGE_NO_ICF=1` (no folding of identical functions and constants in the
 object writer), `FORGE_NO_PARAM_MERGE=1` (local functions that differ only
 in a few constants or symbol addresses no longer share one body taking them
@@ -89,6 +94,11 @@ on the other side of the `b.cond` before it keeps its moves and `b`,
 instead of becoming `csel` / `csinc` / `csinv` before the branch, which
 then goes straight to the target; empty or `0` leaves it on, see
 `crates/forge-aarch64/src/emit/edge_csel.rs`),
+`FORGE_X86_NO_PEEPHOLE=1` (x86-64: two adjacent stores of eight zero bytes
+stay two `mov qword [..], 0` instead of one `movups` of a zeroed vector
+register, and `setcc` keeps its `movzx` instead of an `xor` of its register
+before the compare; empty or `0` leaves them on, see `merge_zero_stores` and
+`setcc_zero_first` in `crates/forge-x86_64/src/emit.rs`),
 `FORGE_NO_INT_SCHED=1` (AArch64:
 loads and multiplies of hot loop blocks are no longer moved up ahead of
 the instructions they do not depend on before register allocation, see
@@ -196,11 +206,47 @@ forge build --release             # in any Rust project, instead of cargo
 forge run / test / check / clippy / doc / install / bench ...
 forge store status                # size, units, space saved
 forge store gc [--older-than DAYS] [--max-size 5G] [--all]
+forge store verify [--dry-run]    # rehash every file, quarantine what is damaged or tampered
 forge du                          # what ./target really costs on disk
 forge worktree seed [FROM]        # start a git worktree with the dependencies built in another
 forge dist --targets all-desktop  # release archives + SHA256SUMS, one per target
 forge cross linux-x64 test        # a cargo command for another target, by a short name
+forge audit [--licenses]          # Cargo.lock against RustSec advisories (exit 1 if vulnerable)
+forge audit --sbom cyclonedx|spdx # CycloneDX 1.5 / SPDX 2.3 JSON SBOM of Cargo.lock
+forge unused [--workspace]        # dependencies that no source file names
+forge outdated [--root-deps-only] # newer releases on crates.io: Compat and Latest
+forge size [PATH] [--crates]      # what takes the space in a binary (alias: bloat)
+forge timings [--html t.html]     # where a build's time goes: crates, phases, store hits
+forge docker init && forge docker build   # cached Docker builds, see "Docker images"
 ```
+
+`forge audit`, `forge unused` and `forge outdated` stand in for
+`cargo audit` (plus `cargo deny`'s license check and an SBOM generator),
+`cargo machete` and `cargo outdated`, with nothing to install and nothing to
+compile. `audit` clones the RustSec database into `$FORGE_HOME/advisory-db`
+(refreshed hourly; `--no-fetch` stays offline, `--db DIR` reads another
+copy, `--ignore ID` or `.cargo/audit.toml` silence an advisory). `unused`
+reads the sources, not a build: silence a false positive with
+`# forge-unused: ignore` on the dependency's line or
+`[package.metadata.forge.unused] ignored = [...]`. `outdated` reads the
+crates.io sparse index, cached in `$FORGE_HOME/index-cache` (`--offline`
+also reads Cargo's own index cache). Each takes `--json`.
+
+**`forge size`** (alias `forge bloat`) reads ELF (32/64-bit), Mach-O, PE/COFF
+and WebAssembly files itself and demangles Rust symbols (legacy and v0):
+sections, the largest functions (`-n 20`), or code by crate (`--crates`).
+Without a path it builds the project's binary first (`--release`, `--bin`,
+`--target`). `--save-baseline base.json` keeps every section, crate and
+function; `--diff base.json` (or `--diff other-binary`) shows what grew and
+shrank (`+12.4 KiB`, `-48.2 KiB`). `--json` for scripts.
+
+**`forge timings`** runs `forge build` (arguments after `--` go to cargo)
+and times every rustc invocation: store hit or compile, the backend's
+phases (frontend, backend, opt, codegen, link), C/C++ objects from the
+native cache, CPU use and an estimated critical path. `--html PATH` writes
+a self-contained timeline; `--json` the data. The events go through
+`FORGE_TIMINGS_LOG`, which is not part of any store key: a timed build
+shares the store with the others.
 
 `forge`'s own flags: `--llvm` (compile with LLVM), `--no-store`,
 `--power auto|eco|max` (see "Power and CPU use"),
@@ -214,7 +260,62 @@ was not stored), `FORGE_KEY_TRACE=<dir>` (what went into each key),
 `FORGE_RELOCATE_WORKSPACE=0` (workspace crates stay in their checkout, see
 "Workspace crates in several checkouts"),
 `FORGE_NO_PROBE_CACHE=1` (cargo's questions to rustc, `-vV` and
-`--print=cfg`, go to rustc every time instead of `$FORGE_HOME/cache`).
+`--print=cfg`, go to rustc every time instead of `$FORGE_HOME/cache`),
+`FORGE_STORE_VERIFY=1` (a store entry that fails verification during a build
+is quarantined and reported, see "Security"),
+`FORGE_ALLOW_UNTRUSTED_BACKEND=1` (load a plugin other users could replace).
+
+### Docker images
+
+Two commands give a project a multi-stage Dockerfile whose dependency layer
+stays cached until a manifest or `Cargo.lock` changes:
+
+```sh
+forge docker init                 # Dockerfile + .dockerignore (static musl, distroless, non-root)
+forge docker build                # docker build with BuildKit (DOCKER_BUILDKIT=1), tagged <package>:latest
+```
+
+`forge docker init` options: `--target musl|gnu|TRIPLE` (`musl`, the
+default, is a static executable for the image's architecture, linked with
+`rust-lld`), `--base scratch|distroless|alpine|debian`, `--bin NAME` (found
+when the workspace has one binary, or from `default-run`), `--port PORT`
+(`EXPOSE`), `--output PATH`, `--force`. `forge docker build [-t TAG] [-f
+FILE] [--platform P] [--forge-src DIR] [CONTEXT] [-- <docker build args>]`.
+
+The image builds Forge from `FORGE_SRC` (a build argument, default
+`https://github.com/0xtlt/forge.git#main`). From a private repository, pass
+a token: `forge docker build -- --secret id=GIT_AUTH_TOKEN,env=GITHUB_TOKEN`.
+`--forge-src DIR` builds it from a local checkout instead (a clean one: its
+`target/` would be sent to Docker too).
+
+The Dockerfile's stages, as `cargo-chef` splits them:
+
+1. **forge-src**, **forge-build**, **forge**: build `forge` once with
+   `FORGE_TOOLCHAIN` and copy it alone into `RUST_IMAGE`. The Forge backend
+   runs on Apple Arm64 hosts only, so in a Linux container `forge` drives
+   cargo with LLVM (`--llvm`), the shared store and `cook`.
+2. **planner**: `forge docker prepare` writes `recipe.json`: the manifests,
+   `Cargo.lock`, `.cargo/config.toml`, `rust-toolchain.toml`, and the path of
+   every target (libraries, proc-macros, binaries, examples, tests, benches,
+   build scripts) of every member and path dependency. Never a source
+   file's content: editing `src/main.rs` gives the same bytes, so Docker
+   keeps the next layer.
+3. **builder**: `forge docker cook --release` writes the workspace again from
+   the recipe with empty sources, builds it, then removes the stubs and what
+   was compiled from them. Only the dependencies stay, in `target/` (the
+   layer) and in the store, a BuildKit cache mount
+   (`--mount=type=cache,id=forge-store,target=/root/.forge/store`, next to
+   cargo's registry and git caches) that survives a lockfile change. Then
+   `COPY . .` and `forge build --release` compile the workspace's crates, and
+   only those, whatever the modification times of the copied files.
+4. **runtime**: the stripped executable alone, as a non-root user, on
+   `scratch`, `distroless` (`static` for musl, `cc` for glibc), `alpine` or
+   `debian:bookworm-slim`.
+
+`forge docker cook` takes `forge build`'s selection flags (`--target`,
+`--bin`, `-p`, `--features`, `--all-features`, `--no-default-features`,
+`--profile`, `--locked`, `--offline`, `--llvm`, ...) and `--no-build` (write
+the skeleton only). It never replaces a file that already exists.
 
 ### Release archives: `forge dist` and `forge cross`
 
@@ -617,7 +718,8 @@ the plugin panic in a crate, for the test of this in
 `forge build --host-macros` (or `FORGE_HOST_MACROS=1`) also gives the Forge
 backend the proc-macros and the libraries of the host side: what a
 proc-macro or a build script links (`proc-macro2`, `quote`, `syn`, ...).
-Build scripts themselves stay on LLVM. Only on an Apple Arm64 host with the
+Build scripts themselves stay on LLVM. Only on an Apple Arm64 or a glibc
+Linux (Arm64, x86-64) host with the
 plugin in use (`build`, `run`, `test`...; not `check`, not `--llvm`). Host
 code has no `--target`: it is code for the machine that builds whatever the
 build's target, and a cross build compiles the very units of a native one.
@@ -804,6 +906,31 @@ worktree keeps its own Cargo fingerprints and incremental state.
 used for 30 days (or the least recently used ones above `--max-size`) and
 then the files no unit refers to. A missing or truncated file is a miss,
 never an error.
+
+**Security.** Every blob is named by the SHA-256 of its bytes, and every
+manifest records the digest and size of each output, so a hit verifies all
+it restores before anything reaches `target/`: a damaged or tampered entry is
+a miss, and the unit is compiled again. `forge store verify` rehashes the
+whole store (and the C/C++ object cache), checks every manifest against the
+files it names, and moves what fails, and anything that does not belong in
+the layout (a symbolic link, a stray file), to `<store>/v1/quarantine`; it
+exits with 1 when it found something (`--dry-run` only reports).
+`FORGE_STORE_VERIFY=1` does the same during builds for an entry that fails
+verification. `forge store gc` empties the quarantine by age. The store
+creates its directories private to their owner (`0700`), writes manifests
+and logs `0600` through fresh temporary files renamed into place, opens
+store files without following symbolic links, and only accepts lowercase
+SHA-256 keys and blob names, so no entry can name a path outside the store.
+Forge loads its plugin into rustc only if no other user could have replaced
+it: the file and the directories above it must belong to you or root and not
+be writable by others (`FORGE_ALLOW_UNTRUSTED_BACKEND=1` overrides with a
+warning; otherwise the build falls back to LLVM and `forge doctor` fails).
+ELF objects always carry an empty `.note.GNU-stack`, so the stack stays
+non-executable; PIE, RELRO and `/NXCOMPAT`-style linker hardening come from
+rustc's own link step, as with LLVM. `-Z stack-protector`, `-C
+control-flow-guard`, `-Z cf-protection`, `-Z branch-protection` and `-Z
+sanitizer` are not implemented by the Forge backend, which warns for each
+(use `--llvm` for such builds).
 
 The whole-program step of a release executable has its own entry there
 (`lto/<key of the dependencies' IR>/<key of the rest>.o`): the object of
@@ -1681,6 +1808,7 @@ bench/run.py --opt 3              # runtime + compile time, 10 programs
 bench/run.py --dir tests/rust     # correctness programs
 tests/run_interop.sh              # Forge <-> LLVM ABI interop
 tests/run_unwind.sh               # panic=unwind programs + libtest, -Copt-level 0..3
+tests/run_stack_protector.sh      # -Zstack-protector=none/strong/all: canary aborts an overflow (+ x86-64 under Rosetta 2)
 TARGET=x86_64-apple-darwin tests/run_unwind.sh   # the same for x86-64 (runs under Rosetta 2)
 tests/bootstrap.sh                # Forge builds Forge: test suite, same objects, stage 2 = stage 3
 tests/corpus/run.py               # 185 registry crates + 13 programs, LLVM vs Forge (offline)
@@ -1695,6 +1823,34 @@ CARGO_TARGET_DIR=target-backend-nightly ~/.cargo/bin/cargo test --release \
 ```
 
 ## Linux and experimental Windows targets
+
+### Native Linux hosts
+
+`forge` and the plugin also run on Linux itself, `aarch64-unknown-linux-gnu`
+and `x86_64-unknown-linux-gnu` (a Linux machine, CI, or a Docker container):
+rustc for that host loads `librustc_codegen_forge.so`, so builds there use
+Forge, not LLVM. The commands are the same as on a Mac:
+
+```sh
+~/.cargo/bin/cargo build --release -p rustc_codegen_forge -p forge-tool
+target/release/forge setup        # librustc_codegen_forge.so + forge -> ~/.forge
+forge doctor                      # host, toolchain, plugin, linker (`cc`), store
+forge build --release             # or run / test / --host-macros
+```
+
+`forge setup` and `forge doctor` read the rustc the plugin links against from
+its ELF dynamic section (`DT_NEEDED librustc_driver-<hash>.so`), and pick the
+installed toolchain that ships that library. rustc links with the system's
+`cc`: `forge doctor` fails with the package to install when a slim image has
+none. On battery (`/sys/class/power_supply`) `--power auto` is `eco`, as on a
+Mac; hybrid Intel CPUs count their P-cores from `/sys/devices/cpu_core/cpus`.
+`scripts/linux/native-host.sh` (`FORGE_LINUX_ARCH=amd64` for x86-64) checks
+all of it in a throwaway container: builds the plugin there, runs `forge
+setup` and `forge doctor`, then builds, runs and tests a crate with Forge and
+checks the binary differs from LLVM's; the container and its volumes are
+removed afterwards.
+
+### Cross-compiling for Linux from a Mac
 
 `aarch64-unknown-linux-gnu` is a second target: ELF objects with
 `.eh_frame` and `.gcc_except_table`, AAPCS64 variadic calls, TLS descriptors, GOT access for
@@ -2059,28 +2215,67 @@ linkage name, address range, declaration line). Mach-O objects carry them
 in `__DWARF` (the linker's debug map and `dsymutil` do the rest); ELF
 objects in `.debug_*` sections.
 
-* Panic backtraces show file:line of Forge-compiled frames, and
-  `b file.rs:N` resolves in lldb.
-* A row starts at each call and at each block but the entry (aarch64; on
-  x86-64 at each call): a frame has the exact line of its call, and code
-  between two rows has the line of the row before it. A statement from a
-  macro expansion has the line of the macro's use.
-* Locations are per IR instruction (`Function::locs`) and best effort
-  through the optimizer: instructions it creates or inlines have none.
+* Panic backtraces show file:line:column of Forge-compiled frames, the
+  positions rustc gives LLVM, and `b file.rs:N` resolves in lldb.
+* A row starts wherever the location changes, on both backends: at each
+  machine instruction whose IR instruction has another line or column
+  than the one before it, and at the start of each block (blocks are
+  laid out after they are lowered). A function's first row is its
+  declaration line; the first row of its code ends the prologue
+  (`DW_LNS_set_prologue_end`). A statement from a macro expansion has
+  the position of the macro's use.
+* Locations are per IR instruction (`Function::locs`, a table beside the
+  instructions: 28 bits of file, 24 of line, 12 of column; empty without
+  debug info) and follow the instructions through the optimizer and the
+  machine passes (dead code removal, pairing, scheduling). Inlined code
+  keeps the callee's file and line, copies (unrolling, peeling, jump
+  threading, tail merging) keep their original's, and an instruction a
+  pass creates has the location of the instruction before it in its
+  block. The out-of-line half of a split function (`name.slow`) has its
+  parent's entry.
+* There are no inlined-function records: a frame of inlined code is
+  named after the function it was inlined into, with the callee's line.
+  Cold code shared between functions (`__forge_cold_N`) has no line.
 * The whole-program mode keeps them: a library's module
   (`lib*.forge-lto`) carries its file table, its functions' entries and
   the instructions' locations (`loc` lines), and the executable's one
   object has one compile unit with the files its kept functions name
   (`debug = "line-tables-only"` or `debug = true` in the release profile:
-  backtraces, `atos`, `dwarfdump --debug-line`, lldb breakpoints). A
-  frame inlined across crates has the line of the caller's statement.
+  backtraces, `atos`, `dwarfdump --debug-line`, lldb breakpoints).
 * Without `-Cdebuginfo` nothing changes: release binaries are
-  byte-identical. A dev build of `bench/realworld` takes about 6% more
-  CPU with it than with `debug = 0`.
-* `tests/run_debuginfo.sh` checks `dwarfdump --verify`, the backtrace
-  lines and an lldb breakpoint, for DWARF in the objects and in a .dSYM,
-  then the same for a two-crate workspace built by `forge build --release`
-  (the whole-program step).
+  byte-identical, and so is the compiler's work (forge-opt built by
+  Forge: the same 97.0 billion instructions with and without the
+  location tables in the plugin). With `debug = "line-tables-only"` the
+  same build takes 1.0% more instructions and its rlib is 45% larger
+  (4.1 to 6.0 MB).
+* `tests/run_debuginfo.sh` checks `dwarfdump --verify`, the frames'
+  file:line:column in the backtrace and an lldb breakpoint, at opt-level
+  0 and 2, for DWARF in the objects and in a .dSYM, then the same for a
+  two-crate workspace built by `forge build --release` (the whole-program
+  step). `crates/forge/tests/debuginfo.rs` decodes the line programs of
+  the four targets' objects (aarch64 and x86-64, Mach-O and ELF).
+
+## Stack protector
+
+`-Zstack-protector=strong` and `=all` work like with LLVM. The frontend
+gives every function the mode (`stack_protector` in Forge IR text; `basic`
+exists in the IR for hand-written modules); after optimization the backend
+decides from the final body: `strong` protects functions that keep any
+stack slot (arrays, aggregates, address-taken locals; including those
+inlined from other functions), `all` every function that returns, `basic`
+byte buffers of 8 bytes or more.
+
+* The prologue stores the guard in a canary slot placed above every other
+  slot, right below the callee-saved registers and the frame record; each
+  `return` first compares it with the guard and branches to a cold call of
+  the failure handler. A protected function makes no tail calls.
+* Guard: `__stack_chk_guard` through the GOT on Darwin (both
+  architectures) and Linux AArch64, `%fs:0x28` on Linux x86-64,
+  `__security_cookie` with `__security_check_cookie` on Windows MSVC,
+  `__stack_chk_guard` on MinGW. Failure: `__stack_chk_fail`.
+* See `crates/forge-codegen/src/stack_protect.rs`. `tests/run_stack_protector.sh`
+  builds a program with an unchecked copy into a stack buffer for each mode:
+  in bounds it runs, past the buffer it aborts in `__stack_chk_fail`.
 
 ## Not supported yet
 

@@ -6,13 +6,20 @@
 //! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store] [--host-macros]
 //!             [--power auto|eco|max]
 //! forge <any other cargo command>    # passed to cargo unchanged
-//! forge store status | gc | path     # the shared build store
+//! forge store status | gc | verify | path  # the shared build store
 //! forge worktree seed [FROM]         # reuse another worktree's target dir
 //! forge du [DIR]                     # real disk use of a target dir
 //! forge dist [--targets LIST]        # release archives + SHA256SUMS per target
 //! forge cross TARGET [build|test|..] # a cargo command for another target
 //! forge setup [--backend PATH]       # install plugin + binary in ~/.forge
 //! forge doctor                       # check that installation
+//! forge audit [--licenses] [--sbom cyclonedx|spdx]   # RustSec advisories, licenses, SBOM
+//! forge unused [--workspace]         # dependencies no source file names
+//! forge outdated [--root-deps-only]  # newer releases on crates.io
+//! forge size [PATH] [--crates] [--diff BASE]  # what takes the space in a binary (alias: bloat)
+//! forge timings [--html PATH] [-- ARGS]       # where a build's time goes
+//! forge docker init | build          # Dockerfile with cached dependency layers
+//! forge docker prepare | cook        # its two steps (recipe.json, then dependencies)
 //! ```
 //!
 //! Forge IR tools (like llc/opt):
@@ -25,7 +32,10 @@
 //! forge gen     out.fir [N]          # synthetic benchmark module (N functions)
 //! ```
 
+mod audit;
+mod deps;
 mod dist;
+mod docker;
 mod doctor;
 mod front;
 mod install;
@@ -36,8 +46,11 @@ mod native_objects;
 mod power;
 mod private_tmp;
 mod scheduler;
+mod semver;
 mod sha256;
+mod size;
 mod store;
+mod timings;
 #[cfg(unix)]
 mod worktree;
 mod wrapper;
@@ -68,11 +81,12 @@ fn usage() -> ExitCode {
          \x20                  unless the profile says panic = \"abort\")\n\
          \x20     --no-store   do not read or write the shared store\n\
          \x20     --host-macros  compile proc-macros and host libraries with Forge too (Apple Arm64\n\
-         \x20                  hosts; also FORGE_HOST_MACROS=1; one that rustc cannot load goes back to LLVM)\n\
+         \x20                  and Linux glibc hosts; also FORGE_HOST_MACROS=1; one that rustc cannot\n\
+         \x20                  load goes back to LLVM)\n\
          \x20     --power auto|eco|max  how much of the machine to use (also FORGE_POWER): auto leaves\n\
          \x20                  4 cores free, and is eco on battery: half the P-cores, low clocks\n\
          \x20 forge <any other cargo command>   (passed to cargo unchanged)\n\
-         \x20 forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | path\n\
+         \x20 forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path\n\
          \x20 forge du [DIR]                     real disk use of a target dir\n\
          \x20 forge worktree seed [FROM] [--force]   clone another worktree's dependencies into target\n\
          \x20 forge dist [--targets LIST] [--out-dir DIR] [--format auto|tar.gz|zip|none] [--dry-run] [--json]\n\
@@ -81,12 +95,33 @@ fn usage() -> ExitCode {
          \x20                                    release archives with SHA256SUMS (forge dist --help)\n\
          \x20 forge cross TARGET [build|check|test|...]   that cargo command for the target (linux-x64, wasm32...)\n\
          \x20 forge setup [--backend PATH]       install the plugin and forge under ~/.forge\n\
-         \x20 forge doctor                       check the installation (exits with 1 if it is broken)\n\n\
+         \x20 forge doctor                       check the installation (exits with 1 if it is broken)\n\
+         \x20 forge audit [--lockfile P] [--db DIR] [--no-fetch] [--ignore ID].. [--deny-warnings]\n\
+         \x20             [--licenses] [--sbom cyclonedx|spdx] [--sbom-out P] [--json]\n\
+         \x20                                  RustSec advisories, licenses and SBOMs for Cargo.lock\n\
+         \x20 forge unused [--manifest-path P] [--workspace] [--json]\n\
+         \x20                                  dependencies that no source file names\n\
+         \x20 forge outdated [--manifest-path P] [--workspace] [--root-deps-only] [--offline] [--json]\n\
+         \x20                                  newer releases on crates.io (Compat and Latest)\n\
+         \x20 forge size [PATH] [--release] [--bin NAME] [--target T] [--crates] [--sections] [-n TOP]\n\
+         \x20            [--filter S] [--diff BASELINE_OR_BIN] [--save-baseline FILE] [--json]\n\
+         \x20                                    sections, crates and functions of a binary (alias: bloat;\n\
+         \x20                                    builds the project's binary without PATH)\n\
+         \x20 forge timings [--release] [--html PATH] [--json] [--top N] [-- cargo build args]\n\
+         \x20                                    build with per-crate timings: store hits, phases, critical path\n\
+         \x20 forge docker init [--target musl|gnu|T] [--base scratch|distroless|alpine|debian] [--bin N]\n\
+         \x20                  [--port P] [--output PATH] [--force]   multi-stage Dockerfile + .dockerignore\n\
+         \x20 forge docker build [-t TAG] [-f FILE] [--platform P] [--forge-src DIR] [CONTEXT] [-- docker args]\n\
+         \x20 forge docker prepare [--recipe-path recipe.json]   the manifests and lockfile, no sources\n\
+         \x20 forge docker cook [--recipe-path recipe.json] [--release] [--target T] [build args]\n\
+         \x20                  compile the recipe's dependencies only\n\n\
          environment: FORGE_STORE (default ~/.forge/store), FORGE_HOME, FORGE_BACKEND, FORGE_THREADS,\n\
          \x20 FORGE_JOBS (cargo's -j), FORGE_CODEGEN_THREADS (per rustc), FORGE_SCHEDULER=0 (do not\n\
          \x20 share the CPU budget with the other builds of the machine),\n\
          \x20 FORGE_BUILD_STD=1 (build and run: compile std with Forge too, once per toolchain and flags)\n\
-         \x20 FORGE_NATIVE_CACHE=0 (do not cache C/C++ objects; 1: without ccache even if it is installed)\n\n\
+         \x20 FORGE_NATIVE_CACHE=0 (do not cache C/C++ objects; 1: without ccache even if it is installed),\n\
+         \x20 FORGE_STORE_VERIFY=1 (quarantine store entries that fail verification, and say so),\n\
+         \x20 FORGE_ALLOW_UNTRUSTED_BACKEND=1 (load a plugin that other users could have replaced)\n\n\
          IR tools:\n  forge compile in.fir -o out.o [-O0..-O3] [--verify] [--target T] [-j N]\n  forge disasm in.fir [-O..]\n  forge opt in.fir [-O..]          (print optimized IR)\n  forge bench in.fir [-O..] [-n ITERS] [-j N]\n  forge gen out.fir [NUM_FUNCS] [--big]"
     );
     ExitCode::from(2)
@@ -458,7 +493,13 @@ fn main() -> ExitCode {
         Some("dist") => return child_exit_code(dist::dist_cmd(&argv[1..])),
         Some("cross") => return child_exit_code(dist::cross_cmd(&argv[1..])),
         Some("doctor") => return child_exit_code(doctor::run(&argv[1..])),
+        Some("audit") => return child_exit_code(audit::run(&argv[1..])),
+        Some("unused") => return child_exit_code(deps::unused_cmd(&argv[1..])),
+        Some("outdated") => return child_exit_code(deps::outdated_cmd(&argv[1..])),
+        Some("docker") => return child_exit_code(docker::cmd(&argv[1..])),
         Some("setup") => return child_exit_code(front::setup_cmd(&argv[1..])),
+        Some("size" | "bloat") => return child_exit_code(size::cmd(&argv[1..])),
+        Some("timings") => return child_exit_code(timings::cmd(&argv[1..])),
         Some(_) => return child_exit_code(front::cargo(&argv)),
     }
     let Some(a) = parse_args(argv.into_iter()) else { return usage() };

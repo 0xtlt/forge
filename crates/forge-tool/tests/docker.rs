@@ -1,0 +1,237 @@
+//! `forge docker`: the recipe ignores sources, `cook` compiles the
+//! dependencies only, and the real build after it compiles the workspace
+//! only, whatever the modification times of the copied sources.
+//!
+//! Compiles with LLVM, or with the plugin `FORGE_BACKEND` names. The one
+//! registry dependency comes from a local directory source: no network.
+#![cfg(unix)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, SystemTime};
+
+const PROJECT: &[(&str, &str)] = &[
+    ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"crates/*\"]\nresolver = \"2\"\n"),
+    ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ntinydep = \"0.1\"\nutil = { path = \"../crates/util\" }\nmac = { path = \"../crates/mac\" }\n"),
+    ("app/src/main.rs", "fn main() { println!(\"{} {} {}\", tinydep::greet(), util::number(), mac::answer!()); }\n"),
+    ("crates/util/Cargo.toml", "[package]\nname = \"util\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+    ("crates/util/build.rs", "fn main() { println!(\"cargo:rustc-env=UTIL_NUMBER=7\"); }\n"),
+    ("crates/util/src/lib.rs", "pub fn number() -> &'static str { env!(\"UTIL_NUMBER\") }\n"),
+    ("crates/mac/Cargo.toml", "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+    ("crates/mac/src/lib.rs", "#[proc_macro]\npub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream { \"42\".parse().unwrap() }\n"),
+];
+
+const REGISTRY: &[(&str, &str)] = &[
+    ("tinydep/Cargo.toml", "[package]\nname = \"tinydep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+    ("tinydep/src/lib.rs", "pub fn greet() -> &'static str { \"dep\" }\n"),
+    ("tinydep/.cargo-checksum.json", "{\"files\":{},\"package\":null}\n"),
+];
+
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new(name: &str) -> Sandbox {
+        let dir = std::env::temp_dir().join(format!("forge-docker-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let s = Sandbox(dir);
+        s.write("registry", REGISTRY);
+        s.write("project", PROJECT);
+        let config = format!(
+            "[source.crates-io]\nreplace-with = \"vendored\"\n[source.vendored]\ndirectory = \"{}\"\n",
+            s.0.join("registry").display()
+        );
+        s.write("project", &[(".cargo/config.toml", &config)]);
+        s
+    }
+
+    fn write(&self, dir: &str, files: &[(&str, &str)]) {
+        for (rel, text) in files {
+            let p = self.0.join(dir).join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        }
+    }
+
+    fn forge(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy().into_owned();
+            let ours = ["CARGO", "RUST", "FORGE_", "__FORGE_"].iter().any(|p| name.starts_with(p));
+            if ours && !matches!(name.as_str(), "CARGO_HOME" | "RUSTUP_HOME" | "FORGE_BACKEND") {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.args(args).current_dir(cwd);
+        cmd.env("FORGE_CARGO", std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into()));
+        cmd.env("FORGE_HOME", self.0.join("home")).env("FORGE_NATIVE_CACHE", "0").env("CARGO_NET_OFFLINE", "true");
+        cmd.envs(env.iter().copied()).output().unwrap()
+    }
+
+    /// `--llvm` unless a plugin is named.
+    fn backend() -> &'static [&'static str] {
+        if std::env::var_os("FORGE_BACKEND").is_some() { &[] } else { &["--llvm"] }
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn ok(out: &Output) -> String {
+    let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{log}");
+    log
+}
+
+/// What `COPY . .` does: every file of `from`, with old modification times.
+fn copy_tree(from: &Path, to: &Path, mtime: SystemTime) {
+    for entry in fs::read_dir(from).unwrap().flatten() {
+        let (src, dst) = (entry.path(), to.join(entry.file_name()));
+        if entry.file_name() == "target" {
+            continue;
+        }
+        if src.is_dir() {
+            fs::create_dir_all(&dst).unwrap();
+            copy_tree(&src, &dst, mtime);
+        } else {
+            fs::copy(&src, &dst).unwrap();
+            fs::File::options().write(true).open(&dst).unwrap().set_modified(mtime).unwrap();
+        }
+    }
+}
+
+fn compiled(log: &str, krate: &str) -> bool {
+    log.lines().any(|l| l.trim_start().starts_with(&format!("Compiling {krate} v")))
+}
+
+#[test]
+fn cook_compiles_dependencies_and_the_real_build_only_the_workspace() {
+    let s = Sandbox::new("cook");
+    let project = s.0.join("project");
+    ok(&s.forge(&project, &["generate-lockfile", "--offline"], &[]));
+
+    // The recipe: the same bytes after a source change.
+    let recipe = s.0.join("recipe.json");
+    let recipe_arg = recipe.to_str().unwrap();
+    ok(&s.forge(&project, &["docker", "prepare", "--recipe-path", recipe_arg], &[]));
+    let first = fs::read(&recipe).unwrap();
+    s.write("project", &[("app/src/main.rs", "fn main() { println!(\"real {} {} {}\", tinydep::greet(), util::number(), mac::answer!()); }\n")]);
+    ok(&s.forge(&project, &["docker", "prepare", "--recipe-path", recipe_arg], &[]));
+    assert_eq!(fs::read(&recipe).unwrap(), first, "a source change must not change the recipe");
+    let text = String::from_utf8(first).unwrap();
+    assert!(!text.contains("println"), "{text}");
+
+    // An empty directory, as in the Dockerfile's builder stage.
+    let build = s.0.join("build");
+    fs::create_dir_all(&build).unwrap();
+    fs::copy(&recipe, build.join("recipe.json")).unwrap();
+    let mut cook = vec!["docker", "cook", "--release", "--locked", "--recipe-path", "recipe.json"];
+    cook.extend(Sandbox::backend());
+    let log = ok(&s.forge(&build, &cook, &[]));
+    assert!(compiled(&log, "tinydep"), "{log}");
+
+    // The stubs are gone, the manifests stay.
+    assert!(!build.join("app/src").exists());
+    assert!(!build.join("crates/util/build.rs").exists());
+    assert!(build.join("app/Cargo.toml").is_file() && build.join("Cargo.lock").is_file());
+    // Cargo's two layouts: `deps/libtinydep-<hash>.rlib` and `build/tinydep/<hash>/out/...`.
+    let outputs = files(&build.join("target/release"));
+    assert!(outputs.iter().any(|d| d.starts_with("libtinydep-") && d.ends_with(".rlib")), "{outputs:?}");
+    assert!(!outputs.iter().any(|d| d.starts_with("app-") || d.starts_with("libutil-") || d.starts_with("libmac-")), "{outputs:?}");
+    assert!(!build.join("target/release/app").exists());
+
+    // `COPY . .`: sources older than everything cook compiled.
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    copy_tree(&project, &build, old);
+    let mut real = vec!["build", "--release", "--locked"];
+    real.extend(Sandbox::backend());
+    let log = ok(&s.forge(&build, &real, &[]));
+    assert!(!compiled(&log, "tinydep"), "the dependency was compiled again:\n{log}");
+    for krate in ["app", "util", "mac"] {
+        assert!(compiled(&log, krate), "{krate} was not compiled:\n{log}");
+    }
+    let out = Command::new(build.join("target/release/app")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "real dep 7 42");
+}
+
+#[test]
+fn init_writes_a_dockerfile_and_a_dockerignore() {
+    let s = Sandbox::new("init");
+    let project = s.0.join("project");
+    let out = s.forge(&project, &["docker", "init", "--target", "gnu", "--base", "scratch"], &[]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("static"));
+
+    for (base, target, from) in [
+        ("scratch", "musl", "FROM scratch"),
+        ("distroless", "musl", "FROM gcr.io/distroless/static-debian12:nonroot"),
+        ("distroless", "gnu", "FROM gcr.io/distroless/cc-debian12:nonroot"),
+        ("alpine", "musl", "FROM alpine:"),
+        ("debian", "gnu", "FROM debian:bookworm-slim"),
+        ("debian", "x86_64-unknown-linux-musl", "FROM debian:bookworm-slim"),
+    ] {
+        let _ = fs::remove_file(project.join("Dockerfile"));
+        let _ = fs::remove_file(project.join(".dockerignore"));
+        ok(&s.forge(&project, &["docker", "init", "--base", base, "--target", target, "--port", "3000"], &[]));
+        let df = fs::read_to_string(project.join("Dockerfile")).unwrap();
+        assert!(df.starts_with("# syntax=docker/dockerfile:1\n"));
+        assert!(df.contains("--mount=type=cache,id=forge-store,target=/root/.forge/store"));
+        assert!(df.contains("forge docker cook --release --llvm") && !df.contains("cook --release --llvm --locked"), "no Cargo.lock: no --locked\n{df}");
+        assert!(df.lines().any(|l| l.starts_with(from) && l.ends_with("AS runtime")), "{base} {target}\n{df}");
+        assert!(df.contains("EXPOSE 3000") && df.contains("ENTRYPOINT [\"/usr/local/bin/app\"]"));
+        let ignore = fs::read_to_string(project.join(".dockerignore")).unwrap();
+        assert!(ignore.lines().any(|l| l == "target") && ignore.lines().any(|l| l == ".git"));
+    }
+
+    // Not replaced without --force; a custom .dockerignore is kept.
+    fs::write(project.join(".dockerignore"), "mine\n").unwrap();
+    let out = s.forge(&project, &["docker", "init"], &[]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--force"));
+    ok(&s.forge(&project, &["docker", "init", "--output", "Dockerfile.prod"], &[]));
+    assert_eq!(fs::read_to_string(project.join(".dockerignore")).unwrap(), "mine\n");
+    assert!(project.join("Dockerfile.prod").is_file());
+    ok(&s.forge(&project, &["docker", "init", "--force"], &[]));
+    assert!(fs::read_to_string(project.join(".dockerignore")).unwrap().contains("**/target"));
+}
+
+#[test]
+fn build_runs_docker_with_buildkit() {
+    let s = Sandbox::new("build");
+    let project = s.0.join("project");
+    // No Dockerfile yet.
+    let out = s.forge(&project, &["docker", "build"], &[]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("forge docker init"));
+    ok(&s.forge(&project, &["docker", "init"], &[]));
+
+    let out = s.forge(&project, &["docker", "build"], &[("FORGE_DOCKER", "/nonexistent/docker")]);
+    assert_eq!(out.status.code(), Some(127));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("install Docker"));
+
+    let fake = s.0.join("fake-docker");
+    let log = s.0.join("docker-args");
+    fs::write(&fake, format!("#!/bin/sh\necho \"BUILDKIT=$DOCKER_BUILDKIT $*\" > {}\n", log.display())).unwrap();
+    let mut perms = fs::metadata(&fake).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    fs::set_permissions(&fake, perms).unwrap();
+    ok(&s.forge(&project, &["docker", "build", "--", "--no-cache"], &[("FORGE_DOCKER", fake.to_str().unwrap())]));
+    let args = fs::read_to_string(&log).unwrap();
+    // A virtual workspace: the tag comes from the directory.
+    assert_eq!(args.trim(), "BUILDKIT=1 build --file ./Dockerfile --tag project:latest --no-cache .");
+}
+
+/// The names of the files under `dir`, at any depth.
+fn files(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for e in fs::read_dir(dir).unwrap().flatten() {
+        if e.path().is_dir() {
+            found.extend(files(&e.path()));
+        } else {
+            found.push(e.file_name().to_string_lossy().into_owned());
+        }
+    }
+    found
+}

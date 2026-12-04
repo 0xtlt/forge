@@ -1426,7 +1426,8 @@ pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str
 /// what it changes or prints is not in the key.
 pub(crate) fn cache_root() -> Option<PathBuf> {
     const KNOWN: &[&str] = &[
-        "FORGE_LTO", "FORGE_LAZY_LIBS", "FORGE_TIME", "FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC",
+        "FORGE_LTO", "FORGE_LAZY_LIBS", "FORGE_TIME", "FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_VERIFY", "FORGE_HOME", "FORGE_BACKEND",
+        "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CARGO", "FORGE_RUSTC",
         "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_BUILD_STD", "FORGE_EXPERIMENTAL_WINDOWS",
         // These configure Cargo's native compiler cache or the Docker linker
         // and runner. The cached object precedes native assembly and linking.
@@ -1434,6 +1435,8 @@ pub(crate) fn cache_root() -> Option<PathBuf> {
         "FORGE_LINUX_CONTAINER", "FORGE_LINUX_IMAGE", "FORGE_LINUX_MOUNTS",
         // How many threads run, not what they compile.
         "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_CODEGEN_THREADS",
+        // Where `forge timings` collects events.
+        "FORGE_TIMINGS_LOG",
     ];
     static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {

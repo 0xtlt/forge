@@ -110,8 +110,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::sha256::{self, Sha256};
 use crate::store::{self, Manifest, Method, Output, Store};
 
-#[cfg(not(all(windows, target_arch = "x86_64", any(target_env = "gnu", target_env = "msvc"))))]
+#[cfg(not(any(
+    all(windows, target_arch = "x86_64", any(target_env = "gnu", target_env = "msvc")),
+    all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")),
+)))]
 pub const HOST_TARGET: &str = "aarch64-apple-darwin";
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
+pub const HOST_TARGET: &str = "aarch64-unknown-linux-gnu";
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+pub const HOST_TARGET: &str = "x86_64-unknown-linux-gnu";
 #[cfg(all(windows, target_arch = "x86_64", target_env = "gnu"))]
 pub const HOST_TARGET: &str = "x86_64-pc-windows-gnu";
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
@@ -152,6 +159,20 @@ pub(super) fn is_wasm32(target: &str) -> bool {
 
 pub(super) fn allows_forge_unwind(target: &str, panic_abort: bool, force_unwind: bool) -> bool {
     panic_abort || (!is_wasm32(target) && (target != WINDOWS_MSVC || force_unwind))
+}
+
+/// Hosts the Forge plugin runs on: rustc for that machine loads it.
+/// Apple Arm64 and glibc Linux (Arm64, x64) natively; x64 Windows behind
+/// `FORGE_EXPERIMENTAL_WINDOWS=1`.
+pub const NATIVE_HOSTS: &[&str] = &["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"];
+
+/// Can the plugin be loaded by a rustc whose host is `host`?
+pub fn host_supported(host: &str) -> bool {
+    NATIVE_HOSTS.contains(&host) || is_experimental_windows(host)
+}
+
+pub fn is_linux_gnu_host(host: &str) -> bool {
+    matches!(host, "aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu")
 }
 
 pub fn supported_target(target: &str) -> bool {
@@ -932,7 +953,10 @@ pub(super) fn tracks_env(name: &str) -> bool {
     // compiles does not depend on it).
     const NOT: &[&str] =
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
-          "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE"];
+          "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE",
+          "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND",
+          // Where `forge timings` collects events: what is built does not depend on it.
+          crate::timings::ENV];
     (EXACT.contains(&name) || APPLE_TOOL_ENV.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))) && !NOT.contains(&name)
 }
 
@@ -1598,6 +1622,7 @@ fn session_log(ctx: &Ctx, kind: &str, inv: &Invocation, bytes: u64, ms: u64, det
 }
 
 fn session_line(ctx: &Ctx, kind: &str, crate_name: &str, bytes: u64, ms: u64, detail: &str) {
+    crate::timings::note(kind, detail);
     let Some(path) = &ctx.session else { return };
     if let Ok(mut f) = fs::File::options().create(!cfg!(windows)).append(true).open(path) {
         let _ = f.write_all(format!("{kind}\t{crate_name}\t{bytes}\t{ms}\t{detail}\n").as_bytes());
@@ -1777,6 +1802,10 @@ fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Opti
     cmd.args(&compiler[1..]).args(args).args(extra);
     if let Some(sdk) = sdkroot {
         cmd.env("SDKROOT", sdk);
+    }
+    // `forge timings`: the plugin tags its lines with this wrapper's id.
+    if crate::timings::enabled() {
+        cmd.env(crate::timings::ID_ENV, crate::timings::invocation_id());
     }
     if std::env::var_os("__FORGE_CLAMP").is_some() { crate::power::clamped(&cmd) } else { cmd }
 }
@@ -2460,7 +2489,7 @@ fn note_host_failure(ctx: &Ctx, inv: &Invocation, own_marker: Option<&Path>, exi
         // rustc's own crash handler prints the stack, with the name of
         // each image cut at 35 characters: the proc-macros on it, or, when
         // nothing says which was running, all it could load.
-        let image = |r: &HostRecord| format!("{}.dylib", r.lib).chars().take(35).collect::<String>();
+        let image = |r: &HostRecord| format!("{}.{}", r.lib, std::env::consts::DLL_EXTENSION).chars().take(35).collect::<String>();
         let on_stack: Vec<HostRecord> = reach.iter().filter(|r| text.contains(&image(r))).cloned().collect();
         let why = format!("was loaded by a rustc that {}, twice, before macro expansion was over (compiling `{}`)", how_it_died(exit), inv.crate_name);
         ("crash".into(), if on_stack.is_empty() { reach.clone() } else { on_stack }, why)
@@ -3200,7 +3229,15 @@ pub fn run(args: &[String]) -> i32 {
 
     let depinfo = inv.emit.contains(&"dep-info").then(|| inv.out_dir.join(format!("{}.d", inv.output_stem())));
     let apple = inv.target.map_or(cfg!(target_vendor = "apple"), |t| t.contains("-apple-"));
+    // `forge timings`: one line per unit, written when it is done.
+    let timed = crate::timings::enabled().then(|| {
+        let target = inv.target.map_or_else(|| ctx.host.clone(), str::to_string);
+        (crate::timings::now_us(), inv.crate_name.to_string(), target, inv.crate_types.join(","))
+    });
     let code = run_invocation(ctx, inv, compiler, rargs, expanded);
+    if let Some((start, name, target, types)) = timed {
+        crate::timings::record_unit(&name, &target, &types, start);
+    }
     if code == 0 && let Some(path) = depinfo {
         let mut deps = vec![("__FORGE_CONFIG_ID", std::env::var("__FORGE_CONFIG_ID").ok())];
         if apple {
@@ -3285,6 +3322,7 @@ fn record_config_dependencies(path: &Path, deps: &[(&str, Option<String>)]) -> i
 fn run_invocation(ctx: Ctx, inv: Invocation, compiler: &[String], rargs: &[String], expanded: &[String]) -> i32 {
     let marker = inv.uses_forge(&ctx).then(|| llvm_only_marker(&ctx, &inv));
     let uses_forge = marker.as_ref().is_some_and(|m| !m.exists());
+    crate::timings::note_backend(uses_forge);
     if let Some(m) = marker.as_ref().filter(|_| !uses_forge) {
         // An earlier build gave up on this unit: the front-end says so in
         // every build that has it, a program is not all Forge's code.
@@ -4387,7 +4425,10 @@ mod tests {
             f.cmdline().replace("--crate-name foo", "--crate-name both")
         );
         let both = parse_invocation(&both).unwrap();
-        let trace = "error: rustc interrupted by SIGSEGV, printing backtrace\n2   libthree-1.dylib   0x00000001111f283c _RNvCs_5three4segv + 76\n";
+        let trace = format!(
+            "error: rustc interrupted by SIGSEGV, printing backtrace\n2   libthree-1.{}   0x00000001111f283c _RNvCs_5three4segv + 76\n",
+            std::env::consts::DLL_EXTENSION
+        );
         assert!(note_host_failure(&f.ctx, &both, None, Exit { code: None, signal: Some(11) }, trace.as_bytes(), before));
         assert!(marked(&f, &three) && !marked(&f, &two));
 
@@ -4795,6 +4836,7 @@ mod tests {
         b.f.paths.workspace = None;
         assert_ne!(a.key_in(&a.cmd, &a.root), b.key_in(&b.cmd, &b.root));
         assert!(!tracks_env("FORGE_RELOCATE_WORKSPACE") && !tracks_env("__FORGE_WORKSPACE_ROOT"));
+        assert!(!tracks_env(crate::timings::ENV));
     }
 
     #[test]

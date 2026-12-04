@@ -7,7 +7,7 @@
 //! Symbol names in Forge IR are C-level names (what rustc's `symbol_name`
 //! returns); the writer adds the platform prefix (`_` on Mach-O).
 
-use forge_codegen::{BinaryFormat, CompiledFunction, Triple};
+use forge_codegen::{BinaryFormat, CompiledFunction, RelocKind, RelocTarget, Triple};
 use forge_ir::{FuncId, ModuleDecls};
 
 mod coff;
@@ -61,10 +61,58 @@ pub fn write_object(
     {
         return Err(ObjectError(format!("weak imports require ELF or Wasm (target format {:?})", triple.format)));
     }
+    if triple.format != BinaryFormat::Wasm {
+        check_bounds(decls, funcs)?;
+    }
     match triple.format {
         BinaryFormat::MachO => macho::write(triple, decls, funcs, opts),
         BinaryFormat::Elf => elf::write(triple, decls, funcs, opts),
         BinaryFormat::Coff => coff::write(triple, decls, funcs, opts),
         BinaryFormat::Wasm => forge_wasm::object::write(triple, decls, funcs).map_err(ObjectError),
     }
+}
+
+/// Rejects input that would make a writer index out of bounds (and panic),
+/// or emit an object whose relocations patch bytes outside their section:
+/// function and data ids must name declarations, and every relocated field
+/// must lie inside its function's code or its data object's bytes.
+fn check_bounds(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)]) -> Result<(), ObjectError> {
+    let func_ok = |f: FuncId| f.index() < decls.funcs.len();
+    let data_ok = |d: forge_ir::DataId| d.index() < decls.datas.len();
+    let inside = |offset: u32, width: u64, len: usize| u64::from(offset) + width <= len as u64;
+    for (id, cf) in funcs {
+        if !func_ok(*id) {
+            return Err(ObjectError(format!("compiled function {} is not declared", id.index())));
+        }
+        let name = &decls.func(*id).name;
+        for r in &cf.relocs {
+            let width = if r.kind == RelocKind::Abs64 { 8 } else { 4 };
+            if !inside(r.offset, width, cf.code.len()) {
+                return Err(ObjectError(format!("{name}: relocation at {:#x} is outside the function ({} bytes)", r.offset, cf.code.len())));
+            }
+            let target_ok = match r.target {
+                RelocTarget::Func(f) => func_ok(f),
+                RelocTarget::Data(d) => data_ok(d),
+                _ => true,
+            };
+            if !target_ok {
+                return Err(ObjectError(format!("{name}: relocation at {:#x} names an undeclared symbol", r.offset)));
+            }
+        }
+    }
+    for d in &decls.datas {
+        for r in &d.relocs {
+            if !inside(r.offset, 8, d.bytes.len()) {
+                return Err(ObjectError(format!("{}: relocation at {:#x} is outside the data ({} bytes)", d.name, r.offset, d.bytes.len())));
+            }
+            let target_ok = match r.target {
+                forge_ir::Symbol::Func(f) => func_ok(f),
+                forge_ir::Symbol::Data(t) => data_ok(t),
+            };
+            if !target_ok {
+                return Err(ObjectError(format!("{}: relocation at {:#x} names an undeclared symbol", d.name, r.offset)));
+            }
+        }
+    }
+    Ok(())
 }

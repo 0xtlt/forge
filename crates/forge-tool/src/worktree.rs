@@ -388,7 +388,8 @@ fn unit(package: &str, fingerprint: &Path, pieces: Vec<PathBuf>) -> Option<Unit>
 /// `deps/*-<hash>.*`.
 fn units(profile: &Path) -> Vec<Unit> {
     let mut found = Vec::new();
-    for package in children(&profile.join("build")).into_iter().filter(|d| real_dir(d)) {
+    let build = Some(profile.join("build")).filter(|d| real_dir(d));
+    for package in build.iter().flat_map(|d| children(d)).filter(|d| real_dir(d)) {
         let Some(name) = package.file_name().and_then(OsStr::to_str) else { continue };
         for dir in children(&package).into_iter().filter(|d| real_dir(&d.join("fingerprint"))) {
             if let Some(mut u) = unit(name, &dir.join("fingerprint"), vec![dir.clone()]) {
@@ -398,7 +399,9 @@ fn units(profile: &Path) -> Vec<Unit> {
         }
     }
     let mut deps: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    for dir in [profile.join("deps"), profile.join("deps/.forge-ids")] {
+    // A directory reached through a link could be anywhere: only what is
+    // really below the target directory is a unit's.
+    for dir in [profile.join("deps"), profile.join("deps/.forge-ids")].into_iter().filter(|d| real_dir(d)) {
         for file in children(&dir) {
             let name = file.file_name().and_then(OsStr::to_str).unwrap_or("");
             if let Some((_, hash)) = hash_suffix(name.split('.').next().unwrap_or("")) {
@@ -406,7 +409,8 @@ fn units(profile: &Path) -> Vec<Unit> {
             }
         }
     }
-    for fingerprint in children(&profile.join(".fingerprint")) {
+    let fingerprints = Some(profile.join(".fingerprint")).filter(|d| real_dir(d));
+    for fingerprint in fingerprints.iter().flat_map(|d| children(d)) {
         let Some((name, hash)) = fingerprint.file_name().and_then(OsStr::to_str).and_then(hash_suffix) else { continue };
         let mut pieces = vec![fingerprint.clone()];
         let build = profile.join("build").join(format!("{name}-{hash}"));
@@ -525,9 +529,7 @@ impl Unit {
         let replace = |path: &Path, from: &str, to: &str| -> io::Result<()> {
             let text = fs::read_to_string(path)?;
             if text.contains(from) {
-                let modified = fs::metadata(path)?.modified()?;
-                fs::write(path, text.replace(from, to))?;
-                File::options().write(true).open(path)?.set_modified(modified)?;
+                rewrite_file(path, text.replace(from, to).as_bytes())?;
             }
             Ok(())
         };
@@ -549,6 +551,29 @@ impl Unit {
         }
         Ok(())
     }
+}
+
+/// Replaces the staged regular file `path` with `data`, keeping its mode and
+/// modification time. Never writes through a link: a sibling link copied
+/// into the staging directory is refused rather than followed.
+fn rewrite_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let md = fs::symlink_metadata(path)?;
+    if !md.is_file() {
+        return Err(io::Error::other(format!("{} is not a regular file", path.display())));
+    }
+    let tmp = store::temp_sibling(path);
+    let result = (|| {
+        let mut file = File::options().write(true).create_new(true).open(&tmp)?;
+        file.write_all(data)?;
+        file.set_permissions(md.permissions())?;
+        file.set_modified(md.modified()?)?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[derive(Default)]
@@ -641,6 +666,42 @@ mod tests {
         }
         assert!(!found.contains_key("unfinished"));
         fs::remove_dir_all(target.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn linked_directories_and_staged_links_are_not_followed() {
+        let root = store::test_dir("seed-links").canonicalize().unwrap();
+        let target = root.join("target");
+        let outside = root.join("outside");
+        let hash = "0123456789abcdef";
+        // A profile whose `deps` and `.fingerprint` lead out of the target.
+        fs::create_dir_all(outside.join(format!("dep-{hash}"))).unwrap();
+        fs::write(outside.join(format!("dep-{hash}/lib-dep")), "01").unwrap();
+        fs::write(outside.join(format!("dep-{hash}/lib-dep.json")), "{}").unwrap();
+        fs::write(outside.join(format!("libdep-{hash}.rlib")), "secret").unwrap();
+        let profile = target.join("debug");
+        fs::create_dir_all(&profile).unwrap();
+        std::os::unix::fs::symlink(&outside, profile.join("deps")).unwrap();
+        std::os::unix::fs::symlink(&outside, profile.join(".fingerprint")).unwrap();
+        std::os::unix::fs::symlink(&outside, profile.join("build")).unwrap();
+        assert!(units(&profile).is_empty());
+
+        // Rewriting a staged file never writes through a link.
+        let victim = root.join("victim.d");
+        fs::write(&victim, "keep").unwrap();
+        let staged = root.join("staged.d");
+        std::os::unix::fs::symlink(&victim, &staged).unwrap();
+        assert!(rewrite_file(&staged, b"changed").is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        // A regular file is replaced, keeping its mode and modification time.
+        let plain = root.join("plain.d");
+        fs::write(&plain, "old").unwrap();
+        let stamp = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        File::options().write(true).open(&plain).unwrap().set_modified(stamp).unwrap();
+        rewrite_file(&plain, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&plain).unwrap(), "new");
+        assert_eq!(fs::metadata(&plain).unwrap().modified().unwrap(), stamp);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

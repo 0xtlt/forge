@@ -11,6 +11,19 @@
 //! enter and leave the store with APFS `clonefile`: the project's `target/`
 //! and the store share the same disk blocks, copy-on-write, so neither can
 //! corrupt the other. Off APFS (or across volumes) it degrades to a copy.
+//!
+//! Integrity: every blob is named by the SHA-256 of its content and every
+//! manifest records the digest and size of each output, so all reads are
+//! verified before anything reaches a target directory. `forge store verify`
+//! audits a whole store and moves damaged or tampered entries to
+//! `<store>/v1/quarantine`; with `FORGE_STORE_VERIFY=1` a build does the same
+//! for any entry that fails verification on read (and says so on stderr).
+//!
+//! Hardening: the directories the store creates are private to their owner
+//! (`0700` on Unix), the files it writes are created afresh (`O_EXCL`, `0600`
+//! for manifests and logs) and renamed into place, store files are opened
+//! without following symbolic links, and keys and blob names must be
+//! lowercase SHA-256 hex so they can never name a path outside their shard.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -55,8 +68,11 @@ fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     }
     let s = CString::new(src.as_os_str().as_bytes())?;
     let d = CString::new(dst.as_os_str().as_bytes())?;
+    // Clone a link at `src` as a link (which the callers then reject as not
+    // a regular file), never the file it points to.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
     // SAFETY: both are valid NUL-terminated paths.
-    if unsafe { clonefile(s.as_ptr(), d.as_ptr(), 0) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    if unsafe { clonefile(s.as_ptr(), d.as_ptr(), CLONE_NOFOLLOW) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -95,11 +111,103 @@ fn can_replace_clone(path: &Path) -> bool {
 /// Copy-on-write clone of `src` at `dst` (which must not exist), or a plain
 /// copy where the filesystem cannot clone.
 pub fn clone_or_copy(src: &Path, dst: &Path) -> io::Result<Method> {
-    if clone_file(src, dst).is_ok() {
+    // `clone_file` would clone a link as a link: copy what it points to.
+    if fs::symlink_metadata(src).is_ok_and(|md| md.is_file()) && clone_file(src, dst).is_ok() {
         return Ok(Method::Clone);
     }
-    fs::copy(src, dst)?;
+    copy_new(src, dst)?;
     Ok(Method::Copy)
+}
+
+/// Copies `src` to a new file `dst`, with `src`'s permissions. Unlike
+/// [`fs::copy`] it fails on any entry already at `dst` (a planted symlink
+/// included) instead of writing through it.
+pub fn copy_new(src: &Path, dst: &Path) -> io::Result<u64> {
+    let mut from = open_nonblocking(src, false)?;
+    let perms = from.metadata()?.permissions();
+    let mut options = fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, perms.mode() & 0o777);
+    let mut to = options.open(dst)?;
+    let result = io::copy(&mut from, &mut to).and_then(|n| to.set_permissions(perms).map(|()| n));
+    if result.is_err() {
+        drop(to);
+        let _ = fs::remove_file(dst);
+    }
+    result
+}
+
+/// Opens an existing store file for reading without following a symbolic
+/// link at its last component, and checks that what was opened is a
+/// regular file (checked on the descriptor, so it cannot be swapped between
+/// the check and the read).
+pub(crate) fn open_regular(path: &Path) -> io::Result<fs::File> {
+    open_nonblocking(path, true)
+}
+
+/// Opens `path` for reading and checks, on the descriptor, that it is a
+/// regular file. On Unix the open does not block (`O_NONBLOCK`): a FIFO or
+/// a device planted where a file belongs would otherwise hang the open or
+/// the read until some writer shows up. Blocking reads are restored once
+/// the descriptor is known to be a regular file. `no_follow`: a symbolic
+/// link at the last component is refused (`O_NOFOLLOW`).
+fn open_nonblocking(path: &Path, no_follow: bool) -> io::Result<fs::File> {
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK | if no_follow { libc::O_NOFOLLOW } else { 0 });
+    #[cfg(not(unix))]
+    let _ = no_follow;
+    let file = options.open(path).map_err(|e| {
+        // ELOOP: the last component is a symlink.
+        #[cfg(unix)]
+        if no_follow && e.raw_os_error() == Some(libc::ELOOP) {
+            return io::Error::new(io::ErrorKind::InvalidData, "store entry is a symbolic link");
+        }
+        e
+    })?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular store file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is open for the lifetime of `file`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(file)
+}
+
+/// `mkdir -p` whose new directories are private to their owner (`0700` on
+/// Unix). Existing directories keep their mode: a store shared on purpose
+/// stays shared.
+pub(crate) fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+/// Creates the new file `path` (never an entry that was there, symlinks
+/// included), readable and writable by its owner only on Unix.
+pub(crate) fn create_private_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// `FORGE_STORE_VERIFY=1`: quarantine (and report) store entries that fail
+/// verification when a build reads them.
+pub fn verify_on_read() -> bool {
+    std::env::var_os("FORGE_STORE_VERIFY").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 /// Had the file stopped changing at `at`, so that a later write must leave
@@ -218,7 +326,10 @@ pub(crate) fn unesc(s: &str) -> String {
     out
 }
 
-fn valid_blob_id(s: &str) -> bool {
+/// Blob names and store keys: 64 lowercase hex digits (a SHA-256). Nothing
+/// else is ever joined to a store path: `..`, `/` or a short name could
+/// escape the shard, or panic when the shard prefix is sliced off.
+pub(crate) fn valid_blob_id(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -254,7 +365,10 @@ fn read_verified(path: &Path, sha: &str, size: Option<u64>, bytes: &mut Vec<u8>)
 }
 
 fn read_verified_file(path: &Path, sha: &str, size: u64, bytes: &mut Vec<u8>) -> io::Result<fs::File> {
-    let mut file = fs::File::open(path)?;
+    let mut file = open_regular(path)?;
+    if file.metadata()?.len() != size {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
+    }
     verify_file_contents(&mut file, sha, size, bytes)?;
     Ok(file)
 }
@@ -271,9 +385,42 @@ fn verify_file_contents(file: &mut fs::File, sha: &str, size: u64, bytes: &mut V
     Ok(())
 }
 
+/// Manifests are small text files; anything over this is not one.
+const MAX_MANIFEST: u64 = 64 << 20;
+
+fn read_manifest_text(path: &Path) -> io::Result<String> {
+    let mut text = String::new();
+    open_regular(path)?.take(MAX_MANIFEST).read_to_string(&mut text)?;
+    Ok(text)
+}
+
 fn verified_bytes(path: &Path, sha: &str) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     read_verified(path, sha, None, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// Decodes and verifies an inline (`lz4:<sha>:<hex>`) replay reference.
+fn decode_inline(sha: &str, hex: &str) -> io::Result<Vec<u8>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid inline store data");
+    let digit = |b| match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(invalid()),
+    };
+    let mut packed = Vec::with_capacity(hex.len() / 2);
+    for &[high, low] in hex.as_bytes().as_chunks::<2>().0 {
+        packed.push((digit(high)? << 4) | digit(low)?);
+    }
+    let (size, block) = lz4_flex::block::uncompressed_size(&packed).map_err(|_| invalid())?;
+    if size > MAX_INLINE || size > block.len().saturating_mul(255) {
+        return Err(invalid());
+    }
+    let bytes = lz4_flex::block::decompress(block, size).map_err(|_| invalid())?;
+    if bytes.len() != size || !sha256::matches(&bytes, sha) {
+        return Err(invalid());
+    }
     Ok(bytes)
 }
 
@@ -398,6 +545,8 @@ impl Manifest {
 
 pub struct Store {
     root: PathBuf,
+    /// `FORGE_STORE_VERIFY=1`: see [`Store::on_read_failure`].
+    verify_reads: bool,
 }
 
 pub(super) struct StagedOutput {
@@ -453,7 +602,7 @@ impl Drop for StagedOutput {
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn temp_sibling(path: &Path) -> PathBuf {
+pub(crate) fn temp_sibling(path: &Path) -> PathBuf {
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     path.with_file_name(format!(".forge-tmp-{}-{n}", std::process::id()))
 }
@@ -481,15 +630,69 @@ impl Store {
     pub fn open(root: &Path) -> io::Result<Store> {
         let store = Self::new(root);
         for d in ["blobs", "units", "tmp"] {
-            fs::create_dir_all(store.root.join(d))?;
+            let dir = store.root.join(d);
+            store.check_dirs(&dir)?;
+            create_private_dir_all(&dir)?;
+            store.check_dirs(&dir)?;
         }
         Ok(store)
+    }
+
+    /// Fails when `dir` or a directory between it and the store's `v1` (that
+    /// one included) is not a real directory. A symbolic link to a directory
+    /// there (`v1`, `blobs/ab`, `units/ab/<K1>`, `tmp`, `quarantine`...)
+    /// would lead reads and writes out of the store, so every store path is
+    /// checked before it is used. Missing directories are fine: the store
+    /// creates them private when it needs them. The configured root itself
+    /// may be a link (a store on another volume).
+    fn check_dirs(&self, dir: &Path) -> io::Result<()> {
+        let rel = dir.strip_prefix(&self.root).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path outside the store"))?;
+        let mut current = self.root.clone();
+        for part in std::iter::once(None).chain(rel.components().map(Some)) {
+            match part {
+                None => {}
+                Some(std::path::Component::Normal(name)) => current.push(name),
+                Some(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "path outside the store")),
+            }
+            match fs::symlink_metadata(&current) {
+                Ok(md) if md.is_dir() => {}
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{} is not a directory of the store (a symbolic link?)", current.display()),
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Store::check_dirs`] for the directory that holds `path`.
+    fn check_parent(&self, path: &Path) -> io::Result<()> {
+        self.check_dirs(path.parent().unwrap_or(&self.root))
+    }
+
+    /// [`with_parent`] for a path of this store: missing directories are
+    /// created private to their owner, and the parents are checked before
+    /// the operation and again once missing ones are created.
+    fn with_store_parent<T>(&self, path: &Path, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        self.check_parent(path)?;
+        match op() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && let Some(parent) = path.parent() => {
+                create_private_dir_all(parent)?;
+                self.check_parent(path)?;
+                op()
+            }
+            result => result,
+        }
     }
 
     /// The wrapper can read a store without creating its layout. Writers
     /// create only the directories they need, even on the first build.
     pub fn new(root: &Path) -> Store {
-        Store { root: root.join("v1") }
+        Store { root: root.join("v1"), verify_reads: verify_on_read() }
     }
 
     /// Where the Forge plugin keeps the objects of whole programs, by the
@@ -510,7 +713,8 @@ impl Store {
             let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
             let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let probe = self.root.join("tmp").join(format!("probe-{}-{nanos}-{n}", std::process::id()));
-            match fs::File::create_new(&probe) {
+            self.check_parent(&probe)?;
+            match create_private_file(&probe) {
                 Ok(mut file) => {
                     let written = file.write_all(b"forge");
                     drop(file);
@@ -524,13 +728,64 @@ impl Store {
         }
     }
 
+    /// Where the blob `sha` lives. Callers check [`valid_blob_id`] first;
+    /// an invalid name maps to a path no valid blob can have.
     pub fn blob_path(&self, sha: &str) -> PathBuf {
-        self.root.join("blobs").join(&sha[..2]).join(sha)
+        let shard = sha.get(..2).filter(|_| valid_blob_id(sha)).unwrap_or("invalid");
+        self.root.join("blobs").join(shard).join(sha)
+    }
+
+    /// Where damaged or tampered entries are moved to (see [`Store::verify`]).
+    pub fn quarantine_dir(&self) -> PathBuf {
+        self.root.join("quarantine")
+    }
+
+    /// Moves `path` (a file, or a whole directory) out of the store's live
+    /// layout and into its quarantine, under a fresh name. Builds never read
+    /// from the quarantine, and `forge store gc` removes it by age.
+    pub fn quarantine(&self, path: &Path) -> io::Result<PathBuf> {
+        // Neither where the entry is nor where it goes may lead out of the
+        // store (the entry itself may be a link: `rename` moves the link).
+        self.check_parent(path)?;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        loop {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dest = self.quarantine_dir().join(format!("{name}.{nanos}-{}-{n}", std::process::id()));
+            self.check_parent(&dest)?;
+            if fs::symlink_metadata(&dest).is_ok() {
+                continue;
+            }
+            return self.with_store_parent(&dest, || fs::rename(path, &dest)).map(|()| dest);
+        }
+    }
+
+    /// Called when reading the blob `sha` failed. With `FORGE_STORE_VERIFY=1`,
+    /// a blob whose own bytes do not match its name is quarantined.
+    fn on_read_failure(&self, sha: &str, error: &io::Error) {
+        if error.kind() != io::ErrorKind::InvalidData || !self.verify_reads || !valid_blob_id(sha) {
+            return;
+        }
+        let blob = self.blob_path(sha);
+        if self.check_parent(&blob).is_err() {
+            return;
+        }
+        let damaged = match verified_bytes(&blob, sha) {
+            Err(e) => e.kind() == io::ErrorKind::InvalidData,
+            Ok(_) => false,
+        };
+        if damaged && let Ok(dest) = self.quarantine(&blob) {
+            eprintln!("forge: store: blob {sha} failed verification; quarantined at {}", dest.display());
+        }
     }
 
     /// Adds `file`, whose content hash is `sha`, to the store.
     pub fn ingest_file(&self, file: &Path, sha: &str) -> io::Result<Method> {
+        if !valid_blob_id(sha) {
+            return Err(io::Error::other("bad blob name"));
+        }
         let blob = self.blob_path(sha);
+        self.check_parent(&blob)?;
         if let Ok(method) = self.share_existing(file, &blob, sha) {
             return Ok(method);
         }
@@ -538,8 +793,8 @@ impl Store {
         // Two worktrees can produce the same bytes at once. Keep the first
         // blob so their outputs can share one set of blocks.
         let result = (|| {
-            let method = with_parent(&tmp, || clone_or_copy(file, &tmp))?;
-            if let Err(e) = with_parent(&blob, || fs::hard_link(&tmp, &blob)) {
+            let method = self.with_store_parent(&tmp, || clone_or_copy(file, &tmp))?;
+            if let Err(e) = self.with_store_parent(&blob, || fs::hard_link(&tmp, &blob)) {
                 if e.kind() == io::ErrorKind::AlreadyExists && let Ok(existing) = self.share_existing(file, &blob, sha) {
                     return Ok(existing);
                 }
@@ -554,6 +809,7 @@ impl Store {
     }
 
     fn share_existing(&self, file: &Path, blob: &Path, sha: &str) -> io::Result<Method> {
+        self.check_parent(blob)?;
         let src = fs::symlink_metadata(blob)?;
         if !src.is_file() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular store file"));
@@ -566,7 +822,7 @@ impl Store {
             false
         };
         let (method, blob) = if shared {
-            (Method::Clone, fs::File::open(blob).ok())
+            (Method::Clone, open_regular(blob).ok())
         } else {
             let file = read_verified_file(blob, sha, src.len(), &mut Vec::new())?;
             (Method::Copy, Some(file))
@@ -592,7 +848,7 @@ impl Store {
             return Err(io::Error::other("file cannot be safely replaced with a clone"));
         }
         let tmp = self.tmp_path();
-        with_parent(&tmp, || clone_file(blob, &tmp))?;
+        self.with_store_parent(&tmp, || clone_file(blob, &tmp))?;
         let result = (|| {
             // A damaged store entry must never replace a successful compiler
             // output. Verify the temporary clone before publishing it.
@@ -622,9 +878,13 @@ impl Store {
     pub fn ingest_bytes(&self, data: &[u8]) -> io::Result<String> {
         let sha = sha256::hex_of(data);
         let blob = self.blob_path(&sha);
+        self.check_parent(&blob)?;
         // We already have the bytes used to compute the address.
         let present = fs::symlink_metadata(&blob).is_ok_and(|md| md.is_file() && md.len() == data.len() as u64)
-            && fs::read(&blob).is_ok_and(|existing| existing == data);
+            && open_regular(&blob).and_then(|mut f| {
+                let mut existing = Vec::with_capacity(data.len());
+                f.read_to_end(&mut existing).map(|_| existing)
+            }).is_ok_and(|existing| existing == data);
         if !present {
             self.write_file(&blob, data)?;
         }
@@ -645,33 +905,16 @@ impl Store {
         let Some((sha, hex)) = inline_parts(reference) else {
             return self.read_blob(reference);
         };
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid inline store data");
-        let digit = |b| match b {
-            b'0'..=b'9' => Ok(b - b'0'),
-            b'a'..=b'f' => Ok(b - b'a' + 10),
-            b'A'..=b'F' => Ok(b - b'A' + 10),
-            _ => Err(invalid()),
-        };
-        let mut packed = Vec::with_capacity(hex.len() / 2);
-        for &[high, low] in hex.as_bytes().as_chunks::<2>().0 {
-            packed.push((digit(high)? << 4) | digit(low)?);
-        }
-        let (size, block) = lz4_flex::block::uncompressed_size(&packed).map_err(|_| invalid())?;
-        if size > MAX_INLINE || size > block.len().saturating_mul(255) {
-            return Err(invalid());
-        }
-        let bytes = lz4_flex::block::decompress(block, size).map_err(|_| invalid())?;
-        if bytes.len() != size || !sha256::matches(&bytes, sha) {
-            return Err(invalid());
-        }
-        Ok(bytes)
+        decode_inline(sha, hex)
     }
 
     pub fn read_blob(&self, sha: &str) -> io::Result<Vec<u8>> {
         if !valid_blob_id(sha) {
             return Err(io::Error::other("bad blob name"));
         }
-        verified_bytes(&self.blob_path(sha), sha)
+        let blob = self.blob_path(sha);
+        self.check_parent(&blob)?;
+        verified_bytes(&blob, sha).inspect_err(|e| self.on_read_failure(sha, e))
     }
 
     /// Prepare a fresh, verified file beside its destination. The caller
@@ -680,7 +923,12 @@ impl Store {
         if !valid_blob_id(&output.sha) {
             return Err(io::Error::other("bad blob name"));
         }
+        self.stage_verified(output, dest, bytes).inspect_err(|e| self.on_read_failure(&output.sha, e))
+    }
+
+    fn stage_verified(&self, output: &Output, dest: PathBuf, bytes: &mut Vec<u8>) -> io::Result<StagedOutput> {
         let blob = self.blob_path(&output.sha);
+        self.check_parent(&blob)?;
         // Keep the temporary name independent of the artifact: a valid
         // 255-character filename has no room for a suffix. Reserve a new
         // sibling even when another restore is running in this process.
@@ -717,13 +965,23 @@ impl Store {
             file.write_all(bytes)?;
         } else {
             if let Some(file) = new_file {
-                drop(file);
-                fs::copy(&blob, &staged.tmp)?;
+                // Into the file this call created: never through a link
+                // that replaced it in the meantime.
+                #[cfg(unix)]
+                {
+                    let mut file = file;
+                    io::copy(&mut open_regular(&blob)?, &mut file)?;
+                }
+                #[cfg(not(unix))]
+                {
+                    drop(file);
+                    fs::copy(&blob, &staged.tmp)?;
+                }
             }
             #[cfg(unix)]
             {
                 store_file_metadata(&staged.tmp, Some(output.size))?;
-                let mut file = fs::File::open(&staged.tmp)?;
+                let mut file = open_regular(&staged.tmp)?;
                 file.set_permissions(fs::Permissions::from_mode(if output.exec { 0o755 } else { 0o644 }))?;
                 file.set_modified(SystemTime::now())?;
                 // Snapshot the descriptor before reading so its stamp cannot
@@ -748,26 +1006,39 @@ impl Store {
     }
 
     fn unit_dir(&self, k1: &str) -> PathBuf {
-        self.root.join("units").join(&k1[..2]).join(k1)
+        let shard = k1.get(..2).filter(|_| valid_blob_id(k1)).unwrap_or("invalid");
+        self.root.join("units").join(shard).join(k1)
     }
 
     /// Read one manifest at a time so a hit stops I/O on older source revisions.
+    /// Only regular files with a valid key as their name are manifests.
     pub fn manifests(&self, k1: &str) -> impl Iterator<Item = (PathBuf, Manifest)> {
-        fs::read_dir(self.unit_dir(k1)).into_iter().flatten().filter_map(|entry| {
-            let path = entry.ok()?.path();
-            let manifest = Manifest::parse(&fs::read_to_string(&path).ok()?)?;
+        let dir = valid_blob_id(k1).then(|| self.unit_dir(k1)).filter(|dir| self.check_dirs(dir).is_ok());
+        dir.and_then(|dir| fs::read_dir(dir).ok()).into_iter().flatten().filter_map(|entry| {
+            let entry = entry.ok()?;
+            if !entry.file_name().to_str().is_some_and(valid_blob_id) || !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            let path = entry.path();
+            let manifest = Manifest::parse(&read_manifest_text(&path).ok()?)?;
             Some((path, manifest))
         })
     }
 
     pub fn write_manifest(&self, k1: &str, k2: &str, m: &Manifest) -> io::Result<()> {
+        if !valid_blob_id(k1) || !valid_blob_id(k2) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad store key"));
+        }
         self.write_file(&self.unit_dir(k1).join(k2), m.to_text().as_bytes())
     }
 
+    /// Writes `data` to a fresh private temporary file, then renames it over
+    /// `dest`: readers see the old file or the whole new one.
     fn write_file(&self, dest: &Path, data: &[u8]) -> io::Result<()> {
         let tmp = self.tmp_path();
-        let result = with_parent(&tmp, || fs::write(&tmp, data))
-            .and_then(|()| with_parent(dest, || fs::rename(&tmp, dest)));
+        let result = self.with_store_parent(&tmp, || create_private_file(&tmp))
+            .and_then(|mut file| file.write_all(data))
+            .and_then(|()| self.with_store_parent(dest, || fs::rename(&tmp, dest)));
         if result.is_err() {
             let _ = fs::remove_file(&tmp);
         }
@@ -776,12 +1047,30 @@ impl Store {
 
     /// Marks a manifest as just used (`gc` prunes by this time).
     pub fn touch(&self, manifest: &Path) {
-        let _ = fs::File::options().write(true).open(manifest).and_then(|f| f.set_modified(SystemTime::now()));
+        if self.check_parent(manifest).is_err() {
+            return;
+        }
+        let mut options = fs::File::options();
+        options.write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+        let _ = options.open(manifest).and_then(|f| f.set_modified(SystemTime::now()));
     }
 
     pub fn log_stat(&self, kind: &str, bytes: u64, ms: u64, method: Method) {
         let line = format!("{kind}\t{bytes}\t{ms}\t{}\n", method.name());
-        if let Ok(mut f) = fs::File::options().create(true).append(true).open(self.root.join("stats.log")) {
+        let mut options = fs::File::options();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+        }
+        if self.check_dirs(&self.root).is_err() {
+            return;
+        }
+        if let Ok(mut f) = options.open(self.root.join("stats.log")) {
+
             let _ = f.write_all(line.as_bytes());
         }
     }
@@ -799,8 +1088,189 @@ impl Store {
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early" || ext == "pruned" || ext == "library"))
     }
 
+    /// Audits the whole store: every blob is rehashed against its name and
+    /// every manifest is parsed and checked against the blobs it names.
+    /// Entries that fail (and anything that does not belong in the layout,
+    /// such as a symbolic link) are moved to the quarantine unless `dry_run`.
+    /// Whole-program objects (`lto/`) carry no digest and are not checked.
+    pub fn verify(&self, dry_run: bool) -> VerifyReport {
+        let mut report = VerifyReport::default();
+        let mut flag = |report: &mut VerifyReport, path: &Path, why: &str| {
+            let action = if dry_run {
+                "found".to_string()
+            } else {
+                match self.quarantine(path) {
+                    Ok(_) => {
+                        report.quarantined += 1;
+                        "quarantined".to_string()
+                    }
+                    // Removed by a concurrent `gc` (or another verify) since
+                    // it was listed: nothing is left to move.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound
+                        && fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+                    {
+                        report.vanished += 1;
+                        "already gone".to_string()
+                    }
+                    Err(e) => {
+                        report.not_moved += 1;
+                        format!("cannot quarantine: {e}")
+                    }
+                }
+            };
+            report.problems.push(format!("{}: {why} ({action})", path.display()));
+        };
+        // What cannot be read cannot be vouched for: it is a problem, not a
+        // clean result, and it stays where it is.
+        let unreadable = |report: &mut VerifyReport, path: &Path, e: &io::Error| {
+            report.not_moved += 1;
+            report.problems.push(format!("{}: cannot be read: {e}", path.display()));
+        };
+        if let Err(e) = self.check_dirs(&self.root) {
+            unreadable(&mut report, &self.root, &e);
+            return report;
+        }
+        let mut good = std::collections::HashSet::new();
+        let mut bytes = Vec::new();
+        for (shard, entries) in self.shards("blobs", &mut report, &mut flag, &unreadable) {
+            for entry in entries {
+                let path = entry.path();
+                let name = entry.file_name().into_string().unwrap_or_default();
+                if !valid_blob_id(&name) || !name.starts_with(&shard) {
+                    flag(&mut report, &path, "not a blob name");
+                    continue;
+                }
+                if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                    flag(&mut report, &path, "not a regular file");
+                    continue;
+                }
+                match read_verified(&path, &name, None, &mut bytes) {
+                    Ok(_) => {
+                        report.blobs_ok += 1;
+                        good.insert(name);
+                    }
+                    // Removed by a concurrent `gc` since it was listed.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        report.blobs_bad += 1;
+                        flag(&mut report, &path, "content does not match its SHA-256");
+                    }
+                }
+            }
+        }
+        for (shard, entries) in self.shards("units", &mut report, &mut flag, &unreadable) {
+            for unit in entries {
+                let dir = unit.path();
+                let k1 = unit.file_name().into_string().unwrap_or_default();
+                if !valid_blob_id(&k1) || !k1.starts_with(&shard) || !unit.file_type().is_ok_and(|t| t.is_dir()) {
+                    flag(&mut report, &dir, "not a unit directory");
+                    continue;
+                }
+                let entries = match list_dir(&dir) {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        unreadable(&mut report, &dir, &e);
+                        continue;
+                    }
+                };
+                for entry in entries {
+                    let path = entry.path();
+                    let k2 = entry.file_name().into_string().unwrap_or_default();
+                    if !valid_blob_id(&k2) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+                        flag(&mut report, &path, "not a manifest");
+                        continue;
+                    }
+                    let text = match read_manifest_text(&path) {
+                        Ok(text) => text,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            report.units_bad += 1;
+                            flag(&mut report, &path, &format!("unreadable manifest: {e}"));
+                            continue;
+                        }
+                    };
+                    let Some(m) = Manifest::parse(&text) else {
+                        report.units_bad += 1;
+                        flag(&mut report, &path, "malformed manifest");
+                        continue;
+                    };
+                    // Not `read_blob`: an audit with `--dry-run` must not quarantine.
+                    let blob_ok = |sha: &str| good.contains(sha) || (valid_blob_id(sha) && verified_bytes(&self.blob_path(sha), sha).is_ok());
+                    let replay_ok = |r: &str| r.is_empty() || match inline_parts(r) {
+                        Some((sha, hex)) => decode_inline(sha, hex).is_ok(),
+                        None => blob_ok(r),
+                    };
+                    let size_ok = |o: &Output| fs::symlink_metadata(self.blob_path(&o.sha)).is_ok_and(|md| md.len() == o.size);
+                    let broken = m.outputs.iter().find(|o| !blob_ok(&o.sha) || !size_ok(o)).map(|o| format!("output {} is missing or damaged", o.rel))
+                        .or_else(|| (!replay_ok(&m.stderr) || !replay_ok(&m.stdout)).then(|| "diagnostics are missing or damaged".into()))
+                        .or_else(|| m.depinfo.as_ref().filter(|(_, r)| !replay_ok(r)).map(|_| "dep-info is missing or damaged".into()));
+                    match broken {
+                        Some(why) => {
+                            report.units_bad += 1;
+                            flag(&mut report, &path, &why);
+                        }
+                        None => report.units_ok += 1,
+                    }
+                }
+            }
+        }
+        report
+    }
+
+    /// The shards (`ab/`) of `kind`, with their entries. Anything else in
+    /// the directory, a link to a directory included, is flagged, and a
+    /// directory that cannot be listed is reported rather than skipped.
+    fn shards(
+        &self,
+        kind: &str,
+        report: &mut VerifyReport,
+        flag: &mut impl FnMut(&mut VerifyReport, &Path, &str),
+        unreadable: &impl Fn(&mut VerifyReport, &Path, &io::Error),
+    ) -> Vec<(String, Vec<fs::DirEntry>)> {
+        let mut found = Vec::new();
+        let dir = self.root.join(kind);
+        match fs::symlink_metadata(&dir) {
+            Ok(md) if md.is_dir() => {}
+            Ok(_) => {
+                flag(report, &dir, "unexpected entry in the store");
+                return found;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return found,
+            Err(e) => {
+                unreadable(report, &dir, &e);
+                return found;
+            }
+        }
+        let shards = match list_dir(&dir) {
+            Ok(shards) => shards,
+            Err(e) => {
+                unreadable(report, &dir, &e);
+                return found;
+            }
+        };
+        for shard in shards {
+            let name = shard.file_name().into_string().unwrap_or_default();
+            let hex = name.len() == 2 && name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if !hex || !is_directory(&shard) {
+                flag(report, &shard.path(), "unexpected entry in the store");
+                continue;
+            }
+            match list_dir(&shard.path()) {
+                Ok(entries) => found.push((name, entries)),
+                // Removed by a concurrent `gc` since it was listed.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => unreadable(report, &shard.path(), &e),
+            }
+        }
+        found
+    }
+
     pub fn status(&self) -> Status {
         let mut st = Status::default();
+        if self.check_dirs(&self.root).is_err() {
+            return st;
+        }
         for len in self.manifest_entries().filter_map(|e| entry_size(&e)) {
             st.units += 1;
             st.manifest_bytes += len;
@@ -844,6 +1314,10 @@ impl Store {
     pub fn gc(&self, opts: &GcOpts) -> GcReport {
         let now = SystemTime::now();
         let mut report = GcReport::default();
+        // Never sweep through a `v1` that leads somewhere else.
+        if self.check_dirs(&self.root).is_err() {
+            return report;
+        }
         let mut kept = Vec::new();
         for (path, len, mtime) in self.manifest_entries().filter_map(cache_file) {
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
@@ -854,7 +1328,7 @@ impl Store {
                 report.bytes_freed += len;
                 continue;
             }
-            if let Some(m) = fs::read_to_string(&path).ok().and_then(|s| Manifest::parse(&s)) {
+            if let Some(m) = read_manifest_text(&path).ok().and_then(|s| Manifest::parse(&s)) {
                 kept.push((path, mtime, len, m.into_blob_ids()));
                 report.bytes_left += len;
             } else if fs::remove_file(&path).is_ok() {
@@ -965,7 +1439,20 @@ impl Store {
             }
             let _ = fs::remove_dir(&dir);
         }
+        // Quarantined entries are kept for inspection, as long as old units.
+        for entry in root_entries(&self.quarantine_dir()) {
+            let path = entry.path();
+            let age = fs::symlink_metadata(&path).and_then(|m| m.modified()).map_or(Duration::ZERO, |t| now.duration_since(t).unwrap_or(Duration::ZERO));
+            if opts.all || opts.older_than.is_some_and(|limit| age >= limit) {
+                let len = fs::symlink_metadata(&path).map_or(0, |m| if m.is_file() { m.len() } else { 0 });
+                let removed = if entry.file_type().is_ok_and(|t| t.is_dir()) { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+                if removed.is_ok() {
+                    report.bytes_freed += len;
+                }
+            }
+        }
         if opts.all {
+            let _ = fs::remove_dir(self.quarantine_dir());
             let _ = fs::remove_dir_all(self.root.join("llvm-only"));
             let _ = fs::remove_file(self.root.join("stats.log"));
         }
@@ -975,6 +1462,11 @@ impl Store {
 
 fn read_dir_entries(dir: &Path) -> Vec<fs::DirEntry> {
     fs::read_dir(dir).map(|rd| rd.flatten().collect()).unwrap_or_default()
+}
+
+/// The entries of `dir`, or the first error met listing them.
+fn list_dir(dir: &Path) -> io::Result<Vec<fs::DirEntry>> {
+    fs::read_dir(dir)?.collect()
 }
 
 // The configured store is the root. Its inventory and GC must not descend
@@ -1041,6 +1533,24 @@ pub struct GcOpts {
     /// Unreferenced blobs younger than this are kept: a running build may
     /// be about to write the manifest that refers to them.
     pub blob_grace: Duration,
+}
+
+/// What [`Store::verify`] found.
+#[derive(Default, Debug)]
+pub struct VerifyReport {
+    pub blobs_ok: u64,
+    pub blobs_bad: u64,
+    pub units_ok: u64,
+    pub units_bad: u64,
+    /// Problems moved to the quarantine.
+    pub quarantined: u64,
+    /// Problems that were gone (removed concurrently) before they could be moved.
+    pub vanished: u64,
+    /// Problems left in place: entries that could not be read or moved.
+    pub not_moved: u64,
+
+    /// One line per damaged, tampered or unexpected entry.
+    pub problems: Vec<String>,
 }
 
 #[derive(Default, Debug)]
@@ -1126,6 +1636,307 @@ mod tests {
         assert!(Manifest::parse(&text.replace(&m.stderr, &"/".repeat(64))).is_none());
         assert!(Manifest::parse(&text.replace("stdout\t\n", "stdout\tnot-a-digest\n")).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_keys_and_blob_names_must_be_sha256_hex() {
+        let dir = test_dir("store-keys");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let m = put(&store, &dir, &"a".repeat(64), &"b".repeat(64), "lib", b"bytes");
+        let k = "c".repeat(64);
+        for bad in ["", "a", "..", "../../../../etc/passwd", "ab/../../x", &"A".repeat(64), &format!("{}/", "a".repeat(63))] {
+            assert_eq!(store.write_manifest(bad, &k, &m).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+            assert_eq!(store.write_manifest(&k, bad, &m).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+            assert!(store.manifests(bad).next().is_none());
+            assert!(store.read_blob(bad).is_err());
+            assert!(store.ingest_file(&dir.join("lib"), bad).is_err());
+            // Never a path out of the store's shards, and never a panic.
+            assert!(store.blob_path(bad).starts_with(store.root.join("blobs/invalid")));
+        }
+        assert!(!dir.join("etc").exists() && !dir.join("x").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_directories_and_files_are_private() {
+        let dir = test_dir("store-private");
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        // An existing (shared) parent keeps its mode.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let root = dir.join("home/store");
+        let store = Store::open(&root).unwrap();
+        assert_eq!(mode(&dir), 0o755);
+        for d in [dir.join("home"), root.clone(), root.join("v1"), root.join("v1/blobs"), root.join("v1/units"), root.join("v1/tmp")] {
+            assert_eq!(mode(&d), 0o700, "{}", d.display());
+        }
+        let m = put(&store, &dir, &"a".repeat(64), &"b".repeat(64), "lib", b"bytes");
+        let manifest = store.unit_dir(&"a".repeat(64)).join("b".repeat(64));
+        assert_eq!(mode(&manifest), 0o600);
+        assert_eq!(mode(manifest.parent().unwrap()), 0o700);
+        assert_eq!(mode(store.blob_path(&m.outputs[0].sha).parent().unwrap()), 0o700);
+        store.log_stat("hit", 1, 1, Method::Copy);
+        assert_eq!(mode(&root.join("v1/stats.log")), 0o600);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_entries_that_are_links_are_not_followed() {
+        let dir = test_dir("store-links");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k1 = "a".repeat(64);
+        let m = put(&store, &dir, &k1, &"b".repeat(64), "lib", b"real bytes");
+        let sha = &m.outputs[0].sha;
+        // A link to a file with the right contents is still not a blob.
+        let elsewhere = dir.join("elsewhere");
+        fs::write(&elsewhere, b"real bytes").unwrap();
+        let blob = store.blob_path(sha);
+        fs::remove_file(&blob).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &blob).unwrap();
+        assert_eq!(store.read_blob(sha).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(materialize(&store, sha, &dir.join("out"), false).is_err());
+        assert!(!dir.join("out").exists());
+        // Writing never goes through a link either: the blob is replaced.
+        store.ingest_file(&dir.join("lib"), sha).unwrap();
+        assert!(fs::symlink_metadata(&blob).unwrap().is_file());
+        assert_eq!(fs::read(&elsewhere).unwrap(), b"real bytes");
+        // A manifest that is a link is not read.
+        let manifest = store.unit_dir(&k1).join("c".repeat(64));
+        let planted = dir.join("planted");
+        fs::write(&planted, m.to_text()).unwrap();
+        std::os::unix::fs::symlink(&planted, &manifest).unwrap();
+        assert_eq!(store.manifests(&k1).count(), 1);
+        // A temporary path squatted by a link makes the write fail, not follow it.
+        let victim = dir.join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        let squatted = dir.join("squatted");
+        std::os::unix::fs::symlink(&victim, &squatted).unwrap();
+        assert_eq!(copy_new(&elsewhere, &squatted).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(create_private_file(&squatted).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every directory of the layout is checked: a shard, a unit directory,
+    /// `tmp`, the quarantine or `v1` itself that is a link never leads a
+    /// read, a write or a move out of the store.
+    #[cfg(unix)]
+    #[test]
+    fn store_directories_that_are_links_are_not_followed() {
+        use std::os::unix::fs::symlink;
+        let dir = test_dir("store-dir-links");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k1 = "a".repeat(64);
+        let m = put(&store, &dir, &k1, &"b".repeat(64), "lib", b"real bytes");
+        let sha = m.outputs[0].sha.clone();
+        let outside = dir.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let empty = |d: &Path| fs::read_dir(d).unwrap().count() == 0;
+        // Swaps the store directory `d` for a link to a copy of it outside.
+        let relink = |d: &Path, name: &str| -> PathBuf {
+            let moved = outside.join(name);
+            fs::rename(d, &moved).unwrap();
+            symlink(&moved, d).unwrap();
+            moved
+        };
+
+        // A blob shard.
+        let shard = store.blob_path(&sha).parent().unwrap().to_path_buf();
+        let moved = relink(&shard, "blob-shard");
+        assert_eq!(store.read_blob(&sha).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let output = Output { rel: String::new(), sha: sha.clone(), size: 10, exec: false };
+        assert!(store.stage_output(&output, dir.join("out"), &mut Vec::new()).is_err());
+        assert!(!dir.join("out").exists());
+        assert!(store.ingest_file(&dir.join("lib"), &sha).is_err());
+        let before = fs::read_dir(&moved).unwrap().count();
+        // A new blob whose shard is a link is not written through it.
+        let other_shard = store.blob_path(&sha256::hex_of(b"other")).parent().unwrap().to_path_buf();
+        if other_shard != shard {
+            fs::create_dir(&other_shard).unwrap();
+            let moved_other = relink(&other_shard, "other-shard");
+            assert!(store.ingest_bytes(b"other").is_err());
+            assert!(empty(&moved_other));
+        }
+        assert_eq!(fs::read_dir(&moved).unwrap().count(), before);
+
+        // A unit shard and a unit directory.
+        let unit = store.unit_dir(&k1);
+        let unit_shard = unit.parent().unwrap().to_path_buf();
+        let moved = relink(&unit_shard, "unit-shard");
+        assert_eq!(store.manifests(&k1).count(), 0);
+        assert!(store.write_manifest(&k1, &"c".repeat(64), &m).is_err());
+        assert!(!moved.join(&k1).join("c".repeat(64)).exists());
+        fs::remove_file(&unit_shard).unwrap();
+        fs::create_dir(&unit_shard).unwrap();
+        symlink(moved.join(&k1), &unit).unwrap();
+        assert_eq!(store.manifests(&k1).count(), 0);
+        assert!(store.write_manifest(&k1, &"c".repeat(64), &m).is_err());
+
+        // The staging directory.
+        let tmp = relink(&store.root.join("tmp"), "tmp");
+        assert!(store.ingest_bytes(b"staged elsewhere?").is_err());
+        assert!(store.check_writable().is_err());
+        assert!(empty(&tmp));
+
+        // The quarantine: nothing is moved into it, and verify says so.
+        let quarantine = outside.join("quarantine");
+        fs::create_dir(&quarantine).unwrap();
+        symlink(&quarantine, store.quarantine_dir()).unwrap();
+        let stray = store.root.join("blobs/zz");
+        fs::create_dir(&stray).unwrap();
+        assert!(store.quarantine(&stray).is_err());
+        let report = store.verify(false);
+        assert_eq!(report.quarantined, 0, "{:?}", report.problems);
+        assert!(report.not_moved > 0, "{:?}", report.problems);
+        assert!(stray.exists() && empty(&quarantine));
+
+        // `v1` itself.
+        let other_root = dir.join("store2");
+        fs::create_dir(&other_root).unwrap();
+        symlink(&store.root, other_root.join("v1")).unwrap();
+        let linked = Store::new(&other_root);
+        assert!(linked.read_blob(&sha).is_err());
+        assert_eq!(linked.manifests(&k1).count(), 0);
+        let report = linked.verify(true);
+        assert!(report.problems.iter().any(|p| p.contains("not a directory of the store")), "{:?}", report.problems);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A FIFO where a blob belongs neither hangs a restore nor a copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_a_blob_slot_does_not_hang() {
+        use std::sync::mpsc;
+        let dir = test_dir("store-fifo");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let sha = store.ingest_bytes(b"fifo test").unwrap();
+        let blob = store.blob_path(&sha);
+        fs::remove_file(&blob).unwrap();
+        let c = std::ffi::CString::new(blob.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = mpsc::channel();
+        let (out, copy) = (dir.join("out"), dir.join("copy"));
+        let worker = {
+            let (root, blob, out, copy) = (dir.join("store"), blob.clone(), out.clone(), copy.clone());
+            std::thread::spawn(move || {
+                let store = Store::new(&root);
+                let output = Output { rel: String::new(), sha, size: 9, exec: false };
+                let staged = store.stage_output(&output, out, &mut Vec::new()).map(drop);
+                let opened = open_regular(&blob).map(drop);
+                let copied = copy_new(&blob, &copy).map(drop);
+                tx.send((staged.is_err(), opened.unwrap_err().kind(), copied.unwrap_err().kind())).unwrap();
+            })
+        };
+        let result = rx.recv_timeout(Duration::from_secs(10));
+        if result.is_err() {
+            // Unblock the stuck open before failing.
+            let _ = std::os::unix::fs::OpenOptionsExt::custom_flags(fs::File::options().write(true), libc::O_NONBLOCK).open(&blob);
+            panic!("reading a FIFO in the store hung");
+        }
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), (true, io::ErrorKind::InvalidData, io::ErrorKind::InvalidData));
+        assert!(!out.exists() && !copy.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A directory verify cannot list is a problem, never a clean result.
+    #[cfg(unix)]
+    #[test]
+    fn verify_reports_directories_it_cannot_read() {
+        let dir = test_dir("store-verify-unreadable");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let m = put(&store, &dir, &"a".repeat(64), &"b".repeat(64), "lib", b"bytes");
+        let shard = store.blob_path(&m.outputs[0].sha).parent().unwrap().to_path_buf();
+        fs::set_permissions(&shard, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&shard).is_ok() {
+            // Root reads it anyway: nothing to test.
+            fs::set_permissions(&shard, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        for dry_run in [true, false] {
+            let report = store.verify(dry_run);
+            assert!(report.problems.iter().any(|p| p.contains("cannot be read")), "{:?}", report.problems);
+            assert_eq!(report.not_moved, 1, "{:?}", report.problems);
+            // The shard stays (its unit, whose output cannot be read, does not).
+            assert!(shard.exists());
+        }
+        fs::set_permissions(&shard, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(store.verify(true).problems.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn verify_finds_and_quarantines_damaged_and_tampered_entries() {
+        let dir = test_dir("store-verify");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let good = put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "good", b"good output");
+        let bad = put(&store, &dir, &"b".repeat(64), &"2".repeat(64), "bad", b"bad output");
+        put(&store, &dir, &"c".repeat(64), &"3".repeat(64), "garbled", b"garbled output");
+        let clean = store.verify(true);
+        assert!(clean.problems.is_empty(), "{:?}", clean.problems);
+        assert_eq!((clean.blobs_ok, clean.units_ok), (4, 3));
+
+        // Same-size tampering, a garbled manifest, and things that do not belong.
+        let blob = store.blob_path(&bad.outputs[0].sha);
+        fs::write(&blob, b"BAD OUTPUT").unwrap();
+        let garbled = store.unit_dir(&"c".repeat(64)).join("3".repeat(64));
+        fs::write(&garbled, "forge-manifest\t1\nout\tnope\n").unwrap();
+        let stray = store.root.join("blobs/zz");
+        fs::create_dir_all(&stray).unwrap();
+        let misplaced = store.blob_path(&good.outputs[0].sha).with_file_name("f".repeat(64));
+        fs::write(&misplaced, b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("good"), store.root.join("units/ee")).unwrap();
+
+        let dry = store.verify(true);
+        assert_eq!((dry.blobs_bad, dry.units_bad, dry.quarantined), (1, 2, 0), "{:?}", dry.problems);
+        assert_eq!(dry.problems.len(), if cfg!(unix) { 6 } else { 5 }, "{:?}", dry.problems);
+        assert!(blob.exists() && garbled.exists() && stray.exists());
+
+        let fixed = store.verify(false);
+        assert_eq!(fixed.quarantined as usize, fixed.problems.len());
+        assert_eq!(fixed.problems.len(), dry.problems.len(), "{:?}", fixed.problems);
+        assert!(!blob.exists() && !garbled.exists() && !stray.exists() && !misplaced.exists());
+        assert!(store.manifests(&"b".repeat(64)).next().is_none(), "the unit of a damaged blob is a miss now");
+        assert_eq!(store.read_blob(&good.outputs[0].sha).unwrap(), b"good output");
+        assert_eq!(store.manifests(&"a".repeat(64)).count(), 1);
+        let after = store.verify(true);
+        assert!(after.problems.is_empty(), "{:?}", after.problems);
+        assert_eq!(fs::read_dir(store.quarantine_dir()).unwrap().count(), fixed.problems.len());
+
+        // The next build stores the unit again, and gc empties the quarantine.
+        put(&store, &dir, &"b".repeat(64), &"2".repeat(64), "bad", b"bad output");
+        assert_eq!(store.read_blob(&bad.outputs[0].sha).unwrap(), b"bad output");
+        let opts = GcOpts { older_than: None, max_bytes: None, all: true, blob_grace: Duration::ZERO };
+        store.gc(&opts);
+        assert!(!store.quarantine_dir().exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn verify_on_read_quarantines_a_damaged_blob() {
+        let dir = test_dir("store-verify-on-read");
+        let mut store = Store::open(&dir.join("store")).unwrap();
+        let sha = store.ingest_bytes(b"cached artifact").unwrap();
+        let blob = store.blob_path(&sha);
+        fs::write(&blob, b"cached artifacT").unwrap();
+        // Off by default: the damaged blob is left for the next build to replace.
+        store.verify_reads = false;
+        assert!(store.read_blob(&sha).is_err());
+        assert!(blob.exists());
+        store.verify_reads = true;
+        assert!(materialize(&store, &sha, &dir.join("out"), false).is_err());
+        assert!(!blob.exists() && !dir.join("out").exists());
+        assert_eq!(fs::read_dir(store.quarantine_dir()).unwrap().count(), 1);
+        // A blob that is fine is never quarantined, even if the read fails.
+        let sha = store.ingest_bytes(b"fine").unwrap();
+        let output = Output { rel: String::new(), sha: sha.clone(), size: 99, exec: false };
+        assert!(store.stage_output(&output, dir.join("out"), &mut Vec::new()).is_err());
+        assert_eq!(store.read_blob(&sha).unwrap(), b"fine");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

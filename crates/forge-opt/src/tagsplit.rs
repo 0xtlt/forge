@@ -337,6 +337,7 @@ pub(crate) fn clone_blocks(f: &mut Function, r: &[Block]) -> FxHashMap<Block, Bl
                     ni
                 }
             };
+            f.copy_loc(i, ni);
             f.append_inst(nb, ni);
         }
     }

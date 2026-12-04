@@ -3,7 +3,7 @@
 //! whole program) the way the plugin does, to profile the backend without
 //! rustc around it.
 //!
-//! `cargo run --release -p forge --example compile_ir -- module.ir [reps] [--whole-program] [-o out.o]`
+//! `cargo run --release -p forge --example compile_ir -- module.ir [reps] [--whole-program] [--triple T] [-o out.o]`
 //!
 //! With `FORGE_TIME=1` each repetition prints the wall time of its phases.
 //! The last line gives the minimum wall time and CPU time (user + system,
@@ -18,10 +18,11 @@ fn main() {
     let text = std::fs::read_to_string(&args[1]).expect("cannot read the module");
     let reps: usize = args.get(2).and_then(|r| r.parse().ok()).unwrap_or(3);
     let out = args.iter().position(|a| a == "-o").and_then(|i| args.get(i + 1));
+    let triple = args.iter().position(|a| a == "--triple").and_then(|i| args.get(i + 1));
     let mut module = forge::ir::parse::parse_module(&text).expect("parse error");
     module.decls.whole_program = args.iter().any(|a| a == "--whole-program");
     let opts = forge::CompileOptions {
-        triple: "arm64-apple-macosx11.0.0".to_string(),
+        triple: triple.cloned().unwrap_or_else(|| "arm64-apple-macosx11.0.0".to_string()),
         opt_level: forge::OptLevel::O3,
         verify: false,
         threads: 0,

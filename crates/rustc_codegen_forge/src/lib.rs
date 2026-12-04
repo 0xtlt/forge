@@ -12,6 +12,7 @@
 //! * `FORGE_VERIFY=1`       run the IR verifier (always on in debug builds of this crate)
 //! * `FORGE_OPT=0..3`       override the optimization level
 //! * `FORGE_TIME=1`         print per-CGU timings
+//! * `FORGE_TIMINGS_LOG=f`  append this crate's backend phases to `f` (`forge timings`)
 //! * `FORGE_NO_ALLOC_REDIRECT=1`   an executable calls the `__rust_alloc` shim, not `__rdl_alloc`
 //! * `FORGE_NO_ALLOC_FAST_PATH=1`  no direct `malloc`/`free`/`realloc` (64-bit Apple targets)
 //! * `FORGE_EXPORT_RUST_SYMBOLS=1`  Mach-O executables keep exporting mangled Rust names
@@ -55,6 +56,7 @@ mod num;
 mod place;
 mod shims;
 mod simd;
+mod timings;
 
 use std::any::Any;
 
@@ -112,6 +114,13 @@ impl CodegenBackend for ForgeCodegenBackend {
             if atomics {
                 sess.dcx().fatal("rustc_codegen_forge: wasm32 +atomics requires LLVM; Forge only supports unshared memory");
             }
+        }
+        // Exploit mitigations Forge does not implement must not vanish
+        // silently: say which ones the code compiled here lacks.
+        for missing in unsupported_mitigations(&sess.opts) {
+            sess.dcx().warn(format!(
+                "rustc_codegen_forge: {missing} is not implemented by the Forge backend; this crate's code is built without it (use `forge build --llvm`, or drop the flag)"
+            ));
         }
         // rustc's jobserver client (`jobserver::Proxy`) has installed the
         // `jobserver` crate's `SIGUSR1` handler, which neither restarts
@@ -192,6 +201,9 @@ impl CodegenBackend for ForgeCodegenBackend {
                 "rustc_codegen_forge: panic=unwind (__CxxFrameHandler3 funclets) is not yet implemented for x86_64-pc-windows-msvc; cleanup pads are omitted (build with -Cpanic=abort)",
             );
         }
+        if timings::enabled() {
+            timings::backend_started(tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str());
+        }
         driver::note_deferred_deps(tcx);
         if let lto::Role::Link { paths, .. } = driver::lto_role(tcx)
             && std::env::var_os("FORGE_LTO_ONLY").is_none() {
@@ -225,6 +237,7 @@ impl CodegenBackend for ForgeCodegenBackend {
             Ok(more) => modules.modules.extend(more),
             Err(e) => lto::missing_native_code(sess, e),
         }
+        timings::backend_done();
         (modules, products)
     }
 
@@ -236,6 +249,7 @@ impl CodegenBackend for ForgeCodegenBackend {
         metadata: rustc_metadata::EncodedMetadata,
         outputs: &OutputFilenames,
     ) {
+        let link_started = timings::enabled().then(|| (crate_info.local_crate_name.to_string(), timings::now_us()));
         hide_rust_symbols_of_executable(sess, &mut crate_info);
         let strip_list = strip_local_labels(sess, &mut crate_info, &compiled_modules, outputs);
         #[cfg(forge_sectioned_std)]
@@ -252,7 +266,36 @@ impl CodegenBackend for ForgeCodegenBackend {
         if let Some(p) = strip_list {
             let _ = std::fs::remove_file(p);
         }
+        if let Some((krate, start)) = link_started {
+            timings::linked(&krate, start);
+        }
     }
+}
+
+/// The hardening flags of `opts` whose code generation Forge lacks. The
+/// linker-level ones (`relro-level`, PIE, NX stack, `/DYNAMICBASE`,
+/// `/NXCOMPAT`) are rustc's linker arguments and apply as with LLVM;
+/// overflow checks and debug assertions are MIR, which Forge compiles.
+fn unsupported_mitigations(opts: &rustc_session::config::Options) -> Vec<&'static str> {
+    use rustc_session::config::{CFGuard, CFProtection};
+    use rustc_target::spec::StackProtector;
+    let mut missing = Vec::new();
+    if opts.unstable_opts.stack_protector != StackProtector::None {
+        missing.push("-Z stack-protector");
+    }
+    if opts.cg.control_flow_guard != CFGuard::Disabled {
+        missing.push("-C control-flow-guard");
+    }
+    if opts.unstable_opts.cf_protection != CFProtection::None {
+        missing.push("-Z cf-protection");
+    }
+    if opts.unstable_opts.branch_protection.is_some() {
+        missing.push("-Z branch-protection");
+    }
+    if !opts.unstable_opts.sanitizer.is_empty() {
+        missing.push("-Z sanitizer");
+    }
+    missing
 }
 
 /// For optimized, stripped executables, use the archive prepared from the
