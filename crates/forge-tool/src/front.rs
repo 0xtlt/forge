@@ -876,6 +876,57 @@ pub(crate) fn find_plugin() -> Option<PathBuf> {
     candidates.into_iter().flatten().find(|p| p.is_file())
 }
 
+pub(crate) fn allow_untrusted_plugin() -> bool {
+    std::env::var_os("FORGE_ALLOW_UNTRUSTED_BACKEND").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Why another local user could replace the plugin at `path` (a symbolic
+/// link is followed), or `None`. The file and every directory above it (and
+/// above the link, if it is one) must belong to this user or to root, and
+/// must not be writable by others: by every user (a sticky directory like
+/// `/tmp` excepted, where only an entry's owner can rename it) or by a group
+/// that is not this user's own.
+#[cfg(unix)]
+pub(crate) fn untrusted_plugin(path: &Path) -> Option<String> {
+    // SAFETY: neither call has preconditions or can fail.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    untrusted_plugin_for(path, euid, egid)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn untrusted_plugin(_path: &Path) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+fn untrusted_plugin_for(path: &Path, euid: u32, egid: u32) -> Option<String> {
+    let unsafe_entry = |p: &Path, dir: bool| -> Option<String> {
+        let md = fs::metadata(p).ok()?;
+        let mode = md.mode();
+        let sticky = dir && mode & 0o1000 != 0;
+        let what = if dir { "the directory " } else { "" };
+        if md.uid() != euid && md.uid() != 0 {
+            Some(format!("the Forge plugin is untrusted: {what}{} belongs to another user (uid {})", p.display(), md.uid()))
+        } else if mode & 0o002 != 0 && !sticky {
+            Some(format!("the Forge plugin is untrusted: {what}{} is writable by every user (mode {:o})", p.display(), mode & 0o7777))
+        } else if mode & 0o020 != 0 && md.gid() != egid && !sticky {
+            Some(format!("the Forge plugin is untrusted: {what}{} is writable by group {} (mode {:o})", p.display(), md.gid(), mode & 0o7777))
+        } else {
+            None
+        }
+    };
+    let file = path.canonicalize().ok()?;
+    if let Some(why) = unsafe_entry(&file, false) {
+        return Some(why);
+    }
+    let link_dir = std::path::absolute(path).ok().and_then(|p| p.parent()?.canonicalize().ok());
+    let mut dirs: Vec<PathBuf> = file.parent().into_iter().flat_map(Path::ancestors).map(Path::to_path_buf).collect();
+    dirs.extend(link_dir.iter().flat_map(|d| d.ancestors()).map(Path::to_path_buf));
+    dirs.sort();
+    dirs.dedup();
+    dirs.iter().find_map(|dir| unsafe_entry(dir, true))
+}
+
 /// Digest of the backend plugin, cached by settled file metadata when possible.
 fn backend_digest(plugin: &Path) -> std::io::Result<String> {
     plugin_info(plugin).map(|(_, digest)| digest)
@@ -1110,6 +1161,14 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathB
         return Err(Llvm::Expected(format!("the Forge backend only targets {} (not {t})", FORGE_TARGETS.join(", "))));
     }
     let plugin = find_plugin().ok_or_else(|| Llvm::Broken("the Forge plugin is missing".into()))?;
+    // rustc runs the plugin's code: one that another user could have
+    // replaced is not loaded unless the user says so.
+    if let Some(why) = untrusted_plugin(&plugin) {
+        if !allow_untrusted_plugin() {
+            return Err(Llvm::Broken(format!("{why}: not loading it (set FORGE_ALLOW_UNTRUSTED_BACKEND=1 to load it anyway)")));
+        }
+        eprintln!("forge: warning: {why}; loading it because FORGE_ALLOW_UNTRUSTED_BACKEND is set");
+    }
     // The plugin links against rustc's internals: it only loads into the
     // exact rustc it was built for.
     if let Some(why) = plugin_mismatch(&plugin, tc) {
@@ -2078,7 +2137,7 @@ fn parse_age(s: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(days * 86400.0).ok()
 }
 
-/// `forge store status | gc | path`.
+/// `forge store status | gc | verify | path`.
 pub fn store_cmd(args: &[String]) -> i32 {
     let root = Store::default_root();
     let open = || Store::open(&root).map_err(|e| eprintln!("forge: cannot open the store at {}: {e}", root.display()));
@@ -2139,8 +2198,44 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 println!("removed {} C/C++ objects ({}); {} left ({})", r.units_removed, human(r.bytes_freed), r.units_kept, human(r.bytes_left));
             }
         }
+        Some("verify") => {
+            let dry_run = match &args[1..] {
+                [] => false,
+                [flag] if flag == "--dry-run" => true,
+                _ => {
+                    eprintln!("usage: forge store verify [--dry-run]");
+                    return 2;
+                }
+            };
+            let mut stores = vec![("store", root.clone())];
+            #[cfg(unix)]
+            stores.push(("C/C++ objects", crate::native_objects::default_root()));
+            let mut problems = 0;
+            for (what, root) in stores {
+                if !root.join("v1").exists() {
+                    continue;
+                }
+                let r = Store::new(&root).verify(dry_run);
+                for line in &r.problems {
+                    eprintln!("forge: {line}");
+                }
+                problems += r.problems.len();
+                println!(
+                    "{what:<16} {}: {} files verified, {} damaged; {} units verified, {} damaged; {} quarantined",
+                    root.display(), r.blobs_ok, r.blobs_bad, r.units_ok, r.units_bad, r.quarantined
+                );
+            }
+            if problems > 0 {
+                if dry_run {
+                    eprintln!("forge: {problems} problem(s) found; run `forge store verify` to quarantine them");
+                } else {
+                    eprintln!("forge: {problems} problem(s) found and moved out of the way; affected units will be rebuilt");
+                }
+                return 1;
+            }
+        }
         Some(other) => {
-            eprintln!("forge store: unknown command `{other}` (status, gc, path)");
+            eprintln!("forge store: unknown command `{other}` (status, gc, verify, path)");
             return 2;
         }
     }
@@ -2205,6 +2300,13 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         eprintln!("forge: {PLUGIN} not found. Build it in Forge's checkout with\n  cargo build --release -p rustc_codegen_forge\nand pass --backend <path>.");
         return 1;
     };
+    if let Some(why) = untrusted_plugin(&plugin) {
+        if !allow_untrusted_plugin() {
+            eprintln!("forge: {why}: not installing it (set FORGE_ALLOW_UNTRUSTED_BACKEND=1 to install it anyway)");
+            return 1;
+        }
+        eprintln!("forge: warning: {why}; installing it because FORGE_ALLOW_UNTRUSTED_BACKEND is set");
+    }
     // What the plugin links against decides: the marker must not name the
     // toolchain of another rustc, whatever is selected here.
     let mut tc = find_toolchain_for(None, Some(&plugin));
@@ -2232,13 +2334,16 @@ pub fn setup_cmd(args: &[String]) -> i32 {
     let bin_dir = home.join("bin");
     let bin = bin_dir.join(format!("forge{}", std::env::consts::EXE_SUFFIX));
     let step = || -> std::io::Result<()> {
-        fs::create_dir_all(home.join("backend"))?;
-        fs::create_dir_all(&bin_dir)?;
+        store::create_private_dir_all(&home.join("backend"))?;
+        store::create_private_dir_all(&bin_dir)?;
         install_binary(&plugin, &dest)?;
         // Replaced in one go: a build that runs now reads one or the other.
-        let tmp = version_marker(&dest).with_added_extension(std::process::id().to_string());
-        fs::write(&tmp, marker.to_text())?;
-        fs::rename(&tmp, version_marker(&dest))?;
+        let tmp = store::temp_sibling(&version_marker(&dest));
+        let written = store::create_private_file(&tmp).and_then(|mut f| std::io::Write::write_all(&mut f, marker.to_text().as_bytes()));
+        if let Err(e) = written.and_then(|()| fs::rename(&tmp, version_marker(&dest))) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         install_binary(&std::env::current_exe()?, &bin)
     };
     if let Err(e) = step() {
@@ -2264,9 +2369,24 @@ fn install_binary(source: &Path, dest: &Path) -> std::io::Result<()> {
     if source.canonicalize()? == dest.canonicalize().unwrap_or_default() {
         return Ok(());
     }
-    let copy = |from: &Path, to: &Path| {
-        let _ = fs::remove_file(to);
-        fs::copy(from, to)
+    // Into a fresh file beside the destination, renamed over it: a build
+    // that runs now loads the old file or the whole new one, and a link
+    // planted at the destination is replaced rather than written through.
+    let copy = |from: &Path, to: &Path| -> std::io::Result<()> {
+        let tmp = store::temp_sibling(to);
+        let result = store::copy_new(from, &tmp).and_then(|_| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&tmp)?.permissions().mode();
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(mode & 0o755))?;
+            }
+            fs::rename(&tmp, to)
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     };
     copy(source, dest)?;
     // The GNU release package keeps the matching DWARF beside each binary.
@@ -2283,6 +2403,55 @@ fn install_binary(source: &Path, dest: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn plugins_other_users_could_replace_are_untrusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = store::test_dir("plugin-trust").canonicalize().unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let md = fs::metadata(&dir).unwrap();
+        let (uid, gid) = (md.uid(), md.gid());
+        let check = |path: &Path| untrusted_plugin_for(path, uid, gid);
+        let chmod = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        let plugin = dir.join(PLUGIN);
+        fs::write(&plugin, "plugin").unwrap();
+        chmod(&plugin, 0o644);
+        assert_eq!(check(&plugin), None);
+        if uid != 0 {
+            assert!(untrusted_plugin_for(&plugin, uid + 1, gid).unwrap().contains("belongs to another user"));
+        }
+        chmod(&plugin, 0o666);
+        assert!(check(&plugin).unwrap().contains("writable by every user"));
+        // The user's own group may write; another group may not.
+        chmod(&plugin, 0o664);
+        assert_eq!(check(&plugin), None);
+        assert!(untrusted_plugin_for(&plugin, uid, gid + 1).unwrap().contains("writable by group"));
+        chmod(&plugin, 0o644);
+        // A directory above it that everyone can write to, unless it is sticky.
+        chmod(&dir, 0o777);
+        assert!(check(&plugin).unwrap().contains("the directory"));
+        chmod(&dir, 0o1777);
+        assert_eq!(check(&plugin), None);
+        chmod(&dir, 0o755);
+        // A trusted link to a plugin in an open directory, and an open
+        // directory holding a link to a trusted plugin.
+        let open = dir.join("open");
+        fs::create_dir(&open).unwrap();
+        chmod(&open, 0o777);
+        let elsewhere = open.join(PLUGIN);
+        fs::write(&elsewhere, "plugin").unwrap();
+        chmod(&elsewhere, 0o644);
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        assert!(check(&link).unwrap().contains("open"));
+        fs::remove_file(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&plugin, &elsewhere).unwrap();
+        assert!(check(&elsewhere).unwrap().contains("open"));
+        assert_eq!(check(&dir.join("missing")), None);
+        chmod(&open, 0o755);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn plugin_driver_hash_crosses_the_prefix_boundary() {

@@ -196,6 +196,7 @@ forge build --release             # in any Rust project, instead of cargo
 forge run / test / check / clippy / doc / install / bench ...
 forge store status                # size, units, space saved
 forge store gc [--older-than DAYS] [--max-size 5G] [--all]
+forge store verify [--dry-run]    # rehash every file, quarantine what is damaged or tampered
 forge du                          # what ./target really costs on disk
 forge worktree seed [FROM]        # start a git worktree with the dependencies built in another
 ```
@@ -212,7 +213,10 @@ was not stored), `FORGE_KEY_TRACE=<dir>` (what went into each key),
 `FORGE_RELOCATE_WORKSPACE=0` (workspace crates stay in their checkout, see
 "Workspace crates in several checkouts"),
 `FORGE_NO_PROBE_CACHE=1` (cargo's questions to rustc, `-vV` and
-`--print=cfg`, go to rustc every time instead of `$FORGE_HOME/cache`).
+`--print=cfg`, go to rustc every time instead of `$FORGE_HOME/cache`),
+`FORGE_STORE_VERIFY=1` (a store entry that fails verification during a build
+is quarantined and reported, see "Security"),
+`FORGE_ALLOW_UNTRUSTED_BACKEND=1` (load a plugin other users could replace).
 
 ### Power and CPU use
 
@@ -712,6 +716,31 @@ worktree keeps its own Cargo fingerprints and incremental state.
 used for 30 days (or the least recently used ones above `--max-size`) and
 then the files no unit refers to. A missing or truncated file is a miss,
 never an error.
+
+**Security.** Every blob is named by the SHA-256 of its bytes, and every
+manifest records the digest and size of each output, so a hit verifies all
+it restores before anything reaches `target/`: a damaged or tampered entry is
+a miss, and the unit is compiled again. `forge store verify` rehashes the
+whole store (and the C/C++ object cache), checks every manifest against the
+files it names, and moves what fails, and anything that does not belong in
+the layout (a symbolic link, a stray file), to `<store>/v1/quarantine`; it
+exits with 1 when it found something (`--dry-run` only reports).
+`FORGE_STORE_VERIFY=1` does the same during builds for an entry that fails
+verification. `forge store gc` empties the quarantine by age. The store
+creates its directories private to their owner (`0700`), writes manifests
+and logs `0600` through fresh temporary files renamed into place, opens
+store files without following symbolic links, and only accepts lowercase
+SHA-256 keys and blob names, so no entry can name a path outside the store.
+Forge loads its plugin into rustc only if no other user could have replaced
+it: the file and the directories above it must belong to you or root and not
+be writable by others (`FORGE_ALLOW_UNTRUSTED_BACKEND=1` overrides with a
+warning; otherwise the build falls back to LLVM and `forge doctor` fails).
+ELF objects always carry an empty `.note.GNU-stack`, so the stack stays
+non-executable; PIE, RELRO and `/NXCOMPAT`-style linker hardening come from
+rustc's own link step, as with LLVM. `-Z stack-protector`, `-C
+control-flow-guard`, `-Z cf-protection`, `-Z branch-protection` and `-Z
+sanitizer` are not implemented by the Forge backend, which warns for each
+(use `--llvm` for such builds).
 
 The whole-program step of a release executable has its own entry there
 (`lto/<key of the dependencies' IR>/<key of the rest>.o`): the object of

@@ -633,7 +633,7 @@ fn eh_frame<'a>(
 mod tests {
     use super::*;
     use forge_codegen::{Reloc, RelocKind as K, RelocTarget};
-    use object::read::elf::ElfFile64;
+    use object::read::elf::{ElfFile64, SectionHeader as _};
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags as RF};
 
     const IR: &str = r#"
@@ -857,6 +857,77 @@ block0(v0: i64):
         let have = relocs(".text.f");
         assert_eq!(have.iter().map(|(o, t, n, a)| (*o, *t, n.as_str(), *a)).collect::<Vec<_>>(), got);
         assert_eq!(relocs(".data.rel.ro.tab"), vec![(0, elf::R_AARCH64_ABS64, "g".to_string(), 0)]);
+    }
+
+    /// Every ELF object says its code needs no executable stack: without an
+    /// empty, flag-less `.note.GNU-stack`, GNU linkers assume it does and
+    /// mark the whole program's stack executable (`PT_GNU_STACK` RWX).
+    #[test]
+    fn every_object_marks_the_stack_non_executable() {
+        let m = forge_ir::parse::parse_module(IR).unwrap();
+        let empty = forge_ir::parse::parse_module("").unwrap();
+        let full = build();
+        let mut objects = vec![full];
+        for target in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-linux-android"] {
+            let triple = Triple::parse(target).unwrap();
+            for decls in [&m.decls, &empty.decls] {
+                for unwind_info in [false, true] {
+                    objects.push(crate::write_object(&triple, decls, &[], &ObjectOptions { unwind_info, fold_identical: true }).unwrap());
+                }
+            }
+        }
+        for bytes in objects {
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            let notes: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".note.GNU-stack")).collect();
+            assert_eq!(notes.len(), 1);
+            let note = &notes[0];
+            assert_eq!(note.size(), 0);
+            let header = note.elf_section_header();
+            assert_eq!(header.sh_type(object::Endianness::Little), elf::SHT_PROGBITS);
+            let flags = header.sh_flags(object::Endianness::Little);
+            assert_eq!(flags & u64::from(elf::SHF_EXECINSTR), 0, "executable stack requested");
+            assert_eq!(flags & u64::from(elf::SHF_ALLOC | elf::SHF_WRITE), 0);
+        }
+    }
+
+    /// Malformed input is an error, never a panic or an object whose
+    /// relocations patch bytes outside their section.
+    #[test]
+    fn out_of_bounds_relocations_and_ids_are_rejected() {
+        let m = forge_ir::parse::parse_module(IR).unwrap();
+        let d = &m.decls;
+        let f = d.func_by_name("f").unwrap();
+        let ret = CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::None, num_insts: 1, lsda: Vec::new(), lines: Vec::new() };
+        let with = |offset, kind, target| {
+            let mut cf = ret.clone();
+            cf.relocs.push(Reloc { offset, kind, target, addend: 0 });
+            cf
+        };
+        let ext = RelocTarget::Func(d.func_by_name("ext").unwrap());
+        let bad_cases = [
+            (f, with(4, RelocKind::Arm64Call26, ext)),
+            (f, with(2, RelocKind::Arm64Call26, ext)),
+            (f, with(u32::MAX, RelocKind::Arm64Call26, ext)),
+            (f, with(0, RelocKind::Abs64, ext)),
+            (f, with(0, RelocKind::Arm64Call26, RelocTarget::Func(FuncId::new(9999)))),
+            (f, with(0, RelocKind::Arm64Page21, RelocTarget::Data(forge_ir::DataId::new(9999)))),
+            (FuncId::new(9999), ret.clone()),
+        ];
+        for target in ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "aarch64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"] {
+            let triple = Triple::parse(target).unwrap();
+            for (id, cf) in &bad_cases {
+                let r = std::panic::catch_unwind(|| crate::write_object(&triple, d, &[(*id, cf.clone())], &ObjectOptions::default()));
+                assert!(r.is_ok_and(|r| r.is_err()), "{target}: {cf:?}");
+            }
+            // Data relocations past the end of their object.
+            let mut bad = m.decls.clone();
+            let tab = bad.data_by_name("tab").unwrap();
+            bad.datas[tab.index()].relocs[0].offset = 4;
+            assert!(crate::write_object(&triple, &bad, &[], &ObjectOptions::default()).unwrap_err().0.contains("outside the data"));
+        }
+        // In bounds, the same relocation is fine.
+        let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+        crate::write_object(&triple, d, &[(f, with(0, RelocKind::Arm64Call26, ext))], &ObjectOptions::default()).unwrap();
     }
 
     #[test]
