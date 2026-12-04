@@ -1530,7 +1530,14 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
         }
         let d = m.decls.func(g);
         let Some(b) = m.bodies[g.index()].as_ref() else { continue };
-        if d.inline == InlineHint::Never || d.cold || d.noreturn || b.sig.variadic_from.is_some() || b.sig != d.sig || b.entry_block().is_none() {
+        if !matches!(d.linkage, Linkage::Local | Linkage::Hidden)
+            || d.inline == InlineHint::Never
+            || d.cold
+            || d.noreturn
+            || b.sig.variadic_from.is_some()
+            || b.sig != d.sig
+            || b.entry_block().is_none()
+        {
             continue;
         }
         if direct_callees(b).any(|c| c == g) {

@@ -51,7 +51,9 @@ pub(crate) enum Slot {
 /// and the load stays inside it. A relocation is only read whole.
 pub(crate) fn read_slot(decls: &ModuleDecls, ptr_32: bool, d: DataId, off: i64, ty: Type) -> Option<Slot> {
     let dd = decls.datas.get(d.index())?;
-    if dd.kind != DataKind::ReadOnly || !dd.linkage.is_definition() || dd.linkage == Linkage::Weak {
+    // Only non-preemptible definitions: `Weak` can be overridden at link time,
+    // and `Export` can be interposed across ELF shared objects.
+    if dd.kind != DataKind::ReadOnly || !matches!(dd.linkage, Linkage::Local | Linkage::Hidden) {
         return None;
     }
     let size = ty.bytes() as i64;
@@ -61,18 +63,22 @@ pub(crate) fn read_slot(decls: &ModuleDecls, ptr_32: bool, d: DataId, off: i64, 
     }
     let ptr_ty = if ptr_32 { Type::I32 } else { Type::I64 };
     let ptr_size = ptr_ty.bytes() as i64;
+    let mut matched: Option<Slot> = None;
     for r in &dd.relocs {
         let ro = r.offset as i64;
         if ro < end && off < ro + ptr_size {
-            if ro != off || ty != ptr_ty {
+            if matched.is_some() || ro != off || ty != ptr_ty {
                 return None;
             }
             // A wasm function "address" is a table index: no arithmetic on it.
             if ptr_32 && matches!(r.target, Symbol::Func(_)) && r.addend != 0 {
                 return None;
             }
-            return Some(Slot::Addr(r.target, i32::try_from(r.addend).ok()?));
+            matched = Some(Slot::Addr(r.target, i32::try_from(r.addend).ok()?));
         }
+    }
+    if let Some(slot) = matched {
+        return Some(slot);
     }
     let mut buf = [0u8; 16];
     buf[..size as usize].copy_from_slice(&dd.bytes[off as usize..end as usize]);
