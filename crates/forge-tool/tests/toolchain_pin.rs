@@ -27,7 +27,11 @@ fn e2e_scripts_use_the_pinned_toolchain() {
             }
         }
     }
-    assert!(scripts > 10, "no end-to-end scripts under {}", tests.display());
+    assert!(
+        scripts > 10,
+        "no end-to-end scripts under {}",
+        tests.display()
+    );
     assert!(
         offenders.is_empty(),
         "scripts that use rustup's floating `nightly` instead of rust-toolchain.toml's pin:\n{}",
