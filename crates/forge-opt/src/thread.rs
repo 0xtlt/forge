@@ -13,7 +13,9 @@
 //! used only inside `b`, its branch condition is known on an incoming
 //! edge after substituting that edge's arguments, it is not
 //! a loop header, and every use of its params outside `b` lies in the
-//! dominator subtree of a successor whose only predecessor is `b`. Such a
+//! dominator subtree of a successor whose only predecessor is `b`, or of a
+//! threaded successor whose other predecessors lie under such a successor
+//! that takes no threaded edge (they pass `b`'s params as well). Such a
 //! successor receives new params carrying `b`'s params, so dominance is
 //! preserved. One block is threaded per round (analyses are recomputed);
 //! rounds are bounded.
