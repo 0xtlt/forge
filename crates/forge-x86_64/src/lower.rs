@@ -73,6 +73,15 @@ pub struct LowerCtx {
     pub mblocks: Vec<MBlock>,
     /// Indices into `mblocks` in emission order (entry first).
     pub emit_seq: Vec<u32>,
+    /// The IR block (its index) of each machine block that has one: the
+    /// block with id `k` below `order_block.len()`. Auxiliary blocks have
+    /// higher ids and follow the block they belong to in `mblocks`.
+    pub(crate) order_block: Vec<u32>,
+    /// Innermost loop of each IR block (by block index; `u32::MAX`: none)
+    /// and the parent of each loop. Empty when the function has no
+    /// preferred emission order (the loops are then not computed).
+    pub(crate) loop_of: Vec<u32>,
+    pub(crate) loop_parent: Vec<u32>,
     pub params_pool: Vec<VReg>,
     pub args_pool: Vec<VReg>,
     pub jt_targets: Vec<u32>,
@@ -275,6 +284,9 @@ impl<'a> Lower<'a> {
         }
         c.order.clear();
         c.emit_seq.clear();
+        c.loop_of.clear();
+        c.loop_parent.clear();
+        c.order_block.clear();
         c.insts.clear();
         c.mblocks.clear();
         c.params_pool.clear();
@@ -417,6 +429,7 @@ impl<'a> Lower<'a> {
         let f = self.f;
         let c = &mut *self.c;
         c.emit_seq.clear();
+        c.order_block.extend(c.order.iter().map(|b| b.index() as u32));
         if f.emit_order.is_empty() {
             c.emit_seq.extend(0..c.mblocks.len() as u32);
             return;
@@ -450,6 +463,8 @@ impl<'a> Lower<'a> {
         let cfg = forge_ir::analysis::Cfg::compute(f);
         let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
         let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
+        c.loop_of.extend(li.block_loop.iter().map(|l| l.unwrap_or(NONE)));
+        c.loop_parent.extend(li.loops.iter().map(|l| l.parent.unwrap_or(NONE)));
         let exits = |b: Block, t: Block| match li.block_loop[b.index()] {
             None => false,
             Some(l) => !li.loops[l as usize].blocks.contains(&t),
@@ -1407,6 +1422,27 @@ impl<'a> Lower<'a> {
         Some(flags)
     }
 
+    /// An unsigned comparison with the bound next to the sign bit only
+    /// reads that bit: `x >u MAX` and `x >=u MIN` (the signed extremes) are
+    /// `x <s 0`, `x <=u MAX` and `x <u MIN` are `x >=s 0`. Returns the
+    /// condition to read after `test x, x`.
+    fn sign_bit_test(&self, cc: IntCC, bound: Value) -> Option<Cc> {
+        let bits = self.ty(bound).bits();
+        if !matches!(bits, 8 | 16 | 32 | 64) {
+            return None;
+        }
+        let k = self.iconst(bound)?;
+        let min = 1u64 << (bits - 1);
+        let k = if bits == 64 { k } else { k & ((1u64 << bits) - 1) };
+        match cc {
+            IntCC::Ugt if k == min - 1 => Some(Cc::S),
+            IntCC::Uge if k == min => Some(Cc::S),
+            IntCC::Ule if k == min - 1 => Some(Cc::Ns),
+            IntCC::Ult if k == min => Some(Cc::Ns),
+            _ => None,
+        }
+    }
+
     /// Emits a flag-setting comparison for `a cc b`; returns the condition.
     fn emit_icmp(&mut self, cc: IntCC, a: Value, b: Value, user: Option<Inst>, at: Inst) -> Cc {
         let same_color = |me: &Self, d: Inst| me.c.inst_color[d.index()] == me.c.inst_color[at.index()];
@@ -1455,8 +1491,20 @@ impl<'a> Lower<'a> {
                     _ => int_cc(cc),
                 };
             }
+            if let Some(sign) = self.sign_bit_test(cc, b) {
+                self.emit(MInst::Test { sz, rn, rm: rn });
+                return sign;
+            }
             self.emit(MInst::CmpImm { sz, rn, imm });
             return int_cc(cc);
+        }
+        // A 64-bit bound next to the sign bit has no immediate form:
+        // `movabs r, i64::MAX; cmp x, r; ja` is `test x, x; js`.
+        if let Some(sign) = self.sign_bit_test(cc, b) {
+            self.consume(b);
+            let rn = self.reg(a);
+            self.emit(MInst::Test { sz, rn, rm: rn });
+            return sign;
         }
         // Either input can use the memory operand. Reverse the condition
         // when the left input is loaded so flags retain their IR meaning.

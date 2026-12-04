@@ -36,6 +36,9 @@ use crate::inst::*;
 use crate::lower::LowerCtx;
 use crate::regs::*;
 
+mod edge_hoist;
+mod tail_merge;
+
 const NONE: u32 = u32::MAX;
 const R11H: u8 = 11;
 
@@ -94,6 +97,10 @@ pub struct EmitCtx {
     slot_off: Vec<u32>,
     dce_uses: Vec<u32>,
     remat_def: Vec<u32>,
+    /// Blocks with this id or a later one are the shared tails of
+    /// [`tail_merge`]: the block before each falls into it, so they are
+    /// never skipped.
+    tails_from: u32,
     scratch_u32: Vec<u32>,
     scratch_bool: Vec<bool>,
     live_blocks: Vec<usize>,
@@ -280,7 +287,24 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     if lc.win64 && frame.realign > 0 {
         return Err(CodegenError::Unsupported("over-aligned Win64 frame".into()));
     }
+    ec.tails_from = NONE;
     compute_forwarding(lc, ec);
+    // Edge blocks whose moves can run before the branch into them become
+    // lone jumps, which the forwarding then skips. (Without the loops of
+    // the function, nothing says which moves would land on a back edge.)
+    if edge_hoist::enabled()
+        && !lc.loop_of.is_empty()
+        && edge_hoist::hoist(lc, &ec.forward, &mut ec.ra_out.edits, edge_hoist::reloads()) > 0
+    {
+        compute_forwarding(lc, ec);
+    }
+    // Blocks that end the same way before a jump to the same block share
+    // one copy of that end.
+    let ids = lc.num_mblock_ids;
+    if tail_merge::enabled() && tail_merge::merge(lc, &mut ec.forward, &mut ec.ra_out.edits, &mut ec.remat_def) > 0 {
+        ec.tails_from = ids;
+        compute_forwarding(lc, ec);
+    }
     // One reverse walk per block, including through long runs of loads and
     // copies. The same liveness controls zero rematerialization at RA gaps.
     ec.scratch_bool.resize(lc.insts.len(), false);
@@ -1364,6 +1388,7 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
     let n = lc.num_mblock_ids as usize;
     ec.forward.resize(n, NONE);
     let edits = &ec.ra_out.edits;
+    let tails_from = ec.tails_from;
     let direct = &mut ec.scratch_u32;
     direct.clear();
     direct.resize(n, NONE);
@@ -1377,7 +1402,10 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
         let k = edits.partition_point(|e| e.gap < mb.start);
         let count = edits[k..].partition_point(|e| e.gap < mb.end);
         if count == 0 {
-            direct[mb.id as usize] = target;
+            // (A shared tail is fallen into: it stays where it is.)
+            if mb.id < tails_from {
+                direct[mb.id as usize] = target;
+            }
         } else {
             cands.push((target, k as u32, count as u32, mb.id));
         }
@@ -1389,7 +1417,8 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
     if cands.len() < 2 {
         return;
     }
-    cands.sort_unstable_by_key(|c| (c.0, c.2));
+    // (Shared tails first in their run: they are kept.)
+    cands.sort_unstable_by_key(|c| (c.0, c.2, c.3 < tails_from));
     let same = |a: &(u32, u32, u32, u32), b: &(u32, u32, u32, u32)| {
         a.0 == b.0
             && a.2 == b.2
@@ -1406,6 +1435,9 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
         let mut j = i;
         while j > 0 && cands[j - 1].0 == cands[i].0 && cands[j - 1].2 == cands[i].2 {
             j -= 1;
+        }
+        if cands[i].3 >= tails_from {
+            continue;
         }
         if let Some(keep) = (j..i).find(|&k| direct[cands[k].3 as usize] == NONE && same(&cands[k], &cands[i])) {
             direct[cands[i].3 as usize] = cands[keep].3;

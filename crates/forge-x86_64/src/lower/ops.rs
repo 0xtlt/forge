@@ -991,8 +991,10 @@ impl<'a> Lower<'a> {
                                 IntCC::Ule => (args[1], args[0], false),
                                 _ => break,
                             };
-                            // `emit_icmp` would swap a constant to the right.
-                            if self.iconst(p).is_some() {
+                            // `emit_icmp` would swap a constant to the right,
+                            // and reads the sign flag instead of the carry
+                            // for a bound next to the sign bit.
+                            if self.iconst(p).is_some() || self.sign_bit_test(if lt { IntCC::Ult } else { IntCC::Uge }, q).is_some() {
                                 break;
                             }
                             self.fuse(du);

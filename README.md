@@ -99,6 +99,16 @@ stay two `mov qword [..], 0` instead of one `movups` of a zeroed vector
 register, and `setcc` keeps its `movzx` instead of an `xor` of its register
 before the compare; empty or `0` leaves them on, see `merge_zero_stores` and
 `setcc_zero_first` in `crates/forge-x86_64/src/emit.rs`),
+`FORGE_X86_NO_EDGE_HOIST=1` (x86-64: the moves of an edge block stay in
+that block, after the conditional branch to it and before a `jmp`, instead
+of going before the branch when what they write is dead on its other side;
+`FORGE_X86_EDGE_HOIST_RELOADS=0` keeps only the reloads of spilled values
+there; empty or `0` leaves the first on; see
+`crates/forge-x86_64/src/emit/edge_hoist.rs`),
+`FORGE_X86_NO_TAIL_MERGE=1` (x86-64: blocks that end with the same
+instructions and allocator moves before a jump to the same block, a return
+or a trap each keep their copy, instead of jumping to one; empty or `0`
+leaves it on; see `crates/forge-x86_64/src/emit/tail_merge.rs`),
 `FORGE_NO_INT_SCHED=1` (AArch64:
 loads and multiplies of hot loop blocks are no longer moved up ahead of
 the instructions they do not depend on before register allocation, see
