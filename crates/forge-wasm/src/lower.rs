@@ -141,6 +141,9 @@ struct LowerCx<'a> {
     /// Instruction index -> a deferred instruction (the others of `skip`
     /// are never emitted from their block).
     deferred: Vec<bool>,
+    /// Instruction index -> emitted at the end of its block, after the
+    /// instructions that read its operands ([`LowerCx::plan_values`]).
+    sink: Vec<bool>,
     /// Instruction index -> the pair its result is ([`Pair`]).
     pairs: Vec<Option<Pair>>,
     /// Instruction index -> the half of a pair it reads.
@@ -201,6 +204,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         skip: vec![false; func.insts.len()],
         deferred: vec![false; func.insts.len()],
         multi_use: vec![false; func.insts.len()],
+        sink: vec![false; func.insts.len()],
         pairs: vec![None; func.insts.len()],
         pair_use: vec![PairUse::None; func.insts.len()],
         ctl_ops: Vec::new(),
@@ -839,6 +843,31 @@ impl<'a> LowerCx<'a> {
                         self.multi_use[i.index()] = true;
                         depth[k] = 1;
                     }
+                }
+            }
+        }
+
+        // A pure result only read after its block (a loop's `i + 1`, most
+        // often) is computed at the end of the block: the operands it
+        // reads are then dead where it is written, and the copy of the
+        // block argument that carries it to the next iteration coalesces.
+        for &b in &f.layout {
+            let insts = f.block_insts(b);
+            let Some((&term, body)) = insts.split_last() else { continue };
+            for &i in body {
+                if self.skip[i.index()] || self.pair_use[i.index()] != PairUse::None || self.deferrable(i) != Some(false) {
+                    continue;
+                }
+                let v = f.first_result(i);
+                let u = first_user[v.index()];
+                if f.resolve(v) != v || (u != u32::MAX && u != term.index() as u32) {
+                    continue;
+                }
+                // An operand still to be emitted would move with it.
+                let mut pending = false;
+                f.for_each_arg(i, |a| pending |= f.value_inst(f.resolve(a)).is_some_and(|d| self.deferred[d.index()]));
+                if !pending {
+                    self.sink[i.index()] = true;
                 }
             }
         }
@@ -1831,12 +1860,20 @@ impl<'a> LowerCx<'a> {
         let insts = self.func.block_insts(b);
         let non_term = insts.len().saturating_sub(1);
         for &inst in &insts[..non_term] {
+            if self.sink[inst.index()] {
+                continue;
+            }
             if !self.skip[inst.index()] {
                 self.emit_inst(inst)?;
             } else if self.deferred[inst.index()] {
                 // Emitted by the first read of its result.
                 let dst = self.slot(self.func.first_result(inst)).lo;
                 self.local_src[dst as usize] = LocalSrc::Pending(inst);
+            }
+        }
+        for &inst in &insts[..non_term] {
+            if self.sink[inst.index()] {
+                self.emit_inst(inst)?;
             }
         }
         Ok(())
