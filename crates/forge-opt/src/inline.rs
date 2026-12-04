@@ -1249,13 +1249,45 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             b.pre_opt = false;
         }
     }
-    if level >= OptLevel::O2 && m.decls.whole_program && std::env::var_os("FORGE_NO_IPCP").is_none() {
+    let devirt = crate::options().devirt;
+    if level >= OptLevel::O2 && (m.decls.whole_program || devirt) && std::env::var_os("FORGE_NO_IPCP").is_none() {
         let mut ipcp_touched = BitSet::new(nf);
-        crate::ipcp::propagate_constant_args_marked(m, &mut ipcp_touched);
-        for i in 0..nf {
-            if ipcp_touched.contains(i) {
-                early_clean[i] = 0;
+        // The calls a known function pointer made direct, by caller.
+        let mut direct: Vec<(FuncId, FuncId)> = Vec::new();
+        crate::ipcp::propagate_constant_args_marked(m, &mut ipcp_touched, m.decls.whole_program, devirt, &mut direct);
+        // A body that names its vtable now calls the methods directly once
+        // the loads are folded: here, while such a call can still take the
+        // callee's body (as the calls the early pipeline devirtualized did).
+        let decls = &m.decls;
+        for i in ipcp_touched.iter() {
+            early_clean[i] = 0;
+            let (fid, Some(f)) = (FuncId::new(i), m.bodies[i].as_mut()) else { continue };
+            if !f.layout_insts().any(|(_, x)| matches!(f.inst(x), InstData::CallIndirect { .. })) {
+                continue;
             }
+            let before: SmallVec<[FuncId; 8]> = direct_callees(f).collect();
+            run_passes(&["instcombine"], f, &PassCtx { decls, level: crate::capped(level, f), attrs: None });
+            for g in direct_callees(f) {
+                if !before.contains(&g) && !direct.contains(&(fid, g)) {
+                    direct.push((fid, g));
+                }
+            }
+        }
+        let mut lates: Vec<(FuncId, SmallVec<[FuncId; 2]>)> = Vec::new();
+        direct.sort_unstable_by_key(|&(f, g)| (f.index(), g.index()));
+        direct.dedup();
+        for (f, g) in direct {
+            if f == g {
+                continue;
+            }
+            match lates.last_mut() {
+                Some((last, gs)) if *last == f => gs.push(g),
+                _ => lates.push((f, SmallVec::from_slice(&[g]))),
+            }
+        }
+        if !lates.is_empty() {
+            let attrs = |fid: FuncId| (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: Some((&unordered, fid)) });
+            inline_late_calls(m, &lates, level, &attrs);
         }
     }
     // Phase 2: the rest of the pipeline on the surviving functions. Their
@@ -1498,7 +1530,14 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
         }
         let d = m.decls.func(g);
         let Some(b) = m.bodies[g.index()].as_ref() else { continue };
-        if d.inline == InlineHint::Never || d.cold || d.noreturn || b.sig.variadic_from.is_some() || b.sig != d.sig || b.entry_block().is_none() {
+        if !matches!(d.linkage, Linkage::Local | Linkage::Hidden)
+            || d.inline == InlineHint::Never
+            || d.cold
+            || d.noreturn
+            || b.sig.variadic_from.is_some()
+            || b.sig != d.sig
+            || b.entry_block().is_none()
+        {
             continue;
         }
         if direct_callees(b).any(|c| c == g) {
@@ -3335,6 +3374,9 @@ fn inline_call_ex(
         }
     }
     smap.extend(callee.slots.iter().map(|s| f.create_stack_slot(s.size, s.align)));
+    // The callee's buffers now live in the caller's frame: the caller is
+    // protected at least as strongly as the callee asked to be.
+    f.stack_protector = f.stack_protector.max(callee.stack_protector);
     sigmap.extend(callee.sigs.iter().map(|s| f.import_signature(s.clone())));
     // Number the instructions and their results in layout order first:
     // an operand can be defined in a block that follows its use in layout.
@@ -3833,6 +3875,44 @@ block0:
 
         verify_module(&m).unwrap();
         assert_eq!(run_outcome(&m, caller_id, &[], 20).result.unwrap(), vec![Val::i64(1)]);
+    }
+
+    #[test]
+    fn inlining_a_protected_callee_protects_the_caller() {
+        let m = parse_module(r#"
+func @callee(i64) -> i64 local {
+  stack_protector strong
+  ss0 = slot 16 align 1
+block0(v0: i64):
+  v1 = stack_addr ss0
+  store.i64 v0, v1
+  v2 = load.i64 v1
+  return v2
+}
+func @caller(i64) -> i64 export {
+block0(v0: i64):
+  v1 = call @callee(v0)
+  return v1
+}
+"#).unwrap();
+        let callee_id = m.decls.func_by_name("callee").unwrap();
+        let caller_id = m.decls.func_by_name("caller").unwrap();
+        let callee = m.bodies[callee_id.index()].clone().unwrap();
+        let mut caller = m.bodies[caller_id.index()].clone().unwrap();
+        assert_eq!(caller.stack_protector, forge_ir::StackProtector::None);
+        let entry = caller.layout[0];
+        let call = caller.block_insts(entry)[0];
+        let (cloned, cont) = inline_call(&mut caller, entry, 0, call, &callee);
+        caller.layout.extend(cloned);
+        caller.layout.push(cont);
+        assert_eq!(caller.stack_protector, forge_ir::StackProtector::Strong, "the callee's buffer moved into the caller's frame");
+        // A stronger caller keeps its mode.
+        let mut all = m.bodies[caller_id.index()].clone().unwrap();
+        all.stack_protector = forge_ir::StackProtector::All;
+        let entry = all.layout[0];
+        let call = all.block_insts(entry)[0];
+        let _ = inline_call(&mut all, entry, 0, call, &callee);
+        assert_eq!(all.stack_protector, forge_ir::StackProtector::All);
     }
 
     /// About 160 instructions at the inliner's cost model.

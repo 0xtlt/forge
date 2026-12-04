@@ -226,6 +226,9 @@ pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
     if module.decls.ptr_32 || module.defined_funcs().any(|(_, f)| f.ptr_32) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 requires 64-bit pointers"));
     }
+    if module.defined_funcs().any(|(_, f)| f.stack_protector != crate::StackProtector::None) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support stack_protector"));
+    }
     let work: Vec<(FuncId, &Function)> = module.defined_funcs().collect();
     let n = work.len();
     let encode_one = |f: &Function| -> io::Result<(Vec<FuncId>, Vec<DataId>, Vec<u8>)> {

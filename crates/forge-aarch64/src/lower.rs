@@ -158,6 +158,9 @@ pub struct LowerCtx {
     /// Windows unwind codes describe); the other platforms use the order
     /// of Mach-O compact unwind.
     pub ms_frame: bool,
+    /// The stack-protector canary slot (`forge_codegen::stack_protect`):
+    /// the frame layout puts it above every other slot.
+    pub canary_slot: Option<u32>,
     // scratch
     cur: Vec<MInst>,
     rev: Vec<MInst>,
@@ -1649,7 +1652,13 @@ impl<'a> Lower<'a> {
         let sig_ext = |sig: &forge_ir::Signature| sig.returns.len() == 1 && sig.returns[0].ext == ArgExt::Zext;
         match f.value_def(v) {
             ValueDef::Result(i, 0) => match *f.inst(i) {
-                InstData::Call { callee, .. } => f.num_results(i) == 1 && sig_ext(&self.decls.func(callee).sig),
+                InstData::Call { callee, .. } => {
+                    f.num_results(i) == 1
+                        && match forge_codegen::legalize::func_id_libcall(callee) {
+                            Some(lc) => sig_ext(&forge_codegen::legalize::libcall_signature(lc)),
+                            None => sig_ext(&self.decls.func(callee).sig),
+                        }
+                }
                 InstData::CallIndirect { sig, .. } => f.num_results(i) == 1 && sig_ext(&f.sigs[sig.index()]),
                 // (Neither operand is a `bnot` or a shift, the forms
                 // `lower_logic` folds into `orn`/`eon` or a shifted operand.)
@@ -3073,7 +3082,10 @@ impl<'a> Lower<'a> {
     /// unwind into its caller's landing pads and is not `noreturn`.
     fn never_returns(&self, inst: Inst, before_unreachable: bool) -> bool {
         match *self.f.inst(inst) {
-            InstData::Call { callee, .. } => self.decls.func(callee).noreturn || (before_unreachable && self.decls.unreachable_traps),
+            InstData::Call { callee, .. } => {
+                forge_codegen::legalize::func_id_libcall(callee).map_or_else(|| self.decls.func(callee).noreturn, |lc| lc.noreturn())
+                    || (before_unreachable && self.decls.unreachable_traps)
+            }
             InstData::CallIndirect { .. } => before_unreachable && self.decls.unreachable_traps,
             _ => false,
         }

@@ -261,6 +261,9 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
     if let Some(enabled) = f.aarch64_fp16 {
         writeln!(out, "  aarch64_fp16 {}", u8::from(enabled))?;
     }
+    if f.stack_protector != crate::StackProtector::None {
+        writeln!(out, "  stack_protector {}", f.stack_protector.name())?;
+    }
     if f.opt_cap != 0 {
         writeln!(out, "  opt_cap {}", f.opt_cap)?;
     }

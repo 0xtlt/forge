@@ -76,10 +76,17 @@ fn gen_prog(seed: u64, nregs: usize) -> Prog {
         let caller: PRegSet = (0..nregs - 2).fold(PRegSet::EMPTY, |s, r| s.with(PReg(r as u8)));
         match &t {
             TI::Const(d, _) => f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def)),
-            TI::Op(d, a, b, _) => {
+            TI::Op(d, a, b, k) => {
                 f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def));
                 f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
                 f.operands.push(Operand::new(Reg::vreg(*b), OperandKind::Use));
+                // Two-address hints, some commuting: only hints, whatever
+                // the operation is.
+                flags = match k >> 5 {
+                    0..=2 => INST_REUSE_HINT | INST_REUSE_COMMUTES,
+                    3 => INST_REUSE_HINT,
+                    _ => 0,
+                };
             }
             TI::OpEarly(d, a, b) => {
                 f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::EarlyDef));
@@ -1055,10 +1062,13 @@ fn gen_vec_prog(seed: u64, nf: usize) -> VProg {
         let push = |f: &mut RaFunc, r: Reg, k: OperandKind| f.operands.push(Operand::new(r, k));
         match &t {
             VI::Const(d, _) => push(f, Reg::vreg(*d), OperandKind::Def),
-            VI::Op(d, a, b, _) => {
+            VI::Op(d, a, b, k) => {
                 push(f, Reg::vreg(*d), OperandKind::Def);
                 push(f, Reg::vreg(*a), OperandKind::Use);
                 push(f, Reg::vreg(*b), OperandKind::Use);
+                if *k >> 6 == 0 {
+                    flags = INST_REUSE_HINT | INST_REUSE_COMMUTES;
+                }
             }
             VI::Mov(d, a) => {
                 push(f, Reg::vreg(*d), OperandKind::Def);
@@ -1880,4 +1890,219 @@ fn calls_keep_scalars_in_partially_saved_registers() {
         sink_spill_stores(&f, &e, &mut o);
         assert_eq!(o.edits[0].gap, gap, "{class:?}");
     }
+}
+
+/// A block of a hand-written test program: parameters, instructions (with
+/// their instruction flags), successors and arguments.
+struct TBlock {
+    params: Vec<VReg>,
+    insts: Vec<(TI, u8)>,
+    succs: Vec<u32>,
+    args: Vec<VReg>,
+}
+
+fn blk(params: &[VReg], insts: Vec<(TI, u8)>, succs: &[u32], args: &[VReg]) -> TBlock {
+    TBlock { params: params.to_vec(), insts, succs: succs.to_vec(), args: args.to_vec() }
+}
+
+/// Vregs `0..n` of a program built by [`build`].
+fn vregs(n: u32) -> Vec<VReg> {
+    (0..n).map(VReg).collect()
+}
+
+/// A program over `nv` integer vregs, for [`env`]`(nregs)`.
+fn build(nv: usize, nregs: usize, blocks: Vec<TBlock>) -> Prog {
+    let mut f = RaFunc::default();
+    for _ in 0..nv {
+        f.new_vreg(RegClass::Int);
+    }
+    let mut insts = Vec::new();
+    let caller = (0..nregs as u8 - 2).fold(PRegSet::EMPTY, |s, r| s.with(PReg(r)));
+    for b in blocks {
+        f.begin_block();
+        for p in b.params {
+            f.add_param(p);
+        }
+        for (t, flags) in b.insts {
+            let s = f.operands.len() as u32;
+            let mut clob = NO_CLOBBER;
+            match &t {
+                TI::Const(d, _) => f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def)),
+                TI::Op(d, a, x, _) => {
+                    f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def));
+                    f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+                    f.operands.push(Operand::new(Reg::vreg(*x), OperandKind::Use));
+                }
+                TI::Mov(d, a) => {
+                    f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def));
+                    f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+                }
+                TI::Out(a) | TI::CondBr(a) => f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use)),
+                TI::Call => clob = f.add_clobber_set(caller),
+                TI::Jump | TI::Ret => {}
+                other => panic!("not supported here: {other:?}"),
+            }
+            f.add_inst(s, flags, clob);
+            insts.push(t);
+        }
+        for s in b.succs {
+            f.add_succ(s);
+        }
+        for a in b.args {
+            f.add_arg(a);
+        }
+    }
+    Prog { f, insts }
+}
+
+/// Runs the allocator on `p` and checks the result against the reference
+/// interpreter.
+fn alloc_checked(p: &Prog, e: &RegEnv) -> RaOutput {
+    let mut ra = RegAllocator::new();
+    let mut o = RaOutput::default();
+    ra.run(&p.f, e, &mut o).unwrap();
+    assert_eq!(run_alloc(p, &o, e, 7), run_ref(p), "edits {:?}\n{}", o.edits, ra.dump());
+    o
+}
+
+/// The moves before the terminator of block `b`, and whether one goes
+/// through the scratch location.
+fn moves_before_jump(p: &Prog, o: &RaOutput, b: usize) -> (usize, bool) {
+    let gap = p.f.blocks[b].inst_end - 1;
+    let at: Vec<&Edit> = o.edits.iter().filter(|e| e.gap == gap).collect();
+    (at.len(), at.iter().any(|e| e.from == Loc::Scratch || e.to == Loc::Scratch))
+}
+
+/// `x, y = y, x op y` around a loop of `n` turns, `x` printed at the end.
+///
+/// B0: x = 0; y = 1; n; m1 = -1; jump B1(x, y, n)
+/// B1(px, py, i): brif i, B2, B3
+/// B2: t = px op py; i2 = i + m1; jump B1(py, t, i2)
+/// B3: out px; ret
+fn swap_loop(op: u8, flags: u8, n: u64, nregs: usize) -> Prog {
+    let v = vregs(9);
+    let (x, y, k, m1, px, py, i, t, i2) = (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]);
+    build(9, nregs, vec![
+        blk(&[], vec![(TI::Const(x, 0), 0), (TI::Const(y, 1), 0), (TI::Const(k, n), 0), (TI::Const(m1, u64::MAX), 0), (TI::Jump, 0)], &[1], &[x, y, k]),
+        blk(&[px, py, i], vec![(TI::CondBr(i), 0)], &[2, 3], &[]),
+        blk(&[], vec![(TI::Op(t, px, py, op), flags), (TI::Op(i2, i, m1, 0), 0), (TI::Jump, 0)], &[1], &[py, t, i2]),
+        blk(&[], vec![(TI::Out(px), 0), (TI::Ret, 0)], &[], &[]),
+    ])
+}
+
+#[test]
+fn loop_swap_closes_no_move_cycle() {
+    // The new value must not take `px`'s register (free from its last
+    // read to the back edge), or the back edge swaps two registers through
+    // the scratch: three moves instead of two.
+    let fib = swap_loop(0, 0, 9, 8);
+    assert_eq!(run_ref(&fib), vec![34]);
+    for op in 0..4 {
+        for flags in [0, INST_REUSE_HINT, INST_REUSE_HINT | INST_REUSE_COMMUTES] {
+            for nregs in 5..9 {
+                let p = swap_loop(op, flags, 9, nregs);
+                let o = alloc_checked(&p, &env(nregs));
+                let (moves, scratch) = moves_before_jump(&p, &o, 2);
+                // A two-address op whose result shares no register with an
+                // input it may reuse costs a copy first: taking `px`'s
+                // register for it then saves as much as the cycle costs.
+                let op_regs = &o.allocs[p.f.insts[p.f.blocks[2].inst_start as usize].op_start as usize..][..3];
+                let copy = flags & INST_REUSE_HINT != 0
+                    && op_regs[0] != op_regs[1]
+                    && !(flags & INST_REUSE_COMMUTES != 0 && op_regs[0] == op_regs[2]);
+                let cost = moves + usize::from(copy);
+                let best = if flags == 0 { 2 } else { 3 };
+                assert!(cost <= best && (!scratch || flags != 0), "op {op} flags {flags} nregs {nregs}: {:?}", o.edits);
+            }
+        }
+    }
+}
+
+#[test]
+fn commuting_result_takes_the_register_of_its_dying_input() {
+    // c = 1; x = 5; y = 7; out c; z = x op y; out z; out x
+    // `x` lives on, `y` dies at the op: a commuting two-address op writes
+    // `z` over `y` (`op y, x`) instead of copying `x` first. Register 0,
+    // free since `out c`, comes first in the allocation order.
+    let v = vregs(4);
+    let (c, x, y, z) = (v[0], v[1], v[2], v[3]);
+    let prog = |flags| {
+        build(4, 6, vec![blk(
+            &[],
+            vec![
+                (TI::Const(c, 1), 0),
+                (TI::Const(x, 5), 0),
+                (TI::Const(y, 7), 0),
+                (TI::Out(c), 0),
+                (TI::Op(z, x, y, 0), flags),
+                (TI::Out(z), 0),
+                (TI::Out(x), 0),
+                (TI::Ret, 0),
+            ],
+            &[],
+            &[],
+        )])
+    };
+    let reg = |p: &Prog, o: &RaOutput, i: usize, k: usize| o.allocs[p.f.insts[i].op_start as usize + k];
+    let p = prog(INST_REUSE_HINT | INST_REUSE_COMMUTES);
+    let o = alloc_checked(&p, &env(6));
+    assert!(o.edits.is_empty(), "{:?}", o.edits);
+    assert_eq!(reg(&p, &o, 4, 0), reg(&p, &o, 4, 2), "allocs {:?}", o.allocs);
+    // Without the commuting flag, `y`'s register is not preferred.
+    let p = prog(INST_REUSE_HINT);
+    let o = alloc_checked(&p, &env(6));
+    assert_ne!(reg(&p, &o, 4, 0), reg(&p, &o, 4, 1), "allocs {:?}", o.allocs);
+}
+
+#[test]
+fn loop_parameters_follow_their_hottest_copies() {
+    // A value carried around a loop with a call in it, copied to a new
+    // vreg on the back edge: the copy, the parameter and the argument
+    // share one register, so neither the back edge nor the copy moves
+    // anything.
+    //
+    // B0: s = 3; n = 6; m1 = -1; jump B1(s, n)
+    // B1(ps, i): call; brif i, B2, B3
+    // B2: c = ps (move); s2 = c op i; i2 = i + m1; jump B1(s2, i2)
+    // B3: out ps; ret
+    let v = vregs(9);
+    let (s, n, m1, ps, i, c, s2, i2) = (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+    let p = |nregs| build(9, nregs, vec![
+        blk(&[], vec![(TI::Const(s, 3), 0), (TI::Const(n, 6), 0), (TI::Const(m1, u64::MAX), 0), (TI::Jump, 0)], &[1], &[s, n]),
+        blk(&[ps, i], vec![(TI::Call, 0), (TI::CondBr(i), 0)], &[2, 3], &[]),
+        blk(&[], vec![(TI::Mov(c, ps), INST_IS_MOVE), (TI::Op(s2, c, i, 1), INST_REUSE_HINT), (TI::Op(i2, i, m1, 0), 0), (TI::Jump, 0)], &[1], &[s2, i2]),
+        blk(&[], vec![(TI::Out(ps), 0), (TI::Ret, 0)], &[], &[]),
+    ]);
+    for nregs in 7..9 {
+        let p = p(nregs);
+        let o = alloc_checked(&p, &env(nregs));
+        let (moves, _) = moves_before_jump(&p, &o, 2);
+        assert_eq!(moves, 0, "nregs {nregs}: {:?}", o.edits);
+    }
+}
+
+#[test]
+fn reloads_moved_to_several_predecessors_stay_in_gap_order() {
+    // B0: v (p3); v (p4); [store p3 -> s0, p4 -> s2]; brif B1, B5
+    // B1: v (p3); v (p4); jump B3      no moves of its own: needs both reloads
+    // B2: v (p3); v (p4); jump B3      likewise
+    // B3: [reload s0 -> p3, s2 -> p4]; ..; ret
+    // B4: jump B3                      p3 and p4 still mirror the slots
+    // B5: brif B2, B4
+    // B1 and B2 both get their reloads at the same index of `edits`: they
+    // must come out by gap, B1's before B2's.
+    let j: &[(Option<u8>, &[u8])] = &[(None, &[])];
+    let two: &[(Option<u8>, &[u8])] = &[(Some(3), &[]), (Some(4), &[]), (None, &[])];
+    let (f, allocs) = edit_func(&[(two, &[1, 5]), (two, &[3]), (two, &[3]), (&[(None, &[]), (None, &[])], &[]), (j, &[3]), (j, &[2, 4])]);
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let (p3, p4, s0, s2) = (Loc::Reg(PReg(3)), Loc::Reg(PReg(4)), Loc::Stack(0), Loc::Stack(2));
+    let edits = vec![mv(2, p3, s0), mv(2, p4, s2), mv(9, s0, p3), mv(9, s2, p4)];
+    let mut o = RaOutput { allocs, edits, num_spill_slots: 3, ..Default::default() };
+    forward_reloads(&f, &env(6), &mut o);
+    let reloads = [mv(5, s0, p3), mv(5, s2, p4), mv(8, s0, p3), mv(8, s2, p4)];
+    assert_eq!(o.edits[2..], reloads);
+    assert!(o.edits.is_sorted_by_key(|e| e.gap));
+    // The passes after it find each block's moves by gap.
+    sink_spill_stores(&f, &env(6), &mut o);
+    assert_eq!(o.edits[2..], reloads);
 }

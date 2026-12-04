@@ -805,6 +805,14 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             f.aarch64_fp16 = Some(enabled != 0);
             continue;
         }
+        if first == "stack_protector" && cur.is_none() {
+            let mode = p.ident()?;
+            let Some(mode) = crate::StackProtector::from_name(mode) else {
+                return p.err(format!("unknown stack protector mode `{mode}` (none, basic, strong, all)"));
+            };
+            f.stack_protector = mode;
+            continue;
+        }
         if first == "opt_cap" && cur.is_none() {
             f.opt_cap = p.integer("optimization level")?;
             if f.opt_cap > 3 { return p.err("invalid optimization level"); }

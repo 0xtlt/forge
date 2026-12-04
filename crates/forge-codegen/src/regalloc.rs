@@ -86,6 +86,10 @@ pub const INST_IS_MOVE: u8 = 1;
 /// (a `Use`), e.g. a destructive two-address instruction that otherwise
 /// needs a copy first (AArch64 `ins`, `bsl`). Only a hint.
 pub const INST_REUSE_HINT: u8 = 2;
+/// Instruction flag, with [`INST_REUSE_HINT`]: the operation commutes, so
+/// operand 0 may as well take the register of operand 2 (the ISA then
+/// swaps the two inputs instead of copying).
+pub const INST_REUSE_COMMUTES: u8 = 8;
 /// Instruction flag, on the terminator of a block whose last call may
 /// unwind: the successors after the first are entered from that call, not
 /// from the end of the block.
@@ -235,6 +239,15 @@ pub struct RaOutput {
 
 const NONE: u32 = u32::MAX;
 const NO_REG: u8 = u8::MAX;
+/// Marks a fixed register (in the low byte) among copy affinities.
+const PREG_TAG: u32 = 1 << 31;
+/// How many affinities of a vreg (and of each neighbour, for the second
+/// step) [`RegAllocator::affinity_hints`] looks at: keeps it linear.
+const MAX_HINT_NEIGHBORS: usize = 24;
+/// How much more a copy to or from a fixed register weighs, among the
+/// copies [`RegAllocator::affinity_hints`] tries to save, than one between
+/// two vregs.
+const FIXED_AFFINITY: u64 = 4;
 
 /// `FORGE_NO_RELOAD_FORWARD=1` turns [`forward_reloads`] off.
 fn forward_enabled() -> bool {
@@ -673,7 +686,10 @@ fn hoist_partial_reloads(
     if inserts.is_empty() {
         return false;
     }
-    inserts.sort_by_key(|i| i.0);
+    // Predecessors with no moves of their own share an insertion index:
+    // their reloads must still come out in gap order (the passes after
+    // this one, and the backends, find a block's moves by binary search).
+    inserts.sort_by_key(|i| (i.0, i.1.gap));
     let old = std::mem::take(edits);
     edits.reserve(old.len() + inserts.len());
     let mut k = 0;
@@ -1417,6 +1433,13 @@ fn stats_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FORGE_RA_STATS").is_some())
 }
 
+/// `FORGE_RA_EDIT_STATS=1` prints one `raedits` line per function with the
+/// allocator's moves by kind and place (for measuring coalescing).
+fn edit_stats_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FORGE_RA_EDIT_STATS").is_some())
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct Range {
     from: u32,
@@ -1753,6 +1776,19 @@ pub struct RegAllocator {
     copy_class: Vec<u32>,
     /// Instructions that can elide a copy when two operands share a register.
     copy_insts: Vec<u32>,
+    /// Copy affinities between vregs (and from vregs to fixed registers),
+    /// as `(a, b, block)`: a move, a reuse hint, or a block argument and its
+    /// parameter. `b` is a vreg, or `PREG_TAG | preg`.
+    copy_edges: Vec<(u32, u32, u32)>,
+    /// The same affinities per vreg (CSR over `copy_adj`), both directions,
+    /// each weighted by the loop depth of the block where the copy runs.
+    copy_adj_start: Vec<u32>,
+    copy_adj: Vec<(u32, u32, u32)>,
+    /// Per block passing arguments: its arguments, and the parameters of
+    /// its successor (`(arg, param)` pairs, a copy of `RaFunc::args` and
+    /// `RaFunc::params`), as a range of `edge_pairs`.
+    edge_range: Vec<(u32, u32)>,
+    edge_pairs: Vec<(u32, u32)>,
     class_pref: Vec<u8>,
     class_reg: Vec<u8>,
     last_reg: Vec<u8>,
@@ -1849,6 +1885,7 @@ impl RegAllocator {
         let t0 = now();
         self.prepare(f, env)?;
         self.find_loops(f);
+        self.build_copy_adj(f.vreg_class.len());
         let t1 = now();
         self.build_intervals(f, env)?;
         let t2 = now();
@@ -1868,6 +1905,10 @@ impl RegAllocator {
         }
         if out.num_spill_slots > 0 {
             color_spill_slots(f, &self.block_weight, out);
+        }
+        debug_assert!(out.edits.is_sorted_by_key(|e| e.gap), "edits out of gap order");
+        if edit_stats_enabled() {
+            self.print_edit_stats(f, out);
         }
         let t4 = now();
         if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) = (t0, t1, t2, t3, t4) {
@@ -2157,6 +2198,9 @@ impl RegAllocator {
         self.copy_class.clear();
         self.copy_class.extend(0..nv as u32);
         self.copy_insts.clear();
+        self.copy_edges.clear();
+        self.edge_range.clear();
+        self.edge_pairs.clear();
         self.class_pref.clear();
         self.class_pref.resize(nv, NO_REG);
         self.class_reg.clear();
@@ -2221,14 +2265,25 @@ impl RegAllocator {
                     && ops[0].kind == OperandKind::Def
                     && ops[1].kind == OperandKind::Use
                     && let (Some(dv), Some(sv)) = (ops[0].reg.as_vreg(), ops[1].reg.as_vreg())
-                    && self.hint_vreg[dv.index()] == NONE
                 {
-                    self.hint_vreg[dv.index()] = sv.0;
+                    self.copy_edges.push((dv.0, sv.0, b as u32));
+                    if self.hint_vreg[dv.index()] == NONE {
+                        self.hint_vreg[dv.index()] = sv.0;
+                    }
+                    if f.insts[i as usize].flags & INST_REUSE_COMMUTES != 0
+                        && let Some(o2) = ops.get(2)
+                        && o2.kind == OperandKind::Use
+                        && let Some(mv) = o2.reg.as_vreg()
+                        && mv != sv
+                    {
+                        self.copy_edges.push((dv.0, mv.0, b as u32));
+                    }
                 }
                 if f.insts[i as usize].flags & INST_IS_MOVE != 0 && ops.len() == 2 {
                     let (d, s) = (ops[0].reg, ops[1].reg);
                     match (d.as_vreg(), s.as_vreg()) {
                         (Some(dv), Some(sv)) => {
+                            self.copy_edges.push((dv.0, sv.0, b as u32));
                             self.union_copies(dv.0, sv.0);
                             if self.hint_vreg[dv.index()] == NONE {
                                 self.hint_vreg[dv.index()] = sv.0;
@@ -2238,12 +2293,20 @@ impl RegAllocator {
                             }
                         }
                         (Some(dv), None) => {
+                            if self.allocatable.contains(s.to_preg()) {
+                                self.copy_edges.push((dv.0, PREG_TAG | s.to_preg().0 as u32, b as u32));
+                            }
                             if self.hint_preg[dv.index()] == NO_REG {
                                 self.hint_preg[dv.index()] = s.to_preg().0;
                             }
                         }
-                        (None, Some(sv)) if self.hint_preg[sv.index()] == NO_REG => {
-                            self.hint_preg[sv.index()] = d.to_preg().0;
+                        (None, Some(sv)) => {
+                            if self.allocatable.contains(d.to_preg()) {
+                                self.copy_edges.push((sv.0, PREG_TAG | d.to_preg().0 as u32, b as u32));
+                            }
+                            if self.hint_preg[sv.index()] == NO_REG {
+                                self.hint_preg[sv.index()] = d.to_preg().0;
+                            }
                         }
                         _ => {}
                     }
@@ -2252,9 +2315,13 @@ impl RegAllocator {
             for &a in f.block_args(b) {
                 self.use_start[a.index() + 1] += 1;
             }
+            self.edge_range.push((self.edge_pairs.len() as u32, 0));
             if bl.arg_len > 0 {
                 let s = f.succs[bl.succ_start as usize] as usize;
+                self.edge_pairs.extend(f.block_args(b).iter().zip(f.block_params(s)).map(|(a, p)| (a.0, p.0)));
+                self.edge_range[b].1 = bl.arg_len;
                 for (&a, &p) in f.block_args(b).iter().zip(f.block_params(s)) {
+                    self.copy_edges.push((a.0, p.0, b as u32));
                     self.union_copies(a.0, p.0);
                     if self.hint_vreg[p.index()] == NONE {
                         self.hint_vreg[p.index()] = a.0;
@@ -2686,6 +2753,128 @@ impl RegAllocator {
     }
 
     // --------------------------------------------------------- allocation
+
+    /// Indexes `copy_edges` per vreg, weighted by block (loop depth).
+    fn build_copy_adj(&mut self, nv: usize) {
+        self.copy_adj_start.clear();
+        self.copy_adj_start.resize(nv + 1, 0);
+        self.copy_adj.clear();
+        if self.copy_edges.is_empty() {
+            return;
+        }
+        for &(a, b, _) in &self.copy_edges {
+            self.copy_adj_start[a as usize + 1] += 1;
+            if b & PREG_TAG == 0 {
+                self.copy_adj_start[b as usize + 1] += 1;
+            }
+        }
+        for v in 0..nv {
+            self.copy_adj_start[v + 1] += self.copy_adj_start[v];
+        }
+        self.copy_adj.resize(self.copy_adj_start[nv] as usize, (0, 0, 0));
+        let mut fill = std::mem::take(&mut self.tmp_blocks);
+        fill.clear();
+        fill.extend_from_slice(&self.copy_adj_start[..nv]);
+        for &(a, b, blk) in &self.copy_edges {
+            let w = self.block_weight[blk as usize];
+            self.copy_adj[fill[a as usize] as usize] = (b, w, blk);
+            fill[a as usize] += 1;
+            if b & PREG_TAG == 0 {
+                self.copy_adj[fill[b as usize] as usize] = (a, w, blk);
+                fill[b as usize] += 1;
+            }
+        }
+        self.tmp_blocks = fill;
+    }
+
+    #[inline]
+    fn copy_adj_of(&self, v: u32) -> &[(u32, u32, u32)] {
+        match self.copy_adj_start.get(v as usize + 1) {
+            Some(&e) => &self.copy_adj[self.copy_adj_start[v as usize] as usize..e as usize],
+            None => &[],
+        }
+    }
+
+    /// Registers that save copies if `vreg` takes them, best first: the
+    /// registers of the vregs it is copied to or from (moves, block
+    /// arguments and parameters, in both directions), and the fixed
+    /// registers it is copied to or from, each weighted by the loop depth
+    /// of the copy. A neighbour not allocated yet passes on, at half
+    /// weight, the registers of its own allocated neighbours: a block
+    /// argument reaches, through a parameter not allocated yet, the
+    /// registers of the arguments of the other edges.
+    fn affinity_hints(&self, vreg: u32, out: &mut SmallVec<[(u8, u64); 8]>) {
+        out.clear();
+        let add = |out: &mut SmallVec<[(u8, u64); 8]>, r: u8, w: u64| {
+            if let Some(e) = out.iter_mut().find(|e| e.0 == r) {
+                e.1 += w;
+            } else {
+                out.push((r, w));
+            }
+        };
+        for &(n, w, _) in self.copy_adj_of(vreg).iter().take(MAX_HINT_NEIGHBORS) {
+            let w = u64::from(w) * 2;
+            if n & PREG_TAG != 0 {
+                // A copy from or to a fixed register (an argument, a
+                // result) stays a copy unless this choice removes it:
+                // recoloring later only moves virtual pieces among
+                // themselves.
+                add(out, n as u8, w * FIXED_AFFINITY);
+                continue;
+            }
+            let r = self.last_reg[n as usize];
+            if r != NO_REG {
+                add(out, r, w);
+                continue;
+            }
+            for &(n2, w2, _) in self.copy_adj_of(n).iter().take(MAX_HINT_NEIGHBORS) {
+                if n2 == vreg {
+                    continue;
+                }
+                let r2 = if n2 & PREG_TAG != 0 { n2 as u8 } else { self.last_reg[n2 as usize] };
+                if r2 != NO_REG {
+                    add(out, r2, (w / 2).min(u64::from(w2)));
+                }
+            }
+        }
+        // Stable: on equal weight, the first neighbour (in program order) wins.
+        out.sort_by_key(|e| Reverse(e.1));
+    }
+
+    /// Registers in which `vreg`, passed on an edge to a parameter whose
+    /// register it cannot have, would close a cycle of moves on that edge:
+    /// those of the other parameters there whose argument is in the
+    /// register of `vreg`'s parameter (`a, b = b, a + b`). The cycle costs
+    /// one move more, through the scratch register.
+    ///
+    /// Also says whether such an edge runs in a loop: there the cycle
+    /// costs a move per turn, more than saving one more callee-saved
+    /// register once.
+    fn cycle_regs(&self, vreg: u32) -> (PRegSet, bool) {
+        let mut set = PRegSet::EMPTY;
+        let mut hot = false;
+        for &(n, w, blk) in self.copy_adj_of(vreg).iter().take(MAX_HINT_NEIGHBORS) {
+            if n & PREG_TAG != 0 {
+                continue;
+            }
+            let rn = self.last_reg[n as usize];
+            let (s, l) = self.edge_range[blk as usize];
+            let pairs = &self.edge_pairs[s as usize..(s + l) as usize];
+            if rn == NO_REG || !pairs.contains(&(vreg, n)) {
+                continue;
+            }
+            for &(a, q) in pairs.iter().take(4 * MAX_HINT_NEIGHBORS) {
+                if q != n && self.last_reg[a as usize] == rn {
+                    let r = self.last_reg[q as usize];
+                    if r != NO_REG && r != rn {
+                        set.insert(PReg(r));
+                        hot |= w > 1;
+                    }
+                }
+            }
+        }
+        (set, hot)
+    }
 
     fn class_root(&self, mut v: u32) -> u32 {
         while self.copy_class[v as usize] != v {
@@ -3139,6 +3328,16 @@ impl RegAllocator {
         let mut whole = |r: PReg| {
             !blocked.contains(r) && !self.conflicts_with_explicit_fixed_scan(&mut scan, r, cur)
         };
+        let mut hints = SmallVec::new();
+        self.affinity_hints(cur.vreg, &mut hints);
+        for &(h, _) in &hints {
+            let h = PReg(h);
+            if regs.contains(&h) && whole(h) {
+                self.fixed_scan = scan;
+                self.assign(id, h, env);
+                return true;
+            }
+        }
         if let Some(h) = self.hint_for(cur.vreg)
             && regs.contains(&h)
             && whole(h)
@@ -3147,28 +3346,38 @@ impl RegAllocator {
             self.assign(id, h, env);
             return true;
         }
+        // The class register saves no copy by itself (no copy joins `cur`
+        // to the member that has it), and in a register that closes a
+        // cycle of moves it costs one.
+        let (avoid, hot_cycle) = self.cycle_regs(cur.vreg);
         if let Some(h) = self.class_hint(cur.vreg)
             && regs.contains(&h)
+            && !avoid.contains(h)
             && whole(h)
         {
             self.fixed_scan = scan;
             self.assign(id, h, env);
             return true;
         }
-        let mut pick = None;
+        // No copy to save: the first free register that costs no new
+        // save, else the first free one; among those, preferably not one
+        // that closes a cycle of moves (see `cycle_regs`), which in a loop
+        // outweighs a new save.
+        let (save_cost, cycle_cost) = if hot_cycle { (2, 3) } else { (2, 1) };
+        let mut pick: Option<(u8, PReg)> = None;
         for &r in regs {
-            if pick.is_some() && env.callee_saved.contains(r) && !self.used_callee.contains(r) {
+            let rank = save_cost * u8::from(env.callee_saved.contains(r) && !self.used_callee.contains(r)) + cycle_cost * u8::from(avoid.contains(r));
+            if pick.is_some_and(|(b, _)| b <= rank) {
                 continue;
             }
             if whole(r) {
-                if !env.callee_saved.contains(r) || self.used_callee.contains(r) {
-                    pick = Some(r);
+                pick = Some((rank, r));
+                if rank == 0 {
                     break;
                 }
-                pick = Some(r);
             }
         }
-        if let Some(r) = pick {
+        if let Some((_, r)) = pick {
             self.fixed_scan = scan;
             self.assign(id, r, env);
             return true;
@@ -3689,7 +3898,19 @@ impl RegAllocator {
                 Some(v) => PREG_LIMIT + self.child_at(v.0, pos),
                 None => r.bits(),
             };
-            add(endpoint(ops[1].reg, 2 * i), endpoint(ops[0].reg, 2 * i + 1), i, false);
+            let dst = endpoint(ops[0].reg, 2 * i + 1);
+            // A commuting operation costs no copy when the result shares a
+            // register with either input: count the one it shares now.
+            let src = if f.insts[i as usize].flags & INST_REUSE_COMMUTES != 0
+                && let Some(o2) = ops.get(2)
+                && o2.kind == OperandKind::Use
+                && self.endpoint_reg(endpoint(o2.reg, 2 * i)) == self.endpoint_reg(dst)
+            {
+                endpoint(o2.reg, 2 * i)
+            } else {
+                endpoint(ops[1].reg, 2 * i)
+            };
+            add(src, dst, i, false);
         }
         for &t in &self.transfers {
             if t.from != NONE {
@@ -4953,6 +5174,85 @@ impl RegAllocator {
 
         out.num_spill_slots = self.num_slots;
         Ok(())
+    }
+
+    /// One `raedits` line (see [`edit_stats_enabled`]): `count:weight`
+    /// pairs, the weight summing the loop weight of the block each move
+    /// runs in. In order: copy instructions left as copies (vreg to vreg,
+    /// to a fixed register, from a fixed register), two-address results
+    /// that share no register with an input they could reuse; block
+    /// parameters by where their argument and they are on the edge (same
+    /// place, register to register, register to slot, slot to register,
+    /// slot to slot, other); then the allocator's moves by kind (register
+    /// to register, store, reload, slot to slot, rematerialization,
+    /// through the scratch) and place (block start, before the
+    /// terminator, elsewhere).
+    fn print_edit_stats(&self, f: &RaFunc, out: &RaOutput) {
+        let mut line = String::from("raedits");
+        let mut put = |n: u32, w: u64| line.push_str(&format!(" {n}:{w}"));
+        let weight = |i: u32| u64::from(self.block_weight[self.inst_block[i as usize] as usize]);
+        let mut copies = [(0u32, 0u64); 4];
+        for &i in &self.copy_insts {
+            let ri = &f.insts[i as usize];
+            let k = ri.op_start as usize;
+            let commuted = ri.flags & INST_REUSE_COMMUTES != 0 && ri.op_len >= 3 && out.allocs[k] == out.allocs[k + 2];
+            if out.allocs[k] == out.allocs[k + 1] || commuted {
+                continue;
+            }
+            let c = match (f.operands[k].reg.as_vreg(), f.operands[k + 1].reg.as_vreg()) {
+                _ if ri.flags & INST_IS_MOVE == 0 => 3,
+                (Some(_), Some(_)) => 0,
+                (None, _) => 1,
+                _ => 2,
+            };
+            copies[c] = (copies[c].0 + 1, copies[c].1 + weight(i));
+        }
+        let mut params = [(0u32, 0u64); 6];
+        let has_pieces = self.has_splits || self.has_spills;
+        let dead = |v: VReg| {
+            if has_pieces { self.child_start[v.index()] == self.child_start[v.index() + 1] } else { self.vreg_interval[v.index()] == NONE }
+        };
+        for (p, pb) in f.blocks.iter().enumerate() {
+            if pb.arg_len == 0 {
+                continue;
+            }
+            let sb = f.succs[pb.succ_start as usize] as usize;
+            for (&a, &par) in f.block_args(p).iter().zip(f.block_params(sb)) {
+                if dead(par) || dead(a) {
+                    continue;
+                }
+                let from = self.loc_of(self.child_at(a.0, 2 * (pb.inst_end - 1)));
+                let to = self.loc_of(self.child_at(par.0, 2 * f.blocks[sb].inst_start));
+                let c = match (from, to) {
+                    _ if from == to => 0,
+                    (Loc::Reg(_), Loc::Reg(_)) => 1,
+                    (Loc::Reg(_), Loc::Stack(_)) => 2,
+                    (Loc::Stack(_), Loc::Reg(_)) => 3,
+                    (Loc::Stack(_), Loc::Stack(_)) => 4,
+                    _ => 5,
+                };
+                params[c] = (params[c].0 + 1, params[c].1 + u64::from(self.block_weight[p]));
+            }
+        }
+        let mut edits = [[(0u32, 0u64); 3]; 6];
+        for e in &out.edits {
+            let kind = match (e.from, e.to) {
+                (Loc::Scratch, _) | (_, Loc::Scratch) => 5,
+                (Loc::Remat(_), _) => 4,
+                (Loc::Reg(_), Loc::Reg(_)) => 0,
+                (Loc::Reg(_), Loc::Stack(_)) => 1,
+                (Loc::Stack(_), Loc::Reg(_)) => 2,
+                _ => 3,
+            };
+            let bl = &f.blocks[self.inst_block[e.gap as usize] as usize];
+            let place = if e.gap == bl.inst_start { 0 } else if e.gap + 1 == bl.inst_end { 1 } else { 2 };
+            let x = &mut edits[kind][place];
+            *x = (x.0 + 1, x.1 + weight(e.gap));
+        }
+        for (n, w) in copies.into_iter().chain(params).chain(edits.into_iter().flatten()) {
+            put(n, w);
+        }
+        eprintln!("{line}");
     }
 
     fn sequence_edits(&mut self, f: &RaFunc, edits: &mut Vec<Edit>) -> Result<usize, String> {

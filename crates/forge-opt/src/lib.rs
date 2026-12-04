@@ -31,6 +31,7 @@ mod append_copy;
 mod loop_loads;
 pub mod dce;
 pub mod deadloop;
+mod devirt;
 pub mod dse;
 pub mod heap2stack;
 pub mod heapfwd;
@@ -576,6 +577,10 @@ pub(crate) struct Options {
     /// no loop transformation fired (default; `FORGE_NO_ADAPTIVE_PIPE=1`
     /// disables).
     pub adaptive_pipe: bool,
+    /// Follow vtables and function pointers through joins, helper
+    /// parameters and results (default; `FORGE_NO_DEVIRT=1` disables, see
+    /// `devirt` and `ipcp`).
+    pub devirt: bool,
     steps: [PipelineStep; PASSES.len()],
 }
 
@@ -692,6 +697,7 @@ pub(crate) fn options() -> &'static Options {
             const_merge: env("FORGE_NO_CONST_MERGE").is_none_or(|s| s == "0"),
             threeway_fold: env("FORGE_NO_THREEWAY_FOLD").is_none_or(|s| s == "0"),
             adaptive_pipe: env("FORGE_NO_ADAPTIVE_PIPE").is_none_or(|s| s == "0"),
+            devirt: env("FORGE_NO_DEVIRT").is_none_or(|s| s == "0"),
             steps,
         }
     })
@@ -1290,3 +1296,6 @@ mod tests_vec;
 
 #[cfg(test)]
 mod tests_unwind;
+
+#[cfg(test)]
+mod tests_devirt;

@@ -155,6 +155,7 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
     g.opt_cap = f.opt_cap;
     g.pre_opt = f.pre_opt;
     g.aarch64_fp16 = f.aarch64_fp16;
+    g.stack_protector = f.stack_protector;
     let nb = f.blocks.len();
     // The new function's tables are filled to known sizes: allocate once.
     let mut layout = std::mem::take(&mut f.layout);

@@ -1297,7 +1297,7 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
 /// locations of before columns ([`legacy_loc`](crate::legacy_loc)), one
 /// `varu32` each: such a body is still read, and a reader of that format
 /// rejects the flag.
-pub(crate) const LOCS_COLUMNS: u8 = 0x20;
+pub(crate) const LOCS_COLUMNS: u8 = 0x80;
 
 /// Encode a `Function`. When `include_header` is false (e.g. sidecar bodies
 /// where `name` and `sig` are already in `decls.funcs[entry.id]`), omit `name`
@@ -1331,10 +1331,12 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
         || !f.emit_order.is_empty()
         || !f.locs.is_empty()
         || f.heap_promoted != 0;
-    // (Bit 5: the locations have a column, see `LOCS_COLUMNS`. Set with
-    // locations only: a body without debug info is the bytes it was.)
+    // Bits 5-6: the stack protector mode (zero, `none`, in data written
+    // before it existed). (Bit 7: the locations have a column, see
+    // `LOCS_COLUMNS`. Set with locations only: a body without debug info is
+    // the bytes it was.)
     let locs_flag = if f.locs.is_empty() { 0 } else { LOCS_COLUMNS };
-    w.u8(fp16 | ((f.pre_opt as u8) << 2) | ((has_tail as u8) << 3) | ((f.ptr_32 as u8) << 4) | locs_flag);
+    w.u8(fp16 | ((f.pre_opt as u8) << 2) | ((has_tail as u8) << 3) | ((f.ptr_32 as u8) << 4) | (f.stack_protector.bits() << 5) | locs_flag);
     w.u8(f.opt_cap);
 
     w.len(f.insts.len());
@@ -1500,9 +1502,10 @@ pub(crate) fn read_function(
     let flags = r.u8()?;
     let has_tail = (flags & 0x08) != 0;
     let locs_columns = (flags & LOCS_COLUMNS) != 0;
-    if flags & 0xc0 != 0 || (locs_columns && !has_tail) {
+    if locs_columns && !has_tail {
         return Err(invalid());
     }
+    let stack_protector = crate::StackProtector::from_bits((flags >> 5) & 0x03);
     let aarch64_fp16 = match flags & 0x03 {
         0 => None,
         1 => Some(false),
@@ -1695,6 +1698,7 @@ pub(crate) fn read_function(
             sig,
             ptr_32,
             aarch64_fp16,
+            stack_protector,
             insts,
             results,
             values,

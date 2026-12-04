@@ -57,6 +57,11 @@ const LIBCALLS: &[LibCall] = &[
     LibCall::FloatUnTiDf,
     LibCall::FloatTiSf,
     LibCall::FloatUnTiSf,
+    // Stack protector (see `stack_protect`): the guard-load pseudo-call
+    // and the failure handlers.
+    LibCall::StackChkGuard,
+    LibCall::StackChkFail,
+    LibCall::SecurityCheckCookie,
 ];
 
 /// The reserved function id standing for a runtime-library call.
@@ -86,6 +91,11 @@ pub fn libcall_signature(lc: LibCall) -> Signature {
         LibCall::WinTlsIndex | LibCall::WinChkstk | LibCall::WinChkstkMsvc => Signature::default(),
         // Called by the TLS code sequence only.
         LibCall::TlsGetAddr => Signature::new(&[I64], &[I64]),
+        // The guard-load pseudo-call (`stack_protect::GUARD_CALL`).
+        LibCall::StackChkGuard => Signature::new(&[], &[I64]),
+        LibCall::StackChkFail => Signature::new(&[], &[]),
+        LibCall::SecurityCheckCookie => Signature::new(&[I64], &[]),
+        LibCall::SecurityCookie => Signature::default(),
     }
 }
 
@@ -113,6 +123,7 @@ pub fn legalize_i128(f: &Function, decls: &ModuleDecls, s: &mut LegalizeScratch)
     }
     let mut l = Legalizer { old: f, decls, new: Function::new(f.name.clone(), f.sig.clone()), map: std::mem::take(&mut s.map) };
     l.new.aarch64_fp16 = f.aarch64_fp16;
+    l.new.stack_protector = f.stack_protector;
     let r = l.run();
     s.map = std::mem::take(&mut l.map);
     r.map(|()| Some(l.new)).map_err(|e| CodegenError::Unsupported(format!("{}: {e}", f.name)))

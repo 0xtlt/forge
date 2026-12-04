@@ -90,6 +90,9 @@ pub struct LowerCtx {
     pub outgoing_align: u32,
     pub has_calls: bool,
     pub has_stack_addr: bool,
+    /// A volatile store was lowered to `StoreImm`: the emitter must leave
+    /// the width and order of this function's immediate stores alone.
+    pub volatile_imm_store: bool,
     /// Call to lower as a tail call (its block's `return` was skipped).
     pub tail_call: Option<Inst>,
     /// Invoking call of the block being lowered: its result moves are
@@ -98,6 +101,9 @@ pub struct LowerCtx {
     /// Scratch stack slots of the lowering `(size, align)`, numbered after
     /// the function's own slots.
     pub extra_slots: Vec<(u32, u32)>,
+    /// The stack-protector canary slot (`forge_codegen::stack_protect`):
+    /// the frame layout puts it above every other slot.
+    pub canary_slot: Option<u32>,
     // scratch
     cur: Vec<MInst>,
     rev: Vec<MInst>,
@@ -284,6 +290,7 @@ impl<'a> Lower<'a> {
         c.extra_slots.clear();
         c.outgoing_size = 0;
         c.outgoing_align = 16;
+        c.volatile_imm_store = false;
         c.has_calls = false;
         c.tail_call = None;
         c.invoke_call = None;
@@ -1554,7 +1561,10 @@ impl<'a> Lower<'a> {
     /// unwind into its caller's landing pads and is not `noreturn`.
     fn never_returns(&self, inst: Inst, before_unreachable: bool) -> bool {
         match *self.f.inst(inst) {
-            InstData::Call { callee, .. } => self.decls.func(callee).noreturn || (before_unreachable && self.decls.unreachable_traps),
+            InstData::Call { callee, .. } => {
+                forge_codegen::legalize::func_id_libcall(callee).map_or_else(|| self.decls.func(callee).noreturn, |lc| lc.noreturn())
+                    || (before_unreachable && self.decls.unreachable_traps)
+            }
             InstData::CallIndirect { .. } => before_unreachable && self.decls.unreachable_traps,
             _ => false,
         }

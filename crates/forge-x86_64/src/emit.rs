@@ -23,7 +23,7 @@
 
 use forge_codegen::{Literal, append_literals, intern_literal};
 use forge_codegen::regalloc::{
-    INST_IS_MOVE as INST_IS_MOVE_FLAG, INST_REUSE_HINT as INST_REUSE_HINT_FLAG, INST_UNWINDS as INST_UNWINDS_FLAG, NO_CLOBBER as NO_CLOBBER_ID,
+    INST_IS_MOVE as INST_IS_MOVE_FLAG, INST_REUSE_COMMUTES as INST_REUSE_COMMUTES_FLAG, INST_REUSE_HINT as INST_REUSE_HINT_FLAG, INST_UNWINDS as INST_UNWINDS_FLAG, NO_CLOBBER as NO_CLOBBER_ID,
 };
 use forge_codegen::{
     CodegenError, CompiledFunction, Loc, Operand, OperandKind, PReg, RaFunc, RaOutput, Reg, RegAllocator, RegClass, RegEnv, Reloc,
@@ -236,6 +236,9 @@ struct Emitter<'a> {
     /// Code offset that nothing falls through to: the end of a `jmp`,
     /// `ret`, `ud2`, jump table or call that does not return.
     dead_end: u32,
+    /// The register of the `setcc` emitted next was zeroed before the
+    /// comparison it reads (see [`setcc_zero_first`]).
+    setcc_zeroed: bool,
 }
 
 /// Shortest epilogue (bytes, `ret` included) kept in one copy: the returns
@@ -491,6 +494,7 @@ fn emit_once(
         epilogue_len: 0,
         cold: false,
         dead_end: NONE,
+        setcc_zeroed: false,
     };
     emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks, &ec.scratch_bool)?;
     Ok((em.num_insts, std::mem::take(&mut em.call_sites), em.br_ord))
@@ -862,6 +866,9 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
             }
         }
     }
+    if !lc.volatile_imm_store && peepholes() {
+        any |= merge_zero_stores(lc, &infos, dead);
+    }
     lc.call_infos = infos;
     if !any {
         return;
@@ -880,6 +887,137 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
     }
     lc.insts.truncate(w);
     forge_codegen::lines::compact_locs(&mut lc.inst_locs, dead, w);
+}
+
+/// `FORGE_X86_NO_PEEPHOLE=1` turns off [`merge_zero_stores`] and the zeroed
+/// `setcc` destination (see [`setcc_zero_first`]).
+fn peepholes() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("FORGE_X86_NO_PEEPHOLE").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// An addressing mode without its displacement, and the displacement.
+/// Register bases must be virtual: a physical one may be rewritten by an
+/// instruction that does not name it as an operand.
+fn split_amode(m: AMode) -> Option<(AMode, i64)> {
+    match m {
+        AMode::Base { base, disp } => base.is_virtual().then_some((AMode::Base { base, disp: 0 }, disp.into())),
+        AMode::Index { base, index, shift, disp } => {
+            (base.is_virtual() && index.is_virtual()).then_some((AMode::Index { base, index, shift, disp: 0 }, disp.into()))
+        }
+        AMode::Slot { slot, off } => Some((AMode::Slot { slot, off: 0 }, off.into())),
+        AMode::OutArg { off } => Some((AMode::OutArg { off: 0 }, off.into())),
+        AMode::InArg { off } => Some((AMode::InArg { off: 0 }, off.into())),
+    }
+}
+
+/// A store writes eight zero bytes at `base + disp`. Returns the store of
+/// eight zero bytes right below or above it that it can join: the next one
+/// in `after` (the instructions that follow it) reached through
+/// instructions that neither read nor write memory nor redefine the
+/// address registers, and through stores to bytes surely apart from its
+/// own. Only immediate stores and the stores of `zeros` (the vector
+/// registers this pass made) are such stores: a `Store` of another
+/// register may be an atomic one, which must stay after every plain store
+/// that precedes it.
+fn zero_partner(insts: &[MInst], dead: &[bool], infos: &[CallInfo], zeros: u32, after: std::ops::Range<usize>, base: AMode, disp: i64) -> Option<usize> {
+    let apart = |m: AMode, size: i64| match split_amode(m) {
+        Some((b, d)) if b == base => d + size <= disp || disp + 8 <= d,
+        Some((AMode::Slot { .. }, _)) => matches!(base, AMode::Slot { .. }),
+        _ => false,
+    };
+    for j in after {
+        if dead[j] {
+            continue;
+        }
+        let mut mi = insts[j];
+        match mi {
+            MInst::StoreImm { sz: Sz::Q, imm: 0, mem }
+                if split_amode(mem).is_some_and(|(b, d)| b == base && (d == disp + 8 || d + 8 == disp)) =>
+            {
+                return Some(j);
+            }
+            MInst::StoreImm { sz, mem, .. } if apart(mem, sz.bytes().into()) => {}
+            MInst::Store { op: StoreOp::V128, rs, mem } if rs.as_vreg().is_some_and(|v| v.0 >= zeros) && apart(mem, 16) => {}
+            MInst::Store { op: StoreOp::F64, rs, mem } if rs.as_vreg().is_some_and(|v| v.0 >= zeros) && apart(mem, 8) => {}
+            MInst::Store { op: StoreOp::F32, rs, mem } if rs.as_vreg().is_some_and(|v| v.0 >= zeros) && apart(mem, 4) => {}
+            _ if is_pure_def(&mi) => {
+                let mut redefines = false;
+                mi.visit_operands(infos, &mut |r, k| {
+                    redefines |= k != OperandKind::Use
+                        && match base {
+                            AMode::Base { base, .. } => *r == base,
+                            AMode::Index { base, index, .. } => *r == base || *r == index,
+                            _ => false,
+                        };
+                });
+                if redefines {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Two stores of eight zero bytes to adjacent addresses become one store
+/// of a zeroed vector register (`mov qword [rsp + 32], 0` twice is 18
+/// bytes; `xorps xmm0, xmm0; movups [rsp + 32], xmm0` is 8). The first
+/// store moves down to the second (see [`zero_partner`] for what it may
+/// pass). The register serves the following pairs of the block up to the
+/// next call, and its low half the lone zero stores of four or eight bytes
+/// (`movsd` / `movss`, two or three bytes shorter than the immediate).
+///
+/// Not when the function has a volatile immediate store (the caller
+/// checks): its width and its order with the others are observable.
+fn merge_zero_stores(lc: &mut LowerCtx, infos: &[CallInfo], dead: &mut [bool]) -> bool {
+    const WINDOW: usize = 16;
+    let zeros = lc.vreg_class.len() as u32;
+    let mut any = false;
+    for bi in 0..lc.mblocks.len() {
+        let (start, end) = (lc.mblocks[bi].start as usize, lc.mblocks[bi].end as usize);
+        let mut zero: Option<Reg> = None;
+        for i in start..end {
+            if dead[i] {
+                continue;
+            }
+            let mi = lc.insts[i];
+            if mi.clobbers(infos).is_some() {
+                zero = None;
+                continue;
+            }
+            let MInst::StoreImm { sz, imm: 0, mem } = mi else { continue };
+            let partner = (sz == Sz::Q)
+                .then(|| split_amode(mem))
+                .flatten()
+                .and_then(|(base, disp)| Some((zero_partner(&lc.insts, dead, infos, zeros, i + 1..end.min(i + 1 + WINDOW), base, disp)?, disp)));
+            if let Some((j, disp)) = partner {
+                let MInst::StoreImm { mem: other, .. } = lc.insts[j] else { unreachable!() };
+                let low = if split_amode(other).is_some_and(|(_, d)| d < disp) { other } else { mem };
+                let rs = match zero {
+                    Some(z) => {
+                        dead[i] = true;
+                        any = true;
+                        z
+                    }
+                    None => {
+                        let z = Reg::vreg(forge_codegen::VReg(lc.vreg_class.len() as u32));
+                        lc.vreg_class.push(RegClass::Vector);
+                        lc.insts[i] = MInst::VConst { rd: z, bits: [0, 0] };
+                        zero = Some(z);
+                        z
+                    }
+                };
+                lc.insts[j] = MInst::Store { op: StoreOp::V128, rs, mem: low };
+            } else if let Some(rs) = zero
+                && matches!(sz, Sz::Q | Sz::L)
+            {
+                lc.insts[i] = MInst::Store { op: if sz == Sz::Q { StoreOp::F64 } else { StoreOp::F32 }, rs, mem };
+            }
+        }
+    }
+    any
 }
 
 fn term_succs(mi: &MInst, jt: &[u32], out: &mut smallvec::SmallVec<[u32; 4]>) {
@@ -942,7 +1080,7 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
             let flags = if mi.is_move() {
                 INST_IS_MOVE_FLAG
             } else if mi.wants_reuse() {
-                INST_REUSE_HINT_FLAG
+                if mi.reuse_commutes() { INST_REUSE_HINT_FLAG | INST_REUSE_COMMUTES_FLAG } else { INST_REUSE_HINT_FLAG }
             } else if matches!(mi, MInst::Invoke { .. }) {
                 INST_UNWINDS_FLAG
             } else {
@@ -1082,9 +1220,14 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
         u += 1;
         items.push((c, 8 * (u - start) as u32, 8, It::Spill(start, u)));
     }
+    // The stack-protector canary is placed above everything else (below).
+    let canary = lc.canary_slot.map(|c| c as usize);
     for (i, &(size, align)) in slots.iter().enumerate() {
-        items.push((scount[i], size, align.max(1), It::Slot(i)));
+        if Some(i) != canary {
+            items.push((scount[i], size, align.max(1), It::Slot(i)));
+        }
     }
+    let canary_bytes = if canary.is_some() { 8 } else { 0 };
     let max_align = slots.iter().map(|s| s.1.max(1)).fold(lc.outgoing_align, u32::max);
     let realign = if max_align > 16 { max_align } else { 0 };
     // 0: bottom window, 1: middle, 2: top window.
@@ -1096,9 +1239,9 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
         // The top window loses the callee-saved pushes and the padding
         // that aligns the frame (as estimated from the sizes; alignment
         // gaps may push the last items out).
-        let est = items.iter().fold(outgoing, |o, it| align_up(o, it.2) + it.1);
+        let est = align_up(items.iter().fold(outgoing, |o, it| align_up(o, it.2) + it.1), 8) + canary_bytes;
         let pad = align_up(est, 16) - est + if saved.len() % 2 == 1 { 8 } else { 0 };
-        let mut top_cap: i64 = if realign == 0 { 128 - 8 * saved.len() as i64 - pad as i64 } else { 0 };
+        let mut top_cap: i64 = if realign == 0 { 128 - 8 * saved.len() as i64 - pad as i64 - canary_bytes as i64 } else { 0 };
         let mut bot_cap: i64 = 128 - outgoing as i64;
         for i in order {
             let sz = align_up(items[i].1, items[i].2) as i64;
@@ -1135,6 +1278,14 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
             It::Slot(sl) => ec.slot_off[sl] = off,
         }
         off += size;
+    }
+    if let Some(c) = canary {
+        // Highest slot, right below the callee-saved pushes, the saved rbp
+        // and the return address: a buffer overflowing upward reaches it
+        // first.
+        off = align_up(off, 8);
+        ec.slot_off[c] = off;
+        off = off.checked_add(8).ok_or_else(|| CodegenError::Abi("stack frame too large".into()))?;
     }
     let needs_frame = lc.has_calls || off > 0 || !saved.is_empty();
     // After `push rbp` the stack is 16-byte aligned; keep it so below the
@@ -1273,6 +1424,41 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
     }
 }
 
+/// `cmp; setcc r8; movzx r32, r8` as `xor r32, r32; cmp; setcc r8`, one or
+/// two bytes shorter, and the result no longer waits for the register's
+/// previous value. `first` is the comparison and `next` the instruction
+/// right after it, with no allocator edit between them. Returns the
+/// hardware number of the register to zero before `first`.
+///
+/// * `first` only writes the flags, and all of them: nothing after it
+///   reads a flag from before it, so the `xor` may change them.
+/// * `first` does not read the register. Its previous value is then dead:
+///   `setcc` overwrites it, and without an edit nothing else reads it in
+///   between.
+fn setcc_zero_first(mut first: MInst, next: MInst, infos: &[CallInfo]) -> Option<u8> {
+    if !peepholes() {
+        return None;
+    }
+    let MInst::Setcc { rd, .. } = next else { return None };
+    if !matches!(
+        first,
+        MInst::Cmp { .. }
+            | MInst::CmpImm { .. }
+            | MInst::CmpMem { .. }
+            | MInst::CmpMemImm { .. }
+            | MInst::Test { .. }
+            | MInst::TestImm { .. }
+            | MInst::TestMem { .. }
+            | MInst::TestMemImm { .. }
+            | MInst::FCmp { .. }
+    ) {
+        return None;
+    }
+    let mut read = false;
+    first.visit_operands(infos, &mut |r, _| read |= *r == rd);
+    (!read).then(|| hw(rd.to_preg()))
+}
+
 fn emit_body(
     em: &mut Emitter<'_>,
     lc: &LowerCtx,
@@ -1362,6 +1548,13 @@ fn emit_body(
                 em.num_insts += 1;
                 packed = em.avx2(mi, packed, more);
             } else {
+                if i + 1 < mb.end
+                    && edits.get(ek).is_none_or(|e| e.gap != i + 1)
+                    && let Some(d) = setcc_zero_first(mi, lc.insts[i as usize + 1], &lc.call_infos)
+                {
+                    em.grp1_rr(6, Sz::L, d, d);
+                    em.setcc_zeroed = true;
+                }
                 em.emit_inst(&mi, next, forward, &lc.jt_targets, flags_live)?;
                 if em.frame.win64 && matches!(mi, MInst::Call { .. } | MInst::CallInd { .. }) {
                     // The Windows unwinder classifies a caller by its return PC.
@@ -2020,7 +2213,8 @@ impl Emitter<'_> {
     }
     fn vconst(&mut self, rd: u8, bits: [u64; 2]) {
         if bits == [0, 0] {
-            self.sse(sse::PXOR, rd, rd);
+            // One byte shorter than `pxor`, and a zeroing idiom like it.
+            self.sse(sse::XORPS, rd, rd);
         } else if bits == [u64::MAX, u64::MAX] {
             self.sse(sse::PCMPEQD, rd, rd);
         } else {
@@ -2338,6 +2532,13 @@ impl Emitter<'_> {
             MInst::Load { op, rd, mem } => {
                 self.load_reg(op, h(rd), self.amode(mem));
             }
+            MInst::LoadFs { rd, disp } => {
+                // fs: REX.W 8B /r with a SIB of no base and no index: an
+                // absolute disp32 in the fs segment.
+                let d = h(rd);
+                self.code.extend_from_slice(&[0x64, 0x48 | (d >> 3) << 2, 0x8B, (d & 7) << 3 | 4, 0x25]);
+                self.code.extend_from_slice(&disp.to_le_bytes());
+            }
             MInst::LoadSymbol { op, rd, target, offset } => {
                 let at = self.load_reg(op, h(rd), Mem::rip());
                 self.reloc(at, RelocKind::X86PcRel32, target, i64::from(offset));
@@ -2370,7 +2571,9 @@ impl Emitter<'_> {
                     }
                     _ => self.setcc(cc, d),
                 }
-                enc::rr(self.code, 0, false, 0x0FB6, d, d, 2);
+                if !std::mem::take(&mut self.setcc_zeroed) {
+                    enc::rr(self.code, 0, false, 0x0FB6, d, d, 2);
+                }
             }
             MInst::Cmov { sz, cc, rd, rn, rm } => {
                 let sz = if sz == Sz::Q { Sz::Q } else { Sz::L };
@@ -3195,6 +3398,7 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
         epilogue_len: 0,
         cold: false,
         dead_end: NONE,
+        setcc_zeroed: false,
     };
     em.emit_inst(mi, 0, &[0, 1, 2, 3], &[], flags_live)?;
     Ok(code)
@@ -3298,6 +3502,157 @@ mod tests {
             }
             let clobbered = [alu, set(Cc::FEq), test, set(Cc::E)];
             assert_eq!(optimize(&clobbered, &[]), clobbered);
+        }
+    }
+
+    /// `machine_dce` on one block, with `volatile` as the lowering's flag.
+    fn stores(insts: &[MInst], volatile: bool) -> Vec<MInst> {
+        let mut lc = LowerCtx::default();
+        lc.insts.extend_from_slice(insts);
+        lc.vreg_class.resize(4, RegClass::Int);
+        lc.call_infos.push(CallInfo::default());
+        lc.mblocks.push(MBlock { end: insts.len() as u32, ..MBlock::default() });
+        lc.volatile_imm_store = volatile;
+        machine_dce(&mut lc, &mut Vec::new(), &mut Vec::new(), &mut Vec::new());
+        assert_eq!(lc.mblocks[0].end as usize, lc.insts.len());
+        lc.insts
+    }
+
+    #[test]
+    fn zero_store_pairs_merge_only_across_what_cannot_observe_them() {
+        let base = Reg::vreg(VReg(0));
+        let other = Reg::vreg(VReg(1));
+        let at = |disp| AMode::Base { base, disp };
+        let zero = |disp| MInst::StoreImm { sz: Sz::Q, imm: 0, mem: at(disp) };
+        // The register the pass makes: the first vreg after the lowering's.
+        let z = Reg::vreg(VReg(4));
+        let vconst = MInst::VConst { rd: z, bits: [0, 0] };
+        let wide = |disp| MInst::Store { op: StoreOp::V128, rs: z, mem: at(disp) };
+        // Both orders; the merged store is at the lower address, in the
+        // place of the second one.
+        assert_eq!(stores(&[zero(8), zero(16)], false), [vconst, wide(8)]);
+        assert_eq!(stores(&[zero(16), zero(8)], false), [vconst, wide(8)]);
+        // Later pairs reuse the register; then lone stores of 8 and 4 bytes.
+        let lone4 = MInst::StoreImm { sz: Sz::L, imm: 0, mem: at(100) };
+        assert_eq!(
+            stores(&[zero(0), zero(8), zero(32), zero(24), zero(64), lone4], false),
+            [
+                vconst,
+                wide(0),
+                wide(24),
+                MInst::Store { op: StoreOp::F64, rs: z, mem: at(64) },
+                MInst::Store { op: StoreOp::F32, rs: z, mem: at(100) },
+            ]
+        );
+        // Without a pair nothing changes: lone stores, a gap, narrow or
+        // non-zero stores, a physical base (an instruction may rewrite it
+        // without naming it).
+        let narrow = |disp| MInst::StoreImm { sz: Sz::L, imm: 0, mem: at(disp) };
+        let one = |disp| MInst::StoreImm { sz: Sz::Q, imm: 1, mem: at(disp) };
+        let phys = |disp| MInst::StoreImm { sz: Sz::Q, imm: 0, mem: AMode::Base { base: rr(RDI), disp } };
+        for code in [vec![zero(8)], vec![zero(8), zero(24)], vec![narrow(8), narrow(12)], vec![one(8), one(16)], vec![phys(8), phys(16)], vec![zero(8), lone4]] {
+            assert_eq!(stores(&code, false), code);
+        }
+        // A volatile immediate store in the function: nothing changes.
+        assert_eq!(stores(&[zero(8), zero(16)], true), [zero(8), zero(16)]);
+        // What the first store may pass: pure definitions of other
+        // registers, immediate stores to other bytes of the same base.
+        let def = |rd| MInst::MovImm { sz: Sz::Q, rd, value: 3 };
+        let used = MInst::Store { op: StoreOp::Q64, rs: other, mem: AMode::Base { base: rr(RSI), disp: 0 } };
+        assert_eq!(stores(&[zero(8), def(other), zero(16), used], false), [vconst, def(other), wide(8), used]);
+        assert_eq!(stores(&[zero(8), one(32), zero(16)], false), [vconst, one(32), wide(8)]);
+        // (With the register at hand, the narrow zero stores use it too.)
+        let low4 = |disp| MInst::Store { op: StoreOp::F32, rs: z, mem: at(disp) };
+        assert_eq!(stores(&[zero(8), narrow(4), narrow(16), zero(0)], false), [vconst, low4(4), low4(16), wide(0)]);
+        // What it may not pass.
+        let load = |mem| MInst::Load { op: LoadOp::Q64, rd: other, mem };
+        let reg_store = |mem| MInst::Store { op: StoreOp::Q64, rs: other, mem };
+        let elsewhere = AMode::Base { base: other, disp: 64 };
+        let slot = AMode::Slot { slot: 0, off: 0 };
+        for barrier in [
+            // Its own bytes, written or read.
+            narrow(12),
+            MInst::StoreImm { sz: Sz::B, imm: 0, mem: at(15) },
+            load(at(8)),
+            // Memory that may be the same: another register, a stack slot.
+            MInst::StoreImm { sz: Sz::Q, imm: 0, mem: elsewhere },
+            MInst::StoreImm { sz: Sz::Q, imm: 0, mem: slot },
+            load(elsewhere),
+            // A store of a register may be an atomic one (it publishes the
+            // plain stores before it), even to other bytes of the base.
+            reg_store(at(64)),
+            reg_store(elsewhere),
+            // The address changes; anything may happen in a call; flags
+            // and arithmetic are not looked into.
+            def(base),
+            MInst::CallInd { rn: other, info: 0 },
+            MInst::Mfence,
+            MInst::CmpImm { sz: Sz::Q, rn: other, imm: 1 },
+        ] {
+            let code = [def(other), zero(8), barrier, zero(16), used];
+            assert_eq!(stores(&code, false), code, "{barrier:?}");
+        }
+        // Stack slots: another slot is apart, the same bytes are not.
+        let on_slot = |slot, off| MInst::StoreImm { sz: Sz::Q, imm: 0, mem: AMode::Slot { slot, off } };
+        let slot_store = |op, slot| MInst::Store { op, rs: z, mem: AMode::Slot { slot, off: 0 } };
+        let got = stores(&[on_slot(0, 0), on_slot(1, 0), on_slot(0, 8)], false);
+        assert_eq!(got, [vconst, slot_store(StoreOp::F64, 1), slot_store(StoreOp::V128, 0)]);
+        let code = [on_slot(0, 0), MInst::StoreImm { sz: Sz::L, imm: 0, mem: AMode::Slot { slot: 0, off: 4 } }, on_slot(0, 8)];
+        assert_eq!(stores(&code, false), code);
+        // The register does not outlive a call, nor the window of the search.
+        let call = MInst::CallInd { rn: other, info: 0 };
+        assert_eq!(stores(&[def(other), zero(0), zero(8), call, zero(64)], false), [def(other), vconst, wide(0), call, zero(64)]);
+        let mut far = vec![zero(8)];
+        far.extend((0..20).map(|k| one(64 + 8 * k)));
+        far.push(zero(16));
+        assert_eq!(stores(&far, false), far);
+    }
+
+    #[test]
+    fn setcc_is_zeroed_first_only_when_the_compare_leaves_its_register_alone() {
+        let infos = [CallInfo::default()];
+        let set = |cc, rd| MInst::Setcc { cc, rd: rr(rd) };
+        let mem = |base| AMode::Base { base: rr(base), disp: 8 };
+        let index = AMode::Index { base: rr(RDI), index: rr(RAX), shift: 3, disp: 0 };
+        // Every pure comparison, with the result in a register it does
+        // not read.
+        for first in [
+            MInst::Cmp { sz: Sz::Q, rn: rr(RDI), rm: rr(RSI) },
+            MInst::CmpImm { sz: Sz::L, rn: rr(RDI), imm: 7 },
+            MInst::CmpMem { sz: Sz::Q, rn: rr(RSI), mem: mem(RDI) },
+            MInst::CmpMemImm { sz: Sz::B, mem: mem(RDI), imm: 1 },
+            MInst::Test { sz: Sz::Q, rn: rr(RDI), rm: rr(RDI) },
+            MInst::TestImm { sz: Sz::L, rn: rr(RSI), imm: 8 },
+            MInst::TestMem { sz: Sz::Q, rn: rr(RSI), mem: mem(RDI) },
+            MInst::TestMemImm { sz: Sz::B, mem: mem(RDI), imm: 1 },
+            MInst::FCmp { sz: FSz::D, rn: rr(PReg(16)), rm: rr(PReg(17)) },
+        ] {
+            assert_eq!(setcc_zero_first(first, set(Cc::B, RAX), &infos), Some(0), "{first:?}");
+            assert_eq!(setcc_zero_first(first, set(Cc::FEq, RDX), &infos), Some(2), "{first:?}");
+            // Not before another instruction than the `setcc`.
+            assert_eq!(setcc_zero_first(first, MInst::Mov { rd: rr(RAX), rm: rr(RDX) }, &infos), None);
+        }
+        // The comparison reads the register: as an operand, a base, an index.
+        for first in [
+            MInst::Cmp { sz: Sz::Q, rn: rr(RAX), rm: rr(RSI) },
+            MInst::Cmp { sz: Sz::Q, rn: rr(RSI), rm: rr(RAX) },
+            MInst::CmpImm { sz: Sz::L, rn: rr(RAX), imm: 7 },
+            MInst::Test { sz: Sz::Q, rn: rr(RAX), rm: rr(RAX) },
+            MInst::CmpMem { sz: Sz::Q, rn: rr(RSI), mem: mem(RAX) },
+            MInst::CmpMemImm { sz: Sz::B, mem: index, imm: 1 },
+            MInst::TestMemImm { sz: Sz::B, mem: mem(RAX), imm: 1 },
+        ] {
+            assert_eq!(setcc_zero_first(first, set(Cc::E, RAX), &infos), None, "{first:?}");
+        }
+        // Instructions that keep some flags, read them, or write a register.
+        for first in [
+            MInst::Bt { sz: Sz::Q, rn: rr(RDI), rm: rr(RSI) },
+            MInst::Alu { op: AluOp::Sub, sz: Sz::Q, flags: true, rd: rr(RDI), rn: rr(RDI), rm: rr(RSI) },
+            MInst::Load { op: LoadOp::Q64, rd: rr(RDI), mem: mem(RSI) },
+            set(Cc::A, RCX),
+            MInst::CallInd { rn: rr(RDI), info: 0 },
+        ] {
+            assert_eq!(setcc_zero_first(first, set(Cc::B, RAX), &infos), None, "{first:?}");
         }
     }
 
