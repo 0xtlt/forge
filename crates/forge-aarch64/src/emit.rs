@@ -158,7 +158,7 @@ pub struct EmitCtx {
     /// (offset of the call, landing pad label, catch) per unwind edge.
     call_sites: Vec<(u32, u32, bool)>,
     /// (offset of the call, packed source location): line-table rows.
-    lines: Vec<(u32, u32)>,
+    lines: Vec<(u32, u64)>,
     /// Windows ARM64 epilogue offsets. The extent includes the final branch.
     win_epilogues: Vec<u32>,
     win_epilogue_words: usize,
@@ -271,8 +271,12 @@ impl IntConstants {
 struct Emitter<'a> {
     insts: &'a [MInst],
     infos: &'a [CallInfo],
-    call_locs: &'a [u32],
-    lines: &'a mut Vec<(u32, u32)>,
+    call_locs: &'a [u64],
+    /// Source location of each instruction (empty without debug info),
+    /// and the location of the line-table row in effect.
+    inst_locs: &'a [u64],
+    cur_row: u64,
+    lines: &'a mut Vec<(u32, u64)>,
     win_epilogues: &'a mut Vec<u32>,
     remat_def: &'a [u32],
     arg_only: &'a [bool],
@@ -465,7 +469,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             ec.scratch_bool.push(yes);
         }
         if any_sched {
-            sched::schedule(&mut lc.insts, &lc.mblocks, &ec.scratch_bool, &ec.dce_uses, &lc.vreg_class, &mut ec.sched);
+            let locs = if lc.inst_locs.len() == lc.insts.len() { &mut lc.inst_locs[..] } else { &mut [] };
+            sched::schedule(&mut lc.insts, locs, &lc.mblocks, &ec.scratch_bool, &ec.dce_uses, &lc.vreg_class, &mut ec.sched);
         }
     }
     build_ra_func(lc, ec)?;
@@ -546,6 +551,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             insts: &lc.insts,
             infos: &lc.call_infos,
             call_locs: &lc.call_locs,
+            inst_locs: if lc.inst_locs.len() == lc.insts.len() { &lc.inst_locs } else { &[] },
+            cur_row: 0,
             lines: &mut ec.lines,
             win_epilogues: &mut ec.win_epilogues,
             remat_def: &ec.remat_def,
@@ -2366,7 +2373,7 @@ fn fuse_ccmp_guards(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
             c.0 = map(c.0);
         }
     }
-    ec.lines.retain(|l| state.get(l.0 as usize / 4) != Some(&DROP));
+    // (The row of a dropped word is the row of the word after it.)
     for l in ec.lines.iter_mut() {
         l.0 = map(l.0);
     }
@@ -2926,6 +2933,7 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>) {
         mb.end = w;
     }
     lc.insts.truncate(w as usize);
+    forge_codegen::lines::compact_locs(&mut lc.inst_locs, dead, w as usize);
 }
 
 fn term_succs(mi: &MInst, jt: &[u32], out: &mut smallvec::SmallVec<[u32; 4]>) {
@@ -3099,7 +3107,14 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
         }
     }
     let align_of = |i: usize| f.slots[i].align.max(store_align[i]).max(if vector_slots.contains(i) { 16 } else { 1 });
+    // The stack-protector canary goes above all the other slots (placed
+    // last, below).
+    let canary = lc.canary_slot.map(|c| c as usize);
     for (i, s) in f.slots.iter().enumerate() {
+        if Some(i) == canary {
+            ec.slot_off.push(0);
+            continue;
+        }
         let a = align_of(i);
         max_align = max_align.max(a);
         let at = (off as u64).next_multiple_of(a as u64);
@@ -3145,6 +3160,9 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
                 weight[slot as usize] += if op == StoreOp::Q128 { 2 } else { 1 };
             }
         }
+        if let Some(c) = canary {
+            weight[c] = 0;
+        }
         if weight.iter().any(|&w| w != 0) {
             let mut hot: Vec<u32> = (0..f.slots.len() as u32).filter(|&i| weight[i as usize] != 0).collect();
             hot.sort_by_key(|&i| {
@@ -3172,7 +3190,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
                 k += 1;
             }
             for i in 0..f.slots.len() as u32 {
-                if weight[i as usize] == 0 {
+                if weight[i as usize] == 0 && Some(i as usize) != canary {
                     place(i, &mut cand);
                 }
             }
@@ -3184,6 +3202,17 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
                 off = cand as u32;
             }
         }
+    }
+    if let Some(c) = canary {
+        // Highest slot, right below the callee-saved registers and the
+        // frame record: a buffer overflowing upward reaches it first.
+        let at = (off as u64).next_multiple_of(8);
+        let end = at + 8;
+        if end > FRAME_MAX {
+            return too_big();
+        }
+        ec.slot_off[c] = at as u32;
+        off = end as u32;
     }
     if !fits(off as u64) {
         return too_big();
@@ -3890,6 +3919,10 @@ fn emit_body(
     in_const.resize(lc.num_mblock_ids as usize, IntConstants::default());
     let mut seen_preds = vec![0u32; lc.num_mblock_ids as usize];
     prev_targets.clear();
+    // The source location of each instruction: none without debug info,
+    // and then nothing is looked up per instruction.
+    let inst_locs = em.inst_locs;
+    let dbg = !inst_locs.is_empty();
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         let inherits = pos > 0 && npreds[mb.id as usize] == 1 && prev_targets.contains(&mb.id) && !pads[mb.id as usize];
@@ -3944,13 +3977,19 @@ fn emit_body(
                         .is_some_and(|&l| l != NONE)));
         em.block_cold.push((em.code.len() as u32, u8::from(em.cold) | (u8::from(in_loop) << 1)));
         em.bound[mb.id as usize] = em.code.len() as u32;
-        // A line-table row where the block starts (the entry block keeps
-        // the function's line up to its first call: the prologue).
-        if let Some(&loc) = lc.block_locs.get(mb.id as usize)
-            && loc != 0
-            && !em.code.is_empty()
-        {
-            em.lines.push((em.code.len() as u32, loc));
+        // A line-table row where the block starts, whatever the row
+        // before it is (code moves after emission, block by block): the
+        // block's location, or the first one of its instructions. (The
+        // prologue keeps the function's line.)
+        if dbg || !lc.block_locs.is_empty() {
+            em.cur_row = 0;
+            let loc = match lc.block_locs.get(mb.id as usize) {
+                Some(&loc) if loc != 0 => loc,
+                _ => inst_locs.get(mb.start as usize..mb.end as usize).and_then(|l| l.iter().copied().find(|&l| l != 0)).unwrap_or(0),
+            };
+            if !em.code.is_empty() {
+                em.row(loc);
+            }
         }
         let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
         let all_preds_seen = mb.id != entry_id
@@ -3981,6 +4020,10 @@ fn emit_body(
         let mut fwd: smallvec::SmallVec<[(PReg, u32); 4]> = smallvec::SmallVec::new();
         for i in mb.start..mb.end {
             em.at = i;
+            // A line-table row where the source location changes.
+            if dbg {
+                em.row(inst_locs[i as usize]);
+            }
             while ek < edits.len() && edits[ek].gap < i {
                 ek += 1;
             }
@@ -4945,12 +4988,17 @@ impl Emitter<'_> {
     /// A line-table row at the call being emitted.
     #[inline]
     fn line_row(&mut self, info: u32) {
-        if let Some(&loc) = self.call_locs.get(info as usize)
-            && loc != 0
-        {
-            let at = self.pos();
-            self.lines.push((at, loc));
+        if let Some(&loc) = self.call_locs.get(info as usize) {
+            self.row(loc);
         }
+    }
+
+    /// A line-table row for the code that follows, unless `loc` (none: 0)
+    /// is already in effect.
+    #[inline]
+    fn row(&mut self, loc: u64) {
+        let at = self.code.len() as u32;
+        forge_codegen::lines::line_row(self.lines, &mut self.cur_row, at, loc);
     }
 
     #[inline]
@@ -6830,6 +6878,8 @@ mod post_alloc_tests {
             insts: &lc.insts,
             infos: &lc.call_infos,
             call_locs: &lc.call_locs,
+            inst_locs: &lc.inst_locs,
+            cur_row: 0,
             lines: &mut lines,
             win_epilogues: &mut win_epilogues,
             remat_def,

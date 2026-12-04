@@ -347,7 +347,7 @@ block0(v0: i64):
 fn debug_info_round_trip_and_merge() {
     let unit = |dir: &str, f: &str, files: &[&str], file: u32| {
         let dfiles: String = files.iter().map(|n| format!("dfile \"{n}\"\n")).collect();
-        let (l1, l2) = (pack_loc(file, 7), pack_loc(file, 9));
+        let (l1, l2) = (format!("{file} 7 5"), format!("{file} 9 0"));
         format!(
             "debug \"forge\" \"{f}\" \"{dir}\"\n{dfiles}dfunc @{f} \"m::{f}\" {file} 6\ndfunc @dead_{f} \"m::dead\" 0 1\n\
              decl @dead_{f}(i64) -> i64 import\n\n\
@@ -358,7 +358,7 @@ fn debug_info_round_trip_and_merge() {
     let a = parse_module(&ta).unwrap();
     assert_eq!(module_to_string(&a), ta);
     let f = a.body(a.decls.func_by_name("f").unwrap()).unwrap();
-    assert_eq!(f.locs.iter().map(|&l| unpack_loc(l)).collect::<Vec<_>>(), [(1, 7), (1, 7), (1, 9)]);
+    assert_eq!(f.locs.iter().map(|&l| unpack_loc(l)).collect::<Vec<_>>(), [(1, 7, 5), (1, 7, 5), (1, 9, 0)]);
     let b = parse_module(&unit("/b", "g", &["src/lib.rs", "/abs/x.rs"], 1)).unwrap();
     let c = parse_module(&unit("/a", "h", &["src/lib.rs"], 0)).unwrap();
     let m = crate::merge_modules(vec![a, b, c]);
@@ -372,9 +372,9 @@ fn debug_info_round_trip_and_merge() {
         let df = d.funcs.iter().find(|x| x.func == id).unwrap();
         (df.file, df.line, m.body(id).unwrap().locs.iter().map(|&l| unpack_loc(l)).collect::<Vec<_>>())
     };
-    assert_eq!(lines("f"), (0, 6, vec![(0, 7), (0, 7), (0, 9)]));
-    assert_eq!(lines("g"), (1, 6, vec![(1, 7), (1, 7), (1, 9)]));
-    assert_eq!(lines("h"), (0, 6, vec![(0, 7), (0, 7), (0, 9)]));
+    assert_eq!(lines("f"), (0, 6, vec![(0, 7, 5), (0, 7, 5), (0, 9, 0)]));
+    assert_eq!(lines("g"), (1, 6, vec![(1, 7, 5), (1, 7, 5), (1, 9, 0)]));
+    assert_eq!(lines("h"), (0, 6, vec![(0, 7, 5), (0, 7, 5), (0, 9, 0)]));
     assert_eq!(d.funcs.len(), 3);
     // Without debug info nothing is printed.
     assert!(!module_to_string(&parse_module(SAMPLE).unwrap()).contains("\n  loc "));
@@ -440,6 +440,31 @@ fn composite_parameter_layout_survives_text_serialization() {
     assert_eq!(crate::print::sig_to_string(&module.decls.funcs[0].sig), text);
 }
 
+/// Text written before columns: `loc` and one number, the file index (14
+/// bits) and the line (18 bits). It is the same file and line today.
+#[test]
+fn legacy_text_locations_are_converted() {
+    let old = |file: u32, line: u32| file << 18 | line;
+    let src = format!(
+        "debug \"forge\" \"unit\" \"/src\"\ndfile \"a.rs\"\ndfile \"b.rs\"\ndfunc @f \"m::f\" 1 6\n\n\
+         func @f(i64) -> i64 export {{\nblock0(v0: i64):\n  loc {}\n  v1 = iconst.i64 1\n  loc {}\n  v2 = iadd v0, v1\n  loc 0\n  v3 = iadd v2, v1\n  loc {}\n  return v3\n}}\n",
+        old(1, 7), old(0, 200_000), old(16_383, 262_143),
+    );
+    let m = parse_module(&src).unwrap();
+    let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+    assert_eq!(f.locs.iter().map(|&l| unpack_loc(l)).collect::<Vec<_>>(), [(1, 7, 0), (0, 200_000, 0), (0, 0, 0), (16_383, 262_143, 0)]);
+    assert_eq!(legacy_loc(old(1, 7)), pack_loc(1, 7, 0));
+    // It is written with columns, and read back unchanged.
+    let text = module_to_string(&m);
+    assert!(text.contains("\n  loc 1 7 0\n") && text.contains("\n  loc 0 200000 0\n") && text.contains("\n  loc 0\n"), "{text}");
+    let again = parse_module(&text).unwrap();
+    assert_eq!(again.body(again.decls.func_by_name("f").unwrap()).unwrap().locs, f.locs);
+    // No location of either format.
+    for bad in ["loc 4294967296", "loc 268435456 1 1", "loc 1 16777216 1", "loc 1 1 4096", "loc 1 1"] {
+        assert!(parse_module(&src.replacen(&format!("loc {}", old(1, 7)), bad, 1)).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn rejects_mixed_pointer_widths_when_merging_and_decoding() {
     let source = "func @f() export {\nblock0:\n  return\n}\n";
@@ -469,4 +494,36 @@ fn wire_function_decl_rejects_reserved_flag() {
     assert!(crate::wire::read_func_decl(&mut crate::wire::Reader::new(&bytes)).is_ok());
     *bytes.last_mut().unwrap() |= 0x40;
     assert!(crate::wire::read_func_decl(&mut crate::wire::Reader::new(&bytes)).is_err());
+}
+
+#[test]
+fn stack_protector_mode_roundtrips_through_text_and_wire() {
+    use crate::StackProtector;
+    for mode in StackProtector::ALL {
+        let attr = if mode == StackProtector::None { String::new() } else { format!("  stack_protector {}\n", mode.name()) };
+        let src = format!("func @f() -> i64 export {{\n{attr}  ss0 = slot 16 align 1\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}}\n");
+        let m = parse_module(&src).unwrap();
+        crate::verify::verify_module(&m).unwrap();
+        assert_eq!(m.bodies[0].as_ref().unwrap().stack_protector, mode);
+        // Text.
+        let text = crate::print::module_to_string(&m);
+        assert_eq!(text.contains("stack_protector"), mode != StackProtector::None, "{text}");
+        let again = parse_module(&text).unwrap();
+        assert_eq!(again.bodies[0].as_ref().unwrap().stack_protector, mode);
+        // Wire (`forge-lto 4`).
+        let payload = crate::sidecar::encode_wire_module(&m).unwrap();
+        let decoded = crate::sidecar::decode_wire_module(&payload).unwrap();
+        assert_eq!(decoded.bodies[0].as_ref().unwrap().stack_protector, mode);
+        // Function encoding only: the mode lives in bits 5-6 of the flags.
+        let f = m.bodies[0].as_ref().unwrap();
+        let mut bytes = Vec::new();
+        crate::wire::write_function(&mut crate::wire::Writer::new(&mut bytes), f, false);
+        let (g, _) = crate::wire::read_function(&mut crate::wire::Reader::new(&bytes), Some((f.name.clone(), f.sig.clone()))).unwrap();
+        assert_eq!(g.stack_protector, mode);
+        // The mode does not touch bit 7 (`LOCS_COLUMNS`, set only with
+        // locations, and this body has none).
+        assert_eq!(bytes[0] & crate::wire::LOCS_COLUMNS, 0);
+        assert_eq!((bytes[0] >> 5) & 0x03, mode.bits());
+    }
+    assert!(parse_module("func @f() export {\n  stack_protector sometimes\nblock0:\n  return\n}\n").is_err());
 }

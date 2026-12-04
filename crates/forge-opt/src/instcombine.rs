@@ -133,6 +133,9 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
     let mut has_bor64 = false;
     let mut has_rem = false;
     let mut has_non_entry_int_param = false;
+    let has_call_indirect = std::cell::Cell::new(false);
+    // A symbol's address is passed to a block parameter.
+    let has_symbol_edge = std::cell::Cell::new(false);
 
     let scan_uses = |f: &Function,
                      sc: &mut CombineScratch,
@@ -150,6 +153,15 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
             ($v:expr) => {{
                 let v = if resolved { $v } else { f.resolve($v) };
                 sc.uses[v.index()] += 1;
+            }};
+        }
+        macro_rules! bump_edge {
+            ($v:expr) => {{
+                let v = if resolved { $v } else { f.resolve($v) };
+                sc.uses[v.index()] += 1;
+                if check_pre && !has_symbol_edge.get() && matches!(f.value_inst_data(v), Some(InstData::SymbolAddr { .. })) {
+                    has_symbol_edge.set(true);
+                }
             }};
         }
         for &b in &f.layout {
@@ -213,18 +225,42 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                             sc.memcmp_calls.push((f.first_result(i), i, true));
                         }
                     }
+                    InstData::CallIndirect { callee, args, .. } => {
+                        has_call_indirect.set(true);
+                        bump!(callee);
+                        for &v in f.list(args) {
+                            bump!(v);
+                        }
+                    }
                     InstData::Jump { dest } => {
                         for &v in f.list(dest.args) {
-                            bump!(v);
+                            bump_edge!(v);
                         }
                     }
                     InstData::Brif { cond, then_dest, else_dest } => {
                         bump!(cond);
                         for &v in f.list(then_dest.args) {
-                            bump!(v);
+                            bump_edge!(v);
                         }
                         for &v in f.list(else_dest.args) {
-                            bump!(v);
+                            bump_edge!(v);
+                        }
+                    }
+                    InstData::Switch { arg, table } => {
+                        bump!(arg);
+                        let t = &f.switches[table.index()];
+                        for dest in t.cases.iter().map(|(_, dest)| dest).chain([&t.default]) {
+                            for &v in f.list(dest.args) {
+                                bump_edge!(v);
+                            }
+                        }
+                    }
+                    InstData::Invoke { normal, unwind, .. } => {
+                        for &v in f.list(normal.args) {
+                            bump_edge!(v);
+                        }
+                        for &v in f.list(unwind.args) {
+                            bump_edge!(v);
                         }
                     }
                     InstData::Return { args } => {
@@ -249,6 +285,11 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         pre_changed = true;
     }
     if has_non_entry_int_param && fold_ord_params(f) {
+        pre_changed = true;
+    }
+    // A vtable or a callee known through a join: only looked for where an
+    // indirect call is left, or a join may be given one address.
+    if (has_call_indirect.get() || has_symbol_edge.get()) && crate::options().devirt && crate::devirt::run(f, decls) {
         pre_changed = true;
     }
     if pre_changed {
@@ -1273,36 +1314,11 @@ fn expand_memop(c: &mut Cx, kind: MemOpKind, dst: Value, src: Value, len: u64) -
 fn fold_const_load(c: &mut Cx, ty: Type, addr: Value, offset: i32) -> Option<Value> {
     let (base, off) = crate::alias::decompose(c.f, addr, offset as i64);
     let crate::alias::Base::Sym(Symbol::Data(d)) = base else { return None };
-    let dd = c.decls.datas.get(d.index())?;
-    if dd.kind != DataKind::ReadOnly || matches!(dd.linkage, Linkage::Import | Linkage::Weak) {
-        return None;
+    match crate::devirt::read_slot(c.decls, c.f.ptr_32, d, off, ty)? {
+        crate::devirt::Slot::Addr(sym, offset) => Some(c.ins(InstData::SymbolAddr { sym, offset }, ty)),
+        crate::devirt::Slot::Bits(bits) if ty == Type::V128 => (bits == 0 || bits == u128::MAX).then(|| c.vkonst(bits)),
+        crate::devirt::Slot::Bits(bits) => c.konst(ty, bits),
     }
-    let size = ty.bytes() as i64;
-    if off < 0 || off + size > dd.bytes.len() as i64 {
-        return None;
-    }
-    let ptr_ty = c.f.ptr_ty();
-    let ptr_size = ptr_ty.bytes() as i64;
-    for r in &dd.relocs {
-        let ro = r.offset as i64;
-        if ro < off + size && off < ro + ptr_size {
-            if ro == off && ty == ptr_ty {
-                if c.f.ptr_32 && matches!(r.target, Symbol::Func(_)) && r.addend != 0 {
-                    return None;
-                }
-                let offset = i32::try_from(r.addend).ok()?;
-                return Some(c.ins(InstData::SymbolAddr { sym: r.target, offset }, ptr_ty));
-            }
-            return None;
-        }
-    }
-    let mut buf = [0u8; 16];
-    buf[..size as usize].copy_from_slice(&dd.bytes[off as usize..(off + size) as usize]);
-    let bits = u128::from_le_bytes(buf);
-    if ty == Type::V128 {
-        return (bits == 0 || bits == u128::MAX).then(|| c.vkonst(bits));
-    }
-    c.konst(ty, bits)
 }
 
 /// A switch can consume the guard or the unguarded value directly when

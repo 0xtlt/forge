@@ -110,8 +110,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::sha256::{self, Sha256};
 use crate::store::{self, Manifest, Method, Output, Store};
 
-#[cfg(not(all(windows, target_arch = "x86_64", any(target_env = "gnu", target_env = "msvc"))))]
+#[cfg(not(any(
+    all(windows, target_arch = "x86_64", any(target_env = "gnu", target_env = "msvc")),
+    all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")),
+)))]
 pub const HOST_TARGET: &str = "aarch64-apple-darwin";
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
+pub const HOST_TARGET: &str = "aarch64-unknown-linux-gnu";
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+pub const HOST_TARGET: &str = "x86_64-unknown-linux-gnu";
 #[cfg(all(windows, target_arch = "x86_64", target_env = "gnu"))]
 pub const HOST_TARGET: &str = "x86_64-pc-windows-gnu";
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
@@ -152,6 +159,20 @@ pub(super) fn is_wasm32(target: &str) -> bool {
 
 pub(super) fn allows_forge_unwind(target: &str, panic_abort: bool, force_unwind: bool) -> bool {
     panic_abort || (!is_wasm32(target) && (target != WINDOWS_MSVC || force_unwind))
+}
+
+/// Hosts the Forge plugin runs on: rustc for that machine loads it.
+/// Apple Arm64 and glibc Linux (Arm64, x64) natively; x64 Windows behind
+/// `FORGE_EXPERIMENTAL_WINDOWS=1`.
+pub const NATIVE_HOSTS: &[&str] = &["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"];
+
+/// Can the plugin be loaded by a rustc whose host is `host`?
+pub fn host_supported(host: &str) -> bool {
+    NATIVE_HOSTS.contains(&host) || is_experimental_windows(host)
+}
+
+pub fn is_linux_gnu_host(host: &str) -> bool {
+    matches!(host, "aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu")
 }
 
 pub fn supported_target(target: &str) -> bool {
@@ -933,6 +954,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
     const NOT: &[&str] =
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
           "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE",
+          "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND",
           // Where `forge timings` collects events: what is built does not depend on it.
           crate::timings::ENV];
     (EXACT.contains(&name) || APPLE_TOOL_ENV.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))) && !NOT.contains(&name)
@@ -2467,7 +2489,7 @@ fn note_host_failure(ctx: &Ctx, inv: &Invocation, own_marker: Option<&Path>, exi
         // rustc's own crash handler prints the stack, with the name of
         // each image cut at 35 characters: the proc-macros on it, or, when
         // nothing says which was running, all it could load.
-        let image = |r: &HostRecord| format!("{}.dylib", r.lib).chars().take(35).collect::<String>();
+        let image = |r: &HostRecord| format!("{}.{}", r.lib, std::env::consts::DLL_EXTENSION).chars().take(35).collect::<String>();
         let on_stack: Vec<HostRecord> = reach.iter().filter(|r| text.contains(&image(r))).cloned().collect();
         let why = format!("was loaded by a rustc that {}, twice, before macro expansion was over (compiling `{}`)", how_it_died(exit), inv.crate_name);
         ("crash".into(), if on_stack.is_empty() { reach.clone() } else { on_stack }, why)
@@ -4403,7 +4425,10 @@ mod tests {
             f.cmdline().replace("--crate-name foo", "--crate-name both")
         );
         let both = parse_invocation(&both).unwrap();
-        let trace = "error: rustc interrupted by SIGSEGV, printing backtrace\n2   libthree-1.dylib   0x00000001111f283c _RNvCs_5three4segv + 76\n";
+        let trace = format!(
+            "error: rustc interrupted by SIGSEGV, printing backtrace\n2   libthree-1.{}   0x00000001111f283c _RNvCs_5three4segv + 76\n",
+            std::env::consts::DLL_EXTENSION
+        );
         assert!(note_host_failure(&f.ctx, &both, None, Exit { code: None, signal: Some(11) }, trace.as_bytes(), before));
         assert!(marked(&f, &three) && !marked(&f, &two));
 

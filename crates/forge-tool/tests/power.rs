@@ -209,7 +209,8 @@ echo $$ >> "$LOG.cargo"
     let another = || assert!(f.forge(&["build", "--no-store"], &env).status().unwrap().success());
     let dir = builds();
     assert_eq!(dir.len(), 1);
-    let kill = |pid: &str| assert!(Command::new("kill").args(["-9", pid]).status().unwrap().success());
+    // The shell's `kill`: a slim Linux image has no `/bin/kill`.
+    let kill = |pid: &str| assert!(Command::new("sh").args(["-c", &format!("kill -9 {pid}")]).status().unwrap().success());
     // The front-end: nobody cleans up. Cargo and the wrapper go on.
     hung.kill().unwrap();
     hung.wait().unwrap();

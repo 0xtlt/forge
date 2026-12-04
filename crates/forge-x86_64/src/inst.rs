@@ -477,6 +477,9 @@ pub enum MInst {
     Ext { signed: bool, from: Sz, to: Sz, rd: Reg, rn: Reg },
     Load { op: LoadOp, rd: Reg, mem: AMode },
     LoadSymbol { op: LoadOp, rd: Reg, target: RelocTarget, offset: i32 },
+    /// `mov rd, qword ptr fs:[disp]` (the stack-protector guard of the
+    /// Linux thread control block).
+    LoadFs { rd: Reg, disp: i32 },
     Store { op: StoreOp, rs: Reg, mem: AMode },
     StoreImm { sz: Sz, imm: i32, mem: AMode },
     /// rd = cc ? 1 : 0 (zero-extended to 32 bits)
@@ -500,7 +503,7 @@ pub enum MInst {
     VMov { rd: Reg, rn: Reg },
     /// Scalar float constant (literal pool; `xorps` for +0).
     FConst { sz: FSz, rd: Reg, bits: u64 },
-    /// 128-bit constant (literal pool; `pxor` / `pcmpeqd` for 0 / all ones).
+    /// 128-bit constant (literal pool; `xorps` / `pcmpeqd` for 0 / all ones).
     VConst { rd: Reg, bits: [u64; 2] },
     /// Destructive SSE op: rd = rn op rm.
     VAlu { op: SseOp, comm: bool, rd: Reg, rn: Reg, rm: Reg },
@@ -631,6 +634,7 @@ impl MInst {
             | MInst::FConst { rd, .. }
             | MInst::VConst { rd, .. }
             | MInst::LoadSymbol { rd, .. }
+            | MInst::LoadFs { rd, .. }
             | MInst::SymbolAddr { rd, .. }
             | MInst::StackAddr { rd, .. } => v(rd, Def),
             MInst::Alu { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } => {
@@ -818,6 +822,18 @@ impl MInst {
         )
     }
 
+    /// With [`MInst::wants_reuse`]: `rd` may take `rm`'s register as well
+    /// as `rn`'s, because the emitter then swaps the inputs (`op rd, rn`).
+    pub fn reuse_commutes(&self) -> bool {
+        match self {
+            MInst::Alu { op, .. } => op.commutes(),
+            MInst::VAlu { comm, .. } => *comm,
+            // `cmov` inverts its condition when `rd` holds `rn`.
+            MInst::Cmov { cc, .. } => !matches!(cc, Cc::FEq | Cc::FNe),
+            _ => false,
+        }
+    }
+
     pub fn clobbers(&self, infos: &[CallInfo]) -> Option<PRegSet> {
         match self {
             MInst::Call { info, .. } | MInst::RawCall { info, .. } | MInst::CallInd { info, .. } | MInst::TlsAddr { info, .. } => {
@@ -854,6 +870,7 @@ impl MInst {
                 | MInst::Lea { .. }
                 | MInst::Ext { .. }
                 | MInst::LoadSymbol { .. }
+                | MInst::LoadFs { .. }
                 | MInst::LoadTable { .. }
                 | MInst::Load { .. }
                 | MInst::Store { .. }
