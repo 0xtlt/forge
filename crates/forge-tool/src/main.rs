@@ -41,6 +41,8 @@ mod dist;
 mod docker;
 mod doctor;
 mod front;
+#[cfg(test)]
+mod fuzz;
 mod install;
 #[cfg(unix)]
 mod native_cache;

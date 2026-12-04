@@ -253,6 +253,14 @@ struct Emitter<'a> {
 /// every return (a jump saves little, and costs a taken branch).
 const SHARED_EPILOGUE_MIN: u32 = 8;
 
+/// Stack-probe interval: the smallest guard page (4 KiB) on every target.
+const STACK_PROBE_PAGE: u32 = 4096;
+/// Bytes a prologue may leave between rsp and the last touched address.
+/// The next `call` (or `push`) touches the stack again within a page.
+const STACK_PROBE_MAX_UNPROBED: u32 = 1024;
+/// Largest frame: rsp/rbp displacements are i32.
+const X86_FRAME_MAX: u64 = 0x7fff_0000;
+
 type R<T> = Result<T, CodegenError>;
 
 fn err<T>(s: impl Into<String>) -> R<T> {
@@ -1254,6 +1262,17 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
     let canary_bytes = if canary.is_some() { 8 } else { 0 };
     let max_align = slots.iter().map(|s| s.1.max(1)).fold(lc.outgoing_align, u32::max);
     let realign = if max_align > 16 { max_align } else { 0 };
+    let too_big = || CodegenError::Abi(format!("stack frame of `{}` exceeds 2 GiB", f.name));
+    let raw_sum = items.iter().try_fold(outgoing as u64, |o, &(_, size, align, _)| {
+        if u64::from(align) > X86_FRAME_MAX {
+            return None;
+        }
+        let next = o.checked_add(u64::from(size))?;
+        (next <= X86_FRAME_MAX).then_some(next)
+    });
+    if raw_sum.is_none_or(|t| t + canary_bytes as u64 + 8 * saved.len() as u64 + u64::from(realign) > X86_FRAME_MAX) {
+        return Err(too_big());
+    }
     // 0: bottom window, 1: middle, 2: top window.
     let mut place = vec![1u8; items.len()];
     if !env_flag_frame_order() {
@@ -1263,12 +1282,13 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
         // The top window loses the callee-saved pushes and the padding
         // that aligns the frame (as estimated from the sizes; alignment
         // gaps may push the last items out).
-        let est = align_up(items.iter().fold(outgoing, |o, it| align_up(o, it.2) + it.1), 8) + canary_bytes;
-        let pad = align_up(est, 16) - est + if saved.len() % 2 == 1 { 8 } else { 0 };
+        let align_up_u64 = |v: u64, a: u64| v.div_ceil(a) * a;
+        let est = align_up_u64(items.iter().fold(outgoing as u64, |o, it| align_up_u64(o, it.2 as u64) + it.1 as u64), 8) + canary_bytes as u64;
+        let pad = align_up_u64(est, 16) - est + if saved.len() % 2 == 1 { 8 } else { 0 };
         let mut top_cap: i64 = if realign == 0 { 128 - 8 * saved.len() as i64 - pad as i64 - canary_bytes as i64 } else { 0 };
         let mut bot_cap: i64 = 128 - outgoing as i64;
         for i in order {
-            let sz = align_up(items[i].1, items[i].2) as i64;
+            let sz = align_up_u64(items[i].1 as u64, items[i].2 as u64) as i64;
             if sz <= top_cap {
                 top_cap -= sz;
                 place[i] = 2;
@@ -1289,6 +1309,17 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
     let mut spill_off = vec![0u32; nunits];
     ec.slot_off.clear();
     ec.slot_off.resize(slots.len(), 0);
+    // Every rsp/rbp-relative access takes an i32 displacement: a frame past
+    // 2 GiB (or one whose layout overflows u32) is refused instead of
+    // wrapping into a frame smaller than its slots.
+    let total = seq.iter().try_fold(outgoing as u64, |o, &i| {
+        let (_, size, align, _) = items[i];
+        let end = (o.div_ceil(align as u64) * align as u64) + size as u64;
+        (end <= X86_FRAME_MAX).then_some(end)
+    });
+    if total.is_none_or(|t| t + 8 + 16 + 8 * saved.len() as u64 + u64::from(realign) > X86_FRAME_MAX) {
+        return Err(too_big());
+    }
     let mut off = outgoing;
     for i in seq {
         let (_, size, align, ref it) = items[i];
@@ -1944,30 +1975,64 @@ impl Emitter<'_> {
             self.push(hw(p));
         }
         let mut n = fr.locals;
-        if n >= 4096 {
-            // Probe the stack page by page (guard page).
-            let pages = n / 4096;
+        // Stack-clash protection: rsp never moves more than a page below
+        // the last address touched, so a large frame cannot jump over the
+        // guard page into another mapping. The `push`es above and every
+        // `call` touch the stack; the probes keep at most
+        // `STACK_PROBE_MAX_UNPROBED` bytes untouched when the prologue ends.
+        if n >= STACK_PROBE_PAGE {
+            let pages = n / STACK_PROBE_PAGE;
             if pages <= 4 {
                 for _ in 0..pages {
-                    self.grp1_ri(5, Sz::Q, RSPH, 4096);
-                    enc::rm(self.code, 0, false, 0x85, RSPH, Mem::base(RSPH, 0), false);
+                    self.grp1_ri(5, Sz::Q, RSPH, STACK_PROBE_PAGE as i32);
+                    self.probe_rsp();
                 }
             } else {
                 self.mov_ri(R11H, pages as u64);
                 let top = self.code.len();
-                self.grp1_ri(5, Sz::Q, RSPH, 4096);
-                enc::rm(self.code, 0, false, 0x85, RSPH, Mem::base(RSPH, 0), false);
+                self.grp1_ri(5, Sz::Q, RSPH, STACK_PROBE_PAGE as i32);
+                self.probe_rsp();
                 self.grp1_ri(5, Sz::L, R11H, 1);
                 self.jcc8_back(Cc::Ne, top);
             }
-            n -= pages * 4096;
+            n -= pages * STACK_PROBE_PAGE;
         }
         if n > 0 {
             self.grp1_ri(5, Sz::Q, RSPH, n as i32);
         }
-        if fr.realign > 0 {
-            self.grp1_ri(4, Sz::Q, RSPH, -(fr.realign as i32));
+        // Realigning drops rsp by up to `realign - 16` more bytes.
+        let slack = fr.realign.saturating_sub(16);
+        if n > 0 && n + slack > STACK_PROBE_MAX_UNPROBED {
+            self.probe_rsp();
+            n = 0;
         }
+        if fr.realign > 0 {
+            if fr.realign > STACK_PROBE_PAGE {
+                // mov r11, rsp ; and rsp, -align ; then touch every page
+                // from the old rsp down to the new one:
+                // top: sub r11, 4096 ; cmp r11, rsp ; cmovbe r11, rsp
+                //      test [r11], r11 ; cmp r11, rsp ; jne top
+                self.mov_rr(Sz::Q, R11H, RSPH);
+                self.grp1_ri(4, Sz::Q, RSPH, -(fr.realign as i32));
+                let top = self.code.len();
+                self.grp1_ri(5, Sz::Q, R11H, STACK_PROBE_PAGE as i32);
+                self.grp1_rr(7, Sz::Q, R11H, RSPH);
+                self.cmov(Sz::Q, Cc::Be, R11H, RSPH);
+                enc::rm(self.code, 0, true, 0x85, R11H, Mem::base(R11H, 0), false);
+                self.grp1_rr(7, Sz::Q, R11H, RSPH);
+                self.jcc8_back(Cc::Ne, top);
+            } else {
+                self.grp1_ri(4, Sz::Q, RSPH, -(fr.realign as i32));
+                if n + slack > STACK_PROBE_MAX_UNPROBED {
+                    self.probe_rsp();
+                }
+            }
+        }
+    }
+
+    /// `test [rsp], esp`: touches the page at rsp (a guard page faults).
+    fn probe_rsp(&mut self) {
+        enc::rm(self.code, 0, false, 0x85, RSPH, Mem::base(RSPH, 0), false);
     }
 
     /// Encode unwind operations at the end of the instructions they describe.

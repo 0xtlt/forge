@@ -266,19 +266,44 @@ fn join(dir: &str, rel: &str) -> String {
 
 /// One path component against one glob component: `*`, `?`, `[abc]`,
 /// `[a-z]`, `[!a-z]` (or `[^a-z]`), the rest literal (as Cargo's `glob`).
+/// Every token but `*` takes exactly one byte, so retrying from the last
+/// `*` is enough: O(pattern x name) steps and no recursion, whatever a
+/// crafted manifest asks for (`*a*a*a*a*b` used to backtrack
+/// exponentially).
 fn wildcard(pattern: &[u8], name: &[u8]) -> bool {
-    match (pattern.first(), name.first()) {
-        (None, None) => true,
-        (Some(b'*'), _) => wildcard(&pattern[1..], name) || (!name.is_empty() && wildcard(pattern, &name[1..])),
-        (Some(b'?'), Some(_)) => wildcard(&pattern[1..], &name[1..]),
-        (Some(b'['), Some(&n)) => match class(&pattern[1..], n) {
-            Some((true, rest)) => wildcard(rest, &name[1..]),
-            Some((false, _)) => false,
-            // An unclosed `[` is a literal.
-            None => n == b'[' && wildcard(&pattern[1..], &name[1..]),
-        },
-        (Some(p), Some(n)) if p == n => wildcard(&pattern[1..], &name[1..]),
-        _ => false,
+    let (mut p, mut n) = (0, 0);
+    // Where to resume after the last `*`: the pattern after it, and the
+    // name position it has consumed up to.
+    let mut star: Option<(usize, usize)> = None;
+    loop {
+        let next = match pattern.get(p) {
+            None if n == name.len() => return true,
+            None => None,
+            Some(b'*') => {
+                p += 1;
+                star = Some((p, n));
+                continue;
+            }
+            Some(b'?') => (n < name.len()).then_some(p + 1),
+            Some(b'[') => name.get(n).and_then(|&c| match class(&pattern[p + 1..], c) {
+                Some((true, rest)) => Some(pattern.len() - rest.len()),
+                Some((false, _)) => None,
+                // An unclosed `[` is a literal.
+                None => (c == b'[').then_some(p + 1),
+            }),
+            Some(&c) => (name.get(n) == Some(&c)).then_some(p + 1),
+        };
+        match (next, star) {
+            (Some(np), _) => {
+                p = np;
+                n += 1;
+            }
+            (None, Some((sp, sn))) if sn < name.len() => {
+                star = Some((sp, sn + 1));
+                (p, n) = (sp, sn + 1);
+            }
+            _ => return false,
+        }
     }
 }
 
@@ -313,12 +338,30 @@ fn is_glob(s: &str) -> bool {
 }
 
 /// A `/`-separated path against a `/`-separated glob, component by
-/// component; a `**` component matches any number of directories.
+/// component; a `**` component matches any number of directories. Same
+/// last-star retry as [`wildcard`], one level up.
 fn glob_match(pattern: &[&str], path: &[&str]) -> bool {
-    match pattern.split_first() {
-        None => path.is_empty(),
-        Some((&"**", rest)) => (0..=path.len()).any(|skip| glob_match(rest, &path[skip..])),
-        Some((p, rest)) => path.split_first().is_some_and(|(n, tail)| wildcard(p.as_bytes(), n.as_bytes()) && glob_match(rest, tail)),
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    loop {
+        let matched = match pattern.get(p) {
+            None if n == path.len() => return true,
+            None => false,
+            Some(&"**") => {
+                p += 1;
+                star = Some((p, n));
+                continue;
+            }
+            Some(part) => path.get(n).is_some_and(|c| wildcard(part.as_bytes(), c.as_bytes())),
+        };
+        match star {
+            _ if matched => (p, n) = (p + 1, n + 1),
+            Some((sp, sn)) if sn < path.len() => {
+                star = Some((sp, sn + 1));
+                (p, n) = (sp, sn + 1);
+            }
+            _ => return false,
+        }
     }
 }
 
@@ -2234,5 +2277,61 @@ mod tests {
         assert!(docker_build_args(&s(&["/nonexistent-forge-dir"]), |_| String::new()).unwrap_err().contains("forge docker init"));
         assert_eq!(image_name("My_Crate!"), "my_crate");
         assert_eq!(image_name("--"), "app");
+    }
+
+    /// The recursive matcher `wildcard` replaced: the reference for short
+    /// inputs.
+    fn wildcard_reference(pattern: &[u8], name: &[u8]) -> bool {
+        match (pattern.first(), name.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => wildcard_reference(&pattern[1..], name) || (!name.is_empty() && wildcard_reference(pattern, &name[1..])),
+            (Some(b'?'), Some(_)) => wildcard_reference(&pattern[1..], &name[1..]),
+            (Some(b'['), Some(&n)) => match class(&pattern[1..], n) {
+                Some((true, rest)) => wildcard_reference(rest, &name[1..]),
+                Some((false, _)) => false,
+                None => n == b'[' && wildcard_reference(&pattern[1..], &name[1..]),
+            },
+            (Some(p), Some(n)) if p == n => wildcard_reference(&pattern[1..], &name[1..]),
+            _ => false,
+        }
+    }
+
+    fn glob_reference(pattern: &[&str], path: &[&str]) -> bool {
+        match pattern.split_first() {
+            None => path.is_empty(),
+            Some((&"**", rest)) => (0..=path.len()).any(|skip| glob_reference(rest, &path[skip..])),
+            Some((p, rest)) => path.split_first().is_some_and(|(n, tail)| wildcard_reference(p.as_bytes(), n.as_bytes()) && glob_reference(rest, tail)),
+        }
+    }
+
+    #[test]
+    fn globs_match_like_the_recursive_matcher() {
+        let mut rng = crate::fuzz::Rng::new(0x610b);
+        let alphabet = b"ab*?[]!^-/";
+        let word = |rng: &mut crate::fuzz::Rng, n: usize, from: &[u8]| -> String { (0..rng.below(n)).map(|_| from[rng.below(from.len())] as char).collect() };
+        for _ in 0..20_000 * crate::fuzz::scale() {
+            let p = word(&mut rng, 9, alphabet);
+            let n = word(&mut rng, 7, b"ab[]-");
+            assert_eq!(wildcard(p.as_bytes(), n.as_bytes()), wildcard_reference(p.as_bytes(), n.as_bytes()), "{p:?} {n:?}");
+            let gp = word(&mut rng, 12, b"a*/");
+            let gn = word(&mut rng, 10, b"ab/");
+            let gp = gp.replace("**", "/**/");
+            let (gp, gn) = (components(&gp), components(&gn));
+            assert_eq!(glob_match(&gp, &gn), glob_reference(&gp, &gn), "{gp:?} {gn:?}");
+        }
+    }
+
+    #[test]
+    fn adversarial_globs_finish_quickly() {
+        // Exponential for the old recursive matcher; also one recursion
+        // level per byte or component.
+        let name = "a".repeat(10_000);
+        let pattern = "*a".repeat(5_000) + "b";
+        assert!(!wildcard(pattern.as_bytes(), name.as_bytes()));
+        assert!(wildcard(&b"*".repeat(1 << 20), b"x"));
+        let comps: Vec<&str> = std::iter::repeat_n("a", 10_000).collect();
+        let mut pat: Vec<&str> = std::iter::repeat_n("**", 5_000).collect();
+        pat.push("b");
+        assert!(!glob_match(&pat, &comps));
     }
 }

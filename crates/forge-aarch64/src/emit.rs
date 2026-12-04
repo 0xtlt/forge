@@ -409,6 +409,19 @@ fn keeps_address_regs(w: u32, scratch: u32, base: u32) -> bool {
 /// of the epilogue is a taken branch on the return path. Every return after
 /// the first branches to the epilogue when it has at least this many
 /// instructions, `ret` included.
+/// Stack-probe interval: the smallest guard page (4 KiB) on every target.
+const STACK_PROBE_PAGE: u32 = 4096;
+/// Bytes a prologue may leave between sp and the last touched address.
+const STACK_PROBE_MAX_UNPROBED: u32 = 1024;
+/// `str xzr, [sp]`: touches the page at sp (a guard page faults).
+const STR_XZR_SP: u32 = 0xf900_03ff;
+/// `ldr xzr, [sp]`: non-destructive page probe (safe even if sp == saved x29).
+const LDR_XZR_SP: u32 = 0xf940_03ff;
+/// `cmp x16, x17` (`subs xzr, x16, x17`).
+const CMP_X16_X17: u32 = 0xeb11_021f;
+/// `csel x16, x16, x17, hi`.
+const CSEL_X16_X16_X17_HI: u32 = 0x9a91_8210;
+
 const SHARED_EPILOGUE_MIN: u32 = 5;
 /// A return in a cold block branches to the epilogue emitted first when it
 /// has at least this many instructions (`ldp x29, x30` and `ret`: the `b`
@@ -5063,40 +5076,70 @@ impl Emitter<'_> {
                 self.put(enc_ldp_stp(false, false, 2, reg, reg + 1, 29, (16 + 8 * reg) as i32));
             }
         }
-        let l = fr.locals;
+        // Stack-clash protection (the inline form of `___chkstk_darwin` /
+        // `-fstack-clash-protection`): sp never moves more than a page below
+        // the last address touched, so a large frame cannot jump over the
+        // guard page into another mapping. The `stp` above writes at the new
+        // sp; the probes leave at most `STACK_PROBE_MAX_UNPROBED` bytes
+        // untouched below it, so the next callee's `stp` (at most 16 + 160 +
+        // 64 bytes further down) stays within a page of a touched address.
+        // Pages are 4 KiB here even on Darwin (16 KiB pages): the smaller
+        // interval is sound for both.
+        let mut l = fr.locals;
         if l > 0 {
             // `sub sp, sp, #imm12` only reaches 4095: exactly 4096 takes the
             // page path (it used to encode as `sub sp, sp, #0`).
-            if l >= 4096 {
-                // Probe every page so the guard page is never skipped.
-                let pages = l / 4096;
+            if l >= STACK_PROBE_PAGE {
+                let pages = l / STACK_PROBE_PAGE;
                 if pages <= 8 {
                     for _ in 0..pages {
                         self.put(enc_alu_imm12(AluOp::Sub, Size::X, 31, 31, 1, true));
-                        self.put(enc_ldst_uimm(ldst_base_store(StoreOp::X64), 31, 31, 0));
+                        self.put(STR_XZR_SP);
                     }
                 } else {
                     materialize_const(17, pages as u64, Size::X, |w| self.put(w));
                     let top = self.pos();
                     self.put(enc_alu_imm12(AluOp::Sub, Size::X, 31, 31, 1, true));
-                    self.put(enc_ldst_uimm(ldst_base_store(StoreOp::X64), 31, 31, 0));
+                    self.put(STR_XZR_SP);
                     self.put(enc_alu_imm12(AluOp::Subs, Size::X, 17, 17, 1, false));
                     let off = top as i64 - self.pos() as i64;
                     self.put(enc_bcond(Cond::Ne, off));
                 }
-                let rem = l % 4096;
-                if rem > 0 {
-                    self.put(enc_alu_imm12(AluOp::Sub, Size::X, 31, 31, rem as u16, false));
-                }
-            } else {
+                l %= STACK_PROBE_PAGE;
+            }
+            if l > 0 {
                 self.put(enc_alu_imm12(AluOp::Sub, Size::X, 31, 31, l as u16, false));
             }
+        }
+        // Realigning drops sp by up to `realign - 16` more bytes.
+        let slack = fr.realign.saturating_sub(16);
+        if l > 0 && l + slack > STACK_PROBE_MAX_UNPROBED {
+            self.put(STR_XZR_SP);
+            l = 0;
         }
         if fr.realign > 0 {
             // mov x16, sp ; and sp, x16, #-align
             self.put(enc_alu_imm12(AluOp::Add, Size::X, 16, 31, 0, false));
             let bits = logical_imm(!(fr.realign as u64 - 1), 64).unwrap();
             self.put(enc_logic_imm(AluOp::And, Size::X, 31, 16, bits));
+            if fr.realign > STACK_PROBE_PAGE {
+                // Touch every page from the old sp (x16) down to the new one
+                // with a non-destructive load (if locals == 0 and sp was
+                // already aligned, sp still points at the saved frame record):
+                //   mov x17, sp
+                //   top: sub x16, x16, #1, lsl #12 ; cmp x16, x17
+                //        csel x16, x16, x17, hi ; ldr xzr, [x16] ; b.hi top
+                self.put(enc_alu_imm12(AluOp::Add, Size::X, 17, 31, 0, false));
+                let top = self.pos();
+                self.put(enc_alu_imm12(AluOp::Sub, Size::X, 16, 16, 1, true));
+                self.put(CMP_X16_X17);
+                self.put(CSEL_X16_X16_X17_HI);
+                self.put(enc_ldst_uimm(ldst_base_load(LoadOp::X64), 31, 16, 0));
+                let off = top as i64 - self.pos() as i64;
+                self.put(enc_bcond(Cond::Hi, off));
+            } else if l + slack > STACK_PROBE_MAX_UNPROBED {
+                self.put(LDR_XZR_SP);
+            }
         }
     }
 
