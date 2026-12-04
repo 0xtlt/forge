@@ -16,6 +16,9 @@ lz4_flex = { version = "0.14", default-features = false, features = ["std", "saf
 memchr = { version = "2", default-features = false }
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
+[dev-dependencies]
+forge-x86_64.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

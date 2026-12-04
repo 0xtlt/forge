@@ -101,9 +101,20 @@ impl TargetIsa for Aarch64Isa {
         let func = split.as_ref().unwrap_or(func);
         let legal = forge_codegen::legalize::legalize_i128(func, decls, &mut ctx.legalize)?;
         let func = legal.as_ref().unwrap_or(func);
+        // Stack protector: the canary checks are ordinary IR from here on;
+        // the guard load and the canary's place in the frame are ours.
+        let fail = if self.platform == abi::Platform::Windows {
+            forge_codegen::stack_protect::FailHandler::SecurityCheckCookie
+        } else {
+            forge_codegen::stack_protect::FailHandler::StackChkFail
+        };
+        let protected = forge_codegen::stack_protect::protect(func, fail);
+        let canary_slot = protected.as_ref().map(|(_, slot)| slot.0);
+        let func = protected.as_ref().map_or(func, |(f, _)| f);
         let mut s = ctx.take_isa_scratch::<Scratch>();
         let r = (|| {
             s.lower.ms_frame = self.platform == abi::Platform::Windows;
+            s.lower.canary_slot = canary_slot;
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, platform: self.platform, lse: self.lse, crc: self.crc, fp16: self.fp16_override.unwrap_or_else(|| func.aarch64_fp16.unwrap_or(self.fp16)), x18: self.x18, cur_block: 0 };
             l.run()?;
             emit::finish(&mut s.lower, &mut s.emit, &self.env, func, decls)

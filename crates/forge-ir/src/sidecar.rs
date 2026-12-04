@@ -226,6 +226,9 @@ pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
     if module.decls.ptr_32 || module.defined_funcs().any(|(_, f)| f.ptr_32) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 requires 64-bit pointers"));
     }
+    if module.defined_funcs().any(|(_, f)| f.stack_protector != crate::StackProtector::None) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support stack_protector"));
+    }
     let work: Vec<(FuncId, &Function)> = module.defined_funcs().collect();
     let n = work.len();
     let encode_one = |f: &Function| -> io::Result<(Vec<FuncId>, Vec<DataId>, Vec<u8>)> {
@@ -1137,6 +1140,95 @@ block0:
         let mut unframed = b"forge-lto 4 0 0 2\n".to_vec();
         unframed.extend_from_slice(&payload);
         assert!(decode_split(unframed).is_err());
+    }
+
+    /// Debug info through the compact codec: the file table, the
+    /// functions' entries and each instruction's location (file, line and
+    /// column: more than 32 bits).
+    #[test]
+    fn wire_sidecar_roundtrips_source_locations() {
+        let (a, b) = (crate::pack_loc(1, 7, 5), crate::pack_loc(70_000, 1 << 20, 4000));
+        assert!(b > u64::from(u32::MAX));
+        let src = "debug \"forge\" \"unit\" \"/src\"\ndfile \"lib.rs\"\ndfile \"other.rs\"\ndfunc @f \"m::f\" 1 6\n\n\
+             func @f(i64) -> i64 export {\nblock0(v0: i64):\n  v1 = iconst.i64 1\n  loc 1 7 5\n  v2 = iadd v0, v1\n  v3 = iadd v2, v1\n  loc 70000 1048576 4000\n  v4 = imul v3, v0\n  loc 0\n  return v4\n}\n";
+        let m = crate::parse::parse_module(src).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        assert_eq!(f.locs, [0, a, a, b]);
+        let full = decode_wire_module(&encode_wire_module(&m).unwrap()).unwrap();
+        assert_eq!(full.to_string(), m.to_string());
+        assert_eq!(full.body(full.decls.func_by_name("f").unwrap()).unwrap().locs, [0, a, a, b]);
+        assert_eq!(full.decls.debug.as_ref().unwrap().files, ["lib.rs", "other.rs"]);
+        // The same through `forge-lto 3`.
+        let full = decode_binary_module(&encode_binary_module(&m).unwrap()).unwrap();
+        assert_eq!(full.body(full.decls.func_by_name("f").unwrap()).unwrap().locs, [0, a, a, b]);
+    }
+
+    /// Bodies written before columns have 32-bit locations (file index in
+    /// 14 bits, line in 18), absolute: they are the same files and lines
+    /// today, in `forge-lto 4` and in `forge-lto 3`.
+    #[test]
+    fn sidecar_bodies_written_before_columns_keep_their_locations() {
+        let m = crate::parse::parse_module(
+            "func @f(i64) -> i64 export {\nblock0(v0: i64):\n  v1 = iconst.i64 1\n  v2 = iadd v0, v1\n  v3 = imul v2, v0\n  return v3\n}\n",
+        ).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let old: [u32; 4] = [0, 1 << 18 | 7, 1 << 18 | 7, 9000 << 18 | 200_000];
+        let now = [0, crate::pack_loc(1, 7, 0), crate::pack_loc(1, 7, 0), crate::pack_loc(9000, 200_000, 0)];
+        let mut body = m.body(id).unwrap().clone();
+        body.locs = now.to_vec();
+        let entry = |bytes: &[u8]| BinFuncEntry { id, offset: 0, len: bytes.len() as u32, func_refs: Vec::new(), data_refs: Vec::new() };
+
+        // `forge-lto 4`: the locations end the body, as many `varu32`,
+        // without the flag of the format with columns.
+        let mut bytes = Vec::new();
+        crate::wire::write_function(&mut crate::wire::Writer::new(&mut bytes), &body, false);
+        assert_eq!(bytes[0] & crate::wire::LOCS_COLUMNS, crate::wire::LOCS_COLUMNS);
+        let decode = |bytes: &[u8]| decode_wire_func(bytes, &entry(bytes), &m.decls, &mut WireDecodeScratch::default());
+        assert_eq!(decode(&bytes).unwrap().locs, now);
+        let mut tail = Vec::new();
+        let mut w = crate::wire::Writer::new(&mut tail);
+        w.len(now.len());
+        let mut prev = 0;
+        for &l in &now {
+            w.varu64(l ^ prev);
+            prev = l;
+        }
+        assert!(bytes.ends_with(&tail));
+        let mut legacy = bytes[..bytes.len() - tail.len()].to_vec();
+        legacy[0] &= !crate::wire::LOCS_COLUMNS;
+        crate::wire::Writer::new(&mut legacy).u32_slice(&old);
+        assert_eq!(decode(&legacy).unwrap().locs, now);
+        // The flag says which: it is not one format read as the other.
+        let mut flagged = legacy.clone();
+        flagged[0] |= crate::wire::LOCS_COLUMNS;
+        assert_ne!(decode(&flagged).map(|f| f.locs).unwrap_or_default(), now);
+        // A body without locations is the bytes it was (no flag).
+        let mut plain = Vec::new();
+        crate::wire::write_function(&mut crate::wire::Writer::new(&mut plain), m.body(id).unwrap(), false);
+        assert_eq!(plain[0] & 0xe0, 0);
+
+        // `forge-lto 3`: the locations are the last field, a sequence of
+        // 32-bit integers.
+        let options = bincode::DefaultOptions::new();
+        let mut legacy = options.serialize(m.body(id).unwrap()).unwrap();
+        assert_eq!(legacy.pop(), Some(0), "no locations: an empty sequence");
+        options.serialize_into(&mut legacy, &old.to_vec()).unwrap();
+        assert_eq!(decode_binary_func(&legacy, &entry(&legacy), &m.decls).unwrap().locs, now);
+        let bytes = options.serialize(&body).unwrap();
+        assert_ne!(bytes, legacy);
+        assert_eq!(decode_binary_func(&bytes, &entry(&bytes), &m.decls).unwrap().locs, now);
+        // A reader of the old format rejects the format of today.
+        #[derive(serde::Deserialize)]
+        struct Old(#[allow(dead_code)] Vec<u32>);
+        let tail = options.serialize(&locs_of_today(&now)).unwrap();
+        assert!(bytes.ends_with(&tail));
+        assert!(options.deserialize::<Old>(&tail).is_err());
+    }
+
+    /// What `Function::locs` is in the serde formats: a marker, then the
+    /// locations.
+    fn locs_of_today(locs: &[u64]) -> Vec<u64> {
+        std::iter::once(u64::MAX).chain(locs.iter().copied()).collect()
     }
 
     #[test]

@@ -826,7 +826,7 @@ fn cases() -> Vec<Case> {
     t.c(MInst::VMov { rd: x(11), rn: x(11) }, "");
     t.c(MInst::FConst { sz: FSz::S, rd: x(3), bits: 0 }, "xorps xmm3, xmm3");
     t.c(MInst::FConst { sz: FSz::D, rd: x(10), bits: 0 }, "xorps xmm10, xmm10");
-    t.c(MInst::VConst { rd: x(9), bits: [0, 0] }, "pxor xmm9, xmm9");
+    t.c(MInst::VConst { rd: x(9), bits: [0, 0] }, "xorps xmm9, xmm9");
     t.c(MInst::VConst { rd: x(2), bits: [u64::MAX, u64::MAX] }, "pcmpeqd xmm2, xmm2");
 
     // --------------------------------------------------------------- VAlu
@@ -1743,8 +1743,9 @@ fn products_and_tests_read_single_use_loads() {
     };
     for (ty, bytes) in [("i8", &[0x40, 0x84, 0x37][..]), ("i16", &[0x66, 0x85, 0x37]), ("i32", &[0x85, 0x37]), ("i64", &[0x48, 0x85, 0x37])] {
         for args in ["m, y", "y, m"] {
+            // xor eax, eax; test [rdi], y; setne al; ret
             let code = test(ty, &format!("load.{ty}"), &format!(" t = band {args}\n"));
-            assert!(code.starts_with(bytes), "{ty}: {code:02x?}");
+            assert_eq!(code, [&[0x31, 0xc0][..], bytes, &[0x0f, 0x95, 0xc0, 0xc3]].concat(), "{ty}");
         }
         for (load, body) in [
             (format!("load.{ty} volatile"), " t = band m, y\n".to_string()),

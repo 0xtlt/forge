@@ -562,6 +562,7 @@ pub fn run(parsed: &CargoArgs) -> Option<i32> {
         jobs: parsed.jobs.clone(),
         subcommand_at: 0,
         project: Some(plan.path.clone()),
+        timings_log: parsed.timings_log.clone(),
     };
     let built = front::run_cargo(&build, Kind::Codegen, true);
     if built.code != 0 {
