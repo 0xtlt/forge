@@ -140,18 +140,10 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
         Trunc => mask(to, x),
         NonNull => mask(to, x),
         Fneg | Fabs | Sqrt | Floor | Ceil | FTrunc | Nearest | Round => {
-            if op == Sqrt && x86_nans() {
-                return if from == Type::F32 {
-                    let a = f32_of(x);
-                    of_f32(x86_nan32(a.sqrt(), a, None))
-                } else {
-                    let a = f64_of(x);
-                    of_f64(x86_nan64(a.sqrt(), a, None))
-                };
-            }
+            let quiet_x86 = x86_nans() && matches!(op, Sqrt | Floor | Ceil | FTrunc | Nearest);
             if from == Type::F32 {
                 let a = f32_of(x);
-                of_f32(match op {
+                let r = match op {
                     Fneg => -a,
                     Fabs => a.abs(),
                     Sqrt => a.sqrt(),
@@ -160,10 +152,11 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
                     FTrunc => a.trunc(),
                     Nearest => a.round_ties_even(),
                     _ => a.round(),
-                })
+                };
+                of_f32(if quiet_x86 { x86_nan32(r, a, None) } else { r })
             } else {
                 let a = f64_of(x);
-                of_f64(match op {
+                let r = match op {
                     Fneg => -a,
                     Fabs => a.abs(),
                     Sqrt => a.sqrt(),
@@ -172,7 +165,8 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
                     FTrunc => a.trunc(),
                     Nearest => a.round_ties_even(),
                     _ => a.round(),
-                })
+                };
+                of_f64(if quiet_x86 { x86_nan64(r, a, None) } else { r })
             }
         }
         SToF => {
