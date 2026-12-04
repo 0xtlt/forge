@@ -3,9 +3,13 @@
 //! address range, declaration line). Strings are inline (`DW_FORM_string`),
 //! so no `.debug_str` and no relocations into it.
 //!
-//! Each function is its own line-table sequence: the linker is free to
-//! move or drop functions. A sequence starts with the function's own line
-//! (the prologue); the first row of its code after that is marked
+//! On ELF each function is its own line-table sequence (its own section:
+//! the linker is free to move or drop it). On Mach-O, where the functions
+//! are at known offsets of one text section, the functions that follow
+//! each other share a sequence, as LLVM writes it: one `DW_LNE_set_address`
+//! (and its relocation) and one `DW_LNE_end_sequence` per run instead of
+//! per function. A function's rows start with its own line (the
+//! prologue); the first row of its code after that is marked
 //! `prologue_end`, where a debugger stops for a breakpoint on the function.
 //! Rows have file, line and column.
 
@@ -79,69 +83,140 @@ const OPCODE_BASE: u32 = 13;
 /// What `DW_LNS_const_add_pc` adds to the address.
 const CONST_ADD_PC: u32 = (255 - OPCODE_BASE) / LINE_RANGE;
 
-/// The rows `(code offset, packed location)` of a function of `size` bytes,
-/// after its `DW_LNE_set_address`, and the end of the sequence. `head` is
-/// the function's own location (its row is at offset 0; no line: none).
-/// A location in none of the unit's `files` is no location.
-fn line_sequence(line: &mut Vec<u8>, files: u32, head: u64, rows: impl Iterator<Item = (u32, u64)>, size: u64) {
-    let (mut file, mut ln, mut col, mut at) = (1u32, 1u32, 0u32, 0u32);
+/// The state of the line-number machine within one sequence.
+struct Seq {
+    file: u32,
+    ln: u32,
+    col: u32,
+    /// The address, from the start of the sequence.
+    at: u64,
+}
+
+impl Seq {
+    fn new() -> Seq {
+        Seq { file: 1, ln: 1, col: 0, at: 0 }
+    }
+}
+
+/// Whether a function's own location is a row (see [`line_rows`]).
+fn has_head(files: u32, head: u64) -> bool {
+    let (file, line, _) = forge_ir::unpack_loc(head);
+    line != 0 && file < files
+}
+
+/// The rows `(code offset, packed location)` of a function that starts
+/// `base` bytes into the sequence. `head` is the function's own location
+/// (its row is at offset 0; no line: none). A location in none of the
+/// unit's `files` is no location.
+fn line_rows(line: &mut Vec<u8>, seq: &mut Seq, files: u32, base: u64, head: u64, rows: impl Iterator<Item = (u32, u64)>) {
     // Rows written: the first one of the code (the one after the
     // function's own) ends the prologue.
     let mut written = 0u32;
-    let (head_file, head_line, _) = forge_ir::unpack_loc(head);
-    let body = u32::from(head_line != 0 && head_file < files);
+    let body = u32::from(has_head(files, head));
     for (k, (off, loc)) in std::iter::once((0, head)).chain(rows).enumerate() {
         let (f, l, c) = forge_ir::unpack_loc(loc);
         if l == 0 || f >= files {
             continue;
         }
         // (The row that ends the prologue is written even where it
-        // repeats the function's own: a debugger stops there.)
+        // repeats the function's own: a debugger stops there. The first
+        // row of a function is written even where it repeats the last
+        // one of the function before it.)
         let prologue_end = k != 0 && written == body;
-        if written != 0 && !prologue_end && f + 1 == file && l == ln && c == col {
+        if written != 0 && !prologue_end && f + 1 == seq.file && l == seq.ln && c == seq.col {
             continue;
         }
-        if f + 1 != file {
+        if f + 1 != seq.file {
             line.push(4); // DW_LNS_set_file
             uleb(line, f as u64 + 1);
-            file = f + 1;
+            seq.file = f + 1;
         }
-        if c != col {
+        if c != seq.col {
             line.push(5); // DW_LNS_set_column
             uleb(line, c as u64);
-            col = c;
+            seq.col = c;
         }
         if prologue_end {
             line.push(10); // DW_LNS_set_prologue_end
         }
         written += 1;
-        let mut step = l as i64 - ln as i64 - i64::from(LINE_BASE);
-        ln = l;
+        let mut step = l as i64 - seq.ln as i64 - i64::from(LINE_BASE);
+        seq.ln = l;
         if !(0..i64::from(LINE_RANGE)).contains(&step) {
             line.push(3); // DW_LNS_advance_line
             sleb(line, step + i64::from(LINE_BASE));
             step = -i64::from(LINE_BASE);
         }
         let step = step as u32;
-        let mut pc = off.saturating_sub(at);
-        at += pc;
+        let mut pc = (base + u64::from(off)).saturating_sub(seq.at);
+        seq.at += pc;
         // The furthest a special opcode advances the address with `step`.
-        let reach = (255 - OPCODE_BASE - step) / LINE_RANGE;
+        let reach = u64::from((255 - OPCODE_BASE - step) / LINE_RANGE);
         if pc > reach {
-            if (CONST_ADD_PC..=CONST_ADD_PC + reach).contains(&pc) {
+            if (u64::from(CONST_ADD_PC)..=u64::from(CONST_ADD_PC) + reach).contains(&pc) {
                 line.push(8); // DW_LNS_const_add_pc
-                pc -= CONST_ADD_PC;
+                pc -= u64::from(CONST_ADD_PC);
             } else {
                 line.push(2); // DW_LNS_advance_pc
-                uleb(line, pc as u64);
+                uleb(line, pc);
                 pc = 0;
             }
         }
-        line.push((OPCODE_BASE + step + LINE_RANGE * pc) as u8);
+        line.push((u64::from(OPCODE_BASE + step) + u64::from(LINE_RANGE) * pc) as u8);
     }
+}
+
+/// The end of the sequence, `end` bytes from its start.
+fn line_end(line: &mut Vec<u8>, seq: &Seq, end: u64) {
     line.push(2);
-    uleb(line, size.saturating_sub(at as u64));
+    uleb(line, end.saturating_sub(seq.at));
     line.extend_from_slice(&[0, 1, 1]); // DW_LNE_end_sequence
+}
+
+/// A sequence of one function of `size` bytes, after its
+/// `DW_LNE_set_address`.
+#[cfg(test)]
+fn line_sequence(line: &mut Vec<u8>, files: u32, head: u64, rows: impl Iterator<Item = (u32, u64)>, size: u64) {
+    let mut seq = Seq::new();
+    line_rows(line, &mut seq, files, 0, head, rows);
+    line_end(line, &seq, size);
+}
+
+/// The sequences of `fns`, and where each `DW_LNE_set_address` takes the
+/// address of `(symbol, addend)`. `shared`: the functions are at offsets
+/// of one symbol, and those that follow each other share a sequence. (A
+/// function without a line of its own starts a sequence: its first bytes
+/// are then no line, not the last line of the function before it.)
+fn line_program(line: &mut Vec<u8>, relocs: &mut Vec<(u64, SymbolId, i64)>, files: u32, fns: &[DebugRange], shared: bool) {
+    let mut order: Vec<usize> = (0..fns.len()).collect();
+    if shared {
+        order.sort_by_key(|&k| fns[k].addend);
+    }
+    // The open sequence: its symbol and start, its state, and where its
+    // last function ends.
+    let mut open: Option<(SymbolId, i64, Seq, i64)> = None;
+    for k in order {
+        let r = &fns[k];
+        let head = forge_ir::pack_loc(r.func.file, r.func.line, 0);
+        let joins = shared
+            && has_head(files, head)
+            && open.as_ref().is_some_and(|&(sym, _, _, end)| sym == r.sym && r.addend >= end);
+        if !joins {
+            if let Some((_, start, seq, end)) = open.take() {
+                line_end(line, &seq, (end - start) as u64);
+            }
+            line.extend_from_slice(&[0, 9, 2]); // DW_LNE_set_address
+            relocs.push((line.len() as u64, r.sym, r.addend));
+            line.extend_from_slice(&[0; 8]);
+            open = Some((r.sym, r.addend, Seq::new(), r.addend));
+        }
+        let (_, start, seq, end) = open.as_mut().unwrap();
+        line_rows(line, seq, files, (r.addend - *start) as u64, head, r.rows.iter().copied());
+        *end = r.addend + r.size as i64;
+    }
+    if let Some((_, start, seq, end)) = open {
+        line_end(line, &seq, (end - start) as u64);
+    }
 }
 
 /// `cu_range`: start (symbol and addend) and size of the code all the
@@ -218,13 +293,7 @@ pub(crate) fn emit(
     let header_len = (line.len() - 10) as u32;
     line[6..10].copy_from_slice(&header_len.to_le_bytes());
     let mut line_relocs = Vec::with_capacity(fns.len());
-    for r in fns {
-        line.extend_from_slice(&[0, 9, 2]); // DW_LNE_set_address
-        line_relocs.push((line.len() as u64, r.sym, r.addend));
-        line.extend_from_slice(&[0; 8]);
-        let head = forge_ir::pack_loc(r.func.file, r.func.line, 0);
-        line_sequence(&mut line, dbg.files.len() as u32, head, r.rows.iter().copied(), r.size);
-    }
+    line_program(&mut line, &mut line_relocs, dbg.files.len() as u32, fns, cu_range.is_some());
     let len = (line.len() - 4) as u32;
     line[0..4].copy_from_slice(&len.to_le_bytes());
     obj.append_section_data(line_sec, &line, 1);
@@ -311,6 +380,14 @@ mod tests {
     /// The state machine of DWARF 4, 6.2: the rows, and the address of the
     /// end of the sequence.
     fn decode(p: &[u8]) -> (Vec<Row>, i64) {
+        let (rows, end, len) = decode_one(p);
+        assert_eq!(len, p.len(), "only the end of the sequence");
+        (rows, end)
+    }
+
+    /// The rows and end of the sequence at the start of `p`, and its
+    /// length.
+    fn decode_one(p: &[u8]) -> (Vec<Row>, i64, usize) {
         let (mut pc, mut file, mut line, mut col, mut rows, mut i) = (0i64, 1, 1, 0, Vec::new(), 0);
         let mut prologue_end = false;
         loop {
@@ -318,8 +395,8 @@ mod tests {
             i += 1;
             match op {
                 0 => {
-                    assert_eq!(p[i..], [1, 1], "only the end of the sequence");
-                    return (rows, pc);
+                    assert_eq!(p[i..i + 2], [1, 1], "DW_LNE_end_sequence");
+                    return (rows, pc, i + 2);
                 }
                 2 => pc += read(p, &mut i, false),
                 3 => line += read(p, &mut i, true),
@@ -487,5 +564,59 @@ mod tests {
             // (Sometimes a file of the rows is not in the table.)
             check_files(2 + next(2), head, &rows, u64::from(off + next(50)));
         }
+    }
+
+    #[test]
+    fn functions_that_follow_each_other_share_a_sequence() {
+        let mut obj = Object::new(BinaryFormat::MachO, object::Architecture::X86_64, object::Endianness::Little);
+        let text = obj.add_section(Vec::new(), b"__text".to_vec(), SectionKind::Text);
+        let sym = obj.section_symbol(text);
+        let func = |line| DebugFunc { func: forge_ir::FuncId::new(0), name: String::new(), linkage_name: String::new(), file: 0, line };
+        let (f7, f20, f0) = (func(7), func(20), func(0));
+        let row = |off, line, col| (off, pack_loc(0, line, col));
+        let (a, b, c, d) = ([row(4, 8, 3), row(9, 9, 3)], [row(2, 21, 5)], [row(3, 30, 1)], [row(0, 40, 2)]);
+        // A at 0 (12 bytes), B at 16 (10, after padding), C at 26 (no line
+        // of its own), D at 40. Listed out of address order.
+        let fns = [
+            DebugRange { sym, addend: 16, size: 10, func: &f20, rows: &b },
+            DebugRange { sym, addend: 0, size: 12, func: &f7, rows: &a },
+            DebugRange { sym, addend: 40, size: 8, func: &f20, rows: &d },
+            DebugRange { sym, addend: 26, size: 6, func: &f0, rows: &c },
+        ];
+        // Every row at its address, and the ends of the sequences.
+        let decode_program = |p: &[u8], relocs: &[(u64, SymbolId, i64)]| {
+            let (mut rows, mut ends, mut i) = (Vec::new(), Vec::new(), 0);
+            for &(at, _, addend) in relocs {
+                assert_eq!((p[i..i + 3].to_vec(), at), (vec![0, 9, 2], i as u64 + 3));
+                i += 11;
+                let (r, end, len) = decode_one(&p[i..]);
+                rows.extend(r.into_iter().map(|(pc, f, l, c, e)| (pc + addend, f, l, c, e)));
+                ends.push(end + addend);
+                i += len;
+            }
+            assert_eq!(i, p.len());
+            (rows, ends)
+        };
+        let (mut shared, mut shared_relocs) = (Vec::new(), Vec::new());
+        line_program(&mut shared, &mut shared_relocs, FILES, &fns, true);
+        let (mut apart, mut apart_relocs) = (Vec::new(), Vec::new());
+        line_program(&mut apart, &mut apart_relocs, FILES, &fns, false);
+        // A and B share one; C starts another (its first bytes are no
+        // line), which D joins.
+        assert_eq!(shared_relocs.iter().map(|r| r.2).collect::<Vec<_>>(), [0, 26]);
+        assert_eq!(apart_relocs.len(), 4);
+        assert!(shared.len() + 2 * 11 <= apart.len(), "{} {}", shared.len(), apart.len());
+        let (rows, ends) = decode_program(&shared, &shared_relocs);
+        assert_eq!(ends, [26, 48]);
+        assert_eq!(rows, [
+            (0, 1, 7, 0, false), (4, 1, 8, 3, true), (9, 1, 9, 3, false),
+            (16, 1, 20, 0, false), (18, 1, 21, 5, true),
+            (29, 1, 30, 1, true),
+            (40, 1, 20, 0, false), (40, 1, 40, 2, true),
+        ]);
+        // The same rows as one sequence per function (sorted).
+        let (mut apart_rows, _) = decode_program(&apart, &apart_relocs);
+        apart_rows.sort_by_key(|r| r.0);
+        assert_eq!(apart_rows, rows);
     }
 }

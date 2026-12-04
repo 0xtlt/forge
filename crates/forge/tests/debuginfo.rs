@@ -235,7 +235,7 @@ fn line_program(section: &[u8]) -> (Vec<String>, Vec<Vec<Row>>) {
 }
 
 #[test]
-fn the_object_has_a_line_program_with_a_sequence_per_function() {
+fn the_object_has_a_line_program_with_the_rows_of_each_function() {
     for triple in TRIPLES {
         for level in [forge::OptLevel::O0, forge::OptLevel::O2] {
             let opts = forge::CompileOptions { triple: triple.to_string(), opt_level: level, verify: true, threads: 1, ..Default::default() };
@@ -247,20 +247,38 @@ fn the_object_has_a_line_program_with_a_sequence_per_function() {
             assert_eq!(files, ["lib.rs", "other.rs"], "{triple}");
             // `leaf` is a local function: inlined at O2, its code is gone.
             let inlined = level == forge::OptLevel::O2;
-            assert_eq!(sequences.len(), if inlined { 1 } else { 2 }, "{triple} {level:?}");
+            let nfuncs = if inlined { 1 } else { 2 };
+            // ELF: a sequence per function (its own section). Mach-O: the
+            // functions of the text section share one.
+            let macho = triple.ends_with("darwin");
+            assert_eq!(sequences.len(), if macho { 1 } else { nfuncs }, "{triple} {level:?}");
+            // The rows of each function: from its own row, the one before
+            // the row that ends the prologue.
+            let mut funcs = Vec::new();
             for seq in &sequences {
                 let ctx = format!("{triple} {level:?}: {seq:#?}");
                 let (end, rows) = seq.split_last().unwrap();
                 assert!(end.end_sequence && rows.iter().all(|r| !r.end_sequence), "{ctx}");
                 assert!(seq.is_sorted_by_key(|r| r.offset) && end.offset > 0, "{ctx}");
+                assert!(rows[0].offset == 0, "{ctx}");
+                let starts: Vec<usize> = (0..rows.len()).filter(|&i| rows.get(i + 1).is_some_and(|r| r.prologue_end)).collect();
+                assert_eq!(starts[0], 0, "{ctx}");
+                for (k, &i) in starts.iter().enumerate() {
+                    funcs.push(rows[i..starts.get(k + 1).copied().unwrap_or(rows.len())].to_vec());
+                }
+            }
+            assert_eq!(funcs.len(), nfuncs, "{triple} {level:?}");
+            for rows in &funcs {
+                let ctx = format!("{triple} {level:?}: {rows:#?}");
                 // The function's own line, without a column, then its
                 // code: the first row of it ends the prologue.
                 let own = &rows[0];
-                assert!(own.offset == 0 && own.column == 0 && !own.prologue_end, "{ctx}");
+                assert!(own.column == 0 && !own.prologue_end, "{ctx}");
                 assert!([(1, 10), (2, 3)].contains(&(own.file, own.line)), "{ctx}");
                 assert!(rows[1].prologue_end && rows.iter().filter(|r| r.prologue_end).count() == 1, "{ctx}");
                 assert!(rows[1..].iter().all(|r| r.column != 0), "{ctx}");
             }
+            let sequences = funcs;
             let work = sequences.iter().find(|s| s[0].file == 1).unwrap();
             let at: Vec<_> = work.iter().map(|r| (r.file as u32 - 1, r.line as u32, r.column as u32)).collect();
             assert!(in_order(&at, &WORK[..3]), "{triple} {level:?}: {at:?}");

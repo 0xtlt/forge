@@ -36,6 +36,7 @@ use crate::inst::*;
 use crate::lower::LowerCtx;
 use crate::regs::*;
 
+mod call_sink;
 mod edge_hoist;
 mod tail_merge;
 
@@ -312,6 +313,10 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     if tail_merge::enabled() && tail_merge::merge(lc, &mut ec.forward, &mut ec.ra_out.edits, &mut ec.remat_def) > 0 {
         ec.tails_from = ids;
         compute_forwarding(lc, ec);
+    }
+    // Calls on the rare side of a loop branch go to the end.
+    if call_sink::enabled() {
+        call_sink::sink(lc, &ec.forward);
     }
     // One reverse walk per block, including through long runs of loads and
     // copies. The same liveness controls zero rematerialization at RA gaps.
