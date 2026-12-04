@@ -33,9 +33,10 @@ every layer small and fast.
 | `forge-codegen` | ISA-independent backend layer: `TargetIsa`, target triple lookup, legalization, register allocation. |
 | `forge-aarch64` | AArch64 backend (Apple arm64 ABI). |
 | `forge-x86_64` | x86-64 backend for Darwin, Linux and Windows GNU. |
+| `forge-wasm` | wasm32 backend: relocatable WebAssembly objects for `wasm32-unknown-unknown` and `wasm32-wasip1`. |
 | `forge-object` | Object file emission behind a format-agnostic interface. |
 | `forge` | Facade: verify → optimize → parallel codegen → object bytes. |
-| `forge-tool` | `forge` CLI: compile/disasm/bench IR text files (like `llc`). |
+| `forge-tool` | `forge` CLI: the Cargo front-end and shared store ([docs/cli.md](docs/cli.md)), plus compile/disasm/bench of IR text files (like `llc`). |
 | `rustc_codegen_forge` | The rustc plugin. |
 
 ## Design choices that make it fast

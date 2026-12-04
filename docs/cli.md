@@ -1,0 +1,348 @@
+# CLI reference
+
+`forge` takes Cargo's command line and runs the real Cargo. Workspaces, `-p`, features, profiles, build scripts, proc-macros and lockfiles behave exactly as they do with Cargo. `forge --help` prints the summary below. Most subcommands also accept `--help`.
+
+- [Cargo commands](#cargo-commands) · [Forge flags](#forge-flags) · [Power and CPU use](#power-and-cpu-use) · [Toolchain selection](#toolchain-selection)
+- Built-in tools: [`watch`](#forge-watch) · [`test --fast`](#forge-test---fast) · [`size`](#forge-size--forge-bloat) · [`timings`](#forge-timings) · [`audit`](#forge-audit) · [`unused`](#forge-unused) · [`outdated`](#forge-outdated) · [`dist`](#forge-dist) · [`cross`](#forge-cross) · [`docker`](docker.md)
+- Store and setup: [`store`](#forge-store) · [`worktree seed`](#forge-worktree-seed) · [`du`](#forge-du) · [`install`](#forge-install) · [`setup`](#forge-setup) · [`doctor`](#forge-doctor)
+- [IR tools](#ir-tools): `compile`, `disasm`, `opt`, `bench`, `gen`
+- [Environment variables](#environment-variables)
+
+## Cargo commands
+
+| Cargo command | What `forge` adds |
+|---|---|
+| `build`, `run`, `rustc`, `install` | Forge backend, shared store, parallel frontend (`-Zthreads`) |
+| `test`, `bench` | Forge backend (`panic=unwind`, so harnesses catch panics), store, parallel frontend |
+| `check`, `clippy` | Store and parallel frontend (no machine code is generated) |
+| `doc`, `rustdoc`, `fix`, `package`, `publish` | Store and parallel frontend (rustdoc's own work is not cached) |
+| everything else: `clean`, `fmt`, `metadata`, `tree`, `add`, `update`, `new`, `vendor`, aliases, `cargo-*` plugins | Passed to `cargo` unchanged |
+
+Every flag goes to Cargo as given. `forge +toolchain build` works the same way as Cargo's `+toolchain`.
+
+A release profile's executables are built in **whole-program mode** (Forge's own LTO) by default. See [Architecture → Whole-program LTO](architecture.md#whole-program-lto).
+
+## Forge flags
+
+These flags are taken out of the command line before Cargo sees it.
+
+| Flag | Effect |
+|---|---|
+| `--llvm` | Compile with LLVM instead of the Forge backend (the store and parallel frontend stay on) |
+| `--no-store` | Do not read or write the shared store |
+| `--unwind` | Compile units without `panic=abort` with Forge as well. This is already the default unless the profile sets `panic = "abort"`. It is needed to keep unwinding `x86_64-pc-windows-msvc` builds on Forge |
+| `--host-macros` | Also compile proc-macros and host libraries with Forge (Apple Arm64 and Linux glibc hosts). Same as `FORGE_HOST_MACROS=1`. A proc-macro that rustc cannot load goes back to LLVM |
+| `--power auto\|eco\|max` | How much of the machine a build uses. Same as `FORGE_POWER`, and the flag wins |
+
+### When LLVM is used instead
+
+`forge` prints a one-line reason whenever it uses LLVM. The cases are:
+
+- `--llvm` was passed, the toolchain is not a nightly, the target is not supported, or the plugin is missing or was built for another rustc. An installation problem is reported as `forge: warning:` and points to `forge doctor`.
+- Per crate: build scripts and proc-macros (these run inside the compiler), and any crate the backend cannot compile yet. The first attempt fails, `forge` records it in the store and retries that crate with LLVM. Later builds go straight to LLVM. Each such crate gets one `forge: warning:` line per build.
+- `wasm32` units without `-Cpanic=abort`.
+
+## Power and CPU use
+
+`--power <mode>` or `FORGE_POWER=<mode>`:
+
+| Mode | Cargo `-j` | `-Zthreads` | macOS QoS |
+|---|---|---|---|
+| `auto` (default), on AC power | cores − 4, at least 1 | 2 (1 for units LLVM compiles) | default |
+| `auto` on battery, or `eco` | half the performance cores, at least 1 | 1 | utility |
+| `max` | every core | 4 | default |
+
+The jobs count comes from the first of these that is set: `-j` / `--jobs`, `FORGE_JOBS`, `CARGO_BUILD_JOBS`, then `build.jobs`. `FORGE_THREADS=<n>` sets `-Zthreads` for every unit, and `1` turns the parallel frontend off. All `forge` builds on one machine share a single CPU budget: each rustc holds a slot in `$FORGE_HOME/scheduler/slots`. `FORGE_SCHEDULER=0` turns the shared budget off. `FORGE_VERBOSE=1` prints what was chosen.
+
+## Toolchain selection
+
+The plugin only loads into the rustc it was built for. `forge setup` records that toolchain next to the plugin (`~/.forge/backend/librustc_codegen_forge.rustc-version`). Commands that compile use the first of:
+
+1. `FORGE_CARGO` / `FORGE_RUSTC`
+2. `forge +toolchain ...`
+3. `RUSTUP_TOOLCHAIN`, when it names a nightly
+4. The recorded toolchain, if it is installed (so `rustup update` does not break the plugin)
+5. `nightly`, or the installed toolchain the plugin links against
+6. Whatever rustup picks in the current directory
+
+Install cross-compilation targets into that toolchain: `rustup target add --toolchain nightly-2026-11-13 <triple>`.
+
+---
+
+## `forge watch`
+
+Re-runs `forge check`, or each `-x` command in order, whenever a file in the workspace changes. On macOS it waits on FSEvents and on Linux on inotify, so it uses no CPU while idle. Other systems scan on a timer.
+
+```sh
+forge watch                          # forge check on every change
+forge watch -x check -x test         # stops at the first command that fails
+forge watch -x "run -- --port 1" -c  # clear the screen before each run
+forge watch -- test -p app -- --nocapture
+```
+
+| Option | Meaning |
+|---|---|
+| `-x, --exec <CMD>` | Forge command to run (default: `check`). Repeat to chain commands |
+| `-s, --shell <CMD>` | Shell command to run, in order with the `-x` ones |
+| `-w, --watch <PATH>` | File or directory to watch (default: the workspace) |
+| `-i, --ignore <GLOB>` | Ignore paths, using `.gitignore` syntax: `"*.snap"`, `docs`, `gen/**` |
+| `--debounce-ms <N>` | Run once nothing has changed for N ms (default `150`) |
+| `-c, --clear` | Clear the screen before each run |
+| `--postpone` | Wait for the first change before running |
+| `--once` | Stop after the first complete run and exit with its code |
+| `--poll` | Scan on a timer instead of FSEvents / inotify |
+| `--no-vcs-ignores` | Do not read `.gitignore` files |
+| `-- <forge args>` | One more command, passed as is |
+
+Always ignored: target directories (anything with a `CACHEDIR.TAG`), `.git`, `.hg`, `.svn`, `.jj`, `.forge`, `node_modules`, and editors' temporary files. An edit during a run stops it (SIGTERM to the process group) and starts again.
+
+## `forge test --fast`
+
+Builds the test binaries as `forge test --no-run` would, lists their tests, and runs each test in its own process, many at a time.
+
+```sh
+forge test --fast
+forge test --fast -j 8 --retries 2 --timeout 60 --junit report.xml
+forge test --fast -p core --filter parser -- --skip slow
+```
+
+| Option | Meaning |
+|---|---|
+| `-j, --test-threads <N>` | Tests running at once (default: number of cores) |
+| `--retries <N>` | Run a failing test up to N more times. A test that then passes is reported as `FLAKY` |
+| `--timeout <SECS>` | Stop a test that runs longer and count it as failed |
+| `--slow <SECS>` | Report a test still running after SECS (default `60`) |
+| `--fail-fast` / `--no-fail-fast` | Stop after the first failure (the default), or run every test |
+| `--junit <PATH>` | Write a JUnit XML report |
+| `--filter <SUBSTR>` | Only tests whose name contains SUBSTR (repeatable) |
+| `--ignored` / `--include-ignored` | Only the ignored tests, or the ignored tests as well |
+| `--list` | List the tests without running them |
+| `--no-capture` | Run tests one at a time and show their output as it comes |
+| `--build-jobs <N>` | Cargo's `-j` |
+
+Cargo's selection flags (`-p`, `--workspace`, `--lib`, `--test`, `--release`, `--features`, ...) and Forge's (`--llvm`, `--no-store`, `--power`) choose what is built. Harness flags after `--` (`--skip X`, `--exact`) work as usual. Binaries run the way Cargo runs them: through the target's `runner`, with the build scripts' library directories.
+
+**Exit code:** `0` when every test passed, `100` when one failed, Cargo's code when the build failed. Doctests are not run, so use `forge test --doc` for those.
+
+## `forge size` / `forge bloat`
+
+Reads ELF (32/64-bit), Mach-O (64-bit), PE/COFF and WebAssembly files and demangles Rust symbols (legacy and v0). Without a path, it builds the project's binary with `forge build` first.
+
+```sh
+forge size                                   # sections + the 20 largest functions
+forge size --release --crates                # code size by crate
+forge size target/release/app --save-baseline base.json
+forge size --release --diff base.json        # what grew and shrank: +12.4 KiB, -48.2 KiB
+```
+
+| Option | Meaning |
+|---|---|
+| `--release`, `--bin NAME`, `--target T` | What to build when no PATH is given |
+| `--crates` | Code size by crate instead of the largest functions |
+| `--sections` | Sections only |
+| `-n TOP` | Rows in the function and crate tables (default `20`, `0` for all) |
+| `--filter SUBSTR` | Functions and crates whose name contains SUBSTR |
+| `--diff FILE` | Compare with a baseline (from `--save-baseline` or `--json`) or with another binary |
+| `--save-baseline FILE` | Write every section, crate and function to FILE as JSON |
+| `--json` | Machine-readable output |
+
+## `forge timings`
+
+Runs `forge build` and times every rustc invocation: store hit or compile, the backend's phases (frontend, backend, opt, codegen, link), C/C++ objects from the native cache, CPU use, and an estimated critical path. A timed build shares the store with ordinary builds.
+
+```sh
+forge timings --release
+forge timings --html timings.html -- -p app --features tls
+```
+
+| Option | Meaning |
+|---|---|
+| `--release` | Build the release profile |
+| `--html PATH` | Also write a self-contained timeline (Gantt) report |
+| `--json` | Machine-readable output instead of the summary |
+| `--top N` | Rows of the slowest crates (default `15`, `0` for all) |
+| `--save-log FILE` | Keep the raw event log |
+| `--from-log FILE` | Report on a saved log instead of building |
+| `-- <args>` | Passed to `cargo build` |
+
+## `forge audit`
+
+Checks `Cargo.lock` against the [RustSec](https://rustsec.org/) advisory database. The database is cloned into `$FORGE_HOME/advisory-db` and refreshed at most once an hour.
+
+```sh
+forge audit                          # exit 1 if a vulnerability is found
+forge audit --licenses               # also missing, unknown and copyleft licenses
+forge audit --sbom cyclonedx         # print a CycloneDX 1.5 JSON SBOM (no audit)
+forge audit --sbom spdx --sbom-out sbom.spdx.json   # write an SPDX 2.3 SBOM and audit
+```
+
+| Option | Meaning |
+|---|---|
+| `-f, --lockfile PATH` | The lockfile to check (default: the project's `Cargo.lock`) |
+| `-d, --db PATH` | Read another copy of the advisory database |
+| `-n, --no-fetch` | Stay offline and use the local database |
+| `--ignore ID` | Silence an advisory (repeatable). `.cargo/audit.toml` `[advisories] ignore = [...]` works too |
+| `--deny-warnings` | Exit 1 on warnings as well, such as informational advisories (`unmaintained`, `unsound`) |
+| `--licenses` | Report missing, unknown and copyleft licenses |
+| `--sbom cyclonedx\|spdx` | Print a CycloneDX 1.5 or SPDX 2.3 JSON SBOM instead of auditing |
+| `--sbom-out PATH` | Write the SBOM to PATH and audit as well |
+| `--json` | Machine-readable output |
+
+`FORGE_ADVISORY_DB_URL` selects another advisory database repository.
+
+## `forge unused`
+
+Lists dependencies that no Rust source file of the package names. It reads the sources and does not need a build.
+
+```sh
+forge unused [--manifest-path PATH] [--workspace] [--json]
+```
+
+Silence a false positive with `# forge-unused: ignore` on the dependency's line, or with `[package.metadata.forge.unused] ignored = ["crate"]`. Exits 1 when unused dependencies are found.
+
+## `forge outdated`
+
+For each crates.io dependency, compares the locked version (**Project**) with the newest release its requirement accepts (**Compat**) and the newest stable release (**Latest**).
+
+```sh
+forge outdated [--manifest-path PATH] [--workspace] [--root-deps-only] [--offline] [--json]
+```
+
+`--root-deps-only` leaves out transitive dependencies. `--offline` reads only the cached index (`$FORGE_HOME/index-cache` and Cargo's own cache). `FORGE_INDEX_URL` selects another sparse index (an `https`, `http` or `file` URL).
+
+## `forge dist`
+
+Builds one package for several targets and writes release archives plus `SHA256SUMS` in one command. Full target list: [Cross-compilation](cross-compilation.md).
+
+```sh
+forge dist                                    # the host, or the manifest's targets, into ./dist
+forge dist --targets all-desktop,wasi         # five desktop archives and a .wasm
+forge dist --targets linux-x64 --dry-run      # print the plan and compile nothing (--json for scripts)
+forge dist --bin cli -o release --version 1.2.0 --checksums -- --locked --features tls
+```
+
+| Option | Meaning |
+|---|---|
+| `--targets <LIST>` | Comma-separated triples or short names (also `--target`). Default: `targets` from the manifest, otherwise the host |
+| `--bin <NAME>` | Pack only this binary (repeatable; default: every binary of the package) |
+| `-p, --package <PKG>`, `--manifest-path` | The package to pack |
+| `-o, --out-dir <DIR>` | Output directory (default `dist`) |
+| `--profile <PROF>` | Profile to build (default `release`) |
+| `--version <VER>` | Version in the archive names (default: the package's) |
+| `--format auto\|tar.gz\|zip\|none` | `auto`: `.zip` for Windows, bare `.wasm` for WebAssembly, `.tar.gz` otherwise |
+| `--no-strip` | Keep symbols and debug info (by default binaries are stripped with the toolchain's `llvm-strip`) |
+| `--checksums` | Also write `<artifact>.sha256` next to each artifact |
+| `-n, --dry-run` | Print the plan only |
+| `--json` | Plan or result as JSON on stdout |
+| `-- <cargo args>` | Passed to every `forge build` (`--features`, `--locked`, `--llvm`, ...) |
+
+Each target runs a plain `forge build --release --target <TRIPLE>`, so a target that is already built costs only a fingerprint check. A failing target does not stop the others, and the command then exits 1. Archives are reproducible: entries in a fixed order, no owner, one timestamp (`SOURCE_DATE_EPOCH`, otherwise 2006-07-24). `SHA256SUMS` works with `sha256sum -c` and `shasum -a 256 -c`, and keeps the lines from earlier runs whose files are still there.
+
+Defaults can live in the manifest:
+
+```toml
+[package.metadata.forge.dist]   # or [workspace.metadata.forge.dist]
+targets = ["all-desktop", "wasi"]
+format  = "auto"                # auto | tar.gz | zip | none
+out-dir = "dist"
+include = ["CHANGELOG.md"]      # extra files from the package
+strip   = true
+```
+
+## `forge cross`
+
+```sh
+forge cross <TARGET> [build|check|test|run|...] [cargo args]
+forge cross linux-musl                 # build
+forge cross wasm32 check
+forge cross --target windows-x64 build --release
+```
+
+Runs that Cargo command with `--target <TRIPLE>`, using the same short names as `forge dist`. Without a target, `forge cross` behaves like `forge dist`.
+
+## `forge store`
+
+The store (`~/.forge/store`, or `FORGE_STORE`) holds one file per distinct content (`blobs/<sha256>`) and one manifest per compiled unit.
+
+| Command | Effect |
+|---|---|
+| `forge store status` | Size, units, and space saved (the default subcommand) |
+| `forge store gc [--older-than DAYS] [--max-size N[K\|M\|G]] [--all]` | Drop units unused for 30 days (or `DAYS`), or the least recently used ones above `--max-size`, then unreferenced files. Also prunes the C/C++ object cache and empties the quarantine by age |
+| `forge store verify [--dry-run]` | Rehash every file and quarantine what is damaged or tampered with. See [Security](security.md#store-integrity) |
+| `forge store path` | Print the store's location |
+
+## `forge worktree seed`
+
+```sh
+git worktree add ../feature && cd ../feature
+forge worktree seed               # or: forge worktree seed ../other-checkout
+forge build
+```
+
+Run in a git worktree that has no target directory yet. It clones the dependencies that another checkout has already built (default: the main worktree), so the first build in the new worktree skips their build scripts. Files are copy-on-write clones on APFS and on Linux filesystems with reflinks, and copies elsewhere. Only registry and git dependencies are taken. Workspace crates and path dependencies are always rebuilt. `--force` replaces an existing target directory. Unix only.
+
+## `forge du`
+
+```sh
+forge du [DIR]
+```
+
+Shows the real disk use of a target directory. Plain `du` counts every clone as a full copy. `forge du` asks APFS how many bytes each file owns exclusively.
+
+## `forge install`
+
+`forge install --path DIR` runs `forge build --release` and copies the binaries into `<root>/bin`. It reuses the project's lockfile, target directory and store, so installing a project that is already built compiles nothing. `.crates.toml` and `.crates2.json` are written exactly as Cargo writes them, so `cargo install --list` and `cargo uninstall` keep working. Any other form (`forge install <crate>`, `--git`, ...) is Cargo's own `install`, run with the Forge backend and the store. `FORGE_CARGO_INSTALL=1` forces that path.
+
+## `forge setup`
+
+```sh
+target/release/forge setup [--backend PATH]
+```
+
+Installs the plugin and the `forge` binary under `~/.forge` (or `FORGE_HOME`) and records the rustc toolchain the plugin was built for. It refuses to install a plugin that other users could replace, unless `FORGE_ALLOW_UNTRUSTED_BACKEND=1` is set.
+
+## `forge doctor`
+
+Checks the installation and prints one `pass`, `warn` or `FAIL` line per check, with the fix below it. It checks: `forge` on `PATH`, the toolchain a build here would use (and the project's `rust-toolchain.toml`), the plugin and whether it matches that rustc, the C/C++ object cache (`ccache` or the built-in one), the linker on Linux, the store, and on Windows `FORGE_EXPERIMENTAL_WINDOWS=1`. Exits 1 when a check fails. Warnings do not count.
+
+## IR tools
+
+These tools work on Forge IR text files (`.fir`), like LLVM's `llc` and `opt`.
+
+```sh
+forge compile in.fir -o out.o [-O0..-O3] [--verify] [--target TRIPLE] [-j N]
+forge disasm  in.fir [-O..]            # compile, then print llvm-objdump output
+forge opt     in.fir [-O..]            # print the optimized IR
+forge bench   in.fir [-O..] [-n ITERS] [-j N]   # time the optimizer and code generator
+forge gen     out.fir [NUM_FUNCS] [--big]       # synthetic benchmark module (default 1000 functions)
+```
+
+`forge bench x.fir` benchmarks the code generator. `forge bench` without a `.fir` file is `cargo bench`. To dump a crate's IR from rustc, set `FORGE_DUMP_IR=1` (see [Architecture](architecture.md#debug-knobs)).
+
+## Environment variables
+
+| Variable | Effect |
+|---|---|
+| `FORGE_HOME` | Forge's directory (default `~/.forge`) |
+| `FORGE_STORE` | Store location (default `$FORGE_HOME/store`) |
+| `FORGE_BACKEND` | Path of the plugin (`librustc_codegen_forge.{dylib,so,dll}`) |
+| `FORGE_CARGO`, `FORGE_RUSTC` | Use this `cargo` / `rustc` |
+| `FORGE_POWER` | `auto`, `eco` or `max` |
+| `FORGE_JOBS` | Cargo's `-j` |
+| `FORGE_THREADS` | rustc `-Zthreads` for every unit (`1` turns the parallel frontend off) |
+| `FORGE_CODEGEN_THREADS` | Most threads one rustc's optimizer and code generator use |
+| `FORGE_SCHEDULER=0` | Do not share the CPU budget with other builds on the machine |
+| `FORGE_NO_JOBSERVER_THREADS=1` | One backend thread per rustc under a pipe jobserver |
+| `FORGE_HOST_MACROS=1` | Same as `--host-macros` |
+| `FORGE_BUILD_STD=1` | `build` and `run`: compile std with Forge too (`-Zbuild-std`, needs `rust-src`), stored once per toolchain and flags |
+| `FORGE_LTO` | `0` off, `1` on anywhere, `auto` (default for release executables). See [Architecture](architecture.md#whole-program-lto) |
+| `FORGE_NATIVE_CACHE` | `0`: do not cache C/C++ objects. `1`: use the built-in cache even when `ccache` is installed |
+| `FORGE_STORE_VERIFY=1` | Quarantine and report store entries that fail verification during builds |
+| `FORGE_ALLOW_UNTRUSTED_BACKEND=1` | Load a plugin that other users could have replaced (with a warning) |
+| `FORGE_EXPERIMENTAL_WINDOWS=1` | Enable the x64 Windows targets and hosts |
+| `FORGE_RELOCATE_WORKSPACE=0` | Keep workspace crates tied to their checkout (no sharing across worktrees) |
+| `FORGE_NO_PROBE_CACHE=1` | Send Cargo's `rustc -vV` / `--print=cfg` probes to rustc every time instead of `$FORGE_HOME/cache` |
+| `FORGE_VERBOSE=1` | One line per rustc invocation: store hit or miss, and why a unit was not stored |
+| `FORGE_KEY_TRACE=<dir>` | Write what went into each store key |
+
+Backend tuning and debug knobs are listed in [Architecture → Environment variables](architecture.md#environment-variables).
