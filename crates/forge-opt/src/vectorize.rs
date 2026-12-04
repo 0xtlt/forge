@@ -1097,14 +1097,23 @@ fn transform(f: &mut Function, plan: &Plan) {
         }
     }
     if !plan.checks.is_empty() {
-        // Byte length of every accessed range: K * W/8 (as i64).
-        let k64 = if ivt == Type::I64 {
+        // Byte length of every accessed range: K * W/8 (as a pointer-sized
+        // integer: i64, or i32 on wasm32).
+        let pt = f.ptr_ty();
+        let k64 = if ivt == pt {
             kv
+        } else if ivt.bits() < pt.bits() {
+            push(f, &mut em.g_insts, InstData::Unary { op: UnaryOp::Uext, ty: pt, arg: kv }, pt)
         } else {
-            push(f, &mut em.g_insts, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: kv }, Type::I64)
+            // A 64-bit count on a 32-bit target: the byte length must fit
+            // the pointer type, or the overlap tests below would wrap.
+            let lim = konst(f, &mut em.g_insts, ivt, (u32::MAX >> (plan.w / 8).trailing_zeros()) as u128);
+            let fits = push(f, &mut em.g_insts, InstData::Icmp { cc: IntCC::Ule, args: [kv, lim] }, Type::I8);
+            guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, fits] }, Type::I8);
+            push(f, &mut em.g_insts, InstData::Unary { op: UnaryOp::Trunc, ty: pt, arg: kv }, pt)
         };
-        let esz = konst(f, &mut em.g_insts, Type::I64, (plan.w / 8).trailing_zeros() as u128);
-        let len = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Ishl, args: [k64, esz] }, Type::I64);
+        let esz = konst(f, &mut em.g_insts, pt, (plan.w / 8).trailing_zeros() as u128);
+        let len = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Ishl, args: [k64, esz] }, pt);
         let mut starts: FxHashMap<Inst, (Value, Value)> = FxHashMap::default();
         let mut range = |f: &mut Function, em: &mut Emitter, i: Inst| -> (Value, Value) {
             if let Some(&r) = starts.get(&i) {
@@ -1116,19 +1125,19 @@ fn transform(f: &mut Function, plan: &Plan) {
             };
             let a = em.uni(f, addr, Ctx::Guard);
             let lo = if offset != 0 {
-                let o = konst(f, &mut em.g_insts, Type::I64, offset as i64 as u64 as u128);
-                push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [a, o] }, Type::I64)
+                let o = konst(f, &mut em.g_insts, pt, offset as i64 as u64 as u128);
+                push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [a, o] }, pt)
             } else {
                 a
             };
             let (lo, hi) = if plan.rev.contains(&i) {
                 // Lane 0 is the top element: [lo + W - len, lo + W).
-                let wb = konst(f, &mut em.g_insts, Type::I64, (plan.w / 8) as u128);
-                let top = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [lo, wb] }, Type::I64);
-                let bot = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Isub, args: [top, len] }, Type::I64);
+                let wb = konst(f, &mut em.g_insts, pt, (plan.w / 8) as u128);
+                let top = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [lo, wb] }, pt);
+                let bot = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Isub, args: [top, len] }, pt);
                 (bot, top)
             } else {
-                (lo, push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [lo, len] }, Type::I64))
+                (lo, push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [lo, len] }, pt))
             };
             starts.insert(i, (lo, hi));
             (lo, hi)

@@ -1223,7 +1223,21 @@ impl<'a> LowerCx<'a> {
             }
             InstData::Icmp { .. } | InstData::Fcmp { .. } => true,
             InstData::Select { .. } => scalar,
-            InstData::Load { flags, .. } => return (scalar && !flags.contains(MemFlags::VOLATILE)).then_some(true),
+            // SIMD128 operations read their operands with `local.get`
+            // only (no scratch local, no `if`), like the scalar ones
+            // above: a vectorized loop's load-op-store chain stackifies.
+            InstData::VBinary { .. }
+            | InstData::VUnary { .. }
+            | InstData::VIcmp { .. }
+            | InstData::VFcmp { .. }
+            | InstData::Splat { .. }
+            | InstData::VSelect { .. }
+            | InstData::Shuffle { .. }
+            | InstData::ExtractLane { .. }
+            | InstData::InsertLane { .. } => true,
+            InstData::Load { flags, .. } => {
+                return ((scalar || ty == Type::V128) && !flags.contains(MemFlags::VOLATILE)).then_some(true);
+            }
             _ => false,
         };
         pure.then_some(false)

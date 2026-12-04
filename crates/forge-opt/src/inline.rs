@@ -1325,7 +1325,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     // Phase 2: the rest of the pipeline on the surviving functions. Their
     // bodies are all known now: the summaries are solved again as a whole,
     // which settles the recursive families.
-    let (_, late) = crate::pipeline_indices_sized(level, size);
+    let (_, late) = crate::pipeline_indices_sized(level, size, m.decls.ptr_32);
     let decls = &m.decls;
     let t0 = Instant::now();
     let solved = if no_attrs { None } else { crate::fnattr::solve_module(&m.bodies, decls) };
@@ -1395,7 +1395,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         }
         if f.opt_cap != 0 {
             let lv = crate::capped(level, f);
-            let (_, late) = crate::pipeline_indices_sized(lv, if lv == level { size } else { 0 });
+            let (_, late) = crate::pipeline_indices_sized(lv, if lv == level { size } else { 0 }, cx.decls.ptr_32);
             crate::run_pass_indices_with_clean(late.iter().copied(), f, &PassCtx { level: lv, ..cx }, clean);
         } else {
             crate::run_pass_indices_with_clean(late.iter().copied(), f, &cx, clean);
@@ -1698,7 +1698,7 @@ fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, ski
 /// resulting IR, declarations, and the summaries visible to this caller.
 /// Recheck the summaries actually queried by the previous evaluation.
 fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Option<&forge_ir::body_cache::FunctionCache>) -> u64 {
-    let (early, _) = crate::pipeline_indices_sized(cx.level, size);
+    let (early, _) = crate::pipeline_indices_sized(cx.level, size, cx.decls.ptr_32);
     let run = |f: &mut Function| crate::run_pass_indices_with_clean(early.iter().copied(), f, cx, 0);
     let Some((cache, key)) = cache.and_then(|c| c.key(body, cx.decls).map(|key| (c, key))) else {
         return run(body);
