@@ -23,7 +23,11 @@ fn text(out: &Output) -> String {
 }
 
 fn fixture() -> PathBuf {
-    let home = std::env::temp_dir().join(format!("forge-store-verify-{}", std::process::id()));
+    fixture_named("tampered")
+}
+
+fn fixture_named(name: &str) -> PathBuf {
+    let home = std::env::temp_dir().join(format!("forge-store-verify-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&home);
     let v1 = home.join("store/v1");
     let blob = v1.join("blobs").join(&SHA[..2]).join(SHA);
@@ -57,6 +61,7 @@ fn verify_reports_and_quarantines_tampered_entries() {
     let out = forge(&home, &["verify"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(text(&out).contains("2 quarantined"), "{}", text(&out));
+    assert!(text(&out).contains("2 problem(s) found: 2 moved to the quarantine;"), "{}", text(&out));
     assert!(!blob.exists());
     assert_eq!(fs::read_dir(home.join("store/v1/quarantine")).unwrap().count(), 2);
 
@@ -67,5 +72,30 @@ fn verify_reports_and_quarantines_tampered_entries() {
     let out = forge(&home, &["gc", "--all"]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(!home.join("store/v1/quarantine").exists());
+    fs::remove_dir_all(home).unwrap();
+}
+
+/// A shard verify cannot list is reported and fails the audit; it is not
+/// counted as moved.
+#[cfg(unix)]
+#[test]
+fn verify_fails_on_a_shard_it_cannot_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = fixture_named("unreadable");
+    let shard = home.join("store/v1/blobs").join(&SHA[..2]);
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&shard).is_ok() {
+        // Root reads it anyway.
+        fs::set_permissions(&shard, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(home).unwrap();
+        return;
+    }
+    let out = forge(&home, &["verify", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("cannot be read"), "{}", text(&out));
+    let out = forge(&home, &["verify"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("1 left in place"), "{}", text(&out));
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o755)).unwrap();
     fs::remove_dir_all(home).unwrap();
 }

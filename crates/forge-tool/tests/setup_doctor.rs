@@ -183,6 +183,35 @@ fn setup_records_the_toolchain_of_the_plugin() {
 }
 
 #[test]
+fn setup_refuses_a_backend_directory_others_can_write() {
+    let f = Fixture::new("open-dest");
+    let backend = f.home().join("backend");
+    fs::create_dir_all(&backend).unwrap();
+    let same_name = |a: &str, b: &str| {
+        let id = |flag| String::from_utf8(Command::new("id").arg(flag).output().unwrap().stdout).unwrap();
+        id(a).trim() == id(b).trim()
+    };
+    // Group-writable: the group of a new directory is shared with other
+    // users (macOS's `staff`), unless it is the user's private group.
+    let mut modes = vec![0o777];
+    if !same_name("-gn", "-un") {
+        modes.push(0o775);
+    }
+    for mode in modes {
+        fs::set_permissions(&backend, fs::Permissions::from_mode(mode)).unwrap();
+        let out = f.forge(&["setup", "--backend", f.0.join(PLUGIN).to_str().unwrap()], &[]);
+        assert_eq!(out.code, 1, "mode {mode:o}: {}{}", out.stdout, out.stderr);
+        assert!(out.stderr.contains("is untrusted") && out.stderr.contains("not installing there"), "{}", out.stderr);
+        assert!(!backend.join(PLUGIN).exists() && !f.marker().exists());
+        assert!(!f.home().join("bin/forge").exists());
+    }
+    // Private again: setup goes ahead.
+    fs::set_permissions(&backend, fs::Permissions::from_mode(0o700)).unwrap();
+    f.setup();
+    assert!(backend.join(PLUGIN).is_file());
+}
+
+#[test]
 fn a_newer_nightly_does_not_disable_the_plugin() {
     let f = Fixture::new("newer");
     f.setup();
