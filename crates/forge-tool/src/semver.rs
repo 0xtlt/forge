@@ -305,14 +305,15 @@ impl Comparator {
     fn rustsec_bounds(&self) -> (Bound, Bound) {
         let lo = self.lower();
         let major = self.major;
+        let pre_zero = |major, minor, patch| Version { major, minor, patch, pre: vec![Ident::Num(0)] };
         let caret_end = || match (self.minor, self.patch) {
-            (Some(m), Some(p)) if major == 0 && m == 0 => Version::new(0, 0, p + 1),
-            (Some(m), _) if major == 0 => Version::new(0, m + 1, 0),
-            _ => Version::new(major + 1, 0, 0),
+            (Some(m), Some(p)) if major == 0 && m == 0 => pre_zero(0, 0, p + 1),
+            (Some(m), _) if major == 0 => pre_zero(0, m + 1, 0),
+            _ => pre_zero(major + 1, 0, 0),
         };
         let tilde_end = || match self.minor {
-            Some(m) => Version::new(major, m + 1, 0),
-            None => Version::new(major + 1, 0, 0),
+            Some(m) => pre_zero(major, m + 1, 0),
+            None => pre_zero(major + 1, 0, 0),
         };
         match self.op {
             Op::Exact => (Bound::Inclusive(lo.clone()), Bound::Inclusive(lo)),
@@ -512,12 +513,21 @@ mod tests {
         assert!(rs(">= 1.0.0", "2.0.0-rc.1"));
         assert!(!rs(">= 1.0.0", "1.0.0-rc.1"));
         assert!(rs("^1.2", "1.9.0"));
+        assert!(!rs("^1.2", "2.0.0-0"));
+        assert!(!rs("^1.2", "2.0.0-alpha"));
         assert!(!rs("^1.2", "2.0.0"));
         assert!(rs("^0.2.3", "0.2.9"));
+        assert!(!rs("^0.2.3", "0.3.0-alpha"));
         assert!(!rs("^0.2.3", "0.3.0"));
         assert!(rs("^0.0.3", "0.0.3"));
+        assert!(!rs("^0.0.3", "0.0.4-alpha"));
         assert!(!rs("^0.0.3", "0.0.4"));
+        assert!(rs("~1.2", "1.2.9"));
+        assert!(!rs("~1.2", "1.3.0-0"));
+        assert!(!rs("~1.2", "1.3.0-alpha"));
+        assert!(!rs("~1.2", "1.3.0"));
         assert!(rs("~1.2.3", "1.2.9"));
+        assert!(!rs("~1.2.3", "1.3.0-alpha"));
         assert!(!rs("~1.2.3", "1.3.0"));
         assert!(rs(">= 0.6.14, < 1.0.0", "0.9.0"));
         assert!(!rs(">= 0.6.14, < 1.0.0", "1.0.0"));
