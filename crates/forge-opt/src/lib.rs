@@ -756,6 +756,37 @@ pub(crate) fn pipeline_indices(level: OptLevel) -> (&'static [usize], &'static [
     (early, late)
 }
 
+/// Passes that copy code to run faster (a loop's first turn, a tag's
+/// cases, a branch's tail, inline compares and copies): left out of both
+/// halves of the pipeline under `-Copt-level=s`/`z`
+/// ([`InlinePolicy::size_level`] above 0), where a smaller binary is the
+/// point (wasm32 modules most of all, whose `memcmp`/`memory.copy` are a
+/// call or one instruction).
+pub const SIZE_SKIPPED: &[&str] = &["peel", "tagsplit", "branch_dup", "slice_cmp", "small_copy"];
+
+/// [`pipeline_early`] or [`pipeline_late`] for a size level: without
+/// [`SIZE_SKIPPED`] when it is above 0.
+pub fn pipeline_sized(names: &'static [&'static str], size_level: u8) -> Vec<&'static str> {
+    names.iter().copied().filter(|n| size_level == 0 || !SIZE_SKIPPED.contains(n)).collect()
+}
+
+/// [`pipeline_indices`] for a size level (see [`pipeline_sized`]).
+pub(crate) fn pipeline_indices_sized(level: OptLevel, size_level: u8) -> (&'static [usize], &'static [usize]) {
+    if size_level == 0 {
+        return pipeline_indices(level);
+    }
+    type Plans = [(Vec<usize>, Vec<usize>); 4];
+    static PLANS: OnceLock<Plans> = OnceLock::new();
+    let plans = PLANS.get_or_init(|| {
+        [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3].map(|level| {
+            let indices = |names: &'static [&'static str]| pipeline_sized(names, 1).into_iter().map(pass_index).collect();
+            (indices(pipeline_early(level)), indices(pipeline_late(level)))
+        })
+    });
+    let (early, late) = &plans[level as usize];
+    (early, late)
+}
+
 /// [`run_pass`] of `PASSES[idx]`, known to be enabled.
 fn run_pass_at(
     idx: usize,

@@ -267,7 +267,7 @@ fn analyze(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &Loop
     } else {
         // Symbolic bounds: same base, constant offsets, equality exit.
         let n = nval?;
-        if !matches!(cc, IntCC::Eq | IntCC::Ne) || ty != Type::I64 {
+        if !matches!(cc, IntCC::Eq | IntCC::Ne) || ty != f.ptr_ty() {
             return None;
         }
         // N must be defined outside the loop.
@@ -285,8 +285,11 @@ fn analyze(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &Loop
         if step == 0 {
             return None;
         }
+        // (Offsets add up modulo 2^64; a narrower IV compares modulo its
+        // own width, which divides it.)
+        let width = ty.mask() as i64;
         loop {
-            let eq = x == nk;
+            let eq = (x ^ nk) & width == 0;
             let c = if cc == IntCC::Eq { eq } else { !eq };
             let stay = if exit_edge == 1 { c } else { !c };
             if !stay {

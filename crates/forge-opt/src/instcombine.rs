@@ -1378,6 +1378,12 @@ fn simplify_switch(c: &mut Cx, arg: Value, table: SwitchRef) -> Act {
 
 /// Folds a constant address addition into a memory access offset where
 /// the target can preserve the effective-address semantics.
+///
+/// Not with 32-bit pointers: the fold would be sound there (the access
+/// offset wraps modulo 2^32 like the `iadd`), but wasm32 already moves a
+/// small offset of a `notrap` access into its memarg and adds any other
+/// one at the access, so each access then recomputes what one shared sum
+/// held (`sort` at `-Oz`: 4% more instructions executed).
 fn fold_addr(c: &Cx, addr: Value, offset: i32) -> Option<(Value, i32)> {
     // Memory accesses don't need the non-null fact: look through it.
     if let Some(InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = c.def(addr) {

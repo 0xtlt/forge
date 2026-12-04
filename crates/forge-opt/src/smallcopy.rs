@@ -142,6 +142,12 @@ fn nonempty_copies(f: &Function, cfg: &forge_ir::analysis::Cfg) -> BitSet {
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    // On wasm32 (32-bit addresses) a copy is one `memory.copy`: the size
+    // tests and word moves would cost more instructions and bytes than the
+    // call they replace saves.
+    if f.ptr_32 {
+        return false;
+    }
     let mut sites = 0;
     let mut k = 0;
     let mut analysis = None;
@@ -159,7 +165,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             let InstData::MemOp { kind: kind @ (MemOpKind::Copy | MemOpKind::Move), args: [dst, src, len] } = *f.inst(i) else {
                 return None;
             };
-            if done.contains(&i) || iconst_of(f, len).is_some() || f.value_type(len) != Type::I64 {
+            if done.contains(&i) || iconst_of(f, len).is_some() || f.value_type(len) != f.ptr_ty() {
                 return None;
             }
             if !is_coarse(f, len) {
@@ -222,11 +228,12 @@ fn expand_shift(f: &mut Function, b: Block, at: usize, pos: usize, shift: ArrayS
     // Derive the other end of the shift from its source. Only the
     // library path needs addresses and sizes as separate values.
     let delta = shift.displacement;
-    let (ki, off) = make_const(f, Type::I64, delta as u64 as u128).unwrap();
+    let pty = f.ptr_ty();
+    let (ki, off) = make_const(f, pty, delta as i64 as u64 as u128).unwrap();
     f.append_inst(fallback, ki);
-    let (ai, dest) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [src, off] }, Type::I64);
+    let (ai, dest) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [src, off] }, pty);
     f.append_inst(fallback, ai);
-    let (li, new_len) = make1(f, *f.value_inst_data(len).unwrap(), Type::I64);
+    let (li, new_len) = make1(f, *f.value_inst_data(len).unwrap(), pty);
     f.append_inst(fallback, li);
     f.insts[move_inst.index()] = InstData::MemOp { kind: MemOpKind::Move, args: [dest, src, new_len] };
     f.append_inst(fallback, move_inst);
@@ -234,7 +241,7 @@ fn expand_shift(f: &mut Function, b: Block, at: usize, pos: usize, shift: ArrayS
     let origin = if delta > 0 {
         src
     } else {
-        let (i, end) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [src, len] }, Type::I64);
+        let (i, end) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [src, len] }, pty);
         f.append_inst(b, i);
         end
     };
@@ -247,8 +254,11 @@ fn expand_shift(f: &mut Function, b: Block, at: usize, pos: usize, shift: ArrayS
         let start = if delta > 0 { (n as i32 - 1) * delta } else { n as i32 * delta };
         let end = start + delta.abs();
         let mut loads = smallvec::SmallVec::<[(Value, i32); 2]>::new();
-        for offset in (start..end).step_by(16) {
-            let ty = if end - offset < 16 { Type::I64 } else { Type::V128 };
+        // (No vectors with 32-bit addresses: wasm32 targets have no SIMD
+        // unless asked for.)
+        let chunk = if f.ptr_32 { 8 } else { 16 };
+        for offset in (start..end).step_by(chunk) {
+            let ty = if end - offset < 16 || f.ptr_32 { Type::I64 } else { Type::V128 };
             let (i, value) = make1(f, InstData::Load { ty, flags: MemFlags::default(), addr: origin, offset }, ty);
             f.append_inst(fast, i);
             loads.push((value, offset));
@@ -286,7 +296,8 @@ fn expand(f: &mut Function, b: Block, at: usize, pos: usize, max: i64, nonempty:
         f.append_inst(blk, i);
         v
     };
-    let konst = |f: &mut Function, blk: Block, k: i64| ins(f, blk, InstData::Iconst { ty: Type::I64, imm: k }, Type::I64);
+    let pty = f.ptr_ty();
+    let konst = |f: &mut Function, blk: Block, k: i64| ins(f, blk, InstData::Iconst { ty: pty, imm: k }, pty);
     let term = |f: &mut Function, blk: Block, d: InstData| {
         let i = f.make_inst(d, &[]);
         f.append_inst(blk, i);
@@ -303,7 +314,7 @@ fn expand(f: &mut Function, b: Block, at: usize, pos: usize, max: i64, nonempty:
     let fl = MemFlags::default();
     let load = |f: &mut Function, blk: Block, ty: Type, addr: Value, offset: i32| ins(f, blk, InstData::Load { ty, flags: fl, addr, offset }, ty);
     let store = |f: &mut Function, blk: Block, value: Value, addr: Value, offset: i32| term(f, blk, InstData::Store { flags: fl, value, addr, offset });
-    let add = |f: &mut Function, blk: Block, a: Value, b: Value| ins(f, blk, InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }, Type::I64);
+    let add = |f: &mut Function, blk: Block, a: Value, b: Value| ins(f, blk, InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }, pty);
 
     // b: long copies call.
     let limit = konst(f, b, max);
@@ -333,7 +344,7 @@ fn expand(f: &mut Function, b: Block, at: usize, pos: usize, max: i64, nonempty:
     }
     let b1 = byte_copy.unwrap_or(lt4);
     let k1 = konst(f, b1, 1);
-    let h = ins(f, b1, InstData::Binary { op: BinaryOp::Ushr, args: [n, k1] }, Type::I64);
+    let h = ins(f, b1, InstData::Binary { op: BinaryOp::Ushr, args: [n, k1] }, pty);
     let x = load(f, b1, Type::I8, src, 0);
     let sh = add(f, b1, src, h);
     let y = load(f, b1, Type::I8, sh, 0);

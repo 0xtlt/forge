@@ -45,7 +45,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
     let uses = crate::util::use_counts(f);
     // Split from the end so earlier sites stay in the original block.
-    // The inline short compare costs ~35 instructions per site: O3 only.
+    // The inline short compare costs ~35 instructions per site: O3 only,
+    // and not on wasm32, where it grows a module by kilobytes (every sort
+    // of strings) and runs more instructions than the `memcmp` call.
     let short = cx.level == crate::OptLevel::O3 && f.ptr_ty() == Type::I64;
     for &(b, i, args) in sites.iter().rev() {
         expand(f, b, i, args, &uses, short);

@@ -1040,7 +1040,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             // closure behind a `&mut dyn FnMut` of a callee inlined above).
             let watch = level >= OptLevel::O2 && body.layout_insts().any(|(_, i)| matches!(body.inst(i), InstData::CallIndirect { .. }));
             let before: SmallVec<[FuncId; 8]> = if watch { direct_callees(&body).collect() } else { SmallVec::new() };
-            let clean = run_early(&mut body, fid, &cx, early_cache.as_ref());
+            let clean = run_early(&mut body, fid, &cx, info.size, early_cache.as_ref());
             if watch {
                 for g in direct_callees(&body) {
                     if g != fid && info.addr_taken.contains(g.index()) && !before.contains(&g) && !late.contains(&g) {
@@ -1325,7 +1325,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     // Phase 2: the rest of the pipeline on the surviving functions. Their
     // bodies are all known now: the summaries are solved again as a whole,
     // which settles the recursive families.
-    let (_, late) = crate::pipeline_indices(level);
+    let (_, late) = crate::pipeline_indices_sized(level, size);
     let decls = &m.decls;
     let t0 = Instant::now();
     let solved = if no_attrs { None } else { crate::fnattr::solve_module(&m.bodies, decls) };
@@ -1367,7 +1367,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             let id = FuncId::new(i);
             (summaries.get(id).map_or(0, |s| s.encode()), summaries.nounwind(id))
         }).collect();
-        (level as u8, attrs)
+        (level as u8 | size << 4, attrs)
     });
     let mut bodies: Vec<(FuncId, &mut Function)> = m.bodies.iter_mut().enumerate().filter_map(|(i, b)| b.as_mut().map(|b| (FuncId::new(i), b))).collect();
     let total: usize = bodies.iter().map(|(_, b)| b.insts.len()).sum();
@@ -1395,7 +1395,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         }
         if f.opt_cap != 0 {
             let lv = crate::capped(level, f);
-            let (_, late) = crate::pipeline_indices(lv);
+            let (_, late) = crate::pipeline_indices_sized(lv, if lv == level { size } else { 0 });
             crate::run_pass_indices_with_clean(late.iter().copied(), f, &PassCtx { level: lv, ..cx }, clean);
         } else {
             crate::run_pass_indices_with_clean(late.iter().copied(), f, &cx, clean);
@@ -1697,8 +1697,8 @@ fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, ski
 /// The bottom-up worker has finished inlining. Its early passes read the
 /// resulting IR, declarations, and the summaries visible to this caller.
 /// Recheck the summaries actually queried by the previous evaluation.
-fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, cache: Option<&forge_ir::body_cache::FunctionCache>) -> u64 {
-    let (early, _) = crate::pipeline_indices(cx.level);
+fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Option<&forge_ir::body_cache::FunctionCache>) -> u64 {
+    let (early, _) = crate::pipeline_indices_sized(cx.level, size);
     let run = |f: &mut Function| crate::run_pass_indices_with_clean(early.iter().copied(), f, cx, 0);
     let Some((cache, key)) = cache.and_then(|c| c.key(body, cx.decls).map(|key| (c, key))) else {
         return run(body);

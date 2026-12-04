@@ -122,6 +122,19 @@ pub fn iconst_of(f: &Function, v: Value) -> Option<(Type, u128)> {
     }
 }
 
+/// An integer constant of at most 64 bits as a signed value of its type:
+/// an `i32` pointer offset of `0xffff_fffc` is -4.
+#[inline]
+pub fn iconst_sext(f: &Function, v: Value) -> Option<i64> {
+    match *f.value_inst_data(v)? {
+        InstData::Iconst { ty, imm } if ty.is_int() && ty.bits() <= 64 => {
+            let sh = 64 - ty.bits();
+            Some((imm << sh) >> sh)
+        }
+        _ => None,
+    }
+}
+
 /// Integer or float constant bits.
 #[inline]
 pub fn const_of(f: &Function, v: Value) -> Option<(Type, u128)> {

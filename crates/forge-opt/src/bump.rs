@@ -54,10 +54,12 @@ fn root(f: &Function, v: Value) -> Value {
     v
 }
 
-/// `n = p + c`: `(p, c)`.
+/// `n = p + c`: `(p, c)`, `c` read as a signed value of the type (with
+/// 32-bit addresses, `p + 0xffff_fffc` steps back by 4: the sums wrap
+/// modulo 2^32, and so does a memory access offset).
 fn increment(f: &Function, n: Value) -> Option<(Value, i64)> {
     let InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } = *f.value_inst_data(n)? else { return None };
-    match (f.iconst_value(a), f.iconst_value(b)) {
+    match (crate::util::iconst_sext(f, a), crate::util::iconst_sext(f, b)) {
         (None, Some(c)) => Some((f.resolve(a), c)),
         (Some(c), None) => Some((f.resolve(b), c)),
         _ => None,
@@ -117,7 +119,7 @@ fn round(f: &mut Function, seen: &mut Vec<Value>) -> (bool, bool) {
                 for (k, &a) in f.list(bc.args).iter().enumerate() {
                     let n = f.resolve(a);
                     let Some(&param) = f.block_params(h).get(k) else { continue };
-                    if f.value_type(n) == Type::I64
+                    if f.value_type(n) == f.ptr_ty()
                         && increment(f, n).is_some_and(|(x, c)| c != 0 && root(f, x) == param)
                         && !cands.iter().any(|c| c.0 == n)
                         && !seen.contains(&n)
@@ -153,6 +155,8 @@ fn round(f: &mut Function, seen: &mut Vec<Value>) -> (bool, bool) {
             continue;
         }
         let Some((_, c)) = increment(f, n) else { continue };
+        let pty = f.ptr_ty();
+        let neg_c = crate::util::const_data(pty, c.wrapping_neg() as u64 as u128).unwrap();
         let pos_of = |f: &Function, i: Inst| f.block_insts(b).iter().position(|&x| x == i);
         let Some(npos) = pos_of(f, ni) else { continue };
         // `param` and its `nonnull` copies: the same address.
@@ -271,9 +275,9 @@ fn round(f: &mut Function, seen: &mut Vec<Value>) -> (bool, bool) {
                 // An invoke uses its cleanup arguments at the call, not at
                 // the terminator: reconstruct the old counter before that call.
                 let at = f.block_insts(ub).iter().position(|i| wholes.contains(i)).unwrap().min(f.end_insert_pos(ub));
-                let ki = f.make_inst(InstData::Iconst { ty: Type::I64, imm: c.wrapping_neg() }, &[Type::I64]);
+                let ki = f.make_inst(neg_c, &[pty]);
                 let kv = f.first_result(ki);
-                let qi = f.make_inst(InstData::Binary { op: BinaryOp::Iadd, args: [n, kv] }, &[Type::I64]);
+                let qi = f.make_inst(InstData::Binary { op: BinaryOp::Iadd, args: [n, kv] }, &[pty]);
                 f.blocks[ub.index()].insts.splice(at..at, [ki, qi]);
                 inst_block.resize(f.insts.len(), ub);
                 qs.push((ub, f.first_result(qi)));
@@ -282,9 +286,9 @@ fn round(f: &mut Function, seen: &mut Vec<Value>) -> (bool, bool) {
         let q = if wholes.is_empty() || out_of_loop {
             None
         } else {
-            let ki = f.make_inst(InstData::Iconst { ty: Type::I64, imm: c.wrapping_neg() }, &[Type::I64]);
+            let ki = f.make_inst(neg_c, &[pty]);
             let kv = f.first_result(ki);
-            let qi = f.make_inst(InstData::Binary { op: BinaryOp::Iadd, args: [n, kv] }, &[Type::I64]);
+            let qi = f.make_inst(InstData::Binary { op: BinaryOp::Iadd, args: [n, kv] }, &[pty]);
             f.blocks[b.index()].insts.splice(npos + 1..npos + 1, [ki, qi]);
             inst_block.resize(f.insts.len(), b);
             Some(f.first_result(qi))
@@ -335,9 +339,9 @@ fn round(f: &mut Function, seen: &mut Vec<Value>) -> (bool, bool) {
                 let dest = dest.unwrap();
                 let e = f.create_block();
                 f.blocks[e.index()].cold = f.blocks[dest.block.index()].cold;
-                let ki = f.make_inst(InstData::Iconst { ty: Type::I64, imm: c.wrapping_neg() }, &[Type::I64]);
+                let ki = f.make_inst(neg_c, &[pty]);
                 let kv = f.first_result(ki);
-                let qi = f.make_inst(InstData::Binary { op: BinaryOp::Iadd, args: [n, kv] }, &[Type::I64]);
+                let qi = f.make_inst(InstData::Binary { op: BinaryOp::Iadd, args: [n, kv] }, &[pty]);
                 let q = f.first_result(qi);
                 let args: SmallVec<[Value; 8]> = f.list(dest.args).iter().map(|&a| if family.contains(&f.resolve(a)) { q } else { a }).collect();
                 let bc = f.block_call(dest.block, &args);

@@ -3,7 +3,7 @@
 //! load of the body becomes `ldr w, [p], #64`. Bias both sides of the
 //! end comparison equally; integer equality is preserved even on wrap.
 use super::increment;
-use crate::util::{edge, edge_mut, incoming_edges, inst_blocks, make1, use_counts};
+use crate::util::{const_data, edge, edge_mut, incoming_edges, inst_blocks, make1, use_counts};
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 
@@ -61,7 +61,7 @@ fn cursor(f: &Function, header: Block) -> Option<Cursor> {
     let ValueDef::Param(h, idx) = f.value_def(param) else {
         return None;
     };
-    if h != header || f.value_type(param) != Type::I64 || !(2..=255).contains(&stride) {
+    if h != header || f.value_type(param) != f.ptr_ty() || !(2..=255).contains(&stride) {
         return None;
     }
     let InstData::Load { addr, offset, .. } = *f.inst(it.next()?) else {
@@ -184,20 +184,16 @@ pub(crate) fn run(f: &mut Function, _cx: &crate::PassCtx) -> bool {
         }
         let orig = edge(f, enter, e as usize);
         let mut args = f.list(orig.args).to_vec();
-        let (ki, k) = make1(
-            f,
-            InstData::Iconst {
-                ty: Type::I64,
-                imm: i64::from(c.bias),
-            },
-            Type::I64,
-        );
+        // With 32-bit addresses the sums wrap modulo 2^32 on both sides of
+        // the comparison alike, as do the access offsets.
+        let pty = f.ptr_ty();
+        let (ki, k) = make1(f, const_data(pty, i64::from(c.bias) as u64 as u128).unwrap(), pty);
         let plus = |x| InstData::Binary {
             op: BinaryOp::Iadd,
             args: [x, k],
         };
-        let (si, start) = make1(f, plus(args[c.param_index]), Type::I64);
-        let (ei, end) = make1(f, plus(c.end), Type::I64);
+        let (si, start) = make1(f, plus(args[c.param_index]), pty);
+        let (ei, end) = make1(f, plus(c.end), pty);
         let pos = f.end_insert_pos(pre);
         f.blocks[pre.index()].insts.splice(pos..pos, [ki, si, ei]);
         args[c.param_index] = start;
@@ -208,7 +204,7 @@ pub(crate) fn run(f: &mut Function, _cx: &crate::PassCtx) -> bool {
             match *f.inst(i) {
                 InstData::Binary { args: [_, old], .. } => {
                     let imm = f.iconst_value(old).unwrap().wrapping_sub(i64::from(c.bias));
-                    let (ki, k) = make1(f, InstData::Iconst { ty: Type::I64, imm }, Type::I64);
+                    let (ki, k) = make1(f, const_data(pty, imm as u64 as u128).unwrap(), pty);
                     let pos = f.block_insts(b).iter().position(|&j| j == i).unwrap();
                     f.blocks[b.index()].insts.insert(pos, ki);
                     f.map_args(i, |v| if v == old { k } else { v });

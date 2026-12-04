@@ -191,7 +191,7 @@ fn has_loop_pointer(f: &Function, rpo: &[Block]) -> bool {
                 continue;
             }
             for (&p, &a) in f.block_params(bc.block).iter().zip(f.list(bc.args)) {
-                if f.value_type(p) == Type::I64 {
+                if f.value_type(p) == f.ptr_ty() {
                     let bits = fed.entry(p).or_default();
                     *bits |= if fed_back(p, a) { 1 } else { 2 };
                     if *bits == 3 {
@@ -211,7 +211,23 @@ fn has_loop_pointer(f: &Function, rpo: &[Block]) -> bool {
 /// such a counter cannot reach 2^56 in any real run, so the scaled offset
 /// never wraps (and a valid address does not wrap around the address
 /// space).
+///
+/// With 32-bit addresses no count of turns is out of reach, so nothing
+/// rests on one: a small integer is a constant below 2^16 or a zero-extended
+/// 16-bit value (no counters, no sums), scaled by up to 128; every offset
+/// from a root is at most [`MAX_SPAN_32`] in magnitude, its largest value
+/// included; and there are no induction pointers. Whatever is compared then
+/// lies within 2^27 bytes, where integer order is address order modulo 2^32.
 fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
+    let p32 = f.ptr_32;
+    // A constant from 0 to `max` (a signed `i32` with 32-bit addresses).
+    let const_upto = |v: Value, max: u64| -> bool {
+        if p32 {
+            crate::util::iconst_sext(f, v).is_some_and(|k| (0..=max as i64).contains(&k))
+        } else {
+            iconst_of(f, v).is_some_and(|(_, k)| k <= u128::from(max))
+        }
+    };
     let Some(entry) = f.entry_block() else { return LowerBounds::default() };
     if !rpo.iter().any(|&b| b != entry && !f.block_params(b).is_empty()) {
         return LowerBounds::default();
@@ -242,7 +258,7 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
     }
     let tiny = |v: Value| match f.value_inst_data(v) {
         Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) => f.value_type(arg).bits() <= 16,
-        _ => iconst_of(f, v).is_some_and(|(_, k)| k <= 1 << 16),
+        _ => const_upto(v, 1 << 16),
     };
     // Which values are small: only a sum of two non-constants asks, and
     // most functions have none, so the fixpoint runs when the first one
@@ -251,12 +267,13 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
         let mut small = vec![false; n];
         let inst_small = |small: &[bool], i: Inst| -> bool {
             match *f.inst(i) {
-                InstData::Unary { op: UnaryOp::Uext, arg, .. } => f.value_type(arg).bits() <= 32,
-                InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                InstData::Unary { op: UnaryOp::Uext, arg, .. } => f.value_type(arg).bits() <= if p32 { 16 } else { 32 },
+                InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } if !p32 => {
                     let (x, y) = (f.resolve(x), f.resolve(y));
                     (small[x.index()] && tiny(y)) || (tiny(x) && small[y.index()])
                 }
-                _ => iconst_of(f, f.first_result(i)).is_some_and(|(_, k)| k < 1 << 32),
+                InstData::Binary { .. } => false,
+                _ => const_upto(f.first_result(i), if p32 { (1 << 16) - 1 } else { (1 << 32) - 1 }),
             }
         };
         // Only an addition depends on other values (hence on the params): the
@@ -285,9 +302,10 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
                 }
             }
         };
-        // Optimistic fixpoint: params start small and only lose it.
+        // Optimistic fixpoint: params start small and only lose it (with
+        // 32-bit addresses, a param is never small).
         for p in incoming.keys() {
-            small[p.index()] = f.value_type(*p).is_int();
+            small[p.index()] = !p32 && f.value_type(*p).is_int();
         }
         let mut converged = false;
         for _ in 0..16 {
@@ -328,6 +346,12 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
     };
     let mut slots: rustc_hash::FxHashMap<Value, (StackSlot, i64)> = rustc_hash::FxHashMap::default();
     let mut walk = vec![(Value::INVALID, 0i64, true); n];
+    // With 32-bit addresses: the largest offset from the root (the
+    // smallest is in `walk`), which bounds what the walk follows.
+    let mut top = if p32 { vec![0i64; n] } else { Vec::new() };
+    // The most a non-negative offset adds with 32-bit addresses: a small
+    // integer (below 2^16 + 1) times 128.
+    const NONNEG_32: i64 = ((1 << 16) + 1) * 128;
     let mut defb = vec![Block::INVALID; n];
     let get = |walk: &[(Value, i64, bool)], v: Value| -> (Value, i64, bool) {
         let w = walk[v.index()];
@@ -343,40 +367,69 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
             }
             let r = f.first_result(i);
             defb[r.index()] = b;
-            if f.value_type(r) != Type::I64 {
+            if f.value_type(r) != f.ptr_ty() {
                 continue;
             }
             let off = |w: (Value, i64, bool), k: Option<i64>| match k {
                 Some(o) => (w.0, o, w.2),
                 None => (r, 0, true),
             };
+            // An added constant (a signed `i32` with 32-bit addresses).
+            let k_of = |k: u128| if p32 { i64::from(k as u32 as i32) } else { k as u64 as i64 };
+            let top_of = |top: &[i64], v: Value| if walk[v.index()].0.is_valid() { top[v.index()] } else { 0 };
+            // With 32-bit addresses, the largest offset of the result.
+            let mut hi = 0i64;
             let w = match *f.inst(i) {
-                InstData::Unary { op: UnaryOp::NonNull, arg, .. } => get(&walk, f.resolve(arg)),
+                InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
+                    let arg = f.resolve(arg);
+                    if p32 {
+                        hi = top_of(&top, arg);
+                    }
+                    get(&walk, arg)
+                }
                 InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
                     let (x, y) = (f.resolve(x), f.resolve(y));
                     if let Some((_, k)) = iconst_of(f, y) {
                         let w = get(&walk, x);
-                        off(w, w.1.checked_add(k as u64 as i64))
+                        if p32 {
+                            hi = top_of(&top, x).saturating_add(k_of(k));
+                        }
+                        off(w, w.1.checked_add(k_of(k)))
                     } else if let Some((_, k)) = iconst_of(f, x) {
                         let w = get(&walk, y);
-                        off(w, w.1.checked_add(k as u64 as i64))
+                        if p32 {
+                            hi = top_of(&top, y).saturating_add(k_of(k));
+                        }
+                        off(w, w.1.checked_add(k_of(k)))
                     } else {
                         let small = small.get_or_insert_with(&compute_small);
-                        if nonneg(small, y) {
-                            let w = get(&walk, x);
-                            (w.0, w.1, false)
+                        let base = if nonneg(small, y) {
+                            Some(x)
                         } else if nonneg(small, x) {
-                            let w = get(&walk, y);
-                            (w.0, w.1, false)
+                            Some(y)
                         } else {
-                            (r, 0, true)
+                            None
+                        };
+                        match base {
+                            Some(base) => {
+                                let w = get(&walk, base);
+                                if p32 {
+                                    hi = top_of(&top, base).saturating_add(NONNEG_32);
+                                }
+                                (w.0, w.1, false)
+                            }
+                            None => (r, 0, true),
                         }
                     }
                 }
                 InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => match iconst_of(f, y) {
                     Some((_, k)) => {
-                        let w = get(&walk, f.resolve(x));
-                        off(w, w.1.checked_sub(k as u64 as i64))
+                        let x = f.resolve(x);
+                        let w = get(&walk, x);
+                        if p32 {
+                            hi = top_of(&top, x).saturating_sub(k_of(k));
+                        }
+                        off(w, w.1.checked_sub(k_of(k)))
                     }
                     None => (r, 0, true),
                 },
@@ -386,8 +439,23 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
                 }
                 _ => (r, 0, true),
             };
+            if p32 {
+                // Every offset from the root stays within the window.
+                if w.0 == r || w.1 < -MAX_SPAN_32 || hi > MAX_SPAN_32 || hi < w.1 {
+                    walk[r.index()] = (r, 0, true);
+                    top[r.index()] = 0;
+                } else {
+                    walk[r.index()] = w;
+                    top[r.index()] = hi;
+                }
+                continue;
+            }
             walk[r.index()] = w;
         }
+    }
+    // A pointer that only moves up in a loop can wrap around 32 bits.
+    if p32 {
+        return LowerBounds { walk, iv: rustc_hash::FxHashMap::default(), slots };
     }
     // Induction pointers: every incoming value is the param itself plus a
     // non-negative amount, or at least one common root (defined in a block
@@ -458,7 +526,20 @@ type Spans = rustc_hash::FxHashMap<Value, Span>;
 /// size stay far from the width of an address.
 const MAX_SPAN: i64 = 1 << 48;
 
+/// [`MAX_SPAN`] for 32-bit addresses. Every span, offset and size compared
+/// is at most 2^24 in magnitude, so two ranges that are apart as integers
+/// lie within 2^27 bytes of each other and stay apart modulo 2^32: a
+/// wrapping address is never taken for a distant one.
+const MAX_SPAN_32: i64 = 1 << 24;
+
+/// The largest span, offset or size followed for `f`'s address width.
+#[inline]
+fn max_span(ptr_32: bool) -> i64 {
+    if ptr_32 { MAX_SPAN_32 } else { MAX_SPAN }
+}
+
 fn span_of(f: &Function, spans: &Spans, v: Value) -> Option<Span> {
+    let max = max_span(f.ptr_32);
     let (base, off) = decompose(f, v, 0);
     let (base, lo, hi) = match base {
         Base::Unknown => return None,
@@ -466,7 +547,7 @@ fn span_of(f: &Function, spans: &Spans, v: Value) -> Option<Span> {
         _ => (base, 0, 0),
     };
     let (lo, hi) = (lo.checked_add(off)?, hi.checked_add(off)?);
-    (lo >= -MAX_SPAN && hi <= MAX_SPAN).then_some((base, lo, hi))
+    (lo >= -max && hi <= max).then_some((base, lo, hi))
 }
 
 /// The bounded dynamic addresses of `f`: a base plus or minus an integer
@@ -525,7 +606,7 @@ impl SpanWalk {
             }
         }
         joined_dirty.clear();
-        if !f.ptr_32 && rpo.iter().any(|&b| Self::carries(f, entry, b)) {
+        if rpo.iter().any(|&b| Self::carries(f, entry, b)) {
             edges.resize(f.blocks.len(), (0, 0));
             for &b in rpo {
                 if let Some(t) = f.terminator(b) {
@@ -560,7 +641,7 @@ impl SpanWalk {
 
     #[inline]
     fn carries(f: &Function, entry: Option<Block>, b: Block) -> bool {
-        Some(b) != entry && f.block_params(b).iter().any(|&p| f.value_type(p) == Type::I64)
+        Some(b) != entry && f.block_params(b).iter().any(|&p| f.value_type(p) == f.ptr_ty())
     }
 
     fn bound(f: &Function, v: Value) -> Option<i64> {
@@ -586,7 +667,7 @@ impl SpanWalk {
             }
             _ => crate::instcombine::umax_upto(f, v, 0, 3),
         };
-        (m <= MAX_SPAN as u128).then_some(m as i64)
+        (m <= max_span(f.ptr_32) as u128).then_some(m as i64)
     }
 
     #[inline]
@@ -610,7 +691,7 @@ impl SpanWalk {
         let s = match *d {
             InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Isub), args: [x, y] } => {
                 let r = f.first_result(i);
-                if f.value_type(r) != Type::I64 || is_iconst(f, y) || is_iconst(f, x) {
+                if f.value_type(r) != f.ptr_ty() || is_iconst(f, y) || is_iconst(f, x) {
                     return;
                 }
                 let (root, m) = match (Self::bound(f, y), op) {
@@ -622,10 +703,11 @@ impl SpanWalk {
                     _ => return,
                 };
                 let (down, up) = if op == BinaryOp::Iadd { (0, m) } else { (m, 0) };
-                // (Both bounds are at most 2^49 in magnitude here.)
+                // (Both bounds are at most twice the largest span in
+                // magnitude here.)
                 span_of(f, &self.spans, root).map(|(base, lo, hi)| (base, lo - down, hi + up))
             }
-            InstData::Select { args: [x, y], .. } if f.value_type(f.first_result(i)) == Type::I64 => {
+            InstData::Select { args: [x, y], .. } if f.value_type(f.first_result(i)) == f.ptr_ty() => {
                 match (span_of(f, &self.spans, x), span_of(f, &self.spans, y)) {
                     (Some(x), Some(y)) => Self::hull(x, y),
                     _ => None,
@@ -633,7 +715,8 @@ impl SpanWalk {
             }
             _ => return,
         };
-        if let Some(s) = s.filter(|s| s.1 >= -MAX_SPAN && s.2 <= MAX_SPAN) {
+        let max = max_span(f.ptr_32);
+        if let Some(s) = s.filter(|s| s.1 >= -max && s.2 <= max) {
             self.spans.insert(f.first_result(i), s);
         }
     }
@@ -655,7 +738,7 @@ impl SpanWalk {
             let Some(&p) = ps.get(k) else { continue };
             let pi = p.index();
             let st = self.joined_state[pi];
-            if st == 2 || f.value_type(p) != Type::I64 {
+            if st == 2 || f.value_type(p) != f.ptr_ty() {
                 continue;
             }
             let s = span_of(f, &self.spans, a);
@@ -1828,7 +1911,7 @@ impl AliasInfo {
                             slots.n += 1;
                         }
                     }
-                    if !f.ptr_32 && matches!(*d, InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } | InstData::Select { .. }) {
+                    if matches!(*d, InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } | InstData::Select { .. }) {
                         span.inst(f, i, d);
                     }
                 }
@@ -1925,7 +2008,7 @@ impl AliasInfo {
                             taint = Err((tv, u32::MAX, seen));
                         }
                     }
-                    if !f.ptr_32 && matches!(*d, InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } | InstData::Select { .. }) {
+                    if matches!(*d, InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } | InstData::Select { .. }) {
                         span.inst(f, i, d);
                     }
                 }
@@ -1977,7 +2060,7 @@ impl AliasInfo {
             Err(r) => r,
         };
         let root_bit = if taint.is_empty() { Vec::new() } else { f.noalias_args.iter().take(32).enumerate().map(|(k, &i)| (i, 1u32 << k)).collect() };
-        let lb = if !f.ptr_32 && (lb || crate::options().alias_lb_eager) { lower_bounds(f, rpo) } else { LowerBounds::default() };
+        let lb = if lb || crate::options().alias_lb_eager { lower_bounds(f, rpo) } else { LowerBounds::default() };
         let SpanWalk { spans, edges: span_edges, joined_state, joined_val, joined_dirty, .. } = span;
         scratch.taint_seen = taint_seen;
         scratch.span_edges = span_edges;
@@ -2034,7 +2117,8 @@ impl AliasInfo {
             return false;
         }
         // Far from the width of an address, so that nothing wraps.
-        let small = |l: &Loc| l.off.unsigned_abs() <= MAX_SPAN as u64 && l.size <= MAX_SPAN as u64;
+        let max = max_span(self.ptr_32) as u64;
+        let small = |l: &Loc| l.off.unsigned_abs() <= max && l.size <= max;
         small(a)
             && small(b)
             && (ahi + a.off + a.size as i64 <= blo + b.off || bhi + b.off + b.size as i64 <= alo + a.off)
@@ -2043,7 +2127,7 @@ impl AliasInfo {
     /// The access `a` of slot `s` is before whatever is accessed as `b`
     /// based on `v`, by the lower bounds of [`lower_bounds`].
     fn slot_lb_apart(&self, s: StackSlot, a: &Loc, v: Value, b: &Loc) -> bool {
-        if a.size == u64::MAX || b.size == u64::MAX {
+        if a.size == u64::MAX || b.size == u64::MAX || !self.lb_window(a, b) {
             return false;
         }
         let Some(&w) = self.lb.walk.get(v.index()) else { return false };
@@ -2053,7 +2137,9 @@ impl AliasInfo {
             None => (r, o),
         };
         self.lb.slots.get(&r).is_some_and(|&(rs, ro)| {
-            rs == s && i128::from(ro) + i128::from(o) + i128::from(b.off) >= i128::from(a.off) + i128::from(a.size)
+            rs == s
+                && (!self.ptr_32 || ro.unsigned_abs() <= MAX_SPAN_32 as u64)
+                && i128::from(ro) + i128::from(o) + i128::from(b.off) >= i128::from(a.off) + i128::from(a.size)
         })
     }
 
@@ -2129,8 +2215,15 @@ impl AliasInfo {
     /// `a` (based on `x`) and `b` (based on `y`) are apart by the lower
     /// bounds of [`lower_bounds`]: over a common root, one access is exact
     /// and the other one starts at or past its end.
+    /// With 32-bit addresses, both accesses are small enough for the lower
+    /// bounds to compare them (see [`lower_bounds`]).
+    fn lb_window(&self, a: &Loc, b: &Loc) -> bool {
+        let small = |l: &Loc| l.off.unsigned_abs() <= MAX_SPAN_32 as u64 && l.size <= MAX_SPAN_32 as u64;
+        !self.ptr_32 || (small(a) && small(b))
+    }
+
     fn lb_apart(&self, x: Value, a: &Loc, y: Value, b: &Loc) -> bool {
-        if self.lb.walk.is_empty() || a.size == u64::MAX || b.size == u64::MAX {
+        if self.lb.walk.is_empty() || a.size == u64::MAX || b.size == u64::MAX || !self.lb_window(a, b) {
             return false;
         }
         let cands = |v: Value| -> SmallVec<[(Value, i64, bool); 3]> {
@@ -2340,6 +2433,82 @@ block0(p: i32):
         // A four-byte access crosses the signed offset boundary.
         let ir = ir.replace("0xffffffff", "0x7fffffff").replace("isub p, one", "iadd a, one");
         assert!(first_two_alias(&ir));
+    }
+
+    #[test]
+    fn ptr32_spans_stay_far_from_the_wrap() {
+        // `p + (x & 7)` (4 bytes) ends before `p + 16`.
+        let ir = r#"
+ptr32
+func @f(i32, i32) -> i32 export {
+block0(p: i32, x: i32):
+  seven = iconst.i32 7
+  m = band x, seven
+  a = iadd p, m
+  y = load.i32 a
+  z = load.i32 p+16
+  r = iadd y, z
+  return r
+}
+"#;
+        assert!(!first_two_alias(ir));
+        // A bound past 2^24 is not followed: `p + (x & 0x7fffffff)` may
+        // reach `p + 16`, and is not taken to stay above `p - 16` either.
+        assert!(first_two_alias(&ir.replace("iconst.i32 7", "iconst.i32 0x7fffffff")));
+        assert!(!first_two_alias(&ir.replace("p+16", "p-16").replace("iconst.i32 7", "iconst.i32 0xffffff")));
+        assert!(first_two_alias(&ir.replace("p+16", "p-16").replace("iconst.i32 7", "iconst.i32 0x1ffffff")));
+        // Above `p` and below it again by a select of two spans.
+        let sel = ir.replace("a = iadd p, m", "b = isub p, m\n  c = iadd p, m\n  a = select x, b, c");
+        assert!(!first_two_alias(&sel));
+        assert!(first_two_alias(&sel.replace("p+16", "p-8")));
+    }
+
+    #[test]
+    fn ptr32_lower_bounds_need_no_count_of_turns() {
+        // `q = v4 + (h << 2)` (h a zero-extended i16) is at least 8 bytes
+        // past `v0`, so the store through it misses the load of `v0`; the
+        // induction pointer `v5` that starts there could wrap around 32
+        // bits and gives no such fact.
+        let src = r#"
+ptr32
+func @f(i32, i32) -> i32 export {
+block0(v0: i32, v1: i32):
+  v2 = load.i32 notrap v0
+  v3 = iconst.i32 8
+  v4 = iadd v0, v3
+  jump block1(v4)
+block1(v5: i32):
+  h = load.i16 notrap v5
+  w = uext.i32 h
+  k = iconst.i32 2
+  s = ishl w, k
+  q = iadd v4, s
+  store v2, q
+  store v2, v5-4
+  four = iconst.i32 4
+  n = iadd v5, four
+  c = icmp ult n, v1
+  brif c, block1(n), block2
+block2:
+  return v2
+}
+"#;
+        let x = lb_facts(src);
+        assert!(x.gate);
+        assert!(x.eager.iv.is_empty());
+        assert!(!x.licm.may_alias(&x.locs[0], &x.locs[2]));
+        assert!(x.licm.may_alias(&x.locs[0], &x.locs[3]));
+        // A 32-bit index is not small: `w << 2` can wrap to below `v0`.
+        let wide = lb_facts(&src.replace("h = load.i16 notrap v5\n  w = uext.i32 h", "w = load.i32 notrap v5"));
+        assert!(wide.licm.may_alias(&wide.locs[0], &wide.locs[2]));
+        // Nor is a loop counter: it could reach anything.
+        let counter = src
+            .replace("jump block1(v4)", "z = iconst.i32 0\n  jump block1(v4, z)")
+            .replace("block1(v5: i32):", "block1(v5: i32, i: i32):")
+            .replace("s = ishl w, k", "s = ishl i, k\n  one = iconst.i32 1\n  j = iadd i, one")
+            .replace("brif c, block1(n), block2", "brif c, block1(n, j), block2");
+        let counter = lb_facts(&counter);
+        assert!(counter.licm.may_alias(&counter.locs[0], &counter.locs[2]));
     }
 
     #[test]

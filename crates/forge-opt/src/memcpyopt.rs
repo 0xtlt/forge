@@ -196,8 +196,9 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
                                 let ns = if k == 0 {
                                     fa.src
                                 } else {
-                                    let (ci, c) = make_const(f, Type::I64, k as u64 as u128).unwrap();
-                                    let (ai, a) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [fa.src, c] }, Type::I64);
+                                    let ptr_ty = f.ptr_ty();
+                                    let (ci, c) = make_const(f, ptr_ty, k as u64 as u128).unwrap();
+                                    let (ai, a) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [fa.src, c] }, ptr_ty);
                                     f.blocks[b.index()].insts.insert(idx, ai);
                                     f.blocks[b.index()].insts.insert(idx, ci);
                                     idx += 2;
@@ -499,8 +500,9 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
                     let to = if rel == 0 {
                         d
                     } else {
-                        let (ci, c) = make_const(f, Type::I64, rel as u64 as u128).unwrap();
-                        let (ai, a) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [d, c] }, Type::I64);
+                        let ptr_ty = f.ptr_ty();
+                        let (ci, c) = make_const(f, ptr_ty, rel as u64 as u128).unwrap();
+                        let (ai, a) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [d, c] }, ptr_ty);
                         order.extend([ci, ai]);
                         a
                     };
@@ -610,18 +612,19 @@ fn narrow_copies(f: &mut Function, escaped: &BitSet, slots: &[StackSlot]) -> boo
         if calls > 1 && len - kept < NARROW_CALL * (calls - 1) {
             continue;
         }
+        let ptr_ty = f.ptr_ty();
         let mut new: Vec<Inst> = Vec::new();
         for &(a, e) in &merged {
             let (dp, sp) = if a == 0 {
                 (d, src)
             } else {
-                let (ci, c) = make_const(f, Type::I64, a as u128).unwrap();
-                let (di, dv) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [d, c] }, Type::I64);
-                let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [src, c] }, Type::I64);
+                let (ci, c) = make_const(f, ptr_ty, a as u128).unwrap();
+                let (di, dv) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [d, c] }, ptr_ty);
+                let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [src, c] }, ptr_ty);
                 new.extend([ci, di, si]);
                 (dv, sv)
             };
-            let (li, lv) = make_const(f, Type::I64, (e - a) as u128).unwrap();
+            let (li, lv) = make_const(f, ptr_ty, (e - a) as u128).unwrap();
             new.push(li);
             new.push(f.make_inst(InstData::MemOp { kind: MemOpKind::Copy, args: [dp, sp, lv] }, &[]));
         }

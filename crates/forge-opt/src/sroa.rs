@@ -40,6 +40,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 const MAX_MEMOP_EXPAND: u64 = 128;
+/// Copies and fills of up to this many bytes are expanded on wasm32 even
+/// for slots that are only copied (see [`expand_memops`]): one `i64` load
+/// and store.
+const WASM_MEMOP_INLINE: u128 = 8;
 /// Field stores on the edges entering escaped regions (accesses x edges,
 /// over the slots promoted outside their escaped region) a function may
 /// have, in all and per instruction, before the slots that need more than
@@ -484,12 +488,35 @@ pub fn sroa(f: &mut Function) -> bool {
 
 /// Expands small constant-length memory operations touching promotable slots
 /// into loads and stores.
+///
+/// On wasm32 (32-bit addresses) `memory.copy` and `memory.fill` are one
+/// instruction each, where the expansion is a load and a store per word: a
+/// copy longer than [`WASM_MEMOP_INLINE`] bytes is expanded only for a slot
+/// whose fields are read or written one by one, which promotion then turns
+/// into values. A slot only ever copied in and out keeps its bulk copies.
 fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
     let mut todo = BitSet::new(f.insts.len());
     for su in &an.slots {
         if !su.bad {
             for &(i, _) in &su.memops {
                 todo.insert(i.index());
+            }
+        }
+    }
+    if f.ptr_32 {
+        let fields = |i: Inst, v: Value| {
+            an.derived(f, v).is_some_and(|(s, _)| {
+                let su = &an.slots[s.index()];
+                !su.bad && !su.accesses.is_empty() && su.memops.iter().any(|&(m, _)| m == i)
+            })
+        };
+        for su in &an.slots {
+            for &(i, _) in &su.memops {
+                let InstData::MemOp { kind, args: [dst, src, len] } = *f.inst(i) else { continue };
+                let long = iconst_of(f, len).is_none_or(|(_, k)| k > WASM_MEMOP_INLINE);
+                if long && !fields(i, dst) && (kind == MemOpKind::Set || !fields(i, src)) {
+                    todo.remove(i.index());
+                }
             }
         }
     }

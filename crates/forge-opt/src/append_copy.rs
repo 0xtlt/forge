@@ -43,12 +43,15 @@ fn other(args: [Value; 2], v: Value) -> Option<Value> {
 
 fn stepped(f: &Function, v: Value, base: Value, step: i64) -> bool {
     matches!(f.value_inst_data(v), Some(&InstData::Binary { op: BinaryOp::Iadd, args })
-        if other(args, base).and_then(|k| f.iconst_value(k)) == Some(step))
+        if other(args, base).and_then(|k| iconst_sext(f, k)) == Some(step))
 }
 
 fn recognize(f: &Function, h: Block) -> Option<CopyLoop> {
+    // Every pointer, count and field is `usize` wide; the guards of
+    // `expand` compare unsigned distances, which hold modulo 2^32 too.
+    let pty = f.ptr_ty();
     let params = f.block_params(h);
-    if params.len() != 3 || params.iter().any(|&v| f.value_type(v) != Type::I64) {
+    if params.len() != 3 || params.iter().any(|&v| f.value_type(v) != pty) {
         return None;
     }
     let [test] = *f.block_insts(h) else { return None };
@@ -74,7 +77,7 @@ fn recognize(f: &Function, h: Block) -> Option<CopyLoop> {
             {
                 byte = Some(f.first_result(i))
             }
-            InstData::Load { ty: Type::I64, addr, offset, flags } if cap.is_none() && !flags.contains(MemFlags::VOLATILE) => {
+            InstData::Load { ty, addr, offset, flags } if ty == pty && cap.is_none() && !flags.contains(MemFlags::VOLATILE) => {
                 cap = Some((f.first_result(i), addr, offset))
             }
             InstData::Binary { op: BinaryOp::Iadd, .. } | InstData::Icmp { .. } | InstData::Brif { .. } => {}
@@ -96,8 +99,8 @@ fn recognize(f: &Function, h: Block) -> Option<CopyLoop> {
     let latch = else_dest.block;
     let its: smallvec::SmallVec<[Inst; 6]> = plain(f, latch).collect();
     let &[ptr, add, write, inc, save, jump] = its.as_slice() else { return None };
-    let InstData::Load { ty: Type::I64, addr, offset: ptr_off, flags } = *f.inst(ptr) else { return None };
-    if addr != slot || flags.contains(MemFlags::VOLATILE) {
+    let InstData::Load { ty, addr, offset: ptr_off, flags } = *f.inst(ptr) else { return None };
+    if ty != pty || addr != slot || flags.contains(MemFlags::VOLATILE) {
         return None;
     }
     let InstData::Binary { op: BinaryOp::Iadd, args } = *f.inst(add) else { return None };
@@ -147,6 +150,7 @@ fn expand(f: &mut Function, c: CopyLoop, cx: &PassCtx) -> Option<()> {
     if dest.block != c.header {
         return None;
     }
+    let pty = f.ptr_ty();
     let initial: [Value; 3] = f.list(dest.args).try_into().ok()?;
     let (n, src, zero) = (initial[c.count], initial[c.cursor], initial[c.len]);
     if f.iconst_value(zero) != Some(0) {
@@ -160,7 +164,7 @@ fn expand(f: &mut Function, c: CopyLoop, cx: &PassCtx) -> Option<()> {
             continue;
         }
         let InstData::Store { addr, flags, value, offset } = *f.inst(i) else { break };
-        if addr != c.slot || f.value_type(value) != Type::I64 || flags.contains(MemFlags::VOLATILE) {
+        if addr != c.slot || f.value_type(value) != pty || flags.contains(MemFlags::VOLATILE) {
             break;
         }
         let k = [c.cap_off, c.ptr_off, c.len_off].iter().position(|&off| off == offset)?;
@@ -180,7 +184,8 @@ fn expand(f: &mut Function, c: CopyLoop, cx: &PassCtx) -> Option<()> {
         return None;
     }
     let offsets = [c.cap_off, c.ptr_off, c.len_off];
-    if offsets.iter().enumerate().any(|(i, x)| offsets[i + 1..].iter().any(|y| x.abs_diff(*y) < 8)) {
+    let word = f.ptr_bytes() as i32;
+    if offsets.iter().enumerate().any(|(i, x)| offsets[i + 1..].iter().any(|y| x.abs_diff(*y) < word as u32)) {
         return None;
     }
     // The endpoint must be available at the original entry.
@@ -205,7 +210,7 @@ fn expand(f: &mut Function, c: CopyLoop, cx: &PassCtx) -> Option<()> {
         f.append_inst(b, i);
         v
     };
-    let bin = |f: &mut Function, b, op, x, y| emit(f, b, InstData::Binary { op, args: [x, y] }, Type::I64);
+    let bin = |f: &mut Function, b, op, x, y| emit(f, b, InstData::Binary { op, args: [x, y] }, pty);
     let bound = |f: &mut Function, limit| emit(f, pre, InstData::Icmp { cc: IntCC::Ule, args: [n, limit] }, Type::I8);
     let and = |f: &mut Function, x, y| emit(f, pre, InstData::Binary { op: BinaryOp::Band, args: [x, y] }, Type::I8);
     let available = bin(f, pre, BinaryOp::Isub, c.end, src);
@@ -218,14 +223,14 @@ fn expand(f: &mut Function, c: CopyLoop, cx: &PassCtx) -> Option<()> {
     if check_fields.contains(&true) {
         let lo = *offsets.iter().min()?;
         let hi = *offsets.iter().max()?;
-        let constant = |f: &mut Function, imm| emit(f, pre, InstData::Iconst { ty: Type::I64, imm }, Type::I64);
+        let constant = |f: &mut Function, imm: i64| emit(f, pre, const_data(pty, imm as u64 as u128).unwrap(), pty);
         let fields = if lo == 0 {
             c.slot
         } else {
             let offset = constant(f, i64::from(lo));
             bin(f, pre, BinaryOp::Iadd, c.slot, offset)
         };
-        let span = constant(f, i64::from(hi) - i64::from(lo) + 8);
+        let span = constant(f, i64::from(hi) - i64::from(lo) + i64::from(word));
         for (ptr, check) in [src, dst].into_iter().zip(check_fields) {
             if check {
                 let before = bin(f, pre, BinaryOp::Isub, fields, ptr);

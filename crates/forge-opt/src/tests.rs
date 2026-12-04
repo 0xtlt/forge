@@ -200,3 +200,19 @@ fn fold_leaves_target_nans() {
     assert_eq!(fold::unary(UnaryOp::Sqrt, Type::F64, Type::F64, nan2), Some(nan2));
     assert_eq!(fold::binary(BinaryOp::Fcopysign, Type::F64, inf, nan2), Some(b64(f64::NEG_INFINITY)));
 }
+
+#[test]
+fn size_levels_leave_out_the_code_duplicating_passes() {
+    for level in [OptLevel::O2, OptLevel::O3] {
+        for names in [crate::pipeline_early(level), crate::pipeline_late(level)] {
+            assert_eq!(crate::pipeline_sized(names, 0), names);
+            let small = crate::pipeline_sized(names, 2);
+            assert!(small.iter().all(|n| !crate::SIZE_SKIPPED.contains(n)), "{small:?}");
+            assert_eq!(small.len() + names.iter().filter(|n| crate::SIZE_SKIPPED.contains(n)).count(), names.len());
+        }
+    }
+    // Each one is in a pipeline (a renamed pass would silently stay).
+    for skipped in crate::SIZE_SKIPPED {
+        assert!(crate::pipeline(OptLevel::O2).contains(skipped), "{skipped}");
+    }
+}

@@ -1024,10 +1024,12 @@ fn canonical_store_addr(f: &Function, addr: Value, offset: i32) -> (StoreBase, i
                 }
                 break;
             }
-            InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if !f.ptr_32 && f.value_type(cur) == f.ptr_ty() => {
-                let step = if let Some(k) = f.iconst_value(b) {
+            // With 32-bit pointers, the sum and the access offset both wrap
+            // modulo 2^32 (see `disjoint`): the constant is a signed `i32`.
+            InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if f.value_type(cur) == f.ptr_ty() => {
+                let step = if let Some(k) = crate::util::iconst_sext(f, b) {
                     Some((a, k))
-                } else if let Some(k) = f.iconst_value(a) {
+                } else if let Some(k) = crate::util::iconst_sext(f, a) {
                     Some((b, k))
                 } else {
                     None
@@ -2095,7 +2097,7 @@ mod tests {
     }
 
     #[test]
-    fn ptr32_store_canonicalization_keeps_the_address_add() {
+    fn ptr32_store_canonicalization_folds_the_wrapping_address_add() {
         let m = parse_module(r#"
 ptr32
 func @f(i32, i32) export {
@@ -2111,7 +2113,9 @@ block0(p: i32, x: i32):
             InstData::Store { addr, offset, .. } => Some((addr, offset)),
             _ => None,
         }).unwrap();
-        assert_eq!(canonical_store_addr(f, addr, offset), (StoreBase::Value(addr), 0));
+        // `p + 8` wraps modulo 2^32 like the store's offset does.
+        let p = f.block_params(f.entry_block().unwrap())[0];
+        assert_eq!(canonical_store_addr(f, addr, offset), (StoreBase::Value(p), 8));
     }
 
     #[test]
