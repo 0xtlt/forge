@@ -10632,10 +10632,15 @@ block6:
     }
 }
 
-/// The pass over a module, with a split's allowed cost.
+/// The pass over a module, with a split's allowed cost (of which all may
+/// be instructions both halves hold).
 fn fastpath(src: &str, cost: usize) -> (Module, bool) {
+    fastpath_within(src, crate::fastpath::Budget { cost, shared: cost })
+}
+
+fn fastpath_within(src: &str, budget: crate::fastpath::Budget) -> (Module, bool) {
     let mut m = parse(src);
-    let changed = crate::fastpath::run_with(&mut m, OptLevel::O3, cost, false);
+    let changed = crate::fastpath::run_with(&mut m, OptLevel::O3, budget, false);
     verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
     (m, changed)
 }
@@ -10678,7 +10683,7 @@ block2:
     check_runs(&src, &m, &[("get", vec![Val::i64(5), Val::i64(7), Val::i64(9)]), ("get", vec![Val::i64(0), Val::i64(7), Val::i64(9)])]);
     // Once is enough.
     let mut again = m.clone();
-    assert!(!crate::fastpath::run_with(&mut again, OptLevel::O3, 8, false));
+    assert!(!crate::fastpath::run_with(&mut again, OptLevel::O3, crate::fastpath::Budget { cost: 8, shared: 8 }, false));
 }
 
 /// The rest comes back to the kept part (a loop whose refill calls): the
@@ -10722,6 +10727,39 @@ block4:
     assert_has(&slow, "call @work");
     assert_not(&slow, "stack_addr");
     let runs: Vec<(&str, Vec<Val>)> = [(1, 3), (9, 3), (40, 8), (40, 1), (40, 56), (3, 0), (0, 5)].iter().map(|&(n, x)| ("walk", vec![Val::i64(n), Val::i64(x)])).collect();
+    check_runs(&src, &m, &runs);
+}
+
+/// A loop whose body calls: the kept part is the loop that runs zero
+/// times, and the copy would hold the loop's test again. Cheap enough, but
+/// nothing of the kept part is copied by default.
+#[test]
+fn fastpath_leaves_a_loop_entry_test_alone() {
+    use crate::fastpath::Budget;
+    use forge_interp::Val;
+    let src = format!(
+        "{FASTPATH_WORK}func @sum(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2, v1)
+block1(v3: i64, v4: i64):
+  v5 = icmp ult v3, v0
+  brif v5, block2, block3
+block2:
+  v6 = call @work(v4)
+  v7 = iconst.i64 1
+  v8 = iadd v3, v7
+  jump block1(v8, v6)
+block3:
+  return v4
+}}
+"
+    );
+    assert!(!fastpath_within(&src, Budget { cost: 8, shared: 0 }).1);
+    let (m, changed) = fastpath_within(&src, Budget { cost: 8, shared: 3 });
+    assert!(changed);
+    assert_has(&text(&m, "sum"), "call @sum.slow");
+    let runs: Vec<(&str, Vec<Val>)> = [(0, 3), (1, 3), (5, 9)].iter().map(|&(n, x)| ("sum", vec![Val::i64(n), Val::i64(x)])).collect();
     check_runs(&src, &m, &runs);
 }
 

@@ -162,6 +162,226 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     changed
 }
 
+/// What the branch into `b` says, if `b` has one predecessor that ends in a
+/// two-way `brif`: its condition, and whether `b` is on its true side.
+fn edge_fact(f: &Function, cfg: &forge_ir::analysis::Cfg, b: Block) -> Option<(Value, bool)> {
+    let &[p] = cfg.preds(b) else { return None };
+    let t = f.terminator(p)?;
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { return None };
+    if then_dest.block == else_dest.block {
+        return None;
+    }
+    Some((f.resolve(cond), then_dest.block == b))
+}
+
+/// The conditions known in `b` from the branches into the blocks that
+/// dominate it (up to, not past, `stop`).
+fn facts(f: &Function, a: &util::Analyses, mut b: Block, stop: Option<Block>, mut each: impl FnMut(Value, bool) -> bool) -> bool {
+    for _ in 0..64 {
+        if let Some((c, side)) = edge_fact(f, &a.cfg, b)
+            && each(c, side)
+        {
+            return true;
+        }
+        if Some(b) == stop {
+            return false;
+        }
+        let Some(d) = a.dt().idom(b) else { return false };
+        if d == b {
+            return false;
+        }
+        b = d;
+    }
+    false
+}
+
+/// `len != 0` holds in `b`.
+fn nonzero_in(f: &Function, a: &util::Analyses, cx: &PassCtx, len: Value, b: Block) -> bool {
+    util::known_nonzero(f, cx.decls, len)
+        || facts(f, a, b, None, |c, side| {
+            if c == len {
+                return side;
+            }
+            match f.value_inst_data(c) {
+                Some(&InstData::Icmp { cc, args: [x, y] }) => {
+                    let (x, y) = (f.resolve(x), f.resolve(y));
+                    let zero = |v: Value| util::iconst_of(f, v).is_some_and(|(_, k)| k == 0);
+                    match (cc, side) {
+                        (IntCC::Ne, true) | (IntCC::Eq, false) => (x == len && zero(y)) || (y == len && zero(x)),
+                        // `len > x` or `x < len`.
+                        (IntCC::Ugt, true) | (IntCC::Ule, false) => x == len,
+                        (IntCC::Ult, true) | (IntCC::Uge, false) => y == len,
+                        _ => false,
+                    }
+                }
+                _ => false,
+            }
+        })
+}
+
+/// `iv` is below some bound in `b` (unsigned): `iv + 1` does not wrap.
+fn below_in(f: &Function, a: &util::Analyses, iv: Value, b: Block, header: Block) -> bool {
+    facts(f, a, b, Some(header), |c, side| match f.value_inst_data(c) {
+        Some(&InstData::Icmp { cc, args: [x, y] }) => {
+            let (x, y) = (f.resolve(x), f.resolve(y));
+            match (cc, side) {
+                (IntCC::Ult, true) | (IntCC::Uge, false) => x == iv,
+                (IntCC::Ugt, true) | (IntCC::Ule, false) => y == iv,
+                _ => false,
+            }
+        }
+        _ => false,
+    })
+}
+
+/// `i % len` of a counter that steps by one is a second counter.
+///
+/// ```text
+/// head(i):                         head(i, r):
+///   ..                               ..
+///   k = urem i, len           =>     (k is r)
+///   next = iadd i, 1                 next = iadd i, 1
+///   jump head(next)                  r1 = iadd r, 1
+///                                    r2 = select (r1 == len), 0, r1
+///                                    jump head(next, r2)
+/// ```
+/// `i % shapes.len()` picking the element of a round robin was a `udiv`
+/// and an `msub` on every iteration. The counter starts at `i0 % len` (no
+/// division for `i0 == 0`) and stays below `len`. It is the remainder where
+/// `len` is not zero, which a branch into the remainder's block or the
+/// value itself says (the panic of a remainder by zero stays where it is),
+/// and as long as `i + 1` does not wrap: every back edge is taken under
+/// `i < n` for some `n`. `len` is computed before the loop.
+pub fn run_urem(f: &mut Function, cx: &PassCtx) -> bool {
+    if !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Urem, .. })) {
+        return false;
+    }
+    let a = util::analyses_dom(f);
+    let blocks = util::inst_blocks(f);
+    // (header, param index, len) with the remainders to replace.
+    let mut found: Vec<(Block, usize, Value, SmallVec<[Value; 2]>)> = Vec::new();
+    for (b, i) in f.layout_insts() {
+        let InstData::Binary { op: BinaryOp::Urem, args: [x, len] } = *f.inst(i) else { continue };
+        let (iv, len) = (f.resolve(x), f.resolve(len));
+        let ty = f.value_type(iv);
+        if !ty.is_int() || ty.bits() > 64 || f.value_type(len) != ty || util::iconst_of(f, len).is_some() {
+            continue;
+        }
+        let ValueDef::Param(h, k) = f.values[iv.index()].def else { continue };
+        if h == f.entry_block().unwrap() || !a.dt().is_reachable(b) {
+            continue;
+        }
+        // `len` is defined before the loop.
+        let len_home = match f.values[len.index()].def {
+            ValueDef::Param(p, _) => p,
+            ValueDef::Result(d, _) => blocks[d.index()],
+            ValueDef::Alias(_) => continue,
+        };
+        if len_home == Block::INVALID || a.dt().dominates(h, len_home) || !nonzero_in(f, &a, cx, len, b) {
+            continue;
+        }
+        let r = f.inst_results(i).next().unwrap();
+        match found.iter_mut().find(|e| e.0 == h && e.1 == k as usize && e.2 == len) {
+            Some(e) => e.3.push(r),
+            None => found.push((h, k as usize, len, SmallVec::from_slice(&[r]))),
+        }
+    }
+    if found.is_empty() {
+        return false;
+    }
+    let inc = incoming_edges(f);
+    let mut changed = false;
+    'cand: for (h, k, len, rems) in found {
+        let iv = f.block_params(h)[k];
+        let ty = f.value_type(iv);
+        let edges: SmallVec<[(Inst, u32); 4]> = SmallVec::from_slice(&inc[h.index()]);
+        // Per back edge: `None` hands `iv` on, `Some(next)` hands `iv + 1`.
+        let mut back: SmallVec<[(Inst, u32, Option<Value>); 4]> = SmallVec::new();
+        let mut entry: SmallVec<[(Inst, u32, Value); 4]> = SmallVec::new();
+        for &(t, e) in &edges {
+            let src = blocks[t.index()];
+            let arg = f.resolve(f.list(util::edge(f, t, e as usize).args)[k]);
+            if !a.dt().dominates(h, src) {
+                entry.push((t, e, arg));
+                continue;
+            }
+            if arg == iv {
+                back.push((t, e, None));
+                continue;
+            }
+            let Some(&InstData::Binary { op: BinaryOp::Iadd, args: [p, q] }) = f.value_inst_data(arg) else { continue 'cand };
+            let (p, q) = (f.resolve(p), f.resolve(q));
+            let one = |v: Value| util::iconst_of(f, v).is_some_and(|(_, c)| c == 1);
+            if !((p == iv && one(q)) || (q == iv && one(p))) || !below_in(f, &a, iv, src, h) {
+                continue 'cand;
+            }
+            back.push((t, e, Some(arg)));
+        }
+        if entry.is_empty() || back.is_empty() {
+            continue;
+        }
+        // The counter: a param of the header, `iv % len` on the way in.
+        let r = f.append_block_param(h, ty);
+        for &(t, e, i0) in &entry {
+            let src = blocks[t.index()];
+            let r0 = if util::iconst_of(f, i0).is_some_and(|(_, c)| c == 0) {
+                i0
+            } else {
+                let mut new: SmallVec<[Inst; 6]> = SmallVec::new();
+                // Where `len` may be zero the loop never reaches the
+                // remainder: divide by one instead of trapping here.
+                let d = if nonzero_in(f, &a, cx, len, src) {
+                    len
+                } else {
+                    let (zi, zv) = util::make_const(f, ty, 0).unwrap();
+                    let (oi, ov) = util::make_const(f, ty, 1).unwrap();
+                    let (ci, cv) = util::make1(f, InstData::Icmp { cc: IntCC::Eq, args: [len, zv] }, Type::I8);
+                    let (si, sv) = util::make1(f, InstData::Select { cond: cv, args: [ov, len] }, ty);
+                    new.extend([zi, oi, ci, si]);
+                    sv
+                };
+                let (ri, rv) = util::make1(f, InstData::Binary { op: BinaryOp::Urem, args: [i0, d] }, ty);
+                new.push(ri);
+                let at = f.blocks[src.index()].insts.len() - 1;
+                f.blocks[src.index()].insts.splice(at..at, new);
+                rv
+            };
+            util::append_edge_args(f, t, e as usize, &[r0]);
+        }
+        let mut stepped: SmallVec<[(Value, Value); 2]> = SmallVec::new();
+        for &(t, e, next) in &back {
+            let v = match next {
+                None => r,
+                Some(next) => match stepped.iter().find(|s| s.0 == next) {
+                    Some(s) => s.1,
+                    None => {
+                        let ValueDef::Result(d, _) = f.values[next.index()].def else { unreachable!() };
+                        let home = blocks[d.index()];
+                        let (oi, ov) = util::make_const(f, ty, 1).unwrap();
+                        let (zi, zv) = util::make_const(f, ty, 0).unwrap();
+                        let (ai, av) = util::make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [r, ov] }, ty);
+                        let (ci, cv) = util::make1(f, InstData::Icmp { cc: IntCC::Eq, args: [av, len] }, Type::I8);
+                        let (si, sv) = util::make1(f, InstData::Select { cond: cv, args: [zv, av] }, ty);
+                        let at = f.blocks[home.index()].insts.iter().position(|&x| x == d).unwrap() + 1;
+                        f.blocks[home.index()].insts.splice(at..at, [oi, zi, ai, ci, si]);
+                        stepped.push((next, sv));
+                        sv
+                    }
+                },
+            };
+            util::append_edge_args(f, t, e as usize, &[v]);
+        }
+        for &x in &rems {
+            f.replace_uses(x, r);
+        }
+        changed = true;
+    }
+    if changed {
+        util::resolve_aliases(f);
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,6 +403,131 @@ mod tests {
             let eval = |m: &Module| Interpreter::new(m).call("counter", &[x]).unwrap();
             assert_eq!(eval(&orig), eval(&m), "input {x:?}");
         }
+    }
+
+
+    const ROUND_ROBIN: &str = r#"
+func @rr(i64, i64, i64) -> i64 export {
+block0(len: i64, n: i64, i0: i64):
+  zero = iconst.i64 0
+  jump block1(i0, zero)
+block1(i: i64, acc: i64):
+  more = icmp ult i, n
+  brif more, block2, block4
+block2:
+  one = iconst.i64 1
+  next = iadd i, one
+  brif len, block3, block5
+block3:
+  k = urem i, len
+  mul = iconst.i64 31
+  scaled = imul acc, mul
+  acc2 = iadd scaled, k
+  jump block1(next, acc2)
+block4:
+  return acc
+block5: cold
+  trap 1
+}"#;
+
+    fn urems(f: &Function) -> usize {
+        f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Urem, .. })).count()
+    }
+
+    /// Runs `modiv`, checks it changed (or not) what was expected, and
+    /// that `@rr` computes the same as before on every input (traps too).
+    fn check_rr(src: &str, changes: bool, ty: Type) -> Module {
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("rr").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        assert_eq!(crate::run_pass("modiv", f, &cx), changes);
+        for name in ["dce", "cfg_simplify"] {
+            crate::run_pass(name, f, &cx);
+        }
+        forge_ir::verify::verify_module(&m).unwrap();
+        let val = |x: u64| Val::new(ty, x as u128);
+        let mut traps = 0;
+        let lens = [0, 1, 2, 3, 7, 16, u64::MAX, u64::MAX - 1];
+        let ns = [0, 1, 2, 5, 17, 40];
+        let starts = [0, 1, 3, 9, 25, 39, u64::MAX - 2, u64::MAX];
+        for len in lens {
+            for n in ns {
+                for i0 in starts {
+                    let args = [val(len), val(n), val(i0)];
+                    let eval = |m: &Module| Interpreter::new(m).call("rr", &args).map_err(|e| format!("{e:?}"));
+                    let want = eval(&orig);
+                    traps += usize::from(want.is_err());
+                    assert_eq!(want, eval(&m), "len {len} n {n} i0 {i0}");
+                }
+            }
+        }
+        // `len == 0` reaches the trap whenever the loop runs.
+        assert!(traps > 0);
+        m
+    }
+
+    fn rr(m: &Module) -> &Function {
+        m.bodies[m.decls.func_by_name("rr").unwrap().index()].as_ref().unwrap()
+    }
+
+    #[test]
+    fn remainder_of_a_counter_is_a_wrapping_counter() {
+        // From a constant zero: no division left at all.
+        let m = check_rr(&ROUND_ROBIN.replace("jump block1(i0, zero)", "jump block1(zero, zero)"), true, Type::I64);
+        assert_eq!(urems(rr(&m)), 0);
+        assert_eq!(rr(&m).block_params(rr(&m).layout[1]).len(), 3);
+        // From any start (also past `len`): one division on the way in,
+        // by one where `len` is zero (the loop's panic is still the trap).
+        let m = check_rr(ROUND_ROBIN, true, Type::I64);
+        assert_eq!(urems(rr(&m)), 1);
+        assert!(rr(&m).block_insts(rr(&m).layout[0]).iter().any(|&i| matches!(rr(&m).inst(i), InstData::Binary { op: BinaryOp::Urem, .. })));
+    }
+
+    #[test]
+    fn remainder_of_a_32_bit_counter() {
+        let src = ROUND_ROBIN.replace("i64", "i32");
+        check_rr(&src, true, Type::I32);
+        let m = check_rr(&src.replace("jump block1(i0, zero)", "jump block1(zero, zero)"), true, Type::I32);
+        assert_eq!(urems(rr(&m)), 0);
+    }
+
+    #[test]
+    fn remainder_where_len_is_checked_before_the_loop() {
+        // The check guards the entry: the start is divided by `len` itself.
+        let src = ROUND_ROBIN
+            .replace("  jump block1(i0, zero)\n", "  brif len, block6, block5\nblock6:\n  jump block1(i0, zero)\n")
+            .replace("brif len, block3, block5", "jump block3");
+        let m = check_rr(&src, true, Type::I64);
+        let f = rr(&m);
+        assert_eq!(urems(f), 1);
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Select { .. })).count(), 1);
+    }
+
+    #[test]
+    fn remainder_is_left_alone_without_proof() {
+        // `len` may be zero where the remainder is.
+        check_rr(&ROUND_ROBIN.replace("brif len, block3, block5", "jump block3"), false, Type::I64);
+        // `i + 1` may wrap (from `u64::MAX - 2`, signed -3, up to `n`): the
+        // back edge is not under an unsigned `i < n`.
+        check_rr(&ROUND_ROBIN.replace("icmp ult i, n", "icmp slt i, n"), false, Type::I64);
+        // The step is not one.
+        check_rr(&ROUND_ROBIN.replace("one = iconst.i64 1", "one = iconst.i64 2"), false, Type::I64);
+        // `len` changes in the loop.
+        let varying = ROUND_ROBIN
+            .replace("block1(i: i64, acc: i64):", "block1(i: i64, acc: i64, len2: i64):")
+            .replace("jump block1(i0, zero)", "jump block1(i0, zero, len)")
+            .replace("jump block1(next, acc2)", "jump block1(next, acc2, i)")
+            .replace("brif len, block3, block5", "brif len2, block3, block5")
+            .replace("k = urem i, len", "k = urem i, len2");
+        let orig = forge_ir::parse::parse_module(&varying).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("rr").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(!crate::run_pass("modiv", f, &cx));
     }
 
     #[test]
