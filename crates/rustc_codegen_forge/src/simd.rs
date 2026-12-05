@@ -2586,6 +2586,187 @@ fn codegen_x86_aes<'tcx>(
     finish_dest(fx, d);
 }
 
+fn sha_rotl(fx: &mut FunctionCx<'_, '_, '_>, v: Value, n: i64) -> Value {
+    let n = fx.bcx.iconst(Type::I32, n);
+    fx.bcx.binary(BinaryOp::Rotl, v, n)
+}
+
+fn sha_rotr(fx: &mut FunctionCx<'_, '_, '_>, v: Value, n: i64) -> Value {
+    let n = fx.bcx.iconst(Type::I32, n);
+    fx.bcx.binary(BinaryOp::Rotr, v, n)
+}
+
+fn sha_not(fx: &mut FunctionCx<'_, '_, '_>, v: Value) -> Value {
+    let ones = fx.bcx.iconst(Type::I32, -1);
+    fx.bcx.bxor(v, ones)
+}
+
+/// `(x ror a) ^ (x ror b) ^ (x ror c)`, or `x >> c` for the last term if `shift`.
+fn sha256_sigma(fx: &mut FunctionCx<'_, '_, '_>, x: Value, [a, b, c]: [i64; 3], shift: bool) -> Value {
+    let (ra, rb) = (sha_rotr(fx, x, a), sha_rotr(fx, x, b));
+    let rc = if shift {
+        let n = fx.bcx.iconst(Type::I32, c);
+        fx.bcx.ushr(x, n)
+    } else {
+        sha_rotr(fx, x, c)
+    };
+    let t = fx.bcx.bxor(ra, rb);
+    fx.bcx.bxor(t, rc)
+}
+
+/// `(e & f) ^ (!e & g)`.
+fn sha_ch(fx: &mut FunctionCx<'_, '_, '_>, e: Value, f: Value, g: Value) -> Value {
+    let ef = fx.bcx.band(e, f);
+    let ne = sha_not(fx, e);
+    let ng = fx.bcx.band(ne, g);
+    fx.bcx.bxor(ef, ng)
+}
+
+/// `(a & b) ^ (a & c) ^ (b & c)`.
+fn sha_maj(fx: &mut FunctionCx<'_, '_, '_>, a: Value, b: Value, c: Value) -> Value {
+    let (ab, ac, bc) = (fx.bcx.band(a, b), fx.bcx.band(a, c), fx.bcx.band(b, c));
+    let t = fx.bcx.bxor(ab, ac);
+    fx.bcx.bxor(t, bc)
+}
+
+/// SHA-NI instructions (`sha1*`, `sha256*`). Dword 3 is the highest dword of
+/// each operand, as in the SDM pseudo-code. `sha256rnds2` takes the two
+/// round words from the low qword of its third operand (XMM0).
+fn codegen_x86_sha<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    rest: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) {
+    let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+    let l = lanes(fx, x.layout().ty);
+    let (px, py) = (mem(fx, x), mem(fx, y));
+    let a: Vec<Value> = (0..4).map(|i| read_lane(fx, px, &l, i)).collect();
+    let b: Vec<Value> = (0..4).map(|i| read_lane(fx, py, &l, i)).collect();
+    let mut r = [a[0]; 4];
+    match rest {
+        // r = (a[3] ^ a[1], a[2] ^ a[0], a[1] ^ b[3], a[0] ^ b[2]), high to low.
+        "sha1msg1" => {
+            r[3] = fx.bcx.bxor(a[3], a[1]);
+            r[2] = fx.bcx.bxor(a[2], a[0]);
+            r[1] = fx.bcx.bxor(a[1], b[3]);
+            r[0] = fx.bcx.bxor(a[0], b[2]);
+        }
+        // W16..W19: each is (a[i] ^ earlier word) rol 1, the last one using W16.
+        "sha1msg2" => {
+            for (i, w) in [(3, b[2]), (2, b[1]), (1, b[0])] {
+                let t = fx.bcx.bxor(a[i], w);
+                r[i] = sha_rotl(fx, t, 1);
+            }
+            let t = fx.bcx.bxor(a[0], r[3]);
+            r[0] = sha_rotl(fx, t, 1);
+        }
+        // b with its top dword increased by a[3] rol 30.
+        "sha1nexte" => {
+            let e = sha_rotl(fx, a[3], 30);
+            r = [b[0], b[1], b[2], fx.bcx.iadd(b[3], e)];
+        }
+        // Four SHA-1 rounds on state (A, B, C, D) = a[3..0] with E + W0 in b[3]
+        // and W1..W3 in b[2..0]; imm8[1:0] selects the logic function and K.
+        "sha1rnds4" => {
+            let control = codegen_operand(fx, &args[2].node).load_scalar(fx);
+            let imm = fx.bcx.func.iconst_value(control);
+            let sel = fx.bcx.int_cast(control, Type::I32, false);
+            let sel = fx.bcx.band_imm(sel, 3);
+            let k = [0x5a827999u32, 0x6ed9eba1, 0x8f1bbcdc, 0xca62c1d6].map(|k| fx.bcx.iconst(Type::I32, k as i64));
+            let (mut sa, mut sb, mut sc, mut sd) = (a[3], a[2], a[1], a[0]);
+            let mut e = None;
+            for i in 0..4 {
+                let ch = sha_ch(fx, sb, sc, sd);
+                let parity = {
+                    let t = fx.bcx.bxor(sb, sc);
+                    fx.bcx.bxor(t, sd)
+                };
+                let maj = sha_maj(fx, sb, sc, sd);
+                let (f, k) = match imm.map(|i| i & 3) {
+                    Some(0) => (ch, k[0]),
+                    Some(2) => (maj, k[2]),
+                    Some(n) => (parity, k[n as usize]),
+                    None => {
+                        let (is0, is1, is2) = (
+                            fx.bcx.icmp_imm(IntCC::Eq, sel, 0),
+                            fx.bcx.icmp_imm(IntCC::Eq, sel, 1),
+                            fx.bcx.icmp_imm(IntCC::Eq, sel, 2),
+                        );
+                        let f = fx.bcx.select(is2, maj, parity);
+                        let f = fx.bcx.select(is0, ch, f);
+                        let c = fx.bcx.select(is2, k[2], k[3]);
+                        let c = fx.bcx.select(is1, k[1], c);
+                        (f, fx.bcx.select(is0, k[0], c))
+                    }
+                };
+                let mut t = sha_rotl(fx, sa, 5);
+                t = fx.bcx.iadd(t, f);
+                t = fx.bcx.iadd(t, b[3 - i]);
+                t = fx.bcx.iadd(t, k);
+                if let Some(e) = e {
+                    t = fx.bcx.iadd(t, e);
+                }
+                e = Some(sd);
+                sd = sc;
+                sc = sha_rotl(fx, sb, 30);
+                sb = sa;
+                sa = t;
+            }
+            r = [sd, sc, sb, sa];
+        }
+        // r[i] = a[i] + sigma0(a[i + 1]) with a[4] = b[0].
+        "sha256msg1" => {
+            for i in 0..4 {
+                let next = if i == 3 { b[0] } else { a[i + 1] };
+                let s = sha256_sigma(fx, next, [7, 18, 3], true);
+                r[i] = fx.bcx.iadd(a[i], s);
+            }
+        }
+        // r[0..2] = a + sigma1(b[2], b[3]); r[2..4] = a + sigma1(r[0], r[1]).
+        "sha256msg2" => {
+            for (i, w) in [(0, b[2]), (1, b[3])] {
+                let s = sha256_sigma(fx, w, [17, 19, 10], true);
+                r[i] = fx.bcx.iadd(a[i], s);
+            }
+            for i in 2..4 {
+                let s = sha256_sigma(fx, r[i - 2], [17, 19, 10], true);
+                r[i] = fx.bcx.iadd(a[i], s);
+            }
+        }
+        // Two SHA-256 rounds: a = (C, D, G, H), b = (A, B, E, F) from dword 3
+        // down; the result is the new (A, B, E, F).
+        "sha256rnds2" => {
+            let z = codegen_operand(fx, &args[2].node);
+            let pz = mem(fx, z);
+            let wk: Vec<Value> = (0..2).map(|i| read_lane(fx, pz, &l, i)).collect();
+            let (mut sa, mut sb, mut sc, mut sd) = (b[3], b[2], a[3], a[2]);
+            let (mut se, mut sf, mut sg, mut sh) = (b[1], b[0], a[1], a[0]);
+            for w in wk {
+                let ch = sha_ch(fx, se, sf, sg);
+                let s1 = sha256_sigma(fx, se, [6, 11, 25], false);
+                let maj = sha_maj(fx, sa, sb, sc);
+                let s0 = sha256_sigma(fx, sa, [2, 13, 22], false);
+                let mut t = fx.bcx.iadd(ch, s1);
+                t = fx.bcx.iadd(t, w);
+                t = fx.bcx.iadd(t, sh);
+                let new_e = fx.bcx.iadd(t, sd);
+                let m = fx.bcx.iadd(maj, s0);
+                let new_a = fx.bcx.iadd(t, m);
+                (sh, sg, sf, se) = (sg, sf, se, new_e);
+                (sd, sc, sb, sa) = (sc, sb, sa, new_a);
+            }
+            r = [sf, se, sb, sa];
+        }
+        _ => unreachable!(),
+    }
+    let d = dest(fx, ret);
+    for (i, v) in r.into_iter().enumerate() {
+        write_lane(fx, d.ptr, &l, i as u64, v);
+    }
+    finish_dest(fx, d);
+}
+
 /// `llvm.x86.*` intrinsics called by `core::arch`. Forge's x86-64 target has
 /// the baseline features only (SSE2), and `cpuid` hides the others (see
 /// `codegen_cpuid`), so code behind run-time feature detection is never
@@ -2662,6 +2843,13 @@ fn codegen_x86_intrinsic_call<'tcx>(
 ) {
     let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
     let rest = name.strip_prefix("llvm.x86.").unwrap();
+    if matches!(
+        rest,
+        "sha1msg1" | "sha1msg2" | "sha1nexte" | "sha1rnds4" | "sha256msg1" | "sha256msg2" | "sha256rnds2"
+    ) {
+        codegen_x86_sha(fx, rest, args, ret);
+        return;
+    }
     if matches!(rest, "pclmulqdq" | "pclmulqdq.256" | "pclmulqdq.512") {
         // The wider instructions perform the same carry-less multiply
         // independently in each 128-bit lane.
