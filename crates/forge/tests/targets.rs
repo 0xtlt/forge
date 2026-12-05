@@ -152,8 +152,8 @@ fn aarch64_relaxed_atomic_stores_keep_their_access_width() {
         let (funcs, _) = forge::compile_functions(&*isa, &m, 1).unwrap();
         // Eight 64-bit STR XZR instructions. A vector store to two atomic
         // locations does not guarantee a single-copy update to each word.
-        let stores = funcs[0].1.code.chunks_exact(4).filter(|w| {
-            u32::from_le_bytes((*w).try_into().unwrap()) & 0xffc0_001f == 0xf900_001f
+        let stores = funcs[0].1.code.as_chunks::<4>().0.iter().filter(|w| {
+            u32::from_le_bytes(**w) & 0xffc0_001f == 0xf900_001f
         }).count();
         assert_eq!(stores, 8, "{triple}");
     }
