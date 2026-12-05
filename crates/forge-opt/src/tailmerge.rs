@@ -385,8 +385,8 @@ fn classify_with_params(
             }
             if src == Src::Param {
                 tup.clear();
-                for m in 0..n_members {
-                    tup.push(all_ops[m][k][s]);
+                for ops in &all_ops[..n_members] {
+                    tup.push(ops[k][s]);
                 }
                 if !tuples.contains(&tup) {
                     if tuples.len() >= MAX_PARAMS {
