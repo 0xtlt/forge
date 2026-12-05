@@ -1964,6 +1964,9 @@ fn local_rlib_selection(args: &[String], dir: &Path, manifest: Option<&toml_edit
             "-p" | "--package" => packages.push(value()?),
             "--workspace" | "--all" if inline.is_none() => workspace = true,
             _ if arg.starts_with("-j") && arg.len() > 2 && arg[2..].bytes().all(|c| c.is_ascii_digit()) => {}
+            // Short flags with an attached value, as Cargo accepts them.
+            _ if arg.starts_with("-p") && arg.len() > 2 => packages.push(&arg[2..]),
+            _ if arg.starts_with("-F") && arg.len() > 2 => {}
             _ => return None,
         }
     }
@@ -3238,9 +3241,11 @@ mod tests {
         assert_eq!(selection("build --bench perf --example rlib"), None);
         assert_eq!(selection("build --all-targets --bins"), None);
         assert_eq!(selection("build --package=example"), None);
+        assert_eq!(selection("build -pexample -Fone --bin test"), Some(false));
         for (flags, all, names, roots) in [
             ("build --workspace", true, vec![], RlibRoots::Library),
             ("build -p a --package=b", false, vec!["a", "b"], RlibRoots::Library),
+            ("build -pa -Fone --package=b", false, vec!["a", "b"], RlibRoots::Library),
             ("build --config=mirror.toml --lib", false, vec![], RlibRoots::Library),
             ("build --bench perf --example foo", false, vec![], RlibRoots::Examples),
             ("build --lib --examples", false, vec![], RlibRoots::LibraryAndExamples),
