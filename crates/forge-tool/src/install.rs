@@ -383,6 +383,12 @@ struct Tracking {
     v2: Json,
 }
 
+/// A single plain path component: not `..`, absolute, or with a separator.
+fn is_file_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(n)), None) if n == name)
+}
+
 fn parse_v1(text: &str) -> Option<BTreeMap<String, BTreeSet<String>>> {
     let mut v1 = BTreeMap::new();
     let mut in_v1 = false;
@@ -446,7 +452,8 @@ impl Tracking {
         let mut stale = Vec::new();
         for old in replaced {
             if let Some(old_bins) = self.v1.remove(old) {
-                stale.extend(old_bins.into_iter().filter(|b| !bins.contains(b)));
+                // The list is a file on disk: only ever remove from `bin/` itself.
+                stale.extend(old_bins.into_iter().filter(|b| !bins.contains(b) && is_file_name(b)));
             }
         }
         // A binary taken over from another package (`--force`).
@@ -742,6 +749,19 @@ mod tests {
         assert_eq!(stale, ["old"]);
         assert_eq!(t.v1_text(), "[v1]\n\"app 2.0.0 (path+file:///x/app)\" = [\"app\", \"rg\"]\n");
         assert_eq!(t.v2_text(), r#"{"installs":{"app 2.0.0 (path+file:///x/app)":{"version_req":null,"bins":["app","rg"],"profile":"release"}},"future":1}"#);
+
+        // A hand-edited list cannot make forge delete outside `bin/`.
+        let v1 = "[v1]
+\"app 1.0.0 (path+file:///x/app)\" = [\"app\", \"../../x\", \"/etc/x\", \"a/b\", \"ok\"]
+";
+        let mut t = Tracking::parse(v1, "").unwrap();
+        let bins: BTreeSet<String> = ["app".to_string()].into();
+        let info = Json::parse(r#"{"bins":["app"]}"#).unwrap();
+        assert_eq!(t.record("app 2.0.0 (path+file:///x/app)", &bins, info, &["app 1.0.0 (path+file:///x/app)".to_string()]), ["ok"]);
+        assert!(is_file_name("rg") && is_file_name("rg.exe"));
+        for bad in ["", ".", "..", "../x", "a/b", "/x", "a/"] {
+            assert!(!is_file_name(bad), "{bad}");
+        }
 
         let empty = Tracking::parse("", "").unwrap();
         assert_eq!((empty.v1_text().as_str(), empty.v2_text().as_str()), ("[v1]\n", r#"{"installs":{}}"#));
