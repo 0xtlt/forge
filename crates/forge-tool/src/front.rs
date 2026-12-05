@@ -1167,6 +1167,13 @@ impl ConfigPlace {
     }
 }
 
+/// The directory that holds the nearest `.cargo/config.toml` (or
+/// `.cargo/config`) at or above `dir`: what cargo resolves relative paths
+/// of that configuration against.
+fn config_root(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors().find(|a| config_file(&a.join(".cargo")).is_file()).map(Path::to_path_buf)
+}
+
 /// As in cargo, `config` hides `config.toml`.
 fn config_file(dir: &Path) -> PathBuf {
     let legacy = dir.join("config");
@@ -1358,9 +1365,7 @@ pub(crate) fn target_runner(args: &CargoArgs, tc: Option<&Toolchain>, triple: &s
     // separator) against the directory holding `.cargo/config.toml` (falling
     // back to the invocation directory). Resolve before `test_runner` switches
     // cwd into individual workspace members.
-    let config_root = std::env::current_dir()
-        .ok()
-        .and_then(|cwd| cwd.ancestors().find(|a| config_file(&a.join(".cargo")).is_file()).map(Path::to_path_buf));
+    let config_root = std::env::current_dir().ok().and_then(|cwd| config_root(&cwd));
     Ok(found.map(|words| resolve_runner(words, config_root.as_deref())))
 }
 
@@ -1377,8 +1382,8 @@ pub(crate) fn config_env(args: &CargoArgs, tc: Option<&Toolchain>) -> Result<Vec
     let Some(tc) = tc else { return Err("no toolchain to ask".into()) };
     let place = ConfigPlace::of(args)?;
     let Some(Json::Obj(vars)) = query_config(tc, &args.config_args, &place, "env")? else { return Ok(Vec::new()) };
-    let root = place.start.as_deref().and_then(|start| start.ancestors().find(|dir| config_file(&dir.join(".cargo")).is_file()));
-    Ok(env_entries(&vars, root))
+    let root = place.start.as_deref().and_then(config_root);
+    Ok(env_entries(&vars, root.as_deref()))
 }
 
 /// The entries of an `[env]` table: `NAME = "value"` or `NAME = { value,
@@ -3638,5 +3643,23 @@ mod tests {
         );
         // Without a known root, a relative value stays as written.
         assert_eq!(env_entries(&vars, None)[2], ("REL".into(), "data/x".into(), false));
+    }
+
+    #[test]
+    fn the_config_root_holds_the_cargo_directory() {
+        let dir = crate::store::test_dir("config-root");
+        fs::create_dir_all(dir.join(".cargo")).unwrap();
+        fs::create_dir_all(dir.join("member/src")).unwrap();
+        fs::write(dir.join(".cargo/config.toml"), "").unwrap();
+        // From a member, the root is the directory that holds `.cargo`.
+        assert_eq!(config_root(&dir.join("member/src")), Some(dir.clone()));
+        assert_eq!(config_root(&dir), Some(dir.clone()));
+        // A bare `config.toml` is not a cargo configuration.
+        let other = crate::store::test_dir("config-root-none");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("config.toml"), "").unwrap();
+        assert_ne!(config_root(&other), Some(other.clone()));
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(other);
     }
 }
