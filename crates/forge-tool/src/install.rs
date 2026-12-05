@@ -527,9 +527,14 @@ fn shown(key: &str) -> String {
     }
 }
 
-/// The binaries of the package at `manifest` among cargo's JSON messages:
-/// the package id, and (name, path) of each executable.
-fn built_binaries(messages: &str, manifest: &Path) -> (Option<String>, Vec<(String, PathBuf)>) {
+struct BuiltBinary {
+    target: String,
+    file: String,
+    path: PathBuf,
+}
+
+/// The package ID and binaries of `manifest` among Cargo's JSON messages.
+fn built_binaries(messages: &str, manifest: &Path) -> (Option<String>, Vec<BuiltBinary>) {
     let (mut id, mut bins) = (None, Vec::new());
     for line in messages.lines().filter(|l| l.contains("\"compiler-artifact\"")) {
         let Some(msg) = Json::parse(line) else { continue };
@@ -537,12 +542,42 @@ fn built_binaries(messages: &str, manifest: &Path) -> (Option<String>, Vec<(Stri
         let is_bin = target.get("kind").is_some_and(|k| k.strings().iter().any(|k| k == "bin"));
         let same = msg.str("manifest_path").and_then(|m| fs::canonicalize(m).ok()).is_some_and(|m| m == manifest);
         let exe = Path::new(exe);
-        if let (true, true, Some(name)) = (is_bin, same, exe.file_name().and_then(|n| n.to_str())) {
+        if let (true, true, Some(name), Some(file)) = (is_bin, same, target.str("name"), exe.file_name().and_then(|n| n.to_str())) {
             id = msg.str("package_id").map(str::to_string);
-            bins.push((name.to_string(), exe.to_path_buf()));
+            bins.push(BuiltBinary { target: name.into(), file: file.into(), path: exe.into() });
         }
     }
     (id, bins)
+}
+
+/// All declared executables with the suffix Cargo actually built for this target.
+fn executable_names(targets: &[serde_json::Value], built: &[BuiltBinary], manifest: &toml_edit::Document<String>) -> Result<BTreeSet<String>, String> {
+    // Cargo metadata reports the target name even for a bin with a custom filename.
+    let mut renamed = BTreeMap::new();
+    if let Some(bins) = manifest.get("bin") {
+        for bin in (0..).map_while(|i| bins.get(i)) {
+            if let (Some(name), Some(file)) = (bin.get("name").and_then(|v| v.as_str()), bin.get("filename").and_then(|v| v.as_str())) {
+                renamed.insert(name, file);
+            }
+        }
+    }
+    let mut suffixes = BTreeSet::new();
+    for bin in built {
+        let stem = renamed.get(bin.target.as_str()).copied().unwrap_or(&bin.target);
+        let suffix = bin.file.strip_prefix(stem).ok_or_else(|| format!("cannot determine the executable suffix of {}", bin.file))?;
+        suffixes.insert(suffix);
+    }
+    let mut names = BTreeSet::new();
+    for target in targets {
+        let Some(name) = target["name"].as_str() else { continue };
+        let stem = match target["kind"][0].as_str() {
+            Some("bin") => renamed.get(name).copied().unwrap_or(name),
+            Some("example") if target["crate_types"][0] == "bin" => name,
+            _ => continue,
+        };
+        names.extend(suffixes.iter().map(|suffix| format!("{stem}{suffix}")));
+    }
+    Ok(names)
 }
 
 fn rewrite(file: &mut File, text: &str) -> std::io::Result<()> {
@@ -597,7 +632,7 @@ fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, parsed
     let (id, bins) = built_binaries(messages, &manifest);
     let (name, version, source) = id.as_deref().and_then(package_of).ok_or("no binaries are available for install using the selected features")?;
     let key = format!("{name} {version} ({source})");
-    let names: BTreeSet<String> = bins.iter().map(|b| b.0.clone()).collect();
+    let names: BTreeSet<String> = bins.iter().map(|b| b.file.clone()).collect();
 
     let dst = root.join("bin");
     fs::create_dir_all(&dst).map_err(|e| format!("failed to create `{}`: {e}", dst.display()))?;
@@ -637,19 +672,13 @@ fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, parsed
         // Build messages only name selected targets. Ask Cargo before
         // deciding that a previously installed target has disappeared.
         let tc = front::find_toolchain(parsed.toolchain.as_deref())?;
-        let metadata = front::workspace_metadata(&tc, &manifest, &[])?;
+        let metadata = front::workspace_metadata(&tc, &plan.path.join("Cargo.toml"), &[])?;
         let targets = metadata["packages"].as_array().and_then(|pkgs| pkgs.iter().find(|p| p["id"].as_str() == id.as_deref()))
             .and_then(|p| p["targets"].as_array()).ok_or_else(|| format!("cargo metadata did not list targets for {key}"))?;
-        for target in targets {
-            let kind = target["kind"][0].as_str();
-            if (kind == Some("bin") || (kind == Some("example") && target["crate_types"][0] == "bin"))
-                && let Some(n) = target["name"].as_str()
-            {
-                available.insert(format!("{n}{}", std::env::consts::EXE_SUFFIX));
-            }
-        }
+        let doc = front::read_manifest(&plan.path).ok_or_else(|| format!("cannot read {}", manifest.display()))?;
+        available.extend(executable_names(targets, &bins, &doc)?);
     }
-    for (bin, exe) in &bins {
+    for BuiltBinary { file: bin, path: exe, .. } in &bins {
         let to = dst.join(bin);
         status(if to.exists() { "Replacing" } else { "Installing" }, &to.display().to_string());
         // Through a temporary name: the binary may be running.
@@ -754,6 +783,42 @@ mod tests {
         assert_eq!(p("registry+https://github.com/rust-lang/crates.io-index#rg@14.0.0").as_deref(), Some("rg 14.0.0 (registry+https://github.com/rust-lang/crates.io-index)"));
         assert_eq!(p("nonsense"), None);
         assert_eq!(shown("app 1.2.3 (path+file:///x/dir)"), "app v1.2.3 (/x/dir)");
+    }
+
+    #[test]
+    fn a_partial_install_preserves_the_other_target_executable() {
+        let tmp = crate::private_tmp::PrivateDir::new("partial-install").unwrap();
+        let project = tmp.path().join("app");
+        fs::create_dir_all(project.join("src/bin")).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n").unwrap();
+        for name in ["alpha", "beta"] {
+            fs::write(project.join(format!("src/bin/{name}.rs")), "fn main() {}").unwrap();
+        }
+        #[cfg(unix)]
+        let project = {
+            let link = tmp.path().join("linked");
+            std::os::unix::fs::symlink(project, &link).unwrap();
+            link
+        };
+        let manifest = project.join("Cargo.toml");
+        let tc = front::find_toolchain(None).unwrap();
+        let metadata = front::workspace_metadata(&tc, &manifest, &[]).unwrap();
+        let id = &metadata["packages"][0]["id"];
+        let message = |name: &str| {
+            let exe = tmp.path().join(format!("{name}.efi"));
+            fs::write(&exe, name).unwrap();
+            serde_json::json!({"reason":"compiler-artifact", "package_id":id, "manifest_path":manifest,
+                "target":{"kind":["bin"],"name":name}, "executable":exe}).to_string()
+        };
+        let root = tmp.path().join("installed");
+        let args = ["install".into(), "--path".into(), project.to_str().unwrap().into()];
+        let plan = Plan::new(&args).unwrap();
+        let parsed = front::parse_cargo_args(&args);
+        let (alpha, beta) = (message("alpha"), message("beta"));
+        install(&plan, &root, &format!("{alpha}\n{beta}"), "", &parsed).unwrap();
+        install(&plan, &root, &alpha, "", &parsed).unwrap();
+        assert_eq!(fs::read_to_string(root.join("bin/beta.efi")).unwrap(), "beta");
+        assert!(Tracking::read(&root).unwrap().owner("beta.efi").is_some());
     }
 
     #[test]

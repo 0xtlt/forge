@@ -364,7 +364,7 @@ pub(super) fn gate_doctest_backend(args: &mut Vec<OsString>, backend_flag: &OsSt
     }
 }
 
-fn read_manifest(dir: &Path) -> Option<toml_edit::Document<String>> {
+pub(crate) fn read_manifest(dir: &Path) -> Option<toml_edit::Document<String>> {
     toml_edit::Document::parse(fs::read_to_string(dir.join("Cargo.toml")).ok()?).ok()
 }
 
