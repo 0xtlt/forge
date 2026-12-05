@@ -67,10 +67,23 @@ mod watch;
 mod worktree;
 mod wrapper;
 
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use forge::{CompileOptions, OptLevel};
+
+/// Collapse parent components without resolving symbolic links.
+fn normalized_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => drop(out.pop()),
+            part => out.push(part),
+        }
+    }
+    out
+}
 
 struct Args {
     cmd: String,

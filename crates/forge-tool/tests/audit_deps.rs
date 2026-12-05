@@ -434,6 +434,27 @@ fn unused_finds_unused_dependencies() {
 }
 
 #[test]
+fn unused_checks_dependencies_inherited_by_implicit_workspace_members() {
+    let f = Fixture::new("unused-path-members");
+    f.write("ws/Cargo.toml", "[workspace]\nmembers = [\"app\"]\nexclude = [\"vendor\"]\n[workspace.dependencies]\nhelper = { path = \"helper\" }\nserde = \"1\"\n");
+    f.write("ws/app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nhelper.workspace = true\n");
+    f.write("ws/app/src/lib.rs", "pub use helper::Item;\n");
+    f.write("ws/helper/Cargo.toml", "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n[dependencies]\nleaf = { path = \"../leaf\" }\nother = { path = \"../vendor/other\" }\n");
+    f.write("ws/helper/src/lib.rs", "pub use leaf::Item;\npub use other::Other;\n");
+    f.write("ws/leaf/Cargo.toml", "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n[dependencies]\nserde.workspace = true\n");
+    f.write("ws/leaf/src/lib.rs", "pub use serde::Serialize as Item;\n");
+    f.write("ws/vendor/other/Cargo.toml", "[package]\nname = \"other\"\nversion = \"0.1.0\"\n");
+    f.write("ws/vendor/other/src/lib.rs", "pub struct Other;\n");
+
+    let out = f.forge("ws", &["unused", "--workspace", "--json"], &[]);
+    let j = json(&out);
+    let mut names: Vec<_> = j["packages"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["app", "helper", "leaf"]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+}
+
+#[test]
 fn unused_is_quiet_when_everything_is_used() {
     let f = unused_fixture("clean");
     let out = f.forge("ws", &["unused", "--manifest-path", "crates/lib/Cargo.toml"], &[]);

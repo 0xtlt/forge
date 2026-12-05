@@ -274,7 +274,7 @@ fn glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
     dirs
 }
 
-pub fn load_workspace(manifest: &Path) -> Result<Workspace, String> {
+fn load_workspace(manifest: &Path, with_members: bool) -> Result<Workspace, String> {
     let (text, doc) = read_doc(manifest)?;
     let root = manifest.parent().unwrap_or(Path::new("."));
     let mut w = Workspace { manifest: manifest.to_path_buf(), ..Default::default() };
@@ -285,6 +285,9 @@ pub fn load_workspace(manifest: &Path) -> Result<Workspace, String> {
         }
     }
     w.ignored = metadata_ignores(Some(ws));
+    if !with_members {
+        return Ok(w);
+    }
     let exclude: Vec<PathBuf> = string_list(ws.get("exclude")).iter().flat_map(|p| glob(root, p)).collect();
     let mut members = Vec::new();
     if doc.get("package").is_some() {
@@ -298,8 +301,60 @@ pub fn load_workspace(manifest: &Path) -> Result<Workspace, String> {
             }
         }
     }
+    add_path_members(&mut members, root, ws, &exclude);
     w.members = members;
     Ok(w)
+}
+
+/// Follow path dependencies not already listed in `members`. An inherited
+/// path is relative to the workspace root, not to the member using it.
+fn add_path_members(members: &mut Vec<PathBuf>, root: &Path, ws: &toml_edit::Item, exclude: &[PathBuf]) {
+    let excluded: Vec<_> = exclude.iter().map(|dir| crate::normalized_path(dir)).collect();
+    let mut seen: HashSet<_> = members.iter().filter_map(|m| m.canonicalize().ok()).collect();
+    let mut next = 0;
+    while next < members.len() {
+        let member = members[next].clone();
+        next += 1;
+        // load_package reports manifest errors for the selected packages.
+        let Ok((_, package)) = read_doc(&member) else { continue };
+        let dir = member.parent().unwrap_or(root);
+        for (_, _, table) in dep_tables(&package) {
+            for (name, dep) in table.iter() {
+                let (base, spec) = if dep.get("workspace").and_then(|v| v.as_bool()) == Some(true) {
+                    let Some(shared) = ws.get("dependencies").and_then(|t| t.get(name)) else { continue };
+                    (root, shared)
+                } else {
+                    (dir, dep)
+                };
+                let Some(path) = spec.get("path").and_then(|v| v.as_str()) else { continue };
+                let path = Path::new(path);
+                let m = crate::normalized_path(&base.join(path)).join("Cargo.toml");
+                // The workspace root uses Windows' verbatim drive or share
+                // prefix. Match it without resolving links inside the volume.
+                #[cfg(windows)]
+                let m = if path.is_absolute() {
+                    let volume = m.ancestors().last().unwrap();
+                    let Ok(prefix) = volume.canonicalize() else { continue };
+                    prefix.join(m.strip_prefix(volume).unwrap())
+                } else {
+                    m
+                };
+                let Ok(id) = m.canonicalize() else { continue };
+                if seen.contains(&id) || excluded.iter().any(|d| m.starts_with(d)) {
+                    continue;
+                }
+                if !m.starts_with(root) {
+                    let Ok((_, external)) = read_doc(&m) else { continue };
+                    let owner = external.get("package").and_then(|p| p.get("workspace")).and_then(|v| v.as_str());
+                    if owner.and_then(|p| m.parent()?.join(p).canonicalize().ok()).as_deref() != Some(root) {
+                        continue;
+                    }
+                }
+                seen.insert(id);
+                members.push(m);
+            }
+        }
+    }
 }
 
 /// The workspace root manifest above (or at) `manifest`, if any.
@@ -321,7 +376,7 @@ pub fn targets(manifest_path: Option<&Path>, workspace: bool) -> Result<(Option<
     let manifest = manifest.canonicalize().map_err(|e| format!("{}: {e}", manifest.display()))?;
     let (_, doc) = read_doc(&manifest)?;
     let virtual_manifest = doc.get("package").is_none();
-    let ws = workspace_root(&manifest).map(|m| load_workspace(&m)).transpose()?;
+    let ws = workspace_root(&manifest).map(|m| load_workspace(&m, workspace || m == manifest)).transpose()?;
     let manifests = if workspace || virtual_manifest {
         match &ws {
             Some(w) => w.members.clone(),
