@@ -21,6 +21,8 @@ use rustc_middle::ty::layout::{
     self, FnAbiError, FnAbiOf, FnAbiOfHelpers, FnAbiRequest, HasTypingEnv, LayoutError, LayoutOf, LayoutOfHelpers,
     TyAndLayout,
 };
+#[cfg(not(forge_rustc_1_102))]
+use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt, TypeFoldable, TypeVisitableExt};
 use rustc_span::{BytePos, SourceFile, Span, Spanned};
 use rustc_target::callconv::FnAbi;
@@ -109,6 +111,8 @@ impl<'tcx> ModuleCx<'tcx> {
         // mode; the IR's `Basic` serves Forge IR written by hand.
         let stack_protector = match tcx.sess.stack_protector() {
             rustc_target::spec::StackProtector::None => forge_ir::StackProtector::None,
+            #[cfg(not(forge_rustc_1_102))]
+            rustc_target::spec::StackProtector::Basic => forge_ir::StackProtector::Basic,
             rustc_target::spec::StackProtector::Strong => forge_ir::StackProtector::Strong,
             rustc_target::spec::StackProtector::All => forge_ir::StackProtector::All,
         };

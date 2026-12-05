@@ -38,7 +38,7 @@ These flags are taken out of the command line before Cargo sees it.
 
 `forge` prints a one-line reason whenever it uses LLVM. The cases are:
 
-- `--llvm` was passed, the toolchain is not a nightly, the target is not supported, or the plugin is missing or was built for another rustc. An installation problem is reported as `forge: warning:` and points to `forge doctor`.
+- `--llvm` was passed, the target is not supported, or the plugin is missing or was built for another rustc. An installation problem is reported as `forge: warning:` and points to `forge doctor`.
 - Per crate: build scripts and proc-macros (these run inside the compiler), and any crate the backend cannot compile yet. The first attempt fails, `forge` records it in the store and retries that crate with LLVM. Later builds go straight to LLVM. Each such crate gets one `forge: warning:` line per build.
 - `wasm32` units without `-Cpanic=abort`.
 
@@ -56,16 +56,20 @@ The jobs count comes from the first of these that is set: `-j` / `--jobs`, `FORG
 
 ## Toolchain selection
 
-The plugin only loads into the rustc it was built for. `forge setup` records that toolchain next to the plugin (`~/.forge/backend/librustc_codegen_forge.rustc-version`). Commands that compile use the first of:
+Each backend plugin links against a specific `rustc` build. Prebuilt releases ship plugins for both **stable `1.100.1`** and **`nightly-2026-11-13`** under `~/.forge/backend/`. `forge setup` records each plugin's toolchain in a `.rustc-version` marker beside it. Commands that compile use the first of:
 
 1. `FORGE_CARGO` / `FORGE_RUSTC`
 2. `forge +toolchain ...`
-3. `RUSTUP_TOOLCHAIN`, when it names a nightly
-4. The recorded toolchain, if it is installed (so `rustup update` does not break the plugin)
-5. `nightly`, or the installed toolchain the plugin links against
-6. Whatever rustup picks in the current directory
+3. `RUSTUP_TOOLCHAIN`, when it names a nightly or matches an installed plugin
+4. The project's `rust-toolchain.toml` / `rust-toolchain`, when an installed plugin matches it
+5. `rustup`'s default toolchain, when an installed plugin matches it
+6. A plugin's recorded toolchain, if it is installed (so `rustup update` does not break the plugin)
+7. `nightly`, or an installed toolchain a plugin links against
+8. Whatever rustup picks in the current directory
 
-Install cross-compilation targets into that toolchain: `rustup target add --toolchain nightly-2026-11-13 <triple>`.
+When the selected toolchain is stable (`1.100.1`), `forge` selects the stable plugin and sets `RUSTC_BOOTSTRAP=1` only on the wrapped `rustc` invocation passing `-Zcodegen-backend=...` (never on `cargo`, `build.rs`, proc-macros, or `--print`/`-vV` probes). When the selected toolchain is `nightly-2026-11-13`, `forge` selects the nightly plugin without setting `RUSTC_BOOTSTRAP`.
+
+Install cross-compilation targets into the toolchain you build with, e.g. `rustup target add --toolchain 1.100.1 <triple>` or `rustup target add --toolchain nightly-2026-11-13 <triple>`.
 
 ---
 
@@ -296,10 +300,10 @@ Shows the real disk use of a target directory. Plain `du` counts every clone as 
 ## `forge setup`
 
 ```sh
-target/release/forge setup [--backend PATH]
+target/release/forge setup [--backend PATH]...
 ```
 
-Installs the plugin and the `forge` binary under `~/.forge` (or `FORGE_HOME`) and records the rustc toolchain the plugin was built for. It refuses to install a plugin that other users could replace, unless `FORGE_ALLOW_UNTRUSTED_BACKEND=1` is set.
+Installs one or more plugins and the `forge` binary under `~/.forge` (or `FORGE_HOME`) and records the rustc toolchain each plugin was built for. Additional plugins for other toolchains are stored under `~/.forge/backend/<toolchain>/`. It refuses to install a plugin that other users could replace, unless `FORGE_ALLOW_UNTRUSTED_BACKEND=1` is set.
 
 ## `forge doctor`
 

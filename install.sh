@@ -134,24 +134,46 @@ The download is corrupt or has been tampered with. Nothing was installed."
     # Each mv is a rename over the old file: a build that runs meanwhile loads
     # the old file or the new one, never half of one.
     mkdir -p "$FORGE_HOME/bin" "$FORGE_HOME/backend"
+    for extra in "$STAGE"/unpacked/backend/*/"$PLUGIN"; do
+        [ -e "$extra" ] || continue
+        [ -f "$extra" ] && [ ! -L "$extra" ] || die "$ASSET has an invalid backend file: $extra"
+        sub=$(basename "$(dirname "$extra")")
+        case "$sub" in
+            *[!A-Za-z0-9._+-]*|-*|.*) die "$ASSET has an invalid backend directory: $sub" ;;
+        esac
+        chmod 644 "$extra"
+        mkdir -p "$FORGE_HOME/backend/$sub"
+        mv -f "$extra" "$FORGE_HOME/backend/$sub/$PLUGIN"
+    done
     mv -f "$STAGE/unpacked/backend/$PLUGIN" "$FORGE_HOME/backend/$PLUGIN"
     mv -f "$STAGE/unpacked/bin/forge" "$FORGE_HOME/bin/forge"
     mv -f "$STAGE/unpacked/manifest.json" "$FORGE_HOME/manifest.json" 2>/dev/null || true
 
-    # The backend loads into the nightly rustc it was built against.
+    # Install the primary rustc toolchain the backend needs (stable 1.100.1 on
+    # dual-plugin releases; nightly projects are picked up automatically when
+    # their toolchain is present).
     TOOLCHAIN=$(sed -n 's/.*"rustc_toolchain": *"\([^"]*\)".*/\1/p' "$FORGE_HOME/manifest.json" 2>/dev/null || true)
     if [ -n "$TOOLCHAIN" ]; then
         if command -v rustup >/dev/null 2>&1; then
             say "installing the $TOOLCHAIN toolchain the backend needs (rustup)"
-            rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustc-dev --component llvm-tools --component rust-src >&2 \
-                || say "warning: rustup could not install $TOOLCHAIN"
+            case "$TOOLCHAIN" in
+                *nightly*)
+                    rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustc-dev --component llvm-tools --component rust-src >&2 \
+                        || say "warning: rustup could not install $TOOLCHAIN"
+                    ;;
+                *)
+                    rustup toolchain install "$TOOLCHAIN" --profile minimal --component llvm-tools >&2 \
+                        || say "warning: rustup could not install $TOOLCHAIN"
+                    ;;
+            esac
         else
             say "warning: rustup not found; Forge needs the $TOOLCHAIN toolchain (https://rustup.rs)"
         fi
     fi
 
     umask 022
-    "$FORGE_HOME/bin/forge" setup --backend "$FORGE_HOME/backend/$PLUGIN" \
+    export FORGE_HOME
+    "$FORGE_HOME/bin/forge" setup \
         || die "forge setup failed; run \`$FORGE_HOME/bin/forge doctor\` for details"
 
     say "Forge $TAG is installed."

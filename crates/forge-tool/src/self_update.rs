@@ -26,6 +26,8 @@ use crate::{private_tmp, sha256, store};
 pub const DEFAULT_REPO: &str = "0xtlt/forge";
 /// The rolling pre-release tag.
 pub const NIGHTLY: &str = "nightly";
+/// The stable rustc toolchain Forge ships a prebuilt backend for.
+pub const STABLE_TOOLCHAIN: &str = "1.100.1";
 /// The hosts a release archive is built for.
 pub const RELEASE_TARGETS: &[&str] = &["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"];
 const SUMS: &str = "SHA256SUMS.txt";
@@ -62,7 +64,7 @@ impl BuildInfo {
         extra.push(format!("{} channel", self.channel));
         s += &format!(" ({})", extra.join(", "));
         if let Some(tc) = &self.toolchain {
-            s += &format!("\ntoolchain {tc}");
+            s += &format!("\ntoolchain {STABLE_TOOLCHAIN} (stable), {tc}");
         }
         s += &format!("\nhost {}", crate::wrapper::HOST_TARGET);
         s
@@ -337,14 +339,35 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
     }
     let new_bin = regular_file(&unpacked.join("bin").join("forge"))?;
     let new_backend = regular_file(&unpacked.join("backend").join(PLUGIN))?;
+    // Additional per-toolchain plugins packaged under `backend/<toolchain>/<PLUGIN>`.
+    let mut extra_backends: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(unpacked.join("backend")) {
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let Ok(md) = fs::symlink_metadata(&path) else { continue };
+            if !md.file_type().is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if !valid_toolchain(&name) {
+                return Err(format!("archive contains invalid backend directory {name:?}; nothing was changed"));
+            }
+            let candidate = path.join(PLUGIN);
+            if candidate.exists() {
+                extra_backends.push((name, regular_file(&candidate)?));
+            }
+        }
+    }
     // The new binary must at least start on this machine.
     let ok = Command::new(&new_bin).arg("--forge-version").output().is_ok_and(|o| o.status.success());
     if !ok {
         return Err(format!("the forge binary in {asset} does not run on this machine"));
     }
 
-    // The backend loads into the rustc it was built against: install that
-    // toolchain before touching the current install, so a failure leaves
+    // The primary backend loads into the rustc it was built against: install
+    // that toolchain before touching the current install, so a failure leaves
     // the old Forge in place.
     let manifest = unpacked.join("manifest.json");
     let toolchain = fs::read_to_string(&manifest).ok().and_then(|j| manifest_toolchain(&j));
@@ -353,8 +376,12 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
             return Err(format!("manifest.json names an invalid toolchain {tc:?}; nothing was changed"));
         }
         eprintln!("forge: installing the {tc} toolchain the backend needs (rustup)");
+        let mut rustup_args = vec!["toolchain", "install", tc, "--profile", "minimal", "--component", "llvm-tools"];
+        if tc.contains("nightly") {
+            rustup_args.extend(["--component", "rustc-dev", "--component", "rust-src"]);
+        }
         let ok = Command::new("rustup")
-            .args(["toolchain", "install", tc, "--profile", "minimal", "--component", "rustc-dev", "--component", "llvm-tools", "--component", "rust-src"])
+            .args(&rustup_args)
             .status()
             .is_ok_and(|s| s.success());
         if !ok {
@@ -371,6 +398,12 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
     let installed_backend = backend_dir.join(PLUGIN);
     // Each rename replaces one file in one step: a build that runs now
     // loads the old file or the new one, never half of one.
+    for (sub, from) in &extra_backends {
+        let sub_dir = backend_dir.join(sub);
+        store::create_private_dir_all(&sub_dir).map_err(|e| io(&sub_dir, e))?;
+        let to = sub_dir.join(PLUGIN);
+        fs::rename(from, &to).map_err(|e| io(&to, e))?;
+    }
     for (from, to) in [(&new_backend, &installed_backend), (&new_bin, &installed_bin)] {
         fs::rename(from, to).map_err(|e| io(to, e))?;
     }
@@ -379,7 +412,11 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
     }
     drop(stage);
 
-    let status = Command::new(&installed_bin).arg("setup").arg("--backend").arg(&installed_backend).status().map_err(|e| format!("{}: {e}", installed_bin.display()))?;
+    let status = Command::new(&installed_bin)
+        .env("FORGE_HOME", &home)
+        .arg("setup")
+        .status()
+        .map_err(|e| format!("{}: {e}", installed_bin.display()))?;
     if !status.success() {
         return Err(format!("`{} setup` failed after the update", installed_bin.display()));
     }
