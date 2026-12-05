@@ -109,8 +109,15 @@ impl LockPackage {
             && !is_crates_io(src)
         {
             if let Some(git) = src.strip_prefix("git+") {
+                // `vcs_url` takes the revision as `@<rev>` (the purl spec, SPDX
+                // downloadLocation): the commit the lockfile pinned after `#`.
                 let url = git.split(['?', '#']).next().unwrap_or(git);
-                let _ = write!(p, "?vcs_url={}", purl_escape(&format!("git+{url}")));
+                let rev = git.rsplit_once('#').map(|(_, rev)| rev).filter(|rev| !rev.is_empty());
+                let vcs = match rev {
+                    Some(rev) => format!("git+{url}@{rev}"),
+                    None => format!("git+{url}"),
+                };
+                let _ = write!(p, "?vcs_url={}", purl_escape(&vcs));
             } else if let Some(reg) = src.split_once('+').map(|(_, u)| u) {
                 let _ = write!(p, "?repository_url={}", purl_escape(reg));
             }
@@ -1355,7 +1362,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     fn purls_name_the_source() {
         let mut p = LockPackage { name: "foo".into(), version: "1.0.0".into(), source: Some("registry+https://github.com/rust-lang/crates.io-index".into()), checksum: None, dependencies: vec![] };
         assert_eq!(p.purl(), "pkg:cargo/foo@1.0.0");
-        p.source = Some("git+https://github.com/a/b?branch=main#abc".into());
+        // The locked commit is part of the source: two revisions are two packages.
+        p.source = Some("git+https://github.com/a/b?branch=main#0123456789abcdef0123456789abcdef01234567".into());
+        assert_eq!(p.purl(), "pkg:cargo/foo@1.0.0?vcs_url=git%2Bhttps%3A%2F%2Fgithub.com%2Fa%2Fb%400123456789abcdef0123456789abcdef01234567");
+        p.source = Some("git+https://github.com/a/b".into());
         assert_eq!(p.purl(), "pkg:cargo/foo@1.0.0?vcs_url=git%2Bhttps%3A%2F%2Fgithub.com%2Fa%2Fb");
     }
 
