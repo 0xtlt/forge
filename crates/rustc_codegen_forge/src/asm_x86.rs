@@ -192,8 +192,19 @@ fn wrapper(body: &str, ops: &[Op], inputs: &[bool], outputs: &[bool], att: bool,
     w
 }
 
-fn coff_wrapper(sym: &str, body: &str) -> String {
-    format!("\t.section .text${sym},\"xr\"\n\t.linkonce discard\n\t.globl {sym}\n\t.p2align 4\n\t.seh_proc {sym}\n{sym}:\n{body}\n\t.seh_endproc\n")
+/// A Win64 helper in its own `discard` COMDAT, with its unwind records.
+/// For MSVC (assembled by clang) the COMDAT is named after the helper: clang
+/// then makes `.pdata` / `.xdata` associative to it, so they go when the
+/// linker keeps another object's copy. With `.linkonce` they are plain
+/// sections, which lld-link refuses ("relocation against symbol in discarded
+/// section"). GNU as only takes `.linkonce`.
+fn coff_wrapper(sym: &str, body: &str, msvc: bool) -> String {
+    let section = if msvc {
+        format!("\t.section .text${sym},\"xr\",discard,{sym}\n")
+    } else {
+        format!("\t.section .text${sym},\"xr\"\n\t.linkonce discard\n")
+    };
+    format!("{section}\t.globl {sym}\n\t.p2align 4\n\t.seh_proc {sym}\n{sym}:\n{body}\n\t.seh_endproc\n")
 }
 
 pub(crate) fn codegen<'tcx>(
@@ -369,7 +380,7 @@ pub(crate) fn codegen<'tcx>(
         name.clone()
     };
     let text = if win64 {
-        coff_wrapper(&sym, &w)
+        coff_wrapper(&sym, &w, fx.tcx.sess.target.is_like_msvc)
     } else if darwin {
         format!(
             "\t.section __TEXT,__text,regular,pure_instructions\n\t.globl {sym}\n\t.private_extern {sym}\n\t.weak_definition {sym}\n\t.p2align 4\n{sym}:\n{w}"
@@ -436,6 +447,17 @@ pub(crate) fn codegen<'tcx>(
 mod tests {
     use super::*;
     #[test]
+    fn win64_helpers_live_in_a_discard_comdat() {
+        let msvc = coff_wrapper("__forge_asm_x86_1", "\tret", true);
+        assert!(msvc.starts_with("\t.section .text$__forge_asm_x86_1,\"xr\",discard,__forge_asm_x86_1\n"), "{msvc}");
+        assert!(!msvc.contains(".linkonce"), "{msvc}");
+        let gnu = coff_wrapper("__forge_asm_x86_1", "\tret", false);
+        assert!(gnu.starts_with("\t.section .text$__forge_asm_x86_1,\"xr\"\n\t.linkonce discard\n"), "{gnu}");
+        for text in [msvc, gnu] {
+            assert!(text.contains("\t.seh_proc __forge_asm_x86_1\n__forge_asm_x86_1:\n\tret\n\t.seh_endproc\n"), "{text}");
+        }
+    }
+    #[test]
     fn register_aliases_and_modifiers() {
         assert_eq!(explicit("ax"), explicit("eax"));
         assert_eq!(explicit("dx"), explicit("rdx"));
@@ -498,7 +520,7 @@ pub(crate) fn win64_compare_exchange_128(fx: &mut FunctionCx<'_, '_, '_>, ptr: V
     ret
     .att_syntax prefix
 "#;
-        fx.mcx.asm.push((NAME.into(), coff_wrapper(NAME, body)));
+        fx.mcx.asm.push((NAME.into(), coff_wrapper(NAME, body, fx.tcx.sess.target.is_like_msvc)));
     }
     fx.lib_call(NAME, &[Type::PTR; 3], &[], &[ptr, expected, desired]);
 }
@@ -560,7 +582,7 @@ pub(crate) fn f16_convert(
             name.clone()
         };
         let text = if win64 {
-            coff_wrapper(&sym, &w)
+            coff_wrapper(&sym, &w, fx.tcx.sess.target.is_like_msvc)
         } else if darwin {
             format!(
                 "\t.section __TEXT,__text,regular,pure_instructions\n\t.globl {sym}\n\t.private_extern {sym}\n\t.weak_definition {sym}\n\t.p2align 4\n{sym}:\n{w}"
