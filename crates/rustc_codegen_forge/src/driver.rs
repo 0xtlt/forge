@@ -820,20 +820,76 @@ fn run_object_tool(
 
 fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
     let msvc = triple == "x86_64-pc-windows-msvc";
-    let default_cc = if msvc || cfg!(all(windows, target_env = "msvc")) {
-        "clang"
-    } else if cfg!(windows) {
-        "gcc"
-    } else {
-        "cc"
-    };
-    let mut cmd = Command::new(cc.unwrap_or_else(|| default_cc.into()));
+    let apple = cfg!(target_vendor = "apple") || triple.contains("apple");
     // Clang must produce COFF for MSVC even when the host uses ELF.
     // Apple's `cc` is also clang and needs the target explicitly.
-    if msvc || cfg!(target_vendor = "apple") || triple.contains("apple") {
+    let mut target_flag = msvc || apple;
+    let program = match cc {
+        Some(cc) => cc,
+        None if msvc => "clang".into(),
+        None => match (!apple).then(|| cross_assembler(triple)).flatten() {
+            Some((program, needs_target)) => {
+                target_flag |= needs_target;
+                program
+            }
+            None if cfg!(all(windows, target_env = "msvc")) => "clang".into(),
+            None if cfg!(windows) => "gcc".into(),
+            None => "cc".into(),
+        },
+    };
+    let mut cmd = Command::new(program);
+    if target_flag {
         cmd.arg("-target").arg(triple);
     }
     cmd
+}
+
+/// Whether `triple` names another architecture or OS than the host's, so the
+/// host's own C compiler would assemble for the wrong machine.
+fn is_cross(triple: &str) -> bool {
+    let arch = match triple.split('-').next().unwrap_or("") {
+        "arm64" => "aarch64",
+        a => a,
+    };
+    let os = ["windows", "linux", "macos", "freebsd", "netbsd", "openbsd", "android"]
+        .into_iter()
+        .find(|os| triple.contains(os))
+        .or(triple.contains("darwin").then_some("macos"));
+    arch != std::env::consts::ARCH || os.is_some_and(|os| os != std::env::consts::OS)
+}
+
+/// The C compiler configured for `triple`, in the order of the `cc` crate:
+/// `CC_<triple>` (also with `_` for `-`), `TARGET_CC` when cross compiling,
+/// then `CC`.
+fn target_cc(triple: &str, var: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
+    var(&format!("CC_{triple}"))
+        .or_else(|| var(&format!("CC_{}", triple.replace('-', "_"))))
+        .or_else(|| if is_cross(triple) { var("TARGET_CC") } else { None })
+        .or_else(|| var("CC"))
+}
+
+fn on_path(program: &str) -> bool {
+    let exe = format!("{program}{}", std::env::consts::EXE_SUFFIX);
+    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(&exe).is_file()))
+}
+
+/// When cross compiling: a GCC for the target on `PATH` (as distributions
+/// name them), else clang, which needs `-target`.
+fn cross_assembler(triple: &str) -> Option<(OsString, bool)> {
+    if !is_cross(triple) {
+        return None;
+    }
+    let arch = triple.split('-').next()?;
+    let mut names = vec![format!("{triple}-gcc")];
+    if triple.contains("windows") {
+        names.push(format!("{arch}-w64-mingw32-gcc"));
+    } else if triple.contains("linux") {
+        names.extend([format!("{arch}-linux-gnu-gcc"), format!("{arch}-linux-musl-gcc")]);
+    }
+    if let Some(gcc) = names.into_iter().find(|name| on_path(name)) {
+        return Some((gcc.into(), false));
+    }
+    on_path("clang").then(|| ("clang".into(), true))
 }
 
 /// The CGUs of the crate linked into one module (rustc's local ThinLTO,
@@ -916,6 +972,27 @@ fn msvc_assembly_uses_a_targeted_clang_driver() {
 }
 
 #[test]
+fn cross_assembly_uses_the_targets_c_compiler() {
+    let host = format!("{}-unknown-{}-gnu", std::env::consts::ARCH, std::env::consts::OS);
+    let cross = if std::env::consts::ARCH == "aarch64" { "x86_64-unknown-linux-musl" } else { "aarch64-unknown-linux-musl" };
+    assert!(!is_cross(&host));
+    assert!(is_cross(cross));
+    let underscored = format!("CC_{}", cross.replace('-', "_"));
+    let cc = |triple: &str, set: &[(&str, &str)]| {
+        target_cc(triple, |name| set.iter().find(|(k, _)| *k == name).map(|(_, v)| OsString::from(v)))
+    };
+    assert_eq!(cc(cross, &[("CC", "host-cc")]), Some("host-cc".into()));
+    assert_eq!(cc(cross, &[("CC", "host-cc"), ("TARGET_CC", "t-cc")]), Some("t-cc".into()));
+    assert_eq!(cc(cross, &[("TARGET_CC", "t-cc"), (&underscored, "u-cc")]), Some("u-cc".into()));
+    // TARGET_CC only applies when cross compiling.
+    assert_eq!(cc(&host, &[("TARGET_CC", "t-cc"), ("CC", "host-cc")]), Some("host-cc".into()));
+    // An explicit compiler is used as is.
+    let cmd = assembler_command(cross, Some("my-cc".into()));
+    assert_eq!(cmd.get_program(), "my-cc");
+    assert_eq!(cmd.get_args().count(), 0);
+}
+
+#[test]
 fn whole_program_keys_follow_the_export_contract() {
     use crate::lto::{Exports, Role};
     let m = crate::backend::ir::parse::parse_module("func @f() -> i64 export {\nblock0:\n  v0 = iconst.i64 1\n  return v0\n}\n").unwrap();
@@ -966,7 +1043,7 @@ fn assemble_text(
     let object = output_filenames.temp_path_ext_for_cgu("asm.o", name);
     let source = output_filenames.temp_path_ext_for_cgu("asm.s", name);
     std::fs::write(&source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
-    let mut cmd = assembler_command(triple, std::env::var_os("CC"));
+    let mut cmd = assembler_command(triple, target_cc(triple, |v| std::env::var_os(v)));
     let out = run_object_tool(cmd.arg("-c"), &[&source], &object)
         .map_err(|e| format!("cannot run the system assembler for {name}: {e}"))?;
     if !out.status.success() {
