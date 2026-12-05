@@ -394,10 +394,13 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
 
     let mut files = plugins.clone();
     files.push(PathBuf::from("bin/forge"));
-    if manifest.is_file() {
+    let has_manifest = if manifest.is_file() {
         regular_file(&manifest)?;
         files.push(PathBuf::from("manifest.json"));
-    }
+        true
+    } else {
+        false
+    };
     // Give setup a clean release layout. It can write markers for several
     // toolchains before failing, so none of those writes may hit the live home.
     let prepared = stage.path().canonicalize().map_err(|e| io(stage.path(), e))?;
@@ -430,14 +433,18 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
             Err(e) => return Err(io(&staged, e)),
         }
     }
-    let mut swaps = Vec::with_capacity(files.len());
+    let mut swaps = Vec::with_capacity(files.len() + usize::from(!has_manifest));
     for file in files {
         let dest = home.join(&file);
         if let Some(parent) = dest.parent().filter(|p| *p != home) {
             store::create_private_dir_all(parent).map_err(|e| io(parent, e))?;
             reject_symlink(parent)?;
         }
-        swaps.push((prepared.join(file), dest));
+        swaps.push((Some(prepared.join(file)), dest));
+    }
+    if !has_manifest {
+        // A release without a manifest must remove the previous release's copy.
+        swaps.push((None, home.join("manifest.json")));
     }
     replace_files_atomically(&home, &swaps)?;
     println!("forge {tag} installed in {}", home.display());
@@ -459,9 +466,10 @@ fn reject_symlink(p: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Back up every destination before the first rename. If a rename fails, put
-/// the earlier files back and keep any backups that could not be restored.
-fn replace_files_atomically(home: &Path, swaps: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+/// Back up every destination before the first rename, removing destinations
+/// that have no replacement. If any step fails, put the earlier files back
+/// and keep any backups that could not be restored.
+fn replace_files_atomically(home: &Path, swaps: &[(Option<PathBuf>, PathBuf)]) -> Result<(), String> {
     let io = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
     // Release hosts are Unix. Serialize the live swaps so rolling one update
     // back cannot undo another update that just succeeded.
@@ -493,7 +501,14 @@ fn replace_files_atomically(home: &Path, swaps: &[(PathBuf, PathBuf)]) -> Result
         backups.push((to.as_path(), backup));
     }
     for (idx, (from, to)) in swaps.iter().enumerate() {
-        if let Err(e) = fs::rename(from, to) {
+        let result = match from {
+            Some(from) => fs::rename(from, to),
+            None => match fs::remove_file(to) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            },
+        };
+        if let Err(e) = result {
             return Err(restore_files(io(to, e), &backups[..idx], backup_dir));
         }
     }
@@ -505,7 +520,10 @@ fn restore_files(mut error: String, completed: &[(&Path, Option<PathBuf>)], back
     for (dest, backup) in completed.iter().rev() {
         let result = match backup {
             Some(b) => fs::rename(b, dest),
-            None => fs::remove_file(dest),
+            None => match fs::remove_file(dest) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            },
         };
         if let Err(e) = result {
             incomplete = true;
@@ -680,35 +698,44 @@ mod tests {
         fs::write(&s2, "new-file").unwrap();
         fs::write(&s3, "wont-land").unwrap();
 
+        let manifest = dest.join("manifest.json");
+        fs::write(&manifest, "old-manifest").unwrap();
         let err = replace_files_atomically(
             &stage,
-            &[(s1, existing.clone()), (s2, brand_new.clone()), (s3, blocked.clone())],
+            &[(Some(s1), existing.clone()), (Some(s2), brand_new.clone()), (None, manifest.clone()), (Some(s3), blocked.clone())],
         );
         assert!(err.is_err());
         // Earlier swaps were rolled back: existing restored, newly created removed.
         assert_eq!(fs::read_to_string(&existing).unwrap(), "old-existing");
         assert!(!brand_new.exists());
         assert!(blocked.is_dir());
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), "old-manifest");
 
-        // The last source disappeared after preparation. Undo both the
-        // replacement and the newly installed file.
+        // The last source disappeared after preparation. Undo the replacement,
+        // the newly installed file, and the manifest removal.
         fs::write(stage.join("new/1"), "new-existing").unwrap();
         fs::write(stage.join("new/2"), "new-file").unwrap();
         let err = replace_files_atomically(&stage, &[
-            (stage.join("new/1"), existing.clone()),
-            (stage.join("new/2"), brand_new.clone()),
-            (stage.join("new/missing"), dest.join("missing")),
+            (Some(stage.join("new/1")), existing.clone()),
+            (Some(stage.join("new/2")), brand_new.clone()),
+            (None, manifest.clone()),
+            (None, dest.join("already-absent")),
+            (Some(stage.join("new/missing")), dest.join("missing")),
         ]);
         assert!(err.is_err());
+        assert!(!err.unwrap_err().contains("could not restore"));
         assert_eq!(fs::read_to_string(&existing).unwrap(), "old-existing");
         assert!(!brand_new.exists());
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), "old-manifest");
 
-        // Happy path: all files land cleanly.
+        // Happy path: all files land cleanly and stale manifest is removed.
         let ok1 = stage.join("new/ok1");
         let ok2 = stage.join("new/ok2");
         fs::write(&ok1, "v2-existing").unwrap();
         fs::write(&ok2, "v2-brand-new").unwrap();
-        replace_files_atomically(&stage, &[(ok1, existing.clone()), (ok2, brand_new.clone())]).unwrap();
+        replace_files_atomically(&stage, &[(Some(ok1), existing.clone()), (Some(ok2), brand_new.clone()), (None, manifest.clone())]).unwrap();
+        assert!(!manifest.exists());
+        replace_files_atomically(&stage, &[(None, manifest)]).unwrap();
         assert_eq!(fs::read_to_string(&existing).unwrap(), "v2-existing");
         assert_eq!(fs::read_to_string(&brand_new).unwrap(), "v2-brand-new");
 
