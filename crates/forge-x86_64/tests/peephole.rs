@@ -144,6 +144,83 @@ fn on_buffer(body: &str) -> CompiledFunction {
 }
 
 #[test]
+fn scalar_updates_fold_into_memory_operands() {
+    let increment = on_buffer(
+        " x = load.i32 p+8\n one = iconst.i32 1\n y = iadd one, x\n store y, p+8\n return z\n",
+    );
+    let overwrite = on_buffer(
+        " x = load.i32 p+8\n one = iconst.i32 1\n y = iadd x, one\n store z, p+8\n store y, p+8\n return z\n",
+    );
+    let volatile = on_buffer(
+        " x = load.i32 volatile p+8\n one = iconst.i32 1\n y = iadd x, one\n store volatile y, p+8\n return z\n",
+    );
+    let shared = on_buffer(
+        " x = load.i32 p+8\n one = iconst.i32 1\n y = iadd x, one\n store y, p+8\n r = uext.i64 x\n return r\n",
+    );
+    let inc_mem = &[0xff, 0x47, 8];
+    assert_eq!(count(&increment.code, inc_mem), 1, "{:02x?}", increment.code);
+    for f in [&overwrite, &volatile, &shared] {
+        assert_eq!(count(&f.code, inc_mem), 0, "{:02x?}", f.code);
+    }
+    let updated = buffer(&[(1, word(1) + 1)]);
+    run("updates", &[
+        (&increment, Run::Buffer(updated, Some(0))),
+        (&overwrite, Run::Buffer(buffer(&[(1, (word(1) as u32 + 1) as u64)]), Some(0))),
+        (&volatile, Run::Buffer(updated, Some(0))),
+        (&shared, Run::Buffer(updated, Some(word(1) as u32 as u64))),
+    ]);
+}
+
+#[test]
+fn scaled_stack_addresses_use_the_frame_register() {
+    let f = compile(
+        "func @f(i64, i64) -> i64 export {
+  ss0 = slot 24 align 8
+block0(index: i64, unused: i64):
+  base = stack_addr ss0
+  a = iconst.i64 11
+  b = iconst.i64 13
+  c = iconst.i64 15
+  store a, base
+  store b, base+8
+  store c, base+16
+  shift = iconst.i64 3
+  scaled = ishl index, shift
+  ptr = iadd base, scaled
+  old = load.i64 ptr
+  one = iconst.i64 1
+  new = iadd old, one
+  store new, ptr
+  result = load.i64 ptr
+  return result
+}",
+    );
+    assert!(f.code.windows(3).any(|w| {
+        w[0] == 0xff && matches!(w[1], 0x04 | 0x44 | 0x84) && matches!(w[2] & 0xc7, 0xc4 | 0xc5)
+    }), "{:02x?}", f.code);
+    run("indexed-stack", &[(&f, Run::Values(vec![(0, 0, 12), (1, 0, 14), (2, 0, 16)]))]);
+}
+
+#[test]
+fn masks_that_clear_the_high_word_use_a_dword_and() {
+    let mask = |bits: u64| compile(&format!(
+        "func @f(i64, i64) -> i64 export {{\nblock0(x: i64, unused: i64):\n mask = iconst.i64 0x{bits:x}\n r = band x, mask\n return r\n}}"
+    ));
+    let low = mask(0xfff);
+    let top_dword_bit = mask(0x8000_0003);
+    let wide = mask(0xffff_ffff_0000_0003);
+    for f in [&low, &top_dword_bit] {
+        assert!(f.code.windows(1).any(|op| op == [0x25]) || f.code.windows(2).any(|op| op == [0x81, 0xe0]), "{:02x?}", f.code);
+        assert_eq!(count(&f.code, &[0x48, 0x25]) + count(&f.code, &[0x48, 0x81]), 0, "{:02x?}", f.code);
+    }
+    run("dword-and", &[
+        (&low, Run::Values(vec![(u64::MAX, 0, 0xfff), (0xffff_ffff_1234_565a, 0, 0x65a)])),
+        (&top_dword_bit, Run::Values(vec![(u64::MAX, 0, 0x8000_0003), (0xffff_ffff_7fff_ffff, 0, 3)])),
+        (&wide, Run::Values(vec![(u64::MAX, 0, 0xffff_ffff_0000_0003)])),
+    ]);
+}
+
+#[test]
 fn adjacent_zero_quadwords_are_one_vector_store() {
     // Either order, and the pairs after the first share the register.
     let up = on_buffer(" store z, p+8\n store z, p+16\n return z\n");

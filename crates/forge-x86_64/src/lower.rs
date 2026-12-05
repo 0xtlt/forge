@@ -1418,7 +1418,7 @@ impl<'a> Lower<'a> {
         self.consume(rhs);
         self.consume(value);
         let mem = self.amode(addr, 0, d);
-        self.emit(MInst::LockAluImm { sz: nat_sz(ty), op, mem, imm });
+        self.emit(MInst::AluMemImm { sz: nat_sz(ty), op, mem, imm, locked: true });
         Some(flags)
     }
 

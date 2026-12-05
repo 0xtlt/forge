@@ -216,6 +216,8 @@ pub enum AMode {
     /// IR stack slot + offset (slots at or beyond the function's own are
     /// the lowering's scratch slots).
     Slot { slot: u32, off: i32 },
+    /// IR stack slot with a scaled register index.
+    SlotIndex { slot: u32, off: i32, index: Reg, shift: u8 },
     /// Outgoing argument area: `[rsp + off]`.
     OutArg { off: i32 },
     /// Incoming stack argument: offset from the caller's rsp at the call.
@@ -446,6 +448,8 @@ pub enum MInst {
     AluImm { op: AluOp, sz: Sz, flags: bool, rd: Reg, rn: Reg, imm: i32 },
     /// rd = rn op [mem]
     AluMem { op: AluOp, sz: Sz, rd: Reg, rn: Reg, mem: AMode },
+    /// [mem] = [mem] op imm, optionally with a LOCK prefix.
+    AluMemImm { sz: Sz, op: AluOp, mem: AMode, imm: i32, locked: bool },
     /// rd = [mem] * imm (`sz` L or Q)
     ImulMemImm { sz: Sz, rd: Reg, mem: AMode, imm: i32 },
     Cmp { sz: Sz, rn: Reg, rm: Reg },
@@ -548,8 +552,6 @@ pub enum MInst {
     // ---------------------------------------------------------- atomics
     /// `lock cmpxchg [mem], rnew`: rax = expected in, old value out.
     LockCmpxchg { sz: Sz, mem: AMode, rnew: Reg },
-    /// Locked update with an immediate and no register result.
-    LockAluImm { sz: Sz, op: AluOp, mem: AMode, imm: i32 },
     /// rd = old value of [mem]; [mem] += rs (`sub`: -= rs).
     LockXadd { sz: Sz, sub: bool, rd: Reg, rs: Reg, mem: AMode },
     /// rd = old value of [mem]; [mem] = rs.
@@ -621,6 +623,7 @@ impl MInst {
                     v(base, Use);
                     v(index, Use)
                 }
+                AMode::SlotIndex { index, .. } => v(index, Use),
                 AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. } => {}
             }
         }
@@ -673,7 +676,7 @@ impl MInst {
                 v(rm, Use)
             }
             MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } | MInst::BtImm { rn, .. } => v(rn, Use),
-            MInst::LockAluImm { mem, .. } | MInst::TestMemImm { mem, .. } | MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
+            MInst::AluMemImm { mem, .. } | MInst::TestMemImm { mem, .. } | MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
             MInst::CmpMem { rn, mem, .. } | MInst::TestMem { rn, mem, .. } => {
                 v(rn, Use);
                 amode(mem, &mut v)

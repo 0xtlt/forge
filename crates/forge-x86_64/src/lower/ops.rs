@@ -59,6 +59,8 @@ impl<'a> Lower<'a> {
                 self.lower_load(rd, ty, addr, offset, inst)?;
             }
             InstData::Store { .. } if self.pair_copy(inst) => {}
+            InstData::Store { flags, value, addr, offset }
+                if !flags.contains(MemFlags::VOLATILE) && self.store_update(inst, value, addr, offset) => {}
             InstData::Store { flags, value, addr, offset } => {
                 let ty = self.ty(value);
                 if ty.is_int()
@@ -175,7 +177,7 @@ impl<'a> Lower<'a> {
                 {
                     self.consume(value);
                     let mem = self.amode(addr, 0, inst);
-                    self.emit(MInst::LockAluImm { sz, op, mem, imm });
+                    self.emit(MInst::AluMemImm { sz, op, mem, imm, locked: true });
                     return Ok(());
                 }
                 let rs = self.reg(value);
@@ -240,6 +242,41 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    fn store_update(&mut self, store: Inst, value: Value, addr: Value, offset: i32) -> bool {
+        let f = self.f;
+        let ty = self.ty(value);
+        if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+            return false;
+        }
+        let Some(update) = self.fusable(value, store) else { return false };
+        let InstData::Binary { op, args: [a, b] } = *f.inst(update) else { return false };
+        let op = match op {
+            BinaryOp::Iadd => AluOp::Add,
+            BinaryOp::Isub => AluOp::Sub,
+            BinaryOp::Band => AluOp::And,
+            BinaryOp::Bor => AluOp::Or,
+            BinaryOp::Bxor => AluOp::Xor,
+            _ => return false,
+        };
+        let (old, constant) = if op.commutes() && self.iconst(a).is_some() { (b, a) } else { (a, b) };
+        let (Some(load), Some(imm)) = (self.fusable(old, update), self.imm(constant)) else { return false };
+        let InstData::Load { addr: from, offset: off, .. } = *f.inst(load) else { return false };
+        if f.resolve(from) != f.resolve(addr) || off != offset {
+            return false;
+        }
+        let preceding = &f.block_insts(Block(self.cur_block))[..self.cur_pos];
+        if preceding.iter().rev().find(|&&i| !f.inst(i).is_pure()) != Some(&load) {
+            return false;
+        }
+        self.fuse(update);
+        self.fuse(load);
+        self.consume(from);
+        self.consume(constant);
+        let mem = self.amode(addr, offset as i64, store);
+        self.emit(MInst::AluMemImm { sz: nat_sz(ty), op, mem, imm, locked: false });
+        true
     }
 
     fn lower_load(&mut self, rd: Reg, ty: Type, addr: Value, offset: i32, inst: Inst) -> R<()> {
@@ -481,12 +518,9 @@ impl<'a> Lower<'a> {
             return AMode::Index { base: rn, index: c, shift: 0, disp: 0 };
         }
         let disp = disp as i32;
-        if let Some(&InstData::StackAddr { slot, offset: o }) = self.f.value_inst_data(a)
-            && (!self.c.win64 || self.f.slots[slot.index()].align <= 16)
-            && let Some(off) = o.checked_add(disp)
-        {
+        if let Some((slot, off)) = self.frame_slot(a, disp) {
             self.consume(a);
-            return AMode::Slot { slot: slot.0, off };
+            return AMode::Slot { slot, off };
         }
         if let Some(d) = self.fusable(a, user)
             && let InstData::Binary { op: BinaryOp::Iadd, args } = *self.f.inst(d)
@@ -518,19 +552,32 @@ impl<'a> Lower<'a> {
                     let s = self.f.resolve(src);
                     self.c.uses[b.index()] += 1;
                     self.c.uses[s.index()] += 1;
-                    let base = self.reg(b);
-                    let index = self.reg(s);
-                    return AMode::Index { base, index, shift, disp };
+                    return self.indexed_amode(b, s, shift, disp);
                 }
             }
             self.c.uses[x.index()] += 1;
             self.c.uses[y.index()] += 1;
-            let base = self.reg(x);
-            let index = self.reg(y);
-            return AMode::Index { base, index, shift: 0, disp };
+            return self.indexed_amode(x, y, 0, disp);
         }
         let base = self.reg(a);
         AMode::Base { base, disp }
+    }
+
+    fn frame_slot(&self, addr: Value, disp: i32) -> Option<(u32, i32)> {
+        let InstData::StackAddr { slot, offset } = *self.f.value_inst_data(self.f.resolve(addr))? else { return None };
+        if self.c.win64 && self.f.slots[slot.index()].align > 16 {
+            return None;
+        }
+        Some((slot.0, offset.checked_add(disp)?))
+    }
+
+    fn indexed_amode(&mut self, base: Value, index: Value, shift: u8, disp: i32) -> AMode {
+        if let Some((slot, off)) = self.frame_slot(base, disp) {
+            self.consume(base);
+            AMode::SlotIndex { slot, off, index: self.reg(index), shift }
+        } else {
+            AMode::Index { base: self.reg(base), index: self.reg(index), shift, disp }
+        }
     }
 
     /// A single-use value computed as a SIB scale times an index.
@@ -555,7 +602,7 @@ impl<'a> Lower<'a> {
             if let Some((di, index, scale, shift)) = self.scaled_index(scaled, d) {
                 self.fuse(di);
                 self.consume(scale);
-                return Some(AMode::Index { base: self.reg(base), index: self.reg(index), shift, disp });
+                return Some(self.indexed_amode(base, index, shift, disp));
             }
         }
         None
@@ -565,9 +612,7 @@ impl<'a> Lower<'a> {
         if let Some(mem) = self.scaled_add(d, x, y, disp) {
             return mem;
         }
-        let base = self.reg(x);
-        let index = self.reg(y);
-        AMode::Index { base, index, shift: 0, disp }
+        self.indexed_amode(x, y, 0, disp)
     }
 
     /// A single-use load of type `ty` that can be folded into `user` as a
@@ -949,7 +994,9 @@ impl<'a> Lower<'a> {
                         self.emit(MInst::Ext { signed: false, from, to: Sz::L, rd, rn });
                         return Ok(());
                     }
-                    if let Some(imm) = self.imm(b) {
+                    let dword_mask = op == BinaryOp::Band && bits == 64 && c <= u64::from(u32::MAX);
+                    if let Some(imm) = if dword_mask { Some(c as i32) } else { self.imm(b) } {
+                        let sz = if dword_mask { Sz::L } else { sz };
                         self.consume(b);
                         // x + c with x = y + (z << k): one lea.
                         if op == BinaryOp::Iadd
@@ -1883,6 +1930,7 @@ fn shift_amode(m: AMode, d: i32) -> AMode {
         AMode::Base { base, disp } => AMode::Base { base, disp: disp + d },
         AMode::Index { base, index, shift, disp } => AMode::Index { base, index, shift, disp: disp + d },
         AMode::Slot { slot, off } => AMode::Slot { slot, off: off + d },
+        AMode::SlotIndex { slot, off, index, shift } => AMode::SlotIndex { slot, off: off + d, index, shift },
         AMode::OutArg { off } => AMode::OutArg { off: off + d },
         AMode::InArg { off } => AMode::InArg { off: off + d },
     }

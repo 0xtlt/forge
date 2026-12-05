@@ -1080,6 +1080,7 @@ fn split_amode(m: AMode) -> Option<(AMode, i64)> {
             (base.is_virtual() && index.is_virtual()).then_some((AMode::Index { base, index, shift, disp: 0 }, disp.into()))
         }
         AMode::Slot { slot, off } => Some((AMode::Slot { slot, off: 0 }, off.into())),
+        AMode::SlotIndex { .. } => None,
         AMode::OutArg { off } => Some((AMode::OutArg { off: 0 }, off.into())),
         AMode::InArg { off } => Some((AMode::InArg { off: 0 }, off.into())),
     }
@@ -1304,11 +1305,11 @@ fn slot_of(mi: &MInst) -> Option<u32> {
         | MInst::Avx2Mem { mem, .. }
         | MInst::VAluMem { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
-        | MInst::LockAluImm { mem, .. }
+        | MInst::AluMemImm { mem, .. }
         | MInst::LockXadd { mem, .. }
         | MInst::Xchg { mem, .. }
         | MInst::AtomicRmwLoop { mem, .. } => match mem {
-            AMode::Slot { slot, .. } => Some(slot),
+            AMode::Slot { slot, .. } | AMode::SlotIndex { slot, .. } => Some(slot),
             _ => None,
         },
         MInst::StackAddr { slot, .. } => Some(slot),
@@ -2096,6 +2097,10 @@ impl Emitter<'_> {
                 Mem { base: hw(base.to_preg()), index: hw(index.to_preg()), shift, disp }
             }
             AMode::Slot { slot, off } => self.sp_mem(self.slot_off[slot as usize] as i64 + off as i64),
+            AMode::SlotIndex { slot, off, index, shift } => {
+                let base = self.sp_mem(self.slot_off[slot as usize] as i64 + off as i64);
+                Mem { index: hw(index.to_preg()), shift, ..base }
+            }
             AMode::OutArg { off } => Mem::base(RSPH, off + self.rsp_bias),
             AMode::InArg { off } => {
                 if self.frame.needs_frame {
@@ -2658,6 +2663,20 @@ impl Emitter<'_> {
                     }
                 });
             }
+            MInst::AluMemImm { sz, op, mem, imm, locked } => {
+                let m = self.amode(mem);
+                if locked {
+                    self.b(0xf0);
+                }
+                // No reader of this form needs CF, including fused atomic comparisons.
+                if imm == 1 && matches!(op, AluOp::Add | AluOp::Sub) {
+                    let opcode = if sz == Sz::B { 0xfe } else { 0xff };
+                    enc::rm(self.code, if sz == Sz::W { 0x66 } else { 0 }, sz == Sz::Q,
+                        opcode, u8::from(op == AluOp::Sub), m, false);
+                } else {
+                    self.grp1_mi(op as u8, sz, m, imm);
+                }
+            }
             MInst::Cmp { sz, rn, rm } => self.grp1_rr(7, sz, h(rn), h(rm)),
             MInst::CmpImm { sz, rn, imm } => {
                 if imm == 0 {
@@ -3057,19 +3076,6 @@ impl Emitter<'_> {
             MInst::LockCmpxchg { sz, mem, rnew } => {
                 let m = self.amode(mem);
                 self.lock_cmpxchg(sz, m, h(rnew));
-            }
-            MInst::LockAluImm { sz, op, mem, imm } => {
-                let m = self.amode(mem);
-                self.b(0xf0);
-                // INC and DEC set the signed and zero flags used by
-                // the fused comparison. No caller of this form reads CF.
-                if imm == 1 && matches!(op, AluOp::Add | AluOp::Sub) {
-                    let opcode = if sz == Sz::B { 0xfe } else { 0xff };
-                    enc::rm(self.code, if sz == Sz::W { 0x66 } else { 0 }, sz == Sz::Q,
-                        opcode, u8::from(op == AluOp::Sub), m, false);
-                } else {
-                    self.grp1_mi(op as u8, sz, m, imm);
-                }
             }
             MInst::LockXadd { sz, sub, rd, rs, mem } => {
                 let m = self.amode(mem);
