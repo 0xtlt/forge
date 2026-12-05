@@ -59,6 +59,13 @@ jobs:
       - name: Build the release backend for the wasm end-to-end tests
         run: cargo build --release --locked -p rustc_codegen_forge --target-dir target-plugin
 
+      - name: Test SSE2 conversions on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_sse_convert.sh
+
       - name: tests/run_wasm.sh
         env:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
