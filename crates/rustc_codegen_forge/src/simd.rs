@@ -3841,6 +3841,10 @@ fn codegen_x86_intrinsic_call<'tcx>(
             }
             finish_dest(fx, d);
         }
+        // SSE4.2 packed string compares (`pcmp{i,e}str{i,m,a,c,o,s,z}128`).
+        _ if feature == "sse42" && base.starts_with("pcmp") => {
+            codegen_x86_pcmpstr(fx, base.trim_end_matches("128"), args, ret, span);
+        }
         _ if matches!(feature, "sse" | "sse2") => {
             fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
         }
@@ -3859,4 +3863,208 @@ fn codegen_x86_intrinsic_call<'tcx>(
 fn imm_bit(fx: &mut FunctionCx<'_, '_, '_>, imm: Value, bit: i64) -> Value {
     let masked = fx.bcx.band_imm(imm, 1 << bit);
     fx.bcx.icmp_imm(IntCC::Ne, masked, 0)
+}
+
+/// `pcmp{i,e}str{i,m,a,c,o,s,z}` (`base` without the `128`): IntRes2 of the
+/// SDM's packed string compare as a bit mask over the elements of `b`, built
+/// from one vector compare per element of `a`, then the selected result.
+fn codegen_x86_pcmpstr<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    base: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+    span: Span,
+) {
+    let spec = base.strip_prefix("pcmp").unwrap_or("");
+    let explicit = spec.starts_with('e');
+    let kind = spec.chars().last().unwrap_or('i');
+    let arg = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
+    let (ia, ib, iimm) = if explicit { (0, 2, 4) } else { (0, 1, 2) };
+    let imm = arg(fx, iimm).load_scalar(fx);
+    let Some(imm) = fx.bcx.func.iconst_value(imm).map(|v| v as u8) else {
+        fx.tcx.dcx().span_fatal(span, "SSE4.2 string compare control must be an immediate byte");
+    };
+    let (a, b) = (arg(fx, ia).load_scalar(fx), arg(fx, ib).load_scalar(fx));
+    let (words, signed, mode, polarity) = (imm & 1 != 0, imm & 2 != 0, (imm >> 2) & 3, (imm >> 4) & 3);
+    let n: i64 = if words { 8 } else { 16 };
+    let full: i64 = (1 << n) - 1;
+    let (shape, lane_ty) = if words { (VecShape::I16x8, Type::I16) } else { (VecShape::I8x16, Type::I8) };
+    let c32 = |fx: &mut FunctionCx<'_, '_, 'tcx>, v: i64| fx.bcx.iconst(Type::I32, v);
+
+    // Number of valid elements: up to the first zero, or |length| saturated.
+    let mut lengths = [c32(fx, 0); 2];
+    for (k, (v, len_arg)) in [(a, ia + 1), (b, ib + 1)].into_iter().enumerate() {
+        lengths[k] = if explicit {
+            let len = arg(fx, len_arg).load_scalar(fx);
+            let negative = fx.bcx.icmp_imm(IntCC::Slt, len, 0);
+            let negated = fx.bcx.unary(UnaryOp::Ineg, Type::I32, len);
+            let abs = fx.bcx.select(negative, negated, len);
+            let limit = c32(fx, n);
+            fx.bcx.binary(BinaryOp::Umin, abs, limit)
+        } else {
+            let zero = fx.bcx.vconst(0);
+            let is_zero = fx.bcx.vicmp(IntCC::Eq, shape, v, zero);
+            let m = fx.bcx.vbitmask(shape, is_zero);
+            let end = c32(fx, 1 << n);
+            let m = fx.bcx.bor(m, end);
+            fx.bcx.unary(UnaryOp::Ctz, Type::I32, m)
+        };
+    }
+    let [la, lb] = lengths;
+    let one = c32(fx, 1);
+    let valid = |fx: &mut FunctionCx<'_, '_, 'tcx>, len: Value| {
+        let bit = fx.bcx.ishl(one, len);
+        fx.bcx.isub(bit, one)
+    };
+    let (av, bv) = (valid(fx, la), valid(fx, lb));
+    let (full_c, all_ones) = (c32(fx, full), c32(fx, -1));
+    // All ones if element `i` of `a` is valid, else zero.
+    let a_valid = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: i64| {
+        let k = c32(fx, i);
+        let s = fx.bcx.ushr(av, k);
+        let bit = fx.bcx.band_imm(s, 1);
+        fx.bcx.unary(UnaryOp::Ineg, Type::I32, bit)
+    };
+    let splat_a = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: i64| {
+        let lane = fx.bcx.extract_lane(shape, a, i as u8);
+        fx.bcx.splat(shape, lane)
+    };
+    let cmp = |fx: &mut FunctionCx<'_, '_, 'tcx>, cc: IntCC, x: Value, y: Value| {
+        let m = fx.bcx.vicmp(cc, shape, x, y);
+        fx.bcx.vbitmask(shape, m)
+    };
+    let (ge, le) = if signed { (IntCC::Sge, IntCC::Sle) } else { (IntCC::Uge, IntCC::Ule) };
+
+    let mut r1 = c32(fx, 0);
+    match mode {
+        // Equal any: some valid element of `a` equals the valid element of `b`.
+        0 => {
+            for i in 0..n {
+                let s = splat_a(fx, i);
+                let m = cmp(fx, IntCC::Eq, s, b);
+                let m = fx.bcx.band(m, bv);
+                let ok = a_valid(fx, i);
+                let m = fx.bcx.band(m, ok);
+                r1 = fx.bcx.bor(r1, m);
+            }
+        }
+        // Ranges: a[i] <= b[j] <= a[i + 1] for a pair of valid elements.
+        1 => {
+            for i in (0..n).step_by(2) {
+                let (lo, hi) = (splat_a(fx, i), splat_a(fx, i + 1));
+                let (g, l) = (cmp(fx, ge, b, lo), cmp(fx, le, b, hi));
+                let m = fx.bcx.band(g, l);
+                let m = fx.bcx.band(m, bv);
+                let (v0, v1) = (a_valid(fx, i), a_valid(fx, i + 1));
+                let ok = fx.bcx.band(v0, v1);
+                let m = fx.bcx.band(m, ok);
+                r1 = fx.bcx.bor(r1, m);
+            }
+        }
+        // Equal each: equal where both are valid, true where both are invalid.
+        2 => {
+            let e = cmp(fx, IntCC::Eq, a, b);
+            let both = fx.bcx.band(av, bv);
+            let e = fx.bcx.band(e, both);
+            let (na, nb) = (fx.bcx.bxor(av, full_c), fx.bcx.bxor(bv, full_c));
+            let neither = fx.bcx.band(na, nb);
+            r1 = fx.bcx.bor(e, neither);
+        }
+        // Equal ordered: `a` (up to its length) occurs in `b` at offset j. An
+        // invalid element of `a` matches anything; a valid one needs a valid `b`.
+        _ => {
+            r1 = full_c;
+            for i in 0..n {
+                let s = splat_a(fx, i);
+                let m = cmp(fx, IntCC::Eq, s, b);
+                let m = fx.bcx.band(m, bv);
+                let ok = a_valid(fx, i);
+                let m = fx.bcx.band(m, ok);
+                let not_ok = fx.bcx.bxor(ok, all_ones);
+                let free = fx.bcx.band(not_ok, full_c);
+                let m = fx.bcx.bor(m, free);
+                let k = c32(fx, i);
+                let m = fx.bcx.ushr(m, k);
+                // Offsets j with j + i >= n are not compared.
+                let beyond = c32(fx, full & !((1 << (n - i)) - 1));
+                let m = fx.bcx.bor(m, beyond);
+                r1 = fx.bcx.band(r1, m);
+            }
+        }
+    }
+    let r2 = match polarity {
+        1 => fx.bcx.bxor(r1, full_c),
+        3 => fx.bcx.bxor(r1, bv),
+        _ => r1,
+    };
+
+    let flag = |fx: &mut FunctionCx<'_, '_, 'tcx>, v: Value| {
+        let v = fx.bcx.int_cast(v, Type::I32, false);
+        ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+    };
+    let nonzero = fx.bcx.icmp_imm(IntCC::Ne, r2, 0);
+    match kind {
+        // Index of the first (or last) set bit, or the element count.
+        'i' => {
+            let first = fx.bcx.unary(UnaryOp::Ctz, Type::I32, r2);
+            let pick = if imm & 0x40 != 0 {
+                let lz = fx.bcx.unary(UnaryOp::Clz, Type::I32, r2);
+                let top = c32(fx, 31);
+                fx.bcx.isub(top, lz)
+            } else {
+                first
+            };
+            let count = c32(fx, n);
+            let idx = fx.bcx.select(nonzero, pick, count);
+            ret.write_cvalue(fx, CValue::by_val(idx, ret.layout()));
+        }
+        // The bits of IntRes2, or each expanded to a whole element.
+        'm' => {
+            let d = dest(fx, ret);
+            let zero = fx.bcx.vconst(0);
+            d.ptr.store(fx, zero, MemFlags::default());
+            if imm & 0x40 == 0 {
+                let bits = fx.bcx.int_cast(r2, Type::I16, false);
+                d.ptr.store(fx, bits, MemFlags::default());
+            } else {
+                let size = lane_ty.bits() as i64 / 8;
+                for k in 0..n {
+                    let kc = c32(fx, k);
+                    let s = fx.bcx.ushr(r2, kc);
+                    let bit = fx.bcx.band_imm(s, 1);
+                    let m = fx.bcx.unary(UnaryOp::Ineg, Type::I32, bit);
+                    let m = fx.bcx.int_cast(m, lane_ty, false);
+                    d.ptr.offset_i64(fx, k * size).store(fx, m, MemFlags::default());
+                }
+            }
+            finish_dest(fx, d);
+        }
+        // CF: IntRes2 is not zero.
+        'c' => flag(fx, nonzero),
+        // OF: IntRes2[0].
+        'o' => {
+            let bit = fx.bcx.band_imm(r2, 1);
+            flag(fx, bit);
+        }
+        // SF: `a` is shorter than the element count.
+        's' => {
+            let cn = c32(fx, n);
+            let short = fx.bcx.icmp(IntCC::Ult, la, cn);
+            flag(fx, short);
+        }
+        // ZF: `b` is shorter than the element count.
+        'z' => {
+            let cn = c32(fx, n);
+            let short = fx.bcx.icmp(IntCC::Ult, lb, cn);
+            flag(fx, short);
+        }
+        // "Above": CF and ZF both clear.
+        _ => {
+            let cn = c32(fx, n);
+            let long = fx.bcx.icmp(IntCC::Uge, lb, cn);
+            let zero = fx.bcx.icmp_imm(IntCC::Eq, r2, 0);
+            let above = fx.bcx.band(long, zero);
+            flag(fx, above);
+        }
+    }
 }
