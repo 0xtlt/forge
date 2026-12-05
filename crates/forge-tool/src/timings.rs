@@ -796,7 +796,7 @@ pub fn cmd(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let (text, code) = match &o.from_log {
+    let (text, mut code) = match &o.from_log {
         Some(p) => match std::fs::read_to_string(p) {
             Ok(t) => (t, 0),
             Err(e) => {
@@ -816,6 +816,9 @@ pub fn cmd(args: &[String]) -> i32 {
         && let Err(e) = std::fs::write(p, &text)
     {
         eprintln!("forge timings: {p}: {e}");
+        if code == 0 {
+            code = 1;
+        }
     }
     let t = parse_log(&text);
     let s = summarize(&t, cpus());
@@ -1044,6 +1047,7 @@ mod tests {
         assert_eq!(cmd(&["--from-log".into(), s(&log_path), "--html".into(), s(&html), "--save-log".into(), s(&json_out)]), 0);
         assert!(std::fs::read_to_string(&html).unwrap().contains("Forge build timings"));
         assert_eq!(std::fs::read_to_string(&json_out).unwrap(), log());
+        assert_eq!(cmd(&["--from-log".into(), s(&log_path), "--save-log".into(), s(&dir)]), 1);
         assert_eq!(cmd(&["--from-log".into(), s(&dir.join("missing"))]), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
