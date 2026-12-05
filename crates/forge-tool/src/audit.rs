@@ -104,7 +104,7 @@ impl LockPackage {
     }
 
     pub fn purl(&self) -> String {
-        let mut p = format!("pkg:cargo/{}@{}", self.name, self.version);
+        let mut p = format!("pkg:cargo/{}@{}", purl_escape(&self.name), purl_escape(&self.version));
         if let Some(src) = &self.source
             && !is_crates_io(src)
         {
@@ -1374,6 +1374,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         assert_eq!(p.purl(), "pkg:cargo/foo@1.0.0?vcs_url=git%2Bhttps%3A%2F%2Fgithub.com%2Fa%2Fb%400123456789abcdef0123456789abcdef01234567");
         p.source = Some("git+https://github.com/a/b".into());
         assert_eq!(p.purl(), "pkg:cargo/foo@1.0.0?vcs_url=git%2Bhttps%3A%2F%2Fgithub.com%2Fa%2Fb");
+    }
+
+    #[test]
+    fn purls_encode_the_package_name_and_version() {
+        let p = LockPackage { name: "café".into(), version: "2.0.0-rc.1+ffi.7".into(), source: None, checksum: None, dependencies: vec![] };
+        assert_eq!(p.purl(), "pkg:cargo/caf%C3%A9@2.0.0-rc.1%2Bffi.7");
     }
 
     const ADVISORY: &str = r#"```toml
