@@ -487,6 +487,11 @@ pub(crate) struct Toolchain {
 }
 
 impl Toolchain {
+    /// The `cargo` of this toolchain (what cargo puts in `CARGO`).
+    pub(crate) fn cargo_path(&self) -> &Path {
+        &self.cargo
+    }
+
     fn new(cargo: PathBuf, rustc: PathBuf, source: Source) -> Option<Toolchain> {
         let version = rustc_version(&rustc)?;
         cargo_works(&cargo).then_some(Toolchain { cargo, rustc, version, source })
@@ -1480,6 +1485,43 @@ pub(crate) fn target_runner(args: &CargoArgs, tc: Option<&Toolchain>, triple: &s
         let out = Command::new(&tc.rustc).args(["--print", "cfg", "--target", triple]).output().ok().filter(|o| o.status.success());
         out.map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_owned).collect()).unwrap_or_default()
     }))
+}
+
+/// The `CARGO_PKG_*` variables cargo sets when it runs a package's tests
+/// and binaries, by package id, from `cargo metadata` (which resolves
+/// workspace inheritance). Fields a manifest leaves out are empty, as with
+/// cargo. Empty if cargo cannot answer.
+pub(crate) fn package_env(args: &CargoArgs, tc: &Toolchain) -> HashMap<String, Vec<(String, String)>> {
+    let mut query = Command::new(&tc.cargo);
+    query.env("RUSTC", &tc.rustc).args(["metadata", "--format-version=1", "--no-deps", "--offline"]);
+    if let Some(project) = &args.project {
+        query.arg("--manifest-path").arg(project.join("Cargo.toml"));
+    }
+    for value in &args.config_args.overrides {
+        query.arg("--config").arg(value);
+    }
+    let Some(metadata) = query.output().ok().filter(|o| o.status.success()).and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok()) else {
+        return HashMap::new();
+    };
+    package_env_of(&metadata)
+}
+
+fn package_env_of(metadata: &serde_json::Value) -> HashMap<String, Vec<(String, String)>> {
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    metadata["packages"].as_array().into_iter().flatten().filter_map(|p| {
+        let authors = p["authors"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).collect::<Vec<_>>().join(":");
+        let vars = vec![
+            ("CARGO_PKG_AUTHORS".to_string(), authors),
+            ("CARGO_PKG_DESCRIPTION".to_string(), text(&p["description"])),
+            ("CARGO_PKG_HOMEPAGE".to_string(), text(&p["homepage"])),
+            ("CARGO_PKG_REPOSITORY".to_string(), text(&p["repository"])),
+            ("CARGO_PKG_LICENSE".to_string(), text(&p["license"])),
+            ("CARGO_PKG_LICENSE_FILE".to_string(), text(&p["license_file"])),
+            ("CARGO_PKG_RUST_VERSION".to_string(), text(&p["rust_version"])),
+            ("CARGO_PKG_README".to_string(), text(&p["readme"])),
+        ];
+        Some((p["id"].as_str()?.to_string(), vars))
+    }).collect()
 }
 
 /// Cargo's `[env]`, which it also sets for the programs it runs (tests
@@ -3914,5 +3956,22 @@ mod tests {
         let doc = toml_edit::Document::parse(config).unwrap();
         assert_eq!(runner_in(&doc, &cwd, "file", Vec::new).unwrap(), [root.join("tools/run #1").to_str().unwrap(), "arg"]);
         assert_eq!(runner_in(&doc, &cwd, "cli", Vec::new).unwrap(), [cwd.join("./local").to_str().unwrap()]);
+    }
+
+    #[test]
+    fn package_variables_come_from_cargo_metadata() {
+        let metadata = serde_json::json!({ "packages": [
+            { "id": "path+file:///w/app#0.3.0", "authors": ["A <a@x>", "B"], "description": "An app", "homepage": null,
+              "repository": "https://example.com/app", "license": "MIT", "license_file": null, "rust_version": "1.80", "readme": "README.md" },
+            { "id": "path+file:///w/bare#0.1.0", "authors": [] },
+        ] });
+        let env = package_env_of(&metadata);
+        let get = |id: &str, k: &str| env[id].iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(get("path+file:///w/app#0.3.0", "CARGO_PKG_AUTHORS"), "A <a@x>:B");
+        assert_eq!(get("path+file:///w/app#0.3.0", "CARGO_PKG_RUST_VERSION"), "1.80");
+        assert_eq!(get("path+file:///w/app#0.3.0", "CARGO_PKG_HOMEPAGE"), "");
+        // Unset fields are there, empty, as cargo sets them.
+        assert_eq!(get("path+file:///w/bare#0.1.0", "CARGO_PKG_DESCRIPTION"), "");
+        assert_eq!(env["path+file:///w/bare#0.1.0"].len(), 8);
     }
 }

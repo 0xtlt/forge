@@ -253,6 +253,8 @@ pub fn wanted(args: &[String]) -> bool {
 pub struct Binary {
     /// `package`, `package::test`, `package::bin/name`: what the user reads.
     pub id: String,
+    /// Cargo's id of its package.
+    pub package_id: String,
     pub exe: PathBuf,
     /// Where cargo runs it: the package's directory.
     pub cwd: PathBuf,
@@ -313,7 +315,8 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
         if binaries.iter().any(|b| b.exe == exe) {
             continue;
         }
-        let (package, version) = package_of(message["package_id"].as_str().unwrap_or(""));
+        let package_id = message["package_id"].as_str().unwrap_or("");
+        let (package, version) = package_of(package_id);
         let name = message["target"]["name"].as_str().unwrap_or("");
         let id = match message["target"]["kind"][0].as_str().unwrap_or("") {
             "test" => format!("{package}::{name}"),
@@ -322,8 +325,20 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
         };
         let manifest = Path::new(message["manifest_path"].as_str().unwrap_or(""));
         let cwd = manifest.parent().filter(|dir| dir.is_dir()).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        let env = vec![("CARGO_MANIFEST_DIR".into(), cwd.clone().into_os_string()), ("CARGO_PKG_NAME".into(), package.into()), ("CARGO_PKG_VERSION".into(), version.into())];
-        binaries.push(Binary { id, exe, cwd, env, runner: Vec::new() });
+        // `1.2.3-rc.1+build`: cargo also sets its parts.
+        let core = version.split('+').next().unwrap_or("");
+        let (numbers, pre) = core.split_once('-').unwrap_or((core, ""));
+        let mut parts = numbers.splitn(3, '.');
+        let env: Vec<(OsString, OsString)> = vec![
+            ("CARGO_MANIFEST_DIR".into(), cwd.clone().into_os_string()),
+            ("CARGO_PKG_NAME".into(), package.into()),
+            ("CARGO_PKG_VERSION_MAJOR".into(), parts.next().unwrap_or("").into()),
+            ("CARGO_PKG_VERSION_MINOR".into(), parts.next().unwrap_or("").into()),
+            ("CARGO_PKG_VERSION_PATCH".into(), parts.next().unwrap_or("").into()),
+            ("CARGO_PKG_VERSION_PRE".into(), pre.into()),
+            ("CARGO_PKG_VERSION".into(), version.into()),
+        ];
+        binaries.push(Binary { id, package_id: package_id.to_string(), exe, cwd, env, runner: Vec::new() });
     }
     binaries.sort_by(|a, b| (&a.id, &a.exe).cmp(&(&b.id, &b.exe)));
     binaries
@@ -1150,9 +1165,15 @@ pub fn run(args: &[String]) -> i32 {
             Vec::new()
         }
     };
+    // `CARGO` and the package's metadata (`CARGO_PKG_AUTHORS`, ...), as cargo sets them.
+    let package_env = toolchain.as_ref().map(|tc| crate::front::package_env(&parsed, tc)).unwrap_or_default();
     for binary in &mut binaries {
         // First: what cargo sets itself wins over the configuration.
         binary.env.splice(0..0, config_env.iter().cloned());
+        if let Some(tc) = &toolchain {
+            binary.env.push(("CARGO".into(), tc.cargo_path().as_os_str().to_owned()));
+        }
+        binary.env.extend(package_env.get(&binary.package_id).into_iter().flatten().map(|(k, v)| (k.into(), v.into())));
         let triple = triple_of(binary, &targets, host);
         let (var, value) = library_path(binary, binary.target_dir().as_deref(), &linked, toolchain.as_ref().map(|tc| tc.sysroot()), triple);
         binary.env.push((var.into(), value));
@@ -1396,6 +1417,8 @@ mod tests {
         assert_eq!(it.cwd, Path::new(&root));
         let env = |name: &str| it.env.iter().find(|(k, _)| k == name).map(|(_, v)| v.to_str().unwrap().to_string());
         assert_eq!((env("CARGO_PKG_NAME").as_deref(), env("CARGO_PKG_VERSION").as_deref(), env("CARGO_MANIFEST_DIR")), (Some("app"), Some("0.3.0"), Some(root.clone())));
+        let parts = ["CARGO_PKG_VERSION_MAJOR", "CARGO_PKG_VERSION_MINOR", "CARGO_PKG_VERSION_PATCH", "CARGO_PKG_VERSION_PRE"].map(|k| env(k).unwrap());
+        assert_eq!(parts, ["0", "3", "0", ""]);
         assert!(parse_artifacts("").is_empty());
     }
 
@@ -1446,7 +1469,7 @@ mod tests {
     }
 
     fn binary_at(exe: &str) -> Binary {
-        Binary { id: "app".into(), exe: PathBuf::from(exe), cwd: PathBuf::from("."), env: Vec::new(), runner: Vec::new() }
+        Binary { id: "app".into(), package_id: String::new(), exe: PathBuf::from(exe), cwd: PathBuf::from("."), env: Vec::new(), runner: Vec::new() }
     }
 
     #[test]
@@ -1687,7 +1710,7 @@ mod tests {
     fn this_binary(helper: &str, marker: &Path) -> Binary {
         let exe = std::env::current_exe().unwrap();
         let env = vec![(OsString::from(HELPER), OsString::from(helper)), ("FORGE_RUNNER_MARKER".into(), marker.into())];
-        Binary { id: "forge-tool".into(), exe, cwd: std::env::current_dir().unwrap(), env, runner: Vec::new() }
+        Binary { id: "forge-tool".into(), package_id: String::new(), exe, cwd: std::env::current_dir().unwrap(), env, runner: Vec::new() }
     }
 
     fn case(name: &str) -> Case {
