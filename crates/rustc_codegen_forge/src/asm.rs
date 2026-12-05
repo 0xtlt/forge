@@ -1262,9 +1262,9 @@ pub(crate) fn codegen_global_asm<'tcx>(mcx: &mut crate::base::ModuleCx<'tcx>, it
     let item = tcx.hir_item(item_id);
     let rustc_hir::ItemKind::GlobalAsm { asm, .. } = item.kind else { unreachable!() };
     let darwin = tcx.sess.target.is_like_darwin;
-    let win64 = crate::is_win64(&tcx.sess.target);
+    let x86_64 = tcx.sess.target.arch == rustc_target::spec::Arch::X86_64;
     let mut text = String::new();
-    if win64 {
+    if x86_64 {
         text.push_str("\t.text\n");
         if !asm.options.contains(rustc_ast::InlineAsmOptions::ATT_SYNTAX) {
             text.push_str("\t.intel_syntax noprefix\n");
@@ -1302,7 +1302,7 @@ pub(crate) fn codegen_global_asm<'tcx>(mcx: &mut crate::base::ModuleCx<'tcx>, it
         }
     }
     text.push('\n');
-    if win64 { text.push_str("\t.att_syntax prefix\n"); }
+    if x86_64 { text.push_str("\t.att_syntax prefix\n"); }
     mcx.asm.push((String::new(), text));
 }
 

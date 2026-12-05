@@ -3,6 +3,13 @@
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::{arch::asm, hint::black_box};
+    #[cfg(target_vendor = "apple")]
+    core::arch::global_asm!(".globl _forge_ga_value", "_forge_ga_value:", "mov eax, 77", "ret");
+    #[cfg(not(target_vendor = "apple"))]
+    core::arch::global_asm!(".globl forge_ga_value", "forge_ga_value:", "mov eax, 77", "ret");
+    unsafe extern "C" {
+        fn forge_ga_value() -> u32;
+    }
     #[inline(never)]
     fn wide64(hi: u64, lo: u64, divisor: u64) -> (u64, u64) {
         let (q, r);
@@ -43,6 +50,7 @@ mod x86 {
         (x, out)
     }
     pub fn run() {
+        assert_eq!(unsafe { forge_ga_value() }, 77);
         let mut state = 0x123456789abcdefu64;
         let mut sum = 0u64;
         for d in [1, 2, 3, 7, 0xffffffff, 1 << 63, u64::MAX] {
