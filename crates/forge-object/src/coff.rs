@@ -679,7 +679,7 @@ fn xdata(enc: u32, code_len: usize, varargs_home: bool, reset_sp: bool, epilogue
         out.extend_from_slice(&(count | code_words << 16).to_le_bytes());
     }
     for &start in epilogues {
-        out.extend_from_slice(&(start / 4 | ep_index << 22).to_le_bytes());
+        out.extend_from_slice(&((start / 4) | (ep_index << 22)).to_le_bytes());
     }
     out.extend_from_slice(&codes);
     Ok(Some(out))
@@ -774,7 +774,7 @@ mod tests {
         };
         let funcs = [(first, body.clone()), (alias, body.clone()), (weak, body)];
         let target = Triple::parse("x86_64-pc-windows-gnu").unwrap();
-        let opts = ObjectOptions { fold_identical: true, unwind_info: true, ..Default::default() };
+        let opts = ObjectOptions { fold_identical: true, unwind_info: true };
         let bytes = write(&target, &m.decls, &funcs, &opts).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         let location = |name| {

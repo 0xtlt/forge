@@ -784,7 +784,21 @@ pub enum Event {
 
 fn test_command(binary: &Binary, case: &Case, opts: &Options) -> Command {
     let mut cmd = binary.command();
-    if !case.whole {
+    if case.whole {
+        // What `cargo test` hands a custom harness: the filters and modes.
+        cmd.args(&opts.filters);
+        for skip in &opts.skips {
+            cmd.args(["--skip", skip]);
+        }
+        if opts.exact {
+            cmd.arg("--exact");
+        }
+        match opts.ignored {
+            Ignored::Skip => {}
+            Ignored::Only => drop(cmd.arg("--ignored")),
+            Ignored::Include => drop(cmd.arg("--include-ignored")),
+        }
+    } else {
         cmd.args(["--exact", &case.name, "--nocapture"]);
     }
     if case.ignored {
@@ -1177,14 +1191,11 @@ pub fn run(args: &[String]) -> i32 {
                 }
             }
             // Its own harness (`harness = false`): one test, the binary.
+            // Like `cargo test`, it runs whatever the filters: it gets them
+            // as arguments and decides itself (see `test_command`).
             Discovery::CustomHarness(e) => {
                 eprintln!("forge test --fast: {} is run as one test, it does not list its own: {e}", binaries[index].id);
-                let name = WHOLE.to_string();
-                if selected(&name, false, &opts) {
-                    cases.push(Case { binary: index, name, ignored: false, whole: true });
-                } else {
-                    skipped.push((index, name));
-                }
+                cases.push(Case { binary: index, name: WHOLE.to_string(), ignored: false, whole: true });
             }
             Discovery::Failed(e) => {
                 if !child::interrupted() {
@@ -1860,6 +1871,9 @@ mod tests {
         let own = Binary { id: "app::custom".into(), ..binary_at("sh") };
         let cmd = test_command(&own, &whole, &options(&["test", "--fast"]));
         assert_eq!(cmd.get_args().count(), 0);
+        // It gets the filters and modes `cargo test` would give it.
+        let cmd = test_command(&own, &whole, &options(&["test", "--fast", "parse", "--", "--ignored", "--skip", "slow", "--exact"]));
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["parse", "--skip", "slow", "--exact", "--ignored"]);
         let cmd = test_command(&own, &case("helper_fails"), &options(&["test", "--fast", "--", "--color", "never"]));
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--exact", "test_runner::tests::helper_fails", "--nocapture", "--ignored", "--color", "never"]);
     }

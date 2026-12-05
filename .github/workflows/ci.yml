@@ -71,6 +71,27 @@ jobs:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
         run: tests/run_wasm.sh
 
+      - name: Install stable toolchain (1.100.1)
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
+
+      - name: Build the stable (1.100.1) backend
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: cargo +1.100.1 build --release --locked -p rustc_codegen_forge --target-dir target-plugin-stable
+
+      - name: Smoke test forge build --release on stable 1.100.1
+        run: |
+          set -eu
+          cargo build --release --locked -p forge-tool --target-dir target-plugin
+          FORGE_HOME=$(mktemp -d)
+          export FORGE_HOME
+          export FORGE_STORE="$FORGE_HOME/store"
+          trap 'rm -rf "$FORGE_HOME"' EXIT
+          target-plugin/release/forge setup --backend "target-plugin-stable/release/${{ matrix.plugin }}"
+          (cd "$FORGE_HOME" && PATH="$FORGE_HOME/bin:$PATH" "$FORGE_HOME/bin/forge" doctor)
+          (cd bench/realworld && "$FORGE_HOME/bin/forge" +1.100.1 build --release --no-store)
+          bench/realworld/target/release/realworld >/dev/null
+
   scripts:
     name: install.sh and workflow syntax
     runs-on: ubuntu-latest

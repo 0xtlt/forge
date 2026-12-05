@@ -19,7 +19,7 @@ Prebuilt for macOS on Apple Silicon and Linux (glibc) on x86-64 and arm64:
 curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
 ```
 
-The script downloads the release archive and `SHA256SUMS.txt`, checks the archive's SHA-256 (it stops on a mismatch), unpacks `forge` and the backend into `~/.forge`, installs the pinned nightly with rustup, runs `forge setup`, and prints the `PATH` line to add.
+The script downloads the release archive and `SHA256SUMS.txt`, checks the archive's SHA-256 (it stops on a mismatch), unpacks `forge` and both prebuilt backends (`1.100.1` stable and `nightly-2026-11-13`) into `~/.forge`, installs Rust `1.100.1` with rustup, runs `forge setup`, and prints the `PATH` line to add.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s -- --version v0.1.0   # a pinned release
@@ -59,7 +59,7 @@ Keep `$env:FORGE_EXPERIMENTAL_WINDOWS = '1'` set when invoking `forge` on a Wind
 
 ### From source
 
-`rust-toolchain.toml` pins the nightly Forge needs (`nightly-2026-11-13`). rustup installs it on first use.
+`rust-toolchain.toml` pins `nightly-2026-11-13` for developing Forge itself. Prebuilt releases also ship a plugin for stable Rust `1.100.1` (build it locally with `RUSTC_BOOTSTRAP=1 cargo +1.100.1 build --release -p rustc_codegen_forge --target-dir target-stable` and register it with `forge setup --backend target-stable/release/librustc_codegen_forge.{dylib,so}`).
 
 ```sh
 git clone https://github.com/0xtlt/forge.git && cd forge
@@ -125,7 +125,7 @@ Per-crate notes: [`forge-opt`](crates/forge-opt/README.md) (optimizer passes) an
 
 ## Status
 
-Forge needs a nightly toolchain, because it loads into rustc through `-Zcodegen-backend`. Anything Forge cannot compile yet falls back to LLVM, one crate at a time, with one `forge: warning:` line naming the crate and the reason. That fallback covers build scripts, proc-macros by default, and a few crates such as `portable-atomic`'s 128-bit atomics. `forge build --llvm` compiles everything with LLVM.
+Forge ships prebuilt backends for both **stable Rust (`1.100.1`)** and **nightly (`nightly-2026-11-13`)** and picks the matching plugin automatically for the active toolchain (selecting `1.100.1` when `rustup`'s default is `stable` and there is no `rust-toolchain.toml`; nightly projects can add `rust-toolchain.toml` or run `forge +nightly-2026-11-13`). On stable `1.100.1`, `RUSTC_BOOTSTRAP=1` is scoped strictly to the wrapped `rustc`/`rustdoc` invocations that load `-Zcodegen-backend=...` (plus Cargo's internal read-only `-Zunstable-options` config/`--unit-graph` queries when needed) — it is never exposed to the main Cargo build, `build.rs`, user proc-macros, LLVM-fallback crates, or `rustc` probes. Stable builds are for stable Rust code: because `RUSTC_BOOTSTRAP=1` is set on Forge-compiled crates (and not on build scripts or LLVM-fallback crates), use `forge +nightly-2026-11-13` or a `rust-toolchain.toml` for crates that use `#![feature(...)]`. Anything Forge cannot compile yet falls back to LLVM, one crate at a time, with one `forge: warning:` line naming the crate and the reason. That fallback covers build scripts, proc-macros by default, and a few crates such as `portable-atomic`'s 128-bit atomics. `forge build --llvm` compiles everything with LLVM.
 
 To develop Forge itself, use the [mise](https://mise.jdx.dev/) tasks: `mise run dev`, `mise run test`, `mise run build` and `mise run clean`.
 

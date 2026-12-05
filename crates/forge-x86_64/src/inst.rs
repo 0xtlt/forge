@@ -540,6 +540,8 @@ pub enum MInst {
     U64ToF { fsz: FSz, rd: Reg, rn: Reg },
     /// Saturating float -> int (NaN -> 0); `isz` L or Q.
     FToInt { signed: bool, isz: Sz, fsz: FSz, rd: Reg, rn: Reg },
+    /// Native scalar float -> signed int (`cvt{,t}{ss,sd}2si`); `isz` L or Q.
+    CvtFToSi { truncate: bool, isz: Sz, fsz: FSz, rd: Reg, rn: Reg },
     /// movd/movq xmm <- gpr (`sz` L or Q); zeroes the rest of the register.
     GprToXmm { sz: Sz, rd: Reg, rn: Reg },
     /// movd/movq gpr <- xmm
@@ -658,6 +660,7 @@ impl MInst {
             | MInst::IntToF { rd, rn, .. }
             | MInst::U64ToF { rd, rn, .. }
             | MInst::FToInt { rd, rn, .. }
+            | MInst::CvtFToSi { rd, rn, .. }
             | MInst::GprToXmm { rd, rn, .. }
             | MInst::XmmToGpr { rd, rn, .. } => {
                 v(rd, Def);

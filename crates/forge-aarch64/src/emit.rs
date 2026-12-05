@@ -841,8 +841,8 @@ fn position_independent(w: u32) -> bool {
 /// cannot be the call site of a synchronous exception. Keep calls,
 /// system instructions, traps and unknown encodings as range boundaries.
 fn non_call_gap(code: &[u8], start: u32, nounwind: &[u32]) -> bool {
-    code.chunks_exact(4).enumerate().all(|(i, bytes)| {
-        let w = u32::from_le_bytes(bytes.try_into().unwrap());
+    code.as_chunks::<4>().0.iter().enumerate().all(|(i, bytes)| {
+        let w = u32::from_le_bytes(*bytes);
         matches!((w >> 25) & 15, 4..=9 | 12..=15)
             || w & 0xfc00_0000 == 0x9400_0000 && nounwind.binary_search(&(start + 4 * i as u32)).is_ok()
             || w & 0xfc00_0000 == 0x1400_0000 // B
@@ -2011,9 +2011,11 @@ fn is_branch_reg(w: u32) -> bool {
 fn calls_local_code(code: &[u8], raw_branch_reg: bool, jump: impl Fn(u32) -> Option<u32>) -> bool {
     raw_branch_reg
         || code
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
-            .any(|(i, b)| u32::from_le_bytes(b.try_into().unwrap()) & 0xfc00_0000 == 0x9400_0000 && jump(4 * i as u32) != Some(NONE))
+            .any(|(i, b)| u32::from_le_bytes(*b) & 0xfc00_0000 == 0x9400_0000 && jump(4 * i as u32) != Some(NONE))
 }
 
 /// Two conditional branches around a compare of registers (or of a
@@ -7596,8 +7598,8 @@ block0(p: ptr):
         let isa = crate::isa(forge_codegen::Triple::parse("aarch64-apple-darwin").unwrap());
         let code = isa.compile_function(&m.decls, f, &mut forge_codegen::CodegenContext::default()).unwrap();
         let mut loads = Vec::new();
-        for (i, bytes) in code.code.chunks_exact(4).enumerate() {
-            let w = u32::from_le_bytes(bytes.try_into().unwrap());
+        for (i, bytes) in code.code.as_chunks::<4>().0.iter().enumerate() {
+            let w = u32::from_le_bytes(*bytes);
             if w & 0x3f00_0000 == 0x1c00_0000 {
                 let displacement = ((w << 8) as i32 >> 13) * 4;
                 loads.push((w >> 30, (4 * i as i32 + displacement) as usize));

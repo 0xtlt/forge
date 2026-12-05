@@ -109,8 +109,15 @@ impl LockPackage {
             && !is_crates_io(src)
         {
             if let Some(git) = src.strip_prefix("git+") {
+                // `vcs_url` takes the revision as `@<rev>` (the purl spec, SPDX
+                // downloadLocation): the commit the lockfile pinned after `#`.
                 let url = git.split(['?', '#']).next().unwrap_or(git);
-                let _ = write!(p, "?vcs_url={}", purl_escape(&format!("git+{url}")));
+                let rev = git.rsplit_once('#').map(|(_, rev)| rev).filter(|rev| !rev.is_empty());
+                let vcs = match rev {
+                    Some(rev) => format!("git+{url}@{rev}"),
+                    None => format!("git+{url}"),
+                };
+                let _ = write!(p, "?vcs_url={}", purl_escape(&vcs));
             } else if let Some(reg) = src.split_once('+').map(|(_, u)| u) {
                 let _ = write!(p, "?repository_url={}", purl_escape(reg));
             }
@@ -306,7 +313,14 @@ pub fn parse_advisory(text: &str, markdown: bool) -> Result<Advisory, String> {
         aliases: list(Some(adv), "aliases"),
         cvss: s("cvss"),
         informational: s("informational"),
-        withdrawn: adv.get("withdrawn").is_some(),
+        // A date (`withdrawn = 2021-02-01` or as a string) says when; `false`
+        // or an empty string is not a withdrawal.
+        withdrawn: adv.get("withdrawn").and_then(|v| v.as_value()).is_some_and(|v| match v {
+            toml_edit::Value::Datetime(_) => true,
+            toml_edit::Value::String(s) => !s.value().trim().is_empty(),
+            toml_edit::Value::Boolean(b) => *b.value(),
+            _ => false,
+        }),
         patched: reqs("patched")?,
         unaffected: reqs("unaffected")?,
     })
@@ -1355,7 +1369,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     fn purls_name_the_source() {
         let mut p = LockPackage { name: "foo".into(), version: "1.0.0".into(), source: Some("registry+https://github.com/rust-lang/crates.io-index".into()), checksum: None, dependencies: vec![] };
         assert_eq!(p.purl(), "pkg:cargo/foo@1.0.0");
-        p.source = Some("git+https://github.com/a/b?branch=main#abc".into());
+        // The locked commit is part of the source: two revisions are two packages.
+        p.source = Some("git+https://github.com/a/b?branch=main#0123456789abcdef0123456789abcdef01234567".into());
+        assert_eq!(p.purl(), "pkg:cargo/foo@1.0.0?vcs_url=git%2Bhttps%3A%2F%2Fgithub.com%2Fa%2Fb%400123456789abcdef0123456789abcdef01234567");
+        p.source = Some("git+https://github.com/a/b".into());
         assert_eq!(p.purl(), "pkg:cargo/foo@1.0.0?vcs_url=git%2Bhttps%3A%2F%2Fgithub.com%2Fa%2Fb");
     }
 
@@ -1409,6 +1426,13 @@ A bug in `insert_many` ...
         let withdrawn = ADVISORY.replace("[versions]", "withdrawn = \"2021-02-01\"\n[versions]");
         // `withdrawn` lands in [advisory] only before [versions].
         assert!(!parse_advisory(&withdrawn, true).unwrap().affects(&Version::new(1, 0, 0)));
+        let bare_date = ADVISORY.replace("[versions]", "withdrawn = 2021-02-01\n[versions]");
+        assert!(!parse_advisory(&bare_date, true).unwrap().affects(&Version::new(1, 0, 0)));
+        // Not withdrawn: the advisory still applies.
+        for not in ["withdrawn = false", "withdrawn = \"\""] {
+            let text = ADVISORY.replace("[versions]", &format!("{not}\n[versions]"));
+            assert!(parse_advisory(&text, true).unwrap().affects(&Version::new(1, 0, 0)), "{not}");
+        }
     }
 
     #[test]
