@@ -42,7 +42,20 @@ forge self-update --check    # what is installed and what is available
 wsl -e sh -c "curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh"
 ```
 
-**Native Windows x64 (experimental, from source):** requires a MinGW-w64 GNU toolchain (`x86_64-pc-windows-gnu`). From PowerShell:
+**Native Windows x64 MSVC (experimental, from source):** with rustup's default `x86_64-pc-windows-msvc` toolchain and the Visual Studio C++ build tools, nothing else to install. From PowerShell:
+
+```powershell
+rustup toolchain install nightly-2026-11-13 --profile minimal --component rustc-dev,rust-src,llvm-tools
+git clone https://github.com/0xtlt/forge.git; cd forge
+cargo build --release -p rustc_codegen_forge -p forge-tool
+.\target\release\forge.exe setup
+$env:FORGE_EXPERIMENTAL_WINDOWS = '1'
+forge doctor
+```
+
+Forge does not unwind on MSVC yet: units built with `panic = "unwind"` (Cargo's default, and every test) use LLVM, and `forge` says so once per build. Set `panic = "abort"` in the profile for Forge to compile them. See [Engineering notes → Windows x64 MSVC](docs/engineering-notes.md#windows-x64-msvc).
+
+**Native Windows x64 GNU (experimental, from source):** requires a MinGW-w64 GNU toolchain (`x86_64-pc-windows-gnu`). From PowerShell:
 
 ```powershell
 $tc = 'nightly-2026-11-13-x86_64-pc-windows-gnu'
