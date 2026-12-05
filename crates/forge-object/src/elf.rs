@@ -449,7 +449,7 @@ fn x86_64_cfi(enc: u32) -> Option<Vec<u8>> {
     out.push(DW_CFA_DEF_CFA_REGISTER);
     uleb(&mut out, DW_X86_RBP as u64);
     let n = (enc >> 16) & 0xff;
-    if n > 5 {
+    if n > 7 {
         return None;
     }
     for j in 0..n {
@@ -459,6 +459,8 @@ fn x86_64_cfi(enc: u32) -> Option<Vec<u8>> {
             3 => (13, 2),
             4 => (14, 2),
             5 => (15, 2),
+            6 => (4, 2),
+            7 => (5, 2),
             _ => return None,
         };
         out.push(DW_CFA_ADVANCE_LOC | push_len);
@@ -1034,6 +1036,8 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
         // Frameless: no instructions; an unknown encoding is refused.
         assert_eq!(x86_64_cfi(0x0201_0000), Some(vec![]));
         assert_eq!(x86_64_cfi(0x0301_0000), None);
+        // Win64 also saves rsi and rdi, encoded as registers 6 and 7.
+        assert!(x86_64_cfi(0x0102_0067).is_some());
     }
 
     #[test]
