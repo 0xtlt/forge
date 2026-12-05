@@ -359,14 +359,15 @@ fn debug_info_round_trip_and_merge() {
     assert_eq!(module_to_string(&a), ta);
     let f = a.body(a.decls.func_by_name("f").unwrap()).unwrap();
     assert_eq!(f.locs.iter().map(|&l| unpack_loc(l)).collect::<Vec<_>>(), [(1, 7, 5), (1, 7, 5), (1, 9, 0)]);
-    let b = parse_module(&unit("/b", "g", &["src/lib.rs", "/abs/x.rs"], 1)).unwrap();
+    let (dir, abs) = if cfg!(windows) { ("C:/work/b", "D:/src/x.rs") } else { ("/b", "/abs/x.rs") };
+    let b = parse_module(&unit(dir, "g", &["src/lib.rs", abs], 1)).unwrap();
     let c = parse_module(&unit("/a", "h", &["src/lib.rs"], 0)).unwrap();
     let m = crate::merge_modules(vec![a, b, c]);
     let d = m.decls.debug.as_ref().unwrap();
     assert_eq!((d.name.as_str(), d.comp_dir.as_str()), ("f", "/a"));
     // `unused.rs` and `dead`'s file are not named by a kept function;
     // `h`'s file is `f`'s.
-    assert_eq!(d.files, ["src/lib.rs", "/abs/x.rs"]);
+    assert_eq!(d.files, ["src/lib.rs", abs]);
     let lines = |name: &str| {
         let id = m.decls.func_by_name(name).unwrap();
         let df = d.funcs.iter().find(|x| x.func == id).unwrap();

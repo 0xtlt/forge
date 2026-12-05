@@ -1046,7 +1046,11 @@ fn merged_file(od: &mut DebugInfo, files: &mut FxHashMap<String, u32>, file_map:
     if *slot == u32::MAX {
         let name = &d.files[file as usize];
         // A name relative to another directory than the result's.
-        let full = if name.starts_with('/') || d.comp_dir == od.comp_dir { name.clone() } else { format!("{}/{name}", d.comp_dir) };
+        let full = if d.comp_dir == od.comp_dir || name.starts_with('/') || std::path::Path::new(name).is_absolute() {
+            name.clone()
+        } else {
+            format!("{}/{name}", d.comp_dir)
+        };
         *slot = *files.entry(full).or_insert_with_key(|full| {
             od.files.push(full.clone());
             od.files.len() as u32 - 1
