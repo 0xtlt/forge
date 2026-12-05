@@ -423,8 +423,10 @@ fn unused_finds_unused_dependencies() {
     // One package only: the workspace table is not judged.
     assert_eq!(j["workspace_unused"].as_array().unwrap().len(), 0);
 
-    let out = f.forge("ws", &["unused"], &[]);
+    let mut out = f.forge("ws", &["unused"], &[]);
     assert_eq!(out.code, 1);
+    // Manifest paths are printed with the platform's separator.
+    out.stdout = out.stdout.replace('\\', "/");
     assert!(out.stdout.contains("app crates/app/Cargo.toml"), "{}", out.stdout);
     assert!(out.stdout.contains("  anyhow           dependencies          crates/app/Cargo.toml:21"), "{}", out.stdout);
     assert!(out.stdout.contains("[workspace.dependencies]"), "{}", out.stdout);
@@ -555,11 +557,15 @@ fn outdated_fetches_the_sparse_index() {
     ] {
         f.write(&format!("index/{path}"), &index_lines(name, versions));
     }
-    let url = format!("file://{}", f.0.join("index").display());
+    // `file:///C:/...` on Windows, where the fixture is a canonical `\\?\C:\...`
+    // path: curl takes no verbatim prefix and the index URL refuses backslashes.
+    let index = f.0.join("index").display().to_string();
+    let index = index.strip_prefix(r"\\?\").unwrap_or(&index).replace('\\', "/");
+    let url = format!("file://{}{index}", if index.starts_with('/') { "" } else { "/" });
     let out = f.forge("proj", &["outdated", "--json"], &[("FORGE_INDEX_URL", &url)]);
     assert_eq!(out.code, 0, "{}", out.stderr);
     let j = json(&out);
-    assert_eq!(j["dependencies"][0]["latest"], "0.9.2");
+    assert_eq!(j["dependencies"][0]["latest"], "0.9.2", "{}{}", out.stdout, out.stderr);
     assert_eq!(j["outdated_count"], 1);
     // Cached for --offline.
     assert!(f.0.join("forge-home/index-cache/ra/nd/rand").is_file());
