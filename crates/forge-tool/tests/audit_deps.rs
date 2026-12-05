@@ -452,6 +452,15 @@ fn unused_checks_dependencies_inherited_by_implicit_workspace_members() {
     names.sort_unstable();
     assert_eq!(names, ["app", "helper", "leaf"]);
     assert_eq!(out.code, 0, "{}", out.stdout);
+
+    let root = f.0.join("ws");
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let helper = serde_json::to_string(&root.join("helper")).unwrap();
+    f.write("ws/Cargo.toml", &manifest.replace("\"vendor\"", &helper));
+    let out = f.forge("ws", &["unused", "--workspace", "--json"], &[]);
+    let j = json(&out);
+    assert_eq!(j["packages"].as_array().unwrap().len(), 1);
+    assert_eq!(j["packages"][0]["name"], "app");
 }
 
 #[test]

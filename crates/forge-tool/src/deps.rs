@@ -301,15 +301,16 @@ fn load_workspace(manifest: &Path, with_members: bool) -> Result<Workspace, Stri
             }
         }
     }
-    add_path_members(&mut members, root, ws, &exclude);
+    add_path_members(&mut members, root, ws);
     w.members = members;
     Ok(w)
 }
 
 /// Follow path dependencies not already listed in `members`. An inherited
 /// path is relative to the workspace root, not to the member using it.
-fn add_path_members(members: &mut Vec<PathBuf>, root: &Path, ws: &toml_edit::Item, exclude: &[PathBuf]) {
-    let excluded: Vec<_> = exclude.iter().map(|dir| crate::normalized_path(dir)).collect();
+fn add_path_members(members: &mut Vec<PathBuf>, root: &Path, ws: &toml_edit::Item) {
+    // Cargo compares path dependencies against literal exclude paths.
+    let excluded: Vec<_> = string_list(ws.get("exclude")).iter().map(|p| workspace_path(root, Path::new(p))).collect();
     let mut seen: HashSet<_> = members.iter().filter_map(|m| m.canonicalize().ok()).collect();
     let mut next = 0;
     while next < members.len() {
@@ -327,18 +328,7 @@ fn add_path_members(members: &mut Vec<PathBuf>, root: &Path, ws: &toml_edit::Ite
                     (dir, dep)
                 };
                 let Some(path) = spec.get("path").and_then(|v| v.as_str()) else { continue };
-                let path = Path::new(path);
-                let m = crate::normalized_path(&base.join(path)).join("Cargo.toml");
-                // The workspace root uses Windows' verbatim drive or share
-                // prefix. Match it without resolving links inside the volume.
-                #[cfg(windows)]
-                let m = if path.is_absolute() {
-                    let volume = m.ancestors().last().unwrap();
-                    let Ok(prefix) = volume.canonicalize() else { continue };
-                    prefix.join(m.strip_prefix(volume).unwrap())
-                } else {
-                    m
-                };
+                let m = workspace_path(base, Path::new(path)).join("Cargo.toml");
                 let Ok(id) = m.canonicalize() else { continue };
                 if seen.contains(&id) || excluded.iter().any(|d| m.starts_with(d)) {
                     continue;
@@ -355,6 +345,20 @@ fn add_path_members(members: &mut Vec<PathBuf>, root: &Path, ws: &toml_edit::Ite
             }
         }
     }
+}
+
+fn workspace_path(base: &Path, path: &Path) -> PathBuf {
+    let joined = crate::normalized_path(&base.join(path));
+    // Match the root's verbatim drive or share prefix without resolving
+    // links inside the volume.
+    #[cfg(windows)]
+    if path.is_absolute()
+        && let Some(volume) = joined.ancestors().last()
+        && let Ok(prefix) = volume.canonicalize()
+    {
+        return prefix.join(joined.strip_prefix(volume).unwrap());
+    }
+    joined
 }
 
 /// The workspace root manifest above (or at) `manifest`, if any.
