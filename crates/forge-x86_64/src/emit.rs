@@ -2615,6 +2615,7 @@ impl Emitter<'_> {
             LoadOp::F32 => enc::rm(c, 0xF3, false, 0x0F10, d, m, false),
             LoadOp::F64 => enc::rm(c, 0xF2, false, 0x0F10, d, m, false),
             LoadOp::V128 => enc::rm(c, 0, false, 0x0F10, d, m, false),
+            LoadOp::Z32x2 => enc::rm(c, sse::PMOVZXDQ.pfx(), false, sse::PMOVZXDQ.opc(), d, m, false),
         }
     }
 

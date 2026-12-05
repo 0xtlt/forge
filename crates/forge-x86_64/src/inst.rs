@@ -194,6 +194,7 @@ pub enum LoadOp {
     F32,
     F64,
     V128,
+    Z32x2,
 }
 
 impl LoadOp {
@@ -202,7 +203,7 @@ impl LoadOp {
             LoadOp::U8 | LoadOp::S8L | LoadOp::S8Q => 1,
             LoadOp::U16 | LoadOp::S16L | LoadOp::S16Q | LoadOp::F16 => 2,
             LoadOp::U32 | LoadOp::S32Q | LoadOp::F32 => 4,
-            LoadOp::Q64 | LoadOp::F64 => 8,
+            LoadOp::Q64 | LoadOp::F64 | LoadOp::Z32x2 => 8,
             LoadOp::V128 => 16,
         }
     }
@@ -356,6 +357,7 @@ pub mod sse {
     pub const PMULLW: SseOp = p(0x0FD5);
     pub const PMULLD: SseOp = p(0x0F3840);
     pub const PMULUDQ: SseOp = p(0x0FF4);
+    pub const PMOVZXDQ: SseOp = p(0x0F3835);
     pub const PCMPEQB: SseOp = p(0x0F74);
     pub const PCMPEQW: SseOp = p(0x0F75);
     pub const PCMPEQD: SseOp = p(0x0F76);

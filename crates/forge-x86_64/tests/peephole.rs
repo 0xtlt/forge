@@ -1005,3 +1005,16 @@ block4:
     assert_eq!(shared_exit.align, 16, "loop-free function must not get 32B align");
     assert!(!has_nop(&shared_exit.code), "unexpected NOPs in loop-free function: {:02x?}", shared_exit.code);
 }
+
+#[test]
+fn packed_u32_loads_use_widening_multiply() {
+    let f = on_buffer(
+        " raw = load.i64 p+4\n packed = splat.i64x2 raw\n zero = vconst 0, 0\n \
+         wide = shuffle packed, zero, [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 16, 17, 18, 19]\n \
+         squares = vimul.i64x2 wide, wide\n sum = vreduce_iadd.i64x2 squares\n return sum\n",
+    );
+    assert!(f.code.windows(4).any(|w| w[..3] == [0x0f, 0x38, 0x35] && w[3] < 0xc0), "{:02x?}", f.code);
+    assert_eq!(count(&f.code, &[0x0f, 0xf4]), 1, "{:02x?}", f.code);
+    let square = |i| (word(i) as u32 as u64).pow(2);
+    run("widening-multiply", &[(&f, Run::Buffer(buffer(&[]), Some(square(0) + square(1))))]);
+}
