@@ -224,6 +224,36 @@ mod sse2 {
         }
     }
 
+    // CRC-32C, bitwise, as `_mm_crc32_*` computes it (no pre/post inversion).
+    fn crc32c(mut crc: u32, data: &[u8]) -> u32 {
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ if crc & 1 != 0 { 0x82F6_3B78 } else { 0 };
+            }
+        }
+        crc
+    }
+
+    #[target_feature(enable = "sse4.2")]
+    pub unsafe fn check_crc32() {
+        let crcs = std::hint::black_box([0u32, u32::MAX, 0x1234_5678, 0xE306_9283]);
+        let data = std::hint::black_box([0u64, u64::MAX, 0x0123_4567_89AB_CDEF, 0x8000_0000_0000_0001]);
+        for &c in &crcs {
+            for &v in &data {
+                let b = v.to_le_bytes();
+                assert_eq!(_mm_crc32_u8(c, v as u8), crc32c(c, &b[..1]));
+                assert_eq!(_mm_crc32_u16(c, v as u16), crc32c(c, &b[..2]));
+                assert_eq!(_mm_crc32_u32(c, v as u32), crc32c(c, &b[..4]));
+                let crc64 = _mm_crc32_u64(u64::from(c), v);
+                assert_eq!(crc64, u64::from(crc32c(c, &b)));
+                assert_eq!(_mm_crc32_u64(0xFFFF_FFFF_0000_0000 | u64::from(c), v), crc64);
+            }
+        }
+        // The standard check value: CRC-32C("123456789") = 0xE3069283.
+        assert_eq!(!crc32c(!0, b"123456789"), 0xE306_9283);
+    }
+
     pub fn eq_mask(hay: &[u8], needle: u8) -> u32 {
         assert!(hay.len() >= 16);
         unsafe {
@@ -297,6 +327,7 @@ fn main() {
         if is_x86_feature_detected!("avx2") { unsafe { sse2::check_pack_shift(&a, &mask) } }
         if is_x86_feature_detected!("avx2") { unsafe { sse2::check_permute(&a, &mask) } }
         if is_x86_feature_detected!("avx") { unsafe { sse2::check_test_minpos(&a, &mask) } }
+        if is_x86_feature_detected!("sse4.2") { unsafe { sse2::check_crc32() } }
         // `adc`/`sbb`: no feature needed (num-bigint calls these directly).
         use std::arch::x86_64::{_addcarry_u32, _addcarry_u64, _subborrow_u32, _subborrow_u64};
         for &(c, a, b) in std::hint::black_box(&[(0u8, u64::MAX, 1u64), (1, u64::MAX, 0), (1, 5, 7), (0, 0, 0), (1, u64::MAX, u64::MAX), (2, 3, 4)]) {

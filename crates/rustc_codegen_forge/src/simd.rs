@@ -3845,6 +3845,31 @@ fn codegen_x86_intrinsic_call<'tcx>(
         _ if feature == "sse42" && base.starts_with("pcmp") => {
             codegen_x86_pcmpstr(fx, base.trim_end_matches("128"), args, ret, span);
         }
+        // CRC-32C (Castagnoli, reflected polynomial 0x82F63B78) of the low
+        // 8/16/32/64 bits of `v`, one bit per step.
+        "crc32.32.8" | "crc32.32.16" | "crc32.32.32" | "crc32.64.64" => {
+            let crc = op(fx, 0).load_scalar(fx);
+            let v = op(fx, 1).load_scalar(fx);
+            let bits = fx.bcx.ty(v).bits();
+            let wide = if bits == 64 { Type::I64 } else { Type::I32 };
+            let v = fx.bcx.int_cast(v, wide, false);
+            let crc = fx.bcx.int_cast(crc, wide, false);
+            let crc = if wide == Type::I64 { fx.bcx.band_imm(crc, 0xFFFF_FFFF) } else { crc };
+            let mut c = fx.bcx.bxor(crc, v);
+            let (one, poly, zero) = (fx.bcx.iconst(wide, 1), fx.bcx.iconst(wide, 0x82F6_3B78), fx.bcx.iconst(wide, 0));
+            for _ in 0..bits {
+                let low = fx.bcx.band(c, one);
+                let set = fx.bcx.icmp_imm(IntCC::Ne, low, 0);
+                let shifted = fx.bcx.ushr(c, one);
+                let mask = fx.bcx.select(set, poly, zero);
+                c = fx.bcx.bxor(shifted, mask);
+            }
+            if wide == Type::I64 {
+                // The upper 32 bits of the 64-bit form are zero.
+                c = fx.bcx.band_imm(c, 0xFFFF_FFFF);
+            }
+            ret.write_cvalue(fx, CValue::by_val(c, ret.layout()));
+        }
         _ if matches!(feature, "sse" | "sse2") => {
             fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
         }
