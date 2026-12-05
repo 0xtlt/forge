@@ -370,21 +370,67 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
     let installed_bin = bin_dir.join("forge");
     let installed_backend = backend_dir.join(PLUGIN);
     // Each rename replaces one file in one step: a build that runs now
-    // loads the old file or the new one, never half of one.
-    for (from, to) in [(&new_backend, &installed_backend), (&new_bin, &installed_bin)] {
-        fs::rename(from, to).map_err(|e| io(to, e))?;
+    // loads the old file or the new one, never half of one. The old files
+    // are kept in the stage until `setup` has run, and put back if anything
+    // fails: never a new backend with the old forge, or a half update.
+    let swapped = swap_in(&[(&new_backend, &installed_backend), (&new_bin, &installed_bin)], stage.path())?;
+    let setup = Command::new(&installed_bin).arg("setup").arg("--backend").arg(&installed_backend).status();
+    if !setup.as_ref().is_ok_and(|s| s.success()) {
+        swapped.undo();
+        let why = setup.map_or_else(|e| e.to_string(), |s| s.to_string());
+        return Err(format!("`{} setup` failed ({why}); the previous Forge was put back", installed_bin.display()));
     }
     if manifest.is_file() {
         let _ = fs::rename(&manifest, home.join("manifest.json"));
     }
     drop(stage);
-
-    let status = Command::new(&installed_bin).arg("setup").arg("--backend").arg(&installed_backend).status().map_err(|e| format!("{}: {e}", installed_bin.display()))?;
-    if !status.success() {
-        return Err(format!("`{} setup` failed after the update", installed_bin.display()));
-    }
     println!("forge {tag} installed in {}", home.display());
     Ok(())
+}
+
+/// The files [`swap_in`] replaced, and where it kept the old ones.
+#[derive(Debug)]
+struct Swapped(Vec<(PathBuf, Option<PathBuf>)>);
+
+impl Swapped {
+    /// Puts back what was installed before, last swap first.
+    fn undo(self) {
+        for (installed, backup) in self.0.into_iter().rev() {
+            match backup {
+                Some(backup) => {
+                    let _ = fs::rename(&backup, &installed);
+                }
+                None => {
+                    let _ = fs::remove_file(&installed);
+                }
+            }
+        }
+    }
+}
+
+/// Renames each `new` file over its `installed` path, keeping the old one in
+/// `backups` (a hard link, or a copy). If one rename fails, the ones done
+/// already are undone and nothing has changed.
+fn swap_in(pairs: &[(&Path, &Path)], backups: &Path) -> Result<Swapped, String> {
+    let mut done = Swapped(Vec::new());
+    for (i, &(new, installed)) in pairs.iter().enumerate() {
+        let backup = installed.exists().then(|| backups.join(format!("previous-{i}")));
+        if let Some(backup) = &backup
+            && fs::hard_link(installed, backup).or_else(|_| fs::copy(installed, backup).map(drop)).is_err()
+        {
+            done.undo();
+            return Err(format!("{}: cannot keep a copy of it; nothing was changed", installed.display()));
+        }
+        if let Err(e) = fs::rename(new, installed) {
+            if let Some(backup) = &backup {
+                let _ = fs::remove_file(backup);
+            }
+            done.undo();
+            return Err(format!("{}: {e}; nothing was changed", installed.display()));
+        }
+        done.0.push((installed.to_path_buf(), backup));
+    }
+    Ok(done)
 }
 
 fn regular_file(p: &Path) -> Result<PathBuf, String> {
@@ -504,5 +550,38 @@ mod tests {
         assert!(up_to_date(&cur, &Request::Nightly, NIGHTLY, Some("abc")));
         assert!(!up_to_date(&cur, &Request::Nightly, NIGHTLY, Some("def")));
         assert!(!up_to_date(&cur, &Request::Nightly, NIGHTLY, None));
+    }
+
+    #[test]
+    fn a_failed_swap_or_setup_puts_the_old_files_back() {
+        let dir = crate::store::test_dir("self-update-swap");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("stage")).unwrap();
+        let file = |name: &str, text: &str| {
+            fs::write(dir.join(name), text).unwrap();
+            dir.join(name)
+        };
+        let read = |name: &str| fs::read_to_string(dir.join(name)).ok();
+        let (backend, bin) = (file("backend", "old backend"), file("forge", "old forge"));
+
+        // The second rename fails (its new file is missing): the first is undone.
+        let new_backend = file("new-backend", "new backend");
+        let missing = dir.join("new-forge");
+        assert!(swap_in(&[(&new_backend, &backend), (&missing, &bin)], &dir.join("stage")).unwrap_err().contains("nothing was changed"));
+        assert_eq!((read("backend").as_deref(), read("forge").as_deref()), (Some("old backend"), Some("old forge")));
+
+        // Both swapped, then undone (as after a failed `setup`).
+        let new_backend = file("new-backend", "new backend");
+        let new_bin = file("new-forge", "new forge");
+        let swapped = swap_in(&[(&new_backend, &backend), (&new_bin, &bin)], &dir.join("stage")).unwrap();
+        assert_eq!((read("backend").as_deref(), read("forge").as_deref()), (Some("new backend"), Some("new forge")));
+        swapped.undo();
+        assert_eq!((read("backend").as_deref(), read("forge").as_deref()), (Some("old backend"), Some("old forge")));
+
+        // A file that was not installed before is removed again.
+        let fresh = file("new-extra", "extra");
+        swap_in(&[(&fresh, &dir.join("extra"))], &dir.join("stage")).unwrap().undo();
+        assert!(read("extra").is_none());
+        let _ = fs::remove_dir_all(dir);
     }
 }
