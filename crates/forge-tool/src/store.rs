@@ -794,12 +794,14 @@ impl Store {
         // blob so their outputs can share one set of blocks.
         let result = (|| {
             let method = self.with_store_parent(&tmp, || clone_or_copy(file, &tmp))?;
+            // The file may have changed since `sha` was computed: never
+            // publish a blob whose bytes don't match its name.
+            verified_bytes(&tmp, sha)?;
             if let Err(e) = self.with_store_parent(&blob, || fs::hard_link(&tmp, &blob)) {
                 if e.kind() == io::ErrorKind::AlreadyExists && let Ok(existing) = self.share_existing(file, &blob, sha) {
                     return Ok(existing);
                 }
                 // Filesystems without hard links, or an existing damaged blob.
-                verified_bytes(&tmp, sha)?;
                 fs::rename(&tmp, &blob)?;
             }
             Ok(method)
@@ -821,15 +823,18 @@ impl Store {
             let _ = file;
             false
         };
-        let (method, blob) = if shared {
+        let (method, file) = if shared {
             (Method::Clone, open_regular(blob).ok())
         } else {
             let file = read_verified_file(blob, sha, src.len(), &mut Vec::new())?;
             (Method::Copy, Some(file))
         };
         // Keep a verified entry out of reach of a concurrent `gc` sweep.
-        if let Some(blob) = blob {
-            let _ = blob.set_modified(SystemTime::now());
+        // Windows only sets times through a handle opened for writing.
+        #[cfg(windows)]
+        let file = file.and_then(|_| fs::File::options().write(true).open(blob).ok());
+        if let Some(file) = file {
+            let _ = file.set_modified(SystemTime::now());
         }
         Ok(method)
     }
@@ -1654,6 +1659,13 @@ mod tests {
             assert!(store.blob_path(bad).starts_with(store.root.join("blobs/invalid")));
         }
         assert!(!dir.join("etc").exists() && !dir.join("x").exists());
+
+        // A file that no longer matches the hash it was ingested under (it
+        // changed after hashing) is refused, not stored under that name.
+        let stale = sha256::hex_of(b"before");
+        fs::write(dir.join("changed"), b"after").unwrap();
+        assert_eq!(store.ingest_file(&dir.join("changed"), &stale).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(!store.blob_path(&stale).exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2171,6 +2183,23 @@ mod tests {
             .arg(&alias).arg(&shard).status().unwrap().success());
         assert_eq!(store.status().blobs, 1);
         assert!(root_entries(&alias).is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reusing_a_blob_refreshes_its_time() {
+        let dir = test_dir("reuse-touch");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let first = put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "first", b"same output");
+        let blob = store.blob_path(&first.outputs[0].sha);
+        let ancient = SystemTime::now() - Duration::from_secs(90 * 86400);
+        fs::File::options().write(true).open(&blob).unwrap().set_modified(ancient).unwrap();
+        // Another output with the same bytes shares the blob: a concurrent
+        // `gc` must see it as just used, not 90 days old.
+        fs::write(dir.join("second"), b"same output").unwrap();
+        store.ingest_file(&dir.join("second"), &first.outputs[0].sha).unwrap();
+        let age = SystemTime::now().duration_since(fs::metadata(&blob).unwrap().modified().unwrap()).unwrap_or_default();
+        assert!(age < Duration::from_secs(86400), "blob still looks {age:?} old");
         fs::remove_dir_all(dir).unwrap();
     }
 

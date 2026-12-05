@@ -1071,17 +1071,17 @@ pub(crate) fn codegen_out_of_line<'tcx>(
                 let &rustc_middle::ty::FnDef(def_id, args) = ty.kind() else { return false };
                 let Some(args) = args.no_bound_vars() else { return false };
                 let f = rustc_middle::ty::Instance::expect_resolve(fx.tcx, rustc_middle::ty::TypingEnv::fully_monomorphized(), def_id, args, value.span);
-                let name = fx.tcx.symbol_name(f).name;
+                let name = crate::instance_symbol_name(fx.tcx, f);
                 fx.mcx.asm_syms.push(name.to_string());
-                OolOp::Text(format!("{}{name}", if darwin { "_" } else { "" }))
+                OolOp::Text(crate::asm_symbol_name(name, darwin))
             }
             InlineAsmOperand::SymStatic { def_id } => {
                 if fx.tcx.is_thread_local_static(*def_id) {
                     return false;
                 }
-                let name = fx.tcx.symbol_name(rustc_middle::ty::Instance::mono(fx.tcx, *def_id)).name;
+                let name = crate::instance_symbol_name(fx.tcx, rustc_middle::ty::Instance::mono(fx.tcx, *def_id));
                 fx.mcx.asm_syms.push(name.to_string());
-                OolOp::Text(format!("{}{name}", if darwin { "_" } else { "" }))
+                OolOp::Text(crate::asm_symbol_name(name, darwin))
             }
             InlineAsmOperand::Label { .. } => return false,
         };
@@ -1261,7 +1261,7 @@ pub(crate) fn codegen_global_asm<'tcx>(mcx: &mut crate::base::ModuleCx<'tcx>, it
     let tcx = mcx.tcx;
     let item = tcx.hir_item(item_id);
     let rustc_hir::ItemKind::GlobalAsm { asm, .. } = item.kind else { unreachable!() };
-    let prefix = if tcx.sess.target.is_like_darwin { "_" } else { "" };
+    let darwin = tcx.sess.target.is_like_darwin;
     let win64 = crate::is_win64(&tcx.sess.target);
     let mut text = String::new();
     if win64 {
@@ -1287,15 +1287,15 @@ pub(crate) fn codegen_global_asm<'tcx>(mcx: &mut crate::base::ModuleCx<'tcx>, it
                     let ty = tcx.typeck(item_id.owner_id).expr_ty(expr);
                     let &ty::FnDef(def_id, args) = ty.kind() else { tcx.dcx().span_fatal(*span, "asm sym is not a function") };
                     let instance = Instance::expect_resolve(tcx, ty::TypingEnv::fully_monomorphized(), def_id, args.no_bound_vars().unwrap(), expr.span);
-                    text.push_str(prefix);
-                    text.push_str(tcx.symbol_name(instance).name);
-                    mcx.asm_syms.push(tcx.symbol_name(instance).name.to_string());
+                    let name = crate::instance_symbol_name(tcx, instance);
+                    text.push_str(&crate::asm_symbol_name(name, darwin));
+                    mcx.asm_syms.push(name.to_string());
                 }
                 rustc_hir::InlineAsmOperand::SymStatic { def_id, .. } => {
                     let instance = Instance::mono(tcx, *def_id);
-                    text.push_str(prefix);
-                    text.push_str(tcx.symbol_name(instance).name);
-                    mcx.asm_syms.push(tcx.symbol_name(instance).name.to_string());
+                    let name = crate::instance_symbol_name(tcx, instance);
+                    text.push_str(&crate::asm_symbol_name(name, darwin));
+                    mcx.asm_syms.push(name.to_string());
                 }
                 _ => tcx.dcx().span_fatal(*span, "unsupported global_asm! operand"),
             },
@@ -1334,8 +1334,7 @@ pub(crate) fn codegen_naked_fn<'tcx>(
     if !darwin && !coff && tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
         tcx.dcx().fatal("naked functions are not supported by rustc_codegen_forge on this target yet");
     }
-    let prefix = if darwin { "_" } else { "" };
-    let sym = format!("{prefix}{}", tcx.symbol_name(instance).name);
+    let sym = crate::asm_symbol_name(crate::instance_symbol_name(tcx, instance), darwin);
     let attrs = tcx.codegen_instance_attrs(instance.def);
     let align = attrs.alignment.map_or(if coff { 16 } else { 4 }, |a| a.bytes()).max(4);
     let weak = matches!(linkage, Linkage::WeakAny | Linkage::WeakODR | Linkage::LinkOnceAny | Linkage::LinkOnceODR);
@@ -1398,14 +1397,14 @@ pub(crate) fn codegen_naked_fn<'tcx>(
                     let ty = instance.instantiate_mir_and_normalize_erasing_regions(tcx, env, ty::EarlyBinder::bind(tcx, value.ty()));
                     let &ty::FnDef(def_id, args) = ty.kind() else { tcx.dcx().span_fatal(*span, "asm sym is not a function") };
                     let f = Instance::expect_resolve(tcx, env, def_id, args.no_bound_vars().unwrap(), value.span);
-                    text.push_str(prefix);
-                    text.push_str(tcx.symbol_name(f).name);
-                    mcx.asm_syms.push(tcx.symbol_name(f).name.to_string());
+                    let name = crate::instance_symbol_name(tcx, f);
+                    text.push_str(&crate::asm_symbol_name(name, darwin));
+                    mcx.asm_syms.push(name.to_string());
                 }
                 InlineAsmOperand::SymStatic { def_id } => {
-                    text.push_str(prefix);
-                    text.push_str(tcx.symbol_name(Instance::mono(tcx, *def_id)).name);
-                    mcx.asm_syms.push(tcx.symbol_name(Instance::mono(tcx, *def_id)).name.to_string());
+                    let name = crate::instance_symbol_name(tcx, Instance::mono(tcx, *def_id));
+                    text.push_str(&crate::asm_symbol_name(name, darwin));
+                    mcx.asm_syms.push(name.to_string());
                 }
                 _ => tcx.dcx().span_fatal(*span, "invalid operand for naked_asm!"),
             },

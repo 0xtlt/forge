@@ -33,8 +33,9 @@ impl<'a> Symbols<'a> {
     }
 
     fn undefined(&self, name: &str, kind: SymbolKind, weak: bool) -> Symbol {
+        let (raw, _) = crate::parse_symbol_name(name);
         Symbol {
-            name: name.as_bytes().to_vec(),
+            name: raw.as_bytes().to_vec(),
             value: 0,
             size: 0,
             kind,

@@ -30,9 +30,32 @@ curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s
 
 ```sh
 forge self-update            # the latest stable release
-forge self-update --nightly  # or the nightly channel, or --version v0.1.0
+forge self-update --nightly  # or the nightly channel, or --version v0.1.1
 forge self-update --check    # what is installed and what is available
 ```
+
+### Windows
+
+**Recommended (WSL2):** install the prebuilt Linux binary inside WSL2 from PowerShell:
+
+```powershell
+wsl -e sh -c "curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh"
+```
+
+**Native Windows x64 (experimental, from source):** requires a MinGW-w64 GNU toolchain (`x86_64-pc-windows-gnu`). From PowerShell:
+
+```powershell
+$tc = 'nightly-2026-11-13-x86_64-pc-windows-gnu'
+rustup toolchain install $tc --profile minimal --component rustc-dev,rust-src,llvm-tools
+git clone https://github.com/0xtlt/forge.git; cd forge
+$env:RUSTUP_TOOLCHAIN = $tc
+$env:FORGE_EXPERIMENTAL_WINDOWS = '1'
+cargo build --release -p rustc_codegen_forge -p forge-tool
+.\scripts\windows\package-release.ps1 -Destination .\target\forge-dist
+.\target\forge-dist\forge.exe setup
+```
+
+Keep `$env:FORGE_EXPERIMENTAL_WINDOWS = '1'` set when invoking `forge` on a Windows host (or cross-compiling to `windows-x64`). See [Engineering notes → Windows x64 GNU](docs/engineering-notes.md#windows-x64-gnu) for details.
 
 ### From source
 

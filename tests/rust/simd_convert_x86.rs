@@ -27,7 +27,21 @@ fn expected(a: f64, mode: u32, trunc: bool) -> i32 {
     }};
     if x.is_nan() || x < i32::MIN as f64 || x > i32::MAX as f64 { i32::MIN } else { x as i32 }
 }
+#[inline(never)]
+unsafe fn packuswb(a: [i16; 8], b: [i16; 8]) -> [u8; 16] {
+    std::mem::transmute(_mm_packus_epi16(std::mem::transmute(a), std::mem::transmute(b)))
+}
+
+fn check_packuswb() {
+    let a = black_box([i16::MIN, -257, -1, 0, 1, 254, 255, 256]);
+    let b = black_box([i16::MAX, 1024, 253, 7, 132, 254, 9, -300]);
+    let expected = [0, 0, 0, 0, 1, 254, 255, 255, 255, 255, 253, 7, 132, 254, 9, 0];
+    assert_eq!(unsafe { packuswb(a, b) }, expected);
+    assert_eq!(unsafe { packuswb(b, a) }, std::array::from_fn(|i| expected[(i + 8) % 16]));
+}
+
 pub fn run() {
+    check_packuswb();
     let values = [0., -0., 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 1.25, -1.25,
         i32::MIN as f64, i32::MAX as f64, 2147483648., -2147483649.,
         f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::from_bits(0x7ff0000000000001)];

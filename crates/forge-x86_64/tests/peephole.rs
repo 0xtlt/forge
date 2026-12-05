@@ -349,6 +349,26 @@ fn an_unsigned_three_way_compare_subtracts_the_carry() {
 }
 
 #[test]
+fn adding_an_unsigned_comparison_preserves_carry_operand_order() {
+    let mut funcs = Vec::new();
+    for (a, b) in [(0, 1), (1, 0), (0, 0)] {
+        let (av, bv) = (word(a) as u32, word(b) as u32);
+        let (ao, bo) = (8 * a, 8 * b);
+        for (cc, bit) in [("ult", av < bv), ("uge", av >= bv), ("ugt", av > bv), ("ule", av <= bv)] {
+            // Keep b live after the compare, making only a's load eligible
+            // for folding. ADC/SBB needs the original order of the operands.
+            let f = on_buffer(&format!(
+                " a = load.i32 p+{ao}\n b = load.i32 p+{bo}\n c = icmp {cc} a, b\n \
+                 f = uext.i64 c\n base = uext.i64 b\n r = iadd base, f\n return r\n"
+            ));
+            funcs.push((f, u64::from(bv) + u64::from(bit)));
+        }
+    }
+    let refs: Vec<_> = funcs.iter().map(|(f, want)| (f, Run::Buffer(buffer(&[]), Some(*want)))).collect();
+    run("carry-compare", &refs);
+}
+
+#[test]
 fn a_zero_extension_only_tested_tests_the_narrow_register() {
     // (narrow type, compare, constant, the `movzx` goes, model)
     type Model = fn(u64) -> bool;

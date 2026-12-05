@@ -283,7 +283,7 @@ pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definiti
     let tcx = mcx.tcx;
     let attrs = tcx.codegen_fn_attrs(def_id);
     let instance = Instance::mono(tcx, def_id);
-    let symbol_name = tcx.symbol_name(instance).name;
+    let symbol_name = crate::instance_symbol_name(tcx, instance);
     if attrs.import_linkage == Some(RLinkage::ExternalWeak) {
         if !matches!(tcx.sess.target.binary_format, rustc_target::spec::BinaryFormat::Elf | rustc_target::spec::BinaryFormat::Wasm) {
             tcx.dcx().fatal(format!("extern_weak static `{symbol_name}` requires ELF or Wasm in rustc_codegen_forge"));

@@ -18,7 +18,7 @@ pub(crate) fn maybe_create_entry_wrapper(mcx: &mut ModuleCx<'_>, is_primary_cgu:
     let Some((main_def_id, EntryFnType::Main { sigpipe })) = tcx.entry_fn(()) else { return };
     if main_def_id.is_local() {
         let instance = Instance::mono(tcx, main_def_id);
-        let name = tcx.symbol_name(instance).name;
+        let name = crate::instance_symbol_name(tcx, instance);
         match mcx.module.decls.func_by_name(name) {
             Some(id) if mcx.module.decls.func(id).linkage.is_definition() => {}
             _ => return,

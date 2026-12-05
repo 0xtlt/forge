@@ -28,6 +28,11 @@ const WASM_SYM_UNDEFINED: u32 = 0x10;
 const WASM_SYM_EXPLICIT_NAME: u32 = 0x40;
 const WASM_SYM_NO_STRIP: u32 = 0x80;
 
+#[inline]
+fn raw_symbol_name(name: &str) -> &str {
+    name.strip_prefix('\x01').unwrap_or(name)
+}
+
 // Relocation types.
 const R_WASM_FUNCTION_INDEX_LEB: u8 = 0;
 const R_WASM_TABLE_INDEX_SLEB: u8 = 1;
@@ -266,8 +271,10 @@ pub fn write(
         let tidx = intern_type(lower_decl_sig(fdecl).map_err(|e| e.to_string())?.wasm_type);
         let widx = imported_funcs.len() as u32;
         func_wasm_idx.insert(fid, widx);
-        let (module, name) = fdecl.wasm_import.as_ref()
-            .map_or(("env", fdecl.name.as_str()), |import| (import.module.as_str(), import.name.as_str()));
+        let (module, name) = fdecl.wasm_import.as_ref().map_or(
+            ("env", raw_symbol_name(&fdecl.name)),
+            |import| (import.module.as_str(), raw_symbol_name(&import.name)),
+        );
         imported_funcs.push((module, name, tidx));
     }
     for &lc in &ref_libcalls {
@@ -337,7 +344,7 @@ pub fn write(
             DataKind::Writable | DataKind::ThreadLocal | DataKind::MachOInitFuncs | DataKind::MachOConstInitFuncs => ".data.",
         };
         segs.push(SegInfo {
-            name: format!("{prefix}{}", d.name),
+            name: format!("{prefix}{}", raw_symbol_name(&d.name)),
             p2align: align.trailing_zeros(),
             flags: 0,
             vaddr: cur_vaddr,
@@ -361,7 +368,7 @@ pub fn write(
         syms.push(SymEntry::Func {
             flags: linkage_flags(fdecl.linkage),
             wasm_index: widx,
-            name: Some(fdecl.name.clone()),
+            name: Some(raw_symbol_name(&fdecl.name).to_string()),
         });
     }
     // Folded functions that other objects may name: aliases of the code
@@ -375,7 +382,7 @@ pub fn write(
         syms.push(SymEntry::Func {
             flags: linkage_flags(fdecl.linkage),
             wasm_index: func_wasm_idx[&rep],
-            name: Some(fdecl.name.clone()),
+            name: Some(raw_symbol_name(&fdecl.name).to_string()),
         });
     }
     let mut thunk_sym_idx: Vec<u32> = Vec::with_capacity(thunks.len());
@@ -384,7 +391,7 @@ pub fn write(
         syms.push(SymEntry::Func {
             flags: WASM_SYM_BINDING_LOCAL,
             wasm_index: thunk_wasm_idx[t],
-            name: Some(format!("{}.sret", decls.func(fid).name)),
+            name: Some(format!("{}.sret", raw_symbol_name(&decls.func(fid).name))),
         });
     }
     let umulhi_sym_idx: Option<u32> = umulhi_wasm_idx.map(|widx| {
@@ -406,7 +413,7 @@ pub fn write(
         let sidx = syms.len() as u32;
         func_sym_idx.insert(fid, sidx);
         let (explicit_flag, name) = if fdecl.wasm_import.is_some() {
-            (WASM_SYM_EXPLICIT_NAME, Some(fdecl.name.clone()))
+            (WASM_SYM_EXPLICIT_NAME, Some(raw_symbol_name(&fdecl.name).to_string()))
         } else {
             (0, None)
         };
@@ -432,7 +439,7 @@ pub fn write(
         data_sym_idx.insert(did, sidx);
         syms.push(SymEntry::DataDefined {
             flags: linkage_flags(d.linkage),
-            name: d.name.clone(),
+            name: raw_symbol_name(&d.name).to_string(),
             seg_index: seg_idx as u32,
             offset: 0,
             size: d.bytes.len() as u32,
@@ -448,7 +455,7 @@ pub fn write(
         data_sym_idx.insert(did, sidx);
         syms.push(SymEntry::DataUndefined {
             flags: linkage_flags(d.linkage) | WASM_SYM_UNDEFINED,
-            name: d.name.clone(),
+            name: raw_symbol_name(&d.name).to_string(),
         });
     }
     // Special global `__stack_pointer`.

@@ -187,7 +187,7 @@ pub(crate) fn write(
                 syms.funcs[funcs[rep].0.index()]
             } else {
                 Some(obj.add_symbol(Symbol {
-                    name: local_names.get(id).copied().unwrap_or(&d.name).as_bytes().to_vec(),
+                    name: crate::parse_symbol_name(local_names.get(id).copied().unwrap_or(&d.name)).0.as_bytes().to_vec(),
                     value: off,
                     size: cf.code.len() as u64,
                     kind: SymbolKind::Text,
@@ -223,7 +223,7 @@ pub(crate) fn write(
                 let name = if cold { b".text$z".as_slice() } else { b".text" };
                 obj.add_section(Vec::new(), name.to_vec(), SectionKind::Text)
             } else {
-                obj.add_subsection(StandardSection::Text, d.name.as_bytes())
+                obj.add_subsection(StandardSection::Text, crate::parse_symbol_name(&d.name).0.as_bytes())
             };
             obj.section_symbol(sec);
             sec
@@ -231,7 +231,7 @@ pub(crate) fn write(
             obj.section_id(StandardSection::Text)
         };
         let sym = obj.add_symbol(Symbol {
-            name: local_names.get(id).copied().unwrap_or(&d.name).as_bytes().to_vec(),
+            name: crate::parse_symbol_name(local_names.get(id).copied().unwrap_or(&d.name)).0.as_bytes().to_vec(),
             value: 0,
             size: 0,
             kind: SymbolKind::Text,
@@ -295,7 +295,7 @@ pub(crate) fn write(
                 };
                 obj.add_section(Vec::new(), name.to_vec(), kind)
             } else {
-                obj.add_subsection(std, d.name.as_bytes())
+                obj.add_subsection(std, crate::parse_symbol_name(&d.name).0.as_bytes())
             };
             obj.section_symbol(sec);
             sec
@@ -310,7 +310,7 @@ pub(crate) fn write(
             continue;
         }
         let sym = obj.add_symbol(Symbol {
-            name: if anon { format!(".Ld{i:x}").into_bytes() } else { d.name.as_bytes().to_vec() },
+            name: if anon { format!(".Ld{i:x}").into_bytes() } else { crate::parse_symbol_name(&d.name).0.as_bytes().to_vec() },
             value: 0,
             size: 0,
             kind: SymbolKind::Data,
@@ -1114,5 +1114,35 @@ block0(v0: i64):
         let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
         let err = write(&triple, &m.decls, &[(f, body)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap_err();
         assert!(err.0.contains("__CxxFrameHandler3") && err.0.contains("-Cpanic=abort"), "{}", err.0);
+    }
+
+    #[test]
+    fn verbatim_x01_symbols_strip_prefix_on_coff() {
+        let mut m = forge_ir::Module::new();
+        let imp_cpp = m.declare_func("\x01?setColor@SkPaint@@QEAAXI@Z", Default::default(), Linkage::Import);
+        let imp_data = m.declare_data("\x01?gEmptyRec@SkString@@2URec@1@A", Linkage::Import, DataKind::ReadOnly);
+        let exp_fn = m.declare_func("\x01?run@Demo@@SAXXZ", Default::default(), Linkage::Export);
+        let exp_data = m.declare_data("\x01?value@Demo@@2HA", Linkage::Export, DataKind::ReadOnly);
+        m.decls.datas[exp_data.index()].bytes = vec![7, 0, 0, 0];
+        m.decls.datas[exp_data.index()].align = 4;
+
+        let body = CompiledFunction {
+            code: vec![0xE8, 0, 0, 0, 0, 0x48, 0x8B, 0x05, 0, 0, 0, 0, 0xC3],
+            relocs: vec![
+                forge_codegen::Reloc { offset: 1, kind: RelocKind::X86CallPc32, target: RelocTarget::Func(imp_cpp), addend: 0 },
+                forge_codegen::Reloc { offset: 8, kind: RelocKind::X86PcRel32, target: RelocTarget::Data(imp_data), addend: 0 },
+            ],
+            align: 4,
+            ..Default::default()
+        };
+        let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let bytes = write(&triple, &m.decls, &[(exp_fn, body)], &ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let names: Vec<String> = obj.symbols().filter_map(|s| s.name().ok().map(str::to_string)).collect();
+        assert!(names.iter().any(|n| n == "?setColor@SkPaint@@QEAAXI@Z"), "{names:?}");
+        assert!(names.iter().any(|n| n == "?gEmptyRec@SkString@@2URec@1@A"), "{names:?}");
+        assert!(names.iter().any(|n| n == "?run@Demo@@SAXXZ"), "{names:?}");
+        assert!(names.iter().any(|n| n == "?value@Demo@@2HA"), "{names:?}");
+        assert!(!names.iter().any(|n| n.contains('\x01')), "{names:?}");
     }
 }

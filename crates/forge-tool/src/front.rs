@@ -1039,11 +1039,6 @@ pub(crate) fn untrusted_dir(dir: &Path) -> Option<String> {
     trusted_dir(dir).err()
 }
 
-#[cfg(all(test, not(unix)))]
-pub(crate) fn untrusted_dir(_dir: &Path) -> Option<String> {
-    None
-}
-
 /// [`trusted_plugin`] (`want_dir`: of a directory) for the user `euid`,
 /// `trusted_group` saying which groups may write.
 #[cfg(unix)]
@@ -2602,9 +2597,9 @@ pub fn store_cmd(args: &[String]) -> i32 {
                     return 2;
                 }
             };
-            let mut stores = vec![("store", root.clone())];
+            let stores = vec![("store", root.clone())];
             #[cfg(unix)]
-            stores.push(("C/C++ objects", crate::native_objects::default_root()));
+            let stores = [stores, vec![("C/C++ objects", crate::native_objects::default_root())]].concat();
             let (mut problems, mut moved, mut gone, mut left) = (0, 0, 0, 0);
             for (what, root) in stores {
                 // A `v1` that is a link (even a dangling one) is a problem

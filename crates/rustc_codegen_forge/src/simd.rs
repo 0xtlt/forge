@@ -2427,6 +2427,27 @@ fn codegen_x86_intrinsic_call<'tcx>(
         return;
     }
     match base {
+        // PACKUSWB saturates signed words to unsigned bytes. The first
+        // operand supplies the low eight bytes; the second supplies the rest.
+        "packuswb" if rest == "sse2.packuswb.128" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let input = lanes(fx, x.layout().ty);
+            let output = lanes(fx, ret.layout().ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            let zero = fx.bcx.iconst(input.ty, 0);
+            let max = fx.bcx.iconst(input.ty, 255);
+            for (half, source) in [(0, px), (input.count, py)] {
+                for i in 0..input.count {
+                    let value = read_lane(fx, source, &input, i);
+                    let nonnegative = fx.bcx.binary(BinaryOp::Smax, value, zero);
+                    let clamped = fx.bcx.binary(BinaryOp::Smin, nonnegative, max);
+                    let byte = fx.bcx.int_cast(clamped, output.ty, false);
+                    write_lane(fx, d.ptr, &output, half + i, byte);
+                }
+            }
+            finish_dest(fx, d);
+        }
         // High half of the 16x16 product.
         "pmulhu.w" | "pmulh.w" => {
             let signed = base == "pmulh.w";

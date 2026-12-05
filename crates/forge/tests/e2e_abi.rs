@@ -1210,3 +1210,56 @@ int main(void) {
         assert_eq!(common::run_opt("cmp3n", ir, c, opt), "0 -1 1 1 1 \n", "{opt:?}");
     }
 }
+
+/// Verbatim `\x01` symbol names (as emitted by `bindgen` for C++ mangled
+/// methods and statics, e.g. `rust-skia`) must resolve against C++ objects on
+/// both Mach-O (`\x01__ZN...`) and ELF (`\x01_ZN...`).
+#[test]
+fn verbatim_x01_cpp_mangled_symbols_link_and_run() {
+    require_cc!();
+    let triple = forge::Triple::parse(&common::test_triple()).unwrap();
+    if triple.format == forge_codegen::BinaryFormat::Coff {
+        return;
+    }
+    let prefix = if triple.format == forge_codegen::BinaryFormat::MachO { "_" } else { "" };
+    let sym_fn = format!("\x01{prefix}_ZN10ForgePaint8setColorEj");
+    let sym_data = format!("\x01{prefix}_ZN10ForgePaint10kInitColorE");
+    let ir = format!(
+        r#"
+decl @{sym_fn}(i64, i32) import
+data @{sym_data} import rodata align 4 = ""
+func @call_cpp_paint(i64) -> i32 export {{
+block0(p: i64):
+  gp = symbol_addr @{sym_data}
+  c0 = load.i32 gp
+  one = iconst.i32 1
+  c1 = iadd c0, one
+  call @{sym_fn}(p, c1)
+  return c1
+}}
+"#
+    );
+    let cxx = r#"
+#include <cstdio>
+#include <cstdint>
+
+struct ForgePaint {
+    uint32_t color;
+    static const uint32_t kInitColor;
+    void setColor(uint32_t c);
+};
+
+const uint32_t ForgePaint::kInitColor = 0x12345670u;
+void ForgePaint::setColor(uint32_t c) { this->color = c; }
+
+extern "C" uint32_t call_cpp_paint(ForgePaint *p);
+
+int main() {
+    ForgePaint p{0};
+    uint32_t ret = call_cpp_paint(&p);
+    std::printf("%x %x\n", ret, p.color);
+    return 0;
+}
+"#;
+    assert_eq!(common::run_cpp("verbatim_cpp_x01", &ir, cxx), "12345671 12345671\n");
+}
