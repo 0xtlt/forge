@@ -183,9 +183,38 @@ fn parse_value(b: &[u8], i: &mut usize, depth: u32) -> Option<Json> {
             }
         }
         c if c == b'-' || c.is_ascii_digit() => {
+            // `-?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?`: the text is
+            // written back as it is, so it must be a JSON number.
             let start = *i;
-            while b.get(*i).is_some_and(|c| matches!(c, b'-' | b'+' | b'.' | b'e' | b'E') || c.is_ascii_digit()) {
+            let digits = |i: &mut usize| {
+                let from = *i;
+                while b.get(*i).is_some_and(u8::is_ascii_digit) {
+                    *i += 1;
+                }
+                *i > from
+            };
+            if b.get(*i) == Some(&b'-') {
                 *i += 1;
+            }
+            if b.get(*i) == Some(&b'0') {
+                *i += 1;
+            } else if !digits(i) {
+                return None;
+            }
+            if b.get(*i) == Some(&b'.') {
+                *i += 1;
+                if !digits(i) {
+                    return None;
+                }
+            }
+            if matches!(b.get(*i), Some(b'e' | b'E')) {
+                *i += 1;
+                if matches!(b.get(*i), Some(b'+' | b'-')) {
+                    *i += 1;
+                }
+                if !digits(i) {
+                    return None;
+                }
             }
             Some(Json::Num(std::str::from_utf8(&b[start..*i]).ok()?.to_string()))
         }
@@ -200,9 +229,10 @@ fn parse_string(b: &[u8], i: &mut usize) -> Option<String> {
     *i += 1;
     let mut out: Vec<u8> = Vec::new();
     let hex4 = |i: &mut usize| -> Option<u32> {
-        let h = std::str::from_utf8(b.get(*i..*i + 4)?).ok()?;
+        let h = b.get(*i..*i + 4)?;
         *i += 4;
-        u32::from_str_radix(h, 16).ok()
+        // `from_str_radix` would take a sign.
+        h.iter().all(u8::is_ascii_hexdigit).then(|| u32::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok())?
     };
     loop {
         let c = *b.get(*i)?;
@@ -240,6 +270,8 @@ fn parse_string(b: &[u8], i: &mut usize) -> Option<String> {
                 };
                 out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
             }
+            // Control characters must be escaped.
+            c if c < 0x20 => return None,
             c => out.push(c),
         }
     }
@@ -686,6 +718,13 @@ mod tests {
         assert!(out.contains("-1.5e3") && out.contains("é😀"));
         for bad in ["", "{", "[1,]", "{\"a\" 1}", "\"\\x\"", "1 2", "nul"] {
             assert_eq!(Json::parse(bad), None, "{bad}");
+        }
+        // Numbers and strings as JSON has them: what is read is written back as it is.
+        for good in ["0", "-0", "7", "-12", "1.5", "1e9", "1E-9", "-2.5e+3"] {
+            assert_eq!(Json::parse(good), Some(Json::Num(good.into())), "{good}");
+        }
+        for bad in ["-", "+1", "01", "1.", ".5", "1e", "1e+", "--1", "1.2.3", "\"a\u{1}b\"", "\"tab\there\"", "\"\\u+041\"", "{\"n\": -}"] {
+            assert_eq!(Json::parse(bad), None, "{bad:?}");
         }
     }
 
