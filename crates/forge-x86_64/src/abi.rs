@@ -59,7 +59,7 @@ fn align_up(v: u32, a: u32) -> u32 {
 }
 
 pub(crate) fn uses_win64(sig: &Signature, windows: bool) -> bool {
-    windows && sig.call_conv != forge_ir::CallConv::SysV64
+    sig.call_conv == forge_ir::CallConv::Win64 || (windows && sig.call_conv != forge_ir::CallConv::SysV64)
 }
 
 /// Classifies `sig` for a call; `extra_tys` are the types of variadic
@@ -195,5 +195,15 @@ mod tests {
             &[ArgLoc::Reg(RCX), ArgLoc::Reg(xmm(1)), ArgLoc::Reg(R8), ArgLoc::Reg(xmm(3)), ArgLoc::Stack(32)]
         );
         assert_eq!(win_mixed.rets.as_slice(), &[ArgLoc::Reg(xmm(0))]);
+    }
+
+    #[test]
+    fn explicit_win64_works_off_windows() {
+        let sig = forge_ir::Signature::new(&[], &[]);
+        assert!(!uses_win64(&sig, false));
+        let mut sig = sig;
+        sig.call_conv = forge_ir::CallConv::Win64;
+        assert!(uses_win64(&sig, false));
+        assert_eq!(classify(&sig, &[], false).unwrap().stack_size, 32);
     }
 }
