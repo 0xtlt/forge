@@ -1208,26 +1208,21 @@ fn outdated(o: &OutdatedOpts) -> Result<i32, String> {
     }
     // Transitive: every crates.io package of the lock file that the
     // selected packages reach.
-    let mut transitive: Vec<(String, Version)> = Vec::new();
+    let lock_edges = lock.as_ref().map(|l| l.edges()).unwrap_or_default();
+    let mut transitive = BTreeSet::new();
     if !o.root_only && let Some(l) = &lock {
-        let edges = l.edges();
         let selected: HashSet<&str> = packages.iter().map(|p| p.name.as_str()).collect();
         let mut stack: Vec<usize> = l.packages.iter().enumerate().filter(|(_, p)| p.source.is_none() && selected.contains(p.name.as_str())).map(|(i, _)| i).collect();
         let mut seen: HashSet<usize> = stack.iter().copied().collect();
         while let Some(i) = stack.pop() {
-            for &d in &edges[i] {
+            for &d in &lock_edges[i] {
                 if seen.insert(d) {
                     stack.push(d);
                 }
             }
         }
-        let direct: HashSet<&str> = packages.iter().flat_map(|p| &p.deps).map(|d| d.package.as_str()).collect();
-        let mut t: Vec<(String, Version)> =
-            seen.iter().map(|&i| &l.packages[i]).filter(|p| p.is_crates_io() && !direct.contains(p.name.as_str())).filter_map(|p| Some((p.name.clone(), Version::parse(&p.version)?))).collect();
-        t.sort();
-        t.dedup();
-        names.extend(t.iter().map(|(n, _)| n.clone()));
-        transitive = t;
+        transitive.extend(seen.iter().map(|&i| &l.packages[i]).filter(|p| p.is_crates_io()).filter_map(|p| Some((p.name.clone(), Version::parse(&p.version)?))));
+        names.extend(transitive.iter().map(|(n, _)| n.clone()));
     }
     let names: Vec<String> = names.into_iter().filter(|n| !local.contains(n.as_str())).collect();
     if !o.offline
@@ -1246,7 +1241,6 @@ fn outdated(o: &OutdatedOpts) -> Result<i32, String> {
         }
     }
 
-    let lock_edges = lock.as_ref().map(|l| l.edges()).unwrap_or_default();
     let mut rows = Vec::new();
     for p in &packages {
         let owner = lock.as_ref().and_then(|l| l.local_package(&p.name, p.version.as_deref()));
@@ -1259,6 +1253,9 @@ fn outdated(o: &OutdatedOpts) -> Result<i32, String> {
             let Some(releases) = index.get(d.package.as_str()) else { continue };
             let req = d.req.as_deref().and_then(VersionReq::parse).unwrap_or_else(|| VersionReq::parse("*").unwrap());
             let project = lock.as_ref().and_then(|l| locked_version(l, &lock_edges, owner, &d.package, &req));
+            if let Some(version) = &project {
+                transitive.remove(&(d.package.clone(), version.clone()));
+            }
             rows.push(Row { package: Some(p.name.clone()), kind: Some(d.kind), target: d.target.clone(), result: classify(&d.key, project, &req, releases) });
         }
     }

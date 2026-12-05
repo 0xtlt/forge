@@ -592,6 +592,37 @@ fn outdated_classifies_from_the_offline_caches() {
 }
 
 #[test]
+fn outdated_keeps_a_second_version_reached_transitively() {
+    let f = Fixture::new("outdated-two-versions");
+    f.write("proj/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nrand = \"0.9\"\nhelper = { path = \"helper\" }\n");
+    f.write("proj/Cargo.lock", r#"version = 4
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["helper", "rand 0.9.1"]
+[[package]]
+name = "helper"
+version = "0.1.0"
+dependencies = ["rand 0.8.4"]
+[[package]]
+name = "rand"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+[[package]]
+name = "rand"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#);
+    write_index(&f);
+    let out = f.forge("proj", &["outdated", "--offline", "--json"], &[]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let j = json(&out);
+    let versions: Vec<_> = j["dependencies"].as_array().unwrap().iter().map(|d| (d["project"].as_str(), d["kind"].as_str())).collect();
+    assert_eq!(versions, [(Some("0.9.1"), Some("normal")), (Some("0.8.4"), None)]);
+    assert_eq!(j["outdated_count"], 1);
+}
+
+#[test]
 fn outdated_fetches_the_sparse_index() {
     if Command::new("curl").arg("--version").output().is_err() {
         return;
