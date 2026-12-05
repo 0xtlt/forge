@@ -281,7 +281,7 @@ impl Plan {
             force: false,
             no_track: false,
         };
-        let (mut path, mut some_bin) = (None, false);
+        let (mut path, mut some_bin, mut all_bins) = (None, false, false);
         let mut it = cargo_args[1..].iter();
         while let Some(a) = it.next() {
             let (flag, inline) = match a.split_once('=') {
@@ -320,7 +320,7 @@ impl Plan {
                     plan.no_default_features = true;
                     plan.build.push(a.clone());
                 }
-                "--bins" => {}
+                "--bins" => all_bins = true,
                 "--force" | "-f" => plan.force = true,
                 "--no-track" => plan.no_track = true,
                 "--offline" | "-q" | "--quiet" | "-v" | "--verbose" | "-vv" => plan.build.push(a.clone()),
@@ -335,7 +335,7 @@ impl Plan {
         } else {
             plan.build.push(format!("--profile={}", plan.profile));
         }
-        if !some_bin {
+        if all_bins || !some_bin {
             plan.build.push("--bins".into());
         }
         plan.build.push(format!("--manifest-path={}", plan.path.join("Cargo.toml").display()));
@@ -703,6 +703,11 @@ mod tests {
         let p = plan("install --path=. --debug --no-track").unwrap();
         assert_eq!(p.build.join(" ").replace(std::path::MAIN_SEPARATOR, "/"), "build --profile=dev --bins --manifest-path=./Cargo.toml --message-format=json-render-diagnostics");
         assert!(p.no_track);
+        for flags in ["--bins --bin x", "--bin x --bins", "--bins --bins --bin x"] {
+            let p = plan(&format!("install --path app {flags}")).unwrap();
+            assert_eq!(p.build.iter().filter(|a| a.as_str() == "--bins").count(), 1);
+            assert!(p.build.iter().any(|a| a == "--bin=x"));
+        }
         assert_eq!(plan("install --path . --profile fast").unwrap().profile, "fast");
         for cargo_s in [
             "install ripgrep",
