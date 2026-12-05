@@ -68,6 +68,9 @@ mod sse2 {
             let unsigned: [u16; 16] = std::mem::transmute(_mm256_mulhi_epu16(x, y));
             let signed: [i16; 16] = std::mem::transmute(_mm256_mulhi_epi16(x, y));
             check_packed(a, mask, &shuffled, &unsigned, &signed);
+            // Guarded AVX code calls these (rand_chacha does); `x` and `y` are
+            // still used below.
+            _mm256_zeroupper();
             let sum: [u8; 32] = std::mem::transmute(_mm256_add_epi8(x, y));
             let diff: [u8; 32] = std::mem::transmute(_mm256_sub_epi8(x, y));
             assert_eq!(sum, std::array::from_fn(|i| a[i].wrapping_add(mask[i])));
@@ -82,6 +85,7 @@ mod sse2 {
             assert_eq!(avg, std::array::from_fn(|i| ((u16::from(a[i]) + u16::from(mask[i]) + 1) >> 1) as u8));
             let loaded: [u8; 32] = std::mem::transmute(_mm256_lddqu_si256(a.as_ptr().cast()));
             assert_eq!(loaded, *a);
+            _mm256_zeroall();
         }
     }
 

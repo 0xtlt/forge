@@ -2512,6 +2512,13 @@ fn codegen_x86_intrinsic_call<'tcx>(
     }
     let (feature, base) = rest.split_once('.').unwrap_or((rest, ""));
     let base = base.trim_end_matches(".128").trim_end_matches(".256");
+    // `_mm256_zeroupper`/`_mm256_zeroall` only avoid SSE/AVX transition
+    // penalties; no Rust value depends on them, so they compile to nothing.
+    // On Win64, `std_detect` reports AVX, so code guarded by it (rand_chacha,
+    // ...) reaches them at run time.
+    if matches!(rest, "avx.vzeroupper" | "avx.vzeroall") {
+        return;
+    }
     if rest == "xgetbv" {
         let xcr = op(fx, 0).load_scalar(fx);
         let r = fx.lib_call("__forge_x86_xgetbv", &[Type::I32], &[Type::I64], &[xcr]);
