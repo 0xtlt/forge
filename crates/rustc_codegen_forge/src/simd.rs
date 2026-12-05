@@ -2564,6 +2564,36 @@ fn codegen_x86_intrinsic_call<'tcx>(
         f1.write_cvalue(fx, CValue::by_val(aux, f1.layout()));
         return;
     }
+    // RDRAND/RDSEED: returns (value, CF); the value is zero when CF is clear.
+    // The helper returns the value in rax and stores CF as an i32 through its pointer.
+    if let Some(width) = rest.strip_prefix("rdrand.").or_else(|| rest.strip_prefix("rdseed."))
+        && matches!(width, "16" | "32" | "64")
+    {
+        let insn = &rest[..6];
+        let (reg, ty) = match width {
+            "16" => ("ax", Type::I16),
+            "32" => ("eax", Type::I32),
+            _ => ("rax", Type::I64),
+        };
+        let slot = fx.create_stack_slot(4, 4);
+        let addr = slot.get_addr(fx);
+        let ops = format!("\tmov r10, {{p}}\n\t{insn} {reg}\n\tsetc dl\n\tmovzx edx, dl\n\tmov dword ptr [r10], edx\n");
+        let v = x86_sys_call(fx, &format!("{insn}{width}"), &ops, &[addr], &[Type::I64]).unwrap();
+        let v = if ty == Type::I64 { v } else { fx.bcx.int_cast(v, ty, false) };
+        let cf = slot.load(fx, Type::I32, MemFlags::default());
+        let f0 = ret.place_field(fx, rustc_abi::FieldIdx::from_usize(0));
+        let f1 = ret.place_field(fx, rustc_abi::FieldIdx::from_usize(1));
+        f0.write_cvalue(fx, CValue::by_val(v, f0.layout()));
+        f1.write_cvalue(fx, CValue::by_val(cf, f1.layout()));
+        return;
+    }
+    // FXSAVE/FXRSTOR (and the 64-bit REX.W forms): save or restore the x87/MMX/XMM/MXCSR
+    // state of a 512-byte, 16-byte aligned area.
+    if matches!(rest, "fxsave" | "fxsave64" | "fxrstor" | "fxrstor64") {
+        let p = op(fx, 0).load_scalar(fx);
+        x86_sys_call(fx, rest, &format!("\t{rest} [{{p}}]\n"), &[p], &[]);
+        return;
+    }
     let packed = match base {
         "pshuf.b" => Some("__forge_x86_pshufb"),
         "pmulhu.w" => Some("__forge_x86_pmulhuw"),
