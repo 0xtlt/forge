@@ -99,7 +99,9 @@ impl Fixture {
         fs::write(f.0.join(PLUGIN), format!("\0@rpath/librustc_driver-0011223344556677.{DLL}\0")).unwrap();
         // A private copy of forge: no plugin built next to Cargo's binary leaks in.
         fs::create_dir_all(f.0.join("bin")).unwrap();
-        fs::copy(FORGE, f.exe()).unwrap();
+        // A separate process owns the writable fd, so sibling test threads
+        // cannot pass it to their children and make exec fail with ETXTBSY.
+        assert!(Command::new("cp").arg(FORGE).arg(f.exe()).status().unwrap().success());
         f.toolchain(PINNED, "8eb778d04", "0011223344556677");
         f.toolchain("nightly", "6181cc4f0", "8899aabbccddeeff");
         f
