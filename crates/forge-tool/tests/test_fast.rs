@@ -379,4 +379,13 @@ fn tests_run_with_cargos_libraries_and_runner() {
     let run = project.test(&["--fast", "--test", "env"]);
     assert_eq!((run.code, run.statuses()), (Some(100), vec!["FAIL demo::env (the whole binary)".to_string()]), "{}", run.stderr);
     assert!(run.stderr.contains("cannot start"), "{}", run.stderr);
+
+    // An inline runner is relative to the invocation, even below a config file.
+    let nested = Project(project.0.join("nested"));
+    fs::create_dir(&nested.0).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", nested.0.join("shell")).unwrap();
+    let setting = format!("target.{host}.runner = ['./shell', '{}', 'inline']", runner.display());
+    let run = nested.test(&["--fast", "--config", &setting, "--test", "env", "--no-capture", "runs"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(run.stdout.contains("ran by inline"), "{}{}", run.stdout, run.stderr);
 }

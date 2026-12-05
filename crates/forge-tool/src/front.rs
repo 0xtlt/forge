@@ -1293,13 +1293,6 @@ impl ConfigPlace {
     }
 }
 
-/// The directory that holds the nearest `.cargo/config.toml` (or
-/// `.cargo/config`) at or above `dir`: what cargo resolves relative paths
-/// of that configuration against.
-fn config_root(dir: &Path) -> Option<PathBuf> {
-    dir.ancestors().find(|a| config_file(&a.join(".cargo")).is_file()).map(Path::to_path_buf)
-}
-
 /// As in cargo, `config` hides `config.toml`.
 fn config_file(dir: &Path) -> PathBuf {
     let legacy = dir.join("config");
@@ -1368,14 +1361,15 @@ pub(crate) fn build_targets(args: &CargoArgs, tc: &Toolchain) -> Vec<String> {
     effective_targets(args, tc).unwrap_or_else(|_| args.targets.clone())
 }
 
-/// A `runner` value: a command line in one string, or its words.
-fn runner_words(value: &Json) -> Option<Vec<String>> {
-    let words: Vec<String> = match value {
-        Json::Str(line) => line.split_whitespace().map(str::to_owned).collect(),
-        Json::Arr(words) => words.iter().map(|w| if let Json::Str(w) = w { Some(w.clone()) } else { None }).collect::<Option<_>>()?,
-        _ => return None,
-    };
-    (!words.is_empty()).then_some(words)
+/// Resolve the program before switching to the test package's directory.
+fn resolve_runner(mut words: Vec<String>, root: &Path) -> Vec<String> {
+    if let Some(program) = words.first_mut() {
+        let path = Path::new(program.as_str());
+        if path.is_relative() && (program.contains('/') || program.contains('\\')) {
+            *program = root.join(path).to_string_lossy().into_owned();
+        }
+    }
+    words
 }
 
 /// Evaluates what is inside a `cfg(...)` (`unix`, `target_os = "linux"`,
@@ -1429,51 +1423,49 @@ pub(crate) fn cfg_matches(expression: &str, cfgs: &[String]) -> Option<bool> {
 /// The runner among cargo's `target` tables for `triple`: the one of
 /// `[target.<triple>]`, or of a `[target.'cfg(...)']` that `cfgs` (asked
 /// for only when needed) matches.
-fn runner_in(tables: &[(String, Json)], triple: &str, cfgs: impl FnOnce() -> Vec<String>) -> Option<Vec<String>> {
-    let runner = |table: &Json| match table {
-        Json::Obj(keys) => keys.iter().find(|(key, _)| key == "runner").and_then(|(_, value)| runner_words(value)),
-        _ => None,
+fn runner_in(doc: &toml_edit::Document<impl AsRef<str>>, cwd: &Path, triple: &str, cfgs: impl FnOnce() -> Vec<String>) -> Option<Vec<String>> {
+    let tables = doc.get("target")?.as_table()?;
+    let runner = |table: &toml_edit::Item| {
+        let value = table.get("runner")?.as_value()?;
+        let (words, program) = if let Some(line) = value.as_str() {
+            (line.split_whitespace().map(str::to_owned).collect::<Vec<_>>(), value)
+        } else {
+            let array = value.as_array()?;
+            (array.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<_>>()?, array.get(0)?)
+        };
+        if words.is_empty() {
+            return None;
+        }
+        // Cargo prints the defining file after the value (after each word for an array).
+        // Inline --config uses the invocation directory.
+        let line = doc.raw().get(program.span()?.end..)?.lines().next().unwrap_or("");
+        let file = line.split_once('#').map(|(_, origin)| Path::new(origin.trim_start()));
+        let root = file.filter(|p| p.is_absolute()).and_then(Path::parent).and_then(Path::parent).unwrap_or(cwd);
+        Some(resolve_runner(words, root))
     };
-    if let Some(words) = tables.iter().find(|(key, _)| key == triple).and_then(|(_, table)| runner(table)) {
+    if let Some(words) = tables.get(triple).and_then(runner) {
         return Some(words);
     }
-    let conditional: Vec<(&str, Vec<String>)> =
-        tables.iter().filter_map(|(key, table)| Some((key.strip_prefix("cfg(")?.strip_suffix(')')?, runner(table)?))).collect();
-    if conditional.is_empty() {
-        return None;
-    }
+    let mut conditional = tables.iter().filter_map(|(key, table)| Some((key.strip_prefix("cfg(")?.strip_suffix(')')?, runner(table)?))).peekable();
+    conditional.peek()?;
     let cfgs = cfgs();
-    conditional.into_iter().find(|(expression, _)| cfg_matches(expression, &cfgs) == Some(true)).map(|(_, words)| words)
+    conditional.find(|(expression, _)| cfg_matches(expression, &cfgs) == Some(true)).map(|(_, words)| words)
 }
 
 /// What cargo runs the binaries of `triple` with, if anything: the
 /// program and first arguments of `CARGO_TARGET_<TRIPLE>_RUNNER`, or of
 /// `target.<triple>.runner` / `target.'cfg(...)'.runner` in cargo's
 /// configuration (`--config` included: cargo itself is asked).
-///
-/// A runner is used as it is written: a path that cargo would read from
-/// the directory of its configuration file is read from where the binary
-/// runs.
 pub(crate) fn target_runner(args: &CargoArgs, tc: Option<&Toolchain>, triple: &str) -> Result<Option<Vec<String>>, String> {
     if triple.is_empty() {
         return Ok(None);
     }
-    let resolve_runner = |mut words: Vec<String>, base: Option<&Path>| -> Vec<String> {
-        if let Some(program) = words.first_mut() {
-            let p = Path::new(program.as_str());
-            if p.is_relative() && (program.contains('/') || program.contains('\\')) {
-                if let Some(dir) = base {
-                    *program = dir.join(p).to_string_lossy().into_owned();
-                } else if let Ok(cwd) = std::env::current_dir() {
-                    *program = cwd.join(p).to_string_lossy().into_owned();
-                }
-            }
-        }
-        words
-    };
     let variable = format!("CARGO_TARGET_{}_RUNNER", triple.to_uppercase().replace(['-', '.'], "_"));
-    if let Some(words) = std::env::var(&variable).ok().and_then(|line| runner_words(&Json::Str(line))) {
-        return Ok(Some(resolve_runner(words, None)));
+    if let Ok(line) = std::env::var(&variable) {
+        let words: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        if !words.is_empty() {
+            return Ok(Some(resolve_runner(words, &ConfigPlace::of(args)?.cwd)));
+        }
     }
     // Most builds have no runner: cargo is only asked when a file may name one.
     let plain = args.config_args.overrides.is_empty() && args.config_args.directory.is_none();
@@ -1482,17 +1474,12 @@ pub(crate) fn target_runner(args: &CargoArgs, tc: Option<&Toolchain>, triple: &s
     }
     let Some(tc) = tc else { return Err("no toolchain to ask".into()) };
     let place = ConfigPlace::of(args)?;
-    let Some(Json::Obj(tables)) = query_config(tc, &args.config_args, &place, "target")? else { return Ok(None) };
-    let found = runner_in(&tables, triple, || {
+    let Some(text) = config_output(tc, &args.config_args, &place, "target", "--show-origin")? else { return Ok(None) };
+    let doc = toml_edit::Document::parse(text).map_err(|e| format!("reading Cargo target configuration: {e}"))?;
+    Ok(runner_in(&doc, &place.cwd, triple, || {
         let out = Command::new(&tc.rustc).args(["--print", "cfg", "--target", triple]).output().ok().filter(|o| o.status.success());
         out.map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_owned).collect()).unwrap_or_default()
-    });
-    // Cargo resolves config-relative runner paths (those with a path
-    // separator) against the directory holding `.cargo/config.toml` (falling
-    // back to the invocation directory). Resolve before `test_runner` switches
-    // cwd into individual workspace members.
-    let config_root = std::env::current_dir().ok().and_then(|cwd| config_root(&cwd));
-    Ok(found.map(|words| resolve_runner(words, config_root.as_deref())))
+    }))
 }
 
 /// Cargo's `[env]`, which it also sets for the programs it runs (tests
@@ -1508,8 +1495,8 @@ pub(crate) fn config_env(args: &CargoArgs, tc: Option<&Toolchain>) -> Result<Vec
     let Some(tc) = tc else { return Err("no toolchain to ask".into()) };
     let place = ConfigPlace::of(args)?;
     let Some(Json::Obj(vars)) = query_config(tc, &args.config_args, &place, "env")? else { return Ok(Vec::new()) };
-    let root = place.start.as_deref().and_then(config_root);
-    Ok(env_entries(&vars, root.as_deref()))
+    let root = place.start.as_deref().and_then(|start| start.ancestors().find(|dir| config_file(&dir.join(".cargo")).is_file()));
+    Ok(env_entries(&vars, root))
 }
 
 /// The entries of an `[env]` table: `NAME = "value"` or `NAME = { value,
@@ -1574,6 +1561,10 @@ fn read_targets(dirs: impl Iterator<Item = PathBuf>, env_target: Option<&OsStr>)
 
 /// The value cargo itself gives `key`.
 fn query_config(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace, key: &str) -> Result<Option<Json>, String> {
+    config_output(tc, opts, place, key, "--format=json-value")?.map(|text| Json::parse(&text).ok_or_else(|| format!("expected JSON for Cargo {key}"))).transpose()
+}
+
+fn config_output(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace, key: &str, format: &str) -> Result<Option<String>, String> {
     let ConfigPlace { cwd, cargo_home, start } = place;
     let start = start.as_deref();
     let mut query = Command::new(&tc.cargo);
@@ -1595,7 +1586,7 @@ fn query_config(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace, key: &st
             query.arg(value);
         }
     }
-    let output = query.args(["-Zunstable-options", "config", "get", key, "--format=json-value", "--color=never"])
+    let output = query.args(["-Zunstable-options", "config", "get", key, format, "--color=never"])
         .output().map_err(|e| format!("querying Cargo {key}: {e}"))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
@@ -1604,7 +1595,7 @@ fn query_config(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace, key: &st
         }
         return Err(format!("querying Cargo {key}: {}", err.trim()));
     }
-    Json::parse(&String::from_utf8_lossy(&output.stdout)).map(Some).ok_or_else(|| format!("expected JSON for Cargo {key}"))
+    Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
 }
 
 fn query_targets(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace) -> Result<Vec<String>, String> {
@@ -3856,25 +3847,34 @@ mod tests {
 
     #[test]
     fn a_runner_is_the_triples_or_a_matching_cfgs() {
-        let tables = |text: &str| match Json::parse(text) {
-            Some(Json::Obj(tables)) => tables,
-            other => panic!("{other:?}"),
-        };
+        let cwd = Path::new("where-cargo-runs");
         let words = |list: &[&str]| Some(list.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         let unix = || vec!["unix".to_string(), "target_os=\"linux\"".to_string()];
         let never = || -> Vec<String> { panic!("no cfg is needed") };
 
-        let config = tables(r#"{"wasm32-wasip1":{"runner":"wasmtime  run --dir=."},"cfg(windows)":{"runner":"wine"},"cfg(unix)":{"linker":"cc","runner":["env","A=1 2"]},"x86_64-unknown-linux-gnu":{"linker":"cc"},"cfg(not a cfg":{"runner":"x"}}"#);
+        let config = toml_edit::Document::parse(r#"
+            target.wasm32-wasip1.runner = "wasmtime  run --dir=."
+            target.'cfg(windows)'.runner = "wine"
+            target.'cfg(unix)'.linker = "cc"
+            target.'cfg(unix)'.runner = ["env", "A=1 2"]
+            target.x86_64-unknown-linux-gnu.linker = "cc"
+            target.'cfg(not a cfg'.runner = "x"
+        "#).unwrap();
         // The triple's own table wins, and rustc is not asked for its cfgs.
-        assert_eq!(runner_in(&config, "wasm32-wasip1", never), words(&["wasmtime", "run", "--dir=."]));
+        assert_eq!(runner_in(&config, cwd, "wasm32-wasip1", never), words(&["wasmtime", "run", "--dir=."]));
         // A table without a runner leaves it to the cfg ones; an array keeps its words whole.
-        assert_eq!(runner_in(&config, "x86_64-unknown-linux-gnu", unix), words(&["env", "A=1 2"]));
-        assert_eq!(runner_in(&config, "x86_64-pc-windows-msvc", || vec!["windows".to_string()]), words(&["wine"]));
-        assert_eq!(runner_in(&config, "thumbv7em-none-eabi", Vec::new), None);
+        assert_eq!(runner_in(&config, cwd, "x86_64-unknown-linux-gnu", unix), words(&["env", "A=1 2"]));
+        assert_eq!(runner_in(&config, cwd, "x86_64-pc-windows-msvc", || vec!["windows".to_string()]), words(&["wine"]));
+        assert_eq!(runner_in(&config, cwd, "thumbv7em-none-eabi", Vec::new), None);
         // Nothing to run with: no runner at all.
-        let none = tables(r#"{"cfg(unix)":{"linker":"cc"},"aarch64-apple-darwin":{"runner":""},"cfg(all())":{"runner":[]},"cfg(any())":{"runner":["a",1]}}"#);
-        assert_eq!(runner_in(&none, "aarch64-apple-darwin", never), None);
-        assert_eq!(runner_in(&[], "aarch64-apple-darwin", never), None);
+        let none = toml_edit::Document::parse(r#"
+            target.'cfg(unix)'.linker = "cc"
+            target.aarch64-apple-darwin.runner = ""
+            target.'cfg(all())'.runner = []
+            target.'cfg(any())'.runner = ["a", 1]
+        "#).unwrap();
+        assert_eq!(runner_in(&none, cwd, "aarch64-apple-darwin", never), None);
+        assert_eq!(runner_in(&toml_edit::Document::new(), cwd, "aarch64-apple-darwin", never), None);
     }
 
     #[test]
@@ -3894,20 +3894,16 @@ mod tests {
     }
 
     #[test]
-    fn the_config_root_holds_the_cargo_directory() {
-        let dir = crate::store::test_dir("config-root");
-        fs::create_dir_all(dir.join(".cargo")).unwrap();
-        fs::create_dir_all(dir.join("member/src")).unwrap();
-        fs::write(dir.join(".cargo/config.toml"), "").unwrap();
-        // From a member, the root is the directory that holds `.cargo`.
-        assert_eq!(config_root(&dir.join("member/src")), Some(dir.clone()));
-        assert_eq!(config_root(&dir), Some(dir.clone()));
-        // A bare `config.toml` is not a cargo configuration.
-        let other = crate::store::test_dir("config-root-none");
-        fs::create_dir_all(&other).unwrap();
-        fs::write(other.join("config.toml"), "").unwrap();
-        assert_ne!(config_root(&other), Some(other.clone()));
-        let _ = fs::remove_dir_all(dir);
-        let _ = fs::remove_dir_all(other);
+    fn relative_runners_use_the_origin_of_the_program() {
+        let cwd = std::env::current_dir().unwrap();
+        let root = cwd.join("workspace #1");
+        let file = root.join(".cargo/config.toml");
+        let config = format!(
+            "target.file.runner = [\n  'tools/run #1', # {}\n  'arg', # --config cli option\n]\ntarget.cli.runner = './local' # --config cli option\n",
+            file.display()
+        );
+        let doc = toml_edit::Document::parse(config).unwrap();
+        assert_eq!(runner_in(&doc, &cwd, "file", Vec::new).unwrap(), [root.join("tools/run #1").to_str().unwrap(), "arg"]);
+        assert_eq!(runner_in(&doc, &cwd, "cli", Vec::new).unwrap(), [cwd.join("./local").to_str().unwrap()]);
     }
 }
