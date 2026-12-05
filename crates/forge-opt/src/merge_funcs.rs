@@ -743,7 +743,7 @@ fn skel_op(f: &Function, i: Inst, block_idx: &[u32], blank_calls: Option<&Module
             *table = SwitchRef::new(0);
         }
         InstData::Trap { .. } | InstData::LandingPad | InstData::VariadicStart | InstData::Fence { .. } => {}
-        _ => crate::inline::remap_fixed(&mut d, &|_| z),
+        _ => crate::inline::remap_fixed(&mut d, |_| z),
     }
     d
 }

@@ -1793,7 +1793,7 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
             let mut lens: Vec<(usize, Block, Vec<Inst>)> = Vec::new();
             let mut lead_tail: Vec<Inst> = Vec::new();
             for &b in avail.iter().take(MAX_CANDS) {
-                walk(f, leader, b, &ext, &mut pair);
+                walk(f, leader, b, ext, &mut pair);
                 if pair.len() >= 2 {
                     if pair.len() > lead_tail.len() {
                         lead_tail = pair.iter().map(|p| p.0).collect();
@@ -1856,7 +1856,7 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
                     if len == 2 && !f.inst(lead_tail[1]).is_call() {
                         break;
                     }
-                    if let Some((srcs, tuples)) = classify_with_params(f, &all_ops, &tail_pos, tail_gen, n + 1, len) {
+                    if let Some((srcs, tuples)) = classify_with_params(f, &all_ops, tail_pos, tail_gen, n + 1, len) {
                         // The new block's constants, and a move per member
                         // for each parameter that is not a constant
                         // everywhere (a constant is set where it was).
@@ -1891,7 +1891,7 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
             let Some((_, n, len, srcs, tuples)) = best else { continue };
             let members: Vec<Block> = std::iter::once(leader).chain(lens[..n].iter().map(|l| l.1)).collect();
             let tails: Vec<Vec<Inst>> = std::iter::once(lead_tail[..len].to_vec()).chain(lens[..n].iter().map(|l| l.2[..len].to_vec())).collect();
-            apply(f, &members, &tails, &srcs, &tuples, &ext);
+            apply(f, &members, &tails, &srcs, &tuples, ext);
             avail.retain(|b| !members.contains(b));
             changed = true;
             dropped |= drops;

@@ -435,7 +435,7 @@ fn plan_in(f: &Function, entry: Block, budget: Budget, win64: bool, addresses: &
                 // the caller's memory) no longer holds in a signature some
                 // of them left: but for a struct-return pointer, plain.
                 let purpose = if p.purpose == ArgPurpose::StructReturn { p.purpose } else { ArgPurpose::Normal };
-                kept.push(AbiParam { purpose, ..p.clone() });
+                kept.push(AbiParam { purpose, ..*p });
             }
         }
         if !fits(&kept) {
