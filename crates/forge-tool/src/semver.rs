@@ -28,7 +28,7 @@ fn parse_pre(s: &str) -> Option<Vec<Ident>> {
             if p.is_empty() || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
                 None
             } else if p.bytes().all(|b| b.is_ascii_digit()) {
-                p.parse().ok().map(Ident::Num)
+                num(p).map(Ident::Num)
             } else {
                 Some(Ident::Alpha(p.to_string()))
             }
@@ -36,8 +36,9 @@ fn parse_pre(s: &str) -> Option<Vec<Ident>> {
         .collect()
 }
 
+/// A numeric part: semver forbids leading zeros (`01`), as Cargo does.
 fn num(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
         return None;
     }
     s.parse().ok()
@@ -410,6 +411,14 @@ mod tests {
         assert!(Version::parse("1.2").is_none());
         assert!(Version::parse("1.2.3.4").is_none());
         assert!(Version::parse("01x.2.3").is_none());
+        // Leading zeros are not valid semver, in the core or a numeric pre-release part.
+        for bad in ["01.2.3", "1.02.3", "1.2.03", "1.2.3-01", "1.2.3-rc.007"] {
+            assert!(Version::parse(bad).is_none(), "{bad}");
+        }
+        assert_eq!(v("0.0.0"), Version::new(0, 0, 0));
+        assert_eq!(v("1.2.3-0").to_string(), "1.2.3-0");
+        assert_eq!(v("1.2.3-0a").to_string(), "1.2.3-0a");
+        assert!(VersionReq::parse(">= 01.2").is_none());
         let mut list: Vec<Version> = ["1.0.0", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "0.9.9"]
             .iter()
             .map(|s| v(s))
