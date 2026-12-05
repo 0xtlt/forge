@@ -2619,6 +2619,42 @@ fn codegen_x86_intrinsic_call<'tcx>(
         ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
         return;
     }
+    // 256-bit AVX forms of lane-wise SSE helpers: the 128-bit helper on each
+    // half. ps2dq keeps the lane count; pd2dq narrows four f64 to four i32,
+    // so each half yields two i32 in its low 64 bits.
+    let half = match rest {
+        "avx.min.ps.256" => Some(("minps", 2)),
+        "avx.max.ps.256" => Some(("maxps", 2)),
+        "avx.min.pd.256" => Some(("minpd", 2)),
+        "avx.max.pd.256" => Some(("maxpd", 2)),
+        "avx.rcp.ps.256" => Some(("rcpps", 1)),
+        "avx.rsqrt.ps.256" => Some(("rsqrtps", 1)),
+        "avx.cvt.ps2dq.256" => Some(("cvtps2dq", 1)),
+        "avx.cvtt.ps2dq.256" => Some(("cvttps2dq", 1)),
+        "avx.cvt.pd2dq.256" => Some(("cvtpd2dq", 1)),
+        "avx.cvtt.pd2dq.256" => Some(("cvttpd2dq", 1)),
+        _ => None,
+    };
+    if let Some((helper, arity)) = half {
+        let name = format!("__forge_x86_{helper}");
+        let inputs: Vec<Vec<Value>> = (0..arity).map(|i| { let v = op(fx, i); load_chunks(fx, v, 2) }).collect();
+        let params = vec![Type::V128; arity];
+        let halves: Vec<Value> = (0..2).map(|h| {
+            let args: Vec<Value> = inputs.iter().map(|chunks| chunks[h]).collect();
+            fx.lib_call(&name, &params, &[Type::V128], &args)[0]
+        }).collect();
+        if helper.ends_with("pd2dq") {
+            let d = dest(fx, ret);
+            for (h, &v) in halves.iter().enumerate() {
+                let low = fx.bcx.extract_lane(VecShape::I64x2, v, 0);
+                d.ptr.offset_i64(fx, 8 * h as i64).store(fx, low, MemFlags::default());
+            }
+            finish_dest(fx, d);
+        } else {
+            store_chunks(fx, ret, &halves);
+        }
+        return;
+    }
     if matches!(rest, "sse.rcp.ps" | "sse.rcp.ss" | "sse.rsqrt.ps" | "sse.rsqrt.ss") {
         let x = op(fx, 0);
         let vt = vec_ty(fx, x.layout().ty).unwrap();
