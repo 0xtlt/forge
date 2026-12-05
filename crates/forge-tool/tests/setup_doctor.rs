@@ -643,3 +643,134 @@ fn dual_plugins_select_stable_and_nightly_automatically() {
     assert_eq!(doc.code, 0, "{}{}", doc.stdout, doc.stderr);
     assert!(doc.stdout.ends_with("Forge works (0 warnings).\n"), "{}", doc.stdout);
 }
+
+/// Stable `1.100.1` with the default store enabled (not `--no-store`):
+/// first build compiles with scoped `RUSTC_BOOTSTRAP=1` and ingests the unit
+/// into the store; a second build after clearing outputs hits the store
+/// without invoking `rustc` again and restores the exact artifact bytes.
+#[test]
+fn stable_toolchain_default_store_ingest_and_hit() {
+    let f = Fixture::new("stable-store");
+    fs::remove_dir_all(f.0.join("rustup/toolchains")).unwrap();
+    let stable_driver = "1122334455667788";
+    let stable_plugin = f.0.join("stable-plugin").join(PLUGIN);
+    fs::create_dir_all(stable_plugin.parent().unwrap()).unwrap();
+    fs::write(&stable_plugin, format!("\0@rpath/librustc_driver-{stable_driver}.{DLL}\0")).unwrap();
+
+    let dir = f.toolchain_dir("1.100.1");
+    let version = format!("rustc 1.100.1 (20ddd0171 2026-11-25)\\ncommit-hash: 20ddd0171\\nhost: {HOST}\\nrelease: 1.100.1\\n");
+    let runs_log = f.0.join("rustc-runs.log");
+    // Fake rustc that emits a real rlib + dep-info file into --out-dir so the
+    // wrapper's store path can ingest and replay the unit.
+    script(
+        &dir.join("bin/rustc"),
+        &format!(
+            "if [ \"$1\" = -vV ]; then printf '{version}'; exit 0; fi\n\
+             echo run >> '{}'\n\
+             out_dir=''\n\
+             prev=''\n\
+             for a in \"$@\"; do\n\
+               if [ \"$prev\" = --out-dir ]; then out_dir=\"$a\"; fi\n\
+               prev=\"$a\"\n\
+             done\n\
+             printf 'compiled-with-forge-1.100.1' > \"$out_dir/libdemo.rlib\"\n\
+             printf '%s/libdemo.rlib: src/lib.rs\\n' \"$out_dir\" > \"$out_dir/demo.d\"\n\
+             echo \"rustc bootstrap=${{RUSTC_BOOTSTRAP:-unset}} $*\"",
+            runs_log.display()
+        ),
+    );
+    script(
+        &dir.join("bin/cargo"),
+        "if [ \"$1\" = -vV ]; then echo 'cargo 1.100.1'; exit 0; fi\n\
+         mkdir -p \"$PWD/target/debug/deps\"\n\
+         printf 'Signature: 8a477f597d28d172789f06886806bc55\\n' > \"$PWD/target/CACHEDIR.TAG\"\n\
+         exec \"$RUSTC_WRAPPER\" \"$RUSTC\" --crate-name demo --edition=2021 src/lib.rs --crate-type lib --emit=dep-info,link -C metadata=0 --out-dir \"$PWD/target/debug/deps\"",
+    );
+    fs::create_dir_all(dir.join("lib")).unwrap();
+    fs::write(dir.join("lib").join(format!("librustc_driver-{stable_driver}.{DLL}")), "").unwrap();
+
+    let out = f.forge(&["setup", "--backend", stable_plugin.to_str().unwrap()], &[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let installed = f.home().join("backend").join(PLUGIN);
+
+    // First build (default store enabled): compiles with RUSTC_BOOTSTRAP=1 + Forge backend and stores the unit.
+    let first = f.forge(&["build"], &[]);
+    assert_eq!(first.code, 0, "{}{}", first.stdout, first.stderr);
+    assert!(warnings(&first).is_empty(), "{}", first.stderr);
+    assert!(
+        first.stdout.contains("rustc bootstrap=1 --crate-name demo ")
+            && first.stdout.contains(&format!("-Zcodegen-backend={}", installed.display())),
+        "{}",
+        first.stdout
+    );
+    assert!(first.stderr.contains("0 units from the store, 1 compiled (1 added to the store)"), "{}", first.stderr);
+    assert_eq!(fs::read_to_string(&runs_log).unwrap().lines().count(), 1);
+    let artifact = f.0.join("project/target/debug/deps/libdemo.rlib");
+    assert_eq!(fs::read_to_string(&artifact).unwrap(), "compiled-with-forge-1.100.1");
+
+    // Clear target outputs and build again: store hit skips spawning rustc and restores outputs.
+    fs::remove_dir_all(f.0.join("project/target/debug/deps")).unwrap();
+    let second = f.forge(&["build"], &[]);
+    assert_eq!(second.code, 0, "{}{}", second.stdout, second.stderr);
+    assert!(warnings(&second).is_empty(), "{}", second.stderr);
+    assert_eq!(fs::read_to_string(&runs_log).unwrap().lines().count(), 1, "store hit must not spawn rustc again");
+    assert!(second.stderr.contains("1 unit from the store") && second.stderr.contains("0 compiled (0 added to the store)"), "{}", second.stderr);
+    assert_eq!(fs::read_to_string(&artifact).unwrap(), "compiled-with-forge-1.100.1");
+}
+
+/// An unmarked top-level plugin built for another rustc is never silently
+/// overwritten by `forge setup --backend <other>`: the new plugin goes into
+/// its per-toolchain subdirectory instead.
+#[test]
+fn setup_preserves_unmarked_top_plugin_for_another_rustc() {
+    let f = Fixture::new("unmarked-top");
+    let stable_driver = "1122334455667788";
+    let stable_bytes = format!("\0@rpath/librustc_driver-{stable_driver}.{DLL}\0");
+    let backend_dir = f.home().join("backend");
+    fs::create_dir_all(&backend_dir).unwrap();
+    fs::set_permissions(&backend_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let top = backend_dir.join(PLUGIN);
+    fs::write(&top, &stable_bytes).unwrap();
+    // Explicitly NO `.rustc-version` marker beside `top`.
+    assert!(!f.marker().exists());
+
+    // Installing the nightly plugin must keep the unmarked stable plugin at `top`
+    // and place the nightly plugin in `backend/nightly-2026-11-13/<PLUGIN>`.
+    let out = f.setup();
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(fs::read_to_string(&top).unwrap(), stable_bytes);
+    let nightly_slot = backend_dir.join(PINNED).join(PLUGIN);
+    assert!(nightly_slot.is_file());
+    assert!(nightly_slot.with_extension("rustc-version").is_file());
+}
+
+/// `RUSTC_BOOTSTRAP=-1` forces even a nightly rustc to reject `-Z` flags.
+/// Both the front-end and `wrapper.rs` detect it and fall back cleanly to LLVM
+/// without passing `-Zcodegen-backend` or `-Zthreads`.
+#[test]
+fn rustc_bootstrap_minus_one_falls_back_cleanly_to_llvm() {
+    let f = Fixture::new("bootstrap-disabled");
+    f.setup();
+    // 1. Set in the caller's environment on nightly.
+    let out = f.forge(&["build", "--no-store"], &[("RUSTC_BOOTSTRAP", "-1")]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(warnings(&out).is_empty(), "{}", out.stderr);
+    assert!(out.stderr.contains("RUSTC_BOOTSTRAP=-1 disables -Zcodegen-backend"), "{}", out.stderr);
+    assert!(!out.stdout.contains("-Zcodegen-backend="), "{}", out.stdout);
+    assert!(!out.stdout.contains("-Zthreads="), "{}", out.stdout);
+
+    // 2. Injected only when Cargo spawns RUSTC_WRAPPER (e.g. `.cargo/config.toml` [env]):
+    // wrapper.rs itself must detect RUSTC_BOOTSTRAP=-1 and strip `-Z` flags.
+    let cargo = f.toolchain_dir(PINNED).join("bin/cargo");
+    script(
+        &cargo,
+        "if [ \"$1\" = -vV ]; then echo 'cargo 1.102.0-nightly'; exit 0; fi\n\
+         export RUSTC_BOOTSTRAP=-1\n\
+         exec \"$RUSTC_WRAPPER\" \"$RUSTC\" --crate-name demo --edition=2021 src/lib.rs --crate-type lib --emit=link -C metadata=0 --out-dir \"$PWD/target\"",
+    );
+    let out = f.forge(&["build", "--no-store"], &[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(warnings(&out).is_empty(), "{}", out.stderr);
+    assert!(!out.stdout.contains("-Zcodegen-backend="), "{}", out.stdout);
+    assert!(!out.stdout.contains("-Zthreads="), "{}", out.stdout);
+}

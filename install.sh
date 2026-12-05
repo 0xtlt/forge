@@ -124,6 +124,9 @@ The download is corrupt or has been tampered with. Nothing was installed."
     mkdir "$STAGE/unpacked"
     tar -xzf "$STAGE/$ASSET" -C "$STAGE/unpacked" || die "could not unpack $ASSET"
     PLUGIN="librustc_codegen_forge.$EXT"
+    for d in bin backend; do
+        [ -d "$STAGE/unpacked/$d" ] && [ ! -L "$STAGE/unpacked/$d" ] || die "$ASSET has an invalid $d directory"
+    done
     for f in bin/forge "backend/$PLUGIN"; do
         [ -f "$STAGE/unpacked/$f" ] && [ ! -L "$STAGE/unpacked/$f" ] || die "$ASSET has no $f"
     done
@@ -136,13 +139,16 @@ The download is corrupt or has been tampered with. Nothing was installed."
     mkdir -p "$FORGE_HOME/bin" "$FORGE_HOME/backend"
     for extra in "$STAGE"/unpacked/backend/*/"$PLUGIN"; do
         [ -e "$extra" ] || continue
+        extra_dir=$(dirname "$extra")
+        [ -d "$extra_dir" ] && [ ! -L "$extra_dir" ] || die "$ASSET has an invalid backend directory: $extra_dir"
         [ -f "$extra" ] && [ ! -L "$extra" ] || die "$ASSET has an invalid backend file: $extra"
-        sub=$(basename "$(dirname "$extra")")
+        sub=$(basename "$extra_dir")
         case "$sub" in
             *[!A-Za-z0-9._+-]*|-*|.*) die "$ASSET has an invalid backend directory: $sub" ;;
         esac
         chmod 644 "$extra"
         mkdir -p "$FORGE_HOME/backend/$sub"
+        [ ! -L "$FORGE_HOME/backend/$sub" ] || die "refusing to install into symlinked directory: $FORGE_HOME/backend/$sub"
         mv -f "$extra" "$FORGE_HOME/backend/$sub/$PLUGIN"
     done
     mv -f "$STAGE/unpacked/backend/$PLUGIN" "$FORGE_HOME/backend/$PLUGIN"
@@ -173,6 +179,7 @@ The download is corrupt or has been tampered with. Nothing was installed."
 
     umask 022
     export FORGE_HOME
+    unset FORGE_BACKEND
     "$FORGE_HOME/bin/forge" setup \
         || die "forge setup failed; run \`$FORGE_HOME/bin/forge doctor\` for details"
 

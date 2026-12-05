@@ -337,11 +337,13 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
     if !status.success() {
         return Err(format!("tar could not unpack {asset}"));
     }
+    regular_dir(&unpacked.join("bin"))?;
+    let unpacked_backend = regular_dir(&unpacked.join("backend"))?;
     let new_bin = regular_file(&unpacked.join("bin").join("forge"))?;
-    let new_backend = regular_file(&unpacked.join("backend").join(PLUGIN))?;
+    let new_backend = regular_file(&unpacked_backend.join(PLUGIN))?;
     // Additional per-toolchain plugins packaged under `backend/<toolchain>/<PLUGIN>`.
     let mut extra_backends: Vec<(String, PathBuf)> = Vec::new();
-    if let Ok(rd) = fs::read_dir(unpacked.join("backend")) {
+    if let Ok(rd) = fs::read_dir(&unpacked_backend) {
         let mut entries: Vec<_> = rd.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
@@ -393,27 +395,33 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
     let backend_dir = home.join("backend");
     for dir in [&bin_dir, &backend_dir] {
         store::create_private_dir_all(dir).map_err(|e| io(dir, e))?;
+        reject_symlink(dir)?;
     }
     let installed_bin = bin_dir.join("forge");
     let installed_backend = backend_dir.join(PLUGIN);
-    // Each rename replaces one file in one step: a build that runs now
-    // loads the old file or the new one, never half of one.
+    // Prepare every destination directory before replacing any file so a
+    // failure leaves the existing installation untouched.
+    let mut swaps: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(extra_backends.len() + 3);
     for (sub, from) in &extra_backends {
         let sub_dir = backend_dir.join(sub);
         store::create_private_dir_all(&sub_dir).map_err(|e| io(&sub_dir, e))?;
-        let to = sub_dir.join(PLUGIN);
-        fs::rename(from, &to).map_err(|e| io(&to, e))?;
+        reject_symlink(&sub_dir)?;
+        swaps.push((from.clone(), sub_dir.join(PLUGIN)));
     }
-    for (from, to) in [(&new_backend, &installed_backend), (&new_bin, &installed_bin)] {
-        fs::rename(from, to).map_err(|e| io(to, e))?;
-    }
+    swaps.push((new_backend, installed_backend));
+    swaps.push((new_bin, installed_bin.clone()));
     if manifest.is_file() {
-        let _ = fs::rename(&manifest, home.join("manifest.json"));
+        swaps.push((manifest, home.join("manifest.json")));
     }
+    // Each rename replaces one file in one step: a build that runs now
+    // loads the old file or the new one, never half of one. If a later rename
+    // fails, roll back earlier swaps from the same-filesystem backup.
+    replace_files_atomically(stage.path(), &swaps)?;
     drop(stage);
 
     let status = Command::new(&installed_bin)
         .env("FORGE_HOME", &home)
+        .env_remove("FORGE_BACKEND")
         .arg("setup")
         .status()
         .map_err(|e| format!("{}: {e}", installed_bin.display()))?;
@@ -421,6 +429,58 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
         return Err(format!("`{} setup` failed after the update", installed_bin.display()));
     }
     println!("forge {tag} installed in {}", home.display());
+    Ok(())
+}
+
+fn regular_dir(p: &Path) -> Result<PathBuf, String> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_dir() => Ok(p.to_path_buf()),
+        Ok(_) => Err(format!("{} in the archive is not a directory", p.display())),
+        Err(_) => Err(format!("the archive has no {} directory", p.file_name().and_then(|n| n.to_str()).unwrap_or("?"))),
+    }
+}
+
+fn reject_symlink(p: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("refusing to install into symlinked directory {}", p.display()));
+    }
+    Ok(())
+}
+
+/// Replaces each destination file in `swaps` via `fs::rename` (same-filesystem
+/// atomic swap). Existing destinations are hard-linked into `stage_dir/backup`
+/// first so that if any swap fails, every earlier swap is rolled back cleanly.
+fn replace_files_atomically(stage_dir: &Path, swaps: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let io = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let backup_dir = stage_dir.join("backup");
+    store::create_private_dir_all(&backup_dir).map_err(|e| io(&backup_dir, e))?;
+    let mut completed: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(swaps.len());
+    for (idx, (from, to)) in swaps.iter().enumerate() {
+        let backup = match fs::symlink_metadata(to) {
+            Ok(md) if md.file_type().is_file() => {
+                let dst = backup_dir.join(format!("old-{idx}"));
+                fs::hard_link(to, &dst)
+                    .or_else(|_| fs::copy(to, &dst).map(|_| ()))
+                    .map_err(|e| io(&dst, e))?;
+                Some(dst)
+            }
+            _ => None,
+        };
+        if let Err(e) = fs::rename(from, to) {
+            for (prev_to, prev_backup) in completed.into_iter().rev() {
+                match prev_backup {
+                    Some(b) => {
+                        let _ = fs::rename(&b, &prev_to);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&prev_to);
+                    }
+                }
+            }
+            return Err(io(to, e));
+        }
+        completed.push((to.clone(), backup));
+    }
     Ok(())
 }
 
@@ -541,5 +601,50 @@ mod tests {
         assert!(up_to_date(&cur, &Request::Nightly, NIGHTLY, Some("abc")));
         assert!(!up_to_date(&cur, &Request::Nightly, NIGHTLY, Some("def")));
         assert!(!up_to_date(&cur, &Request::Nightly, NIGHTLY, None));
+    }
+
+    #[test]
+    fn atomic_swap_replaces_and_rolls_back_on_failure() {
+        let root = store::test_dir("self-update-atomic");
+        let stage = root.join("stage");
+        let dest = root.join("dest");
+        fs::create_dir_all(stage.join("new")).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        let existing = dest.join("existing");
+        let brand_new = dest.join("brand-new");
+        let blocked = dest.join("blocked");
+        fs::write(&existing, "old-existing").unwrap();
+        // A non-empty directory cannot be replaced by renaming a file over it.
+        fs::create_dir_all(&blocked).unwrap();
+        fs::write(blocked.join("keep"), "stay").unwrap();
+
+        let s1 = stage.join("new/1");
+        let s2 = stage.join("new/2");
+        let s3 = stage.join("new/3");
+        fs::write(&s1, "new-existing").unwrap();
+        fs::write(&s2, "new-file").unwrap();
+        fs::write(&s3, "wont-land").unwrap();
+
+        let err = replace_files_atomically(
+            &stage,
+            &[(s1, existing.clone()), (s2, brand_new.clone()), (s3, blocked.clone())],
+        );
+        assert!(err.is_err());
+        // Earlier swaps were rolled back: existing restored, newly created removed.
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "old-existing");
+        assert!(!brand_new.exists());
+        assert!(blocked.is_dir());
+
+        // Happy path: all files land cleanly.
+        let ok1 = stage.join("new/ok1");
+        let ok2 = stage.join("new/ok2");
+        fs::write(&ok1, "v2-existing").unwrap();
+        fs::write(&ok2, "v2-brand-new").unwrap();
+        replace_files_atomically(&stage, &[(ok1, existing.clone()), (ok2, brand_new.clone())]).unwrap();
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "v2-existing");
+        assert_eq!(fs::read_to_string(&brand_new).unwrap(), "v2-brand-new");
+
+        let _ = fs::remove_dir_all(root);
     }
 }

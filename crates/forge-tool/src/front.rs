@@ -1573,7 +1573,7 @@ fn query_config(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace, key: &st
     let start = start.as_deref();
     let mut query = Command::new(&tc.cargo);
     query.current_dir(start.unwrap_or(Path::new("/"))).env("CARGO_HOME", cargo_home);
-    if !tc.nightly() {
+    if !tc.nightly() || crate::wrapper::rustc_bootstrap_disabled() {
         query.env("RUSTC_BOOTSTRAP", "1");
     }
     for flag in &opts.unstable {
@@ -1644,6 +1644,9 @@ pub(crate) fn host_mismatch(host: &str) -> Option<String> {
 fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathBuf, Vec<String>), Llvm> {
     if args.llvm {
         return Err(Llvm::Expected("--llvm".into()));
+    }
+    if crate::wrapper::rustc_bootstrap_disabled() {
+        return Err(Llvm::Expected("RUSTC_BOOTSTRAP=-1 disables -Zcodegen-backend".into()));
     }
     match kind {
         Kind::Codegen | Kind::Tests => {}
@@ -2401,14 +2404,16 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 match doctest_flags(var("CARGO_ENCODED_RUSTDOCFLAGS").as_deref(), var("RUSTDOCFLAGS").as_deref(), in_config, &plugin.to_string_lossy()) {
                     Some((flags, added_backend)) => {
                         let mut forward_flags = true;
+                        if added_backend && rustdoc.is_file() {
+                            cmd.env("__FORGE_RUSTDOC_BACKEND_FLAG", format!("-Zcodegen-backend={}", plugin.display()));
+                        }
                         if added_backend && (wasm_target || (msvc_target && !parsed.unwind)) {
                             // LLVM doc tests need the native objects even
                             // when some libraries were built with panic=abort.
                             cmd.env("FORGE_LAZY_LIBS", "0");
                             if rustdoc.is_file() && let Ok(exe) = std::env::current_exe() {
                                 cmd.env("RUSTDOC", exe)
-                                    .env("__FORGE_RUSTDOC", &rustdoc)
-                                    .env("__FORGE_RUSTDOC_BACKEND_FLAG", format!("-Zcodegen-backend={}", plugin.display()));
+                                    .env("__FORGE_RUSTDOC", &rustdoc);
                             } else {
                                 note("cannot wrap rustdoc: doc tests are compiled with LLVM");
                                 forward_flags = false;
@@ -2484,8 +2489,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // only `max` has 4 (see `power.rs`). rustc takes the extra threads from
     // its jobserver, so the machine is not oversubscribed.
     let asked = std::env::var("FORGE_THREADS").is_ok_and(|v| !v.is_empty());
+    let allow_nightly_flags = tc.nightly() && !crate::wrapper::rustc_bootstrap_disabled();
     for (name, threads) in [("__FORGE_THREADS", budget.threads), ("__FORGE_LLVM_THREADS", budget.llvm_threads)] {
-        match frontend_threads(threads, asked, broken).filter(|_| tc.nightly()) {
+        match frontend_threads(threads, asked, broken).filter(|_| allow_nightly_flags) {
             Some(threads) => cmd.env(name, threads.to_string()),
             None => cmd.env_remove(name),
         };
@@ -2886,7 +2892,7 @@ fn plugin_dest(backend_dir: &Path, source: &Path, tc: &Toolchain) -> PathBuf {
     }
     let top = backend_dir.join(PLUGIN);
     let top_is_other = top.is_file()
-        && Marker::read(&top).is_some_and(|m| !m.built_for(tc))
+        && !Marker::read(&top).is_some_and(|m| m.built_for(tc))
         && plugin_driver(&top).is_some_and(|d| !tc.has_driver(&d));
     if !top_is_other {
         return top;
