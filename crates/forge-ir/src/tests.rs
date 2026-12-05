@@ -546,3 +546,14 @@ fn stack_protector_mode_roundtrips_through_text_and_wire() {
     }
     assert!(parse_module("func @f() export {\n  stack_protector sometimes\nblock0:\n  return\n}\n").is_err());
 }
+
+#[test]
+fn win64_call_conv_round_trips_through_text_and_wire() {
+    let mut sig = Signature::new(&[Type::I64], &[Type::I32]);
+    sig.call_conv = CallConv::Win64;
+    assert!(crate::print::sig_to_string(&sig).contains("win64cc"));
+    let mut bytes = Vec::new();
+    crate::wire::write_signature(&mut crate::wire::Writer::new(&mut bytes), &sig);
+    let got = crate::wire::read_signature(&mut crate::wire::Reader::new(&bytes)).unwrap();
+    assert_eq!(got, sig);
+}

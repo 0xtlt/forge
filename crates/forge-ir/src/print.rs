@@ -57,6 +57,7 @@ fn write_sig(s: &mut String, sig: &Signature) {
         CallConv::Fast => s.push_str(" fastcc"),
         CallConv::Cold => s.push_str(" coldcc"),
         CallConv::SysV64 => s.push_str(" sysv64"),
+        CallConv::Win64 => s.push_str(" win64cc"),
     }
 }
 
