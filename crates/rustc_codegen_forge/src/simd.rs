@@ -2822,6 +2822,53 @@ fn codegen_x86_intrinsic_call<'tcx>(
             }
             finish_dest(fx, d);
         }
+        // r[i] = sat_i16(ua[2i] * sb[2i] + ua[2i+1] * sb[2i+1]): unsigned bytes
+        // of the first operand times signed bytes of the second.
+        "pmadd.ub.sw" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let rl = lanes(fx, ret.layout().ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            let (min, max) = (fx.bcx.iconst(Type::I32, -32768), fx.bcx.iconst(Type::I32, 32767));
+            for i in 0..rl.count {
+                let mut sum = fx.bcx.iconst(Type::I32, 0);
+                for j in [2 * i, 2 * i + 1] {
+                    let a = read_lane(fx, px, &l, j);
+                    let b = read_lane(fx, py, &l, j);
+                    let wa = fx.bcx.int_cast(a, Type::I32, false);
+                    let wb = fx.bcx.int_cast(b, Type::I32, true);
+                    let p = fx.bcx.imul(wa, wb);
+                    sum = fx.bcx.iadd(sum, p);
+                }
+                let sum = fx.bcx.binary(BinaryOp::Smax, sum, min);
+                let sum = fx.bcx.binary(BinaryOp::Smin, sum, max);
+                let v = fx.bcx.int_cast(sum, rl.ty, false);
+                write_lane(fx, d.ptr, &rl, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        // r[i] = ((a[i] * b[i] >> 14) + 1) >> 1: the rounded high half.
+        "pmul.hr.sw" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            let (fourteen, one) = (fx.bcx.iconst(Type::I32, 14), fx.bcx.iconst(Type::I32, 1));
+            for i in 0..l.count {
+                let a = read_lane(fx, px, &l, i);
+                let b = read_lane(fx, py, &l, i);
+                let wa = fx.bcx.int_cast(a, Type::I32, true);
+                let wb = fx.bcx.int_cast(b, Type::I32, true);
+                let p = fx.bcx.imul(wa, wb);
+                let p = fx.bcx.sshr(p, fourteen);
+                let p = fx.bcx.iadd_imm(p, 1);
+                let p = fx.bcx.sshr(p, one);
+                let v = fx.bcx.int_cast(p, l.ty, false);
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
         // Sum of absolute differences of each group of 8 bytes (-> u64 lanes).
         "psad.bw" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
