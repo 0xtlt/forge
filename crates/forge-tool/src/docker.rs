@@ -2269,7 +2269,7 @@ mod tests {
         let ctx = d.0.to_str().unwrap().to_string();
         let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let args = docker_build_args(&s(&["-t", "me/app:1", "--platform=linux/arm64", "--forge-src", "../forge", &ctx, "--", "--no-cache", "--build-arg", "X=1"]), |_| unreachable!()).unwrap();
-        let file = format!("{ctx}/Dockerfile");
+        let file = d.0.join("Dockerfile").display().to_string();
         let expected = ["build", "--file", &file, "--tag", "me/app:1", "--platform", "linux/arm64", "--build-context", "forge-src=../forge", "--no-cache", "--build-arg", "X=1", &ctx];
         assert_eq!(args, s(&expected));
         let args = docker_build_args(&s(&[&ctx]), |_| "x:latest".into()).unwrap();

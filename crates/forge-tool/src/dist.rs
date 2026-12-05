@@ -2056,8 +2056,9 @@ mod tests {
         assert_eq!(json["targets"][0]["format"], "none");
         assert_eq!(json["targets"][0]["build"][0], "forge");
         assert_eq!(json["targets"][1]["artifacts"][0]["name"], "demo-9.9-x86_64-pc-windows-gnu.exe");
-        assert_eq!(json["targets"][1]["artifacts"][0]["path"], "/work/out/demo-9.9-x86_64-pc-windows-gnu.exe");
-        assert_eq!(json["checksums"], "/work/out/SHA256SUMS");
+        let out = |name: &str| asked.out_dir.join(name).display().to_string();
+        assert_eq!(json["targets"][1]["artifacts"][0]["path"], out("demo-9.9-x86_64-pc-windows-gnu.exe"));
+        assert_eq!(json["checksums"], out("SHA256SUMS"));
         let text = configured.text();
         assert!(text.contains("plan for demo 0.3.1 (profile release); nothing is compiled"), "{text}");
         assert!(text.contains("1. aarch64-apple-darwin (all-desktop): Forge backend"), "{text}");
@@ -2078,9 +2079,12 @@ mod tests {
         let pkg = dir.join("pkg");
         fs::create_dir_all(pkg.join("docs/deep")).unwrap();
         fs::write(dir.join("secret.txt"), "outside").unwrap();
-        for file in ["README.md", "CHANGELOG.md", "docs/GUIDE.md", "docs/README.md", "docs/deep/demo", "docs/Demo-Admin", "docs/back\\slash"] {
+        for file in ["README.md", "CHANGELOG.md", "docs/GUIDE.md", "docs/README.md", "docs/deep/demo", "docs/Demo-Admin"] {
             fs::write(pkg.join(file), file).unwrap();
         }
+        // Windows has no file whose name holds a backslash.
+        #[cfg(unix)]
+        fs::write(pkg.join("docs/back\\slash"), "x").unwrap();
         let mut project = project(&pkg);
         let mut with = |include: &[&str], opts: &[&str]| {
             project.config.include = strings(include);
@@ -2108,6 +2112,7 @@ mod tests {
         assert!(with(&["missing.md"], &[]).unwrap_err().contains("include `missing.md`: no such file in"));
         assert!(with(&["docs"], &[]).unwrap_err().contains("include `docs`: no such file in"));
         // A name with the separator of another system.
+        #[cfg(unix)]
         assert!(with(&["docs/back\\slash"], &[]).unwrap_err().contains("cannot be the name of a file in an archive"));
 
         #[cfg(unix)]
@@ -2572,7 +2577,9 @@ mod tests {
         // Another artifact leaves it alone.
         publish(&dir, &[Packed { name: "b.zip".into(), data: b"b".to_vec(), executable: false }], false).unwrap();
         assert_eq!(sidecar(), Some(format!("{}  a.tar.gz\n", sha256::hex_of(b"three"))));
-        assert_eq!(dir_names(&dir), ["SHA256SUMS", "a.tar.gz", "a.tar.gz.sha256", "b.zip"]);
+        // Windows keeps the (empty) lock file: see `OutLock`'s `Drop`.
+        let names: Vec<String> = dir_names(&dir).into_iter().filter(|n| cfg!(unix) || n != ".SHA256SUMS.lock").collect();
+        assert_eq!(names, ["SHA256SUMS", "a.tar.gz", "a.tar.gz.sha256", "b.zip"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
