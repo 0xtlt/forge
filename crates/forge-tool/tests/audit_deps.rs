@@ -328,6 +328,26 @@ fn audit_writes_valid_sboms() {
     assert_eq!(out.code, 2);
 }
 
+#[test]
+fn sboms_describe_the_root_version_when_a_dependency_has_its_name() {
+    let f = Fixture::new("sbom-root-version");
+    f.write("proj/Cargo.toml", "[package]\nname='app'\nversion.workspace=true\n\
+        [dependencies]\nold={package='app',path='old'}\n[workspace]\nexclude=['old']\n[workspace.package]\nversion='2.0.0'\n");
+    f.write("proj/src/lib.rs", "");
+    f.write("proj/old/Cargo.toml", "[package]\nname='app'\nversion='1.0.0'\n");
+    f.write("proj/old/src/lib.rs", "");
+    f.write("proj/Cargo.lock", "version=4\n[[package]]\nname='app'\nversion='1.0.0'\n\n[[package]]\nname='app'\nversion='2.0.0'\ndependencies=['app 1.0.0']\n");
+
+    let bom = json(&f.forge("proj", &["audit", "--sbom", "cyclonedx"], &[]));
+    assert_eq!(bom["metadata"]["component"]["version"], "2.0.0");
+    assert_eq!(bom["components"][0]["version"], "1.0.0");
+    let doc = json(&f.forge("proj", &["audit", "--sbom", "spdx"], &[]));
+    let root = doc["packages"].as_array().unwrap().iter().find(|p| p["versionInfo"] == "2.0.0").unwrap();
+    let described: Vec<_> = doc["relationships"].as_array().unwrap().iter()
+        .filter(|r| r["relationshipType"] == "DESCRIBES").map(|r| &r["relatedSpdxElement"]).collect();
+    assert_eq!(described, [&root["SPDXID"]]);
+}
+
 // ---------------------------------------------------------------- unused
 
 fn unused_fixture(name: &str) -> Fixture {

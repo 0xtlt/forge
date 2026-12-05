@@ -239,6 +239,16 @@ impl Lockfile {
         }
         vec![i]
     }
+
+    /// The local package of this name, using the manifest's version when
+    /// several path packages share it.
+    pub fn local_package(&self, name: &str, version: Option<&str>) -> Option<usize> {
+        let local: Vec<usize> = self.packages.iter().enumerate().filter(|(_, p)| p.source.is_none() && p.name == name).map(|(i, _)| i).collect();
+        match local.as_slice() {
+            [i] => Some(*i),
+            _ => local.into_iter().find(|&i| version == Some(self.packages[i].version.as_str())),
+        }
+    }
 }
 
 // ---------------------------------------------------------------- advisories
@@ -829,18 +839,18 @@ pub enum SbomFormat {
 }
 
 /// The workspace members first (the root package leading), then the rest.
-fn sbom_order(lock: &Lockfile, root_name: Option<&str>) -> Vec<usize> {
+fn sbom_order(lock: &Lockfile, root: Option<usize>) -> Vec<usize> {
     let mut order: Vec<usize> = (0..lock.packages.len()).collect();
     order.sort_by_key(|&i| {
         let p = &lock.packages[i];
-        (Some(p.name.as_str()) != root_name || p.source.is_some(), p.source.is_some(), p.name.clone(), Version::parse(&p.version))
+        (Some(i) != root, p.source.is_some(), p.name.clone(), Version::parse(&p.version))
     });
     order
 }
 
-pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMap<PackageKey, PackageMeta>, root_name: Option<&str>) -> Value {
+pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMap<PackageKey, PackageMeta>, root: Option<usize>) -> Value {
     let edges = lock.edges();
-    let order = sbom_order(lock, root_name);
+    let order = sbom_order(lock, root);
     // Unique references: two packages may share name and version.
     let mut refs = vec![String::new(); lock.packages.len()];
     let mut used = HashSet::new();
@@ -857,7 +867,6 @@ pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMa
     let meta = |i: usize| metas.get(&package_key(&lock.packages[i]));
     let uuid = content_uuid(lock_text.as_bytes());
     let tool_version = env!("CARGO_PKG_VERSION");
-    let root = root_name.and_then(|n| order.iter().copied().find(|&i| lock.packages[i].name == n && lock.packages[i].source.is_none()));
     match format {
         SbomFormat::CycloneDx => {
             let component = |i: usize, kind: &str| {
@@ -1093,14 +1102,11 @@ fn audit(o: &Opts) -> Result<i32, String> {
     let lock_text = fs::read_to_string(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
     let lock = parse_lockfile(&lock_text).map_err(|e| format!("{}: {e}", lock_path.display()))?;
     let root = lock_path.parent().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p }).unwrap_or(Path::new(".")).to_path_buf();
-    let root_name = fs::read_to_string(root.join("Cargo.toml"))
-        .ok()
-        .and_then(|t| toml_edit::Document::parse(t).ok())
-        .and_then(|d| d.get("package")?.get("name")?.as_str().map(str::to_string));
     let metas = if o.licenses || o.sbom.is_some() { package_metas(&lock, &root) } else { HashMap::new() };
 
     if let Some(format) = o.sbom {
-        let doc = sbom(format, &lock, &lock_text, &metas, root_name.as_deref());
+        let root_package = package_meta(&root).and_then(|(name, version, _)| lock.local_package(&name, version.as_deref()));
+        let doc = sbom(format, &lock, &lock_text, &metas, root_package);
         let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
         match &o.sbom_out {
             Some(out) => {
@@ -1566,7 +1572,7 @@ A bug in `insert_many` ...
     #[test]
     fn cyclonedx_sbom_is_complete() {
         let l = parse_lockfile(LOCK_V4).unwrap();
-        let b = sbom(SbomFormat::CycloneDx, &l, LOCK_V4, &metas(), Some("app"));
+        let b = sbom(SbomFormat::CycloneDx, &l, LOCK_V4, &metas(), Some(0));
         assert_eq!(b["bomFormat"], "CycloneDX");
         assert_eq!(b["specVersion"], "1.5");
         let serial = b["serialNumber"].as_str().unwrap();
@@ -1589,13 +1595,13 @@ A bug in `insert_many` ...
         let refs: HashSet<&str> = comps.iter().chain([&b["metadata"]["component"]]).map(|c| c["bom-ref"].as_str().unwrap()).collect();
         assert!(deps.iter().all(|d| refs.contains(d["ref"].as_str().unwrap()) && d["dependsOn"].as_array().unwrap().iter().all(|r| refs.contains(r.as_str().unwrap()))));
         // Same lock file, same serial number.
-        assert_eq!(sbom(SbomFormat::CycloneDx, &l, LOCK_V4, &metas(), Some("app"))["serialNumber"], b["serialNumber"]);
+        assert_eq!(sbom(SbomFormat::CycloneDx, &l, LOCK_V4, &metas(), Some(0))["serialNumber"], b["serialNumber"]);
     }
 
     #[test]
     fn spdx_sbom_is_complete() {
         let l = parse_lockfile(LOCK_V4).unwrap();
-        let d = sbom(SbomFormat::Spdx, &l, LOCK_V4, &metas(), Some("app"));
+        let d = sbom(SbomFormat::Spdx, &l, LOCK_V4, &metas(), Some(0));
         assert_eq!(d["spdxVersion"], "SPDX-2.3");
         assert_eq!(d["dataLicense"], "CC0-1.0");
         assert_eq!(d["SPDXID"], "SPDXRef-DOCUMENT");

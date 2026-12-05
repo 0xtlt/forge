@@ -1065,16 +1065,6 @@ pub fn classify(name: &str, project: Option<Version>, req: &VersionReq, releases
     Outdated { name: name.to_string(), project, compat, latest }
 }
 
-/// The lock file entry of a workspace member: a path package of that
-/// name (and version, when two share the name).
-fn lock_owner(lock: &Lockfile, pkg: &Package) -> Option<usize> {
-    let local: Vec<usize> = lock.packages.iter().enumerate().filter(|(_, p)| p.source.is_none() && p.name == pkg.name).map(|(i, _)| i).collect();
-    match local.as_slice() {
-        [i] => Some(*i),
-        _ => local.into_iter().find(|&i| pkg.version.as_deref() == Some(lock.packages[i].version.as_str())),
-    }
-}
-
 /// The locked version of a dependency: the crates.io package of that name
 /// among the owning member's `dependencies` edges in `Cargo.lock`. When the
 /// member depends on several versions (renamed aliases, target or build
@@ -1200,7 +1190,7 @@ fn outdated(o: &OutdatedOpts) -> Result<i32, String> {
     let lock_edges = lock.as_ref().map(|l| l.edges()).unwrap_or_default();
     let mut rows = Vec::new();
     for p in &packages {
-        let owner = lock.as_ref().and_then(|l| lock_owner(l, p));
+        let owner = lock.as_ref().and_then(|l| l.local_package(&p.name, p.version.as_deref()));
         // Only exact repeats go: renamed aliases and target tables keep their row.
         let mut seen = HashSet::new();
         for d in p.deps.iter().filter(|d| d.source == Source::Registry) {
