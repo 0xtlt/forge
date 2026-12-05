@@ -131,12 +131,14 @@ fn record_unit_to(path: &Path, krate: &str, target: &str, types: &str, start: u6
 }
 
 /// A C/C++ object of a build script: compiled, or from the cache.
+#[cfg(unix)]
 pub fn record_native(file: &str, start: u64, hit: bool) {
     if let Some(path) = log_path() {
         record_native_to(path, file, start, hit);
     }
 }
 
+#[cfg(any(unix, test))]
 fn record_native_to(path: &Path, file: &str, start: u64, hit: bool) {
     append_to(path, &["native", file, &start.to_string(), &now_us().to_string(), if hit { "hit" } else { "miss" }]);
 }

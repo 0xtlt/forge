@@ -1098,12 +1098,12 @@ fn write_atomic(path: &Path, data: &[u8], executable: bool) -> Result<(), String
             }
             Err(e) => return Err(err(e)),
         };
-        let mut written = file.write_all(data);
+        let written = file.write_all(data);
         #[cfg(unix)]
-        if executable && written.is_ok() {
+        let written = written.and_then(|()| {
             use std::os::unix::fs::PermissionsExt;
-            written = file.set_permissions(fs::Permissions::from_mode(0o755));
-        }
+            if executable { file.set_permissions(fs::Permissions::from_mode(0o755)) } else { Ok(()) }
+        });
         #[cfg(not(unix))]
         let _ = executable;
         drop(file);
@@ -1122,6 +1122,8 @@ fn write_atomic(path: &Path, data: &[u8], executable: bool) -> Result<(), String
 #[derive(Debug)]
 struct OutLock {
     file: fs::File,
+    /// Only Unix removes the file on drop.
+    #[cfg(unix)]
     path: PathBuf,
 }
 
@@ -1151,7 +1153,11 @@ impl OutLock {
                     continue;
                 }
             }
-            return Ok(OutLock { file, path });
+            return Ok(OutLock {
+                file,
+                #[cfg(unix)]
+                path,
+            });
         }
     }
 }
