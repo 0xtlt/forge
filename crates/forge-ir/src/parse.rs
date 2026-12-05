@@ -655,6 +655,10 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             let addend = p.offset()?;
             relocs.push(DataReloc { offset, target, addend });
         }
+        if p.eat_ident("section") {
+            let s = p.string()?;
+            m.decls.datas[id.index()].section = Some(s);
+        }
         if !p.at_eol() {
             return p.err("unexpected token after data contents");
         }

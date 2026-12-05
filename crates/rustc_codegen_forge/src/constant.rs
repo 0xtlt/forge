@@ -320,6 +320,13 @@ pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definiti
         tcx.dcx().fatal(format!("`{symbol_name}` declared as both a static and a function"));
     }
     let id = mcx.module.declare_data(symbol_name, linkage, kind);
+    if definition
+        && !tls
+        && !kind.is_macho_initializer()
+        && let Some(section) = attrs.link_section
+    {
+        mcx.module.decls.datas[id.index()].section = Some(section.as_str().to_string());
+    }
     mcx.statics.insert(def_id, (id, definition));
     id
 }

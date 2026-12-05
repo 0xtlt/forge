@@ -251,6 +251,7 @@ pub(crate) fn write(
     // A packed allocation can use its section symbol plus its byte offset.
     let mut section_addends = vec![0i64; decls.datas.len()];
     let mut data_place: Vec<Option<(SectionId, u64)>> = vec![None; decls.datas.len()];
+    let mut named_secs: rustc_hash::FxHashMap<&str, SectionId> = Default::default();
     for (i, d) in decls.datas.iter().enumerate() {
         if d.linkage == Linkage::Import {
             continue;
@@ -262,6 +263,32 @@ pub(crate) fn write(
         }
         let tls = d.kind == DataKind::ThreadLocal;
         let align = d.align.max(1) as u64;
+        if let Some(name) = d.section.as_deref() {
+            if tls || d.kind.is_macho_initializer() || name.is_empty() {
+                return err(format!("link_section \"{name}\" on `{}` is not supported for this static", d.name));
+            }
+            // A section of its own name, with no COMDAT: the linker keeps it
+            // and sorts the `$` suffixes (`.CRT$XCU`) itself.
+            let writable = matches!(d.kind, DataKind::Writable | DataKind::Zeroed);
+            let sec = *named_secs.entry(name).or_insert_with(|| {
+                let kind = if writable { SectionKind::Data } else { SectionKind::ReadOnlyData };
+                obj.add_section(Vec::new(), name.as_bytes().to_vec(), kind)
+            });
+            let sym = obj.add_symbol(Symbol {
+                name: crate::parse_symbol_name(&d.name).0.as_bytes().to_vec(),
+                value: 0,
+                size: 0,
+                kind: SymbolKind::Data,
+                scope: scope_of(d.linkage),
+                weak: false,
+                section: SymbolSection::Undefined,
+                flags: SymbolFlags::None,
+            });
+            syms.datas[i] = Some(sym);
+            let off = obj.add_symbol_data(sym, sec, &d.bytes, align);
+            data_place[i] = Some((sec, off));
+            continue;
+        }
         let std = match d.kind {
             DataKind::ReadOnly => StandardSection::ReadOnlyData,
             DataKind::MachOInitFuncs | DataKind::MachOConstInitFuncs => return Err(ObjectError("Mach-O initializers require a Mach-O target".into())),

@@ -162,6 +162,7 @@ pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
         .map(|d| {
             // (A large zeroed one would take its size in the file.)
             (d.kind == DataKind::Writable || (d.kind == DataKind::Zeroed && d.bytes.len() <= MAX_FROZEN_ZEROED))
+                && d.section.is_none()
                 && matches!(d.linkage, Linkage::Local | Linkage::Hidden | Linkage::Export)
                 && (d.linkage == Linkage::Local || internalizable(&d.name, private, asm_syms, exports))
         })
@@ -263,7 +264,7 @@ fn live(m: &ir::Module) -> (Vec<bool>, Vec<bool>) {
         }
     }
     for (i, d) in decls.datas.iter().enumerate() {
-        if d.linkage != Linkage::Local || d.kind.is_macho_initializer() {
+        if d.is_root() {
             work.push(Symbol::Data(ir::DataId::new(i)));
         }
     }
@@ -1309,7 +1310,7 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
         let id = intern(&mut table, &mut syms, &d.name);
         let s = &mut syms[id as usize];
         s.own = d.linkage == ir::Linkage::Local;
-        s.root |= d.linkage.is_definition() && (d.linkage != ir::Linkage::Local || d.kind.is_macho_initializer());
+        s.root |= d.linkage.is_definition() && d.is_root();
         data_sym.push(id);
     }
     for (di, d) in index.decls.datas.iter().enumerate() {
@@ -1448,13 +1449,21 @@ fn scan_text_inner(path: &Path, text: String, eager: bool) -> Result<Scan, Strin
                 // The relocations follow the contents (a string, with `\`
                 // escapes).
                 let mut tail = &r[name.len()..];
-                if let Some(q) = tail.find('"') {
+                if kind != ir::DataKind::Zeroed.name()
+                    && let Some(q) = tail.find('"')
+                {
                     let b = tail.as_bytes();
                     let mut i = q + 1;
                     while i < b.len() && b[i] != b'"' {
                         i += if b[i] == b'\\' { 2 } else { 1 };
                     }
                     tail = tail.get(i..).unwrap_or("");
+                }
+                // A `section "..."` attribute ends the line; its string names
+                // no symbol.
+                if let Some(at) = tail.rfind(" section \"") {
+                    tail = &tail[..at];
+                    syms[id as usize].root = true;
                 }
                 let mut refs = Vec::new();
                 refs_in(&mut table, syms, tail, &mut refs);

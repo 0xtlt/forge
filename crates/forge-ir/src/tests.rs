@@ -488,6 +488,28 @@ fn rejects_mixed_pointer_widths_when_merging_and_decoding() {
 }
 
 #[test]
+fn data_section_survives_text_wire_and_merge() {
+    let source = concat!(
+        "data @a export data align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\" section \"__DATA,__col,regular,no_dead_strip\"\n",
+        "data @b export bss align 8 zero 16 section \"my_registry\"\n",
+        "data @c export data align 8 = \"\\01\\00\\00\\00\\00\\00\\00\\00\"\n",
+    );
+    let m = parse_module(source).unwrap();
+    let section = |m: &crate::Module, n: &str| m.decls.data(m.decls.data_by_name(n).unwrap()).section.clone();
+    assert_eq!(section(&m, "a").as_deref(), Some("__DATA,__col,regular,no_dead_strip"));
+    assert_eq!(section(&m, "b").as_deref(), Some("my_registry"));
+    assert_eq!(section(&m, "c"), None);
+    assert_eq!(module_to_string(&parse_module(&module_to_string(&m)).unwrap()), module_to_string(&m));
+    let payload = crate::sidecar::encode_wire_module(&m).unwrap();
+    let back = crate::sidecar::decode_wire_module(&payload).unwrap();
+    for n in ["a", "b", "c"] {
+        assert_eq!(section(&back, n), section(&m, n), "{n}");
+    }
+    let merged = crate::try_merge_modules(vec![parse_module("data @a import data align 8 zero 8\n").unwrap(), m.clone()]).unwrap();
+    assert_eq!(section(&merged, "a").as_deref(), Some("__DATA,__col,regular,no_dead_strip"));
+}
+
+#[test]
 fn wasm_simd_survives_text_wire_merge_and_cache_keys() {
     let source = "ptr32\nwasm_simd\nfunc @f() export {\nblock0:\n  return\n}\n";
     let m = parse_module(source).unwrap();

@@ -42,6 +42,68 @@ fn keyed_name(prefix: &[u8], key: u128) -> Vec<u8> {
     name
 }
 
+/// A `#[link_section]` of a data object: `SEG,sect[,type[,attrs[,stub]]]`.
+struct SectionSpec {
+    segment: Vec<u8>,
+    name: Vec<u8>,
+    flags: u32,
+    zerofill: bool,
+}
+
+fn parse_section(spec: &str, data: &str) -> Result<SectionSpec, ObjectError> {
+    let err = |msg: String| ObjectError(format!("link_section \"{spec}\" on `{data}`: {msg}"));
+    let mut fields = spec.split(',').map(str::trim);
+    let segment = fields.next().unwrap_or("");
+    let Some(name) = fields.next() else {
+        return Err(err("expected `segment,section`".to_string()));
+    };
+    for (what, s) in [("segment", segment), ("section", name)] {
+        if s.is_empty() {
+            return Err(err(format!("empty {what} name")));
+        }
+        if s.len() > 16 {
+            return Err(err(format!("{what} name `{s}` is longer than 16 bytes")));
+        }
+    }
+    let ty = fields.next().unwrap_or("");
+    let attrs = fields.next().unwrap_or("");
+    if fields.next().is_some_and(|s| !s.is_empty()) {
+        return Err(err("a stub size is only valid for symbol stub sections, which are not supported".to_string()));
+    }
+    let ty = match ty {
+        "" | "regular" => macho::S_REGULAR,
+        "zerofill" => macho::S_ZEROFILL,
+        "cstring_literals" => macho::S_CSTRING_LITERALS,
+        "mod_init_funcs" => macho::S_MOD_INIT_FUNC_POINTERS,
+        t if t.starts_with("thread_local") => {
+            return Err(err(format!("section type `{t}` is not supported for statics (use #[thread_local])")));
+        }
+        t => return Err(err(format!("unknown or unsupported section type `{t}`"))),
+    };
+    let mut flags = ty;
+    for a in attrs.split('+').map(str::trim).filter(|a| !a.is_empty() && *a != "none") {
+        flags |= match a {
+            "no_dead_strip" => macho::S_ATTR_NO_DEAD_STRIP,
+            "live_support" => macho::S_ATTR_LIVE_SUPPORT,
+            "pure_instructions" => macho::S_ATTR_PURE_INSTRUCTIONS,
+            "some_instructions" => macho::S_ATTR_SOME_INSTRUCTIONS,
+            "strip_static_syms" => macho::S_ATTR_STRIP_STATIC_SYMS,
+            "no_toc" => macho::S_ATTR_NO_TOC,
+            "self_modifying_code" => macho::S_ATTR_SELF_MODIFYING_CODE,
+            "debug" => macho::S_ATTR_DEBUG,
+            "ext_reloc" => macho::S_ATTR_EXT_RELOC,
+            "loc_reloc" => macho::S_ATTR_LOC_RELOC,
+            a => return Err(err(format!("unknown section attribute `{a}`"))),
+        };
+    }
+    Ok(SectionSpec {
+        segment: segment.as_bytes().to_vec(),
+        name: name.as_bytes().to_vec(),
+        flags,
+        zerofill: ty == macho::S_ZEROFILL,
+    })
+}
+
 pub(crate) fn write(
     triple: &Triple,
     decls: &ModuleDecls,
@@ -241,6 +303,7 @@ pub(crate) fn write(
         // Only shorten names local to this object. The weak content-key
         // names must also coalesce with constants from older objects.
         let local_suffix = if keys[i].is_none()
+            && d.section.is_none()
             && d.linkage == Linkage::Local
             && d.kind == DataKind::ReadOnly
             && decls.debug.is_none()
@@ -250,6 +313,7 @@ pub(crate) fn write(
             None
         };
         let anon_private = keys[i].is_none()
+            && d.section.is_none()
             && local_suffix.is_none()
             && d.linkage == Linkage::Local
             && d.name.starts_with(ANON_DATA_PREFIX);
@@ -356,6 +420,8 @@ pub(crate) fn write(
     let mut const_secs: Vec<(u64, SectionId)> = Vec::new();
     let mut init_funcs = None;
     let mut const_init_funcs = None;
+    // The sections named by `#[link_section]`, by segment and section name.
+    let mut named_secs: FxHashMap<(Vec<u8>, Vec<u8>), (SectionId, u32)> = FxHashMap::default();
     for i in order {
         let d = &decls.datas[i];
         if d.linkage == Linkage::Import || dcanon[i] != i as u32 || same_key[i] {
@@ -363,6 +429,49 @@ pub(crate) fn write(
         }
         let align = d.align.max(1) as u64;
         let all_zero = d.relocs.is_empty() && d.bytes.iter().all(|&b| b == 0);
+        if let Some(spec) = &d.section {
+            if d.kind == DataKind::ThreadLocal || d.kind.is_macho_initializer() {
+                return Err(ObjectError(format!("link_section \"{spec}\" on `{}`: not supported for a {} object", d.name, d.kind.name())));
+            }
+            let parsed = parse_section(spec, &d.name)?;
+            let key = (parsed.segment.clone(), parsed.name.clone());
+            let sec = match named_secs.get(&key) {
+                Some(&(sec, flags)) => {
+                    if flags != parsed.flags {
+                        return Err(ObjectError(format!(
+                            "link_section \"{spec}\" on `{}`: section {},{} is also requested with a different type or attributes",
+                            d.name,
+                            String::from_utf8_lossy(&key.0),
+                            String::from_utf8_lossy(&key.1),
+                        )));
+                    }
+                    sec
+                }
+                None => {
+                    let kind = if parsed.zerofill {
+                        SectionKind::UninitializedData
+                    } else if parsed.segment == b"__TEXT" {
+                        SectionKind::ReadOnlyData
+                    } else {
+                        SectionKind::Data
+                    };
+                    let sec = obj.add_section(parsed.segment, parsed.name, kind);
+                    obj.section_mut(sec).flags = object::SectionFlags::MachO { flags: parsed.flags };
+                    named_secs.insert(key, (sec, parsed.flags));
+                    sec
+                }
+            };
+            let off = if parsed.zerofill {
+                if !all_zero {
+                    return Err(ObjectError(format!("link_section \"{spec}\" on `{}`: a zerofill section cannot hold initialized data or relocations", d.name)));
+                }
+                obj.add_symbol_bss(data_sym(i), sec, d.bytes.len() as u64, align)
+            } else {
+                obj.add_symbol_data(data_sym(i), sec, &d.bytes, align)
+            };
+            data_off[i] = Some((sec, off));
+            continue;
+        }
         let sec = match d.kind {
             DataKind::MachOInitFuncs | DataKind::MachOConstInitFuncs => {
                 let (slot, segment): (_, &[u8]) = if d.kind == DataKind::MachOConstInitFuncs {
@@ -736,6 +845,53 @@ block0(v0: i64):
             let symbol = obj.symbols().find(|symbol| symbol.name().ok() == Some(name)).unwrap();
             assert_eq!(symbol.section_index(), Some(text.index()));
             assert_eq!(symbol.address(), text.address() + offset);
+        }
+    }
+
+    fn sectioned(section: &str, relocs: bool) -> Result<Vec<u8>, ObjectError> {
+        let reloc = if relocs { " reloc 0 @f" } else { "" };
+        let src = format!(
+            "data @reg export data align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\"{reloc}\nfunc @f(i64) -> i64 export {{\nblock0(v0: i64):\n  return v0\n}}\n"
+        );
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        let id = m.decls.data_by_name("reg").unwrap();
+        m.decls.datas[id.index()].section = Some(section.to_string());
+        let f = CompiledFunction { code: 0xd65f_03c0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
+        let funcs = [(m.decls.func_by_name("f").unwrap(), f)];
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: true })
+    }
+
+    #[test]
+    fn link_section_statics_get_their_own_section() {
+        let bytes = sectioned("__DATA,__mycol,regular,no_dead_strip", true).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let sec = obj.section_by_name("__mycol").unwrap();
+        assert_eq!(sec.segment_name().unwrap(), Some("__DATA"));
+        let object::SectionFlags::MachO { flags } = sec.flags() else { panic!("{:?}", sec.flags()) };
+        assert_eq!(flags & macho::SECTION_TYPE, macho::S_REGULAR);
+        assert_ne!(flags & macho::S_ATTR_NO_DEAD_STRIP, 0);
+        let sym = obj.symbols().find(|s| s.name() == Ok("_reg")).unwrap();
+        assert_eq!(sym.section_index(), Some(sec.index()));
+        assert_eq!(sec.data().unwrap(), &[0; 8]);
+        let relocs: Vec<_> = sec.relocations().collect();
+        assert_eq!(relocs.len(), 1);
+        assert_eq!(relocs[0].0, 0);
+        let object::RelocationTarget::Symbol(target) = relocs[0].1.target() else { panic!("{:?}", relocs[0].1) };
+        assert_eq!(obj.symbol_by_index(target).unwrap().name(), Ok("_f"));
+    }
+
+    #[test]
+    fn link_section_errors_name_the_attribute() {
+        for bad in [
+            "__DATA",
+            "__DATA,__a_section_name_too_long",
+            "__DATA,__x,bogus",
+            "__DATA,__x,regular,bogus_attr",
+            "__DATA,__x,thread_local_regular",
+        ] {
+            let e = sectioned(bad, false).unwrap_err();
+            assert!(e.0.contains("link_section"), "{bad}: {e}");
         }
     }
 

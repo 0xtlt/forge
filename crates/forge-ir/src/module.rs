@@ -317,6 +317,17 @@ pub struct DataDecl {
     #[serde(with = "serde_bytes")]
     pub bytes: Vec<u8>,
     pub relocs: Vec<DataReloc>,
+    /// Object section from `#[link_section]`, in the target's own syntax.
+    #[serde(default)]
+    pub section: Option<String>,
+}
+
+impl DataDecl {
+    /// Does something outside the IR use this object (an exported symbol, a
+    /// loader table, a section a linker or runtime walks)?
+    pub fn is_root(&self) -> bool {
+        self.linkage != Linkage::Local || self.kind.is_macho_initializer() || self.section.is_some()
+    }
 }
 
 /// Source-level debug information of a module: what the object writer
@@ -500,6 +511,7 @@ impl ModuleDecls {
             align: 1,
             bytes: Vec::new(),
             relocs: Vec::new(),
+            section: None,
         });
         self.data_names.insert_unique_with_hash(hash, id.0);
         id
@@ -933,6 +945,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                             let ed = &mut out.decls.datas[e.index()];
                             ed.linkage = d.linkage;
                             ed.kind = d.kind;
+                            ed.section = d.section.take();
                         } else {
                             keep = false;
                         }

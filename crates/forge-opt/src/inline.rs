@@ -3863,7 +3863,7 @@ fn reachable(m: &Module) -> (BitSet, BitSet) {
         work_f.push(p.index());
     }
     for (i, d) in m.decls.datas.iter().enumerate() {
-        if d.linkage != Linkage::Local || d.kind.is_macho_initializer() {
+        if d.is_root() {
             live_d.insert(i);
             work_d.push(i);
         }

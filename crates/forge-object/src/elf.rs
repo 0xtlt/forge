@@ -34,6 +34,21 @@ fn scope_of(l: Linkage) -> (SymbolScope, bool) {
     }
 }
 
+/// The section type the linker and loader expect of the `.init_array`
+/// family, as LLVM gives it.
+fn elf_array_type(name: &str) -> Option<u32> {
+    let is = |base: &str| name == base || name.strip_prefix(base).is_some_and(|rest| rest.starts_with('.'));
+    if is(".init_array") {
+        Some(elf::SHT_INIT_ARRAY)
+    } else if is(".fini_array") {
+        Some(elf::SHT_FINI_ARRAY)
+    } else if is(".preinit_array") {
+        Some(elf::SHT_PREINIT_ARRAY)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn write(
     triple: &Triple,
     decls: &ModuleDecls,
@@ -93,8 +108,18 @@ pub(crate) fn write(
         func_sec.push(sec);
     }
 
-    // Data objects: one section each.
+    // Data objects: one section each, except those a `#[link_section]` puts
+    // in a section of its name.
     let mut data_sec: Vec<Option<SectionId>> = vec![None; decls.datas.len()];
+    let mut data_base: Vec<u64> = vec![0; decls.datas.len()];
+    let mut section_writable: rustc_hash::FxHashMap<&str, bool> = Default::default();
+    for d in decls.datas.iter().filter(|d| d.linkage.is_definition()) {
+        if let Some(name) = d.section.as_deref() {
+            let writable = matches!(d.kind, DataKind::Writable | DataKind::Zeroed) || !d.relocs.is_empty();
+            *section_writable.entry(name).or_insert(false) |= writable;
+        }
+    }
+    let mut named_secs: rustc_hash::FxHashMap<&str, SectionId> = Default::default();
     for (i, d) in decls.datas.iter().enumerate() {
         if !d.linkage.is_definition() {
             continue;
@@ -109,6 +134,7 @@ pub(crate) fn write(
         // An anonymous allocation has no symbol of its own (it would end up
         // in the linked symbol table): it is the start of its section.
         if d.linkage == Linkage::Local
+            && d.section.is_none()
             && d.name.starts_with(ANON_DATA_PREFIX)
             && matches!(d.kind, DataKind::ReadOnly | DataKind::Writable)
             && !d.bytes.is_empty()
@@ -137,6 +163,35 @@ pub(crate) fn write(
             flags: SymbolFlags::None,
         });
         syms.datas[i] = Some(sym);
+        if let Some(name) = d.section.as_deref() {
+            if tls {
+                return Err(ObjectError(format!("link_section \"{name}\" on `{}`: not supported on a thread-local static", d.name)));
+            }
+            if d.kind.is_macho_initializer() {
+                return Err(ObjectError(format!("link_section \"{name}\" on `{}`: Mach-O initializers require a Mach-O target", d.name)));
+            }
+            if name.is_empty() {
+                return Err(ObjectError(format!("link_section \"\" on `{}`: empty section name", d.name)));
+            }
+            let sec = *named_secs.entry(name).or_insert_with(|| {
+                let writable = section_writable.get(name).copied().unwrap_or(false);
+                let kind = match elf_array_type(name) {
+                    Some(sh_type) => SectionKind::Elf(sh_type),
+                    None if writable => SectionKind::Data,
+                    None => SectionKind::ReadOnlyData,
+                };
+                let sec = obj.add_section(Vec::new(), name.as_bytes().to_vec(), kind);
+                let mut sh_flags = u64::from(elf::SHF_ALLOC);
+                if writable {
+                    sh_flags |= u64::from(elf::SHF_WRITE);
+                }
+                obj.section_mut(sec).flags = object::SectionFlags::Elf { sh_flags };
+                sec
+            });
+            data_base[i] = obj.add_symbol_data(sym, sec, d.bytes.as_slice(), align);
+            data_sec[i] = Some(sec);
+            continue;
+        }
         let all_zero = d.relocs.is_empty() && d.bytes.iter().all(|&b| b == 0);
         let std = match d.kind {
             DataKind::ReadOnly if d.relocs.is_empty() => StandardSection::ReadOnlyData,
@@ -194,7 +249,7 @@ pub(crate) fn write(
             obj.add_relocation(
                 sec,
                 Relocation {
-                    offset: r.offset as u64,
+                    offset: data_base[i] + r.offset as u64,
                     symbol,
                     addend: r.addend,
                     flags: RelocationFlags::Elf { r_type: abs64 },
@@ -861,6 +916,65 @@ block0(v0: i64):
         let have = relocs(".text.f");
         assert_eq!(have.iter().map(|(o, t, n, a)| (*o, *t, n.as_str(), *a)).collect::<Vec<_>>(), got);
         assert_eq!(relocs(".data.rel.ro.tab"), vec![(0, elf::R_AARCH64_ABS64, "g".to_string(), 0)]);
+    }
+
+    fn sectioned(section: &str, kind: &str, relocs: bool) -> Vec<u8> {
+        let reloc = if relocs { " reloc 0 @g" } else { "" };
+        let src = format!(
+            "data @reg export {kind} align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\"{reloc}\nfunc @g(i64) -> i64 export {{\nblock0(v0: i64):\n  return v0\n}}\n"
+        );
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        let id = m.decls.data_by_name("reg").unwrap();
+        m.decls.datas[id.index()].section = Some(section.to_string());
+        let g = CompiledFunction { code: code(&[0xD65F_03C0]), align: 4, ..Default::default() };
+        let funcs = [(m.decls.func_by_name("g").unwrap(), g)];
+        let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+        write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: true }).unwrap()
+    }
+
+    #[test]
+    fn link_section_statics_go_in_the_named_section() {
+        let bytes = sectioned("my_registry", "rodata", true);
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let sec = obj.section_by_name("my_registry").unwrap();
+        let header = sec.elf_section_header();
+        let e = object::Endianness::Little;
+        assert_eq!(header.sh_type(e), elf::SHT_PROGBITS);
+        // The pointer in it needs a relocation, so it must be writable.
+        assert_eq!(header.sh_flags(e), u64::from(elf::SHF_ALLOC | elf::SHF_WRITE));
+        let sym = obj.symbols().find(|s| s.name() == Ok("reg")).unwrap();
+        assert_eq!(sym.section_index(), Some(sec.index()));
+        assert_eq!(sym.size(), 8);
+        let relocs: Vec<_> = sec.relocations().collect();
+        assert_eq!(relocs.len(), 1);
+        assert_eq!(relocs[0].0, 0);
+        let object::RelocationTarget::Symbol(target) = relocs[0].1.target() else { panic!("{:?}", relocs[0].1) };
+        assert_eq!(obj.symbol_by_index(target).unwrap().name(), Ok("g"));
+        // Nothing of its own is left over.
+        assert!(obj.section_by_name(".rodata.reg").is_none() && obj.section_by_name(".data.reg").is_none());
+
+        let bytes = sectioned("my_consts", "rodata", false);
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let header = obj.section_by_name("my_consts").unwrap().elf_section_header();
+        assert_eq!(header.sh_flags(e), u64::from(elf::SHF_ALLOC));
+    }
+
+    #[test]
+    fn init_array_sections_get_their_type() {
+        let e = object::Endianness::Little;
+        for (name, sh_type) in [
+            (".init_array", elf::SHT_INIT_ARRAY),
+            (".init_array.00099", elf::SHT_INIT_ARRAY),
+            (".fini_array", elf::SHT_FINI_ARRAY),
+            (".preinit_array", elf::SHT_PREINIT_ARRAY),
+            (".init_arrayx", elf::SHT_PROGBITS),
+        ] {
+            let bytes = sectioned(name, "data", true);
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            let header = obj.section_by_name(name).unwrap().elf_section_header();
+            assert_eq!(header.sh_type(e), sh_type, "{name}");
+            assert_eq!(header.sh_flags(e), u64::from(elf::SHF_ALLOC | elf::SHF_WRITE), "{name}");
+        }
     }
 
     /// Every ELF object says its code needs no executable stack: without an
