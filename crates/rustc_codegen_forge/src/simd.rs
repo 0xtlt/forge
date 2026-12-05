@@ -2436,14 +2436,26 @@ fn codegen_x86_intrinsic_call<'tcx>(
         return;
     }
     if matches!(rest, "sse2.psll.w" | "sse2.psll.d" | "sse2.psll.q"
-        | "sse2.psrl.w" | "sse2.psrl.d" | "sse2.psrl.q" | "sse2.psra.w" | "sse2.psra.d")
+        | "sse2.psrl.w" | "sse2.psrl.d" | "sse2.psrl.q" | "sse2.psra.w" | "sse2.psra.d"
+        | "avx2.psll.w" | "avx2.psll.d" | "avx2.psll.q"
+        | "avx2.psrl.w" | "avx2.psrl.d" | "avx2.psrl.q" | "avx2.psra.w" | "avx2.psra.d")
     {
         let (x, count) = (op(fx, 0), op(fx, 1));
-        let vt = vec_ty(fx, x.layout().ty).unwrap();
         let ct = vec_ty(fx, count.layout().ty).unwrap();
-        let (a, b) = (load_v(fx, x, vt), load_v(fx, count, ct));
         let (_, instruction) = rest.split_once('.').unwrap();
         let name = format!("__forge_x86_{}", instruction.replace('.', ""));
+        if ret.layout().size.bytes() == 32 {
+            // The AVX2 forms shift both 128-bit halves by the same count
+            // (the low 64 bits of the 128-bit count operand).
+            let (a, b) = (load_chunks(fx, x, 2), load_v(fx, count, ct));
+            let v: Vec<_> = a.into_iter().map(|a| {
+                fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0]
+            }).collect();
+            store_chunks(fx, ret, &v);
+            return;
+        }
+        let vt = vec_ty(fx, x.layout().ty).unwrap();
+        let (a, b) = (load_v(fx, x, vt), load_v(fx, count, ct));
         let r = fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
         store_v(fx, ret, r, vt);
         return;
@@ -2704,6 +2716,47 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let more = fx.bcx.icmp_imm(IntCC::Ult, next, l.count as i64);
             fx.bcx.brif(more, head, &[next], exit, &[]);
             fx.bcx.switch_to_block(exit);
+            finish_dest(fx, d);
+        }
+        // MPSADBW: in each 128-bit half, word j (0..8) is the sum over k < 4 of
+        // |a[4 * imm[2] + j + k] - b[4 * imm[1:0] + k]|. The AVX2 form uses
+        // imm[2:0] for the low half and imm[5:3] for the high half.
+        "mpsadbw" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let control = op(fx, 2).load_scalar(fx);
+            let imm = fx.bcx.func.iconst_value(control);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            for half in 0..ret.layout().size.bytes() as i64 / 16 {
+                let (mut pa, mut pb) = (px.offset_i64(fx, 16 * half), py.offset_i64(fx, 16 * half));
+                if let Some(imm) = imm {
+                    let m = ((imm as u64) >> (3 * half)) & 7;
+                    pa = pa.offset_i64(fx, (m & 4) as i64);
+                    pb = pb.offset_i64(fx, (m & 3) as i64 * 4);
+                } else {
+                    let c = fx.bcx.int_cast(control, Type::PTR, false);
+                    let shift = fx.bcx.iconst(Type::PTR, 3 * half);
+                    let c = fx.bcx.ushr(c, shift);
+                    let a_off = fx.bcx.band_imm(c, 4);
+                    let b_off = fx.bcx.band_imm(c, 3);
+                    let b_off = fx.bcx.imul_imm(b_off, 4);
+                    pa = pa.offset_value(fx, a_off);
+                    pb = pb.offset_value(fx, b_off);
+                }
+                let a: Vec<Value> = (0..11).map(|i| pa.offset_i64(fx, i).load(fx, Type::I8, MemFlags::default())).collect();
+                let b: Vec<Value> = (0..4).map(|i| pb.offset_i64(fx, i).load(fx, Type::I8, MemFlags::default())).collect();
+                for j in 0..8usize {
+                    let mut sum = fx.bcx.iconst(Type::I16, 0);
+                    for k in 0..4usize {
+                        let hi = fx.bcx.binary(BinaryOp::Umax, a[j + k], b[k]);
+                        let lo = fx.bcx.binary(BinaryOp::Umin, a[j + k], b[k]);
+                        let diff = fx.bcx.isub(hi, lo);
+                        let w = fx.bcx.int_cast(diff, Type::I16, false);
+                        sum = fx.bcx.iadd(sum, w);
+                    }
+                    d.ptr.offset_i64(fx, 16 * half + 2 * j as i64).store(fx, sum, MemFlags::default());
+                }
+            }
             finish_dest(fx, d);
         }
         // LDDQU (`sse3.ldu.dq`, `avx.ldu.dq.256`): an unaligned load.
