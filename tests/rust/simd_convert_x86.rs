@@ -43,7 +43,6 @@ fn expected64(a: f64, mode: u32, trunc: bool) -> i64 {
     }};
     if x.is_nan() || x < -9223372036854775808.0 || x >= 9223372036854775808.0 { i64::MIN } else { x as i64 }
 }
-
 #[inline(never)]
 unsafe fn packuswb(a: [i16; 8], b: [i16; 8]) -> [u8; 16] {
     std::mem::transmute(_mm_packus_epi16(std::mem::transmute(a), std::mem::transmute(b)))
@@ -90,6 +89,8 @@ pub fn run() {
         }
     }
     unsafe { set_mxcsr(original) };
+    let cache_line = [0u8; 64];
+    unsafe { _mm_clflush(cache_line.as_ptr()) };
     println!("SSE conversions: {hash:016x}");
 }
 

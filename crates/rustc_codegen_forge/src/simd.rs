@@ -1415,9 +1415,9 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
         ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
         return;
     }
-    // x86: spin-loop hint and fences.
+    // x86: spin-loop hint, cache flush and fences.
     match name {
-        "llvm.x86.sse2.pause" => return,
+        "llvm.x86.sse2.pause" | "llvm.x86.sse2.clflush" => return,
         "llvm.x86.sse2.mfence" | "llvm.x86.sse2.lfence" | "llvm.x86.sse.sfence" => {
             fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst);
             return;
