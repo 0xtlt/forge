@@ -241,6 +241,7 @@ pub mod op {
     // 0xFD prefix: SIMD128
     pub const PREFIX_FD: u8 = 0xFD;
     pub const FD_V128_LOAD: u32 = 0;
+    pub const FD_V128_LOAD64_SPLAT: u32 = 10;
     pub const FD_V128_STORE: u32 = 11;
     pub const FD_V128_CONST: u32 = 12;
     pub const FD_I8X16_SHUFFLE: u32 = 13;
@@ -268,6 +269,10 @@ pub mod op {
     pub const FD_V128_OR: u32 = 80;
     pub const FD_V128_XOR: u32 = 81;
     pub const FD_V128_BITSELECT: u32 = 82;
+    pub const FD_I64X2_EXTEND_LOW_I32X4_U: u32 = 201;
+    pub const FD_I64X2_EXTEND_HIGH_I32X4_U: u32 = 202;
+    pub const FD_I64X2_EXTMUL_LOW_I32X4_U: u32 = 222;
+    pub const FD_I64X2_EXTMUL_HIGH_I32X4_U: u32 = 223;
 
     /// Empty block type (`[] -> []`).
     pub const BLOCK_VOID: u8 = 0x40;
