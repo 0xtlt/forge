@@ -3353,6 +3353,32 @@ fn run_invocation(ctx: Ctx, inv: Invocation, compiler: &[String], rargs: &[Strin
     code
 }
 
+/// The `-Zthreads` to add for the front-end's `threads`, given the unit's own
+/// arguments. rustc refuses `-Zthreads` next to `--jobs-frontend` (the user's
+/// choice then stands) and above `--jobs` / `-j` (it is lowered to that).
+fn frontend_threads_arg(threads: &str, args: &[String]) -> Option<String> {
+    let mut limit = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let jobs = match arg.as_str() {
+            "--jobs-frontend" => return None,
+            a if a.starts_with("--jobs-frontend=") => return None,
+            "--jobs" | "-j" => iter.next().map(String::as_str),
+            a => a.strip_prefix("--jobs=").or_else(|| a.strip_prefix("-j")),
+        };
+        if let Some(jobs) = jobs {
+            // A value rustc reads otherwise (not a number of threads) is left to it.
+            limit = Some(jobs.parse::<usize>().ok()?);
+        }
+    }
+    let threads = match (threads.parse::<usize>(), limit) {
+        (Ok(n), Some(limit)) => n.min(limit),
+        _ if limit.is_some() => return None,
+        _ => return Some(format!("-Zthreads={threads}")),
+    };
+    (threads > 1).then(|| format!("-Zthreads={threads}"))
+}
+
 /// Compiles the unit, or takes it from the store. `marker`: Forge compiles
 /// it, and this is where to note that it cannot.
 fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], expanded: &[String], marker: Option<&Path>) -> i32 {
@@ -3379,8 +3405,8 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     let threads = if uses_forge || !codegen { &ctx.threads } else { &ctx.llvm_threads };
     let clippy = is_clippy_driver(&compiler[0]);
     // Clippy is not tested with the parallel frontend.
-    if let Some(n) = threads.as_ref().filter(|_| !clippy) {
-        extra.push(format!("-Zthreads={n}"));
+    if let Some(n) = threads.as_deref().filter(|_| !clippy).and_then(|n| frontend_threads_arg(n, expanded)) {
+        extra.push(n);
     }
     let cwd = std::env::current_dir().unwrap_or_default();
     let target_dir = find_target_dir(inv.out_dir).map(|p| p.to_string_lossy().into_owned());
@@ -3575,6 +3601,24 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frontend_threads_respect_the_units_jobs_flags() {
+        let threads = |args: &str| frontend_threads_arg("4", &args.split_whitespace().map(String::from).collect::<Vec<_>>());
+        assert_eq!(threads("--crate-name a src/lib.rs"), Some("-Zthreads=4".into()));
+        // rustc: "cannot use both `--jobs-frontend` and `-Zthreads`".
+        assert_eq!(threads("-Zunstable-options --jobs-frontend=6 src/lib.rs"), None);
+        assert_eq!(threads("-Zunstable-options --jobs-frontend 2 src/lib.rs"), None);
+        // rustc: "`-Zthreads` cannot be larger than `--jobs`".
+        assert_eq!(threads("-Zunstable-options --jobs=2 src/lib.rs"), Some("-Zthreads=2".into()));
+        assert_eq!(threads("-Zunstable-options --jobs 8 src/lib.rs"), Some("-Zthreads=4".into()));
+        assert_eq!(threads("-Zunstable-options -j 3"), Some("-Zthreads=3".into()));
+        assert_eq!(threads("-Zunstable-options -j3"), Some("-Zthreads=3".into()));
+        assert_eq!(threads("-Zunstable-options -j1"), None);
+        assert_eq!(threads("-Zunstable-options --jobs=auto"), None);
+        // Other options that only start alike.
+        assert_eq!(threads("-C link-arg=-j2 --jobs-backend=1"), Some("-Zthreads=4".into()));
+    }
 
     #[test]
     fn precreated_target_requires_a_cargo_profile_outside_source_dirs() {
