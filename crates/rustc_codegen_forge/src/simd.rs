@@ -312,6 +312,17 @@ fn fused_word(shape: VecShape) -> u32 {
     0x4E20_CC00 | (u32::from(shape == VecShape::F64x2) << 22)
 }
 
+/// Encoding of NEON `sli` / `sri` (shift left/right and insert, immediate).
+/// Vector: `0 Q 1 011110 immh immb opcode 1 Rn Rd`.
+/// Scalar (64-bit, single lane): `0 1 1 111110 immh immb opcode 1 Rn Rd`.
+fn shift_insert_word(left: bool, lane: u32, bytes: u64, amount: u32) -> u32 {
+    let opcode = if left { 0b01010 } else { 0b01000 };
+    let imm = if left { lane + amount } else { 2 * lane - amount };
+    let scalar = lane == 64 && bytes == 8;
+    let q = u32::from(bytes == 16 || scalar);
+    0x2F00_0400 | (q << 30) | (u32::from(scalar) << 28) | (imm << 16) | (opcode << 11)
+}
+
 #[cfg(test)]
 #[test]
 fn neon_words() {
@@ -322,6 +333,39 @@ fn neon_words() {
     assert_eq!(saturating_word(false, false, 64), 0x6EE0_2C00); // uqsub.2d
     assert_eq!(fused_word(VecShape::F32x4), 0x4E20_CC00); // fmla.4s
     assert_eq!(fused_word(VecShape::F64x2), 0x4E60_CC00); // fmla.2d
+
+    // SLI vector & scalar encodings (register fields zero: sli v0/d0, v0/d0, #imm).
+    assert_eq!(shift_insert_word(true, 8, 8, 0), 0x2F08_5400); // sli.8b #0
+    assert_eq!(shift_insert_word(true, 8, 8, 3), 0x2F0B_5400); // sli.8b #3
+    assert_eq!(shift_insert_word(true, 8, 8, 7), 0x2F0F_5400); // sli.8b #7
+    assert_eq!(shift_insert_word(true, 8, 16, 0), 0x6F08_5400); // sli.16b #0
+    assert_eq!(shift_insert_word(true, 8, 16, 5), 0x6F0D_5400); // sli.16b #5
+    assert_eq!(shift_insert_word(true, 16, 8, 0), 0x2F10_5400); // sli.4h #0
+    assert_eq!(shift_insert_word(true, 16, 8, 15), 0x2F1F_5400); // sli.4h #15
+    assert_eq!(shift_insert_word(true, 16, 16, 1), 0x6F11_5400); // sli.8h #1
+    assert_eq!(shift_insert_word(true, 32, 8, 0), 0x2F20_5400); // sli.2s #0
+    assert_eq!(shift_insert_word(true, 32, 8, 31), 0x2F3F_5400); // sli.2s #31
+    assert_eq!(shift_insert_word(true, 32, 16, 12), 0x6F2C_5400); // sli.4s #12
+    assert_eq!(shift_insert_word(true, 64, 16, 0), 0x6F40_5400); // sli.2d #0
+    assert_eq!(shift_insert_word(true, 64, 16, 63), 0x6F7F_5400); // sli.2d #63
+    assert_eq!(shift_insert_word(true, 64, 8, 0), 0x7F40_5400); // sli d0, d0, #0
+    assert_eq!(shift_insert_word(true, 64, 8, 1), 0x7F41_5400); // sli d0, d0, #1
+    assert_eq!(shift_insert_word(true, 64, 8, 63), 0x7F7F_5400); // sli d0, d0, #63
+
+    // SRI vector & scalar encodings (register fields zero: sri v0/d0, v0/d0, #imm).
+    assert_eq!(shift_insert_word(false, 8, 8, 1), 0x2F0F_4400); // sri.8b #1
+    assert_eq!(shift_insert_word(false, 8, 8, 8), 0x2F08_4400); // sri.8b #8
+    assert_eq!(shift_insert_word(false, 8, 16, 3), 0x6F0D_4400); // sri.16b #3
+    assert_eq!(shift_insert_word(false, 16, 8, 1), 0x2F1F_4400); // sri.4h #1
+    assert_eq!(shift_insert_word(false, 16, 8, 16), 0x2F10_4400); // sri.4h #16
+    assert_eq!(shift_insert_word(false, 16, 16, 7), 0x6F19_4400); // sri.8h #7
+    assert_eq!(shift_insert_word(false, 32, 8, 1), 0x2F3F_4400); // sri.2s #1
+    assert_eq!(shift_insert_word(false, 32, 8, 32), 0x2F20_4400); // sri.2s #32
+    assert_eq!(shift_insert_word(false, 32, 16, 13), 0x6F33_4400); // sri.4s #13
+    assert_eq!(shift_insert_word(false, 64, 16, 1), 0x6F7F_4400); // sri.2d #1
+    assert_eq!(shift_insert_word(false, 64, 16, 64), 0x6F40_4400); // sri.2d #64
+    assert_eq!(shift_insert_word(false, 64, 8, 1), 0x7F7F_4400); // sri d0, d0, #1
+    assert_eq!(shift_insert_word(false, 64, 8, 64), 0x7F40_4400); // sri d0, d0, #64
 }
 
 #[cfg(all(test, feature = "backend"))]
@@ -1631,23 +1675,43 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             }
             finish_dest(fx, d);
         }
-        // Table lookup: result[i] = idx[i] < 16 ? table[idx[i]] : 0.
-        "tbl1" => {
-            let (t, idx) = (op(fx, 0), op(fx, 1));
-            let tl = lanes(fx, t.layout().ty);
+        // Table lookup in 1..=4 16-byte tables: `tblN` returns 0 for
+        // out-of-range indices; `tbxN` keeps the corresponding lane of the
+        // first operand (default).
+        "tbl1" | "tbl2" | "tbl3" | "tbl4" | "tbx1" | "tbx2" | "tbx3" | "tbx4" => {
+            let ext = base.starts_with("tbx");
+            let n = (base.as_bytes()[3] - b'0') as usize;
+            let start = usize::from(ext);
+            let pdef = if ext {
+                let def = op(fx, 0);
+                Some(mem(fx, def))
+            } else {
+                None
+            };
+            let mut tables = Vec::with_capacity(n);
+            for k in 0..n {
+                let t = op(fx, start + k);
+                tables.push(mem(fx, t).get_addr(fx));
+            }
+            let idx = op(fx, start + n);
             let il = lanes(fx, idx.layout().ty);
-            let (pt, pi) = (mem(fx, t), mem(fx, idx));
+            let pi = mem(fx, idx);
             let d = dest(fx, ret);
-            let tbase = pt.get_addr(fx);
             for i in 0..il.count {
                 let k = read_lane(fx, pi, &il, i);
                 let k64 = fx.bcx.int_cast(k, fx.ptr_ty(), false);
-                let inb = fx.bcx.icmp_imm(IntCC::Ult, k64, tl.count as i64);
-                let clamped = fx.bcx.band_imm(k64, (tl.count - 1) as i64);
-                let a = fx.bcx.iadd(tbase, clamped);
-                let v = fx.bcx.load(Type::I8, MemFlags::NOTRAP, a, 0);
-                let z = fx.bcx.iconst(Type::I8, 0);
-                let v = fx.bcx.select(inb, v, z);
+                let mut v = match pdef {
+                    Some(pd) => read_lane(fx, pd, &il, i),
+                    None => fx.bcx.iconst(Type::I8, 0),
+                };
+                for (t_idx, &tbase) in tables.iter().enumerate() {
+                    let off = fx.bcx.iadd_imm(k64, -((t_idx * 16) as i64));
+                    let inb = fx.bcx.icmp_imm(IntCC::Ult, off, 16);
+                    let clamped = fx.bcx.band_imm(off, 15);
+                    let a = fx.bcx.iadd(tbase, clamped);
+                    let loaded = fx.bcx.load(Type::I8, MemFlags::NOTRAP, a, 0);
+                    v = fx.bcx.select(inb, loaded, v);
+                }
                 write_lane(fx, d.ptr, &il, i, v);
             }
             finish_dest(fx, d);
@@ -1700,6 +1764,85 @@ fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[S
     true
 }
 
+/// NEON `llvm.aarch64.neon.vsli.*` and `llvm.aarch64.neon.vsri.*` (shift
+/// left/right and insert by an immediate): `sli` / `sri` with the first
+/// operand as the tied destination register. Covers every standard NEON
+/// integer vector (`v8i8`, `v16i8`, `v4i16`, `v8i16`, `v2i32`, `v4i32`,
+/// `v1i64`, `v2i64`) as well as scalar `i64`.
+fn try_native_shift_insert<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    base: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    let left = match base {
+        "vsli" => true,
+        "vsri" => false,
+        _ => return false,
+    };
+    if args.len() != 3 {
+        return false;
+    }
+    let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
+    let (at0, at1, rty) = (arg_ty(fx, 0), arg_ty(fx, 1), ret.layout().ty);
+    let is_scalar_i64 = |fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>| {
+        !ty.is_simd() && matches!(fx.layout_of(ty).backend_repr, BackendRepr::Scalar(s) if fx.scalar_ty(s) == Type::I64)
+    };
+    let (lane, bytes, scalar_i64, vec_tys) = if is_scalar_i64(fx, rty) && is_scalar_i64(fx, at0) && is_scalar_i64(fx, at1) {
+        (64u32, 8u64, true, None)
+    } else {
+        let (Some(rt), Some(t0), Some(t1)) = (vec_ty(fx, rty), vec_ty(fx, at0), vec_ty(fx, at1)) else {
+            return false;
+        };
+        let lane = rt.shape.lane_bits();
+        if rt.shape.is_float()
+            || t0.shape.is_float()
+            || t1.shape.is_float()
+            || t0.shape.lane_bits() != lane
+            || t1.shape.lane_bits() != lane
+            || t0.bytes != rt.bytes
+            || t1.bytes != rt.bytes
+        {
+            return false;
+        }
+        (lane, rt.bytes, false, Some((rt, t0, t1)))
+    };
+    let imm_val = codegen_operand(fx, &args[2].node);
+    if !imm_val.layout().backend_repr.is_scalar() {
+        return false;
+    }
+    let imm_scalar = imm_val.load_scalar(fx);
+    let Some(amount) = fx.bcx.func.iconst_value(imm_scalar) else {
+        return false;
+    };
+    let valid = if left { (0..lane as i64).contains(&amount) } else { (1..=lane as i64).contains(&amount) };
+    if !valid {
+        return false;
+    }
+    let word = shift_insert_word(left, lane, bytes, amount as u32);
+    if lane == 64 && bytes == 8 {
+        // Scalar `sli`/`sri d, d, #imm` covers both `v1i64` and scalar `i64`.
+        let dst = codegen_operand(fx, &args[0].node).load_scalar(fx);
+        let src = codegen_operand(fx, &args[1].node).load_scalar(fx);
+        let dst = fx.bitcast_to(dst, Type::F64);
+        let src = fx.bitcast_to(src, Type::F64);
+        let name = format!("__forge_a64_raw_{word:08x}_Dnt_f64f64f64");
+        let r = fx.lib_call(&name, &[Type::F64; 2], &[Type::F64], &[src, dst])[0];
+        let r = if scalar_i64 { fx.bitcast_to(r, Type::I64) } else { r };
+        ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+    } else {
+        let (rt, t0, t1) = vec_tys.unwrap();
+        let a = codegen_operand(fx, &args[0].node);
+        let b = codegen_operand(fx, &args[1].node);
+        let dst = load_v(fx, a, t0);
+        let src = load_v(fx, b, t1);
+        let name = format!("__forge_a64_raw_{word:08x}_Dnt_v128v128v128");
+        let r = fx.lib_call(&name, &[Type::V128; 2], &[Type::V128], &[src, dst])[0];
+        store_v(fx, ret, r, rt);
+    }
+    true
+}
+
 /// NEON intrinsics that are one instruction on integer vectors of one
 /// shape (halving and saturating arithmetic, shifts by a vector, absolute
 /// values), a saturating narrowing (also after a shift by a constant), a
@@ -1708,6 +1851,9 @@ fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[S
 /// a `__forge_a64_raw_*` call (see `asm.rs`), with the arrangement taken
 /// from the vector type. Returns false (having emitted nothing) otherwise.
 fn try_native_neon<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) -> bool {
+    if try_native_shift_insert(fx, base, args, ret) {
+        return true;
+    }
     // "Three same": 0 Q U 01110 size 1 Rm opcode 1 Rn Rd.
     let three = |u: u32, opcode: u32| 0x0E20_0400 | (u << 29) | (opcode << 11);
     // "Two-register miscellaneous": 0 Q U 01110 size 10000 opcode 10 Rn Rd.
@@ -1954,15 +2100,62 @@ fn try_vector_llvm<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
             let v = fx.bcx.vbinary(o, vt.shape, a, b);
             store_v(fx, ret, v, vt);
         }
-        // Table lookup in one 16-byte table: out-of-range indices give 0.
-        "tbl1" if vt.shape == VecShape::I8x16 && vt.bytes == 16 => {
-            let Some(it) = vec_ty(fx, arg_ty(fx, 1)) else { return false };
-            if it.shape != VecShape::I8x16 {
+        // Table lookup in 1..=4 16-byte tables: `tblN` zeros out-of-range
+        // indices; `tbxN` preserves the first operand's lane. Because
+        // `Swizzle` zeros indices >= 16 (unsigned) and `idx - 16*k` (mod 256)
+        // falls in 0..16 for at most one `k` in 0..4, OR-ing the per-table
+        // lookups is exact for every byte index 0..=255.
+        "tbl1" | "tbl2" | "tbl3" | "tbl4" | "tbx1" | "tbx2" | "tbx3" | "tbx4" => {
+            let ext = base.starts_with("tbx");
+            let n = (base.as_bytes()[3] - b'0') as usize;
+            let start = usize::from(ext);
+            if args.len() != start + n + 1 {
                 return false;
             }
-            let (t, i) = (op(fx, 0), op(fx, 1));
-            let (a, b) = (load_v(fx, t, vt), load_v(fx, i, it));
-            let v = fx.bcx.vbinary(BinaryOp::Swizzle, VecShape::I8x16, a, b);
+            let Some(it) = vec_ty(fx, arg_ty(fx, start + n)) else { return false };
+            let Some(rt) = vec_ty(fx, ret.layout().ty) else { return false };
+            if it.shape != VecShape::I8x16 || rt.shape != VecShape::I8x16 || it.bytes != rt.bytes {
+                return false;
+            }
+            if ext && (vt.shape != VecShape::I8x16 || vt.bytes != it.bytes) {
+                return false;
+            }
+            let mut tts = Vec::with_capacity(n);
+            for k in 0..n {
+                let Some(tt) = vec_ty(fx, arg_ty(fx, start + k)) else { return false };
+                if tt.shape != VecShape::I8x16 || tt.bytes != 16 {
+                    return false;
+                }
+                tts.push(tt);
+            }
+            let def = if ext {
+                let d = op(fx, 0);
+                Some(load_v(fx, d, vt))
+            } else {
+                None
+            };
+            let tables: Vec<Value> = tts.into_iter().enumerate().map(|(k, tt)| {
+                let t = op(fx, start + k);
+                load_v(fx, t, tt)
+            }).collect();
+            let idx_op = op(fx, start + n);
+            let idx = load_v(fx, idx_op, it);
+            let mut acc = fx.bcx.vbinary(BinaryOp::Swizzle, VecShape::I8x16, tables[0], idx);
+            for (k, &table) in tables.iter().enumerate().skip(1) {
+                let off = fx.bcx.iconst(Type::I8, (16 * k) as i64);
+                let off = fx.bcx.splat(VecShape::I8x16, off);
+                let shifted = fx.bcx.vbinary(BinaryOp::Isub, VecShape::I8x16, idx, off);
+                let part = fx.bcx.vbinary(BinaryOp::Swizzle, VecShape::I8x16, table, shifted);
+                acc = fx.bcx.vbinary(BinaryOp::Bor, VecShape::I8x16, acc, part);
+            }
+            let v = if let Some(def) = def {
+                let limit = fx.bcx.iconst(Type::I8, (16 * n) as i64);
+                let limit = fx.bcx.splat(VecShape::I8x16, limit);
+                let inb = fx.bcx.vicmp(IntCC::Ult, VecShape::I8x16, idx, limit);
+                fx.bcx.vselect(inb, acc, def)
+            } else {
+                acc
+            };
             store_v(fx, ret, v, it);
         }
         _ => return false,

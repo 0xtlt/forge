@@ -916,3 +916,201 @@ block0(v0: i64):
         }
     }
 }
+
+/// Raw AArch64 NEON `sli` / `sri` (vector and 64-bit scalar) emitted via
+/// `__forge_a64_raw_*_Dnt_*`: verifies encoding, tied-operand register
+/// allocation (including live inputs after the op and `dst == src`), and exact
+/// bit-preservation/truncation semantics against a scalar C oracle.
+#[test]
+fn neon_shift_insert_raw() {
+    if !common::aarch64() {
+        return;
+    }
+    require_cc!();
+    let enc = |left: bool, lane: u32, bytes: u64, amount: u32| -> u32 {
+        let opcode = if left { 0b01010 } else { 0b01000 };
+        let imm = if left { lane + amount } else { 2 * lane - amount };
+        let scalar = lane == 64 && bytes == 8;
+        let q = u32::from(bytes == 16 || scalar);
+        0x2F00_0400 | (q << 30) | (u32::from(scalar) << 28) | (imm << 16) | (opcode << 11)
+    };
+    let mut ir = String::new();
+    let mut c = String::from(
+        "#include <arm_neon.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\ntypedef uint8x16_t V;\n",
+    );
+    // (left, lane_bits, bytes, amount)
+    let cases: &[(bool, u32, u64, u32)] = &[
+        (true, 8, 8, 0),
+        (true, 8, 8, 1),
+        (true, 8, 8, 4),
+        (true, 8, 8, 7),
+        (true, 8, 16, 0),
+        (true, 8, 16, 1),
+        (true, 8, 16, 3),
+        (true, 8, 16, 7),
+        (true, 16, 8, 0),
+        (true, 16, 8, 1),
+        (true, 16, 8, 9),
+        (true, 16, 8, 15),
+        (true, 16, 16, 0),
+        (true, 16, 16, 1),
+        (true, 16, 16, 5),
+        (true, 16, 16, 15),
+        (true, 32, 8, 0),
+        (true, 32, 8, 1),
+        (true, 32, 8, 17),
+        (true, 32, 8, 31),
+        (true, 32, 16, 0),
+        (true, 32, 16, 1),
+        (true, 32, 16, 13),
+        (true, 32, 16, 31),
+        (true, 64, 16, 0),
+        (true, 64, 16, 1),
+        (true, 64, 16, 37),
+        (true, 64, 16, 63),
+        (false, 8, 8, 1),
+        (false, 8, 8, 4),
+        (false, 8, 8, 8),
+        (false, 8, 16, 1),
+        (false, 8, 16, 5),
+        (false, 8, 16, 8),
+        (false, 16, 8, 1),
+        (false, 16, 8, 16),
+        (false, 16, 16, 1),
+        (false, 16, 16, 9),
+        (false, 16, 16, 16),
+        (false, 32, 8, 1),
+        (false, 32, 8, 32),
+        (false, 32, 16, 1),
+        (false, 32, 16, 19),
+        (false, 32, 16, 32),
+        (false, 64, 16, 1),
+        (false, 64, 16, 41),
+        (false, 64, 16, 64),
+    ];
+    let scalar_cases: &[(bool, u32)] = &[
+        (true, 0),
+        (true, 1),
+        (true, 31),
+        (true, 63),
+        (false, 1),
+        (false, 33),
+        (false, 64),
+    ];
+    let mut decls = std::collections::BTreeSet::new();
+    for &(left, lane, bytes, amount) in cases {
+        let w = enc(left, lane, bytes, amount);
+        let sym = format!("__forge_a64_raw_{w:08x}_Dnt_v128v128v128");
+        if decls.insert(sym.clone()) {
+            ir += &format!("decl @{sym}(v128, v128) -> v128 import\n");
+        }
+    }
+    for &(left, amount) in scalar_cases {
+        let w = enc(left, 64, 8, amount);
+        let sym = format!("__forge_a64_raw_{w:08x}_Dnt_f64f64f64");
+        if decls.insert(sym.clone()) {
+            ir += &format!("decl @{sym}(f64, f64) -> f64 import\n");
+        }
+    }
+    for (k, &(left, lane, bytes, amount)) in cases.iter().enumerate() {
+        let w = enc(left, lane, bytes, amount);
+        let sym = format!("__forge_a64_raw_{w:08x}_Dnt_v128v128v128");
+        // Verify tied destination does not clobber live dst or src by xoring
+        // with dst and src in a second helper function for case 0/5/10.
+        ir += &format!(
+            "func @v{k}(v128, v128) -> v128 export {{\nblock0(dst: v128, src: v128):\n  r = call @{sym}(src, dst)\n  return r\n}}\n"
+        );
+        c += &format!("V v{k}(V, V);\n");
+    }
+    // Live-operands + aliased-operands regalloc checks.
+    let w_live = enc(true, 8, 16, 3);
+    let sym_live = format!("__forge_a64_raw_{w_live:08x}_Dnt_v128v128v128");
+    ir += &format!(
+        "func @v_live(v128, v128) -> v128 export {{\nblock0(dst: v128, src: v128):\n  r = call @{sym_live}(src, dst)\n  t = vbxor.i8x16 r, dst\n  u = vbxor.i8x16 t, src\n  return u\n}}\n"
+    );
+    ir += &format!(
+        "func @v_alias(v128) -> v128 export {{\nblock0(a: v128):\n  r = call @{sym_live}(a, a)\n  return r\n}}\n"
+    );
+    c += "V v_live(V, V);\nV v_alias(V);\n";
+    for (k, &(left, amount)) in scalar_cases.iter().enumerate() {
+        let w = enc(left, 64, 8, amount);
+        let sym = format!("__forge_a64_raw_{w:08x}_Dnt_f64f64f64");
+        ir += &format!(
+            "func @s{k}(i64, i64) -> i64 export {{\nblock0(dst: i64, src: i64):\n  d = bitcast.f64 dst\n  s = bitcast.f64 src\n  r = call @{sym}(s, d)\n  o = bitcast.i64 r\n  return o\n}}\n"
+        );
+        c += &format!("uint64_t s{k}(uint64_t, uint64_t);\n");
+    }
+    c += r#"
+static uint64_t ref_sli(uint64_t dst, uint64_t src, int w, int n) {
+  uint64_t mask = (w == 64) ? ~0ull : ((1ull << w) - 1ull);
+  uint64_t keep = (n == 0) ? 0ull : ((1ull << n) - 1ull);
+  return ((dst & keep) | ((src << n) & mask)) & mask;
+}
+static uint64_t ref_sri(uint64_t dst, uint64_t src, int w, int n) {
+  uint64_t mask = (w == 64) ? ~0ull : ((1ull << w) - 1ull);
+  if (n == w) return dst & mask;
+  uint64_t low = (1ull << (w - n)) - 1ull;
+  uint64_t keep = (~low) & mask;
+  return ((dst & keep) | ((src & mask) >> n)) & mask;
+}
+static void ref_vec(uint8_t out[16], const uint8_t dst[16], const uint8_t src[16], int left, int w, int bytes, int n) {
+  memset(out, 0, 16);
+  int step = w / 8;
+  for (int off = 0; off < bytes; off += step) {
+    uint64_t d = 0, s = 0;
+    memcpy(&d, dst + off, step);
+    memcpy(&s, src + off, step);
+    uint64_t r = left ? ref_sli(d, s, w, n) : ref_sri(d, s, w, n);
+    memcpy(out + off, &r, step);
+  }
+}
+int main(void) {
+  static const uint8_t A[3][16] = {
+    {0xa5,0x5a,0xff,0x00,0x81,0x7e,0x13,0xec,0xde,0xad,0xbe,0xef,0x01,0x80,0xfe,0x7f},
+    {0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xaa,0x55,0xcc,0x33,0xf0,0x0f,0x99,0x66},
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x12,0x34,0x56,0x78,0x9a,0xbc,0xde,0xf0},
+  };
+  static const uint8_t B[3][16] = {
+    {0x3c,0xc3,0x96,0x69,0xff,0x00,0x80,0x01,0xfe,0x7f,0x55,0xaa,0xca,0xfe,0xba,0xbe},
+    {0x12,0x34,0x56,0x78,0x9a,0xbc,0xde,0xf0,0x0f,0xf0,0x33,0xcc,0x55,0xaa,0x01,0x80},
+    {0xff,0xfe,0xfd,0xfc,0xfb,0xfa,0xf9,0xf8,0x07,0x06,0x05,0x04,0x03,0x02,0x01,0x00},
+  };
+  int bad = 0, checked = 0;
+  for (int i = 0; i < 3; i++) {
+    V va = vld1q_u8(A[i]), vb = vld1q_u8(B[i]);
+    uint8_t got[16], want[16];
+"#;
+    for (k, &(left, lane, bytes, amount)) in cases.iter().enumerate() {
+        let l = i32::from(left);
+        c += &format!(
+            "    checked++; vst1q_u8(got, v{k}(va, vb)); ref_vec(want, A[i], B[i], {l}, {lane}, {bytes}, {amount}); if (memcmp(got, want, {bytes})) {{ bad++; printf(\"v{k} input %d differs\\n\", i); }}\n"
+        );
+    }
+    c += r#"
+    checked++;
+    vst1q_u8(got, v_live(va, vb));
+    ref_vec(want, A[i], B[i], 1, 8, 16, 3);
+    for (int j = 0; j < 16; j++) want[j] ^= A[i][j] ^ B[i][j];
+    if (memcmp(got, want, 16)) { bad++; printf("v_live input %d differs\n", i); }
+
+    checked++;
+    vst1q_u8(got, v_alias(va));
+    ref_vec(want, A[i], A[i], 1, 8, 16, 3);
+    if (memcmp(got, want, 16)) { bad++; printf("v_alias input %d differs\n", i); }
+
+    uint64_t da, sb;
+    memcpy(&da, A[i], 8);
+    memcpy(&sb, B[i], 8);
+"#;
+    for (k, &(left, amount)) in scalar_cases.iter().enumerate() {
+        let f = if left { "ref_sli" } else { "ref_sri" };
+        c += &format!(
+            "    checked++; if (s{k}(da, sb) != {f}(da, sb, 64, {amount})) {{ bad++; printf(\"s{k} input %d differs\\n\", i); }}\n"
+        );
+    }
+    c += "  }\n  printf(\"checked %d bad %d\\n\", checked, bad);\n  return 0;\n}\n";
+    for (opt, tag) in [(forge::OptLevel::O0, "o0"), (forge::OptLevel::O2, "o2")] {
+        let out = common::run_opt(&format!("neon_shift_insert_{tag}"), &ir, &c, opt);
+        assert!(out.trim_end().ends_with("bad 0"), "{tag}:\n{out}");
+    }
+}
