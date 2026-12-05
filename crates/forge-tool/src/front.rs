@@ -183,7 +183,7 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
                     out.targets.push(t);
                 } else if let Some(j) = value_of("--jobs", &mut i).or_else(|| value_of("-j", &mut i)) {
                     out.jobs = Some(j);
-                } else if let Some(m) = value_of("--manifest-path", &mut i) {
+                } else if let Some(m) = value_of("--manifest-path", &mut i).or_else(|| value_of("-m", &mut i)) {
                     out.project = Path::new(&m).parent().map(Path::to_path_buf);
                 } else if let Some(p) = value_of("--path", &mut i) {
                     install_path = Some(PathBuf::from(p));
@@ -3692,7 +3692,9 @@ mod tests {
         let a = parse("install --path app --debug");
         assert_eq!((a.profile.as_str(), a.project.as_deref()), ("dev", Some(Path::new("app"))));
         assert_eq!(parse("install --path=app --profile fast").profile, "fast");
-        assert_eq!(parse("build --manifest-path sub/Cargo.toml").project.as_deref(), Some(Path::new("sub")));
+        for flag in ["--manifest-path sub/Cargo.toml", "-m sub/Cargo.toml", "-msub/Cargo.toml", "-m=sub/Cargo.toml"] {
+            assert_eq!(parse(&format!("build {flag}")).project.as_deref(), Some(Path::new("sub")), "{flag}");
+        }
         assert_eq!(parse("build --path x").project, None);
     }
 

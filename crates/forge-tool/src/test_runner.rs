@@ -110,7 +110,7 @@ pub struct Options {
 
 /// The options of cargo (and forge) whose value is the next argument.
 const CARGO_VALUES: &[&str] = &[
-    "-p", "--package", "--exclude", "--bin", "--example", "--test", "--bench", "-F", "--features", "--profile", "--target", "--target-dir", "--manifest-path", "--color", "--config",
+    "-p", "--package", "--exclude", "--bin", "--example", "--test", "--bench", "-F", "--features", "--profile", "--target", "--target-dir", "-m", "--manifest-path", "--color", "--config",
     "-Z", "-C", "--lockfile-path", "--jobs", "--power", "--explain",
 ];
 
@@ -1314,6 +1314,10 @@ mod tests {
         assert_eq!(o.harness, ["--color", "never", "-Zunstable-options"]);
 
         // A value that looks like a test name is not one.
+        let o = options(&["test", "--fast", "-m", "../other project/Cargo.toml", "chosen_case"]);
+        assert_eq!(o.cargo, ["test", "-m", "../other project/Cargo.toml"]);
+        assert_eq!(o.filters, ["chosen_case"]);
+
         let o = options(&["t", "--fast", "--test", "it", "--package", "app", "-j8", "--list", "--no-capture", "--ignored", "--fail-fast", "--message-format", "json"]);
         assert_eq!(o.cargo, ["t", "--test", "it", "--package", "app"]);
         assert_eq!((o.jobs, o.list, o.no_capture, o.ignored, o.fail_fast), (Some(8), true, true, Ignored::Only, true));
