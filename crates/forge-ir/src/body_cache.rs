@@ -25,13 +25,12 @@ impl Scope {
         // phases run so edit builds do not stall on disk I/O + LZ4 + bincode.
         for ext in ["early", "bodies", "codegen"] {
             let p = path.with_extension(ext);
-            if p.is_file() {
-                if let Ok(handle) = std::thread::Builder::new()
+            if p.is_file()
+                && let Ok(handle) = std::thread::Builder::new()
                     .name(format!("forge-cache-read-{ext}"))
                     .spawn(move || read_snapshot(&p))
-                {
-                    prefetched.insert(ext.to_string(), handle);
-                }
+            {
+                prefetched.insert(ext.to_string(), handle);
             }
         }
         Self {
@@ -378,10 +377,9 @@ impl FunctionCache {
                     ..
                 }
                 | InstData::TlsAddr { data: id } = d
+                    && scratch.seen.insert(*id)
                 {
-                    if scratch.seen.insert(*id) {
-                        scratch.work.push(*id);
-                    }
+                    scratch.work.push(*id);
                 }
             }
             while let Some(id) = scratch.work.pop() {

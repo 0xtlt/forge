@@ -323,15 +323,18 @@ fn a_binary_with_its_own_harness_is_one_test() {
     assert_eq!((run.code, run.statuses(), run.summary()), (Some(100), vec!["FAIL demo::silent (the whole binary)".to_string()], "1 test run: 0 passed, 1 failed"), "{}", run.stderr);
     assert!(run.stderr.contains("the silent harness found a failure"), "{}", run.stderr);
 
-    // With the others: nothing is lost, nothing passes for free.
+    // With the others: nothing is lost. Like `cargo test`, the harness
+    // arguments (`--skip a_fails`) reach the custom harnesses too: `custom`
+    // refuses them, `silent` takes them as a question and succeeds.
     let all = project.test(&["--fast", "--no-fail-fast", "--test", "custom", "--test", "loose", "--test", "silent", "--test", "it", "--", "--skip", "a_fails"]);
     assert_eq!(all.code, Some(100), "{}", all.stderr);
     assert_eq!(
         all.statuses(),
-        ["FAIL demo::silent (the whole binary)", "PASS demo::custom (the whole binary)", "PASS demo::it passes", "PASS demo::it runs_where_cargo_runs_it", "PASS demo::loose (the whole binary)"],
+        ["FAIL demo::custom (the whole binary)", "PASS demo::it passes", "PASS demo::it runs_where_cargo_runs_it", "PASS demo::loose (the whole binary)", "PASS demo::silent (the whole binary)"],
         "{}",
         all.stderr
     );
+    assert!(all.stderr.contains("custom harness: unknown arguments"), "{}", all.stderr);
     let listed = project.test(&["--fast", "--list", "--test", "loose", "--test", "silent"]);
     assert_eq!((listed.code, listed.stdout.lines().collect::<Vec<_>>()), (Some(0), vec!["demo::loose (the whole binary)", "demo::silent (the whole binary)"]), "{}", listed.stderr);
 }

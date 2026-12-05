@@ -527,6 +527,9 @@ fn jump_table_entry_widths() {
 /// The zero case of a compare tree is a `cbz`, not a compare and a branch.
 #[test]
 fn switch_tree_zero_case_is_cbz() {
+    if !common::aarch64() || !common::native() {
+        return;
+    }
     let ir = r#"
 func @tree(i64) -> i64 export {
 block0(v0: i64):

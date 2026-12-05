@@ -830,6 +830,16 @@ fn cases() -> Vec<Case> {
             t.c(MInst::VUn { op, rd, rn }, format!("{mnemonic} {}, {}", xn(rd), xn(rn)));
         }
     }
+    for (truncate, isz, fsz, mnemonic) in [
+        (false, Sz::L, FSz::S, "cvtss2si"), (true, Sz::L, FSz::S, "cvttss2si"),
+        (false, Sz::Q, FSz::S, "cvtss2si"), (true, Sz::Q, FSz::S, "cvttss2si"),
+        (false, Sz::L, FSz::D, "cvtsd2si"), (true, Sz::L, FSz::D, "cvttsd2si"),
+        (false, Sz::Q, FSz::D, "cvtsd2si"), (true, Sz::Q, FSz::D, "cvttsd2si"),
+    ] {
+        for (rd, src) in [(g(0), x(1)), (g(14), x(13))] {
+            t.c(MInst::CvtFToSi { truncate, isz, fsz, rd, rn: src }, format!("{mnemonic} {}, {}", rn(rd, isz), xn(src)));
+        }
+    }
     for (hint, name) in [(0, "prefetchnta"), (1, "prefetcht0"), (2, "prefetcht1"), (3, "prefetcht2")] {
         t.c(MInst::Prefetch { hint, mem: mb(g(13), 17) }, format!("{name} [r13 + 17]"));
         t.c(MInst::Prefetch { hint, mem: mx(g(12), g(9), 2, -32) }, format!("{name} [r12 + r9*4 - 32]"));

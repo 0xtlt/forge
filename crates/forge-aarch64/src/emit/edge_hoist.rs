@@ -333,9 +333,9 @@ pub(super) fn is_candidate_edge_block(lc: &LowerCtx, li: usize) -> bool {
     if !matches!(lc.insts[last], MInst::Jump { .. }) {
         return false;
     }
-    for i in mb.start as usize..last {
+    for inst in &lc.insts[mb.start as usize..last] {
         if !matches!(
-            lc.insts[i],
+            inst,
             MInst::Mov { .. }
                 | MInst::FMov { .. }
                 | MInst::VMov { .. }

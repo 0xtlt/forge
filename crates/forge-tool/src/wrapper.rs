@@ -213,27 +213,40 @@ pub struct Ctx {
     /// The first build of a target directory: nothing to reuse from an
     /// incremental cache, so units are compiled without one and stored.
     pub cold: bool,
+    /// Set `RUSTC_BOOTSTRAP=1` ONLY on the wrapped `rustc` invocation that
+    /// passes `-Zcodegen-backend=...` (when compiling with a stable toolchain
+    /// that matches a Forge plugin).
+    pub rustc_bootstrap: bool,
+}
+
+/// Whether the caller explicitly disabled unstable `-Z` flags via
+/// `RUSTC_BOOTSTRAP=-1` (which forces even a nightly `rustc` to act like
+/// stable and reject `-Zcodegen-backend` / `-Zthreads`).
+pub(crate) fn rustc_bootstrap_disabled() -> bool {
+    std::env::var("RUSTC_BOOTSTRAP").as_deref() == Ok("-1")
 }
 
 impl Ctx {
     pub fn from_env() -> Option<Ctx> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let bootstrap_disabled = rustc_bootstrap_disabled();
         Some(Ctx {
             store_root: PathBuf::from(var("__FORGE_STORE")?),
             no_store: var("__FORGE_NO_STORE").is_some(),
             rustc_id: var("__FORGE_RUSTC_ID")?,
-            backend: var("__FORGE_BACKEND"),
-            backend_id: var("__FORGE_BACKEND_ID").unwrap_or_else(|| "llvm".into()),
+            backend: (!bootstrap_disabled).then(|| var("__FORGE_BACKEND")).flatten(),
+            backend_id: if bootstrap_disabled { "llvm".into() } else { var("__FORGE_BACKEND_ID").unwrap_or_else(|| "llvm".into()) },
             unwind: var("__FORGE_UNWIND").is_some(),
             force_unwind: var("__FORGE_FORCE_UNWIND").is_some(),
             cross: var("__FORGE_CROSS").is_some(),
             host: var("__FORGE_HOST").unwrap_or_else(|| HOST_TARGET.to_string()),
             host_macros: var("__FORGE_HOST_MACROS").is_some(),
-            threads: var("__FORGE_THREADS"),
-            llvm_threads: var("__FORGE_LLVM_THREADS"),
+            threads: (!bootstrap_disabled).then(|| var("__FORGE_THREADS")).flatten(),
+            llvm_threads: (!bootstrap_disabled).then(|| var("__FORGE_LLVM_THREADS")).flatten(),
             session: var("__FORGE_SESSION").map(PathBuf::from),
             workspace_root: var("__FORGE_WORKSPACE_ROOT").map(PathBuf::from),
             cold: var("__FORGE_COLD_TARGET").is_some(),
+            rustc_bootstrap: !bootstrap_disabled && var("__FORGE_RUSTC_BOOTSTRAP").is_some(),
         })
     }
 }
@@ -1824,9 +1837,13 @@ fn clippy_key(driver: Option<&Path>, inv: &Invocation, cwd: &Path, env: impl Fn(
 /// Why a unit that can run the `clippy::cargo` lints is not stored.
 const CARGO_LINTS: &str = "clippy::cargo lints read the whole workspace";
 
-fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>) -> Command {
+fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, bootstrap: bool) -> Command {
     let mut cmd = Command::new(&compiler[0]);
     cmd.args(&compiler[1..]).args(args).args(extra);
+    if bootstrap {
+        debug_assert!(extra.iter().any(|a| a.starts_with("-Zcodegen-backend=")));
+        cmd.env("RUSTC_BOOTSTRAP", "1");
+    }
     if let Some(sdk) = sdkroot {
         cmd.env("SDKROOT", sdk);
     }
@@ -1965,11 +1982,28 @@ fn rustdoc_linker_flags<'a>(host: &str, args: impl Iterator<Item = &'a str>) -> 
 
 pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
     let host = std::env::var("__FORGE_HOST").unwrap_or_else(|_| HOST_TARGET.to_owned());
+    let bootstrap_disabled = rustc_bootstrap_disabled();
     if let Some(flag) = std::env::var_os("__FORGE_RUSTDOC_BACKEND_FLAG") {
-        crate::front::gate_doctest_backend(&mut args, &flag, &host);
+        if bootstrap_disabled {
+            args.retain(|arg| arg != &flag);
+        } else {
+            crate::front::gate_doctest_backend(&mut args, &flag, &host);
+        }
     }
     let extra = rustdoc_linker_flags(&host, args.iter().map(|arg| arg.to_str().unwrap_or_default()));
-    match Command::new(rustdoc).args(extra).args(args).env_remove("__FORGE_RUSTDOC").env_remove("__FORGE_RUSTDOC_BACKEND_FLAG").status() {
+    let needs_bootstrap = !bootstrap_disabled
+        && std::env::var_os("__FORGE_RUSTC_BOOTSTRAP").is_some()
+        && args.iter().any(|a| a.to_str().is_some_and(|s| s.starts_with("-Zcodegen-backend=")));
+    let mut cmd = Command::new(rustdoc);
+    cmd.args(extra)
+        .args(args)
+        .env_remove("__FORGE_RUSTDOC")
+        .env_remove("__FORGE_RUSTDOC_BACKEND_FLAG")
+        .env_remove("__FORGE_RUSTC_BOOTSTRAP");
+    if needs_bootstrap {
+        cmd.env("RUSTC_BOOTSTRAP", "1");
+    }
+    match cmd.status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(e) => {
             eprintln!("forge: cannot run {}: {e}", Path::new(rustdoc).display());
@@ -2036,9 +2070,9 @@ pub fn link_tools_file(session: &Path) -> PathBuf {
     session.with_extension("link")
 }
 
-fn exec_plain(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>) -> i32 {
+fn exec_plain(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, bootstrap: bool) -> i32 {
     let mut lease = crate::scheduler::Lease::acquire();
-    match lease.spawn(&mut command(compiler, args, extra, sdkroot)).and_then(|mut child| child.wait()) {
+    match lease.spawn(&mut command(compiler, args, extra, sdkroot, bootstrap)).and_then(|mut child| child.wait()) {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
             eprintln!("forge: cannot run {}: {e}", compiler[0]);
@@ -2060,17 +2094,19 @@ struct Exit {
 /// it (so non-blocking post-processing like leak scanning does not stall
 /// cargo's pipelined compilation of dependent crates). The directories of
 /// `paths` that are remapped in the outputs are real in the messages.
+#[allow(clippy::too_many_arguments)]
 fn run_rustc<T>(
     compiler: &[String],
     args: &[String],
     extra: &[String],
     sdkroot: Option<&str>,
+    bootstrap: bool,
     paths: Option<&Paths>,
     mut before_line: impl FnMut(&[u8]) -> T,
     mut after_line: impl FnMut(T),
 ) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
     let mut lease = crate::scheduler::Lease::acquire();
-    let mut child = lease.spawn(command(compiler, args, extra, sdkroot).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+    let mut child = lease.spawn(command(compiler, args, extra, sdkroot, bootstrap).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let mut child_out = child.stdout.take().unwrap();
     let out_thread = std::thread::spawn(move || {
         let mut all = Vec::new();
@@ -2596,6 +2632,7 @@ fn note_failure(ctx: &Ctx, inv: &Invocation, marker: Option<&Path>, exit: Exit, 
 struct Unit<'a> {
     /// Set when this unit is being compiled by Forge.
     llvm_only_marker: Option<&'a Path>,
+    uses_forge: bool,
     ctx: &'a Ctx,
     inv: &'a Invocation<'a>,
     paths: &'a Paths,
@@ -2754,13 +2791,14 @@ impl Unit<'_> {
                 pipelined.borrow_mut().insert(path, PipelinedMeta { sha, size: data.len() as u64, stamp, read_started, leak });
             }
         };
-        let mut run = run_rustc(compiler, args, extra, self.sdkroot, Some(self.paths), &before_line, &after_line);
+        let bootstrap = self.uses_forge && self.ctx.rustc_bootstrap;
+        let mut run = run_rustc(compiler, args, extra, self.sdkroot, bootstrap, Some(self.paths), &before_line, &after_line);
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(self.ctx, self.inv, *exit, stderr, started)
         {
             let first = *exit;
             pipelined.borrow_mut().clear();
-            run = run_rustc(compiler, args, extra, self.sdkroot, Some(self.paths), &before_line, &after_line);
+            run = run_rustc(compiler, args, extra, self.sdkroot, bootstrap, Some(self.paths), &before_line, &after_line);
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
                 session_log(self.ctx, "hostretry", self.inv, 0, 0, &how_it_died(first));
             }
@@ -3154,7 +3192,7 @@ fn probe(ctx: &Ctx, rustc: &str, args: &[String]) -> Option<i32> {
 /// `RUSTC_WRAPPER`. Returns the exit code.
 pub fn run(args: &[String]) -> i32 {
     let Some((compiler, rargs)) = split_compiler(args) else { return 2 };
-    let Some(ctx) = Ctx::from_env() else { return exec_plain(compiler, rargs, &[], None) };
+    let Some(ctx) = Ctx::from_env() else { return exec_plain(compiler, rargs, &[], None, false) };
     // What clippy-driver answers also depends on the driver.
     if !is_clippy_driver(&compiler[0])
         && let Some(code) = probe(&ctx, &compiler[0], rargs)
@@ -3167,13 +3205,13 @@ pub fn run(args: &[String]) -> i32 {
     // In particular, bypassing the wrapper here leaves LLVM linking stubs.
     let file_args;
     let expanded = if let [arg] = rargs && let Some(path) = arg.strip_prefix('@') {
-        let Ok(text) = fs::read_to_string(path) else { return exec_plain(compiler, rargs, &[], None) };
+        let Ok(text) = fs::read_to_string(path) else { return exec_plain(compiler, rargs, &[], None, false) };
         file_args = text.lines().map(str::to_owned).collect::<Vec<_>>();
         &file_args
     } else {
         rargs
     };
-    let Some(mut inv) = Invocation::parse(expanded.iter().map(String::as_str)) else { return exec_plain(compiler, rargs, &[], None) };
+    let Some(mut inv) = Invocation::parse(expanded.iter().map(String::as_str)) else { return exec_plain(compiler, rargs, &[], None, false) };
     // The flag goes, not cargo's setting (`CARGO_INCREMENTAL=0`): that one is
     // in cargo's fingerprints, and the next build would compile every
     // workspace crate again. (Arguments in a file stay as they are.)
@@ -3431,18 +3469,19 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     }
     let sdkroot = link_step(ctx, inv, expanded, &mut extra);
     let sdkroot = sdkroot.as_deref();
+    let bootstrap = uses_forge && ctx.rustc_bootstrap;
     if ctx.no_store {
         // Nothing of Forge's is in this rustc: its failures are its own.
         if marker.is_none() && !ctx.host_macros {
-            return exec_plain(compiler, rargs, &extra, sdkroot);
+            return exec_plain(compiler, rargs, &extra, sdkroot, bootstrap);
         }
         let started = SystemTime::now();
-        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, None, |_| {}, |_| {});
+        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, |_| {}, |_| {});
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(ctx, inv, *exit, stderr, started)
         {
             let first = *exit;
-            run = run_rustc(compiler, rargs, &extra, sdkroot, None, |_| {}, |_| {});
+            run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, |_| {}, |_| {});
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
                 session_log(ctx, "hostretry", inv, 0, 0, &how_it_died(first));
             }
@@ -3453,7 +3492,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
                 note_failure(ctx, inv, marker, exit, &stderr, started);
                 exit.code.unwrap_or(1)
             }
-            Err(_) => exec_plain(compiler, rargs, &extra, sdkroot),
+            Err(_) => exec_plain(compiler, rargs, &extra, sdkroot, bootstrap),
         };
     }
 
@@ -3505,7 +3544,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
             }
         }
     }
-    let unit = Unit { llvm_only_marker: marker, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy };
+    let unit = Unit { llvm_only_marker: marker, uses_forge, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy };
     if why_not.is_none() {
         let mut hashes = HashMap::new();
         let mut try_key = |key: &str| -> bool {
@@ -3634,6 +3673,7 @@ mod tests {
                     host_macros: false,
                     workspace_root: None,
                     cold: false,
+                    rustc_bootstrap: false,
                 },
                 paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None, workspace: None },
                 env: BTreeMap::from([("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string())]),
@@ -3853,7 +3893,7 @@ mod tests {
         let inv = Invocation::parse(rest.iter().map(String::as_str)).unwrap();
         assert_eq!(inv.crate_name, "foo");
         // Both programs run on a miss, in cargo's order.
-        let cmd = command(compiler, rest, &["--extra".into()], None);
+        let cmd = command(compiler, rest, &["--extra".into()], None, false);
         assert_eq!(cmd.get_program(), driver.as_str());
         let ran: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(ran[0], rustc);
@@ -4058,19 +4098,25 @@ mod tests {
         let out = &f.paths.out_dir;
         let script = |reported: &str| {
             let text = format!(
-                "#!/bin/sh\necho 'foo: {source}\n\n{source}:' > '{out}/foo-abc.d'\n\
+                "#!/bin/sh\n[ \"$1\" = --ready ] && exit 0\necho 'foo: {source}\n\n{source}:' > '{out}/foo-abc.d'\n\
                  echo metadata > '{out}/libfoo-abc.rmeta'\ntouch -t 200109090146 '{out}/libfoo-abc.rmeta'\n\
                  echo '{{\"$message_type\":\"artifact\",\"artifact\":\"{out}/{reported}\",\"emit\":\"metadata\"}}' >&2\n",
                 source = source.display(),
             );
             fs::write(&rustc, text).unwrap();
             fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+            // A test thread that forks while the script is open for writing
+            // keeps it busy (ETXTBSY) until that child execs.
+            while let Err(e) = std::process::Command::new(&rustc).arg("--ready").status() {
+                assert_eq!(e.raw_os_error(), Some(libc::ETXTBSY), "{e}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         };
         let line = inc_check(&f);
         let inv = parse_invocation(&line).unwrap();
         let store = Store::new(&f.ctx.store_root);
         let k1 = "a".repeat(64);
-        let unit = Unit { llvm_only_marker: None, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false };
         let compiler = [rustc.to_str().unwrap().to_string()];
 
         // One that is not there makes the unit incomplete.
@@ -4804,7 +4850,7 @@ mod tests {
             fs::File::create_new(&session).unwrap();
             let ctx = Ctx { session: Some(session.clone()), ..self.f.ctx.clone() };
             let store = Store::new(&ctx.store_root);
-            let unit = Unit { llvm_only_marker: None, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1: self.key_in(&self.cmd, &self.root), complete: true, sdkroot: None, clippy: false };
+            let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1: self.key_in(&self.cmd, &self.root), complete: true, sdkroot: None, clippy: false };
             assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None), 0);
             fs::read_to_string(session).unwrap().trim().rsplit('\t').next().unwrap().to_owned()
         }
@@ -5024,7 +5070,7 @@ mod tests {
         assert_eq!(a.compile("code", "'# env-dep:CARGO_PKG_FORGE_UNSET'"), "stored");
         let (path, m) = found(&b).expect("a hit in the other checkout");
         let inv = parse_invocation(&b.cmd).unwrap();
-        let unit = Unit { llvm_only_marker: None, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false };
         unit.restore(&unit.k1, &path, &m).unwrap();
         let dep = fs::read_to_string(Path::new(&b.f.paths.out_dir).join("foo-abc.d")).unwrap();
         assert!(dep.contains(&format!("\n{}:\n", b.root.join("crates/foo/src/lib.rs").display())), "{dep}");
@@ -5366,7 +5412,7 @@ mod tests {
         let cmd = f.cmdline();
         let inv = parse_invocation(&cmd).unwrap();
         let store = Store::new(&f.ctx.store_root);
-        let unit = Unit { llvm_only_marker: None, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, sdkroot: None, clippy: false };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, sdkroot: None, clippy: false };
         let mut m = Manifest { stderr: store.ingest_replay(b"").unwrap(), ..Manifest::default() };
         let name = "libfoo-abc.rlib";
         let old = inv.out_dir.join(name);

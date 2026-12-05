@@ -3,8 +3,8 @@
 //! | mode               | cargo `-j`     | `-Zthreads`          | macOS QoS |
 //! |--------------------|----------------|----------------------|-----------|
 //! | `eco`, or `auto` on battery | half the P-cores | 1         | utility   |
-//! | `auto` on AC       | cores - 4      | 2 (1 for LLVM units) | default   |
-//! | `max`              | every core     | 4                    | default   |
+//! | `auto` on AC       | cores − min(4, cores/4) (all cores if ≤ 4) | 2 (1 for LLVM units) | default |
+//! | `max`, or `auto` in CI | every core | 4                    | default   |
 //!
 //! `-j` on the command line, `FORGE_JOBS`, `CARGO_BUILD_JOBS` and cargo's
 //! `build.jobs` replace the first, `FORGE_THREADS` the second. The machine's
@@ -46,13 +46,43 @@ impl Mode {
 pub trait Machine {
     /// The machine runs on its battery. False when that cannot be known.
     fn on_battery(&self) -> bool;
+    /// Headless CI runner (no interactive user sharing the machine).
+    fn in_ci(&self) -> bool {
+        false
+    }
     fn cores(&self) -> usize;
     fn p_cores(&self) -> usize;
+}
+
+/// Standard environment variables set by headless CI runners.
+const CI_VARS: &[&str] = &[
+    "CI",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "BUILDKITE",
+    "CIRCLECI",
+    "JENKINS_URL",
+    "TF_BUILD",
+    "TRAVIS",
+    "BITBUCKET_BUILD_NUMBER",
+];
+
+fn ci_env(var: impl Fn(&str) -> Option<String>) -> bool {
+    CI_VARS.iter().any(|name| {
+        var(name).is_some_and(|v| {
+            let v = v.trim();
+            !v.is_empty() && !v.eq_ignore_ascii_case("false") && v != "0"
+        })
+    })
 }
 
 pub struct Host;
 
 impl Machine for Host {
+    fn in_ci(&self) -> bool {
+        ci_env(|name| std::env::var(name).ok())
+    }
+
     fn on_battery(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
@@ -208,15 +238,21 @@ pub struct Budget {
 }
 
 impl Budget {
+    fn max_budget(cores: usize) -> Budget {
+        let threads = cores.min(4);
+        Budget { jobs: cores, threads, llvm_threads: threads, background: false }
+    }
+
     pub fn of(mode: Mode, machine: &impl Machine) -> Budget {
         let cores = machine.cores().max(1);
         match mode {
-            Mode::Max => {
-                let threads = cores.min(4);
-                Budget { jobs: cores, threads, llvm_threads: threads, background: false }
-            }
+            Mode::Max => Self::max_budget(cores),
+            Mode::Auto if machine.in_ci() => Self::max_budget(cores),
             Mode::Auto if !machine.on_battery() => {
-                let jobs = cores.saturating_sub(RESERVED_CORES).max(1);
+                // Reserve up to RESERVED_CORES proportionally on larger hosts so
+                // 2-4 core runners/containers/laptops are never throttled to -j 1.
+                let reserved = if cores <= 4 { 0 } else { (cores / 4).min(RESERVED_CORES) };
+                let jobs = cores.saturating_sub(reserved).max(1);
                 Budget { jobs, threads: jobs.min(2), llvm_threads: 1, background: false }
             }
             Mode::Auto | Mode::Eco => Budget { jobs: (machine.p_cores() / 2).max(1), threads: 1, llvm_threads: 1, background: true },
@@ -411,6 +447,7 @@ mod tests {
 
     struct Fake {
         battery: bool,
+        ci: bool,
         cores: usize,
         p_cores: usize,
     }
@@ -418,6 +455,9 @@ mod tests {
     impl Machine for Fake {
         fn on_battery(&self) -> bool {
             self.battery
+        }
+        fn in_ci(&self) -> bool {
+            self.ci
         }
         fn cores(&self) -> usize {
             self.cores
@@ -428,7 +468,7 @@ mod tests {
     }
 
     /// An M4 Pro.
-    const M4: Fake = Fake { battery: false, cores: 14, p_cores: 10 };
+    const M4: Fake = Fake { battery: false, ci: false, cores: 14, p_cores: 10 };
 
     #[test]
     fn the_flag_wins_over_the_variable_and_the_default_is_auto() {
@@ -445,34 +485,60 @@ mod tests {
     #[test]
     fn budgets_follow_the_power_source() {
         let battery = Fake { battery: true, ..M4 };
+        let ci = Fake { ci: true, ..M4 };
         let eco = Budget { jobs: 5, threads: 1, llvm_threads: 1, background: true };
         assert_eq!(Budget::of(Mode::Eco, &M4), eco);
         assert_eq!(Budget::of(Mode::Eco, &battery), eco);
+        assert_eq!(Budget::of(Mode::Eco, &ci), eco);
         assert_eq!(Budget::of(Mode::Auto, &battery), eco);
-        assert_eq!(Budget::of(Mode::Auto, &M4), Budget { jobs: 10, threads: 2, llvm_threads: 1, background: false });
+        assert_eq!(Budget::of(Mode::Auto, &M4), Budget { jobs: 11, threads: 2, llvm_threads: 1, background: false });
         let max = Budget { jobs: 14, threads: 4, llvm_threads: 4, background: false };
         assert_eq!(Budget::of(Mode::Max, &M4), max);
         assert_eq!(Budget::of(Mode::Max, &battery), max);
+        assert_eq!(Budget::of(Mode::Auto, &ci), max);
+        // 16+ cores still cap the interactive reservation at RESERVED_CORES (4).
+        let big = Fake { battery: false, ci: false, cores: 24, p_cores: 16 };
+        assert_eq!(Budget::of(Mode::Auto, &big), Budget { jobs: 20, threads: 2, llvm_threads: 1, background: false });
     }
 
     #[test]
-    fn small_machines_keep_one_job() {
-        for cores in 1..=5 {
-            let m = Fake { battery: false, cores, p_cores: 1 };
-            assert_eq!(Budget::of(Mode::Auto, &m), Budget { jobs: 1, threads: 1, llvm_threads: 1, background: false });
+    fn small_machines_and_ci_use_all_cores() {
+        for (cores, expected_auto_jobs) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 4), (6, 5), (8, 6)] {
+            let m = Fake { battery: false, ci: false, cores, p_cores: 1 };
+            assert_eq!(
+                Budget::of(Mode::Auto, &m),
+                Budget { jobs: expected_auto_jobs, threads: expected_auto_jobs.min(2), llvm_threads: 1, background: false },
+                "cores={cores}"
+            );
             assert_eq!(Budget::of(Mode::Eco, &m).jobs, 1);
             assert_eq!(Budget::of(Mode::Max, &m).jobs, cores);
             assert_eq!(Budget::of(Mode::Max, &m).threads, cores.min(4));
+            let ci = Fake { ci: true, ..m };
+            assert_eq!(Budget::of(Mode::Auto, &ci), Budget::of(Mode::Max, &ci), "ci cores={cores}");
         }
+    }
+
+    #[test]
+    fn ci_env_detection() {
+        let with = |k: &'static str, v: &'static str| ci_env(|name| (name == k).then(|| v.to_string()));
+        assert!(with("CI", "true"));
+        assert!(with("CI", "1"));
+        assert!(with("GITHUB_ACTIONS", "true"));
+        assert!(with("GITLAB_CI", "true"));
+        assert!(!with("CI", ""));
+        assert!(!with("CI", "false"));
+        assert!(!with("CI", "FALSE"));
+        assert!(!with("CI", "0"));
+        assert!(!ci_env(|_| None));
     }
 
     #[test]
     fn forge_threads_replaces_every_unit_s() {
         let auto = Budget::of(Mode::Auto, &M4);
         let set = |v| auto.with_threads(Some(v)).map(|b| (b.threads, b.llvm_threads, b.jobs));
-        assert_eq!(set("6"), Ok((6, 6, 10)));
-        assert_eq!(set("0"), Ok((1, 1, 10)));
-        assert_eq!(set(""), Ok((2, 1, 10)));
+        assert_eq!(set("6"), Ok((6, 6, 11)));
+        assert_eq!(set("0"), Ok((1, 1, 11)));
+        assert_eq!(set(""), Ok((2, 1, 11)));
         assert!(set("all").is_err());
         assert_eq!(auto.with_threads(None), Ok(auto));
     }
@@ -499,21 +565,21 @@ mod tests {
         let budget = Budget::of(Mode::Auto, &M4);
         let choose = |s: JobSettings| Jobs::choose(&s, &budget, 14).map(|j| (j.count, j.forward, j.explicit));
         let none = JobSettings::default;
-        assert_eq!(choose(none()), Ok((10, true, false)));
+        assert_eq!(choose(none()), Ok((11, true, false)));
         assert_eq!(choose(JobSettings { flag: Some("3"), forge: Some("7"), cargo: Some("9"), ..none() }), Ok((3, false, true)));
         assert_eq!(choose(JobSettings { flag: Some("-2"), ..none() }), Ok((12, false, true)));
         assert_eq!(choose(JobSettings { flag: Some("-99"), ..none() }), Ok((1, false, true)));
         assert_eq!(choose(JobSettings { flag: Some("default"), ..none() }), Ok((14, false, true)));
         // Cargo's own error.
-        assert_eq!(choose(JobSettings { flag: Some("x"), ..none() }), Ok((10, false, false)));
+        assert_eq!(choose(JobSettings { flag: Some("x"), ..none() }), Ok((11, false, false)));
         assert_eq!(choose(JobSettings { forge: Some("7"), cargo: Some("9"), ..none() }), Ok((7, true, true)));
         assert!(choose(JobSettings { forge: Some("0"), ..none() }).is_err());
         assert_eq!(choose(JobSettings { cargo: Some("9"), ..none() }), Ok((9, false, true)));
-        assert_eq!(choose(JobSettings { cargo: Some(""), ..none() }), Ok((10, true, false)));
+        assert_eq!(choose(JobSettings { cargo: Some(""), ..none() }), Ok((11, true, false)));
         // Set, to what only cargo knows.
-        assert_eq!(choose(JobSettings { cargo: Some("?"), ..none() }), Ok((10, false, false)));
+        assert_eq!(choose(JobSettings { cargo: Some("?"), ..none() }), Ok((11, false, false)));
         // Cargo would warn that it ignores `-j`.
-        assert_eq!(choose(JobSettings { jobserver: true, ..none() }), Ok((10, false, false)));
+        assert_eq!(choose(JobSettings { jobserver: true, ..none() }), Ok((11, false, false)));
         assert_eq!(choose(JobSettings { jobserver: true, forge: Some("7"), ..none() }), Ok((7, false, true)));
     }
 

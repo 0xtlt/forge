@@ -646,8 +646,9 @@ pub const TRAP_BRK_IMM: u16 = 0x100;
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct SwitchData {
     /// `(case value, target)`. Case values are compared against the
-    /// selector's bit pattern zero-extended to u64. Must be unique. The
-    /// selector must be at most 64 bits wide (no i128 switches).
+    /// selector's bit pattern zero-extended to u64. Of equal case values the
+    /// first one wins (later ones are dead). The selector must be at most 64
+    /// bits wide (no i128 switches).
     pub cases: Vec<(u64, BlockCall)>,
     pub default: BlockCall,
 }

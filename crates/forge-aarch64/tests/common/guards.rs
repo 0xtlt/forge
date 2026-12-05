@@ -22,7 +22,7 @@ pub fn emit(blocks: &[&[MInst]]) -> Vec<u32> {
     }
     lc.num_mblock_ids = blocks.len() as u32;
     let cf = finish(&mut lc, &mut EmitCtx::default(), &reg_env(false), f, &module.decls).unwrap();
-    cf.code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+    cf.code.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
 }
 
 pub fn is_ccmp(w: u32) -> bool {

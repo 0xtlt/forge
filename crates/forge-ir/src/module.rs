@@ -1284,18 +1284,18 @@ mod name_index_tests {
         for i in (0..500).step_by(2) {
             decls.rename_func(ids[i], format!("renamed_{i}"));
         }
-        for i in 0..500 {
+        for (i, &id) in ids.iter().enumerate() {
             if i % 2 == 0 {
                 assert_eq!(decls.func_by_name(&format!("sym_{i}")), None);
-                assert_eq!(decls.func_by_name(&format!("renamed_{i}")), Some(ids[i]));
+                assert_eq!(decls.func_by_name(&format!("renamed_{i}")), Some(id));
             } else {
-                assert_eq!(decls.func_by_name(&format!("sym_{i}")), Some(ids[i]));
+                assert_eq!(decls.func_by_name(&format!("sym_{i}")), Some(id));
             }
         }
         decls.rebuild_indices();
-        for i in 0..500 {
+        for (i, &id) in ids.iter().enumerate() {
             let expected = if i % 2 == 0 { format!("renamed_{i}") } else { format!("sym_{i}") };
-            assert_eq!(decls.func_by_name(&expected), Some(ids[i]));
+            assert_eq!(decls.func_by_name(&expected), Some(id));
         }
     }
 }
