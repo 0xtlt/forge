@@ -1422,6 +1422,26 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst);
             return;
         }
+        // `_addcarry_u{32,64}` / `_subborrow_u{32,64}`: baseline `adc`/`sbb`,
+        // called without feature detection (num-bigint). Returns `(carry, sum)`.
+        "llvm.x86.addcarry.32" | "llvm.x86.addcarry.64" | "llvm.x86.subborrow.32" | "llvm.x86.subborrow.64" => {
+            let kind = if name.contains("addcarry") { forge_ir::OverflowOp::Uadd } else { forge_ir::OverflowOp::Usub };
+            let c_in = op(fx, 0).load_scalar(fx);
+            let (a, b) = (op(fx, 1).load_scalar(fx), op(fx, 2).load_scalar(fx));
+            let ty = fx.bcx.ty(a);
+            let c_in = fx.bcx.icmp_imm(IntCC::Ne, c_in, 0);
+            let c_in = fx.bcx.int_cast(c_in, ty, false);
+            let (partial, first) = fx.bcx.overflow(kind, a, b);
+            let (result, second) = fx.bcx.overflow(kind, partial, c_in);
+            let carry = fx.bcx.bor(first, second);
+            let carry_place = ret.place_field(fx, rustc_abi::FieldIdx::from_usize(0));
+            let carry_layout = carry_place.layout();
+            carry_place.write_cvalue(fx, CValue::by_val(carry, carry_layout));
+            let result_place = ret.place_field(fx, rustc_abi::FieldIdx::from_usize(1));
+            let result_layout = result_place.layout();
+            result_place.write_cvalue(fx, CValue::by_val(result, result_layout));
+            return;
+        }
         _ => {}
     }
     if name.starts_with("llvm.x86.") {

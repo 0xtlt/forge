@@ -155,6 +155,27 @@ fn main() {
         let mask = std::hint::black_box(std::array::from_fn(|i| (37 * i + 15) as u8));
         if is_x86_feature_detected!("ssse3") { unsafe { sse2::check_packed128(&a, &mask) } }
         if is_x86_feature_detected!("avx2") { unsafe { sse2::check_packed256(&a, &mask) } }
+        // `adc`/`sbb`: no feature needed (num-bigint calls these directly).
+        use std::arch::x86_64::{_addcarry_u32, _addcarry_u64, _subborrow_u32, _subborrow_u64};
+        for &(c, a, b) in std::hint::black_box(&[(0u8, u64::MAX, 1u64), (1, u64::MAX, 0), (1, 5, 7), (0, 0, 0), (1, u64::MAX, u64::MAX), (2, 3, 4)]) {
+            let mut out = 0;
+            let carry = _addcarry_u64(c, a, b, &mut out);
+            let wide = u128::from(a) + u128::from(b) + u128::from(c != 0);
+            assert_eq!((carry, out), ((wide >> 64) as u8, wide as u64));
+            let borrow = _subborrow_u64(c, a, b, &mut out);
+            let (d, o1) = a.overflowing_sub(b);
+            let (d, o2) = d.overflowing_sub(u64::from(c != 0));
+            assert_eq!((borrow, out), (u8::from(o1 | o2), d));
+            let mut out = 0;
+            let (a, b) = (a as u32, b as u32);
+            let carry = _addcarry_u32(c, a, b, &mut out);
+            let wide = u64::from(a) + u64::from(b) + u64::from(c != 0);
+            assert_eq!((carry, out), ((wide >> 32) as u8, wide as u32));
+            let borrow = _subborrow_u32(c, a, b, &mut out);
+            let (d, o1) = a.overflowing_sub(b);
+            let (d, o2) = d.overflowing_sub(u32::from(c != 0));
+            assert_eq!((borrow, out), (u8::from(o1 | o2), d));
+        }
     }
 
     let mut x = 0x9e3779b97f4a7c15u64;
