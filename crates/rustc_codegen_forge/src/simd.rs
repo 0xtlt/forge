@@ -2258,6 +2258,110 @@ pub(crate) fn codegen_cpuid<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &
     true
 }
 
+fn x86_cpuid_kept_feature(name: &str) -> bool {
+    matches!(name, "tsc" | "mmx" | "fxsr" | "sse" | "sse2" | "popcnt" | "lzcnt")
+}
+
+fn x86_std_detect_kept_mask<'tcx>(tcx: rustc_middle::ty::TyCtxt<'tcx>, detect_mod: rustc_hir::def_id::DefId) -> Option<u128> {
+    let feature_did = tcx
+        .module_children(detect_mod)
+        .iter()
+        .find(|child| child.ident.as_str() == "Feature")
+        .and_then(|child| child.res.opt_def_id())?;
+    let adt = tcx.adt_def(feature_did);
+    let mut mask = 0u128;
+    for (vid, variant) in adt.variants().iter_enumerated() {
+        if x86_cpuid_kept_feature(variant.name.as_str()) {
+            let bit = adt.discriminant_for_variant(tcx, vid).val as u32;
+            if bit < 128 {
+                mask |= 1u128 << bit;
+            }
+        }
+    }
+    Some(mask)
+}
+
+/// Masks `std::is_x86_feature_detected!` against prebuilt `libstd` so runtime dispatch matches `codegen_cpuid`.
+pub(crate) fn codegen_x86_std_detect_call<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    instance: rustc_middle::ty::Instance<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    ret_place: CPlace<'tcx>,
+    target: Option<forge_ir::Block>,
+) -> bool {
+    if fx.tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 || crate::is_win64(&fx.tcx.sess.target) {
+        return false;
+    }
+    let did = instance.def_id();
+    if did.is_local() || fx.tcx.crate_name(did.krate).as_str() != "std_detect" {
+        return false;
+    }
+    let finish_false = |fx: &mut FunctionCx<'_, '_, 'tcx>| {
+        let z = fx.bcx.iconst(Type::I8, 0);
+        ret_place.write_cvalue(fx, CValue::by_val(z, ret_place.layout()));
+        match target {
+            Some(t) => fx.bcx.jump(t, &[]),
+            None => fx.bcx.trap(1),
+        }
+    };
+    let parent = fx.tcx.parent(did);
+    let parent_path = fx.tcx.def_path(parent).to_string_no_crate_verbose();
+    if parent_path == "::detect::arch::x86::__is_feature_detected" {
+        if !x86_cpuid_kept_feature(fx.tcx.item_name(did).as_str()) {
+            finish_false(fx);
+            return true;
+        }
+        return false;
+    }
+    let Some(name) = fx.tcx.opt_item_name(did) else { return false };
+    let detect_mod = match (parent_path.as_str(), name.as_str()) {
+        ("::detect::cache", "test") => fx.tcx.parent(parent),
+        ("::detect", "check_for") => parent,
+        _ => return false,
+    };
+    if args.len() != 1 {
+        return false;
+    }
+    let mask = *fx.mcx.x86_detect_kept_mask.get_or_insert_with(|| x86_std_detect_kept_mask(fx.tcx, detect_mod));
+    let Some(mask) = mask else { return false };
+    let raw = codegen_operand(fx, &args[0].node).load_scalar(fx);
+    if let Some(k) = fx.bcx.func.iconst_value(raw) {
+        let bit = if fx.bcx.ty(raw) == Type::I8 { u64::from(k as u8) } else { u64::from(k as u32) };
+        if bit >= 128 || (mask & (1u128 << bit)) == 0 {
+            finish_false(fx);
+            return true;
+        }
+        return false;
+    }
+    let bit32 = if fx.bcx.ty(raw) == Type::I32 { raw } else { fx.bcx.int_cast(raw, Type::I32, false) };
+    let in_lo = fx.bcx.icmp_imm(IntCC::Ult, bit32, 64);
+    let in_hi_lo = fx.bcx.icmp_imm(IntCC::Uge, bit32, 64);
+    let in_hi_hi = fx.bcx.icmp_imm(IntCC::Ult, bit32, 128);
+    let in_hi = fx.bcx.band(in_hi_lo, in_hi_hi);
+    let sh_lo = fx.bcx.int_cast(bit32, Type::I64, false);
+    let c64 = fx.bcx.iconst(Type::I64, 64);
+    let sh_hi = fx.bcx.isub(sh_lo, c64);
+    let lo = fx.bcx.iconst(Type::I64, mask as u64 as i64);
+    let hi = fx.bcx.iconst(Type::I64, (mask >> 64) as u64 as i64);
+    let lo_shifted = fx.bcx.ushr(lo, sh_lo);
+    let hi_shifted = fx.bcx.ushr(hi, sh_hi);
+    let lo_bit = fx.bcx.band_imm(lo_shifted, 1);
+    let hi_bit = fx.bcx.band_imm(hi_shifted, 1);
+    let zero64 = fx.bcx.iconst(Type::I64, 0);
+    let sel_hi = fx.bcx.select(in_hi, hi_bit, zero64);
+    let kept = fx.bcx.select(in_lo, lo_bit, sel_hi);
+    let allowed = fx.bcx.icmp_imm(IntCC::Ne, kept, 0);
+    let call_block = fx.bcx.create_block();
+    let false_block = fx.bcx.create_block();
+    fx.bcx.brif(allowed, call_block, &[], false_block, &[]);
+    fx.bcx.seal_block(false_block);
+    fx.bcx.switch_to_block(false_block);
+    finish_false(fx);
+    fx.bcx.seal_block(call_block);
+    fx.bcx.switch_to_block(call_block);
+    false
+}
+
 /// `llvm.x86.*` intrinsics called by `core::arch`. Forge's x86-64 target has
 /// the baseline features only (SSE2), and `cpuid` hides the others (see
 /// `codegen_cpuid`), so code behind run-time feature detection is never

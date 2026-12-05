@@ -785,6 +785,12 @@ pub(crate) fn codegen_terminator_call_to_block<'tcx>(
                 }
                 return;
             }
+            InstanceKind::Item(_) => {
+                if crate::simd::codegen_x86_std_detect_call(fx, instance, args, ret_place, target) {
+                    return;
+                }
+                Some(instance)
+            }
             _ => Some(instance),
         }
     } else {

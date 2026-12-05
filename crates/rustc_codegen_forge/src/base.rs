@@ -60,6 +60,8 @@ pub(crate) struct ModuleCx<'tcx> {
     def_path_names: FxHashMap<rustc_hir::def_id::DefId, String>,
     /// Cached `fp16` target-feature check per `DefId` (AArch64 only, when `explicit_fp16` is `None`).
     fp16_defs: FxHashMap<rustc_hir::def_id::DefId, bool>,
+    /// Cached bitmask of `std_detect` x86 `Feature` discriminants kept by `codegen_cpuid`.
+    pub(crate) x86_detect_kept_mask: Option<Option<u128>>,
     /// Per-CGU caches for rustc's `layout_of` and `fn_abi_of_instance` queries.
     layouts: RefCell<FxHashMap<Ty<'tcx>, TyAndLayout<'tcx>>>,
     fn_abis: RefCell<FxHashMap<Instance<'tcx>, &'tcx FnAbi<'tcx, Ty<'tcx>>>>,
@@ -149,6 +151,7 @@ impl<'tcx> ModuleCx<'tcx> {
             last_debug_line: None,
             def_path_names: FxHashMap::default(),
             fp16_defs: FxHashMap::default(),
+            x86_detect_kept_mask: None,
             layouts: RefCell::new(FxHashMap::default()),
             fn_abis: RefCell::new(FxHashMap::default()),
             explicit_fp16,
