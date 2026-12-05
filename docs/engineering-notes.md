@@ -2152,6 +2152,13 @@ LLVM and Forge producers and consumers in both directions.
 .\scripts\windows\test-x64-workloads.ps1
 ```
 
+`test-x64.ps1` and `test-x64-workloads.ps1` target the host of the `rustc` on
+`PATH` (`-Target` picks one). With an MSVC toolchain they compare
+`x86_64-pc-windows-msvc` code and need no MinGW: `test-x64.ps1` skips the
+unwind suite, and the workloads build with `panic=abort` on both sides so
+Forge, not the LLVM fallback, compiles them. `test-x64-rust-abi.ps1` runs on
+either host; `test-x64-ffi.ps1` still links with GCC.
+
 To compile and test the workspace with Cargo invoking the backend directly,
 keep the bootstrap DLL in its original directory and use a separate target
 directory. The C/C++ test drivers use GCC and G++.
