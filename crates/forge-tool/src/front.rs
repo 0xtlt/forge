@@ -1369,6 +1369,46 @@ pub(crate) fn target_runner(args: &CargoArgs, tc: Option<&Toolchain>, triple: &s
     Ok(found.map(|words| resolve_runner(words, config_root.as_deref())))
 }
 
+/// Cargo's `[env]`, which it also sets for the programs it runs (tests
+/// included): `(name, value, force)`. Without `force`, a variable that is
+/// already set keeps its value. A `relative` value is a path read from the
+/// directory that holds the nearest `.cargo/config.toml`.
+pub(crate) fn config_env(args: &CargoArgs, tc: Option<&Toolchain>) -> Result<Vec<(String, String, bool)>, String> {
+    // Most builds have none: cargo is only asked when a file may set one.
+    let plain = args.config_args.overrides.is_empty() && args.config_args.directory.is_none();
+    if plain && !cargo_config_mentions(&["env", "include"]) {
+        return Ok(Vec::new());
+    }
+    let Some(tc) = tc else { return Err("no toolchain to ask".into()) };
+    let place = ConfigPlace::of(args)?;
+    let Some(Json::Obj(vars)) = query_config(tc, &args.config_args, &place, "env")? else { return Ok(Vec::new()) };
+    let root = place.start.as_deref().and_then(|start| start.ancestors().find(|dir| config_file(&dir.join(".cargo")).is_file()));
+    Ok(env_entries(&vars, root))
+}
+
+/// The entries of an `[env]` table: `NAME = "value"` or `NAME = { value,
+/// force, relative }`.
+fn env_entries(vars: &[(String, Json)], root: Option<&Path>) -> Vec<(String, String, bool)> {
+    vars.iter()
+        .filter_map(|(name, entry)| {
+            let (value, force, relative) = match entry {
+                Json::Str(value) => (value.clone(), false, false),
+                Json::Obj(fields) => {
+                    let field = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+                    let Some(Json::Str(value)) = field("value") else { return None };
+                    (value.clone(), matches!(field("force"), Some(Json::Bool(true))), matches!(field("relative"), Some(Json::Bool(true))))
+                }
+                _ => return None,
+            };
+            let value = match root {
+                Some(root) if relative => root.join(&value).to_string_lossy().into_owned(),
+                _ => value,
+            };
+            Some((name.clone(), value, force))
+        })
+        .collect()
+}
+
 /// `None` leaves resolution to Cargo. A list may have more entries in a
 /// lower-priority config, so finish walking the hierarchy before using it.
 fn read_targets(dirs: impl Iterator<Item = PathBuf>, env_target: Option<&OsStr>) -> Result<Option<Vec<String>>, String> {
@@ -3587,5 +3627,21 @@ mod tests {
         let none = tables(r#"{"cfg(unix)":{"linker":"cc"},"aarch64-apple-darwin":{"runner":""},"cfg(all())":{"runner":[]},"cfg(any())":{"runner":["a",1]}}"#);
         assert_eq!(runner_in(&none, "aarch64-apple-darwin", never), None);
         assert_eq!(runner_in(&[], "aarch64-apple-darwin", never), None);
+    }
+
+    #[test]
+    fn config_env_entries() {
+        let parse = |text: &str| match Json::parse(text) {
+            Some(Json::Obj(vars)) => vars,
+            other => panic!("{other:?}"),
+        };
+        let vars = parse(r#"{"FORCED":{"force":true,"value":"forced"},"PLAIN":"yes","REL":{"relative":true,"value":"data/x"},"ODD":1,"NOVALUE":{"force":true}}"#);
+        let root = Path::new("/work");
+        assert_eq!(
+            env_entries(&vars, Some(root)),
+            [("FORCED".into(), "forced".into(), true), ("PLAIN".into(), "yes".into(), false), ("REL".into(), root.join("data/x").to_string_lossy().into_owned(), false)]
+        );
+        // Without a known root, a relative value stays as written.
+        assert_eq!(env_entries(&vars, None)[2], ("REL".into(), "data/x".into(), false));
     }
 }

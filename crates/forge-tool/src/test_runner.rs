@@ -1127,7 +1127,17 @@ pub fn run(args: &[String]) -> i32 {
     let targets = toolchain.as_ref().map_or_else(|| parsed.targets.clone(), |tc| crate::front::build_targets(&parsed, tc));
     let host = toolchain.as_ref().map_or("", |tc| tc.host());
     let mut runners: HashMap<&str, Vec<String>> = HashMap::new();
+    // Cargo's `[env]`: like cargo, only what is not set already, unless forced.
+    let config_env: Vec<(OsString, OsString)> = match crate::front::config_env(&parsed, toolchain.as_ref()) {
+        Ok(vars) => vars.into_iter().filter(|(name, _, force)| *force || std::env::var_os(name).is_none()).map(|(name, value, _)| (name.into(), value.into())).collect(),
+        Err(e) => {
+            eprintln!("forge test --fast: cannot read cargo's [env], tests run without it: {e}");
+            Vec::new()
+        }
+    };
     for binary in &mut binaries {
+        // First: what cargo sets itself wins over the configuration.
+        binary.env.splice(0..0, config_env.iter().cloned());
         let triple = triple_of(binary, &targets, host);
         let (var, value) = library_path(binary, binary.target_dir().as_deref(), &linked, toolchain.as_ref().map(|tc| tc.sysroot()), triple);
         binary.env.push((var.into(), value));
