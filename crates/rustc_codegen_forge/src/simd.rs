@@ -2414,6 +2414,18 @@ pub(crate) fn codegen_x86_std_detect_call<'tcx>(
 /// `codegen_cpuid`), so code behind run-time feature detection is never
 /// selected: intrinsics of other features abort if they are ever reached.
 /// The SSE2 ones in common use are emulated lane by lane.
+/// The low `n` bits of `v` (all of `v` when `n` is at least its width).
+/// IR shifts take the amount modulo the width, so the wide case is a select.
+fn low_bits(fx: &mut FunctionCx<'_, '_, '_>, v: Value, n: Value) -> Value {
+    let ty = fx.bcx.ty(v);
+    let one = fx.bcx.iconst(ty, 1);
+    let bit = fx.bcx.ishl(one, n);
+    let mask = fx.bcx.isub(bit, one);
+    let low = fx.bcx.band(v, mask);
+    let all = fx.bcx.icmp_imm(IntCC::Uge, n, i64::from(ty.bits()));
+    fx.bcx.select(all, v, low)
+}
+
 fn codegen_x86_intrinsic_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     name: &str,
@@ -3121,6 +3133,64 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let more = fx.bcx.icmp_imm(IntCC::Ult, n, 16);
             fx.bcx.brif(more, head, &[n], exit, &[]);
             fx.bcx.switch_to_block(exit);
+        }
+        // BEXTR (BMI1, and TBM's BEXTRI with an immediate control): the
+        // `len` bits of `x` from bit `start`, start = ctl[7:0],
+        // len = ctl[15:8]; bits past the operand width read as zero.
+        "bextr.32" | "bextr.64" | "bextri.u32" | "bextri.u64" => {
+            let x = op(fx, 0).load_scalar(fx);
+            let ctl = op(fx, 1).load_scalar(fx);
+            let ty = fx.bcx.ty(x);
+            let width = i64::from(ty.bits());
+            let start = fx.bcx.band_imm(ctl, 0xFF);
+            let eight = fx.bcx.iconst(ty, 8);
+            let len = fx.bcx.ushr(ctl, eight);
+            let len = fx.bcx.band_imm(len, 0xFF);
+            let zero = fx.bcx.iconst(ty, 0);
+            let shifted = fx.bcx.ushr(x, start);
+            let past = fx.bcx.icmp_imm(IntCC::Uge, start, width);
+            let shifted = fx.bcx.select(past, zero, shifted);
+            let r = low_bits(fx, shifted, len);
+            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        }
+        // BZHI (BMI2): `x` with the bits from index n = idx[7:0] up cleared.
+        "bzhi.32" | "bzhi.64" => {
+            let x = op(fx, 0).load_scalar(fx);
+            let idx = op(fx, 1).load_scalar(fx);
+            let n = fx.bcx.band_imm(idx, 0xFF);
+            let r = low_bits(fx, x, n);
+            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        }
+        // PDEP / PEXT (BMI2): a loop over the mask's bit positions. PDEP puts
+        // the next low bit of `x` at each set mask bit; PEXT gathers the bits
+        // of `x` under the mask into the low bits of the result.
+        "pdep.32" | "pdep.64" | "pext.32" | "pext.64" => {
+            let x = op(fx, 0).load_scalar(fx);
+            let mask = op(fx, 1).load_scalar(fx);
+            let ty = fx.bcx.ty(x);
+            let deposit = base.starts_with("pdep");
+            let head = fx.bcx.create_block();
+            let i = fx.bcx.append_block_param(head, ty);
+            let acc = fx.bcx.append_block_param(head, ty);
+            let k = fx.bcx.append_block_param(head, ty);
+            let exit = fx.bcx.create_block();
+            let r = fx.bcx.append_block_param(exit, ty);
+            let zero = fx.bcx.iconst(ty, 0);
+            fx.bcx.jump(head, &[zero, zero, zero]);
+            fx.bcx.switch_to_block(head);
+            let m = fx.bcx.ushr(mask, i);
+            let selected = fx.bcx.band_imm(m, 1);
+            let (from, to) = if deposit { (k, i) } else { (i, k) };
+            let bit = fx.bcx.ushr(x, from);
+            let bit = fx.bcx.band(bit, selected);
+            let bit = fx.bcx.ishl(bit, to);
+            let acc = fx.bcx.bor(acc, bit);
+            let k = fx.bcx.iadd(k, selected);
+            let next = fx.bcx.iadd_imm(i, 1);
+            let more = fx.bcx.icmp_imm(IntCC::Ult, next, i64::from(ty.bits()));
+            fx.bcx.brif(more, head, &[next, acc, k], exit, &[acc]);
+            fx.bcx.switch_to_block(exit);
+            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
         }
         _ if matches!(feature, "sse" | "sse2") => {
             fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
