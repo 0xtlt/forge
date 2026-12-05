@@ -2258,6 +2258,33 @@ pub(crate) fn codegen_cpuid<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &
     true
 }
 
+/// Calls an assembled one-instruction helper `__forge_sys_<name>` so the real
+/// instruction (with its side effects) runs. `ops` is Intel syntax; `{p}` is
+/// the first argument register of the host ABI. Results come back in `rax`.
+fn x86_sys_call(fx: &mut FunctionCx<'_, '_, '_>, name: &str, ops: &str, args: &[Value], returns: &[Type]) -> Option<Value> {
+    let sym = format!("__forge_sys_{name}");
+    if !fx.mcx.asm.iter().any(|(n, _)| *n == sym) {
+        let win64 = crate::is_win64(&fx.tcx.sess.target);
+        let (p, start, end) = if win64 {
+            ("rcx", "\t.seh_endprologue\n", "")
+        } else {
+            ("rdi", "\t.cfi_startproc\n", "\t.cfi_endproc\n")
+        };
+        let ops = ops.replace("{p}", p);
+        let w = format!("\t.intel_syntax noprefix\n{start}{ops}\tret\n{end}\t.att_syntax prefix\n");
+        let text = if win64 {
+            format!("\t.section .text${sym},\"xr\"\n\t.linkonce discard\n\t.globl {sym}\n\t.p2align 4\n\t.seh_proc {sym}\n{sym}:\n{w}\n\t.seh_endproc\n")
+        } else if fx.tcx.sess.target.is_like_darwin {
+            format!("\t.section __TEXT,__text,regular,pure_instructions\n\t.globl _{sym}\n\t.private_extern _{sym}\n\t.weak_definition _{sym}\n\t.p2align 4\n_{sym}:\n{w}")
+        } else {
+            format!("\t.section .text.{sym},\"axG\",@progbits,{sym},comdat\n\t.weak {sym}\n\t.hidden {sym}\n\t.type {sym},@function\n\t.p2align 4\n{sym}:\n{w}\t.size {sym}, .-{sym}\n")
+        };
+        fx.mcx.asm.push((sym.clone(), text));
+    }
+    let params = vec![Type::PTR; args.len()];
+    fx.lib_call(&sym, &params, returns, args).first().copied()
+}
+
 fn x86_cpuid_kept_feature(name: &str) -> bool {
     matches!(name, "tsc" | "mmx" | "fxsr" | "sse" | "sse2" | "popcnt" | "lzcnt")
 }
@@ -2518,6 +2545,25 @@ fn codegen_x86_intrinsic_call<'tcx>(
         ret.write_cvalue(fx, CValue::by_val(r[0], ret.layout()));
         return;
     }
+    // RDTSC: the 64-bit time-stamp counter (EDX:EAX combined).
+    if rest == "rdtsc" {
+        let r = x86_sys_call(fx, "rdtsc", "\trdtsc\n\tshl rdx, 32\n\tor rax, rdx\n", &[], &[Type::I64]).unwrap();
+        ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        return;
+    }
+    // RDTSCP: returns (tsc, IA32_TSC_AUX); the helper stores ECX through its pointer.
+    if rest == "rdtscp" {
+        let slot = fx.create_stack_slot(4, 4);
+        let addr = slot.get_addr(fx);
+        let ops = "\tmov r10, {p}\n\trdtscp\n\tshl rdx, 32\n\tor rax, rdx\n\tmov dword ptr [r10], ecx\n";
+        let tsc = x86_sys_call(fx, "rdtscp", ops, &[addr], &[Type::I64]).unwrap();
+        let aux = slot.load(fx, Type::I32, MemFlags::default());
+        let f0 = ret.place_field(fx, rustc_abi::FieldIdx::from_usize(0));
+        let f1 = ret.place_field(fx, rustc_abi::FieldIdx::from_usize(1));
+        f0.write_cvalue(fx, CValue::by_val(tsc, f0.layout()));
+        f1.write_cvalue(fx, CValue::by_val(aux, f1.layout()));
+        return;
+    }
     let packed = match base {
         "pshuf.b" => Some("__forge_x86_pshufb"),
         "pmulhu.w" => Some("__forge_x86_pmulhuw"),
@@ -2714,6 +2760,54 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let len = fx.bcx.iconst(fx.ptr_ty(), ret.layout().size.bytes() as i64);
             fx.bcx.memop(forge_ir::MemOpKind::Copy, dst, addr, len);
             finish_dest(fx, d);
+        }
+        // LDMXCSR: loads the SSE control/status register from a 32-bit memory operand.
+        "ldmxcsr" if feature == "sse" => {
+            let p = op(fx, 0).load_scalar(fx);
+            x86_sys_call(fx, "ldmxcsr", "\tldmxcsr dword ptr [{p}]\n", &[p], &[]);
+        }
+        // STMXCSR: stores the SSE control/status register to a 32-bit memory operand.
+        "stmxcsr" if feature == "sse" => {
+            let p = op(fx, 0).load_scalar(fx);
+            x86_sys_call(fx, "stmxcsr", "\tstmxcsr dword ptr [{p}]\n", &[p], &[]);
+        }
+        // CLFLUSH: flushes the cache line containing the address; no architectural data change.
+        "clflush" if feature == "sse2" => {
+            let p = op(fx, 0).load_scalar(fx);
+            x86_sys_call(fx, "clflush", "\tclflush byte ptr [{p}]\n", &[p], &[]);
+        }
+        // MASKMOVDQU (a, mask, ptr): byte i of `a` is stored to ptr[i] iff the
+        // top bit of mask byte i is set; unselected bytes are left untouched.
+        "maskmov.dqu" if feature == "sse2" => {
+            let (x, m) = (op(fx, 0), op(fx, 1));
+            let dst = op(fx, 2).load_scalar(fx);
+            let (px, pm) = (mem(fx, x), mem(fx, m));
+            let (abase, mbase) = (px.get_addr(fx), pm.get_addr(fx));
+            let ptr = fx.ptr_ty();
+            let head = fx.bcx.create_block();
+            let i = fx.bcx.append_block_param(head, ptr);
+            let store = fx.bcx.create_block();
+            let next = fx.bcx.create_block();
+            let exit = fx.bcx.create_block();
+            let start = fx.bcx.iconst(ptr, 0);
+            fx.bcx.jump(head, &[start]);
+            fx.bcx.switch_to_block(head);
+            let ma = fx.bcx.iadd(mbase, i);
+            let k = fx.bcx.load(Type::I8, MemFlags::NOTRAP, ma, 0);
+            let k64 = fx.bcx.int_cast(k, ptr, false);
+            let selected = fx.bcx.icmp_imm(IntCC::Ugt, k64, 127);
+            fx.bcx.brif(selected, store, &[], next, &[]);
+            fx.bcx.switch_to_block(store);
+            let aa = fx.bcx.iadd(abase, i);
+            let v = fx.bcx.load(Type::I8, MemFlags::NOTRAP, aa, 0);
+            let da = fx.bcx.iadd(dst, i);
+            fx.bcx.store(MemFlags::default(), v, da, 0);
+            fx.bcx.jump(next, &[]);
+            fx.bcx.switch_to_block(next);
+            let n = fx.bcx.iadd_imm(i, 1);
+            let more = fx.bcx.icmp_imm(IntCC::Ult, n, 16);
+            fx.bcx.brif(more, head, &[n], exit, &[]);
+            fx.bcx.switch_to_block(exit);
         }
         _ if matches!(feature, "sse" | "sse2") => {
             fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
