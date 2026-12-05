@@ -3192,6 +3192,54 @@ fn codegen_x86_intrinsic_call<'tcx>(
             fx.bcx.switch_to_block(exit);
             ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
         }
+        // ROUNDPS/PD/SS/SD: imm[1:0] = nearest-even, floor, ceil, truncate;
+        // imm[2] = use MXCSR.RC instead, which Rust code runs with at its
+        // default, round to nearest even. imm[3] only masks the precision
+        // exception. The scalar forms round lane 0 of the second operand and
+        // copy the other lanes of the first.
+        "round.ps" | "round.pd" | "round.ss" | "round.sd" => {
+            let scalar = matches!(base, "round.ss" | "round.sd");
+            let (x, src, imm) = if scalar { (op(fx, 0), op(fx, 1), op(fx, 2)) } else { (op(fx, 0), op(fx, 0), op(fx, 1)) };
+            let imm = imm.load_scalar(fx);
+            let imm = fx.bcx.int_cast(imm, Type::I32, false);
+            // Mode index 0..4 into `modes`; with imm[2] set, 0 (nearest even).
+            let mode = match fx.bcx.func.iconst_value(imm) {
+                Some(i) => Err(if i & 4 != 0 { 0 } else { (i & 3) as usize }),
+                None => {
+                    let low = fx.bcx.band_imm(imm, 3);
+                    let bit = fx.bcx.band_imm(imm, 4);
+                    let mxcsr = fx.bcx.icmp_imm(IntCC::Ne, bit, 0);
+                    let zero = fx.bcx.iconst(Type::I32, 0);
+                    Ok(fx.bcx.select(mxcsr, zero, low))
+                }
+            };
+            let modes = [UnaryOp::Nearest, UnaryOp::Floor, UnaryOp::Ceil, UnaryOp::FTrunc];
+            let l = lanes(fx, x.layout().ty);
+            let (px, ps) = (mem(fx, x), mem(fx, src));
+            let d = dest(fx, ret);
+            for i in 0..l.count {
+                if scalar && i > 0 {
+                    let v = read_lane(fx, px, &l, i);
+                    write_lane(fx, d.ptr, &l, i, v);
+                    continue;
+                }
+                let v = read_lane(fx, ps, &l, i);
+                let r = match mode {
+                    Err(k) => fx.bcx.unary(modes[k], l.ty, v),
+                    Ok(mode) => {
+                        let mut r = fx.bcx.unary(modes[0], l.ty, v);
+                        for (k, &u) in modes.iter().enumerate().skip(1) {
+                            let rounded = fx.bcx.unary(u, l.ty, v);
+                            let hit = fx.bcx.icmp_imm(IntCC::Eq, mode, k as i64);
+                            r = fx.bcx.select(hit, rounded, r);
+                        }
+                        r
+                    }
+                };
+                write_lane(fx, d.ptr, &l, i, r);
+            }
+            finish_dest(fx, d);
+        }
         _ if matches!(feature, "sse" | "sse2") => {
             fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
         }
