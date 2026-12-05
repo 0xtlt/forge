@@ -273,7 +273,7 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
                 InstData::StackAddr { slot: smap[slot.index()], offset }
             }
             mut d => {
-                remap_fixed(&mut d, &mv);
+                remap_fixed(&mut d, mv);
                 d
             }
         };

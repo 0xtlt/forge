@@ -28,7 +28,7 @@ fn parse_pre(s: &str) -> Option<Vec<Ident>> {
             if p.is_empty() || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
                 None
             } else if p.bytes().all(|b| b.is_ascii_digit()) {
-                p.parse().ok().map(Ident::Num)
+                num(p).map(Ident::Num)
             } else {
                 Some(Ident::Alpha(p.to_string()))
             }
@@ -36,11 +36,19 @@ fn parse_pre(s: &str) -> Option<Vec<Ident>> {
         .collect()
 }
 
+/// A numeric part: semver forbids leading zeros (`01`), as Cargo does.
 fn num(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
         return None;
     }
     s.parse().ok()
+}
+
+/// The version before its `+build` metadata. The metadata is dropped, but it
+/// must be dot-separated non-empty alphanumeric identifiers, as Cargo requires.
+fn strip_build(s: &str) -> Option<&str> {
+    let Some((version, build)) = s.split_once('+') else { return Some(s) };
+    build.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then_some(version)
 }
 
 impl Version {
@@ -51,8 +59,7 @@ impl Version {
 
     /// `1.2.3`, `1.2.3-rc.1`, `1.2.3+build` (build metadata is dropped).
     pub fn parse(s: &str) -> Option<Version> {
-        let s = s.trim();
-        let s = s.split_once('+').map_or(s, |(v, _)| v);
+        let s = strip_build(s.trim())?;
         let (core, pre) = match s.split_once('-') {
             Some((c, p)) => (c, parse_pre(p)?),
             None => (s, Vec::new()),
@@ -160,7 +167,7 @@ fn parse_comparator(s: &str) -> Option<Option<Comparator>> {
     if matches!(rest, "*" | "x" | "X") {
         return (op.is_none()).then_some(None);
     }
-    let rest = rest.split_once('+').map_or(rest, |(v, _)| v);
+    let rest = strip_build(rest)?;
     let (core, pre) = match rest.split_once('-') {
         Some((c, p)) => (c, parse_pre(p)?),
         None => (rest, Vec::new()),
@@ -306,15 +313,18 @@ impl Comparator {
     fn rustsec_bounds(&self) -> (Bound, Bound) {
         let lo = self.lower();
         let major = self.major;
-        let pre_zero = |major, minor, patch| Version { major, minor, patch, pre: vec![Ident::Num(0)] };
+        // The next breaking version; past `u64::MAX` there is none, so the range is open.
+        let pre_zero = |major, minor, patch| Bound::Exclusive(Version { major, minor, patch, pre: vec![Ident::Num(0)] });
+        let next_major = || major.checked_add(1).map_or(Bound::Unbounded, |major| pre_zero(major, 0, 0));
+        let next_minor = |m: u64| m.checked_add(1).map_or_else(next_major, |m| pre_zero(major, m, 0));
         let caret_end = || match (self.minor, self.patch) {
-            (Some(m), Some(p)) if major == 0 && m == 0 => pre_zero(0, 0, p + 1),
-            (Some(m), _) if major == 0 => pre_zero(0, m + 1, 0),
-            _ => pre_zero(major + 1, 0, 0),
+            (Some(m), Some(p)) if major == 0 && m == 0 => p.checked_add(1).map_or_else(|| next_minor(0), |p| pre_zero(0, 0, p)),
+            (Some(m), _) if major == 0 => next_minor(m),
+            _ => next_major(),
         };
         let tilde_end = || match self.minor {
-            Some(m) => pre_zero(major, m + 1, 0),
-            None => pre_zero(major + 1, 0, 0),
+            Some(m) => next_minor(m),
+            None => next_major(),
         };
         match self.op {
             Op::Exact => (Bound::Inclusive(lo.clone()), Bound::Inclusive(lo)),
@@ -322,9 +332,9 @@ impl Comparator {
             Op::GreaterEq => (Bound::Inclusive(lo), Bound::Unbounded),
             Op::Less => (Bound::Unbounded, Bound::Exclusive(lo)),
             Op::LessEq => (Bound::Unbounded, Bound::Inclusive(lo)),
-            Op::Caret => (Bound::Inclusive(lo), Bound::Exclusive(caret_end())),
+            Op::Caret => (Bound::Inclusive(lo), caret_end()),
             // `1.2.*` is not valid in RustSec; read it as `~1.2`.
-            Op::Tilde | Op::Wildcard => (Bound::Inclusive(lo), Bound::Exclusive(tilde_end())),
+            Op::Tilde | Op::Wildcard => (Bound::Inclusive(lo), tilde_end()),
         }
     }
 
@@ -410,6 +420,20 @@ mod tests {
         assert!(Version::parse("1.2").is_none());
         assert!(Version::parse("1.2.3.4").is_none());
         assert!(Version::parse("01x.2.3").is_none());
+        // Leading zeros are not valid semver, in the core or a numeric pre-release part.
+        for bad in ["01.2.3", "1.02.3", "1.2.03", "1.2.3-01", "1.2.3-rc.007"] {
+            assert!(Version::parse(bad).is_none(), "{bad}");
+        }
+        assert_eq!(v("0.0.0"), Version::new(0, 0, 0));
+        assert_eq!(v("1.2.3-0").to_string(), "1.2.3-0");
+        assert_eq!(v("1.2.3-0a").to_string(), "1.2.3-0a");
+        assert!(VersionReq::parse(">= 01.2").is_none());
+        // Build metadata is dropped, but an empty or malformed one is refused, as Cargo does.
+        assert_eq!(v("1.2.3+build-5.x"), Version::new(1, 2, 3));
+        for bad in ["1.2.3+", "1.2.3+a..b", "1.2.3+a.", "1.2.3+a+b", "1.2.3+é", "1.2.3-"] {
+            assert!(Version::parse(bad).is_none(), "{bad}");
+        }
+        assert!(VersionReq::parse(">= 1.2.3+").is_none());
         let mut list: Vec<Version> = ["1.0.0", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "0.9.9"]
             .iter()
             .map(|s| v(s))
@@ -498,6 +522,21 @@ mod tests {
 
     fn rs(req: &str, ver: &str) -> bool {
         VersionReq::parse(req).unwrap().rustsec_contains(&v(ver))
+    }
+
+    #[test]
+    fn rustsec_ranges_at_u64_max_do_not_overflow() {
+        let max = u64::MAX;
+        // No next breaking version exists, so the range stays open above.
+        assert!(rs(&format!("^{max}.0.0"), &format!("{max}.5.0")));
+        assert!(rs(&format!("~{max}"), &format!("{max}.1.0")));
+        assert!(rs(&format!("~1.{max}"), "1.18446744073709551615.7"));
+        assert!(!rs(&format!("~1.{max}"), "1.0.0"));
+        // `^0.0.MAX` and `^0.MAX` end at the next minor or major instead.
+        assert!(rs(&format!("^0.0.{max}"), &format!("0.0.{max}")));
+        assert!(!rs(&format!("^0.0.{max}"), "0.1.0"));
+        assert!(rs(&format!("^0.{max}"), &format!("0.{max}.3")));
+        assert!(!rs(&format!("^0.{max}"), "1.0.0"));
     }
 
     #[test]

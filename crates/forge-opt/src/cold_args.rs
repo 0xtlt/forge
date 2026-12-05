@@ -30,7 +30,7 @@ fn thunk(m: &mut Module, callee: FuncId, fixed: &[(u8, InstData)]) -> FuncId {
         .iter()
         .enumerate()
         .filter(|&(idx, _)| fixed_mask & (1u16 << idx) == 0)
-        .map(|(_, p)| p.clone())
+        .map(|(_, p)| *p)
         .collect();
     let mut name = format!("forge.cold.args.{}", m.decls.funcs.len());
     while m.decls.func_by_name(&name).is_some() || m.decls.data_by_name(&name).is_some() {

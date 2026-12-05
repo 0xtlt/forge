@@ -189,10 +189,8 @@ fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
     'pre: for &b in &f.layout {
         let Some(t) = f.terminator(b) else { continue };
         f.for_each_dest(t, |bc| {
-            if !any_const_arg && bc.block != entry && !bc.args.is_empty() {
-                if f.list(bc.args).iter().any(|&a| iconst_of(f, a).is_some()) {
-                    any_const_arg = true;
-                }
+            if !any_const_arg && bc.block != entry && !bc.args.is_empty() && f.list(bc.args).iter().any(|&a| iconst_of(f, a).is_some()) {
+                any_const_arg = true;
             }
         });
         if any_const_arg {

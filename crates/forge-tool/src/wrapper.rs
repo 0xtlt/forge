@@ -4305,6 +4305,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_env = "msvc", ignore = "unwinding host code stays on LLVM on an MSVC host (`allows_forge_unwind`), and the option is for macOS hosts")]
     fn a_suspect_proc_macro_goes_back_to_llvm_with_its_libraries() {
         let mut f = Fixture::new("host-fallback");
         f.ctx.host_macros = true;

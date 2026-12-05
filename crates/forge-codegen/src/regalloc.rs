@@ -1301,7 +1301,7 @@ fn place_slots(
                     i += 1;
                 }
             }
-            for p in run.chunks_exact(2).filter(|p| p[0] != p[1]) {
+            for p in run.as_chunks::<2>().0.iter().filter(|p| p[0] != p[1]) {
                 want.push((p[0].min(p[1]), p[0].max(p[1]), at));
             }
         }

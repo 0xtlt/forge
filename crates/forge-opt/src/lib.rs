@@ -821,11 +821,12 @@ fn run_pass_at(
     // Instructions a pass left after an invoking call run on the normal
     // edge only: give them their block, so that the next pass does not
     // take their values for available on the unwind path.
-    if (force_invoke_check || (changed && may_have_invoke)) && forge_ir::unwind::has_invoke_tail(func) {
-        if forge_ir::unwind::split_invoke_tails(func) {
-            util::pipe_fast_mark_cfg_dirty();
-            changed = true;
-        }
+    if (force_invoke_check || (changed && may_have_invoke))
+        && forge_ir::unwind::has_invoke_tail(func)
+        && forge_ir::unwind::split_invoke_tails(func)
+    {
+        util::pipe_fast_mark_cfg_dirty();
+        changed = true;
     }
     if let Some(t0) = t0 {
         let ns = t0.elapsed().as_nanos() as u64;

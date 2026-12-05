@@ -287,6 +287,7 @@ fn pe_images() {
 
 /// This test executable: a real linked program, with std in it.
 #[test]
+#[cfg_attr(target_env = "msvc", ignore = "MSVC keeps function symbols in the PDB, which `forge size` does not read")]
 fn the_running_executable() {
     let exe = std::env::current_exe().unwrap();
     let r = analyze(&exe).unwrap();

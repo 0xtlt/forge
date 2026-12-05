@@ -1552,7 +1552,7 @@ fx-lib-in-build = "1"
         for d in ["crates/a", "crates/b", "crates/bb", "tools/x"] {
             fs::create_dir_all(dir.path().join(d)).unwrap();
         }
-        let rel = |v: Vec<PathBuf>| v.iter().map(|p| p.strip_prefix(dir.path()).unwrap().display().to_string()).collect::<Vec<_>>();
+        let rel = |v: Vec<PathBuf>| v.iter().map(|p| p.strip_prefix(dir.path()).unwrap().to_string_lossy().replace('\\', "/")).collect::<Vec<_>>();
         assert_eq!(rel(glob(dir.path(), "crates/*")), ["crates/a", "crates/b", "crates/bb"]);
         assert_eq!(rel(glob(dir.path(), "crates/b?")), ["crates/bb"]);
         assert_eq!(rel(glob(dir.path(), "tools/x")), ["tools/x"]);

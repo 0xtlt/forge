@@ -306,7 +306,14 @@ pub fn parse_advisory(text: &str, markdown: bool) -> Result<Advisory, String> {
         aliases: list(Some(adv), "aliases"),
         cvss: s("cvss"),
         informational: s("informational"),
-        withdrawn: adv.get("withdrawn").is_some(),
+        // A date (`withdrawn = 2021-02-01` or as a string) says when; `false`
+        // or an empty string is not a withdrawal.
+        withdrawn: adv.get("withdrawn").and_then(|v| v.as_value()).is_some_and(|v| match v {
+            toml_edit::Value::Datetime(_) => true,
+            toml_edit::Value::String(s) => !s.value().trim().is_empty(),
+            toml_edit::Value::Boolean(b) => *b.value(),
+            _ => false,
+        }),
         patched: reqs("patched")?,
         unaffected: reqs("unaffected")?,
     })
@@ -1409,6 +1416,13 @@ A bug in `insert_many` ...
         let withdrawn = ADVISORY.replace("[versions]", "withdrawn = \"2021-02-01\"\n[versions]");
         // `withdrawn` lands in [advisory] only before [versions].
         assert!(!parse_advisory(&withdrawn, true).unwrap().affects(&Version::new(1, 0, 0)));
+        let bare_date = ADVISORY.replace("[versions]", "withdrawn = 2021-02-01\n[versions]");
+        assert!(!parse_advisory(&bare_date, true).unwrap().affects(&Version::new(1, 0, 0)));
+        // Not withdrawn: the advisory still applies.
+        for not in ["withdrawn = false", "withdrawn = \"\""] {
+            let text = ADVISORY.replace("[versions]", &format!("{not}\n[versions]"));
+            assert!(parse_advisory(&text, true).unwrap().affects(&Version::new(1, 0, 0)), "{not}");
+        }
     }
 
     #[test]

@@ -823,15 +823,18 @@ impl Store {
             let _ = file;
             false
         };
-        let (method, blob) = if shared {
+        let (method, file) = if shared {
             (Method::Clone, open_regular(blob).ok())
         } else {
             let file = read_verified_file(blob, sha, src.len(), &mut Vec::new())?;
             (Method::Copy, Some(file))
         };
         // Keep a verified entry out of reach of a concurrent `gc` sweep.
-        if let Some(blob) = blob {
-            let _ = blob.set_modified(SystemTime::now());
+        // Windows only sets times through a handle opened for writing.
+        #[cfg(windows)]
+        let file = file.and_then(|_| fs::File::options().write(true).open(blob).ok());
+        if let Some(file) = file {
+            let _ = file.set_modified(SystemTime::now());
         }
         Ok(method)
     }
@@ -2180,6 +2183,23 @@ mod tests {
             .arg(&alias).arg(&shard).status().unwrap().success());
         assert_eq!(store.status().blobs, 1);
         assert!(root_entries(&alias).is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reusing_a_blob_refreshes_its_time() {
+        let dir = test_dir("reuse-touch");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let first = put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "first", b"same output");
+        let blob = store.blob_path(&first.outputs[0].sha);
+        let ancient = SystemTime::now() - Duration::from_secs(90 * 86400);
+        fs::File::options().write(true).open(&blob).unwrap().set_modified(ancient).unwrap();
+        // Another output with the same bytes shares the blob: a concurrent
+        // `gc` must see it as just used, not 90 days old.
+        fs::write(dir.join("second"), b"same output").unwrap();
+        store.ingest_file(&dir.join("second"), &first.outputs[0].sha).unwrap();
+        let age = SystemTime::now().duration_since(fs::metadata(&blob).unwrap().modified().unwrap()).unwrap_or_default();
+        assert!(age < Duration::from_secs(86400), "blob still looks {age:?} old");
         fs::remove_dir_all(dir).unwrap();
     }
 

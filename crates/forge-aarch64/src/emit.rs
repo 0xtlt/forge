@@ -841,8 +841,8 @@ fn position_independent(w: u32) -> bool {
 /// cannot be the call site of a synchronous exception. Keep calls,
 /// system instructions, traps and unknown encodings as range boundaries.
 fn non_call_gap(code: &[u8], start: u32, nounwind: &[u32]) -> bool {
-    code.chunks_exact(4).enumerate().all(|(i, bytes)| {
-        let w = u32::from_le_bytes(bytes.try_into().unwrap());
+    code.as_chunks::<4>().0.iter().enumerate().all(|(i, bytes)| {
+        let w = u32::from_le_bytes(*bytes);
         matches!((w >> 25) & 15, 4..=9 | 12..=15)
             || w & 0xfc00_0000 == 0x9400_0000 && nounwind.binary_search(&(start + 4 * i as u32)).is_ok()
             || w & 0xfc00_0000 == 0x1400_0000 // B
@@ -1061,15 +1061,15 @@ impl TargetIndex {
 
     #[inline]
     fn retarget(&mut self, old_t: u32, new_t: u32) {
-        if old_t != NONE {
-            if let Some(c) = self.refs.get_mut(old_t as usize / 4) {
-                *c -= 1;
-            }
+        if old_t != NONE
+            && let Some(c) = self.refs.get_mut(old_t as usize / 4)
+        {
+            *c -= 1;
         }
-        if new_t != NONE {
-            if let Some(c) = self.refs.get_mut(new_t as usize / 4) {
-                *c += 1;
-            }
+        if new_t != NONE
+            && let Some(c) = self.refs.get_mut(new_t as usize / 4)
+        {
+            *c += 1;
         }
     }
 }
@@ -1359,7 +1359,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
                         && let Some(ey) = ends[g..e].iter().take(64).map(|y| y.1).find(|&ey| {
                             ey != ex
                                 && ey >= 4 * len
-                                && (if ey > ex { ey - ex } else { ex - ey }) >= 4 * len
+                                && ey.abs_diff(ex) >= 4 * len
                                 && (1..=len).all(|j| same_word(ec, &state, ex - 4 * j, ey - 4 * j))
                         })
                     {
@@ -1387,7 +1387,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
                     if ey == ex {
                         continue;
                     }
-                    let dist = if ey > ex { ey - ex } else { ex - ey };
+                    let dist = ey.abs_diff(ex);
                     let mut n = 0u32;
                     while n < MAX_TAIL {
                         let d = 4 * (n + 1);
@@ -2011,9 +2011,11 @@ fn is_branch_reg(w: u32) -> bool {
 fn calls_local_code(code: &[u8], raw_branch_reg: bool, jump: impl Fn(u32) -> Option<u32>) -> bool {
     raw_branch_reg
         || code
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
-            .any(|(i, b)| u32::from_le_bytes(b.try_into().unwrap()) & 0xfc00_0000 == 0x9400_0000 && jump(4 * i as u32) != Some(NONE))
+            .any(|(i, b)| u32::from_le_bytes(*b) & 0xfc00_0000 == 0x9400_0000 && jump(4 * i as u32) != Some(NONE))
 }
 
 /// Two conditional branches around a compare of registers (or of a
@@ -4400,12 +4402,9 @@ fn emit_body(
                                 if rd == zr() =>
                             {
                                 let tgt = if cc == Cond::Eq { tk } else { ft };
-                                if let Some(v) = em.constants.get(rm.to_preg()) {
-                                    Some((tgt, rn.to_preg(), v))
-                                } else if let Some(v) = em.constants.get(rn.to_preg()) {
-                                    Some((tgt, rm.to_preg(), v))
-                                } else {
-                                    None
+                                match em.constants.get(rm.to_preg()) {
+                                    Some(v) => Some((tgt, rn.to_preg(), v)),
+                                    None => em.constants.get(rn.to_preg()).map(|v| (tgt, rm.to_preg(), v)),
                                 }
                             }
                             _ => None,
@@ -7179,12 +7178,14 @@ mod post_alloc_tests {
         let qpair = MInst::LoadPair { op: LoadOp::Q128, rd1: vr(0), rd2: vr(1), mem: AMode::Slot { slot: 0, off: 0 } };
         let xpair = MInst::LoadPair { op: LoadOp::X64, rd1: xr(9), rd2: xr(10), mem: AMode::Slot { slot: 1, off: 0 } };
         let lc = build_blocks(&[&[qpair, xpair, MInst::Ret { info: 0 }]]);
-        let mut f = Function::default();
-        f.slots = vec![
-            forge_ir::StackSlotData { size: 32, align: 16 },
-            forge_ir::StackSlotData { size: 24, align: 8 },
-            forge_ir::StackSlotData { size: 0xFFFF_FFA8, align: 8 },
-        ];
+        let f = Function {
+            slots: vec![
+                forge_ir::StackSlotData { size: 32, align: 16 },
+                forge_ir::StackSlotData { size: 24, align: 8 },
+                forge_ir::StackSlotData { size: 0xFFFF_FFA8, align: 8 },
+            ],
+            ..Default::default()
+        };
         let mut ec = EmitCtx::default();
         let fr = layout_frame(&lc, &mut ec, &f).unwrap();
         assert_eq!(fr.locals, 0xFFFF_FFE0);
@@ -7195,8 +7196,7 @@ mod post_alloc_tests {
     fn frames_past_u32_are_rejected() {
         // Two 3 GiB slots: 6 GiB of locals used to wrap to 2 GiB.
         let lc = build_blocks(&[&[MInst::Ret { info: 0 }]]);
-        let mut f = Function::default();
-        f.slots = vec![forge_ir::StackSlotData { size: 3 << 30, align: 8 }; 2];
+        let mut f = Function { slots: vec![forge_ir::StackSlotData { size: 3 << 30, align: 8 }; 2], ..Default::default() };
         let mut ec = EmitCtx::default();
         assert!(layout_frame(&lc, &mut ec, &f).is_err());
         // One 3 GiB slot still fits.
@@ -7598,8 +7598,8 @@ block0(p: ptr):
         let isa = crate::isa(forge_codegen::Triple::parse("aarch64-apple-darwin").unwrap());
         let code = isa.compile_function(&m.decls, f, &mut forge_codegen::CodegenContext::default()).unwrap();
         let mut loads = Vec::new();
-        for (i, bytes) in code.code.chunks_exact(4).enumerate() {
-            let w = u32::from_le_bytes(bytes.try_into().unwrap());
+        for (i, bytes) in code.code.as_chunks::<4>().0.iter().enumerate() {
+            let w = u32::from_le_bytes(*bytes);
             if w & 0x3f00_0000 == 0x1c00_0000 {
                 let displacement = ((w << 8) as i32 >> 13) * 4;
                 loads.push((w >> 30, (4 * i as i32 + displacement) as usize));
@@ -7666,12 +7666,13 @@ mod branch_tests {
 
     /// Emitted code with labels (offsets, by id) and fixups (at, label, kind).
     fn ctx(words: &[u32], labels: &[u32], fixups: &[(u32, u32, super::FixKind)]) -> super::EmitCtx {
-        let mut ec = super::EmitCtx::default();
-        ec.code = bytes(words);
-        ec.label_off = labels.to_vec();
-        ec.forward = (0..labels.len() as u32).collect();
-        ec.fixups = fixups.iter().map(|&(at, label, kind)| super::Fixup { at, label, kind, src: super::NONE }).collect();
-        ec
+        super::EmitCtx {
+            code: bytes(words),
+            label_off: labels.to_vec(),
+            forward: (0..labels.len() as u32).collect(),
+            fixups: fixups.iter().map(|&(at, label, kind)| super::Fixup { at, label, kind, src: super::NONE }).collect(),
+            ..Default::default()
+        }
     }
 
     #[test]

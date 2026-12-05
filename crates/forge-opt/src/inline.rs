@@ -3551,7 +3551,7 @@ fn inline_call_ex(
                 offset,
             },
             mut d => {
-                remap_fixed(&mut d, &mv);
+                remap_fixed(&mut d, mv);
                 d
             }
         }
