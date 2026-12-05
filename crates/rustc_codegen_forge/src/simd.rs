@@ -2706,6 +2706,15 @@ fn codegen_x86_intrinsic_call<'tcx>(
             fx.bcx.switch_to_block(exit);
             finish_dest(fx, d);
         }
+        // LDDQU (`sse3.ldu.dq`, `avx.ldu.dq.256`): an unaligned load.
+        "ldu.dq" => {
+            let addr = op(fx, 0).load_scalar(fx);
+            let d = dest(fx, ret);
+            let dst = d.ptr.get_addr(fx);
+            let len = fx.bcx.iconst(fx.ptr_ty(), ret.layout().size.bytes() as i64);
+            fx.bcx.memop(forge_ir::MemOpKind::Copy, dst, addr, len);
+            finish_dest(fx, d);
+        }
         _ if matches!(feature, "sse" | "sse2") => {
             fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
         }

@@ -47,6 +47,8 @@ mod sse2 {
             check_sign(&a[..16], &mask[..16], &sign);
             let avg: [u8; 16] = std::mem::transmute(_mm_avg_epu8(x, y));
             assert_eq!(avg, std::array::from_fn(|i| ((u16::from(a[i]) + u16::from(mask[i]) + 1) >> 1) as u8));
+            let loaded: [u8; 16] = std::mem::transmute(_mm_lddqu_si128(a.as_ptr().add(1).cast()));
+            assert_eq!(loaded[..], a[1..17]);
         }
     }
 
@@ -78,6 +80,8 @@ mod sse2 {
             check_sign(a, mask, &sign);
             let avg: [u8; 32] = std::mem::transmute(_mm256_avg_epu8(x, y));
             assert_eq!(avg, std::array::from_fn(|i| ((u16::from(a[i]) + u16::from(mask[i]) + 1) >> 1) as u8));
+            let loaded: [u8; 32] = std::mem::transmute(_mm256_lddqu_si256(a.as_ptr().cast()));
+            assert_eq!(loaded, *a);
         }
     }
 
