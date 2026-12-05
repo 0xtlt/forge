@@ -1679,6 +1679,25 @@ fn shifted_part(c: &Cx, h: Value, k: u32) -> Option<Value> {
     None
 }
 
+/// The bits of `1 / c` when `c` (bits of an `f32`/`f64`) is a power of two,
+/// either sign, and both it and its reciprocal are normal numbers.
+fn pow2_reciprocal(ty: Type, c: u128) -> Option<u128> {
+    let (mant_bits, exp_bits) = match ty {
+        Type::F32 => (23, 8),
+        Type::F64 => (52, 11),
+        _ => return None,
+    };
+    let exp_max = (1u128 << exp_bits) - 1;
+    let bias = exp_max >> 1;
+    let sign = c & (1 << (mant_bits + exp_bits));
+    let exp = (c >> mant_bits) & exp_max;
+    if c & ((1 << mant_bits) - 1) != 0 || exp == 0 || exp == exp_max {
+        return None;
+    }
+    let inv = (2 * bias).checked_sub(exp).filter(|&e| e != 0 && e < exp_max)?;
+    Some(sign | inv << mant_bits)
+}
+
 fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> Act {
     use BinaryOp::*;
     let ty = c.ty(a);
@@ -1706,6 +1725,15 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             if two.is_some() && ca == two {
                 return Act::Rewrite(InstData::Binary { op: Fadd, args: [b, b] });
             }
+        }
+        // x / 2^k is exactly x * 2^-k when both are normal: each is the one
+        // rounding of the same real number (NaN, inf and zero included).
+        if op == Fdiv
+            && let Some(c_bits) = cb
+            && let Some(r_bits) = pow2_reciprocal(ty, c_bits)
+            && let Some(r) = c.konst(ty, r_bits)
+        {
+            return Act::Rewrite(InstData::Binary { op: Fmul, args: [a, r] });
         }
         return Act::Keep;
     }
@@ -3642,6 +3670,35 @@ block0(x: i32):
             );
             let ir = check(&src, (0..=255).map(|x| [Val::new(Type::I8, x)]));
             assert_eq!(!ir.contains("select"), folds, "{src}\n{ir}");
+        }
+    }
+
+    #[test]
+    fn exact_power_of_two_divisions_become_multiplications() {
+        let f64s = [
+            0.0f64, -0.0, 1.0, -3.5, 0.1, 1e300, -1e-300, f64::MIN_POSITIVE, 5e-324, 2.2e-308, f64::MAX,
+            f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
+        ];
+        let divisors = [
+            (2.0f64, true), (4.0, true), (0.5, true), (-1024.0, true), (2f64.powi(1022), true), (2f64.powi(-1022), true),
+            (2f64.powi(1023), false), (3.0, false), (0.0, false), (f64::INFINITY, false), (f64::MIN_POSITIVE / 2.0, false),
+        ];
+        for (d, folds) in divisors {
+            let src = format!(
+                "func @f(f64) -> f64 export {{\nblock0(x: f64):\n  k = fconst.f64 {}\n  r = fdiv x, k\n  return r\n}}",
+                d.to_bits()
+            );
+            let ir = check(&src, f64s.map(|x| [Val::new(Type::F64, x.to_bits() as u128)]));
+            assert_eq!(!ir.contains("fdiv"), folds, "{d}\n{ir}");
+        }
+        let f32s = [0.0f32, -0.0, 1.0, 0.1, 3e38, 1e-45, f32::MIN_POSITIVE, f32::INFINITY, f32::NAN];
+        for (d, folds) in [(8.0f32, true), (-0.25, true), (2f32.powi(127), false), (2f32.powi(126), true), (6.0, false)] {
+            let src = format!(
+                "func @f(f32) -> f32 export {{\nblock0(x: f32):\n  k = fconst.f32 {}\n  r = fdiv x, k\n  return r\n}}",
+                d.to_bits()
+            );
+            let ir = check(&src, f32s.map(|x| [Val::new(Type::F32, x.to_bits() as u128)]));
+            assert_eq!(!ir.contains("fdiv"), folds, "{d}\n{ir}");
         }
     }
 
