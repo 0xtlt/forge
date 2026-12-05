@@ -256,6 +256,8 @@ pub struct Binary {
     /// The package manifest reported by cargo.
     pub manifest: PathBuf,
     pub exe: PathBuf,
+    /// Cargo builds a procedural macro's own test harness for the host.
+    pub proc_macro: bool,
     /// Where cargo runs it: the package's directory.
     pub cwd: PathBuf,
     /// What cargo sets for it.
@@ -338,7 +340,8 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
             ("CARGO_PKG_VERSION_PRE".into(), pre.into()),
             ("CARGO_PKG_VERSION".into(), version.into()),
         ];
-        binaries.push(Binary { id, manifest: manifest.to_path_buf(), exe, cwd, env, runner: Vec::new() });
+        let proc_macro = message["target"]["kind"][0].as_str() == Some("proc-macro");
+        binaries.push(Binary { id, manifest: manifest.to_path_buf(), exe, proc_macro, cwd, env, runner: Vec::new() });
     }
     binaries.sort_by(|a, b| (&a.id, &a.exe).cmp(&(&b.id, &b.exe)));
     binaries
@@ -367,11 +370,20 @@ pub fn parse_linked_paths(stdout: &str) -> Vec<PathBuf> {
     paths
 }
 
-/// The triple `binary` was built for: one of `targets` (the `--target`s of
-/// the build) when its directory is in the binary's path
-/// (`target/<triple>/debug/deps`), `host` otherwise.
+/// Cargo puts the profile directory directly below the target triple.
 fn triple_of<'a>(binary: &Binary, targets: &'a [String], host: &'a str) -> &'a str {
-    targets.iter().find(|target| binary.exe.components().any(|c| c.as_os_str() == target.as_str())).map_or(host, String::as_str)
+    if binary.proc_macro || targets.is_empty() {
+        return host;
+    }
+    let Some(dir) = binary.exe.parent() else { return host };
+    let artifacts = if dir.ends_with("out") {
+        // <profile>/build/<package>/<hash>/out/<test>
+        dir.ancestors().nth(3).filter(|p| p.ends_with("build"))
+    } else {
+        Some(dir).filter(|p| p.ends_with("deps") || p.ends_with("examples"))
+    };
+    let triple = artifacts.and_then(Path::parent).and_then(Path::parent).and_then(Path::file_name);
+    targets.iter().find(|t| triple == Some(t.as_ref())).map_or(host, String::as_str)
 }
 
 /// Where the dynamic linker looks for libraries, as with cargo: what the
@@ -1416,6 +1428,7 @@ mod tests {
         ]
         .join("\n");
         let binaries = parse_artifacts(&stdout);
+        assert!(binaries.iter().all(|b| b.proc_macro == b.exe.ends_with("derive-1")));
         let ids: Vec<(&str, &str)> = binaries.iter().map(|b| (b.id.as_str(), b.exe.file_name().unwrap().to_str().unwrap())).collect();
         assert_eq!(ids, [("app", "app-1"), ("app", "derive-1"), ("app::bench/speed", "speed-1"), ("app::bin/app", "app-2"), ("app::example/demo", "demo-1"), ("app::it", "it-1")]);
         let it = binaries.last().unwrap();
@@ -1474,7 +1487,7 @@ mod tests {
     }
 
     fn binary_at(exe: &str) -> Binary {
-        Binary { id: "app".into(), manifest: PathBuf::new(), exe: PathBuf::from(exe), cwd: PathBuf::from("."), env: Vec::new(), runner: Vec::new() }
+        Binary { id: "app".into(), manifest: PathBuf::new(), exe: PathBuf::from(exe), proc_macro: false, cwd: PathBuf::from("."), env: Vec::new(), runner: Vec::new() }
     }
 
     #[test]
@@ -1522,6 +1535,11 @@ mod tests {
         let targets = args(&["wasm32-wasip1", "x86_64-unknown-linux-musl"]);
         assert_eq!(triple_of(&binary_at("/t/wasm32-wasip1/debug/deps/app-1.wasm"), &targets, "host"), "wasm32-wasip1");
         assert_eq!(triple_of(&binary_at("/t/x86_64-unknown-linux-musl/release/deps/app-1"), &targets, "host"), "x86_64-unknown-linux-musl");
+        assert_eq!(triple_of(&binary_at("/wasm32-wasip1/t/x86_64-unknown-linux-musl/debug/deps/app-1"), &targets, "host"), "x86_64-unknown-linux-musl");
+        assert_eq!(triple_of(&binary_at("/t/x86_64-unknown-linux-musl/wasm32-wasip1/examples/app-1"), &targets, "host"), "x86_64-unknown-linux-musl");
+        assert_eq!(triple_of(&binary_at("/wasm32-wasip1/t/x86_64-unknown-linux-musl/debug/build/probe/abcd/out/probe-abcd"), &targets, "host"), "x86_64-unknown-linux-musl");
+        let proc_macro = Binary { proc_macro: true, ..binary_at("/t/wasm32-wasip1/debug/deps/macros-1") };
+        assert_eq!(triple_of(&proc_macro, &targets, "host"), "host");
         assert_eq!(triple_of(&binary_at("/t/debug/deps/app-1"), &targets, "host"), "host");
         assert_eq!(triple_of(&binary_at("/t/debug/deps/app-1"), &[], "host"), "host");
     }
@@ -1715,7 +1733,7 @@ mod tests {
     fn this_binary(helper: &str, marker: &Path) -> Binary {
         let exe = std::env::current_exe().unwrap();
         let env = vec![(OsString::from(HELPER), OsString::from(helper)), ("FORGE_RUNNER_MARKER".into(), marker.into())];
-        Binary { id: "forge-tool".into(), manifest: PathBuf::new(), exe, cwd: std::env::current_dir().unwrap(), env, runner: Vec::new() }
+        Binary { id: "forge-tool".into(), manifest: PathBuf::new(), exe, proc_macro: false, cwd: std::env::current_dir().unwrap(), env, runner: Vec::new() }
     }
 
     fn case(name: &str) -> Case {
