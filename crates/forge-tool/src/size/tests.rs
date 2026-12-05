@@ -160,13 +160,13 @@ fn put32(v: &mut [u8], o: usize, x: u32) {
 #[test]
 fn elf32_files() {
     let shstr = b"\0.text\0.data\0.bss\0.symtab\0.strtab\0.shstrtab\0";
-    let strtab = [b"\0".as_slice(), BIG.as_bytes(), b"\0", SMALL.as_bytes(), b"\0counter\0"].concat();
+    let strtab = [b"\0".as_slice(), BIG.as_bytes(), b"\0", SMALL.as_bytes(), b"\0", V0.as_bytes(), b"\0counter\0"].concat();
     let text_off = 0x34;
     let text = vec![0x90u8; 0x60];
     let data_off = text_off + text.len();
     let data = vec![1u8; 0x10];
     let sym_off = data_off + data.len();
-    let mut syms = vec![0u8; 16 * 4];
+    let mut syms = vec![0u8; 16 * 5];
     let sym = |s: &mut [u8], i: usize, name: u32, value: u32, size: u32, info: u8, shndx: u16| {
         let o = i * 16;
         put32(s, o, name);
@@ -176,8 +176,11 @@ fn elf32_files() {
         put16(s, o + 14, shndx);
     };
     sym(&mut syms, 1, 1, 0x1000, 0x40, 0x12, 1);
-    sym(&mut syms, 2, 1 + BIG.len() as u32 + 1, 0x1040, 0x20, 0x12, 1);
-    sym(&mut syms, 3, (strtab.len() - 8) as u32, 0x2000, 4, 0x11, 2);
+    let small = BIG.len() as u32 + 2;
+    // An alias without a size precedes the sized function at the same address.
+    sym(&mut syms, 2, small + SMALL.len() as u32 + 1, 0x1040, 0, 0x12, 1);
+    sym(&mut syms, 3, small, 0x1040, 0x20, 0x12, 1);
+    sym(&mut syms, 4, (strtab.len() - 8) as u32, 0x2000, 4, 0x11, 2);
     let str_off = sym_off + syms.len();
     let shstr_off = str_off + strtab.len();
     let sh_off = (shstr_off + shstr.len() + 3) & !3;
