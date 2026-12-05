@@ -343,19 +343,24 @@ impl Plan {
         Some(plan)
     }
 
-    /// Checks that need the file system: the manifest is a package's, and
-    /// the install root is known without reading cargo's configuration.
-    fn applies(&self) -> bool {
+    /// Finish the build selection, or leave this install to Cargo.
+    fn for_path(mut self, toolchain: Option<&str>) -> Option<Self> {
         if std::env::var_os("FORGE_CARGO_INSTALL").is_some() {
-            return false;
+            return None;
         }
-        let Ok(manifest) = fs::read_to_string(self.path.join("Cargo.toml")) else { return false };
-        if !manifest.lines().any(|l| l.trim() == "[package]") {
-            return false;
+        let manifest = front::read_manifest(&self.path)?;
+        let name = manifest.get("package")?.get("name")?.as_str()?;
+        if manifest.get("workspace").is_some_and(|w| w.get("default-members").is_some()) {
+            // A build of this manifest can select other members. Use the full
+            // package ID since a dependency can have the root package's name.
+            let tc = front::find_toolchain(toolchain).ok()?;
+            let metadata = front::workspace_metadata(&tc, &self.path.join("Cargo.toml"), &[]).ok()?;
+            let package = metadata["packages"].as_array()?.iter().find(|p| p["name"] == name)?;
+            self.build.push(format!("--package={}", package["id"].as_str()?));
         }
-        let Some(root) = self.install_root() else { return false };
+        let root = self.install_root()?;
         // Tracking files this code cannot read are cargo's to deal with.
-        self.no_track || Tracking::read(&root).is_some()
+        (self.no_track || Tracking::read(&root).is_some()).then_some(self)
     }
 
     fn install_root(&self) -> Option<PathBuf> {
@@ -551,7 +556,7 @@ fn rewrite(file: &mut File, text: &str) -> std::io::Result<()> {
 
 /// Runs the install if `forge` does it itself; `None` hands it to cargo.
 pub fn run(parsed: &CargoArgs) -> Option<i32> {
-    let plan = Plan::new(&parsed.cargo).filter(Plan::applies)?;
+    let plan = Plan::new(&parsed.cargo)?.for_path(parsed.toolchain.as_deref())?;
     let root = plan.install_root()?;
     let build = CargoArgs {
         toolchain: parsed.toolchain.clone(),
