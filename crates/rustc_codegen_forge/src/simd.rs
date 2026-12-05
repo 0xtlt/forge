@@ -3337,6 +3337,87 @@ fn codegen_x86_intrinsic_call<'tcx>(
             }
             finish_dest(fx, d);
         }
+        // CVTSD2SS: lane 0 is the second operand's low double rounded to
+        // f32 (MXCSR's default, nearest even); the other lanes are the first's.
+        "cvtsd2ss" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (l, yl) = (lanes(fx, x.layout().ty), lanes(fx, y.layout().ty));
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            let low = read_lane(fx, py, &yl, 0);
+            let low = fx.bcx.unary(UnaryOp::FDemote, Type::F32, low);
+            write_lane(fx, d.ptr, &l, 0, low);
+            for i in 1..l.count {
+                let v = read_lane(fx, px, &l, i);
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        // INSERTPS: b[imm[7:6]] replaces a[imm[5:4]], then the lanes set in
+        // imm[3:0] become +0.0.
+        "insertps" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let imm = op(fx, 2).load_scalar(fx);
+            let imm = fx.bcx.int_cast(imm, Type::I32, false);
+            let l = lanes(fx, x.layout().ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            let six = fx.bcx.iconst(Type::I32, 6);
+            let from = fx.bcx.ushr(imm, six);
+            let from = fx.bcx.band_imm(from, 3);
+            let four = fx.bcx.iconst(Type::I32, 4);
+            let to = fx.bcx.ushr(imm, four);
+            let to = fx.bcx.band_imm(to, 3);
+            let mut picked = read_lane(fx, py, &l, 0);
+            for k in 1..l.count {
+                let v = read_lane(fx, py, &l, k);
+                let hit = fx.bcx.icmp_imm(IntCC::Eq, from, k as i64);
+                picked = fx.bcx.select(hit, v, picked);
+            }
+            let zero = fx.bcx.f32const(0.0);
+            for i in 0..l.count {
+                let v = read_lane(fx, px, &l, i);
+                let here = fx.bcx.icmp_imm(IntCC::Eq, to, i as i64);
+                let v = fx.bcx.select(here, picked, v);
+                let cleared = imm_bit(fx, imm, i as i64);
+                let v = fx.bcx.select(cleared, zero, v);
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        // DPPS/DPPD (and VDPPS per 128-bit half): the products of the lanes
+        // set in imm[7:4] (+0.0 for the others) are summed pairwise,
+        // (p0 + p1) + (p2 + p3); the sum goes to the lanes set in imm[3:0]
+        // and +0.0 to the rest.
+        "dpps" | "dppd" | "dp.ps" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let imm = op(fx, 2).load_scalar(fx);
+            let imm = fx.bcx.int_cast(imm, Type::I32, false);
+            let l = lanes(fx, x.layout().ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            let group = if l.ty == Type::F64 { 2 } else { 4 };
+            let zero = if l.ty == Type::F64 { fx.bcx.f64const(0.0) } else { fx.bcx.f32const(0.0) };
+            for start in (0..l.count).step_by(group as usize) {
+                let mut products = Vec::new();
+                for k in 0..group {
+                    let a = read_lane(fx, px, &l, start + k);
+                    let b = read_lane(fx, py, &l, start + k);
+                    let p = fx.bcx.binary(BinaryOp::Fmul, a, b);
+                    let used = imm_bit(fx, imm, 4 + k as i64);
+                    products.push(fx.bcx.select(used, p, zero));
+                }
+                while products.len() > 1 {
+                    products = products.chunks(2).map(|p| fx.bcx.binary(BinaryOp::Fadd, p[0], p[1])).collect();
+                }
+                for k in 0..group {
+                    let written = imm_bit(fx, imm, k as i64);
+                    let v = fx.bcx.select(written, products[0], zero);
+                    write_lane(fx, d.ptr, &l, start + k, v);
+                }
+            }
+            finish_dest(fx, d);
+        }
         _ if matches!(feature, "sse" | "sse2") => {
             fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
         }
@@ -3349,4 +3430,10 @@ fn codegen_x86_intrinsic_call<'tcx>(
             fx.bcx.call(abort, &[], &[]);
         }
     }
+}
+
+/// Whether bit `bit` of the i32 immediate `imm` is set.
+fn imm_bit(fx: &mut FunctionCx<'_, '_, '_>, imm: Value, bit: i64) -> Value {
+    let masked = fx.bcx.band_imm(imm, 1 << bit);
+    fx.bcx.icmp_imm(IntCC::Ne, masked, 0)
 }
