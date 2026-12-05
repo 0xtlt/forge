@@ -496,14 +496,15 @@ impl Tracking {
         }
     }
 
-    /// Records `key` as the owner of `bins`. Returns the binaries of the
-    /// packages it replaces (`replaced`) that it does not provide itself.
-    fn record(&mut self, key: &str, bins: &BTreeSet<String>, info: Json, replaced: &[String]) -> Vec<String> {
+    /// Record the installed binaries. An overwritten package loses an
+    /// unselected binary only if the new package no longer provides it.
+    fn record(&mut self, key: &str, bins: &BTreeSet<String>, info: Json, replaced: &[String], available: &BTreeSet<String>) -> Vec<String> {
         let mut stale = Vec::new();
         for old in replaced {
-            if let Some(old_bins) = self.v1.remove(old) {
+            if let Some(old_bins) = self.v1.get_mut(old) {
                 // The list is a file on disk: only ever remove from `bin/` itself.
-                stale.extend(old_bins.into_iter().filter(|b| !bins.contains(b) && is_file_name(b)));
+                stale.extend(old_bins.difference(available).filter(|b| is_file_name(b)).cloned());
+                old_bins.retain(|b| available.contains(b));
             }
         }
         // A binary taken over from another package (`--force`).
@@ -511,9 +512,11 @@ impl Tracking {
             owned.retain(|b| !bins.contains(b));
         }
         self.v1.retain(|_, owned| !owned.is_empty());
-        self.v1.insert(key.to_string(), bins.clone());
+        self.v1.entry(key.to_string()).or_default().extend(bins.iter().cloned());
         let v1 = self.v1.clone();
         let installs = self.installs();
+        installs.retain(|(k, _)| k != key);
+        installs.push((key.to_string(), info));
         installs.retain_mut(|(k, entry)| {
             let Some(owned) = v1.get(k) else { return false };
             if let Json::Obj(fields) = entry
@@ -521,9 +524,8 @@ impl Tracking {
             {
                 f.1 = Json::Arr(owned.iter().cloned().map(Json::Str).collect());
             }
-            k != key
+            true
         });
-        installs.push((key.to_string(), info));
         installs.sort_by(|a, b| a.0.cmp(&b.0));
         stale
     }
@@ -625,7 +627,7 @@ pub fn run(parsed: &CargoArgs) -> Option<i32> {
     if built.code != 0 {
         return Some(built.code);
     }
-    Some(match install(&plan, &root, &built.stdout, &built.rustc_version, parsed.quiet) {
+    Some(match install(&plan, &root, &built.stdout, &built.rustc_version, parsed) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("error: {e}");
@@ -634,7 +636,8 @@ pub fn run(parsed: &CargoArgs) -> Option<i32> {
     })
 }
 
-fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, quiet: bool) -> Result<(), String> {
+fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, parsed: &CargoArgs) -> Result<(), String> {
+    let quiet = parsed.quiet;
     let status = |what: &str, msg: &str| {
         if !quiet {
             eprintln!("{what:>12} {msg}");
@@ -662,17 +665,38 @@ fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, quiet:
         files = Some((f1, f2));
     }
 
-    // The same package from the same place, whatever its version, is replaced.
-    let same_package = |k: &str| package_of(k).is_some_and(|(n, _, s)| n == name && s == source);
-    let replaced: Vec<String> = tracking.iter().flat_map(|t| t.v1.keys()).filter(|k| same_package(k)).cloned().collect();
+    // A forced install can replace the same package from a different source.
+    let replaces_package = |k: &str| package_of(k).is_some_and(|(n, _, s)| n == name && (s == source || plan.force));
+    let mut replaced = BTreeSet::new();
     for bin in &names {
-        if !dst.join(bin).exists() || plan.force {
+        if !dst.join(bin).exists() {
             continue;
         }
         match tracking.as_ref().and_then(|t| t.owner(bin)) {
-            Some(owner) if same_package(owner) => {}
+            Some(owner) if replaces_package(owner) => { replaced.insert(owner.to_owned()); }
+            _ if plan.force => {}
             Some(owner) => return Err(format!("binary `{bin}` already exists in destination as part of `{}`\nAdd --force to overwrite", shown(owner))),
             None => return Err(format!("binary `{bin}` already exists in destination\nAdd --force to overwrite")),
+        }
+    }
+    let replaced: Vec<_> = replaced.into_iter().collect();
+    let mut available = names.clone();
+    if let Some(t) = &tracking
+        && replaced.iter().any(|k| !t.v1[k].is_subset(&names))
+    {
+        // Build messages only name selected targets. Ask Cargo before
+        // deciding that a previously installed target has disappeared.
+        let tc = front::find_toolchain(parsed.toolchain.as_deref())?;
+        let metadata = front::workspace_metadata(&tc, &manifest, &[])?;
+        let targets = metadata["packages"].as_array().and_then(|pkgs| pkgs.iter().find(|p| p["id"].as_str() == id.as_deref()))
+            .and_then(|p| p["targets"].as_array()).ok_or_else(|| format!("cargo metadata did not list targets for {key}"))?;
+        for target in targets {
+            let kind = target["kind"][0].as_str();
+            if (kind == Some("bin") || (kind == Some("example") && target["crate_types"][0] == "bin"))
+                && let Some(n) = target["name"].as_str()
+            {
+                available.insert(format!("{n}{}", std::env::consts::EXE_SUFFIX));
+            }
         }
     }
     for (bin, exe) in &bins {
@@ -699,7 +723,7 @@ fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, quiet:
             ("target".into(), target.map_or(Json::Null, Json::Str)),
             ("rustc".into(), Json::Str(rustc_version.to_string())),
         ]);
-        for stale in tracking.record(&key, &names, info, &replaced) {
+        for stale in tracking.record(&key, &names, info, &replaced, &available) {
             let _ = fs::remove_file(dst.join(stale));
         }
         rewrite(&mut f1, &tracking.v1_text()).and_then(|_| rewrite(&mut f2, &tracking.v2_text())).map_err(|e| format!("failed to write the installed-package list in `{}`: {e}", root.display()))?;
@@ -795,6 +819,28 @@ mod tests {
     }
 
     #[test]
+    fn installing_another_binary_keeps_the_first_one_tracked() {
+        let key = "app 1.0.0 (path+file:///x/app)";
+        let mut t = Tracking::parse("", "").unwrap();
+        for bin in ["alpha", "beta"] {
+            let bins = BTreeSet::from([bin.to_string()]);
+            let info = Json::parse(&format!(r#"{{"bins":["{bin}"]}}"#)).unwrap();
+            assert!(t.record(key, &bins, info, &[], &bins).is_empty());
+        }
+        assert_eq!(t.v1[key], BTreeSet::from(["alpha".into(), "beta".into()]));
+        assert_eq!(t.v2.get("installs").unwrap().get(key).unwrap().get("bins").unwrap().strings(), ["alpha", "beta"]);
+        // Updating just beta transfers it to the new version. Alpha still
+        // belongs to the old version that installed it.
+        let next = "app 2.0.0 (path+file:///x/app)";
+        let available = t.v1[key].clone();
+        let beta = BTreeSet::from(["beta".into()]);
+        let info = Json::parse(r#"{"bins":["beta"]}"#).unwrap();
+        assert!(t.record(next, &beta, info, &[key.into()], &available).is_empty());
+        assert_eq!(t.v1[key], BTreeSet::from(["alpha".into()]));
+        assert_eq!(t.v1[next], beta);
+    }
+
+    #[test]
     fn tracking_is_cargo_s() {
         let v1 = "[v1]\n\"app 1.0.0 (path+file:///x/app)\" = [\"app\", \"old\"]\n\"rg 14.0.0 (registry+https://github.com/rust-lang/crates.io-index)\" = [\"rg\"]\n";
         let v2 = r#"{"installs":{"app 1.0.0 (path+file:///x/app)":{"version_req":null,"bins":["app","old"],"profile":"release"},"rg 14.0.0 (registry+https://github.com/rust-lang/crates.io-index)":{"version_req":null,"bins":["rg"],"profile":"release"}},"future":1}"#;
@@ -807,7 +853,7 @@ mod tests {
         // A new version of `app`, which no longer has `old` and takes `rg` over.
         let bins: BTreeSet<String> = ["app".to_string(), "rg".to_string()].into();
         let info = Json::parse(r#"{"version_req":null,"bins":["app","rg"],"profile":"release"}"#).unwrap();
-        let stale = t.record("app 2.0.0 (path+file:///x/app)", &bins, info, &["app 1.0.0 (path+file:///x/app)".to_string()]);
+        let stale = t.record("app 2.0.0 (path+file:///x/app)", &bins, info, &["app 1.0.0 (path+file:///x/app)".to_string()], &bins);
         assert_eq!(stale, ["old"]);
         assert_eq!(t.v1_text(), "[v1]\n\"app 2.0.0 (path+file:///x/app)\" = [\"app\", \"rg\"]\n");
         assert_eq!(t.v2_text(), r#"{"installs":{"app 2.0.0 (path+file:///x/app)":{"version_req":null,"bins":["app","rg"],"profile":"release"}},"future":1}"#);
@@ -819,7 +865,7 @@ mod tests {
         let mut t = Tracking::parse(v1, "").unwrap();
         let bins: BTreeSet<String> = ["app".to_string()].into();
         let info = Json::parse(r#"{"bins":["app"]}"#).unwrap();
-        assert_eq!(t.record("app 2.0.0 (path+file:///x/app)", &bins, info, &["app 1.0.0 (path+file:///x/app)".to_string()]), ["ok"]);
+        assert_eq!(t.record("app 2.0.0 (path+file:///x/app)", &bins, info, &["app 1.0.0 (path+file:///x/app)".to_string()], &bins), ["ok"]);
         assert!(is_file_name("rg") && is_file_name("rg.exe"));
         for bad in ["", ".", "..", "../x", "a/b", "/x", "a/"] {
             assert!(!is_file_name(bad), "{bad}");
