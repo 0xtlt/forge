@@ -218,6 +218,8 @@ fn exe_suffix(triple: &str) -> &'static str {
         ".exe"
     } else if is_wasm(triple) {
         ".wasm"
+    } else if triple.ends_with("-uefi") {
+        ".efi"
     } else {
         ""
     }
@@ -1880,6 +1882,7 @@ mod tests {
         assert_eq!(Format::parse("tgz"), Some(Format::TarGz));
         assert!(parse_format("7z").unwrap_err().contains("unknown format `7z`"));
         assert_eq!([exe_suffix(MACOS_ARM64), exe_suffix(wrapper::WINDOWS_MSVC), exe_suffix(WASI)], ["", ".exe", ".wasm"]);
+        assert_eq!(exe_suffix("x86_64-unknown-uefi"), ".efi");
     }
 
     #[test]
