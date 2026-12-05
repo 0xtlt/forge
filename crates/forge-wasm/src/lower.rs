@@ -2243,8 +2243,12 @@ impl<'a> LowerCx<'a> {
             _ => return Err(CodegenError::Unsupported(format!("switch on {ty}"))),
         };
         let same = |a: &BlockCall, b: &BlockCall| a.block == b.block && self.func.list(a.args) == self.func.list(b.args);
+        // Of equal keys the first case wins, as everywhere else: drop the
+        // later ones before anything else (the table would keep the last).
+        let mut seen = std::collections::HashSet::new();
+        let first = cases.iter().copied().filter(|&(key, _)| seen.insert(key));
         // Cases that go where the default goes are the default.
-        let mut sorted: Vec<_> = cases.iter().copied().filter(|&(key, ref bc)| key <= max_key && !same(bc, default)).collect();
+        let mut sorted: Vec<_> = first.filter(|&(key, ref bc)| key <= max_key && !same(bc, default)).collect();
         if sorted.is_empty() {
             return emit_branch(self, default);
         }
