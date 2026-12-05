@@ -61,6 +61,20 @@ fn x86_nan32(r: f32, x: f32, y: Option<f32>) -> f32 {
 }
 
 #[inline]
+fn x86_nan16(r: f16, x: f16, y: Option<f16>) -> f16 {
+    const QUIET: u16 = 0x0200;
+    if !r.is_nan() {
+        r
+    } else if x.is_nan() {
+        f16::from_bits(x.to_bits() | QUIET)
+    } else if let Some(y) = y.filter(|y| y.is_nan()) {
+        f16::from_bits(y.to_bits() | QUIET)
+    } else {
+        f16::from_bits(0xFE00)
+    }
+}
+
+#[inline]
 fn x86_nan64(r: f64, x: f64, y: Option<f64>) -> f64 {
     const QUIET: u64 = 0x0008_0000_0000_0000;
     if !r.is_nan() {
@@ -75,12 +89,29 @@ fn x86_nan64(r: f64, x: f64, y: Option<f64>) -> f64 {
 }
 
 #[inline]
+fn f16_of(bits: u128) -> f16 {
+    f16::from_bits(bits as u16)
+}
+#[inline]
+fn of_f16(x: f16) -> u128 {
+    x.to_bits() as u128
+}
+#[inline]
 fn f32_of(bits: u128) -> f32 {
     f32::from_bits(bits as u32)
 }
 #[inline]
 fn f64_of(bits: u128) -> f64 {
     f64::from_bits(bits as u64)
+}
+/// A float of type `ty` as an `f64`: exact for f16 and f32.
+#[inline]
+fn float_as_f64(ty: Type, bits: u128) -> f64 {
+    match ty {
+        Type::F16 => f16_of(bits) as f64,
+        Type::F32 => f32_of(bits) as f64,
+        _ => f64_of(bits),
+    }
 }
 #[inline]
 fn of_f32(x: f32) -> u128 {
@@ -141,7 +172,20 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
         NonNull => mask(to, x),
         Fneg | Fabs | Sqrt | Floor | Ceil | FTrunc | Nearest | Round => {
             let quiet_x86 = x86_nans() && matches!(op, Sqrt | Floor | Ceil | FTrunc | Nearest);
-            if from == Type::F32 {
+            if from == Type::F16 {
+                let a = f16_of(x);
+                let r = match op {
+                    Fneg => -a,
+                    Fabs => a.abs(),
+                    Sqrt => a.sqrt(),
+                    Floor => a.floor(),
+                    Ceil => a.ceil(),
+                    FTrunc => a.trunc(),
+                    Nearest => a.round_ties_even(),
+                    _ => a.round(),
+                };
+                of_f16(if quiet_x86 { x86_nan16(r, a, None) } else { r })
+            } else if from == Type::F32 {
                 let a = f32_of(x);
                 let r = match op {
                     Fneg => -a,
@@ -171,14 +215,22 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
         }
         SToF => {
             let v = sext(from, x);
-            if to == Type::F32 { of_f32(v as f32) } else { of_f64(v as f64) }
+            match to {
+                Type::F16 => of_f16(v as f16),
+                Type::F32 => of_f32(v as f32),
+                _ => of_f64(v as f64),
+            }
         }
         UToF => {
             let v = mask(from, x);
-            if to == Type::F32 { of_f32(v as f32) } else { of_f64(v as f64) }
+            match to {
+                Type::F16 => of_f16(v as f16),
+                Type::F32 => of_f32(v as f32),
+                _ => of_f64(v as f64),
+            }
         }
         FToSSat => {
-            let f = if from == Type::F32 { f32_of(x) as f64 } else { f64_of(x) };
+            let f = float_as_f64(from, x);
             // f32 -> f64 is exact, so converting through f64 gives the same result.
             let r: i128 = match to {
                 Type::I8 => f as i8 as i128,
@@ -190,7 +242,7 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
             mask(to, r as u128)
         }
         FToUSat => {
-            let f = if from == Type::F32 { f32_of(x) as f64 } else { f64_of(x) };
+            let f = float_as_f64(from, x);
             let r: u128 = match to {
                 Type::I8 => f as u8 as u128,
                 Type::I16 => f as u16 as u128,
@@ -200,8 +252,15 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
             };
             r
         }
-        FPromote => of_f64(f32_of(x) as f64),
-        FDemote => of_f32(f64_of(x) as f32),
+        // f16 -> f32 -> f64 are exact; demoting rounds once, to the target.
+        FPromote | FDemote => match (from, to) {
+            (Type::F16, Type::F32) => of_f32(f16_of(x) as f32),
+            (Type::F16, _) => of_f64(f16_of(x) as f64),
+            (Type::F32, Type::F16) => of_f16(f32_of(x) as f16),
+            (Type::F32, _) => of_f64(f32_of(x) as f64),
+            (_, Type::F16) => of_f16(f64_of(x) as f16),
+            _ => of_f32(f64_of(x) as f32),
+        },
         Bitcast => mask(to, x),
     }
 }
@@ -286,7 +345,16 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Result<u128, Trap> {
         }
         Swizzle => unreachable!("swizzle is not lane-wise"),
         Fadd | Fsub | Fmul | Fdiv if x86_nans() => {
-            if ty == Type::F32 {
+            if ty == Type::F16 {
+                let (x, y) = (f16_of(a), f16_of(b));
+                let r = match op {
+                    Fadd => x + y,
+                    Fsub => x - y,
+                    Fmul => x * y,
+                    _ => x / y,
+                };
+                of_f16(x86_nan16(r, x, Some(y)))
+            } else if ty == Type::F32 {
                 let (x, y) = (f32_of(a), f32_of(b));
                 let r = match op {
                     Fadd => x + y,
@@ -308,7 +376,16 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Result<u128, Trap> {
         }
         Fmin | Fmax => float_minmax_bits(ty, a, b, op == Fmax),
         Fadd | Fsub | Fmul | Fdiv | Fcopysign => {
-            if ty == Type::F32 {
+            if ty == Type::F16 {
+                let (x, y) = (f16_of(a), f16_of(b));
+                of_f16(match op {
+                    Fadd => x + y,
+                    Fsub => x - y,
+                    Fmul => x * y,
+                    Fdiv => x / y,
+                    _ => x.copysign(y),
+                })
+            } else if ty == Type::F32 {
                 let (x, y) = (f32_of(a), f32_of(b));
                 of_f32(match op {
                     Fadd => x + y,
@@ -405,7 +482,7 @@ pub fn icmp(cc: IntCC, ty: Type, a: u128, b: u128) -> bool {
 }
 
 pub fn fcmp(cc: FloatCC, ty: Type, a: u128, b: u128) -> bool {
-    let (x, y) = if ty == Type::F32 { (f32_of(a) as f64, f32_of(b) as f64) } else { (f64_of(a), f64_of(b)) };
+    let (x, y) = (float_as_f64(ty, a), float_as_f64(ty, b));
     match cc {
         FloatCC::Eq => x == y,
         FloatCC::Ne => x != y,
@@ -538,7 +615,11 @@ pub fn vreduce(op: BinaryOp, shape: VecShape, v: u128) -> u128 {
 pub fn const_bits(d: &InstData) -> Option<u128> {
     match *d {
         InstData::Iconst { ty, imm } => Some(mask(ty, imm as i128 as u128)),
-        InstData::Fconst { ty, bits } => Some(if ty == Type::F32 { bits as u32 as u128 } else { bits as u128 }),
+        InstData::Fconst { ty, bits } => Some(match ty {
+            Type::F16 => bits as u16 as u128,
+            Type::F32 => bits as u32 as u128,
+            _ => bits as u128,
+        }),
         InstData::Vconst { bits } => Some(bits[0] as u128 | (bits[1] as u128) << 64),
         _ => None,
     }
@@ -547,6 +628,27 @@ pub fn const_bits(d: &InstData) -> Option<u128> {
 #[cfg(test)]
 mod nan_tests {
     use super::*;
+
+    #[test]
+    fn f16_is_binary16() {
+        let (one, two, half) = (0x3c00u128, 0x4000u128, 0x3800u128);
+        assert_eq!(unary(UnaryOp::Fneg, Type::F16, Type::F16, one), 0xbc00);
+        assert_eq!(unary(UnaryOp::Sqrt, Type::F16, Type::F16, 0x4400), two); // sqrt(4)
+        assert_eq!(binary(BinaryOp::Fadd, Type::F16, one, one), Ok(two));
+        assert_eq!(binary(BinaryOp::Fdiv, Type::F16, one, two), Ok(half));
+        // 65504 + 32 rounds to infinity in binary16.
+        assert_eq!(binary(BinaryOp::Fadd, Type::F16, 0x7bff, 0x5000), Ok(0x7c00));
+        assert!(fcmp(FloatCC::Uno, Type::F16, 0x7c01, 0) && fcmp(FloatCC::Lt, Type::F16, 0xbc00, 0));
+        assert!(fcmp(FloatCC::Eq, Type::F16, 0x8000, 0));
+        // Conversions round once, to binary16.
+        assert_eq!(unary(UnaryOp::FPromote, Type::F16, Type::F32, one), 1.0f32.to_bits() as u128);
+        assert_eq!(unary(UnaryOp::FPromote, Type::F16, Type::F64, half), 0.5f64.to_bits() as u128);
+        assert_eq!(unary(UnaryOp::FDemote, Type::F32, Type::F16, 1.0f32.to_bits() as u128), one);
+        assert_eq!(unary(UnaryOp::FDemote, Type::F64, Type::F16, 1e9f64.to_bits() as u128), 0x7c00);
+        assert_eq!(unary(UnaryOp::SToF, Type::I32, Type::F16, (-2i32) as u32 as u128), 0xc000);
+        assert_eq!(unary(UnaryOp::FToSSat, Type::F16, Type::I32, 0xc500), (-5i32) as u32 as u128);
+        assert_eq!(const_bits(&InstData::Fconst { ty: Type::F16, bits: 0x3c00 }), Some(one));
+    }
 
     #[test]
     fn x86_nans() {
