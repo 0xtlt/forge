@@ -2902,6 +2902,69 @@ fn codegen_x86_intrinsic_call<'tcx>(
             }
             finish_dest(fx, d);
         }
+        // PTEST/VTEST flags: ZF = (a & b) == 0, CF = (!a & b) == 0, over all
+        // bits (ptest) or only the lanes' sign bits (vtest). testz returns ZF,
+        // testc CF, testnzc !ZF && !CF.
+        "ptestnzc" | "vtestz.ps" | "vtestc.ps" | "vtestnzc.ps" | "vtestz.pd" | "vtestc.pd" | "vtestnzc.pd" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let size = x.layout().size.bytes();
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let bits: i64 = if base.ends_with(".ps") {
+                0x8000_0000_8000_0000_u64 as i64
+            } else if base.ends_with(".pd") {
+                i64::MIN
+            } else {
+                -1
+            };
+            let (mut and, mut andn) = (fx.bcx.iconst(Type::I64, 0), fx.bcx.iconst(Type::I64, 0));
+            for off in (0..size).step_by(8) {
+                let a = px.offset_i64(fx, off as i64).load(fx, Type::I64, MemFlags::default());
+                let b = py.offset_i64(fx, off as i64).load(fx, Type::I64, MemFlags::default());
+                let b = fx.bcx.band_imm(b, bits);
+                let both = fx.bcx.band(a, b);
+                and = fx.bcx.bor(and, both);
+                let ones = fx.bcx.iconst(Type::I64, -1);
+                let not_a = fx.bcx.bxor(a, ones);
+                let only_b = fx.bcx.band(not_a, b);
+                andn = fx.bcx.bor(andn, only_b);
+            }
+            let zf = fx.bcx.icmp_imm(IntCC::Eq, and, 0);
+            let cf = fx.bcx.icmp_imm(IntCC::Eq, andn, 0);
+            let flag = if base.starts_with("vtestz") {
+                zf
+            } else if base.starts_with("vtestc") {
+                cf
+            } else {
+                let nz = fx.bcx.icmp_imm(IntCC::Ne, and, 0);
+                let nc = fx.bcx.icmp_imm(IntCC::Ne, andn, 0);
+                fx.bcx.band(nz, nc)
+            };
+            let r = fx.bcx.int_cast(flag, Type::I32, false);
+            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        }
+        // r[0] = min of the eight u16 lanes, r[1] = its lowest index, rest 0.
+        "phminposuw" => {
+            let x = op(fx, 0);
+            let l = lanes(fx, x.layout().ty);
+            let px = mem(fx, x);
+            let d = dest(fx, ret);
+            let mut min = read_lane(fx, px, &l, 0);
+            let mut index = fx.bcx.iconst(l.ty, 0);
+            for i in 1..l.count {
+                let v = read_lane(fx, px, &l, i);
+                let lower = fx.bcx.icmp(IntCC::Ult, v, min);
+                min = fx.bcx.select(lower, v, min);
+                let at = fx.bcx.iconst(l.ty, i as i64);
+                index = fx.bcx.select(lower, at, index);
+            }
+            write_lane(fx, d.ptr, &l, 0, min);
+            write_lane(fx, d.ptr, &l, 1, index);
+            let zero = fx.bcx.iconst(l.ty, 0);
+            for i in 2..l.count {
+                write_lane(fx, d.ptr, &l, i, zero);
+            }
+            finish_dest(fx, d);
+        }
         // Sum of absolute differences of each group of 8 bytes (-> u64 lanes).
         "psad.bw" => {
             let (x, y) = (op(fx, 0), op(fx, 1));

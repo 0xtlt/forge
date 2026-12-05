@@ -185,6 +185,45 @@ mod sse2 {
         }
     }
 
+    // (ZF, CF) of PTEST/VTEST over the bits selected by `keep`.
+    fn test_flags(a: &[u64], b: &[u64], keep: u64) -> (i32, i32) {
+        let and = a.iter().zip(b).any(|(x, y)| x & y & keep != 0);
+        let andn = a.iter().zip(b).any(|(x, y)| !x & y & keep != 0);
+        (i32::from(!and), i32::from(!andn))
+    }
+
+    #[target_feature(enable = "avx")]
+    pub unsafe fn check_test_minpos(a: &[u8; 32], mask: &[u8; 32]) {
+        unsafe {
+            let q = |v: &[u8; 32]| -> [u64; 4] { std::array::from_fn(|i| u64::from_le_bytes(v[8 * i..8 * i + 8].try_into().unwrap())) };
+            let (qa, qm) = (q(a), q(mask));
+            let pairs = [(qa, qm), (qa, qa), ([0; 4], qm), (qa, [0; 4]), ([u64::MAX; 4], qm)];
+            for (x, y) in pairs {
+                let (vx, vy) = (_mm256_loadu_si256(x.as_ptr().cast()), _mm256_loadu_si256(y.as_ptr().cast()));
+                let (lx, ly) = (_mm256_castsi256_si128(vx), _mm256_castsi256_si128(vy));
+                let nzc = |(z, c): (i32, i32)| i32::from(z == 0 && c == 0);
+                assert_eq!(_mm_testnzc_si128(lx, ly), nzc(test_flags(&x[..2], &y[..2], !0)));
+                assert_eq!(_mm256_testnzc_si256(vx, vy), nzc(test_flags(&x, &y, !0)));
+                let ps = 0x8000_0000_8000_0000;
+                let (fx, fy) = (_mm256_castsi256_ps(vx), _mm256_castsi256_ps(vy));
+                let (z, c) = test_flags(&x, &y, ps);
+                assert_eq!((_mm256_testz_ps(fx, fy), _mm256_testc_ps(fx, fy), _mm256_testnzc_ps(fx, fy)), (z, c, nzc((z, c))));
+                assert_eq!(_mm_testnzc_ps(_mm256_castps256_ps128(fx), _mm256_castps256_ps128(fy)), nzc(test_flags(&x[..2], &y[..2], ps)));
+                let (dx, dy) = (_mm256_castsi256_pd(vx), _mm256_castsi256_pd(vy));
+                let (z, c) = test_flags(&x, &y, 1 << 63);
+                assert_eq!((_mm256_testz_pd(dx, dy), _mm256_testc_pd(dx, dy), _mm256_testnzc_pd(dx, dy)), (z, c, nzc((z, c))));
+                assert_eq!(_mm_testnzc_pd(_mm256_castpd256_pd128(dx), _mm256_castpd256_pd128(dy)), nzc(test_flags(&x[..2], &y[..2], 1 << 63)));
+            }
+            for v in [qa, qm, [0; 4], [u64::MAX; 4], [0x0005_0003_0003_0007, 0x0009_0003_0008_0004, 0, 0]] {
+                let words: [u16; 8] = std::array::from_fn(|i| (v[i / 4] >> (16 * (i % 4))) as u16);
+                let r: [u16; 8] = std::mem::transmute(_mm_minpos_epu16(_mm_loadu_si128(v.as_ptr().cast())));
+                let min = *words.iter().min().unwrap();
+                let at = words.iter().position(|&w| w == min).unwrap() as u16;
+                assert_eq!(r, [min, at, 0, 0, 0, 0, 0, 0]);
+            }
+        }
+    }
+
     pub fn eq_mask(hay: &[u8], needle: u8) -> u32 {
         assert!(hay.len() >= 16);
         unsafe {
@@ -257,6 +296,7 @@ fn main() {
         if is_x86_feature_detected!("avx2") { unsafe { sse2::check_packed256(&a, &mask) } }
         if is_x86_feature_detected!("avx2") { unsafe { sse2::check_pack_shift(&a, &mask) } }
         if is_x86_feature_detected!("avx2") { unsafe { sse2::check_permute(&a, &mask) } }
+        if is_x86_feature_detected!("avx") { unsafe { sse2::check_test_minpos(&a, &mask) } }
         // `adc`/`sbb`: no feature needed (num-bigint calls these directly).
         use std::arch::x86_64::{_addcarry_u32, _addcarry_u64, _subborrow_u32, _subborrow_u64};
         for &(c, a, b) in std::hint::black_box(&[(0u8, u64::MAX, 1u64), (1, u64::MAX, 0), (1, 5, 7), (0, 0, 0), (1, u64::MAX, u64::MAX), (2, 3, 4)]) {
