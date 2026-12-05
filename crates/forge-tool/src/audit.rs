@@ -194,8 +194,20 @@ impl Lockfile {
         let mut parts = entry.splitn(3, ' ');
         let name = parts.next()?;
         let version = parts.next();
-        let source = parts.next().map(|s| s.trim_start_matches('(').trim_end_matches(')'));
-        self.packages.iter().position(|p| p.name == name && version.is_none_or(|v| p.version == v) && source.is_none_or(|s| p.source.as_deref() == Some(s)))
+        let source = match parts.next() {
+            Some(s) => Some(s.strip_prefix('(')?.strip_suffix(')')?),
+            None => None,
+        };
+        let matches_source = |p: &LockPackage| match (source, p.source.as_deref()) {
+            (None, _) => true,
+            (Some(wanted), Some(locked)) => {
+                // Cargo leaves the commit off a Git dependency reference,
+                // but includes it in the package's source.
+                locked == wanted || (wanted.starts_with("git+") && locked.split_once('#').is_some_and(|(url, _)| url == wanted))
+            }
+            _ => false,
+        };
+        self.packages.iter().position(|p| p.name == name && version.is_none_or(|v| p.version == v) && matches_source(p))
     }
 
     /// Each package's dependencies, as indices.
@@ -1355,6 +1367,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         assert_eq!(parse_lockfile(&v3).unwrap().version, 3);
         assert_eq!(parse_lockfile(&LOCK_V4.replace("version = 4", "")).unwrap().version, 2);
         assert!(parse_lockfile("[[package]]\nname = \"x\"\n").is_err());
+    }
+
+    #[test]
+    fn git_dependency_edges_keep_the_requested_source() {
+        let lock = parse_lockfile(r#"
+version = 4
+[[package]]
+name = "app"
+version = "1.0.0"
+dependencies = [
+ "shared 1.0.0 (git+https://example.org/shared?branch=right)",
+ "shared 1.0.0 (git+https://example.org/shared?branch=left)",
+ "shared 1.0.0 (git+https://example.org/shared(other))",
+]
+[[package]]
+name = "shared"
+version = "1.0.0"
+source = "git+https://example.org/shared?branch=left#1111111111111111111111111111111111111111"
+[[package]]
+name = "shared"
+version = "1.0.0"
+source = "git+https://example.org/shared?branch=right#2222222222222222222222222222222222222222"
+[[package]]
+name = "shared"
+version = "1.0.0"
+source = "git+https://example.org/shared(other)#3333333333333333333333333333333333333333"
+"#).unwrap();
+        assert_eq!(lock.edges()[0], [2, 1, 3]);
+        assert_eq!(lock.resolve("shared 1.0.0 (git+https://example.org/shared?branch=left#1111111111111111111111111111111111111111)"), Some(1));
+        assert_eq!(lock.resolve("shared 1.0.0 (git+https://example.org/shared?branch=unknown)"), None);
+        assert_eq!(lock.resolve("shared 1.0.0 (git+https://example.org/shared?branch=left#2222222222222222222222222222222222222222)"), None);
     }
 
     #[test]
