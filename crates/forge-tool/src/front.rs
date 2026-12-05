@@ -2006,18 +2006,22 @@ fn workspace_rlib_selection(tc: &Toolchain, dir: &Path, overrides: &[String], wo
     {
         return Some(publishes);
     }
+    let metadata = workspace_metadata(tc, &dir.join("Cargo.toml"), overrides).ok()?;
+    metadata_publishes_rlib(&metadata, workspace, packages, roots)
+}
+
+pub(crate) fn workspace_metadata(tc: &Toolchain, manifest: &Path, overrides: &[String]) -> Result<serde_json::Value, String> {
     let mut query = Command::new(&tc.cargo);
     for value in overrides {
         query.arg("--config").arg(value);
     }
     let output = query.env("RUSTC", &tc.rustc)
         .args(["metadata", "--format-version=1", "--no-deps", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml")).output().ok()?;
+        .arg(manifest).output().map_err(|e| format!("cargo metadata: {e}"))?;
     if !output.status.success() {
-        return None;
+        return Err(format!("cargo metadata: {}", String::from_utf8_lossy(&output.stderr).trim()));
     }
-    let metadata = serde_json::from_slice(&output.stdout).ok()?;
-    metadata_publishes_rlib(&metadata, workspace, packages, roots)
+    serde_json::from_slice(&output.stdout).map_err(|e| format!("cargo metadata: {e}"))
 }
 
 fn metadata_publishes_rlib(metadata: &serde_json::Value, workspace: bool, packages: &[&str], roots: RlibRoots) -> Option<bool> {
