@@ -526,9 +526,7 @@ fn param_step(f: &Function, h: Block, blocks: &[Block], q: usize) -> Option<bool
             } else {
                 return None;
             };
-            if const_expr(f, k, 0).is_none() {
-                return None;
-            }
+            const_expr(f, k, 0)?;
             stepped = true;
         }
     }

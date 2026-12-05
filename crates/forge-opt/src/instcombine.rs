@@ -2393,10 +2393,11 @@ fn simplify_overflow(c: &mut Cx, op: OverflowOp, [a, b]: [Value; 2]) -> Act {
     if commutative && ca.is_some() {
         return Act::Rewrite(InstData::Overflow { op, args: [b, a] });
     }
-    if matches!(op, Usub | Ssub) && a == b {
-        if let (Some(value), Some(flag)) = (c.konst(ty, 0), c.konst(Type::I8, 0)) {
-            return Act::Replace2(value, flag);
-        }
+    if matches!(op, Usub | Ssub)
+        && a == b
+        && let (Some(value), Some(flag)) = (c.konst(ty, 0), c.konst(Type::I8, 0))
+    {
+        return Act::Replace2(value, flag);
     }
     if let Some(k) = cb {
         let keep = match op {

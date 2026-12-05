@@ -1027,12 +1027,9 @@ fn canonical_store_addr(f: &Function, addr: Value, offset: i32) -> (StoreBase, i
             // With 32-bit pointers, the sum and the access offset both wrap
             // modulo 2^32 (see `disjoint`): the constant is a signed `i32`.
             InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if f.value_type(cur) == f.ptr_ty() => {
-                let step = if let Some(k) = crate::util::iconst_sext(f, b) {
-                    Some((a, k))
-                } else if let Some(k) = crate::util::iconst_sext(f, a) {
-                    Some((b, k))
-                } else {
-                    None
+                let step = match crate::util::iconst_sext(f, b) {
+                    Some(k) => Some((a, k)),
+                    None => crate::util::iconst_sext(f, a).map(|k| (b, k)),
                 };
                 if let Some((other, k)) = step
                     && let Some(sum) = off.checked_add(k)
