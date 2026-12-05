@@ -3791,6 +3791,56 @@ fn codegen_x86_intrinsic_call<'tcx>(
         ) => {
             codegen_x86_aes(fx, base.trim_end_matches(".512"), args, ret);
         }
+        // AVX2 gathers, (src, base, offsets, mask, scale): lane i is
+        // [base + sext(offsets[i]) * scale] if the sign bit of mask[i] is set,
+        // else src[i]. Only min(result, offset lanes) lanes take part, the rest
+        // of the result is zero. Masked-off lanes are not loaded.
+        "gather.d.d" | "gather.d.q" | "gather.q.d" | "gather.q.q"
+        | "gather.d.ps" | "gather.d.pd" | "gather.q.ps" | "gather.q.pd" => {
+            let (src, offsets, mask) = (op(fx, 0), op(fx, 2), op(fx, 3));
+            let base_ptr = op(fx, 1).load_scalar(fx);
+            let scale = op(fx, 4).load_scalar(fx);
+            let ptr_ty = fx.ptr_ty();
+            let scale = fx.bcx.int_cast(scale, ptr_ty, false);
+            let rl = lanes(fx, ret.layout().ty);
+            let il = lanes(fx, offsets.layout().ty);
+            let n = rl.count.min(il.count);
+            let esz = rl.layout.size.bytes();
+            let et = if esz == 4 { Type::I32 } else { Type::I64 };
+            let (ps, po, pm) = (mem(fx, src), mem(fx, offsets), mem(fx, mask));
+            let d = dest(fx, ret);
+            // Read every input before the first store to the result.
+            let mut gathered = Vec::new();
+            for i in 0..n {
+                let off = po.offset_i64(fx, (i * il.layout.size.bytes()) as i64).load(fx, il.ty, MemFlags::default());
+                let off = fx.bcx.int_cast(off, ptr_ty, true);
+                let off = fx.bcx.imul(off, scale);
+                let addr = fx.bcx.iadd(base_ptr, off);
+                let m = pm.offset_i64(fx, (i * esz) as i64).load(fx, et, MemFlags::default());
+                let take = fx.bcx.icmp_imm(IntCC::Slt, m, 0);
+                let s = ps.offset_i64(fx, (i * esz) as i64).load(fx, et, MemFlags::default());
+                gathered.push((addr, take, s));
+            }
+            let zero = fx.bcx.iconst(et, 0);
+            for i in n..rl.count {
+                d.ptr.offset_i64(fx, (i * esz) as i64).store(fx, zero, MemFlags::default());
+            }
+            for (i, (addr, take, s)) in gathered.into_iter().enumerate() {
+                let at = (i as u64 * esz) as i64;
+                d.ptr.offset_i64(fx, at).store(fx, s, MemFlags::default());
+                let load_block = fx.bcx.create_block();
+                let next = fx.bcx.create_block();
+                fx.bcx.brif(take, load_block, &[], next, &[]);
+                fx.bcx.seal_block(load_block);
+                fx.bcx.switch_to_block(load_block);
+                let v = fx.bcx.load(et, MemFlags::default(), addr, 0);
+                d.ptr.offset_i64(fx, at).store(fx, v, MemFlags::default());
+                fx.bcx.jump(next, &[]);
+                fx.bcx.seal_block(next);
+                fx.bcx.switch_to_block(next);
+            }
+            finish_dest(fx, d);
+        }
         _ if matches!(feature, "sse" | "sse2") => {
             fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
         }
