@@ -298,6 +298,20 @@ pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definiti
     if attrs.import_linkage.is_some() {
         tcx.dcx().fatal(format!("static `{symbol_name}` with #[linkage] import is not supported by rustc_codegen_forge"));
     }
+    // The COFF writer puts every static in its own `.rdata$` / `.data$`
+    // section. A `#[link_section]` there is how a program registers with the
+    // CRT (`.CRT$XCU` constructors, `.CRT$XLB` TLS callbacks, `.CRT$XT*`
+    // terminators) or builds a sorted table (`name$a`..`name$z`): ignoring
+    // it drops the registration without a word, so leave the crate to LLVM.
+    if definition
+        && tcx.sess.target.binary_format == rustc_target::spec::BinaryFormat::Coff
+        && let Some(section) = attrs.link_section
+    {
+        tcx.dcx().fatal(format!(
+            "static `{}` in #[link_section = \"{section}\"] is not supported by rustc_codegen_forge on COFF targets yet",
+            tcx.def_path_str(def_id)
+        ));
+    }
     let tls = attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL);
     let linkage = if definition { static_linkage(tcx, def_id) } else { Linkage::Import };
     // The anonymous statics made for nested allocations of a static's

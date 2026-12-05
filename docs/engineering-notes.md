@@ -2189,6 +2189,11 @@ Differences from `x86_64-pc-windows-gnu`:
   invoked with `panic=unwind`, `forge-object` rejects Itanium LSDAs on MSVC
   targets, and `forge` keeps unwinding MSVC builds on LLVM unless `--unwind`
   is passed.
+* A static with `#[link_section]` (a `.CRT$XCU` constructor as in winit or
+  `ctor`, a `.CRT$XLB` TLS callback, a sorted `name$x` table) is refused on
+  COFF targets, so `forge` compiles its crate with LLVM: the COFF writer
+  would put it in its own `.rdata$` / `.data$` section and the CRT would
+  never see it. `scripts/windows/test-x64-link-section.ps1` checks this.
 * When cross-linking `x86_64-pc-windows-msvc` from a non-Windows host without
   an explicit `-Clinker`, `forge` passes `-Clinker=rust-lld` (`lld-link`
   flavor).
