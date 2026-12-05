@@ -2409,6 +2409,183 @@ pub(crate) fn codegen_x86_std_detect_call<'tcx>(
     false
 }
 
+/// The AES S-box (or its inverse): the multiplicative inverse in GF(2^8)
+/// followed by the affine transform.
+fn aes_sbox(inverse: bool) -> [u8; 256] {
+    let mut sbox = [0u8; 256];
+    sbox[0] = 0x63;
+    let (mut p, mut q) = (1u8, 1u8);
+    loop {
+        // p *= 3 and q /= 3 in GF(2^8); q is then the inverse of p.
+        p = p ^ (p << 1) ^ if p & 0x80 != 0 { 0x1b } else { 0 };
+        q ^= q << 1;
+        q ^= q << 2;
+        q ^= q << 4;
+        if q & 0x80 != 0 {
+            q ^= 0x09;
+        }
+        sbox[p as usize] = q ^ q.rotate_left(1) ^ q.rotate_left(2) ^ q.rotate_left(3) ^ q.rotate_left(4) ^ 0x63;
+        if p == 1 {
+            break;
+        }
+    }
+    if !inverse {
+        return sbox;
+    }
+    let mut inv = [0u8; 256];
+    for (i, &s) in sbox.iter().enumerate() {
+        inv[s as usize] = i as u8;
+    }
+    inv
+}
+
+fn aes_table(fx: &mut FunctionCx<'_, '_, '_>, inverse: bool) -> Value {
+    let name = if inverse { "__forge_x86_aes_inv_sbox" } else { "__forge_x86_aes_sbox" };
+    let id = match fx.mcx.module.decls.data_by_name(name) {
+        Some(id) => id,
+        None => {
+            let id = fx.mcx.module.declare_data(name, forge_ir::Linkage::Local, forge_ir::DataKind::ReadOnly);
+            fx.mcx.module.decls.define_data(id, 1, aes_sbox(inverse).to_vec(), Vec::new());
+            id
+        }
+    };
+    fx.symbol_addr(forge_ir::Symbol::Data(id))
+}
+
+fn aes_sub_byte(fx: &mut FunctionCx<'_, '_, '_>, table: Value, b: Value) -> Value {
+    let ptr = fx.ptr_ty();
+    let idx = fx.bcx.int_cast(b, ptr, false);
+    let addr = fx.bcx.iadd(table, idx);
+    fx.bcx.load(Type::I8, MemFlags::NOTRAP, addr, 0)
+}
+
+/// Substitutes each byte of an `i32` word.
+fn aes_sub_word(fx: &mut FunctionCx<'_, '_, '_>, table: Value, w: Value) -> Value {
+    let mut out = fx.bcx.iconst(Type::I32, 0);
+    for r in 0..4 {
+        let sh = fx.bcx.iconst(Type::I32, 8 * r);
+        let b = fx.bcx.ushr(w, sh);
+        let b = fx.bcx.int_cast(b, Type::I8, false);
+        let b = aes_sub_byte(fx, table, b);
+        let b = fx.bcx.int_cast(b, Type::I32, false);
+        let b = fx.bcx.ishl(b, sh);
+        out = fx.bcx.bor(out, b);
+    }
+    out
+}
+
+/// Multiplies each byte of a word by 2 in GF(2^8).
+fn aes_xtime(fx: &mut FunctionCx<'_, '_, '_>, w: Value) -> Value {
+    let low = fx.bcx.band_imm(w, 0x7f7f_7f7f);
+    let one = fx.bcx.iconst(Type::I32, 1);
+    let doubled = fx.bcx.ishl(low, one);
+    let high = fx.bcx.band_imm(w, 0x8080_8080);
+    let seven = fx.bcx.iconst(Type::I32, 7);
+    let high = fx.bcx.ushr(high, seven);
+    let reduce = fx.bcx.imul_imm(high, 0x1b);
+    fx.bcx.bxor(doubled, reduce)
+}
+
+fn aes_rotr(fx: &mut FunctionCx<'_, '_, '_>, w: Value, bits: i64) -> Value {
+    let n = fx.bcx.iconst(Type::I32, bits);
+    fx.bcx.binary(BinaryOp::Rotr, w, n)
+}
+
+/// MixColumns of one column: byte i becomes 2*a[i] ^ 3*a[i+1] ^ a[i+2] ^ a[i+3].
+fn aes_mix_column(fx: &mut FunctionCx<'_, '_, '_>, w: Value) -> Value {
+    let (w1, w2, w3) = (aes_rotr(fx, w, 8), aes_rotr(fx, w, 16), aes_rotr(fx, w, 24));
+    let sum = fx.bcx.bxor(w, w1);
+    let t = aes_xtime(fx, sum);
+    let t = fx.bcx.bxor(t, w1);
+    let t = fx.bcx.bxor(t, w2);
+    fx.bcx.bxor(t, w3)
+}
+
+/// InvMixColumns of one column (coefficients 14, 11, 13, 9): MixColumns after
+/// adding 4 * (a[i] ^ a[i+2]) to each byte.
+fn aes_inv_mix_column(fx: &mut FunctionCx<'_, '_, '_>, w: Value) -> Value {
+    let w2 = aes_rotr(fx, w, 16);
+    let d = fx.bcx.bxor(w, w2);
+    let d = aes_xtime(fx, d);
+    let d = aes_xtime(fx, d);
+    let w = fx.bcx.bxor(w, d);
+    aes_mix_column(fx, w)
+}
+
+fn codegen_x86_aes<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    base: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) {
+    let x = codegen_operand(fx, &args[0].node);
+    let px = mem(fx, x);
+    let size = ret.layout().size.bytes() as i64;
+    let d = dest(fx, ret);
+    if base == "aeskeygenassist" {
+        // [SubWord(X1), RotWord(SubWord(X1)) ^ rcon, SubWord(X3), RotWord(SubWord(X3)) ^ rcon]
+        // where X1 and X3 are dwords 1 and 3 and RotWord rotates right by 8 bits.
+        let imm = codegen_operand(fx, &args[1].node).load_scalar(fx);
+        let rcon = fx.bcx.int_cast(imm, Type::I32, false);
+        let table = aes_table(fx, false);
+        for (src, dst) in [(4, 0), (12, 8)] {
+            let w = px.offset_i64(fx, src).load(fx, Type::I32, MemFlags::default());
+            let sub = aes_sub_word(fx, table, w);
+            let rot = aes_rotr(fx, sub, 8);
+            let rot = fx.bcx.bxor(rot, rcon);
+            d.ptr.offset_i64(fx, dst).store(fx, sub, MemFlags::default());
+            d.ptr.offset_i64(fx, dst + 4).store(fx, rot, MemFlags::default());
+        }
+        finish_dest(fx, d);
+        return;
+    }
+    let inverse = matches!(base, "aesdec" | "aesdeclast" | "aesimc");
+    let last = matches!(base, "aesenclast" | "aesdeclast");
+    let key = if base == "aesimc" {
+        None
+    } else {
+        let k = codegen_operand(fx, &args[1].node);
+        Some(mem(fx, k))
+    };
+    let table = if base == "aesimc" { None } else { Some(aes_table(fx, inverse)) };
+    for block in (0..size).step_by(16) {
+        // The result may share memory with an operand: store after all reads.
+        let mut words = Vec::with_capacity(4);
+        for col in 0..4i64 {
+            let w = if let Some(table) = table {
+                // (Inv)ShiftRows rotates row r by r columns; it commutes with SubBytes.
+                let mut w = fx.bcx.iconst(Type::I32, 0);
+                for row in 0..4i64 {
+                    let src_col = if inverse { (col + 4 - row) % 4 } else { (col + row) % 4 };
+                    let b = px.offset_i64(fx, block + 4 * src_col + row).load(fx, Type::I8, MemFlags::default());
+                    let b = aes_sub_byte(fx, table, b);
+                    let b = fx.bcx.int_cast(b, Type::I32, false);
+                    let sh = fx.bcx.iconst(Type::I32, 8 * row);
+                    let b = fx.bcx.ishl(b, sh);
+                    w = fx.bcx.bor(w, b);
+                }
+                w
+            } else {
+                px.offset_i64(fx, block + 4 * col).load(fx, Type::I32, MemFlags::default())
+            };
+            let mut w = match (last, inverse) {
+                (true, _) => w,
+                (false, false) => aes_mix_column(fx, w),
+                (false, true) => aes_inv_mix_column(fx, w),
+            };
+            if let Some(key) = key {
+                let k = key.offset_i64(fx, block + 4 * col).load(fx, Type::I32, MemFlags::default());
+                w = fx.bcx.bxor(w, k);
+            }
+            words.push(w);
+        }
+        for (col, w) in words.into_iter().enumerate() {
+            d.ptr.offset_i64(fx, block + 4 * col as i64).store(fx, w, MemFlags::default());
+        }
+    }
+    finish_dest(fx, d);
+}
+
 /// `llvm.x86.*` intrinsics called by `core::arch`. Forge's x86-64 target has
 /// the baseline features only (SSE2), and `cpuid` hides the others (see
 /// `codegen_cpuid`), so code behind run-time feature detection is never
@@ -3417,6 +3594,14 @@ fn codegen_x86_intrinsic_call<'tcx>(
                 }
             }
             finish_dest(fx, d);
+        }
+        // AES-NI (VAES: the same per 128-bit lane): one AES round, InvMixColumns
+        // or the key-schedule assist, on state bytes in column-major order.
+        _ if feature == "aesni" && matches!(
+            base.trim_end_matches(".512"),
+            "aesenc" | "aesenclast" | "aesdec" | "aesdeclast" | "aesimc" | "aeskeygenassist"
+        ) => {
+            codegen_x86_aes(fx, base.trim_end_matches(".512"), args, ret);
         }
         _ if matches!(feature, "sse" | "sse2") => {
             fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
