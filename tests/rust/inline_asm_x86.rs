@@ -51,6 +51,8 @@ mod x86 {
     }
     pub fn run() {
         assert_eq!(unsafe { forge_ga_value() }, 77);
+        // clobber_abi names AVX-512 and AMX registers the wrapper never touches.
+        unsafe { asm!("nop", clobber_abi("sysv64")); }
         let mut state = 0x123456789abcdefu64;
         let mut sum = 0u64;
         for d in [1, 2, 3, 7, 0xffffffff, 1 << 63, u64::MAX] {

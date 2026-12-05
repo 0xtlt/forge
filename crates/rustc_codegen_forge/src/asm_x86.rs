@@ -234,15 +234,10 @@ pub(crate) fn codegen<'tcx>(
                         used[r.vector as usize] |= 1 << r.n;
                         Op::Reg(r)
                     }
-                    // ABI clobbers of x87, MMX and mask registers need no
-                    // preservation under SysV. Unsupported value operands fail.
-                    None if matches!(op, InlineAsmOperand::Out { place: None, .. })
-                        && ["st", "mm", "k", "tmm"]
-                            .iter()
-                            .any(|p| r.name().starts_with(p)) =>
-                    {
-                        Op::Ignored
-                    }
+                    // ABI clobbers of registers the wrapper never touches
+                    // (x87, MMX, mask, AVX-512 and AMX) need no preservation.
+                    // Unsupported value operands still fail.
+                    None if matches!(op, InlineAsmOperand::Out { place: None, .. }) => Op::Ignored,
                     None => return false,
                 },
                 _ => return false,
