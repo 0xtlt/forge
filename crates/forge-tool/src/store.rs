@@ -794,12 +794,14 @@ impl Store {
         // blob so their outputs can share one set of blocks.
         let result = (|| {
             let method = self.with_store_parent(&tmp, || clone_or_copy(file, &tmp))?;
+            // The file may have changed since `sha` was computed: never
+            // publish a blob whose bytes don't match its name.
+            verified_bytes(&tmp, sha)?;
             if let Err(e) = self.with_store_parent(&blob, || fs::hard_link(&tmp, &blob)) {
                 if e.kind() == io::ErrorKind::AlreadyExists && let Ok(existing) = self.share_existing(file, &blob, sha) {
                     return Ok(existing);
                 }
                 // Filesystems without hard links, or an existing damaged blob.
-                verified_bytes(&tmp, sha)?;
                 fs::rename(&tmp, &blob)?;
             }
             Ok(method)
@@ -1654,6 +1656,13 @@ mod tests {
             assert!(store.blob_path(bad).starts_with(store.root.join("blobs/invalid")));
         }
         assert!(!dir.join("etc").exists() && !dir.join("x").exists());
+
+        // A file that no longer matches the hash it was ingested under (it
+        // changed after hashing) is refused, not stored under that name.
+        let stale = sha256::hex_of(b"before");
+        fs::write(dir.join("changed"), b"after").unwrap();
+        assert_eq!(store.ingest_file(&dir.join("changed"), &stale).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(!store.blob_path(&stale).exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
