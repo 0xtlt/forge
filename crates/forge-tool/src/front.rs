@@ -1360,7 +1360,7 @@ pub(crate) fn target_runner(args: &CargoArgs, tc: Option<&Toolchain>, triple: &s
     // cwd into individual workspace members.
     let config_root = std::env::current_dir()
         .ok()
-        .and_then(|cwd| cwd.ancestors().find(|a| config_file(a).is_file()).map(Path::to_path_buf));
+        .and_then(|cwd| cwd.ancestors().find(|a| config_file(&a.join(".cargo")).is_file()).map(Path::to_path_buf));
     Ok(found.map(|words| resolve_runner(words, config_root.as_deref())))
 }
 
