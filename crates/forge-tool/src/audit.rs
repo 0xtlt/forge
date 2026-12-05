@@ -14,6 +14,7 @@
 //! touches the network. Advisories are matched against every crates.io
 //! package of the lock file with Cargo's version ranges (`semver.rs`).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
@@ -698,52 +699,49 @@ pub struct PackageMeta {
     pub repository: Option<String>,
 }
 
-fn package_meta(manifest: &Path, workspace: Option<&toml_edit::Document<String>>) -> Option<(String, PackageMeta)> {
-    let doc = toml_edit::Document::parse(fs::read_to_string(manifest).ok()?).ok()?;
+fn package_meta(dir: &Path) -> Option<(String, Option<String>, PackageMeta)> {
+    let read = |dir: &Path| dir.join("Cargo.toml").is_file().then(|| crate::front::read_manifest(dir)).flatten();
+    let doc = read(dir)?;
     let pkg = doc.get("package")?.as_table_like()?;
     let name = pkg.get("name")?.as_str()?.to_string();
-    let inherited = |k: &str| -> Option<String> {
-        let item = pkg.get(k)?;
-        if let Some(s) = item.as_str() {
-            return Some(s.to_string());
+    let workspace = std::cell::LazyCell::new(|| {
+        let parents = dir.ancestors().skip(1).filter_map(|p| Some((p, Cow::Owned(read(p)?))));
+        for (dir, doc) in std::iter::once((dir, Cow::Borrowed(&doc))).chain(parents) {
+            if doc.contains_key("workspace") {
+                return Some(doc);
+            }
+            if let Some(path) = doc.get("package").and_then(|p| p.get("workspace")).and_then(|v| v.as_str()) {
+                return read(&dir.join(path)).map(Cow::Owned);
+            }
         }
-        // `license.workspace = true`
-        let ws = workspace.or(doc.get("workspace").map(|_| &doc))?;
-        ws.get("workspace")?.get("package")?.get(k)?.as_str().map(str::to_string)
+        None
+    });
+    let field = |key: &str| -> Option<String> {
+        let item = pkg.get(key)?;
+        if item.get("workspace").and_then(|v| v.as_bool()) == Some(true) {
+            workspace.as_ref()?.get("workspace")?.get("package")?.get(key)?.as_str().map(str::to_string)
+        } else {
+            item.as_str().map(str::to_string)
+        }
     };
+    let version = if pkg.contains_key("version") { field("version") } else { Some("0.0.0".to_string()) };
     let meta = PackageMeta {
-        license: inherited("license"),
+        license: field("license"),
         license_file: pkg.get("license-file").is_some(),
-        description: inherited("description"),
-        repository: inherited("repository"),
+        description: field("description"),
+        repository: field("repository"),
     };
-    Some((name, meta))
+    Some((name, version, meta))
 }
 
-/// The manifests of the packages under `root` (workspace members and path
-/// dependencies): `(name, version, manifest)`. The version is `None` when
-/// it cannot be read; `version.workspace = true` comes from `workspace`.
-fn local_manifests(root: &Path, workspace: Option<&toml_edit::Document<String>>) -> Vec<(String, Option<String>, PathBuf)> {
-    let mut found = Vec::new();
+/// Package metadata from workspace members and path dependencies under `root`.
+fn local_packages(root: &Path) -> HashMap<PackageKey, Option<PackageMeta>> {
+    let mut found = HashMap::new();
     let mut stack = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
-        let manifest = dir.join("Cargo.toml");
-        if manifest.is_file()
-            && let Some(doc) = fs::read_to_string(&manifest).ok().and_then(|t| toml_edit::Document::parse(t).ok())
-            && let Some(pkg) = doc.get("package")
-            && let Some(name) = pkg.get("name").and_then(|n| n.as_str())
-        {
-            let version = match pkg.get("version") {
-                Some(v) if v.as_str().is_some() => v.as_str().map(str::to_string),
-                Some(v) if v.get("workspace").and_then(|w| w.as_bool()) == Some(true) => {
-                    let ws = workspace.or(doc.get("workspace").map(|_| &doc));
-                    ws.and_then(|ws| ws.get("workspace")?.get("package")?.get("version")?.as_str().map(str::to_string))
-                }
-                // Cargo's default when there is none.
-                None => Some("0.0.0".to_string()),
-                Some(_) => None,
-            };
-            found.push((name.to_string(), version, manifest));
+        if let Some((name, Some(version), meta)) = package_meta(&dir) {
+            // The lockfile cannot distinguish two local manifests with the same name and version.
+            found.entry((name, version, None)).and_modify(|m| *m = None).or_insert(Some(meta));
         }
         if depth >= 6 {
             continue;
@@ -766,34 +764,22 @@ fn local_manifests(root: &Path, workspace: Option<&toml_edit::Document<String>>)
 /// Where each lock file package's manifest is: under the workspace, or
 /// in Cargo's registry sources. Packages not downloaded yet are absent.
 pub fn package_metas(lock: &Lockfile, root: &Path) -> HashMap<PackageKey, PackageMeta> {
-    let ws = fs::read_to_string(root.join("Cargo.toml")).ok().and_then(|t| toml_edit::Document::parse(t).ok());
-    let local = local_manifests(root, ws.as_ref());
+    let local = local_packages(root);
     let registries: Vec<PathBuf> = fs::read_dir(cargo_home().join("registry/src")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
     let mut out = HashMap::new();
     for p in &lock.packages {
-        let manifest = match &p.source {
-            // A path package: the only one of its name, or, when several
-            // share it, the one of its version (none if that is ambiguous).
-            None => {
-                let named: Vec<_> = local.iter().filter(|(n, _, _)| *n == p.name).collect();
-                let one = match named.as_slice() {
-                    [only] => Some(*only),
-                    _ => {
-                        let mut same = named.iter().filter(|(_, v, _)| v.as_deref() == Some(p.version.as_str()));
-                        same.next().filter(|_| same.next().is_none()).copied()
-                    }
-                };
-                one.map(|(_, _, m)| m.clone())
-            }
+        let key = package_key(p);
+        let meta = match &p.source {
+            None => local.get(&key).cloned().flatten(),
             // Cargo unpacks crates.io sources under `registry/src`; other
             // registries are not told apart there, so they are left out.
             Some(src) if is_crates_io(src) && valid_crate_name(&p.name) && Version::parse(&p.version).is_some() => {
-                registries.iter().filter(|r| r.file_name().is_some_and(|n| n.to_string_lossy().starts_with("index.crates.io-") || n.to_string_lossy().starts_with("github.com-"))).map(|r| r.join(format!("{}-{}/Cargo.toml", p.name, p.version))).find(|m| m.is_file())
+                registries.iter().filter(|r| r.file_name().is_some_and(|n| n.to_string_lossy().starts_with("index.crates.io-") || n.to_string_lossy().starts_with("github.com-"))).map(|r| r.join(format!("{}-{}", p.name, p.version))).find_map(|dir| package_meta(&dir).map(|(_, _, meta)| meta))
             }
             Some(_) => None,
         };
-        if let Some((_, meta)) = manifest.and_then(|m| package_meta(&m, ws.as_ref())) {
-            out.insert(package_key(p), meta);
+        if let Some(meta) = meta {
+            out.insert(key, meta);
         }
     }
     out
@@ -1685,6 +1671,7 @@ A bug in `insert_many` ...
         };
         write("Cargo.toml", "[workspace]
 members = [\"app\"]
+exclude = [\"vendor/old\", \"vendor/new\", \"owner\"]
 [workspace.package]
 version = \"0.3.0\"
 license = \"Apache-2.0\"
@@ -1696,11 +1683,25 @@ license.workspace = true
 ");
         write("vendor/old/Cargo.toml", "[package]
 name = \"dup\"
+version.workspace = true
+license.workspace = true
+[workspace.package]
 version = \"0.1.0\"
 license = \"MIT\"
 ");
         write("vendor/new/Cargo.toml", "[package]
+name = \"container\"
+workspace = \"../../owner\"
+version.workspace = true
+");
+        write("vendor/new/member/Cargo.toml", "[package]
 name = \"dup\"
+version.workspace = true
+license.workspace = true
+");
+        write("owner/Cargo.toml", "[workspace]
+members = [\"../vendor/new\", \"../vendor/new/member\"]
+[workspace.package]
 version = \"0.2.0\"
 license = \"GPL-3.0-only\"
 ");
@@ -1712,6 +1713,11 @@ license = \"GPL-3.0-only\"
         assert_eq!(license(&lock.packages[2]).as_deref(), Some("GPL-3.0-only"));
         // A workspace-inherited version still finds its manifest.
         assert_eq!(license(&lock.packages[0]).as_deref(), Some("Apache-2.0"));
+        // A version outside the scanned tree must not borrow the remaining version's license.
+        fs::remove_file(dir.join("vendor/new/member/Cargo.toml")).unwrap();
+        let metas = package_metas(&lock, &dir);
+        assert!(metas.contains_key(&package_key(&lock.packages[1])));
+        assert!(!metas.contains_key(&package_key(&lock.packages[2])));
         let _ = fs::remove_dir_all(dir);
     }
 }
