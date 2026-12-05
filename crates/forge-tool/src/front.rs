@@ -2840,6 +2840,9 @@ pub fn store_cmd(args: &[String]) -> i32 {
 /// cloned files share their blocks with the store.
 pub fn du_cmd(args: &[String]) -> i32 {
     fn walk(dir: &Path, seen: &mut HashSet<(u64, u64)>, total: &mut (u64, u64, bool)) {
+        // Windows has no inode to tell hard links apart.
+        #[cfg(not(unix))]
+        let _ = &seen;
         let Ok(rd) = fs::read_dir(dir) else { return };
         for e in rd.flatten() {
             let Ok(md) = fs::symlink_metadata(e.path()) else { continue };

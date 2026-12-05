@@ -159,14 +159,16 @@ fn open_nonblocking(path: &Path, no_follow: bool) -> io::Result<fs::File> {
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK | if no_follow { libc::O_NOFOLLOW } else { 0 });
     #[cfg(not(unix))]
     let _ = no_follow;
-    let file = options.open(path).map_err(|e| {
-        // ELOOP: the last component is a symlink.
-        #[cfg(unix)]
+    let file = options.open(path);
+    // ELOOP: the last component is a symlink.
+    #[cfg(unix)]
+    let file = file.map_err(|e| {
         if no_follow && e.raw_os_error() == Some(libc::ELOOP) {
             return io::Error::new(io::ErrorKind::InvalidData, "store entry is a symbolic link");
         }
         e
-    })?;
+    });
+    let file = file?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular store file"));
     }

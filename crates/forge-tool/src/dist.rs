@@ -1145,13 +1145,8 @@ impl OutLock {
             file.lock().map_err(err)?;
             // The run that had the lock removed the file: this lock is on a
             // file nobody else will open. Again, on the one that is there.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let current = matches!((file.metadata(), fs::symlink_metadata(&path)), (Ok(ours), Ok(there)) if ours.dev() == there.dev() && ours.ino() == there.ino());
-                if !current {
-                    continue;
-                }
+            if !Self::still_named(&file, &path) {
+                continue;
             }
             return Ok(OutLock {
                 file,
@@ -1159,6 +1154,18 @@ impl OutLock {
                 path,
             });
         }
+    }
+
+    /// Is `file` the one at `path`? Only Unix removes the file on drop.
+    #[cfg(unix)]
+    fn still_named(file: &fs::File, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        matches!((file.metadata(), fs::symlink_metadata(path)), (Ok(ours), Ok(there)) if ours.dev() == there.dev() && ours.ino() == there.ino())
+    }
+
+    #[cfg(not(unix))]
+    fn still_named(_: &fs::File, _: &Path) -> bool {
+        true
     }
 }
 
