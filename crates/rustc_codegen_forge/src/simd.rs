@@ -2462,6 +2462,31 @@ fn codegen_x86_intrinsic_call<'tcx>(
         store_v(fx, ret, r, vt);
         return;
     }
+    // (U)COMISS/(U)COMISD compare lane 0 and return 0 or 1. Unordered
+    // operands give 0 for every predicate except `neq`, which gives 1.
+    if let Some(predicate) = rest
+        .strip_prefix("sse.")
+        .or_else(|| rest.strip_prefix("sse2."))
+        .and_then(|i| i.strip_prefix("comi").or_else(|| i.strip_prefix("ucomi")))
+    {
+        let cc = match predicate.split_once('.').map_or(predicate, |(p, _)| p) {
+            "eq" => FloatCC::Eq,
+            "lt" => FloatCC::Lt,
+            "le" => FloatCC::Le,
+            "gt" => FloatCC::Gt,
+            "ge" => FloatCC::Ge,
+            "neq" => FloatCC::Ne,
+            _ => fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge")),
+        };
+        let (x, y) = (op(fx, 0), op(fx, 1));
+        let l = lanes(fx, x.layout().ty);
+        let (px, py) = (mem(fx, x), mem(fx, y));
+        let (a, b) = (read_lane(fx, px, &l, 0), read_lane(fx, py, &l, 0));
+        let c = fx.bcx.fcmp(cc, a, b);
+        let r = fx.bcx.int_cast(c, Type::I32, false);
+        ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        return;
+    }
     if matches!(rest, "sse.rcp.ps" | "sse.rcp.ss" | "sse.rsqrt.ps" | "sse.rsqrt.ss") {
         let x = op(fx, 0);
         let vt = vec_ty(fx, x.layout().ty).unwrap();
