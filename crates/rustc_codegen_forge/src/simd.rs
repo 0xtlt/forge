@@ -2489,6 +2489,45 @@ fn codegen_x86_intrinsic_call<'tcx>(
             }
             finish_dest(fx, d);
         }
+        // r[i] = b[i] < 0 ? -a[i] : b[i] == 0 ? 0 : a[i] (wrapping negation).
+        "psign.b" | "psign.w" | "psign.d" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            let zero = fx.bcx.iconst(l.ty, 0);
+            for i in 0..l.count {
+                let a = read_lane(fx, px, &l, i);
+                let b = read_lane(fx, py, &l, i);
+                let negated = fx.bcx.isub(zero, a);
+                let negative = fx.bcx.icmp_imm(IntCC::Slt, b, 0);
+                let is_zero = fx.bcx.icmp_imm(IntCC::Eq, b, 0);
+                let v = fx.bcx.select(negative, negated, a);
+                let v = fx.bcx.select(is_zero, zero, v);
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        // r[i] = (a[i] + b[i] + 1) >> 1, unsigned, without overflow.
+        "pavg.b" | "pavg.w" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            for i in 0..l.count {
+                let a = read_lane(fx, px, &l, i);
+                let b = read_lane(fx, py, &l, i);
+                let wa = fx.bcx.int_cast(a, Type::I32, false);
+                let wb = fx.bcx.int_cast(b, Type::I32, false);
+                let s = fx.bcx.iadd(wa, wb);
+                let s = fx.bcx.iadd_imm(s, 1);
+                let one = fx.bcx.iconst(Type::I32, 1);
+                let s = fx.bcx.ushr(s, one);
+                let v = fx.bcx.int_cast(s, l.ty, false);
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
         // Sum of absolute differences of each group of 8 bytes (-> u64 lanes).
         "psad.bw" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
