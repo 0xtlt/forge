@@ -43,7 +43,7 @@ const TIMEOUT_GRACE: Duration = Duration::from_millis(500);
 /// test still writes) before that child is killed.
 const LEAK_GRACE: Duration = Duration::from_millis(200);
 /// How long a binary gets to list its tests.
-const LIST_TIMEOUT: Duration = Duration::from_secs(60);
+const LIST_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 
 /// The name of a binary run as one test.
 const WHOLE: &str = "(the whole binary)";
@@ -269,6 +269,8 @@ pub struct Binary {
     pub exe: PathBuf,
     /// Cargo builds a procedural macro's own test harness for the host.
     pub proc_macro: bool,
+    /// `harness = false` in Cargo.toml (`[[test]]`, `[[bench]]`, `[[bin]]`, ...).
+    pub custom_harness: bool,
     /// Where cargo runs it: the package's directory.
     pub cwd: PathBuf,
     /// What cargo sets for it.
@@ -338,6 +340,21 @@ fn profile_dir_of_exe(exe: &Path) -> Option<PathBuf> {
     artifacts.and_then(Path::parent).map(Path::to_path_buf)
 }
 
+fn target_has_custom_harness(doc: Option<&toml_edit::Document<String>>, kind: &str, name: &str) -> bool {
+    let Some(doc) = doc else { return false };
+    if matches!(kind, "lib" | "proc-macro") {
+        return doc.get("lib").and_then(|t| t.get("harness")).and_then(|h| h.as_bool()) == Some(false);
+    }
+    if !matches!(kind, "bin" | "test" | "bench" | "example") {
+        return false;
+    }
+    doc.get(kind)
+        .and_then(|t| t.as_array_of_tables())
+        .into_iter()
+        .flatten()
+        .any(|t| t.get("name").and_then(|n| n.as_str()) == Some(name) && t.get("harness").and_then(|h| h.as_bool()) == Some(false))
+}
+
 /// The test binaries named by cargo's JSON messages, sorted by id.
 pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
     // What the build scripts set (`cargo::rustc-env=`), keyed by
@@ -379,6 +396,7 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
             }
         }
     }
+    let mut manifests: HashMap<PathBuf, Option<toml_edit::Document<String>>> = HashMap::new();
     let mut binaries: Vec<Binary> = Vec::new();
     for line in stdout.lines().filter(|l| l.starts_with('{')) {
         let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else { continue };
@@ -394,12 +412,22 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
         let package_id = message["package_id"].as_str().unwrap_or("");
         let (package, version) = package_of(package_id);
         let name = message["target"]["name"].as_str().unwrap_or("");
-        let id = match message["target"]["kind"][0].as_str().unwrap_or("") {
+        let kind = message["target"]["kind"][0].as_str().unwrap_or("");
+        let id = match kind {
             "test" => format!("{package}::{name}"),
-            kind @ ("bin" | "example" | "bench") => format!("{package}::{kind}/{name}"),
+            "bin" | "example" | "bench" => format!("{package}::{kind}/{name}"),
             _ => package.clone(),
         };
         let manifest = Path::new(message["manifest_path"].as_str().unwrap_or(""));
+        let doc = if manifest.as_os_str().is_empty() {
+            None
+        } else {
+            manifests
+                .entry(manifest.to_path_buf())
+                .or_insert_with(|| std::fs::read_to_string(manifest).ok().and_then(|s| toml_edit::Document::parse(s).ok()))
+                .as_ref()
+        };
+        let custom_harness = target_has_custom_harness(doc, kind, name);
         let cwd = manifest.parent().filter(|dir| dir.is_dir()).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         // `1.2.3-rc.1+build`: cargo also sets its parts.
         let core = version.split('+').next().unwrap_or("");
@@ -418,16 +446,15 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
             env.push(("CARGO_MANIFEST_PATH".into(), manifest.as_os_str().to_owned()));
         }
         let profile_dir = profile_dir_of_exe(&exe);
-        let kind = message["target"]["kind"][0].as_str();
-        if matches!(kind, Some("test" | "bench")) {
+        if matches!(kind, "test" | "bench") {
             env.extend(bin_exes.get(&(package_id.to_string(), profile_dir.clone())).into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())));
         }
         let vars = script_env
             .get(&(package_id.to_string(), profile_dir))
             .or_else(|| script_env.get(&(package_id.to_string(), None)));
         env.extend(vars.into_iter().flatten().cloned());
-        let proc_macro = kind == Some("proc-macro");
-        binaries.push(Binary { id, manifest: manifest.to_path_buf(), exe, proc_macro, cwd, env, runner: Vec::new() });
+        let proc_macro = kind == "proc-macro";
+        binaries.push(Binary { id, manifest: manifest.to_path_buf(), exe, proc_macro, custom_harness, cwd, env, runner: Vec::new() });
     }
     binaries.sort_by(|a, b| (&a.id, &a.exe).cmp(&(&b.id, &b.exe)));
     binaries
@@ -608,6 +635,10 @@ fn list_tests(binary: &Binary) -> Discovery {
         let group = start(cmd, Capture::Apart).map_err(|e| if binary.runner.is_empty() { ProbeErr::Failed(e) } else { ProbeErr::CustomHarness(e) })?;
         let ended = group.wait(Some(LIST_TIMEOUT), LIST_TIMEOUT, &mut |_| {});
         match ended.status {
+            // The standard harness lists at once. Only targets declared with
+            // `harness = false` fall back to running as one test when `--list`
+            // times out; a standard test binary timing out stays a discovery failure.
+            _ if ended.timed_out && binary.custom_harness => Err(ProbeErr::CustomHarness(format!("{asked} did not end in {}s", LIST_TIMEOUT.as_secs()))),
             _ if ended.timed_out => Err(ProbeErr::Failed(format!("{asked} did not end in {}s", LIST_TIMEOUT.as_secs()))),
             _ if ended.interrupted => Err(ProbeErr::Failed("interrupted".to_string())),
             Some(status) if status.success() => parse_list(&String::from_utf8_lossy(&ended.output))
@@ -1604,7 +1635,7 @@ mod tests {
     }
 
     fn binary_at(exe: &str) -> Binary {
-        Binary { id: "app".into(), manifest: PathBuf::new(), exe: PathBuf::from(exe), proc_macro: false, cwd: PathBuf::from("."), env: Vec::new(), runner: Vec::new() }
+        Binary { id: "app".into(), manifest: PathBuf::new(), exe: PathBuf::from(exe), proc_macro: false, custom_harness: false, cwd: PathBuf::from("."), env: Vec::new(), runner: Vec::new() }
     }
 
     #[test]
@@ -1850,7 +1881,7 @@ mod tests {
     fn this_binary(helper: &str, marker: &Path) -> Binary {
         let exe = std::env::current_exe().unwrap();
         let env = vec![(OsString::from(HELPER), OsString::from(helper)), ("FORGE_RUNNER_MARKER".into(), marker.into())];
-        Binary { id: "forge-tool".into(), manifest: PathBuf::new(), exe, proc_macro: false, cwd: std::env::current_dir().unwrap(), env, runner: Vec::new() }
+        Binary { id: "forge-tool".into(), manifest: PathBuf::new(), exe, proc_macro: false, custom_harness: false, cwd: std::env::current_dir().unwrap(), env, runner: Vec::new() }
     }
 
     fn case(name: &str) -> Case {
@@ -1898,6 +1929,41 @@ mod tests {
             Discovery::Tests(t) => Ok(t),
             Discovery::CustomHarness(why) | Discovery::Failed(why) => Err(why),
         }
+    }
+
+    /// A `harness = false` binary that runs its suite instead of listing,
+    /// for longer than discovery waits, is run as one test; a standard
+    /// test binary that hangs on `--list` still fails discovery.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_program_that_ignores_list_is_run_as_one_test() {
+        let dir = PrivateDir::new("custom-harness-manifest").unwrap();
+        let root = dir.path().to_str().unwrap().replace('\\', "/");
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[[test]]\nname = \"custom\"\nharness = false\n[[test]]\nname = \"it\"\n",
+        )
+        .unwrap();
+        let art = |name: &str| {
+            format!(
+                r#"{{"reason":"compiler-artifact","package_id":"path+file://{root}#app@0.1.0","manifest_path":"{root}/Cargo.toml","target":{{"kind":["test"],"crate_types":["bin"],"name":"{name}"}},"profile":{{"test":true}},"executable":"/t/debug/deps/{name}-1"}}"#
+            )
+        };
+        let parsed = parse_artifacts(&format!("{}\n{}", art("custom"), art("it")));
+        assert_eq!(parsed.iter().map(|b| (b.id.as_str(), b.custom_harness)).collect::<Vec<_>>(), [("app::custom", true), ("app::it", false)]);
+
+        let mut custom = binary_at("/no/such/dir/deps/custom-1");
+        custom.custom_harness = true;
+        custom.runner = args(&["sh", "-c", "sleep 30", "runner"]);
+        let start = Instant::now();
+        let Discovery::CustomHarness(why) = list_tests(&custom) else { panic!("expected a custom harness") };
+        assert!(why.contains("did not end in"), "{why}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+
+        let mut std_test = binary_at("/no/such/dir/deps/std-1");
+        std_test.runner = args(&["sh", "-c", "sleep 30", "runner"]);
+        let Discovery::Failed(why) = list_tests(&std_test) else { panic!("expected discovery timeout failure") };
+        assert!(why.contains("did not end in"), "{why}");
     }
 
     /// A harness of its own that succeeds whatever it is asked has no
