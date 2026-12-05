@@ -2426,6 +2426,56 @@ fn low_bits(fx: &mut FunctionCx<'_, '_, '_>, v: Value, n: Value) -> Value {
     fx.bcx.select(all, v, low)
 }
 
+/// VCMPPS/PD/SS/SD with an AVX predicate (0..32): all-ones lanes where the
+/// predicate holds. Predicates 16..32 repeat 0..16 and only differ in which
+/// NaNs signal, which Forge does not model. The scalar forms compare lane 0
+/// and copy the other lanes of the first operand.
+fn avx_compare<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, x: CValue<'tcx>, y: CValue<'tcx>, predicate: u8, scalar: bool, ret: CPlace<'tcx>) {
+    let p = predicate & 15;
+    // Ordered compare (false on NaN), optionally negated; `None` = false.
+    // 8 (EQ_UQ) and 12 (NEQ_OQ) are "unordered or equal" and its negation.
+    let cc = match p {
+        0 | 4 => Some(FloatCC::Eq),
+        1 | 5 => Some(FloatCC::Lt),
+        2 | 6 => Some(FloatCC::Le),
+        3 => Some(FloatCC::Uno),
+        7 => Some(FloatCC::Ord),
+        9 | 13 => Some(FloatCC::Ge),
+        10 | 14 => Some(FloatCC::Gt),
+        _ => None,
+    };
+    let negate = matches!(p, 4 | 5 | 6 | 9 | 10 | 12 | 15);
+    let l = lanes(fx, x.layout().ty);
+    let (px, py) = (mem(fx, x), mem(fx, y));
+    let d = dest(fx, ret);
+    for i in 0..l.count {
+        if scalar && i > 0 {
+            let v = read_lane(fx, px, &l, i);
+            write_lane(fx, d.ptr, &l, i, v);
+            continue;
+        }
+        let (a, b) = (read_lane(fx, px, &l, i), read_lane(fx, py, &l, i));
+        let hit = match (p, cc) {
+            (8 | 12, _) => {
+                let uno = fx.bcx.fcmp(FloatCC::Uno, a, b);
+                let eq = fx.bcx.fcmp(FloatCC::Eq, a, b);
+                fx.bcx.bor(uno, eq)
+            }
+            (_, Some(cc)) => fx.bcx.fcmp(cc, a, b),
+            (_, None) => fx.bcx.iconst(Type::I8, 0),
+        };
+        let hit = if negate {
+            let one = fx.bcx.iconst(Type::I8, 1);
+            fx.bcx.bxor(hit, one)
+        } else {
+            hit
+        };
+        let mask = bool_to_mask(fx, hit, l.ty);
+        write_lane(fx, d.ptr, &l, i, mask);
+    }
+    finish_dest(fx, d);
+}
+
 fn codegen_x86_intrinsic_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     name: &str,
@@ -2519,7 +2569,18 @@ fn codegen_x86_intrinsic_call<'tcx>(
         store_v(fx, ret, r, vt);
         return;
     }
-    if matches!(rest, "sse.cmp.ps" | "sse.cmp.ss" | "sse2.cmp.pd" | "sse2.cmp.sd") {
+    if matches!(rest, "sse.cmp.ps" | "sse.cmp.ss" | "sse2.cmp.pd" | "sse2.cmp.sd" | "avx.cmp.ps.256" | "avx.cmp.pd.256") {
+        let predicate = op(fx, 2).load_scalar(fx);
+        let predicate = fx.bcx.func.iconst_value(predicate);
+        if rest.starts_with("avx.") || predicate.is_some_and(|p| (8..32).contains(&p)) {
+            let Some(predicate) = predicate.filter(|p| (0..32).contains(p)) else {
+                fx.tcx.dcx().span_fatal(span, "AVX comparison predicate must be an immediate in 0..32");
+            };
+            let scalar = matches!(rest, "sse.cmp.ss" | "sse2.cmp.sd");
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            avx_compare(fx, x, y, predicate as u8, scalar, ret);
+            return;
+        }
         let (x, y) = (op(fx, 0), op(fx, 1));
         let vt = vec_ty(fx, x.layout().ty).unwrap();
         let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
