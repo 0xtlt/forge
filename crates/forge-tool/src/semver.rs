@@ -43,6 +43,13 @@ fn num(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
+/// The version before its `+build` metadata. The metadata is dropped, but it
+/// must be dot-separated non-empty alphanumeric identifiers, as Cargo requires.
+fn strip_build(s: &str) -> Option<&str> {
+    let Some((version, build)) = s.split_once('+') else { return Some(s) };
+    build.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then_some(version)
+}
+
 impl Version {
     #[cfg(test)]
     pub fn new(major: u64, minor: u64, patch: u64) -> Version {
@@ -51,8 +58,7 @@ impl Version {
 
     /// `1.2.3`, `1.2.3-rc.1`, `1.2.3+build` (build metadata is dropped).
     pub fn parse(s: &str) -> Option<Version> {
-        let s = s.trim();
-        let s = s.split_once('+').map_or(s, |(v, _)| v);
+        let s = strip_build(s.trim())?;
         let (core, pre) = match s.split_once('-') {
             Some((c, p)) => (c, parse_pre(p)?),
             None => (s, Vec::new()),
@@ -160,7 +166,7 @@ fn parse_comparator(s: &str) -> Option<Option<Comparator>> {
     if matches!(rest, "*" | "x" | "X") {
         return (op.is_none()).then_some(None);
     }
-    let rest = rest.split_once('+').map_or(rest, |(v, _)| v);
+    let rest = strip_build(rest)?;
     let (core, pre) = match rest.split_once('-') {
         Some((c, p)) => (c, parse_pre(p)?),
         None => (rest, Vec::new()),
@@ -410,6 +416,12 @@ mod tests {
         assert!(Version::parse("1.2").is_none());
         assert!(Version::parse("1.2.3.4").is_none());
         assert!(Version::parse("01x.2.3").is_none());
+        // Build metadata is dropped, but an empty or malformed one is refused, as Cargo does.
+        assert_eq!(v("1.2.3+build-5.x"), Version::new(1, 2, 3));
+        for bad in ["1.2.3+", "1.2.3+a..b", "1.2.3+a.", "1.2.3+a+b", "1.2.3+é", "1.2.3-"] {
+            assert!(Version::parse(bad).is_none(), "{bad}");
+        }
+        assert!(VersionReq::parse(">= 1.2.3+").is_none());
         let mut list: Vec<Version> = ["1.0.0", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "0.9.9"]
             .iter()
             .map(|s| v(s))
