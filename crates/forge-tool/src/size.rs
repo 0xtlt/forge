@@ -13,7 +13,7 @@
 mod binfmt;
 mod demangle;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -116,22 +116,30 @@ impl Report {
     }
 
     /// Keeps the functions (and crates) whose name contains `filter`.
-    pub fn filtered(mut self, filter: &str) -> Report {
-        self.functions.retain(|f| f.name.contains(filter) || f.krate.contains(filter));
-        self.crates.retain(|c| c.name.contains(filter) || self.functions.iter().any(|f| f.krate == c.name));
+    pub fn filtered(mut self, filter: &str, baseline: Option<&Report>) -> Report {
+        let known = baseline.and_then(Report::listed_functions);
+        self.functions.retain(|f| (f.name.contains(filter) || f.krate.contains(filter)) && known.as_ref().is_none_or(|names| names.contains(f.name.as_str())));
         let sizes: HashMap<&str, (u64, u64)> = self.functions.iter().fold(HashMap::new(), |mut m, f| {
             let e = m.entry(f.krate.as_str()).or_default();
             e.0 = e.0.saturating_add(f.size);
             e.1 = e.1.saturating_add(f.count);
             m
         });
-        for c in &mut self.crates {
-            let (size, count) = sizes.get(c.name.as_str()).copied().unwrap_or_default();
+        self.crates.retain_mut(|c| {
+            // Even a truncated function list comes with complete crate totals.
+            if c.name.contains(filter) {
+                return true;
+            }
+            let Some(&(size, count)) = sizes.get(c.name.as_str()) else { return false };
             c.size = size;
             c.count = count;
-        }
-        self.crates.retain(|c| c.size > 0);
+            c.size > 0
+        });
         self
+    }
+
+    fn listed_functions(&self) -> Option<HashSet<&str>> {
+        self.functions_total.map(|_| self.functions.iter().map(|f| f.name.as_str()).collect())
     }
 
     /// Everything, every function included: what `--save-baseline` writes,
@@ -247,7 +255,7 @@ fn deltas<'a>(old: impl Iterator<Item = (&'a str, u64)>, new: impl Iterator<Item
 pub fn diff(old: &Report, new: &Report) -> Diff {
     // A baseline cut to its largest functions: only those are compared (any
     // other would look new).
-    let known: Option<std::collections::HashSet<&str>> = old.functions_total.map(|_| old.functions.iter().map(|f| f.name.as_str()).collect());
+    let known = old.listed_functions();
     let new_functions = new.functions.iter().filter(|f| known.as_ref().is_none_or(|k| k.contains(f.name.as_str())));
     Diff {
         file_size: Delta { name: "file".into(), old: old.file_size, new: new.file_size },
@@ -615,14 +623,14 @@ pub fn cmd(args: &[String]) -> i32 {
             eprintln!("forge size: baseline saved to {file}");
         }
     }
-    let filter = |r: Report| match &o.filter {
-        Some(f) => r.filtered(f),
+    let filter = |r: Report, baseline: Option<&Report>| match &o.filter {
+        Some(f) => r.filtered(f, baseline),
         None => r,
     };
     let view = View { sections: o.sections || !o.crates, crates: o.crates, functions: !o.crates && !o.sections, top: o.top };
-    let report = filter(report);
+    let report = filter(report, old.as_ref());
     if let Some(old) = old {
-        let old = filter(old);
+        let old = filter(old, None);
         if let Some(n) = old.functions_total {
             eprintln!(
                 "forge size: the baseline lists {} of its {n} functions (saved with --json -n): only those are compared (save one with --save-baseline)",

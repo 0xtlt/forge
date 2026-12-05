@@ -403,7 +403,7 @@ fn options() {
 
 #[test]
 fn filters_and_sizes() {
-    let r = report(&[(".text", 1000)], &[("serde::a", "serde", 300), ("my::serde_glue", "my", 200), ("x::y", "x", 100)]).filtered("serde");
+    let r = report(&[(".text", 1000)], &[("serde::a", "serde", 300), ("my::serde_glue", "my", 200), ("x::y", "x", 100)]).filtered("serde", None);
     assert_eq!(r.functions.len(), 2);
     let c: Vec<(&str, u64)> = r.crates.iter().map(|c| (c.name.as_str(), c.size)).collect();
     assert_eq!(c, [("serde", 300), ("my", 200)]);
@@ -578,6 +578,26 @@ fn baselines_keep_every_function() {
     grown.functions[0].size += 10;
     let d = diff(&cut, &grown);
     assert_eq!(d.functions.iter().map(|d| (d.name.as_str(), d.change())).collect::<Vec<_>>(), [("a::f49", 10)]);
+}
+
+#[test]
+fn filtering_a_short_baseline_keeps_crate_deltas_comparable() {
+    let old = report(&[], &[("app::parse_big", "app", 50), ("app::parse_small", "app", 20), ("app::other", "app", 10)]);
+    let baseline = Report::from_json(&old.to_json(1)).unwrap();
+    let changes = |new: &Report, filter: &str| {
+        let old = baseline.clone().filtered(filter, None);
+        let new = new.clone().filtered(filter, Some(&baseline));
+        diff(&old, &new)
+    };
+    for filter in ["app", "parse", "other"] {
+        assert!(changes(&old, filter).crates.is_empty(), "{filter}");
+    }
+    let grown = report(&[], &[("app::parse_big", "app", 53), ("app::parse_small", "app", 27), ("app::other", "app", 10)]);
+    let whole = changes(&grown, "app");
+    assert_eq!((whole.crates[0].old, whole.crates[0].new), (80, 90));
+    let partial = changes(&grown, "parse");
+    assert_eq!((partial.crates[0].old, partial.crates[0].new), (50, 53));
+    assert_eq!(partial.functions.len(), 1);
 }
 
 /// `--diff F --save-baseline F`: F is read before it is replaced.
