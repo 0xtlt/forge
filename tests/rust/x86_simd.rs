@@ -158,6 +158,33 @@ mod sse2 {
         }
     }
 
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn check_permute(a: &[u8; 32], mask: &[u8; 32]) {
+        unsafe {
+            let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes([a[4 * i], a[4 * i + 1], a[4 * i + 2], a[4 * i + 3]]));
+            let idx: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes([mask[4 * i], mask[4 * i + 1], mask[4 * i + 2], mask[4 * i + 3]]));
+            let x = _mm256_loadu_si256(words.as_ptr().cast());
+            let k = _mm256_loadu_si256(idx.as_ptr().cast());
+            let permd: [u32; 8] = std::mem::transmute(_mm256_permutevar8x32_epi32(x, k));
+            let permps: [u32; 8] = std::mem::transmute(_mm256_permutevar8x32_ps(_mm256_castsi256_ps(x), k));
+            let pick = |i: usize| words[(idx[i] & 7) as usize];
+            assert_eq!(permd, std::array::from_fn(pick));
+            assert_eq!(permps, std::array::from_fn(pick));
+
+            let ps: [u32; 8] = std::mem::transmute(_mm256_permutevar_ps(_mm256_castsi256_ps(x), k));
+            assert_eq!(ps, std::array::from_fn(|i| words[i / 4 * 4 + (idx[i] & 3) as usize]));
+            let ps128: [u32; 4] = std::mem::transmute(_mm_permutevar_ps(_mm256_castps256_ps128(_mm256_castsi256_ps(x)), _mm256_castsi256_si128(k)));
+            assert_eq!(ps128, std::array::from_fn(|i| words[(idx[i] & 3) as usize]));
+
+            let quads: [u64; 4] = std::mem::transmute(x);
+            let qidx: [u64; 4] = std::mem::transmute(k);
+            let pd: [u64; 4] = std::mem::transmute(_mm256_permutevar_pd(_mm256_castsi256_pd(x), k));
+            assert_eq!(pd, std::array::from_fn(|i| quads[i / 2 * 2 + ((qidx[i] >> 1) & 1) as usize]));
+            let pd128: [u64; 2] = std::mem::transmute(_mm_permutevar_pd(_mm256_castpd256_pd128(_mm256_castsi256_pd(x)), _mm256_castsi256_si128(k)));
+            assert_eq!(pd128, std::array::from_fn(|i| quads[((qidx[i] >> 1) & 1) as usize]));
+        }
+    }
+
     pub fn eq_mask(hay: &[u8], needle: u8) -> u32 {
         assert!(hay.len() >= 16);
         unsafe {
@@ -229,6 +256,7 @@ fn main() {
         if is_x86_feature_detected!("ssse3") { unsafe { sse2::check_packed128(&a, &mask) } }
         if is_x86_feature_detected!("avx2") { unsafe { sse2::check_packed256(&a, &mask) } }
         if is_x86_feature_detected!("avx2") { unsafe { sse2::check_pack_shift(&a, &mask) } }
+        if is_x86_feature_detected!("avx2") { unsafe { sse2::check_permute(&a, &mask) } }
         // `adc`/`sbb`: no feature needed (num-bigint calls these directly).
         use std::arch::x86_64::{_addcarry_u32, _addcarry_u64, _subborrow_u32, _subborrow_u64};
         for &(c, a, b) in std::hint::black_box(&[(0u8, u64::MAX, 1u64), (1, u64::MAX, 0), (1, 5, 7), (0, 0, 0), (1, u64::MAX, u64::MAX), (2, 3, 4)]) {

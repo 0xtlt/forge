@@ -2869,6 +2869,39 @@ fn codegen_x86_intrinsic_call<'tcx>(
             }
             finish_dest(fx, d);
         }
+        // Lane permutes by a run-time index vector (second operand):
+        // permd/permps pick from all 8 lanes (index & 7); vpermilvar picks
+        // within the result lane's own 128-bit half (ps: index & 3, pd: bit 1).
+        "permd" | "permps" | "vpermilvar.ps" | "vpermilvar.pd" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let il = lanes(fx, y.layout().ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            let ptr = fx.ptr_ty();
+            let size = l.layout.size.bytes();
+            let per_half = 16 / size;
+            let data = px.get_addr(fx);
+            for i in 0..l.count {
+                let k = read_lane(fx, py, &il, i);
+                let k = fx.bcx.int_cast(k, ptr, false);
+                let k = match base {
+                    "permd" | "permps" => fx.bcx.band_imm(k, 7),
+                    "vpermilvar.ps" => fx.bcx.band_imm(k, 3),
+                    _ => {
+                        let one = fx.bcx.iconst(ptr, 1);
+                        let k = fx.bcx.ushr(k, one);
+                        fx.bcx.band_imm(k, 1)
+                    }
+                };
+                let k = if base.starts_with("perm") { k } else { fx.bcx.iadd_imm(k, (i / per_half * per_half) as i64) };
+                let offset = fx.bcx.imul_imm(k, size as i64);
+                let at = fx.bcx.iadd(data, offset);
+                let v = fx.bcx.load(l.ty, MemFlags::NOTRAP, at, 0);
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
         // Sum of absolute differences of each group of 8 bytes (-> u64 lanes).
         "psad.bw" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
