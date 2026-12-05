@@ -420,8 +420,8 @@ fn parse_list_summary(line: &str) -> Option<(usize, usize)> {
 }
 
 /// What `<binary> --list` prints, with `--format terse` or not: `name:
-/// test` lines (benchmarks, `name: benchmark`, are not tests), then, when
-/// not terse, how many there are.
+/// test` and `name: benchmark` lines, then, when not terse, how many there
+/// are. `cargo test` runs each benchmark once as a test, so both are kept.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Listed {
     pub tests: Vec<String>,
@@ -441,13 +441,14 @@ pub fn parse_list(output: &str) -> Option<Listed> {
             return None;
         } else if let Some(name) = line.strip_suffix(": test") {
             tests.push(name.to_string());
-        } else if line.ends_with(": benchmark") {
+        } else if let Some(name) = line.strip_suffix(": benchmark") {
+            tests.push(name.to_string());
             benchmarks += 1;
         } else {
             summary = Some(parse_list_summary(line)?);
         }
     }
-    if summary.is_some_and(|counts| counts != (tests.len(), benchmarks)) {
+    if summary.is_some_and(|counts| counts != (tests.len() - benchmarks, benchmarks)) {
         return None;
     }
     Some(Listed { tests, counted: summary.is_some() })
@@ -1370,11 +1371,13 @@ mod tests {
     fn lists_are_read() {
         let listed = |tests: &[&str], counted: bool| Some(Listed { tests: args(tests), counted });
         let terse = "tests::adds: test\ntests::with space: test\nbenches::fast: benchmark\nmod::test: test\n";
-        assert_eq!(parse_list(terse), listed(&["tests::adds", "tests::with space", "mod::test"], false));
-        assert_eq!(parse_list(&format!("{terse}\n3 tests, 1 benchmark\n")), listed(&["tests::adds", "tests::with space", "mod::test"], true));
+        // Benchmarks are run too: `cargo test` runs each once as a test.
+        assert_eq!(parse_list(terse), listed(&["tests::adds", "tests::with space", "benches::fast", "mod::test"], false));
+        assert_eq!(parse_list(&format!("{terse}\n3 tests, 1 benchmark\n")), listed(&["tests::adds", "tests::with space", "benches::fast", "mod::test"], true));
         assert_eq!(parse_list("a: test\r\n\r\n1 test, 0 benchmarks\r\n"), listed(&["a"], true));
         assert_eq!(parse_list("0 tests, 0 benchmarks\n"), listed(&[], true));
-        assert_eq!(parse_list("b: benchmark\n\n0 tests, 1 benchmark\n"), listed(&[], true));
+        assert_eq!(parse_list("b: benchmark\n\n0 tests, 1 benchmark\n"), listed(&["b"], true));
+        assert_eq!(parse_list("b: benchmark\n\n1 test, 0 benchmarks\n"), None);
         assert_eq!(parse_list(""), listed(&[], false));
         // Not a list: what a program that knows nothing of `--list` prints.
         for other in ["custom harness ran\n", "a: test\nall good\n", "a: test\n\n2 tests, 0 benchmarks\n", "a: test\n\n1 test, 0 benchmarks\nmore\n", "1 test\n", "one test, 0 benchmarks\n", "1 tests passed, 0 benchmarks\n"] {
