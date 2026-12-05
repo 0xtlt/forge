@@ -253,8 +253,8 @@ pub fn wanted(args: &[String]) -> bool {
 pub struct Binary {
     /// `package`, `package::test`, `package::bin/name`: what the user reads.
     pub id: String,
-    /// Cargo's id of its package.
-    pub package_id: String,
+    /// The package manifest reported by cargo.
+    pub manifest: PathBuf,
     pub exe: PathBuf,
     /// Where cargo runs it: the package's directory.
     pub cwd: PathBuf,
@@ -338,7 +338,7 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
             ("CARGO_PKG_VERSION_PRE".into(), pre.into()),
             ("CARGO_PKG_VERSION".into(), version.into()),
         ];
-        binaries.push(Binary { id, package_id: package_id.to_string(), exe, cwd, env, runner: Vec::new() });
+        binaries.push(Binary { id, manifest: manifest.to_path_buf(), exe, cwd, env, runner: Vec::new() });
     }
     binaries.sort_by(|a, b| (&a.id, &a.exe).cmp(&(&b.id, &b.exe)));
     binaries
@@ -1166,14 +1166,19 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
     // `CARGO` and the package's metadata (`CARGO_PKG_AUTHORS`, ...), as cargo sets them.
-    let package_env = toolchain.as_ref().map(|tc| crate::front::package_env(&parsed, tc)).unwrap_or_default();
+    let mut package_env = HashMap::new();
     for binary in &mut binaries {
         // First: what cargo sets itself wins over the configuration.
         binary.env.splice(0..0, config_env.iter().cloned());
         if let Some(tc) = &toolchain {
             binary.env.push(("CARGO".into(), tc.cargo_path().as_os_str().to_owned()));
+            // One metadata query covers every member of this binary's workspace.
+            if !package_env.contains_key(&binary.manifest) {
+                package_env.extend(crate::front::package_env(&parsed, tc, &binary.manifest));
+            }
+            let vars = package_env.entry(binary.manifest.clone()).or_default();
+            binary.env.extend(vars.iter().map(|(k, v)| (k.into(), v.into())));
         }
-        binary.env.extend(package_env.get(&binary.package_id).into_iter().flatten().map(|(k, v)| (k.into(), v.into())));
         let triple = triple_of(binary, &targets, host);
         let (var, value) = library_path(binary, binary.target_dir().as_deref(), &linked, toolchain.as_ref().map(|tc| tc.sysroot()), triple);
         binary.env.push((var.into(), value));
@@ -1469,7 +1474,7 @@ mod tests {
     }
 
     fn binary_at(exe: &str) -> Binary {
-        Binary { id: "app".into(), package_id: String::new(), exe: PathBuf::from(exe), cwd: PathBuf::from("."), env: Vec::new(), runner: Vec::new() }
+        Binary { id: "app".into(), manifest: PathBuf::new(), exe: PathBuf::from(exe), cwd: PathBuf::from("."), env: Vec::new(), runner: Vec::new() }
     }
 
     #[test]
@@ -1710,7 +1715,7 @@ mod tests {
     fn this_binary(helper: &str, marker: &Path) -> Binary {
         let exe = std::env::current_exe().unwrap();
         let env = vec![(OsString::from(HELPER), OsString::from(helper)), ("FORGE_RUNNER_MARKER".into(), marker.into())];
-        Binary { id: "forge-tool".into(), package_id: String::new(), exe, cwd: std::env::current_dir().unwrap(), env, runner: Vec::new() }
+        Binary { id: "forge-tool".into(), manifest: PathBuf::new(), exe, cwd: std::env::current_dir().unwrap(), env, runner: Vec::new() }
     }
 
     fn case(name: &str) -> Case {

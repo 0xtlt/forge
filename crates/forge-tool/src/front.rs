@@ -1488,15 +1488,17 @@ pub(crate) fn target_runner(args: &CargoArgs, tc: Option<&Toolchain>, triple: &s
 }
 
 /// The `CARGO_PKG_*` variables cargo sets when it runs a package's tests
-/// and binaries, by package id, from `cargo metadata` (which resolves
-/// workspace inheritance). Fields a manifest leaves out are empty, as with
-/// cargo. Empty if cargo cannot answer.
-pub(crate) fn package_env(args: &CargoArgs, tc: &Toolchain) -> HashMap<String, Vec<(String, String)>> {
+/// and binaries, by manifest path, for the workspace containing `manifest`.
+/// Fields a manifest leaves out are empty, as with cargo.
+pub(crate) fn package_env(args: &CargoArgs, tc: &Toolchain, manifest: &Path) -> HashMap<PathBuf, Vec<(String, String)>> {
     let mut query = Command::new(&tc.cargo);
-    query.env("RUSTC", &tc.rustc).args(["metadata", "--format-version=1", "--no-deps", "--offline"]);
-    if let Some(project) = &args.project {
-        query.arg("--manifest-path").arg(project.join("Cargo.toml"));
+    if let Some(dir) = &args.config_args.directory {
+        query.current_dir(dir);
     }
+    for flag in &args.config_args.unstable {
+        query.arg("-Z").arg(flag);
+    }
+    query.env("RUSTC", &tc.rustc).args(["metadata", "--format-version=1", "--no-deps", "--offline", "--manifest-path"]).arg(manifest);
     for value in &args.config_args.overrides {
         query.arg("--config").arg(value);
     }
@@ -1506,7 +1508,7 @@ pub(crate) fn package_env(args: &CargoArgs, tc: &Toolchain) -> HashMap<String, V
     package_env_of(&metadata)
 }
 
-fn package_env_of(metadata: &serde_json::Value) -> HashMap<String, Vec<(String, String)>> {
+fn package_env_of(metadata: &serde_json::Value) -> HashMap<PathBuf, Vec<(String, String)>> {
     let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
     metadata["packages"].as_array().into_iter().flatten().filter_map(|p| {
         let authors = p["authors"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).collect::<Vec<_>>().join(":");
@@ -1520,7 +1522,7 @@ fn package_env_of(metadata: &serde_json::Value) -> HashMap<String, Vec<(String, 
             ("CARGO_PKG_RUST_VERSION".to_string(), text(&p["rust_version"])),
             ("CARGO_PKG_README".to_string(), text(&p["readme"])),
         ];
-        Some((p["id"].as_str()?.to_string(), vars))
+        Some((PathBuf::from(p["manifest_path"].as_str()?), vars))
     }).collect()
 }
 
@@ -3961,17 +3963,17 @@ mod tests {
     #[test]
     fn package_variables_come_from_cargo_metadata() {
         let metadata = serde_json::json!({ "packages": [
-            { "id": "path+file:///w/app#0.3.0", "authors": ["A <a@x>", "B"], "description": "An app", "homepage": null,
+            { "manifest_path": "/w/app/Cargo.toml", "authors": ["A <a@x>", "B"], "description": "An app", "homepage": null,
               "repository": "https://example.com/app", "license": "MIT", "license_file": null, "rust_version": "1.80", "readme": "README.md" },
-            { "id": "path+file:///w/bare#0.1.0", "authors": [] },
+            { "manifest_path": "/w/bare/Cargo.toml", "authors": [] },
         ] });
         let env = package_env_of(&metadata);
-        let get = |id: &str, k: &str| env[id].iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap();
-        assert_eq!(get("path+file:///w/app#0.3.0", "CARGO_PKG_AUTHORS"), "A <a@x>:B");
-        assert_eq!(get("path+file:///w/app#0.3.0", "CARGO_PKG_RUST_VERSION"), "1.80");
-        assert_eq!(get("path+file:///w/app#0.3.0", "CARGO_PKG_HOMEPAGE"), "");
+        let get = |manifest: &str, k: &str| env[Path::new(manifest)].iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(get("/w/app/Cargo.toml", "CARGO_PKG_AUTHORS"), "A <a@x>:B");
+        assert_eq!(get("/w/app/Cargo.toml", "CARGO_PKG_RUST_VERSION"), "1.80");
+        assert_eq!(get("/w/app/Cargo.toml", "CARGO_PKG_HOMEPAGE"), "");
         // Unset fields are there, empty, as cargo sets them.
-        assert_eq!(get("path+file:///w/bare#0.1.0", "CARGO_PKG_DESCRIPTION"), "");
-        assert_eq!(env["path+file:///w/bare#0.1.0"].len(), 8);
+        assert_eq!(get("/w/bare/Cargo.toml", "CARGO_PKG_DESCRIPTION"), "");
+        assert_eq!(env[Path::new("/w/bare/Cargo.toml")].len(), 8);
     }
 }
