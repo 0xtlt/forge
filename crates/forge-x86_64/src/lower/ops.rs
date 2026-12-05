@@ -1578,6 +1578,20 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Ok(RelocTarget::Func(id)) = target
+            && let Some((truncate, isz, fsz)) = sse_scalar_cvt_to_si(&self.decls.func(id).name)
+        {
+            let ret_ty = if isz == Sz::Q { Type::I64 } else { Type::I32 };
+            if args.len() != 1 || sig.params.len() != 1 || sig.params[0].ty != Type::V128
+                || sig.returns.len() != 1 || sig.returns[0].ty != ret_ty
+            {
+                return unsupported("SSE scalar float-to-int intrinsic signature");
+            }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            self.emit(MInst::CvtFToSi { truncate, isz, fsz, rd, rn });
+            return Ok(());
+        }
+        if let Ok(RelocTarget::Func(id)) = target
             && let Some(op) = sse_binary(&self.decls.func(id).name)
         {
             if args.len() != 2 || sig.params.iter().any(|p| p.ty != Type::V128)
@@ -1922,6 +1936,20 @@ fn sse_convert(name: &str) -> Option<SseOp> {
     })
 }
 
+fn sse_scalar_cvt_to_si(name: &str) -> Option<(bool, Sz, FSz)> {
+    Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
+        "cvtss2si" => (false, Sz::L, FSz::S),
+        "cvttss2si" => (true, Sz::L, FSz::S),
+        "cvtss2si64" => (false, Sz::Q, FSz::S),
+        "cvttss2si64" => (true, Sz::Q, FSz::S),
+        "cvtsd2si" => (false, Sz::L, FSz::D),
+        "cvttsd2si" => (true, Sz::L, FSz::D),
+        "cvtsd2si64" => (false, Sz::Q, FSz::D),
+        "cvttsd2si64" => (true, Sz::Q, FSz::D),
+        _ => return None,
+    })
+}
+
 fn sse_binary(name: &str) -> Option<SseOp> {
     Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
         "pmulhw" => sse::PMULHW,
@@ -2057,6 +2085,41 @@ mod tests {
             Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
             assert!(!c.has_calls);
             assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::VUn { op, .. } if *op == expected)).count(), 1);
+        }
+    }
+
+    #[test]
+    fn sse_scalar_cvt_to_si_uses_native_instruction_and_no_call_clobbers() {
+        for (name, truncate, isz, fsz) in [
+            ("cvtss2si", false, Sz::L, FSz::S),
+            ("cvttss2si", true, Sz::L, FSz::S),
+            ("cvtss2si64", false, Sz::Q, FSz::S),
+            ("cvttss2si64", true, Sz::Q, FSz::S),
+            ("cvtsd2si", false, Sz::L, FSz::D),
+            ("cvttsd2si", true, Sz::L, FSz::D),
+            ("cvtsd2si64", false, Sz::Q, FSz::D),
+            ("cvttsd2si64", true, Sz::Q, FSz::D),
+        ] {
+            let ret_ty = if isz == Sz::Q { Type::I64 } else { Type::I32 };
+            let sig = Signature::new(&[Type::V128], &[ret_ty]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a], &[ret_ty]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{name} must not impose call clobbers");
+            assert_eq!(c.insts.iter().filter(|i| matches!(i,
+                MInst::CvtFToSi { truncate: t, isz: iz, fsz: fz, .. }
+                if *t == truncate && *iz == isz && *fz == fsz)).count(), 1);
         }
     }
 

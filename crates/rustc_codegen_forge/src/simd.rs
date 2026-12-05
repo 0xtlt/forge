@@ -2379,6 +2379,21 @@ fn codegen_x86_intrinsic_call<'tcx>(
         store_v(fx, ret, r, rt);
         return;
     }
+    if matches!(
+        rest,
+        "sse.cvtss2si" | "sse.cvttss2si" | "sse.cvtss2si64" | "sse.cvttss2si64"
+            | "sse2.cvtsd2si" | "sse2.cvttsd2si" | "sse2.cvtsd2si64" | "sse2.cvttsd2si64"
+    ) {
+        let x = op(fx, 0);
+        let vt = vec_ty(fx, x.layout().ty).unwrap();
+        let a = load_v(fx, x, vt);
+        let (_, instruction) = rest.split_once('.').unwrap();
+        let name = format!("__forge_x86_{instruction}");
+        let ret_ty = if instruction.ends_with("64") { Type::I64 } else { Type::I32 };
+        let r = fx.lib_call(&name, &[Type::V128], &[ret_ty], &[a])[0];
+        ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        return;
+    }
     if matches!(rest, "sse.min.ps" | "sse.max.ps" | "sse.min.ss" | "sse.max.ss"
         | "sse2.min.pd" | "sse2.max.pd" | "sse2.min.sd" | "sse2.max.sd")
     {
