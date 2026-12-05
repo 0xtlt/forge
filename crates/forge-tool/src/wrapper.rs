@@ -4058,13 +4058,19 @@ mod tests {
         let out = &f.paths.out_dir;
         let script = |reported: &str| {
             let text = format!(
-                "#!/bin/sh\necho 'foo: {source}\n\n{source}:' > '{out}/foo-abc.d'\n\
+                "#!/bin/sh\n[ \"$1\" = --ready ] && exit 0\necho 'foo: {source}\n\n{source}:' > '{out}/foo-abc.d'\n\
                  echo metadata > '{out}/libfoo-abc.rmeta'\ntouch -t 200109090146 '{out}/libfoo-abc.rmeta'\n\
                  echo '{{\"$message_type\":\"artifact\",\"artifact\":\"{out}/{reported}\",\"emit\":\"metadata\"}}' >&2\n",
                 source = source.display(),
             );
             fs::write(&rustc, text).unwrap();
             fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+            // A test thread that forks while the script is open for writing
+            // keeps it busy (ETXTBSY) until that child execs.
+            while let Err(e) = std::process::Command::new(&rustc).arg("--ready").status() {
+                assert_eq!(e.raw_os_error(), Some(libc::ETXTBSY), "{e}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         };
         let line = inc_check(&f);
         let inv = parse_invocation(&line).unwrap();
