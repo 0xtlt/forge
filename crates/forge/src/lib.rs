@@ -280,6 +280,7 @@ pub fn compile_module_deferred_with_marker(
     }
     let mut marker = Err("deferred module was not written".to_owned());
     let started = phase_start();
+    module.decls.x86_64 = opts.triple.starts_with("x86_64-");
     forge_opt::optimize_module_early(&mut module, opts.opt_level, &mut |m| marker = after_inline(m));
     add_phase_time(&OPT_NANOS, started);
     stub_object(&*isa, &marker.map_err(Error)?)
