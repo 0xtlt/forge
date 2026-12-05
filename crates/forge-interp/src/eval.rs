@@ -213,10 +213,13 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
                 of_f64(if quiet_x86 { x86_nan64(r, a, None) } else { r })
             }
         }
+        // Direct i128/u128 to f16 casts need runtime helpers missing on arm64 macOS.
+        // f32 is exact for every integer up to the binary16 overflow threshold (65520)
+        // in magnitude. Larger magnitudes still round to signed infinity.
         SToF => {
             let v = sext(from, x);
             match to {
-                Type::F16 => of_f16(v as f16),
+                Type::F16 => of_f16(v as f32 as f16),
                 Type::F32 => of_f32(v as f32),
                 _ => of_f64(v as f64),
             }
@@ -224,7 +227,7 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
         UToF => {
             let v = mask(from, x);
             match to {
-                Type::F16 => of_f16(v as f16),
+                Type::F16 => of_f16(v as f32 as f16),
                 Type::F32 => of_f32(v as f32),
                 _ => of_f64(v as f64),
             }
@@ -648,6 +651,21 @@ mod nan_tests {
         assert_eq!(unary(UnaryOp::SToF, Type::I32, Type::F16, (-2i32) as u32 as u128), 0xc000);
         assert_eq!(unary(UnaryOp::FToSSat, Type::F16, Type::I32, 0xc500), (-5i32) as u32 as u128);
         assert_eq!(const_bits(&InstData::Fconst { ty: Type::F16, bits: 0x3c00 }), Some(one));
+    }
+
+    #[test]
+    fn wide_integer_to_f16_rounding() {
+        let signed = |v: i128| unary(UnaryOp::SToF, Type::I128, Type::F16, v as u128);
+        let unsigned = |v| unary(UnaryOp::UToF, Type::I128, Type::F16, v);
+        // Halfway between representable values: ties select the even significand.
+        assert_eq!(unsigned(2049), 0x6800); // 2048
+        assert_eq!(signed(-2051), 0xe802); // -2052
+        assert_eq!(unsigned(65519), 0x7bff);
+        assert_eq!(unsigned(65520), 0x7c00);
+        assert_eq!(signed(-65519), 0xfbff);
+        assert_eq!(signed(-65520), 0xfc00);
+        assert_eq!(unsigned(u128::MAX), 0x7c00);
+        assert_eq!(signed(i128::MIN), 0xfc00);
     }
 
     #[test]
