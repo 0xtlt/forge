@@ -273,20 +273,17 @@ pub(crate) fn codegen<'tcx>(
                     args,
                     value.span,
                 );
-                let name = fx.tcx.symbol_name(f).name;
+                let name = crate::instance_symbol_name(fx.tcx, f);
                 fx.mcx.asm_syms.push(name.to_string());
-                Op::Text(format!("{}{name}", if darwin { "_" } else { "" }))
+                Op::Text(crate::asm_symbol_name(name, darwin))
             }
             InlineAsmOperand::SymStatic { def_id } => {
                 if fx.tcx.is_thread_local_static(*def_id) {
                     return false;
                 }
-                let name = fx
-                    .tcx
-                    .symbol_name(rustc_middle::ty::Instance::mono(fx.tcx, *def_id))
-                    .name;
+                let name = crate::instance_symbol_name(fx.tcx, rustc_middle::ty::Instance::mono(fx.tcx, *def_id));
                 fx.mcx.asm_syms.push(name.to_string());
-                Op::Text(format!("{}{name}", if darwin { "_" } else { "" }))
+                Op::Text(crate::asm_symbol_name(name, darwin))
             }
             InlineAsmOperand::Label { .. } => return false,
         };

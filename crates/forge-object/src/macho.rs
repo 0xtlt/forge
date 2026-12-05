@@ -157,15 +157,21 @@ pub(crate) fn write(
             }
         });
         let symbol_name = local_names.get(&FuncId::new(i)).copied().unwrap_or(&d.name);
+        let (raw_symbol_name, verbatim) = crate::parse_symbol_name(symbol_name);
         let linker_private = d.linkage == Linkage::Local
             && decls.debug.is_none()
             && (d.name.starts_with("forge.cold.args.") || d.name.starts_with("forge.shared."));
-        let name = if linker_private {
+        let name = if linker_private || (verbatim && parent.is_none()) {
             Vec::new()
         } else {
-            parent.map_or_else(|| symbol_name.as_bytes().to_vec(), |(parent, parent_id)| {
+            parent.map_or_else(|| raw_symbol_name.as_bytes().to_vec(), |(parent, parent_id)| {
                 let parent = local_names.get(&parent_id).copied().unwrap_or(parent);
-                format!("slow._{parent}").into_bytes()
+                let (parent_raw, parent_verbatim) = crate::parse_symbol_name(parent);
+                if parent_verbatim {
+                    format!("slow.{parent_raw}").into_bytes()
+                } else {
+                    format!("slow._{parent_raw}").into_bytes()
+                }
             })
         };
         let sym = obj.add_symbol(Symbol {
@@ -185,6 +191,9 @@ pub(crate) fn write(
             sname.reserve_exact(2 + symbol_name.len());
             sname.extend_from_slice(b"l_");
             sname.extend_from_slice(symbol_name.as_bytes());
+        } else if verbatim && parent.is_none() {
+            // Verbatim `\x01` symbols bypass `object`'s automatic Mach-O `_` prefix.
+            obj.symbol_mut(sym).name = raw_symbol_name.as_bytes().to_vec();
         }
         record_name(&d.name, sym);
         func_syms.push(Some(sym));
@@ -244,13 +253,14 @@ pub(crate) fn write(
             && local_suffix.is_none()
             && d.linkage == Linkage::Local
             && d.name.starts_with(ANON_DATA_PREFIX);
+        let (raw_data_name, verbatim) = crate::parse_symbol_name(&d.name);
         let sym = obj.add_symbol(Symbol {
             // add_symbol mangles and indexes nonempty names. Skip that work
-            // when supplying a linker-private spelling below.
-            name: if keys[i].is_some() || local_suffix.is_some() || anon_private {
+            // when supplying a linker-private or verbatim `\x01` spelling below.
+            name: if keys[i].is_some() || local_suffix.is_some() || anon_private || verbatim {
                 Vec::new()
             } else {
-                d.name.as_bytes().to_vec()
+                raw_data_name.as_bytes().to_vec()
             },
             value: 0,
             size: 0,
@@ -276,6 +286,8 @@ pub(crate) fn write(
             name.reserve_exact(2 + d.name.len());
             name.extend_from_slice(b"l_");
             name.extend_from_slice(d.name.as_bytes());
+        } else if verbatim {
+            obj.symbol_mut(sym).name = raw_data_name.as_bytes().to_vec();
         }
         record_name(&d.name, sym);
         data_sym.push(Some(sym));
@@ -1013,5 +1025,58 @@ data @u local rodata align 1 = "de"
         // A hidden one is the same everywhere.
         assert!(a[3].starts_with("l_forge.c."));
         assert_eq!(a[3], b[3]);
+    }
+
+    #[test]
+    fn verbatim_x01_symbols_omit_macho_underscore_prefix() {
+        let mut m = forge_ir::Module::new();
+        let imp_cpp = m.declare_func("\x01__ZN7SkPaint8setColorEj", Default::default(), Linkage::Import);
+        let imp_raw = m.declare_func("\x01raw_import", Default::default(), Linkage::Import);
+        let imp_plain = m.declare_func("plain_import", Default::default(), Linkage::Import);
+        let imp_data = m.declare_data("\x01__ZN8SkString9gEmptyRecE", Linkage::Import, DataKind::ReadOnly);
+        let exp_raw_fn = m.declare_func("\x01raw_export_fn", Default::default(), Linkage::Export);
+        let exp_raw_data = m.declare_data("\x01raw_export_data", Linkage::Export, DataKind::ReadOnly);
+        m.decls.datas[exp_raw_data.index()].bytes = vec![1, 2, 3, 4];
+        m.decls.datas[exp_raw_data.index()].align = 4;
+
+        let caller = m.declare_func("caller", Default::default(), Linkage::Export);
+        let caller_cf = CompiledFunction {
+            code: vec![0; 16],
+            relocs: vec![
+                forge_codegen::Reloc { offset: 0, kind: RelocKind::Arm64Call26, target: RelocTarget::Func(imp_cpp), addend: 0 },
+                forge_codegen::Reloc { offset: 4, kind: RelocKind::Arm64Call26, target: RelocTarget::Func(imp_raw), addend: 0 },
+                forge_codegen::Reloc { offset: 8, kind: RelocKind::Arm64Call26, target: RelocTarget::Func(imp_plain), addend: 0 },
+                forge_codegen::Reloc { offset: 12, kind: RelocKind::Arm64Page21, target: RelocTarget::Data(imp_data), addend: 0 },
+            ],
+            align: 4,
+            ..Default::default()
+        };
+        let raw_fn_cf = CompiledFunction { code: 0xD65F_03C0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
+
+        for triple_str in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
+            let triple = Triple::parse(triple_str).unwrap();
+            let mut caller_cf = caller_cf.clone();
+            if triple.arch == Arch::X86_64 {
+                caller_cf.relocs = vec![
+                    forge_codegen::Reloc { offset: 0, kind: RelocKind::X86CallPc32, target: RelocTarget::Func(imp_cpp), addend: 0 },
+                    forge_codegen::Reloc { offset: 4, kind: RelocKind::X86CallPc32, target: RelocTarget::Func(imp_raw), addend: 0 },
+                    forge_codegen::Reloc { offset: 8, kind: RelocKind::X86CallPc32, target: RelocTarget::Func(imp_plain), addend: 0 },
+                    forge_codegen::Reloc { offset: 12, kind: RelocKind::X86PcRel32, target: RelocTarget::Data(imp_data), addend: 0 },
+                ];
+            }
+            let bytes = write(&triple, &m.decls, &[(caller, caller_cf), (exp_raw_fn, raw_fn_cf.clone())], &ObjectOptions::default()).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            let names: Vec<String> = obj.symbols().filter_map(|s| s.name().ok().map(str::to_string)).collect();
+            assert!(names.iter().any(|n| n == "__ZN7SkPaint8setColorEj"), "{triple_str}: {names:?}");
+            assert!(names.iter().any(|n| n == "__ZN8SkString9gEmptyRecE"), "{triple_str}: {names:?}");
+            assert!(names.iter().any(|n| n == "raw_import"), "{triple_str}: {names:?}");
+            assert!(names.iter().any(|n| n == "raw_export_fn"), "{triple_str}: {names:?}");
+            assert!(names.iter().any(|n| n == "raw_export_data"), "{triple_str}: {names:?}");
+            assert!(names.iter().any(|n| n == "_plain_import"), "{triple_str}: {names:?}");
+            assert!(names.iter().any(|n| n == "_caller"), "{triple_str}: {names:?}");
+            assert!(!names.iter().any(|n| n.contains('\x01')), "{triple_str}: {names:?}");
+            assert!(!names.iter().any(|n| n == "___ZN7SkPaint8setColorEj"), "{triple_str}: {names:?}");
+            assert!(!names.iter().any(|n| n == "_raw_import" || n == "_raw_export_fn" || n == "_raw_export_data"), "{triple_str}: {names:?}");
+        }
     }
 }

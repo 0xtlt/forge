@@ -382,7 +382,7 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
                     if attrs.link_section.is_none() && !attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL)
                         && crate_private(tcx, instance)
                     {
-                        let name = tcx.symbol_name(instance).name;
+                        let name = crate::instance_symbol_name(tcx, instance);
                         lto_private.push(name.to_owned());
                         let cell = format!("__imp_{name}");
                         if mcx.module.decls.data_by_name(&cell).is_some_and(|id| mcx.module.decls.data(id).linkage != crate::backend::ir::Linkage::Import) {

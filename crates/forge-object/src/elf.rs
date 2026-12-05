@@ -69,8 +69,9 @@ pub(crate) fn write(
             continue;
         }
         let (scope, weak) = scope_of(d.linkage);
+        let raw_name = crate::parse_symbol_name(local_names.get(id).copied().unwrap_or(&d.name)).0;
         let sym = obj.add_symbol(Symbol {
-            name: local_names.get(id).copied().unwrap_or(&d.name).as_bytes().to_vec(),
+            name: raw_name.as_bytes().to_vec(),
             value: 0,
             size: 0,
             kind: SymbolKind::Text,
@@ -86,7 +87,7 @@ pub(crate) fn write(
             func_sec.push(func_sec[rep]);
             continue;
         }
-        let sec = obj.add_subsection(StandardSection::Text, d.name.as_bytes());
+        let sec = obj.add_subsection(StandardSection::Text, crate::parse_symbol_name(&d.name).0.as_bytes());
         obj.set_section_data(sec, cf.code.as_slice(), cf.align.max(4) as u64);
         obj.set_symbol_data(sym, sec, 0, cf.code.len() as u64);
         func_sec.push(sec);
@@ -124,8 +125,9 @@ pub(crate) fn write(
             continue;
         }
         let (scope, weak) = scope_of(d.linkage);
+        let raw_name = crate::parse_symbol_name(&d.name).0;
         let sym = obj.add_symbol(Symbol {
-            name: d.name.as_bytes().to_vec(),
+            name: raw_name.as_bytes().to_vec(),
             value: 0,
             size: 0,
             kind: if tls { SymbolKind::Tls } else { SymbolKind::Data },
@@ -145,7 +147,7 @@ pub(crate) fn write(
             DataKind::ThreadLocal if all_zero => StandardSection::UninitializedTls,
             DataKind::ThreadLocal => StandardSection::Tls,
         };
-        let sec = obj.add_subsection(std, d.name.as_bytes());
+        let sec = obj.add_subsection(std, raw_name.as_bytes());
         if matches!(std, StandardSection::UninitializedData | StandardSection::UninitializedTls) {
             obj.add_symbol_bss(sym, sec, d.bytes.len() as u64, align);
         } else {
@@ -1227,5 +1229,57 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
                 (g + 17, pc32, 0, ".gcc_except_table.g".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn verbatim_x01_symbols_strip_prefix_on_elf() {
+        let mut m = forge_ir::Module::new();
+        let imp_cpp = m.declare_func("\x01_ZN7SkPaint8setColorEj", Default::default(), Linkage::Import);
+        let imp_weak = m.declare_func("\x01_ZN7SkPaint5resetEv", Default::default(), Linkage::WeakImport);
+        let imp_data = m.declare_data("\x01_ZN8SkString9gEmptyRecE", Linkage::Import, DataKind::ReadOnly);
+        let exp_fn = m.declare_func("\x01_ZN4Demo3runEv", Default::default(), Linkage::Export);
+        let exp_data = m.declare_data("\x01_ZN4Demo5valueE", Linkage::Export, DataKind::ReadOnly);
+        m.decls.datas[exp_data.index()].bytes = vec![42, 0, 0, 0];
+        m.decls.datas[exp_data.index()].align = 4;
+
+        for triple_str in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            let triple = Triple::parse(triple_str).unwrap();
+            let (call_kind, data_kind, code) = if triple.arch == Arch::X86_64 {
+                (RelocKind::X86CallPc32, RelocKind::X86PcRel32, vec![0xE8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0x48, 0x8B, 0x05, 0, 0, 0, 0, 0xC3])
+            } else {
+                (
+                    RelocKind::Arm64Call26,
+                    RelocKind::Arm64Page21,
+                    [0x9400_0000u32, 0x9400_0000, 0x9000_0000, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),
+                )
+            };
+            let relocs = if triple.arch == Arch::X86_64 {
+                vec![
+                    forge_codegen::Reloc { offset: 1, kind: call_kind, target: RelocTarget::Func(imp_cpp), addend: 0 },
+                    forge_codegen::Reloc { offset: 6, kind: call_kind, target: RelocTarget::Func(imp_weak), addend: 0 },
+                    forge_codegen::Reloc { offset: 13, kind: data_kind, target: RelocTarget::Data(imp_data), addend: 0 },
+                ]
+            } else {
+                vec![
+                    forge_codegen::Reloc { offset: 0, kind: call_kind, target: RelocTarget::Func(imp_cpp), addend: 0 },
+                    forge_codegen::Reloc { offset: 4, kind: call_kind, target: RelocTarget::Func(imp_weak), addend: 0 },
+                    forge_codegen::Reloc { offset: 8, kind: data_kind, target: RelocTarget::Data(imp_data), addend: 0 },
+                ]
+            };
+            let cf = CompiledFunction { code, relocs, align: 4, ..Default::default() };
+            let bytes = write(&triple, &m.decls, &[(exp_fn, cf)], &ObjectOptions::default()).unwrap();
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            let names: Vec<String> = obj.symbols().filter_map(|s| s.name().ok().map(str::to_string)).collect();
+            assert!(names.iter().any(|n| n == "_ZN7SkPaint8setColorEj"), "{triple_str}: {names:?}");
+            assert!(names.iter().any(|n| n == "_ZN7SkPaint5resetEv"), "{triple_str}: {names:?}");
+            assert!(names.iter().any(|n| n == "_ZN8SkString9gEmptyRecE"), "{triple_str}: {names:?}");
+            assert!(names.iter().any(|n| n == "_ZN4Demo3runEv"), "{triple_str}: {names:?}");
+            assert!(names.iter().any(|n| n == "_ZN4Demo5valueE"), "{triple_str}: {names:?}");
+            assert!(!names.iter().any(|n| n.contains('\x01')), "{triple_str}: {names:?}");
+            assert!(obj.section_by_name(".text._ZN4Demo3runEv").is_some(), "{triple_str}");
+            assert!(obj.section_by_name(".rodata._ZN4Demo5valueE").is_some(), "{triple_str}");
+            let weak_sym = obj.symbol_by_name("_ZN7SkPaint5resetEv").unwrap();
+            assert!(weak_sym.is_weak() && weak_sym.is_undefined(), "{triple_str}");
+        }
     }
 }

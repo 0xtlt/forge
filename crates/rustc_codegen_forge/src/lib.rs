@@ -714,6 +714,51 @@ pub(crate) fn sym_name(s: Symbol) -> String {
     s.as_str().to_string()
 }
 
+/// Canonicalizes a `rustc` symbol name for Forge IR.
+///
+/// Rust/LLVM marks verbatim object symbol names (notably `bindgen`'s
+/// `#[link_name = "\u{1}__ZN..."]` on Mach-O, `"\u{1}_ZN..."` on ELF, and
+/// `"\u{1}?..."` on Windows MSVC) with a leading `\x01` byte so the target's
+/// leading-underscore prefix is not applied.
+///
+/// * On targets without a leading underscore (ELF, 64-bit COFF, Wasm), `\x01`
+///   is stripped directly so `\x01foo` and `foo` unify to one IR symbol.
+/// * On Mach-O (which prepends `_` to normal symbols), `\x01_foo` unifies with
+///   normal symbol `foo` (both emit `_foo`), while `\x01foo` without a leading
+///   underscore keeps its `\x01` marker so `forge-object` emits `foo` verbatim.
+pub(crate) fn canonical_symbol_name_for_target(name: &str, darwin: bool) -> &str {
+    let Some(raw) = name.strip_prefix('\x01') else {
+        return name;
+    };
+    if darwin {
+        raw.strip_prefix('_').unwrap_or(name)
+    } else {
+        raw
+    }
+}
+
+pub(crate) fn canonical_symbol_name<'a>(tcx: TyCtxt<'_>, name: &'a str) -> &'a str {
+    canonical_symbol_name_for_target(name, tcx.sess.target.is_like_darwin)
+}
+
+/// Canonical Forge IR symbol name of a monomorphized instance.
+#[inline]
+pub(crate) fn instance_symbol_name<'tcx>(tcx: TyCtxt<'tcx>, instance: rustc_middle::ty::Instance<'tcx>) -> &'tcx str {
+    canonical_symbol_name(tcx, tcx.symbol_name(instance).name)
+}
+
+/// Assembler spelling of a canonical Forge IR symbol name.
+#[inline]
+pub(crate) fn asm_symbol_name(name: &str, darwin: bool) -> String {
+    if let Some(raw) = name.strip_prefix('\x01') {
+        raw.to_string()
+    } else if darwin {
+        format!("_{name}")
+    } else {
+        name.to_string()
+    }
+}
+
 type PartitionFn = for<'tcx> fn(TyCtxt<'tcx>, ()) -> rustc_middle::mono::MonoItemPartitions<'tcx>;
 
 /// rustc's `collect_and_partition_mono_items`.
@@ -741,4 +786,172 @@ fn partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> rustc_middle::mono::MonoItem
     one.compute_size_estimate();
     one.make_primary();
     MonoItemPartitions { codegen_units: tcx.arena.alloc_from_iter([one]), all_mono_items: parts.all_mono_items }
+}
+
+#[cfg(test)]
+mod symbol_name_tests {
+    use super::{asm_symbol_name, canonical_symbol_name_for_target};
+
+    #[test]
+    fn canonical_symbol_name_handles_x01_across_targets() {
+        // Darwin / Mach-O: `\x01_foo` unifies with `foo` (both emit `_foo`),
+        // `\x01__ZN...` unifies with `_ZN...` (both emit `__ZN...`), and
+        // `\x01raw` keeps `\x01` so the object writer omits the `_` prefix.
+        assert_eq!(canonical_symbol_name_for_target("\x01__ZN7SkPaint8setColorEj", true), "_ZN7SkPaint8setColorEj");
+        assert_eq!(canonical_symbol_name_for_target("\x01_objc_msgSend", true), "objc_msgSend");
+        assert_eq!(canonical_symbol_name_for_target("\x01raw_no_underscore", true), "\x01raw_no_underscore");
+        assert_eq!(canonical_symbol_name_for_target("_plain_with_us", true), "_plain_with_us");
+        assert_eq!(canonical_symbol_name_for_target("plain", true), "plain");
+
+        // ELF / COFF / Wasm: `\x01` is always stripped.
+        assert_eq!(canonical_symbol_name_for_target("\x01_ZN7SkPaint8setColorEj", false), "_ZN7SkPaint8setColorEj");
+        assert_eq!(canonical_symbol_name_for_target("\x01?setColor@SkPaint@@QEAAXI@Z", false), "?setColor@SkPaint@@QEAAXI@Z");
+        assert_eq!(canonical_symbol_name_for_target("\x01raw", false), "raw");
+        assert_eq!(canonical_symbol_name_for_target("plain", false), "plain");
+    }
+
+    #[test]
+    fn asm_symbol_name_handles_x01_across_targets() {
+        assert_eq!(asm_symbol_name("_ZN7SkPaint8setColorEj", true), "__ZN7SkPaint8setColorEj");
+        assert_eq!(asm_symbol_name("\x01raw_no_underscore", true), "raw_no_underscore");
+        assert_eq!(asm_symbol_name("\x01__ZN7SkPaint8setColorEj", true), "__ZN7SkPaint8setColorEj");
+        assert_eq!(asm_symbol_name("_ZN7SkPaint8setColorEj", false), "_ZN7SkPaint8setColorEj");
+        assert_eq!(asm_symbol_name("\x01_ZN7SkPaint8setColorEj", false), "_ZN7SkPaint8setColorEj");
+    }
+
+    /// End-to-end Rust + C++ link test for `#[link_name = "\u{1}..."]`
+    /// (functions and statics, as emitted by `bindgen` for `skia-bindings`)
+    /// compiled through `rustc -Zcodegen-backend=librustc_codegen_forge`.
+    #[cfg(unix)]
+    #[test]
+    fn rust_x01_link_name_links_against_cpp_end_to_end() {
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+        let lib_name = format!("librustc_codegen_forge.{ext}");
+        let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+        });
+        let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+            eprintln!("skipped: {lib_name} not built yet");
+            return;
+        };
+        if !Command::new("c++").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("skipped: c++ compiler not available");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("forge-x01-link-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cpp_path = dir.join("paint.cpp");
+        let obj_path = dir.join("paint.o");
+        let lib_path = dir.join("libpaint.a");
+        let rs_path = dir.join("main.rs");
+        let bin_path = dir.join("main");
+
+        std::fs::write(
+            &cpp_path,
+            r#"
+#include <cstdint>
+struct SkPaintLike {
+    uint32_t color;
+    static const uint32_t kDefaultColor;
+    void setColor(uint32_t c);
+    uint32_t getColor() const;
+};
+const uint32_t SkPaintLike::kDefaultColor = 0x11223340u;
+void SkPaintLike::setColor(uint32_t c) { color = c; }
+uint32_t SkPaintLike::getColor() const { return color; }
+"#,
+        )
+        .unwrap();
+
+        let cxx = Command::new("c++")
+            .args(["-std=c++17", "-c"])
+            .arg(&cpp_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .output()
+            .unwrap();
+        assert!(cxx.status.success(), "c++ failed:\n{}", String::from_utf8_lossy(&cxx.stderr));
+
+        let ar = Command::new("ar").args(["rcs"]).arg(&lib_path).arg(&obj_path).output().unwrap();
+        assert!(ar.status.success(), "ar failed:\n{}", String::from_utf8_lossy(&ar.stderr));
+
+        let prefix = if cfg!(target_os = "macos") { "_" } else { "" };
+        let cpp_std = if cfg!(target_os = "macos") { "c++" } else { "stdc++" };
+        let raw_asm = if cfg!(target_arch = "aarch64") {
+            r#"core::arch::global_asm!(".globl forge_raw_no_prefix", "forge_raw_no_prefix:", "mov w0, #77", "ret");"#
+        } else {
+            r#"core::arch::global_asm!(".globl forge_raw_no_prefix", "forge_raw_no_prefix:", "mov eax, 77", "ret");"#
+        };
+        std::fs::write(
+            &rs_path,
+            format!(
+                r#"
+{raw_asm}
+
+#[repr(C)]
+struct SkPaintLike {{ color: u32 }}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn forge_unified_fn() -> u32 {{ 99 }}
+
+unsafe extern "C" {{
+    #[link_name = "\u{{1}}{prefix}_ZN11SkPaintLike13kDefaultColorE"]
+    static DEFAULT_COLOR: u32;
+    #[link_name = "\u{{1}}{prefix}_ZN11SkPaintLike8setColorEj"]
+    fn paint_set_color(this: *mut SkPaintLike, c: u32);
+    #[link_name = "\u{{1}}{prefix}_ZNK11SkPaintLike8getColorEv"]
+    fn paint_get_color(this: *const SkPaintLike) -> u32;
+    #[link_name = "\u{{1}}{prefix}forge_unified_fn"]
+    fn unified_alias() -> u32;
+    #[link_name = "\u{{1}}forge_raw_no_prefix"]
+    fn raw_no_prefix() -> u32;
+}}
+
+fn main() {{
+    unsafe {{
+        let mut p = SkPaintLike {{ color: 0 }};
+        paint_set_color(&mut p, DEFAULT_COLOR + 5);
+        assert_eq!(paint_get_color(&p), 0x11223345);
+        assert_eq!(unified_alias(), 99);
+        assert_eq!(raw_no_prefix(), 77);
+    }}
+}}
+"#
+            ),
+        )
+        .unwrap();
+
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        for opt in ["0", "2"] {
+            let out = Command::new(&rustc)
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .arg("--edition=2024")
+                .arg(format!("-Copt-level={opt}"))
+                .arg("-L")
+                .arg(format!("native={}", dir.display()))
+                .args(["-l", "static=paint", "-l", cpp_std])
+                .arg(&rs_path)
+                .arg("-o")
+                .arg(&bin_path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "rustc -O{opt} failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let run = Command::new(&bin_path).output().unwrap();
+            assert!(run.status.success(), "binary -O{opt} failed:\n{}", String::from_utf8_lossy(&run.stderr));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

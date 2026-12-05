@@ -201,7 +201,7 @@ impl<'tcx> ModuleCx<'tcx> {
         attrs: &rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrs,
     ) -> FuncId {
         let tcx = self.tcx;
-        let name = tcx.symbol_name(instance).name;
+        let name = crate::instance_symbol_name(tcx, instance);
         let fn_abi = self.fn_abi(instance);
         let sig = crate::abi::sig_from_fn_abi(tcx, fn_abi);
         let id = self.module.declare_func(name, sig, linkage);
@@ -213,7 +213,8 @@ impl<'tcx> ModuleCx<'tcx> {
             }
             if let Some(module) = tcx.wasm_import_module_map(def_id.krate).get(&def_id) {
                 let name = attrs.symbol_name.unwrap_or_else(|| tcx.item_name(def_id));
-                decl.wasm_import = Some(Box::new(forge_ir::WasmImport { module: module.clone(), name: name.to_string() }));
+                let name = name.as_str().strip_prefix('\x01').unwrap_or(name.as_str()).to_string();
+                decl.wasm_import = Some(Box::new(forge_ir::WasmImport { module: module.clone(), name }));
             }
         }
         use rustc_attr_ir::InlineAttr;
@@ -841,7 +842,13 @@ fn record_debug_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, fun
         .or_insert_with(|| rustc_middle::ty::print::with_no_trimmed_paths!(tcx.def_path_str(instance.def_id())))
         .clone();
     let dbg = mcx.module.decls.debug.as_mut().unwrap();
-    dbg.funcs.push(forge_ir::DebugFunc { func, name, linkage_name: symbol_name.to_string(), file, line });
+    dbg.funcs.push(forge_ir::DebugFunc {
+        func,
+        name,
+        linkage_name: symbol_name.strip_prefix('\x01').unwrap_or(symbol_name).to_string(),
+        file,
+        line,
+    });
 }
 
 pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) {
@@ -1755,7 +1762,7 @@ pub(crate) fn codegen_panic_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lang_
         fx.bcx.trap(2);
         return;
     }
-    let symbol_name = fx.tcx.symbol_name(instance).name;
+    let symbol_name = crate::instance_symbol_name(fx.tcx, instance);
     let sig = Signature {
         params: args.iter().map(|&a| AbiParam::new(fx.bcx.ty(a))).collect(),
         returns: vec![],

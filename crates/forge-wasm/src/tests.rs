@@ -2831,3 +2831,31 @@ block5:
         assert.equal(e.tri_sums(10), 165);
     "#);
 }
+
+#[test]
+fn verbatim_x01_symbols_strip_prefix_on_wasm() {
+    let mut m = new_ptr32_module();
+    let imp_fn = m.declare_func("\x01_ZN7SkPaint8setColorEj", Signature::new(&[], &[]), Linkage::Import);
+    let exp_fn = m.declare_func("\x01_ZN4Demo3runEv", Signature::new(&[], &[]), Linkage::Export);
+    let exp_data = m.declare_data("\x01_ZN4Demo5valueE", Linkage::Export, DataKind::ReadOnly);
+    m.decls.datas[exp_data.index()].bytes = vec![1, 2, 3, 4];
+    m.decls.datas[exp_data.index()].align = 4;
+
+    let mut f = Function::new_with_ptr("\x01_ZN4Demo3runEv", Signature::new(&[], &[]), true);
+    let mut ssa = SsaState::default();
+    {
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        b.call(imp_fn, &[], &[]);
+        b.ret(&[]);
+    }
+    m.define_func(exp_fn, f);
+
+    let bytes = compile_wasm_module(&m);
+    let _ = validate_wasm_object(&bytes);
+    assert!(bytes.windows(b"_ZN7SkPaint8setColorEj".len()).any(|w| w == b"_ZN7SkPaint8setColorEj"));
+    assert!(bytes.windows(b"_ZN4Demo3runEv".len()).any(|w| w == b"_ZN4Demo3runEv"));
+    assert!(bytes.windows(b"_ZN4Demo5valueE".len()).any(|w| w == b"_ZN4Demo5valueE"));
+    assert!(!bytes.windows(b"\x01_ZN".len()).any(|w| w == b"\x01_ZN"));
+}

@@ -5,7 +5,9 @@
 //! each binary format has its own module (Mach-O, ELF, COFF).
 //!
 //! Symbol names in Forge IR are C-level names (what rustc's `symbol_name`
-//! returns); the writer adds the platform prefix (`_` on Mach-O).
+//! returns); the writer adds the platform prefix (`_` on Mach-O), except
+//! for verbatim names prefixed with `\x01` (LLVM/rustc `#[link_name = "\u{1}..."]`),
+//! which emit the suffix literally without a platform prefix.
 
 use forge_codegen::{BinaryFormat, CompiledFunction, RelocKind, RelocTarget, Triple};
 use forge_ir::{FuncId, ModuleDecls};
@@ -17,6 +19,20 @@ mod fold;
 mod local_names;
 mod macho;
 mod symbols;
+
+/// Splits a Forge IR symbol name into `(raw_name, is_verbatim)`.
+///
+/// Rust/LLVM marks verbatim object symbol names (such as `bindgen`'s
+/// `#[link_name = "\u{1}__ZN..."]` on Mach-O or `"\u{1}_ZN..."` on ELF) with
+/// a leading `\x01` byte. The marker is never part of the emitted object
+/// symbol name, and suppresses the platform leading underscore on Mach-O.
+#[inline]
+pub(crate) fn parse_symbol_name(name: &str) -> (&str, bool) {
+    match name.strip_prefix('\x01') {
+        Some(raw) => (raw, true),
+        None => (name, false),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectError(pub String);

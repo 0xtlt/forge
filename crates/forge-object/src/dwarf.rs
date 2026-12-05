@@ -332,7 +332,7 @@ pub(crate) fn emit(
         info.extend_from_slice(&[0; 8]);
         info.extend_from_slice(&(r.size as u32).to_le_bytes());
         cstr(&mut info, &r.func.name);
-        cstr(&mut info, &r.func.linkage_name);
+        cstr(&mut info, crate::parse_symbol_name(&r.func.linkage_name).0);
         // (0: no file, for an index that is none of the unit's files.)
         uleb(&mut info, if (r.func.file as usize) < dbg.files.len() { r.func.file as u64 + 1 } else { 0 });
         uleb(&mut info, r.func.line as u64);

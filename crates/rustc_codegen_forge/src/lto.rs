@@ -375,7 +375,10 @@ pub(crate) fn dylib_enabled() -> bool {
 fn dylib_exports(tcx: TyCtxt<'_>, crate_type: CrateType) -> Exports {
     let info = rustc_codegen_ssa::CrateInfo::new(tcx, tcx.sess.target.cpu.to_string());
     let listed = info.exported_symbols.get(&crate_type).into_iter().flatten();
-    let names = listed.flat_map(|e| std::iter::once(e.name.clone()).chain(e.link_name.clone()));
+    let names = listed.flat_map(|e| {
+        std::iter::once(crate::canonical_symbol_name(tcx, &e.name).to_string())
+            .chain(e.link_name.as_deref().map(|n| crate::canonical_symbol_name(tcx, n).to_string()))
+    });
     // (Listed already, outside wasm: the metadata section must survive.)
     let metadata = rustc_middle::middle::exported_symbols::metadata_symbol_name(tcx);
     Exports::new(names.chain(std::iter::once(metadata)))
