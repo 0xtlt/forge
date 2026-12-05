@@ -18,7 +18,7 @@
 //! A command that ends takes what it left running with it, in the same
 //! way, before the next one starts.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -233,12 +233,22 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
 /// Matches `text` against a glob: `?`, `*` (within a path component),
 /// `**` (across them) and `[a-z]` / `[!a-z]` classes.
 pub fn glob(pattern: &[u8], text: &[u8]) -> bool {
-    match pattern {
+    glob_in(pattern, text, &mut HashSet::new())
+}
+
+/// `glob`, remembering which (pattern, text) suffixes failed: each pair is
+/// tried once, so `*a*a*a*b` against a long name is not exponential.
+fn glob_in(pattern: &[u8], text: &[u8], failed: &mut HashSet<(usize, usize)>) -> bool {
+    let key = (pattern.len(), text.len());
+    if failed.contains(&key) {
+        return false;
+    }
+    let matched = match pattern {
         [] => text.is_empty(),
-        [b'*', b'*', b'/', rest @ ..] => glob(rest, text) || text.iter().enumerate().any(|(i, &c)| c == b'/' && glob(rest, &text[i + 1..])),
-        [b'*', b'*', rest @ ..] => (0..=text.len()).any(|i| glob(rest, &text[i..])),
-        [b'*', rest @ ..] => (0..=text.len()).take_while(|&i| i == 0 || text[i - 1] != b'/').any(|i| glob(rest, &text[i..])),
-        [b'?', rest @ ..] => text.first().is_some_and(|&c| c != b'/') && glob(rest, &text[1..]),
+        [b'*', b'*', b'/', rest @ ..] => glob_in(rest, text, failed) || text.iter().enumerate().any(|(i, &c)| c == b'/' && glob_in(rest, &text[i + 1..], failed)),
+        [b'*', b'*', rest @ ..] => (0..=text.len()).any(|i| glob_in(rest, &text[i..], failed)),
+        [b'*', rest @ ..] => (0..=text.len()).take_while(|&i| i == 0 || text[i - 1] != b'/').any(|i| glob_in(rest, &text[i..], failed)),
+        [b'?', rest @ ..] => text.first().is_some_and(|&c| c != b'/') && glob_in(rest, &text[1..], failed),
         [b'[', rest @ ..] if rest.iter().skip(1).any(|&c| c == b']') => {
             let Some((&c, text)) = text.split_first() else { return false };
             let (negated, mut class) = match rest {
@@ -249,7 +259,7 @@ pub fn glob(pattern: &[u8], text: &[u8]) -> bool {
             let mut first = true;
             loop {
                 match class {
-                    [b']', after @ ..] if !first => return found != negated && c != b'/' && glob(after, text),
+                    [b']', after @ ..] if !first => return found != negated && c != b'/' && glob_in(after, text, failed),
                     [low, b'-', high, after @ ..] if *high != b']' => {
                         found |= (*low..=*high).contains(&c);
                         class = after;
@@ -263,8 +273,12 @@ pub fn glob(pattern: &[u8], text: &[u8]) -> bool {
                 first = false;
             }
         }
-        [b'\\', literal, rest @ ..] | [literal, rest @ ..] => text.first() == Some(literal) && glob(rest, &text[1..]),
+        [b'\\', literal, rest @ ..] | [literal, rest @ ..] => text.first() == Some(literal) && glob_in(rest, &text[1..], failed),
+    };
+    if !matched {
+        failed.insert(key);
     }
+    matched
 }
 
 /// One line of a `.gitignore`, or one `-i`.
@@ -1197,6 +1211,70 @@ mod tests {
         let no = [("*.rs", "src/main.rs"), ("a?c", "a/c"), ("src/*.rs", "src/a/b.rs"), ("**/gen", "regen"), ("[a-c]x", "dx"), ("[!a-c]x", "bx"), ("a\\*", "ab"), ("a", "ab"), ("ab", "a")];
         for (pattern, text) in no {
             assert!(!glob(pattern.as_bytes(), text.as_bytes()), "{pattern} should not match {text}");
+        }
+    }
+
+    /// `glob` before it was memoized: the reference it is checked against.
+    fn glob_reference(pattern: &[u8], text: &[u8]) -> bool {
+        match pattern {
+            [] => text.is_empty(),
+            [b'*', b'*', b'/', rest @ ..] => glob_reference(rest, text) || text.iter().enumerate().any(|(i, &c)| c == b'/' && glob_reference(rest, &text[i + 1..])),
+            [b'*', b'*', rest @ ..] => (0..=text.len()).any(|i| glob_reference(rest, &text[i..])),
+            [b'*', rest @ ..] => (0..=text.len()).take_while(|&i| i == 0 || text[i - 1] != b'/').any(|i| glob_reference(rest, &text[i..])),
+            [b'?', rest @ ..] => text.first().is_some_and(|&c| c != b'/') && glob_reference(rest, &text[1..]),
+            [b'[', rest @ ..] if rest.iter().skip(1).any(|&c| c == b']') => {
+                let Some((&c, text)) = text.split_first() else { return false };
+                let (negated, mut class) = match rest {
+                    [b'!' | b'^', class @ ..] => (true, class),
+                    class => (false, class),
+                };
+                let mut found = false;
+                let mut first = true;
+                loop {
+                    match class {
+                        [b']', after @ ..] if !first => return found != negated && c != b'/' && glob_reference(after, text),
+                        [low, b'-', high, after @ ..] if *high != b']' => {
+                            found |= (*low..=*high).contains(&c);
+                            class = after;
+                        }
+                        [one, after @ ..] => {
+                            found |= *one == c;
+                            class = after;
+                        }
+                        [] => return false,
+                    }
+                    first = false;
+                }
+            }
+            [b'\\', literal, rest @ ..] | [literal, rest @ ..] => text.first() == Some(literal) && glob_reference(rest, &text[1..]),
+        }
+    }
+
+    #[test]
+    fn globs_with_many_stars_stay_fast() {
+        let start = std::time::Instant::now();
+        let name = "a".repeat(64);
+        assert!(!glob(b"*a*a*a*a*a*a*a*a*b", name.as_bytes()));
+        assert!(!glob(b"**a**a**a**a**a**a**b", format!("{name}/{name}/{name}").as_bytes()));
+        assert!(glob(b"*a*a*a*a*a*a*a*a*", name.as_bytes()));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn memoized_globs_match_like_before() {
+        // Small patterns and paths from a fixed generator, against the plain recursive matcher.
+        let mut seed = 0x2545f4914f6cdd1du64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let parts: [&[u8]; 9] = [b"a", b"b", b"/", b"*", b"**", b"**/", b"?", b"[ab]", b"[!a]"];
+        for _ in 0..20000 {
+            let pattern: Vec<u8> = (0..next(7)).flat_map(|_| parts[next(parts.len())].iter().copied()).collect();
+            let text: Vec<u8> = (0..next(9)).map(|_| b"ab/"[next(3)]).collect();
+            assert_eq!(glob(&pattern, &text), glob_reference(&pattern, &text), "{:?} {:?}", String::from_utf8_lossy(&pattern), String::from_utf8_lossy(&text));
         }
     }
 
