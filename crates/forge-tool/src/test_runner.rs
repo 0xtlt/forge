@@ -100,8 +100,10 @@ pub struct Options {
     pub no_capture: bool,
     /// `forge <these>` compiles the tests.
     pub cargo: Vec<String>,
-    /// What every test binary gets after `--exact <name> --nocapture`.
+    /// What libtest gets after `--exact <name> --nocapture`.
     pub harness: Vec<String>,
+    /// The arguments for a binary with its own harness.
+    pub whole_args: Vec<String>,
     pub toolchain: Option<String>,
     pub no_run: bool,
     pub doc: bool,
@@ -143,6 +145,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         no_capture: false,
         cargo: Vec::new(),
         harness: Vec::new(),
+        whole_args: Vec::new(),
         toolchain: None,
         no_run: false,
         doc: false,
@@ -203,7 +206,15 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             }
         }
     }
-    // What `cargo test` passes to the harness.
+    // A custom harness defines its own flags and which ones take values.
+    // Keep everything after `--` in order before parsing it for libtest.
+    o.whole_args.clone_from(&o.filters);
+    match o.ignored {
+        Ignored::Skip => {}
+        Ignored::Only => o.whole_args.push("--ignored".into()),
+        Ignored::Include => o.whole_args.push("--include-ignored".into()),
+    }
+    o.whole_args.extend_from_slice(&args[i..]);
     while i < args.len() {
         let arg = args[i].as_str();
         i += 1;
@@ -812,22 +823,10 @@ pub enum Event {
 fn test_command(binary: &Binary, case: &Case, opts: &Options) -> Command {
     let mut cmd = binary.command();
     if case.whole {
-        // What `cargo test` hands a custom harness: the filters and modes.
-        cmd.args(&opts.filters);
-        for skip in &opts.skips {
-            cmd.args(["--skip", skip]);
-        }
-        if opts.exact {
-            cmd.arg("--exact");
-        }
-        match opts.ignored {
-            Ignored::Skip => {}
-            Ignored::Only => drop(cmd.arg("--ignored")),
-            Ignored::Include => drop(cmd.arg("--include-ignored")),
-        }
-    } else {
-        cmd.args(["--exact", &case.name, "--nocapture"]);
+        cmd.args(&opts.whole_args);
+        return cmd;
     }
+    cmd.args(["--exact", &case.name, "--nocapture"]);
     if case.ignored {
         cmd.arg("--ignored");
     }
@@ -1929,8 +1928,8 @@ mod tests {
         let cmd = test_command(&own, &whole, &options(&["test", "--fast"]));
         assert_eq!(cmd.get_args().count(), 0);
         // It gets the filters and modes `cargo test` would give it.
-        let cmd = test_command(&own, &whole, &options(&["test", "--fast", "parse", "--", "--ignored", "--skip", "slow", "--exact"]));
-        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["parse", "--skip", "slow", "--exact", "--ignored"]);
+        let cmd = test_command(&own, &whole, &options(&["test", "--fast", "--filter", "parse", "--ignored", "--", "--case", "broken", "--skip", "slow", "--exact"]));
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["parse", "--ignored", "--case", "broken", "--skip", "slow", "--exact"]);
         let cmd = test_command(&own, &case("helper_fails"), &options(&["test", "--fast", "--", "--color", "never"]));
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--exact", "test_runner::tests::helper_fails", "--nocapture", "--ignored", "--color", "never"]);
     }
