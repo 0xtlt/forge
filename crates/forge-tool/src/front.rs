@@ -647,11 +647,18 @@ fn cargo_works(cargo: &Path) -> bool {
 /// What `<tool> -vV` prints, if it is `valid`.
 fn tool_version(tool: &Path, name: &str, valid: fn(&str) -> bool) -> Option<String> {
     // `rustc -vV` costs ~20 ms: remember it per binary. (Not executable any
-    // more: the same length and time, other permissions.)
+    // more: the same length and time, other permissions.) Another binary
+    // renamed over this one can have the same length and time (written in
+    // the same clock tick): its inode and change time tell them apart.
     let md = fs::metadata(tool).ok()?;
     let mut h = Sha256::new();
     h.field(tool.as_os_str().as_encoded_bytes());
     h.field(format!("{} {:?} {:?}", md.len(), md.modified().ok(), md.permissions()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        h.field(format!("{} {} {}.{}", md.dev(), md.ino(), md.ctime(), md.ctime_nsec()));
+    }
     let cache = store::forge_home().join("cache").join(format!("{name}-{}", &h.hex()[..24]));
     if let Ok(v) = fs::read_to_string(&cache) {
         return Some(v);
@@ -3975,5 +3982,31 @@ mod tests {
         // Unset fields are there, empty, as cargo sets them.
         assert_eq!(get("/w/bare/Cargo.toml", "CARGO_PKG_DESCRIPTION"), "");
         assert_eq!(env[Path::new("/w/bare/Cargo.toml")].len(), 8);
+    }
+
+    /// A tool replaced by another of the same length and modification time
+    /// (renamed over it, as when a toolchain directory is moved) is asked
+    /// again, not answered from the first one's cache.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_tool_is_not_answered_from_the_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::store::test_dir("tool-version-cache");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = |name: &str, hash: &str| {
+            let path = dir.join(name);
+            fs::write(&path, format!("#!/bin/sh\nprintf 'rustc 1.0.0 ({hash})\nhost: x\n'\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let (rustc, other) = (script("rustc", "aaaaaaaaa"), script("other", "bbbbbbbbb"));
+        assert!(rustc_version(&rustc).unwrap().contains("aaaaaaaaa"));
+        // Same path, length and modification time; another file.
+        let time = fs::metadata(&rustc).unwrap().modified().unwrap();
+        fs::rename(&other, &rustc).unwrap();
+        fs::File::options().write(true).open(&rustc).unwrap().set_modified(time).unwrap();
+        assert!(rustc_version(&rustc).unwrap().contains("bbbbbbbbb"));
+        let _ = fs::remove_dir_all(dir);
     }
 }
