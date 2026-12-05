@@ -417,6 +417,9 @@ pub struct ModuleDecls {
     /// feature, so it agrees with `cfg(target_feature = "simd128")`.
     #[serde(skip)]
     pub wasm_simd: bool,
+    /// Enables x86-64-specific cost decisions in the optimizer.
+    #[serde(skip)]
+    pub x86_64: bool,
     /// Source-level debug information (`-Cdebuginfo`); `None` without it.
     pub debug: Option<Box<DebugInfo>>,
     #[serde(skip)]

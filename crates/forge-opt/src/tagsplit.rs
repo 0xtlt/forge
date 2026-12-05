@@ -48,6 +48,16 @@ fn frees(f: &Function, decls: &ModuleDecls, blocks: &[Block]) -> bool {
     })
 }
 
+fn has_calling_loop(f: &Function, root: Block, hot: &[Block]) -> bool {
+    let mut calls = hot.iter().copied().filter(|&b| f.block_insts(b).iter().any(|&i| f.inst(i).is_call()));
+    let Some(first) = calls.next() else { return false };
+    let ana = analyses_loops(f);
+    let li = ana.li();
+    std::iter::once(first).chain(calls).any(|b| {
+        li.block_loop[b.index()].is_some_and(|i| ana.dt().dominates(root, li.loops[i as usize].header))
+    })
+}
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !f.layout.iter().skip(1).any(|&b| !f.block_params(b).is_empty()) {
         return false;
@@ -230,6 +240,7 @@ fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
         }
         let mut have_region = false;
         let mut has_free = None;
+        let mut calling_loop = None;
         'param: for (ti, &t) in f.block_params(b).iter().enumerate() {
             let mut groups = SmallVec::<[u128; MAX_COPIES + 1]>::new();
             let mut nonconst = false;
@@ -271,6 +282,11 @@ fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
                     && incoming.iter().all(|&(_, _, args)| iconst_of(f, f.list(args)[ti]).is_none() || edge_carries_alloc(f, decls, args))
             };
             if !uses.tested_twice(t) && !fresh() {
+                continue;
+            }
+            // On x86-64, avoid copying a calling loop just to fold tag tests
+            // around it. A separate allocation lifetime can still pay for a copy.
+            if decls.x86_64 && *calling_loop.get_or_insert_with(|| has_calling_loop(f, b, &hot)) && !fresh() {
                 continue;
             }
 
@@ -358,6 +374,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn x86_tag_splitting_keeps_a_shared_calling_loop() {
+        let mut m = forge_ir::parse::parse_module(r#"
+func @keep(i64) -> i64 local {
+block0(x: i64):
+  return x
+}
+func @dispatch(i8, i64, i64) -> i64 export {
+block0(which: i8, dynamic: i64, end: i64):
+  zero = iconst.i64 0
+  brif which, block1, block2(zero)
+block1:
+  jump block2(dynamic)
+block2(tag: i64):
+  is_zero = icmp eq tag, zero
+  jump block3(zero)
+block3(i: i64):
+  more = icmp ult i, end
+  brif more, block4, block5
+block4:
+  cur = call @keep(i)
+  one = iconst.i64 1
+  next = iadd cur, one
+  jump block3(next)
+block5:
+  switch tag, block6 [0: block7]
+block6:
+  return tag
+block7:
+  r = uext.i64 is_zero
+  return r
+}
+"#).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("dispatch").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        m.decls.x86_64 = true;
+        assert!(!split_one(f, &m.decls));
+        m.decls.x86_64 = false;
+        assert!(split_one(f, &m.decls));
+        forge_ir::verify::verify_module(&m).unwrap();
+    }
+
+    #[test]
     fn split_shares_traps_and_only_cleanup_with_available_operands() {
         use forge_interp::{Val, check_refines, run_outcome};
         let src = r#"
@@ -396,6 +455,7 @@ block9(passed: i64): cold
             let original = forge_ir::parse::parse_module(&source).unwrap();
             forge_ir::verify::verify_module(&original).unwrap();
             let mut m = original.clone();
+            m.decls.x86_64 = true;
             let id = m.decls.func_by_name("dispatch").unwrap();
             let f = m.bodies[id.index()].as_mut().unwrap();
             assert!(split_one(f, &m.decls));
