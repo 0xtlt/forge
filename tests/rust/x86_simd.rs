@@ -89,6 +89,59 @@ mod sse2 {
         }
     }
 
+    fn wide<T: Copy + Into<i64>, const N: usize>(v: [T; N]) -> Vec<i64> {
+        v.iter().map(|&x| x.into()).collect()
+    }
+
+    // Saturating pack: in each 128-bit half, `a`'s lanes then `b`'s.
+    fn pack_model(a: &[i64], b: &[i64], per_half: usize, lo: i64, hi: i64) -> Vec<i64> {
+        a.chunks(per_half).zip(b.chunks(per_half)).flat_map(|(x, y)| x.iter().chain(y)).map(|&v| v.clamp(lo, hi)).collect()
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn check_pack_shift(a: &[u8; 32], mask: &[u8; 32]) {
+        unsafe {
+            let x = _mm256_loadu_si256(a.as_ptr().cast());
+            let y = _mm256_loadu_si256(mask.as_ptr().cast());
+            let (x1, y1) = (_mm256_castsi256_si128(x), _mm256_castsi256_si128(y));
+            let words = |v: &[u8; 32]| -> Vec<i64> { (0..16).map(|i| i64::from(i16::from_le_bytes([v[2 * i], v[2 * i + 1]]))).collect() };
+            let dwords = |v: &[u8; 32]| -> Vec<i64> { (0..8).map(|i| i64::from(i32::from_le_bytes([v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]]))).collect() };
+            let (wa, wb, da, db) = (words(a), words(mask), dwords(a), dwords(mask));
+            assert_eq!(wide(std::mem::transmute::<_, [i8; 32]>(_mm256_packs_epi16(x, y))), pack_model(&wa, &wb, 8, -128, 127));
+            assert_eq!(wide(std::mem::transmute::<_, [u8; 32]>(_mm256_packus_epi16(x, y))), pack_model(&wa, &wb, 8, 0, 255));
+            assert_eq!(wide(std::mem::transmute::<_, [i16; 16]>(_mm256_packs_epi32(x, y))), pack_model(&da, &db, 4, -32768, 32767));
+            assert_eq!(wide(std::mem::transmute::<_, [u16; 16]>(_mm256_packus_epi32(x, y))), pack_model(&da, &db, 4, 0, 65535));
+            assert_eq!(wide(std::mem::transmute::<_, [i8; 16]>(_mm_packs_epi16(x1, y1))), pack_model(&wa[..8], &wb[..8], 8, -128, 127));
+            assert_eq!(wide(std::mem::transmute::<_, [i16; 8]>(_mm_packs_epi32(x1, y1))), pack_model(&da[..4], &db[..4], 4, -32768, 32767));
+            assert_eq!(wide(std::mem::transmute::<_, [u16; 8]>(_mm_packus_epi32(x1, y1))), pack_model(&da[..4], &db[..4], 4, 0, 65535));
+
+            let n32 = std::hint::black_box([0u32, 1, 31, 32, 33, 5, u32::MAX, 17]);
+            let n64 = std::hint::black_box([0u64, 63, 64, 7]);
+            let (c32, c64) = (_mm256_loadu_si256(n32.as_ptr().cast()), _mm256_loadu_si256(n64.as_ptr().cast()));
+            let (u32s, u64s): ([u32; 8], [u64; 4]) = (std::mem::transmute(x), std::mem::transmute(x));
+            let sllv32: [u32; 8] = std::mem::transmute(_mm256_sllv_epi32(x, c32));
+            let srlv32: [u32; 8] = std::mem::transmute(_mm256_srlv_epi32(x, c32));
+            let srav32: [i32; 8] = std::mem::transmute(_mm256_srav_epi32(x, c32));
+            let sllv32_128: [u32; 4] = std::mem::transmute(_mm_sllv_epi32(x1, _mm256_castsi256_si128(c32)));
+            for i in 0..8 {
+                let (v, n) = (u32s[i], n32[i]);
+                assert_eq!(sllv32[i], if n >= 32 { 0 } else { v << n });
+                assert_eq!(srlv32[i], if n >= 32 { 0 } else { v >> n });
+                assert_eq!(srav32[i], (v as i32) >> n.min(31));
+                if i < 4 { assert_eq!(sllv32_128[i], sllv32[i]); }
+            }
+            let sllv64: [u64; 4] = std::mem::transmute(_mm256_sllv_epi64(x, c64));
+            let srlv64: [u64; 4] = std::mem::transmute(_mm256_srlv_epi64(x, c64));
+            let srlv64_128: [u64; 2] = std::mem::transmute(_mm_srlv_epi64(x1, _mm256_castsi256_si128(c64)));
+            for i in 0..4 {
+                let (v, n) = (u64s[i], n64[i]);
+                assert_eq!(sllv64[i], if n >= 64 { 0 } else { v << n });
+                assert_eq!(srlv64[i], if n >= 64 { 0 } else { v >> n });
+                if i < 2 { assert_eq!(srlv64_128[i], srlv64[i]); }
+            }
+        }
+    }
+
     pub fn eq_mask(hay: &[u8], needle: u8) -> u32 {
         assert!(hay.len() >= 16);
         unsafe {
@@ -159,6 +212,7 @@ fn main() {
         let mask = std::hint::black_box(std::array::from_fn(|i| (37 * i + 15) as u8));
         if is_x86_feature_detected!("ssse3") { unsafe { sse2::check_packed128(&a, &mask) } }
         if is_x86_feature_detected!("avx2") { unsafe { sse2::check_packed256(&a, &mask) } }
+        if is_x86_feature_detected!("avx2") { unsafe { sse2::check_pack_shift(&a, &mask) } }
         // `adc`/`sbb`: no feature needed (num-bigint calls these directly).
         use std::arch::x86_64::{_addcarry_u32, _addcarry_u64, _subborrow_u32, _subborrow_u64};
         for &(c, a, b) in std::hint::black_box(&[(0u8, u64::MAX, 1u64), (1, u64::MAX, 0), (1, 5, 7), (0, 0, 0), (1, u64::MAX, u64::MAX), (2, 3, 4)]) {

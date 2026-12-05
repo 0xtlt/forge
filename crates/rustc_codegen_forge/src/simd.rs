@@ -2686,24 +2686,59 @@ fn codegen_x86_intrinsic_call<'tcx>(
         return;
     }
     match base {
-        // PACKUSWB saturates signed words to unsigned bytes. The first
-        // operand supplies the low eight bytes; the second supplies the rest.
-        "packuswb" if rest == "sse2.packuswb.128" => {
+        // PACK{US,SS}{WB,DW} saturate signed lanes to half-width lanes. In
+        // each 128-bit half, the first operand supplies the low half of the
+        // result and the second the rest (AVX2 packs each half on its own).
+        "packuswb" | "packsswb" | "packusdw" | "packssdw" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let input = lanes(fx, x.layout().ty);
             let output = lanes(fx, ret.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
             let d = dest(fx, ret);
-            let zero = fx.bcx.iconst(input.ty, 0);
-            let max = fx.bcx.iconst(input.ty, 255);
-            for (half, source) in [(0, px), (input.count, py)] {
-                for i in 0..input.count {
-                    let value = read_lane(fx, source, &input, i);
-                    let nonnegative = fx.bcx.binary(BinaryOp::Smax, value, zero);
-                    let clamped = fx.bcx.binary(BinaryOp::Smin, nonnegative, max);
-                    let byte = fx.bcx.int_cast(clamped, output.ty, false);
-                    write_lane(fx, d.ptr, &output, half + i, byte);
+            let bits = output.ty.bits();
+            let (min, max) = if base.starts_with("packus") {
+                (0, (1i64 << bits) - 1)
+            } else {
+                (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+            };
+            let min = fx.bcx.iconst(input.ty, min);
+            let max = fx.bcx.iconst(input.ty, max);
+            let per_half = 16 / input.layout.size.bytes();
+            for group in 0..input.count / per_half {
+                for (side, source) in [(0, px), (per_half, py)] {
+                    for i in 0..per_half {
+                        let value = read_lane(fx, source, &input, group * per_half + i);
+                        let raised = fx.bcx.binary(BinaryOp::Smax, value, min);
+                        let clamped = fx.bcx.binary(BinaryOp::Smin, raised, max);
+                        let narrow = fx.bcx.int_cast(clamped, output.ty, false);
+                        write_lane(fx, d.ptr, &output, 2 * group * per_half + side + i, narrow);
+                    }
                 }
+            }
+            finish_dest(fx, d);
+        }
+        // Per-lane variable shifts: a count of the lane width or more gives 0
+        // (sign fill for psrav).
+        "psllv.d" | "psllv.q" | "psrlv.d" | "psrlv.q" | "psrav.d" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            let bits = i64::from(l.ty.bits());
+            let top = fx.bcx.iconst(l.ty, bits - 1);
+            let zero = fx.bcx.iconst(l.ty, 0);
+            for i in 0..l.count {
+                let a = read_lane(fx, px, &l, i);
+                let n = read_lane(fx, py, &l, i);
+                let wide = fx.bcx.icmp_imm(IntCC::Uge, n, bits);
+                let in_range = fx.bcx.select(wide, top, n);
+                let v = match base {
+                    "psllv.d" | "psllv.q" => fx.bcx.ishl(a, in_range),
+                    "psrav.d" => fx.bcx.sshr(a, in_range),
+                    _ => fx.bcx.ushr(a, in_range),
+                };
+                let v = if base == "psrav.d" { v } else { fx.bcx.select(wide, zero, v) };
+                write_lane(fx, d.ptr, &l, i, v);
             }
             finish_dest(fx, d);
         }
