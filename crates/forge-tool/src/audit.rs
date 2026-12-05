@@ -155,16 +155,17 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, String> {
     let root = doc.as_table();
     let explicit = root.get("version").and_then(|v| v.as_integer());
     let metadata = root.get("metadata").and_then(|m| m.as_table_like());
+    // Early v1 lockfiles put the project's own package in [root].
+    let root_package = root.get("root").and_then(|p| p.as_table());
+    let list = root.get("package").and_then(|p| p.as_array_of_tables());
     let mut packages = Vec::new();
-    if let Some(list) = root.get("package").and_then(|p| p.as_array_of_tables()) {
-        for t in list.iter() {
-            let s = |k: &str| t.get(k).and_then(|v| v.as_str()).map(str::to_string);
-            let (Some(name), Some(version)) = (s("name"), s("version")) else {
-                return Err("a [[package]] without a name or version".into());
-            };
-            let dependencies = t.get("dependencies").and_then(|d| d.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
-            packages.push(LockPackage { checksum: s("checksum"), source: s("source"), name, version, dependencies });
-        }
+    for t in root_package.into_iter().chain(list.into_iter().flatten()) {
+        let s = |k: &str| t.get(k).and_then(|v| v.as_str()).map(str::to_string);
+        let (Some(name), Some(version)) = (s("name"), s("version")) else {
+            return Err("a lockfile package without a name or version".into());
+        };
+        let dependencies = t.get("dependencies").and_then(|d| d.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        packages.push(LockPackage { checksum: s("checksum"), source: s("source"), name, version, dependencies });
     }
     // v1: `"checksum NAME VERSION (SOURCE)" = "HASH"`.
     if let Some(meta) = metadata {
@@ -181,6 +182,7 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, String> {
     }
     let version = match explicit {
         Some(v) => v as u32,
+        None if root_package.is_some() => 1,
         None if metadata.is_some_and(|m| m.iter().any(|(k, _)| k.starts_with("checksum "))) => 1,
         None if packages.iter().any(|p| p.dependencies.iter().any(|d| d.contains(" ("))) => 1,
         None => 2,
@@ -1337,6 +1339,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 [metadata]
 "checksum libc 0.2.40 (registry+https://github.com/rust-lang/crates.io-index)" = "6fd41f331ac7c5b8ac259b8bf82c75c0fb2e469bbf37d2becbba9a6a2221965b"
 "#;
+
+    #[test]
+    fn legacy_root_packages_keep_their_dependencies() {
+        let text = LOCK_V1.replacen("[[package]]", "[root]", 1);
+        let lock = parse_lockfile(&text).unwrap();
+        assert_eq!(lock.packages[0].name, "app");
+        assert_eq!(lock.edges()[0], [1]);
+        assert_eq!(lock.path_to_root(1, &lock.edges()), [1, 0]);
+
+        let root_only = parse_lockfile("[root]\nname = 'app'\nversion = '0.1.0'").unwrap();
+        assert_eq!(root_only.version, 1);
+        assert_eq!(root_only.packages.len(), 1);
+    }
 
     #[test]
     fn parses_lockfiles_of_every_version() {
