@@ -34,7 +34,9 @@ use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mono::{MonoItem, Visibility};
 use rustc_middle::ty::TyCtxt;
 use rustc_session::config::{OptLevel, OutputType};
-use rustc_session::{BorrowedIncrCompSession, Session};
+#[cfg(forge_rustc_1_102)]
+use rustc_session::BorrowedIncrCompSession;
+use rustc_session::Session;
 use rustc_span::Symbol;
 
 use crate::base::ModuleCx;
@@ -120,8 +122,28 @@ static LOWERED: std::sync::Mutex<Option<FxHashMap<Symbol, ForgeModule>>> = std::
 /// lowered); `FORGE_NO_LOWER_AHEAD=1` turns it off.
 pub(crate) fn lower_ahead(tcx: TyCtxt<'_>) {
     use rustc_data_structures::sync::{IntoDynSyncSend, par_map};
-    use rustc_session::config::JobsMode;
-    let JobsMode::Parallel(threads) = tcx.sess.opts.jobs.frontend else { return };
+    #[cfg(forge_rustc_1_102)]
+    let threads = {
+        use rustc_session::config::JobsMode;
+        let JobsMode::Parallel(threads) = tcx.sess.opts.jobs.frontend else { return };
+        threads.get()
+    };
+    #[cfg(not(forge_rustc_1_102))]
+    let threads = {
+        if !rustc_data_structures::sync::is_dyn_thread_safe() {
+            return;
+        }
+        let parsed = tcx.sess.opts.unstable_opts.threads.as_deref().and_then(|s| s.parse::<usize>().ok());
+        let threads = match parsed {
+            Some(0) => std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+            Some(n) => n,
+            None => 1,
+        };
+        if threads <= 1 {
+            return;
+        }
+        threads
+    };
     if crate::env_flag("FORGE_NO_LOWER_AHEAD")
         || tcx.sess.opts.optimize == OptLevel::No
         || !crate_wide_opt(tcx.sess.opts.incremental.is_some())
@@ -133,7 +155,7 @@ pub(crate) fn lower_ahead(tcx: TyCtxt<'_>) {
     }
     let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
     // rustc lowers that many in parallel itself.
-    if cgus.len() <= threads.get() {
+    if cgus.len() <= threads {
         return;
     }
     let t0 = Instant::now();
@@ -1192,13 +1214,38 @@ impl ExtraBackendMethods for ForgeDriver {
     }
 }
 
+fn run_thin_lto_impl(
+    prof: &SelfProfilerRef,
+    dcx: rustc_errors::DiagCtxtHandle<'_>,
+    modules: Vec<ThinLtoInput<ForgeDriver>>,
+) -> (Vec<ThinModule<ForgeDriver>>, Vec<WorkProduct>) {
+    let _timer = prof.generic_activity("forge_link_cgus");
+    let inputs = modules.into_iter().map(|input| {
+        let ThinLtoInput::Red { name, buffer: SerializedModule::Local(buf) } = input else {
+            dcx.fatal("rustc_codegen_forge: cached LTO modules are not supported");
+        };
+        (name, buf.0.into_inner().unwrap().expect("module taken twice"))
+    }).collect();
+    let (name, fm) = link_cgus(dcx, inputs);
+    let merged = ForgeBuffer(std::sync::Mutex::new(Some(fm)));
+    let name = std::ffi::CString::new(name).unwrap();
+    let shared = Arc::new(ThinShared { data: (), modules: vec![SerializedModule::Local(merged)], module_names: vec![name] });
+    (vec![ThinModule { shared, idx: 0 }], vec![])
+}
+
 impl WriteBackendMethods for ForgeDriver {
     type Module = ForgeModule;
     type ModuleBuffer = ForgeBuffer;
     type TargetMachine = ();
     type ThinData = ();
 
+    #[cfg(forge_rustc_1_102)]
     fn target_machine_factory(&self, _sess: &Session) -> TargetMachineFactoryFn<Self> {
+        Arc::new(|_, _| ())
+    }
+
+    #[cfg(not(forge_rustc_1_102))]
+    fn target_machine_factory(&self, _sess: &Session, _opt_level: OptLevel) -> TargetMachineFactoryFn<Self> {
         Arc::new(|_, _| ())
     }
 
@@ -1227,6 +1274,7 @@ impl WriteBackendMethods for ForgeDriver {
             .unwrap_or_else(|err| dcx.fatal(err))
     }
 
+    #[cfg(forge_rustc_1_102)]
     fn run_thin_lto(
         _cgcx: &CodegenContext,
         prof: &SelfProfilerRef,
@@ -1236,18 +1284,19 @@ impl WriteBackendMethods for ForgeDriver {
         _each_linked_rlib_for_lto: &[PathBuf],
         modules: Vec<ThinLtoInput<Self>>,
     ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>) {
-        let _timer = prof.generic_activity("forge_link_cgus");
-        let inputs = modules.into_iter().map(|input| {
-            let ThinLtoInput::Red { name, buffer: SerializedModule::Local(buf) } = input else {
-                dcx.fatal("rustc_codegen_forge: cached LTO modules are not supported");
-            };
-            (name, buf.0.into_inner().unwrap().expect("module taken twice"))
-        }).collect();
-        let (name, fm) = link_cgus(dcx, inputs);
-        let merged = ForgeBuffer(std::sync::Mutex::new(Some(fm)));
-        let name = std::ffi::CString::new(name).unwrap();
-        let shared = Arc::new(ThinShared { data: (), modules: vec![SerializedModule::Local(merged)], module_names: vec![name] });
-        (vec![ThinModule { shared, idx: 0 }], vec![])
+        run_thin_lto_impl(prof, dcx, modules)
+    }
+
+    #[cfg(not(forge_rustc_1_102))]
+    fn run_thin_lto(
+        _cgcx: &CodegenContext,
+        prof: &SelfProfilerRef,
+        dcx: rustc_errors::DiagCtxtHandle<'_>,
+        _exported_symbols_for_lto: &[String],
+        _each_linked_rlib_for_lto: &[PathBuf],
+        modules: Vec<ThinLtoInput<Self>>,
+    ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>) {
+        run_thin_lto_impl(prof, dcx, modules)
     }
 
     fn optimize(

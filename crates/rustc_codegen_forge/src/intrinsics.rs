@@ -118,7 +118,15 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
     }
 
     match intrinsic {
+        #[cfg(forge_rustc_1_102)]
         sym::abort_immediate => {
+            let b = fx.bcx.current_block().unwrap();
+            fx.bcx.set_cold(b);
+            fx.bcx.trap(2);
+            return Ok(());
+        }
+        #[cfg(not(forge_rustc_1_102))]
+        sym::abort | sym::immediate_abort => {
             let b = fx.bcx.current_block().unwrap();
             fx.bcx.set_cold(b);
             fx.bcx.trap(2);
@@ -952,9 +960,16 @@ fn codegen_float_intrinsic<'tcx>(
     })
 }
 
+#[cfg(forge_rustc_1_102)]
+type GenericArgs<'tcx> = ty::GenericArgs<'tcx>;
+#[cfg(not(forge_rustc_1_102))]
+type GenericArgs<'tcx> = ty::GenericArgsRef<'tcx>;
+
 /// The ordering an atomic intrinsic is instantiated with: its const generic
 /// argument `idx`, a `core::intrinsics::AtomicOrdering`.
-fn atomic_order<'tcx>(args: ty::GenericArgs<'tcx>, idx: usize) -> AtomicOrdering {
+fn atomic_order<'tcx>(args: GenericArgs<'tcx>, idx: usize) -> AtomicOrdering {
+    #[cfg(not(forge_rustc_1_102))]
+    use rustc_middle::ty::consts::ConstExt;
     let discr = args.const_at(idx).to_value().to_branch()[0].to_leaf();
     match discr.to_atomic_ordering() {
         ty::AtomicOrdering::Relaxed => AtomicOrdering::Relaxed,

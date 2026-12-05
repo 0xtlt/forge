@@ -43,6 +43,19 @@ mod sse2 {
             let unsigned: [u16; 8] = std::mem::transmute(_mm_mulhi_epu16(x, y));
             let signed: [i16; 8] = std::mem::transmute(_mm_mulhi_epi16(x, y));
             check_packed(&a[..16], &mask[..16], &shuffled, &unsigned, &signed);
+            let sign: [i8; 16] = std::mem::transmute(_mm_sign_epi8(x, y));
+            check_sign(&a[..16], &mask[..16], &sign);
+            let avg: [u8; 16] = std::mem::transmute(_mm_avg_epu8(x, y));
+            assert_eq!(avg, std::array::from_fn(|i| ((u16::from(a[i]) + u16::from(mask[i]) + 1) >> 1) as u8));
+            let loaded: [u8; 16] = std::mem::transmute(_mm_lddqu_si128(a.as_ptr().add(1).cast()));
+            assert_eq!(loaded[..], a[1..17]);
+        }
+    }
+
+    fn check_sign(a: &[u8], mask: &[u8], sign: &[i8]) {
+        for i in 0..sign.len() {
+            let (x, y) = (a[i] as i8, mask[i] as i8);
+            assert_eq!(sign[i], if y < 0 { x.wrapping_neg() } else if y == 0 { 0 } else { x });
         }
     }
 
@@ -63,6 +76,12 @@ mod sse2 {
             let expected = a.iter().enumerate().fold(0, |m, (i, b)| m | (u32::from(b >> 7) << i));
             assert_eq!(bits, expected);
             assert_eq!(_mm256_movemask_epi8(_mm256_cmpeq_epi64(x, x)), -1);
+            let sign: [i8; 32] = std::mem::transmute(_mm256_sign_epi8(x, y));
+            check_sign(a, mask, &sign);
+            let avg: [u8; 32] = std::mem::transmute(_mm256_avg_epu8(x, y));
+            assert_eq!(avg, std::array::from_fn(|i| ((u16::from(a[i]) + u16::from(mask[i]) + 1) >> 1) as u8));
+            let loaded: [u8; 32] = std::mem::transmute(_mm256_lddqu_si256(a.as_ptr().cast()));
+            assert_eq!(loaded, *a);
         }
     }
 

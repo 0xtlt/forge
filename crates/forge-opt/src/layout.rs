@@ -1104,9 +1104,9 @@ block14:
         assert!(layout(&mut f, None));
         check_order(&f, blocks[0], &blocks);
         verify_function(&f, None).unwrap();
-        for (i, chunk) in f.emit_order.chunks_exact(5).enumerate() {
+        for (i, chunk) in f.emit_order.as_chunks::<5>().0.iter().enumerate() {
             let j = i * 5;
-            assert_eq!(chunk, [blocks[j], blocks[j + 1], blocks[j + 3], blocks[j + 2], blocks[j + 4]]);
+            assert_eq!(*chunk, [blocks[j], blocks[j + 1], blocks[j + 3], blocks[j + 2], blocks[j + 4]]);
         }
     }
 }

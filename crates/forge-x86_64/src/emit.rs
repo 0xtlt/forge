@@ -150,7 +150,7 @@ impl ValueTables {
             self.bytes.extend_from_slice(&v.to_le_bytes()[..width]);
         }
         let (old, new) = self.bytes.split_at(start);
-        let same = self.arrays.iter().find(|&&(o, n)| o as usize % width == 0 && &old[o as usize..(o + n) as usize] == new);
+        let same = self.arrays.iter().find(|&&(o, n)| (o as usize).is_multiple_of(width) && &old[o as usize..(o + n) as usize] == new);
         let offset = if let Some(&(o, _)) = same {
             self.bytes.truncate(end);
             o
@@ -707,6 +707,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::VExtr { .. }
         | MInst::GprToXmm { .. }
         | MInst::XmmToGpr { .. }
+        | MInst::CvtFToSi { .. }
         | MInst::StackAddr { .. }
         | MInst::LoadTable { .. }
         | MInst::SymbolAddr { .. } => true,
@@ -733,7 +734,7 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
         MInst::AluImm { op: AluOp::And, sz: Sz::L | Sz::Q, rd, imm, .. } if imm >= 0 => (rd, 32 - imm.leading_zeros()),
         MInst::Alu { sz: Sz::L, rd, .. } | MInst::AluImm { sz: Sz::L, rd, .. } | MInst::AluMem { sz: Sz::L, rd, .. }
         | MInst::ImulMemImm { sz: Sz::L, rd, .. } | MInst::Un { sz: Sz::L, rd, .. } | MInst::Lea { sz: Sz::L, rd, .. } | MInst::Ext { to: Sz::L, rd, .. }
-        | MInst::XmmToGpr { sz: Sz::L, rd, .. } | MInst::VMovmsk { rd, .. } => (rd, 32),
+        | MInst::XmmToGpr { sz: Sz::L, rd, .. } | MInst::CvtFToSi { isz: Sz::L, rd, .. } | MInst::VMovmsk { rd, .. } => (rd, 32),
         MInst::ShiftImm { sz: Sz::L, rd, amt, .. } if amt & 31 != 0 => (rd, 32),
         _ => return None,
     };
@@ -3051,6 +3052,7 @@ impl Emitter<'_> {
                 self.bind8(done);
             }
             MInst::FToInt { signed, isz, fsz, rd, rn } => self.f_to_int(signed, isz, fsz, h(rd), h(rn)),
+            MInst::CvtFToSi { truncate, isz, fsz, rd, rn } => self.cvtf2si(truncate, isz, fsz, h(rd), h(rn)),
             MInst::GprToXmm { sz, rd, rn } => enc::rr(self.code, 0x66, sz == Sz::Q, 0x0F6E, h(rd), h(rn), 0),
             MInst::XmmToGpr { sz, rd, rn } => enc::rr(self.code, 0x66, sz == Sz::Q, 0x0F7E, h(rn), h(rd), 0),
 
@@ -3421,9 +3423,14 @@ impl Emitter<'_> {
     fn cvtsi2f(&mut self, isz: Sz, fsz: FSz, d: u8, n: u8) {
         enc::rr(self.code, if fsz == FSz::S { 0xF3 } else { 0xF2 }, isz == Sz::Q, 0x0F2A, d, n, 0);
     }
+    /// cvt{,t}ss2si / cvt{,t}sd2si
+    fn cvtf2si(&mut self, truncate: bool, isz: Sz, fsz: FSz, d: u8, n: u8) {
+        let opc = if truncate { 0x0F2C } else { 0x0F2D };
+        enc::rr(self.code, if fsz == FSz::S { 0xF3 } else { 0xF2 }, isz == Sz::Q, opc, d, n, 0);
+    }
     /// cvttss2si / cvttsd2si
     fn cvttf2si(&mut self, isz: Sz, fsz: FSz, d: u8, n: u8) {
-        enc::rr(self.code, if fsz == FSz::S { 0xF3 } else { 0xF2 }, isz == Sz::Q, 0x0F2C, d, n, 0);
+        self.cvtf2si(true, isz, fsz, d, n);
     }
     fn lock_cmpxchg(&mut self, sz: Sz, m: Mem, r: u8) {
         self.b(0xF0);

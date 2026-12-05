@@ -84,6 +84,18 @@ pub(crate) fn is_win64(target: &rustc_target::spec::Target) -> bool {
     target.arch == Arch::X86_64 && target.is_like_windows
 }
 
+#[inline]
+pub(crate) fn layout_align(layout: rustc_middle::ty::layout::TyAndLayout<'_>) -> rustc_abi::Align {
+    #[cfg(forge_rustc_1_102)]
+    {
+        layout.align
+    }
+    #[cfg(not(forge_rustc_1_102))]
+    {
+        *layout.align
+    }
+}
+
 impl CodegenBackend for ForgeCodegenBackend {
     fn name(&self) -> &'static str {
         "forge"

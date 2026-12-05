@@ -9,7 +9,7 @@
 //! untouched.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 #[cfg(unix)]
@@ -457,6 +457,10 @@ pub(crate) enum Source {
     Argument,
     /// `RUSTUP_TOOLCHAIN`.
     Env,
+    /// The project's `rust-toolchain.toml` / `rust-toolchain`.
+    Project,
+    /// rustup's default toolchain (`settings.toml`).
+    Default,
     /// The one `forge setup` recorded in the plugin's marker.
     Marker,
     /// The installed one the plugin links against.
@@ -511,15 +515,23 @@ impl Toolchain {
     }
 
     /// The name that will still mean this rustc after a `rustup update`:
-    /// `nightly` is named by the date of its channel manifest.
+    /// `nightly` is named by the date of its channel manifest, `stable` by
+    /// its release version.
     fn pinned_name(&self) -> Option<String> {
         let name = self.name()?;
-        if name != "nightly" {
-            return Some(name);
+        if name == "nightly" {
+            let manifest = fs::read_to_string(self.sysroot().join("lib/rustlib/multirust-channel-manifest.toml")).unwrap_or_default();
+            let date = manifest.lines().take(10).find_map(|l| l.strip_prefix("date = \"")?.strip_suffix('"'));
+            return Some(date.map_or(name, |date| format!("nightly-{date}")));
         }
-        let manifest = fs::read_to_string(self.sysroot().join("lib/rustlib/multirust-channel-manifest.toml")).unwrap_or_default();
-        let date = manifest.lines().take(10).find_map(|l| l.strip_prefix("date = \"")?.strip_suffix('"'));
-        Some(date.map_or(name, |date| format!("nightly-{date}")))
+        if name == "stable" {
+            return Some(self.release().map_or(name, str::to_owned));
+        }
+        Some(name)
+    }
+
+    pub(crate) fn release(&self) -> Option<&str> {
+        self.version.lines().find_map(|l| l.strip_prefix("release: ")).map(str::trim).filter(|r| !r.is_empty())
     }
 
     /// Whether this is the rustc whose internals (`rustc_driver-<hash>`) a
@@ -646,38 +658,71 @@ fn tool_version(tool: &Path, name: &str, valid: fn(&str) -> bool) -> Option<Stri
     Some(v)
 }
 
-/// The toolchain to build with: `+name` if given, else the one the plugin
-/// was installed for, else nightly (the plugin needs it), else whatever
-/// rustup would pick here.
+/// The toolchain file rustup would obey in `dir`, and what it asks for.
+pub(crate) fn project_toolchain(dir: &Path) -> Option<(PathBuf, String)> {
+    dir.ancestors().flat_map(|d| [d.join("rust-toolchain"), d.join("rust-toolchain.toml")]).find_map(|file| {
+        let text = fs::read_to_string(&file).ok()?;
+        let channel = match toml_edit::Document::parse(text.as_str()) {
+            Ok(doc) => {
+                let get = |key| doc.get("toolchain").and_then(|t| t.get(key)).and_then(|v| v.as_str()).map(str::to_owned);
+                get("channel").or_else(|| get("path"))?
+            }
+            // The old format: just the name.
+            Err(_) => text.lines().next()?.trim().to_owned(),
+        };
+        Some((file, channel))
+    })
+}
+
+fn rustup_default_toolchain(rustup_home: &Path) -> Option<String> {
+    let text = fs::read_to_string(rustup_home.join("settings.toml")).ok()?;
+    let doc = toml_edit::Document::parse(text.as_str()).ok()?;
+    doc.get("default_toolchain")?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// The toolchain to build with: `+name` if given, else the active project's
+/// or rustup default's when a plugin matches it, else the one a plugin was
+/// installed for, else nightly, else whatever rustup picks here.
 pub(crate) fn find_toolchain(explicit: Option<&str>) -> Result<Toolchain, String> {
-    find_toolchain_for(explicit, find_plugin().as_deref())
+    let plugins = find_plugins();
+    let project = std::env::current_dir().ok().and_then(|dir| project_toolchain(&dir)).map(|(_, ch)| ch);
+    find_toolchain_for(explicit, &plugins, project.as_deref())
 }
 
 pub(crate) fn rustup_home() -> PathBuf {
     std::env::var_os("RUSTUP_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".rustup"))
 }
 
-fn toolchain_from_env() -> Option<String> {
-    std::env::var("RUSTUP_TOOLCHAIN").ok().filter(|name| name.contains("nightly"))
+fn toolchain_from_env(rustup_home: &Path, plugins: &[PathBuf]) -> Option<String> {
+    let name = std::env::var("RUSTUP_TOOLCHAIN").ok().filter(|name| !name.is_empty())?;
+    if name.contains("nightly") {
+        return Some(name);
+    }
+    let tc = toolchain_dirs(rustup_home, &name).iter().find_map(|dir| Toolchain::in_dir(dir, Source::Env))?;
+    plugins.iter().any(|p| plugin_mismatch(p, &tc).is_none()).then_some(name)
 }
 
 /// Whether the environment names the toolchain, which may not work.
 pub(crate) fn toolchain_chosen() -> bool {
-    std::env::var_os("FORGE_CARGO").is_some() || toolchain_from_env().is_some()
+    std::env::var_os("FORGE_CARGO").is_some() || toolchain_from_env(&rustup_home(), &find_plugins()).is_some()
 }
 
-fn find_toolchain_for(explicit: Option<&str>, plugin: Option<&Path>) -> Result<Toolchain, String> {
+pub(crate) fn toolchain_installed(rustup_home: &Path, name: &str) -> bool {
+    toolchain_dirs(rustup_home, name).iter().any(|dir| Toolchain::in_dir(dir, Source::Marker).is_some())
+}
+
+fn find_toolchain_for(explicit: Option<&str>, plugins: &[PathBuf], project_channel: Option<&str>) -> Result<Toolchain, String> {
     if let Some(cargo) = std::env::var_os("FORGE_CARGO").map(PathBuf::from) {
         let rustc = std::env::var_os("FORGE_RUSTC").map(PathBuf::from).unwrap_or_else(|| cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX)));
         return Toolchain::new(cargo, rustc, Source::ForgeCargo).ok_or_else(|| "FORGE_CARGO / FORGE_RUSTC do not point to a working toolchain".to_string());
     }
+    let home = rustup_home();
     // Like rustup itself, an explicit `+toolchain` wins, then RUSTUP_TOOLCHAIN.
     // Without this, a newer `nightly-<host>` directory installed next to a
     // pinned nightly would silently replace the rustc the plugin was built for.
-    // The plugin needs a nightly, so a stable selection keeps the default.
-    let from_env = toolchain_from_env();
+    let from_env = toolchain_from_env(&home, plugins);
     let selected = explicit.map(|n| (n, Source::Argument)).or(from_env.as_deref().map(|n| (n, Source::Env)));
-    find_rustup_toolchain(&rustup_home(), selected, plugin)
+    find_rustup_toolchain(&home, selected, plugins, project_channel)
 }
 
 /// The directories rustup's toolchain `name` can have.
@@ -695,7 +740,7 @@ pub(crate) fn missing_tool(rustup_home: &Path, name: &str) -> Option<&'static st
     (!cargo_works(&tool_in(&dir, "cargo"))).then_some("cargo")
 }
 
-fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, plugin: Option<&Path>) -> Result<Toolchain, String> {
+fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, plugins: &[PathBuf], project_channel: Option<&str>) -> Result<Toolchain, String> {
     let direct = |name: &str, source: Source| toolchain_dirs(rustup_home, name).iter().find_map(|dir| Toolchain::in_dir(dir, source));
     let via_rustup = |name: Option<&str>, source: Source| {
         let which = |tool: &str| {
@@ -715,21 +760,55 @@ fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, p
             None => format!("toolchain `{name}` not found"),
         });
     }
-    // Only if it is installed (no rustup, which would install it): the
-    // plugin's rustc stays there when `rustup update` replaces `nightly`.
-    let pinned = plugin.and_then(Marker::read).and_then(|m| m.toolchain);
-    if let Some(tc) = pinned.and_then(|name| direct(&name, Source::Marker)) {
-        return Ok(tc);
-    }
-    let tc = direct("nightly", Source::Nightly).or_else(|| via_rustup(None, Source::Rustup));
-    // A plugin without such a marker, or whose toolchain has another name now.
-    if let Some(plugin) = plugin
-        && tc.as_ref().is_none_or(|tc| plugin_mismatch(plugin, tc).is_some())
-        && let Some(tc) = plugin_driver(plugin).and_then(|driver| toolchain_with_driver(rustup_home, &driver))
+    let matching_plugin = |tc: &Toolchain| plugins.iter().find(|p| plugin_mismatch(p, tc).is_none());
+    // Project `rust-toolchain.toml` / `rust-toolchain` when one of our plugins
+    // matches it (e.g. a nightly-2026-11-13 project when both stable and
+    // nightly plugins are installed).
+    if let Some(channel) = project_channel
+        && let Some(tc) = direct(channel, Source::Project)
+        && matching_plugin(&tc).is_some()
     {
         return Ok(tc);
     }
-    tc.ok_or_else(|| "no Rust toolchain found (is rustup installed?)".to_string())
+    // Rustup's default toolchain when one of our plugins matches it. If the
+    // default is floating (`stable`/`nightly`) and the matching plugin's
+    // pinned toolchain is also installed, prefer the pinned one so a
+    // concurrent `rustup update` cannot shift it.
+    if let Some(default) = rustup_default_toolchain(rustup_home)
+        && let Some(tc) = direct(&default, Source::Default)
+        && let Some(plugin) = matching_plugin(&tc)
+    {
+        let floating = matches!(tc.name().as_deref(), Some("stable" | "nightly" | "beta"));
+        if floating
+            && let Some(marker) = Marker::read(plugin)
+            && marker.built_for(&tc)
+            && let Some(pinned) = marker.toolchain.as_deref()
+            && !matches!(pinned, "stable" | "nightly" | "beta")
+            && let Some(pinned_tc) = direct(pinned, Source::Marker)
+        {
+            return Ok(pinned_tc);
+        }
+        return Ok(tc);
+    }
+    // Only if it is installed (no rustup, which would install it): the
+    // plugin's rustc stays there when `rustup update` replaces `nightly`/`stable`.
+    for plugin in plugins {
+        let pinned = Marker::read(plugin).and_then(|m| m.toolchain);
+        if let Some(tc) = pinned.and_then(|name| direct(&name, Source::Marker)) {
+            return Ok(tc);
+        }
+    }
+    let tc = direct("nightly", Source::Nightly).or_else(|| via_rustup(None, Source::Rustup));
+    // A plugin without such a marker, or whose toolchain has another name now.
+    if !plugins.is_empty() && tc.as_ref().is_none_or(|tc| matching_plugin(tc).is_none()) {
+        for plugin in plugins {
+            if let Some(tc) = plugin_driver(plugin).and_then(|driver| toolchain_with_driver(rustup_home, &driver)) {
+                return Ok(tc);
+            }
+        }
+    }
+    tc.or_else(|| direct("stable", Source::Default))
+        .ok_or_else(|| "no Rust toolchain found (is rustup installed?)".to_string())
 }
 
 /// The installed toolchain that has `driver`, under the name that lasts.
@@ -738,7 +817,8 @@ fn toolchain_with_driver(rustup_home: &Path, driver: &str) -> Option<Toolchain> 
     dirs.retain(|dir| has_driver(dir, driver));
     dirs.sort_by_key(|dir| {
         let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        (!name.starts_with("nightly-2"), name)
+        let pinned = name.starts_with("nightly-2") || name.as_bytes().first().is_some_and(u8::is_ascii_digit);
+        (!pinned, name)
     });
     dirs.iter().find_map(|dir| Toolchain::in_dir(dir, Source::Plugin))
 }
@@ -892,23 +972,24 @@ fn compute_plugin_digest(data: &[u8]) -> String {
     }
 }
 
+type PluginInfoMap = HashMap<String, (Option<String>, String)>;
+
 /// Returns `(rustc_driver_name, backend_digest)` for `plugin`, reading the
 /// ~10 MB shared library at most once on a miss and zero times when the
-/// plugin is settled and matches `$FORGE_HOME/cache/plugin-meta-v1`.
+/// plugin is settled and matches `$FORGE_HOME/cache/plugin-meta-v1-*`.
 fn plugin_info(plugin: &Path) -> std::io::Result<(Option<String>, String)> {
-    static CACHE: Mutex<Option<(String, Option<String>, String)>> = Mutex::new(None);
+    static CACHE: Mutex<Option<PluginInfoMap>> = Mutex::new(None);
     let started = SystemTime::now();
     let canon = plugin.canonicalize().unwrap_or_else(|_| plugin.to_path_buf());
     let md = fs::metadata(&canon)?;
     let settled = store::settled(&md, started);
     let meta_key = if settled { plugin_meta_key(&canon, &md) } else { None };
+    let cache_file = |key: &str| store::forge_home().join("cache").join(format!("plugin-meta-v1-{}", &key[..24.min(key.len())]));
     if let Some(ref key) = meta_key {
-        if let Some((k, driver, digest)) = CACHE.lock().unwrap().as_ref()
-            && k == key
-        {
-            return Ok((driver.clone(), digest.clone()));
+        if let Some(entry) = CACHE.lock().unwrap().as_ref().and_then(|m| m.get(key)).cloned() {
+            return Ok(entry);
         }
-        let cache_path = store::forge_home().join("cache").join("plugin-meta-v1");
+        let cache_path = cache_file(key);
         if let Ok(text) = fs::read_to_string(&cache_path)
             && let Some(rest) = text.trim_end_matches('\n').strip_prefix("v1\t")
         {
@@ -920,7 +1001,7 @@ fn plugin_info(plugin: &Path) -> std::io::Result<(Option<String>, String)> {
             {
                 let driver = (!driver.is_empty()).then(|| driver.to_string());
                 let digest = digest.to_string();
-                *CACHE.lock().unwrap() = Some((key.clone(), driver.clone(), digest.clone()));
+                CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.clone(), (driver.clone(), digest.clone()));
                 return Ok((driver, digest));
             }
         }
@@ -931,8 +1012,8 @@ fn plugin_info(plugin: &Path) -> std::io::Result<(Option<String>, String)> {
     if let Some(key) = meta_key
         && fs::metadata(&canon).ok().and_then(|now| plugin_meta_key(&canon, &now)).as_deref() == Some(key.as_str())
     {
-        *CACHE.lock().unwrap() = Some((key.clone(), driver.clone(), digest.clone()));
-        let cache_path = store::forge_home().join("cache").join("plugin-meta-v1");
+        CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.clone(), (driver.clone(), digest.clone()));
+        let cache_path = cache_file(&key);
         let driver_str = driver.as_deref().unwrap_or("");
         if !driver_str.contains(['\t', '\n', '\r']) {
             let _ = crate::wrapper::write_artifact_record(&cache_path, &format!("v1\t{key}\t{digest}\t{driver_str}\n"));
@@ -969,20 +1050,65 @@ pub(crate) fn plugin_links_to(plugin: &Path, tc: &Toolchain) -> Option<bool> {
     plugin_driver(plugin).map(|driver| tc.has_driver(&driver))
 }
 
-/// The Forge plugin: `FORGE_BACKEND`, next to the `forge` binary, or where
-/// `forge setup` put it. An explicit `FORGE_HOME` names the installation to
-/// use: only its plugin counts, not one a build left next to the binary.
-pub(crate) fn find_plugin() -> Option<PathBuf> {
+/// All Forge plugins in `$FORGE_HOME/backend`: the top-level plugin plus any
+/// per-toolchain subdirectories (`backend/<toolchain>/<PLUGIN>`), in
+/// deterministic order.
+fn installed_plugins(backend_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let top = backend_dir.join(PLUGIN);
+    if top.is_file() {
+        out.push(top);
+    }
+    if let Ok(rd) = fs::read_dir(backend_dir) {
+        let mut subdirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        subdirs.sort();
+        for dir in subdirs {
+            let candidate = dir.join(PLUGIN);
+            if candidate.is_file() {
+                out.push(candidate);
+            }
+        }
+    }
+    out
+}
+
+/// Every discovered Forge plugin, in priority order: `FORGE_BACKEND` alone if
+/// set, otherwise installed plugins under `$FORGE_HOME/backend/` and any
+/// plugin built next to the `forge` binary. An explicit `FORGE_HOME` prefers
+/// its installed plugins over a sibling next to `forge`.
+pub(crate) fn find_plugins() -> Vec<PathBuf> {
     if let Some(p) = std::env::var_os("FORGE_BACKEND").map(PathBuf::from) {
-        return p.is_file().then_some(p);
+        return p.is_file().then_some(p).into_iter().collect();
     }
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).and_then(|e| e.parent().map(Path::to_path_buf));
-    let sibling = exe_dir.map(|d| d.join(PLUGIN));
-    let installed = Some(store::forge_home().join("backend").join(PLUGIN));
-    // An explicit FORGE_HOME prefers its installed backend, but still falls
-    // back to the plugin built next to forge (setup and dev builds need it).
-    let candidates = if std::env::var_os("FORGE_HOME").is_some() { [installed, sibling] } else { [sibling, installed] };
-    candidates.into_iter().flatten().find(|p| p.is_file())
+    let sibling = exe_dir.map(|d| d.join(PLUGIN)).filter(|p| p.is_file());
+    let installed = installed_plugins(&store::forge_home().join("backend"));
+    let mut all = Vec::with_capacity(installed.len() + usize::from(sibling.is_some()));
+    if std::env::var_os("FORGE_HOME").is_some() {
+        all.extend(installed);
+        all.extend(sibling);
+    } else {
+        all.extend(sibling);
+        all.extend(installed);
+    }
+    let mut seen = HashSet::new();
+    all.retain(|p| seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone())));
+    all
+}
+
+/// The best Forge plugin for `tc`: one whose marker and `rustc_driver-<hash>`
+/// match `tc`, falling back to the primary installed plugin so callers can
+/// report a clear mismatch.
+pub(crate) fn find_plugin_for(tc: &Toolchain) -> Option<PathBuf> {
+    let plugins = find_plugins();
+    let matching: Vec<&PathBuf> = plugins.iter().filter(|p| plugin_mismatch(p, tc).is_none()).collect();
+    if let Some(&with_marker) = matching.iter().find(|p| Marker::read(p).is_some()) {
+        return Some(with_marker.clone());
+    }
+    if let Some(&matched) = matching.first() {
+        return Some(matched.clone());
+    }
+    plugins.into_iter().next()
 }
 
 pub(crate) fn allow_untrusted_plugin() -> bool {
@@ -1447,7 +1573,7 @@ fn query_config(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace, key: &st
     let start = start.as_deref();
     let mut query = Command::new(&tc.cargo);
     query.current_dir(start.unwrap_or(Path::new("/"))).env("CARGO_HOME", cargo_home);
-    if !tc.nightly() {
+    if !tc.nightly() || crate::wrapper::rustc_bootstrap_disabled() {
         query.env("RUSTC_BOOTSTRAP", "1");
     }
     for flag in &opts.unstable {
@@ -1519,14 +1645,14 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathB
     if args.llvm {
         return Err(Llvm::Expected("--llvm".into()));
     }
+    if crate::wrapper::rustc_bootstrap_disabled() {
+        return Err(Llvm::Expected("RUSTC_BOOTSTRAP=-1 disables -Zcodegen-backend".into()));
+    }
     match kind {
         Kind::Codegen | Kind::Tests => {}
         _ => return Err(Llvm::NoCode),
     }
     let toolchain = |why: String| if tc.source.chosen() { Llvm::Expected(why) } else { Llvm::Broken(why) };
-    if !tc.nightly() {
-        return Err(toolchain("the Forge backend needs a nightly toolchain".into()));
-    }
     if let Some(why) = host_mismatch(tc.host()) {
         return Err(toolchain(why));
     }
@@ -1545,7 +1671,7 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathB
     if let Some(t) = targets.iter().find(|t| !crate::wrapper::supported_target(t)) {
         return Err(Llvm::Expected(format!("the Forge backend only targets {} (not {t})", FORGE_TARGETS.join(", "))));
     }
-    let plugin = find_plugin().ok_or_else(|| Llvm::Broken("the Forge plugin is missing".into()))?;
+    let plugin = find_plugin_for(tc).ok_or_else(|| Llvm::Broken("the Forge plugin is missing".into()))?;
     // rustc runs the plugin's code: one that another user could have
     // replaced is not loaded unless the user says so. rustc gets the path
     // that was checked, with no link left in it that could be swapped.
@@ -1575,6 +1701,9 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathB
 /// Opt-in: measured on synbench and realworld, a Forge-built std makes the
 /// binary larger and slower than the toolchain's LLVM-built one today.
 fn build_std_args(parsed: &CargoArgs, tc: &Toolchain, targets: &[String]) -> Result<Vec<String>, String> {
+    if !tc.nightly() {
+        return Err("requires a nightly toolchain".into());
+    }
     if !matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "run" | "r")) {
         return Err("only for `build` and `run`".into());
     }
@@ -1964,6 +2093,9 @@ fn local_rlib_selection(args: &[String], dir: &Path, manifest: Option<&toml_edit
             "-p" | "--package" => packages.push(value()?),
             "--workspace" | "--all" if inline.is_none() => workspace = true,
             _ if arg.starts_with("-j") && arg.len() > 2 && arg[2..].bytes().all(|c| c.is_ascii_digit()) => {}
+            // Short flags with an attached value, as Cargo accepts them.
+            _ if arg.starts_with("-p") && arg.len() > 2 => packages.push(&arg[2..]),
+            _ if arg.starts_with("-F") && arg.len() > 2 => {}
             _ => return None,
         }
     }
@@ -2003,7 +2135,11 @@ fn publishes_rlib(parsed: &CargoArgs, toolchain: &Toolchain, dir: &Path, manifes
     if let Some(publishes) = local_rlib_selection(&parsed.cargo, dir, manifest, |all, names, roots| workspace_rlib_selection(toolchain, dir, &parsed.config_args.overrides, all, names, roots)) {
         return publishes;
     }
-    let graph = Command::new(&toolchain.cargo).env("RUSTC", &toolchain.rustc).args(&parsed.cargo).args(["-Zunstable-options", "--unit-graph"]).output();
+    let mut query = Command::new(&toolchain.cargo);
+    if !toolchain.nightly() {
+        query.env("RUSTC_BOOTSTRAP", "1");
+    }
+    let graph = query.env("RUSTC", &toolchain.rustc).args(&parsed.cargo).args(["-Zunstable-options", "--unit-graph"]).output();
     let roots_publish = || -> Option<bool> {
         let output = graph.ok()?;
         if !output.status.success() {
@@ -2250,6 +2386,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             let hash = backend_digest(&plugin).unwrap_or_default();
             let backend_id = format!("forge:{hash}");
             cmd.env("__FORGE_BACKEND", &plugin).env("__FORGE_BACKEND_ID", &backend_id);
+            if !tc.nightly() {
+                cmd.env("__FORGE_RUSTC_BOOTSTRAP", "1");
+            } else {
+                cmd.env_remove("__FORGE_RUSTC_BOOTSTRAP");
+            }
             // Host code is compiled for the machine that builds: the one
             // the plugin runs on (`choose_backend` checked the toolchain's).
             if host_macros && HOST_MACRO_HOST {
@@ -2266,14 +2407,16 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 match doctest_flags(var("CARGO_ENCODED_RUSTDOCFLAGS").as_deref(), var("RUSTDOCFLAGS").as_deref(), in_config, &plugin.to_string_lossy()) {
                     Some((flags, added_backend)) => {
                         let mut forward_flags = true;
+                        if added_backend && rustdoc.is_file() {
+                            cmd.env("__FORGE_RUSTDOC_BACKEND_FLAG", format!("-Zcodegen-backend={}", plugin.display()));
+                        }
                         if added_backend && (wasm_target || (msvc_target && !parsed.unwind)) {
                             // LLVM doc tests need the native objects even
                             // when some libraries were built with panic=abort.
                             cmd.env("FORGE_LAZY_LIBS", "0");
                             if rustdoc.is_file() && let Ok(exe) = std::env::current_exe() {
                                 cmd.env("RUSTDOC", exe)
-                                    .env("__FORGE_RUSTDOC", &rustdoc)
-                                    .env("__FORGE_RUSTDOC_BACKEND_FLAG", format!("-Zcodegen-backend={}", plugin.display()));
+                                    .env("__FORGE_RUSTDOC", &rustdoc);
                             } else {
                                 note("cannot wrap rustdoc: doc tests are compiled with LLVM");
                                 forward_flags = false;
@@ -2312,7 +2455,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                     broken = true;
                 }
             }
-            cmd.env_remove("__FORGE_BACKEND").env_remove("__FORGE_BACKEND_ID");
+            cmd.env_remove("__FORGE_BACKEND").env_remove("__FORGE_BACKEND_ID").env_remove("__FORGE_RUSTC_BOOTSTRAP");
         }
     }
     if jobs.forward {
@@ -2349,8 +2492,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // only `max` has 4 (see `power.rs`). rustc takes the extra threads from
     // its jobserver, so the machine is not oversubscribed.
     let asked = std::env::var("FORGE_THREADS").is_ok_and(|v| !v.is_empty());
+    let allow_nightly_flags = tc.nightly() && !crate::wrapper::rustc_bootstrap_disabled();
     for (name, threads) in [("__FORGE_THREADS", budget.threads), ("__FORGE_LLVM_THREADS", budget.llvm_threads)] {
-        match frontend_threads(threads, asked, broken).filter(|_| tc.nightly()) {
+        match frontend_threads(threads, asked, broken).filter(|_| allow_nightly_flags) {
             Some(threads) => cmd.env(name, threads.to_string()),
             None => cmd.env_remove(name),
         };
@@ -2735,32 +2879,83 @@ pub fn du_cmd(args: &[String]) -> i32 {
     0
 }
 
-/// `forge setup [--backend PATH]`: installs the plugin (and this binary)
-/// under `~/.forge`, and records the toolchain it was built for.
+fn sanitize_slot(name: &str) -> Option<String> {
+    let valid = !name.is_empty()
+        && !name.starts_with(['-', '.'])
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'));
+    valid.then(|| name.to_owned())
+}
+
+/// Where inside `backend_dir` to install a plugin built for `tc`. Keeps
+/// `$FORGE_HOME/backend/<PLUGIN>` as the primary slot, and places additional
+/// plugins for other toolchains in `$FORGE_HOME/backend/<toolchain>/<PLUGIN>`.
+fn plugin_dest(backend_dir: &Path, source: &Path, tc: &Toolchain) -> PathBuf {
+    if source.starts_with(backend_dir) {
+        return source.to_path_buf();
+    }
+    let top = backend_dir.join(PLUGIN);
+    let top_is_other = top.is_file()
+        && !Marker::read(&top).is_some_and(|m| m.built_for(tc))
+        && plugin_driver(&top).is_some_and(|d| !tc.has_driver(&d));
+    if !top_is_other {
+        return top;
+    }
+    // Reuse an existing per-toolchain slot if one already holds this toolchain.
+    for existing in installed_plugins(backend_dir).into_iter().skip(1) {
+        if plugin_mismatch(&existing, tc).is_none() || Marker::read(&existing).is_some_and(|m| m.built_for(tc)) {
+            return existing;
+        }
+    }
+    let slot = tc
+        .pinned_name()
+        .or_else(|| tc.name())
+        .or_else(|| tc.release().map(str::to_owned))
+        .and_then(|s| sanitize_slot(&s))
+        .unwrap_or_else(|| "extra".to_owned());
+    backend_dir.join(slot).join(PLUGIN)
+}
+
+/// `forge setup [--backend PATH]...`: installs the plugin(s) (and this binary)
+/// under `~/.forge`, and records the toolchain each plugin was built for.
 pub fn setup_cmd(args: &[String]) -> i32 {
-    let explicit = match args {
-        [] => None,
-        [flag, path] if flag == "--backend" => Some(PathBuf::from(path)),
-        _ => {
+    let mut explicit = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--backend" {
+            let Some(path) = it.next() else {
+                eprintln!("usage: forge setup [--backend PATH/{PLUGIN}]");
+                return 2;
+            };
+            explicit.push(PathBuf::from(path));
+        } else if let Some(path) = arg.strip_prefix("--backend=") {
+            explicit.push(PathBuf::from(path));
+        } else {
             eprintln!("usage: forge setup [--backend PATH/{PLUGIN}]");
             return 2;
         }
-    };
-    let Some(plugin) = explicit.or_else(find_plugin) else {
+    }
+    let is_explicit = !explicit.is_empty();
+    let plugins = if is_explicit { explicit } else { find_plugins() };
+    if plugins.is_empty() {
         eprintln!("forge: {PLUGIN} not found. Build it in Forge's checkout with\n  cargo build --release -p rustc_codegen_forge\nand pass --backend <path>.");
         return 1;
-    };
-    let source = match trusted_plugin(&plugin) {
-        Ok(checked) => checked,
-        Err(why) => {
-            if !allow_untrusted_plugin() {
-                eprintln!("forge: {why}: not installing it (set FORGE_ALLOW_UNTRUSTED_BACKEND=1 to install it anyway)");
-                return 1;
+    }
+    // Validate every source plugin up front before touching FORGE_HOME.
+    let mut sources = Vec::with_capacity(plugins.len());
+    for plugin in &plugins {
+        let checked = match trusted_plugin(plugin) {
+            Ok(checked) => checked,
+            Err(why) => {
+                if !allow_untrusted_plugin() {
+                    eprintln!("forge: {why}: not installing it (set FORGE_ALLOW_UNTRUSTED_BACKEND=1 to install it anyway)");
+                    return 1;
+                }
+                eprintln!("forge: warning: {why}; installing it because FORGE_ALLOW_UNTRUSTED_BACKEND is set");
+                plugin.clone()
             }
-            eprintln!("forge: warning: {why}; installing it because FORGE_ALLOW_UNTRUSTED_BACKEND is set");
-            plugin.clone()
-        }
-    };
+        };
+        sources.push((plugin.clone(), checked));
+    }
     // Where it goes must be no one else's to change either: builds load
     // whatever is there. Checked before anything is written, and we write
     // through the resolved trusted directories rather than the raw paths.
@@ -2783,54 +2978,100 @@ pub fn setup_cmd(args: &[String]) -> i32 {
     };
     let Ok(backend_dir) = check_dest(home.join("backend")) else { return 1 };
     let Ok(bin_dir) = check_dest(home.join("bin")) else { return 1 };
-    // What the plugin links against decides: the marker must not name the
-    // toolchain of another rustc, whatever is selected here.
-    let mut tc = find_toolchain_for(None, Some(&plugin));
-    if let Some(driver) = plugin_driver(&plugin)
-        && !tc.as_ref().is_ok_and(|tc| tc.has_driver(&driver))
-    {
-        match toolchain_with_driver(&rustup_home(), &driver) {
-            Some(found) => tc = Ok(found),
-            None => {
-                eprintln!("forge: {} was built for a rustc that is not installed ({driver}). Install its toolchain, or build the plugin again.", plugin.display());
-                return 1;
+
+    let mut resolved = Vec::new();
+    let mut skipped: Vec<(PathBuf, String)> = Vec::new();
+    for (plugin, source) in sources {
+        // What the plugin links against decides: the marker must not name the
+        // toolchain of another rustc, whatever is selected here. When a
+        // rustc_driver hash is present, prefer a pinned rustup toolchain over
+        // a floating `stable`/`nightly` alias with the same driver.
+        let mut tc = find_toolchain_for(None, std::slice::from_ref(&plugin), None);
+        if let Some(driver) = plugin_driver(&plugin) {
+            let matches_driver = tc.as_ref().is_ok_and(|tc| tc.has_driver(&driver));
+            let floating = tc.as_ref().ok().and_then(Toolchain::name).is_some_and(|n| matches!(n.as_str(), "stable" | "nightly" | "beta"));
+            if !matches_driver || floating {
+                match toolchain_with_driver(&rustup_home(), &driver) {
+                    Some(found) => tc = Ok(found),
+                    None if !matches_driver => {
+                        if is_explicit || plugins.len() == 1 {
+                            eprintln!("forge: {} was built for a rustc that is not installed ({driver}). Install its toolchain, or build the plugin again.", plugin.display());
+                            return 1;
+                        }
+                        skipped.push((plugin, driver));
+                        continue;
+                    }
+                    None => {}
+                }
             }
         }
+        let tc = match tc {
+            Ok(tc) => tc,
+            Err(e) => {
+                if is_explicit || plugins.len() == 1 {
+                    eprintln!("forge: {e}");
+                    return 1;
+                }
+                skipped.push((plugin, e));
+                continue;
+            }
+        };
+        resolved.push((source, tc));
     }
-    let tc = match tc {
-        Ok(tc) if tc.nightly() => tc,
-        _ => {
-            eprintln!("forge: the Forge backend needs a nightly toolchain (rustup toolchain install nightly)");
+    if resolved.is_empty() {
+        if let Some((plugin, driver)) = skipped.first() {
+            eprintln!("forge: {} was built for a rustc that is not installed ({driver}). Install its toolchain, or build the plugin again.", plugin.display());
+        } else {
+            eprintln!("forge: no Rust toolchain found (is rustup installed?)");
+        }
+        return 1;
+    }
+
+    let bin = bin_dir.join(format!("forge{}", std::env::consts::EXE_SUFFIX));
+    let mut installed = Vec::with_capacity(resolved.len());
+    for (source, tc) in resolved {
+        let marker = Marker { version: tc.version.clone(), toolchain: tc.pinned_name() };
+        let dest = plugin_dest(&backend_dir, &source, &tc);
+        let step = || -> std::io::Result<()> {
+            if let Some(parent) = dest.parent() {
+                store::create_private_dir_all(parent)?;
+            }
+            install_binary(&source, &dest)?;
+
+            // Replaced in one go: a build that runs now reads one or the other.
+            let tmp = store::temp_sibling(&version_marker(&dest));
+            let written = store::create_private_file(&tmp).and_then(|mut f| std::io::Write::write_all(&mut f, marker.to_text().as_bytes()));
+            if let Err(e) = written.and_then(|()| fs::rename(&tmp, version_marker(&dest))) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+            Ok(())
+        };
+        if let Err(e) = step() {
+            eprintln!("forge: setup failed: {e}");
             return 1;
         }
-    };
-    let marker = Marker { version: tc.version.clone(), toolchain: tc.pinned_name() };
-    let dest = backend_dir.join(PLUGIN);
-    let bin = bin_dir.join(format!("forge{}", std::env::consts::EXE_SUFFIX));
-    let step = || -> std::io::Result<()> {
-        store::create_private_dir_all(&backend_dir)?;
+        installed.push((dest, tc, marker));
+    }
+    let bin_step = || -> std::io::Result<()> {
         store::create_private_dir_all(&bin_dir)?;
-        install_binary(&source, &dest)?;
-
-        // Replaced in one go: a build that runs now reads one or the other.
-        let tmp = store::temp_sibling(&version_marker(&dest));
-        let written = store::create_private_file(&tmp).and_then(|mut f| std::io::Write::write_all(&mut f, marker.to_text().as_bytes()));
-        if let Err(e) = written.and_then(|()| fs::rename(&tmp, version_marker(&dest))) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
         install_binary(&std::env::current_exe()?, &bin)
     };
-    if let Err(e) = step() {
+    if let Err(e) = bin_step() {
         eprintln!("forge: setup failed: {e}");
         return 1;
     }
-    println!("backend    {}\n           for {}", dest.display(), tc.version.lines().next().unwrap_or(""));
-    match &marker.toolchain {
-        Some(name) if tc.name().as_ref() == Some(name) => println!("toolchain  {name}"),
-        // `nightly`, for now.
-        Some(name) => println!("toolchain  {name}, not installed under that name: `rustup update` would replace it\n           {}", crate::doctor::install_hint(name)),
-        None => println!("toolchain  {} (not rustup's)", tc.rustc.display()),
+    for (dest, tc, marker) in &installed {
+        println!("backend    {}\n           for {}", dest.display(), tc.version.lines().next().unwrap_or(""));
+        match &marker.toolchain {
+            Some(name) if tc.name().as_ref() == Some(name) => println!("toolchain  {name}"),
+            // Floating `nightly` or `stable`, for now.
+            Some(name) => println!("toolchain  {name}, not installed under that name: `rustup update` would replace it\n           {}", crate::doctor::install_hint(name)),
+            None => println!("toolchain  {} (not rustup's)", tc.rustc.display()),
+        }
+    }
+    for (plugin, driver) in &skipped {
+        println!("backend    {} (skipped: matching rustc not installed, {driver})", plugin.display());
     }
     println!("forge      {}", bin.display());
     for check in [crate::doctor::forge_on_path(), crate::doctor::ccache()].into_iter().flatten() {
@@ -3138,12 +3379,12 @@ mod tests {
             fs::write(bin.join("cargo"), "#!/bin/sh\necho 'cargo 1.102.0-nightly'\n").unwrap();
             fs::set_permissions(bin.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let select = |name| find_rustup_toolchain(&home, Some((name, Source::Argument)), None).unwrap();
+        let select = |name| find_rustup_toolchain(&home, Some((name, Source::Argument)), &[], None).unwrap();
         let pinned = select("nightly-2026-11-13");
         assert!(pinned.version.contains("release: 1.101.0-nightly"), "{}", pinned.version);
         let full = format!("nightly-2026-11-13-{HOST_TARGET}");
         assert!(select(&full).version.contains("1.101.0"));
-        assert!(find_rustup_toolchain(&home, None, None).unwrap().version.contains("1.102.0"));
+        assert!(find_rustup_toolchain(&home, None, &[], None).unwrap().version.contains("1.102.0"));
 
         // The plugin's toolchain, under its full name or not, comes before a
         // newer `nightly`, and after a selected one.
@@ -3153,14 +3394,14 @@ mod tests {
             let marker = Marker { version: pinned.version.clone(), toolchain: toolchain.map(str::to_owned) };
             fs::write(version_marker(&plugin), marker.to_text()).unwrap();
         };
-        let default = || find_rustup_toolchain(&home, None, Some(&plugin)).unwrap();
+        let default = || find_rustup_toolchain(&home, None, std::slice::from_ref(&plugin), None).unwrap();
         for name in ["nightly-2026-11-13", &full] {
             mark(Some(name));
             let tc = default();
             assert_eq!((tc.source, tc.name().as_deref()), (Source::Marker, Some("nightly-2026-11-13")));
             assert_eq!(plugin_mismatch(&plugin, &tc), None);
         }
-        let nightly = find_rustup_toolchain(&home, Some(("nightly", Source::Env)), Some(&plugin)).unwrap();
+        let nightly = find_rustup_toolchain(&home, Some(("nightly", Source::Env)), std::slice::from_ref(&plugin), None).unwrap();
         assert_eq!(nightly.source, Source::Env);
         assert!(plugin_mismatch(&plugin, &nightly).unwrap().contains("built for `rustc 1.101.0-nightly`, not `rustc 1.102.0-nightly`"));
         // Not installed, or an older marker: `nightly`.
@@ -3238,9 +3479,11 @@ mod tests {
         assert_eq!(selection("build --bench perf --example rlib"), None);
         assert_eq!(selection("build --all-targets --bins"), None);
         assert_eq!(selection("build --package=example"), None);
+        assert_eq!(selection("build -pexample -Fone --bin test"), Some(false));
         for (flags, all, names, roots) in [
             ("build --workspace", true, vec![], RlibRoots::Library),
             ("build -p a --package=b", false, vec!["a", "b"], RlibRoots::Library),
+            ("build -pa -Fone --package=b", false, vec!["a", "b"], RlibRoots::Library),
             ("build --config=mirror.toml --lib", false, vec![], RlibRoots::Library),
             ("build --bench perf --example foo", false, vec![], RlibRoots::Examples),
             ("build --lib --examples", false, vec![], RlibRoots::LibraryAndExamples),
@@ -3466,7 +3709,12 @@ mod tests {
 
     #[test]
     fn build_std_adds_the_flag_and_a_target() {
-        let tc = Toolchain { cargo: "/tc/bin/cargo".into(), rustc: "/tc/bin/rustc".into(), version: "host: aarch64-apple-darwin\n".into(), source: Source::Nightly };
+        let tc = Toolchain {
+            cargo: "/tc/bin/cargo".into(),
+            rustc: "/tc/bin/rustc".into(),
+            version: "host: aarch64-apple-darwin\nrelease: 1.102.0-nightly\n".into(),
+            source: Source::Nightly,
+        };
         // No rust-src in that toolchain.
         assert!(build_std_args(&parse("build --release"), &tc, &[]).is_err());
         let dir = std::env::temp_dir().join(format!("forge-build-std-{}", std::process::id()));

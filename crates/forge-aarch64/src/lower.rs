@@ -5027,7 +5027,7 @@ mod zero_store_tests {
         c.mblocks.push(MBlock { start: 0, end: insts.len() as u32, ..Default::default() });
         c.call_infos.push(CallInfo::default());
         merge_zero_stores(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &c.call_infos);
-        let offs: Vec<i64> = c.insts.iter().filter_map(|mi| access_of(mi)).map(|(m, _)| match m {
+        let offs: Vec<i64> = c.insts.iter().filter_map(access_of).map(|(m, _)| match m {
             AMode::RegOff { off, .. } => off,
             _ => unreachable!(),
         }).collect();
