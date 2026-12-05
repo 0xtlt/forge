@@ -3536,14 +3536,14 @@ impl<'a> LowerCx<'a> {
         let scratch_base = self.call_scratch_offset;
 
         // Hidden sret pointer (if callee returns > 1 Wasm slot).
-        let sret_ptr_off = if wsig.sret.is_some() {
+        let sret_ptr_off = if let Some(sret) = &wsig.sret {
             let fp = fp.expect("sret call without shadow stack frame");
             self.emit_local_get(fp);
             if scratch_base != 0 {
                 self.emit_i32_const(scratch_base as i32);
                 self.emit_op(op::I32_ADD);
             }
-            wsig.sret.as_ref().unwrap().size
+            sret.size
         } else {
             0
         };

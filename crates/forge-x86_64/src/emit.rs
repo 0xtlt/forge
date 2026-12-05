@@ -150,7 +150,7 @@ impl ValueTables {
             self.bytes.extend_from_slice(&v.to_le_bytes()[..width]);
         }
         let (old, new) = self.bytes.split_at(start);
-        let same = self.arrays.iter().find(|&&(o, n)| o as usize % width == 0 && &old[o as usize..(o + n) as usize] == new);
+        let same = self.arrays.iter().find(|&&(o, n)| (o as usize).is_multiple_of(width) && &old[o as usize..(o + n) as usize] == new);
         let offset = if let Some(&(o, _)) = same {
             self.bytes.truncate(end);
             o

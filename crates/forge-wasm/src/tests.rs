@@ -157,7 +157,7 @@ fn validate_wasm_object(bytes: &[u8]) -> ParsedWasmObj {
                         j += 1;
                         let off = read_uleb(bytes, &mut j);
                         let idx = read_uleb(bytes, &mut j);
-                        if matches!(rtype, 3 | 4 | 5) {
+                        if matches!(rtype, 3..=5) {
                             let _addend = read_sleb32(bytes, &mut j);
                         }
                         if let Some(p) = prev_off {
