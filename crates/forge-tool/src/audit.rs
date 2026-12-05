@@ -707,16 +707,29 @@ fn package_meta(manifest: &Path, workspace: Option<&toml_edit::Document<String>>
 }
 
 /// The manifests of the packages under `root` (workspace members and path
-/// dependencies), by package name.
-fn local_manifests(root: &Path) -> HashMap<String, PathBuf> {
-    let mut found = HashMap::new();
+/// dependencies): `(name, version, manifest)`. The version is `None` when
+/// it cannot be read; `version.workspace = true` comes from `workspace`.
+fn local_manifests(root: &Path, workspace: Option<&toml_edit::Document<String>>) -> Vec<(String, Option<String>, PathBuf)> {
+    let mut found = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
         let manifest = dir.join("Cargo.toml");
         if manifest.is_file()
-            && let Some(name) = fs::read_to_string(&manifest).ok().and_then(|t| toml_edit::Document::parse(t).ok()).and_then(|d| d.get("package")?.get("name")?.as_str().map(str::to_string))
+            && let Some(doc) = fs::read_to_string(&manifest).ok().and_then(|t| toml_edit::Document::parse(t).ok())
+            && let Some(pkg) = doc.get("package")
+            && let Some(name) = pkg.get("name").and_then(|n| n.as_str())
         {
-            found.entry(name).or_insert(manifest);
+            let version = match pkg.get("version") {
+                Some(v) if v.as_str().is_some() => v.as_str().map(str::to_string),
+                Some(v) if v.get("workspace").and_then(|w| w.as_bool()) == Some(true) => {
+                    let ws = workspace.or(doc.get("workspace").map(|_| &doc));
+                    ws.and_then(|ws| ws.get("workspace")?.get("package")?.get("version")?.as_str().map(str::to_string))
+                }
+                // Cargo's default when there is none.
+                None => Some("0.0.0".to_string()),
+                Some(_) => None,
+            };
+            found.push((name.to_string(), version, manifest));
         }
         if depth >= 6 {
             continue;
@@ -740,12 +753,24 @@ fn local_manifests(root: &Path) -> HashMap<String, PathBuf> {
 /// in Cargo's registry sources. Packages not downloaded yet are absent.
 pub fn package_metas(lock: &Lockfile, root: &Path) -> HashMap<PackageKey, PackageMeta> {
     let ws = fs::read_to_string(root.join("Cargo.toml")).ok().and_then(|t| toml_edit::Document::parse(t).ok());
-    let local = local_manifests(root);
+    let local = local_manifests(root, ws.as_ref());
     let registries: Vec<PathBuf> = fs::read_dir(cargo_home().join("registry/src")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
     let mut out = HashMap::new();
     for p in &lock.packages {
         let manifest = match &p.source {
-            None => local.get(&p.name).cloned(),
+            // A path package: the only one of its name, or, when several
+            // share it, the one of its version (none if that is ambiguous).
+            None => {
+                let named: Vec<_> = local.iter().filter(|(n, _, _)| *n == p.name).collect();
+                let one = match named.as_slice() {
+                    [only] => Some(*only),
+                    _ => {
+                        let mut same = named.iter().filter(|(_, v, _)| v.as_deref() == Some(p.version.as_str()));
+                        same.next().filter(|_| same.next().is_none()).copied()
+                    }
+                };
+                one.map(|(_, _, m)| m.clone())
+            }
             // Cargo unpacks crates.io sources under `registry/src`; other
             // registries are not told apart there, so they are left out.
             Some(src) if is_crates_io(src) && valid_crate_name(&p.name) && Version::parse(&p.version).is_some() => {
@@ -1624,5 +1649,45 @@ A bug in `insert_many` ...
             let _ = parse_lockfile(&doc);
             let _ = parse_advisory(&doc, false);
         }
+    }
+
+    #[test]
+    fn two_local_packages_of_one_name_keep_their_own_manifest() {
+        let dir = crate::store::test_dir("audit-local-dup");
+        let write = |rel: &str, text: &str| {
+            let path = dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write("Cargo.toml", "[workspace]
+members = [\"app\"]
+[workspace.package]
+version = \"0.3.0\"
+license = \"Apache-2.0\"
+");
+        write("app/Cargo.toml", "[package]
+name = \"app\"
+version.workspace = true
+license.workspace = true
+");
+        write("vendor/old/Cargo.toml", "[package]
+name = \"dup\"
+version = \"0.1.0\"
+license = \"MIT\"
+");
+        write("vendor/new/Cargo.toml", "[package]
+name = \"dup\"
+version = \"0.2.0\"
+license = \"GPL-3.0-only\"
+");
+        let pkg = |name: &str, version: &str| LockPackage { name: name.into(), version: version.into(), source: None, checksum: None, dependencies: vec![] };
+        let lock = Lockfile { version: 4, packages: vec![pkg("app", "0.3.0"), pkg("dup", "0.1.0"), pkg("dup", "0.2.0")] };
+        let metas = package_metas(&lock, &dir);
+        let license = |p: &LockPackage| metas.get(&package_key(p)).and_then(|m| m.license.clone());
+        assert_eq!(license(&lock.packages[1]).as_deref(), Some("MIT"));
+        assert_eq!(license(&lock.packages[2]).as_deref(), Some("GPL-3.0-only"));
+        // A workspace-inherited version still finds its manifest.
+        assert_eq!(license(&lock.packages[0]).as_deref(), Some("Apache-2.0"));
+        let _ = fs::remove_dir_all(dir);
     }
 }
