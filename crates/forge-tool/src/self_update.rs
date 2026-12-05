@@ -218,9 +218,14 @@ pub fn up_to_date(current: &BuildInfo, request: &Request, tag: &str, remote_sha:
     }
 }
 
+/// What every download starts with. `-q` must come first: it keeps curl
+/// from reading `~/.curlrc` (a proxy, `insecure`, extra output options).
+/// The timeouts are `install.sh`'s, so a stalled server can't hang an update.
+const CURL_ARGS: &[&str] = &["-q", "--proto", "=https", "--tlsv1.2", "-fsSL", "--retry", "3", "--connect-timeout", "15", "--max-time", "300"];
+
 fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
     let out = Command::new("curl")
-        .args(["--proto", "=https", "--tlsv1.2", "-fsSL", "--retry", "3"])
+        .args(CURL_ARGS)
         .args(args)
         .output()
         .map_err(|e| format!("curl: {e} (self-update needs curl on PATH)"))?;
@@ -438,6 +443,12 @@ mod tests {
         for bad in ["", "../x", "v1/2", "-v1", "v1 2", "a;b"] {
             assert!(normalize_tag(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn curl_ignores_curlrc_and_times_out() {
+        assert_eq!(CURL_ARGS[0], "-q");
+        assert!(CURL_ARGS.windows(2).any(|w| w == ["--connect-timeout", "15"]) && CURL_ARGS.windows(2).any(|w| w == ["--max-time", "300"]));
     }
 
     #[test]
