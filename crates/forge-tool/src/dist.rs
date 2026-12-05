@@ -1193,7 +1193,7 @@ fn write_checksums(out_dir: &Path, artifacts: &[(String, String)]) -> Result<Pat
 /// of one name leaves two `.wasm`: only the one that was planned is taken.
 /// A product the build did not leave, or left twice (a build for more than
 /// one target), is an error: nothing is packed by guessing.
-fn built_products(messages: &str, manifest: &Path, products: &[Product], suffix: &str) -> Result<Vec<PathBuf>, String> {
+fn built_products(messages: &str, manifest: &Path, products: &[Product], suffix: &str) -> Result<Vec<(usize, PathBuf)>, String> {
     let mut found: Vec<Vec<PathBuf>> = vec![Vec::new(); products.len()];
     for line in messages.lines().filter(|l| l.contains("\"compiler-artifact\"")) {
         let Ok(msg) = serde_json::from_str::<Value>(line) else { continue };
@@ -1217,10 +1217,10 @@ fn built_products(messages: &str, manifest: &Path, products: &[Product], suffix:
         }
     }
     let mut built = Vec::new();
-    for (product, mut paths) in products.iter().zip(found) {
+    for (i, (product, mut paths)) in products.iter().zip(found).enumerate() {
         let what = if product.kind == Kind::Bin { "binary" } else { "library" };
         match paths.len() {
-            1 => built.extend(paths.pop()),
+            1 => built.extend(paths.pop().map(|path| (i, path))),
             0 if product.optional => {}
             0 => return Err(format!("the build left no {what} `{}` of the package", product.name)),
             _ => {
@@ -1393,7 +1393,7 @@ fn dist_target(plan: &Plan, target: &TargetPlan, forge: &Path, stripper: &Stripp
     }
     let built = built_products(&messages, &plan.manifest, &target.products, exe_suffix(&target.label))?;
     let mut files = Vec::new();
-    for path in &built {
+    for (i, path) in &built {
         let read = || fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
         let data = match plan.strip.then(|| stripper.strip(path, &target.label)).flatten() {
             Some(Ok(stripped)) => stripped,
@@ -1403,11 +1403,12 @@ fn dist_target(plan: &Plan, target: &TargetPlan, forge: &Path, stripper: &Stripp
             }
             None => read()?,
         };
-        files.push((file_name(path), data));
+        files.push((*i, file_name(path), data));
     }
     if target.format == Format::Raw {
         // One planned name per product, whatever the build called its file.
-        let named = target.outputs.iter().zip(files).map(|(name, (_, data))| Packed { name: name.clone(), data, executable: true });
+        // Index by product: a skipped feature-gated binary must not shift the names.
+        let named = files.into_iter().map(|(i, _, data)| Packed { name: target.outputs[i].clone(), data, executable: true });
         return Ok(named.collect());
     }
     let name = &target.outputs[0];
@@ -1416,6 +1417,7 @@ fn dist_target(plan: &Plan, target: &TargetPlan, forge: &Path, stripper: &Stripp
     for doc in &plan.docs {
         docs.push((doc.name.clone(), fs::read(&doc.path).map_err(|e| format!("{}: {e}", doc.path.display()))?));
     }
+    let files = files.into_iter().map(|(_, name, data)| (name, data)).collect();
     let entries = archive_entries(root, files, docs)?;
     let data = match target.format {
         Format::Zip => zip(&entries, plan.mtime)?,
@@ -2655,12 +2657,15 @@ mod tests {
             "{\"reason\":\"build-finished\",\"success\":true}".to_string(),
             "not json \"compiler-artifact\"".to_string(),
         ].join("\n");
-        let built = |products: &[Product]| built_products(&messages, &manifest, products, "");
+        let built = |products: &[Product]| built_products(&messages, &manifest, products, "").map(|b| b.into_iter().map(|(_, p)| p).collect::<Vec<_>>());
         // The planned products, in the plan's order, and nothing else.
         assert_eq!(built(&[bin("zeta"), bin("alpha")]).unwrap(), [Path::new("/t/zeta"), Path::new("/t/alpha")]);
         assert_eq!(built(&[bin("alpha")]).unwrap(), [Path::new("/t/alpha")]);
         assert_eq!(built(&[lib("demo_core")]).unwrap(), [Path::new("/t/demo_core.wasm")]);
         assert!(built(&[]).unwrap().is_empty());
+        // A feature-gated binary cargo skipped keeps its slot: `alpha` is still product 1.
+        let gated = Product { name: "gamma".into(), kind: Kind::Bin, optional: true };
+        assert_eq!(built_products(&messages, &manifest, &[gated, bin("alpha")], "").unwrap(), [(1, PathBuf::from("/t/alpha"))]);
         assert!(built(&[bin("alpha"), bin("beta")]).unwrap_err().contains("the build left no binary `beta` of the package"));
         assert!(built(&[lib("zeta")]).unwrap_err().contains("the build left no library `zeta` of the package"));
         assert!(built_products(&messages, &dir.join("nowhere/Cargo.toml"), &[bin("alpha")], "").unwrap_err().contains("no binary `alpha`"));
@@ -2672,7 +2677,7 @@ mod tests {
         assert!(err.contains("the build left the binary `alpha` more than once (/t/alpha, /t/other-triple/alpha)"), "{err}");
         // The same record twice is one file.
         let again = [messages.as_str(), &artifact(&manifest, "bin", "alpha", &["/t/alpha"], Some("/t/alpha"))].join("\n");
-        assert_eq!(built_products(&again, &manifest, &[bin("alpha")], "").unwrap(), [Path::new("/t/alpha")]);
+        assert_eq!(built_products(&again, &manifest, &[bin("alpha")], "").unwrap(), [(0, PathBuf::from("/t/alpha"))]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2692,12 +2697,12 @@ mod tests {
         ].join("\n");
         let bin = [Product { name: "engine".into(), kind: Kind::Bin, optional: false }];
         let lib = [Product { name: "engine".into(), kind: Kind::Cdylib, optional: false }];
-        assert_eq!(built_products(&messages, &manifest, &bin, ".wasm").unwrap(), [Path::new("/t/wasm32-wasip1/release/engine.wasm")]);
-        assert_eq!(built_products(&messages, &manifest, &lib, ".wasm").unwrap(), [Path::new("/t/wasm32-wasip1/release/deps/engine.wasm")]);
+        assert_eq!(built_products(&messages, &manifest, &bin, ".wasm").unwrap(), [(0, PathBuf::from("/t/wasm32-wasip1/release/engine.wasm"))]);
+        assert_eq!(built_products(&messages, &manifest, &lib, ".wasm").unwrap(), [(0, PathBuf::from("/t/wasm32-wasip1/release/deps/engine.wasm"))]);
         // A cargo that names no `executable` for WebAssembly: the binary's
         // record still has its file.
         let unnamed = record(&["bin"], &["/t/release/engine.wasm", "/t/release/engine.d"], None);
-        assert_eq!(built_products(&unnamed, &manifest, &bin, ".wasm").unwrap(), [Path::new("/t/release/engine.wasm")]);
+        assert_eq!(built_products(&unnamed, &manifest, &bin, ".wasm").unwrap(), [(0, PathBuf::from("/t/release/engine.wasm"))]);
         assert!(built_products(&unnamed, &manifest, &lib, ".wasm").unwrap_err().contains("no library `engine`"));
         let _ = fs::remove_dir_all(&dir);
     }
