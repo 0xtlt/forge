@@ -533,13 +533,45 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
     Some(k.hex())
 }
 
-/// The dependencies' modules the whole-program step linked into this
-/// crate's object: their code needs nothing from the rlibs.
-static MERGED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+struct MergedModules {
+    paths: Vec<PathBuf>,
+    helpers: Vec<&'static crate::lto::AssemblyHelper>,
+}
+
+static MERGED: std::sync::Mutex<MergedModules> = std::sync::Mutex::new(MergedModules { paths: Vec::new(), helpers: Vec::new() });
 
 /// The modules (`.forge-lto` paths) of [`MERGED`].
 pub(crate) fn merged() -> Vec<PathBuf> {
-    MERGED.lock().unwrap().clone()
+    MERGED.lock().unwrap().paths.clone()
+}
+
+fn remember_merged(paths: &[PathBuf], helpers: &'static [crate::lto::AssemblyHelper]) {
+    let mut merged = MERGED.lock().unwrap();
+    for helper in helpers {
+        if paths.contains(&helper.module) && !merged.paths.contains(&helper.module) {
+            merged.helpers.push(helper);
+        }
+    }
+    merged.paths.extend_from_slice(paths);
+}
+
+pub(crate) fn lto_assembly_objects(outputs: &rustc_session::config::OutputFilenames) -> Result<Vec<CompiledModule>, String> {
+    let helpers = std::mem::take(&mut MERGED.lock().unwrap().helpers);
+    helpers.into_iter().enumerate().map(|(i, helper)| {
+        let name = format!("forge-lto-asm.{i}");
+        let object = outputs.temp_path_for_cgu(OutputType::Object, &name);
+        std::fs::write(&object, &helper.bytes).map_err(|e| format!("cannot write {}: {e}", object.display()))?;
+        Ok(CompiledModule {
+            name,
+            kind: ModuleKind::Regular,
+            object: None,
+            global_asm_object: Some(object),
+            dwarf_object: None,
+            bytecode: None,
+            assembly: None,
+            llvm_ir: None,
+        })
+    }).collect()
 }
 
 /// What [`deferred_objects`] needs, found while the `TyCtxt` is there.
@@ -559,7 +591,7 @@ pub(crate) fn note_deferred_deps(tcx: TyCtxt<'_>) {
 /// (or taken from an earlier link's), to be linked as this crate's own.
 pub(crate) fn deferred_objects(outputs: &rustc_session::config::OutputFilenames) -> Result<Vec<CompiledModule>, String> {
     let Some((deps, opts)) = DEFERRED.lock().unwrap().take() else { return Ok(Vec::new()) };
-    let merged = std::mem::take(&mut *MERGED.lock().unwrap());
+    let merged = std::mem::take(&mut MERGED.lock().unwrap().paths);
     let todo: Vec<(String, PathBuf, PathBuf)> = deps
         .into_iter()
         .filter(|(_, module)| !merged.contains(module))
@@ -657,7 +689,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 }
             }
         }
-        crate::lto::Role::Link { paths, localize_statics, exports } => {
+        crate::lto::Role::Link { paths, helpers, localize_statics, exports } => {
             // Debugging aid (with FORGE_LTO_NO_INTERNALIZE=1): link only the
             // dependencies whose path contains one of these words.
             let only: Option<Vec<String>> = std::env::var("FORGE_LTO_ONLY").ok().map(|v| v.split(',').map(str::to_string).collect());
@@ -752,7 +784,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 0
             };
             m.decls.whole_program = true;
-            MERGED.lock().unwrap().extend(paths.iter().cloned());
+            remember_merged(&paths, helpers);
             module.module = m;
             module.opts.threads = 0;
             if crate::env_flag("FORGE_TIME") {
@@ -905,7 +937,7 @@ fn whole_program_keys_follow_the_export_contract() {
     let m = crate::backend::ir::parse::parse_module("func @f() -> i64 export {\nblock0:\n  v0 = iconst.i64 1\n  return v0\n}\n").unwrap();
     let role = |exports: Option<&[&str]>| -> &'static Role {
         let exports = exports.map(|e| Exports::new(e.iter().map(|s| s.to_string())));
-        Box::leak(Box::new(Role::Link { paths: Vec::new(), localize_statics: false, exports }))
+        Box::leak(Box::new(Role::Link { paths: Vec::new(), helpers: Vec::new(), localize_statics: false, exports }))
     };
     let key = |lto: &'static Role| {
         let mut fm = ForgeModule::new(m.clone(), crate::backend::CompileOptions::default());
@@ -932,9 +964,9 @@ fn whole_program_keys_follow_the_export_contract() {
 fn assemble_text(
     output_filenames: &rustc_session::config::OutputFilenames,
     name: &str,
-    asm: &[(String, String)],
-    triple: &str,
+    module: &ForgeModule,
 ) -> Result<Option<PathBuf>, String> {
+    let asm = &module.asm;
     if asm.is_empty() {
         return Ok(None);
     }
@@ -946,8 +978,14 @@ fn assemble_text(
             text.push('\n');
         }
     }
-    // The name rustc restores the object under from the incremental cache.
-    let object = output_filenames.temp_path_ext_for_cgu("asm.o", name);
+    let triple = &module.opts.triple;
+    // Role::Write excludes incremental builds, which restore the name `asm.o`.
+    let generated = matches!(module.lto, crate::lto::Role::Write(_))
+        && module.whole_crate && module.assembly_linker.is_none()
+        && triple.starts_with("x86_64-") && triple.contains("-linux-")
+        && module.asm_syms.is_empty() && asm.iter().all(|(sym, _)| sym.starts_with("__forge_asm_x86_"));
+    let extension = if generated { crate::lto::GENERATED_ASM_EXT } else { "asm.o" };
+    let object = output_filenames.temp_path_ext_for_cgu(extension, name);
     let source = output_filenames.temp_path_ext_for_cgu("asm.s", name);
     std::fs::write(&source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
     let mut cmd = assembler_command(triple, std::env::var_os("CC"));
@@ -1038,10 +1076,10 @@ fn emit_module(
             // Its age is what `forge store gc` goes by.
             let _ = std::fs::File::options().write(true).open(object).and_then(|f| f.set_modified(std::time::SystemTime::now()));
             crate::lto::cache_note(object, hint);
-            if let crate::lto::Role::Link { paths, .. } = module.lto {
-                MERGED.lock().unwrap().extend(paths.iter().cloned());
+            if let crate::lto::Role::Link { paths, helpers, .. } = module.lto {
+                remember_merged(paths, helpers);
             }
-            let asm_object = assemble_text(output_filenames, &name, &module.asm, &module.opts.triple)?;
+            let asm_object = assemble_text(output_filenames, &name, &module)?;
             let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_object, module.assembly_linker.as_deref(), &module.opts.triple, save_temps)?;
             if crate::env_flag("FORGE_TIME") {
                 eprintln!("[forge] cgu {name}: whole program from the store, {len} bytes");
@@ -1068,7 +1106,7 @@ fn emit_module(
     }
     let n_funcs = module.module.defined_funcs().count();
     let is_whole_program = module.module.decls.whole_program;
-    let asm_object = assemble_text(output_filenames, &name, &module.asm, &module.opts.triple)?;
+    let asm_object = assemble_text(output_filenames, &name, &module)?;
     // A library's module for the whole-program mode: what the optimizer
     // made of it before the late pipeline.
     let stub = crate::lto::stub().filter(|_| module.whole_crate && !module.dump_ir && module.assembly_linker.is_none());

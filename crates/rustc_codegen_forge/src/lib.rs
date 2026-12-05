@@ -277,6 +277,10 @@ impl CodegenBackend for ForgeCodegenBackend {
             Ok(more) => modules.modules.extend(more),
             Err(e) => lto::missing_native_code(sess, e),
         }
+        match driver::lto_assembly_objects(outputs) {
+            Ok(more) => modules.modules.extend(more),
+            Err(e) => sess.dcx().fatal(e),
+        }
         timings::backend_done();
         (modules, products)
     }
