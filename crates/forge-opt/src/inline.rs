@@ -1185,7 +1185,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                 }
             }
         }
-        let has_loop = crate::util::may_have_loops(&body) && !crate::util::analyses_loops(&body).li().loops.is_empty();
+        let has_loop = crate::util::may_have_loops(&body);
         let slot_bytes = used_slots
             .iter()
             .fold(0u32, |acc, idx| acc.saturating_add(body.slots[idx].size));
@@ -2037,12 +2037,14 @@ fn loop_rare_blocks(f: &Function, decls: &ModuleDecls, dt: &forge_ir::analysis::
         is_header[lp.header.index()] = true;
     }
     let mut freq = vec![0u32; n];
+    let mut entry = vec![0u32; n];
     for &b in &dt.rpo {
         let d = li.loop_depth(b);
         if d == 0 {
             continue;
         }
         if is_header[b.index()] {
+            entry[b.index()] = if d == 1 { ONE } else { freq[b.index()] };
             freq[b.index()] = ONE;
         }
         let fb = freq[b.index()];
@@ -2065,8 +2067,23 @@ fn loop_rare_blocks(f: &Function, decls: &ModuleDecls, dt: &forge_ir::analysis::
         live.dedup();
         let share = if is_sw { fb / live.len().max(1) as u32 } else { fb };
         for &s in &live {
-            if order[s.index()] > order[b.index()] && !is_header[s.index()] {
-                freq[s.index()] = freq[s.index()].max(share);
+            if order[s.index()] > order[b.index()] {
+                freq[s.index()] = freq[s.index()].saturating_add(share).min(ONE);
+            }
+        }
+        // Propagate inner-loop entry frequency across exits back into an enclosing loop body.
+        for &s in succs.iter() {
+            let ds = li.loop_depth(s);
+            if ds == 0 || ds >= d || Some(s) == unwind || order[s.index()] <= order[b.index()] || is_cold_block(f, s, decls) {
+                continue;
+            }
+            if let Some(mut l) = li.block_loop[b.index()] {
+                while li.loops[l as usize].depth > ds + 1 {
+                    let Some(p) = li.loops[l as usize].parent else { break };
+                    l = p;
+                }
+                let h = li.loops[l as usize].header;
+                freq[s.index()] = freq[s.index()].max(entry[h.index()]);
             }
         }
     }
@@ -2332,7 +2349,12 @@ fn should_inline(
         threshold = threshold.max(DROPPED_RESULT_THRESHOLD);
     }
     let o1_hot_fits = o1_hint_leaf && cd.hot_cost <= threshold && cd.cost <= O1_HINT_LEAF_MAX_TOTAL;
-    if (cd.fits(threshold) || o1_hot_fits) && !pruned_only {
+    let fits_direct = if o1_hint_leaf {
+        (cd.fits(threshold) && cd.cost <= O1_HINT_LEAF_MAX_TOTAL) || o1_hot_fits
+    } else {
+        cd.fits(threshold)
+    };
+    if fits_direct && !pruned_only {
         let cost = if !consts.is_empty() && cd.cost > REPEAT_NOLOOP_COST {
             cd.cost.min(pruned_cost(&cd.body, consts, decls, &cd.unrolled))
         } else {
@@ -3176,7 +3198,7 @@ fn inline_into(
                     while let Some(x) = stack.pop() {
                         dst[x.index()] = true;
                         for &child in &dt.children[x.index()] {
-                            if !blocked[child.index()] && !is_cold_block(f, child, decls) {
+                            if !blocked[child.index()] && !dst[child.index()] && !is_cold_block(f, child, decls) {
                                 stack.push(child);
                             }
                         }
@@ -6703,5 +6725,94 @@ block5:
         assert!(calls(&opt, "driver", "huge_parser"), "huge multi-block looping non-leaf helper in conditional loop branch should stay out of line:\n{opt}");
         assert!(!calls(&opt, "driver", "leaf_partition"), "leaf loop helper in 2-way loop branch should still inline:\n{opt}");
         check_run(&orig, &opt, "driver", &[13, 4]);
+    }
+
+    #[test]
+    fn wide_match_join_and_post_inner_loop_blocks_stay_hot() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        // Helper with 2 non-cold calls and cost > 45 (would be rejected if the
+        // calling block were misclassified as rare tier 2).
+        let body = chain("v", "x", "y", 28);
+        let mut cases = Vec::new();
+        let mut arms = String::new();
+        for k in 0..8 {
+            cases.push(format!("{k}: block{}", k + 2));
+            writeln!(arms, "block{}:\n  c{k} = iconst.i64 {k}\n  r{k} = iadd acc, c{k}\n  jump block11(r{k})", k + 2).unwrap();
+        }
+        let join_src = format!(
+            r#"decl @sink(i64) import nounwind
+func @join_helper(i64, i64) -> i64 local inlinehint {{
+block0(x: i64, y: i64):
+{body}  call @sink(v28)
+  call @sink(y)
+  return v28
+}}
+func @after_match(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  one = iconst.i64 1
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+  switch i, block10 [{}]
+{arms}block10:
+  rdef = iadd acc, i
+  jump block11(rdef)
+block11(joined: i64):
+  r = call @join_helper(joined, i)
+  i2 = isub i, one
+  brif i2, block1(r, i2), block12
+block12:
+  return r
+}}
+"#,
+            cases.join(", ")
+        );
+        let (orig_j, opt_j) = optimize_early(&join_src);
+        assert!(
+            !calls(&opt_j, "after_match", "join_helper"),
+            "join block after wide switch in loop must accumulate incoming frequencies and stay hot:\n{opt_j}"
+        );
+        check_run(&orig_j, &opt_j, "after_match", &[7, 4]);
+
+        // Code inside an outer loop after exiting an inner loop must inherit
+        // the inner loop's entry frequency rather than dropping to frequency 0.
+        let post_inner_src = format!(
+            r#"decl @sink(i64) import nounwind
+func @post_helper(i64, i64) -> i64 local inlinehint {{
+block0(x: i64, y: i64):
+{body}  call @sink(v28)
+  call @sink(y)
+  return v28
+}}
+func @outer_after_inner(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  one = iconst.i64 1
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+  switch i, block2 [0: block3]
+block2:
+  jump block4(acc, i)
+block3:
+  jump block4(acc, i)
+block4(inner_acc: i64, j: i64):
+  j2 = isub j, one
+  ia = iadd inner_acc, j
+  brif j2, block4(ia, j2), block5(ia)
+block5(after: i64):
+  r = call @post_helper(after, i)
+  i2 = isub i, one
+  brif i2, block1(r, i2), block6
+block6:
+  return r
+}}
+"#
+        );
+        let (orig_p, opt_p) = optimize_early(&post_inner_src);
+        assert!(
+            !calls(&opt_p, "outer_after_inner", "post_helper"),
+            "outer-loop block after inner-loop exit must stay hot:\n{opt_p}"
+        );
+        check_run(&orig_p, &opt_p, "outer_after_inner", &[3, 3]);
     }
 }
