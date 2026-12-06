@@ -29,13 +29,13 @@ pub(super) fn find(path: &[PathBuf], name: &OsStr) -> Option<PathBuf> {
         .and_then(|file| std::path::absolute(file).ok())
 }
 
-pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) {
+pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) -> Option<PathBuf> {
     let inherited = std::env::var_os(WRAPPERS);
     let enabled = !no_store && std::env::var_os("FORGE_NATIVE_CACHE").as_deref() != Some(OsStr::new("0"));
     cmd.env_remove(XCODE_DEVELOPER).env_remove(XCODE_SDK).env_remove(native_objects::STORE);
     if !enabled && inherited.is_none() {
         cmd.env("PATH", path);
-        return;
+        return None;
     }
     let dirs: Vec<_> = std::env::split_paths(&path)
         .filter(|dir| Some(dir.as_os_str()) != inherited.as_deref())
@@ -57,8 +57,8 @@ pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) {
             && let Some(wrappers) = make_wrappers(&dirs, &executable)
             && let Ok(path) = std::env::join_paths(std::iter::once(&wrappers).chain(&dirs))
         {
-            cmd.env(WRAPPERS, wrappers).env("PATH", path).env(native_objects::STORE, root);
-            return;
+            cmd.env(WRAPPERS, wrappers).env("PATH", path).env(native_objects::STORE, &root);
+            return Some(root);
         }
     } else if enabled
         && let Some(cache) = cache
@@ -77,9 +77,10 @@ pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) {
         if let Some((developer, sdk)) = pinned_xcode() {
             cmd.env(XCODE_DEVELOPER, developer).env(XCODE_SDK, sdk);
         }
-        return;
+        return None;
     }
     cmd.env("PATH", path);
+    None
 }
 
 fn respects_path(cache: &Path, path: &OsStr) -> bool {

@@ -332,13 +332,28 @@ fn configured_rustc_wrapper(args: &CargoArgs, tc: &Toolchain) -> Option<Replaced
     }
 }
 
-fn wrapper_override_note(replaced: &ReplacedWrapper, no_store: bool) -> String {
+fn wrapper_override_note(
+    replaced: &ReplacedWrapper,
+    no_store: bool,
+    store_root: &Path,
+    native_cache_root: Option<&Path>,
+) -> String {
     if no_store {
         format!("replacing {}={} for this build", replaced.source, replaced.value)
+    } else if let Some(native) = native_cache_root {
+        format!(
+            "replacing {}={} for this build (first build populates {} and {})",
+            replaced.source,
+            replaced.value,
+            store_root.display(),
+            native.display(),
+        )
     } else {
         format!(
-            "replacing {}={} for this build (first build populates ~/.forge/store and ~/.forge/native-cache)",
-            replaced.source, replaced.value
+            "replacing {}={} for this build (first build populates {})",
+            replaced.source,
+            replaced.value,
+            store_root.display(),
         )
     }
 }
@@ -2560,9 +2575,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let path = std::env::var_os("PATH").unwrap_or_default();
     let path = std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path))).unwrap_or(path);
     #[cfg(windows)]
-    cmd.env("PATH", path);
+    let native_cache_root: Option<PathBuf> = {
+        cmd.env("PATH", path);
+        None
+    };
     #[cfg(unix)]
-    crate::native_cache::configure(&mut cmd, path, parsed.no_store);
+    let native_cache_root = crate::native_cache::configure(&mut cmd, path, parsed.no_store);
     if let Some(lib) = bin.parent().map(|t| t.join("lib")) {
         let old = std::env::var("DYLD_FALLBACK_LIBRARY_PATH").ok().filter(|v| !v.is_empty());
         let old = old.unwrap_or_else(|| format!("{}/lib:/usr/local/lib:/usr/lib", home().display()));
@@ -2838,8 +2856,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     cmd.env("__FORGE_CONFIG_ID", config);
     match std::env::current_exe() {
         Ok(exe) => {
-            if let Some(other) = configured_rustc_wrapper(parsed, &tc) {
-                note(&wrapper_override_note(&other, parsed.no_store));
+            if !parsed.quiet && let Some(other) = configured_rustc_wrapper(parsed, &tc) {
+                note(&wrapper_override_note(&other, parsed.no_store, &store_root, native_cache_root.as_deref()));
             }
             if kind == Kind::Tests && rustdoc.exists() {
                 cmd.env("RUSTDOC", &exe).env("__FORGE_RUSTDOC", &rustdoc);
@@ -4565,11 +4583,20 @@ mod tests {
         fs::write(cargo_home.join("config.toml"), "[build]\nrustc-wrapper = \"sccache\"\n").unwrap();
         let from_home = read_rustc_wrapper(dirs(), None, None).unwrap().unwrap();
         assert_eq!(from_home, ReplacedWrapper { source: "build.rustc-wrapper", value: "sccache".into() });
+        let store_path = Path::new("/custom/forge-store");
+        let native_path = Path::new("/custom/forge-home/native-cache");
         assert_eq!(
-            wrapper_override_note(&from_home, false),
-            "replacing build.rustc-wrapper=sccache for this build (first build populates ~/.forge/store and ~/.forge/native-cache)"
+            wrapper_override_note(&from_home, false, store_path, Some(native_path)),
+            "replacing build.rustc-wrapper=sccache for this build (first build populates /custom/forge-store and /custom/forge-home/native-cache)"
         );
-        assert_eq!(wrapper_override_note(&from_home, true), "replacing build.rustc-wrapper=sccache for this build");
+        assert_eq!(
+            wrapper_override_note(&from_home, false, store_path, None),
+            "replacing build.rustc-wrapper=sccache for this build (first build populates /custom/forge-store)"
+        );
+        assert_eq!(
+            wrapper_override_note(&from_home, true, store_path, Some(native_path)),
+            "replacing build.rustc-wrapper=sccache for this build"
+        );
 
         // Parent .cargo/config.toml overrides CARGO_HOME.
         fs::write(parent.join(".cargo/config.toml"), "[build]\nrustc-wrapper = \"/usr/local/bin/sccache\"\n").unwrap();

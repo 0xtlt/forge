@@ -3,7 +3,7 @@
 //! | mode               | cargo `-j`     | `-Zthreads`          | macOS QoS |
 //! |--------------------|----------------|----------------------|-----------|
 //! | `eco`, or `auto` on battery | half the P-cores | 1         | utility   |
-//! | `auto` on AC (desktop) | cores − min(4, cores/4) (all cores if ≤ 4) | 2 (1 for LLVM units) | default |
+//! | `auto` on AC (desktop, WSL, container) | cores − min(4, cores/4) (all cores if ≤ 4) | 2 (1 for LLVM units) | default |
 //! | `max`, or `auto` in CI / headless Linux on AC | every core | 4 | default |
 //!
 //! `-j` on the command line, `FORGE_JOBS`, `CARGO_BUILD_JOBS` and cargo's
@@ -50,8 +50,9 @@ pub trait Machine {
     fn in_ci(&self) -> bool {
         false
     }
-    /// Headless server or VM (Linux without a graphical session) where
-    /// reserving cores for desktop responsiveness is unnecessary.
+    /// Headless server or VM (Linux without a graphical session, outside WSL
+    /// and containers) where reserving cores for desktop responsiveness is
+    /// unnecessary.
     fn headless(&self) -> bool {
         false
     }
@@ -81,11 +82,18 @@ fn ci_env(var: impl Fn(&str) -> Option<String>) -> bool {
     })
 }
 
-/// On Linux, a host without `DISPLAY` or `WAYLAND_DISPLAY` is a headless
-/// server, container, or VM rather than an interactive desktop session.
+/// On Linux, a host without a graphical session (`DISPLAY` / `WAYLAND_DISPLAY`),
+/// outside WSL (`WSL_DISTRO_NAME` / `WSL_INTEROP`) and containers (`/.dockerenv`
+/// or `container`), is a headless server or VM rather than an interactive desktop
+/// or laptop-hosted dev environment.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn linux_headless(var: impl Fn(&str) -> Option<String>) -> bool {
-    !["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|name| var(name).is_some_and(|v| !v.trim().is_empty()))
+fn linux_headless(var: impl Fn(&str) -> Option<String>, dockerenv_exists: bool) -> bool {
+    if dockerenv_exists {
+        return false;
+    }
+    !["DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME", "WSL_INTEROP", "container"]
+        .iter()
+        .any(|name| var(name).is_some_and(|v| !v.trim().is_empty()))
 }
 
 pub struct Host;
@@ -98,7 +106,7 @@ impl Machine for Host {
     fn headless(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            linux_headless(|name| std::env::var(name).ok())
+            linux_headless(|name| std::env::var(name).ok(), Path::new("/.dockerenv").exists())
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -271,13 +279,16 @@ impl Budget {
         match mode {
             Mode::Max => Self::max_budget(cores),
             Mode::Auto if machine.in_ci() => Self::max_budget(cores),
-            Mode::Auto if !machine.on_battery() && machine.headless() => Self::max_budget(cores),
             Mode::Auto if !machine.on_battery() => {
-                // Reserve up to RESERVED_CORES proportionally on larger hosts so
-                // 2-4 core runners/containers/laptops are never throttled to -j 1.
-                let reserved = if cores <= 4 { 0 } else { (cores / 4).min(RESERVED_CORES) };
-                let jobs = cores.saturating_sub(reserved).max(1);
-                Budget { jobs, threads: jobs.min(2), llvm_threads: 1, background: false }
+                if machine.headless() {
+                    Self::max_budget(cores)
+                } else {
+                    // Reserve up to RESERVED_CORES proportionally on larger hosts so
+                    // 2-4 core runners/containers/laptops are never throttled to -j 1.
+                    let reserved = if cores <= 4 { 0 } else { (cores / 4).min(RESERVED_CORES) };
+                    let jobs = cores.saturating_sub(reserved).max(1);
+                    Budget { jobs, threads: jobs.min(2), llvm_threads: 1, background: false }
+                }
             }
             Mode::Auto | Mode::Eco => Budget { jobs: (machine.p_cores() / 2).max(1), threads: 1, llvm_threads: 1, background: true },
         }
@@ -563,13 +574,52 @@ mod tests {
 
     #[test]
     fn linux_headless_detection() {
-        let with = |k: &'static str, v: &'static str| linux_headless(|name| (name == k).then(|| v.to_string()));
-        assert!(linux_headless(|_| None));
+        let with = |k: &'static str, v: &'static str| linux_headless(|name| (name == k).then(|| v.to_string()), false);
+        assert!(linux_headless(|_| None, false));
         assert!(with("DISPLAY", ""));
         assert!(with("DISPLAY", "   "));
         assert!(with("WAYLAND_DISPLAY", ""));
+        assert!(with("WSL_DISTRO_NAME", ""));
+        assert!(with("WSL_INTEROP", "  "));
+        assert!(with("container", ""));
+        // Desktop sessions, WSL, and containers are excluded from headless mode.
         assert!(!with("DISPLAY", ":0"));
         assert!(!with("WAYLAND_DISPLAY", "wayland-0"));
+        assert!(!with("WSL_DISTRO_NAME", "Ubuntu"));
+        assert!(!with("WSL_INTEROP", "/run/WSL/123_interop"));
+        assert!(!with("container", "docker"));
+        assert!(!with("container", "podman"));
+        assert!(!linux_headless(|_| None, true));
+    }
+
+    #[test]
+    fn auto_budget_checks_battery_at_most_once() {
+        use std::cell::Cell;
+        struct Counting {
+            battery: bool,
+            headless: bool,
+            calls: Cell<usize>,
+        }
+        impl Machine for Counting {
+            fn on_battery(&self) -> bool {
+                self.calls.set(self.calls.get() + 1);
+                self.battery
+            }
+            fn headless(&self) -> bool {
+                self.headless
+            }
+            fn cores(&self) -> usize {
+                14
+            }
+            fn p_cores(&self) -> usize {
+                10
+            }
+        }
+        for (battery, headless) in [(false, false), (false, true), (true, false), (true, true)] {
+            let m = Counting { battery, headless, calls: Cell::new(0) };
+            let _ = Budget::of(Mode::Auto, &m);
+            assert_eq!(m.calls.get(), 1, "battery={battery} headless={headless}");
+        }
     }
 
     #[test]

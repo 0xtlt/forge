@@ -468,12 +468,15 @@ the machine a build uses:
 
 | mode | cargo's `-j` | `-Zthreads` | macOS quality of service |
 |---|---|---|---|
-| `auto` (default) on AC power | cores - 4, at least 1 | 2, 1 for units LLVM generates code for | default |
+| `auto` (default) on AC power (desktop, WSL, container) | cores − min(4, cores / 4) (all cores if ≤ 4) | 2, 1 for units LLVM generates code for | default |
 | `auto` on battery, `eco` | half the performance cores, at least 1 | 1 | utility |
-| `max` | every core | 4 | default |
+| `max`, or `auto` in CI / headless Linux on AC | every core | 4 | default |
 
-The power source is `pmset -g batt`'s, and AC where that cannot be asked
-(other systems, desktops). Utility quality of service is
+The power source is `pmset -g batt`'s on macOS, `/sys/class/power_supply` on
+Linux, and AC where that cannot be asked (other systems, desktops). Headless
+Linux means Linux without `DISPLAY` or `WAYLAND_DISPLAY`, outside WSL
+(`WSL_DISTRO_NAME` / `WSL_INTEROP`) and containers (`/.dockerenv` or
+`container`), while on AC power. Utility quality of service is
 `/usr/sbin/taskpolicy -c utility`, when it exists: macOS keeps the compilers
 away from the performance cores' boost clocks. `forge run`, `test` and `bench`
 only run the compilers that way, not your programs.
@@ -557,12 +560,24 @@ no C file. This covers compiler calls that resolve `cc`, `c++`, `clang`,
   header, or one that appears, is a miss. The key also covers the compiler
   (and the SDK), the options and, with debug information, the working
   directory and the contents of every file read.
-* An object is shared between worktrees unless it contains a path of one of
-  them, such as debug information for a generated header.
+* For cached `-c` compilations, when the compiler supports `-ffile-prefix-map`
+  and the caller did not pass a prefix-map or coverage/profile flag, Forge
+  adds `-ffile-prefix-map=<target_dir>/=/forge-target/` so generated headers
+  and sources under `target/` (such as `OUT_DIR`) produce worktree-independent
+  debug information and `__FILE__` expansions and are shared across worktrees.
+  Workspace C/C++ files are not remapped and keep their real paths; to step
+  into generated files under `target/` in a debugger, map `/forge-target` back
+  to `<target_dir>` (for example `settings set target.source-map /forge-target
+  <target_dir>` in `lldb` or `set substitute-path /forge-target <target_dir>`
+  in `gdb`).
+* An object that still contains a local worktree path (for example, a workspace
+  file with debug info, an explicit path macro, or a compiler without
+  `-ffile-prefix-map`) stays keyed to its own worktree.
 * Only `-c` of one source with `-o` is cached. Links, several sources,
-  options that read or write other files, dependency files without `-MF` and
-  `-MT`, and compilations that fail go to the compiler unchanged. Failures
-  are never stored.
+  sanitizers, coverage/profile flags, options that read or write other files,
+  dependency files without `-MF` and `-MT`, and compilations that fail go to
+  the compiler unchanged (with no `-ffile-prefix-map` added). Failures are
+  never stored.
 * The build's last line counts the objects (`C/C++: 312 objects reused, 0
   compiled`); `forge store status` shows the cache and `forge store gc` prunes
   it with the same limits as the store (`--max-size` applies to each).
