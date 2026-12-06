@@ -53,6 +53,32 @@ Choices that keep it fast:
 
 Adding a target means writing a new `forge-<isa>` crate that implements `TargetIsa`, plus an object writer in `forge-object` if the format is new. The IR, optimizer, register allocator and rustc frontend are target-independent.
 
+## Stack slot lifetimes
+
+`lifetime_start ssN` and `lifetime_end ssN` bound the lifetimes of a stack slot. `rustc_codegen_forge` emits them from MIR `StorageLive`/`StorageDead` for locals that own a slot when optimizing. The inliner keeps the callee's markers. For an addressed callee slot without a start of its own, and for byval copies, it adds a start in the call block, plus ends at the continuation and at the start of the call's unwind pad. The `stack_color` pass, late in the pipeline, uses them to let slots share storage, then deletes every marker. Passes that run after it, the backends, and the module passes after the late pipeline see no markers.
+
+**Contract.** A marker has no operands, no results and no memory effect, but it is not pure: it stays where it was put.
+
+- `lifetime_start` begins a new lifetime with undefined contents. After `lifetime_end`, the slot must not be accessed (directly or through a pointer) until its next start.
+- A slot with no start marker is open from its first `stack_addr` to the end of the function, and a lifetime with no end stays open to the end of the function.
+- Passes must not move a start later, move an end earlier, or move slot accesses or calls across a marker of that slot. They must not delete a start while other starts of the slot remain.
+- A marker clobbers its slot for passes that remember memory: copy forwarding (`memcpyopt`, `heapfwd`), store-back removal (`dse`) and load widening (`vecload`) forget what they know of any location that may be in the slot (`AliasInfo::marker_clobbers`). Reusing a value loaded or stored before a restart (`cse`, `slotfwd`) stays sound: the new lifetime's contents are undefined.
+- `cfg_simplify` bypasses a block that holds only ends and a jump from predecessors that end in a jump, copying the ends into them, and drops ends in front of a `return` or `trap` it duplicates.
+- Deleting ends, or every marker of a slot, is always sound. A pass that cannot keep the rules (speculation, loop rotation, dead-loop removal, store-backs) does that: it drops the ends it would move, or all markers of a slot whose start it would disturb (`util::unmark_*`). `compact` and `dce` drop the markers of slots that no `stack_addr` names any more.
+- Markers do not count toward size budgets (`Function::block_size`, `size_of`).
+
+**Liveness** (`crates/forge-opt/src/stackcolor.rs`). Each value's pointer provenance is a point of a lattice: not yet known, a literal constant (null or dangling: no object), one slot plus a constant offset, *opaque* (a parameter, a load, a call result, a global address, any other op), or several objects. Provenance flows through `iadd`/`isub`/`band`/`bor`, `nonnull`/`bitcast`, `select` and block parameters. A slot merged with a constant keeps its provenance. Merged with an opaque value or another slot, it gives several objects. A pointer plus an opaque integer stays in the pointer's slot. A slot *escapes* when a pointer to it is stored, returned, passed to a call that is not `nocapture`, used by any other op, or merged into several objects. Per instruction, the pass records reads, full or partial writes, starts, ends, `stack_addr` of unmarked slots, non-null address comparisons (`icmp`), and *unknown* accesses (calls and memory operations through pointers of unknown origin). Three dataflow sets are solved over the whole CFG, with no block limit:
+
+- *Open* (forward): set by a start or an unmarked `stack_addr`, cleared by an end.
+- *Written* (forward): set by a write, cleared by a start.
+- *Read later* (backward): set by a read, cleared by a start or a full write. An end does not clear it, so a read that a pass sank past an end still counts.
+
+A slot is live where it is open and escaped, or where it is both written and read later. Two slots interfere when one is live at a point where the other is accessed: a direct access, or an unknown access while an escaped slot is open. Two escaped slots that are open together interfere where the later one opens. An unknown access adds the pairs of open escaped slots and slots holding data, recorded from the smaller side. Coloring is greedy, largest slot first. A slot joins a color of at least its size with none of its conflicts: one of the same size and alignment first, then one that is aligned enough, then one whose alignment it raises (only up to 16). Under `stack_protector basic`, a byte buffer (alignment 1, at least 8 bytes) only shares with slots of alignment 1, so the function keeps its canary.
+
+Escaped slots without markers whose address is taken in the entry block are open on every path, so they keep their storage and are not analyzed. The per-block sets and the conflict matrix take at most 8 MiB: in larger functions, the largest slots that fit are colored. A work budget of 2^27 bit-set word operations bounds the rest. Past it, a function keeps its slots, or the slots not yet colored keep theirs. The markers are always deleted.
+
+Loops are handled by the dataflow itself (the sets are solved to a fixed point over back edges). Unwind paths are ordinary CFG edges. MIR has no `StorageDead` on cleanup paths, so caller locals stay open there unless the inliner bracketed them.
+
 ## The front-end and the store
 
 `forge` sets itself as Cargo's `RUSTC_WRAPPER`, like sccache does. Cargo keeps doing dependency resolution, scheduling, fingerprints and build scripts. `forge` sees every rustc invocation, so it can choose the backend per crate and fall back to LLVM for a crate it cannot compile.

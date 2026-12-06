@@ -322,6 +322,14 @@ impl<'tcx> CPlace<'tcx> {
         CPlace { inner: CPlaceInner::VarPair(va, vb), layout }
     }
 
+    /// The slot a local made by [`CPlace::new_stack_slot`] owns whole, if it has one.
+    pub fn own_stack_slot(&self) -> Option<StackSlot> {
+        match self.inner {
+            CPlaceInner::Addr(Pointer { base: PointerBase::Stack(ss), offset: 0 }, None) => Some(ss),
+            _ => None,
+        }
+    }
+
     pub fn for_ptr(ptr: Pointer, layout: TyAndLayout<'tcx>) -> Self {
         CPlace { inner: CPlaceInner::Addr(ptr, None), layout }
     }

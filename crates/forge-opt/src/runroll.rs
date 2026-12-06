@@ -52,7 +52,7 @@ fn has_small_loop_with_select(f: &Function) -> bool {
     let ana = crate::util::analyses_loops(f);
     ana.li().loops.iter().any(|l| {
         (l.blocks.len() == 1 || l.blocks.len() == 2)
-            && l.blocks.iter().map(|&b| f.block_insts(b).len()).sum::<usize>() <= MAX_BODY + 8
+            && l.blocks.iter().map(|&b| f.block_size(b)).sum::<usize>() <= MAX_BODY + 8
             && l.blocks.iter().any(|&b| {
                 f.block_insts(b).iter().any(|&i| matches!(f.inst(i), InstData::Select { .. }))
             })
@@ -151,7 +151,7 @@ fn find(f: &Function, done: &[Block]) -> Option<Plan> {
         if dest.block != h || cfg.preds(b).len() != 1 {
             continue;
         }
-        let size = f.block_insts(h).len() + f.block_insts(b).len();
+        let size = f.block_size(h) + f.block_size(b);
         if size > MAX_BODY {
             continue;
         }
@@ -225,7 +225,7 @@ fn find(f: &Function, done: &[Block]) -> Option<Plan> {
 /// `H(..): ...; brif c, H(back..), E(..)` with `c` = `p' != end` (or the
 /// `==` form exiting), `p'` = `p + k` the back-edge value of param `p`.
 fn find_self_loop(f: &Function, h: Block) -> Option<Plan> {
-    if f.blocks[h.index()].cold || f.block_insts(h).len() > MAX_BODY {
+    if f.blocks[h.index()].cold || f.block_size(h) > MAX_BODY {
         return None;
     }
     for &i in f.block_insts(h) {

@@ -569,3 +569,20 @@ fn stack_protector_mode_roundtrips_through_text_and_wire() {
     }
     assert!(parse_module("func @f() export {\n  stack_protector sometimes\nblock0:\n  return\n}\n").is_err());
 }
+
+#[test]
+fn lifetime_markers_round_trip_through_text_and_wire() {
+    let text = "decl @use(i64) import\n\nfunc @f() export {\n  ss0 = slot 4096 align 8\n  ss1 = slot 4096 align 8\nblock0:\n  lifetime_start ss0\n  v0 = stack_addr ss0\n  call @use(v0)\n  lifetime_end ss0\n  lifetime_start ss1\n  v1 = stack_addr ss1\n  call @use(v1)\n  lifetime_end ss1\n  return\n}\n";
+    let m = parse_module(text).unwrap();
+    verify_module(&m).unwrap();
+    assert_eq!(module_to_string(&m), text);
+    let f = m.bodies[1].as_ref().unwrap();
+    let marked: Vec<_> = f.layout_insts().filter_map(|(_, i)| f.inst(i).lifetime_slot()).collect();
+    assert_eq!(marked.len(), 4);
+    assert_eq!(f.block_size(f.layout[0]), 5);
+    let decoded = crate::sidecar::decode_wire_module(&crate::sidecar::encode_wire_module(&m).unwrap()).unwrap();
+    verify_module(&decoded).unwrap();
+    assert_eq!(module_to_string(&decoded), text);
+    assert!(parse_module("func @f() export {\nblock0:\n  lifetime_start ss0\n  return\n}\n").is_err());
+    assert!(parse_module("func @f() export {\n  ss0 = slot 8 align 8\nblock0:\n  v0 = lifetime_end ss0\n  return\n}\n").is_err());
+}

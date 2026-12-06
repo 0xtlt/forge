@@ -86,6 +86,14 @@ pub enum StackProtector {
 impl StackProtector {
     pub const ALL: [StackProtector; 4] = [StackProtector::None, StackProtector::Basic, StackProtector::Strong, StackProtector::All];
 
+    /// Smallest buffer `Basic` protects (LLVM's `ssp-buffer-size`).
+    pub const BASIC_BUFFER_SIZE: u32 = 8;
+
+    /// Is `s` shaped like the byte buffer `Basic` protects (alignment 1, at least [`Self::BASIC_BUFFER_SIZE`] bytes)?
+    pub fn is_basic_buffer(s: &StackSlotData) -> bool {
+        s.align <= 1 && s.size >= Self::BASIC_BUFFER_SIZE
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             StackProtector::None => "none",
@@ -474,6 +482,8 @@ impl Function {
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::Fence { .. }
+            | InstData::LifetimeStart { .. }
+            | InstData::LifetimeEnd { .. }
             | InstData::Vconst { .. }
             | InstData::LandingPad
             | InstData::Trap { .. } => {}
@@ -566,6 +576,8 @@ impl Function {
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::Fence { .. }
+            | InstData::LifetimeStart { .. }
+            | InstData::LifetimeEnd { .. }
             | InstData::Vconst { .. }
             | InstData::LandingPad
             | InstData::Trap { .. } => {}
@@ -780,6 +792,16 @@ impl Function {
             self.for_each_arg(inst, |v| counts[self.resolve(v).index()] += 1);
         }
         counts
+    }
+
+    /// Instructions of `b` that make code (all but lifetime markers), for size limits.
+    pub fn block_size(&self, b: Block) -> usize {
+        self.size_of(self.block_insts(b))
+    }
+
+    /// [`Function::block_size`] of a list of instructions.
+    pub fn size_of(&self, insts: &[Inst]) -> usize {
+        insts.iter().filter(|&&i| !self.insts[i.index()].is_lifetime_marker()).count()
     }
 
     /// Rough size estimate used by inlining heuristics.

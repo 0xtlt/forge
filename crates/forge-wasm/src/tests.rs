@@ -2930,3 +2930,42 @@ fn compacts_more_than_128_simultaneously_live_locals() {
     assert!(declared_locals(&compiled.code) >= 131);
     let _ = validate_wasm_object(&compile_wasm_module(&m));
 }
+
+#[test]
+fn lifetime_markers_emit_no_code() {
+    let marked = r#"ptr32
+decl @use(i32) import
+
+func @f(i64) export {
+  ss0 = slot 4096 align 8
+  ss1 = slot 64 align 16
+block0(n: i64):
+  lifetime_start ss0
+  p = stack_addr ss0
+  call @use(p)
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  lifetime_start ss1
+  q = stack_addr ss1
+  call @use(q)
+  lifetime_end ss1
+  one = iconst.i64 1
+  j = iadd i, one
+  c = icmp ult j, n
+  brif c, block1(j), block2
+block2:
+  call @use(p)
+  lifetime_end ss0
+  return
+}
+"#;
+    let unmarked: String = marked.lines().filter(|l| !l.trim_start().starts_with("lifetime_")).map(|l| format!("{l}\n")).collect();
+    let code = |ir: &str| {
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let backend = isa(Triple::parse("wasm32-unknown-unknown").unwrap());
+        backend.compile_function(&m.decls, m.bodies[1].as_ref().unwrap(), &mut CodegenContext::new()).unwrap().code
+    };
+    assert_eq!(code(marked), code(&unmarked));
+}

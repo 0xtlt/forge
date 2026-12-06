@@ -2795,6 +2795,7 @@ impl<'a> LowerCx<'a> {
             InstData::Fence { .. } => {
                 // Single-threaded wasm32: memory fence is a no-op.
             }
+            InstData::LifetimeStart { .. } | InstData::LifetimeEnd { .. } => {}
             InstData::LandingPad => {
                 let res = self.slot(self.func.first_result(inst));
                 self.emit_i32_const(0);

@@ -442,6 +442,12 @@ impl<'a> FunctionBuilder<'a> {
         let ptr = self.func.ptr_ty();
         self.ins1(InstData::StackAddr { slot, offset }, ptr)
     }
+    pub fn lifetime_start(&mut self, slot: StackSlot) {
+        self.ins(InstData::LifetimeStart { slot }, &[]);
+    }
+    pub fn lifetime_end(&mut self, slot: StackSlot) {
+        self.ins(InstData::LifetimeEnd { slot }, &[]);
+    }
     pub fn symbol_addr(&mut self, sym: Symbol, offset: i32) -> Value {
         let ptr = self.func.ptr_ty();
         self.ins1(InstData::SymbolAddr { sym, offset }, ptr)

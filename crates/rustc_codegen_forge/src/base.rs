@@ -294,6 +294,8 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub caller_location: Option<CValue<'tcx>>,
     /// Emit `nonnull` markers (only when optimizing).
     pub emit_nonnull: bool,
+    /// Emit slot lifetime markers for `StorageLive`/`StorageDead` (only when optimizing).
+    pub emit_lifetimes: bool,
     /// Where a call of the terminator being translated unwinds to.
     pub unwind_dest: Option<Block>,
     /// Landing pad per MIR cleanup block.
@@ -908,6 +910,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             local_map: IndexVec::with_capacity(mir.local_decls.len()),
             caller_location: None,
             emit_nonnull: tcx.sess.opts.optimize != rustc_session::config::OptLevel::No,
+            emit_lifetimes: tcx.sess.opts.optimize != rustc_session::config::OptLevel::No,
             unwind_dest: None,
             landing_pads: FxHashMap::default(),
             terminate_pads: Vec::new(),
@@ -1376,9 +1379,18 @@ fn codegen_stmt<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, stmt: &Statement<'tcx>)
             let lval = codegen_place(fx, to_place_and_rval.0);
             codegen_rvalue(fx, lval, &to_place_and_rval.1);
         }
-        StatementKind::StorageLive(_)
-        | StatementKind::StorageDead(_)
-        | StatementKind::ConstEvalCounter
+        StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
+            if fx.emit_lifetimes
+                && let Some(slot) = fx.local_map[*local].own_stack_slot()
+            {
+                if matches!(stmt.kind, StatementKind::StorageLive(_)) {
+                    fx.bcx.lifetime_start(slot);
+                } else {
+                    fx.bcx.lifetime_end(slot);
+                }
+            }
+        }
+        StatementKind::ConstEvalCounter
         | StatementKind::Nop
         | StatementKind::FakeRead(..)
         | StatementKind::PlaceMention(..)

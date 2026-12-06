@@ -269,6 +269,8 @@ fn remove_one(f: &mut Function) -> bool {
         if !progress {
             continue;
         }
+        // The loop's markers go with it; a start there may have opened a lifetime used past the loop.
+        crate::util::unmark_blocks(f, &l.blocks);
         // Redirect the entry edges to the exit.
         let preds: SmallVec<[Block; 4]> = cfg.preds(h).iter().copied().filter(|p| !in_loop.contains(p.index())).collect();
         for p in preds {

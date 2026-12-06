@@ -406,6 +406,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
         match *d {
             InstData::Store { addr, offset, value, .. } => alias.may_alias(&loc(f, addr, offset as i64, f.value_type(value).bytes() as u64), &sl),
             InstData::MemOp { args: [dst, _, _], .. } => alias.may_alias(&loc(f, dst, 0, u64::MAX), &sl),
+            InstData::LifetimeStart { .. } | InstData::LifetimeEnd { .. } => alias.marker_clobbers(f, i, &sl),
             // A `no_write` callee neither changes nor frees `src`.
             InstData::Call { .. } | InstData::CallIndirect { .. } => !is_read(i) && crate::fnattr::inst_clobbers(cx, d),
             ref d => d.writes_memory(),

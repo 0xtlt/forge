@@ -249,6 +249,10 @@ fn remove_store_backs(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                     }
                     continue;
                 }
+                InstData::LifetimeStart { .. } | InstData::LifetimeEnd { .. } => {
+                    intact.retain(|_, l| !alias.marker_clobbers(f, i, l));
+                    continue;
+                }
                 ref d if d.writes_memory() || d.is_sync_barrier() => None,
                 _ => continue,
             };

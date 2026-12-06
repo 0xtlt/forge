@@ -232,6 +232,9 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
                         }
                     }
                 }
+                InstData::LifetimeStart { .. } | InstData::LifetimeEnd { .. } => {
+                    facts.retain(|fa| !alias.marker_clobbers(f, i, &fa.dst) && !alias.marker_clobbers(f, i, &fa.src_loc));
+                }
                 ref d if d.is_call() => {
                     if cx.attrs.is_some() {
                         facts.retain(|fa| !alias.call_may_write(f, cx, i, &fa.dst) && !alias.call_may_write(f, cx, i, &fa.src_loc));
@@ -277,6 +280,7 @@ fn source_kept(
             InstData::MemOp { args: [d, _, n], .. } => {
                 slot_of(f, d) != Some(slot) && alias.may_alias(&loc(f, d, 0, const_len(f, n).unwrap_or(u64::MAX)), src)
             }
+            InstData::LifetimeStart { .. } | InstData::LifetimeEnd { .. } => alias.marker_clobbers(f, i, src),
             ref d if d.is_call() => {
                 if cx.attrs.is_some() {
                     alias.call_may_write(f, cx, i, src)
@@ -793,6 +797,7 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
     let mut reach: Option<Option<(Vec<u32>, Vec<u32>)>> = None;
     let mut dirty = BitSet::new(ns);
     let mut removed: Vec<Inst> = Vec::new();
+    let mut merged: SmallVec<[StackSlot; 8]> = SmallVec::new();
     // New address instructions, each to be placed before its user.
     let mut placed: rustc_hash::FxHashMap<Inst, SmallVec<[Inst; 2]>> = rustc_hash::FxHashMap::default();
     let mut touched_blocks: Vec<Block> = Vec::new();
@@ -1003,6 +1008,8 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
         removed.push(mc);
         dirty.insert(ss.index());
         dirty.insert(ds.index());
+        merged.push(ss);
+        merged.push(ds);
         for &(ci, _, _) in &accs {
             if !touched_blocks.contains(&chain[ci]) {
                 touched_blocks.push(chain[ci]);
@@ -1015,6 +1022,8 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
     if removed.is_empty() {
         return false;
     }
+    // One slot now holds both lifetimes: neither's markers bound it any more.
+    crate::util::drop_lifetime_markers(f, |s| merged.contains(&s));
     for b in touched_blocks {
         let old = std::mem::take(&mut f.blocks[b.index()].insts);
         let mut new = Vec::with_capacity(old.len() + 8);

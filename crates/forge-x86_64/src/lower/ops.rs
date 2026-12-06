@@ -221,6 +221,7 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::LockCmpxchg { sz: nat_sz(ty), mem, rnew });
                 self.emit(MInst::Mov { rd, rm: rr(RAX) });
             }
+            InstData::LifetimeStart { .. } | InstData::LifetimeEnd { .. } => {}
             InstData::Fence { order } => {
                 if order == AtomicOrdering::SeqCst {
                     self.emit(MInst::Mfence);

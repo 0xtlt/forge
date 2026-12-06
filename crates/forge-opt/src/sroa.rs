@@ -1405,6 +1405,11 @@ fn store_back_block(f: &mut Function, dest: Block, fields: &[FieldBack]) -> Bloc
 /// for the edges that store the same). A value that reaches every edge
 /// into a block dominates it.
 fn insert_store_backs(f: &mut Function, mut todo: Vec<StoreBack>) {
+    // A store-back can land before the slot's start marker on the edge: its markers no longer bound it.
+    let backed: SmallVec<[StackSlot; 8]> = todo.iter().flat_map(|x| x.fields.iter().map(|&(s, _, _)| s)).collect();
+    if !backed.is_empty() {
+        crate::util::drop_lifetime_markers(f, |s| backed.contains(&s));
+    }
     if todo.iter().map(|x| x.fields.len()).sum::<usize>() <= MAX_PRIVATE_STORE_BACKS {
         for x in todo {
             let sb = f.create_block();

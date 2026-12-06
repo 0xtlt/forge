@@ -1323,7 +1323,7 @@ pub fn jump_thread(f: &mut Function) -> bool {
     let any = f.layout.iter().any(|&b| {
         Some(b) != entry
             && !f.blocks[b.index()].params.is_empty()
-            && f.block_insts(b).len() <= MAX_BODY + 1
+            && f.block_size(b) <= MAX_BODY + 1
             && f.terminator(b).is_some_and(|t| matches!(f.inst(t), InstData::Brif { .. } | InstData::Switch { .. }))
     });
     if !any {
@@ -1696,7 +1696,7 @@ fn thread_one(
                 continue;
             }
             let insts = f.block_insts(b);
-            if insts.len() > MAX_BODY + 1 {
+            if f.size_of(insts) > MAX_BODY + 1 {
                 continue;
             }
             let Some((&term, body)) = insts.split_last() else { continue };
@@ -1762,7 +1762,7 @@ fn thread_one(
             continue;
         }
         let insts = f.block_insts(b);
-        if insts.len() > MAX_BODY + 1 {
+        if f.size_of(insts) > MAX_BODY + 1 {
             continue;
         }
         let (&term, body) = insts.split_last()?;

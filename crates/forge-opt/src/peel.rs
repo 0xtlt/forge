@@ -94,7 +94,7 @@ fn analyze(f: &Function, cx: &PassCtx, h: Block) -> Option<(Vec<Block>, Inst, us
 /// [`analyze`] with the CFG and loops of `f` at hand.
 fn analyze_in(f: &Function, cx: &PassCtx, h: Block, cfg: &Cfg, li: &LoopInfo) -> Option<(Vec<Block>, Inst, usize, usize)> {
     let l = li.loops.iter().find(|l| l.header == h)?;
-    let size: usize = l.blocks.iter().map(|&b| f.block_insts(b).len()).sum();
+    let size: usize = l.blocks.iter().map(|&b| f.block_size(b)).sum();
     if size > MAX_LOOP {
         return None;
     }

@@ -2312,6 +2312,12 @@ impl AliasInfo {
         self.root.get(v.index()).copied().unwrap_or(ROOT_NONE)
     }
 
+    /// Is `i` a lifetime marker of a slot `l` may be in? What `l` held is gone past it (docs/architecture.md).
+    #[inline]
+    pub fn marker_clobbers(&self, f: &Function, i: Inst, l: &Loc) -> bool {
+        f.inst(i).lifetime_slot().is_some_and(|s| self.may_alias(&Loc { base: Base::Slot(s), off: 0, size: u64::MAX }, l))
+    }
+
     /// Can a call (or other opaque memory effect) touch `l`?
     #[inline]
     pub fn call_may_touch(&self, l: &Loc) -> bool {

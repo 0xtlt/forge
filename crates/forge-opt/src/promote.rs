@@ -99,7 +99,7 @@ fn promote_one(f: &mut Function, cx: &PassCtx) -> bool {
             in_loop.insert(b.index());
         }
         let Some(ph) = preheader(f, cfg, l, &in_loop) else { continue };
-        let Some(mem) = memory_insts(f, cx, l) else { continue };
+        let Some((mem, marked_slots)) = memory_insts(f, cx, l) else { continue };
         // Candidates: the locations stored with an address made outside.
         let mut cands: SmallVec<[(Base, i64, Type); 4]> = SmallVec::new();
         for &i in &mem {
@@ -120,7 +120,7 @@ fn promote_one(f: &mut Function, cx: &PassCtx) -> bool {
         }
         for (base, off, ty) in cands {
             let a = alias.get_or_insert_with(|| AliasInfo::compute_with_lower_bounds_rpo(f, &dt.rpo, cx));
-            if let Some(plan) = check(f, cx, cfg, dt, li, l, &in_loop, ph, &mem, a, base, off, ty) {
+            if let Some(plan) = check(f, cx, cfg, dt, li, l, &in_loop, ph, &mem, &marked_slots, a, base, off, ty) {
                 apply(f, cfg, dt, l, &in_loop, ph, &plan);
                 return true;
             }
@@ -149,8 +149,9 @@ fn preheader(f: &Function, cfg: &Cfg, l: &Loop, in_loop: &BitSet) -> Option<Bloc
 /// it rules out promotion altogether: an unwinding call or `invoke` (the
 /// unwind edge would leave without the store), an atomic or a fence (other
 /// threads may read the location in between), another memory access.
-fn memory_insts(f: &Function, cx: &PassCtx, l: &Loop) -> Option<Vec<Inst>> {
+fn memory_insts(f: &Function, cx: &PassCtx, l: &Loop) -> Option<(Vec<Inst>, SmallVec<[StackSlot; 4]>)> {
     let mut mem = Vec::new();
+    let mut marked_slots: SmallVec<[StackSlot; 4]> = SmallVec::new();
     for &b in &l.blocks {
         for &i in f.block_insts(b) {
             match *f.inst(i) {
@@ -162,12 +163,17 @@ fn memory_insts(f: &Function, cx: &PassCtx, l: &Loop) -> Option<Vec<Inst>> {
                     mem.push(i);
                 }
                 InstData::Invoke { .. } => return None,
+                InstData::LifetimeStart { slot } | InstData::LifetimeEnd { slot } => {
+                    if !marked_slots.contains(&slot) {
+                        marked_slots.push(slot);
+                    }
+                }
                 ref d if d.reads_memory() || d.writes_memory() => return None,
                 _ => {}
             }
         }
     }
-    (mem.len() <= MAX_MEM).then_some(mem)
+    (mem.len() <= MAX_MEM).then_some((mem, marked_slots))
 }
 
 fn defined_outside(f: &Function, iblock: &[Block], v: Value, in_loop: &BitSet) -> bool {
@@ -200,6 +206,7 @@ fn check(
     in_loop: &BitSet,
     ph: Block,
     mem: &[Inst],
+    marked_slots: &[StackSlot],
     a: &AliasInfo,
     base: Base,
     off: i64,
@@ -207,6 +214,14 @@ fn check(
 ) -> Option<Plan> {
     let size = u64::from(ty.bytes());
     let target = Loc { base, off, size };
+    // Never hoist a load before a slot's `lifetime_start` or sink a store past its `lifetime_end`.
+    for &slot in marked_slots {
+        if base == Base::Slot(slot)
+            || a.may_alias(&Loc { base: Base::Slot(slot), off: 0, size: u64::MAX }, &target)
+        {
+            return None;
+        }
+    }
     let mut accesses: SmallVec<[Inst; 8]> = SmallVec::new();
     let mut load_flags = MemFlags(!0);
     let mut store_flags = MemFlags(!0);
@@ -835,5 +850,58 @@ block0(v0: i64):
         assert!(changed, "{t}");
         let at = t.find("  store").unwrap();
         assert!(t[at..].lines().nth(1).unwrap().starts_with("  jump block"), "{t}");
+    }
+
+    /// A stack slot with `lifetime_start` or `lifetime_end` inside the loop must
+    /// not be promoted across the loop: hoisting a load into the preheader moves
+    /// it before `lifetime_start`, and sinking a store to exits moves it past
+    /// `lifetime_end`. Markers on an unrelated slot still allow promotion.
+    #[test]
+    fn lifetime_markers_in_loop_prevent_promoting_that_slot() {
+        let make = |before_body: &str, after_body: &str| {
+            format!(
+                r#"
+func @f(i64) -> i64 export {{
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(n: i64):
+  p = stack_addr ss0
+  zero = iconst.i64 0
+  store zero, p
+  c0 = icmp ult zero, n
+  brif c0, block4, block3
+block4:
+  jump block1(zero)
+block1(i: i64):
+{before_body}
+  v = load.i64 p
+  w = iadd v, i
+  store w, p
+{after_body}
+  one = iconst.i64 1
+  j = iadd i, one
+  c = icmp ult j, n
+  brif c, block1(j), block3
+block3:
+  r = load.i64 p
+  return r
+}}
+"#
+            )
+        };
+        // Both start and end, start only, or end only on ss0 block promotion.
+        for (before, after) in [
+            ("  lifetime_start ss0", "  lifetime_end ss0"),
+            ("  lifetime_start ss0", ""),
+            ("", "  lifetime_end ss0"),
+        ] {
+            let src = make(before, after);
+            let (t, changed) = promote(&src, &[]);
+            assert!(!changed, "{before} / {after}:\n{t}");
+        }
+        // Markers on an unrelated slot ss1 do not block promoting ss0.
+        let unrelated = make("  lifetime_start ss1", "  lifetime_end ss1");
+        let (t, changed) = promote(&unrelated, &[]);
+        assert!(changed, "{t}");
     }
 }
