@@ -10,7 +10,10 @@ use rustc_index::Idx;
 use rustc_middle::ty::{self, Instance, InstanceKind, ShimKind, Ty, TyCtxt};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_span::Spanned;
+#[cfg(forge_rustc_1_100)]
 use rustc_target::callconv::{ArgAbi, ArgAttribute, ArgAttributes, ArgExtension, CastTarget, FnAbi, IndirectMode, PassMode};
+#[cfg(not(forge_rustc_1_100))]
+use rustc_target::callconv::{ArgAbi, ArgAttribute, ArgAttributes, ArgExtension, CastTarget, FnAbi, PassMode};
 use smallvec::{SmallVec, smallvec};
 
 use crate::base::{FunctionCx, LocalInfo, codegen_operand, codegen_place, ptr_ty, scalar_to_ir};
@@ -80,7 +83,10 @@ pub(crate) fn arg_param_count(mode: &PassMode) -> usize {
         PassMode::Direct(_) | PassMode::Indirect { meta_attrs: None, .. } => 1,
         #[cfg(not(forge_rustc_1_102))]
         PassMode::Pair(..) | PassMode::Indirect { meta_attrs: Some(_), .. } => 2,
+        #[cfg(forge_rustc_1_100)]
         PassMode::Cast { cast, pad_i32_count } => *pad_i32_count as usize + cast_target_to_params(cast).len(),
+        #[cfg(not(forge_rustc_1_100))]
+        PassMode::Cast { cast, pad_i32 } => usize::from(*pad_i32) + cast_target_to_params(cast).len(),
     }
 }
 
@@ -95,8 +101,11 @@ fn cast_arguments_keep_padding_and_register_offsets() {
     for (cast, expected) in cases {
         let parts: Vec<_> = cast_target_to_params(&cast).iter().map(|(offset, ty)| (offset.bytes(), *ty)).collect();
         assert_eq!(parts, expected);
-        let mode = PassMode::Cast { cast: Box::new(cast), pad_i32_count: 2 };
-        assert_eq!(arg_param_count(&mode), 2 + expected.len());
+        #[cfg(forge_rustc_1_100)]
+        let (mode, pad_count) = (PassMode::Cast { cast: Box::new(cast), pad_i32_count: 2 }, 2);
+        #[cfg(not(forge_rustc_1_100))]
+        let (mode, pad_count) = (PassMode::Cast { cast: Box::new(cast), pad_i32: true }, 1);
+        assert_eq!(arg_param_count(&mode), pad_count + expected.len());
     }
 }
 
@@ -115,8 +124,15 @@ fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> Smal
             ],
             _ => bug(format_args!("pair pass mode on {:?}", arg.layout.ty)),
         },
+        #[cfg(forge_rustc_1_100)]
         PassMode::Cast { ref cast, pad_i32_count } => {
             let mut v: SmallVec<[AbiParam; 2]> = (0..pad_i32_count).map(|_| AbiParam::new(Type::I32)).collect();
+            v.extend(cast_target_to_params(cast).into_iter().map(|(_, t)| AbiParam::new(t)));
+            v
+        }
+        #[cfg(not(forge_rustc_1_100))]
+        PassMode::Cast { ref cast, pad_i32 } => {
+            let mut v: SmallVec<[AbiParam; 2]> = if pad_i32 { smallvec![AbiParam::new(Type::I32)] } else { smallvec![] };
             v.extend(cast_target_to_params(cast).into_iter().map(|(_, t)| AbiParam::new(t)));
             v
         }
@@ -125,9 +141,30 @@ fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> Smal
             let ptr = ptr_ty(tcx);
             smallvec![AbiParam::new(ptr), AbiParam::new(ptr)]
         }
+        #[cfg(forge_rustc_1_100)]
         PassMode::Indirect { attrs, mode, .. } => {
             let ptr = ptr_ty(tcx);
             if mode == IndirectMode::OnStack {
+                if tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 || tcx.sess.target.is_like_windows {
+                    tcx.dcx().fatal("rustc_codegen_forge: byval arguments require a SysV x86-64 target");
+                }
+                let size = u32::try_from(arg.layout.size.bytes()).unwrap_or_else(|_| tcx.dcx().fatal("byval argument too large"));
+                let align = attrs.pointee_align.unwrap_or(crate::layout_align(arg.layout)).bytes() as u32;
+                return smallvec![AbiParam { ty: ptr, ext: ArgExt::None, purpose: forge_ir::ArgPurpose::ByVal { size, align } }];
+            }
+            // rustc: the callee "can capture the address of the argument,
+            // but not the provenance".
+            let purpose = if attrs.regular.contains(rustc_target::callconv::ArgAttribute::CapturesAddress) {
+                forge_ir::ArgPurpose::ByRef
+            } else {
+                forge_ir::ArgPurpose::Normal
+            };
+            smallvec![AbiParam { ty: ptr, ext: ext_of(attrs), purpose }]
+        }
+        #[cfg(not(forge_rustc_1_100))]
+        PassMode::Indirect { attrs, on_stack, .. } => {
+            let ptr = ptr_ty(tcx);
+            if on_stack {
                 if tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 || tcx.sess.target.is_like_windows {
                     tcx.dcx().fatal("rustc_codegen_forge: byval arguments require a SysV x86-64 target");
                 }
@@ -289,15 +326,23 @@ fn pointer_facts_follow_rustc_lane_by_lane() {
             PassMode::IndirectUnsized { attrs: a, meta_attrs: shared },
             PassMode::Indirect { attrs: a, address_space: None, mode: IndirectMode::Pointer },
         );
-        #[cfg(not(forge_rustc_1_102))]
+        #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
         let (unsized_indirect, indirect) = (
             PassMode::Indirect { attrs: a, meta_attrs: Some(shared), address_space: None, mode: IndirectMode::Pointer },
             PassMode::Indirect { attrs: a, meta_attrs: None, address_space: None, mode: IndirectMode::Pointer },
         );
+        #[cfg(not(forge_rustc_1_100))]
+        let (unsized_indirect, indirect) = (
+            PassMode::Indirect { attrs: a, meta_attrs: Some(shared), on_stack: false },
+            PassMode::Indirect { attrs: a, meta_attrs: None, on_stack: false },
+        );
         assert_eq!(mode_facts(&unsized_indirect)[..], [facts, fs]);
         assert_eq!(mode_facts(&indirect)[..], [facts]);
     }
+    #[cfg(forge_rustc_1_100)]
     let cast = PassMode::Cast { cast: Box::new(CastTarget::from(Uniform::new(Reg::i64(), Size::from_bytes(16)))), pad_i32_count: 1 };
+    #[cfg(not(forge_rustc_1_100))]
+    let cast = PassMode::Cast { cast: Box::new(CastTarget::from(Uniform::new(Reg::i64(), Size::from_bytes(16)))), pad_i32: true };
     for mode in [PassMode::Ignore, PassMode::Direct(shared), PassMode::Pair(int, shared), cast] {
         assert_eq!(mode_facts(&mode).len(), arg_param_count(&mode));
     }
@@ -367,8 +412,18 @@ pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'
     let mut args = fn_abi.args.iter().map(|arg| {
         let arg = call_arg_abi(tcx, fn_abi.c_variadic, arg);
         let mut parts = arg_abi_params(tcx, &arg);
+        #[cfg(forge_rustc_1_100)]
+        let unpadded_cast = match arg.mode {
+            PassMode::Cast { ref cast, pad_i32_count: 0 } => Some(cast),
+            _ => None,
+        };
+        #[cfg(not(forge_rustc_1_100))]
+        let unpadded_cast = match arg.mode {
+            PassMode::Cast { ref cast, pad_i32: false } => Some(cast),
+            _ => None,
+        };
         if groups
-            && let PassMode::Cast { ref cast, pad_i32_count: 0 } = arg.mode
+            && let Some(cast) = unpadded_cast
             && cast.prefix.is_empty()
             && !parts.is_empty()
         {
@@ -419,8 +474,13 @@ fn cvalue_for_param<'tcx>(
         PassMode::Ignore => return None,
         PassMode::Direct(_) => fx.mark_value(CValue::by_val(vals[0], arg_abi.layout)),
         PassMode::Pair(..) => fx.mark_value(CValue::by_val_pair(vals[0], vals[1], arg_abi.layout)),
+        #[cfg(forge_rustc_1_100)]
         PassMode::Cast { ref cast, pad_i32_count } => {
             from_casted_value(fx, &vals[pad_i32_count as usize..], arg_abi.layout, &cast_target_to_params(cast))
+        }
+        #[cfg(not(forge_rustc_1_100))]
+        PassMode::Cast { ref cast, pad_i32 } => {
+            from_casted_value(fx, &vals[usize::from(pad_i32)..], arg_abi.layout, &cast_target_to_params(cast))
         }
         #[cfg(not(forge_rustc_1_102))]
         PassMode::Indirect { meta_attrs: Some(_), .. } => CValue::by_ref_unsized(Pointer::new(vals[0]), vals[1], arg_abi.layout),
@@ -656,12 +716,26 @@ fn adjust_arg_for_abi<'tcx>(
             let (a, b) = arg.load_scalar_pair(fx);
             smallvec![a, b]
         }
+        #[cfg(forge_rustc_1_100)]
         PassMode::Cast { ref cast, pad_i32_count } => {
             let mut v: SmallVec<[Value; 2]> = (0..pad_i32_count).map(|_| fx.bcx.iconst(Type::I32, 0)).collect();
             v.extend(to_casted_value(fx, arg, cast));
             v
         }
+        #[cfg(not(forge_rustc_1_100))]
+        PassMode::Cast { ref cast, pad_i32 } => {
+            let mut v: SmallVec<[Value; 2]> = if pad_i32 { smallvec![fx.bcx.iconst(Type::I32, 0)] } else { smallvec![] };
+            v.extend(to_casted_value(fx, arg, cast));
+            v
+        }
+        #[cfg(forge_rustc_1_100)]
         PassMode::Indirect { mode: IndirectMode::OnStack, .. } => {
+            // The native caller copies these bytes to its outgoing frame.
+            let (ptr, _) = arg.force_stack(fx);
+            smallvec![ptr.get_addr(fx)]
+        }
+        #[cfg(not(forge_rustc_1_100))]
+        PassMode::Indirect { on_stack: true, .. } => {
             // The native caller copies these bytes to its outgoing frame.
             let (ptr, _) = arg.force_stack(fx);
             smallvec![ptr.get_addr(fx)]

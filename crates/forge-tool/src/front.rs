@@ -973,8 +973,12 @@ fn toolchain_with_driver(rustup_home: &Path, driver: &str) -> Option<Toolchain> 
     dirs.retain(|dir| has_driver(dir, driver));
     dirs.sort_by_key(|dir| {
         let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let pinned = name.starts_with("nightly-2") || name.as_bytes().first().is_some_and(u8::is_ascii_digit);
-        (!pinned, name)
+        let short = name.strip_suffix(HOST_TARGET).and_then(|n| n.strip_suffix('-')).unwrap_or(&name);
+        let pinned = short.starts_with("nightly-2")
+            || (short.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && short.bytes().filter(|&b| b == b'.').count() >= 2);
+        let minor = short.as_bytes().first().is_some_and(u8::is_ascii_digit);
+        (!pinned, !minor, name)
     });
     dirs.iter().find_map(|dir| Toolchain::in_dir(dir, Source::Plugin))
 }
@@ -3881,6 +3885,31 @@ mod tests {
         let tc = |version: &str| Toolchain { cargo: PathBuf::new(), rustc: PathBuf::new(), version: version.into(), source: Source::Nightly };
         assert!(marker.built_for(&tc(version)));
         assert!(!marker.built_for(&tc(&version.replace("8eb778d04094", "6181cc4f077f"))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn toolchain_with_driver_prefers_patch_pin_over_minor_channel() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = store::test_dir("driver-patch-pin");
+        let driver = "rustc_driver-fedcba9876543210";
+        for dir_name in [format!("1.99-{HOST_TARGET}"), format!("1.99.1-{HOST_TARGET}"), format!("stable-{HOST_TARGET}")] {
+            let dir = home.join("toolchains").join(dir_name);
+            let bin = dir.join("bin");
+            let lib = dir.join("lib");
+            fs::create_dir_all(&bin).unwrap();
+            fs::create_dir_all(&lib).unwrap();
+            let rustc = bin.join("rustc");
+            fs::write(&rustc, format!("#!/bin/sh\nprintf 'rustc 1.99.1 (58cf8f9c3)\\nhost: {HOST_TARGET}\\nrelease: 1.99.1\\n'\n")).unwrap();
+            fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+            let cargo = bin.join("cargo");
+            fs::write(&cargo, "#!/bin/sh\necho cargo 1.99.1\n").unwrap();
+            fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(lib.join(format!("lib{driver}.dylib")), "").unwrap();
+        }
+        let chosen = toolchain_with_driver(&home, driver).unwrap();
+        assert_eq!(chosen.name().as_deref(), Some("1.99.1"));
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
