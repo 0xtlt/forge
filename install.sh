@@ -65,7 +65,8 @@ USAGE
         die "the Linux release needs glibc; build Forge from source on musl systems"
     fi
 
-    fetch() { curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 300 "$@"; }
+    # -q first: no ~/.curlrc (a proxy, `insecure`) in the way of the download.
+    fetch() { curl -q --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 300 "$@"; }
 
     case "$VERSION" in
         latest|stable|"")
