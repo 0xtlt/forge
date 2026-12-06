@@ -2245,16 +2245,15 @@ fn publishes_rlib(parsed: &CargoArgs, toolchain: &Toolchain, dir: &Path, manifes
     roots_publish().unwrap_or(true)
 }
 
-/// Where it is noted that the builds of the current directory with this
-/// plugin have a unit LLVM links, and keep the native code of their
-/// libraries (`FORGE_LAZY_LIBS=0`).
-fn eager_note_path(cmd: &Command, store_root: &Path) -> Option<PathBuf> {
+/// Where it is noted that the builds of `dir` with this plugin have a
+/// unit LLVM links, and keep the native code of their libraries
+/// (`FORGE_LAZY_LIBS=0`).
+fn eager_note_path(cmd: &Command, store_root: &Path, dir: &Path) -> Option<PathBuf> {
     let backend = cmd.get_envs().find(|(k, _)| *k == "__FORGE_BACKEND_ID")?.1?.to_owned();
-    let cwd = std::env::current_dir().ok()?;
     let mut h = Sha256::new();
     h.field("forge-eager-libs");
     h.field(backend.to_string_lossy().as_bytes());
-    h.field(cwd.to_string_lossy().as_bytes());
+    h.field(dir.to_string_lossy().as_bytes());
     Some(store_root.join("v1/eager").join(h.hex()))
 }
 
@@ -2614,7 +2613,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     }
     // A unit LLVM links was found here by an earlier build (see below):
     // the libraries keep their native code.
-    let eager_note = eager_note_path(&cmd, &store_root);
+    let note_dir = fs::canonicalize(&project_dir).unwrap_or_else(|_| project_dir.clone());
+    let eager_note = eager_note_path(&cmd, &store_root, &note_dir);
     if eager_note.as_ref().is_some_and(|p| p.exists()) && std::env::var_os("FORGE_LAZY_LIBS").is_none() {
         cmd.env("FORGE_LAZY_LIBS", "0");
     }
@@ -4304,5 +4304,16 @@ mod tests {
         let summary = summarize(log).expect("expected summary");
         assert!(summary.contains("1 unit from the store"), "{summary}");
         assert!(summary.contains("1 compiled (1 added to the store)"), "{summary}");
+    }
+
+    #[test]
+    fn eager_note_path_hashes_given_dir_not_process_cwd() {
+        let mut cmd = Command::new("cargo");
+        cmd.env("__FORGE_BACKEND_ID", "backend-1");
+        let store = Path::new("/tmp/store");
+        let cwd = std::env::current_dir().unwrap();
+        let other = cwd.join("other-project");
+        assert_ne!(eager_note_path(&cmd, store, &other), eager_note_path(&cmd, store, &cwd));
+        assert_eq!(eager_note_path(&cmd, store, &other), eager_note_path(&cmd, store, &other));
     }
 }
