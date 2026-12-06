@@ -8,9 +8,10 @@
 //!
 //! Blobs are content-addressed, so identical outputs are stored once.
 //! Manifests are addressed by the unit's inputs (see `wrapper.rs`). Files
-//! enter and leave the store with APFS `clonefile`: the project's `target/`
-//! and the store share the same disk blocks, copy-on-write, so neither can
-//! corrupt the other. Off APFS (or across volumes) it degrades to a copy.
+//! enter and leave the store as copy-on-write clones on APFS and Linux
+//! filesystems with reflink support: the project's `target/` and the store
+//! share the same disk blocks, so neither can corrupt the other. Where cloning
+//! is unsupported (or across volumes), Forge falls back to a copy.
 //!
 //! Integrity: every blob is named by the SHA-256 of its content and every
 //! manifest records the digest and size of each output, so all reads are
