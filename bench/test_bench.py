@@ -921,5 +921,140 @@ class SecurityValidationAndRobustnessTests(unittest.TestCase):
             self.assertTrue(any(r["suite"] == "programs" for r in data["regressions"]))
 
 
+class SymlinkCopyAndFixturesTests(unittest.TestCase):
+    def test_copy_project_tree_preserves_dangling_and_valid_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "bun-origin"
+            fixture_dir = src / "test" / "cli" / "install" / "registry" / "fixtures" / "old_pnpm_node_modules"
+            fixture_dir.mkdir(parents=True)
+            (src / "src").mkdir()
+            (src / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+            (src / "target").mkdir()
+            (src / "target" / "ignored.txt").write_text("skip\n", encoding="utf-8")
+            (src / "build").mkdir()
+            (src / "build" / "ignored.txt").write_text("skip\n", encoding="utf-8")
+            (src / "scripts" / "build" / "rust").mkdir(parents=True)
+            (src / "scripts" / "build" / "rust" / "units.ts").write_text("// keep nested build dir\n", encoding="utf-8")
+            (src / ".git").mkdir()
+            (src / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+            dangling = fixture_dir / "basic-1"
+            os.symlink("../../nonexistent-target/basic-1", dangling)
+            valid_link = src / "src" / "alias.rs"
+            os.symlink("main.rs", valid_link)
+
+            dst = root / "bun-cargo"
+            bench.copy_project_tree(src, dst, ignore_names=(".git",), ignore_root_only=("build", "target"))
+
+            copied_dangling = dst / "test" / "cli" / "install" / "registry" / "fixtures" / "old_pnpm_node_modules" / "basic-1"
+            self.assertTrue(copied_dangling.is_symlink())
+            self.assertFalse(copied_dangling.exists())
+            self.assertEqual(os.readlink(copied_dangling), "../../nonexistent-target/basic-1")
+
+            copied_valid = dst / "src" / "alias.rs"
+            self.assertTrue(copied_valid.is_symlink())
+            self.assertEqual(os.readlink(copied_valid), "main.rs")
+            self.assertEqual(copied_valid.read_text(encoding="utf-8"), "fn main() {}\n")
+
+            self.assertFalse((dst / "target").exists())
+            self.assertFalse((dst / "build").exists())
+            self.assertFalse((dst / ".git").exists())
+            self.assertTrue((dst / "scripts" / "build" / "rust" / "units.ts").is_file())
+
+            freed = bench.cleanup_directory(dst)
+            self.assertGreater(freed, 0)
+            self.assertFalse(dst.exists())
+
+    def test_find_leaf_rs_file_skips_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            (proj / "src").mkdir(parents=True)
+            os.symlink("does-not-exist.rs", proj / "src" / "a_dangling.rs")
+            real = proj / "src" / "z_real.rs"
+            real.write_text("pub fn ok() {}\n", encoding="utf-8")
+            os.symlink("z_real.rs", proj / "src" / "b_symlink.rs")
+            self.assertEqual(bench.find_leaf_rs_file(proj), real)
+
+    def test_run_bun_suite_handles_dangling_symlinks_in_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bun_src = root / "fake-bun"
+            units_ts = bun_src / "scripts" / "build" / "rust" / "units.ts"
+            units_ts.parent.mkdir(parents=True)
+            units_ts.write_text(
+                "function unitManifest() {\n"
+                "  if (!isHost) args.push(...plan.plannedWith.rustflags);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (bun_src / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "nightly-2026-11-14"\n', encoding="utf-8")
+            fixture_dir = bun_src / "test" / "cli" / "install" / "registry" / "fixtures" / "old_pnpm_node_modules"
+            fixture_dir.mkdir(parents=True)
+            os.symlink("../missing-pkg", fixture_dir / "basic-1")
+
+            fake_plugin = root / bench.plugin_filename()
+            fake_plugin.write_bytes(b"so")
+            bundle = {"forge_bin": root / "forge", "plugins": {"nightly-2026-11-14": fake_plugin}}
+
+            seen_cwds: list[Path] = []
+
+            def fake_run_timed(cmd, **kwargs):
+                cwd = Path(kwargs["cwd"])
+                seen_cwds.append(cwd)
+                self.assertTrue((cwd / "test/cli/install/registry/fixtures/old_pnpm_node_modules/basic-1").is_symlink())
+                patched = (cwd / "scripts/build/rust/units.ts").read_text(encoding="utf-8")
+                self.assertIn("__forgeBackendFlag", patched)
+                return {
+                    "returncode": 1,
+                    "timed_out": False,
+                    "wall_s": 0.01,
+                    "cpu_s": 0.01,
+                    "stdout": "",
+                    "stderr": "simulated build stop",
+                }
+
+            with (
+                patch.object(bench, "check_bun_prerequisites", return_value=[]),
+                patch.object(bench, "ensure_toolchain_installed", return_value=True),
+                patch.object(bench, "run_timed", side_effect=fake_run_timed),
+            ):
+                res = bench.run_bun_suite(
+                    root,
+                    root / "work",
+                    bundle,
+                    bundle,
+                    bun_dir=str(bun_src),
+                    bun_ref=None,
+                    baseline_ref="v0.1.3",
+                    head_ref="HEAD",
+                    max_fallback_retries=1,
+                )
+
+            self.assertEqual(res["status"], "failed")
+            self.assertEqual(res["bun_toolchain"], "nightly-2026-11-14")
+            self.assertEqual(len(seen_cwds), 3)
+            for label in ("cargo", "baseline", "head"):
+                self.assertEqual(res[label]["error"], "simulated build stop")
+
+    def test_all_copytree_calls_in_bench_py_use_symlinks_true(self) -> None:
+        import ast
+
+        tree = ast.parse(BENCH_PATH.read_text(encoding="utf-8"))
+        copytree_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "copytree"
+        ]
+        self.assertGreaterEqual(len(copytree_calls), 1)
+        for call in copytree_calls:
+            kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
+            self.assertIn("symlinks", kw, msg=f"copytree at line {call.lineno} missing symlinks=True")
+            self.assertIsInstance(kw["symlinks"], ast.Constant)
+            self.assertIs(kw["symlinks"].value, True)
+
+
 if __name__ == "__main__":
     unittest.main()

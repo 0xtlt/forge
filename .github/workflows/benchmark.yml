@@ -461,9 +461,11 @@ jobs:
           FROM ubuntu:24.04
           ENV DEBIAN_FRONTEND=noninteractive
           RUN apt-get update && apt-get install -y --no-install-recommends \
-                build-essential ca-certificates git python3 pkg-config libssl-dev \
-                zlib1g-dev cmake clang libfontconfig1-dev libx11-dev \
-                libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev \
+                build-essential ca-certificates curl git python3 pkg-config libssl-dev \
+                zlib1g-dev cmake clang libclang-dev libudev-dev libasound2-dev liblzma-dev \
+                libfontconfig1-dev libfreetype6-dev libegl1-mesa-dev libgl1-mesa-dev \
+                libgles2-mesa-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev \
+                libxrandr-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
               && rm -rf /var/lib/apt/lists/*
           EOF
           docker build -q -t forge-sandbox-external docker-ctx

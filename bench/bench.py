@@ -1036,16 +1036,42 @@ def run_programs_suite(
 # ---------------------------------------------------------------------------
 
 
+def copy_project_tree(
+    src: Path,
+    dst: Path,
+    *,
+    ignore_names: tuple[str, ...] = (".git",),
+    ignore_root_only: tuple[str, ...] = ("target",),
+) -> None:
+    """Copy a project checkout preserving symlinks (including dangling test fixtures).
+
+    ``ignore_root_only`` names (such as ``build`` or ``target``) are skipped only at the
+    top level of ``src`` so nested source directories like Bun's ``scripts/build/`` are
+    preserved intact.
+    """
+    src_resolved = src.resolve()
+    any_depth = set(ignore_names)
+    root_only = set(ignore_root_only)
+
+    def _ignore(dirpath: str, names: list[str]) -> set[str]:
+        ignored = {n for n in names if n in any_depth}
+        if root_only and Path(dirpath).resolve() == src_resolved:
+            ignored.update(n for n in names if n in root_only)
+        return ignored
+
+    shutil.copytree(src, dst, symlinks=True, ignore=_ignore)
+
+
 def find_leaf_rs_file(project_dir: Path, preferred: Path | None = None) -> Path | None:
-    if preferred and preferred.is_file():
+    if preferred and preferred.is_file() and not preferred.is_symlink():
         return preferred
     for candidate in (project_dir / "src" / "main.rs", project_dir / "src" / "lib.rs"):
-        if candidate.is_file():
+        if candidate.is_file() and not candidate.is_symlink():
             return candidate
     rs_files = sorted(
         p
         for p in project_dir.rglob("*.rs")
-        if "target" not in p.parts and ".git" not in p.parts
+        if "target" not in p.parts and ".git" not in p.parts and p.is_file() and not p.is_symlink()
     )
     return rs_files[0] if rs_files else None
 
@@ -1117,7 +1143,7 @@ def run_cargo_project_suite(
 
     # Pre-fetch dependencies once into a staging copy so Cargo.lock & crate downloads are outside timed region.
     fetch_copy = suite_work / "fetch-copy"
-    shutil.copytree(src_dir, fetch_copy, ignore=shutil.ignore_patterns("target", ".git"))
+    copy_project_tree(src_dir, fetch_copy, ignore_names=(".git",), ignore_root_only=("target",))
     subprocess.run([cargo_bin, f"+{toolchain}", "fetch", "-q"], cwd=fetch_copy, env=base_env, capture_output=True)
     shared_lock = fetch_copy / "Cargo.lock" if (fetch_copy / "Cargo.lock").is_file() else None
 
@@ -1133,7 +1159,7 @@ def run_cargo_project_suite(
 
     for label, prefix_cmd, plugin in variants:
         proj_copy = suite_work / f"proj-{label}"
-        shutil.copytree(src_dir, proj_copy, ignore=shutil.ignore_patterns("target", ".git"))
+        copy_project_tree(src_dir, proj_copy, ignore_names=(".git",), ignore_root_only=("target",))
         if shared_lock and not (proj_copy / "Cargo.lock").is_file():
             shutil.copy2(shared_lock, proj_copy / "Cargo.lock")
 
@@ -1625,7 +1651,7 @@ def run_bun_suite(
 
     for label, plugin in variants:
         copy_dir = bun_work / f"bun-{label}"
-        shutil.copytree(bun_src, copy_dir, ignore=shutil.ignore_patterns("build", ".git", "target"))
+        copy_project_tree(bun_src, copy_dir, ignore_names=(".git",), ignore_root_only=("build", "target"))
         patch_bun_rust_scripts(copy_dir)
 
         build_dir = copy_dir / "build" / "release"
