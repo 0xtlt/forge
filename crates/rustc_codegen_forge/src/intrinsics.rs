@@ -632,6 +632,9 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 // `f(data)` unwinding lands in a catching pad, which hands
                 // the exception to `catch_fn(data, exception)`: result 1.
                 crate::base::declare_personality(fx);
+                if fx.mcx.msvc_eh {
+                    crate::base::define_msvc_catch_typeinfo(fx.mcx);
+                }
                 let ok = fx.bcx.create_block();
                 let caught = fx.bcx.create_block();
                 fx.bcx.set_cold(caught);
