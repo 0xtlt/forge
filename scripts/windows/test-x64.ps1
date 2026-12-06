@@ -69,6 +69,16 @@ function Compare-Program([string]$source, [string]$strategy) {
     }
 }
 
+if (!$unwinds -and $PSCmdlet.ParameterSetName -eq 'suite' -and $Suite -eq 'Smoke') {
+    # Without funclets the backend must stop, not compile without cleanup pads.
+    $obj = Join-Path $dir 'refused.o'
+    & cmd.exe /d /c "rustc --edition=2021 --target $Target -Cpanic=unwind `"-Zcodegen-backend=$dll`" --emit=obj tests\rust\hello.rs -o `"$obj`" 2> `"$obj.stderr`""
+    $message = [IO.File]::ReadAllText("$obj.stderr")
+    if ($LASTEXITCODE -eq 0 -or $message -notmatch 'panic=unwind .* is not yet implemented for x86_64-pc-windows-msvc') {
+        throw "panic=unwind was not refused for ${Target}: $message"
+    }
+    Write-Output "panic=unwind refused for $Target"
+}
 if ($PSCmdlet.ParameterSetName -eq 'program' -or $Suite -eq 'Smoke') {
     if (!$Programs) { $Programs = @('hello', 'arith') }
     foreach ($name in $Programs) {
