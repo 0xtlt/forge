@@ -893,7 +893,7 @@ fn rustc_assembler(triple: &str, cc_set: bool, clang: bool, source: &Path) -> st
         return Ok(None);
     }
     let Ok(rustc) = std::env::current_exe() else { return Ok(None) };
-    if !rustc.file_stem().is_some_and(|s| s.to_string_lossy().starts_with("rustc")) {
+    if !rustc.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("rustc")) {
         return Ok(None);
     }
     let stub = source.with_extension("rs");
