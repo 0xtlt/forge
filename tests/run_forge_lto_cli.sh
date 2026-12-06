@@ -54,9 +54,9 @@ fn main() {
 RS
 rustc --crate-type rlib -Clinker-plugin-lto plain.rs
 rustc --crate-type rlib -Clinker-plugin-lto asm.rs
-"$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort --crate-type rlib plain.rs --out-dir llvm
-"$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort --crate-type rlib asm.rs --out-dir llvm
-"$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort main.rs -L llvm --extern plain=llvm/libplain.rlib --extern asm=llvm/libasm.rlib -o want
+command rustc "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort --crate-type rlib plain.rs --out-dir llvm
+command rustc "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort --crate-type rlib asm.rs --out-dir llvm
+command rustc "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort main.rs -L llvm --extern plain=llvm/libplain.rlib --extern asm=llvm/libasm.rlib -o want
 want=$(./want)
 
 # The dependency with assembly: kept opaque and relinked from its rlib, while
@@ -145,7 +145,7 @@ fi
 cat > main2.rs <<'RS'
 fn main() { let mut x = 1u64; for i in 0..1000 { x = plain::mix(x, i); } println!("{x}"); }
 RS
-"$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort main2.rs --extern plain=llvm/libplain.rlib -o want2
+command rustc "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort main2.rs --extern plain=llvm/libplain.rlib -o want2
 for lto in fat thin; do
     FORGE_TIME=1 rustc -Clto=$lto main2.rs --extern plain=libplain.rlib -o got2 2> plain.log || { cat plain.log; fail "-Clto=$lto exe: build"; continue; }
     if [ "$(./got2)" = "$(./want2)" ] && grep -q "whole program of 2 crates" plain.log; then ok "-Clto=$lto exe: whole program, same output"; else cat plain.log; fail "-Clto=$lto exe"; fi
