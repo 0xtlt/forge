@@ -1,15 +1,24 @@
 # Unified 3-way benchmark suite: cargo (LLVM) vs forge <baseline> vs forge <head>.
 #
-# Security architecture:
+# Security architecture & isolation boundaries:
 #   - Triggered ONLY via workflow_dispatch (never pull_request / pull_request_target).
 #   - Top-level permissions: {} (strict zero permissions by default).
-#   - Stage 1 (build-forge) has contents: read ONLY, persist-credentials: false,
-#     and builds baseline + head binaries + a self-contained bench harness artifact.
-#   - Stage 2 benchmark jobs run with permissions: {}, zero secrets, no git
-#     credentials on disk, and ephemeral runners so untrusted third-party build.rs
-#     scripts (e.g. top-500 crates.io) cannot access tokens or repo write APIs.
+#   - Stage 1 (build-forge-linux, build-forge-macos) has contents: read ONLY,
+#     persist-credentials: false, builds baseline + head binaries from 0xtlt/forge
+#     and stages a self-contained bench harness artifact.
+#   - Untrusted third-party Stage 2 workloads (bench-external-linux: laravel/freya,
+#     bench-bun: oven-sh/bun, bench-top500: crates.io top-N) run strictly on Linux
+#     inside unprivileged Docker containers:
+#       * --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges:true
+#       * Default isolated PID namespace (host Runner.Worker & ACTIONS_RUNTIME_TOKEN
+#         are not visible inside the container).
+#       * No Docker socket mounted; no GITHUB_* or ACTIONS_* env vars passed in.
+#       * Harness, prebuilt Forge binaries, and host rustup toolchains mounted :ro;
+#         only a dedicated per-job /work directory is writable.
+#   - macOS (macos-15) runs ONLY trusted internal suites (bench-core-macos:
+#     programs, synbench, realworld from 0xtlt/forge itself — zero third-party build.rs).
 #   - All workflow_dispatch inputs are passed via env: variables (never interpolated
-#     into run: strings) and strictly validated by bench/bench.py.
+#     into run: strings) and strictly validated before execution.
 name: Benchmark
 
 on:
@@ -37,7 +46,7 @@ on:
         default: ""
         type: string
       top_crates:
-        description: Number of top crates.io crates to benchmark
+        description: Number of top crates.io crates to benchmark (1..1000)
         required: false
         default: "500"
         type: string
@@ -55,22 +64,12 @@ env:
   NO_COLOR: "1"
 
 jobs:
-  build-forge:
-    name: build forge (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+  build-forge-linux:
+    name: build forge (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            upload_harness: true
-          - os: macos-15
-            target: aarch64-apple-darwin
-            upload_harness: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -82,7 +81,7 @@ jobs:
       - name: Install stable toolchain (1.100.1)
         run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
 
-      - name: Resolve and validate refs
+      - name: Resolve and validate refs and inputs
         id: refs
         env:
           INPUT_BASELINE_REF: ${{ inputs.baseline_ref }}
@@ -91,9 +90,8 @@ jobs:
           INPUT_MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct }}
         run: |
           python3 - <<'PY'
-          import os
+          import importlib.util, math, os
           from pathlib import Path
-          import importlib.util
 
           spec = importlib.util.spec_from_file_location("forge_bench", "bench/bench.py")
           mod = importlib.util.module_from_spec(spec)
@@ -110,18 +108,21 @@ jobs:
           head_sha = mod.resolve_git_sha(Path("."), head_ref)
 
           top_n = int(raw_top)
-          if top_n < 1 or top_n > 5000:
-              raise SystemExit(f"invalid top_crates: {top_n}")
+          if top_n < 1 or top_n > 1000:
+              raise SystemExit(f"invalid top_crates (must be 1..=1000): {top_n}")
           max_reg = float(raw_reg)
-          if max_reg < 0.0 or max_reg > 1000.0:
-              raise SystemExit(f"invalid max_regression_pct: {max_reg}")
+          if not math.isfinite(max_reg) or max_reg < 0.0 or max_reg > 1000.0:
+              raise SystemExit(f"invalid max_regression_pct (must be finite and 0..=1000): {raw_reg!r}")
+
+          head_tc = mod.parse_rust_toolchain_toml(Path("."))
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"baseline_ref={base_ref}\n")
               fh.write(f"head_ref={head_ref}\n")
               fh.write(f"baseline_sha={base_sha}\n")
               fh.write(f"head_sha={head_sha}\n")
-          print(f"Resolved baseline={base_ref} ({base_sha[:10]}), head={head_ref} ({head_sha[:10]})")
+              fh.write(f"head_tc={head_tc}\n")
+          print(f"Resolved baseline={base_ref} ({base_sha[:10]}), head={head_ref} ({head_sha[:10]}), tc={head_tc}")
           PY
 
       - name: Build baseline Forge artifacts
@@ -142,10 +143,10 @@ jobs:
             --ref "$HEAD_REF" \
             --extra-toolchains 1.100.1
 
-      - name: Upload Forge binary artifacts
+      - name: Upload Linux Forge binary artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: forge-bins-${{ matrix.target }}
+          name: forge-bins-x86_64-unknown-linux-gnu
           path: |
             dist/baseline
             dist/head
@@ -153,7 +154,6 @@ jobs:
           if-no-files-found: error
 
       - name: Stage self-contained benchmark harness
-        if: matrix.upload_harness
         env:
           INPUT_SUITES: ${{ inputs.suites }}
           INPUT_TOP_CRATES: ${{ inputs.top_crates }}
@@ -168,6 +168,14 @@ jobs:
           cp -R bench/compile/synbench harness/bench/compile/synbench
           cp -R bench/realworld harness/bench/realworld
           cp rust-toolchain.toml harness/rust-toolchain.toml
+          python3 - <<'PY'
+          import importlib.util
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location("forge_bench", "bench/bench.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          mod.prepare_synbench_input(Path("."), Path("harness/bench/compile/synbench"))
+          PY
           if [ "$INPUT_SUITES" = "all" ] || [ "$INPUT_SUITES" = "bun" ]; then
             git branch -f bench-baseline "$BASELINE_SHA"
             git branch -f bench-head "$HEAD_SHA"
@@ -185,7 +193,6 @@ jobs:
           fi
 
       - name: Upload benchmark harness artifact
-        if: matrix.upload_harness
         uses: actions/upload-artifact@v4
         with:
           name: bench-harness
@@ -193,21 +200,117 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  bench-core:
-    name: core (${{ matrix.target }})
-    needs: [build-forge]
+  build-forge-macos:
+    name: build forge (aarch64-apple-darwin)
     if: inputs.suites == 'all' || inputs.suites == 'core'
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-toolchain
+
+      - name: Resolve and validate refs and inputs
+        id: refs
+        env:
+          INPUT_BASELINE_REF: ${{ inputs.baseline_ref }}
+          INPUT_HEAD_REF: ${{ inputs.head_ref }}
+          INPUT_MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct }}
+        run: |
+          python3 - <<'PY'
+          import importlib.util, math, os
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location("forge_bench", "bench/bench.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+
+          raw_base = os.environ.get("INPUT_BASELINE_REF", "").strip()
+          raw_head = os.environ.get("INPUT_HEAD_REF", "").strip()
+          raw_reg = os.environ.get("INPUT_MAX_REGRESSION_PCT", "5").strip()
+
+          base_ref = mod.validate_git_ref(raw_base) if raw_base else mod.detect_latest_semver_tag(Path("."))
+          head_ref = mod.validate_git_ref(raw_head) if raw_head else "HEAD"
+          base_sha = mod.resolve_git_sha(Path("."), base_ref)
+          head_sha = mod.resolve_git_sha(Path("."), head_ref)
+          max_reg = float(raw_reg)
+          if not math.isfinite(max_reg) or max_reg < 0.0 or max_reg > 1000.0:
+              raise SystemExit(f"invalid max_regression_pct (must be finite and 0..=1000): {raw_reg!r}")
+          head_tc = mod.parse_rust_toolchain_toml(Path("."))
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"baseline_ref={base_ref}\n")
+              fh.write(f"head_ref={head_ref}\n")
+              fh.write(f"baseline_sha={base_sha}\n")
+              fh.write(f"head_sha={head_sha}\n")
+              fh.write(f"head_tc={head_tc}\n")
+          PY
+
+      - name: Build baseline Forge artifacts
+        env:
+          BASELINE_REF: ${{ steps.refs.outputs.baseline_ref }}
+        run: |
+          python3 bench/bench.py \
+            --build-only-to dist/baseline \
+            --ref "$BASELINE_REF"
+
+      - name: Build head Forge artifacts
+        env:
+          HEAD_REF: ${{ steps.refs.outputs.head_ref }}
+        run: |
+          python3 bench/bench.py \
+            --build-only-to dist/head \
+            --ref "$HEAD_REF"
+
+      - name: Upload macOS Forge binary artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-bins-aarch64-apple-darwin
+          path: |
+            dist/baseline
+            dist/head
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Stage macOS core benchmark harness
+        run: |
+          set -euo pipefail
+          mkdir -p harness/bench/compile
+          cp bench/bench.py harness/bench/bench.py
+          chmod +x harness/bench/bench.py
+          cp -R bench/programs harness/bench/programs
+          cp -R bench/compile/synbench harness/bench/compile/synbench
+          cp -R bench/realworld harness/bench/realworld
+          cp rust-toolchain.toml harness/rust-toolchain.toml
+          python3 - <<'PY'
+          import importlib.util
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location("forge_bench", "bench/bench.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          mod.prepare_synbench_input(Path("."), Path("harness/bench/compile/synbench"))
+          PY
+
+      - name: Upload macOS core harness artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-harness-macos
+          path: harness
+          retention-days: 1
+          if-no-files-found: error
+
+  bench-core-linux:
+    name: core (x86_64-unknown-linux-gnu)
+    needs: [build-forge-linux]
+    if: inputs.suites == 'all' || inputs.suites == 'core'
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions: {}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: macos-15
-            target: aarch64-apple-darwin
     steps:
       - name: Download benchmark harness
         uses: actions/download-artifact@v4
@@ -218,7 +321,7 @@ jobs:
       - name: Download prebuilt Forge binaries
         uses: actions/download-artifact@v4
         with:
-          name: forge-bins-${{ matrix.target }}
+          name: forge-bins-x86_64-unknown-linux-gnu
           path: prebuilt
 
       - name: Install pinned Rust toolchain
@@ -231,91 +334,162 @@ jobs:
       - name: Run core benchmark suites
         env:
           INPUT_MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct }}
-          TARGET_TRIPLE: ${{ matrix.target }}
         run: |
           python3 bench/bench.py \
             --only programs,synbench,realworld \
             --baseline-bin-dir prebuilt/baseline \
             --head-bin-dir prebuilt/head \
             --max-regression "$INPUT_MAX_REGRESSION_PCT" \
-            --json "results/core-${TARGET_TRIPLE}.json"
+            --json results/core-x86_64-unknown-linux-gnu.json
 
       - name: Upload core benchmark results
         uses: actions/upload-artifact@v4
         with:
-          name: bench-result-core-${{ matrix.target }}
+          name: bench-result-core-x86_64-unknown-linux-gnu
           path: results/*.json
           retention-days: 1
           if-no-files-found: error
 
-  bench-external:
-    name: external laravel+freya (${{ matrix.target }})
-    needs: [build-forge]
-    if: inputs.suites == 'all' || inputs.suites == 'external'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+  bench-core-macos:
+    name: core (aarch64-apple-darwin)
+    needs: [build-forge-macos]
+    if: inputs.suites == 'all' || inputs.suites == 'core'
+    runs-on: macos-15
+    timeout-minutes: 60
     permissions: {}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: macos-15
-            target: aarch64-apple-darwin
     steps:
-      - name: Download benchmark harness
+      - name: Download macOS core harness
         uses: actions/download-artifact@v4
         with:
-          name: bench-harness
+          name: bench-harness-macos
           path: .
 
       - name: Download prebuilt Forge binaries
         uses: actions/download-artifact@v4
         with:
-          name: forge-bins-${{ matrix.target }}
+          name: forge-bins-aarch64-apple-darwin
           path: prebuilt
 
-      - name: Install Linux GUI/build headers for Freya & Laravel
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libssl-dev libfontconfig1-dev libx11-dev \
-            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
-
-      - name: Install Rust toolchains
+      - name: Install pinned Rust toolchain
         run: |
           set -euo pipefail
           chmod +x prebuilt/baseline/bin/forge prebuilt/head/bin/forge
           channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --component rustc-dev,llvm-tools,rust-src
-          rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
 
-      - name: Run laravel and freya suites
+      - name: Run trusted internal core suites on macOS
         env:
           INPUT_MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct }}
-          TARGET_TRIPLE: ${{ matrix.target }}
         run: |
           python3 bench/bench.py \
-            --only laravel,freya \
-            --stable-toolchain 1.100.1 \
+            --only programs,synbench,realworld \
             --baseline-bin-dir prebuilt/baseline \
             --head-bin-dir prebuilt/head \
             --max-regression "$INPUT_MAX_REGRESSION_PCT" \
-            --json "results/external-${TARGET_TRIPLE}.json"
+            --json results/core-aarch64-apple-darwin.json
 
-      - name: Upload external benchmark results
+      - name: Upload macOS core benchmark results
         uses: actions/upload-artifact@v4
         with:
-          name: bench-result-external-${{ matrix.target }}
+          name: bench-result-core-aarch64-apple-darwin
           path: results/*.json
           retention-days: 1
           if-no-files-found: error
 
+  bench-external-linux:
+    name: external laravel+freya (x86_64-unknown-linux-gnu, sandboxed)
+    needs: [build-forge-linux]
+    if: inputs.suites == 'all' || inputs.suites == 'external'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions: {}
+    steps:
+      - name: Download benchmark harness
+        uses: actions/download-artifact@v4
+        with:
+          name: bench-harness
+          path: harness
+
+      - name: Download prebuilt Forge binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: forge-bins-x86_64-unknown-linux-gnu
+          path: prebuilt
+
+      - name: Install Rust toolchains on host (mounted read-only into sandbox)
+        run: |
+          set -euo pipefail
+          chmod +x prebuilt/baseline/bin/forge prebuilt/head/bin/forge harness/bench/bench.py
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' harness/rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --component rustc-dev,llvm-tools,rust-src
+          rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
+
+      - name: Build ephemeral sandbox image (before running untrusted code)
+        run: |
+          set -euo pipefail
+          mkdir -p docker-ctx
+          cat > docker-ctx/Dockerfile <<'EOF'
+          FROM ubuntu:24.04
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+                build-essential ca-certificates git python3 pkg-config libssl-dev \
+                zlib1g-dev cmake clang libfontconfig1-dev libx11-dev \
+                libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev \
+              && rm -rf /var/lib/apt/lists/*
+          EOF
+          docker build -q -t forge-sandbox-external docker-ctx
+
+      - name: Run laravel and freya inside unprivileged Docker sandbox
+        env:
+          INPUT_MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct }}
+        run: |
+          set -euo pipefail
+          mkdir -p sandbox-work/home sandbox-work/tmp sandbox-work/cargo-home sandbox-work/results
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --security-opt no-new-privileges:true \
+            --cap-drop ALL \
+            --pids-limit 4096 \
+            -v "$PWD/harness:/harness:ro" \
+            -v "$PWD/prebuilt:/prebuilt:ro" \
+            -v "$HOME/.rustup:/opt/rustup:ro" \
+            -v "$HOME/.cargo/bin:/opt/cargo-bin:ro" \
+            -v "$PWD/sandbox-work:/work:rw" \
+            -w /work \
+            -e HOME=/work/home \
+            -e TMPDIR=/work/tmp \
+            -e CARGO_HOME=/work/cargo-home \
+            -e RUSTUP_HOME=/opt/rustup \
+            -e PATH="/opt/cargo-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            -e CARGO_TERM_COLOR=never \
+            -e CARGO_INCREMENTAL=0 \
+            -e NO_COLOR=1 \
+            -e MAX_REGRESSION_PCT="$INPUT_MAX_REGRESSION_PCT" \
+            forge-sandbox-external \
+            sh -c 'exec python3 /harness/bench/bench.py \
+              --only laravel,freya \
+              --stable-toolchain 1.100.1 \
+              --baseline-bin-dir /prebuilt/baseline \
+              --head-bin-dir /prebuilt/head \
+              --max-regression "$MAX_REGRESSION_PCT" \
+              --json /work/results/external-x86_64-unknown-linux-gnu.json'
+
+      - name: Upload external benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-result-external-x86_64-unknown-linux-gnu
+          path: sandbox-work/results/*.json
+          retention-days: 1
+          if-no-files-found: warn
+
+      - name: Clean up ephemeral sandbox image
+        if: always()
+        run: docker rmi -f forge-sandbox-external >/dev/null 2>&1 || true
+
   bench-bun:
-    name: external bun (x86_64-unknown-linux-gnu)
-    needs: [build-forge]
+    name: external bun (x86_64-unknown-linux-gnu, sandboxed)
+    needs: [build-forge-linux]
     if: inputs.suites == 'all' || inputs.suites == 'bun'
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -333,47 +507,116 @@ jobs:
           name: forge-bins-x86_64-unknown-linux-gnu
           path: prebuilt
 
-      - name: Restore Forge source from git bundle (no credentials)
+      - name: Restore Forge source from git bundle (detached HEAD, no credentials)
         run: |
           set -euo pipefail
-          git clone harness/forge-src.bundle forge-repo
-          git -C forge-repo branch -f bench-baseline origin/bench-baseline
-          git -C forge-repo branch -f bench-head origin/bench-head
-          cp harness/bench/bench.py forge-repo/bench/bench.py
-          chmod +x forge-repo/bench/bench.py prebuilt/baseline/bin/forge prebuilt/head/bin/forge
+          mkdir -p sandbox-work/home sandbox-work/tmp sandbox-work/cargo-home sandbox-work/rustup sandbox-work/results
+          git clone --no-checkout harness/forge-src.bundle sandbox-work/forge-repo
+          git -C sandbox-work/forge-repo checkout -q --detach origin/bench-head
+          git -C sandbox-work/forge-repo branch -f bench-baseline origin/bench-baseline
+          git -C sandbox-work/forge-repo branch -f bench-head origin/bench-head
+          cp harness/bench/bench.py sandbox-work/forge-repo/bench/bench.py
+          chmod +x sandbox-work/forge-repo/bench/bench.py prebuilt/baseline/bin/forge prebuilt/head/bin/forge
 
-      - name: Install Bun build prerequisites
+      - name: Build ephemeral Bun sandbox image with pinned LLVM 23.1.1 & Bun 1.4.4
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang lld cmake ninja-build pkg-config ccache
+          set -euo pipefail
+          mkdir -p docker-ctx
+          cat > docker-ctx/Dockerfile <<'EOF'
+          FROM ubuntu:24.04
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+                build-essential ca-certificates curl git xz-utils unzip python3 \
+                cmake ninja-build pkg-config ccache libssl-dev patch file perl \
+              && rm -rf /var/lib/apt/lists/*
+          # libicu70 required by LLVM 23.1.1 Linux release lld/llvm-mt (matches oven-sh/bun ci-images/spec.ts)
+          RUN curl -fsSL -o /tmp/libicu70.deb http://archive.ubuntu.com/ubuntu/pool/main/i/icu/libicu70_70.1-2_amd64.deb \
+              && echo "58a154f6307289813da2276f900498ef536ae7c0522d2cf31a3c3c5cf62dfd9a  /tmp/libicu70.deb" | sha256sum -c - \
+              && apt-get install -y --no-install-recommends /tmp/libicu70.deb \
+              && rm -f /tmp/libicu70.deb
+          # Official LLVM 23.1.1 release (matches oven-sh/bun ci-images/spec.ts pin)
+          RUN curl -fsSL -o /tmp/llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/LLVM-23.1.1-Linux-X64.tar.xz \
+              && echo "832aeb58d105de1cabc7b982dd2c65de0610f7377df48ae8fc2dd8e97420a15c  /tmp/llvm.tar.xz" | sha256sum -c - \
+              && mkdir -p /opt/llvm \
+              && tar -xJf /tmp/llvm.tar.xz -C /opt/llvm --strip-components=1 \
+              && rm -f /tmp/llvm.tar.xz \
+              && /opt/llvm/bin/clang --version \
+              && /opt/llvm/bin/ld.lld --version \
+              && /opt/llvm/bin/llvm-size --version
+          # Pinned Bun 1.4.4 release (SHA-256 verified)
+          RUN curl -fsSL -o /tmp/bun.zip https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-x64.zip \
+              && echo "bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c  /tmp/bun.zip" | sha256sum -c - \
+              && unzip -q /tmp/bun.zip -d /tmp/bun-dist \
+              && install -m 0755 /tmp/bun-dist/bun-linux-x64/bun /usr/local/bin/bun \
+              && rm -rf /tmp/bun.zip /tmp/bun-dist \
+              && /usr/local/bin/bun --version
+          # Pinned rustup 1.28.2 (SHA-256 verified) installed for unprivileged /work/rustup usage
+          RUN curl -fsSL -o /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init \
+              && echo "20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c  /tmp/rustup-init" | sha256sum -c - \
+              && chmod +x /tmp/rustup-init \
+              && RUSTUP_HOME=/tmp/rustup-bootstrap CARGO_HOME=/opt/cargo-bootstrap \
+                 /tmp/rustup-init -y --no-modify-path --default-toolchain none --profile minimal \
+              && install -D -m 0755 /opt/cargo-bootstrap/bin/rustup /opt/rustup-bin/rustup \
+              && rm -rf /tmp/rustup-init /tmp/rustup-bootstrap /opt/cargo-bootstrap
+          EOF
+          docker build -q -t forge-sandbox-bun docker-ctx
 
-      - uses: oven-sh/setup-bun@v2
-
-      - name: Run Bun benchmark suite
+      - name: Run Bun benchmark suite inside unprivileged Docker sandbox
         env:
           INPUT_MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct }}
         run: |
-          python3 forge-repo/bench/bench.py \
-            --only bun \
-            --baseline bench-baseline \
-            --head bench-head \
-            --baseline-bin-dir prebuilt/baseline \
-            --head-bin-dir prebuilt/head \
-            --max-regression "$INPUT_MAX_REGRESSION_PCT" \
-            --json results/bun-x86_64-unknown-linux-gnu.json
+          set -euo pipefail
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --security-opt no-new-privileges:true \
+            --cap-drop ALL \
+            --pids-limit 4096 \
+            -v "$PWD/prebuilt:/prebuilt:ro" \
+            -v "$PWD/sandbox-work:/work:rw" \
+            -w /work \
+            -e HOME=/work/home \
+            -e TMPDIR=/work/tmp \
+            -e CARGO_HOME=/work/cargo-home \
+            -e RUSTUP_HOME=/work/rustup \
+            -e PATH="/opt/llvm/bin:/work/cargo-home/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            -e CARGO_TERM_COLOR=never \
+            -e CARGO_INCREMENTAL=0 \
+            -e NO_COLOR=1 \
+            -e MAX_REGRESSION_PCT="$INPUT_MAX_REGRESSION_PCT" \
+            forge-sandbox-bun \
+            sh -c '
+              set -eu
+              mkdir -p /work/cargo-home/bin
+              for tool in rustup cargo rustc rustdoc; do
+                ln -sf /opt/rustup-bin/rustup "/work/cargo-home/bin/$tool"
+              done
+              exec python3 /work/forge-repo/bench/bench.py \
+                --only bun \
+                --baseline bench-baseline \
+                --head bench-head \
+                --baseline-bin-dir /prebuilt/baseline \
+                --head-bin-dir /prebuilt/head \
+                --time-budget 5400 \
+                --max-regression "$MAX_REGRESSION_PCT" \
+                --json /work/results/bun-x86_64-unknown-linux-gnu.json
+            '
 
       - name: Upload Bun benchmark results
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: bench-result-bun-x86_64-unknown-linux-gnu
-          path: results/*.json
+          path: sandbox-work/results/*.json
           retention-days: 1
-          if-no-files-found: error
+          if-no-files-found: warn
+
+      - name: Clean up ephemeral Bun sandbox image
+        if: always()
+        run: docker rmi -f forge-sandbox-bun >/dev/null 2>&1 || true
 
   bench-top500:
-    name: top500 shard ${{ matrix.shard }}/10
-    needs: [build-forge]
+    name: top500 shard ${{ matrix.shard }}/10 (sandboxed)
+    needs: [build-forge-linux]
     if: inputs.suites == 'all' || inputs.suites == 'top500'
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -387,7 +630,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: bench-harness
-          path: .
+          path: harness
 
       - name: Download prebuilt Forge binaries
         uses: actions/download-artifact@v4
@@ -395,51 +638,113 @@ jobs:
           name: forge-bins-x86_64-unknown-linux-gnu
           path: prebuilt
 
-      - name: Install pinned Rust toolchain
+      - name: Install pinned Rust toolchain on host (mounted read-only into sandbox)
         run: |
           set -euo pipefail
-          chmod +x prebuilt/baseline/bin/forge prebuilt/head/bin/forge
-          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          chmod +x prebuilt/baseline/bin/forge prebuilt/head/bin/forge harness/bench/bench.py
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' harness/rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --component rustc-dev,llvm-tools,rust-src
 
-      - name: Run top500 shard
+      - name: Build ephemeral top500 sandbox image (before running untrusted code)
+        run: |
+          set -euo pipefail
+          mkdir -p docker-ctx
+          cat > docker-ctx/Dockerfile <<'EOF'
+          FROM ubuntu:24.04
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+                build-essential ca-certificates git python3 pkg-config libssl-dev \
+                zlib1g-dev cmake \
+              && rm -rf /var/lib/apt/lists/*
+          EOF
+          docker build -q -t forge-sandbox-top500 docker-ctx
+
+      - name: Run top500 shard inside unprivileged Docker sandbox
         env:
           INPUT_TOP_CRATES: ${{ inputs.top_crates }}
           INPUT_MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct }}
           SHARD_INDEX: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          python3 bench/bench.py \
-            --only top500 \
-            --top-crates "$INPUT_TOP_CRATES" \
-            --top-crates-cache top-crates.json \
-            --shard "${SHARD_INDEX}/10" \
-            --crate-timeout 180 \
-            --baseline-bin-dir prebuilt/baseline \
-            --head-bin-dir prebuilt/head \
-            --max-regression "$INPUT_MAX_REGRESSION_PCT" \
-            --json "results/top500-shard-${SHARD_INDEX}.json"
+          mkdir -p sandbox-work/home sandbox-work/tmp sandbox-work/cargo-home sandbox-work/results
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --security-opt no-new-privileges:true \
+            --cap-drop ALL \
+            --pids-limit 4096 \
+            -v "$PWD/harness:/harness:ro" \
+            -v "$PWD/prebuilt:/prebuilt:ro" \
+            -v "$HOME/.rustup:/opt/rustup:ro" \
+            -v "$HOME/.cargo/bin:/opt/cargo-bin:ro" \
+            -v "$PWD/sandbox-work:/work:rw" \
+            -w /work \
+            -e HOME=/work/home \
+            -e TMPDIR=/work/tmp \
+            -e CARGO_HOME=/work/cargo-home \
+            -e RUSTUP_HOME=/opt/rustup \
+            -e PATH="/opt/cargo-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            -e CARGO_TERM_COLOR=never \
+            -e CARGO_INCREMENTAL=0 \
+            -e NO_COLOR=1 \
+            -e TOP_CRATES="$INPUT_TOP_CRATES" \
+            -e MAX_REGRESSION_PCT="$INPUT_MAX_REGRESSION_PCT" \
+            -e SHARD_INDEX="$SHARD_INDEX" \
+            forge-sandbox-top500 \
+            sh -c 'exec python3 /harness/bench/bench.py \
+              --only top500 \
+              --top-crates "$TOP_CRATES" \
+              --top-crates-cache /harness/top-crates.json \
+              --shard "${SHARD_INDEX}/10" \
+              --crate-timeout 180 \
+              --time-budget 4500 \
+              --resume "/work/results/top500-shard-${SHARD_INDEX}.jsonl" \
+              --baseline-bin-dir /prebuilt/baseline \
+              --head-bin-dir /prebuilt/head \
+              --max-regression "$MAX_REGRESSION_PCT" \
+              --json "/work/results/top500-shard-${SHARD_INDEX}.json"'
 
-      - name: Upload shard results
+      - name: Upload shard results (JSON + JSONL checkpoint)
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: bench-result-top500-shard-${{ matrix.shard }}
-          path: results/*.json
+          path: |
+            sandbox-work/results/*.json
+            sandbox-work/results/*.jsonl
           retention-days: 1
-          if-no-files-found: error
+          if-no-files-found: warn
+
+      - name: Clean up ephemeral top500 sandbox image
+        if: always()
+        run: docker rmi -f forge-sandbox-top500 >/dev/null 2>&1 || true
 
   report:
     name: unified report
-    needs: [build-forge, bench-core, bench-external, bench-bun, bench-top500]
-    if: always()
+    needs:
+      - build-forge-linux
+      - build-forge-macos
+      - bench-core-linux
+      - bench-core-macos
+      - bench-external-linux
+      - bench-bun
+      - bench-top500
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions: {}
     steps:
-      - name: Download benchmark harness
+      - name: Download benchmark harness (Linux)
         uses: actions/download-artifact@v4
         with:
           name: bench-harness
+          path: .
+        continue-on-error: true
+
+      - name: Download benchmark harness fallback (macOS)
+        if: ${{ hashFiles('bench/bench.py') == '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: bench-harness-macos
           path: .
         continue-on-error: true
 

@@ -6,10 +6,13 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import math
 import os
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -143,11 +146,95 @@ class FallbackParsingAndErrorExtractionTests(unittest.TestCase):
         self.assertFalse(fb["whole_build_fallback"])
         self.assertEqual(fb["crates"], [])
 
-    def test_extract_error_snippet_prioritizes_errors_and_truncates(self) -> None:
+    def test_parse_fallback_with_parentheses_in_reason(self) -> None:
+        stderr = "\n".join(
+            [
+                "forge: warning: the Forge backend panicked on `unwrap_crate` (called `Option::unwrap()` on a `None` value): using LLVM for that crate and continuing the build",
+                "forge: warning: the Forge backend cannot compile `asm_crate` yet (inline asm (x86_64) unsupported): using LLVM for that crate and continuing the build",
+                "forge: warning: the proc-macro `mac`, compiled by the Forge backend, could not be loaded by rustc (can't find crate for `mac`, compiling `app`): using LLVM for it and for the host libraries it links, and continuing the build",
+                "forge: warning: falling back to LLVM for `legacy_crate` (called `Option::unwrap()`)",
+            ]
+        )
+        fb = bench.parse_forge_fallbacks(stderr)
+        self.assertFalse(fb["whole_build_fallback"])
+        self.assertEqual(fb["count"], 4)
+        by_crate = {c["crate"]: c["reason"] for c in fb["crates"]}
+        self.assertEqual(by_crate["unwrap_crate"], "called `Option::unwrap()` on a `None` value")
+        self.assertEqual(by_crate["asm_crate"], "inline asm (x86_64) unsupported")
+        self.assertIn("can't find crate for `mac`", by_crate["mac"])
+        self.assertEqual(by_crate["legacy_crate"], "called `Option::unwrap()`")
+
+    def test_whole_build_fallback_treated_as_failure_in_top500_and_cargo_suite(self) -> None:
+        rows = [
+            {
+                "rank": 1,
+                "name": "serde",
+                "version": "1.0.200",
+                "status": "tested",
+                "cargo": {"passed": True, "wall_s": 2.0},
+                "baseline": {"passed": True, "whole_build_fallback": False, "wall_s": 1.0, "fallbacks": 0},
+                "head": {"passed": False, "whole_build_fallback": True, "wall_s": 2.1, "fallbacks": 1, "error": "whole-build LLVM fallback"},
+            },
+            {
+                "rank": 2,
+                "name": "syn",
+                "version": "2.0.0",
+                "status": "tested",
+                "cargo": {"passed": True, "wall_s": 3.0},
+                "baseline": {"passed": True, "whole_build_fallback": False, "wall_s": 1.5, "fallbacks": 0},
+                # Even if a legacy/synthetic row marked passed=True alongside whole_build_fallback=True, aggregate must treat it as failed.
+                "head": {"passed": True, "whole_build_fallback": True, "wall_s": 3.1, "fallbacks": 1, "error": "whole-build LLVM fallback"},
+            },
+        ]
+        summary = bench.aggregate_top500_results(rows)
+        self.assertEqual(summary["baseline"]["passed"], 2)
+        self.assertEqual(summary["head"]["passed"], 0)
+        self.assertEqual(summary["head"]["failed"], 2)
+        self.assertEqual(len(summary["regressed"]), 2)
+
+        # Also verify run_top500_suite sets passed=False on whole-build fallback even when exit code is 0.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "top.json"
+            cache.write_text(json.dumps([{"rank": 1, "name": "demo", "version": "0.1.0"}]), encoding="utf-8")
+            fake_plugin = root / bench.plugin_filename()
+            fake_plugin.write_bytes(b"so")
+            bundle = {"forge_bin": root / "forge", "plugins": {"nightly-2026-11-13": fake_plugin}}
+
+            def fake_run_timed(cmd, **_kwargs):
+                if "forge" in Path(cmd[0]).name:
+                    return {
+                        "returncode": 0,
+                        "timed_out": False,
+                        "wall_s": 0.5,
+                        "cpu_s": 0.5,
+                        "stdout": "",
+                        "stderr": "forge: warning: plugin ABI mismatch: compiling everything with LLVM (`forge doctor` says what is wrong)\n",
+                    }
+                return {"returncode": 0, "timed_out": False, "wall_s": 0.5, "cpu_s": 0.5, "stdout": "", "stderr": ""}
+
+            with patch.object(bench, "run_timed", side_effect=fake_run_timed):
+                res = bench.run_top500_suite(
+                    root / "work",
+                    "nightly-2026-11-13",
+                    bundle,
+                    bundle,
+                    top_n=1,
+                    cache_path=cache,
+                )
+            self.assertEqual(len(res["crates"]), 1)
+            self.assertFalse(res["crates"][0]["baseline"]["passed"])
+            self.assertTrue(res["crates"][0]["baseline"]["whole_build_fallback"])
+            self.assertFalse(res["crates"][0]["head"]["passed"])
+            self.assertTrue(res["crates"][0]["head"]["whole_build_fallback"])
+
+    def test_extract_error_snippet_prioritizes_errors_uses_semicolons_and_truncates(self) -> None:
         raw = "\x1b[31merror[E0425]\x1b[0m: cannot find value `x` in this scope\n" + ("noise line\n" * 50) + "error: could not compile `demo`\n"
         snippet = bench.extract_error_snippet(raw, max_chars=120)
         self.assertIn("error[E0425]", snippet)
         self.assertIn("could not compile `demo`", snippet)
+        self.assertIn("; ", snippet)
+        self.assertNotIn(" | ", snippet)
         self.assertNotIn("\x1b[", snippet)
         self.assertLessEqual(len(snippet), 120)
 
@@ -391,23 +478,77 @@ class CleanupAndEnvironmentTests(unittest.TestCase):
         self.assertFalse(created_dirs[0].exists())
         self.assertIn("cleaned temp workdir", err_buf.getvalue())
 
-    def test_patch_bun_rust_scripts_is_idempotent(self) -> None:
+    def test_patch_bun_rust_scripts_real_units_ts_and_assertions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bun_root = Path(tmp)
-            rust_ts = bun_root / "scripts" / "build" / "rust.ts"
             units_ts = bun_root / "scripts" / "build" / "rust" / "units.ts"
-            rust_ts.parent.mkdir(parents=True)
             units_ts.parent.mkdir(parents=True)
-            rust_ts.write_text("export function buildRust() {}\n", encoding="utf-8")
-            units_ts.write_text("export const units = [{ name: 'lolhtml', rustflags: [] }];\n", encoding="utf-8")
+            real_units_excerpt = (
+                "export function unitManifest(ctx: ManifestContext, unit: RustUnit) {\n"
+                "  const isHost = unit.platform === 'host';\n"
+                "  const args: string[] = [];\n"
+                "  if (!isHost) args.push(...plan.plannedWith.rustflags);\n"
+                "  return { args };\n"
+                "}\n"
+            )
+            units_ts.write_text(real_units_excerpt, encoding="utf-8")
 
             first = bench.patch_bun_rust_scripts(bun_root)
-            self.assertEqual(len(first["patched_files"]), 2)
-            self.assertIn("BUN_RUST_CODEGEN_BACKEND", rust_ts.read_text(encoding="utf-8"))
-            self.assertIn("BUN_RUST_LLVM_CRATES", units_ts.read_text(encoding="utf-8"))
+            self.assertEqual(first["patched_files"], ["scripts/build/rust/units.ts"])
+            self.assertEqual(first["substitutions"], 1)
+            patched_src = units_ts.read_text(encoding="utf-8")
+            self.assertIn("BUN_RUST_CODEGEN_BACKEND", patched_src)
+            self.assertIn("BUN_RUST_LLVM_CRATES", patched_src)
+            self.assertIn("__forgeBackendFlag(unit.crateName, unit.pkg?.name)", patched_src)
+            self.assertIn("if (__fbFlag) args.push(__fbFlag);", patched_src)
 
+            # Second call is idempotent.
             second = bench.patch_bun_rust_scripts(bun_root)
             self.assertEqual(second["patched_files"], [])
+            self.assertTrue(second.get("already_patched"))
+
+            # Anchor mismatch must fail loudly.
+            units_ts.write_text("export function unitManifest() { return {}; }\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                bench.patch_bun_rust_scripts(bun_root)
+
+            # Missing units.ts must fail loudly.
+            units_ts.unlink()
+            with self.assertRaises(RuntimeError):
+                bench.patch_bun_rust_scripts(bun_root)
+
+    def test_verify_bun_forge_backend_injected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            build_root = Path(tmp) / "build"
+            units_dir = build_root / "release" / "rust-target" / "units"
+            units_dir.mkdir(parents=True)
+            plugin = Path("/prebuilt/head/backend/nightly/librustc_codegen_forge.so")
+
+            # Without flag -> fails verification.
+            (units_dir / "bun_core.json").write_text(
+                json.dumps({"kind": "lib", "crateName": "bun_core", "args": ["--crate-name", "bun_core", "-Copt-level=3"]}),
+                encoding="utf-8",
+            )
+            res_missing = bench.verify_bun_forge_backend_injected(build_root, plugin)
+            self.assertFalse(res_missing["injected"])
+            self.assertEqual(res_missing["injected_units"], 0)
+            self.assertEqual(res_missing["total_rustc_units"], 1)
+
+            # With flag -> passes verification.
+            (units_dir / "bun_runtime.json").write_text(
+                json.dumps(
+                    {
+                        "kind": "lib",
+                        "crateName": "bun_runtime",
+                        "args": ["--crate-name", "bun_runtime", f"-Zcodegen-backend={plugin}"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res_ok = bench.verify_bun_forge_backend_injected(build_root, plugin)
+            self.assertTrue(res_ok["injected"])
+            self.assertEqual(res_ok["injected_units"], 1)
+            self.assertEqual(res_ok["total_rustc_units"], 2)
 
     def test_validate_suite_list_and_bun_crate_detection(self) -> None:
         self.assertEqual(bench.validate_suite_list("all"), list(bench.ALL_SUITES))
@@ -459,6 +600,304 @@ class CleanupAndEnvironmentTests(unittest.TestCase):
             bundle = bench.load_prebuilt_bundle(root)
             self.assertEqual(bundle["manifest"]["ref"], "v0.1.3")
             self.assertEqual(bench.resolve_plugin_for_tc(bundle, "nightly-2026-11-13"), root / "backend" / "nightly-2026-11-13" / p_name)
+            # Exact toolchain matching only — prefix must NOT match!
+            self.assertIsNone(bench.resolve_plugin_for_tc(bundle, "nightly"))
+            self.assertIsNone(bench.resolve_plugin_for_tc(bundle, "nightly-2026-11"))
+            self.assertIsNone(bench.resolve_plugin_for_tc(bundle, "nightly-2026-11-13-extra"))
+
+
+class SecurityValidationAndRobustnessTests(unittest.TestCase):
+    def test_max_regression_and_top_crates_validation(self) -> None:
+        self.assertEqual(bench.validate_max_regression_pct(0), 0.0)
+        self.assertEqual(bench.validate_max_regression_pct(5.5), 5.5)
+        for bad in (float("nan"), float("inf"), float("-inf"), -0.1, -10.0, True, False):
+            with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
+                bench.validate_max_regression_pct(bad)
+
+        self.assertEqual(bench.validate_top_crates(1), 1)
+        self.assertEqual(bench.validate_top_crates(500), 500)
+        self.assertEqual(bench.validate_top_crates(1000), 1000)
+        for bad_n in (0, -1, 1001, 5000, True):
+            with self.assertRaises(ValueError, msg=f"should reject {bad_n!r}"):
+                bench.validate_top_crates(bad_n)
+
+    def test_markdown_escaping_and_size_cap(self) -> None:
+        evil = "crate|pipe[link](x)![img](y)<script>`code`\nnewline"
+        escaped = bench.escape_md_cell(evil)
+        self.assertNotIn("\n", escaped)
+        self.assertNotIn("\r", escaped)
+        for raw_seq in ("\\|", "\\[", "\\]", "\\<", "\\>", "\\`", "\\!"):
+            self.assertIn(raw_seq, escaped)
+
+        # Render a report containing malicious untrusted strings and verify escaping + size cap.
+        crates = [
+            {
+                "rank": i + 1,
+                "name": f"evil|crate[{i}]<img!>`x`" if i == 0 else f"crate_{i}",
+                "version": "1.0.0",
+                "status": "tested",
+                "cargo": {"passed": True, "wall_s": 1.0},
+                "baseline": {"passed": True, "wall_s": 1.0, "fallbacks": 0},
+                "head": {
+                    "passed": False,
+                    "wall_s": 1.0,
+                    "fallbacks": 0,
+                    "error": f"err | [bad](https://x) <tag> ![pic](y) `bt`\nline2 {'A' * 180}",
+                },
+            }
+            for i in range(60)
+        ]
+        report = {
+            "schema_version": 1,
+            "generated_at": "2026-12-06T12:00:00Z",
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "refs": {
+                "baseline": {"label": "v0.1.3", "sha": "aaaaaaaaaa"},
+                "head": {"label": "HEAD", "sha": "bbbbbbbbbb"},
+            },
+            "config": {"max_regression_pct": 5.0},
+            "suites": {"top500": {"status": "ok", "crates": crates, "summary": bench.aggregate_top500_results(crates)}},
+        }
+        md_full = bench.render_markdown(report)
+        self.assertIn("\\|", md_full)
+        self.assertNotIn("<tag>", md_full)
+        self.assertIn("\\<tag\\>", md_full)
+        self.assertNotIn("![pic]", md_full)
+
+        # Enforce small cap to test clean line-boundary truncation.
+        md_capped = bench.render_markdown(report, max_bytes=2048)
+        self.assertLessEqual(len(md_capped.encode("utf-8")), 2048)
+        self.assertIn("Report truncated", md_capped)
+
+    def test_run_timed_kills_entire_process_group_on_timeout(self) -> None:
+        # Start a subshell that spawns a background `sleep 30` grandchild and prints its PID.
+        res = bench.run_timed(["sh", "-c", "sleep 30 & echo $!; wait"], timeout=1)
+        self.assertTrue(res["timed_out"])
+        self.assertEqual(res["returncode"], 124)
+        self.assertIn("[timeout after 1s]", res["stderr"])
+        pid_lines = [ln.strip() for ln in res["stdout"].splitlines() if ln.strip().isdigit()]
+        self.assertTrue(pid_lines, f"expected grandchild PID in stdout, got: {res['stdout']!r}")
+        grandchild_pid = int(pid_lines[0])
+        # Give OS a tiny moment to reap if needed, then verify grandchild is dead.
+        alive = True
+        for _ in range(10):
+            try:
+                os.kill(grandchild_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        self.assertFalse(alive, f"grandchild process {grandchild_pid} survived timeout!")
+
+    def test_top500_untimed_prefetch_alternating_order_and_time_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            crates_list = [{"rank": i + 1, "name": f"crate{i}", "version": "1.0.0"} for i in range(4)]
+            cache = root / "top.json"
+            cache.write_text(json.dumps(crates_list), encoding="utf-8")
+            resume_jsonl = root / "resume.jsonl"
+            p_base = root / "base.so"
+            p_head = root / "head.so"
+            p_base.write_bytes(b"b")
+            p_head.write_bytes(b"h")
+            base_bundle = {"forge_bin": root / "forge-base", "plugins": {"nightly-2026-11-13": p_base}}
+            head_bundle = {"forge_bin": root / "forge-head", "plugins": {"nightly-2026-11-13": p_head}}
+
+            calls_by_crate: dict[str, list[str]] = {}
+
+            def fake_run_timed(cmd, cwd=None, **_kwargs):
+                cname = Path(cwd).name if cwd else "none"
+                exe = Path(cmd[0]).name
+                sub = cmd[2] if len(cmd) > 2 else ""
+                calls_by_crate.setdefault(cname, []).append(f"{exe}:{sub}")
+                return {"returncode": 0, "timed_out": False, "wall_s": 0.2, "cpu_s": 0.2, "stdout": "", "stderr": ""}
+
+            with patch.object(bench, "run_timed", side_effect=fake_run_timed):
+                res = bench.run_top500_suite(
+                    root / "work",
+                    "nightly-2026-11-13",
+                    base_bundle,
+                    head_bundle,
+                    top_n=4,
+                    cache_path=cache,
+                    resume_path=resume_jsonl,
+                )
+
+            self.assertEqual(len(res["crates"]), 4)
+            self.assertFalse(res["budget_exhausted"])
+            # Every crate must run generate-lockfile + fetch BEFORE cargo build, and alternate baseline/head!
+            self.assertEqual(
+                calls_by_crate["crate0-1.0.0"],
+                ["cargo:generate-lockfile", "cargo:fetch", "cargo:build", "forge-base:build", "forge-head:build"],
+            )
+            self.assertEqual(
+                calls_by_crate["crate1-1.0.0"],
+                ["cargo:generate-lockfile", "cargo:fetch", "cargo:build", "forge-head:build", "forge-base:build"],
+            )
+            self.assertEqual(
+                calls_by_crate["crate2-1.0.0"],
+                ["cargo:generate-lockfile", "cargo:fetch", "cargo:build", "forge-base:build", "forge-head:build"],
+            )
+            self.assertEqual(
+                calls_by_crate["crate3-1.0.0"],
+                ["cargo:generate-lockfile", "cargo:fetch", "cargo:build", "forge-head:build", "forge-base:build"],
+            )
+            # Resume JSONL should have 4 lines.
+            self.assertEqual(len(resume_jsonl.read_text(encoding="utf-8").splitlines()), 4)
+
+            # Test time budget stops early cleanly.
+            monotonic_vals = iter([0.0, 0.5, 100.0])
+            with (
+                patch.object(bench, "run_timed", side_effect=fake_run_timed),
+                patch.object(bench.time, "monotonic", side_effect=lambda: next(monotonic_vals, 200.0)),
+            ):
+                partial = bench.run_top500_suite(
+                    root / "work2",
+                    "nightly-2026-11-13",
+                    base_bundle,
+                    head_bundle,
+                    top_n=4,
+                    cache_path=cache,
+                    time_budget_s=10,
+                )
+            self.assertTrue(partial["budget_exhausted"])
+            self.assertEqual(partial["completed_crates"], 1)
+            self.assertEqual(partial["planned_crates"], 4)
+
+    def test_bundle_no_checkout_detached_restore_when_bench_head_equals_head(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "init", "-q", "-b", "main", str(src)], check=True, env=env)
+            (src / "a.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(src), "add", "a.txt"], check=True, env=env)
+            subprocess.run(["git", "-C", str(src), "commit", "-q", "-m", "c1"], check=True, env=env)
+            sha1 = subprocess.run(["git", "-C", str(src), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+            (src / "a.txt").write_text("v2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(src), "add", "a.txt"], check=True, env=env)
+            subprocess.run(["git", "-C", str(src), "commit", "-q", "-m", "c2"], check=True, env=env)
+            sha2 = subprocess.run(["git", "-C", str(src), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+            # Simulate default dispatch where bench-head == HEAD.
+            subprocess.run(["git", "-C", str(src), "branch", "-f", "bench-baseline", sha1], check=True)
+            subprocess.run(["git", "-C", str(src), "branch", "-f", "bench-head", sha2], check=True)
+            bundle = root / "forge-src.bundle"
+            subprocess.run(["git", "-C", str(src), "bundle", "create", "-q", str(bundle), "HEAD", "bench-baseline", "bench-head"], check=True)
+
+            # Restore with --no-checkout + --detach (exact sequence used in benchmark.yml).
+            dst = root / "forge-repo"
+            subprocess.run(["git", "clone", "-q", "--no-checkout", str(bundle), str(dst)], check=True)
+            subprocess.run(["git", "-C", str(dst), "checkout", "-q", "--detach", "origin/bench-head"], check=True)
+            subprocess.run(["git", "-C", str(dst), "branch", "-f", "bench-baseline", "origin/bench-baseline"], check=True)
+            subprocess.run(["git", "-C", str(dst), "branch", "-f", "bench-head", "origin/bench-head"], check=True)
+
+            self.assertEqual(bench.resolve_git_sha(dst, "bench-baseline"), sha1)
+            self.assertEqual(bench.resolve_git_sha(dst, "bench-head"), sha2)
+            # Also test origin/<ref> auto-fallback when local ref doesn't exist.
+            subprocess.run(["git", "-C", str(dst), "branch", "-D", "bench-baseline"], check=True, capture_output=True)
+            self.assertEqual(bench.resolve_git_sha(dst, "bench-baseline"), sha1)
+
+    def test_bun_archive_oracle_comparison(self) -> None:
+        base_report = {
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "suites": {
+                "bun": {
+                    "status": "ok",
+                    "cargo": {"status": "ok", "archive_mode_0700": {"status": "fail", "dirMode": "755", "fileMode": "755", "contentOk": True}},
+                    "baseline": {"status": "ok", "archive_mode_0700": {"status": "fail", "dirMode": "755", "fileMode": "755", "contentOk": True, "matches_cargo": True}},
+                    "head": {"status": "ok", "archive_mode_0700": {"status": "fail", "dirMode": "755", "fileMode": "755", "contentOk": True, "matches_cargo": True}},
+                }
+            },
+        }
+        # Stock LLVM Bun has same quirk -> NO false Forge regression.
+        self.assertEqual(bench.analyze_regressions(base_report, 5.0), [])
+
+        # LLVM Bun passes (0700), Forge head produces 0775 -> MUST flag regression!
+        regressed_report = {
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "suites": {
+                "bun": {
+                    "status": "ok",
+                    "cargo": {"status": "ok", "archive_mode_0700": {"status": "pass", "dirMode": "700", "fileMode": "700", "contentOk": True}},
+                    "baseline": {"status": "ok", "archive_mode_0700": {"status": "pass", "dirMode": "700", "fileMode": "700", "contentOk": True, "matches_cargo": True}},
+                    "head": {"status": "ok", "archive_mode_0700": {"status": "fail", "dirMode": "775", "fileMode": "775", "contentOk": True, "matches_cargo": False}},
+                }
+            },
+        }
+        regs = bench.analyze_regressions(regressed_report, 5.0)
+        self.assertEqual(len(regs), 1)
+        self.assertEqual(regs[0]["metric"], "Bun.Archive mode 0700")
+
+    def test_prepare_synbench_input_uses_staged_input_when_crates_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            syn_dir = root / "bench" / "compile" / "synbench"
+            (syn_dir / "src").mkdir(parents=True)
+            (syn_dir / "src" / "main.rs").write_text("fn tiny() {}\n", encoding="utf-8")
+            (syn_dir / "synbench-input.rs").write_text("fn staged_big_input() {}\n", encoding="utf-8")
+            work = root / "work"
+            work.mkdir()
+            out = bench.prepare_synbench_input(root, work)
+            self.assertEqual(out.read_text(encoding="utf-8"), "fn staged_big_input() {}\n")
+
+    def test_suite_exception_does_not_abort_remaining_suites(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "forge"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_bundle = {
+                "dir": root,
+                "manifest": {"ref": "v0.1.3", "label": "v0.1.3", "git_sha": "abc1234567", "toolchains": ["nightly-2026-11-13"]},
+                "forge_bin": fake_bin,
+                "plugins": {"nightly-2026-11-13": root / "plugin.so"},
+            }
+            out_json = root / "out.json"
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with (
+                patch.object(bench, "load_prebuilt_bundle", return_value=fake_bundle),
+                patch.object(bench, "run_programs_suite", side_effect=RuntimeError("unexpected crash")),
+                patch.object(
+                    bench,
+                    "run_cargo_project_suite",
+                    return_value={
+                        "status": "ok",
+                        "toolchain": "nightly-2026-11-13",
+                        "cargo": {"status": "ok", "cold_wall_s": 2.0},
+                        "baseline": {"status": "ok", "cold_wall_s": 1.0, "fallbacks": 0},
+                        "head": {"status": "ok", "cold_wall_s": 1.0, "fallbacks": 0},
+                    },
+                ),
+                redirect_stdout(out_buf),
+                redirect_stderr(err_buf),
+            ):
+                rc = bench.main(
+                    [
+                        "--only",
+                        "programs,realworld",
+                        "--baseline-bin-dir",
+                        str(root),
+                        "--head-bin-dir",
+                        str(root),
+                        "--json",
+                        str(out_json),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(data["suites"]["programs"]["status"], "error")
+            self.assertIn("unexpected crash", data["suites"]["programs"]["error"])
+            self.assertEqual(data["suites"]["realworld"]["status"], "ok")
+            self.assertTrue(any(r["suite"] == "programs" for r in data["regressions"]))
 
 
 if __name__ == "__main__":

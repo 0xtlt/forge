@@ -103,3 +103,5 @@ jobs:
         run: shellcheck -s sh install.sh scripts/release/package.sh
       - name: YAML parses
         run: python3 -c 'import sys, yaml; [yaml.safe_load(open(p)) for p in sys.argv[1:]]' .github/workflows/*.yml .github/actions/*/action.yml
+      - name: bench.py unit tests
+        run: python3 -m unittest -v bench/test_bench.py
