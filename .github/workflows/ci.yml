@@ -133,6 +133,51 @@ jobs:
           FORGE_TOOLCHAIN: "1.100.1"
         run: tests/run_forge_lto_cli.sh "$PWD/target-plugin-stable/release/${{ matrix.plugin }}"
 
+  windows:
+    name: test (x86_64-pc-windows-msvc)
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      # Windows targets are experimental and need opting in.
+      FORGE_EXPERIMENTAL_WINDOWS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-toolchain
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-x86_64-pc-windows-msvc-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-x86_64-pc-windows-msvc-
+
+      - name: cargo test
+        shell: bash
+        # The end-to-end tests link Forge's code with C and C++ drivers
+        # written for MinGW (POSIX headers, the GNU builtins, MinGW's
+        # struct returns), so they target x86_64-pc-windows-gnu with the
+        # runner's MinGW gcc (docs/engineering-notes.md, "Windows").
+        # The MSVC target is covered by the unit tests and the next steps.
+        env:
+          FORGE_TEST_TRIPLE: x86_64-pc-windows-gnu
+          FORGE_TEST_CC: gcc
+          FORGE_TEST_CXX: g++
+        run: |
+          gcc --version | head -1
+          cargo test --workspace --locked
+
+      - name: cargo clippy
+        shell: bash
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: Compare Forge with LLVM (scripts/windows/test-x64.ps1)
+        shell: pwsh
+        run: |
+          cargo build --locked -p rustc_codegen_forge
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/windows/test-x64.ps1 -Suite Smoke
+
   scripts:
     name: install.sh and workflow syntax
     runs-on: ubuntu-latest
