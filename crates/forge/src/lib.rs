@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use forge_codegen as codegen;
-pub use forge_codegen::{CodegenError, CompiledFunction, TargetIsa, Triple};
+pub use forge_codegen::{CodegenError, CompiledFunction, TargetIsa, TlsModel, TlsOptions, Triple};
 pub use forge_ir as ir;
 pub use forge_opt::{InlinePolicy, OptLevel};
 
@@ -40,6 +40,8 @@ pub struct CompileOptions {
     pub private_statics: Vec<String>,
     /// How freely shared bodies are copied (see [`InlinePolicy`]).
     pub inline_policy: InlinePolicy,
+    /// ELF thread-local models the output allows (the default, general dynamic, is always valid).
+    pub tls: TlsOptions,
 }
 
 /// Allocator entry points that end in the C allocator the way Rust's
@@ -69,6 +71,7 @@ impl Default for CompileOptions {
             private_statics: Vec::new(),
             inline_policy: InlinePolicy::Default,
             system_alloc: None,
+            tls: TlsOptions::default(),
         }
     }
 }
@@ -91,6 +94,11 @@ impl From<CodegenError> for Error {
 
 /// Looks up the instruction-set backend for `triple`.
 pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
+    lookup_isa_with_tls(triple, TlsOptions::default())
+}
+
+/// [`lookup_isa`] for an output whose thread-locals may use the models `tls` allows.
+pub fn lookup_isa_with_tls(triple: &str, tls: TlsOptions) -> Result<Box<dyn TargetIsa>, Error> {
     use codegen::{Arch, OperatingSystem as Os};
     let t = Triple::parse(triple).map_err(Error)?;
     // One arm per supported (architecture, OS) pair: a target without its
@@ -98,7 +106,7 @@ pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
     // another platform's conventions.
     match (t.arch, t.os) {
         (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(forge_aarch64::isa(t)),
-        (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa(t)),
+        (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa_with_tls(t, tls)),
         (Arch::Wasm32, Os::Unknown | Os::Wasi) => Ok(forge_wasm::isa(t)),
         (Arch::X86_64, Os::Windows) if matches!(triple, "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
@@ -181,7 +189,7 @@ pub fn compile_module_hooked(
     opts: &CompileOptions,
     after_inline: Option<&mut dyn FnMut(&ir::Module)>,
 ) -> Result<(Vec<u8>, CompileStats), Error> {
-    let isa = lookup_isa(&opts.triple)?;
+    let isa = lookup_isa_with_tls(&opts.triple, opts.tls)?;
     // `FORGE_TIME=1`: the wall time of each phase, to stderr.
     let time = std::env::var_os("FORGE_TIME").is_some_and(|v| !v.is_empty() && v != "0");
     let mut clock = std::time::Instant::now();
@@ -558,6 +566,7 @@ block7:
                     system_alloc: None,
                     private_statics: Vec::new(),
                     inline_policy: Default::default(),
+                    tls: Default::default(),
                 };
                 let object = compile_module(module, &opts).unwrap_or_else(|e| panic!("{triple} {opt_level:?}: {e}"));
                 assert!(!object.is_empty());

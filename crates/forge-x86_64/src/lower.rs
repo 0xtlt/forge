@@ -47,6 +47,8 @@ pub struct MBlock {
 pub struct LowerCtx {
     pub win64: bool,
     pub msvc: bool,
+    /// ELF thread-local options (`None` on other formats).
+    pub tls: Option<forge_codegen::TlsOptions>,
     // per value
     vreg_of: Vec<u32>,
     uses: Vec<u32>,

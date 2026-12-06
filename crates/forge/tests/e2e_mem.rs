@@ -1178,6 +1178,13 @@ int main(void) {
     // main: counter 7+10=17, zero 1 -> 17+1+1000 = 1018; then 27+2+1000 = 1029
     // thread: 8+1+1000=1009, 10+2+1000=1012
     assert_eq!(common::run("tls", ir, c), "1018 1029 100901012 27\n");
+    // ELF executable models: local exec for the definitions, initial exec for the C variable.
+    if common::test_triple().starts_with("x86_64") && common::test_triple().contains("linux") {
+        for opt_level in [forge::OptLevel::O0, forge::OptLevel::O2] {
+            let opts = forge::CompileOptions { opt_level, verify: true, threads: 1, tls: forge::TlsOptions::executable(), ..common::options() };
+            assert_eq!(common::run_object("tls-exec", common::compile_ir_with(ir, &opts), c), "1018 1029 100901012 27\n");
+        }
+    }
 }
 
 #[test]

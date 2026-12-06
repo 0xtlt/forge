@@ -24,9 +24,9 @@
 //!
 //! Darwin and Linux differ in two places: on ELF the address of an exported
 //! symbol is loaded from the GOT (it can be preempted in a shared object),
-//! and a thread-local is reached with the general-dynamic sequence (`lea
-//! rdi, sym@TLSGD` / `call __tls_get_addr`) instead of a Mach-O TLV
-//! descriptor.
+//! and a thread-local is reached with the ELF model [`TlsOptions`] picks
+//! (local exec, initial exec, or the general-dynamic `lea rdi, sym@TLSGD` /
+//! `call __tls_get_addr`) instead of a Mach-O TLV descriptor.
 //!
 //! Baseline: x86-64-v2 (SSSE3, SSE4.1/4.2, POPCNT) for the code the backend
 //! itself selects. Tests: `tests/encoding.rs` (bytes against the system
@@ -63,7 +63,7 @@ pub mod inst;
 pub mod lower;
 pub mod regs;
 
-use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, RegEnv, TargetIsa, Triple};
+use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, RegEnv, TargetIsa, TlsOptions, Triple};
 use forge_ir::{Function, ModuleDecls};
 
 /// The x86-64 ISA.
@@ -71,6 +71,7 @@ pub struct X64Isa {
     triple: Triple,
     env: RegEnv,
     darwin: bool,
+    tls: TlsOptions,
 }
 
 #[derive(Default)]
@@ -95,7 +96,17 @@ impl X64Isa {
                 env.callee_saved.insert(regs::xmm(r));
             }
         }
-        X64Isa { triple, env, darwin }
+        X64Isa { triple, env, darwin, tls: TlsOptions::default() }
+    }
+
+    /// What thread-local accesses may assume about the output (ELF only).
+    pub fn with_tls(mut self, tls: TlsOptions) -> Self {
+        self.tls = tls;
+        self
+    }
+
+    fn elf(&self) -> bool {
+        self.triple.format == forge_codegen::BinaryFormat::Elf
     }
 }
 
@@ -108,7 +119,7 @@ impl TargetIsa for X64Isa {
     }
     fn cache_features(&self) -> Option<u64> {
         // SIMD features are encoded in the input IR. The triple selects the ABI.
-        Some(0)
+        Some(if self.elf() { self.tls.cache_bits() } else { 0 })
     }
     fn compile_function(
         &self,
@@ -144,6 +155,7 @@ impl TargetIsa for X64Isa {
             s.lower.win64 = self.triple.format == forge_codegen::BinaryFormat::Coff;
             s.lower.msvc = self.triple.is_msvc();
             s.lower.canary_slot = canary_slot;
+            s.lower.tls = if self.elf() { Some(self.tls) } else { None };
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
             emit::finish(&mut s.lower, &mut s.emit, &self.env, func, self.darwin)
@@ -161,6 +173,11 @@ impl TargetIsa for X64Isa {
 /// Creates the x86-64 ISA for `triple`.
 pub fn isa(triple: Triple) -> Box<dyn TargetIsa> {
     Box::new(X64Isa::new(triple))
+}
+
+/// [`isa`] with the thread-local options of the output.
+pub fn isa_with_tls(triple: Triple, tls: TlsOptions) -> Box<dyn TargetIsa> {
+    Box::new(X64Isa::new(triple).with_tls(tls))
 }
 
 /// `FORGE_NO_TAIL_CALLS=1` keeps calls in tail position as `call` + `ret`.

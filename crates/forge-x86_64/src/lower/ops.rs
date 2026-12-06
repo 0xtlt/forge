@@ -8,7 +8,7 @@
 //! (`unary_rr`, `binary_rrr`): the lane-wise fallback of the vector
 //! lowering reuses them.
 
-use forge_codegen::LibCall;
+use forge_codegen::{LibCall, TlsModel};
 
 use super::*;
 
@@ -88,6 +88,10 @@ impl<'a> Lower<'a> {
                 let rd = self.vreg(f.first_result(inst));
                 let (target, got) = self.symbol_target(sym)?;
                 self.emit(MInst::SymbolAddr { rd, target, offset, got });
+            }
+            InstData::TlsAddr { data } if let Some(initial) = self.static_tls_block(data) => {
+                let rd = self.vreg(f.first_result(inst));
+                self.emit(MInst::TlsExec { rd, target: RelocTarget::Data(data), initial });
             }
             InstData::TlsAddr { data } => {
                 let rd = self.vreg(f.first_result(inst));
@@ -283,6 +287,15 @@ impl<'a> Lower<'a> {
             self.emit(MInst::Load { op: LoadOp::Q64, rd, mem: AMode::Base { base: addr, disp: 0 } });
         } else {
             self.emit(MInst::LoadFs { rd, disp: 0x28 });
+        }
+    }
+
+    /// Some(initial exec?) for an ELF thread-local in the static TLS block, `None` for `__tls_get_addr`.
+    fn static_tls_block(&self, data: DataId) -> Option<bool> {
+        match self.c.tls?.model_for(self.decls.data(data).linkage) {
+            TlsModel::LocalExec => Some(false),
+            TlsModel::InitialExec => Some(true),
+            TlsModel::GeneralDynamic | TlsModel::LocalDynamic => None,
         }
     }
 

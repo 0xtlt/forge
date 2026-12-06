@@ -1995,9 +1995,15 @@ output as LLVM for the programs tried).
 `x86_64-unknown-linux-gnu` uses the x86-64 backend with the same ELF
 writer: `R_X86_64_PLT32` calls, `REX_GOTPCRELX` GOT loads for imported, weak
 and exported symbols (relaxed by the linker when they bind locally),
-general-dynamic thread-locals (`lea rdi, sym@TLSGD` / `call
-__tls_get_addr` in the 16-byte form linkers relax to initial-exec or
-local-exec), `.eh_frame` built from the frame description, `panic=unwind`
+thread-locals in the model LLVM's `getTLSModel` picks for rustc
+(`forge_codegen::TlsOptions`, from the crate types, the relocation model and
+`-Z tls-model`): local exec (`mov r, fs:[0]` / `lea r, [r + sym@TPOFF]`) for
+an executable's own variables, initial exec (`add r, [rip + sym@GOTTPOFF]`)
+for the others, both plain instructions without call clobbers; and
+general dynamic (`lea rdi, sym@TLSGD` / `call __tls_get_addr` in the 16-byte
+form linkers relax) for code that may go into a shared object (`cdylib`,
+`dylib`, `proc-macro`, PIC `rlib`; local dynamic is lowered the same way),
+`.eh_frame` built from the frame description, `panic=unwind`
 (see Unwinding). The code needs an x86-64-v2 CPU (SSE4.2, POPCNT). The same scripts drive it with
 `FORGE_LINUX_ARCH=amd64`, in a `linux/amd64` container (emulated on Apple
 silicon, so timings are indicative only):

@@ -250,7 +250,23 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         private_statics: Vec::new(),
         inline_policy: size_policy(tcx),
         system_alloc: system_alloc(tcx),
+        tls: tls_options(tcx),
     }
+}
+
+/// Thread-local models of this output, from rustc's PIE level and `dso_local` rules (`codegen_llvm` context.rs, mono_item.rs).
+fn tls_options(tcx: TyCtxt<'_>) -> crate::backend::TlsOptions {
+    use rustc_target::spec::{RelocModel, TlsModel as R};
+    use crate::backend::TlsModel;
+    let all_exe = tcx.crate_types().iter().all(|&t| t == rustc_structures::CrateType::Executable);
+    let reloc = tcx.sess.relocation_model();
+    let model = match tcx.sess.tls_model() {
+        R::GeneralDynamic | R::Emulated => TlsModel::GeneralDynamic,
+        R::LocalDynamic => TlsModel::LocalDynamic,
+        R::InitialExec => TlsModel::InitialExec,
+        R::LocalExec => TlsModel::LocalExec,
+    };
+    crate::backend::TlsOptions { shared: reloc == RelocModel::Pic && !all_exe, local_definitions: all_exe || reloc == RelocModel::Pie, model }
 }
 
 /// Does std's `System` allocator end in `malloc`/`free`/`realloc` for
@@ -516,7 +532,7 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
         exports.key_into(&mut k);
     }
     let o = &module.opts;
-    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy)).as_bytes());
+    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls)).as_bytes());
     for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {
         k.field(&(list.len() as u64).to_le_bytes());
         for n in list {

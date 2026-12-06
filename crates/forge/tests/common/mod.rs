@@ -114,10 +114,13 @@ fn port_c(src: &str) -> String {
 }
 
 pub fn compile_ir(ir: &str, opt: forge::OptLevel) -> Vec<u8> {
+    compile_ir_with(ir, &forge::CompileOptions { opt_level: opt, verify: true, threads: 1, ..options() })
+}
+
+pub fn compile_ir_with(ir: &str, opts: &forge::CompileOptions) -> Vec<u8> {
     let m = forge::ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("parse error: {e}\n{ir}"));
     forge::ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("verify error: {e}\n{ir}"));
-    let opts = forge::CompileOptions { opt_level: opt, verify: true, threads: 1, ..options() };
-    forge::compile_module(m, &opts).unwrap_or_else(|e| panic!("compile error: {e}"))
+    forge::compile_module(m, opts).unwrap_or_else(|e| panic!("compile error: {e}"))
 }
 
 /// Compiles `ir`, links it with the C program `c_src`, runs it and returns
@@ -160,13 +163,22 @@ impl Drop for Driver {
 }
 
 pub fn build_driver(name: &str, ir: &str, c_src: &str, opt: forge::OptLevel, ext: &str) -> Driver {
+    link_driver(name, compile_ir(ir, opt), c_src, ext)
+}
+
+/// Links the object `object` with the C program `c_src`, runs it and returns stdout.
+pub fn run_object(name: &str, object: Vec<u8>, c_src: &str) -> String {
+    link_driver(name, object, c_src, "c").run(&[])
+}
+
+fn link_driver(name: &str, object: Vec<u8>, c_src: &str, ext: &str) -> Driver {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = tmpdir();
     let tag = format!("{name}-{}-{n}", std::process::id());
     let obj = dir.join(format!("{tag}.o"));
     let csrc = dir.join(format!("{tag}.{ext}"));
     let exe = dir.join(format!("{tag}.exe"));
-    std::fs::write(&obj, compile_ir(ir, opt)).unwrap();
+    std::fs::write(&obj, object).unwrap();
     std::fs::write(&csrc, port_c(c_src)).unwrap();
     let mut cc = if ext == "c" { env_command("FORGE_TEST_CC", "cc") } else { env_command("FORGE_TEST_CXX", "c++") };
     if ext == "cpp" && test_triple() == "x86_64-pc-windows-gnu" {

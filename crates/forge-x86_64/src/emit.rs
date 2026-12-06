@@ -710,6 +710,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::CvtFToSi { .. }
         | MInst::StackAddr { .. }
         | MInst::LoadTable { .. }
+        | MInst::TlsExec { initial: false, .. }
         | MInst::SymbolAddr { .. } => true,
         _ => false,
     }
@@ -3174,6 +3175,23 @@ impl Emitter<'_> {
                     let at = enc::rm(self.code, 0, true, 0x8B, 7, Mem::rip(), false);
                     self.reloc(at, RelocKind::X86TlvPcRel32, target, 0);
                     enc::rm(self.code, 0, false, 0xFF, 2, Mem::base(7, 0), false);
+                }
+            }
+            MInst::TlsExec { rd, target, initial } => {
+                let d = h(rd);
+                self.code.extend_from_slice(&[0x64, 0x48 | (d >> 3) << 2, 0x8B, (d & 7) << 3 | 4, 0x25, 0, 0, 0, 0]);
+                if initial {
+                    let at = enc::rm(self.code, 0, true, 0x03, d, Mem::rip(), false);
+                    self.reloc(at, RelocKind::X86GotTpOff32, target, 0);
+                } else {
+                    // lea rd, [rd + disp32]: always a 32-bit displacement for the relocation.
+                    self.code.extend_from_slice(&[0x48 | (d >> 3) << 2 | d >> 3, 0x8D, 0x80 | (d & 7) << 3 | (d & 7)]);
+                    if d & 7 == 4 {
+                        self.code.push(0x24);
+                    }
+                    let at = self.code.len();
+                    enc::imm32(self.code, 0);
+                    self.reloc(at, RelocKind::X86TpOff32, target, 0);
                 }
             }
             MInst::StackAddr { rd, slot, off } => {

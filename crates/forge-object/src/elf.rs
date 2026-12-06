@@ -168,7 +168,7 @@ pub(crate) fn write(
             let (r_type, addend) = if x86 {
                 // The 32-bit fields end their instruction: the value is
                 // relative to the address after the field.
-                (x86_64_reloc(r.kind, &cf.code, at), if r.kind == RelocKind::Abs64 { r.addend } else { r.addend - 4 })
+                (x86_64_reloc(r.kind, &cf.code, at), if matches!(r.kind, RelocKind::Abs64 | RelocKind::X86TpOff32) { r.addend } else { r.addend - 4 })
             } else {
                 (aarch64_reloc(r.kind, word), r.addend)
             };
@@ -298,6 +298,8 @@ fn x86_64_reloc(kind: RelocKind, code: &[u8], at: usize) -> Option<u32> {
             }
         }
         RelocKind::X86TlsGd => elf::R_X86_64_TLSGD,
+        RelocKind::X86TpOff32 => elf::R_X86_64_TPOFF32,
+        RelocKind::X86GotTpOff32 => elf::R_X86_64_GOTTPOFF,
         RelocKind::Abs64 => elf::R_X86_64_64,
         // Mach-O thread-local variable descriptors, AArch64 kinds.
         _ => return None,
@@ -978,6 +980,9 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
                 0x48, 0x8B, 0x05, 0, 0, 0, 0, // mov rax, [rip + imp@GOTPCREL]
                 0x66, 0x48, 0x8D, 0x3D, 0, 0, 0, 0, // data16 lea rdi, [rip + tl@TLSGD]
                 0x66, 0x66, 0x48, 0xE8, 0, 0, 0, 0, // data16 data16 rex.W call __tls_get_addr
+                0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0, // mov rax, fs:[0]
+                0x48, 0x8D, 0x80, 0, 0, 0, 0, // lea rax, [rax + tz@TPOFF + 8]
+                0x48, 0x03, 0x05, 0, 0, 0, 0, // add rax, [rip + tl@GOTTPOFF]
                 0xC3,
             ],
             relocs: vec![
@@ -986,11 +991,13 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
                 r(15, K::X86GotPcRel32, data("imp"), 0),
                 r(23, K::X86TlsGd, data("tl"), 0),
                 r(31, K::X86CallPc32, RelocTarget::LibCall(forge_codegen::LibCall::TlsGetAddr), 0),
+                r(47, K::X86TpOff32, data("tz"), 8),
+                r(54, K::X86GotTpOff32, data("tl"), 0),
             ],
             align: 16,
             // rbp frame, rbx then r12 pushed.
             unwind: UnwindInfo::CompactUnwind(0x0102_000A),
-            num_insts: 6,
+            num_insts: 9,
             lsda: Vec::new(),
         };
         let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
@@ -1013,6 +1020,9 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
             (15, elf::R_X86_64_REX_GOTPCRELX, "imp", -4),
             (23, elf::R_X86_64_TLSGD, "tl", -4),
             (31, elf::R_X86_64_PLT32, "__tls_get_addr", -4),
+            // Absolute offset from the thread pointer: no PC bias.
+            (47, elf::R_X86_64_TPOFF32, "tz", 8),
+            (54, elf::R_X86_64_GOTTPOFF, "tl", -4),
         ];
         let have = relocs(".text.f");
         assert_eq!(have.iter().map(|(o, t, n, a)| (*o, *t, n.as_str(), *a)).collect::<Vec<_>>(), want);
@@ -1026,7 +1036,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
         assert_eq!(&eh[12..22], [1, 0x78, 16, 1, 0x1b, 0x0c, 7, 8, 0x90, 1]);
         let cie_len = u32::from_le_bytes(eh[0..4].try_into().unwrap()) as usize;
         let fde = &eh[4 + cie_len..];
-        assert_eq!(u32::from_le_bytes(fde[12..16].try_into().unwrap()), 36, "pc range");
+        assert_eq!(u32::from_le_bytes(fde[12..16].try_into().unwrap()), 59, "pc range");
         // push rbp; mov rbp, rsp; push rbx; push r12.
         assert_eq!(&fde[17..31], [0x41, 0x0e, 16, 0x86, 2, 0x43, 0x0d, 6, 0x41, 0x83, 3, 0x42, 0x8c, 4]);
         let (off, r) = sec.relocations().next().unwrap();

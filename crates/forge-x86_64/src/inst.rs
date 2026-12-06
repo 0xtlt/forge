@@ -567,6 +567,8 @@ pub enum MInst {
     SymbolAddr { rd: Reg, target: RelocTarget, offset: i32, got: bool },
     /// rax = address of the thread-local `target`.
     TlsAddr { target: RelocTarget, info: u32 },
+    /// rd = fs:[0] + offset of ELF thread-local `target`: local exec (`lea`) or initial exec (`add`, sets flags).
+    TlsExec { rd: Reg, target: RelocTarget, initial: bool },
     StackAddr { rd: Reg, slot: u32, off: i32 },
 
     // ---------------------------------------------------------- control
@@ -638,6 +640,7 @@ impl MInst {
             | MInst::LoadSymbol { rd, .. }
             | MInst::LoadFs { rd, .. }
             | MInst::SymbolAddr { rd, .. }
+            | MInst::TlsExec { rd, .. }
             | MInst::StackAddr { rd, .. } => v(rd, Def),
             MInst::Alu { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } => {
                 v(rd, Def);
@@ -887,6 +890,7 @@ impl MInst {
                 | MInst::FConst { .. }
                 | MInst::VConst { .. }
                 | MInst::SymbolAddr { .. }
+                | MInst::TlsExec { initial: false, .. }
                 | MInst::StackAddr { .. }
                 | MInst::GprToXmm { .. }
                 | MInst::XmmToGpr { .. }
