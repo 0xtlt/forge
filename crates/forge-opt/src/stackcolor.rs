@@ -35,6 +35,7 @@ enum Ev {
     Start(u32),
     End(u32),
     Addr(u32),
+    Observe(u32),
     Unknown,
 }
 
@@ -143,7 +144,7 @@ impl Provenance {
                 };
                 self.define(f.first_result(i), s, off)
             }
-            InstData::Unary { arg, .. } => {
+            InstData::Unary { op: UnaryOp::NonNull | UnaryOp::Bitcast, arg, .. } => {
                 let s = self.of(f, arg);
                 if s == NONE {
                     return false;
@@ -222,8 +223,48 @@ fn events(f: &Function, cx: &PassCtx, prov: &mut Provenance, idx: &[u32], marked
                 out.push(Ev::End(idx[slot.index()]));
             }
         }
-        InstData::Binary { .. } | InstData::Unary { .. } | InstData::Select { .. } | InstData::Icmp { .. } => {}
-        InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {}
+        InstData::Binary { op, args: [a, b] } => {
+            if !matches!(op, BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor) {
+                prov.escape(prov.of(f, a));
+                prov.escape(prov.of(f, b));
+            }
+        }
+        InstData::Unary { op, arg, .. } => {
+            if !matches!(op, UnaryOp::NonNull | UnaryOp::Bitcast) {
+                prov.escape(prov.of(f, arg));
+            }
+        }
+        InstData::Select { cond, .. } => {
+            prov.escape(prov.of(f, cond));
+        }
+        InstData::Icmp { cc, args: [a, b] } => {
+            let is_zero = |v: Value| matches!(f.value_inst_data(v), Some(&InstData::Iconst { imm: 0, .. }));
+            let is_inbounds = |p: &Provenance, v: Value| {
+                let Some(s) = slot_of(p, v) else { return false };
+                p.offset(f, v).is_some_and(|o| o >= 0 && o <= i64::from(f.slots[s as usize].size))
+            };
+            if !(matches!(cc, IntCC::Eq | IntCC::Ne)
+                && ((is_inbounds(prov, a) && is_zero(b)) || (is_inbounds(prov, b) && is_zero(a))))
+            {
+                for v in [a, b] {
+                    let s = prov.of(f, v);
+                    if s < MULTI {
+                        if idx[s as usize] != NONE {
+                            out.push(Ev::Observe(idx[s as usize]));
+                        }
+                    } else if s == MULTI {
+                        unknown = true;
+                    }
+                }
+            }
+        }
+        InstData::Brif { cond, .. } => {
+            prov.escape(prov.of(f, cond));
+        }
+        InstData::Switch { arg, .. } => {
+            prov.escape(prov.of(f, arg));
+        }
+        InstData::Jump { .. } | InstData::Invoke { .. } => {}
         InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => unknown |= access(prov, out, addr, true, None),
         InstData::Store { value, addr, offset, flags: _ } => {
             prov.escape(prov.of(f, value));
@@ -359,7 +400,7 @@ fn color(f: &mut Function, cx: &PassCtx) -> bool {
         Ev::End(s) => clear(open, s),
         Ev::Addr(s) => set(open, s),
         Ev::Write(s, _) => set(wr, s),
-        Ev::Read(_) | Ev::Unknown => {}
+        Ev::Read(_) | Ev::Observe(_) | Ev::Unknown => {}
     };
     let nb = f.blocks.len();
     let mut open_in = vec![0u64; nb * nw];
@@ -420,6 +461,7 @@ fn color(f: &mut Function, cx: &PassCtx) -> bool {
     let mut live_b = vec![0u64; nw];
     let mut live_a = vec![0u64; nw];
     let mut touched: SmallVec<[u32; 4]> = SmallVec::new();
+    let mut observed: SmallVec<[u32; 2]> = SmallVec::new();
     let mut open_before = vec![0u64; nw];
     for &b in &rpo {
         let be = block_events(b);
@@ -452,11 +494,12 @@ fn color(f: &mut Function, cx: &PassCtx) -> bool {
             let grp = &be[a..z];
             let unknown = grp.iter().any(|(_, e)| *e == Ev::Unknown);
             touched.clear();
+            observed.clear();
             for (_, e) in grp {
-                if let Ev::Read(s) | Ev::Write(s, _) = *e
-                    && !touched.contains(&s)
-                {
-                    touched.push(s);
+                match *e {
+                    Ev::Read(s) | Ev::Write(s, _) if !touched.contains(&s) => touched.push(s),
+                    Ev::Observe(s) if !observed.contains(&s) => observed.push(s),
+                    _ => {}
                 }
             }
             let accesses = !touched.is_empty() || (unknown && dirty);
@@ -471,6 +514,23 @@ fn color(f: &mut Function, cx: &PassCtx) -> bool {
             }
             for (_, e) in grp {
                 fwd(e, &mut open, &mut wr);
+                if let Ev::Start(s) | Ev::Addr(s) = *e
+                    && has(&esc, s)
+                {
+                    let row = &mut conflict[s as usize * nw..(s as usize + 1) * nw];
+                    for w in 0..nw {
+                        row[w] |= open[w] & esc[w];
+                    }
+                }
+            }
+            if !observed.is_empty() {
+                for &s in &observed {
+                    let row = &mut conflict[s as usize * nw..(s as usize + 1) * nw];
+                    or_into(row, &open);
+                    for &t in &observed {
+                        set(row, t);
+                    }
+                }
             }
             let structural = grp.iter().any(|(_, e)| !matches!(e, Ev::Unknown));
             if accesses {
@@ -880,5 +940,175 @@ block0:
         assert!(f.layout.len() > 2048);
         assert_eq!(frame_bytes(f), 8192, "{} slots", used_slots(f).len());
         assert_eq!(markers(f), 0);
+    }
+
+    #[test]
+    fn tagged_pointer_bxor_and_shifts_escape_slot() {
+        for (name, encode, decode) in [
+            (
+                "bxor",
+                "  mask = iconst.i64 5\n  t = bxor p, mask",
+                "  p2 = bxor t, mask",
+            ),
+            (
+                "ushr_ishl",
+                "  sh = iconst.i64 3\n  t = ushr p, sh",
+                "  p2 = ishl t, sh",
+            ),
+        ] {
+            let src = format!(
+                r#"
+func @f() -> i64 export {{
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0:
+  lifetime_start ss0
+  p = stack_addr ss0
+  seven = iconst.i64 7
+  store seven, p
+{encode}
+  lifetime_start ss1
+  q = stack_addr ss1
+  nine = iconst.i64 9
+  store nine, q
+  v1 = load.i64 q
+  lifetime_end ss1
+{decode}
+  v0 = load.i64 p2
+  lifetime_end ss0
+  sum = iadd v0, v1
+  return sum
+}}
+"#
+            );
+            let (orig, opt, id, _) = color(&src);
+            assert_eq!(used_slots(opt.body(id).unwrap()).len(), 2, "{name}:\n{opt}");
+            assert_eq!(result(&orig, id, &[]), vec![Val::i64(16)], "{name}");
+            assert_eq!(result(&opt, id, &[]), vec![Val::i64(16)], "{name}");
+        }
+    }
+
+    #[test]
+    fn non_preserving_unary_ops_escape_slot() {
+        for (op_name, op) in [("bnot", "bnot.i64"), ("ineg", "ineg.i64")] {
+            let src = format!(
+                r#"
+func @f() -> i64 export {{
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0:
+  lifetime_start ss0
+  p = stack_addr ss0
+  seven = iconst.i64 7
+  store seven, p
+  t = {op} p
+  lifetime_start ss1
+  q = stack_addr ss1
+  nine = iconst.i64 9
+  store nine, q
+  v1 = load.i64 q
+  lifetime_end ss1
+  p2 = {op} t
+  v0 = load.i64 p2
+  lifetime_end ss0
+  sum = iadd v0, v1
+  return sum
+}}
+"#
+            );
+            let (orig, opt, id, _) = color(&src);
+            assert_eq!(used_slots(opt.body(id).unwrap()).len(), 2, "{op_name}:\n{opt}");
+            assert_eq!(result(&orig, id, &[]), vec![Val::i64(16)], "{op_name}");
+            assert_eq!(result(&opt, id, &[]), vec![Val::i64(16)], "{op_name}");
+        }
+    }
+
+    #[test]
+    fn icmp_address_comparison_keeps_simultaneously_live_slots_apart() {
+        // Non-overlapping rd/wr windows while both ss0 and ss1 are open, plus a disjoint ss2.
+        let src = r#"
+func @f() -> i8 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+  ss2 = slot 8 align 8
+block0:
+  lifetime_start ss0
+  a = stack_addr ss0
+  one = iconst.i64 1
+  store one, a
+  _v0 = load.i64 a
+  lifetime_start ss1
+  b = stack_addr ss1
+  two = iconst.i64 2
+  store two, b
+  _v1 = load.i64 b
+  eq = icmp eq a, b
+  lifetime_end ss1
+  lifetime_end ss0
+  lifetime_start ss2
+  c = stack_addr ss2
+  three = iconst.i64 3
+  store three, c
+  _v2 = load.i64 c
+  lifetime_end ss2
+  return eq
+}
+"#;
+        let (orig, opt, id, _) = color(src);
+        // ss0 and ss1 stay apart (ptr::eq must stay false), while disjoint ss2 shares storage with one of them.
+        assert_eq!(used_slots(opt.body(id).unwrap()).len(), 2, "{opt}");
+        assert_eq!(result(&orig, id, &[]), vec![Val::i8(0)]);
+        assert_eq!(result(&opt, id, &[]), vec![Val::i8(0)]);
+
+        // Comparing only addresses with no memory accesses at all must also keep them apart.
+        let addr_only = r#"
+func @f() -> i8 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0:
+  lifetime_start ss0
+  a = stack_addr ss0
+  lifetime_start ss1
+  b = stack_addr ss1
+  eq = icmp eq a, b
+  lifetime_end ss1
+  lifetime_end ss0
+  return eq
+}
+"#;
+        let (orig, opt, id, _) = color(addr_only);
+        assert_eq!(used_slots(opt.body(id).unwrap()).len(), 2, "{opt}");
+        assert_eq!(result(&orig, id, &[]), vec![Val::i8(0)]);
+        assert_eq!(result(&opt, id, &[]), vec![Val::i8(0)]);
+
+        // Null checks against constant 0 do not observe slot identity and still allow coloring.
+        let null_check = r#"
+func @f() -> i8 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0:
+  lifetime_start ss0
+  a = stack_addr ss0
+  one = iconst.i64 1
+  store one, a
+  _v0 = load.i64 a
+  zero = iconst.i64 0
+  na = icmp ne a, zero
+  lifetime_start ss1
+  b = stack_addr ss1
+  two = iconst.i64 2
+  store two, b
+  _v1 = load.i64 b
+  nb = icmp ne b, zero
+  lifetime_end ss1
+  lifetime_end ss0
+  both = band na, nb
+  return both
+}
+"#;
+        let (orig, opt, id, _) = color(null_check);
+        assert_eq!(used_slots(opt.body(id).unwrap()).len(), 1, "{opt}");
+        assert_eq!(result(&orig, id, &[]), vec![Val::i8(1)]);
+        assert_eq!(result(&opt, id, &[]), vec![Val::i8(1)]);
     }
 }

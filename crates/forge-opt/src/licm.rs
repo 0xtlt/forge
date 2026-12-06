@@ -150,6 +150,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         };
         // Memory the loop may write (for hoisting plain loads).
         let mut writes: SmallVec<[crate::alias::Loc; 8]> = SmallVec::new();
+        let mut marked_slots: SmallVec<[StackSlot; 4]> = SmallVec::new();
         let mut opaque = false;
         let mut sync = false;
         let mut has_call = false;
@@ -169,6 +170,11 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                         has_call = true;
                         if crate::fnattr::inst_clobbers(cx, d) {
                             calls.push(i);
+                        }
+                    }
+                    InstData::LifetimeStart { slot } | InstData::LifetimeEnd { slot } => {
+                        if !marked_slots.contains(&slot) {
+                            marked_slots.push(slot);
                         }
                     }
                     // Writes, and acquire loads / fences that may make other
@@ -231,6 +237,24 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 if is_load && dispatch_arms.iter().any(|&arm| dt.dominates(arm, b))
                     && !exiting.iter().all(|&e| dt.dominates(b, e)) {
                     continue;
+                }
+                if let InstData::Load { ty, addr, offset, .. } = d
+                    && !marked_slots.is_empty()
+                {
+                    let l = crate::alias::loc(f, addr, offset as i64, ty.bytes() as u64);
+                    let crosses_marker = match l.base {
+                        crate::alias::Base::Slot(s) => marked_slots.contains(&s),
+                        crate::alias::Base::Sym(_) | crate::alias::Base::Tls(_) => false,
+                        crate::alias::Base::Val(_) | crate::alias::Base::Unknown => {
+                            let a = alias.get_or_insert_with(|| crate::alias::AliasInfo::compute_with_lower_bounds_rpo(f, &dt.rpo, cx));
+                            marked_slots.iter().any(|&s| {
+                                a.may_alias(&crate::alias::Loc { base: crate::alias::Base::Slot(s), off: 0, size: u64::MAX }, &l)
+                            })
+                        }
+                    };
+                    if crosses_marker {
+                        continue;
+                    }
                 }
                 let stack_proof = if hoistable(f, &d) && anywhere(f, i, b) {
                     false
@@ -509,6 +533,54 @@ block2:
             forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
             let in_entry = f.block_insts(f.entry_block().unwrap()).iter().any(|&i| matches!(f.inst(i), InstData::Load { .. }));
             assert_eq!(in_entry, hoisted, "{}", forge_ir::print::function_to_string(f, None));
+        }
+    }
+
+    /// Loads from a stack slot must not be hoisted out of a loop that contains
+    /// `lifetime_start` or `lifetime_end` for that slot (neither plain loads nor
+    /// `readonly notrap` loads). Markers on an unrelated slot still allow hoisting.
+    #[test]
+    fn stack_loads_do_not_cross_lifetime_markers() {
+        for (flags, before, after, expected_hoisted) in [
+            ("", "  lifetime_start ss0", "  lifetime_end ss0", false),
+            ("", "  lifetime_start ss0", "", false),
+            ("", "", "  lifetime_end ss0", false),
+            ("notrap readonly", "  lifetime_start ss0", "  lifetime_end ss0", false),
+            ("", "  lifetime_start ss1", "  lifetime_end ss1", true),
+            ("notrap readonly", "  lifetime_start ss1", "  lifetime_end ss1", true),
+        ] {
+            let src = format!(
+                r#"
+func @f(i64, i32) -> i32 export {{
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(v0: i64, v1: i32):
+  v2 = stack_addr ss0
+  store v1, v2+8
+  v3 = iconst.i64 0
+  jump block1(v3)
+block1(v4: i64):
+{before}
+  v5 = load.i32 {flags} v2+8
+{after}
+  v6 = icmp eq v4, v0
+  brif v6, block3, block2
+block2:
+  v7 = iconst.i64 1
+  v8 = iadd v4, v7
+  jump block1(v8)
+block3:
+  return v5
+}}
+"#
+            );
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            licm(f, &cx);
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let in_entry = f.block_insts(f.entry_block().unwrap()).iter().any(|&i| matches!(f.inst(i), InstData::Load { .. }));
+            assert_eq!(in_entry, expected_hoisted, "flags={flags:?} before={before:?} after={after:?}\n{}", forge_ir::print::function_to_string(f, None));
         }
     }
 }
