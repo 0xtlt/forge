@@ -1774,6 +1774,10 @@ pub struct RegAllocator {
     loop_end: Vec<u32>,
     loop_inner: Vec<u32>,
     loop_parent: Vec<u32>,
+    /// Per loop header: whether any non-cold block in the loop branches to two
+    /// or more distinct non-cold in-loop successors (e.g. a switch / parser /
+    /// VM dispatch loop where individual arms run less often than the header).
+    loop_branching: Vec<bool>,
     /// Per block in a loop: where the nearest jump back to the header of
     /// its innermost loop ends, at or after the block (or NONE).
     back_pos: Vec<u32>,
@@ -1981,6 +1985,8 @@ impl RegAllocator {
         self.loop_inner.resize(nb, NONE);
         self.loop_parent.clear();
         self.loop_parent.resize(nb, NONE);
+        self.loop_branching.clear();
+        self.loop_branching.resize(nb, false);
         self.block_start.clear();
         self.block_start.extend(f.blocks.iter().map(|b| 2 * b.inst_start));
         self.block_weight.clear();
@@ -2031,6 +2037,23 @@ impl RegAllocator {
             } else {
                 self.loop_inner[b as usize] = stack.last().copied().unwrap_or(NONE);
                 self.block_weight[b as usize] = 1 << (2 * stack.len().min(4));
+            }
+        }
+        for b in 0..nb {
+            let h = self.loop_inner[b];
+            if h != NONE && !self.loop_branching[h as usize] {
+                let end = self.loop_end[h as usize];
+                let mut first_s = NONE;
+                for &s in f.block_succs(b) {
+                    if s >= h && s <= end && !f.is_block_cold(s as usize) {
+                        if first_s == NONE {
+                            first_s = s;
+                        } else if s != first_s {
+                            self.loop_branching[h as usize] = true;
+                            break;
+                        }
+                    }
+                }
             }
         }
         // The nearest back edge after each block. Going backwards, the
@@ -3632,8 +3655,10 @@ impl RegAllocator {
     /// Eviction cost tier of `v` relative to an interval starting in `cur_b`
     /// (with block weight `w_cur` and innermost loop `cur_loop`):
     /// - `0`: rematerializable constant, or only used in strictly colder blocks
-    /// - `1`: normal (not hot-loop-carried relative to `cur_b`)
-    /// - `2`: hotter than `cur_b` or hot loop-carried value (avoid evicting)
+    /// - `1`: normal (same-depth value in a non-branching loop or loop header,
+    ///   or non-hot local temporary)
+    /// - `2`: hotter than `cur_b`, or hot loop-carried value when `cur_b` is a
+    ///   non-header arm of a branching loop (avoid evicting)
     #[inline]
     fn hot_tier(&self, v: u32, w_cur: u32, cur_b: usize, cur_loop: u32) -> u8 {
         if self.is_remat(v) {
@@ -3646,11 +3671,21 @@ impl RegAllocator {
         if mw > w_cur {
             return 2;
         }
-        if w_cur >= 4 {
+        // Only protect same-depth loop-carried values over local temporaries
+        // when `cur_b` is a non-header block of a branching loop (e.g. a rare
+        // VM-dispatch or parser switch arm). Inside a loop header or a
+        // non-branching loop every instruction runs on every turn, so Belady's
+        // furthest-next-use rule must remain in effect to avoid spilling
+        // short-lived temporaries ahead of dormant loop-carried values.
+        if w_cur >= 4
+            && cur_loop != NONE
+            && cur_b != cur_loop as usize
+            && self.loop_branching[cur_loop as usize]
+        {
             let flags = self.vreg_hot_flags[v as usize];
             if flags & VREG_LOOP_CARRIED != 0 {
                 let uw = self.vreg_use_weight[v as usize];
-                if uw > 2 * w_cur || (cur_b != cur_loop as usize && flags & VREG_USED_IN_HEADER != 0) {
+                if uw > 2 * w_cur || flags & VREG_USED_IN_HEADER != 0 {
                     return 2;
                 }
             }
@@ -6033,6 +6068,110 @@ mod hotness_eviction_tests {
         assert_eq!(ra.spill_slot[h0.index()], NONE, "hottest loop reg `h0` must not be evicted:\n{}", ra.dump());
         assert_eq!(ra.spill_slot[h1.index()], NONE, "medium-hot loop reg `h1` must not be evicted:\n{}", ra.dump());
         assert_ne!(ra.spill_slot[h2.index()], NONE, "lowest-weight tier-2 reg `h2` should be evicted:\n{}", ra.dump());
+    }
+
+    #[test]
+    fn non_branching_loop_uses_furthest_next_use() {
+        // Models a tight high-pressure non-branching loop (like unrolled nbody):
+        // 4 registers hold 3 loop-carried values (`a`, `b`, `c`, each used >2x
+        // per turn) plus short-lived temp `tmp`. When `tmp2` needs a register
+        // right before `tmp`'s use while `c` is dormant until the end of the
+        // loop, every instruction in the loop runs on every turn, so Belady's
+        // furthest-next-use must evict `c` rather than spilling `tmp`.
+        let mut f = RaFunc::default();
+        let a = f.new_vreg(RegClass::Int);
+        let b = f.new_vreg(RegClass::Int);
+        let c = f.new_vreg(RegClass::Int);
+        let tmp = f.new_vreg(RegClass::Int);
+        let tmp2 = f.new_vreg(RegClass::Int);
+
+        // B0: entry
+        f.begin_block();
+        inst(&mut f, &[(a.into(), Def)]);
+        inst(&mut f, &[(b.into(), Def)]);
+        inst(&mut f, &[(c.into(), Def)]);
+        inst(&mut f, &[]);
+        f.add_succ(1);
+
+        // B1: non-branching hot loop header/body
+        f.begin_block();
+        inst(&mut f, &[(tmp.into(), Def), (a.into(), Use), (b.into(), Use)]);
+        inst(&mut f, &[(tmp2.into(), Def), (a.into(), Use), (b.into(), Use)]);
+        inst(&mut f, &[(tmp.into(), Use), (tmp2.into(), Use)]);
+        inst(&mut f, &[(a.into(), Use), (b.into(), Use)]);
+        inst(&mut f, &[(c.into(), Use), (c.into(), Use), (c.into(), Use)]);
+        f.add_succ(2);
+        f.add_succ(3);
+
+        // B2: split backedge latch
+        f.begin_block();
+        inst(&mut f, &[]);
+        f.add_succ(1);
+
+        // B3: exit
+        f.begin_block();
+        inst(&mut f, &[(a.into(), Use), (b.into(), Use), (c.into(), Use)]);
+
+        let mut ra = RegAllocator::new();
+        let mut out = RaOutput::default();
+        ra.run(&f, &int_env(4), &mut out).unwrap();
+
+        assert!(!ra.loop_branching[1], "non-branching loop must not be marked branching");
+        assert_eq!(ra.spill_slot[tmp.index()], NONE, "short-lived temp `tmp` must not spill:\n{}", ra.dump());
+        assert_ne!(ra.spill_slot[c.index()], NONE, "dormant loop-carried `c` should spill instead:\n{}", ra.dump());
+    }
+
+    #[test]
+    fn branching_loop_header_uses_furthest_next_use() {
+        // Even in a branching loop (`loop_branching[1] == true`), the loop
+        // header B1 itself runs on every turn, so a short-lived temp `tmp` in
+        // B1 must not be evicted ahead of a dormant loop-carried value `c`.
+        let mut f = RaFunc::default();
+        let a = f.new_vreg(RegClass::Int);
+        let b = f.new_vreg(RegClass::Int);
+        let c = f.new_vreg(RegClass::Int);
+        let tmp = f.new_vreg(RegClass::Int);
+        let tmp2 = f.new_vreg(RegClass::Int);
+
+        // B0: entry
+        f.begin_block();
+        inst(&mut f, &[(a.into(), Def)]);
+        inst(&mut f, &[(b.into(), Def)]);
+        inst(&mut f, &[(c.into(), Def)]);
+        inst(&mut f, &[]);
+        f.add_succ(1);
+
+        // B1: branching loop header
+        f.begin_block();
+        inst(&mut f, &[(tmp.into(), Def), (a.into(), Use), (b.into(), Use)]);
+        inst(&mut f, &[(tmp2.into(), Def), (a.into(), Use), (b.into(), Use)]);
+        inst(&mut f, &[(tmp.into(), Use), (tmp2.into(), Use)]);
+        inst(&mut f, &[(a.into(), Use), (b.into(), Use)]);
+        f.add_succ(2);
+        f.add_succ(3);
+        f.add_succ(4);
+
+        // B2: hot arm using `c`
+        f.begin_block();
+        inst(&mut f, &[(c.into(), Use), (c.into(), Use), (c.into(), Use)]);
+        f.add_succ(1);
+
+        // B3: second in-loop arm
+        f.begin_block();
+        inst(&mut f, &[(a.into(), Use), (b.into(), Use)]);
+        f.add_succ(1);
+
+        // B4: exit
+        f.begin_block();
+        inst(&mut f, &[(a.into(), Use), (b.into(), Use), (c.into(), Use)]);
+
+        let mut ra = RegAllocator::new();
+        let mut out = RaOutput::default();
+        ra.run(&f, &int_env(4), &mut out).unwrap();
+
+        assert!(ra.loop_branching[1], "multi-arm loop must be marked branching");
+        assert_eq!(ra.spill_slot[tmp.index()], NONE, "header temp `tmp` must not spill:\n{}", ra.dump());
+        assert_ne!(ra.spill_slot[c.index()], NONE, "dormant `c` should spill instead:\n{}", ra.dump());
     }
 }
 
