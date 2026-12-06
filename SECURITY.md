@@ -17,7 +17,7 @@ You should get an acknowledgement within 7 days. Fixes are released on
 
 ## Release signing and verification
 
-Every stable (`v*`) Forge release is signed with an OpenSSH Ed25519 release signing key and accompanied by GitHub Artifact Attestations (SLSA build provenance).
+From `v0.1.5` onward, every stable (`v*`) Forge release is signed with an OpenSSH Ed25519 release signing key and accompanied by GitHub Artifact Attestations (SLSA build provenance). Earlier releases (`v0.1.0`–`v0.1.4`) predate release signing.
 
 ### Release signing key
 
@@ -79,7 +79,7 @@ gh attestation verify manifest.json --repo 0xtlt/forge
 ## Immutable release policy
 
 - **Protected tags:** All `v*` tags on `0xtlt/forge` are protected by a GitHub Tag Ruleset prohibiting deletion and force-pushes.
-- **Immutable releases:** GitHub Immutable Releases are enabled on `0xtlt/forge`. Once a stable `v*` release is published, its assets cannot be overwritten, replaced, or deleted, and the release workflow fails immediately if a release for that tag already exists. Any fix requires a new version tag.
+- **Immutable releases:** GitHub Immutable Releases are enabled on `0xtlt/forge` (applying to stable releases published from `v0.1.5` onward; earlier `v0.1.0`–`v0.1.4` releases predate this setting). Once a stable `v*` release is published, its assets cannot be overwritten, replaced, or deleted, and the release workflow fails immediately if a release for that tag already exists. Any fix requires a new version tag.
 - **Isolated signing environment:** The `RELEASE_SIGNING_SSH_KEY` secret is scoped to the GitHub `release` environment, which is restricted to `v*` tags only. Rolling `nightly` pre-releases are unsigned development builds and never have access to the release signing key.
 
 ## Supported versions

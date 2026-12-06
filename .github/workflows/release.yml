@@ -6,14 +6,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing unpublished tag to build and publish, e.g. v0.1.0 (default the ref the workflow runs on)
+        description: Existing unpublished v* tag matching the dispatched tag ref (default the ref the workflow runs on)
         required: false
         type: string
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
@@ -34,24 +32,206 @@ jobs:
           persist-credentials: false
       - id: tag
         env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -eu
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            echo "::error::Release workflow must run on a v* tag ref (got ref_type=$GITHUB_REF_TYPE ref=$GITHUB_REF_NAME). Dispatch with: gh workflow run release.yml --ref vX.Y.Z"
+            exit 1
+          fi
           tag=${INPUT_TAG:-$GITHUB_REF_NAME}
+          if [ "$tag" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Input tag '$tag' must match the workflow ref '$GITHUB_REF_NAME'."
+            exit 1
+          fi
           case "$tag" in
             *[!A-Za-z0-9._+-]*) echo "::error::release tag '$tag' has characters outside [A-Za-z0-9._+-]"; exit 1 ;;
             v[0-9]*) ;;
             *) echo "::error::release tags look like v0.1.0, got '$tag'"; exit 1 ;;
           esac
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::Release $tag already exists. Stable releases are immutable and must never be overwritten or re-uploaded."
+            exit 1
+          fi
           sha=$(git rev-parse "refs/tags/$tag^{commit}")
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
-  release:
+  build:
     needs: resolve
     uses: ./.github/workflows/_build-release.yml
-    secrets: inherit
+    permissions:
+      contents: read
     with:
       tag: ${{ needs.resolve.outputs.tag }}
       channel: stable
       ref: ${{ needs.resolve.outputs.sha }}
+
+  publish:
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - name: Enforce immutable stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -eu
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists. Stable releases are immutable and must never be overwritten or re-uploaded."
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: forge-*
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt and manifest.json
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          CHANNEL: stable
+          GIT_SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          from datetime import datetime, timezone
+
+          dist = pathlib.Path("dist")
+          archives = sorted(p for p in dist.glob("forge-*.tar.gz") if p.is_file())
+          if not archives:
+              raise SystemExit("no forge-*.tar.gz archives found in dist/")
+
+          toolchain_toml = pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8")
+          match = re.search(r'^channel\s*=\s*"([^"]+)"', toolchain_toml, re.MULTILINE)
+          if not match:
+              raise SystemExit("could not parse channel from rust-toolchain.toml")
+          nightly_toolchain = match.group(1)
+
+          signers_lines = [
+              line.strip()
+              for line in pathlib.Path("keys/allowed_signers").read_text(encoding="utf-8").splitlines()
+              if line.strip() and not line.lstrip().startswith("#")
+          ]
+          if len(signers_lines) != 1:
+              raise SystemExit(f"expected exactly 1 signer entry in keys/allowed_signers, found {len(signers_lines)}")
+          parts = signers_lines[0].split()
+          if len(parts) < 4:
+              raise SystemExit("unexpected keys/allowed_signers format")
+          identity = parts[0]
+          pubkey = f"{parts[2]} {parts[3]}\n"
+          fp_out = subprocess.run(
+              ["ssh-keygen", "-lf", "-"],
+              input=pubkey,
+              text=True,
+              capture_output=True,
+              check=True,
+          ).stdout.strip()
+          fp_tokens = fp_out.split()
+          if len(fp_tokens) < 2 or not fp_tokens[1].startswith("SHA256:"):
+              raise SystemExit(f"unexpected ssh-keygen -lf output: {fp_out!r}")
+          fingerprint = fp_tokens[1]
+
+          sums_lines = []
+          artifacts = {}
+          for archive in archives:
+              digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+              sums_lines.append(f"{digest}  {archive.name}")
+              artifacts[archive.name] = {
+                  "sha256": digest,
+                  "sig": f"{archive.name}.sig",
+              }
+
+          sums_text = "\n".join(sums_lines) + "\n"
+          (dist / "SHA256SUMS.txt").write_text(sums_text, encoding="utf-8")
+          print(sums_text, end="")
+
+          manifest = {
+              "name": "forge",
+              "version": os.environ["TAG"],
+              "channel": os.environ["CHANNEL"],
+              "git_sha": os.environ["GIT_SHA"],
+              "rustc_toolchain": "1.100.1",
+              "rustc_toolchains": ["1.100.1", nightly_toolchain],
+              "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "signing": {
+                  "format": "openssh",
+                  "identity": identity,
+                  "namespace": "file",
+                  "fingerprint": fingerprint,
+                  "allowed_signers": "keys/allowed_signers",
+              },
+              "artifacts": artifacts,
+          }
+          manifest_text = json.dumps(manifest, indent=2) + "\n"
+          (dist / "manifest.json").write_text(manifest_text, encoding="utf-8")
+          print(manifest_text, end="")
+          PY
+      - name: Sign release artifacts and verify signatures
+        shell: bash
+        env:
+          RELEASE_SIGNING_SSH_KEY: ${{ secrets.RELEASE_SIGNING_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_SIGNING_SSH_KEY}" ]; then
+            echo "::error::RELEASE_SIGNING_SSH_KEY secret is not configured in environment 'release'."
+            exit 1
+          fi
+          key_dir=$(mktemp -d)
+          chmod 700 "$key_dir"
+          trap 'rm -rf "$key_dir"' EXIT
+          key_file="$key_dir/release_signing_ed25519"
+          (
+            umask 077
+            printf '%s\n' "$RELEASE_SIGNING_SSH_KEY" > "$key_file"
+            chmod 600 "$key_file"
+          )
+          shopt -s nullglob
+          targets=(dist/forge-*.tar.gz dist/SHA256SUMS.txt dist/manifest.json)
+          if [ "${#targets[@]}" -lt 3 ]; then
+            echo "::error::Expected release archives, SHA256SUMS.txt, and manifest.json in dist/"
+            exit 1
+          fi
+          for f in "${targets[@]}"; do
+            ssh-keygen -Y sign -f "$key_file" -n file "$f"
+            ssh-keygen -Y verify \
+              -f keys/allowed_signers \
+              -I releases@forge.prismsdk.dev \
+              -n file \
+              -s "${f}.sig" < "$f"
+          done
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/forge-*.tar.gz
+            dist/SHA256SUMS.txt
+            dist/manifest.json
+      - name: Publish the immutable stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -eu
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists. Stable releases are immutable and must never be overwritten or re-uploaded."
+            exit 1
+          fi
+          gh release create "$TAG" dist/* --verify-tag --title "Forge $TAG" --generate-notes

@@ -382,7 +382,7 @@ forge gen     out.fir [NUM_FUNCS] [--big]       # synthetic benchmark module (de
 | `FORGE_STORE` | Store location (overrides `$FORGE_HOME/config.toml`; default `$FORGE_HOME/store`) |
 | `FORGE_BACKEND` | Path of the plugin (`librustc_codegen_forge.{dylib,so,dll}`) |
 | `FORGE_CARGO`, `FORGE_RUSTC` | Use this `cargo` / `rustc` |
-| `FORGE_OFFLINE=1` | Disable all Forge network access (`self-update`, `audit`/`outdated` fetches) and default `CARGO_NET_OFFLINE=true` |
+| `FORGE_OFFLINE=1` | Disable Forge's own network access (`self-update`, `audit`/`outdated` fetches) and default `CARGO_NET_OFFLINE=true` (does not sandbox build scripts or proc-macros) |
 | `FORGE_POWER` | `auto`, `eco` or `max` |
 | `FORGE_JOBS` | Cargo's `-j` |
 | `FORGE_THREADS` | rustc `-Zthreads` for every unit (`1` turns the parallel frontend off) |

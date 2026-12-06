@@ -765,11 +765,11 @@ fn toolchain_from_env(rustup_home: &Path, plugins: &[PathBuf]) -> Option<String>
 }
 
 /// Whether `FORGE_OFFLINE` disables network access (`1`, `true`, `yes`, or any
-/// non-empty value other than `0` / `false` / `no`).
+/// non-empty value other than `0` / `false` / `no` / `off`).
 pub(crate) fn offline_mode() -> bool {
     std::env::var("FORGE_OFFLINE").ok().is_some_and(|v| {
         let v = v.trim();
-        !v.is_empty() && !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no")
+        !v.is_empty() && !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
     })
 }
 
