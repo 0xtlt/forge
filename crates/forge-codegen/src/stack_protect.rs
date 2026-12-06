@@ -35,7 +35,7 @@ pub const GUARD_CALL: LibCall = LibCall::StackChkGuard;
 
 /// Smallest buffer `StackProtector::Basic` protects (LLVM's
 /// `ssp-buffer-size`).
-pub const BASIC_BUFFER_SIZE: u32 = 8;
+pub const BASIC_BUFFER_SIZE: u32 = StackProtector::BASIC_BUFFER_SIZE;
 
 /// The failure handler of a target.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -58,7 +58,7 @@ pub fn needs_canary(f: &Function) -> bool {
     }
     match f.stack_protector {
         StackProtector::None => false,
-        StackProtector::Basic => f.slots.iter().any(|s| s.align <= 1 && s.size >= BASIC_BUFFER_SIZE),
+        StackProtector::Basic => f.slots.iter().any(StackProtector::is_basic_buffer),
         StackProtector::Strong => f.slots.iter().any(|s| s.size > 0),
         StackProtector::All => true,
     }
