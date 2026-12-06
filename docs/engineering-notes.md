@@ -2201,10 +2201,12 @@ Differences from `x86_64-pc-windows-gnu`:
 * Build with `-Cpanic=abort`. Framed functions emit standard `.pdata` /
   `.xdata` unwind info for stack unwinding, while `panic=unwind` (which
   requires MSVC `__CxxFrameHandler3` funclets and `FuncInfo` tables) is not
-  yet implemented; `rustc_codegen_forge` warns and omits cleanup pads when
-  invoked with `panic=unwind`, `forge-object` rejects Itanium LSDAs on MSVC
-  targets, and `forge` keeps unwinding MSVC builds on LLVM unless `--unwind`
-  is passed.
+  yet implemented; `rustc_codegen_forge` stops with an error when invoked
+  with `panic=unwind` (without cleanup pads, `Drop` would not run while a
+  panic unwinds through Forge frames and `catch_unwind` would not catch),
+  `forge-object` rejects Itanium LSDAs on MSVC targets, and `forge` keeps
+  unwinding MSVC builds on LLVM (with `--unwind` the backend refuses them,
+  and `forge` retries those crates with LLVM).
 * When cross-linking `x86_64-pc-windows-msvc` from a non-Windows host without
   an explicit `-Clinker`, `forge` passes `-Clinker=rust-lld` (`lld-link`
   flavor).
