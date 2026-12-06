@@ -1525,6 +1525,8 @@ fn compact_unwind(fr: &Frame) -> UnwindInfo {
             13 => 3,
             14 => 4,
             15 => 5,
+            6 => 6,
+            7 => 7,
             _ => 0,
         };
         enc |= code << (3 * k as u32);
