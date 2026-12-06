@@ -345,8 +345,10 @@ fn doctest_flags(encoded: Option<&str>, plain: Option<&str>, in_config: bool, pl
 }
 
 /// Drop the backend flag Forge added if this rustdoc invocation unwinds
-/// for MSVC or wasm32. Cargo's rustdoc flags apply to every selected target.
-pub(super) fn gate_doctest_backend(args: &mut Vec<OsString>, backend_flag: &OsStr, host: &str) {
+/// for MSVC (unless `forge --unwind` asked for Forge there: `force_unwind`,
+/// as for the rustc units) or wasm32. Cargo's rustdoc flags apply to every
+/// selected target.
+pub(super) fn gate_doctest_backend(args: &mut Vec<OsString>, backend_flag: &OsStr, host: &str, force_unwind: bool) {
     let mut target = host;
     let mut panic_abort = false;
     let mut iter = args.iter();
@@ -368,7 +370,7 @@ pub(super) fn gate_doctest_backend(args: &mut Vec<OsString>, backend_flag: &OsSt
             panic_abort = value == "abort";
         }
     }
-    if !crate::wrapper::allows_forge_unwind(target, panic_abort, false)
+    if !crate::wrapper::allows_forge_unwind(target, panic_abort, force_unwind)
         && let Some(index) = args.iter().rposition(|arg| arg == backend_flag)
     {
         args.remove(index);
@@ -4095,13 +4097,14 @@ mod tests {
     #[test]
     fn doctest_backend_gate_uses_each_rustdoc_invocations_target_and_panic_strategy() {
         let backend_flag = "-Zcodegen-backend=/forge/plugin";
-        let keeps_backend = |host, flags: &[&str]| {
+        let keeps_backend_with = |host, flags: &[&str], force_unwind| {
             let mut args: Vec<OsString> = ["--test", "src/lib.rs"].into_iter()
                 .chain(flags.iter().copied()).chain([backend_flag]).map(OsString::from).collect();
-            gate_doctest_backend(&mut args, OsStr::new(backend_flag), host);
+            gate_doctest_backend(&mut args, OsStr::new(backend_flag), host, force_unwind);
             assert_eq!(args[1], "src/lib.rs");
             args.iter().any(|arg| arg == backend_flag)
         };
+        let keeps_backend = |host, flags: &[&str]| keeps_backend_with(host, flags, false);
         let msvc = crate::wrapper::WINDOWS_MSVC;
         let gnu = crate::wrapper::WINDOWS_GNU;
         assert!(!keeps_backend(gnu, &["--target", msvc]));
@@ -4113,6 +4116,12 @@ mod tests {
         assert!(!keeps_backend(gnu, &["--target=wasm32-unknown-unknown"]));
         assert!(keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=abort"]));
         assert!(!keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=abort", "--codegen=panic=unwind"]));
+        // `forge --unwind`: MSVC doc tests that unwind are Forge's too, as
+        // the libraries they link (which may have no native code); wasm32's
+        // are not.
+        assert!(keeps_backend_with(msvc, &[], true));
+        assert!(keeps_backend_with(gnu, &["--target", msvc], true));
+        assert!(!keeps_backend_with(gnu, &["--target=wasm32-unknown-unknown"], true));
     }
 
     #[test]
