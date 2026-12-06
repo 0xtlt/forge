@@ -1011,6 +1011,20 @@ fn curl_args(base: &str, jobs: &[(PathBuf, String)]) -> Vec<std::ffi::OsString> 
     args
 }
 
+fn completed_transfer_path(line: &[u8]) -> Option<PathBuf> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let file = line.strip_prefix(b"0 ")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(file)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(file).ok().map(PathBuf::from)
+    }
+}
+
 /// Downloads the index files of `names` into forge's cache with `curl
 /// --parallel`. Names that fail keep their old cache: only a transfer curl
 /// finished and a file that is whole ([`complete_index`]) replace it.
@@ -1032,9 +1046,9 @@ fn fetch_index(names: &[String]) -> Result<(), String> {
         } else {
             failure = Some(out.status);
         }
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            if let Some(("0", file)) = line.split_once(' ') {
-                done.insert(PathBuf::from(file));
+        for line in out.stdout.split(|&b| b == b'\n') {
+            if let Some(path) = completed_transfer_path(line) {
+                done.insert(path);
             }
         }
     }
@@ -1413,6 +1427,21 @@ async fn main() {
         // Each transfer reports its exit code and output file.
         assert_eq!(args[dash - 2..dash], ["--write-out", "%{exitcode} %{filename_effective}\n"]);
         assert!(!args.iter().any(|a| a.contains("pwned") || a.contains("passwd") || a.contains("--config")), "{args:?}");
+    }
+
+    #[test]
+    fn completed_transfer_matching_keeps_native_path_bytes() {
+        assert_eq!(completed_transfer_path(b"0 /tmp/index/0"), Some(PathBuf::from("/tmp/index/0")));
+        assert_eq!(completed_transfer_path(b"0 /tmp/index/0\r"), Some(PathBuf::from("/tmp/index/0")));
+        assert_eq!(completed_transfer_path(b"22 /tmp/index/1"), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = b"/tmp/dir-\xff/0";
+            let mut line = b"0 ".to_vec();
+            line.extend_from_slice(raw);
+            assert_eq!(completed_transfer_path(&line), Some(PathBuf::from(std::ffi::OsStr::from_bytes(raw))));
+        }
     }
 
     #[test]
