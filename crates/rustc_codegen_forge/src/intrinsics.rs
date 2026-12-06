@@ -104,7 +104,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
     let name = intrinsic.as_str();
 
     if name.starts_with("simd_") {
-        crate::simd::codegen_simd_intrinsic_call(fx, intrinsic, args, ret, source_info.span);
+        crate::simd::codegen_simd_intrinsic_call(fx, intrinsic, generic_args, args, ret, source_info.span);
         finish(fx, target);
         return Ok(());
     }
@@ -1018,9 +1018,9 @@ fn codegen_float_intrinsic<'tcx>(
 }
 
 #[cfg(forge_rustc_1_102)]
-type GenericArgs<'tcx> = ty::GenericArgs<'tcx>;
+pub(crate) type GenericArgs<'tcx> = ty::GenericArgs<'tcx>;
 #[cfg(not(forge_rustc_1_102))]
-type GenericArgs<'tcx> = ty::GenericArgsRef<'tcx>;
+pub(crate) type GenericArgs<'tcx> = ty::GenericArgsRef<'tcx>;
 
 /// The ordering an atomic intrinsic is instantiated with: its const generic
 /// argument `idx`, a `core::intrinsics::AtomicOrdering`.
