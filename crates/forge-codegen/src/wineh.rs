@@ -23,8 +23,14 @@
 //! * *States* ([`analyze`]): each cleanup pad and each try block gets
 //!   states numbered as LLVM numbers them, so `UnwindMap`, `TryBlockMap`
 //!   and the state of every call follow.
+//! * *Outlining* ([`outline()`]): the parent, each catch funclet and the
+//!   cleanup code become functions of their own, which share the parent's
+//!   frame; see the [`outline`](mod@outline) module.
 
-use forge_ir::{Block, Function, Inst, InstData, ModuleDecls, Value};
+use forge_ir::{Block, BlockCall, Function, Inst, InstData, ModuleDecls, Value};
+
+pub mod outline;
+pub use outline::{Funclet, FuncletKind, OutState, OutTry, Outlined, outline};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
