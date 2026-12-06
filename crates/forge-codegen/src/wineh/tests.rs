@@ -412,6 +412,114 @@ block3: cold
 }
 
 #[test]
+fn code_that_ends_in_a_trap_is_copied_into_each_funclet() {
+    // A panic path (`side` does not return here) that the normal code and
+    // the cleanup share, as for a `match` on the same value in both.
+    let m = module(
+        "func @f(i64) export {
+block0(a: i64):
+  call @drop(a)
+  invoke block1, unwind block3
+block1:
+  brif a, block5, block2
+block2:
+  return
+block3: cold
+  e = landingpad
+  brif a, block5, block4
+block4: cold
+  call @_Unwind_Resume(e)
+  trap 1
+block5: cold
+  call @side(a)
+  jump block6
+block6: cold
+  trap 1
+}",
+    );
+    let mut f = func(&m, "f").clone();
+    let c = colors(&f, &m.decls).unwrap();
+    for n in [5, 6] {
+        assert_eq!(c.of[block(&f, n).index()].as_slice(), [Color::Parent, Color::Cleanup], "block{n}");
+    }
+    assert!(split_colors(&mut f, &m.decls).unwrap());
+    forge_ir::verify::verify_function(&f, Some(&m.decls)).unwrap();
+    let eh = analyze(&f, &m.decls).unwrap().unwrap();
+    let copy = f.successors(block(&f, 3))[0];
+    assert_ne!(copy, block(&f, 5));
+    assert_eq!(eh.color[copy.index()], Some(Color::Cleanup));
+    assert_eq!(eh.color[f.successors(copy)[0].index()], Some(Color::Cleanup));
+    assert_eq!(colors_of(&f, &eh)[..7], [Some(Color::Parent), Some(Color::Parent), Some(Color::Parent), Some(Color::Cleanup), Some(Color::Cleanup), Some(Color::Parent), Some(Color::Parent)]);
+    assert_eq!(tables(&f, &eh), (vec![(-1, Some(3))], vec![]));
+    same_behavior(&m, "f", &f, &[0, 1, 2]);
+    outline_alike(&m, "f", &[0, 1, 2]);
+
+    // A catch handler that reaches it runs its own copy, whose call
+    // unwinds to the caller.
+    let m = module(
+        "func @g(i64) export {
+block0(a: i64):
+  k = iconst.i64 98
+  b = isub a, k
+  call @drop(a)
+  invoke block1, catch block3
+block1:
+  brif a, block4, block2
+block2:
+  return
+block3: cold
+  e = landingpad
+  jump block4
+block4: cold
+  call @side(b)
+  trap 1
+}",
+    );
+    let mut f = func(&m, "g").clone();
+    assert!(split_colors(&mut f, &m.decls).unwrap());
+    forge_ir::verify::verify_function(&f, Some(&m.decls)).unwrap();
+    let eh = analyze(&f, &m.decls).unwrap().unwrap();
+    let pad = block(&f, 3);
+    let copy = f.successors(pad)[0];
+    assert_ne!(copy, block(&f, 4));
+    assert_eq!(eh.color[copy.index()], Some(Color::Catch(pad)));
+    assert_eq!(eh.pad(pad).unwrap().dest, Some(Dest::Caller));
+    same_behavior(&m, "g", &f, &[0, 1, 99]);
+    let (_, runs) = outline_alike(&m, "g", &[0, 1, 99]);
+    assert_eq!(runs, ["0: drop 0 -> Ok([])", "1: drop 1, side -97 -> Err(User(1))", "99: drop 99, side 1 -> Err(Unwind(7))"]);
+}
+
+#[test]
+fn code_that_can_return_is_not_copied() {
+    // The shared block reaches a `return` after the trap path's branch: the
+    // cleanup would continue in the function's normal code.
+    let m = module(
+        "func @f(i64) export {
+block0(a: i64):
+  call @drop(a)
+  invoke block1, unwind block3
+block1:
+  jump block5
+block2:
+  return
+block3: cold
+  e = landingpad
+  jump block5
+block4: cold
+  call @_Unwind_Resume(e)
+  trap 1
+block5: cold
+  call @side(a)
+  brif a, block6, block2
+block6: cold
+  trap 1
+}",
+    );
+    let e = colors(func(&m, "f"), &m.decls).unwrap_err();
+    assert!(e.contains("cleanup code continues in the function's normal code"), "{e}");
+}
+
+#[test]
 fn shapes_without_a_funclet_form_are_refused() {
     let cases = [
         // A cleanup that returns.
