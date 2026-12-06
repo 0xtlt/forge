@@ -31,7 +31,7 @@ fn reg_type(reg: Reg) -> Type {
         // Short vector members use the same FP-register carriers as a
         // standalone SIMD argument. No floating-point conversion takes place.
         (RegKind::Float, 8) | (RegKind::Vector { .. }, 8) => Type::F64,
-        (RegKind::Vector { .. }, 16) => Type::V128,
+        (RegKind::Float, 16) | (RegKind::Vector { .. }, 16) => Type::V128,
         _ => panic!("rustc_codegen_forge: unsupported ABI register {reg:?}"),
     }
 }

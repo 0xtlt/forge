@@ -765,7 +765,7 @@ fn atomic_ty<'tcx>(
     match layout.backend_repr {
         BackendRepr::Scalar(s) => {
             let t = fx.scalar_ty(s);
-            if t.is_float() {
+            if t.is_float() || t == Type::V128 {
                 fx.tcx.dcx().span_fatal(source_info.span, "float atomics are not supported by rustc_codegen_forge");
             }
             t
@@ -901,6 +901,121 @@ fn wide_rmw_value(fx: &mut FunctionCx<'_, '_, '_>, intrinsic: rustc_span::Symbol
     }
 }
 
+/// Float intrinsics on `f128` (`Type::V128`).
+fn quad_float_intrinsic<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    base: &str,
+    args: &[Spanned<Operand<'tcx>>],
+) -> Option<Value> {
+    let win64 = crate::is_win64(&fx.tcx.sess.target);
+    let libcall = |fx: &mut FunctionCx<'_, '_, 'tcx>, sym_name: &str, nargs: usize| -> Value {
+        if win64 {
+            let result = fx.create_stack_slot(16, 16);
+            let out = result.get_addr(fx);
+            let mut vals = vec![out];
+            for a in &args[..nargs] {
+                vals.push(codegen_operand(fx, &a.node).force_stack(fx).0.get_addr(fx));
+            }
+            fx.lib_call(sym_name, &vec![Type::PTR; nargs + 1], &[], &vals);
+            fx.bcx.load(Type::V128, MemFlags::NOTRAP, out, 0)
+        } else {
+            let vals: Vec<Value> = args[..nargs].iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
+            fx.lib_call(sym_name, &vec![Type::V128; nargs], &[Type::V128], &vals)[0]
+        }
+    };
+    let minmax = |fx: &mut FunctionCx<'_, '_, 'tcx>, is_min: bool, propagate_nan: bool| -> Value {
+        let av = codegen_operand(fx, &args[0].node);
+        let bv = codegen_operand(fx, &args[1].node);
+        let a = av.load_scalar(fx);
+        let b = bv.load_scalar(fx);
+        let a_bits = fx.bitcast_to(a, Type::I128);
+        let b_bits = fx.bitcast_to(b, Type::I128);
+        let abs_mask = fx.iconst_bits(Type::I128, u128::MAX >> 1);
+        let inf = fx.iconst_bits(Type::I128, 0x7fffu128 << 112);
+        let a_abs = fx.bcx.band(a_bits, abs_mask);
+        let b_abs = fx.bcx.band(b_bits, abs_mask);
+        let a_nan = fx.bcx.icmp(IntCC::Ugt, a_abs, inf);
+        let b_nan = fx.bcx.icmp(IntCC::Ugt, b_abs, inf);
+        let cmp = crate::num::quad_binop(fx, if is_min { BinOp::Lt } else { BinOp::Gt }, av, bv).load_scalar(fx);
+        let zero = fx.iconst_bits(Type::I128, 0);
+        let neg_zero = fx.iconst_bits(Type::I128, 1u128 << 127);
+        let signed_zero_pick_a = if is_min {
+            let a_nz = fx.bcx.icmp(IntCC::Eq, a_bits, neg_zero);
+            let b_pz = fx.bcx.icmp(IntCC::Eq, b_bits, zero);
+            fx.bcx.band(a_nz, b_pz)
+        } else {
+            let a_pz = fx.bcx.icmp(IntCC::Eq, a_bits, zero);
+            let b_nz = fx.bcx.icmp(IntCC::Eq, b_bits, neg_zero);
+            fx.bcx.band(a_pz, b_nz)
+        };
+        let pick_a = fx.bcx.bor(cmp, signed_zero_pick_a);
+        let ordered = fx.bcx.select(pick_a, a_bits, b_bits);
+        let res_bits = if propagate_nan {
+            let any_nan = fx.bcx.bor(a_nan, b_nan);
+            let qnan = fx.iconst_bits(Type::I128, 0x7fff_8000_0000_0000_0000_0000_0000_0000u128);
+            fx.bcx.select(any_nan, qnan, ordered)
+        } else {
+            let not_b_nan = fx.bcx.select(b_nan, a_bits, ordered);
+            fx.bcx.select(a_nan, b_bits, not_b_nan)
+        };
+        fx.bitcast_to(res_bits, Type::V128)
+    };
+    Some(match base {
+        "fabs" => {
+            let a = codegen_operand(fx, &args[0].node).load_scalar(fx);
+            let bits = fx.bitcast_to(a, Type::I128);
+            let mask = fx.iconst_bits(Type::I128, u128::MAX >> 1);
+            let cleared = fx.bcx.band(bits, mask);
+            fx.bitcast_to(cleared, Type::V128)
+        }
+        "copysign" => {
+            let a = codegen_operand(fx, &args[0].node).load_scalar(fx);
+            let b = codegen_operand(fx, &args[1].node).load_scalar(fx);
+            let a_bits = fx.bitcast_to(a, Type::I128);
+            let b_bits = fx.bitcast_to(b, Type::I128);
+            let mag_mask = fx.iconst_bits(Type::I128, u128::MAX >> 1);
+            let sign_mask = fx.iconst_bits(Type::I128, 1u128 << 127);
+            let mag = fx.bcx.band(a_bits, mag_mask);
+            let sign = fx.bcx.band(b_bits, sign_mask);
+            let combined = fx.bcx.bor(mag, sign);
+            fx.bitcast_to(combined, Type::V128)
+        }
+        "powi" => {
+            let b = codegen_operand(fx, &args[1].node).load_scalar(fx);
+            if win64 {
+                let a = codegen_operand(fx, &args[0].node).force_stack(fx).0.get_addr(fx);
+                let result = fx.create_stack_slot(16, 16);
+                let out = result.get_addr(fx);
+                fx.lib_call("__powitf2", &[Type::PTR, Type::PTR, Type::I32], &[], &[out, a, b]);
+                fx.bcx.load(Type::V128, MemFlags::NOTRAP, out, 0)
+            } else {
+                let a = codegen_operand(fx, &args[0].node).load_scalar(fx);
+                fx.lib_call("__powitf2", &[Type::V128, Type::I32], &[Type::V128], &[a, b])[0]
+            }
+        }
+        "minimum_number_nsz" | "minnum" => minmax(fx, true, false),
+        "maximum_number_nsz" | "maxnum" => minmax(fx, false, false),
+        "minimum" => minmax(fx, true, true),
+        "maximum" => minmax(fx, false, true),
+        "fmuladd" => {
+            let a = codegen_operand(fx, &args[0].node);
+            let b = codegen_operand(fx, &args[1].node);
+            let c = codegen_operand(fx, &args[2].node);
+            let prod = crate::num::quad_binop(fx, BinOp::Mul, a, b);
+            crate::num::quad_binop(fx, BinOp::Add, prod, c).load_scalar(fx)
+        }
+        "fma" => libcall(fx, "fmaf128", 3),
+        "sqrt" => libcall(fx, "sqrtf128", 1),
+        "floor" => libcall(fx, "floorf128", 1),
+        "ceil" => libcall(fx, "ceilf128", 1),
+        "trunc" => libcall(fx, "truncf128", 1),
+        "round" => libcall(fx, "roundf128", 1),
+        "round_ties_even" => libcall(fx, "roundevenf128", 1),
+        "rint" | "nearbyint" => libcall(fx, "rintf128", 1),
+        _ => return None,
+    })
+}
+
 /// Float intrinsics; returns `None` if `name` isn't one of them.
 fn codegen_float_intrinsic<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
@@ -908,11 +1023,14 @@ fn codegen_float_intrinsic<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
 ) -> Option<Value> {
     const GENERIC: &[&str] = &[
-        "fabs", "exp", "exp2", "log", "log2", "log10", "sin", "cos", "sqrt", "powi", "powf", "fma", "fmuladd", "floor",
-        "ceil", "trunc", "round_ties_even", "round",
+        "fabs", "copysign", "exp", "exp2", "log", "log2", "log10", "sin", "cos", "sqrt", "powi", "powf", "fma", "fmuladd", "floor",
+        "ceil", "trunc", "round_ties_even", "round", "minnum", "maxnum", "minimum", "maximum", "minimum_number_nsz", "maximum_number_nsz",
     ];
     let (base, ty) = if GENERIC.contains(&name) {
         let l = codegen_operand(fx, &args[0].node).layout();
+        if matches!(l.ty.kind(), ty::Float(ty::FloatTy::F128)) {
+            return quad_float_intrinsic(fx, name, args);
+        }
         let t = match l.backend_repr {
             BackendRepr::Scalar(s) => fx.scalar_ty(s),
             _ => return None,
@@ -921,6 +1039,8 @@ fn codegen_float_intrinsic<'tcx>(
             return None;
         }
         (name, t)
+    } else if let Some(b) = name.strip_suffix("f128") {
+        return quad_float_intrinsic(fx, b.trim_end_matches('_'), args);
     } else if let Some(b) = name.strip_suffix("f16") {
         (b, Type::F16)
     } else if let Some(b) = name.strip_suffix("f32") {

@@ -550,9 +550,9 @@ impl<'a> Invocation<'a> {
             && self.panic_allows_forge(ctx)
             && (target_code || (ctx.host_macros && self.host_code(ctx)))
             // With `-Zbuild-std`: its build script enables the `f16` and
-            // `f128` routines from the cfgs of rustc's default backend,
-            // and the plugin has neither type.
-            && self.crate_name != "compiler_builtins"
+            // `f128` routines from the cfgs of rustc's default backend;
+            // wasm32 does not have either type yet.
+            && !(self.crate_name == "compiler_builtins" && self.target.is_some_and(|t| t.starts_with("wasm32")))
             // `proc_macro`, which `-Zbuild-std=std` always builds for the
             // target too: `Literal::f16_suffixed` takes an `f16`, which
             // Forge only has on AArch64. Nothing links it into the
@@ -4363,6 +4363,10 @@ mod tests {
         assert!(forge(&format!("{base} --target wasm32-unknown-unknown")));
         assert!(!forge(&format!("{base} --target riscv64gc-unknown-linux-gnu")));
         assert!(forge(&format!("{base} --target aarch64-apple-darwin")));
+        let cb = base.replace("--crate-name foo", "--crate-name compiler_builtins");
+        assert!(forge(&format!("{cb} --target aarch64-apple-darwin")));
+        assert!(forge(&format!("{cb} --target x86_64-unknown-linux-gnu")));
+        assert!(!forge(&format!("{cb} --target wasm32-unknown-unknown")));
         assert!(is_experimental_windows("x86_64-pc-windows-gnu"));
         assert!(is_experimental_windows("x86_64-pc-windows-msvc"));
         assert!(!is_experimental_windows("aarch64-apple-darwin"));
