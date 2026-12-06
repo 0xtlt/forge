@@ -65,10 +65,23 @@ fn calling_loop_blocks(f: &Function, root: Block, hot: &[Block]) -> Option<Vec<B
 }
 
 fn tested_in_loops(f: &Function, loop_blocks: &[Block], views: &[Value]) -> bool {
+    let mut local = rustc_hash::FxHashSet::default();
+    for &b in loop_blocks {
+        local.extend(f.block_params(b).iter().copied());
+        for &i in f.block_insts(b) {
+            local.extend(f.inst_results(i));
+        }
+    }
+    let pays = |o: Value| f.iconst_value(o).is_some() || local.contains(&f.resolve(o));
     loop_blocks.iter().any(|&b| {
         f.block_insts(b).iter().any(|&i| match *f.inst(i) {
-            InstData::Icmp { args: [x, y], .. } => views.contains(&f.resolve(x)) || views.contains(&f.resolve(y)),
-            InstData::Switch { arg, .. } | InstData::Brif { cond: arg, .. } => views.contains(&f.resolve(arg)),
+            InstData::Icmp { args: [x, y], .. } => {
+                (views.contains(&f.resolve(x)) && pays(y))
+                    || (views.contains(&f.resolve(y)) && pays(x))
+            }
+            InstData::Switch { arg, .. } | InstData::Brif { cond: arg, .. } => {
+                views.contains(&f.resolve(arg))
+            }
             _ => false,
         })
     })
@@ -546,6 +559,52 @@ block7:
         let id = m.decls.func_by_name("dispatch").unwrap();
         m.decls.x86_64 = true;
         assert!(!split_one(m.bodies[id.index()].as_mut().unwrap(), &m.decls));
+        m.decls.x86_64 = false;
+        assert!(split_one(m.bodies[id.index()].as_mut().unwrap(), &m.decls));
+        forge_ir::verify::verify_module(&m).unwrap();
+
+        // Comparing `tag` against a loop-invariant non-constant value inside a loop
+        // does not fold or fix a trip count, so x86-64 must still keep the calling loop shared.
+        let invariant_cmp_src = r#"
+func @keep(i64) -> i64 local {
+block0(x: i64):
+  return x
+}
+func @dispatch(i8, i64, i64) -> i64 export {
+block0(which: i8, dynamic: i64, end: i64):
+  zero = iconst.i64 0
+  brif which, block1, block2(zero)
+block1:
+  jump block2(dynamic)
+block2(tag: i64):
+  is_zero = icmp eq tag, zero
+  jump block3(zero)
+block3(i: i64):
+  more = icmp ult i, end
+  brif more, block4, block5
+block4:
+  eq_end = icmp eq end, tag
+  cur = call @keep(i)
+  one = iconst.i64 1
+  next = iadd cur, one
+  brif eq_end, block3(next), block3(cur)
+block5:
+  switch tag, block6 [0: block7]
+block6:
+  return tag
+block7:
+  r = uext.i64 is_zero
+  return r
+}
+"#;
+        let mut inv_m = forge_ir::parse::parse_module(invariant_cmp_src).unwrap();
+        forge_ir::verify::verify_module(&inv_m).unwrap();
+        let inv_id = inv_m.decls.func_by_name("dispatch").unwrap();
+        inv_m.decls.x86_64 = true;
+        assert!(!split_one(inv_m.bodies[inv_id.index()].as_mut().unwrap(), &inv_m.decls));
+        inv_m.decls.x86_64 = false;
+        assert!(split_one(inv_m.bodies[inv_id.index()].as_mut().unwrap(), &inv_m.decls));
+        forge_ir::verify::verify_module(&inv_m).unwrap();
 
         // A cast view (`trunc.i32 tag`) tested in a non-cold loop enables splitting,
         // whereas testing only in a cold block in the loop does not.
@@ -592,6 +651,9 @@ block7:
         let cold_id = cold_m.decls.func_by_name("dispatch").unwrap();
         cold_m.decls.x86_64 = true;
         assert!(!split_one(cold_m.bodies[cold_id.index()].as_mut().unwrap(), &cold_m.decls));
+        cold_m.decls.x86_64 = false;
+        assert!(split_one(cold_m.bodies[cold_id.index()].as_mut().unwrap(), &cold_m.decls));
+        forge_ir::verify::verify_module(&cold_m).unwrap();
 
         let mut hot_m = forge_ir::parse::parse_module(&cast_loop_src("")).unwrap();
         forge_ir::verify::verify_module(&hot_m).unwrap();
@@ -599,6 +661,54 @@ block7:
         hot_m.decls.x86_64 = true;
         assert!(split_one(hot_m.bodies[hot_id.index()].as_mut().unwrap(), &hot_m.decls));
         forge_ir::verify::verify_module(&hot_m).unwrap();
+
+        // An enclosing outer loop whose header is not dominated by the merge block
+        // must not count as a dominated loop test on x86-64.
+        let outer_loop_src = r#"
+func @keep(i64) -> i64 local {
+block0(x: i64):
+  return x
+}
+func @dispatch(i8, i64, i64) -> i64 export {
+block0(which: i8, dynamic: i64, end: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(zero)
+block1(outer: i64):
+  brif which, block2, block3(zero)
+block2:
+  jump block3(dynamic)
+block3(tag: i64):
+  is_zero = icmp eq tag, zero
+  jump block4(zero)
+block4(i: i64):
+  more = icmp ult i, end
+  brif more, block5, block6
+block5:
+  cur = call @keep(i)
+  next = iadd cur, one
+  jump block4(next)
+block6:
+  nouter = iadd outer, one
+  again = icmp ult nouter, tag
+  brif again, block1(nouter), block7
+block7:
+  switch tag, block8 [0: block9]
+block8:
+  return tag
+block9:
+  r = uext.i64 is_zero
+  return r
+}
+"#;
+        let mut outer_m = forge_ir::parse::parse_module(outer_loop_src).unwrap();
+        forge_ir::verify::verify_module(&outer_m).unwrap();
+        let outer_id = outer_m.decls.func_by_name("dispatch").unwrap();
+        outer_m.decls.x86_64 = true;
+        assert!(!split_one(outer_m.bodies[outer_id.index()].as_mut().unwrap(), &outer_m.decls));
+        outer_m.decls.x86_64 = false;
+        assert!(split_one(outer_m.bodies[outer_id.index()].as_mut().unwrap(), &outer_m.decls));
+        forge_ir::verify::verify_module(&outer_m).unwrap();
     }
 
     #[test]
