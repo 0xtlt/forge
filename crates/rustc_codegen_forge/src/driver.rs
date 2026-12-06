@@ -259,7 +259,7 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
 fn tls_options(tcx: TyCtxt<'_>) -> crate::backend::TlsOptions {
     use rustc_target::spec::{RelocModel, TlsModel as R};
     use crate::backend::TlsModel;
-    let all_exe = tcx.crate_types().iter().all(|&t| t == rustc_structures::CrateType::Executable);
+    let all_exe = tcx.crate_types().iter().all(|&t| t == crate::CrateType::Executable);
     let reloc = tcx.sess.relocation_model();
     let model = match tcx.sess.tls_model() {
         R::GeneralDynamic | R::Emulated => TlsModel::GeneralDynamic,
@@ -282,7 +282,7 @@ pub(crate) fn system_malloc_fast_path(tcx: TyCtxt<'_>) -> bool {
 /// Use the process heap only for the ordinary allocator supplied by std.
 pub(crate) fn windows_heap_shim(tcx: TyCtxt<'_>) -> bool {
     crate::is_win64(&tcx.sess.target)
-        && tcx.crate_types() == [rustc_structures::CrateType::Executable]
+        && tcx.crate_types() == [crate::CrateType::Executable]
         && tcx.allocator_kind(()) == Some(rustc_ast::expand::allocator::AllocatorKind::Default)
         && tcx.crates(()).iter().any(|&c| tcx.crate_name(c) == rustc_span::sym::std)
         && !crate::env_flag("FORGE_NO_ALLOC_FAST_PATH")
@@ -334,7 +334,7 @@ fn allocator_redirects(tcx: TyCtxt<'_>) -> Vec<(String, String)> {
     use rustc_symbol_mangling::mangle_internal_symbol;
     if crate::env_flag("FORGE_NO_ALLOC_REDIRECT") || windows_heap_shim(tcx)
         || tcx.allocator_kind(()) != Some(AllocatorKind::Default)
-        || tcx.crate_types().iter().any(|t| *t != rustc_structures::CrateType::Executable)
+        || tcx.crate_types().iter().any(|t| *t != crate::CrateType::Executable)
     {
         return Vec::new();
     }
@@ -587,6 +587,8 @@ pub(crate) fn lto_assembly_objects(outputs: &rustc_session::config::OutputFilena
             bytecode: None,
             assembly: None,
             llvm_ir: None,
+            #[cfg(not(forge_rustc_1_100))]
+            links_from_incr_cache: Vec::new(),
         })
     }).collect()
 }
@@ -676,6 +678,8 @@ pub(crate) fn deferred_objects(outputs: &rustc_session::config::OutputFilenames)
             bytecode: None,
             assembly: None,
             llvm_ir: None,
+            #[cfg(not(forge_rustc_1_100))]
+            links_from_incr_cache: Vec::new(),
         })
         .collect())
 }
@@ -1201,6 +1205,8 @@ fn emit_module(
                 bytecode: None,
                 assembly: None,
                 llvm_ir: None,
+                #[cfg(not(forge_rustc_1_100))]
+                links_from_incr_cache: Vec::new(),
             });
         }
         // A failed copy can leave a partial or read-only output behind.
@@ -1319,6 +1325,8 @@ fn emit_module(
         bytecode: None,
         assembly: None,
         llvm_ir: None,
+        #[cfg(not(forge_rustc_1_100))]
+        links_from_incr_cache: Vec::new(),
     })
 }
 
@@ -1334,30 +1342,44 @@ impl ExtraBackendMethods for ForgeDriver {
         ForgeModule::new(mcx.module, compile_options(tcx))
     }
 
+    #[cfg(forge_rustc_1_100)]
     fn compile_codegen_unit(
         &self,
         tcx: TyCtxt<'_>,
         cgu_name: Symbol,
         _bitcode_needed: bool,
     ) -> (ModuleCodegen<ForgeModule>, u64) {
-        let start_time = Instant::now();
-        let dep_node = tcx.codegen_unit(cgu_name).codegen_dep_node(tcx);
-        let (module, _) = tcx.dep_graph.with_task(
-            dep_node,
-            tcx,
-            || {
-                let ahead = LOWERED.lock().unwrap().as_mut().and_then(|l| l.remove(&cgu_name));
-                let m = ahead.unwrap_or_else(|| codegen_cgu(tcx, cgu_name));
-                ModuleCodegen::new_regular(cgu_name.as_str().to_owned(), m)
-            },
-            Some(rustc_middle::dep_graph::hash_result),
-        );
-        let elapsed = start_time.elapsed();
-        if crate::env_flag("FORGE_TIME") {
-            eprintln!("[forge] cgu {cgu_name}: MIR->IR {elapsed:?}");
-        }
-        (module, elapsed.as_nanos() as u64)
+        compile_codegen_unit_impl(tcx, cgu_name)
     }
+
+    #[cfg(not(forge_rustc_1_100))]
+    fn compile_codegen_unit(
+        &self,
+        tcx: TyCtxt<'_>,
+        cgu_name: Symbol,
+    ) -> (ModuleCodegen<ForgeModule>, u64) {
+        compile_codegen_unit_impl(tcx, cgu_name)
+    }
+}
+
+fn compile_codegen_unit_impl(tcx: TyCtxt<'_>, cgu_name: Symbol) -> (ModuleCodegen<ForgeModule>, u64) {
+    let start_time = Instant::now();
+    let dep_node = tcx.codegen_unit(cgu_name).codegen_dep_node(tcx);
+    let (module, _) = tcx.dep_graph.with_task(
+        dep_node,
+        tcx,
+        || {
+            let ahead = LOWERED.lock().unwrap().as_mut().and_then(|l| l.remove(&cgu_name));
+            let m = ahead.unwrap_or_else(|| codegen_cgu(tcx, cgu_name));
+            ModuleCodegen::new_regular(cgu_name.as_str().to_owned(), m)
+        },
+        Some(rustc_middle::dep_graph::hash_result),
+    );
+    let elapsed = start_time.elapsed();
+    if crate::env_flag("FORGE_TIME") {
+        eprintln!("[forge] cgu {cgu_name}: MIR->IR {elapsed:?}");
+    }
+    (module, elapsed.as_nanos() as u64)
 }
 
 fn run_thin_lto_impl(
@@ -1390,8 +1412,13 @@ impl WriteBackendMethods for ForgeDriver {
         Arc::new(|_, _| ())
     }
 
-    #[cfg(not(forge_rustc_1_102))]
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
     fn target_machine_factory(&self, _sess: &Session, _opt_level: OptLevel) -> TargetMachineFactoryFn<Self> {
+        Arc::new(|_, _| ())
+    }
+
+    #[cfg(not(forge_rustc_1_100))]
+    fn target_machine_factory(&self, _sess: &Session, _opt_level: OptLevel, _target_features: &[String]) -> TargetMachineFactoryFn<Self> {
         Arc::new(|_, _| ())
     }
 

@@ -420,7 +420,18 @@ pub fn pipeline(level: OptLevel) -> Vec<&'static str> {
 pub fn pipeline_early(level: OptLevel) -> &'static [&'static str] {
     match level {
         OptLevel::O0 => &[],
-        OptLevel::O1 => &["cfg_simplify", "sroa", "instcombine", "cse", "dce", "cfg_simplify"],
+        OptLevel::O1 => &[
+            "ro_args",
+            "cfg_simplify",
+            "sroa",
+            "instcombine",
+            "cse",
+            "memcpyopt",
+            "dse",
+            "dce",
+            "cfg_simplify",
+            "compact",
+        ],
         OptLevel::O2 | OptLevel::O3 => {
             &["ro_args", "cfg_simplify", "sroa", "instcombine", "cse", "memcpyopt", "dse", "heap2stack", "eqprop", "dce", "deadloop", "peel", "tagphi", "tagsplit", "heapfwd", "jump_thread", "cfg_simplify", "rewalk", "instcombine", "cse", "dce", "cfg_simplify", "compact"]
         }
@@ -432,8 +443,27 @@ pub fn pipeline_early(level: OptLevel) -> &'static [&'static str] {
 pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
     match level {
         OptLevel::O0 => &[],
-        // Even O1 may inline an alwaysinline cleanup under a catch.
-        OptLevel::O1 => &["chain_resumes", "layout", "compact"],
+        OptLevel::O1 => &[
+            "ro_args",
+            "licm",
+            "instcombine",
+            "cse",
+            "memcpyopt",
+            "dse",
+            "ifconv",
+            "dce",
+            "cfg_simplify",
+            "loop_idiom",
+            "rotate",
+            "promote",
+            "dce",
+            "slice_cmp",
+            "small_copy",
+            // Even O1 may inline an alwaysinline cleanup under a catch.
+            "chain_resumes",
+            "layout",
+            "compact",
+        ],
         OptLevel::O2 => &[
             "ro_args",
             "licm",
@@ -875,7 +905,7 @@ pub(crate) fn attrs_pass_mask() -> u64 {
 /// Passes guaranteed clean after the early pipeline. The early cache is
 /// keyed by optimization level. Imported `pre_opt` bodies lack that level.
 pub(crate) fn early_clean_mask(level: OptLevel, has_invoke: bool, from_cache: bool) -> u64 {
-    if level >= OptLevel::O2 {
+    if level >= OptLevel::O1 {
         let mut mask = 0;
         if from_cache {
             mask |= 1u64 << pass_index("compact");

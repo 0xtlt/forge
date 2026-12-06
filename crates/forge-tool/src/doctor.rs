@@ -124,7 +124,10 @@ fn first_line(version: &str) -> &str {
 /// What a build without `+toolchain` would use, and why.
 fn toolchain(tc: &Result<Toolchain, String>, marker: Option<&Marker>) -> Check {
     const WHAT: &str = "toolchain";
-    let install = "rustup toolchain install 1.100.1, then build the plugin and run `forge setup`";
+    let install = format!(
+        "rustup toolchain install {}, then build the plugin and run `forge setup`",
+        crate::self_update::STABLE_TOOLCHAIN
+    );
     // Whatever a build gets instead: the plugin's toolchain is broken.
     if let Some(pinned) = marker.and_then(|m| m.toolchain.as_deref())
         && !front::toolchain_chosen()
@@ -148,6 +151,7 @@ fn toolchain(tc: &Result<Toolchain, String>, marker: Option<&Marker>) -> Check {
         Source::Plugin => "the one the plugin links against",
         Source::Nightly => "floating",
         Source::Rustup => "rustup's choice",
+        Source::Path => "PATH / environment",
     };
     let found = format!("{name} ({why}): {}", first_line(&tc.version));
     if let Some(why) = front::host_mismatch(tc.host()) {
@@ -155,6 +159,9 @@ fn toolchain(tc: &Result<Toolchain, String>, marker: Option<&Marker>) -> Check {
     }
     let floating = matches!(name.as_str(), "nightly" | "stable" | "beta");
     if (matches!(tc.source, Source::Marker | Source::Project) && !floating) || tc.source.chosen() {
+        return Check::new(Level::Pass, WHAT, found);
+    }
+    if tc.source == Source::Path && marker.and_then(|m| m.toolchain.as_deref()).is_none() {
         return Check::new(Level::Pass, WHAT, found);
     }
     if tc.source == Source::Default {
