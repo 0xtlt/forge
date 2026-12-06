@@ -528,6 +528,10 @@ fn main() -> ExitCode {
         Some("setup") => return child_exit_code(front::setup_cmd(&argv[1..])),
         Some("size" | "bloat") => return child_exit_code(size::cmd(&argv[1..])),
         Some("timings") => return child_exit_code(timings::cmd(&argv[1..])),
+        Some(tc) if tc.len() > 1 && tc.starts_with('+') && argv.get(1).map(String::as_str) == Some("timings") => {
+            let args: Vec<String> = std::iter::once(tc.to_string()).chain(argv[2..].iter().cloned()).collect();
+            return child_exit_code(timings::cmd(&args));
+        }
         Some("watch") => return child_exit_code(watch::cmd(&argv[1..])),
         Some(_) if test_runner::wanted(&argv) => return child_exit_code(test_runner::run(&argv)),
         Some(_) => return child_exit_code(front::cargo(&argv)),
