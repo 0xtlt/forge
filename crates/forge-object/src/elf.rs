@@ -116,10 +116,12 @@ pub(crate) fn write(
     let mut data_sec: Vec<Option<SectionId>> = vec![None; decls.datas.len()];
     let mut data_base: Vec<u64> = vec![0; decls.datas.len()];
     let mut section_writable: rustc_hash::FxHashMap<&str, bool> = Default::default();
+    let mut section_used: rustc_hash::FxHashMap<&str, bool> = Default::default();
     for d in decls.datas.iter().filter(|d| d.linkage.is_definition()) {
         if let Some(name) = d.section.as_deref() {
             let writable = matches!(d.kind, DataKind::Writable | DataKind::Zeroed) || !d.relocs.is_empty();
             *section_writable.entry(name).or_insert(false) |= writable;
+            *section_used.entry(name).or_insert(false) |= d.used;
         }
     }
     let mut named_secs: rustc_hash::FxHashMap<&str, SectionId> = Default::default();
@@ -188,6 +190,9 @@ pub(crate) fn write(
                 if writable {
                     sh_flags |= u64::from(elf::SHF_WRITE);
                 }
+                if section_used.get(name).copied().unwrap_or(false) {
+                    sh_flags |= u64::from(elf::SHF_GNU_RETAIN);
+                }
                 obj.section_mut(sec).flags = object::SectionFlags::Elf { sh_flags };
                 sec
             });
@@ -211,6 +216,10 @@ pub(crate) fn write(
         } else {
             obj.set_section_data(sec, d.bytes.as_slice(), align);
             obj.set_symbol_data(sym, sec, 0, d.bytes.len() as u64);
+        }
+        if d.used {
+            let object::SectionFlags::Elf { sh_flags } = obj.section_flags_mut(sec) else { unreachable!() };
+            *sh_flags |= u64::from(elf::SHF_GNU_RETAIN);
         }
         data_sec[i] = Some(sec);
     }
@@ -1176,6 +1185,22 @@ block0(v0: i64):
         let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
         let header = obj.section_by_name("my_consts").unwrap().elf_section_header();
         assert_eq!(header.sh_flags(e), u64::from(elf::SHF_ALLOC));
+    }
+
+    #[test]
+    fn used_statics_get_gnu_retain() {
+        for (named, section_name) in [(false, ".rodata.reg"), (true, "my_registry")] {
+            let section = if named { " section \"my_registry\"" } else { "" };
+            let src = format!("data @reg local rodata align 1 = \"x\" used{section}\n");
+            let m = forge_ir::parse::parse_module(&src).unwrap();
+            let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+            let bytes = write(&triple, &m.decls, &[], &ObjectOptions { unwind_info: false, ..Default::default() }).unwrap();
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            let sec = obj.section_by_name(section_name).unwrap();
+            assert_eq!(sec.data().unwrap(), b"x");
+            let flags = sec.elf_section_header().sh_flags(object::Endianness::Little);
+            assert_eq!(flags & u64::from(elf::SHF_GNU_RETAIN), u64::from(elf::SHF_GNU_RETAIN));
+        }
     }
 
     #[test]

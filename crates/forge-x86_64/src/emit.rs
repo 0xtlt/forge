@@ -1227,6 +1227,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         MInst::Alu { flags, .. } | MInst::AluImm { flags, .. } => !flags,
         MInst::Mov { .. }
         | MInst::MovImm { .. }
+        | MInst::Crc32 { .. }
         | MInst::Un { .. }
         | MInst::ShiftImm { .. }
         | MInst::DoubleShift { .. }
@@ -1273,6 +1274,7 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
         MInst::AluImm { op: AluOp::And, sz: Sz::L | Sz::Q, rd, imm, .. } if imm >= 0 => (rd, 32 - imm.leading_zeros()),
         MInst::XmmToGpr { sz: Sz::W, rd, .. } => (rd, 16),
         MInst::Alu { sz: Sz::L, rd, .. } | MInst::AluImm { sz: Sz::L, rd, .. } | MInst::AluMem { sz: Sz::L, rd, .. }
+        | MInst::Crc32 { rd, .. }
         | MInst::ImulMemImm { sz: Sz::L, rd, .. } | MInst::Un { sz: Sz::L, rd, .. } | MInst::Lea { sz: Sz::L, rd, .. } | MInst::Ext { to: Sz::L, rd, .. }
         | MInst::XmmToGpr { sz: Sz::L, rd, .. } | MInst::CvtFToSi { isz: Sz::L, rd, .. } | MInst::VMovmsk { rd, .. } => (rd, 32),
         MInst::ShiftImm { sz: Sz::L, rd, amt, .. } if amt & 31 != 0 => (rd, 32),
@@ -3637,6 +3639,18 @@ impl Emitter<'_> {
                     }
                 }
             }
+            MInst::Crc32 { sz, rd, rn, rm } => {
+                let (d, n, m) = (h(rd), h(rn), h(rm));
+                self.two_addr(sz, d, n, d == m, |me, dst| match sz {
+                    Sz::B => enc::rr(me.code, 0xF2, false, 0x0F38F0, dst, m, 2),
+                    Sz::W => {
+                        me.b(0x66);
+                        enc::rr(me.code, 0xF2, false, 0x0F38F1, dst, m, 0);
+                    }
+                    Sz::L => enc::rr(me.code, 0xF2, false, 0x0F38F1, dst, m, 0),
+                    Sz::Q => enc::rr(me.code, 0xF2, true, 0x0F38F1, dst, m, 0),
+                });
+            }
             MInst::FMov { rd, rn } | MInst::VMov { rd, rn } => {
                 if rd != rn {
                     self.movaps(h(rd), h(rn));
@@ -3659,6 +3673,12 @@ impl Emitter<'_> {
                 self.two_addr_x(d, n, d == m, |me, d| {
                     me.sse(op, d, m);
                     me.b(imm);
+                });
+            }
+            MInst::Sha256Rnds2 { rd, rn, rm } => {
+                let (d, n, m) = (h(rd), h(rn), h(rm));
+                self.two_addr_x(d, n, d == m || d == hw(xmm(0)), |me, dst| {
+                    me.sse(sse::SHA256RNDS2, dst, m);
                 });
             }
             MInst::VAluMem { op, rd, rn, mem } => {

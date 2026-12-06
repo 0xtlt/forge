@@ -124,7 +124,10 @@ fn first_line(version: &str) -> &str {
 /// What a build without `+toolchain` would use, and why.
 fn toolchain(tc: &Result<Toolchain, String>, marker: Option<&Marker>) -> Check {
     const WHAT: &str = "toolchain";
-    let install = "rustup toolchain install 1.100.1, then build the plugin and run `forge setup`";
+    let install = format!(
+        "rustup toolchain install {}, then build the plugin and run `forge setup`",
+        crate::self_update::STABLE_TOOLCHAIN
+    );
     // Whatever a build gets instead: the plugin's toolchain is broken.
     if let Some(pinned) = marker.and_then(|m| m.toolchain.as_deref())
         && !front::toolchain_chosen()
