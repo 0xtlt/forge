@@ -121,7 +121,7 @@ fn extract(obj: &[u8]) -> Result<Assembled, &'static str> {
         return Err("the template defines a symbol");
     }
     let Some(text) = text else { return Ok(Assembled { code: Vec::new(), relocs: Vec::new() }) };
-    let code = text.data().map_err(|_| "unreadable assembler output")?.to_vec();
+    let mut code = text.data().map_err(|_| "unreadable assembler output")?.to_vec();
     let mut relocs = Vec::new();
     for (offset, r) in text.relocations() {
         let RelocationTarget::Symbol(idx) = r.target() else { return Err("a relocation that is not against a symbol") };
@@ -133,10 +133,28 @@ fn extract(obj: &[u8]) -> Result<Assembled, &'static str> {
             RelocationFlags::Elf {
                 r_type: object::elf::R_X86_64_GOTPCREL | object::elf::R_X86_64_GOTPCRELX | object::elf::R_X86_64_REX_GOTPCRELX,
             } => 'g',
+            // COFF has one PC-relative kind for calls and data: the Forge
+            // COFF writer turns both `c` and `p` into REL32.
+            RelocationFlags::Coff {
+                typ:
+                    object::pe::IMAGE_REL_AMD64_REL32
+                    | object::pe::IMAGE_REL_AMD64_REL32_1
+                    | object::pe::IMAGE_REL_AMD64_REL32_2
+                    | object::pe::IMAGE_REL_AMD64_REL32_3
+                    | object::pe::IMAGE_REL_AMD64_REL32_4
+                    | object::pe::IMAGE_REL_AMD64_REL32_5,
+            } => 'p',
             _ => return Err("a relocation kind the x86-64 backend does not emit"),
         };
+        let mut addend = r.addend();
+        if r.has_implicit_addend() {
+            // COFF keeps the rest of the addend in the field; it moves to the relocation.
+            let field = usize::try_from(offset).ok().and_then(|at| code.get_mut(at..at + 4)).ok_or("unreadable assembler output")?;
+            addend += i64::from(i32::from_le_bytes([field[0], field[1], field[2], field[3]]));
+            field.fill(0);
+        }
         let name = sym.name().map_err(|_| "unreadable assembler output")?.to_string();
-        relocs.push((u32::try_from(offset).map_err(|_| "template too large")?, kind, name, r.addend()));
+        relocs.push((u32::try_from(offset).map_err(|_| "template too large")?, kind, name, addend));
     }
     Ok(Assembled { code, relocs })
 }
@@ -272,8 +290,8 @@ pub(super) fn codegen<'tcx>(
         Ok(a) => a,
         Err(e) => return Outcome::OutOfLine(e),
     };
-    if !asm.relocs.is_empty() && fx.tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
-        return Outcome::OutOfLine("symbol operands outside ELF");
+    if !asm.relocs.is_empty() && !matches!(fx.tcx.sess.target.binary_format, rustc_target::spec::BinaryFormat::Elf | rustc_target::spec::BinaryFormat::Coff) {
+        return Outcome::OutOfLine("symbol operands outside ELF and COFF");
     }
     let mut referenced: Vec<usize> = Vec::new();
     for (_, _, name, _) in &asm.relocs {
@@ -403,6 +421,24 @@ mod tests {
         for out_of_line in [".intel_syntax noprefix\n.pushsection .data\n.quad 1\n.popsection\n", ".intel_syntax noprefix\nfoo:\nret\n", ".intel_syntax noprefix\nmov eax, offset VALUE\n", ".intel_syntax noprefix\nnot an instruction\n"] {
             assert!(assemble(triple, out_of_line).is_err(), "{out_of_line}");
         }
+    }
+
+    #[test]
+    fn coff_templates_keep_symbol_relocations_with_elf_addends() {
+        let triple = "x86_64-pc-windows-msvc";
+        if !cfg!(all(windows, target_arch = "x86_64")) {
+            return;
+        }
+        let a = match assemble(triple, ".intel_syntax noprefix\nlea rax, [rip + VALUE]\ncmp dword ptr [rip + VALUE], 5\ncall f\n") {
+            Err("no system assembler") => return,
+            a => a.unwrap(),
+        };
+        // REL32_1 and the field's own bias come out as ELF addends, and the field is cleared.
+        assert_eq!(a.relocs, [(3, 'p', "VALUE".into(), -4), (9, 'p', "VALUE".into(), -5), (15, 'p', "f".into(), -4)]);
+        assert!(a.code[3..7].iter().chain(&a.code[9..13]).chain(&a.code[15..19]).all(|&b| b == 0), "{:x?}", a.code);
+        let a = assemble(triple, ".intel_syntax noprefix\nlea rax, [rip + VALUE + 8]\n").unwrap();
+        assert_eq!(a.relocs, [(3, 'p', "VALUE".into(), 4)]);
+        assert_eq!(a.code[3..7], [0, 0, 0, 0]);
     }
 
     #[test]
