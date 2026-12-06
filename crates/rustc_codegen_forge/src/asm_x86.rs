@@ -1060,7 +1060,10 @@ mod tests {
         ];
         for &(name, is_in, is_out) in gprs {
             let reg = if !is_in && !is_out {
-                explicit_clobber(name).unwrap().unwrap()
+                let Clobber::Tracked(reg) = explicit_clobber(name).unwrap() else {
+                    panic!("expected tracked GPR clobber for {name}");
+                };
+                reg
             } else {
                 explicit(name).unwrap()
             };
@@ -1073,18 +1076,22 @@ mod tests {
         for n in 0..32 {
             let name = format!("xmm{n}");
             match explicit_clobber(&name).unwrap() {
-                Some(reg) => {
+                Clobber::Tracked(reg) => {
                     mark_used(reg, false, true, &mut early, &mut late);
                     ops.push(Op::Reg(reg));
                 }
-                None => ops.push(Op::Ignored),
+                Clobber::UpperVec(v) => {
+                    mark_used_idx(true, v, false, true, &mut early, &mut late);
+                    ops.push(Op::Ignored);
+                }
+                Clobber::Ignored => ops.push(Op::Ignored),
             }
             inputs.push(false);
             outputs.push(false);
         }
         for n in 0..8 {
             for name in [format!("st({n})"), format!("mm{n}"), format!("k{n}"), format!("tmm{n}")] {
-                assert_eq!(explicit_clobber(&name), Some(None));
+                assert_eq!(explicit_clobber(&name), Some(Clobber::Ignored));
                 ops.push(Op::Ignored);
                 inputs.push(false);
                 outputs.push(false);
@@ -1093,7 +1100,8 @@ mod tests {
         assert!(allocate_pending(&mut ops, Vec::new(), early, late));
 
         let body = "\
-/* brotli lengths x64 loop (push/pop rbx & rax, no caller rsp read) */
+/* brotli lengths x64 loop
+ * (push/pop rbx & rax, mentions rsp/rbp in comment only, no caller rsp read) */
 \tpush rbx
 \tpush rax
 \t.p2align 4
