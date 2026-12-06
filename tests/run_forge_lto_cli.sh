@@ -8,6 +8,7 @@
 # * a dependency with `global_asm!` (whose code is only in its rlib, which
 #   rustc does not link under `-C lto`) keeps the executable working: it
 #   is built from the rlibs, without the step;
+# * a dependency's `#[no_mangle]` function no Rust code calls stays exported;
 # * a staticlib, a native cdylib and a dylib are refused with a clear
 #   error (rustc links no upstream Rust object under `-C lto`, and Forge
 #   cannot put them back there soundly).
@@ -149,6 +150,32 @@ for lto in fat thin; do
     FORGE_TIME=1 rustc -Clto=$lto main2.rs --extern plain=libplain.rlib -o got2 2> plain.log || { cat plain.log; fail "-Clto=$lto exe: build"; continue; }
     if [ "$(./got2)" = "$(./want2)" ] && grep -q "whole program of 2 crates" plain.log; then ok "-Clto=$lto exe: whole program, same output"; else cat plain.log; fail "-Clto=$lto exe"; fi
 done
+
+# A dependency's `#[no_mangle]` function that no Rust code calls (an
+# interposer such as crash-handler's `pthread_create`) keeps its export: made
+# local, it took its crate's object out of the rlib next to the module's
+# copies of its statics, and the link failed (rustc 1.100 marks `#[no_mangle]`
+# with a flag, not a symbol name).
+cat > hook.rs <<'RS'
+use std::sync::atomic::{AtomicU64, Ordering};
+static CALLS: AtomicU64 = AtomicU64::new(0);
+#[no_mangle]
+pub extern "C" fn forge_lto_hook(x: u64) -> u64 { CALLS.fetch_add(1, Ordering::Relaxed); x + 1 }
+pub fn calls() -> u64 { CALLS.load(Ordering::Relaxed) }
+RS
+cat > hook_main.rs <<'RS'
+fn main() { println!("{}", hook::calls()); }
+RS
+# What `forge build --release` does (`FORGE_LTO` without `-C lto`): rustc
+# links the rlibs, so a dropped export pulls its object back in.
+FORGE_LTO=1 rustc --crate-type rlib hook.rs
+if FORGE_TIME=1 FORGE_LTO=1 rustc hook_main.rs --extern hook=libhook.rlib -o got-hook 2> hook.log \
+    && [ "$(./got-hook)" = 0 ] && grep -q "whole program of 2 crates" hook.log; then
+    ok "dependency's #[no_mangle] function: whole program, links and runs"
+else
+    cat hook.log
+    fail "dependency's #[no_mangle] function"
+fi
 
 # Refused crate types.
 echo 'pub extern "C" fn f() -> u64 { plain::mix(1, 2) }' > lib.rs

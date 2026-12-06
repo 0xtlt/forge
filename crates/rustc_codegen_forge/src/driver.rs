@@ -179,9 +179,10 @@ pub(crate) fn lto_role(tcx: TyCtxt<'_>) -> &'static crate::lto::Role {
 /// Whether an item rustc gave `Hidden` visibility can only be referenced
 /// from this crate: rustc's own `can_be_internalized` (it makes such a
 /// function internal itself when one CGU holds all its users). Not the
-/// symbols the linker resolves across crates: std-internal symbols
-/// (allocator, panic handler), externally implementable items, the entry
-/// point (called by the `main` wrapper).
+/// symbols the linker resolves across crates: `#[no_mangle]` and
+/// `#[export_name]` items, std-internal symbols (allocator, panic handler),
+/// externally implementable items, the entry point (called by the `main`
+/// wrapper).
 fn crate_private<'tcx>(tcx: TyCtxt<'tcx>, instance: rustc_middle::ty::Instance<'tcx>) -> bool {
     use rustc_middle::ty::{InstanceKind, ShimKind};
     let def_id = match instance.def {
@@ -198,13 +199,10 @@ fn crate_private<'tcx>(tcx: TyCtxt<'tcx>, instance: rustc_middle::ty::Instance<'
         _ => return false,
     };
     let attrs = tcx.codegen_fn_attrs(def_id);
-    !(attrs.flags.intersects(
-        CodegenFnAttrFlags::RUSTC_STD_INTERNAL_SYMBOL
-            | CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM
-            | CodegenFnAttrFlags::OFFLOAD_KERNEL
-            | CodegenFnAttrFlags::USED_COMPILER
-            | CodegenFnAttrFlags::USED_LINKER,
-    ) || attrs.symbol_name.is_some()
+    // `#[no_mangle]` is a flag in rustc 1.100 and a symbol name in newer
+    // ones: `contains_extern_indicator` sees it, and `#[export_name]`, in both.
+    !(attrs.contains_extern_indicator()
+        || attrs.flags.intersects(CodegenFnAttrFlags::USED_COMPILER | CodegenFnAttrFlags::USED_LINKER)
         || attrs.linkage.is_some()
         || tcx.is_entrypoint(def_id))
 }

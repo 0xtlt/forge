@@ -92,6 +92,14 @@ jobs:
           (cd bench/realworld && "$FORGE_HOME/bin/forge" +1.100.1 build --release --no-store)
           bench/realworld/target/release/realworld >/dev/null
 
+      # `#[no_mangle]` and other attributes reach the backend differently in
+      # rustc 1.100, so the whole-program step needs its own stable run.
+      - name: Whole-program checks on stable 1.100.1
+        env:
+          RUSTC_BOOTSTRAP: "1"
+          FORGE_TOOLCHAIN: "1.100.1"
+        run: tests/run_forge_lto_cli.sh "$PWD/target-plugin-stable/release/${{ matrix.plugin }}"
+
   scripts:
     name: install.sh and workflow syntax
     runs-on: ubuntu-latest
