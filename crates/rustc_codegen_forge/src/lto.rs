@@ -59,7 +59,7 @@ use crate::backend::ir;
 
 const MAGIC: &str = "forge-lto 2";
 const MAGIC_BIN: &str = "forge-lto 3";
-const MAGIC_WIRE: &str = "forge-lto 4";
+const MAGIC_WIRE: &str = "forge-lto 5";
 pub(crate) const GENERATED_ASM_EXT: &str = "forge-helpers.asm.o";
 
 #[derive(Clone, Debug)]

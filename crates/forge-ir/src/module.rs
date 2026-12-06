@@ -318,7 +318,7 @@ pub struct DataDecl {
     pub bytes: Vec<u8>,
     pub relocs: Vec<DataReloc>,
     /// Object section from `#[link_section]`, in the target's own syntax.
-    #[serde(default)]
+    #[serde(skip)]
     pub section: Option<String>,
 }
 
@@ -1126,7 +1126,7 @@ pub fn remove_datas(m: &mut Module, dead: &BitSet) -> usize {
 /// literals, vtables. Their address identifies nothing, so two with the same
 /// contents can be one object.
 fn is_anon_const(d: &DataDecl) -> bool {
-    d.linkage == Linkage::Local && d.kind == DataKind::ReadOnly && d.name.starts_with("__forge_alloc.")
+    d.linkage == Linkage::Local && d.kind == DataKind::ReadOnly && d.section.is_none() && d.name.starts_with("__forge_alloc.")
 }
 
 /// Merges anonymous read-only constants with identical contents (bytes,

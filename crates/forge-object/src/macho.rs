@@ -418,10 +418,42 @@ pub(crate) fn write(
     // with another object's copy) left up to 15 bytes of padding before
     // the next string.
     let mut const_secs: Vec<(u64, SectionId)> = Vec::new();
-    let mut init_funcs = None;
-    let mut const_init_funcs = None;
-    // The sections named by `#[link_section]`, by segment and section name.
+    // Named sections (`#[link_section]` and `__mod_init_func` initializers),
+    // keyed by `(segment, section)` so both paths share one Mach-O section.
     let mut named_secs: FxHashMap<(Vec<u8>, Vec<u8>), (SectionId, u32)> = FxHashMap::default();
+    let mut get_named_section = |obj: &mut Object<'_>, segment: &[u8], name: &[u8], flags: u32, zerofill: bool, err_ctx: &str| -> Result<SectionId, ObjectError> {
+        let key = (segment.to_vec(), name.to_vec());
+        match named_secs.get_mut(&key) {
+            Some((sec, existing_flags)) => {
+                if (*existing_flags & macho::SECTION_TYPE) != (flags & macho::SECTION_TYPE) {
+                    return Err(ObjectError(format!(
+                        "{err_ctx}: section {},{} is also requested with a different type",
+                        String::from_utf8_lossy(&key.0),
+                        String::from_utf8_lossy(&key.1),
+                    )));
+                }
+                let merged = *existing_flags | flags;
+                if merged != *existing_flags {
+                    *existing_flags = merged;
+                    obj.section_mut(*sec).flags = object::SectionFlags::MachO { flags: merged };
+                }
+                Ok(*sec)
+            }
+            None => {
+                let kind = if zerofill {
+                    SectionKind::UninitializedData
+                } else if segment == b"__TEXT" {
+                    SectionKind::ReadOnlyData
+                } else {
+                    SectionKind::Data
+                };
+                let sec = obj.add_section(key.0.clone(), key.1.clone(), kind);
+                obj.section_mut(sec).flags = object::SectionFlags::MachO { flags };
+                named_secs.insert(key, (sec, flags));
+                Ok(sec)
+            }
+        }
+    };
     for i in order {
         let d = &decls.datas[i];
         if d.linkage == Linkage::Import || dcanon[i] != i as u32 || same_key[i] {
@@ -434,33 +466,14 @@ pub(crate) fn write(
                 return Err(ObjectError(format!("link_section \"{spec}\" on `{}`: not supported for a {} object", d.name, d.kind.name())));
             }
             let parsed = parse_section(spec, &d.name)?;
-            let key = (parsed.segment.clone(), parsed.name.clone());
-            let sec = match named_secs.get(&key) {
-                Some(&(sec, flags)) => {
-                    if flags != parsed.flags {
-                        return Err(ObjectError(format!(
-                            "link_section \"{spec}\" on `{}`: section {},{} is also requested with a different type or attributes",
-                            d.name,
-                            String::from_utf8_lossy(&key.0),
-                            String::from_utf8_lossy(&key.1),
-                        )));
-                    }
-                    sec
-                }
-                None => {
-                    let kind = if parsed.zerofill {
-                        SectionKind::UninitializedData
-                    } else if parsed.segment == b"__TEXT" {
-                        SectionKind::ReadOnlyData
-                    } else {
-                        SectionKind::Data
-                    };
-                    let sec = obj.add_section(parsed.segment, parsed.name, kind);
-                    obj.section_mut(sec).flags = object::SectionFlags::MachO { flags: parsed.flags };
-                    named_secs.insert(key, (sec, parsed.flags));
-                    sec
-                }
-            };
+            let sec = get_named_section(
+                &mut obj,
+                &parsed.segment,
+                &parsed.name,
+                parsed.flags,
+                parsed.zerofill,
+                &format!("link_section \"{spec}\" on `{}`", d.name),
+            )?;
             let off = if parsed.zerofill {
                 if !all_zero {
                     return Err(ObjectError(format!("link_section \"{spec}\" on `{}`: a zerofill section cannot hold initialized data or relocations", d.name)));
@@ -474,16 +487,19 @@ pub(crate) fn write(
         }
         let sec = match d.kind {
             DataKind::MachOInitFuncs | DataKind::MachOConstInitFuncs => {
-                let (slot, segment): (_, &[u8]) = if d.kind == DataKind::MachOConstInitFuncs {
-                    (&mut const_init_funcs, b"__DATA_CONST")
+                let segment: &[u8] = if d.kind == DataKind::MachOConstInitFuncs {
+                    b"__DATA_CONST"
                 } else {
-                    (&mut init_funcs, b"__DATA")
+                    b"__DATA"
                 };
-                let sec = *slot.get_or_insert_with(|| {
-                    let id = obj.add_section(segment.to_vec(), b"__mod_init_func".to_vec(), SectionKind::Data);
-                    obj.section_mut(id).flags = object::SectionFlags::MachO { flags: macho::S_MOD_INIT_FUNC_POINTERS };
-                    id
-                });
+                let sec = get_named_section(
+                    &mut obj,
+                    segment,
+                    b"__mod_init_func",
+                    macho::S_MOD_INIT_FUNC_POINTERS,
+                    false,
+                    &format!("link_section on `{}`", d.name),
+                )?;
                 let off = obj.add_symbol_data(data_sym(i), sec, &d.bytes, align);
                 data_off[i] = Some((sec, off));
                 continue;
@@ -893,6 +909,57 @@ block0(v0: i64):
             let e = sectioned(bad, false).unwrap_err();
             assert!(e.0.contains("link_section"), "{bad}: {e}");
         }
+    }
+
+    #[test]
+    fn macho_init_funcs_and_link_section_share_one_section() {
+        for init_first in [true, false] {
+            let mut m = forge_ir::Module::new();
+            let f1 = m.declare_func("ctor1", Default::default(), Linkage::Export);
+            let f2 = m.declare_func("ctor2", Default::default(), Linkage::Export);
+            let add_init = |m: &mut forge_ir::Module| {
+                let id = m.declare_data("init_a", Linkage::Local, DataKind::MachOInitFuncs);
+                m.decls.define_data(id, 8, vec![0; 8], vec![forge_ir::DataReloc { offset: 0, target: IrSymbol::Func(f1), addend: 0 }]);
+            };
+            let add_attr = |m: &mut forge_ir::Module| {
+                let id = m.declare_data("init_b", Linkage::Local, DataKind::ReadOnly);
+                m.decls.define_data(id, 8, vec![0; 8], vec![forge_ir::DataReloc { offset: 0, target: IrSymbol::Func(f2), addend: 0 }]);
+                m.decls.datas[id.index()].section = Some("__DATA,__mod_init_func,mod_init_funcs,no_dead_strip".into());
+            };
+            if init_first {
+                add_init(&mut m);
+                add_attr(&mut m);
+            } else {
+                add_attr(&mut m);
+                add_init(&mut m);
+            }
+            let ret = CompiledFunction { code: 0xd65f_03c0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
+            let funcs = [(f1, ret.clone()), (f2, ret)];
+            let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+            let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: true }).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            let secs: Vec<_> = obj.sections().filter(|s| s.name() == Ok("__mod_init_func")).collect();
+            assert_eq!(secs.len(), 1, "init_first={init_first}: duplicate __mod_init_func sections");
+            let sec = &secs[0];
+            assert_eq!(sec.segment_name().unwrap(), Some("__DATA"));
+            let object::SectionFlags::MachO { flags } = sec.flags() else { panic!("{:?}", sec.flags()) };
+            assert_eq!(flags, macho::S_MOD_INIT_FUNC_POINTERS | macho::S_ATTR_NO_DEAD_STRIP);
+            assert_eq!(sec.data().unwrap().len(), 16);
+            assert_eq!(sec.relocations().count(), 2);
+        }
+
+        // A conflicting section type for `__DATA,__mod_init_func` must fail instead of duplicating.
+        let mut m = forge_ir::Module::new();
+        let f = m.declare_func("ctor1", Default::default(), Linkage::Export);
+        let a = m.declare_data("init_a", Linkage::Local, DataKind::MachOInitFuncs);
+        m.decls.define_data(a, 8, vec![0; 8], vec![forge_ir::DataReloc { offset: 0, target: IrSymbol::Func(f), addend: 0 }]);
+        let b = m.declare_data("init_b", Linkage::Local, DataKind::ReadOnly);
+        m.decls.define_data(b, 8, vec![0; 8], Vec::new());
+        m.decls.datas[b.index()].section = Some("__DATA,__mod_init_func,regular,no_dead_strip".into());
+        let ret = CompiledFunction { code: 0xd65f_03c0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let err = write(&triple, &m.decls, &[(f, ret)], &ObjectOptions { unwind_info: false, fold_identical: true }).unwrap_err();
+        assert!(err.0.contains("__mod_init_func"), "{err}");
     }
 
     #[test]

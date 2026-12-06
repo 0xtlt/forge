@@ -261,9 +261,9 @@ fn sidecar_framing_survives_adversarial_input() {
     let m = parse_module(SAMPLE).unwrap();
     let wire = encode_wire_module(&m).unwrap();
     // Raw, LZ4 (padded past MIN_BODY so it compresses) and chunked frames.
-    let mut raw = b"forge-lto 4 0 0 2\nsum\nlive\n".to_vec();
+    let mut raw = b"forge-lto 5 0 0 2\nsum\nlive\n".to_vec();
     write_binary_body(&mut raw, &wire).unwrap();
-    let mut lz4 = b"forge-lto 4 0 0 2\nsum\nlive\n".to_vec();
+    let mut lz4 = b"forge-lto 5 0 0 2\nsum\nlive\n".to_vec();
     let big: Vec<u8> = wire.iter().copied().cycle().take(40 << 10).collect();
     write_binary_body(&mut lz4, &big).unwrap();
     assert!(lz4.windows(4).any(|w| w == b"\xffLZ4"));
@@ -272,7 +272,7 @@ fn sidecar_framing_survives_adversarial_input() {
     let mut seeds = vec![raw, lz4, text];
     // Hand-made chunked frames: a 4 GiB claim, and a chunk longer than
     // its input.
-    let mut chunked = b"forge-lto 4 0 0 0\n\xffLZB".to_vec();
+    let mut chunked = b"forge-lto 5 0 0 0\n\xffLZB".to_vec();
     chunked.extend_from_slice(&u32::MAX.to_le_bytes());
     seeds.push(chunked.clone());
     chunked.truncate(chunked.len() - 4);

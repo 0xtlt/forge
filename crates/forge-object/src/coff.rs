@@ -251,6 +251,13 @@ pub(crate) fn write(
     // A packed allocation can use its section symbol plus its byte offset.
     let mut section_addends = vec![0i64; decls.datas.len()];
     let mut data_place: Vec<Option<(SectionId, u64)>> = vec![None; decls.datas.len()];
+    let mut section_writable: rustc_hash::FxHashMap<&str, bool> = Default::default();
+    for d in decls.datas.iter().filter(|d| d.linkage != Linkage::Import) {
+        if let Some(name) = d.section.as_deref() {
+            let writable = matches!(d.kind, DataKind::Writable | DataKind::Zeroed);
+            *section_writable.entry(name).or_insert(false) |= writable;
+        }
+    }
     let mut named_secs: rustc_hash::FxHashMap<&str, SectionId> = Default::default();
     for (i, d) in decls.datas.iter().enumerate() {
         if d.linkage == Linkage::Import {
@@ -269,7 +276,7 @@ pub(crate) fn write(
             }
             // A section of its own name, with no COMDAT: the linker keeps it
             // and sorts the `$` suffixes (`.CRT$XCU`) itself.
-            let writable = matches!(d.kind, DataKind::Writable | DataKind::Zeroed);
+            let writable = section_writable.get(name).copied().unwrap_or(false);
             let sec = *named_secs.entry(name).or_insert_with(|| {
                 let kind = if writable { SectionKind::Data } else { SectionKind::ReadOnlyData };
                 obj.add_section(Vec::new(), name.as_bytes().to_vec(), kind)
@@ -1171,5 +1178,68 @@ block0(v0: i64):
         assert!(names.iter().any(|n| n == "?run@Demo@@SAXXZ"), "{names:?}");
         assert!(names.iter().any(|n| n == "?value@Demo@@2HA"), "{names:?}");
         assert!(!names.iter().any(|n| n.contains('\x01')), "{names:?}");
+    }
+
+    #[test]
+    fn link_section_coff_mixed_writability_and_crt_xcu() {
+        let mut m = forge_ir::Module::new();
+        let init_fn = m.declare_func("my_ctor", Default::default(), Linkage::Export);
+
+        // ReadOnly static first, then Writable static in the same custom section:
+        // the section must be writable so the mutable static is not placed in rodata.
+        let ro = m.declare_data("first_ro", Linkage::Export, DataKind::ReadOnly);
+        m.decls.define_data(ro, 4, 1u32.to_le_bytes().to_vec(), Vec::new());
+        m.decls.datas[ro.index()].section = Some(".mysec".into());
+
+        let rw = m.declare_data("second_rw", Linkage::Export, DataKind::Writable);
+        m.decls.define_data(rw, 4, 2u32.to_le_bytes().to_vec(), Vec::new());
+        m.decls.datas[rw.index()].section = Some(".mysec".into());
+
+        // ReadOnly followed by Zeroed in a second custom section must also be writable.
+        let ro2 = m.declare_data("z_ro", Linkage::Export, DataKind::ReadOnly);
+        m.decls.define_data(ro2, 4, 3u32.to_le_bytes().to_vec(), Vec::new());
+        m.decls.datas[ro2.index()].section = Some(".myz".into());
+
+        let zero = m.declare_data("z_bss", Linkage::Export, DataKind::Zeroed);
+        m.decls.define_data(zero, 4, vec![0; 8], Vec::new());
+        m.decls.datas[zero.index()].section = Some(".myz".into());
+
+        // CRT initializer table `.CRT$XCU`: read-only with a relocation and no COMDAT.
+        let crt = m.declare_data("crt_init", Linkage::Local, DataKind::ReadOnly);
+        m.decls.define_data(
+            crt,
+            8,
+            vec![0; 8],
+            vec![forge_ir::DataReloc { offset: 0, target: IrSymbol::Func(init_fn), addend: 0 }],
+        );
+        m.decls.datas[crt.index()].section = Some(".CRT$XCU".into());
+
+        let body = CompiledFunction { code: vec![0xc3], align: 4, ..Default::default() };
+        let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let bytes = write(&triple, &m.decls, &[(init_fn, body)], &ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+
+        let mysec = obj.section_by_name(".mysec").unwrap();
+        let object::SectionFlags::Coff { characteristics } = mysec.flags() else { panic!() };
+        assert_ne!(characteristics & pe::IMAGE_SCN_MEM_WRITE, 0, ".mysec must be writable");
+        assert_eq!(characteristics & pe::IMAGE_SCN_LNK_COMDAT, 0);
+        assert_eq!(obj.symbol_by_name("first_ro").unwrap().section_index(), Some(mysec.index()));
+        assert_eq!(obj.symbol_by_name("second_rw").unwrap().section_index(), Some(mysec.index()));
+
+        let myz = obj.section_by_name(".myz").unwrap();
+        let object::SectionFlags::Coff { characteristics } = myz.flags() else { panic!() };
+        assert_ne!(characteristics & pe::IMAGE_SCN_MEM_WRITE, 0, ".myz must be writable");
+
+        let crt_sec = obj.section_by_name(".CRT$XCU").unwrap();
+        let object::SectionFlags::Coff { characteristics } = crt_sec.flags() else { panic!() };
+        assert_eq!(characteristics & pe::IMAGE_SCN_MEM_WRITE, 0, ".CRT$XCU should stay read-only");
+        assert_eq!(characteristics & pe::IMAGE_SCN_LNK_COMDAT, 0, ".CRT$XCU must not be COMDAT");
+        let relocs: Vec<_> = crt_sec.relocations().collect();
+        assert_eq!(relocs.len(), 1);
+        assert_eq!(relocs[0].0, 0);
+        let RF::Coff { typ } = relocs[0].1.flags() else { panic!() };
+        assert_eq!(typ, pe::IMAGE_REL_AMD64_ADDR64);
+        let object::RelocationTarget::Symbol(sym) = relocs[0].1.target() else { panic!() };
+        assert_eq!(obj.symbol_by_index(sym).unwrap().name(), Ok("my_ctor"));
     }
 }
