@@ -400,7 +400,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
         // In the copy's block only what follows the copy counts; in a block
         // that was not re-entered, what follows the last read does not.
         let start = if b == cb && !fwd[b.index()] { ins.iter().position(|&x| x == ci).unwrap() + 1 } else { 0 };
-        let end = if fwd[b.index()] && cfg.succs(b).iter().any(|s| bwd[s.index()]) {
+        let end = if (fwd[b.index()] || b == cb) && cfg.succs(b).iter().any(|s| bwd[s.index()]) {
             ins.len()
         } else {
             ins.iter().rposition(|&x| is_read(x)).map_or(ins.len(), |k| k + 1)

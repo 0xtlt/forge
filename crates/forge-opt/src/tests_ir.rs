@@ -4025,6 +4025,35 @@ fn heap_clone_is_kept_when_the_source_changes_or_a_call_intervenes() {
 }
 
 #[test]
+fn heap_clone_is_kept_when_source_changes_after_read_in_copy_block() {
+    let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+decl @memcmp(i64, i64, i64) -> i32 import
+func @f(i64, i64, i64, i64) -> i32 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = iconst.i64 1
+  v5 = call @__rust_alloc(v1, v4)
+  memcpy v5, v0, v1
+  v6 = load.i8 notrap v5
+  v7 = iconst.i8 99
+  store v7, v0
+  brif v3, block1, block2
+block1:
+  v8 = call @memcmp(v5, v2, v1)
+  call @__rust_dealloc(v5, v1, v4)
+  return v8
+block2:
+  v9 = uext.i32 v6
+  call @__rust_dealloc(v5, v1, v4)
+  return v9
+}
+"#;
+    let t = text(&passes(src, &["heapfwd"]), "f");
+    assert_has(&t, "__rust_alloc");
+}
+
+#[test]
 fn tag_split_keeps_semantics() {
     // An inlined Option<enum>: the tag is constant on two of three edges
     // and tested twice below the merge.
