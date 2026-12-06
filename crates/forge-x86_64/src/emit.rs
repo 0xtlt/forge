@@ -336,7 +336,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     let r = emit_relaxed(lc, ec, &frame, &slot_off, &mut short_br, darwin);
     ec.slot_off = slot_off;
     ec.short_br = short_br;
-    let (num_insts, call_sites) = r?;
+    let (num_insts, call_sites, loop_align) = r?;
     let unwind = if lc.win64 {
         if frame.needs_frame {
             UnwindInfo::WindowsX64 { record: ec.seh_record.clone(), code_len: ec.code.len() as u32 }
@@ -346,7 +346,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     } else {
         compact_unwind(&frame)
     };
-    let mut align = 16;
+    let mut align = loop_align.max(16);
     if !ec.pool.is_empty() {
         append_literals(&mut ec.code, &mut ec.pool, 0xCC);
         for &(at, idx) in ec.pool_fix.iter() {
@@ -354,8 +354,10 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             let v = i64::from(ec.pool[idx as usize].offset) - (at as i64 + 4);
             ec.code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
         }
-    } else if ec.code.len() < 16 && ec.value_tables.fixups.is_empty() {
-        align = 4;
+    } else if ec.code.len() < 16 && ec.value_tables.fixups.is_empty() && loop_align <= 16 {
+        // Align tiny functions to the next power of two (4, 8, or 16) so they
+        // never straddle a 16B/32B/64B fetch boundary.
+        align = (ec.code.len() as u32).next_power_of_two().clamp(4, 16);
     }
     ec.value_tables.append(&mut ec.code);
     // Landing pads: the call-site table (the pool after the code is never
@@ -427,7 +429,7 @@ fn apply_allocations(lc: &mut LowerCtx, ra: &RaOutput) {
     debug_assert_eq!(operand, ra.allocs.len());
 }
 
-/// Emits the function, relaxes its branches and resolves them.
+/// Emits the function, relaxes its branches, aligns loop headers and resolves them.
 fn emit_relaxed(
     lc: &LowerCtx,
     ec: &mut EmitCtx,
@@ -435,13 +437,13 @@ fn emit_relaxed(
     slot_off: &[u32],
     short_br: &mut Vec<bool>,
     darwin: bool,
-) -> R<(u32, EmittedCallSites)> {
+) -> R<(u32, EmittedCallSites, u32)> {
     let (num_insts, mut call_sites, num_branches) = emit_once(lc, ec, frame, slot_off, &[], darwin)?;
     if !relax_env().0 {
         relax(ec, &mut call_sites);
     }
-    resolve(ec)?;
     if relax_env().1 {
+        resolve(ec)?;
         // The same function emitted with the same branches short must be
         // the same bytes.
         let code = ec.code.clone();
@@ -469,7 +471,14 @@ fn emit_relaxed(
             ));
         }
     }
-    Ok((num_insts, call_sites))
+    let min_off = if lc.win64 && frame.needs_frame && ec.seh_record.len() >= 2 {
+        u32::from(ec.seh_record[1])
+    } else {
+        0
+    };
+    let loop_align = align_loops(lc, ec, &mut call_sites, min_off);
+    resolve(ec)?;
+    Ok((num_insts, call_sites, loop_align))
 }
 
 /// (`FORGE_NO_RELAX`, `FORGE_RELAX_VERIFY`).
@@ -661,6 +670,143 @@ fn relax(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]) {
     code.copy_within(prev.., w);
     w += code.len() - prev;
     code.truncate(w);
+}
+
+/// Intel/AMD recommended multi-byte NOP encodings (1..=9 bytes, at most one
+/// 0x66 prefix so decoders never stall on long prefix runs).
+const X86_NOPS: [&[u8]; 9] = [
+    &[0x90],
+    &[0x66, 0x90],
+    &[0x0f, 0x1f, 0x00],
+    &[0x0f, 0x1f, 0x40, 0x00],
+    &[0x0f, 0x1f, 0x44, 0x00, 0x00],
+    &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+    &[0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00],
+    &[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+    &[0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+];
+
+fn write_nops(dst: &mut Vec<u8>, mut count: usize) {
+    while count > 0 {
+        let n = count.min(X86_NOPS.len());
+        dst.extend_from_slice(X86_NOPS[n - 1]);
+        count -= n;
+    }
+}
+
+/// Aligns non-cold loop headers after branch relaxation: tight loops (<= 32B)
+/// to 32 bytes so the entire loop fits in a single fetch/op-cache window, and
+/// larger loops to 16 bytes. Returns the function alignment required to keep
+/// those loop offsets valid at runtime (32 when any non-cold loop exists).
+fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)], min_off: u32) -> u32 {
+    let mut cold_label = vec![false; lc.num_mblock_ids as usize];
+    for mb in &lc.mblocks {
+        if mb.cold {
+            cold_label[mb.id as usize] = true;
+        }
+    }
+    let mut headers: Vec<(u32, u32)> = Vec::new();
+    for fx in &ec.fixups {
+        if fx.jt_base != NONE || fx.label == NONE {
+            continue;
+        }
+        let lbl = ec.forward[fx.label as usize];
+        if cold_label[lbl as usize] {
+            continue;
+        }
+        let target = ec.label_off[lbl as usize];
+        if target == NONE || target < min_off || fx.at < target {
+            continue;
+        }
+        let end = fx.at + if fx.kind == FixKind::Rel8 { 1 } else { 4 };
+        headers.push((target, end));
+    }
+    if headers.is_empty() {
+        return 1;
+    }
+    headers.sort_unstable_by_key(|&(t, _)| t);
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(headers.len());
+    for (t, end) in headers {
+        if let Some(last) = merged.last_mut() && last.0 == t {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((t, end));
+        }
+    }
+
+    let fits_rel8 = |ec: &EmitCtx, at_pos: u32, pad: u32| -> bool {
+        ec.fixups.iter().all(|fx| {
+            if fx.kind != FixKind::Rel8 {
+                return true;
+            }
+            let tgt = if fx.label != NONE {
+                ec.label_off[ec.forward[fx.label as usize] as usize]
+            } else {
+                fx.target
+            };
+            if tgt == NONE {
+                return true;
+            }
+            let a = fx.at + u32::from(fx.at >= at_pos) * pad;
+            let b = tgt + u32::from(tgt >= at_pos) * pad;
+            (-128..=127).contains(&(b as i64 - (a as i64 + 1)))
+        })
+    };
+
+    let mut shift = 0u32;
+    let mut nops = Vec::with_capacity(32);
+    for (orig_t, orig_end) in merged {
+        let t = orig_t + shift;
+        if t == 0 {
+            continue;
+        }
+        let body_len = orig_end - orig_t;
+        let mut want = if body_len <= 32 { 32u32 } else { 16u32 };
+        let mut pad = (want - (t & (want - 1))) & (want - 1);
+        if want == 32 && pad > 0 && !fits_rel8(ec, t, pad) {
+            want = 16;
+            pad = (want - (t & (want - 1))) & (want - 1);
+        }
+        if pad == 0 || !fits_rel8(ec, t, pad) {
+            continue;
+        }
+        nops.clear();
+        write_nops(&mut nops, pad as usize);
+        ec.code.splice(t as usize..t as usize, nops.iter().copied());
+        let bump = |x: &mut u32| {
+            if *x != NONE && *x >= t {
+                *x += pad;
+            }
+        };
+        for fx in ec.fixups.iter_mut() {
+            bump(&mut fx.at);
+            bump(&mut fx.target);
+            bump(&mut fx.jt_base);
+        }
+        for l in ec.label_off.iter_mut() {
+            bump(l);
+        }
+        for r in ec.relocs.iter_mut() {
+            bump(&mut r.offset);
+        }
+        for f in ec.pool_fix.iter_mut() {
+            bump(&mut f.0);
+        }
+        for f in ec.value_tables.fixups.iter_mut() {
+            bump(&mut f.0);
+        }
+        for at in &mut ec.unwind_barriers {
+            bump(at);
+        }
+        for c in call_sites.iter_mut() {
+            bump(&mut c.0);
+        }
+        for l in ec.lines.iter_mut() {
+            bump(&mut l.0);
+        }
+        shift += pad;
+    }
+    32
 }
 
 /// Writes the displacement of every branch and jump-table entry.
@@ -1367,6 +1513,7 @@ fn slot_of(mi: &MInst) -> Option<u32> {
         | MInst::VAluMem { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
         | MInst::AluMemImm { mem, .. }
+        | MInst::AluMemReg { mem, .. }
         | MInst::LockXadd { mem, .. }
         | MInst::Xchg { mem, .. }
         | MInst::AtomicRmwLoop { mem, .. } => match mem {
@@ -1952,6 +2099,15 @@ impl Emitter<'_> {
             Sz::B => (0, n << 3 | 2),
             Sz::W => (0x66, n << 3 | 3),
             _ => (0, n << 3 | 3),
+        };
+        enc::rm(self.code, pfx, sz == Sz::Q, opc as u32, reg, m, sz == Sz::B);
+    }
+    /// `op [m], r` of the classic ALU group.
+    fn grp1_mr(&mut self, n: u8, sz: Sz, m: Mem, reg: u8) {
+        let (pfx, opc) = match sz {
+            Sz::B => (0, n << 3),
+            Sz::W => (0x66, n << 3 | 1),
+            _ => (0, n << 3 | 1),
         };
         enc::rm(self.code, pfx, sz == Sz::Q, opc as u32, reg, m, sz == Sz::B);
     }
@@ -2772,6 +2928,10 @@ impl Emitter<'_> {
                 } else {
                     self.grp1_mi(op as u8, sz, m, imm);
                 }
+            }
+            MInst::AluMemReg { sz, op, mem, rs } => {
+                let m = self.amode(mem);
+                self.grp1_mr(op as u8, sz, m, h(rs));
             }
             MInst::Cmp { sz, rn, rm } => self.grp1_rr(7, sz, h(rn), h(rm)),
             MInst::CmpImm { sz, rn, imm } => {

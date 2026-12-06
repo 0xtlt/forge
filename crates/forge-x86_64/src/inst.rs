@@ -464,6 +464,8 @@ pub enum MInst {
     AluMem { op: AluOp, sz: Sz, rd: Reg, rn: Reg, mem: AMode },
     /// [mem] = [mem] op imm, optionally with a LOCK prefix.
     AluMemImm { sz: Sz, op: AluOp, mem: AMode, imm: i32, locked: bool },
+    /// [mem] = [mem] op rs
+    AluMemReg { sz: Sz, op: AluOp, mem: AMode, rs: Reg },
     /// rd = [mem] * imm (`sz` L or Q)
     ImulMemImm { sz: Sz, rd: Reg, mem: AMode, imm: i32 },
     Cmp { sz: Sz, rn: Reg, rm: Reg },
@@ -702,6 +704,10 @@ impl MInst {
             }
             MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } | MInst::BtImm { rn, .. } => v(rn, Use),
             MInst::AluMemImm { mem, .. } | MInst::TestMemImm { mem, .. } | MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
+            MInst::AluMemReg { rs, mem, .. } => {
+                v(rs, Use);
+                amode(mem, &mut v);
+            }
             MInst::CmpMem { rn, mem, .. } | MInst::TestMem { rn, mem, .. } => {
                 v(rn, Use);
                 amode(mem, &mut v)

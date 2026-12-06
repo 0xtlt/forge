@@ -578,3 +578,250 @@ block0(x: i64, y: i64):
         (&sign_bit_and, Run::Values(sign_cases)),
     ]);
 }
+
+#[test]
+fn register_scalar_updates_fold_into_memory_operands() {
+    // `Square::grow`: `*p = *p + by` -> `addq %rsi, (%rdi); retq` (4 bytes, align 4).
+    let square_grow = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(p: i64, by: i64):
+  x = load.i64 p
+  y = iadd x, by
+  store y, p
+  return by
+}",
+    );
+    // `Rect::grow`: `*p += by; *(p+8) ^= by` -> `addq %rsi, (%rdi); xorq %rsi, 8(%rdi); retq`.
+    let rect_grow = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(p: i64, by: i64):
+  x0 = load.i64 p
+  y0 = iadd x0, by
+  store y0, p
+  x1 = load.i64 p+8
+  y1 = bxor x1, by
+  store y1, p+8
+  return by
+}",
+    );
+    // Commuted `by + *p`, `*p - by`, `*p & by`, `*p | by`, plus byte/word/dword widths.
+    let multi_ops = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(p: i64, by: i64):
+  a = load.i64 p
+  a1 = iadd by, a
+  store a1, p
+  b = load.i64 p+8
+  b1 = isub b, by
+  store b1, p+8
+  c = load.i64 p+16
+  c1 = band c, by
+  store c1, p+16
+  d = load.i64 p+24
+  d1 = bor d, by
+  store d1, p+24
+  by32 = trunc.i32 by
+  e = load.i32 p+32
+  e1 = iadd e, by32
+  store e1, p+32
+  by8 = trunc.i8 by
+  g = load.i8 p+40
+  g1 = bxor g, by8
+  store g1, p+40
+  return by
+}",
+    );
+    // Non-commutative `by - *p` must NOT fold into `sub [p], by`.
+    let rev_sub = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(p: i64, by: i64):
+  x = load.i64 p
+  y = isub by, x
+  store y, p
+  return by
+}",
+    );
+    // Volatile load must NOT fold into a memory RMW instruction.
+    let volatile_load = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(p: i64, by: i64):
+  x = load.i64 volatile p
+  y = iadd x, by
+  store y, p
+  return by
+}",
+    );
+
+    // `add [rdi], rsi` = `48 01 37`, `xor [rdi+8], rsi` = `48 31 77 08`.
+    assert!(count(&square_grow.code, &[0x48, 0x01, 0x37]) == 1, "{:02x?}", square_grow.code);
+    assert!(count(&rect_grow.code, &[0x48, 0x01, 0x37]) == 1, "{:02x?}", rect_grow.code);
+    assert!(count(&rect_grow.code, &[0x48, 0x31, 0x77, 0x08]) == 1, "{:02x?}", rect_grow.code);
+    // `sub [rdi+8], rsi` = `48 29 77 08`, `and [rdi+16], rsi` = `48 21 77 10`, `or [rdi+24], rsi` = `48 09 77 18`.
+    assert!(count(&multi_ops.code, &[0x48, 0x29, 0x77, 0x08]) == 1, "{:02x?}", multi_ops.code);
+    assert!(count(&multi_ops.code, &[0x48, 0x21, 0x77, 0x10]) == 1, "{:02x?}", multi_ops.code);
+    assert!(count(&multi_ops.code, &[0x48, 0x09, 0x77, 0x18]) == 1, "{:02x?}", multi_ops.code);
+    // `sub [rdi], rsi` = `48 29 37` must NOT appear for `by - *p`.
+    assert_eq!(count(&rev_sub.code, &[0x48, 0x29, 0x37]), 0, "{:02x?}", rev_sub.code);
+    assert_eq!(count(&volatile_load.code, &[0x48, 0x01, 0x37]), 0, "{:02x?}", volatile_load.code);
+
+    // `Run::Buffer` passes `(buf, buf)`, so load the register operand from word 7.
+    let with_by = |body: &str| {
+        compile(&format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(p: i64, q: i64):\n  by = load.i64 p+56\n{body}  return by\n}}\n"
+        ))
+    };
+    let by = word(7);
+    let r_sq = with_by("  x = load.i64 p\n  y = iadd x, by\n  store y, p\n");
+    let r_rect = with_by("  x0 = load.i64 p\n  y0 = iadd x0, by\n  store y0, p\n  x1 = load.i64 p+8\n  y1 = bxor x1, by\n  store y1, p+8\n");
+    let r_multi = with_by(
+        "  a = load.i64 p\n  a1 = iadd by, a\n  store a1, p\n\
+         b = load.i64 p+8\n  b1 = isub b, by\n  store b1, p+8\n\
+         c = load.i64 p+16\n  c1 = band c, by\n  store c1, p+16\n\
+         d = load.i64 p+24\n  d1 = bor d, by\n  store d1, p+24\n\
+         by32 = trunc.i32 by\n  e = load.i32 p+32\n  e1 = iadd e, by32\n  store e1, p+32\n\
+         by8 = trunc.i8 by\n  g = load.i8 p+40\n  g1 = bxor g, by8\n  store g1, p+40\n",
+    );
+    let r_rev = with_by("  x = load.i64 p\n  y = isub by, x\n  store y, p\n");
+    let r_vol = with_by("  x = load.i64 volatile p\n  y = iadd x, by\n  store y, p\n");
+    let w4_new = (word(4) & !0xffff_ffff) | ((word(4) as u32).wrapping_add(by as u32) as u64);
+    let w5_new = word(5) ^ (by & 0xff);
+    run(
+        "rmw-reg",
+        &[
+            (&r_sq, Run::Buffer(buffer(&[(0, word(0).wrapping_add(by))]), Some(by))),
+            (&r_rect, Run::Buffer(buffer(&[(0, word(0).wrapping_add(by)), (1, word(1) ^ by)]), Some(by))),
+            (
+                &r_multi,
+                Run::Buffer(
+                    buffer(&[
+                        (0, word(0).wrapping_add(by)),
+                        (1, word(1).wrapping_sub(by)),
+                        (2, word(2) & by),
+                        (3, word(3) | by),
+                        (4, w4_new),
+                        (5, w5_new),
+                    ]),
+                    Some(by),
+                ),
+            ),
+            (&r_rev, Run::Buffer(buffer(&[(0, by.wrapping_sub(word(0)))]), Some(by))),
+            (&r_vol, Run::Buffer(buffer(&[(0, word(0).wrapping_add(by))]), Some(by))),
+        ],
+    );
+}
+
+#[test]
+fn tiny_functions_and_hot_loops_align_to_fetch_boundaries() {
+    // 4-byte function (`Square::grow`: add [rdi], rsi; ret) -> align 4.
+    let tiny4 = compile(
+        "func @f(i64, i64) export {
+block0(p: i64, by: i64):
+  x = load.i64 p
+  y = iadd x, by
+  store y, p
+  return
+}",
+    );
+    // 8-byte function (`Square::area`: mov rax, [rdi]; imul rax, rax; ret) -> align 8.
+    let tiny8 = compile(
+        "func @f(i64) -> i64 export {
+block0(p: i64):
+  x = load.i64 p
+  y = imul x, x
+  return y
+}",
+    );
+    // 9-byte function (`Rect::area`: mov rax, [rdi]; imul rax, [rdi+8]; ret) -> align 16.
+    let tiny9 = compile(
+        "func @f(i64) -> i64 export {
+block0(p: i64):
+  x = load.i64 p
+  y = load.i64 p+8
+  z = imul x, y
+  return z
+}",
+    );
+    assert_eq!((tiny4.code.len(), tiny4.align), (4, 4), "{:02x?}", tiny4.code);
+    assert_eq!((tiny8.code.len(), tiny8.align), (8, 8), "{:02x?}", tiny8.code);
+    assert_eq!((tiny9.code.len(), tiny9.align), (9, 16), "{:02x?}", tiny9.code);
+
+    // Tight loop (body <= 32B): aligned to 32B and function align == 32.
+    let tight = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(n: i64, seed: i64):
+  z = iconst.i64 0
+  jump block1(z, seed)
+block1(i: i64, acc: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  k = iconst.i64 3
+  t = imul i, k
+  acc1 = bxor acc, t
+  one = iconst.i64 1
+  i1 = iadd i, one
+  jump block1(i1, acc1)
+block3:
+  return acc
+}",
+    );
+    // Larger loop (body > 32B): aligned to 16B and function align == 32.
+    let larger = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(n: i64, seed: i64):
+  z = iconst.i64 0
+  jump block1(z, seed)
+block1(i: i64, acc: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  k1 = iconst.i64 0x9e3779b97f4a7c15
+  k2 = iconst.i64 0xbf58476d1ce4e5b9
+  t1 = imul i, k1
+  t2 = bxor acc, t1
+  t3 = imul t2, k2
+  t4 = iadd t3, i
+  one = iconst.i64 1
+  i1 = iadd i, one
+  jump block1(i1, t4)
+block3:
+  return acc
+}",
+    );
+    assert_eq!(tight.align, 32, "tight loop function should be 32-byte aligned");
+    assert_eq!(larger.align, 32, "larger loop function should be 32-byte aligned");
+
+    // Verify the backward branch target in each compiled loop is aligned.
+    let backedge_target = |code: &[u8]| -> usize {
+        for (i, w) in code.windows(2).enumerate() {
+            if matches!(w[0], 0x70..=0x7f | 0xeb) && (w[1] as i8) < 0 {
+                return (i as isize + 2 + (w[1] as i8) as isize) as usize;
+            }
+        }
+        panic!("no backward short branch found in {:02x?}", code);
+    };
+    assert_eq!(backedge_target(&tight.code) % 32, 0, "tight loop header must be 32B-aligned: {:02x?}", tight.code);
+    assert_eq!(backedge_target(&larger.code) % 16, 0, "larger loop header must be 16B-aligned: {:02x?}", larger.code);
+
+    let tight_expected = |n: u64, seed: u64| {
+        let mut acc = seed;
+        for i in 0..n {
+            acc ^= i.wrapping_mul(3);
+        }
+        acc
+    };
+    let larger_expected = |n: u64, seed: u64| {
+        let mut acc = seed;
+        for i in 0..n {
+            acc = (acc ^ i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(i);
+        }
+        acc
+    };
+    run(
+        "loop-align",
+        &[
+            (&tight, Run::Values(vec![(0, 7, 7), (1, 7, tight_expected(1, 7)), (100, 42, tight_expected(100, 42))])),
+            (&larger, Run::Values(vec![(0, 7, 7), (1, 7, larger_expected(1, 7)), (100, 42, larger_expected(100, 42))])),
+        ],
+    );
+}

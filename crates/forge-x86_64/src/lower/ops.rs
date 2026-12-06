@@ -266,12 +266,18 @@ impl<'a> Lower<'a> {
             BinaryOp::Bxor => AluOp::Xor,
             _ => return false,
         };
-        let (old, constant) = if op.commutes() && self.iconst(a).is_some() { (b, a) } else { (a, b) };
-        let (Some(load), Some(imm)) = (self.fusable(old, update), self.imm(constant)) else { return false };
-        let InstData::Load { addr: from, offset: off, .. } = *f.inst(load) else { return false };
-        if f.resolve(from) != f.resolve(addr) || off != offset {
+        let matching_load = |v: Value| -> Option<(Inst, Value)> {
+            let load = self.fusable(v, update)?;
+            let InstData::Load { flags: lflags, ty: lty, addr: from, offset: off } = *f.inst(load) else { return None };
+            (!lflags.contains(MemFlags::VOLATILE) && lty == ty && f.resolve(from) == f.resolve(addr) && off == offset)
+                .then_some((load, from))
+        };
+        let Some((load, from, rhs)) = matching_load(a)
+            .map(|(l, from)| (l, from, b))
+            .or_else(|| op.commutes().then(|| matching_load(b).map(|(l, from)| (l, from, a))).flatten())
+        else {
             return false;
-        }
+        };
         let preceding = &f.block_insts(Block(self.cur_block))[..self.cur_pos];
         if preceding.iter().rev().find(|&&i| !f.inst(i).is_pure()) != Some(&load) {
             return false;
@@ -279,9 +285,15 @@ impl<'a> Lower<'a> {
         self.fuse(update);
         self.fuse(load);
         self.consume(from);
-        self.consume(constant);
-        let mem = self.amode(addr, offset as i64, store);
-        self.emit(MInst::AluMemImm { sz: nat_sz(ty), op, mem, imm, locked: false });
+        if let Some(imm) = self.imm(rhs) {
+            self.consume(rhs);
+            let mem = self.amode(addr, offset as i64, store);
+            self.emit(MInst::AluMemImm { sz: nat_sz(ty), op, mem, imm, locked: false });
+        } else {
+            let rs = self.reg(rhs);
+            let mem = self.amode(addr, offset as i64, store);
+            self.emit(MInst::AluMemReg { sz: nat_sz(ty), op, mem, rs });
+        }
         true
     }
 
