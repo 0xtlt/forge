@@ -702,13 +702,16 @@ fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, parsed
 
     // A forced install can replace the same package from a different source.
     let replaces_package = |k: &str| package_of(k).is_some_and(|(n, _, s)| n == name && (s == source || plan.force));
-    let mut replaced = BTreeSet::new();
+    let replaced: BTreeSet<String> = tracking
+        .as_ref()
+        .map(|t| t.v1.keys().filter(|k| replaces_package(k)).cloned().collect())
+        .unwrap_or_default();
     for bin in &names {
         if !dst.join(bin).exists() {
             continue;
         }
         match tracking.as_ref().and_then(|t| t.owner(bin)) {
-            Some(owner) if replaces_package(owner) => { replaced.insert(owner.to_owned()); }
+            Some(owner) if replaces_package(owner) => {}
             _ if plan.force => {}
             Some(owner) => return Err(format!("binary `{bin}` already exists in destination as part of `{}`\nAdd --force to overwrite", shown(owner))),
             None => return Err(format!("binary `{bin}` already exists in destination\nAdd --force to overwrite")),
@@ -881,6 +884,41 @@ mod tests {
         install(&plan, &root, &alpha, "", &parsed).unwrap();
         assert_eq!(fs::read_to_string(root.join("bin/beta.efi")).unwrap(), "beta");
         assert!(Tracking::read(&root).unwrap().owner("beta.efi").is_some());
+    }
+
+    #[test]
+    fn an_upgrade_removes_binaries_dropped_by_the_new_version() {
+        let tmp = crate::private_tmp::PrivateDir::new("upgrade-dropped-bin").unwrap();
+        let project = tmp.path().join("app");
+        fs::create_dir_all(project.join("src/bin")).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n").unwrap();
+        fs::write(project.join("src/bin/old_bin.rs"), "fn main() {}").unwrap();
+        let manifest = project.join("Cargo.toml");
+        let tc = front::find_toolchain(None).unwrap();
+        let msg = |name: &str| {
+            let metadata = front::workspace_metadata(&tc, &manifest, &[]).unwrap();
+            let id = &metadata["packages"][0]["id"];
+            let exe = tmp.path().join(format!("{name}.efi"));
+            fs::write(&exe, name).unwrap();
+            serde_json::json!({"reason":"compiler-artifact", "package_id":id, "manifest_path":manifest,
+                "target":{"kind":["bin"],"name":name}, "executable":exe}).to_string()
+        };
+        let root = tmp.path().join("installed");
+        let args = ["install".into(), "--path".into(), project.to_str().unwrap().into()];
+        let plan = Plan::new(&args).unwrap();
+        let parsed = front::parse_cargo_args(&args);
+        install(&plan, &root, &msg("old_bin"), "", &parsed).unwrap();
+
+        fs::remove_file(project.join("src/bin/old_bin.rs")).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]\nname='app'\nversion='2.0.0'\nedition='2021'\n").unwrap();
+        fs::write(project.join("src/bin/new_bin.rs"), "fn main() {}").unwrap();
+        install(&plan, &root, &msg("new_bin"), "", &parsed).unwrap();
+
+        assert!(!root.join("bin/old_bin.efi").exists());
+        assert_eq!(fs::read_to_string(root.join("bin/new_bin.efi")).unwrap(), "new_bin");
+        let tracking = Tracking::read(&root).unwrap();
+        assert_eq!(tracking.owner("old_bin.efi"), None);
+        assert_eq!(tracking.v1.len(), 1);
     }
 
     #[test]
