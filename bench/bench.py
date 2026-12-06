@@ -1223,9 +1223,10 @@ def run_cargo_project_suite(
                 elif warm_fb.get("whole_build_fallback"):
                     entry["status"] = "failed"
                     entry["whole_build_fallback"] = True
-                    entry["error"] = f"warm rebuild whole-build LLVM fallback: {warm_fb.get('whole_build_reason') or 'compiling everything with LLVM'}"
+                    entry["error"] = entry["error"] or f"warm rebuild whole-build LLVM fallback: {warm_fb.get('whole_build_reason') or 'compiling everything with LLVM'}"
                 else:
-                    entry["error"] = f"warm rebuild failed: {extract_error_snippet(warm['stderr'] or warm['stdout'])}"
+                    entry["status"] = "failed"
+                    entry["error"] = entry["error"] or f"warm rebuild failed: {extract_error_snippet(warm['stderr'] or warm['stdout'])}"
 
             # No-op rebuild.
             noop = run_timed(cmd, cwd=proj_copy, env=v_env, timeout=timeout)
@@ -1236,7 +1237,10 @@ def run_cargo_project_suite(
             elif noop_fb.get("whole_build_fallback"):
                 entry["status"] = "failed"
                 entry["whole_build_fallback"] = True
-                entry["error"] = f"no-op rebuild whole-build LLVM fallback: {noop_fb.get('whole_build_reason') or 'compiling everything with LLVM'}"
+                entry["error"] = entry["error"] or f"no-op rebuild whole-build LLVM fallback: {noop_fb.get('whole_build_reason') or 'compiling everything with LLVM'}"
+            else:
+                entry["status"] = "failed"
+                entry["error"] = entry["error"] or f"no-op rebuild failed: {extract_error_snippet(noop['stderr'] or noop['stdout'])}"
 
             bin_path = find_release_binary(tdir, preferred_name=binary_name, example_name=example_name)
             if bin_path and bin_path.is_file():
@@ -1725,7 +1729,7 @@ def run_bun_suite(
             "bun_build_median_s": None,
             "bun_build_identical": None,
             "archive_mode_0700": None,
-            "error": None if cold_ok else last_err,
+            "error": None if (cold_ok and bun_bin.is_file()) else (last_err or f"missing output binary {bun_bin}"),
         }
 
         if cold_ok and bun_bin.is_file():
@@ -1744,6 +1748,10 @@ def run_bun_suite(
                 r_rust = run_timed(build_cmd, cwd=copy_dir, env=v_env, timeout=rebuild_timeout)
                 if r_rust["returncode"] == 0:
                     entry["rust_rebuild_wall_s"] = round(r_rust["wall_s"], 4)
+                else:
+                    entry["status"] = "failed"
+                    rust_err = extract_error_snippet((r_rust["stderr"] or "") + "\n" + (r_rust["stdout"] or ""))
+                    entry["error"] = entry["error"] or f"rust rebuild failed: {rust_err}"
 
             # Relink time: remove final binary and re-run link.
             relink_timeout = _remaining_timeout(1200)
@@ -1752,20 +1760,31 @@ def run_bun_suite(
                 r_link = run_timed(build_cmd, cwd=copy_dir, env=v_env, timeout=relink_timeout)
                 if r_link["returncode"] == 0 and bun_bin.is_file():
                     entry["relink_wall_s"] = round(r_link["wall_s"], 4)
+                else:
+                    entry["status"] = "failed"
+                    if r_link["returncode"] != 0:
+                        link_snippet = extract_error_snippet((r_link["stderr"] or "") + "\n" + (r_link["stdout"] or ""))
+                        link_err = f"relink failed: {link_snippet}"
+                    else:
+                        link_err = f"relink failed: missing output binary {bun_bin}"
+                    entry["error"] = entry["error"] or link_err
 
-            # Bundle test output for byte-identity check.
-            out_js = bun_work / f"bundle-{label}.js"
-            b_samples: list[float] = []
-            for _ in range(runtime_runs):
-                rb = run_timed([str(bun_bin), "build", str(bundle_entry), "--outfile", str(out_js)], env=v_env, timeout=120)
-                if rb["returncode"] == 0:
-                    b_samples.append(rb["wall_s"])
-            if b_samples and out_js.is_file():
-                entry["bun_build_median_s"] = round(statistics.median(b_samples), 6)
-                bundle_outputs[label] = out_js.read_bytes()
+            if bun_bin.is_file():
+                # Bundle test output for byte-identity check.
+                out_js = bun_work / f"bundle-{label}.js"
+                b_samples: list[float] = []
+                for _ in range(runtime_runs):
+                    rb = run_timed([str(bun_bin), "build", str(bundle_entry), "--outfile", str(out_js)], env=v_env, timeout=120)
+                    if rb["returncode"] == 0:
+                        b_samples.append(rb["wall_s"])
+                if b_samples and out_js.is_file():
+                    entry["bun_build_median_s"] = round(statistics.median(b_samples), 6)
+                    bundle_outputs[label] = out_js.read_bytes()
 
-            # Bun.Archive.extract(..., { glob }) tar-mode 0700 regression check (run on cargo oracle too).
-            entry["archive_mode_0700"] = verify_bun_archive_mode_0700(bun_bin, bun_work, v_env)
+                # Bun.Archive.extract(..., { glob }) tar-mode 0700 regression check (run on cargo oracle too).
+                entry["archive_mode_0700"] = verify_bun_archive_mode_0700(bun_bin, bun_work, v_env)
+            else:
+                built_bins.pop(label, None)
 
         results[label] = entry
 
