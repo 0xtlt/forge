@@ -1415,10 +1415,16 @@ pub(crate) fn codegen_naked_fn<'tcx>(
     }
     text.push('\n');
     if x86_64 { text.push_str("\t.att_syntax prefix\n"); }
-    if !darwin && !coff {
-        let _ = writeln!(text, "\t.size {sym}, . - {sym}\n\t.popsection");
-    }
+    text.push_str(&naked_section_epilogue(format, &sym));
     mcx.asm.push((String::new(), text));
+}
+
+fn naked_section_epilogue(format: rustc_target::spec::BinaryFormat, sym: &str) -> String {
+    match format {
+        rustc_target::spec::BinaryFormat::MachO => "\t.popsection\n".to_string(),
+        rustc_target::spec::BinaryFormat::Coff => String::new(),
+        _ => format!("\t.size {sym}, . - {sym}\n\t.popsection\n"),
+    }
 }
 
 fn naked_section_directive(
@@ -1431,9 +1437,9 @@ fn naked_section_directive(
 ) -> String {
     match format {
         rustc_target::spec::BinaryFormat::MachO => match link_section {
-            None => "\t.section __TEXT,__text,regular,pure_instructions".to_string(),
-            Some(sec) if sec.split(',').count() < 3 => format!("\t.section {sec},regular,pure_instructions"),
-            Some(sec) => format!("\t.section {sec}"),
+            None => "\t.pushsection __TEXT,__text,regular,pure_instructions".to_string(),
+            Some(sec) if sec.split(',').count() < 3 => format!("\t.pushsection {sec},regular,pure_instructions"),
+            Some(sec) => format!("\t.pushsection {sec}"),
         },
         rustc_target::spec::BinaryFormat::Coff => {
             if let Some(sec) = link_section {
@@ -1467,7 +1473,7 @@ mod naked_tests {
     use rustc_ast::InlineAsmOptions;
     use rustc_target::spec::{Arch, BinaryFormat};
 
-    use super::{naked_section_directive, x86_64_intel_naked};
+    use super::{naked_section_directive, naked_section_epilogue, x86_64_intel_naked};
 
     #[test]
     fn naked_intel_syntax_enabled_for_all_x86_64_targets() {
@@ -1492,11 +1498,11 @@ mod naked_tests {
     fn naked_section_directive_darwin_honors_link_section() {
         assert_eq!(
             naked_section_directive(BinaryFormat::MachO, "_boot_entry", None, true, false, false),
-            "\t.section __TEXT,__text,regular,pure_instructions"
+            "\t.pushsection __TEXT,__text,regular,pure_instructions"
         );
         assert_eq!(
             naked_section_directive(BinaryFormat::MachO, "_boot_entry", Some("__TEXT,__custom"), true, false, false),
-            "\t.section __TEXT,__custom,regular,pure_instructions"
+            "\t.pushsection __TEXT,__custom,regular,pure_instructions"
         );
         assert_eq!(
             naked_section_directive(
@@ -1507,8 +1513,15 @@ mod naked_tests {
                 false,
                 false,
             ),
-            "\t.section __TEXT,__custom,regular,pure_instructions"
+            "\t.pushsection __TEXT,__custom,regular,pure_instructions"
         );
+    }
+
+    #[test]
+    fn naked_section_epilogue_restores_section_for_elf_and_darwin() {
+        assert_eq!(naked_section_epilogue(BinaryFormat::MachO, "_boot_entry"), "\t.popsection\n");
+        assert_eq!(naked_section_epilogue(BinaryFormat::Elf, "boot_entry"), "\t.size boot_entry, . - boot_entry\n\t.popsection\n");
+        assert_eq!(naked_section_epilogue(BinaryFormat::Coff, "boot_entry"), "");
     }
 
     #[test]
