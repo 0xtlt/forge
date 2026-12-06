@@ -475,6 +475,40 @@ fn child_status_preserves_the_windows_exit_code() {
     }
 }
 
+fn dist_or_cross_args(argv: &[String]) -> Option<(&str, Vec<String>)> {
+    match argv {
+        [cmd, rest @ ..] if matches!(cmd.as_str(), "dist" | "cross") => {
+            Some((cmd.as_str(), rest.to_vec()))
+        }
+        [tc, cmd, rest @ ..] if tc.len() > 1 && tc.starts_with('+') && matches!(cmd.as_str(), "dist" | "cross") => {
+            let mut args = Vec::with_capacity(rest.len() + 1);
+            args.push(tc.clone());
+            args.extend(rest.iter().cloned());
+            Some((cmd.as_str(), args))
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn prefixed_toolchain_reaches_dist_and_cross() {
+    let args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        dist_or_cross_args(&args(&["+nightly-2026-11-13", "dist", "--dry-run"])),
+        Some(("dist", args(&["+nightly-2026-11-13", "--dry-run"])))
+    );
+    assert_eq!(
+        dist_or_cross_args(&args(&["+1.100.1", "cross", "linux-x64", "check"])),
+        Some(("cross", args(&["+1.100.1", "linux-x64", "check"])))
+    );
+    assert_eq!(
+        dist_or_cross_args(&args(&["dist", "--json"])),
+        Some(("dist", args(&["--json"])))
+    );
+    assert_eq!(dist_or_cross_args(&args(&["+nightly", "build"])), None);
+    assert_eq!(dist_or_cross_args(&args(&["+", "dist"])), None);
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args_os();
     let argv0 = args.next();
@@ -502,6 +536,13 @@ fn main() -> ExitCode {
     if std::env::var_os("__FORGE_WRAPPER").is_some() && argv.first().is_some_and(|arg| rustc_like(arg)) {
         return child_exit_code(wrapper::run(&argv));
     }
+    if let Some((cmd, args)) = dist_or_cross_args(&argv) {
+        return child_exit_code(match cmd {
+            "dist" => dist::dist_cmd(&args),
+            "cross" => dist::cross_cmd(&args),
+            _ => unreachable!(),
+        });
+    }
     match argv.first().map(String::as_str) {
         None | Some("-h" | "--help") => return usage(),
         Some("help") if argv.len() == 1 => return usage(),
@@ -513,8 +554,6 @@ fn main() -> ExitCode {
         #[cfg(unix)]
         Some("worktree") => return child_exit_code(worktree::cmd(&argv[1..])),
         Some("du") => return child_exit_code(front::du_cmd(&argv[1..])),
-        Some("dist") => return child_exit_code(dist::dist_cmd(&argv[1..])),
-        Some("cross") => return child_exit_code(dist::cross_cmd(&argv[1..])),
         Some("doctor") => return child_exit_code(doctor::run(&argv[1..])),
         Some("audit") => return child_exit_code(audit::run(&argv[1..])),
         Some("unused") => return child_exit_code(deps::unused_cmd(&argv[1..])),
