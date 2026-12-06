@@ -559,6 +559,7 @@ pub(crate) fn write(
                 sym,
                 size: funcs[k].1.code.len() as u32,
                 func: f,
+                rows: &funcs[k].1.lines,
                 global: linkage != Linkage::Local,
                 comdat: text_leader[k] == k && own_section(linkage),
             });
@@ -1166,26 +1167,37 @@ block0(v0: i64):
         assert!(obj.symbol_by_name("rust_eh_personality").is_none());
     }
 
-    /// The records of `.debug$S` symbol subsections: `(kind, body)`.
-    fn codeview_symbols(data: &[u8]) -> Vec<(u16, Vec<u8>)> {
+    /// The subsections of a `.debug$S`: `(kind, offset of the body, body)`.
+    fn codeview_subsections(data: &[u8]) -> Vec<(u32, usize, &[u8])> {
         assert_eq!(data[..4], 4u32.to_le_bytes());
         let mut out = Vec::new();
         let mut at = 4;
         while at < data.len() {
             let kind = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
             let len = u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()) as usize;
-            assert_eq!(kind, 0xf1);
-            let mut rec = at + 8;
-            while rec < at + 8 + len {
-                let reclen = u16::from_le_bytes(data[rec..rec + 2].try_into().unwrap()) as usize;
-                assert_eq!((reclen + 2) % 4, 0, "records are padded to 4 bytes");
-                let kind = u16::from_le_bytes(data[rec + 2..rec + 4].try_into().unwrap());
-                out.push((kind, data[rec + 4..rec + 2 + reclen].to_vec()));
-                rec += 2 + reclen;
-            }
+            out.push((kind, at + 8, &data[at + 8..at + 8 + len]));
             at = (at + 8 + len).next_multiple_of(4);
         }
+        assert_eq!(at, data.len());
         out
+    }
+
+    /// The records of a symbol subsection: `(kind, body)`.
+    fn codeview_symbols(sub: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut rec = 0;
+        while rec < sub.len() {
+            let reclen = u16::from_le_bytes(sub[rec..rec + 2].try_into().unwrap()) as usize;
+            assert_eq!((reclen + 2) % 4, 0, "records are padded to 4 bytes");
+            let kind = u16::from_le_bytes(sub[rec + 2..rec + 4].try_into().unwrap());
+            out.push((kind, sub[rec + 4..rec + 2 + reclen].to_vec()));
+            rec += 2 + reclen;
+        }
+        out
+    }
+
+    fn words(b: &[u8]) -> Vec<u32> {
+        b.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
     }
 
     fn cstr_at(body: &[u8], at: usize) -> &str {
@@ -1204,13 +1216,15 @@ block0(v0: i64):
         m.decls.debug = Some(Box::new(forge_ir::DebugInfo {
             producer: "forge test".into(),
             name: "t".into(),
-            comp_dir: String::new(),
-            files: vec!["t.rs".into()],
+            comp_dir: r"D:\w".into(),
+            files: vec!["src/t.rs".into(), r"C:\rust\core\src\fmt\mod.rs".into()],
             // `u` has no debug info; `w` is a second copy of a name.
             funcs: vec![dbg(f, "t::f"), dbg(g, "t::g<u8>"), dbg(w, "t::f")],
         }));
-        let body = |n| CompiledFunction { code: vec![0x90; n], unwind: UnwindInfo::None, ..Default::default() };
-        let funcs = [(f, body(5)), (g, body(6)), (w, body(7)), (u, body(8))];
+        let body = |n, lines| CompiledFunction { code: vec![0x90; n], lines, unwind: UnwindInfo::None, ..Default::default() };
+        // `f`: line 1, then line 3 of the other file from offset 2.
+        let f_lines = vec![(2, forge_ir::pack_loc(1, 3, 1))];
+        let funcs = [(f, body(5, f_lines)), (g, body(6, vec![])), (w, body(7, vec![])), (u, body(8, vec![]))];
         let opts = ObjectOptions::default();
 
         for (target, secrel, section) in [
@@ -1222,7 +1236,13 @@ block0(v0: i64):
             let debug_s: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".debug$S")).collect();
             // The object's records, then one section per function with debug info.
             assert_eq!(debug_s.len(), 4, "{target}");
-            let head = codeview_symbols(debug_s[0].data().unwrap());
+            let head_data = debug_s[0].data().unwrap();
+            let subs = codeview_subsections(head_data);
+            // Symbols, then the file names and their checksum entries.
+            assert_eq!(subs.iter().map(|s| s.0).collect::<Vec<_>>(), [0xf1, 0xf3, 0xf4], "{target}");
+            assert_eq!(subs[1].2, b"\0D:\\w\\src\\t.rs\0C:\\rust\\core\\src\\fmt\\mod.rs\0".as_slice());
+            assert_eq!(words(subs[2].2), [1, 0, 15, 0], "name offsets, no checksums");
+            let head = codeview_symbols(subs[0].2);
             assert_eq!(head.iter().map(|r| r.0).collect::<Vec<_>>(), [0x1101, 0x113c], "{target}");
             let compile = &head[1].1;
             assert_eq!(compile[0], 0x15, "language: Rust");
@@ -1235,7 +1255,9 @@ block0(v0: i64):
                 let object::SectionFlags::Coff { characteristics } = sec.flags() else { panic!() };
                 assert_ne!(characteristics & pe::IMAGE_SCN_LNK_COMDAT, 0, "{target}");
                 assert_ne!(characteristics & pe::IMAGE_SCN_MEM_DISCARDABLE, 0, "{target}");
-                let recs = codeview_symbols(sec.data().unwrap());
+                let subs = codeview_subsections(sec.data().unwrap());
+                assert_eq!(subs.iter().map(|s| s.0).collect::<Vec<_>>(), [0xf1, 0xf2], "{target}");
+                let recs = codeview_symbols(subs[0].2);
                 assert_eq!(recs.len(), 2);
                 assert_eq!(recs[1], (0x114f, Vec::new()), "S_PROC_ID_END");
                 let (kind, body) = &recs[0];
@@ -1250,8 +1272,27 @@ block0(v0: i64):
                     })
                     .collect();
                 let name = relocs[0].2.clone();
-                // The code offset and section follow the type index.
-                assert_eq!(relocs, [(8 + 4 + 32, secrel, name.clone()), (8 + 4 + 36, section, name.clone())], "{target}");
+                // The code offset and section follow the type index, and
+                // start the line table.
+                let lines = subs[1].1 as u64;
+                assert_eq!(
+                    relocs,
+                    [
+                        (8 + 4 + 32, secrel, name.clone()),
+                        (8 + 4 + 36, section, name.clone()),
+                        (lines, secrel, name.clone()),
+                        (lines + 4, section, name.clone()),
+                    ],
+                    "{target}"
+                );
+                // One block per file: (file entry, rows, size), then (offset, line) rows.
+                let table = words(&subs[1].2[8..]);
+                assert_eq!(subs[1].2[4..8], [0, 0, 0, 0]);
+                if name == "f" {
+                    assert_eq!(table, [size, 0, 1, 20, 0, 1, 8, 1, 20, 2, 3], "{target}");
+                } else {
+                    assert_eq!(table, [size, 0, 1, 20, 0, 1], "{target}");
+                }
                 // The function's COMDAT holds its records.
                 let comdat = obj.comdats().find(|c| obj.symbol_by_index(c.symbol()).unwrap().name() == Ok(&name)).unwrap();
                 assert!(comdat.sections().any(|s| s == sec.index()), "{target}: {name}");
