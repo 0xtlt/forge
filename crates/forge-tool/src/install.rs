@@ -496,14 +496,15 @@ impl Tracking {
         }
     }
 
-    /// Records `key` as the owner of `bins`. Returns the binaries of the
-    /// packages it replaces (`replaced`) that it does not provide itself.
-    fn record(&mut self, key: &str, bins: &BTreeSet<String>, info: Json, replaced: &[String]) -> Vec<String> {
+    /// Record the installed binaries. An overwritten package loses an
+    /// unselected binary only if the new package no longer provides it.
+    fn record(&mut self, key: &str, bins: &BTreeSet<String>, info: Json, replaced: &[String], available: &BTreeSet<String>) -> Vec<String> {
         let mut stale = Vec::new();
         for old in replaced {
-            if let Some(old_bins) = self.v1.remove(old) {
+            if let Some(old_bins) = self.v1.get_mut(old) {
                 // The list is a file on disk: only ever remove from `bin/` itself.
-                stale.extend(old_bins.into_iter().filter(|b| !bins.contains(b) && is_file_name(b)));
+                stale.extend(old_bins.difference(available).filter(|b| is_file_name(b)).cloned());
+                old_bins.retain(|b| available.contains(b));
             }
         }
         // A binary taken over from another package (`--force`).
@@ -511,9 +512,11 @@ impl Tracking {
             owned.retain(|b| !bins.contains(b));
         }
         self.v1.retain(|_, owned| !owned.is_empty());
-        self.v1.insert(key.to_string(), bins.clone());
+        self.v1.entry(key.to_string()).or_default().extend(bins.iter().cloned());
         let v1 = self.v1.clone();
         let installs = self.installs();
+        installs.retain(|(k, _)| k != key);
+        installs.push((key.to_string(), info));
         installs.retain_mut(|(k, entry)| {
             let Some(owned) = v1.get(k) else { return false };
             if let Json::Obj(fields) = entry
@@ -521,9 +524,8 @@ impl Tracking {
             {
                 f.1 = Json::Arr(owned.iter().cloned().map(Json::Str).collect());
             }
-            k != key
+            true
         });
-        installs.push((key.to_string(), info));
         installs.sort_by(|a, b| a.0.cmp(&b.0));
         stale
     }
@@ -575,9 +577,14 @@ fn shown(key: &str) -> String {
     }
 }
 
-/// The binaries of the package at `manifest` among cargo's JSON messages:
-/// the package id, and (name, path) of each executable.
-fn built_binaries(messages: &str, manifest: &Path) -> (Option<String>, Vec<(String, PathBuf)>) {
+struct BuiltBinary {
+    target: String,
+    file: String,
+    path: PathBuf,
+}
+
+/// The package ID and binaries of `manifest` among Cargo's JSON messages.
+fn built_binaries(messages: &str, manifest: &Path) -> (Option<String>, Vec<BuiltBinary>) {
     let (mut id, mut bins) = (None, Vec::new());
     for line in messages.lines().filter(|l| l.contains("\"compiler-artifact\"")) {
         let Some(msg) = Json::parse(line) else { continue };
@@ -585,12 +592,42 @@ fn built_binaries(messages: &str, manifest: &Path) -> (Option<String>, Vec<(Stri
         let is_bin = target.get("kind").is_some_and(|k| k.strings().iter().any(|k| k == "bin"));
         let same = msg.str("manifest_path").and_then(|m| fs::canonicalize(m).ok()).is_some_and(|m| m == manifest);
         let exe = Path::new(exe);
-        if let (true, true, Some(name)) = (is_bin, same, exe.file_name().and_then(|n| n.to_str())) {
+        if let (true, true, Some(name), Some(file)) = (is_bin, same, target.str("name"), exe.file_name().and_then(|n| n.to_str())) {
             id = msg.str("package_id").map(str::to_string);
-            bins.push((name.to_string(), exe.to_path_buf()));
+            bins.push(BuiltBinary { target: name.into(), file: file.into(), path: exe.into() });
         }
     }
     (id, bins)
+}
+
+/// All declared executables with the suffix Cargo actually built for this target.
+fn executable_names(targets: &[serde_json::Value], built: &[BuiltBinary], manifest: &toml_edit::Document<String>) -> Result<BTreeSet<String>, String> {
+    // Cargo metadata reports the target name even for a bin with a custom filename.
+    let mut renamed = BTreeMap::new();
+    if let Some(bins) = manifest.get("bin") {
+        for bin in (0..).map_while(|i| bins.get(i)) {
+            if let (Some(name), Some(file)) = (bin.get("name").and_then(|v| v.as_str()), bin.get("filename").and_then(|v| v.as_str())) {
+                renamed.insert(name, file);
+            }
+        }
+    }
+    let mut suffixes = BTreeSet::new();
+    for bin in built {
+        let stem = renamed.get(bin.target.as_str()).copied().unwrap_or(&bin.target);
+        let suffix = bin.file.strip_prefix(stem).ok_or_else(|| format!("cannot determine the executable suffix of {}", bin.file))?;
+        suffixes.insert(suffix);
+    }
+    let mut names = BTreeSet::new();
+    for target in targets {
+        let Some(name) = target["name"].as_str() else { continue };
+        let stem = match target["kind"][0].as_str() {
+            Some("bin") => renamed.get(name).copied().unwrap_or(name),
+            Some("example") if target["crate_types"][0] == "bin" => name,
+            _ => continue,
+        };
+        names.extend(suffixes.iter().map(|suffix| format!("{stem}{suffix}")));
+    }
+    Ok(names)
 }
 
 fn rewrite(file: &mut File, text: &str) -> std::io::Result<()> {
@@ -625,7 +662,7 @@ pub fn run(parsed: &CargoArgs) -> Option<i32> {
     if built.code != 0 {
         return Some(built.code);
     }
-    Some(match install(&plan, &root, &built.stdout, &built.rustc_version, parsed.quiet) {
+    Some(match install(&plan, &root, &built.stdout, &built.rustc_version, parsed) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("error: {e}");
@@ -634,7 +671,8 @@ pub fn run(parsed: &CargoArgs) -> Option<i32> {
     })
 }
 
-fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, quiet: bool) -> Result<(), String> {
+fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, parsed: &CargoArgs) -> Result<(), String> {
+    let quiet = parsed.quiet;
     let status = |what: &str, msg: &str| {
         if !quiet {
             eprintln!("{what:>12} {msg}");
@@ -644,7 +682,7 @@ fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, quiet:
     let (id, bins) = built_binaries(messages, &manifest);
     let (name, version, source) = id.as_deref().and_then(package_of).ok_or("no binaries are available for install using the selected features")?;
     let key = format!("{name} {version} ({source})");
-    let names: BTreeSet<String> = bins.iter().map(|b| b.0.clone()).collect();
+    let names: BTreeSet<String> = bins.iter().map(|b| b.file.clone()).collect();
 
     let dst = root.join("bin");
     fs::create_dir_all(&dst).map_err(|e| format!("failed to create `{}`: {e}", dst.display()))?;
@@ -662,20 +700,38 @@ fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, quiet:
         files = Some((f1, f2));
     }
 
-    // The same package from the same place, whatever its version, is replaced.
-    let same_package = |k: &str| package_of(k).is_some_and(|(n, _, s)| n == name && s == source);
-    let replaced: Vec<String> = tracking.iter().flat_map(|t| t.v1.keys()).filter(|k| same_package(k)).cloned().collect();
+    // A forced install can replace the same package from a different source.
+    let replaces_package = |k: &str| package_of(k).is_some_and(|(n, _, s)| n == name && (s == source || plan.force));
+    let replaced: BTreeSet<String> = tracking
+        .as_ref()
+        .map(|t| t.v1.keys().filter(|k| replaces_package(k)).cloned().collect())
+        .unwrap_or_default();
     for bin in &names {
-        if !dst.join(bin).exists() || plan.force {
+        if !dst.join(bin).exists() {
             continue;
         }
         match tracking.as_ref().and_then(|t| t.owner(bin)) {
-            Some(owner) if same_package(owner) => {}
+            Some(owner) if replaces_package(owner) => {}
+            _ if plan.force => {}
             Some(owner) => return Err(format!("binary `{bin}` already exists in destination as part of `{}`\nAdd --force to overwrite", shown(owner))),
             None => return Err(format!("binary `{bin}` already exists in destination\nAdd --force to overwrite")),
         }
     }
-    for (bin, exe) in &bins {
+    let replaced: Vec<_> = replaced.into_iter().collect();
+    let mut available = names.clone();
+    if let Some(t) = &tracking
+        && replaced.iter().any(|k| !t.v1[k].is_subset(&names))
+    {
+        // Build messages only name selected targets. Ask Cargo before
+        // deciding that a previously installed target has disappeared.
+        let tc = front::find_toolchain(parsed.toolchain.as_deref())?;
+        let metadata = front::workspace_metadata(&tc, &plan.path.join("Cargo.toml"), &[])?;
+        let targets = metadata["packages"].as_array().and_then(|pkgs| pkgs.iter().find(|p| p["id"].as_str() == id.as_deref()))
+            .and_then(|p| p["targets"].as_array()).ok_or_else(|| format!("cargo metadata did not list targets for {key}"))?;
+        let doc = front::read_manifest(&plan.path).ok_or_else(|| format!("cannot read {}", manifest.display()))?;
+        available.extend(executable_names(targets, &bins, &doc)?);
+    }
+    for BuiltBinary { file: bin, path: exe, .. } in &bins {
         let to = dst.join(bin);
         status(if to.exists() { "Replacing" } else { "Installing" }, &to.display().to_string());
         // Through a temporary name: the binary may be running.
@@ -699,7 +755,7 @@ fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, quiet:
             ("target".into(), target.map_or(Json::Null, Json::Str)),
             ("rustc".into(), Json::Str(rustc_version.to_string())),
         ]);
-        for stale in tracking.record(&key, &names, info, &replaced) {
+        for stale in tracking.record(&key, &names, info, &replaced, &available) {
             let _ = fs::remove_file(dst.join(stale));
         }
         rewrite(&mut f1, &tracking.v1_text()).and_then(|_| rewrite(&mut f2, &tracking.v2_text())).map_err(|e| format!("failed to write the installed-package list in `{}`: {e}", root.display()))?;
@@ -790,6 +846,99 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_install_preserves_the_other_target_executable() {
+        let tmp = crate::private_tmp::PrivateDir::new("partial-install").unwrap();
+        let project = tmp.path().join("app");
+        fs::create_dir_all(project.join("src/bin")).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n").unwrap();
+        for name in ["alpha", "beta"] {
+            fs::write(project.join(format!("src/bin/{name}.rs")), "fn main() {}").unwrap();
+        }
+        #[cfg(unix)]
+        let project = {
+            let link = tmp.path().join("linked");
+            std::os::unix::fs::symlink(project, &link).unwrap();
+            link
+        };
+        let manifest = project.join("Cargo.toml");
+        let tc = front::find_toolchain(None).unwrap();
+        let metadata = front::workspace_metadata(&tc, &manifest, &[]).unwrap();
+        let id = &metadata["packages"][0]["id"];
+        let message = |name: &str| {
+            let exe = tmp.path().join(format!("{name}.efi"));
+            fs::write(&exe, name).unwrap();
+            serde_json::json!({"reason":"compiler-artifact", "package_id":id, "manifest_path":manifest,
+                "target":{"kind":["bin"],"name":name}, "executable":exe}).to_string()
+        };
+        let root = tmp.path().join("installed");
+        let args = ["install".into(), "--path".into(), project.to_str().unwrap().into()];
+        let plan = Plan::new(&args).unwrap();
+        let parsed = front::parse_cargo_args(&args);
+        let (alpha, beta) = (message("alpha"), message("beta"));
+        install(&plan, &root, &format!("{alpha}\n{beta}"), "", &parsed).unwrap();
+        install(&plan, &root, &alpha, "", &parsed).unwrap();
+        assert_eq!(fs::read_to_string(root.join("bin/beta.efi")).unwrap(), "beta");
+        assert!(Tracking::read(&root).unwrap().owner("beta.efi").is_some());
+    }
+
+    #[test]
+    fn an_upgrade_removes_binaries_dropped_by_the_new_version() {
+        let tmp = crate::private_tmp::PrivateDir::new("upgrade-dropped-bin").unwrap();
+        let project = tmp.path().join("app");
+        fs::create_dir_all(project.join("src/bin")).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n").unwrap();
+        fs::write(project.join("src/bin/old_bin.rs"), "fn main() {}").unwrap();
+        let manifest = project.join("Cargo.toml");
+        let tc = front::find_toolchain(None).unwrap();
+        let msg = |name: &str| {
+            let metadata = front::workspace_metadata(&tc, &manifest, &[]).unwrap();
+            let id = &metadata["packages"][0]["id"];
+            let exe = tmp.path().join(format!("{name}.efi"));
+            fs::write(&exe, name).unwrap();
+            serde_json::json!({"reason":"compiler-artifact", "package_id":id, "manifest_path":manifest,
+                "target":{"kind":["bin"],"name":name}, "executable":exe}).to_string()
+        };
+        let root = tmp.path().join("installed");
+        let args = ["install".into(), "--path".into(), project.to_str().unwrap().into()];
+        let plan = Plan::new(&args).unwrap();
+        let parsed = front::parse_cargo_args(&args);
+        install(&plan, &root, &msg("old_bin"), "", &parsed).unwrap();
+
+        fs::remove_file(project.join("src/bin/old_bin.rs")).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]\nname='app'\nversion='2.0.0'\nedition='2021'\n").unwrap();
+        fs::write(project.join("src/bin/new_bin.rs"), "fn main() {}").unwrap();
+        install(&plan, &root, &msg("new_bin"), "", &parsed).unwrap();
+
+        assert!(!root.join("bin/old_bin.efi").exists());
+        assert_eq!(fs::read_to_string(root.join("bin/new_bin.efi")).unwrap(), "new_bin");
+        let tracking = Tracking::read(&root).unwrap();
+        assert_eq!(tracking.owner("old_bin.efi"), None);
+        assert_eq!(tracking.v1.len(), 1);
+    }
+
+    #[test]
+    fn installing_another_binary_keeps_the_first_one_tracked() {
+        let key = "app 1.0.0 (path+file:///x/app)";
+        let mut t = Tracking::parse("", "").unwrap();
+        for bin in ["alpha", "beta"] {
+            let bins = BTreeSet::from([bin.to_string()]);
+            let info = Json::parse(&format!(r#"{{"bins":["{bin}"]}}"#)).unwrap();
+            assert!(t.record(key, &bins, info, &[], &bins).is_empty());
+        }
+        assert_eq!(t.v1[key], BTreeSet::from(["alpha".into(), "beta".into()]));
+        assert_eq!(t.v2.get("installs").unwrap().get(key).unwrap().get("bins").unwrap().strings(), ["alpha", "beta"]);
+        // Updating just beta transfers it to the new version. Alpha still
+        // belongs to the old version that installed it.
+        let next = "app 2.0.0 (path+file:///x/app)";
+        let available = t.v1[key].clone();
+        let beta = BTreeSet::from(["beta".into()]);
+        let info = Json::parse(r#"{"bins":["beta"]}"#).unwrap();
+        assert!(t.record(next, &beta, info, &[key.into()], &available).is_empty());
+        assert_eq!(t.v1[key], BTreeSet::from(["alpha".into()]));
+        assert_eq!(t.v1[next], beta);
+    }
+
+    #[test]
     fn tracking_is_cargo_s() {
         let v1 = "[v1]\n\"app 1.0.0 (path+file:///x/app)\" = [\"app\", \"old\"]\n\"rg 14.0.0 (registry+https://github.com/rust-lang/crates.io-index)\" = [\"rg\"]\n";
         let v2 = r#"{"installs":{"app 1.0.0 (path+file:///x/app)":{"version_req":null,"bins":["app","old"],"profile":"release"},"rg 14.0.0 (registry+https://github.com/rust-lang/crates.io-index)":{"version_req":null,"bins":["rg"],"profile":"release"}},"future":1}"#;
@@ -802,7 +951,7 @@ mod tests {
         // A new version of `app`, which no longer has `old` and takes `rg` over.
         let bins: BTreeSet<String> = ["app".to_string(), "rg".to_string()].into();
         let info = Json::parse(r#"{"version_req":null,"bins":["app","rg"],"profile":"release"}"#).unwrap();
-        let stale = t.record("app 2.0.0 (path+file:///x/app)", &bins, info, &["app 1.0.0 (path+file:///x/app)".to_string()]);
+        let stale = t.record("app 2.0.0 (path+file:///x/app)", &bins, info, &["app 1.0.0 (path+file:///x/app)".to_string()], &bins);
         assert_eq!(stale, ["old"]);
         assert_eq!(t.v1_text(), "[v1]\n\"app 2.0.0 (path+file:///x/app)\" = [\"app\", \"rg\"]\n");
         assert_eq!(t.v2_text(), r#"{"installs":{"app 2.0.0 (path+file:///x/app)":{"version_req":null,"bins":["app","rg"],"profile":"release"}},"future":1}"#);
@@ -814,7 +963,7 @@ mod tests {
         let mut t = Tracking::parse(v1, "").unwrap();
         let bins: BTreeSet<String> = ["app".to_string()].into();
         let info = Json::parse(r#"{"bins":["app"]}"#).unwrap();
-        assert_eq!(t.record("app 2.0.0 (path+file:///x/app)", &bins, info, &["app 1.0.0 (path+file:///x/app)".to_string()]), ["ok"]);
+        assert_eq!(t.record("app 2.0.0 (path+file:///x/app)", &bins, info, &["app 1.0.0 (path+file:///x/app)".to_string()], &bins), ["ok"]);
         assert!(is_file_name("rg") && is_file_name("rg.exe"));
         for bad in ["", ".", "..", "../x", "a/b", "/x", "a/"] {
             assert!(!is_file_name(bad), "{bad}");
