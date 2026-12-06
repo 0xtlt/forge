@@ -3764,8 +3764,11 @@ mod tests {
             assert_eq!(untrusted_dir(dir), None, "{}", dir.display());
         }
         let dir = store::test_dir("plugin-trust-standard");
+        // The trust check deliberately rejects group-writable files and directories.
+        fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let plugin = dir.join(PLUGIN);
         fs::write(&plugin, "plugin").unwrap();
+        fs::set_permissions(&plugin, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
         assert_eq!(trusted_plugin(&plugin), Ok(plugin.canonicalize().unwrap()));
         fs::remove_dir_all(dir).unwrap();
         if let Some(home) = std::env::home_dir() {

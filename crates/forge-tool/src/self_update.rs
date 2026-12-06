@@ -688,6 +688,9 @@ mod tests {
         let stage = root.join("stage");
         let dest = root.join("dest");
         fs::create_dir_all(stage.join("new")).unwrap();
+        // PrivateDir rejects a group-writable staging parent, whatever the umask.
+        #[cfg(unix)]
+        fs::set_permissions(&stage, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         fs::create_dir_all(&dest).unwrap();
 
         let existing = dest.join("existing");
