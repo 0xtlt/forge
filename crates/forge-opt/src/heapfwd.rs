@@ -11,11 +11,14 @@
 //! keyword). Rust allows removing a matched allocation and deallocation, so
 //! the copy can be dropped when:
 //! * the pointer (through `nonnull`, block parameters whose other inputs are
-//!   constants such as the dangling pointer of an empty copy, and constant
-//!   offsets) is only filled by that one `memcpy`, read by loads and
-//!   `memcmp`/`bcmp`, tested against null, and passed to `__rust_dealloc`;
+//!   non-zero constants such as the dangling pointer of an empty copy, and
+//!   constant offsets) is only filled by that one `memcpy`, read by loads and
+//!   `memcmp`/`bcmp`, tested against null (which folds to true because every
+//!   value in the set is non-null), and passed to `__rust_dealloc`;
 //! * on every path from the copy to a read, nothing writes memory that may
-//!   be `src` and nothing is called (so `src` is neither changed nor freed);
+//!   be `src`, nothing is called (so `src` is neither changed nor freed), and
+//!   no loop-carried block parameter in the set carries the copy across a
+//!   redefinition of `src`;
 //! * `src` is available where the allocation was.
 //!
 //! LLVM keeps the copy: it does not know that `src` stays unchanged across
