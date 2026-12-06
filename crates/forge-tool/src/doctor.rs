@@ -148,6 +148,7 @@ fn toolchain(tc: &Result<Toolchain, String>, marker: Option<&Marker>) -> Check {
         Source::Plugin => "the one the plugin links against",
         Source::Nightly => "floating",
         Source::Rustup => "rustup's choice",
+        Source::Path => "PATH / environment",
     };
     let found = format!("{name} ({why}): {}", first_line(&tc.version));
     if let Some(why) = front::host_mismatch(tc.host()) {
@@ -155,6 +156,9 @@ fn toolchain(tc: &Result<Toolchain, String>, marker: Option<&Marker>) -> Check {
     }
     let floating = matches!(name.as_str(), "nightly" | "stable" | "beta");
     if (matches!(tc.source, Source::Marker | Source::Project) && !floating) || tc.source.chosen() {
+        return Check::new(Level::Pass, WHAT, found);
+    }
+    if tc.source == Source::Path && marker.and_then(|m| m.toolchain.as_deref()).is_none() {
         return Check::new(Level::Pass, WHAT, found);
     }
     if tc.source == Source::Default {

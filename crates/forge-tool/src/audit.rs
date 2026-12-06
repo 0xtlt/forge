@@ -1138,7 +1138,7 @@ fn audit(o: &Opts) -> Result<i32, String> {
 
     let db_dir = o.db.clone().unwrap_or_else(|| crate::store::forge_home().join("advisory-db"));
     // An explicit --db is used as it is, unless it still has to be cloned.
-    if !o.no_fetch && (o.db.is_none() || !db_dir.exists()) {
+    if !o.no_fetch && !crate::front::offline_mode() && (o.db.is_none() || !db_dir.exists()) {
         let url = std::env::var("FORGE_ADVISORY_DB_URL").unwrap_or_else(|_| DB_URL.to_string());
         if let Err(e) = fetch_database(&db_dir, &url) {
             if db_dir.join("crates").is_dir() {

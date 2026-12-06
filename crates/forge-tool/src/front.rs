@@ -491,6 +491,8 @@ pub(crate) enum Source {
     Nightly,
     /// Whatever rustup picks here.
     Rustup,
+    /// Pre-installed `rustc` / `cargo` resolved from `RUSTC` / `CARGO` / `PATH` without rustup.
+    Path,
 }
 
 impl Source {
@@ -559,6 +561,28 @@ impl Toolchain {
 
     pub(crate) fn release(&self) -> Option<&str> {
         self.version.lines().find_map(|l| l.strip_prefix("release: ")).map(str::trim).filter(|r| !r.is_empty())
+    }
+
+    /// Whether this toolchain matches a requested channel/version name such as
+    /// `1.100.1`, `1.100.1-<host>`, `stable`, or `nightly`.
+    pub(crate) fn matches_channel(&self, channel: &str) -> bool {
+        if let Some(name) = self.name()
+            && (channel == name || channel == format!("{name}-{HOST_TARGET}"))
+        {
+            return true;
+        }
+        if let Some(release) = self.release() {
+            if channel == release || channel == format!("{release}-{HOST_TARGET}") {
+                return true;
+            }
+            if channel == "stable" && !self.nightly() && !release.contains("beta") {
+                return true;
+            }
+            if channel == "nightly" && self.nightly() {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether this is the rustc whose internals (`rustc_driver-<hash>`) a
@@ -740,9 +764,80 @@ fn toolchain_from_env(rustup_home: &Path, plugins: &[PathBuf]) -> Option<String>
     plugins.iter().any(|p| plugin_mismatch(p, &tc).is_none()).then_some(name)
 }
 
+/// Whether `FORGE_OFFLINE` disables network access (`1`, `true`, `yes`, or any
+/// non-empty value other than `0` / `false` / `no`).
+pub(crate) fn offline_mode() -> bool {
+    std::env::var("FORGE_OFFLINE").ok().is_some_and(|v| {
+        let v = v.trim();
+        !v.is_empty() && !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no")
+    })
+}
+
+/// Locate an executable named `spec` on `PATH`, or directly if `spec` contains
+/// a path separator.
+fn resolve_tool(spec: &OsStr) -> Option<PathBuf> {
+    let p = Path::new(spec);
+    if p.components().count() > 1 || p.is_absolute() {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    #[cfg(unix)]
+    {
+        crate::native_cache::find(&dirs, spec)
+    }
+    #[cfg(not(unix))]
+    {
+        let exe = if p.extension().is_none() && !std::env::consts::EXE_SUFFIX.is_empty() {
+            let mut s = spec.to_os_string();
+            s.push(std::env::consts::EXE_SUFFIX);
+            PathBuf::from(s)
+        } else {
+            p.to_path_buf()
+        };
+        dirs.iter().map(|d| d.join(&exe)).find(|c| c.is_file())
+    }
+}
+
+/// Locate `rustup` only when it is on `PATH` or when `rustup_home/toolchains`
+/// exists alongside `$CARGO_HOME/bin/rustup`. Avoids spawning `rustup` in
+/// rustup-free environments.
+fn resolve_rustup(rustup_home: &Path) -> Option<PathBuf> {
+    if let Some(p) = resolve_tool(OsStr::new("rustup")) {
+        return Some(p);
+    }
+    if rustup_home.join("toolchains").is_dir() {
+        let p = proxy("rustup");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Resolve a pre-installed `rustc` + `cargo` from `RUSTC` / `CARGO` / `PATH`
+/// without invoking `rustup`.
+fn find_path_toolchain(source: Source) -> Option<Toolchain> {
+    let rustc = std::env::var_os("RUSTC")
+        .filter(|v| !v.is_empty())
+        .and_then(|v| resolve_tool(&v))
+        .or_else(|| resolve_tool(OsStr::new("rustc")))?;
+    let cargo = std::env::var_os("CARGO")
+        .filter(|v| !v.is_empty())
+        .and_then(|v| resolve_tool(&v))
+        .or_else(|| {
+            let sibling = rustc.with_file_name(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+            sibling.is_file().then_some(sibling)
+        })
+        .or_else(|| resolve_tool(OsStr::new("cargo")))?;
+    Toolchain::new(cargo, rustc, source)
+}
+
 /// Whether the environment names the toolchain, which may not work.
 pub(crate) fn toolchain_chosen() -> bool {
-    std::env::var_os("FORGE_CARGO").is_some() || toolchain_from_env(&rustup_home(), &find_plugins()).is_some()
+    std::env::var_os("FORGE_CARGO").is_some()
+        || std::env::var_os("FORGE_RUSTC").is_some()
+        || toolchain_from_env(&rustup_home(), &find_plugins()).is_some()
 }
 
 pub(crate) fn toolchain_installed(rustup_home: &Path, name: &str) -> bool {
@@ -753,6 +848,19 @@ fn find_toolchain_for(explicit: Option<&str>, plugins: &[PathBuf], project_chann
     if let Some(cargo) = std::env::var_os("FORGE_CARGO").map(PathBuf::from) {
         let rustc = std::env::var_os("FORGE_RUSTC").map(PathBuf::from).unwrap_or_else(|| cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX)));
         return Toolchain::new(cargo, rustc, Source::ForgeCargo).ok_or_else(|| "FORGE_CARGO / FORGE_RUSTC do not point to a working toolchain".to_string());
+    }
+    if let Some(rustc) = std::env::var_os("FORGE_RUSTC").map(PathBuf::from) {
+        let cargo = {
+            let sibling = rustc.with_file_name(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+            sibling
+                .is_file()
+                .then_some(sibling)
+                .or_else(|| std::env::var_os("CARGO").filter(|v| !v.is_empty()).and_then(|v| resolve_tool(&v)))
+                .or_else(|| resolve_tool(OsStr::new("cargo")))
+        };
+        return cargo
+            .and_then(|cargo| Toolchain::new(cargo, rustc, Source::ForgeCargo))
+            .ok_or_else(|| "FORGE_CARGO / FORGE_RUSTC do not point to a working toolchain".to_string());
     }
     let home = rustup_home();
     // Like rustup itself, an explicit `+toolchain` wins, then RUSTUP_TOOLCHAIN.
@@ -781,8 +889,9 @@ pub(crate) fn missing_tool(rustup_home: &Path, name: &str) -> Option<&'static st
 fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, plugins: &[PathBuf], project_channel: Option<&str>) -> Result<Toolchain, String> {
     let direct = |name: &str, source: Source| toolchain_dirs(rustup_home, name).iter().find_map(|dir| Toolchain::in_dir(dir, source));
     let via_rustup = |name: Option<&str>, source: Source| {
+        let rustup = resolve_rustup(rustup_home)?;
         let which = |tool: &str| {
-            let mut c = Command::new(proxy("rustup"));
+            let mut c = Command::new(&rustup);
             c.args(["which", tool]);
             if let Some(n) = name {
                 c.args(["--toolchain", n]);
@@ -793,10 +902,18 @@ fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, p
         Toolchain::new(which("cargo")?, which("rustc")?, source)
     };
     if let Some((name, source)) = selected {
-        return direct(name, source).or_else(|| via_rustup(Some(name), source)).ok_or_else(|| match missing_tool(rustup_home, name) {
-            Some(tool) => format!("toolchain `{name}` has no working {tool}"),
-            None => format!("toolchain `{name}` not found"),
-        });
+        return direct(name, source)
+            .or_else(|| via_rustup(Some(name), source))
+            .or_else(|| {
+                if missing_tool(rustup_home, name).is_some() {
+                    return None;
+                }
+                find_path_toolchain(source).filter(|tc| tc.matches_channel(name))
+            })
+            .ok_or_else(|| match missing_tool(rustup_home, name) {
+                Some(tool) => format!("toolchain `{name}` has no working {tool}"),
+                None => format!("toolchain `{name}` not found"),
+            });
     }
     let matching_plugin = |tc: &Toolchain| plugins.iter().find(|p| plugin_mismatch(p, tc).is_none());
     // Project `rust-toolchain.toml` / `rust-toolchain` when one of our plugins
@@ -846,7 +963,8 @@ fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, p
         }
     }
     tc.or_else(|| direct("stable", Source::Default))
-        .ok_or_else(|| "no Rust toolchain found (is rustup installed?)".to_string())
+        .or_else(|| find_path_toolchain(Source::Path))
+        .ok_or_else(|| "no Rust toolchain found (install rustup, or ensure rustc and cargo are on PATH)".to_string())
 }
 
 /// The installed toolchain that has `driver`, under the name that lasts.
@@ -1119,7 +1237,7 @@ pub(crate) fn find_plugins() -> Vec<PathBuf> {
         return p.is_file().then_some(p).into_iter().collect();
     }
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).and_then(|e| e.parent().map(Path::to_path_buf));
-    let sibling = exe_dir.map(|d| d.join(PLUGIN)).filter(|p| p.is_file());
+    let sibling = exe_dir.as_ref().map(|d| d.join(PLUGIN)).filter(|p| p.is_file());
     let installed = installed_plugins(&store::forge_home().join("backend"));
     let mut all = Vec::with_capacity(installed.len() + usize::from(sibling.is_some()));
     if std::env::var_os("FORGE_HOME").is_some() {
@@ -1128,6 +1246,9 @@ pub(crate) fn find_plugins() -> Vec<PathBuf> {
     } else {
         all.extend(sibling);
         all.extend(installed);
+        if let Some(bundled) = exe_dir.as_ref().and_then(|d| d.parent()).map(|p| installed_plugins(&p.join("backend"))) {
+            all.extend(bundled);
+        }
     }
     let mut seen = HashSet::new();
     all.retain(|p| seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone())));
@@ -1142,6 +1263,11 @@ pub(crate) fn find_plugin_for(tc: &Toolchain) -> Option<PathBuf> {
     let matching: Vec<&PathBuf> = plugins.iter().filter(|p| plugin_mismatch(p, tc).is_none()).collect();
     if let Some(&with_marker) = matching.iter().find(|p| Marker::read(p).is_some()) {
         return Some(with_marker.clone());
+    }
+    if let Some(release) = tc.release()
+        && let Some(&by_dir) = matching.iter().find(|p| p.parent().and_then(Path::file_name).and_then(OsStr::to_str) == Some(release))
+    {
+        return Some(by_dir.clone());
     }
     if let Some(&matched) = matching.first() {
         return Some(matched.clone());
@@ -1913,7 +2039,14 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
         // Nothing to accelerate: this is exactly `cargo <args>`.
         // (With every argument as given: `--llvm` may mean something to a
         // third-party subcommand.)
-        let mut cmd = Command::new(proxy("cargo"));
+        let cargo_bin = std::env::var_os("FORGE_CARGO")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| proxy("cargo"));
+        let mut cmd = Command::new(cargo_bin);
+        if offline_mode() && std::env::var_os("CARGO_NET_OFFLINE").is_none() {
+            cmd.env("CARGO_NET_OFFLINE", "true");
+        }
         if let Some(log) = timings_log {
             cmd.env(crate::timings::ENV, log);
         }
@@ -2338,8 +2471,13 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     if rustdoc.exists() {
         cmd.env("RUSTDOC", &rustdoc);
     }
-    if let Some(name) = bin.parent().and_then(|t| t.file_name()) {
+    if tc.name().is_some()
+        && let Some(name) = bin.parent().and_then(|t| t.file_name())
+    {
         cmd.env("RUSTUP_TOOLCHAIN", name);
+    }
+    if offline_mode() && std::env::var_os("CARGO_NET_OFFLINE").is_none() {
+        cmd.env("CARGO_NET_OFFLINE", "true");
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     let path = std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path))).unwrap_or(path);
@@ -3333,7 +3471,7 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         if let Some((plugin, driver)) = skipped.first() {
             eprintln!("forge: {} was built for a rustc that is not installed ({driver}). Install its toolchain, or build the plugin again.", plugin.display());
         } else {
-            eprintln!("forge: no Rust toolchain found (is rustup installed?)");
+            eprintln!("forge: no Rust toolchain found (install rustup, or ensure rustc and cargo are on PATH)");
         }
         return 1;
     }

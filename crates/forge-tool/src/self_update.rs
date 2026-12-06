@@ -101,7 +101,7 @@ const USAGE: &str = "usage: forge self-update [--version vX.Y.Z | --nightly] [--
     \x20 --nightly        the rolling nightly pre-release\n\
     \x20 --check          print the installed and available versions, change nothing\n\
     \x20 --force          reinstall even if it is the installed version\n\
-    environment: FORGE_HOME (default ~/.forge), FORGE_REPO (default 0xtlt/forge)";
+    environment: FORGE_HOME (default ~/.forge), FORGE_REPO (default 0xtlt/forge), FORGE_OFFLINE=1 (disable network)";
 
 /// A tag as typed (`0.1.0`, `v0.1.0`, `nightly`) as the request it names.
 pub fn normalize_tag(raw: &str) -> Result<Request, String> {
@@ -280,6 +280,9 @@ pub fn cmd(args: &[String]) -> i32 {
 }
 
 fn run(opts: &Options) -> Result<(), String> {
+    if crate::front::offline_mode() {
+        return Err("disabled because FORGE_OFFLINE is set (network access is blocked)".into());
+    }
     let repo = std::env::var("FORGE_REPO").ok().filter(|r| !r.is_empty()).unwrap_or_else(|| DEFAULT_REPO.into());
     if !valid_repo(&repo) {
         return Err(format!("FORGE_REPO must look like owner/repo, got {repo:?}"));

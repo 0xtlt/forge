@@ -865,3 +865,126 @@ fn directory_flag_uses_target_projects_toolchain_profile_and_config() {
     assert!(test.stdout.contains("rustdocflags=unset"), "{}", test.stdout);
     assert!(test.stderr.contains("rustdocflags are set in a cargo config"), "{}", test.stderr);
 }
+
+#[test]
+fn forge_offline_blocks_self_update_without_invoking_network_tools() {
+    let f = Fixture::new("offline-self-update");
+    let canary = f.0.join("network-called");
+    // Plant canary `curl` and `rustup` on PATH: neither may ever be spawned.
+    script(&f.0.join("path/curl"), &format!("echo curl >> '{}'\nexit 99", canary.display()));
+    script(&f.0.join("path/rustup"), &format!("echo rustup >> '{}'\nexit 99", canary.display()));
+
+    for args in [
+        &["self-update"][..],
+        &["self-update", "--check"],
+        &["self-update", "--nightly"],
+        &["self-update", "--version", "v0.1.5"],
+    ] {
+        let out = f.forge(args, &[("FORGE_OFFLINE", "1")]);
+        assert_eq!(out.code, 1, "args={args:?} stdout={} stderr={}", out.stdout, out.stderr);
+        assert!(out.stderr.contains("FORGE_OFFLINE"), "args={args:?} stderr={}", out.stderr);
+    }
+    assert!(!canary.exists(), "FORGE_OFFLINE=1 must never invoke curl or rustup");
+
+    // `--help` still succeeds offline.
+    let help = f.forge(&["self-update", "--help"], &[("FORGE_OFFLINE", "1")]);
+    assert_eq!(help.code, 0, "{}", help.stderr);
+    assert!(help.stderr.contains("FORGE_OFFLINE"), "{}", help.stderr);
+}
+
+#[test]
+fn offline_build_test_and_setup_work_without_rustup() {
+    let f = Fixture::new("no-rustup");
+    // Remove rustup entirely: only a pre-installed system toolchain exists.
+    fs::remove_dir_all(f.0.join("rustup")).unwrap();
+
+    let sys = f.0.join("sysroot");
+    let stable_driver = "1122334455667788";
+    let version = format!("rustc 1.100.1 (20ddd0171 2026-11-25)\\ncommit-hash: 20ddd0171\\nhost: {HOST}\\nrelease: 1.100.1\\n");
+    script(
+        &sys.join("bin/rustc"),
+        &format!(
+            "if [ \"$1\" = -vV ]; then printf '{version}'; exit 0; fi\n\
+             if [ \"$1 $2\" = '--print sysroot' ]; then echo '{}'; exit 0; fi\n\
+             echo \"rustc bootstrap=${{RUSTC_BOOTSTRAP:-unset}} $*\"",
+            sys.display()
+        ),
+    );
+    script(
+        &sys.join("bin/cargo"),
+        "if [ \"$1\" = -vV ]; then echo 'cargo 1.100.1'; exit 0; fi\n\
+         echo \"cargo=$0 rustup_tc=${RUSTUP_TOOLCHAIN:-unset} net_offline=${CARGO_NET_OFFLINE:-unset} backend=$__FORGE_BACKEND\"\n\
+         exec \"$RUSTC_WRAPPER\" \"$RUSTC\" --crate-name demo --edition=2021 src/lib.rs --crate-type lib --emit=link -C metadata=0 --out-dir \"$PWD/target\"",
+    );
+    fs::create_dir_all(sys.join("lib")).unwrap();
+    fs::write(sys.join("lib").join(format!("librustc_driver-{stable_driver}.{DLL}")), "").unwrap();
+
+    // Stage bundled dual plugins (matching 1.100.1 + non-matching nightly).
+    let stable_plugin = f.0.join("release-plugins").join(PLUGIN);
+    let nightly_plugin = f.0.join("release-plugins/nightly-2026-11-13").join(PLUGIN);
+    fs::create_dir_all(nightly_plugin.parent().unwrap()).unwrap();
+    fs::write(&stable_plugin, format!("\0@rpath/librustc_driver-{stable_driver}.{DLL}\0")).unwrap();
+    fs::write(&nightly_plugin, format!("\0@rpath/librustc_driver-0011223344556677.{DLL}\0")).unwrap();
+
+    // Fake PATH containing pre-installed rustc/cargo and NO rustup anywhere.
+    let path_without_rustup = format!("{}:{}:/usr/bin:/bin", sys.join("bin").display(), f.0.join("path").display());
+    let base_env = [("PATH", path_without_rustup.as_str()), ("FORGE_OFFLINE", "1")];
+
+    // 1. Direct `FORGE_BACKEND` build works with zero setup and zero rustup.
+    let direct = f.forge(
+        &["build", "--no-store"],
+        &[("PATH", &path_without_rustup), ("FORGE_OFFLINE", "1"), ("FORGE_BACKEND", stable_plugin.to_str().unwrap())],
+    );
+    assert_eq!(direct.code, 0, "{}{}", direct.stdout, direct.stderr);
+    assert!(warnings(&direct).is_empty(), "{}", direct.stderr);
+    assert!(direct.stdout.contains("rustup_tc=unset"), "{}", direct.stdout);
+    assert!(direct.stdout.contains("net_offline=true"), "{}", direct.stdout);
+    assert!(direct.stdout.contains(&format!("backend={}", stable_plugin.display())), "{}", direct.stdout);
+    assert!(direct.stdout.contains("rustc bootstrap=1 --crate-name demo "), "{}", direct.stdout);
+
+    // 2. Explicit `+1.100.1` resolves cleanly against pre-installed `rustc -vV` release version.
+    let explicit = f.forge(
+        &["+1.100.1", "test", "--no-store"],
+        &[("PATH", &path_without_rustup), ("FORGE_OFFLINE", "1"), ("FORGE_BACKEND", stable_plugin.to_str().unwrap())],
+    );
+    assert_eq!(explicit.code, 0, "{}{}", explicit.stdout, explicit.stderr);
+    assert!(warnings(&explicit).is_empty(), "{}", explicit.stderr);
+    assert!(explicit.stdout.contains(&format!("backend={}", stable_plugin.display())), "{}", explicit.stdout);
+
+    // 3. Unpacked release layout in `FORGE_HOME/backend/` + `forge setup` installs
+    //    the matching plugin and skips the non-matching bundled nightly plugin.
+    let home_backend = f.home().join("backend");
+    fs::create_dir_all(home_backend.join("nightly-2026-11-13")).unwrap();
+    fs::set_permissions(f.home(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&home_backend, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(home_backend.join("nightly-2026-11-13"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::copy(&stable_plugin, home_backend.join(PLUGIN)).unwrap();
+    fs::copy(&nightly_plugin, home_backend.join("nightly-2026-11-13").join(PLUGIN)).unwrap();
+    let setup = f.forge(&["setup"], &base_env);
+    assert_eq!(setup.code, 0, "{}{}", setup.stdout, setup.stderr);
+    assert!(setup.stdout.contains("(not rustup's)"), "{}", setup.stdout);
+    assert!(setup.stdout.contains("skipped: matching rustc not installed"), "{}", setup.stdout);
+
+    // 4. `forge doctor` passes with no spurious `rustup update` warning.
+    script(&f.0.join("path/ccache"), "exit 1");
+    let doctor_path = format!("{}:{path_without_rustup}", f.home().join("bin").display());
+    let doc = f.forge(&["doctor"], &[("PATH", &doctor_path), ("FORGE_OFFLINE", "1")]);
+    assert_eq!(doc.code, 0, "{}{}", doc.stdout, doc.stderr);
+    assert!(line(&doc, "pass", "toolchain").contains("PATH / environment"), "{}", doc.stdout);
+    assert!(line(&doc, "pass", "plugin").contains("built for this rustc"), "{}", doc.stdout);
+
+    // 5. `RUSTC` / `CARGO` env vars also resolve cleanly even when neither is on PATH.
+    let empty_path = format!("{}:/usr/bin:/bin", f.0.join("path").display());
+    let via_env = f.forge(
+        &["build", "--no-store"],
+        &[
+            ("PATH", &empty_path),
+            ("FORGE_OFFLINE", "1"),
+            ("RUSTC", sys.join("bin/rustc").to_str().unwrap()),
+            ("CARGO", sys.join("bin/cargo").to_str().unwrap()),
+        ],
+    );
+    assert_eq!(via_env.code, 0, "{}{}", via_env.stdout, via_env.stderr);
+    assert!(warnings(&via_env).is_empty(), "{}", via_env.stderr);
+    assert!(via_env.stdout.contains(&format!("backend={}", f.home().join("backend").join(PLUGIN).display())), "{}", via_env.stdout);
+}
