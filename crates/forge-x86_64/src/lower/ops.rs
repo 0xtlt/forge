@@ -1754,6 +1754,63 @@ impl<'a> Lower<'a> {
             self.emit(MInst::VAlu { op, comm: false, rd, rn, rm });
             return Ok(());
         }
+        if let Ok(RelocTarget::Func(id)) = target
+            && let Some(op) = sse_unary(&self.decls.func(id).name)
+        {
+            if args.len() != 1 || sig.params.len() != 1 || sig.params[0].ty != Type::V128
+                || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
+            {
+                return unsupported("SSE unary intrinsic signature");
+            }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            self.emit(MInst::VUn { op, rd, rn });
+            return Ok(());
+        }
+        if let Ok(RelocTarget::Func(id)) = target
+            && let Some((op, imm)) = sse_unary_imm(&self.decls.func(id).name)
+        {
+            if args.len() != 1 || sig.params.len() != 1 || sig.params[0].ty != Type::V128
+                || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
+            {
+                return unsupported("SSE unary immediate intrinsic signature");
+            }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            self.emit(MInst::VUnImm { op, rd, rn, imm });
+            return Ok(());
+        }
+        if let Ok(RelocTarget::Func(id)) = target
+            && self.decls.func(id).name == "__forge_x86_sha256rnds2"
+        {
+            if args.len() != 3 || sig.params.len() != 3 || sig.params.iter().any(|p| p.ty != Type::V128)
+                || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
+            {
+                return unsupported("SHA256RNDS2 intrinsic signature");
+            }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            let rm = self.reg(args[1]);
+            let rk = self.reg(args[2]);
+            self.emit(MInst::VMov { rd: rr(xmm(0)), rn: rk });
+            self.emit(MInst::Sha256Rnds2 { rd, rn, rm });
+            return Ok(());
+        }
+        if let Ok(RelocTarget::Func(id)) = target
+            && let Some((sz, acc_ty, src_ty)) = crc32_intrinsic(&self.decls.func(id).name)
+        {
+            if args.len() != 2 || sig.params.len() != 2
+                || sig.params[0].ty != acc_ty || sig.params[1].ty != src_ty
+                || sig.returns.len() != 1 || sig.returns[0].ty != acc_ty
+            {
+                return unsupported("SSE4.2 CRC32 intrinsic signature");
+            }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            let rm = self.reg(args[1]);
+            self.emit(MInst::Crc32 { sz, rd, rn, rm });
+            return Ok(());
+        }
         let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
         let extra: SmallVec<[Type; 4]> = args[nflat.min(args.len())..].iter().map(|&a| self.ty(a)).collect();
         let abi = classify(sig, &extra, self.c.win64)?;
@@ -2053,6 +2110,9 @@ fn sse_binary_imm(name: &str) -> Option<(SseOp, u8)> {
     if name == "pclmulqdq" {
         return Some((sse::PCLMULQDQ, imm & 0x11));
     }
+    if name == "sha1rnds4" {
+        return (imm < 4).then_some((sse::SHA1RNDS4, imm));
+    }
     if imm >= 8 { return None; }
     let op = match name {
         "cmpps" => sse::CMPPS,
@@ -2119,6 +2179,41 @@ fn sse_binary(name: &str) -> Option<SseOp> {
         "psrlq" => sse::PSRLQ,
         "psraw" => sse::PSRAW,
         "psrad" => sse::PSRAD,
+        "aesenc" => sse::AESENC,
+        "aesenclast" => sse::AESENCLAST,
+        "aesdec" => sse::AESDEC,
+        "aesdeclast" => sse::AESDECLAST,
+        "sha1nexte" => sse::SHA1NEXTE,
+        "sha1msg1" => sse::SHA1MSG1,
+        "sha1msg2" => sse::SHA1MSG2,
+        "sha256msg1" => sse::SHA256MSG1,
+        "sha256msg2" => sse::SHA256MSG2,
+        _ => return None,
+    })
+}
+
+fn sse_unary(name: &str) -> Option<SseOp> {
+    Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
+        "aesimc" => sse::AESIMC,
+        _ => return None,
+    })
+}
+
+fn sse_unary_imm(name: &str) -> Option<(SseOp, u8)> {
+    let (name, imm) = name.strip_prefix(crate::X86_INTRINSIC_PREFIX)?.rsplit_once('_')?;
+    let imm = imm.parse::<u8>().ok()?;
+    match name {
+        "aeskeygenassist" => Some((sse::AESKEYGENASSIST, imm)),
+        _ => None,
+    }
+}
+
+fn crc32_intrinsic(name: &str) -> Option<(Sz, Type, Type)> {
+    Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
+        "crc32_8" => (Sz::B, Type::I32, Type::I8),
+        "crc32_16" => (Sz::W, Type::I32, Type::I16),
+        "crc32_32" => (Sz::L, Type::I32, Type::I32),
+        "crc32_64" => (Sz::Q, Type::I64, Type::I64),
         _ => return None,
     })
 }
@@ -2301,6 +2396,138 @@ mod tests {
             assert!(!c.has_calls, "{name} must not impose call clobbers");
             assert_eq!(c.insts.iter().filter(|i| matches!(i,
                 MInst::VAlu { op, comm: false, .. } if *op == expected)).count(), 1);
+        }
+    }
+
+    #[test]
+    fn aesni_shani_and_crc32_lower_without_call_clobbers() {
+        for (name, expected) in [
+            ("aesenc", sse::AESENC),
+            ("aesenclast", sse::AESENCLAST),
+            ("aesdec", sse::AESDEC),
+            ("aesdeclast", sse::AESDECLAST),
+            ("sha1nexte", sse::SHA1NEXTE),
+            ("sha1msg1", sse::SHA1MSG1),
+            ("sha1msg2", sse::SHA1MSG2),
+            ("sha256msg1", sse::SHA256MSG1),
+            ("sha256msg2", sse::SHA256MSG2),
+        ] {
+            let sig = Signature::new(&[Type::V128, Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            let z = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a, z], &[Type::V128]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{name} must not impose call clobbers");
+            assert_eq!(c.insts.iter().filter(|i| matches!(i,
+                MInst::VAlu { op, comm: false, .. } if *op == expected)).count(), 1);
+        }
+
+        // Unary AES-NI: aesimc and aeskeygenassist_<imm>.
+        {
+            let sig = Signature::new(&[Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let imc = decls.declare_func("__forge_x86_aesimc", sig.clone(), forge_ir::Linkage::Import);
+            let kga = decls.declare_func("__forge_x86_aeskeygenassist_27", sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let c1 = b.call(imc, &[a], &[Type::V128]);
+            let r1 = b.func.first_result(c1);
+            let c2 = b.call(kga, &[r1], &[Type::V128]);
+            let r2 = b.func.first_result(c2);
+            b.ret(&[r2]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls);
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::VUn { op: sse::AESIMC, .. })).count(), 1);
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::VUnImm { op: sse::AESKEYGENASSIST, imm: 27, .. })).count(), 1);
+        }
+
+        // SHA-1 sha1rnds4_<0..3> and SHA-256 sha256rnds2.
+        for imm in 0..4u8 {
+            let sig = Signature::new(&[Type::V128, Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_sha1rnds4_{imm}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            let z = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a, z], &[Type::V128]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls);
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::VAluImm { op: sse::SHA1RNDS4, imm: k, .. } if *k == imm)).count(), 1);
+        }
+        {
+            let sig = Signature::new(&[Type::V128, Type::V128, Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func("__forge_x86_sha256rnds2", sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            let z = b.append_block_param(entry, Type::V128);
+            let k = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a, z, k], &[Type::V128]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls);
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Sha256Rnds2 { .. })).count(), 1);
+        }
+
+        // SSE4.2 CRC32C (8, 16, 32, 64-bit).
+        for (name, acc_ty, src_ty, expected) in [
+            ("crc32_8", Type::I32, Type::I8, Sz::B),
+            ("crc32_16", Type::I32, Type::I16, Sz::W),
+            ("crc32_32", Type::I32, Type::I32, Sz::L),
+            ("crc32_64", Type::I64, Type::I64, Sz::Q),
+        ] {
+            let sig = Signature::new(&[acc_ty, src_ty], &[acc_ty]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, acc_ty);
+            let z = b.append_block_param(entry, src_ty);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a, z], &[acc_ty]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{name} must not impose call clobbers");
+            let crcs: Vec<_> = c.insts.iter().filter(|i| matches!(i, MInst::Crc32 { sz, .. } if *sz == expected)).collect();
+            assert_eq!(crcs.len(), 1);
+            assert!(crcs[0].keeps_flags());
         }
     }
 }

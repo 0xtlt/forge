@@ -285,6 +285,10 @@ fn store_chunks<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>, vals
     finish_dest(fx, d);
 }
 
+fn is_x86_64(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+}
+
 fn is_aarch64(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
 }
@@ -2950,13 +2954,23 @@ fn codegen_x86_aes<'tcx>(
     ret: CPlace<'tcx>,
 ) {
     let x = codegen_operand(fx, &args[0].node);
-    let px = mem(fx, x);
-    let size = ret.layout().size.bytes() as i64;
-    let d = dest(fx, ret);
     if base == "aeskeygenassist" {
+        let imm = codegen_operand(fx, &args[1].node).load_scalar(fx);
+        if is_x86_64(fx)
+            && let Some(c) = const_int_operand(&fx.bcx.func, imm)
+            && let Some(vt) = vec_ty(fx, ret.layout().ty)
+            && vt.bytes == 16
+        {
+            let a = load_v(fx, x, vt);
+            let name = format!("__forge_x86_aeskeygenassist_{}", c as u8);
+            let r = fx.lib_call(&name, &[Type::V128], &[Type::V128], &[a])[0];
+            store_v(fx, ret, r, vt);
+            return;
+        }
         // [SubWord(X1), RotWord(SubWord(X1)) ^ rcon, SubWord(X3), RotWord(SubWord(X3)) ^ rcon]
         // where X1 and X3 are dwords 1 and 3 and RotWord rotates right by 8 bits.
-        let imm = codegen_operand(fx, &args[1].node).load_scalar(fx);
+        let px = mem(fx, x);
+        let d = dest(fx, ret);
         let rcon = fx.bcx.int_cast(imm, Type::I32, false);
         let table = aes_table(fx, false);
         for (src, dst) in [(4, 0), (12, 8)] {
@@ -2970,6 +2984,48 @@ fn codegen_x86_aes<'tcx>(
         finish_dest(fx, d);
         return;
     }
+    if is_x86_64(fx) {
+        let name = format!("__forge_x86_{base}");
+        if base == "aesimc" {
+            if let Some(vt) = vec_ty(fx, ret.layout().ty)
+                && vt.bytes == 16
+            {
+                let a = load_v(fx, x, vt);
+                let r = fx.lib_call(&name, &[Type::V128], &[Type::V128], &[a])[0];
+                store_v(fx, ret, r, vt);
+            } else {
+                let chunks = ret.layout().size.bytes() / 16;
+                let xs = load_chunks(fx, x, chunks);
+                let out: Vec<Value> = xs
+                    .into_iter()
+                    .map(|a| fx.lib_call(&name, &[Type::V128], &[Type::V128], &[a])[0])
+                    .collect();
+                store_chunks(fx, ret, &out);
+            }
+            return;
+        }
+        let k = codegen_operand(fx, &args[1].node);
+        if let Some(vt) = vec_ty(fx, ret.layout().ty)
+            && vt.bytes == 16
+        {
+            let (a, b) = (load_v(fx, x, vt), load_v(fx, k, vt));
+            let r = fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
+            store_v(fx, ret, r, vt);
+        } else {
+            let chunks = ret.layout().size.bytes() / 16;
+            let (xs, ks) = (load_chunks(fx, x, chunks), load_chunks(fx, k, chunks));
+            let out: Vec<Value> = xs
+                .into_iter()
+                .zip(ks)
+                .map(|(a, b)| fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0])
+                .collect();
+            store_chunks(fx, ret, &out);
+        }
+        return;
+    }
+    let px = mem(fx, x);
+    let size = ret.layout().size.bytes() as i64;
+    let d = dest(fx, ret);
     let inverse = matches!(base, "aesdec" | "aesdeclast" | "aesimc");
     let last = matches!(base, "aesenclast" | "aesdeclast");
     let key = if base == "aesimc" {
@@ -3070,6 +3126,40 @@ fn codegen_x86_sha<'tcx>(
     ret: CPlace<'tcx>,
 ) {
     let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+    let mut sha1rnds4_control = None;
+    if is_x86_64(fx)
+        && let Some(vt) = vec_ty(fx, ret.layout().ty)
+        && vt.bytes == 16
+    {
+        match rest {
+            "sha1nexte" | "sha1msg1" | "sha1msg2" | "sha256msg1" | "sha256msg2" => {
+                let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+                let name = format!("__forge_x86_{rest}");
+                let r = fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
+                store_v(fx, ret, r, vt);
+                return;
+            }
+            "sha256rnds2" => {
+                let z = codegen_operand(fx, &args[2].node);
+                let (a, b, c) = (load_v(fx, x, vt), load_v(fx, y, vt), load_v(fx, z, vt));
+                let r = fx.lib_call("__forge_x86_sha256rnds2", &[Type::V128, Type::V128, Type::V128], &[Type::V128], &[a, b, c])[0];
+                store_v(fx, ret, r, vt);
+                return;
+            }
+            "sha1rnds4" => {
+                let control = codegen_operand(fx, &args[2].node).load_scalar(fx);
+                if let Some(imm) = const_int_operand(&fx.bcx.func, control) {
+                    let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+                    let name = format!("__forge_x86_sha1rnds4_{}", imm & 3);
+                    let r = fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
+                    store_v(fx, ret, r, vt);
+                    return;
+                }
+                sha1rnds4_control = Some(control);
+            }
+            _ => unreachable!(),
+        }
+    }
     let l = lanes(fx, x.layout().ty);
     let (px, py) = (mem(fx, x), mem(fx, y));
     let a: Vec<Value> = (0..4).map(|i| read_lane(fx, px, &l, i)).collect();
@@ -3100,7 +3190,7 @@ fn codegen_x86_sha<'tcx>(
         // Four SHA-1 rounds on state (A, B, C, D) = a[3..0] with E + W0 in b[3]
         // and W1..W3 in b[2..0]; imm8[1:0] selects the logic function and K.
         "sha1rnds4" => {
-            let control = codegen_operand(fx, &args[2].node).load_scalar(fx);
+            let control = sha1rnds4_control.unwrap_or_else(|| codegen_operand(fx, &args[2].node).load_scalar(fx));
             let imm = const_int_operand(&fx.bcx.func, control);
             let sel = fx.bcx.int_cast(control, Type::I32, false);
             let sel = fx.bcx.band_imm(sel, 3);
@@ -4276,29 +4366,42 @@ fn codegen_x86_intrinsic_call<'tcx>(
             codegen_x86_pcmpstr(fx, base.trim_end_matches("128"), args, ret, span);
         }
         // CRC-32C (Castagnoli, reflected polynomial 0x82F63B78) of the low
-        // 8/16/32/64 bits of `v`, one bit per step.
+        // 8/16/32/64 bits of `v`.
         "crc32.32.8" | "crc32.32.16" | "crc32.32.32" | "crc32.64.64" => {
             let crc = op(fx, 0).load_scalar(fx);
             let v = op(fx, 1).load_scalar(fx);
-            let bits = fx.bcx.ty(v).bits();
-            let wide = if bits == 64 { Type::I64 } else { Type::I32 };
-            let v = fx.bcx.int_cast(v, wide, false);
-            let crc = fx.bcx.int_cast(crc, wide, false);
-            let crc = if wide == Type::I64 { fx.bcx.band_imm(crc, 0xFFFF_FFFF) } else { crc };
-            let mut c = fx.bcx.bxor(crc, v);
-            let (one, poly, zero) = (fx.bcx.iconst(wide, 1), fx.bcx.iconst(wide, 0x82F6_3B78), fx.bcx.iconst(wide, 0));
-            for _ in 0..bits {
-                let low = fx.bcx.band(c, one);
-                let set = fx.bcx.icmp_imm(IntCC::Ne, low, 0);
-                let shifted = fx.bcx.ushr(c, one);
-                let mask = fx.bcx.select(set, poly, zero);
-                c = fx.bcx.bxor(shifted, mask);
+            if is_x86_64(fx) {
+                let (name, acc_ty, src_ty) = match base {
+                    "crc32.32.8" => ("__forge_x86_crc32_8", Type::I32, Type::I8),
+                    "crc32.32.16" => ("__forge_x86_crc32_16", Type::I32, Type::I16),
+                    "crc32.32.32" => ("__forge_x86_crc32_32", Type::I32, Type::I32),
+                    _ => ("__forge_x86_crc32_64", Type::I64, Type::I64),
+                };
+                let crc = if fx.bcx.ty(crc) == acc_ty { crc } else { fx.bcx.int_cast(crc, acc_ty, false) };
+                let v = if fx.bcx.ty(v) == src_ty { v } else { fx.bcx.int_cast(v, src_ty, false) };
+                let r = fx.lib_call(name, &[acc_ty, src_ty], &[acc_ty], &[crc, v])[0];
+                ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+            } else {
+                let bits = fx.bcx.ty(v).bits();
+                let wide = if bits == 64 { Type::I64 } else { Type::I32 };
+                let v = fx.bcx.int_cast(v, wide, false);
+                let crc = fx.bcx.int_cast(crc, wide, false);
+                let crc = if wide == Type::I64 { fx.bcx.band_imm(crc, 0xFFFF_FFFF) } else { crc };
+                let mut c = fx.bcx.bxor(crc, v);
+                let (one, poly, zero) = (fx.bcx.iconst(wide, 1), fx.bcx.iconst(wide, 0x82F6_3B78), fx.bcx.iconst(wide, 0));
+                for _ in 0..bits {
+                    let low = fx.bcx.band(c, one);
+                    let set = fx.bcx.icmp_imm(IntCC::Ne, low, 0);
+                    let shifted = fx.bcx.ushr(c, one);
+                    let mask = fx.bcx.select(set, poly, zero);
+                    c = fx.bcx.bxor(shifted, mask);
+                }
+                if wide == Type::I64 {
+                    // The upper 32 bits of the 64-bit form are zero.
+                    c = fx.bcx.band_imm(c, 0xFFFF_FFFF);
+                }
+                ret.write_cvalue(fx, CValue::by_val(c, ret.layout()));
             }
-            if wide == Type::I64 {
-                // The upper 32 bits of the 64-bit form are zero.
-                c = fx.bcx.band_imm(c, 0xFFFF_FFFF);
-            }
-            ret.write_cvalue(fx, CValue::by_val(c, ret.layout()));
         }
         _ if matches!(feature, "sse" | "sse2") => {
             fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
