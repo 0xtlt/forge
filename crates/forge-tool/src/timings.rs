@@ -747,7 +747,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--top" | "-n" => o.top = value("--top")?.parse().map_err(|_| "--top needs a number".to_string())?,
             "--from-log" => o.from_log = Some(value("--from-log")?),
             "--save-log" => o.save_log = Some(value("--save-log")?),
-            _ if o.toolchain.is_none() && a.len() > 1 && a.starts_with('+') => o.toolchain = Some(a.clone()),
+            _ if o.toolchain.is_none() && o.cargo.is_empty() && a.len() > 1 && a.starts_with('+') => o.toolchain = Some(a.clone()),
             _ => o.cargo.push(a.clone()),
         }
     }
@@ -989,6 +989,8 @@ mod tests {
         let o = parse_opts(&a("+nightly-2026-11-13 --release -p foo")).unwrap();
         assert_eq!(build_argv(&o), a("+nightly-2026-11-13 build --release -p foo"));
         assert_eq!(cmd(&a("+nightly-2026-11-13 --help")), 0);
+        let forwarded = parse_opts(&a("--manifest-path +project/Cargo.toml")).unwrap();
+        assert_eq!(build_argv(&forwarded), a("build --manifest-path +project/Cargo.toml"));
     }
 
     #[test]
