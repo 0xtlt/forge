@@ -42,6 +42,26 @@ mod x86 {
         }
         (x, out)
     }
+    #[cfg(not(windows))]
+    #[unsafe(naked)]
+    extern "C" fn naked_inc(x: u64) -> u64 {
+        std::arch::naked_asm!("mov rax, rdi", "add rax, 1", "ret");
+    }
+    #[cfg(windows)]
+    #[unsafe(naked)]
+    extern "C" fn naked_inc(x: u64) -> u64 {
+        std::arch::naked_asm!("mov rax, rcx", "add rax, 1", "ret");
+    }
+    #[cfg(not(windows))]
+    #[unsafe(naked)]
+    extern "C" fn naked_inc_att(x: u64) -> u64 {
+        std::arch::naked_asm!("movq %rdi, %rax", "addq $2, %rax", "ret", options(att_syntax));
+    }
+    #[cfg(windows)]
+    #[unsafe(naked)]
+    extern "C" fn naked_inc_att(x: u64) -> u64 {
+        std::arch::naked_asm!("movq %rcx, %rax", "addq $2, %rax", "ret", options(att_syntax));
+    }
     pub fn run() {
         let mut state = 0x123456789abcdefu64;
         let mut sum = 0u64;
@@ -71,6 +91,8 @@ mod x86 {
         let r = more(black_box(42), black_box(&mut m));
         assert_eq!(m, !0x123456789abcdefu64);
         assert_eq!(r, (59, 59, 29));
+        assert_eq!(naked_inc(black_box(41)), 42);
+        assert_eq!(naked_inc_att(black_box(40)), 42);
         println!("{sum:016x} {r:?} {m:016x}");
     }
 }
