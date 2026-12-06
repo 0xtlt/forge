@@ -1056,5 +1056,390 @@ class SymlinkCopyAndFixturesTests(unittest.TestCase):
             self.assertIs(kw["symlinks"].value, True)
 
 
+class FailedBuildRegressionBunGitAndFreyaSubmoduleTests(unittest.TestCase):
+    def _base_refs(self) -> dict:
+        return {
+            "baseline": {"label": "v0.1.3", "ref": "v0.1.3", "sha": "3b644fe08c111111", "tag": "v0.1.3"},
+            "head": {"label": "HEAD", "ref": "HEAD", "sha": "2b6a9159de222222", "tag": None},
+        }
+
+    def test_analyze_regressions_never_compares_metrics_on_failed_builds(self) -> None:
+        # Exact run 47645518247 freya scenario: cargo + baseline + head all failed,
+        # and head took 35.07% longer before failing than baseline did.
+        freya_all_failed = {
+            "generated_at": "2026-12-06T12:06:46Z",
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "refs": self._base_refs(),
+            "config": {"max_regression_pct": 5.0},
+            "suites": {
+                "freya": {
+                    "status": "failed",
+                    "toolchain": "1.100.1",
+                    "cargo": {
+                        "status": "failed",
+                        "cold_wall_s": 120.2667,
+                        "warm_wall_s": None,
+                        "noop_wall_s": None,
+                        "binary_size_bytes": None,
+                        "stripped_size_bytes": None,
+                        "fallbacks": 0,
+                        "error": "panicked at crates/freya-icons/build.rs:17:9",
+                    },
+                    "baseline": {
+                        "status": "failed",
+                        "cold_wall_s": 72.0542,
+                        "warm_wall_s": 1.0,
+                        "noop_wall_s": 0.1,
+                        "binary_size_bytes": 1000,
+                        "stripped_size_bytes": 800,
+                        "runtime_median_s": 0.5,
+                        "fallbacks": 0,
+                        "error": "assembler failed on pulp",
+                    },
+                    "head": {
+                        "status": "failed",
+                        "cold_wall_s": 97.3243,
+                        "warm_wall_s": 2.0,
+                        "noop_wall_s": 0.5,
+                        "binary_size_bytes": 2000,
+                        "stripped_size_bytes": 1600,
+                        "runtime_median_s": 1.0,
+                        "fallbacks": 2,
+                        "error": "panicked at crates/freya-icons/build.rs:17:9",
+                    },
+                },
+                "bun": {
+                    "status": "failed",
+                    "bun_toolchain": "nightly-2026-11-14",
+                    "cargo": {"status": "failed", "cold_wall_s": 54.6, "error": "fatal: not a git repository"},
+                    "baseline": {"status": "failed", "cold_wall_s": 40.0, "stripped_size_bytes": 100, "fallbacks": 0, "error": "f16"},
+                    "head": {"status": "failed", "cold_wall_s": 60.0, "stripped_size_bytes": 200, "fallbacks": 1, "error": "f16"},
+                },
+                "programs": {
+                    "status": "compile_failed",
+                    "programs": [
+                        {
+                            "name": "broken_prog",
+                            "status": "compile_failed",
+                            "cargo": {"compiled": False, "compile_wall_s": 0.5, "error": "upstream syntax error"},
+                            "baseline": {"compiled": False, "compile_wall_s": 0.2, "binary_size_bytes": 100, "runtime_median_s": 0.1},
+                            "head": {"compiled": False, "compile_wall_s": 0.8, "binary_size_bytes": 500, "runtime_median_s": 0.9},
+                        }
+                    ],
+                },
+            },
+        }
+
+        regs = bench.analyze_regressions(freya_all_failed, 5.0)
+        # Must NOT emit any timing/size/fallback regression or Forge failure.
+        self.assertEqual([r for r in regs if r["severity"] in ("regression", "failure")], [])
+        self.assertFalse(bench._has_blocking_regressions(regs))
+        # Must distinctly flag cargo + head external failures.
+        self.assertEqual({r["suite"] for r in regs}, {"freya", "bun", "programs"})
+        self.assertTrue(all(r["severity"] == "external_failure" for r in regs))
+        self.assertTrue(all(r["delta_pct"] is None for r in regs))
+
+        md = bench.render_markdown(freya_all_failed)
+        self.assertNotIn("+35.1%", md)
+        self.assertNotIn("1.24x", md)
+        self.assertIn("External / Environment Failures", md)
+        self.assertIn("| Status | **failed** | **failed** | **failed** | - | - |", md)
+        self.assertIn("failed (97.32 s)", md)
+        self.assertIn("freya-icons/build.rs:17:9", md)
+        self.assertNotIn(":warning:", md)
+
+    def test_analyze_regressions_flags_failure_when_cargo_or_baseline_succeeded(self) -> None:
+        # Case 1: cargo ok, baseline failed, head failed (slower wall_s) -> failure, NO timing regression.
+        report_cargo_ok = {
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "suites": {
+                "freya": {
+                    "status": "failed",
+                    "cargo": {"status": "ok", "cold_wall_s": 120.0},
+                    "baseline": {"status": "failed", "cold_wall_s": 50.0, "error": "pulp asm"},
+                    "head": {"status": "failed", "cold_wall_s": 95.0, "error": "ice"},
+                },
+                "bun": {
+                    "status": "failed",
+                    "cargo": {"status": "ok", "cold_wall_s": 400.0},
+                    "baseline": {"status": "failed", "cold_wall_s": 40.0, "error": "f16"},
+                    "head": {"status": "failed", "cold_wall_s": 80.0, "error": "f16"},
+                },
+            },
+        }
+        regs = bench.analyze_regressions(report_cargo_ok, 5.0)
+        self.assertEqual(len(regs), 2)
+        self.assertTrue(all(r["severity"] == "failure" for r in regs))
+        self.assertTrue(all(r["metric"] == "build" for r in regs))
+        self.assertTrue(bench._has_blocking_regressions(regs))
+
+        # Case 2: cargo ok, baseline ok, head failed (even with slower wall_s) -> single failure, NO timing regression.
+        report_base_ok = {
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "suites": {
+                "freya": {
+                    "status": "failed",
+                    "cargo": {"status": "ok", "cold_wall_s": 120.0},
+                    "baseline": {"status": "ok", "cold_wall_s": 60.0, "binary_size_bytes": 1000, "fallbacks": 0},
+                    "head": {"status": "failed", "cold_wall_s": 120.0, "binary_size_bytes": 5000, "fallbacks": 3, "error": "boom"},
+                }
+            },
+        }
+        regs_base = bench.analyze_regressions(report_base_ok, 5.0)
+        self.assertEqual(len(regs_base), 1)
+        self.assertEqual(regs_base[0]["severity"], "failure")
+        self.assertEqual(regs_base[0]["metric"], "build")
+        self.assertEqual(regs_base[0]["baseline"], "ok")
+
+        # Case 3: cargo ok, baseline failed, head succeeded -> newly fixed build, NO regressions!
+        report_fixed = {
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "suites": {
+                "freya": {
+                    "status": "failed",
+                    "cargo": {"status": "ok", "cold_wall_s": 120.0},
+                    "baseline": {"status": "failed", "cold_wall_s": 50.0, "fallbacks": 0, "error": "pulp"},
+                    "head": {"status": "ok", "cold_wall_s": 90.0, "fallbacks": 1},
+                }
+            },
+        }
+        self.assertEqual(bench.analyze_regressions(report_fixed, 5.0), [])
+
+    def test_run_bun_suite_preserves_git_passes_git_sha_and_detects_forge_crate_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bun_src = root / "bun-git"
+            units_ts = bun_src / "scripts" / "build" / "rust" / "units.ts"
+            units_ts.parent.mkdir(parents=True)
+            units_ts.write_text(
+                "function unitManifest() {\n"
+                "  if (!isHost) args.push(...plan.plannedWith.rustflags);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (bun_src / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "nightly-2026-11-14"\n', encoding="utf-8")
+
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "init", "-q", "-b", "main", str(bun_src)], check=True, env=git_env)
+            subprocess.run(["git", "-C", str(bun_src), "add", "."], check=True, env=git_env)
+            subprocess.run(["git", "-C", str(bun_src), "commit", "-q", "-m", "init"], check=True, env=git_env)
+            expected_sha = subprocess.run(
+                ["git", "-C", str(bun_src), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            fake_plugin = root / bench.plugin_filename()
+            fake_plugin.write_bytes(b"so")
+            bundle = {"forge_bin": root / "forge", "plugins": {"nightly-2026-11-14": fake_plugin}}
+
+            seen_attempts: list[tuple[str, str | None, str | None]] = []
+
+            def fake_run_timed(cmd, **kwargs):
+                cwd = Path(kwargs["cwd"])
+                env = kwargs["env"]
+                # `.git` must be preserved so `git rev-parse HEAD` succeeds inside copy_dir.
+                self.assertTrue((cwd / ".git").is_dir())
+                copied_sha = subprocess.run(
+                    ["git", "-C", str(cwd), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+                ).stdout.strip()
+                self.assertEqual(copied_sha, expected_sha)
+                # `GIT_SHA` must equal Bun's commit SHA, and outer CI SHAs must be stripped.
+                self.assertEqual(env.get("GIT_SHA"), expected_sha)
+                self.assertNotIn("GITHUB_SHA", env)
+                self.assertNotIn("BUILDKITE_COMMIT", env)
+
+                variant = cwd.name
+                llvm_crates = env.get("BUN_RUST_LLVM_CRATES")
+                seen_attempts.append((variant, env.get("BUN_RUST_CODEGEN_BACKEND"), llvm_crates))
+
+                if variant != "bun-cargo" and not llvm_crates:
+                    return {
+                        "returncode": 1,
+                        "timed_out": False,
+                        "wall_s": 0.05,
+                        "cpu_s": 0.05,
+                        "stdout": (
+                            "[14/410] rustc compiler_builtins \n"
+                            "FAILED: exit code 1\n"
+                            "error: rustc_codegen_forge: scalar f16 is only supported on AArch64 targets, not `x86_64-unknown-linux-gnu`\n"
+                            "error: aborting due to 1 previous error\n"
+                        ),
+                        "stderr": 'error: script "build:release" exited with code 1\n',
+                    }
+                return {
+                    "returncode": 1,
+                    "timed_out": False,
+                    "wall_s": 0.05,
+                    "cpu_s": 0.05,
+                    "stdout": "",
+                    "stderr": "stopped after fallback verification",
+                }
+
+            with (
+                patch.dict(os.environ, {"GITHUB_SHA": "deadbeef" * 5, "BUILDKITE_COMMIT": "cafebabe" * 5}, clear=False),
+                patch.object(bench, "check_bun_prerequisites", return_value=[]),
+                patch.object(bench, "ensure_toolchain_installed", return_value=True),
+                patch.object(bench, "run_timed", side_effect=fake_run_timed),
+            ):
+                res = bench.run_bun_suite(
+                    root,
+                    root / "work",
+                    bundle,
+                    bundle,
+                    bun_dir=str(bun_src),
+                    bun_ref=None,
+                    baseline_ref="v0.1.3",
+                    head_ref="HEAD",
+                    max_fallback_retries=2,
+                )
+
+            # cargo ran once; baseline & head each failed on compiler_builtins then retried with BUN_RUST_LLVM_CRATES.
+            self.assertEqual(len(seen_attempts), 5)
+            self.assertEqual(seen_attempts[0][0], "bun-cargo")
+            self.assertEqual(seen_attempts[1], ("bun-baseline", str(fake_plugin), None))
+            self.assertEqual(seen_attempts[2], ("bun-baseline", str(fake_plugin), "compiler_builtins"))
+            self.assertEqual(seen_attempts[3], ("bun-head", str(fake_plugin), None))
+            self.assertEqual(seen_attempts[4], ("bun-head", str(fake_plugin), "compiler_builtins"))
+            self.assertEqual(res["baseline"]["fallbacks"], 1)
+            self.assertEqual(res["baseline"]["fallback_crates"][0]["crate"], "compiler_builtins")
+            self.assertIn("scalar f16", res["baseline"]["fallback_crates"][0]["error"])
+            self.assertEqual(res["head"]["fallbacks"], 1)
+
+    def test_detect_bun_failing_crates_matches_progress_and_unit_manifest_formats(self) -> None:
+        progress_out = (
+            "[42/410] rustc compiler_builtins \n"
+            "\x1b[31mFAILED:\x1b[0m exit code 1\n"
+            "error: rustc_codegen_forge: scalar f16 is only supported on AArch64 targets\n"
+        )
+        self.assertEqual(bench.detect_bun_failing_crate(progress_out), "compiler_builtins")
+
+        cmd_after_failed = (
+            "FAILED: exit code 1\n"
+            "/usr/local/bin/bun scripts/build/rust/run.ts rustc build/release/rust-target/units/bun_core-0123456789abcdef.json\n"
+        )
+        self.assertEqual(bench.detect_bun_failing_crate(cmd_after_failed), "bun_core")
+
+        verbose_before_failed = (
+            "[9/410] /usr/local/bin/bun scripts/build/rust/run.ts rustc build/release/rust-target/units/bun_shim-abcdef0123456789.json\n"
+            "FAILED: exit code 1\n"
+        )
+        self.assertEqual(bench.detect_bun_failing_crate(verbose_before_failed), "bun_shim")
+
+        ninja_out = "FAILED: rust-target/x86_64-unknown-linux-gnu/deps/liblol_html-0123456789abcdef.rlib\n"
+        self.assertEqual(bench.detect_bun_failing_crate(ninja_out), "lol_html")
+
+    def test_freya_clone_recurses_submodules_and_preserves_icons_on_copy(self) -> None:
+        seen_cmds: list[list[str]] = []
+
+        def fake_run_timed(cmd, **_kwargs):
+            seen_cmds.append(list(cmd))
+            return {"returncode": 0, "timed_out": False, "wall_s": 0.01, "cpu_s": 0.01, "stdout": "", "stderr": ""}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(bench, "run_timed", side_effect=fake_run_timed):
+                dst1, err1 = bench.clone_or_use_repo(
+                    bench.FREYA_REPO_URL, None, root / "freya-head", recurse_submodules=True
+                )
+                self.assertIsNone(err1)
+                self.assertEqual(dst1, root / "freya-head")
+                self.assertEqual(
+                    seen_cmds[-1],
+                    [
+                        "git",
+                        "clone",
+                        "--depth",
+                        "1",
+                        "--recurse-submodules",
+                        "--shallow-submodules",
+                        bench.FREYA_REPO_URL,
+                        str(root / "freya-head"),
+                    ],
+                )
+
+                seen_cmds.clear()
+                dst2, err2 = bench.clone_or_use_repo(
+                    bench.FREYA_REPO_URL,
+                    None,
+                    root / "freya-ref",
+                    ref="0123456789abcdef0123456789abcdef01234567",
+                    recurse_submodules=True,
+                )
+                self.assertIsNone(err2)
+                self.assertEqual(dst2, root / "freya-ref")
+                self.assertIn(
+                    ["git", "submodule", "update", "--init", "--recursive", "--depth", "1"],
+                    seen_cmds,
+                )
+
+            # Verify copy_project_tree preserves submodule SVG assets (for freya-icons/build.rs) while omitting `.git`.
+            freya_src = root / "freya-src"
+            icons_dir = freya_src / "crates" / "freya-icons" / "external" / "lucide" / "icons"
+            icons_dir.mkdir(parents=True)
+            (freya_src / ".git").mkdir()
+            (freya_src / "crates" / "freya-icons" / "external" / "lucide" / ".git").write_text(
+                "gitdir: ../../../../.git/modules/crates/freya-icons/external/lucide\n", encoding="utf-8"
+            )
+            (icons_dir / "check.svg").write_text("<svg/>\n", encoding="utf-8")
+
+            freya_copy = root / "freya-copy"
+            bench.copy_project_tree(freya_src, freya_copy, ignore_names=(".git",), ignore_root_only=("target",))
+            self.assertTrue((freya_copy / "crates/freya-icons/external/lucide/icons/check.svg").is_file())
+            self.assertFalse((freya_copy / ".git").exists())
+            self.assertFalse((freya_copy / "crates/freya-icons/external/lucide/.git").exists())
+
+            # Verify `main --only freya` passes recurse_submodules=True to clone_or_use_repo.
+            fake_bin = root / "forge"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_bundle = {
+                "dir": root,
+                "manifest": {"ref": "v0.1.3", "label": "v0.1.3", "git_sha": "abc1234567", "toolchains": ["1.100.1"]},
+                "forge_bin": fake_bin,
+                "plugins": {"1.100.1": root / "plugin.so"},
+            }
+            clone_kwargs: list[dict] = []
+
+            def spy_clone(repo_url, local_dir, dest_dir, **kwargs):
+                clone_kwargs.append({"repo_url": repo_url, **kwargs})
+                return freya_src, None
+
+            with (
+                patch.object(bench, "load_prebuilt_bundle", return_value=fake_bundle),
+                patch.object(bench, "clone_or_use_repo", side_effect=spy_clone),
+                patch.object(
+                    bench,
+                    "run_cargo_project_suite",
+                    return_value={
+                        "status": "ok",
+                        "toolchain": "1.100.1",
+                        "cargo": {"status": "ok", "cold_wall_s": 10.0},
+                        "baseline": {"status": "ok", "cold_wall_s": 8.0, "fallbacks": 0},
+                        "head": {"status": "ok", "cold_wall_s": 7.5, "fallbacks": 0},
+                    },
+                ),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = bench.main(
+                    [
+                        "--only",
+                        "freya",
+                        "--baseline-bin-dir",
+                        str(root),
+                        "--head-bin-dir",
+                        str(root),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(clone_kwargs), 1)
+            self.assertEqual(clone_kwargs[0]["repo_url"], bench.FREYA_REPO_URL)
+            self.assertTrue(clone_kwargs[0].get("recurse_submodules"))
+
+
 if __name__ == "__main__":
     unittest.main()

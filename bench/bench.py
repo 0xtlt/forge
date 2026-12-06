@@ -91,6 +91,10 @@ WHOLE_BUILD_FALLBACK_RE = re.compile(
     re.M,
 )
 BUN_CRATE_ERROR_PATTERNS = (
+    re.compile(r"^\[\d+/\d+\]\s+rustc\s+([A-Za-z0-9_-]+)[^\r\n]*\r?\nFAILED:", re.M),
+    re.compile(r"run\.ts\s+rustc\s+[^\r\n]*[/\\]units[/\\]([A-Za-z0-9_-]+)-[0-9a-f]{8,}\.json[^\r\n]*\r?\nFAILED:", re.M),
+    re.compile(r"FAILED:[^\r\n]*\r?\n[^\r\n]*run\.ts\s+rustc\s+[^\r\n]*[/\\]units[/\\]([A-Za-z0-9_-]+)-[0-9a-f]{8,}\.json", re.M),
+    re.compile(r"FAILED:[^\r\n]*[/\\]deps[/\\]lib([A-Za-z0-9_-]+)-[0-9a-f]{8,}\.(?:rlib|rmeta|so|dylib)", re.M),
     re.compile(r"could not compile `([^`]+)`"),
     re.compile(r"error(?:\[E\d+\])?:.*?crate `([^`]+)`"),
     re.compile(r"failed to build rust (?:crate|unit) [`'\"]?([A-Za-z0-9_-]+)[`'\"]?", re.I),
@@ -455,7 +459,7 @@ def extract_error_snippet(output: str, max_chars: int = 500) -> str:
         ln
         for ln in lines
         if re.search(
-            r"^(error(\[E\d+\])?:|forge:\s+(warning|error):|thread .* panicked|fatal:|\[timeout)",
+            r"^(error(\[E\d+\])?:|forge:\s+(warning|error):|thread .* panicked|fatal:|FAILED:|\[timeout)",
             ln.strip(),
             re.I,
         )
@@ -1307,6 +1311,7 @@ def clone_or_use_repo(
     dest_dir: Path,
     *,
     ref: str | None = None,
+    recurse_submodules: bool = False,
 ) -> tuple[Path | None, str | None]:
     if local_dir:
         p = Path(local_dir).resolve()
@@ -1316,17 +1321,24 @@ def clone_or_use_repo(
     if ref:
         safe_ref = validate_git_ref(ref)
         dest_dir.mkdir(parents=True, exist_ok=True)
-        for cmd in (
+        cmds: list[list[str]] = [
             ["git", "init", "-q"],
             ["git", "remote", "add", "origin", repo_url],
             ["git", "fetch", "--depth", "1", "origin", "--", safe_ref],
             ["git", "checkout", "-q", "FETCH_HEAD"],
-        ):
+        ]
+        if recurse_submodules:
+            cmds.append(["git", "submodule", "update", "--init", "--recursive", "--depth", "1"])
+        for cmd in cmds:
             res = run_timed(cmd, cwd=dest_dir, timeout=300)
             if res["returncode"] != 0:
                 return None, f"{' '.join(cmd)} failed: {extract_error_snippet(res['stderr'] or res['stdout'])}"
         return dest_dir, None
-    res = run_timed(["git", "clone", "--depth", "1", repo_url, str(dest_dir)], timeout=300)
+    clone_cmd = ["git", "clone", "--depth", "1"]
+    if recurse_submodules:
+        clone_cmd.extend(["--recurse-submodules", "--shallow-submodules"])
+    clone_cmd.extend([repo_url, str(dest_dir)])
+    res = run_timed(clone_cmd, timeout=300)
     if res["returncode"] != 0:
         return None, f"git clone {repo_url} failed: {extract_error_snippet(res['stderr'] or res['stdout'])}"
     return dest_dir, None
@@ -1478,13 +1490,22 @@ def verify_bun_forge_backend_injected(build_root: Path, plugin: Path) -> dict[st
     }
 
 
-def detect_bun_failing_crate(output: str) -> str | None:
+def detect_bun_failing_crates(output: str) -> list[str]:
     clean = strip_ansi(output or "")
+    found: list[str] = []
+    seen: set[str] = set()
     for pat in BUN_CRATE_ERROR_PATTERNS:
-        m = pat.search(clean)
-        if m:
-            return m.group(1).strip()
-    return None
+        for m in pat.finditer(clean):
+            crate = m.group(1).strip()
+            if crate and crate not in seen:
+                seen.add(crate)
+                found.append(crate)
+    return found
+
+
+def detect_bun_failing_crate(output: str) -> str | None:
+    crates = detect_bun_failing_crates(output)
+    return crates[0] if crates else None
 
 
 def verify_bun_archive_mode_0700(bun_bin: Path, scratch_dir: Path, env: dict[str, str]) -> dict[str, Any]:
@@ -1639,6 +1660,17 @@ def run_bun_suite(
     strip_scratch.mkdir(parents=True, exist_ok=True)
     bundle_entry = prepare_bun_bundle_fixture(bun_work)
 
+    # Resolve Bun's git commit SHA so scripts/build/config.ts never falls back to "unknown"
+    # (which causes `bun_core/src/env.rs` const `SHA.split_at(9)` to panic with E0080).
+    bun_git_sha: str | None = None
+    sha_res = git_run(bun_src, ["rev-parse", "HEAD"], check=False)
+    if sha_res.returncode == 0:
+        cand_sha = sha_res.stdout.strip()
+        if re.fullmatch(r"[0-9a-fA-F]{9,40}", cand_sha):
+            bun_git_sha = cand_sha
+    if not bun_git_sha and bun_ref and re.fullmatch(r"[0-9a-fA-F]{9,40}", bun_ref):
+        bun_git_sha = bun_ref
+
     variants: list[tuple[str, Path | None]] = [
         ("cargo", None),
         ("baseline", base_plugin),
@@ -1651,11 +1683,17 @@ def run_bun_suite(
 
     for label, plugin in variants:
         copy_dir = bun_work / f"bun-{label}"
-        copy_project_tree(bun_src, copy_dir, ignore_names=(".git",), ignore_root_only=("build", "target"))
+        # Preserve `.git` so `git rev-parse HEAD` and `git apply` work inside the checkout copy.
+        copy_project_tree(bun_src, copy_dir, ignore_names=(), ignore_root_only=("build", "target"))
         patch_bun_rust_scripts(copy_dir)
 
         build_dir = copy_dir / "build" / "release"
         v_env = dict(base_env)
+        # Prevent unrelated outer CI env vars from overriding Bun's own commit SHA.
+        v_env.pop("BUILDKITE_COMMIT", None)
+        v_env.pop("GITHUB_SHA", None)
+        if bun_git_sha:
+            v_env["GIT_SHA"] = bun_git_sha
         # Disable ccache so the first (LLVM) build does not warm C++ caches for Forge.
         v_env["CCACHE_DISABLE"] = "1"
         v_env["CARGO_TARGET_DIR"] = str(bun_work / f"bun-cargo-target-{label}")
@@ -1689,11 +1727,12 @@ def run_bun_suite(
             last_err = extract_error_snippet(combined_out)
             if plugin is None or res["timed_out"]:
                 break
-            failing_crate = detect_bun_failing_crate(combined_out)
-            if not failing_crate or failing_crate in llvm_crates:
+            new_failing = [c for c in detect_bun_failing_crates(combined_out) if c not in llvm_crates]
+            if not new_failing:
                 break
-            llvm_crates.append(failing_crate)
-            fallbacks.append({"crate": failing_crate, "error": last_err})
+            for failing_crate in new_failing:
+                llvm_crates.append(failing_crate)
+                fallbacks.append({"crate": failing_crate, "error": last_err})
 
         if cold_ok and plugin is not None:
             injection_check = verify_bun_forge_backend_injected(copy_dir / "build", plugin)
@@ -2216,6 +2255,23 @@ def pct_delta(head_val: float | int | None, base_val: float | int | None) -> flo
     return ((float(head_val) - float(base_val)) / float(base_val)) * 100.0
 
 
+def _side_build_ok(side: dict[str, Any] | None) -> bool:
+    """Return True iff a cargo/forge variant build succeeded without whole-build LLVM fallback."""
+    return bool(side) and side.get("status") == "ok" and not side.get("whole_build_fallback")
+
+
+def _side_status_label(side: dict[str, Any] | None) -> str:
+    if not side:
+        return "failed"
+    if side.get("whole_build_fallback"):
+        return "whole_build_fallback"
+    return str(side.get("status") or "failed")
+
+
+def _has_blocking_regressions(regressions: list[dict[str, Any]] | None) -> bool:
+    return any(r.get("severity") != "external_failure" for r in (regressions or []))
+
+
 def analyze_regressions(report: dict[str, Any], max_regression_pct: float) -> list[dict[str, Any]]:
     """Inspect all suites (single- or multi-target) and collect regressions vs baseline."""
     max_regression_pct = validate_max_regression_pct(max_regression_pct)
@@ -2273,77 +2329,142 @@ def analyze_regressions(report: dict[str, Any], max_regression_pct: float) -> li
         if prog and prog.get("status") not in ("skipped", "error"):
             for row in prog.get("programs", []):
                 name = row["name"]
+                c = row.get("cargo") or {}
                 b = row.get("baseline") or {}
                 h = row.get("head") or {}
-                if b.get("compiled") and not h.get("compiled"):
-                    regressions.append(
-                        {
-                            "target": target,
-                            "suite": "programs",
-                            "metric": f"{name} compile",
-                            "baseline": "ok",
-                            "head": "failed",
-                            "delta_pct": None,
-                            "severity": "failure",
-                            "detail": h.get("error") or "compile failed",
-                        }
-                    )
-                if b.get("output_matches_cargo") and not h.get("output_matches_cargo"):
-                    regressions.append(
-                        {
-                            "target": target,
-                            "suite": "programs",
-                            "metric": f"{name} stdout",
-                            "baseline": "identical",
-                            "head": "mismatch",
-                            "delta_pct": None,
-                            "severity": "failure",
-                            "detail": h.get("runtime_error") or "stdout differs from cargo",
-                        }
-                    )
-                _check_higher_is_worse(target, "programs", f"{name} runtime", b.get("runtime_median_s"), h.get("runtime_median_s"))
-                _check_higher_is_worse(target, "programs", f"{name} compile time", b.get("compile_wall_s"), h.get("compile_wall_s"))
-                _check_higher_is_worse(target, "programs", f"{name} binary size", b.get("binary_size_bytes"), h.get("binary_size_bytes"))
+                c_ok = bool(c.get("compiled"))
+                b_ok = bool(b.get("compiled"))
+                h_ok = bool(h.get("compiled"))
+                if not h_ok:
+                    if b_ok:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "programs",
+                                "metric": f"{name} compile",
+                                "baseline": "ok",
+                                "head": "failed",
+                                "delta_pct": None,
+                                "severity": "failure",
+                                "detail": h.get("error") or "compile failed",
+                            }
+                        )
+                    elif c_ok:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "programs",
+                                "metric": f"{name} compile",
+                                "baseline": "failed",
+                                "head": "failed",
+                                "delta_pct": None,
+                                "severity": "failure",
+                                "detail": f"head compile failed (cargo succeeded): {h.get('error') or 'compile failed'}",
+                            }
+                        )
+                    else:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "programs",
+                                "metric": f"{name} compile (cargo + head failed)",
+                                "baseline": "failed",
+                                "head": "failed",
+                                "delta_pct": None,
+                                "severity": "external_failure",
+                                "detail": f"cargo + head failed: {h.get('error') or c.get('error') or 'compile failed'}",
+                            }
+                        )
+                if b_ok and h_ok:
+                    if b.get("output_matches_cargo") and not h.get("output_matches_cargo"):
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "programs",
+                                "metric": f"{name} stdout",
+                                "baseline": "identical",
+                                "head": "mismatch",
+                                "delta_pct": None,
+                                "severity": "failure",
+                                "detail": h.get("runtime_error") or "stdout differs from cargo",
+                            }
+                        )
+                    if b.get("runtime_error") is None and h.get("runtime_error") is None:
+                        _check_higher_is_worse(target, "programs", f"{name} runtime", b.get("runtime_median_s"), h.get("runtime_median_s"))
+                    _check_higher_is_worse(target, "programs", f"{name} compile time", b.get("compile_wall_s"), h.get("compile_wall_s"))
+                    _check_higher_is_worse(target, "programs", f"{name} binary size", b.get("binary_size_bytes"), h.get("binary_size_bytes"))
 
         # 2. Cargo projects
         for pname in ("synbench", "realworld", "laravel", "freya"):
             sdata = suites.get(pname)
             if not sdata or sdata.get("status") in ("skipped", "error"):
                 continue
+            c = sdata.get("cargo") or {}
             b = sdata.get("baseline") or {}
             h = sdata.get("head") or {}
-            b_ok = b.get("status") == "ok" and not b.get("whole_build_fallback")
-            h_ok = h.get("status") == "ok" and not h.get("whole_build_fallback")
-            if b_ok and not h_ok:
-                regressions.append(
-                    {
-                        "target": target,
-                        "suite": pname,
-                        "metric": "build",
-                        "baseline": "ok",
-                        "head": "whole_build_fallback" if h.get("whole_build_fallback") else h.get("status"),
-                        "delta_pct": None,
-                        "severity": "failure",
-                        "detail": h.get("error") or "build failed",
-                    }
-                )
-            if int(h.get("fallbacks", 0)) > int(b.get("fallbacks", 0)):
-                regressions.append(
-                    {
-                        "target": target,
-                        "suite": pname,
-                        "metric": "LLVM fallbacks",
-                        "baseline": int(b.get("fallbacks", 0)),
-                        "head": int(h.get("fallbacks", 0)),
-                        "delta_pct": None,
-                        "severity": "regression",
-                        "detail": f"fallbacks increased {b.get('fallbacks', 0)} -> {h.get('fallbacks', 0)}",
-                    }
-                )
-            _check_higher_is_worse(target, pname, "cold build", b.get("cold_wall_s"), h.get("cold_wall_s"))
-            _check_higher_is_worse(target, pname, "warm rebuild", b.get("warm_wall_s"), h.get("warm_wall_s"))
-            _check_higher_is_worse(target, pname, "runtime", b.get("runtime_median_s"), h.get("runtime_median_s"))
-            _check_higher_is_worse(target, pname, "binary size", b.get("binary_size_bytes"), h.get("binary_size_bytes"))
+            c_ok = _side_build_ok(c)
+            b_ok = _side_build_ok(b)
+            h_ok = _side_build_ok(h)
+            if not h_ok:
+                head_st = _side_status_label(h)
+                base_st = _side_status_label(b)
+                if b_ok:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": pname,
+                            "metric": "build",
+                            "baseline": "ok",
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": h.get("error") or "build failed",
+                        }
+                    )
+                elif c_ok:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": pname,
+                            "metric": "build",
+                            "baseline": base_st,
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": f"head build failed (cargo succeeded): {h.get('error') or 'build failed'}",
+                        }
+                    )
+                else:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": pname,
+                            "metric": "build (cargo + head failed)",
+                            "baseline": base_st,
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "external_failure",
+                            "detail": f"cargo + head failed (upstream/env issue): {h.get('error') or c.get('error') or 'build failed'}",
+                        }
+                    )
+            if b_ok and h_ok:
+                if int(h.get("fallbacks", 0)) > int(b.get("fallbacks", 0)):
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": pname,
+                            "metric": "LLVM fallbacks",
+                            "baseline": int(b.get("fallbacks", 0)),
+                            "head": int(h.get("fallbacks", 0)),
+                            "delta_pct": None,
+                            "severity": "regression",
+                            "detail": f"fallbacks increased {b.get('fallbacks', 0)} -> {h.get('fallbacks', 0)}",
+                        }
+                    )
+                _check_higher_is_worse(target, pname, "cold build", b.get("cold_wall_s"), h.get("cold_wall_s"))
+                _check_higher_is_worse(target, pname, "warm rebuild", b.get("warm_wall_s"), h.get("warm_wall_s"))
+                _check_higher_is_worse(target, pname, "runtime", b.get("runtime_median_s"), h.get("runtime_median_s"))
+                _check_higher_is_worse(target, pname, "binary size", b.get("binary_size_bytes"), h.get("binary_size_bytes"))
 
         # 3. bun
         bun = suites.get("bun")
@@ -2351,84 +2472,118 @@ def analyze_regressions(report: dict[str, Any], max_regression_pct: float) -> li
             c = bun.get("cargo") or {}
             b = bun.get("baseline") or {}
             h = bun.get("head") or {}
-            if b.get("status") == "ok" and h.get("status") != "ok":
-                regressions.append(
-                    {
-                        "target": target,
-                        "suite": "bun",
-                        "metric": "build",
-                        "baseline": "ok",
-                        "head": h.get("status"),
-                        "delta_pct": None,
-                        "severity": "failure",
-                        "detail": h.get("error") or "bun build failed",
-                    }
-                )
-            if int(h.get("fallbacks", 0)) > int(b.get("fallbacks", 0)):
-                regressions.append(
-                    {
-                        "target": target,
-                        "suite": "bun",
-                        "metric": "LLVM fallbacks",
-                        "baseline": int(b.get("fallbacks", 0)),
-                        "head": int(h.get("fallbacks", 0)),
-                        "delta_pct": None,
-                        "severity": "regression",
-                        "detail": f"Bun Rust fallbacks increased {b.get('fallbacks', 0)} -> {h.get('fallbacks', 0)}",
-                    }
-                )
-            c_arch = c.get("archive_mode_0700") or {}
-            b_arch = b.get("archive_mode_0700") or {}
-            h_arch = h.get("archive_mode_0700") or {}
-            arch_regressed = False
-            if c_arch and c_arch.get("status") is not None:
-                c_keys = (c_arch.get("status"), c_arch.get("dirMode"), c_arch.get("fileMode"), c_arch.get("contentOk"))
-                h_keys = (h_arch.get("status"), h_arch.get("dirMode"), h_arch.get("fileMode"), h_arch.get("contentOk"))
-                matches_oracle = h_arch.get("matches_cargo")
-                if matches_oracle is None:
-                    matches_oracle = h_keys == c_keys
-                if c_arch.get("status") == "pass" and h_arch.get("status") not in ("pass", "skipped", None):
+            c_ok = _side_build_ok(c)
+            b_ok = _side_build_ok(b)
+            h_ok = _side_build_ok(h)
+            if not h_ok:
+                head_st = _side_status_label(h)
+                base_st = _side_status_label(b)
+                if b_ok:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "build",
+                            "baseline": "ok",
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": h.get("error") or "bun build failed",
+                        }
+                    )
+                elif c_ok:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "build",
+                            "baseline": base_st,
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": f"bun head failed (LLVM build succeeded): {h.get('error') or 'bun build failed'}",
+                        }
+                    )
+                else:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "build (cargo + head failed)",
+                            "baseline": base_st,
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "external_failure",
+                            "detail": f"cargo + head failed (upstream/env issue): {h.get('error') or c.get('error') or 'bun build failed'}",
+                        }
+                    )
+            if h_ok:
+                c_arch = c.get("archive_mode_0700") or {}
+                b_arch = b.get("archive_mode_0700") or {}
+                h_arch = h.get("archive_mode_0700") or {}
+                arch_regressed = False
+                if c_arch and c_arch.get("status") is not None:
+                    c_keys = (c_arch.get("status"), c_arch.get("dirMode"), c_arch.get("fileMode"), c_arch.get("contentOk"))
+                    h_keys = (h_arch.get("status"), h_arch.get("dirMode"), h_arch.get("fileMode"), h_arch.get("contentOk"))
+                    matches_oracle = h_arch.get("matches_cargo")
+                    if matches_oracle is None:
+                        matches_oracle = h_keys == c_keys
+                    if c_arch.get("status") == "pass" and h_arch.get("status") not in ("pass", "skipped", None):
+                        arch_regressed = True
+                    elif h_arch and not matches_oracle and h_arch.get("status") != "pass":
+                        arch_regressed = True
+                elif h_arch.get("status") == "fail":
                     arch_regressed = True
-                elif h_arch and not matches_oracle and h_arch.get("status") != "pass":
-                    arch_regressed = True
-            elif h_arch.get("status") == "fail":
-                arch_regressed = True
-            if arch_regressed:
-                regressions.append(
-                    {
-                        "target": target,
-                        "suite": "bun",
-                        "metric": "Bun.Archive mode 0700",
-                        "baseline": b_arch.get("status"),
-                        "head": h_arch.get("status") or "fail",
-                        "delta_pct": None,
-                        "severity": "failure",
-                        "detail": f"diverged from LLVM Bun oracle (cargo={c_arch.get('status')}, head={h_arch.get('status')}, dirMode={h_arch.get('dirMode')}, fileMode={h_arch.get('fileMode')})",
-                    }
-                )
-            if h.get("bun_build_identical") is False:
-                regressions.append(
-                    {
-                        "target": target,
-                        "suite": "bun",
-                        "metric": "bun build output",
-                        "baseline": b.get("bun_build_identical"),
-                        "head": False,
-                        "delta_pct": None,
-                        "severity": "failure",
-                        "detail": "TS bundle output not byte-identical to LLVM build",
-                    }
-                )
-            for field, label in (
-                ("cold_wall_s", "cold build"),
-                ("rust_rebuild_wall_s", "Rust rebuild"),
-                ("relink_wall_s", "relink"),
-                ("stripped_size_bytes", "stripped size"),
-                ("rust_text_size_bytes", "Rust .text size"),
-                ("startup_median_s", "startup (bun -e 0)"),
-                ("bun_build_median_s", "bun build runtime"),
-            ):
-                _check_higher_is_worse(target, "bun", label, b.get(field), h.get(field))
+                if arch_regressed:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "Bun.Archive mode 0700",
+                            "baseline": b_arch.get("status"),
+                            "head": h_arch.get("status") or "fail",
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": f"diverged from LLVM Bun oracle (cargo={c_arch.get('status')}, head={h_arch.get('status')}, dirMode={h_arch.get('dirMode')}, fileMode={h_arch.get('fileMode')})",
+                        }
+                    )
+                if h.get("bun_build_identical") is False:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "bun build output",
+                            "baseline": b.get("bun_build_identical"),
+                            "head": False,
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": "TS bundle output not byte-identical to LLVM build",
+                        }
+                    )
+            if b_ok and h_ok:
+                if int(h.get("fallbacks", 0)) > int(b.get("fallbacks", 0)):
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "LLVM fallbacks",
+                            "baseline": int(b.get("fallbacks", 0)),
+                            "head": int(h.get("fallbacks", 0)),
+                            "delta_pct": None,
+                            "severity": "regression",
+                            "detail": f"Bun Rust fallbacks increased {b.get('fallbacks', 0)} -> {h.get('fallbacks', 0)}",
+                        }
+                    )
+                for field, label in (
+                    ("cold_wall_s", "cold build"),
+                    ("rust_rebuild_wall_s", "Rust rebuild"),
+                    ("relink_wall_s", "relink"),
+                    ("stripped_size_bytes", "stripped size"),
+                    ("rust_text_size_bytes", "Rust .text size"),
+                    ("startup_median_s", "startup (bun -e 0)"),
+                    ("bun_build_median_s", "bun build runtime"),
+                ):
+                    _check_higher_is_worse(target, "bun", label, b.get(field), h.get(field))
 
         # 4. top500
         top = suites.get("top500")
@@ -2626,6 +2781,26 @@ def _cap_markdown_bytes(md: str, max_bytes: int = MAX_MARKDOWN_BYTES) -> str:
     return result
 
 
+def _fmt_md_status(side: dict[str, Any] | None) -> str:
+    if not side:
+        return "-"
+    if side.get("whole_build_fallback"):
+        return "**failed** (whole-build fallback)"
+    st = str(side.get("status") or "unknown")
+    if st == "ok":
+        return "ok"
+    return f"**{escape_md_cell(st)}**"
+
+
+def _fmt_build_wall(side: dict[str, Any] | None, ok: bool) -> str:
+    wall = (side or {}).get("cold_wall_s")
+    if ok:
+        return _fmt_sec(wall)
+    if wall is not None:
+        return f"failed ({_fmt_sec(wall)})"
+    return "failed"
+
+
 def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYTES) -> str:
     """Render a unified Markdown summary for single-target or multi-target merged reports."""
     refs = report.get("refs") or {}
@@ -2639,6 +2814,8 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
     regressions = report.get("regressions")
     if regressions is None:
         regressions = analyze_regressions(report, max_reg)
+    real_regressions = [r for r in regressions if r.get("severity") != "external_failure"]
+    external_failures = [r for r in regressions if r.get("severity") == "external_failure"]
 
     lines: list[str] = [
         "# Forge Benchmark Report",
@@ -2648,22 +2825,41 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
         f"- **Regression threshold:** `{max_reg:.1f}%`",
         f"- **Generated:** `{escape_md_cell(report.get('generated_at', ''), max_len=64)}`",
     ]
-    if regressions:
-        lines.append(f"- **Status:** :warning: **{len(regressions)} regression(s) / failure(s) detected**")
+    if real_regressions:
+        ext_note = f" (+ {len(external_failures)} external/env failure(s))" if external_failures else ""
+        lines.append(f"- **Status:** :warning: **{len(real_regressions)} regression(s) / failure(s) detected**{ext_note}")
+    elif external_failures:
+        lines.append(
+            f"- **Status:** :information_source: **No Forge regressions above threshold** "
+            f"({len(external_failures)} external/env failure(s) where `cargo` also failed)"
+        )
     else:
         lines.append("- **Status:** :white_check_mark: **No regressions above threshold**")
     lines.append("")
 
-    if regressions:
+    if real_regressions:
         lines.append("## Regressions & Failures")
         lines.append("")
         lines.append("| Target | Suite | Metric | Baseline | Head | Delta | Detail |")
         lines.append("|---|---|---|---|---|---:|---|")
-        for r in regressions:
+        for r in real_regressions:
             d_str = f"{r['delta_pct']:+.2f}%" if r.get("delta_pct") is not None else "-"
             lines.append(
                 f"| {fmt_md_code(r.get('target'))} | {fmt_md_code(r.get('suite'))} | {escape_md_cell(r.get('metric'))} | "
                 f"{escape_md_cell(r.get('baseline'))} | {escape_md_cell(r.get('head'))} | {d_str} | "
+                f"{escape_md_cell(r.get('detail') or '')} |"
+            )
+        lines.append("")
+
+    if external_failures:
+        lines.append("## External / Environment Failures (`cargo` also failed)")
+        lines.append("")
+        lines.append("| Target | Suite | Metric | Baseline | Head | Detail |")
+        lines.append("|---|---|---|---|---|---|")
+        for r in external_failures:
+            lines.append(
+                f"| {fmt_md_code(r.get('target'))} | {fmt_md_code(r.get('suite'))} | {escape_md_cell(r.get('metric'))} | "
+                f"{escape_md_cell(r.get('baseline'))} | {escape_md_cell(r.get('head'))} | "
                 f"{escape_md_cell(r.get('detail') or '')} |"
             )
         lines.append("")
@@ -2699,12 +2895,19 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                 lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
                 for r in prog.get("programs", []):
                     c, b, h = r["cargo"], r["baseline"], r["head"]
+                    b_ok = bool(b.get("compiled"))
+                    h_ok = bool(h.get("compiled"))
                     comp_str = f"{_fmt_sec(c.get('compile_wall_s'))} / {_fmt_sec(b.get('compile_wall_s'))} / {_fmt_sec(h.get('compile_wall_s'))}"
                     size_str = f"{format_bytes(c.get('binary_size_bytes'))} / {format_bytes(b.get('binary_size_bytes'))} / {format_bytes(h.get('binary_size_bytes'))}"
+                    rt_delta = (
+                        _fmt_delta(h.get("runtime_median_s"), b.get("runtime_median_s"), max_reg)
+                        if (b_ok and h_ok and b.get("runtime_error") is None and h.get("runtime_error") is None)
+                        else "-"
+                    )
                     lines.append(
                         f"| {fmt_md_code(r.get('name'))} | {escape_md_cell(r.get('status'))} | {_fmt_sec(c.get('runtime_median_s'), 3)} | "
                         f"{_fmt_sec(b.get('runtime_median_s'), 3)} | {_fmt_sec(h.get('runtime_median_s'), 3)} | "
-                        f"{_fmt_delta(h.get('runtime_median_s'), b.get('runtime_median_s'), max_reg)} | "
+                        f"{rt_delta} | "
                         f"{comp_str} | {size_str} |"
                     )
                 lines.append("")
@@ -2725,46 +2928,63 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                 lines.append("")
                 continue
             c, b, h = sd["cargo"], sd["baseline"], sd["head"]
+            c_ok, b_ok, h_ok = _side_build_ok(c), _side_build_ok(b), _side_build_ok(h)
+            ch_ok = c_ok and h_ok
+            bh_ok = b_ok and h_ok
             lines.append(f"| Metric | `cargo` (LLVM) | `forge {base_label}` | `forge {head_label}` | Head vs Cargo | Δ Head vs `{base_label}` |")
             lines.append("|---|---:|---:|---:|---:|---:|")
+            if not (c_ok and b_ok and h_ok):
+                lines.append(
+                    f"| Status | {_fmt_md_status(c)} | {_fmt_md_status(b)} | {_fmt_md_status(h)} | - | - |"
+                )
             lines.append(
-                f"| Cold build (wall) | {_fmt_sec(c.get('cold_wall_s'))} | {_fmt_sec(b.get('cold_wall_s'))} | "
-                f"{_fmt_sec(h.get('cold_wall_s'))} | {_fmt_speedup(c.get('cold_wall_s'), h.get('cold_wall_s'))} | "
-                f"{_fmt_delta(h.get('cold_wall_s'), b.get('cold_wall_s'), max_reg)} |"
+                f"| Cold build (wall) | {_fmt_build_wall(c, c_ok)} | {_fmt_build_wall(b, b_ok)} | "
+                f"{_fmt_build_wall(h, h_ok)} | {_fmt_speedup(c.get('cold_wall_s'), h.get('cold_wall_s')) if ch_ok else '-'} | "
+                f"{_fmt_delta(h.get('cold_wall_s'), b.get('cold_wall_s'), max_reg) if bh_ok else '-'} |"
             )
             lines.append(
                 f"| Warm rebuild (wall) | {_fmt_sec(c.get('warm_wall_s'))} | {_fmt_sec(b.get('warm_wall_s'))} | "
-                f"{_fmt_sec(h.get('warm_wall_s'))} | {_fmt_speedup(c.get('warm_wall_s'), h.get('warm_wall_s'))} | "
-                f"{_fmt_delta(h.get('warm_wall_s'), b.get('warm_wall_s'), max_reg)} |"
+                f"{_fmt_sec(h.get('warm_wall_s'))} | {_fmt_speedup(c.get('warm_wall_s'), h.get('warm_wall_s')) if ch_ok else '-'} | "
+                f"{_fmt_delta(h.get('warm_wall_s'), b.get('warm_wall_s'), max_reg) if bh_ok else '-'} |"
             )
             lines.append(
                 f"| No-op rebuild (wall) | {_fmt_sec(c.get('noop_wall_s'))} | {_fmt_sec(b.get('noop_wall_s'))} | "
-                f"{_fmt_sec(h.get('noop_wall_s'))} | {_fmt_speedup(c.get('noop_wall_s'), h.get('noop_wall_s'))} | "
-                f"{_fmt_delta(h.get('noop_wall_s'), b.get('noop_wall_s'), max_reg)} |"
+                f"{_fmt_sec(h.get('noop_wall_s'))} | {_fmt_speedup(c.get('noop_wall_s'), h.get('noop_wall_s')) if ch_ok else '-'} | "
+                f"{_fmt_delta(h.get('noop_wall_s'), b.get('noop_wall_s'), max_reg) if bh_ok else '-'} |"
             )
             lines.append(
                 f"| Binary size | {format_bytes(c.get('binary_size_bytes'))} | {format_bytes(b.get('binary_size_bytes'))} | "
-                f"{format_bytes(h.get('binary_size_bytes'))} | {_fmt_delta(h.get('binary_size_bytes'), c.get('binary_size_bytes'), 9999)} | "
-                f"{_fmt_delta(h.get('binary_size_bytes'), b.get('binary_size_bytes'), max_reg)} |"
+                f"{format_bytes(h.get('binary_size_bytes'))} | {_fmt_delta(h.get('binary_size_bytes'), c.get('binary_size_bytes'), 9999) if ch_ok else '-'} | "
+                f"{_fmt_delta(h.get('binary_size_bytes'), b.get('binary_size_bytes'), max_reg) if bh_ok else '-'} |"
             )
             if any(x.get("stripped_size_bytes") is not None for x in (c, b, h)):
                 lines.append(
                     f"| Stripped size | {format_bytes(c.get('stripped_size_bytes'))} | {format_bytes(b.get('stripped_size_bytes'))} | "
-                    f"{format_bytes(h.get('stripped_size_bytes'))} | {_fmt_delta(h.get('stripped_size_bytes'), c.get('stripped_size_bytes'), 9999)} | "
-                    f"{_fmt_delta(h.get('stripped_size_bytes'), b.get('stripped_size_bytes'), max_reg)} |"
+                    f"{format_bytes(h.get('stripped_size_bytes'))} | {_fmt_delta(h.get('stripped_size_bytes'), c.get('stripped_size_bytes'), 9999) if ch_ok else '-'} | "
+                    f"{_fmt_delta(h.get('stripped_size_bytes'), b.get('stripped_size_bytes'), max_reg) if bh_ok else '-'} |"
                 )
             if any(x.get("runtime_median_s") is not None for x in (c, b, h)):
                 lines.append(
                     f"| Runtime (median) | {_fmt_sec(c.get('runtime_median_s'), 3)} | {_fmt_sec(b.get('runtime_median_s'), 3)} | "
-                    f"{_fmt_sec(h.get('runtime_median_s'), 3)} | {_fmt_speedup(c.get('runtime_median_s'), h.get('runtime_median_s'))} | "
-                    f"{_fmt_delta(h.get('runtime_median_s'), b.get('runtime_median_s'), max_reg)} |"
+                    f"{_fmt_sec(h.get('runtime_median_s'), 3)} | {_fmt_speedup(c.get('runtime_median_s'), h.get('runtime_median_s')) if ch_ok else '-'} | "
+                    f"{_fmt_delta(h.get('runtime_median_s'), b.get('runtime_median_s'), max_reg) if bh_ok else '-'} |"
                 )
+            fb_delta = f"{int(h.get('fallbacks', 0)) - int(b.get('fallbacks', 0)):+d}" if bh_ok else "-"
             lines.append(
-                f"| LLVM fallbacks | 0 | {b.get('fallbacks', 0)} | {h.get('fallbacks', 0)} | - | {int(h.get('fallbacks', 0)) - int(b.get('fallbacks', 0)):+d} |"
+                f"| LLVM fallbacks | 0 | {b.get('fallbacks', 0)} | {h.get('fallbacks', 0)} | - | {fb_delta} |"
             )
             if sd.get("identical_stdout") is not None:
                 lines.append(f"| Identical stdout | - | - | {'yes' if sd['identical_stdout'] else '**NO**'} | - | - |")
             lines.append("")
+            if not (c_ok and b_ok and h_ok):
+                for s_label, s_obj, s_ok in (
+                    ("`cargo`", c, c_ok),
+                    (f"`forge {base_label}`", b, b_ok),
+                    (f"`forge {head_label}`", h, h_ok),
+                ):
+                    if not s_ok and s_obj.get("error"):
+                        lines.append(f"- **{s_label} failed:** {escape_md_cell(s_obj.get('error'))}")
+                lines.append("")
 
         # 3. bun
         bun = suites.get("bun")
@@ -2779,47 +2999,66 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                 lines.append("")
             else:
                 c, b, h = bun["cargo"], bun["baseline"], bun["head"]
+                c_ok, b_ok, h_ok = _side_build_ok(c), _side_build_ok(b), _side_build_ok(h)
+                bh_ok = b_ok and h_ok
                 lines.append(f"| Metric | LLVM no-LTO | `forge {base_label}` | `forge {head_label}` | Δ Head vs `{base_label}` |")
                 lines.append("|---|---:|---:|---:|---:|")
+                if not (c_ok and b_ok and h_ok):
+                    lines.append(
+                        f"| Status | {_fmt_md_status(c)} | {_fmt_md_status(b)} | {_fmt_md_status(h)} | - |"
+                    )
                 lines.append(
-                    f"| Full cold build | {_fmt_sec(c.get('cold_wall_s'))} | {_fmt_sec(b.get('cold_wall_s'))} | "
-                    f"{_fmt_sec(h.get('cold_wall_s'))} | {_fmt_delta(h.get('cold_wall_s'), b.get('cold_wall_s'), max_reg)} |"
+                    f"| Full cold build | {_fmt_build_wall(c, c_ok)} | {_fmt_build_wall(b, b_ok)} | "
+                    f"{_fmt_build_wall(h, h_ok)} | {_fmt_delta(h.get('cold_wall_s'), b.get('cold_wall_s'), max_reg) if bh_ok else '-'} |"
                 )
                 lines.append(
                     f"| Rust-only rebuild | {_fmt_sec(c.get('rust_rebuild_wall_s'))} | {_fmt_sec(b.get('rust_rebuild_wall_s'))} | "
-                    f"{_fmt_sec(h.get('rust_rebuild_wall_s'))} | {_fmt_delta(h.get('rust_rebuild_wall_s'), b.get('rust_rebuild_wall_s'), max_reg)} |"
+                    f"{_fmt_sec(h.get('rust_rebuild_wall_s'))} | {_fmt_delta(h.get('rust_rebuild_wall_s'), b.get('rust_rebuild_wall_s'), max_reg) if bh_ok else '-'} |"
                 )
                 lines.append(
                     f"| Relink | {_fmt_sec(c.get('relink_wall_s'))} | {_fmt_sec(b.get('relink_wall_s'))} | "
-                    f"{_fmt_sec(h.get('relink_wall_s'))} | {_fmt_delta(h.get('relink_wall_s'), b.get('relink_wall_s'), max_reg)} |"
+                    f"{_fmt_sec(h.get('relink_wall_s'))} | {_fmt_delta(h.get('relink_wall_s'), b.get('relink_wall_s'), max_reg) if bh_ok else '-'} |"
                 )
                 lines.append(
                     f"| Stripped binary size | {format_bytes(c.get('stripped_size_bytes'))} | {format_bytes(b.get('stripped_size_bytes'))} | "
-                    f"{format_bytes(h.get('stripped_size_bytes'))} | {_fmt_delta(h.get('stripped_size_bytes'), b.get('stripped_size_bytes'), max_reg)} |"
+                    f"{format_bytes(h.get('stripped_size_bytes'))} | {_fmt_delta(h.get('stripped_size_bytes'), b.get('stripped_size_bytes'), max_reg) if bh_ok else '-'} |"
                 )
                 lines.append(
                     f"| Rust `.text` size | {format_bytes(c.get('rust_text_size_bytes'))} | {format_bytes(b.get('rust_text_size_bytes'))} | "
-                    f"{format_bytes(h.get('rust_text_size_bytes'))} | {_fmt_delta(h.get('rust_text_size_bytes'), b.get('rust_text_size_bytes'), max_reg)} |"
+                    f"{format_bytes(h.get('rust_text_size_bytes'))} | {_fmt_delta(h.get('rust_text_size_bytes'), b.get('rust_text_size_bytes'), max_reg) if bh_ok else '-'} |"
                 )
+                bun_fb_delta = f"{int(h.get('fallbacks', 0)) - int(b.get('fallbacks', 0)):+d}" if bh_ok else "-"
                 lines.append(
-                    f"| LLVM fallbacks | 0 | {b.get('fallbacks', 0)} | {h.get('fallbacks', 0)} | {int(h.get('fallbacks', 0)) - int(b.get('fallbacks', 0)):+d} |"
+                    f"| LLVM fallbacks | 0 | {b.get('fallbacks', 0)} | {h.get('fallbacks', 0)} | {bun_fb_delta} |"
                 )
                 lines.append(
                     f"| Startup (`bun -e 0`) | {_fmt_sec(c.get('startup_median_s'), 4)} | {_fmt_sec(b.get('startup_median_s'), 4)} | "
-                    f"{_fmt_sec(h.get('startup_median_s'), 4)} | {_fmt_delta(h.get('startup_median_s'), b.get('startup_median_s'), max_reg)} |"
+                    f"{_fmt_sec(h.get('startup_median_s'), 4)} | {_fmt_delta(h.get('startup_median_s'), b.get('startup_median_s'), max_reg) if bh_ok else '-'} |"
                 )
                 lines.append(
                     f"| `bun build` runtime | {_fmt_sec(c.get('bun_build_median_s'), 4)} | {_fmt_sec(b.get('bun_build_median_s'), 4)} | "
-                    f"{_fmt_sec(h.get('bun_build_median_s'), 4)} | {_fmt_delta(h.get('bun_build_median_s'), b.get('bun_build_median_s'), max_reg)} |"
+                    f"{_fmt_sec(h.get('bun_build_median_s'), 4)} | {_fmt_delta(h.get('bun_build_median_s'), b.get('bun_build_median_s'), max_reg) if bh_ok else '-'} |"
                 )
+                c_ident = "yes" if c_ok else "-"
+                b_ident = escape_md_cell(b.get("bun_build_identical")) if b.get("bun_build_identical") is not None else "-"
+                h_ident = escape_md_cell(h.get("bun_build_identical")) if h.get("bun_build_identical") is not None else "-"
                 lines.append(
-                    f"| Bundle byte-identical | yes | {escape_md_cell(b.get('bun_build_identical'))} | {escape_md_cell(h.get('bun_build_identical'))} | - |"
+                    f"| Bundle byte-identical | {c_ident} | {b_ident} | {h_ident} | - |"
                 )
                 b_arch = escape_md_cell((b.get("archive_mode_0700") or {}).get("status", "-"))
                 h_arch = escape_md_cell((h.get("archive_mode_0700") or {}).get("status", "-"))
                 c_arch = escape_md_cell((c.get("archive_mode_0700") or {}).get("status", "-"))
                 lines.append(f"| `Bun.Archive` mode `0700` | {c_arch} | {b_arch} | {h_arch} | - |")
                 lines.append("")
+                if not (c_ok and b_ok and h_ok):
+                    for s_label, s_obj, s_ok in (
+                        ("LLVM no-LTO", c, c_ok),
+                        (f"`forge {base_label}`", b, b_ok),
+                        (f"`forge {head_label}`", h, h_ok),
+                    ):
+                        if not s_ok and s_obj.get("error"):
+                            lines.append(f"- **{s_label} failed:** {escape_md_cell(s_obj.get('error'))}")
+                    lines.append("")
 
         # 4. top500
         top = suites.get("top500")
@@ -2949,7 +3188,7 @@ def main(argv: list[str] | None = None) -> int:
             out_m.parent.mkdir(parents=True, exist_ok=True)
             out_m.write_text(md, encoding="utf-8")
         print(md)
-        if args.fail_on_regression and combined.get("regressions"):
+        if args.fail_on_regression and _has_blocking_regressions(combined.get("regressions")):
             return 2
         return 0
 
@@ -3107,7 +3346,12 @@ def main(argv: list[str] | None = None) -> int:
 
         if "freya" in suites:
             def _run_freya() -> dict[str, Any]:
-                f_dir, f_err = clone_or_use_repo(FREYA_REPO_URL, args.freya_dir or None, work_dir / "freya-origin")
+                f_dir, f_err = clone_or_use_repo(
+                    FREYA_REPO_URL,
+                    args.freya_dir or None,
+                    work_dir / "freya-origin",
+                    recurse_submodules=True,
+                )
                 if not f_dir:
                     return {"status": "skipped", "reason": f_err}
                 skia_env = prepare_skia_env(work_dir, args.skia_tarball or None)
@@ -3212,7 +3456,7 @@ def main(argv: list[str] | None = None) -> int:
             out_m.parent.mkdir(parents=True, exist_ok=True)
             out_m.write_text(md, encoding="utf-8")
         print(md)
-        if args.fail_on_regression and report["regressions"]:
+        if args.fail_on_regression and _has_blocking_regressions(report["regressions"]):
             return 2
         return 0
     finally:
