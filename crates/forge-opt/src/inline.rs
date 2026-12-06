@@ -1210,12 +1210,22 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             && predicate_path.is_none()
             && costly_to_duplicate(&body, decls, before_inline.is_some_and(|before| before <= cost / 2));
         let specializes = if refine_large_inlining && cost > specialize_above { specializes(&body) } else { Specializes::default() };
-        let is_cold_callee = |g: FuncId| {
-            let gd = decls.func(g);
-            gd.cold || gd.noreturn || done.get(g.index()).and_then(|d| d.get()).is_some_and(|d| d.cold_return)
+        let cold_return = if decls.ptr_32 && level >= OptLevel::O3 {
+            let is_cold_callee = |g: FuncId| {
+                let gd = decls.func(g);
+                gd.cold || gd.noreturn || done.get(g.index()).and_then(|d| d.get()).is_some_and(|d| d.cold_return)
+            };
+            decls.func(fid).cold || returns_through_cold_with(&body, decls, &is_cold_callee)
+        } else {
+            false
         };
-        let cold_return = decls.func(fid).cold || returns_through_cold_with(&body, decls, &is_cold_callee);
-        let error_path = info.benefit && cost > BENEFIT_COST && cold_return;
+        let error_path = info.benefit
+            && cost > BENEFIT_COST
+            && if decls.ptr_32 && level >= OptLevel::O3 {
+                cold_return
+            } else {
+                returns_through_cold(&body, decls)
+            };
         let _ = done[fid.index()].set(Done {
             body,
             cost,
@@ -7502,5 +7512,40 @@ block3:
         verify_module(&opt_l).unwrap();
         assert!(calls(&opt_l, "nonloop_0", "skip_ws"), "ptr32 O3 non-loop caller not called from loops must not inline 16-site looping helper:\n{opt_l}");
         assert!(!calls(&opt_l, "hot_loop", "skip_ws"), "ptr32 O3 loop caller must still inline looping helper:\n{opt_l}");
+    }
+
+    #[test]
+    fn native_o3_does_not_inherit_ptr32_transitive_cold_return() {
+        let body = chain("v", "x", "y", 65);
+        let src = format!(
+            "decl @cold_imp(i64) -> i64 import cold nounwind\n\
+             func @g(i64) -> i64 local noinline {{\n\
+             block0(x: i64):\n\
+               r = call @cold_imp(x)\n\
+               return r\n\
+             }}\n\
+             func @f(i64, i64) -> i64 local inlinehint {{\n\
+             block0(x: i64, y: i64):\n\
+             {body}  r = call @g(v65)\n\
+               return r\n\
+             }}\n\
+             func @h1(i64, i64) -> i64 export {{\n\
+             block0(x: i64, y: i64):\n\
+               r = call @f(x, y)\n\
+               return r\n\
+             }}\n\
+             func @h2(i64, i64) -> i64 export {{\n\
+             block0(x: i64, y: i64):\n\
+               r = call @f(y, x)\n\
+               return r\n\
+             }}\n"
+        );
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        optimize_module_staged(&mut opt, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+        verify_module(&opt).unwrap();
+        assert!(!calls(&opt, "h1", "f"), "64-bit O3 must not inherit ptr32 transitive cold_return:\n{opt}");
+        assert!(!calls(&opt, "h2", "f"), "64-bit O3 must not inherit ptr32 transitive cold_return:\n{opt}");
     }
 }
