@@ -232,6 +232,9 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
                         }
                     }
                 }
+                InstData::LifetimeStart { .. } | InstData::LifetimeEnd { .. } => {
+                    facts.retain(|fa| !alias.marker_clobbers(f, i, &fa.dst) && !alias.marker_clobbers(f, i, &fa.src_loc));
+                }
                 ref d if d.is_call() => {
                     if cx.attrs.is_some() {
                         facts.retain(|fa| !alias.call_may_write(f, cx, i, &fa.dst) && !alias.call_may_write(f, cx, i, &fa.src_loc));
@@ -277,6 +280,7 @@ fn source_kept(
             InstData::MemOp { args: [d, _, n], .. } => {
                 slot_of(f, d) != Some(slot) && alias.may_alias(&loc(f, d, 0, const_len(f, n).unwrap_or(u64::MAX)), src)
             }
+            InstData::LifetimeStart { .. } | InstData::LifetimeEnd { .. } => alias.marker_clobbers(f, i, src),
             ref d if d.is_call() => {
                 if cx.attrs.is_some() {
                     alias.call_may_write(f, cx, i, src)

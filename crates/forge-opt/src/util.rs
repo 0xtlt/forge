@@ -1220,16 +1220,17 @@ pub fn strip_lifetime_markers(f: &mut Function) -> bool {
 
 /// Removes the markers of slots that no `stack_addr` names any more.
 pub fn drop_dead_lifetime_markers(f: &mut Function) -> bool {
-    let mut has_marker = false;
+    // Markers name slots: without slots, or without markers, there is nothing to allocate or rewrite.
+    if f.slots.is_empty() || !f.layout_insts().any(|(_, i)| f.inst(i).is_lifetime_marker()) {
+        return false;
+    }
     let mut addressed = vec![false; f.slots.len()];
     for (_, i) in f.layout_insts() {
-        match *f.inst(i) {
-            InstData::StackAddr { slot, .. } => addressed[slot.index()] = true,
-            InstData::LifetimeStart { .. } | InstData::LifetimeEnd { .. } => has_marker = true,
-            _ => {}
+        if let InstData::StackAddr { slot, .. } = *f.inst(i) {
+            addressed[slot.index()] = true;
         }
     }
-    has_marker && drop_lifetime_markers(f, |s| !addressed[s.index()])
+    drop_lifetime_markers(f, |s| !addressed[s.index()])
 }
 
 /// Conservative loop test: false only if every edge goes forward in layout

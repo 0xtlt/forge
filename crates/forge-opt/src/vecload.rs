@@ -292,7 +292,8 @@ fn find_halves(f: &Function, b: Block, k: usize) -> Option<(Value, i32, MemFlags
         let pos_l = insts[start..k].iter().position(|&i| i == il)?;
         let pos_h = insts[start..k].iter().position(|&i| i == ih)?;
         let first = start + pos_l.min(pos_h);
-        if insts[first..k].iter().any(|&i| f.inst(i).writes_memory()) {
+        // The wide load reads later than the halves did: a lifetime marker in between may end their slot.
+        if insts[first..k].iter().any(|&i| f.inst(i).writes_memory() || f.inst(i).is_lifetime_marker()) {
             return None;
         }
         return Some((pl, ol, fl.common(fh).widened()));

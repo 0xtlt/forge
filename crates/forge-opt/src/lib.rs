@@ -1402,3 +1402,6 @@ mod tests_unwind;
 
 #[cfg(test)]
 mod tests_devirt;
+
+#[cfg(test)]
+mod tests_lifetime;

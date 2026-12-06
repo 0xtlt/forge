@@ -393,12 +393,17 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
 
 /// Is `b` a forwarding block: only `jump c(args)` with `c != b`, and its
 /// params are used nowhere else?
+/// `b` holds its terminator and nothing else but lifetime ends: those stay valid when copied to a predecessor that only jumps here.
+fn ends_then_terminator(f: &Function, b: Block) -> bool {
+    f.block_insts(b).split_last().is_some_and(|(_, body)| body.iter().all(|&i| matches!(f.insts[i.index()], InstData::LifetimeEnd { .. })))
+}
+
 fn forward_target(f: &Function, b: Block, uses: &mut Vec<u32>, has_uses: &mut bool) -> Option<BlockCall> {
     let insts = f.block_insts(b);
-    if insts.len() != 1 {
+    if !ends_then_terminator(f, b) {
         return None;
     }
-    match f.insts[insts[0].index()] {
+    match f.insts[insts[insts.len() - 1].index()] {
         InstData::Jump { dest } if dest.block != b => {
             let args = f.list(dest.args);
             if f.block_params(b).is_empty() {
@@ -473,7 +478,7 @@ fn reachable_predecessor_counts(f: &mut Function, entry: Block, npreds: &mut Vec
             match *f.inst(t) {
                 InstData::Jump { dest } => {
                     has_jump = true;
-                    has_forwarder |= insts.len() == 1;
+                    has_forwarder |= insts.len() == 1 || ends_then_terminator(f, b);
                     edge_to!(dest.block);
                 }
                 InstData::Brif { then_dest, else_dest, .. } => {
@@ -492,7 +497,7 @@ fn reachable_predecessor_counts(f: &mut Function, entry: Block, npreds: &mut Vec
                     edge_to!(sw.default.block);
                 }
                 InstData::Return { .. } | InstData::Trap { .. } => {
-                    has_single_exit |= insts.len() == 1;
+                    has_single_exit |= insts.len() == 1 || ends_then_terminator(f, b);
                 }
                 _ => {}
             }
@@ -536,12 +541,19 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
                     let mut hops = 0;
                     loop {
                         let bc = edge(f, t, e);
-                        if bc.block == entry || bc.block == p || hops > 8 || f.blocks[bc.block.index()].insts.len() != 1 {
+                        let ends = f.blocks[bc.block.index()].insts.len().wrapping_sub(1);
+                        if bc.block == entry || bc.block == p || hops > 8 || (ends != 0 && !matches!(f.insts[t.index()], InstData::Jump { .. })) {
                             break;
                         }
                         let Some(fwd) = forward_target(f, bc.block, &mut sc.uses, &mut has_uses) else { break };
                         if fwd.block == bc.block || fwd.block == entry {
                             break;
+                        }
+                        for k in 0..ends {
+                            let InstData::LifetimeEnd { slot } = f.insts[f.blocks[bc.block.index()].insts[k].index()] else { unreachable!() };
+                            let i = f.make_inst(InstData::LifetimeEnd { slot }, &[]);
+                            let at = f.blocks[p.index()].insts.len() - 1;
+                            f.blocks[p.index()].insts.insert(at, i);
                         }
                         hops += 1;
                         args_buf.clear();
@@ -560,8 +572,9 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
                 && let InstData::Jump { dest } = f.insts[t.index()]
             {
                 let d = dest.block;
-                if d != p && sc.npreds[d.index()] > 1 && f.block_insts(d).len() == 1 {
-                    let di = f.block_insts(d)[0];
+                // Lifetime ends right before an exit change nothing: the copy leaves them out.
+                if d != p && sc.npreds[d.index()] > 1 && ends_then_terminator(f, d) {
+                    let di = *f.block_insts(d).last().unwrap();
                     match f.insts[di.index()] {
                         InstData::Return { args } => {
                             // With stack slots a return can expand to several frame
@@ -1403,5 +1416,114 @@ block3:
             let args = [Val::i32(p0), Val::i32(n0)];
             check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
         }
+    }
+
+    fn simplified(src: &str) -> Module {
+        let mut m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let decls = m.decls.clone();
+        let cx = PassCtx { decls: &decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
+        m
+    }
+
+    fn ends_of(f: &Function, b: Block, slot: usize) -> usize {
+        f.block_insts(b).iter().filter(|&&i| matches!(f.inst(i), InstData::LifetimeEnd { slot: s } if s.index() == slot)).count()
+    }
+
+    #[test]
+    fn lifetime_end_trampolines_are_bypassed_from_jumps_only() {
+        let m = simplified(
+            r#"
+decl @use(ptr) import
+func @f(i64) export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(c: i64):
+  lifetime_start ss0
+  a = stack_addr ss0
+  call @use(a)
+  brif c, block1, block3
+block1:
+  lifetime_start ss1
+  b = stack_addr ss1
+  call @use(b)
+  jump block3
+block3:
+  lifetime_end ss1
+  jump block4
+block4:
+  call @use(a)
+  lifetime_end ss0
+  return
+}
+"#,
+        );
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let (b1, b3) = (f.layout[1], f.layout[2]);
+        // The jump took the trampoline's end along; the branch edge still goes through it.
+        assert_eq!(ends_of(f, b1, 1), 1, "{m}");
+        assert!(matches!(f.terminator(b1).map(|t| f.inst(t)), Some(&InstData::Jump { dest }) if dest.block != b3), "{m}");
+        assert_eq!(ends_of(f, b3, 1), 1, "{m}");
+    }
+
+    #[test]
+    fn exits_behind_lifetime_ends_are_duplicated_without_them() {
+        let m = simplified(
+            r#"
+decl @use(ptr) import
+func @f(i64) export {
+  ss0 = slot 8 align 8
+block0(c: i64):
+  lifetime_start ss0
+  a = stack_addr ss0
+  call @use(a)
+  brif c, block1, block2
+block1:
+  call @use(a)
+  jump block2
+block2:
+  lifetime_end ss0
+  return
+}
+"#,
+        );
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let b1 = f.layout[1];
+        assert!(matches!(f.terminator(b1).map(|t| f.inst(t)), Some(InstData::Return { .. })), "{m}");
+        assert_eq!(ends_of(f, b1, 0), 0, "{m}");
+    }
+
+    #[test]
+    fn lifetime_end_trampoline_behind_a_branch_stays() {
+        let src = r#"
+decl @use(ptr) import
+func @f(i64) export {
+  ss0 = slot 8 align 8
+block0(c: i64):
+  lifetime_start ss0
+  a = stack_addr ss0
+  call @use(a)
+  brif c, block1, block2
+block1:
+  lifetime_end ss0
+  jump block2
+block2:
+  call @use(a)
+  return
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let decls = m.decls.clone();
+        let cx = PassCtx { decls: &decls, level: crate::OptLevel::O2, attrs: None };
+        run(m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        // Ending ss0 before the branch would end it on the edge that still uses it.
+        assert_eq!(ends_of(f, f.layout[0], 0), 0, "{m}");
+        assert_eq!(f.layout.iter().map(|&b| ends_of(f, b, 0)).sum::<usize>(), 1, "{m}");
     }
 }
