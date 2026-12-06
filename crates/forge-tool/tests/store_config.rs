@@ -237,6 +237,7 @@ fn untrusted_forge_home_config_is_refused_with_warning() {
     let repo = tmp.path().join("repo");
     let evil_store = tmp.path().join("evil-store");
     fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
     fs::create_dir_all(&repo).unwrap();
     let cfg = home.join("config.toml");
     let content = format!("[store]\npath = \"{}\"\n", evil_store.display());
@@ -255,6 +256,45 @@ fn untrusted_forge_home_config_is_refused_with_warning() {
         let set = run_forge(&home, &repo, &["store", "config", "set", tmp.path().join("good").to_str().unwrap()], &[]);
         assert_eq!(set.status.code(), Some(1), "{}", combined(&set));
     }
+
+    // Hardlinked config.toml (nlink != 1) is refused even when mode is 0600.
+    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+    let hardlink = tmp.path().join("hardlink.toml");
+    fs::hard_link(&cfg, &hardlink).unwrap();
+    let out = run_forge(&home, &repo, &["store", "path"], &[]);
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), home.join("store").to_str().unwrap());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("warning:") && stderr.contains("hard links"), "{stderr}");
+    let set = run_forge(&home, &repo, &["store", "config", "set", tmp.path().join("good").to_str().unwrap()], &[]);
+    assert_eq!(set.status.code(), Some(1), "{}", combined(&set));
+    fs::remove_file(&hardlink).unwrap();
+
+    // World-writable $FORGE_HOME directory (0777) is refused even when config.toml is 0600.
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o777)).unwrap();
+    let out = run_forge(&home, &repo, &["store", "path"], &[]);
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), home.join("store").to_str().unwrap());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("warning:") && stderr.contains("group- or world-writable"), "{stderr}");
+    let set = run_forge(&home, &repo, &["store", "config", "set", tmp.path().join("good").to_str().unwrap()], &[]);
+    assert_eq!(set.status.code(), Some(1), "{}", combined(&set));
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Relative FORGE_HOME=.forge ignores repo-local ./.forge/config.toml even when 0600 in 0700.
+    let rel_dir = repo.join(".forge");
+    fs::create_dir_all(&rel_dir).unwrap();
+    fs::set_permissions(&rel_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let rel_cfg = rel_dir.join("config.toml");
+    fs::write(&rel_cfg, &content).unwrap();
+    fs::set_permissions(&rel_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+    let out = run_forge(Path::new(".forge"), &repo, &["store", "path"], &[]);
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), ".forge/store");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("warning:") && stderr.contains("must be an absolute path"), "{stderr}");
+    let set = run_forge(Path::new(".forge"), &repo, &["store", "config", "set", tmp.path().join("good").to_str().unwrap()], &[]);
+    assert_eq!(set.status.code(), Some(1), "{}", combined(&set));
 
     // Symlinked config.toml pointing at a 0600 file is also refused.
     let target = tmp.path().join("target.toml");
@@ -383,4 +423,71 @@ fn build_passes_configured_project_store_and_ignores_repo_dot_forge() {
     );
 
     assert!(!evil_store.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn exdev_session_note_printed_once_by_front_and_suppressed_by_quiet() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("exdev-front");
+    let home = tmp.path().join("forge-home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let fake_rustc = tmp.path().join("fake-rustc");
+    let fake_cargo = tmp.path().join("fake-cargo");
+    fs::write(
+        &fake_rustc,
+        "#!/bin/sh\nprintf 'rustc 1.102.0-nightly (deadbeef)\\ncommit-hash: deadbeef\\nhost: aarch64-apple-darwin\\nrelease: 1.102.0-nightly\\n'\n",
+    )
+    .unwrap();
+    // Simulate two parallel wrapper processes hitting EXDEV and appending to
+    // $__FORGE_SESSION while emitting nothing on stderr.
+    fs::write(
+        &fake_cargo,
+        "#!/bin/sh\nif [ \"$1\" = \"-vV\" ]; then echo 'cargo 1.102.0-nightly (deadbeef)'; exit 0; fi\n\
+         printf 'QUIET_ENV=%s\\n' \"${__FORGE_QUIET:-unset}\"\n\
+         if [ -n \"$__FORGE_SESSION\" ] && [ -z \"$SIMULATE_NOOP\" ]; then\n\
+           printf 'exdev\\t%s\\n' \"$__FORGE_STORE\" >> \"$__FORGE_SESSION\"\n\
+           printf 'exdev\\t%s\\n' \"$__FORGE_STORE\" >> \"$__FORGE_SESSION\"\n\
+         fi\n",
+    )
+    .unwrap();
+    for script in [&fake_rustc, &fake_cargo] {
+        fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let env = [
+        ("FORGE_RUSTC", fake_rustc.to_str().unwrap()),
+        ("FORGE_CARGO", fake_cargo.to_str().unwrap()),
+    ];
+
+    // Front-end prints the exdev hint exactly once on stderr.
+    let build = run_forge(&home, &repo, &["build", "--llvm"], &env);
+    assert!(build.status.success(), "{}", combined(&build));
+    assert!(String::from_utf8_lossy(&build.stdout).contains("QUIET_ENV=unset"));
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    assert_eq!(stderr.matches("different filesystems; reflinks disabled").count(), 1, "{stderr}");
+    assert!(stderr.contains(&home.join("store").display().to_string()), "{stderr}");
+    assert!(stderr.contains("forge store config set --project"), "{stderr}");
+
+    // `-q` and `--quiet` suppress the note completely (without setting __FORGE_QUIET).
+    for flag in ["-q", "--quiet"] {
+        let quiet = run_forge(&home, &repo, &["build", flag, "--llvm"], &env);
+        assert!(quiet.status.success(), "{}", combined(&quiet));
+        assert!(String::from_utf8_lossy(&quiet.stdout).contains("QUIET_ENV=unset"));
+        let stderr = String::from_utf8_lossy(&quiet.stderr);
+        assert!(!stderr.contains("different filesystems"), "{flag}: {stderr}");
+    }
+
+    // No-op build (no exdev logged in session) emits no note.
+    let noop_env = [
+        ("FORGE_RUSTC", fake_rustc.to_str().unwrap()),
+        ("FORGE_CARGO", fake_cargo.to_str().unwrap()),
+        ("SIMULATE_NOOP", "1"),
+    ];
+    let noop = run_forge(&home, &repo, &["build", "--llvm"], &noop_env);
+    assert!(noop.status.success(), "{}", combined(&noop));
+    assert!(!String::from_utf8_lossy(&noop.stderr).contains("different filesystems"));
 }

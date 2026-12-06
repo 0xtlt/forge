@@ -1849,6 +1849,16 @@ fn fallback_warning(krate: &str, reason: &str, earlier: bool) -> String {
     }
 }
 
+fn exdev_note(text: &str) -> Option<String> {
+    let store = text
+        .lines()
+        .find_map(|line| line.strip_prefix("exdev\t"))
+        .filter(|s| !s.is_empty())?;
+    Some(format!(
+        "forge: note: store ({store}) and target are on different filesystems; reflinks disabled — move store with 'forge store config set --project <path>'"
+    ))
+}
+
 fn summarize(text: &str) -> Option<String> {
     let (mut hits, mut hit_bytes, mut hit_ms, mut misses, mut stored, mut copied) = (0u64, 0u64, 0u64, 0u64, 0u64, false);
     let (mut native_hits, mut native_misses) = (0u64, 0u64);
@@ -2628,11 +2638,6 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             if parsed.no_store {
                 cmd.env("__FORGE_NO_STORE", "1");
             }
-            if parsed.quiet {
-                cmd.env("__FORGE_QUIET", "1");
-            } else {
-                cmd.env_remove("__FORGE_QUIET");
-            }
         }
         Err(e) => note(&format!("cannot find my own path ({e}): building without the store or the Forge backend")),
     }
@@ -2749,6 +2754,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         && let Some(s) = summarize(&log)
     {
         eprintln!("{s}");
+    }
+    if !parsed.quiet
+        && let Some(note) = exdev_note(&log)
+    {
+        eprintln!("{note}");
     }
     if let Some(path) = session {
         let _ = fs::remove_file(path);
@@ -2876,6 +2886,14 @@ fn store_config_cmd(args: &[String]) -> i32 {
             if store_arg.trim().is_empty() || project_dir.is_some_and(|d| d.trim().is_empty()) {
                 store_config_usage(true);
                 return 2;
+            }
+            if !home.is_absolute() {
+                eprintln!(
+                    "forge: cannot update {}: FORGE_HOME ({}) must be an absolute path",
+                    cfg_file.display(),
+                    home.display()
+                );
+                return 1;
             }
             let mut cfg = match store::load_trusted_config_strict(&home) {
                 Ok(Some((_, cfg))) => cfg,
@@ -4268,5 +4286,22 @@ mod tests {
             fs::canonicalize(&caller).unwrap()
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exdev_note_parses_session_log_once_and_does_not_affect_summary() {
+        assert_eq!(exdev_note(""), None);
+        assert_eq!(exdev_note("hit\tfoo\t1024\t10\tcloned\n"), None);
+        assert_eq!(exdev_note("exdev\t\n"), None);
+
+        let log = "miss\ta\t0\t5\tstored\nexdev\t/mnt/ssd/forge-store\nexdev\t/mnt/ssd/forge-store\nhit\tb\t2048\t20\tcopy\n";
+        let note = exdev_note(log).expect("expected exdev note");
+        assert_eq!(
+            note,
+            "forge: note: store (/mnt/ssd/forge-store) and target are on different filesystems; reflinks disabled — move store with 'forge store config set --project <path>'"
+        );
+        let summary = summarize(log).expect("expected summary");
+        assert!(summary.contains("1 unit from the store"), "{summary}");
+        assert!(summary.contains("1 compiled (1 added to the store)"), "{summary}");
     }
 }
