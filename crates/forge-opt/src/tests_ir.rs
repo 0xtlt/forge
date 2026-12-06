@@ -4054,6 +4054,211 @@ block2:
 }
 
 #[test]
+fn heap_clone_does_not_merge_null_constant_param() {
+    // Option<Box<[u8]>> / Option<Vec<u8>> niche: the None edge passes 0 (null)
+    // and the Some edge passes __rust_alloc + memcpy. A later `brif` tests the
+    // niche discriminant; replacing the param with the non-null `src` would
+    // make the None path branch into Some.
+    use forge_interp::Val;
+    let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+decl @memcmp(i64, i64, i64) -> i32 import
+data @src_bytes local rodata align 1 = "abc"
+data @kw_bytes local rodata align 1 = "abc"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = symbol_addr @src_bytes
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  brif v0, block1, block2(v3)
+block1:
+  v5 = call @__rust_alloc(v1, v4)
+  brif v5, block1b, block_oom
+block1b:
+  memcpy v5, v2, v1
+  jump block2(v5)
+block2(v6: i64):
+  brif v6, block_some, block_none
+block_some:
+  v7 = symbol_addr @kw_bytes
+  v8 = call @memcmp(v6, v7, v1)
+  v9 = load.i8 notrap v6
+  call @__rust_dealloc(v6, v1, v4)
+  v10 = uext.i64 v9
+  v11 = sext.i64 v8
+  v12 = iadd v10, v11
+  return v12
+block_none:
+  v13 = iconst.i64 448
+  return v13
+block_oom: cold
+  trap 1
+}
+"#;
+    let runs = [
+        ("f", vec![Val::u64(0), Val::u64(3)]),
+        ("f", vec![Val::u64(1), Val::u64(3)]),
+        ("f", vec![Val::u64(1), Val::u64(2)]),
+    ];
+    let m = passes(src, &["heapfwd"]);
+    assert_has(&text(&m, "f"), "__rust_alloc");
+    check_runs(src, &m, &runs);
+    let m_o3 = opt(src, OptLevel::O3, &runs);
+    check_runs(src, &m_o3, &runs);
+}
+
+#[test]
+fn heap_clone_forwards_nonzero_dangling_const_param() {
+    // Non-zero dangling pointer constant (e.g. align = 1 for an empty slice)
+    // is still forwarded, and `brif` on the copy pointer folds to true so even
+    // a nullable `src` (0 when len == 0) does not spuriously take the OOM edge.
+    use forge_interp::Val;
+    let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+decl @memcmp(i64, i64, i64) -> i32 import
+data @s1 local rodata align 1 = "abc"
+data @kw local rodata align 1 = "abc"
+func @f(i64, i64) -> i32 export {
+block0(v0: i64, v1: i64):
+  v2 = symbol_addr @s1
+  v3 = iconst.i64 0
+  v4 = select v0, v2, v3
+  v5 = iconst.i64 1
+  brif v1, block1, block2(v5)
+block1:
+  v6 = call @__rust_alloc(v1, v5)
+  brif v6, block1b, block_oom
+block1b:
+  memcpy v6, v4, v1
+  jump block2(v6)
+block2(v7: i64):
+  brif v7, block3, block_oom
+block3:
+  v8 = nonnull.i64 v7
+  v9 = symbol_addr @kw
+  v10 = call @memcmp(v8, v9, v1)
+  brif v1, block4, block5
+block4:
+  call @__rust_dealloc(v8, v1, v5)
+  return v10
+block5:
+  return v10
+block_oom: cold
+  v11 = iconst.i32 -1
+  return v11
+}
+"#;
+    let runs = [
+        ("f", vec![Val::u64(1), Val::u64(3)]),
+        ("f", vec![Val::u64(1), Val::u64(0)]),
+        ("f", vec![Val::u64(0), Val::u64(0)]),
+    ];
+    let m = passes(src, &["heapfwd"]);
+    let t = text(&m, "f");
+    assert_not(&t, "__rust_alloc");
+    assert_not(&t, "__rust_dealloc");
+    assert_not(&t, "memcpy");
+    check_runs(src, &m, &runs);
+    let m_o3 = opt(src, OptLevel::O3, &runs);
+    check_runs(src, &m_o3, &runs);
+}
+
+#[test]
+fn heap_clone_is_kept_when_src_redefined_across_loop() {
+    // `pv` carries the copy across a loop header that redefines `src` on the
+    // backedge (`src0` -> `src1`). Even though `src` dominates every use and
+    // memory is never written, forwarding `pv` to `src` would read `src1`
+    // instead of the copy of `src0`.
+    use forge_interp::Val;
+    let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+data @s0 local rodata align 1 = "abc"
+data @s1 local rodata align 1 = "xyz"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 1
+  v3 = symbol_addr @s0
+  v4 = symbol_addr @s1
+  jump block1(v1, v2, v3)
+block1(v5: i64, v6: i64, v7: i64):
+  brif v5, block3, block2
+block2:
+  v8 = call @__rust_alloc(v0, v2)
+  memcpy v8, v7, v0
+  jump block1(v2, v8, v4)
+block3:
+  v9 = load.i8 notrap v6
+  call @__rust_dealloc(v6, v0, v2)
+  v10 = uext.i64 v9
+  return v10
+}
+"#;
+    let runs = [("f", vec![Val::u64(3)])];
+    let m = passes(src, &["heapfwd"]);
+    assert_has(&text(&m, "f"), "__rust_alloc");
+    check_runs(src, &m, &runs);
+    let m_o3 = opt(src, OptLevel::O3, &runs);
+    check_runs(src, &m_o3, &runs);
+}
+
+#[test]
+fn heap_clone_clears_aligned_and_readonly_flags_and_keeps_volatile() {
+    // Rewriting a load from an aligned heap copy onto an unaligned or later-
+    // mutated `src` must drop `aligned` and `readonly` flags; volatile loads
+    // must not be forwarded at all.
+    let src_flags = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = call @__rust_alloc(v1, v1)
+  memcpy v2, v0, v1
+  v3 = load.i64 notrap aligned readonly v2
+  call @__rust_dealloc(v2, v1, v1)
+  return v3
+}
+"#;
+    let t = text(&passes(src_flags, &["heapfwd"]), "f");
+    assert_not(&t, "__rust_alloc");
+    assert_not(&t, "aligned");
+    assert_not(&t, "readonly");
+    assert_has(&t, "load.i64 notrap v0");
+
+    let src_vol = src_flags.replace("load.i64 notrap aligned readonly v2", "load.i64 volatile v2");
+    let t = text(&passes(&src_vol, &["heapfwd"]), "f");
+    assert_has(&t, "__rust_alloc");
+}
+
+#[test]
+fn heap_clone_is_kept_when_alloc_size_is_in_copy_set() {
+    // If a loop param in the copy-pointer set is also passed as `__rust_alloc`'s
+    // size argument, `i == ai` must reject the candidate instead of skipping it.
+    let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+func @f(i64, i64) -> i8 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 8
+  jump block1(v2)
+block1(v3: i64):
+  v4 = iconst.i64 1
+  v5 = call @__rust_alloc(v3, v4)
+  memcpy v5, v0, v3
+  v6 = load.i8 notrap v5
+  brif v1, block1(v5), block2
+block2:
+  return v6
+}
+"#;
+    let t = text(&passes(src, &["heapfwd"]), "f");
+    assert_has(&t, "__rust_alloc");
+}
+
+#[test]
 fn tag_split_keeps_semantics() {
     // An inlined Option<enum>: the tag is constant on two of three edges
     // and tested twice below the merge.
