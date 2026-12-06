@@ -271,7 +271,7 @@ Runs that Cargo command with `--target <TRIPLE>`, using the same short names as 
 The store (`~/.forge/store` by default) holds one file per distinct content (`blobs/<sha256>`) and one manifest per compiled unit. The active store root is resolved in order from:
 
 1. `FORGE_STORE` (when non-empty)
-2. Longest canonicalized directory prefix match in `[store.projects]` in `$FORGE_HOME/config.toml`
+2. Longest directory prefix match in `[store.projects]` in `$FORGE_HOME/config.toml` (keys are matched lexically as written after `~/` expansion; `forge store config set --project` canonicalizes keys when writing them)
 3. `[store] path` in `$FORGE_HOME/config.toml`
 4. Default `$FORGE_HOME/store`
 

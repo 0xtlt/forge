@@ -2756,6 +2756,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         eprintln!("{s}");
     }
     if !parsed.quiet
+        && !run
         && let Some(note) = exdev_note(&log)
     {
         eprintln!("{note}");

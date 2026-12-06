@@ -1004,10 +1004,59 @@ pub fn load_trusted_config_strict(home: &Path) -> Result<Option<(String, StoreCo
 }
 
 /// Writes `$FORGE_HOME/config.toml` atomically (`0600` temp file in
-/// `$FORGE_HOME` + rename), creating `$FORGE_HOME` as `0700` if absent and
-/// preserving existing permissions otherwise.
+/// `$FORGE_HOME` + rename), creating `$FORGE_HOME` as `0700` if absent,
+/// tightening an existing group- or world-writable `$FORGE_HOME` owned by the
+/// current user to `0700` on Unix, and verifying that the written config passes
+/// [`load_trusted_config_strict`].
 pub fn save_store_config(home: &Path, cfg: &StoreConfig) -> io::Result<()> {
     create_private_dir_all(home)?;
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let md = fs::symlink_metadata(home)?;
+        let dir_md = if md.file_type().is_symlink() {
+            if md.uid() != euid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "directory {} is owned by uid {}, expected uid {euid} (fix ownership and run `chmod 700 {}`)",
+                        home.display(),
+                        md.uid(),
+                        home.display()
+                    ),
+                ));
+            }
+            fs::metadata(home)?
+        } else {
+            md
+        };
+        if dir_md.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "directory {} is owned by uid {}, expected uid {euid} (fix ownership and run `chmod 700 {}`)",
+                    home.display(),
+                    dir_md.uid(),
+                    home.display()
+                ),
+            ));
+        }
+        let mode = dir_md.mode() & 0o7777;
+        if mode & 0o022 != 0 {
+            fs::set_permissions(home, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "directory {} is group- or world-writable (mode {:04o}) and could not be tightened to 0700: {e} (fix with `chmod 700 {}`)",
+                        home.display(),
+                        mode,
+                        home.display()
+                    ),
+                )
+            })?;
+        }
+    }
     let dest = config_path(home);
     let text = cfg.to_toml();
     let (tmp, mut file) = loop {
@@ -1027,7 +1076,9 @@ pub fn save_store_config(home: &Path, cfg: &StoreConfig) -> io::Result<()> {
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    result
+    result?;
+    load_trusted_config_strict(home).map_err(io::Error::other)?;
+    Ok(())
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
@@ -1164,7 +1215,9 @@ pub fn resolve_from_config(home: &Path, cwd: &Path, cfg: &StoreConfig) -> Resolv
 
 /// Resolves the active store root for `cwd` using `home` and `env_store`:
 /// 1. Non-empty `FORGE_STORE`
-/// 2. Longest canonicalized directory prefix match in `[store.projects]`
+/// 2. Longest directory prefix match in `[store.projects]` (keys are matched
+///    lexically as written after `~/` expansion; `forge store config set --project`
+///    canonicalizes keys when writing them)
 /// 3. `[store] path` in `$FORGE_HOME/config.toml`
 /// 4. Default `$FORGE_HOME/store`
 pub fn resolve_root_with_env(home: &Path, cwd: &Path, env_store: Option<&OsStr>) -> ResolvedStore {
@@ -1233,7 +1286,7 @@ impl Store {
 
     /// Records a single `exdev\t<store_path>` entry in `__FORGE_SESSION` when a
     /// Rust store clone fails with `EXDEV`. The front-end prints the hint once
-    /// after the build (gated on `!parsed.quiet`), keeping wrapper stderr clean
+    /// after the build (gated on `!parsed.quiet && !run`), keeping wrapper stderr clean
     /// so Cargo never caches and replays the note on no-op builds.
     fn note_cross_device(&self) {
         if !self.note_exdev || self.exdev_logged.swap(true, Ordering::Relaxed) {
@@ -3419,6 +3472,34 @@ mod tests {
         assert_eq!(
             resolve_root_with_env(&home, &project, None),
             ResolvedStore { path: home.join("store"), source: StoreSource::Default }
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_store_config_tightens_group_writable_home_to_0700() {
+        let dir = test_dir("store-config-tighten-home");
+        let home = dir.join("forge-home");
+        let project = dir.join("project");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        // Simulate `mkdir -p ~/.forge` under Ubuntu/Fedora default umask 002.
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777, 0o775);
+
+        let store_path = dir.join("custom-store");
+        let cfg = StoreConfig { path: Some(store_path.to_str().unwrap().to_owned()), projects: BTreeMap::new() };
+        save_store_config(&home, &cfg).unwrap();
+
+        assert_eq!(fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::symlink_metadata(config_path(&home)).unwrap().permissions().mode() & 0o777, 0o600);
+        let (_, reloaded) = load_trusted_config_strict(&home).unwrap().expect("config should reload");
+        assert_eq!(reloaded, cfg);
+        assert_eq!(
+            resolve_root_with_env(&home, &project, None),
+            ResolvedStore { path: store_path, source: StoreSource::GlobalConfig }
         );
 
         let _ = fs::remove_dir_all(&dir);
