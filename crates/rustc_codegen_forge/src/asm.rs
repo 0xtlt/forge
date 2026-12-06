@@ -1339,9 +1339,26 @@ pub(crate) fn codegen_naked_fn<'tcx>(
     let align = attrs.alignment.map_or(if coff { 16 } else { 4 }, |a| a.bytes()).max(4);
     let weak = matches!(linkage, Linkage::WeakAny | Linkage::WeakODR | Linkage::LinkOnceAny | Linkage::LinkOnceODR);
     let hidden = linkage == Linkage::Internal || visibility == rustc_middle::mono::Visibility::Hidden;
+    let format = if darwin {
+        rustc_target::spec::BinaryFormat::MachO
+    } else if coff {
+        rustc_target::spec::BinaryFormat::Coff
+    } else {
+        rustc_target::spec::BinaryFormat::Elf
+    };
+    let function_sections = tcx.sess.opts.unstable_opts.function_sections.unwrap_or(tcx.sess.target.function_sections);
+    let link_section = attrs.link_section;
+    let section_dir = naked_section_directive(
+        format,
+        &sym,
+        link_section.as_ref().map(|s| s.as_str()),
+        function_sections,
+        weak,
+        win64,
+    );
     let mut text = String::new();
     if darwin {
-        let _ = writeln!(text, "\t.section __TEXT,__text,regular,pure_instructions\n\t.globl {sym}");
+        let _ = writeln!(text, "{section_dir}\n\t.globl {sym}");
         if hidden {
             let _ = writeln!(text, "\t.private_extern {sym}");
         }
@@ -1349,25 +1366,10 @@ pub(crate) fn codegen_naked_fn<'tcx>(
             let _ = writeln!(text, "\t.weak_definition {sym}");
         }
     } else if coff {
-        let _ = writeln!(text, "\t.def {sym}\n\t.scl 2\n\t.type 32\n\t.endef");
-        let function_sections = tcx.sess.opts.unstable_opts.function_sections.unwrap_or(tcx.sess.target.function_sections);
-        if let Some(section) = attrs.link_section {
-            let _ = writeln!(text, "\t.section {},\"xr\"", section.as_str());
-        } else if function_sections {
-            // Each function owns its COMDAT. A weak definition may occur in
-            // several codegen units, while a strong duplicate is a link error.
-            let selection = if weak { "discard" } else { "one_only" };
-            if win64 {
-                let _ = writeln!(text, "\t.section .text${sym},\"xr\"\n\t.linkonce {selection}");
-            } else {
-                let _ = writeln!(text, "\t.section .text${sym},\"xr\",{selection},{sym}");
-            }
-        } else {
-            text.push_str("\t.text\n");
-        }
+        let _ = writeln!(text, "\t.def {sym}\n\t.scl 2\n\t.type 32\n\t.endef\n{section_dir}");
         let _ = writeln!(text, "\t.{} {sym}", if weak && !win64 { "weak" } else { "globl" });
     } else {
-        let _ = writeln!(text, "\t.pushsection .text.{sym},\"ax\",%progbits\n\t.{} {sym}", if weak { "weak" } else { "globl" });
+        let _ = writeln!(text, "{section_dir}\n\t.{} {sym}", if weak { "weak" } else { "globl" });
         if hidden {
             let _ = writeln!(text, "\t.hidden {sym}");
         }
@@ -1413,10 +1415,53 @@ pub(crate) fn codegen_naked_fn<'tcx>(
     }
     text.push('\n');
     if x86_64 { text.push_str("\t.att_syntax prefix\n"); }
-    if !darwin && !coff {
-        let _ = writeln!(text, "\t.size {sym}, . - {sym}\n\t.popsection");
-    }
+    text.push_str(&naked_section_epilogue(format, &sym));
     mcx.asm.push((String::new(), text));
+}
+
+fn naked_section_epilogue(format: rustc_target::spec::BinaryFormat, sym: &str) -> String {
+    match format {
+        rustc_target::spec::BinaryFormat::MachO => "\t.popsection\n".to_string(),
+        rustc_target::spec::BinaryFormat::Coff => String::new(),
+        _ => format!("\t.size {sym}, . - {sym}\n\t.popsection\n"),
+    }
+}
+
+fn naked_section_directive(
+    format: rustc_target::spec::BinaryFormat,
+    sym: &str,
+    link_section: Option<&str>,
+    function_sections: bool,
+    weak: bool,
+    win64: bool,
+) -> String {
+    match format {
+        rustc_target::spec::BinaryFormat::MachO => match link_section {
+            None => "\t.pushsection __TEXT,__text,regular,pure_instructions".to_string(),
+            Some(sec) if sec.split(',').count() < 3 => format!("\t.pushsection {sec},regular,pure_instructions"),
+            Some(sec) => format!("\t.pushsection {sec}"),
+        },
+        rustc_target::spec::BinaryFormat::Coff => {
+            if let Some(sec) = link_section {
+                format!("\t.section {sec},\"xr\"")
+            } else if function_sections {
+                // Each function owns its COMDAT. A weak definition may occur in
+                // several codegen units, while a strong duplicate is a link error.
+                let selection = if weak { "discard" } else { "one_only" };
+                if win64 {
+                    format!("\t.section .text${sym},\"xr\"\n\t.linkonce {selection}")
+                } else {
+                    format!("\t.section .text${sym},\"xr\",{selection},{sym}")
+                }
+            } else {
+                "\t.text".to_string()
+            }
+        }
+        _ => match link_section {
+            None => format!("\t.pushsection .text.{sym},\"ax\",%progbits"),
+            Some(sec) => format!("\t.pushsection {sec},\"ax\",%progbits"),
+        },
+    }
 }
 
 fn x86_64_intel_naked(arch: &rustc_target::spec::Arch, options: rustc_ast::InlineAsmOptions) -> bool {
@@ -1426,15 +1471,77 @@ fn x86_64_intel_naked(arch: &rustc_target::spec::Arch, options: rustc_ast::Inlin
 #[cfg(test)]
 mod naked_tests {
     use rustc_ast::InlineAsmOptions;
-    use rustc_target::spec::Arch;
+    use rustc_target::spec::{Arch, BinaryFormat};
 
-    use super::x86_64_intel_naked;
+    use super::{naked_section_directive, naked_section_epilogue, x86_64_intel_naked};
 
     #[test]
     fn naked_intel_syntax_enabled_for_all_x86_64_targets() {
         assert!(x86_64_intel_naked(&Arch::X86_64, InlineAsmOptions::empty()));
         assert!(!x86_64_intel_naked(&Arch::X86_64, InlineAsmOptions::ATT_SYNTAX));
         assert!(!x86_64_intel_naked(&Arch::AArch64, InlineAsmOptions::empty()));
+    }
+
+    #[test]
+    fn naked_section_directive_elf_honors_link_section() {
+        assert_eq!(
+            naked_section_directive(BinaryFormat::Elf, "boot_entry", None, true, false, false),
+            "\t.pushsection .text.boot_entry,\"ax\",%progbits"
+        );
+        assert_eq!(
+            naked_section_directive(BinaryFormat::Elf, "boot_entry", Some(".custom_boot"), true, false, false),
+            "\t.pushsection .custom_boot,\"ax\",%progbits"
+        );
+    }
+
+    #[test]
+    fn naked_section_directive_darwin_honors_link_section() {
+        assert_eq!(
+            naked_section_directive(BinaryFormat::MachO, "_boot_entry", None, true, false, false),
+            "\t.pushsection __TEXT,__text,regular,pure_instructions"
+        );
+        assert_eq!(
+            naked_section_directive(BinaryFormat::MachO, "_boot_entry", Some("__TEXT,__custom"), true, false, false),
+            "\t.pushsection __TEXT,__custom,regular,pure_instructions"
+        );
+        assert_eq!(
+            naked_section_directive(
+                BinaryFormat::MachO,
+                "_boot_entry",
+                Some("__TEXT,__custom,regular,pure_instructions"),
+                true,
+                false,
+                false,
+            ),
+            "\t.pushsection __TEXT,__custom,regular,pure_instructions"
+        );
+    }
+
+    #[test]
+    fn naked_section_epilogue_restores_section_for_elf_and_darwin() {
+        assert_eq!(naked_section_epilogue(BinaryFormat::MachO, "_boot_entry"), "\t.popsection\n");
+        assert_eq!(naked_section_epilogue(BinaryFormat::Elf, "boot_entry"), "\t.size boot_entry, . - boot_entry\n\t.popsection\n");
+        assert_eq!(naked_section_epilogue(BinaryFormat::Coff, "boot_entry"), "");
+    }
+
+    #[test]
+    fn naked_section_directive_coff_honors_link_section() {
+        assert_eq!(
+            naked_section_directive(BinaryFormat::Coff, "boot_entry", None, false, false, true),
+            "\t.text"
+        );
+        assert_eq!(
+            naked_section_directive(BinaryFormat::Coff, "boot_entry", None, true, false, true),
+            "\t.section .text$boot_entry,\"xr\"\n\t.linkonce one_only"
+        );
+        assert_eq!(
+            naked_section_directive(BinaryFormat::Coff, "boot_entry", None, true, true, false),
+            "\t.section .text$boot_entry,\"xr\",discard,boot_entry"
+        );
+        assert_eq!(
+            naked_section_directive(BinaryFormat::Coff, "boot_entry", Some(".q1code"), true, false, true),
+            "\t.section .q1code,\"xr\""
+        );
     }
 }
 
