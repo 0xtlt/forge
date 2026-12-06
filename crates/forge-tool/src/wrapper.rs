@@ -1062,7 +1062,13 @@ fn memoized_tree_hash(dir: &Path, memo: Option<&Path>) -> Option<String> {
     for (name, entry) in &entries {
         h.field(name);
         match entry {
-            TreeEntry::File(path, _) => h.field(file_sha(path)?),
+            TreeEntry::File(path, _) => {
+                let bytes = fs::read(path).ok()?;
+                if is_linker_script_or_thin_archive(path, name, &bytes) {
+                    return None;
+                }
+                h.field(sha256::hex_of(&bytes));
+            }
             TreeEntry::Link(target) => h.field(target),
         }
     }
@@ -1077,6 +1083,34 @@ fn memoized_tree_hash(dir: &Path, memo: Option<&Path>) -> Option<String> {
         let _ = write_artifact_record(&file, &digest);
     }
     Some(digest)
+}
+
+fn is_linker_script_or_thin_archive(path: &Path, name: &str, bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"!<thin>\n") {
+        return true;
+    }
+    let script_name = |p: &Path| {
+        p.extension().and_then(|e| e.to_str()).is_some_and(|ext| matches!(ext, "a" | "so" | "ld" | "lds" | "x"))
+            || p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(".so."))
+    };
+    if !(script_name(path) || script_name(Path::new(name))) {
+        return false;
+    }
+    if bytes.starts_with(b"!<arch>\n") || bytes.starts_with(b"\x7fELF") {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    if text.contains("/* GNU ld script") {
+        return true;
+    }
+    ["GROUP", "INPUT", "INCLUDE"].iter().any(|kw| {
+        text.match_indices(kw).any(|(idx, _)| {
+            text[..idx].chars().next_back().is_none_or(|c| c.is_whitespace() || c == ';')
+                && text[idx + kw.len()..].chars().next().is_some_and(|c| c.is_whitespace() || c == '(')
+        })
+    })
 }
 
 fn tree_stamp(dir: &Path, entries: &[(String, TreeEntry)]) -> String {
@@ -4743,6 +4777,93 @@ mod tests {
         }
         assert_eq!(memoized_tree_hash(&native, Some(&memo)).unwrap(), third);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn thin_archives_in_tree_hashed_dirs_mark_unit_uncacheable() {
+        let mut f = Fixture::new("thin-archive-tree");
+        let dep = Path::new(&f.paths.out_dir).join("libdep-1.rmeta");
+        let sha = file_sha(&dep).unwrap();
+        write_id(&dep, "id", &sha, true);
+        f.ctx.session = Some(f.dir.join("forge-session"));
+        let memo = memo_dir(f.ctx.session.as_ref().unwrap());
+        let native = Path::new(&f.paths.target_dir).join("native");
+        fs::create_dir_all(&native).unwrap();
+        let archive = native.join("libfoo.a");
+        let cmd = format!("{} -L native={}", f.cmdline(), native.display());
+        let inv = parse_invocation(&cmd).unwrap();
+        let key = |f: &Fixture, inv: &Invocation<'_>| level1_key(&f.ctx, inv, "/project", &f.paths, &f.env, &[], true);
+
+        fs::write(&archive, b"!<arch>\nfirst").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let (_, complete, reason) = key(&f, &inv);
+        assert!(complete && reason.is_none());
+
+        let _ = fs::remove_dir_all(&memo);
+        fs::write(&archive, b"!<thin>\n/ext/a.o/\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let (_, complete, reason) = key(&f, &inv);
+        assert!(!complete);
+        assert_eq!(reason, Some("untracked build input"));
+        assert_eq!(fs::read_dir(&memo).map_or(0, |rd| rd.count()), 0);
+
+        fs::write(&archive, b"!<arch>\nfirst").unwrap();
+        let out = Path::new(&f.paths.target_dir).join("release/build/foo-1/out");
+        fs::create_dir_all(&out).unwrap();
+        f.env.insert("OUT_DIR".into(), out.to_string_lossy().into_owned());
+        let _ = fs::remove_dir_all(&memo);
+        fs::write(out.join("libout.a"), b"!<thin>\n/ext/b.o/\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let base_cmd = f.cmdline();
+        let base_inv = parse_invocation(&base_cmd).unwrap();
+        let (_, complete, reason) = key(&f, &base_inv);
+        assert!(!complete);
+        assert_eq!(reason, Some("untracked build input"));
+        assert_eq!(fs::read_dir(&memo).map_or(0, |rd| rd.count()), 0);
+    }
+
+    #[test]
+    fn linker_scripts_with_external_refs_in_tree_hashed_dirs_mark_unit_uncacheable() {
+        let mut f = Fixture::new("linker-script-tree");
+        let dep = Path::new(&f.paths.out_dir).join("libdep-1.rmeta");
+        let sha = file_sha(&dep).unwrap();
+        write_id(&dep, "id", &sha, true);
+        let native = Path::new(&f.paths.target_dir).join("native");
+        fs::create_dir_all(&native).unwrap();
+        let out = Path::new(&f.paths.target_dir).join("release/build/foo-1/out");
+        fs::create_dir_all(&out).unwrap();
+        f.env.insert("OUT_DIR".into(), out.to_string_lossy().into_owned());
+        let cmd = format!("{} -L native={}", f.cmdline(), native.display());
+        let inv = parse_invocation(&cmd).unwrap();
+        let key = |f: &Fixture| level1_key(&f.ctx, &inv, "/project", &f.paths, &f.env, &[], true);
+
+        // Benign files remain cacheable.
+        fs::write(native.join("libdummy.a"), "first").unwrap();
+        fs::write(native.join("libreal.a"), b"!<arch>\nINPUT(/ext/a.o)").unwrap();
+        fs::write(native.join("libreal.so"), b"\x7fELF\0GROUP ( /ext/libfoo.so.1 )").unwrap();
+        fs::write(native.join("link.ld"), "SECTIONS { . = 0x1000; .text : { *(.text) } }\n").unwrap();
+        fs::write(native.join("id.lds"), "MY_GROUP (x)\nGROUPS (x)\nINPUT").unwrap();
+        fs::write(out.join("gen.rs"), "const S: &str = \"GROUP ( /ext/libfoo.so.1 ) INPUT(/ext/a.o)\";\n").unwrap();
+        let (_, complete, reason) = key(&f);
+        assert!(complete && reason.is_none());
+
+        for (in_out_dir, name, content) in [
+            (false, "libfoo.so", "/* GNU ld script */\nGROUP ( /ext/libfoo.so.1 )\n"),
+            (false, "libbar.a", "INPUT(/ext/a.o)\n"),
+            (false, "link.x", "INCLUDE memory.x\n"),
+            (false, "libbaz.so.1", ";INPUT (/ext/b.o)\n"),
+            (false, "script.lds", "/* GNU ld script\n"),
+            (true, "libout.so", "GROUP ( /ext/libout.so.1 )\n"),
+        ] {
+            let path = if in_out_dir { out.join(name) } else { native.join(name) };
+            fs::write(&path, content).unwrap();
+            let (_, complete, reason) = key(&f);
+            assert!(!complete, "{name} should make key incomplete");
+            assert_eq!(reason, Some("untracked build input"), "{name}");
+            fs::remove_file(&path).unwrap();
+        }
+        let (_, complete, reason) = key(&f);
+        assert!(complete && reason.is_none());
     }
 
     #[cfg(unix)]
