@@ -185,6 +185,10 @@ impl Project {
 
     /// The same, with these variables set.
     fn test_with(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
+        self.test_with_global(&[], args, env)
+    }
+
+    fn test_with_global(&self, global: &[&str], args: &[&str], env: &[(&str, &str)]) -> Run {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
         let backend = std::env::var_os("FORGE_BACKEND");
         for (name, _) in std::env::vars_os() {
@@ -193,7 +197,7 @@ impl Project {
                 cmd.env_remove(name);
             }
         }
-        cmd.arg("test").current_dir(&self.0);
+        cmd.args(global).arg("test").current_dir(&self.0);
         match backend {
             Some(plugin) => drop(cmd.env("FORGE_BACKEND", plugin)),
             None => drop(cmd.arg("--llvm")),
@@ -323,17 +327,37 @@ fn a_binary_with_its_own_harness_is_one_test() {
     assert_eq!((run.code, run.statuses(), run.summary()), (Some(100), vec!["FAIL demo::silent (the whole binary)".to_string()], "1 test run: 0 passed, 1 failed"), "{}", run.stderr);
     assert!(run.stderr.contains("the silent harness found a failure"), "{}", run.stderr);
 
-    // With the others: nothing is lost, nothing passes for free.
+    // With the others: nothing is lost. Like `cargo test`, the harness
+    // arguments (`--skip a_fails`) reach the custom harnesses too: `custom`
+    // refuses them, `silent` takes them as a question and succeeds.
     let all = project.test(&["--fast", "--no-fail-fast", "--test", "custom", "--test", "loose", "--test", "silent", "--test", "it", "--", "--skip", "a_fails"]);
     assert_eq!(all.code, Some(100), "{}", all.stderr);
     assert_eq!(
         all.statuses(),
-        ["FAIL demo::silent (the whole binary)", "PASS demo::custom (the whole binary)", "PASS demo::it passes", "PASS demo::it runs_where_cargo_runs_it", "PASS demo::loose (the whole binary)"],
+        ["FAIL demo::custom (the whole binary)", "PASS demo::it passes", "PASS demo::it runs_where_cargo_runs_it", "PASS demo::loose (the whole binary)", "PASS demo::silent (the whole binary)"],
         "{}",
         all.stderr
     );
+    assert!(all.stderr.contains("custom harness: unknown arguments"), "{}", all.stderr);
     let listed = project.test(&["--fast", "--list", "--test", "loose", "--test", "silent"]);
     assert_eq!((listed.code, listed.stdout.lines().collect::<Vec<_>>()), (Some(0), vec!["demo::loose (the whole binary)", "demo::silent (the whole binary)"]), "{}", listed.stderr);
+}
+
+#[test]
+fn selected_dependencies_get_their_own_package_environment() {
+    let project = Project::new("package-env", "authors = ['Root Author']\n[workspace]\nexclude = ['helper']\n[dependencies]\nhelper = { path = 'helper', artifact = 'bin', lib = true }\n");
+    project.write("helper/Cargo.toml", "[package]\nname = 'helper'\nversion = '0.2.0'\nedition = '2021'\nauthors = ['Helper Author']\n");
+    project.write("helper/src/main.rs", "fn main() {}");
+    project.write("invocation/local.toml", "[net]\noffline = true\n");
+    let test = r#"#[test] fn authors() { assert_eq!(std::env::var("CARGO_PKG_AUTHORS").as_deref(), Ok(env!("CARGO_PKG_AUTHORS"))); }"#;
+    project.write("src/lib.rs", test);
+    project.write("helper/src/lib.rs", test);
+    let run = project.test_with_global(
+        &["-Zunstable-options", "-C", "invocation", "-Zbindeps"],
+        &["--fast", "--config", "local.toml", "--lib", "-p", "demo", "-p", "helper"],
+        &[("RUSTC_BOOTSTRAP", "1")],
+    );
+    assert_eq!((run.code, run.summary()), (Some(0), "2 tests run: 2 passed"), "{}", run.stderr);
 }
 
 /// The binaries run as cargo runs them: with the library directories of
@@ -376,4 +400,13 @@ fn tests_run_with_cargos_libraries_and_runner() {
     let run = project.test(&["--fast", "--test", "env"]);
     assert_eq!((run.code, run.statuses()), (Some(100), vec!["FAIL demo::env (the whole binary)".to_string()]), "{}", run.stderr);
     assert!(run.stderr.contains("cannot start"), "{}", run.stderr);
+
+    // An inline runner is relative to the invocation, even below a config file.
+    let nested = Project(project.0.join("nested"));
+    fs::create_dir(&nested.0).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", nested.0.join("shell")).unwrap();
+    let setting = format!("target.{host}.runner = ['./shell', '{}', 'inline']", runner.display());
+    let run = nested.test(&["--fast", "--config", &setting, "--test", "env", "--no-capture", "runs"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(run.stdout.contains("ran by inline"), "{}{}", run.stdout, run.stderr);
 }

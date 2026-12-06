@@ -1656,6 +1656,37 @@ fn moves_after_a_call_that_ends_a_block_are_not_made_on_its_unwind_edge() {
     assert_eq!(o.edits, vec![edits[0], edits[1], mv(4, p4, p1), mv(6, p4, p1)]);
 }
 
+#[test]
+fn unsettled_forward_reloads_do_not_cross_unwind_edge() {
+    // Same invoking block B0 -> (B1, B2) where B1 is B0's single-pred
+    // layout successor, plus a 9-block reverse chain so
+    // `mirrors_at_block_starts` hits its round limit and returns None.
+    let j: &[(Option<u8>, &[u8])] = &[(None, &[]), (None, &[])];
+    let mut blocks: Vec<EditTestBlock<'_>> = vec![
+        (&[(Some(3), &[]), (Some(4), &[]), (None, &[0, 1, 2]), (None, &[])], &[1, 2]),
+        (j, &[3]),
+        (j, &[3]),
+        (&[(Some(4), &[]), (None, &[])], &[12]),
+    ];
+    for s in [&[][..], &[4], &[5], &[6], &[7], &[8], &[9], &[10], &[11]] {
+        blocks.push((&[(None, &[])], s));
+    }
+    let (mut f, allocs) = edit_func(&blocks);
+    f.insts[3].flags = INST_UNWINDS;
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let (p1, p3, p4) = (Loc::Reg(PReg(1)), Loc::Reg(PReg(3)), Loc::Reg(PReg(4)));
+    let edits = vec![
+        mv(1, p3, Loc::Stack(0)),
+        mv(3, p4, Loc::Stack(0)),
+        mv(4, Loc::Stack(0), p1),
+        mv(6, Loc::Stack(0), p1),
+        mv(9, p4, Loc::Stack(1)),
+    ];
+    let mut o = RaOutput { allocs, edits: edits.clone(), num_spill_slots: 2, ..Default::default() };
+    forward_reloads(&f, &env(5), &mut o);
+    assert_eq!(o.edits, edits);
+}
+
 /// `color_spill_slots` on `edits` (of a function with `slots` slots).
 fn colored(f: &RaFunc, allocs: &[PReg], edits: Vec<Edit>, slots: u32) -> RaOutput {
     let mut o = RaOutput { allocs: allocs.to_vec(), edits, num_spill_slots: slots, ..Default::default() };

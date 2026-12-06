@@ -160,13 +160,13 @@ fn put32(v: &mut [u8], o: usize, x: u32) {
 #[test]
 fn elf32_files() {
     let shstr = b"\0.text\0.data\0.bss\0.symtab\0.strtab\0.shstrtab\0";
-    let strtab = [b"\0".as_slice(), BIG.as_bytes(), b"\0", SMALL.as_bytes(), b"\0counter\0"].concat();
+    let strtab = [b"\0".as_slice(), BIG.as_bytes(), b"\0", SMALL.as_bytes(), b"\0", V0.as_bytes(), b"\0counter\0"].concat();
     let text_off = 0x34;
     let text = vec![0x90u8; 0x60];
     let data_off = text_off + text.len();
     let data = vec![1u8; 0x10];
     let sym_off = data_off + data.len();
-    let mut syms = vec![0u8; 16 * 4];
+    let mut syms = vec![0u8; 16 * 5];
     let sym = |s: &mut [u8], i: usize, name: u32, value: u32, size: u32, info: u8, shndx: u16| {
         let o = i * 16;
         put32(s, o, name);
@@ -176,8 +176,11 @@ fn elf32_files() {
         put16(s, o + 14, shndx);
     };
     sym(&mut syms, 1, 1, 0x1000, 0x40, 0x12, 1);
-    sym(&mut syms, 2, 1 + BIG.len() as u32 + 1, 0x1040, 0x20, 0x12, 1);
-    sym(&mut syms, 3, (strtab.len() - 8) as u32, 0x2000, 4, 0x11, 2);
+    let small = BIG.len() as u32 + 2;
+    // An alias without a size precedes the sized function at the same address.
+    sym(&mut syms, 2, small + SMALL.len() as u32 + 1, 0x1040, 0, 0x12, 1);
+    sym(&mut syms, 3, small, 0x1040, 0x20, 0x12, 1);
+    sym(&mut syms, 4, (strtab.len() - 8) as u32, 0x2000, 4, 0x11, 2);
     let str_off = sym_off + syms.len();
     let shstr_off = str_off + strtab.len();
     let sh_off = (shstr_off + shstr.len() + 3) & !3;
@@ -287,6 +290,7 @@ fn pe_images() {
 
 /// This test executable: a real linked program, with std in it.
 #[test]
+#[cfg_attr(target_env = "msvc", ignore = "MSVC keeps function symbols in the PDB, which `forge size` does not read")]
 fn the_running_executable() {
     let exe = std::env::current_exe().unwrap();
     let r = analyze(&exe).unwrap();
@@ -398,11 +402,18 @@ fn options() {
     assert_eq!(parse_opts(&a("")).unwrap().top, 20);
     assert!(parse_opts(&a("-n x")).is_err());
     assert!(parse_opts(&a("a b")).is_err());
+    let tc = parse_opts(&a("+nightly-2026-11-13 --release -p foo")).unwrap();
+    assert_eq!(tc.path, None);
+    assert_eq!(build_args(&tc), a("+nightly-2026-11-13 build --message-format=json-render-diagnostics --release -p=foo"));
+    let pre = parse_opts_with(Some("+nightly-2026-11-13"), &a("app --release")).unwrap();
+    assert_eq!(pre.path.as_deref(), Some("app"));
+    assert_eq!(build_args(&pre), a("+nightly-2026-11-13 build --message-format=json-render-diagnostics --release"));
+    assert_eq!(cmd_with_toolchain(Some("+nightly-2026-11-13"), &a("--help")), 0);
 }
 
 #[test]
 fn filters_and_sizes() {
-    let r = report(&[(".text", 1000)], &[("serde::a", "serde", 300), ("my::serde_glue", "my", 200), ("x::y", "x", 100)]).filtered("serde");
+    let r = report(&[(".text", 1000)], &[("serde::a", "serde", 300), ("my::serde_glue", "my", 200), ("x::y", "x", 100)]).filtered("serde", None);
     assert_eq!(r.functions.len(), 2);
     let c: Vec<(&str, u64)> = r.crates.iter().map(|c| (c.name.as_str(), c.size)).collect();
     assert_eq!(c, [("serde", 300), ("my", 200)]);
@@ -577,6 +588,26 @@ fn baselines_keep_every_function() {
     grown.functions[0].size += 10;
     let d = diff(&cut, &grown);
     assert_eq!(d.functions.iter().map(|d| (d.name.as_str(), d.change())).collect::<Vec<_>>(), [("a::f49", 10)]);
+}
+
+#[test]
+fn filtering_a_short_baseline_keeps_crate_deltas_comparable() {
+    let old = report(&[], &[("app::parse_big", "app", 50), ("app::parse_small", "app", 20), ("app::other", "app", 10)]);
+    let baseline = Report::from_json(&old.to_json(1)).unwrap();
+    let changes = |new: &Report, filter: &str| {
+        let old = baseline.clone().filtered(filter, None);
+        let new = new.clone().filtered(filter, Some(&baseline));
+        diff(&old, &new)
+    };
+    for filter in ["app", "parse", "other"] {
+        assert!(changes(&old, filter).crates.is_empty(), "{filter}");
+    }
+    let grown = report(&[], &[("app::parse_big", "app", 53), ("app::parse_small", "app", 27), ("app::other", "app", 10)]);
+    let whole = changes(&grown, "app");
+    assert_eq!((whole.crates[0].old, whole.crates[0].new), (80, 90));
+    let partial = changes(&grown, "parse");
+    assert_eq!((partial.crates[0].old, partial.crates[0].new), (50, 53));
+    assert_eq!(partial.functions.len(), 1);
 }
 
 /// `--diff F --save-baseline F`: F is read before it is replaced.

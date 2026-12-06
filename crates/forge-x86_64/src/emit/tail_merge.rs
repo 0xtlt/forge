@@ -84,8 +84,8 @@ fn same_inst(a: &MInst, b: &MInst, infos: &[CallInfo]) -> bool {
         (MInst::CallInd { rn: r1, info: i1 }, MInst::CallInd { rn: r2, info: i2 }) => r1 == r2 && info(i1, i2),
         // (Position-dependent, or the interface of a call without its
         // unwinding: left alone.)
-        (MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. } | MInst::LoadTable { .. } | MInst::Jump { .. }, _) => false,
-        (MInst::RawCall { .. } | MInst::TlsAddr { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Trap { .. }, _) => false,
+        (MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } | MInst::JumpTable { .. } | MInst::LoadTable { .. } | MInst::Jump { .. }, _) => false,
+        (MInst::RawCall { .. } | MInst::Asm { .. } | MInst::TlsAddr { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Trap { .. }, _) => false,
         _ => a == b,
     }
 }
@@ -258,13 +258,16 @@ pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<E
                 lc.num_mblock_ids += 1;
                 forward.push(id);
                 let cold = lc.mblocks[h].cold;
+                let sunk = lc.mblocks[h].sunk;
+                let ir_block = lc.mblocks[h].ir_block;
                 lc.mblocks[h].end = he - l;
-                lc.mblocks.push(MBlock { id, cold, start: he - l, end: he, ..Default::default() });
+                lc.mblocks.push(MBlock { id, cold, sunk, ir_block, start: he - l, end: he, ..Default::default() });
                 let s = lc.mblocks.len() - 1;
                 splits.push((h as u32, s as u32));
                 hosts[hk] = s as u32;
                 s
             };
+            lc.mblocks[s].shared_tail = true;
             // `b` gives its tail away: a jump to the shared one in its place.
             if gone.is_empty() {
                 gone.resize(edits.len(), false);

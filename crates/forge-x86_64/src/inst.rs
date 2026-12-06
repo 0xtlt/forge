@@ -54,8 +54,20 @@ impl Sz {
 /// Scalar float size.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum FSz {
+    H,
     S,
     D,
+}
+
+/// Software IEEE-754 scalar binary16 conversion.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum F16CvtKind {
+    /// `f16 -> f32` (exact for all binary16 bit patterns).
+    HToS,
+    /// `f32 -> f16` (round-to-nearest-even).
+    SToH,
+    /// `f64 -> f16` (single-rounded round-to-nearest-even).
+    DToH,
 }
 
 /// Condition codes (hardware encoding), plus two compound float conditions.
@@ -178,6 +190,7 @@ pub enum LoadOp {
     S16Q,
     S32Q,
     Q64,
+    F16,
     F32,
     F64,
     V128,
@@ -187,7 +200,7 @@ impl LoadOp {
     pub fn bytes(self) -> u32 {
         match self {
             LoadOp::U8 | LoadOp::S8L | LoadOp::S8Q => 1,
-            LoadOp::U16 | LoadOp::S16L | LoadOp::S16Q => 2,
+            LoadOp::U16 | LoadOp::S16L | LoadOp::S16Q | LoadOp::F16 => 2,
             LoadOp::U32 | LoadOp::S32Q | LoadOp::F32 => 4,
             LoadOp::Q64 | LoadOp::F64 => 8,
             LoadOp::V128 => 16,
@@ -201,6 +214,7 @@ pub enum StoreOp {
     W16,
     L32,
     Q64,
+    F16,
     F32,
     F64,
     V128,
@@ -216,6 +230,8 @@ pub enum AMode {
     /// IR stack slot + offset (slots at or beyond the function's own are
     /// the lowering's scratch slots).
     Slot { slot: u32, off: i32 },
+    /// IR stack slot with a scaled register index.
+    SlotIndex { slot: u32, off: i32, index: Reg, shift: u8 },
     /// Outgoing argument area: `[rsp + off]`.
     OutArg { off: i32 },
     /// Incoming stack argument: offset from the caller's rsp at the call.
@@ -398,6 +414,19 @@ pub mod sse {
     pub const MOVMSKPS: SseOp = n(0x0F50);
     pub const MOVMSKPD: SseOp = p(0x0F50);
     pub const PMOVMSKB: SseOp = p(0x0FD7);
+    pub const AESIMC: SseOp = p(0x0F38DB);
+    pub const AESENC: SseOp = p(0x0F38DC);
+    pub const AESENCLAST: SseOp = p(0x0F38DD);
+    pub const AESDEC: SseOp = p(0x0F38DE);
+    pub const AESDECLAST: SseOp = p(0x0F38DF);
+    pub const AESKEYGENASSIST: SseOp = p(0x0F3ADF);
+    pub const SHA1NEXTE: SseOp = n(0x0F38C8);
+    pub const SHA1MSG1: SseOp = n(0x0F38C9);
+    pub const SHA1MSG2: SseOp = n(0x0F38CA);
+    pub const SHA256RNDS2: SseOp = n(0x0F38CB);
+    pub const SHA256MSG1: SseOp = n(0x0F38CC);
+    pub const SHA256MSG2: SseOp = n(0x0F38CD);
+    pub const SHA1RNDS4: SseOp = n(0x0F3ACC);
 }
 
 /// Atomic read-modify-write ops implemented with a `cmpxchg` loop.
@@ -446,6 +475,10 @@ pub enum MInst {
     AluImm { op: AluOp, sz: Sz, flags: bool, rd: Reg, rn: Reg, imm: i32 },
     /// rd = rn op [mem]
     AluMem { op: AluOp, sz: Sz, rd: Reg, rn: Reg, mem: AMode },
+    /// [mem] = [mem] op imm, optionally with a LOCK prefix.
+    AluMemImm { sz: Sz, op: AluOp, mem: AMode, imm: i32, locked: bool },
+    /// [mem] = [mem] op rs
+    AluMemReg { sz: Sz, op: AluOp, mem: AMode, rs: Reg },
     /// rd = [mem] * imm (`sz` L or Q)
     ImulMemImm { sz: Sz, rd: Reg, mem: AMode, imm: i32 },
     Cmp { sz: Sz, rn: Reg, rm: Reg },
@@ -495,6 +528,9 @@ pub enum MInst {
     /// rdx:rax = rax * rm
     Mul1 { signed: bool, sz: Sz, rm: Reg },
     Bit { op: BitOp, sz: Sz, rd: Reg, rn: Reg },
+    /// SSE4.2 CRC-32C: `rd = crc32(rn, rm)` with source width `sz`
+    /// (`B`/`W`/`L` use a 32-bit accumulator; `Q` uses 64-bit).
+    Crc32 { sz: Sz, rd: Reg, rn: Reg, rm: Reg },
 
     // ------------------------------------------------- SSE scalar / vector
     /// Scalar float register copy.
@@ -509,6 +545,9 @@ pub enum MInst {
     VAlu { op: SseOp, comm: bool, rd: Reg, rn: Reg, rm: Reg },
     /// Destructive SSE op with an immediate: rd = op(rn, rm, imm).
     VAluImm { op: SseOp, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
+    /// SHA-NI `sha256rnds2 rd, rm, <xmm0>`: `rd = sha256rnds2(rn, rm, xmm0)`
+    /// (`xmm0` is an implicit use).
+    Sha256Rnds2 { rd: Reg, rn: Reg, rm: Reg },
     /// rd = op(rn, [mem]) (the memory operand need not be aligned only for
     /// scalar ops; packed ops are used with 16-byte aligned memory).
     VAluMem { op: SseOp, rd: Reg, rn: Reg, mem: AMode },
@@ -540,16 +579,18 @@ pub enum MInst {
     U64ToF { fsz: FSz, rd: Reg, rn: Reg },
     /// Saturating float -> int (NaN -> 0); `isz` L or Q.
     FToInt { signed: bool, isz: Sz, fsz: FSz, rd: Reg, rn: Reg },
-    /// movd/movq xmm <- gpr (`sz` L or Q); zeroes the rest of the register.
+    /// Native scalar float -> signed int (`cvt{,t}{ss,sd}2si`); `isz` L or Q.
+    CvtFToSi { truncate: bool, isz: Sz, fsz: FSz, rd: Reg, rn: Reg },
+    /// movd/movq xmm <- gpr (`sz` W, L, or Q); zeroes the rest of the register.
     GprToXmm { sz: Sz, rd: Reg, rn: Reg },
-    /// movd/movq gpr <- xmm
+    /// movd/movq gpr <- xmm (`sz` W, L, or Q).
     XmmToGpr { sz: Sz, rd: Reg, rn: Reg },
+    /// Software IEEE-754 scalar binary16 conversion (clobbers RAX, RCX, RDX, R11, and FLAGS).
+    F16Cvt { kind: F16CvtKind, rd: Reg, rn: Reg },
 
     // ---------------------------------------------------------- atomics
     /// `lock cmpxchg [mem], rnew`: rax = expected in, old value out.
     LockCmpxchg { sz: Sz, mem: AMode, rnew: Reg },
-    /// Locked update with an immediate and no register result.
-    LockAluImm { sz: Sz, op: AluOp, mem: AMode, imm: i32 },
     /// rd = old value of [mem]; [mem] += rs (`sub`: -= rs).
     LockXadd { sz: Sz, sub: bool, rd: Reg, rs: Reg, mem: AMode },
     /// rd = old value of [mem]; [mem] = rs.
@@ -565,6 +606,8 @@ pub enum MInst {
     SymbolAddr { rd: Reg, target: RelocTarget, offset: i32, got: bool },
     /// rax = address of the thread-local `target`.
     TlsAddr { target: RelocTarget, info: u32 },
+    /// rd = fs:[0] + offset of ELF thread-local `target`: local exec (`lea`) or initial exec (`add`, sets flags).
+    TlsExec { rd: Reg, target: RelocTarget, initial: bool },
     StackAddr { rd: Reg, slot: u32, off: i32 },
 
     // ---------------------------------------------------------- control
@@ -572,6 +615,8 @@ pub enum MInst {
     /// An instruction with the register interface of a call (see
     /// `X86_INTRINSIC_PREFIX`): 0 = `cpuid`, 1 = `xgetbv`.
     RawCall { kind: u8, info: u32 },
+    /// Inline `asm!` code `LowerCtx::asm[idx]` with the register interface of `info`.
+    Asm { idx: u32, info: u32 },
     CallInd { rn: Reg, info: u32 },
     Ret { info: u32 },
     /// Epilogue, then `jmp target`: a call in tail position.
@@ -583,6 +628,9 @@ pub enum MInst {
     /// `noreturn`: the call never returns (the normal edge is dead).
     Invoke { normal: u32, pad: u32, catch: bool, noreturn: bool },
     CondBr { cc: Cc, taken: u32, not_taken: u32 },
+    /// Three-way branch on unsigned compare flags: `eq` if equal, `lt` if
+    /// below, `gt` if above.
+    CmpBr3 { eq: u32, lt: u32, gt: u32 },
     /// Indirect jump through an inline table; `idx` is in range, zero
     /// extended, and dead afterwards (the instruction overwrites it).
     JumpTable { idx: Reg, start: u32, len: u32 },
@@ -621,6 +669,7 @@ impl MInst {
                     v(base, Use);
                     v(index, Use)
                 }
+                AMode::SlotIndex { index, .. } => v(index, Use),
                 AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. } => {}
             }
         }
@@ -636,11 +685,18 @@ impl MInst {
             | MInst::LoadSymbol { rd, .. }
             | MInst::LoadFs { rd, .. }
             | MInst::SymbolAddr { rd, .. }
+            | MInst::TlsExec { rd, .. }
             | MInst::StackAddr { rd, .. } => v(rd, Def),
-            MInst::Alu { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } => {
+            MInst::Alu { rd, rn, rm, .. } | MInst::Crc32 { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
+            }
+            MInst::Sha256Rnds2 { rd, rn, rm } => {
+                v(rd, Def);
+                v(rn, Use);
+                v(rm, Use);
+                v(&mut rr(xmm(0)), Use)
             }
             MInst::AluImm { rd, rn, .. }
             | MInst::Un { rd, rn, .. }
@@ -658,8 +714,10 @@ impl MInst {
             | MInst::IntToF { rd, rn, .. }
             | MInst::U64ToF { rd, rn, .. }
             | MInst::FToInt { rd, rn, .. }
+            | MInst::CvtFToSi { rd, rn, .. }
             | MInst::GprToXmm { rd, rn, .. }
-            | MInst::XmmToGpr { rd, rn, .. } => {
+            | MInst::XmmToGpr { rd, rn, .. }
+            | MInst::F16Cvt { rd, rn, .. } => {
                 v(rd, Def);
                 v(rn, Use)
             }
@@ -673,7 +731,11 @@ impl MInst {
                 v(rm, Use)
             }
             MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } | MInst::BtImm { rn, .. } => v(rn, Use),
-            MInst::LockAluImm { mem, .. } | MInst::TestMemImm { mem, .. } | MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
+            MInst::AluMemImm { mem, .. } | MInst::TestMemImm { mem, .. } | MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
+            MInst::AluMemReg { rs, mem, .. } => {
+                v(rs, Use);
+                amode(mem, &mut v);
+            }
             MInst::CmpMem { rn, mem, .. } | MInst::TestMem { rn, mem, .. } => {
                 v(rn, Use);
                 amode(mem, &mut v)
@@ -739,9 +801,10 @@ impl MInst {
                 amode(mem, &mut v);
                 v(rs, Use)
             }
-            MInst::Mfence | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::Trap { .. } | MInst::CondBr { .. } => {}
+            MInst::Mfence | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::Trap { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } => {}
             MInst::Call { info, .. }
             | MInst::RawCall { info, .. }
+            | MInst::Asm { info, .. }
             | MInst::TlsAddr { info, .. }
             | MInst::Ret { info }
             | MInst::TailCall { info, .. } => {
@@ -807,6 +870,7 @@ impl MInst {
             MInst::Alu { .. }
                 | MInst::AluImm { .. }
                 | MInst::AluMem { .. }
+                | MInst::Crc32 { .. }
                 | MInst::Un { .. }
                 | MInst::Shift { .. }
                 | MInst::ShiftImm { .. }
@@ -815,6 +879,7 @@ impl MInst {
                 | MInst::FCmov { .. }
                 | MInst::VAlu { .. }
                 | MInst::VAluImm { .. }
+                | MInst::Sha256Rnds2 { .. }
                 | MInst::VAluMem { .. }
                 | MInst::VShiftImm { .. }
                 | MInst::VInsr { .. }
@@ -836,9 +901,10 @@ impl MInst {
 
     pub fn clobbers(&self, infos: &[CallInfo]) -> Option<PRegSet> {
         match self {
-            MInst::Call { info, .. } | MInst::RawCall { info, .. } | MInst::CallInd { info, .. } | MInst::TlsAddr { info, .. } => {
+            MInst::Call { info, .. } | MInst::RawCall { info, .. } | MInst::Asm { info, .. } | MInst::CallInd { info, .. } | MInst::TlsAddr { info, .. } => {
                 Some(infos[*info as usize].clobbers)
             }
+            MInst::F16Cvt { .. } => Some(PRegSet::EMPTY.with(RAX).with(RCX).with(RDX)),
             _ => None,
         }
     }
@@ -851,6 +917,7 @@ impl MInst {
                 | MInst::Cmov { .. }
                 | MInst::FCmov { .. }
                 | MInst::CondBr { .. }
+                | MInst::CmpBr3 { .. }
                 | MInst::Alu { op: AluOp::Adc | AluOp::Sbb, .. }
                 | MInst::AluImm { op: AluOp::Adc | AluOp::Sbb, .. }
         )
@@ -884,9 +951,12 @@ impl MInst {
                 | MInst::FConst { .. }
                 | MInst::VConst { .. }
                 | MInst::SymbolAddr { .. }
+                | MInst::TlsExec { initial: false, .. }
                 | MInst::StackAddr { .. }
                 | MInst::GprToXmm { .. }
                 | MInst::XmmToGpr { .. }
+                | MInst::Crc32 { .. }
+                | MInst::Sha256Rnds2 { .. }
         )
     }
 }

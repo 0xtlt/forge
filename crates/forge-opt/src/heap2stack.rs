@@ -503,7 +503,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
             }
             done.push(pb);
             let keep: SmallVec<[bool; 8]> = f.block_params(pb).iter().map(|v| !params.iter().any(|p| p.0 == *v)).collect();
-            let inc: SmallVec<[(Inst, u32); 4]> = incoming[pb.index()].iter().map(|&(t, e)| (t, e as u32)).collect();
+            let inc: SmallVec<[(Inst, u32); 4]> = incoming[pb.index()].iter().copied().collect();
             remove_block_params(f, pb, &keep, &inc);
         }
     }

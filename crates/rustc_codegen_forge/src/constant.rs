@@ -320,6 +320,20 @@ pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definiti
         tcx.dcx().fatal(format!("`{symbol_name}` declared as both a static and a function"));
     }
     let id = mcx.module.declare_data(symbol_name, linkage, kind);
+    if definition && attrs.flags.intersects(CodegenFnAttrFlags::USED_COMPILER | CodegenFnAttrFlags::USED_LINKER) {
+        mcx.module.decls.datas[id.index()].used = true;
+    }
+    if definition && let Some(section) = attrs.link_section {
+        if tls {
+            tcx.dcx().fatal(format!(
+                "thread-local static `{symbol_name}` with #[link_section = \"{}\"] is not supported by rustc_codegen_forge",
+                section.as_str()
+            ));
+        }
+        if !kind.is_macho_initializer() {
+            mcx.module.decls.datas[id.index()].section = Some(section.as_str().to_string());
+        }
+    }
     mcx.statics.insert(def_id, (id, definition));
     id
 }
@@ -374,7 +388,7 @@ pub(crate) fn define_all_allocs(mcx: &mut ModuleCx<'_>) {
                 let decl = mcx.module.decls.data(id);
                 if crate::is_win64(&tcx.sess.target)
                     && !tcx.sess.opts.cg.linker_plugin_lto.enabled()
-                    && (tcx.crate_types().contains(&rustc_structures::CrateType::Rlib)
+                    && (tcx.crate_types().contains(&crate::CrateType::Rlib)
                         || tcx.sess.lto() == rustc_session::config::Lto::Thin)
                     && matches!(decl.linkage, Linkage::Export | Linkage::Weak | Linkage::Hidden)
                     && decl.kind != DataKind::ThreadLocal

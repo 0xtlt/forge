@@ -155,3 +155,45 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], windows: bool) -> Result<Ab
     }
     Ok(info)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f16_sysv_and_win64_classification() {
+        let mut params = vec![Type::F16; 10];
+        params.push(Type::I64);
+        let sig = Signature::new(&params, &[Type::F16]);
+
+        // System V: xmm0..xmm7, then 8-byte stack slots; i64 uses rdi.
+        let sysv = classify(&sig, &[], false).unwrap();
+        assert_eq!(sysv.num_xmm, 8);
+        for i in 0..8u8 {
+            assert_eq!(sysv.args[i as usize], ArgLoc::Reg(xmm(i)));
+        }
+        assert_eq!(sysv.args[8], ArgLoc::Stack(0));
+        assert_eq!(sysv.args[9], ArgLoc::Stack(8));
+        assert_eq!(sysv.args[10], ArgLoc::Reg(RDI));
+        assert_eq!(sysv.rets.as_slice(), &[ArgLoc::Reg(xmm(0))]);
+
+        // Win64: positional xmm0..xmm3, then 8-byte stack slots after 32-byte home space.
+        let win = classify(&sig, &[], true).unwrap();
+        for i in 0..4u8 {
+            assert_eq!(win.args[i as usize], ArgLoc::Reg(xmm(i)));
+        }
+        assert_eq!(win.args[4], ArgLoc::Stack(32));
+        assert_eq!(win.args[9], ArgLoc::Stack(72));
+        assert_eq!(win.args[10], ArgLoc::Stack(80));
+        assert_eq!(win.rets.as_slice(), &[ArgLoc::Reg(xmm(0))]);
+
+        // Win64 mixed int + f16 uses positional slot assignment.
+        let mixed = Signature::new(&[Type::I32, Type::F16, Type::I64, Type::F16, Type::F16], &[Type::F16]);
+        let win_mixed = classify(&mixed, &[], true).unwrap();
+        assert_eq!(
+            win_mixed.args.as_slice(),
+            &[ArgLoc::Reg(RCX), ArgLoc::Reg(xmm(1)), ArgLoc::Reg(R8), ArgLoc::Reg(xmm(3)), ArgLoc::Stack(32)]
+        );
+        assert_eq!(win_mixed.rets.as_slice(), &[ArgLoc::Reg(xmm(0))]);
+    }
+}

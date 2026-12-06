@@ -8,7 +8,7 @@
 //! forge <any other cargo command>    # passed to cargo unchanged
 //! forge watch [-x CMD]... [-w PATH]  # run forge commands again when sources change
 //! forge test --fast [-j N] ...       # every test in its own process, in parallel
-//! forge store status | gc | verify | path  # the shared build store
+//! forge store status | gc | verify | path | config  # the shared build store
 //! forge worktree seed [FROM]         # reuse another worktree's target dir
 //! forge du [DIR]                     # real disk use of a target dir
 //! forge dist [--targets LIST]        # release archives + SHA256SUMS per target
@@ -67,10 +67,23 @@ mod watch;
 mod worktree;
 mod wrapper;
 
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use forge::{CompileOptions, OptLevel};
+
+/// Collapse parent components without resolving symbolic links.
+fn normalized_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => drop(out.pop()),
+            part => out.push(part),
+        }
+    }
+    out
+}
 
 struct Args {
     cmd: String,
@@ -105,6 +118,7 @@ fn usage() -> ExitCode {
          \x20             [--filter SUBSTR] [--ignored | --include-ignored] [--list] [--no-capture]\n\
          \x20                  every test in its own process, in parallel (forge test --fast --help)\n\
          \x20 forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path\n\
+         \x20 forge store config [set [--project [DIR]] PATH | unset [--project [DIR]]]\n\
          \x20 forge du [DIR]                     real disk use of a target dir\n\
          \x20 forge worktree seed [FROM] [--force]   clone another worktree's dependencies into target\n\
          \x20 forge dist [--targets LIST] [--out-dir DIR] [--format auto|tar.gz|zip|none] [--dry-run] [--json]\n\
@@ -138,7 +152,7 @@ fn usage() -> ExitCode {
          \x20 forge docker prepare [--recipe-path recipe.json]   the manifests and lockfile, no sources\n\
          \x20 forge docker cook [--recipe-path recipe.json] [--release] [--target T] [build args]\n\
          \x20                  compile the recipe's dependencies only\n\n\
-         environment: FORGE_STORE (default ~/.forge/store), FORGE_HOME, FORGE_BACKEND, FORGE_THREADS,\n\
+         environment: FORGE_STORE (overrides $FORGE_HOME/config.toml; default ~/.forge/store), FORGE_HOME, FORGE_BACKEND, FORGE_THREADS,\n\
          \x20 FORGE_JOBS (cargo's -j), FORGE_CODEGEN_THREADS (per rustc), FORGE_SCHEDULER=0 (do not\n\
          \x20 share the CPU budget with the other builds of the machine),\n\
          \x20 FORGE_BUILD_STD=1 (build and run: compile std with Forge too, once per toolchain and flags)\n\
@@ -475,6 +489,40 @@ fn child_status_preserves_the_windows_exit_code() {
     }
 }
 
+fn dist_or_cross_args(argv: &[String]) -> Option<(&str, Vec<String>)> {
+    match argv {
+        [cmd, rest @ ..] if matches!(cmd.as_str(), "dist" | "cross") => {
+            Some((cmd.as_str(), rest.to_vec()))
+        }
+        [tc, cmd, rest @ ..] if tc.len() > 1 && tc.starts_with('+') && matches!(cmd.as_str(), "dist" | "cross") => {
+            let mut args = Vec::with_capacity(rest.len() + 1);
+            args.push(tc.clone());
+            args.extend(rest.iter().cloned());
+            Some((cmd.as_str(), args))
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn prefixed_toolchain_reaches_dist_and_cross() {
+    let args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        dist_or_cross_args(&args(&["+nightly-2026-11-13", "dist", "--dry-run"])),
+        Some(("dist", args(&["+nightly-2026-11-13", "--dry-run"])))
+    );
+    assert_eq!(
+        dist_or_cross_args(&args(&["+1.100.1", "cross", "linux-x64", "check"])),
+        Some(("cross", args(&["+1.100.1", "linux-x64", "check"])))
+    );
+    assert_eq!(
+        dist_or_cross_args(&args(&["dist", "--json"])),
+        Some(("dist", args(&["--json"])))
+    );
+    assert_eq!(dist_or_cross_args(&args(&["+nightly", "build"])), None);
+    assert_eq!(dist_or_cross_args(&args(&["+", "dist"])), None);
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args_os();
     let argv0 = args.next();
@@ -502,6 +550,13 @@ fn main() -> ExitCode {
     if std::env::var_os("__FORGE_WRAPPER").is_some() && argv.first().is_some_and(|arg| rustc_like(arg)) {
         return child_exit_code(wrapper::run(&argv));
     }
+    if let Some((cmd, args)) = dist_or_cross_args(&argv) {
+        return child_exit_code(match cmd {
+            "dist" => dist::dist_cmd(&args),
+            "cross" => dist::cross_cmd(&args),
+            _ => unreachable!(),
+        });
+    }
     match argv.first().map(String::as_str) {
         None | Some("-h" | "--help") => return usage(),
         Some("help") if argv.len() == 1 => return usage(),
@@ -513,8 +568,6 @@ fn main() -> ExitCode {
         #[cfg(unix)]
         Some("worktree") => return child_exit_code(worktree::cmd(&argv[1..])),
         Some("du") => return child_exit_code(front::du_cmd(&argv[1..])),
-        Some("dist") => return child_exit_code(dist::dist_cmd(&argv[1..])),
-        Some("cross") => return child_exit_code(dist::cross_cmd(&argv[1..])),
         Some("doctor") => return child_exit_code(doctor::run(&argv[1..])),
         Some("audit") => return child_exit_code(audit::run(&argv[1..])),
         Some("unused") => return child_exit_code(deps::unused_cmd(&argv[1..])),
@@ -527,7 +580,14 @@ fn main() -> ExitCode {
         }
         Some("setup") => return child_exit_code(front::setup_cmd(&argv[1..])),
         Some("size" | "bloat") => return child_exit_code(size::cmd(&argv[1..])),
+        Some(tc) if tc.len() > 1 && tc.starts_with('+') && matches!(argv.get(1).map(String::as_str), Some("size" | "bloat")) => {
+            return child_exit_code(size::cmd_with_toolchain(Some(tc), &argv[2..]));
+        }
         Some("timings") => return child_exit_code(timings::cmd(&argv[1..])),
+        Some(tc) if tc.len() > 1 && tc.starts_with('+') && argv.get(1).map(String::as_str) == Some("timings") => {
+            let args: Vec<String> = std::iter::once(tc.to_string()).chain(argv[2..].iter().cloned()).collect();
+            return child_exit_code(timings::cmd(&args));
+        }
         Some("watch") => return child_exit_code(watch::cmd(&argv[1..])),
         Some(_) if test_runner::wanted(&argv) => return child_exit_code(test_runner::run(&argv)),
         Some(_) => return child_exit_code(front::cargo(&argv)),

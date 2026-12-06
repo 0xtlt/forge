@@ -479,8 +479,10 @@ fn niche_eq_run(f: &mut Function) -> bool {
                     if f.value_type(a) == f.value_type(raw[0]) && f.value_type(b) == f.value_type(raw[1]) {
                         return Some(u128::from(cc == IntCC::Ne));
                     }
-                    if let (Some(&InstData::Unary { op: ao, .. }), Some(&InstData::Unary { op: bo, .. })) = (f.value_inst_data(a), f.value_inst_data(b)) {
-                        if ao == bo { return Some(u128::from(cc == IntCC::Ne)); }
+                    if let (Some(&InstData::Unary { op: ao, .. }), Some(&InstData::Unary { op: bo, .. })) = (f.value_inst_data(a), f.value_inst_data(b))
+                        && ao == bo
+                    {
+                        return Some(u128::from(cc == IntCC::Ne));
                     }
                 }
                 Some(crate::fold::icmp(cc, f.value_type(a), get(a)?, get(b)?) as u128)

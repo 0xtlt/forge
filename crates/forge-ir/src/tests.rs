@@ -359,14 +359,15 @@ fn debug_info_round_trip_and_merge() {
     assert_eq!(module_to_string(&a), ta);
     let f = a.body(a.decls.func_by_name("f").unwrap()).unwrap();
     assert_eq!(f.locs.iter().map(|&l| unpack_loc(l)).collect::<Vec<_>>(), [(1, 7, 5), (1, 7, 5), (1, 9, 0)]);
-    let b = parse_module(&unit("/b", "g", &["src/lib.rs", "/abs/x.rs"], 1)).unwrap();
+    let (dir, abs) = if cfg!(windows) { ("C:/work/b", "D:/src/x.rs") } else { ("/b", "/abs/x.rs") };
+    let b = parse_module(&unit(dir, "g", &["src/lib.rs", abs], 1)).unwrap();
     let c = parse_module(&unit("/a", "h", &["src/lib.rs"], 0)).unwrap();
     let m = crate::merge_modules(vec![a, b, c]);
     let d = m.decls.debug.as_ref().unwrap();
     assert_eq!((d.name.as_str(), d.comp_dir.as_str()), ("f", "/a"));
     // `unused.rs` and `dead`'s file are not named by a kept function;
     // `h`'s file is `f`'s.
-    assert_eq!(d.files, ["src/lib.rs", "/abs/x.rs"]);
+    assert_eq!(d.files, ["src/lib.rs", abs]);
     let lines = |name: &str| {
         let id = m.decls.func_by_name(name).unwrap();
         let df = d.funcs.iter().find(|x| x.func == id).unwrap();
@@ -484,6 +485,53 @@ fn rejects_mixed_pointer_widths_when_merging_and_decoding() {
     let legacy = crate::sidecar::decode_binary_module(&legacy).unwrap();
     assert!(!legacy.decls.ptr_32);
     assert!(!legacy.bodies[0].as_ref().unwrap().ptr_32);
+}
+
+#[test]
+fn data_section_survives_text_wire_and_merge() {
+    let source = concat!(
+        "data @a export data align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\" section \"__DATA,__col,regular,no_dead_strip\"\n",
+        "data @b export bss align 8 zero 16 section \"my_registry\"\n",
+        "data @c export data align 8 = \"\\01\\00\\00\\00\\00\\00\\00\\00\"\n",
+    );
+    let m = parse_module(source).unwrap();
+    let section = |m: &crate::Module, n: &str| m.decls.data(m.decls.data_by_name(n).unwrap()).section.clone();
+    assert_eq!(section(&m, "a").as_deref(), Some("__DATA,__col,regular,no_dead_strip"));
+    assert_eq!(section(&m, "b").as_deref(), Some("my_registry"));
+    assert_eq!(section(&m, "c"), None);
+    assert_eq!(module_to_string(&parse_module(&module_to_string(&m)).unwrap()), module_to_string(&m));
+    let payload = crate::sidecar::encode_wire_module(&m).unwrap();
+    let back = crate::sidecar::decode_wire_module(&payload).unwrap();
+    for n in ["a", "b", "c"] {
+        assert_eq!(section(&back, n), section(&m, n), "{n}");
+    }
+    let merged = crate::try_merge_modules(vec![parse_module("data @a import data align 8 zero 8\n").unwrap(), m.clone()]).unwrap();
+    assert_eq!(section(&merged, "a").as_deref(), Some("__DATA,__col,regular,no_dead_strip"));
+}
+
+#[test]
+fn used_data_survives_text_wire_and_merge() {
+    let source = concat!(
+        "data @a export rodata align 1 = \"a\" used\n",
+        "data @b local rodata align 1 = \"b\"\n",
+    );
+    let m = parse_module(source).unwrap();
+    let used = |m: &crate::Module, n: &str| m.decls.data(m.decls.data_by_name(n).unwrap()).used;
+    assert!(used(&m, "a") && !used(&m, "b"));
+    assert!(m.decls.data(m.decls.data_by_name("a").unwrap()).is_root());
+    assert!(!m.decls.data(m.decls.data_by_name("b").unwrap()).is_root());
+
+    let printed = module_to_string(&m);
+    assert!(printed.contains("= \"a\" used\n"), "{printed}");
+    let text = parse_module(&printed).unwrap();
+    assert!(used(&text, "a") && !used(&text, "b"));
+    let payload = crate::sidecar::encode_wire_module(&m).unwrap();
+    let wire = crate::sidecar::decode_wire_module(&payload).unwrap();
+    assert!(used(&wire, "a") && !used(&wire, "b"));
+    let imported = parse_module("data @a import rodata align 1 = \"\0\"\n").unwrap();
+    let merged = crate::try_merge_modules(vec![imported, m.clone()]).unwrap();
+    assert!(used(&merged, "a"));
+    assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("used statics"));
 }
 
 #[test]

@@ -21,6 +21,8 @@ use rustc_middle::ty::layout::{
     self, FnAbiError, FnAbiOf, FnAbiOfHelpers, FnAbiRequest, HasTypingEnv, LayoutError, LayoutOf, LayoutOfHelpers,
     TyAndLayout,
 };
+#[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt, TypeFoldable, TypeVisitableExt};
 use rustc_span::{BytePos, SourceFile, Span, Spanned};
 use rustc_target::callconv::FnAbi;
@@ -60,6 +62,8 @@ pub(crate) struct ModuleCx<'tcx> {
     def_path_names: FxHashMap<rustc_hir::def_id::DefId, String>,
     /// Cached `fp16` target-feature check per `DefId` (AArch64 only, when `explicit_fp16` is `None`).
     fp16_defs: FxHashMap<rustc_hir::def_id::DefId, bool>,
+    /// Cached bitmask of `std_detect` x86 `Feature` discriminants kept by `codegen_cpuid`.
+    pub(crate) x86_detect_kept_mask: Option<Option<u128>>,
     /// Per-CGU caches for rustc's `layout_of` and `fn_abi_of_instance` queries.
     layouts: RefCell<FxHashMap<Ty<'tcx>, TyAndLayout<'tcx>>>,
     fn_abis: RefCell<FxHashMap<Instance<'tcx>, &'tcx FnAbi<'tcx, Ty<'tcx>>>>,
@@ -109,6 +113,8 @@ impl<'tcx> ModuleCx<'tcx> {
         // mode; the IR's `Basic` serves Forge IR written by hand.
         let stack_protector = match tcx.sess.stack_protector() {
             rustc_target::spec::StackProtector::None => forge_ir::StackProtector::None,
+            #[cfg(not(forge_rustc_1_102))]
+            rustc_target::spec::StackProtector::Basic => forge_ir::StackProtector::Basic,
             rustc_target::spec::StackProtector::Strong => forge_ir::StackProtector::Strong,
             rustc_target::spec::StackProtector::All => forge_ir::StackProtector::All,
         };
@@ -149,6 +155,7 @@ impl<'tcx> ModuleCx<'tcx> {
             last_debug_line: None,
             def_path_names: FxHashMap::default(),
             fp16_defs: FxHashMap::default(),
+            x86_detect_kept_mask: None,
             layouts: RefCell::new(FxHashMap::default()),
             fn_abis: RefCell::new(FxHashMap::default()),
             explicit_fp16,
@@ -353,7 +360,15 @@ impl<'tcx> LayoutOfHelpers<'tcx> for FullyMonomorphizedLayoutCx<'tcx> {
 impl<'tcx> FnAbiOfHelpers<'tcx> for FullyMonomorphizedLayoutCx<'tcx> {
     #[inline]
     fn handle_fn_abi_err(&self, err: FnAbiError<'tcx>, span: Span, req: FnAbiRequest<'tcx>) -> ! {
-        layout::codegen_handle_fn_abi_err(self.0, err, span, req).raise_fatal()
+        #[cfg(forge_rustc_1_100)]
+        {
+            layout::codegen_handle_fn_abi_err(self.0, err, span, req).raise_fatal()
+        }
+        #[cfg(not(forge_rustc_1_100))]
+        {
+            let FnAbiError::Layout(err) = err;
+            self.0.sess.dcx().span_fatal(span, format!("failed to get fn abi for `{req:?}`: {err}"))
+        }
     }
 }
 
@@ -385,7 +400,7 @@ pub(crate) fn scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Type {
     try_scalar_to_ir(tcx, s).unwrap_or_else(|| match s.primitive() {
         // Names the plugin: the wrapper then compiles the crate with LLVM.
         Primitive::Float(rustc_abi::Float::F16) => tcx.dcx().fatal(format!(
-            "rustc_codegen_forge: scalar f16 is only supported on AArch64 targets, not `{}`",
+            "rustc_codegen_forge: scalar f16 is only supported on AArch64 and x86_64 targets, not `{}`",
             tcx.sess.target.llvm_target
         )),
         other => tcx.dcx().fatal(format!("{other:?} is not supported by rustc_codegen_forge")),
@@ -408,7 +423,7 @@ pub(crate) fn try_scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Option<Type> {
             Integer::I128 => Type::I128,
         },
         Primitive::Float(f) => match f {
-            Float::F16 if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 => Type::F16,
+            Float::F16 if matches!(tcx.sess.target.arch, rustc_target::spec::Arch::AArch64 | rustc_target::spec::Arch::X86_64) => Type::F16,
             Float::F32 => Type::F32,
             Float::F64 => Type::F64,
             Float::F128 if crate::is_win64(&tcx.sess.target) => Type::V128,
@@ -1691,6 +1706,7 @@ pub(crate) fn codegen_place<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, place: Plac
         match elem {
             PlaceElem::Deref => cplace = cplace.place_deref(fx),
             PlaceElem::OpaqueCast(ty) => bug(format_args!("OpaqueCast({ty}) in codegen")),
+            #[cfg(forge_rustc_1_100)]
             PlaceElem::PhantomDeref => bug(format_args!("PhantomDeref in codegen")),
             PlaceElem::UnwrapUnsafeBinder(ty) => {
                 let ty = fx.monomorphize(ty);
@@ -2149,14 +2165,27 @@ fn codegen_inline_asm<'tcx>(
     // nothing, so only the compile-time (baseline) features are used and
     // code behind run-time detection is never selected.
     let no_features = !native_detection && (code.contains("cpuid") || code == "xgetbv");
+    let hint = matches!(code.as_str(), "nop" | "pause" | "mfence" | "lfence" | "sfence");
     match code.as_str() {
-        "" | "nop" | "yield" | "pause" => {}
+        "" => {}
+        // x86 hints and fences are the exact instruction when the assembler is at hand.
+        _ if hint && crate::asm::codegen_x86(fx, template, operands, options, span, false) => {
+            match targets.first() {
+                Some(&t) => {
+                    let b = fx.get_block(t);
+                    fx.bcx.jump(b, &[]);
+                }
+                None => fx.bcx.trap(1),
+            }
+            return;
+        }
+        "nop" | "yield" | "pause" => {}
         "isb" | "isbsy" | "dmbish" | "dmbsy" | "dsbish" | "dsbsy" | "mfence" | "lfence" | "sfence" => {
             fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst)
         }
         _ if no_features => {}
-        // Other supported templates: a wrapper for the system assembler.
-        _ if crate::asm::codegen_x86(fx, template, operands, options) || crate::asm::codegen_out_of_line(fx, template, operands) => {
+        // Other supported templates: in place on x86-64, else a wrapper for the system assembler.
+        _ if crate::asm::codegen_x86(fx, template, operands, options, span, true) || crate::asm::codegen_out_of_line(fx, template, operands) => {
             match targets.first() {
                 Some(&t) => {
                     let b = fx.get_block(t);

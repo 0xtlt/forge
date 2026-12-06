@@ -834,6 +834,8 @@ fn forward_reloads_with_preds(
             ri += 1;
         }
         let has_block_remat = ri < remat_defs.len() && remat_defs[ri] < blk.inst_end;
+        let tail = if ins.is_none() { after_invoking_call(f, b) } else { None };
+        let mut at_call: Option<Holds> = None;
         if !(holds.is_empty() && ei == ee && !has_block_remat) {
             let mut i = blk.inst_start;
             while i < blk.inst_end {
@@ -847,6 +849,9 @@ fn forward_reloads_with_preds(
                     if next_i > i {
                         i = next_i;
                     }
+                }
+                if tail == Some(i) && ei < ee {
+                    at_call = Some(holds.clone());
                 }
                 while ei < ee && edits[ei].gap <= i {
                     kept.extend(forward_edit(&mut holds, edits[ei]));
@@ -866,6 +871,9 @@ fn forward_reloads_with_preds(
                 kept.extend(forward_edit(&mut holds, edits[ei]));
                 ei += 1;
             }
+        }
+        if let Some(c) = at_call {
+            holds.retain(|h| c.contains(h));
         }
     }
     out.edits = kept;
@@ -1301,7 +1309,7 @@ fn place_slots(
                     i += 1;
                 }
             }
-            for p in run.chunks_exact(2).filter(|p| p[0] != p[1]) {
+            for p in run.as_chunks::<2>().0.iter().filter(|p| p[0] != p[1]) {
                 want.push((p[0].min(p[1]), p[0].max(p[1]), at));
             }
         }

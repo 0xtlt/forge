@@ -30,18 +30,22 @@ fn main() {
     }
     println!("brand {:?}", String::from_utf8_lossy(&brand).trim_end_matches('\0'));
     println!(
-        "sse2 {} sse3 {} ssse3 {} sse4.1 {} sse4.2 {} popcnt {} avx {} avx2 {} bmi1 {} bmi2 {} lzcnt {} fma {} aes {}",
+        "sse2 {} popcnt {} lzcnt {}",
         is_x86_feature_detected!("sse2"),
+        is_x86_feature_detected!("popcnt"),
+        is_x86_feature_detected!("lzcnt"),
+    );
+    #[cfg(all(windows, target_env = "gnu"))]
+    println!(
+        "sse3 {} ssse3 {} sse4.1 {} sse4.2 {} avx {} avx2 {} bmi1 {} bmi2 {} fma {} aes {}",
         is_x86_feature_detected!("sse3"),
         is_x86_feature_detected!("ssse3"),
         is_x86_feature_detected!("sse4.1"),
         is_x86_feature_detected!("sse4.2"),
-        is_x86_feature_detected!("popcnt"),
         is_x86_feature_detected!("avx"),
         is_x86_feature_detected!("avx2"),
         is_x86_feature_detected!("bmi1"),
         is_x86_feature_detected!("bmi2"),
-        is_x86_feature_detected!("lzcnt"),
         is_x86_feature_detected!("fma"),
         is_x86_feature_detected!("aes"),
     );
@@ -54,6 +58,10 @@ fn main() {
     unsafe fn lz(x: u64) -> u64 {
         _lzcnt_u64(x)
     }
+    #[target_feature(enable = "avx2")]
+    unsafe fn avx2_guard() {
+        _mm256_zeroupper();
+    }
     let x = std::hint::black_box(0x00f0_1234_5678_9abcu64);
     if is_x86_feature_detected!("popcnt") {
         println!("popcnt {}", unsafe { pop(x) });
@@ -61,6 +69,10 @@ fn main() {
     if is_x86_feature_detected!("lzcnt") {
         println!("lzcnt {}", unsafe { lz(x) });
     }
+    if is_x86_feature_detected!("avx2") {
+        unsafe { avx2_guard() };
+    }
+    println!("avx2_guard ok");
     // Callee-saved registers survive the instruction.
     let mut keep = [0u64; 6];
     for (i, k) in keep.iter_mut().enumerate() {

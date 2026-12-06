@@ -63,6 +63,11 @@ impl PrivateDir {
         &self.path
     }
 
+    /// Leave the directory and its contents on disk.
+    pub fn keep(mut self) -> PathBuf {
+        std::mem::take(&mut self.path)
+    }
+
     /// Creates the file `name` in the directory, failing if anything
     /// (a symlink included) is already there.
     pub fn create_file(&self, name: &str) -> io::Result<File> {
@@ -77,7 +82,9 @@ impl PrivateDir {
 impl Drop for PrivateDir {
     fn drop(&mut self) {
         // Does not follow symlinks inside the directory.
-        let _ = fs::remove_dir_all(&self.path);
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 

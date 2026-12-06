@@ -274,7 +274,7 @@ fn glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
     dirs
 }
 
-pub fn load_workspace(manifest: &Path) -> Result<Workspace, String> {
+fn load_workspace(manifest: &Path, with_members: bool) -> Result<Workspace, String> {
     let (text, doc) = read_doc(manifest)?;
     let root = manifest.parent().unwrap_or(Path::new("."));
     let mut w = Workspace { manifest: manifest.to_path_buf(), ..Default::default() };
@@ -285,6 +285,9 @@ pub fn load_workspace(manifest: &Path) -> Result<Workspace, String> {
         }
     }
     w.ignored = metadata_ignores(Some(ws));
+    if !with_members {
+        return Ok(w);
+    }
     let exclude: Vec<PathBuf> = string_list(ws.get("exclude")).iter().flat_map(|p| glob(root, p)).collect();
     let mut members = Vec::new();
     if doc.get("package").is_some() {
@@ -298,8 +301,64 @@ pub fn load_workspace(manifest: &Path) -> Result<Workspace, String> {
             }
         }
     }
+    add_path_members(&mut members, root, ws);
     w.members = members;
     Ok(w)
+}
+
+/// Follow path dependencies not already listed in `members`. An inherited
+/// path is relative to the workspace root, not to the member using it.
+fn add_path_members(members: &mut Vec<PathBuf>, root: &Path, ws: &toml_edit::Item) {
+    // Cargo compares path dependencies against literal exclude paths.
+    let excluded: Vec<_> = string_list(ws.get("exclude")).iter().map(|p| workspace_path(root, Path::new(p))).collect();
+    let mut seen: HashSet<_> = members.iter().filter_map(|m| m.canonicalize().ok()).collect();
+    let mut next = 0;
+    while next < members.len() {
+        let member = members[next].clone();
+        next += 1;
+        // load_package reports manifest errors for the selected packages.
+        let Ok((_, package)) = read_doc(&member) else { continue };
+        let dir = member.parent().unwrap_or(root);
+        for (_, _, table) in dep_tables(&package) {
+            for (name, dep) in table.iter() {
+                let (base, spec) = if dep.get("workspace").and_then(|v| v.as_bool()) == Some(true) {
+                    let Some(shared) = ws.get("dependencies").and_then(|t| t.get(name)) else { continue };
+                    (root, shared)
+                } else {
+                    (dir, dep)
+                };
+                let Some(path) = spec.get("path").and_then(|v| v.as_str()) else { continue };
+                let m = workspace_path(base, Path::new(path)).join("Cargo.toml");
+                let Ok(id) = m.canonicalize() else { continue };
+                if seen.contains(&id) || excluded.iter().any(|d| m.starts_with(d)) {
+                    continue;
+                }
+                if !m.starts_with(root) {
+                    let Ok((_, external)) = read_doc(&m) else { continue };
+                    let owner = external.get("package").and_then(|p| p.get("workspace")).and_then(|v| v.as_str());
+                    if owner.and_then(|p| m.parent()?.join(p).canonicalize().ok()).as_deref() != Some(root) {
+                        continue;
+                    }
+                }
+                seen.insert(id);
+                members.push(m);
+            }
+        }
+    }
+}
+
+fn workspace_path(base: &Path, path: &Path) -> PathBuf {
+    let joined = crate::normalized_path(&base.join(path));
+    // Match the root's verbatim drive or share prefix without resolving
+    // links inside the volume.
+    #[cfg(windows)]
+    if path.is_absolute()
+        && let Some(volume) = joined.ancestors().last()
+        && let Ok(prefix) = volume.canonicalize()
+    {
+        return prefix.join(joined.strip_prefix(volume).unwrap());
+    }
+    joined
 }
 
 /// The workspace root manifest above (or at) `manifest`, if any.
@@ -321,7 +380,7 @@ pub fn targets(manifest_path: Option<&Path>, workspace: bool) -> Result<(Option<
     let manifest = manifest.canonicalize().map_err(|e| format!("{}: {e}", manifest.display()))?;
     let (_, doc) = read_doc(&manifest)?;
     let virtual_manifest = doc.get("package").is_none();
-    let ws = workspace_root(&manifest).map(|m| load_workspace(&m)).transpose()?;
+    let ws = workspace_root(&manifest).map(|m| load_workspace(&m, workspace || m == manifest)).transpose()?;
     let manifests = if workspace || virtual_manifest {
         match &ws {
             Some(w) => w.members.clone(),
@@ -1065,16 +1124,6 @@ pub fn classify(name: &str, project: Option<Version>, req: &VersionReq, releases
     Outdated { name: name.to_string(), project, compat, latest }
 }
 
-/// The lock file entry of a workspace member: a path package of that
-/// name (and version, when two share the name).
-fn lock_owner(lock: &Lockfile, pkg: &Package) -> Option<usize> {
-    let local: Vec<usize> = lock.packages.iter().enumerate().filter(|(_, p)| p.source.is_none() && p.name == pkg.name).map(|(i, _)| i).collect();
-    match local.as_slice() {
-        [i] => Some(*i),
-        _ => local.into_iter().find(|&i| pkg.version.as_deref() == Some(lock.packages[i].version.as_str())),
-    }
-}
-
 /// The locked version of a dependency: the crates.io package of that name
 /// among the owning member's `dependencies` edges in `Cargo.lock`. When the
 /// member depends on several versions (renamed aliases, target or build
@@ -1159,29 +1208,25 @@ fn outdated(o: &OutdatedOpts) -> Result<i32, String> {
     }
     // Transitive: every crates.io package of the lock file that the
     // selected packages reach.
-    let mut transitive: Vec<(String, Version)> = Vec::new();
+    let lock_edges = lock.as_ref().map(|l| l.edges()).unwrap_or_default();
+    let mut transitive = BTreeSet::new();
     if !o.root_only && let Some(l) = &lock {
-        let edges = l.edges();
         let selected: HashSet<&str> = packages.iter().map(|p| p.name.as_str()).collect();
         let mut stack: Vec<usize> = l.packages.iter().enumerate().filter(|(_, p)| p.source.is_none() && selected.contains(p.name.as_str())).map(|(i, _)| i).collect();
         let mut seen: HashSet<usize> = stack.iter().copied().collect();
         while let Some(i) = stack.pop() {
-            for &d in &edges[i] {
+            for &d in &lock_edges[i] {
                 if seen.insert(d) {
                     stack.push(d);
                 }
             }
         }
-        let direct: HashSet<&str> = packages.iter().flat_map(|p| &p.deps).map(|d| d.package.as_str()).collect();
-        let mut t: Vec<(String, Version)> =
-            seen.iter().map(|&i| &l.packages[i]).filter(|p| p.is_crates_io() && !direct.contains(p.name.as_str())).filter_map(|p| Some((p.name.clone(), Version::parse(&p.version)?))).collect();
-        t.sort();
-        t.dedup();
-        names.extend(t.iter().map(|(n, _)| n.clone()));
-        transitive = t;
+        transitive.extend(seen.iter().map(|&i| &l.packages[i]).filter(|p| p.is_crates_io()).filter_map(|p| Some((p.name.clone(), Version::parse(&p.version)?))));
+        names.extend(transitive.iter().map(|(n, _)| n.clone()));
     }
     let names: Vec<String> = names.into_iter().filter(|n| !local.contains(n.as_str())).collect();
     if !o.offline
+        && !crate::front::offline_mode()
         && let Err(e) = fetch_index(&names)
     {
         eprintln!("forge outdated: warning: {e}; using the cached index");
@@ -1197,10 +1242,9 @@ fn outdated(o: &OutdatedOpts) -> Result<i32, String> {
         }
     }
 
-    let lock_edges = lock.as_ref().map(|l| l.edges()).unwrap_or_default();
     let mut rows = Vec::new();
     for p in &packages {
-        let owner = lock.as_ref().and_then(|l| lock_owner(l, p));
+        let owner = lock.as_ref().and_then(|l| l.local_package(&p.name, p.version.as_deref()));
         // Only exact repeats go: renamed aliases and target tables keep their row.
         let mut seen = HashSet::new();
         for d in p.deps.iter().filter(|d| d.source == Source::Registry) {
@@ -1210,6 +1254,9 @@ fn outdated(o: &OutdatedOpts) -> Result<i32, String> {
             let Some(releases) = index.get(d.package.as_str()) else { continue };
             let req = d.req.as_deref().and_then(VersionReq::parse).unwrap_or_else(|| VersionReq::parse("*").unwrap());
             let project = lock.as_ref().and_then(|l| locked_version(l, &lock_edges, owner, &d.package, &req));
+            if let Some(version) = &project {
+                transitive.remove(&(d.package.clone(), version.clone()));
+            }
             rows.push(Row { package: Some(p.name.clone()), kind: Some(d.kind), target: d.target.clone(), result: classify(&d.key, project, &req, releases) });
         }
     }
@@ -1552,7 +1599,7 @@ fx-lib-in-build = "1"
         for d in ["crates/a", "crates/b", "crates/bb", "tools/x"] {
             fs::create_dir_all(dir.path().join(d)).unwrap();
         }
-        let rel = |v: Vec<PathBuf>| v.iter().map(|p| p.strip_prefix(dir.path()).unwrap().display().to_string()).collect::<Vec<_>>();
+        let rel = |v: Vec<PathBuf>| v.iter().map(|p| p.strip_prefix(dir.path()).unwrap().to_string_lossy().replace('\\', "/")).collect::<Vec<_>>();
         assert_eq!(rel(glob(dir.path(), "crates/*")), ["crates/a", "crates/b", "crates/bb"]);
         assert_eq!(rel(glob(dir.path(), "crates/b?")), ["crates/bb"]);
         assert_eq!(rel(glob(dir.path(), "tools/x")), ["tools/x"]);

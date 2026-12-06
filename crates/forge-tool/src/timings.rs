@@ -716,6 +716,7 @@ fn nice_step(raw: u64) -> u64 {
 
 #[derive(Debug, Default, PartialEq)]
 struct Opts {
+    toolchain: Option<String>,
     release: bool,
     html: Option<String>,
     json: bool,
@@ -746,6 +747,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--top" | "-n" => o.top = value("--top")?.parse().map_err(|_| "--top needs a number".to_string())?,
             "--from-log" => o.from_log = Some(value("--from-log")?),
             "--save-log" => o.save_log = Some(value("--save-log")?),
+            _ if o.toolchain.is_none() && o.cargo.is_empty() && a.len() > 1 && a.starts_with('+') => o.toolchain = Some(a.clone()),
             _ => o.cargo.push(a.clone()),
         }
     }
@@ -756,16 +758,25 @@ fn cpus() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
+fn build_argv(o: &Opts) -> Vec<String> {
+    let mut argv = Vec::new();
+    if let Some(tc) = &o.toolchain {
+        argv.push(tc.clone());
+    }
+    argv.push("build".into());
+    if o.release {
+        argv.push("--release".into());
+    }
+    argv.extend(o.cargo.iter().cloned());
+    argv
+}
+
 /// Runs `forge build` with the log on, and returns its text and exit code.
 fn timed_build(o: &Opts) -> Result<(String, i32), String> {
     let dir = crate::private_tmp::PrivateDir::new("timings").map_err(|e| format!("cannot create a temporary directory: {e}"))?;
     let path = dir.path().join("log");
     dir.create_file("log").map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut argv = vec!["build".to_string()];
-    if o.release {
-        argv.push("--release".into());
-    }
-    argv.extend(o.cargo.iter().cloned());
+    let argv = build_argv(o);
     let start = now_us();
     // Set on cargo's environment (and so of every process it starts), not
     // on this one: no `set_var` while threads may run.
@@ -776,7 +787,7 @@ fn timed_build(o: &Opts) -> Result<(String, i32), String> {
 }
 
 pub fn cmd(args: &[String]) -> i32 {
-    if args.first().is_some_and(|a| a == "-h" || a == "--help") {
+    if args.iter().take_while(|a| *a != "--").any(|a| a == "-h" || a == "--help") {
         eprintln!(
             "usage: forge timings [--release] [--html PATH] [--json] [--top N] [-- <cargo build args...>]\n\n\
              Builds with `forge build`, timing every rustc invocation: store hits and misses,\n\
@@ -796,7 +807,7 @@ pub fn cmd(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let (text, code) = match &o.from_log {
+    let (text, mut code) = match &o.from_log {
         Some(p) => match std::fs::read_to_string(p) {
             Ok(t) => (t, 0),
             Err(e) => {
@@ -816,6 +827,9 @@ pub fn cmd(args: &[String]) -> i32 {
         && let Err(e) = std::fs::write(p, &text)
     {
         eprintln!("forge timings: {p}: {e}");
+        if code == 0 {
+            code = 1;
+        }
     }
     let t = parse_log(&text);
     let s = summarize(&t, cpus());
@@ -973,6 +987,16 @@ mod tests {
     }
 
     #[test]
+    fn toolchain_precedes_build_in_cargo_args() {
+        let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        let o = parse_opts(&a("+nightly-2026-11-13 --release -p foo")).unwrap();
+        assert_eq!(build_argv(&o), a("+nightly-2026-11-13 build --release -p foo"));
+        assert_eq!(cmd(&a("+nightly-2026-11-13 --help")), 0);
+        let forwarded = parse_opts(&a("--manifest-path +project/Cargo.toml")).unwrap();
+        assert_eq!(build_argv(&forwarded), a("build --manifest-path +project/Cargo.toml"));
+    }
+
+    #[test]
     fn the_wrapper_state_becomes_a_unit_line() {
         let dir = crate::store::test_dir("timings-log");
         let path = dir.join("log");
@@ -1044,6 +1068,7 @@ mod tests {
         assert_eq!(cmd(&["--from-log".into(), s(&log_path), "--html".into(), s(&html), "--save-log".into(), s(&json_out)]), 0);
         assert!(std::fs::read_to_string(&html).unwrap().contains("Forge build timings"));
         assert_eq!(std::fs::read_to_string(&json_out).unwrap(), log());
+        assert_eq!(cmd(&["--from-log".into(), s(&log_path), "--save-log".into(), s(&dir)]), 1);
         assert_eq!(cmd(&["--from-log".into(), s(&dir.join("missing"))]), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

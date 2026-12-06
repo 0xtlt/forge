@@ -451,18 +451,6 @@ fn sibling_link(path: &Path) -> Option<PathBuf> {
     (matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none()).then_some(target)
 }
 
-/// `include!("../x")` leaves the parent in the path.
-fn normalized(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::ParentDir => drop(out.pop()),
-            part => out.push(part),
-        }
-    }
-    out
-}
-
 fn is_dep_info(path: &Path) -> bool {
     path.extension() == Some(OsStr::new("d"))
 }
@@ -486,7 +474,7 @@ impl Unit {
             let Ok(text) = fs::read_to_string(file) else { return State::Unknown };
             // rustc adds an empty rule for every source.
             for source in text.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.strip_suffix(':')) {
-                let source = normalized(Path::new(&source.replace("\\ ", " ")));
+                let source = crate::normalized_path(Path::new(&source.replace("\\ ", " ")));
                 if cargo_home.iter().any(|home| source.starts_with(home)) {
                     pinned = true;
                 } else if !(source.starts_with(target) || source.canonicalize().is_ok_and(|s| s.starts_with(target))) {

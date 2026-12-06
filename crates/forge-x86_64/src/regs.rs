@@ -41,7 +41,7 @@ pub fn is_xmm(p: PReg) -> bool {
 }
 /// Hardware register number (0-15).
 #[inline]
-pub fn hw(p: PReg) -> u8 {
+pub const fn hw(p: PReg) -> u8 {
     p.0 & 15
 }
 

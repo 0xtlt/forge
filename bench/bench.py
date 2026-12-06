@@ -1,0 +1,5213 @@
+#!/usr/bin/env python3
+"""Unified 3-way Forge benchmark runner: cargo (LLVM) vs forge <baseline> vs forge <head>.
+
+Zero external dependencies (Python 3.10+ stdlib only).
+
+Suites:
+  - programs   : bench/programs/*.rs (-Copt-level=3 -Cpanic=abort)
+  - synbench   : bench/compile/synbench (cold, warm, no-op, size, runtime, fallbacks)
+  - realworld  : bench/realworld (cold, warm, no-op, size, runtime, fallbacks)
+  - shopify    : benchmarks/shopify-function (wasm32-wasip1, profiles, size/gzip/instrs/exec/build)
+  - laravel    : https://github.com/laravel/rust.git (stable toolchain)
+  - freya      : https://github.com/marc2332/freya.git (CI=true, Skia tarball caching)
+  - bun        : https://github.com/oven-sh/bun.git (LLVM no-LTO vs Forge baseline/head)
+  - top500     : Top N crates from crates.io (sharded, resumable, rolling cleanup)
+
+Key modes:
+  - Local fast run : bench/bench.py --fast
+  - Prebuild stage : bench/bench.py --build-only-to <dir> --ref <ref> --extra-toolchains 1.100.1
+  - Sharded CI run : bench/bench.py --only top500 --shard 1/10 --baseline-bin-dir ... --head-bin-dir ...
+  - Merge & report : bench/bench.py --merge <glob_or_dir> --markdown summary.md --json combined.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import glob
+import gzip
+import json
+import math
+import os
+import platform
+import random
+import re
+import resource
+import shutil
+import signal
+import stat
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = 1
+ROOT = Path(__file__).resolve().parent.parent
+
+ALL_SUITES = ("programs", "synbench", "realworld", "shopify", "laravel", "freya", "bun", "top500")
+FAST_SUITES = ("programs", "synbench", "realworld")
+ALL_COMPARE_COMPILERS = ("cranelift", "blaze")
+DEFAULT_STABLE_TOOLCHAIN = "1.100.1"
+DEFAULT_MAX_REGRESSION_PCT = 5.0
+DEFAULT_TOP_CRATES = 500
+MAX_TOP_CRATES = 1000
+DEFAULT_CRATE_TIMEOUT = 180
+DEFAULT_FREYA_EXAMPLE = "component_button"
+DEFAULT_BUN_MAX_FALLBACK_RETRIES = 5
+MAX_MARKDOWN_BYTES = 900 * 1024
+CRATES_IO_USER_AGENT = "forge-bench/1.0 (https://github.com/0xtlt/forge)"
+
+SHOPIFY_TARGET = "wasm32-wasip1"
+SHOPIFY_SIZE_LIMIT = 256 * 1024
+SHOPIFY_INSTR_LIMIT = 11_000_000
+SHOPIFY_CART_SIZES = (3, 50, 200)
+SHOPIFY_PROFILES: dict[str, dict[str, str]] = {
+    "O3": {"OPT_LEVEL": "3", "LTO": "false"},
+    "O3+LTO": {"OPT_LEVEL": "3", "LTO": "fat"},
+    "Os+LTO": {"OPT_LEVEL": "s", "LTO": "fat"},
+    "Oz": {"OPT_LEVEL": "z", "LTO": "false"},
+    "Oz+LTO": {"OPT_LEVEL": "z", "LTO": "fat"},
+}
+SHOPIFY_STD_PROFILES: dict[str, str] = {
+    "O3+LTO+std": "O3+LTO",
+    "Oz+LTO+std": "Oz+LTO",
+}
+DEFAULT_SHOPIFY_PROFILES = tuple(SHOPIFY_PROFILES.keys())
+SHOPIFY_CONFIG: dict[str, Any] = {
+    "tiers": [
+        {"minQty": 2, "percentBp": 500},
+        {"minQty": 5, "percentBp": 1000},
+        {"minQty": 10, "percentBp": 1500},
+        {"minQty": 25, "percentBp": 2000},
+    ],
+    "vipTag": "vip",
+    "vipBonusBp": 200,
+    "excludedTags": ["gift-card", "final-sale"],
+    "maxDiscountCents": 50000,
+}
+SHOPIFY_VENDORS = ["Acme", "Globex", "Initech", "Umbrella", "Hooli", "Stark"]
+SHOPIFY_TAGS = ["summer", "new", "gift-card", "final-sale", "bundle", "eco", "limited"]
+
+LARAVEL_REPO_URL = "https://github.com/laravel/rust.git"
+FREYA_REPO_URL = "https://github.com/marc2332/freya.git"
+BUN_REPO_URL = "https://github.com/oven-sh/bun.git"
+# Pinned Bun commit matching the benchmark.yml LLVM 23.1.1 & Bun 1.4.4 pins.
+DEFAULT_BUN_REF = "b4928cbc25057180b02c94720de2bb0a50edcdf2"
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+GIT_REF_ALLOWED_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+~^-]{0,255}$")
+SAFE_MD_CODE_RE = re.compile(r"^[A-Za-z0-9._/@:+-]+$")
+BLAZE_UNSAFE_SCRIPT_RE = re.compile(r"--allow-unsafe-script=([A-Za-z0-9._@-]+)")
+FALLBACK_PATTERNS = (
+    re.compile(
+        r"^forge:\s+warning:\s+the Forge backend cannot compile `([^`]+)` yet \((.+)\)( in an earlier build)?:\s+(?:using LLVM for that crate|`[^`]+` is compiled with LLVM)",
+        re.M,
+    ),
+    re.compile(
+        r"^forge:\s+warning:\s+the Forge backend panicked on `([^`]+)` \((.+)\)( in an earlier build)?:\s+(?:using LLVM for that crate|`[^`]+` is compiled with LLVM)",
+        re.M,
+    ),
+    re.compile(
+        r"^forge:\s+warning:\s+the proc-macro `([^`]+)`, compiled by the Forge backend, (.+?)( in an earlier build)?:\s+(?:using LLVM for it|`[^`]+` and the host libraries it links are compiled with LLVM)",
+        re.M,
+    ),
+    re.compile(
+        r"^forge:\s+warning:.*?falling back to LLVM for `([^`]+)`(?:\s*\((.+)\))?( in an earlier build)?",
+        re.M,
+    ),
+)
+WHOLE_BUILD_FALLBACK_RE = re.compile(
+    r"^forge:\s+warning:\s+(.+?):\s+compiling everything with LLVM",
+    re.M,
+)
+BUN_CRATE_ERROR_PATTERNS = (
+    re.compile(r"^\[\d+/\d+\]\s+rustc\s+([A-Za-z0-9_-]+)[^\r\n]*\r?\nFAILED:", re.M),
+    re.compile(r"run\.ts\s+rustc\s+[^\r\n]*[/\\]units[/\\]([A-Za-z0-9_-]+)-[0-9a-f]{8,}\.json[^\r\n]*\r?\nFAILED:", re.M),
+    re.compile(r"FAILED:[^\r\n]*\r?\n[^\r\n]*run\.ts\s+rustc\s+[^\r\n]*[/\\]units[/\\]([A-Za-z0-9_-]+)-[0-9a-f]{8,}\.json", re.M),
+    re.compile(r"FAILED:[^\r\n]*[/\\]deps[/\\]lib([A-Za-z0-9_-]+)-[0-9a-f]{8,}\.(?:rlib|rmeta|so|dylib)", re.M),
+    re.compile(r"could not compile `([^`]+)`"),
+    re.compile(r"error(?:\[E\d+\])?:.*?crate `([^`]+)`"),
+    re.compile(r"failed to build rust (?:crate|unit) [`'\"]?([A-Za-z0-9_-]+)[`'\"]?", re.I),
+)
+
+
+# ---------------------------------------------------------------------------
+# General helpers: validation, paths, env, timing, cleanup
+# ---------------------------------------------------------------------------
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
+
+
+def validate_git_ref(ref: str) -> str:
+    """Strictly validate a git ref/tag/branch/SHA to prevent option/command injection."""
+    if not isinstance(ref, str) or not ref:
+        raise ValueError("git ref must be a non-empty string")
+    if ref.startswith("-"):
+        raise ValueError(f"invalid git ref (leading dash rejected): {ref!r}")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ref):
+        raise ValueError(f"invalid git ref (control character rejected): {ref!r}")
+    if not GIT_REF_ALLOWED_RE.match(ref):
+        raise ValueError(f"invalid git ref (disallowed characters): {ref!r}")
+    if ".." in ref or "//" in ref or "@{" in ref:
+        raise ValueError(f"invalid git ref (forbidden sequence): {ref!r}")
+    if ref.endswith(".") or ref.endswith("/") or ref.endswith(".lock"):
+        raise ValueError(f"invalid git ref (forbidden suffix): {ref!r}")
+    return ref
+
+
+def validate_toolchain(tc: str) -> str:
+    """Validate a rustup toolchain specifier."""
+    if not tc or tc.startswith("-") or not re.match(r"^[A-Za-z0-9._+-]{1,128}$", tc):
+        raise ValueError(f"invalid toolchain name: {tc!r}")
+    return tc
+
+
+def validate_max_regression_pct(val: float) -> float:
+    """Validate regression threshold: must be finite and non-negative."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"invalid max_regression_pct (must be finite and >= 0): {val!r}")
+    return float(val)
+
+
+def validate_top_crates(count: int) -> int:
+    """Validate top_crates count (bounded to 1..=MAX_TOP_CRATES)."""
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1 or count > MAX_TOP_CRATES:
+        raise ValueError(f"invalid top_crates (must be 1..={MAX_TOP_CRATES}): {count!r}")
+    return count
+
+
+def escape_md_cell(text: Any, *, max_len: int = 300) -> str:
+    """Escape untrusted text for safe inclusion in a Markdown table cell."""
+    if text is None:
+        return ""
+    s = strip_ansi(str(text))
+    s = re.sub(r"[\r\n]+", " ", s).strip()
+    if max_len > 0 and len(s) > max_len:
+        s = s[: max_len - 3] + "..."
+    s = s.replace("\\", "\\\\")
+    for ch in ("|", "[", "]", "<", ">", "`", "!"):
+        s = s.replace(ch, f"\\{ch}")
+    return s
+
+
+def fmt_md_code(text: Any, *, max_len: int = 120) -> str:
+    """Format an identifier as inline code if safe, else escape as plain cell text."""
+    if text is None:
+        return "-"
+    s = strip_ansi(str(text)).strip()
+    if not s:
+        return "-"
+    if len(s) <= max_len and SAFE_MD_CODE_RE.match(s):
+        return f"`{s}`"
+    return escape_md_cell(s, max_len=max_len)
+
+
+def validate_suite_list(raw: str) -> list[str]:
+    if not raw or raw.strip().lower() == "all":
+        return list(ALL_SUITES)
+    out: list[str] = []
+    for part in raw.split(","):
+        s = part.strip().lower()
+        if not s:
+            continue
+        if s == "all":
+            return list(ALL_SUITES)
+        if s == "core":
+            for c in FAST_SUITES:
+                if c not in out:
+                    out.append(c)
+            continue
+        if s == "external":
+            for c in ("laravel", "freya"):
+                if c not in out:
+                    out.append(c)
+            continue
+        if s not in ALL_SUITES:
+            raise ValueError(f"unknown suite {s!r}; valid suites: {', '.join(ALL_SUITES)}")
+        if s not in out:
+            out.append(s)
+    if not out:
+        raise ValueError("empty suite selection")
+    return out
+
+
+def validate_shopify_profiles(raw: str) -> list[str]:
+    """Validate comma-separated Shopify wasm32-wasip1 profiles."""
+    if not raw or not raw.strip():
+        return list(DEFAULT_SHOPIFY_PROFILES)
+    valid_all = set(SHOPIFY_PROFILES.keys()) | set(SHOPIFY_STD_PROFILES.keys())
+    out: list[str] = []
+    for part in raw.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        if p not in valid_all:
+            valid_list = ", ".join([*SHOPIFY_PROFILES.keys(), *SHOPIFY_STD_PROFILES.keys()])
+            raise ValueError(f"unknown Shopify profile {p!r}; valid profiles: {valid_list}")
+        if p not in out:
+            out.append(p)
+    if not out:
+        raise ValueError("empty Shopify profile selection")
+    return out
+
+
+def validate_compare_list(raw: str) -> list[str]:
+    """Validate comma-separated optional comparison compilers (cranelift, blaze)."""
+    if not raw or not raw.strip():
+        return []
+    out: list[str] = []
+    for part in raw.split(","):
+        c = part.strip().lower()
+        if not c:
+            continue
+        if c not in ALL_COMPARE_COMPILERS:
+            valid_list = ", ".join(ALL_COMPARE_COMPILERS)
+            raise ValueError(f"unknown comparison compiler {c!r}; valid: {valid_list}")
+        if c not in out:
+            out.append(c)
+    return out
+
+
+def parse_shard_spec(spec: str) -> tuple[int, int]:
+    """Parse 1-indexed shard spec 'I/N'."""
+    m = re.match(r"^\s*(\d+)\s*/\s*(\d+)\s*$", spec)
+    if not m:
+        raise ValueError(f"invalid --shard {spec!r}; expected I/N (e.g. 1/10)")
+    idx, total = int(m.group(1)), int(m.group(2))
+    if total < 1 or idx < 1 or idx > total:
+        raise ValueError(f"invalid --shard {spec!r}; require 1 <= I <= N and N >= 1")
+    return idx, total
+
+
+def shard_items(items: list[Any], shard_index: int, shard_count: int) -> list[Any]:
+    """Deterministically partition items into shard_count shards (1-indexed).
+
+    Uses round-robin assignment so rank-ordered inputs (like crates.io top-500
+    sorted by downloads) balance heavy crates evenly across all shards while
+    covering every item exactly once with zero overlap and zero gaps.
+    """
+    if shard_count < 1 or shard_index < 1 or shard_index > shard_count:
+        raise ValueError(f"invalid shard {shard_index}/{shard_count}")
+    return [item for i, item in enumerate(items) if (i % shard_count) == (shard_index - 1)]
+
+
+def host_target_triple() -> str:
+    sys_name = platform.system().lower()
+    machine = platform.machine().lower()
+    arch_map = {
+        "x86_64": "x86_64",
+        "amd64": "x86_64",
+        "arm64": "aarch64",
+        "aarch64": "aarch64",
+    }
+    arch = arch_map.get(machine, machine)
+    if sys_name == "darwin":
+        return f"{arch}-apple-darwin"
+    if sys_name == "linux":
+        return f"{arch}-unknown-linux-gnu"
+    if sys_name == "windows":
+        return f"{arch}-pc-windows-gnu"
+    return f"{arch}-unknown-{sys_name}"
+
+
+def plugin_filename(target: str | None = None) -> str:
+    t = target or host_target_triple()
+    if "apple-darwin" in t:
+        return "librustc_codegen_forge.dylib"
+    if "windows" in t:
+        return "rustc_codegen_forge.dll"
+    return "librustc_codegen_forge.so"
+
+
+def parse_rust_toolchain_toml(repo_root: Path) -> str:
+    tc_file = repo_root / "rust-toolchain.toml"
+    if not tc_file.is_file():
+        return "nightly"
+    text = tc_file.read_text(encoding="utf-8", errors="replace")
+    m = re.search(r'^\s*channel\s*=\s*"([^"]+)"', text, re.M)
+    if m:
+        return m.group(1).strip()
+    return "nightly"
+
+
+def clean_base_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Build a clean subprocess environment with $HOME/.cargo/bin prepended to PATH."""
+    env = dict(os.environ)
+    for var in (
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_BUILD_DIR",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "FORGE_BACKEND",
+        "FORGE_HOME",
+        "FORGE_STORE",
+        "RUSTC_BOOTSTRAP",
+        "CARGO_PROFILE_RELEASE_CODEGEN_BACKEND",
+        "CARGO_PROFILE_DEV_CODEGEN_BACKEND",
+    ):
+        env.pop(var, None)
+    cargo_bin = str(Path.home() / ".cargo" / "bin")
+    current_path = env.get("PATH", "")
+    parts = [p for p in current_path.split(os.pathsep) if p and p != cargo_bin]
+    env["PATH"] = os.pathsep.join([cargo_bin] + parts)
+    env["CARGO_TERM_COLOR"] = "never"
+    env["NO_COLOR"] = "1"
+    if extra:
+        env.update(extra)
+    return env
+
+
+def dir_size_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    if path.is_file() or path.is_symlink():
+        try:
+            return path.lstat().st_size
+        except OSError:
+            return 0
+    for root, _dirs, files in os.walk(path, followlinks=False):
+        for fname in files:
+            fpath = Path(root) / fname
+            try:
+                total += fpath.lstat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def format_bytes(n: int | float | None) -> str:
+    if n is None:
+        return "-"
+    val = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(val) < 1024.0 or unit == "TB":
+            if unit == "B":
+                return f"{int(val)} B"
+            return f"{val:.2f} {unit}"
+        val /= 1024.0
+    return f"{val:.2f} TB"
+
+
+def cleanup_directory(path: Path) -> int:
+    """Remove a directory tree safely and return exact bytes freed."""
+    if not path.exists():
+        return 0
+    freed = dir_size_bytes(path)
+
+    def _on_error(func: Any, p: str, _exc: Any) -> None:
+        try:
+            os.chmod(p, stat.S_IRWXU)
+            func(p)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onerror=_on_error)
+    return freed
+
+
+def run_timed(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int | None = None,
+) -> dict[str, Any]:
+    """Run a command in its own process group and measure wall and child CPU seconds.
+
+    On timeout, kills the entire process group (SIGTERM then SIGKILL) so child
+    processes (such as rustc/linker workers) never leak or race directory cleanup.
+    """
+    r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    t0 = time.perf_counter()
+    timed_out = False
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+
+    def _kill_group(sig: int) -> None:
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                if sig == signal.SIGKILL:
+                    proc.kill()
+                else:
+                    proc.terminate()
+            except OSError:
+                pass
+
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        rc = 124
+        _kill_group(signal.SIGTERM)
+        try:
+            stdout, stderr = proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            _kill_group(signal.SIGKILL)
+            stdout, stderr = proc.communicate()
+        stdout = stdout or ""
+        stderr = f"{stderr or ''}\n[timeout after {timeout}s]"
+    except BaseException:
+        _kill_group(signal.SIGKILL)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    wall = time.perf_counter() - t0
+    r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = max(0.0, (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime))
+    return {
+        "returncode": rc,
+        "timed_out": timed_out,
+        "wall_s": wall,
+        "cpu_s": cpu,
+        "stdout": stdout,
+        "stderr": stderr,
+    }
+
+
+def parse_forge_fallbacks(output: str) -> dict[str, Any]:
+    """Parse Forge stderr/output for LLVM fallback warnings."""
+    clean = strip_ansi(output or "")
+    seen: dict[str, dict[str, Any]] = {}
+    for pattern in FALLBACK_PATTERNS:
+        for m in pattern.finditer(clean):
+            krate = m.group(1).strip()
+            reason = (m.group(2) or "").strip()
+            earlier = bool(m.group(3)) if m.lastindex and m.lastindex >= 3 else False
+            if krate not in seen:
+                seen[krate] = {"crate": krate, "reason": reason, "earlier": earlier}
+
+    # Also catch verbose log lines ("forge:   fallback <crate> ...") if warnings were suppressed.
+    for m in re.finditer(r"^forge:\s+fallback\s+(\S+)\s+\d+\s+\d+\s+(.*)$", clean, re.M):
+        krate = m.group(1).strip()
+        reason = m.group(2).strip()
+        if krate not in seen:
+            seen[krate] = {"crate": krate, "reason": reason, "earlier": False}
+
+    whole_match = WHOLE_BUILD_FALLBACK_RE.search(clean)
+    whole_build = bool(whole_match)
+    whole_reason = whole_match.group(1).strip() if whole_match else None
+    crates = list(seen.values())
+    count = len(crates)
+    if whole_build and count == 0:
+        count = 1
+    return {
+        "count": count,
+        "whole_build_fallback": whole_build,
+        "whole_build_reason": whole_reason,
+        "crates": crates,
+    }
+
+
+def extract_error_snippet(output: str, max_chars: int = 500) -> str:
+    """Extract a concise, readable error snippet from build/test stderr/stdout."""
+    clean = strip_ansi(output or "").strip()
+    if not clean:
+        return ""
+    lines = [ln.rstrip() for ln in clean.splitlines() if ln.strip()]
+    priority = [
+        ln
+        for ln in lines
+        if re.search(
+            r"^(error(\[E\d+\])?:|forge:\s+(warning|error):|thread .* panicked|fatal:|FAILED:|\[timeout)",
+            ln.strip(),
+            re.I,
+        )
+    ]
+    chosen = priority[-6:] if priority else lines[-6:]
+    joined = "; ".join(chosen)
+    if len(joined) > max_chars:
+        return joined[: max_chars - 3] + "..."
+    return joined
+
+
+def stripped_size_bytes(binary_path: Path, scratch_dir: Path) -> int | None:
+    """Return stripped size of a binary by stripping a temporary copy."""
+    if not binary_path.is_file():
+        return None
+    strip_bin = shutil.which("strip")
+    if not strip_bin:
+        return None
+    copy_path = scratch_dir / f"strip-{binary_path.name}-{time.time_ns()}"
+    try:
+        shutil.copy2(binary_path, copy_path)
+        os.chmod(copy_path, 0o755)
+        args = [strip_bin, "-x", str(copy_path)] if platform.system() == "Darwin" else [strip_bin, str(copy_path)]
+        res = subprocess.run(args, capture_output=True)
+        if res.returncode != 0:
+            # Fallback to plain strip
+            res = subprocess.run([strip_bin, str(copy_path)], capture_output=True)
+        if res.returncode == 0 and copy_path.is_file():
+            return copy_path.stat().st_size
+    except OSError:
+        return None
+    finally:
+        copy_path.unlink(missing_ok=True)
+    return None
+
+
+def measure_rust_text_size(binary_path: Path) -> int | None:
+    """Estimate Rust .text code size via llvm-nm/nm symbol sizes, or total .text via llvm-size/size."""
+    if not binary_path.is_file():
+        return None
+    nm_bin = shutil.which("llvm-nm") or shutil.which("nm")
+    if nm_bin and platform.system() != "Darwin":
+        res = subprocess.run(
+            [nm_bin, "--print-size", "--size-sort", "--radix=d", str(binary_path)],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            rust_bytes = 0
+            found_any = False
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 4 and parts[2] in ("t", "T"):
+                    sym = parts[3]
+                    if sym.startswith("_RN") or sym.startswith("_ZN") or "rust" in sym.lower():
+                        try:
+                            rust_bytes += int(parts[1])
+                            found_any = True
+                        except ValueError:
+                            pass
+            if found_any:
+                return rust_bytes
+    size_bin = shutil.which("llvm-size") or shutil.which("size")
+    if size_bin:
+        res = subprocess.run([size_bin, "-A", str(binary_path)], capture_output=True, text=True)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] in (".text", "__text", "__TEXT"):
+                    try:
+                        return int(parts[1])
+                    except ValueError:
+                        pass
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Git & Forge build / artifact management
+# ---------------------------------------------------------------------------
+
+
+def git_run(repo_root: Path, args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo_root), *args],
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def detect_latest_semver_tag(repo_root: Path) -> str:
+    """Auto-detect latest semver git tag (preferring v*.*.*, fallback to git describe --tags --abbrev=0)."""
+    res = git_run(repo_root, ["describe", "--tags", "--match", "v[0-9]*", "--abbrev=0"], check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        return validate_git_ref(res.stdout.strip())
+    res = git_run(repo_root, ["describe", "--tags", "--abbrev=0"], check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        return validate_git_ref(res.stdout.strip())
+    raise RuntimeError("unable to auto-detect latest git tag; pass --baseline <ref> explicitly")
+
+
+def resolve_git_sha(repo_root: Path, ref: str) -> str:
+    safe_ref = validate_git_ref(ref)
+    res = git_run(repo_root, ["rev-parse", "--verify", "--end-of-options", f"{safe_ref}^{{commit}}"], check=False)
+    if res.returncode == 0:
+        return res.stdout.strip()
+    if not safe_ref.startswith(("origin/", "refs/")):
+        res_origin = git_run(
+            repo_root,
+            ["rev-parse", "--verify", "--end-of-options", f"origin/{safe_ref}^{{commit}}"],
+            check=False,
+        )
+        if res_origin.returncode == 0:
+            return res_origin.stdout.strip()
+    raise RuntimeError(f"cannot resolve git ref {safe_ref!r}: {res.stderr.strip()}")
+
+
+def resolve_exact_tag(repo_root: Path, sha: str) -> str | None:
+    res = git_run(repo_root, ["describe", "--tags", "--exact-match", sha], check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip()
+    return None
+
+
+def installed_toolchains(env: dict[str, str]) -> list[str]:
+    res = subprocess.run(["rustup", "toolchain", "list"], env=env, capture_output=True, text=True)
+    if res.returncode != 0:
+        return []
+    return [line.split()[0] for line in res.stdout.splitlines() if line.strip()]
+
+
+def ensure_toolchain_installed(toolchain: str, env: dict[str, str], components: tuple[str, ...] = ("rustc-dev", "llvm-tools", "rust-src")) -> bool:
+    safe_tc = validate_toolchain(toolchain)
+    existing = installed_toolchains(env)
+    if any(t == safe_tc or t.startswith(safe_tc + "-") for t in existing):
+        return True
+    res = subprocess.run(
+        ["rustup", "toolchain", "install", safe_tc, "--profile", "minimal", "--component", ",".join(components)],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    return res.returncode == 0
+
+
+def ensure_rust_target_installed(
+    toolchain: str,
+    target: str,
+    env: dict[str, str],
+) -> tuple[bool, str | None]:
+    """Ensure a rustup compilation target (e.g. wasm32-wasip1) is installed for toolchain."""
+    safe_tc = validate_toolchain(toolchain)
+    if not target or target.startswith("-") or not re.match(r"^[A-Za-z0-9._-]+$", target):
+        raise ValueError(f"invalid rust target: {target!r}")
+
+    rustc_bin = str(Path.home() / ".cargo" / "bin" / "rustc")
+    if not Path(rustc_bin).is_file():
+        rustc_bin = shutil.which("rustc", path=env.get("PATH")) or "rustc"
+
+    sr = subprocess.run(
+        [rustc_bin, f"+{safe_tc}", "--print", "sysroot"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if sr.returncode != 0 or not sr.stdout.strip():
+        err = extract_error_snippet(sr.stderr or sr.stdout) or f"exit {sr.returncode}"
+        return False, f"unable to resolve sysroot for toolchain {safe_tc}: {err}"
+
+    sysroot = Path(sr.stdout.strip())
+    rustlib_dir = sysroot / "lib" / "rustlib"
+    target_dir = rustlib_dir / target
+    if target_dir.is_dir():
+        return True, None
+
+    if rustlib_dir.exists() and not os.access(rustlib_dir, os.W_OK):
+        return (
+            False,
+            f"target {target} is not installed for toolchain {safe_tc} and sysroot {rustlib_dir} is read-only",
+        )
+
+    rustup_bin = str(Path.home() / ".cargo" / "bin" / "rustup")
+    if not Path(rustup_bin).is_file():
+        rustup_bin = shutil.which("rustup", path=env.get("PATH")) or "rustup"
+
+    add_res = subprocess.run(
+        [rustup_bin, "target", "add", "--toolchain", safe_tc, target],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if add_res.returncode != 0:
+        err = extract_error_snippet(add_res.stderr or add_res.stdout) or f"exit {add_res.returncode}"
+        return False, f"target {target} is not installed for toolchain {safe_tc} and `rustup target add` failed: {err}"
+    return True, None
+
+
+def _resolve_rustc_bin(env: dict[str, str]) -> str:
+    rustc_bin = str(Path.home() / ".cargo" / "bin" / "rustc")
+    if Path(rustc_bin).is_file():
+        return rustc_bin
+    return shutil.which("rustc", path=env.get("PATH")) or "rustc"
+
+
+def probe_rustc_version(toolchain: str, env: dict[str, str]) -> str | None:
+    """Return `rustc +<toolchain> --version` first line, or None if unavailable."""
+    safe_tc = validate_toolchain(toolchain)
+    rustc_bin = _resolve_rustc_bin(env)
+    try:
+        res = subprocess.run(
+            [rustc_bin, f"+{safe_tc}", "--version"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    return lines[0] if lines else None
+
+
+def is_cranelift_available(toolchain: str, env: dict[str, str]) -> tuple[bool, str | None]:
+    """Check whether rustc_codegen_cranelift is installed for the given toolchain."""
+    safe_tc = validate_toolchain(toolchain)
+    rustc_bin = _resolve_rustc_bin(env)
+    try:
+        sr = subprocess.run(
+            [rustc_bin, f"+{safe_tc}", "--print", "sysroot"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"unable to probe rustc sysroot for toolchain {safe_tc}: {exc}"
+    if sr.returncode == 0 and sr.stdout.strip():
+        sysroot = Path(sr.stdout.strip())
+        rustlib = sysroot / "lib" / "rustlib"
+        if rustlib.is_dir():
+            for cand in rustlib.glob("*/codegen-backends/*cranelift*"):
+                if cand.is_file():
+                    return True, None
+
+    rustup_bin = str(Path.home() / ".cargo" / "bin" / "rustup")
+    if not Path(rustup_bin).is_file():
+        rustup_bin = shutil.which("rustup", path=env.get("PATH")) or "rustup"
+    try:
+        comp = subprocess.run(
+            [rustup_bin, "component", "list", "--toolchain", safe_tc, "--installed"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if comp.returncode == 0:
+            for line in comp.stdout.splitlines():
+                if line.strip().startswith("rustc-codegen-cranelift"):
+                    return True, None
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    return False, f"rustc-codegen-cranelift-preview component is not installed for toolchain {safe_tc}"
+
+
+def resolve_blaze_bin(blaze_bin: str | None, env: dict[str, str]) -> Path | None:
+    """Resolve an explicit --blaze-bin path or fall back to PATH lookup."""
+    if blaze_bin:
+        p = Path(blaze_bin).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return p.resolve()
+        return None
+    found = shutil.which("blaze", path=env.get("PATH"))
+    if found:
+        p = Path(found)
+        if p.is_file() and os.access(p, os.X_OK):
+            return p.resolve()
+    return None
+
+
+def probe_blaze_version(blaze_bin: Path, env: dict[str, str]) -> tuple[str | None, str | None]:
+    """Run `blaze --version` and return (version_string, error_message)."""
+    try:
+        res = subprocess.run(
+            [str(blaze_bin), "--version"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"blaze --version failed: {exc}"
+    if res.returncode != 0:
+        snippet = extract_error_snippet((res.stderr or "") + "\n" + (res.stdout or ""))
+        detail = f": {snippet}" if snippet else ""
+        return None, f"blaze --version exited {res.returncode}{detail}"
+    lines = [ln.strip() for ln in (res.stdout or res.stderr).splitlines() if ln.strip()]
+    return (lines[0] if lines else "blaze (unknown version)"), None
+
+
+def extract_blaze_unsafe_script_flags(output: str) -> list[str]:
+    """Extract `--allow-unsafe-script=<pkg>` suggestions from Blaze error output."""
+    cleaned = strip_ansi(output or "")
+    seen: list[str] = []
+    for pkg in BLAZE_UNSAFE_SCRIPT_RE.findall(cleaned):
+        flag = f"--allow-unsafe-script={pkg}"
+        if flag not in seen:
+            seen.append(flag)
+    return seen
+
+
+def blaze_subprocess_env(base_env: dict[str, str], isolated_home: Path) -> dict[str, str]:
+    """Build an isolated env for Blaze pointing HOME and BLAZE_HOME to isolated_home."""
+    env = dict(base_env)
+    if not env.get("CARGO_HOME"):
+        env["CARGO_HOME"] = str(Path.home() / ".cargo")
+    if not env.get("RUSTUP_HOME"):
+        env["RUSTUP_HOME"] = str(Path.home() / ".rustup")
+    env["HOME"] = str(isolated_home)
+    env["BLAZE_HOME"] = str(isolated_home / ".blaze")
+    return env
+
+
+def _copy_blaze_bundled_toolchain(blaze_bin: Path, target_dot_blaze: Path) -> None:
+    """Copy Blaze's bundled toolchain shelf (if shipped beside the binary) into .blaze."""
+    candidates = [blaze_bin.parent / "toolchain"]
+    resolved_parent = blaze_bin.resolve().parent
+    if resolved_parent != blaze_bin.parent:
+        candidates.append(resolved_parent / "toolchain")
+    src_tc = next((c for c in candidates if c.is_dir()), None)
+    if src_tc is None:
+        return
+    for dest in (target_dot_blaze / "toolchain", target_dot_blaze / "v2" / "toolchain"):
+        dest.mkdir(parents=True, exist_ok=True)
+        for item in src_tc.iterdir():
+            if item.is_file():
+                dst_file = dest / item.name
+                if not dst_file.exists():
+                    shutil.copy2(item, dst_file)
+
+
+def clone_blaze_isolated_home(seed_home: Path, dst_home: Path) -> Path:
+    """Create a fresh isolated Blaze HOME from a pre-warmed seed home.
+
+    Symlinks the large read-only toolchain/clang shelf and copies the pre-warmed
+    stdlib store records so cold project builds start with a warm toolchain and
+    zero cached project crates.
+    """
+    if dst_home.exists():
+        cleanup_directory(dst_home)
+    dst_dot = dst_home / ".blaze"
+    dst_dot.mkdir(parents=True, exist_ok=True)
+    os.chmod(dst_home, 0o700)
+    os.chmod(dst_dot, 0o700)
+
+    seed_dot = seed_home / ".blaze"
+    if not seed_dot.is_dir():
+        return dst_home
+
+    tc_src = seed_dot / "toolchain"
+    if tc_src.exists():
+        os.symlink(tc_src.resolve(), dst_dot / "toolchain")
+
+    for sub in ("store", "warm-toolchain", "v2"):
+        s_dir = seed_dot / sub
+        if s_dir.is_dir():
+            shutil.copytree(s_dir, dst_dot / sub, symlinks=True)
+
+    env_secret = seed_dot / "env-secret"
+    if env_secret.is_file():
+        shutil.copy2(env_secret, dst_dot / "env-secret")
+
+    return dst_home
+
+
+def prepare_blaze_seed_home(
+    blaze_bin: Path,
+    work_dir: Path,
+    base_env: dict[str, str],
+) -> tuple[Path | None, str | None, str | None]:
+    """Probe Blaze and prepare a pre-warmed seed HOME outside timed regions.
+
+    Returns (seed_home, blaze_version, error_message).
+    """
+    version, v_err = probe_blaze_version(blaze_bin, base_env)
+    if v_err is not None:
+        return None, None, v_err
+
+    seed_home = work_dir / "blaze-seed-home"
+    seed_dot = seed_home / ".blaze"
+    seed_dot.mkdir(parents=True, exist_ok=True)
+    os.chmod(seed_home, 0o700)
+    os.chmod(seed_dot, 0o700)
+
+    # Check if caller pre-warmed a Blaze home (e.g. via BLAZE_HOME in CI).
+    existing_dot: Path | None = None
+    raw_blaze_home = base_env.get("BLAZE_HOME") or os.environ.get("BLAZE_HOME")
+    probe_candidates: list[Path] = []
+    if raw_blaze_home:
+        p = Path(raw_blaze_home).expanduser()
+        probe_candidates.extend([p, p / ".blaze"])
+    probe_candidates.append(Path.home() / ".blaze")
+    for cand in probe_candidates:
+        if (cand / "warm-toolchain").is_dir() and (cand / "store").is_dir():
+            existing_dot = cand
+            break
+
+    if existing_dot is not None:
+        tc_src = existing_dot / "toolchain"
+        if tc_src.exists():
+            os.symlink(tc_src.resolve(), seed_dot / "toolchain")
+        else:
+            _copy_blaze_bundled_toolchain(blaze_bin, seed_dot)
+        for sub in ("store", "warm-toolchain", "v2"):
+            s_dir = existing_dot / sub
+            if s_dir.is_dir():
+                shutil.copytree(s_dir, seed_dot / sub, symlinks=True)
+        env_secret = existing_dot / "env-secret"
+        if env_secret.is_file():
+            shutil.copy2(env_secret, seed_dot / "env-secret")
+        return seed_home, version, None
+
+    _copy_blaze_bundled_toolchain(blaze_bin, seed_dot)
+    # Reuse any pre-downloaded clang shelf without re-downloading ~600 MB.
+    for cand in probe_candidates:
+        clang_dir = cand / "toolchain" / "clang"
+        if clang_dir.is_dir() and not (seed_dot / "toolchain" / "clang").exists():
+            (seed_dot / "toolchain").mkdir(parents=True, exist_ok=True)
+            os.symlink(clang_dir.resolve(), seed_dot / "toolchain" / "clang")
+            break
+
+    warm_env = blaze_subprocess_env(base_env, seed_home)
+    warm_res = run_timed([str(blaze_bin), "warm-toolchain"], env=warm_env, timeout=300)
+    if warm_res["returncode"] != 0:
+        err = extract_error_snippet((warm_res["stderr"] or "") + "\n" + (warm_res["stdout"] or ""))
+        rc = warm_res["returncode"]
+        return None, version, f"blaze warm-toolchain failed: {err or f'exit {rc}'}"
+    return seed_home, version, None
+
+
+def build_forge_artifacts(
+    repo_root: Path,
+    ref: str,
+    out_dir: Path,
+    *,
+    work_dir: Path,
+    primary_toolchain: str | None = None,
+    fallback_toolchain: str | None = None,
+    extra_toolchains: list[str] | None = None,
+) -> dict[str, Any]:
+    """Build forge CLI + librustc_codegen_forge plugins for ref into out_dir and write manifest.json."""
+    safe_ref = validate_git_ref(ref)
+    sha = resolve_git_sha(repo_root, safe_ref)
+    tag = resolve_exact_tag(repo_root, sha)
+    target = host_target_triple()
+    plugin_name = plugin_filename(target)
+
+    out_dir = out_dir.resolve()
+    bin_dir = out_dir / "bin"
+    backend_dir = out_dir / "backend"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    backend_dir.mkdir(parents=True, exist_ok=True)
+
+    wt_dir = work_dir / f"wt-{sha[:12]}-{time.time_ns()}"
+    created_wt = False
+    src_dir = repo_root
+    if safe_ref != "HEAD":
+        git_run(repo_root, ["worktree", "add", "--detach", str(wt_dir), sha])
+        created_wt = True
+        src_dir = wt_dir
+
+    try:
+        if primary_toolchain:
+            tc_primary = validate_toolchain(primary_toolchain)
+        elif (src_dir / "rust-toolchain.toml").is_file():
+            tc_primary = validate_toolchain(parse_rust_toolchain_toml(src_dir))
+        elif fallback_toolchain:
+            tc_primary = validate_toolchain(fallback_toolchain)
+        else:
+            tc_primary = validate_toolchain(parse_rust_toolchain_toml(repo_root))
+        all_tcs: list[str] = [tc_primary]
+        for extra in extra_toolchains or []:
+            extra_clean = extra.strip()
+            if extra_clean:
+                tc_e = validate_toolchain(extra_clean)
+                if tc_e not in all_tcs:
+                    all_tcs.append(tc_e)
+
+        target_root = work_dir / f"build-forge-{sha[:12]}"
+        base_env = clean_base_env(
+            {
+                "CARGO_TARGET_DIR": str(target_root / "primary"),
+                "CARGO_BUILD_BUILD_DIR": str(target_root / "primary-build"),
+                "CARGO_INCREMENTAL": "0",
+            }
+        )
+        cargo_bin = str(Path.home() / ".cargo" / "bin" / "cargo")
+        if not Path(cargo_bin).is_file():
+            cargo_bin = shutil.which("cargo", path=base_env["PATH"]) or "cargo"
+
+        # Build forge CLI + primary toolchain plugin.
+        primary_env = dict(base_env)
+        if not tc_primary.startswith("nightly"):
+            primary_env["RUSTC_BOOTSTRAP"] = "1"
+        ensure_toolchain_installed(tc_primary, primary_env)
+        res = run_timed(
+            [cargo_bin, f"+{tc_primary}", "build", "--release", "--locked", "-p", "forge-tool", "-p", "rustc_codegen_forge"],
+            cwd=src_dir,
+            env=primary_env,
+        )
+        if res["returncode"] != 0:
+            raise RuntimeError(
+                f"failed building forge ({safe_ref} / {tc_primary}): {extract_error_snippet(res['stderr'] or res['stdout'], 1200)}"
+            )
+
+        exe_name = "forge.exe" if "windows" in target else "forge"
+        built_forge = target_root / "primary" / "release" / exe_name
+        built_plugin = target_root / "primary" / "release" / plugin_name
+        if not built_forge.is_file() or not built_plugin.is_file():
+            raise RuntimeError(f"missing built artifacts in {target_root / 'primary' / 'release'}")
+
+        dst_forge = bin_dir / exe_name
+        shutil.copy2(built_forge, dst_forge)
+        os.chmod(dst_forge, 0o755)
+
+        plugins_map: dict[str, str] = {}
+        tc_dir = backend_dir / tc_primary
+        tc_dir.mkdir(parents=True, exist_ok=True)
+        dst_plugin = tc_dir / plugin_name
+        shutil.copy2(built_plugin, dst_plugin)
+        os.chmod(dst_plugin, 0o644)
+        plugins_map[tc_primary] = str(Path("backend") / tc_primary / plugin_name)
+
+        # Build additional toolchain plugins (e.g. 1.100.1).
+        for tc in all_tcs[1:]:
+            extra_target = target_root / f"extra-{tc}"
+            extra_env = clean_base_env(
+                {
+                    "CARGO_TARGET_DIR": str(extra_target),
+                    "CARGO_BUILD_BUILD_DIR": str(target_root / f"extra-build-{tc}"),
+                    "CARGO_INCREMENTAL": "0",
+                }
+            )
+            if not tc.startswith("nightly"):
+                extra_env["RUSTC_BOOTSTRAP"] = "1"
+            ensure_toolchain_installed(tc, extra_env)
+            r_extra = run_timed(
+                [cargo_bin, f"+{tc}", "build", "--release", "--locked", "-p", "rustc_codegen_forge"],
+                cwd=src_dir,
+                env=extra_env,
+            )
+            if r_extra["returncode"] != 0:
+                raise RuntimeError(
+                    f"failed building plugin for {safe_ref} on toolchain {tc}: "
+                    f"{extract_error_snippet(r_extra['stderr'] or r_extra['stdout'], 1200)}"
+                )
+            p_src = extra_target / "release" / plugin_name
+            if not p_src.is_file():
+                raise RuntimeError(f"missing built plugin {p_src}")
+            p_dir = backend_dir / tc
+            p_dir.mkdir(parents=True, exist_ok=True)
+            p_dst = p_dir / plugin_name
+            shutil.copy2(p_src, p_dst)
+            os.chmod(p_dst, 0o644)
+            plugins_map[tc] = str(Path("backend") / tc / plugin_name)
+
+        # Resolve exact rustc version strings for manifest.
+        tc_versions: dict[str, str] = {}
+        rustc_bin = str(Path.home() / ".cargo" / "bin" / "rustc")
+        if not Path(rustc_bin).is_file():
+            rustc_bin = shutil.which("rustc", path=base_env["PATH"]) or "rustc"
+        for tc in all_tcs:
+            rv = subprocess.run([rustc_bin, f"+{tc}", "-V"], env=base_env, capture_output=True, text=True)
+            tc_versions[tc] = rv.stdout.strip() if rv.returncode == 0 else tc
+
+        manifest = {
+            "schema_version": SCHEMA_VERSION,
+            "ref": safe_ref,
+            "label": tag or safe_ref,
+            "git_sha": sha,
+            "tag": tag,
+            "target": target,
+            "primary_toolchain": tc_primary,
+            "toolchains": all_tcs,
+            "toolchain_versions": tc_versions,
+            "forge_bin": str(Path("bin") / exe_name),
+            "plugins": plugins_map,
+            "built_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        return manifest
+    finally:
+        if created_wt:
+            git_run(repo_root, ["worktree", "remove", "--force", str(wt_dir)], check=False)
+            if wt_dir.exists():
+                cleanup_directory(wt_dir)
+
+
+def load_prebuilt_bundle(bin_dir: Path) -> dict[str, Any]:
+    """Load a prebuilt forge directory produced by --build-only-to."""
+    bin_dir = bin_dir.resolve()
+    manifest_path = bin_dir / "manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    else:
+        target = host_target_triple()
+        exe_name = "forge.exe" if "windows" in target else "forge"
+        p_name = plugin_filename(target)
+        plugins: dict[str, str] = {}
+        backend_dir = bin_dir / "backend"
+        if backend_dir.is_dir():
+            for child in sorted(backend_dir.iterdir()):
+                if child.is_dir() and (child / p_name).is_file():
+                    plugins[child.name] = str(Path("backend") / child.name / p_name)
+                elif child.is_file() and child.name == p_name:
+                    plugins["default"] = str(Path("backend") / p_name)
+        manifest = {
+            "schema_version": SCHEMA_VERSION,
+            "ref": bin_dir.name,
+            "label": bin_dir.name,
+            "git_sha": "unknown",
+            "tag": None,
+            "target": target,
+            "primary_toolchain": next(iter(plugins.keys()), "nightly"),
+            "toolchains": list(plugins.keys()),
+            "toolchain_versions": {},
+            "forge_bin": str(Path("bin") / exe_name),
+            "plugins": plugins,
+        }
+    forge_path = bin_dir / manifest["forge_bin"]
+    if not forge_path.is_file():
+        raise FileNotFoundError(f"forge binary not found in prebuilt dir: {forge_path}")
+    resolved_plugins: dict[str, Path] = {}
+    for tc, rel in manifest.get("plugins", {}).items():
+        p = bin_dir / rel
+        if p.is_file():
+            resolved_plugins[tc] = p
+    return {
+        "dir": bin_dir,
+        "manifest": manifest,
+        "forge_bin": forge_path,
+        "plugins": resolved_plugins,
+    }
+
+
+def build_plugin_for_toolchain_on_demand(
+    repo_root: Path,
+    ref: str,
+    toolchain: str,
+    out_plugin: Path,
+    work_dir: Path,
+) -> Path | None:
+    """Compile librustc_codegen_forge for an arbitrary toolchain (e.g., Bun's nightly)."""
+    safe_ref = validate_git_ref(ref)
+    safe_tc = validate_toolchain(toolchain)
+    sha = resolve_git_sha(repo_root, safe_ref)
+    target = host_target_triple()
+    p_name = plugin_filename(target)
+
+    wt_dir = work_dir / f"wt-plugin-{sha[:10]}-{time.time_ns()}"
+    created_wt = False
+    src_dir = repo_root
+    if safe_ref != "HEAD":
+        git_run(repo_root, ["worktree", "add", "--detach", str(wt_dir), sha])
+        created_wt = True
+        src_dir = wt_dir
+
+    try:
+        tdir = work_dir / f"plugin-build-{sha[:10]}-{safe_tc}"
+        env = clean_base_env(
+            {
+                "CARGO_TARGET_DIR": str(tdir),
+                "CARGO_BUILD_BUILD_DIR": str(tdir / "build"),
+                "CARGO_INCREMENTAL": "0",
+            }
+        )
+        if not safe_tc.startswith("nightly"):
+            env["RUSTC_BOOTSTRAP"] = "1"
+        if not ensure_toolchain_installed(safe_tc, env):
+            return None
+        cargo_bin = str(Path.home() / ".cargo" / "bin" / "cargo")
+        if not Path(cargo_bin).is_file():
+            cargo_bin = shutil.which("cargo", path=env["PATH"]) or "cargo"
+        res = run_timed(
+            [cargo_bin, f"+{safe_tc}", "build", "--release", "--locked", "-p", "rustc_codegen_forge"],
+            cwd=src_dir,
+            env=env,
+        )
+        if res["returncode"] != 0:
+            return None
+        built = tdir / "release" / p_name
+        if not built.is_file():
+            return None
+        out_plugin.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(built, out_plugin)
+        os.chmod(out_plugin, 0o644)
+        return out_plugin
+    finally:
+        if created_wt:
+            git_run(repo_root, ["worktree", "remove", "--force", str(wt_dir)], check=False)
+            if wt_dir.exists():
+                cleanup_directory(wt_dir)
+
+
+def resolve_plugin_for_tc(bundle: dict[str, Any], toolchain: str) -> Path | None:
+    """Resolve the plugin for an exact toolchain match (no prefix matching)."""
+    plugins: dict[str, Path] = bundle.get("plugins", {})
+    if toolchain in plugins:
+        return plugins[toolchain]
+    return plugins.get("default")
+
+
+# ---------------------------------------------------------------------------
+# Interleaved runtime measurement
+# ---------------------------------------------------------------------------
+
+
+def interleaved_runtime(
+    binaries: dict[str, Path],
+    args: list[str],
+    *,
+    runs: int = 5,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    per_label_env: dict[str, dict[str, str]] | None = None,
+    core_labels: tuple[str, ...] | None = None,
+    timeout: int = 120,
+) -> dict[str, Any]:
+    """Run binaries in rotating interleaved order to cancel thermal/load drift.
+
+    Returns per-label median_s, samples_s, output_matches_cargo, error,
+    and whether all core outputs are identical.
+    """
+    labels = list(binaries.keys())
+    samples: dict[str, list[float]] = {k: [] for k in labels}
+    outputs: dict[str, str | None] = {k: None for k in labels}
+    errors: dict[str, str | None] = {k: None for k in labels}
+
+    for r in range(runs):
+        order = labels[r % len(labels) :] + labels[: r % len(labels)]
+        for label in order:
+            if errors[label] is not None:
+                continue
+            label_env = (per_label_env or {}).get(label, env)
+            res = run_timed([str(binaries[label]), *args], cwd=cwd, env=label_env, timeout=timeout)
+            if res["returncode"] != 0:
+                errors[label] = f"exit {res['returncode']}: {extract_error_snippet(res['stderr'] or res['stdout'])}"
+                continue
+            samples[label].append(res["wall_s"])
+            if outputs[label] is None:
+                outputs[label] = res["stdout"]
+            elif outputs[label] != res["stdout"]:
+                errors[label] = "non-deterministic stdout across runs"
+
+    per_label: dict[str, Any] = {}
+    ref_out = outputs.get("cargo")
+    check_labels = set(core_labels) if core_labels is not None else set(labels)
+    all_identical = True
+    for label in labels:
+        s = samples[label]
+        out_matches = (outputs[label] == ref_out) if (ref_out is not None and outputs[label] is not None) else False
+        if label in check_labels and (not out_matches or errors[label] is not None):
+            all_identical = False
+        per_label[label] = {
+            "median_s": statistics.median(s) if s else None,
+            "min_s": min(s) if s else None,
+            "samples_s": [round(x, 6) for x in s],
+            "output_matches_cargo": out_matches,
+            "error": errors[label],
+        }
+    return {
+        "identical_stdout": all_identical,
+        "runs": per_label,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Suite 1: programs (bench/programs/*.rs)
+# ---------------------------------------------------------------------------
+
+
+def _skipped_program_entry(reason: str) -> dict[str, Any]:
+    return {
+        "status": "skipped",
+        "compiled": False,
+        "compile_wall_s": None,
+        "compile_cpu_s": None,
+        "binary_size_bytes": None,
+        "error": reason,
+    }
+
+
+def _skipped_cargo_entry(reason: str) -> dict[str, Any]:
+    return {
+        "status": "skipped",
+        "cold_wall_s": None,
+        "cold_cpu_s": None,
+        "warm_wall_s": None,
+        "warm_cpu_s": None,
+        "noop_wall_s": None,
+        "noop_cpu_s": None,
+        "binary_size_bytes": None,
+        "stripped_size_bytes": None,
+        "fallbacks": 0,
+        "whole_build_fallback": False,
+        "fallback_details": {"count": 0, "crates": [], "whole_build_fallback": False, "whole_build_reason": None},
+        "error": reason,
+    }
+
+
+def run_programs_suite(
+    repo_root: Path,
+    work_dir: Path,
+    toolchain: str,
+    baseline: dict[str, Any],
+    head: dict[str, Any],
+    *,
+    runtime_runs: int = 5,
+    compare: list[str] | tuple[str, ...] = (),
+    blaze_bin: Path | None = None,
+    blaze_seed_home: Path | None = None,
+    blaze_error: str | None = None,
+) -> dict[str, Any]:
+    programs_dir = repo_root / "bench" / "programs"
+    if not programs_dir.is_dir():
+        return {"status": "skipped", "reason": f"missing {programs_dir}", "programs": []}
+
+    base_plugin = resolve_plugin_for_tc(baseline, toolchain)
+    head_plugin = resolve_plugin_for_tc(head, toolchain)
+    if not base_plugin or not head_plugin:
+        return {
+            "status": "skipped",
+            "reason": f"missing Forge plugin for toolchain {toolchain}",
+            "programs": [],
+        }
+
+    compare_list = [c for c in compare if c in ALL_COMPARE_COMPILERS]
+    env = clean_base_env()
+    rustc_bin = _resolve_rustc_bin(env)
+
+    clif_ok = False
+    clif_err: str | None = None
+    if "cranelift" in compare_list:
+        clif_ok, clif_err = is_cranelift_available(toolchain, env)
+
+    out_dir = work_dir / "programs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    blaze_env: dict[str, str] | None = None
+    blaze_skip_reason: str | None = blaze_error
+    if "blaze" in compare_list:
+        if blaze_bin is not None and blaze_seed_home is not None:
+            prog_blaze_home = clone_blaze_isolated_home(blaze_seed_home, out_dir / "blaze-home")
+            blaze_env = blaze_subprocess_env(env, prog_blaze_home)
+        elif not blaze_skip_reason:
+            blaze_skip_reason = "blaze binary unavailable"
+
+    rows: list[dict[str, Any]] = []
+    all_labels = ["cargo", "baseline", "head", *compare_list]
+
+    for src in sorted(programs_dir.glob("*.rs")):
+        name = src.stem
+        variants: list[tuple[str, Path | None]] = [
+            ("cargo", None),
+            ("baseline", base_plugin),
+            ("head", head_plugin),
+        ]
+        compiled: dict[str, dict[str, Any]] = {}
+        bins: dict[str, Path] = {}
+        per_label_env: dict[str, dict[str, str]] = {}
+
+        for label, plugin in variants:
+            out_bin = out_dir / f"{name}.{label}"
+            cmd = [rustc_bin, f"+{toolchain}", "-Copt-level=3", "-Cpanic=abort", "-Cdebuginfo=0"]
+            if plugin is not None:
+                cmd.append(f"-Zcodegen-backend={plugin}")
+            cmd.extend([str(src), "-o", str(out_bin)])
+            c_env = dict(env)
+            if not toolchain.startswith("nightly") and plugin is not None:
+                c_env["RUSTC_BOOTSTRAP"] = "1"
+            res = run_timed(cmd, env=c_env, timeout=180)
+            ok = res["returncode"] == 0 and out_bin.is_file()
+            compiled[label] = {
+                "compiled": ok,
+                "compile_wall_s": round(res["wall_s"], 4),
+                "compile_cpu_s": round(res["cpu_s"], 4),
+                "binary_size_bytes": out_bin.stat().st_size if ok else None,
+                "error": None if ok else extract_error_snippet(res["stderr"] or res["stdout"]),
+            }
+            if ok:
+                bins[label] = out_bin
+
+        if "cranelift" in compare_list:
+            if not clif_ok:
+                compiled["cranelift"] = _skipped_program_entry(clif_err or "cranelift unavailable")
+            else:
+                out_bin = out_dir / f"{name}.cranelift"
+                cmd = [
+                    rustc_bin,
+                    f"+{toolchain}",
+                    "-Zcodegen-backend=cranelift",
+                    "-Copt-level=3",
+                    "-Cpanic=abort",
+                    "-Cdebuginfo=0",
+                    str(src),
+                    "-o",
+                    str(out_bin),
+                ]
+                c_env = dict(env)
+                if not toolchain.startswith("nightly"):
+                    c_env["RUSTC_BOOTSTRAP"] = "1"
+                res = run_timed(cmd, env=c_env, timeout=180)
+                ok = res["returncode"] == 0 and out_bin.is_file()
+                compiled["cranelift"] = {
+                    "status": "ok" if ok else "failed",
+                    "compiled": ok,
+                    "compile_wall_s": round(res["wall_s"], 4),
+                    "compile_cpu_s": round(res["cpu_s"], 4),
+                    "binary_size_bytes": out_bin.stat().st_size if ok else None,
+                    "error": None if ok else extract_error_snippet(res["stderr"] or res["stdout"]),
+                }
+                if ok:
+                    bins["cranelift"] = out_bin
+
+        if "blaze" in compare_list:
+            if blaze_bin is None or blaze_env is None:
+                compiled["blaze"] = _skipped_program_entry(blaze_skip_reason or "blaze unavailable")
+            else:
+                pkg_dir = out_dir / f"blaze-pkg-{name}"
+                (pkg_dir / "src").mkdir(parents=True, exist_ok=True)
+                pkg_name = re.sub(r"[^A-Za-z0-9_-]", "_", name)
+                if not pkg_name or pkg_name[0].isdigit():
+                    pkg_name = f"p_{pkg_name}"
+                (pkg_dir / "Cargo.toml").write_text(
+                    f'[package]\nname = "{pkg_name}"\nversion = "0.1.0"\nedition = "2021"\n\n[workspace]\n',
+                    encoding="utf-8",
+                )
+                shutil.copy2(src, pkg_dir / "src" / "main.rs")
+                out_rel = f"{name}.blaze"
+                out_bin = pkg_dir / out_rel
+                cmd = [str(blaze_bin), "build", "--allow-unsafe", "-o", out_rel]
+                res = run_timed(cmd, cwd=pkg_dir, env=blaze_env, timeout=180)
+                ok = res["returncode"] == 0 and out_bin.is_file()
+                compiled["blaze"] = {
+                    "status": "ok" if ok else "failed",
+                    "compiled": ok,
+                    "compile_wall_s": round(res["wall_s"], 4),
+                    "compile_cpu_s": round(res["cpu_s"], 4),
+                    "binary_size_bytes": out_bin.stat().st_size if ok else None,
+                    "error": None if ok else extract_error_snippet((res["stderr"] or "") + "\n" + (res["stdout"] or "")),
+                }
+                if ok:
+                    bins["blaze"] = out_bin
+                    per_label_env["blaze"] = blaze_env
+
+        rt_result = (
+            interleaved_runtime(
+                bins,
+                [],
+                runs=runtime_runs,
+                env=env,
+                per_label_env=per_label_env or None,
+                core_labels=("cargo", "baseline", "head") if compare_list else None,
+            )
+            if "cargo" in bins
+            else None
+        )
+        status = "ok"
+        if not all(compiled[k]["compiled"] for k in ("cargo", "baseline", "head")):
+            status = "compile_failed"
+        elif not rt_result or not rt_result["identical_stdout"]:
+            status = "output_mismatch"
+
+        row: dict[str, Any] = {
+            "name": name,
+            "status": status,
+            "identical_stdout": bool(rt_result and rt_result["identical_stdout"]),
+        }
+        for label in all_labels:
+            entry = dict(compiled[label])
+            if rt_result and label in rt_result["runs"]:
+                entry["runtime_median_s"] = rt_result["runs"][label]["median_s"]
+                entry["runtime_error"] = rt_result["runs"][label]["error"]
+                entry["output_matches_cargo"] = rt_result["runs"][label]["output_matches_cargo"]
+            else:
+                entry["runtime_median_s"] = None
+                entry["runtime_error"] = None
+                entry["output_matches_cargo"] = False
+            row[label] = entry
+        rows.append(row)
+
+    out_suite: dict[str, Any] = {
+        "status": "ok",
+        "toolchain": toolchain,
+        "programs": rows,
+    }
+    if compare_list:
+        out_suite["compare"] = compare_list
+    return out_suite
+
+
+# ---------------------------------------------------------------------------
+# Suite 2 & 3: Cargo projects (synbench, realworld, laravel, freya)
+# ---------------------------------------------------------------------------
+
+
+def copy_project_tree(
+    src: Path,
+    dst: Path,
+    *,
+    ignore_names: tuple[str, ...] = (".git",),
+    ignore_root_only: tuple[str, ...] = ("target",),
+) -> None:
+    """Copy a project checkout preserving symlinks (including dangling test fixtures).
+
+    ``ignore_root_only`` names (such as ``build`` or ``target``) are skipped only at the
+    top level of ``src`` so nested source directories like Bun's ``scripts/build/`` are
+    preserved intact.
+    """
+    src_resolved = src.resolve()
+    any_depth = set(ignore_names)
+    root_only = set(ignore_root_only)
+
+    def _ignore(dirpath: str, names: list[str]) -> set[str]:
+        ignored = {n for n in names if n in any_depth}
+        if root_only and Path(dirpath).resolve() == src_resolved:
+            ignored.update(n for n in names if n in root_only)
+        return ignored
+
+    shutil.copytree(src, dst, symlinks=True, ignore=_ignore)
+
+
+def find_leaf_rs_file(project_dir: Path, preferred: Path | None = None) -> Path | None:
+    if preferred and preferred.is_file() and not preferred.is_symlink():
+        return preferred
+    for candidate in (project_dir / "src" / "main.rs", project_dir / "src" / "lib.rs"):
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+    rs_files = sorted(
+        p
+        for p in project_dir.rglob("*.rs")
+        if "target" not in p.parts and ".git" not in p.parts and p.is_file() and not p.is_symlink()
+    )
+    return rs_files[0] if rs_files else None
+
+
+def find_release_binary(target_dir: Path, preferred_name: str | None = None, example_name: str | None = None) -> Path | None:
+    search_dir = target_dir / "release" / "examples" if example_name else target_dir / "release"
+    if not search_dir.is_dir():
+        return None
+    if example_name:
+        for cand in (search_dir / example_name, search_dir / f"{example_name}.exe"):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return cand
+    if preferred_name:
+        for cand in (search_dir / preferred_name, search_dir / f"{preferred_name}.exe"):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return cand
+    # Fallback: largest executable file directly in search_dir.
+    candidates: list[Path] = []
+    for p in search_dir.iterdir():
+        if p.is_file() and os.access(p, os.X_OK) and p.suffix not in (".d", ".rlib", ".rmeta", ".so", ".dylib", ".a"):
+            candidates.append(p)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: p.stat().st_size)
+
+
+def run_cargo_project_suite(
+    suite_name: str,
+    src_dir: Path,
+    work_dir: Path,
+    toolchain: str,
+    baseline: dict[str, Any],
+    head: dict[str, Any],
+    *,
+    build_extra_args: list[str] | None = None,
+    binary_name: str | None = None,
+    example_name: str | None = None,
+    leaf_rel_path: str | None = None,
+    run_binary: bool = True,
+    run_args: list[str] | None = None,
+    extra_env: dict[str, str] | None = None,
+    runtime_runs: int = 5,
+    timeout: int = 900,
+    compare: list[str] | tuple[str, ...] = (),
+    blaze_bin: Path | None = None,
+    blaze_seed_home: Path | None = None,
+    blaze_error: str | None = None,
+) -> dict[str, Any]:
+    """Run cold, warm incremental, no-op builds, binary size, runtime & fallback comparison."""
+    base_plugin = resolve_plugin_for_tc(baseline, toolchain)
+    head_plugin = resolve_plugin_for_tc(head, toolchain)
+    if not base_plugin or not head_plugin:
+        return {
+            "status": "skipped",
+            "reason": f"missing Forge plugin for toolchain {toolchain}",
+        }
+
+    compare_list = [c for c in compare if c in ALL_COMPARE_COMPILERS]
+    suite_work = work_dir / f"suite-{suite_name}"
+    suite_work.mkdir(parents=True, exist_ok=True)
+    strip_scratch = suite_work / "strip-scratch"
+    strip_scratch.mkdir(parents=True, exist_ok=True)
+
+    base_env = clean_base_env(extra_env)
+    if not ensure_toolchain_installed(toolchain, base_env):
+        return {
+            "status": "skipped",
+            "reason": f"toolchain {toolchain} is not installed and could not be installed",
+        }
+
+    cargo_bin = str(Path.home() / ".cargo" / "bin" / "cargo")
+    if not Path(cargo_bin).is_file():
+        cargo_bin = shutil.which("cargo", path=base_env["PATH"]) or "cargo"
+
+    # Pre-fetch dependencies once into a staging copy so Cargo.lock & crate downloads are outside timed region.
+    fetch_copy = suite_work / "fetch-copy"
+    copy_project_tree(src_dir, fetch_copy, ignore_names=(".git",), ignore_root_only=("target",))
+    subprocess.run([cargo_bin, f"+{toolchain}", "fetch", "-q"], cwd=fetch_copy, env=base_env, capture_output=True)
+    shared_lock = fetch_copy / "Cargo.lock" if (fetch_copy / "Cargo.lock").is_file() else None
+
+    variants: list[tuple[str, list[str], Path | None]] = [
+        ("cargo", [cargo_bin, f"+{toolchain}"], None),
+        ("baseline", [str(baseline["forge_bin"]), f"+{toolchain}"], base_plugin),
+        ("head", [str(head["forge_bin"]), f"+{toolchain}"], head_plugin),
+    ]
+
+    results: dict[str, Any] = {}
+    built_bins: dict[str, Path] = {}
+    per_label_env: dict[str, dict[str, str]] = {}
+    build_cmd_tail = ["build", "--release", *(build_extra_args or [])]
+
+    for label, prefix_cmd, plugin in variants:
+        proj_copy = suite_work / f"proj-{label}"
+        copy_project_tree(src_dir, proj_copy, ignore_names=(".git",), ignore_root_only=("target",))
+        if shared_lock and not (proj_copy / "Cargo.lock").is_file():
+            shutil.copy2(shared_lock, proj_copy / "Cargo.lock")
+
+        tdir = suite_work / f"target-{label}"
+        bdir = suite_work / f"build-{label}"
+        fhome = suite_work / f"forge-home-{label}"
+        fstore = suite_work / f"forge-store-{label}"
+        fhome.mkdir(parents=True, exist_ok=True)
+        os.chmod(fhome, 0o700)
+
+        v_env = dict(base_env)
+        v_env["CARGO_TARGET_DIR"] = str(tdir)
+        v_env["CARGO_BUILD_BUILD_DIR"] = str(bdir)
+        v_env["FORGE_HOME"] = str(fhome)
+        v_env["FORGE_STORE"] = str(fstore)
+        if plugin is not None:
+            v_env["FORGE_BACKEND"] = str(plugin)
+
+        cmd = prefix_cmd + build_cmd_tail
+        cold = run_timed(cmd, cwd=proj_copy, env=v_env, timeout=timeout)
+        cold_fb = (
+            parse_forge_fallbacks(cold["stderr"])
+            if plugin is not None
+            else {"count": 0, "crates": [], "whole_build_fallback": False, "whole_build_reason": None}
+        )
+        cold_whole_fb = bool(cold_fb.get("whole_build_fallback"))
+        cold_ok = cold["returncode"] == 0 and not cold_whole_fb
+        cold_err = None
+        if cold["returncode"] != 0:
+            cold_err = extract_error_snippet(cold["stderr"] or cold["stdout"])
+        elif cold_whole_fb:
+            cold_err = f"whole-build LLVM fallback: {cold_fb.get('whole_build_reason') or 'compiling everything with LLVM'}"
+
+        entry: dict[str, Any] = {
+            "status": "ok" if cold_ok else "failed",
+            "cold_wall_s": round(cold["wall_s"], 4),
+            "cold_cpu_s": round(cold["cpu_s"], 4),
+            "warm_wall_s": None,
+            "warm_cpu_s": None,
+            "noop_wall_s": None,
+            "noop_cpu_s": None,
+            "binary_size_bytes": None,
+            "stripped_size_bytes": None,
+            "fallbacks": cold_fb["count"],
+            "whole_build_fallback": cold_whole_fb,
+            "fallback_details": cold_fb,
+            "error": cold_err,
+        }
+
+        if cold_ok:
+            # Warm incremental rebuild: touch a leaf .rs file inside the temp copy.
+            leaf = find_leaf_rs_file(proj_copy, (proj_copy / leaf_rel_path) if leaf_rel_path else None)
+            if leaf is not None:
+                orig_text = leaf.read_text(encoding="utf-8", errors="replace")
+                leaf.write_text(orig_text + "\n// forge-bench warm touch\n", encoding="utf-8")
+                warm = run_timed(cmd, cwd=proj_copy, env=v_env, timeout=timeout)
+                warm_fb = parse_forge_fallbacks(warm["stderr"]) if plugin is not None else {"whole_build_fallback": False}
+                if warm["returncode"] == 0 and not warm_fb.get("whole_build_fallback"):
+                    entry["warm_wall_s"] = round(warm["wall_s"], 4)
+                    entry["warm_cpu_s"] = round(warm["cpu_s"], 4)
+                elif warm_fb.get("whole_build_fallback"):
+                    entry["status"] = "failed"
+                    entry["whole_build_fallback"] = True
+                    entry["error"] = entry["error"] or f"warm rebuild whole-build LLVM fallback: {warm_fb.get('whole_build_reason') or 'compiling everything with LLVM'}"
+                else:
+                    entry["status"] = "failed"
+                    entry["error"] = entry["error"] or f"warm rebuild failed: {extract_error_snippet(warm['stderr'] or warm['stdout'])}"
+
+            # No-op rebuild.
+            noop = run_timed(cmd, cwd=proj_copy, env=v_env, timeout=timeout)
+            noop_fb = parse_forge_fallbacks(noop["stderr"]) if plugin is not None else {"whole_build_fallback": False}
+            if noop["returncode"] == 0 and not noop_fb.get("whole_build_fallback"):
+                entry["noop_wall_s"] = round(noop["wall_s"], 4)
+                entry["noop_cpu_s"] = round(noop["cpu_s"], 4)
+            elif noop_fb.get("whole_build_fallback"):
+                entry["status"] = "failed"
+                entry["whole_build_fallback"] = True
+                entry["error"] = entry["error"] or f"no-op rebuild whole-build LLVM fallback: {noop_fb.get('whole_build_reason') or 'compiling everything with LLVM'}"
+            else:
+                entry["status"] = "failed"
+                entry["error"] = entry["error"] or f"no-op rebuild failed: {extract_error_snippet(noop['stderr'] or noop['stdout'])}"
+
+            bin_path = find_release_binary(tdir, preferred_name=binary_name, example_name=example_name)
+            if bin_path and bin_path.is_file():
+                entry["binary_size_bytes"] = bin_path.stat().st_size
+                entry["stripped_size_bytes"] = stripped_size_bytes(bin_path, strip_scratch)
+                built_bins[label] = bin_path
+
+        results[label] = entry
+
+    # Optional comparison compiler: Cranelift (informational only).
+    if "cranelift" in compare_list:
+        clif_ok, clif_err = is_cranelift_available(toolchain, base_env)
+        if not clif_ok:
+            results["cranelift"] = _skipped_cargo_entry(clif_err or "cranelift unavailable")
+        else:
+            proj_copy = suite_work / "proj-cranelift"
+            copy_project_tree(src_dir, proj_copy, ignore_names=(".git",), ignore_root_only=("target",))
+            if shared_lock and not (proj_copy / "Cargo.lock").is_file():
+                shutil.copy2(shared_lock, proj_copy / "Cargo.lock")
+
+            tdir = suite_work / "target-cranelift"
+            bdir = suite_work / "build-cranelift"
+            c_env = dict(base_env)
+            c_env["CARGO_TARGET_DIR"] = str(tdir)
+            c_env["CARGO_BUILD_BUILD_DIR"] = str(bdir)
+            c_env["CARGO_PROFILE_RELEASE_CODEGEN_BACKEND"] = "cranelift"
+            if not toolchain.startswith("nightly"):
+                c_env["RUSTC_BOOTSTRAP"] = "1"
+
+            cmd = [cargo_bin, f"+{toolchain}", "build", "--release", "-Zcodegen-backend", *(build_extra_args or [])]
+            cold = run_timed(cmd, cwd=proj_copy, env=c_env, timeout=timeout)
+            cold_ok = cold["returncode"] == 0
+            c_entry: dict[str, Any] = {
+                "status": "ok" if cold_ok else "failed",
+                "cold_wall_s": round(cold["wall_s"], 4),
+                "cold_cpu_s": round(cold["cpu_s"], 4),
+                "warm_wall_s": None,
+                "warm_cpu_s": None,
+                "noop_wall_s": None,
+                "noop_cpu_s": None,
+                "binary_size_bytes": None,
+                "stripped_size_bytes": None,
+                "fallbacks": 0,
+                "whole_build_fallback": False,
+                "fallback_details": {"count": 0, "crates": [], "whole_build_fallback": False, "whole_build_reason": None},
+                "error": None if cold_ok else extract_error_snippet(cold["stderr"] or cold["stdout"]),
+            }
+            if cold_ok:
+                leaf = find_leaf_rs_file(proj_copy, (proj_copy / leaf_rel_path) if leaf_rel_path else None)
+                if leaf is not None:
+                    orig_text = leaf.read_text(encoding="utf-8", errors="replace")
+                    leaf.write_text(orig_text + "\n// forge-bench warm touch\n", encoding="utf-8")
+                    warm = run_timed(cmd, cwd=proj_copy, env=c_env, timeout=timeout)
+                    if warm["returncode"] == 0:
+                        c_entry["warm_wall_s"] = round(warm["wall_s"], 4)
+                        c_entry["warm_cpu_s"] = round(warm["cpu_s"], 4)
+                    else:
+                        c_entry["status"] = "failed"
+                        c_entry["error"] = (
+                            c_entry["error"]
+                            or f"warm rebuild failed: {extract_error_snippet(warm['stderr'] or warm['stdout'])}"
+                        )
+
+                noop = run_timed(cmd, cwd=proj_copy, env=c_env, timeout=timeout)
+                if noop["returncode"] == 0:
+                    c_entry["noop_wall_s"] = round(noop["wall_s"], 4)
+                    c_entry["noop_cpu_s"] = round(noop["cpu_s"], 4)
+                else:
+                    c_entry["status"] = "failed"
+                    c_entry["error"] = (
+                        c_entry["error"]
+                        or f"noop rebuild failed: {extract_error_snippet(noop['stderr'] or noop['stdout'])}"
+                    )
+
+                bin_path = find_release_binary(tdir, preferred_name=binary_name, example_name=example_name)
+                if bin_path and bin_path.is_file():
+                    c_entry["binary_size_bytes"] = bin_path.stat().st_size
+                    c_entry["stripped_size_bytes"] = stripped_size_bytes(bin_path, strip_scratch)
+                    built_bins["cranelift"] = bin_path
+            results["cranelift"] = c_entry
+
+    # Optional comparison compiler: Blaze (informational only).
+    if "blaze" in compare_list:
+        if blaze_bin is None or blaze_seed_home is None:
+            results["blaze"] = _skipped_cargo_entry(blaze_error or "blaze binary unavailable")
+        elif example_name:
+            results["blaze"] = _skipped_cargo_entry(f"blaze build does not support --example {example_name}")
+        else:
+            proj_copy = suite_work / "proj-blaze"
+            copy_project_tree(src_dir, proj_copy, ignore_names=(".git",), ignore_root_only=("target",))
+            if shared_lock and not (proj_copy / "Cargo.lock").is_file():
+                shutil.copy2(shared_lock, proj_copy / "Cargo.lock")
+
+            b_home = clone_blaze_isolated_home(blaze_seed_home, suite_work / "blaze-home")
+            b_env = blaze_subprocess_env(base_env, b_home)
+            out_rel = f"{binary_name or suite_name}.blaze"
+            out_bin = proj_copy / out_rel
+            cmd = [str(blaze_bin), "build", "--allow-unsafe", "-o", out_rel]
+
+            cold = run_timed(cmd, cwd=proj_copy, env=b_env, timeout=timeout)
+            if cold["returncode"] != 0:
+                extra_unsafe = extract_blaze_unsafe_script_flags(
+                    (cold["stderr"] or "") + "\n" + (cold["stdout"] or "")
+                )
+                if extra_unsafe:
+                    # Reset project .blaze state and isolated home so retry measures a true cold build.
+                    cleanup_directory(proj_copy / ".blaze")
+                    out_bin.unlink(missing_ok=True)
+                    b_home = clone_blaze_isolated_home(blaze_seed_home, suite_work / "blaze-home")
+                    b_env = blaze_subprocess_env(base_env, b_home)
+                    cmd = [*cmd, *extra_unsafe]
+                    cold = run_timed(cmd, cwd=proj_copy, env=b_env, timeout=timeout)
+
+            cold_ok = cold["returncode"] == 0 and out_bin.is_file()
+            b_entry: dict[str, Any] = {
+                "status": "ok" if cold_ok else "failed",
+                "cold_wall_s": round(cold["wall_s"], 4),
+                "cold_cpu_s": round(cold["cpu_s"], 4),
+                "warm_wall_s": None,
+                "warm_cpu_s": None,
+                "noop_wall_s": None,
+                "noop_cpu_s": None,
+                "binary_size_bytes": None,
+                "stripped_size_bytes": None,
+                "fallbacks": 0,
+                "whole_build_fallback": False,
+                "fallback_details": {"count": 0, "crates": [], "whole_build_fallback": False, "whole_build_reason": None},
+                "error": None
+                if cold_ok
+                else extract_error_snippet((cold["stderr"] or "") + "\n" + (cold["stdout"] or "")),
+            }
+            if cold_ok:
+                leaf = find_leaf_rs_file(proj_copy, (proj_copy / leaf_rel_path) if leaf_rel_path else None)
+                if leaf is not None:
+                    orig_text = leaf.read_text(encoding="utf-8", errors="replace")
+                    leaf.write_text(orig_text + "\n// forge-bench warm touch\n", encoding="utf-8")
+                    warm = run_timed(cmd, cwd=proj_copy, env=b_env, timeout=timeout)
+                    if warm["returncode"] == 0:
+                        b_entry["warm_wall_s"] = round(warm["wall_s"], 4)
+                        b_entry["warm_cpu_s"] = round(warm["cpu_s"], 4)
+                    else:
+                        b_entry["status"] = "failed"
+                        b_entry["error"] = b_entry["error"] or (
+                            f"warm rebuild failed: "
+                            f"{extract_error_snippet((warm['stderr'] or '') + chr(10) + (warm['stdout'] or ''))}"
+                        )
+
+                noop = run_timed(cmd, cwd=proj_copy, env=b_env, timeout=timeout)
+                if noop["returncode"] == 0:
+                    b_entry["noop_wall_s"] = round(noop["wall_s"], 4)
+                    b_entry["noop_cpu_s"] = round(noop["cpu_s"], 4)
+                else:
+                    b_entry["status"] = "failed"
+                    b_entry["error"] = b_entry["error"] or (
+                        f"noop rebuild failed: "
+                        f"{extract_error_snippet((noop['stderr'] or '') + chr(10) + (noop['stdout'] or ''))}"
+                    )
+
+                if out_bin.is_file():
+                    b_entry["binary_size_bytes"] = out_bin.stat().st_size
+                    b_entry["stripped_size_bytes"] = stripped_size_bytes(out_bin, strip_scratch)
+                    built_bins["blaze"] = out_bin
+                    per_label_env["blaze"] = b_env
+            results["blaze"] = b_entry
+
+    runtime_info = None
+    if run_binary and "cargo" in built_bins:
+        runtime_info = interleaved_runtime(
+            built_bins,
+            run_args or [],
+            runs=runtime_runs,
+            env=base_env,
+            per_label_env=per_label_env or None,
+            core_labels=("cargo", "baseline", "head") if compare_list else None,
+        )
+        for label in ("cargo", "baseline", "head", *compare_list):
+            if label in results and label in runtime_info["runs"]:
+                results[label]["runtime_median_s"] = runtime_info["runs"][label]["median_s"]
+                results[label]["output_matches_cargo"] = runtime_info["runs"][label]["output_matches_cargo"]
+                results[label]["runtime_error"] = runtime_info["runs"][label]["error"]
+
+    overall_status = "ok"
+    if any(results[k]["status"] != "ok" for k in ("cargo", "baseline", "head")):
+        overall_status = "failed"
+    elif runtime_info and not runtime_info["identical_stdout"]:
+        overall_status = "output_mismatch"
+
+    out: dict[str, Any] = {
+        "status": overall_status,
+        "toolchain": toolchain,
+        "identical_stdout": runtime_info["identical_stdout"] if runtime_info else None,
+        "cargo": results["cargo"],
+        "baseline": results["baseline"],
+        "head": results["head"],
+    }
+    if compare_list:
+        out["compare"] = compare_list
+        for cmp_label in compare_list:
+            out[cmp_label] = results[cmp_label]
+    return out
+
+
+def prepare_synbench_input(repo_root: Path, work_dir: Path) -> Path:
+    """Create a deterministic Rust source file for synbench runtime measurement."""
+    out_file = work_dir / "synbench-input.rs"
+    crates_dir = repo_root / "crates"
+    if crates_dir.is_dir():
+        parts: list[str] = []
+        total_len = 0
+        for rs in sorted(crates_dir.rglob("*.rs")):
+            lines = [
+                ln
+                for ln in rs.read_text(encoding="utf-8", errors="replace").splitlines(True)
+                if not ln.lstrip().startswith(("//!", "#!["))
+            ]
+            chunk = "".join(lines)
+            parts.append(chunk)
+            total_len += len(chunk)
+            if total_len >= 512 * 1024:
+                break
+        if parts:
+            out_file.write_text("\n".join(parts), encoding="utf-8")
+            return out_file
+    staged = repo_root / "bench" / "compile" / "synbench" / "synbench-input.rs"
+    if staged.is_file():
+        shutil.copy2(staged, out_file)
+        return out_file
+    fallback = repo_root / "bench" / "compile" / "synbench" / "src" / "main.rs"
+    shutil.copy2(fallback, out_file)
+    return out_file
+
+
+def clone_or_use_repo(
+    repo_url: str,
+    local_dir: str | None,
+    dest_dir: Path,
+    *,
+    ref: str | None = None,
+    recurse_submodules: bool = False,
+) -> tuple[Path | None, str | None]:
+    if local_dir:
+        p = Path(local_dir).resolve()
+        if not p.is_dir():
+            return None, f"provided directory does not exist: {p}"
+        return p, None
+    if ref:
+        safe_ref = validate_git_ref(ref)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        cmds: list[list[str]] = [
+            ["git", "init", "-q"],
+            ["git", "remote", "add", "origin", repo_url],
+            ["git", "fetch", "--depth", "1", "origin", "--", safe_ref],
+            ["git", "checkout", "-q", "FETCH_HEAD"],
+        ]
+        if recurse_submodules:
+            cmds.append(["git", "submodule", "update", "--init", "--recursive", "--depth", "1"])
+        for cmd in cmds:
+            res = run_timed(cmd, cwd=dest_dir, timeout=300)
+            if res["returncode"] != 0:
+                return None, f"{' '.join(cmd)} failed: {extract_error_snippet(res['stderr'] or res['stdout'])}"
+        return dest_dir, None
+    clone_cmd = ["git", "clone", "--depth", "1"]
+    if recurse_submodules:
+        clone_cmd.extend(["--recurse-submodules", "--shallow-submodules"])
+    clone_cmd.extend([repo_url, str(dest_dir)])
+    res = run_timed(clone_cmd, timeout=300)
+    if res["returncode"] != 0:
+        return None, f"git clone {repo_url} failed: {extract_error_snippet(res['stderr'] or res['stdout'])}"
+    return dest_dir, None
+
+
+def prepare_skia_env(work_dir: Path, skia_tarball: str | None) -> dict[str, str]:
+    """Return env dict with SKIA_BINARIES_URL=file://... when a local Skia tarball is available."""
+    env: dict[str, str] = {"CI": "true"}
+    if skia_tarball:
+        p = Path(skia_tarball).resolve()
+        if p.is_file():
+            env["SKIA_BINARIES_URL"] = p.as_uri()
+            return env
+    existing = os.environ.get("SKIA_BINARIES_URL", "").strip()
+    if existing:
+        if existing.startswith("file://"):
+            env["SKIA_BINARIES_URL"] = existing
+        elif existing.startswith(("http://", "https://")):
+            cached = work_dir / "skia-binaries.tar.gz"
+            try:
+                req = urllib.request.Request(existing, headers={"User-Agent": CRATES_IO_USER_AGENT})
+                with urllib.request.urlopen(req, timeout=120) as resp, open(cached, "wb") as fh:
+                    shutil.copyfileobj(resp, fh)
+                env["SKIA_BINARIES_URL"] = cached.resolve().as_uri()
+            except Exception:
+                env["SKIA_BINARIES_URL"] = existing
+    return env
+
+
+# ---------------------------------------------------------------------------
+# Suite 3.5: shopify (benchmarks/shopify-function, wasm32-wasip1)
+# ---------------------------------------------------------------------------
+
+
+def make_shopify_cart(n: int) -> str:
+    """Deterministic Shopify-shaped function input with n cart lines.
+
+    Matches benchmarks/shopify-function/run.py byte-for-byte.
+    """
+    rng = random.Random(n)
+    lines = []
+    for i in range(n):
+        pid = 1000 + i
+        lines.append(
+            {
+                "id": f"gid://shopify/CartLine/{i + 1}",
+                "quantity": rng.choice([1, 1, 2, 3, 5, 7, 10, 12, 25, 30]),
+                "cost": {
+                    "amountPerQuantity": {
+                        "amount": f"{rng.randint(99, 49999) / 100:.2f}",
+                        "currencyCode": "USD",
+                    }
+                },
+                "merchandise": {
+                    "__typename": "ProductVariant",
+                    "id": f"gid://shopify/ProductVariant/{pid}",
+                    "product": {
+                        "id": f"gid://shopify/Product/{pid}",
+                        "vendor": rng.choice(SHOPIFY_VENDORS),
+                        "tags": rng.sample(SHOPIFY_TAGS, rng.randint(0, 3)),
+                    },
+                },
+            }
+        )
+    return json.dumps(
+        {
+            "cart": {
+                "lines": lines,
+                "buyerIdentity": {
+                    "customer": {
+                        "hasTags": [
+                            {"tag": "vip", "hasTag": n % 2 == 1},
+                            {"tag": "wholesale", "hasTag": False},
+                        ]
+                    }
+                },
+            },
+            "discount": {"metafield": {"value": json.dumps(SHOPIFY_CONFIG)}},
+        }
+    )
+
+
+def measure_wasm_code_stats(wasm_path: Path, env: dict[str, str] | None = None) -> dict[str, int | None] | None:
+    """Return {code_bytes, static_instrs, locals} via wasm-tools if available, else None."""
+    if not wasm_path.is_file():
+        return None
+    wt_bin = shutil.which("wasm-tools", path=(env or {}).get("PATH"))
+    if not wt_bin:
+        return None
+    obj = subprocess.run(
+        [wt_bin, "objdump", str(wasm_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if obj.returncode != 0:
+        return None
+    m = re.search(r"code\s*\|\s*0x[0-9a-f]+\s*-\s*0x[0-9a-f]+\s*\|\s*(\d+) bytes", obj.stdout)
+    code_bytes = int(m.group(1)) if m else None
+
+    dis = subprocess.run(
+        [wt_bin, "print", str(wasm_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if dis.returncode != 0:
+        return {"code_bytes": code_bytes, "static_instrs": None, "locals": None}
+
+    instrs = 0
+    locals_ = 0
+    in_func = False
+    for line in dis.stdout.splitlines():
+        s = line.strip()
+        if s.startswith("(func "):
+            in_func = True
+            continue
+        if not in_func or not s:
+            continue
+        if s.startswith("(local "):
+            locals_ += len(re.findall(r"\b[if](32|64)\b|\bv128\b|\b\w+ref\b", s))
+        elif s.startswith("(") and not s.startswith("(;"):
+            in_func = False
+        elif s != ")" and not s.startswith(";;"):
+            instrs += 1
+    return {"code_bytes": code_bytes, "static_instrs": instrs, "locals": locals_}
+
+
+class ShopifyWasmRunner:
+    """Runs a WASI wasm module with stdin JSON, returning (stdout_bytes, executed_instructions_or_None).
+
+    Priority:
+      1. Shopify `function-runner` on PATH (exact Shopify instruction count)
+      2. Python `wasmtime` module with fuel metering (exact executed instruction count)
+      3. `wasmtime` CLI on PATH (stdout verification only, no instruction count)
+    """
+
+    def __init__(self, env: dict[str, str] | None = None) -> None:
+        self.env = env
+        path = (env or {}).get("PATH")
+        self.fr = shutil.which("function-runner", path=path)
+        self.wt = shutil.which("wasmtime", path=path)
+        try:
+            import wasmtime  # type: ignore[import-not-found]  # noqa: F401
+
+            self.py = True
+        except ImportError:
+            self.py = False
+
+        if self.fr:
+            self.mode: str | None = "function-runner"
+            self.name: str | None = "function-runner"
+        elif self.py:
+            self.mode = "python-wasmtime"
+            self.name = "python-wasmtime"
+        elif self.wt:
+            self.mode = "wasmtime-cli"
+            self.name = "wasmtime (no fuel)"
+        else:
+            self.mode = None
+            self.name = None
+
+    @property
+    def available(self) -> bool:
+        return self.mode is not None
+
+    def run(self, wasm_path: Path, payload: str, *, timeout: int = 120) -> tuple[bytes, int | None]:
+        if self.mode == "function-runner":
+            assert self.fr is not None
+            proc = subprocess.run(
+                [self.fr, "-f", str(wasm_path), "--json"],
+                input=payload,
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"function-runner exit {proc.returncode}: {extract_error_snippet(proc.stderr or proc.stdout)}"
+                )
+            parsed = json.loads(proc.stdout)
+            if "output" not in parsed:
+                raise RuntimeError(
+                    f"function-runner JSON missing 'output': {extract_error_snippet(proc.stderr or proc.stdout)}"
+                )
+            out_bytes = json.dumps(parsed["output"], sort_keys=True, separators=(",", ":")).encode("utf-8")
+            instr = parsed.get("instructions")
+            return out_bytes, int(instr) if instr is not None else None
+
+        if self.mode == "python-wasmtime":
+            return self._run_py_wasmtime(wasm_path, payload)
+
+        if self.mode == "wasmtime-cli":
+            assert self.wt is not None
+            proc_b = subprocess.run(
+                [self.wt, "run", str(wasm_path)],
+                input=payload.encode("utf-8"),
+                env=self.env,
+                capture_output=True,
+                timeout=timeout,
+            )
+            if proc_b.returncode != 0:
+                err_txt = (proc_b.stderr or proc_b.stdout).decode("utf-8", errors="replace")
+                raise RuntimeError(f"wasmtime exit {proc_b.returncode}: {extract_error_snippet(err_txt)}")
+            raw = proc_b.stdout
+            json.loads(raw.decode("utf-8"))
+            return raw, None
+
+        raise RuntimeError("no wasm runner available (install function-runner, `pip install wasmtime`, or wasmtime CLI)")
+
+    def _run_py_wasmtime(self, wasm_path: Path, payload: str) -> tuple[bytes, int]:
+        import wasmtime as w  # type: ignore[import-not-found]
+
+        cfg = w.Config()
+        cfg.consume_fuel = True
+        eng = w.Engine(cfg)
+        store = w.Store(eng)
+        start_fuel = 1 << 62
+        store.set_fuel(start_fuel)
+        with tempfile.TemporaryDirectory() as d:
+            inp = Path(d) / "in"
+            out = Path(d) / "out"
+            inp.write_text(payload, encoding="utf-8")
+            wasi = w.WasiConfig()
+            wasi.stdin_file = str(inp)
+            wasi.stdout_file = str(out)
+            store.set_wasi(wasi)
+            linker = w.Linker(eng)
+            linker.define_wasi()
+            inst = linker.instantiate(store, w.Module.from_file(eng, str(wasm_path)))
+            try:
+                inst.exports(store)["_start"](store)
+            except w.ExitTrap as e:
+                if e.code != 0:
+                    raise RuntimeError(f"wasm exited with code {e.code}") from e
+            raw = out.read_bytes()
+            json.loads(raw.decode("utf-8"))
+            return raw, int(start_fuel - store.get_fuel())
+
+
+def run_shopify_suite(
+    repo_root: Path,
+    work_dir: Path,
+    toolchain: str,
+    baseline: dict[str, Any],
+    head: dict[str, Any],
+    *,
+    profiles: list[str] | None = None,
+    timeout: int = 300,
+) -> dict[str, Any]:
+    """Run 3-way Shopify Function (wasm32-wasip1) benchmark across selected profiles."""
+    src_dir = repo_root / "benchmarks" / "shopify-function"
+    if not (src_dir / "Cargo.toml").is_file():
+        return {"status": "skipped", "reason": f"missing {src_dir / 'Cargo.toml'}", "profiles": []}
+
+    selected_profiles = (
+        validate_shopify_profiles(",".join(profiles)) if profiles is not None else list(DEFAULT_SHOPIFY_PROFILES)
+    )
+
+    base_plugin = resolve_plugin_for_tc(baseline, toolchain)
+    head_plugin = resolve_plugin_for_tc(head, toolchain)
+    if not base_plugin or not head_plugin:
+        return {
+            "status": "skipped",
+            "reason": f"missing Forge plugin for toolchain {toolchain}",
+            "profiles": [],
+        }
+
+    base_env = clean_base_env()
+    for var in ("FORGE_BUILD_STD", "CARGO_PROFILE_RELEASE_OPT_LEVEL", "CARGO_PROFILE_RELEASE_LTO"):
+        base_env.pop(var, None)
+
+    if not ensure_toolchain_installed(toolchain, base_env):
+        return {
+            "status": "skipped",
+            "reason": f"toolchain {toolchain} is not installed and could not be installed",
+            "profiles": [],
+        }
+
+    target_ok, target_err = ensure_rust_target_installed(toolchain, SHOPIFY_TARGET, base_env)
+    if not target_ok:
+        return {
+            "status": "skipped",
+            "reason": target_err or f"missing {SHOPIFY_TARGET} target for toolchain {toolchain}",
+            "profiles": [],
+        }
+
+    runner = ShopifyWasmRunner(base_env)
+    if not runner.available:
+        return {
+            "status": "skipped",
+            "reason": "no wasm runner available (install function-runner, `pip install wasmtime`, or wasmtime CLI)",
+            "profiles": [],
+        }
+
+    suite_work = work_dir / "suite-shopify"
+    suite_work.mkdir(parents=True, exist_ok=True)
+
+    cargo_bin = str(Path.home() / ".cargo" / "bin" / "cargo")
+    if not Path(cargo_bin).is_file():
+        cargo_bin = shutil.which("cargo", path=base_env["PATH"]) or "cargo"
+
+    # Pre-fetch Cargo.lock & crate dependencies once outside the timed region.
+    fetch_copy = suite_work / "fetch-copy"
+    copy_project_tree(src_dir, fetch_copy, ignore_names=(".git",), ignore_root_only=("target",))
+    subprocess.run([cargo_bin, f"+{toolchain}", "fetch", "-q"], cwd=fetch_copy, env=base_env, capture_output=True)
+    shared_lock = fetch_copy / "Cargo.lock" if (fetch_copy / "Cargo.lock").is_file() else None
+
+    carts = {n: make_shopify_cart(n) for n in SHOPIFY_CART_SIZES}
+    has_wasm_tools = bool(shutil.which("wasm-tools", path=base_env.get("PATH")))
+
+    variants: list[tuple[str, list[str], Path | None]] = [
+        ("cargo", [cargo_bin, f"+{toolchain}"], None),
+        ("baseline", [str(baseline["forge_bin"]), f"+{toolchain}"], base_plugin),
+        ("head", [str(head["forge_bin"]), f"+{toolchain}"], head_plugin),
+    ]
+
+    profile_rows: list[dict[str, Any]] = []
+    for prof in selected_profiles:
+        is_std = prof in SHOPIFY_STD_PROFILES
+        base_prof = SHOPIFY_STD_PROFILES[prof] if is_std else prof
+        prof_overrides = SHOPIFY_PROFILES[base_prof]
+        safe_prof = re.sub(r"[^A-Za-z0-9._-]", "_", prof)
+
+        v_results: dict[str, dict[str, Any]] = {}
+        variant_outputs: dict[str, dict[int, bytes]] = {}
+
+        for label, prefix_cmd, plugin in variants:
+            proj_copy = suite_work / f"proj-{safe_prof}-{label}"
+            tdir = suite_work / f"target-{safe_prof}-{label}"
+            bdir = suite_work / f"build-{safe_prof}-{label}"
+            fhome = suite_work / f"forge-home-{safe_prof}-{label}"
+            fstore = suite_work / f"forge-store-{safe_prof}-{label}"
+
+            try:
+                copy_project_tree(src_dir, proj_copy, ignore_names=(".git",), ignore_root_only=("target",))
+                if shared_lock and not (proj_copy / "Cargo.lock").is_file():
+                    shutil.copy2(shared_lock, proj_copy / "Cargo.lock")
+
+                fhome.mkdir(parents=True, exist_ok=True)
+                os.chmod(fhome, 0o700)
+
+                v_env = dict(base_env)
+                v_env["CARGO_TARGET_DIR"] = str(tdir)
+                v_env["CARGO_BUILD_BUILD_DIR"] = str(bdir)
+                v_env["FORGE_HOME"] = str(fhome)
+                v_env["FORGE_STORE"] = str(fstore)
+                for k, v in prof_overrides.items():
+                    v_env[f"CARGO_PROFILE_RELEASE_{k}"] = v
+                if plugin is not None:
+                    v_env["FORGE_BACKEND"] = str(plugin)
+                    if is_std:
+                        v_env["FORGE_BUILD_STD"] = "1"
+
+                cmd = prefix_cmd + ["build", "--release", "--target", SHOPIFY_TARGET]
+                clean = run_timed(cmd, cwd=proj_copy, env=v_env, timeout=timeout)
+                clean_fb = (
+                    parse_forge_fallbacks(clean["stderr"])
+                    if plugin is not None
+                    else {"count": 0, "crates": [], "whole_build_fallback": False, "whole_build_reason": None}
+                )
+                clean_whole_fb = bool(clean_fb.get("whole_build_fallback"))
+                wasm_path = tdir / SHOPIFY_TARGET / "release" / "shopify-function-bench.wasm"
+                clean_ok = clean["returncode"] == 0 and not clean_whole_fb and wasm_path.is_file()
+
+                clean_err: str | None = None
+                if clean["returncode"] != 0:
+                    clean_err = extract_error_snippet(clean["stderr"] or clean["stdout"])
+                elif clean_whole_fb:
+                    clean_err = (
+                        f"whole-build LLVM fallback: "
+                        f"{clean_fb.get('whole_build_reason') or 'compiling everything with LLVM'}"
+                    )
+                elif not wasm_path.is_file():
+                    clean_err = f"expected wasm artifact not produced: {wasm_path.name}"
+
+                entry: dict[str, Any] = {
+                    "status": "ok" if clean_ok else "failed",
+                    "clean_wall_s": round(clean["wall_s"], 4),
+                    "clean_cpu_s": round(clean["cpu_s"], 4),
+                    "incr_wall_s": None,
+                    "incr_cpu_s": None,
+                    "wasm_size_bytes": None,
+                    "size_limit_pct": None,
+                    "gzip_size_bytes": None,
+                    "code_bytes": None,
+                    "static_instrs": None,
+                    "locals": None,
+                    "exec_3": None,
+                    "exec_50": None,
+                    "exec_200": None,
+                    "output_matches_cargo": False,
+                    "runtime_error": None,
+                    "fallbacks": clean_fb["count"],
+                    "whole_build_fallback": clean_whole_fb,
+                    "fallback_details": clean_fb,
+                    "error": clean_err,
+                }
+
+                if clean_ok:
+                    data = wasm_path.read_bytes()
+                    entry["wasm_size_bytes"] = len(data)
+                    entry["size_limit_pct"] = round(100.0 * len(data) / SHOPIFY_SIZE_LIMIT, 2)
+                    entry["gzip_size_bytes"] = len(gzip.compress(data, compresslevel=9))
+
+                    stats = measure_wasm_code_stats(wasm_path, base_env)
+                    if stats:
+                        entry["code_bytes"] = stats.get("code_bytes")
+                        entry["static_instrs"] = stats.get("static_instrs")
+                        entry["locals"] = stats.get("locals")
+
+                    # Execute on deterministic 3 / 50 / 200-line carts.
+                    outs_for_variant: dict[int, bytes] = {}
+                    for n in SHOPIFY_CART_SIZES:
+                        try:
+                            out_bytes, instr_count = runner.run(wasm_path, carts[n], timeout=timeout)
+                            entry[f"exec_{n}"] = instr_count
+                            outs_for_variant[n] = out_bytes
+                        except Exception as exc:
+                            rt_err = f"cart {n}L: {exc}"
+                            entry["runtime_error"] = rt_err
+                            entry["status"] = "failed"
+                            entry["error"] = f"wasm execution failed ({rt_err})"
+                            break
+                    if entry["runtime_error"] is None:
+                        variant_outputs[label] = outs_for_variant
+
+                    # Incremental rebuild after touching src/main.rs ONLY inside temp proj_copy.
+                    leaf = proj_copy / "src" / "main.rs"
+                    if entry["status"] == "ok" and leaf.is_file() and not leaf.is_symlink():
+                        orig_text = leaf.read_text(encoding="utf-8", errors="replace")
+                        leaf.write_text(orig_text + "\n// forge-bench incr touch\n", encoding="utf-8")
+                        incr = run_timed(cmd, cwd=proj_copy, env=v_env, timeout=timeout)
+                        incr_fb = (
+                            parse_forge_fallbacks(incr["stderr"])
+                            if plugin is not None
+                            else {"whole_build_fallback": False}
+                        )
+                        if incr["returncode"] == 0 and not incr_fb.get("whole_build_fallback"):
+                            entry["incr_wall_s"] = round(incr["wall_s"], 4)
+                            entry["incr_cpu_s"] = round(incr["cpu_s"], 4)
+                        elif incr_fb.get("whole_build_fallback"):
+                            entry["status"] = "failed"
+                            entry["whole_build_fallback"] = True
+                            entry["error"] = (
+                                f"incr rebuild whole-build LLVM fallback: "
+                                f"{incr_fb.get('whole_build_reason') or 'compiling everything with LLVM'}"
+                            )
+                        else:
+                            entry["status"] = "failed"
+                            entry["error"] = (
+                                f"incr rebuild failed: {extract_error_snippet(incr['stderr'] or incr['stdout'])}"
+                            )
+
+                v_results[label] = entry
+            finally:
+                cleanup_directory(proj_copy)
+                cleanup_directory(tdir)
+                cleanup_directory(bdir)
+                cleanup_directory(fhome)
+                cleanup_directory(fstore)
+
+        # Strict byte-identical JSON stdout verification across cargo, baseline, and head on all 3 carts.
+        json_mismatches: list[dict[str, Any]] = []
+        cargo_outs = variant_outputs.get("cargo", {})
+        cargo_has_all = len(cargo_outs) == len(SHOPIFY_CART_SIZES)
+        for label in ("cargo", "baseline", "head"):
+            v_outs = variant_outputs.get(label, {})
+            if cargo_has_all and len(v_outs) == len(SHOPIFY_CART_SIZES):
+                matches_all = True
+                for n in SHOPIFY_CART_SIZES:
+                    if v_outs[n] != cargo_outs[n]:
+                        matches_all = False
+                        json_mismatches.append(
+                            {
+                                "cart_lines": n,
+                                "variant": label,
+                                "detail": f"JSON stdout differed from cargo on {n}L cart ({len(v_outs[n])}B vs {len(cargo_outs[n])}B)",
+                            }
+                        )
+                v_results[label]["output_matches_cargo"] = matches_all
+            else:
+                v_results[label]["output_matches_cargo"] = False
+
+        identical_json = (
+            len(json_mismatches) == 0
+            and all(len(variant_outputs.get(k, {})) == len(SHOPIFY_CART_SIZES) for k in ("cargo", "baseline", "head"))
+        )
+
+        prof_status = "ok"
+        if any(v_results[k]["status"] != "ok" for k in ("cargo", "baseline", "head")):
+            prof_status = "failed"
+        elif not identical_json:
+            prof_status = "output_mismatch"
+
+        profile_rows.append(
+            {
+                "profile": prof,
+                "build_std": is_std,
+                "status": prof_status,
+                "identical_json": identical_json,
+                "json_mismatches": json_mismatches,
+                "cargo": v_results["cargo"],
+                "baseline": v_results["baseline"],
+                "head": v_results["head"],
+            }
+        )
+
+    cleanup_directory(fetch_copy)
+
+    overall_status = "ok"
+    if any(r["status"] == "failed" for r in profile_rows):
+        overall_status = "failed"
+    elif any(r["status"] == "output_mismatch" for r in profile_rows):
+        overall_status = "output_mismatch"
+
+    return {
+        "status": overall_status,
+        "toolchain": toolchain,
+        "target": SHOPIFY_TARGET,
+        "runner": runner.name,
+        "wasm_tools": has_wasm_tools,
+        "size_limit_bytes": SHOPIFY_SIZE_LIMIT,
+        "instr_limit": SHOPIFY_INSTR_LIMIT,
+        "cart_sizes": list(SHOPIFY_CART_SIZES),
+        "profiles": profile_rows,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Suite 4: bun (https://github.com/oven-sh/bun.git)
+# ---------------------------------------------------------------------------
+
+
+def check_bun_prerequisites(env: dict[str, str]) -> list[str]:
+    """Return list of missing host build tools required to build Bun."""
+    path = env.get("PATH")
+    missing: list[str] = []
+    for tool in ("bun", "clang", "cmake", "ninja"):
+        if not shutil.which(tool, path=path):
+            missing.append(tool)
+    if not (shutil.which("lld", path=path) or shutil.which("ld.lld", path=path) or shutil.which("ld64.lld", path=path)):
+        missing.append("lld")
+    return missing
+
+
+def patch_bun_rust_scripts(bun_root: Path) -> dict[str, Any]:
+    """Non-destructively patch a temporary copy of Bun's scripts/build/rust/units.ts.
+
+    Matches real oven-sh/bun's unitManifest() target rustflags injection point:
+      `if (!isHost) args.push(...plan.plannedWith.rustflags);`
+
+    Adds support for:
+      - BUN_RUST_CODEGEN_BACKEND: path to librustc_codegen_forge.{so,dylib}
+      - BUN_RUST_LLVM_CRATES: comma-separated list of Rust crates/packages kept on LLVM
+
+    Fails loudly (RuntimeError) if scripts/build/rust/units.ts is missing or if the
+    expected target-rustflags anchor does not match.
+    """
+    units_ts = bun_root / "scripts" / "build" / "rust" / "units.ts"
+    if not units_ts.is_file():
+        raise RuntimeError(f"Bun build script not found at expected path: {units_ts}")
+
+    helper_block = (
+        "\n// --- forge-bench injected backend selector ---\n"
+        "function __forgeBackendFlag(crateName?: string, pkgName?: string): string | undefined {\n"
+        "  const backend = process.env.BUN_RUST_CODEGEN_BACKEND;\n"
+        "  if (!backend) return undefined;\n"
+        "  const norm = (s: string) => s.trim().replace(/-/g, '_');\n"
+        "  const llvmSet = new Set((process.env.BUN_RUST_LLVM_CRATES || '').split(',').map(norm).filter(Boolean));\n"
+        "  if (crateName && llvmSet.has(norm(crateName))) return undefined;\n"
+        "  if (pkgName && llvmSet.has(norm(pkgName))) return undefined;\n"
+        "  return `-Zcodegen-backend=${backend}`;\n"
+        "}\n"
+        "// --- end forge-bench injected backend selector ---\n"
+    )
+
+    src = units_ts.read_text(encoding="utf-8")
+    if "__forgeBackendFlag" in src:
+        return {"patched_files": [], "already_patched": True}
+
+    anchor_re = re.compile(
+        r"(^[ \t]*)if\s*\(\s*!isHost\s*\)\s*args\.push\(\s*\.\.\.plan\.plannedWith\.rustflags\s*\)\s*;",
+        re.M,
+    )
+
+    def _replace(m: re.Match[str]) -> str:
+        indent = m.group(1)
+        return (
+            f"{indent}if (!isHost) {{\n"
+            f"{indent}  args.push(...plan.plannedWith.rustflags);\n"
+            f"{indent}  const __fbFlag = __forgeBackendFlag(unit.crateName, unit.pkg?.name);\n"
+            f"{indent}  if (__fbFlag) args.push(__fbFlag);\n"
+            f"{indent}}}"
+        )
+
+    replaced, n_subs = anchor_re.subn(_replace, src)
+    if n_subs < 1:
+        raise RuntimeError(
+            "failed to patch Bun scripts/build/rust/units.ts: anchor "
+            "`if (!isHost) args.push(...plan.plannedWith.rustflags);` not found"
+        )
+
+    updated = helper_block + replaced
+    if updated == src or "__forgeBackendFlag" not in updated or "BUN_RUST_CODEGEN_BACKEND" not in updated:
+        raise RuntimeError("Bun scripts/build/rust/units.ts patch verification failed: file unchanged")
+
+    units_ts.write_text(updated, encoding="utf-8")
+    # Re-read and assert on disk that patch took effect.
+    on_disk = units_ts.read_text(encoding="utf-8")
+    if "__forgeBackendFlag(unit.crateName" not in on_disk or "BUN_RUST_CODEGEN_BACKEND" not in on_disk:
+        raise RuntimeError("Bun scripts/build/rust/units.ts on-disk verification failed after patching")
+
+    return {"patched_files": [str(units_ts.relative_to(bun_root))], "substitutions": n_subs}
+
+
+def verify_bun_forge_backend_injected(build_root: Path, plugin: Path) -> dict[str, Any]:
+    """Assert that -Zcodegen-backend=<plugin> appears in generated Bun Rust unit manifests."""
+    manifest_files = sorted(build_root.rglob("rust-target/units/*.json"))
+    if not manifest_files:
+        manifest_files = sorted(build_root.rglob("units/*.json"))
+
+    expected_exact = f"-Zcodegen-backend={plugin}"
+    total_rustc_units = 0
+    injected_units = 0
+    for mf in manifest_files:
+        try:
+            data = json.loads(mf.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        args = data.get("args")
+        if not isinstance(args, list):
+            continue
+        total_rustc_units += 1
+        if any(
+            isinstance(a, str)
+            and (a == expected_exact or (a.startswith("-Zcodegen-backend=") and plugin.name in a))
+            for a in args
+        ):
+            injected_units += 1
+
+    return {
+        "injected": injected_units > 0,
+        "injected_units": injected_units,
+        "total_rustc_units": total_rustc_units,
+        "manifest_files_checked": len(manifest_files),
+    }
+
+
+def detect_bun_failing_crates(output: str) -> list[str]:
+    clean = strip_ansi(output or "")
+    found: list[str] = []
+    seen: set[str] = set()
+    for pat in BUN_CRATE_ERROR_PATTERNS:
+        for m in pat.finditer(clean):
+            crate = m.group(1).strip()
+            if crate and crate not in seen:
+                seen.add(crate)
+                found.append(crate)
+    return found
+
+
+def detect_bun_failing_crate(output: str) -> str | None:
+    crates = detect_bun_failing_crates(output)
+    return crates[0] if crates else None
+
+
+def verify_bun_archive_mode_0700(bun_bin: Path, scratch_dir: Path, env: dict[str, str]) -> dict[str, Any]:
+    """Run Bun.Archive.extract(..., { glob }) tar-mode 0700 regression check (for heapfwd)."""
+    test_dir = scratch_dir / f"archive-check-{time.time_ns()}"
+    test_dir.mkdir(parents=True, exist_ok=True)
+    script = test_dir / "check_archive.ts"
+    script.write_text(
+        """import { mkdirSync, writeFileSync, statSync, chmodSync, existsSync } from "fs";
+import { join } from "path";
+
+const root = process.argv[2];
+const srcDir = join(root, "src");
+const secretDir = join(srcDir, "secret");
+const outDir = join(root, "out");
+mkdirSync(secretDir, { recursive: true });
+mkdirSync(outDir, { recursive: true });
+const filePath = join(secretDir, "token.txt");
+writeFileSync(filePath, "forge-heapfwd-check");
+chmodSync(secretDir, 0o700);
+chmodSync(filePath, 0o700);
+
+const tarPath = join(root, "test.tar");
+const tarProc = Bun.spawnSync(["tar", "-cf", tarPath, "-C", srcDir, "secret"]);
+if (tarProc.exitCode !== 0) {
+  console.error("tar failed:", tarProc.stderr.toString());
+  process.exit(2);
+}
+
+const Archive = (Bun as any).Archive;
+if (!Archive) {
+  console.log(JSON.stringify({ status: "skipped", reason: "Bun.Archive API unavailable" }));
+  process.exit(0);
+}
+
+const archive = new Archive(await Bun.file(tarPath).bytes());
+await archive.extract(outDir, { glob: "secret/**" });
+const extractedDir = join(outDir, "secret");
+const extractedFile = join(extractedDir, "token.txt");
+if (!existsSync(extractedFile)) {
+  console.error("extracted file missing");
+  process.exit(1);
+}
+const dirMode = statSync(extractedDir).mode & 0o777;
+const fileMode = statSync(extractedFile).mode & 0o777;
+const content = await Bun.file(extractedFile).text();
+const ok = dirMode === 0o700 && fileMode === 0o700 && content === "forge-heapfwd-check";
+console.log(JSON.stringify({ status: ok ? "pass" : "fail", dirMode: dirMode.toString(8), fileMode: fileMode.toString(8), contentOk: content === "forge-heapfwd-check" }));
+process.exit(ok ? 0 : 1);
+""",
+        encoding="utf-8",
+    )
+    res = run_timed([str(bun_bin), "run", str(script), str(test_dir)], env=env, timeout=60)
+    try:
+        data = json.loads(res["stdout"].strip().splitlines()[-1]) if res["stdout"].strip() else {}
+    except Exception:
+        data = {}
+    if data.get("status") in ("pass", "fail", "skipped"):
+        return data
+    return {
+        "status": "pass" if res["returncode"] == 0 else "fail",
+        "error": None if res["returncode"] == 0 else extract_error_snippet(res["stderr"] or res["stdout"]),
+    }
+
+
+def prepare_bun_bundle_fixture(work_dir: Path) -> Path:
+    proj = work_dir / "bun-bundle-fixture"
+    proj.mkdir(parents=True, exist_ok=True)
+    mods: list[str] = []
+    for i in range(40):
+        mod = proj / f"mod_{i}.ts"
+        mod.write_text(
+            f"export function compute_{i}(x: number): number {{\n"
+            f"  let acc = x + {i};\n"
+            f"  for (let j = 0; j < 10; j++) acc = (acc * 31 + j) | 0;\n"
+            f"  return acc;\n"
+            f"}}\n",
+            encoding="utf-8",
+        )
+        mods.append(f'import {{ compute_{i} }} from "./mod_{i}.ts";')
+    entry = proj / "index.ts"
+    calls = " + ".join(f"compute_{i}({i})" for i in range(40))
+    entry.write_text("\n".join(mods) + f"\nconsole.log({calls});\n", encoding="utf-8")
+    return entry
+
+
+def run_bun_suite(
+    repo_root: Path,
+    work_dir: Path,
+    baseline: dict[str, Any],
+    head: dict[str, Any],
+    *,
+    bun_dir: str | None = None,
+    bun_ref: str | None = DEFAULT_BUN_REF,
+    baseline_ref: str,
+    head_ref: str,
+    runtime_runs: int = 5,
+    max_fallback_retries: int = DEFAULT_BUN_MAX_FALLBACK_RETRIES,
+    time_budget_s: int | None = None,
+) -> dict[str, Any]:
+    suite_start = time.monotonic()
+
+    def _remaining_timeout(cap: int) -> int | None:
+        if not time_budget_s or time_budget_s <= 0:
+            return cap
+        rem = int(time_budget_s - (time.monotonic() - suite_start))
+        return max(0, min(cap, rem))
+
+    base_env = clean_base_env()
+    missing = check_bun_prerequisites(base_env)
+    if missing:
+        return {
+            "status": "skipped",
+            "reason": f"missing required Bun host build tools: {', '.join(missing)}",
+            "missing_tools": missing,
+        }
+
+    bun_work = work_dir / "suite-bun"
+    bun_work.mkdir(parents=True, exist_ok=True)
+    bun_src, err = clone_or_use_repo(BUN_REPO_URL, bun_dir, bun_work / "bun-origin", ref=bun_ref)
+    if not bun_src:
+        return {"status": "skipped", "reason": err or "failed to obtain oven-sh/bun"}
+
+    bun_nightly = parse_rust_toolchain_toml(bun_src)
+    if not ensure_toolchain_installed(bun_nightly, base_env):
+        return {
+            "status": "skipped",
+            "reason": f"failed to install Bun's pinned toolchain {bun_nightly}",
+            "bun_toolchain": bun_nightly,
+        }
+
+    # Resolve or build librustc_codegen_forge against Bun's exact nightly for baseline & head.
+    p_name = plugin_filename()
+    base_plugin = resolve_plugin_for_tc(baseline, bun_nightly)
+    if not base_plugin:
+        base_plugin = build_plugin_for_toolchain_on_demand(
+            repo_root, baseline_ref, bun_nightly, bun_work / "plugins" / "baseline" / p_name, bun_work
+        )
+    head_plugin = resolve_plugin_for_tc(head, bun_nightly)
+    if not head_plugin:
+        head_plugin = build_plugin_for_toolchain_on_demand(
+            repo_root, head_ref, bun_nightly, bun_work / "plugins" / "head" / p_name, bun_work
+        )
+    if not base_plugin or not head_plugin:
+        return {
+            "status": "skipped",
+            "reason": f"could not build librustc_codegen_forge for Bun's toolchain {bun_nightly}",
+            "bun_toolchain": bun_nightly,
+        }
+
+    strip_scratch = bun_work / "strip-scratch"
+    strip_scratch.mkdir(parents=True, exist_ok=True)
+    bundle_entry = prepare_bun_bundle_fixture(bun_work)
+
+    # Resolve Bun's git commit SHA so scripts/build/config.ts never falls back to "unknown"
+    # (which causes `bun_core/src/env.rs` const `SHA.split_at(9)` to panic with E0080).
+    bun_git_sha: str | None = None
+    sha_res = git_run(bun_src, ["rev-parse", "HEAD"], check=False)
+    if sha_res.returncode == 0:
+        cand_sha = sha_res.stdout.strip()
+        if re.fullmatch(r"[0-9a-fA-F]{9,40}", cand_sha):
+            bun_git_sha = cand_sha
+    if not bun_git_sha and bun_ref and re.fullmatch(r"[0-9a-fA-F]{9,40}", bun_ref):
+        bun_git_sha = bun_ref
+
+    variants: list[tuple[str, Path | None]] = [
+        ("cargo", None),
+        ("baseline", base_plugin),
+        ("head", head_plugin),
+    ]
+    results: dict[str, Any] = {}
+    built_bins: dict[str, Path] = {}
+    bundle_outputs: dict[str, bytes] = {}
+    max_attempts = max(1, int(max_fallback_retries))
+
+    for label, plugin in variants:
+        copy_dir = bun_work / f"bun-{label}"
+        # Preserve `.git` so `git rev-parse HEAD` and `git apply` work inside the checkout copy.
+        copy_project_tree(bun_src, copy_dir, ignore_names=(), ignore_root_only=("build", "target"))
+        patch_bun_rust_scripts(copy_dir)
+
+        build_dir = copy_dir / "build" / "release"
+        v_env = dict(base_env)
+        # Prevent unrelated outer CI env vars from overriding Bun's own commit SHA.
+        v_env.pop("BUILDKITE_COMMIT", None)
+        v_env.pop("GITHUB_SHA", None)
+        if bun_git_sha:
+            v_env["GIT_SHA"] = bun_git_sha
+        # Disable ccache so the first (LLVM) build does not warm C++ caches for Forge.
+        v_env["CCACHE_DISABLE"] = "1"
+        v_env["CARGO_TARGET_DIR"] = str(bun_work / f"bun-cargo-target-{label}")
+        v_env["CARGO_BUILD_BUILD_DIR"] = str(bun_work / f"bun-cargo-build-{label}")
+        v_env["FORGE_HOME"] = str(bun_work / f"bun-forge-home-{label}")
+        v_env["FORGE_STORE"] = str(bun_work / f"bun-forge-store-{label}")
+        if plugin is not None:
+            v_env["BUN_RUST_CODEGEN_BACKEND"] = str(plugin)
+
+        llvm_crates: list[str] = []
+        fallbacks: list[dict[str, str]] = []
+        build_cmd = ["bun", "run", "build:release", "--", "--lto=off", "--rust-lto=off"]
+
+        cold_wall = 0.0
+        cold_ok = False
+        last_err = None
+        injection_check: dict[str, Any] | None = None
+        for _attempt in range(max_attempts):
+            attempt_timeout = _remaining_timeout(2400)
+            if attempt_timeout is not None and attempt_timeout <= 30:
+                last_err = f"time budget ({time_budget_s}s) exhausted before completing bun {label} build"
+                break
+            if llvm_crates:
+                v_env["BUN_RUST_LLVM_CRATES"] = ",".join(llvm_crates)
+            res = run_timed(build_cmd, cwd=copy_dir, env=v_env, timeout=attempt_timeout)
+            cold_wall += res["wall_s"]
+            if res["returncode"] == 0:
+                cold_ok = True
+                break
+            combined_out = (res["stderr"] or "") + "\n" + (res["stdout"] or "")
+            last_err = extract_error_snippet(combined_out)
+            if plugin is None or res["timed_out"]:
+                break
+            new_failing = [c for c in detect_bun_failing_crates(combined_out) if c not in llvm_crates]
+            if not new_failing:
+                break
+            for failing_crate in new_failing:
+                llvm_crates.append(failing_crate)
+                fallbacks.append({"crate": failing_crate, "error": last_err})
+
+        if cold_ok and plugin is not None:
+            injection_check = verify_bun_forge_backend_injected(copy_dir / "build", plugin)
+            if not injection_check["injected"]:
+                cold_ok = False
+                last_err = (
+                    f"Forge backend was NEVER injected into Bun Rust unit manifests "
+                    f"(0/{injection_check['total_rustc_units']} units had -Zcodegen-backend={plugin})"
+                )
+
+        bun_bin = build_dir / "bun"
+        if not bun_bin.is_file():
+            for cand in (copy_dir / "build" / "bun", copy_dir / "build" / "release" / "bun-profile"):
+                if cand.is_file():
+                    bun_bin = cand
+                    break
+
+        entry: dict[str, Any] = {
+            "status": "ok" if (cold_ok and bun_bin.is_file()) else "failed",
+            "cold_wall_s": round(cold_wall, 4),
+            "rust_rebuild_wall_s": None,
+            "relink_wall_s": None,
+            "stripped_size_bytes": None,
+            "rust_text_size_bytes": None,
+            "fallbacks": len(fallbacks),
+            "fallback_crates": fallbacks,
+            "backend_injection": injection_check,
+            "startup_median_s": None,
+            "bun_build_median_s": None,
+            "bun_build_identical": None,
+            "archive_mode_0700": None,
+            "error": None if (cold_ok and bun_bin.is_file()) else (last_err or f"missing output binary {bun_bin}"),
+        }
+
+        if cold_ok and bun_bin.is_file():
+            built_bins[label] = bun_bin
+            entry["stripped_size_bytes"] = stripped_size_bytes(bun_bin, strip_scratch)
+            entry["rust_text_size_bytes"] = measure_rust_text_size(bun_bin)
+
+            # Rust-only rebuild: touch a Rust source file inside copy_dir.
+            rust_leaf = find_leaf_rs_file(copy_dir / "src") or find_leaf_rs_file(copy_dir)
+            rebuild_timeout = _remaining_timeout(1200)
+            if rust_leaf is not None and (rebuild_timeout is None or rebuild_timeout > 30):
+                rust_leaf.write_text(
+                    rust_leaf.read_text(encoding="utf-8", errors="replace") + "\n// forge-bench touch\n",
+                    encoding="utf-8",
+                )
+                r_rust = run_timed(build_cmd, cwd=copy_dir, env=v_env, timeout=rebuild_timeout)
+                if r_rust["returncode"] == 0:
+                    entry["rust_rebuild_wall_s"] = round(r_rust["wall_s"], 4)
+                else:
+                    entry["status"] = "failed"
+                    rust_err = extract_error_snippet((r_rust["stderr"] or "") + "\n" + (r_rust["stdout"] or ""))
+                    entry["error"] = entry["error"] or f"rust rebuild failed: {rust_err}"
+
+            # Relink time: remove final binary and re-run link.
+            relink_timeout = _remaining_timeout(1200)
+            if relink_timeout is None or relink_timeout > 30:
+                bun_bin.unlink(missing_ok=True)
+                r_link = run_timed(build_cmd, cwd=copy_dir, env=v_env, timeout=relink_timeout)
+                if r_link["returncode"] == 0 and bun_bin.is_file():
+                    entry["relink_wall_s"] = round(r_link["wall_s"], 4)
+                else:
+                    entry["status"] = "failed"
+                    if r_link["returncode"] != 0:
+                        link_snippet = extract_error_snippet((r_link["stderr"] or "") + "\n" + (r_link["stdout"] or ""))
+                        link_err = f"relink failed: {link_snippet}"
+                    else:
+                        link_err = f"relink failed: missing output binary {bun_bin}"
+                    entry["error"] = entry["error"] or link_err
+
+            if bun_bin.is_file():
+                # Bundle test output for byte-identity check.
+                out_js = bun_work / f"bundle-{label}.js"
+                b_samples: list[float] = []
+                for _ in range(runtime_runs):
+                    rb = run_timed([str(bun_bin), "build", str(bundle_entry), "--outfile", str(out_js)], env=v_env, timeout=120)
+                    if rb["returncode"] == 0:
+                        b_samples.append(rb["wall_s"])
+                if b_samples and out_js.is_file():
+                    entry["bun_build_median_s"] = round(statistics.median(b_samples), 6)
+                    bundle_outputs[label] = out_js.read_bytes()
+
+                # Bun.Archive.extract(..., { glob }) tar-mode 0700 regression check (run on cargo oracle too).
+                entry["archive_mode_0700"] = verify_bun_archive_mode_0700(bun_bin, bun_work, v_env)
+            else:
+                built_bins.pop(label, None)
+
+        results[label] = entry
+
+    # Compare Forge baseline/head Bun.Archive behavior against the LLVM/cargo oracle.
+    cargo_arch = (results.get("cargo") or {}).get("archive_mode_0700")
+    if isinstance(cargo_arch, dict):
+        for label in ("cargo", "baseline", "head"):
+            v_arch = (results.get(label) or {}).get("archive_mode_0700")
+            if isinstance(v_arch, dict):
+                v_arch["matches_cargo"] = (
+                    v_arch.get("status") == cargo_arch.get("status")
+                    and v_arch.get("dirMode") == cargo_arch.get("dirMode")
+                    and v_arch.get("fileMode") == cargo_arch.get("fileMode")
+                    and v_arch.get("contentOk") == cargo_arch.get("contentOk")
+                )
+
+    # Interleaved startup latency (`bun -e 0`).
+    if "cargo" in built_bins:
+        startup = interleaved_runtime(built_bins, ["-e", "0"], runs=runtime_runs, env=base_env)
+        for label in ("cargo", "baseline", "head"):
+            if label in startup["runs"]:
+                results[label]["startup_median_s"] = startup["runs"][label]["median_s"]
+
+    ref_bundle = bundle_outputs.get("cargo")
+    for label in ("cargo", "baseline", "head"):
+        if ref_bundle is not None and label in bundle_outputs:
+            results[label]["bun_build_identical"] = bundle_outputs[label] == ref_bundle
+
+    overall = "ok"
+    if any(results[k]["status"] != "ok" for k in ("cargo", "baseline", "head")):
+        overall = "failed"
+    return {
+        "status": overall,
+        "bun_toolchain": bun_nightly,
+        "cargo": results["cargo"],
+        "baseline": results["baseline"],
+        "head": results["head"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Suite 5: top500 (crates.io top N crates, sharded, resumable, rolling cleanup)
+# ---------------------------------------------------------------------------
+
+
+def fetch_top_crates(
+    count: int,
+    *,
+    cache_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch top-N crates by downloads from crates.io (with polite User-Agent & caching)."""
+    if cache_path and cache_path.is_file():
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(cached, list) and len(cached) >= count:
+            return cached[:count]
+
+    crates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    per_page = 100
+    pages = math.ceil(count / per_page) + 1  # small buffer for yanked/duplicate skips
+
+    for page in range(1, pages + 1):
+        if len(crates) >= count:
+            break
+        url = f"https://crates.io/api/v1/crates?sort=downloads&per_page={per_page}&page={page}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": CRATES_IO_USER_AGENT,
+                "Accept": "application/json",
+            },
+        )
+        payload = None
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                break
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+                if attempt == 3:
+                    raise RuntimeError(f"failed to fetch crates.io page {page}: {exc}") from exc
+                time.sleep(1.5 * (attempt + 1))
+
+        if not payload or not payload.get("crates"):
+            break
+        for c in payload["crates"]:
+            name = c.get("id") or c.get("name")
+            version = c.get("max_stable_version") or c.get("newest_version") or c.get("max_version")
+            if not name or not version or name in seen:
+                continue
+            seen.add(name)
+            crates.append(
+                {
+                    "rank": len(crates) + 1,
+                    "name": name,
+                    "version": version,
+                    "downloads": c.get("downloads", 0),
+                }
+            )
+            if len(crates) >= count:
+                break
+        if page < pages and len(crates) < count:
+            time.sleep(1.05)
+
+    if cache_path:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(crates, indent=2) + "\n", encoding="utf-8")
+    return crates[:count]
+
+
+def aggregate_top500_results(crate_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-crate top500 measurements into headline stats & diffs."""
+    total_tested = len(crate_rows)
+    host_compatible = [r for r in crate_rows if r.get("status") != "skipped_host"]
+    skipped_host = total_tested - len(host_compatible)
+
+    def _is_side_passed(side_data: dict[str, Any] | None) -> bool:
+        if not side_data:
+            return False
+        return bool(side_data.get("passed")) and not bool(side_data.get("whole_build_fallback"))
+
+    def _side_stats(side: str) -> dict[str, Any]:
+        passed = [r for r in host_compatible if _is_side_passed(r.get(side))]
+        failed = [r for r in host_compatible if not _is_side_passed(r.get(side))]
+        total_fb = sum(int((r.get(side) or {}).get("fallbacks", 0)) for r in host_compatible)
+        zero_fb = [r for r in passed if int((r.get(side) or {}).get("fallbacks", 0)) == 0]
+        denom = len(host_compatible)
+        return {
+            "passed": len(passed),
+            "failed": len(failed),
+            "pass_rate_pct": round((len(passed) / denom) * 100.0, 2) if denom else 0.0,
+            "zero_fallback_passed": len(zero_fb),
+            "total_fallbacks": total_fb,
+        }
+
+    base_stats = _side_stats("baseline")
+    head_stats = _side_stats("head")
+
+    newly_fixed: list[dict[str, Any]] = []
+    fallback_fixed: list[dict[str, Any]] = []
+    regressed: list[dict[str, Any]] = []
+
+    cargo_walls: list[float] = []
+    base_walls: list[float] = []
+    head_walls: list[float] = []
+    speedups_vs_cargo: list[float] = []
+    speedups_vs_base: list[float] = []
+
+    for r in host_compatible:
+        b = r.get("baseline") or {}
+        h = r.get("head") or {}
+        c = r.get("cargo") or {}
+        b_pass = _is_side_passed(b)
+        h_pass = _is_side_passed(h)
+        b_fb = int(b.get("fallbacks", 0))
+        h_fb = int(h.get("fallbacks", 0))
+
+        if not b_pass and h_pass:
+            newly_fixed.append({"name": r["name"], "version": r["version"], "rank": r.get("rank")})
+        elif b_pass and h_pass and h_fb < b_fb:
+            fallback_fixed.append(
+                {
+                    "name": r["name"],
+                    "version": r["version"],
+                    "rank": r.get("rank"),
+                    "baseline_fallbacks": b_fb,
+                    "head_fallbacks": h_fb,
+                }
+            )
+
+        if b_pass and not h_pass:
+            regressed.append(
+                {
+                    "name": r["name"],
+                    "version": r["version"],
+                    "rank": r.get("rank"),
+                    "kind": "build_failed",
+                    "error": h.get("error"),
+                }
+            )
+        elif b_pass and h_pass and h_fb > b_fb:
+            regressed.append(
+                {
+                    "name": r["name"],
+                    "version": r["version"],
+                    "rank": r.get("rank"),
+                    "kind": "new_fallback",
+                    "baseline_fallbacks": b_fb,
+                    "head_fallbacks": h_fb,
+                    "error": h.get("error"),
+                }
+            )
+
+        cw = c.get("wall_s")
+        bw = b.get("wall_s")
+        hw = h.get("wall_s")
+        if b_pass and h_pass and cw and bw and hw and cw > 0 and bw > 0 and hw > 0:
+            cargo_walls.append(float(cw))
+            base_walls.append(float(bw))
+            head_walls.append(float(hw))
+            speedups_vs_cargo.append(float(cw) / float(hw))
+            speedups_vs_base.append(float(bw) / float(hw))
+
+    agg_speedup_cargo = round(sum(cargo_walls) / sum(head_walls), 3) if head_walls else None
+    agg_speedup_base = round(sum(base_walls) / sum(head_walls), 3) if head_walls else None
+    med_speedup_cargo = round(statistics.median(speedups_vs_cargo), 3) if speedups_vs_cargo else None
+    med_speedup_base = round(statistics.median(speedups_vs_base), 3) if speedups_vs_base else None
+
+    return {
+        "total_tested": total_tested,
+        "host_compatible": len(host_compatible),
+        "skipped_host": skipped_host,
+        "baseline": base_stats,
+        "head": head_stats,
+        "newly_fixed": newly_fixed,
+        "fallback_fixed": fallback_fixed,
+        "regressed": regressed,
+        "common_passed_count": len(head_walls),
+        "cargo_total_wall_s": round(sum(cargo_walls), 3),
+        "baseline_total_wall_s": round(sum(base_walls), 3),
+        "head_total_wall_s": round(sum(head_walls), 3),
+        "aggregate_speedup_vs_cargo": agg_speedup_cargo,
+        "aggregate_speedup_vs_baseline": agg_speedup_base,
+        "median_speedup_vs_cargo": med_speedup_cargo,
+        "median_speedup_vs_baseline": med_speedup_base,
+    }
+
+
+def run_top500_suite(
+    work_dir: Path,
+    toolchain: str,
+    baseline: dict[str, Any],
+    head: dict[str, Any],
+    *,
+    top_n: int = DEFAULT_TOP_CRATES,
+    shard: tuple[int, int] | None = None,
+    cache_path: Path | None = None,
+    crate_timeout: int = DEFAULT_CRATE_TIMEOUT,
+    resume_path: Path | None = None,
+    time_budget_s: int | None = None,
+) -> dict[str, Any]:
+    suite_start = time.monotonic()
+    base_plugin = resolve_plugin_for_tc(baseline, toolchain)
+    head_plugin = resolve_plugin_for_tc(head, toolchain)
+    if not base_plugin or not head_plugin:
+        return {
+            "status": "skipped",
+            "reason": f"missing Forge plugin for toolchain {toolchain}",
+            "crates": [],
+            "summary": aggregate_top500_results([]),
+        }
+
+    all_crates = fetch_top_crates(top_n, cache_path=cache_path)
+    selected = shard_items(all_crates, shard[0], shard[1]) if shard else all_crates
+
+    # Load resume checkpoint if present.
+    resumed: dict[tuple[str, str], dict[str, Any]] = {}
+    if resume_path and resume_path.is_file():
+        for line in resume_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                if "name" in rec and "version" in rec:
+                    resumed[(rec["name"], rec["version"])] = rec
+            except json.JSONDecodeError:
+                continue
+
+    top_work = work_dir / "suite-top500"
+    top_work.mkdir(parents=True, exist_ok=True)
+    # Shared CARGO_HOME download cache isolated inside workdir so 500 crates never touch ~/.cargo.
+    cargo_home = top_work / "cargo-home"
+    cargo_home.mkdir(parents=True, exist_ok=True)
+
+    base_env = clean_base_env({"CARGO_HOME": str(cargo_home)})
+    cargo_bin = str(Path.home() / ".cargo" / "bin" / "cargo")
+    if not Path(cargo_bin).is_file():
+        cargo_bin = shutil.which("cargo", path=base_env["PATH"]) or "cargo"
+
+    rows: list[dict[str, Any]] = []
+    budget_exhausted = False
+    if resume_path:
+        resume_path.parent.mkdir(parents=True, exist_ok=True)
+
+    for idx, item in enumerate(selected):
+        name = item["name"]
+        version = item["version"]
+        key = (name, version)
+        if key in resumed:
+            rows.append(resumed[key])
+            continue
+
+        if time_budget_s and time_budget_s > 0:
+            elapsed = time.monotonic() - suite_start
+            # Reserve worst-case single-crate headroom (2 untimed fetch/lock + 3 timed builds)
+            # so the shard always flushes its JSON report before the CI job timeout.
+            if elapsed >= time_budget_s or (rows and elapsed + 5 * crate_timeout > time_budget_s):
+                budget_exhausted = True
+                break
+
+        safe_dir_name = re.sub(r"[^A-Za-z0-9._-]", "_", f"{name}-{version}")
+        crate_dir = top_work / "harness" / safe_dir_name
+        try:
+            crate_dir.mkdir(parents=True, exist_ok=True)
+            (crate_dir / "src").mkdir(exist_ok=True)
+            (crate_dir / "Cargo.toml").write_text(
+                f'[package]\nname = "forge_bench_harness"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                f'[dependencies]\n"{name}" = "={version}"\n\n'
+                f'[workspace]\n',
+                encoding="utf-8",
+            )
+            (crate_dir / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+
+            # 0. Untimed dependency resolution + download so cargo's compile timer is unbiased.
+            pre_lock = run_timed(
+                [cargo_bin, f"+{toolchain}", "generate-lockfile"],
+                cwd=crate_dir,
+                env=base_env,
+                timeout=crate_timeout,
+            )
+            if pre_lock["returncode"] == 0:
+                run_timed(
+                    [cargo_bin, f"+{toolchain}", "fetch"],
+                    cwd=crate_dir,
+                    env=base_env,
+                    timeout=crate_timeout,
+                )
+
+            # 1. Cargo host oracle first (compile only, lockfile + crates already fetched).
+            c_target = crate_dir / "target-cargo"
+            c_env = dict(
+                base_env,
+                CARGO_TARGET_DIR=str(c_target),
+                CARGO_BUILD_BUILD_DIR=str(crate_dir / "build-cargo"),
+            )
+            c_res = run_timed([cargo_bin, f"+{toolchain}", "build", "--release"], cwd=crate_dir, env=c_env, timeout=crate_timeout)
+            cleanup_directory(c_target)
+
+            if c_res["returncode"] != 0:
+                rec: dict[str, Any] = {
+                    "rank": item.get("rank"),
+                    "name": name,
+                    "version": version,
+                    "status": "skipped_host",
+                    "cargo": {
+                        "passed": False,
+                        "wall_s": round(c_res["wall_s"], 4),
+                        "timed_out": c_res["timed_out"],
+                        "error": extract_error_snippet(c_res["stderr"] or c_res["stdout"]),
+                    },
+                    "baseline": None,
+                    "head": None,
+                }
+            else:
+                rec = {
+                    "rank": item.get("rank"),
+                    "name": name,
+                    "version": version,
+                    "status": "tested",
+                    "cargo": {
+                        "passed": True,
+                        "wall_s": round(c_res["wall_s"], 4),
+                        "timed_out": False,
+                        "error": None,
+                    },
+                }
+                # Alternate baseline vs head execution order per crate index to cancel thermal/load drift.
+                sides = (
+                    (("baseline", baseline, base_plugin), ("head", head, head_plugin))
+                    if (idx % 2 == 0)
+                    else (("head", head, head_plugin), ("baseline", baseline, base_plugin))
+                )
+                for side, bundle, plugin in sides:
+                    s_target = crate_dir / f"target-{side}"
+                    s_home = crate_dir / f"forge-home-{side}"
+                    s_store = crate_dir / f"forge-store-{side}"
+                    s_home.mkdir(parents=True, exist_ok=True)
+                    os.chmod(s_home, 0o700)
+                    s_env = dict(
+                        base_env,
+                        CARGO_TARGET_DIR=str(s_target),
+                        CARGO_BUILD_BUILD_DIR=str(crate_dir / f"build-{side}"),
+                        FORGE_HOME=str(s_home),
+                        FORGE_STORE=str(s_store),
+                        FORGE_BACKEND=str(plugin),
+                    )
+                    s_res = run_timed(
+                        [str(bundle["forge_bin"]), f"+{toolchain}", "build", "--release"],
+                        cwd=crate_dir,
+                        env=s_env,
+                        timeout=crate_timeout,
+                    )
+                    fb = parse_forge_fallbacks(s_res["stderr"])
+                    whole_fb = bool(fb.get("whole_build_fallback"))
+                    passed = (s_res["returncode"] == 0) and not whole_fb
+                    err_txt = None
+                    if s_res["returncode"] != 0:
+                        err_txt = extract_error_snippet(s_res["stderr"] or s_res["stdout"])
+                    elif whole_fb:
+                        err_txt = f"whole-build LLVM fallback: {fb.get('whole_build_reason') or 'compiling everything with LLVM'}"
+                    elif fb["count"] > 0:
+                        err_txt = "; ".join(f"{c['crate']}: {c['reason']}" for c in fb["crates"][:4]) or fb.get("whole_build_reason")
+                    rec[side] = {
+                        "passed": passed,
+                        "whole_build_fallback": whole_fb,
+                        "wall_s": round(s_res["wall_s"], 4),
+                        "timed_out": s_res["timed_out"],
+                        "fallbacks": fb["count"],
+                        "fallback_crates": [c["crate"] for c in fb["crates"]],
+                        "error": err_txt,
+                    }
+                    # Rolling cleanup immediately after each backend measurement.
+                    cleanup_directory(s_target)
+                    cleanup_directory(s_store)
+                    cleanup_directory(s_home)
+
+            rows.append(rec)
+            if resume_path:
+                with open(resume_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec) + "\n")
+                    fh.flush()
+        finally:
+            # Rolling cleanup of entire per-crate harness + any leftover target/store dirs.
+            cleanup_directory(crate_dir)
+
+    return {
+        "status": "ok",
+        "toolchain": toolchain,
+        "top_n": top_n,
+        "shard": f"{shard[0]}/{shard[1]}" if shard else None,
+        "budget_exhausted": budget_exhausted,
+        "planned_crates": len(selected),
+        "completed_crates": len(rows),
+        "crates": rows,
+        "summary": aggregate_top500_results(rows),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Regression analysis, merging, and Markdown report generation
+# ---------------------------------------------------------------------------
+
+
+def pct_delta(head_val: float | int | None, base_val: float | int | None) -> float | None:
+    if head_val is None or base_val is None or base_val == 0:
+        return None
+    return ((float(head_val) - float(base_val)) / float(base_val)) * 100.0
+
+
+def _side_build_ok(side: dict[str, Any] | None) -> bool:
+    """Return True iff a cargo/forge variant build succeeded without whole-build LLVM fallback."""
+    return bool(side) and side.get("status") == "ok" and not side.get("whole_build_fallback")
+
+
+def _side_status_label(side: dict[str, Any] | None) -> str:
+    if not side:
+        return "failed"
+    if side.get("whole_build_fallback"):
+        return "whole_build_fallback"
+    return str(side.get("status") or "failed")
+
+
+def _has_blocking_regressions(regressions: list[dict[str, Any]] | None) -> bool:
+    return any(r.get("severity") != "external_failure" for r in (regressions or []))
+
+
+def analyze_regressions(report: dict[str, Any], max_regression_pct: float) -> list[dict[str, Any]]:
+    """Inspect all suites (single- or multi-target) and collect regressions vs baseline."""
+    max_regression_pct = validate_max_regression_pct(max_regression_pct)
+    regressions: list[dict[str, Any]] = []
+
+    target_blocks: dict[str, dict[str, Any]] = {}
+    if report.get("targets"):
+        for tgt, block in report["targets"].items():
+            target_blocks[tgt] = block.get("suites", {})
+    else:
+        tgt = (report.get("host") or {}).get("target", "default")
+        target_blocks[tgt] = report.get("suites", {})
+
+    def _check_higher_is_worse(
+        target: str,
+        suite: str,
+        metric: str,
+        base_val: float | int | None,
+        head_val: float | int | None,
+    ) -> None:
+        d = pct_delta(head_val, base_val)
+        if d is not None and d > max_regression_pct:
+            regressions.append(
+                {
+                    "target": target,
+                    "suite": suite,
+                    "metric": metric,
+                    "baseline": base_val,
+                    "head": head_val,
+                    "delta_pct": round(d, 2),
+                    "severity": "regression",
+                    "detail": f"+{d:.2f}% exceeds {max_regression_pct:.1f}% threshold",
+                }
+            )
+
+    for target, suites in target_blocks.items():
+        # Suite-level unexpected harness errors
+        for sname, sdata in suites.items():
+            if isinstance(sdata, dict) and sdata.get("status") == "error":
+                regressions.append(
+                    {
+                        "target": target,
+                        "suite": sname,
+                        "metric": "suite execution",
+                        "baseline": "ok",
+                        "head": "error",
+                        "delta_pct": None,
+                        "severity": "failure",
+                        "detail": sdata.get("error") or "unexpected suite error",
+                    }
+                )
+
+        # 1. programs
+        prog = suites.get("programs")
+        if prog and prog.get("status") not in ("skipped", "error"):
+            for row in prog.get("programs", []):
+                name = row["name"]
+                c = row.get("cargo") or {}
+                b = row.get("baseline") or {}
+                h = row.get("head") or {}
+                c_ok = bool(c.get("compiled"))
+                b_ok = bool(b.get("compiled"))
+                h_ok = bool(h.get("compiled"))
+                if not h_ok:
+                    if b_ok:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "programs",
+                                "metric": f"{name} compile",
+                                "baseline": "ok",
+                                "head": "failed",
+                                "delta_pct": None,
+                                "severity": "failure",
+                                "detail": h.get("error") or "compile failed",
+                            }
+                        )
+                    elif c_ok:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "programs",
+                                "metric": f"{name} compile",
+                                "baseline": "failed",
+                                "head": "failed",
+                                "delta_pct": None,
+                                "severity": "failure",
+                                "detail": f"head compile failed (cargo succeeded): {h.get('error') or 'compile failed'}",
+                            }
+                        )
+                    else:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "programs",
+                                "metric": f"{name} compile (cargo + head failed)",
+                                "baseline": "failed",
+                                "head": "failed",
+                                "delta_pct": None,
+                                "severity": "external_failure",
+                                "detail": f"cargo + head failed: {h.get('error') or c.get('error') or 'compile failed'}",
+                            }
+                        )
+                if b_ok and h_ok:
+                    if b.get("output_matches_cargo") and not h.get("output_matches_cargo"):
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "programs",
+                                "metric": f"{name} stdout",
+                                "baseline": "identical",
+                                "head": "mismatch",
+                                "delta_pct": None,
+                                "severity": "failure",
+                                "detail": h.get("runtime_error") or "stdout differs from cargo",
+                            }
+                        )
+                    if b.get("runtime_error") is None and h.get("runtime_error") is None:
+                        _check_higher_is_worse(target, "programs", f"{name} runtime", b.get("runtime_median_s"), h.get("runtime_median_s"))
+                    _check_higher_is_worse(target, "programs", f"{name} compile time", b.get("compile_wall_s"), h.get("compile_wall_s"))
+                    _check_higher_is_worse(target, "programs", f"{name} binary size", b.get("binary_size_bytes"), h.get("binary_size_bytes"))
+
+        # 2. Cargo projects
+        for pname in ("synbench", "realworld", "laravel", "freya"):
+            sdata = suites.get(pname)
+            if not sdata or sdata.get("status") in ("skipped", "error"):
+                continue
+            c = sdata.get("cargo") or {}
+            b = sdata.get("baseline") or {}
+            h = sdata.get("head") or {}
+            c_ok = _side_build_ok(c)
+            b_ok = _side_build_ok(b)
+            h_ok = _side_build_ok(h)
+            if not h_ok:
+                head_st = _side_status_label(h)
+                base_st = _side_status_label(b)
+                if b_ok:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": pname,
+                            "metric": "build",
+                            "baseline": "ok",
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": h.get("error") or "build failed",
+                        }
+                    )
+                elif c_ok:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": pname,
+                            "metric": "build",
+                            "baseline": base_st,
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": f"head build failed (cargo succeeded): {h.get('error') or 'build failed'}",
+                        }
+                    )
+                else:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": pname,
+                            "metric": "build (cargo + head failed)",
+                            "baseline": base_st,
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "external_failure",
+                            "detail": f"cargo + head failed (upstream/env issue): {h.get('error') or c.get('error') or 'build failed'}",
+                        }
+                    )
+            if b_ok and h_ok:
+                if int(h.get("fallbacks", 0)) > int(b.get("fallbacks", 0)):
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": pname,
+                            "metric": "LLVM fallbacks",
+                            "baseline": int(b.get("fallbacks", 0)),
+                            "head": int(h.get("fallbacks", 0)),
+                            "delta_pct": None,
+                            "severity": "regression",
+                            "detail": f"fallbacks increased {b.get('fallbacks', 0)} -> {h.get('fallbacks', 0)}",
+                        }
+                    )
+                _check_higher_is_worse(target, pname, "cold build", b.get("cold_wall_s"), h.get("cold_wall_s"))
+                _check_higher_is_worse(target, pname, "warm rebuild", b.get("warm_wall_s"), h.get("warm_wall_s"))
+                _check_higher_is_worse(target, pname, "runtime", b.get("runtime_median_s"), h.get("runtime_median_s"))
+                _check_higher_is_worse(target, pname, "binary size", b.get("binary_size_bytes"), h.get("binary_size_bytes"))
+
+        # 2.5. shopify (wasm32-wasip1)
+        shopify = suites.get("shopify")
+        if shopify and shopify.get("status") not in ("skipped", "error"):
+            for row in shopify.get("profiles", []):
+                prof_name = row["profile"]
+                c = row.get("cargo") or {}
+                b = row.get("baseline") or {}
+                h = row.get("head") or {}
+                c_ok = _side_build_ok(c)
+                b_ok = _side_build_ok(b)
+                h_ok = _side_build_ok(h)
+                if not h_ok:
+                    head_st = _side_status_label(h)
+                    base_st = _side_status_label(b)
+                    if b_ok:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "shopify",
+                                "metric": f"{prof_name} build",
+                                "baseline": "ok",
+                                "head": head_st,
+                                "delta_pct": None,
+                                "severity": "failure",
+                                "detail": h.get("error") or "shopify wasm build/run failed",
+                            }
+                        )
+                    elif c_ok:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "shopify",
+                                "metric": f"{prof_name} build",
+                                "baseline": base_st,
+                                "head": head_st,
+                                "delta_pct": None,
+                                "severity": "failure",
+                                "detail": f"head failed (cargo succeeded): {h.get('error') or 'shopify wasm build/run failed'}",
+                            }
+                        )
+                    else:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "shopify",
+                                "metric": f"{prof_name} build (cargo + head failed)",
+                                "baseline": base_st,
+                                "head": head_st,
+                                "delta_pct": None,
+                                "severity": "external_failure",
+                                "detail": f"cargo + head failed (upstream/env issue): {h.get('error') or c.get('error') or 'shopify wasm build/run failed'}",
+                            }
+                        )
+                if h_ok and c_ok and h.get("output_matches_cargo") is False:
+                    head_mismatches = [
+                        m.get("detail")
+                        for m in row.get("json_mismatches", [])
+                        if isinstance(m, dict) and m.get("variant") == "head" and m.get("detail")
+                    ]
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "shopify",
+                            "metric": f"{prof_name} JSON stdout",
+                            "baseline": "identical" if b.get("output_matches_cargo") else "mismatch",
+                            "head": "mismatch",
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": "; ".join(head_mismatches) or "JSON stdout differs from cargo",
+                        }
+                    )
+                if b_ok and h_ok:
+                    if int(h.get("fallbacks", 0)) > int(b.get("fallbacks", 0)):
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "shopify",
+                                "metric": f"{prof_name} LLVM fallbacks",
+                                "baseline": int(b.get("fallbacks", 0)),
+                                "head": int(h.get("fallbacks", 0)),
+                                "delta_pct": None,
+                                "severity": "regression",
+                                "detail": f"fallbacks increased {b.get('fallbacks', 0)} -> {h.get('fallbacks', 0)}",
+                            }
+                        )
+                    _check_higher_is_worse(
+                        target, "shopify", f"{prof_name} wasm size", b.get("wasm_size_bytes"), h.get("wasm_size_bytes")
+                    )
+                    _check_higher_is_worse(
+                        target, "shopify", f"{prof_name} exec 200L", b.get("exec_200"), h.get("exec_200")
+                    )
+                    _check_higher_is_worse(
+                        target, "shopify", f"{prof_name} clean build", b.get("clean_wall_s"), h.get("clean_wall_s")
+                    )
+                    _check_higher_is_worse(
+                        target, "shopify", f"{prof_name} incr build", b.get("incr_wall_s"), h.get("incr_wall_s")
+                    )
+
+        # 3. bun
+        bun = suites.get("bun")
+        if bun and bun.get("status") not in ("skipped", "error"):
+            c = bun.get("cargo") or {}
+            b = bun.get("baseline") or {}
+            h = bun.get("head") or {}
+            c_ok = _side_build_ok(c)
+            b_ok = _side_build_ok(b)
+            h_ok = _side_build_ok(h)
+            if not h_ok:
+                head_st = _side_status_label(h)
+                base_st = _side_status_label(b)
+                if b_ok:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "build",
+                            "baseline": "ok",
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": h.get("error") or "bun build failed",
+                        }
+                    )
+                elif c_ok:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "build",
+                            "baseline": base_st,
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": f"bun head failed (LLVM build succeeded): {h.get('error') or 'bun build failed'}",
+                        }
+                    )
+                else:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "build (cargo + head failed)",
+                            "baseline": base_st,
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "external_failure",
+                            "detail": f"cargo + head failed (upstream/env issue): {h.get('error') or c.get('error') or 'bun build failed'}",
+                        }
+                    )
+            if h_ok:
+                c_arch = c.get("archive_mode_0700") or {}
+                b_arch = b.get("archive_mode_0700") or {}
+                h_arch = h.get("archive_mode_0700") or {}
+                arch_regressed = False
+                if c_arch and c_arch.get("status") is not None:
+                    c_keys = (c_arch.get("status"), c_arch.get("dirMode"), c_arch.get("fileMode"), c_arch.get("contentOk"))
+                    h_keys = (h_arch.get("status"), h_arch.get("dirMode"), h_arch.get("fileMode"), h_arch.get("contentOk"))
+                    matches_oracle = h_arch.get("matches_cargo")
+                    if matches_oracle is None:
+                        matches_oracle = h_keys == c_keys
+                    if c_arch.get("status") == "pass" and h_arch.get("status") not in ("pass", "skipped", None):
+                        arch_regressed = True
+                    elif h_arch and not matches_oracle and h_arch.get("status") != "pass":
+                        arch_regressed = True
+                elif h_arch.get("status") == "fail":
+                    arch_regressed = True
+                if arch_regressed:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "Bun.Archive mode 0700",
+                            "baseline": b_arch.get("status"),
+                            "head": h_arch.get("status") or "fail",
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": f"diverged from LLVM Bun oracle (cargo={c_arch.get('status')}, head={h_arch.get('status')}, dirMode={h_arch.get('dirMode')}, fileMode={h_arch.get('fileMode')})",
+                        }
+                    )
+                if h.get("bun_build_identical") is False:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "bun build output",
+                            "baseline": b.get("bun_build_identical"),
+                            "head": False,
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": "TS bundle output not byte-identical to LLVM build",
+                        }
+                    )
+            if b_ok and h_ok:
+                if int(h.get("fallbacks", 0)) > int(b.get("fallbacks", 0)):
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "LLVM fallbacks",
+                            "baseline": int(b.get("fallbacks", 0)),
+                            "head": int(h.get("fallbacks", 0)),
+                            "delta_pct": None,
+                            "severity": "regression",
+                            "detail": f"Bun Rust fallbacks increased {b.get('fallbacks', 0)} -> {h.get('fallbacks', 0)}",
+                        }
+                    )
+                for field, label in (
+                    ("cold_wall_s", "cold build"),
+                    ("rust_rebuild_wall_s", "Rust rebuild"),
+                    ("relink_wall_s", "relink"),
+                    ("stripped_size_bytes", "stripped size"),
+                    ("rust_text_size_bytes", "Rust .text size"),
+                    ("startup_median_s", "startup (bun -e 0)"),
+                    ("bun_build_median_s", "bun build runtime"),
+                ):
+                    _check_higher_is_worse(target, "bun", label, b.get(field), h.get(field))
+
+        # 4. top500
+        top = suites.get("top500")
+        if top and top.get("status") not in ("skipped", "error"):
+            summary = top.get("summary") or aggregate_top500_results(top.get("crates", []))
+            for reg in summary.get("regressed", []):
+                regressions.append(
+                    {
+                        "target": target,
+                        "suite": "top500",
+                        "metric": f"{reg['name']} {reg['version']}",
+                        "baseline": "pass",
+                        "head": reg.get("kind"),
+                        "delta_pct": None,
+                        "severity": "failure" if reg.get("kind") == "build_failed" else "regression",
+                        "detail": reg.get("error") or reg.get("kind"),
+                    }
+                )
+            _check_higher_is_worse(
+                target,
+                "top500",
+                "aggregate build time",
+                summary.get("baseline_total_wall_s"),
+                summary.get("head_total_wall_s"),
+            )
+
+    return regressions
+
+
+def discover_merge_files(specs: list[str]) -> list[Path]:
+    files: list[Path] = []
+    seen: set[Path] = set()
+    for raw in specs:
+        for part in raw.split(","):
+            p_str = part.strip()
+            if not p_str:
+                continue
+            p = Path(p_str)
+            if p.is_dir():
+                matches = sorted(p.rglob("*.json"))
+            elif p.is_file():
+                matches = [p]
+            else:
+                matches = sorted(Path(m) for m in glob.glob(p_str, recursive=True) if Path(m).is_file())
+            for m in matches:
+                resolved = m.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    files.append(resolved)
+    return files
+
+
+def merge_reports(paths: list[Path], max_regression_pct: float = DEFAULT_MAX_REGRESSION_PCT) -> dict[str, Any]:
+    """Merge multiple JSON outputs from parallel CI shards/jobs into one unified report."""
+    max_regression_pct = validate_max_regression_pct(max_regression_pct)
+    loaded: list[dict[str, Any]] = []
+    for p in paths:
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(obj, dict) and ("suites" in obj or "targets" in obj):
+                loaded.append(obj)
+        except (OSError, json.JSONDecodeError):
+            continue
+    if not loaded:
+        raise ValueError("no valid benchmark JSON reports found to merge")
+
+    refs = loaded[0].get("refs", {})
+    config = dict(loaded[0].get("config", {}))
+    config["max_regression_pct"] = max_regression_pct
+    merged_compare: list[str] = []
+    merged_compare_tools: dict[str, dict[str, Any]] = {}
+    targets: dict[str, dict[str, Any]] = {}
+
+    def _merge_compare_tools(dst: dict[str, dict[str, Any]], src: dict[str, Any] | None) -> None:
+        if not isinstance(src, dict):
+            return
+        for tool_name, info in src.items():
+            if not isinstance(info, dict):
+                continue
+            prev = dst.get(tool_name)
+            if prev is None:
+                dst[tool_name] = dict(info)
+            elif not prev.get("available") and info.get("available"):
+                dst[tool_name] = dict(info)
+            elif not prev.get("version") and info.get("version"):
+                updated = dict(prev)
+                updated.update({k: v for k, v in info.items() if v is not None})
+                dst[tool_name] = updated
+
+    def _ingest_target(
+        target_name: str,
+        host_info: dict[str, Any],
+        suites_map: dict[str, Any],
+        target_compare_tools: dict[str, Any] | None = None,
+    ) -> None:
+        entry = targets.setdefault(target_name, {"host": host_info, "suites": {}})
+        if not entry["host"] and host_info:
+            entry["host"] = host_info
+        if isinstance(target_compare_tools, dict) and target_compare_tools:
+            t_tools = entry.setdefault("comparison_tools", {})
+            _merge_compare_tools(t_tools, target_compare_tools)
+        for sname, sdata in suites_map.items():
+            if sname == "top500" and sname in entry["suites"]:
+                existing = entry["suites"][sname]
+                merged_map: dict[tuple[str, str], dict[str, Any]] = {}
+                for row in existing.get("crates", []):
+                    merged_map[(row["name"], row["version"])] = row
+                for row in sdata.get("crates", []):
+                    key = (row["name"], row["version"])
+                    if key not in merged_map or merged_map[key].get("status") == "skipped_host":
+                        merged_map[key] = row
+                merged_crates = sorted(
+                    merged_map.values(),
+                    key=lambda r: (r.get("rank") if r.get("rank") is not None else 10**9, r["name"]),
+                )
+                shards = sorted(
+                    set(
+                        (existing.get("shards") or ([existing["shard"]] if existing.get("shard") else []))
+                        + (sdata.get("shards") or ([sdata["shard"]] if sdata.get("shard") else []))
+                    )
+                )
+                entry["suites"]["top500"] = {
+                    "status": "ok" if (existing.get("status") == "ok" or sdata.get("status") == "ok") else sdata.get("status"),
+                    "toolchain": existing.get("toolchain") or sdata.get("toolchain"),
+                    "top_n": max(int(existing.get("top_n") or 0), int(sdata.get("top_n") or 0)) or len(merged_crates),
+                    "shards": shards,
+                    "budget_exhausted": bool(existing.get("budget_exhausted") or sdata.get("budget_exhausted")),
+                    "crates": merged_crates,
+                    "summary": aggregate_top500_results(merged_crates),
+                }
+            elif sname == "shopify" and sname in entry["suites"]:
+                existing = entry["suites"][sname]
+                merged_profs: dict[str, dict[str, Any]] = {}
+                for row in existing.get("profiles", []):
+                    if isinstance(row, dict) and "profile" in row:
+                        merged_profs[row["profile"]] = row
+                for row in sdata.get("profiles", []):
+                    if isinstance(row, dict) and "profile" in row:
+                        merged_profs[row["profile"]] = row
+                prof_list = list(merged_profs.values())
+                merged_st = "ok"
+                if any(r.get("status") == "failed" for r in prof_list):
+                    merged_st = "failed"
+                elif any(r.get("status") == "output_mismatch" for r in prof_list):
+                    merged_st = "output_mismatch"
+                elif not prof_list:
+                    merged_st = sdata.get("status") or existing.get("status") or "skipped"
+                entry["suites"]["shopify"] = {
+                    **existing,
+                    **sdata,
+                    "status": merged_st,
+                    "profiles": prof_list,
+                }
+            else:
+                if sname == "top500":
+                    crates = sorted(
+                        sdata.get("crates", []),
+                        key=lambda r: (r.get("rank") if r.get("rank") is not None else 10**9, r["name"]),
+                    )
+                    sdata = dict(sdata)
+                    sdata["crates"] = crates
+                    sdata["summary"] = aggregate_top500_results(crates)
+                    if sdata.get("shard") and "shards" not in sdata:
+                        sdata["shards"] = [sdata["shard"]]
+                entry["suites"][sname] = sdata
+
+    for rep in loaded:
+        if not refs.get("baseline") and rep.get("refs", {}).get("baseline"):
+            refs["baseline"] = rep["refs"]["baseline"]
+        if not refs.get("head") and rep.get("refs", {}).get("head"):
+            refs["head"] = rep["refs"]["head"]
+        rep_cfg = rep.get("config") or {}
+        for cmp_name in rep_cfg.get("compare") or []:
+            if cmp_name in ALL_COMPARE_COMPILERS and cmp_name not in merged_compare:
+                merged_compare.append(cmp_name)
+        rep_cmp_tools = rep_cfg.get("comparison_tools")
+        _merge_compare_tools(merged_compare_tools, rep_cmp_tools)
+        if rep.get("targets"):
+            for tgt, tblock in rep["targets"].items():
+                t_tools = tblock.get("comparison_tools") or rep_cmp_tools
+                _merge_compare_tools(merged_compare_tools, tblock.get("comparison_tools"))
+                _ingest_target(tgt, tblock.get("host", {}), tblock.get("suites", {}), t_tools)
+        else:
+            host_info = rep.get("host", {})
+            tgt = host_info.get("target") or "default"
+            _ingest_target(tgt, host_info, rep.get("suites", {}), rep_cmp_tools)
+
+    if merged_compare:
+        config["compare"] = merged_compare
+    if merged_compare_tools:
+        config["comparison_tools"] = merged_compare_tools
+
+    combined: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "merged_from": len(loaded),
+        "refs": refs,
+        "config": config,
+        "targets": targets,
+    }
+    if len(targets) == 1:
+        sole_target = next(iter(targets.values()))
+        combined["host"] = sole_target["host"]
+        combined["suites"] = sole_target["suites"]
+    combined["regressions"] = analyze_regressions(combined, max_regression_pct)
+    return combined
+
+
+def _fmt_sec(v: float | None, decimals: int = 2) -> str:
+    if v is None:
+        return "-"
+    if v < 0.1:
+        return f"{v * 1000:.1f} ms"
+    return f"{v:.{decimals}f} s"
+
+
+def _fmt_delta(head_v: float | int | None, base_v: float | int | None, threshold: float) -> str:
+    d = pct_delta(head_v, base_v)
+    if d is None:
+        return "-"
+    flag = " :warning:" if d > threshold else ""
+    return f"{d:+.1f}%{flag}"
+
+
+def _fmt_speedup(ref_v: float | None, val: float | None) -> str:
+    if ref_v is None or val is None or val <= 0:
+        return "-"
+    return f"{ref_v / val:.2f}x"
+
+
+def _cap_markdown_bytes(md: str, max_bytes: int = MAX_MARKDOWN_BYTES) -> str:
+    """Cap rendered Markdown to <= max_bytes UTF-8, truncating cleanly at a line boundary."""
+    encoded = md.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return md
+    notice = (
+        "\n\n---\n"
+        f"_Report truncated at {max_bytes // 1024} KiB to stay within GitHub Actions step summary limits. "
+        "Download the `benchmark-report` artifact (`combined.json`) for complete results._\n"
+    )
+    notice_bytes = len(notice.encode("utf-8"))
+    budget = max(0, max_bytes - notice_bytes)
+    if budget == 0:
+        return notice.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+    kept_lines: list[str] = []
+    used = 0
+    for line in md.splitlines(keepends=True):
+        b = len(line.encode("utf-8"))
+        if used + b > budget:
+            break
+        kept_lines.append(line)
+        used += b
+    result = "".join(kept_lines).rstrip() + notice
+    # Final safety guard in case of edge cases.
+    if len(result.encode("utf-8")) > max_bytes:
+        result = result.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+    return result
+
+
+def _fmt_md_status(side: dict[str, Any] | None) -> str:
+    if not side:
+        return "-"
+    if side.get("whole_build_fallback"):
+        return "**failed** (whole-build fallback)"
+    st = str(side.get("status") or "unknown")
+    if st == "ok":
+        return "ok"
+    return f"**{escape_md_cell(st)}**"
+
+
+def _fmt_build_wall(side: dict[str, Any] | None, ok: bool) -> str:
+    wall = (side or {}).get("cold_wall_s")
+    if ok:
+        return _fmt_sec(wall)
+    if (side or {}).get("status") == "skipped":
+        return "skipped"
+    if wall is not None:
+        return f"failed ({_fmt_sec(wall)})"
+    return "failed"
+
+
+def _fmt_compare_prog_run(entry: dict[str, Any] | None) -> str:
+    if not entry:
+        return "-"
+    if entry.get("status") == "skipped":
+        return "skipped"
+    if not entry.get("compiled"):
+        return "failed"
+    if entry.get("runtime_error"):
+        return "err"
+    med = entry.get("runtime_median_s")
+    if med is None:
+        return "-"
+    suffix = " (!)" if entry.get("output_matches_cargo") is False else ""
+    return f"{_fmt_sec(med, 3)}{suffix}"
+
+
+def _fmt_compare_prog_compile(entry: dict[str, Any] | None) -> str:
+    if not entry:
+        return "-"
+    if entry.get("status") == "skipped":
+        return "skipped"
+    if not entry.get("compiled"):
+        return "failed"
+    return _fmt_sec(entry.get("compile_wall_s"))
+
+
+def _fmt_compare_tools_line(tools: dict[str, Any] | None) -> str | None:
+    if not isinstance(tools, dict) or not tools:
+        return None
+    parts: list[str] = []
+    clif = tools.get("cranelift")
+    if isinstance(clif, dict):
+        comp = escape_md_cell(clif.get("component") or "rustc-codegen-cranelift-preview", max_len=80)
+        tc = clif.get("toolchain")
+        ver = clif.get("version")
+        detail = f"`{comp}`"
+        if ver:
+            detail += f" (`{escape_md_cell(ver, max_len=80)}`)"
+        elif tc:
+            detail += f" on `{escape_md_cell(tc, max_len=64)}`"
+        if clif.get("available") is False:
+            detail += " — unavailable"
+        parts.append(f"Cranelift ({detail})")
+    blz = tools.get("blaze")
+    if isinstance(blz, dict):
+        ver = blz.get("version")
+        mode = blz.get("mode")
+        if ver:
+            detail = f"`{escape_md_cell(ver, max_len=100)}`"
+            if mode:
+                detail += f", {escape_md_cell(mode, max_len=32)}"
+        else:
+            detail = "unavailable"
+        if blz.get("available") is False and ver:
+            detail += " — unavailable"
+        parts.append(f"Blaze ({detail})")
+    return ", ".join(parts) if parts else None
+
+
+def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYTES) -> str:
+    """Render a unified Markdown summary for single-target or multi-target merged reports."""
+    refs = report.get("refs") or {}
+    base_meta = refs.get("baseline") or {}
+    head_meta = refs.get("head") or {}
+    base_label = escape_md_cell(base_meta.get("label") or base_meta.get("ref") or "baseline", max_len=80)
+    head_label = escape_md_cell(head_meta.get("label") or head_meta.get("ref") or "HEAD", max_len=80)
+    base_sha = escape_md_cell((base_meta.get("sha") or base_meta.get("git_sha") or "?")[:10], max_len=20)
+    head_sha = escape_md_cell((head_meta.get("sha") or head_meta.get("git_sha") or "?")[:10], max_len=20)
+    max_reg = validate_max_regression_pct(float((report.get("config") or {}).get("max_regression_pct", DEFAULT_MAX_REGRESSION_PCT)))
+    regressions = report.get("regressions")
+    if regressions is None:
+        regressions = analyze_regressions(report, max_reg)
+    real_regressions = [r for r in regressions if r.get("severity") != "external_failure"]
+    external_failures = [r for r in regressions if r.get("severity") == "external_failure"]
+
+    lines: list[str] = [
+        "# Forge Benchmark Report",
+        "",
+        f"- **Baseline:** `forge {base_label}` (`{base_sha}`)",
+        f"- **Head:** `forge {head_label}` (`{head_sha}`)",
+        f"- **Regression threshold:** `{max_reg:.1f}%`",
+        f"- **Generated:** `{escape_md_cell(report.get('generated_at', ''), max_len=64)}`",
+    ]
+    cmp_tools_line = _fmt_compare_tools_line((report.get("config") or {}).get("comparison_tools"))
+    if cmp_tools_line:
+        lines.append(f"- **Comparison compilers (informational):** {cmp_tools_line}")
+    if real_regressions:
+        ext_note = f" (+ {len(external_failures)} external/env failure(s))" if external_failures else ""
+        lines.append(f"- **Status:** :warning: **{len(real_regressions)} regression(s) / failure(s) detected**{ext_note}")
+    elif external_failures:
+        lines.append(
+            f"- **Status:** :information_source: **No Forge regressions above threshold** "
+            f"({len(external_failures)} external/env failure(s) where `cargo` also failed)"
+        )
+    else:
+        lines.append("- **Status:** :white_check_mark: **No regressions above threshold**")
+    lines.append("")
+
+    if real_regressions:
+        lines.append("## Regressions & Failures")
+        lines.append("")
+        lines.append("| Target | Suite | Metric | Baseline | Head | Delta | Detail |")
+        lines.append("|---|---|---|---|---|---:|---|")
+        for r in real_regressions:
+            d_str = f"{r['delta_pct']:+.2f}%" if r.get("delta_pct") is not None else "-"
+            lines.append(
+                f"| {fmt_md_code(r.get('target'))} | {fmt_md_code(r.get('suite'))} | {escape_md_cell(r.get('metric'))} | "
+                f"{escape_md_cell(r.get('baseline'))} | {escape_md_cell(r.get('head'))} | {d_str} | "
+                f"{escape_md_cell(r.get('detail') or '')} |"
+            )
+        lines.append("")
+
+    if external_failures:
+        lines.append("## External / Environment Failures (`cargo` also failed)")
+        lines.append("")
+        lines.append("| Target | Suite | Metric | Baseline | Head | Detail |")
+        lines.append("|---|---|---|---|---|---|")
+        for r in external_failures:
+            lines.append(
+                f"| {fmt_md_code(r.get('target'))} | {fmt_md_code(r.get('suite'))} | {escape_md_cell(r.get('metric'))} | "
+                f"{escape_md_cell(r.get('baseline'))} | {escape_md_cell(r.get('head'))} | "
+                f"{escape_md_cell(r.get('detail') or '')} |"
+            )
+        lines.append("")
+
+    target_blocks: dict[str, dict[str, Any]] = {}
+    if report.get("targets"):
+        target_blocks = report["targets"]
+    else:
+        tgt = (report.get("host") or {}).get("target", "host")
+        target_blocks = {tgt: {"host": report.get("host", {}), "suites": report.get("suites", {})}}
+
+    for tgt, block in target_blocks.items():
+        suites = block.get("suites", {})
+        if len(target_blocks) > 1:
+            lines.append(f"## Target: {fmt_md_code(tgt)}")
+            lines.append("")
+
+        # 1. programs
+        prog = suites.get("programs")
+        if prog:
+            lines.append("### Programs (`bench/programs/*.rs`)")
+            lines.append("")
+            if prog.get("status") == "skipped":
+                lines.append(f"_Skipped: {escape_md_cell(prog.get('reason', 'unavailable'))}_")
+                lines.append("")
+            elif prog.get("status") == "error":
+                lines.append(f"_Error: {escape_md_cell(prog.get('error', 'unexpected error'))}_")
+                lines.append("")
+            else:
+                prog_rows = prog.get("programs", [])
+                cmp_cols = [
+                    c for c in ALL_COMPARE_COMPILERS if any(c in r for r in prog_rows)
+                ]
+                cmp_titles = {"cranelift": "Cranelift", "blaze": "Blaze"}
+                cmp_short = {"cranelift": "clif", "blaze": "blaze"}
+                if not cmp_cols:
+                    lines.append(
+                        f"| Program | Status | Cargo run | `{base_label}` run | `{head_label}` run | Δ vs `{base_label}` | Compile (`cargo` / `{base_label}` / `{head_label}`) | Size (`cargo` / `{base_label}` / `{head_label}`) |"
+                    )
+                    lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
+                    for r in prog_rows:
+                        c, b, h = r["cargo"], r["baseline"], r["head"]
+                        b_ok = bool(b.get("compiled"))
+                        h_ok = bool(h.get("compiled"))
+                        comp_str = f"{_fmt_sec(c.get('compile_wall_s'))} / {_fmt_sec(b.get('compile_wall_s'))} / {_fmt_sec(h.get('compile_wall_s'))}"
+                        size_str = f"{format_bytes(c.get('binary_size_bytes'))} / {format_bytes(b.get('binary_size_bytes'))} / {format_bytes(h.get('binary_size_bytes'))}"
+                        rt_delta = (
+                            _fmt_delta(h.get("runtime_median_s"), b.get("runtime_median_s"), max_reg)
+                            if (b_ok and h_ok and b.get("runtime_error") is None and h.get("runtime_error") is None)
+                            else "-"
+                        )
+                        lines.append(
+                            f"| {fmt_md_code(r.get('name'))} | {escape_md_cell(r.get('status'))} | {_fmt_sec(c.get('runtime_median_s'), 3)} | "
+                            f"{_fmt_sec(b.get('runtime_median_s'), 3)} | {_fmt_sec(h.get('runtime_median_s'), 3)} | "
+                            f"{rt_delta} | "
+                            f"{comp_str} | {size_str} |"
+                        )
+                else:
+                    cmp_run_hdr = "".join(f" {cmp_titles[c]} run |" for c in cmp_cols)
+                    cmp_align = "".join("---:|" for _ in cmp_cols)
+                    short_list = " / ".join(
+                        ["`cargo`", *(f"`{cmp_short[c]}`" for c in cmp_cols), f"`{base_label}`", f"`{head_label}`"]
+                    )
+                    lines.append(
+                        f"| Program | Status | Cargo run |{cmp_run_hdr} `{base_label}` run | `{head_label}` run | Δ vs `{base_label}` | Compile ({short_list}) | Size ({short_list}) |"
+                    )
+                    lines.append(f"|---|---|---:|{cmp_align}---:|---:|---:|---:|---:|")
+                    for r in prog_rows:
+                        c, b, h = r["cargo"], r["baseline"], r["head"]
+                        b_ok = bool(b.get("compiled"))
+                        h_ok = bool(h.get("compiled"))
+                        cmp_run_cells = "".join(
+                            f" {_fmt_compare_prog_run(r.get(col))} |" for col in cmp_cols
+                        )
+                        comp_parts = [
+                            _fmt_sec(c.get("compile_wall_s")),
+                            *(_fmt_compare_prog_compile(r.get(col)) for col in cmp_cols),
+                            _fmt_sec(b.get("compile_wall_s")),
+                            _fmt_sec(h.get("compile_wall_s")),
+                        ]
+                        size_parts = [
+                            format_bytes(c.get("binary_size_bytes")),
+                            *(format_bytes((r.get(col) or {}).get("binary_size_bytes")) for col in cmp_cols),
+                            format_bytes(b.get("binary_size_bytes")),
+                            format_bytes(h.get("binary_size_bytes")),
+                        ]
+                        rt_delta = (
+                            _fmt_delta(h.get("runtime_median_s"), b.get("runtime_median_s"), max_reg)
+                            if (b_ok and h_ok and b.get("runtime_error") is None and h.get("runtime_error") is None)
+                            else "-"
+                        )
+                        lines.append(
+                            f"| {fmt_md_code(r.get('name'))} | {escape_md_cell(r.get('status'))} | {_fmt_sec(c.get('runtime_median_s'), 3)} |"
+                            f"{cmp_run_cells} {_fmt_sec(b.get('runtime_median_s'), 3)} | {_fmt_sec(h.get('runtime_median_s'), 3)} | "
+                            f"{rt_delta} | "
+                            f"{' / '.join(comp_parts)} | {' / '.join(size_parts)} |"
+                        )
+                lines.append("")
+
+        # 2. Cargo projects
+        for pname in ("synbench", "realworld", "laravel", "freya"):
+            sd = suites.get(pname)
+            if not sd:
+                continue
+            lines.append(f"### `{pname}` ({fmt_md_code(sd.get('toolchain', ''))})")
+            lines.append("")
+            if sd.get("status") == "skipped":
+                lines.append(f"_Skipped: {escape_md_cell(sd.get('reason', 'unavailable'))}_")
+                lines.append("")
+                continue
+            if sd.get("status") == "error":
+                lines.append(f"_Error: {escape_md_cell(sd.get('error', 'unexpected error'))}_")
+                lines.append("")
+                continue
+            c, b, h = sd["cargo"], sd["baseline"], sd["head"]
+            c_ok, b_ok, h_ok = _side_build_ok(c), _side_build_ok(b), _side_build_ok(h)
+            ch_ok = c_ok and h_ok
+            bh_ok = b_ok and h_ok
+            cmp_cols = [col for col in ALL_COMPARE_COMPILERS if col in sd]
+            cmp_titles = {"cranelift": "Cranelift", "blaze": "Blaze"}
+            cmp_objs = [(col, cmp_titles[col], sd[col], _side_build_ok(sd[col])) for col in cmp_cols]
+            all_objs = [c, *(obj for _, _, obj, _ in cmp_objs), b, h]
+            all_ok = c_ok and b_ok and h_ok and all(ok for _, _, _, ok in cmp_objs)
+
+            cmp_hdr = "".join(f" {title} |" for _, title, _, _ in cmp_objs)
+            cmp_sep = "".join("---:|" for _ in cmp_objs)
+            lines.append(
+                f"| Metric | `cargo` (LLVM) |{cmp_hdr} `forge {base_label}` | `forge {head_label}` | Head vs Cargo | Δ Head vs `{base_label}` |"
+            )
+            lines.append(f"|---|---:|{cmp_sep}---:|---:|---:|---:|")
+            if not all_ok:
+                cmp_st = "".join(f" {_fmt_md_status(obj)} |" for _, _, obj, _ in cmp_objs)
+                lines.append(
+                    f"| Status | {_fmt_md_status(c)} |{cmp_st} {_fmt_md_status(b)} | {_fmt_md_status(h)} | - | - |"
+                )
+            cmp_cold = "".join(f" {_fmt_build_wall(obj, ok)} |" for _, _, obj, ok in cmp_objs)
+            lines.append(
+                f"| Cold build (wall) | {_fmt_build_wall(c, c_ok)} |{cmp_cold} {_fmt_build_wall(b, b_ok)} | "
+                f"{_fmt_build_wall(h, h_ok)} | {_fmt_speedup(c.get('cold_wall_s'), h.get('cold_wall_s')) if ch_ok else '-'} | "
+                f"{_fmt_delta(h.get('cold_wall_s'), b.get('cold_wall_s'), max_reg) if bh_ok else '-'} |"
+            )
+            cmp_warm = "".join(f" {_fmt_sec(obj.get('warm_wall_s'))} |" for _, _, obj, _ in cmp_objs)
+            lines.append(
+                f"| Warm rebuild (wall) | {_fmt_sec(c.get('warm_wall_s'))} |{cmp_warm} {_fmt_sec(b.get('warm_wall_s'))} | "
+                f"{_fmt_sec(h.get('warm_wall_s'))} | {_fmt_speedup(c.get('warm_wall_s'), h.get('warm_wall_s')) if ch_ok else '-'} | "
+                f"{_fmt_delta(h.get('warm_wall_s'), b.get('warm_wall_s'), max_reg) if bh_ok else '-'} |"
+            )
+            cmp_noop = "".join(f" {_fmt_sec(obj.get('noop_wall_s'))} |" for _, _, obj, _ in cmp_objs)
+            lines.append(
+                f"| No-op rebuild (wall) | {_fmt_sec(c.get('noop_wall_s'))} |{cmp_noop} {_fmt_sec(b.get('noop_wall_s'))} | "
+                f"{_fmt_sec(h.get('noop_wall_s'))} | {_fmt_speedup(c.get('noop_wall_s'), h.get('noop_wall_s')) if ch_ok else '-'} | "
+                f"{_fmt_delta(h.get('noop_wall_s'), b.get('noop_wall_s'), max_reg) if bh_ok else '-'} |"
+            )
+            cmp_size = "".join(f" {format_bytes(obj.get('binary_size_bytes'))} |" for _, _, obj, _ in cmp_objs)
+            lines.append(
+                f"| Binary size | {format_bytes(c.get('binary_size_bytes'))} |{cmp_size} {format_bytes(b.get('binary_size_bytes'))} | "
+                f"{format_bytes(h.get('binary_size_bytes'))} | {_fmt_delta(h.get('binary_size_bytes'), c.get('binary_size_bytes'), 9999) if ch_ok else '-'} | "
+                f"{_fmt_delta(h.get('binary_size_bytes'), b.get('binary_size_bytes'), max_reg) if bh_ok else '-'} |"
+            )
+            if any(x.get("stripped_size_bytes") is not None for x in all_objs):
+                cmp_strip = "".join(f" {format_bytes(obj.get('stripped_size_bytes'))} |" for _, _, obj, _ in cmp_objs)
+                lines.append(
+                    f"| Stripped size | {format_bytes(c.get('stripped_size_bytes'))} |{cmp_strip} {format_bytes(b.get('stripped_size_bytes'))} | "
+                    f"{format_bytes(h.get('stripped_size_bytes'))} | {_fmt_delta(h.get('stripped_size_bytes'), c.get('stripped_size_bytes'), 9999) if ch_ok else '-'} | "
+                    f"{_fmt_delta(h.get('stripped_size_bytes'), b.get('stripped_size_bytes'), max_reg) if bh_ok else '-'} |"
+                )
+            if any(x.get("runtime_median_s") is not None for x in all_objs):
+                cmp_rt = "".join(
+                    f" {'err' if obj.get('runtime_error') else _fmt_sec(obj.get('runtime_median_s'), 3)} |"
+                    for _, _, obj, _ in cmp_objs
+                )
+                lines.append(
+                    f"| Runtime (median) | {_fmt_sec(c.get('runtime_median_s'), 3)} |{cmp_rt} {_fmt_sec(b.get('runtime_median_s'), 3)} | "
+                    f"{_fmt_sec(h.get('runtime_median_s'), 3)} | {_fmt_speedup(c.get('runtime_median_s'), h.get('runtime_median_s')) if ch_ok else '-'} | "
+                    f"{_fmt_delta(h.get('runtime_median_s'), b.get('runtime_median_s'), max_reg) if bh_ok else '-'} |"
+                )
+            fb_delta = f"{int(h.get('fallbacks', 0)) - int(b.get('fallbacks', 0)):+d}" if bh_ok else "-"
+            cmp_fb = "".join(" - |" for _ in cmp_objs)
+            lines.append(
+                f"| LLVM fallbacks | 0 |{cmp_fb} {b.get('fallbacks', 0)} | {h.get('fallbacks', 0)} | - | {fb_delta} |"
+            )
+            if sd.get("identical_stdout") is not None:
+                def _fmt_cmp_stdout(obj: dict[str, Any], ok: bool) -> str:
+                    if not ok:
+                        return "-"
+                    if obj.get("runtime_error"):
+                        return "err"
+                    om = obj.get("output_matches_cargo")
+                    if om is True:
+                        return "yes"
+                    if om is False:
+                        return "**NO**"
+                    return "-"
+                cmp_out = "".join(f" {_fmt_cmp_stdout(obj, ok)} |" for _, _, obj, ok in cmp_objs)
+                lines.append(
+                    f"| Identical stdout | - |{cmp_out} - | {'yes' if sd['identical_stdout'] else '**NO**'} | - | - |"
+                )
+            lines.append("")
+            if not all_ok or any(obj.get("runtime_error") for _, _, obj, _ in cmp_objs):
+                notes: list[str] = []
+                for s_label, s_obj, s_ok in (
+                    ("`cargo`", c, c_ok),
+                    (f"`forge {base_label}`", b, b_ok),
+                    (f"`forge {head_label}`", h, h_ok),
+                ):
+                    if not s_ok and s_obj.get("error"):
+                        notes.append(f"- **{s_label} failed:** {escape_md_cell(s_obj.get('error'))}")
+                for _, title, obj, ok in cmp_objs:
+                    if not ok and obj.get("error"):
+                        verb = "skipped" if obj.get("status") == "skipped" else "failed"
+                        notes.append(f"- **{title} (informational) {verb}:** {escape_md_cell(obj.get('error'))}")
+                    elif ok and obj.get("runtime_error"):
+                        notes.append(f"- **{title} (informational) runtime error:** {escape_md_cell(obj.get('runtime_error'))}")
+                if notes:
+                    lines.extend(notes)
+                    lines.append("")
+
+        # 2.5. shopify (wasm32-wasip1)
+        shopify = suites.get("shopify")
+        if shopify:
+            lines.append("### Shopify Function (wasm32-wasip1)")
+            lines.append("")
+            if shopify.get("status") == "skipped":
+                lines.append(f"_Skipped: {escape_md_cell(shopify.get('reason', 'unavailable'))}_")
+                lines.append("")
+            elif shopify.get("status") == "error":
+                lines.append(f"_Error: {escape_md_cell(shopify.get('error', 'unexpected error'))}_")
+                lines.append("")
+            else:
+                size_lim = int(shopify.get("size_limit_bytes") or SHOPIFY_SIZE_LIMIT)
+                instr_lim = int(shopify.get("instr_limit") or SHOPIFY_INSTR_LIMIT)
+                runner_name = escape_md_cell(shopify.get("runner") or "unknown", max_len=64)
+                tc_name = fmt_md_code(shopify.get("toolchain") or "")
+                lines.append(
+                    f"- **Toolchain:** {tc_name} | **Runner:** `{runner_name}` | "
+                    f"**Limits:** {size_lim // 1024} KB `.wasm`, {instr_lim:,} executed instructions (`(!)` = over)"
+                )
+                lines.append("")
+                lines.append(
+                    f"| Profile | Variant | Size (% of {size_lim // 1024} KB) | gzip -9 | Code / Static Instrs / Locals | "
+                    f"Exec 3L / 50L / 200L | Clean / Incr | JSON | Fallbacks | "
+                    f"Δ `{head_label}` vs `{base_label}` (Size / Exec 200L / Clean / Incr) |"
+                )
+                lines.append("|---|---|---:|---:|---:|---:|---:|---|---:|---:|")
+
+                def _fmt_kb(val: int | None) -> str:
+                    if val is None:
+                        return "-"
+                    return f"{val / 1024:.1f} KB"
+
+                def _fmt_exec(val: int | None) -> str:
+                    if val is None:
+                        return "-"
+                    mark = " (!)" if val > instr_lim else ""
+                    return f"{val:,}{mark}"
+
+                shopify_notes: list[str] = []
+                for prow in shopify.get("profiles", []):
+                    prof_name = prow.get("profile", "")
+                    c = prow.get("cargo") or {}
+                    b = prow.get("baseline") or {}
+                    h = prow.get("head") or {}
+                    c_ok, b_ok, h_ok = _side_build_ok(c), _side_build_ok(b), _side_build_ok(h)
+                    bh_ok = b_ok and h_ok
+
+                    for v_key, v_label, v_obj, v_ok in (
+                        ("cargo", "`cargo` (LLVM)", c, c_ok),
+                        ("baseline", f"`forge {base_label}`", b, b_ok),
+                        ("head", f"`forge {head_label}`", h, h_ok),
+                    ):
+                        sz = v_obj.get("wasm_size_bytes")
+                        if sz is not None:
+                            pct = (100.0 * sz / size_lim) if size_lim > 0 else 0.0
+                            over = " (!)" if sz > size_lim else ""
+                            size_cell = f"{_fmt_kb(sz)} ({pct:.0f}%){over}"
+                        else:
+                            size_cell = "-"
+
+                        gz_cell = _fmt_kb(v_obj.get("gzip_size_bytes"))
+
+                        cb = v_obj.get("code_bytes")
+                        si = v_obj.get("static_instrs")
+                        loc = v_obj.get("locals")
+                        if cb is not None or si is not None or loc is not None:
+                            code_cell = (
+                                f"{_fmt_kb(cb)} / "
+                                f"{f'{si:,}' if si is not None else '-'} / "
+                                f"{f'{loc:,}' if loc is not None else '-'}"
+                            )
+                        else:
+                            code_cell = "-"
+
+                        e3, e50, e200 = v_obj.get("exec_3"), v_obj.get("exec_50"), v_obj.get("exec_200")
+                        if e3 is not None or e50 is not None or e200 is not None:
+                            exec_cell = f"{_fmt_exec(e3)} / {_fmt_exec(e50)} / {_fmt_exec(e200)}"
+                        else:
+                            exec_cell = "-"
+
+                        if v_ok:
+                            build_cell = f"{_fmt_sec(v_obj.get('clean_wall_s'))} / {_fmt_sec(v_obj.get('incr_wall_s'))}"
+                        else:
+                            cw = v_obj.get("clean_wall_s")
+                            build_cell = f"failed ({_fmt_sec(cw)})" if cw is not None else "failed"
+
+                        if not v_ok:
+                            json_cell = _fmt_md_status(v_obj)
+                        elif v_key == "cargo":
+                            json_cell = "yes"
+                        elif v_obj.get("output_matches_cargo") is True:
+                            json_cell = "yes"
+                        elif v_obj.get("output_matches_cargo") is False:
+                            json_cell = "**NO**"
+                        else:
+                            json_cell = "-"
+
+                        fb_cell = "0" if v_key == "cargo" else str(v_obj.get("fallbacks", 0))
+
+                        if v_key == "head" and bh_ok:
+                            delta_cell = (
+                                f"{_fmt_delta(h.get('wasm_size_bytes'), b.get('wasm_size_bytes'), max_reg)} / "
+                                f"{_fmt_delta(h.get('exec_200'), b.get('exec_200'), max_reg)} / "
+                                f"{_fmt_delta(h.get('clean_wall_s'), b.get('clean_wall_s'), max_reg)} / "
+                                f"{_fmt_delta(h.get('incr_wall_s'), b.get('incr_wall_s'), max_reg)}"
+                            )
+                        else:
+                            delta_cell = "-"
+
+                        lines.append(
+                            f"| {fmt_md_code(prof_name)} | {v_label} | {size_cell} | {gz_cell} | {code_cell} | "
+                            f"{exec_cell} | {build_cell} | {json_cell} | {fb_cell} | {delta_cell} |"
+                        )
+
+                        if not v_ok and v_obj.get("error"):
+                            shopify_notes.append(
+                                f"- **{fmt_md_code(prof_name)} / {v_label} failed:** {escape_md_cell(v_obj.get('error'))}"
+                            )
+
+                    for mm in prow.get("json_mismatches", []):
+                        if isinstance(mm, dict):
+                            shopify_notes.append(
+                                f"- **{fmt_md_code(prof_name)} JSON mismatch ({escape_md_cell(mm.get('variant'))}, "
+                                f"{escape_md_cell(mm.get('cart_lines'))}L):** {escape_md_cell(mm.get('detail') or '')}"
+                            )
+
+                lines.append("")
+                if shopify_notes:
+                    lines.extend(shopify_notes)
+                    lines.append("")
+
+        # 3. bun
+        bun = suites.get("bun")
+        if bun:
+            lines.append("### `bun` (`oven-sh/bun`, `--lto=off --rust-lto=off`)")
+            lines.append("")
+            if bun.get("status") == "skipped":
+                lines.append(f"_Skipped: {escape_md_cell(bun.get('reason', 'unavailable'))}_")
+                lines.append("")
+            elif bun.get("status") == "error":
+                lines.append(f"_Error: {escape_md_cell(bun.get('error', 'unexpected error'))}_")
+                lines.append("")
+            else:
+                c, b, h = bun["cargo"], bun["baseline"], bun["head"]
+                c_ok, b_ok, h_ok = _side_build_ok(c), _side_build_ok(b), _side_build_ok(h)
+                bh_ok = b_ok and h_ok
+                lines.append(f"| Metric | LLVM no-LTO | `forge {base_label}` | `forge {head_label}` | Δ Head vs `{base_label}` |")
+                lines.append("|---|---:|---:|---:|---:|")
+                if not (c_ok and b_ok and h_ok):
+                    lines.append(
+                        f"| Status | {_fmt_md_status(c)} | {_fmt_md_status(b)} | {_fmt_md_status(h)} | - |"
+                    )
+                lines.append(
+                    f"| Full cold build | {_fmt_build_wall(c, c_ok)} | {_fmt_build_wall(b, b_ok)} | "
+                    f"{_fmt_build_wall(h, h_ok)} | {_fmt_delta(h.get('cold_wall_s'), b.get('cold_wall_s'), max_reg) if bh_ok else '-'} |"
+                )
+                lines.append(
+                    f"| Rust-only rebuild | {_fmt_sec(c.get('rust_rebuild_wall_s'))} | {_fmt_sec(b.get('rust_rebuild_wall_s'))} | "
+                    f"{_fmt_sec(h.get('rust_rebuild_wall_s'))} | {_fmt_delta(h.get('rust_rebuild_wall_s'), b.get('rust_rebuild_wall_s'), max_reg) if bh_ok else '-'} |"
+                )
+                lines.append(
+                    f"| Relink | {_fmt_sec(c.get('relink_wall_s'))} | {_fmt_sec(b.get('relink_wall_s'))} | "
+                    f"{_fmt_sec(h.get('relink_wall_s'))} | {_fmt_delta(h.get('relink_wall_s'), b.get('relink_wall_s'), max_reg) if bh_ok else '-'} |"
+                )
+                lines.append(
+                    f"| Stripped binary size | {format_bytes(c.get('stripped_size_bytes'))} | {format_bytes(b.get('stripped_size_bytes'))} | "
+                    f"{format_bytes(h.get('stripped_size_bytes'))} | {_fmt_delta(h.get('stripped_size_bytes'), b.get('stripped_size_bytes'), max_reg) if bh_ok else '-'} |"
+                )
+                lines.append(
+                    f"| Rust `.text` size | {format_bytes(c.get('rust_text_size_bytes'))} | {format_bytes(b.get('rust_text_size_bytes'))} | "
+                    f"{format_bytes(h.get('rust_text_size_bytes'))} | {_fmt_delta(h.get('rust_text_size_bytes'), b.get('rust_text_size_bytes'), max_reg) if bh_ok else '-'} |"
+                )
+                bun_fb_delta = f"{int(h.get('fallbacks', 0)) - int(b.get('fallbacks', 0)):+d}" if bh_ok else "-"
+                lines.append(
+                    f"| LLVM fallbacks | 0 | {b.get('fallbacks', 0)} | {h.get('fallbacks', 0)} | {bun_fb_delta} |"
+                )
+                lines.append(
+                    f"| Startup (`bun -e 0`) | {_fmt_sec(c.get('startup_median_s'), 4)} | {_fmt_sec(b.get('startup_median_s'), 4)} | "
+                    f"{_fmt_sec(h.get('startup_median_s'), 4)} | {_fmt_delta(h.get('startup_median_s'), b.get('startup_median_s'), max_reg) if bh_ok else '-'} |"
+                )
+                lines.append(
+                    f"| `bun build` runtime | {_fmt_sec(c.get('bun_build_median_s'), 4)} | {_fmt_sec(b.get('bun_build_median_s'), 4)} | "
+                    f"{_fmt_sec(h.get('bun_build_median_s'), 4)} | {_fmt_delta(h.get('bun_build_median_s'), b.get('bun_build_median_s'), max_reg) if bh_ok else '-'} |"
+                )
+                c_ident = "yes" if c_ok else "-"
+                b_ident = escape_md_cell(b.get("bun_build_identical")) if b.get("bun_build_identical") is not None else "-"
+                h_ident = escape_md_cell(h.get("bun_build_identical")) if h.get("bun_build_identical") is not None else "-"
+                lines.append(
+                    f"| Bundle byte-identical | {c_ident} | {b_ident} | {h_ident} | - |"
+                )
+                b_arch = escape_md_cell((b.get("archive_mode_0700") or {}).get("status", "-"))
+                h_arch = escape_md_cell((h.get("archive_mode_0700") or {}).get("status", "-"))
+                c_arch = escape_md_cell((c.get("archive_mode_0700") or {}).get("status", "-"))
+                lines.append(f"| `Bun.Archive` mode `0700` | {c_arch} | {b_arch} | {h_arch} | - |")
+                lines.append("")
+                if not (c_ok and b_ok and h_ok):
+                    for s_label, s_obj, s_ok in (
+                        ("LLVM no-LTO", c, c_ok),
+                        (f"`forge {base_label}`", b, b_ok),
+                        (f"`forge {head_label}`", h, h_ok),
+                    ):
+                        if not s_ok and s_obj.get("error"):
+                            lines.append(f"- **{s_label} failed:** {escape_md_cell(s_obj.get('error'))}")
+                    lines.append("")
+
+        # 4. top500
+        top = suites.get("top500")
+        if top:
+            lines.append("### Top Crates (`top500`)")
+            lines.append("")
+            if top.get("status") == "skipped":
+                lines.append(f"_Skipped: {escape_md_cell(top.get('reason', 'unavailable'))}_")
+                lines.append("")
+            elif top.get("status") == "error":
+                lines.append(f"_Error: {escape_md_cell(top.get('error', 'unexpected error'))}_")
+                lines.append("")
+            else:
+                if top.get("budget_exhausted"):
+                    lines.append("_Note: One or more shards reached their soft time budget; partial results are included below._")
+                    lines.append("")
+                s = top.get("summary") or aggregate_top500_results(top.get("crates", []))
+                bs = s["baseline"]
+                hs = s["head"]
+                lines.append(f"| Metric | `forge {base_label}` | `forge {head_label}` |")
+                lines.append("|---|---:|---:|")
+                lines.append(f"| Crates tested (host-compatible / skipped) | {s['total_tested']} ({s['host_compatible']} / {s['skipped_host']}) | {s['total_tested']} ({s['host_compatible']} / {s['skipped_host']}) |")
+                lines.append(f"| Pass rate | {bs['passed']}/{s['host_compatible']} ({bs['pass_rate_pct']:.2f}%) | {hs['passed']}/{s['host_compatible']} ({hs['pass_rate_pct']:.2f}%) |")
+                lines.append(f"| Zero-fallback passes | {bs['zero_fallback_passed']} | {hs['zero_fallback_passed']} |")
+                lines.append(f"| Total LLVM fallbacks | {bs['total_fallbacks']} | {hs['total_fallbacks']} |")
+                agg_cargo = f"{s['aggregate_speedup_vs_cargo']:.2f}x" if s.get("aggregate_speedup_vs_cargo") else "-"
+                agg_base = f"{s['aggregate_speedup_vs_baseline']:.2f}x" if s.get("aggregate_speedup_vs_baseline") else "-"
+                med_base = f"{s['median_speedup_vs_baseline']:.2f}x" if s.get("median_speedup_vs_baseline") else "-"
+                lines.append(
+                    f"| Aggregate speedup vs `cargo` | {_fmt_speedup(s.get('cargo_total_wall_s'), s.get('baseline_total_wall_s'))} | "
+                    f"{agg_cargo} |"
+                )
+                lines.append(
+                    f"| Aggregate / median speedup (`{head_label}` vs `{base_label}`) | - | "
+                    f"{agg_base} / {med_base} |"
+                )
+                lines.append("")
+
+                if s.get("regressed"):
+                    lines.append(f"#### :warning: Regressed Crates ({len(s['regressed'])})")
+                    lines.append("")
+                    lines.append("| Rank | Crate | Version | Kind | Detail |")
+                    lines.append("|---:|---|---|---|---|")
+                    for reg in s["regressed"]:
+                        lines.append(
+                            f"| {escape_md_cell(reg.get('rank') or '-')} | {fmt_md_code(reg.get('name'))} | "
+                            f"{fmt_md_code(reg.get('version'))} | {fmt_md_code(reg.get('kind'))} | "
+                            f"{escape_md_cell(reg.get('error') or '')} |"
+                        )
+                    lines.append("")
+
+                if s.get("newly_fixed"):
+                    fixed_str = ", ".join(fmt_md_code(f"{x['name']}@{x['version']}") for x in s["newly_fixed"][:30])
+                    lines.append(f"**Newly fixed builds ({len(s['newly_fixed'])}):** {fixed_str}")
+                    lines.append("")
+
+                if s.get("fallback_fixed"):
+                    fb_str = ", ".join(
+                        f"{fmt_md_code(x['name'])} ({x['baseline_fallbacks']}->{x['head_fallbacks']})"
+                        for x in s["fallback_fixed"][:30]
+                    )
+                    lines.append(f"**Fallbacks eliminated ({len(s['fallback_fixed'])}):** {fb_str}")
+                    lines.append("")
+
+    raw_md = "\n".join(lines).rstrip() + "\n"
+    return _cap_markdown_bytes(raw_md, max_bytes=max_bytes)
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint
+# ---------------------------------------------------------------------------
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Unified 3-way Forge benchmark runner (cargo vs forge <baseline> vs forge <head>).",
+    )
+    ap.add_argument("--only", "--suites", dest="suites", default="all", help="Comma-separated suites: programs,synbench,realworld,shopify,laravel,freya,bun,top500 or all")
+    ap.add_argument("--fast", action="store_true", help="Shorthand for --only programs,synbench,realworld")
+    ap.add_argument(
+        "--shopify-profiles",
+        default=",".join(DEFAULT_SHOPIFY_PROFILES),
+        help=(
+            f"Comma-separated Shopify wasm32-wasip1 profiles "
+            f"(default: {','.join(DEFAULT_SHOPIFY_PROFILES)}; Forge-only: {','.join(SHOPIFY_STD_PROFILES)})"
+        ),
+    )
+    ap.add_argument("--baseline", default="", help="Baseline git ref (default: auto-detected latest semver tag)")
+    ap.add_argument("--head", default="HEAD", help="Head git ref (default: HEAD)")
+    ap.add_argument("--ref", default="", help="Git ref to build when using --build-only-to (defaults to --head / HEAD)")
+    ap.add_argument("--baseline-bin-dir", default="", help="Prebuilt baseline Forge artifacts directory")
+    ap.add_argument("--head-bin-dir", default="", help="Prebuilt head Forge artifacts directory")
+    ap.add_argument("--build-only-to", default="", help="Build forge CLI + plugins into directory and write manifest.json, then exit")
+    ap.add_argument("--extra-toolchains", default="", help="Comma-separated extra toolchains to build plugins for (e.g. 1.100.1)")
+    ap.add_argument("--toolchain", default="", help="Primary toolchain (default: parsed from rust-toolchain.toml)")
+    ap.add_argument("--stable-toolchain", default=DEFAULT_STABLE_TOOLCHAIN, help=f"Stable toolchain for laravel/freya (default: {DEFAULT_STABLE_TOOLCHAIN})")
+    ap.add_argument("--compare", default="", help="Optional comma-separated informational comparison compilers: cranelift,blaze")
+    ap.add_argument("--blaze-bin", default="", help="Path to blaze binary when --compare includes blaze (default: PATH lookup)")
+    ap.add_argument("--runtime-runs", type=int, default=5, help="Number of interleaved runtime runs (default: 5)")
+    ap.add_argument("--top-crates", type=int, default=DEFAULT_TOP_CRATES, help=f"Number of top crates.io crates (default: {DEFAULT_TOP_CRATES}, max {MAX_TOP_CRATES})")
+    ap.add_argument("--shard", default="", help="1-indexed deterministic shard I/N for top500 (e.g. 1/10)")
+    ap.add_argument("--top-crates-cache", default="", help="Path to cached top-N crates JSON")
+    ap.add_argument("--crate-timeout", type=int, default=DEFAULT_CRATE_TIMEOUT, help=f"Per-crate timeout in seconds (default: {DEFAULT_CRATE_TIMEOUT})")
+    ap.add_argument("--time-budget", type=int, default=0, help="Soft time budget in seconds for long suites (top500, bun); 0 = unlimited")
+    ap.add_argument("--resume", default="", help="JSONL checkpoint file for resuming top500")
+    ap.add_argument("--bun-dir", default="", help="Optional existing checkout of oven-sh/bun")
+    ap.add_argument("--bun-ref", default=DEFAULT_BUN_REF, help=f"Git ref/commit for oven-sh/bun (default: {DEFAULT_BUN_REF[:12]}; empty for default branch HEAD)")
+    ap.add_argument("--laravel-dir", default="", help="Optional existing checkout of laravel/rust")
+    ap.add_argument("--freya-dir", default="", help="Optional existing checkout of marc2332/freya")
+    ap.add_argument("--freya-example", default=DEFAULT_FREYA_EXAMPLE, help=f"Freya example target (default: {DEFAULT_FREYA_EXAMPLE})")
+    ap.add_argument("--skia-tarball", default="", help="Optional local Skia binaries tarball for Freya")
+    ap.add_argument("--max-regression", type=float, default=DEFAULT_MAX_REGRESSION_PCT, help=f"Regression threshold pct (default: {DEFAULT_MAX_REGRESSION_PCT})")
+    ap.add_argument("--fail-on-regression", action="store_true", help="Exit non-zero if any regression exceeds --max-regression")
+    ap.add_argument("--json", dest="json_out", default="", help="Write JSON report to path")
+    ap.add_argument("--markdown", dest="markdown_out", default="", help="Write Markdown report to path")
+    ap.add_argument("--keep", action="store_true", help="Preserve temporary working directory on exit")
+    ap.add_argument("--merge", action="append", default=[], help="Merge JSON files/globs/dirs into one unified report")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+    max_regression_pct = validate_max_regression_pct(args.max_regression)
+
+    # Mode 1: Merge existing JSON outputs into unified JSON + Markdown.
+    if args.merge:
+        files = discover_merge_files(args.merge)
+        combined = merge_reports(files, max_regression_pct=max_regression_pct)
+        md = render_markdown(combined)
+        if args.json_out:
+            out_p = Path(args.json_out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(combined, indent=2) + "\n", encoding="utf-8")
+        if args.markdown_out:
+            out_m = Path(args.markdown_out)
+            out_m.parent.mkdir(parents=True, exist_ok=True)
+            out_m.write_text(md, encoding="utf-8")
+        print(md)
+        if args.fail_on_regression and _has_blocking_regressions(combined.get("regressions")):
+            return 2
+        return 0
+
+    work_dir = Path(tempfile.mkdtemp(prefix="forge-bench-")).resolve()
+    os.chmod(work_dir, 0o700)
+    try:
+        explicit_tc = validate_toolchain(args.toolchain) if args.toolchain else None
+        primary_tc = explicit_tc or parse_rust_toolchain_toml(ROOT)
+        stable_tc = validate_toolchain(args.stable_toolchain)
+
+        # Mode 2: Build-only stage (CI Stage 1).
+        if args.build_only_to:
+            target_ref = validate_git_ref(args.ref or args.head or "HEAD")
+            extra_tcs = [t.strip() for t in args.extra_toolchains.split(",") if t.strip()]
+            manifest = build_forge_artifacts(
+                ROOT,
+                target_ref,
+                Path(args.build_only_to),
+                work_dir=work_dir,
+                primary_toolchain=explicit_tc,
+                fallback_toolchain=primary_tc,
+                extra_toolchains=extra_tcs,
+            )
+            print(json.dumps(manifest, indent=2))
+            return 0
+
+        # Mode 3: Run selected benchmark suites.
+        suites = list(FAST_SUITES) if args.fast else validate_suite_list(args.suites)
+        compare = validate_compare_list(args.compare)
+        shard = parse_shard_spec(args.shard) if args.shard else None
+        if "top500" in suites:
+            validate_top_crates(args.top_crates)
+        shopify_profiles = validate_shopify_profiles(args.shopify_profiles) if "shopify" in suites else None
+        time_budget_s = args.time_budget if args.time_budget and args.time_budget > 0 else None
+
+        comparison_tools: dict[str, Any] = {}
+        blaze_bin_path: Path | None = None
+        blaze_seed_home: Path | None = None
+        blaze_error: str | None = None
+        if compare:
+            probe_env = clean_base_env()
+            if "cranelift" in compare:
+                clif_avail, clif_err = is_cranelift_available(primary_tc, probe_env)
+                comparison_tools["cranelift"] = {
+                    "component": "rustc-codegen-cranelift-preview",
+                    "toolchain": primary_tc,
+                    "version": probe_rustc_version(primary_tc, probe_env),
+                    "available": clif_avail,
+                    **({"error": clif_err} if clif_err else {}),
+                }
+            if "blaze" in compare:
+                blaze_bin_path = resolve_blaze_bin(args.blaze_bin or None, probe_env)
+                if blaze_bin_path is None:
+                    blaze_error = (
+                        f"--blaze-bin {args.blaze_bin!r} not found or not executable"
+                        if args.blaze_bin
+                        else "blaze binary not found on PATH"
+                    )
+                    comparison_tools["blaze"] = {
+                        "version": None,
+                        "mode": "jit",
+                        "available": False,
+                        "error": blaze_error,
+                    }
+                else:
+                    blaze_seed_home, blaze_ver, blaze_error = prepare_blaze_seed_home(
+                        blaze_bin_path, work_dir, probe_env
+                    )
+                    comparison_tools["blaze"] = {
+                        "version": blaze_ver,
+                        "mode": "jit",
+                        "available": blaze_seed_home is not None,
+                        **({"error": blaze_error} if blaze_error else {}),
+                    }
+
+        needs_stable = any(s in suites for s in ("laravel", "freya"))
+        extra_tcs = [t.strip() for t in args.extra_toolchains.split(",") if t.strip()]
+        if needs_stable and stable_tc not in extra_tcs and stable_tc != primary_tc:
+            extra_tcs.append(stable_tc)
+
+        if args.baseline_bin_dir:
+            baseline_bundle = load_prebuilt_bundle(Path(args.baseline_bin_dir))
+            baseline_ref = (
+                validate_git_ref(args.baseline)
+                if args.baseline
+                else (baseline_bundle["manifest"].get("ref") or "baseline")
+            )
+        else:
+            baseline_ref = validate_git_ref(args.baseline) if args.baseline else detect_latest_semver_tag(ROOT)
+            b_dir = work_dir / "prebuilt-baseline"
+            base_extra_tcs = list(dict.fromkeys([*extra_tcs, primary_tc]))
+            build_forge_artifacts(
+                ROOT,
+                baseline_ref,
+                b_dir,
+                work_dir=work_dir,
+                primary_toolchain=explicit_tc,
+                fallback_toolchain=primary_tc,
+                extra_toolchains=base_extra_tcs,
+            )
+            baseline_bundle = load_prebuilt_bundle(b_dir)
+
+        if args.head_bin_dir:
+            head_bundle = load_prebuilt_bundle(Path(args.head_bin_dir))
+            head_ref = (
+                validate_git_ref(args.head)
+                if (args.head and args.head != "HEAD")
+                else (head_bundle["manifest"].get("ref") or "HEAD")
+            )
+        else:
+            head_ref = validate_git_ref(args.head or "HEAD")
+            h_dir = work_dir / "prebuilt-head"
+            build_forge_artifacts(
+                ROOT,
+                head_ref,
+                h_dir,
+                work_dir=work_dir,
+                primary_toolchain=explicit_tc,
+                fallback_toolchain=primary_tc,
+                extra_toolchains=extra_tcs,
+            )
+            head_bundle = load_prebuilt_bundle(h_dir)
+
+        suite_results: dict[str, Any] = {}
+
+        def _run_suite_safe(suite_name: str, fn: Any) -> None:
+            try:
+                suite_results[suite_name] = fn()
+            except Exception as exc:
+                suite_results[suite_name] = {
+                    "status": "error",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+
+        if "programs" in suites:
+            _run_suite_safe(
+                "programs",
+                lambda: run_programs_suite(
+                    ROOT,
+                    work_dir,
+                    primary_tc,
+                    baseline_bundle,
+                    head_bundle,
+                    runtime_runs=args.runtime_runs,
+                    compare=compare,
+                    blaze_bin=blaze_bin_path,
+                    blaze_seed_home=blaze_seed_home,
+                    blaze_error=blaze_error,
+                ),
+            )
+
+        if "synbench" in suites:
+            def _run_synbench() -> dict[str, Any]:
+                syn_input = prepare_synbench_input(ROOT, work_dir)
+                return run_cargo_project_suite(
+                    "synbench",
+                    ROOT / "bench" / "compile" / "synbench",
+                    work_dir,
+                    primary_tc,
+                    baseline_bundle,
+                    head_bundle,
+                    binary_name="synbench",
+                    leaf_rel_path="src/main.rs",
+                    run_binary=True,
+                    run_args=[str(syn_input)],
+                    runtime_runs=args.runtime_runs,
+                    compare=compare,
+                    blaze_bin=blaze_bin_path,
+                    blaze_seed_home=blaze_seed_home,
+                    blaze_error=blaze_error,
+                )
+
+            _run_suite_safe("synbench", _run_synbench)
+
+        if "realworld" in suites:
+            _run_suite_safe(
+                "realworld",
+                lambda: run_cargo_project_suite(
+                    "realworld",
+                    ROOT / "bench" / "realworld",
+                    work_dir,
+                    primary_tc,
+                    baseline_bundle,
+                    head_bundle,
+                    binary_name="realworld",
+                    leaf_rel_path="src/main.rs",
+                    run_binary=True,
+                    run_args=[],
+                    runtime_runs=args.runtime_runs,
+                    compare=compare,
+                    blaze_bin=blaze_bin_path,
+                    blaze_seed_home=blaze_seed_home,
+                    blaze_error=blaze_error,
+                ),
+            )
+
+        if "shopify" in suites:
+            _run_suite_safe(
+                "shopify",
+                lambda: run_shopify_suite(
+                    ROOT,
+                    work_dir,
+                    primary_tc,
+                    baseline_bundle,
+                    head_bundle,
+                    profiles=shopify_profiles,
+                ),
+            )
+
+        if "laravel" in suites:
+            def _run_laravel() -> dict[str, Any]:
+                l_dir, l_err = clone_or_use_repo(LARAVEL_REPO_URL, args.laravel_dir or None, work_dir / "laravel-origin")
+                if not l_dir:
+                    return {"status": "skipped", "reason": l_err}
+                return run_cargo_project_suite(
+                    "laravel",
+                    l_dir,
+                    work_dir,
+                    stable_tc,
+                    baseline_bundle,
+                    head_bundle,
+                    run_binary=False,
+                    runtime_runs=args.runtime_runs,
+                    compare=compare,
+                    blaze_bin=blaze_bin_path,
+                    blaze_seed_home=blaze_seed_home,
+                    blaze_error=blaze_error,
+                )
+
+            _run_suite_safe("laravel", _run_laravel)
+
+        if "freya" in suites:
+            def _run_freya() -> dict[str, Any]:
+                f_dir, f_err = clone_or_use_repo(
+                    FREYA_REPO_URL,
+                    args.freya_dir or None,
+                    work_dir / "freya-origin",
+                    recurse_submodules=True,
+                )
+                if not f_dir:
+                    return {"status": "skipped", "reason": f_err}
+                skia_env = prepare_skia_env(work_dir, args.skia_tarball or None)
+                return run_cargo_project_suite(
+                    "freya",
+                    f_dir,
+                    work_dir,
+                    stable_tc,
+                    baseline_bundle,
+                    head_bundle,
+                    build_extra_args=["--example", args.freya_example],
+                    example_name=args.freya_example,
+                    leaf_rel_path=f"examples/{args.freya_example}.rs",
+                    run_binary=False,
+                    extra_env=skia_env,
+                    runtime_runs=args.runtime_runs,
+                    compare=compare,
+                    blaze_bin=blaze_bin_path,
+                    blaze_seed_home=blaze_seed_home,
+                    blaze_error=blaze_error,
+                )
+
+            _run_suite_safe("freya", _run_freya)
+
+        if "bun" in suites:
+            _run_suite_safe(
+                "bun",
+                lambda: run_bun_suite(
+                    ROOT,
+                    work_dir,
+                    baseline_bundle,
+                    head_bundle,
+                    bun_dir=args.bun_dir or None,
+                    bun_ref=args.bun_ref or None,
+                    baseline_ref=baseline_ref,
+                    head_ref=head_ref,
+                    runtime_runs=args.runtime_runs,
+                    time_budget_s=time_budget_s,
+                ),
+            )
+
+        if "top500" in suites:
+            _run_suite_safe(
+                "top500",
+                lambda: run_top500_suite(
+                    work_dir,
+                    primary_tc,
+                    baseline_bundle,
+                    head_bundle,
+                    top_n=args.top_crates,
+                    shard=shard,
+                    cache_path=Path(args.top_crates_cache) if args.top_crates_cache else None,
+                    crate_timeout=args.crate_timeout,
+                    resume_path=Path(args.resume) if args.resume else None,
+                    time_budget_s=time_budget_s,
+                ),
+            )
+
+        bm = baseline_bundle["manifest"]
+        hm = head_bundle["manifest"]
+        report: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "host": {
+                "os": platform.system(),
+                "arch": platform.machine(),
+                "target": host_target_triple(),
+                "cpu_count": os.cpu_count(),
+                "python": platform.python_version(),
+            },
+            "refs": {
+                "baseline": {
+                    "label": bm.get("label") or baseline_ref,
+                    "ref": bm.get("ref") or baseline_ref,
+                    "sha": bm.get("git_sha"),
+                    "tag": bm.get("tag"),
+                    "target": bm.get("target"),
+                    "toolchains": bm.get("toolchains", []),
+                },
+                "head": {
+                    "label": hm.get("label") or head_ref,
+                    "ref": hm.get("ref") or head_ref,
+                    "sha": hm.get("git_sha"),
+                    "tag": hm.get("tag"),
+                    "target": hm.get("target"),
+                    "toolchains": hm.get("toolchains", []),
+                },
+            },
+            "config": {
+                "suites": suites,
+                "toolchain": primary_tc,
+                "stable_toolchain": stable_tc,
+                "max_regression_pct": max_regression_pct,
+                **({"shopify_profiles": shopify_profiles} if shopify_profiles is not None else {}),
+                **({"compare": compare} if compare else {}),
+                **({"comparison_tools": comparison_tools} if comparison_tools else {}),
+            },
+            "suites": suite_results,
+        }
+        report["regressions"] = analyze_regressions(report, max_regression_pct)
+
+        md = render_markdown(report)
+        if args.json_out:
+            out_p = Path(args.json_out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if args.markdown_out:
+            out_m = Path(args.markdown_out)
+            out_m.parent.mkdir(parents=True, exist_ok=True)
+            out_m.write_text(md, encoding="utf-8")
+        print(md)
+        if args.fail_on_regression and _has_blocking_regressions(report["regressions"]):
+            return 2
+        return 0
+    finally:
+        if args.keep:
+            print(f"[forge-bench] kept temp workdir: {work_dir}", file=sys.stderr)
+        else:
+            freed = cleanup_directory(work_dir)
+            print(
+                f"[forge-bench] cleaned temp workdir {work_dir} (freed {format_bytes(freed)} / {freed} bytes)",
+                file=sys.stderr,
+            )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

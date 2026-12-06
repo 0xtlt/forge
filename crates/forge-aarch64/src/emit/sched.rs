@@ -443,8 +443,7 @@ fn schedule_region(region: &mut [MInst], uses: &[u32], vreg_class: &[RegClass], 
             Mem::None => {}
         }
         let mut r = 0u64;
-        for j in 0..i {
-            let a = s.nodes[j];
+        for (j, &a) in s.nodes[..i].iter().enumerate() {
             let a_defs = a.defs();
             let raw = !a_defs.is_empty() && !b_uses.is_empty() && b_uses.iter().any(|reg| a_defs.contains(reg));
             if raw {
@@ -943,9 +942,7 @@ mod tests {
             src.push(add(200 + i, 100 + i, (i + 3) % 7));
         }
         let mut uses = vec![1u32; 512];
-        for r in 0..7 {
-            uses[r] = 200;
-        }
+        uses[..7].fill(200);
         let classes = vec![RegClass::Int; 512];
         let mb = [MBlock { id: 0, start: 0, end: src.len() as u32, ..Default::default() }];
         let mut a = src.clone();
