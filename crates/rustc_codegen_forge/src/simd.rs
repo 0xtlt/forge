@@ -289,6 +289,70 @@ fn is_aarch64(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
 }
 
+fn is_wasm32(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32
+}
+
+fn wasm_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    !is_wasm32(fx)
+        || fx.mcx.module.decls.wasm_simd
+        || fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "simd128")
+}
+
+fn wasm_supports_vbinary(op: BinaryOp, shape: VecShape) -> bool {
+    let float = shape.is_float();
+    match op {
+        BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => true,
+        BinaryOp::Swizzle => shape == VecShape::I8x16,
+        BinaryOp::Iadd | BinaryOp::Isub => !float,
+        BinaryOp::Imul => matches!(shape, VecShape::I16x8 | VecShape::I32x4 | VecShape::I64x2),
+        BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => {
+            matches!(shape, VecShape::I8x16 | VecShape::I16x8 | VecShape::I32x4)
+        }
+        BinaryOp::Sqrdmulh => shape == VecShape::I16x8,
+        BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv | BinaryOp::Fmin | BinaryOp::Fmax => float,
+        _ => false,
+    }
+}
+
+fn wasm_supports_vunary(op: UnaryOp, shape: VecShape) -> bool {
+    let float = shape.is_float();
+    match op {
+        UnaryOp::Bnot => true,
+        UnaryOp::Ineg => !float,
+        UnaryOp::Popcnt => shape == VecShape::I8x16,
+        UnaryOp::Fabs
+        | UnaryOp::Fneg
+        | UnaryOp::Sqrt
+        | UnaryOp::Ceil
+        | UnaryOp::Floor
+        | UnaryOp::FTrunc
+        | UnaryOp::Nearest => float,
+        UnaryOp::SToF | UnaryOp::UToF => shape == VecShape::F32x4,
+        UnaryOp::FToSSat | UnaryOp::FToUSat => shape == VecShape::I32x4,
+        _ => false,
+    }
+}
+
+fn wasm_supports_vicmp(cc: IntCC, shape: VecShape) -> bool {
+    !shape.is_float()
+        && (shape != VecShape::I64x2
+            || matches!(cc, IntCC::Eq | IntCC::Ne | IntCC::Slt | IntCC::Sgt | IntCC::Sle | IntCC::Sge))
+}
+
+fn wasm_supports_vfcmp(cc: FloatCC, shape: VecShape) -> bool {
+    shape.is_float()
+        && matches!(cc, FloatCC::Eq | FloatCC::Ne | FloatCC::Lt | FloatCC::Gt | FloatCC::Le | FloatCC::Ge)
+}
+
+fn wasm_supports_vreduce(op: BinaryOp, shape: VecShape) -> bool {
+    match op {
+        BinaryOp::Iadd => !shape.is_float(),
+        BinaryOp::Fadd => shape.is_float(),
+        _ => false,
+    }
+}
+
 /// Encoding of the NEON saturating add or subtract of whole registers with
 /// `bits`-wide lanes. "Three same": 0 Q U 01110 size 1 Rm opcode 1 Rn Rd.
 fn saturating_word(add: bool, signed: bool, bits: u32) -> u32 {
@@ -487,6 +551,152 @@ fn saturating_ops_compile_on_x86() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn wasm_simd_support_predicates() {
+    assert!(wasm_supports_vbinary(BinaryOp::Iadd, VecShape::I32x4));
+    assert!(wasm_supports_vbinary(BinaryOp::Imul, VecShape::I64x2));
+    assert!(!wasm_supports_vbinary(BinaryOp::Imul, VecShape::I8x16));
+    assert!(!wasm_supports_vbinary(BinaryOp::Ishl, VecShape::I32x4));
+    assert!(!wasm_supports_vbinary(BinaryOp::Sshr, VecShape::I64x2));
+    assert!(!wasm_supports_vbinary(BinaryOp::Ushr, VecShape::I32x4));
+    assert!(wasm_supports_vbinary(BinaryOp::Smin, VecShape::I32x4));
+    assert!(!wasm_supports_vbinary(BinaryOp::Umin, VecShape::I64x2));
+    assert!(wasm_supports_vbinary(BinaryOp::Swizzle, VecShape::I8x16));
+    assert!(!wasm_supports_vbinary(BinaryOp::Swizzle, VecShape::I32x4));
+    assert!(wasm_supports_vbinary(BinaryOp::Sqrdmulh, VecShape::I16x8));
+    assert!(!wasm_supports_vbinary(BinaryOp::Sqrdmulh, VecShape::I32x4));
+    assert!(wasm_supports_vbinary(BinaryOp::Fmin, VecShape::F64x2));
+
+    assert!(wasm_supports_vunary(UnaryOp::Bnot, VecShape::I64x2));
+    assert!(wasm_supports_vunary(UnaryOp::Ineg, VecShape::I64x2));
+    assert!(!wasm_supports_vunary(UnaryOp::Ineg, VecShape::F32x4));
+    assert!(wasm_supports_vunary(UnaryOp::Popcnt, VecShape::I8x16));
+    assert!(!wasm_supports_vunary(UnaryOp::Popcnt, VecShape::I32x4));
+    assert!(!wasm_supports_vunary(UnaryOp::Round, VecShape::F32x4));
+    assert!(wasm_supports_vunary(UnaryOp::Nearest, VecShape::F64x2));
+    assert!(wasm_supports_vunary(UnaryOp::SToF, VecShape::F32x4));
+    assert!(!wasm_supports_vunary(UnaryOp::UToF, VecShape::F64x2));
+    assert!(wasm_supports_vunary(UnaryOp::FToUSat, VecShape::I32x4));
+    assert!(!wasm_supports_vunary(UnaryOp::FToSSat, VecShape::I64x2));
+
+    assert!(wasm_supports_vicmp(IntCC::Ult, VecShape::I32x4));
+    assert!(wasm_supports_vicmp(IntCC::Slt, VecShape::I64x2));
+    assert!(!wasm_supports_vicmp(IntCC::Ult, VecShape::I64x2));
+    assert!(!wasm_supports_vicmp(IntCC::Eq, VecShape::F32x4));
+
+    assert!(wasm_supports_vfcmp(FloatCC::Lt, VecShape::F64x2));
+    assert!(!wasm_supports_vfcmp(FloatCC::Eq, VecShape::I32x4));
+
+    assert!(wasm_supports_vreduce(BinaryOp::Iadd, VecShape::I32x4));
+    assert!(wasm_supports_vreduce(BinaryOp::Fadd, VecShape::F64x2));
+    assert!(!wasm_supports_vreduce(BinaryOp::Smin, VecShape::I32x4));
+    assert!(!wasm_supports_vreduce(BinaryOp::Fmax, VecShape::F32x4));
+}
+
+#[cfg(all(test, feature = "backend"))]
+#[test]
+fn wasm_simd_ops_compile_and_reject_unsupported() {
+    use forge_ir::builder::{FunctionBuilder, SsaState};
+    use forge_ir::{Function, Linkage, Module, Signature};
+
+    let options = forge::CompileOptions {
+        triple: "wasm32-unknown-unknown".to_owned(),
+        opt_level: forge::OptLevel::O0,
+        verify: true,
+        ..Default::default()
+    };
+
+    let mut m = Module::new();
+    m.decls.ptr_32 = true;
+    m.decls.wasm_simd = true;
+    for shape in [VecShape::I8x16, VecShape::I16x8, VecShape::I32x4] {
+        for (add, signed) in [(false, false), (false, true), (true, false), (true, true)] {
+            let name = format!("sat_{}_{add}_{signed}", shape.name());
+            let sig = Signature::new(&[Type::V128; 2], &[Type::V128]);
+            let id = m.declare_func(&name, sig.clone(), Linkage::Export);
+            let mut f = Function::new_with_ptr(name, sig, true);
+            let mut ssa = SsaState::default();
+            let mut bcx = FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = bcx.create_block();
+            let [a, b] = [(); 2].map(|_| bcx.append_block_param(entry, Type::V128));
+            bcx.switch_to_block(entry);
+            bcx.seal_block(entry);
+            let v = saturating_ops(&mut bcx, shape, add, signed, a, b);
+            bcx.ret(&[v]);
+            bcx.finalize();
+            m.define_func(id, f);
+        }
+    }
+    {
+        let sig = Signature::new(&[Type::V128, Type::V128], &[Type::I32]);
+        let id = m.declare_func("supported_ops", sig.clone(), Linkage::Export);
+        let mut func = Function::new_with_ptr("supported_ops", sig, true);
+        let mut ssa = SsaState::default();
+        let mut bcx = FunctionBuilder::new(&mut func, &mut ssa);
+        let entry = bcx.create_block();
+        let a = bcx.append_block_param(entry, Type::V128);
+        let b = bcx.append_block_param(entry, Type::V128);
+        bcx.switch_to_block(entry);
+        bcx.seal_block(entry);
+        let mul = bcx.vbinary(BinaryOp::Imul, VecShape::I32x4, a, b);
+        let fmin = bcx.vbinary(BinaryOp::Fmin, VecShape::F32x4, a, b);
+        let fv = bcx.vunary(UnaryOp::SToF, VecShape::F32x4, mul);
+        let fv = bcx.vbinary(BinaryOp::Fadd, VecShape::F32x4, fv, fmin);
+        let iv = bcx.vunary(UnaryOp::FToSSat, VecShape::I32x4, fv);
+        let ic = bcx.vicmp(IntCC::Slt, VecShape::I64x2, a, b);
+        let fc = bcx.vfcmp(FloatCC::Lt, VecShape::F64x2, a, b);
+        let sel = bcx.vselect(ic, iv, fc);
+        let sum = bcx.vreduce(BinaryOp::Iadd, VecShape::I32x4, sel);
+        bcx.ret(&[sum]);
+        bcx.finalize();
+        m.define_func(id, func);
+    }
+    assert!(!forge::compile_module(m, &options).unwrap().is_empty());
+
+    let compile_one = |ret_ty: Type, build: &dyn Fn(&mut FunctionBuilder<'_>, Value, Value) -> Value| {
+        let mut m = Module::new();
+        m.decls.ptr_32 = true;
+        m.decls.wasm_simd = true;
+        let sig = Signature::new(&[Type::V128, Type::V128], &[ret_ty]);
+        let id = m.declare_func("bad", sig.clone(), Linkage::Export);
+        let mut f = Function::new_with_ptr("bad", sig, true);
+        let mut ssa = SsaState::default();
+        let mut bcx = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = bcx.create_block();
+        let a = bcx.append_block_param(entry, Type::V128);
+        let b = bcx.append_block_param(entry, Type::V128);
+        bcx.switch_to_block(entry);
+        bcx.seal_block(entry);
+        let v = build(&mut bcx, a, b);
+        bcx.ret(&[v]);
+        bcx.finalize();
+        m.define_func(id, f);
+        forge::compile_module(m, &options)
+    };
+
+    assert!(!wasm_supports_vreduce(BinaryOp::Smin, VecShape::I32x4));
+    assert!(compile_one(Type::I32, &|bcx, a, _| bcx.vreduce(BinaryOp::Smin, VecShape::I32x4, a)).unwrap_err().to_string().contains("unsupported"));
+
+    assert!(!wasm_supports_vbinary(BinaryOp::Ishl, VecShape::I32x4));
+    assert!(compile_one(Type::V128, &|bcx, a, b| bcx.vbinary(BinaryOp::Ishl, VecShape::I32x4, a, b)).unwrap_err().to_string().contains("unsupported"));
+
+    assert!(!wasm_supports_vbinary(BinaryOp::Imul, VecShape::I8x16));
+    assert!(compile_one(Type::V128, &|bcx, a, b| bcx.vbinary(BinaryOp::Imul, VecShape::I8x16, a, b)).unwrap_err().to_string().contains("unsupported"));
+
+    assert!(!wasm_supports_vunary(UnaryOp::Round, VecShape::F32x4));
+    assert!(compile_one(Type::V128, &|bcx, a, _| bcx.vunary(UnaryOp::Round, VecShape::F32x4, a)).unwrap_err().to_string().contains("unsupported"));
+
+    assert!(!wasm_supports_vunary(UnaryOp::SToF, VecShape::F64x2));
+    assert!(compile_one(Type::V128, &|bcx, a, _| bcx.vunary(UnaryOp::SToF, VecShape::F64x2, a)).unwrap_err().to_string().contains("unsupported"));
+
+    assert!(!wasm_supports_vunary(UnaryOp::FToSSat, VecShape::I64x2));
+    assert!(compile_one(Type::V128, &|bcx, a, _| bcx.vunary(UnaryOp::FToSSat, VecShape::I64x2, a)).unwrap_err().to_string().contains("unsupported"));
+
+    assert!(!wasm_supports_vicmp(IntCC::Ult, VecShape::I64x2));
+    assert!(compile_one(Type::V128, &|bcx, a, b| bcx.vicmp(IntCC::Ult, VecShape::I64x2, a, b)).unwrap_err().to_string().contains("unsupported"));
+}
+
 /// Wide operations are legal inside an AVX2 function or when the
 /// compilation explicitly targets AVX2. The default executable stays portable.
 fn win_avx2(fx: &FunctionCx<'_, '_, '_>) -> bool {
@@ -534,42 +744,48 @@ fn try_wide_vector_intrinsic<'tcx>(
             if rk != k || rt.count != vt.count || rt.shape.lane_bits() != vt.shape.lane_bits() || rt.shape.is_float() {
                 return false;
             }
-            let (x, y) = (op(fx, 0), op(fx, 1));
-            if n == "simd_eq" && !vt.shape.is_float() && k == 2 && win_avx2(fx) {
-                let name = format!("__forge_x86_avx2_eq{}", vt.shape.lane_bits());
-                avx2_binary(fx, &name, x, y, ret);
-                return true;
+            if vt.shape.is_float() {
+                let cc = match n {
+                    "simd_eq" => FloatCC::Eq,
+                    "simd_ne" => FloatCC::Ne,
+                    "simd_lt" => FloatCC::Lt,
+                    "simd_le" => FloatCC::Le,
+                    "simd_gt" => FloatCC::Gt,
+                    _ => FloatCC::Ge,
+                };
+                if is_wasm32(fx) && !wasm_supports_vfcmp(cc, vt.shape) {
+                    return false;
+                }
+                let (x, y) = (op(fx, 0), op(fx, 1));
+                let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
+                let m: Vec<Value> = (0..k as usize).map(|h| fx.bcx.vfcmp(cc, vt.shape, a[h], b[h])).collect();
+                store_chunks(fx, ret, &m);
+            } else {
+                let cc = match (n, vt.signed) {
+                    ("simd_eq", _) => IntCC::Eq,
+                    ("simd_ne", _) => IntCC::Ne,
+                    ("simd_lt", true) => IntCC::Slt,
+                    ("simd_lt", false) => IntCC::Ult,
+                    ("simd_le", true) => IntCC::Sle,
+                    ("simd_le", false) => IntCC::Ule,
+                    ("simd_gt", true) => IntCC::Sgt,
+                    ("simd_gt", false) => IntCC::Ugt,
+                    (_, true) => IntCC::Sge,
+                    (_, false) => IntCC::Uge,
+                };
+                if is_wasm32(fx) && !wasm_supports_vicmp(cc, vt.shape) {
+                    return false;
+                }
+                let (x, y) = (op(fx, 0), op(fx, 1));
+                if n == "simd_eq" && k == 2 && win_avx2(fx) {
+                    let name = format!("__forge_x86_avx2_eq{}", vt.shape.lane_bits());
+                    avx2_binary(fx, &name, x, y, ret);
+                    return true;
+                }
+                let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
+                let m: Vec<Value> = (0..k as usize).map(|h| fx.bcx.vicmp(cc, vt.shape, a[h], b[h])).collect();
+                store_chunks(fx, ret, &m);
             }
-            let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
-            let mut m = Vec::with_capacity(k as usize);
-            for h in 0..k as usize {
-                m.push(if vt.shape.is_float() {
-                    let cc = match n {
-                        "simd_eq" => FloatCC::Eq,
-                        "simd_ne" => FloatCC::Ne,
-                        "simd_lt" => FloatCC::Lt,
-                        "simd_le" => FloatCC::Le,
-                        "simd_gt" => FloatCC::Gt,
-                        _ => FloatCC::Ge,
-                    };
-                    fx.bcx.vfcmp(cc, vt.shape, a[h], b[h])
-                } else {
-                    let cc = match (n, vt.signed) {
-                        ("simd_eq", _) => IntCC::Eq,
-                        ("simd_ne", _) => IntCC::Ne,
-                        ("simd_lt", true) => IntCC::Slt,
-                        ("simd_lt", false) => IntCC::Ult,
-                        ("simd_le", true) => IntCC::Sle,
-                        ("simd_le", false) => IntCC::Ule,
-                        ("simd_gt", true) => IntCC::Sgt,
-                        ("simd_gt", false) => IntCC::Ugt,
-                        (_, true) => IntCC::Sge,
-                        (_, false) => IntCC::Uge,
-                    };
-                    fx.bcx.vicmp(cc, vt.shape, a[h], b[h])
-                });
-            }
-            store_chunks(fx, ret, &m);
         }
         "simd_add" | "simd_sub" | "simd_and" | "simd_or" | "simd_xor" | "simd_shl" | "simd_shr" => {
             let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
@@ -589,6 +805,9 @@ fn try_wide_vector_intrinsic<'tcx>(
                 ("simd_shr", false) => BinaryOp::Ushr,
                 _ => return false,
             };
+            if is_wasm32(fx) && !wasm_supports_vbinary(bop, vt.shape) {
+                return false;
+            }
             let (x, y) = (op(fx, 0), op(fx, 1));
             if k == 2 && !vt.shape.is_float() && win_avx2(fx) {
                 let code = match n {
@@ -726,7 +945,7 @@ fn try_vector_intrinsic<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
     ret: CPlace<'tcx>,
 ) -> bool {
-    if !vector_simd_enabled() {
+    if !vector_simd_enabled() || !wasm_simd_enabled(fx) {
         return false;
     }
     if args.is_empty() {
@@ -751,8 +970,6 @@ fn try_vector_intrinsic<'tcx>(
             if rt.count != vt.count || rt.shape.lane_bits() != vt.shape.lane_bits() || rt.shape.is_float() {
                 return false;
             }
-            let (x, y) = (op(fx, 0), op(fx, 1));
-            let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
             let m = if vt.shape.is_float() {
                 let cc = match n {
                     "simd_eq" => FloatCC::Eq,
@@ -762,6 +979,11 @@ fn try_vector_intrinsic<'tcx>(
                     "simd_gt" => FloatCC::Gt,
                     _ => FloatCC::Ge,
                 };
+                if is_wasm32(fx) && !wasm_supports_vfcmp(cc, vt.shape) {
+                    return false;
+                }
+                let (x, y) = (op(fx, 0), op(fx, 1));
+                let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
                 fx.bcx.vfcmp(cc, vt.shape, a, b)
             } else {
                 let cc = match (n, vt.signed) {
@@ -776,6 +998,11 @@ fn try_vector_intrinsic<'tcx>(
                     (_, true) => IntCC::Sge,
                     (_, false) => IntCC::Uge,
                 };
+                if is_wasm32(fx) && !wasm_supports_vicmp(cc, vt.shape) {
+                    return false;
+                }
+                let (x, y) = (op(fx, 0), op(fx, 1));
+                let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
                 fx.bcx.vicmp(cc, vt.shape, a, b)
             };
             store_v(fx, ret, m, rt);
@@ -852,6 +1079,9 @@ fn try_vector_intrinsic<'tcx>(
                     _ => return false,
                 }
             };
+            if is_wasm32(fx) && !wasm_supports_vbinary(bop, vt.shape) {
+                return false;
+            }
             let (x, y) = (op(fx, 0), op(fx, 1));
             let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
             let v = fx.bcx.vbinary(bop, vt.shape, a, b);
@@ -873,6 +1103,9 @@ fn try_vector_intrinsic<'tcx>(
                 ("simd_ctpop", false) if vt.shape == VecShape::I8x16 => UnaryOp::Popcnt,
                 _ => return false,
             };
+            if is_wasm32(fx) && !wasm_supports_vunary(uop, vt.shape) {
+                return false;
+            }
             let x = op(fx, 0);
             let a = load_v(fx, x, vt);
             let v = fx.bcx.vunary(uop, vt.shape, a);
@@ -911,6 +1144,9 @@ fn try_vector_intrinsic<'tcx>(
                 // Integer widening to double-width lanes (`uxtl` / `sxtl`):
                 // interleave the lanes with zeros, or with themselves and
                 // shift the copy out arithmetically.
+                if vt.signed && is_wasm32(fx) && !wasm_supports_vbinary(BinaryOp::Sshr, rt.shape) {
+                    return false;
+                }
                 let lb = (vt.shape.lane_bits() / 8) as u8;
                 let mut idx = [0u8; 16];
                 for i in 0..16u8 {
@@ -945,6 +1181,12 @@ fn try_vector_intrinsic<'tcx>(
                     Some(if rt.signed { UnaryOp::FToSSat } else { UnaryOp::FToUSat })
                 }
             };
+            if let Some(u) = conv
+                && is_wasm32(fx)
+                && !wasm_supports_vunary(u, rt.shape)
+            {
+                return false;
+            }
             let x = op(fx, 0);
             let a = load_v(fx, x, vt);
             let v = match conv {
@@ -1049,6 +1291,9 @@ fn try_vector_intrinsic<'tcx>(
                 "simd_reduce_all" if !float => (BinaryOp::Umin, vt.shape),
                 _ => return false,
             };
+            if is_wasm32(fx) && !wasm_supports_vreduce(rop, shape) {
+                return false;
+            }
             let x = op(fx, 0);
             let a = load_v(fx, x, vt);
             let mut r = fx.bcx.vreduce(rop, shape, a);
