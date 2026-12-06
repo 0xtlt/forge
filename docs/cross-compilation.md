@@ -64,7 +64,7 @@ On a Linux host, these are native targets and need nothing else. x86-64 code nee
 
 Set `FORGE_EXPERIMENTAL_WINDOWS=1` for both x64 targets.
 
-- **`x86_64-pc-windows-msvc`**: when you cross-link from macOS or Linux without an explicit `-Clinker`, `forge` passes `-Clinker=rust-lld` (`lld-link` flavor). Linking still needs the Windows SDK's import libraries, as any cross-link to MSVC does. Build with `panic = "abort"`. MSVC-style unwinding (`__CxxFrameHandler3` funclets) is not implemented yet, so unwinding units stay on LLVM (with `--unwind`, the backend refuses them and `forge` falls back to LLVM).
+- **`x86_64-pc-windows-msvc`**: when you cross-link from macOS or Linux without an explicit `-Clinker`, `forge` passes `-Clinker=rust-lld` (`lld-link` flavor). Linking still needs the Windows SDK's import libraries, as any cross-link to MSVC does. Build with `panic = "abort"`, or pass `--unwind`: MSVC-style unwinding (`__CxxFrameHandler3` funclets) is experimental, so unwinding units stay on LLVM unless you pass `--unwind`.
 - **`x86_64-pc-windows-gnu`**: needs MinGW-w64. `panic=unwind` works (SEH with the MinGW personality). This target can also **host** Forge: `forge.exe` and `rustc_codegen_forge.dll` run on Windows x64.
 
 Windows host setup, packaging and test scripts are in [Engineering notes → Windows x64 GNU](engineering-notes.md#windows-x64-gnu).

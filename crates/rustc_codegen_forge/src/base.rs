@@ -76,6 +76,10 @@ pub(crate) struct ModuleCx<'tcx> {
     /// cleanup blocks. With `panic=abort` no call unwinds and cleanup
     /// blocks are dead.
     pub unwind: bool,
+    /// Unwinding goes through MSVC C++ EH funclets (`x86_64-pc-windows-msvc`,
+    /// in the backend): as rustc does there, a terminate pad
+    /// catches everything, and a call in cleanup code needs none.
+    pub msvc_eh: bool,
     /// Assembly for the system assembler: `global_asm!` (no name) and the
     /// wrappers of out-of-line `asm!` blocks (by symbol name).
     pub asm: Vec<(String, String)>,
@@ -92,11 +96,13 @@ impl<'tcx> ModuleCx<'tcx> {
             None
         };
         // Landing pads need the LSDA and personality in the object's unwind
-        // tables: written for Mach-O, ELF and MinGW x64. Elsewhere panics keep the
-        // old behaviour (no cleanup code: build with `-Cpanic=abort`).
+        // tables (Mach-O, ELF and MinGW x64), or MSVC C++ EH funclets (MSVC
+        // x64). Elsewhere panics keep the old behaviour (no cleanup code:
+        // build with `-Cpanic=abort`).
+        let msvc = tcx.sess.target.llvm_target == "x86_64-pc-windows-msvc";
         let unwind = tcx.sess.panic_strategy().unwinds()
             && (tcx.sess.target.llvm_target.contains("apple") || tcx.sess.target.llvm_target.contains("linux")
-                || tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu")
+                || tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" || msvc)
             && matches!(tcx.sess.target.arch, rustc_target::spec::Arch::AArch64 | rustc_target::spec::Arch::X86_64)
             && !crate::env_flag("FORGE_NO_UNWIND");
         let explicit_fp16 = if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
@@ -138,6 +144,7 @@ impl<'tcx> ModuleCx<'tcx> {
         ModuleCx {
             tcx,
             unwind,
+            msvc_eh: unwind && msvc,
             asm: Vec::new(),
             asm_syms: Vec::new(),
             module,
@@ -1172,6 +1179,25 @@ fn unwind_block<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, action: UnwindAction, s
     Some(pad)
 }
 
+/// The type descriptor that the `catch (rust_panic&)` handler of
+/// `catch_unwind` names on MSVC ([`forge_ir::unwind::MSVC_CATCH_TYPEINFO`]):
+/// std's `TypeDescriptor` for panics (`panic_unwind/src/seh.rs`), which
+/// `__CxxFrameHandler3` matches by name. One copy per link, as rustc's
+/// `__rust_panic_type_info`.
+pub(crate) fn define_msvc_catch_typeinfo(mcx: &mut ModuleCx<'_>) {
+    use forge_ir::{DataKind, DataReloc, Linkage, Symbol};
+    let name = forge_ir::unwind::MSVC_CATCH_TYPEINFO;
+    if mcx.module.decls.data_by_name(name).is_some_and(|d| mcx.module.decls.data(d).linkage == Linkage::Weak) {
+        return;
+    }
+    let vtable = mcx.module.declare_data("??_7type_info@@6B@", Linkage::Import, DataKind::ReadOnly);
+    let id = mcx.module.declare_data(name, Linkage::Weak, DataKind::ReadOnly);
+    let d = &mut mcx.module.decls.datas[id.index()];
+    d.align = 8;
+    d.bytes = [&[0u8; 16][..], b"rust_panic\0"].concat();
+    d.relocs = vec![DataReloc { offset: 0, target: Symbol::Data(vtable), addend: 0 }];
+}
+
 /// Ends the current block after a call that may unwind to the current
 /// unwind destination; the code that follows runs when the call returns.
 pub(crate) fn invoke_after_call(fx: &mut FunctionCx<'_, '_, '_>, can_unwind: bool) {
@@ -1179,7 +1205,10 @@ pub(crate) fn invoke_after_call(fx: &mut FunctionCx<'_, '_, '_>, can_unwind: boo
         && can_unwind
     {
         let cont = fx.bcx.create_block();
-        fx.bcx.invoke(cont, pad, false);
+        // On MSVC a terminate pad is `catch (...)`, as rustc makes it: the
+        // CRT would otherwise terminate without it when nothing catches.
+        let catch = fx.mcx.msvc_eh && fx.terminate_pads.iter().any(|&(_, b)| b == pad);
+        fx.bcx.invoke(cont, pad, catch);
         fx.bcx.switch_to_block(cont);
         fx.bcx.seal_block(cont);
     }
@@ -1189,6 +1218,15 @@ fn codegen_terminator<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb: BasicBlock, b
     let source_info = bb_data.terminator().source_info;
     let _ = bb;
     fx.unwind_dest = match &bb_data.terminator().kind {
+        // On MSVC an exception that leaves cleanup code terminates in the
+        // CRT: a call there that must not unwind needs no terminate pad.
+        TerminatorKind::Call { unwind: UnwindAction::Terminate(_), .. }
+        | TerminatorKind::Drop { unwind: UnwindAction::Terminate(_), .. }
+        | TerminatorKind::Assert { unwind: UnwindAction::Terminate(_), .. }
+            if fx.mcx.msvc_eh && bb_data.is_cleanup =>
+        {
+            None
+        }
         TerminatorKind::Call { unwind, .. } | TerminatorKind::Drop { unwind, .. } | TerminatorKind::Assert { unwind, .. } => {
             unwind_block(fx, *unwind, source_info.span)
         }
