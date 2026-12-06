@@ -1765,10 +1765,7 @@ fn mentioned_files<'a>(value: &'a str, cwd: &'a Path) -> impl Iterator<Item = Pa
 }
 
 fn unquote(arg: &str) -> &str {
-    arg.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| arg.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .unwrap_or(arg)
+    arg.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(arg)
 }
 
 fn msvc_definition_file(arg: &str) -> Option<&str> {
@@ -2143,10 +2140,10 @@ pub fn level1_key(
                     return;
                 }
                 let mut handle_token = |piece: &str| {
-                    let piece = unquote(piece);
                     match linker_next.take() {
                         Some(LinkerNext::SearchDir) => {
-                            if !piece.is_empty() && !hash_search_dir(&mut h, &Path::new(cwd).join(piece), paths, inv, memo.as_deref()) {
+                            let dir = unquote(piece);
+                            if !dir.is_empty() && !hash_search_dir(&mut h, &Path::new(cwd).join(dir), paths, inv, memo.as_deref()) {
                                 hash_inputs(&mut h, None);
                             }
                             return;
@@ -2175,7 +2172,6 @@ pub fn level1_key(
                         }
                     }
                 };
-                let arg = unquote(arg);
                 if let Some(wl) = arg.strip_prefix("-Wl,") {
                     for piece in wl.split(',') {
                         handle_token(piece);
@@ -2188,7 +2184,7 @@ pub fn level1_key(
             match (*flag, option) {
                 ("-C" | "--codegen", "link-arg" | "link_arg") | ("-Z", "pre-link-arg" | "pre_link_arg") => hash_argument(arg, true),
                 ("-C" | "--codegen", "link-args" | "link_args") | ("-Z", "pre-link-args" | "pre_link_args") => {
-                    for arg in unquote(arg).split_whitespace() {
+                    for arg in arg.split_whitespace() {
                         hash_argument(arg, true);
                     }
                 }
@@ -6998,6 +6994,25 @@ mod tests {
             let (_, _, reason) = level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true);
             assert!(reason.is_none(), "{dyld:?}");
         }
+    }
+
+    #[test]
+    fn link_args_keeps_literal_single_quotes_around_multiple_inputs() {
+        let f = Fixture::new("link-args-quotes");
+        let base = args(&f.cmdline());
+        let one = f.dir.join("'one.o'");
+        let two = f.dir.join("'two.o'");
+        fs::write(&one, b"one-a").unwrap();
+        fs::write(&two, b"two-a").unwrap();
+        let argv: Vec<&str> = base.iter().map(String::as_str).chain(["-C", "link-args='one.o' 'two.o'"]).collect();
+        let inv = Invocation::parse(argv).unwrap();
+        let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true).0;
+        let first = key();
+        fs::write(&one, b"one-b").unwrap();
+        let second = key();
+        assert_ne!(second, first);
+        fs::write(&two, b"two-b").unwrap();
+        assert_ne!(key(), second);
     }
 
     #[test]
