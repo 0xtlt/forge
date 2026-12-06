@@ -1294,7 +1294,7 @@ impl ConfigPlace {
 }
 
 /// As in cargo, `config` hides `config.toml`.
-fn config_file(dir: &Path) -> PathBuf {
+pub(crate) fn config_file(dir: &Path) -> PathBuf {
     let legacy = dir.join("config");
     if legacy.exists() { legacy } else { dir.join("config.toml") }
 }

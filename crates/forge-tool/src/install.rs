@@ -366,11 +366,24 @@ impl Plan {
         if let Some(r) = std::env::var_os("CARGO_INSTALL_ROOT").filter(|r| !r.is_empty()) {
             return Some(cwd.join(r));
         }
-        // `install.root` in a configuration file: let cargo resolve it.
-        if front::cargo_config_mentions(&["[install]", "install.root"]) {
-            return None;
+        let cargo_home = std::env::var_os("CARGO_HOME").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| std::env::home_dir().map(|p| p.join(".cargo")))?;
+        let package = cwd.join(&self.path);
+        let dirs = package.ancestors().chain(cwd.ancestors().take_while(|d| !package.starts_with(d)))
+            .map(|d| d.join(".cargo")).chain(std::iter::once(cargo_home.clone()));
+        for dir in dirs {
+            let text = match fs::read_to_string(front::config_file(&dir)) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            // Let Cargo resolve the setting relative to the file defining it,
+            // including settings inherited through a configuration include.
+            let doc = toml_edit::Document::parse(text).ok()?;
+            if doc.contains_key("install") || doc.contains_key("include") {
+                return None;
+            }
         }
-        std::env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cargo")))
+        Some(cargo_home)
     }
 }
 
