@@ -195,7 +195,159 @@ mod x86 {
         assert_eq!((x_sum, x_called), (5.75, 7.25));
         assert_eq!(naked_inc(black_box(41)), 42);
         assert_eq!(naked_inc_att(black_box(40)), 42);
-        println!("{sum:016x} {r:?} {m:016x} {b_rax} {b_rdx} {b_hi:?} {x_sum} {x_called}");
+        if hw_has_avx2() {
+            let avx = unsafe { run_avx2_ymm() };
+            println!("{sum:016x} {r:?} {m:016x} {b_rax} {b_rdx} {b_hi:?} {x_sum} {x_called} {avx:?}");
+        } else {
+            println!("{sum:016x} {r:?} {m:016x} {b_rax} {b_rdx} {b_hi:?} {x_sum} {x_called}");
+        }
+    }
+
+    fn hw_has_avx2() -> bool {
+        let (ecx1, ebx7, xcr0): (u32, u32, u32);
+        unsafe {
+            asm!(
+                "push rbx",
+                "mov eax, 1",
+                "cpuid",
+                "mov {ecx1:e}, ecx",
+                "mov eax, 7",
+                "xor ecx, ecx",
+                "cpuid",
+                "mov {ebx7:e}, ebx",
+                "pop rbx",
+                ecx1 = lateout(reg) ecx1,
+                ebx7 = lateout(reg) ebx7,
+                out("eax") _,
+                out("ecx") _,
+                out("edx") _,
+                options(nomem),
+            );
+        }
+        // OSXSAVE (ECX bit 27), AVX (ECX bit 28), and AVX2 (leaf 7 EBX bit 5).
+        if (ecx1 & (1 << 27)) == 0 || (ecx1 & (1 << 28)) == 0 || (ebx7 & (1 << 5)) == 0 {
+            return false;
+        }
+        unsafe {
+            asm!(
+                "xgetbv",
+                in("ecx") 0u32,
+                lateout("eax") xcr0,
+                lateout("edx") _,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        (xcr0 & 0b110) == 0b110
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn ymm_add256(a: [i32; 8], b: [i32; 8]) -> [i32; 8] {
+        use std::{arch::x86_64::__m256i, mem::transmute};
+        unsafe {
+            let mut x: __m256i = transmute(a);
+            let y: __m256i = transmute(b);
+            asm!("vpaddd {x}, {x}, {y}", x = inout(ymm_reg) x, y = in(ymm_reg) y, options(pure, nomem, nostack));
+            transmute(x)
+        }
+    }
+    #[inline(never)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn ymm_att_sub256(a: [i32; 8], b: [i32; 8]) -> [i32; 8] {
+        use std::{arch::x86_64::__m256i, mem::transmute};
+        unsafe {
+            let x: __m256i = transmute(a);
+            let y: __m256i = transmute(b);
+            let r: __m256i;
+            asm!("vpsubd {y}, {x}, {r}", x = in(ymm_reg) x, y = in(ymm_reg) y, r = lateout(ymm_reg) r, options(att_syntax, pure, nomem, nostack));
+            transmute(r)
+        }
+    }
+    #[inline(never)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn ymm_scalar_and_explicit(a: f64, b: f64, v: [f32; 8]) -> (f64, [f32; 8]) {
+        use std::{arch::x86_64::__m256, mem::transmute};
+        let mut x = a;
+        unsafe {
+            asm!("vaddsd {x:x}, {x:x}, {y:x}", x = inout(ymm_reg) x, y = in(ymm_reg) b, options(pure, nomem, nostack));
+            let va: __m256 = transmute(v);
+            let vr: __m256;
+            asm!("vmulps ymm4, ymm3, ymm3", in("ymm3") va, lateout("ymm4") vr, options(pure, nomem, nostack));
+            (x, transmute(vr))
+        }
+    }
+    #[inline(never)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn ymm_clobber_abi_and_128(a: [i32; 8], b: [i32; 8], c: [i32; 4]) -> ([i32; 8], [i32; 4]) {
+        use std::{arch::x86_64::{__m128i, __m256i}, mem::transmute};
+        unsafe {
+            let va: __m256i = transmute(a);
+            let vb: __m256i = transmute(b);
+            let vr: __m256i;
+            asm!("vpaddd ymm0, {a}, {b}", a = in(ymm_reg) va, b = in(ymm_reg) vb, out("ymm0") vr, clobber_abi("C"));
+            let x128: __m128i = transmute(c);
+            let r128: __m128i;
+            asm!("vpaddd {r:x}, {x:x}, {x:x}", x = in(ymm_reg) x128, r = lateout(ymm_reg) r128, options(pure, nomem, nostack));
+            (transmute(vr), transmute(r128))
+        }
+    }
+    #[inline(never)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn ymm_pressure_and_mixed(v: [[i32; 8]; 16], p: &[i32; 16], k: u64) -> ([i32; 8], [i32; 8], u64, usize) {
+        use std::{arch::x86_64::__m256i, mem::transmute};
+        unsafe {
+            let m: [__m256i; 16] = transmute(v);
+            let (mut a0, mut a1, mut a2, mut a3) = (m[0], m[1], m[2], m[3]);
+            let (mut a4, mut a5, mut a6, mut a7) = (m[4], m[5], m[6], m[7]);
+            asm!(
+                "vpaddd {a0}, {a0}, {b0}", "vpaddd {a1}, {a1}, {b1}", "vpaddd {a2}, {a2}, {b2}", "vpaddd {a3}, {a3}, {b3}",
+                "vpaddd {a4}, {a4}, {b4}", "vpaddd {a5}, {a5}, {b5}", "vpaddd {a6}, {a6}, {b6}", "vpaddd {a7}, {a7}, {b7}",
+                "vpaddd {a0}, {a0}, {a1}", "vpaddd {a2}, {a2}, {a3}", "vpaddd {a4}, {a4}, {a5}", "vpaddd {a6}, {a6}, {a7}",
+                "vpaddd {a0}, {a0}, {a2}", "vpaddd {a4}, {a4}, {a6}", "vpaddd {a0}, {a0}, {a4}",
+                a0 = inout(ymm_reg) a0, a1 = inout(ymm_reg) a1, a2 = inout(ymm_reg) a2, a3 = inout(ymm_reg) a3,
+                a4 = inout(ymm_reg) a4, a5 = inout(ymm_reg) a5, a6 = inout(ymm_reg) a6, a7 = inout(ymm_reg) a7,
+                b0 = in(ymm_reg) m[8], b1 = in(ymm_reg) m[9], b2 = in(ymm_reg) m[10], b3 = in(ymm_reg) m[11],
+                b4 = in(ymm_reg) m[12], b5 = in(ymm_reg) m[13], b6 = in(ymm_reg) m[14], b7 = in(ymm_reg) m[15],
+                options(pure, nomem, nostack),
+            );
+            let _ = (a1, a2, a3, a4, a5, a6, a7);
+            let loaded: __m256i;
+            let n2: u64;
+            let pend: *const i32;
+            asm!(
+                "vmovdqu {v}, [rdi + 32]",
+                "add rdi, 4",
+                "mov r13, {k}",
+                "lea {n2}, [r13 + 1]",
+                v = out(ymm_reg) loaded,
+                inout("rdi") p.as_ptr() => pend,
+                k = in(reg) k,
+                n2 = out(reg) n2,
+                out("r13") _,
+                options(readonly, nostack),
+            );
+            (transmute(a0), transmute(loaded), n2, pend as usize - p.as_ptr() as usize)
+        }
+    }
+    #[target_feature(enable = "avx2")]
+    unsafe fn run_avx2_ymm() -> ([i32; 8], [i32; 8], f64, [f32; 8], [i32; 8], [i32; 4], [i32; 8], [i32; 8], u64, usize) {
+        let a = black_box([1, 2, 3, 4, 5, 6, 7, 8]);
+        let b = black_box([10, 20, 30, 40, 50, 60, 70, 80]);
+        let add = unsafe { ymm_add256(a, b) };
+        let sub = unsafe { ymm_att_sub256(a, b) };
+        let (sc, sq) = unsafe { ymm_scalar_and_explicit(black_box(1.25), black_box(2.5), black_box([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])) };
+        let (ca, x128) = unsafe { ymm_clobber_abi_and_128(a, b, black_box([1, -2, 3, 100])) };
+        let m: [[i32; 8]; 16] = black_box(std::array::from_fn(|i| std::array::from_fn(|j| (i * 8 + j) as i32)));
+        let arr: [i32; 16] = black_box(std::array::from_fn(|i| i as i32 * 3));
+        let (pr, ld, n2, off) = unsafe { ymm_pressure_and_mixed(m, &arr, black_box(41)) };
+        assert_eq!(add, [11, 22, 33, 44, 55, 66, 77, 88]);
+        assert_eq!(sub, [-9, -18, -27, -36, -45, -54, -63, -72]);
+        assert_eq!(sc, 3.75);
+        assert_eq!(sq, [1.0, 4.0, 9.0, 16.0, 25.0, 36.0, 49.0, 64.0]);
+        assert_eq!(ca, add);
+        assert_eq!(x128, [2, -4, 6, 200]);
+        assert_eq!((n2, off), (42, 4));
+        (add, sub, sc, sq, ca, x128, pr, ld, n2, off)
     }
 }
 fn main() {

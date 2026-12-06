@@ -139,7 +139,7 @@ enum Clobber {
     /// Upper vector register `16..31`: volatile on SysV & Win64 (not tracked in `ops`),
     /// but still occupies bit `n` in the vector `used` masks during allocation.
     UpperVec(u32),
-    /// Non-aliasing volatile register (`st(0..7)`, `mm0..7`, `k0..7`, `tmm0..7`).
+    /// Volatile register not tracked by Forge's x86-64 allocator (`st(0..7)`, `mm0..7`, `k0..7`, `tmm0..7`).
     Ignored,
 }
 /// Resolve an explicit register name for a clobber (`Out { place: None }`).
@@ -210,13 +210,14 @@ fn allocate_pending(
     mut early_used: [u32; 2],
     mut late_used: [u32; 2],
 ) -> bool {
-    // Allocate operands live across both phases (and narrower classes) first so
-    // single-phase inputs/lateouts can reuse non-overlapping registers.
-    pending.sort_by_key(|p| (!(p.early && p.late), !p.abcd, p.kind == RegKind::Vec(VecWidth::Zmm)));
+    // Allocate narrower classes first (so 16-register ymm_reg/xmm_reg operands don't starve
+    // behind 32-register zmm_reg operands), then operands live across both phases.
+    pending.sort_by_key(|p| (p.kind == RegKind::Vec(VecWidth::Zmm), !(p.early && p.late), !p.abcd));
     for p in pending {
         let pool: Vec<u32> = match p.kind {
             RegKind::Vec(VecWidth::Zmm) => (0..32).collect(),
-            RegKind::Vec(VecWidth::Xmm | VecWidth::Ymm) => (0..16).collect(),
+            RegKind::Vec(VecWidth::Ymm) => (0..16).collect(),
+            RegKind::Vec(VecWidth::Xmm) => (0..15).collect(),
             RegKind::Gpr { .. } => POOL.into_iter().filter(|n| !p.abcd || *n < 4).collect(),
         };
         let v = matches!(p.kind, RegKind::Vec(_)) as usize;
@@ -238,31 +239,31 @@ fn allocate_pending(
     true
 }
 
-/// Byte offsets of each operand's slot in the wrapper's buffer, plus total buffer size and alignment.
+/// Byte offsets of each operand's slot in the wrapper's buffer, plus total buffer size.
 /// Operands that are neither inputs nor outputs (clobbers, consts, syms) take 0 bytes.
-fn buffer_layout(ops: &[Op], inputs: &[bool], outputs: &[bool]) -> (Vec<usize>, usize, usize) {
+/// The wrapper uses unaligned moves (`movdqu`/`vmovdqu`/`vmovdqu64`), so 16-byte buffer
+/// alignment is sufficient and avoids over-aligned frame realignment in callers.
+fn buffer_layout(ops: &[Op], inputs: &[bool], outputs: &[bool]) -> (Vec<usize>, usize) {
     let mut offs = vec![0usize; ops.len()];
     let mut size = 0usize;
-    let mut align = 16usize;
     for (i, op) in ops.iter().enumerate() {
         let Op::Reg(r) = op else { continue };
         if !inputs[i] && !outputs[i] {
             continue;
         }
         let slot = r.slot_bytes();
-        align = align.max(slot);
         size = size.next_multiple_of(slot);
         offs[i] = size;
         size += slot;
     }
-    (offs, size.max(16), align)
+    (offs, size.max(16))
 }
 
 /// Render the wrapper independently of rustc so register preservation and
 /// input/output staging can be tested directly.
 fn wrapper(body: &str, ops: &[Op], inputs: &[bool], outputs: &[bool], att: bool, win64: bool) -> String {
     let buffer = if win64 { "rcx" } else { "rdi" };
-    let (buf_offs, _, _) = buffer_layout(ops, inputs, outputs);
+    let (buf_offs, _) = buffer_layout(ops, inputs, outputs);
     let any_wide_vec = ops.iter().any(|o| matches!(o, Op::Reg(r) if r.is_wide_vector()));
     let preserved: &[u32] = if win64 { &[3, 6, 7, 12, 13, 14, 15] } else { &[3, 12, 13, 14, 15] };
     let saved: Vec<u32> = preserved.iter().copied()
@@ -636,8 +637,8 @@ pub(crate) fn codegen<'tcx>(
         Scalar(Type),
         WideVec,
     }
-    let (buf_offs, buf_size, buf_align) = buffer_layout(&ops, &inputs, &outputs);
-    let buf = fx.create_stack_slot(buf_size as u32, buf_align as u32);
+    let (buf_offs, buf_size) = buffer_layout(&ops, &inputs, &outputs);
+    let buf = fx.create_stack_slot(buf_size as u32, 16);
     let mut outs = Vec::new();
     for (i, op) in operands.iter().enumerate() {
         let Op::Reg(r) = ops[i] else { continue };
@@ -668,7 +669,7 @@ pub(crate) fn codegen<'tcx>(
                         return false;
                     }
                     let (src_ptr, _) = v.force_stack(fx);
-                    fx.emit_memcpy(slot, src_ptr, bytes, layout.align.bytes().min(buf_align as u64));
+                    fx.emit_memcpy(slot, src_ptr, bytes, layout.align.bytes().min(16));
                     if bytes < width_bytes {
                         let z = zero(fx, Type::V128);
                         let mut off = bytes;
@@ -932,16 +933,15 @@ mod tests {
             ("x86_64-pc-windows-msvc", coff_wrapper("__forge_test_zmm", &w_win, true)),
         ];
         if std::process::Command::new("clang").arg("--version").output().is_ok_and(|o| o.status.success()) {
-            let dir = std::env::temp_dir().join(format!("forge-zmm-unit-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = super::inline::TempDir::new().expect("create private temp dir");
             for (triple, asm_src) in targets {
-                let s = dir.join(format!("{triple}.s"));
-                let o = dir.join(format!("{triple}.o"));
+                let s = dir.path().join(format!("{triple}.s"));
+                let o = dir.path().join(format!("{triple}.o"));
                 std::fs::write(&s, &asm_src).unwrap();
                 let status = std::process::Command::new("clang")
                     .args(["-target", triple, "-c"])
                     .arg(&s)
-                    .arg(&"-o")
+                    .arg("-o")
                     .arg(&o)
                     .status()
                     .unwrap();
@@ -950,7 +950,6 @@ mod tests {
                 let parsed = object::File::parse(&*bytes).unwrap_or_else(|e| panic!("invalid object for {triple}: {e}"));
                 assert_eq!(parsed.architecture(), object::Architecture::X86_64);
             }
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
     #[test]
@@ -1010,6 +1009,20 @@ mod tests {
             let Op::Reg(r) = op else { panic!("expected reg") };
             assert_ne!(r.n, 16, "early zmm16 clobber must not be allocated");
         }
+
+        // 16 single-phase in(ymm_reg) + 1 inout(zmm_reg): ymm_reg must take 0..15 first
+        // so inout(zmm_reg) spills cleanly to zmm16 rather than starving a ymm_reg operand.
+        let mut ops = vec![Op::Ignored; 17];
+        let mut pending: Vec<Pending> = (0..16)
+            .map(|idx| Pending { idx, kind: RegKind::Vec(VecWidth::Ymm), abcd: false, early: true, late: false })
+            .collect();
+        pending.push(Pending { idx: 16, kind: RegKind::Vec(VecWidth::Zmm), abcd: false, early: true, late: true });
+        assert!(allocate_pending(&mut ops, pending, [0; 2], [0; 2]));
+        for op in &ops[..16] {
+            let Op::Reg(r) = op else { panic!("expected ymm reg") };
+            assert!(r.n < 16, "ymm_reg must get 0..15: {r:?}");
+        }
+        assert_eq!(ops[16], Op::Reg(Reg { kind: RegKind::Vec(VecWidth::Zmm), n: 16 }));
     }
 }
 

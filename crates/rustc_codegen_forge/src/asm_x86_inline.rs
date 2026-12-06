@@ -44,10 +44,10 @@ fn assemble(triple: &str, text: &str) -> Result<Arc<Assembled>, &'static str> {
     r
 }
 
-struct TempDir(std::path::PathBuf);
+pub(crate) struct TempDir(std::path::PathBuf);
 
 impl TempDir {
-    fn new() -> Result<Self, &'static str> {
+    pub(crate) fn new() -> Result<Self, &'static str> {
         use std::collections::hash_map::RandomState;
         use std::hash::{BuildHasher, Hasher};
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,6 +74,11 @@ impl TempDir {
             }
         }
         Err("cannot create temporary directory for inline assembly")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
     }
 }
 
