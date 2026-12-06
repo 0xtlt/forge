@@ -42,6 +42,102 @@ mod x86 {
         }
         (x, out)
     }
+    #[inline(never)]
+    extern "C" fn add_scaled(a: f64, b: f64) -> f64 {
+        a * 2.0 + b
+    }
+    #[inline(never)]
+    fn clobber_abi_brotli_style(seed: u64, stride: u64) -> (u64, u64, [u64; 8]) {
+        let mut rax = seed;
+        let rdx: u64;
+        let mut r8 = seed.wrapping_add(1);
+        let mut r9 = seed.wrapping_add(2);
+        let mut r10 = seed.wrapping_add(3);
+        let mut r11 = seed.wrapping_add(4);
+        let mut r12 = seed.wrapping_add(5);
+        let mut r13 = seed.wrapping_add(6);
+        let mut r14 = seed.wrapping_add(7);
+        let mut r15 = seed.wrapping_add(8);
+        unsafe {
+            asm!(
+                "mov rcx, {iters}",
+                "xor edx, edx",
+                "jmp 2f",
+                ".p2align 4",
+                "2:",
+                ".rept 7",
+                "add rax, rdi",
+                ".endr",
+                "add rdx, rsi",
+                "add r8, 1",
+                "add r9, 2",
+                "add r10, 3",
+                "add r11, 4",
+                "add r12, 5",
+                "add r13, 6",
+                "add r14, 7",
+                "add r15, 8",
+                "sub rcx, 1",
+                "jz 4f",
+                "jmp 2b",
+                "4:",
+                iters = const 3usize,
+                in("rdi") stride,
+                in("rsi") stride.wrapping_mul(3),
+                inout("rax") rax,
+                out("rcx") _,
+                out("rdx") rdx,
+                inout("r8") r8,
+                inout("r9") r9,
+                inout("r10") r10,
+                inout("r11") r11,
+                inout("r12") r12,
+                inout("r13") r13,
+                inout("r14") r14,
+                inout("r15") r15,
+                clobber_abi("C"),
+            );
+        }
+        (rax, rdx, [r8, r9, r10, r11, r12, r13, r14, r15])
+    }
+    #[inline(never)]
+    fn clobber_abi_xmm(a: f64, b: f64) -> (f64, f64) {
+        let sum: f64;
+        let called: f64;
+        unsafe {
+            // `in(xmm_reg)` alongside `clobber_abi("C")` exercises phase-aware
+            // register allocation when all xmm0..15 have late ABI clobbers.
+            asm!(
+                "movsd xmm0, {a}",
+                "addsd xmm0, {b}",
+                a = in(xmm_reg) a,
+                b = in(xmm_reg) b,
+                out("xmm0") sum,
+                clobber_abi("C"),
+            );
+            #[cfg(not(windows))]
+            asm!(
+                "call {f}",
+                f = sym add_scaled,
+                in("xmm0") a,
+                in("xmm1") b,
+                lateout("xmm0") called,
+                clobber_abi("C"),
+            );
+            #[cfg(windows)]
+            asm!(
+                "sub rsp, 32",
+                "call {f}",
+                "add rsp, 32",
+                f = sym add_scaled,
+                in("xmm0") a,
+                in("xmm1") b,
+                lateout("xmm0") called,
+                clobber_abi("C"),
+            );
+        }
+        (sum, called)
+    }
     #[cfg(not(windows))]
     #[unsafe(naked)]
     extern "C" fn naked_inc(x: u64) -> u64 {
@@ -91,9 +187,15 @@ mod x86 {
         let r = more(black_box(42), black_box(&mut m));
         assert_eq!(m, !0x123456789abcdefu64);
         assert_eq!(r, (59, 59, 29));
+        let (b_rax, b_rdx, b_hi) = clobber_abi_brotli_style(black_box(100), black_box(5));
+        assert_eq!(b_rax, 100 + 3 * 7 * 5);
+        assert_eq!(b_rdx, 3 * 15);
+        assert_eq!(b_hi, [104, 108, 112, 116, 120, 124, 128, 132]);
+        let (x_sum, x_called) = clobber_abi_xmm(black_box(1.5), black_box(4.25));
+        assert_eq!((x_sum, x_called), (5.75, 7.25));
         assert_eq!(naked_inc(black_box(41)), 42);
         assert_eq!(naked_inc_att(black_box(40)), 42);
-        println!("{sum:016x} {r:?} {m:016x}");
+        println!("{sum:016x} {r:?} {m:016x} {b_rax} {b_rdx} {b_hi:?} {x_sum} {x_called}");
     }
 }
 fn main() {

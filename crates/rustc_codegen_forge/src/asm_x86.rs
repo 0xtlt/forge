@@ -74,11 +74,121 @@ fn explicit(name: &str) -> Option<Reg> {
     }
     None
 }
-#[derive(Clone)]
+fn parse_reg_index(s: &str, limit: u32) -> Option<u32> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse::<u32>().ok())
+        .flatten()
+        .filter(|&n| n < limit)
+}
+/// Resolve an explicit register name for a clobber (`Out { place: None }`).
+/// Returns `Some(Some(reg))` when it aliases a tracked GPR or XMM register,
+/// `Some(None)` for volatile registers outside the tracked set on both SysV
+/// and Win64, and `None` for unsupported registers.
+fn explicit_clobber(name: &str) -> Option<Option<Reg>> {
+    if let Some(r) = explicit(name) {
+        return Some(Some(r));
+    }
+    if let Some(n) = name
+        .strip_prefix("ymm")
+        .or_else(|| name.strip_prefix("zmm"))
+        .and_then(|s| parse_reg_index(s, 32))
+    {
+        return Some((n < 16).then_some(Reg {
+            vector: true,
+            n,
+            byte: false,
+        }));
+    }
+    if name
+        .strip_prefix("xmm")
+        .and_then(|s| parse_reg_index(s, 32))
+        .is_some_and(|n| n >= 16)
+    {
+        return Some(None);
+    }
+    if let Some(n) = ["ah", "ch", "dh", "bh"].iter().position(|&r| r == name) {
+        return Some(Some(Reg {
+            vector: false,
+            n: n as u32,
+            byte: false,
+        }));
+    }
+    if name
+        .strip_prefix("st(")
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|s| parse_reg_index(s, 8))
+        .is_some()
+    {
+        return Some(None);
+    }
+    if ["mm", "k", "tmm"]
+        .iter()
+        .any(|p| name.strip_prefix(p).and_then(|s| parse_reg_index(s, 8)).is_some())
+    {
+        return Some(None);
+    }
+    None
+}
+#[derive(Clone, Debug, PartialEq)]
 enum Op {
     Reg(Reg),
     Text(String),
     Ignored,
+}
+#[derive(Clone, Copy)]
+struct Pending {
+    idx: usize,
+    vector: bool,
+    byte: bool,
+    abcd: bool,
+    early: bool,
+    late: bool,
+}
+fn mark_used(reg: Reg, early: bool, late: bool, early_used: &mut [u32; 2], late_used: &mut [u32; 2]) {
+    let bit = 1 << reg.n;
+    if early {
+        early_used[reg.vector as usize] |= bit;
+    }
+    if late {
+        late_used[reg.vector as usize] |= bit;
+    }
+}
+fn allocate_pending(
+    ops: &mut [Op],
+    mut pending: Vec<Pending>,
+    mut early_used: [u32; 2],
+    mut late_used: [u32; 2],
+) -> bool {
+    // Allocate operands live across both phases (and narrower classes) first so
+    // single-phase inputs/lateouts can reuse non-overlapping registers.
+    pending.sort_by_key(|p| (!(p.early && p.late), !p.abcd));
+    for p in pending {
+        let pool: Vec<_> = if p.vector {
+            (0..16).collect()
+        } else {
+            POOL.into_iter().filter(|n| !p.abcd || *n < 4).collect()
+        };
+        let v = p.vector as usize;
+        let conflict = (if p.early { early_used[v] } else { 0 })
+            | (if p.late { late_used[v] } else { 0 });
+        let both = early_used[v] | late_used[v];
+        let Some(n) = pool
+            .iter()
+            .copied()
+            .find(|n| both & (1 << n) == 0)
+            .or_else(|| pool.into_iter().find(|n| conflict & (1 << n) == 0))
+        else {
+            return false;
+        };
+        let reg = Reg {
+            vector: p.vector,
+            n,
+            byte: p.byte,
+        };
+        mark_used(reg, p.early, p.late, &mut early_used, &mut late_used);
+        ops[p.idx] = Op::Reg(reg);
+    }
+    true
 }
 
 /// Render the wrapper independently of rustc so register preservation and
@@ -221,10 +331,19 @@ pub(crate) fn codegen<'tcx>(
     if !darwin && !win64 && fx.tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
         return false;
     }
-    let mut used = [0u32; 2];
+    let mut early_used = [0u32; 2];
+    let mut late_used = [0u32; 2];
     let mut ops = Vec::new();
     let mut pending = Vec::new();
     for (i, op) in operands.iter().enumerate() {
+        let (early, late) = match op {
+            InlineAsmOperand::In { .. } => (true, false),
+            InlineAsmOperand::Out { late: true, .. } => (false, true),
+            InlineAsmOperand::Out { late: false, .. } | InlineAsmOperand::InOut { .. } => {
+                (true, true)
+            }
+            _ => (false, false),
+        };
         let parsed = match op {
             InlineAsmOperand::In { reg, .. }
             | InlineAsmOperand::Out { reg, .. }
@@ -237,25 +356,31 @@ pub(crate) fn codegen<'tcx>(
                         X86InlineAsmRegClass::xmm_reg => (true, false, false),
                         _ => return false,
                     };
-                    pending.push((i, vector, byte, abcd));
+                    pending.push(Pending {
+                        idx: i,
+                        vector,
+                        byte,
+                        abcd,
+                        early,
+                        late,
+                    });
                     Op::Ignored
                 }
-                InlineAsmRegOrRegClass::Reg(r) => match explicit(&r.name()) {
-                    Some(r) => {
-                        used[r.vector as usize] |= 1 << r.n;
-                        Op::Reg(r)
+                InlineAsmRegOrRegClass::Reg(r) => {
+                    let resolved = if matches!(op, InlineAsmOperand::Out { place: None, .. }) {
+                        explicit_clobber(&r.name())
+                    } else {
+                        explicit(&r.name()).map(Some)
+                    };
+                    match resolved {
+                        Some(Some(r)) => {
+                            mark_used(r, early, late, &mut early_used, &mut late_used);
+                            Op::Reg(r)
+                        }
+                        Some(None) => Op::Ignored,
+                        None => return false,
                     }
-                    // ABI clobbers of x87, MMX and mask registers need no
-                    // preservation under SysV. Unsupported value operands fail.
-                    None if matches!(op, InlineAsmOperand::Out { place: None, .. })
-                        && ["st", "mm", "k", "tmm"]
-                            .iter()
-                            .any(|p| r.name().starts_with(p)) =>
-                    {
-                        Op::Ignored
-                    }
-                    None => return false,
-                },
+                }
                 _ => return false,
             },
             InlineAsmOperand::Const { value } => {
@@ -300,20 +425,8 @@ pub(crate) fn codegen<'tcx>(
         };
         ops.push(parsed);
     }
-    for (i, vector, byte, abcd) in pending {
-        let pool: Vec<_> = if vector {
-            (0..16).collect()
-        } else {
-            POOL.into_iter().filter(|n| !abcd || *n < 4).collect()
-        };
-        let Some(n) = pool
-            .into_iter()
-            .find(|n| used[vector as usize] & (1 << n) == 0)
-        else {
-            return false;
-        };
-        used[vector as usize] |= 1 << n;
-        ops[i] = Op::Reg(Reg { vector, n, byte });
+    if !allocate_pending(&mut ops, pending, early_used, late_used) {
+        return false;
     }
     let att = options.contains(InlineAsmOptions::ATT_SYNTAX);
     let mut body = String::new();
@@ -494,6 +607,99 @@ mod tests {
         assert!(w.contains("mov qword ptr [rbp - 16], r12"));
         assert!(w.contains("mov r12, qword ptr [rbp - 16]"));
         assert!(w.contains(".cfi_startproc") && w.contains(".cfi_endproc"));
+    }
+    #[test]
+    fn explicit_clobbers_alias_and_ignore_soundly() {
+        // High-byte GPR clobbers map to exact GPRS table indices: [rax, rcx, rdx, rbx].
+        for (high, full, idx) in [("ah", "rax", 0), ("ch", "rcx", 1), ("dh", "rdx", 2), ("bh", "rbx", 3)] {
+            assert_eq!(GPRS[idx], full);
+            assert!(explicit(high).is_none());
+            assert_eq!(
+                explicit_clobber(high),
+                Some(Some(Reg { vector: false, n: idx as u32, byte: false }))
+            );
+        }
+        // ymm0..15 and zmm0..15 alias xmm0..15 as clobbers, never as value operands.
+        for n in 0..16u32 {
+            let xmm = Reg { vector: true, n, byte: false };
+            for prefix in ["ymm", "zmm"] {
+                let name = format!("{prefix}{n}");
+                assert!(explicit(&name).is_none(), "{name} must not be a value operand");
+                assert_eq!(explicit_clobber(&name), Some(Some(xmm)));
+            }
+        }
+        // Upper AVX-512, x87, MMX, mask and tile clobbers are non-aliasing caller-saved.
+        for n in 16..32u32 {
+            for prefix in ["xmm", "ymm", "zmm"] {
+                let name = format!("{prefix}{n}");
+                assert!(explicit(&name).is_none());
+                assert_eq!(explicit_clobber(&name), Some(None));
+            }
+        }
+        for n in 0..8u32 {
+            for name in [format!("st({n})"), format!("mm{n}"), format!("k{n}"), format!("tmm{n}")] {
+                assert!(explicit(&name).is_none());
+                assert_eq!(explicit_clobber(&name), Some(None));
+            }
+        }
+        // Frame registers and out-of-range / invalid names are rejected.
+        for bad in [
+            "rsp", "rbp", "rip", "xmm32", "ymm32", "zmm32", "st(8)", "st", "mm8", "k8", "tmm8",
+            "ymm+0", "xmm-1", "foo", "",
+        ] {
+            assert_eq!(explicit_clobber(bad), None, "{bad} must be rejected");
+        }
+    }
+    #[test]
+    fn win64_wrapper_saves_xmm6_for_wide_vector_clobber_without_loads_or_stores() {
+        for clobber in ["ymm6", "zmm6"] {
+            let reg = explicit_clobber(clobber).unwrap().unwrap();
+            let ops = [Op::Reg(reg)];
+            let w = wrapper("vpxor ymm6, ymm6, ymm6", &ops, &[false], &[false], false, true);
+            assert!(w.contains("movdqu xmmword ptr [rbp - "), "{w}");
+            assert!(w.contains(", xmm6\n\t.seh_savexmm xmm6, "), "{w}");
+            assert!(w.contains("movdqu xmm6, xmmword ptr [rbp - "), "{w}");
+            assert!(!w.contains("[rcx + "), "clobber must not emit input load: {w}");
+            assert!(!w.contains("mov rax, qword ptr [rbp - 8]"), "clobber must not emit output writeback: {w}");
+        }
+    }
+    #[test]
+    fn phase_aware_allocation_respects_early_clobbers_and_allows_clobber_abi_inputs() {
+        // Early ymm0 clobber blocks xmm0 for in(xmm_reg).
+        let mut early = [0u32; 2];
+        let mut late = [0u32; 2];
+        let ymm0 = explicit_clobber("ymm0").unwrap().unwrap();
+        mark_used(ymm0, true, true, &mut early, &mut late);
+        let mut ops = vec![Op::Ignored, Op::Reg(ymm0)];
+        assert!(allocate_pending(
+            &mut ops,
+            vec![Pending { idx: 0, vector: true, byte: false, abcd: false, early: true, late: false }],
+            early,
+            late,
+        ));
+        assert_eq!(ops[0], Op::Reg(Reg { vector: true, n: 1, byte: false }));
+
+        // Late clobbers on all xmm0..15 (as from clobber_abi("C")) still allow in(xmm_reg)
+        // operands without colliding with explicit in("xmm0").
+        let mut early = [0u32; 2];
+        let mut late = [0u32; 2];
+        let xmm0 = explicit("xmm0").unwrap();
+        mark_used(xmm0, true, false, &mut early, &mut late);
+        for n in 0..16u32 {
+            mark_used(Reg { vector: true, n, byte: false }, false, true, &mut early, &mut late);
+        }
+        let mut ops = vec![Op::Reg(xmm0), Op::Ignored, Op::Ignored];
+        assert!(allocate_pending(
+            &mut ops,
+            vec![
+                Pending { idx: 1, vector: true, byte: false, abcd: false, early: true, late: false },
+                Pending { idx: 2, vector: true, byte: false, abcd: false, early: true, late: false },
+            ],
+            early,
+            late,
+        ));
+        assert_eq!(ops[1], Op::Reg(Reg { vector: true, n: 1, byte: false }));
+        assert_eq!(ops[2], Op::Reg(Reg { vector: true, n: 2, byte: false }));
     }
 }
 
