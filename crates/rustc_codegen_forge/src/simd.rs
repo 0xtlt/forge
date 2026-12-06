@@ -1239,26 +1239,37 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
         "simd_select_bitmask" => {
             let (m, a, b) = (op(fx, 0), op(fx, 1), op(fx, 2));
             let l = lanes(fx, a.layout().ty);
-            let mv = match m.layout().backend_repr {
-                BackendRepr::Scalar(_) => m.load_scalar(fx),
-                _ => {
-                    let p = mem(fx, m);
-                    let t = Type::int((m.layout().size.bytes() * 8) as u32).unwrap_or(Type::I64);
-                    p.load(fx, t, MemFlags::default())
-                }
-            };
-            let mt = fx.bcx.ty(mv);
             let (pa, pb) = (mem(fx, a), mem(fx, b));
             let d = dest(fx, ret);
-            for i in 0..l.count {
-                let sh = fx.bcx.iconst(mt, i as i64);
-                let bit = fx.bcx.ushr(mv, sh);
+            if matches!(m.layout().backend_repr, BackendRepr::Scalar(_)) {
+                let mv = m.load_scalar(fx);
+                let mt = fx.bcx.ty(mv);
                 let one = fx.bcx.iconst(mt, 1);
-                let bit = fx.bcx.band(bit, one);
-                let av = read_lane(fx, pa, &l, i);
-                let bv = read_lane(fx, pb, &l, i);
-                let v = fx.bcx.select(bit, av, bv);
-                write_lane(fx, d.ptr, &l, i, v);
+                for i in 0..l.count {
+                    let sh = fx.bcx.iconst(mt, i as i64);
+                    let bit = fx.bcx.ushr(mv, sh);
+                    let bit = fx.bcx.band(bit, one);
+                    let av = read_lane(fx, pa, &l, i);
+                    let bv = read_lane(fx, pb, &l, i);
+                    let v = fx.bcx.select(bit, av, bv);
+                    write_lane(fx, d.ptr, &l, i, v);
+                }
+            } else {
+                let pm = mem(fx, m);
+                let one = fx.bcx.iconst(Type::I8, 1);
+                let mut byte = fx.bcx.iconst(Type::I8, 0);
+                for i in 0..l.count {
+                    if i % 8 == 0 {
+                        byte = pm.offset_i64(fx, (i / 8) as i64).load(fx, Type::I8, MemFlags::default());
+                    }
+                    let sh = fx.bcx.iconst(Type::I8, (i % 8) as i64);
+                    let bit = fx.bcx.ushr(byte, sh);
+                    let bit = fx.bcx.band(bit, one);
+                    let av = read_lane(fx, pa, &l, i);
+                    let bv = read_lane(fx, pb, &l, i);
+                    let v = fx.bcx.select(bit, av, bv);
+                    write_lane(fx, d.ptr, &l, i, v);
+                }
             }
             finish_dest(fx, d);
         }
@@ -1266,28 +1277,46 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             let x = op(fx, 0);
             let l = lanes(fx, x.layout().ty);
             let px = mem(fx, x);
-            let rty = match ret.layout().backend_repr {
-                BackendRepr::Scalar(s) => fx.scalar_ty(s),
-                _ => Type::int((ret.layout().size.bytes() * 8) as u32).unwrap_or(Type::I64),
-            };
-            let mut acc = fx.bcx.iconst(rty, 0);
-            for i in 0..l.count {
-                let a = read_lane(fx, px, &l, i);
-                let a = fx.bitcast_to(a, l.ty.as_int());
-                let sh = fx.bcx.iconst(l.ty.as_int(), (l.ty.bits() - 1) as i64);
-                let msb = fx.bcx.ushr(a, sh);
-                let msb = fx.bcx.int_cast(msb, rty, false);
-                let pos = fx.bcx.iconst(rty, i as i64);
-                let msb = fx.bcx.ishl(msb, pos);
-                acc = fx.bcx.bor(acc, msb);
-            }
-            match ret.layout().backend_repr {
-                BackendRepr::Scalar(_) => ret.write_cvalue(fx, CValue::by_val(acc, ret.layout())),
-                _ => {
-                    let d = dest(fx, ret);
-                    d.ptr.store(fx, acc, MemFlags::default());
-                    finish_dest(fx, d);
+            let it = l.ty.as_int();
+            let sh = fx.bcx.iconst(it, (l.ty.bits() - 1) as i64);
+            if let BackendRepr::Scalar(s) = ret.layout().backend_repr {
+                let rty = fx.scalar_ty(s);
+                let mut acc = fx.bcx.iconst(rty, 0);
+                for i in 0..l.count {
+                    let a = read_lane(fx, px, &l, i);
+                    let a = fx.bitcast_to(a, it);
+                    let msb = fx.bcx.ushr(a, sh);
+                    let msb = fx.bcx.int_cast(msb, rty, false);
+                    let pos = fx.bcx.iconst(rty, i as i64);
+                    let msb = fx.bcx.ishl(msb, pos);
+                    acc = fx.bcx.bor(acc, msb);
                 }
+                ret.write_cvalue(fx, CValue::by_val(acc, ret.layout()));
+            } else {
+                let d = dest(fx, ret);
+                let nbytes = ret.layout().size.bytes();
+                for byte_idx in 0..nbytes {
+                    let mut acc = fx.bcx.iconst(Type::I8, 0);
+                    for bit in 0..8u64 {
+                        let lane = byte_idx * 8 + bit;
+                        if lane >= l.count {
+                            break;
+                        }
+                        let a = read_lane(fx, px, &l, lane);
+                        let a = fx.bitcast_to(a, it);
+                        let msb = fx.bcx.ushr(a, sh);
+                        let msb = fx.bcx.int_cast(msb, Type::I8, false);
+                        let msb = if bit == 0 {
+                            msb
+                        } else {
+                            let pos = fx.bcx.iconst(Type::I8, bit as i64);
+                            fx.bcx.ishl(msb, pos)
+                        };
+                        acc = fx.bcx.bor(acc, msb);
+                    }
+                    d.ptr.offset_i64(fx, byte_idx as i64).store(fx, acc, MemFlags::default());
+                }
+                finish_dest(fx, d);
             }
         }
         _ if n.starts_with("simd_reduce_") => {
