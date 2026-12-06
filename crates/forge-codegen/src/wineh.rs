@@ -10,7 +10,8 @@
 //!   otherwise (a terminate pad). Any other pad is a cleanup.
 //! * *Colors*: code reached from the entry without unwind edges runs in the
 //!   parent. Code reached from a catch pad runs in its catch funclet, up to
-//!   the parent code it continues in (a catchret). Code reached from cleanup
+//!   the code it continues in (a catchret): of the funclet its try is in,
+//!   or of one that encloses that one. Code reached from cleanup
 //!   pads runs in cleanup funclets. An exception that escapes a cleanup
 //!   funclet terminates the process (as with MSVC and LLVM, there are no EH
 //!   pads in cleanup funclets): the `invoke`s in cleanup code become plain
@@ -284,8 +285,9 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
         }
     }
     // Paints what `start` reaches without unwind edges, up to the blocks
-    // painted `stop` (where a catch funclet returns to the code it runs in).
-    let paint = |of: &mut Vec<SmallVec<[Color; 1]>>, start: Block, color: Color, stop: Color| -> Result<Vec<Block>, String> {
+    // painted one of `stop` (where a catch funclet returns to the code it
+    // runs in, or to code that one encloses).
+    let paint = |of: &mut Vec<SmallVec<[Color; 1]>>, start: Block, color: Color, stop: &[Color]| -> Result<Vec<Block>, String> {
         let mut seen = Vec::new();
         let mut stack = vec![start];
         while let Some(b) = stack.pop() {
@@ -302,7 +304,7 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
                 }
                 continue;
             }
-            if b != start && colors.contains(&stop) && !copied {
+            if b != start && stop.iter().any(|s| colors.contains(s)) && !copied {
                 continue;
             }
             let at = colors.partition_point(|&c| c < color);
@@ -313,11 +315,13 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
         Ok(seen)
     };
     let Some(entry) = f.entry_block() else { return Ok(Colors { of, pads: Vec::new(), dropped: Vec::new() }) };
-    let parent = paint(&mut of, entry, Color::Parent, Color::Parent)?;
+    let parent = paint(&mut of, entry, Color::Parent, &[Color::Parent])?;
     let mut work: Vec<Block> = parent.iter().filter_map(|&b| invoke(f, b).map(|i| i.2)).collect();
     let mut pads: Vec<(Block, PadKind)> = Vec::new();
     let mut found = rustc_hash::FxHashSet::default();
     let mut dropped = Vec::new();
+    // The funclet each catch pad's try is in.
+    let mut region: FxHashMap<Block, Color> = FxHashMap::default();
     while let Some(p) = work.pop() {
         if !found.insert(p) {
             continue;
@@ -327,12 +331,20 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
         pads.push((p, kind));
         let color = if catch { Color::Catch(p) } else { Color::Cleanup };
         // A catch funclet returns to the funclet its try is in (`analyze`
-        // checks it for pads that a cleanup's resume reaches).
-        let stop = match of[invoker.index()].first() {
+        // checks it for pads that a cleanup's resume reaches). Code of an
+        // enclosing catch funclet that it continues in is where that one
+        // returns to in turn.
+        let mut stop: SmallVec<[Color; 2]> = smallvec::smallvec![match of[invoker.index()].first() {
             Some(&c @ Color::Catch(_)) => c,
             _ => Color::Parent,
-        };
-        for b in paint(&mut of, p, color, stop)? {
+        }];
+        if catch {
+            region.insert(p, stop[0]);
+            while let Some(&Color::Catch(q)) = stop.last() {
+                stop.push(region[&q]);
+            }
+        }
+        for b in paint(&mut of, p, color, &stop)? {
             for &i in f.block_insts(b) {
                 if is_resume(f, decls, i) && catch {
                     return Err(format!("{b}: a catch handler resumes unwinding"));
@@ -679,16 +691,29 @@ pub fn analyze(f: &Function, decls: &ModuleDecls) -> Result<Option<WinEh>, Strin
         }
     }
 
-    // A catch funclet returns to the funclet its try block is in.
+    // A catch funclet returns to the funclet its try block is in, which
+    // can return in turn: [`outline()`] continues an inner handler in the
+    // funclet of its try, which returns to code that encloses it.
     for (k, &(p, kind)) in c.pads.iter().enumerate() {
         if !matches!(kind, PadKind::Catch { .. }) {
             continue;
         }
+        let encloses = |to: Color| {
+            let mut r = region[k];
+            for _ in 0..=n {
+                if r == to {
+                    return true;
+                }
+                let Color::Catch(q) = r else { break };
+                r = region[index[&q]];
+            }
+            false
+        };
         for &b in f.layout.iter().filter(|b| color[b.index()] == Some(Color::Catch(p))) {
             for s in normal_successors(f, b) {
                 if let Some(to) = color[s.index()]
                     && to != Color::Catch(p)
-                    && to != region[k]
+                    && !encloses(to)
                 {
                     return Err(format!("{b}: catch handler {p} continues in {to:?}, not in {:?}", region[k]));
                 }
