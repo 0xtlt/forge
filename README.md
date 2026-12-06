@@ -1,11 +1,25 @@
 <p align="center">
-  <img src="assets/forge_logo.svg" width="72" alt="Forge logo">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/header-dark.gif">
+    <img alt="Forge" src="assets/brand/header-light.gif" width="420" height="260">
+  </picture>
 </p>
 
-<h1 align="center">Forge</h1>
+<h3 align="center">Drop-in Rust compiler &amp; build cache. Zero LLVM.</h3>
+
+<p align="center">Type <code>forge</code> wherever you'd type <code>cargo</code>.</p>
 
 <p align="center">
-  <strong>Drop-in Rust compiler &amp; build cache. Zero LLVM.</strong><br>
+  <a href="https://github.com/0xtlt/forge/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/0xtlt/forge?style=flat&label=release&labelColor=0d1117&color=c2410c"></a>&nbsp;
+  <a href="#install"><img alt="Platforms: macOS arm64 · Linux x86-64 and arm64" src="https://img.shields.io/badge/macOS%20%C2%B7%20Linux-arm64%20%C2%B7%20x86--64-1f2430?style=flat&labelColor=0d1117"></a>&nbsp;
+  <a href="#license"><img alt="License: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f2430?style=flat&labelColor=0d1117"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> &nbsp;·&nbsp;
+  <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
+  <a href="#why-forge">Why Forge?</a> &nbsp;·&nbsp;
+  <a href="#documentation">Docs</a> &nbsp;·&nbsp;
   <a href="https://forge.prismsdk.dev/">forge.prismsdk.dev</a>
 </p>
 
