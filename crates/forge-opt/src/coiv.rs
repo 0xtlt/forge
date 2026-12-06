@@ -342,7 +342,16 @@ pub fn run_urem(f: &mut Function, cx: &PassCtx) -> bool {
                 };
                 let (ri, rv) = util::make1(f, InstData::Binary { op: BinaryOp::Urem, args: [i0, d] }, ty);
                 new.push(ri);
-                let at = f.blocks[src.index()].insts.len() - 1;
+                let end = f.end_insert_pos(src);
+                let tail = &f.blocks[src.index()].insts[end..];
+                let after_call = |v: Value| {
+                    matches!(f.values[f.resolve(v).index()].def, ValueDef::Result(x, _) if tail.contains(&x))
+                };
+                let at = if f.invoking_call(src).is_some() && (after_call(i0) || after_call(len)) {
+                    f.blocks[src.index()].insts.len() - 1
+                } else {
+                    end
+                };
                 f.blocks[src.index()].insts.splice(at..at, new);
                 rv
             };
@@ -588,5 +597,82 @@ block2:
         let inputs = [Val::i8(0), Val::i8(1)];
         check_counter(src, &[Type::I8], &inputs);
         check_counter(&src.replace("iconst.i8 7", "iconst.i8 8"), &[Type::I8, Type::I8], &inputs);
+    }
+
+    #[test]
+    fn entry_invoke_keeps_invoking_call_before_invoke() {
+        let base = format!(
+            "unwind\nfunc @noop(i64) local {{\nblock0(x: i64):\n  return\n}}\nfunc @id(i64) -> i64 local {{\nblock0(x: i64):\n  return x\n}}\n{}\n",
+            ROUND_ROBIN
+                .replace(
+                    "  jump block1(i0, zero)",
+                    "  call @noop(i0)\n  invoke block1(i0, zero), unwind block6",
+                )
+                .replace(
+                    "block5: cold\n  trap 1\n}",
+                    "block5: cold\n  trap 1\nblock6: cold\n  pad = landingpad\n  return zero\n}",
+                )
+        );
+        let check_modiv = |src: &str| {
+            let m = check_rr(src, true, Type::I64);
+            assert_eq!(urems(rr(&m)), 1);
+            m
+        };
+        let m = check_modiv(&base);
+        let f = rr(&m);
+        assert!(f.invoking_call(f.entry_block().unwrap()).is_some());
+
+        let from_call = base.replace(
+            "  call @noop(i0)\n  invoke block1(i0, zero), unwind block6",
+            "  start = call @id(i0)\n  invoke block1(start, zero), unwind block6",
+        );
+        check_modiv(&from_call);
+
+        let after_call = base.replace(
+            "  call @noop(i0)\n  invoke block1(i0, zero), unwind block6",
+            "  tmp = call @id(i0)\n  start = iadd tmp, len\n  invoke block1(start, zero), unwind block6",
+        );
+        let mut m = forge_ir::parse::parse_module(&after_call).unwrap();
+        let id = m.decls.func_by_name("rr").unwrap();
+        {
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            assert!(crate::run_pass("modiv", f, &cx));
+            forge_ir::unwind::split_invoke_tails(f);
+            for name in ["dce", "cfg_simplify"] {
+                crate::run_pass(name, f, &cx);
+            }
+        }
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = rr(&m);
+        assert_eq!(urems(f), 1);
+        assert!(f.invoking_call(f.entry_block().unwrap()).is_some());
+
+        let unwind_entry = ROUND_ROBIN
+            .replace("func @rr", "unwind\nfunc @noop(i64) local {\nblock0(x: i64):\n  return\n}\nfunc @rr")
+            .replace(
+                "  jump block1(i0, zero)",
+                "  call @noop(i0)\n  invoke block6, unwind block1(i0, zero)",
+            )
+            .replace(
+                "block5: cold\n  trap 1\n}",
+                "block5: cold\n  trap 1\nblock6:\n  return zero\n}",
+            );
+        let orig = forge_ir::parse::parse_module(&unwind_entry).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("rr").unwrap();
+        {
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            assert!(crate::run_pass("modiv", f, &cx));
+            for name in ["dce", "cfg_simplify"] {
+                crate::run_pass(name, f, &cx);
+            }
+        }
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = rr(&m);
+        assert_eq!(urems(f), 1);
+        assert!(f.invoking_call(f.entry_block().unwrap()).is_some());
     }
 }
