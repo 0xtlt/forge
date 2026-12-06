@@ -34,25 +34,60 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 /// resuming a caught exception through the unwinder would enter the same
 /// cleanup again instead of reaching the handler in this frame.
 ///
+/// With MSVC C++ EH ([`ModuleDecls::msvc_eh`]), a cleanup does not jump
+/// into a catch handler: the cleanup runs as a funclet of its own, which
+/// ends by resuming, and the CRT then enters the handler's funclet. (The
+/// cleanups that inlining puts under a catching call are catch handlers
+/// themselves, and still jump.)
+///
 /// A pass of the late pipeline only (`chain_resumes`): a body is judged
 /// for inlining with its `_Unwind_Resume` calls. Without them the bodies
 /// that hold inlined cleanups look smaller and more of them are copied
 /// (carnet's server: +3% of `__text`, where the bench loses 0.4%).
+/// The blocks that cleanup pads (the pads of `invoke .., unwind`) reach
+/// without unwinding.
+fn cleanup_code(f: &Function) -> Vec<bool> {
+    let mut seen = vec![false; f.blocks.len()];
+    let mut stack: Vec<Block> = Vec::new();
+    for &b in &f.layout {
+        if let Some(&t) = f.blocks[b.index()].insts.last()
+            && let InstData::Invoke { unwind, catch: false, .. } = f.insts[t.index()]
+        {
+            stack.push(unwind.block);
+        }
+    }
+    while let Some(b) = stack.pop() {
+        if std::mem::replace(&mut seen[b.index()], true) {
+            continue;
+        }
+        let Some(&t) = f.blocks[b.index()].insts.last() else { continue };
+        match f.insts[t.index()] {
+            InstData::Invoke { normal, .. } => stack.push(normal.block),
+            _ => f.for_each_dest(t, |bc| stack.push(bc.block)),
+        }
+    }
+    seen
+}
+
 pub fn chain_resumes(f: &mut Function, cx: &PassCtx) -> bool {
     if !cx.decls.unwind {
         return false;
     }
     // (block, the exception it resumes with, the pad)
     let mut sites: SmallVec<[(Block, Value, BlockCall); 8]> = SmallVec::new();
+    let mut cleanup: Option<Vec<bool>> = None;
     for &b in &f.layout {
         let insts = f.block_insts(b);
         let n = insts.len();
         if n < 2 {
             continue;
         }
-        let InstData::Invoke { unwind, .. } = f.insts[insts[n - 1].index()] else { continue };
+        let InstData::Invoke { unwind, catch, .. } = f.insts[insts[n - 1].index()] else { continue };
         let InstData::Call { callee, args } = f.insts[insts[n - 2].index()] else { continue };
         if cx.decls.func(callee).name != "_Unwind_Resume" {
+            continue;
+        }
+        if catch && cx.decls.msvc_eh && cleanup.get_or_insert_with(|| cleanup_code(f))[b.index()] {
             continue;
         }
         let &[e] = f.list(args) else { continue };
