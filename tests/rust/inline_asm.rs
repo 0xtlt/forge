@@ -245,7 +245,19 @@ mod a64 {
         }
     }
 
+    #[inline(never)]
+    fn negative_consts() -> (i64, i64, i64) {
+        let (a, b, c);
+        unsafe {
+            asm!("mov {0}, #{1}", out(reg) a, const -2i32, options(pure, nomem, nostack));
+            asm!("mov {0}, #{1}", out(reg) b, const -1i8, options(pure, nomem, nostack));
+            asm!("mov {0}, #{1}", out(reg) c, const -300i16, options(pure, nomem, nostack));
+        }
+        (a, b, c)
+    }
+
     pub fn run() {
+        assert_eq!(negative_consts(), (-2, -1, -300));
         for (d, s, c) in [(1u16, 2u16, 0u8), (1, 2, 1), (0xffff, 0x1234, 0x80), (7, 9, 0)] {
             println!("cmov16 {}", cmov_u16(black_box(d), black_box(s), black_box(c)));
         }
