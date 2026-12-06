@@ -72,7 +72,7 @@ pub struct LowerCtx {
     // per block
     in_edges: Vec<u32>,
     last_pred: Vec<Block>,
-    mblock_of: Vec<u32>,
+    pub(crate) mblock_of: Vec<u32>,
     hoist_to: Vec<u32>,
     hoisted: Vec<Vec<Inst>>,
     reachable: Vec<bool>,
@@ -130,6 +130,12 @@ pub struct LowerCtx {
     /// The stack-protector canary slot (`forge_codegen::stack_protect`):
     /// the frame layout puts it above every other slot.
     pub canary_slot: Option<u32>,
+    /// The function is an MSVC funclet (`forge_codegen::wineh::outline`):
+    /// its calls are never tail calls.
+    pub funclet: bool,
+    /// A catch funclet returns in rax the address where its parent
+    /// continues: a landing of this function ([`crate::LANDING_MARK`]).
+    pub landing_of: Option<forge_ir::FuncId>,
     // scratch
     cur: Vec<MInst>,
     rev: Vec<MInst>,
@@ -1248,6 +1254,12 @@ impl<'a> Lower<'a> {
             moves.push((rr(RAX), s, Type::I64));
             uses.insert(RAX);
         }
+        if let Some(func) = self.c.landing_of {
+            let rd = self.new_int();
+            self.emit(MInst::SymbolAddr { rd, target: RelocTarget::Func(func), offset: crate::LANDING_MARK, got: false });
+            moves.push((rr(RAX), rd, Type::I64));
+            uses.insert(RAX);
+        }
         for (p, r, ty) in moves {
             self.emit(copy_inst(ty, p, r));
         }
@@ -1261,7 +1273,7 @@ impl<'a> Lower<'a> {
     /// so does a callee it passes the pointer on to as the callee's own.
     fn tail_call_candidate(&self, ret: Inst, ret_args: ValueList) -> Option<Inst> {
         let f = self.f;
-        if self.c.has_stack_addr || crate::no_tail_calls() {
+        if self.c.has_stack_addr || self.c.funclet || crate::no_tail_calls() {
             return None;
         }
         let insts = f.block_insts(Block::new(self.cur_block as usize));

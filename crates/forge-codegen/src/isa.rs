@@ -201,8 +201,13 @@ pub enum UnwindInfo {
     None,
     /// Mach-O compact unwind encoding (`__LD,__compact_unwind`).
     CompactUnwind(u32),
-    /// Win64 UNWIND_INFO followed in the object by optional handler data.
-    WindowsX64 { record: Vec<u8>, code_len: u32 },
+    /// Win64 UNWIND_INFO followed in the object by optional handler data,
+    /// for the code before `code_len`. `ranges` is the code after it that
+    /// unwinds with a record of its own (MSVC EH funclets: each starts with
+    /// its own prologue), in increasing order. `cxx` makes
+    /// `__CxxFrameHandler3` the handler of the function and of its ranges
+    /// with `handler` set.
+    WindowsX64 { record: Vec<u8>, code_len: u32, ranges: Vec<Win64Range>, cxx: Option<Box<CxxFuncInfo>> },
     /// Windows ARM64 frame encoding and byte offsets of return/tail-call
     /// epilogues in the final code. Each restores the same set of registers.
     WindowsArm64 { frame: u32, varargs_home: bool, reset_sp: bool, epilogues: Box<[u32]> },
@@ -213,6 +218,70 @@ pub enum UnwindInfo {
         uses_indirect_table: bool,
         uses_simd: bool,
     },
+}
+
+/// Code of a Win64 function that has an unwind record of its own: one
+/// `.pdata` entry from `start` to `end` (byte offsets in the function's code).
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Win64Range {
+    pub start: u32,
+    pub end: u32,
+    /// UNWIND_INFO of the range.
+    pub record: Vec<u8>,
+    /// The range is a catch funclet: it gets the function's C++ EH handler
+    /// (cleanup funclets get none, as with MSVC and LLVM).
+    pub handler: bool,
+}
+
+/// The `__CxxFrameHandler3` tables of an x64 function (the `FuncInfo` of
+/// MSVC C++ EH). Code positions are byte offsets in the function's code;
+/// state -1 is outside every state.
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct CxxFuncInfo {
+    /// One entry per state.
+    pub unwind_map: Vec<CxxUnwindEntry>,
+    /// Try blocks in LLVM's x64 order: a try block nested in another one's
+    /// try range comes before it, one nested in its handlers after it.
+    pub try_blocks: Vec<CxxTryBlock>,
+    /// `(code offset, state)` by increasing offset: the state of the code up
+    /// to the next entry.
+    pub ip_to_state: Vec<(u32, i32)>,
+    /// Offset of the frame's UnwindHelp slot from the establisher frame.
+    pub unwind_help: i32,
+}
+
+/// Leaving a state: the state to continue in (lower than the state left)
+/// and the cleanup funclet to run, if any.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CxxUnwindEntry {
+    pub to_state: i32,
+    pub action: Option<u32>,
+}
+
+/// Code in states `try_low..=try_high` is caught by `handlers`, in order;
+/// the handlers run in states `try_high + 1..=catch_high`.
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct CxxTryBlock {
+    pub try_low: i32,
+    pub try_high: i32,
+    pub catch_high: i32,
+    pub handlers: Vec<CxxHandler>,
+}
+
+/// One catch clause (`HandlerType`).
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct CxxHandler {
+    /// `HT_*` flags: 0x8 catches by reference, 0x40 is `catch (...)`.
+    pub adjectives: u32,
+    /// The `TypeDescriptor` caught; `None` for `catch (...)`.
+    pub type_descriptor: Option<DataId>,
+    /// Where the runtime stores the caught object, from the establisher
+    /// frame; 0 for none.
+    pub catch_obj: i32,
+    /// Offset of the catch funclet: the start of a range with `handler`.
+    pub handler: u32,
+    /// Offset of the parent's establisher frame from the funclet's.
+    pub frame: u32,
 }
 
 /// A literal shared by all loads of its low bits, at their widest width.
