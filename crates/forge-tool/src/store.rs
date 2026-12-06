@@ -78,8 +78,6 @@ fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    // `_IOW(0x94, 9, int)`: the same number on every Linux architecture.
-    const FICLONE: u64 = 0x4004_9409;
     if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
         return Err(io::ErrorKind::Unsupported.into());
     }
@@ -93,7 +91,7 @@ fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, perms.mode() & 0o777);
     let to = options.open(dst)?;
     // SAFETY: both descriptors stay open for the duration of the call.
-    let result = if unsafe { libc::ioctl(to.as_raw_fd(), FICLONE as libc::Ioctl, from.as_raw_fd()) } == 0 {
+    let result = if unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) } == 0 {
         // Like `clonefile`, keep the modification time: callers rely on it.
         to.set_permissions(perms).and_then(|()| to.set_modified(modified))
     } else {
