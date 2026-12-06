@@ -56,7 +56,11 @@
 ///   hint with LLVM's address, read/write intent, locality and cache type.
 pub const X86_INTRINSIC_PREFIX: &str = "__forge_x86_";
 
+/// Calls to imports with this prefix are inline `asm!` blocks emitted in place ([`asm`]).
+pub const X86_ASM_PREFIX: &str = "__forge_x86_asm_";
+
 pub mod abi;
+pub mod asm;
 pub mod emit;
 pub mod encode;
 pub mod inst;

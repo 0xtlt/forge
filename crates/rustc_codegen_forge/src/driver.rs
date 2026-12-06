@@ -850,7 +850,7 @@ fn run_object_tool(
     cmd.arg("-o").arg(output).args(inputs).output()
 }
 
-fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
+pub(crate) fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
     let msvc = triple == "x86_64-pc-windows-msvc";
     let target_apple = triple.contains("apple");
     // Clang must produce COFF for MSVC even when the host uses ELF.

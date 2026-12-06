@@ -129,6 +129,8 @@ impl<'a> Lower<'a> {
                     } else {
                         self.lower_call(inst, &sig, Ok(RelocTarget::LibCall(lc)), &args)?;
                     }
+                } else if let Some(desc) = self.decls.func(callee).name.strip_prefix(crate::X86_ASM_PREFIX) {
+                    self.lower_asm(inst, desc, &args)?;
                 } else {
                     let sig = &self.decls.func(callee).sig;
                     self.lower_call(inst, sig, Ok(RelocTarget::Func(callee)), &args)?;
@@ -336,7 +338,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn symbol_target(&self, sym: Symbol) -> R<(RelocTarget, bool)> {
+    pub(super) fn symbol_target(&self, sym: Symbol) -> R<(RelocTarget, bool)> {
         Ok(match sym {
             Symbol::Func(id) => {
                 let l = self.decls.func(id).linkage;

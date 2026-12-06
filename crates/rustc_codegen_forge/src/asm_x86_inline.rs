@@ -1,0 +1,297 @@
+//! `asm!` in place: the template, with its operands' registers, is assembled once by the system assembler, and its bytes and relocations travel to the x86-64 backend in the callee name of a call (`forge_x86_64::asm`).
+use super::*;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// `forge_x86_64::X86_ASM_PREFIX`.
+const PREFIX: &str = "__forge_x86_asm_";
+
+pub(super) enum SymTarget<'tcx> {
+    Fn(rustc_middle::ty::Instance<'tcx>),
+    Static(rustc_span::def_id::DefId),
+}
+
+/// A `sym` operand: its spelling in the template, its symbol name, and what it names.
+pub(super) struct Sym<'tcx> {
+    pub text: String,
+    pub name: String,
+    pub target: SymTarget<'tcx>,
+}
+
+pub(super) enum Outcome {
+    Inlined,
+    /// An operand has no carrier type, after code for the operands was emitted.
+    Failed,
+    OutOfLine(&'static str),
+}
+
+#[derive(Debug, PartialEq)]
+struct Assembled {
+    code: Vec<u8>,
+    /// (offset of the 32-bit field, kind `c`/`p`/`g`, symbol, ELF addend).
+    relocs: Vec<(u32, char, String, i64)>,
+}
+
+/// The machine code of `text` alone, or why it cannot go in place.
+fn assemble(triple: &str, text: &str) -> Result<Arc<Assembled>, &'static str> {
+    type Cache = Mutex<rustc_hash::FxHashMap<(String, String), Result<Arc<Assembled>, &'static str>>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let key = (triple.to_string(), text.to_string());
+    if let Some(r) = CACHE.get_or_init(Default::default).lock().unwrap().get(&key) {
+        return r.clone();
+    }
+    let r = run_assembler(triple, text).and_then(|o| extract(&o)).map(Arc::new);
+    CACHE.get_or_init(Default::default).lock().unwrap().insert(key, r.clone());
+    r
+}
+
+fn run_assembler(triple: &str, text: &str) -> Result<Vec<u8>, &'static str> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let out = std::env::temp_dir().join(format!("forge-inline-asm-{}-{}.o", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let mut cmd = crate::driver::assembler_command(triple, std::env::var_os("CC"));
+    cmd.args(["-c", "-x", "assembler", "-", "-o"]).arg(&out);
+    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().map_err(|_| "no system assembler")?;
+    let wrote = child.stdin.take().map(|mut s| s.write_all(text.as_bytes()));
+    let ok = child.wait().is_ok_and(|s| s.success()) && matches!(wrote, Some(Ok(())));
+    let bytes = std::fs::read(&out);
+    let _ = std::fs::remove_file(&out);
+    match bytes {
+        Ok(b) if ok => Ok(b),
+        _ => Err("the system assembler rejects the template alone"),
+    }
+}
+
+/// One non-empty text section, no data, no symbol definitions, relocations only against undefined symbols.
+fn extract(obj: &[u8]) -> Result<Assembled, &'static str> {
+    use object::{Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget, SectionKind, SymbolKind};
+    let file = object::File::parse(obj).map_err(|_| "unreadable assembler output")?;
+    let mut text = None;
+    for s in file.sections() {
+        match s.kind() {
+            _ if s.size() == 0 => {}
+            SectionKind::Text if text.is_none() => text = Some(s),
+            SectionKind::Metadata | SectionKind::Note | SectionKind::Linker | SectionKind::Debug | SectionKind::DebugString | SectionKind::OtherString => {}
+            _ => return Err("the template emits data or a second section"),
+        }
+    }
+    if file.symbols().any(|s| s.section_index().is_some() && !matches!(s.kind(), SymbolKind::Section | SymbolKind::File)) {
+        return Err("the template defines a symbol");
+    }
+    let Some(text) = text else { return Ok(Assembled { code: Vec::new(), relocs: Vec::new() }) };
+    let code = text.data().map_err(|_| "unreadable assembler output")?.to_vec();
+    let mut relocs = Vec::new();
+    for (offset, r) in text.relocations() {
+        let RelocationTarget::Symbol(idx) = r.target() else { return Err("a relocation that is not against a symbol") };
+        let sym = file.symbol_by_index(idx).map_err(|_| "unreadable assembler output")?;
+        let kind = match r.flags() {
+            _ if r.size() != 32 || !sym.is_undefined() => return Err("a relocation that is not a 32-bit reference to an operand"),
+            RelocationFlags::Elf { r_type: object::elf::R_X86_64_PC32 } => 'p',
+            RelocationFlags::Elf { r_type: object::elf::R_X86_64_PLT32 } => 'c',
+            RelocationFlags::Elf {
+                r_type: object::elf::R_X86_64_GOTPCREL | object::elf::R_X86_64_GOTPCRELX | object::elf::R_X86_64_REX_GOTPCRELX,
+            } => 'g',
+            _ => return Err("a relocation kind the x86-64 backend does not emit"),
+        };
+        let name = sym.name().map_err(|_| "unreadable assembler output")?.to_string();
+        relocs.push((u32::try_from(offset).map_err(|_| "template too large")?, kind, name, r.addend()));
+    }
+    Ok(Assembled { code, relocs })
+}
+
+/// Lowercase statements of a template, comments removed.
+fn statements(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in body.to_ascii_lowercase().lines() {
+        let mut line = line.to_string();
+        while let Some(a) = line.find("/*") {
+            let end = line[a..].find("*/").map_or(line.len(), |e| a + e + 2);
+            line.replace_range(a..end, " ");
+        }
+        let cut = [line.find("//"), line.find('#')].into_iter().flatten().min().unwrap_or(line.len());
+        out.extend(line[..cut].split(';').map(str::trim).filter(|s| !s.is_empty()).map(String::from));
+    }
+    out
+}
+
+fn tokens(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'))).filter(|t| !t.is_empty())
+}
+
+const FRAME_POINTER: [&str; 4] = ["rbp", "ebp", "bp", "bpl"];
+const STACK_POINTER: [&str; 4] = ["rsp", "esp", "sp", "spl"];
+
+fn names_register(body: &str, regs: &[&str]) -> bool {
+    statements(body).iter().any(|s| tokens(s).any(|t| regs.contains(&t.trim_start_matches('$'))))
+}
+
+fn keyword(t: &str) -> bool {
+    let t = t.trim_start_matches('$');
+    let numbered = |p: &str, max: u32| t.strip_prefix(p).and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n < max);
+    let gpr = |n: &str| n.strip_prefix('r').and_then(|n| n.trim_end_matches(['d', 'w', 'b']).parse::<u32>().ok()).is_some_and(|n| (8..16).contains(&n));
+    GPRS.contains(&t) || GPR32.contains(&t) || GPR16.contains(&t) || GPR8.contains(&t) || gpr(t)
+        || ["ah", "bh", "ch", "dh", "rip", "eip", "cs", "ds", "es", "fs", "gs", "ss", "st", "ptr", "offset", "byte", "word", "dword", "qword", "tbyte", "fword", "oword", "xmmword", "ymmword", "zmmword", "lock", "rep", "repe", "repz", "repne", "repnz", "notrack"].contains(&t)
+        || numbered("xmm", 32) || numbered("ymm", 32) || numbered("zmm", 32) || numbered("mm", 8) || numbered("k", 8)
+}
+
+/// An operand naming a symbol or local label (`sym`, `1f`, `.Lx`), as opposed to registers and numbers.
+fn symbolic(t: &str) -> bool {
+    let t = t.trim_start_matches('$');
+    let label = t.len() > 1 && t[..t.len() - 1].bytes().all(|b| b.is_ascii_digit()) && t.ends_with(['f', 'b']);
+    label || (t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '.') && t != "." && !keyword(t))
+}
+
+/// Reads `rsp`, `rbp` (any width), or the current address: a rip-relative operand without a symbol.
+pub(super) fn reads_frame(body: &str) -> bool {
+    names_register(body, &FRAME_POINTER) || names_register(body, &STACK_POINTER)
+        || statements(body).iter().any(|s| {
+            let rest: Vec<&str> = tokens(s).skip_while(|t| keyword(t)).skip(1).collect();
+            rest.iter().any(|t| matches!(*t, "rip" | "eip")) && !rest.iter().any(|t| symbolic(t))
+        })
+}
+
+fn hex(code: &[u8]) -> String {
+    code.iter().fold(String::with_capacity(code.len() * 2), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+pub(super) fn codegen<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    body: &str,
+    att: bool,
+    ops: &[Op],
+    operands: &[InlineAsmOperand<'tcx>],
+    options: InlineAsmOptions,
+    syms: &[Sym<'tcx>],
+) -> Outcome {
+    if options.contains(InlineAsmOptions::MAY_UNWIND) {
+        return Outcome::OutOfLine("it may unwind");
+    }
+    for (op, o) in ops.iter().zip(operands) {
+        let carries = matches!(o, InlineAsmOperand::In { .. } | InlineAsmOperand::InOut { .. } | InlineAsmOperand::Out { place: Some(_), .. });
+        if carries && matches!(op, Op::Reg(r) if r.n == if r.vector { 15 } else { 11 }) {
+            return Outcome::OutOfLine("an operand is in r11 or xmm15");
+        }
+    }
+    if statements(body).iter().any(|s| tokens(s).any(|t| matches!(t, ".align" | ".p2align" | ".balign" | ".org"))) {
+        return Outcome::OutOfLine("the template aligns its code");
+    }
+    let text = format!(".intel_syntax noprefix\n{}{body}\n", if att { ".att_syntax prefix\n" } else { "" });
+    let triple = rustc_codegen_ssa::back::versioned_llvm_target(fx.tcx.sess);
+    let asm = match assemble(&triple, &text) {
+        Ok(a) => a,
+        Err(e) => return Outcome::OutOfLine(e),
+    };
+    if !asm.relocs.is_empty() && fx.tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
+        return Outcome::OutOfLine("symbol operands outside ELF");
+    }
+    let mut referenced: Vec<usize> = Vec::new();
+    for (_, _, name, _) in &asm.relocs {
+        let Some(k) = syms.iter().position(|s| s.text == *name) else {
+            return Outcome::OutOfLine("the template names a symbol that is not an operand");
+        };
+        if !referenced.contains(&k) {
+            referenced.push(k);
+        }
+    }
+    let mut desc = format!("{PREFIX}{}", hex(&asm.code));
+    let (mut params, mut args, mut rets, mut outs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (i, op) in operands.iter().enumerate() {
+        let Op::Reg(r) = ops[i] else { continue };
+        let (input, output, clobbered) = match op {
+            InlineAsmOperand::In { value, .. } => (Some(value), None, false),
+            InlineAsmOperand::InOut { in_value, out_place, .. } => (Some(in_value), *out_place, out_place.is_none()),
+            InlineAsmOperand::Out { place, .. } => (None, *place, place.is_none()),
+            _ => (None, None, false),
+        };
+        let letter = |t: Type| match t {
+            Type::F32 => 's',
+            Type::F64 => 'd',
+            Type::V128 => 'v',
+            _ => 'q',
+        };
+        if let Some(value) = input {
+            let v = codegen_operand(fx, value);
+            let Some((carrier, mut v)) = to_carrier(fx, v, r.class()) else { return Outcome::Failed };
+            let ty = if r.vector { carrier } else { Type::I64 };
+            if ty != carrier {
+                v = fx.bcx.int_cast(v, ty, false);
+            }
+            let _ = write!(desc, "_i{}{}", letter(ty), r.n);
+            params.push(ty);
+            args.push(v);
+        }
+        if let Some(place) = output {
+            let place = codegen_place(fx, place);
+            let Some(carrier) = carrier_of(fx, place.layout(), r.class()) else { return Outcome::Failed };
+            let ty = if r.vector { carrier } else { Type::I64 };
+            let _ = write!(desc, "_o{}{}", letter(ty), r.n);
+            rets.push(ty);
+            outs.push(place);
+        } else if clobbered {
+            let _ = write!(desc, "_k{}{}", if r.vector { 'x' } else { 'g' }, r.n);
+        }
+    }
+    for &k in &referenced {
+        let sym = match syms[k].target {
+            SymTarget::Fn(f) => forge_ir::Symbol::Func(fx.mcx.get_func(f)),
+            SymTarget::Static(def_id) => forge_ir::Symbol::Data(crate::constant::data_id_for_static(fx.mcx, def_id, false)),
+        };
+        desc.push_str("_s");
+        params.push(Type::PTR);
+        args.push(fx.symbol_addr(sym));
+    }
+    let regs = args.len() - referenced.len();
+    for (offset, kind, name, addend) in &asm.relocs {
+        let arg = regs + referenced.iter().position(|&k| syms[k].text == *name).unwrap();
+        // The backend's addend leaves out the 4-byte bias of a field that ends its instruction.
+        let addend = addend + 4;
+        let _ = write!(desc, "_r{offset}{kind}{arg}a{}{}", if addend < 0 { "m" } else { "" }, addend.unsigned_abs());
+    }
+    if !options.contains(InlineAsmOptions::NOSTACK) || names_register(body, &FRAME_POINTER) {
+        desc.push_str("_t");
+    }
+    let results = fx.lib_call(&desc, &params, &rets, &args);
+    for (v, place) in results.into_iter().zip(outs) {
+        let v = from_carrier(fx, v, place.layout());
+        place.write_cvalue(fx, CValue::by_val(v, place.layout()));
+    }
+    Outcome::Inlined
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_reads_and_bare_rip() {
+        for t in ["mov rax, rsp", "mov r10, rbp", "lea rax, [rip]", "movq %rsp, %rax", "lea rdx, [rip + 0x10]", "leaq (%rip), %rax", "mov eax, esp", "push rax\nmov rax, qword ptr [rsp]"] {
+            assert!(reads_frame(t), "{t}");
+        }
+        for t in ["lea rax, [rip + _ZN4core3VAL17h0E]", "leaq VAL(%rip), %rax", "lea rax, [rip + 1f]\n1:", "rdtsc", "pause", "add rax, rcx // rsp", "cmp dword ptr [rip + .Lx], 5"] {
+            assert!(!reads_frame(t), "{t}");
+        }
+        assert!(names_register("mov {}, rbp", &FRAME_POINTER) && !names_register("mov rax, rsp", &FRAME_POINTER));
+    }
+
+    #[test]
+    fn assembled_templates_keep_code_and_symbol_relocations() {
+        let triple = "x86_64-unknown-linux-gnu";
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return;
+        }
+        let a = assemble(triple, ".intel_syntax noprefix\nlea rax, [rip]\nmov r10, rsp\nrdtsc\n").unwrap();
+        assert_eq!(a.code, [0x48, 0x8D, 0x05, 0, 0, 0, 0, 0x49, 0x89, 0xE2, 0x0F, 0x31]);
+        assert!(a.relocs.is_empty());
+        let a = assemble(triple, ".intel_syntax noprefix\nlea rax, [rip + VALUE]\ncmp dword ptr [rip + VALUE], 5\ncall f\n").unwrap();
+        assert_eq!(a.relocs, [(3, 'p', "VALUE".into(), -4), (9, 'p', "VALUE".into(), -5), (15, 'c', "f".into(), -4)]);
+        let a = assemble(triple, ".intel_syntax noprefix\n2:\nsub rax, 1\njnz 2b\n").unwrap();
+        assert!(a.relocs.is_empty() && a.code.len() == 6);
+        for out_of_line in [".intel_syntax noprefix\n.pushsection .data\n.quad 1\n.popsection\n", ".intel_syntax noprefix\nfoo:\nret\n", ".intel_syntax noprefix\nmov eax, offset VALUE\n", ".intel_syntax noprefix\nnot an instruction\n"] {
+            assert!(assemble(triple, out_of_line).is_err(), "{out_of_line}");
+        }
+    }
+}

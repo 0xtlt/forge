@@ -2156,14 +2156,27 @@ fn codegen_inline_asm<'tcx>(
     // nothing, so only the compile-time (baseline) features are used and
     // code behind run-time detection is never selected.
     let no_features = !native_detection && (code.contains("cpuid") || code == "xgetbv");
+    let hint = matches!(code.as_str(), "nop" | "pause" | "mfence" | "lfence" | "sfence");
     match code.as_str() {
-        "" | "nop" | "yield" | "pause" => {}
+        "" => {}
+        // x86 hints and fences are the exact instruction when the assembler is at hand.
+        _ if hint && crate::asm::codegen_x86(fx, template, operands, options, span, false) => {
+            match targets.first() {
+                Some(&t) => {
+                    let b = fx.get_block(t);
+                    fx.bcx.jump(b, &[]);
+                }
+                None => fx.bcx.trap(1),
+            }
+            return;
+        }
+        "nop" | "yield" | "pause" => {}
         "isb" | "isbsy" | "dmbish" | "dmbsy" | "dsbish" | "dsbsy" | "mfence" | "lfence" | "sfence" => {
             fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst)
         }
         _ if no_features => {}
-        // Other supported templates: a wrapper for the system assembler.
-        _ if crate::asm::codegen_x86(fx, template, operands, options) || crate::asm::codegen_out_of_line(fx, template, operands) => {
+        // Other supported templates: in place on x86-64, else a wrapper for the system assembler.
+        _ if crate::asm::codegen_x86(fx, template, operands, options, span, true) || crate::asm::codegen_out_of_line(fx, template, operands) => {
             match targets.first() {
                 Some(&t) => {
                     let b = fx.get_block(t);

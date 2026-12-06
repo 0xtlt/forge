@@ -1,7 +1,4 @@
-//! x86-64 SysV inline assembly through an assembled wrapper. The template
-//! stays intact, so implicit registers, flags, labels and locked operations
-//! have their architectural semantics. A call conservatively models all
-//! effects, including for `pure`, `nomem` and `preserves_flags` blocks.
+//! x86-64 inline assembly, assembled by the system assembler and emitted in the function ([`inline`]); an assembled wrapper call is the fallback.
 use super::*;
 use rustc_ast::InlineAsmOptions;
 use rustc_target::asm::X86InlineAsmRegClass;
@@ -14,8 +11,8 @@ const GPRS: [&str; 16] = [
 const GPR32: [&str; 8] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
 const GPR16: [&str; 8] = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"];
 const GPR8: [&str; 8] = ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil"];
-// Caller saved first; RSP and RBP belong to the wrapper's frame.
-const POOL: [u32; 14] = [10, 11, 8, 9, 1, 6, 7, 0, 2, 3, 12, 13, 14, 15];
+// Caller saved first; RSP and RBP are the frame's, R11 and XMM15 the x86-64 backend's scratch.
+const POOL: [u32; 13] = [10, 8, 9, 1, 6, 7, 0, 2, 3, 12, 13, 14, 15];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Reg {
@@ -164,7 +161,7 @@ fn allocate_pending(
     pending.sort_by_key(|p| (!(p.early && p.late), !p.abcd));
     for p in pending {
         let pool: Vec<_> = if p.vector {
-            (0..16).collect()
+            (0..15).collect()
         } else {
             POOL.into_iter().filter(|n| !p.abcd || *n < 4).collect()
         };
@@ -322,6 +319,8 @@ pub(crate) fn codegen<'tcx>(
     template: &[InlineAsmTemplatePiece],
     operands: &[InlineAsmOperand<'tcx>],
     options: InlineAsmOptions,
+    span: rustc_span::Span,
+    allow_wrapper: bool,
 ) -> bool {
     if fx.tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 {
         return false;
@@ -335,6 +334,7 @@ pub(crate) fn codegen<'tcx>(
     let mut late_used = [0u32; 2];
     let mut ops = Vec::new();
     let mut pending = Vec::new();
+    let mut syms = Vec::new();
     for (i, op) in operands.iter().enumerate() {
         let (early, late) = match op {
             InlineAsmOperand::In { .. } => (true, false),
@@ -410,16 +410,18 @@ pub(crate) fn codegen<'tcx>(
                     value.span,
                 );
                 let name = crate::instance_symbol_name(fx.tcx, f);
-                fx.mcx.asm_syms.push(name.to_string());
-                Op::Text(crate::asm_symbol_name(name, darwin))
+                let text = crate::asm_symbol_name(name, darwin);
+                syms.push(inline::Sym { text: text.clone(), name: name.to_string(), target: inline::SymTarget::Fn(f) });
+                Op::Text(text)
             }
             InlineAsmOperand::SymStatic { def_id } => {
                 if fx.tcx.is_thread_local_static(*def_id) {
                     return false;
                 }
                 let name = crate::instance_symbol_name(fx.tcx, rustc_middle::ty::Instance::mono(fx.tcx, *def_id));
-                fx.mcx.asm_syms.push(name.to_string());
-                Op::Text(crate::asm_symbol_name(name, darwin))
+                let text = crate::asm_symbol_name(name, darwin);
+                syms.push(inline::Sym { text: text.clone(), name: name.to_string(), target: inline::SymTarget::Static(*def_id) });
+                Op::Text(text)
             }
             InlineAsmOperand::Label { .. } => return false,
         };
@@ -478,6 +480,22 @@ pub(crate) fn codegen<'tcx>(
     // dollar escaping. GAS Intel syntax takes the unprefixed immediate.
     if win64 && !att && body.trim() == "int $$0x29" {
         body = "int 0x29".into();
+    }
+    let reason = match inline::codegen(fx, &body, att, &ops, operands, options, &syms) {
+        inline::Outcome::Inlined => return true,
+        inline::Outcome::Failed => return false,
+        inline::Outcome::OutOfLine(_) if !allow_wrapper => return false,
+        inline::Outcome::OutOfLine(reason) => reason,
+    };
+    // Out of line, `rsp`, `rbp` and the current address would be the wrapper's.
+    if inline::reads_frame(&body) {
+        fx.tcx.dcx().span_fatal(
+            span,
+            format!("rustc_codegen_forge cannot emit this `asm!` in place ({reason}), and it reads rsp, rbp or a rip-relative address that a wrapper function would change"),
+        );
+    }
+    for s in &syms {
+        fx.mcx.asm_syms.push(s.name.clone());
     }
     let w = wrapper(&body, &ops, &inputs, &outputs, att, win64);
     let hash = {
@@ -555,6 +573,9 @@ pub(crate) fn codegen<'tcx>(
     }
     true
 }
+
+#[path = "asm_x86_inline.rs"]
+mod inline;
 
 #[cfg(test)]
 mod tests {

@@ -2384,6 +2384,45 @@ byte buffers of 8 bytes or more.
   builds a program with an unchecked copy into a stack buffer for each mode:
   in bounds it runs, past the buffer it aborts in `__stack_chk_fail`.
 
+## Inline assembly on x86-64
+
+An `asm!` block runs inside its function, as with LLVM: `mov {}, rsp`,
+`mov {}, rbp` and `lea {}, [rip]` read the function's own stack pointer,
+frame and address. The plugin (`crates/rustc_codegen_forge/src/asm_x86_inline.rs`)
+gives each register operand a fixed register, substitutes the template and
+assembles it alone with the system assembler (`cc -c`, once per distinct
+template and target in a rustc process). The code goes to the backend as a
+call to an import whose name carries it, `__forge_x86_asm_<hex>` followed by
+`_`-separated tokens:
+
+| Token | Meaning |
+|---|---|
+| `i<t><n>` | the next call argument goes in register `n` before the code |
+| `s` | the next call argument is a `symbol_addr` that relocations refer to; it is never materialized |
+| `o<t><n>` | the next call result is register `n` after the code |
+| `kg<n>` / `kx<n>` | the code overwrites GPR / XMM `n` |
+| `r<offset><kind><arg>a<addend>` | relocation of the 32-bit field at `offset` against the symbol of argument `arg`; kind `c` (call), `p` (RIP-relative) or `g` (GOT entry); addend in Forge's convention (`m` = negative) |
+| `t` | the code may use the stack (no `nostack`) or reads rbp: the function gets an aligned rbp frame |
+
+`<t>` is the type: `q` (i64) for GPRs, `s`/`d`/`v` (f32/f64/v128) for XMM.
+`forge-x86_64` (`src/asm.rs`, `src/lower/asm.rs`) emits it like a call with
+no call: argument moves into the fixed registers, the bytes in place
+(`MInst::Asm`), result moves; callee-saved registers the code touches are
+saved by the prologue, other values stay out of the clobbered registers.
+rsp, rbp, r11 and xmm15 never hold operands (the frame's and the emitter's
+scratch). `pause`, `nop` and the x86 fences are their exact instruction
+whenever an assembler is present.
+
+The assembled SysV wrapper of before stays the fallback for templates that
+cannot go in place: other sections or data (`.pushsection`), alignment
+directives, symbol definitions, references to symbols that are not
+operands, symbol operands outside ELF, `may_unwind`, and value operands in
+r11 or xmm15. A template that would then read rsp, rbp (any width) or a
+rip-relative address without a symbol (`[rip]`, `[rip + 8]`, unlike
+`[rip + {sym}]`) is a compile error instead: in the wrapper it would read
+the wrapper's frame. `tests/run_inline_asm.sh` and
+`crates/forge-x86_64/tests/inline_asm.rs` run these cases.
+
 ## Not supported yet
 
 * Rust panic unwinding on Windows ARM64 MSVC. Foreign
@@ -2395,11 +2434,9 @@ byte buffers of 8 bytes or more.
   larger SIMD types are emulated lane by lane.
 * Inline assembly with `label` operands, and register classes outside
   aarch64 general/vector registers or x86-64 general/XMM registers.
-  x86-64 on Mach-O and ELF uses assembled SysV wrappers for complete
-  templates, including explicit registers, `div`, locked memory operations,
-  labels, and Intel/AT&T syntax; call effects conservatively cover asm options.
-  Explicit x86 high-byte register operands and wider SIMD classes are not
-  supported. Straight-line aarch64 templates are assembled by the plugin,
+  x86-64 templates run in place (see "Inline assembly on x86-64"), with an
+  assembled SysV wrapper as the fallback. Explicit x86 high-byte register
+  operands and wider SIMD classes are not supported. Straight-line aarch64 templates are assembled by the plugin,
   one instruction each; any other template (labels and branches, explicit
   registers, exclusive load/store loops: portable-atomic's 128-bit
   atomics) becomes a wrapper function called with the operands in a

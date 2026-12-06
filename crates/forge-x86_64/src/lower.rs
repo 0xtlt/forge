@@ -26,6 +26,7 @@ use crate::abi::{ArgLoc, classify};
 use crate::inst::*;
 use crate::regs::*;
 
+mod asm;
 mod ops;
 mod switch;
 mod vec;
@@ -88,6 +89,10 @@ pub struct LowerCtx {
     pub args_pool: Vec<VReg>,
     pub jt_targets: Vec<u32>,
     pub call_infos: Vec<CallInfo>,
+    /// Code and code-relative relocations of each `MInst::Asm`.
+    pub asm: Vec<(Vec<u8>, Vec<forge_codegen::Reloc>)>,
+    /// Registers inline assembly reads or writes: callee-saved ones among them are saved.
+    pub asm_regs: PRegSet,
     /// Source location of each call (parallel to `call_infos`; empty
     /// without debug info), and of the instruction being lowered.
     pub call_locs: Vec<u64>,
@@ -297,6 +302,8 @@ impl<'a> Lower<'a> {
         c.value_switches.clear();
         c.table_values.clear();
         c.call_infos.clear();
+        c.asm.clear();
+        c.asm_regs = PRegSet::EMPTY;
         c.call_locs.clear();
         c.cur_loc = 0;
         c.inst_locs.clear();
