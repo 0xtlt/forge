@@ -153,11 +153,16 @@ The download is corrupt or has been tampered with. Nothing was installed."
     done
     mv -f "$STAGE/unpacked/backend/$PLUGIN" "$FORGE_HOME/backend/$PLUGIN"
     mv -f "$STAGE/unpacked/bin/forge" "$FORGE_HOME/bin/forge"
-    mv -f "$STAGE/unpacked/manifest.json" "$FORGE_HOME/manifest.json" 2>/dev/null || true
+    # An archive without a manifest must not leave the previous release's.
+    if [ -f "$STAGE/unpacked/manifest.json" ]; then
+        mv -f "$STAGE/unpacked/manifest.json" "$FORGE_HOME/manifest.json"
+    else
+        rm -f "$FORGE_HOME/manifest.json"
+    fi
 
     # Install the primary rustc toolchain the backend needs (stable 1.100.1 on
-    # dual-plugin releases; nightly projects are picked up automatically when
-    # their toolchain is present).
+    # multi-toolchain releases; other bundled toolchains such as 1.99.1 and
+    # nightly are picked up automatically when present).
     TOOLCHAIN=$(sed -n 's/.*"rustc_toolchain": *"\([^"]*\)".*/\1/p' "$FORGE_HOME/manifest.json" 2>/dev/null || true)
     if [ -n "$TOOLCHAIN" ]; then
         if command -v rustup >/dev/null 2>&1; then

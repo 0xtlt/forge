@@ -6,11 +6,21 @@ param(
     [ValidateSet('Smoke', 'Rust', 'Unwind', 'All')][string]$Suite = 'Smoke',
     [Parameter(Mandatory, ParameterSetName='program')][string[]]$Programs,
     [Parameter(ParameterSetName='program')][ValidateSet('abort', 'unwind')][string]$Panic = 'abort',
-    [int[]]$OptLevels = @(0, 3)
+    [int[]]$OptLevels = @(0, 3),
+    # Defaults to the host of the rustc on PATH: x86_64-pc-windows-gnu or x86_64-pc-windows-msvc.
+    [ValidateSet('x86_64-pc-windows-gnu', 'x86_64-pc-windows-msvc')][string]$Target
 )
 $ErrorActionPreference = 'Stop'
 $env:FORGE_EXPERIMENTAL_WINDOWS = '1'
 $env:RUST_BACKTRACE = '0'
+if (!$Target) {
+    $Target = (& rustc -vV | Select-String -Pattern '^host: (.+)$').Matches[0].Groups[1].Value
+    if ($Target -notin @('x86_64-pc-windows-gnu', 'x86_64-pc-windows-msvc')) { throw "Pass -Target: rustc's host is $Target" }
+}
+# Forge has no MSVC funclets yet, so panic=unwind is only compared on GNU.
+$unwinds = $Target -eq 'x86_64-pc-windows-gnu'
+$askedUnwind = if ($PSCmdlet.ParameterSetName -eq 'program') { $Panic -eq 'unwind' } else { $Suite -eq 'Unwind' }
+if ($askedUnwind -and !$unwinds) { throw "panic=unwind is not implemented for $Target" }
 $dll = (Resolve-Path $Backend).Path
 $dir = New-Item -ItemType Directory -Force "target\win64-parity-$([guid]::NewGuid())"
 
@@ -26,7 +36,7 @@ function Compare-Program([string]$source, [string]$strategy) {
         $errors = @{}
         foreach ($compiler in @('llvm', 'forge')) {
             $exe = Join-Path $dir "$name.O$opt.$compiler.exe"
-            $options = @('--edition=2021', '--target', 'x86_64-pc-windows-gnu', "-Cpanic=$strategy", "-Copt-level=$opt")
+            $options = @('--edition=2021', '--target', $Target, "-Cpanic=$strategy", "-Copt-level=$opt")
             if ($opt -eq 3) { $options += "-Cstrip=debuginfo" }
             if ($compiler -eq 'forge') { $options += "-Zcodegen-backend=$dll" }
             $runArgs = ''
@@ -70,7 +80,9 @@ if ($PSCmdlet.ParameterSetName -eq 'program' -or $Suite -eq 'Smoke') {
     if ($Suite -in @('Rust', 'All')) {
         foreach ($file in Get-ChildItem tests\rust\*.rs) { Compare-Program $file.FullName 'abort' }
     }
-    if ($Suite -in @('Unwind', 'All')) {
+    if ($Suite -eq 'All' -and !$unwinds) {
+        Write-Warning "Skipping the unwind suite: panic=unwind is not implemented for $Target"
+    } elseif ($Suite -in @('Unwind', 'All')) {
         foreach ($file in Get-ChildItem tests\rust_unwind\*.rs) { Compare-Program $file.FullName 'unwind' }
     }
 }

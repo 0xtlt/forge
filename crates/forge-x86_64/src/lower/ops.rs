@@ -8,7 +8,7 @@
 //! (`unary_rr`, `binary_rrr`): the lane-wise fallback of the vector
 //! lowering reuses them.
 
-use forge_codegen::LibCall;
+use forge_codegen::{LibCall, TlsModel};
 
 use super::*;
 
@@ -59,6 +59,8 @@ impl<'a> Lower<'a> {
                 self.lower_load(rd, ty, addr, offset, inst)?;
             }
             InstData::Store { .. } if self.pair_copy(inst) => {}
+            InstData::Store { flags, value, addr, offset }
+                if !flags.contains(MemFlags::VOLATILE) && self.store_update(inst, value, addr, offset) => {}
             InstData::Store { flags, value, addr, offset } => {
                 let ty = self.ty(value);
                 if ty.is_int()
@@ -88,6 +90,10 @@ impl<'a> Lower<'a> {
                 let rd = self.vreg(f.first_result(inst));
                 let (target, got) = self.symbol_target(sym)?;
                 self.emit(MInst::SymbolAddr { rd, target, offset, got });
+            }
+            InstData::TlsAddr { data } if let Some(initial) = self.static_tls_block(data) => {
+                let rd = self.vreg(f.first_result(inst));
+                self.emit(MInst::TlsExec { rd, target: RelocTarget::Data(data), initial });
             }
             InstData::TlsAddr { data } => {
                 let rd = self.vreg(f.first_result(inst));
@@ -123,6 +129,8 @@ impl<'a> Lower<'a> {
                     } else {
                         self.lower_call(inst, &sig, Ok(RelocTarget::LibCall(lc)), &args)?;
                     }
+                } else if let Some(desc) = self.decls.func(callee).name.strip_prefix(crate::X86_ASM_PREFIX) {
+                    self.lower_asm(inst, desc, &args)?;
                 } else {
                     let sig = &self.decls.func(callee).sig;
                     self.lower_call(inst, sig, Ok(RelocTarget::Func(callee)), &args)?;
@@ -175,7 +183,7 @@ impl<'a> Lower<'a> {
                 {
                     self.consume(value);
                     let mem = self.amode(addr, 0, inst);
-                    self.emit(MInst::LockAluImm { sz, op, mem, imm });
+                    self.emit(MInst::AluMemImm { sz, op, mem, imm, locked: true });
                     return Ok(());
                 }
                 let rs = self.reg(value);
@@ -242,6 +250,57 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn store_update(&mut self, store: Inst, value: Value, addr: Value, offset: i32) -> bool {
+        let f = self.f;
+        let ty = self.ty(value);
+        if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+            return false;
+        }
+        let Some(update) = self.fusable(value, store) else { return false };
+        let InstData::Binary { op, args: [a, b] } = *f.inst(update) else { return false };
+        let op = match op {
+            BinaryOp::Iadd => AluOp::Add,
+            BinaryOp::Isub => AluOp::Sub,
+            BinaryOp::Band => AluOp::And,
+            BinaryOp::Bor => AluOp::Or,
+            BinaryOp::Bxor => AluOp::Xor,
+            _ => return false,
+        };
+        let last_impure = f.block_insts(Block(self.cur_block))[..self.cur_pos]
+            .iter()
+            .rev()
+            .find(|&&i| !f.inst(i).is_pure())
+            .copied();
+        let matching_load = |v: Value| -> Option<(Inst, Value)> {
+            let load = self.fusable(v, update)?;
+            if Some(load) != last_impure {
+                return None;
+            }
+            let InstData::Load { flags: lflags, ty: lty, addr: from, offset: off } = *f.inst(load) else { return None };
+            (!lflags.contains(MemFlags::VOLATILE) && lty == ty && f.resolve(from) == f.resolve(addr) && off == offset)
+                .then_some((load, from))
+        };
+        let Some((load, from, rhs)) = matching_load(a)
+            .map(|(l, from)| (l, from, b))
+            .or_else(|| op.commutes().then(|| matching_load(b).map(|(l, from)| (l, from, a))).flatten())
+        else {
+            return false;
+        };
+        self.fuse(update);
+        self.fuse(load);
+        self.consume(from);
+        if let Some(imm) = self.imm(rhs) {
+            self.consume(rhs);
+            let mem = self.amode(addr, offset as i64, store);
+            self.emit(MInst::AluMemImm { sz: nat_sz(ty), op, mem, imm, locked: false });
+        } else {
+            let rs = self.reg(rhs);
+            let mem = self.amode(addr, offset as i64, store);
+            self.emit(MInst::AluMemReg { sz: nat_sz(ty), op, mem, rs });
+        }
+        true
+    }
+
     fn lower_load(&mut self, rd: Reg, ty: Type, addr: Value, offset: i32, inst: Inst) -> R<()> {
         let op = load_op(ty);
         // A Win64 symbol address is RIP-relative. Fold it directly into the
@@ -286,7 +345,16 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn symbol_target(&self, sym: Symbol) -> R<(RelocTarget, bool)> {
+    /// Some(initial exec?) for an ELF thread-local in the static TLS block, `None` for `__tls_get_addr`.
+    fn static_tls_block(&self, data: DataId) -> Option<bool> {
+        match self.c.tls?.model_for(self.decls.data(data).linkage) {
+            TlsModel::LocalExec => Some(false),
+            TlsModel::InitialExec => Some(true),
+            TlsModel::GeneralDynamic | TlsModel::LocalDynamic => None,
+        }
+    }
+
+    pub(super) fn symbol_target(&self, sym: Symbol) -> R<(RelocTarget, bool)> {
         Ok(match sym {
             Symbol::Func(id) => {
                 let l = self.decls.func(id).linkage;
@@ -481,12 +549,9 @@ impl<'a> Lower<'a> {
             return AMode::Index { base: rn, index: c, shift: 0, disp: 0 };
         }
         let disp = disp as i32;
-        if let Some(&InstData::StackAddr { slot, offset: o }) = self.f.value_inst_data(a)
-            && (!self.c.win64 || self.f.slots[slot.index()].align <= 16)
-            && let Some(off) = o.checked_add(disp)
-        {
+        if let Some((slot, off)) = self.frame_slot(a, disp) {
             self.consume(a);
-            return AMode::Slot { slot: slot.0, off };
+            return AMode::Slot { slot, off };
         }
         if let Some(d) = self.fusable(a, user)
             && let InstData::Binary { op: BinaryOp::Iadd, args } = *self.f.inst(d)
@@ -518,19 +583,32 @@ impl<'a> Lower<'a> {
                     let s = self.f.resolve(src);
                     self.c.uses[b.index()] += 1;
                     self.c.uses[s.index()] += 1;
-                    let base = self.reg(b);
-                    let index = self.reg(s);
-                    return AMode::Index { base, index, shift, disp };
+                    return self.indexed_amode(b, s, shift, disp);
                 }
             }
             self.c.uses[x.index()] += 1;
             self.c.uses[y.index()] += 1;
-            let base = self.reg(x);
-            let index = self.reg(y);
-            return AMode::Index { base, index, shift: 0, disp };
+            return self.indexed_amode(x, y, 0, disp);
         }
         let base = self.reg(a);
         AMode::Base { base, disp }
+    }
+
+    fn frame_slot(&self, addr: Value, disp: i32) -> Option<(u32, i32)> {
+        let InstData::StackAddr { slot, offset } = *self.f.value_inst_data(self.f.resolve(addr))? else { return None };
+        if self.c.win64 && self.f.slots[slot.index()].align > 16 {
+            return None;
+        }
+        Some((slot.0, offset.checked_add(disp)?))
+    }
+
+    fn indexed_amode(&mut self, base: Value, index: Value, shift: u8, disp: i32) -> AMode {
+        if let Some((slot, off)) = self.frame_slot(base, disp) {
+            self.consume(base);
+            AMode::SlotIndex { slot, off, index: self.reg(index), shift }
+        } else {
+            AMode::Index { base: self.reg(base), index: self.reg(index), shift, disp }
+        }
     }
 
     /// A single-use value computed as a SIB scale times an index.
@@ -555,7 +633,7 @@ impl<'a> Lower<'a> {
             if let Some((di, index, scale, shift)) = self.scaled_index(scaled, d) {
                 self.fuse(di);
                 self.consume(scale);
-                return Some(AMode::Index { base: self.reg(base), index: self.reg(index), shift, disp });
+                return Some(self.indexed_amode(base, index, shift, disp));
             }
         }
         None
@@ -565,9 +643,7 @@ impl<'a> Lower<'a> {
         if let Some(mem) = self.scaled_add(d, x, y, disp) {
             return mem;
         }
-        let base = self.reg(x);
-        let index = self.reg(y);
-        AMode::Index { base, index, shift: 0, disp }
+        self.indexed_amode(x, y, 0, disp)
     }
 
     /// A single-use load of type `ty` that can be folded into `user` as a
@@ -648,7 +724,7 @@ impl<'a> Lower<'a> {
         // instead of a load and a move between the two.
         if op == UnaryOp::Bitcast
             && ty.is_int() != aty.is_int()
-            && matches!(ty, Type::I32 | Type::I64 | Type::F32 | Type::F64)
+            && matches!(ty, Type::I16 | Type::I32 | Type::I64 | Type::F16 | Type::F32 | Type::F64)
             && ty.bytes() == aty.bytes()
             && let Some(mem) = self.mem_operand(arg, inst, aty)
         {
@@ -697,19 +773,24 @@ impl<'a> Lower<'a> {
             UnaryOp::SToF | UnaryOp::UToF => {
                 let signed = op == UnaryOp::SToF;
                 let fb = aty.bits();
-                let fs = fsz(ty);
+                let half = ty == Type::F16;
+                let dst = if half { self.new_float() } else { rd };
+                let fs = if half { FSz::S } else { fsz(ty) };
                 if signed {
                     let rn = if fb < 32 { self.ext32(arg, true) } else { self.reg(arg) };
-                    self.emit(MInst::IntToF { isz: Sz::op(fb), fsz: fs, rd, rn });
+                    self.emit(MInst::IntToF { isz: Sz::op(fb), fsz: fs, rd: dst, rn });
                 } else if fb < 32 {
                     let rn = self.ext32(arg, false);
-                    self.emit(MInst::IntToF { isz: Sz::L, fsz: fs, rd, rn });
+                    self.emit(MInst::IntToF { isz: Sz::L, fsz: fs, rd: dst, rn });
                 } else if fb == 32 {
                     let rn = self.ext64(arg, false);
-                    self.emit(MInst::IntToF { isz: Sz::Q, fsz: fs, rd, rn });
+                    self.emit(MInst::IntToF { isz: Sz::Q, fsz: fs, rd: dst, rn });
                 } else {
                     let rn = self.reg(arg);
-                    self.emit(MInst::U64ToF { fsz: fs, rd, rn });
+                    self.emit(MInst::U64ToF { fsz: fs, rd: dst, rn });
+                }
+                if half {
+                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: dst });
                 }
             }
             _ => {
@@ -815,8 +896,15 @@ impl<'a> Lower<'a> {
             UnaryOp::Trunc | UnaryOp::NonNull => self.emit(MInst::Mov { rd, rm: rn }),
             UnaryOp::Fneg | UnaryOp::Fabs => self.emit(MInst::FNegAbs { abs: op == UnaryOp::Fabs, sz: fsz(ty), rd, rn }),
             UnaryOp::Sqrt => {
-                let o = if ty == Type::F32 { sse::SQRTSS } else { sse::SQRTSD };
-                self.emit(MInst::VUn { op: o, rd, rn });
+                if ty == Type::F16 {
+                    let src = self.promote_f16(rn);
+                    let t = self.new_float();
+                    self.emit(MInst::VUn { op: sse::SQRTSS, rd: t, rn: src });
+                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                } else {
+                    let o = if ty == Type::F32 { sse::SQRTSS } else { sse::SQRTSD };
+                    self.emit(MInst::VUn { op: o, rd, rn });
+                }
             }
             UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::FTrunc | UnaryOp::Nearest => {
                 let imm = match op {
@@ -825,16 +913,34 @@ impl<'a> Lower<'a> {
                     UnaryOp::FTrunc => 11,
                     _ => 8,
                 };
-                let o = if ty == Type::F32 { sse::ROUNDSS } else { sse::ROUNDSD };
-                self.emit(MInst::VUnImm { op: o, rd, rn, imm });
+                if ty == Type::F16 {
+                    let src = self.promote_f16(rn);
+                    let t = self.new_float();
+                    self.emit(MInst::VUnImm { op: sse::ROUNDSS, rd: t, rn: src, imm });
+                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                } else {
+                    let o = if ty == Type::F32 { sse::ROUNDSS } else { sse::ROUNDSD };
+                    self.emit(MInst::VUnImm { op: o, rd, rn, imm });
+                }
             }
-            UnaryOp::Round => self.emit(MInst::FRoundAway { sz: fsz(ty), rd, rn }),
+            UnaryOp::Round => {
+                if ty == Type::F16 {
+                    let src = self.promote_f16(rn);
+                    let t = self.new_float();
+                    self.emit(MInst::FRoundAway { sz: FSz::S, rd: t, rn: src });
+                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                } else {
+                    self.emit(MInst::FRoundAway { sz: fsz(ty), rd, rn });
+                }
+            }
             UnaryOp::SToF | UnaryOp::UToF => {
                 let signed = op == UnaryOp::SToF;
                 let fb = aty.bits();
-                let fs = fsz(ty);
+                let half = ty == Type::F16;
+                let dst = if half { self.new_float() } else { rd };
+                let fs = if half { FSz::S } else { fsz(ty) };
                 if fb == 64 && !signed {
-                    self.emit(MInst::U64ToF { fsz: fs, rd, rn });
+                    self.emit(MInst::U64ToF { fsz: fs, rd: dst, rn });
                 } else if signed {
                     let t = if fb < 32 {
                         let t = self.new_int();
@@ -843,17 +949,20 @@ impl<'a> Lower<'a> {
                     } else {
                         rn
                     };
-                    self.emit(MInst::IntToF { isz: Sz::op(fb), fsz: fs, rd, rn: t });
+                    self.emit(MInst::IntToF { isz: Sz::op(fb), fsz: fs, rd: dst, rn: t });
                 } else {
                     // Zero-extended (to 64 bits) and converted as signed.
                     let t = self.new_int();
                     self.emit(MInst::Ext { signed: false, from: nat_sz(aty), to: Sz::L, rd: t, rn });
-                    self.emit(MInst::IntToF { isz: if fb == 32 { Sz::Q } else { Sz::L }, fsz: fs, rd, rn: t });
+                    self.emit(MInst::IntToF { isz: if fb == 32 { Sz::Q } else { Sz::L }, fsz: fs, rd: dst, rn: t });
+                }
+                if half {
+                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: dst });
                 }
             }
             UnaryOp::FToSSat | UnaryOp::FToUSat => {
                 let signed = op == UnaryOp::FToSSat;
-                let fs = fsz(aty);
+                let (rn, fs) = if aty == Type::F16 { (self.promote_f16(rn), FSz::S) } else { (rn, fsz(aty)) };
                 if bits >= 32 {
                     self.emit(MInst::FToInt { signed, isz: sz, fsz: fs, rd, rn });
                 } else {
@@ -876,8 +985,19 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            UnaryOp::FPromote => self.emit(MInst::VUn { op: sse::CVTSS2SD, rd, rn }),
-            UnaryOp::FDemote => self.emit(MInst::VUn { op: sse::CVTSD2SS, rd, rn }),
+            UnaryOp::FPromote => match (aty, ty) {
+                (Type::F16, Type::F32) => self.emit(MInst::F16Cvt { kind: F16CvtKind::HToS, rd, rn }),
+                (Type::F16, Type::F64) => {
+                    let s = self.promote_f16(rn);
+                    self.emit(MInst::VUn { op: sse::CVTSS2SD, rd, rn: s });
+                }
+                _ => self.emit(MInst::VUn { op: sse::CVTSS2SD, rd, rn }),
+            },
+            UnaryOp::FDemote => match (aty, ty) {
+                (Type::F32, Type::F16) => self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn }),
+                (Type::F64, Type::F16) => self.emit(MInst::F16Cvt { kind: F16CvtKind::DToH, rd, rn }),
+                _ => self.emit(MInst::VUn { op: sse::CVTSD2SS, rd, rn }),
+            },
             UnaryOp::Bitcast => {
                 if ty.is_float() {
                     self.emit(MInst::GprToXmm { sz: Sz::from_bits(ty.bits()), rd, rn });
@@ -949,7 +1069,9 @@ impl<'a> Lower<'a> {
                         self.emit(MInst::Ext { signed: false, from, to: Sz::L, rd, rn });
                         return Ok(());
                     }
-                    if let Some(imm) = self.imm(b) {
+                    let dword_mask = op == BinaryOp::Band && bits == 64 && c <= u64::from(u32::MAX);
+                    if let Some(imm) = if dword_mask { Some(c as i32) } else { self.imm(b) } {
+                        let sz = if dword_mask { Sz::L } else { sz };
                         self.consume(b);
                         // x + c with x = y + (z << k): one lea.
                         if op == BinaryOp::Iadd
@@ -1328,20 +1450,42 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::Cmov { sz, cc, rd, rn, rm });
             }
             BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv => {
-                let s = ty == Type::F32;
-                let o = match op {
-                    BinaryOp::Fadd => if s { sse::ADDSS } else { sse::ADDSD },
-                    BinaryOp::Fsub => if s { sse::SUBSS } else { sse::SUBSD },
-                    BinaryOp::Fmul => if s { sse::MULSS } else { sse::MULSD },
-                    _ => if s { sse::DIVSS } else { sse::DIVSD },
-                };
-                // Not commutative, add and multiply included: of two NaN
-                // operands the result is the first (the destination), and
-                // its sign and payload are observable.
-                self.emit(MInst::VAlu { op: o, comm: false, rd, rn, rm });
+                if ty == Type::F16 {
+                    let a = self.promote_f16(rn);
+                    let b = self.promote_f16(rm);
+                    let t = self.new_float();
+                    let o = match op {
+                        BinaryOp::Fadd => sse::ADDSS,
+                        BinaryOp::Fsub => sse::SUBSS,
+                        BinaryOp::Fmul => sse::MULSS,
+                        _ => sse::DIVSS,
+                    };
+                    self.emit(MInst::VAlu { op: o, comm: false, rd: t, rn: a, rm: b });
+                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                } else {
+                    let s = ty == Type::F32;
+                    let o = match op {
+                        BinaryOp::Fadd => if s { sse::ADDSS } else { sse::ADDSD },
+                        BinaryOp::Fsub => if s { sse::SUBSS } else { sse::SUBSD },
+                        BinaryOp::Fmul => if s { sse::MULSS } else { sse::MULSD },
+                        _ => if s { sse::DIVSS } else { sse::DIVSD },
+                    };
+                    // Not commutative, add and multiply included: of two NaN
+                    // operands the result is the first (the destination), and
+                    // its sign and payload are observable.
+                    self.emit(MInst::VAlu { op: o, comm: false, rd, rn, rm });
+                }
             }
             BinaryOp::Fmin | BinaryOp::Fmax => {
-                self.emit(MInst::FMinMax { max: op == BinaryOp::Fmax, sz: fsz(ty), rd, rn, rm });
+                if ty == Type::F16 {
+                    let a = self.promote_f16(rn);
+                    let b = self.promote_f16(rm);
+                    let t = self.new_float();
+                    self.emit(MInst::FMinMax { max: op == BinaryOp::Fmax, sz: FSz::S, rd: t, rn: a, rm: b });
+                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                } else {
+                    self.emit(MInst::FMinMax { max: op == BinaryOp::Fmax, sz: fsz(ty), rd, rn, rm });
+                }
             }
             BinaryOp::Fcopysign => self.emit(MInst::FCopysign { sz: fsz(ty), rd, rn, rm }),
         }
@@ -1608,6 +1752,63 @@ impl<'a> Lower<'a> {
             // Operand order matters for shifts, NaNs and signed zero. Scalar forms
             // also retain the upper lanes of the first operand.
             self.emit(MInst::VAlu { op, comm: false, rd, rn, rm });
+            return Ok(());
+        }
+        if let Ok(RelocTarget::Func(id)) = target
+            && let Some(op) = sse_unary(&self.decls.func(id).name)
+        {
+            if args.len() != 1 || sig.params.len() != 1 || sig.params[0].ty != Type::V128
+                || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
+            {
+                return unsupported("SSE unary intrinsic signature");
+            }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            self.emit(MInst::VUn { op, rd, rn });
+            return Ok(());
+        }
+        if let Ok(RelocTarget::Func(id)) = target
+            && let Some((op, imm)) = sse_unary_imm(&self.decls.func(id).name)
+        {
+            if args.len() != 1 || sig.params.len() != 1 || sig.params[0].ty != Type::V128
+                || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
+            {
+                return unsupported("SSE unary immediate intrinsic signature");
+            }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            self.emit(MInst::VUnImm { op, rd, rn, imm });
+            return Ok(());
+        }
+        if let Ok(RelocTarget::Func(id)) = target
+            && self.decls.func(id).name == "__forge_x86_sha256rnds2"
+        {
+            if args.len() != 3 || sig.params.len() != 3 || sig.params.iter().any(|p| p.ty != Type::V128)
+                || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
+            {
+                return unsupported("SHA256RNDS2 intrinsic signature");
+            }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            let rm = self.reg(args[1]);
+            let rk = self.reg(args[2]);
+            self.emit(MInst::VMov { rd: rr(xmm(0)), rn: rk });
+            self.emit(MInst::Sha256Rnds2 { rd, rn, rm });
+            return Ok(());
+        }
+        if let Ok(RelocTarget::Func(id)) = target
+            && let Some((sz, acc_ty, src_ty)) = crc32_intrinsic(&self.decls.func(id).name)
+        {
+            if args.len() != 2 || sig.params.len() != 2
+                || sig.params[0].ty != acc_ty || sig.params[1].ty != src_ty
+                || sig.returns.len() != 1 || sig.returns[0].ty != acc_ty
+            {
+                return unsupported("SSE4.2 CRC32 intrinsic signature");
+            }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            let rm = self.reg(args[1]);
+            self.emit(MInst::Crc32 { sz, rd, rn, rm });
             return Ok(());
         }
         let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
@@ -1897,6 +2098,7 @@ fn shift_amode(m: AMode, d: i32) -> AMode {
         AMode::Base { base, disp } => AMode::Base { base, disp: disp + d },
         AMode::Index { base, index, shift, disp } => AMode::Index { base, index, shift, disp: disp + d },
         AMode::Slot { slot, off } => AMode::Slot { slot, off: off + d },
+        AMode::SlotIndex { slot, off, index, shift } => AMode::SlotIndex { slot, off: off + d, index, shift },
         AMode::OutArg { off } => AMode::OutArg { off: off + d },
         AMode::InArg { off } => AMode::InArg { off: off + d },
     }
@@ -1907,6 +2109,9 @@ fn sse_binary_imm(name: &str) -> Option<(SseOp, u8)> {
     let imm = predicate.parse::<u8>().ok()?;
     if name == "pclmulqdq" {
         return Some((sse::PCLMULQDQ, imm & 0x11));
+    }
+    if name == "sha1rnds4" {
+        return (imm < 4).then_some((sse::SHA1RNDS4, imm));
     }
     if imm >= 8 { return None; }
     let op = match name {
@@ -1974,6 +2179,41 @@ fn sse_binary(name: &str) -> Option<SseOp> {
         "psrlq" => sse::PSRLQ,
         "psraw" => sse::PSRAW,
         "psrad" => sse::PSRAD,
+        "aesenc" => sse::AESENC,
+        "aesenclast" => sse::AESENCLAST,
+        "aesdec" => sse::AESDEC,
+        "aesdeclast" => sse::AESDECLAST,
+        "sha1nexte" => sse::SHA1NEXTE,
+        "sha1msg1" => sse::SHA1MSG1,
+        "sha1msg2" => sse::SHA1MSG2,
+        "sha256msg1" => sse::SHA256MSG1,
+        "sha256msg2" => sse::SHA256MSG2,
+        _ => return None,
+    })
+}
+
+fn sse_unary(name: &str) -> Option<SseOp> {
+    Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
+        "aesimc" => sse::AESIMC,
+        _ => return None,
+    })
+}
+
+fn sse_unary_imm(name: &str) -> Option<(SseOp, u8)> {
+    let (name, imm) = name.strip_prefix(crate::X86_INTRINSIC_PREFIX)?.rsplit_once('_')?;
+    let imm = imm.parse::<u8>().ok()?;
+    match name {
+        "aeskeygenassist" => Some((sse::AESKEYGENASSIST, imm)),
+        _ => None,
+    }
+}
+
+fn crc32_intrinsic(name: &str) -> Option<(Sz, Type, Type)> {
+    Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
+        "crc32_8" => (Sz::B, Type::I32, Type::I8),
+        "crc32_16" => (Sz::W, Type::I32, Type::I16),
+        "crc32_32" => (Sz::L, Type::I32, Type::I32),
+        "crc32_64" => (Sz::Q, Type::I64, Type::I64),
         _ => return None,
     })
 }
@@ -2156,6 +2396,138 @@ mod tests {
             assert!(!c.has_calls, "{name} must not impose call clobbers");
             assert_eq!(c.insts.iter().filter(|i| matches!(i,
                 MInst::VAlu { op, comm: false, .. } if *op == expected)).count(), 1);
+        }
+    }
+
+    #[test]
+    fn aesni_shani_and_crc32_lower_without_call_clobbers() {
+        for (name, expected) in [
+            ("aesenc", sse::AESENC),
+            ("aesenclast", sse::AESENCLAST),
+            ("aesdec", sse::AESDEC),
+            ("aesdeclast", sse::AESDECLAST),
+            ("sha1nexte", sse::SHA1NEXTE),
+            ("sha1msg1", sse::SHA1MSG1),
+            ("sha1msg2", sse::SHA1MSG2),
+            ("sha256msg1", sse::SHA256MSG1),
+            ("sha256msg2", sse::SHA256MSG2),
+        ] {
+            let sig = Signature::new(&[Type::V128, Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            let z = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a, z], &[Type::V128]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{name} must not impose call clobbers");
+            assert_eq!(c.insts.iter().filter(|i| matches!(i,
+                MInst::VAlu { op, comm: false, .. } if *op == expected)).count(), 1);
+        }
+
+        // Unary AES-NI: aesimc and aeskeygenassist_<imm>.
+        {
+            let sig = Signature::new(&[Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let imc = decls.declare_func("__forge_x86_aesimc", sig.clone(), forge_ir::Linkage::Import);
+            let kga = decls.declare_func("__forge_x86_aeskeygenassist_27", sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let c1 = b.call(imc, &[a], &[Type::V128]);
+            let r1 = b.func.first_result(c1);
+            let c2 = b.call(kga, &[r1], &[Type::V128]);
+            let r2 = b.func.first_result(c2);
+            b.ret(&[r2]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls);
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::VUn { op: sse::AESIMC, .. })).count(), 1);
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::VUnImm { op: sse::AESKEYGENASSIST, imm: 27, .. })).count(), 1);
+        }
+
+        // SHA-1 sha1rnds4_<0..3> and SHA-256 sha256rnds2.
+        for imm in 0..4u8 {
+            let sig = Signature::new(&[Type::V128, Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_sha1rnds4_{imm}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            let z = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a, z], &[Type::V128]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls);
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::VAluImm { op: sse::SHA1RNDS4, imm: k, .. } if *k == imm)).count(), 1);
+        }
+        {
+            let sig = Signature::new(&[Type::V128, Type::V128, Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func("__forge_x86_sha256rnds2", sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            let z = b.append_block_param(entry, Type::V128);
+            let k = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a, z, k], &[Type::V128]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls);
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Sha256Rnds2 { .. })).count(), 1);
+        }
+
+        // SSE4.2 CRC32C (8, 16, 32, 64-bit).
+        for (name, acc_ty, src_ty, expected) in [
+            ("crc32_8", Type::I32, Type::I8, Sz::B),
+            ("crc32_16", Type::I32, Type::I16, Sz::W),
+            ("crc32_32", Type::I32, Type::I32, Sz::L),
+            ("crc32_64", Type::I64, Type::I64, Sz::Q),
+        ] {
+            let sig = Signature::new(&[acc_ty, src_ty], &[acc_ty]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, acc_ty);
+            let z = b.append_block_param(entry, src_ty);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a, z], &[acc_ty]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{name} must not impose call clobbers");
+            let crcs: Vec<_> = c.insts.iter().filter(|i| matches!(i, MInst::Crc32 { sz, .. } if *sz == expected)).collect();
+            assert_eq!(crcs.len(), 1);
+            assert!(crcs[0].keeps_flags());
         }
     }
 }

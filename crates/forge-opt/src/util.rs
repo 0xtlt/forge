@@ -7,6 +7,14 @@ use forge_ir::analysis::{Cfg, DomTree, LoopInfo, reverse_postorder};
 use forge_ir::*;
 use smallvec::SmallVec;
 
+/// Whether `callee` is an in-place x86-64 inline assembly call
+/// (`forge_x86_64::X86_ASM_PREFIX`), which can depend on its frame/`[rip]`
+/// position and requires literal `SymbolAddr` operands for `sym` relocations.
+#[inline]
+pub(crate) fn is_inline_asm_call(decls: &ModuleDecls, callee: FuncId) -> bool {
+    decls.func(callee).name.starts_with("__forge_x86_asm_")
+}
+
 /// Whether every use of a slot address in this block (or outlined suffix)
 /// stays in the region. All of the slot's `StackAddr`s must be in `insts`, and
 /// `outside` marks values with uses the scan cannot see.

@@ -1262,9 +1262,9 @@ pub(crate) fn codegen_global_asm<'tcx>(mcx: &mut crate::base::ModuleCx<'tcx>, it
     let item = tcx.hir_item(item_id);
     let rustc_hir::ItemKind::GlobalAsm { asm, .. } = item.kind else { unreachable!() };
     let darwin = tcx.sess.target.is_like_darwin;
-    let win64 = crate::is_win64(&tcx.sess.target);
+    let x86_64 = tcx.sess.target.arch == rustc_target::spec::Arch::X86_64;
     let mut text = String::new();
-    if win64 {
+    if x86_64 {
         text.push_str("\t.text\n");
         if !asm.options.contains(rustc_ast::InlineAsmOptions::ATT_SYNTAX) {
             text.push_str("\t.intel_syntax noprefix\n");
@@ -1302,7 +1302,7 @@ pub(crate) fn codegen_global_asm<'tcx>(mcx: &mut crate::base::ModuleCx<'tcx>, it
         }
     }
     text.push('\n');
-    if win64 { text.push_str("\t.att_syntax prefix\n"); }
+    if x86_64 { text.push_str("\t.att_syntax prefix\n"); }
     mcx.asm.push((String::new(), text));
 }
 
@@ -1374,7 +1374,8 @@ pub(crate) fn codegen_naked_fn<'tcx>(
         let _ = writeln!(text, "\t.type {sym},%function");
     }
     let _ = writeln!(text, "\t.balign {align}\n{sym}:");
-    if win64 && !options.contains(rustc_ast::InlineAsmOptions::ATT_SYNTAX) {
+    let x86_64 = tcx.sess.target.arch == rustc_target::spec::Arch::X86_64;
+    if x86_64_intel_naked(&tcx.sess.target.arch, options) {
         text.push_str("\t.intel_syntax noprefix\n");
     }
     for piece in template {
@@ -1411,11 +1412,30 @@ pub(crate) fn codegen_naked_fn<'tcx>(
         }
     }
     text.push('\n');
-    if win64 { text.push_str("\t.att_syntax prefix\n"); }
+    if x86_64 { text.push_str("\t.att_syntax prefix\n"); }
     if !darwin && !coff {
         let _ = writeln!(text, "\t.size {sym}, . - {sym}\n\t.popsection");
     }
     mcx.asm.push((String::new(), text));
+}
+
+fn x86_64_intel_naked(arch: &rustc_target::spec::Arch, options: rustc_ast::InlineAsmOptions) -> bool {
+    *arch == rustc_target::spec::Arch::X86_64 && !options.contains(rustc_ast::InlineAsmOptions::ATT_SYNTAX)
+}
+
+#[cfg(test)]
+mod naked_tests {
+    use rustc_ast::InlineAsmOptions;
+    use rustc_target::spec::Arch;
+
+    use super::x86_64_intel_naked;
+
+    #[test]
+    fn naked_intel_syntax_enabled_for_all_x86_64_targets() {
+        assert!(x86_64_intel_naked(&Arch::X86_64, InlineAsmOptions::empty()));
+        assert!(!x86_64_intel_naked(&Arch::X86_64, InlineAsmOptions::ATT_SYNTAX));
+        assert!(!x86_64_intel_naked(&Arch::AArch64, InlineAsmOptions::empty()));
+    }
 }
 
 #[path = "asm_x86.rs"]

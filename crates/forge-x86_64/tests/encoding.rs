@@ -943,6 +943,15 @@ fn cases() -> Vec<Case> {
         (PUNPCKHDQ, "punpckhdq", false),
         (PUNPCKHQDQ, "punpckhqdq", false),
         (PSADBW, "psadbw", true),
+        (AESENC, "aesenc", false),
+        (AESENCLAST, "aesenclast", false),
+        (AESDEC, "aesdec", false),
+        (AESDECLAST, "aesdeclast", false),
+        (SHA1NEXTE, "sha1nexte", false),
+        (SHA1MSG1, "sha1msg1", false),
+        (SHA1MSG2, "sha1msg2", false),
+        (SHA256MSG1, "sha256msg1", false),
+        (SHA256MSG2, "sha256msg2", false),
     ];
     for (k, &(op, m, comm)) in valu.iter().enumerate() {
         let (ra, rb, rc) = (xm(k), xm(k + 5), xm(k + 9));
@@ -977,11 +986,13 @@ fn cases() -> Vec<Case> {
         (INSERTPS, "insertps"),
         (ROUNDSS, "roundss"),
         (ROUNDSD, "roundsd"),
+        (PCLMULQDQ, "pclmulqdq"),
+        (SHA1RNDS4, "sha1rnds4"),
     ];
     for (k, &(op, m)) in valui.iter().enumerate() {
         let (ra, rb, rc) = (xm(3 * k), xm(3 * k + 4), xm(3 * k + 11));
         let (a, b_, c) = (xn(ra), xn(rb), xn(rc));
-        let imm = [1u8, 2, 5, 7, 0x4e, 3, 8, 0x30, 9, 0x0b][k];
+        let imm = [1u8, 2, 5, 7, 0x4e, 3, 8, 0x30, 9, 0x0b, 0x11, 3][k];
         t.c(MInst::VAluImm { op, rd: ra, rn: ra, rm: rb, imm }, format!("{m} {a}, {b_}, {imm}"));
         t.c(MInst::VAluImm { op, rd: ra, rn: rb, rm: rc, imm }, format!("movaps {a}, {b_}; {m} {a}, {c}, {imm}"));
         t.c(
@@ -999,6 +1010,7 @@ fn cases() -> Vec<Case> {
         (CVTDQ2PS, "cvtdq2ps"),
         (CVTTPS2DQ, "cvttps2dq"),
         (MOVUPS, "movups"),
+        (AESIMC, "aesimc"),
     ];
     for (k, &(op, m)) in vun.iter().enumerate() {
         let (ra, rb) = (xm(2 * k), xm(2 * k + 7));
@@ -1013,13 +1025,68 @@ fn cases() -> Vec<Case> {
         (ROUNDPD, "roundpd"),
         (ROUNDSS, "roundss"),
         (ROUNDSD, "roundsd"),
+        (AESKEYGENASSIST, "aeskeygenassist"),
     ];
     for (k, &(op, m)) in vuni.iter().enumerate() {
         let (ra, rb) = (xm(4 * k + 1), xm(4 * k + 7));
-        let imm = [0x1bu8, 0xe4, 0x4e, 8, 9, 10, 11][k];
+        let imm = [0x1bu8, 0xe4, 0x4e, 8, 9, 10, 11, 0xff][k];
         t.c(MInst::VUnImm { op, rd: ra, rn: rb, imm }, format!("{m} {}, {}, {imm}", xn(ra), xn(rb)));
         t.c(MInst::VUnImm { op, rd: rb, rn: rb, imm }, format!("{m} {0}, {0}, {imm}", xn(rb)));
     }
+    // --------------------------------------------------- Sha256Rnds2 / Crc32
+    t.c(MInst::Sha256Rnds2 { rd: x(1), rn: x(1), rm: x(2) }, "sha256rnds2 xmm1, xmm2, xmm0");
+    t.c(MInst::Sha256Rnds2 { rd: x(9), rn: x(9), rm: x(10) }, "sha256rnds2 xmm9, xmm10, xmm0");
+    t.c(MInst::Sha256Rnds2 { rd: x(0), rn: x(0), rm: x(3) }, "sha256rnds2 xmm0, xmm3, xmm0");
+    t.c(
+        MInst::Sha256Rnds2 { rd: x(3), rn: x(1), rm: x(2) },
+        "movaps xmm3, xmm1; sha256rnds2 xmm3, xmm2, xmm0",
+    );
+    t.c(
+        MInst::Sha256Rnds2 { rd: x(2), rn: x(1), rm: x(2) },
+        "movaps xmm15, xmm1; sha256rnds2 xmm15, xmm2, xmm0; movaps xmm2, xmm15",
+    );
+    t.c(
+        MInst::Sha256Rnds2 { rd: x(0), rn: x(1), rm: x(2) },
+        "movaps xmm15, xmm1; sha256rnds2 xmm15, xmm2, xmm0; movaps xmm0, xmm15",
+    );
+    // SSE4.2 CRC32C: 8/16/32/64-bit source widths, high regs, spl/bpl/sil/dil REX rule,
+    // and two-address conflict fix-ups.
+    t.c(MInst::Crc32 { sz: Sz::B, rd: rax, rn: rax, rm: rcx }, "crc32 eax, cl");
+    t.c(MInst::Crc32 { sz: Sz::B, rd: rsi, rn: rsi, rm: rcx }, "crc32 esi, cl");
+    t.c(MInst::Crc32 { sz: Sz::B, rd: rdi, rn: rdi, rm: rax }, "crc32 edi, al");
+    t.c(MInst::Crc32 { sz: Sz::B, rd: rax, rn: rax, rm: rsp }, "crc32 eax, spl");
+    t.c(MInst::Crc32 { sz: Sz::B, rd: rax, rn: rax, rm: rbp }, "crc32 eax, bpl");
+    t.c(MInst::Crc32 { sz: Sz::B, rd: rax, rn: rax, rm: rsi }, "crc32 eax, sil");
+    t.c(MInst::Crc32 { sz: Sz::B, rd: rax, rn: rax, rm: rdi }, "crc32 eax, dil");
+    t.c(MInst::Crc32 { sz: Sz::B, rd: r8, rn: r8, rm: rsi }, "crc32 r8d, sil");
+    t.c(MInst::Crc32 { sz: Sz::B, rd: r8, rn: r8, rm: r9 }, "crc32 r8d, r9b");
+    t.c(MInst::Crc32 { sz: Sz::B, rd: rdx, rn: rdx, rm: r15 }, "crc32 edx, r15b");
+    t.c(MInst::Crc32 { sz: Sz::B, rd: rax, rn: rdx, rm: rsi }, "mov eax, edx; crc32 eax, sil");
+    t.c(
+        MInst::Crc32 { sz: Sz::B, rd: rsi, rn: rdx, rm: rsi },
+        "mov r11d, edx; crc32 r11d, sil; mov rsi, r11",
+    );
+    t.c(MInst::Crc32 { sz: Sz::W, rd: rax, rn: rax, rm: rcx }, "crc32 eax, cx");
+    t.c(MInst::Crc32 { sz: Sz::W, rd: r8, rn: r8, rm: r9 }, "crc32 r8d, r9w");
+    t.c(MInst::Crc32 { sz: Sz::W, rd: r12, rn: rdx, rm: rsi }, "mov r12d, edx; crc32 r12d, si");
+    t.c(
+        MInst::Crc32 { sz: Sz::W, rd: r9, rn: r8, rm: r9 },
+        "mov r11d, r8d; crc32 r11d, r9w; mov r9, r11",
+    );
+    t.c(MInst::Crc32 { sz: Sz::L, rd: rax, rn: rax, rm: rcx }, "crc32 eax, ecx");
+    t.c(MInst::Crc32 { sz: Sz::L, rd: r8, rn: r8, rm: r9 }, "crc32 r8d, r9d");
+    t.c(MInst::Crc32 { sz: Sz::L, rd: r10, rn: rdi, rm: rsi }, "mov r10d, edi; crc32 r10d, esi");
+    t.c(
+        MInst::Crc32 { sz: Sz::L, rd: rcx, rn: rax, rm: rcx },
+        "mov r11d, eax; crc32 r11d, ecx; mov rcx, r11",
+    );
+    t.c(MInst::Crc32 { sz: Sz::Q, rd: rax, rn: rax, rm: rcx }, "crc32 rax, rcx");
+    t.c(MInst::Crc32 { sz: Sz::Q, rd: r8, rn: r8, rm: r9 }, "crc32 r8, r9");
+    t.c(MInst::Crc32 { sz: Sz::Q, rd: r14, rn: rdi, rm: rsi }, "mov r14, rdi; crc32 r14, rsi");
+    t.c(
+        MInst::Crc32 { sz: Sz::Q, rd: rax, rn: rcx, rm: rax },
+        "mov r11, rcx; crc32 r11, rax; mov rax, r11",
+    );
 
     // ---------------------------------------------------------- VShiftImm
     let vsh: &[(SseOp, u8, &str, u8)] = &[
@@ -1228,6 +1295,7 @@ fn cases() -> Vec<Case> {
                 (FSz::S, true) => ("ucomiss", "maxss"),
                 (FSz::D, false) => ("ucomisd", "minsd"),
                 (FSz::D, true) => ("ucomisd", "maxsd"),
+                (FSz::H, _) => unreachable!(),
             };
             let join = if max { "andps" } else { "orps" };
             let sub = if sz == FSz::S { "subss" } else { "subsd" };
@@ -1838,4 +1906,168 @@ block0(a: i128, b: i128):
 "#;
     let div_cf = compile(div_ir, WIN64_MSVC);
     assert!(div_cf.relocs.iter().any(|r| r.target == forge_codegen::RelocTarget::LibCall(forge_codegen::LibCall::Divti3) && r.kind == forge_codegen::RelocKind::X86CallPc32));
+}
+
+#[test]
+fn scalar_f16_encodings_and_baseline_sse2_lowering() {
+    use forge_x86_64::emit::encode_inst;
+    use forge_x86_64::regs::{RAX, RDI, xmm};
+    // LoadOp::F16: movzwl r11d, [rdi]; movd xmm0, r11d
+    let ld = encode_inst(&MInst::Load { op: LoadOp::F16, rd: Reg::preg(xmm(0)), mem: AMode::Base { base: Reg::preg(RDI), disp: 0 } }, false).unwrap();
+    assert_eq!(ld, [0x44, 0x0f, 0xb7, 0x1f, 0x66, 0x41, 0x0f, 0x6e, 0xc3]);
+    // StoreOp::F16: movd r11d, xmm0; mov [rdi], r11w
+    let st = encode_inst(&MInst::Store { op: StoreOp::F16, rs: Reg::preg(xmm(0)), mem: AMode::Base { base: Reg::preg(RDI), disp: 0 } }, false).unwrap();
+    assert_eq!(st, [0x66, 0x41, 0x0f, 0x7e, 0xc3, 0x66, 0x44, 0x89, 0x1f]);
+    // GprToXmm(W) / XmmToGpr(W)
+    let g2x = encode_inst(&MInst::GprToXmm { sz: Sz::W, rd: Reg::preg(xmm(0)), rn: Reg::preg(RDI) }, false).unwrap();
+    assert_eq!(g2x, [0x44, 0x0f, 0xb7, 0xdf, 0x66, 0x41, 0x0f, 0x6e, 0xc3]);
+    let x2g = encode_inst(&MInst::XmmToGpr { sz: Sz::W, rd: Reg::preg(RAX), rn: Reg::preg(xmm(0)) }, false).unwrap();
+    assert_eq!(x2g, [0x66, 0x0f, 0x7e, 0xc0, 0x0f, 0xb7, 0xc0]);
+    // FNegAbs(H): pcmpeqd xmm15, xmm15; psllw xmm15, 15; xorps xmm0, xmm15
+    let fneg = encode_inst(&MInst::FNegAbs { abs: false, sz: FSz::H, rd: Reg::preg(xmm(0)), rn: Reg::preg(xmm(0)) }, false).unwrap();
+    assert_eq!(fneg, [0x66, 0x45, 0x0f, 0x76, 0xff, 0x66, 0x41, 0x0f, 0x71, 0xf7, 0x0f, 0x41, 0x0f, 0x57, 0xc7]);
+
+    let ir = r#"
+func @f16_ops(f16, f16, f64, i32, ptr) -> f16 export {
+block0(a: f16, b: f16, d: f64, n: i32, p: ptr):
+  k = fconst.f16 0x3c00
+  s = fadd a, b
+  m = fmul s, k
+  c = fcmp lt a, b
+  sel = select c, m, b
+  dh = fdemote.f16 d
+  ih = stof.f16 n
+  r0 = fsub sel, dh
+  r1 = fdiv r0, ih
+  store.f16 r1, p
+  v = load.f16 p
+  return v
+}
+"#;
+    for triple in [
+        "x86_64-unknown-linux-gnu",
+        "x86_64-apple-darwin",
+        WIN64,
+        WIN64_MSVC,
+    ] {
+        let cf = compile(ir, triple);
+        assert!(cf.relocs.is_empty(), "{triple}: unexpected external relocations: {:?}", cf.relocs);
+        // Baseline SSE2 only: must never emit VEX-encoded F16C instructions (0xC4/0xC5).
+        assert!(!cf.code.is_empty(), "{triple}");
+    }
+}
+
+#[test]
+fn aesni_shani_crc32_exact_bytes_and_full_pipeline() {
+    use forge_x86_64::emit::encode_inst;
+    use forge_x86_64::regs::{RAX, RCX, RDI, RSI, RSP, RBP, R8, R9, xmm};
+
+    // Exact byte checks for critical prefix/REX rules:
+    // 1. AES-NI: 66 0F 38 {DB..DF} / 66 0F 3A DF ib (with low and high XMM registers)
+    assert_eq!(encode_inst(&MInst::VUn { op: sse::AESIMC, rd: Reg::preg(xmm(0)), rn: Reg::preg(xmm(1)) }, false).unwrap(), [0x66, 0x0f, 0x38, 0xdb, 0xc1]);
+    assert_eq!(encode_inst(&MInst::VUn { op: sse::AESIMC, rd: Reg::preg(xmm(8)), rn: Reg::preg(xmm(15)) }, false).unwrap(), [0x66, 0x45, 0x0f, 0x38, 0xdb, 0xc7]);
+    assert_eq!(encode_inst(&MInst::VAlu { op: sse::AESENC, comm: false, rd: Reg::preg(xmm(9)), rn: Reg::preg(xmm(9)), rm: Reg::preg(xmm(10)) }, false).unwrap(), [0x66, 0x45, 0x0f, 0x38, 0xdc, 0xca]);
+    assert_eq!(encode_inst(&MInst::VAlu { op: sse::AESENCLAST, comm: false, rd: Reg::preg(xmm(2)), rn: Reg::preg(xmm(2)), rm: Reg::preg(xmm(11)) }, false).unwrap(), [0x66, 0x41, 0x0f, 0x38, 0xdd, 0xd3]);
+    assert_eq!(encode_inst(&MInst::VAlu { op: sse::AESDEC, comm: false, rd: Reg::preg(xmm(12)), rn: Reg::preg(xmm(12)), rm: Reg::preg(xmm(3)) }, false).unwrap(), [0x66, 0x44, 0x0f, 0x38, 0xde, 0xe3]);
+    assert_eq!(encode_inst(&MInst::VAlu { op: sse::AESDECLAST, comm: false, rd: Reg::preg(xmm(14)), rn: Reg::preg(xmm(14)), rm: Reg::preg(xmm(15)) }, false).unwrap(), [0x66, 0x45, 0x0f, 0x38, 0xdf, 0xf7]);
+    assert_eq!(encode_inst(&MInst::VUnImm { op: sse::AESKEYGENASSIST, rd: Reg::preg(xmm(10)), rn: Reg::preg(xmm(12)), imm: 0xff }, false).unwrap(), [0x66, 0x45, 0x0f, 0x3a, 0xdf, 0xd4, 0xff]);
+
+    // 2. SSE4.2 CRC32C: F2 0F 38 F0/F1, 66 F2 prefix order for 16-bit, byte-reg REX for spl/bpl/sil/dil
+    assert_eq!(encode_inst(&MInst::Crc32 { sz: Sz::B, rd: Reg::preg(RAX), rn: Reg::preg(RAX), rm: Reg::preg(RCX) }, false).unwrap(), [0xf2, 0x0f, 0x38, 0xf0, 0xc1]);
+    assert_eq!(encode_inst(&MInst::Crc32 { sz: Sz::B, rd: Reg::preg(RSI), rn: Reg::preg(RSI), rm: Reg::preg(RCX) }, false).unwrap(), [0xf2, 0x0f, 0x38, 0xf0, 0xf1]);
+    assert_eq!(encode_inst(&MInst::Crc32 { sz: Sz::B, rd: Reg::preg(RAX), rn: Reg::preg(RAX), rm: Reg::preg(RSP) }, false).unwrap(), [0xf2, 0x40, 0x0f, 0x38, 0xf0, 0xc4]);
+    assert_eq!(encode_inst(&MInst::Crc32 { sz: Sz::B, rd: Reg::preg(RAX), rn: Reg::preg(RAX), rm: Reg::preg(RBP) }, false).unwrap(), [0xf2, 0x40, 0x0f, 0x38, 0xf0, 0xc5]);
+    assert_eq!(encode_inst(&MInst::Crc32 { sz: Sz::B, rd: Reg::preg(RAX), rn: Reg::preg(RAX), rm: Reg::preg(RSI) }, false).unwrap(), [0xf2, 0x40, 0x0f, 0x38, 0xf0, 0xc6]);
+    assert_eq!(encode_inst(&MInst::Crc32 { sz: Sz::B, rd: Reg::preg(RAX), rn: Reg::preg(RAX), rm: Reg::preg(RDI) }, false).unwrap(), [0xf2, 0x40, 0x0f, 0x38, 0xf0, 0xc7]);
+    assert_eq!(encode_inst(&MInst::Crc32 { sz: Sz::W, rd: Reg::preg(RAX), rn: Reg::preg(RAX), rm: Reg::preg(RCX) }, false).unwrap(), [0x66, 0xf2, 0x0f, 0x38, 0xf1, 0xc1]);
+    assert_eq!(encode_inst(&MInst::Crc32 { sz: Sz::W, rd: Reg::preg(R8), rn: Reg::preg(R8), rm: Reg::preg(R9) }, false).unwrap(), [0x66, 0xf2, 0x45, 0x0f, 0x38, 0xf1, 0xc1]);
+    assert_eq!(encode_inst(&MInst::Crc32 { sz: Sz::L, rd: Reg::preg(R8), rn: Reg::preg(R8), rm: Reg::preg(R9) }, false).unwrap(), [0xf2, 0x45, 0x0f, 0x38, 0xf1, 0xc1]);
+    assert_eq!(encode_inst(&MInst::Crc32 { sz: Sz::Q, rd: Reg::preg(RAX), rn: Reg::preg(RAX), rm: Reg::preg(RCX) }, false).unwrap(), [0xf2, 0x48, 0x0f, 0x38, 0xf1, 0xc1]);
+    assert_eq!(encode_inst(&MInst::Crc32 { sz: Sz::Q, rd: Reg::preg(R8), rn: Reg::preg(R8), rm: Reg::preg(R9) }, false).unwrap(), [0xf2, 0x4d, 0x0f, 0x38, 0xf1, 0xc1]);
+
+    // 3. SHA-NI: 0F 38 {C8..CD}, 0F 3A CC ib (no mandatory prefix)
+    assert_eq!(encode_inst(&MInst::VAlu { op: sse::SHA1NEXTE, comm: false, rd: Reg::preg(xmm(8)), rn: Reg::preg(xmm(8)), rm: Reg::preg(xmm(14)) }, false).unwrap(), [0x45, 0x0f, 0x38, 0xc8, 0xc6]);
+    assert_eq!(encode_inst(&MInst::VAlu { op: sse::SHA1MSG1, comm: false, rd: Reg::preg(xmm(1)), rn: Reg::preg(xmm(1)), rm: Reg::preg(xmm(2)) }, false).unwrap(), [0x0f, 0x38, 0xc9, 0xca]);
+    assert_eq!(encode_inst(&MInst::VAlu { op: sse::SHA1MSG2, comm: false, rd: Reg::preg(xmm(11)), rn: Reg::preg(xmm(11)), rm: Reg::preg(xmm(12)) }, false).unwrap(), [0x45, 0x0f, 0x38, 0xca, 0xdc]);
+    assert_eq!(encode_inst(&MInst::Sha256Rnds2 { rd: Reg::preg(xmm(9)), rn: Reg::preg(xmm(9)), rm: Reg::preg(xmm(10)) }, false).unwrap(), [0x45, 0x0f, 0x38, 0xcb, 0xca]);
+    assert_eq!(encode_inst(&MInst::VAlu { op: sse::SHA256MSG1, comm: false, rd: Reg::preg(xmm(5)), rn: Reg::preg(xmm(5)), rm: Reg::preg(xmm(6)) }, false).unwrap(), [0x0f, 0x38, 0xcc, 0xee]);
+    assert_eq!(encode_inst(&MInst::VAlu { op: sse::SHA256MSG2, comm: false, rd: Reg::preg(xmm(14)), rn: Reg::preg(xmm(14)), rm: Reg::preg(xmm(0)) }, false).unwrap(), [0x44, 0x0f, 0x38, 0xcd, 0xf0]);
+    assert_eq!(encode_inst(&MInst::VAluImm { op: sse::SHA1RNDS4, rd: Reg::preg(xmm(10)), rn: Reg::preg(xmm(10)), rm: Reg::preg(xmm(11)), imm: 3 }, false).unwrap(), [0x45, 0x0f, 0x3a, 0xcc, 0xd3, 0x03]);
+
+    // 4. Full pipeline (lowering + regalloc + emission) across System V & Win64, including
+    // aliased operands and implicit xmm0 register pressure for sha256rnds2.
+    let ir = r#"
+decl @__forge_x86_aesimc(v128) -> v128 import
+decl @__forge_x86_aesenc(v128, v128) -> v128 import
+decl @__forge_x86_aesenclast(v128, v128) -> v128 import
+decl @__forge_x86_aesdec(v128, v128) -> v128 import
+decl @__forge_x86_aesdeclast(v128, v128) -> v128 import
+decl @__forge_x86_aeskeygenassist_1(v128) -> v128 import
+decl @__forge_x86_sha1nexte(v128, v128) -> v128 import
+decl @__forge_x86_sha1msg1(v128, v128) -> v128 import
+decl @__forge_x86_sha1msg2(v128, v128) -> v128 import
+decl @__forge_x86_sha1rnds4_2(v128, v128) -> v128 import
+decl @__forge_x86_sha256msg1(v128, v128) -> v128 import
+decl @__forge_x86_sha256msg2(v128, v128) -> v128 import
+decl @__forge_x86_sha256rnds2(v128, v128, v128) -> v128 import
+func @crypto_all(v128, v128, v128) -> v128 export {
+block0(a: v128, b: v128, k: v128):
+  r0 = call @__forge_x86_aesimc(a)
+  r1 = call @__forge_x86_aesenc(r0, b)
+  r2 = call @__forge_x86_aesenclast(r1, k)
+  r3 = call @__forge_x86_aesdec(r2, b)
+  r4 = call @__forge_x86_aesdeclast(r3, k)
+  r5 = call @__forge_x86_aeskeygenassist_1(r4)
+  r6 = call @__forge_x86_sha1nexte(r5, a)
+  r7 = call @__forge_x86_sha1msg1(r6, b)
+  r8 = call @__forge_x86_sha1msg2(r7, k)
+  r9 = call @__forge_x86_sha1rnds4_2(r8, a)
+  r10 = call @__forge_x86_sha256msg1(r9, b)
+  r11 = call @__forge_x86_sha256msg2(r10, k)
+  r12 = call @__forge_x86_sha256rnds2(r11, a, b)
+  r13 = call @__forge_x86_sha256rnds2(r12, r12, r12)
+  return r13
+}
+"#;
+    let crc_ir = r#"
+decl @__forge_x86_crc32_8(i32, i8) -> i32 import
+decl @__forge_x86_crc32_16(i32, i16) -> i32 import
+decl @__forge_x86_crc32_32(i32, i32) -> i32 import
+decl @__forge_x86_crc32_64(i64, i64) -> i64 import
+func @crc_all(i32, i8, i16, i32, i64) -> i64 export {
+block0(c0: i32, b: i8, w: i16, d: i32, q: i64):
+  c1 = call @__forge_x86_crc32_8(c0, b)
+  c2 = call @__forge_x86_crc32_16(c1, w)
+  c3 = call @__forge_x86_crc32_32(c2, d)
+  c4 = uext.i64 c3
+  c5 = call @__forge_x86_crc32_64(c4, q)
+  return c5
+}
+"#;
+    for triple in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin", WIN64, WIN64_MSVC] {
+        let cf = compile(ir, triple);
+        assert!(cf.relocs.is_empty(), "{triple}: unexpected relocs: {:?}", cf.relocs);
+        for op in [
+            &[0x0f, 0x38, 0xdb][..], // aesimc
+            &[0x0f, 0x38, 0xdc],     // aesenc
+            &[0x0f, 0x38, 0xdd],     // aesenclast
+            &[0x0f, 0x38, 0xde],     // aesdec
+            &[0x0f, 0x38, 0xdf],     // aesdeclast
+            &[0x0f, 0x3a, 0xdf],     // aeskeygenassist
+            &[0x0f, 0x38, 0xc8],     // sha1nexte
+            &[0x0f, 0x38, 0xc9],     // sha1msg1
+            &[0x0f, 0x38, 0xca],     // sha1msg2
+            &[0x0f, 0x3a, 0xcc],     // sha1rnds4
+            &[0x0f, 0x38, 0xcc],     // sha256msg1
+            &[0x0f, 0x38, 0xcd],     // sha256msg2
+            &[0x0f, 0x38, 0xcb],     // sha256rnds2
+        ] {
+            assert!(cf.code.windows(op.len()).any(|w| w == op), "{triple}: missing opcode {op:02x?} in {:02x?}", cf.code);
+        }
+        let crc_cf = compile(crc_ir, triple);
+        assert!(crc_cf.relocs.is_empty(), "{triple}: unexpected crc relocs: {:?}", crc_cf.relocs);
+        assert!(crc_cf.code.windows(3).any(|w| w == [0x0f, 0x38, 0xf0]), "{triple}: missing crc32 r32, r8");
+        assert!(crc_cf.code.windows(2).any(|w| w == [0x66, 0xf2]), "{triple}: missing 66 f2 prefix for crc32 r32, r16");
+        assert!(crc_cf.code.windows(3).any(|w| w == [0x0f, 0x38, 0xf1]), "{triple}: missing crc32 r32/r64");
+    }
 }

@@ -923,11 +923,11 @@ block2:
     let m = parse(&src);
     let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
     let base = crate::inline::inline_cost(f);
-    assert_eq!(crate::inline::callee_cost(f, &m.decls, 0), base);
-    assert_eq!(crate::inline::callee_cost(f, &m.decls, 10), base + 20, "the two @opaque calls of block0: not @sink, not the cold block");
+    assert_eq!(crate::inline::callee_cost(f, &m.decls, 0, &[]), base);
+    assert_eq!(crate::inline::callee_cost(f, &m.decls, 10, &[]), base + 20, "the two @opaque calls of block0: not @sink, not the cold block");
     let mut abort = m.decls.clone();
     abort.unwind = false;
-    assert_eq!(crate::inline::callee_cost(f, &abort, 10), base);
+    assert_eq!(crate::inline::callee_cost(f, &abort, 10, &[]), base);
 }
 
 #[test]

@@ -190,7 +190,7 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     for dd in &d.datas {
         write!(out, "data @{} {} {} align {}", dd.name, dd.linkage.name(), dd.kind.name(), dd.align)?;
         if dd.kind == DataKind::Zeroed {
-            writeln!(out, " zero {}", dd.bytes.len())?;
+            write!(out, " zero {}", dd.bytes.len())?;
         } else {
             out.push_str(" = ");
             write_bytes(out, &dd.bytes);
@@ -200,8 +200,15 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
                     write!(out, "{:+}", r.addend)?;
                 }
             }
-            writeln!(out)?;
         }
+        if dd.used {
+            out.push_str(" used");
+        }
+        if let Some(s) = &dd.section {
+            out.push_str(" section ");
+            write_bytes(out, s.as_bytes());
+        }
+        writeln!(out)?;
     }
     Ok(())
 }

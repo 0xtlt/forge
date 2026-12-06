@@ -2908,3 +2908,25 @@ block3:
     let _ = std::fs::remove_dir_all(&tmp);
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
 }
+
+#[test]
+fn compacts_more_than_128_simultaneously_live_locals() {
+    use std::fmt::Write as _;
+    let mut ir = String::from("ptr32\ndecl @src() -> i32 import\nfunc @f(i32) -> i32 export {\nblock0(p: i32):\n");
+    writeln!(ir, "  v0 = call @src()").unwrap();
+    for i in 1..=130 {
+        writeln!(ir, "  v{i} = call @src()").unwrap();
+    }
+    writeln!(ir, "  acc0 = iadd p, v0\n  acc1 = iadd acc0, v0").unwrap();
+    for i in 1..=130 {
+        writeln!(ir, "  t{i}a = iadd acc{i}, v{i}\n  t{i}b = iadd t{i}a, v{i}\n  acc{} = iadd t{i}b, v{i}", i + 1).unwrap();
+    }
+    writeln!(ir, "  z = iconst.i32 0\n  cond = icmp eq acc131, z\n  brif cond, block2, block1").unwrap();
+    writeln!(ir, "block1:\n  _d = call @src()\n  jump block2").unwrap();
+    writeln!(ir, "block2:\n  return acc131\n}}").unwrap();
+    let m = forge_ir::parse::parse_module(&ir).unwrap();
+    forge_ir::verify::verify_module(&m).unwrap();
+    let compiled = crate::lower::compile_function(&m.decls, m.bodies.iter().flatten().next().unwrap()).unwrap();
+    assert!(declared_locals(&compiled.code) >= 131);
+    let _ = validate_wasm_object(&compile_wasm_module(&m));
+}

@@ -218,6 +218,8 @@ fn exe_suffix(triple: &str) -> &'static str {
         ".exe"
     } else if is_wasm(triple) {
         ".wasm"
+    } else if triple.ends_with("-uefi") {
+        ".efi"
     } else {
         ""
     }
@@ -401,6 +403,8 @@ struct Project {
     name: String,
     version: String,
     manifest: PathBuf,
+    /// Cargo's package ID when building the manifest alone selects other members.
+    build_package: Option<String>,
     /// The package's directory.
     dir: PathBuf,
     workspace_root: PathBuf,
@@ -482,10 +486,14 @@ impl Project {
             Some(config) => config,
             None => parse_config(metadata.get("metadata").unwrap_or(&Value::Null))?.unwrap_or_default(),
         };
+        let workspace_root = metadata.get("workspace_root").and_then(Value::as_str).map_or_else(|| dir.clone(), PathBuf::from);
+        let id = text("id")?;
+        let build_package = (dir == workspace_root && !strs(metadata, "workspace_default_members").eq([id.as_str()])).then_some(id);
         Ok(Project {
             name: text("name")?,
             version: text("version")?,
-            workspace_root: metadata.get("workspace_root").and_then(Value::as_str).map_or_else(|| dir.clone(), PathBuf::from),
+            workspace_root,
+            build_package,
             bins: bins_of(package),
             gated_bins,
             cdylibs,
@@ -773,6 +781,9 @@ impl Plan {
                 build.extend(["--profile".into(), plan.profile.clone()]);
             }
             build.extend(["--target".into(), triple.clone(), "--manifest-path".into(), plan.manifest.display().to_string()]);
+            if let Some(id) = &project.build_package {
+                build.extend(["--package".into(), id.clone()]);
+            }
             build.extend(opts.bins.iter().flat_map(|bin| ["--bin".to_string(), bin.clone()]));
             build.push("--message-format=json-render-diagnostics".into());
             build.extend(extra.iter().cloned());
@@ -1145,13 +1156,8 @@ impl OutLock {
             file.lock().map_err(err)?;
             // The run that had the lock removed the file: this lock is on a
             // file nobody else will open. Again, on the one that is there.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let current = matches!((file.metadata(), fs::symlink_metadata(&path)), (Ok(ours), Ok(there)) if ours.dev() == there.dev() && ours.ino() == there.ino());
-                if !current {
-                    continue;
-                }
+            if !Self::still_named(&file, &path) {
+                continue;
             }
             return Ok(OutLock {
                 file,
@@ -1159,6 +1165,18 @@ impl OutLock {
                 path,
             });
         }
+    }
+
+    /// Is `file` the one at `path`? Only Unix removes the file on drop.
+    #[cfg(unix)]
+    fn still_named(file: &fs::File, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        matches!((file.metadata(), fs::symlink_metadata(path)), (Ok(ours), Ok(there)) if ours.dev() == there.dev() && ours.ino() == there.ino())
+    }
+
+    #[cfg(not(unix))]
+    fn still_named(_: &fs::File, _: &Path) -> bool {
+        true
     }
 }
 
@@ -1880,6 +1898,7 @@ mod tests {
         assert_eq!(Format::parse("tgz"), Some(Format::TarGz));
         assert!(parse_format("7z").unwrap_err().contains("unknown format `7z`"));
         assert_eq!([exe_suffix(MACOS_ARM64), exe_suffix(wrapper::WINDOWS_MSVC), exe_suffix(WASI)], ["", ".exe", ".wasm"]);
+        assert_eq!(exe_suffix("x86_64-unknown-uefi"), ".efi");
     }
 
     #[test]

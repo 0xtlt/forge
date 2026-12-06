@@ -104,7 +104,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
     let name = intrinsic.as_str();
 
     if name.starts_with("simd_") {
-        crate::simd::codegen_simd_intrinsic_call(fx, intrinsic, args, ret, source_info.span);
+        crate::simd::codegen_simd_intrinsic_call(fx, intrinsic, generic_args, args, ret, source_info.span);
         finish(fx, target);
         return Ok(());
     }
@@ -202,6 +202,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             };
             ret.write_cvalue(fx, r);
         }
+        #[cfg(forge_rustc_1_100)]
         sym::integer_max | sym::integer_min if ret.layout().size <= Size::from_bits(64) => {
             args!(fx, args => (lhs, rhs));
             let signed = type_sign(lhs.layout().ty);
@@ -324,13 +325,70 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                     let v = fx.bcx.load(ty, MemFlags::VOLATILE, p, 0);
                     ret.write_cvalue(fx, CValue::by_val(v, inner));
                 }
-                _ => {
-                    let v = CValue::by_ref(Pointer::new(p), inner);
-                    ret.write_cvalue(fx, v);
+                BackendRepr::ScalarPair { a, b, b_offset } => {
+                    let (ta, tb) = (fx.scalar_ty(a), fx.scalar_ty(b));
+                    let va = fx.bcx.load(ta, MemFlags::VOLATILE, p, 0);
+                    let vb = fx.bcx.load(tb, MemFlags::VOLATILE, p, b_offset.bytes() as i32);
+                    ret.write_cvalue(fx, CValue::by_val_pair(va, vb, inner));
                 }
+                _ if inner.size.bytes() > 0 => {
+                    let dst = if ret.try_to_ptr().is_some() { ret } else { CPlace::new_stack_slot(fx, inner) };
+                    let dst_addr = dst.to_ptr().get_addr(fx);
+                    let count = fx.bcx.iconst(fx.ptr_ty(), 1);
+                    let align = if intrinsic == sym::unaligned_volatile_load { 1 } else { inner.align.bytes() };
+                    volatile::copy_with(
+                        &mut fx.bcx,
+                        false,
+                        dst_addr,
+                        p,
+                        count,
+                        inner.size.bytes(),
+                        align,
+                        MemFlags::VOLATILE,
+                        MemFlags::default(),
+                    );
+                    if ret.try_to_ptr().is_none() {
+                        let v = dst.to_cvalue(fx);
+                        ret.write_cvalue(fx, v);
+                    }
+                }
+                _ => {}
             }
         }
-        sym::volatile_store | sym::unaligned_volatile_store | sym::nontemporal_store => {
+        sym::volatile_store | sym::unaligned_volatile_store => {
+            args!(fx, args => (ptr, val));
+            let p = ptr.load_scalar(fx);
+            match val.layout().backend_repr {
+                BackendRepr::Scalar(_) => {
+                    let v = val.load_scalar(fx);
+                    fx.bcx.store(MemFlags::VOLATILE, v, p, 0);
+                }
+                BackendRepr::ScalarPair { b_offset, .. } => {
+                    let (a, b) = val.load_scalar_pair(fx);
+                    fx.bcx.store(MemFlags::VOLATILE, a, p, 0);
+                    fx.bcx.store(MemFlags::VOLATILE, b, p, b_offset.bytes() as i32);
+                }
+                _ if val.layout().size.bytes() > 0 => {
+                    let (src, _) = val.force_stack(fx);
+                    let src_addr = src.get_addr(fx);
+                    let count = fx.bcx.iconst(fx.ptr_ty(), 1);
+                    let align = if intrinsic == sym::unaligned_volatile_store { 1 } else { val.layout().align.bytes() };
+                    volatile::copy_with(
+                        &mut fx.bcx,
+                        false,
+                        p,
+                        src_addr,
+                        count,
+                        val.layout().size.bytes(),
+                        align,
+                        MemFlags::default(),
+                        MemFlags::VOLATILE,
+                    );
+                }
+                _ => {}
+            }
+        }
+        sym::nontemporal_store => {
             args!(fx, args => (ptr, val));
             let p = ptr.load_scalar(fx);
             match val.layout().backend_repr {
@@ -934,7 +992,19 @@ fn codegen_float_intrinsic<'tcx>(
         "pow" | "powf" => libcall(fx, "powf", "pow", 2),
         "fma" | "fmuladd" if ty == Type::F16 => {
             let vals: Vec<Value> = args[..3].iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
-            fx.lib_call("__forge_a64_fma16", &[ty; 3], &[ty], &vals)[0]
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+                fx.lib_call("__forge_a64_fma16", &[ty; 3], &[ty], &vals)[0]
+            } else {
+                // In binary64 (53-bit significand), a*b of two binary16 inputs (22 bits)
+                // is exact, and (a*b) + c followed by single-rounded demotion to binary16
+                // has no double rounding for any finite, zero, inf, or NaN f16 triple.
+                let a = fx.bcx.unary(UnaryOp::FPromote, Type::F64, vals[0]);
+                let b = fx.bcx.unary(UnaryOp::FPromote, Type::F64, vals[1]);
+                let c = fx.bcx.unary(UnaryOp::FPromote, Type::F64, vals[2]);
+                let prod = fx.bcx.binary(BinaryOp::Fmul, a, b);
+                let sum = fx.bcx.binary(BinaryOp::Fadd, prod, c);
+                fx.bcx.unary(UnaryOp::FDemote, Type::F16, sum)
+            }
         }
         "fma" | "fmuladd" if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 => {
             let vals: Vec<Value> = args[..3].iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
@@ -961,14 +1031,14 @@ fn codegen_float_intrinsic<'tcx>(
 }
 
 #[cfg(forge_rustc_1_102)]
-type GenericArgs<'tcx> = ty::GenericArgs<'tcx>;
+pub(crate) type GenericArgs<'tcx> = ty::GenericArgs<'tcx>;
 #[cfg(not(forge_rustc_1_102))]
-type GenericArgs<'tcx> = ty::GenericArgsRef<'tcx>;
+pub(crate) type GenericArgs<'tcx> = ty::GenericArgsRef<'tcx>;
 
 /// The ordering an atomic intrinsic is instantiated with: its const generic
 /// argument `idx`, a `core::intrinsics::AtomicOrdering`.
 fn atomic_order<'tcx>(args: GenericArgs<'tcx>, idx: usize) -> AtomicOrdering {
-    #[cfg(not(forge_rustc_1_102))]
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
     use rustc_middle::ty::consts::ConstExt;
     let discr = args.const_at(idx).to_value().to_branch()[0].to_leaf();
     match discr.to_atomic_ordering() {
@@ -1100,11 +1170,25 @@ mod volatile {
 
     /// Copies `count` elements of `elem` bytes; with `overlap`, like `memmove`.
     pub(super) fn copy(bcx: &mut FunctionBuilder<'_>, overlap: bool, dst: Value, src: Value, count: Value, elem: u64, align: u64) {
+        copy_with(bcx, overlap, dst, src, count, elem, align, MemFlags::VOLATILE, MemFlags::VOLATILE);
+    }
+
+    pub(super) fn copy_with(
+        bcx: &mut FunctionBuilder<'_>,
+        overlap: bool,
+        dst: Value,
+        src: Value,
+        count: Value,
+        elem: u64,
+        align: u64,
+        load_flags: MemFlags,
+        store_flags: MemFlags,
+    ) {
         if let Some(n) = const_extent(bcx, count, elem) {
             // Everything is read before anything is written.
-            let vals: Vec<_> = pieces(n).map(|(off, ty)| (off, bcx.load(ty, MemFlags::VOLATILE, src, off))).collect();
+            let vals: Vec<_> = pieces(n).map(|(off, ty)| (off, bcx.load(ty, load_flags, src, off))).collect();
             for (off, v) in vals {
-                bcx.store(MemFlags::VOLATILE, v, dst, off);
+                bcx.store(store_flags, v, dst, off);
             }
             return;
         }
@@ -1113,8 +1197,8 @@ mod volatile {
         let access = |step: u64| {
             move |bcx: &mut FunctionBuilder<'_>, off: Value| {
                 let (s, d) = (bcx.iadd(src, off), bcx.iadd(dst, off));
-                let v = bcx.load(int_of(step), MemFlags::VOLATILE, s, 0);
-                bcx.store(MemFlags::VOLATILE, v, d, 0);
+                let v = bcx.load(int_of(step), load_flags, s, 0);
+                bcx.store(store_flags, v, d, 0);
             }
         };
         let forward = |bcx: &mut FunctionBuilder<'_>| {
@@ -1297,6 +1381,148 @@ mod volatile {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn asymmetric_volatile_flags_survive_when_the_other_side_is_dead() {
+            for elem in [24u64, 80] {
+                let read = optimized(80, Some(1), |b, d, s, n| {
+                    copy_with(b, false, d, s, n, elem, 8, MemFlags::VOLATILE, MemFlags::default());
+                });
+                assert!(read.loads >= 1 && read.stores == 0 && read.memops == 0, "elem={elem}: {read:?}");
+                let write = optimized(80, Some(1), |b, d, s, n| {
+                    copy_with(b, false, s, d, n, elem, 8, MemFlags::default(), MemFlags::VOLATILE);
+                });
+                assert!(write.stores >= 1 && write.memops == 0, "elem={elem}: {write:?}");
+            }
+        }
+
+        #[test]
+        fn volatile_load_and_store_of_non_scalars_stay_volatile() {
+            let lib_name = if cfg!(target_os = "windows") {
+                "rustc_codegen_forge.dll"
+            } else if cfg!(target_os = "macos") {
+                "librustc_codegen_forge.dylib"
+            } else {
+                "librustc_codegen_forge.so"
+            };
+            let plugin = std::env::var_os("FORGE_BACKEND")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    let exe = std::env::current_exe().ok()?;
+                    exe.ancestors().take(6).map(|d| d.join(lib_name)).find(|p| p.is_file())
+                })
+                .or_else(|| {
+                    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../target-plugin/release")
+                        .join(lib_name);
+                    p.is_file().then_some(p)
+                });
+            let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+                eprintln!("skipped: {lib_name} not built yet");
+                return;
+            };
+            let dir = std::env::temp_dir().join(format!("forge-vol-nonscalar-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let rs = dir.join("probe.rs");
+            let obj = dir.join("probe.o");
+            std::fs::write(
+                &rs,
+                r#"
+use std::ptr::{read_volatile, write_volatile};
+
+#[unsafe(no_mangle)]
+pub unsafe fn vol_read_pair(p: *const (u64, u64)) -> u64 {
+    let _ = unsafe { read_volatile(p) };
+    42
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn vol_write_pair(p: *mut (u64, u64)) {
+    unsafe {
+        write_volatile(p, (10, 20));
+        write_volatile(p, (30, 40));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn vol_read_mem(p: *const [u64; 3]) -> u64 {
+    let _ = unsafe { read_volatile(p) };
+    42
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn vol_write_mem(p: *mut [u64; 3]) {
+    unsafe {
+        write_volatile(p, [1, 2, 3]);
+        write_volatile(p, [4, 5, 6]);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn vol_read_large(p: *const [u8; 80]) -> u64 {
+    let _ = unsafe { read_volatile(p) };
+    42
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn vol_write_large(p: *mut [u8; 80], v: &[u8; 80]) {
+    unsafe { write_volatile(p, *v) };
+}
+"#,
+            )
+            .unwrap();
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let out = std::process::Command::new(&rustc)
+                .env("FORGE_DUMP_MODULE", "1")
+                .env("FORGE_EXPERIMENTAL_WINDOWS", "1")
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .args(["--crate-type=lib", "--edition=2024", "-Copt-level=3", "-Cpanic=abort", "--emit=obj"])
+                .arg(&rs)
+                .arg("-o")
+                .arg(&obj)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "rustc failed:\n{stderr}");
+
+            // Extract dumped module body and optimize at O3 so dead non-volatile
+            // operations are eliminated just as in real builds.
+            let banner = "; ===== module ";
+            let ir = stderr
+                .split_once(banner)
+                .and_then(|(_, rest)| rest.split_once('\n'))
+                .map(|(_, body)| body)
+                .unwrap_or_else(|| panic!("missing module dump:\n{stderr}"));
+            let mut m = forge_ir::parse::parse_module(ir).expect("dumped IR parses");
+            forge::optimize_module(&mut m, forge::OptLevel::O3);
+
+            let counts = |name: &str| {
+                let id = m.decls.func_by_name(name).unwrap_or_else(|| panic!("missing {name}"));
+                let f = m.bodies[id.index()].as_ref().unwrap();
+                let (mut loads, mut stores) = (0usize, 0usize);
+                for &b in &f.layout {
+                    for &i in f.block_insts(b) {
+                        match *f.inst(i) {
+                            InstData::Load { flags, .. } if flags.contains(MemFlags::VOLATILE) => loads += 1,
+                            InstData::Store { flags, .. } if flags.contains(MemFlags::VOLATILE) => stores += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                (loads, stores)
+            };
+
+            assert_eq!(counts("vol_read_pair"), (2, 0));
+            assert_eq!(counts("vol_write_pair"), (0, 4));
+            assert_eq!(counts("vol_read_mem"), (3, 0));
+            assert_eq!(counts("vol_write_mem"), (0, 6));
+            let (l, s) = counts("vol_read_large");
+            assert!(l >= 1 && s == 0, "vol_read_large: ({l}, {s})");
+            let (l, s) = counts("vol_write_large");
+            assert!(l == 0 && s >= 1, "vol_write_large: ({l}, {s})");
         }
     }
 }

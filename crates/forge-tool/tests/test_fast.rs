@@ -185,6 +185,10 @@ impl Project {
 
     /// The same, with these variables set.
     fn test_with(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
+        self.test_with_global(&[], args, env)
+    }
+
+    fn test_with_global(&self, global: &[&str], args: &[&str], env: &[(&str, &str)]) -> Run {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
         let backend = std::env::var_os("FORGE_BACKEND");
         for (name, _) in std::env::vars_os() {
@@ -193,7 +197,7 @@ impl Project {
                 cmd.env_remove(name);
             }
         }
-        cmd.arg("test").current_dir(&self.0);
+        cmd.args(global).arg("test").current_dir(&self.0);
         match backend {
             Some(plugin) => drop(cmd.env("FORGE_BACKEND", plugin)),
             None => drop(cmd.arg("--llvm")),
@@ -339,6 +343,23 @@ fn a_binary_with_its_own_harness_is_one_test() {
     assert_eq!((listed.code, listed.stdout.lines().collect::<Vec<_>>()), (Some(0), vec!["demo::loose (the whole binary)", "demo::silent (the whole binary)"]), "{}", listed.stderr);
 }
 
+#[test]
+fn selected_dependencies_get_their_own_package_environment() {
+    let project = Project::new("package-env", "authors = ['Root Author']\n[workspace]\nexclude = ['helper']\n[dependencies]\nhelper = { path = 'helper', artifact = 'bin', lib = true }\n");
+    project.write("helper/Cargo.toml", "[package]\nname = 'helper'\nversion = '0.2.0'\nedition = '2021'\nauthors = ['Helper Author']\n");
+    project.write("helper/src/main.rs", "fn main() {}");
+    project.write("invocation/local.toml", "[net]\noffline = true\n");
+    let test = r#"#[test] fn authors() { assert_eq!(std::env::var("CARGO_PKG_AUTHORS").as_deref(), Ok(env!("CARGO_PKG_AUTHORS"))); }"#;
+    project.write("src/lib.rs", test);
+    project.write("helper/src/lib.rs", test);
+    let run = project.test_with_global(
+        &["-Zunstable-options", "-C", "invocation", "-Zbindeps"],
+        &["--fast", "--config", "local.toml", "--lib", "-p", "demo", "-p", "helper"],
+        &[("RUSTC_BOOTSTRAP", "1")],
+    );
+    assert_eq!((run.code, run.summary()), (Some(0), "2 tests run: 2 passed"), "{}", run.stderr);
+}
+
 /// The binaries run as cargo runs them: with the library directories of
 /// the build scripts, and through the target's runner.
 #[test]
@@ -379,4 +400,13 @@ fn tests_run_with_cargos_libraries_and_runner() {
     let run = project.test(&["--fast", "--test", "env"]);
     assert_eq!((run.code, run.statuses()), (Some(100), vec!["FAIL demo::env (the whole binary)".to_string()]), "{}", run.stderr);
     assert!(run.stderr.contains("cannot start"), "{}", run.stderr);
+
+    // An inline runner is relative to the invocation, even below a config file.
+    let nested = Project(project.0.join("nested"));
+    fs::create_dir(&nested.0).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", nested.0.join("shell")).unwrap();
+    let setting = format!("target.{host}.runner = ['./shell', '{}', 'inline']", runner.display());
+    let run = nested.test(&["--fast", "--config", &setting, "--test", "env", "--no-capture", "runs"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(run.stdout.contains("ran by inline"), "{}{}", run.stdout, run.stderr);
 }

@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::front::{self, Marker, Source, Toolchain, project_toolchain};
-use crate::store::{self, Store, human};
+use crate::store::{self, ResolvedStore, Store, human};
 use crate::wrapper::{self, HOST_TARGET};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -124,7 +124,10 @@ fn first_line(version: &str) -> &str {
 /// What a build without `+toolchain` would use, and why.
 fn toolchain(tc: &Result<Toolchain, String>, marker: Option<&Marker>) -> Check {
     const WHAT: &str = "toolchain";
-    let install = "rustup toolchain install 1.100.1, then build the plugin and run `forge setup`";
+    let install = format!(
+        "rustup toolchain install {}, then build the plugin and run `forge setup`",
+        crate::self_update::STABLE_TOOLCHAIN
+    );
     // Whatever a build gets instead: the plugin's toolchain is broken.
     if let Some(pinned) = marker.and_then(|m| m.toolchain.as_deref())
         && !front::toolchain_chosen()
@@ -148,6 +151,7 @@ fn toolchain(tc: &Result<Toolchain, String>, marker: Option<&Marker>) -> Check {
         Source::Plugin => "the one the plugin links against",
         Source::Nightly => "floating",
         Source::Rustup => "rustup's choice",
+        Source::Path => "PATH / environment",
     };
     let found = format!("{name} ({why}): {}", first_line(&tc.version));
     if let Some(why) = front::host_mismatch(tc.host()) {
@@ -155,6 +159,9 @@ fn toolchain(tc: &Result<Toolchain, String>, marker: Option<&Marker>) -> Check {
     }
     let floating = matches!(name.as_str(), "nightly" | "stable" | "beta");
     if (matches!(tc.source, Source::Marker | Source::Project) && !floating) || tc.source.chosen() {
+        return Check::new(Level::Pass, WHAT, found);
+    }
+    if tc.source == Source::Path && marker.and_then(|m| m.toolchain.as_deref()).is_none() {
         return Check::new(Level::Pass, WHAT, found);
     }
     if tc.source == Source::Default {
@@ -243,16 +250,37 @@ fn plugin(tc: &Result<Toolchain, String>, plugin: Option<&Path>, marker: Option<
     }
 }
 
-fn store_check(root: &Path) -> Check {
+fn store_check(resolved: &ResolvedStore, target: Option<&Path>) -> Check {
     const WHAT: &str = "store";
-    let path = root.display();
-    let usable = Store::open(root).and_then(|store| store.check_writable().map(|()| store));
+    let path = resolved.path.display();
+    let source = resolved.source.label();
+    let usable = Store::open(&resolved.path).and_then(|store| store.check_writable().map(|()| store));
     match usable {
         Ok(store) => {
             let st = store.status();
-            Check::new(Level::Pass, WHAT, format!("{path}: {} units, {} files ({}), reused {} times", st.units, st.blobs, human(st.blob_bytes), st.hits))
+            let summary = format!(
+                "{path}: {} units, {} files ({}), reused {} times ({source})",
+                st.units,
+                st.blobs,
+                human(st.blob_bytes),
+                st.hits
+            );
+            if let Some(target) = target
+                && std::env::var_os("FORGE_STORE_NO_CLONE").is_none()
+                && store::different_filesystems(&resolved.path, target)
+            {
+                Check::new(
+                    Level::Warn,
+                    WHAT,
+                    format!("{summary}; store and {} are on different filesystems (reflinks disabled)", target.display()),
+                )
+                .fix("move the store onto the same filesystem: `forge store config set --project <path>` (or `forge store config set <path>`)")
+            } else {
+                Check::new(Level::Pass, WHAT, summary)
+            }
         }
-        Err(e) => Check::new(Level::Fail, WHAT, format!("cannot write to {path}: {e}")).fix("fix its permissions, or set FORGE_STORE to another directory"),
+        Err(e) => Check::new(Level::Fail, WHAT, format!("cannot write to {path} ({source}): {e}"))
+            .fix("fix its permissions, set FORGE_STORE, or run `forge store config set <path>`"),
     }
 }
 
@@ -316,7 +344,10 @@ pub fn run(args: &[String]) -> i32 {
     checks.extend(windows(HOST_TARGET, wrapper::supported_target(HOST_TARGET)));
     checks.extend(linux_linker(HOST_TARGET, on_path("cc").as_deref()));
     checks.extend(ccache());
-    checks.push(store_check(&Store::default_root()));
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let resolved = Store::resolve_root(&cwd);
+    let target = front::project_target_dir(&cwd);
+    checks.push(store_check(&resolved, Some(&target)));
     for check in &checks {
         let level = match check.level {
             Level::Pass => "pass",
@@ -390,7 +421,8 @@ mod tests {
         for file in &mine {
             fs::write(file, "mine").unwrap();
         }
-        assert_eq!(store_check(&root).level, Level::Pass);
+        let resolved = ResolvedStore { path: root.clone(), source: store::StoreSource::Default };
+        assert_eq!(store_check(&resolved, None).level, Level::Pass);
         for file in &mine {
             assert_eq!(fs::read_to_string(file).unwrap(), "mine");
         }
@@ -398,7 +430,7 @@ mod tests {
         // Where the store writes, not its parent.
         fs::remove_dir_all(&tmp).unwrap();
         fs::write(&tmp, "").unwrap();
-        assert_eq!(store_check(&root).level, Level::Fail);
+        assert_eq!(store_check(&resolved, None).level, Level::Fail);
         fs::remove_dir_all(root).unwrap();
     }
 
