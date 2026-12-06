@@ -7,7 +7,9 @@ with it and slides into the ground behind the last letter.
 
     python3 assets/brand/make_header.py   # needs Pillow and NumPy
 
-Writes header-dark.gif and header-light.gif next to this script. Every art
+Writes header-dark.gif and header-light.gif next to this script, and
+header-status-{dark,light}.gif: the same with a status line under the word,
+COMPILING while the hammer works and DONE once it is gone. Every art
 pixel is CELL x CELL image pixels; the README shows the image at half its
 width, so one art pixel is CELL/2 CSS pixels and stays sharp at 1x and 2x.
 """
@@ -439,6 +441,9 @@ def heat_color(h):
     return HEAT[min(len(HEAT) - 1, int(h * (len(HEAT) - 0.01)))]
 
 
+SHAKE = {STRIKE: (1, 2), STRIKE + 1: (-1, -2), STRIKE + 2: (1, 1), STRIKE + 3: (0, -1)}
+
+
 def frame(theme, f):
     pal = THEMES[theme]
     grid = {}
@@ -506,7 +511,7 @@ def frame(theme, f):
     for x, y, c in spark_cells(f):
         put((x, y), c)
 
-    shake = {STRIKE: (1, 2), STRIKE + 1: (-1, -2), STRIKE + 2: (1, 1), STRIKE + 3: (0, -1)}.get(f)
+    shake = SHAKE.get(f)
     if shake:
         dx, dy = shake
         grid = {(x + dx, y + dy): c for (x, y), c in grid.items()
@@ -514,17 +519,102 @@ def frame(theme, f):
     return grid
 
 
-def render(theme):
+# Status line -------------------------------------------------------------
+# A small line under the word, drawn at half the art's pixel size (FINE
+# image pixels a pixel) so it reads as text rather than as part of the art.
+FINE = CELL // 2
+FONT = {
+    "C": [".###.", "#...#", "#....", "#....", "#....", "#...#", ".###."],
+    "O": [".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
+    "M": ["#...#", "##.##", "#.#.#", "#.#.#", "#...#", "#...#", "#...#"],
+    "P": ["####.", "#...#", "#...#", "####.", "#....", "#....", "#...."],
+    "I": ["###", ".#.", ".#.", ".#.", ".#.", ".#.", "###"],
+    "L": ["#....", "#....", "#....", "#....", "#....", "#....", "#####"],
+    "N": ["#...#", "##..#", "#.#.#", "#..##", "#...#", "#...#", "#...#"],
+    "G": [".###.", "#...#", "#....", "#.###", "#...#", "#...#", ".###."],
+    "D": ["####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####."],
+    "E": ["#####", "#....", "#....", "####.", "#....", "#....", "#####"],
+    ".": [".", ".", ".", ".", ".", ".", "#"],
+}
+STATUS_COLORS = {
+    "dark": {"busy": "#8b949e", "busy_dim": "#484f58", "done": "#3fb950", "flash": "#e6ffec", "done_dim": "#1f6f32"},
+    "light": {"busy": "#57606a", "busy_dim": "#afb8c1", "done": "#1a7f37", "flash": "#4ac26b", "done_dim": "#aceebb"},
+}
+STATUS_X, STATUS_Y = 2 * WX, 2 * (BASE + 6)  # fine pixels, under the word
+STATUS_ROWS = 5  # art rows the status line adds under the picture
+srng = random.Random(5)
+ORDER = {}  # a fixed random rank per fine pixel, for dissolving
+
+
+def rank(p):
+    if p not in ORDER:
+        ORDER[p] = srng.random()
+    return ORDER[p]
+
+
+def text_pixels(text, x0, y0):
+    out = []
+    for ch in text:
+        g = FONT[ch]
+        out += [(x0 + c, y0 + r) for r, row in enumerate(g) for c, v in enumerate(row) if v == "#"]
+        x0 += len(g[0]) + 1
+    return out
+
+
+def dissolve(pixels, u, color, dim):
+    """Pixels go out one by one, in a fixed random order, dimming as they go."""
+    c = color if u < 0.35 else dim
+    return [(x, y, c) for x, y in pixels if rank((x, y)) >= u]
+
+
+FADE = DIVE + 3  # COMPILING breaks up while the hammer goes under
+REVEAL = 6  # frames for DONE to sweep in
+OUT = 8  # frames for DONE to go before the loop starts again
+
+
+def status(theme, f):
+    """COMPILING, typed in as the hammer comes out, with dots that keep
+    going while it works; DONE once it has gone into the ground."""
+    pal = STATUS_COLORS[theme]
+    if EMERGE <= f < GONE:
+        word = "COMPILING"[: f - EMERGE + 1]
+        if len(word) == 9:
+            word += "." * (int(T[min(f, FADE)] / 5) % 4)
+        px = text_pixels(word, STATUS_X, STATUS_Y)
+        if f >= FADE:
+            return dissolve(px, (f - FADE + 1) / (GONE - FADE), pal["busy"], pal["busy_dim"])
+        return [(x, y, pal["busy"]) for x, y in px]
+    if f >= GONE:
+        px = text_pixels("DONE", STATUS_X, STATUS_Y)
+        if f >= FRAMES - OUT:
+            return dissolve(px, (f - (FRAMES - OUT) + 1) / (OUT + 1), pal["done"], pal["done_dim"])
+        k = f - GONE
+        if k < REVEAL:  # a bright edge sweeps in from the left
+            width = max(x for x, _ in px) - STATUS_X + 1
+            edge = STATUS_X + (k + 1) / REVEAL * (width + 4)
+            return [(x, y, pal["flash"] if x > edge - 3 else pal["done"]) for x, y in px if x <= edge]
+        return [(x, y, pal["done"]) for x, y in px]
+    return []
+
+
+def render(theme, with_status=False):
     frames = [frame(theme, f) for f in range(FRAMES)]
-    colors = sorted({c for g in frames for c in g.values()})
+    texts = [status(theme, f) if with_status else [] for f in range(FRAMES)]
+    colors = sorted({c for g in frames for c in g.values()} | {c for t in texts for *_, c in t})
     index = {c: i + 1 for i, c in enumerate(colors)}  # 0 is transparent
     palette = [0, 0, 0] + [v for c in colors for v in hex2rgb(c)]
+    rows = H + (STATUS_ROWS if with_status else 0)
     images = []
-    for g in frames:
-        a = np.zeros((H, W), dtype=np.uint8)
+    for f, (g, text) in enumerate(zip(frames, texts)):
+        a = np.zeros((rows, W), dtype=np.uint8)
         for (x, y), c in g.items():
             a[y, x] = index[c]
-        im = Image.fromarray(a.repeat(CELL, 0).repeat(CELL, 1), mode="P")
+        a = a.repeat(CELL, 0).repeat(CELL, 1)
+        dx, dy = SHAKE.get(f, (0, 0))
+        for x, y, c in text:
+            x, y = (x + 2 * dx) * FINE, (y + 2 * dy) * FINE
+            a[y:y + FINE, x:x + FINE] = index[c]
+        im = Image.fromarray(a, mode="P")
         im.putpalette(palette)
         images.append(im)
     return images, DUR
@@ -532,9 +622,10 @@ def render(theme):
 
 if __name__ == "__main__":
     here = os.path.dirname(os.path.abspath(__file__))
-    for theme in THEMES:
-        images, durations = render(theme)
-        path = os.path.join(here, f"header-{theme}.gif")
-        images[0].save(path, save_all=True, append_images=images[1:], duration=durations,
-                       loop=0, transparency=0, disposal=2)
-        print(path, os.path.getsize(path))
+    for with_status, name in ((False, "header"), (True, "header-status")):
+        for theme in THEMES:
+            images, durations = render(theme, with_status)
+            path = os.path.join(here, f"{name}-{theme}.gif")
+            images[0].save(path, save_all=True, append_images=images[1:], duration=durations,
+                           loop=0, transparency=0, disposal=2)
+            print(path, os.path.getsize(path))
