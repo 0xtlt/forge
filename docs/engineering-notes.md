@@ -998,8 +998,10 @@ does not hit as a unit, for example one that depends on a changed crate.
 **The store** holds one file per distinct content (`blobs/<sha256>`) and
 one manifest per unit. Files enter and leave it with APFS `clonefile`:
 `target/` and the store share disk blocks, copy-on-write, so neither can
-corrupt the other and a hit costs no disk space. On other filesystems, or
-across volumes, it degrades to a copy. On APFS, a rebuilt output that is
+corrupt the other and a hit costs no disk space. Linux reflinks (`FICLONE`)
+and Windows ReFS block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`, on a Dev
+Drive) do the same. On other filesystems, or across volumes, it degrades to a
+copy. On APFS, a rebuilt output that is
 byte-identical to an existing store blob can share its blocks too. Each
 worktree keeps its own Cargo fingerprints and incremental state.
 `forge store gc` drops units not
