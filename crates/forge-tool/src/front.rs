@@ -408,16 +408,25 @@ pub(crate) fn workspace_root(start: &Path) -> Option<PathBuf> {
 /// not used yet? Not when a config file names that directory: only cargo
 /// knows where it is.
 fn cold_target(parsed: &CargoArgs, cwd: &Path, root: &Path) -> bool {
+    target_dir(parsed, cwd, root).is_some_and(|target| cold_profile(&target, &parsed.profile, &parsed.targets))
+}
+
+/// The target directory of `parsed` run in `cwd` for the workspace at `root`; `None` when a config file names it (only cargo knows then).
+pub(crate) fn target_dir(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Option<PathBuf> {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     if var("CARGO_BUILD_BUILD_DIR").is_some()
         || parsed.config_args.overrides.iter().any(|o| o.contains("-dir") || Path::new(o).is_file())
         || cargo_config_mentions(&["target-dir", "build-dir"])
     {
-        return false;
+        return None;
     }
     let env = var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")).map(PathBuf::from);
-    let target = target_dir_arg(&parsed.cargo).or(env).map_or_else(|| root.join("target"), |dir| cwd.join(dir));
-    cold_profile(&target, &parsed.profile, &parsed.targets)
+    Some(target_dir_arg(&parsed.cargo).or(env).map_or_else(|| root.join("target"), |dir| cwd.join(dir)))
+}
+
+/// Where `forge store set --project` writes: the workspace root, else the nearest package, else `cwd`.
+pub(crate) fn project_root(cwd: &Path) -> PathBuf {
+    workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf())
 }
 
 /// The value of cargo's `--target-dir`.
@@ -2161,14 +2170,14 @@ fn publishes_rlib(parsed: &CargoArgs, toolchain: &Toolchain, dir: &Path, manifes
 /// Where it is noted that the builds of the current directory with this
 /// plugin have a unit LLVM links, and keep the native code of their
 /// libraries (`FORGE_LAZY_LIBS=0`).
-fn eager_note_path(cmd: &Command) -> Option<PathBuf> {
+fn eager_note_path(cmd: &Command, store_root: &Path) -> Option<PathBuf> {
     let backend = cmd.get_envs().find(|(k, _)| *k == "__FORGE_BACKEND_ID")?.1?.to_owned();
     let cwd = std::env::current_dir().ok()?;
     let mut h = Sha256::new();
     h.field("forge-eager-libs");
     h.field(backend.to_string_lossy().as_bytes());
     h.field(cwd.to_string_lossy().as_bytes());
-    Some(Store::default_root().join("v1/eager").join(h.hex()))
+    Some(store_root.join("v1/eager").join(h.hex()))
 }
 
 /// The configuration id of the build `cmd` runs: from the effective
@@ -2263,10 +2272,28 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         cmd.env("DYLD_FALLBACK_LIBRARY_PATH", format!("{}:{old}", lib.display()));
     }
 
+    let cwd = std::env::current_dir().ok().map(|mut cwd| {
+        cwd.extend(&parsed.config_args.directory);
+        cwd
+    });
+    let start = cwd.as_ref().map(|cwd| parsed.project.as_ref().map_or_else(|| cwd.clone(), |p| cwd.join(p)));
+    let store_root = Store::resolve_root(start.as_deref()).path;
+    let project_root = start.as_deref().and_then(workspace_root);
+
     // `install <crate>` (from a registry or a git repository): cargo builds
     // in a temporary directory it does not mark as a target directory,
     // which the wrapper needs to find to use the store. Give it one.
     let elsewhere = parsed.subcommand.as_deref() == Some("install") && parsed.project.is_none();
+    if !parsed.no_store
+        && !parsed.quiet
+        && !elsewhere
+        && std::env::var_os("FORGE_STORE_NO_CLONE").is_none()
+        && let Some(cwd) = &cwd
+        && let Some(target) = target_dir(parsed, cwd, project_root.as_deref().unwrap_or(cwd))
+        && store::same_filesystem(&store_root, &target) == Some(false)
+    {
+        note(&format!("warning: {}", store::cross_filesystem_warning(&store_root, &target)));
+    }
     let mut temp_target: Option<crate::private_tmp::PrivateDir> = None;
     let has_target_dir = || ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"].iter().any(|v| std::env::var_os(v).is_some())
         || parsed.cargo.iter().any(|a| a.starts_with("--target-dir") || a == "--list")
@@ -2394,7 +2421,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             // Host code is compiled for the machine that builds: the one
             // the plugin runs on (`choose_backend` checked the toolchain's).
             if host_macros && HOST_MACRO_HOST {
-                let state = (Store::default_root(), rustc_id.clone(), backend_id);
+                let state = (store_root.clone(), rustc_id.clone(), backend_id);
                 cmd.env("__FORGE_HOST_MACROS", crate::wrapper::host_generation(&state.0, &state.1, &state.2));
                 host_state = Some(state);
             } else if host_macros {
@@ -2475,17 +2502,13 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         // changes (see `compilation_config`).
         cmd.env("__FORGE_RELOCATE", "1");
     }
-    if relocate && !parsed.no_store && let Ok(mut cwd) = std::env::current_dir() {
-        cwd.extend(&parsed.config_args.directory);
-        let start = parsed.project.as_ref().map_or_else(|| cwd.clone(), |p| cwd.join(p));
-        if let Some(root) = workspace_root(&start) {
-            let builds = matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "run" | "r" | "test" | "t"));
-            let chosen = ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"].iter().any(|v| std::env::var_os(v).is_some());
-            if builds && !chosen && cold_target(parsed, &cwd, &root) {
-                cmd.env("__FORGE_COLD_TARGET", "1");
-            }
-            cmd.env("__FORGE_WORKSPACE_ROOT", root);
+    if relocate && !parsed.no_store && let (Some(cwd), Some(root)) = (&cwd, &project_root) {
+        let builds = matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "run" | "r" | "test" | "t"));
+        let chosen = ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"].iter().any(|v| std::env::var_os(v).is_some());
+        if builds && !chosen && cold_target(parsed, cwd, root) {
+            cmd.env("__FORGE_COLD_TARGET", "1");
         }
+        cmd.env("__FORGE_WORKSPACE_ROOT", root);
     }
     // rustc's parallel frontend (nightly). Measured on cold release builds:
     // 19-26% less wall time for 13-24% more CPU with 4 threads, which is why
@@ -2525,7 +2548,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     }
     // A unit LLVM links was found here by an earlier build (see below):
     // the libraries keep their native code.
-    let eager_note = eager_note_path(&cmd);
+    let eager_note = eager_note_path(&cmd, &store_root);
     if eager_note.as_ref().is_some_and(|p| p.exists()) && std::env::var_os("FORGE_LAZY_LIBS").is_none() {
         cmd.env("FORGE_LAZY_LIBS", "0");
     }
@@ -2540,7 +2563,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 cmd.env("RUSTDOC", &exe).env("__FORGE_RUSTDOC", &rustdoc);
             }
             cmd.env("RUSTC_WRAPPER", exe).env("__FORGE_WRAPPER", "1");
-            cmd.env("__FORGE_STORE", Store::default_root());
+            cmd.env("__FORGE_STORE", &store_root);
             if let Some(path) = session {
                 cmd.env("__FORGE_SESSION", path);
             } else {
@@ -2711,16 +2734,142 @@ fn parse_age(s: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(days * 86400.0).ok()
 }
 
-/// `forge store status | gc | verify | path`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfigScope {
+    Global,
+    Project,
+}
+
+/// The `[--global | --project]` and positional arguments of `forge store set | unset`.
+fn store_config_args(args: &[String]) -> Option<(ConfigScope, Vec<&str>)> {
+    let (mut scope, mut rest, mut flags) = (None, Vec::new(), true);
+    for a in args {
+        match a.as_str() {
+            "--" if flags => flags = false,
+            "--global" | "--project" if flags => {
+                let this = if a == "--global" { ConfigScope::Global } else { ConfigScope::Project };
+                if scope.replace(this).is_some_and(|s| s != this) {
+                    return None;
+                }
+            }
+            a if flags && a.starts_with('-') && a.len() > 1 => return None,
+            a => rest.push(a),
+        }
+    }
+    Some((scope.unwrap_or(ConfigScope::Project), rest))
+}
+
+/// The config file `scope` edits from `cwd`, the directory its relative paths start from, and whether it is private.
+fn store_config_file(scope: ConfigScope, cwd: &Path) -> (PathBuf, PathBuf, bool) {
+    match scope {
+        ConfigScope::Global => (crate::store_config::global_file(&store::forge_home()), store::forge_home(), true),
+        ConfigScope::Project => {
+            let root = project_root(cwd);
+            (crate::store_config::project_file(&root), root, false)
+        }
+    }
+}
+
+fn print_effective_store(cwd: &Path) {
+    let resolved = Store::resolve_root(Some(cwd));
+    println!("store {} {}", resolved.path.display(), resolved.source.note());
+    if resolved.source == store::StoreSource::Env {
+        eprintln!("forge: note: FORGE_STORE is set, and takes precedence over config files while it is");
+    }
+}
+
+/// `path` made absolute with its parent canonical; the last component stays, since a store root may be a link.
+fn absolute_store_path(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    match (path.parent().map(Path::canonicalize), path.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => path,
+    }
+}
+
+/// `forge store set [--global | --project] PATH`.
+fn store_set_cmd(args: &[String]) -> i32 {
+    const USAGE: &str = "usage: forge store set [--global | --project] PATH";
+    let parsed = store_config_args(args);
+    let Some((scope, [raw])) = parsed.as_ref().map(|(s, r)| (*s, r.as_slice())) else {
+        eprintln!("{USAGE}");
+        return 2;
+    };
+    let raw = *raw;
+    if raw.is_empty() {
+        eprintln!("forge store set: the path is empty\n{USAGE}");
+        return 2;
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        eprintln!("forge store set: cannot read the current directory");
+        return 1;
+    };
+    let (file, base, private) = store_config_file(scope, &cwd);
+    let home = std::env::home_dir();
+    let tilde = raw == "~" || raw.starts_with("~/");
+    let absolute = if tilde { PathBuf::from(raw) } else { absolute_store_path(&cwd.join(raw)) };
+    let Some(value) = absolute.to_str() else {
+        eprintln!("forge store set: {} is not valid UTF-8, which a config file cannot hold", absolute.display());
+        return 1;
+    };
+    if let Err(e) = crate::store_config::set(&file, value, private) {
+        eprintln!("forge store set: {}: {e}", file.display());
+        return 1;
+    }
+    println!("wrote {}", file.display());
+    let configured = crate::store_config::expand_path(value, &base, home.as_deref());
+    if scope == ConfigScope::Project && store::same_filesystem(&configured, &base) == Some(false) {
+        eprintln!("forge: warning: {}", store::cross_filesystem_warning(&configured, &base));
+    }
+    print_effective_store(&cwd);
+    0
+}
+
+/// `forge store unset [--global | --project]`.
+fn store_unset_cmd(args: &[String]) -> i32 {
+    let parsed = store_config_args(args);
+    let Some((scope, [])) = parsed.as_ref().map(|(s, r)| (*s, r.as_slice())) else {
+        eprintln!("usage: forge store unset [--global | --project]");
+        return 2;
+    };
+    let Ok(cwd) = std::env::current_dir() else {
+        eprintln!("forge store unset: cannot read the current directory");
+        return 1;
+    };
+    let (file, _, _) = store_config_file(scope, &cwd);
+    match crate::store_config::unset(&file) {
+        Ok(true) => println!("removed the store path from {}", file.display()),
+        Ok(false) => println!("{} sets no store path", file.display()),
+        Err(e) => {
+            eprintln!("forge store unset: {}: {e}", file.display());
+            return 1;
+        }
+    }
+    print_effective_store(&cwd);
+    0
+}
+
+/// `forge store status | gc | verify | path | set | unset`.
 pub fn store_cmd(args: &[String]) -> i32 {
-    let root = Store::default_root();
+    match args.first().map(String::as_str) {
+        Some("set") => return store_set_cmd(&args[1..]),
+        Some("unset") => return store_unset_cmd(&args[1..]),
+        _ => {}
+    }
+    let resolved = Store::resolve_root(None);
+    let root = resolved.path.clone();
     let open = || Store::open(&root).map_err(|e| eprintln!("forge: cannot open the store at {}: {e}", root.display()));
     match args.first().map(String::as_str) {
         Some("path") => println!("{}", root.display()),
         Some("status") | None => {
             let Ok(store) = open() else { return 1 };
             let st = store.status();
-            println!("store            {}", root.display());
+            println!("store            {} {}", root.display(), resolved.source.note());
+            if let Ok(cwd) = std::env::current_dir()
+                && store::same_filesystem(&root, &cwd) == Some(false)
+            {
+                eprintln!("forge: warning: {}", store::cross_filesystem_warning(&root, &cwd));
+            }
             println!("compiled units   {} ({} of manifests)", st.units, human(st.manifest_bytes));
             println!("files            {} ({})", st.blobs, human(st.blob_bytes));
             println!("reused           {} times, {:.1} s of rustc skipped", st.hits, st.hit_ms as f64 / 1000.0);
@@ -2829,7 +2978,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
 
         }
         Some(other) => {
-            eprintln!("forge store: unknown command `{other}` (status, gc, verify, path)");
+            eprintln!("forge store: unknown command `{other}` (status, gc, verify, path, set, unset)");
             return 2;
         }
     }
@@ -3770,6 +3919,60 @@ mod tests {
             source: Source::Nightly,
         };
         assert_eq!(workspace_rlib_selection(&tc, &dir, &[], true, &[], RlibRoots::Library), Some(false));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn store_set_and_unset_take_a_scope_on_either_side() {
+        let parse = |line: &str| {
+            let words: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+            store_config_args(&words).map(|(scope, rest)| (scope, rest.join(" ")))
+        };
+        assert_eq!(parse("/s"), Some((ConfigScope::Project, "/s".into())));
+        assert_eq!(parse("--global /s"), Some((ConfigScope::Global, "/s".into())));
+        assert_eq!(parse("/s --global"), Some((ConfigScope::Global, "/s".into())));
+        assert_eq!(parse("--project /s --project"), Some((ConfigScope::Project, "/s".into())));
+        assert_eq!(parse("--global -- --odd"), Some((ConfigScope::Global, "--odd".into())));
+        assert_eq!(parse(""), Some((ConfigScope::Project, String::new())));
+        assert_eq!(parse("--global /s --project"), None);
+        assert_eq!(parse("--force /s"), None);
+    }
+
+    #[test]
+    fn store_paths_given_on_the_command_line_become_absolute() {
+        let dir = store::test_dir("store-set-path").canonicalize().unwrap();
+        fs::create_dir_all(dir.join("ws/crates/a")).unwrap();
+        assert_eq!(absolute_store_path(&dir.join("ws/crates/a/../../.forge-store")), dir.join("ws/.forge-store"));
+        assert_eq!(absolute_store_path(&dir.join("missing/../s")), dir.join("missing/../s"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("ws"), dir.join("link")).unwrap();
+            assert_eq!(absolute_store_path(&dir.join("link")), dir.join("link"));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn project_configs_go_to_the_workspace_root() {
+        let dir = store::test_dir("store-project-root");
+        let ws = dir.join("ws");
+        fs::create_dir_all(ws.join("crates/a/src")).unwrap();
+        fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/a\"]\n").unwrap();
+        fs::write(ws.join("crates/a/Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        let ws = ws.canonicalize().unwrap();
+        assert_eq!(project_root(&ws.join("crates/a/src")), ws);
+        assert_eq!(store_config_file(ConfigScope::Project, &ws.join("crates/a")), (ws.join(".forge/config.toml"), ws.clone(), false));
+        let alone = dir.join("alone/src");
+        fs::create_dir_all(&alone).unwrap();
+        fs::write(dir.join("alone/Cargo.toml"), "[package]\nname = \"b\"\n").unwrap();
+        assert_eq!(project_root(&alone), dir.join("alone").canonicalize().unwrap());
+        let plain = dir.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        if workspace_root(&plain).is_none() {
+            assert_eq!(project_root(&plain), plain);
+        }
+        let (global, base, private) = store_config_file(ConfigScope::Global, &plain);
+        assert_eq!((global, base, private), (store::forge_home().join("config.toml"), store::forge_home(), true));
         fs::remove_dir_all(dir).unwrap();
     }
 

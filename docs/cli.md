@@ -268,7 +268,7 @@ Runs that Cargo command with `--target <TRIPLE>`, using the same short names as 
 
 ## `forge store`
 
-The store (`~/.forge/store`, or `FORGE_STORE`) holds one file per distinct content (`blobs/<sha256>`) and one manifest per compiled unit.
+The store (`~/.forge/store` unless configured, see below) holds one file per distinct content (`blobs/<sha256>`) and one manifest per compiled unit.
 
 | Command | Effect |
 |---|---|
@@ -276,6 +276,22 @@ The store (`~/.forge/store`, or `FORGE_STORE`) holds one file per distinct conte
 | `forge store gc [--older-than DAYS] [--max-size N[K\|M\|G]] [--all]` | Drop units unused for 30 days (or `DAYS`), or the least recently used ones above `--max-size`, then unreferenced files. Also prunes the C/C++ object cache and empties the quarantine by age |
 | `forge store verify [--dry-run]` | Rehash every file and quarantine what is damaged or tampered with. See [Security](security.md#store-integrity) |
 | `forge store path` | Print the store's location |
+| `forge store set [--global \| --project] PATH` | Keep the store at `PATH`: writes `[store] path` to `<workspace>/.forge/config.toml` (the default) or `$FORGE_HOME/config.toml` (`--global`), keeping the rest of the file |
+| `forge store unset [--global \| --project]` | Remove that setting again |
+
+Where the store is, first match wins:
+
+1. `FORGE_STORE`.
+2. `[store] path` in the nearest `.forge/config.toml` above the project (`--manifest-path`, else the current directory). One in `/projects/.forge/config.toml` covers every checkout below `/projects`.
+3. `[store] path` in `$FORGE_HOME/config.toml`.
+4. `$FORGE_HOME/store`.
+
+```toml
+[store]
+path = "/projects/.forge-store"   # `~/...` is the home directory; relative paths start at the config's directory
+```
+
+Store files reach a target directory as copy-on-write clones only on the same filesystem; from another one they are copied, so every worktree pays for its `target/` in full. Builds, `forge store status` and `forge doctor` warn when the store and the target directory are on different filesystems: put the store on the project's filesystem with `forge store set`.
 
 ## `forge worktree seed`
 
@@ -345,7 +361,7 @@ forge gen     out.fir [NUM_FUNCS] [--big]       # synthetic benchmark module (de
 | Variable | Effect |
 |---|---|
 | `FORGE_HOME` | Forge's directory (default `~/.forge`) |
-| `FORGE_STORE` | Store location (default `$FORGE_HOME/store`) |
+| `FORGE_STORE` | Store location, over any `[store] path` (default `$FORGE_HOME/store`) |
 | `FORGE_BACKEND` | Path of the plugin (`librustc_codegen_forge.{dylib,so,dll}`) |
 | `FORGE_CARGO`, `FORGE_RUSTC` | Use this `cargo` / `rustc` |
 | `FORGE_POWER` | `auto`, `eco` or `max` |

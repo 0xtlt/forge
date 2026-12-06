@@ -1,4 +1,4 @@
-//! The shared build store (`~/.forge/store` unless `FORGE_STORE` is set).
+//! The shared build store (`FORGE_STORE`, else `[store] path` in a `.forge/config.toml`, else `~/.forge/store`).
 //!
 //! ```text
 //! <store>/v1/blobs/ab/<sha256>          one file per distinct output content
@@ -29,7 +29,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
-use std::fmt::Write as _;
+use std::ffi::OsString;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::{self, Read, Write};
 #[cfg(target_os = "macos")]
@@ -621,10 +622,15 @@ pub(super) fn with_parent<T>(path: &Path, mut op: impl FnMut() -> io::Result<T>)
 
 impl Store {
     pub fn default_root() -> PathBuf {
-        if let Some(s) = std::env::var_os("FORGE_STORE") {
-            return PathBuf::from(s);
-        }
-        forge_home().join("store")
+        Self::resolve_root(None).path
+    }
+
+    /// The store for work in `start` (default: the current directory), and where that choice came from.
+    pub fn resolve_root(start: Option<&Path>) -> ResolvedStore {
+        let cwd = if start.is_none() { std::env::current_dir().ok() } else { None };
+        let start = start.or(cwd.as_deref());
+        let home = std::env::home_dir();
+        resolve_store_root(std::env::var_os("FORGE_STORE"), &forge_home(), home.as_deref(), start, &mut |why| eprintln!("forge: warning: {why}"))
     }
 
     pub fn open(root: &Path) -> io::Result<Store> {
@@ -1517,6 +1523,108 @@ pub fn forge_home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(std::env::temp_dir).join(".forge")
 }
 
+/// Where the store root came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreSource {
+    Env,
+    ProjectConfig(PathBuf),
+    GlobalConfig(PathBuf),
+    Default,
+}
+
+impl StoreSource {
+    /// `(from FORGE_STORE)`, `(from ~/.forge/config.toml)`, `(default)`...
+    pub fn note(&self) -> String {
+        match self {
+            StoreSource::Default => "(default)".into(),
+            other => format!("(from {other})"),
+        }
+    }
+}
+
+impl fmt::Display for StoreSource {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            StoreSource::Env => f.write_str("FORGE_STORE"),
+            StoreSource::ProjectConfig(file) | StoreSource::GlobalConfig(file) => f.write_str(&tilde(file, std::env::home_dir().as_deref())),
+            StoreSource::Default => f.write_str("default"),
+        }
+    }
+}
+
+/// `path` with the home directory written `~`.
+fn tilde(path: &Path, home: Option<&Path>) -> String {
+    match home.filter(|h| h.parent().is_some()).and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) => Path::new("~").join(rest).display().to_string(),
+        None => path.display().to_string(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedStore {
+    pub path: PathBuf,
+    pub source: StoreSource,
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// [`Store::resolve_root`] with its environment passed in: `FORGE_STORE`, then the nearest `.forge/config.toml` above `start`, then the global config.
+pub(crate) fn resolve_store_root(env: Option<OsString>, forge_home: &Path, home: Option<&Path>, start: Option<&Path>, warn: &mut dyn FnMut(String)) -> ResolvedStore {
+    use crate::store_config::{global_file, project_file, read_store_path};
+    if let Some(s) = env {
+        return ResolvedStore { path: PathBuf::from(s), source: StoreSource::Env };
+    }
+    let global = global_file(forge_home);
+    let mut read = |file: &Path, base: &Path| read_store_path(file, base, home).unwrap_or_else(|e| {
+        warn(format!("ignoring {}: {e}", file.display()));
+        None
+    });
+    if let Some(start) = start {
+        let start = std::path::absolute(start).unwrap_or_else(|_| start.to_path_buf());
+        for dir in start.ancestors() {
+            let file = project_file(dir);
+            // `~/.forge/config.toml` is the global config even when the walk passes `~`.
+            if !file.exists() || same_path(&file, &global) {
+                continue;
+            }
+            if let Some(path) = read(&file, dir) {
+                return ResolvedStore { path, source: StoreSource::ProjectConfig(file) };
+            }
+        }
+    }
+    if let Some(path) = read(&global, forge_home) {
+        return ResolvedStore { path, source: StoreSource::GlobalConfig(global) };
+    }
+    ResolvedStore { path: forge_home.join("store"), source: StoreSource::Default }
+}
+
+/// Are `a` and `b` (or their nearest existing ancestors) on one filesystem? Links are followed, so a store root linked to another volume counts as there.
+#[cfg(unix)]
+pub fn same_filesystem(a: &Path, b: &Path) -> Option<bool> {
+    fn dev(path: &Path) -> Option<u64> {
+        let path = std::path::absolute(path).ok()?;
+        path.ancestors().find_map(|dir| fs::metadata(dir).ok()).map(|md| md.dev())
+    }
+    Some(dev(a)? == dev(b)?)
+}
+
+#[cfg(not(unix))]
+pub fn same_filesystem(_a: &Path, _b: &Path) -> Option<bool> {
+    None
+}
+
+/// Why builds in `target` copy store files, and the command that fixes it.
+pub fn cross_filesystem_warning(store: &Path, target: &Path) -> String {
+    format!(
+        "the store ({}) and {} are on different filesystems, so store files are copied there instead of cloned; \
+         move the store with `forge store set <dir-on-this-filesystem>` (or `--global`)",
+        store.display(),
+        target.display()
+    )
+}
+
 #[derive(Default, Debug)]
 pub struct Status {
     pub units: u64,
@@ -1592,6 +1700,139 @@ pub(crate) fn test_dir(name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn resolve(env: Option<&str>, forge_home: &Path, home: Option<&Path>, start: Option<&Path>) -> (ResolvedStore, Vec<String>) {
+        let mut warnings = Vec::new();
+        let resolved = resolve_store_root(env.map(OsString::from), forge_home, home, start, &mut |w| warnings.push(w));
+        (resolved, warnings)
+    }
+
+    /// A real config above the test directory (say `/projects/.forge/config.toml`) would win over the ones the test expects.
+    fn config_above(dir: &Path) -> bool {
+        let found = dir.ancestors().skip(1).map(crate::store_config::project_file).find(|f| f.exists());
+        found.inspect(|f| eprintln!("skipped: {} is above the test directory", f.display())).is_some()
+    }
+
+    fn config(dir: &Path, text: &str) -> PathBuf {
+        let file = crate::store_config::project_file(dir);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, text).unwrap();
+        file
+    }
+
+    #[test]
+    fn the_store_root_comes_from_env_then_the_nearest_config_then_the_global_one() {
+        let dir = test_dir("store-resolve");
+        if config_above(&dir) {
+            return fs::remove_dir_all(dir).unwrap();
+        }
+        let (fh, tree, repo) = (dir.join("forge-home"), dir.join("projects"), dir.join("projects/org/repo"));
+        let deep = repo.join("crates/a/src");
+        fs::create_dir_all(&deep).unwrap();
+        let at = |start: &Path| resolve(None, &fh, None, Some(start)).0;
+        assert_eq!(at(&deep), ResolvedStore { path: fh.join("store"), source: StoreSource::Default });
+        let global = crate::store_config::global_file(&fh);
+        fs::create_dir_all(&fh).unwrap();
+        fs::write(&global, "[store]\npath = \"global-store\"\n").unwrap();
+        assert_eq!(at(&deep), ResolvedStore { path: fh.join("global-store"), source: StoreSource::GlobalConfig(global.clone()) });
+        let tree_file = config(&tree, "[store]\npath = \".forge-store\"\n");
+        assert_eq!(at(&deep), ResolvedStore { path: tree.join(".forge-store"), source: StoreSource::ProjectConfig(tree_file.clone()) });
+        // A project config without a store path leaves the choice to the ones above.
+        let repo_file = config(&repo, "[other]\nx = 1\n");
+        assert_eq!(at(&deep).source, StoreSource::ProjectConfig(tree_file.clone()));
+        config(&repo, "[store]\npath = \"/abs/store\"\n");
+        assert_eq!(at(&deep), ResolvedStore { path: "/abs/store".into(), source: StoreSource::ProjectConfig(repo_file.clone()) });
+        assert_eq!(at(&tree).source, StoreSource::ProjectConfig(tree_file));
+        assert_eq!(resolve(Some("/env"), &fh, None, Some(&deep)).0, ResolvedStore { path: "/env".into(), source: StoreSource::Env });
+        // Unchanged from before configs: an empty FORGE_STORE is taken as it is.
+        assert_eq!(resolve(Some(""), &fh, None, Some(&deep)).0.path, PathBuf::new());
+        assert_eq!(resolve(None, &fh, None, None).0.source, StoreSource::GlobalConfig(global));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_global_config_is_not_a_project_config_on_the_way_up() {
+        let dir = test_dir("store-resolve-home");
+        if config_above(&dir) {
+            return fs::remove_dir_all(dir).unwrap();
+        }
+        let (home, fh) = (dir.join("home"), dir.join("home/.forge"));
+        let repo = home.join("work/repo");
+        fs::create_dir_all(&repo).unwrap();
+        let global = config(&home, "[store]\npath = \"~/big/store\"\n");
+        assert_eq!(global, crate::store_config::global_file(&fh));
+        let (resolved, warnings) = resolve(None, &fh, Some(&home), Some(&repo));
+        assert_eq!(resolved, ResolvedStore { path: home.join("big/store"), source: StoreSource::GlobalConfig(global) });
+        assert!(warnings.is_empty());
+        let repo_file = config(&repo, "[store]\npath = \"~\"\n");
+        assert_eq!(resolve(None, &fh, Some(&home), Some(&repo)).0, ResolvedStore { path: home.clone(), source: StoreSource::ProjectConfig(repo_file) });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_broken_config_is_reported_and_skipped() {
+        let dir = test_dir("store-resolve-broken");
+        if config_above(&dir) {
+            return fs::remove_dir_all(dir).unwrap();
+        }
+        let (fh, repo) = (dir.join("fh"), dir.join("repo"));
+        fs::create_dir_all(&fh).unwrap();
+        let tree_file = config(&dir, "[store]\npath = \"tree-store\"\n");
+        let bad = config(&repo, "[store\npath = ");
+        let (resolved, warnings) = resolve(None, &fh, None, Some(&repo));
+        assert_eq!(resolved.source, StoreSource::ProjectConfig(tree_file));
+        assert!(warnings.len() == 1 && warnings[0].starts_with(&format!("ignoring {}: line 1", bad.display())), "{warnings:?}");
+        fs::remove_file(dir.join(".forge/config.toml")).unwrap();
+        fs::write(crate::store_config::global_file(&fh), "[store]\npath = 3\n").unwrap();
+        let (resolved, warnings) = resolve(None, &fh, None, Some(&repo));
+        assert_eq!(resolved.source, StoreSource::Default);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn store_sources_say_where_they_come_from() {
+        assert_eq!(StoreSource::Env.note(), "(from FORGE_STORE)");
+        assert_eq!(StoreSource::Default.note(), "(default)");
+        assert_eq!(StoreSource::ProjectConfig("/projects/.forge/config.toml".into()).note(), "(from /projects/.forge/config.toml)");
+        let home = Path::new("/home/me");
+        assert_eq!(tilde(Path::new("/home/me/.forge/config.toml"), Some(home)), "~/.forge/config.toml");
+        assert_eq!(tilde(Path::new("/home/meme/x"), Some(home)), "/home/meme/x");
+        assert_eq!(tilde(Path::new("/x"), Some(Path::new("/"))), "/x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_filesystem_walks_up_to_what_exists() {
+        let dir = test_dir("same-fs");
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+        assert_eq!(same_filesystem(&dir.join("a"), &dir.join("b")), Some(true));
+        assert_eq!(same_filesystem(&dir.join("a/not/yet/there"), &dir.join("b")), Some(true));
+        assert_eq!(same_filesystem(Path::new("relative/missing"), &std::env::current_dir().unwrap()), Some(true));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_filesystem_tells_volumes_apart_and_follows_a_linked_store() {
+        let dir = test_dir("same-fs-linux");
+        assert_eq!(same_filesystem(&dir, Path::new("/proc/self")), Some(false));
+        assert_eq!(same_filesystem(&dir.join("target"), Path::new("/proc/no/such/dir")), Some(false));
+        let shm = Path::new("/dev/shm");
+        if shm.is_dir() && !dir.starts_with(shm) && same_filesystem(&dir, shm) == Some(false) {
+            let other = shm.join(format!("forge-tool-test-{}-same-fs", std::process::id()));
+            fs::create_dir_all(other.join("store")).unwrap();
+            std::os::unix::fs::symlink(other.join("store"), dir.join("store")).unwrap();
+            assert_eq!(same_filesystem(&dir.join("store"), &other), Some(true));
+            assert_eq!(same_filesystem(&dir.join("store"), &dir.join("target")), Some(false));
+            let warning = cross_filesystem_warning(&dir.join("store"), &dir.join("target"));
+            assert!(warning.contains(&dir.join("store").display().to_string()) && warning.contains(&dir.join("target").display().to_string()), "{warning}");
+            assert!(warning.contains("`forge store set <dir-on-this-filesystem>` (or `--global`)"), "{warning}");
+            fs::remove_dir_all(other).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn materialize(store: &Store, sha: &str, dest: &Path, exec: bool) -> io::Result<Method> {
         let size = fs::metadata(store.blob_path(sha))?.len();

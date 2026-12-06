@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::front::{self, Marker, Source, Toolchain, project_toolchain};
-use crate::store::{self, Store, human};
+use crate::store::{self, ResolvedStore, Store, StoreSource, human};
 use crate::wrapper::{self, HOST_TARGET};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -243,16 +243,38 @@ fn plugin(tc: &Result<Toolchain, String>, plugin: Option<&Path>, marker: Option<
     }
 }
 
-fn store_check(root: &Path) -> Check {
+fn store_check(resolved: &ResolvedStore) -> Check {
     const WHAT: &str = "store";
-    let path = root.display();
+    let root = &resolved.path;
+    let path = match &resolved.source {
+        StoreSource::Default => root.display().to_string(),
+        source => format!("{} {}", root.display(), source.note()),
+    };
     let usable = Store::open(root).and_then(|store| store.check_writable().map(|()| store));
     match usable {
         Ok(store) => {
             let st = store.status();
             Check::new(Level::Pass, WHAT, format!("{path}: {} units, {} files ({}), reused {} times", st.units, st.blobs, human(st.blob_bytes), st.hits))
         }
-        Err(e) => Check::new(Level::Fail, WHAT, format!("cannot write to {path}: {e}")).fix("fix its permissions, or set FORGE_STORE to another directory"),
+        Err(e) => {
+            let fix = match resolved.source {
+                StoreSource::Env => "fix its permissions, or set FORGE_STORE to another directory",
+                _ => "fix its permissions, or choose another directory with `forge store set DIR` (or `--global`)",
+            };
+            Check::new(Level::Fail, WHAT, format!("cannot write to {path}: {e}")).fix(fix)
+        }
+    }
+}
+
+/// Whether the project's target directory can clone store files: not from another filesystem.
+fn store_locality(store: &Path, target: &Path) -> Option<Check> {
+    const WHAT: &str = "locality";
+    match store::same_filesystem(store, target)? {
+        true => Some(Check::new(Level::Pass, WHAT, format!("{} is on the store's filesystem", target.display()))),
+        false => Some(
+            Check::new(Level::Warn, WHAT, format!("the store ({}) and {} are on different filesystems: store hits are copied, not cloned", store.display(), target.display()))
+                .fix("forge store set <dir-on-this-filesystem> (or --global)"),
+        ),
     }
 }
 
@@ -316,7 +338,14 @@ pub fn run(args: &[String]) -> i32 {
     checks.extend(windows(HOST_TARGET, wrapper::supported_target(HOST_TARGET)));
     checks.extend(linux_linker(HOST_TARGET, on_path("cc").as_deref()));
     checks.extend(ccache());
-    checks.push(store_check(&Store::default_root()));
+    let resolved = Store::resolve_root(None);
+    checks.push(store_check(&resolved));
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(root) = front::workspace_root(&cwd)
+        && let Some(target) = front::target_dir(&front::CargoArgs::default(), &cwd, &root)
+    {
+        checks.extend(store_locality(&resolved.path, &target));
+    }
     for check in &checks {
         let level = match check.level {
             Level::Pass => "pass",
@@ -390,7 +419,8 @@ mod tests {
         for file in &mine {
             fs::write(file, "mine").unwrap();
         }
-        assert_eq!(store_check(&root).level, Level::Pass);
+        let resolved = |path: &Path| ResolvedStore { path: path.to_path_buf(), source: StoreSource::Default };
+        assert_eq!(store_check(&resolved(&root)).level, Level::Pass);
         for file in &mine {
             assert_eq!(fs::read_to_string(file).unwrap(), "mine");
         }
@@ -398,7 +428,39 @@ mod tests {
         // Where the store writes, not its parent.
         fs::remove_dir_all(&tmp).unwrap();
         fs::write(&tmp, "").unwrap();
-        assert_eq!(store_check(&root).level, Level::Fail);
+        assert_eq!(store_check(&resolved(&root)).level, Level::Fail);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_store_check_names_a_configured_source() {
+        let root = store::test_dir("store-source");
+        let from = ResolvedStore { path: root.clone(), source: StoreSource::ProjectConfig("/p/.forge/config.toml".into()) };
+        let check = store_check(&from);
+        assert!(check.level == Level::Pass && check.to_string().contains(&format!("{} (from /p/.forge/config.toml): 0 units", root.display())), "{check}");
+        let file = root.join("file");
+        fs::write(&file, "").unwrap();
+        let broken = store_check(&ResolvedStore { path: file.clone(), source: StoreSource::GlobalConfig("/g".into()) });
+        assert!(broken.level == Level::Fail && broken.to_string().contains("forge store set DIR"), "{broken}");
+        let broken = store_check(&ResolvedStore { path: file, source: StoreSource::Env });
+        assert!(broken.to_string().contains("set FORGE_STORE"), "{broken}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_store_on_another_filesystem_is_a_warning() {
+        let root = store::test_dir("store-locality");
+        let same = store_locality(&root.join("store"), &root.join("target")).unwrap();
+        assert_eq!(same.level, Level::Pass, "{same}");
+        #[cfg(target_os = "linux")]
+        {
+            let other = store_locality(&root.join("store"), Path::new("/proc/self")).unwrap();
+            assert_eq!(other.level, Level::Warn);
+            let text = other.to_string();
+            assert!(text.contains("different filesystems") && text.contains("copied, not cloned"), "{text}");
+            assert!(text.ends_with("\n           forge store set <dir-on-this-filesystem> (or --global)"), "{text}");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
