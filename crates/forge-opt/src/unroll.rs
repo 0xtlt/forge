@@ -127,12 +127,14 @@ struct Plan {
     trips: u32,
     /// Edge of the header's brif that exits the loop (0 = then, 1 = else).
     exit_edge: usize,
+    iv: Value,
     /// Loop values used outside the loop, with the exit target that
     /// dominates those uses (see [`exit_values`]).
     carried: Vec<(Block, Value)>,
 }
 
-fn analyze(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: &Loop, lim: &Limits) -> Option<Plan> {
+#[allow(clippy::too_many_arguments)]
+fn analyze(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: &Loop, lim: &Limits, log: bool) -> Option<Plan> {
     let (max_trips, budget) = (lim.max_trips, lim.budget);
     let h = l.header;
     let mut in_loop = BitSet::new(f.blocks.len());
@@ -302,7 +304,7 @@ fn analyze(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &Loop
             x = x.wrapping_add(step);
         }
     }
-    if trips >= 2 && !worth_copying(f, decls, cfg, li, l, &in_loop, iv, trips, size, lim) {
+    if trips >= 2 && !worth_copying(f, decls, cfg, li, l, &in_loop, iv, trips, size, lim, log) {
         return None;
     }
     // Last: this walks the whole function, and most loops were turned
@@ -312,7 +314,7 @@ fn analyze(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &Loop
     } else {
         Vec::new()
     };
-    Some(Plan { header: h, blocks: l.blocks.clone(), trips, exit_edge, carried })
+    Some(Plan { header: h, blocks: l.blocks.clone(), trips, exit_edge, iv, carried })
 }
 
 /// The value of `v` if it is an integer constant, or arithmetic on constants
@@ -393,9 +395,9 @@ fn strip_nonnull(f: &Function, v: Value) -> Value {
 /// add (see the module documentation). `FORGE_UNROLL=log` prints each
 /// verdict.
 #[allow(clippy::too_many_arguments)]
-fn worth_copying(f: &Function, decls: &ModuleDecls, cfg: &Cfg, li: &LoopInfo, l: &Loop, in_loop: &BitSet, iv: Value, trips: u32, size: usize, lim: &Limits) -> bool {
+fn worth_copying(f: &Function, decls: &ModuleDecls, cfg: &Cfg, li: &LoopInfo, l: &Loop, in_loop: &BitSet, iv: Value, trips: u32, size: usize, lim: &Limits, log: bool) -> bool {
     let refused = refusal(f, decls, cfg, li, l, in_loop, iv, trips, size, lim);
-    if knobs().log {
+    if log && knobs().log {
         eprintln!("unroll {}: {} x{} ({} insts): {}", f.name, l.header, trips, size, refused.unwrap_or("copied"));
     }
     refused.is_none()
@@ -413,7 +415,7 @@ fn refusal(f: &Function, decls: &ModuleDecls, cfg: &Cfg, li: &LoopInfo, l: &Loop
     if !calls && !nested {
         return None;
     }
-    let fc = FoldCx::new(f, l, in_loop, iv);
+    let fc = FoldCx::new(f, l.header, &l.blocks, in_loop, iv);
     if calls && hot_call(f, decls, &l.blocks, &fc) {
         return Some("calls");
     }
@@ -446,17 +448,17 @@ struct FoldCx<'a> {
 }
 
 impl<'a> FoldCx<'a> {
-    fn new(f: &Function, l: &Loop, in_loop: &'a BitSet, iv: Value) -> Self {
+    fn new(f: &Function, header: Block, blocks: &[Block], in_loop: &'a BitSet, iv: Value) -> Self {
         let mut insts = BitSet::new(f.insts.len());
-        for &b in &l.blocks {
+        for &b in blocks {
             for &i in f.block_insts(b) {
                 insts.insert(i.index());
             }
         }
         let mut ivs: SmallVec<[Value; 4]> = SmallVec::new();
         let mut fixed: SmallVec<[Value; 4]> = SmallVec::new();
-        for (q, &p) in f.block_params(l.header).iter().enumerate() {
-            match param_step(f, l.header, &l.blocks, q) {
+        for (q, &p) in f.block_params(header).iter().enumerate() {
+            match param_step(f, header, blocks, q) {
                 Some(true) => ivs.push(p),
                 Some(false) => fixed.push(p),
                 None => {}
@@ -741,24 +743,11 @@ pub fn unroll(f: &mut Function, decls: &ModuleDecls, lim: &Limits) -> bool {
     }
     let removed = remove_unreachable_blocks(f);
     let ana = crate::util::analyses_loops(f);
-    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    let (dt, li) = (ana.dt(), ana.li());
     if li.loops.is_empty() {
         return removed;
     }
-    // Pick non-overlapping loops, innermost first.
-    let mut plans = Vec::new();
-    let mut taken = BitSet::new(f.blocks.len());
-    for l in li.loops.iter().rev() {
-        if l.blocks.iter().any(|b| taken.contains(b.index())) {
-            continue;
-        }
-        if let Some(p) = analyze(f, decls, cfg, dt, li, l, lim) {
-            for &b in &p.blocks {
-                taken.insert(b.index());
-            }
-            plans.push(p);
-        }
-    }
+    let plans = plans(f, decls, &ana.cfg, dt, li, lim, true);
     if plans.is_empty() {
         return removed;
     }
@@ -772,6 +761,65 @@ pub fn unroll(f: &mut Function, decls: &ModuleDecls, lim: &Limits) -> bool {
     crate::util::resolve_aliases(f);
     remove_unreachable_blocks(f);
     true
+}
+
+/// The loops one round of [`unroll`] copies: non-overlapping, innermost first.
+fn plans(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, lim: &Limits, log: bool) -> Vec<Plan> {
+    let mut plans = Vec::new();
+    let mut taken = BitSet::new(f.blocks.len());
+    for l in li.loops.iter().rev() {
+        if l.blocks.iter().any(|b| taken.contains(b.index())) {
+            continue;
+        }
+        if let Some(p) = analyze(f, decls, cfg, dt, li, l, lim, log) {
+            for &b in &p.blocks {
+                taken.insert(b.index());
+            }
+            plans.push(p);
+        }
+    }
+    plans
+}
+
+/// Cost the first [`unroll`] round under `lim` adds to `f` per loop header: copies keep what does not fold.
+pub fn copies_cost(f: &Function, decls: &ModuleDecls, lim: &Limits, cost: impl Fn(&Function, Inst) -> usize) -> SmallVec<[(Block, usize); 2]> {
+    let mut out = SmallVec::new();
+    if !may_have_loops(f) {
+        return out;
+    }
+    let ana = crate::util::analyses_loops(f);
+    let (dt, li) = (ana.dt(), ana.li());
+    if li.loops.is_empty() {
+        return out;
+    }
+    for p in plans(f, decls, &ana.cfg, dt, li, lim, false) {
+        let mut in_loop = BitSet::new(f.blocks.len());
+        for &b in &p.blocks {
+            in_loop.insert(b.index());
+        }
+        let fc = FoldCx::new(f, p.header, &p.blocks, &in_loop, p.iv);
+        let test = f.terminator(p.header);
+        let (mut whole, mut kept) = (0usize, 0usize);
+        for &b in &p.blocks {
+            for &i in f.block_insts(b) {
+                let c = cost(f, i);
+                whole += c;
+                let folds = Some(i) == test
+                    || match *f.inst(i) {
+                        InstData::Brif { cond, .. } => fc.class(f, cond, false, 0) != Fold::Varies,
+                        _ => f.inst_results(i).next().is_some_and(|r| fc.class(f, r, false, 0) != Fold::Varies),
+                    };
+                if !folds {
+                    kept += c;
+                }
+            }
+        }
+        let extra = (p.trips as usize * kept).saturating_sub(whole);
+        if extra > 0 {
+            out.push((p.header, extra));
+        }
+    }
+    out
 }
 
 fn apply(f: &mut Function, p: &Plan, dt: &DomTree) {

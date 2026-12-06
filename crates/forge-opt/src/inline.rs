@@ -92,9 +92,14 @@ fn unwind_calls(f: &Function, b: Block, decls: &ModuleDecls) -> usize {
 
 /// [`inline_cost`] of a body as a callee: with `per_call` for each of its
 /// [`unwind_calls`].
-pub(crate) fn callee_cost(f: &Function, decls: &ModuleDecls, per_call: usize) -> usize {
+pub(crate) fn callee_cost(f: &Function, decls: &ModuleDecls, per_call: usize, unrolled: &[(Block, usize)]) -> usize {
     let calls: usize = if per_call == 0 { 0 } else { f.layout.iter().map(|&b| unwind_calls(f, b, decls)).sum() };
-    inline_cost(f) + calls * per_call
+    inline_cost(f) + calls * per_call + unrolled_cost(unrolled, |_| true)
+}
+
+/// The unroller's copies (see [`crate::unroll::copies_cost`]) of the loops whose header passes `inc`.
+fn unrolled_cost(unrolled: &[(Block, usize)], inc: impl Fn(Block) -> bool) -> usize {
+    unrolled.iter().filter(|&&(h, _)| inc(h)).map(|&(_, c)| c).sum()
 }
 
 #[inline]
@@ -121,7 +126,7 @@ fn inst_cost(f: &Function, i: Inst) -> usize {
 /// such a param (or on its compare with a constant) has one successor.
 /// serde_json's `skip_to_escape(validate)` holds a `memchr2` and a
 /// word-at-a-time scan; every caller picks one with a constant.
-fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls) -> usize {
+fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls, unrolled: &[(Block, usize)]) -> usize {
     let Some(entry) = f.entry_block() else { return usize::MAX };
     let params = f.block_params(entry);
     let known = |v: Value| -> Option<u128> {
@@ -171,7 +176,7 @@ fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls) -> u
             None => (0..crate::util::num_edges(f, t)).for_each(|k| reach(crate::util::edge(f, t, k).block)),
         }
     }
-    cost
+    cost + unrolled_cost(unrolled, |h| seen[h.index()])
 }
 
 /// The value of `v` when it is a constant or a comparison of two constants.
@@ -334,6 +339,8 @@ struct ModInfo {
 struct Done {
     body: Function,
     cost: usize,
+    /// What the unroller adds to each copy, by loop header (in `cost` already).
+    unrolled: SmallVec<[(Block, usize); 2]>,
     predicate_path: Option<usize>,
     /// An unhinted, mid-size body with several sites and work that is
     /// likely to survive copying into a caller (see [`costly_to_duplicate`]).
@@ -416,7 +423,7 @@ struct Partial {
 /// again in the out-of-line call) and ends in a branch one side of which
 /// dominates most of the function (`<char as Pattern>::is_contained_in`:
 /// `if c < 128 { memchr } else { two-way search }`).
-fn partial_plan(f: &Function, cost: usize, decls: &ModuleDecls) -> Option<Partial> {
+fn partial_plan(f: &Function, cost: usize, decls: &ModuleDecls, unrolled: &[(Block, usize)]) -> Option<Partial> {
     let entry = f.entry_block()?;
     let insts = f.block_insts(entry);
     let (&term, body) = insts.split_last()?;
@@ -452,6 +459,7 @@ fn partial_plan(f: &Function, cost: usize, decls: &ModuleDecls) -> Option<Partia
             }
             stack.extend(dt.children[x.index()].iter().copied());
         }
+        rcost += unrolled_cost(unrolled, |h| region[h.index()]);
         let fast = cost.saturating_sub(rcost) + 4 + f.block_params(entry).len() / 2;
         if rcost >= 3 * fast && best.as_ref().is_none_or(|b| fast < b.fast_cost) {
             best = Some(Partial { slow: s, region, fast_cost: fast, diverges: false });
@@ -476,7 +484,7 @@ const SHARED_COLD_TAIL_COST: std::ops::RangeInclusive<usize> = 16..=160;
 /// side three times the fast one, which such a body is too small for.
 /// `fast_cost` is what the caller grows by: the call it had moves to the
 /// cold side.
-fn cold_tail_plan(f: &Function, cost: usize, decls: &ModuleDecls) -> Option<Partial> {
+fn cold_tail_plan(f: &Function, cost: usize, decls: &ModuleDecls, unrolled: &[(Block, usize)]) -> Option<Partial> {
     let entry = f.entry_block()?;
     let insts = f.block_insts(entry);
     let (&term, body) = insts.split_last()?;
@@ -522,6 +530,7 @@ fn cold_tail_plan(f: &Function, cost: usize, decls: &ModuleDecls) -> Option<Part
         }
         slow.get_or_insert(s);
     }
+    rcost += unrolled_cost(unrolled, |h| region[h.index()]);
     let call = 2 + f.block_params(entry).len() / 2;
     match slow {
         Some(slow) if live == 1 && rcost > call => Some(Partial { slow, region, fast_cost: cost.saturating_sub(rcost), diverges }),
@@ -1117,8 +1126,15 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                 eprintln!("fnattr {} no_write={} nocapture={:b} readonly={:b} hidden={}", body.name, s.no_write, s.nocapture, s.readonly, unordered.contains(fid.index()));
             }
         }
-        let cost = callee_cost(&body, decls, unwind_call_cost());
-        let partial = if level >= OptLevel::O2 { partial_plan(&body, cost, decls) } else { None };
+        // Each site of a shared callee pays its unrolled copies; few-site limits were tuned on rolled bodies.
+        let shared = info.call_sites[fid.index()] > if info.few_limit { O3_FEW_SITES } else { O3_FEW_SITES_WIDE };
+        let unrolled = if shared && crate::pipeline_late(level).contains(&"unroll") {
+            crate::unroll::copies_cost(&body, decls, &crate::unroll::limits(level), inst_cost)
+        } else {
+            SmallVec::new()
+        };
+        let cost = callee_cost(&body, decls, unwind_call_cost(), &unrolled);
+        let partial = if level >= OptLevel::O2 { partial_plan(&body, cost, decls, &unrolled) } else { None };
         let allocs = body.layout_insts().any(|(_, i)| matches!(*body.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_alloc")));
         let frees = body.layout_insts().any(|(_, i)| matches!(*body.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_dealloc")));
         let shared_cold = info.call_sites[fid.index()] >= 3
@@ -1126,7 +1142,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             && !matches!(decls.func(fid).inline, InlineHint::Always | InlineHint::Never);
         let xcrate_cold = decls.whole_program && partial.is_none() && cost <= COLD_TAIL_MAX;
         let cold_tail = if level >= OptLevel::O2 && (shared_cold || xcrate_cold) && inline_body_eligible(decls.func(fid), &body) {
-            cold_tail_plan(&body, cost, decls)
+            cold_tail_plan(&body, cost, decls, &unrolled)
         } else {
             None
         };
@@ -1139,7 +1155,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             && costly_to_duplicate(&body, decls, before_inline.is_some_and(|before| before <= cost / 2));
         let specializes = if refine_large_inlining && cost > specialize_above { specializes(&body) } else { Specializes::default() };
         let error_path = info.benefit && cost > BENEFIT_COST && returns_through_cold(&body, decls);
-        let _ = done[fid.index()].set(Done { body, cost, predicate_path, costly_to_duplicate, error_path, specializes, allocs, frees, partial, cold_tail, late, repeat_capped, early_clean });
+        let _ = done[fid.index()].set(Done { body, cost, unrolled, predicate_path, costly_to_duplicate, error_path, specializes, allocs, frees, partial, cold_tail, late, repeat_capped, early_clean });
     };
 
     let threads = forge_ir::threads::limit().min(todo.len() / 4 + 1);
@@ -2121,7 +2137,7 @@ fn should_inline(
     }
     // What the constant arguments leave of the body.
     if !consts.is_empty() && level >= OptLevel::O2 && cd.cost <= PRUNED_MAX * threshold {
-        let pc = pruned_cost(&cd.body, consts, decls);
+        let pc = pruned_cost(&cd.body, consts, decls, &cd.unrolled);
         if pc <= threshold && (!pruned_only || pc < cd.cost) {
             return Some((pc, false));
         }
@@ -2592,7 +2608,7 @@ fn surviving_cost(f: &Function, args: &[Value], callee: &Done, consts: &[(usize,
     {
         return 0;
     }
-    let mut left = if consts.is_empty() { cost } else { cost.min(pruned_cost(&callee.body, consts, decls)) };
+    let mut left = if consts.is_empty() { cost } else { cost.min(pruned_cost(&callee.body, consts, decls, &callee.unrolled)) };
     for (k, &a) in args.iter().enumerate() {
         left = left.saturating_sub(match arg(a) {
             Some(InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. } | InstData::SymbolAddr { .. } | InstData::TlsAddr { .. }) => 4,
@@ -5755,5 +5771,141 @@ block0(x: i64, y: i64):
         assert!(calls(&opt, "cold_caller", "work"), "{opt}");
         check_run(&orig, &opt, "driver", &[5, 3]);
         check_run(&orig, &opt, "cold_caller", &[5, 3]);
+    }
+
+    /// A VarInt-style reader: a four-trip loop whose error path calls `@fail` and merges back.
+    fn varint_helper() -> String {
+        let mut slow = String::new();
+        let mut prev = "b".to_string();
+        for k in 0..8 {
+            writeln!(slow, "  s{k} = imul {prev}, i\n  t{k} = iadd s{k}, b").unwrap();
+            prev = format!("t{k}");
+        }
+        let entry = chain("w", "p", "p", 26);
+        format!(r#"
+decl @fail(i64, i64, i64, i64) -> i64 import
+func @varint(i64) -> i64 local {{
+block0(p: i64):
+{entry}  z = iconst.i64 0
+  jump block1(z, w26)
+block1(i: i64, acc: i64):
+  n = iconst.i64 4
+  c = icmp ult i, n
+  brif c, block2, block5
+block2:
+  k3 = iconst.i64 3
+  off = ishl i, k3
+  a = iadd p, off
+  b = load.i64 a
+  bz = icmp eq b, z
+  brif bz, block3, block4(b)
+block3:
+{slow}  e = call @fail(i, b, {prev}, acc)
+  jump block4(e)
+block4(x: i64):
+  k7 = iconst.i64 7
+  sh = imul i, k7
+  y = ishl x, sh
+  acc2 = bor acc, y
+  hi = iconst.i64 128
+  t = band x, hi
+  one = iconst.i64 1
+  i2 = iadd i, one
+  brif t, block1(i2, acc2), block6(acc2)
+block5:
+  jump block6(acc)
+block6(r: i64):
+  return r
+}}
+"#)
+    }
+
+    /// The helper's rolled body fits `O3_THRESHOLD`; charged with its unrolled copies it does not (forge#195).
+    #[test]
+    fn copies_cost_charges_the_unrolled_loop_of_a_shared_helper() {
+        let m = parse_module(&varint_helper()).unwrap();
+        verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("varint").unwrap()).unwrap();
+        let lim = crate::unroll::limits(OptLevel::O3);
+        let unrolled = crate::unroll::copies_cost(f, &m.decls, &lim, inst_cost);
+        let rolled = inline_cost(f);
+        let charged = callee_cost(f, &m.decls, 0, &unrolled);
+        assert_eq!(unrolled.len(), 1, "{unrolled:?}");
+        assert!(rolled <= O3_THRESHOLD && charged > O3_THRESHOLD, "rolled {rolled}, charged {charged}");
+        // `FORGE_UNROLL=budget=0` and `max_trips` below the trip count unroll nothing, so nothing is charged.
+        for lim in [crate::unroll::Limits { budget: 0, ..lim }, crate::unroll::Limits { max_trips: 3, ..lim }] {
+            assert!(crate::unroll::copies_cost(f, &m.decls, &lim, inst_cost).is_empty());
+        }
+    }
+
+    /// 12 single-site readers of two VarInts each move into a dispatcher; the helper stays one unrolled body.
+    #[test]
+    fn a_dispatcher_does_not_take_an_unrolled_copy_of_a_shared_loop_per_site() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let arms = 12;
+        let mut src = varint_helper();
+        let mut cases = String::new();
+        let mut blocks = String::new();
+        for k in 0..arms {
+            src += &format!(
+                "func @read{k}(i64) -> i64 local {{\nblock0(p0: i64):\n  o = iconst.i64 {}\n  p = iadd p0, o\n  a = call @varint(p)\n  k8 = iconst.i64 8\n  q = iadd p, k8\n  b = call @varint(q)\n  r = bxor a, b\n  m = iconst.i64 {}\n  rm = imul r, m\n  return rm\n}}\n",
+                8 * (k % 3),
+                2 * k + 1
+            );
+            write!(cases, "{}{k}: block{}", if k == 0 { "" } else { ", " }, k + 2).unwrap();
+            writeln!(blocks, "block{}:\n  r{k} = call @read{k}(sa)\n  jump block1(r{k})", k + 2).unwrap();
+        }
+        let stores: String = (0..8).map(|k| format!("  store v, sa+{}\n", 8 * k)).collect();
+        src += &format!(
+            "func @decode(i64, i64) -> i64 export {{\n  ss0 = slot 64 align 8\nblock0(id: i64, seed: i64):\n  sa = stack_addr ss0\n  m = iconst.i64 1\n  v = bor seed, m\n{stores}  z = iconst.i64 0\n  switch id, block1(z) [{cases}]\nblock1(r: i64):\n  return r\n{blocks}}}\n"
+        );
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut full = orig.clone();
+        crate::optimize_module(&mut full, OptLevel::O3);
+        verify_module(&full).unwrap();
+        let t = forge_ir::print::function_to_string(full.body(full.decls.func_by_name("decode").unwrap()).unwrap(), Some(&full.decls));
+        assert!(t.contains("call @varint") && !t.contains("call @fail"), "{t}");
+        let v = forge_ir::print::function_to_string(full.body(full.decls.func_by_name("varint").unwrap()).unwrap(), Some(&full.decls));
+        assert_eq!(v.matches("call @fail").count(), 4, "{v}");
+        for id in [0, 5, 11, 12] {
+            for seed in [0x80, 0x8181, 0x7e] {
+                check_run(&orig, &full, "decode", &[id, seed]);
+            }
+        }
+    }
+
+    /// A shared helper with a short call-free loop (`dot4`) is still inlined at every site and unrolled there.
+    #[test]
+    fn a_shared_numeric_loop_is_still_inlined_and_unrolled() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let mut src = String::from(
+            "func @dot4(i64, i64) -> i64 local {\nblock0(a: i64, b: i64):\n  z = iconst.i64 0\n  jump block1(z, z)\nblock1(i: i64, acc: i64):\n  n = iconst.i64 4\n  c = icmp ult i, n\n  brif c, block2, block3\nblock2:\n  k3 = iconst.i64 3\n  off = ishl i, k3\n  pa = iadd a, off\n  pb = iadd b, off\n  x = load.i64 pa\n  y = load.i64 pb\n  xy = imul x, y\n  acc2 = iadd acc, xy\n  one = iconst.i64 1\n  i2 = iadd i, one\n  jump block1(i2, acc2)\nblock3:\n  return acc\n}\n",
+        );
+        let sites = 6;
+        let mut body = String::new();
+        let mut prev = "seed".to_string();
+        for k in 0..sites {
+            writeln!(body, "  d{k} = call @dot4(sa, sb)\n  e{k} = iadd {prev}, d{k}\n  store e{k}, sa+{}", 8 * (k % 4)).unwrap();
+            prev = format!("e{k}");
+        }
+        src += &format!(
+            "func @user(i64) -> i64 export {{\n  ss0 = slot 32 align 8\n  ss1 = slot 32 align 8\nblock0(seed: i64):\n  sa = stack_addr ss0\n  sb = stack_addr ss1\n  store seed, sa\n  store seed, sa+8\n  store seed, sa+16\n  store seed, sa+24\n  store seed, sb\n  store seed, sb+8\n  store seed, sb+16\n  store seed, sb+24\n{body}  return {prev}\n}}\n"
+        );
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut full = orig.clone();
+        crate::optimize_module(&mut full, OptLevel::O3);
+        verify_module(&full).unwrap();
+        assert!(!calls(&full, "user", "dot4"), "{full}");
+        let t = forge_ir::print::function_to_string(full.body(full.decls.func_by_name("user").unwrap()).unwrap(), Some(&full.decls));
+        assert!(!t.contains("brif"), "{t}");
+        for seed in [0, 3, 0x1234] {
+            check_run(&orig, &full, "user", &[seed]);
+        }
     }
 }
