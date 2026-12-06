@@ -64,7 +64,11 @@ fn cold_callee(fid: FuncId, f: &Function, b: Block, decls: &ModuleDecls, error_f
     }
     let InstData::Call { callee, .. } = *f.inst(insts[insts.len() - 2]) else { return None };
     let d = decls.func(callee);
-    if d.name == "_Unwind_Resume" || d.name.starts_with("__forge_cold_") || d.name.starts_with("forge.cold.return.") {
+    if d.name == "_Unwind_Resume"
+        || d.name.starts_with("__forge_cold_")
+        || d.name.starts_with("forge.cold.return.")
+        || crate::util::is_inline_asm_call(decls, callee)
+    {
         return None;
     }
     let cold = d.cold
@@ -98,7 +102,9 @@ fn candidate(fid: FuncId, f: &Function, b: Block, callee: FuncId, decls: &Module
         let bad_call = match *f.inst(i) {
             InstData::Call { callee: c, .. } => {
                 let d = decls.func(c);
-                (decls.unwind && !d.nounwind) || d.sig.variadic_from.is_some()
+                (decls.unwind && !d.nounwind)
+                    || d.sig.variadic_from.is_some()
+                    || crate::util::is_inline_asm_call(decls, c)
             }
             InstData::CallIndirect { .. } => true,
             _ => false,
@@ -787,6 +793,52 @@ block2: cold
         let helper = m.defined_funcs().last().unwrap().1;
         assert_eq!(helper.aarch64_fp16, Some(false));
         assert_eq!(helper.num_live_insts(), 6);
+        forge_ir::verify::verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn inline_asm_calls_are_never_outlined() {
+        let mut src = String::from(r#"
+decl @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(ptr) -> i64 import nounwind
+decl @__forge_x86_asm_488d0500000000_oq0() -> i64 import nounwind
+decl @stop(i64) import noreturn
+"#);
+        for n in 0..6 {
+            src += &format!(r#"
+data @loc{n} local rodata align 8 = "\0{n}\00\00\00\00\00\00\00"
+func @site_sym{n}(i64, i8) -> i64 export {{
+block0(v0: i64, v1: i8):
+  brif v1, block1, block2
+block1:
+  return v0
+block2: cold
+  k = iconst.i64 7
+  a = iadd v0, k
+  sym = symbol_addr @loc{n}
+  r = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(sym)
+  b = iadd a, r
+  call @stop(b)
+  trap 1
+}}
+func @site_rip{n}(i64, i8) -> i64 export {{
+block0(v0: i64, v1: i8):
+  brif v1, block1, block2
+block1:
+  return v0
+block2: cold
+  k = iconst.i64 7
+  a = iadd v0, k
+  r = call @__forge_x86_asm_488d0500000000_oq0()
+  b = iadd a, r
+  call @stop(b)
+  trap 1
+}}
+"#);
+        }
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        let before_funcs = m.defined_funcs().count();
+        assert!(!run(&mut m), "{m}");
+        assert_eq!(m.defined_funcs().count(), before_funcs);
         forge_ir::verify::verify_module(&m).unwrap();
     }
 }

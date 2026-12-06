@@ -79,6 +79,52 @@ fn malformed_descriptors_are_errors() {
 }
 
 #[test]
+fn win64_inline_asm_using_xmm5_switches_float_scratch_to_xmm15() {
+    let compile_win64 = |ir: &str| {
+        let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+        forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+        let (_, body) = module.defined_funcs().next().unwrap();
+        let isa = forge_x86_64::isa(Triple::parse("x86_64-pc-windows-msvc").unwrap());
+        isa.compile_function(&module.decls, body, &mut Default::default()).unwrap_or_else(|e| panic!("{e:?}\n{ir}"))
+    };
+    let xorps_xmm5 = [0x0F, 0x57, 0xED];
+    let xorps_xmm15 = [0x45, 0x0F, 0x57, 0xFF];
+    // `movups [rbp - 0x10], xmm15` / `movups xmm15, [rbp - 0x10]`
+    let save_xmm15 = [0x44, 0x0F, 0x11, 0x7D, 0xF0];
+    let restore_xmm15 = [0x44, 0x0F, 0x10, 0x7D, 0xF0];
+    // `addsd xmm5, xmm0` = f2 0f 58 e8; `fmin` exercises `frame.xscratch`.
+    let with_xmm5 = compile_win64(
+        "decl @__forge_x86_asm_f20f58e8_id5_id0_od5(f64, f64) -> f64 import\n\
+         func @f(f64, f64) -> f64 export {\n\
+         block0(a: f64, b: f64):\n\
+           m = fmin a, b\n\
+           r = call @__forge_x86_asm_f20f58e8_id5_id0_od5(m, b)\n\
+           return r\n\
+         }\n",
+    );
+    assert!(has(&with_xmm5.code, &xorps_xmm15), "expected xmm15 scratch: {:02x?}", with_xmm5.code);
+    assert!(!has(&with_xmm5.code, &xorps_xmm5), "xmm5 scratch collides with asm operand: {:02x?}", with_xmm5.code);
+    assert!(
+        has(&with_xmm5.code, &save_xmm15) && has(&with_xmm5.code, &restore_xmm15),
+        "Win64 must save and restore xmm15: {:02x?}",
+        with_xmm5.code
+    );
+
+    // Without xmm5 in inline asm, Win64 keeps volatile xmm5 as float scratch.
+    let without_xmm5 = compile_win64(
+        "decl @__forge_x86_asm_90() import\n\
+         func @f(f64, f64) -> f64 export {\n\
+         block0(a: f64, b: f64):\n\
+           call @__forge_x86_asm_90()\n\
+           m = fmin a, b\n\
+           return m\n\
+         }\n",
+    );
+    assert!(has(&without_xmm5.code, &xorps_xmm5), "expected volatile xmm5 scratch: {:02x?}", without_xmm5.code);
+    assert!(!has(&without_xmm5.code, &save_xmm15), "unexpected xmm15 save: {:02x?}", without_xmm5.code);
+}
+
+#[test]
 fn frame_registers_and_rip_are_the_functions_own() {
     let [sp, fp, pc] = frame_readers();
     let f = clobbers();

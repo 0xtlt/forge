@@ -1334,9 +1334,11 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
     let calls_sysv = lc.win64 && lc.call_infos.iter().any(|call| call.clobbers.contains(xmm(15)));
     let used = if win64 && calls_sysv { ec.ra_out.used.union(call_clobbers(false)) } else { ec.ra_out.used };
     let used = used.union(lc.asm_regs);
-    // XMM5 is an incoming/outgoing SysV argument. XMM15 is reserved in
-    // both register environments and saved when the Windows ABI requires it.
-    let xscratch = if win64 && !calls_sysv { 5 } else { 15 };
+    // XMM5 is an incoming/outgoing SysV argument and may also be an inline-asm
+    // operand on Win64. XMM15 is reserved in both register environments and
+    // saved when the Windows ABI requires it.
+    let xscratch = if win64 && !calls_sysv && !lc.asm_regs.contains(xmm(5)) { 5 } else { 15 };
+    let used = if win64 && xscratch == 15 { used.with(xmm(15)) } else { used };
     let saved: Vec<PReg> = saved_gprs(win64).iter().copied().filter(|&p| used.contains(p)).collect();
     let mut outgoing = align_up(lc.outgoing_size, 16);
     let mut saved_xmm = Vec::new();

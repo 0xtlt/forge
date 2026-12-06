@@ -70,6 +70,7 @@ if [ "$(uname -s):$(uname -m)" = Linux:x86_64 ]; then
 pub fn flip(word: &std::sync::atomic::AtomicU64) {
     unsafe {
         core::arch::asm!(
+            ".p2align 4",
             "lock not qword ptr [{word}]",
             word = in(reg) word.as_ptr(),
             options(nostack, preserves_flags),

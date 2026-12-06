@@ -83,7 +83,7 @@ fn shape(f: &Function, decls: &ModuleDecls, i: Inst) -> Option<InstData> {
             // Inline `asm!` calls can depend on their `[rip]` position and
             // require literal `symbol_addr` operands for `sym` relocations
             // rather than block parameters.
-            if decls.func(*callee).name.starts_with("__forge_x86_asm_") {
+            if crate::util::is_inline_asm_call(decls, *callee) {
                 return None;
             }
             *args = blank(*args);

@@ -889,7 +889,7 @@ fn is_cross(triple: &str) -> bool {
 /// The C compiler configured for `triple`, in the order of the `cc` crate:
 /// `CC_<triple>` (also with `_` for `-`), `TARGET_CC` when cross compiling,
 /// then `CC`.
-fn target_cc(triple: &str, var: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
+pub(crate) fn target_cc(triple: &str, var: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
     var(&format!("CC_{triple}"))
         .or_else(|| var(&format!("CC_{}", triple.replace('-', "_"))))
         .or_else(|| if is_cross(triple) { var("TARGET_CC") } else { None })

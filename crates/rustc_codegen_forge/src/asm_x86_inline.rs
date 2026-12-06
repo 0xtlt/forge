@@ -54,12 +54,15 @@ impl TempDir {
         static N: AtomicU64 = AtomicU64::new(0);
         let base = std::env::temp_dir();
         let pid = std::process::id();
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt as _;
+            let mut builder = std::fs::DirBuilder::new();
             builder.mode(0o700);
-        }
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
         for _ in 0..32 {
             let mut h = RandomState::new().build_hasher();
             h.write_u64(N.fetch_add(1, Ordering::Relaxed));
@@ -81,15 +84,14 @@ impl Drop for TempDir {
 }
 
 fn run_assembler(triple: &str, text: &str) -> Result<Vec<u8>, &'static str> {
-    use std::io::Write as _;
     let dir = TempDir::new()?;
+    let src = dir.0.join("in.s");
     let out = dir.0.join("out.o");
-    let mut cmd = crate::driver::assembler_command(triple, std::env::var_os("CC"));
-    cmd.args(["-c", "-x", "assembler", "-", "-o"]).arg(&out);
-    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    let mut child = cmd.spawn().map_err(|_| "no system assembler")?;
-    let wrote = child.stdin.take().map(|mut s| s.write_all(text.as_bytes()));
-    let ok = child.wait().is_ok_and(|s| s.success()) && matches!(wrote, Some(Ok(())));
+    std::fs::write(&src, text).map_err(|_| "cannot write temporary assembly file")?;
+    let mut cmd = crate::driver::assembler_command(triple, crate::driver::target_cc(triple, |v| std::env::var_os(v)));
+    cmd.arg("-c").arg(&src).arg("-o").arg(&out);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let ok = cmd.status().map_err(|_| "no system assembler")?.success();
     let bytes = std::fs::read(&out);
     match bytes {
         Ok(b) if ok => Ok(b),
@@ -176,10 +178,24 @@ fn symbolic(t: &str) -> bool {
     label || (t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '.') && t != "." && !keyword(t))
 }
 
+/// Strip leading `label:` prefixes from a trimmed assembly statement.
+fn strip_labels(mut s: &str) -> &str {
+    loop {
+        let Some((head, tail)) = s.split_once(':') else { return s };
+        let head = head.trim();
+        if !head.is_empty() && head.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$')) {
+            s = tail.trim_start();
+        } else {
+            return s;
+        }
+    }
+}
+
 /// Reads `rsp`, `rbp` (any width), or the current address: a rip-relative operand without a symbol.
 pub(super) fn reads_frame(body: &str) -> bool {
     names_register(body, &FRAME_POINTER) || names_register(body, &STACK_POINTER)
         || statements(body).iter().any(|s| {
+            let s = strip_labels(s);
             let rest: Vec<&str> = tokens(s).skip_while(|t| keyword(t)).skip(1).collect();
             rest.iter().any(|t| matches!(*t, "rip" | "eip")) && !rest.iter().any(|t| symbolic(t))
         })
@@ -302,10 +318,31 @@ mod tests {
 
     #[test]
     fn frame_reads_and_bare_rip() {
-        for t in ["mov rax, rsp", "mov r10, rbp", "lea rax, [rip]", "movq %rsp, %rax", "lea rdx, [rip + 0x10]", "leaq (%rip), %rax", "mov eax, esp", "push rax\nmov rax, qword ptr [rsp]"] {
+        for t in [
+            "mov rax, rsp",
+            "mov r10, rbp",
+            "lea rax, [rip]",
+            "1: lea rax, [rip]",
+            "1: 2: leaq (%rip), %rax",
+            ".L0: lea rdx, [rip + 0x10]",
+            "movq %rsp, %rax",
+            "lea rdx, [rip + 0x10]",
+            "leaq (%rip), %rax",
+            "mov eax, esp",
+            "push rax\nmov rax, qword ptr [rsp]",
+        ] {
             assert!(reads_frame(t), "{t}");
         }
-        for t in ["lea rax, [rip + _ZN4core3VAL17h0E]", "leaq VAL(%rip), %rax", "lea rax, [rip + 1f]\n1:", "rdtsc", "pause", "add rax, rcx // rsp", "cmp dword ptr [rip + .Lx], 5"] {
+        for t in [
+            "lea rax, [rip + _ZN4core3VAL17h0E]",
+            "1: lea rax, [rip + VAL]",
+            "leaq VAL(%rip), %rax",
+            "lea rax, [rip + 1f]\n1:",
+            "rdtsc",
+            "pause",
+            "add rax, rcx // rsp",
+            "cmp dword ptr [rip + .Lx], 5",
+        ] {
             assert!(!reads_frame(t), "{t}");
         }
         assert!(names_register("mov {}, rbp", &FRAME_POINTER) && !names_register("mov rax, rsp", &FRAME_POINTER));
@@ -370,5 +407,114 @@ block2:
             .collect();
         targets.sort();
         assert_eq!(targets, ["a", "b"]);
+    }
+
+    #[test]
+    fn inline_asm_cold_blocks_and_merged_funcs_compile_under_opt_levels() {
+        use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
+        // 1) Cold-outline regression: 6 functions with a cold block calling
+        // `__forge_x86_asm_*` with distinct `symbol_addr`s before a noreturn call.
+        let mut cold_ir = String::from(
+            "decl @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(ptr) -> i64 import nounwind\n\
+             decl @stop(i64) import noreturn\n",
+        );
+        for n in 0..6 {
+            cold_ir += &format!(
+                "data @c{n} export rodata align 8 = \"\\0{n}\\00\\00\\00\\00\\00\\00\\00\"\n\
+                 func @cold_site{n}(i64, i8) -> i64 export {{\n\
+                 block0(v0: i64, v1: i8):\n\
+                   brif v1, block1, block2\n\
+                 block1:\n\
+                   return v0\n\
+                 block2: cold\n\
+                   k = iconst.i64 7\n\
+                   a = iadd v0, k\n\
+                   s = symbol_addr @c{n}\n\
+                   r = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(s)\n\
+                   b = iadd a, r\n\
+                   call @stop(b)\n\
+                   trap 1\n\
+                 }}\n"
+            );
+        }
+        for policy in [forge::InlinePolicy::Default, forge::InlinePolicy::Size, forge::InlinePolicy::MinSize] {
+            let m = forge_ir::parse::parse_module(&cold_ir).unwrap();
+            let options = forge::CompileOptions {
+                triple: "x86_64-unknown-linux-gnu".into(),
+                opt_level: forge::OptLevel::O2,
+                inline_policy: policy,
+                verify: true,
+                ..Default::default()
+            };
+            let obj_bytes = forge::compile_module(m, &options).unwrap_or_else(|e| panic!("cold_outline failed ({policy:?}): {e}"));
+            let obj = object::File::parse(&*obj_bytes).unwrap();
+            let mut syms: Vec<String> = obj
+                .sections()
+                .flat_map(|sec| sec.relocations())
+                .filter_map(|(_, r)| match r.target() {
+                    RelocationTarget::Symbol(idx) => obj.symbol_by_index(idx).ok().and_then(|s| s.name().ok()).map(str::to_string),
+                    _ => None,
+                })
+                .filter(|name| matches!(name.as_str(), "c0" | "c1" | "c2" | "c3" | "c4" | "c5"))
+                .collect();
+            syms.sort();
+            syms.dedup();
+            assert_eq!(syms, ["c0", "c1", "c2", "c3", "c4", "c5"], "policy={policy:?}");
+        }
+
+        // 2) merge_funcs regression: 3 local functions differing ONLY in the
+        // `symbol_addr` passed to `__forge_x86_asm_*`.
+        let mut merge_ir = String::from(
+            "decl @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(ptr) -> i64 import nounwind\n\
+             decl @step(i64) -> i64 import nounwind\n",
+        );
+        for k in 0..3 {
+            merge_ir += &format!("data @m{k} export rodata align 8 = \"\\0{k}\\00\\00\\00\\00\\00\\00\\00\"\n");
+            merge_ir += &format!(
+                "func @mf{k}(i64) -> i64 local cold noinline {{\n\
+                 block0(x: i64):\n\
+                   a1 = call @step(x)\n\
+                   a2 = call @step(a1)\n\
+                   a3 = call @step(a2)\n\
+                   a4 = call @step(a3)\n\
+                   s = symbol_addr @m{k}\n\
+                   r = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(s)\n\
+                   t1 = iadd a4, r\n\
+                   t2 = bxor t1, a3\n\
+                   t3 = imul t2, a2\n\
+                   return t3\n\
+                 }}\n"
+            );
+        }
+        merge_ir += "func @entry(i64) -> i64 export {\nblock0(x: i64):\n  a = call @mf0(x)\n  b = call @mf1(a)\n  c = call @mf2(b)\n  return c\n}\n";
+        for (whole, policy) in [
+            (true, forge::InlinePolicy::Default),
+            (false, forge::InlinePolicy::Size),
+            (true, forge::InlinePolicy::MinSize),
+        ] {
+            let mut m = forge_ir::parse::parse_module(&merge_ir).unwrap();
+            m.decls.whole_program = whole;
+            let options = forge::CompileOptions {
+                triple: "x86_64-unknown-linux-gnu".into(),
+                opt_level: forge::OptLevel::O2,
+                inline_policy: policy,
+                verify: true,
+                ..Default::default()
+            };
+            let obj_bytes = forge::compile_module(m, &options).unwrap_or_else(|e| panic!("merge_funcs failed (whole={whole}, {policy:?}): {e}"));
+            let obj = object::File::parse(&*obj_bytes).unwrap();
+            let mut targets: Vec<String> = obj
+                .sections()
+                .flat_map(|sec| sec.relocations())
+                .filter_map(|(_, r)| match r.target() {
+                    RelocationTarget::Symbol(idx) => obj.symbol_by_index(idx).ok().and_then(|s| s.name().ok()).map(str::to_string),
+                    _ => None,
+                })
+                .filter(|name| matches!(name.as_str(), "m0" | "m1" | "m2"))
+                .collect();
+            targets.sort();
+            targets.dedup();
+            assert_eq!(targets, ["m0", "m1", "m2"], "whole={whole}, {policy:?}");
+        }
     }
 }
