@@ -36,6 +36,8 @@ done
 if [ -n "$STABLE_PLUGIN_DIR" ]; then
     [ -f "$STABLE_PLUGIN_DIR/$PLUGIN" ] || { echo "package.sh: missing $STABLE_PLUGIN_DIR/$PLUGIN (build stable plugin with --release first)" >&2; exit 1; }
 fi
+SEEN_EXTRA=" "
+set -f
 for entry in $EXTRA_PLUGINS; do
     tc=${entry%%=*}
     dir=${entry#*=}
@@ -46,8 +48,17 @@ for entry in $EXTRA_PLUGINS; do
     case "$tc" in
         *[!A-Za-z0-9._+-]*|-*|.*) echo "package.sh: invalid toolchain name '$tc' in EXTRA_PLUGINS" >&2; exit 1 ;;
     esac
+    if [ "$tc" = "$NIGHTLY_TOOLCHAIN" ] || { [ -n "$STABLE_PLUGIN_DIR" ] && [ "$tc" = "$STABLE_TOOLCHAIN" ]; }; then
+        echo "package.sh: EXTRA_PLUGINS entry '$tc' duplicates primary or nightly toolchain" >&2
+        exit 1
+    fi
+    case "$SEEN_EXTRA" in
+        *" $tc "*) echo "package.sh: duplicate toolchain '$tc' in EXTRA_PLUGINS" >&2; exit 1 ;;
+    esac
+    SEEN_EXTRA="$SEEN_EXTRA$tc "
     [ -f "$dir/$PLUGIN" ] || { echo "package.sh: missing $dir/$PLUGIN for toolchain $tc (build with --release first)" >&2; exit 1; }
 done
+set +f
 
 mkdir -p "$OUT_DIR"
 OUT_DIR=$(cd "$OUT_DIR" && pwd)
@@ -64,6 +75,7 @@ if [ -n "$STABLE_PLUGIN_DIR" ]; then
     chmod 644 "$STAGE/backend/$PLUGIN"
     PRIMARY_TOOLCHAIN=$STABLE_TOOLCHAIN
     TOOLCHAINS_LIST="\"$STABLE_TOOLCHAIN\""
+    set -f
     for entry in $EXTRA_PLUGINS; do
         tc=${entry%%=*}
         dir=${entry#*=}
@@ -72,6 +84,7 @@ if [ -n "$STABLE_PLUGIN_DIR" ]; then
         chmod 644 "$STAGE/backend/$tc/$PLUGIN"
         TOOLCHAINS_LIST="$TOOLCHAINS_LIST, \"$tc\""
     done
+    set +f
     mkdir -p "$STAGE/backend/$NIGHTLY_TOOLCHAIN"
     cp "$TARGET_DIR/$PLUGIN" "$STAGE/backend/$NIGHTLY_TOOLCHAIN/$PLUGIN"
     chmod 644 "$STAGE/backend/$NIGHTLY_TOOLCHAIN/$PLUGIN"
@@ -81,6 +94,7 @@ else
     chmod 644 "$STAGE/backend/$PLUGIN"
     PRIMARY_TOOLCHAIN=$NIGHTLY_TOOLCHAIN
     TOOLCHAINS_LIST="\"$NIGHTLY_TOOLCHAIN\""
+    set -f
     for entry in $EXTRA_PLUGINS; do
         tc=${entry%%=*}
         dir=${entry#*=}
@@ -89,6 +103,7 @@ else
         chmod 644 "$STAGE/backend/$tc/$PLUGIN"
         TOOLCHAINS_LIST="$TOOLCHAINS_LIST, \"$tc\""
     done
+    set +f
     TOOLCHAINS_JSON="[$TOOLCHAINS_LIST]"
 fi
 for f in "$ROOT"/README.md "$ROOT"/LICENSE*; do

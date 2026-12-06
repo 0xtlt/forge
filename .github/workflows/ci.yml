@@ -86,6 +86,11 @@ jobs:
           RUSTC_BOOTSTRAP: "1"
         run: cargo +1.99.1 build --release --locked -p rustc_codegen_forge --target-dir target-plugin-1.99.1
 
+      - name: Unit-test the stable (1.99.1) backend
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: cargo +1.99.1 test --locked -p rustc_codegen_forge --lib --target-dir target-plugin-1.99.1
+
       - name: Smoke test forge build --release on stable 1.100.1 and 1.99.1
         run: |
           set -eu
