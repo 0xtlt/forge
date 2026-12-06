@@ -10,6 +10,10 @@
 <p align="center">Type <code>forge</code> wherever you'd type <code>cargo</code>.</p>
 
 <p align="center">
+  <a href="https://forge.prismsdk.dev/"><img alt="Website: forge.prismsdk.dev" src="https://img.shields.io/badge/website-forge.prismsdk.dev-c2410c?style=for-the-badge&labelColor=1f2430"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/0xtlt/forge/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/0xtlt/forge?style=flat&label=release&labelColor=0d1117&color=c2410c"></a>&nbsp;
   <a href="#install"><img alt="Platforms: macOS arm64 · Linux x86-64 and arm64" src="https://img.shields.io/badge/macOS%20%C2%B7%20Linux-arm64%20%C2%B7%20x86--64-1f2430?style=flat&labelColor=0d1117"></a>&nbsp;
   <a href="#license"><img alt="License: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f2430?style=flat&labelColor=0d1117"></a>
@@ -19,8 +23,7 @@
   <a href="#install">Install</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
   <a href="#why-forge">Why Forge?</a> &nbsp;·&nbsp;
-  <a href="#documentation">Docs</a> &nbsp;·&nbsp;
-  <a href="https://forge.prismsdk.dev/">forge.prismsdk.dev</a>
+  <a href="#documentation">Docs</a>
 </p>
 
 Forge is a code generation backend for `rustc`, written in Rust, plus a `forge` CLI that wraps Cargo. Your `Cargo.toml`, `Cargo.lock` and workspaces stay as they are. `forge build --release` runs the real Cargo, compiles your code with Forge instead of LLVM, and shares every compiled crate through a content-addressed store in `~/.forge/store`.
