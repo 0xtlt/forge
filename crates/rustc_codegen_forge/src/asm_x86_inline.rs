@@ -93,10 +93,7 @@ fn run_assembler(triple: &str, text: &str) -> Result<Vec<u8>, &'static str> {
     let src = dir.0.join("in.s");
     let out = dir.0.join("out.o");
     std::fs::write(&src, text).map_err(|_| "cannot write temporary assembly file")?;
-    let mut cmd = crate::driver::assembler_command(triple, crate::driver::target_cc(triple, |v| std::env::var_os(v)));
-    cmd.arg("-c").arg(&src).arg("-o").arg(&out);
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    let ok = cmd.status().map_err(|_| "no system assembler")?.success();
+    let ok = crate::driver::run_assembler(triple, &src, &out).map_err(|_| "no system assembler")?.status.success();
     let bytes = std::fs::read(&out);
     match bytes {
         Ok(b) if ok => Ok(b),
