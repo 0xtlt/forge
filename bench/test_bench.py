@@ -2517,5 +2517,174 @@ class CraneliftAndBlazeComparisonTests(unittest.TestCase):
             self.assertIn("| Metric | `cargo` (LLVM) | Cranelift | Blaze | `forge v0.1.4` | `forge HEAD` |", md)
 
 
+class CompareRebuildFailureStatusTests(unittest.TestCase):
+    def _run_compare_rebuild_case(self, clif_fail_steps: set[str], blaze_fail_steps: set[str]) -> dict:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "realworld"
+            (proj / "src").mkdir(parents=True)
+            (proj / "Cargo.toml").write_text(
+                '[package]\nname = "realworld"\nversion = "0.1.0"\nedition = "2021"\n',
+                encoding="utf-8",
+            )
+            (proj / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+
+            base_plugin = root / "libbase.so"
+            head_plugin = root / "libhead.so"
+            base_plugin.write_bytes(b"p")
+            head_plugin.write_bytes(b"p")
+            baseline = {"forge_bin": root / "forge-base", "plugins": {"nightly-2026-11-13": base_plugin}}
+            head = {"forge_bin": root / "forge-head", "plugins": {"nightly-2026-11-13": head_plugin}}
+
+            blaze_bin = root / "fake-blaze"
+            blaze_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(blaze_bin, 0o755)
+            seed_home = root / "seed-home"
+            (seed_home / ".blaze" / "store").mkdir(parents=True)
+
+            clif_calls = 0
+            blaze_calls = 0
+
+            def fake_run_timed(cmd, cwd=None, env=None, timeout=None):
+                nonlocal clif_calls, blaze_calls
+                exe = Path(cmd[0]).name
+                if exe == "fake-blaze":
+                    blaze_calls += 1
+                    step = ("cold", "warm", "noop")[min(blaze_calls - 1, 2)]
+                    if step in blaze_fail_steps:
+                        return {
+                            "returncode": 1,
+                            "wall_s": 0.3,
+                            "cpu_s": 0.2,
+                            "stdout": "",
+                            "stderr": f"blaze {step} boom",
+                        }
+                    out_bin = Path(cwd) / cmd[cmd.index("-o") + 1]
+                    out_bin.write_bytes(b"BLAZEBIN")
+                    os.chmod(out_bin, 0o755)
+                    return {"returncode": 0, "wall_s": 1.2, "cpu_s": 1.0, "stdout": "built", "stderr": ""}
+
+                if "build" in cmd and "--release" in cmd:
+                    if "-Zcodegen-backend" in cmd:
+                        clif_calls += 1
+                        step = ("cold", "warm", "noop")[min(clif_calls - 1, 2)]
+                        if step in clif_fail_steps:
+                            return {
+                                "returncode": 101,
+                                "wall_s": 0.4,
+                                "cpu_s": 0.3,
+                                "stdout": "",
+                                "stderr": f"cranelift {step} ice",
+                            }
+                    tdir = Path(env["CARGO_TARGET_DIR"])
+                    (tdir / "release").mkdir(parents=True, exist_ok=True)
+                    out_bin = tdir / "release" / "realworld"
+                    out_bin.write_bytes(b"CARGOBIN")
+                    os.chmod(out_bin, 0o755)
+                    return {"returncode": 0, "wall_s": 2.0, "cpu_s": 1.8, "stdout": "", "stderr": ""}
+
+                return {"returncode": 0, "wall_s": 0.1, "cpu_s": 0.1, "stdout": "", "stderr": ""}
+
+            with (
+                patch.object(bench, "ensure_toolchain_installed", return_value=True),
+                patch.object(bench, "is_cranelift_available", return_value=(True, None)),
+                patch.object(bench, "stripped_size_bytes", return_value=1234),
+                patch.object(bench, "run_timed", side_effect=fake_run_timed),
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")),
+            ):
+                return bench.run_cargo_project_suite(
+                    "realworld",
+                    proj,
+                    root / "work-rw",
+                    "nightly-2026-11-13",
+                    baseline,
+                    head,
+                    binary_name="realworld",
+                    leaf_rel_path="src/main.rs",
+                    run_binary=False,
+                    compare=["cranelift", "blaze"],
+                    blaze_bin=blaze_bin,
+                    blaze_seed_home=seed_home,
+                )
+
+    def test_cranelift_and_blaze_warm_rebuild_failures_mark_failed_and_render(self) -> None:
+        res = self._run_compare_rebuild_case(clif_fail_steps={"warm"}, blaze_fail_steps={"warm"})
+        self.assertEqual(res["status"], "ok")
+
+        c_entry = res["cranelift"]
+        self.assertEqual(c_entry["status"], "failed")
+        self.assertIsNone(c_entry["warm_wall_s"])
+        self.assertIsNotNone(c_entry["noop_wall_s"])
+        self.assertTrue((c_entry["error"] or "").startswith("warm rebuild failed:"))
+        self.assertIn("cranelift warm ice", c_entry["error"] or "")
+
+        b_entry = res["blaze"]
+        self.assertEqual(b_entry["status"], "failed")
+        self.assertIsNone(b_entry["warm_wall_s"])
+        self.assertIsNotNone(b_entry["noop_wall_s"])
+        self.assertTrue((b_entry["error"] or "").startswith("warm rebuild failed:"))
+        self.assertIn("blaze warm boom", b_entry["error"] or "")
+
+        report = {
+            "schema_version": 1,
+            "generated_at": "2026-12-06T16:00:00Z",
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "refs": {
+                "baseline": {"label": "v0.1.4", "sha": "03e8413000"},
+                "head": {"label": "HEAD", "sha": "963d3f2000"},
+            },
+            "config": {"max_regression_pct": 5.0, "compare": ["cranelift", "blaze"]},
+            "suites": {"realworld": res},
+        }
+        self.assertEqual(bench.analyze_regressions(report, 5.0), [])
+        md = bench.render_markdown(report)
+        self.assertIn("| Status | ok | **failed** | **failed** | ok | ok | - | - |", md)
+        self.assertIn("**Cranelift (informational) failed:** warm rebuild failed: cranelift warm ice", md)
+        self.assertIn("**Blaze (informational) failed:** warm rebuild failed: blaze warm boom", md)
+
+    def test_cranelift_and_blaze_noop_rebuild_failures_mark_failed_and_render(self) -> None:
+        res = self._run_compare_rebuild_case(clif_fail_steps={"noop"}, blaze_fail_steps={"noop"})
+        self.assertEqual(res["status"], "ok")
+
+        c_entry = res["cranelift"]
+        self.assertEqual(c_entry["status"], "failed")
+        self.assertIsNotNone(c_entry["warm_wall_s"])
+        self.assertIsNone(c_entry["noop_wall_s"])
+        self.assertTrue((c_entry["error"] or "").startswith("noop rebuild failed:"))
+        self.assertIn("cranelift noop ice", c_entry["error"] or "")
+
+        b_entry = res["blaze"]
+        self.assertEqual(b_entry["status"], "failed")
+        self.assertIsNotNone(b_entry["warm_wall_s"])
+        self.assertIsNone(b_entry["noop_wall_s"])
+        self.assertTrue((b_entry["error"] or "").startswith("noop rebuild failed:"))
+        self.assertIn("blaze noop boom", b_entry["error"] or "")
+
+        report = {
+            "schema_version": 1,
+            "generated_at": "2026-12-06T16:00:00Z",
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "refs": {
+                "baseline": {"label": "v0.1.4", "sha": "03e8413000"},
+                "head": {"label": "HEAD", "sha": "963d3f2000"},
+            },
+            "config": {"max_regression_pct": 5.0, "compare": ["cranelift", "blaze"]},
+            "suites": {"realworld": res},
+        }
+        self.assertEqual(bench.analyze_regressions(report, 5.0), [])
+        md = bench.render_markdown(report)
+        self.assertIn("| Status | ok | **failed** | **failed** | ok | ok | - | - |", md)
+        self.assertIn("**Cranelift (informational) failed:** noop rebuild failed: cranelift noop ice", md)
+        self.assertIn("**Blaze (informational) failed:** noop rebuild failed: blaze noop boom", md)
+
+    def test_cranelift_and_blaze_warm_and_noop_failures_preserve_first_error(self) -> None:
+        res = self._run_compare_rebuild_case(clif_fail_steps={"warm", "noop"}, blaze_fail_steps={"warm", "noop"})
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["cranelift"]["status"], "failed")
+        self.assertTrue((res["cranelift"]["error"] or "").startswith("warm rebuild failed:"))
+        self.assertEqual(res["blaze"]["status"], "failed")
+        self.assertTrue((res["blaze"]["error"] or "").startswith("warm rebuild failed:"))
+
+
 if __name__ == "__main__":
     unittest.main()

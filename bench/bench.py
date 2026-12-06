@@ -1807,12 +1807,22 @@ def run_cargo_project_suite(
                         c_entry["warm_wall_s"] = round(warm["wall_s"], 4)
                         c_entry["warm_cpu_s"] = round(warm["cpu_s"], 4)
                     else:
-                        c_entry["error"] = f"warm rebuild failed: {extract_error_snippet(warm['stderr'] or warm['stdout'])}"
+                        c_entry["status"] = "failed"
+                        c_entry["error"] = (
+                            c_entry["error"]
+                            or f"warm rebuild failed: {extract_error_snippet(warm['stderr'] or warm['stdout'])}"
+                        )
 
                 noop = run_timed(cmd, cwd=proj_copy, env=c_env, timeout=timeout)
                 if noop["returncode"] == 0:
                     c_entry["noop_wall_s"] = round(noop["wall_s"], 4)
                     c_entry["noop_cpu_s"] = round(noop["cpu_s"], 4)
+                else:
+                    c_entry["status"] = "failed"
+                    c_entry["error"] = (
+                        c_entry["error"]
+                        or f"noop rebuild failed: {extract_error_snippet(noop['stderr'] or noop['stdout'])}"
+                    )
 
                 bin_path = find_release_binary(tdir, preferred_name=binary_name, example_name=example_name)
                 if bin_path and bin_path.is_file():
@@ -1881,7 +1891,8 @@ def run_cargo_project_suite(
                         b_entry["warm_wall_s"] = round(warm["wall_s"], 4)
                         b_entry["warm_cpu_s"] = round(warm["cpu_s"], 4)
                     else:
-                        b_entry["error"] = (
+                        b_entry["status"] = "failed"
+                        b_entry["error"] = b_entry["error"] or (
                             f"warm rebuild failed: "
                             f"{extract_error_snippet((warm['stderr'] or '') + chr(10) + (warm['stdout'] or ''))}"
                         )
@@ -1890,6 +1901,12 @@ def run_cargo_project_suite(
                 if noop["returncode"] == 0:
                     b_entry["noop_wall_s"] = round(noop["wall_s"], 4)
                     b_entry["noop_cpu_s"] = round(noop["cpu_s"], 4)
+                else:
+                    b_entry["status"] = "failed"
+                    b_entry["error"] = b_entry["error"] or (
+                        f"noop rebuild failed: "
+                        f"{extract_error_snippet((noop['stderr'] or '') + chr(10) + (noop['stdout'] or ''))}"
+                    )
 
                 if out_bin.is_file():
                     b_entry["binary_size_bytes"] = out_bin.stat().st_size
