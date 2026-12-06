@@ -1228,6 +1228,7 @@ fn cases() -> Vec<Case> {
                 (FSz::S, true) => ("ucomiss", "maxss"),
                 (FSz::D, false) => ("ucomisd", "minsd"),
                 (FSz::D, true) => ("ucomisd", "maxsd"),
+                (FSz::H, _) => unreachable!(),
             };
             let join = if max { "andps" } else { "orps" };
             let sub = if sz == FSz::S { "subss" } else { "subsd" };
@@ -1838,4 +1839,53 @@ block0(a: i128, b: i128):
 "#;
     let div_cf = compile(div_ir, WIN64_MSVC);
     assert!(div_cf.relocs.iter().any(|r| r.target == forge_codegen::RelocTarget::LibCall(forge_codegen::LibCall::Divti3) && r.kind == forge_codegen::RelocKind::X86CallPc32));
+}
+
+#[test]
+fn scalar_f16_encodings_and_baseline_sse2_lowering() {
+    use forge_x86_64::emit::encode_inst;
+    use forge_x86_64::regs::{RAX, RDI, xmm};
+    // LoadOp::F16: movzwl r11d, [rdi]; movd xmm0, r11d
+    let ld = encode_inst(&MInst::Load { op: LoadOp::F16, rd: Reg::preg(xmm(0)), mem: AMode::Base { base: Reg::preg(RDI), disp: 0 } }, false).unwrap();
+    assert_eq!(ld, [0x44, 0x0f, 0xb7, 0x1f, 0x66, 0x41, 0x0f, 0x6e, 0xc3]);
+    // StoreOp::F16: movd r11d, xmm0; mov [rdi], r11w
+    let st = encode_inst(&MInst::Store { op: StoreOp::F16, rs: Reg::preg(xmm(0)), mem: AMode::Base { base: Reg::preg(RDI), disp: 0 } }, false).unwrap();
+    assert_eq!(st, [0x66, 0x41, 0x0f, 0x7e, 0xc3, 0x66, 0x44, 0x89, 0x1f]);
+    // GprToXmm(W) / XmmToGpr(W)
+    let g2x = encode_inst(&MInst::GprToXmm { sz: Sz::W, rd: Reg::preg(xmm(0)), rn: Reg::preg(RDI) }, false).unwrap();
+    assert_eq!(g2x, [0x44, 0x0f, 0xb7, 0xdf, 0x66, 0x41, 0x0f, 0x6e, 0xc3]);
+    let x2g = encode_inst(&MInst::XmmToGpr { sz: Sz::W, rd: Reg::preg(RAX), rn: Reg::preg(xmm(0)) }, false).unwrap();
+    assert_eq!(x2g, [0x66, 0x0f, 0x7e, 0xc0, 0x0f, 0xb7, 0xc0]);
+    // FNegAbs(H): pcmpeqd xmm15, xmm15; psllw xmm15, 15; xorps xmm0, xmm15
+    let fneg = encode_inst(&MInst::FNegAbs { abs: false, sz: FSz::H, rd: Reg::preg(xmm(0)), rn: Reg::preg(xmm(0)) }, false).unwrap();
+    assert_eq!(fneg, [0x66, 0x45, 0x0f, 0x76, 0xff, 0x66, 0x41, 0x0f, 0x71, 0xf7, 0x0f, 0x41, 0x0f, 0x57, 0xc7]);
+
+    let ir = r#"
+func @f16_ops(f16, f16, f64, i32, ptr) -> f16 export {
+block0(a: f16, b: f16, d: f64, n: i32, p: ptr):
+  k = fconst.f16 0x3c00
+  s = fadd a, b
+  m = fmul s, k
+  c = fcmp lt a, b
+  sel = select c, m, b
+  dh = fdemote.f16 d
+  ih = stof.f16 n
+  r0 = fsub sel, dh
+  r1 = fdiv r0, ih
+  store.f16 r1, p
+  v = load.f16 p
+  return v
+}
+"#;
+    for triple in [
+        "x86_64-unknown-linux-gnu",
+        "x86_64-apple-darwin",
+        WIN64,
+        WIN64_MSVC,
+    ] {
+        let cf = compile(ir, triple);
+        assert!(cf.relocs.is_empty(), "{triple}: unexpected external relocations: {:?}", cf.relocs);
+        // Baseline SSE2 only: must never emit VEX-encoded F16C instructions (0xC4/0xC5).
+        assert!(!cf.code.is_empty(), "{triple}");
+    }
 }

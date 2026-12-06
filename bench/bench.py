@@ -7,6 +7,7 @@ Suites:
   - programs   : bench/programs/*.rs (-Copt-level=3 -Cpanic=abort)
   - synbench   : bench/compile/synbench (cold, warm, no-op, size, runtime, fallbacks)
   - realworld  : bench/realworld (cold, warm, no-op, size, runtime, fallbacks)
+  - shopify    : benchmarks/shopify-function (wasm32-wasip1, profiles, size/gzip/instrs/exec/build)
   - laravel    : https://github.com/laravel/rust.git (stable toolchain)
   - freya      : https://github.com/marc2332/freya.git (CI=true, Skia tarball caching)
   - bun        : https://github.com/oven-sh/bun.git (LLVM no-LTO vs Forge baseline/head)
@@ -24,10 +25,12 @@ from __future__ import annotations
 import argparse
 import datetime
 import glob
+import gzip
 import json
 import math
 import os
 import platform
+import random
 import re
 import resource
 import shutil
@@ -47,7 +50,7 @@ from typing import Any
 SCHEMA_VERSION = 1
 ROOT = Path(__file__).resolve().parent.parent
 
-ALL_SUITES = ("programs", "synbench", "realworld", "laravel", "freya", "bun", "top500")
+ALL_SUITES = ("programs", "synbench", "realworld", "shopify", "laravel", "freya", "bun", "top500")
 FAST_SUITES = ("programs", "synbench", "realworld")
 DEFAULT_STABLE_TOOLCHAIN = "1.100.1"
 DEFAULT_MAX_REGRESSION_PCT = 5.0
@@ -58,6 +61,37 @@ DEFAULT_FREYA_EXAMPLE = "component_button"
 DEFAULT_BUN_MAX_FALLBACK_RETRIES = 5
 MAX_MARKDOWN_BYTES = 900 * 1024
 CRATES_IO_USER_AGENT = "forge-bench/1.0 (https://github.com/0xtlt/forge)"
+
+SHOPIFY_TARGET = "wasm32-wasip1"
+SHOPIFY_SIZE_LIMIT = 256 * 1024
+SHOPIFY_INSTR_LIMIT = 11_000_000
+SHOPIFY_CART_SIZES = (3, 50, 200)
+SHOPIFY_PROFILES: dict[str, dict[str, str]] = {
+    "O3": {"OPT_LEVEL": "3", "LTO": "false"},
+    "O3+LTO": {"OPT_LEVEL": "3", "LTO": "fat"},
+    "Os+LTO": {"OPT_LEVEL": "s", "LTO": "fat"},
+    "Oz": {"OPT_LEVEL": "z", "LTO": "false"},
+    "Oz+LTO": {"OPT_LEVEL": "z", "LTO": "fat"},
+}
+SHOPIFY_STD_PROFILES: dict[str, str] = {
+    "O3+LTO+std": "O3+LTO",
+    "Oz+LTO+std": "Oz+LTO",
+}
+DEFAULT_SHOPIFY_PROFILES = tuple(SHOPIFY_PROFILES.keys())
+SHOPIFY_CONFIG: dict[str, Any] = {
+    "tiers": [
+        {"minQty": 2, "percentBp": 500},
+        {"minQty": 5, "percentBp": 1000},
+        {"minQty": 10, "percentBp": 1500},
+        {"minQty": 25, "percentBp": 2000},
+    ],
+    "vipTag": "vip",
+    "vipBonusBp": 200,
+    "excludedTags": ["gift-card", "final-sale"],
+    "maxDiscountCents": 50000,
+}
+SHOPIFY_VENDORS = ["Acme", "Globex", "Initech", "Umbrella", "Hooli", "Stark"]
+SHOPIFY_TAGS = ["summer", "new", "gift-card", "final-sale", "bundle", "eco", "limited"]
 
 LARAVEL_REPO_URL = "https://github.com/laravel/rust.git"
 FREYA_REPO_URL = "https://github.com/marc2332/freya.git"
@@ -91,6 +125,10 @@ WHOLE_BUILD_FALLBACK_RE = re.compile(
     re.M,
 )
 BUN_CRATE_ERROR_PATTERNS = (
+    re.compile(r"^\[\d+/\d+\]\s+rustc\s+([A-Za-z0-9_-]+)[^\r\n]*\r?\nFAILED:", re.M),
+    re.compile(r"run\.ts\s+rustc\s+[^\r\n]*[/\\]units[/\\]([A-Za-z0-9_-]+)-[0-9a-f]{8,}\.json[^\r\n]*\r?\nFAILED:", re.M),
+    re.compile(r"FAILED:[^\r\n]*\r?\n[^\r\n]*run\.ts\s+rustc\s+[^\r\n]*[/\\]units[/\\]([A-Za-z0-9_-]+)-[0-9a-f]{8,}\.json", re.M),
+    re.compile(r"FAILED:[^\r\n]*[/\\]deps[/\\]lib([A-Za-z0-9_-]+)-[0-9a-f]{8,}\.(?:rlib|rmeta|so|dylib)", re.M),
     re.compile(r"could not compile `([^`]+)`"),
     re.compile(r"error(?:\[E\d+\])?:.*?crate `([^`]+)`"),
     re.compile(r"failed to build rust (?:crate|unit) [`'\"]?([A-Za-z0-9_-]+)[`'\"]?", re.I),
@@ -196,6 +234,26 @@ def validate_suite_list(raw: str) -> list[str]:
             out.append(s)
     if not out:
         raise ValueError("empty suite selection")
+    return out
+
+
+def validate_shopify_profiles(raw: str) -> list[str]:
+    """Validate comma-separated Shopify wasm32-wasip1 profiles."""
+    if not raw or not raw.strip():
+        return list(DEFAULT_SHOPIFY_PROFILES)
+    valid_all = set(SHOPIFY_PROFILES.keys()) | set(SHOPIFY_STD_PROFILES.keys())
+    out: list[str] = []
+    for part in raw.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        if p not in valid_all:
+            valid_list = ", ".join([*SHOPIFY_PROFILES.keys(), *SHOPIFY_STD_PROFILES.keys()])
+            raise ValueError(f"unknown Shopify profile {p!r}; valid profiles: {valid_list}")
+        if p not in out:
+            out.append(p)
+    if not out:
+        raise ValueError("empty Shopify profile selection")
     return out
 
 
@@ -455,7 +513,7 @@ def extract_error_snippet(output: str, max_chars: int = 500) -> str:
         ln
         for ln in lines
         if re.search(
-            r"^(error(\[E\d+\])?:|forge:\s+(warning|error):|thread .* panicked|fatal:|\[timeout)",
+            r"^(error(\[E\d+\])?:|forge:\s+(warning|error):|thread .* panicked|fatal:|FAILED:|\[timeout)",
             ln.strip(),
             re.I,
         )
@@ -599,6 +657,58 @@ def ensure_toolchain_installed(toolchain: str, env: dict[str, str], components: 
         text=True,
     )
     return res.returncode == 0
+
+
+def ensure_rust_target_installed(
+    toolchain: str,
+    target: str,
+    env: dict[str, str],
+) -> tuple[bool, str | None]:
+    """Ensure a rustup compilation target (e.g. wasm32-wasip1) is installed for toolchain."""
+    safe_tc = validate_toolchain(toolchain)
+    if not target or target.startswith("-") or not re.match(r"^[A-Za-z0-9._-]+$", target):
+        raise ValueError(f"invalid rust target: {target!r}")
+
+    rustc_bin = str(Path.home() / ".cargo" / "bin" / "rustc")
+    if not Path(rustc_bin).is_file():
+        rustc_bin = shutil.which("rustc", path=env.get("PATH")) or "rustc"
+
+    sr = subprocess.run(
+        [rustc_bin, f"+{safe_tc}", "--print", "sysroot"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if sr.returncode != 0 or not sr.stdout.strip():
+        err = extract_error_snippet(sr.stderr or sr.stdout) or f"exit {sr.returncode}"
+        return False, f"unable to resolve sysroot for toolchain {safe_tc}: {err}"
+
+    sysroot = Path(sr.stdout.strip())
+    rustlib_dir = sysroot / "lib" / "rustlib"
+    target_dir = rustlib_dir / target
+    if target_dir.is_dir():
+        return True, None
+
+    if rustlib_dir.exists() and not os.access(rustlib_dir, os.W_OK):
+        return (
+            False,
+            f"target {target} is not installed for toolchain {safe_tc} and sysroot {rustlib_dir} is read-only",
+        )
+
+    rustup_bin = str(Path.home() / ".cargo" / "bin" / "rustup")
+    if not Path(rustup_bin).is_file():
+        rustup_bin = shutil.which("rustup", path=env.get("PATH")) or "rustup"
+
+    add_res = subprocess.run(
+        [rustup_bin, "target", "add", "--toolchain", safe_tc, target],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if add_res.returncode != 0:
+        err = extract_error_snippet(add_res.stderr or add_res.stdout) or f"exit {add_res.returncode}"
+        return False, f"target {target} is not installed for toolchain {safe_tc} and `rustup target add` failed: {err}"
+    return True, None
 
 
 def build_forge_artifacts(
@@ -1307,6 +1417,7 @@ def clone_or_use_repo(
     dest_dir: Path,
     *,
     ref: str | None = None,
+    recurse_submodules: bool = False,
 ) -> tuple[Path | None, str | None]:
     if local_dir:
         p = Path(local_dir).resolve()
@@ -1316,17 +1427,24 @@ def clone_or_use_repo(
     if ref:
         safe_ref = validate_git_ref(ref)
         dest_dir.mkdir(parents=True, exist_ok=True)
-        for cmd in (
+        cmds: list[list[str]] = [
             ["git", "init", "-q"],
             ["git", "remote", "add", "origin", repo_url],
             ["git", "fetch", "--depth", "1", "origin", "--", safe_ref],
             ["git", "checkout", "-q", "FETCH_HEAD"],
-        ):
+        ]
+        if recurse_submodules:
+            cmds.append(["git", "submodule", "update", "--init", "--recursive", "--depth", "1"])
+        for cmd in cmds:
             res = run_timed(cmd, cwd=dest_dir, timeout=300)
             if res["returncode"] != 0:
                 return None, f"{' '.join(cmd)} failed: {extract_error_snippet(res['stderr'] or res['stdout'])}"
         return dest_dir, None
-    res = run_timed(["git", "clone", "--depth", "1", repo_url, str(dest_dir)], timeout=300)
+    clone_cmd = ["git", "clone", "--depth", "1"]
+    if recurse_submodules:
+        clone_cmd.extend(["--recurse-submodules", "--shallow-submodules"])
+    clone_cmd.extend([repo_url, str(dest_dir)])
+    res = run_timed(clone_cmd, timeout=300)
     if res["returncode"] != 0:
         return None, f"git clone {repo_url} failed: {extract_error_snippet(res['stderr'] or res['stdout'])}"
     return dest_dir, None
@@ -1354,6 +1472,509 @@ def prepare_skia_env(work_dir: Path, skia_tarball: str | None) -> dict[str, str]
             except Exception:
                 env["SKIA_BINARIES_URL"] = existing
     return env
+
+
+# ---------------------------------------------------------------------------
+# Suite 3.5: shopify (benchmarks/shopify-function, wasm32-wasip1)
+# ---------------------------------------------------------------------------
+
+
+def make_shopify_cart(n: int) -> str:
+    """Deterministic Shopify-shaped function input with n cart lines.
+
+    Matches benchmarks/shopify-function/run.py byte-for-byte.
+    """
+    rng = random.Random(n)
+    lines = []
+    for i in range(n):
+        pid = 1000 + i
+        lines.append(
+            {
+                "id": f"gid://shopify/CartLine/{i + 1}",
+                "quantity": rng.choice([1, 1, 2, 3, 5, 7, 10, 12, 25, 30]),
+                "cost": {
+                    "amountPerQuantity": {
+                        "amount": f"{rng.randint(99, 49999) / 100:.2f}",
+                        "currencyCode": "USD",
+                    }
+                },
+                "merchandise": {
+                    "__typename": "ProductVariant",
+                    "id": f"gid://shopify/ProductVariant/{pid}",
+                    "product": {
+                        "id": f"gid://shopify/Product/{pid}",
+                        "vendor": rng.choice(SHOPIFY_VENDORS),
+                        "tags": rng.sample(SHOPIFY_TAGS, rng.randint(0, 3)),
+                    },
+                },
+            }
+        )
+    return json.dumps(
+        {
+            "cart": {
+                "lines": lines,
+                "buyerIdentity": {
+                    "customer": {
+                        "hasTags": [
+                            {"tag": "vip", "hasTag": n % 2 == 1},
+                            {"tag": "wholesale", "hasTag": False},
+                        ]
+                    }
+                },
+            },
+            "discount": {"metafield": {"value": json.dumps(SHOPIFY_CONFIG)}},
+        }
+    )
+
+
+def measure_wasm_code_stats(wasm_path: Path, env: dict[str, str] | None = None) -> dict[str, int | None] | None:
+    """Return {code_bytes, static_instrs, locals} via wasm-tools if available, else None."""
+    if not wasm_path.is_file():
+        return None
+    wt_bin = shutil.which("wasm-tools", path=(env or {}).get("PATH"))
+    if not wt_bin:
+        return None
+    obj = subprocess.run(
+        [wt_bin, "objdump", str(wasm_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if obj.returncode != 0:
+        return None
+    m = re.search(r"code\s*\|\s*0x[0-9a-f]+\s*-\s*0x[0-9a-f]+\s*\|\s*(\d+) bytes", obj.stdout)
+    code_bytes = int(m.group(1)) if m else None
+
+    dis = subprocess.run(
+        [wt_bin, "print", str(wasm_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if dis.returncode != 0:
+        return {"code_bytes": code_bytes, "static_instrs": None, "locals": None}
+
+    instrs = 0
+    locals_ = 0
+    in_func = False
+    for line in dis.stdout.splitlines():
+        s = line.strip()
+        if s.startswith("(func "):
+            in_func = True
+            continue
+        if not in_func or not s:
+            continue
+        if s.startswith("(local "):
+            locals_ += len(re.findall(r"\b[if](32|64)\b|\bv128\b|\b\w+ref\b", s))
+        elif s.startswith("(") and not s.startswith("(;"):
+            in_func = False
+        elif s != ")" and not s.startswith(";;"):
+            instrs += 1
+    return {"code_bytes": code_bytes, "static_instrs": instrs, "locals": locals_}
+
+
+class ShopifyWasmRunner:
+    """Runs a WASI wasm module with stdin JSON, returning (stdout_bytes, executed_instructions_or_None).
+
+    Priority:
+      1. Shopify `function-runner` on PATH (exact Shopify instruction count)
+      2. Python `wasmtime` module with fuel metering (exact executed instruction count)
+      3. `wasmtime` CLI on PATH (stdout verification only, no instruction count)
+    """
+
+    def __init__(self, env: dict[str, str] | None = None) -> None:
+        self.env = env
+        path = (env or {}).get("PATH")
+        self.fr = shutil.which("function-runner", path=path)
+        self.wt = shutil.which("wasmtime", path=path)
+        try:
+            import wasmtime  # type: ignore[import-not-found]  # noqa: F401
+
+            self.py = True
+        except ImportError:
+            self.py = False
+
+        if self.fr:
+            self.mode: str | None = "function-runner"
+            self.name: str | None = "function-runner"
+        elif self.py:
+            self.mode = "python-wasmtime"
+            self.name = "python-wasmtime"
+        elif self.wt:
+            self.mode = "wasmtime-cli"
+            self.name = "wasmtime (no fuel)"
+        else:
+            self.mode = None
+            self.name = None
+
+    @property
+    def available(self) -> bool:
+        return self.mode is not None
+
+    def run(self, wasm_path: Path, payload: str, *, timeout: int = 120) -> tuple[bytes, int | None]:
+        if self.mode == "function-runner":
+            assert self.fr is not None
+            proc = subprocess.run(
+                [self.fr, "-f", str(wasm_path), "--json"],
+                input=payload,
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"function-runner exit {proc.returncode}: {extract_error_snippet(proc.stderr or proc.stdout)}"
+                )
+            parsed = json.loads(proc.stdout)
+            if "output" not in parsed:
+                raise RuntimeError(
+                    f"function-runner JSON missing 'output': {extract_error_snippet(proc.stderr or proc.stdout)}"
+                )
+            out_bytes = json.dumps(parsed["output"], sort_keys=True, separators=(",", ":")).encode("utf-8")
+            instr = parsed.get("instructions")
+            return out_bytes, int(instr) if instr is not None else None
+
+        if self.mode == "python-wasmtime":
+            return self._run_py_wasmtime(wasm_path, payload)
+
+        if self.mode == "wasmtime-cli":
+            assert self.wt is not None
+            proc_b = subprocess.run(
+                [self.wt, "run", str(wasm_path)],
+                input=payload.encode("utf-8"),
+                env=self.env,
+                capture_output=True,
+                timeout=timeout,
+            )
+            if proc_b.returncode != 0:
+                err_txt = (proc_b.stderr or proc_b.stdout).decode("utf-8", errors="replace")
+                raise RuntimeError(f"wasmtime exit {proc_b.returncode}: {extract_error_snippet(err_txt)}")
+            raw = proc_b.stdout
+            json.loads(raw.decode("utf-8"))
+            return raw, None
+
+        raise RuntimeError("no wasm runner available (install function-runner, `pip install wasmtime`, or wasmtime CLI)")
+
+    def _run_py_wasmtime(self, wasm_path: Path, payload: str) -> tuple[bytes, int]:
+        import wasmtime as w  # type: ignore[import-not-found]
+
+        cfg = w.Config()
+        cfg.consume_fuel = True
+        eng = w.Engine(cfg)
+        store = w.Store(eng)
+        start_fuel = 1 << 62
+        store.set_fuel(start_fuel)
+        with tempfile.TemporaryDirectory() as d:
+            inp = Path(d) / "in"
+            out = Path(d) / "out"
+            inp.write_text(payload, encoding="utf-8")
+            wasi = w.WasiConfig()
+            wasi.stdin_file = str(inp)
+            wasi.stdout_file = str(out)
+            store.set_wasi(wasi)
+            linker = w.Linker(eng)
+            linker.define_wasi()
+            inst = linker.instantiate(store, w.Module.from_file(eng, str(wasm_path)))
+            try:
+                inst.exports(store)["_start"](store)
+            except w.ExitTrap as e:
+                if e.code != 0:
+                    raise RuntimeError(f"wasm exited with code {e.code}") from e
+            raw = out.read_bytes()
+            json.loads(raw.decode("utf-8"))
+            return raw, int(start_fuel - store.get_fuel())
+
+
+def run_shopify_suite(
+    repo_root: Path,
+    work_dir: Path,
+    toolchain: str,
+    baseline: dict[str, Any],
+    head: dict[str, Any],
+    *,
+    profiles: list[str] | None = None,
+    timeout: int = 300,
+) -> dict[str, Any]:
+    """Run 3-way Shopify Function (wasm32-wasip1) benchmark across selected profiles."""
+    src_dir = repo_root / "benchmarks" / "shopify-function"
+    if not (src_dir / "Cargo.toml").is_file():
+        return {"status": "skipped", "reason": f"missing {src_dir / 'Cargo.toml'}", "profiles": []}
+
+    selected_profiles = (
+        validate_shopify_profiles(",".join(profiles)) if profiles is not None else list(DEFAULT_SHOPIFY_PROFILES)
+    )
+
+    base_plugin = resolve_plugin_for_tc(baseline, toolchain)
+    head_plugin = resolve_plugin_for_tc(head, toolchain)
+    if not base_plugin or not head_plugin:
+        return {
+            "status": "skipped",
+            "reason": f"missing Forge plugin for toolchain {toolchain}",
+            "profiles": [],
+        }
+
+    base_env = clean_base_env()
+    for var in ("FORGE_BUILD_STD", "CARGO_PROFILE_RELEASE_OPT_LEVEL", "CARGO_PROFILE_RELEASE_LTO"):
+        base_env.pop(var, None)
+
+    if not ensure_toolchain_installed(toolchain, base_env):
+        return {
+            "status": "skipped",
+            "reason": f"toolchain {toolchain} is not installed and could not be installed",
+            "profiles": [],
+        }
+
+    target_ok, target_err = ensure_rust_target_installed(toolchain, SHOPIFY_TARGET, base_env)
+    if not target_ok:
+        return {
+            "status": "skipped",
+            "reason": target_err or f"missing {SHOPIFY_TARGET} target for toolchain {toolchain}",
+            "profiles": [],
+        }
+
+    runner = ShopifyWasmRunner(base_env)
+    if not runner.available:
+        return {
+            "status": "skipped",
+            "reason": "no wasm runner available (install function-runner, `pip install wasmtime`, or wasmtime CLI)",
+            "profiles": [],
+        }
+
+    suite_work = work_dir / "suite-shopify"
+    suite_work.mkdir(parents=True, exist_ok=True)
+
+    cargo_bin = str(Path.home() / ".cargo" / "bin" / "cargo")
+    if not Path(cargo_bin).is_file():
+        cargo_bin = shutil.which("cargo", path=base_env["PATH"]) or "cargo"
+
+    # Pre-fetch Cargo.lock & crate dependencies once outside the timed region.
+    fetch_copy = suite_work / "fetch-copy"
+    copy_project_tree(src_dir, fetch_copy, ignore_names=(".git",), ignore_root_only=("target",))
+    subprocess.run([cargo_bin, f"+{toolchain}", "fetch", "-q"], cwd=fetch_copy, env=base_env, capture_output=True)
+    shared_lock = fetch_copy / "Cargo.lock" if (fetch_copy / "Cargo.lock").is_file() else None
+
+    carts = {n: make_shopify_cart(n) for n in SHOPIFY_CART_SIZES}
+    has_wasm_tools = bool(shutil.which("wasm-tools", path=base_env.get("PATH")))
+
+    variants: list[tuple[str, list[str], Path | None]] = [
+        ("cargo", [cargo_bin, f"+{toolchain}"], None),
+        ("baseline", [str(baseline["forge_bin"]), f"+{toolchain}"], base_plugin),
+        ("head", [str(head["forge_bin"]), f"+{toolchain}"], head_plugin),
+    ]
+
+    profile_rows: list[dict[str, Any]] = []
+    for prof in selected_profiles:
+        is_std = prof in SHOPIFY_STD_PROFILES
+        base_prof = SHOPIFY_STD_PROFILES[prof] if is_std else prof
+        prof_overrides = SHOPIFY_PROFILES[base_prof]
+        safe_prof = re.sub(r"[^A-Za-z0-9._-]", "_", prof)
+
+        v_results: dict[str, dict[str, Any]] = {}
+        variant_outputs: dict[str, dict[int, bytes]] = {}
+
+        for label, prefix_cmd, plugin in variants:
+            proj_copy = suite_work / f"proj-{safe_prof}-{label}"
+            tdir = suite_work / f"target-{safe_prof}-{label}"
+            bdir = suite_work / f"build-{safe_prof}-{label}"
+            fhome = suite_work / f"forge-home-{safe_prof}-{label}"
+            fstore = suite_work / f"forge-store-{safe_prof}-{label}"
+
+            try:
+                copy_project_tree(src_dir, proj_copy, ignore_names=(".git",), ignore_root_only=("target",))
+                if shared_lock and not (proj_copy / "Cargo.lock").is_file():
+                    shutil.copy2(shared_lock, proj_copy / "Cargo.lock")
+
+                fhome.mkdir(parents=True, exist_ok=True)
+                os.chmod(fhome, 0o700)
+
+                v_env = dict(base_env)
+                v_env["CARGO_TARGET_DIR"] = str(tdir)
+                v_env["CARGO_BUILD_BUILD_DIR"] = str(bdir)
+                v_env["FORGE_HOME"] = str(fhome)
+                v_env["FORGE_STORE"] = str(fstore)
+                for k, v in prof_overrides.items():
+                    v_env[f"CARGO_PROFILE_RELEASE_{k}"] = v
+                if plugin is not None:
+                    v_env["FORGE_BACKEND"] = str(plugin)
+                    if is_std:
+                        v_env["FORGE_BUILD_STD"] = "1"
+
+                cmd = prefix_cmd + ["build", "--release", "--target", SHOPIFY_TARGET]
+                clean = run_timed(cmd, cwd=proj_copy, env=v_env, timeout=timeout)
+                clean_fb = (
+                    parse_forge_fallbacks(clean["stderr"])
+                    if plugin is not None
+                    else {"count": 0, "crates": [], "whole_build_fallback": False, "whole_build_reason": None}
+                )
+                clean_whole_fb = bool(clean_fb.get("whole_build_fallback"))
+                wasm_path = tdir / SHOPIFY_TARGET / "release" / "shopify-function-bench.wasm"
+                clean_ok = clean["returncode"] == 0 and not clean_whole_fb and wasm_path.is_file()
+
+                clean_err: str | None = None
+                if clean["returncode"] != 0:
+                    clean_err = extract_error_snippet(clean["stderr"] or clean["stdout"])
+                elif clean_whole_fb:
+                    clean_err = (
+                        f"whole-build LLVM fallback: "
+                        f"{clean_fb.get('whole_build_reason') or 'compiling everything with LLVM'}"
+                    )
+                elif not wasm_path.is_file():
+                    clean_err = f"expected wasm artifact not produced: {wasm_path.name}"
+
+                entry: dict[str, Any] = {
+                    "status": "ok" if clean_ok else "failed",
+                    "clean_wall_s": round(clean["wall_s"], 4),
+                    "clean_cpu_s": round(clean["cpu_s"], 4),
+                    "incr_wall_s": None,
+                    "incr_cpu_s": None,
+                    "wasm_size_bytes": None,
+                    "size_limit_pct": None,
+                    "gzip_size_bytes": None,
+                    "code_bytes": None,
+                    "static_instrs": None,
+                    "locals": None,
+                    "exec_3": None,
+                    "exec_50": None,
+                    "exec_200": None,
+                    "output_matches_cargo": False,
+                    "runtime_error": None,
+                    "fallbacks": clean_fb["count"],
+                    "whole_build_fallback": clean_whole_fb,
+                    "fallback_details": clean_fb,
+                    "error": clean_err,
+                }
+
+                if clean_ok:
+                    data = wasm_path.read_bytes()
+                    entry["wasm_size_bytes"] = len(data)
+                    entry["size_limit_pct"] = round(100.0 * len(data) / SHOPIFY_SIZE_LIMIT, 2)
+                    entry["gzip_size_bytes"] = len(gzip.compress(data, compresslevel=9))
+
+                    stats = measure_wasm_code_stats(wasm_path, base_env)
+                    if stats:
+                        entry["code_bytes"] = stats.get("code_bytes")
+                        entry["static_instrs"] = stats.get("static_instrs")
+                        entry["locals"] = stats.get("locals")
+
+                    # Execute on deterministic 3 / 50 / 200-line carts.
+                    outs_for_variant: dict[int, bytes] = {}
+                    for n in SHOPIFY_CART_SIZES:
+                        try:
+                            out_bytes, instr_count = runner.run(wasm_path, carts[n], timeout=timeout)
+                            entry[f"exec_{n}"] = instr_count
+                            outs_for_variant[n] = out_bytes
+                        except Exception as exc:
+                            rt_err = f"cart {n}L: {exc}"
+                            entry["runtime_error"] = rt_err
+                            entry["status"] = "failed"
+                            entry["error"] = f"wasm execution failed ({rt_err})"
+                            break
+                    if entry["runtime_error"] is None:
+                        variant_outputs[label] = outs_for_variant
+
+                    # Incremental rebuild after touching src/main.rs ONLY inside temp proj_copy.
+                    leaf = proj_copy / "src" / "main.rs"
+                    if entry["status"] == "ok" and leaf.is_file() and not leaf.is_symlink():
+                        orig_text = leaf.read_text(encoding="utf-8", errors="replace")
+                        leaf.write_text(orig_text + "\n// forge-bench incr touch\n", encoding="utf-8")
+                        incr = run_timed(cmd, cwd=proj_copy, env=v_env, timeout=timeout)
+                        incr_fb = (
+                            parse_forge_fallbacks(incr["stderr"])
+                            if plugin is not None
+                            else {"whole_build_fallback": False}
+                        )
+                        if incr["returncode"] == 0 and not incr_fb.get("whole_build_fallback"):
+                            entry["incr_wall_s"] = round(incr["wall_s"], 4)
+                            entry["incr_cpu_s"] = round(incr["cpu_s"], 4)
+                        elif incr_fb.get("whole_build_fallback"):
+                            entry["status"] = "failed"
+                            entry["whole_build_fallback"] = True
+                            entry["error"] = (
+                                f"incr rebuild whole-build LLVM fallback: "
+                                f"{incr_fb.get('whole_build_reason') or 'compiling everything with LLVM'}"
+                            )
+                        else:
+                            entry["status"] = "failed"
+                            entry["error"] = (
+                                f"incr rebuild failed: {extract_error_snippet(incr['stderr'] or incr['stdout'])}"
+                            )
+
+                v_results[label] = entry
+            finally:
+                cleanup_directory(proj_copy)
+                cleanup_directory(tdir)
+                cleanup_directory(bdir)
+                cleanup_directory(fhome)
+                cleanup_directory(fstore)
+
+        # Strict byte-identical JSON stdout verification across cargo, baseline, and head on all 3 carts.
+        json_mismatches: list[dict[str, Any]] = []
+        cargo_outs = variant_outputs.get("cargo", {})
+        cargo_has_all = len(cargo_outs) == len(SHOPIFY_CART_SIZES)
+        for label in ("cargo", "baseline", "head"):
+            v_outs = variant_outputs.get(label, {})
+            if cargo_has_all and len(v_outs) == len(SHOPIFY_CART_SIZES):
+                matches_all = True
+                for n in SHOPIFY_CART_SIZES:
+                    if v_outs[n] != cargo_outs[n]:
+                        matches_all = False
+                        json_mismatches.append(
+                            {
+                                "cart_lines": n,
+                                "variant": label,
+                                "detail": f"JSON stdout differed from cargo on {n}L cart ({len(v_outs[n])}B vs {len(cargo_outs[n])}B)",
+                            }
+                        )
+                v_results[label]["output_matches_cargo"] = matches_all
+            else:
+                v_results[label]["output_matches_cargo"] = False
+
+        identical_json = (
+            len(json_mismatches) == 0
+            and all(len(variant_outputs.get(k, {})) == len(SHOPIFY_CART_SIZES) for k in ("cargo", "baseline", "head"))
+        )
+
+        prof_status = "ok"
+        if any(v_results[k]["status"] != "ok" for k in ("cargo", "baseline", "head")):
+            prof_status = "failed"
+        elif not identical_json:
+            prof_status = "output_mismatch"
+
+        profile_rows.append(
+            {
+                "profile": prof,
+                "build_std": is_std,
+                "status": prof_status,
+                "identical_json": identical_json,
+                "json_mismatches": json_mismatches,
+                "cargo": v_results["cargo"],
+                "baseline": v_results["baseline"],
+                "head": v_results["head"],
+            }
+        )
+
+    cleanup_directory(fetch_copy)
+
+    overall_status = "ok"
+    if any(r["status"] == "failed" for r in profile_rows):
+        overall_status = "failed"
+    elif any(r["status"] == "output_mismatch" for r in profile_rows):
+        overall_status = "output_mismatch"
+
+    return {
+        "status": overall_status,
+        "toolchain": toolchain,
+        "target": SHOPIFY_TARGET,
+        "runner": runner.name,
+        "wasm_tools": has_wasm_tools,
+        "size_limit_bytes": SHOPIFY_SIZE_LIMIT,
+        "instr_limit": SHOPIFY_INSTR_LIMIT,
+        "cart_sizes": list(SHOPIFY_CART_SIZES),
+        "profiles": profile_rows,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1478,13 +2099,22 @@ def verify_bun_forge_backend_injected(build_root: Path, plugin: Path) -> dict[st
     }
 
 
-def detect_bun_failing_crate(output: str) -> str | None:
+def detect_bun_failing_crates(output: str) -> list[str]:
     clean = strip_ansi(output or "")
+    found: list[str] = []
+    seen: set[str] = set()
     for pat in BUN_CRATE_ERROR_PATTERNS:
-        m = pat.search(clean)
-        if m:
-            return m.group(1).strip()
-    return None
+        for m in pat.finditer(clean):
+            crate = m.group(1).strip()
+            if crate and crate not in seen:
+                seen.add(crate)
+                found.append(crate)
+    return found
+
+
+def detect_bun_failing_crate(output: str) -> str | None:
+    crates = detect_bun_failing_crates(output)
+    return crates[0] if crates else None
 
 
 def verify_bun_archive_mode_0700(bun_bin: Path, scratch_dir: Path, env: dict[str, str]) -> dict[str, Any]:
@@ -1639,6 +2269,17 @@ def run_bun_suite(
     strip_scratch.mkdir(parents=True, exist_ok=True)
     bundle_entry = prepare_bun_bundle_fixture(bun_work)
 
+    # Resolve Bun's git commit SHA so scripts/build/config.ts never falls back to "unknown"
+    # (which causes `bun_core/src/env.rs` const `SHA.split_at(9)` to panic with E0080).
+    bun_git_sha: str | None = None
+    sha_res = git_run(bun_src, ["rev-parse", "HEAD"], check=False)
+    if sha_res.returncode == 0:
+        cand_sha = sha_res.stdout.strip()
+        if re.fullmatch(r"[0-9a-fA-F]{9,40}", cand_sha):
+            bun_git_sha = cand_sha
+    if not bun_git_sha and bun_ref and re.fullmatch(r"[0-9a-fA-F]{9,40}", bun_ref):
+        bun_git_sha = bun_ref
+
     variants: list[tuple[str, Path | None]] = [
         ("cargo", None),
         ("baseline", base_plugin),
@@ -1651,11 +2292,17 @@ def run_bun_suite(
 
     for label, plugin in variants:
         copy_dir = bun_work / f"bun-{label}"
-        copy_project_tree(bun_src, copy_dir, ignore_names=(".git",), ignore_root_only=("build", "target"))
+        # Preserve `.git` so `git rev-parse HEAD` and `git apply` work inside the checkout copy.
+        copy_project_tree(bun_src, copy_dir, ignore_names=(), ignore_root_only=("build", "target"))
         patch_bun_rust_scripts(copy_dir)
 
         build_dir = copy_dir / "build" / "release"
         v_env = dict(base_env)
+        # Prevent unrelated outer CI env vars from overriding Bun's own commit SHA.
+        v_env.pop("BUILDKITE_COMMIT", None)
+        v_env.pop("GITHUB_SHA", None)
+        if bun_git_sha:
+            v_env["GIT_SHA"] = bun_git_sha
         # Disable ccache so the first (LLVM) build does not warm C++ caches for Forge.
         v_env["CCACHE_DISABLE"] = "1"
         v_env["CARGO_TARGET_DIR"] = str(bun_work / f"bun-cargo-target-{label}")
@@ -1689,11 +2336,12 @@ def run_bun_suite(
             last_err = extract_error_snippet(combined_out)
             if plugin is None or res["timed_out"]:
                 break
-            failing_crate = detect_bun_failing_crate(combined_out)
-            if not failing_crate or failing_crate in llvm_crates:
+            new_failing = [c for c in detect_bun_failing_crates(combined_out) if c not in llvm_crates]
+            if not new_failing:
                 break
-            llvm_crates.append(failing_crate)
-            fallbacks.append({"crate": failing_crate, "error": last_err})
+            for failing_crate in new_failing:
+                llvm_crates.append(failing_crate)
+                fallbacks.append({"crate": failing_crate, "error": last_err})
 
         if cold_ok and plugin is not None:
             injection_check = verify_bun_forge_backend_injected(copy_dir / "build", plugin)
@@ -2216,6 +2864,23 @@ def pct_delta(head_val: float | int | None, base_val: float | int | None) -> flo
     return ((float(head_val) - float(base_val)) / float(base_val)) * 100.0
 
 
+def _side_build_ok(side: dict[str, Any] | None) -> bool:
+    """Return True iff a cargo/forge variant build succeeded without whole-build LLVM fallback."""
+    return bool(side) and side.get("status") == "ok" and not side.get("whole_build_fallback")
+
+
+def _side_status_label(side: dict[str, Any] | None) -> str:
+    if not side:
+        return "failed"
+    if side.get("whole_build_fallback"):
+        return "whole_build_fallback"
+    return str(side.get("status") or "failed")
+
+
+def _has_blocking_regressions(regressions: list[dict[str, Any]] | None) -> bool:
+    return any(r.get("severity") != "external_failure" for r in (regressions or []))
+
+
 def analyze_regressions(report: dict[str, Any], max_regression_pct: float) -> list[dict[str, Any]]:
     """Inspect all suites (single- or multi-target) and collect regressions vs baseline."""
     max_regression_pct = validate_max_regression_pct(max_regression_pct)
@@ -2273,77 +2938,240 @@ def analyze_regressions(report: dict[str, Any], max_regression_pct: float) -> li
         if prog and prog.get("status") not in ("skipped", "error"):
             for row in prog.get("programs", []):
                 name = row["name"]
+                c = row.get("cargo") or {}
                 b = row.get("baseline") or {}
                 h = row.get("head") or {}
-                if b.get("compiled") and not h.get("compiled"):
-                    regressions.append(
-                        {
-                            "target": target,
-                            "suite": "programs",
-                            "metric": f"{name} compile",
-                            "baseline": "ok",
-                            "head": "failed",
-                            "delta_pct": None,
-                            "severity": "failure",
-                            "detail": h.get("error") or "compile failed",
-                        }
-                    )
-                if b.get("output_matches_cargo") and not h.get("output_matches_cargo"):
-                    regressions.append(
-                        {
-                            "target": target,
-                            "suite": "programs",
-                            "metric": f"{name} stdout",
-                            "baseline": "identical",
-                            "head": "mismatch",
-                            "delta_pct": None,
-                            "severity": "failure",
-                            "detail": h.get("runtime_error") or "stdout differs from cargo",
-                        }
-                    )
-                _check_higher_is_worse(target, "programs", f"{name} runtime", b.get("runtime_median_s"), h.get("runtime_median_s"))
-                _check_higher_is_worse(target, "programs", f"{name} compile time", b.get("compile_wall_s"), h.get("compile_wall_s"))
-                _check_higher_is_worse(target, "programs", f"{name} binary size", b.get("binary_size_bytes"), h.get("binary_size_bytes"))
+                c_ok = bool(c.get("compiled"))
+                b_ok = bool(b.get("compiled"))
+                h_ok = bool(h.get("compiled"))
+                if not h_ok:
+                    if b_ok:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "programs",
+                                "metric": f"{name} compile",
+                                "baseline": "ok",
+                                "head": "failed",
+                                "delta_pct": None,
+                                "severity": "failure",
+                                "detail": h.get("error") or "compile failed",
+                            }
+                        )
+                    elif c_ok:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "programs",
+                                "metric": f"{name} compile",
+                                "baseline": "failed",
+                                "head": "failed",
+                                "delta_pct": None,
+                                "severity": "failure",
+                                "detail": f"head compile failed (cargo succeeded): {h.get('error') or 'compile failed'}",
+                            }
+                        )
+                    else:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "programs",
+                                "metric": f"{name} compile (cargo + head failed)",
+                                "baseline": "failed",
+                                "head": "failed",
+                                "delta_pct": None,
+                                "severity": "external_failure",
+                                "detail": f"cargo + head failed: {h.get('error') or c.get('error') or 'compile failed'}",
+                            }
+                        )
+                if b_ok and h_ok:
+                    if b.get("output_matches_cargo") and not h.get("output_matches_cargo"):
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "programs",
+                                "metric": f"{name} stdout",
+                                "baseline": "identical",
+                                "head": "mismatch",
+                                "delta_pct": None,
+                                "severity": "failure",
+                                "detail": h.get("runtime_error") or "stdout differs from cargo",
+                            }
+                        )
+                    if b.get("runtime_error") is None and h.get("runtime_error") is None:
+                        _check_higher_is_worse(target, "programs", f"{name} runtime", b.get("runtime_median_s"), h.get("runtime_median_s"))
+                    _check_higher_is_worse(target, "programs", f"{name} compile time", b.get("compile_wall_s"), h.get("compile_wall_s"))
+                    _check_higher_is_worse(target, "programs", f"{name} binary size", b.get("binary_size_bytes"), h.get("binary_size_bytes"))
 
         # 2. Cargo projects
         for pname in ("synbench", "realworld", "laravel", "freya"):
             sdata = suites.get(pname)
             if not sdata or sdata.get("status") in ("skipped", "error"):
                 continue
+            c = sdata.get("cargo") or {}
             b = sdata.get("baseline") or {}
             h = sdata.get("head") or {}
-            b_ok = b.get("status") == "ok" and not b.get("whole_build_fallback")
-            h_ok = h.get("status") == "ok" and not h.get("whole_build_fallback")
-            if b_ok and not h_ok:
-                regressions.append(
-                    {
-                        "target": target,
-                        "suite": pname,
-                        "metric": "build",
-                        "baseline": "ok",
-                        "head": "whole_build_fallback" if h.get("whole_build_fallback") else h.get("status"),
-                        "delta_pct": None,
-                        "severity": "failure",
-                        "detail": h.get("error") or "build failed",
-                    }
-                )
-            if int(h.get("fallbacks", 0)) > int(b.get("fallbacks", 0)):
-                regressions.append(
-                    {
-                        "target": target,
-                        "suite": pname,
-                        "metric": "LLVM fallbacks",
-                        "baseline": int(b.get("fallbacks", 0)),
-                        "head": int(h.get("fallbacks", 0)),
-                        "delta_pct": None,
-                        "severity": "regression",
-                        "detail": f"fallbacks increased {b.get('fallbacks', 0)} -> {h.get('fallbacks', 0)}",
-                    }
-                )
-            _check_higher_is_worse(target, pname, "cold build", b.get("cold_wall_s"), h.get("cold_wall_s"))
-            _check_higher_is_worse(target, pname, "warm rebuild", b.get("warm_wall_s"), h.get("warm_wall_s"))
-            _check_higher_is_worse(target, pname, "runtime", b.get("runtime_median_s"), h.get("runtime_median_s"))
-            _check_higher_is_worse(target, pname, "binary size", b.get("binary_size_bytes"), h.get("binary_size_bytes"))
+            c_ok = _side_build_ok(c)
+            b_ok = _side_build_ok(b)
+            h_ok = _side_build_ok(h)
+            if not h_ok:
+                head_st = _side_status_label(h)
+                base_st = _side_status_label(b)
+                if b_ok:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": pname,
+                            "metric": "build",
+                            "baseline": "ok",
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": h.get("error") or "build failed",
+                        }
+                    )
+                elif c_ok:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": pname,
+                            "metric": "build",
+                            "baseline": base_st,
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": f"head build failed (cargo succeeded): {h.get('error') or 'build failed'}",
+                        }
+                    )
+                else:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": pname,
+                            "metric": "build (cargo + head failed)",
+                            "baseline": base_st,
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "external_failure",
+                            "detail": f"cargo + head failed (upstream/env issue): {h.get('error') or c.get('error') or 'build failed'}",
+                        }
+                    )
+            if b_ok and h_ok:
+                if int(h.get("fallbacks", 0)) > int(b.get("fallbacks", 0)):
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": pname,
+                            "metric": "LLVM fallbacks",
+                            "baseline": int(b.get("fallbacks", 0)),
+                            "head": int(h.get("fallbacks", 0)),
+                            "delta_pct": None,
+                            "severity": "regression",
+                            "detail": f"fallbacks increased {b.get('fallbacks', 0)} -> {h.get('fallbacks', 0)}",
+                        }
+                    )
+                _check_higher_is_worse(target, pname, "cold build", b.get("cold_wall_s"), h.get("cold_wall_s"))
+                _check_higher_is_worse(target, pname, "warm rebuild", b.get("warm_wall_s"), h.get("warm_wall_s"))
+                _check_higher_is_worse(target, pname, "runtime", b.get("runtime_median_s"), h.get("runtime_median_s"))
+                _check_higher_is_worse(target, pname, "binary size", b.get("binary_size_bytes"), h.get("binary_size_bytes"))
+
+        # 2.5. shopify (wasm32-wasip1)
+        shopify = suites.get("shopify")
+        if shopify and shopify.get("status") not in ("skipped", "error"):
+            for row in shopify.get("profiles", []):
+                prof_name = row["profile"]
+                c = row.get("cargo") or {}
+                b = row.get("baseline") or {}
+                h = row.get("head") or {}
+                c_ok = _side_build_ok(c)
+                b_ok = _side_build_ok(b)
+                h_ok = _side_build_ok(h)
+                if not h_ok:
+                    head_st = _side_status_label(h)
+                    base_st = _side_status_label(b)
+                    if b_ok:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "shopify",
+                                "metric": f"{prof_name} build",
+                                "baseline": "ok",
+                                "head": head_st,
+                                "delta_pct": None,
+                                "severity": "failure",
+                                "detail": h.get("error") or "shopify wasm build/run failed",
+                            }
+                        )
+                    elif c_ok:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "shopify",
+                                "metric": f"{prof_name} build",
+                                "baseline": base_st,
+                                "head": head_st,
+                                "delta_pct": None,
+                                "severity": "failure",
+                                "detail": f"head failed (cargo succeeded): {h.get('error') or 'shopify wasm build/run failed'}",
+                            }
+                        )
+                    else:
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "shopify",
+                                "metric": f"{prof_name} build (cargo + head failed)",
+                                "baseline": base_st,
+                                "head": head_st,
+                                "delta_pct": None,
+                                "severity": "external_failure",
+                                "detail": f"cargo + head failed (upstream/env issue): {h.get('error') or c.get('error') or 'shopify wasm build/run failed'}",
+                            }
+                        )
+                if h_ok and c_ok and h.get("output_matches_cargo") is False:
+                    head_mismatches = [
+                        m.get("detail")
+                        for m in row.get("json_mismatches", [])
+                        if isinstance(m, dict) and m.get("variant") == "head" and m.get("detail")
+                    ]
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "shopify",
+                            "metric": f"{prof_name} JSON stdout",
+                            "baseline": "identical" if b.get("output_matches_cargo") else "mismatch",
+                            "head": "mismatch",
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": "; ".join(head_mismatches) or "JSON stdout differs from cargo",
+                        }
+                    )
+                if b_ok and h_ok:
+                    if int(h.get("fallbacks", 0)) > int(b.get("fallbacks", 0)):
+                        regressions.append(
+                            {
+                                "target": target,
+                                "suite": "shopify",
+                                "metric": f"{prof_name} LLVM fallbacks",
+                                "baseline": int(b.get("fallbacks", 0)),
+                                "head": int(h.get("fallbacks", 0)),
+                                "delta_pct": None,
+                                "severity": "regression",
+                                "detail": f"fallbacks increased {b.get('fallbacks', 0)} -> {h.get('fallbacks', 0)}",
+                            }
+                        )
+                    _check_higher_is_worse(
+                        target, "shopify", f"{prof_name} wasm size", b.get("wasm_size_bytes"), h.get("wasm_size_bytes")
+                    )
+                    _check_higher_is_worse(
+                        target, "shopify", f"{prof_name} exec 200L", b.get("exec_200"), h.get("exec_200")
+                    )
+                    _check_higher_is_worse(
+                        target, "shopify", f"{prof_name} clean build", b.get("clean_wall_s"), h.get("clean_wall_s")
+                    )
+                    _check_higher_is_worse(
+                        target, "shopify", f"{prof_name} incr build", b.get("incr_wall_s"), h.get("incr_wall_s")
+                    )
 
         # 3. bun
         bun = suites.get("bun")
@@ -2351,84 +3179,118 @@ def analyze_regressions(report: dict[str, Any], max_regression_pct: float) -> li
             c = bun.get("cargo") or {}
             b = bun.get("baseline") or {}
             h = bun.get("head") or {}
-            if b.get("status") == "ok" and h.get("status") != "ok":
-                regressions.append(
-                    {
-                        "target": target,
-                        "suite": "bun",
-                        "metric": "build",
-                        "baseline": "ok",
-                        "head": h.get("status"),
-                        "delta_pct": None,
-                        "severity": "failure",
-                        "detail": h.get("error") or "bun build failed",
-                    }
-                )
-            if int(h.get("fallbacks", 0)) > int(b.get("fallbacks", 0)):
-                regressions.append(
-                    {
-                        "target": target,
-                        "suite": "bun",
-                        "metric": "LLVM fallbacks",
-                        "baseline": int(b.get("fallbacks", 0)),
-                        "head": int(h.get("fallbacks", 0)),
-                        "delta_pct": None,
-                        "severity": "regression",
-                        "detail": f"Bun Rust fallbacks increased {b.get('fallbacks', 0)} -> {h.get('fallbacks', 0)}",
-                    }
-                )
-            c_arch = c.get("archive_mode_0700") or {}
-            b_arch = b.get("archive_mode_0700") or {}
-            h_arch = h.get("archive_mode_0700") or {}
-            arch_regressed = False
-            if c_arch and c_arch.get("status") is not None:
-                c_keys = (c_arch.get("status"), c_arch.get("dirMode"), c_arch.get("fileMode"), c_arch.get("contentOk"))
-                h_keys = (h_arch.get("status"), h_arch.get("dirMode"), h_arch.get("fileMode"), h_arch.get("contentOk"))
-                matches_oracle = h_arch.get("matches_cargo")
-                if matches_oracle is None:
-                    matches_oracle = h_keys == c_keys
-                if c_arch.get("status") == "pass" and h_arch.get("status") not in ("pass", "skipped", None):
+            c_ok = _side_build_ok(c)
+            b_ok = _side_build_ok(b)
+            h_ok = _side_build_ok(h)
+            if not h_ok:
+                head_st = _side_status_label(h)
+                base_st = _side_status_label(b)
+                if b_ok:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "build",
+                            "baseline": "ok",
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": h.get("error") or "bun build failed",
+                        }
+                    )
+                elif c_ok:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "build",
+                            "baseline": base_st,
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": f"bun head failed (LLVM build succeeded): {h.get('error') or 'bun build failed'}",
+                        }
+                    )
+                else:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "build (cargo + head failed)",
+                            "baseline": base_st,
+                            "head": head_st,
+                            "delta_pct": None,
+                            "severity": "external_failure",
+                            "detail": f"cargo + head failed (upstream/env issue): {h.get('error') or c.get('error') or 'bun build failed'}",
+                        }
+                    )
+            if h_ok:
+                c_arch = c.get("archive_mode_0700") or {}
+                b_arch = b.get("archive_mode_0700") or {}
+                h_arch = h.get("archive_mode_0700") or {}
+                arch_regressed = False
+                if c_arch and c_arch.get("status") is not None:
+                    c_keys = (c_arch.get("status"), c_arch.get("dirMode"), c_arch.get("fileMode"), c_arch.get("contentOk"))
+                    h_keys = (h_arch.get("status"), h_arch.get("dirMode"), h_arch.get("fileMode"), h_arch.get("contentOk"))
+                    matches_oracle = h_arch.get("matches_cargo")
+                    if matches_oracle is None:
+                        matches_oracle = h_keys == c_keys
+                    if c_arch.get("status") == "pass" and h_arch.get("status") not in ("pass", "skipped", None):
+                        arch_regressed = True
+                    elif h_arch and not matches_oracle and h_arch.get("status") != "pass":
+                        arch_regressed = True
+                elif h_arch.get("status") == "fail":
                     arch_regressed = True
-                elif h_arch and not matches_oracle and h_arch.get("status") != "pass":
-                    arch_regressed = True
-            elif h_arch.get("status") == "fail":
-                arch_regressed = True
-            if arch_regressed:
-                regressions.append(
-                    {
-                        "target": target,
-                        "suite": "bun",
-                        "metric": "Bun.Archive mode 0700",
-                        "baseline": b_arch.get("status"),
-                        "head": h_arch.get("status") or "fail",
-                        "delta_pct": None,
-                        "severity": "failure",
-                        "detail": f"diverged from LLVM Bun oracle (cargo={c_arch.get('status')}, head={h_arch.get('status')}, dirMode={h_arch.get('dirMode')}, fileMode={h_arch.get('fileMode')})",
-                    }
-                )
-            if h.get("bun_build_identical") is False:
-                regressions.append(
-                    {
-                        "target": target,
-                        "suite": "bun",
-                        "metric": "bun build output",
-                        "baseline": b.get("bun_build_identical"),
-                        "head": False,
-                        "delta_pct": None,
-                        "severity": "failure",
-                        "detail": "TS bundle output not byte-identical to LLVM build",
-                    }
-                )
-            for field, label in (
-                ("cold_wall_s", "cold build"),
-                ("rust_rebuild_wall_s", "Rust rebuild"),
-                ("relink_wall_s", "relink"),
-                ("stripped_size_bytes", "stripped size"),
-                ("rust_text_size_bytes", "Rust .text size"),
-                ("startup_median_s", "startup (bun -e 0)"),
-                ("bun_build_median_s", "bun build runtime"),
-            ):
-                _check_higher_is_worse(target, "bun", label, b.get(field), h.get(field))
+                if arch_regressed:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "Bun.Archive mode 0700",
+                            "baseline": b_arch.get("status"),
+                            "head": h_arch.get("status") or "fail",
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": f"diverged from LLVM Bun oracle (cargo={c_arch.get('status')}, head={h_arch.get('status')}, dirMode={h_arch.get('dirMode')}, fileMode={h_arch.get('fileMode')})",
+                        }
+                    )
+                if h.get("bun_build_identical") is False:
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "bun build output",
+                            "baseline": b.get("bun_build_identical"),
+                            "head": False,
+                            "delta_pct": None,
+                            "severity": "failure",
+                            "detail": "TS bundle output not byte-identical to LLVM build",
+                        }
+                    )
+            if b_ok and h_ok:
+                if int(h.get("fallbacks", 0)) > int(b.get("fallbacks", 0)):
+                    regressions.append(
+                        {
+                            "target": target,
+                            "suite": "bun",
+                            "metric": "LLVM fallbacks",
+                            "baseline": int(b.get("fallbacks", 0)),
+                            "head": int(h.get("fallbacks", 0)),
+                            "delta_pct": None,
+                            "severity": "regression",
+                            "detail": f"Bun Rust fallbacks increased {b.get('fallbacks', 0)} -> {h.get('fallbacks', 0)}",
+                        }
+                    )
+                for field, label in (
+                    ("cold_wall_s", "cold build"),
+                    ("rust_rebuild_wall_s", "Rust rebuild"),
+                    ("relink_wall_s", "relink"),
+                    ("stripped_size_bytes", "stripped size"),
+                    ("rust_text_size_bytes", "Rust .text size"),
+                    ("startup_median_s", "startup (bun -e 0)"),
+                    ("bun_build_median_s", "bun build runtime"),
+                ):
+                    _check_higher_is_worse(target, "bun", label, b.get(field), h.get(field))
 
         # 4. top500
         top = suites.get("top500")
@@ -2533,6 +3395,29 @@ def merge_reports(paths: list[Path], max_regression_pct: float = DEFAULT_MAX_REG
                     "crates": merged_crates,
                     "summary": aggregate_top500_results(merged_crates),
                 }
+            elif sname == "shopify" and sname in entry["suites"]:
+                existing = entry["suites"][sname]
+                merged_profs: dict[str, dict[str, Any]] = {}
+                for row in existing.get("profiles", []):
+                    if isinstance(row, dict) and "profile" in row:
+                        merged_profs[row["profile"]] = row
+                for row in sdata.get("profiles", []):
+                    if isinstance(row, dict) and "profile" in row:
+                        merged_profs[row["profile"]] = row
+                prof_list = list(merged_profs.values())
+                merged_st = "ok"
+                if any(r.get("status") == "failed" for r in prof_list):
+                    merged_st = "failed"
+                elif any(r.get("status") == "output_mismatch" for r in prof_list):
+                    merged_st = "output_mismatch"
+                elif not prof_list:
+                    merged_st = sdata.get("status") or existing.get("status") or "skipped"
+                entry["suites"]["shopify"] = {
+                    **existing,
+                    **sdata,
+                    "status": merged_st,
+                    "profiles": prof_list,
+                }
             else:
                 if sname == "top500":
                     crates = sorted(
@@ -2626,6 +3511,26 @@ def _cap_markdown_bytes(md: str, max_bytes: int = MAX_MARKDOWN_BYTES) -> str:
     return result
 
 
+def _fmt_md_status(side: dict[str, Any] | None) -> str:
+    if not side:
+        return "-"
+    if side.get("whole_build_fallback"):
+        return "**failed** (whole-build fallback)"
+    st = str(side.get("status") or "unknown")
+    if st == "ok":
+        return "ok"
+    return f"**{escape_md_cell(st)}**"
+
+
+def _fmt_build_wall(side: dict[str, Any] | None, ok: bool) -> str:
+    wall = (side or {}).get("cold_wall_s")
+    if ok:
+        return _fmt_sec(wall)
+    if wall is not None:
+        return f"failed ({_fmt_sec(wall)})"
+    return "failed"
+
+
 def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYTES) -> str:
     """Render a unified Markdown summary for single-target or multi-target merged reports."""
     refs = report.get("refs") or {}
@@ -2639,6 +3544,8 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
     regressions = report.get("regressions")
     if regressions is None:
         regressions = analyze_regressions(report, max_reg)
+    real_regressions = [r for r in regressions if r.get("severity") != "external_failure"]
+    external_failures = [r for r in regressions if r.get("severity") == "external_failure"]
 
     lines: list[str] = [
         "# Forge Benchmark Report",
@@ -2648,22 +3555,41 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
         f"- **Regression threshold:** `{max_reg:.1f}%`",
         f"- **Generated:** `{escape_md_cell(report.get('generated_at', ''), max_len=64)}`",
     ]
-    if regressions:
-        lines.append(f"- **Status:** :warning: **{len(regressions)} regression(s) / failure(s) detected**")
+    if real_regressions:
+        ext_note = f" (+ {len(external_failures)} external/env failure(s))" if external_failures else ""
+        lines.append(f"- **Status:** :warning: **{len(real_regressions)} regression(s) / failure(s) detected**{ext_note}")
+    elif external_failures:
+        lines.append(
+            f"- **Status:** :information_source: **No Forge regressions above threshold** "
+            f"({len(external_failures)} external/env failure(s) where `cargo` also failed)"
+        )
     else:
         lines.append("- **Status:** :white_check_mark: **No regressions above threshold**")
     lines.append("")
 
-    if regressions:
+    if real_regressions:
         lines.append("## Regressions & Failures")
         lines.append("")
         lines.append("| Target | Suite | Metric | Baseline | Head | Delta | Detail |")
         lines.append("|---|---|---|---|---|---:|---|")
-        for r in regressions:
+        for r in real_regressions:
             d_str = f"{r['delta_pct']:+.2f}%" if r.get("delta_pct") is not None else "-"
             lines.append(
                 f"| {fmt_md_code(r.get('target'))} | {fmt_md_code(r.get('suite'))} | {escape_md_cell(r.get('metric'))} | "
                 f"{escape_md_cell(r.get('baseline'))} | {escape_md_cell(r.get('head'))} | {d_str} | "
+                f"{escape_md_cell(r.get('detail') or '')} |"
+            )
+        lines.append("")
+
+    if external_failures:
+        lines.append("## External / Environment Failures (`cargo` also failed)")
+        lines.append("")
+        lines.append("| Target | Suite | Metric | Baseline | Head | Detail |")
+        lines.append("|---|---|---|---|---|---|")
+        for r in external_failures:
+            lines.append(
+                f"| {fmt_md_code(r.get('target'))} | {fmt_md_code(r.get('suite'))} | {escape_md_cell(r.get('metric'))} | "
+                f"{escape_md_cell(r.get('baseline'))} | {escape_md_cell(r.get('head'))} | "
                 f"{escape_md_cell(r.get('detail') or '')} |"
             )
         lines.append("")
@@ -2699,12 +3625,19 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                 lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
                 for r in prog.get("programs", []):
                     c, b, h = r["cargo"], r["baseline"], r["head"]
+                    b_ok = bool(b.get("compiled"))
+                    h_ok = bool(h.get("compiled"))
                     comp_str = f"{_fmt_sec(c.get('compile_wall_s'))} / {_fmt_sec(b.get('compile_wall_s'))} / {_fmt_sec(h.get('compile_wall_s'))}"
                     size_str = f"{format_bytes(c.get('binary_size_bytes'))} / {format_bytes(b.get('binary_size_bytes'))} / {format_bytes(h.get('binary_size_bytes'))}"
+                    rt_delta = (
+                        _fmt_delta(h.get("runtime_median_s"), b.get("runtime_median_s"), max_reg)
+                        if (b_ok and h_ok and b.get("runtime_error") is None and h.get("runtime_error") is None)
+                        else "-"
+                    )
                     lines.append(
                         f"| {fmt_md_code(r.get('name'))} | {escape_md_cell(r.get('status'))} | {_fmt_sec(c.get('runtime_median_s'), 3)} | "
                         f"{_fmt_sec(b.get('runtime_median_s'), 3)} | {_fmt_sec(h.get('runtime_median_s'), 3)} | "
-                        f"{_fmt_delta(h.get('runtime_median_s'), b.get('runtime_median_s'), max_reg)} | "
+                        f"{rt_delta} | "
                         f"{comp_str} | {size_str} |"
                     )
                 lines.append("")
@@ -2725,46 +3658,195 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                 lines.append("")
                 continue
             c, b, h = sd["cargo"], sd["baseline"], sd["head"]
+            c_ok, b_ok, h_ok = _side_build_ok(c), _side_build_ok(b), _side_build_ok(h)
+            ch_ok = c_ok and h_ok
+            bh_ok = b_ok and h_ok
             lines.append(f"| Metric | `cargo` (LLVM) | `forge {base_label}` | `forge {head_label}` | Head vs Cargo | Δ Head vs `{base_label}` |")
             lines.append("|---|---:|---:|---:|---:|---:|")
+            if not (c_ok and b_ok and h_ok):
+                lines.append(
+                    f"| Status | {_fmt_md_status(c)} | {_fmt_md_status(b)} | {_fmt_md_status(h)} | - | - |"
+                )
             lines.append(
-                f"| Cold build (wall) | {_fmt_sec(c.get('cold_wall_s'))} | {_fmt_sec(b.get('cold_wall_s'))} | "
-                f"{_fmt_sec(h.get('cold_wall_s'))} | {_fmt_speedup(c.get('cold_wall_s'), h.get('cold_wall_s'))} | "
-                f"{_fmt_delta(h.get('cold_wall_s'), b.get('cold_wall_s'), max_reg)} |"
+                f"| Cold build (wall) | {_fmt_build_wall(c, c_ok)} | {_fmt_build_wall(b, b_ok)} | "
+                f"{_fmt_build_wall(h, h_ok)} | {_fmt_speedup(c.get('cold_wall_s'), h.get('cold_wall_s')) if ch_ok else '-'} | "
+                f"{_fmt_delta(h.get('cold_wall_s'), b.get('cold_wall_s'), max_reg) if bh_ok else '-'} |"
             )
             lines.append(
                 f"| Warm rebuild (wall) | {_fmt_sec(c.get('warm_wall_s'))} | {_fmt_sec(b.get('warm_wall_s'))} | "
-                f"{_fmt_sec(h.get('warm_wall_s'))} | {_fmt_speedup(c.get('warm_wall_s'), h.get('warm_wall_s'))} | "
-                f"{_fmt_delta(h.get('warm_wall_s'), b.get('warm_wall_s'), max_reg)} |"
+                f"{_fmt_sec(h.get('warm_wall_s'))} | {_fmt_speedup(c.get('warm_wall_s'), h.get('warm_wall_s')) if ch_ok else '-'} | "
+                f"{_fmt_delta(h.get('warm_wall_s'), b.get('warm_wall_s'), max_reg) if bh_ok else '-'} |"
             )
             lines.append(
                 f"| No-op rebuild (wall) | {_fmt_sec(c.get('noop_wall_s'))} | {_fmt_sec(b.get('noop_wall_s'))} | "
-                f"{_fmt_sec(h.get('noop_wall_s'))} | {_fmt_speedup(c.get('noop_wall_s'), h.get('noop_wall_s'))} | "
-                f"{_fmt_delta(h.get('noop_wall_s'), b.get('noop_wall_s'), max_reg)} |"
+                f"{_fmt_sec(h.get('noop_wall_s'))} | {_fmt_speedup(c.get('noop_wall_s'), h.get('noop_wall_s')) if ch_ok else '-'} | "
+                f"{_fmt_delta(h.get('noop_wall_s'), b.get('noop_wall_s'), max_reg) if bh_ok else '-'} |"
             )
             lines.append(
                 f"| Binary size | {format_bytes(c.get('binary_size_bytes'))} | {format_bytes(b.get('binary_size_bytes'))} | "
-                f"{format_bytes(h.get('binary_size_bytes'))} | {_fmt_delta(h.get('binary_size_bytes'), c.get('binary_size_bytes'), 9999)} | "
-                f"{_fmt_delta(h.get('binary_size_bytes'), b.get('binary_size_bytes'), max_reg)} |"
+                f"{format_bytes(h.get('binary_size_bytes'))} | {_fmt_delta(h.get('binary_size_bytes'), c.get('binary_size_bytes'), 9999) if ch_ok else '-'} | "
+                f"{_fmt_delta(h.get('binary_size_bytes'), b.get('binary_size_bytes'), max_reg) if bh_ok else '-'} |"
             )
             if any(x.get("stripped_size_bytes") is not None for x in (c, b, h)):
                 lines.append(
                     f"| Stripped size | {format_bytes(c.get('stripped_size_bytes'))} | {format_bytes(b.get('stripped_size_bytes'))} | "
-                    f"{format_bytes(h.get('stripped_size_bytes'))} | {_fmt_delta(h.get('stripped_size_bytes'), c.get('stripped_size_bytes'), 9999)} | "
-                    f"{_fmt_delta(h.get('stripped_size_bytes'), b.get('stripped_size_bytes'), max_reg)} |"
+                    f"{format_bytes(h.get('stripped_size_bytes'))} | {_fmt_delta(h.get('stripped_size_bytes'), c.get('stripped_size_bytes'), 9999) if ch_ok else '-'} | "
+                    f"{_fmt_delta(h.get('stripped_size_bytes'), b.get('stripped_size_bytes'), max_reg) if bh_ok else '-'} |"
                 )
             if any(x.get("runtime_median_s") is not None for x in (c, b, h)):
                 lines.append(
                     f"| Runtime (median) | {_fmt_sec(c.get('runtime_median_s'), 3)} | {_fmt_sec(b.get('runtime_median_s'), 3)} | "
-                    f"{_fmt_sec(h.get('runtime_median_s'), 3)} | {_fmt_speedup(c.get('runtime_median_s'), h.get('runtime_median_s'))} | "
-                    f"{_fmt_delta(h.get('runtime_median_s'), b.get('runtime_median_s'), max_reg)} |"
+                    f"{_fmt_sec(h.get('runtime_median_s'), 3)} | {_fmt_speedup(c.get('runtime_median_s'), h.get('runtime_median_s')) if ch_ok else '-'} | "
+                    f"{_fmt_delta(h.get('runtime_median_s'), b.get('runtime_median_s'), max_reg) if bh_ok else '-'} |"
                 )
+            fb_delta = f"{int(h.get('fallbacks', 0)) - int(b.get('fallbacks', 0)):+d}" if bh_ok else "-"
             lines.append(
-                f"| LLVM fallbacks | 0 | {b.get('fallbacks', 0)} | {h.get('fallbacks', 0)} | - | {int(h.get('fallbacks', 0)) - int(b.get('fallbacks', 0)):+d} |"
+                f"| LLVM fallbacks | 0 | {b.get('fallbacks', 0)} | {h.get('fallbacks', 0)} | - | {fb_delta} |"
             )
             if sd.get("identical_stdout") is not None:
                 lines.append(f"| Identical stdout | - | - | {'yes' if sd['identical_stdout'] else '**NO**'} | - | - |")
             lines.append("")
+            if not (c_ok and b_ok and h_ok):
+                for s_label, s_obj, s_ok in (
+                    ("`cargo`", c, c_ok),
+                    (f"`forge {base_label}`", b, b_ok),
+                    (f"`forge {head_label}`", h, h_ok),
+                ):
+                    if not s_ok and s_obj.get("error"):
+                        lines.append(f"- **{s_label} failed:** {escape_md_cell(s_obj.get('error'))}")
+                lines.append("")
+
+        # 2.5. shopify (wasm32-wasip1)
+        shopify = suites.get("shopify")
+        if shopify:
+            lines.append("### Shopify Function (wasm32-wasip1)")
+            lines.append("")
+            if shopify.get("status") == "skipped":
+                lines.append(f"_Skipped: {escape_md_cell(shopify.get('reason', 'unavailable'))}_")
+                lines.append("")
+            elif shopify.get("status") == "error":
+                lines.append(f"_Error: {escape_md_cell(shopify.get('error', 'unexpected error'))}_")
+                lines.append("")
+            else:
+                size_lim = int(shopify.get("size_limit_bytes") or SHOPIFY_SIZE_LIMIT)
+                instr_lim = int(shopify.get("instr_limit") or SHOPIFY_INSTR_LIMIT)
+                runner_name = escape_md_cell(shopify.get("runner") or "unknown", max_len=64)
+                tc_name = fmt_md_code(shopify.get("toolchain") or "")
+                lines.append(
+                    f"- **Toolchain:** {tc_name} | **Runner:** `{runner_name}` | "
+                    f"**Limits:** {size_lim // 1024} KB `.wasm`, {instr_lim:,} executed instructions (`(!)` = over)"
+                )
+                lines.append("")
+                lines.append(
+                    f"| Profile | Variant | Size (% of {size_lim // 1024} KB) | gzip -9 | Code / Static Instrs / Locals | "
+                    f"Exec 3L / 50L / 200L | Clean / Incr | JSON | Fallbacks | "
+                    f"Δ `{head_label}` vs `{base_label}` (Size / Exec 200L / Clean / Incr) |"
+                )
+                lines.append("|---|---|---:|---:|---:|---:|---:|---|---:|---:|")
+
+                def _fmt_kb(val: int | None) -> str:
+                    if val is None:
+                        return "-"
+                    return f"{val / 1024:.1f} KB"
+
+                def _fmt_exec(val: int | None) -> str:
+                    if val is None:
+                        return "-"
+                    mark = " (!)" if val > instr_lim else ""
+                    return f"{val:,}{mark}"
+
+                shopify_notes: list[str] = []
+                for prow in shopify.get("profiles", []):
+                    prof_name = prow.get("profile", "")
+                    c = prow.get("cargo") or {}
+                    b = prow.get("baseline") or {}
+                    h = prow.get("head") or {}
+                    c_ok, b_ok, h_ok = _side_build_ok(c), _side_build_ok(b), _side_build_ok(h)
+                    bh_ok = b_ok and h_ok
+
+                    for v_key, v_label, v_obj, v_ok in (
+                        ("cargo", "`cargo` (LLVM)", c, c_ok),
+                        ("baseline", f"`forge {base_label}`", b, b_ok),
+                        ("head", f"`forge {head_label}`", h, h_ok),
+                    ):
+                        sz = v_obj.get("wasm_size_bytes")
+                        if sz is not None:
+                            pct = (100.0 * sz / size_lim) if size_lim > 0 else 0.0
+                            over = " (!)" if sz > size_lim else ""
+                            size_cell = f"{_fmt_kb(sz)} ({pct:.0f}%){over}"
+                        else:
+                            size_cell = "-"
+
+                        gz_cell = _fmt_kb(v_obj.get("gzip_size_bytes"))
+
+                        cb = v_obj.get("code_bytes")
+                        si = v_obj.get("static_instrs")
+                        loc = v_obj.get("locals")
+                        if cb is not None or si is not None or loc is not None:
+                            code_cell = (
+                                f"{_fmt_kb(cb)} / "
+                                f"{f'{si:,}' if si is not None else '-'} / "
+                                f"{f'{loc:,}' if loc is not None else '-'}"
+                            )
+                        else:
+                            code_cell = "-"
+
+                        e3, e50, e200 = v_obj.get("exec_3"), v_obj.get("exec_50"), v_obj.get("exec_200")
+                        if e3 is not None or e50 is not None or e200 is not None:
+                            exec_cell = f"{_fmt_exec(e3)} / {_fmt_exec(e50)} / {_fmt_exec(e200)}"
+                        else:
+                            exec_cell = "-"
+
+                        if v_ok:
+                            build_cell = f"{_fmt_sec(v_obj.get('clean_wall_s'))} / {_fmt_sec(v_obj.get('incr_wall_s'))}"
+                        else:
+                            cw = v_obj.get("clean_wall_s")
+                            build_cell = f"failed ({_fmt_sec(cw)})" if cw is not None else "failed"
+
+                        if not v_ok:
+                            json_cell = _fmt_md_status(v_obj)
+                        elif v_key == "cargo":
+                            json_cell = "yes"
+                        elif v_obj.get("output_matches_cargo") is True:
+                            json_cell = "yes"
+                        elif v_obj.get("output_matches_cargo") is False:
+                            json_cell = "**NO**"
+                        else:
+                            json_cell = "-"
+
+                        fb_cell = "0" if v_key == "cargo" else str(v_obj.get("fallbacks", 0))
+
+                        if v_key == "head" and bh_ok:
+                            delta_cell = (
+                                f"{_fmt_delta(h.get('wasm_size_bytes'), b.get('wasm_size_bytes'), max_reg)} / "
+                                f"{_fmt_delta(h.get('exec_200'), b.get('exec_200'), max_reg)} / "
+                                f"{_fmt_delta(h.get('clean_wall_s'), b.get('clean_wall_s'), max_reg)} / "
+                                f"{_fmt_delta(h.get('incr_wall_s'), b.get('incr_wall_s'), max_reg)}"
+                            )
+                        else:
+                            delta_cell = "-"
+
+                        lines.append(
+                            f"| {fmt_md_code(prof_name)} | {v_label} | {size_cell} | {gz_cell} | {code_cell} | "
+                            f"{exec_cell} | {build_cell} | {json_cell} | {fb_cell} | {delta_cell} |"
+                        )
+
+                        if not v_ok and v_obj.get("error"):
+                            shopify_notes.append(
+                                f"- **{fmt_md_code(prof_name)} / {v_label} failed:** {escape_md_cell(v_obj.get('error'))}"
+                            )
+
+                    for mm in prow.get("json_mismatches", []):
+                        if isinstance(mm, dict):
+                            shopify_notes.append(
+                                f"- **{fmt_md_code(prof_name)} JSON mismatch ({escape_md_cell(mm.get('variant'))}, "
+                                f"{escape_md_cell(mm.get('cart_lines'))}L):** {escape_md_cell(mm.get('detail') or '')}"
+                            )
+
+                lines.append("")
+                if shopify_notes:
+                    lines.extend(shopify_notes)
+                    lines.append("")
 
         # 3. bun
         bun = suites.get("bun")
@@ -2779,47 +3861,66 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                 lines.append("")
             else:
                 c, b, h = bun["cargo"], bun["baseline"], bun["head"]
+                c_ok, b_ok, h_ok = _side_build_ok(c), _side_build_ok(b), _side_build_ok(h)
+                bh_ok = b_ok and h_ok
                 lines.append(f"| Metric | LLVM no-LTO | `forge {base_label}` | `forge {head_label}` | Δ Head vs `{base_label}` |")
                 lines.append("|---|---:|---:|---:|---:|")
+                if not (c_ok and b_ok and h_ok):
+                    lines.append(
+                        f"| Status | {_fmt_md_status(c)} | {_fmt_md_status(b)} | {_fmt_md_status(h)} | - |"
+                    )
                 lines.append(
-                    f"| Full cold build | {_fmt_sec(c.get('cold_wall_s'))} | {_fmt_sec(b.get('cold_wall_s'))} | "
-                    f"{_fmt_sec(h.get('cold_wall_s'))} | {_fmt_delta(h.get('cold_wall_s'), b.get('cold_wall_s'), max_reg)} |"
+                    f"| Full cold build | {_fmt_build_wall(c, c_ok)} | {_fmt_build_wall(b, b_ok)} | "
+                    f"{_fmt_build_wall(h, h_ok)} | {_fmt_delta(h.get('cold_wall_s'), b.get('cold_wall_s'), max_reg) if bh_ok else '-'} |"
                 )
                 lines.append(
                     f"| Rust-only rebuild | {_fmt_sec(c.get('rust_rebuild_wall_s'))} | {_fmt_sec(b.get('rust_rebuild_wall_s'))} | "
-                    f"{_fmt_sec(h.get('rust_rebuild_wall_s'))} | {_fmt_delta(h.get('rust_rebuild_wall_s'), b.get('rust_rebuild_wall_s'), max_reg)} |"
+                    f"{_fmt_sec(h.get('rust_rebuild_wall_s'))} | {_fmt_delta(h.get('rust_rebuild_wall_s'), b.get('rust_rebuild_wall_s'), max_reg) if bh_ok else '-'} |"
                 )
                 lines.append(
                     f"| Relink | {_fmt_sec(c.get('relink_wall_s'))} | {_fmt_sec(b.get('relink_wall_s'))} | "
-                    f"{_fmt_sec(h.get('relink_wall_s'))} | {_fmt_delta(h.get('relink_wall_s'), b.get('relink_wall_s'), max_reg)} |"
+                    f"{_fmt_sec(h.get('relink_wall_s'))} | {_fmt_delta(h.get('relink_wall_s'), b.get('relink_wall_s'), max_reg) if bh_ok else '-'} |"
                 )
                 lines.append(
                     f"| Stripped binary size | {format_bytes(c.get('stripped_size_bytes'))} | {format_bytes(b.get('stripped_size_bytes'))} | "
-                    f"{format_bytes(h.get('stripped_size_bytes'))} | {_fmt_delta(h.get('stripped_size_bytes'), b.get('stripped_size_bytes'), max_reg)} |"
+                    f"{format_bytes(h.get('stripped_size_bytes'))} | {_fmt_delta(h.get('stripped_size_bytes'), b.get('stripped_size_bytes'), max_reg) if bh_ok else '-'} |"
                 )
                 lines.append(
                     f"| Rust `.text` size | {format_bytes(c.get('rust_text_size_bytes'))} | {format_bytes(b.get('rust_text_size_bytes'))} | "
-                    f"{format_bytes(h.get('rust_text_size_bytes'))} | {_fmt_delta(h.get('rust_text_size_bytes'), b.get('rust_text_size_bytes'), max_reg)} |"
+                    f"{format_bytes(h.get('rust_text_size_bytes'))} | {_fmt_delta(h.get('rust_text_size_bytes'), b.get('rust_text_size_bytes'), max_reg) if bh_ok else '-'} |"
                 )
+                bun_fb_delta = f"{int(h.get('fallbacks', 0)) - int(b.get('fallbacks', 0)):+d}" if bh_ok else "-"
                 lines.append(
-                    f"| LLVM fallbacks | 0 | {b.get('fallbacks', 0)} | {h.get('fallbacks', 0)} | {int(h.get('fallbacks', 0)) - int(b.get('fallbacks', 0)):+d} |"
+                    f"| LLVM fallbacks | 0 | {b.get('fallbacks', 0)} | {h.get('fallbacks', 0)} | {bun_fb_delta} |"
                 )
                 lines.append(
                     f"| Startup (`bun -e 0`) | {_fmt_sec(c.get('startup_median_s'), 4)} | {_fmt_sec(b.get('startup_median_s'), 4)} | "
-                    f"{_fmt_sec(h.get('startup_median_s'), 4)} | {_fmt_delta(h.get('startup_median_s'), b.get('startup_median_s'), max_reg)} |"
+                    f"{_fmt_sec(h.get('startup_median_s'), 4)} | {_fmt_delta(h.get('startup_median_s'), b.get('startup_median_s'), max_reg) if bh_ok else '-'} |"
                 )
                 lines.append(
                     f"| `bun build` runtime | {_fmt_sec(c.get('bun_build_median_s'), 4)} | {_fmt_sec(b.get('bun_build_median_s'), 4)} | "
-                    f"{_fmt_sec(h.get('bun_build_median_s'), 4)} | {_fmt_delta(h.get('bun_build_median_s'), b.get('bun_build_median_s'), max_reg)} |"
+                    f"{_fmt_sec(h.get('bun_build_median_s'), 4)} | {_fmt_delta(h.get('bun_build_median_s'), b.get('bun_build_median_s'), max_reg) if bh_ok else '-'} |"
                 )
+                c_ident = "yes" if c_ok else "-"
+                b_ident = escape_md_cell(b.get("bun_build_identical")) if b.get("bun_build_identical") is not None else "-"
+                h_ident = escape_md_cell(h.get("bun_build_identical")) if h.get("bun_build_identical") is not None else "-"
                 lines.append(
-                    f"| Bundle byte-identical | yes | {escape_md_cell(b.get('bun_build_identical'))} | {escape_md_cell(h.get('bun_build_identical'))} | - |"
+                    f"| Bundle byte-identical | {c_ident} | {b_ident} | {h_ident} | - |"
                 )
                 b_arch = escape_md_cell((b.get("archive_mode_0700") or {}).get("status", "-"))
                 h_arch = escape_md_cell((h.get("archive_mode_0700") or {}).get("status", "-"))
                 c_arch = escape_md_cell((c.get("archive_mode_0700") or {}).get("status", "-"))
                 lines.append(f"| `Bun.Archive` mode `0700` | {c_arch} | {b_arch} | {h_arch} | - |")
                 lines.append("")
+                if not (c_ok and b_ok and h_ok):
+                    for s_label, s_obj, s_ok in (
+                        ("LLVM no-LTO", c, c_ok),
+                        (f"`forge {base_label}`", b, b_ok),
+                        (f"`forge {head_label}`", h, h_ok),
+                    ):
+                        if not s_ok and s_obj.get("error"):
+                            lines.append(f"- **{s_label} failed:** {escape_md_cell(s_obj.get('error'))}")
+                    lines.append("")
 
         # 4. top500
         top = suites.get("top500")
@@ -2897,8 +3998,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Unified 3-way Forge benchmark runner (cargo vs forge <baseline> vs forge <head>).",
     )
-    ap.add_argument("--only", "--suites", dest="suites", default="all", help="Comma-separated suites: programs,synbench,realworld,laravel,freya,bun,top500 or all")
+    ap.add_argument("--only", "--suites", dest="suites", default="all", help="Comma-separated suites: programs,synbench,realworld,shopify,laravel,freya,bun,top500 or all")
     ap.add_argument("--fast", action="store_true", help="Shorthand for --only programs,synbench,realworld")
+    ap.add_argument(
+        "--shopify-profiles",
+        default=",".join(DEFAULT_SHOPIFY_PROFILES),
+        help=(
+            f"Comma-separated Shopify wasm32-wasip1 profiles "
+            f"(default: {','.join(DEFAULT_SHOPIFY_PROFILES)}; Forge-only: {','.join(SHOPIFY_STD_PROFILES)})"
+        ),
+    )
     ap.add_argument("--baseline", default="", help="Baseline git ref (default: auto-detected latest semver tag)")
     ap.add_argument("--head", default="HEAD", help="Head git ref (default: HEAD)")
     ap.add_argument("--ref", default="", help="Git ref to build when using --build-only-to (defaults to --head / HEAD)")
@@ -2949,7 +4058,7 @@ def main(argv: list[str] | None = None) -> int:
             out_m.parent.mkdir(parents=True, exist_ok=True)
             out_m.write_text(md, encoding="utf-8")
         print(md)
-        if args.fail_on_regression and combined.get("regressions"):
+        if args.fail_on_regression and _has_blocking_regressions(combined.get("regressions")):
             return 2
         return 0
 
@@ -2981,6 +4090,7 @@ def main(argv: list[str] | None = None) -> int:
         shard = parse_shard_spec(args.shard) if args.shard else None
         if "top500" in suites:
             validate_top_crates(args.top_crates)
+        shopify_profiles = validate_shopify_profiles(args.shopify_profiles) if "shopify" in suites else None
         time_budget_s = args.time_budget if args.time_budget and args.time_budget > 0 else None
 
         needs_stable = any(s in suites for s in ("laravel", "freya"))
@@ -3087,6 +4197,19 @@ def main(argv: list[str] | None = None) -> int:
                 ),
             )
 
+        if "shopify" in suites:
+            _run_suite_safe(
+                "shopify",
+                lambda: run_shopify_suite(
+                    ROOT,
+                    work_dir,
+                    primary_tc,
+                    baseline_bundle,
+                    head_bundle,
+                    profiles=shopify_profiles,
+                ),
+            )
+
         if "laravel" in suites:
             def _run_laravel() -> dict[str, Any]:
                 l_dir, l_err = clone_or_use_repo(LARAVEL_REPO_URL, args.laravel_dir or None, work_dir / "laravel-origin")
@@ -3107,7 +4230,12 @@ def main(argv: list[str] | None = None) -> int:
 
         if "freya" in suites:
             def _run_freya() -> dict[str, Any]:
-                f_dir, f_err = clone_or_use_repo(FREYA_REPO_URL, args.freya_dir or None, work_dir / "freya-origin")
+                f_dir, f_err = clone_or_use_repo(
+                    FREYA_REPO_URL,
+                    args.freya_dir or None,
+                    work_dir / "freya-origin",
+                    recurse_submodules=True,
+                )
                 if not f_dir:
                     return {"status": "skipped", "reason": f_err}
                 skia_env = prepare_skia_env(work_dir, args.skia_tarball or None)
@@ -3197,6 +4325,7 @@ def main(argv: list[str] | None = None) -> int:
                 "toolchain": primary_tc,
                 "stable_toolchain": stable_tc,
                 "max_regression_pct": max_regression_pct,
+                **({"shopify_profiles": shopify_profiles} if shopify_profiles is not None else {}),
             },
             "suites": suite_results,
         }
@@ -3212,7 +4341,7 @@ def main(argv: list[str] | None = None) -> int:
             out_m.parent.mkdir(parents=True, exist_ok=True)
             out_m.write_text(md, encoding="utf-8")
         print(md)
-        if args.fail_on_regression and report["regressions"]:
+        if args.fail_on_regression and _has_blocking_regressions(report["regressions"]):
             return 2
         return 0
     finally:

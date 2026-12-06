@@ -266,22 +266,38 @@ impl<'a> Lower<'a> {
             BinaryOp::Bxor => AluOp::Xor,
             _ => return false,
         };
-        let (old, constant) = if op.commutes() && self.iconst(a).is_some() { (b, a) } else { (a, b) };
-        let (Some(load), Some(imm)) = (self.fusable(old, update), self.imm(constant)) else { return false };
-        let InstData::Load { addr: from, offset: off, .. } = *f.inst(load) else { return false };
-        if f.resolve(from) != f.resolve(addr) || off != offset {
+        let last_impure = f.block_insts(Block(self.cur_block))[..self.cur_pos]
+            .iter()
+            .rev()
+            .find(|&&i| !f.inst(i).is_pure())
+            .copied();
+        let matching_load = |v: Value| -> Option<(Inst, Value)> {
+            let load = self.fusable(v, update)?;
+            if Some(load) != last_impure {
+                return None;
+            }
+            let InstData::Load { flags: lflags, ty: lty, addr: from, offset: off } = *f.inst(load) else { return None };
+            (!lflags.contains(MemFlags::VOLATILE) && lty == ty && f.resolve(from) == f.resolve(addr) && off == offset)
+                .then_some((load, from))
+        };
+        let Some((load, from, rhs)) = matching_load(a)
+            .map(|(l, from)| (l, from, b))
+            .or_else(|| op.commutes().then(|| matching_load(b).map(|(l, from)| (l, from, a))).flatten())
+        else {
             return false;
-        }
-        let preceding = &f.block_insts(Block(self.cur_block))[..self.cur_pos];
-        if preceding.iter().rev().find(|&&i| !f.inst(i).is_pure()) != Some(&load) {
-            return false;
-        }
+        };
         self.fuse(update);
         self.fuse(load);
         self.consume(from);
-        self.consume(constant);
-        let mem = self.amode(addr, offset as i64, store);
-        self.emit(MInst::AluMemImm { sz: nat_sz(ty), op, mem, imm, locked: false });
+        if let Some(imm) = self.imm(rhs) {
+            self.consume(rhs);
+            let mem = self.amode(addr, offset as i64, store);
+            self.emit(MInst::AluMemImm { sz: nat_sz(ty), op, mem, imm, locked: false });
+        } else {
+            let rs = self.reg(rhs);
+            let mem = self.amode(addr, offset as i64, store);
+            self.emit(MInst::AluMemReg { sz: nat_sz(ty), op, mem, rs });
+        }
         true
     }
 
@@ -708,7 +724,7 @@ impl<'a> Lower<'a> {
         // instead of a load and a move between the two.
         if op == UnaryOp::Bitcast
             && ty.is_int() != aty.is_int()
-            && matches!(ty, Type::I32 | Type::I64 | Type::F32 | Type::F64)
+            && matches!(ty, Type::I16 | Type::I32 | Type::I64 | Type::F16 | Type::F32 | Type::F64)
             && ty.bytes() == aty.bytes()
             && let Some(mem) = self.mem_operand(arg, inst, aty)
         {
@@ -757,19 +773,24 @@ impl<'a> Lower<'a> {
             UnaryOp::SToF | UnaryOp::UToF => {
                 let signed = op == UnaryOp::SToF;
                 let fb = aty.bits();
-                let fs = fsz(ty);
+                let half = ty == Type::F16;
+                let dst = if half { self.new_float() } else { rd };
+                let fs = if half { FSz::S } else { fsz(ty) };
                 if signed {
                     let rn = if fb < 32 { self.ext32(arg, true) } else { self.reg(arg) };
-                    self.emit(MInst::IntToF { isz: Sz::op(fb), fsz: fs, rd, rn });
+                    self.emit(MInst::IntToF { isz: Sz::op(fb), fsz: fs, rd: dst, rn });
                 } else if fb < 32 {
                     let rn = self.ext32(arg, false);
-                    self.emit(MInst::IntToF { isz: Sz::L, fsz: fs, rd, rn });
+                    self.emit(MInst::IntToF { isz: Sz::L, fsz: fs, rd: dst, rn });
                 } else if fb == 32 {
                     let rn = self.ext64(arg, false);
-                    self.emit(MInst::IntToF { isz: Sz::Q, fsz: fs, rd, rn });
+                    self.emit(MInst::IntToF { isz: Sz::Q, fsz: fs, rd: dst, rn });
                 } else {
                     let rn = self.reg(arg);
-                    self.emit(MInst::U64ToF { fsz: fs, rd, rn });
+                    self.emit(MInst::U64ToF { fsz: fs, rd: dst, rn });
+                }
+                if half {
+                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: dst });
                 }
             }
             _ => {
@@ -875,8 +896,15 @@ impl<'a> Lower<'a> {
             UnaryOp::Trunc | UnaryOp::NonNull => self.emit(MInst::Mov { rd, rm: rn }),
             UnaryOp::Fneg | UnaryOp::Fabs => self.emit(MInst::FNegAbs { abs: op == UnaryOp::Fabs, sz: fsz(ty), rd, rn }),
             UnaryOp::Sqrt => {
-                let o = if ty == Type::F32 { sse::SQRTSS } else { sse::SQRTSD };
-                self.emit(MInst::VUn { op: o, rd, rn });
+                if ty == Type::F16 {
+                    let src = self.promote_f16(rn);
+                    let t = self.new_float();
+                    self.emit(MInst::VUn { op: sse::SQRTSS, rd: t, rn: src });
+                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                } else {
+                    let o = if ty == Type::F32 { sse::SQRTSS } else { sse::SQRTSD };
+                    self.emit(MInst::VUn { op: o, rd, rn });
+                }
             }
             UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::FTrunc | UnaryOp::Nearest => {
                 let imm = match op {
@@ -885,16 +913,34 @@ impl<'a> Lower<'a> {
                     UnaryOp::FTrunc => 11,
                     _ => 8,
                 };
-                let o = if ty == Type::F32 { sse::ROUNDSS } else { sse::ROUNDSD };
-                self.emit(MInst::VUnImm { op: o, rd, rn, imm });
+                if ty == Type::F16 {
+                    let src = self.promote_f16(rn);
+                    let t = self.new_float();
+                    self.emit(MInst::VUnImm { op: sse::ROUNDSS, rd: t, rn: src, imm });
+                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                } else {
+                    let o = if ty == Type::F32 { sse::ROUNDSS } else { sse::ROUNDSD };
+                    self.emit(MInst::VUnImm { op: o, rd, rn, imm });
+                }
             }
-            UnaryOp::Round => self.emit(MInst::FRoundAway { sz: fsz(ty), rd, rn }),
+            UnaryOp::Round => {
+                if ty == Type::F16 {
+                    let src = self.promote_f16(rn);
+                    let t = self.new_float();
+                    self.emit(MInst::FRoundAway { sz: FSz::S, rd: t, rn: src });
+                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                } else {
+                    self.emit(MInst::FRoundAway { sz: fsz(ty), rd, rn });
+                }
+            }
             UnaryOp::SToF | UnaryOp::UToF => {
                 let signed = op == UnaryOp::SToF;
                 let fb = aty.bits();
-                let fs = fsz(ty);
+                let half = ty == Type::F16;
+                let dst = if half { self.new_float() } else { rd };
+                let fs = if half { FSz::S } else { fsz(ty) };
                 if fb == 64 && !signed {
-                    self.emit(MInst::U64ToF { fsz: fs, rd, rn });
+                    self.emit(MInst::U64ToF { fsz: fs, rd: dst, rn });
                 } else if signed {
                     let t = if fb < 32 {
                         let t = self.new_int();
@@ -903,17 +949,20 @@ impl<'a> Lower<'a> {
                     } else {
                         rn
                     };
-                    self.emit(MInst::IntToF { isz: Sz::op(fb), fsz: fs, rd, rn: t });
+                    self.emit(MInst::IntToF { isz: Sz::op(fb), fsz: fs, rd: dst, rn: t });
                 } else {
                     // Zero-extended (to 64 bits) and converted as signed.
                     let t = self.new_int();
                     self.emit(MInst::Ext { signed: false, from: nat_sz(aty), to: Sz::L, rd: t, rn });
-                    self.emit(MInst::IntToF { isz: if fb == 32 { Sz::Q } else { Sz::L }, fsz: fs, rd, rn: t });
+                    self.emit(MInst::IntToF { isz: if fb == 32 { Sz::Q } else { Sz::L }, fsz: fs, rd: dst, rn: t });
+                }
+                if half {
+                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: dst });
                 }
             }
             UnaryOp::FToSSat | UnaryOp::FToUSat => {
                 let signed = op == UnaryOp::FToSSat;
-                let fs = fsz(aty);
+                let (rn, fs) = if aty == Type::F16 { (self.promote_f16(rn), FSz::S) } else { (rn, fsz(aty)) };
                 if bits >= 32 {
                     self.emit(MInst::FToInt { signed, isz: sz, fsz: fs, rd, rn });
                 } else {
@@ -936,8 +985,19 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            UnaryOp::FPromote => self.emit(MInst::VUn { op: sse::CVTSS2SD, rd, rn }),
-            UnaryOp::FDemote => self.emit(MInst::VUn { op: sse::CVTSD2SS, rd, rn }),
+            UnaryOp::FPromote => match (aty, ty) {
+                (Type::F16, Type::F32) => self.emit(MInst::F16Cvt { kind: F16CvtKind::HToS, rd, rn }),
+                (Type::F16, Type::F64) => {
+                    let s = self.promote_f16(rn);
+                    self.emit(MInst::VUn { op: sse::CVTSS2SD, rd, rn: s });
+                }
+                _ => self.emit(MInst::VUn { op: sse::CVTSS2SD, rd, rn }),
+            },
+            UnaryOp::FDemote => match (aty, ty) {
+                (Type::F32, Type::F16) => self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn }),
+                (Type::F64, Type::F16) => self.emit(MInst::F16Cvt { kind: F16CvtKind::DToH, rd, rn }),
+                _ => self.emit(MInst::VUn { op: sse::CVTSD2SS, rd, rn }),
+            },
             UnaryOp::Bitcast => {
                 if ty.is_float() {
                     self.emit(MInst::GprToXmm { sz: Sz::from_bits(ty.bits()), rd, rn });
@@ -1390,20 +1450,42 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::Cmov { sz, cc, rd, rn, rm });
             }
             BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv => {
-                let s = ty == Type::F32;
-                let o = match op {
-                    BinaryOp::Fadd => if s { sse::ADDSS } else { sse::ADDSD },
-                    BinaryOp::Fsub => if s { sse::SUBSS } else { sse::SUBSD },
-                    BinaryOp::Fmul => if s { sse::MULSS } else { sse::MULSD },
-                    _ => if s { sse::DIVSS } else { sse::DIVSD },
-                };
-                // Not commutative, add and multiply included: of two NaN
-                // operands the result is the first (the destination), and
-                // its sign and payload are observable.
-                self.emit(MInst::VAlu { op: o, comm: false, rd, rn, rm });
+                if ty == Type::F16 {
+                    let a = self.promote_f16(rn);
+                    let b = self.promote_f16(rm);
+                    let t = self.new_float();
+                    let o = match op {
+                        BinaryOp::Fadd => sse::ADDSS,
+                        BinaryOp::Fsub => sse::SUBSS,
+                        BinaryOp::Fmul => sse::MULSS,
+                        _ => sse::DIVSS,
+                    };
+                    self.emit(MInst::VAlu { op: o, comm: false, rd: t, rn: a, rm: b });
+                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                } else {
+                    let s = ty == Type::F32;
+                    let o = match op {
+                        BinaryOp::Fadd => if s { sse::ADDSS } else { sse::ADDSD },
+                        BinaryOp::Fsub => if s { sse::SUBSS } else { sse::SUBSD },
+                        BinaryOp::Fmul => if s { sse::MULSS } else { sse::MULSD },
+                        _ => if s { sse::DIVSS } else { sse::DIVSD },
+                    };
+                    // Not commutative, add and multiply included: of two NaN
+                    // operands the result is the first (the destination), and
+                    // its sign and payload are observable.
+                    self.emit(MInst::VAlu { op: o, comm: false, rd, rn, rm });
+                }
             }
             BinaryOp::Fmin | BinaryOp::Fmax => {
-                self.emit(MInst::FMinMax { max: op == BinaryOp::Fmax, sz: fsz(ty), rd, rn, rm });
+                if ty == Type::F16 {
+                    let a = self.promote_f16(rn);
+                    let b = self.promote_f16(rm);
+                    let t = self.new_float();
+                    self.emit(MInst::FMinMax { max: op == BinaryOp::Fmax, sz: FSz::S, rd: t, rn: a, rm: b });
+                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                } else {
+                    self.emit(MInst::FMinMax { max: op == BinaryOp::Fmax, sz: fsz(ty), rd, rn, rm });
+                }
             }
             BinaryOp::Fcopysign => self.emit(MInst::FCopysign { sz: fsz(ty), rd, rn, rm }),
         }

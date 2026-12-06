@@ -23,8 +23,8 @@ fn reg_type(reg: Reg) -> Type {
         (RegKind::Integer, 3..=4) => Type::I32,
         (RegKind::Integer, 5..=8) => Type::I64,
         (RegKind::Integer, 9..=16) => Type::I128,
-        (RegKind::Float, 2) => Type::F16,
-        (RegKind::Float, 4) => Type::F32,
+        (RegKind::Float, 2) | (RegKind::Vector { .. }, 2) => Type::F16,
+        (RegKind::Float, 4) | (RegKind::Vector { .. }, 4) => Type::F32,
         // Short vector members use the same FP-register carriers as a
         // standalone SIMD argument. No floating-point conversion takes place.
         (RegKind::Float, 8) | (RegKind::Vector { .. }, 8) => Type::F64,
