@@ -1,9 +1,10 @@
 #!/bin/sh
 # Packs one release archive: forge-$TAG-$TARGET.tar.gz with
-#   bin/forge
-#   backend/librustc_codegen_forge.{dylib,so}                       (primary stable 1.100.1 when STABLE_PLUGIN_DIR is set)
-#   backend/<extra-toolchain>/librustc_codegen_forge.{dylib,so}     (each TOOLCHAIN=DIR entry in EXTRA_PLUGINS)
-#   backend/<nightly-toolchain>/librustc_codegen_forge.{dylib,so}   (nightly, when STABLE_PLUGIN_DIR is set)
+#   bin/forge (bin/forge.exe on Windows)
+#   backend/<plugin>                       (primary stable 1.100.1 when STABLE_PLUGIN_DIR is set)
+#   backend/<extra-toolchain>/<plugin>     (each TOOLCHAIN=DIR entry in EXTRA_PLUGINS)
+#   backend/<nightly-toolchain>/<plugin>   (nightly, when STABLE_PLUGIN_DIR is set)
+#   where <plugin> is librustc_codegen_forge.{dylib,so} or rustc_codegen_forge.dll
 #   manifest.json    (version, channel, git sha, rustc toolchain(s), target)
 #   README.md, LICENSE* (when present)
 #
@@ -22,15 +23,17 @@ STABLE_TOOLCHAIN=${STABLE_TOOLCHAIN:-1.100.1}
 EXTRA_PLUGINS=${EXTRA_PLUGINS:-}
 OUT_DIR=${OUT_DIR:-$ROOT/dist}
 GIT_SHA=${GIT_SHA:-$(git -C "$ROOT" rev-parse HEAD)}
+EXE=
 case "$TARGET" in
     *-apple-darwin) PLUGIN=librustc_codegen_forge.dylib ;;
     *-linux-*) PLUGIN=librustc_codegen_forge.so ;;
+    *-windows-msvc) PLUGIN=rustc_codegen_forge.dll; EXE=.exe ;;
     *) echo "package.sh: unsupported target $TARGET" >&2; exit 1 ;;
 esac
 NIGHTLY_TOOLCHAIN=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")
 NAME="forge-$TAG-$TARGET"
 
-for f in "$TARGET_DIR/forge" "$TARGET_DIR/$PLUGIN"; do
+for f in "$TARGET_DIR/forge$EXE" "$TARGET_DIR/$PLUGIN"; do
     [ -f "$f" ] || { echo "package.sh: missing $f (build with --release first)" >&2; exit 1; }
 done
 if [ -n "$STABLE_PLUGIN_DIR" ]; then
@@ -68,8 +71,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 mkdir -p "$STAGE/bin" "$STAGE/backend"
-cp "$TARGET_DIR/forge" "$STAGE/bin/forge"
-chmod 755 "$STAGE/bin/forge"
+cp "$TARGET_DIR/forge$EXE" "$STAGE/bin/forge$EXE"
+chmod 755 "$STAGE/bin/forge$EXE"
 if [ -n "$STABLE_PLUGIN_DIR" ]; then
     cp "$STABLE_PLUGIN_DIR/$PLUGIN" "$STAGE/backend/$PLUGIN"
     chmod 644 "$STAGE/backend/$PLUGIN"

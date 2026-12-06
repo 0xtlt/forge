@@ -46,6 +46,14 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             self_host: true
+          # The Stage 2 PGO scripts are not ported to Windows yet: the LLVM
+          # fallback builds this one.
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        # package.sh and the smoke test are POSIX shell (Git Bash on Windows).
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
@@ -128,46 +136,54 @@ jobs:
             find smoke -name '*.fprof'
             exit 1
           fi
+          # The plugin's file name, the smoke binary's suffix, and how it panics:
+          # Forge does not unwind on x86_64-pc-windows-msvc yet, so there the
+          # smoke program is built with panic=abort and does not catch.
+          exe=""
+          panic=unwind
           case "${{ matrix.target }}" in
-            *-apple-darwin) ext=dylib ;;
-            *-linux-*) ext=so ;;
+            *-apple-darwin) plugin_file=librustc_codegen_forge.dylib ;;
+            *-linux-*) plugin_file=librustc_codegen_forge.so ;;
+            *-windows-msvc) plugin_file=rustc_codegen_forge.dll; exe=.exe; panic=abort ;;
             *) echo "::error::Unsupported target ${{ matrix.target }}"; exit 1 ;;
           esac
           smoke/bin/forge --forge-version
-          test -f "smoke/backend/librustc_codegen_forge.$ext"
-          test -f "smoke/backend/1.99.1/librustc_codegen_forge.$ext"
-          test -f "smoke/backend/$FORGE_TOOLCHAIN/librustc_codegen_forge.$ext"
+          test -f "smoke/backend/$plugin_file"
+          test -f "smoke/backend/1.99.1/$plugin_file"
+          test -f "smoke/backend/$FORGE_TOOLCHAIN/$plugin_file"
           # Exercise the packaged bin/forge and primary/nightly/1.99.1 plugins end-to-end.
           FORGE_HOME=$(mktemp -d)
           export FORGE_HOME
           export FORGE_STORE="$FORGE_HOME/store"
           trap 'rm -rf "$FORGE_HOME" smoke' EXIT
           smoke/bin/forge setup \
-            --backend "smoke/backend/librustc_codegen_forge.$ext" \
-            --backend "smoke/backend/1.99.1/librustc_codegen_forge.$ext" \
-            --backend "smoke/backend/$FORGE_TOOLCHAIN/librustc_codegen_forge.$ext"
+            --backend "smoke/backend/$plugin_file" \
+            --backend "smoke/backend/1.99.1/$plugin_file" \
+            --backend "smoke/backend/$FORGE_TOOLCHAIN/$plugin_file"
           (cd "$FORGE_HOME" && PATH="$FORGE_HOME/bin:$PATH" "$FORGE_HOME/bin/forge" doctor)
           smoke_rs="$FORGE_HOME/smoke.rs"
           cat > "$smoke_rs" <<'RS'
           fn main() {
-              std::panic::set_hook(Box::new(|_| {}));
-              let ok = std::panic::catch_unwind(|| panic!("ok")).is_err();
-              assert!(ok);
+              if cfg!(panic = "unwind") {
+                  std::panic::set_hook(Box::new(|_| {}));
+                  let ok = std::panic::catch_unwind(|| panic!("ok")).is_err();
+                  assert!(ok);
+              }
               println!("release-tarball-smoke-ok");
           }
           RS
           for pair in \
-            "1.100.1:smoke/backend/librustc_codegen_forge.$ext" \
-            "1.99.1:smoke/backend/1.99.1/librustc_codegen_forge.$ext" \
-            "$FORGE_TOOLCHAIN:smoke/backend/$FORGE_TOOLCHAIN/librustc_codegen_forge.$ext"
+            "1.100.1:smoke/backend/$plugin_file" \
+            "1.99.1:smoke/backend/1.99.1/$plugin_file" \
+            "$FORGE_TOOLCHAIN:smoke/backend/$FORGE_TOOLCHAIN/$plugin_file"
           do
             tc=${pair%%:*}
             plugin=${pair#*:}
-            out_bin="$FORGE_HOME/smoke-$tc"
+            out_bin="$FORGE_HOME/smoke-$tc$exe"
             if [ "$tc" = "$FORGE_TOOLCHAIN" ]; then
-              rustc "+$tc" --edition=2021 -O -C panic=unwind -Zcodegen-backend="$plugin" "$smoke_rs" -o "$out_bin"
+              rustc "+$tc" --edition=2021 -O -C panic=$panic -Zcodegen-backend="$plugin" "$smoke_rs" -o "$out_bin"
             else
-              RUSTC_BOOTSTRAP=1 rustc "+$tc" --edition=2021 -O -C panic=unwind -Zcodegen-backend="$plugin" "$smoke_rs" -o "$out_bin"
+              RUSTC_BOOTSTRAP=1 rustc "+$tc" --edition=2021 -O -C panic=$panic -Zcodegen-backend="$plugin" "$smoke_rs" -o "$out_bin"
             fi
             test "$("$out_bin")" = "release-tarball-smoke-ok"
           done
