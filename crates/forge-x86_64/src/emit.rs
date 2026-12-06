@@ -339,7 +339,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     let (num_insts, call_sites) = r?;
     let unwind = if lc.win64 {
         if frame.needs_frame {
-            UnwindInfo::WindowsX64 { record: ec.seh_record.clone(), code_len: ec.code.len() as u32 }
+            UnwindInfo::WindowsX64 { record: ec.seh_record.clone(), code_len: ec.code.len() as u32, ranges: Vec::new() }
         } else {
             UnwindInfo::None
         }
