@@ -1066,6 +1066,87 @@ block6: cold
 }
 
 #[test]
+fn a_catch_inside_a_handler_may_continue_where_the_handler_does() {
+    // Nested `catch_unwind`s, inlined: the inner handler continues in the
+    // parent code that the outer handler continues in. It returns to the
+    // outer handler, which returns to the parent in turn.
+    let m = module(
+        "func @f(i64) -> i64 export {
+block0(a: i64):
+  call @drop(a)
+  invoke block1(a), catch block2
+block1(r: i64):
+  return r
+block2: cold
+  e = landingpad
+  k = iconst.i64 98
+  b = isub a, k
+  call @side(b)
+  invoke block1(b), catch block3
+block3: cold
+  e2 = landingpad
+  ten = iconst.i64 10
+  call @catch_fn(a, e2)
+  invoke block1(ten), catch block4
+block4: cold
+  t = landingpad
+  call @cannot_unwind()
+  trap 1
+}",
+    );
+    let f = func(&m, "f");
+    let eh = analyze(f, &m.decls).unwrap().unwrap();
+    let (outer, inner) = (block(f, 2), block(f, 3));
+    assert_eq!(colors_of(f, &eh), [Some(Color::Parent), Some(Color::Parent), Some(Color::Catch(Block::new(2))), Some(Color::Catch(Block::new(3))), Some(Color::Catch(Block::new(4)))]);
+    assert_eq!(eh.pad(inner).unwrap().region, Color::Catch(outer));
+    let (o, runs) = outline_alike(&m, "f", &[0, 98, 99]);
+    assert_eq!(runs, ["0: drop 0 -> Ok([i64:0])", "98: drop 98 -> Ok([i64:98])", "99: drop 99, side 1, catch_fn 99 7 -> Ok([i64:10])"]);
+    let at = |pad: Block| o.funclets.iter().position(|fl| matches!(fl.kind, FuncletKind::Catch { pad: p, .. } if p == pad)).unwrap();
+    assert_eq!(o.funclets[at(inner)].returns_to.unwrap().0, at(outer));
+    assert_eq!(o.funclets[at(outer)].returns_to.unwrap().0, 0);
+
+    // Three levels: the innermost handler continues in the outermost one,
+    // whose code it is not copied into.
+    let m = module(
+        "func @h(i64) -> i64 export {
+block0(a: i64):
+  call @drop(a)
+  invoke block1(a), catch block2
+block1(r: i64):
+  return r
+block2: cold
+  e = landingpad
+  k = iconst.i64 98
+  b = isub a, k
+  call @side(b)
+  invoke block5(b), catch block3
+block3: cold
+  e2 = landingpad
+  call @side(b)
+  invoke block5(b), catch block4
+block4: cold
+  e3 = landingpad
+  ten = iconst.i64 10
+  call @catch_fn(a, e3)
+  invoke block5(ten), catch block6
+block5(x: i64): cold
+  y = iadd x, x
+  jump block1(y)
+block6: cold
+  t = landingpad
+  call @cannot_unwind()
+  trap 1
+}",
+    );
+    let mut f = func(&m, "h").clone();
+    assert!(!split_colors(&mut f, &m.decls).unwrap());
+    let eh = analyze(&f, &m.decls).unwrap().unwrap();
+    assert_eq!(colors_of(&f, &eh)[5], Some(Color::Catch(Block::new(2))));
+    let (_, runs) = outline_alike(&m, "h", &[0, 99]);
+    assert_eq!(runs, ["0: drop 0 -> Ok([i64:0])", "99: drop 99, side 1, side 1, catch_fn 99 7 -> Ok([i64:20])"]);
+}
+
+#[test]
 fn outlined_cleanups_drop_their_invokes() {
     let m = module(
         "func @f(i64) export {
