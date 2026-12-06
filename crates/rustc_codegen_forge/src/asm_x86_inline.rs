@@ -44,10 +44,10 @@ fn assemble(triple: &str, text: &str) -> Result<Arc<Assembled>, &'static str> {
     r
 }
 
-struct TempDir(std::path::PathBuf);
+pub(crate) struct TempDir(std::path::PathBuf);
 
 impl TempDir {
-    fn new() -> Result<Self, &'static str> {
+    pub(crate) fn new() -> Result<Self, &'static str> {
         use std::collections::hash_map::RandomState;
         use std::hash::{BuildHasher, Hasher};
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,6 +74,11 @@ impl TempDir {
             }
         }
         Err("cannot create temporary directory for inline assembly")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
     }
 }
 
@@ -138,15 +143,44 @@ fn extract(obj: &[u8]) -> Result<Assembled, &'static str> {
 
 /// Lowercase statements of a template, comments removed.
 fn statements(body: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in body.to_ascii_lowercase().lines() {
-        let mut line = line.to_string();
-        while let Some(a) = line.find("/*") {
-            let end = line[a..].find("*/").map_or(line.len(), |e| a + e + 2);
-            line.replace_range(a..end, " ");
+    let lower = body.to_ascii_lowercase();
+    let mut stripped = String::with_capacity(lower.len());
+    let mut rest = lower.as_str();
+    while !rest.is_empty() {
+        if rest.starts_with('"') || rest.starts_with('\'') {
+            let quote = rest.as_bytes()[0] as char;
+            stripped.push(quote);
+            rest = &rest[1..];
+            let mut escaped = false;
+            while let Some(c) = rest.chars().next() {
+                stripped.push(c);
+                rest = &rest[c.len_utf8()..];
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == quote || c == '\n' {
+                    break;
+                }
+            }
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            let (comment, next) = match after.find("*/") {
+                Some(e) => (&after[..e], &after[e + 2..]),
+                None => (after, ""),
+            };
+            stripped.push(if comment.contains('\n') { '\n' } else { ' ' });
+            rest = next;
+        } else if rest.starts_with("//") || rest.starts_with('#') {
+            rest = rest.find('\n').map_or("", |e| &rest[e..]);
+        } else {
+            let c = rest.chars().next().unwrap();
+            stripped.push(c);
+            rest = &rest[c.len_utf8()..];
         }
-        let cut = [line.find("//"), line.find('#')].into_iter().flatten().min().unwrap_or(line.len());
-        out.extend(line[..cut].split(';').map(str::trim).filter(|s| !s.is_empty()).map(String::from));
+    }
+    let mut out = Vec::new();
+    for line in stripped.lines() {
+        out.extend(line.split(';').map(str::trim).filter(|s| !s.is_empty()).map(String::from));
     }
     out
 }
@@ -221,8 +255,11 @@ pub(super) fn codegen<'tcx>(
         return Outcome::OutOfLine("it may unwind");
     }
     for (op, o) in ops.iter().zip(operands) {
+        if matches!(op, Op::Reg(r) if r.is_wide_vector()) {
+            return Outcome::OutOfLine("a wide vector operand");
+        }
         let carries = matches!(o, InlineAsmOperand::In { .. } | InlineAsmOperand::InOut { .. } | InlineAsmOperand::Out { place: Some(_), .. });
-        if carries && matches!(op, Op::Reg(r) if r.n == if r.vector { 15 } else { 11 }) {
+        if carries && matches!(op, Op::Reg(r) if r.n == if r.is_vector() { 15 } else { 11 }) {
             return Outcome::OutOfLine("an operand is in r11 or xmm15");
         }
     }
@@ -266,7 +303,7 @@ pub(super) fn codegen<'tcx>(
         if let Some(value) = input {
             let v = codegen_operand(fx, value);
             let Some((carrier, mut v)) = to_carrier(fx, v, r.class()) else { return Outcome::Failed };
-            let ty = if r.vector { carrier } else { Type::I64 };
+            let ty = if r.is_vector() { carrier } else { Type::I64 };
             if ty != carrier {
                 v = fx.bcx.int_cast(v, ty, false);
             }
@@ -277,12 +314,12 @@ pub(super) fn codegen<'tcx>(
         if let Some(place) = output {
             let place = codegen_place(fx, place);
             let Some(carrier) = carrier_of(fx, place.layout(), r.class()) else { return Outcome::Failed };
-            let ty = if r.vector { carrier } else { Type::I64 };
+            let ty = if r.is_vector() { carrier } else { Type::I64 };
             let _ = write!(desc, "_o{}{}", letter(ty), r.n);
             rets.push(ty);
             outs.push(place);
         } else if clobbered {
-            let _ = write!(desc, "_k{}{}", if r.vector { 'x' } else { 'g' }, r.n);
+            let _ = write!(desc, "_k{}{}", if r.is_vector() { 'x' } else { 'g' }, r.n);
         }
     }
     for &k in &referenced {
@@ -330,6 +367,7 @@ mod tests {
             "leaq (%rip), %rax",
             "mov eax, esp",
             "push rax\nmov rax, qword ptr [rsp]",
+            ".p2align 4\n.ascii \"/*\"\nmov rax, qword ptr [rsp + 8]\n.ascii \"*/\"",
         ] {
             assert!(reads_frame(t), "{t}");
         }
@@ -341,6 +379,7 @@ mod tests {
             "rdtsc",
             "pause",
             "add rax, rcx // rsp",
+            "/*\n * mentions rsp, rbp and [rip] across lines\n */\npush rbx\npop rbx",
             "cmp dword ptr [rip + .Lx], 5",
         ] {
             assert!(!reads_frame(t), "{t}");

@@ -202,9 +202,8 @@ fn parse_comparator(s: &str) -> Option<Option<Comparator>> {
     }
     let op = match (op, wildcard) {
         (None, true) | (Some(Op::Exact), true) => Op::Wildcard,
-        (Some(_), true) => return None,
         (None, false) => Op::Caret,
-        (Some(op), false) => op,
+        (Some(op), _) => op,
     };
     Some(Some(Comparator { op, major, minor, patch, pre }))
 }
@@ -484,6 +483,37 @@ mod tests {
     }
 
     #[test]
+    fn explicit_comparators_accept_wildcards() {
+        assert!(m("~1.*", "1.9.0"));
+        assert!(!m("~1.*", "2.0.0"));
+        assert!(m("^1.*", "1.9.0"));
+        assert!(!m("^1.*", "2.0.0"));
+        assert!(m(">1.*", "2.0.0"));
+        assert!(!m(">1.*", "1.9.9"));
+        assert!(m(">= 1.x", "1.0.0"));
+        assert!(!m(">= 1.x", "0.9.9"));
+        assert!(m("<1.*", "0.9.9"));
+        assert!(!m("<1.*", "1.0.0"));
+        assert!(m("<=1.*", "1.9.9"));
+        assert!(!m("<=1.*", "2.0.0"));
+        assert!(m("~1.2.*", "1.2.9"));
+        assert!(!m("~1.2.*", "1.3.0"));
+        assert!(m(">1.2.*", "1.3.0"));
+        assert!(!m(">1.2.*", "1.2.9"));
+        assert!(m(">= 1.2.x", "1.2.0"));
+        assert!(!m(">= 1.2.x", "1.1.9"));
+        assert!(m("<1.2.*", "1.1.9"));
+        assert!(!m("<1.2.*", "1.2.0"));
+        assert!(m("<=1.2.*", "1.2.9"));
+        assert!(!m("<=1.2.*", "1.3.0"));
+        // Wildcards do not opt in to pre-releases, just like partial comparators.
+        assert!(!m(">=1.x", "1.0.0-alpha"));
+        for bad in ["~1.*.3", ">=1.2.x.4"] {
+            assert!(VersionReq::parse(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
     fn compound_and_alternative_ranges() {
         assert!(m(">= 1.2.3, < 1.3", "1.2.5"));
         assert!(!m(">= 1.2.3, < 1.3", "1.3.0"));
@@ -492,7 +522,6 @@ mod tests {
         assert!(m("^0.8.1 || >= 0.9.2", "0.8.4"));
         assert!(m("^0.8.1 || >= 0.9.2", "1.0.0"));
         assert!(!m("^0.8.1 || >= 0.9.2", "0.9.0"));
-        assert!(VersionReq::parse(">= 1.2.x").is_none());
         assert!(VersionReq::parse("bogus").is_none());
         assert!(VersionReq::parse("1.2.3.4").is_none());
     }

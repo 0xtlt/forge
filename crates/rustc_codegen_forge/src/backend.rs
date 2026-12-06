@@ -43,6 +43,7 @@ mod stub {
         pub inline_policy: InlinePolicy,
         pub system_alloc: Option<SystemAlloc>,
         pub tls: TlsOptions,
+        pub static_reloc: bool,
     }
 
     #[derive(Copy, Clone, Debug, Default)]

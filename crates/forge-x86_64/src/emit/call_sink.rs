@@ -116,6 +116,9 @@ pub(super) fn sink(lc: &mut LowerCtx, forward: &[u32]) -> u32 {
     if sunk.is_empty() {
         return 0;
     }
+    for &li in &sunk {
+        lc.mblocks[li as usize].sunk = true;
+    }
     seq.extend_from_slice(&sunk);
     seq.extend_from_slice(&skipped);
     debug_assert_eq!(seq.len(), lc.emit_seq.len());

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub use forge_codegen as codegen;
 pub use forge_codegen::{CodegenError, CompiledFunction, TargetIsa, TlsModel, TlsOptions, Triple};
 pub use forge_ir as ir;
+pub use forge_object::neutralize_unlinked_elf_addrsig;
 pub use forge_opt::{InlinePolicy, OptLevel};
 
 #[derive(Clone, Debug)]
@@ -42,6 +43,9 @@ pub struct CompileOptions {
     pub inline_policy: InlinePolicy,
     /// ELF thread-local models the output allows (the default, general dynamic, is always valid).
     pub tls: TlsOptions,
+    /// Static relocation model (`-Crelocation-model=static`): relocated
+    /// read-only data on ELF can live in `.rodata` instead of `.data.rel.ro`.
+    pub static_reloc: bool,
 }
 
 /// Allocator entry points that end in the C allocator the way Rust's
@@ -72,6 +76,7 @@ impl Default for CompileOptions {
             inline_policy: InlinePolicy::Default,
             system_alloc: None,
             tls: TlsOptions::default(),
+            static_reloc: false,
         }
     }
 }
@@ -234,7 +239,11 @@ pub fn compile_module_hooked(
     let started = phase_start();
     let (funcs, mut stats) = compile_functions(&*isa, &module, opts.threads)?;
     lap("codegen");
-    let object_opts = forge_object::ObjectOptions { unwind_info: true, fold_identical: opts.opt_level != OptLevel::O0 };
+    let object_opts = forge_object::ObjectOptions {
+        unwind_info: true,
+        fold_identical: opts.opt_level != OptLevel::O0,
+        static_reloc: opts.static_reloc,
+    };
     let obj = forge_object::write_object(isa.triple(), &module.decls, &funcs, &object_opts)
         .map_err(|e| Error(e.to_string()))?;
     add_phase_time(&CODEGEN_NANOS, started);
@@ -321,7 +330,7 @@ pub fn stub_object(isa: &dyn TargetIsa, marker: &str) -> Result<Vec<u8>, Error> 
     stub.decls.ptr_32 = isa.pointer_bytes() == 4;
     let id = stub.decls.declare_data(marker, ir::Linkage::Export, ir::DataKind::ReadOnly);
     stub.decls.define_data(id, 1, vec![0], Vec::new());
-    let object_opts = forge_object::ObjectOptions { unwind_info: true, fold_identical: false };
+    let object_opts = forge_object::ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() };
     forge_object::write_object(isa.triple(), &stub.decls, &[], &object_opts).map_err(|e| Error(e.to_string()))
 }
 
@@ -418,7 +427,7 @@ pub fn optimize_module(module: &mut ir::Module, level: OptLevel) {
 
 /// Writes the object file for already compiled functions.
 pub fn codegen_object(isa: &dyn TargetIsa, module: &ir::Module, funcs: &[(ir::FuncId, CompiledFunction)]) -> Vec<u8> {
-    forge_object::write_object(isa.triple(), &module.decls, funcs, &forge_object::ObjectOptions { unwind_info: true, fold_identical: false })
+    forge_object::write_object(isa.triple(), &module.decls, funcs, &forge_object::ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() })
         .expect("object writing failed")
 }
 
@@ -568,6 +577,7 @@ block7:
                     private_statics: Vec::new(),
                     inline_policy: Default::default(),
                     tls: Default::default(),
+                    static_reloc: false,
                 };
                 let object = compile_module(module, &opts).unwrap_or_else(|e| panic!("{triple} {opt_level:?}: {e}"));
                 assert!(!object.is_empty());

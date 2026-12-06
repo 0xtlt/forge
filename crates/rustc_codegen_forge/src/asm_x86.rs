@@ -14,53 +14,108 @@ const GPR8: [&str; 8] = ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil"];
 // Caller saved first; RSP and RBP are the frame's, R11 and XMM15 the x86-64 backend's scratch.
 const POOL: [u32; 13] = [10, 8, 9, 1, 6, 7, 0, 2, 3, 12, 13, 14, 15];
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VecWidth {
+    Xmm,
+    Ymm,
+    Zmm,
+}
+impl VecWidth {
+    fn bytes(self) -> usize {
+        match self {
+            Self::Xmm => 16,
+            Self::Ymm => 32,
+            Self::Zmm => 64,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegKind {
+    Gpr { byte: bool },
+    Vec(VecWidth),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Reg {
-    vector: bool,
+    kind: RegKind,
     n: u32,
-    byte: bool,
 }
 impl Reg {
+    fn is_vector(self) -> bool {
+        matches!(self.kind, RegKind::Vec(_))
+    }
+    /// True for YMM/ZMM registers and upper AVX-512 registers (`16..31`).
+    fn is_wide_vector(self) -> bool {
+        matches!(self.kind, RegKind::Vec(VecWidth::Ymm | VecWidth::Zmm))
+            || (self.is_vector() && self.n >= 16)
+    }
+    /// Vector load/store width used by the out-of-line wrapper.
+    /// Upper registers `16..31` use 512-bit `vmovdqu64` (AVX-512F baseline, no AVX-512VL needed).
+    fn transfer_width(self) -> Option<VecWidth> {
+        match self.kind {
+            RegKind::Gpr { .. } => None,
+            RegKind::Vec(_) if self.n >= 16 => Some(VecWidth::Zmm),
+            RegKind::Vec(w) => Some(w),
+        }
+    }
+    fn transfer_bytes(self) -> usize {
+        self.transfer_width().map_or(8, VecWidth::bytes)
+    }
+    fn slot_bytes(self) -> usize {
+        self.transfer_width().map_or(16, VecWidth::bytes)
+    }
     fn class(self) -> Class {
-        if self.vector { Class::Vreg } else { Class::Gpr }
+        if self.is_vector() { Class::Vreg } else { Class::Gpr }
     }
     fn name(self, modifier: Option<char>) -> Option<String> {
-        if self.vector {
-            return matches!(modifier, None | Some('x')).then(|| format!("xmm{}", self.n));
+        match self.kind {
+            RegKind::Vec(width) => {
+                let prefix = match modifier {
+                    None => match width {
+                        VecWidth::Xmm => "xmm",
+                        VecWidth::Ymm => "ymm",
+                        VecWidth::Zmm => "zmm",
+                    },
+                    Some('x') => "xmm",
+                    Some('y') => "ymm",
+                    Some('z') => "zmm",
+                    _ => return None,
+                };
+                Some(format!("{prefix}{}", self.n))
+            }
+            RegKind::Gpr { byte } => {
+                let n = self.n as usize;
+                Some(
+                    match modifier.unwrap_or(if byte { 'l' } else { 'r' }) {
+                        'r' => GPRS[n].into(),
+                        'e' if n < 8 => GPR32[n].into(),
+                        'e' => format!("r{n}d"),
+                        'x' if n < 8 => GPR16[n].into(),
+                        'x' => format!("r{n}w"),
+                        'l' if n < 8 => GPR8[n].into(),
+                        'l' => format!("r{n}b"),
+                        'h' if n < 4 => ["ah", "ch", "dh", "bh"][n].into(),
+                        _ => return None,
+                    },
+                )
+            }
         }
-        let n = self.n as usize;
-        Some(
-            match modifier.unwrap_or(if self.byte { 'l' } else { 'r' }) {
-                'r' => GPRS[n].into(),
-                'e' if n < 8 => GPR32[n].into(),
-                'e' => format!("r{n}d"),
-                'x' if n < 8 => GPR16[n].into(),
-                'x' => format!("r{n}w"),
-                'l' if n < 8 => GPR8[n].into(),
-                'l' => format!("r{n}b"),
-                'h' if n < 4 => ["ah", "ch", "dh", "bh"][n].into(),
-                _ => return None,
-            },
-        )
     }
 }
 fn explicit(name: &str) -> Option<Reg> {
-    if let Some(n) = name
-        .strip_prefix("xmm")
-        .and_then(|s| s.parse::<u32>().ok())
-        .filter(|n| *n < 16)
-    {
-        return Some(Reg {
-            vector: true,
-            n,
-            byte: false,
-        });
+    for (prefix, width) in [("xmm", VecWidth::Xmm), ("ymm", VecWidth::Ymm), ("zmm", VecWidth::Zmm)] {
+        if let Some(n) = name.strip_prefix(prefix).and_then(|s| parse_reg_index(s, 32)) {
+            return Some(Reg {
+                kind: RegKind::Vec(width),
+                n,
+            });
+        }
     }
     for n in 0..16 {
         let r = Reg {
-            vector: false,
+            kind: RegKind::Gpr { byte: false },
             n,
-            byte: false,
         };
         if ['r', 'e', 'x', 'l']
             .iter()
@@ -77,37 +132,34 @@ fn parse_reg_index(s: &str, limit: u32) -> Option<u32> {
         .flatten()
         .filter(|&n| n < limit)
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Clobber {
+    /// Tracked in `ops` (and `used` masks): GPR `0..15` or XMM `0..15`.
+    Tracked(Reg),
+    /// Upper vector register `16..31`: volatile on SysV & Win64 (not tracked in `ops`),
+    /// but still occupies bit `n` in the vector `used` masks during allocation.
+    UpperVec(u32),
+    /// Volatile register not tracked by Forge's x86-64 allocator (`st(0..7)`, `mm0..7`, `k0..7`, `tmm0..7`).
+    Ignored,
+}
 /// Resolve an explicit register name for a clobber (`Out { place: None }`).
-/// Returns `Some(Some(reg))` when it aliases a tracked GPR or XMM register,
-/// `Some(None)` for volatile registers outside the tracked set on both SysV
-/// and Win64, and `None` for unsupported registers.
-fn explicit_clobber(name: &str) -> Option<Option<Reg>> {
+/// Wide vector clobbers on `0..15` (including from `clobber_abi`) alias `xmm0..15`
+/// without forcing AVX/AVX-512 save/restore or `vzeroupper`.
+fn explicit_clobber(name: &str) -> Option<Clobber> {
     if let Some(r) = explicit(name) {
-        return Some(Some(r));
-    }
-    if let Some(n) = name
-        .strip_prefix("ymm")
-        .or_else(|| name.strip_prefix("zmm"))
-        .and_then(|s| parse_reg_index(s, 32))
-    {
-        return Some((n < 16).then_some(Reg {
-            vector: true,
-            n,
-            byte: false,
-        }));
-    }
-    if name
-        .strip_prefix("xmm")
-        .and_then(|s| parse_reg_index(s, 32))
-        .is_some_and(|n| n >= 16)
-    {
-        return Some(None);
+        return Some(match r.kind {
+            RegKind::Vec(_) if r.n < 16 => Clobber::Tracked(Reg {
+                kind: RegKind::Vec(VecWidth::Xmm),
+                n: r.n,
+            }),
+            RegKind::Vec(_) => Clobber::UpperVec(r.n),
+            RegKind::Gpr { .. } => Clobber::Tracked(r),
+        });
     }
     if let Some(n) = ["ah", "ch", "dh", "bh"].iter().position(|&r| r == name) {
-        return Some(Some(Reg {
-            vector: false,
+        return Some(Clobber::Tracked(Reg {
+            kind: RegKind::Gpr { byte: false },
             n: n as u32,
-            byte: false,
         }));
     }
     if name
@@ -116,13 +168,13 @@ fn explicit_clobber(name: &str) -> Option<Option<Reg>> {
         .and_then(|s| parse_reg_index(s, 8))
         .is_some()
     {
-        return Some(None);
+        return Some(Clobber::Ignored);
     }
     if ["mm", "k", "tmm"]
         .iter()
         .any(|p| name.strip_prefix(p).and_then(|s| parse_reg_index(s, 8)).is_some())
     {
-        return Some(None);
+        return Some(Clobber::Ignored);
     }
     None
 }
@@ -135,20 +187,22 @@ enum Op {
 #[derive(Clone, Copy)]
 struct Pending {
     idx: usize,
-    vector: bool,
-    byte: bool,
+    kind: RegKind,
     abcd: bool,
     early: bool,
     late: bool,
 }
-fn mark_used(reg: Reg, early: bool, late: bool, early_used: &mut [u32; 2], late_used: &mut [u32; 2]) {
-    let bit = 1 << reg.n;
+fn mark_used_idx(vector: bool, n: u32, early: bool, late: bool, early_used: &mut [u32; 2], late_used: &mut [u32; 2]) {
+    let bit = 1u32 << n;
     if early {
-        early_used[reg.vector as usize] |= bit;
+        early_used[vector as usize] |= bit;
     }
     if late {
-        late_used[reg.vector as usize] |= bit;
+        late_used[vector as usize] |= bit;
     }
+}
+fn mark_used(reg: Reg, early: bool, late: bool, early_used: &mut [u32; 2], late_used: &mut [u32; 2]) {
+    mark_used_idx(reg.is_vector(), reg.n, early, late, early_used, late_used);
 }
 fn allocate_pending(
     ops: &mut [Op],
@@ -156,56 +210,87 @@ fn allocate_pending(
     mut early_used: [u32; 2],
     mut late_used: [u32; 2],
 ) -> bool {
-    // Allocate operands live across both phases (and narrower classes) first so
-    // single-phase inputs/lateouts can reuse non-overlapping registers.
-    pending.sort_by_key(|p| (!(p.early && p.late), !p.abcd));
+    // Allocate narrower classes first (so 16-register ymm_reg/xmm_reg operands don't starve
+    // behind 32-register zmm_reg operands), then operands live across both phases.
+    pending.sort_by_key(|p| (p.kind == RegKind::Vec(VecWidth::Zmm), !(p.early && p.late), !p.abcd));
     for p in pending {
-        let pool: Vec<_> = if p.vector {
-            (0..15).collect()
-        } else {
-            POOL.into_iter().filter(|n| !p.abcd || *n < 4).collect()
+        let pool: Vec<u32> = match p.kind {
+            RegKind::Vec(VecWidth::Zmm) => (0..32).collect(),
+            RegKind::Vec(VecWidth::Ymm) => (0..16).collect(),
+            RegKind::Vec(VecWidth::Xmm) => (0..15).collect(),
+            RegKind::Gpr { .. } => POOL.into_iter().filter(|n| !p.abcd || *n < 4).collect(),
         };
-        let v = p.vector as usize;
+        let v = matches!(p.kind, RegKind::Vec(_)) as usize;
         let conflict = (if p.early { early_used[v] } else { 0 })
             | (if p.late { late_used[v] } else { 0 });
         let both = early_used[v] | late_used[v];
         let Some(n) = pool
             .iter()
             .copied()
-            .find(|n| both & (1 << n) == 0)
-            .or_else(|| pool.into_iter().find(|n| conflict & (1 << n) == 0))
+            .find(|n| both & (1u32 << n) == 0)
+            .or_else(|| pool.into_iter().find(|n| conflict & (1u32 << n) == 0))
         else {
             return false;
         };
-        let reg = Reg {
-            vector: p.vector,
-            n,
-            byte: p.byte,
-        };
+        let reg = Reg { kind: p.kind, n };
         mark_used(reg, p.early, p.late, &mut early_used, &mut late_used);
         ops[p.idx] = Op::Reg(reg);
     }
     true
 }
 
+/// Byte offsets of each operand's slot in the wrapper's buffer, plus total buffer size.
+/// Operands that are neither inputs nor outputs (clobbers, consts, syms) take 0 bytes.
+/// The wrapper uses unaligned moves (`movdqu`/`vmovdqu`/`vmovdqu64`), so 16-byte buffer
+/// alignment is sufficient and avoids over-aligned frame realignment in callers.
+fn buffer_layout(ops: &[Op], inputs: &[bool], outputs: &[bool]) -> (Vec<usize>, usize) {
+    let mut offs = vec![0usize; ops.len()];
+    let mut size = 0usize;
+    for (i, op) in ops.iter().enumerate() {
+        let Op::Reg(r) = op else { continue };
+        if !inputs[i] && !outputs[i] {
+            continue;
+        }
+        let slot = r.slot_bytes();
+        size = size.next_multiple_of(slot);
+        offs[i] = size;
+        size += slot;
+    }
+    (offs, size.max(16))
+}
+
 /// Render the wrapper independently of rustc so register preservation and
 /// input/output staging can be tested directly.
 fn wrapper(body: &str, ops: &[Op], inputs: &[bool], outputs: &[bool], att: bool, win64: bool) -> String {
     let buffer = if win64 { "rcx" } else { "rdi" };
+    let (buf_offs, _) = buffer_layout(ops, inputs, outputs);
+    let any_wide_vec = ops.iter().any(|o| matches!(o, Op::Reg(r) if r.is_wide_vector()));
     let preserved: &[u32] = if win64 { &[3, 6, 7, 12, 13, 14, 15] } else { &[3, 12, 13, 14, 15] };
     let saved: Vec<u32> = preserved.iter().copied()
         .filter(|n| {
             ops.iter()
-                .any(|o| matches!(o, Op::Reg(r) if !r.vector && r.n == *n))
+                .any(|o| matches!(o, Op::Reg(r) if !r.is_vector() && r.n == *n))
         })
         .collect();
     // Buffer pointer at -8, callee saves from -16, then output staging.
-    let vectors: Vec<_> = (6..16).filter(|n| win64 && ops.iter().any(|op| matches!(op, Op::Reg(r) if r.vector && r.n == *n))).collect();
+    let vectors: Vec<_> = (6..16)
+        .filter(|n| win64 && ops.iter().any(|op| matches!(op, Op::Reg(r) if r.is_vector() && r.n == *n)))
+        .collect();
     let gp_end = 16 + 8 * saved.len();
     let vec_base = gp_end.next_multiple_of(16);
     let staging = if vectors.is_empty() { gp_end } else { vec_base + 16 * vectors.len() };
+    let mut stage_cursor = staging;
+    let mut stage_offs = vec![0usize; ops.len()];
+    for (i, op) in ops.iter().enumerate() {
+        let Op::Reg(r) = op else { continue };
+        if !outputs[i] {
+            continue;
+        }
+        stage_cursor += r.slot_bytes();
+        stage_offs[i] = stage_cursor;
+    }
     let shadow = if win64 { 32 } else { 0 };
-    let frame = (staging + 16 * ops.len().max(1) + shadow).next_multiple_of(16);
+    let frame = (stage_cursor + shadow).next_multiple_of(16);
     let mut w = if win64 {
         format!("\t.intel_syntax noprefix\n\tpush rbp\n\t.seh_pushreg rbp\n\tmov rbp, rsp\n\tsub rsp, {frame}\n\t.seh_stackalloc {frame}\n")
     } else {
@@ -231,18 +316,23 @@ fn wrapper(body: &str, ops: &[Op], inputs: &[bool], outputs: &[bool], att: bool,
     for last in [false, true] {
         for (i, op) in ops.iter().enumerate() {
             let Op::Reg(r) = op else { continue };
-            if !inputs[i] || (!r.vector && GPRS[r.n as usize] == buffer) != last {
+            if !inputs[i] || (!r.is_vector() && GPRS[r.n as usize] == buffer) != last {
                 continue;
             }
-            if r.vector {
-                let _ = writeln!(w, "\tmovdqu xmm{}, xmmword ptr [{buffer} + {}]", r.n, 16 * i);
-            } else {
-                let _ = writeln!(
-                    w,
-                    "\tmov {}, qword ptr [{buffer} + {}]",
-                    GPRS[r.n as usize],
-                    16 * i
-                );
+            let off = buf_offs[i];
+            match r.transfer_width() {
+                None => {
+                    let _ = writeln!(w, "\tmov {}, qword ptr [{buffer} + {off}]", GPRS[r.n as usize]);
+                }
+                Some(VecWidth::Xmm) => {
+                    let _ = writeln!(w, "\tmovdqu xmm{}, xmmword ptr [{buffer} + {off}]", r.n);
+                }
+                Some(VecWidth::Ymm) => {
+                    let _ = writeln!(w, "\tvmovdqu ymm{}, ymmword ptr [{buffer} + {off}]", r.n);
+                }
+                Some(VecWidth::Zmm) => {
+                    let _ = writeln!(w, "\tvmovdqu64 zmm{}, zmmword ptr [{buffer} + {off}]", r.n);
+                }
             }
         }
     }
@@ -257,11 +347,20 @@ fn wrapper(body: &str, ops: &[Op], inputs: &[bool], outputs: &[bool], att: bool,
         if !outputs[i] {
             continue;
         }
-        let off = staging + 16 * (i + 1);
-        if r.vector {
-            let _ = writeln!(w, "\tmovdqu xmmword ptr [rbp - {off}], xmm{}", r.n);
-        } else {
-            let _ = writeln!(w, "\tmov qword ptr [rbp - {off}], {}", GPRS[r.n as usize]);
+        let off = stage_offs[i];
+        match r.transfer_width() {
+            None => {
+                let _ = writeln!(w, "\tmov qword ptr [rbp - {off}], {}", GPRS[r.n as usize]);
+            }
+            Some(VecWidth::Xmm) => {
+                let _ = writeln!(w, "\tmovdqu xmmword ptr [rbp - {off}], xmm{}", r.n);
+            }
+            Some(VecWidth::Ymm) => {
+                let _ = writeln!(w, "\tvmovdqu ymmword ptr [rbp - {off}], ymm{}", r.n);
+            }
+            Some(VecWidth::Zmm) => {
+                let _ = writeln!(w, "\tvmovdqu64 zmmword ptr [rbp - {off}], zmm{}", r.n);
+            }
         }
     }
     if outputs.iter().any(|o| *o) {
@@ -271,16 +370,21 @@ fn wrapper(body: &str, ops: &[Op], inputs: &[bool], outputs: &[bool], att: bool,
             if !outputs[i] {
                 continue;
             }
-            let off = staging + 16 * (i + 1);
-            for part in 0..if r.vector { 2 } else { 1 } {
+            let off = stage_offs[i];
+            let buf_off = buf_offs[i];
+            for part in 0..(r.transfer_bytes() / 8) {
                 let _ = writeln!(
                     w,
                     "\tmov rdx, qword ptr [rbp - {}]\n\tmov qword ptr [rax + {}], rdx",
                     off - 8 * part,
-                    16 * i + 8 * part
+                    buf_off + 8 * part
                 );
             }
         }
+    }
+    // Clear upper YMM/ZMM state before legacy SSE restores (Win64 xmm6..15) or return.
+    if any_wide_vec {
+        w.push_str("\tvzeroupper\n");
     }
     for (k, n) in vectors.iter().enumerate() {
         let off = vec_base + 16 * (k + 1);
@@ -349,17 +453,18 @@ pub(crate) fn codegen<'tcx>(
             | InlineAsmOperand::Out { reg, .. }
             | InlineAsmOperand::InOut { reg, .. } => match reg {
                 InlineAsmRegOrRegClass::RegClass(InlineAsmRegClass::X86(c)) => {
-                    let (vector, byte, abcd) = match c {
-                        X86InlineAsmRegClass::reg => (false, false, false),
-                        X86InlineAsmRegClass::reg_abcd => (false, false, true),
-                        X86InlineAsmRegClass::reg_byte => (false, true, false),
-                        X86InlineAsmRegClass::xmm_reg => (true, false, false),
+                    let (kind, abcd) = match c {
+                        X86InlineAsmRegClass::reg => (RegKind::Gpr { byte: false }, false),
+                        X86InlineAsmRegClass::reg_abcd => (RegKind::Gpr { byte: false }, true),
+                        X86InlineAsmRegClass::reg_byte => (RegKind::Gpr { byte: true }, false),
+                        X86InlineAsmRegClass::xmm_reg => (RegKind::Vec(VecWidth::Xmm), false),
+                        X86InlineAsmRegClass::ymm_reg => (RegKind::Vec(VecWidth::Ymm), false),
+                        X86InlineAsmRegClass::zmm_reg => (RegKind::Vec(VecWidth::Zmm), false),
                         _ => return false,
                     };
                     pending.push(Pending {
                         idx: i,
-                        vector,
-                        byte,
+                        kind,
                         abcd,
                         early,
                         late,
@@ -367,18 +472,25 @@ pub(crate) fn codegen<'tcx>(
                     Op::Ignored
                 }
                 InlineAsmRegOrRegClass::Reg(r) => {
-                    let resolved = if matches!(op, InlineAsmOperand::Out { place: None, .. }) {
-                        explicit_clobber(&r.name())
-                    } else {
-                        explicit(&r.name()).map(Some)
-                    };
-                    match resolved {
-                        Some(Some(r)) => {
-                            mark_used(r, early, late, &mut early_used, &mut late_used);
-                            Op::Reg(r)
+                    if matches!(op, InlineAsmOperand::Out { place: None, .. }) {
+                        match explicit_clobber(&r.name()) {
+                            Some(Clobber::Tracked(reg)) => {
+                                mark_used(reg, early, late, &mut early_used, &mut late_used);
+                                Op::Reg(reg)
+                            }
+                            Some(Clobber::UpperVec(n)) => {
+                                mark_used_idx(true, n, early, late, &mut early_used, &mut late_used);
+                                Op::Ignored
+                            }
+                            Some(Clobber::Ignored) => Op::Ignored,
+                            None => return false,
                         }
-                        Some(None) => Op::Ignored,
-                        None => return false,
+                    } else {
+                        let Some(reg) = explicit(&r.name()) else {
+                            return false;
+                        };
+                        mark_used(reg, early, late, &mut early_used, &mut late_used);
+                        Op::Reg(reg)
                     }
                 }
                 _ => return false,
@@ -521,7 +633,12 @@ pub(crate) fn codegen<'tcx>(
             "\t.section .text.{sym},\"axG\",@progbits,{sym},comdat\n\t.weak {sym}\n\t.hidden {sym}\n\t.type {sym},@function\n\t.p2align 4\n{sym}:\n{w}\t.size {sym}, .-{sym}\n"
         )
     };
-    let buf = fx.create_stack_slot(16 * ops.len().max(1) as u32, 16);
+    enum OutKind {
+        Scalar(Type),
+        WideVec,
+    }
+    let (buf_offs, buf_size) = buffer_layout(&ops, &inputs, &outputs);
+    let buf = fx.create_stack_slot(buf_size as u32, 16);
     let mut outs = Vec::new();
     for (i, op) in operands.iter().enumerate() {
         let Op::Reg(r) = ops[i] else { continue };
@@ -535,28 +652,87 @@ pub(crate) fn codegen<'tcx>(
             InlineAsmOperand::Out { place, .. } => (None, *place),
             _ => (None, None),
         };
+        let slot = buf.offset_i64(fx, buf_offs[i] as i64);
         if let Some(value) = input {
             let v = codegen_operand(fx, value);
-            let Some((carrier, mut v)) = to_carrier(fx, v, r.class()) else {
-                return false;
-            };
-            if !r.vector && carrier != Type::I64 {
-                v = fx.bcx.int_cast(v, Type::I64, false);
+            let layout = v.layout();
+            let bytes = layout.size.bytes();
+            if let Some(width) = r.transfer_width() {
+                let width_bytes = width.bytes() as u64;
+                if bytes > width_bytes {
+                    return false;
+                }
+                if bytes > 16 {
+                    if !matches!(bytes, 32 | 64)
+                        || !matches!(layout.backend_repr, BackendRepr::SimdVector { .. })
+                    {
+                        return false;
+                    }
+                    let (src_ptr, _) = v.force_stack(fx);
+                    fx.emit_memcpy(slot, src_ptr, bytes, layout.align.bytes().min(16));
+                    if bytes < width_bytes {
+                        let z = zero(fx, Type::V128);
+                        let mut off = bytes;
+                        while off < width_bytes {
+                            slot.offset_i64(fx, off as i64)
+                                .store(fx, z, forge_ir::MemFlags::default());
+                            off += 16;
+                        }
+                    }
+                } else {
+                    let Some((carrier, v)) = to_carrier(fx, v, Class::Vreg) else {
+                        return false;
+                    };
+                    if carrier != Type::V128 || width_bytes > 16 {
+                        let z = zero(fx, Type::V128);
+                        let mut off = if carrier == Type::V128 { 16 } else { 0 };
+                        while off < width_bytes {
+                            slot.offset_i64(fx, off as i64)
+                                .store(fx, z, forge_ir::MemFlags::default());
+                            off += 16;
+                        }
+                    }
+                    slot.store(fx, v, forge_ir::MemFlags::default());
+                }
+            } else {
+                let Some((carrier, mut v)) = to_carrier(fx, v, Class::Gpr) else {
+                    return false;
+                };
+                if carrier != Type::I64 {
+                    v = fx.bcx.int_cast(v, Type::I64, false);
+                }
+                slot.store(fx, v, forge_ir::MemFlags::default());
             }
-            if r.vector && carrier != Type::V128 {
-                let z = zero(fx, Type::V128);
-                buf.offset_i64(fx, 16 * i as i64)
-                    .store(fx, z, forge_ir::MemFlags::default());
-            }
-            buf.offset_i64(fx, 16 * i as i64)
-                .store(fx, v, forge_ir::MemFlags::default());
         }
         if let Some(place) = output {
             let place = codegen_place(fx, place);
-            let Some(carrier) = carrier_of(fx, place.layout(), r.class()) else {
-                return false;
+            let layout = place.layout();
+            let bytes = layout.size.bytes();
+            let out_kind = if let Some(width) = r.transfer_width() {
+                let width_bytes = width.bytes() as u64;
+                if bytes > width_bytes {
+                    return false;
+                }
+                if bytes > 16 {
+                    if !matches!(bytes, 32 | 64)
+                        || !matches!(layout.backend_repr, BackendRepr::SimdVector { .. })
+                    {
+                        return false;
+                    }
+                    OutKind::WideVec
+                } else {
+                    let Some(carrier) = carrier_of(fx, layout, Class::Vreg) else {
+                        return false;
+                    };
+                    OutKind::Scalar(carrier)
+                }
+            } else {
+                let Some(carrier) = carrier_of(fx, layout, Class::Gpr) else {
+                    return false;
+                };
+                OutKind::Scalar(carrier)
             };
-            outs.push((i, carrier, place));
+            outs.push((i, out_kind, place));
         }
     }
     if !fx.mcx.asm.iter().any(|(n, _)| *n == name) {
@@ -564,12 +740,18 @@ pub(crate) fn codegen<'tcx>(
     }
     let addr = buf.get_addr(fx);
     fx.lib_call(&name, &[Type::I64], &[], &[addr]);
-    for (i, carrier, place) in outs {
-        let v = buf
-            .offset_i64(fx, 16 * i as i64)
-            .load(fx, carrier, forge_ir::MemFlags::default());
-        let v = from_carrier(fx, v, place.layout());
-        place.write_cvalue(fx, CValue::by_val(v, place.layout()));
+    for (i, out_kind, place) in outs {
+        let slot = buf.offset_i64(fx, buf_offs[i] as i64);
+        match out_kind {
+            OutKind::Scalar(carrier) => {
+                let v = slot.load(fx, carrier, forge_ir::MemFlags::default());
+                let v = from_carrier(fx, v, place.layout());
+                place.write_cvalue(fx, CValue::by_val(v, place.layout()));
+            }
+            OutKind::WideVec => {
+                place.write_cvalue(fx, CValue::by_ref(slot, place.layout()));
+            }
+        }
     }
     true
 }
@@ -606,6 +788,20 @@ mod tests {
         assert!(explicit("r12").unwrap().name(Some('h')).is_none());
         assert!(explicit("rsp").is_none() && explicit("rbp").is_none());
         assert!(explicit("ah").is_none());
+        // Vector register classes and modifiers (:x, :y, :z, default).
+        for (name, def, x, y, z) in [
+            ("xmm3", "xmm3", "xmm3", "ymm3", "zmm3"),
+            ("ymm7", "ymm7", "xmm7", "ymm7", "zmm7"),
+            ("zmm0", "zmm0", "xmm0", "ymm0", "zmm0"),
+            ("zmm23", "zmm23", "xmm23", "ymm23", "zmm23"),
+        ] {
+            let r = explicit(name).unwrap();
+            assert_eq!(r.name(None).as_deref(), Some(def));
+            assert_eq!(r.name(Some('x')).as_deref(), Some(x));
+            assert_eq!(r.name(Some('y')).as_deref(), Some(y));
+            assert_eq!(r.name(Some('z')).as_deref(), Some(z));
+            assert!(r.name(Some('r')).is_none());
+        }
     }
     #[test]
     fn division_wrapper_stages_outputs_and_preserves_callee_saves() {
@@ -628,6 +824,7 @@ mod tests {
         assert!(w.contains("mov qword ptr [rbp - 16], r12"));
         assert!(w.contains("mov r12, qword ptr [rbp - 16]"));
         assert!(w.contains(".cfi_startproc") && w.contains(".cfi_endproc"));
+        assert!(!w.contains("vzeroupper"), "non-vector wrapper must not emit vzeroupper: {w}");
     }
     #[test]
     fn explicit_clobbers_alias_and_ignore_soundly() {
@@ -637,30 +834,31 @@ mod tests {
             assert!(explicit(high).is_none());
             assert_eq!(
                 explicit_clobber(high),
-                Some(Some(Reg { vector: false, n: idx as u32, byte: false }))
+                Some(Clobber::Tracked(Reg { kind: RegKind::Gpr { byte: false }, n: idx as u32 }))
             );
         }
-        // ymm0..15 and zmm0..15 alias xmm0..15 as clobbers, never as value operands.
+        // ymm0..15 and zmm0..15 are valid value operands and alias xmm0..15 as clobbers.
         for n in 0..16u32 {
-            let xmm = Reg { vector: true, n, byte: false };
-            for prefix in ["ymm", "zmm"] {
+            let xmm = Reg { kind: RegKind::Vec(VecWidth::Xmm), n };
+            for (prefix, width) in [("ymm", VecWidth::Ymm), ("zmm", VecWidth::Zmm)] {
                 let name = format!("{prefix}{n}");
-                assert!(explicit(&name).is_none(), "{name} must not be a value operand");
-                assert_eq!(explicit_clobber(&name), Some(Some(xmm)));
+                assert_eq!(explicit(&name), Some(Reg { kind: RegKind::Vec(width), n }));
+                assert_eq!(explicit_clobber(&name), Some(Clobber::Tracked(xmm)));
             }
         }
-        // Upper AVX-512, x87, MMX, mask and tile clobbers are non-aliasing caller-saved.
+        // Upper AVX-512 registers (16..31) are valid value operands and tracked only in allocation masks as clobbers.
         for n in 16..32u32 {
-            for prefix in ["xmm", "ymm", "zmm"] {
+            for (prefix, width) in [("xmm", VecWidth::Xmm), ("ymm", VecWidth::Ymm), ("zmm", VecWidth::Zmm)] {
                 let name = format!("{prefix}{n}");
-                assert!(explicit(&name).is_none());
-                assert_eq!(explicit_clobber(&name), Some(None));
+                assert_eq!(explicit(&name), Some(Reg { kind: RegKind::Vec(width), n }));
+                assert_eq!(explicit_clobber(&name), Some(Clobber::UpperVec(n)));
             }
         }
+        // x87, MMX, mask and tile clobbers are non-aliasing caller-saved.
         for n in 0..8u32 {
             for name in [format!("st({n})"), format!("mm{n}"), format!("k{n}"), format!("tmm{n}")] {
                 assert!(explicit(&name).is_none());
-                assert_eq!(explicit_clobber(&name), Some(None));
+                assert_eq!(explicit_clobber(&name), Some(Clobber::Ignored));
             }
         }
         // Frame registers and out-of-range / invalid names are rejected.
@@ -674,7 +872,9 @@ mod tests {
     #[test]
     fn win64_wrapper_saves_xmm6_for_wide_vector_clobber_without_loads_or_stores() {
         for clobber in ["ymm6", "zmm6"] {
-            let reg = explicit_clobber(clobber).unwrap().unwrap();
+            let Some(Clobber::Tracked(reg)) = explicit_clobber(clobber) else {
+                panic!("expected tracked clobber for {clobber}");
+            };
             let ops = [Op::Reg(reg)];
             let w = wrapper("vpxor ymm6, ymm6, ymm6", &ops, &[false], &[false], false, true);
             assert!(w.contains("movdqu xmmword ptr [rbp - "), "{w}");
@@ -682,6 +882,74 @@ mod tests {
             assert!(w.contains("movdqu xmm6, xmmword ptr [rbp - "), "{w}");
             assert!(!w.contains("[rcx + "), "clobber must not emit input load: {w}");
             assert!(!w.contains("mov rax, qword ptr [rbp - 8]"), "clobber must not emit output writeback: {w}");
+            assert!(!w.contains("vzeroupper"), "clobber-only wrapper must stay SSE2-safe: {w}");
+        }
+    }
+    #[test]
+    fn zmm_vpdpbusd_and_ymm_wrappers_stage_and_assemble() {
+        use object::Object;
+        // Exact rten-gemm #242 pattern: vpdpbusd zmm0, zmm1, zmm2 (inout, in, in).
+        let zmm_ops = ["zmm0", "zmm1", "zmm2"].map(|n| Op::Reg(explicit(n).unwrap()));
+        let w_sysv = wrapper(
+            "vpdpbusd zmm0, zmm1, zmm2",
+            &zmm_ops,
+            &[true, true, true],
+            &[true, false, false],
+            false,
+            false,
+        );
+        assert!(w_sysv.contains("vmovdqu64 zmm0, zmmword ptr [rdi + 0]"), "{w_sysv}");
+        assert!(w_sysv.contains("vmovdqu64 zmm1, zmmword ptr [rdi + 64]"), "{w_sysv}");
+        assert!(w_sysv.contains("vmovdqu64 zmm2, zmmword ptr [rdi + 128]"), "{w_sysv}");
+        assert!(w_sysv.contains("vmovdqu64 zmmword ptr [rbp - 80], zmm0"), "{w_sysv}");
+        assert!(w_sysv.contains("mov qword ptr [rax + 56], rdx"), "{w_sysv}");
+        assert!(w_sysv.contains("\tvzeroupper\n"), "{w_sysv}");
+
+        // Win64 with callee-saved zmm6 + upper zmm16: saves/restores xmm6 around vzeroupper.
+        let win_ops = ["zmm6", "zmm16", "ymm7"].map(|n| Op::Reg(explicit(n).unwrap()));
+        let w_win = wrapper(
+            "vpdpbusd zmm6, zmm6, zmm16",
+            &win_ops,
+            &[true, true, true],
+            &[true, false, true],
+            false,
+            true,
+        );
+        assert!(w_win.contains(".seh_savexmm xmm6, "), "{w_win}");
+        assert!(w_win.contains(".seh_savexmm xmm7, "), "{w_win}");
+        assert!(!w_win.contains("xmm16"), "zmm16 is volatile on Win64: {w_win}");
+        assert!(w_win.contains("vmovdqu64 zmm6, zmmword ptr [rcx + 0]"), "{w_win}");
+        assert!(w_win.contains("vmovdqu64 zmm16, zmmword ptr [rcx + 64]"), "{w_win}");
+        assert!(w_win.contains("vmovdqu ymm7, ymmword ptr [rcx + 128]"), "{w_win}");
+        assert!(w_win.contains("vmovdqu ymmword ptr [rbp - "), "{w_win}");
+        let vzu = w_win.find("\tvzeroupper\n").expect("must emit vzeroupper");
+        let restore_xmm6 = w_win.find("movdqu xmm6, xmmword ptr [rbp - ").expect("must restore xmm6");
+        assert!(vzu < restore_xmm6, "vzeroupper must precede legacy SSE xmm6 restore: {w_win}");
+
+        // Assemble both wrappers with the system assembler when clang is available.
+        let targets = [
+            ("x86_64-unknown-linux-gnu", format!("\t.text\n\t.globl f\nf:\n{w_sysv}")),
+            ("x86_64-apple-darwin", format!("\t.text\n\t.globl _f\n_f:\n{w_sysv}")),
+            ("x86_64-pc-windows-msvc", coff_wrapper("__forge_test_zmm", &w_win, true)),
+        ];
+        if std::process::Command::new("clang").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            let dir = super::inline::TempDir::new().expect("create private temp dir");
+            for (triple, asm_src) in targets {
+                let s = dir.path().join(format!("{triple}.s"));
+                let o = dir.path().join(format!("{triple}.o"));
+                std::fs::write(&s, &asm_src).unwrap();
+                let status = std::process::Command::new("clang")
+                    .args(["-target", triple, "-c"])
+                    .arg(&s)
+                    .arg("-o")
+                    .arg(&o)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "clang failed to assemble {triple} wrapper:\n{asm_src}");
+                let bytes = std::fs::read(&o).unwrap();
+                let parsed = object::File::parse(&*bytes).unwrap_or_else(|e| panic!("invalid object for {triple}: {e}"));
+                assert_eq!(parsed.architecture(), object::Architecture::X86_64);
+            }
         }
     }
     #[test]
@@ -689,16 +957,18 @@ mod tests {
         // Early ymm0 clobber blocks xmm0 for in(xmm_reg).
         let mut early = [0u32; 2];
         let mut late = [0u32; 2];
-        let ymm0 = explicit_clobber("ymm0").unwrap().unwrap();
+        let Some(Clobber::Tracked(ymm0)) = explicit_clobber("ymm0") else {
+            panic!("expected tracked clobber");
+        };
         mark_used(ymm0, true, true, &mut early, &mut late);
         let mut ops = vec![Op::Ignored, Op::Reg(ymm0)];
         assert!(allocate_pending(
             &mut ops,
-            vec![Pending { idx: 0, vector: true, byte: false, abcd: false, early: true, late: false }],
+            vec![Pending { idx: 0, kind: RegKind::Vec(VecWidth::Xmm), abcd: false, early: true, late: false }],
             early,
             late,
         ));
-        assert_eq!(ops[0], Op::Reg(Reg { vector: true, n: 1, byte: false }));
+        assert_eq!(ops[0], Op::Reg(Reg { kind: RegKind::Vec(VecWidth::Xmm), n: 1 }));
 
         // Late clobbers on all xmm0..15 (as from clobber_abi("C")) still allow in(xmm_reg)
         // operands without colliding with explicit in("xmm0").
@@ -707,20 +977,198 @@ mod tests {
         let xmm0 = explicit("xmm0").unwrap();
         mark_used(xmm0, true, false, &mut early, &mut late);
         for n in 0..16u32 {
-            mark_used(Reg { vector: true, n, byte: false }, false, true, &mut early, &mut late);
+            mark_used(Reg { kind: RegKind::Vec(VecWidth::Xmm), n }, false, true, &mut early, &mut late);
         }
         let mut ops = vec![Op::Reg(xmm0), Op::Ignored, Op::Ignored];
         assert!(allocate_pending(
             &mut ops,
             vec![
-                Pending { idx: 1, vector: true, byte: false, abcd: false, early: true, late: false },
-                Pending { idx: 2, vector: true, byte: false, abcd: false, early: true, late: false },
+                Pending { idx: 1, kind: RegKind::Vec(VecWidth::Xmm), abcd: false, early: true, late: false },
+                Pending { idx: 2, kind: RegKind::Vec(VecWidth::Xmm), abcd: false, early: true, late: false },
             ],
             early,
             late,
         ));
-        assert_eq!(ops[1], Op::Reg(Reg { vector: true, n: 1, byte: false }));
-        assert_eq!(ops[2], Op::Reg(Reg { vector: true, n: 2, byte: false }));
+        assert_eq!(ops[1], Op::Reg(Reg { kind: RegKind::Vec(VecWidth::Xmm), n: 1 }));
+        assert_eq!(ops[2], Op::Reg(Reg { kind: RegKind::Vec(VecWidth::Xmm), n: 2 }));
+
+        // Mixed ymm_reg + 20 zmm_reg operands: ymm_reg gets a low reg (< 16), zmm_reg spills into 16..31,
+        // and early UpperVec clobber on zmm16 is respected.
+        let mut early = [0u32; 2];
+        let mut late = [0u32; 2];
+        mark_used_idx(true, 16, true, true, &mut early, &mut late);
+        let mut ops = vec![Op::Ignored; 21];
+        let mut pending: Vec<Pending> = (0..20)
+            .map(|idx| Pending { idx, kind: RegKind::Vec(VecWidth::Zmm), abcd: false, early: true, late: true })
+            .collect();
+        pending.push(Pending { idx: 20, kind: RegKind::Vec(VecWidth::Ymm), abcd: false, early: true, late: true });
+        assert!(allocate_pending(&mut ops, pending, early, late));
+        let Op::Reg(ymm_assigned) = ops[20] else { panic!("expected reg") };
+        assert!(ymm_assigned.n < 16, "ymm_reg must get 0..15: {ymm_assigned:?}");
+        for op in &ops[..20] {
+            let Op::Reg(r) = op else { panic!("expected reg") };
+            assert_ne!(r.n, 16, "early zmm16 clobber must not be allocated");
+        }
+
+        // 16 single-phase in(ymm_reg) + 1 inout(zmm_reg): ymm_reg must take 0..15 first
+        // so inout(zmm_reg) spills cleanly to zmm16 rather than starving a ymm_reg operand.
+        let mut ops = vec![Op::Ignored; 17];
+        let mut pending: Vec<Pending> = (0..16)
+            .map(|idx| Pending { idx, kind: RegKind::Vec(VecWidth::Ymm), abcd: false, early: true, late: false })
+            .collect();
+        pending.push(Pending { idx: 16, kind: RegKind::Vec(VecWidth::Zmm), abcd: false, early: true, late: true });
+        assert!(allocate_pending(&mut ops, pending, [0; 2], [0; 2]));
+        for op in &ops[..16] {
+            let Op::Reg(r) = op else { panic!("expected ymm reg") };
+            assert!(r.n < 16, "ymm_reg must get 0..15: {r:?}");
+        }
+        assert_eq!(ops[16], Op::Reg(Reg { kind: RegKind::Vec(VecWidth::Zmm), n: 16 }));
+    }
+
+    #[test]
+    fn bun_highway_brotli_lengths_wrapper_and_assembly() {
+        // Mirrors `bun_highway`'s `brotli_lengths_x64.s` operand set:
+        // 7 const operands + 13 explicit GPRs (all except rsp/rbp/rbx) +
+        // full SysV `clobber_abi("C")` clobbers + push rbx/rax + .p2align 4 +
+        // numeric local labels + .rept 7 + BMI1/BMI2 instructions.
+        let mut early = [0u32; 2];
+        let mut late = [0u32; 2];
+        let mut ops = Vec::new();
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+
+        for c in [0u64, 1, 7, 15, 32, 64, 256] {
+            ops.push(Op::Text(c.to_string()));
+            inputs.push(false);
+            outputs.push(false);
+        }
+        // in("rdi"), in("rsi"), inout("rax"), out("rcx") _, out("rdx"), inout("r8".."r15")
+        let gprs: &[(&str, bool, bool)] = &[
+            ("rdi", true, false),
+            ("rsi", true, false),
+            ("rax", true, true),
+            ("rcx", false, false),
+            ("rdx", false, true),
+            ("r8", true, true),
+            ("r9", true, true),
+            ("r10", true, true),
+            ("r11", true, true),
+            ("r12", true, true),
+            ("r13", true, true),
+            ("r14", true, true),
+            ("r15", true, true),
+        ];
+        for &(name, is_in, is_out) in gprs {
+            let reg = if !is_in && !is_out {
+                let Clobber::Tracked(reg) = explicit_clobber(name).unwrap() else {
+                    panic!("expected tracked GPR clobber for {name}");
+                };
+                reg
+            } else {
+                explicit(name).unwrap()
+            };
+            mark_used(reg, is_in || !is_out, is_out || !is_in, &mut early, &mut late);
+            ops.push(Op::Reg(reg));
+            inputs.push(is_in);
+            outputs.push(is_out);
+        }
+        // Full `clobber_abi("C")` non-GPR clobbers on x86-64 SysV.
+        for n in 0..32 {
+            let name = format!("xmm{n}");
+            match explicit_clobber(&name).unwrap() {
+                Clobber::Tracked(reg) => {
+                    mark_used(reg, false, true, &mut early, &mut late);
+                    ops.push(Op::Reg(reg));
+                }
+                Clobber::UpperVec(v) => {
+                    mark_used_idx(true, v, false, true, &mut early, &mut late);
+                    ops.push(Op::Ignored);
+                }
+                Clobber::Ignored => ops.push(Op::Ignored),
+            }
+            inputs.push(false);
+            outputs.push(false);
+        }
+        for n in 0..8 {
+            for name in [format!("st({n})"), format!("mm{n}"), format!("k{n}"), format!("tmm{n}")] {
+                assert_eq!(explicit_clobber(&name), Some(Clobber::Ignored));
+                ops.push(Op::Ignored);
+                inputs.push(false);
+                outputs.push(false);
+            }
+        }
+        assert!(allocate_pending(&mut ops, Vec::new(), early, late));
+
+        let body = "\
+/* brotli lengths x64 loop
+ * (push/pop rbx & rax, mentions rsp/rbp in comment only, no caller rsp read) */
+\tpush rbx
+\tpush rax
+\t.p2align 4
+2:
+\tshlx r8, r9, r10
+\tandn r11, r12, r13
+\tbextr r14, r15, rcx
+\tshrx rdx, rdi, rsi
+\t.rept 7
+\tadd rbx, 1
+\t.endr
+\tcmp r8, 256
+\tja 4f
+\tjmp 2b
+4:
+\tpop rax
+\tpop rbx";
+        assert!(!inline::reads_frame(body));
+
+        let w = wrapper(body, &ops, &inputs, &outputs, false, false);
+        // Frame base is rbp; callee-saved r12..r15 are saved & restored; rbx is
+        // preserved by the template's own push/pop below the wrapper frame.
+        for reg in ["r12", "r13", "r14", "r15"] {
+            assert!(w.contains(&format!("], {reg}\n")), "missing save for {reg}:\n{w}");
+            assert!(w.contains(&format!("mov {reg}, qword ptr [rbp - ")), "missing restore for {reg}:\n{w}");
+        }
+        // Buffer register (rdi) is loaded last among inputs.
+        let rdi_load = w.find("mov rdi, qword ptr [rdi + ").unwrap();
+        for reg in ["rsi", "rax", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"] {
+            let pos = w.find(&format!("mov {reg}, qword ptr [rdi + ")).unwrap();
+            assert!(pos < rdi_load, "{reg} must load before rdi:\n{w}");
+        }
+        // `out("rcx") _` and `clobber_abi` XMM clobbers emit neither loads nor stores.
+        assert!(!w.contains("mov rcx, qword ptr [rdi + "), "{w}");
+        assert!(!w.contains("], rcx\n"), "{w}");
+        assert!(!w.contains("xmm0"), "{w}");
+        // All 10 outputs (including rax, rdx, r11, r12..r15) are staged to [rbp - ...]
+        // before reloading the buffer pointer into rax.
+        let reload = w.find("mov rax, qword ptr [rbp - 8]").unwrap();
+        for reg in ["rax", "rdx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"] {
+            assert!(w[..reload].contains(&format!("], {reg}\n")), "missing output stage for {reg}:\n{w}");
+        }
+
+        // Verify the full ELF wrapper assembles cleanly (including BMI1/BMI2,
+        // `.p2align 4`, `.rept 7`, and numeric local labels) whenever an
+        // x86_64-unknown-linux-gnu assembler is available on the host.
+        let sym = "__forge_asm_x86_bun_highway_test";
+        let elf_asm = format!(
+            "\t.section .text.{sym},\"axG\",@progbits,{sym},comdat\n\t.weak {sym}\n\t.hidden {sym}\n\t.type {sym},@function\n\t.p2align 4\n{sym}:\n{w}\t.size {sym}, .-{sym}\n"
+        );
+        let triple = "x86_64-unknown-linux-gnu";
+        let dir = super::inline::TempDir::new().expect("create private temp dir");
+        let src = dir.path().join("test.s");
+        let obj_path = dir.path().join("test.o");
+        std::fs::write(&src, &elf_asm).unwrap();
+        let mut cmd = crate::driver::assembler_command(triple, crate::driver::target_cc(triple, |v| std::env::var_os(v)));
+        if let Ok(out) = cmd.arg("-c").arg(&src).arg("-o").arg(&obj_path).output() {
+            assert!(
+                out.status.success(),
+                "assembler failed on bun_highway wrapper:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let bytes = std::fs::read(&obj_path).unwrap();
+            let file = object::File::parse(&*bytes).unwrap();
+            use object::Object as _;
+            assert!(file.section_by_name(&format!(".text.{sym}")).is_some());
+        }
     }
 }
 

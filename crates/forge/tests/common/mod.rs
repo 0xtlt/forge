@@ -185,16 +185,17 @@ fn link_driver(name: &str, object: Vec<u8>, c_src: &str, ext: &str) -> Driver {
         // Keep the driver's GCC personality and unwinder from the same toolchain.
         cc.args(["-static-libstdc++", "-static-libgcc"]);
     }
-    let out = cc
-        .arg("-I")
+    cc.arg("-I")
         .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common"))
         .args(cc_target_args())
         .args(["-O1", "-w", "-o"])
         .arg(&exe)
         .arg(&csrc)
-        .arg(&obj)
-        .output()
-        .expect("running cc");
+        .arg(&obj);
+    if !test_triple().contains("apple") && !test_triple().contains("windows") {
+        cc.arg("-lm");
+    }
+    let out = cc.output().expect("running cc");
     if !out.status.success() {
         panic!("link failed for {name}:\n{}\n{}", String::from_utf8_lossy(&out.stderr), disasm_any(&obj));
     }

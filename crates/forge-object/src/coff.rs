@@ -777,7 +777,7 @@ mod tests {
             }));
         }
         let t = Triple::parse("x86_64-pc-windows-gnu").unwrap();
-        let bytes = write(&t, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical: false }).unwrap();
+        let bytes = write(&t, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         let records: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".pdata")).map(|s| {
             let (_, r) = s.relocations().find(|&(off, _)| off == 8).unwrap();
@@ -808,7 +808,7 @@ mod tests {
         };
         let funcs = [(first, body.clone()), (alias, body.clone()), (weak, body)];
         let target = Triple::parse("x86_64-pc-windows-gnu").unwrap();
-        let opts = ObjectOptions { fold_identical: true, unwind_info: true };
+        let opts = ObjectOptions { fold_identical: true, unwind_info: true, ..Default::default() };
         let bytes = write(&target, &m.decls, &funcs, &opts).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         let location = |name| {
@@ -843,7 +843,7 @@ mod tests {
         let independent = CompiledFunction { code: vec![0xcc, 0xc3], ..leaf.clone() };
         let funcs = [(first, caller.clone()), (second, leaf), (alias, caller), (distinct, independent)];
         let target = Triple::parse("x86_64-pc-windows-gnu").unwrap();
-        let opts = ObjectOptions { fold_identical: true, unwind_info: true };
+        let opts = ObjectOptions { fold_identical: true, unwind_info: true, ..Default::default() };
         let bytes = write(&target, &m.decls, &funcs, &opts).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         let sym = |n| obj.symbol_by_name(n).unwrap();

@@ -843,7 +843,7 @@ block0(v0: i64):
             (func("e"), cf(&LOAD, load("__forge_alloc.2"))),
         ];
         let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, fold_identical: fold }).unwrap()
+        write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, fold_identical: fold, ..Default::default() }).unwrap()
     }
 
     #[test]
@@ -851,7 +851,7 @@ block0(v0: i64):
         let m = forge_ir::parse::parse_module(IR).unwrap();
         let funcs = ["c", "d"].map(|name| (m.decls.func_by_name(name).unwrap(), CompiledFunction::default()));
         let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        let opts = ObjectOptions { unwind_info: false, fold_identical: false };
+        let opts = ObjectOptions { unwind_info: false, fold_identical: false, ..Default::default() };
         let bytes = write(&triple, &m.decls, &funcs, &opts).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         assert!(matches!(obj.flags(), object::FileFlags::MachO { flags } if flags & macho::MH_SUBSECTIONS_VIA_SYMBOLS != 0));
@@ -875,7 +875,7 @@ block0(v0: i64):
         let f = CompiledFunction { code: 0xd65f_03c0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
         let funcs = [(m.decls.func_by_name("f").unwrap(), f)];
         let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: true })
+        write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: true, ..Default::default() })
     }
 
     #[test]
@@ -936,7 +936,7 @@ block0(v0: i64):
             let ret = CompiledFunction { code: 0xd65f_03c0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
             let funcs = [(f1, ret.clone()), (f2, ret)];
             let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-            let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: true }).unwrap();
+            let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: true, ..Default::default() }).unwrap();
             let obj = object::File::parse(&*bytes).unwrap();
             let secs: Vec<_> = obj.sections().filter(|s| s.name() == Ok("__mod_init_func")).collect();
             assert_eq!(secs.len(), 1, "init_first={init_first}: duplicate __mod_init_func sections");
@@ -958,7 +958,7 @@ block0(v0: i64):
         m.decls.datas[b.index()].section = Some("__DATA,__mod_init_func,regular,no_dead_strip".into());
         let ret = CompiledFunction { code: 0xd65f_03c0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
         let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        let err = write(&triple, &m.decls, &[(f, ret)], &ObjectOptions { unwind_info: false, fold_identical: true }).unwrap_err();
+        let err = write(&triple, &m.decls, &[(f, ret)], &ObjectOptions { unwind_info: false, fold_identical: true, ..Default::default() }).unwrap_err();
         assert!(err.0.contains("__mod_init_func"), "{err}");
     }
 
@@ -978,7 +978,7 @@ block0(v0: i64):
         };
         let funcs = [function("a", 0xd63f0000), function("b", 0xd63f0020)];
         let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical: false }).unwrap();
+        let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         assert_eq!(obj.section_by_name("__gcc_except_tab").unwrap().data().unwrap(), table);
         let unwind = obj.section_by_name("__compact_unwind").unwrap();
@@ -1002,7 +1002,7 @@ block0(v0: i64):
                 ..Default::default()
             };
             let funcs = [(m.decls.func_by_name(name).unwrap(), cf)];
-            let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical }).unwrap();
+            let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical, ..Default::default() }).unwrap();
             let obj = object::File::parse(&*bytes).unwrap();
             let sec = obj.section_by_name("__gcc_except_tab").unwrap().index();
             let syms: Vec<_> = obj.symbols().filter(|s| s.section_index() == Some(sec)).collect();
@@ -1037,7 +1037,7 @@ block0(v0: i64):
                 ..Default::default()
             };
             let funcs = [(m.decls.func_by_name(name).unwrap(), cf)];
-            write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical: true }).unwrap()
+            write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical: true, ..Default::default() }).unwrap()
         };
         let table = |bytes: &[u8]| {
             let obj = object::File::parse(bytes).unwrap();
@@ -1202,7 +1202,7 @@ block0(v0: i64):
         };
         let funcs = vec![ret("private", 0), ret("shared", 1)];
         let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, fold_identical: true }).unwrap();
+        let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, fold_identical: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         // The string (`__TEXT,__const`), then the others (`__DATA,__const`).
         let in_data = |s: &object::Symbol<'_, '_>| {
@@ -1227,7 +1227,7 @@ data @u local rodata align 1 = "de"
 "#;
         let m = forge_ir::parse::parse_module(ir).unwrap();
         let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        let bytes = write(&triple, &m.decls, &[], &ObjectOptions { unwind_info: true, fold_identical: true }).unwrap();
+        let bytes = write(&triple, &m.decls, &[], &ObjectOptions { unwind_info: true, fold_identical: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         let consts: Vec<(u64, u64)> =
             obj.sections().filter(|s| s.name() == Ok("__const")).map(|s| (s.align(), s.size())).collect();

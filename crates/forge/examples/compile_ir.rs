@@ -32,6 +32,7 @@ fn main() {
         private_statics: Vec::new(),
         inline_policy: Default::default(),
         tls: Default::default(),
+        static_reloc: false,
     };
     let (mut wall, mut cpu) = (f64::MAX, f64::MAX);
     let mut object = Vec::new();

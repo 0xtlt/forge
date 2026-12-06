@@ -53,13 +53,13 @@ use std::path::{Path, PathBuf};
 
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_middle::ty::TyCtxt;
-use rustc_structures::CrateType;
+use crate::CrateType;
 
 use crate::backend::ir;
 
 const MAGIC: &str = "forge-lto 2";
 const MAGIC_BIN: &str = "forge-lto 3";
-const MAGIC_WIRE: &str = "forge-lto 5";
+const MAGIC_WIRE: &str = "forge-lto 6";
 pub(crate) const GENERATED_ASM_EXT: &str = "forge-helpers.asm.o";
 
 #[derive(Clone, Debug)]
@@ -757,7 +757,7 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
     let mut key = Key::new();
     key.field(scan.raw_bytes());
     key.field(base.triple.as_bytes());
-    key.field(&[base.verify as u8, base.function_sections as u8, base.inline_policy as u8]);
+    key.field(&[base.verify as u8, base.function_sections as u8, base.inline_policy as u8, base.static_reloc as u8]);
     // The configuration includes the plugin identity and backend flags.
     // Outside the Forge driver no such identity is available.
     if let Some(id) = config {
@@ -1463,6 +1463,10 @@ fn scan_text_inner(path: &Path, text: String, eager: bool) -> Result<Scan, Strin
                 // no symbol.
                 if let Some(at) = tail.rfind(" section \"") {
                     tail = &tail[..at];
+                    syms[id as usize].root = true;
+                }
+                if let Some(before) = tail.strip_suffix(" used") {
+                    tail = before;
                     syms[id as usize].root = true;
                 }
                 let mut refs = Vec::new();
@@ -2341,6 +2345,27 @@ fn a_dylib_export_contract_seeds_the_bodies_it_reads() {
 }
 
 #[test]
+fn used_statics_are_roots_in_lazy_module_scans() {
+    let dir = std::env::temp_dir().join(format!("forge-used-static-scan-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = "data @marker local rodata align 1 = \"x\" used\n";
+    let text = dir.join("text");
+    let mut bytes = format!("{MAGIC} 0 0 3\n").into_bytes();
+    forge_ir::sidecar::write_body(&mut bytes, source).unwrap();
+    std::fs::write(&text, bytes).unwrap();
+    let wire = dir.join("wire");
+    write(&wire, &ir::parse::parse_module(source).unwrap(), &[], &[], 3).unwrap();
+    for path in [&text, &wire] {
+        let scans = make_scans(vec![scan(path, false).unwrap()]);
+        let symbol = scans.files[0].syms.iter().position(|s| s.hash == name_hash("marker")).unwrap();
+        let node = scans.nodes[0][symbol];
+        let live = scans.live(&mut std::iter::empty());
+        assert!(live[node as usize], "{}", path.display());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn statics_nothing_live_writes_become_read_only() {
     let mut m = ir::parse::parse_module(concat!(
         "data @used local bss align 1 zero 1\n",
@@ -2415,7 +2440,7 @@ fn drops_upstream_objects(sess: &rustc_session::Session) -> bool {
 /// that breaks the cycles inside std is not made under LTO either.
 pub(crate) fn relink_upstream_objects(sess: &rustc_session::Session, info: &mut rustc_codegen_ssa::CrateInfo) {
     use rustc_middle::middle::dependency_format::Linkage;
-    use rustc_structures::NativeLibKind;
+    use crate::NativeLibKind;
     if !drops_upstream_objects(sess) {
         return;
     }

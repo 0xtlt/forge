@@ -755,6 +755,225 @@ fn side_guard(f: &Function, an: &mut Analyzer, t: Inst, next: Block) -> Option<S
     }
 }
 
+/// Symbolic atom for [`const_addr_diff`].
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum AddrAtom {
+    Slot(StackSlot),
+    Sym(Symbol),
+    Tls(DataId),
+    Val(Value),
+}
+
+/// Constant byte difference `(addr_a + off_a) - (addr_s + off_s)` modulo
+/// pointer width (signed), if both addresses reduce to the same linear
+/// combination of base/index terms.
+///
+/// When `header_entry` is provided, remaining loop-header parameters are
+/// substituted with their entry values, so the returned difference holds at
+/// iteration 0. Callers may treat that as invariant across all iterations only
+/// when both accesses advance by the exact same per-iteration byte stride
+/// (guaranteed in `analyze`, where every classified access has unit element
+/// stride `±w/8` and `rev.contains(&s) == rev.contains(&a)`).
+fn const_addr_diff(
+    f: &Function,
+    addr_s: Value,
+    off_s: i32,
+    addr_a: Value,
+    off_a: i32,
+    header_entry: Option<(Block, &[Value])>,
+) -> Option<i64> {
+    let pt = f.ptr_ty();
+    let ptr_32 = f.ptr_32;
+    let norm = |x: i64| if ptr_32 { i64::from(x as i32) } else { x };
+
+    let mut terms: SmallVec<[(AddrAtom, i64); 8]> = SmallVec::new();
+    let mut diff = norm(i64::from(off_a).wrapping_sub(i64::from(off_s)));
+
+    let add_atom = |terms: &mut SmallVec<[(AddrAtom, i64); 8]>, atom: AddrAtom, coeff: i64| {
+        let coeff = norm(coeff);
+        if coeff == 0 {
+            return;
+        }
+        if let Some(pos) = terms.iter().position(|&(a, _)| a == atom) {
+            let next = norm(terms[pos].1.wrapping_add(coeff));
+            if next == 0 {
+                terms.swap_remove(pos);
+            } else {
+                terms[pos].1 = next;
+            }
+        } else {
+            terms.push((atom, coeff));
+        }
+    };
+
+    // Peel `nonnull`, constant `iadd`/`isub`, and stack/symbol/tls roots so
+    // shared subexpressions cancel before deeper linear expansion.
+    let add_peeled = |terms: &mut SmallVec<[(AddrAtom, i64); 8]>, diff: &mut i64, v: Value, coeff: i64| {
+        let coeff = norm(coeff);
+        if coeff == 0 {
+            return;
+        }
+        let mut cur = f.resolve(v);
+        let mut off = 0i64;
+        for _ in 0..32 {
+            if f.value_type(cur) != pt {
+                break;
+            }
+            match f.value_inst_data(cur) {
+                Some(&InstData::Iconst { .. }) => {
+                    if let Some(k) = iconst_sext(f, cur) {
+                        off = off.wrapping_add(k);
+                        *diff = norm(diff.wrapping_add(off.wrapping_mul(coeff)));
+                        return;
+                    }
+                    break;
+                }
+                Some(&InstData::StackAddr { slot, offset }) => {
+                    off = off.wrapping_add(i64::from(offset));
+                    *diff = norm(diff.wrapping_add(off.wrapping_mul(coeff)));
+                    add_atom(terms, AddrAtom::Slot(slot), coeff);
+                    return;
+                }
+                Some(&InstData::SymbolAddr { sym, offset }) => {
+                    off = off.wrapping_add(i64::from(offset));
+                    *diff = norm(diff.wrapping_add(off.wrapping_mul(coeff)));
+                    add_atom(terms, AddrAtom::Sym(sym), coeff);
+                    return;
+                }
+                Some(&InstData::TlsAddr { data }) => {
+                    *diff = norm(diff.wrapping_add(off.wrapping_mul(coeff)));
+                    add_atom(terms, AddrAtom::Tls(data), coeff);
+                    return;
+                }
+                Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => cur = f.resolve(arg),
+                Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
+                    let (x, y) = (f.resolve(x), f.resolve(y));
+                    if let Some(k) = iconst_sext(f, y) {
+                        off = off.wrapping_add(k);
+                        cur = x;
+                    } else if let Some(k) = iconst_sext(f, x) {
+                        off = off.wrapping_add(k);
+                        cur = y;
+                    } else {
+                        break;
+                    }
+                }
+                Some(&InstData::Binary { op: BinaryOp::Isub, args: [x, y] }) => {
+                    let (x, y) = (f.resolve(x), f.resolve(y));
+                    if let Some(k) = iconst_sext(f, y) {
+                        off = off.wrapping_sub(k);
+                        cur = x;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        *diff = norm(diff.wrapping_add(off.wrapping_mul(coeff)));
+        add_atom(terms, AddrAtom::Val(cur), coeff);
+    };
+
+    add_peeled(&mut terms, &mut diff, addr_a, 1);
+    add_peeled(&mut terms, &mut diff, addr_s, -1);
+
+    // Expand linear arithmetic level-by-level so identical subtrees cancel
+    // immediately without being expanded.
+    const MAX_ROUNDS: usize = 8;
+    const MAX_TERMS: usize = 16;
+    let mut expanded_header = false;
+    for _ in 0..MAX_ROUNDS {
+        if terms.is_empty() {
+            return Some(diff);
+        }
+        if terms.len() > MAX_TERMS {
+            return None;
+        }
+        let mut next: SmallVec<[(AddrAtom, i64); 8]> = SmallVec::new();
+        let mut progress = false;
+        for &(atom, coeff) in &terms {
+            let AddrAtom::Val(v) = atom else {
+                add_atom(&mut next, atom, coeff);
+                continue;
+            };
+            if f.value_type(v) == pt {
+                match f.value_inst_data(v) {
+                    Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
+                        add_peeled(&mut next, &mut diff, x, coeff);
+                        add_peeled(&mut next, &mut diff, y, coeff);
+                        progress = true;
+                        continue;
+                    }
+                    Some(&InstData::Binary { op: BinaryOp::Isub, args: [x, y] }) => {
+                        add_peeled(&mut next, &mut diff, x, coeff);
+                        add_peeled(&mut next, &mut diff, y, coeff.wrapping_neg());
+                        progress = true;
+                        continue;
+                    }
+                    Some(&InstData::Binary { op: BinaryOp::Imul, args: [x, y] }) => {
+                        let (x, y) = (f.resolve(x), f.resolve(y));
+                        if let Some(k) = iconst_sext(f, y) {
+                            add_peeled(&mut next, &mut diff, x, coeff.wrapping_mul(k));
+                            progress = true;
+                            continue;
+                        }
+                        if let Some(k) = iconst_sext(f, x) {
+                            add_peeled(&mut next, &mut diff, y, coeff.wrapping_mul(k));
+                            progress = true;
+                            continue;
+                        }
+                    }
+                    Some(&InstData::Binary { op: BinaryOp::Ishl, args: [x, y] }) => {
+                        let (x, y) = (f.resolve(x), f.resolve(y));
+                        if let Some((_, k)) = iconst_of(f, y) {
+                            let amt = (k as u32) & (pt.bits() - 1);
+                            add_peeled(&mut next, &mut diff, x, coeff.wrapping_mul(1i64.wrapping_shl(amt)));
+                            progress = true;
+                            continue;
+                        }
+                    }
+                    Some(&InstData::Unary { op: UnaryOp::Ineg, arg, .. }) => {
+                        add_peeled(&mut next, &mut diff, arg, coeff.wrapping_neg());
+                        progress = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            add_atom(&mut next, atom, coeff);
+        }
+        if !progress {
+            if !expanded_header
+                && let Some((h, entry_args)) = header_entry
+            {
+                // Fall back to iteration-0 values of header params (handles
+                // separate pointer inductions derived from the same base).
+                expanded_header = true;
+                let mut subst: SmallVec<[(AddrAtom, i64); 8]> = SmallVec::new();
+                for &(atom, coeff) in &next {
+                    if let AddrAtom::Val(v) = atom
+                        && let ValueDef::Param(pb, idx) = f.value_def(v)
+                        && pb == h
+                        && let Some(&init) = entry_args.get(idx as usize)
+                    {
+                        add_peeled(&mut subst, &mut diff, init, coeff);
+                        progress = true;
+                    } else {
+                        add_atom(&mut subst, atom, coeff);
+                    }
+                }
+                next = subst;
+            }
+            if !progress {
+                break;
+            }
+        }
+        terms = next;
+    }
+
+    terms.is_empty().then_some(diff)
+}
+
 fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
     let (&h, &b) = (chain.first()?, chain.last()?);
     if chain.len() < 2 || chain.len() > MAX_CHAIN {
@@ -997,6 +1216,12 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
     let in_loop = an.in_loop;
     let rev = an.rev;
     accesses.retain(|&(i, st)| st || kinds.contains_key(&f.first_result(i)));
+    let uf = if an.nvec <= MAX_VEC_FOR_UF2 { 2 } else { 1 };
+    let min_len = 16u64 * uf as u64;
+    let entry_args: Option<SmallVec<[Value; 8]>> = match entries[..] {
+        [(t, e)] => Some(f.list(edge(f, t, e as usize).args).iter().map(|&v| f.resolve(v)).collect()),
+        _ => None,
+    };
     // Runtime checks: each store against every other access.
     let mut checks: Vec<(Inst, Inst)> = Vec::new();
     let accesses: SmallVec<[_; 8]> = accesses.into_iter().map(|(i, store)| {
@@ -1033,6 +1258,25 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
             if distinct || (!f.noalias_args.is_empty() && apart()) {
                 continue;
             }
+            if rev.contains(&s) == rev.contains(&a)
+                && let Some(diff) = const_addr_diff(f, sa.0, sa.1, aa.0, aa.1, entry_args.as_deref().map(|a| (h, a)))
+            {
+                // Soundness invariant: every classified access in `accesses`
+                // has unit element stride (`+w/8` if not in `rev`, `-w/8` if
+                // in `rev`). Because `rev.contains(&s) == rev.contains(&a)`,
+                // an iteration-0 byte difference `diff` stays constant across
+                // every iteration of the loop.
+                if diff == 0 {
+                    // Same address in every iteration: no cross-lane overlap.
+                    continue;
+                }
+                if diff.unsigned_abs() < min_len {
+                    // `[s0, s0 + len)` and `[s0 + diff, s0 + diff + len)` with
+                    // `len >= 16 * uf` always overlap: a runtime check would
+                    // fail on every entry and leave a dead vector loop.
+                    return None;
+                }
+            }
             checks.push((s, a));
             if checks.len() > MAX_CHECKS {
                 return None;
@@ -1048,7 +1292,6 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
             }
         }
     }
-    let uf = if an.nvec <= MAX_VEC_FOR_UF2 { 2 } else { 1 };
     let plan = Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, uf, rev, guards };
     // wasm32: only what the SIMD128 lowering supports.
     if f.ptr_32 && !wasm_plan_ok(f, &plan) {
@@ -1760,8 +2003,11 @@ block0(displacement: i64, n: i64):
         check(LOOP, 2, &[0, 4, 64]);
         let same_root = LOOP.replace("block0(dst:", "  noalias_args 0\nblock0(dst:")
             .replace("from = iadd src, offset", "from = iadd dst, offset")
-            .replace("store aligned y, to", "store aligned y, to+4");
+            .replace("store aligned y, to", "store aligned y, to+32");
         check(&same_root, 2, &[0, 64]);
+        // At +4 (< 16 * uf = 32), the ranges overlap whenever K != 0: keep scalar.
+        let always_overlapping = same_root.replace("store aligned y, to+32", "store aligned y, to+4");
+        assert!(!optimize(&always_overlapping).2);
     }
 
     #[test]
@@ -2393,5 +2639,323 @@ block0(nbuf: i64, na: i64, nb: i64, sel: i64, disp: i64):
         // An induction that must keep equal to a bound holds for one iteration only.
         let eq = "  same = icmp eq i, sel\n  brif same, block2, block9\n";
         assert!(!vectorize_kernel(&guarded(Elem::F64, false, true, eq, &default_mem())).2);
+    }
+
+    #[test]
+    fn static_self_overlap_forward_shift_stays_scalar() {
+        // `for i in 0..r { a[i] = a[i + 1]; }` in the exact bounds-checked `base + (i + 1) * 8` form
+        // produced for `bench/programs/fannkuch.rs:23`.
+        let shifted_idx = r#"
+decl @panic_bounds(i64, i64) import
+func @kernel(i64, i64, i64) local {
+block0(base: i64, r: i64, len: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  p = nonnull.i64 base
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ugt r, i
+  brif go, block2, block4
+block2:
+  ip1 = iadd one, i
+  ok = icmp ugt len, ip1
+  brif ok, block3, block5
+block3:
+  off1 = ishl ip1, three
+  pa = iadd p, off1
+  x = load.i64 notrap pa
+  off0 = ishl i, three
+  ps = iadd p, off0
+  store notrap x, ps
+  jump block1(ip1)
+block4:
+  return
+block5: cold
+  call @panic_bounds(ip1, len)
+  trap 1
+}
+"#;
+        let (_, opt, changed) = vectorize_kernel(shifted_idx);
+        assert!(!changed, "{}", opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap());
+
+        // Same loop with immediate offset `load.i64 notrap ps+8`.
+        let imm_offset = r#"
+func @kernel(i64, i64) local {
+block0(base: i64, r: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, r
+  brif go, block2, block3
+block2:
+  off = ishl i, three
+  ps = iadd base, off
+  x = load.i64 notrap ps+8
+  store notrap x, ps
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+"#;
+        let (_, opt, changed) = vectorize_kernel(imm_offset);
+        assert!(!changed, "{}", opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap());
+
+        // Same loop with `iadd(ps, 8)`.
+        let add_offset = r#"
+func @kernel(i64, i64) local {
+block0(base: i64, r: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  eight = iconst.i64 8
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, r
+  brif go, block2, block3
+block2:
+  off = ishl i, three
+  ps = iadd base, off
+  pa = iadd ps, eight
+  x = load.i64 notrap pa
+  store notrap x, ps
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+"#;
+        let (_, opt, changed) = vectorize_kernel(add_offset);
+        assert!(!changed, "{}", opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap());
+    }
+
+    #[test]
+    fn static_self_overlap_backward_shift_stays_scalar() {
+        // `for i in 0..r { a[i + 1] = a[i]; }`: negative offset difference (`-8`).
+        let source = r#"
+func @kernel(i64, i64) local {
+block0(base: i64, r: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, r
+  brif go, block2, block3
+block2:
+  off0 = ishl i, three
+  pa = iadd base, off0
+  x = load.i64 notrap pa
+  ip1 = iadd i, one
+  off1 = ishl ip1, three
+  ps = iadd base, off1
+  store notrap x, ps
+  jump block1(ip1)
+block3:
+  return
+}
+"#;
+        let (_, opt, changed) = vectorize_kernel(source);
+        assert!(!changed, "{}", opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap());
+    }
+
+    #[test]
+    fn distinct_slices_shifted_copy_still_vectorizes() {
+        // `for i in 0..r { a[i] = b[i + 1]; }`: different bases still vectorize.
+        let source = r#"
+func @kernel(i64, i64, i64) local {
+block0(a: i64, b: i64, r: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, r
+  brif go, block2, block3
+block2:
+  ip1 = iadd i, one
+  off1 = ishl ip1, three
+  pb = iadd b, off1
+  x = load.i64 notrap pb
+  off0 = ishl i, three
+  pa = iadd a, off0
+  store notrap x, pa
+  jump block1(ip1)
+block3:
+  return
+}
+"#;
+        let (_, opt, changed) = vectorize_kernel(source);
+        assert!(changed);
+        let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+        assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { ty: Type::V128, .. })), "{f}");
+    }
+
+    #[test]
+    fn same_element_update_still_vectorizes_without_overlap_check() {
+        // `for i in 0..r { a[i] = a[i] + 1; }` with two distinct address SSA values computing
+        // the exact same address (`diff == 0`): vectorizes without emitting an overlap check.
+        let source = r#"
+func @kernel(i64, i64) local {
+block0(base: i64, r: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  eight = iconst.i64 8
+  base_p = iadd base, eight
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, r
+  brif go, block2, block3
+block2:
+  off0 = ishl i, three
+  pa = iadd base, off0
+  x = load.i64 notrap pa
+  y = iadd x, one
+  im1 = isub i, one
+  off1 = ishl im1, three
+  ps = iadd base_p, off1
+  store notrap y, ps
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+"#;
+        let (_, opt, changed) = vectorize_kernel(source);
+        assert!(changed);
+        assert!(vector_ops(&opt).iter().any(|d| matches!(*d, InstData::VBinary { op: BinaryOp::Iadd, shape: VecShape::I64x2, .. })));
+        let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Icmp { cc: IntCC::Ule, .. })), "{f}");
+    }
+
+    #[test]
+    fn shift_at_or_above_min_vector_width_keeps_runtime_check() {
+        // `for i in 0..r { a[i] = a[i + 4]; }` on i64 (`diff == 32 == 16 * uf`):
+        // does not overlap when `K == 4`, so it still vectorizes with a runtime check.
+        let source = r#"
+func @kernel(i64, i64) local {
+block0(base: i64, r: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  four = iconst.i64 4
+  three = iconst.i64 3
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, r
+  brif go, block2, block3
+block2:
+  ip4 = iadd i, four
+  off4 = ishl ip4, three
+  pa = iadd base, off4
+  x = load.i64 notrap pa
+  off0 = ishl i, three
+  ps = iadd base, off0
+  store notrap x, ps
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+"#;
+        let (_, opt, changed) = vectorize_kernel(source);
+        assert!(changed);
+        let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+        assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Icmp { cc: IntCC::Ule, .. })), "{f}");
+    }
+
+    #[test]
+    fn header_entry_pointer_ivs_diff0_overlap_and_gap_refine_scalar() {
+        let drive = r#"
+func @drive(i64, i64) export {
+block0(disp: i64, n: i64):
+  m = symbol_addr @mem
+  b = iadd m, disp
+  call @kernel(b, n)
+  return
+}
+"#;
+        let make = |q_init: &str, q_step: i64, load_addr: &str, preamble: &str| {
+            format!(
+                r#"
+data @mem local data align 16 zero 1024
+func @kernel(i64, i64) local {{
+block0(base: i64, n: i64):
+  zero = iconst.i64 0
+  {preamble}
+  jump block1(zero, base, {q_init})
+block1(i: i64, p: i64, q: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  three = iconst.i64 3
+  off = ishl i, three
+  {load_addr}
+  x = load.i64 pa
+  one = iconst.i64 1
+  y = iadd x, one
+  store y, p
+  next = iadd i, one
+  eight = iconst.i64 8
+  qs = iconst.i64 {q_step}
+  pn = iadd p, eight
+  qn = iadd q, qs
+  jump block1(next, pn, qn)
+block3:
+  return
+}}
+{drive}"#
+            )
+        };
+        let check = |src: &str, disps: &[i64], ns: &[i64]| -> (bool, usize) {
+            let (orig, opt, changed) = vectorize_kernel(src);
+            let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+            let ule = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Icmp { cc: IntCC::Ule, .. })).count();
+            let driver = orig.decls.func_by_name("drive").unwrap();
+            for &d in disps {
+                for &n in ns {
+                    let args = [Val::i64(d), Val::i64(n)];
+                    let before = run_outcome(&orig, driver, &args, 100_000);
+                    assert!(before.result.is_ok(), "{args:?}: {:?}", before.result);
+                    let after = run_outcome(&opt, driver, &args, 100_000);
+                    check_refines(&before, &after).unwrap_or_else(|e| panic!("{args:?}: {e}\n{f}"));
+                }
+            }
+            (changed, ule)
+        };
+
+        // Two pointer IVs with identical entry address (`pa = q - 8*i` with q step 16 -> stride +8):
+        // exercises header-entry substitution, skips overlap check, and refines scalar execution.
+        let (changed, ule) = check(&make("base", 16, "pa = isub q, off", ""), &[0, 8, 64], &[0, 1, 3, 4, 5, 8, 9, 16, 33]);
+        assert!(changed && ule == 0, "expected vectorized without overlap guard, got changed={changed} ule={ule}");
+
+        // Entry difference +8 or -8: statically overlapping (< 16*uf) -> kept scalar.
+        let (changed, _) = check(
+            &make("b8", 16, "pa = isub q, off", "eightc = iconst.i64 8\n  b8 = iadd base, eightc"),
+            &[0, 64],
+            &[0, 1, 4, 8, 16, 33],
+        );
+        assert!(!changed, "entry diff +8 must stay scalar");
+        let (changed, _) = check(
+            &make("bm8", 16, "pa = isub q, off", "eightc = iconst.i64 8\n  bm8 = isub base, eightc"),
+            &[64],
+            &[0, 1, 4, 8, 16, 33],
+        );
+        assert!(!changed, "entry diff -8 must stay scalar");
+
+        // Entry difference +32 (>= 16*uf): keeps runtime overlap check and refines scalar.
+        let (changed, ule) = check(
+            &make("b32", 16, "pa = isub q, off", "c32 = iconst.i64 32\n  b32 = iadd base, c32"),
+            &[0, 64],
+            &[0, 1, 4, 8, 16, 33],
+        );
+        assert!(changed && ule >= 2, "entry diff +32 must keep runtime overlap guard");
+
+        // Reversed load (`q` steps -8) with same start as forward store: must keep runtime check.
+        let (changed, ule) = check(&make("base", -8, "pa = iadd q, zero", ""), &[256], &[0, 1, 4, 8, 16, 31]);
+        assert!(!changed || ule >= 2, "reversed load vs forward store must never skip overlap guard");
     }
 }

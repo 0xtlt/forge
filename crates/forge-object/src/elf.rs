@@ -16,14 +16,17 @@
 
 use forge_codegen::{Arch, CompiledFunction, RelocKind, Triple, UnwindInfo};
 use forge_ir::{DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
-use object::write::{Object, Relocation, SectionId, StandardSection, Symbol, SymbolSection};
+use object::write::{Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection};
 use object::{
     Architecture, BinaryFormat, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope, elf,
 };
 
 use crate::symbols::Symbols;
-use crate::fold::{ANON_DATA_PREFIX, fold_identical};
+use crate::fold::{ANON_DATA_PREFIX, fold_identical, is_anon_const};
 use crate::{ObjectError, ObjectOptions};
+
+/// ELF section type for the address-significance table read by `lld --icf=safe`.
+const SHT_LLVM_ADDRSIG: u32 = 0x6fff_4c03;
 
 fn scope_of(l: Linkage) -> (SymbolScope, bool) {
     match l {
@@ -113,10 +116,12 @@ pub(crate) fn write(
     let mut data_sec: Vec<Option<SectionId>> = vec![None; decls.datas.len()];
     let mut data_base: Vec<u64> = vec![0; decls.datas.len()];
     let mut section_writable: rustc_hash::FxHashMap<&str, bool> = Default::default();
+    let mut section_used: rustc_hash::FxHashMap<&str, bool> = Default::default();
     for d in decls.datas.iter().filter(|d| d.linkage.is_definition()) {
         if let Some(name) = d.section.as_deref() {
             let writable = matches!(d.kind, DataKind::Writable | DataKind::Zeroed) || !d.relocs.is_empty();
             *section_writable.entry(name).or_insert(false) |= writable;
+            *section_used.entry(name).or_insert(false) |= d.used;
         }
     }
     let mut named_secs: rustc_hash::FxHashMap<&str, SectionId> = Default::default();
@@ -140,7 +145,7 @@ pub(crate) fn write(
             && !d.bytes.is_empty()
         {
             let std = match d.kind {
-                DataKind::ReadOnly if d.relocs.is_empty() => StandardSection::ReadOnlyData,
+                DataKind::ReadOnly if d.relocs.is_empty() || opts.static_reloc => StandardSection::ReadOnlyData,
                 DataKind::ReadOnly => StandardSection::ReadOnlyDataWithRel,
                 _ => StandardSection::Data,
             };
@@ -185,6 +190,9 @@ pub(crate) fn write(
                 if writable {
                     sh_flags |= u64::from(elf::SHF_WRITE);
                 }
+                if section_used.get(name).copied().unwrap_or(false) {
+                    sh_flags |= u64::from(elf::SHF_GNU_RETAIN);
+                }
                 obj.section_mut(sec).flags = object::SectionFlags::Elf { sh_flags };
                 sec
             });
@@ -194,7 +202,7 @@ pub(crate) fn write(
         }
         let all_zero = d.relocs.is_empty() && d.bytes.iter().all(|&b| b == 0);
         let std = match d.kind {
-            DataKind::ReadOnly if d.relocs.is_empty() => StandardSection::ReadOnlyData,
+            DataKind::ReadOnly if d.relocs.is_empty() || opts.static_reloc => StandardSection::ReadOnlyData,
             DataKind::ReadOnly => StandardSection::ReadOnlyDataWithRel,
             DataKind::MachOInitFuncs | DataKind::MachOConstInitFuncs => return Err(ObjectError("Mach-O initializers require a Mach-O target".into())),
             DataKind::Writable => StandardSection::Data,
@@ -209,8 +217,16 @@ pub(crate) fn write(
             obj.set_section_data(sec, d.bytes.as_slice(), align);
             obj.set_symbol_data(sym, sec, 0, d.bytes.len() as u64);
         }
+        if d.used {
+            let object::SectionFlags::Elf { sh_flags } = obj.section_flags_mut(sec) else { unreachable!() };
+            *sh_flags |= u64::from(elf::SHF_GNU_RETAIN);
+        }
         data_sec[i] = Some(sec);
     }
+
+    // Symbols whose address is observed by non-call code relocations or
+    // data relocations (for `.llvm_addrsig`, consumed by `lld --icf=safe`).
+    let mut addrsig_syms: rustc_hash::FxHashSet<SymbolId> = Default::default();
 
     // Code relocations.
     for (k, (id, cf)) in funcs.iter().enumerate() {
@@ -230,6 +246,10 @@ pub(crate) fn write(
             let r_type = r_type
                 .ok_or_else(|| ObjectError(format!("{}: relocation {:?} on {word:#010x} has no ELF form", decls.func(*id).name, r.kind)))?;
             let symbol = syms.target(&mut obj, r.target);
+            // Direct call/tailcall relocations do not take the callee's address.
+            if !matches!(r.kind, RelocKind::X86CallPc32 | RelocKind::Arm64Call26) {
+                addrsig_syms.insert(symbol);
+            }
             obj.add_relocation(
                 func_sec[k],
                 Relocation { offset: r.offset as u64, symbol, addend, flags: RelocationFlags::Elf { r_type } },
@@ -241,11 +261,21 @@ pub(crate) fn write(
     // Data relocations.
     for (i, d) in decls.datas.iter().enumerate() {
         let Some(sec) = data_sec[i] else { continue };
+        let anon_const = is_anon_const(d);
         for r in &d.relocs {
             let symbol = match r.target {
                 IrSymbol::Func(f) => syms.func(&mut obj, f),
                 IrSymbol::Data(t) => syms.data(&mut obj, t),
             };
+            // Non-anonymous data (user statics, `.init_array`, etc.) makes
+            // every referenced symbol address-significant. Anonymous read-only
+            // allocations (`__forge_alloc.*`, which include Rust vtables and
+            // promoted constants) keep referenced non-anonymous statics unique,
+            // while leaving vtable function targets foldable (matching rustc's
+            // `unnamed_addr` on Rust functions).
+            if !anon_const || matches!(r.target, IrSymbol::Data(_)) {
+                addrsig_syms.insert(symbol);
+            }
             obj.add_relocation(
                 sec,
                 Relocation {
@@ -286,7 +316,205 @@ pub(crate) fn write(
     // Non-executable stack.
     obj.add_section(Vec::new(), b".note.GNU-stack".to_vec(), SectionKind::Other);
 
-    obj.write().map_err(|e| ObjectError(e.to_string()))
+    // Address-significance table for `lld --icf=safe`: `object::write` sets
+    // `sh_link: 0` on custom sections and reorders local/global symbols during
+    // `write()`, so we emit the section header here and patch `sh_link` plus
+    // exact finalized ULEB128 `.symtab` indices right after `obj.write()`.
+    let addrsig_sec = obj.add_section(Vec::new(), b".llvm_addrsig".to_vec(), SectionKind::Elf(SHT_LLVM_ADDRSIG));
+    obj.section_mut(addrsig_sec).flags = object::SectionFlags::Elf { sh_flags: u64::from(elf::SHF_EXCLUDE) };
+
+    let mut wanted_addrsig: rustc_hash::FxHashSet<(&[u8], u8, bool)> =
+        rustc_hash::FxHashSet::with_capacity_and_hasher(addrsig_syms.len(), Default::default());
+    for &sym_id in &addrsig_syms {
+        let sym = obj.symbol(sym_id);
+        if matches!(sym.kind, SymbolKind::Section | SymbolKind::File) || sym.name.is_empty() {
+            continue;
+        }
+        if let SymbolFlags::Elf { st_info, .. } = obj.symbol_flags(sym) {
+            wanted_addrsig.insert((sym.name.as_slice(), st_info, sym.is_undefined()));
+        }
+    }
+
+    let mut bytes = obj.write().map_err(|e| ObjectError(e.to_string()))?;
+    populate_addrsig(&mut bytes, &wanted_addrsig)?;
+    Ok(bytes)
+}
+
+/// Populates `.llvm_addrsig` with ULEB128-encoded 1-based `.symtab` indices
+/// for every symbol in `wanted` and sets its `sh_link` to the `.symtab`
+/// section index. Preserves all ELF64 invariants including `SHN_XINDEX`
+/// (`e_shnum == 0`) and 8-byte alignment of `e_shoff`.
+fn populate_addrsig(
+    bytes: &mut Vec<u8>,
+    wanted: &rustc_hash::FxHashSet<(&[u8], u8, bool)>,
+) -> Result<(), ObjectError> {
+    const EHDR_SIZE: usize = 64;
+    const SHDR_SIZE: usize = 64;
+    const SYM_SIZE: usize = 24;
+    let u16_at = |buf: &[u8], off: usize| -> Result<u16, ObjectError> {
+        let s: [u8; 2] = buf.get(off..off + 2).ok_or_else(|| ObjectError("truncated ELF64 header".into()))?.try_into().unwrap();
+        Ok(u16::from_le_bytes(s))
+    };
+    let u32_at = |buf: &[u8], off: usize| -> Result<u32, ObjectError> {
+        let s: [u8; 4] = buf.get(off..off + 4).ok_or_else(|| ObjectError("truncated ELF64 table".into()))?.try_into().unwrap();
+        Ok(u32::from_le_bytes(s))
+    };
+    let u64_at = |buf: &[u8], off: usize| -> Result<u64, ObjectError> {
+        let s: [u8; 8] = buf.get(off..off + 8).ok_or_else(|| ObjectError("truncated ELF64 table".into()))?.try_into().unwrap();
+        Ok(u64::from_le_bytes(s))
+    };
+
+    if bytes.len() < EHDR_SIZE {
+        return Err(ObjectError("truncated ELF64 header".into()));
+    }
+    let e_shoff = usize::try_from(u64_at(bytes, 40)?).map_err(|_| ObjectError("ELF64 e_shoff overflow".into()))?;
+    let e_shentsize = usize::from(u16_at(bytes, 58)?);
+    if e_shentsize != SHDR_SIZE {
+        return Err(ObjectError(format!("unexpected ELF64 e_shentsize {e_shentsize}")));
+    }
+    let e_shnum_raw = u16_at(bytes, 60)?;
+    let shnum = if e_shnum_raw == 0 {
+        usize::try_from(u64_at(bytes, e_shoff + 32)?).map_err(|_| ObjectError("ELF64 shnum overflow".into()))?
+    } else {
+        usize::from(e_shnum_raw)
+    };
+    let shdrs_end = e_shoff
+        .checked_add(shnum.checked_mul(SHDR_SIZE).ok_or_else(|| ObjectError("ELF64 shdr size overflow".into()))?)
+        .ok_or_else(|| ObjectError("ELF64 shdr range overflow".into()))?;
+    if shdrs_end > bytes.len() {
+        return Err(ObjectError("ELF64 section header table out of bounds".into()));
+    }
+
+    let mut symtab_idx: Option<usize> = None;
+    let mut addrsig_idx: Option<usize> = None;
+    for idx in 0..shnum {
+        let sh_type = u32_at(bytes, e_shoff + idx * SHDR_SIZE + 4)?;
+        if sh_type == elf::SHT_SYMTAB {
+            symtab_idx = Some(idx);
+        } else if sh_type == SHT_LLVM_ADDRSIG {
+            addrsig_idx = Some(idx);
+        }
+    }
+    let symtab_idx = symtab_idx.ok_or_else(|| ObjectError("missing ELF64 .symtab section".into()))?;
+    let addrsig_idx = addrsig_idx.ok_or_else(|| ObjectError("missing ELF64 .llvm_addrsig section".into()))?;
+    let symtab_link = u32::try_from(symtab_idx).map_err(|_| ObjectError("ELF64 symtab section index overflow".into()))?;
+
+    let mut payload = Vec::new();
+    if !wanted.is_empty() {
+        let symtab_hdr = e_shoff + symtab_idx * SHDR_SIZE;
+        let symtab_off = usize::try_from(u64_at(bytes, symtab_hdr + 24)?).map_err(|_| ObjectError("ELF64 symtab offset overflow".into()))?;
+        let symtab_size = usize::try_from(u64_at(bytes, symtab_hdr + 32)?).map_err(|_| ObjectError("ELF64 symtab size overflow".into()))?;
+        let strtab_idx = u32_at(bytes, symtab_hdr + 40)? as usize;
+        if strtab_idx >= shnum {
+            return Err(ObjectError("ELF64 .symtab sh_link out of bounds".into()));
+        }
+        let strtab_hdr = e_shoff + strtab_idx * SHDR_SIZE;
+        let strtab_off = usize::try_from(u64_at(bytes, strtab_hdr + 24)?).map_err(|_| ObjectError("ELF64 strtab offset overflow".into()))?;
+        let strtab_size = usize::try_from(u64_at(bytes, strtab_hdr + 32)?).map_err(|_| ObjectError("ELF64 strtab size overflow".into()))?;
+        let symtab_end = symtab_off.checked_add(symtab_size).ok_or_else(|| ObjectError("ELF64 symtab end overflow".into()))?;
+        let strtab_end = strtab_off.checked_add(strtab_size).ok_or_else(|| ObjectError("ELF64 strtab end overflow".into()))?;
+        let symtab = bytes.get(symtab_off..symtab_end).ok_or_else(|| ObjectError("ELF64 .symtab out of bounds".into()))?;
+        let strtab = bytes.get(strtab_off..strtab_end).ok_or_else(|| ObjectError("ELF64 .strtab out of bounds".into()))?;
+        let num_syms = symtab_size / SYM_SIZE;
+        let mut matched_keys: rustc_hash::FxHashSet<(&[u8], u8, bool)> =
+            rustc_hash::FxHashSet::with_capacity_and_hasher(wanted.len(), Default::default());
+        for sym_idx in 1..num_syms {
+            let entry = &symtab[sym_idx * SYM_SIZE..(sym_idx + 1) * SYM_SIZE];
+            let st_name = u32::from_le_bytes(entry[0..4].try_into().unwrap()) as usize;
+            let st_info = entry[4];
+            let st_shndx = u16::from_le_bytes(entry[6..8].try_into().unwrap());
+            let st_type = st_info & 0x0f;
+            if st_name == 0 || matches!(st_type, elf::STT_SECTION | elf::STT_FILE) {
+                continue;
+            }
+            let tail = strtab.get(st_name..).ok_or_else(|| ObjectError("ELF64 st_name out of bounds".into()))?;
+            let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+            let name = &tail[..end];
+            let undefined = st_shndx == elf::SHN_UNDEF;
+            let key = (name, st_info, undefined);
+            if wanted.contains(&key) {
+                uleb(&mut payload, sym_idx as u64);
+                matched_keys.insert(key);
+            }
+        }
+        if matched_keys.len() != wanted.len() {
+            return Err(ObjectError(format!(
+                "ELF64 .llvm_addrsig matched {} of {} address-significant symbols",
+                matched_keys.len(),
+                wanted.len()
+            )));
+        }
+    }
+
+    if payload.is_empty() {
+        let link_off = e_shoff + addrsig_idx * SHDR_SIZE + 40;
+        bytes[link_off..link_off + 4].copy_from_slice(&symtab_link.to_le_bytes());
+    } else if shdrs_end == bytes.len() {
+        // Canonical layout: place `.llvm_addrsig` bytes before the 8-byte
+        // aligned section header table at EOF.
+        let mut shdrs = bytes.split_off(e_shoff);
+        let data_off = bytes.len() as u64;
+        bytes.extend_from_slice(&payload);
+        while bytes.len() % 8 != 0 {
+            bytes.push(0);
+        }
+        let new_shoff = bytes.len() as u64;
+        let hdr = addrsig_idx * SHDR_SIZE;
+        shdrs[hdr + 24..hdr + 32].copy_from_slice(&data_off.to_le_bytes());
+        shdrs[hdr + 32..hdr + 40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        shdrs[hdr + 40..hdr + 44].copy_from_slice(&symtab_link.to_le_bytes());
+        bytes.extend_from_slice(&shdrs);
+        bytes[40..48].copy_from_slice(&new_shoff.to_le_bytes());
+    } else {
+        let data_off = bytes.len() as u64;
+        bytes.extend_from_slice(&payload);
+        let hdr = e_shoff + addrsig_idx * SHDR_SIZE;
+        bytes[hdr + 24..hdr + 32].copy_from_slice(&data_off.to_le_bytes());
+        bytes[hdr + 32..hdr + 40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes[hdr + 40..hdr + 44].copy_from_slice(&symtab_link.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Relocatable partial links (`ld -r` / `rust-lld -flavor gnu -r`) keep
+/// `SHT_LLVM_ADDRSIG` sections with `sh_link = 0` and stale symbol indices,
+/// causing final `lld --icf=safe` links to emit warnings. Neutralize any
+/// unlinked `SHT_LLVM_ADDRSIG` section header in a little-endian ELF64 object
+/// to an empty excluded `SHT_PROGBITS` section so final links stay quiet and
+/// conservatively preserve the joined object.
+pub fn neutralize_unlinked_addrsig(bytes: &mut [u8]) {
+    const EHDR_SIZE: usize = 64;
+    const SHDR_SIZE: usize = 64;
+    if bytes.len() < EHDR_SIZE || &bytes[0..6] != b"\x7fELF\x02\x01" {
+        return;
+    }
+    let e_shoff = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+    let e_shentsize = u16::from_le_bytes(bytes[58..60].try_into().unwrap()) as usize;
+    let e_shnum_raw = u16::from_le_bytes(bytes[60..62].try_into().unwrap());
+    if e_shentsize != SHDR_SIZE || e_shoff == 0 || e_shoff + SHDR_SIZE > bytes.len() {
+        return;
+    }
+    let shnum = if e_shnum_raw == 0 {
+        u64::from_le_bytes(bytes[e_shoff + 32..e_shoff + 40].try_into().unwrap()) as usize
+    } else {
+        usize::from(e_shnum_raw)
+    };
+    let Some(shdrs_end) = shnum.checked_mul(SHDR_SIZE).and_then(|n| e_shoff.checked_add(n)) else {
+        return;
+    };
+    if shdrs_end > bytes.len() {
+        return;
+    }
+    for idx in 0..shnum {
+        let hdr = e_shoff + idx * SHDR_SIZE;
+        let sh_type = u32::from_le_bytes(bytes[hdr + 4..hdr + 8].try_into().unwrap());
+        let sh_link = u32::from_le_bytes(bytes[hdr + 40..hdr + 44].try_into().unwrap());
+        if sh_type == SHT_LLVM_ADDRSIG && sh_link == 0 {
+            bytes[hdr + 4..hdr + 8].copy_from_slice(&elf::SHT_PROGBITS.to_le_bytes());
+            bytes[hdr + 8..hdr + 16].copy_from_slice(&u64::from(elf::SHF_EXCLUDE).to_le_bytes());
+            bytes[hdr + 32..hdr + 40].copy_from_slice(&0u64.to_le_bytes());
+        }
+    }
 }
 
 /// The ELF relocation type for `kind` applied to the instruction `word`.
@@ -832,7 +1060,7 @@ block0(v0: i64):
             (func("d"), cf(&[0x1400_0000], call("b"))),
         ];
         let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
-        let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, fold_identical: true }).unwrap();
+        let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, fold_identical: true, ..Default::default() }).unwrap();
         let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
         let names: Vec<_> = obj.sections().map(|s| s.name().unwrap().to_string()).collect();
         for (sec, present) in [
@@ -929,7 +1157,7 @@ block0(v0: i64):
         let g = CompiledFunction { code: code(&[0xD65F_03C0]), align: 4, ..Default::default() };
         let funcs = [(m.decls.func_by_name("g").unwrap(), g)];
         let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
-        write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: true }).unwrap()
+        write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: true, ..Default::default() }).unwrap()
     }
 
     #[test]
@@ -957,6 +1185,22 @@ block0(v0: i64):
         let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
         let header = obj.section_by_name("my_consts").unwrap().elf_section_header();
         assert_eq!(header.sh_flags(e), u64::from(elf::SHF_ALLOC));
+    }
+
+    #[test]
+    fn used_statics_get_gnu_retain() {
+        for (named, section_name) in [(false, ".rodata.reg"), (true, "my_registry")] {
+            let section = if named { " section \"my_registry\"" } else { "" };
+            let src = format!("data @reg local rodata align 1 = \"x\" used{section}\n");
+            let m = forge_ir::parse::parse_module(&src).unwrap();
+            let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+            let bytes = write(&triple, &m.decls, &[], &ObjectOptions { unwind_info: false, ..Default::default() }).unwrap();
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            let sec = obj.section_by_name(section_name).unwrap();
+            assert_eq!(sec.data().unwrap(), b"x");
+            let flags = sec.elf_section_header().sh_flags(object::Endianness::Little);
+            assert_eq!(flags & u64::from(elf::SHF_GNU_RETAIN), u64::from(elf::SHF_GNU_RETAIN));
+        }
     }
 
     #[test]
@@ -990,7 +1234,7 @@ block0(v0: i64):
             let triple = Triple::parse(target).unwrap();
             for decls in [&m.decls, &empty.decls] {
                 for unwind_info in [false, true] {
-                    objects.push(crate::write_object(&triple, decls, &[], &ObjectOptions { unwind_info, fold_identical: true }).unwrap());
+                    objects.push(crate::write_object(&triple, decls, &[], &ObjectOptions { unwind_info, fold_identical: true, ..Default::default() }).unwrap());
                 }
             }
         }
@@ -1405,5 +1649,409 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
             let weak_sym = obj.symbol_by_name("_ZN7SkPaint5resetEv").unwrap();
             assert!(weak_sym.is_weak() && weak_sym.is_undefined(), "{triple_str}");
         }
+    }
+
+    fn decode_uleb_list(mut bytes: &[u8]) -> Vec<u64> {
+        let mut out = Vec::new();
+        while !bytes.is_empty() {
+            let (mut val, mut shift) = (0u64, 0u32);
+            loop {
+                let b = bytes[0];
+                bytes = &bytes[1..];
+                val |= u64::from(b & 0x7f) << shift;
+                if b & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            out.push(val);
+        }
+        out
+    }
+
+    #[test]
+    fn llvm_addrsig_section_and_soundness() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+decl @direct_imp() import
+decl @addr_imp() import
+decl @vtable_imp() import
+data @named_static export rodata align 8 = "\01\00\00\00\00\00\00\00"
+data @static_from_anon export rodata align 8 = "\02\00\00\00\00\00\00\00"
+data @__forge_alloc.0 local rodata align 1 = "hi\00"
+data @__forge_alloc.1 local rodata align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00" reloc 0 @vtable_fn reloc 8 @vtable_imp reloc 16 @static_from_anon reloc 24 @__forge_alloc.0
+data @user_fn_table export rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @table_fn
+func @caller() export {
+block0:
+  return
+}
+func @direct_local() local {
+block0:
+  return
+}
+func @addr_local() local {
+block0:
+  return
+}
+func @vtable_fn() export {
+block0:
+  return
+}
+func @table_fn() export {
+block0:
+  return
+}
+"#,
+        )
+        .unwrap();
+        let d = &m.decls;
+        let func = |n: &str| d.func_by_name(n).unwrap();
+        let data = |n: &str| RelocTarget::Data(d.data_by_name(n).unwrap());
+        let e = object::Endianness::Little;
+
+        for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            let triple = Triple::parse(target).unwrap();
+            let caller = if triple.arch == Arch::X86_64 {
+                CompiledFunction {
+                    code: vec![
+                        0xE8, 0, 0, 0, 0, // call direct_imp
+                        0xE8, 0, 0, 0, 0, // call direct_local
+                        0x48, 0x8D, 0x05, 0, 0, 0, 0, // lea rax, [rip + addr_local]
+                        0x48, 0x8B, 0x05, 0, 0, 0, 0, // mov rax, [rip + addr_imp@GOTPCREL]
+                        0x48, 0x8D, 0x05, 0, 0, 0, 0, // lea rax, [rip + named_static]
+                        0x48, 0x8D, 0x05, 0, 0, 0, 0, // lea rax, [rip + __forge_alloc.1]
+                        0xC3,
+                    ],
+                    relocs: vec![
+                        Reloc { offset: 1, kind: K::X86CallPc32, target: RelocTarget::Func(func("direct_imp")), addend: 0 },
+                        Reloc { offset: 6, kind: K::X86CallPc32, target: RelocTarget::Func(func("direct_local")), addend: 0 },
+                        Reloc { offset: 13, kind: K::X86PcRel32, target: RelocTarget::Func(func("addr_local")), addend: 0 },
+                        Reloc { offset: 20, kind: K::X86GotPcRel32, target: RelocTarget::Func(func("addr_imp")), addend: 0 },
+                        Reloc { offset: 27, kind: K::X86PcRel32, target: data("named_static"), addend: 0 },
+                        Reloc { offset: 34, kind: K::X86PcRel32, target: data("__forge_alloc.1"), addend: 0 },
+                    ],
+                    align: 16,
+                    ..Default::default()
+                }
+            } else {
+                CompiledFunction {
+                    code: code(&[
+                        0x9400_0000, // bl direct_imp
+                        0x9400_0000, // bl direct_local
+                        0x9000_0000, // adrp x0, addr_local
+                        0x9000_0000, // adrp x0, :got:addr_imp
+                        0x9000_0000, // adrp x0, named_static
+                        0x9000_0000, // adrp x0, __forge_alloc.1
+                        0xD65F_03C0,
+                    ]),
+                    relocs: vec![
+                        Reloc { offset: 0, kind: K::Arm64Call26, target: RelocTarget::Func(func("direct_imp")), addend: 0 },
+                        Reloc { offset: 4, kind: K::Arm64Call26, target: RelocTarget::Func(func("direct_local")), addend: 0 },
+                        Reloc { offset: 8, kind: K::Arm64Page21, target: RelocTarget::Func(func("addr_local")), addend: 0 },
+                        Reloc { offset: 12, kind: K::Arm64GotPage21, target: RelocTarget::Func(func("addr_imp")), addend: 0 },
+                        Reloc { offset: 16, kind: K::Arm64Page21, target: data("named_static"), addend: 0 },
+                        Reloc { offset: 20, kind: K::Arm64Page21, target: data("__forge_alloc.1"), addend: 0 },
+                    ],
+                    align: 4,
+                    ..Default::default()
+                }
+            };
+            let ret_fn = |b: Vec<u8>| CompiledFunction { code: b, align: 4, ..Default::default() };
+            let ret_bytes = if triple.arch == Arch::X86_64 { vec![0xC3] } else { code(&[0xD65F_03C0]) };
+            let funcs = vec![
+                (func("caller"), caller),
+                (func("direct_local"), ret_fn(ret_bytes.clone())),
+                (func("addr_local"), ret_fn(ret_bytes.clone())),
+                (func("vtable_fn"), ret_fn(ret_bytes.clone())),
+                (func("table_fn"), ret_fn(ret_bytes)),
+            ];
+            let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: false, fold_identical: false, static_reloc: false }).unwrap();
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            let addrsig = obj.section_by_name(".llvm_addrsig").expect("missing .llvm_addrsig");
+            let hdr = addrsig.elf_section_header();
+            assert_eq!(hdr.sh_type(e), SHT_LLVM_ADDRSIG, "{target}");
+            assert_eq!(hdr.sh_flags(e), u64::from(elf::SHF_EXCLUDE), "{target}");
+            assert_eq!(hdr.sh_addralign(e), 1, "{target}");
+            assert_eq!(hdr.sh_entsize(e), 0, "{target}");
+            assert_eq!(hdr.sh_info(e), 0, "{target}");
+            let symtab = obj.section_by_name(".symtab").unwrap();
+            assert_eq!(hdr.sh_link(e) as usize, symtab.index().0, "{target}");
+
+            let indices = decode_uleb_list(addrsig.data().unwrap());
+            assert!(indices.windows(2).all(|w| w[0] < w[1]), "{target}: not strictly ascending: {indices:?}");
+            let mut names = Vec::new();
+            for idx in indices {
+                assert_ne!(idx, 0, "{target}: STN_UNDEF must not be in .llvm_addrsig");
+                let sym = obj.symbol_by_index(object::SymbolIndex(idx as usize)).unwrap();
+                assert_ne!(sym.kind(), object::SymbolKind::Section, "{target}: STT_SECTION in .llvm_addrsig");
+                assert_ne!(sym.kind(), object::SymbolKind::File, "{target}: STT_FILE in .llvm_addrsig");
+                names.push(sym.name().unwrap().to_string());
+            }
+            names.sort();
+            // Direct call targets (`direct_imp`, `direct_local`), vtable function targets
+            // (`vtable_fn`, `vtable_imp`), and anonymous constants (`__forge_alloc.*`) are
+            // excluded; address-taken functions, user-table function pointers, and named
+            // statics (even when referenced from anonymous promoted constants) are included.
+            assert_eq!(
+                names,
+                ["addr_imp", "addr_local", "named_static", "static_from_anon", "table_fn"],
+                "{target}"
+            );
+        }
+
+        // Empty object: valid empty `.llvm_addrsig` with `sh_link == .symtab`.
+        let empty = forge_ir::parse::parse_module("").unwrap();
+        let bytes = write(&Triple::parse("x86_64-unknown-linux-gnu").unwrap(), &empty.decls, &[], &ObjectOptions::default()).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let addrsig = obj.section_by_name(".llvm_addrsig").unwrap();
+        assert_eq!(addrsig.size(), 0);
+        assert_eq!(addrsig.elf_section_header().sh_type(e), SHT_LLVM_ADDRSIG);
+        assert_eq!(addrsig.elf_section_header().sh_flags(e), u64::from(elf::SHF_EXCLUDE));
+        assert_eq!(addrsig.elf_section_header().sh_link(e) as usize, obj.section_by_name(".symtab").unwrap().index().0);
+    }
+
+    #[test]
+    fn llvm_addrsig_encodes_multibyte_uleb128_indices() {
+        let mut ir = String::new();
+        for i in 0..160 {
+            ir.push_str(&format!("func @f{i}() export {{\nblock0:\n  return\n}}\n"));
+        }
+        ir.push_str("data @ptr_table export rodata align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\" reloc 0 @f159\n");
+        let m = forge_ir::parse::parse_module(&ir).unwrap();
+        let funcs: Vec<_> = (0..160)
+            .map(|i| (m.decls.func_by_name(&format!("f{i}")).unwrap(), CompiledFunction { code: vec![0xC3], align: 4, ..Default::default() }))
+            .collect();
+        let bytes = write(&Triple::parse("x86_64-unknown-linux-gnu").unwrap(), &m.decls, &funcs, &ObjectOptions::default()).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let addrsig = obj.section_by_name(".llvm_addrsig").unwrap();
+        let raw = addrsig.data().unwrap();
+        assert!(raw.len() >= 2, "expected multi-byte ULEB128 for symbol index >= 128, got {raw:?}");
+        let indices = decode_uleb_list(raw);
+        assert_eq!(indices.len(), 1);
+        assert!(indices[0] >= 128);
+        assert_eq!(obj.symbol_by_index(object::SymbolIndex(indices[0] as usize)).unwrap().name(), Ok("f159"));
+    }
+
+    #[test]
+    fn static_reloc_places_relocated_rodata_in_rodata() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+data @named_tab export rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @target
+data @__forge_alloc.0 local rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @target
+func @target() export {
+block0:
+  return
+}
+"#,
+        )
+        .unwrap();
+        let e = object::Endianness::Little;
+        for (triple_str, abs_reloc) in [
+            ("x86_64-unknown-linux-gnu", elf::R_X86_64_64),
+            ("aarch64-unknown-linux-gnu", elf::R_AARCH64_ABS64),
+        ] {
+            let triple = Triple::parse(triple_str).unwrap();
+            let ret = if triple.arch == Arch::X86_64 { vec![0xC3] } else { code(&[0xD65F_03C0]) };
+            let funcs = [(m.decls.func_by_name("target").unwrap(), CompiledFunction { code: ret, align: 4, ..Default::default() })];
+
+            // Default (PIC/PIE-safe): relocated rodata lives in `.data.rel.ro.*`.
+            let pic_bytes = write(&triple, &m.decls, &funcs, &ObjectOptions::default()).unwrap();
+            let pic_obj = ElfFile64::<object::Endianness>::parse(&*pic_bytes).unwrap();
+            for name in [".data.rel.ro.named_tab", ".data.rel.ro.__forge_alloc.0"] {
+                let sec = pic_obj.section_by_name(name).unwrap_or_else(|| panic!("{triple_str}: missing {name}"));
+                assert_eq!(sec.elf_section_header().sh_flags(e), u64::from(elf::SHF_ALLOC | elf::SHF_WRITE));
+            }
+            assert!(pic_obj.section_by_name(".rodata.named_tab").is_none());
+            assert!(pic_obj.section_by_name(".rodata.__forge_alloc.0").is_none());
+
+            // Static relocation model: relocated rodata lives in `.rodata.*` (read-only).
+            let static_bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { static_reloc: true, ..Default::default() }).unwrap();
+            let static_obj = ElfFile64::<object::Endianness>::parse(&*static_bytes).unwrap();
+            assert!(!static_obj.sections().any(|s| s.name().is_ok_and(|n| n.starts_with(".data.rel.ro"))), "{triple_str}");
+            for name in [".rodata.named_tab", ".rodata.__forge_alloc.0"] {
+                let sec = static_obj.section_by_name(name).unwrap_or_else(|| panic!("{triple_str}: missing {name}"));
+                assert_eq!(sec.elf_section_header().sh_flags(e), u64::from(elf::SHF_ALLOC));
+                let relocs: Vec<_> = sec.relocations().collect();
+                assert_eq!(relocs.len(), 1);
+                assert_eq!(relocs[0].1.flags(), RF::Elf { r_type: abs_reloc });
+            }
+        }
+    }
+
+    #[test]
+    fn lld_icf_safe_folds_only_non_addrsig_functions() {
+        let find_tool = |name: &str, subdir: &str| -> Option<std::path::PathBuf> {
+            let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let sysroot = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+            let lib = sysroot.join("lib").join("rustlib");
+            for entry in std::fs::read_dir(&lib).ok()?.flatten() {
+                let p = entry.path().join("bin").join(subdir).join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            None
+        };
+        let Some(lld) = find_tool("ld.lld", "gcc-ld") else { return };
+        let readobj = find_tool("llvm-readobj", "");
+
+        // Two separate ELF objects with identical function bodies:
+        // - `fold_a` & `fold_b`: only called directly -> folded by `lld --icf=safe`
+        // - `vt_a` & `vt_b`: only referenced by `__forge_alloc.*` vtables -> folded by `lld --icf=safe`
+        // - `uniq_a` & `uniq_b`: address taken (code lea / user static table) -> kept distinct!
+        let make_obj = |ir: &str, body_fn: &str, entry_relocs: Option<&[(&str, K)]>, extra_fns: &[&str]| -> Vec<u8> {
+            let m = forge_ir::parse::parse_module(ir).unwrap();
+            let d = &m.decls;
+            let func = |n: &str| d.func_by_name(n).unwrap();
+            let mut funcs = Vec::new();
+            // Distinct 5-byte function bodies per group (mov eax, <imm>; ret).
+            let imm_body = |imm: u32| -> Vec<u8> {
+                let mut v = vec![0xB8];
+                v.extend_from_slice(&imm.to_le_bytes());
+                v.push(0xC3);
+                v
+            };
+            if let Some(relocs) = entry_relocs {
+                let mut code = Vec::new();
+                let mut rs = Vec::new();
+                for &(name, kind) in relocs {
+                    if kind == K::X86CallPc32 {
+                        code.push(0xE8);
+                        rs.push(Reloc { offset: code.len() as u32, kind, target: RelocTarget::Func(func(name)), addend: 0 });
+                        code.extend_from_slice(&[0; 4]);
+                    } else {
+                        code.extend_from_slice(&[0x48, 0x8D, 0x05]);
+                        rs.push(Reloc { offset: code.len() as u32, kind, target: RelocTarget::Func(func(name)), addend: 0 });
+                        code.extend_from_slice(&[0; 4]);
+                    }
+                }
+                code.push(0xC3);
+                funcs.push((func(body_fn), CompiledFunction { code, relocs: rs, align: 16, ..Default::default() }));
+            }
+            for &name in extra_fns {
+                let imm = if name.starts_with("fold_") {
+                    1
+                } else if name.starts_with("vt_") {
+                    2
+                } else {
+                    3
+                };
+                funcs.push((func(name), CompiledFunction { code: imm_body(imm), align: 16, ..Default::default() }));
+            }
+            let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+            write(&triple, d, &funcs, &ObjectOptions { unwind_info: false, fold_identical: false, static_reloc: true }).unwrap()
+        };
+
+        let ir_a = r#"
+decl @fold_b() import
+decl @uniq_b() import
+data @__forge_alloc.0 local rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @vt_a
+data @user_tab_a export rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @uniq_a
+func @_start() export {
+block0:
+  return
+}
+func @fold_a() export {
+block0:
+  return
+}
+func @vt_a() export {
+block0:
+  return
+}
+func @uniq_a() export {
+block0:
+  return
+}
+"#;
+        let ir_b = r#"
+data @__forge_alloc.0 local rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @vt_b
+data @user_tab_b export rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @uniq_b
+func @fold_b() export {
+block0:
+  return
+}
+func @vt_b() export {
+block0:
+  return
+}
+func @uniq_b() export {
+block0:
+  return
+}
+"#;
+        let obj_a = make_obj(
+            ir_a,
+            "_start",
+            Some(&[("fold_a", K::X86CallPc32), ("fold_b", K::X86CallPc32), ("uniq_a", K::X86PcRel32), ("uniq_b", K::X86PcRel32)]),
+            &["fold_a", "vt_a", "uniq_a"],
+        );
+        let obj_b = make_obj(ir_b, "", None, &["fold_b", "vt_b", "uniq_b"]);
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!("forge-lld-icf-{}", std::process::id())));
+        let _ = std::fs::create_dir_all(&dir.0);
+        let a_path = dir.0.join("a.o");
+        let b_path = dir.0.join("b.o");
+        let out_path = dir.0.join("out.elf");
+        std::fs::write(&a_path, &obj_a).unwrap();
+        std::fs::write(&b_path, &obj_b).unwrap();
+
+        if let Some(readobj) = readobj {
+            let ro = std::process::Command::new(&readobj).args(["--addrsig"]).arg(&a_path).output().unwrap();
+            assert!(ro.status.success(), "llvm-readobj failed: {}", String::from_utf8_lossy(&ro.stderr));
+            let text = String::from_utf8_lossy(&ro.stdout);
+            assert!(text.contains("Sym: uniq_a "), "{text}");
+            assert!(text.contains("Sym: uniq_b "), "{text}");
+            assert!(!text.contains("fold_a"), "{text}");
+            assert!(!text.contains("vt_a"), "{text}");
+        }
+
+        let link = std::process::Command::new(&lld)
+            .args(["--icf=safe", "-e", "_start", "-o"])
+            .arg(&out_path)
+            .arg(&a_path)
+            .arg(&b_path)
+            .output()
+            .unwrap();
+        assert!(link.status.success(), "ld.lld --icf=safe failed: {}", String::from_utf8_lossy(&link.stderr));
+        let linked = std::fs::read(&out_path).unwrap();
+        let elf = ElfFile64::<object::Endianness>::parse(&*linked).unwrap();
+        let addr = |name: &str| elf.symbol_by_name(name).unwrap_or_else(|| panic!("missing {name}")).address();
+        assert_eq!(addr("fold_a"), addr("fold_b"), "direct-call identical functions should fold under --icf=safe");
+        assert_eq!(addr("vt_a"), addr("vt_b"), "vtable identical functions should fold under --icf=safe");
+        assert_ne!(addr("uniq_a"), addr("uniq_b"), "address-significant functions must stay distinct under --icf=safe");
+
+        // Verify `neutralize_unlinked_addrsig` turns a `sh_link = 0` SHT_LLVM_ADDRSIG
+        // (as left by `ld -r`) into an empty excluded SHT_PROGBITS section while
+        // leaving a valid `sh_link != 0` SHT_LLVM_ADDRSIG untouched.
+        let mut valid_copy = obj_a.clone();
+        neutralize_unlinked_addrsig(&mut valid_copy);
+        assert_eq!(valid_copy, obj_a, "valid addrsig with sh_link != 0 must be untouched");
+        let r_path = dir.0.join("joined.o");
+        let partial = std::process::Command::new(&lld)
+            .args(["-r", "-o"])
+            .arg(&r_path)
+            .arg(&a_path)
+            .arg(&b_path)
+            .output()
+            .unwrap();
+        assert!(partial.status.success(), "ld.lld -r failed: {}", String::from_utf8_lossy(&partial.stderr));
+        let mut joined_bytes = std::fs::read(&r_path).unwrap();
+        neutralize_unlinked_addrsig(&mut joined_bytes);
+        let parsed = ElfFile64::<object::Endianness>::parse(&*joined_bytes).unwrap();
+        let e = object::Endianness::Little;
+        assert!(
+            !parsed.elf_section_table().iter().any(|h| h.sh_type(e) == SHT_LLVM_ADDRSIG),
+            "unlinked SHT_LLVM_ADDRSIG must be neutralized after ld -r"
+        );
     }
 }

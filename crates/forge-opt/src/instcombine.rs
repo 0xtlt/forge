@@ -2854,11 +2854,18 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
                     return Act::Rewrite(InstData::Icmp { cc, args: [x, kv] });
                 }
             }
+            Some(InstData::Binary { op: BinaryOp::Isub, args: [x, y] }) if k == 0 => {
+                // `(x - y) == 0` <=> `x == y` unconditionally in modular arithmetic.
+                return Act::Rewrite(InstData::Icmp { cc, args: [x, y] });
+            }
             Some(InstData::Binary { op: BinaryOp::Bxor, args: [x, y] }) => {
                 if let Some(k1) = c.ic(y)
                     && let Some(kv) = c.konst(ty, k ^ k1)
                 {
                     return Act::Rewrite(InstData::Icmp { cc, args: [x, kv] });
+                }
+                if k == 0 {
+                    return Act::Rewrite(InstData::Icmp { cc, args: [x, y] });
                 }
             }
             // Niche-decoded discriminants: (c ? x : k2) == k with k2 != k
@@ -3973,5 +3980,49 @@ block0(v0: i32, v1: i32):
             .flat_map(|a| [0u128, 1, 2, 3, 255, 0x101].into_iter().map(move |b| vec![Val::new(Type::I32, a), Val::new(Type::I32, b)]))
             .collect();
         let _ = check_ord(src, &inputs);
+    }
+
+    #[test]
+    fn sub_and_xor_zero_and_ult_one_fold_unconditionally_but_ult_two_does_not() {
+        use forge_interp::{check_refines, run_outcome};
+        let vals = [0u128, 1, 2, 3, 127, 128, 254, 255];
+        for (op, cc, rhs, should_drop_op) in [
+            ("isub", "ult", 1u8, true),
+            ("isub", "ule", 0u8, true),
+            ("isub", "eq", 0u8, true),
+            ("isub", "ne", 0u8, true),
+            ("isub", "uge", 1u8, true),
+            ("isub", "ugt", 0u8, true),
+            ("bxor", "eq", 0u8, true),
+            ("bxor", "ne", 0u8, true),
+            // Negative soundness check: `(cap - len) < 2` wraps when `len > cap`
+            // (e.g. cap = 0, len = 255 -> 0 - 255 = 1 < 2), so `isub` must stay.
+            ("isub", "ult", 2u8, false),
+        ] {
+            let src = format!(r#"
+func @f(i8, i8) -> i8 export {{
+block0(cap: i8, len: i8):
+  diff = {op} cap, len
+  k = iconst.i8 {rhs}
+  r = icmp {cc} diff, k
+  return r
+}}
+"#);
+            let orig = parse_module(&src).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+            verify_module(&m).unwrap();
+            let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+            assert_eq!(!ir.contains(op), should_drop_op, "{op} {cc} {rhs}:\n{ir}");
+            for &a in &vals {
+                for &b in &vals {
+                    let args = [Val::new(Type::I8, a), Val::new(Type::I8, b)];
+                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                }
+            }
+        }
     }
 }
