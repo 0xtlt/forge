@@ -1853,8 +1853,10 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
     }
     let infos = std::mem::take(&mut lc.call_infos);
     let mut succs = smallvec::SmallVec::<[u32; 4]>::new();
+    ra.block_cold.reserve(lc.mblocks.len());
     for mb in lc.mblocks.iter() {
         ra.begin_block();
+        ra.block_cold.push(mb.cold);
         for &p in &lc.params_pool[mb.params.0 as usize..mb.params.1 as usize] {
             ra.add_param(p);
         }

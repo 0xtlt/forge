@@ -434,6 +434,27 @@ fn random_programs() {
 }
 
 #[test]
+fn random_programs_with_cold_blocks() {
+    let mut ra = RegAllocator::new();
+    let mut o = RaOutput::default();
+    for seed in 1..seeds(2000) {
+        let nregs = 4 + (seed % 5) as usize;
+        let p = gen_prog(seed, nregs);
+        let mut p = if seed % 2 == 0 { shuffle(&p, seed) } else { p };
+        let mut rng = Rng(seed ^ 0x517c_c1b7_2722_0a95);
+        p.f.block_cold = (0..p.f.blocks.len()).map(|b| b != 0 && rng.below(4) == 0).collect();
+        let e = env(nregs);
+        if let Err(err) = ra.run(&p.f, &e, &mut o) {
+            let listing: Vec<String> = p.insts.iter().enumerate().map(|(i, t)| format!("{i}: {t:?}")).collect();
+            panic!("seed {seed}: {err}\n{}\nblocks {:?}\ncold {:?}\n{}", listing.join("\n"), p.f.blocks, p.f.block_cold, ra.dump());
+        }
+        let want = run_ref(&p);
+        let got = run_alloc(&p, &o, &e, seed);
+        assert_eq!(want, got, "seed {seed} nregs {nregs}\ncold {:?}\nprog {:?}\nallocs {:?}\nedits {:?}", p.f.block_cold, p.insts, o.allocs, o.edits);
+    }
+}
+
+#[test]
 fn simple_straight_line() {
     // v0 = 1; v1 = 2; v2 = v0 + v1; out v2
     let mut f = RaFunc::default();
