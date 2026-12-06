@@ -41,6 +41,7 @@ fn deferred_optimization_uses_target_architecture() {
         let opts = forge::CompileOptions { triple: triple.to_owned(), opt_level: forge::OptLevel::O2, verify: true, ..Default::default() };
         let mut check = |optimized: &forge::ir::Module| {
             assert_eq!(optimized.decls.x86_64, x86_64, "{triple}");
+            assert_eq!(optimized.decls.msvc_eh, triple.ends_with("-windows-msvc"), "{triple}");
             let f = optimized.body(optimized.decls.func_by_name("f").unwrap()).unwrap();
             assert!(f.pre_opt, "{triple}");
         };

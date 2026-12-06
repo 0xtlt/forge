@@ -1369,6 +1369,7 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         return;
     }
     module.decls.x86_64 = triple.starts_with("x86_64-");
+    module.decls.msvc_eh = triple.ends_with("-windows-msvc");
     let timing = options().time;
     let mut mod_phases: Vec<(&'static str, f64)> = Vec::new();
     let mut record = |name: &'static str, t0: Option<Instant>| {
