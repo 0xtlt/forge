@@ -41,6 +41,7 @@ pub struct MBlock {
     pub sunk: bool,
     /// Owning IR block index (`u32::MAX` when synthetic).
     pub ir_block: u32,
+    pub shared_tail: bool,
     pub start: u32,
     pub end: u32,
     pub params: (u32, u32),
@@ -1001,7 +1002,7 @@ impl<'a> Lower<'a> {
         let id = self.mblock(b);
         let cold = f.blocks[b.index()].cold;
         let ir_block = b.index() as u32;
-        self.c.mblocks.push(MBlock { id, start, end, cold, sunk: false, ir_block, params: (p0, p1), args: block_args });
+        self.c.mblocks.push(MBlock { id, start, end, cold, sunk: false, ir_block, shared_tail: false, params: (p0, p1), args: block_args });
         for k in 0..self.c.aux.len() {
             let a = &self.c.aux[k];
             let (id, s, e, args, loc) = (a.id, a.start, a.end, a.args, a.loc);
@@ -1015,7 +1016,7 @@ impl<'a> Lower<'a> {
                 self.c.inst_locs.resize(end as usize, loc);
             }
             let np = self.c.params_pool.len() as u32;
-            self.c.mblocks.push(MBlock { id, start, end, cold, sunk: false, ir_block, params: (np, np), args });
+            self.c.mblocks.push(MBlock { id, start, end, cold, sunk: false, ir_block, shared_tail: false, params: (np, np), args });
         }
         Ok(())
     }

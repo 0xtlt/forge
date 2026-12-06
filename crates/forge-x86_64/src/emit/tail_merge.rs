@@ -267,6 +267,7 @@ pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<E
                 hosts[hk] = s as u32;
                 s
             };
+            lc.mblocks[s].shared_tail = true;
             // `b` gives its tail away: a jump to the shared one in its place.
             if gone.is_empty() {
                 gone.resize(edits.len(), false);

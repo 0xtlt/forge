@@ -2032,6 +2032,7 @@ fn emit_body(
     let dbg = !inst_locs.is_empty();
     let mut seen_loop = vec![false; lc.loop_parent.len()];
     let mut prev_fallthrough_ir_block = NONE;
+    let mut prev_shared_tail = false;
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         let mut ek = edits.partition_point(|e| e.gap < mb.start);
@@ -2070,7 +2071,7 @@ fn emit_body(
         if !mb.cold && !mb.sunk && mb.ir_block != NONE && !seen_loop.is_empty() {
             let mut l = lc.loop_of.get(mb.ir_block as usize).copied().unwrap_or(NONE);
             while l != NONE {
-                if !seen_loop[l as usize] && (!falls_in || !block_in_loop(lc, prev_fallthrough_ir_block, l)) {
+                if !seen_loop[l as usize] && (!falls_in || (!prev_shared_tail && !block_in_loop(lc, prev_fallthrough_ir_block, l))) {
                     loop_header_of[mb.id as usize] = l;
                 }
                 l = lc.loop_parent.get(l as usize).copied().unwrap_or(NONE);
@@ -2139,6 +2140,7 @@ fn emit_body(
         }
         if em.code.len() as u32 > block_start {
             prev_fallthrough_ir_block = mb.ir_block;
+            prev_shared_tail = mb.shared_tail;
             if !mb.cold && !mb.sunk && mb.ir_block != NONE && !seen_loop.is_empty() {
                 let mut l = lc.loop_of.get(mb.ir_block as usize).copied().unwrap_or(NONE);
                 while l != NONE {
