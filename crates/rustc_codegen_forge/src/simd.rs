@@ -2633,6 +2633,16 @@ fn lane_binop(fx: &mut FunctionCx<'_, '_, '_>, kind: &str, ty: Type, a: Value, b
     fx.bcx.binary(op, a, b)
 }
 
+/// Leaf 1 `ecx` feature bits kept by `codegen_cpuid`:
+/// bit 23 = POPCNT, bit 25 = AES-NI.
+const X86_CPUID_LEAF1_ECX_KEEP: u32 = (1 << 23) | (1 << 25);
+/// Leaf 7 subleaf 0 `ebx` feature bits kept by `codegen_cpuid`:
+/// bit 29 = SHA-NI (both SHA-1 and SHA-256 instructions are lowered natively).
+const X86_CPUID_LEAF7_SUB0_EBX_KEEP: u32 = 1 << 29;
+/// Leaf 0x8000_0001 `ecx` feature bits kept by `codegen_cpuid`:
+/// bit 5 = LZCNT.
+const X86_CPUID_EXT1_ECX_KEEP: u32 = 1 << 5;
+
 /// `core::arch::x86_64::__cpuid_count` (`mov {0:r}, rbx; cpuid; xchg {0:r},
 /// rbx` with `eax`, `ecx` in and `eax`, `ecx`, `edx` and the scratch
 /// register out): the `cpuid` instruction, so vendor, family and cache data
@@ -2642,9 +2652,10 @@ fn lane_binop(fx: &mut FunctionCx<'_, '_, '_>, kind: &str, ty: Type, a: Value, b
 /// intrinsics (see `codegen_x86_intrinsic_call`), so the features that code
 /// would need are reported absent, as a hypervisor masks them:
 ///
-/// * leaf 1: `ecx` keeps POPCNT only (SSE3..SSE4.2, AVX, XSAVE/OSXSAVE,
-///   AES, ... are hidden; `edx`, the x86-64 baseline, is untouched);
-/// * leaf 7: everything (AVX2, BMI, AVX-512, ...);
+/// * leaf 1: `ecx` keeps POPCNT and AES-NI only (SSE3..SSE4.2, AVX,
+///   XSAVE/OSXSAVE, ... are hidden; `edx`, the x86-64 baseline, is untouched);
+/// * leaf 7: subleaf 0 `ebx` keeps SHA-NI only (AVX2, BMI, AVX-512, VAES,
+///   subleaf 1+, ... are hidden);
 /// * leaf 0x8000_0001: `ecx` keeps LZCNT only.
 ///
 /// Returns false, having written nothing, for another operand shape.
@@ -2695,15 +2706,22 @@ pub(crate) fn codegen_cpuid<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &
     };
     let (is1, is7, isx) = (is(fx, 1), is(fx, 7), is(fx, 0x8000_0001));
     let zero = fx.bcx.iconst(Type::I32, 0);
+    let is_sub0 = fx.bcx.icmp(IntCC::Eq, sub, zero);
+    let is7_sub0 = fx.bcx.band(is7, is_sub0);
     let keep = |fx: &mut FunctionCx<'_, '_, 'tcx>, v: Value, bits: u32| {
         let m = fx.bcx.iconst(Type::I32, bits as i64);
         fx.bcx.band(v, m)
     };
-    let (popcnt, lzcnt) = (keep(fx, ecx, 1 << 23), keep(fx, ecx, 1 << 5));
+    let leaf1_ecx = keep(fx, ecx, X86_CPUID_LEAF1_ECX_KEEP);
+    let leaf7_sub0_ebx = keep(fx, ebx, X86_CPUID_LEAF7_SUB0_EBX_KEEP);
+    let ext1_ecx = keep(fx, ecx, X86_CPUID_EXT1_ECX_KEEP);
     let ecx = fx.bcx.select(is7, zero, ecx);
-    let ecx = fx.bcx.select(isx, lzcnt, ecx);
-    let ecx = fx.bcx.select(is1, popcnt, ecx);
-    let [eax, ebx, edx] = [eax, ebx, edx].map(|v| fx.bcx.select(is7, zero, v));
+    let ecx = fx.bcx.select(isx, ext1_ecx, ecx);
+    let ecx = fx.bcx.select(is1, leaf1_ecx, ecx);
+    let eax = fx.bcx.select(is7, zero, eax);
+    let ebx = fx.bcx.select(is7, zero, ebx);
+    let ebx = fx.bcx.select(is7_sub0, leaf7_sub0_ebx, ebx);
+    let edx = fx.bcx.select(is7, zero, edx);
     for (v, place) in [eax, ebx, ecx, edx].into_iter().zip(outs) {
         if let Some(place) = place {
             let p = crate::base::codegen_place(fx, place);
@@ -2743,7 +2761,7 @@ fn x86_sys_call(fx: &mut FunctionCx<'_, '_, '_>, name: &str, ops: &str, args: &[
 }
 
 fn x86_cpuid_kept_feature(name: &str) -> bool {
-    matches!(name, "tsc" | "mmx" | "fxsr" | "sse" | "sse2" | "popcnt" | "lzcnt")
+    matches!(name, "tsc" | "mmx" | "fxsr" | "sse" | "sse2" | "popcnt" | "aes" | "sha" | "lzcnt")
 }
 
 fn x86_std_detect_kept_mask<'tcx>(tcx: rustc_middle::ty::TyCtxt<'tcx>, detect_mod: rustc_hir::def_id::DefId) -> Option<u128> {
@@ -4652,5 +4670,212 @@ fn codegen_x86_pcmpstr<'tcx>(
             let above = fx.bcx.band(long, zero);
             flag(fx, above);
         }
+    }
+}
+
+#[cfg(test)]
+mod x86_cpuid_tests {
+    use super::{
+        X86_CPUID_EXT1_ECX_KEEP, X86_CPUID_LEAF1_ECX_KEEP, X86_CPUID_LEAF7_SUB0_EBX_KEEP,
+        x86_cpuid_kept_feature,
+    };
+
+    /// Pure reference of the masking applied by `codegen_cpuid` to `(eax, ebx, ecx, edx)`.
+    fn mask_cpuid(leaf: u32, sub: u32, [eax, ebx, ecx, edx]: [u32; 4]) -> [u32; 4] {
+        match leaf {
+            1 => [eax, ebx, ecx & X86_CPUID_LEAF1_ECX_KEEP, edx],
+            7 if sub == 0 => [0, ebx & X86_CPUID_LEAF7_SUB0_EBX_KEEP, 0, 0],
+            7 => [0, 0, 0, 0],
+            0x8000_0001 => [eax, ebx, ecx & X86_CPUID_EXT1_ECX_KEEP, edx],
+            _ => [eax, ebx, ecx, edx],
+        }
+    }
+
+    #[test]
+    fn cpuid_masks_keep_aes_sha_popcnt_lzcnt_and_hide_unsupported() {
+        let all = [u32::MAX; 4];
+
+        // Leaf 0 (max leaf / vendor) and brand leaves are untouched.
+        assert_eq!(mask_cpuid(0, 0, all), all);
+        assert_eq!(mask_cpuid(0x8000_0002, 0, all), all);
+
+        // Leaf 1: ecx keeps POPCNT (bit 23) and AES-NI (bit 25) only; edx untouched.
+        let l1 = mask_cpuid(1, 0, all);
+        assert_eq!(l1[0], u32::MAX);
+        assert_eq!(l1[1], u32::MAX);
+        assert_eq!(l1[2], (1 << 23) | (1 << 25));
+        assert_eq!(l1[3], u32::MAX);
+        // SSE3 (0), PCLMULQDQ (1), SSSE3 (9), FMA (12), SSE4.1 (19), SSE4.2 (20),
+        // XSAVE (26), OSXSAVE (27), AVX (28), F16C (29), RDRAND (30) remain masked.
+        for bit in [0u32, 1, 9, 12, 19, 20, 26, 27, 28, 29, 30] {
+            assert_eq!(l1[2] & (1 << bit), 0, "leaf 1 ecx bit {bit} must be masked");
+        }
+
+        // Leaf 7 subleaf 0: ebx keeps SHA-NI (bit 29) only; eax/ecx/edx zeroed.
+        let l7_0 = mask_cpuid(7, 0, all);
+        assert_eq!(l7_0, [0, 1 << 29, 0, 0]);
+        // BMI1 (3), AVX2 (5), BMI2 (8), AVX-512F (16), AVX-512DQ (17), RDSEED (18),
+        // ADX (19), AVX-512IFMA (21), AVX-512CD (28), AVX-512BW (30), AVX-512VL (31) masked.
+        for bit in [3u32, 5, 8, 16, 17, 18, 19, 21, 28, 30, 31] {
+            assert_eq!(l7_0[1] & (1 << bit), 0, "leaf 7 subleaf 0 ebx bit {bit} must be masked");
+        }
+
+        // Leaf 7 subleaf 1+ (SHA-512, SM3, SM4, AVX-VNNI, AMX, APX): completely zeroed.
+        assert_eq!(mask_cpuid(7, 1, all), [0, 0, 0, 0]);
+        assert_eq!(mask_cpuid(7, 2, all), [0, 0, 0, 0]);
+
+        // Leaf 0x8000_0001: ecx keeps LZCNT (bit 5) only.
+        let ext1 = mask_cpuid(0x8000_0001, 0, all);
+        assert_eq!(ext1, [u32::MAX, u32::MAX, 1 << 5, u32::MAX]);
+    }
+
+    #[test]
+    fn std_detect_kept_features_match_cpuid_masks() {
+        for kept in ["tsc", "mmx", "fxsr", "sse", "sse2", "popcnt", "aes", "sha", "lzcnt"] {
+            assert!(x86_cpuid_kept_feature(kept), "{kept} should be kept");
+        }
+        for masked in [
+            "sse3",
+            "ssse3",
+            "sse4_1",
+            "sse4_2",
+            "pclmulqdq",
+            "avx",
+            "avx2",
+            "avx512f",
+            "avx512bw",
+            "avx512dq",
+            "avx512vl",
+            "vaes",
+            "vpclmulqdq",
+            "sha512",
+            "sm3",
+            "sm4",
+            "bmi1",
+            "bmi2",
+            "fma",
+            "f16c",
+            "rdrand",
+            "rdseed",
+            "xsave",
+        ] {
+            assert!(!x86_cpuid_kept_feature(masked), "{masked} should stay masked");
+        }
+    }
+
+    /// Direct end-to-end execution test of x86-64 `codegen_cpuid` masking and
+    /// native AES-NI / SHA-NI / CRC32C lowering compiled with Forge.
+    ///
+    /// Runs natively on x86-64 Unix and under Rosetta 2 on Apple Silicon when
+    /// the `x86_64-apple-darwin` target stdlib is installed.
+    #[cfg(unix)]
+    #[test]
+    fn x86_cpuid_aes_sha_crc32_end_to_end() {
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+        let lib_name = format!("librustc_codegen_forge.{ext}");
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+        let plugin = std::env::var_os("FORGE_BACKEND")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+            })
+            .or_else(|| {
+                let p = workspace_root.join("target-plugin/release").join(&lib_name);
+                p.is_file().then_some(p)
+            });
+        let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+            eprintln!("skipped: {lib_name} not built yet");
+            return;
+        };
+
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let target: Option<&str> = if cfg!(target_arch = "x86_64") {
+            None
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            let libdir = Command::new(&rustc)
+                .args(["--print", "target-libdir", "--target", "x86_64-apple-darwin"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+            let has_std = libdir.is_some_and(|d| {
+                std::fs::read_dir(d)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .any(|e| e.file_name().to_string_lossy().starts_with("libstd-"))
+            });
+            let has_rosetta = Command::new("arch")
+                .args(["-x86_64", "/usr/bin/true"])
+                .status()
+                .is_ok_and(|s| s.success());
+            if has_std && has_rosetta {
+                Some("x86_64-apple-darwin")
+            } else {
+                eprintln!("skipped: x86_64-apple-darwin target or Rosetta 2 unavailable");
+                return;
+            }
+        } else {
+            eprintln!("skipped: not an x86-64 host");
+            return;
+        };
+
+        let src = workspace_root.join("tests/rust/x86_cpuid_crypto.rs");
+        let dir = std::env::temp_dir().join(format!("forge-x86-cpuid-crypto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut run_args = vec!["--assert-forge-mask"];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("aes") {
+                run_args.push("--require-aes");
+            }
+            if std::is_x86_feature_detected!("sha") {
+                run_args.push("--require-sha");
+            }
+            if std::is_x86_feature_detected!("sse4.2") {
+                run_args.push("--run-crc32c");
+            }
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            // Rosetta 2 on Apple Silicon supports AES-NI and SSE4.2 (CRC32C), not SHA-NI.
+            run_args.push("--require-aes");
+            run_args.push("--run-crc32c");
+        }
+
+        for opt in ["0", "2"] {
+            let bin = dir.join(format!("x86_cpuid_crypto_O{opt}"));
+            let mut cmd = Command::new(&rustc);
+            cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .arg("--edition=2021")
+                .arg(format!("-Copt-level={opt}"));
+            if let Some(t) = target {
+                cmd.args(["--target", t]);
+            }
+            let out = cmd.arg(&src).arg("-o").arg(&bin).output().unwrap();
+            assert!(
+                out.status.success(),
+                "rustc -O{opt} failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let run = Command::new(&bin).args(&run_args).output().unwrap();
+            assert!(
+                run.status.success(),
+                "binary -O{opt} failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

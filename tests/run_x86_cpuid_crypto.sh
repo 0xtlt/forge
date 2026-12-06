@@ -1,0 +1,25 @@
+#!/bin/sh
+# Direct execution test for x86-64 CPUID masking (AES-NI and SHA-NI unmasked;
+# unsupported features kept masked) and native AES-NI / SHA-NI / CRC32C codegen.
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}
+PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
+OUT=${OUT:-$ROOT/target-tests/x86-cpuid-crypto}
+TARGET=${TARGET:-x86_64-apple-darwin}
+mkdir -p "$OUT"
+for opt in ${OPTS:-0 1 2 3}; do
+    for backend in llvm forge; do
+        set --
+        [ "$backend" = llvm ] || set -- "-Zcodegen-backend=$PLUGIN"
+        "$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" "$@" \
+            "$ROOT/tests/rust/x86_cpuid_crypto.rs" -o "$OUT/$backend-$opt"
+        if [ "$backend" = forge ]; then
+            "$OUT/$backend-$opt" --assert-forge-mask --require-aes --run-crc32c > "$OUT/$backend-$opt.txt"
+        else
+            "$OUT/$backend-$opt" --require-aes --run-crc32c > "$OUT/$backend-$opt.txt"
+        fi
+    done
+    cmp "$OUT/llvm-$opt.txt" "$OUT/forge-$opt.txt"
+    echo "x86-64 CPUID + crypto $TARGET O$opt: LLVM and Forge match ($(cat "$OUT/forge-$opt.txt"))"
+done

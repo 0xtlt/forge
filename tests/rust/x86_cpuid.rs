@@ -10,8 +10,17 @@ fn main() {
     }
     println!("max leaf {} vendor {:?}", l0.eax, String::from_utf8_lossy(&vendor));
     let l1 = __cpuid(1);
-    // Not `ecx`, nor leaf 7: Forge hides the features it cannot compile code for.
-    println!("leaf1 eax {:08x} ebx {:08x} edx {:08x} popcnt {}", l1.eax, l1.ebx & 0x00ff_ffff, l1.edx, l1.ecx >> 23 & 1);
+    // Only the features Forge keeps (popcnt, aes, sha): unsupported bits are hidden.
+    let l7 = __cpuid_count(7, 0);
+    println!(
+        "leaf1 eax {:08x} ebx {:08x} edx {:08x} popcnt {} aes {} sha {}",
+        l1.eax,
+        l1.ebx & 0x00ff_ffff,
+        l1.edx,
+        l1.ecx >> 23 & 1,
+        l1.ecx >> 25 & 1,
+        l7.ebx >> 29 & 1,
+    );
     #[cfg(all(windows, target_env = "gnu"))]
     {
         let seven = __cpuid_count(7, 0);
@@ -30,9 +39,11 @@ fn main() {
     }
     println!("brand {:?}", String::from_utf8_lossy(&brand).trim_end_matches('\0'));
     println!(
-        "sse2 {} popcnt {} lzcnt {}",
+        "sse2 {} popcnt {} aes {} sha {} lzcnt {}",
         is_x86_feature_detected!("sse2"),
         is_x86_feature_detected!("popcnt"),
+        is_x86_feature_detected!("aes"),
+        is_x86_feature_detected!("sha"),
         is_x86_feature_detected!("lzcnt"),
     );
     #[cfg(all(windows, target_env = "gnu"))]
