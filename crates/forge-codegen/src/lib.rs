@@ -12,7 +12,7 @@
 //!   every ISA can reuse it.
 //! * [`legalize`]: target-independent IR-to-IR legalization (splitting
 //!   `i128` into 64-bit halves).
-//! * [`wineh`]: funclets and handler states of MSVC C++ exception handling
+//! * [`wineh`]: funclets, handler states and outlined funclets of MSVC C++ exception handling
 //!   (`panic=unwind` on Windows MSVC targets).
 //!
 //! The registry that maps a triple to a concrete ISA lives in the `forge`
