@@ -221,19 +221,34 @@ pub fn up_to_date(current: &BuildInfo, request: &Request, tag: &str, remote_sha:
 /// What every download starts with. `-q` must come first: it keeps curl
 /// from reading `~/.curlrc` (a proxy, `insecure`, extra output options).
 /// The timeouts are `install.sh`'s, so a stalled server can't hang an update.
-const CURL_ARGS: &[&str] = &["-q", "--proto", "=https", "--tlsv1.2", "-fsSL", "--retry", "3", "--connect-timeout", "15", "--max-time", "300"];
+/// Retries happen in Rust so partial stdout from a timed-out attempt is never
+/// concatenated onto the next attempt.
+const CURL_ARGS: &[&str] = &["-q", "--proto", "=https", "--tlsv1.2", "-fsSL", "--connect-timeout", "15", "--max-time", "300"];
+
+const CURL_RETRIES: u32 = 3;
+
+fn curl_with(bin: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut last_err = String::new();
+    for attempt in 0..=CURL_RETRIES {
+        let out = Command::new(bin)
+            .args(CURL_ARGS)
+            .args(args)
+            .output()
+            .map_err(|e| format!("curl: {e} (self-update needs curl on PATH)"))?;
+        if out.status.success() {
+            return Ok(out.stdout);
+        }
+        last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if attempt < CURL_RETRIES && !cfg!(test) {
+            std::thread::sleep(std::time::Duration::from_secs(1 << attempt));
+        }
+    }
+    let url = args.last().copied().unwrap_or("");
+    Err(format!("download failed: {url}: {last_err}"))
+}
 
 fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new("curl")
-        .args(CURL_ARGS)
-        .args(args)
-        .output()
-        .map_err(|e| format!("curl: {e} (self-update needs curl on PATH)"))?;
-    if !out.status.success() {
-        let url = args.last().copied().unwrap_or("");
-        return Err(format!("download failed: {url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    Ok(out.stdout)
+    curl_with(Path::new("curl"), args)
 }
 
 fn latest_tag(repo: &str) -> Result<String, String> {
@@ -449,6 +464,27 @@ mod tests {
     fn curl_ignores_curlrc_and_times_out() {
         assert_eq!(CURL_ARGS[0], "-q");
         assert!(CURL_ARGS.windows(2).any(|w| w == ["--connect-timeout", "15"]) && CURL_ARGS.windows(2).any(|w| w == ["--max-time", "300"]));
+        assert!(!CURL_ARGS.contains(&"--retry"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn curl_retry_discards_partial_stdout_from_failed_attempt() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_tmp::PrivateDir::new("curl-retry").unwrap();
+        let count = dir.path().join("count");
+        let script = dir.path().join("fake-curl");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nc=\"{}\"\nn=0\n[ -f \"$c\" ] && n=$(cat \"$c\")\nn=$((n + 1))\necho \"$n\" > \"$c\"\nif [ \"$n\" -eq 1 ]; then\n  printf 'partial-bytes'\n  exit 28\nfi\nprintf 'complete-archive'\n",
+                count.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let bytes = curl_with(&script, &["https://example.invalid/asset.tar.gz"]).unwrap();
+        assert_eq!(bytes, b"complete-archive");
     }
 
     #[test]
