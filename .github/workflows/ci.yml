@@ -89,6 +89,7 @@ jobs:
       - name: Unit-test the stable (1.99.1) backend
         env:
           RUSTC_BOOTSTRAP: "1"
+          FORGE_TOOLCHAIN: "1.99.1"
           FORGE_BACKEND: ${{ github.workspace }}/target-plugin-1.99.1/release/${{ matrix.plugin }}
         run: cargo +1.99.1 test --locked -p rustc_codegen_forge --lib --target-dir target-plugin-1.99.1
 
