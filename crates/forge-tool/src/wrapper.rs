@@ -1042,13 +1042,18 @@ fn tree_hash(dir: &Path) -> Option<String> {
     memoized_tree_hash(dir, None)
 }
 
+#[cfg(all(test, unix))]
+fn memoized_tree_hash(dir: &Path, memo: Option<&Path>) -> Option<String> {
+    memoized_tree_state(dir, memo).and_then(|(d, ok)| ok.then_some(d))
+}
+
 /// Hash a directory tree, reading its contents once per build: every crate above a
 /// `-sys` crate gets its `-L native=` directory. `memo` is the build's
 /// directory of answers. An answer is named after the directory and the
 /// identity, size and times of everything below it, so a change of any file
 /// asks for another one. Only where files have an identity and a change
 /// time: a size and a modification time alone do not tell a file from another.
-fn memoized_tree_hash(dir: &Path, memo: Option<&Path>) -> Option<String> {
+fn memoized_tree_state(dir: &Path, memo: Option<&Path>) -> Option<(String, bool)> {
     let dir = fs::canonicalize(dir).ok()?;
     let started = SystemTime::now();
     let entries = tree_entries(&dir)?;
@@ -1056,16 +1061,17 @@ fn memoized_tree_hash(dir: &Path, memo: Option<&Path>) -> Option<String> {
     if let Some(text) = memo.as_ref().and_then(|file| fs::read_to_string(file).ok())
         && text.len() == 64
     {
-        return Some(text);
+        return Some((text, true));
     }
     let mut h = Sha256::new();
+    let mut complete = true;
     for (name, entry) in &entries {
         h.field(name);
         match entry {
             TreeEntry::File(path, _) => {
                 let bytes = fs::read(path).ok()?;
                 if is_linker_script_or_thin_archive(path, name, &bytes) {
-                    return None;
+                    complete = false;
                 }
                 h.field(sha256::hex_of(&bytes));
             }
@@ -1077,12 +1083,13 @@ fn memoized_tree_hash(dir: &Path, memo: Option<&Path>) -> Option<String> {
     // could leave the same times, has no answer to remember yet.
     let settled = entries.iter().all(|(_, e)| !matches!(e, TreeEntry::File(_, md) if !store::settled(md, started)));
     if let Some(file) = memo
+        && complete
         && settled
         && tree_entries(&dir).is_some_and(|now| file.ends_with(format!("tree-{}", tree_stamp(&dir, &now))))
     {
         let _ = write_artifact_record(&file, &digest);
     }
-    Some(digest)
+    Some((digest, complete))
 }
 
 fn is_linker_script_or_thin_archive(path: &Path, name: &str, bytes: &[u8]) -> bool {
@@ -1423,12 +1430,19 @@ pub fn level1_key(
         h.field(kind);
         h.field(paths.norm(path).as_bytes());
         let dir = Path::new(cwd).join(path);
-        let digest = if dir.starts_with(&paths.target_dir) {
-            memoized_tree_hash(&dir, memo.as_deref())
+        if dir.starts_with(&paths.target_dir) {
+            match memoized_tree_state(&dir, memo.as_deref()) {
+                Some((digest, ok)) => {
+                    hash_inputs(&mut h, Some(digest));
+                    if !ok {
+                        hash_inputs(&mut h, None);
+                    }
+                }
+                None => hash_inputs(&mut h, None),
+            }
         } else {
-            external_archive_dir(&dir)
-        };
-        hash_inputs(&mut h, digest);
+            hash_inputs(&mut h, external_archive_dir(&dir));
+        }
     }
     h.field("env");
     for (k, v) in env {
@@ -1438,7 +1452,15 @@ pub fn level1_key(
             // (`cargo:rustc-env=...` reaches rustc as an environment
             // variable that only this output identifies). If rustc consumes
             // a transcript as a source file, dep-info tracks its raw bytes.
-            hash_inputs(&mut h, memoized_tree_hash(Path::new(v), memo.as_deref()));
+            match memoized_tree_state(Path::new(v), memo.as_deref()) {
+                Some((digest, ok)) => {
+                    hash_inputs(&mut h, Some(digest));
+                    if !ok {
+                        hash_inputs(&mut h, None);
+                    }
+                }
+                None => hash_inputs(&mut h, None),
+            }
             let unit_dir = Path::new(v).parent().unwrap_or(Path::new(v));
             for output in ["run/stdout", "output"] {
                 let text = fs::read_to_string(unit_dir.join(output)).unwrap_or_default();
@@ -4801,11 +4823,18 @@ mod tests {
 
         let _ = fs::remove_dir_all(&memo);
         fs::write(&archive, b"!<thin>\n/ext/a.o/\n").unwrap();
+        let native_so = native.join("libnative.so");
+        fs::write(&native_so, b"\x7fELF-v1").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
-        let (_, complete, reason) = key(&f, &inv);
+        let (k1_v1, complete, reason) = key(&f, &inv);
         assert!(!complete);
         assert_eq!(reason, Some("untracked build input"));
         assert_eq!(fs::read_dir(&memo).map_or(0, |rd| rd.count()), 0);
+        fs::write(&native_so, b"\x7fELF-v2").unwrap();
+        let (k1_v2, complete, reason) = key(&f, &inv);
+        assert!(!complete);
+        assert_eq!(reason, Some("untracked build input"));
+        assert_ne!(k1_v1, k1_v2, "sibling .so change must change k1 even with thin archive present");
 
         fs::write(&archive, b"!<arch>\nfirst").unwrap();
         let out = Path::new(&f.paths.target_dir).join("release/build/foo-1/out");
@@ -4813,13 +4842,20 @@ mod tests {
         f.env.insert("OUT_DIR".into(), out.to_string_lossy().into_owned());
         let _ = fs::remove_dir_all(&memo);
         fs::write(out.join("libout.a"), b"!<thin>\n/ext/b.o/\n").unwrap();
+        let out_so = out.join("libnative.so");
+        fs::write(&out_so, b"\x7fELF-v1").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
         let base_cmd = f.cmdline();
         let base_inv = parse_invocation(&base_cmd).unwrap();
-        let (_, complete, reason) = key(&f, &base_inv);
+        let (out_k1_v1, complete, reason) = key(&f, &base_inv);
         assert!(!complete);
         assert_eq!(reason, Some("untracked build input"));
         assert_eq!(fs::read_dir(&memo).map_or(0, |rd| rd.count()), 0);
+        fs::write(&out_so, b"\x7fELF-v2").unwrap();
+        let (out_k1_v2, complete, reason) = key(&f, &base_inv);
+        assert!(!complete);
+        assert_eq!(reason, Some("untracked build input"));
+        assert_ne!(out_k1_v1, out_k1_v2, "sibling .so change in OUT_DIR must change k1 even with thin archive present");
     }
 
     #[test]
@@ -4855,11 +4891,20 @@ mod tests {
             (false, "script.lds", "/* GNU ld script\n"),
             (true, "libout.so", "GROUP ( /ext/libout.so.1 )\n"),
         ] {
-            let path = if in_out_dir { out.join(name) } else { native.join(name) };
+            let dir = if in_out_dir { &out } else { &native };
+            let path = dir.join(name);
+            let sibling = dir.join("libnative.so");
+            fs::write(&sibling, b"\x7fELF-v1").unwrap();
             fs::write(&path, content).unwrap();
-            let (_, complete, reason) = key(&f);
+            let (k1_v1, complete, reason) = key(&f);
             assert!(!complete, "{name} should make key incomplete");
             assert_eq!(reason, Some("untracked build input"), "{name}");
+            fs::write(&sibling, b"\x7fELF-v2").unwrap();
+            let (k1_v2, complete, reason) = key(&f);
+            assert!(!complete, "{name} should keep key incomplete");
+            assert_eq!(reason, Some("untracked build input"), "{name}");
+            assert_ne!(k1_v1, k1_v2, "sibling .so change must change k1 alongside {name}");
+            fs::remove_file(&sibling).unwrap();
             fs::remove_file(&path).unwrap();
         }
         let (_, complete, reason) = key(&f);
