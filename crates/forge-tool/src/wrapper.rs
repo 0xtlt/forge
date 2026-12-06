@@ -283,6 +283,13 @@ pub struct Invocation<'a> {
     pub uncacheable: Option<&'static str>,
 }
 
+/// Matches a `-C` / `-Z` option name against a hyphenated canonical name,
+/// accepting `_` in `actual` wherever `canonical_dash` has `-` (as rustc does).
+fn same_flag_name(actual: &str, canonical_dash: &str) -> bool {
+    actual.len() == canonical_dash.len()
+        && actual.bytes().zip(canonical_dash.bytes()).all(|(a, b)| a == b || (a == b'_' && b == b'-'))
+}
+
 const LONG_WITH_VALUE: &[&str] = &[
     "--cfg", "--check-cfg", "--crate-name", "--crate-type", "--edition", "--emit", "--print", "--extern", "--sysroot",
     "--error-format", "--json", "--color", "--diagnostic-width", "--remap-path-prefix", "--cap-lints", "--codegen",
@@ -384,7 +391,7 @@ impl<'a> Invocation<'a> {
                 "-C" | "--codegen" => {
                     let (k, v) = value.split_once('=').unwrap_or((value, ""));
                     match k {
-                        "extra-filename" => inv.extra_filename = v,
+                        _ if same_flag_name(k, "extra-filename") => inv.extra_filename = v,
                         "panic" => inv.panic_abort = v == "abort",
                         "incremental" => {
                             // The incremental directory is per project.
@@ -607,11 +614,14 @@ impl Workspace {
         }
         // The user's (or cargo's) own mapping decides; a coverage report
         // looks for the sources where the binary says they are.
-        let decided = |(flag, value): &(&str, &str)| match *flag {
-            "--remap-path-prefix" | "--remap-path-scope" => true,
-            "-C" | "--codegen" => value.starts_with("instrument-coverage"),
-            "-Z" => value.starts_with("remap-cwd-prefix"),
-            _ => false,
+        let decided = |(flag, value): &(&str, &str)| {
+            let key = value.split_once('=').map_or(*value, |(k, _)| k);
+            match *flag {
+                "--remap-path-prefix" | "--remap-path-scope" => true,
+                "-C" | "--codegen" => same_flag_name(key, "instrument-coverage"),
+                "-Z" => same_flag_name(key, "remap-cwd-prefix"),
+                _ => false,
+            }
         };
         if inv.hashed.iter().any(decided) {
             return None;
@@ -2988,7 +2998,8 @@ impl Unit<'_> {
 /// A crate of the standard library's build (`cargo -Zbuild-std` passes
 /// `-Z force-unstable-if-unmarked` to those, and to nothing else).
 fn is_sysroot_crate(args: &[String]) -> bool {
-    args.windows(2).any(|w| w[0] == "-Z" && w[1] == "force-unstable-if-unmarked") || args.iter().any(|a| a == "-Zforce-unstable-if-unmarked")
+    args.windows(2).any(|w| w[0] == "-Z" && same_flag_name(&w[1], "force-unstable-if-unmarked"))
+        || args.iter().any(|a| a.strip_prefix("-Z").is_some_and(|v| same_flag_name(v, "force-unstable-if-unmarked")))
 }
 
 /// `<sysroot>/lib/rustlib/src/rust` when the crate's root source is in it
@@ -3453,7 +3464,12 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     // more text for the whole binary and 1.5% more cycles than its -O2
     // (synbench and realworld). Generic code is compiled by its users.
     let sysroot = uses_forge && is_sysroot_crate(expanded);
-    if sysroot && expanded.windows(2).any(|w| w[0] == "-C" && w[1] == "opt-level=3") {
+    if sysroot
+        && inv.hashed.iter().any(|(flag, val)| {
+            matches!(*flag, "-C" | "--codegen")
+                && val.split_once('=').is_some_and(|(k, v)| same_flag_name(k, "opt-level") && v == "3")
+        })
+    {
         extra.push("-Copt-level=2".to_string());
     }
     default_cross_linker(ctx, inv, &mut extra);
@@ -5498,5 +5514,142 @@ mod tests {
         let win = args(&["C:\\tc\\lib\\rustlib\\src\\rust\\library\\core\\src\\lib.rs"]);
         assert_eq!(rust_src_root(&win), Some("C:\\tc\\lib\\rustlib\\src\\rust"));
         assert_eq!(rust_src_root(&args(&["src/main.rs"])), None);
+    }
+
+    #[test]
+    fn codegen_extra_filename_accepts_underscores_and_codegen_forms() {
+        let f = Fixture::new("extra-filename-underscores");
+        let base = f.cmdline();
+        for variant in [
+            "-C extra-filename=-abc",
+            "-Cextra-filename=-abc",
+            "-C extra_filename=-abc",
+            "-Cextra_filename=-abc",
+            "--codegen extra_filename=-abc",
+            "--codegen=extra_filename=-abc",
+            "--codegen=extra-filename=-abc",
+        ] {
+            let cmd = base.replace("-C extra-filename=-abc", variant);
+            let inv = parse_invocation(&cmd).expect(variant);
+            assert_eq!(inv.extra_filename, "-abc", "{variant}");
+            assert_eq!(inv.output_stem(), "foo-abc", "{variant}");
+        }
+    }
+
+    #[test]
+    fn workspace_of_respects_underscore_coverage_and_remap_options() {
+        let mut f = Fixture::new("workspace-underscore-opts");
+        let root = f.dir.join("proj");
+        let member = root.join("crates/foo");
+        fs::create_dir_all(member.join("src")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let member = member.canonicalize().unwrap();
+        f.ctx.workspace_root = Some(root.clone());
+        let manifest = member.to_str().unwrap();
+        let base = format!(
+            "--crate-name foo crates/foo/src/lib.rs --crate-type lib --emit=dep-info,metadata,link \
+             -C metadata=abc -C extra-filename=-abc --out-dir {}",
+            f.paths.out_dir
+        );
+        assert!(
+            Workspace::of(&f.ctx, &parse_invocation(&base).unwrap(), &root, Some(manifest)).is_some(),
+            "baseline workspace should be shareable"
+        );
+        for flag in [
+            "-C instrument-coverage",
+            "-C instrument_coverage",
+            "-Cinstrument_coverage",
+            "-C instrument_coverage=all",
+            "--codegen instrument_coverage",
+            "--codegen=instrument_coverage",
+            "-Zremap-cwd-prefix=.",
+            "-Z remap_cwd_prefix=.",
+            "-Zremap_cwd_prefix=.",
+            "-Z remap_cwd_prefix",
+        ] {
+            let cmd = format!("{base} {flag}");
+            let inv = parse_invocation(&cmd).unwrap();
+            assert_eq!(Workspace::of(&f.ctx, &inv, &root, Some(manifest)), None, "{flag}");
+        }
+    }
+
+    #[test]
+    fn sysroot_crate_detection_accepts_underscores() {
+        let to_strings = |slice: &[&str]| slice.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        for positive in [
+            &["-Z", "force-unstable-if-unmarked"][..],
+            &["-Zforce-unstable-if-unmarked"][..],
+            &["-Z", "force_unstable_if_unmarked"][..],
+            &["-Zforce_unstable_if_unmarked"][..],
+            &["-Z", "force_unstable-if-unmarked"][..],
+        ] {
+            assert!(is_sysroot_crate(&to_strings(positive)), "{positive:?}");
+        }
+        for negative in [
+            &["-Z", "threads=4"][..],
+            &["-Zforce_unstable_if_unmarked=yes"][..],
+            &["-Z"][..],
+        ] {
+            assert!(!is_sysroot_crate(&to_strings(negative)), "{negative:?}");
+        }
+    }
+
+    #[test]
+    fn sysroot_opt_level_3_downgrades_to_opt_level_2_for_all_spellings() {
+        let mut f = Fixture::new("sysroot-o3-spellings");
+        f.ctx.no_store = true;
+        let seen = f.dir.join("seen.txt");
+        let (compiler, prefix): (Vec<String>, Vec<String>) = if cfg!(windows) {
+            let script = f.dir.join("fake-rustc.cmd");
+            fs::write(&script, "@echo off\r\n> \"%~dp0seen.txt\" echo %*\r\n").unwrap();
+            (vec![script.to_string_lossy().into_owned()], Vec::new())
+        } else {
+            (
+                vec!["/bin/sh".into()],
+                vec![
+                    "-c".into(),
+                    format!("printf '%s\\n' \"$@\" > '{}'", seen.display()),
+                    "sh".into(),
+                ],
+            )
+        };
+        let marker = f.dir.join("llvm.marker");
+        let base = f.cmdline();
+        let run_with = |cmd: &str| {
+            let _ = fs::remove_file(&seen);
+            let mut rargs = prefix.clone();
+            let expanded = args(cmd);
+            rargs.extend(expanded.iter().cloned());
+            let inv = Invocation::parse(expanded.iter().map(String::as_str)).unwrap();
+            let code = run_unit(&f.ctx, &inv, &compiler, &rargs, &expanded, Some(&marker));
+            assert_eq!(code, 0, "cmd={cmd}");
+            fs::read_to_string(&seen).unwrap()
+        };
+
+        for sysroot_flag in ["-Z force-unstable-if-unmarked", "-Z force_unstable_if_unmarked", "-Zforce_unstable_if_unmarked"] {
+            for opt_flag in [
+                "-C opt-level=3",
+                "-Copt-level=3",
+                "-C opt_level=3",
+                "-Copt_level=3",
+                "--codegen opt-level=3",
+                "--codegen=opt-level=3",
+                "--codegen opt_level=3",
+                "--codegen=opt_level=3",
+            ] {
+                let cmd = format!("{} {sysroot_flag}", base.replace("-C opt-level=3", opt_flag));
+                let out = run_with(&cmd);
+                assert!(
+                    out.split_whitespace().any(|a| a.trim_matches('"') == "-Copt-level=2"),
+                    "expected -Copt-level=2 for `{sysroot_flag}` + `{opt_flag}`, got: {out}"
+                );
+            }
+        }
+
+        // -O2 on sysroot and -O3 on non-sysroot must not inject -Copt-level=2.
+        let sysroot_o2 = format!("{} -Z force_unstable_if_unmarked", base.replace("-C opt-level=3", "-C opt_level=2"));
+        assert!(!run_with(&sysroot_o2).split_whitespace().any(|a| a.trim_matches('"') == "-Copt-level=2"));
+        let non_sysroot_o3 = base.replace("-C opt-level=3", "-Copt_level=3");
+        assert!(!run_with(&non_sysroot_o3).split_whitespace().any(|a| a.trim_matches('"') == "-Copt-level=2"));
     }
 }
