@@ -599,10 +599,28 @@ fn rewrite(file: &mut File, text: &str) -> std::io::Result<()> {
     file.write_all(text.as_bytes())
 }
 
+/// A build reads Cargo configuration from the caller. A path install
+/// starts at the package. Only directories below their common ancestor
+/// can give the two commands different configuration.
+fn same_build_config(cwd: &Path, package: &Path) -> bool {
+    let Ok(cwd) = fs::canonicalize(cwd) else { return false };
+    let Ok(package) = fs::canonicalize(package) else { return false };
+    let has_config = |start: &Path, other: &Path| {
+        start.ancestors().take_while(|dir| !other.starts_with(dir)).any(|dir| {
+            ["config", "config.toml"].iter().any(|name| dir.join(".cargo").join(name).try_exists().unwrap_or(true))
+        })
+    };
+    !has_config(&cwd, &package) && !has_config(&package, &cwd)
+}
+
 /// Runs the install if `forge` does it itself; `None` hands it to cargo.
 pub fn run(parsed: &CargoArgs) -> Option<i32> {
     let plan = Plan::new(&parsed.cargo)?.for_path(parsed.toolchain.as_deref())?;
     let root = plan.install_root()?;
+    let cwd = std::env::current_dir().ok()?;
+    if !same_build_config(&cwd, &cwd.join(&plan.path)) {
+        return None;
+    }
     let build = CargoArgs {
         toolchain: parsed.toolchain.clone(),
         subcommand: Some("build".into()),
@@ -825,5 +843,25 @@ mod tests {
         assert_eq!(Tracking::parse("[v1]\nkey = 1\n", ""), None);
         assert_eq!(Tracking::parse("[v2]\n", ""), None);
         assert_eq!(Tracking::parse("[v1]\n", "{}"), None);
+    }
+
+    #[test]
+    fn shared_ancestor_config_matches_across_dotdot_paths() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("forge-install-same-cfg-{}-{nonce}", std::process::id()));
+        let caller = dir.join("caller");
+        let app = dir.join("app");
+        fs::create_dir_all(dir.join(".cargo")).unwrap();
+        fs::create_dir_all(&caller).unwrap();
+        fs::create_dir_all(&app).unwrap();
+        fs::write(dir.join(".cargo/config.toml"), "").unwrap();
+
+        assert!(same_build_config(&caller, &caller.join("../app")));
+
+        fs::create_dir_all(app.join(".cargo")).unwrap();
+        fs::write(app.join(".cargo/config.toml"), "").unwrap();
+        assert!(!same_build_config(&caller, &caller.join("../app")));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }
