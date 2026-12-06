@@ -44,11 +44,46 @@ fn assemble(triple: &str, text: &str) -> Result<Arc<Assembled>, &'static str> {
     r
 }
 
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new() -> Result<Self, &'static str> {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        for _ in 0..32 {
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(N.fetch_add(1, Ordering::Relaxed));
+            let path = base.join(format!("forge-inline-asm-{pid}-{:016x}", h.finish()));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
+            }
+        }
+        Err("cannot create temporary directory for inline assembly")
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn run_assembler(triple: &str, text: &str) -> Result<Vec<u8>, &'static str> {
     use std::io::Write as _;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static N: AtomicU32 = AtomicU32::new(0);
-    let out = std::env::temp_dir().join(format!("forge-inline-asm-{}-{}.o", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let dir = TempDir::new()?;
+    let out = dir.0.join("out.o");
     let mut cmd = crate::driver::assembler_command(triple, std::env::var_os("CC"));
     cmd.args(["-c", "-x", "assembler", "-", "-o"]).arg(&out);
     cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -56,7 +91,6 @@ fn run_assembler(triple: &str, text: &str) -> Result<Vec<u8>, &'static str> {
     let wrote = child.stdin.take().map(|mut s| s.write_all(text.as_bytes()));
     let ok = child.wait().is_ok_and(|s| s.success()) && matches!(wrote, Some(Ok(())));
     let bytes = std::fs::read(&out);
-    let _ = std::fs::remove_file(&out);
     match bytes {
         Ok(b) if ok => Ok(b),
         _ => Err("the system assembler rejects the template alone"),
@@ -293,5 +327,48 @@ mod tests {
         for out_of_line in [".intel_syntax noprefix\n.pushsection .data\n.quad 1\n.popsection\n", ".intel_syntax noprefix\nfoo:\nret\n", ".intel_syntax noprefix\nmov eax, offset VALUE\n", ".intel_syntax noprefix\nnot an instruction\n"] {
             assert!(assemble(triple, out_of_line).is_err(), "{out_of_line}");
         }
+    }
+
+    #[test]
+    fn inline_asm_branches_with_distinct_syms_compile_under_o3() {
+        use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
+        let ir = r#"
+data @a export rodata align 8 = "\01\00\00\00\00\00\00\00"
+data @b export rodata align 8 = "\02\00\00\00\00\00\00\00"
+decl @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(i64) -> i64 import nounwind
+func @pick(i64) -> i64 export {
+block0(cond: i64):
+  zero = iconst.i64 0
+  cmp = icmp ne cond, zero
+  brif cmp, block1, block2
+block1:
+  sa = symbol_addr @a
+  r1 = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(sa)
+  return r1
+block2:
+  sb = symbol_addr @b
+  r2 = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(sb)
+  return r2
+}
+"#;
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let options = forge::CompileOptions {
+            triple: "x86_64-unknown-linux-gnu".into(),
+            opt_level: forge::OptLevel::O3,
+            verify: true,
+            ..Default::default()
+        };
+        let obj_bytes = forge::compile_module(m, &options).expect("O3 compilation must not merge inline asm sym calls");
+        let obj = object::File::parse(&*obj_bytes).unwrap();
+        let text = obj.section_by_name(".text.pick").unwrap();
+        let mut targets: Vec<String> = text
+            .relocations()
+            .filter_map(|(_, r)| match r.target() {
+                RelocationTarget::Symbol(idx) => obj.symbol_by_index(idx).ok().and_then(|s| s.name().ok()).map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        targets.sort();
+        assert_eq!(targets, ["a", "b"]);
     }
 }
