@@ -346,7 +346,7 @@ fn critical_path(units: &[Unit]) -> Vec<usize> {
     loop {
         let start = units[cur].start;
         let prev = (0..units.len())
-            .filter(|&i| i != cur && units[i].end <= start + SLACK && units[i].start < start && !path.contains(&i))
+            .filter(|&i| i != cur && units[i].end <= start.saturating_add(SLACK) && units[i].start < start && !path.contains(&i))
             .max_by_key(|&i| units[i].end);
         match prev {
             Some(p) if path.len() < 10_000 => {
@@ -1070,6 +1070,24 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&json_out).unwrap(), log());
         assert_eq!(cmd(&["--from-log".into(), s(&log_path), "--save-log".into(), s(&dir)]), 1);
         assert_eq!(cmd(&["--from-log".into(), s(&dir.join("missing"))]), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extreme_timestamps_do_not_overflow_critical_path() {
+        let dir = crate::store::test_dir("timings-extreme");
+        let log = dir.join("log");
+        let max = u64::MAX;
+        std::fs::write(
+            &log,
+            format!(
+                "build\t0\t{max}\t0\n\
+                 unit\ta\tt\tlib\t0\t0\tmiss\tforge\t\t1\n\
+                 unit\tb\tt\tlib\t{max}\t{max}\tmiss\tforge\t\t2\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(cmd(&["--from-log".into(), log.display().to_string()]), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
