@@ -423,7 +423,7 @@ jobs:
       - name: Install and pre-warm Blaze (informational comparison)
         id: blaze
         run: |
-          set -uo pipefail
+          set -euo pipefail
           # Pinned to v0.20261202.1 (v0.20261203.1 emits ARMv8.9 FEAT_CSSC `umin`
           # unconditionally, which SIGILLs on Apple Silicon M1-M4 / macos-15 runners).
           BLAZE_TAG="v0.20261202.1"
@@ -438,29 +438,34 @@ jobs:
             set -euo pipefail
             mkdir -p "$BLAZE_ROOT" "$BLAZE_SEED_HOME/.blaze/toolchain" "$BLAZE_SEED_HOME/.blaze/v2/toolchain"
             curl -fsSL --retry 3 -o "$BLAZE_ROOT/$BLAZE_ARCHIVE" \
-              "https://github.com/indexable-inc/blaze/releases/download/${BLAZE_TAG}/${BLAZE_ARCHIVE}"
-            echo "${BLAZE_SHA256}  ${BLAZE_ROOT}/${BLAZE_ARCHIVE}" | shasum -a 256 -c -
-            tar -xJf "$BLAZE_ROOT/$BLAZE_ARCHIVE" -C "$BLAZE_ROOT"
+              "https://github.com/indexable-inc/blaze/releases/download/${BLAZE_TAG}/${BLAZE_ARCHIVE}" || return 1
+            echo "${BLAZE_SHA256}  ${BLAZE_ROOT}/${BLAZE_ARCHIVE}" | shasum -a 256 -c - || return 1
+            tar -xJf "$BLAZE_ROOT/$BLAZE_ARCHIVE" -C "$BLAZE_ROOT" || return 1
             rm -f "$BLAZE_ROOT/$BLAZE_ARCHIVE"
             local unpacked="${BLAZE_ROOT}/blaze-${BLAZE_TAG}-aarch64-apple-darwin"
             local bin="${unpacked}/blaze"
             if [ -d "${unpacked}/toolchain" ]; then
-              cp "${unpacked}/toolchain"/* "$BLAZE_SEED_HOME/.blaze/toolchain/"
-              cp "${unpacked}/toolchain"/* "$BLAZE_SEED_HOME/.blaze/v2/toolchain/"
+              cp "${unpacked}/toolchain"/* "$BLAZE_SEED_HOME/.blaze/toolchain/" || return 1
+              cp "${unpacked}/toolchain"/* "$BLAZE_SEED_HOME/.blaze/v2/toolchain/" || return 1
             fi
-            "$bin" --version
+            "$bin" --version || return 1
             local orig_home="$HOME"
             HOME="$BLAZE_SEED_HOME" \
             BLAZE_HOME="$BLAZE_SEED_HOME/.blaze" \
             CARGO_HOME="${CARGO_HOME:-$orig_home/.cargo}" \
             RUSTUP_HOME="${RUSTUP_HOME:-$orig_home/.rustup}" \
-              "$bin" warm-toolchain
+              "$bin" warm-toolchain || return 1
           }
 
-          if setup_blaze; then
+          set +e
+          ( setup_blaze )
+          blaze_rc=$?
+          set -e
+          if [ "$blaze_rc" -eq 0 ]; then
             BLAZE_BIN_OUT="${BLAZE_ROOT}/blaze-${BLAZE_TAG}-aarch64-apple-darwin/blaze"
             BLAZE_HOME_OUT="${BLAZE_SEED_HOME}/.blaze"
           else
+            rm -f "$BLAZE_ROOT/$BLAZE_ARCHIVE"
             echo "::warning::Blaze install or warm-toolchain failed; continuing without Blaze comparison."
           fi
 

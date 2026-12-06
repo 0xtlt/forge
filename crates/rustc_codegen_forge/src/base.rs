@@ -21,7 +21,7 @@ use rustc_middle::ty::layout::{
     self, FnAbiError, FnAbiOf, FnAbiOfHelpers, FnAbiRequest, HasTypingEnv, LayoutError, LayoutOf, LayoutOfHelpers,
     TyAndLayout,
 };
-#[cfg(not(forge_rustc_1_102))]
+#[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
 use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt, TypeFoldable, TypeVisitableExt};
 use rustc_span::{BytePos, SourceFile, Span, Spanned};
@@ -360,7 +360,15 @@ impl<'tcx> LayoutOfHelpers<'tcx> for FullyMonomorphizedLayoutCx<'tcx> {
 impl<'tcx> FnAbiOfHelpers<'tcx> for FullyMonomorphizedLayoutCx<'tcx> {
     #[inline]
     fn handle_fn_abi_err(&self, err: FnAbiError<'tcx>, span: Span, req: FnAbiRequest<'tcx>) -> ! {
-        layout::codegen_handle_fn_abi_err(self.0, err, span, req).raise_fatal()
+        #[cfg(forge_rustc_1_100)]
+        {
+            layout::codegen_handle_fn_abi_err(self.0, err, span, req).raise_fatal()
+        }
+        #[cfg(not(forge_rustc_1_100))]
+        {
+            let FnAbiError::Layout(err) = err;
+            self.0.sess.dcx().span_fatal(span, format!("failed to get fn abi for `{req:?}`: {err}"))
+        }
     }
 }
 
@@ -1698,6 +1706,7 @@ pub(crate) fn codegen_place<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, place: Plac
         match elem {
             PlaceElem::Deref => cplace = cplace.place_deref(fx),
             PlaceElem::OpaqueCast(ty) => bug(format_args!("OpaqueCast({ty}) in codegen")),
+            #[cfg(forge_rustc_1_100)]
             PlaceElem::PhantomDeref => bug(format_args!("PhantomDeref in codegen")),
             PlaceElem::UnwrapUnsafeBinder(ty) => {
                 let ty = fx.monomorphize(ty);

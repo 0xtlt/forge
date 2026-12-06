@@ -51,6 +51,8 @@ jobs:
       - uses: ./.github/actions/setup-toolchain
       - name: Install stable toolchain (1.100.1)
         run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
+      - name: Install stable toolchain (1.99.1)
+        run: rustup toolchain install 1.99.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
       - name: Build forge and the nightly backend
         env:
           FORGE_BUILD_TAG: ${{ inputs.tag }}
@@ -61,6 +63,10 @@ jobs:
         env:
           RUSTC_BOOTSTRAP: "1"
         run: cargo +1.100.1 build --release --locked -p rustc_codegen_forge --target-dir target-release-stable
+      - name: Build the stable (1.99.1) backend
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: cargo +1.99.1 build --release --locked -p rustc_codegen_forge --target-dir target-release-1.99.1
       - name: Package
         env:
           TAG: ${{ inputs.tag }}
@@ -70,13 +76,15 @@ jobs:
           TARGET_DIR: target-release/release
           STABLE_PLUGIN_DIR: target-release-stable/release
           STABLE_TOOLCHAIN: "1.100.1"
+          EXTRA_PLUGINS: "1.99.1=target-release-1.99.1/release"
           OUT_DIR: dist
         run: scripts/release/package.sh
-      - name: Smoke test the packaged binary and dual plugins
+      - name: Smoke test the packaged binary and bundled plugins
         run: |
           mkdir smoke && tar -xzf dist/*.tar.gz -C smoke
           smoke/bin/forge --forge-version
           test -f smoke/backend/librustc_codegen_forge.*
+          test -f smoke/backend/1.99.1/librustc_codegen_forge.*
           test -f "smoke/backend/$FORGE_TOOLCHAIN"/librustc_codegen_forge.*
       - uses: actions/upload-artifact@v4
         with:

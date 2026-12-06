@@ -510,6 +510,31 @@ fn data_section_survives_text_wire_and_merge() {
 }
 
 #[test]
+fn used_data_survives_text_wire_and_merge() {
+    let source = concat!(
+        "data @a export rodata align 1 = \"a\" used\n",
+        "data @b local rodata align 1 = \"b\"\n",
+    );
+    let m = parse_module(source).unwrap();
+    let used = |m: &crate::Module, n: &str| m.decls.data(m.decls.data_by_name(n).unwrap()).used;
+    assert!(used(&m, "a") && !used(&m, "b"));
+    assert!(m.decls.data(m.decls.data_by_name("a").unwrap()).is_root());
+    assert!(!m.decls.data(m.decls.data_by_name("b").unwrap()).is_root());
+
+    let printed = module_to_string(&m);
+    assert!(printed.contains("= \"a\" used\n"), "{printed}");
+    let text = parse_module(&printed).unwrap();
+    assert!(used(&text, "a") && !used(&text, "b"));
+    let payload = crate::sidecar::encode_wire_module(&m).unwrap();
+    let wire = crate::sidecar::decode_wire_module(&payload).unwrap();
+    assert!(used(&wire, "a") && !used(&wire, "b"));
+    let imported = parse_module("data @a import rodata align 1 = \"\0\"\n").unwrap();
+    let merged = crate::try_merge_modules(vec![imported, m.clone()]).unwrap();
+    assert!(used(&merged, "a"));
+    assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("used statics"));
+}
+
+#[test]
 fn wasm_simd_survives_text_wire_merge_and_cache_keys() {
     let source = "ptr32\nwasm_simd\nfunc @f() export {\nblock0:\n  return\n}\n";
     let m = parse_module(source).unwrap();

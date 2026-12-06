@@ -15,8 +15,10 @@ use forge::ir::parse::parse_module;
 
 /// `str xzr, [sp]`
 const A64_PROBE_SP: u32 = 0xf900_03ff;
-/// `sub sp, sp, #1, lsl #12`
+/// `sub sp, sp, #1, lsl #12` (4 KiB page on Linux/Windows)
 const A64_SUB_PAGE: u32 = 0xd140_07ff;
+/// `sub sp, sp, #4, lsl #12` (16 KiB page on Darwin)
+const A64_SUB_PAGE_DARWIN: u32 = 0xd140_13ff;
 /// `test [rsp], esp`
 const X86_PROBE_RSP: [u8; 3] = [0x85, 0x24, 0x24];
 
@@ -84,21 +86,31 @@ fn frames_past_the_unprobed_limit_touch_their_bottom() {
 
 #[test]
 fn page_multiples_and_residuals_are_probed() {
-    // 3 pages and a 4000-byte residual: one probe per page plus one for
-    // the residual (which alone is past the unprobed limit).
+    // 3 pages (4 KiB) and a 4000-byte residual (~16 KiB total): on Linux and
+    // Windows, one probe per 4 KiB page plus one for the residual; on Darwin
+    // (16 KiB hardware guard pages), a single probe at the bottom suffices.
     let size = 3 * 4096 + 4000 - 32;
-    for t in A64 {
+    for t in ["aarch64-unknown-linux-gnu", "aarch64-pc-windows-msvc"] {
         let w = a64_words(&compile(&frame_ir(size, 16), t));
         assert_eq!(w.iter().filter(|&&w| w == A64_SUB_PAGE).count(), 3, "{t}: {w:08x?}");
         assert_eq!(w.iter().filter(|&&w| w == A64_PROBE_SP).count(), 4, "{t}: {w:08x?}");
     }
+    let w_darwin_small = a64_words(&compile(&frame_ir(size, 16), "aarch64-apple-darwin"));
+    assert_eq!(w_darwin_small.iter().filter(|&&w| w == A64_SUB_PAGE_DARWIN).count(), 0, "{w_darwin_small:08x?}");
+    assert_eq!(w_darwin_small.iter().filter(|&&w| w == A64_PROBE_SP).count(), 1, "{w_darwin_small:08x?}");
+    // 3 Darwin pages (16 KiB) and a 4000-byte residual: 3 page probes + 1 residual probe.
+    let darwin_size = 3 * 16384 + 4000 - 32;
+    let w_darwin = a64_words(&compile(&frame_ir(darwin_size, 16), "aarch64-apple-darwin"));
+    assert_eq!(w_darwin.iter().filter(|&&w| w == A64_SUB_PAGE_DARWIN).count(), 3, "{w_darwin:08x?}");
+    assert_eq!(w_darwin.iter().filter(|&&w| w == A64_PROBE_SP).count(), 4, "{w_darwin:08x?}");
     for t in X86 {
         assert_eq!(count(&compile(&frame_ir(size, 16), t), &X86_PROBE_RSP), 4, "{t}");
     }
     // 256 KiB: a counted loop (one probe in its body) and nothing after it.
     for t in A64 {
+        let sub_page = if t.contains("darwin") { A64_SUB_PAGE_DARWIN } else { A64_SUB_PAGE };
         let w = a64_words(&compile(&frame_ir(256 << 10, 16), t));
-        let at = w.iter().position(|&w| w == A64_SUB_PAGE).expect("page loop");
+        let at = w.iter().position(|&w| w == sub_page).expect("page loop");
         assert_eq!(w[at + 1], A64_PROBE_SP, "{t}");
         assert_eq!(w.iter().filter(|&&w| w == A64_PROBE_SP).count(), 1, "{t}: {w:08x?}");
     }
