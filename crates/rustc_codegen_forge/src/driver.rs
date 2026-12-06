@@ -820,21 +820,17 @@ fn run_object_tool(
 
 fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
     let msvc = triple == "x86_64-pc-windows-msvc";
-    let apple = cfg!(target_vendor = "apple") || triple.contains("apple");
+    let target_apple = triple.contains("apple");
     // Clang must produce COFF for MSVC even when the host uses ELF.
-    // Apple's `cc` is also clang and needs the target explicitly.
-    let mut target_flag = msvc || apple;
-    let program = match cc {
-        Some(cc) => cc,
-        None if msvc => "clang".into(),
-        None => match (!apple).then(|| cross_assembler(triple)).flatten() {
-            Some((program, needs_target)) => {
-                target_flag |= needs_target;
-                program
-            }
-            None if cfg!(all(windows, target_env = "msvc")) => "clang".into(),
-            None if cfg!(windows) => "gcc".into(),
-            None => "cc".into(),
+    // Apple targets and macOS's default `cc` are also clang and take `-target`.
+    let (program, target_flag) = match cc {
+        Some(cc) => (cc, msvc || target_apple),
+        None if msvc => ("clang".into(), true),
+        None => match (!target_apple).then(|| cross_assembler(triple)).flatten() {
+            Some(found) => found,
+            None if cfg!(all(windows, target_env = "msvc")) => ("clang".into(), target_apple),
+            None if cfg!(windows) => ("gcc".into(), target_apple),
+            None => ("cc".into(), cfg!(target_vendor = "apple") || target_apple),
         },
     };
     let mut cmd = Command::new(program);
@@ -986,10 +982,16 @@ fn cross_assembly_uses_the_targets_c_compiler() {
     assert_eq!(cc(cross, &[("TARGET_CC", "t-cc"), (&underscored, "u-cc")]), Some("u-cc".into()));
     // TARGET_CC only applies when cross compiling.
     assert_eq!(cc(&host, &[("TARGET_CC", "t-cc"), ("CC", "host-cc")]), Some("host-cc".into()));
-    // An explicit compiler is used as is.
+    // An explicit non-Apple compiler is used as is (never passed `-target`, even on macOS hosts).
     let cmd = assembler_command(cross, Some("my-cc".into()));
     assert_eq!(cmd.get_program(), "my-cc");
     assert_eq!(cmd.get_args().count(), 0);
+    let gcc = assembler_command("x86_64-unknown-linux-musl", Some("x86_64-linux-musl-gcc".into()));
+    assert_eq!(gcc.get_program(), "x86_64-linux-musl-gcc");
+    assert_eq!(gcc.get_args().count(), 0);
+    // Apple targets still pass `-target`.
+    let apple = assembler_command("aarch64-apple-darwin", None);
+    assert_eq!(apple.get_args().collect::<Vec<_>>(), ["-target", "aarch64-apple-darwin"]);
 }
 
 #[test]
