@@ -974,6 +974,16 @@ pub fn parse_index(text: &str) -> Vec<Release> {
     out
 }
 
+/// Whether a downloaded index file is whole: newline-terminated, and every
+/// line a JSON entry with a version. A transfer cut short leaves a last
+/// line that is not, and the newest releases (listed last) would be lost.
+pub fn complete_index(text: &str) -> bool {
+    text.ends_with('\n')
+        && text.lines().filter(|l| !l.trim().is_empty()).all(|l| {
+            serde_json::from_str::<Value>(l).is_ok_and(|v| v.get("vers").is_some_and(Value::is_string))
+        })
+}
+
 /// Cargo's cache of a sparse index file: a version byte, a u32 index
 /// version, a header (ETag) and NUL-separated `version, JSON` pairs.
 pub fn parse_cargo_cache(data: &[u8]) -> Option<String> {
@@ -1052,13 +1062,31 @@ fn curl_args(base: &str, jobs: &[(PathBuf, String)]) -> Vec<std::ffi::OsString> 
         args.push("--output".into());
         args.push(out.as_os_str().to_owned());
     }
+    // One line per transfer, so a failed one is known by its output file.
+    args.push("--write-out".into());
+    args.push("%{exitcode} %{filename_effective}\n".into());
     args.push("--".into());
     args.extend(valid.iter().map(|(_, rel)| format!("{base}/{rel}").into()));
     args
 }
 
+fn completed_transfer_path(line: &[u8]) -> Option<PathBuf> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let file = line.strip_prefix(b"0 ")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(file)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(file).ok().map(PathBuf::from)
+    }
+}
+
 /// Downloads the index files of `names` into forge's cache with `curl
-/// --parallel`. Names that fail keep their old cache.
+/// --parallel`. Names that fail keep their old cache: only a transfer curl
+/// finished and a file that is whole ([`complete_index`]) replace it.
 fn fetch_index(names: &[String]) -> Result<(), String> {
     let names: Vec<&String> = names.iter().filter(|n| valid_crate_name(n)).collect();
     if names.is_empty() {
@@ -1068,17 +1096,27 @@ fn fetch_index(names: &[String]) -> Result<(), String> {
     let dir = crate::private_tmp::PrivateDir::new("index").map_err(|e| e.to_string())?;
     let jobs: Vec<(PathBuf, String)> = names.iter().enumerate().map(|(i, n)| (dir.path().join(format!("{i}")), n.to_string())).collect();
     let mut failure = None;
+    let mut done: HashSet<PathBuf> = HashSet::new();
     // A bounded command line, whatever the number of crates.
     for chunk in jobs.chunks(200) {
-        let status = Command::new("curl").args(curl_args(&base, chunk)).status().map_err(|e| format!("curl: {e}"))?;
-        if !status.success() {
-            failure = Some(status);
+        let out = Command::new("curl").args(curl_args(&base, chunk)).stderr(std::process::Stdio::inherit()).output().map_err(|e| format!("curl: {e}"))?;
+        if out.status.success() {
+            done.extend(chunk.iter().map(|(tmp, _)| tmp.clone()));
+        } else {
+            failure = Some(out.status);
+        }
+        for line in out.stdout.split(|&b| b == b'\n') {
+            if let Some(path) = completed_transfer_path(line) {
+                done.insert(path);
+            }
         }
     }
     let mut fetched = 0;
+    let mut stale = Vec::new();
     for (tmp, n) in &jobs {
-        let Ok(text) = fs::read_to_string(tmp) else { continue };
-        if parse_index(&text).is_empty() {
+        let text = fs::read_to_string(tmp).unwrap_or_default();
+        if !done.contains(tmp) || !complete_index(&text) || parse_index(&text).is_empty() {
+            stale.push(n.as_str());
             continue;
         }
         let Some(dest) = forge_cache(n) else { continue };
@@ -1093,7 +1131,12 @@ fn fetch_index(names: &[String]) -> Result<(), String> {
     }
     match failure {
         Some(status) if fetched == 0 => Err(format!("could not reach {base} (curl exited with {status})")),
-        _ => Ok(()),
+        _ => {
+            if !stale.is_empty() {
+                eprintln!("forge: could not refresh the index of {}: using what was cached", stale.join(", "));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1401,6 +1444,18 @@ async fn main() {
     }
 
     #[test]
+    fn only_whole_index_files_are_kept() {
+        let one = r#"{"name":"a","vers":"1.0.0","deps":[],"cksum":"x","features":{},"yanked":false}"#;
+        let two = r#"{"name":"a","vers":"2.0.0","deps":[],"cksum":"y","features":{},"yanked":false}"#;
+        assert!(complete_index(&format!("{one}\n{two}\n")));
+        // Cut in the last entry, or before its newline: the 2.0.0 line is gone.
+        assert!(!complete_index(&format!("{one}\n{}", &two[..30])));
+        assert!(!complete_index(&format!("{one}\n{two}")));
+        assert!(!complete_index(&format!("{one}\n<html>oops</html>\n")));
+        assert!(!complete_index(&format!("{one}\n{{\"name\":\"a\"}}\n")));
+    }
+
+    #[test]
     fn crafted_crate_names_never_reach_curl_or_the_cache() {
         let crafted = ["", "..", "../../etc/passwd", "a/b", "x\"\noutput = \"/tmp/pwned", "foo bar", "-o", "a\\b", "caf\u{e9}"];
         for n in crafted {
@@ -1415,7 +1470,24 @@ async fn main() {
         assert_eq!(&args[dash + 1..], ["https://index.example/se/rd/serde"]);
         assert_eq!(args.iter().filter(|a| *a == "--output").count(), 1);
         assert_eq!(args[0], "-q");
+        // Each transfer reports its exit code and output file.
+        assert_eq!(args[dash - 2..dash], ["--write-out", "%{exitcode} %{filename_effective}\n"]);
         assert!(!args.iter().any(|a| a.contains("pwned") || a.contains("passwd") || a.contains("--config")), "{args:?}");
+    }
+
+    #[test]
+    fn completed_transfer_matching_keeps_native_path_bytes() {
+        assert_eq!(completed_transfer_path(b"0 /tmp/index/0"), Some(PathBuf::from("/tmp/index/0")));
+        assert_eq!(completed_transfer_path(b"0 /tmp/index/0\r"), Some(PathBuf::from("/tmp/index/0")));
+        assert_eq!(completed_transfer_path(b"22 /tmp/index/1"), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = b"/tmp/dir-\xff/0";
+            let mut line = b"0 ".to_vec();
+            line.extend_from_slice(raw);
+            assert_eq!(completed_transfer_path(&line), Some(PathBuf::from(std::ffi::OsStr::from_bytes(raw))));
+        }
     }
 
     #[test]
