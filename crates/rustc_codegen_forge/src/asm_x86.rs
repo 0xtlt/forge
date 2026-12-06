@@ -1145,10 +1145,9 @@ mod tests {
             "\t.section .text.{sym},\"axG\",@progbits,{sym},comdat\n\t.weak {sym}\n\t.hidden {sym}\n\t.type {sym},@function\n\t.p2align 4\n{sym}:\n{w}\t.size {sym}, .-{sym}\n"
         );
         let triple = "x86_64-unknown-linux-gnu";
-        let dir = std::env::temp_dir().join(format!("forge-bun-highway-asm-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let src = dir.join("test.s");
-        let obj_path = dir.join("test.o");
+        let dir = super::inline::TempDir::new().expect("create private temp dir");
+        let src = dir.path().join("test.s");
+        let obj_path = dir.path().join("test.o");
         std::fs::write(&src, &elf_asm).unwrap();
         let mut cmd = crate::driver::assembler_command(triple, crate::driver::target_cc(triple, |v| std::env::var_os(v)));
         if let Ok(out) = cmd.arg("-c").arg(&src).arg("-o").arg(&obj_path).output() {
@@ -1162,7 +1161,6 @@ mod tests {
             use object::Object as _;
             assert!(file.section_by_name(&format!(".text.{sym}")).is_some());
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

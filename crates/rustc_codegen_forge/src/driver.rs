@@ -1127,6 +1127,15 @@ fn finish_assembly(
     if !out.status.success() {
         return Err(format!("cannot combine the objects for {name}: {}", String::from_utf8_lossy(&out.stderr)));
     }
+    // `ld -r` / `rust-lld -flavor gnu -r` keeps SHT_LLVM_ADDRSIG sections with
+    // `sh_link = 0` and stale symbol indices, triggering noisy `lld --icf=safe`
+    // warnings on final link. Neutralize them in the joined ELF object.
+    if !triple.contains("-apple-") && !triple.contains("-windows-") {
+        if let Ok(mut joined_bytes) = std::fs::read(&joined) {
+            forge::neutralize_unlinked_elf_addrsig(&mut joined_bytes);
+            let _ = std::fs::write(&joined, &joined_bytes);
+        }
+    }
     std::fs::rename(&joined, object).map_err(|e| format!("cannot publish the combined object for {name}: {e}"))?;
     if !save_temps {
         let _ = std::fs::remove_file(asm);

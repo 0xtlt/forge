@@ -147,7 +147,23 @@ fn statements(body: &str) -> Vec<String> {
     let mut stripped = String::with_capacity(lower.len());
     let mut rest = lower.as_str();
     while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("/*") {
+        if rest.starts_with('"') || rest.starts_with('\'') {
+            let quote = rest.as_bytes()[0] as char;
+            stripped.push(quote);
+            rest = &rest[1..];
+            let mut escaped = false;
+            while let Some(c) = rest.chars().next() {
+                stripped.push(c);
+                rest = &rest[c.len_utf8()..];
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == quote || c == '\n' {
+                    break;
+                }
+            }
+        } else if let Some(after) = rest.strip_prefix("/*") {
             let (comment, next) = match after.find("*/") {
                 Some(e) => (&after[..e], &after[e + 2..]),
                 None => (after, ""),
@@ -351,6 +367,7 @@ mod tests {
             "leaq (%rip), %rax",
             "mov eax, esp",
             "push rax\nmov rax, qword ptr [rsp]",
+            ".p2align 4\n.ascii \"/*\"\nmov rax, qword ptr [rsp + 8]\n.ascii \"*/\"",
         ] {
             assert!(reads_frame(t), "{t}");
         }

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub use forge_codegen as codegen;
 pub use forge_codegen::{CodegenError, CompiledFunction, TargetIsa, TlsModel, TlsOptions, Triple};
 pub use forge_ir as ir;
+pub use forge_object::neutralize_unlinked_elf_addrsig;
 pub use forge_opt::{InlinePolicy, OptLevel};
 
 #[derive(Clone, Debug)]

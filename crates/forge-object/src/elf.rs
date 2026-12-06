@@ -407,7 +407,8 @@ fn populate_addrsig(
         let symtab = bytes.get(symtab_off..symtab_end).ok_or_else(|| ObjectError("ELF64 .symtab out of bounds".into()))?;
         let strtab = bytes.get(strtab_off..strtab_end).ok_or_else(|| ObjectError("ELF64 .strtab out of bounds".into()))?;
         let num_syms = symtab_size / SYM_SIZE;
-        let mut matched = 0usize;
+        let mut matched_keys: rustc_hash::FxHashSet<(&[u8], u8, bool)> =
+            rustc_hash::FxHashSet::with_capacity_and_hasher(wanted.len(), Default::default());
         for sym_idx in 1..num_syms {
             let entry = &symtab[sym_idx * SYM_SIZE..(sym_idx + 1) * SYM_SIZE];
             let st_name = u32::from_le_bytes(entry[0..4].try_into().unwrap()) as usize;
@@ -421,12 +422,19 @@ fn populate_addrsig(
             let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
             let name = &tail[..end];
             let undefined = st_shndx == elf::SHN_UNDEF;
-            if wanted.contains(&(name, st_info, undefined)) {
+            let key = (name, st_info, undefined);
+            if wanted.contains(&key) {
                 uleb(&mut payload, sym_idx as u64);
-                matched += 1;
+                matched_keys.insert(key);
             }
         }
-        debug_assert!(matched >= wanted.len(), "addrsig matched {matched} of {} wanted symbols", wanted.len());
+        if matched_keys.len() != wanted.len() {
+            return Err(ObjectError(format!(
+                "ELF64 .llvm_addrsig matched {} of {} address-significant symbols",
+                matched_keys.len(),
+                wanted.len()
+            )));
+        }
     }
 
     if payload.is_empty() {
@@ -457,6 +465,47 @@ fn populate_addrsig(
         bytes[hdr + 40..hdr + 44].copy_from_slice(&symtab_link.to_le_bytes());
     }
     Ok(())
+}
+
+/// Relocatable partial links (`ld -r` / `rust-lld -flavor gnu -r`) keep
+/// `SHT_LLVM_ADDRSIG` sections with `sh_link = 0` and stale symbol indices,
+/// causing final `lld --icf=safe` links to emit warnings. Neutralize any
+/// unlinked `SHT_LLVM_ADDRSIG` section header in a little-endian ELF64 object
+/// to an empty excluded `SHT_PROGBITS` section so final links stay quiet and
+/// conservatively preserve the joined object.
+pub fn neutralize_unlinked_addrsig(bytes: &mut [u8]) {
+    const EHDR_SIZE: usize = 64;
+    const SHDR_SIZE: usize = 64;
+    if bytes.len() < EHDR_SIZE || &bytes[0..6] != b"\x7fELF\x02\x01" {
+        return;
+    }
+    let e_shoff = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+    let e_shentsize = u16::from_le_bytes(bytes[58..60].try_into().unwrap()) as usize;
+    let e_shnum_raw = u16::from_le_bytes(bytes[60..62].try_into().unwrap());
+    if e_shentsize != SHDR_SIZE || e_shoff == 0 || e_shoff + SHDR_SIZE > bytes.len() {
+        return;
+    }
+    let shnum = if e_shnum_raw == 0 {
+        u64::from_le_bytes(bytes[e_shoff + 32..e_shoff + 40].try_into().unwrap()) as usize
+    } else {
+        usize::from(e_shnum_raw)
+    };
+    let Some(shdrs_end) = shnum.checked_mul(SHDR_SIZE).and_then(|n| e_shoff.checked_add(n)) else {
+        return;
+    };
+    if shdrs_end > bytes.len() {
+        return;
+    }
+    for idx in 0..shnum {
+        let hdr = e_shoff + idx * SHDR_SIZE;
+        let sh_type = u32::from_le_bytes(bytes[hdr + 4..hdr + 8].try_into().unwrap());
+        let sh_link = u32::from_le_bytes(bytes[hdr + 40..hdr + 44].try_into().unwrap());
+        if sh_type == SHT_LLVM_ADDRSIG && sh_link == 0 {
+            bytes[hdr + 4..hdr + 8].copy_from_slice(&elf::SHT_PROGBITS.to_le_bytes());
+            bytes[hdr + 8..hdr + 16].copy_from_slice(&u64::from(elf::SHF_EXCLUDE).to_le_bytes());
+            bytes[hdr + 32..hdr + 40].copy_from_slice(&0u64.to_le_bytes());
+        }
+    }
 }
 
 /// The ELF relocation type for `kind` applied to the instruction `word`.
@@ -1917,11 +1966,17 @@ block0:
         );
         let obj_b = make_obj(ir_b, "", None, &["fold_b", "vt_b", "uniq_b"]);
 
-        let dir = std::env::temp_dir().join(format!("forge-lld-icf-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let a_path = dir.join("a.o");
-        let b_path = dir.join("b.o");
-        let out_path = dir.join("out.elf");
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!("forge-lld-icf-{}", std::process::id())));
+        let _ = std::fs::create_dir_all(&dir.0);
+        let a_path = dir.0.join("a.o");
+        let b_path = dir.0.join("b.o");
+        let out_path = dir.0.join("out.elf");
         std::fs::write(&a_path, &obj_a).unwrap();
         std::fs::write(&b_path, &obj_b).unwrap();
 
@@ -1949,6 +2004,29 @@ block0:
         assert_eq!(addr("fold_a"), addr("fold_b"), "direct-call identical functions should fold under --icf=safe");
         assert_eq!(addr("vt_a"), addr("vt_b"), "vtable identical functions should fold under --icf=safe");
         assert_ne!(addr("uniq_a"), addr("uniq_b"), "address-significant functions must stay distinct under --icf=safe");
-        let _ = std::fs::remove_dir_all(&dir);
+
+        // Verify `neutralize_unlinked_addrsig` turns a `sh_link = 0` SHT_LLVM_ADDRSIG
+        // (as left by `ld -r`) into an empty excluded SHT_PROGBITS section while
+        // leaving a valid `sh_link != 0` SHT_LLVM_ADDRSIG untouched.
+        let mut valid_copy = obj_a.clone();
+        neutralize_unlinked_addrsig(&mut valid_copy);
+        assert_eq!(valid_copy, obj_a, "valid addrsig with sh_link != 0 must be untouched");
+        let r_path = dir.0.join("joined.o");
+        let partial = std::process::Command::new(&lld)
+            .args(["-r", "-o"])
+            .arg(&r_path)
+            .arg(&a_path)
+            .arg(&b_path)
+            .output()
+            .unwrap();
+        assert!(partial.status.success(), "ld.lld -r failed: {}", String::from_utf8_lossy(&partial.stderr));
+        let mut joined_bytes = std::fs::read(&r_path).unwrap();
+        neutralize_unlinked_addrsig(&mut joined_bytes);
+        let parsed = ElfFile64::<object::Endianness>::parse(&*joined_bytes).unwrap();
+        let e = object::Endianness::Little;
+        assert!(
+            !parsed.elf_section_table().iter().any(|h| h.sh_type(e) == SHT_LLVM_ADDRSIG),
+            "unlinked SHT_LLVM_ADDRSIG must be neutralized after ld -r"
+        );
     }
 }

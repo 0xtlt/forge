@@ -15,6 +15,7 @@ use forge_ir::{FuncId, ModuleDecls};
 mod coff;
 mod dwarf;
 mod elf;
+pub use elf::neutralize_unlinked_addrsig as neutralize_unlinked_elf_addrsig;
 mod fold;
 mod local_names;
 mod macho;
