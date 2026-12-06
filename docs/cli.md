@@ -268,14 +268,27 @@ Runs that Cargo command with `--target <TRIPLE>`, using the same short names as 
 
 ## `forge store`
 
-The store (`~/.forge/store`, or `FORGE_STORE`) holds one file per distinct content (`blobs/<sha256>`) and one manifest per compiled unit.
+The store (`~/.forge/store` by default) holds one file per distinct content (`blobs/<sha256>`) and one manifest per compiled unit. The active store root is resolved in order from:
+
+1. `FORGE_STORE` (when non-empty)
+2. Longest canonicalized directory prefix match in `[store.projects]` in `$FORGE_HOME/config.toml`
+3. `[store] path` in `$FORGE_HOME/config.toml`
+4. Default `$FORGE_HOME/store`
+
+Leading `~/` expands against the user's home directory, and relative paths in `$FORGE_HOME/config.toml` resolve against `$FORGE_HOME`. Repository-local `.forge/config.toml` files are intentionally ignored (see [Security](security.md#store-configuration)).
 
 | Command | Effect |
 |---|---|
-| `forge store status` | Size, units, and space saved (the default subcommand) |
+| `forge store status` | Size, units, source, cross-filesystem check, and space saved (the default subcommand) |
 | `forge store gc [--older-than DAYS] [--max-size N[K\|M\|G]] [--all]` | Drop units unused for 30 days (or `DAYS`), or the least recently used ones above `--max-size`, then unreferenced files. Also prunes the C/C++ object cache and empties the quarantine by age |
 | `forge store verify [--dry-run]` | Rehash every file and quarantine what is damaged or tampered with. See [Security](security.md#store-integrity) |
-| `forge store path` | Print the store's location |
+| `forge store path` | Print the active store's location |
+| `forge store config` | Print the active store root, its source, and `$FORGE_HOME/config.toml` |
+| `forge store config set <PATH>` | Set `[store] path` globally in `$FORGE_HOME/config.toml` |
+| `forge store config set --project [DIR] <PATH>` | Set a per-project store override in `[store.projects]` (`DIR` defaults to `.`) |
+| `forge store config unset [--project [DIR]]` | Remove the global or per-project store override |
+
+On Unix, when a reflink clone fails with `EXDEV` because the store and `target/` are on different filesystems, Forge falls back to copying and emits a once-per-build note pointing to `forge store config set --project <path>`. `forge doctor` and `forge store status` also check for a cross-filesystem mismatch.
 
 ## `forge worktree seed`
 
@@ -345,7 +358,7 @@ forge gen     out.fir [NUM_FUNCS] [--big]       # synthetic benchmark module (de
 | Variable | Effect |
 |---|---|
 | `FORGE_HOME` | Forge's directory (default `~/.forge`) |
-| `FORGE_STORE` | Store location (default `$FORGE_HOME/store`) |
+| `FORGE_STORE` | Store location (overrides `$FORGE_HOME/config.toml`; default `$FORGE_HOME/store`) |
 | `FORGE_BACKEND` | Path of the plugin (`librustc_codegen_forge.{dylib,so,dll}`) |
 | `FORGE_CARGO`, `FORGE_RUSTC` | Use this `cargo` / `rustc` |
 | `FORGE_POWER` | `auto`, `eco` or `max` |

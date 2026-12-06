@@ -19,6 +19,13 @@ Every file in the store is named by the SHA-256 of its bytes (`blobs/<sha256>`).
 - Only lowercase hex SHA-256 keys and blob names are accepted, so no entry can name a path outside the store.
 - Temporary files for IR tools (`forge disasm`) go in a fresh private directory, never in a path in a shared `/tmp` that another user could plant.
 
+### Store configuration
+
+Persistent store paths (`[store] path` and `[store.projects]`) live exclusively in `$FORGE_HOME/config.toml`, never in repository-local or ancestor `.forge/config.toml` files:
+
+- **Why repo-local `.forge/config.toml` is unsupported.** Store manifests are not cryptographically signed; trust relies on the store residing in a user-private directory. Auto-discovering `.forge/config.toml` from a cloned git repository or shared parent directory (such as `/tmp`) would let an untrusted checkout or another local user redirect `store.path` to an attacker-controlled store (serving trojanized compiled outputs without invoking `rustc`) or point GC and store layout creation at an arbitrary user directory.
+- **File verification and atomic writes.** On Unix, `$FORGE_HOME/config.toml` is opened with `O_NOFOLLOW` and accepted only if it is a regular file owned by the current user (`geteuid()`) and neither group- nor world-writable (`mode & 0o022 == 0`). A file that fails these checks is ignored with a warning on stderr and Forge falls back to `$FORGE_HOME/store`. `forge store config set`/`unset` writes `$FORGE_HOME/config.toml` atomically through a `0600` temporary file in `$FORGE_HOME` (`0700`) and renames it into place.
+
 ### What the key covers
 
 A unit's key is a SHA-256 over everything that determines rustc's output: rustc's version and path, the plugin's content hash, every argument and `RUSTFLAGS`, the environment Cargo sets for the crate, the hash of every source file rustc read and every `env!` variable it looked up, the build script's output, and the identity of every `--extern`. Each dependency carries an id derived from its own key and content, so a key covers the whole dependency graph below it. A dependency that was not built through `forge`, or was modified since, has no valid id. Nothing that links against it is stored.

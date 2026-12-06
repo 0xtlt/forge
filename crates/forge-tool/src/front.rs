@@ -415,6 +415,17 @@ pub(crate) fn workspace_root(start: &Path) -> Option<PathBuf> {
     nearest?.canonicalize().ok()
 }
 
+/// Where `cwd`'s Cargo target directory is expected to live, for diagnostic
+/// checks (`forge doctor`, `forge store status`). Not called on the build
+/// hot path.
+pub(crate) fn project_target_dir(cwd: &Path) -> PathBuf {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    if let Some(dir) = var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")) {
+        return cwd.join(dir);
+    }
+    workspace_root(cwd).map(|root| root.join("target")).unwrap_or_else(|| cwd.to_path_buf())
+}
+
 /// Is this the first build of its profile in a target directory cargo has
 /// not used yet? Not when a config file names that directory: only cargo
 /// knows where it is.
@@ -2227,14 +2238,14 @@ fn publishes_rlib(parsed: &CargoArgs, toolchain: &Toolchain, dir: &Path, manifes
 /// Where it is noted that the builds of the current directory with this
 /// plugin have a unit LLVM links, and keep the native code of their
 /// libraries (`FORGE_LAZY_LIBS=0`).
-fn eager_note_path(cmd: &Command) -> Option<PathBuf> {
+fn eager_note_path(cmd: &Command, store_root: &Path) -> Option<PathBuf> {
     let backend = cmd.get_envs().find(|(k, _)| *k == "__FORGE_BACKEND_ID")?.1?.to_owned();
     let cwd = std::env::current_dir().ok()?;
     let mut h = Sha256::new();
     h.field("forge-eager-libs");
     h.field(backend.to_string_lossy().as_bytes());
     h.field(cwd.to_string_lossy().as_bytes());
-    Some(Store::default_root().join("v1/eager").join(h.hex()))
+    Some(store_root.join("v1/eager").join(h.hex()))
 }
 
 /// The configuration id of the build `cmd` runs: from the effective
@@ -2274,6 +2285,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         }
     };
     let cwd = invocation_dir(parsed);
+    let project_dir = parsed.project.as_ref().map_or_else(|| cwd.clone(), |p| cwd.join(p));
+    let store_root = Store::resolve_root(&project_dir).path;
     let tc = match find_toolchain_in(parsed.toolchain.as_deref(), &cwd) {
         Ok(tc) => tc,
         Err(e) => {
@@ -2461,7 +2474,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             // Host code is compiled for the machine that builds: the one
             // the plugin runs on (`choose_backend` checked the toolchain's).
             if host_macros && HOST_MACRO_HOST {
-                let state = (Store::default_root(), rustc_id.clone(), backend_id);
+                let state = (store_root.clone(), rustc_id.clone(), backend_id);
                 cmd.env("__FORGE_HOST_MACROS", crate::wrapper::host_generation(&state.0, &state.1, &state.2));
                 host_state = Some(state);
             } else if host_macros {
@@ -2591,7 +2604,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     }
     // A unit LLVM links was found here by an earlier build (see below):
     // the libraries keep their native code.
-    let eager_note = eager_note_path(&cmd);
+    let eager_note = eager_note_path(&cmd, &store_root);
     if eager_note.as_ref().is_some_and(|p| p.exists()) && std::env::var_os("FORGE_LAZY_LIBS").is_none() {
         cmd.env("FORGE_LAZY_LIBS", "0");
     }
@@ -2606,7 +2619,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 cmd.env("RUSTDOC", &exe).env("__FORGE_RUSTDOC", &rustdoc);
             }
             cmd.env("RUSTC_WRAPPER", exe).env("__FORGE_WRAPPER", "1");
-            cmd.env("__FORGE_STORE", Store::default_root());
+            cmd.env("__FORGE_STORE", &store_root);
             if let Some(path) = session {
                 cmd.env("__FORGE_SESSION", path);
             } else {
@@ -2614,6 +2627,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             }
             if parsed.no_store {
                 cmd.env("__FORGE_NO_STORE", "1");
+            }
+            if parsed.quiet {
+                cmd.env("__FORGE_QUIET", "1");
+            } else {
+                cmd.env_remove("__FORGE_QUIET");
             }
         }
         Err(e) => note(&format!("cannot find my own path ({e}): building without the store or the Forge backend")),
@@ -2777,16 +2795,213 @@ fn parse_age(s: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(days * 86400.0).ok()
 }
 
-/// `forge store status | gc | verify | path`.
+fn store_config_usage(to_stderr: bool) {
+    let text = "usage:\n  \
+        forge store config                                show active store and config file\n  \
+        forge store config set <PATH>                     set global store path\n  \
+        forge store config set --project [DIR] <PATH>     set store path for a project directory (default: .)\n  \
+        forge store config unset [--project [DIR]]        remove global or per-project store override";
+    if to_stderr {
+        eprintln!("{text}");
+    } else {
+        println!("{text}");
+    }
+}
+
+fn store_config_cmd(args: &[String]) -> i32 {
+    let home = store::forge_home();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let cfg_file = store::config_path(&home);
+    match args.first().map(String::as_str) {
+        None => {
+            let env_store = std::env::var_os("FORGE_STORE").filter(|s| !s.is_empty());
+            let loaded = store::load_trusted_config_strict(&home);
+            if let Err(ref why) = loaded {
+                eprintln!("forge: warning: {why}");
+            }
+            let resolved = if let Some(s) = env_store {
+                store::ResolvedStore { path: PathBuf::from(s), source: store::StoreSource::Env }
+            } else if let Ok(Some((_, ref cfg))) = loaded {
+                store::resolve_from_config(&home, &cwd, cfg)
+            } else {
+                store::ResolvedStore { path: home.join("store"), source: store::StoreSource::Default }
+            };
+            println!("store            {}", resolved.path.display());
+            println!("source           {}", resolved.source.label());
+            match loaded {
+                Ok(Some((raw, _))) if raw.trim().is_empty() => {
+                    println!("config           {} (empty)", cfg_file.display());
+                }
+                Ok(Some((raw, _))) => {
+                    println!("config           {}", cfg_file.display());
+                    println!("\n{}", raw.trim_end());
+                }
+                Ok(None) => {
+                    println!("config           {} (not set)", cfg_file.display());
+                }
+                Err(_) => {
+                    println!("config           {} (ignored)", cfg_file.display());
+                }
+            }
+            0
+        }
+        Some("-h" | "--help") => {
+            store_config_usage(false);
+            0
+        }
+        Some("set") => {
+            let rest = &args[1..];
+            if rest.iter().any(|a| a == "-h" || a == "--help") {
+                store_config_usage(false);
+                return 0;
+            }
+            let (project_dir, store_arg) = match rest {
+                [path] if !path.starts_with('-') => (None, path.as_str()),
+                [flag, path] if flag == "--project" && !path.starts_with('-') => (Some("."), path.as_str()),
+                [flag, dir, path] if flag == "--project" && !dir.starts_with('-') && !path.starts_with('-') => {
+                    (Some(dir.as_str()), path.as_str())
+                }
+                [flag, path] if flag.starts_with("--project=") && !path.starts_with('-') => {
+                    (Some(&flag["--project=".len()..]), path.as_str())
+                }
+                [path, flag] if !path.starts_with('-') && flag == "--project" => (Some("."), path.as_str()),
+                [path, flag] if !path.starts_with('-') && flag.starts_with("--project=") => {
+                    (Some(&flag["--project=".len()..]), path.as_str())
+                }
+                _ => {
+                    store_config_usage(true);
+                    return 2;
+                }
+            };
+            if store_arg.trim().is_empty() || project_dir.is_some_and(|d| d.trim().is_empty()) {
+                store_config_usage(true);
+                return 2;
+            }
+            let mut cfg = match store::load_trusted_config_strict(&home) {
+                Ok(Some((_, cfg))) => cfg,
+                Ok(None) => store::StoreConfig::default(),
+                Err(why) => {
+                    eprintln!("forge: cannot update {}: {why}", cfg_file.display());
+                    return 1;
+                }
+            };
+            let resolved_store = store::resolve_cli_path(store_arg, &cwd);
+            let Some(store_str) = resolved_store.to_str() else {
+                eprintln!("forge: store path is not valid UTF-8: {}", resolved_store.display());
+                return 1;
+            };
+            if let Some(dir_arg) = project_dir {
+                let resolved_dir = store::resolve_cli_path(dir_arg, &cwd);
+                let Some(dir_str) = resolved_dir.to_str() else {
+                    eprintln!("forge: project path is not valid UTF-8: {}", resolved_dir.display());
+                    return 1;
+                };
+                cfg.projects.retain(|k, _| store::canonicalize_project_key(k, &home) != resolved_dir);
+                cfg.projects.insert(dir_str.to_owned(), store_str.to_owned());
+                if let Err(e) = store::save_store_config(&home, &cfg) {
+                    eprintln!("forge: cannot write {}: {e}", cfg_file.display());
+                    return 1;
+                }
+                println!("store for {} set to {}", resolved_dir.display(), resolved_store.display());
+            } else {
+                cfg.path = Some(store_str.to_owned());
+                if let Err(e) = store::save_store_config(&home, &cfg) {
+                    eprintln!("forge: cannot write {}: {e}", cfg_file.display());
+                    return 1;
+                }
+                println!("global store set to {}", resolved_store.display());
+            }
+            if std::env::var_os("FORGE_STORE").is_some_and(|v| !v.is_empty()) {
+                eprintln!("forge: note: FORGE_STORE is set in the environment and overrides {}", cfg_file.display());
+            }
+            0
+        }
+        Some("unset") => {
+            let rest = &args[1..];
+            if rest.iter().any(|a| a == "-h" || a == "--help") {
+                store_config_usage(false);
+                return 0;
+            }
+            let project_dir = match rest {
+                [] => None,
+                [flag] if flag == "--project" => Some("."),
+                [flag, dir] if flag == "--project" && !dir.starts_with('-') => Some(dir.as_str()),
+                [flag] if flag.starts_with("--project=") => Some(&flag["--project=".len()..]),
+                _ => {
+                    store_config_usage(true);
+                    return 2;
+                }
+            };
+            if project_dir.is_some_and(|d| d.trim().is_empty()) {
+                store_config_usage(true);
+                return 2;
+            }
+            let mut cfg = match store::load_trusted_config_strict(&home) {
+                Ok(Some((_, cfg))) => cfg,
+                Ok(None) => {
+                    println!("no store override configured");
+                    return 0;
+                }
+                Err(why) => {
+                    eprintln!("forge: cannot update {}: {why}", cfg_file.display());
+                    return 1;
+                }
+            };
+            if let Some(dir_arg) = project_dir {
+                let resolved_dir = store::resolve_cli_path(dir_arg, &cwd);
+                let before = cfg.projects.len();
+                cfg.projects.retain(|k, _| store::canonicalize_project_key(k, &home) != resolved_dir);
+                if cfg.projects.len() == before {
+                    println!("no project store override configured for {}", resolved_dir.display());
+                    return 0;
+                }
+                if let Err(e) = store::save_store_config(&home, &cfg) {
+                    eprintln!("forge: cannot write {}: {e}", cfg_file.display());
+                    return 1;
+                }
+                println!("removed project store override for {}", resolved_dir.display());
+            } else {
+                if cfg.path.take().is_none() {
+                    println!("no global store override configured");
+                    return 0;
+                }
+                if let Err(e) = store::save_store_config(&home, &cfg) {
+                    eprintln!("forge: cannot write {}: {e}", cfg_file.display());
+                    return 1;
+                }
+                println!("removed global store override");
+            }
+            0
+        }
+        Some(_) => {
+            store_config_usage(true);
+            2
+        }
+    }
+}
+
+/// `forge store status | gc | verify | path | config`.
 pub fn store_cmd(args: &[String]) -> i32 {
-    let root = Store::default_root();
+    match args.first().map(String::as_str) {
+        Some("-h" | "--help") => {
+            println!(
+                "usage: forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]]]"
+            );
+            return 0;
+        }
+        Some("config") => return store_config_cmd(&args[1..]),
+        _ => {}
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let resolved = Store::resolve_root(&cwd);
+    let root = resolved.path;
     let open = || Store::open(&root).map_err(|e| eprintln!("forge: cannot open the store at {}: {e}", root.display()));
     match args.first().map(String::as_str) {
         Some("path") => println!("{}", root.display()),
         Some("status") | None => {
             let Ok(store) = open() else { return 1 };
             let st = store.status();
-            println!("store            {}", root.display());
+            println!("store            {} ({})", root.display(), resolved.source.label());
             println!("compiled units   {} ({} of manifests)", st.units, human(st.manifest_bytes));
             println!("files            {} ({})", st.blobs, human(st.blob_bytes));
             println!("reused           {} times, {:.1} s of rustc skipped", st.hits, st.hit_ms as f64 / 1000.0);
@@ -2802,6 +3017,14 @@ pub fn store_cmd(args: &[String]) -> i32 {
                     "C/C++ objects    {} ({}), reused {} times, {:.1} s of compilation skipped",
                     native.units, human(native.blob_bytes + native.manifest_bytes), native.hits, native.hit_ms as f64 / 1000.0
                 );
+            }
+            let target = project_target_dir(&cwd);
+            if std::env::var_os("FORGE_STORE_NO_CLONE").is_none() && store::different_filesystems(&root, &target) {
+                println!(
+                    "note             store and {} are on different filesystems; reflinks disabled",
+                    target.display()
+                );
+                println!("                 move the store with `forge store config set --project <path>`");
             }
         }
         Some("gc") => {
@@ -2895,7 +3118,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
 
         }
         Some(other) => {
-            eprintln!("forge store: unknown command `{other}` (status, gc, verify, path)");
+            eprintln!("forge store: unknown command `{other}` (status, gc, verify, path, config)");
             return 2;
         }
     }
