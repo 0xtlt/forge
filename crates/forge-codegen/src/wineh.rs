@@ -14,7 +14,9 @@
 //!   pads runs in cleanup funclets. An exception that escapes a cleanup
 //!   funclet terminates the process (as with MSVC and LLVM, there are no EH
 //!   pads in cleanup funclets): the `invoke`s in cleanup code become plain
-//!   calls and the pads only they reach get no state. A cleanup ends by
+//!   calls and the pads only they reach get no state. That is only right
+//!   for cleanups and terminate pads: a catch handler in cleanup code that
+//!   takes the exception or can continue is refused. A cleanup ends by
 //!   resuming (`call _Unwind_Resume`): to the caller, or to the pad that
 //!   resume is invoked to. [`split_colors`] clones code that runs in
 //!   several funclets.
@@ -201,6 +203,29 @@ fn exception_used(f: &Function, b: Block, used: &rustc_hash::FxHashSet<Value>) -
     f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::LandingPad) && used.contains(&f.first_result(i)))
 }
 
+/// A block that is only a `trap` (after a call that does not return).
+fn lone_trap(f: &Function, b: Block) -> bool {
+    matches!(f.block_insts(b), [t] if matches!(*f.inst(*t), InstData::Trap { .. }))
+}
+
+/// Can the handler of the catch pad `pad` continue: return, resume, or
+/// join code that something else reaches? One that cannot is a terminate
+/// pad.
+fn handler_continues(f: &Function, decls: &ModuleDecls, pad: Block) -> bool {
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut stack = vec![pad];
+    while let Some(b) = stack.pop() {
+        if !seen.insert(b) {
+            continue;
+        }
+        if f.block_insts(b).iter().any(|&i| is_resume(f, decls, i)) || matches!(f.terminator(b).map(|t| f.inst(t)), Some(InstData::Return { .. })) {
+            return true;
+        }
+        stack.extend(normal_successors(f, b));
+    }
+    f.layout.iter().filter(|b| !seen.contains(b)).any(|&b| f.successors(b).iter().any(|&s| s != pad && seen.contains(&s) && !lone_trap(f, s)))
+}
+
 /// Colors the blocks of `f`; see the [module docs](self).
 pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
     let n = f.blocks.len();
@@ -238,7 +263,7 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
             }
             // A lone `trap` (after a call that does not return) is copied
             // into every funclet that reaches it.
-            let lone_trap = matches!(f.block_insts(b), [t] if matches!(*f.inst(*t), InstData::Trap { .. }));
+            let lone_trap = lone_trap(f, b);
             if color != Color::Parent && colors.contains(&Color::Parent) && !lone_trap {
                 if color == Color::Cleanup {
                     return Err(format!("{b}: cleanup code continues in the function's normal code"));
@@ -288,7 +313,10 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
             if catch || is_resume(f, decls, call) {
                 work.push(target);
             } else {
-                if target_catch && exception_used(f, target, &used) {
+                // Only a handler that cannot continue (a terminate pad) goes
+                // with the invoke: an exception that leaves cleanup code
+                // terminates anyway.
+                if target_catch && (exception_used(f, target, &used) || handler_continues(f, decls, target)) {
                     return Err(format!("{b}: a catch handler is reached from cleanup code"));
                 }
                 dropped.push(b);

@@ -391,6 +391,32 @@ block4: cold
     );
     let e = analyze(func(&m, "f"), &m.decls).unwrap_err();
     assert!(e.contains("a catch handler is reached from cleanup code"), "{e}");
+    // A `catch (...)` in cleanup code that ignores the exception and
+    // continues, there or by returning.
+    for handler in ["jump block3", "return"] {
+        let m = module(&format!(
+            "func @f(i64) export {{
+block0(a: i64):
+  call @side(a)
+  invoke block1, unwind block2
+block1:
+  return
+block2: cold
+  e = landingpad
+  call @side(a)
+  invoke block3, catch block4
+block3: cold
+  call @_Unwind_Resume(e)
+  trap 1
+block4: cold
+  x = landingpad
+  call @drop(a)
+  {handler}
+}}"
+        ));
+        let e = analyze(func(&m, "f"), &m.decls).unwrap_err();
+        assert!(e.contains("a catch handler is reached from cleanup code"), "{handler}: {e}");
+    }
 }
 
 /// `f` and the function `name` of `m` return and unwind alike for each
