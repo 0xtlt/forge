@@ -496,15 +496,8 @@ pub(crate) fn codegen<'tcx>(
                 _ => return false,
             },
             InlineAsmOperand::Const { value } => {
-                let v = crate::constant::codegen_constant_operand(fx, value);
-                if !v.layout().backend_repr.is_scalar() {
-                    return false;
-                }
-                let v = v.load_scalar(fx);
-                let Some(&InstData::Iconst { imm, .. }) = fx.bcx.func.value_inst_data(v) else {
-                    return false;
-                };
-                Op::Text(imm.to_string())
+                let Some(text) = crate::asm::const_operand_text(fx, value) else { return false };
+                Op::Text(text)
             }
             InlineAsmOperand::SymFn { value } => {
                 let ty = fx.monomorphize(value.const_.ty());
