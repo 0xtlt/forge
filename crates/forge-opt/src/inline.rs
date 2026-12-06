@@ -1112,7 +1112,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let early_clean = if inlined || !body.pre_opt {
             // An indirect call may become a direct one in there (the
             // closure behind a `&mut dyn FnMut` of a callee inlined above).
-            let watch = level >= OptLevel::O2 && body.layout_insts().any(|(_, i)| matches!(body.inst(i), InstData::CallIndirect { .. }));
+            let watch = level >= OptLevel::O1 && body.layout_insts().any(|(_, i)| matches!(body.inst(i), InstData::CallIndirect { .. }));
             let before: SmallVec<[FuncId; 8]> = if watch { direct_callees(&body).collect() } else { SmallVec::new() };
             let clean = run_early(&mut body, fid, &cx, info.size, early_cache.as_ref());
             if watch {
@@ -1498,7 +1498,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     // Callees no larger than their call (see `tiny_callees`): every call
     // of one that is left takes its body now, whatever kept the first
     // round from it.
-    let tiny = if level >= OptLevel::O2 { tiny_callees(m) } else { Vec::new() };
+    let tiny = if level >= OptLevel::O1 { tiny_callees(m) } else { Vec::new() };
     let any_tiny = tiny.iter().any(|t| t.is_some());
     let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || {
         let attrs: Vec<_> = (0..nf).map(|i| {
@@ -1713,16 +1713,21 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
         if direct_callees(b).any(|c| c == g) {
             continue;
         }
+        let (late_threshold, late_loop_threshold) = if level == OptLevel::O1 {
+            (O1_THRESHOLD, O1_HINT_THRESHOLD)
+        } else {
+            (LATE_THRESHOLD, LATE_LOOP_THRESHOLD)
+        };
         let hint = if d.inline == InlineHint::Hint { 2 } else { 1 };
         let cost = inline_cost(b);
         // (The bodies that cost what their call does are left to
         // `inline_tiny`, which needs no cleanup after them.)
         let call = 2 + b.block_params(b.entry_block().unwrap()).len() / 2;
-        if d.inline == InlineHint::Always || (cost > call + TINY_SLACK && cost <= hint * LATE_THRESHOLD) {
+        if d.inline == InlineHint::Always || (cost > call + TINY_SLACK && cost <= hint * late_threshold) {
             bodies.insert(g, (b.clone(), false));
         } else if cost > call + TINY_SLACK
-            && (cost <= hint * LATE_LOOP_THRESHOLD
-                || (cost <= 8 * LATE_LOOP_THRESHOLD && predicate_path_cost(b).is_some_and(|path| path <= hint * LATE_LOOP_THRESHOLD))) {
+            && (cost <= hint * late_loop_threshold
+                || (cost <= 8 * late_loop_threshold && predicate_path_cost(b).is_some_and(|path| path <= hint * late_loop_threshold))) {
             bodies.insert(g, (b.clone(), true));
         }
     }
@@ -1879,13 +1884,13 @@ pub fn devirtualize(f: &mut Function, decls: &ModuleDecls) {
 /// to `O2_THRESHOLD` only, the O2 threshold: what an inlined body saves
 /// there is that much less often, what it costs in size is the same.
 const RARE_SHIFT: u32 = 3;
-/// At O1, unhinted callees inline only when tiny (about the cost of a call).
-const O1_THRESHOLD: usize = 8;
+/// At O1, unhinted callees inline only when very small.
+const O1_THRESHOLD: usize = 16;
 /// At O1, unhinted acyclic zero-slot leaf helpers (comparators, small slice
 /// steps) inline up to this budget without causing transitive inlining.
 const O1_LEAF_THRESHOLD: usize = 28;
-/// At O1, `#[inline]` callees with loops or several non-cold calls stay tightly capped.
-const O1_HINT_THRESHOLD: usize = 32;
+/// At O1, `#[inline]` callees with loops or several non-cold calls stay capped.
+const O1_HINT_THRESHOLD: usize = 55;
 /// At O1, acyclic `#[inline]` leaf and single-call helpers (e.g. `core`/`alloc`
 /// iterator steps, UTF-8 encoders/decoders, `String::push`, `Vec::push`,
 /// `char::is_whitespace`, `precondition_check`) inline up to this hot-cost
@@ -2331,7 +2336,7 @@ fn should_inline(
     }
     if single_site {
         threshold = threshold.max(match level {
-            OptLevel::O1 => 40,
+            OptLevel::O1 => 250,
             _ => 1000,
         });
     }
@@ -6328,7 +6333,7 @@ block6(r: i64):
         let cold_body = chain("c", "x", "y", 16);
         let single_call_hint = chain("s", "x", "y", 28);
         let small_leaf = chain("q", "x", "y", 10); // cost ~21 <= O1_LEAF_THRESHOLD
-        let loop_leaf = chain("q", "acc", "i", 20); // cost ~44 > O1_HINT_THRESHOLD (32), <= O1_HINT_LEAF_THRESHOLD (95)
+        let loop_leaf = chain("q", "acc", "i", 30); // cost ~64 > O1_HINT_THRESHOLD (55), <= O1_HINT_LEAF_THRESHOLD (95)
         let heavy_plain = chain("h", "x", "y", 40); // cost ~81 > O1_THRESHOLD
         let slow_branch = chain("w", "x", "mode", 60);
         let src = format!(
@@ -6378,7 +6383,7 @@ block0(x: i64, n: i64):
   one = iconst.i64 1
   jump block1(x, n)
 block1(acc: i64, i: i64):
-{loop_leaf}  a2 = iadd acc, q20
+{loop_leaf}  a2 = iadd acc, q30
   i2 = isub i, one
   brif i2, block1(a2, i2), block2
 block2:

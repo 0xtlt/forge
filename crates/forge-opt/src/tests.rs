@@ -216,3 +216,180 @@ fn size_levels_leave_out_the_code_duplicating_passes() {
         assert!(crate::pipeline(OptLevel::O2).contains(skipped), "{skipped}");
     }
 }
+
+#[test]
+fn o1_pipeline_runs_licm_dse_memcpyopt_and_skips_expensive_passes() {
+    use forge_ir::parse::parse_module;
+
+    let o1_all = crate::pipeline(OptLevel::O1);
+    for required in ["ro_args", "memcpyopt", "dse", "licm", "ifconv", "loop_idiom", "rotate", "promote", "slice_cmp", "small_copy"] {
+        assert!(o1_all.contains(&required), "expected `{required}` in O1 pipeline: {o1_all:?}");
+    }
+    for excluded in ["unroll", "runroll", "loop_vectorize", "slp", "peel", "tagsplit", "branch_dup", "heap2stack", "heapfwd", "fsched"] {
+        assert!(!o1_all.contains(&excluded), "expensive pass `{excluded}` must stay out of O1: {o1_all:?}");
+    }
+
+    // 1. LICM at O1 hoists a loop-invariant multiplication out of the loop body.
+    let licm_src = r#"
+func @hoist_mul(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(zero, n)
+block1(acc: i64, i: i64):
+  inv = imul a, b
+  acc2 = iadd acc, inv
+  i2 = isub i, one
+  cond = icmp sgt i2, zero
+  brif cond, block1(acc2, i2), block2(acc2)
+block2(res: i64):
+  return res
+}
+"#;
+    let orig = parse_module(licm_src).unwrap();
+    let mut opt = orig.clone();
+    optimize_module(&mut opt, OptLevel::O1);
+    verify_module(&opt).unwrap();
+    let f = opt.body(opt.decls.func_by_name("hoist_mul").unwrap()).unwrap();
+    let entry = f.entry_block().unwrap();
+    let mul_in_entry = f.block_insts(entry).iter().any(|&i| {
+        matches!(f.inst(i), InstData::Binary { op: BinaryOp::Imul, .. })
+    });
+    assert!(mul_in_entry, "expected O1 LICM to hoist imul into entry:\n{}", print::function_to_string(f, Some(&opt.decls)));
+    let args = [forge_interp::Val::u64(7), forge_interp::Val::u64(9), forge_interp::Val::u64(5)];
+    let before = run_outcome(&orig, orig.decls.func_by_name("hoist_mul").unwrap(), &args, STEPS);
+    let after = run_outcome(&opt, opt.decls.func_by_name("hoist_mul").unwrap(), &args, STEPS);
+    check_refines(&before, &after).unwrap();
+
+    // 2. DSE at O1 eliminates a dead overwritten store to an out pointer.
+    let dse_src = r#"
+func @dead_store(i64, i64, i64) export {
+block0(p: i64, x: i64, y: i64):
+  store x, p
+  store y, p
+  return
+}
+"#;
+    let orig = parse_module(dse_src).unwrap();
+    let mut opt = orig.clone();
+    optimize_module(&mut opt, OptLevel::O1);
+    verify_module(&opt).unwrap();
+    let f = opt.body(opt.decls.func_by_name("dead_store").unwrap()).unwrap();
+    let stores = f.layout_insts().filter(|(_, i)| matches!(f.inst(*i), InstData::Store { .. })).count();
+    assert_eq!(stores, 1, "expected O1 DSE to remove overwritten store:\n{}", print::function_to_string(f, Some(&opt.decls)));
+
+    // 3. Memcpyopt at O1 eliminates a redundant intermediate stack-slot copy.
+    let memcpy_src = r#"
+func @redundant_copy(i64, i64) export {
+  ss0 = slot 32 align 8
+block0(src: i64, dst: i64):
+  p = stack_addr ss0
+  len = iconst.i64 32
+  memcpy p, src, len
+  memcpy dst, p, len
+  return
+}
+"#;
+    let orig = parse_module(memcpy_src).unwrap();
+    let mut opt = orig.clone();
+    optimize_module(&mut opt, OptLevel::O1);
+    verify_module(&opt).unwrap();
+    let f = opt.body(opt.decls.func_by_name("redundant_copy").unwrap()).unwrap();
+    let memops = f.layout_insts().filter(|(_, i)| matches!(f.inst(*i), InstData::MemOp { .. })).count();
+    let uses_slot = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. }));
+    assert!(!uses_slot && memops <= 1, "expected O1 memcpyopt to forward copy past stack slot:\n{}", print::function_to_string(f, Some(&opt.decls)));
+}
+
+#[test]
+fn o1_inlines_devirtualized_closure_calls_in_loops_and_single_site_helpers() {
+    use forge_ir::parse::parse_module;
+
+    // A helper inlined into a caller exposes a closure's function pointer
+    // inside a loop; early opt devirtualizes the call_indirect and
+    // `inline_late_calls` inlines the closure body at O1 (cost ~26 > TINY_MAX
+    // and > O1_THRESHOLD, <= O1_HINT_THRESHOLD in loop).
+    let mut step_body = String::new();
+    let mut cur = "acc".to_string();
+    for k in 1..=12 {
+        step_body.push_str(&format!("  t{k} = imul {cur}, x\n  u{k} = bxor t{k}, x\n"));
+        cur = format!("u{k}");
+    }
+    let closure_src = format!(
+        r#"
+func @closure_step(i64, i64) -> i64 local {{
+block0(acc: i64, x: i64):
+{step_body}  return {cur}
+}}
+func @fold_loop(i64, i64, i64) -> i64 local inlinehint {{
+  sig0 = (i64, i64) -> i64
+block0(init: i64, n: i64, cb: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(init, n)
+block1(acc: i64, i: i64):
+  acc2 = call_indirect sig0, cb(acc, i)
+  i2 = isub i, one
+  cond = icmp sgt i2, zero
+  brif cond, block1(acc2, i2), block2(acc2)
+block2(res: i64):
+  return res
+}}
+func @driver(i64, i64) -> i64 export {{
+block0(init: i64, n: i64):
+  cb = symbol_addr @closure_step
+  r = call @fold_loop(init, n, cb)
+  return r
+}}
+"#
+    );
+    let orig = parse_module(&closure_src).unwrap();
+    let mut opt = orig.clone();
+    optimize_module(&mut opt, OptLevel::O1);
+    verify_module(&opt).unwrap();
+    let driver = opt.body(opt.decls.func_by_name("driver").unwrap()).unwrap();
+    let has_any_call = driver.layout_insts().any(|(_, i)| {
+        matches!(driver.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. })
+    });
+    assert!(
+        !has_any_call,
+        "expected O1 to inline fold_loop, devirtualize, and late-inline @closure_step:\n{}",
+        print::function_to_string(driver, Some(&opt.decls))
+    );
+    let args = [forge_interp::Val::u64(3), forge_interp::Val::u64(6)];
+    let before = run_outcome(&orig, orig.decls.func_by_name("driver").unwrap(), &args, STEPS);
+    let after = run_outcome(&opt, opt.decls.func_by_name("driver").unwrap(), &args, STEPS);
+    check_refines(&before, &after).unwrap();
+
+    // A single-site local helper of medium size (~120 cost, well above the old
+    // O1 cap of 40 and below the new cap of 250) is inlined at O1.
+    let mut body = String::new();
+    let mut prev = "x".to_string();
+    for k in 1..=60 {
+        body.push_str(&format!("  v{k} = imul {prev}, y\n  w{k} = iadd v{k}, {prev}\n"));
+        prev = format!("w{k}");
+    }
+    let single_site_src = format!(
+        r#"
+func @single_helper(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{body}  return {prev}
+}}
+func @entry(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  r = call @single_helper(x, y)
+  return r
+}}
+"#
+    );
+    let orig = parse_module(&single_site_src).unwrap();
+    let mut opt = orig.clone();
+    optimize_module(&mut opt, OptLevel::O1);
+    verify_module(&opt).unwrap();
+    let entry = opt.body(opt.decls.func_by_name("entry").unwrap()).unwrap();
+    let still_calls = entry.layout_insts().any(|(_, i)| matches!(entry.inst(i), InstData::Call { .. }));
+    assert!(!still_calls, "expected O1 to inline single-site helper (~120 cost <= 250):\n{}", print::function_to_string(entry, Some(&opt.decls)));
+    let args = [forge_interp::Val::u64(5), forge_interp::Val::u64(3)];
+    let before = run_outcome(&orig, orig.decls.func_by_name("entry").unwrap(), &args, STEPS);
+    let after = run_outcome(&opt, opt.decls.func_by_name("entry").unwrap(), &args, STEPS);
+    check_refines(&before, &after).unwrap();
+}
