@@ -258,8 +258,10 @@ pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<E
                 lc.num_mblock_ids += 1;
                 forward.push(id);
                 let cold = lc.mblocks[h].cold;
+                let sunk = lc.mblocks[h].sunk;
+                let ir_block = lc.mblocks[h].ir_block;
                 lc.mblocks[h].end = he - l;
-                lc.mblocks.push(MBlock { id, cold, start: he - l, end: he, ..Default::default() });
+                lc.mblocks.push(MBlock { id, cold, sunk, ir_block, start: he - l, end: he, ..Default::default() });
                 let s = lc.mblocks.len() - 1;
                 splits.push((h as u32, s as u32));
                 hosts[hk] = s as u32;

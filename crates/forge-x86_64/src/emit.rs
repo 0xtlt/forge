@@ -65,6 +65,9 @@ struct Fixup {
     /// (NONE: a jump-table entry, a backward branch, a jump to the
     /// epilogue).
     ord: u32,
+    /// Owning IR block of the emitting machine block, or `NONE` for cold /
+    /// `call_sink`-sunk blocks and non-branch fixups.
+    src_block: u32,
     kind: FixKind,
 }
 
@@ -92,6 +95,9 @@ pub struct EmitCtx {
     id_to_index: Vec<u32>,
     forward: Vec<u32>,
     label_off: Vec<u32>,
+    /// Natural loop index for which each block label is an eligible emitted
+    /// loop header (`NONE` otherwise).
+    loop_header_of: Vec<u32>,
     fixups: Vec<Fixup>,
     relocs: Vec<Reloc>,
     code: Vec<u8>,
@@ -242,6 +248,9 @@ struct Emitter<'a> {
     epilogue_at: u32,
     epilogue_len: u32,
     cold: bool,
+    /// Owning IR block for branch fixups emitted in the current block, or
+    /// `NONE` when the block is cold or `call_sink`-sunk.
+    cur_src_block: u32,
     /// Code offset that nothing falls through to: the end of a `jmp`,
     /// `ret`, `ud2`, jump table or call that does not return.
     dead_end: u32,
@@ -303,6 +312,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     // lone jumps, which the forwarding then skips. (Without the loops of
     // the function, nothing says which moves would land on a back edge.)
     if edge_hoist::enabled()
+        && lc.has_emit_order
         && !lc.loop_of.is_empty()
         && edge_hoist::hoist(lc, &ec.forward, &mut ec.ra_out.edits, edge_hoist::reloads()) > 0
     {
@@ -316,7 +326,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         compute_forwarding(lc, ec);
     }
     // Calls on the rare side of a loop branch go to the end.
-    if call_sink::enabled() {
+    if call_sink::enabled() && lc.has_emit_order {
         call_sink::sink(lc, &ec.forward);
     }
     // One reverse walk per block, including through long runs of loads and
@@ -506,6 +516,8 @@ fn emit_once(
     ec.lines.clear();
     ec.label_off.clear();
     ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
+    ec.loop_header_of.clear();
+    ec.loop_header_of.resize(lc.num_mblock_ids as usize, NONE);
     let mut em = Emitter {
         seh_record: &mut ec.seh_record,
         insts: &lc.insts,
@@ -541,10 +553,20 @@ fn emit_once(
         epilogue_at: NONE,
         epilogue_len: 0,
         cold: false,
+        cur_src_block: NONE,
         dead_end: NONE,
         setcc_zeroed: false,
     };
-    emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks, &ec.scratch_bool)?;
+    emit_body(
+        &mut em,
+        lc,
+        &ec.ra_out,
+        &ec.forward,
+        &mut ec.label_off,
+        &mut ec.loop_header_of,
+        &mut ec.live_blocks,
+        &ec.scratch_bool,
+    )?;
     Ok((em.num_insts, std::mem::take(&mut em.call_sites), em.br_ord))
 }
 
@@ -694,24 +716,39 @@ fn write_nops(dst: &mut Vec<u8>, mut count: usize) {
     }
 }
 
-/// Aligns non-cold loop headers after branch relaxation: tight loops (<= 32B)
-/// to 32 bytes so the entire loop fits in a single fetch/op-cache window, and
-/// larger loops to 16 bytes. Returns the function alignment required to keep
-/// those loop offsets valid at runtime (32 when any non-cold loop exists).
-fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)], min_off: u32) -> u32 {
-    let mut cold_label = vec![false; lc.num_mblock_ids as usize];
-    for mb in &lc.mblocks {
-        if mb.cold {
-            cold_label[mb.id as usize] = true;
+/// True when IR block `ir_block` lies inside natural loop `target_loop`
+/// (including nested inner loops).
+fn block_in_loop(lc: &LowerCtx, ir_block: u32, target_loop: u32) -> bool {
+    if ir_block == NONE || target_loop == NONE {
+        return false;
+    }
+    let mut l = lc.loop_of.get(ir_block as usize).copied().unwrap_or(NONE);
+    while l != NONE {
+        if l == target_loop {
+            return true;
         }
+        l = lc.loop_parent.get(l as usize).copied().unwrap_or(NONE);
+    }
+    false
+}
+
+/// Aligns genuine non-cold loop headers after branch relaxation: tight loops
+/// (<= 32B) to 32 bytes so the entire loop fits in a single fetch/op-cache
+/// window, and larger loops to 16 bytes. Returns the largest alignment
+/// actually applied (0, 16, or 32) so the function alignment preserves those
+/// offsets at runtime.
+fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)], min_off: u32) -> u32 {
+    if lc.loop_parent.is_empty() {
+        return 0;
     }
     let mut headers: Vec<(u32, u32)> = Vec::new();
     for fx in &ec.fixups {
-        if fx.jt_base != NONE || fx.label == NONE {
+        if fx.jt_base != NONE || fx.label == NONE || fx.src_block == NONE {
             continue;
         }
         let lbl = ec.forward[fx.label as usize];
-        if cold_label[lbl as usize] {
+        let loop_id = ec.loop_header_of[lbl as usize];
+        if loop_id == NONE || !block_in_loop(lc, fx.src_block, loop_id) {
             continue;
         }
         let target = ec.label_off[lbl as usize];
@@ -722,7 +759,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         headers.push((target, end));
     }
     if headers.is_empty() {
-        return 1;
+        return 0;
     }
     headers.sort_unstable_by_key(|&(t, _)| t);
     let mut merged: Vec<(u32, u32)> = Vec::with_capacity(headers.len());
@@ -734,79 +771,177 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         }
     }
 
-    let fits_rel8 = |ec: &EmitCtx, at_pos: u32, pad: u32| -> bool {
-        ec.fixups.iter().all(|fx| {
-            if fx.kind != FixKind::Rel8 {
-                return true;
-            }
-            let tgt = if fx.label != NONE {
-                ec.label_off[ec.forward[fx.label as usize] as usize]
-            } else {
-                fx.target
-            };
-            if tgt == NONE {
-                return true;
-            }
-            let a = fx.at + u32::from(fx.at >= at_pos) * pad;
-            let b = tgt + u32::from(tgt >= at_pos) * pad;
-            (-128..=127).contains(&(b as i64 - (a as i64 + 1)))
-        })
-    };
-
-    let mut shift = 0u32;
-    let mut nops = Vec::with_capacity(32);
-    for (orig_t, orig_end) in merged {
-        let t = orig_t + shift;
-        if t == 0 {
-            continue;
-        }
-        let body_len = orig_end - orig_t;
-        let mut want = if body_len <= 32 { 32u32 } else { 16u32 };
-        let mut pad = (want - (t & (want - 1))) & (want - 1);
-        if want == 32 && pad > 0 && !fits_rel8(ec, t, pad) {
-            want = 16;
-            pad = (want - (t & (want - 1))) & (want - 1);
-        }
-        if pad == 0 || !fits_rel8(ec, t, pad) {
-            continue;
-        }
-        nops.clear();
-        write_nops(&mut nops, pad as usize);
-        ec.code.splice(t as usize..t as usize, nops.iter().copied());
-        let bump = |x: &mut u32| {
-            if *x != NONE && *x >= t {
-                *x += pad;
-            }
-        };
-        for fx in ec.fixups.iter_mut() {
-            bump(&mut fx.at);
-            bump(&mut fx.target);
-            bump(&mut fx.jt_base);
-        }
-        for l in ec.label_off.iter_mut() {
-            bump(l);
-        }
-        for r in ec.relocs.iter_mut() {
-            bump(&mut r.offset);
-        }
-        for f in ec.pool_fix.iter_mut() {
-            bump(&mut f.0);
-        }
-        for f in ec.value_tables.fixups.iter_mut() {
-            bump(&mut f.0);
-        }
-        for at in &mut ec.unwind_barriers {
-            bump(at);
-        }
-        for c in call_sites.iter_mut() {
-            bump(&mut c.0);
-        }
-        for l in ec.lines.iter_mut() {
-            bump(&mut l.0);
-        }
-        shift += pad;
+    // Only `Rel8` branches that actually span at least one candidate header
+    // can have their displacement changed by padding.
+    struct Rel8Span {
+        c0: u32,
+        c1: u32,
+        slack: u16,
     }
-    32
+    let mut rel8s: Vec<Rel8Span> = Vec::new();
+    for fx in &ec.fixups {
+        if fx.kind != FixKind::Rel8 {
+            continue;
+        }
+        let tgt = if fx.label != NONE {
+            ec.label_off[ec.forward[fx.label as usize] as usize]
+        } else {
+            fx.target
+        };
+        if tgt == NONE {
+            continue;
+        }
+        let lo = fx.at.min(tgt);
+        let hi = fx.at.max(tgt);
+        let c0 = merged.partition_point(|&(p, _)| p <= lo);
+        let c1 = merged.partition_point(|&(p, _)| p <= hi);
+        if c0 == c1 {
+            continue;
+        }
+        let orig = tgt as i64 - (fx.at as i64 + 1);
+        let slack = if tgt >= fx.at { 127 - orig } else { 128 + orig };
+        rel8s.push(Rel8Span { c0: c0 as u32, c1: c1 as u32, slack: slack.max(0) as u16 });
+    }
+
+    let n = merged.len();
+    let mut want: Vec<u32> = merged.iter().map(|&(t, end)| if end - t <= 32 { 32 } else { 16 }).collect();
+    let mut pads = vec![0u32; n];
+    let mut prefix = vec![0u32; n + 1];
+    let mut downgraded = vec![false; n];
+    let mut iter = 0u32;
+    loop {
+        let mut total = 0u32;
+        prefix[0] = 0;
+        for i in 0..n {
+            let w = want[i];
+            let t = merged[i].0 + total;
+            let pad = if w == 0 || t == 0 {
+                0
+            } else {
+                (w - (t & (w - 1))) & (w - 1)
+            };
+            pads[i] = pad;
+            total += pad;
+            prefix[i + 1] = total;
+        }
+        let mut changed = false;
+        downgraded.fill(false);
+        for span in &rel8s {
+            let (c0, c1) = (span.c0 as usize, span.c1 as usize);
+            let extra = prefix[c1] - prefix[c0];
+            if extra <= u32::from(span.slack) {
+                continue;
+            }
+            if iter >= 32 {
+                // Guaranteed O(N) termination fallback for adversarial cascades.
+                for s in &rel8s {
+                    for w in &mut want[s.c0 as usize..s.c1 as usize] {
+                        if *w != 0 {
+                            *w = 0;
+                            changed = true;
+                        }
+                    }
+                }
+                break;
+            }
+            if iter >= 16 {
+                for c in c0..c1 {
+                    if pads[c] > 0 && want[c] != 0 {
+                        want[c] = 0;
+                        changed = true;
+                    }
+                }
+                continue;
+            }
+            if (c0..c1).any(|c| downgraded[c]) {
+                continue;
+            }
+            if let Some(best) = (c0..c1).filter(|&c| pads[c] > 0 && want[c] > 0).max_by_key(|&c| (pads[c], want[c])) {
+                want[best] = if want[best] == 32 { 16 } else { 0 };
+                downgraded[best] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        iter += 1;
+    }
+
+    let total = prefix[n];
+    let final_len = ec.code.len() + total as usize;
+    let mut max_align = 0u32;
+    let mut positions: Vec<u32> = Vec::new();
+    let mut cum: Vec<u32> = Vec::new();
+    for i in 0..n {
+        let w = want[i];
+        if w != 0 && !(merged[i].0 == 0 && final_len < 16) {
+            max_align = max_align.max(w);
+        }
+        if pads[i] > 0 {
+            positions.push(merged[i].0);
+            cum.push(prefix[i + 1]);
+        }
+    }
+    if total == 0 {
+        return max_align;
+    }
+
+    let map = |x: &mut u32| {
+        if *x != NONE {
+            let k = positions.partition_point(|&p| p <= *x);
+            if k > 0 {
+                *x += cum[k - 1];
+            }
+        }
+    };
+    for fx in ec.fixups.iter_mut() {
+        map(&mut fx.at);
+        map(&mut fx.target);
+        map(&mut fx.jt_base);
+    }
+    for l in ec.label_off.iter_mut() {
+        map(l);
+    }
+    for r in ec.relocs.iter_mut() {
+        map(&mut r.offset);
+    }
+    for f in ec.pool_fix.iter_mut() {
+        map(&mut f.0);
+    }
+    for f in ec.value_tables.fixups.iter_mut() {
+        map(&mut f.0);
+    }
+    for at in &mut ec.unwind_barriers {
+        map(at);
+    }
+    for c in call_sites.iter_mut() {
+        map(&mut c.0);
+    }
+    for l in ec.lines.iter_mut() {
+        map(&mut l.0);
+    }
+
+    // Rebuild `ec.code` once in place from back to front (bytes only move up).
+    let old_len = ec.code.len();
+    ec.code.resize(old_len + total as usize, 0);
+    let mut read_end = old_len;
+    let mut write_end = old_len + total as usize;
+    let mut nops = Vec::with_capacity(32);
+    for k in (0..positions.len()).rev() {
+        let pos = positions[k] as usize;
+        let pad = (cum[k] - if k == 0 { 0 } else { cum[k - 1] }) as usize;
+        let chunk = read_end - pos;
+        write_end -= chunk;
+        ec.code.copy_within(pos..read_end, write_end);
+        write_end -= pad;
+        nops.clear();
+        write_nops(&mut nops, pad);
+        ec.code[write_end..write_end + pad].copy_from_slice(&nops);
+        read_end = pos;
+    }
+    debug_assert_eq!(write_end, read_end);
+    max_align
 }
 
 /// Writes the displacement of every branch and jump-table entry.
@@ -1876,12 +2011,14 @@ fn setcc_zero_first(mut first: MInst, next: MInst, infos: &[CallInfo]) -> Option
     (!read).then(|| hw(rd.to_preg()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_body(
     em: &mut Emitter<'_>,
     lc: &LowerCtx,
     ra: &RaOutput,
     forward: &[u32],
     label_off: &mut [u32],
+    loop_header_of: &mut [u32],
     live: &mut Vec<usize>,
     flags_after: &[bool],
 ) -> R<()> {
@@ -1893,10 +2030,13 @@ fn emit_body(
     // and then nothing is looked up per instruction.
     let inst_locs = em.inst_locs;
     let dbg = !inst_locs.is_empty();
+    let mut seen_loop = vec![false; lc.loop_parent.len()];
+    let mut prev_fallthrough_ir_block = NONE;
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         let mut ek = edits.partition_point(|e| e.gap < mb.start);
         em.cold = mb.cold;
+        em.cur_src_block = if mb.cold || mb.sunk { NONE } else { mb.ir_block };
         let (last, body) = lc.insts[mb.start as usize..mb.end as usize].split_last().unwrap();
         let bare_exit = matches!(last, MInst::Trap { .. } | MInst::Ret { .. })
             && edits.get(ek).is_none_or(|e| e.gap >= mb.end) && body.iter().all(elided_copy);
@@ -1923,8 +2063,19 @@ fn emit_body(
             em.bound[mb.id as usize] = em.epilogue_at;
             continue;
         }
-        label_off[mb.id as usize] = em.code.len() as u32;
-        em.bound[mb.id as usize] = em.code.len() as u32;
+        let block_start = em.code.len() as u32;
+        let falls_in = !em.no_fallthrough();
+        label_off[mb.id as usize] = block_start;
+        em.bound[mb.id as usize] = block_start;
+        if !mb.cold && !mb.sunk && mb.ir_block != NONE && !seen_loop.is_empty() {
+            let mut l = lc.loop_of.get(mb.ir_block as usize).copied().unwrap_or(NONE);
+            while l != NONE {
+                if !seen_loop[l as usize] && (!falls_in || !block_in_loop(lc, prev_fallthrough_ir_block, l)) {
+                    loop_header_of[mb.id as usize] = l;
+                }
+                l = lc.loop_parent.get(l as usize).copied().unwrap_or(NONE);
+            }
+        }
         // A line-table row where the block starts, whatever the row before
         // it is: the first location of its instructions. (The prologue
         // keeps the function's line.)
@@ -1983,6 +2134,16 @@ fn emit_body(
                         | MInst::Test { .. } | MInst::TestImm { .. } | MInst::TestMem { .. } | MInst::TestMemImm { .. }
                         | MInst::Call { .. } | MInst::CallInd { .. });
                     if !body_follows { em.b(0x90); }
+                }
+            }
+        }
+        if em.code.len() as u32 > block_start {
+            prev_fallthrough_ir_block = mb.ir_block;
+            if !mb.cold && !mb.sunk && mb.ir_block != NONE && !seen_loop.is_empty() {
+                let mut l = lc.loop_of.get(mb.ir_block as usize).copied().unwrap_or(NONE);
+                while l != NONE {
+                    seen_loop[l as usize] = true;
+                    l = lc.loop_parent.get(l as usize).copied().unwrap_or(NONE);
                 }
             }
         }
@@ -2772,7 +2933,7 @@ impl Emitter<'_> {
         } else {
             enc::imm32(self.code, 0);
         }
-        self.fixups.push(Fixup { at, label, target, jt_base: NONE, ord, kind });
+        self.fixups.push(Fixup { at, label, target, jt_base: NONE, ord, src_block: self.cur_src_block, kind });
     }
     /// The ordinal of the branch being emitted (NONE when it is a
     /// backward one), and whether it is a forward branch to emit short.
@@ -3630,7 +3791,7 @@ impl Emitter<'_> {
                 for k in start..start + len {
                     let at = self.pos();
                     enc::imm32(self.code, 0);
-                    self.fixups.push(Fixup { at, label: jt[k as usize], target: NONE, jt_base: base, ord: NONE, kind: FixKind::Rel32 });
+                    self.fixups.push(Fixup { at, label: jt[k as usize], target: NONE, jt_base: base, ord: NONE, src_block: NONE, kind: FixKind::Rel32 });
                 }
                 self.dead_end = self.pos();
             }
@@ -4205,6 +4366,7 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
         epilogue_at: NONE,
         epilogue_len: 0,
         cold: false,
+        cur_src_block: NONE,
         dead_end: NONE,
         setcc_zeroed: false,
     };
@@ -4521,5 +4683,64 @@ mod tests {
         resolve_jump_chains(&jumps, &mut targets);
         let loop_head = targets[0];
         assert!(loop_head >= 175 && targets.iter().all(|&t| t == loop_head));
+    }
+
+    #[test]
+    fn align_loops_handles_many_loops_and_reports_applied_alignment() {
+        // 8,000 sequential tight loops: must stay O(N log P), align every header
+        // to 32B, and resolve all Rel8 backedges cleanly.
+        const N: usize = 8_000;
+        let mut lc = LowerCtx::default();
+        let mut ec = EmitCtx::default();
+        lc.loop_parent = vec![NONE; N];
+        lc.loop_of = (0..N as u32).collect();
+        ec.forward = (0..N as u32).collect();
+        ec.loop_header_of = (0..N as u32).collect();
+        ec.label_off = Vec::with_capacity(N);
+        // 3-byte prologue so loop 0 starts unaligned.
+        ec.code.extend_from_slice(&[0x31, 0xc0, 0x90]);
+        for i in 0..N as u32 {
+            let hdr = ec.code.len() as u32;
+            ec.label_off.push(hdr);
+            // 10 bytes of body + 2-byte `jne hdr` (12B loop <= 32B -> want 32).
+            ec.code.extend_from_slice(&[0x48, 0xff, 0xc0, 0x48, 0xff, 0xc0, 0x48, 0x39, 0xf8, 0x75, 0x00]);
+            let at = ec.code.len() as u32 - 1;
+            ec.fixups.push(Fixup { at, label: i, target: NONE, jt_base: NONE, ord: NONE, src_block: i, kind: FixKind::Rel8 });
+        }
+        let align = align_loops(&lc, &mut ec, &mut [], 0);
+        assert_eq!(align, 32);
+        resolve(&mut ec).unwrap();
+        for &off in &ec.label_off {
+            assert_eq!(off % 32, 0, "loop header at {off} not 32B-aligned");
+        }
+
+        // Downgrade 32B -> 16B and skip (0) when a spanning Rel8 branch lacks slack.
+        let run_case = |hdr_off: u32, span_after_hdr: u32| -> (u32, u32) {
+            let mut lc = LowerCtx::default();
+            let mut ec = EmitCtx::default();
+            lc.loop_parent = vec![NONE];
+            lc.loop_of = vec![0];
+            ec.forward = vec![0, 1];
+            ec.loop_header_of = vec![0, NONE];
+            // Forward Rel8 branch at byte 0..2 jumping over the loop header at `hdr_off` to `end_lbl`.
+            let end_off = hdr_off + span_after_hdr;
+            ec.code.resize(end_off as usize + 1, 0xcc);
+            ec.code[0] = 0x74; // je rel8
+            ec.code[1] = 0x00;
+            ec.code[hdr_off as usize + 8] = 0x75; // jne rel8 backedge
+            ec.code[hdr_off as usize + 9] = 0x00;
+            ec.label_off = vec![hdr_off, end_off];
+            ec.fixups.push(Fixup { at: 1, label: 1, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8 });
+            ec.fixups.push(Fixup { at: hdr_off + 9, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8 });
+            let a = align_loops(&lc, &mut ec, &mut [], 0);
+            resolve(&mut ec).unwrap();
+            (a, ec.label_off[0])
+        };
+        // Header at 10 (needs +22 for 32B, +6 for 16B). `orig_disp = 118` -> slack = 9:
+        // 32B (+22) fails, downgrades to 16B (+6) -> succeeds, returns 16!
+        assert_eq!(run_case(10, 110), (16, 16));
+        // Header at 10 (needs +22 for 32B, +6 for 16B). `orig_disp = 124` -> slack = 3:
+        // both 32B and 16B fail -> skipped, returns 0!
+        assert_eq!(run_case(10, 116), (0, 10));
     }
 }

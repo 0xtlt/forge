@@ -641,6 +641,30 @@ block0(p: i64, by: i64):
   return by
 }",
     );
+    // 16-bit RMW: `sub word ptr [rdi + 2], si` = `66 29 77 02`.
+    let sub_i16 = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(p: i64, by: i64):
+  by16 = trunc.i16 by
+  x = load.i16 p+2
+  y = isub x, by16
+  store y, p+2
+  return by
+}",
+    );
+    // Commutative op where operand `a` matches an earlier load separated by an
+    // impure store, while operand `b` matches the adjacent load: should still fold.
+    let comm_second = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(p: i64, by: i64):
+  x = load.i64 p
+  store by, p+8
+  y = load.i64 p
+  z = iadd x, y
+  store z, p
+  return by
+}",
+    );
     // Volatile load must NOT fold into a memory RMW instruction.
     let volatile_load = compile(
         "func @f(i64, i64) -> i64 export {
@@ -663,6 +687,14 @@ block0(p: i64, by: i64):
     // `sub [rdi], rsi` = `48 29 37` must NOT appear for `by - *p`.
     assert_eq!(count(&rev_sub.code, &[0x48, 0x29, 0x37]), 0, "{:02x?}", rev_sub.code);
     assert_eq!(count(&volatile_load.code, &[0x48, 0x01, 0x37]), 0, "{:02x?}", volatile_load.code);
+    // `sub word ptr [rdi + 2], si` = `66 29 77 02`.
+    assert_eq!(count(&sub_i16.code, &[0x66, 0x29, 0x77, 0x02]), 1, "{:02x?}", sub_i16.code);
+    // `comm_second` folds the second load into `add [rdi], <reg>` (`48 01 /r` with rm=rdi, mod=00).
+    assert!(
+        comm_second.code.windows(3).any(|w| w[0] == 0x48 && w[1] == 0x01 && (w[2] & 0xc7) == 0x07),
+        "expected add [rdi], reg in {:02x?}",
+        comm_second.code
+    );
 
     // `Run::Buffer` passes `(buf, buf)`, so load the register operand from word 7.
     let with_by = |body: &str| {
@@ -682,9 +714,12 @@ block0(p: i64, by: i64):
          by8 = trunc.i8 by\n  g = load.i8 p+40\n  g1 = bxor g, by8\n  store g1, p+40\n",
     );
     let r_rev = with_by("  x = load.i64 p\n  y = isub by, x\n  store y, p\n");
+    let r_sub16 = with_by("  by16 = trunc.i16 by\n  x = load.i16 p+2\n  y = isub x, by16\n  store y, p+2\n");
+    let r_comm2 = with_by("  x = load.i64 p\n  store by, p+8\n  y = load.i64 p\n  z = iadd x, y\n  store z, p\n");
     let r_vol = with_by("  x = load.i64 volatile p\n  y = iadd x, by\n  store y, p\n");
     let w4_new = (word(4) & !0xffff_ffff) | ((word(4) as u32).wrapping_add(by as u32) as u64);
     let w5_new = word(5) ^ (by & 0xff);
+    let w0_sub16 = (word(0) & !0xffff_0000) | ((((word(0) >> 16) as u16).wrapping_sub(by as u16) as u64) << 16);
     run(
         "rmw-reg",
         &[
@@ -705,6 +740,8 @@ block0(p: i64, by: i64):
                 ),
             ),
             (&r_rev, Run::Buffer(buffer(&[(0, by.wrapping_sub(word(0)))]), Some(by))),
+            (&r_sub16, Run::Buffer(buffer(&[(0, w0_sub16)]), Some(by))),
+            (&r_comm2, Run::Buffer(buffer(&[(0, word(0).wrapping_add(word(0))), (1, by)]), Some(by))),
             (&r_vol, Run::Buffer(buffer(&[(0, word(0).wrapping_add(by))]), Some(by))),
         ],
     );
@@ -765,7 +802,7 @@ block3:
   return acc
 }",
     );
-    // Larger loop (body > 32B): aligned to 16B and function align == 32.
+    // Larger loop (body > 32B): aligned to 16B and function align == 16.
     let larger = compile(
         "func @f(i64, i64) -> i64 export {
 block0(n: i64, seed: i64):
@@ -789,7 +826,7 @@ block3:
 }",
     );
     assert_eq!(tight.align, 32, "tight loop function should be 32-byte aligned");
-    assert_eq!(larger.align, 32, "larger loop function should be 32-byte aligned");
+    assert_eq!(larger.align, 16, "larger 16B-aligned loop function should be 16-byte aligned");
 
     // Verify the backward branch target in each compiled loop is aligned.
     let backedge_target = |code: &[u8]| -> usize {
@@ -824,4 +861,147 @@ block3:
             (&larger, Run::Values(vec![(0, 7, 7), (1, 7, larger_expected(1, 7)), (100, 42, larger_expected(100, 42))])),
         ],
     );
+}
+
+#[test]
+fn cold_and_sunk_joins_inside_loop_do_not_get_nops() {
+    let has_nop = |slice: &[u8]| {
+        slice.contains(&0x90) || slice.windows(2).any(|w| w == [0x0f, 0x1f])
+    };
+
+    // Cold block laid out at the end jumps backward to the join block inside a
+    // hot loop. The real loop header should be aligned, while ZERO NOPs may be
+    // inserted between the `je cold` branch and the join block.
+    let cold_join = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(n: i64, seed: i64):
+  z = iconst.i64 0
+  jump block1(z, seed)
+block1(i: i64, acc: i64):
+  c = icmp ult i, n
+  brif c, block2, block5
+block2:
+  m = iconst.i64 7
+  rem = band i, m
+  hit = icmp eq rem, m
+  brif hit, block3, block4(acc)
+block3: cold
+  k = iconst.i64 0x12345678
+  acc_c = iadd acc, k
+  jump block4(acc_c)
+block4(acc_j: i64):
+  one = iconst.i64 1
+  i1 = iadd i, one
+  acc1 = bxor acc_j, i
+  jump block1(i1, acc1)
+block5:
+  return acc
+}",
+    );
+    // Find the hot loop backedge (first backward short branch, before the cold block).
+    let (hdr, back_end) = cold_join
+        .code
+        .windows(2)
+        .enumerate()
+        .find_map(|(i, w)| {
+            (matches!(w[0], 0x70..=0x7f | 0xeb) && (w[1] as i8) < 0)
+                .then(|| ((i as isize + 2 + (w[1] as i8) as isize) as usize, i + 2))
+        })
+        .unwrap_or_else(|| panic!("no loop backedge in {:02x?}", cold_join.code));
+    let want_align = if back_end - hdr <= 32 { 32 } else { 16 };
+    assert_eq!(hdr % want_align, 0, "loop header must be {want_align}B-aligned: {:02x?}", cold_join.code);
+    assert!(
+        !has_nop(&cold_join.code[hdr..back_end]),
+        "NOPs inserted inside hot loop body [{hdr}..{back_end}]: {:02x?}",
+        &cold_join.code[hdr..back_end]
+    );
+
+    let cold_expected = |n: u64, seed: u64| {
+        let mut acc = seed;
+        for i in 0..n {
+            if (i & 7) == 7 {
+                acc = acc.wrapping_add(0x1234_5678);
+            }
+            acc ^= i;
+        }
+        acc
+    };
+    run(
+        "cold-join-loop",
+        &[(&cold_join, Run::Values(vec![(0, 5, 5), (1, 5, cold_expected(1, 5)), (32, 99, cold_expected(32, 99))]))],
+    );
+
+    // `call_sink` moves the rare `==` call block (`block2`) to the end of the
+    // function (not flagged `cold`), leaving a backward `jmp` to join `block3`.
+    // Verify ZERO NOPs are inserted inside the hot loop body between `je` and `block3`.
+    let sunk_ir = "decl @grow(i64) -> i64 import
+func @f(i64, i64) -> i64 export {
+block0(n: i64, seed: i64):
+  z = iconst.i64 0
+  jump block1(z, seed)
+block1(i: i64, acc: i64):
+  eq = icmp eq i, n
+  brif eq, block2, block3(acc)
+block2:
+  r = call @grow(acc)
+  jump block3(r)
+block3(acc_j: i64):
+  one = iconst.i64 1
+  i1 = iadd i, one
+  acc1 = iadd acc_j, i
+  lim = iconst.i64 100
+  more = icmp ult i1, lim
+  brif more, block1(i1, acc1), block4
+block4:
+  return acc1
+}";
+    let module = forge_ir::parse::parse_module(sunk_ir).unwrap();
+    forge_ir::verify::verify_module(&module).unwrap();
+    let (_, body) = module.defined_funcs().next().unwrap();
+    let mut body = body.clone();
+    body.emit_order = body.layout.clone();
+    let isa = forge_x86_64::isa(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
+    let sunk = isa.compile_function(&module.decls, &body, &mut Default::default()).unwrap();
+    assert_eq!(sunk.relocs.len(), 1, "expected one call reloc for @grow");
+    let call_off = sunk.relocs[0].offset as usize;
+    let ret_off = sunk.code.iter().position(|&b| b == 0xc3).expect("ret in sunk function");
+    assert!(call_off > ret_off, "expected call_sink to move call past ret: {:02x?}", sunk.code);
+    let (shdr, sback_end) = sunk.code[..ret_off]
+        .windows(2)
+        .enumerate()
+        .find_map(|(i, w)| {
+            (matches!(w[0], 0x70..=0x7f | 0xeb) && (w[1] as i8) < 0)
+                .then(|| ((i as isize + 2 + (w[1] as i8) as isize) as usize, i + 2))
+        })
+        .unwrap_or_else(|| panic!("no loop backedge before ret in {:02x?}", sunk.code));
+    let swant = if sback_end - shdr <= 32 { 32 } else { 16 };
+    assert_eq!(shdr % swant, 0, "loop header must be {swant}B-aligned: {:02x?}", sunk.code);
+    assert!(
+        !has_nop(&sunk.code[shdr..sback_end]),
+        "NOPs inserted inside call_sink loop body [{shdr}..{sback_end}]: {:02x?}",
+        &sunk.code[shdr..sback_end]
+    );
+
+    // Loop-free function with cold backward jumps to shared `trap_at` / `epilogue_at`
+    // must NOT trigger loop alignment (align stays 16, zero NOPs inserted).
+    let shared_exit = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  z = iconst.i64 0
+  c0 = icmp eq a, z
+  brif c0, block1, block2
+block1:
+  trap 0
+block2:
+  c1 = icmp eq b, z
+  brif c1, block3, block4
+block3: cold
+  trap 0
+block4:
+  s = iadd a, b
+  return s
+}",
+    );
+    assert_eq!(shared_exit.align, 16, "loop-free function must not get 32B align");
+    assert!(!has_nop(&shared_exit.code), "unexpected NOPs in loop-free function: {:02x?}", shared_exit.code);
 }

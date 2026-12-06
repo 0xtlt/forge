@@ -266,8 +266,16 @@ impl<'a> Lower<'a> {
             BinaryOp::Bxor => AluOp::Xor,
             _ => return false,
         };
+        let last_impure = f.block_insts(Block(self.cur_block))[..self.cur_pos]
+            .iter()
+            .rev()
+            .find(|&&i| !f.inst(i).is_pure())
+            .copied();
         let matching_load = |v: Value| -> Option<(Inst, Value)> {
             let load = self.fusable(v, update)?;
+            if Some(load) != last_impure {
+                return None;
+            }
             let InstData::Load { flags: lflags, ty: lty, addr: from, offset: off } = *f.inst(load) else { return None };
             (!lflags.contains(MemFlags::VOLATILE) && lty == ty && f.resolve(from) == f.resolve(addr) && off == offset)
                 .then_some((load, from))
@@ -278,10 +286,6 @@ impl<'a> Lower<'a> {
         else {
             return false;
         };
-        let preceding = &f.block_insts(Block(self.cur_block))[..self.cur_pos];
-        if preceding.iter().rev().find(|&&i| !f.inst(i).is_pure()) != Some(&load) {
-            return false;
-        }
         self.fuse(update);
         self.fuse(load);
         self.consume(from);
