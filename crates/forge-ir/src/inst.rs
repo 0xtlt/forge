@@ -743,6 +743,12 @@ pub enum InstData {
     /// search phase (`catch_unwind`); otherwise it is a cleanup, which must
     /// end by resuming the unwind.
     Invoke { normal: BlockCall, unwind: BlockCall, catch: bool },
+
+    // ---- lifetime markers (last, so bincode `forge-lto 3` variant indices stay stable) ----
+    /// A new lifetime of `slot` begins, contents undefined (MIR `StorageLive`; contract in docs/architecture.md).
+    LifetimeStart { slot: StackSlot },
+    /// `slot` is dead until its next `LifetimeStart` (MIR `StorageDead`).
+    LifetimeEnd { slot: StackSlot },
 }
 
 impl InstData {
@@ -844,6 +850,21 @@ impl InstData {
         }
     }
 
+    /// A `LifetimeStart`/`LifetimeEnd`: no operands, results or memory effects (rules in docs/architecture.md).
+    #[inline]
+    pub fn is_lifetime_marker(&self) -> bool {
+        matches!(self, InstData::LifetimeStart { .. } | InstData::LifetimeEnd { .. })
+    }
+
+    /// The slot of a lifetime marker.
+    #[inline]
+    pub fn lifetime_slot(&self) -> Option<StackSlot> {
+        match *self {
+            InstData::LifetimeStart { slot } | InstData::LifetimeEnd { slot } => Some(slot),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn is_call(&self) -> bool {
         matches!(self, InstData::Call { .. } | InstData::CallIndirect { .. })
@@ -886,6 +907,8 @@ impl InstData {
             InstData::VReduce { .. } => "vreduce",
             InstData::VBitmask { .. } => "vbitmask",
             InstData::LandingPad => "landingpad",
+            InstData::LifetimeStart { .. } => "lifetime_start",
+            InstData::LifetimeEnd { .. } => "lifetime_end",
             InstData::Jump { .. } => "jump",
             InstData::Brif { .. } => "brif",
             InstData::Switch { .. } => "switch",

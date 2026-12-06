@@ -957,6 +957,14 @@ fn enc_inst(w: &mut Writer<'_>, inst: &InstData) {
             w.u8(21);
             w.u8(enc_ordering(order));
         }
+        InstData::LifetimeStart { slot } => {
+            w.u8(41);
+            w.varu32(slot.0);
+        }
+        InstData::LifetimeEnd { slot } => {
+            w.u8(42);
+            w.varu32(slot.0);
+        }
         InstData::Vconst { bits } => {
             w.u8(22);
             w.u64(bits[0]);
@@ -1124,6 +1132,8 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
         38 => InstData::Return { args: dec_value_list_tagged(r)? },
         39 => InstData::Trap { code: TrapCode(r.varu16()?) },
         40 => InstData::Invoke { normal: dec_block_call(r)?, unwind: dec_block_call(r)?, catch: r.bool()? },
+        41 => InstData::LifetimeStart { slot: StackSlot(r.varu32()?) },
+        42 => InstData::LifetimeEnd { slot: StackSlot(r.varu32()?) },
         _ => return Err(invalid()),
     })
 }

@@ -114,8 +114,8 @@ fn decided_chain(
     loop {
         let insts = f.block_insts(cur);
         let Some((&term, body)) = insts.split_last() else { break };
-        ninsts += body.len();
-        if ninsts > MAX_CHAIN_INSTS || !body.iter().all(|&i| f.inst(i).is_pure() && f.num_results(i) == 1) {
+        ninsts += f.size_of(body);
+        if ninsts > MAX_CHAIN_INSTS || !body.iter().all(|&i| f.inst(i).is_pure() && f.num_results(i) == 1 || f.inst(i).is_lifetime_marker()) {
             break;
         }
         let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { break };
@@ -123,7 +123,7 @@ fn decided_chain(
         if tin == ein {
             break;
         }
-        for &i in body {
+        for &i in body.iter().filter(|&&i| !f.inst(i).is_lifetime_marker()) {
             let c = fold_inst(f, i, &|v| entry_const(f, h, entry_args, &known, v));
             if let Some((t, c)) = c {
                 known.push((f.first_result(i), t, c));
@@ -235,6 +235,9 @@ fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
             continue;
         }
 
+        // The chain's code moves to the latch: its markers would no longer bound the first iteration.
+        let chain_blocks: SmallVec<[Block; 3]> = chain.iter().map(|&(x, _)| x).collect();
+        crate::util::unmark_blocks(f, &chain_blocks);
         // Copy the chain to the end of the latch, on the latch's values.
         let params: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(h));
         let latch_args: SmallVec<[Value; 8]> = f.list(latch_call.args).iter().map(|&v| f.resolve(v)).collect();

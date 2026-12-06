@@ -205,6 +205,7 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
     // Reuse the header and its initial index. The old body becomes unreachable.
     let p0 = p;
     let exit_args: Vec<Value> = f.list(exit.args).to_vec();
+    crate::util::unmark_blocks(f, &[h, b]);
     f.blocks[h.index()].insts.clear();
     let m = if from_zero {
         // A zero-length memop touches no memory, even for a dangling base.

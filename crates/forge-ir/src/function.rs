@@ -474,6 +474,8 @@ impl Function {
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::Fence { .. }
+            | InstData::LifetimeStart { .. }
+            | InstData::LifetimeEnd { .. }
             | InstData::Vconst { .. }
             | InstData::LandingPad
             | InstData::Trap { .. } => {}
@@ -566,6 +568,8 @@ impl Function {
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::Fence { .. }
+            | InstData::LifetimeStart { .. }
+            | InstData::LifetimeEnd { .. }
             | InstData::Vconst { .. }
             | InstData::LandingPad
             | InstData::Trap { .. } => {}
@@ -780,6 +784,16 @@ impl Function {
             self.for_each_arg(inst, |v| counts[self.resolve(v).index()] += 1);
         }
         counts
+    }
+
+    /// Instructions of `b` that make code (all but lifetime markers), for size limits.
+    pub fn block_size(&self, b: Block) -> usize {
+        self.size_of(self.block_insts(b))
+    }
+
+    /// [`Function::block_size`] of a list of instructions.
+    pub fn size_of(&self, insts: &[Inst]) -> usize {
+        insts.iter().filter(|&&i| !self.insts[i.index()].is_lifetime_marker()).count()
     }
 
     /// Rough size estimate used by inlining heuristics.

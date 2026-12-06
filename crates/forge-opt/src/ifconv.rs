@@ -173,14 +173,14 @@ fn side_block(f: &Function, b: Block, npreds: &[u32], h: Block, an: &mut Option<
     let insts = f.block_insts(b);
     let (&last, body) = insts.split_last()?;
     // Constants cost nothing to compute on the path that does not need them.
-    if body.iter().filter(|&&i| !matches!(f.inst(i), InstData::Iconst { .. } | InstData::Fconst { .. })).count() > MAX_SIDE_INSTS {
+    if body.iter().filter(|&&i| !matches!(f.inst(i), InstData::Iconst { .. } | InstData::Fconst { .. }) && !f.inst(i).is_lifetime_marker()).count() > MAX_SIDE_INSTS {
         return None;
     }
     let InstData::Jump { dest } = *f.inst(last) else { return None };
     if dest.block == b || dest.block == h {
         return None;
     }
-    if !body.iter().all(|&i| f.inst(i).is_pure() || dereferenceable_load(f, i) || covered_load(f, i, dest.block) || loaded_before_cached(f, i, h, an)) {
+    if !body.iter().all(|&i| f.inst(i).is_pure() || f.inst(i).is_lifetime_marker() || dereferenceable_load(f, i) || covered_load(f, i, dest.block) || loaded_before_cached(f, i, h, an)) {
         return None;
     }
     Some(dest)
@@ -427,6 +427,7 @@ pub fn ifconv(f: &mut Function) -> bool {
                 }
             }
             let args = f.make_list(&vals);
+            crate::util::unmark_speculated(f, &mut moved);
             crate::util::drop_speculation_unsafe_flags(f, &moved);
             let insts = &mut f.blocks[h.index()].insts;
             insts.pop();
@@ -505,6 +506,7 @@ pub fn ifconv(f: &mut Function) -> bool {
             }
         }
         let dest = f.block_call(join, &vals);
+        crate::util::unmark_speculated(f, &mut moved);
         crate::util::drop_speculation_unsafe_flags(f, &moved);
         let insts = &mut f.blocks[h.index()].insts;
         insts.pop();
@@ -533,15 +535,17 @@ fn return_arms(f: &Function, h: Block, t: Block, e: Block, npreds: &[u32]) -> Op
         }
         let (&last, body) = f.block_insts(b).split_last()?;
         let InstData::Return { args } = *f.inst(last) else { return None };
-        (n == 1 || body.is_empty()).then_some((args, body))
+        (n == 1 || body.iter().all(|&i| f.inst(i).is_lifetime_marker())).then_some((args, body))
     };
     let (ta, tb) = arm(t)?;
     let (ea, eb) = arm(e)?;
+    let real = |body: &[Inst]| -> SmallVec<[Inst; 8]> { body.iter().copied().filter(|&i| !f.inst(i).is_lifetime_marker()).collect() };
+    let (tb, eb) = (real(tb), real(eb));
     let private = (npreds[t.index()] == 1, npreds[e.index()] == 1);
     if private == (false, false) {
         return None;
     }
-    let mut insts = tb.iter().chain(eb);
+    let mut insts = tb.iter().chain(eb.iter());
     if private == (true, true) && tb.len().max(eb.len()) <= MAX_SIDE_INSTS {
         return insts.all(|&i| f.inst(i).is_pure() || dereferenceable_load(f, i)).then_some((ta, ea));
     }

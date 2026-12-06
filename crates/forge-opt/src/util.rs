@@ -910,6 +910,8 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }
         | InstData::Fence { .. }
+        | InstData::LifetimeStart { .. }
+        | InstData::LifetimeEnd { .. }
         | InstData::Vconst { .. }
         | InstData::LandingPad
         | InstData::Trap { .. } => {}
@@ -1006,6 +1008,8 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }
         | InstData::Fence { .. }
+        | InstData::LifetimeStart { .. }
+        | InstData::LifetimeEnd { .. }
         | InstData::Vconst { .. }
         | InstData::LandingPad
         | InstData::Trap { .. } => {}
@@ -1150,6 +1154,82 @@ pub fn dom_preorder(dt: &DomTree) -> Vec<Block> {
         }
     }
     out
+}
+
+/// Removes the lifetime markers whose slot `drop` selects; returns whether any went.
+pub fn drop_lifetime_markers(f: &mut Function, mut drop: impl FnMut(StackSlot) -> bool) -> bool {
+    let mut changed = false;
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        let Function { blocks, insts, .. } = &mut *f;
+        let list = &mut blocks[b.index()].insts;
+        let before = list.len();
+        list.retain(|&i| insts[i.index()].lifetime_slot().is_none_or(|s| !drop(s)));
+        changed |= list.len() != before;
+    }
+    changed
+}
+
+/// Takes the markers out of code about to run unconditionally: ends go, slots with a start lose all markers.
+pub fn unmark_speculated(f: &mut Function, moved: &mut Vec<Inst>) -> bool {
+    let mut forget: SmallVec<[StackSlot; 4]> = SmallVec::new();
+    let before = moved.len();
+    moved.retain(|&i| match *f.inst(i) {
+        InstData::LifetimeStart { slot } => {
+            forget.push(slot);
+            false
+        }
+        InstData::LifetimeEnd { .. } => false,
+        _ => true,
+    });
+    if !forget.is_empty() {
+        drop_lifetime_markers(f, |s| forget.contains(&s));
+    }
+    moved.len() != before
+}
+
+/// Takes the markers out of blocks a pass rewrites: ends go, slots with a start there lose all markers.
+pub fn unmark_blocks(f: &mut Function, blocks: &[Block]) -> bool {
+    let mut forget: SmallVec<[StackSlot; 4]> = SmallVec::new();
+    let mut changed = false;
+    for &b in blocks {
+        let Function { blocks: bd, insts, .. } = &mut *f;
+        bd[b.index()].insts.retain(|&i| match insts[i.index()] {
+            InstData::LifetimeStart { slot } => {
+                forget.push(slot);
+                changed = true;
+                false
+            }
+            InstData::LifetimeEnd { .. } => {
+                changed = true;
+                false
+            }
+            _ => true,
+        });
+    }
+    if !forget.is_empty() {
+        drop_lifetime_markers(f, |s| forget.contains(&s));
+    }
+    changed
+}
+
+/// Removes every lifetime marker (after stack coloring, which is their only reader).
+pub fn strip_lifetime_markers(f: &mut Function) -> bool {
+    drop_lifetime_markers(f, |_| true)
+}
+
+/// Removes the markers of slots that no `stack_addr` names any more.
+pub fn drop_dead_lifetime_markers(f: &mut Function) -> bool {
+    let mut has_marker = false;
+    let mut addressed = vec![false; f.slots.len()];
+    for (_, i) in f.layout_insts() {
+        match *f.inst(i) {
+            InstData::StackAddr { slot, .. } => addressed[slot.index()] = true,
+            InstData::LifetimeStart { .. } | InstData::LifetimeEnd { .. } => has_marker = true,
+            _ => {}
+        }
+    }
+    has_marker && drop_lifetime_markers(f, |s| !addressed[s.index()])
 }
 
 /// Conservative loop test: false only if every edge goes forward in layout

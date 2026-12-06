@@ -143,7 +143,7 @@ fn analyze(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &Loop
     }
     // Nested loops are cloned along with the outer body (their own trip
     // counts are handled by a later round); `size` counts all their blocks.
-    let size: usize = l.blocks.iter().map(|&b| f.block_insts(b).len()).sum();
+    let size: usize = l.blocks.iter().map(|&b| f.block_size(b)).sum();
     // The header's exit, plus possibly early exits from the body (e.g.
     // `iter().any(..)` over a constant array). With early exits, no value
     // defined in the loop may be used outside it except through branch

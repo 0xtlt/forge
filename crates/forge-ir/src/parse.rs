@@ -1239,6 +1239,16 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let order = order(p)?;
             f.make_inst(InstData::Fence { order }, &[])
         }
+        "lifetime_start" | "lifetime_end" => {
+            let s = p.ident()?;
+            let slot = s.strip_prefix("ss").and_then(|n| n.parse::<usize>().ok()).map_or_else(|| p.err("bad stack slot"), Ok)?;
+            if slot >= f.slots.len() {
+                return p.err("undefined stack slot");
+            }
+            let slot = StackSlot::new(slot);
+            let d = if base == "lifetime_start" { InstData::LifetimeStart { slot } } else { InstData::LifetimeEnd { slot } };
+            f.make_inst(d, &[])
+        }
         "jump" => {
             let dest = parse_bc(p, f, cx)?;
             f.make_inst(InstData::Jump { dest }, &[])

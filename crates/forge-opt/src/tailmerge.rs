@@ -419,7 +419,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if f.layout.len() < 3 {
         return false;
     }
-    let mut changed = coalesce_slots(f, cx);
+    let mut changed = false;
     if crate::options().store_sink && sink_stores(f) {
         crate::dce::dce(f);
         changed = true;
@@ -441,338 +441,6 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         changed = true;
     }
     changed
-}
-
-#[derive(Default)]
-struct CoalesceScratch {
-    inst_block: Vec<u32>,
-    outside: Vec<bool>,
-    b_to_act: Vec<u32>,
-    block_reach: Vec<u64>,
-    s_blocks: Vec<u64>,
-    s_reach: Vec<u64>,
-}
-
-thread_local! {
-    static COALESCE_SCRATCH: std::cell::RefCell<CoalesceScratch> = std::cell::RefCell::new(CoalesceScratch::default());
-}
-
-fn recycle_coalesce_scratch(sc: CoalesceScratch) {
-    if sc.inst_block.capacity() <= 1 << 16
-        && sc.outside.capacity() <= 1 << 16
-        && sc.b_to_act.capacity() <= 1 << 14
-        && sc.block_reach.capacity() <= 1 << 15
-        && sc.s_blocks.capacity() <= 64
-        && sc.s_reach.capacity() <= 64
-    {
-        let _ = COALESCE_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
-    }
-}
-
-/// Reuse storage for slots that cannot interfere. An escaping slot conflicts
-/// with slots in reachable blocks. A nonescaping single-block slot can only
-/// be observed again if control returns to that block. Sharing the slot ID
-/// also exposes common stores and tails in cold error or match arms.
-fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
-    const MAX_BLOCKS: usize = 2048;
-    const MAX_ACTIVE: usize = 512;
-    let nslots = f.slots.len();
-    if nslots < 2 || f.layout.len() < 3 || f.layout.len() > MAX_BLOCKS {
-        return false;
-    }
-    let mut slot_blocks: Vec<SmallVec<[Block; 2]>> = vec![SmallVec::new(); nslots];
-    let mut sc = COALESCE_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
-    sc.inst_block.clear();
-    sc.inst_block.resize(f.insts.len(), u32::MAX);
-    for &b in &f.layout {
-        for &i in f.block_insts(b) {
-            sc.inst_block[i.index()] = b.0;
-            if let InstData::StackAddr { slot, .. } = *f.inst(i) {
-                let list = &mut slot_blocks[slot.index()];
-                if list.last() != Some(&b) {
-                    list.push(b);
-                }
-            }
-        }
-    }
-    let mut live: Vec<usize> = (0..nslots).filter(|&s| !slot_blocks[s].is_empty()).collect();
-    if live.len() < 2 {
-        recycle_coalesce_scratch(sc);
-        return false;
-    }
-    sc.b_to_act.clear();
-    sc.b_to_act.resize(f.blocks.len(), u32::MAX);
-    let mut active: Vec<Block> = Vec::new();
-    for &s in &live {
-        for &b in &slot_blocks[s] {
-            if sc.b_to_act[b.index()] == u32::MAX {
-                if active.len() == MAX_ACTIVE {
-                    recycle_coalesce_scratch(sc);
-                    return false;
-                }
-                sc.b_to_act[b.index()] = active.len() as u32;
-                active.push(b);
-            }
-        }
-    }
-    if active.len() < 2 {
-        recycle_coalesce_scratch(sc);
-        return false;
-    }
-    // A nonescaping slot can be observed only within its own block, but its
-    // contents can survive a trip around a loop back to that block.
-    // Only scan for cross-block uses when at least one live slot is single-block.
-    let has_single_block = live.iter().any(|&s| slot_blocks[s].len() == 1);
-    let block_local: Vec<bool> = if has_single_block {
-        sc.outside.clear();
-        sc.outside.resize(f.values.len(), false);
-        let resolved = crate::util::pipe_operands_resolved(f);
-        let inst_block = &sc.inst_block;
-        let outside = &mut sc.outside;
-        macro_rules! mark_out {
-            ($v:expr, $b:expr) => {{
-                let v = if resolved { $v } else { f.resolve($v) };
-                if let ValueDef::Result(def, _) = f.value_def(v)
-                    && inst_block[def.index()] != $b.0
-                {
-                    outside[v.index()] = true;
-                }
-            }};
-        }
-        for &b in &f.layout {
-            for &i in f.block_insts(b) {
-                match *f.inst(i) {
-                    InstData::Iconst { .. }
-                    | InstData::Fconst { .. }
-                    | InstData::Vconst { .. }
-                    | InstData::StackAddr { .. }
-                    | InstData::SymbolAddr { .. }
-                    | InstData::TlsAddr { .. }
-                    | InstData::Trap { .. }
-                    | InstData::LandingPad
-                    | InstData::VariadicStart
-                    | InstData::Fence { .. } => {}
-                    InstData::Unary { arg, .. }
-                    | InstData::Load { addr: arg, .. }
-                    | InstData::AtomicLoad { addr: arg, .. }
-                    | InstData::Splat { arg, .. } => mark_out!(arg, b),
-                    InstData::Binary { args: [a, b2], .. }
-                    | InstData::Icmp { args: [a, b2], .. }
-                    | InstData::Fcmp { args: [a, b2], .. }
-                    | InstData::Overflow { args: [a, b2], .. }
-                    | InstData::Store { value: a, addr: b2, .. }
-                    | InstData::AtomicStore { value: a, addr: b2, .. } => {
-                        mark_out!(a, b);
-                        mark_out!(b2, b);
-                    }
-                    InstData::Select { cond, args: [a, b2] } => {
-                        mark_out!(cond, b);
-                        mark_out!(a, b);
-                        mark_out!(b2, b);
-                    }
-                    InstData::Call { args, .. } | InstData::Return { args } => {
-                        for &v in f.list(args) {
-                            mark_out!(v, b);
-                        }
-                    }
-                    InstData::Jump { dest } => {
-                        for &v in f.list(dest.args) {
-                            mark_out!(v, b);
-                        }
-                    }
-                    InstData::Brif { cond, then_dest, else_dest } => {
-                        mark_out!(cond, b);
-                        for &v in f.list(then_dest.args) {
-                            mark_out!(v, b);
-                        }
-                        for &v in f.list(else_dest.args) {
-                            mark_out!(v, b);
-                        }
-                    }
-                    _ => f.for_each_arg(i, |v| mark_out!(v, b)),
-                }
-            }
-        }
-        slot_blocks
-            .iter()
-            .enumerate()
-            .map(|(s, blocks)| {
-                let &[b] = blocks.as_slice() else { return false };
-                crate::util::stack_addr_stays_local(
-                    f, b, f.block_insts(b), StackSlot::new(s), &sc.outside, cx.decls,
-                    |callee, k| crate::fnattr::summary_of(cx, callee).is_some_and(|s| s.arg_nocapture(k)),
-                )
-            })
-            .collect()
-    } else {
-        vec![false; nslots]
-    };
-    let nwords = active.len().div_ceil(64);
-    let nb = f.blocks.len();
-    sc.block_reach.clear();
-    sc.block_reach.resize(nb * nwords, 0);
-    for (ai, &b) in active.iter().enumerate() {
-        sc.block_reach[b.index() * nwords + ai / 64] |= 1u64 << (ai % 64);
-    }
-    // Compute exact all-pairs reachability over `active` via backward postorder
-    // bitset propagation (`reach[b] |= reach[succ]`): 1 pass on DAGs, ~2 on loops.
-    {
-        let ana = crate::util::analyses_rpo(f);
-        let cfg = &ana.cfg;
-        let rpo = ana.rpo();
-        let order: &[Block] = if rpo.len() == f.layout.len() { rpo } else { &f.layout };
-        if nwords == 1 {
-            loop {
-                let mut prop_changed = false;
-                for &b in order.iter().rev() {
-                    let bi = b.index();
-                    let mut cur = sc.block_reach[bi];
-                    for &s in cfg.succs(b) {
-                        cur |= sc.block_reach[s.index()];
-                    }
-                    if cur != sc.block_reach[bi] {
-                        sc.block_reach[bi] = cur;
-                        prop_changed = true;
-                    }
-                }
-                if !prop_changed {
-                    break;
-                }
-            }
-        } else {
-            loop {
-                let mut prop_changed = false;
-                for &b in order.iter().rev() {
-                    let bi = b.index() * nwords;
-                    for &s in cfg.succs(b) {
-                        let si = s.index() * nwords;
-                        if si == bi {
-                            continue;
-                        }
-                        for w in 0..nwords {
-                            let src = sc.block_reach[si + w];
-                            let dst = &mut sc.block_reach[bi + w];
-                            let next = *dst | src;
-                            if next != *dst {
-                                *dst = next;
-                                prop_changed = true;
-                            }
-                        }
-                    }
-                }
-                if !prop_changed {
-                    break;
-                }
-            }
-        }
-    }
-    // Sort largest size / align first so compatible smaller slots can also
-    // reuse an existing slot after exact `(size, align)` matching.
-    live.sort_unstable_by(|&a, &b| {
-        let (sa, sb) = (f.slots[a], f.slots[b]);
-        (sb.size, sb.align, a).cmp(&(sa.size, sa.align, b))
-    });
-    let intersects = |a: &[u64], b: &[u64]| a.iter().zip(b).any(|(x, y)| (x & y) != 0);
-    struct Color {
-        rep: StackSlot,
-        size: u32,
-        align: u32,
-        cold: bool,
-        blocks: SmallVec<[u64; 2]>,
-        reach: SmallVec<[u64; 2]>,
-    }
-    let mut colors: Vec<Color> = Vec::new();
-    let mut remap: Vec<StackSlot> = (0..nslots).map(StackSlot::new).collect();
-    sc.s_blocks.clear();
-    sc.s_blocks.resize(nwords, 0);
-    sc.s_reach.clear();
-    sc.s_reach.resize(nwords, 0);
-    let mut changed = false;
-    for &s in &live {
-        sc.s_blocks.fill(0);
-        sc.s_reach.fill(0);
-        let s_cold = slot_blocks[s].iter().all(|&b| f.blocks[b.index()].cold);
-        for &b in &slot_blocks[s] {
-            let ai = sc.b_to_act[b.index()] as usize;
-            sc.s_blocks[ai / 64] |= 1u64 << (ai % 64);
-            let row_start = b.index() * nwords;
-            if block_local[s] {
-                // A reachable block interferes only if it can get back here
-                // and clobber bytes we may still read on the next visit.
-                let ai_word = ai / 64;
-                let ai_bit = 1u64 << (ai % 64);
-                for w in 0..nwords {
-                    let mut bits = sc.block_reach[row_start + w];
-                    while bits != 0 {
-                        let tz = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        let other = w * 64 + tz;
-                        let ob = active[other].index();
-                        if sc.block_reach[ob * nwords + ai_word] & ai_bit != 0 {
-                            sc.s_reach[w] |= 1u64 << tz;
-                        }
-                    }
-                }
-            } else {
-                let row = &sc.block_reach[row_start..row_start + nwords];
-                for (dst, &src) in sc.s_reach.iter_mut().zip(row) {
-                    *dst |= src;
-                }
-            }
-        }
-        let sd = f.slots[s];
-        let s_blocks = &sc.s_blocks;
-        let s_reach = &sc.s_reach;
-        let fits = |c: &Color| {
-            c.cold == s_cold
-                && !intersects(s_blocks, &c.blocks)
-                && !intersects(s_reach, &c.blocks)
-                && !intersects(&c.reach, s_blocks)
-        };
-        // Prefer an exact `(size, align)` color so identical-type temporaries
-        // share one slot ID; fall back to any larger/more-aligned color.
-        let picked = colors
-            .iter()
-            .position(|c| c.size == sd.size && c.align == sd.align && fits(c))
-            .or_else(|| colors.iter().position(|c| c.size >= sd.size && c.align >= sd.align && fits(c)));
-        if let Some(ci) = picked {
-            let c = &mut colors[ci];
-            for (dst, &src) in c.blocks.iter_mut().zip(s_blocks) {
-                *dst |= src;
-            }
-            for (dst, &src) in c.reach.iter_mut().zip(s_reach) {
-                *dst |= src;
-            }
-            remap[s] = c.rep;
-            changed = true;
-        } else {
-            colors.push(Color {
-                rep: StackSlot::new(s),
-                size: sd.size,
-                align: sd.align,
-                cold: s_cold,
-                blocks: SmallVec::from_slice(s_blocks),
-                reach: SmallVec::from_slice(s_reach),
-            });
-        }
-    }
-    recycle_coalesce_scratch(sc);
-    if !changed {
-        return false;
-    }
-    for bi in 0..f.layout.len() {
-        let b = f.layout[bi];
-        for ii in 0..f.blocks[b.index()].insts.len() {
-            let i = f.blocks[b.index()].insts[ii];
-            if let InstData::StackAddr { slot, .. } = f.inst_mut(i) {
-                let to = remap[slot.index()];
-                if to != *slot {
-                    *slot = to;
-                }
-            }
-        }
-    }
-    true
 }
 
 /// Merge identical parameter-less blocks that contain only constant
@@ -2086,6 +1754,17 @@ mod tests {
         (orig, opt, id, changed)
     }
 
+    fn color_and_merge(src: &str) -> (Module, Module, FuncId, bool) {
+        let orig = parse_module(src).unwrap();
+        let mut opt = orig.clone();
+        let id = opt.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &opt.decls, level: OptLevel::O3, attrs: None };
+        let colored = crate::run_pass("stack_color", opt.bodies[id.index()].as_mut().unwrap(), &cx);
+        let changed = crate::run_pass("merge_tails", opt.bodies[id.index()].as_mut().unwrap(), &cx) | colored;
+        verify_module(&opt).unwrap();
+        (orig, opt, id, changed)
+    }
+
     fn check_run(orig: &Module, opt: &Module, id: FuncId, args: &[u64]) {
         let args: Vec<_> = args.iter().copied().map(Val::u64).collect();
         let before = run_outcome(orig, id, &args, 10_000);
@@ -2761,7 +2440,7 @@ block3:
         table.set(access, crate::fnattr::Summary { nocapture: 1, ..Default::default() });
         let attrs = Some(crate::fnattr::AttrView { table: &table, hidden: None });
         let cx = PassCtx { decls: &opt.decls, level: OptLevel::O3, attrs };
-        assert!(!coalesce_slots(opt.bodies[id.index()].as_mut().unwrap(), &cx), "{opt}");
+        assert!(!crate::stackcolor::run(opt.bodies[id.index()].as_mut().unwrap(), &cx), "{opt}");
         verify_module(&opt).unwrap();
         check_run(&orig, &opt, id, &[]);
     }
@@ -2807,7 +2486,7 @@ block2:
         let mut opt = orig.clone();
         let id = opt.decls.func_by_name("f").unwrap();
         let cx = PassCtx { decls: &opt.decls, level: OptLevel::O3, attrs: None };
-        assert!(!coalesce_slots(opt.bodies[id.index()].as_mut().unwrap(), &cx), "{opt}");
+        assert!(!crate::stackcolor::run(opt.bodies[id.index()].as_mut().unwrap(), &cx), "{opt}");
         verify_module(&opt).unwrap();
         for m in [&orig, &opt] {
             let mut interp = forge_interp::Interpreter::new(m);
@@ -2884,7 +2563,7 @@ block3: cold
   return r3
 }
 "#;
-        let (orig, opt, id, changed) = merge(src);
+        let (orig, opt, id, changed) = color_and_merge(src);
         assert!(changed);
         let f = opt.body(id).unwrap();
         // All three mutually-unreachable error slots coalesce into one, all

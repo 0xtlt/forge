@@ -180,7 +180,7 @@ fn candidate(f: &Function, cfg: &Cfg, l: &forge_ir::analysis::Loop) -> Option<Ca
     let h = l.header;
     let mut size = 0;
     for &b in &l.blocks {
-        size += f.block_insts(b).len();
+        size += f.block_size(b);
         if size > MAX_LOOP {
             return None;
         }

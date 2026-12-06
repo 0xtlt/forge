@@ -248,6 +248,7 @@ impl<'a> Lower<'a> {
                 let rnew = self.reg(replacement);
                 self.emit(MInst::AtomicCas { size: ty.bytes().trailing_zeros() as u8, ord: ordering(order), rd, rexp, rnew, rn, lse: self.lse });
             }
+            InstData::LifetimeStart { .. } | InstData::LifetimeEnd { .. } => {}
             InstData::Fence { order } => match order {
                 AtomicOrdering::Relaxed => {}
                 AtomicOrdering::Acquire => self.emit(MInst::Fence { ld: true }),

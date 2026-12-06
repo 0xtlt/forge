@@ -439,7 +439,9 @@ impl<'a> Lower<'a> {
                     | InstData::TlsAddr { .. }
                     | InstData::Trap { .. }
                     | InstData::LandingPad
-                    | InstData::Fence { .. } => {}
+                    | InstData::Fence { .. }
+                    | InstData::LifetimeStart { .. }
+                    | InstData::LifetimeEnd { .. } => {}
                     InstData::Unary { op, arg, .. } => {
                         let ra = res_v!(arg);
                         c.uses[ra.index()] += 1;

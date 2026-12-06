@@ -20,7 +20,8 @@ use crate::PassCtx;
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    dce_with(f, Some(cx.decls))
+    let changed = dce_with(f, Some(cx.decls));
+    crate::util::drop_dead_lifetime_markers(f) | changed
 }
 
 pub fn dce(f: &mut Function) -> bool {

@@ -68,6 +68,7 @@ pub mod vecload;
 pub mod fsched;
 pub mod idiom;
 pub mod sroa;
+pub mod stackcolor;
 pub mod tagphi;
 pub mod tagsplit;
 pub mod tailmerge;
@@ -178,6 +179,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "fsched", run: fsched::run },
     Pass { name: "chain_resumes", run: cfg_simplify::chain_resumes },
     Pass { name: "merge_ends", run: cfg_simplify::merge_ends },
+    Pass { name: "stack_color", run: stackcolor::run },
     Pass { name: "merge_tails", run: tailmerge::run },
     Pass { name: "layout", run: layout::run },
     Pass { name: "compact", run: compact::run },
@@ -281,7 +283,7 @@ impl FuncFlags {
 impl Requirement {
     fn for_pass(name: &str) -> Self {
         match name {
-            "sroa" => Self::StackSlot,
+            "sroa" | "stack_color" => Self::StackSlot,
             "append_copy" => Self::StackSlotLoop,
             "tagphi" => Self::SlotMerge,
             // The verifier forbids predecessors of the entry. A lone
@@ -433,7 +435,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
     match level {
         OptLevel::O0 => &[],
         // Even O1 may inline an alwaysinline cleanup under a catch.
-        OptLevel::O1 => &["chain_resumes", "layout", "compact"],
+        OptLevel::O1 => &["chain_resumes", "stack_color", "layout", "compact"],
         OptLevel::O2 => &[
             "ro_args",
             "licm",
@@ -476,6 +478,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "append_copy",
             "field_cursor",
             "switch_branches",
+            "stack_color",
             "merge_ends",
             "merge_tails",
             "layout",
@@ -538,6 +541,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "append_copy",
             "field_cursor",
             "switch_branches",
+            "stack_color",
             "merge_ends",
             "merge_tails",
             "layout",

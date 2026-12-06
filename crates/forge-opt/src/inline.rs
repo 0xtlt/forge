@@ -106,7 +106,13 @@ fn unrolled_cost(unrolled: &[(Block, usize)], inc: impl Fn(Block) -> bool) -> us
 fn inst_cost(f: &Function, i: Inst) -> usize {
     match f.inst(i) {
         // (An `invoke` falls through to its normal edge.)
-        InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Jump { .. } | InstData::Return { .. } | InstData::Invoke { .. } => 0,
+        InstData::Iconst { .. }
+        | InstData::Fconst { .. }
+        | InstData::Jump { .. }
+        | InstData::Return { .. }
+        | InstData::Invoke { .. }
+        | InstData::LifetimeStart { .. }
+        | InstData::LifetimeEnd { .. } => 0,
         // These annotations and narrowing operations share the input's
         // register. Integer loads and comparisons already clear their high
         // bits, so widening their result adds no instruction either.
@@ -3554,12 +3560,15 @@ fn inline_call_ex(
         blocks.push(sb);
     }
     let centry = callee.layout[0];
+    let mut bracketed: SmallVec<[StackSlot; 8]> = SmallVec::new();
     for ((&p, &a), param) in callee.block_params(centry).iter().zip(&args).zip(&callee.sig.params) {
         vmap[p.index()] = if let ArgPurpose::ByVal { size, align } = param.purpose {
             let slot = f.create_stack_slot(size, align);
+            bracketed.push(slot);
             let mut state = forge_ir::builder::SsaState::default();
             let mut builder = forge_ir::builder::FunctionBuilder::new(f, &mut state);
             builder.switch_to_block(b);
+            builder.lifetime_start(slot);
             let copy = builder.stack_addr(slot, 0);
             let ptr_ty = builder.func.ptr_ty();
             let len = builder.iconst(ptr_ty, i64::from(size));
@@ -3664,6 +3673,8 @@ fn inline_call_ex(
                 catch,
             },
             InstData::StackAddr { slot, offset } => InstData::StackAddr { slot: smap[slot.index()], offset },
+            InstData::LifetimeStart { slot } => InstData::LifetimeStart { slot: smap[slot.index()] },
+            InstData::LifetimeEnd { slot } => InstData::LifetimeEnd { slot: smap[slot.index()] },
             InstData::Load { ty, flags, addr, offset } if flags.contains(MemFlags::SCOPED) => InstData::Load {
                 ty,
                 flags: flags.without(MemFlags::SCOPED).without(MemFlags::READONLY),
@@ -3699,6 +3710,27 @@ fn inline_call_ex(
                 .map(|&ci| callee.locs.get(ci.index()).copied().filter(|&l| l != 0).unwrap_or(call_loc)),
         );
     }
+    // Bracket the callee's slots: those without a start of their own begin here, all end on return.
+    let mut started = vec![false; callee.slots.len()];
+    let mut addressed = vec![false; callee.slots.len()];
+    for &ci in cloned_blocks().flat_map(|cb| callee.block_insts(cb)) {
+        match *callee.inst(ci) {
+            InstData::StackAddr { slot, .. } => addressed[slot.index()] = true,
+            InstData::LifetimeStart { slot } => started[slot.index()] = true,
+            _ => {}
+        }
+    }
+    for (k, &s) in smap.iter().enumerate() {
+        if !addressed[k] {
+            continue;
+        }
+        if !started[k] {
+            let i = f.make_inst(InstData::LifetimeStart { slot: s }, &[]);
+            f.copy_loc(call, i);
+            f.append_inst(b, i);
+        }
+        bracketed.push(s);
+    }
     // Enter the inlined body.
     let entry_call = f.block_call(bmap[centry.index()], &[]);
     let j = f.make_inst(InstData::Jump { dest: entry_call }, &[]);
@@ -3708,10 +3740,12 @@ fn inline_call_ex(
     // that may unwind and has no unwind edge of its own (the callee's
     // `_Unwind_Resume` calls included) ends its block with an `invoke` to
     // that pad.
+    let mut pad = None;
     if let Some(&t) = f.blocks[cont.index()].insts.last()
         && let InstData::Invoke { normal, unwind, catch } = f.insts[t.index()]
         && f.invoking_call(cont).is_none()
     {
+        pad = Some(unwind.block);
         f.insts[t.index()] = InstData::Jump { dest: normal };
         let mut k = 0;
         while k < blocks.len() {
@@ -3754,6 +3788,27 @@ fn inline_call_ex(
             );
             f.append_inst(nb, inv);
             blocks.insert(k, rest);
+        }
+    }
+    // The callee's frame is gone on return and once it unwinds to the call's landing pad.
+    if !bracketed.is_empty() {
+        let ends = |f: &mut Function, at: Block, pos: usize| {
+            let new: SmallVec<[Inst; 8]> = bracketed
+                .iter()
+                .map(|&s| {
+                    let i = f.make_inst(InstData::LifetimeEnd { slot: s }, &[]);
+                    f.copy_loc(call, i);
+                    i
+                })
+                .collect();
+            f.blocks[at.index()].insts.splice(pos..pos, new);
+        };
+        ends(f, cont, 0);
+        if let Some(p) = pad
+            && p != cont
+        {
+            let lp = f.blocks[p.index()].insts.first().is_some_and(|&i| matches!(f.insts[i.index()], InstData::LandingPad));
+            ends(f, p, usize::from(lp));
         }
     }
     if [bmap.capacity(), vmap.capacity(), smap.capacity(), sigmap.capacity()].into_iter().all(|cap| cap <= 1 << 16) {
@@ -3822,6 +3877,8 @@ pub(crate) fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }
         | InstData::Fence { .. }
+        | InstData::LifetimeStart { .. }
+        | InstData::LifetimeEnd { .. }
         | InstData::LandingPad
         | InstData::Trap { .. } => {}
         // Operands in value lists / block calls / switch tables are remapped by the caller.

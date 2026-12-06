@@ -793,6 +793,7 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
     let mut reach: Option<Option<(Vec<u32>, Vec<u32>)>> = None;
     let mut dirty = BitSet::new(ns);
     let mut removed: Vec<Inst> = Vec::new();
+    let mut merged: SmallVec<[StackSlot; 8]> = SmallVec::new();
     // New address instructions, each to be placed before its user.
     let mut placed: rustc_hash::FxHashMap<Inst, SmallVec<[Inst; 2]>> = rustc_hash::FxHashMap::default();
     let mut touched_blocks: Vec<Block> = Vec::new();
@@ -1003,6 +1004,8 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
         removed.push(mc);
         dirty.insert(ss.index());
         dirty.insert(ds.index());
+        merged.push(ss);
+        merged.push(ds);
         for &(ci, _, _) in &accs {
             if !touched_blocks.contains(&chain[ci]) {
                 touched_blocks.push(chain[ci]);
@@ -1015,6 +1018,8 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
     if removed.is_empty() {
         return false;
     }
+    // One slot now holds both lifetimes: neither's markers bound it any more.
+    crate::util::drop_lifetime_markers(f, |s| merged.contains(&s));
     for b in touched_blocks {
         let old = std::mem::take(&mut f.blocks[b.index()].insts);
         let mut new = Vec::with_capacity(old.len() + 8);

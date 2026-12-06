@@ -451,6 +451,8 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
             r(replacement)
         ),
         InstData::Fence { order } => write!(out, "fence {}", order.name()),
+        InstData::LifetimeStart { slot } => write!(out, "lifetime_start {slot}"),
+        InstData::LifetimeEnd { slot } => write!(out, "lifetime_end {slot}"),
         InstData::Vconst { bits } => write!(out, "vconst {:#x}, {:#x}", bits[0], bits[1]),
         InstData::Splat { shape, arg } => write!(out, "splat.{shape} {}", r(arg)),
         InstData::ExtractLane { shape, lane, arg } => write!(out, "extractlane.{shape} {}, {lane}", r(arg)),

@@ -32,6 +32,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
 }
 
 pub fn compact(f: &mut Function) {
+    crate::util::drop_dead_lifetime_markers(f);
     let ninsts = f.num_live_insts();
     if ninsts != f.insts.len() || !is_canonical(f) {
         rebuild(f, ninsts);
@@ -92,7 +93,7 @@ fn is_canonical(f: &Function) -> bool {
                 InstData::Jump { dest } => canonical_list(dest.args),
                 InstData::Brif { then_dest, else_dest, .. } => canonical_list(then_dest.args) && canonical_list(else_dest.args),
                 InstData::Invoke { normal, unwind, .. } => canonical_list(normal.args) && canonical_list(unwind.args),
-                InstData::StackAddr { slot, .. } => {
+                InstData::StackAddr { slot, .. } | InstData::LifetimeStart { slot } | InstData::LifetimeEnd { slot } => {
                     if slot.index() > next_slot {
                         false
                     } else {
@@ -272,6 +273,18 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
                 }
                 InstData::StackAddr { slot: smap[slot.index()], offset }
             }
+            InstData::LifetimeStart { slot } | InstData::LifetimeEnd { slot } => {
+                if !smap[slot.index()].is_valid() {
+                    let s = f.slots[slot.index()];
+                    smap[slot.index()] = g.create_stack_slot(s.size, s.align);
+                }
+                let slot = smap[slot.index()];
+                if matches!(f.insts[oi.index()], InstData::LifetimeStart { .. }) {
+                    InstData::LifetimeStart { slot }
+                } else {
+                    InstData::LifetimeEnd { slot }
+                }
+            }
             mut d => {
                 remap_fixed(&mut d, mv);
                 d
@@ -343,6 +356,8 @@ fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }
         | InstData::Fence { .. }
+        | InstData::LifetimeStart { .. }
+        | InstData::LifetimeEnd { .. }
         | InstData::Vconst { .. }
         | InstData::LandingPad
         | InstData::Trap { .. } => {}

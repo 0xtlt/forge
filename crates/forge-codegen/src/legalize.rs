@@ -866,7 +866,9 @@ impl Legalizer<'_> {
             | InstData::StackAddr { .. }
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
-            | InstData::Fence { .. } => {}
+            | InstData::Fence { .. }
+            | InstData::LifetimeStart { .. }
+            | InstData::LifetimeEnd { .. } => {}
             InstData::Unary { arg, .. } => m(arg),
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }
