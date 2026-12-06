@@ -241,12 +241,16 @@ fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>
     settings
 }
 
-/// Does a cargo configuration file that applies here (`.cargo/config.toml`
-/// of this directory and its parents, and of `CARGO_HOME`) contain one of
-/// `needles`?
-pub fn cargo_config_mentions(needles: &[&str]) -> bool {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".cargo"));
+fn invocation_dir(parsed: &CargoArgs) -> PathBuf {
+    let mut dir = std::env::current_dir().unwrap_or_default();
+    dir.extend(&parsed.config_args.directory);
+    dir
+}
+
+/// Does a cargo configuration file that applies from `cwd` (its `.cargo`
+/// directories and `CARGO_HOME`) contain one of `needles`?
+fn cargo_config_mentions_from(cwd: &Path, needles: &[&str]) -> bool {
+    let cargo_home = std::env::var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
     let dirs = cwd.ancestors().map(|d| d.join(".cargo")).chain(std::iter::once(cargo_home));
     for dir in dirs {
         for name in ["config.toml", "config"] {
@@ -256,6 +260,13 @@ pub fn cargo_config_mentions(needles: &[&str]) -> bool {
         }
     }
     false
+}
+
+/// Does a cargo configuration file that applies here (`.cargo/config.toml`
+/// of this directory and its parents, and of `CARGO_HOME`) contain one of
+/// `needles`?
+pub fn cargo_config_mentions(needles: &[&str]) -> bool {
+    cargo_config_mentions_from(&std::env::current_dir().unwrap_or_default(), needles)
 }
 
 /// Cargo's `build.jobs`, `CARGO_BUILD_JOBS` included. As for the targets
@@ -411,7 +422,7 @@ fn cold_target(parsed: &CargoArgs, cwd: &Path, root: &Path) -> bool {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     if var("CARGO_BUILD_BUILD_DIR").is_some()
         || parsed.config_args.overrides.iter().any(|o| o.contains("-dir") || Path::new(o).is_file())
-        || cargo_config_mentions(&["target-dir", "build-dir"])
+        || cargo_config_mentions_from(cwd, &["target-dir", "build-dir"])
     {
         return false;
     }
@@ -696,8 +707,12 @@ fn rustup_default_toolchain(rustup_home: &Path) -> Option<String> {
 /// or rustup default's when a plugin matches it, else the one a plugin was
 /// installed for, else nightly, else whatever rustup picks here.
 pub(crate) fn find_toolchain(explicit: Option<&str>) -> Result<Toolchain, String> {
+    find_toolchain_in(explicit, &std::env::current_dir().unwrap_or_default())
+}
+
+fn find_toolchain_in(explicit: Option<&str>, dir: &Path) -> Result<Toolchain, String> {
     let plugins = find_plugins();
-    let project = std::env::current_dir().ok().and_then(|dir| project_toolchain(&dir)).map(|(_, ch)| ch);
+    let project = project_toolchain(dir).map(|(_, ch)| ch);
     find_toolchain_for(explicit, &plugins, project.as_deref())
 }
 
@@ -2258,7 +2273,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             eprintln!("forge: {msg}");
         }
     };
-    let tc = match find_toolchain(parsed.toolchain.as_deref()) {
+    let cwd = invocation_dir(parsed);
+    let tc = match find_toolchain_in(parsed.toolchain.as_deref(), &cwd) {
         Ok(tc) => tc,
         Err(e) => {
             eprintln!("forge: {e}");
@@ -2321,7 +2337,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let mut temp_target: Option<crate::private_tmp::PrivateDir> = None;
     let has_target_dir = || ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"].iter().any(|v| std::env::var_os(v).is_some())
         || parsed.cargo.iter().any(|a| a.starts_with("--target-dir") || a == "--list")
-        || cargo_config_mentions(&["target-dir", "build-dir"]);
+        || cargo_config_mentions_from(&cwd, &["target-dir", "build-dir"]);
     if elsewhere && !has_target_dir() {
         // Private and fresh: another user cannot pre-create it and swap
         // the binaries cargo is about to install.
@@ -2363,7 +2379,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             // needs to know which it is: in a `panic = "abort"` build, the
             // units that still unwind are host code and stay on LLVM.
             let var = format!("CARGO_PROFILE_{}_PANIC", parsed.profile.to_uppercase().replace('-', "_"));
-            let mut dir = std::env::current_dir().unwrap_or_default();
+            let mut dir = cwd.clone();
             if let Some(project) = &parsed.project {
                 dir = dir.join(project);
             }
@@ -2454,7 +2470,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             // Doc tests: rustdoc compiles them itself, without the wrapper.
             if kind == Kind::Tests {
                 let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-                let in_config = cargo_config_mentions(&["rustdocflags"]);
+                let in_config = cargo_config_mentions_from(&cwd, &["rustdocflags"]);
                 match doctest_flags(var("CARGO_ENCODED_RUSTDOCFLAGS").as_deref(), var("RUSTDOCFLAGS").as_deref(), in_config, &plugin.to_string_lossy()) {
                     Some((flags, added_backend)) => {
                         let mut forward_flags = true;
@@ -4008,5 +4024,20 @@ mod tests {
         fs::File::options().write(true).open(&rustc).unwrap().set_modified(time).unwrap();
         assert!(rustc_version(&rustc).unwrap().contains("bbbbbbbbb"));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cargo_config_mentions_from_follows_the_directory() {
+        let dir = store::test_dir("config-mentions-from");
+        let caller = dir.join("caller");
+        let target = dir.join("other");
+        fs::create_dir_all(&caller).unwrap();
+        fs::create_dir_all(target.join(".cargo")).unwrap();
+        fs::write(target.join(".cargo/config.toml"), "[build]\nrustdocflags = [\"--cfg\", \"docsrs\"]\n").unwrap();
+        assert!(!cargo_config_mentions_from(&caller, &["rustdocflags"]));
+        assert!(cargo_config_mentions_from(&target, &["rustdocflags"]));
+        let parsed = parse("-Z unstable-options -C other build");
+        assert_eq!(invocation_dir(&parsed), std::env::current_dir().unwrap().join("other"));
+        fs::remove_dir_all(dir).unwrap();
     }
 }
