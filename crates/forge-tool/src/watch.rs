@@ -230,25 +230,82 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
 // ---------------------------------------------------------------------
 // What is ignored.
 
+enum FailedMemo {
+    Flat { bits: Vec<bool>, stride: usize },
+    Sparse(HashSet<(usize, usize)>),
+}
+
+impl FailedMemo {
+    fn new(pat_len: usize, text_len: usize) -> Self {
+        let stride = text_len + 1;
+        match pat_len.checked_add(1).and_then(|p| p.checked_mul(stride)) {
+            Some(cells) if cells <= 65_536 => Self::Flat { bits: vec![false; cells], stride },
+            _ => Self::Sparse(HashSet::new()),
+        }
+    }
+
+    fn contains(&self, p: usize, t: usize) -> bool {
+        match self {
+            Self::Flat { bits, stride } => bits[p * stride + t],
+            Self::Sparse(set) => set.contains(&(p, t)),
+        }
+    }
+
+    fn insert(&mut self, p: usize, t: usize) {
+        match self {
+            Self::Flat { bits, stride } => bits[p * *stride + t] = true,
+            Self::Sparse(set) => {
+                set.insert((p, t));
+            }
+        }
+    }
+}
+
+fn has_multiple_wildcard_runs(pattern: &[u8]) -> bool {
+    let mut runs = 0u8;
+    let mut prev_star = false;
+    let mut i = 0;
+    while i < pattern.len() {
+        if pattern[i] == b'\\' {
+            prev_star = false;
+            i += 2;
+            continue;
+        }
+        if pattern[i] == b'*' {
+            if !prev_star {
+                runs += 1;
+                if runs >= 2 {
+                    return true;
+                }
+                prev_star = true;
+            }
+        } else {
+            prev_star = false;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Matches `text` against a glob: `?`, `*` (within a path component),
 /// `**` (across them) and `[a-z]` / `[!a-z]` classes.
 pub fn glob(pattern: &[u8], text: &[u8]) -> bool {
-    glob_in(pattern, text, &mut HashSet::new())
+    // Patterns with at most one wildcard run never backtrack exponentially;
+    // skip memoization overhead on common globs like `*.rs`.
+    if !has_multiple_wildcard_runs(pattern) {
+        return glob_plain(pattern, text);
+    }
+    let mut failed = FailedMemo::new(pattern.len(), text.len());
+    glob_in(pattern, text, &mut failed)
 }
 
-/// `glob`, remembering which (pattern, text) suffixes failed: each pair is
-/// tried once, so `*a*a*a*b` against a long name is not exponential.
-fn glob_in(pattern: &[u8], text: &[u8], failed: &mut HashSet<(usize, usize)>) -> bool {
-    let key = (pattern.len(), text.len());
-    if failed.contains(&key) {
-        return false;
-    }
-    let matched = match pattern {
+fn glob_plain(pattern: &[u8], text: &[u8]) -> bool {
+    match pattern {
         [] => text.is_empty(),
-        [b'*', b'*', b'/', rest @ ..] => glob_in(rest, text, failed) || text.iter().enumerate().any(|(i, &c)| c == b'/' && glob_in(rest, &text[i + 1..], failed)),
-        [b'*', b'*', rest @ ..] => (0..=text.len()).any(|i| glob_in(rest, &text[i..], failed)),
-        [b'*', rest @ ..] => (0..=text.len()).take_while(|&i| i == 0 || text[i - 1] != b'/').any(|i| glob_in(rest, &text[i..], failed)),
-        [b'?', rest @ ..] => text.first().is_some_and(|&c| c != b'/') && glob_in(rest, &text[1..], failed),
+        [b'*', b'*', b'/', rest @ ..] => glob_plain(rest, text) || text.iter().enumerate().any(|(i, &c)| c == b'/' && glob_plain(rest, &text[i + 1..])),
+        [b'*', b'*', rest @ ..] => (0..=text.len()).any(|i| glob_plain(rest, &text[i..])),
+        [b'*', rest @ ..] => (0..=text.len()).take_while(|&i| i == 0 || text[i - 1] != b'/').any(|i| glob_plain(rest, &text[i..])),
+        [b'?', rest @ ..] => text.first().is_some_and(|&c| c != b'/') && glob_plain(rest, &text[1..]),
         [b'[', rest @ ..] if rest.iter().skip(1).any(|&c| c == b']') => {
             let Some((&c, text)) = text.split_first() else { return false };
             let (negated, mut class) = match rest {
@@ -259,7 +316,7 @@ fn glob_in(pattern: &[u8], text: &[u8], failed: &mut HashSet<(usize, usize)>) ->
             let mut first = true;
             loop {
                 match class {
-                    [b']', after @ ..] if !first => return found != negated && c != b'/' && glob_in(after, text, failed),
+                    [b']', after @ ..] if !first => return found != negated && c != b'/' && glob_plain(after, text),
                     [low, b'-', high, after @ ..] if *high != b']' => {
                         found |= (*low..=*high).contains(&c);
                         class = after;
@@ -273,10 +330,55 @@ fn glob_in(pattern: &[u8], text: &[u8], failed: &mut HashSet<(usize, usize)>) ->
                 first = false;
             }
         }
+        [b'\\', literal, rest @ ..] | [literal, rest @ ..] => text.first() == Some(literal) && glob_plain(rest, &text[1..]),
+    }
+}
+
+/// `glob`, remembering which (pattern, text) suffixes failed: each pair is
+/// tried once, so `*a*a*a*b` against a long name is not exponential.
+fn glob_in(pattern: &[u8], text: &[u8], failed: &mut FailedMemo) -> bool {
+    if failed.contains(pattern.len(), text.len()) {
+        return false;
+    }
+    let matched = match pattern {
+        [] => text.is_empty(),
+        [b'*', b'*', b'/', rest @ ..] => glob_in(rest, text, failed) || text.iter().enumerate().any(|(i, &c)| c == b'/' && glob_in(rest, &text[i + 1..], failed)),
+        [b'*', b'*', rest @ ..] => (0..=text.len()).any(|i| glob_in(rest, &text[i..], failed)),
+        [b'*', rest @ ..] => (0..=text.len()).take_while(|&i| i == 0 || text[i - 1] != b'/').any(|i| glob_in(rest, &text[i..], failed)),
+        [b'?', rest @ ..] => text.first().is_some_and(|&c| c != b'/') && glob_in(rest, &text[1..], failed),
+        [b'[', rest @ ..] if rest.iter().skip(1).any(|&c| c == b']') => {
+            if let Some((&c, rest_text)) = text.split_first() {
+                let (negated, mut class) = match rest {
+                    [b'!' | b'^', class @ ..] => (true, class),
+                    class => (false, class),
+                };
+                let mut found = false;
+                let mut first = true;
+                loop {
+                    match class {
+                        [b']', after @ ..] if !first => {
+                            break found != negated && c != b'/' && glob_in(after, rest_text, failed);
+                        }
+                        [low, b'-', high, after @ ..] if *high != b']' => {
+                            found |= (*low..=*high).contains(&c);
+                            class = after;
+                        }
+                        [one, after @ ..] => {
+                            found |= *one == c;
+                            class = after;
+                        }
+                        [] => break false,
+                    }
+                    first = false;
+                }
+            } else {
+                false
+            }
+        }
         [b'\\', literal, rest @ ..] | [literal, rest @ ..] => text.first() == Some(literal) && glob_in(rest, &text[1..], failed),
     };
     if !matched {
-        failed.insert(key);
+        failed.insert(pattern.len(), text.len());
     }
     matched
 }
@@ -1255,6 +1357,7 @@ mod tests {
         let start = std::time::Instant::now();
         let name = "a".repeat(64);
         assert!(!glob(b"*a*a*a*a*a*a*a*a*b", name.as_bytes()));
+        assert!(!glob(b"*[a]*[a]*[a]*[a]*[a]*[a]*[a]*[a]*b", name.as_bytes()));
         assert!(!glob(b"**a**a**a**a**a**a**b", format!("{name}/{name}/{name}").as_bytes()));
         assert!(glob(b"*a*a*a*a*a*a*a*a*", name.as_bytes()));
         assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
