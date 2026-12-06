@@ -3796,6 +3796,18 @@ mod tests {
     }
 
     #[test]
+    fn assembly_the_system_assembler_rejects_falls_back_to_llvm() {
+        let stderr = "{\"$message_type\":\"diagnostic\",\"message\":\"forge failed to compile foo.abc-cgu.0: the system assembler failed on its assembly (foo.abc-cgu.0.rcgu.asm.s):\\nfoo.s:3:5: error: unknown token in expression\\n\"}\n\
+            error: could not compile `foo` (lib) due to 1 previous error\n";
+        let f = Fixture::new("assembler-failure");
+        let cmd = f.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
+        let marker = llvm_only_marker(&f.ctx, &inv);
+        note_backend_failure(&f.ctx, &inv, &marker, Some(101), stderr.as_bytes());
+        assert!(marker_reason(&marker).starts_with("forge failed to compile foo.abc-cgu.0: the system assembler failed"));
+    }
+
+    #[test]
     fn the_first_panic_of_the_plugin_is_the_reason_of_a_fallback() {
         let stderr = "{\"$message_type\":\"diagnostic\",\"message\":\"unused\"}\n\
             \nthread '<unnamed>' (139184714) panicked at crates/forge-opt/src/lib.rs:390:13:\n\

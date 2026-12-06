@@ -1085,11 +1085,14 @@ fn assemble_text(
     let source = output_filenames.temp_path_ext_for_cgu("asm.s", name);
     std::fs::write(&source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
     let mut cmd = assembler_command(triple, target_cc(triple, |v| std::env::var_os(v)));
+    // Both errors start like a failure of Forge's own code generation, so
+    // `forge` gives the crate to LLVM, whose integrated assembler takes
+    // what the system one may not (#258).
     let out = run_object_tool(cmd.arg("-c"), &[&source], &object)
-        .map_err(|e| format!("cannot run the system assembler for {name}: {e}"))?;
+        .map_err(|e| format!("forge failed to compile {name}: cannot run the system assembler: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "the system assembler failed on the assembly of {name} ({}):\n{}",
+            "forge failed to compile {name}: the system assembler failed on its assembly ({}):\n{}",
             source.display(),
             String::from_utf8_lossy(&out.stderr)
         ));
