@@ -385,7 +385,7 @@ pub(crate) fn define_all_allocs(mcx: &mut ModuleCx<'_>) {
                 let decl = mcx.module.decls.data(id);
                 if crate::is_win64(&tcx.sess.target)
                     && !tcx.sess.opts.cg.linker_plugin_lto.enabled()
-                    && (tcx.crate_types().contains(&rustc_structures::CrateType::Rlib)
+                    && (tcx.crate_types().contains(&crate::CrateType::Rlib)
                         || tcx.sess.lto() == rustc_session::config::Lto::Thin)
                     && matches!(decl.linkage, Linkage::Export | Linkage::Weak | Linkage::Hidden)
                     && decl.kind != DataKind::ThreadLocal

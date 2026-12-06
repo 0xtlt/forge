@@ -26,8 +26,10 @@ use crate::{private_tmp, sha256, store};
 pub const DEFAULT_REPO: &str = "0xtlt/forge";
 /// The rolling pre-release tag.
 pub const NIGHTLY: &str = "nightly";
-/// The stable rustc toolchain Forge ships a prebuilt backend for.
-pub const STABLE_TOOLCHAIN: &str = "1.100.1";
+/// The primary stable rustc toolchain Forge ships a prebuilt backend for.
+pub const STABLE_TOOLCHAIN: &str = STABLE_TOOLCHAINS[0];
+/// All stable rustc toolchains Forge ships prebuilt backends for (primary first).
+pub const STABLE_TOOLCHAINS: &[&str] = &["1.100.1", "1.99.1"];
 /// The hosts a release archive is built for.
 pub const RELEASE_TARGETS: &[&str] = &["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"];
 const SUMS: &str = "SHA256SUMS.txt";
@@ -64,7 +66,7 @@ impl BuildInfo {
         extra.push(format!("{} channel", self.channel));
         s += &format!(" ({})", extra.join(", "));
         if let Some(tc) = &self.toolchain {
-            s += &format!("\ntoolchain {STABLE_TOOLCHAIN} (stable), {tc}");
+            s += &format!("\ntoolchain {} (stable), {tc}", STABLE_TOOLCHAINS.join(", "));
         }
         s += &format!("\nhost {}", crate::wrapper::HOST_TARGET);
         s
@@ -642,7 +644,9 @@ mod tests {
         let info = BuildInfo::current();
         assert!(info.version.starts_with('v') || info.version == NIGHTLY);
         assert!(info.toolchain.is_some());
-        assert!(info.describe().starts_with("forge "));
+        let desc = info.describe();
+        assert!(desc.starts_with("forge "));
+        assert!(desc.contains("1.100.1") && desc.contains("1.99.1"), "{desc}");
         assert_eq!(manifest_sha(r#"{"version":"nightly","git_sha":"abc123"}"#).as_deref(), Some("abc123"));
     }
 

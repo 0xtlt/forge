@@ -139,7 +139,7 @@ fn const_int_operand(func: &forge_ir::Function, v: Value) -> Option<i64> {
 /// `const ALIGN: SimdAlign` generic argument (`0 = Unaligned`, `1 = Element`,
 /// `2 = Vector`). Never sets `NOTRAP`: masked-off lanes may point anywhere.
 fn simd_align_flags<'tcx>(args: crate::intrinsics::GenericArgs<'tcx>, idx: usize) -> MemFlags {
-    #[cfg(not(forge_rustc_1_102))]
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
     use rustc_middle::ty::consts::ConstExt;
     if args.len() <= idx {
         return MemFlags::default();
