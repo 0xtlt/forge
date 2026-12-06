@@ -4,11 +4,15 @@
 //!
 //! * `.debug$S` starts with the object's `S_OBJNAME` and `S_COMPILE3`.
 //!   Each function is an `S_GPROC32_ID` (`S_LPROC32_ID` when local) with
-//!   its name, code range and `LF_FUNC_ID`, ended by `S_PROC_ID_END`.
-//! * A function in a COMDAT section has its records in a `.debug$S` of
-//!   its own, which the caller puts in the function's COMDAT (associative):
-//!   when the linker drops the function, its records go with it. The other
-//!   functions' records follow the header.
+//!   its name, code range and `LF_FUNC_ID`, ended by `S_PROC_ID_END`, and
+//!   has a line table: the line of each code offset, in blocks of one
+//!   file each. The file names (in a string table) and their entries in
+//!   the file checksum table, which the line tables refer to, end the
+//!   object's `.debug$S`.
+//! * A function in a COMDAT section has its records and its line table in
+//!   a `.debug$S` of its own, which the caller puts in the function's
+//!   COMDAT (associative): when the linker drops the function, they go
+//!   with it. The other functions' records follow the header.
 //! * `.debug$T` holds the type records the procedures name: one
 //!   `void ()` procedure type and an `LF_FUNC_ID` per name.
 
@@ -24,6 +28,10 @@ pub(crate) struct CvFunc<'a> {
     pub sym: SymbolId,
     pub size: u32,
     pub func: &'a DebugFunc,
+    /// `(code offset, packed location)` rows, by increasing offset (see
+    /// [`forge_ir::pack_loc`]); the function's own line covers the code
+    /// before the first row.
+    pub rows: &'a [(u32, u64)],
     /// External linkage (`S_GPROC32_ID`), else local (`S_LPROC32_ID`).
     pub global: bool,
     /// In a COMDAT: its records go to a `.debug$S` of its own.
@@ -32,6 +40,9 @@ pub(crate) struct CvFunc<'a> {
 
 const CV_SIGNATURE_C13: u32 = 4;
 const DEBUG_S_SYMBOLS: u32 = 0xf1;
+const DEBUG_S_LINES: u32 = 0xf2;
+const DEBUG_S_STRINGTABLE: u32 = 0xf3;
+const DEBUG_S_FILECHKSMS: u32 = 0xf4;
 
 const S_OBJNAME: u16 = 0x1101;
 const S_COMPILE3: u16 = 0x113c;
@@ -51,6 +62,9 @@ const LANGUAGE_RUST: u32 = 0x15;
 /// `CV_CFL_X64` and `CV_CFL_ARM64`.
 const MACHINE_X64: u16 = 0xd0;
 const MACHINE_ARM64: u16 = 0xf6;
+
+/// A file checksum entry without a checksum: name offset, size, kind.
+const FILE_ENTRY: u32 = 8;
 
 fn u16le(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_le_bytes());
@@ -90,55 +104,152 @@ fn type_record(out: &mut Vec<u8>, leaf: u16, body: &[u8]) {
     out.extend((0..pad).map(|k| 0xf0 + (pad - k) as u8));
 }
 
-/// The records of a symbol subsection, and where in them each function's
-/// address goes: `(offset of its SECREL / SECTION pair, symbol)`.
-#[derive(Default)]
-struct Symbols {
+/// The contents of a `.debug$S` section, and where in it a function's
+/// address goes: `(offset of a SECREL / SECTION pair, symbol)`.
+struct DebugS {
     data: Vec<u8>,
     relocs: Vec<(usize, SymbolId)>,
 }
 
-impl Symbols {
-    fn proc(&mut self, f: &CvFunc<'_>, type_index: u32) {
-        let mut body = Vec::with_capacity(40 + f.func.name.len());
-        u32le(&mut body, 0); // parent
-        u32le(&mut body, 0); // end (the linker sets it)
-        u32le(&mut body, 0); // next
-        u32le(&mut body, f.size);
-        u32le(&mut body, 0); // debug start
-        u32le(&mut body, 0); // debug end
-        u32le(&mut body, type_index);
-        let at = 4 + body.len();
-        u32le(&mut body, 0); // offset (SECREL)
-        u16le(&mut body, 0); // section (SECTION)
-        body.push(0); // flags
-        cstr(&mut body, &f.func.name);
-        self.relocs.push((self.data.len() + at, f.sym));
-        symbol(&mut self.data, if f.global { S_GPROC32_ID } else { S_LPROC32_ID }, &body);
-        symbol(&mut self.data, S_PROC_ID_END, &[]);
+impl DebugS {
+    fn new() -> DebugS {
+        DebugS { data: CV_SIGNATURE_C13.to_le_bytes().to_vec(), relocs: Vec::new() }
+    }
+
+    /// Appends a subsection of `kind` with `body`, whose address pairs are
+    /// at `relocs` (offsets into `body`).
+    fn subsection(&mut self, kind: u32, body: &[u8], relocs: &[(usize, SymbolId)]) {
+        u32le(&mut self.data, kind);
+        u32le(&mut self.data, body.len() as u32);
+        let base = self.data.len();
+        self.data.extend_from_slice(body);
+        self.data.resize(self.data.len().next_multiple_of(4), 0);
+        self.relocs.extend(relocs.iter().map(|&(at, sym)| (base + at, sym)));
+    }
+
+    /// Writes it to `sec`, with its relocations.
+    fn write(self, obj: &mut Object<'_>, sec: SectionId, amd64: bool) -> Result<(), ObjectError> {
+        obj.append_section_data(sec, &self.data, 4);
+        let (secrel, section) = if amd64 {
+            (pe::IMAGE_REL_AMD64_SECREL, pe::IMAGE_REL_AMD64_SECTION)
+        } else {
+            (pe::IMAGE_REL_ARM64_SECREL, pe::IMAGE_REL_ARM64_SECTION)
+        };
+        for (at, symbol) in self.relocs {
+            for (offset, typ) in [(at, secrel), (at + 4, section)] {
+                let flags = RelocationFlags::Coff { typ };
+                obj.add_relocation(sec, Relocation { offset: offset as u64, symbol, addend: 0, flags })
+                    .map_err(|e| ObjectError(e.to_string()))?;
+            }
+        }
+        Ok(())
     }
 }
 
-/// Appends a symbol subsection with `syms` to the `.debug$S` `sec` (whose
-/// data so far is `buf`), and its relocations.
-fn subsection(buf: &mut Vec<u8>, syms: Symbols, amd64: bool, sec: SectionId, relocs: &mut Vec<(SectionId, u64, SymbolId, u16)>) {
-    if syms.data.is_empty() {
-        return;
+/// Appends `f`'s procedure records to the symbol records `syms`, and its
+/// address pair to `relocs`.
+fn proc(syms: &mut Vec<u8>, relocs: &mut Vec<(usize, SymbolId)>, f: &CvFunc<'_>, type_index: u32) {
+    let mut body = Vec::with_capacity(40 + f.func.name.len());
+    u32le(&mut body, 0); // parent
+    u32le(&mut body, 0); // end (the linker sets it)
+    u32le(&mut body, 0); // next
+    u32le(&mut body, f.size);
+    u32le(&mut body, 0); // debug start
+    u32le(&mut body, 0); // debug end
+    u32le(&mut body, type_index);
+    relocs.push((syms.len() + 4 + body.len(), f.sym));
+    u32le(&mut body, 0); // offset (SECREL)
+    u16le(&mut body, 0); // section (SECTION)
+    body.push(0); // flags
+    cstr(&mut body, &f.func.name);
+    symbol(syms, if f.global { S_GPROC32_ID } else { S_LPROC32_ID }, &body);
+    symbol(syms, S_PROC_ID_END, &[]);
+}
+
+/// The line table of a function of `size` bytes with the location
+/// `rows` (empty: none): its lines by code offset, in one
+/// block per run of a file. Like the DWARF line table, it starts with the
+/// function's own line; a row without a line, or in none of `files`,
+/// continues the line before it. Of rows at the same offset the last one
+/// counts, and a row with the line before it adds nothing.
+fn lines(func: &DebugFunc, locs: &[(u32, u64)], size: u32, files: u32) -> Vec<u8> {
+    let head = forge_ir::pack_loc(func.file, func.line, 0);
+    let mut rows: Vec<(u32, u32, u32)> = Vec::new();
+    for (off, loc) in std::iter::once((0, head)).chain(locs.iter().copied()) {
+        let (file, line, _) = forge_ir::unpack_loc(loc);
+        if line == 0 || file >= files || off >= size {
+            continue;
+        }
+        if rows.last().is_some_and(|r| r.0 == off) {
+            rows.pop();
+        }
+        if rows.last().is_none_or(|r| (r.1, r.2) != (file, line)) {
+            rows.push((off, file, line));
+        }
     }
-    u32le(buf, DEBUG_S_SYMBOLS);
-    u32le(buf, syms.data.len() as u32);
-    let base = buf.len();
-    buf.extend_from_slice(&syms.data);
-    buf.resize(buf.len().next_multiple_of(4), 0);
-    let (secrel, section) = if amd64 {
-        (pe::IMAGE_REL_AMD64_SECREL, pe::IMAGE_REL_AMD64_SECTION)
-    } else {
-        (pe::IMAGE_REL_ARM64_SECREL, pe::IMAGE_REL_ARM64_SECTION)
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(12 + 12 * 2 + rows.len() * 8);
+    u32le(&mut out, 0); // offset (SECREL)
+    u16le(&mut out, 0); // section (SECTION)
+    u16le(&mut out, 0); // flags: no columns
+    u32le(&mut out, size);
+    for block in rows.chunk_by(|a, b| a.1 == b.1) {
+        u32le(&mut out, block[0].1 * FILE_ENTRY);
+        u32le(&mut out, block.len() as u32);
+        u32le(&mut out, 12 + 8 * block.len() as u32);
+        for &(off, _, line) in block {
+            u32le(&mut out, off);
+            // The line, no end delta, not a statement (as LLVM marks Rust's).
+            u32le(&mut out, line.min(0xff_ffff));
+        }
+    }
+    out
+}
+
+/// Appends the subsections of `f` (its procedure and line table) to `s`.
+fn function(s: &mut DebugS, f: &CvFunc<'_>, type_index: u32, files: u32) {
+    let (mut syms, mut relocs) = (Vec::new(), Vec::new());
+    proc(&mut syms, &mut relocs, f, type_index);
+    s.subsection(DEBUG_S_SYMBOLS, &syms, &relocs);
+    let lines = lines(f.func, f.rows, f.size, files);
+    if !lines.is_empty() {
+        s.subsection(DEBUG_S_LINES, &lines, &[(0, f.sym)]);
+    }
+}
+
+/// A file's name as the PDB has it, as LLVM writes it: joined to
+/// `dir` when relative; with backslashes, and without `.` and `..`
+/// components, when a Windows path.
+fn full_path(dir: &str, name: &str) -> String {
+    let windows_abs = |p: &str| p.starts_with(['\\', '/']) || p.as_bytes().get(1) == Some(&b':');
+    if name.starts_with('/') || (dir.starts_with('/') && !windows_abs(name)) {
+        // A Unix path, as it is.
+        return if name.starts_with('/') || dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
+    }
+    let path = if windows_abs(name) || dir.is_empty() { name.to_string() } else { format!("{dir}\\{name}") };
+    let path = path.replace('/', "\\");
+    // Keep a leading `\\` (a network path).
+    let (lead, rest) = match path.strip_prefix("\\\\") {
+        Some(rest) => ("\\\\", rest),
+        None => ("", &path[..]),
     };
-    for (at, sym) in syms.relocs {
-        relocs.push((sec, (base + at) as u64, sym, secrel));
-        relocs.push((sec, (base + at + 4) as u64, sym, section));
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('\\') {
+        match part {
+            "." => {}
+            "" if !parts.is_empty() => {}
+            ".." if parts.last().is_some_and(|p| !p.is_empty() && *p != "..") => {
+                // Nothing is above the root.
+                if !parts.last().unwrap().ends_with(':') {
+                    parts.pop();
+                }
+            }
+            _ => parts.push(part),
+        }
     }
+    format!("{lead}{}", parts.join("\\"))
 }
 
 /// Writes the CodeView sections of `funcs` (in function order). Returns,
@@ -171,15 +282,14 @@ pub(crate) fn emit(obj: &mut Object<'_>, dbg: &DebugInfo, funcs: &[CvFunc<'_>], 
         }));
     }
 
-    let mut relocs = Vec::new();
+    let files = dbg.files.len() as u32;
     let main = obj.add_section(Vec::new(), b".debug$S".to_vec(), SectionKind::Debug);
-    let mut buf = Vec::new();
-    u32le(&mut buf, CV_SIGNATURE_C13);
-    let mut head = Symbols::default();
+    let mut head = DebugS::new();
+    let mut syms = Vec::new();
     let mut objname = Vec::new();
     u32le(&mut objname, 0); // signature
     cstr(&mut objname, "");
-    symbol(&mut head.data, S_OBJNAME, &objname);
+    symbol(&mut syms, S_OBJNAME, &objname);
     let mut compile = Vec::new();
     u32le(&mut compile, LANGUAGE_RUST);
     u16le(&mut compile, if amd64 { MACHINE_X64 } else { MACHINE_ARM64 });
@@ -187,7 +297,8 @@ pub(crate) fn emit(obj: &mut Object<'_>, dbg: &DebugInfo, funcs: &[CvFunc<'_>], 
         u16le(&mut compile, 0); // front and back end versions
     }
     cstr(&mut compile, &dbg.producer);
-    symbol(&mut head.data, S_COMPILE3, &compile);
+    symbol(&mut syms, S_COMPILE3, &compile);
+    head.subsection(DEBUG_S_SYMBOLS, &syms, &[]);
 
     let mut own = Vec::with_capacity(funcs.len());
     for (f, &type_index) in funcs.iter().zip(&type_of) {
@@ -195,25 +306,79 @@ pub(crate) fn emit(obj: &mut Object<'_>, dbg: &DebugInfo, funcs: &[CvFunc<'_>], 
             let sec = obj.add_section(Vec::new(), b".debug$S".to_vec(), SectionKind::Debug);
             // A COMDAT's sections each need a symbol.
             obj.section_symbol(sec);
-            let mut syms = Symbols::default();
-            syms.proc(f, type_index);
-            let mut data = Vec::new();
-            u32le(&mut data, CV_SIGNATURE_C13);
-            subsection(&mut data, syms, amd64, sec, &mut relocs);
-            obj.append_section_data(sec, &data, 4);
+            let mut s = DebugS::new();
+            function(&mut s, f, type_index, files);
+            s.write(obj, sec, amd64)?;
             own.push(Some(sec));
         } else {
-            head.proc(f, type_index);
+            function(&mut head, f, type_index, files);
             own.push(None);
         }
     }
-    subsection(&mut buf, head, amd64, main, &mut relocs);
-    obj.append_section_data(main, &buf, 4);
+
+    // The files, in order: a line table names file `k` by the offset of
+    // its checksum entry, `k * FILE_ENTRY`.
+    let mut strings = vec![0];
+    let mut checksums = Vec::with_capacity(dbg.files.len() * FILE_ENTRY as usize);
+    for name in &dbg.files {
+        u32le(&mut checksums, strings.len() as u32);
+        checksums.extend_from_slice(&[0, 0]); // no checksum
+        u16le(&mut checksums, 0); // padding
+        cstr(&mut strings, &full_path(&dbg.comp_dir, name));
+    }
+    head.subsection(DEBUG_S_STRINGTABLE, &strings, &[]);
+    head.subsection(DEBUG_S_FILECHKSMS, &checksums, &[]);
+    head.write(obj, main, amd64)?;
     let tsec = obj.add_section(Vec::new(), b".debug$T".to_vec(), SectionKind::Debug);
     obj.append_section_data(tsec, &types, 4);
-    for (sec, offset, symbol, typ) in relocs {
-        obj.add_relocation(sec, Relocation { offset, symbol, addend: 0, flags: RelocationFlags::Coff { typ } })
-            .map_err(|e| ObjectError(e.to_string()))?;
-    }
     Ok(own)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_names_are_full_windows_paths() {
+        let dir = r"D:\work\app";
+        assert_eq!(full_path(dir, r"src\main.rs"), r"D:\work\app\src\main.rs");
+        assert_eq!(full_path(dir, "src/lib/../main.rs"), r"D:\work\app\src\main.rs");
+        assert_eq!(full_path(dir, r".\src\.\main.rs"), r"D:\work\app\src\main.rs");
+        assert_eq!(full_path(dir, r"C:\rust\library\core\src\fmt\mod.rs"), r"C:\rust\library\core\src\fmt\mod.rs");
+        assert_eq!(full_path(dir, "C:/rust//core/src/hint.rs"), r"C:\rust\core\src\hint.rs");
+        assert_eq!(full_path(dir, r"\\server\share\x.rs"), r"\\server\share\x.rs");
+        assert_eq!(full_path("", r"src\main.rs"), r"src\main.rs");
+        assert_eq!(full_path(r"C:\", r"..\x.rs"), r"C:\x.rs");
+        // Unix paths (a remapped prefix) are kept.
+        assert_eq!(full_path("/rustc/abc", "library/core/src/lib.rs"), "/rustc/abc/library/core/src/lib.rs");
+        assert_eq!(full_path(dir, "/rustc/abc/library/core/src/lib.rs"), "/rustc/abc/library/core/src/lib.rs");
+    }
+
+    #[test]
+    fn line_tables_keep_the_last_row_of_an_offset() {
+        use forge_ir::pack_loc;
+        let func = DebugFunc { func: forge_ir::FuncId::new(0), name: "f".into(), linkage_name: String::new(), file: 0, line: 10 };
+        let rows = [
+            (0, pack_loc(0, 11, 5)), // replaces the function's own line
+            (4, pack_loc(0, 11, 9)), // the same line
+            (6, pack_loc(0, 0, 0)),  // no line
+            (8, pack_loc(1, 3, 1)),  // another file
+            (8, pack_loc(1, 4, 1)),  // the same offset
+            (12, pack_loc(9, 7, 1)), // no such file
+            (14, pack_loc(0, 12, 1)),
+            (40, pack_loc(0, 13, 1)), // past the end
+        ];
+        let t = lines(&func, &rows, 20, 2);
+        let words: Vec<u32> = t.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        assert_eq!(
+            words,
+            [
+                0, 0, 20, // offset, section and flags, size
+                0, 1, 20, 0, 11, // file 0: offset 0, line 11
+                8, 1, 20, 8, 4, // file 1: offset 8, line 4
+                0, 1, 20, 14, 12, // file 0: offset 14, line 12
+            ]
+        );
+        assert!(lines(&DebugFunc { line: 0, ..func }, &[], 20, 2).is_empty());
+    }
 }
