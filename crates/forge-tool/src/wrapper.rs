@@ -644,7 +644,9 @@ impl Workspace {
 
     /// Does this output or text still hold the path of the checkout?
     fn leaks_into(&self, data: &[u8]) -> bool {
-        self.spellings().any(|(root, _)| contains(data, root.as_bytes()))
+        self.spellings().any(|(root, _)| {
+            contains(data, root.as_bytes()) || (cfg!(windows) && root.contains('\\') && contains(data, root.replace('\\', r"\\").as_bytes()))
+        })
     }
 
     fn remap_args(&self) -> impl Iterator<Item = String> {
@@ -812,16 +814,26 @@ impl Paths {
         // Last: the target directory is usually below the workspace.
         if let Some(ws) = &self.workspace {
             let escape = |root| if make_input { replace_if_present(root, " ", r"\ ") } else { Cow::Borrowed(root) };
+            let json_marker = |marker| if marker == "$FORGE{WORKSPACE}" { "$FORGE{WORKSPACE_JSON}" } else { "$FORGE{WORKSPACE_REAL_JSON}" };
             if expand {
                 // The checkout that stored the text may have had two
                 // spellings of the root where this one has one.
                 for (root, marker) in [(&ws.spelled, "$FORGE{WORKSPACE}"), (&ws.real, "$FORGE{WORKSPACE_REAL}")] {
+                    if cfg!(windows)
+                        && root.contains('\\')
+                        && let Cow::Owned(replaced) = replace_if_present(&result, json_marker(marker), &root.replace('\\', r"\\"))
+                    {
+                        result = Cow::Owned(replaced);
+                    }
                     if let Cow::Owned(replaced) = replace_if_present(&result, marker, &escape(root)) {
                         result = Cow::Owned(replaced);
                     }
                 }
             } else {
                 for (root, marker) in ws.spellings() {
+                    if cfg!(windows) && kind == Text::Message && root.contains('\\') {
+                        result = replace_path_in(result, &root.replace('\\', r"\\"), json_marker(marker), kind);
+                    }
                     result = replace_path_in(result, &escape(root), marker, kind);
                 }
             }
@@ -5116,6 +5128,121 @@ mod tests {
         let cached = String::from_utf8(store.read_replay(&m.depinfo.unwrap().1).unwrap()).unwrap();
         assert!(!cached.contains("/forge-out-dir/foo"), "{cached}");
         assert!(cached.contains("$FORGE{BUILD_OUT}/gen.rs"), "{cached}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_json_diagnostics_relocate_across_checkouts() {
+        let ws = Workspace {
+            real: r"C:\work\real_a".into(),
+            spelled: r"C:\work\link_a".into(),
+            manifest_dir: r"C:\work\link_a".into(),
+        };
+        assert!(ws.leaks_into(br#"{"file_name":"C:\\work\\link_a\\sub\\mod.rs"}"#));
+        assert!(ws.leaks_into(br#"{"file_name":"C:\\work\\real_a\\sub\\mod.rs"}"#));
+        assert!(!ws.leaks_into(br#"{"file_name":"C:\\work\\other\\sub\\mod.rs"}"#));
+
+        let paths_a = Paths {
+            target_dir: r"C:\work\link_a\target".into(),
+            out_dir: r"C:\work\link_a\target\release\deps".into(),
+            build_out: None,
+            workspace: Some(ws),
+        };
+        let paths_b = Paths {
+            target_dir: r"C:\work\repo_b\target".into(),
+            out_dir: r"C:\work\repo_b\target\release\deps".into(),
+            build_out: None,
+            workspace: Some(Workspace {
+                real: r"C:\work\repo_b".into(),
+                spelled: r"C:\work\repo_b".into(),
+                manifest_dir: r"C:\work\repo_b".into(),
+            }),
+        };
+        let msg_a = r#"{"file_name":"C:\\work\\link_a\\sub\\mod.rs","other":"C:\\work\\real_a\\sub\\other.rs"}"#;
+        let templated = paths_a.to_template(msg_a).unwrap();
+        assert!(!templated.contains("link_a") && !templated.contains("real_a"), "{templated}");
+        assert_eq!(
+            paths_b.expand_template(&templated).unwrap(),
+            r#"{"file_name":"C:\\work\\repo_b\\sub\\mod.rs","other":"C:\\work\\repo_b\\sub\\other.rs"}"#
+        );
+
+        let mut a = Fixture::new("win-json-a");
+        let mut b = Fixture::new("win-json-b");
+        b.ctx.store_root = a.ctx.store_root.clone();
+        let root_a = a.dir.join("repo_a");
+        let root_b = b.dir.join("repo_b");
+        for root in [&root_a, &root_b] {
+            fs::create_dir_all(root.join("sub")).unwrap();
+            fs::write(root.join("sub/mod.rs"), "pub fn m() {}\n").unwrap();
+            fs::create_dir_all(root.join("target/release/deps")).unwrap();
+        }
+        let make_paths = |root: &Path| {
+            let s = root.to_str().unwrap().to_owned();
+            Paths {
+                target_dir: format!(r"{s}\target"),
+                out_dir: format!(r"{s}\target\release\deps"),
+                build_out: None,
+                workspace: Some(Workspace { real: s.clone(), spelled: s.clone(), manifest_dir: s }),
+            }
+        };
+        a.paths = make_paths(&root_a);
+        b.paths = make_paths(&root_b);
+        let cmd_for = |p: &Paths| {
+            format!(
+                "--crate-name foo src/lib.rs --crate-type lib --emit=dep-info,metadata,link -C metadata=abc -C extra-filename=-abc --error-format=json --out-dir {}",
+                p.out_dir
+            )
+        };
+        let (cmd_a, cmd_b) = (cmd_for(&a.paths), cmd_for(&b.paths));
+        let (inv_a, inv_b) = (parse_invocation(&cmd_a).unwrap(), parse_invocation(&cmd_b).unwrap());
+        let k1 = "b".repeat(64);
+        let rkey = rendered_key(&k1, &inv_a);
+        assert_eq!(rkey, rendered_key(&k1, &inv_b));
+
+        let rustc = a.dir.join("rustc.cmd");
+        let out_a = &a.paths.out_dir;
+        let script = format!(
+            "@echo off\r\necho ok>\"{out_a}\\libfoo-abc.rlib\"\r\n(\r\necho libfoo-abc.rlib: /forge-workspace\\sub\\mod.rs\r\necho.\r\necho /forge-workspace\\sub\\mod.rs:\r\n)>\"{out_a}\\foo-abc.d\"\r\necho {{\"$message_type\":\"diagnostic\",\"message\":\"unused\",\"spans\":[{{\"file_name\":\"/forge-workspace\\\\sub\\\\mod.rs\"}}],\"rendered\":\" --> /forge-workspace\\\\sub\\\\mod.rs:1:1\\n\"}} 1>&2\r\n"
+        );
+        fs::write(&rustc, script).unwrap();
+        let store = Store::new(&a.ctx.store_root);
+        let unit_a = Unit {
+            llvm_only_marker: None,
+            uses_forge: false,
+            ctx: &a.ctx,
+            inv: &inv_a,
+            paths: &a.paths,
+            store: &store,
+            k1: k1.clone(),
+            complete: true,
+            sdkroot: None,
+            clippy: false,
+        };
+        assert_eq!(unit_a.compile(&[rustc.to_str().unwrap().into()], &[], &[], None), 0);
+
+        let (manifest_path, manifest) = store.manifests(&rkey).next().expect("stored manifest");
+        let stored_stderr = String::from_utf8(store.read_replay(&manifest.stderr).unwrap()).unwrap();
+        assert!(!stored_stderr.contains("repo_a"), "{stored_stderr}");
+        assert!(stored_stderr.contains("$FORGE{WORKSPACE_JSON}"), "{stored_stderr}");
+
+        let unit_b = Unit {
+            llvm_only_marker: None,
+            uses_forge: false,
+            ctx: &b.ctx,
+            inv: &inv_b,
+            paths: &b.paths,
+            store: &store,
+            k1,
+            complete: true,
+            sdkroot: None,
+            clippy: false,
+        };
+        unit_b.restore(&rkey, &manifest_path, &manifest).unwrap();
+        let restored = b.paths.expand_template(&stored_stderr).unwrap();
+        let esc_b = root_b.to_str().unwrap().replace('\\', r"\\");
+        assert!(!restored.contains("repo_a"), "{restored}");
+        assert!(restored.contains(&format!(r#""file_name":"{esc_b}\\sub\\mod.rs""#)), "{restored}");
+        assert!(restored.contains(&format!(r" --> {esc_b}\\sub\\mod.rs:1:1")), "{restored}");
     }
 
     #[test]
