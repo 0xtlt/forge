@@ -764,9 +764,16 @@ enum AddrAtom {
     Val(Value),
 }
 
-/// Exact constant byte difference `(addr_a + off_a) - (addr_s + off_s)` modulo
+/// Constant byte difference `(addr_a + off_a) - (addr_s + off_s)` modulo
 /// pointer width (signed), if both addresses reduce to the same linear
 /// combination of base/index terms.
+///
+/// When `header_entry` is provided, remaining loop-header parameters are
+/// substituted with their entry values, so the returned difference holds at
+/// iteration 0. Callers may treat that as invariant across all iterations only
+/// when both accesses advance by the exact same per-iteration byte stride
+/// (guaranteed in `analyze`, where every classified access has unit element
+/// stride `±w/8` and `rev.contains(&s) == rev.contains(&a)`).
 fn const_addr_diff(
     f: &Function,
     addr_s: Value,
@@ -1254,8 +1261,13 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
             if rev.contains(&s) == rev.contains(&a)
                 && let Some(diff) = const_addr_diff(f, sa.0, sa.1, aa.0, aa.1, entry_args.as_deref().map(|a| (h, a)))
             {
+                // Soundness invariant: every classified access in `accesses`
+                // has unit element stride (`+w/8` if not in `rev`, `-w/8` if
+                // in `rev`). Because `rev.contains(&s) == rev.contains(&a)`,
+                // an iteration-0 byte difference `diff` stays constant across
+                // every iteration of the loop.
                 if diff == 0 {
-                    // Same address in the same iteration: no cross-lane overlap.
+                    // Same address in every iteration: no cross-lane overlap.
                     continue;
                 }
                 if diff.unsigned_abs() < min_len {
@@ -2853,5 +2865,97 @@ block3:
         assert!(changed);
         let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
         assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Icmp { cc: IntCC::Ule, .. })), "{f}");
+    }
+
+    #[test]
+    fn header_entry_pointer_ivs_diff0_overlap_and_gap_refine_scalar() {
+        let drive = r#"
+func @drive(i64, i64) export {
+block0(disp: i64, n: i64):
+  m = symbol_addr @mem
+  b = iadd m, disp
+  call @kernel(b, n)
+  return
+}
+"#;
+        let make = |q_init: &str, q_step: i64, load_addr: &str, preamble: &str| {
+            format!(
+                r#"
+data @mem local data align 16 zero 1024
+func @kernel(i64, i64) local {{
+block0(base: i64, n: i64):
+  zero = iconst.i64 0
+  {preamble}
+  jump block1(zero, base, {q_init})
+block1(i: i64, p: i64, q: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  three = iconst.i64 3
+  off = ishl i, three
+  {load_addr}
+  x = load.i64 pa
+  one = iconst.i64 1
+  y = iadd x, one
+  store y, p
+  next = iadd i, one
+  eight = iconst.i64 8
+  qs = iconst.i64 {q_step}
+  pn = iadd p, eight
+  qn = iadd q, qs
+  jump block1(next, pn, qn)
+block3:
+  return
+}}
+{drive}"#
+            )
+        };
+        let check = |src: &str, disps: &[i64], ns: &[i64]| -> (bool, usize) {
+            let (orig, opt, changed) = vectorize_kernel(src);
+            let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+            let ule = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Icmp { cc: IntCC::Ule, .. })).count();
+            let driver = orig.decls.func_by_name("drive").unwrap();
+            for &d in disps {
+                for &n in ns {
+                    let args = [Val::i64(d), Val::i64(n)];
+                    let before = run_outcome(&orig, driver, &args, 100_000);
+                    assert!(before.result.is_ok(), "{args:?}: {:?}", before.result);
+                    let after = run_outcome(&opt, driver, &args, 100_000);
+                    check_refines(&before, &after).unwrap_or_else(|e| panic!("{args:?}: {e}\n{f}"));
+                }
+            }
+            (changed, ule)
+        };
+
+        // Two pointer IVs with identical entry address (`pa = q - 8*i` with q step 16 -> stride +8):
+        // exercises header-entry substitution, skips overlap check, and refines scalar execution.
+        let (changed, ule) = check(&make("base", 16, "pa = isub q, off", ""), &[0, 8, 64], &[0, 1, 3, 4, 5, 8, 9, 16, 33]);
+        assert!(changed && ule == 0, "expected vectorized without overlap guard, got changed={changed} ule={ule}");
+
+        // Entry difference +8 or -8: statically overlapping (< 16*uf) -> kept scalar.
+        let (changed, _) = check(
+            &make("b8", 16, "pa = isub q, off", "eightc = iconst.i64 8\n  b8 = iadd base, eightc"),
+            &[0, 64],
+            &[0, 1, 4, 8, 16, 33],
+        );
+        assert!(!changed, "entry diff +8 must stay scalar");
+        let (changed, _) = check(
+            &make("bm8", 16, "pa = isub q, off", "eightc = iconst.i64 8\n  bm8 = isub base, eightc"),
+            &[64],
+            &[0, 1, 4, 8, 16, 33],
+        );
+        assert!(!changed, "entry diff -8 must stay scalar");
+
+        // Entry difference +32 (>= 16*uf): keeps runtime overlap check and refines scalar.
+        let (changed, ule) = check(
+            &make("b32", 16, "pa = isub q, off", "c32 = iconst.i64 32\n  b32 = iadd base, c32"),
+            &[0, 64],
+            &[0, 1, 4, 8, 16, 33],
+        );
+        assert!(changed && ule >= 2, "entry diff +32 must keep runtime overlap guard");
+
+        // Reversed load (`q` steps -8) with same start as forward store: must keep runtime check.
+        let (changed, ule) = check(&make("base", -8, "pa = iadd q, zero", ""), &[256], &[0, 1, 4, 8, 16, 31]);
+        assert!(!changed || ule >= 2, "reversed load vs forward store must never skip overlap guard");
     }
 }
