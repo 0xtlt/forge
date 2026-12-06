@@ -201,6 +201,9 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
                 }
             }
         }
+        if dd.used {
+            out.push_str(" used");
+        }
         if let Some(s) = &dd.section {
             out.push_str(" section ");
             write_bytes(out, s.as_bytes());

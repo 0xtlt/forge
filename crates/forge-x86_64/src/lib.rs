@@ -54,6 +54,15 @@
 ///   shifts using the low 64 bits of the count (no arithmetic qword form).
 /// * `__forge_x86_prefetch(i64, i32, i32, i32) -> ()`: non-faulting cache
 ///   hint with LLVM's address, read/write intent, locality and cache type.
+/// * `__forge_x86_pclmulqdq_<imm>(v128, v128) -> v128`: carry-less multiply.
+/// * `__forge_x86_aes{enc,enclast,dec,declast}(v128, v128) -> v128`,
+///   `__forge_x86_aesimc(v128) -> v128`,
+///   `__forge_x86_aeskeygenassist_<imm>(v128) -> v128`: AES-NI instructions.
+/// * `__forge_x86_sha{1nexte,1msg1,1msg2,256msg1,256msg2}(v128, v128) -> v128`,
+///   `__forge_x86_sha1rnds4_<imm>(v128, v128) -> v128`,
+///   `__forge_x86_sha256rnds2(v128, v128, v128) -> v128`: SHA-NI instructions.
+/// * `__forge_x86_crc32_{8,16,32}(i32, i{8,16,32}) -> i32`,
+///   `__forge_x86_crc32_64(i64, i64) -> i64`: SSE4.2 CRC-32C accumulation.
 pub const X86_INTRINSIC_PREFIX: &str = "__forge_x86_";
 
 /// Calls to imports with this prefix are inline `asm!` blocks emitted in place ([`asm`]).

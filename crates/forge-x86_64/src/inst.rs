@@ -414,6 +414,19 @@ pub mod sse {
     pub const MOVMSKPS: SseOp = n(0x0F50);
     pub const MOVMSKPD: SseOp = p(0x0F50);
     pub const PMOVMSKB: SseOp = p(0x0FD7);
+    pub const AESIMC: SseOp = p(0x0F38DB);
+    pub const AESENC: SseOp = p(0x0F38DC);
+    pub const AESENCLAST: SseOp = p(0x0F38DD);
+    pub const AESDEC: SseOp = p(0x0F38DE);
+    pub const AESDECLAST: SseOp = p(0x0F38DF);
+    pub const AESKEYGENASSIST: SseOp = p(0x0F3ADF);
+    pub const SHA1NEXTE: SseOp = n(0x0F38C8);
+    pub const SHA1MSG1: SseOp = n(0x0F38C9);
+    pub const SHA1MSG2: SseOp = n(0x0F38CA);
+    pub const SHA256RNDS2: SseOp = n(0x0F38CB);
+    pub const SHA256MSG1: SseOp = n(0x0F38CC);
+    pub const SHA256MSG2: SseOp = n(0x0F38CD);
+    pub const SHA1RNDS4: SseOp = n(0x0F3ACC);
 }
 
 /// Atomic read-modify-write ops implemented with a `cmpxchg` loop.
@@ -515,6 +528,9 @@ pub enum MInst {
     /// rdx:rax = rax * rm
     Mul1 { signed: bool, sz: Sz, rm: Reg },
     Bit { op: BitOp, sz: Sz, rd: Reg, rn: Reg },
+    /// SSE4.2 CRC-32C: `rd = crc32(rn, rm)` with source width `sz`
+    /// (`B`/`W`/`L` use a 32-bit accumulator; `Q` uses 64-bit).
+    Crc32 { sz: Sz, rd: Reg, rn: Reg, rm: Reg },
 
     // ------------------------------------------------- SSE scalar / vector
     /// Scalar float register copy.
@@ -529,6 +545,9 @@ pub enum MInst {
     VAlu { op: SseOp, comm: bool, rd: Reg, rn: Reg, rm: Reg },
     /// Destructive SSE op with an immediate: rd = op(rn, rm, imm).
     VAluImm { op: SseOp, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
+    /// SHA-NI `sha256rnds2 rd, rm, <xmm0>`: `rd = sha256rnds2(rn, rm, xmm0)`
+    /// (`xmm0` is an implicit use).
+    Sha256Rnds2 { rd: Reg, rn: Reg, rm: Reg },
     /// rd = op(rn, [mem]) (the memory operand need not be aligned only for
     /// scalar ops; packed ops are used with 16-byte aligned memory).
     VAluMem { op: SseOp, rd: Reg, rn: Reg, mem: AMode },
@@ -609,6 +628,9 @@ pub enum MInst {
     /// `noreturn`: the call never returns (the normal edge is dead).
     Invoke { normal: u32, pad: u32, catch: bool, noreturn: bool },
     CondBr { cc: Cc, taken: u32, not_taken: u32 },
+    /// Three-way branch on unsigned compare flags: `eq` if equal, `lt` if
+    /// below, `gt` if above.
+    CmpBr3 { eq: u32, lt: u32, gt: u32 },
     /// Indirect jump through an inline table; `idx` is in range, zero
     /// extended, and dead afterwards (the instruction overwrites it).
     JumpTable { idx: Reg, start: u32, len: u32 },
@@ -665,10 +687,16 @@ impl MInst {
             | MInst::SymbolAddr { rd, .. }
             | MInst::TlsExec { rd, .. }
             | MInst::StackAddr { rd, .. } => v(rd, Def),
-            MInst::Alu { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } => {
+            MInst::Alu { rd, rn, rm, .. } | MInst::Crc32 { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
+            }
+            MInst::Sha256Rnds2 { rd, rn, rm } => {
+                v(rd, Def);
+                v(rn, Use);
+                v(rm, Use);
+                v(&mut rr(xmm(0)), Use)
             }
             MInst::AluImm { rd, rn, .. }
             | MInst::Un { rd, rn, .. }
@@ -773,7 +801,7 @@ impl MInst {
                 amode(mem, &mut v);
                 v(rs, Use)
             }
-            MInst::Mfence | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::Trap { .. } | MInst::CondBr { .. } => {}
+            MInst::Mfence | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::Trap { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } => {}
             MInst::Call { info, .. }
             | MInst::RawCall { info, .. }
             | MInst::Asm { info, .. }
@@ -842,6 +870,7 @@ impl MInst {
             MInst::Alu { .. }
                 | MInst::AluImm { .. }
                 | MInst::AluMem { .. }
+                | MInst::Crc32 { .. }
                 | MInst::Un { .. }
                 | MInst::Shift { .. }
                 | MInst::ShiftImm { .. }
@@ -850,6 +879,7 @@ impl MInst {
                 | MInst::FCmov { .. }
                 | MInst::VAlu { .. }
                 | MInst::VAluImm { .. }
+                | MInst::Sha256Rnds2 { .. }
                 | MInst::VAluMem { .. }
                 | MInst::VShiftImm { .. }
                 | MInst::VInsr { .. }
@@ -887,6 +917,7 @@ impl MInst {
                 | MInst::Cmov { .. }
                 | MInst::FCmov { .. }
                 | MInst::CondBr { .. }
+                | MInst::CmpBr3 { .. }
                 | MInst::Alu { op: AluOp::Adc | AluOp::Sbb, .. }
                 | MInst::AluImm { op: AluOp::Adc | AluOp::Sbb, .. }
         )
@@ -924,6 +955,8 @@ impl MInst {
                 | MInst::StackAddr { .. }
                 | MInst::GprToXmm { .. }
                 | MInst::XmmToGpr { .. }
+                | MInst::Crc32 { .. }
+                | MInst::Sha256Rnds2 { .. }
         )
     }
 }

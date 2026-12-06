@@ -1226,6 +1226,7 @@ fn outdated(o: &OutdatedOpts) -> Result<i32, String> {
     }
     let names: Vec<String> = names.into_iter().filter(|n| !local.contains(n.as_str())).collect();
     if !o.offline
+        && !crate::front::offline_mode()
         && let Err(e) = fetch_index(&names)
     {
         eprintln!("forge outdated: warning: {e}; using the cached index");

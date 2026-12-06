@@ -722,6 +722,9 @@ pub enum MInst {
     /// `noreturn`: the call never returns (the normal edge is dead).
     Invoke { normal: u32, pad: u32, catch: bool, noreturn: bool },
     CondBr { kind: CondBrKind, taken: u32, not_taken: u32 },
+    /// Three-way branch on unsigned compare flags: `eq` if equal, `lt` if
+    /// lower (`lo`), `gt` if higher (`hi`).
+    CmpBr3 { eq: u32, lt: u32, gt: u32 },
     /// Indirect jump through an inline table; `idx` must be in range and
     /// zero-extended to 64 bits. Targets are `jt_targets[start..start+len]`.
     JumpTable { idx: Reg, sz: Size, start: u32, len: u32 },
@@ -923,7 +926,7 @@ impl MInst {
                 v(rt, Use);
                 v(rn, Use)
             }
-            MInst::Fence { .. } | MInst::CompilerBarrier | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::Trap { .. } => {}
+            MInst::Fence { .. } | MInst::CompilerBarrier | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::Trap { .. } | MInst::CmpBr3 { .. } => {}
             MInst::SymbolAddr { rd, .. } | MInst::StackAddr { rd, .. } => v(rd, Def),
             MInst::TlsAddr { info, .. } | MInst::Call { info, .. } | MInst::Ret { info } | MInst::TailCall { info, .. } => {
                 let ci = infos[*info as usize];
@@ -1141,7 +1144,7 @@ impl MInst {
                 v(rt, Use);
                 v(rn, Use)
             }
-            MInst::Fence { .. } | MInst::CompilerBarrier | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::Trap { .. } => {}
+            MInst::Fence { .. } | MInst::CompilerBarrier | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::Trap { .. } | MInst::CmpBr3 { .. } => {}
             MInst::SymbolAddr { rd, .. } | MInst::StackAddr { rd, .. } => v(rd, Def),
             MInst::TlsAddr { info, .. } | MInst::Call { info, .. } | MInst::Ret { info } | MInst::TailCall { info, .. } => {
                 let ci = infos[info as usize];

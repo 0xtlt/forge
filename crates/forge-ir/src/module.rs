@@ -317,6 +317,9 @@ pub struct DataDecl {
     #[serde(with = "serde_bytes")]
     pub bytes: Vec<u8>,
     pub relocs: Vec<DataReloc>,
+    /// Keep this definition even when no IR reference reaches it (`#[used]`).
+    #[serde(skip)]
+    pub used: bool,
     /// Object section from `#[link_section]`, in the target's own syntax.
     #[serde(skip)]
     pub section: Option<String>,
@@ -326,7 +329,7 @@ impl DataDecl {
     /// Does something outside the IR use this object (an exported symbol, a
     /// loader table, a section a linker or runtime walks)?
     pub fn is_root(&self) -> bool {
-        self.linkage != Linkage::Local || self.kind.is_macho_initializer() || self.section.is_some()
+        self.linkage != Linkage::Local || self.used || self.kind.is_macho_initializer() || self.section.is_some()
     }
 }
 
@@ -511,6 +514,7 @@ impl ModuleDecls {
             align: 1,
             bytes: Vec::new(),
             relocs: Vec::new(),
+            used: false,
             section: None,
         });
         self.data_names.insert_unique_with_hash(hash, id.0);
@@ -941,8 +945,9 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         out.decls.rename_data(e, n);
                         out.decls.push_data_unique_hash(d, hash)
                     } else {
+                        let ed = &mut out.decls.datas[e.index()];
+                        ed.used |= d.used;
                         if d.linkage.supersedes(el) {
-                            let ed = &mut out.decls.datas[e.index()];
                             ed.linkage = d.linkage;
                             ed.kind = d.kind;
                             ed.section = d.section.take();

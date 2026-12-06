@@ -1112,7 +1112,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let early_clean = if inlined || !body.pre_opt {
             // An indirect call may become a direct one in there (the
             // closure behind a `&mut dyn FnMut` of a callee inlined above).
-            let watch = level >= OptLevel::O2 && body.layout_insts().any(|(_, i)| matches!(body.inst(i), InstData::CallIndirect { .. }));
+            let watch = level >= OptLevel::O1 && body.layout_insts().any(|(_, i)| matches!(body.inst(i), InstData::CallIndirect { .. }));
             let before: SmallVec<[FuncId; 8]> = if watch { direct_callees(&body).collect() } else { SmallVec::new() };
             let clean = run_early(&mut body, fid, &cx, info.size, early_cache.as_ref());
             if watch {
@@ -1498,7 +1498,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     // Callees no larger than their call (see `tiny_callees`): every call
     // of one that is left takes its body now, whatever kept the first
     // round from it.
-    let tiny = if level >= OptLevel::O2 { tiny_callees(m) } else { Vec::new() };
+    let tiny = if level >= OptLevel::O1 { tiny_callees(m) } else { Vec::new() };
     let any_tiny = tiny.iter().any(|t| t.is_some());
     let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || {
         let attrs: Vec<_> = (0..nf).map(|i| {
@@ -1653,7 +1653,7 @@ fn tiny_callees(m: &Module) -> Vec<Option<Function>> {
 /// Inlines every call of a [`tiny_callees`] body in `f`. Returns whether
 /// `f` changed.
 fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Option<Function>]) -> bool {
-    inline_calls_of(f, decls, TINY_DEPTH, false, false, &|g, _| if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()) } else { None })
+    inline_calls_of(f, decls, TINY_DEPTH, false, false, None, &|g, _| if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()) } else { None })
 }
 
 /// Largest callee [`inline_late_calls`] takes. These calls are found after
@@ -1692,8 +1692,19 @@ const LATE_CLEANUP: &[&str] = &["cfg_simplify", "sroa", "instcombine", "cse", "d
 /// outside cold blocks, from a copy taken before any body changes, and the
 /// functions that took one are cleaned up (`LATE_CLEANUP`).
 fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>)], level: OptLevel, attrs: &(dyn Fn(FuncId) -> Option<crate::fnattr::AttrView<'a>> + Sync)) {
-    // By callee: its body, and whether only its calls in a loop take it.
-    let mut bodies: FxHashMap<FuncId, (Function, bool)> = FxHashMap::default();
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum LateScope {
+        Never,
+        LoopOnly,
+        Any,
+    }
+    struct LateBody {
+        body: Function,
+        o1: LateScope,
+        o2: LateScope,
+    }
+    // By callee: its body and per-level eligibility (`o1` vs `o2+`).
+    let mut bodies: FxHashMap<FuncId, LateBody> = FxHashMap::default();
     for &g in lates.iter().flat_map(|(_, gs)| gs.iter()) {
         if bodies.contains_key(&g) {
             continue;
@@ -1718,12 +1729,40 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
         // (The bodies that cost what their call does are left to
         // `inline_tiny`, which needs no cleanup after them.)
         let call = 2 + b.block_params(b.entry_block().unwrap()).len() / 2;
-        if d.inline == InlineHint::Always || (cost > call + TINY_SLACK && cost <= hint * LATE_THRESHOLD) {
-            bodies.insert(g, (b.clone(), false));
+        let pred_path = if cost > call + TINY_SLACK { predicate_path_cost(b) } else { None };
+
+        let o2 = if d.inline == InlineHint::Always || (cost > call + TINY_SLACK && cost <= hint * LATE_THRESHOLD) {
+            LateScope::Any
         } else if cost > call + TINY_SLACK
             && (cost <= hint * LATE_LOOP_THRESHOLD
-                || (cost <= 8 * LATE_LOOP_THRESHOLD && predicate_path_cost(b).is_some_and(|path| path <= hint * LATE_LOOP_THRESHOLD))) {
-            bodies.insert(g, (b.clone(), true));
+                || (cost <= 8 * LATE_LOOP_THRESHOLD && pred_path.is_some_and(|path| path <= hint * LATE_LOOP_THRESHOLD)))
+        {
+            LateScope::LoopOnly
+        } else {
+            LateScope::Never
+        };
+
+        // Match first-round O1 limits (without double-multiplying O1_HINT_THRESHOLD by `hint`).
+        let o1_base = if d.inline == InlineHint::Hint {
+            O1_HINT_THRESHOLD
+        } else if direct_callees(b).next().is_none() && b.slots.is_empty() && !crate::util::may_have_loops(b) {
+            O1_LEAF_THRESHOLD
+        } else {
+            O1_THRESHOLD
+        };
+        let o1_loop = o1_base + o1_base / 4;
+        let o1 = if d.inline == InlineHint::Always || (cost > call + TINY_SLACK && cost <= o1_base) {
+            LateScope::Any
+        } else if cost > call + TINY_SLACK
+            && (cost <= o1_loop || (cost <= 8 * o1_loop && pred_path.is_some_and(|path| path <= o1_loop)))
+        {
+            LateScope::LoopOnly
+        } else {
+            LateScope::Never
+        };
+
+        if o1 != LateScope::Never || o2 != LateScope::Never {
+            bodies.insert(g, LateBody { body: b.clone(), o1, o2 });
         }
     }
     if bodies.is_empty() {
@@ -1738,14 +1777,36 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
         .filter_map(|(i, b)| {
             let (fid, f) = (FuncId::new(i), b.as_mut()?);
             let gs = *by_caller.get(&fid)?;
-            let any = direct_callees(f).any(|g| g != fid && gs.contains(&g) && bodies.contains_key(&g));
+            let lv = crate::capped(level, f);
+            let any = direct_callees(f).any(|g| {
+                g != fid
+                    && gs.contains(&g)
+                    && bodies.get(&g).is_some_and(|lb| {
+                        let scope = if lv == OptLevel::O1 { lb.o1 } else { lb.o2 };
+                        scope != LateScope::Never
+                    })
+            });
             any.then_some((fid, gs, f))
         })
         .collect();
     let one = |(fid, gs, f): (FuncId, &[FuncId], &mut Function)| {
-        let body_of = |g: FuncId, looped: bool| if g != fid && gs.contains(&g) { bodies.get(&g).filter(|(_, loop_only)| looped || !loop_only).map(|(b, _)| b) } else { None };
-        if inline_calls_of(f, decls, 0, true, true, &body_of) {
-            let lv = crate::capped(level, f);
+        let lv = crate::capped(level, f);
+        let body_of = |g: FuncId, looped: bool| {
+            if g != fid && gs.contains(&g) {
+                bodies.get(&g).and_then(|lb| {
+                    let scope = if lv == OptLevel::O1 { lb.o1 } else { lb.o2 };
+                    match scope {
+                        LateScope::Any => Some(&lb.body),
+                        LateScope::LoopOnly if looped => Some(&lb.body),
+                        _ => None,
+                    }
+                })
+            } else {
+                None
+            }
+        };
+        let max_caller_size = (lv == OptLevel::O1).then_some(O1_MAX_CALLER_SIZE);
+        if inline_calls_of(f, decls, 0, true, true, max_caller_size, &body_of) {
             run_passes(LATE_CLEANUP, f, &PassCtx { decls, level: lv, attrs: attrs(fid) });
         }
     };
@@ -1768,10 +1829,19 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
 /// Inlines every call in `f` of a function `body_of` gives a body for (and,
 /// up to `max_depth` levels, such calls in the inlined bodies), except in
 /// cold blocks when `skip_cold`. Returns whether `f` changed.
-fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, skip_cold: bool, loops: bool, body_of: &dyn Fn(FuncId, bool) -> Option<&'a Function>) -> bool {
+fn inline_calls_of<'a>(
+    f: &mut Function,
+    decls: &ModuleDecls,
+    max_depth: u8,
+    skip_cold: bool,
+    loops: bool,
+    max_caller_size: Option<usize>,
+    body_of: &dyn Fn(FuncId, bool) -> Option<&'a Function>,
+) -> bool {
     if !direct_callees(f).any(|g| body_of(g, loops).is_some()) {
         return false;
     }
+    let mut caller_size = max_caller_size.map(|_| inline_cost(f)).unwrap_or(0);
     // Which blocks are in a loop of `f`, when the caller asks (`loops`).
     let mut in_loop: Vec<bool> = if loops && crate::util::may_have_loops(f) {
         let ana = crate::util::analyses_loops(f);
@@ -1783,6 +1853,9 @@ fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, ski
     let mut work: Vec<(Block, u8)> = f.layout.iter().rev().map(|&b| (b, 0)).collect();
     let mut count = 0usize;
     while let Some((b, depth)) = work.pop() {
+        if max_caller_size.is_some_and(|limit| caller_size >= limit) {
+            break;
+        }
         if skip_cold && is_cold_block(f, b, decls) {
             continue;
         }
@@ -1794,7 +1867,11 @@ fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, ski
             _ => None,
         });
         let Some((pos, call, body)) = pick else { continue };
+        let body_cost = if max_caller_size.is_some() { inline_cost(body) } else { 0 };
         let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, None, Some(decls));
+        if max_caller_size.is_some() {
+            caller_size = caller_size.saturating_add(body_cost);
+        }
         if !in_loop.is_empty() {
             // The body runs as often as its call did.
             in_loop.resize(f.blocks.len(), looped);
@@ -1879,13 +1956,13 @@ pub fn devirtualize(f: &mut Function, decls: &ModuleDecls) {
 /// to `O2_THRESHOLD` only, the O2 threshold: what an inlined body saves
 /// there is that much less often, what it costs in size is the same.
 const RARE_SHIFT: u32 = 3;
-/// At O1, unhinted callees inline only when tiny (about the cost of a call).
-const O1_THRESHOLD: usize = 8;
+/// At O1, unhinted callees inline only when very small.
+const O1_THRESHOLD: usize = 16;
 /// At O1, unhinted acyclic zero-slot leaf helpers (comparators, small slice
 /// steps) inline up to this budget without causing transitive inlining.
 const O1_LEAF_THRESHOLD: usize = 28;
-/// At O1, `#[inline]` callees with loops or several non-cold calls stay tightly capped.
-const O1_HINT_THRESHOLD: usize = 32;
+/// At O1, `#[inline]` callees with loops or several non-cold calls stay capped.
+const O1_HINT_THRESHOLD: usize = 55;
 /// At O1, acyclic `#[inline]` leaf and single-call helpers (e.g. `core`/`alloc`
 /// iterator steps, UTF-8 encoders/decoders, `String::push`, `Vec::push`,
 /// `char::is_whitespace`, `precondition_check`) inline up to this hot-cost
@@ -2331,7 +2408,7 @@ fn should_inline(
     }
     if single_site {
         threshold = threshold.max(match level {
-            OptLevel::O1 => 40,
+            OptLevel::O1 => 250,
             _ => 1000,
         });
     }
@@ -6328,7 +6405,7 @@ block6(r: i64):
         let cold_body = chain("c", "x", "y", 16);
         let single_call_hint = chain("s", "x", "y", 28);
         let small_leaf = chain("q", "x", "y", 10); // cost ~21 <= O1_LEAF_THRESHOLD
-        let loop_leaf = chain("q", "acc", "i", 20); // cost ~44 > O1_HINT_THRESHOLD (32), <= O1_HINT_LEAF_THRESHOLD (95)
+        let loop_leaf = chain("q", "acc", "i", 30); // cost ~64 > O1_HINT_THRESHOLD (55), <= O1_HINT_LEAF_THRESHOLD (95)
         let heavy_plain = chain("h", "x", "y", 40); // cost ~81 > O1_THRESHOLD
         let slow_branch = chain("w", "x", "mode", 60);
         let src = format!(
@@ -6378,7 +6455,7 @@ block0(x: i64, n: i64):
   one = iconst.i64 1
   jump block1(x, n)
 block1(acc: i64, i: i64):
-{loop_leaf}  a2 = iadd acc, q20
+{loop_leaf}  a2 = iadd acc, q30
   i2 = isub i, one
   brif i2, block1(a2, i2), block2
 block2:

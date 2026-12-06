@@ -373,8 +373,8 @@ impl State<'_> {
                     Some(if b < 0 { 0 } else { b as u128 })
                 }
                 (Some(_), true, false) => None,
-                // x < y for some y in the same domain: x <= max - 1.
-                (None, fs, s) if strict && fs == s => Some(max - 1),
+                // x < y for some y within x's width: x <= max - 1.
+                (None, fs, s) if strict && fs == s && f.value_type(y).bits() <= ty.bits() => Some(max - 1),
                 (None, ..) => None,
             };
             if bound.is_some_and(|b| b.checked_add(k).is_some_and(|s| s <= max)) {
@@ -4187,6 +4187,73 @@ block3:
             let a = run_outcome(&orig, id, &[Val::i64(0), Val::i64(c)], 200);
             let b = run_outcome(&m, id, &[Val::i64(0), Val::i64(c)], 200);
             forge_interp::check_refines(&a, &b).unwrap_or_else(|e| panic!("c={c}: {e}\n{m}"));
+        }
+    }
+
+    #[test]
+    fn cross_width_upper_bound_does_not_prove_add_no_overflow() {
+        let wide_src = r#"
+func @f(i32, i64) -> i8, i8 export {
+block0(x: i32, y: i64):
+  zero = iconst.i8 0
+  wx = uext.i64 x
+  c = icmp ult wx, y
+  brif c, block1, block2
+block1:
+  one = iconst.i32 1
+  sum, ov = uadd_overflow x, one
+  lt = icmp ult x, sum
+  return ov, lt
+block2:
+  return zero, zero
+}
+"#;
+        let orig = forge_ir::parse::parse_module(wide_src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        cse(f, &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        for (x, y) in [(u32::MAX, 1i64 << 32), (u32::MAX - 1, 1i64 << 32), (0, 0)] {
+            let args = [Val::new(Type::I32, x as u128), Val::i64(y)];
+            let a = run_outcome(&orig, id, &args, 200);
+            let b = run_outcome(&m, id, &args, 200);
+            forge_interp::check_refines(&a, &b).unwrap_or_else(|e| panic!("x={x}, y={y}: {e}\n{m}"));
+        }
+
+        let same_src = r#"
+func @f(i32, i32) -> i8, i8 export {
+block0(x: i32, y: i32):
+  zero = iconst.i8 0
+  c = icmp ult x, y
+  brif c, block1, block2
+block1:
+  one = iconst.i32 1
+  sum, ov = uadd_overflow x, one
+  lt = icmp ult x, sum
+  return ov, lt
+block2:
+  return zero, zero
+}
+"#;
+        let orig = forge_ir::parse::parse_module(same_src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        cse(f, &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        let term = f.terminator(f.layout[1]).unwrap();
+        let InstData::Return { args } = *f.inst(term) else { panic!("{f}") };
+        let folded: Vec<_> = f.list(args).iter().map(|&v| iconst_of(f, v).map(|(_, k)| k)).collect();
+        assert_eq!(folded, vec![Some(0), Some(1)], "{f}");
+        for (x, y) in [(0, 1), (u32::MAX - 1, u32::MAX), (u32::MAX, u32::MAX)] {
+            let args = [Val::new(Type::I32, x as u128), Val::new(Type::I32, y as u128)];
+            let a = run_outcome(&orig, id, &args, 200);
+            let b = run_outcome(&m, id, &args, 200);
+            forge_interp::check_refines(&a, &b).unwrap_or_else(|e| panic!("x={x}, y={y}: {e}\n{m}"));
         }
     }
 }
