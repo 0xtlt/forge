@@ -579,6 +579,9 @@ fn main() -> ExitCode {
         }
         Some("setup") => return child_exit_code(front::setup_cmd(&argv[1..])),
         Some("size" | "bloat") => return child_exit_code(size::cmd(&argv[1..])),
+        Some(tc) if tc.len() > 1 && tc.starts_with('+') && matches!(argv.get(1).map(String::as_str), Some("size" | "bloat")) => {
+            return child_exit_code(size::cmd_with_toolchain(Some(tc), &argv[2..]));
+        }
         Some("timings") => return child_exit_code(timings::cmd(&argv[1..])),
         Some(tc) if tc.len() > 1 && tc.starts_with('+') && argv.get(1).map(String::as_str) == Some("timings") => {
             let args: Vec<String> = std::iter::once(tc.to_string()).chain(argv[2..].iter().cloned()).collect();

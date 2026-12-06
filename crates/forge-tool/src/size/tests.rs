@@ -402,6 +402,13 @@ fn options() {
     assert_eq!(parse_opts(&a("")).unwrap().top, 20);
     assert!(parse_opts(&a("-n x")).is_err());
     assert!(parse_opts(&a("a b")).is_err());
+    let tc = parse_opts(&a("+nightly-2026-11-13 --release -p foo")).unwrap();
+    assert_eq!(tc.path, None);
+    assert_eq!(build_args(&tc), a("+nightly-2026-11-13 build --message-format=json-render-diagnostics --release -p=foo"));
+    let pre = parse_opts_with(Some("+nightly-2026-11-13"), &a("app --release")).unwrap();
+    assert_eq!(pre.path.as_deref(), Some("app"));
+    assert_eq!(build_args(&pre), a("+nightly-2026-11-13 build --message-format=json-render-diagnostics --release"));
+    assert_eq!(cmd_with_toolchain(Some("+nightly-2026-11-13"), &a("--help")), 0);
 }
 
 #[test]

@@ -440,6 +440,7 @@ pub fn render_diff(old: &Report, new: &Report, d: &Diff, view: &View) -> String 
 
 #[derive(Debug, Default, PartialEq)]
 struct Opts {
+    toolchain: Option<String>,
     path: Option<String>,
     release: bool,
     bin: Option<String>,
@@ -455,8 +456,8 @@ struct Opts {
     cargo: Vec<String>,
 }
 
-fn parse_opts(args: &[String]) -> Result<Opts, String> {
-    let mut o = Opts { top: 20, ..Opts::default() };
+fn parse_opts_with(toolchain: Option<&str>, args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts { toolchain: toolchain.map(str::to_string), top: 20, ..Opts::default() };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = |name: &str| -> Result<String, String> {
@@ -483,11 +484,25 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             }
             "--all-features" | "--no-default-features" | "--locked" | "--offline" | "--frozen" => o.cargo.push(a.clone()),
             _ if a.starts_with('-') => return Err(format!("unknown option {a}")),
+            _ if o.toolchain.is_none()
+                && o.path.is_none()
+                && o.cargo.is_empty()
+                && a.len() > 1
+                && a.starts_with('+')
+                && !Path::new(a).exists() =>
+            {
+                o.toolchain = Some(a.clone());
+            }
             _ if o.path.is_none() => o.path = Some(a.clone()),
             _ => return Err(format!("unexpected argument {a}")),
         }
     }
     Ok(o)
+}
+
+#[cfg(test)]
+fn parse_opts(args: &[String]) -> Result<Opts, String> {
+    parse_opts_with(None, args)
 }
 
 /// A report of the binary at `path`.
@@ -528,9 +543,14 @@ fn built_executables(messages: &str) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// Builds the project with `forge build` and returns its executable.
-fn build(o: &Opts) -> Result<PathBuf, i32> {
-    let mut args = vec!["build".to_string(), "--message-format=json-render-diagnostics".to_string()];
+/// Arguments passed to `forge build` for `o`.
+fn build_args(o: &Opts) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(tc) = &o.toolchain {
+        args.push(tc.clone());
+    }
+    args.push("build".into());
+    args.push("--message-format=json-render-diagnostics".into());
     if o.release {
         args.push("--release".into());
     }
@@ -541,7 +561,12 @@ fn build(o: &Opts) -> Result<PathBuf, i32> {
         args.push(format!("--target={t}"));
     }
     args.extend(o.cargo.iter().cloned());
-    let parsed = crate::front::parse_cargo_args(&args);
+    args
+}
+
+/// Builds the project with `forge build` and returns its executable.
+fn build(o: &Opts) -> Result<PathBuf, i32> {
+    let parsed = crate::front::parse_cargo_args(&build_args(o));
     let run = crate::front::run_cargo(&parsed, crate::front::Kind::Codegen, true);
     if run.code != 0 {
         return Err(run.code);
@@ -567,6 +592,10 @@ fn build(o: &Opts) -> Result<PathBuf, i32> {
 }
 
 pub fn cmd(args: &[String]) -> i32 {
+    cmd_with_toolchain(None, args)
+}
+
+pub fn cmd_with_toolchain(toolchain: Option<&str>, args: &[String]) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         eprintln!(
             "usage: forge size [PATH] [--release] [--bin NAME] [--target T] [--crates] [--sections]\n\
@@ -583,7 +612,7 @@ pub fn cmd(args: &[String]) -> i32 {
         );
         return 0;
     }
-    let o = match parse_opts(args) {
+    let o = match parse_opts_with(toolchain, args) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("forge size: {e} (see forge size --help)");
