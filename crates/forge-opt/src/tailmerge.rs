@@ -74,12 +74,20 @@ fn konst(f: &Function, v: Value) -> Option<InstData> {
 }
 
 /// `i` with its operands blanked out (`None`: never moved).
-fn shape(f: &Function, i: Inst) -> Option<InstData> {
+fn shape(f: &Function, decls: &ModuleDecls, i: Inst) -> Option<InstData> {
     let mut d = *f.inst(i);
     let z = Value::new(0);
     let blank = |l: ValueList| ValueList { start: 0, len: l.len };
     match &mut d {
-        InstData::Call { args, .. } => *args = blank(*args),
+        InstData::Call { callee, args } => {
+            // Inline `asm!` calls can depend on their `[rip]` position and
+            // require literal `symbol_addr` operands for `sym` relocations
+            // rather than block parameters.
+            if crate::util::is_inline_asm_call(decls, *callee) {
+                return None;
+            }
+            *args = blank(*args);
+        }
         InstData::CallIndirect { callee, args, .. } => {
             *callee = z;
             *args = blank(*args);
@@ -273,7 +281,7 @@ fn same_operand_types(f: &Function, x: Inst, y: Inst) -> bool {
 
 /// Matched non-constant instructions of `a` and `b` from the end (index 0:
 /// the terminators), compared by shape only (invokes by [`invoke_end`]).
-fn walk(f: &Function, a: Block, b: Block, ext: &[bool], out: &mut SmallVec<[(Inst, Inst); 16]>) {
+fn walk(f: &Function, decls: &ModuleDecls, a: Block, b: Block, ext: &[bool], out: &mut SmallVec<[(Inst, Inst); 16]>) {
     out.clear();
     let (ia, ib) = (f.block_insts(a), f.block_insts(b));
     let (mut pa, mut pb) = (ia.len(), ib.len());
@@ -297,8 +305,8 @@ fn walk(f: &Function, a: Block, b: Block, ext: &[bool], out: &mut SmallVec<[(Ins
             (InstData::Invoke { .. }, InstData::Invoke { .. }) => invoke_end(f, x) == invoke_end(f, y) && pad_local(f, x, ext) && pad_local(f, y, ext),
             (InstData::Switch { table: a, .. }, InstData::Switch { table: b, .. }) => same_switch(f, a, b),
             _ => {
-                let s = shape(f, x);
-                s.is_some() && s == shape(f, y)
+                let s = shape(f, decls, x);
+                s.is_some() && s == shape(f, decls, y)
             }
         };
         if !same {
@@ -385,8 +393,8 @@ fn classify_with_params(
             }
             if src == Src::Param {
                 tup.clear();
-                for m in 0..n_members {
-                    tup.push(all_ops[m][k][s]);
+                for ops in &all_ops[..n_members] {
+                    tup.push(ops[k][s]);
                 }
                 if !tuples.contains(&tup) {
                     if tuples.len() >= MAX_PARAMS {
@@ -1027,12 +1035,9 @@ fn canonical_store_addr(f: &Function, addr: Value, offset: i32) -> (StoreBase, i
             // With 32-bit pointers, the sum and the access offset both wrap
             // modulo 2^32 (see `disjoint`): the constant is a signed `i32`.
             InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if f.value_type(cur) == f.ptr_ty() => {
-                let step = if let Some(k) = crate::util::iconst_sext(f, b) {
-                    Some((a, k))
-                } else if let Some(k) = crate::util::iconst_sext(f, a) {
-                    Some((b, k))
-                } else {
-                    None
+                let step = match crate::util::iconst_sext(f, b) {
+                    Some(k) => Some((a, k)),
+                    None => crate::util::iconst_sext(f, a).map(|k| (b, k)),
                 };
                 if let Some((other, k)) = step
                     && let Some(sum) = off.checked_add(k)
@@ -1635,7 +1640,7 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
             _ => continue,
         };
         let Some(prev) = f.block_insts(b).iter().rev().skip(1).copied().find(|&i| !is_konst(f.inst(i))) else { continue };
-        let Some(prev) = shape(f, prev) else {
+        let Some(prev) = shape(f, decls, prev) else {
             continue;
         };
         let key = (end, prev);
@@ -1793,7 +1798,7 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
             let mut lens: Vec<(usize, Block, Vec<Inst>)> = Vec::new();
             let mut lead_tail: Vec<Inst> = Vec::new();
             for &b in avail.iter().take(MAX_CANDS) {
-                walk(f, leader, b, ext, &mut pair);
+                walk(f, decls, leader, b, ext, &mut pair);
                 if pair.len() >= 2 {
                     if pair.len() > lead_tail.len() {
                         lead_tail = pair.iter().map(|p| p.0).collect();
@@ -2955,5 +2960,59 @@ block5(res: i64):
         for tag in [0, 1, 2] {
             check_run(&orig, &opt, id, &[tag, 11, 29]);
         }
+    }
+
+    #[test]
+    fn inline_asm_calls_are_never_tail_merged() {
+        // Two branches calling the same `__forge_x86_asm_` template with distinct
+        // `symbol_addr` operands must not merge (turning the `sym` operand into a
+        // block parameter breaks x86-64 inline asm lowering).
+        let src_sym = r#"
+data @a local rodata align 8 = "\01\00\00\00\00\00\00\00"
+data @b local rodata align 8 = "\02\00\00\00\00\00\00\00"
+decl @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(ptr) -> i64 import nounwind
+func @f(i64) -> i64 export {
+block0(cond: i64):
+  zero = iconst.i64 0
+  cmp = icmp ne cond, zero
+  brif cmp, block1, block2
+block1:
+  sa = symbol_addr @a
+  r1 = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(sa)
+  return r1
+block2:
+  sb = symbol_addr @b
+  r2 = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(sb)
+  return r2
+}
+"#;
+        let (_, opt, id, changed) = merge(src_sym);
+        assert!(!changed, "{opt}");
+        let f = opt.body(id).unwrap();
+        let calls = f.layout_insts().filter(|&(_, i)| f.inst(i).is_call()).count();
+        assert_eq!(calls, 2, "{opt}");
+
+        // Identical zero-arg `[rip]` templates in separate branches must also stay
+        // distinct so each site observes its own code address.
+        let src_rip = r#"
+decl @__forge_x86_asm_488d0500000000_oq0() -> i64 import nounwind
+func @f(i64) -> i64 export {
+block0(cond: i64):
+  zero = iconst.i64 0
+  cmp = icmp ne cond, zero
+  brif cmp, block1, block2
+block1:
+  r1 = call @__forge_x86_asm_488d0500000000_oq0()
+  return r1
+block2:
+  r2 = call @__forge_x86_asm_488d0500000000_oq0()
+  return r2
+}
+"#;
+        let (_, opt, id, changed) = merge(src_rip);
+        assert!(!changed, "{opt}");
+        let f = opt.body(id).unwrap();
+        let calls = f.layout_insts().filter(|&(_, i)| f.inst(i).is_call()).count();
+        assert_eq!(calls, 2, "{opt}");
     }
 }

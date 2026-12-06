@@ -403,7 +403,7 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
     {
         return None;
     }
-    let store = Store::new(&root);
+    let store = Store::new(&root).without_exdev_note();
     for key in [&key.shared, &key.exact] {
         if let Some(stderr) = restore(&store, key, &output) {
             log("cc-hit", &c.source, started);

@@ -11,7 +11,7 @@ pub fn compile(ir: &str) -> Vec<u32> {
     let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
     let cf = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap();
     assert!(cf.relocs.is_empty(), "the code must run as it is: {ir}");
-    cf.code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+    cf.code.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
 }
 
 /// `uxtb w, w` (`ubfm w, w, #0, #7`).

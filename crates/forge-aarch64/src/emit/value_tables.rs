@@ -28,6 +28,18 @@ impl Pool {
         for (at, _) in &mut self.refs { *at = shift(*at); }
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.refs.is_empty()
+    }
+
+    pub(super) fn align(&self) -> u32 {
+        self.align
+    }
+
+    pub(super) fn refs(&self) -> &[(u32, u32)] {
+        &self.refs
+    }
+
     fn push(&mut self, at: u32, values: Vec<u64>, width: usize) {
         let offset = self.offsets.entry((values, width)).or_insert_with_key(|(values, width)| {
             let width = *width;
@@ -532,7 +544,7 @@ pub(super) fn fold(ec: &mut EmitCtx, frameless: bool, use_pool: bool) -> u32 {
                     (enc_tbz(true, rt, marker.trailing_zeros() as u8, 0), FixKind::B14At)
                 };
                 if patch_branch(branch, i64::from(label) - i64::from(at)).is_none() { continue; }
-                jumps.push(Fixup { at, label, kind, src: NONE });
+                jumps.push(Fixup { at, label, kind, src: NONE, src_block: NONE });
                 words.push(branch);
                 words.push(enc_alu_rrr(AluOp::Orr, Size::X, plan.dest, 31, rt));
             }
@@ -544,7 +556,7 @@ pub(super) fn fold(ec: &mut EmitCtx, frameless: bool, use_pool: bool) -> u32 {
         let term_at = adr + words.len() as u32 * 4;
         words.extend(term);
         if let Exit::Join(label) = plan.exit && term.is_some() {
-            jumps.push(Fixup { at: term_at, label, kind: FixKind::B26At, src: NONE });
+            jumps.push(Fixup { at: term_at, label, kind: FixKind::B26At, src: NONE, src_block: NONE });
         }
         for (i, w) in words.iter().enumerate() {
             let at = adr as usize + 4 * i;
@@ -623,12 +635,12 @@ mod tests {
         words.resize(4 + width as usize, 0); // four table entries
         let mut fixups = Vec::new();
         for (i, label) in [2, 0, 3, 1].into_iter().enumerate() {
-            fixups.push(Fixup { at: 16 + i as u32 * width, label, kind, src: NONE });
+            fixups.push(Fixup { at: 16 + i as u32 * width, label, kind, src: NONE, src_block: NONE });
         }
         for (i, v) in [0, 255, 8, 128].into_iter().enumerate() {
             words.push(enc_movwide(2, if i % 2 == 0 { Size::W } else { Size::X }, 0, v, 0));
             if i != 3 {
-                fixups.push(Fixup { at: words.len() as u32 * 4, label: 4, kind: FixKind::B26, src: NONE });
+                fixups.push(Fixup { at: words.len() as u32 * 4, label: 4, kind: FixKind::B26, src: NONE, src_block: NONE });
                 words.push(enc_b(0));
             }
         }
@@ -743,7 +755,7 @@ mod tests {
         assert_eq!(ec.code.len(), 12); // ADR, LDRB, RET
         assert_eq!(ec.label_off, [8; 5]);
         let mut ec = four_cases();
-        ec.fixups.push(Fixup { at: 48, label: 24, kind: FixKind::B19At, src: NONE });
+        ec.fixups.push(Fixup { at: 48, label: 24, kind: FixKind::B19At, src: NONE, src_block: NONE });
         assert_eq!(fold(&mut ec, false, true), 0);
         let mut ec = four_cases();
         ec.relocs.push(Reloc { offset: 24, kind: RelocKind::Arm64Call26, target: RelocTarget::Func(forge_ir::FuncId(0)), addend: 0 });
@@ -800,8 +812,8 @@ mod tests {
             if let FixKind::Jt8 { base, .. } = &mut fx.kind { *base += 12; }
         }
         ec.label_off[2] = 4;
-        ec.fixups.push(Fixup { at: 0, label: 12, kind: FixKind::B26At, src: NONE });
-        ec.fixups.push(Fixup { at: 8, label: 4, kind: FixKind::B26, src: NONE });
+        ec.fixups.push(Fixup { at: 0, label: 12, kind: FixKind::B26At, src: NONE, src_block: NONE });
+        ec.fixups.push(Fixup { at: 8, label: 4, kind: FixKind::B26, src: NONE, src_block: NONE });
         assert!(fold(&mut ec, false, true) > 0);
         assert_eq!(ec.value_pool.bytes, [77, 0, 128, 255]);
         let entry = ec.fixups.iter().find(|f| f.at == 0).unwrap();
@@ -816,7 +828,7 @@ mod tests {
         ec.code.extend_from_slice(&RET.to_le_bytes()); // a different fallthrough
         ec.code.extend_from_slice(&RET.to_le_bytes()); // the common target
         ec.label_off[4] = 56;
-        ec.fixups.push(Fixup { at: 48, label: 4, kind: FixKind::B26, src: NONE });
+        ec.fixups.push(Fixup { at: 48, label: 4, kind: FixKind::B26, src: NONE, src_block: NONE });
         assert_eq!(fold(&mut ec, false, true), 9);
         let branch = *ec.fixups.last().unwrap();
         assert!(matches!(branch.kind, FixKind::B26At));
@@ -858,13 +870,13 @@ mod tests {
         ];
         words.resize(4 + table as usize / 4, 0);
         let mut fixups: Vec<_> = (0..n)
-            .map(|i| Fixup { at: 16 + i, label: i, kind: FixKind::Jt8 { base: 16, table: 0 }, src: NONE })
+            .map(|i| Fixup { at: 16 + i, label: i, kind: FixKind::Jt8 { base: 16, table: 0 }, src: NONE, src_block: NONE })
             .collect();
         let mut label_off = Vec::new();
         for &arm in arms {
             label_off.push(words.len() as u32 * 4);
             words.push(arm);
-            fixups.push(Fixup { at: words.len() as u32 * 4, label: n, kind: FixKind::B26, src: NONE });
+            fixups.push(Fixup { at: words.len() as u32 * 4, label: n, kind: FixKind::B26, src: NONE, src_block: NONE });
             words.push(enc_b(0));
         }
         label_off.push(words.len() as u32 * 4);

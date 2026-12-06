@@ -1679,6 +1679,25 @@ fn shifted_part(c: &Cx, h: Value, k: u32) -> Option<Value> {
     None
 }
 
+/// The bits of `1 / c` when `c` (bits of an `f32`/`f64`) is a power of two,
+/// either sign, and both it and its reciprocal are normal numbers.
+fn pow2_reciprocal(ty: Type, c: u128) -> Option<u128> {
+    let (mant_bits, exp_bits) = match ty {
+        Type::F32 => (23, 8),
+        Type::F64 => (52, 11),
+        _ => return None,
+    };
+    let exp_max = (1u128 << exp_bits) - 1;
+    let bias = exp_max >> 1;
+    let sign = c & (1 << (mant_bits + exp_bits));
+    let exp = (c >> mant_bits) & exp_max;
+    if c & ((1 << mant_bits) - 1) != 0 || exp == 0 || exp == exp_max {
+        return None;
+    }
+    let inv = (2 * bias).checked_sub(exp).filter(|&e| e != 0 && e < exp_max)?;
+    Some(sign | inv << mant_bits)
+}
+
 fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> Act {
     use BinaryOp::*;
     let ty = c.ty(a);
@@ -1706,6 +1725,15 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             if two.is_some() && ca == two {
                 return Act::Rewrite(InstData::Binary { op: Fadd, args: [b, b] });
             }
+        }
+        // x / 2^k is exactly x * 2^-k when both are normal: each is the one
+        // rounding of the same real number (NaN, inf and zero included).
+        if op == Fdiv
+            && let Some(c_bits) = cb
+            && let Some(r_bits) = pow2_reciprocal(ty, c_bits)
+            && let Some(r) = c.konst(ty, r_bits)
+        {
+            return Act::Rewrite(InstData::Binary { op: Fmul, args: [a, r] });
         }
         return Act::Keep;
     }
@@ -2393,10 +2421,11 @@ fn simplify_overflow(c: &mut Cx, op: OverflowOp, [a, b]: [Value; 2]) -> Act {
     if commutative && ca.is_some() {
         return Act::Rewrite(InstData::Overflow { op, args: [b, a] });
     }
-    if matches!(op, Usub | Ssub) && a == b {
-        if let (Some(value), Some(flag)) = (c.konst(ty, 0), c.konst(Type::I8, 0)) {
-            return Act::Replace2(value, flag);
-        }
+    if matches!(op, Usub | Ssub)
+        && a == b
+        && let (Some(value), Some(flag)) = (c.konst(ty, 0), c.konst(Type::I8, 0))
+    {
+        return Act::Replace2(value, flag);
     }
     if let Some(k) = cb {
         let keep = match op {
@@ -2825,11 +2854,18 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
                     return Act::Rewrite(InstData::Icmp { cc, args: [x, kv] });
                 }
             }
+            Some(InstData::Binary { op: BinaryOp::Isub, args: [x, y] }) if k == 0 => {
+                // `(x - y) == 0` <=> `x == y` unconditionally in modular arithmetic.
+                return Act::Rewrite(InstData::Icmp { cc, args: [x, y] });
+            }
             Some(InstData::Binary { op: BinaryOp::Bxor, args: [x, y] }) => {
                 if let Some(k1) = c.ic(y)
                     && let Some(kv) = c.konst(ty, k ^ k1)
                 {
                     return Act::Rewrite(InstData::Icmp { cc, args: [x, kv] });
+                }
+                if k == 0 {
+                    return Act::Rewrite(InstData::Icmp { cc, args: [x, y] });
                 }
             }
             // Niche-decoded discriminants: (c ? x : k2) == k with k2 != k
@@ -3645,6 +3681,35 @@ block0(x: i32):
     }
 
     #[test]
+    fn exact_power_of_two_divisions_become_multiplications() {
+        let f64s = [
+            0.0f64, -0.0, 1.0, -3.5, 0.1, 1e300, -1e-300, f64::MIN_POSITIVE, 5e-324, 2.2e-308, f64::MAX,
+            f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
+        ];
+        let divisors = [
+            (2.0f64, true), (4.0, true), (0.5, true), (-1024.0, true), (2f64.powi(1022), true), (2f64.powi(-1022), true),
+            (2f64.powi(1023), false), (3.0, false), (0.0, false), (f64::INFINITY, false), (f64::MIN_POSITIVE / 2.0, false),
+        ];
+        for (d, folds) in divisors {
+            let src = format!(
+                "func @f(f64) -> f64 export {{\nblock0(x: f64):\n  k = fconst.f64 {}\n  r = fdiv x, k\n  return r\n}}",
+                d.to_bits()
+            );
+            let ir = check(&src, f64s.map(|x| [Val::new(Type::F64, x.to_bits() as u128)]));
+            assert_eq!(!ir.contains("fdiv"), folds, "{d}\n{ir}");
+        }
+        let f32s = [0.0f32, -0.0, 1.0, 0.1, 3e38, 1e-45, f32::MIN_POSITIVE, f32::INFINITY, f32::NAN];
+        for (d, folds) in [(8.0f32, true), (-0.25, true), (2f32.powi(127), false), (2f32.powi(126), true), (6.0, false)] {
+            let src = format!(
+                "func @f(f32) -> f32 export {{\nblock0(x: f32):\n  k = fconst.f32 {}\n  r = fdiv x, k\n  return r\n}}",
+                d.to_bits()
+            );
+            let ir = check(&src, f32s.map(|x| [Val::new(Type::F32, x.to_bits() as u128)]));
+            assert_eq!(!ir.contains("fdiv"), folds, "{d}\n{ir}");
+        }
+    }
+
+    #[test]
     fn boolean_selects_require_boolean_operands() {
         for (a, b, op) in [("one", "y", "bor"), ("zero", "y", "band"), ("y", "zero", "band"), ("y", "one", "bor")] {
             for (cond, arm, folds) in [("c", "y", true), ("raw", "y", false), ("c", "other", false)] {
@@ -3915,5 +3980,49 @@ block0(v0: i32, v1: i32):
             .flat_map(|a| [0u128, 1, 2, 3, 255, 0x101].into_iter().map(move |b| vec![Val::new(Type::I32, a), Val::new(Type::I32, b)]))
             .collect();
         let _ = check_ord(src, &inputs);
+    }
+
+    #[test]
+    fn sub_and_xor_zero_and_ult_one_fold_unconditionally_but_ult_two_does_not() {
+        use forge_interp::{check_refines, run_outcome};
+        let vals = [0u128, 1, 2, 3, 127, 128, 254, 255];
+        for (op, cc, rhs, should_drop_op) in [
+            ("isub", "ult", 1u8, true),
+            ("isub", "ule", 0u8, true),
+            ("isub", "eq", 0u8, true),
+            ("isub", "ne", 0u8, true),
+            ("isub", "uge", 1u8, true),
+            ("isub", "ugt", 0u8, true),
+            ("bxor", "eq", 0u8, true),
+            ("bxor", "ne", 0u8, true),
+            // Negative soundness check: `(cap - len) < 2` wraps when `len > cap`
+            // (e.g. cap = 0, len = 255 -> 0 - 255 = 1 < 2), so `isub` must stay.
+            ("isub", "ult", 2u8, false),
+        ] {
+            let src = format!(r#"
+func @f(i8, i8) -> i8 export {{
+block0(cap: i8, len: i8):
+  diff = {op} cap, len
+  k = iconst.i8 {rhs}
+  r = icmp {cc} diff, k
+  return r
+}}
+"#);
+            let orig = parse_module(&src).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+            verify_module(&m).unwrap();
+            let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+            assert_eq!(!ir.contains(op), should_drop_op, "{op} {cc} {rhs}:\n{ir}");
+            for &a in &vals {
+                for &b in &vals {
+                    let args = [Val::new(Type::I8, a), Val::new(Type::I8, b)];
+                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                }
+            }
+        }
     }
 }

@@ -2,7 +2,7 @@
 
 `forge` takes Cargo's command line and runs the real Cargo. Workspaces, `-p`, features, profiles, build scripts, proc-macros and lockfiles behave exactly as they do with Cargo. `forge --help` prints the summary below. Most subcommands also accept `--help`.
 
-- [Cargo commands](#cargo-commands) · [Forge flags](#forge-flags) · [Power and CPU use](#power-and-cpu-use) · [Toolchain selection](#toolchain-selection)
+- [Cargo commands](#cargo-commands) · [Forge flags](#forge-flags) · [Power and CPU use](#power-and-cpu-use) · [Toolchain selection](#toolchain-selection) · [Offline and no-`rustup` environments](#offline-and-no-rustup-environments)
 - Built-in tools: [`watch`](#forge-watch) · [`test --fast`](#forge-test---fast) · [`size`](#forge-size--forge-bloat) · [`timings`](#forge-timings) · [`audit`](#forge-audit) · [`unused`](#forge-unused) · [`outdated`](#forge-outdated) · [`dist`](#forge-dist) · [`cross`](#forge-cross) · [`docker`](docker.md)
 - Store and setup: [`store`](#forge-store) · [`worktree seed`](#forge-worktree-seed) · [`du`](#forge-du) · [`install`](#forge-install) · [`setup`](#forge-setup) · [`doctor`](#forge-doctor) · [`self-update`](#forge-self-update)
 - [IR tools](#ir-tools): `compile`, `disasm`, `opt`, `bench`, `gen`
@@ -38,7 +38,7 @@ These flags are taken out of the command line before Cargo sees it.
 
 `forge` prints a one-line reason whenever it uses LLVM. The cases are:
 
-- `--llvm` was passed, the toolchain is not a nightly, the target is not supported, or the plugin is missing or was built for another rustc. An installation problem is reported as `forge: warning:` and points to `forge doctor`.
+- `--llvm` was passed, the target is not supported, or the plugin is missing or was built for another rustc. An installation problem is reported as `forge: warning:` and points to `forge doctor`.
 - Per crate: build scripts and proc-macros (these run inside the compiler), and any crate the backend cannot compile yet. The first attempt fails, `forge` records it in the store and retries that crate with LLVM. Later builds go straight to LLVM. Each such crate gets one `forge: warning:` line per build.
 - `wasm32` units without `-Cpanic=abort`.
 
@@ -48,24 +48,51 @@ These flags are taken out of the command line before Cargo sees it.
 
 | Mode | Cargo `-j` | `-Zthreads` | macOS QoS |
 |---|---|---|---|
-| `auto` (default), on AC power | cores − 4, at least 1 | 2 (1 for units LLVM compiles) | default |
+| `auto` (default), on AC power | cores − min(4, cores / 4) (all cores if ≤ 4) | 2 (1 for units LLVM compiles) | default |
 | `auto` on battery, or `eco` | half the performance cores, at least 1 | 1 | utility |
-| `max` | every core | 4 | default |
+| `max`, or `auto` in CI (`CI=true`, `GITHUB_ACTIONS`, …) | every core | 4 | default |
 
 The jobs count comes from the first of these that is set: `-j` / `--jobs`, `FORGE_JOBS`, `CARGO_BUILD_JOBS`, then `build.jobs`. `FORGE_THREADS=<n>` sets `-Zthreads` for every unit, and `1` turns the parallel frontend off. All `forge` builds on one machine share a single CPU budget: each rustc holds a slot in `$FORGE_HOME/scheduler/slots`. `FORGE_SCHEDULER=0` turns the shared budget off. `FORGE_VERBOSE=1` prints what was chosen.
 
 ## Toolchain selection
 
-The plugin only loads into the rustc it was built for. `forge setup` records that toolchain next to the plugin (`~/.forge/backend/librustc_codegen_forge.rustc-version`). Commands that compile use the first of:
+Each backend plugin links against a specific `rustc` build. Prebuilt releases ship plugins for **stable `1.100.1`**, **stable `1.99.1`**, and **`nightly-2026-11-13`** under `~/.forge/backend/`. `forge setup` records each plugin's toolchain in a `.rustc-version` marker beside it. Commands that compile use the first of:
 
 1. `FORGE_CARGO` / `FORGE_RUSTC`
 2. `forge +toolchain ...`
-3. `RUSTUP_TOOLCHAIN`, when it names a nightly
-4. The recorded toolchain, if it is installed (so `rustup update` does not break the plugin)
-5. `nightly`, or the installed toolchain the plugin links against
-6. Whatever rustup picks in the current directory
+3. `RUSTUP_TOOLCHAIN`, when it names a nightly or matches an installed plugin
+4. The project's `rust-toolchain.toml` / `rust-toolchain`, when an installed plugin matches it
+5. `rustup`'s default toolchain, when an installed plugin matches it
+6. A plugin's recorded toolchain, if it is installed (so `rustup update` does not break the plugin)
+7. `nightly`, or an installed toolchain a plugin links against
+8. Whatever rustup picks in the current directory
+9. Pre-installed `rustc` and `cargo` from `RUSTC` / `CARGO` / `PATH` (when `rustup` is not installed)
 
-Install cross-compilation targets into that toolchain: `rustup target add --toolchain nightly-2026-11-13 <triple>`.
+When `rustup`'s default toolchain is `stable` (`1.100.1`) and there is no `rust-toolchain.toml`, `forge` selects `1.100.1` and its stable plugin. Projects pinned to `1.99.1` (via `rust-toolchain.toml`, `RUSTUP_TOOLCHAIN=1.99.1`, `forge +1.99.1`, or a pre-installed `rustc 1.99.1` on `PATH`) automatically load the bundled `1.99.1` plugin with no LLVM fallback. Projects that rely on nightly `#![feature(...)]` without a `rust-toolchain.toml` can run `forge +nightly-2026-11-13 ...` or add a `rust-toolchain.toml`.
+
+When the selected toolchain is stable (`1.100.1` or `1.99.1`), `forge` sets `RUSTC_BOOTSTRAP=1` only on the wrapped `rustc`/`rustdoc` invocations that pass `-Zcodegen-backend=...` (and, when Cargo must resolve `--config`/includes or a complex unit graph, on Cargo's internal read-only `-Zunstable-options` config/`--unit-graph` queries) — never on the main Cargo build, `build.rs`, user proc-macros, LLVM-fallback crates, or `rustc --print`/`-vV` probes. Stable builds are intended for stable Rust code: because `RUSTC_BOOTSTRAP=1` allows `#![feature(...)]` on Forge-compiled units while build scripts and LLVM-fallback crates still reject `#![feature(...)]` (`E0554`), use `forge +nightly-2026-11-13` (or `rust-toolchain.toml`) for nightly crates. When the selected toolchain is `nightly-2026-11-13`, `forge` selects the nightly plugin without setting `RUSTC_BOOTSTRAP`. If you explicitly set `RUSTC_BOOTSTRAP=-1`, `forge` disables `-Zcodegen-backend` and `-Zthreads` and falls back cleanly to LLVM.
+
+Install cross-compilation targets into the toolchain you build with, e.g. `rustup target add --toolchain 1.100.1 <triple>`, `rustup target add --toolchain 1.99.1 <triple>`, or `rustup target add --toolchain nightly-2026-11-13 <triple>`.
+
+## Offline and no-`rustup` environments
+
+Forge runs 100% offline on pre-installed `rustc` + `cargo` toolchains without `rustup` (for example, in air-gapped CI or cloud build containers):
+
+- **No `rustup` required:** When `rustup` is absent, `forge build`, `forge test`, `forge setup`, and `forge doctor` resolve `rustc` and `cargo` directly from `FORGE_CARGO` / `FORGE_RUSTC`, `RUSTC` / `CARGO`, or `PATH`, and match the backend plugin against `rustc -vV` and `librustc_driver-<hash>` without invoking `rustup`.
+- **Direct plugin selection:** Unpack a verified release archive into a root- or user-owned directory (for example `/opt/forge`), and either set `FORGE_HOME=/opt/forge`, point `FORGE_BACKEND` directly at `/opt/forge/backend/librustc_codegen_forge.so` (or `backend/<toolchain>/librustc_codegen_forge.so`), or put `/opt/forge/bin` on `PATH` (Forge discovers the sibling `../backend/` directory automatically when `FORGE_HOME` is unset).
+- **Zero network access (`FORGE_OFFLINE=1`):** Setting `FORGE_OFFLINE=1` refuses `forge self-update` before spawning `curl` or `rustup`, disables network fetches in `forge audit` and `forge outdated`, and sets `CARGO_NET_OFFLINE=true` for Cargo invocations unless already set.
+
+```sh
+# Example: offline build in a container with pre-installed rustc 1.100.1 or 1.99.1 (no rustup)
+export PATH="/opt/forge/bin:/opt/rust/bin:$PATH"
+export FORGE_HOME=/opt/forge
+export FORGE_OFFLINE=1
+
+forge build --offline --locked
+forge test --offline --locked
+```
+
+For release signature and checksum verification before provisioning build images, see [`SECURITY.md`](../SECURITY.md#release-signing-and-verification).
 
 ---
 
@@ -262,14 +289,27 @@ Runs that Cargo command with `--target <TRIPLE>`, using the same short names as 
 
 ## `forge store`
 
-The store (`~/.forge/store`, or `FORGE_STORE`) holds one file per distinct content (`blobs/<sha256>`) and one manifest per compiled unit.
+The store (`~/.forge/store` by default) holds one file per distinct content (`blobs/<sha256>`) and one manifest per compiled unit. The active store root is resolved in order from:
+
+1. `FORGE_STORE` (when non-empty)
+2. Longest directory prefix match in `[store.projects]` in `$FORGE_HOME/config.toml` (keys are matched lexically as written after `~/` expansion; `forge store config set --project` canonicalizes keys when writing them)
+3. `[store] path` in `$FORGE_HOME/config.toml`
+4. Default `$FORGE_HOME/store`
+
+Leading `~/` expands against the user's home directory, and relative paths in `$FORGE_HOME/config.toml` resolve against `$FORGE_HOME`. Repository-local `.forge/config.toml` files are intentionally ignored (see [Security](security.md#store-configuration)).
 
 | Command | Effect |
 |---|---|
-| `forge store status` | Size, units, and space saved (the default subcommand) |
+| `forge store status` | Size, units, source, cross-filesystem check, and space saved (the default subcommand) |
 | `forge store gc [--older-than DAYS] [--max-size N[K\|M\|G]] [--all]` | Drop units unused for 30 days (or `DAYS`), or the least recently used ones above `--max-size`, then unreferenced files. Also prunes the C/C++ object cache and empties the quarantine by age |
 | `forge store verify [--dry-run]` | Rehash every file and quarantine what is damaged or tampered with. See [Security](security.md#store-integrity) |
-| `forge store path` | Print the store's location |
+| `forge store path` | Print the active store's location |
+| `forge store config` | Print the active store root, its source, and `$FORGE_HOME/config.toml` |
+| `forge store config set <PATH>` | Set `[store] path` globally in `$FORGE_HOME/config.toml` |
+| `forge store config set --project [DIR] <PATH>` | Set a per-project store override in `[store.projects]` (`DIR` defaults to `.`) |
+| `forge store config unset [--project [DIR]]` | Remove the global or per-project store override |
+
+On Unix, when a reflink clone fails with `EXDEV` because the store and `target/` are on different filesystems, Forge falls back to copying and emits a once-per-build note pointing to `forge store config set --project <path>`. `forge doctor` and `forge store status` also check for a cross-filesystem mismatch.
 
 ## `forge worktree seed`
 
@@ -296,10 +336,10 @@ Shows the real disk use of a target directory. Plain `du` counts every clone as 
 ## `forge setup`
 
 ```sh
-target/release/forge setup [--backend PATH]
+target/release/forge setup [--backend PATH]...
 ```
 
-Installs the plugin and the `forge` binary under `~/.forge` (or `FORGE_HOME`) and records the rustc toolchain the plugin was built for. It refuses to install a plugin that other users could replace, unless `FORGE_ALLOW_UNTRUSTED_BACKEND=1` is set.
+Installs one or more plugins and the `forge` binary under `~/.forge` (or `FORGE_HOME`) and records the rustc toolchain each plugin was built for. Additional plugins for other toolchains are stored under `~/.forge/backend/<toolchain>/`. It refuses to install a plugin that other users could replace, unless `FORGE_ALLOW_UNTRUSTED_BACKEND=1` is set.
 
 ## `forge doctor`
 
@@ -316,9 +356,9 @@ forge self-update --force            # reinstall even if that version is install
 forge --forge-version                # Forge's version, commit, release channel and pinned toolchain
 ```
 
-Downloads `forge-<tag>-<target>.tar.gz` and `SHA256SUMS.txt` from the GitHub release with `curl`, refuses the archive unless its SHA-256 matches, unpacks it with `tar` inside `FORGE_HOME` (default `~/.forge`), checks that the new binary runs, then renames the new `bin/forge` and `backend/` plugin over the old ones and runs `forge setup` with them. A build running at that moment sees the old file or the new one, never half of one. Prebuilt releases exist for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (glibc). `FORGE_REPO` (default `0xtlt/forge`) points at another repository.
+Downloads `forge-<tag>-<target>.tar.gz` and `SHA256SUMS.txt` from the GitHub release with `curl`, refuses the archive unless its SHA-256 matches, unpacks it with `tar` inside `FORGE_HOME` (default `~/.forge`), runs the new `forge setup` in the staging directory, then installs the binary, bundled plugins and their generated toolchain markers by atomic renames. A setup failure leaves the installed files in place. If a rename fails, Forge restores the earlier files and reports where any backups that could not be restored were kept. A build running at that moment sees the old file or the new one, never half of one. Upgrading from `v0.1.2` installs the new `forge` binary and the primary `1.100.1` stable plugin in the first pass (`v0.1.2` only installs the top-level plugin before deleting its staging directory); run `forge self-update --force` (or `install.sh`) once afterward if you also want the additional bundled plugins (`1.99.1` and `nightly-2026-11-13`). From `v0.1.3` onward, `forge self-update` installs all bundled plugins in a single pass. Prebuilt releases exist for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (glibc). `FORGE_REPO` (default `0xtlt/forge`) points at another repository.
 
-The stable channel compares release tags, the nightly channel compares the commit in the release's `manifest.json`. A build from source reports the `dev` channel, so `forge self-update` always replaces it.
+The stable channel compares release tags, the nightly channel compares the commit in the release's `manifest.json`. A build from source reports the `dev` channel, so `forge self-update` always replaces it. When `FORGE_OFFLINE=1` is set, `forge self-update` exits with an error without making any network requests.
 
 ## IR tools
 
@@ -339,9 +379,10 @@ forge gen     out.fir [NUM_FUNCS] [--big]       # synthetic benchmark module (de
 | Variable | Effect |
 |---|---|
 | `FORGE_HOME` | Forge's directory (default `~/.forge`) |
-| `FORGE_STORE` | Store location (default `$FORGE_HOME/store`) |
+| `FORGE_STORE` | Store location (overrides `$FORGE_HOME/config.toml`; default `$FORGE_HOME/store`) |
 | `FORGE_BACKEND` | Path of the plugin (`librustc_codegen_forge.{dylib,so,dll}`) |
 | `FORGE_CARGO`, `FORGE_RUSTC` | Use this `cargo` / `rustc` |
+| `FORGE_OFFLINE=1` | Disable Forge's own network access (`self-update`, `audit`/`outdated` fetches) and default `CARGO_NET_OFFLINE=true` (does not sandbox build scripts or proc-macros) |
 | `FORGE_POWER` | `auto`, `eco` or `max` |
 | `FORGE_JOBS` | Cargo's `-j` |
 | `FORGE_THREADS` | rustc `-Zthreads` for every unit (`1` turns the parallel frontend off) |

@@ -183,9 +183,38 @@ fn parse_value(b: &[u8], i: &mut usize, depth: u32) -> Option<Json> {
             }
         }
         c if c == b'-' || c.is_ascii_digit() => {
+            // `-?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?`: the text is
+            // written back as it is, so it must be a JSON number.
             let start = *i;
-            while b.get(*i).is_some_and(|c| matches!(c, b'-' | b'+' | b'.' | b'e' | b'E') || c.is_ascii_digit()) {
+            let digits = |i: &mut usize| {
+                let from = *i;
+                while b.get(*i).is_some_and(u8::is_ascii_digit) {
+                    *i += 1;
+                }
+                *i > from
+            };
+            if b.get(*i) == Some(&b'-') {
                 *i += 1;
+            }
+            if b.get(*i) == Some(&b'0') {
+                *i += 1;
+            } else if !digits(i) {
+                return None;
+            }
+            if b.get(*i) == Some(&b'.') {
+                *i += 1;
+                if !digits(i) {
+                    return None;
+                }
+            }
+            if matches!(b.get(*i), Some(b'e' | b'E')) {
+                *i += 1;
+                if matches!(b.get(*i), Some(b'+' | b'-')) {
+                    *i += 1;
+                }
+                if !digits(i) {
+                    return None;
+                }
             }
             Some(Json::Num(std::str::from_utf8(&b[start..*i]).ok()?.to_string()))
         }
@@ -200,9 +229,10 @@ fn parse_string(b: &[u8], i: &mut usize) -> Option<String> {
     *i += 1;
     let mut out: Vec<u8> = Vec::new();
     let hex4 = |i: &mut usize| -> Option<u32> {
-        let h = std::str::from_utf8(b.get(*i..*i + 4)?).ok()?;
+        let h = b.get(*i..*i + 4)?;
         *i += 4;
-        u32::from_str_radix(h, 16).ok()
+        // `from_str_radix` would take a sign.
+        h.iter().all(u8::is_ascii_hexdigit).then(|| u32::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok())?
     };
     loop {
         let c = *b.get(*i)?;
@@ -240,6 +270,8 @@ fn parse_string(b: &[u8], i: &mut usize) -> Option<String> {
                 };
                 out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
             }
+            // Control characters must be escaped.
+            c if c < 0x20 => return None,
             c => out.push(c),
         }
     }
@@ -343,19 +375,24 @@ impl Plan {
         Some(plan)
     }
 
-    /// Checks that need the file system: the manifest is a package's, and
-    /// the install root is known without reading cargo's configuration.
-    fn applies(&self) -> bool {
+    /// Finish the build selection, or leave this install to Cargo.
+    fn for_path(mut self, toolchain: Option<&str>) -> Option<Self> {
         if std::env::var_os("FORGE_CARGO_INSTALL").is_some() {
-            return false;
+            return None;
         }
-        let Ok(manifest) = fs::read_to_string(self.path.join("Cargo.toml")) else { return false };
-        if !manifest.lines().any(|l| l.trim() == "[package]") {
-            return false;
+        let manifest = front::read_manifest(&self.path)?;
+        let name = manifest.get("package")?.get("name")?.as_str()?;
+        if manifest.get("workspace").is_some_and(|w| w.get("default-members").is_some()) {
+            // A build of this manifest can select other members. Use the full
+            // package ID since a dependency can have the root package's name.
+            let tc = front::find_toolchain(toolchain).ok()?;
+            let metadata = front::workspace_metadata(&tc, &self.path.join("Cargo.toml"), &[]).ok()?;
+            let package = metadata["packages"].as_array()?.iter().find(|p| p["name"] == name)?;
+            self.build.push(format!("--package={}", package["id"].as_str()?));
         }
-        let Some(root) = self.install_root() else { return false };
+        let root = self.install_root()?;
         // Tracking files this code cannot read are cargo's to deal with.
-        self.no_track || Tracking::read(&root).is_some()
+        (self.no_track || Tracking::read(&root).is_some()).then_some(self)
     }
 
     fn install_root(&self) -> Option<PathBuf> {
@@ -366,11 +403,24 @@ impl Plan {
         if let Some(r) = std::env::var_os("CARGO_INSTALL_ROOT").filter(|r| !r.is_empty()) {
             return Some(cwd.join(r));
         }
-        // `install.root` in a configuration file: let cargo resolve it.
-        if front::cargo_config_mentions(&["[install]", "install.root"]) {
-            return None;
+        let cargo_home = std::env::var_os("CARGO_HOME").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| std::env::home_dir().map(|p| p.join(".cargo")))?;
+        let package = cwd.join(&self.path);
+        let dirs = package.ancestors().chain(cwd.ancestors().take_while(|d| !package.starts_with(d)))
+            .map(|d| d.join(".cargo")).chain(std::iter::once(cargo_home.clone()));
+        for dir in dirs {
+            let text = match fs::read_to_string(front::config_file(&dir)) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            // Let Cargo resolve the setting relative to the file defining it,
+            // including settings inherited through a configuration include.
+            let doc = toml_edit::Document::parse(text).ok()?;
+            if doc.contains_key("install") || doc.contains_key("include") {
+                return None;
+            }
         }
-        std::env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cargo")))
+        Some(cargo_home)
     }
 }
 
@@ -551,7 +601,7 @@ fn rewrite(file: &mut File, text: &str) -> std::io::Result<()> {
 
 /// Runs the install if `forge` does it itself; `None` hands it to cargo.
 pub fn run(parsed: &CargoArgs) -> Option<i32> {
-    let plan = Plan::new(&parsed.cargo).filter(Plan::applies)?;
+    let plan = Plan::new(&parsed.cargo)?.for_path(parsed.toolchain.as_deref())?;
     let root = plan.install_root()?;
     let build = CargoArgs {
         toolchain: parsed.toolchain.clone(),
@@ -686,6 +736,13 @@ mod tests {
         assert!(out.contains("-1.5e3") && out.contains("é😀"));
         for bad in ["", "{", "[1,]", "{\"a\" 1}", "\"\\x\"", "1 2", "nul"] {
             assert_eq!(Json::parse(bad), None, "{bad}");
+        }
+        // Numbers and strings as JSON has them: what is read is written back as it is.
+        for good in ["0", "-0", "7", "-12", "1.5", "1e9", "1E-9", "-2.5e+3"] {
+            assert_eq!(Json::parse(good), Some(Json::Num(good.into())), "{good}");
+        }
+        for bad in ["-", "+1", "01", "1.", ".5", "1e", "1e+", "--1", "1.2.3", "\"a\u{1}b\"", "\"tab\there\"", "\"\\u+041\"", "{\"n\": -}"] {
+            assert_eq!(Json::parse(bad), None, "{bad:?}");
         }
     }
 

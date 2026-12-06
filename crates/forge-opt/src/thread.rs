@@ -71,19 +71,22 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     } else {
         (false, false)
     };
+    let f_dup = dup_correlated_join(f);
     // Threading a `None` edge past a niche test leaves tests of one value in
     // a row (`x != '\''` then `x == '='`).
-    if e {
+    if e || f_dup {
         if crate::cfg_simplify::remove_trivial_params(f) {
             f.resolve_all_aliases();
         }
-        merge_range_checks(f);
+        if e {
+            merge_range_checks(f);
+        }
     }
-    if a | b | c | d | e {
+    if a | b | c | d | e | f_dup {
         fold_constants(f);
     }
     let g = ord_switch_dup(f);
-    a | b | c | d | e | g
+    a | b | c | d | e | f_dup | g
 }
 
 /// A block that holds nothing but a `switch` on its only param is taken
@@ -278,6 +281,20 @@ fn fold_constants(f: &mut Function) -> bool {
                 },
                 InstData::Icmp { cc, args: [x, y] } => match (get(f, x), get(f, y)) {
                     (Some((ty, a)), Some((_, c))) if ty.is_int() => Some((Type::I8, fold::icmp(cc, ty, a, c) as u128)),
+                    (None, Some((ty, c))) if ty.is_int() => {
+                        if let Some(rw) = fold_sub_cmp_zero_one(f, cc, x, c) {
+                            f.insts[i.index()] = rw;
+                            changed = true;
+                        }
+                        None
+                    }
+                    (Some((ty, c)), None) if ty.is_int() => {
+                        if let Some(rw) = fold_sub_cmp_zero_one(f, cc.swap(), y, c) {
+                            f.insts[i.index()] = rw;
+                            changed = true;
+                        }
+                        None
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -292,6 +309,22 @@ fn fold_constants(f: &mut Function) -> bool {
         }
     }
     changed
+}
+
+/// Rewrites `(a - b) <_u 1`, `(a - b) <=_u 0`, `(a - b) == 0` to `a == b`
+/// (and their duals `>=_u 1`, `>_u 0`, `!= 0` to `a != b`). Unconditionally
+/// sound in modular arithmetic because `a.wrapping_sub(b) == 0 <=> a == b`.
+fn fold_sub_cmp_zero_one(f: &Function, cc: IntCC, lhs: Value, k: u128) -> Option<InstData> {
+    let eq_cc = match (cc, k) {
+        (IntCC::Ult, 1) | (IntCC::Ule, 0) | (IntCC::Eq, 0) => IntCC::Eq,
+        (IntCC::Uge, 1) | (IntCC::Ugt, 0) | (IntCC::Ne, 0) => IntCC::Ne,
+        _ => return None,
+    };
+    let lhs = f.resolve(lhs);
+    let &InstData::Binary { op: BinaryOp::Isub | BinaryOp::Bxor, args } = f.value_inst_data(lhs)? else {
+        return None;
+    };
+    Some(InstData::Icmp { cc: eq_cc, args })
 }
 
 /// Threading on dominating branches.
@@ -592,9 +625,6 @@ pub fn fold_param_compares(f: &mut Function) -> bool {
     let mut changed = false;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
-        if Some(b) == entry || f.blocks[b.index()].params.is_empty() {
-            continue;
-        }
         let mut idx = 0;
         while idx < f.blocks[b.index()].insts.len() {
             let ins = f.blocks[b.index()].insts[idx];
@@ -607,7 +637,7 @@ pub fn fold_param_compares(f: &mut Function) -> bool {
                 _ => continue,
             };
             let ValueDef::Param(pb, pi) = f.values[p.index()].def else { continue };
-            if pb != b {
+            if Some(pb) == entry {
                 continue;
             }
             let ty = f.value_type(p);
@@ -618,12 +648,12 @@ pub fn fold_param_compares(f: &mut Function) -> bool {
             }
             let inc = &s.incoming;
             let mut res: Option<bool> = None;
-            let mut ok = !inc[b.index()].is_empty();
-            for &(t, e) in &inc[b.index()] {
+            let mut ok = !inc[pb.index()].is_empty();
+            for &(t, e) in &inc[pb.index()] {
                 let a = f.resolve(f.list(edge(f, t, e as usize).args)[pi as usize]);
                 let r = match iconst_of(f, a) {
                     Some((_, c)) => Some(fold::icmp(cc, ty, c, k)),
-                    None => icmp_by_range(f, b, &[], a, cc, k, ty),
+                    None => icmp_by_bits(f, pb, &[], &[], a, cc, (ty, k)),
                 };
                 match (r, res) {
                     (Some(r), None) => res = Some(r),
@@ -1078,7 +1108,8 @@ fn sink_constants(f: &mut Function, use_block: &mut Vec<u32>) {
     }
 }
 
-/// Threading on known equalities.
+/// Threading on dominating branch and switch facts (equalities, inequalities,
+/// range bounds, and repeated condition tests).
 ///
 /// ```text
 /// t1: (len == 2 known)  ... jump b      t1: ... jump t        (2 == 2)
@@ -1087,46 +1118,58 @@ fn sink_constants(f: &mut Function, use_block: &mut Vec<u32>) {
 /// ```
 /// `match s.as_str() { "as" | "fn" | "abstract" | .. }` tests the length
 /// before each arm; after an arm's content compare fails, the length is
-/// known, so the next length test is decided on that edge. A block `b`
-/// qualifies when it holds only `icmp eq/ne x, K` (and constants) feeding
-/// its `brif`, has no params, and its targets' arguments are not defined in
-/// `b`; a predecessor knows `x == C` when a dominator of it is the
-/// single-predecessor target of the `== C` edge of a `brif` or `switch`.
+/// known, so the next length test is decided on that edge. Consecutive
+/// `if c == '<' && ...` checks also thread the `c != '<'` edge directly
+/// past the second test. A block `b` qualifies when it holds only an
+/// optional `icmp` (and constants) feeding its `brif`, has no params, and
+/// its local results are not used outside `b` nor forwarded as target args.
 pub fn eq_thread(f: &mut Function) -> bool {
     // Moving operand-free constants leaves the use blocks of every value unchanged.
     let mut use_block = THREAD_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().use_block)).unwrap_or_default();
     sink_constants(f, &mut use_block);
-    // `icmp eq/ne` of a value with a constant, either operand order.
-    let eq_test = |f: &Function, c: Value| -> Option<(Value, IntCC, u128)> {
-        let &InstData::Icmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [a, b] } = f.value_inst_data(c)? else { return None };
-        match (iconst_of(f, a), iconst_of(f, b)) {
-            (None, Some((_, k))) => Some((f.resolve(a), cc, k)),
-            (Some((_, k)), None) => Some((f.resolve(b), cc, k)),
-            _ => None,
-        }
-    };
     let nb = f.blocks.len();
-    // Qualifying blocks: no params; only `c = icmp eq/ne x, K` (and
-    // constants) feeding `brif c`, nothing defined here used elsewhere.
+    let entry = f.entry_block();
+    // Qualifying blocks: no params; only an optional `icmp` (and constants)
+    // feeding `brif cond`, nothing defined here used elsewhere.
     // Check before building DomTree: most functions have no qualifying block.
-    let mut q: Vec<Option<(Value, IntCC, u128, BlockCall, BlockCall)>> = Vec::new();
+    let mut q: Vec<Option<(Value, EdgeTest, BlockCall, BlockCall)>> = Vec::new();
     for &b in &f.layout {
-        if !f.block_params(b).is_empty() {
+        if Some(b) == entry || !f.block_params(b).is_empty() {
             continue;
         }
         let ins = f.block_insts(b);
         let Some(&t) = ins.last() else { continue };
         let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { continue };
-        // The compare may live here or (shared by CSE) in a dominator.
-        let Some(ci) = f.value_inst(cond) else { continue };
-        let Some((x, cc, k)) = eq_test(f, cond) else { continue };
-        if !ins.iter().all(|&i| i == t || i == ci || matches!(f.inst(i), InstData::Iconst { .. })) {
+        if then_dest.block == else_dest.block {
             continue;
         }
+        let cond = f.resolve(cond);
+        let defined_here = |v: Value| f.value_inst(f.resolve(v)).is_some_and(|i| ins.contains(&i));
+        let ci = f.value_inst(cond).filter(|i| ins.contains(i));
+        if !ins.iter().all(|&i| i == t || Some(i) == ci || matches!(f.inst(i), InstData::Iconst { .. })) {
+            continue;
+        }
+        let test = if let Some(i) = f.value_inst(cond)
+            && let InstData::Icmp { cc, args: [a, c] } = *f.inst(i)
+        {
+            if !matches!(cc, IntCC::Eq | IntCC::Ne) && ci.is_some() {
+                continue;
+            }
+            let (a, c) = (f.resolve(a), f.resolve(c));
+            let test = EdgeTest::compare(f, cc, a, c);
+            match test {
+                EdgeTest::Constant(_, x, _) if defined_here(x) => continue,
+                EdgeTest::Pair(_, x, y) if defined_here(x) || defined_here(y) => continue,
+                _ => test,
+            }
+        } else if ci.is_some() {
+            continue;
+        } else {
+            EdgeTest::Constant(IntCC::Ne, cond, 0)
+        };
         // Definitions in this block must be local to the test. In particular,
         // bypassing the block cannot forward its own results as edge arguments.
-        let defined_here = |v| f.value_inst(v).is_some_and(|i| ins.contains(&i));
-        if defined_here(x) || f.list(then_dest.args).iter().chain(f.list(else_dest.args)).any(|&v| defined_here(v)) {
+        if f.list(then_dest.args).iter().chain(f.list(else_dest.args)).any(|&v| defined_here(v)) {
             continue;
         }
         if ins.iter().any(|&i| f.inst_results(i).any(|v| {
@@ -1138,7 +1181,7 @@ pub fn eq_thread(f: &mut Function) -> bool {
         if q.is_empty() {
             q.resize(nb, None);
         }
-        q[b.index()] = Some((x, cc, k, then_dest, else_dest));
+        q[b.index()] = Some((cond, test, then_dest, else_dest));
     }
     if use_block.capacity() <= 1 << 16 {
         let _ = THREAD_SCRATCH.try_with(|s| s.borrow_mut().use_block = use_block);
@@ -1148,81 +1191,112 @@ pub fn eq_thread(f: &mut Function) -> bool {
     }
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
-    // Known equality established on entry to each block.
-    let mut fact: Vec<Option<(Value, u128)>> = vec![None; nb];
-    let mut any_fact = false;
+    #[derive(Clone, Copy)]
+    enum DomFact {
+        Brif(Value, bool),
+        EqConst(Value, u128),
+    }
+    // Branch or switch fact established on entry to each single-pred block.
+    let mut fact: Vec<Option<DomFact>> = vec![None; nb];
     for &b in &f.layout {
         let [p] = cfg.preds(b) else { continue };
         let Some(t) = f.terminator(*p) else { continue };
         match *f.inst(t) {
             InstData::Brif { cond, then_dest, else_dest } if then_dest.block != else_dest.block => {
-                if let Some((x, cc, k)) = eq_test(f, cond) {
-                    let eq_dest = if cc == IntCC::Eq { then_dest.block } else { else_dest.block };
-                    if eq_dest == b {
-                        fact[b.index()] = Some((x, k));
-                        any_fact = true;
-                    }
-                }
+                fact[b.index()] = Some(DomFact::Brif(f.resolve(cond), then_dest.block == b));
             }
             InstData::Switch { arg, table } => {
                 let sw = &f.switches[table.index()];
                 if sw.default.block != b {
                     let mut hits = sw.cases.iter().filter(|(_, bc)| bc.block == b);
                     if let Some(&(k, _)) = hits.next() && hits.next().is_none() {
-                        fact[b.index()] = Some((f.resolve(arg), mask(f.value_type(arg), k as u128)));
-                        any_fact = true;
+                        fact[b.index()] = Some(DomFact::EqConst(f.resolve(arg), mask(f.value_type(arg), k as u128)));
                     }
                 }
             }
             _ => {}
         }
     }
-    if !any_fact {
-        return false;
-    }
-    let known = |p: Block, x: Value| -> Option<u128> {
+    let eval_edge_fact = |pt: Inst, e: usize, cond: Value, test: EdgeTest| -> Option<bool> {
+        match *f.inst(pt) {
+            InstData::Brif { cond: guard, .. } => {
+                let truth = e == 0;
+                let guard = f.resolve(guard);
+                if guard == cond {
+                    return Some(truth);
+                }
+                test.under(f, guard, truth)
+            }
+            InstData::Switch { arg, table } => {
+                let sw = &f.switches[table.index()];
+                let &(k, _) = sw.cases.get(e)?;
+                let arg = f.resolve(arg);
+                test.under_eq_const(f, arg, mask(f.value_type(arg), k as u128))
+            }
+            _ => None,
+        }
+    };
+    let eval_dom_facts = |p: Block, cond: Value, test: EdgeTest| -> Option<bool> {
         let mut d = Some(p);
         let mut n = 0;
-        while let Some(b) = d {
-            if let Some((v, k)) = fact[b.index()]
-                && v == x
-            {
-                return Some(k);
+        while let Some(cur) = d {
+            if let Some(df) = fact[cur.index()] {
+                let r = match df {
+                    DomFact::Brif(guard, truth) => {
+                        if guard == cond { Some(truth) } else { test.under(f, guard, truth) }
+                    }
+                    DomFact::EqConst(v, k) => test.under_eq_const(f, v, k),
+                };
+                if r.is_some() {
+                    return r;
+                }
             }
             n += 1;
-            if n > 256 {
+            if n > 64 {
                 return None;
             }
-            d = dt.idom(b);
+            d = dt.idom(cur);
         }
         None
     };
     let mut edits: Vec<(Inst, usize, BlockCall)> = Vec::new();
     for &b in &f.layout {
-        let Some((x, _, _, _, _)) = q[b.index()] else { continue };
+        if q[b.index()].is_none() || !dt.is_reachable(b) {
+            continue;
+        }
+        let mut seen_preds: SmallVec<[Block; 4]> = SmallVec::new();
         for &p in cfg.preds(b) {
-            if p == b {
+            if p == b || !dt.is_reachable(p) || seen_preds.contains(&p) {
                 continue;
             }
-            let Some(c) = known(p, x) else { continue };
-            // Follow the chain of tests of `x` decided by `x == c`.
-            let mut d = b;
-            let mut dest;
-            let mut steps = 0;
-            loop {
-                let (_, cc, k, t, e) = q[d.index()].unwrap();
-                dest = if (c == k) == (cc == IntCC::Eq) { t } else { e };
-                steps += 1;
-                match q[dest.block.index()] {
-                    Some((x2, ..)) if x2 == x && dest.args.is_empty() && dest.block != b && steps < 256 => d = dest.block,
-                    _ => break,
-                }
-            }
+            seen_preds.push(p);
             let Some(pt) = f.terminator(p) else { continue };
             for e in 0..num_edges(f, pt) {
-                if edge(f, pt, e).block == b && edge(f, pt, e).args.is_empty() {
-                    edits.push((pt, e, dest));
+                if e == 1 && matches!(f.inst(pt), InstData::Invoke { .. }) {
+                    continue;
                 }
+                let bc = edge(f, pt, e);
+                if bc.block != b || !bc.args.is_empty() {
+                    continue;
+                }
+                let (cond0, test0, t0, e0) = q[b.index()].unwrap();
+                let Some(mut outcome) = eval_edge_fact(pt, e, cond0, test0).or_else(|| eval_dom_facts(p, cond0, test0)) else {
+                    continue;
+                };
+                let mut dest = if outcome { t0 } else { e0 };
+                let mut cur = b;
+                let mut steps = 1;
+                while dest.args.is_empty() && dest.block != b && dest.block != cur && steps < 64 {
+                    let Some((cond_n, test_n, tn, en)) = q[dest.block.index()] else { break };
+                    let Some(next_out) = eval_edge_fact(pt, e, cond_n, test_n).or_else(|| eval_dom_facts(p, cond_n, test_n)) else {
+                        break;
+                    };
+                    cur = dest.block;
+                    outcome = next_out;
+                    dest = if outcome { tn } else { en };
+                    steps += 1;
+                }
+                edits.push((pt, e, dest));
             }
         }
     }
@@ -1234,6 +1308,7 @@ pub fn eq_thread(f: &mut Function) -> bool {
         let bc = f.block_call(dest.block, &vals);
         *edge_mut(f, pt, e) = bc;
     }
+    remove_unreachable_blocks(f);
     true
 }
 
@@ -1538,6 +1613,14 @@ fn lift_constants(f: &mut Function, b: Block, entry: Block) -> bool {
 /// Returns `Some(true)` if a block was threaded, `Some(false)` if a
 /// candidate was rejected (marked in `skip`), `None` if nothing is left.
 
+fn uext_source(f: &Function, mut v: Value) -> Value {
+    for _ in 0..4 {
+        let Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) = f.value_inst_data(v) else { break };
+        v = f.resolve(arg);
+    }
+    v
+}
+
 #[derive(Clone, Copy)]
 enum EdgeTest {
     Pair(IntCC, Value, Value),
@@ -1555,16 +1638,32 @@ impl EdgeTest {
         }
     }
 
+    fn under_eq_const(self, f: &Function, x: Value, k: u128) -> Option<bool> {
+        let EdgeTest::Constant(q, v, bound) = self else { return None };
+        if v == x {
+            return crate::cse::compare_under_constant(f.value_type(v), (IntCC::Eq, k), (q, bound));
+        }
+        let vs = uext_source(f, v);
+        if vs != v && vs == x {
+            return crate::cse::compare_under_constant(f.value_type(v), (IntCC::Eq, k), (q, bound));
+        }
+        None
+    }
+
     fn under(self, f: &Function, guard: Value, truth: bool) -> Option<bool> {
         use EdgeTest::{Constant, Pair};
         use crate::cse::{compare_under_constant, compare_under_relation};
+        if let Constant(q, v, bound) = self
+            && v == guard
+        {
+            let known = if matches!(f.value_inst_data(guard), Some(InstData::Icmp { .. } | InstData::Fcmp { .. })) {
+                (IntCC::Eq, u128::from(truth))
+            } else {
+                (if truth { IntCC::Ne } else { IntCC::Eq }, 0)
+            };
+            return compare_under_constant(f.value_type(v), known, (q, bound));
+        }
         let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(guard) else {
-            if let Constant(q, v, bound) = self
-                && v == guard
-            {
-                let cc = if truth { IntCC::Ne } else { IntCC::Eq };
-                return compare_under_constant(f.value_type(v), (cc, 0), (q, bound));
-            }
             return None;
         };
         let (x, y) = (f.resolve(x), f.resolve(y));
@@ -1572,17 +1671,30 @@ impl EdgeTest {
         match self {
             Pair(q, a, b) if (a, b) == (x, y) => compare_under_relation(cc, q),
             Pair(q, a, b) if (a, b) == (y, x) => compare_under_relation(cc.swap(), q),
-            Constant(q, v, bound) if v == x || v == y => {
-                let (op, other) = if v == x { (cc, y) } else { (cc.swap(), x) };
-                let known = if let Some((_, k)) = iconst_of(f, other) {
-                    (op, k)
-                } else if op == IntCC::Ugt {
-                    // The strict upper endpoint is nonzero in unsigned order.
-                    (IntCC::Ne, 0)
-                } else {
-                    return None;
-                };
-                compare_under_constant(f.value_type(v), known, (q, bound))
+            Constant(q, v, bound) => {
+                if v == x || v == y {
+                    let (op, other) = if v == x { (cc, y) } else { (cc.swap(), x) };
+                    let known = if let Some((_, k)) = iconst_of(f, other) {
+                        (op, k)
+                    } else if op == IntCC::Ugt {
+                        // The strict upper endpoint is nonzero in unsigned order.
+                        (IntCC::Ne, 0)
+                    } else {
+                        return None;
+                    };
+                    return compare_under_constant(f.value_type(v), known, (q, bound));
+                }
+                // Unsigned/equality facts on a narrow value carry across zero-extension.
+                let vs = uext_source(f, v);
+                if vs != v && (vs == x || vs == y) {
+                    let (op, other) = if vs == x { (cc, y) } else { (cc.swap(), x) };
+                    if !op.is_signed()
+                        && let Some((_, k)) = iconst_of(f, other)
+                    {
+                        return compare_under_constant(f.value_type(v), (op, k), (q, bound));
+                    }
+                }
+                None
             }
             _ => None,
         }
@@ -1601,23 +1713,10 @@ fn incoming_test(f: &Function, b: Block, body: &[Inst], cond: Value, args: &[Val
         && let InstData::Icmp { cc, args: [a, c] } = *f.inst(i)
     {
         let (a, c) = (f.resolve(a), f.resolve(c));
-        let (a, c) = if body.contains(&i) {
-            let (x, y) = (subst(a), subst(c));
-            // This path is for checks that depend on incoming arguments.
-            if (x, y) == (a, c) {
-                return None;
-            }
-            (x, y)
-        } else if arg != cond {
-            (a, c)
-        } else {
-            return None;
-        };
+        let (a, c) = if body.contains(&i) { (subst(a), subst(c)) } else { (a, c) };
         EdgeTest::compare(f, cc, a, c)
-    } else if arg != cond {
-        EdgeTest::Constant(IntCC::Ne, arg, 0)
     } else {
-        return None;
+        EdgeTest::Constant(IntCC::Ne, arg, 0)
     };
     Some((arg, test))
 }
@@ -1632,19 +1731,27 @@ fn thread_from_guard(
     (pt, e): (Inst, u32),
     (cond, query): (Value, EdgeTest),
 ) -> Option<usize> {
-    let on_edge = |term, e| {
-        let InstData::Brif { cond: guard, .. } = *f.inst(term) else { return None };
-        let truth = e == 0;
-        let guard = f.resolve(guard);
-        if guard == cond {
-            return Some(usize::from(!truth));
+    let on_edge = |term, e| match *f.inst(term) {
+        InstData::Brif { cond: guard, .. } => {
+            let truth = e == 0;
+            let guard = f.resolve(guard);
+            if guard == cond {
+                return Some(usize::from(!truth));
+            }
+            query.under(f, guard, truth).map(|t| usize::from(!t))
         }
-        query.under(f, guard, truth).map(|t| usize::from(!t))
+        InstData::Switch { arg, table } => {
+            let sw = &f.switches[table.index()];
+            let &(k, _) = sw.cases.get(e as usize)?;
+            let arg = f.resolve(arg);
+            query.under_eq_const(f, arg, mask(f.value_type(arg), k as u128)).map(|t| usize::from(!t))
+        }
+        _ => None,
     };
     if let Some(t) = on_edge(pt, e) {
         return Some(t);
     }
-    for _ in 0..4 {
+    for _ in 0..16 {
         let parent = dt.idom(from)?;
         if let &[(t, e)] = &incoming[from.index()]
             && let Some(t) = on_edge(t, e)
@@ -2226,6 +2333,638 @@ pub(crate) fn clone_lists(f: &mut Function, i: Inst) {
     }
 }
 
+const MAX_DUP_ROUNDS: usize = 8;
+const MAX_DUP_REGION_INSTS: usize = 16;
+
+/// Duplicates a tiny single-entry join region between a dominating `brif c`
+/// and a downstream `brif c2` that is decided on both sides of `c` (such as
+/// `String::push(char)`'s `is_ascii` check -> shared reserve check -> second
+/// `is_ascii` check). Eliminates the second branch and live range of `c` on
+/// all paths and exposes constant incoming params (e.g. `utf8_len = 1`).
+pub fn dup_correlated_join(f: &mut Function) -> bool {
+    if f.layout.len() < 4 {
+        return false;
+    }
+    let mut brifs = 0usize;
+    for &b in &f.layout {
+        if let Some(t) = f.terminator(b)
+            && let InstData::Brif { then_dest, else_dest, .. } = *f.inst(t)
+            && then_dest.block != else_dest.block
+        {
+            brifs += 1;
+            if brifs >= 2 {
+                break;
+            }
+        }
+    }
+    if brifs < 2 {
+        return false;
+    }
+    let mut changed = false;
+    for _ in 0..MAX_DUP_ROUNDS {
+        if !dup_correlated_join_one(f) {
+            break;
+        }
+        changed = true;
+    }
+    if changed {
+        remove_unreachable_blocks(f);
+    }
+    changed
+}
+
+fn clone_inst_with_fresh_lists(f: &mut Function, old_i: Inst, remap_blk: impl Fn(Block) -> Block) -> InstData {
+    let remap_bc = |f: &mut Function, bc: BlockCall| {
+        let args: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(bc.args));
+        f.block_call(remap_blk(bc.block), &args)
+    };
+    match *f.inst(old_i) {
+        InstData::Call { callee, args } => {
+            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
+            InstData::Call { callee, args: f.make_list(&v) }
+        }
+        InstData::CallIndirect { sig, callee, args } => {
+            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
+            InstData::CallIndirect { sig, callee, args: f.make_list(&v) }
+        }
+        InstData::Return { args } => {
+            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
+            InstData::Return { args: f.make_list(&v) }
+        }
+        InstData::Jump { dest } => InstData::Jump { dest: remap_bc(f, dest) },
+        InstData::Brif { cond, then_dest, else_dest } => {
+            let t = remap_bc(f, then_dest);
+            let e = remap_bc(f, else_dest);
+            InstData::Brif { cond, then_dest: t, else_dest: e }
+        }
+        InstData::Invoke { normal, unwind, catch } => {
+            let n = remap_bc(f, normal);
+            let u = remap_bc(f, unwind);
+            InstData::Invoke { normal: n, unwind: u, catch }
+        }
+        InstData::Switch { arg, table } => {
+            let cases: SmallVec<[(u64, BlockCall); 8]> = f.switches[table.index()].cases.iter().copied().collect();
+            let default = f.switches[table.index()].default;
+            let new_cases: Vec<(u64, BlockCall)> = cases.into_iter().map(|(k, bc)| (k, remap_bc(f, bc))).collect();
+            let new_default = remap_bc(f, default);
+            let new_table = f.create_switch(SwitchData { cases: new_cases, default: new_default });
+            InstData::Switch { arg, table: new_table }
+        }
+        other => other,
+    }
+}
+
+fn dup_correlated_join_one(f: &mut Function) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let mut incoming = THREAD_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().incoming)).unwrap_or_default();
+    let mut has_incoming = false;
+    let mut home: Option<Vec<Block>> = None;
+
+    struct Plan {
+        join: Block,
+        detour: Option<Block>,
+        retest: Block,
+        win_t: BlockCall,
+        win_f: BlockCall,
+        true_edges: SmallVec<[(Inst, u32); 4]>,
+        def_in_r: SmallVec<[Value; 16]>,
+        region_t_blocks: SmallVec<[Block; 8]>,
+        merge_needs: SmallVec<[(Block, SmallVec<[Value; 4]>); 2]>,
+        merge_users: SmallVec<[(Block, Block); 8]>,
+    }
+
+    let mut plan: Option<Plan> = None;
+
+    'retest: for &retest in &dt.rpo {
+        if retest == entry {
+            continue;
+        }
+        let Some(rterm) = f.terminator(retest) else { continue };
+        let InstData::Brif { cond: rcond, then_dest: rt, else_dest: re } = *f.inst(rterm) else { continue };
+        if rt.block == re.block {
+            continue;
+        }
+        let rcond = f.resolve(rcond);
+        let rtest = if let Some(i) = f.value_inst(rcond)
+            && let InstData::Icmp { cc, args: [a, c] } = *f.inst(i)
+        {
+            EdgeTest::compare(f, cc, f.resolve(a), f.resolve(c))
+        } else {
+            EdgeTest::Constant(IntCC::Ne, rcond, 0)
+        };
+
+        // Walk up the dominator tree for a `brif` that decides `retest` on both sides.
+        let mut cur = dt.idom(retest);
+        for _ in 0..16 {
+            let Some(head) = cur else { break };
+            cur = dt.idom(head);
+            let Some(hterm) = f.terminator(head) else { continue };
+            let InstData::Brif { cond: hcond, then_dest: ht, else_dest: he } = *f.inst(hterm) else { continue };
+            if ht.block == he.block {
+                continue;
+            }
+            let hcond = f.resolve(hcond);
+            let (out_t, out_f) = if hcond == rcond {
+                (Some(true), Some(false))
+            } else {
+                (rtest.under(f, hcond, true), rtest.under(f, hcond, false))
+            };
+            let (Some(out_t), Some(out_f)) = (out_t, out_f) else { continue };
+            if out_t == out_f {
+                continue;
+            }
+            // If `retest` is already dominated by one arm of `head`, no join occurred here.
+            if (cfg.preds(ht.block) == [head] && dt.dominates(ht.block, retest))
+                || (cfg.preds(he.block) == [head] && dt.dominates(he.block, retest))
+            {
+                continue;
+            }
+
+            // Identify the single-entry region `R` = {join, optional detour, retest}.
+            let (join, detour) = if retest != head && cfg.preds(retest).len() >= 2 && {
+                let preds = cfg.preds(retest);
+                // Prefer the 3-block diamond `{join, detour, retest}` over treating `retest` alone as `join`.
+                let mut diamond = None;
+                if preds.len() == 2 && f.block_params(retest).is_empty() {
+                    for (j, d) in [(preds[0], preds[1]), (preds[1], preds[0])] {
+                        if j != head
+                            && j != retest
+                            && d != retest
+                            && dt.is_reachable(j)
+                            && dt.is_reachable(d)
+                            && dt.dominates(head, j)
+                            && dt.dominates(j, d)
+                            && cfg.preds(d) == [j]
+                            && f.block_params(d).is_empty()
+                            && let Some(jt) = f.terminator(j)
+                            && let InstData::Brif { then_dest: jt1, else_dest: jt2, .. } = *f.inst(jt)
+                            && ((jt1.block == d && jt2.block == retest) || (jt1.block == retest && jt2.block == d))
+                            && jt1.args.is_empty()
+                            && jt2.args.is_empty()
+                            && let Some(dt_term) = f.terminator(d)
+                            && match *f.inst(dt_term) {
+                                InstData::Jump { dest } => dest.block == retest && dest.args.is_empty(),
+                                InstData::Invoke { normal, .. } => normal.block == retest && normal.args.is_empty(),
+                                _ => false,
+                            }
+                        {
+                            diamond = Some((j, d));
+                            break;
+                        }
+                    }
+                }
+                diamond.is_none()
+            } {
+                (retest, None)
+            } else if cfg.preds(retest).len() == 1 && f.block_params(retest).is_empty() {
+                let j = cfg.preds(retest)[0];
+                if j == head || j == retest || !dt.is_reachable(j) || !dt.dominates(head, j) {
+                    continue;
+                }
+                let Some(jt) = f.terminator(j) else { continue };
+                let ok_edge = match *f.inst(jt) {
+                    InstData::Jump { dest } => dest.block == retest && dest.args.is_empty(),
+                    InstData::Brif { then_dest, else_dest, .. } => {
+                        (then_dest.block == retest && then_dest.args.is_empty() && else_dest.block != retest)
+                            || (else_dest.block == retest && else_dest.args.is_empty() && then_dest.block != retest)
+                    }
+                    _ => false,
+                };
+                if !ok_edge {
+                    continue;
+                }
+                (j, None)
+            } else if cfg.preds(retest).len() == 2 && f.block_params(retest).is_empty() {
+                let preds = cfg.preds(retest);
+                let mut found = None;
+                for (j, d) in [(preds[0], preds[1]), (preds[1], preds[0])] {
+                    if j != head
+                        && j != retest
+                        && d != retest
+                        && dt.is_reachable(j)
+                        && dt.is_reachable(d)
+                        && dt.dominates(head, j)
+                        && dt.dominates(j, d)
+                        && cfg.preds(d) == [j]
+                        && f.block_params(d).is_empty()
+                        && let Some(jt) = f.terminator(j)
+                        && let InstData::Brif { then_dest: jt1, else_dest: jt2, .. } = *f.inst(jt)
+                        && ((jt1.block == d && jt2.block == retest) || (jt1.block == retest && jt2.block == d))
+                        && jt1.args.is_empty()
+                        && jt2.args.is_empty()
+                        && let Some(dt_term) = f.terminator(d)
+                        && match *f.inst(dt_term) {
+                            InstData::Jump { dest } => dest.block == retest && dest.args.is_empty(),
+                            InstData::Invoke { normal, .. } => normal.block == retest && normal.args.is_empty(),
+                            _ => false,
+                        }
+                    {
+                        found = Some((j, d));
+                        break;
+                    }
+                }
+                let Some((j, d)) = found else { continue };
+                (j, Some(d))
+            } else {
+                continue;
+            };
+
+            let in_r = |blk: Block| blk == join || blk == retest || detour == Some(blk);
+            if in_r(rt.block) || in_r(re.block) {
+                continue;
+            }
+            // Never duplicate a loop header or self-looping join.
+            if cfg.preds(join).iter().any(|&p| dt.is_reachable(p) && dt.dominates(join, p))
+                || cfg.succs(join).contains(&join)
+            {
+                continue;
+            }
+            // Check region size and side-effect restrictions.
+            let mut r_blocks: SmallVec<[Block; 3]> = SmallVec::new();
+            r_blocks.push(join);
+            if let Some(d) = detour {
+                r_blocks.push(d);
+            }
+            if retest != join {
+                r_blocks.push(retest);
+            }
+            let mut cost = 0usize;
+            let mut r_ok = true;
+            for &rb in &r_blocks {
+                let is_detour = detour == Some(rb);
+                for &i in f.block_insts(rb) {
+                    let d = f.inst(i);
+                    if matches!(d, InstData::LandingPad) {
+                        r_ok = false;
+                        break;
+                    }
+                    if !is_detour
+                        && matches!(
+                            d,
+                            InstData::Call { .. }
+                                | InstData::CallIndirect { .. }
+                                | InstData::Invoke { .. }
+                                | InstData::MemOp { .. }
+                        )
+                    {
+                        r_ok = false;
+                        break;
+                    }
+                    if !matches!(d, InstData::Iconst { .. }) {
+                        cost += 1;
+                    }
+                }
+                if is_detour
+                    && !f.blocks[rb.index()].cold
+                    && f.block_insts(rb).len() > 4
+                    && f.block_insts(rb).iter().any(|&i| {
+                        matches!(
+                            f.inst(i),
+                            InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Invoke { .. }
+                        )
+                    })
+                {
+                    r_ok = false;
+                }
+                if !r_ok || cost > MAX_DUP_REGION_INSTS {
+                    r_ok = false;
+                    break;
+                }
+            }
+            if !r_ok {
+                continue;
+            }
+
+            if !has_incoming {
+                incoming_edges_into(f, &mut incoming);
+                has_incoming = true;
+            }
+            let home_vec = home.get_or_insert_with(|| inst_blocks(f));
+
+            // `rcond` must not be defined inside `R`.
+            if f.value_inst(rcond).is_some_and(|i| in_r(home_vec[i.index()]))
+                || matches!(f.value_def(rcond), ValueDef::Param(pb, _) if in_r(pb))
+            {
+                continue;
+            }
+
+            // Classify every incoming edge of `join` as `true` or `false` w.r.t. `head`.
+            let ht_only = cfg.preds(ht.block) == [head];
+            let he_only = cfg.preds(he.block) == [head];
+            let mut true_edges: SmallVec<[(Inst, u32); 4]> = SmallVec::new();
+            let mut has_false = false;
+            let mut edges_ok = !incoming[join.index()].is_empty();
+            for &(pt, e) in &incoming[join.index()] {
+                if e == 1 && matches!(f.inst(pt), InstData::Invoke { .. }) {
+                    edges_ok = false;
+                    break;
+                }
+                let p = home_vec[pt.index()];
+                if !dt.is_reachable(p) || in_r(p) {
+                    edges_ok = false;
+                    break;
+                }
+                let side = if p == head {
+                    Some(e == 0)
+                } else if ht_only && dt.dominates(ht.block, p) {
+                    Some(true)
+                } else if he_only && dt.dominates(he.block, p) {
+                    Some(false)
+                } else {
+                    None
+                };
+                match side {
+                    Some(true) => true_edges.push((pt, e)),
+                    Some(false) => has_false = true,
+                    None => {
+                        edges_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !edges_ok || true_edges.is_empty() || !has_false {
+                continue;
+            }
+
+            // Collect all values defined inside `R`.
+            let mut def_in_r: SmallVec<[Value; 16]> = SmallVec::new();
+            for &p in f.block_params(join) {
+                def_in_r.push(p);
+            }
+            for &rb in &r_blocks {
+                for &i in f.block_insts(rb) {
+                    for r in f.inst_results(i) {
+                        def_in_r.push(r);
+                    }
+                }
+            }
+
+            let (win_t, win_f) = if out_t { (rt, re) } else { (re, rt) };
+            let (s_t, s_f) = (win_t.block, win_f.block);
+            let s_t_only = cfg.preds(s_t) == [retest];
+            let s_f_only = cfg.preds(s_f) == [retest];
+
+            // Verify every external use of values defined in `R` can be repaired cleanly.
+            let mut region_t_blocks: SmallVec<[Block; 8]> = SmallVec::new();
+            let mut merge_needs: SmallVec<[(Block, SmallVec<[Value; 4]>); 2]> = SmallVec::new();
+            let mut merge_users: SmallVec<[(Block, Block); 8]> = SmallVec::new();
+            let mut ssa_ok = true;
+
+            'blocks: for &u in &f.layout {
+                if in_r(u) {
+                    continue;
+                }
+                let mut used_vals: SmallVec<[Value; 4]> = SmallVec::new();
+                for &i in f.block_insts(u) {
+                    f.for_each_arg(i, |v| {
+                        let v = f.resolve(v);
+                        if def_in_r.contains(&v) && !used_vals.contains(&v) {
+                            used_vals.push(v);
+                        }
+                    });
+                }
+                if used_vals.is_empty() {
+                    continue;
+                }
+                if !dt.is_reachable(u) {
+                    ssa_ok = false;
+                    break 'blocks;
+                }
+                if s_t_only && dt.dominates(s_t, u) {
+                    region_t_blocks.push(u);
+                } else if s_f_only && dt.dominates(s_f, u) {
+                    // Uses on the false side keep original definitions in `R`.
+                } else if s_t_only && s_f_only && dt.dominates(join, u) {
+                    // Find the post-reconvergence merge block `m` directly under `R`.
+                    let mut m = u;
+                    while let Some(id) = dt.idom(m) {
+                        if in_r(id) {
+                            break;
+                        }
+                        m = id;
+                    }
+                    if in_r(m) || m == s_t || m == s_f || incoming[m.index()].is_empty() {
+                        ssa_ok = false;
+                        break 'blocks;
+                    }
+                    // Every incoming edge to `m` must come strictly from `s_t` or `s_f`.
+                    let valid_m = incoming[m.index()].iter().all(|&(qt, qe)| {
+                        if qe == 1 && matches!(f.inst(qt), InstData::Invoke { .. }) {
+                            return false;
+                        }
+                        let q = home_vec[qt.index()];
+                        dt.is_reachable(q) && (dt.dominates(s_t, q) || dt.dominates(s_f, q))
+                    });
+                    if !valid_m {
+                        ssa_ok = false;
+                        break 'blocks;
+                    }
+                    merge_users.push((u, m));
+                    match merge_needs.iter_mut().find(|(mb, _)| *mb == m) {
+                        Some((_, vals)) => {
+                            for v in used_vals {
+                                if !vals.contains(&v) {
+                                    vals.push(v);
+                                }
+                            }
+                        }
+                        None => merge_needs.push((m, used_vals)),
+                    }
+                } else {
+                    ssa_ok = false;
+                    break 'blocks;
+                }
+            }
+            if !ssa_ok {
+                continue;
+            }
+
+            plan = Some(Plan {
+                join,
+                detour,
+                retest,
+                win_t,
+                win_f,
+                true_edges,
+                def_in_r,
+                region_t_blocks,
+                merge_needs,
+                merge_users,
+            });
+            break 'retest;
+        }
+    }
+
+    let Some(p) = plan else {
+        if incoming.capacity() <= 1 << 16 {
+            let _ = THREAD_SCRATCH.try_with(|s| s.borrow_mut().incoming = incoming);
+        }
+        return false;
+    };
+
+    let home_vec = home.unwrap();
+    let s_t = p.win_t.block;
+
+    // 1. Create cloned blocks for the `true` path.
+    let join_t = f.create_block();
+    f.blocks[join_t.index()].cold = f.blocks[p.join.index()].cold;
+    let detour_t = p.detour.map(|d| {
+        let nb = f.create_block();
+        f.blocks[nb.index()].cold = f.blocks[d.index()].cold;
+        nb
+    });
+    let retest_t = if p.retest == p.join {
+        join_t
+    } else {
+        let nb = f.create_block();
+        f.blocks[nb.index()].cold = f.blocks[p.retest.index()].cold;
+        nb
+    };
+
+    let remap_blk = |blk: Block| -> Block {
+        if blk == p.join {
+            join_t
+        } else if Some(blk) == p.detour {
+            detour_t.unwrap()
+        } else if blk == p.retest {
+            retest_t
+        } else {
+            blk
+        }
+    };
+
+    let mut val_map: SmallVec<[(Value, Value); 16]> = SmallVec::new();
+    let orig_params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(p.join));
+    for &op in &orig_params {
+        let np = f.append_block_param(join_t, f.value_type(op));
+        val_map.push((op, np));
+    }
+
+    let map_val = |val_map: &[(Value, Value)], v: Value| -> Value {
+        val_map.iter().find(|&&(o, _)| o == v).map_or(v, |&(_, n)| n)
+    };
+
+    // 2. Clone instructions in `join`, optional `detour`, and `retest`.
+    let mut pairs: SmallVec<[(Block, Block); 3]> = SmallVec::new();
+    pairs.push((p.join, join_t));
+    if let (Some(d), Some(dt_blk)) = (p.detour, detour_t) {
+        pairs.push((d, dt_blk));
+    }
+    if p.retest != p.join {
+        pairs.push((p.retest, retest_t));
+    }
+    let rterm = f.terminator(p.retest).unwrap();
+    for &(orig_b, clone_b) in &pairs {
+        let insts: SmallVec<[Inst; 16]> = SmallVec::from_slice(f.block_insts(orig_b));
+        for old_i in insts {
+            if old_i == rterm {
+                let win_t_args: SmallVec<[Value; 4]> =
+                    f.list(p.win_t.args).iter().map(|&v| map_val(&val_map, f.resolve(v))).collect();
+                let dest = f.block_call(p.win_t.block, &win_t_args);
+                let j = f.make_inst(InstData::Jump { dest }, &[]);
+                f.copy_loc(old_i, j);
+                f.append_inst(clone_b, j);
+                continue;
+            }
+            let data = clone_inst_with_fresh_lists(f, old_i, remap_blk);
+            let res_tys: SmallVec<[Type; 2]> = f.inst_results(old_i).map(|v| f.value_type(v)).collect();
+            let new_i = f.make_inst(data, &res_tys);
+            f.copy_loc(old_i, new_i);
+            resolve_args(f, new_i);
+            f.map_args(new_i, |v| map_val(&val_map, v));
+            f.append_inst(clone_b, new_i);
+            let old_res: SmallVec<[Value; 2]> = f.inst_results(old_i).collect();
+            let new_res: SmallVec<[Value; 2]> = f.inst_results(new_i).collect();
+            for (ov, nv) in old_res.into_iter().zip(new_res) {
+                val_map.push((ov, nv));
+            }
+        }
+    }
+
+    // 3. Fold the original `retest`'s terminator to jump unconditionally to `win_f`.
+    let win_f_args: SmallVec<[Value; 4]> = f.list(p.win_f.args).iter().map(|&v| f.resolve(v)).collect();
+    let win_f_dest = f.block_call(p.win_f.block, &win_f_args);
+    f.insts[rterm.index()] = InstData::Jump { dest: win_f_dest };
+
+    // 4. Redirect `true_edges` to `join_t`.
+    for &(pt, e) in &p.true_edges {
+        edge_mut(f, pt, e as usize).block = join_t;
+    }
+
+    // 5. Insert cloned blocks into `f.layout` right after `retest`.
+    let mut new_blocks: SmallVec<[Block; 3]> = SmallVec::new();
+    new_blocks.push(join_t);
+    if let Some(dt_blk) = detour_t {
+        new_blocks.push(dt_blk);
+    }
+    if retest_t != join_t {
+        new_blocks.push(retest_t);
+    }
+    let at = f.layout.iter().position(|&b| b == p.retest).map_or(f.layout.len(), |k| k + 1);
+    f.layout.splice(at..at, new_blocks);
+
+    // 6. Rewrite uses in `s_t`'s dominator subtree to the cloned values.
+    for &u in &p.region_t_blocks {
+        let insts: SmallVec<[Inst; 16]> = SmallVec::from_slice(f.block_insts(u));
+        for i in insts {
+            let mut hit = false;
+            f.for_each_arg(i, |v| hit |= p.def_in_r.contains(&f.resolve(v)));
+            if hit {
+                if f.inst(i).is_terminator()
+                    || f.inst(i).is_call()
+                    || matches!(f.inst(i), InstData::Return { .. })
+                {
+                    clone_lists(f, i);
+                }
+                resolve_args(f, i);
+                f.map_args(i, |v| map_val(&val_map, v));
+            }
+        }
+    }
+
+    // 7. Repair post-reconvergence merge blocks with new block parameters.
+    for (m, vals) in &p.merge_needs {
+        let mut m_map: SmallVec<[(Value, Value); 4]> = SmallVec::new();
+        for &v in vals {
+            let np = f.append_block_param(*m, f.value_type(v));
+            m_map.push((v, np));
+        }
+        for &(u, um) in &p.merge_users {
+            if um != *m {
+                continue;
+            }
+            let insts: SmallVec<[Inst; 16]> = SmallVec::from_slice(f.block_insts(u));
+            for i in insts {
+                let mut hit = false;
+                f.for_each_arg(i, |v| hit |= vals.contains(&f.resolve(v)));
+                if hit {
+                    if f.inst(i).is_terminator()
+                        || f.inst(i).is_call()
+                        || matches!(f.inst(i), InstData::Return { .. })
+                    {
+                        clone_lists(f, i);
+                    }
+                    resolve_args(f, i);
+                    f.map_args(i, |v| map_val(&m_map, v));
+                }
+            }
+        }
+        let t_args: SmallVec<[Value; 4]> = vals.iter().map(|&v| map_val(&val_map, v)).collect();
+        for &(qt, qe) in &incoming[m.index()] {
+            let q = home_vec[qt.index()];
+            let extra = if dt.dominates(s_t, q) { t_args.as_slice() } else { vals.as_slice() };
+            append_edge_args(f, qt, qe as usize, extra);
+        }
+    }
+
+    if incoming.capacity() <= 1 << 16 {
+        let _ = THREAD_SCRATCH.try_with(|s| s.borrow_mut().incoming = incoming);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2475,5 +3214,275 @@ block4:
             let args = [Val::new(Type::I8, cond), Val::i64(13)];
             check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
         }
+    }
+
+    #[test]
+    fn dup_correlated_join_specializes_string_push_ascii_fast_path() {
+        let src = r#"
+decl @do_reserve(i64, i64, i64) import
+func @f(i32, i64, i64) -> i64 export {
+block0(ch: i32, len: i64, cap: i64):
+  k128 = iconst.i32 128
+  is_ascii = icmp ult ch, k128
+  k1 = iconst.i64 1
+  brif is_ascii, block2(k1), block1
+block1:
+  k2 = iconst.i64 2
+  jump block2(k2)
+block2(utf8_len: i64):
+  avail = isub cap, len
+  need = icmp ugt utf8_len, avail
+  brif need, block3, block4
+block3: cold
+  call @do_reserve(len, cap, utf8_len)
+  jump block4
+block4:
+  brif is_ascii, block5, block6
+block5:
+  k10 = iconst.i64 10
+  jump block7(k10)
+block6:
+  k20 = iconst.i64 20
+  jump block7(k20)
+block7(tag: i64):
+  new_len = iadd len, utf8_len
+  res = iadd new_len, tag
+  return res
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(crate::run_pass("jump_thread", m.bodies[id.index()].as_mut().unwrap(), &cx));
+        crate::run_passes(&["cfg_simplify", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        // Second `brif is_ascii` is eliminated, and ASCII `(cap - len) < 1` folded to `icmp eq`.
+        assert_eq!(ir.matches("brif ").count(), 3, "expected only is_ascii + 2 reserve brifs:\n{ir}");
+        assert!(ir.contains("icmp eq"), "expected (cap - len) < 1 -> cap == len:\n{ir}");
+        for ch in [0i32, 65, 127, 128, 200] {
+            for len in [0i64, 5, 10] {
+                // Keep cap >= len + 2 so the imported @do_reserve is not invoked in interpreter;
+                // also test len > cap (wrapping!) where avail = cap - len wraps to huge unsigned.
+                for cap in [len + 2, len + 5, 0] {
+                    if cap >= len && cap - len < if ch < 128 { 1 } else { 2 } {
+                        continue;
+                    }
+                    let args = [Val::i32(ch), Val::i64(len), Val::i64(cap)];
+                    check_refines(&run_outcome(&orig, id, &args, 200), &run_outcome(&m, id, &args, 200)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dup_correlated_join_rejects_loop_header_and_hot_side_effecting_call() {
+        // Negative 1: join is a loop header -> must not duplicate.
+        let loop_join = parse_module(r#"
+func @f(i8, i64) -> i64 export {
+block0(c: i8, n: i64):
+  k1 = iconst.i64 1
+  brif c, block1(n), block2
+block2:
+  n2 = iadd n, k1
+  jump block1(n2)
+block1(i: i64):
+  j = isub i, k1
+  brif j, block1(j), block3
+block3:
+  brif c, block4, block5
+block4:
+  return i
+block5:
+  return j
+}
+"#).unwrap();
+        let mut m = loop_join.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        assert!(!dup_correlated_join(m.bodies[id.index()].as_mut().unwrap()));
+        verify_module(&m).unwrap();
+
+        // Negative 2: non-cold call directly inside `join` -> must not duplicate.
+        let hot_call = parse_module(r#"
+decl @effect(i64) import
+func @f(i8, i64) -> i64 export {
+block0(c: i8, x: i64):
+  k1 = iconst.i64 1
+  k2 = iconst.i64 2
+  brif c, block1(k1), block1(k2)
+block1(v: i64):
+  call @effect(v)
+  brif c, block2, block3
+block2:
+  r1 = iadd x, v
+  return r1
+block3:
+  r2 = isub x, v
+  return r2
+}
+"#).unwrap();
+        let mut m2 = hot_call.clone();
+        let id2 = m2.decls.func_by_name("f").unwrap();
+        assert!(!dup_correlated_join(m2.bodies[id2.index()].as_mut().unwrap()));
+        verify_module(&m2).unwrap();
+    }
+
+    #[test]
+    fn correlated_eq_and_uext_guards_thread_across_joins_soundly() {
+        // Consecutive `if c == '<' && d < max` followed by `if c == '<'` (with param `d`):
+        // false edge of first `c == '<'` must thread past the second `c == '<'`.
+        let src = r#"
+func @f(i32, i64, i64) -> i64 export {
+block0(c: i32, d: i64, max: i64):
+  lt = iconst.i32 60
+  is_lt = icmp eq c, lt
+  brif is_lt, block1, block3(d)
+block1:
+  ok = icmp ult d, max
+  brif ok, block2, block3(d)
+block2:
+  one = iconst.i64 1
+  d1 = iadd d, one
+  jump block3(d1)
+block3(d_cur: i64):
+  brif is_lt, block4, block5
+block4:
+  ten = iconst.i64 10
+  r1 = iadd d_cur, ten
+  return r1
+block5:
+  return d_cur
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(jump_thread(f));
+        // block3 must be completely eliminated because all 3 incoming edges know `is_lt`.
+        assert_eq!(f.layout.len(), 5, "{}", forge_ir::print::function_to_string(f, Some(&m.decls)));
+        verify_module(&m).unwrap();
+        for c in [59i32, 60, 62] {
+            for d in [0i64, 1, 5] {
+                for max in [0i64, 2, 5] {
+                    let args = [Val::i32(c), Val::i64(d), Val::i64(max)];
+                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                }
+            }
+        }
+
+        // Uext guard: `b: i8 < 128` proves `uext.i32(b) < 128` (positive),
+        // while signed `b: i8 slt 0` must NOT prove `uext.i32(b) slt 0` (negative!).
+        for (guard_cc, query_cc, bound, should_thread) in [
+            ("ult", "ult", 128u32, true),
+            ("ult", "ne", u32::MAX, true),
+            ("slt", "slt", 0u32, false),
+        ] {
+            let usrc = format!(r#"
+func @f(i8, i32) -> i32 export {{
+block0(b: i8, other: i32):
+  k = iconst.i8 {gk}
+  g = icmp {guard_cc} b, k
+  brif g, block1, block2
+block1:
+  ext = uext.i32 b
+  jump block3(ext)
+block2:
+  jump block3(other)
+block3(v: i32):
+  lim = iconst.i32 {bound}
+  q = icmp {query_cc} v, lim
+  brif q, block4, block5
+block4:
+  return v
+block5:
+  z = iconst.i32 0
+  return z
+}}
+"#, gk = if guard_cc == "slt" { 0 } else { 128 });
+            let uorig = parse_module(&usrc).unwrap();
+            let mut um = uorig.clone();
+            let uid = um.decls.func_by_name("f").unwrap();
+            assert_eq!(jump_thread(um.bodies[uid.index()].as_mut().unwrap()), should_thread, "{usrc}");
+            verify_module(&um).unwrap();
+            for b in [0u128, 1, 127, 128, 255] {
+                for other in [0u128, 127, 128, u32::MAX as u128] {
+                    let args = [Val::new(Type::I8, b), Val::new(Type::I32, other)];
+                    check_refines(&run_outcome(&uorig, uid, &args, 100), &run_outcome(&um, uid, &args, 100)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fold_param_compares_folds_dominated_option_char_none_check_and_respects_none_edge() {
+        // Positive: zip(a.chars(), b.chars()) — param `ch` of block3 is always <= 255,
+        // tested against 0xffffffff in downstream block4.
+        let pos = parse_module(r#"
+func @f(i8, i8, i8) -> i32 export {
+block0(sel: i8, a: i8, b: i8):
+  brif sel, block1, block2
+block1:
+  ea = uext.i32 a
+  jump block3(ea)
+block2:
+  eb = uext.i32 b
+  jump block3(eb)
+block3(ch: i32):
+  jump block4(sel)
+block4(s2: i8):
+  none = iconst.i32 4294967295
+  is_some = icmp ne ch, none
+  brif is_some, block5, block6
+block5:
+  return ch
+block6:
+  z = iconst.i32 0
+  return z
+}
+"#).unwrap();
+        let mut m = pos.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        assert!(fold_param_compares(m.bodies[id.index()].as_mut().unwrap()));
+        verify_module(&m).unwrap();
+        for sel in [0i8, 1] {
+            for a in [0u128, 65, 255] {
+                for b in [0u128, 128, 255] {
+                    let args = [Val::i8(sel), Val::new(Type::I8, a), Val::new(Type::I8, b)];
+                    check_refines(&run_outcome(&pos, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                }
+            }
+        }
+
+        // Negative: one incoming edge actually passes 0xffffffff -> must NOT fold!
+        let neg = parse_module(r#"
+func @f(i8, i8) -> i32 export {
+block0(sel: i8, a: i8):
+  brif sel, block1, block2
+block1:
+  ea = uext.i32 a
+  jump block3(ea)
+block2:
+  n = iconst.i32 4294967295
+  jump block3(n)
+block3(ch: i32):
+  jump block4(sel)
+block4(s2: i8):
+  none = iconst.i32 4294967295
+  is_some = icmp ne ch, none
+  brif is_some, block5, block6
+block5:
+  return ch
+block6:
+  z = iconst.i32 0
+  return z
+}
+"#).unwrap();
+        let mut m2 = neg.clone();
+        let id2 = m2.decls.func_by_name("f").unwrap();
+        assert!(!fold_param_compares(m2.bodies[id2.index()].as_mut().unwrap()));
+        verify_module(&m2).unwrap();
     }
 }

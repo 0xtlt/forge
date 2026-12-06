@@ -157,7 +157,7 @@ fn validate_wasm_object(bytes: &[u8]) -> ParsedWasmObj {
                         j += 1;
                         let off = read_uleb(bytes, &mut j);
                         let idx = read_uleb(bytes, &mut j);
-                        if matches!(rtype, 3 | 4 | 5) {
+                        if matches!(rtype, 3..=5) {
                             let _addend = read_sleb32(bytes, &mut j);
                         }
                         if let Some(p) = prev_off {
@@ -2858,4 +2858,75 @@ fn verbatim_x01_symbols_strip_prefix_on_wasm() {
     assert!(bytes.windows(b"_ZN4Demo3runEv".len()).any(|w| w == b"_ZN4Demo3runEv"));
     assert!(bytes.windows(b"_ZN4Demo5valueE".len()).any(|w| w == b"_ZN4Demo5valueE"));
     assert!(!bytes.windows(b"\x01_ZN".len()).any(|w| w == b"\x01_ZN"));
+}
+
+/// Equal switch cases: the first one wins, as in the other backends, the
+/// interpreter and `cfg_simplify`. Also when the first goes to the default.
+#[test]
+fn runtime_switch_first_equal_case_wins() {
+    let Some(rust_lld) = runtime_linker() else { return };
+    let ir = r#"
+ptr32
+func @pick(i32) -> i32 export {
+block0(x: i32):
+  switch x, block3 [1: block1, 1: block2, 2: block2, 3: block1, 5: block3, 5: block1]
+block1:
+  a = iconst.i32 10
+  return a
+block2:
+  b = iconst.i32 20
+  return b
+block3:
+  c = iconst.i32 30
+  return c
+}
+"#;
+    let m = forge_ir::parse::parse_module(ir).unwrap();
+    let obj = compile_wasm_module(&m);
+    let tmp = std::env::temp_dir().join(format!("forge-wasm-switch-dup-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let (obj_path, wasm_path) = (tmp.join("pick.o"), tmp.join("pick.wasm"));
+    std::fs::write(&obj_path, &obj).unwrap();
+    let link = std::process::Command::new(&rust_lld)
+        .args(["-flavor", "wasm", "--no-entry", "--export=pick"])
+        .arg(&obj_path)
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .expect("failed to run rust-lld");
+    assert!(link.status.success(), "rust-lld failed: {}", String::from_utf8_lossy(&link.stderr));
+    let js = format!(
+        r#"
+        const m = new WebAssembly.Module(require("fs").readFileSync({:?}));
+        const pick = new WebAssembly.Instance(m).exports.pick;
+        const got = [1, 2, 3, 5, 0].map(pick);
+        if (got.join() !== "10,20,10,30,30") {{ console.error("got " + got.join()); process.exit(1); }}
+        "#,
+        wasm_path.to_string_lossy()
+    );
+    let run = std::process::Command::new("node").args(["-e", &js]).output().expect("failed to run node");
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn compacts_more_than_128_simultaneously_live_locals() {
+    use std::fmt::Write as _;
+    let mut ir = String::from("ptr32\ndecl @src() -> i32 import\nfunc @f(i32) -> i32 export {\nblock0(p: i32):\n");
+    writeln!(ir, "  v0 = call @src()").unwrap();
+    for i in 1..=130 {
+        writeln!(ir, "  v{i} = call @src()").unwrap();
+    }
+    writeln!(ir, "  acc0 = iadd p, v0\n  acc1 = iadd acc0, v0").unwrap();
+    for i in 1..=130 {
+        writeln!(ir, "  t{i}a = iadd acc{i}, v{i}\n  t{i}b = iadd t{i}a, v{i}\n  acc{} = iadd t{i}b, v{i}", i + 1).unwrap();
+    }
+    writeln!(ir, "  z = iconst.i32 0\n  cond = icmp eq acc131, z\n  brif cond, block2, block1").unwrap();
+    writeln!(ir, "block1:\n  _d = call @src()\n  jump block2").unwrap();
+    writeln!(ir, "block2:\n  return acc131\n}}").unwrap();
+    let m = forge_ir::parse::parse_module(&ir).unwrap();
+    forge_ir::verify::verify_module(&m).unwrap();
+    let compiled = crate::lower::compile_function(&m.decls, m.bodies.iter().flatten().next().unwrap()).unwrap();
+    assert!(declared_locals(&compiled.code) >= 131);
+    let _ = validate_wasm_object(&compile_wasm_module(&m));
 }

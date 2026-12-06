@@ -317,6 +317,20 @@ pub struct DataDecl {
     #[serde(with = "serde_bytes")]
     pub bytes: Vec<u8>,
     pub relocs: Vec<DataReloc>,
+    /// Keep this definition even when no IR reference reaches it (`#[used]`).
+    #[serde(skip)]
+    pub used: bool,
+    /// Object section from `#[link_section]`, in the target's own syntax.
+    #[serde(skip)]
+    pub section: Option<String>,
+}
+
+impl DataDecl {
+    /// Does something outside the IR use this object (an exported symbol, a
+    /// loader table, a section a linker or runtime walks)?
+    pub fn is_root(&self) -> bool {
+        self.linkage != Linkage::Local || self.used || self.kind.is_macho_initializer() || self.section.is_some()
+    }
 }
 
 /// Source-level debug information of a module: what the object writer
@@ -417,6 +431,9 @@ pub struct ModuleDecls {
     /// feature, so it agrees with `cfg(target_feature = "simd128")`.
     #[serde(skip)]
     pub wasm_simd: bool,
+    /// Enables x86-64-specific cost decisions in the optimizer.
+    #[serde(skip)]
+    pub x86_64: bool,
     /// Source-level debug information (`-Cdebuginfo`); `None` without it.
     pub debug: Option<Box<DebugInfo>>,
     #[serde(skip)]
@@ -497,6 +514,8 @@ impl ModuleDecls {
             align: 1,
             bytes: Vec::new(),
             relocs: Vec::new(),
+            used: false,
+            section: None,
         });
         self.data_names.insert_unique_with_hash(hash, id.0);
         id
@@ -926,10 +945,12 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         out.decls.rename_data(e, n);
                         out.decls.push_data_unique_hash(d, hash)
                     } else {
+                        let ed = &mut out.decls.datas[e.index()];
+                        ed.used |= d.used;
                         if d.linkage.supersedes(el) {
-                            let ed = &mut out.decls.datas[e.index()];
                             ed.linkage = d.linkage;
                             ed.kind = d.kind;
+                            ed.section = d.section.take();
                         } else {
                             keep = false;
                         }
@@ -1046,7 +1067,11 @@ fn merged_file(od: &mut DebugInfo, files: &mut FxHashMap<String, u32>, file_map:
     if *slot == u32::MAX {
         let name = &d.files[file as usize];
         // A name relative to another directory than the result's.
-        let full = if name.starts_with('/') || d.comp_dir == od.comp_dir { name.clone() } else { format!("{}/{name}", d.comp_dir) };
+        let full = if d.comp_dir == od.comp_dir || name.starts_with('/') || std::path::Path::new(name).is_absolute() {
+            name.clone()
+        } else {
+            format!("{}/{name}", d.comp_dir)
+        };
         *slot = *files.entry(full).or_insert_with_key(|full| {
             od.files.push(full.clone());
             od.files.len() as u32 - 1
@@ -1106,7 +1131,7 @@ pub fn remove_datas(m: &mut Module, dead: &BitSet) -> usize {
 /// literals, vtables. Their address identifies nothing, so two with the same
 /// contents can be one object.
 fn is_anon_const(d: &DataDecl) -> bool {
-    d.linkage == Linkage::Local && d.kind == DataKind::ReadOnly && d.name.starts_with("__forge_alloc.")
+    d.linkage == Linkage::Local && d.kind == DataKind::ReadOnly && d.section.is_none() && d.name.starts_with("__forge_alloc.")
 }
 
 /// Merges anonymous read-only constants with identical contents (bytes,
@@ -1284,18 +1309,18 @@ mod name_index_tests {
         for i in (0..500).step_by(2) {
             decls.rename_func(ids[i], format!("renamed_{i}"));
         }
-        for i in 0..500 {
+        for (i, &id) in ids.iter().enumerate() {
             if i % 2 == 0 {
                 assert_eq!(decls.func_by_name(&format!("sym_{i}")), None);
-                assert_eq!(decls.func_by_name(&format!("renamed_{i}")), Some(ids[i]));
+                assert_eq!(decls.func_by_name(&format!("renamed_{i}")), Some(id));
             } else {
-                assert_eq!(decls.func_by_name(&format!("sym_{i}")), Some(ids[i]));
+                assert_eq!(decls.func_by_name(&format!("sym_{i}")), Some(id));
             }
         }
         decls.rebuild_indices();
-        for i in 0..500 {
+        for (i, &id) in ids.iter().enumerate() {
             let expected = if i % 2 == 0 { format!("renamed_{i}") } else { format!("sym_{i}") };
-            assert_eq!(decls.func_by_name(&expected), Some(ids[i]));
+            assert_eq!(decls.func_by_name(&expected), Some(id));
         }
     }
 }

@@ -233,6 +233,21 @@ fn a_wrong_metadata_table_is_refused() {
 }
 
 #[test]
+fn builds_the_selected_package_outside_the_default_members() {
+    let sandbox = Sandbox::new("workspace-root");
+    let project = sandbox.project();
+    fs::write(project.join("Cargo.toml"), format!("{}\n[workspace]\nmembers = [\"other\"]\ndefault-members = [\"other\"]\n", FILES[0].1)).unwrap();
+    fs::create_dir_all(project.join("other/src")).unwrap();
+    fs::write(project.join("other/Cargo.toml"), "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(project.join("other/src/main.rs"), "fn main() {}\n").unwrap();
+
+    let out = sandbox.build(&["--package", "distdemo", "--targets", "host", "--format", "none", "--json"]);
+    let result = json(&out);
+    let artifact = result["targets"][0]["artifacts"][0]["path"].as_str().unwrap();
+    assert_eq!(run(&project, artifact, &[]), "hello from distdemo 0.4.2\n");
+}
+
+#[test]
 fn the_host_is_built_packed_and_checksummed() {
     let sandbox = Sandbox::new("host");
     let out_dir = sandbox.0.join("out");

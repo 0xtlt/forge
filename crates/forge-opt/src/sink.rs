@@ -22,17 +22,23 @@ use forge_ir::*;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
+use crate::util::{make1, resolve_args};
+
+/// Maximum number of distinct branch/switch arms into which an `iconst` may be
+/// cloned when it is unused in the defining block and on at least one other arm.
+const MAX_CONST_CLONE_ARMS: usize = 3;
 
 fn sinkable(d: &InstData, loads_ok: bool) -> bool {
     if let InstData::Load { flags, .. } = *d {
         return loads_ok && flags.contains(MemFlags::READONLY);
     }
-    // Constants and addresses are placed by `fsched` and the backend.
+    // Floating/vector constants and addresses are placed by `fsched` and the
+    // backend; integer constants sink into dominated cold/switch arms so hot
+    // loops with calls do not materialize dead immediates every iteration.
     d.is_pure()
         && !matches!(
             d,
-            InstData::Iconst { .. }
-                | InstData::Fconst { .. }
+            InstData::Fconst { .. }
                 | InstData::Vconst { .. }
                 | InstData::StackAddr { .. }
                 | InstData::SymbolAddr { .. }
@@ -69,6 +75,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         if !has_target(b) {
             continue;
         }
+        let succ_count = cfg.succs(b).len();
         let targets: SmallVec<[Block; 2]> = cfg.succs(b).iter().copied().filter(|&t| target_of(b, t)).collect();
         moved.clear();
         let n = f.block_insts(b).len();
@@ -77,13 +84,14 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         let mut loads_ok = f.terminator(b).is_some_and(|t| matches!(f.inst(t), InstData::Brif { .. } | InstData::Switch { .. }));
         for k in (0..n.saturating_sub(1)).rev() {
             let i = f.block_insts(b)[k];
-            let d = f.inst(i);
+            let d = *f.inst(i);
             loads_ok &= d.is_pure()
                 || matches!(d, InstData::Load { flags, .. } if flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::VOLATILE));
-            if !sinkable(d, loads_ok) {
+            if !sinkable(&d, loads_ok) {
                 continue;
             }
-            let mut target: Option<Block> = None;
+            let is_iconst = matches!(d, InstData::Iconst { .. });
+            let mut used_targets: SmallVec<[Block; 4]> = SmallVec::new();
             let mut ok = true;
             'uses: for r in f.inst_results(i) {
                 for &u in &users[r.index()] {
@@ -92,26 +100,72 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
                         ok = false;
                         break 'uses;
                     }
-                    match target {
-                        Some(t) if dt.dominates(t, ub) => {}
-                        Some(_) => {
+                    let Some(&t) = targets.iter().find(|&&t| dt.dominates(t, ub)) else {
+                        ok = false;
+                        break 'uses;
+                    };
+                    if !used_targets.contains(&t) {
+                        if !is_iconst && !used_targets.is_empty() {
                             ok = false;
                             break 'uses;
                         }
-                        None => match targets.iter().find(|&&t| dt.dominates(t, ub)) {
-                            Some(&t) => target = Some(t),
-                            None => {
-                                ok = false;
-                                break 'uses;
-                            }
-                        },
+                        used_targets.push(t);
+                        if used_targets.len() > MAX_CONST_CLONE_ARMS {
+                            ok = false;
+                            break 'uses;
+                        }
                     }
                 }
             }
             // An unused instruction is left to dce.
-            let Some(t) = target.filter(|_| ok) else { continue };
-            inst_block[i.index()] = t;
-            moved.push((i, t));
+            if !ok || used_targets.is_empty() {
+                continue;
+            }
+            if used_targets.len() == 1 {
+                let t = used_targets[0];
+                inst_block[i.index()] = t;
+                moved.push((i, t));
+            } else if is_iconst && used_targets.len() < succ_count {
+                // Clone the integer constant into the strict subset of single-
+                // predecessor arms that use it; the remaining arm(s) no longer
+                // materialize it.
+                let r = f.first_result(i);
+                let ty = f.value_type(r);
+                let orig_users = users[r.index()].clone();
+                let mut clones: SmallVec<[(Block, Value); 4]> = SmallVec::new();
+                for &t in &used_targets {
+                    let (ci, cv) = make1(f, d, ty);
+                    f.copy_loc(i, ci);
+                    if inst_block.len() <= ci.index() {
+                        inst_block.resize(ci.index() + 1, Block::INVALID);
+                    }
+                    if users.len() <= cv.index() {
+                        users.resize_with(cv.index() + 1, SmallVec::new);
+                    }
+                    inst_block[ci.index()] = t;
+                    moved.push((ci, t));
+                    clones.push((t, cv));
+                }
+                let mut rewritten: SmallVec<[Inst; 4]> = SmallVec::new();
+                for u in orig_users {
+                    if rewritten.contains(&u) {
+                        continue;
+                    }
+                    rewritten.push(u);
+                    let ub = inst_block[u.index()];
+                    let &(_, cv) = clones.iter().find(|&&(t, _)| dt.dominates(t, ub)).unwrap();
+                    if f.inst(u).is_terminator()
+                        || f.inst(u).is_call()
+                        || matches!(f.inst(u), InstData::Return { .. })
+                    {
+                        crate::thread::clone_lists(f, u);
+                    }
+                    resolve_args(f, u);
+                    f.map_args(u, |v| if v == r { cv } else { v });
+                    users[cv.index()].push(u);
+                }
+                inst_block[i.index()] = Block::INVALID;
+            }
         }
         if moved.is_empty() {
             continue;
@@ -252,5 +306,123 @@ block2: cold
         let pad = f.block_insts(f.layout[2]);
         assert!(matches!(f.inst(pad[0]), InstData::LandingPad));
         assert!(matches!(f.inst(pad[1]), InstData::Binary { op: BinaryOp::Imul, .. }));
+    }
+
+    #[test]
+    fn sinks_cold_switch_arm_iconsts_out_of_hot_loop_dominator() {
+        use forge_interp::{check_refines, run_outcome};
+        let (orig, m, changed) = apply(r#"
+func @f(i32, i32) -> i32 export {
+block0(c: i32, next: i32):
+  k0 = iconst.i32 0
+  jump block1(k0, c)
+block1(acc: i32, cur: i32):
+  c_slash = iconst.i32 47
+  c_at = iconst.i32 64
+  c_tick = iconst.i32 96
+  c_tilde = iconst.i32 126
+  c_dollar = iconst.i32 36
+  switch cur, block3 [92: block2]
+block2: cold
+  q1 = icmp eq next, c_slash
+  q2 = icmp eq next, c_at
+  q3 = icmp eq next, c_tick
+  q4 = icmp eq next, c_tilde
+  q5 = icmp eq next, c_dollar
+  o1 = bor q1, q2
+  o2 = bor q3, q4
+  o3 = bor o1, o2
+  o4 = bor o3, q5
+  ext = uext.i32 o4
+  jump block4(ext)
+block3:
+  one = iconst.i32 1
+  acc1 = iadd acc, one
+  next_cur = isub cur, one
+  brif next_cur, block1(acc1, next_cur), block4(acc1)
+block4(res: i32):
+  return res
+}
+"#);
+        assert!(changed);
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.body(id).unwrap();
+        // Hot loop header block1 must no longer materialize any of the 5 cold punctuation constants.
+        let b1 = f.layout[1];
+        assert!(
+            !f.block_insts(b1).iter().any(|&i| matches!(f.inst(i), InstData::Iconst { .. })),
+            "expected all 5 cold iconsts sunk out of loop header:\n{}",
+            forge_ir::print::function_to_string(f, Some(&m.decls))
+        );
+        let b2 = f.layout[2];
+        let sunk_consts = f.block_insts(b2).iter().filter(|&&i| matches!(f.inst(i), InstData::Iconst { .. })).count();
+        assert_eq!(sunk_consts, 5);
+        for c in [1i32, 3, 92] {
+            for next in [47i32, 64, 96, 126, 36, 65] {
+                let args = [Val::i32(c), Val::i32(next)];
+                check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn clones_iconst_into_strict_subset_of_switch_arms_but_not_into_all_arms_or_deeper_loop() {
+        use forge_interp::{check_refines, run_outcome};
+        // Strict subset (2 of 3 switch arms): constant sinks out of switch block.
+        let (orig, m, changed) = apply(r#"
+func @f(i32, i32) -> i32 export {
+block0(tag: i32, x: i32):
+  k = iconst.i32 42
+  switch tag, block3 [1: block1, 2: block2]
+block1:
+  r1 = iadd x, k
+  return r1
+block2:
+  r2 = isub x, k
+  return r2
+block3:
+  return x
+}
+"#);
+        assert!(changed);
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.body(id).unwrap();
+        assert_eq!(f.block_insts(f.layout[0]).len(), 1);
+        for tag in [0i32, 1, 2, 99] {
+            for x in [-10i32, 0, 50] {
+                let args = [Val::i32(tag), Val::i32(x)];
+                check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+        }
+
+        // Negative: used in ALL arms of a 2-way brif -> must NOT clone.
+        assert!(!apply(r#"
+func @f(i8, i32) -> i32 export {
+block0(cond: i8, x: i32):
+  k = iconst.i32 42
+  brif cond, block1, block2
+block1:
+  r1 = iadd x, k
+  return r1
+block2:
+  r2 = isub x, k
+  return r2
+}
+"#).2);
+
+        // Negative (loop-depth safety): constant in preheader used inside a loop
+        // header (2 preds) must NEVER sink into the deeper loop.
+        assert!(!apply(r#"
+func @f(i32) -> i32 export {
+block0(n: i32):
+  step = iconst.i32 1
+  brif n, block1(n), block2
+block1(i: i32):
+  j = isub i, step
+  brif j, block1(j), block2
+block2:
+  return n
+}
+"#).2);
     }
 }

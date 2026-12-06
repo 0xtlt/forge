@@ -373,8 +373,8 @@ impl State<'_> {
                     Some(if b < 0 { 0 } else { b as u128 })
                 }
                 (Some(_), true, false) => None,
-                // x < y for some y in the same domain: x <= max - 1.
-                (None, fs, s) if strict && fs == s => Some(max - 1),
+                // x < y for some y within x's width: x <= max - 1.
+                (None, fs, s) if strict && fs == s && f.value_type(y).bits() <= ty.bits() => Some(max - 1),
                 (None, ..) => None,
             };
             if bound.is_some_and(|b| b.checked_add(k).is_some_and(|s| s <= max)) {
@@ -1573,8 +1573,12 @@ fn merge_loads(
         if pms.iter().any(|x| x.block == p) {
             continue;
         }
-        if !dt.is_reachable(p) || f.terminator(p).is_none() {
+        if !dt.is_reachable(p) {
             return false;
+        }
+        let Some(t) = f.terminator(p) else { return false };
+        if !(0..num_edges(f, t)).any(|e| edge(f, t, e).block == b) {
+            continue;
         }
         let mut q = p;
         let mut ok = true;
@@ -1595,6 +1599,9 @@ fn merge_loads(
         } else {
             pms.push(PredMem::scan(f, cx, alias, p, cfg.preds(p) == [d]));
         }
+    }
+    if pms.len() < 2 {
+        return false;
     }
     // Edges into `b`: (index in `pms`, terminator, edge).
     let mut edges: SmallVec<[(usize, Inst, usize); 6]> = SmallVec::new();
@@ -1812,12 +1819,19 @@ fn header_loads(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, cfg: &forge_i
         if !matches!(*f.inst(t), InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. }) {
             return false;
         }
+        let before = edges.len();
         for e in 0..num_edges(f, t) {
             if edge(f, t, e).block == b {
                 edges.push((pms.len(), t, e));
             }
         }
+        if edges.len() == before {
+            continue;
+        }
         pms.push((PredMem::scan(f, cx, alias, p, false), dt.dominates(b, p), matches!(*f.inst(t), InstData::Jump { .. })));
+    }
+    if pms.len() < 2 || !pms.iter().any(|&(_, latch, _)| latch) {
+        return false;
     }
     let mut changed = false;
     let mut vals: SmallVec<[Option<Value>; 4]> = SmallVec::new();
@@ -4091,5 +4105,155 @@ block3:
 }
 "#;
         assert_eq!(loads_after_cse(body, &JOIN_CASES), 1);
+    }
+
+    #[test]
+    fn header_load_skips_stale_predecessor_after_branch_fold() {
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(p: i64, c: i64):
+  zero = iconst.i64 0
+  brif c, block1, block4
+block4:
+  jump block3(zero)
+block1:
+  brif c, block2, block3(zero)
+block2:
+  return zero
+block3(i: i64):
+  v = load.i64 p
+  one = iconst.i64 1
+  j = iadd i, one
+  two = iconst.i64 2
+  done = icmp uge j, two
+  brif done, block6, block5
+block5:
+  store j, p
+  jump block3(j)
+block6:
+  return v
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        cse(f, &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let a = run_outcome(&orig, id, &[Val::i64(0), Val::i64(1)], 200);
+        let b = run_outcome(&m, id, &[Val::i64(0), Val::i64(1)], 200);
+        forge_interp::check_refines(&a, &b).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    }
+
+    #[test]
+    fn merge_load_skips_stale_predecessor_after_branch_fold() {
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(q: i64, c: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  p = stack_addr ss0
+  store c, p
+  brif c, block1, block4
+block4:
+  store one, p
+  jump block3
+block1:
+  store c, q
+  brif c, block2, block3
+block2:
+  return zero
+block3:
+  v = load.i64 p
+  return v
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        cse(f, &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        let b1 = f.layout[2];
+        assert!(
+            !f.block_insts(b1).iter().any(|&i| matches!(f.inst(i), InstData::Load { .. })),
+            "{f}"
+        );
+        for c in [0, 1] {
+            let a = run_outcome(&orig, id, &[Val::i64(0), Val::i64(c)], 200);
+            let b = run_outcome(&m, id, &[Val::i64(0), Val::i64(c)], 200);
+            forge_interp::check_refines(&a, &b).unwrap_or_else(|e| panic!("c={c}: {e}\n{m}"));
+        }
+    }
+
+    #[test]
+    fn cross_width_upper_bound_does_not_prove_add_no_overflow() {
+        let wide_src = r#"
+func @f(i32, i64) -> i8, i8 export {
+block0(x: i32, y: i64):
+  zero = iconst.i8 0
+  wx = uext.i64 x
+  c = icmp ult wx, y
+  brif c, block1, block2
+block1:
+  one = iconst.i32 1
+  sum, ov = uadd_overflow x, one
+  lt = icmp ult x, sum
+  return ov, lt
+block2:
+  return zero, zero
+}
+"#;
+        let orig = forge_ir::parse::parse_module(wide_src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        cse(f, &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        for (x, y) in [(u32::MAX, 1i64 << 32), (u32::MAX - 1, 1i64 << 32), (0, 0)] {
+            let args = [Val::new(Type::I32, x as u128), Val::i64(y)];
+            let a = run_outcome(&orig, id, &args, 200);
+            let b = run_outcome(&m, id, &args, 200);
+            forge_interp::check_refines(&a, &b).unwrap_or_else(|e| panic!("x={x}, y={y}: {e}\n{m}"));
+        }
+
+        let same_src = r#"
+func @f(i32, i32) -> i8, i8 export {
+block0(x: i32, y: i32):
+  zero = iconst.i8 0
+  c = icmp ult x, y
+  brif c, block1, block2
+block1:
+  one = iconst.i32 1
+  sum, ov = uadd_overflow x, one
+  lt = icmp ult x, sum
+  return ov, lt
+block2:
+  return zero, zero
+}
+"#;
+        let orig = forge_ir::parse::parse_module(same_src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        cse(f, &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        let term = f.terminator(f.layout[1]).unwrap();
+        let InstData::Return { args } = *f.inst(term) else { panic!("{f}") };
+        let folded: Vec<_> = f.list(args).iter().map(|&v| iconst_of(f, v).map(|(_, k)| k)).collect();
+        assert_eq!(folded, vec![Some(0), Some(1)], "{f}");
+        for (x, y) in [(0, 1), (u32::MAX - 1, u32::MAX), (u32::MAX, u32::MAX)] {
+            let args = [Val::new(Type::I32, x as u128), Val::new(Type::I32, y as u128)];
+            let a = run_outcome(&orig, id, &args, 200);
+            let b = run_outcome(&m, id, &args, 200);
+            forge_interp::check_refines(&a, &b).unwrap_or_else(|e| panic!("x={x}, y={y}: {e}\n{m}"));
+        }
     }
 }

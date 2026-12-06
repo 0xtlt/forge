@@ -36,6 +36,7 @@ extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
+#[cfg(forge_rustc_1_100)]
 extern crate rustc_structures;
 extern crate rustc_symbol_mangling;
 extern crate rustc_target;
@@ -66,11 +67,38 @@ use rustc_data_structures::unord::UnordSet;
 use rustc_middle::dep_graph::WorkProductMap;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::config::OutputFilenames;
+#[cfg(forge_rustc_1_100)]
 use rustc_session::{CodegenBackendInit, EarlySession, IncrCompSession, Session};
+#[cfg(not(forge_rustc_1_100))]
+use rustc_session::{IncrCompSession, Session};
 use rustc_span::{Symbol, sym};
 use rustc_target::spec::{Arch, Env, Os};
 
-pub struct ForgeCodegenBackend;
+#[cfg(forge_rustc_1_100)]
+pub(crate) use rustc_structures::{CrateType, NativeLibKind};
+#[cfg(not(forge_rustc_1_100))]
+pub(crate) use rustc_session::config::CrateType;
+#[cfg(not(forge_rustc_1_100))]
+pub(crate) use rustc_attr_ir::NativeLibKind;
+
+#[cfg(forge_rustc_1_100)]
+pub(crate) type InitSession = EarlySession;
+#[cfg(not(forge_rustc_1_100))]
+pub(crate) type InitSession = Session;
+
+pub struct ForgeCodegenBackend {
+    #[cfg(not(forge_rustc_1_100))]
+    thin_lto: std::sync::atomic::AtomicBool,
+}
+
+impl ForgeCodegenBackend {
+    fn new() -> Self {
+        ForgeCodegenBackend {
+            #[cfg(not(forge_rustc_1_100))]
+            thin_lto: std::sync::atomic::AtomicBool::new(driver::crate_wide_opt(false)),
+        }
+    }
+}
 
 /// Whether `target` uses the x86-64 Win64 ABI and COFF format (`x86_64-pc-windows-gnu`
 /// or `x86_64-pc-windows-msvc`).
@@ -84,60 +112,81 @@ pub(crate) fn is_win64(target: &rustc_target::spec::Target) -> bool {
     target.arch == Arch::X86_64 && target.is_like_windows
 }
 
+#[inline]
+pub(crate) fn layout_align(layout: rustc_middle::ty::layout::TyAndLayout<'_>) -> rustc_abi::Align {
+    #[cfg(forge_rustc_1_102)]
+    {
+        layout.align
+    }
+    #[cfg(not(forge_rustc_1_102))]
+    {
+        *layout.align
+    }
+}
+
+fn init_common(sess: &InitSession) {
+    use rustc_session::config::LtoCli;
+    #[cfg(forge_rustc_1_100)]
+    let lto = sess.early_lto();
+    #[cfg(not(forge_rustc_1_100))]
+    let lto = sess.opts.cg.lto;
+    // `-C lto` (cargo's `lto = true`, "fat", "thin") is Forge's
+    // whole-program mode (see `lto`): the crate that links reads the
+    // Forge IR its dependencies wrote next to their rlibs (cargo builds
+    // them with `-C linker-plugin-lto`) and links what has none (the
+    // prebuilt std) from its rlib.
+    match (sess.target.requires_lto, lto) {
+        (true, _) => sess.dcx().fatal("rustc_codegen_forge does not support targets that require LTO"),
+        (false, LtoCli::Yes | LtoCli::Fat | LtoCli::NoParam | LtoCli::Thin) if sess.opts.incremental.is_some() => {
+            sess.dcx().fatal("rustc_codegen_forge: `-C lto` needs a non-incremental build (set `incremental = false` in the profile)")
+        }
+        (false, _) => {}
+    }
+    // Refuse targets Forge has no ABI / object format for before any
+    // code is generated.
+    if let Err(e) = backend::check_target(&sess.target.llvm_target) {
+        sess.dcx().fatal(format!("rustc_codegen_forge: {e}"));
+    }
+    if sess.target.arch == Arch::Wasm32 {
+        if sess.opts.cg.panic.unwrap_or(sess.target.panic_strategy).unwinds() {
+            sess.dcx().fatal("rustc_codegen_forge: wasm32 panic=unwind requires LLVM; use -Cpanic=abort with Forge");
+        }
+        let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+        let atomics = sess.target.features
+            .split(',')
+            .chain(sess.opts.cg.target_feature.split(','))
+            .rev()
+            .find_map(|f| match f {
+                "+atomics" => Some(true),
+                "-atomics" => Some(false),
+                _ => None,
+            })
+            .unwrap_or(cpu == "bleeding-edge");
+        if atomics {
+            sess.dcx().fatal("rustc_codegen_forge: wasm32 +atomics requires LLVM; Forge only supports unshared memory");
+        }
+    }
+    // Exploit mitigations Forge does not implement must not vanish
+    // silently: say which ones the code compiled here lacks.
+    for missing in unsupported_mitigations(&sess.opts) {
+        sess.dcx().warn(format!(
+            "rustc_codegen_forge: {missing} is not implemented by the Forge backend; this crate's code is built without it (use `forge build --llvm`, or drop the flag)"
+        ));
+    }
+    // rustc's jobserver client (`jobserver::Proxy`) has installed the
+    // `jobserver` crate's `SIGUSR1` handler, which neither restarts
+    // reads nor resets itself: macOS cannot report that, so say it.
+    backend::ir::threads::trust_existing_sigusr1();
+}
+
 impl CodegenBackend for ForgeCodegenBackend {
     fn name(&self) -> &'static str {
         "forge"
     }
 
+    #[cfg(forge_rustc_1_100)]
     fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {
-        use rustc_session::config::LtoCli;
-        // `-C lto` (cargo's `lto = true`, "fat", "thin") is Forge's
-        // whole-program mode (see `lto`): the crate that links reads the
-        // Forge IR its dependencies wrote next to their rlibs (cargo builds
-        // them with `-C linker-plugin-lto`) and links what has none (the
-        // prebuilt std) from its rlib.
-        match (sess.target.requires_lto, sess.early_lto()) {
-            (true, _) => sess.dcx().fatal("rustc_codegen_forge does not support targets that require LTO"),
-            (false, LtoCli::Yes | LtoCli::Fat | LtoCli::NoParam | LtoCli::Thin) if sess.opts.incremental.is_some() => {
-                sess.dcx().fatal("rustc_codegen_forge: `-C lto` needs a non-incremental build (set `incremental = false` in the profile)")
-            }
-            (false, _) => {}
-        }
-        // Refuse targets Forge has no ABI / object format for before any
-        // code is generated.
-        if let Err(e) = backend::check_target(&sess.target.llvm_target) {
-            sess.dcx().fatal(format!("rustc_codegen_forge: {e}"));
-        }
-        if sess.target.arch == Arch::Wasm32 {
-            if sess.opts.cg.panic.unwrap_or(sess.target.panic_strategy).unwinds() {
-                sess.dcx().fatal("rustc_codegen_forge: wasm32 panic=unwind requires LLVM; use -Cpanic=abort with Forge");
-            }
-            let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
-            let atomics = sess.target.features
-                .split(',')
-                .chain(sess.opts.cg.target_feature.split(','))
-                .rev()
-                .find_map(|f| match f {
-                    "+atomics" => Some(true),
-                    "-atomics" => Some(false),
-                    _ => None,
-                })
-                .unwrap_or(cpu == "bleeding-edge");
-            if atomics {
-                sess.dcx().fatal("rustc_codegen_forge: wasm32 +atomics requires LLVM; Forge only supports unshared memory");
-            }
-        }
-        // Exploit mitigations Forge does not implement must not vanish
-        // silently: say which ones the code compiled here lacks.
-        for missing in unsupported_mitigations(&sess.opts) {
-            sess.dcx().warn(format!(
-                "rustc_codegen_forge: {missing} is not implemented by the Forge backend; this crate's code is built without it (use `forge build --llvm`, or drop the flag)"
-            ));
-        }
-        // rustc's jobserver client (`jobserver::Proxy`) has installed the
-        // `jobserver` crate's `SIGUSR1` handler, which neither restarts
-        // reads nor resets itself: macOS cannot report that, so say it.
-        backend::ir::threads::trust_existing_sigusr1();
+        init_common(sess);
         CodegenBackendInit {
             global_backend_features: vec![],
             replaced_intrinsics: vec![],
@@ -146,7 +195,23 @@ impl CodegenBackend for ForgeCodegenBackend {
         }
     }
 
-    fn target_config(&self, sess: &EarlySession) -> TargetConfig {
+    #[cfg(not(forge_rustc_1_100))]
+    fn init(&self, sess: &Session) {
+        init_common(sess);
+        self.thin_lto.store(driver::crate_wide_opt(sess.opts.incremental.is_some()), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(not(forge_rustc_1_100))]
+    fn fallback_intrinsics(&self) -> Vec<Symbol> {
+        vec![sym::type_id_eq]
+    }
+
+    #[cfg(not(forge_rustc_1_100))]
+    fn thin_lto_supported(&self) -> bool {
+        self.thin_lto.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn target_config(&self, sess: &InitSession) -> TargetConfig {
         let target_features = match sess.target.arch {
             Arch::AArch64 => match &sess.target.os {
                 Os::MacOs => vec![sym::neon, sym::aes, sym::sha2, sym::sha3, Symbol::intern("fp-armv8"), Symbol::intern("fp16"), Symbol::intern("lse")],
@@ -186,6 +251,7 @@ impl CodegenBackend for ForgeCodegenBackend {
             internal_target_features: UnordSet::from_iter(target_features),
             has_reliable_f16: false,
             has_reliable_f16_math: false,
+            #[cfg(forge_rustc_1_100)]
             has_reliable_f16b: false,
             has_reliable_f128: false,
             has_reliable_f128_math: false,
@@ -265,6 +331,10 @@ impl CodegenBackend for ForgeCodegenBackend {
             Ok(more) => modules.modules.extend(more),
             Err(e) => lto::missing_native_code(sess, e),
         }
+        match driver::lto_assembly_objects(outputs) {
+            Ok(more) => modules.modules.extend(more),
+            Err(e) => sess.dcx().fatal(e),
+        }
         timings::backend_done();
         (modules, products)
     }
@@ -306,7 +376,6 @@ impl CodegenBackend for ForgeCodegenBackend {
 /// The linked `.wasm` files to shrink after `link_binary`: executables and
 /// cdylibs of an optimized `wasm32` build, unless `FORGE_NO_WASM_SHRINK=1`.
 fn wasm_shrink_targets(sess: &Session, crate_info: &CrateInfo, outputs: &OutputFilenames) -> Vec<std::path::PathBuf> {
-    use rustc_structures::CrateType;
     if !cfg!(feature = "backend")
         || !sess.target.is_like_wasm
         || sess.opts.optimize == rustc_session::config::OptLevel::No
@@ -383,7 +452,6 @@ fn unsupported_mitigations(opts: &rustc_session::config::Options) -> Vec<&'stati
 fn windows_std_archive(sess: &Session, info: &mut CrateInfo) -> Option<impl Drop + use<>> {
     use rustc_middle::middle::dependency_format::Linkage;
     use rustc_session::config::{DebugInfo, OptLevel, Strip};
-    use rustc_structures::CrateType;
     use std::hash::Hasher;
 
     if sess.target.llvm_target != "x86_64-pc-windows-gnu"
@@ -444,7 +512,6 @@ fn strip_local_labels(
     compiled_modules: &CompiledModules,
     outputs: &OutputFilenames,
 ) -> Option<std::path::PathBuf> {
-    use rustc_structures::{CrateType, NativeLibKind};
     if !sess.target.is_like_darwin
         || crate_info.crate_types.is_empty()
         || crate_info.crate_types.iter().any(|&t| t != CrateType::Executable)
@@ -650,7 +717,6 @@ fn folded_aliases(crate_info: &CrateInfo, compiled_modules: &CompiledModules) ->
 /// symbols, so backtraces still name them. Unmangled names (`main`,
 /// `#[no_mangle]`, C and C++ symbols) stay exported.
 fn hide_rust_symbols_of_executable(sess: &Session, crate_info: &mut CrateInfo) {
-    use rustc_structures::{CrateType, NativeLibKind};
     if !sess.target.is_like_darwin
         || crate_info.crate_types.is_empty()
         || crate_info.crate_types.iter().any(|&t| t != CrateType::Executable)
@@ -682,14 +748,14 @@ fn hide_rust_symbols_of_executable(sess: &Session, crate_info: &mut CrateInfo) {
 /// Entry point for a hot-plugged codegen backend (`-Zcodegen-backend=...`).
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
-    Box::new(ForgeCodegenBackend)
+    Box::new(ForgeCodegenBackend::new())
 }
 
 /// Whether wasm32 code may use SIMD128: `-Ctarget-feature=+simd128` (or
 /// `+relaxed-simd`, or `-Ctarget-cpu=bleeding-edge`), the last of
 /// `+simd128`/`-simd128` winning, as with LLVM. Off by default, like the
 /// wasm32 targets' base features. `FORGE_WASM_SIMD=1`/`0` overrides it.
-pub(crate) fn wasm_simd_enabled(sess: &EarlySession) -> bool {
+pub(crate) fn wasm_simd_enabled(sess: &InitSession) -> bool {
     if let Some(v) = std::env::var_os("FORGE_WASM_SIMD") {
         return !v.is_empty() && v != "0";
     }

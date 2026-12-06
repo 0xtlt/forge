@@ -53,13 +53,20 @@ use std::path::{Path, PathBuf};
 
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_middle::ty::TyCtxt;
-use rustc_structures::CrateType;
+use crate::CrateType;
 
 use crate::backend::ir;
 
 const MAGIC: &str = "forge-lto 2";
 const MAGIC_BIN: &str = "forge-lto 3";
-const MAGIC_WIRE: &str = "forge-lto 4";
+const MAGIC_WIRE: &str = "forge-lto 6";
+pub(crate) const GENERATED_ASM_EXT: &str = "forge-helpers.asm.o";
+
+#[derive(Clone, Debug)]
+pub(crate) struct AssemblyHelper {
+    pub module: PathBuf,
+    pub bytes: Box<[u8]>,
+}
 
 /// What the whole-program mode asks of a module.
 #[derive(Clone, Debug, Default)]
@@ -74,7 +81,7 @@ pub(crate) enum Role {
     /// names a function only Rust code references. A Rust `dylib` gives the
     /// names other images link against ([`Exports`]): they stay roots of
     /// the reachability walk and keep their linkage.
-    Link { paths: Vec<PathBuf>, localize_statics: bool, exports: Option<Exports> },
+    Link { paths: Vec<PathBuf>, helpers: Vec<AssemblyHelper>, localize_statics: bool, exports: Option<Exports> },
 }
 
 /// The export contract of a Rust `dylib` linked by the whole-program step
@@ -155,6 +162,7 @@ pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
         .map(|d| {
             // (A large zeroed one would take its size in the file.)
             (d.kind == DataKind::Writable || (d.kind == DataKind::Zeroed && d.bytes.len() <= MAX_FROZEN_ZEROED))
+                && d.section.is_none()
                 && matches!(d.linkage, Linkage::Local | Linkage::Hidden | Linkage::Export)
                 && (d.linkage == Linkage::Local || internalizable(&d.name, private, asm_syms, exports))
         })
@@ -256,7 +264,7 @@ fn live(m: &ir::Module) -> (Vec<bool>, Vec<bool>) {
         }
     }
     for (i, d) in decls.datas.iter().enumerate() {
-        if d.linkage != Linkage::Local || d.kind.is_macho_initializer() {
+        if d.is_root() {
             work.push(Symbol::Data(ir::DataId::new(i)));
         }
     }
@@ -324,27 +332,76 @@ pub(crate) fn check_cli_crate_types(sess: &rustc_session::Session, types: &[Crat
     }
 }
 
-/// Whether the module `ir` of `rlib` comes with assembly (`global_asm!`, naked
-/// functions, out-of-line `asm!`), or cannot be read. That code is in an
-/// object of the rlib, not in the module.
-fn has_assembly(rlib: &Path, ir: &Path) -> bool {
+/// Read the generated assembly member separately, or reject any assembly
+/// that cannot accompany the merged Rust module.
+fn assembly_helper(rlib: &Path, ir: &Path, allow_helpers: bool) -> Result<Option<Box<[u8]>>, ()> {
     use object::read::{ReadCache, archive::ArchiveFile};
     use std::io::{BufRead, Read};
     let mut line = String::new();
-    let Ok(f) = std::fs::File::open(ir) else { return true };
-    if std::io::BufReader::new(f).take(1024).read_line(&mut line).is_err() {
-        return true;
-    }
+    let f = std::fs::File::open(ir).map_err(|_| ())?;
+    std::io::BufReader::new(f).take(1024).read_line(&mut line).map_err(|_| ())?;
     if parse_header(line.trim_end_matches('\n')).is_none_or(|h| h.asm > 0) {
-        return true;
+        return Err(());
     }
-    // `global_asm!` and naked functions with literal symbol names need no
-    // symbol from the module, so only the archive tells: Forge writes their
-    // text as a separate `.rcgu.asm.o` member.
-    let Ok(f) = std::fs::File::open(rlib) else { return true };
+    let f = std::fs::File::open(rlib).map_err(|_| ())?;
     let file = ReadCache::new(f);
-    let Ok(archive) = ArchiveFile::parse(&file) else { return true };
-    archive.members().any(|m| m.map_or(true, |m| m.name().ends_with(b".asm.o")))
+    let archive = ArchiveFile::parse(&file).map_err(|_| ())?;
+    let mut helper = None;
+    for member in archive.members() {
+        let member = member.map_err(|_| ())?;
+        if !member.name().ends_with(b".asm.o") {
+            continue;
+        }
+        if !allow_helpers || !member.name().ends_with(GENERATED_ASM_EXT.as_bytes()) || helper.is_some() {
+            return Err(());
+        }
+        let bytes = member.data(&file).map_err(|_| ())?;
+        if !self_contained_helpers(bytes) {
+            return Err(());
+        }
+        helper = Some(bytes.into());
+    }
+    Ok(helper)
+}
+
+fn self_contained_helpers(bytes: &[u8]) -> bool {
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationTarget, SectionFlags, SymbolKind, elf};
+    let Ok(file) = object::File::parse(bytes) else { return false };
+    if file.format() != object::BinaryFormat::Elf || file.architecture() != object::Architecture::X86_64
+        || file.kind() != object::ObjectKind::Relocatable
+    {
+        return false;
+    }
+    let mut text = rustc_hash::FxHashSet::default();
+    for sym in file.symbols() {
+        if matches!(sym.kind(), SymbolKind::File | SymbolKind::Section) {
+            continue;
+        }
+        if sym.kind() != SymbolKind::Text || !sym.is_weak() || !sym.is_definition() {
+            return false;
+        }
+        let Ok(name) = sym.name() else { return false };
+        let Some(index) = sym.section_index() else { return false };
+        let Ok(section) = file.section_by_index(index) else { return false };
+        if !name.starts_with("__forge_asm_x86_") || section.name().ok().and_then(|s| s.strip_prefix(".text.")) != Some(name)
+            || !matches!(section.flags(), SectionFlags::Elf { sh_flags } if sh_flags & u64::from(elf::SHF_GROUP) != 0)
+        {
+            return false;
+        }
+        text.insert(index);
+    }
+    // A helper must have no references into the Rust code or data being
+    // merged. Its unwind records may refer back to its own text sections.
+    !text.is_empty() && file.sections().all(|section| {
+        let name = section.name().ok();
+        let alloc = matches!(section.flags(), SectionFlags::Elf { sh_flags } if sh_flags & u64::from(elf::SHF_ALLOC) != 0);
+        (!alloc || section.size() == 0 || text.contains(&section.index()) || matches!(name, Some(".eh_frame" | ".note.gnu.property")))
+            && section.relocations().all(|(_, reloc)| name == Some(".eh_frame") && match reloc.target() {
+                RelocationTarget::Section(index) => text.contains(&index),
+                RelocationTarget::Symbol(index) => file.symbol_by_index(index).ok().and_then(|s| s.section_index()).is_some_and(|s| text.contains(&s)),
+                _ => false,
+            })
+    })
 }
 
 /// Whether a library writes its module for a dependent that asked for LTO:
@@ -464,6 +521,12 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     let formats = tcx.dependency_formats(());
     let Some(list) = formats.get(&crate_type) else { return Role::None };
     let mut deps = Vec::new();
+    let mut helpers = Vec::new();
+    let allow_helpers = tcx.sess.target.os == rustc_target::spec::Os::Linux
+        && tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+        && tcx.sess.opts.output_types.should_link()
+        && !tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Object)
+        && drops_upstream_objects(tcx.sess);
     let sysroot_libs = tcx.sess.opts.sysroot.path().join("lib").join("rustlib");
     for &cnum in tcx.crates(()) {
         match list.get(cnum) {
@@ -479,12 +542,12 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         let Some(rlib) = src.rlib.as_ref() else { continue };
         let ir = sidecar(rlib);
         if ir.is_file() {
-            // Under `-C lto` rustc drops the rlib's objects, its assembly
-            // object with them, and putting that one back would bring the
-            // crate's code twice: such a crate is linked from its rlib,
-            // and so is the whole program (see `note`).
-            if cli_requested(tcx.sess) && has_assembly(rlib, &ir) {
-                return note(tcx, &format!("crate `{}` has assembly", tcx.crate_name(cnum)));
+            if cli_requested(tcx.sess) {
+                match assembly_helper(rlib, &ir, allow_helpers) {
+                    Ok(Some(bytes)) => helpers.push(AssemblyHelper { module: ir.clone(), bytes }),
+                    Ok(None) => {}
+                    Err(()) => return note(tcx, &format!("crate `{}` has assembly", tcx.crate_name(cnum))),
+                }
             }
             deps.push(ir);
         } else if !(rlib.starts_with(&sysroot_libs) || tcx.is_compiler_builtins(cnum)) {
@@ -492,18 +555,19 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         }
     }
     deps.sort();
+    helpers.sort_unstable_by(|a, b| a.module.cmp(&b.module));
     if deps.is_empty() { return Role::None; }
     if dylib || cdylib {
         // Statics keep their linkage: the export contract names data too,
         // and a dylib's import cells are not this step's to fold.
-        return Role::Link { paths: deps, localize_statics: false, exports: Some(dylib_exports(tcx, crate_type)) };
+        return Role::Link { paths: deps, helpers, localize_statics: false, exports: Some(dylib_exports(tcx, crate_type)) };
     }
     let localize_statics = crate::is_win64(&tcx.sess.target)
         && tcx.sess.opts.debuginfo == rustc_session::config::DebugInfo::None
         && tcx.sess.opts.cg.link_dead_code != Some(true)
         && !tcx.sess.opts.unstable_opts.export_executable_symbols
         && tcx.sess.opts.cg.link_args.is_empty();
-    Role::Link { paths: deps, localize_statics, exports: None }
+    Role::Link { paths: deps, helpers, localize_statics, exports: None }
 }
 
 // ---- libraries without native code ----
@@ -693,7 +757,7 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
     let mut key = Key::new();
     key.field(scan.raw_bytes());
     key.field(base.triple.as_bytes());
-    key.field(&[base.verify as u8, base.function_sections as u8, base.inline_policy as u8]);
+    key.field(&[base.verify as u8, base.function_sections as u8, base.inline_policy as u8, base.static_reloc as u8]);
     // The configuration includes the plugin identity and backend flags.
     // Outside the Forge driver no such identity is available.
     if let Some(id) = config {
@@ -1246,7 +1310,7 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
         let id = intern(&mut table, &mut syms, &d.name);
         let s = &mut syms[id as usize];
         s.own = d.linkage == ir::Linkage::Local;
-        s.root |= d.linkage.is_definition() && (d.linkage != ir::Linkage::Local || d.kind.is_macho_initializer());
+        s.root |= d.linkage.is_definition() && d.is_root();
         data_sym.push(id);
     }
     for (di, d) in index.decls.datas.iter().enumerate() {
@@ -1385,13 +1449,25 @@ fn scan_text_inner(path: &Path, text: String, eager: bool) -> Result<Scan, Strin
                 // The relocations follow the contents (a string, with `\`
                 // escapes).
                 let mut tail = &r[name.len()..];
-                if let Some(q) = tail.find('"') {
+                if kind != ir::DataKind::Zeroed.name()
+                    && let Some(q) = tail.find('"')
+                {
                     let b = tail.as_bytes();
                     let mut i = q + 1;
                     while i < b.len() && b[i] != b'"' {
                         i += if b[i] == b'\\' { 2 } else { 1 };
                     }
                     tail = tail.get(i..).unwrap_or("");
+                }
+                // A `section "..."` attribute ends the line; its string names
+                // no symbol.
+                if let Some(at) = tail.rfind(" section \"") {
+                    tail = &tail[..at];
+                    syms[id as usize].root = true;
+                }
+                if let Some(before) = tail.strip_suffix(" used") {
+                    tail = before;
+                    syms[id as usize].root = true;
                 }
                 let mut refs = Vec::new();
                 refs_in(&mut table, syms, tail, &mut refs);
@@ -2269,6 +2345,27 @@ fn a_dylib_export_contract_seeds_the_bodies_it_reads() {
 }
 
 #[test]
+fn used_statics_are_roots_in_lazy_module_scans() {
+    let dir = std::env::temp_dir().join(format!("forge-used-static-scan-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = "data @marker local rodata align 1 = \"x\" used\n";
+    let text = dir.join("text");
+    let mut bytes = format!("{MAGIC} 0 0 3\n").into_bytes();
+    forge_ir::sidecar::write_body(&mut bytes, source).unwrap();
+    std::fs::write(&text, bytes).unwrap();
+    let wire = dir.join("wire");
+    write(&wire, &ir::parse::parse_module(source).unwrap(), &[], &[], 3).unwrap();
+    for path in [&text, &wire] {
+        let scans = make_scans(vec![scan(path, false).unwrap()]);
+        let symbol = scans.files[0].syms.iter().position(|s| s.hash == name_hash("marker")).unwrap();
+        let node = scans.nodes[0][symbol];
+        let live = scans.live(&mut std::iter::empty());
+        assert!(live[node as usize], "{}", path.display());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn statics_nothing_live_writes_become_read_only() {
     let mut m = ir::parse::parse_module(concat!(
         "data @used local bss align 1 zero 1\n",
@@ -2324,6 +2421,15 @@ fn a_rust_dylib_links_its_rlibs_end_to_end() {
     assert!(stdout.contains("all passed"), "{stdout}");
 }
 
+fn drops_upstream_objects(sess: &rustc_session::Session) -> bool {
+    use rustc_session::config::Lto;
+    match sess.lto() {
+        Lto::Fat => true,
+        Lto::Thin => !sess.opts.cg.linker_plugin_lto.enabled(),
+        _ => false,
+    }
+}
+
 /// Under `-C lto` (fat, or thin without `-C linker-plugin-lto`) rustc links
 /// none of the Rust objects of the rlibs: it expects the crate's own
 /// object to hold the whole program. Forge's holds what the whole-program
@@ -2334,11 +2440,8 @@ fn a_rust_dylib_links_its_rlibs_end_to_end() {
 /// that breaks the cycles inside std is not made under LTO either.
 pub(crate) fn relink_upstream_objects(sess: &rustc_session::Session, info: &mut rustc_codegen_ssa::CrateInfo) {
     use rustc_middle::middle::dependency_format::Linkage;
-    use rustc_session::config::Lto;
-    use rustc_structures::NativeLibKind;
-    let lto = sess.lto();
-    let dropped = lto == Lto::Fat || (lto == Lto::Thin && !sess.opts.cg.linker_plugin_lto.enabled());
-    if !dropped {
+    use crate::NativeLibKind;
+    if !drops_upstream_objects(sess) {
         return;
     }
     let merged = crate::driver::merged();

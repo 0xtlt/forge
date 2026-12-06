@@ -1,6 +1,6 @@
-# Builds the release archives for every host and publishes them on the
-# GitHub release `tag`. Called by release.yml (stable tags) and nightly.yml
-# (the rolling `nightly` pre-release).
+# Builds the release archives for every host and uploads them as workflow
+# artifacts. Called by release.yml (stable tags) and nightly.yml (the rolling
+# `nightly` pre-release), each of which owns its own publish job and permissions.
 name: Build release
 
 on:
@@ -49,12 +49,24 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: ./.github/actions/setup-toolchain
-      - name: Build forge and the backend
+      - name: Install stable toolchain (1.100.1)
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
+      - name: Install stable toolchain (1.99.1)
+        run: rustup toolchain install 1.99.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
+      - name: Build forge and the nightly backend
         env:
           FORGE_BUILD_TAG: ${{ inputs.tag }}
           FORGE_BUILD_CHANNEL: ${{ inputs.channel }}
           FORGE_BUILD_SHA: ${{ inputs.ref }}
         run: cargo build --release --locked -p forge-tool -p rustc_codegen_forge --target-dir target-release
+      - name: Build the stable (1.100.1) backend
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: cargo +1.100.1 build --release --locked -p rustc_codegen_forge --target-dir target-release-stable
+      - name: Build the stable (1.99.1) backend
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: cargo +1.99.1 build --release --locked -p rustc_codegen_forge --target-dir target-release-1.99.1
       - name: Package
         env:
           TAG: ${{ inputs.tag }}
@@ -62,76 +74,20 @@ jobs:
           GIT_SHA: ${{ inputs.ref }}
           TARGET: ${{ matrix.target }}
           TARGET_DIR: target-release/release
+          STABLE_PLUGIN_DIR: target-release-stable/release
+          STABLE_TOOLCHAIN: "1.100.1"
+          EXTRA_PLUGINS: "1.99.1=target-release-1.99.1/release"
           OUT_DIR: dist
         run: scripts/release/package.sh
-      - name: Smoke test the packaged binary
+      - name: Smoke test the packaged binary and bundled plugins
         run: |
           mkdir smoke && tar -xzf dist/*.tar.gz -C smoke
           smoke/bin/forge --forge-version
+          test -f smoke/backend/librustc_codegen_forge.*
+          test -f smoke/backend/1.99.1/librustc_codegen_forge.*
+          test -f "smoke/backend/$FORGE_TOOLCHAIN"/librustc_codegen_forge.*
       - uses: actions/upload-artifact@v4
         with:
           name: forge-${{ matrix.target }}
           path: dist/*.tar.gz
           if-no-files-found: error
-
-  publish:
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          pattern: forge-*
-          merge-multiple: true
-      - name: SHA256SUMS.txt and manifest.json
-        env:
-          TAG: ${{ inputs.tag }}
-          CHANNEL: ${{ inputs.channel }}
-          GIT_SHA: ${{ inputs.ref }}
-        run: |
-          set -eu
-          cd dist
-          sha256sum forge-*.tar.gz > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-          toolchain=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' ../rust-toolchain.toml)
-          printf '{\n  "name": "forge",\n  "version": "%s",\n  "channel": "%s",\n  "git_sha": "%s",\n  "rustc_toolchain": "%s",\n  "built_at": "%s"\n}\n' \
-            "$TAG" "$CHANNEL" "$GIT_SHA" "$toolchain" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > manifest.json
-      - name: Publish the stable release
-        if: inputs.channel == 'stable'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ inputs.tag }}
-        run: |
-          set -eu
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-          else
-            gh release create "$TAG" dist/* --verify-tag --title "Forge $TAG" --generate-notes
-          fi
-      - name: Publish the nightly pre-release
-        if: inputs.channel == 'nightly'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          GIT_SHA: ${{ inputs.ref }}
-        run: |
-          set -eu
-          # shellcheck disable=SC2016 # literal backticks in the notes
-          notes=$(printf 'Rolling nightly build of `main`.\n\nCommit: %s\nBuilt: %s\n\nInstall:\n\n    curl -fsSL https://raw.githubusercontent.com/%s/main/install.sh | sh -s -- --nightly\n' \
-            "$GIT_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$GITHUB_REPOSITORY")
-          # Assets first, tag last: nightly.yml skips a build only when the
-          # tag already points at main, so a failed upload is retried next run.
-          if gh release view nightly >/dev/null 2>&1; then
-            gh release upload nightly dist/* --clobber
-            gh release edit nightly --prerelease --title "Forge nightly" --notes "$notes"
-          else
-            gh release create nightly dist/* --prerelease --title "Forge nightly" --notes "$notes" --target "$GIT_SHA"
-          fi
-          git tag -f nightly "$GIT_SHA"
-          git push -f origin refs/tags/nightly

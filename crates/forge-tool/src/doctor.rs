@@ -1,11 +1,10 @@
 //! `forge doctor`: whether the installation works, and how to fix it.
 
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::front::{self, Marker, Source, Toolchain};
-use crate::store::{self, Store, human};
+use crate::front::{self, Marker, Source, Toolchain, project_toolchain};
+use crate::store::{self, ResolvedStore, Store, human};
 use crate::wrapper::{self, HOST_TARGET};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,7 +124,10 @@ fn first_line(version: &str) -> &str {
 /// What a build without `+toolchain` would use, and why.
 fn toolchain(tc: &Result<Toolchain, String>, marker: Option<&Marker>) -> Check {
     const WHAT: &str = "toolchain";
-    let install = "rustup toolchain install nightly, then build the plugin and run `forge setup`";
+    let install = format!(
+        "rustup toolchain install {}, then build the plugin and run `forge setup`",
+        crate::self_update::STABLE_TOOLCHAIN
+    );
     // Whatever a build gets instead: the plugin's toolchain is broken.
     if let Some(pinned) = marker.and_then(|m| m.toolchain.as_deref())
         && !front::toolchain_chosen()
@@ -143,41 +145,38 @@ fn toolchain(tc: &Result<Toolchain, String>, marker: Option<&Marker>) -> Check {
         Source::ForgeCargo => "FORGE_CARGO",
         Source::Argument => "+toolchain",
         Source::Env => "RUSTUP_TOOLCHAIN",
+        Source::Project => "project rust-toolchain",
+        Source::Default => "rustup default",
         Source::Marker => "pinned by `forge setup`",
         Source::Plugin => "the one the plugin links against",
         Source::Nightly => "floating",
         Source::Rustup => "rustup's choice",
+        Source::Path => "PATH / environment",
     };
     let found = format!("{name} ({why}): {}", first_line(&tc.version));
-    if !tc.nightly() {
-        return Check::new(Level::Fail, WHAT, format!("{found}, not a nightly")).fix(install);
-    }
     if let Some(why) = front::host_mismatch(tc.host()) {
         return Check::new(Level::Fail, WHAT, format!("{found}: {why}")).fix(install);
     }
-    if (tc.source == Source::Marker && name != "nightly") || tc.source.chosen() {
+    let floating = matches!(name.as_str(), "nightly" | "stable" | "beta");
+    if (matches!(tc.source, Source::Marker | Source::Project) && !floating) || tc.source.chosen() {
         return Check::new(Level::Pass, WHAT, found);
+    }
+    if tc.source == Source::Path && marker.and_then(|m| m.toolchain.as_deref()).is_none() {
+        return Check::new(Level::Pass, WHAT, found);
+    }
+    if tc.source == Source::Default {
+        let pinned_ok = !floating
+            || marker
+                .and_then(|m| m.toolchain.as_deref())
+                .is_some_and(|p| front::toolchain_installed(&front::rustup_home(), p));
+        if pinned_ok {
+            return Check::new(Level::Pass, WHAT, found);
+        }
     }
     match marker.and_then(|m| m.toolchain.as_deref()) {
         Some(pinned) if pinned != name => Check::new(Level::Warn, WHAT, format!("{found}; the pinned {pinned} is not installed")).fix(install_hint(pinned)),
         _ => Check::new(Level::Warn, WHAT, format!("{found}; no pinned toolchain, `rustup update` can disable the plugin")).fix("forge setup"),
     }
-}
-
-/// The toolchain file rustup would obey in `dir`, and what it asks for.
-fn project_toolchain(dir: &Path) -> Option<(PathBuf, String)> {
-    dir.ancestors().flat_map(|d| [d.join("rust-toolchain"), d.join("rust-toolchain.toml")]).find_map(|file| {
-        let text = fs::read_to_string(&file).ok()?;
-        let channel = match toml_edit::Document::parse(text.as_str()) {
-            Ok(doc) => {
-                let get = |key| doc.get("toolchain").and_then(|t| t.get(key)).and_then(|v| v.as_str()).map(str::to_owned);
-                get("channel").or_else(|| get("path"))?
-            }
-            // The old format: just the name.
-            Err(_) => text.lines().next()?.trim().to_owned(),
-        };
-        Some((file, channel))
-    })
 }
 
 fn project(tc: &Toolchain, dir: &Path) -> Option<Check> {
@@ -186,7 +185,8 @@ fn project(tc: &Toolchain, dir: &Path) -> Option<Check> {
     let name = tc.name().unwrap_or_default();
     let found = format!("{} asks for {channel}", file.display());
     let full = format!("{name}-{HOST_TARGET}");
-    Some(if channel == name || channel == full {
+    let matches_release = tc.release().is_some_and(|r| channel == r || channel == format!("{r}-{HOST_TARGET}"));
+    Some(if channel == name || channel == full || matches_release {
         Check::new(Level::Pass, WHAT, found)
     } else {
         Check::new(Level::Warn, WHAT, format!("{found}; `forge` builds with {}", if name.is_empty() { first_line(&tc.version) } else { &name }))
@@ -194,7 +194,21 @@ fn project(tc: &Toolchain, dir: &Path) -> Option<Check> {
     })
 }
 
-fn plugin(tc: &Result<Toolchain, String>, plugin: Option<&Path>, marker: Option<&Marker>) -> Check {
+fn plugin_label(path: &Path) -> String {
+    if let Some(m) = Marker::read(path)
+        && let Some(tc) = m.toolchain
+    {
+        return tc;
+    }
+    if let Some(parent) = path.parent().and_then(Path::file_name).and_then(|n| n.to_str())
+        && parent != "backend"
+    {
+        return parent.to_owned();
+    }
+    path.display().to_string()
+}
+
+fn plugin(tc: &Result<Toolchain, String>, plugin: Option<&Path>, marker: Option<&Marker>, others: &[PathBuf]) -> Check {
     const WHAT: &str = "plugin";
     let build = "cargo build --release -p rustc_codegen_forge -p forge-tool && target/release/forge setup   # in Forge's checkout";
     let Some(plugin) = plugin else {
@@ -223,23 +237,50 @@ fn plugin(tc: &Result<Toolchain, String>, plugin: Option<&Path>, marker: Option<
             _ => check.fix(build),
         };
     }
+    let extra = if others.is_empty() {
+        String::new()
+    } else {
+        let labels: Vec<String> = others.iter().map(|p| plugin_label(p)).collect();
+        format!(" (+{} other installed: {})", labels.len(), labels.join(", "))
+    };
     match (front::plugin_links_to(plugin, tc), marker) {
-        (_, Some(_)) => Check::new(Level::Pass, WHAT, format!("{path}, built for this rustc")),
-        (Some(_), None) => Check::new(Level::Warn, WHAT, format!("{path}, built for this rustc, has no marker")).fix("forge setup"),
-        (None, None) => Check::new(Level::Warn, WHAT, format!("{path} does not say which rustc it was built for")).fix("forge setup"),
+        (_, Some(_)) => Check::new(Level::Pass, WHAT, format!("{path}, built for this rustc{extra}")),
+        (Some(_), None) => Check::new(Level::Warn, WHAT, format!("{path}, built for this rustc, has no marker{extra}")).fix("forge setup"),
+        (None, None) => Check::new(Level::Warn, WHAT, format!("{path} does not say which rustc it was built for{extra}")).fix("forge setup"),
     }
 }
 
-fn store_check(root: &Path) -> Check {
+fn store_check(resolved: &ResolvedStore, target: Option<&Path>) -> Check {
     const WHAT: &str = "store";
-    let path = root.display();
-    let usable = Store::open(root).and_then(|store| store.check_writable().map(|()| store));
+    let path = resolved.path.display();
+    let source = resolved.source.label();
+    let usable = Store::open(&resolved.path).and_then(|store| store.check_writable().map(|()| store));
     match usable {
         Ok(store) => {
             let st = store.status();
-            Check::new(Level::Pass, WHAT, format!("{path}: {} units, {} files ({}), reused {} times", st.units, st.blobs, human(st.blob_bytes), st.hits))
+            let summary = format!(
+                "{path}: {} units, {} files ({}), reused {} times ({source})",
+                st.units,
+                st.blobs,
+                human(st.blob_bytes),
+                st.hits
+            );
+            if let Some(target) = target
+                && std::env::var_os("FORGE_STORE_NO_CLONE").is_none()
+                && store::different_filesystems(&resolved.path, target)
+            {
+                Check::new(
+                    Level::Warn,
+                    WHAT,
+                    format!("{summary}; store and {} are on different filesystems (reflinks disabled)", target.display()),
+                )
+                .fix("move the store onto the same filesystem: `forge store config set --project <path>` (or `forge store config set <path>`)")
+            } else {
+                Check::new(Level::Pass, WHAT, summary)
+            }
         }
-        Err(e) => Check::new(Level::Fail, WHAT, format!("cannot write to {path}: {e}")).fix("fix its permissions, or set FORGE_STORE to another directory"),
+        Err(e) => Check::new(Level::Fail, WHAT, format!("cannot write to {path} ({source}): {e}"))
+            .fix("fix its permissions, set FORGE_STORE, or run `forge store config set <path>`"),
     }
 }
 
@@ -285,20 +326,28 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("usage: forge doctor");
         return 2;
     }
-    let found = front::find_plugin();
-    let marker = found.as_deref().and_then(Marker::read);
     let tc = front::find_toolchain(None);
+    let plugins = front::find_plugins();
+    let found = match &tc {
+        Ok(tc) => front::find_plugin_for(tc),
+        Err(_) => plugins.first().cloned(),
+    };
+    let others: Vec<PathBuf> = plugins.into_iter().filter(|p| found.as_ref() != Some(p)).collect();
+    let marker = found.as_deref().and_then(Marker::read);
     let mut checks: Vec<Check> = forge_on_path().into_iter().collect();
     checks.push(host(HOST_TARGET, front::plugin_file_name(std::env::consts::OS)));
     checks.push(toolchain(&tc, marker.as_ref()));
     if let (Ok(tc), Ok(dir)) = (&tc, std::env::current_dir()) {
         checks.extend(project(tc, &dir));
     }
-    checks.push(plugin(&tc, found.as_deref(), marker.as_ref()));
+    checks.push(plugin(&tc, found.as_deref(), marker.as_ref(), &others));
     checks.extend(windows(HOST_TARGET, wrapper::supported_target(HOST_TARGET)));
     checks.extend(linux_linker(HOST_TARGET, on_path("cc").as_deref()));
     checks.extend(ccache());
-    checks.push(store_check(&Store::default_root()));
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let resolved = Store::resolve_root(&cwd);
+    let target = front::project_target_dir(&cwd);
+    checks.push(store_check(&resolved, Some(&target)));
     for check in &checks {
         let level = match check.level {
             Level::Pass => "pass",
@@ -318,6 +367,7 @@ pub fn run(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use super::*;
 
     #[test]
@@ -371,7 +421,8 @@ mod tests {
         for file in &mine {
             fs::write(file, "mine").unwrap();
         }
-        assert_eq!(store_check(&root).level, Level::Pass);
+        let resolved = ResolvedStore { path: root.clone(), source: store::StoreSource::Default };
+        assert_eq!(store_check(&resolved, None).level, Level::Pass);
         for file in &mine {
             assert_eq!(fs::read_to_string(file).unwrap(), "mine");
         }
@@ -379,7 +430,7 @@ mod tests {
         // Where the store writes, not its parent.
         fs::remove_dir_all(&tmp).unwrap();
         fs::write(&tmp, "").unwrap();
-        assert_eq!(store_check(&root).level, Level::Fail);
+        assert_eq!(store_check(&resolved, None).level, Level::Fail);
         fs::remove_dir_all(root).unwrap();
     }
 
