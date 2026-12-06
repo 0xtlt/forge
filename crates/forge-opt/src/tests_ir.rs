@@ -12844,3 +12844,89 @@ block0(x: i64, n: i64):
         }
     }
 }
+
+#[test]
+fn slp_loop_invoke_entry_keeps_invoking_call_before_invoke() {
+    let retype_src = SLP_LOOP
+        .replace(
+            "func @sim",
+            "unwind\nfunc @noop(i64) local {\nblock0(x: i64):\n  return\n}\nfunc @sim",
+        )
+        .replace(
+            "  jump block1(v5, v6, v7, v9, v3, v4, v8, v9)",
+            "  call @noop(v0)\n  invoke block4, unwind block1(v5, v5, v7, v9, v3, v4, v8, v9)",
+        )
+        .replace(
+            "  return v55\n}",
+            "  return v55\nblock4:\n  return v9\n}",
+        );
+    let m = passes(&retype_src, &["slp", "dce"]);
+    let f = m.body(m.decls.func_by_name("sim").unwrap()).unwrap();
+    assert!(f.invoking_call(f.entry_block().unwrap()).is_some());
+
+    let pack_base = r#"
+unwind
+func @noop(i64) local {
+block0(x: i64):
+  return
+}
+func @pack_inv(i64, f64, f64, f64, f64) -> f64 local {
+block0(n: i64, a0: f64, b0: f64, c0: f64, d0: f64):
+  zero = iconst.i64 0
+  call @noop(n)
+  invoke block4, unwind block1(zero, a0, b0, c0, d0)
+block1(i: i64, a: f64, b: f64, c: f64, d: f64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  a1 = fadd a, c
+  b1 = fadd b, d
+  a2 = fmul a1, c
+  b2 = fmul b1, d
+  a3 = fsub a2, c
+  b3 = fsub b2, d
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni, a3, b3, c, d)
+block3:
+  s = fadd a, b
+  return s
+block4:
+  return a0
+}
+"#;
+    for src in [
+        pack_base.to_string(),
+        pack_base.replace("invoke block4, unwind block1(zero, a0, b0, c0, d0)", "invoke block1(zero, a0, b0, c0, d0), unwind block4"),
+    ] {
+        let m = passes(&src, &["slp", "dce"]);
+        let t = text(&m, "pack_inv");
+        assert_has(&t, "vfadd.f64x2");
+        let f = m.body(m.decls.func_by_name("pack_inv").unwrap()).unwrap();
+        assert!(f.invoking_call(f.entry_block().unwrap()).is_some(), "{t}");
+    }
+
+    let post_call = pack_base
+        .replace(
+            "func @noop(i64) local {\nblock0(x: i64):\n  return\n}",
+            "func @idf(f64) -> f64 local {\nblock0(x: f64):\n  return x\n}",
+        )
+        .replace(
+            "  call @noop(n)\n  invoke block4, unwind block1(zero, a0, b0, c0, d0)",
+            "  t = call @idf(a0)\n  a_post = fadd t, c0\n  invoke block1(zero, a_post, b0, c0, d0), unwind block4",
+        );
+    let mut m = forge_ir::parse::parse_module(&post_call).unwrap();
+    let id = m.decls.func_by_name("pack_inv").unwrap();
+    {
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(crate::run_pass("slp", f, &cx));
+        forge_ir::unwind::split_invoke_tails(f);
+        crate::run_pass("dce", f, &cx);
+    }
+    forge_ir::verify::verify_module(&m).unwrap();
+    let t = text(&m, "pack_inv");
+    assert_has(&t, "vfadd.f64x2");
+    let f = m.body(id).unwrap();
+    assert!(f.invoking_call(f.entry_block().unwrap()).is_some(), "{t}");
+}
