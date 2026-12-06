@@ -10943,6 +10943,52 @@ block4: cold
     check_runs(src, &m, &[("guard", vec![Val::i64(1), Val::i64(2)]), ("guard", vec![Val::i64(0), Val::i64(2)])]);
 }
 
+#[test]
+fn fastpath_keeps_invoking_call_before_invoke() {
+    use forge_interp::Val;
+    let src = "unwind\ndecl @__forge_test_throw(i64, i64) import\n\
+func @guard(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v11: i64):
+  v2 = iconst.i64 40
+  v3 = iadd v0, v2
+  v5 = iconst.i64 99
+  brif v0, block1, block2
+block1:
+  brif v11, block3, block_ret
+block2:
+  brif v11, block4, block_ret
+block_ret:
+  v4 = iadd v1, v3
+  return v4
+block3:
+  call @__forge_test_throw(v3, v3)
+  invoke block5(v5), unwind block6(v3)
+block4:
+  call @__forge_test_throw(v1, v0)
+  invoke block5(v3), unwind block6(v1)
+block5(v6: i64):
+  v7 = iadd v6, v3
+  return v7
+block6(v8: i64): cold
+  v9 = landingpad
+  v10 = iadd v8, v9
+  return v10
+}
+";
+    let (m, changed) = fastpath(src, 16);
+    assert!(changed);
+    check_runs(
+        src,
+        &m,
+        &[
+            ("guard", vec![Val::i64(0), Val::i64(1), Val::i64(0)]),
+            ("guard", vec![Val::i64(1), Val::i64(0), Val::i64(1)]),
+            ("guard", vec![Val::i64(0), Val::i64(1), Val::i64(1)]),
+            ("guard", vec![Val::i64(1), Val::i64(1), Val::i64(1)]),
+        ],
+    );
+}
+
 /// Nothing to keep: every way out calls, or the entry does.
 #[test]
 fn fastpath_leaves_a_function_without_a_free_way_out() {
