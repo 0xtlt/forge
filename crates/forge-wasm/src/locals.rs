@@ -222,8 +222,8 @@ pub(crate) fn compact(
     }
 
     // `const 0; local.set $c` where `$c` still holds the zero it starts with.
-    let zero_len = zero_inits(code, ops, &mut actions, ctl, zeros, np, &|x| color[x as usize]);
-    removed += 2 * zero_len.iter().filter(|&&n| n != 0).count() as u32;
+    let (zero_len, zero_copies) = zero_inits(code, ops, &mut actions, ctl, zeros, np, &|x| color[x as usize]);
+    removed += 2 * (zero_copies + zero_len.iter().filter(|&&n| n != 0).count() as u32);
 
     const TYPES: [ValType; 5] = [ValType::I32, ValType::I64, ValType::F32, ValType::F64, ValType::V128];
     let rank = |t: ValType| TYPES.iter().position(|&x| x == t).unwrap();
@@ -334,6 +334,7 @@ fn zero_const_len(code: &[u8], off: usize) -> u32 {
         op::I32_CONST | op::I64_CONST => 2,
         op::F32_CONST => 5,
         op::F64_CONST => 9,
+        op::PREFIX_FD if code.get(off + 1) == Some(&(op::FD_V128_CONST as u8)) => 18,
         _ => 0,
     }
 }
@@ -342,11 +343,11 @@ fn zero_const_len(code: &[u8], off: usize) -> u32 {
 /// one, `const 0; local.set $c`, is not needed when no other write of `$c`
 /// can come before it (none earlier in the body, and none later inside a
 /// loop around it). Returns, per access of `ops`, the length of the
-/// `const` that goes with it (0: kept).
-fn zero_inits(code: &[u8], ops: &[LocalOp], actions: &mut [Action], ctl: &[CtlOp], zeros: &[u32], np: usize, color: &dyn Fn(u32) -> u32) -> Vec<u32> {
+/// `const` that goes with it (0: kept), and the number of removed copies.
+fn zero_inits(code: &[u8], ops: &[LocalOp], actions: &mut [Action], ctl: &[CtlOp], zeros: &[u32], np: usize, color: &dyn Fn(u32) -> u32) -> (Vec<u32>, u32) {
     let mut len = vec![0u32; ops.len()];
     if zeros.is_empty() {
-        return len;
+        return (len, 0);
     }
     // The extent of each `loop`: [opcode, its `end`].
     let mut loops: Vec<(u32, u32)> = Vec::new();
@@ -374,6 +375,12 @@ fn zero_inits(code: &[u8], ops: &[LocalOp], actions: &mut [Action], ctl: &[CtlOp
             all_writes.entry(color(ops[k].idx)).or_default().push(ops[k].off);
         }
     }
+    let mut copies = 0;
+    let has_backedge_write = |c: u32, at: u32| {
+        all_writes.get(&c).is_some_and(|w| loops.iter().any(|&(s, e)| {
+            s < at && at < e && w.iter().any(|&x| x > at && x < e)
+        }))
+    };
     for k in 0..ops.len() {
         if !writes[k] {
             continue;
@@ -383,24 +390,33 @@ fn zero_inits(code: &[u8], ops: &[LocalOp], actions: &mut [Action], ctl: &[CtlOp
         if seen.len() <= c as usize {
             seen.resize(c as usize + 1, false);
         }
-        let first = !std::mem::replace(&mut seen[c as usize], true);
-        if !first || (c as usize) < np || o.kind != LocalOpKind::Set || actions[k] != Action::Keep {
+        if seen[c as usize] || (c as usize) < np || o.kind != LocalOpKind::Set || actions[k] != Action::Keep {
+            seen[c as usize] = true;
             continue;
         }
-        // The `const 0` just before.
-        let Some(n) = [2u32, 5, 9].into_iter().find(|&n| {
+        if let Some(n) = [2u32, 5, 9, 18].into_iter().find(|&n| {
             o.off >= n && zeros.binary_search(&(o.off - n)).is_ok() && zero_const_len(code, (o.off - n) as usize) == n
-        }) else {
-            continue;
-        };
-        let w = &all_writes[&c];
-        if loops.iter().any(|&(s, e)| s < o.off && o.off < e && w.iter().any(|&x| x > o.off && x < e)) {
+        }) && !has_backedge_write(c, o.off) {
+            actions[k] = Action::Remove;
+            len[k] = n;
             continue;
         }
-        actions[k] = Action::Remove;
-        len[k] = n;
+        if let Some(j) = k.checked_sub(1) {
+            let get = ops[j];
+            let src = color(get.idx) as usize;
+            if actions[j] == Action::Keep && get.kind == LocalOpKind::Get && get.off + get.len() == o.off
+                && src >= np && !seen.get(src).copied().unwrap_or(false)
+                && !has_backedge_write(c, o.off) && !has_backedge_write(src as u32, get.off)
+            {
+                actions[j] = Action::Remove;
+                actions[k] = Action::Remove;
+                copies += 1;
+                continue;
+            }
+        }
+        seen[c as usize] = true;
     }
-    len
+    (len, copies)
 }
 
 /// What computes the negation of `opcode` (an integer comparison or
@@ -904,4 +920,52 @@ fn assign(ops: &[LocalOp], kept: &[usize], ctl: &[CtlOp], targets: &[u32], np: u
         }
     }
     Some(color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_later_loop_write_keeps_the_zero_copy() {
+        let code = [0x03, 0x40, 0x20, 0, 0x21, 1, 0x41, 1, 0x21, 0, 0x0c, 0, 0x0b, 0x41, 0, 0x21, 2];
+        let ctl = [CtlOp { off: 0, kind: Ctl::Loop }, CtlOp { off: 10, kind: Ctl::Br(0) }, CtlOp { off: 12, kind: Ctl::End }];
+        let mut ops = [
+            LocalOp { off: 2, idx: 0, kind: LocalOpKind::Get },
+            LocalOp { off: 4, idx: 1, kind: LocalOpKind::Set },
+            LocalOp { off: 8, idx: 0, kind: LocalOpKind::Set },
+            LocalOp { off: 15, idx: 2, kind: LocalOpKind::Set },
+        ];
+        let mut code = code;
+        for color in [0, 1, 2] {
+            ops[2].idx = color;
+            code[9] = color as u8;
+            let mut actions = [Action::Keep; 4];
+            let (_, copies) = zero_inits(&code, &ops, &mut actions, &ctl, &[13], 0, &|x| x);
+            let removable = color == 2;
+            assert_eq!(copies, u32::from(removable), "later write to color {color}");
+            assert_eq!(actions[0] == Action::Remove, removable);
+            assert_eq!(actions[1] == Action::Remove, removable);
+        }
+    }
+
+    #[test]
+    fn a_write_to_a_coalesced_local_keeps_the_zero_copy() {
+        let code = [0x41, 1, 0x21, 0, 0x20, 1, 0x21, 2, 0x41, 0, 0x21, 3];
+        let ops = [
+            LocalOp { off: 2, idx: 0, kind: LocalOpKind::Set },
+            LocalOp { off: 4, idx: 1, kind: LocalOpKind::Get },
+            LocalOp { off: 6, idx: 2, kind: LocalOpKind::Set },
+            LocalOp { off: 10, idx: 3, kind: LocalOpKind::Set },
+        ];
+        for colors in [[0, 0, 2, 3], [0, 1, 0, 3], [0, 1, 2, 3]] {
+            let mut actions = [Action::Keep; 4];
+            let (len, copies) = zero_inits(&code, &ops, &mut actions, &[], &[8], 0, &|x| colors[x as usize]);
+            let removable = colors[0] != colors[1] && colors[0] != colors[2];
+            assert_eq!(copies, u32::from(removable), "{colors:?}");
+            assert_eq!(actions[1] == Action::Remove, removable);
+            assert_eq!(actions[2] == Action::Remove, removable);
+            assert_eq!(len, [0, 0, 0, 2]);
+        }
+    }
 }
