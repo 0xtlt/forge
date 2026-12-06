@@ -27,12 +27,12 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::ffi::CString;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read, Write};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -75,7 +75,39 @@ fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     if unsafe { clonefile(s.as_ptr(), d.as_ptr(), CLONE_NOFOLLOW) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // `_IOW(0x94, 9, int)`: the same number on every Linux architecture.
+    const FICLONE: u64 = 0x4004_9409;
+    if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    // Never a link, a FIFO or a device: only the regular file at `src`.
+    let from = open_nonblocking(src, true)?;
+    let md = from.metadata()?;
+    let modified = md.modified()?;
+    let perms = md.permissions();
+    let mut options = fs::File::options();
+    options.write(true).create_new(true);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, perms.mode() & 0o777);
+    let to = options.open(dst)?;
+    // SAFETY: both descriptors stay open for the duration of the call.
+    let result = if unsafe { libc::ioctl(to.as_raw_fd(), FICLONE as libc::Ioctl, from.as_raw_fd()) } == 0 {
+        // Like `clonefile`, keep the modification time: callers rely on it.
+        to.set_permissions(perms).and_then(|()| to.set_modified(modified))
+    } else {
+        Err(io::Error::last_os_error())
+    };
+    if result.is_err() {
+        // Callers fall back to creating `dst` themselves.
+        drop(to);
+        let _ = fs::remove_file(dst);
+    }
+    result
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn clone_file(_src: &Path, _dst: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
@@ -106,6 +138,31 @@ fn can_replace_clone(path: &Path) -> bool {
         acl_free(acl);
         false
     }
+}
+
+/// No extended attributes, which on Linux also hold POSIX ACLs and security labels.
+#[cfg(target_os = "linux")]
+fn can_replace_clone(path: &Path) -> bool {
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else { return false };
+    // SAFETY: path is NUL-terminated and the query passes no output buffer.
+    match unsafe { libc::llistxattr(path.as_ptr(), std::ptr::null_mut(), 0) } {
+        0 => true,
+        // ENOTSUP is EOPNOTSUPP on Linux: a filesystem without attributes.
+        n if n < 0 => io::Error::last_os_error().raw_os_error() == Some(libc::EOPNOTSUPP),
+        _ => false,
+    }
+}
+
+/// No BSD file flags (`chflags`) on the file.
+#[cfg(target_os = "macos")]
+fn no_file_flags(md: &fs::Metadata) -> bool {
+    std::os::macos::fs::MetadataExt::st_flags(md) == 0
+}
+
+/// Linux keeps no such flags in `stat`.
+#[cfg(target_os = "linux")]
+fn no_file_flags(_md: &fs::Metadata) -> bool {
+    true
 }
 
 /// Copy-on-write clone of `src` at `dst` (which must not exist), or a plain
@@ -276,7 +333,81 @@ pub fn private_size(path: &Path) -> Option<u64> {
     (r == 0 && len as usize >= size_of::<Buf>() && size >= 0).then_some(size as u64)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn private_size(path: &Path) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    const FS_IOC_FIEMAP: u64 = 0xC020_660B;
+    const FIEMAP_FLAG_SYNC: u32 = 0x0000_0001;
+    const FIEMAP_EXTENT_LAST: u32 = 0x0001;
+    const FIEMAP_EXTENT_SHARED: u32 = 0x2000;
+    const BATCH: usize = 64;
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FiemapExtent {
+        fe_logical: u64,
+        fe_physical: u64,
+        fe_length: u64,
+        fe_reserved64: [u64; 2],
+        fe_flags: u32,
+        fe_reserved: [u32; 3],
+    }
+    #[repr(C)]
+    struct Fiemap {
+        fm_start: u64,
+        fm_length: u64,
+        fm_flags: u32,
+        fm_mapped_extents: u32,
+        fm_extent_count: u32,
+        fm_reserved: u32,
+        fm_extents: [FiemapExtent; BATCH],
+    }
+    let file = open_nonblocking(path, true).ok()?;
+    if file.metadata().ok()?.blocks() == 0 {
+        return Some(0);
+    }
+    let (mut private, mut shared, mut start) = (0u64, 0u64, 0u64);
+    loop {
+        let mut fm = Fiemap {
+            fm_start: start,
+            fm_length: u64::MAX,
+            // btrfs maps a rewrite that is not yet on disk to the old, shared extent.
+            fm_flags: if start == 0 { FIEMAP_FLAG_SYNC } else { 0 },
+            fm_mapped_extents: 0,
+            fm_extent_count: BATCH as u32,
+            fm_reserved: 0,
+            fm_extents: [FiemapExtent::default(); BATCH],
+        };
+        // SAFETY: `fm` holds room for the `fm_extent_count` extents it asks for.
+        if unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP as libc::Ioctl, &raw mut fm) } != 0 {
+            return None;
+        }
+        let extents = &fm.fm_extents[..(fm.fm_mapped_extents as usize).min(BATCH)];
+        let Some(last) = extents.last() else { break };
+        for e in extents {
+            // Unwritten (preallocated) and inline extents hold blocks of their own too.
+            if e.fe_flags & FIEMAP_EXTENT_SHARED != 0 {
+                shared = shared.saturating_add(e.fe_length);
+            } else {
+                private = private.saturating_add(e.fe_length);
+            }
+        }
+        let next = last.fe_logical.saturating_add(last.fe_length);
+        if last.fe_flags & FIEMAP_EXTENT_LAST != 0 || next <= start {
+            break;
+        }
+        start = next;
+    }
+    // After the sync, so that it counts what compression left on disk.
+    let allocated = file.metadata().ok()?.blocks().saturating_mul(512);
+    // Extent lengths are logical while `allocated` is what compression left.
+    Some(match (private, shared) {
+        (_, 0) => allocated,
+        (0, _) => 0,
+        (private, shared) => (u128::from(allocated) * u128::from(private) / (u128::from(private) + u128::from(shared))) as u64,
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn private_size(_path: &Path) -> Option<u64> {
     None
 }
@@ -818,9 +949,9 @@ impl Store {
         if !src.is_file() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular store file"));
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let shared = self.reclone_output(file, blob, sha, &src).is_ok();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let shared = {
             let _ = file;
             false
@@ -841,15 +972,14 @@ impl Store {
         Ok(method)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn reclone_output(&self, file: &Path, blob: &Path, sha: &str, src: &fs::Metadata) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
 
         let md = fs::symlink_metadata(file)?;
         if !md.is_file() || md.len() != src.len() || md.dev() != src.dev()
             || md.nlink() != 1 || md.uid() != src.uid() || md.gid() != src.gid()
-            || std::os::macos::fs::MetadataExt::st_flags(&md) != 0
-            || std::os::macos::fs::MetadataExt::st_flags(src) != 0
+            || !no_file_flags(&md) || !no_file_flags(src)
             || !can_replace_clone(file) || !can_replace_clone(blob)
         {
             return Err(io::Error::other("file cannot be safely replaced with a clone"));
@@ -862,7 +992,7 @@ impl Store {
             let clone = read_verified(&tmp, sha, Some(md.len()), &mut Vec::new())?;
             let cloned = clone.metadata()?;
             if cloned.uid() != md.uid() || cloned.gid() != md.gid()
-                || std::os::macos::fs::MetadataExt::st_flags(&cloned) != 0 || !can_replace_clone(&tmp)
+                || !no_file_flags(&cloned) || !can_replace_clone(&tmp)
             {
                 return Err(io::Error::other("clone metadata differs"));
             }
@@ -2127,7 +2257,297 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "linux")]
+    fn fs_type(path: &Path) -> u32 {
+        let c = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `statfs` is plain data and the path is NUL-terminated.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::statfs(c.as_ptr(), &mut st) }, 0);
+        st.f_type as u32
+    }
+
+    #[cfg(target_os = "linux")]
+    const BTRFS: u32 = 0x9123_683E;
+    #[cfg(target_os = "linux")]
+    const TMPFS: u32 = 0x0102_1994;
+
+    /// Whether files in `dir` must clone (btrfs) or must copy (tmpfs, or clones turned off).
+    #[cfg(target_os = "linux")]
+    fn expect_clone(dir: &Path) -> Option<bool> {
+        if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
+            return Some(false);
+        }
+        match fs_type(dir) {
+            BTRFS => Some(true),
+            TMPFS => Some(false),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..len).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        }).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn allocated(path: &Path) -> u64 {
+        fs::symlink_metadata(path).unwrap().blocks() * 512
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_clone_or_copy_clones_where_the_filesystem_can() {
+        let dir = test_dir("linux-clone");
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        let bytes = noise(256 * 1024, 1);
+        fs::write(&src, &bytes).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::File::options().write(true).open(&src).unwrap().set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        let method = clone_or_copy(&src, &dst).unwrap();
+        if let Some(clone) = expect_clone(&dir) {
+            assert_eq!(method, if clone { Method::Clone } else { Method::Copy });
+        }
+        assert_eq!(fs::read(&dst).unwrap(), bytes);
+        assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o640);
+        if method == Method::Clone {
+            assert_eq!(fs::metadata(&dst).unwrap().modified().unwrap(), fs::metadata(&src).unwrap().modified().unwrap());
+        }
+        if method == Method::Clone && fs_type(&dir) == BTRFS {
+            assert_eq!(private_size(&dst), Some(0));
+            assert_eq!(private_size(&src), Some(0));
+        }
+        fs::write(&dst, b"edited").unwrap();
+        assert_eq!(fs::read(&src).unwrap(), bytes);
+
+        // A clone never replaces or removes an entry that is already there.
+        fs::write(&dst, b"keep").unwrap();
+        let refused = clone_file(&src, &dst).unwrap_err().kind();
+        if std::env::var_os("FORGE_STORE_NO_CLONE").is_none() {
+            assert_eq!(refused, io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(fs::read(&dst).unwrap(), b"keep");
+        assert!(clone_or_copy(&src, &dst).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_clone_never_follows_links_or_opens_fifos() {
+        let dir = test_dir("linux-clone-links");
+        let (target, link, dst) = (dir.join("target"), dir.join("link"), dir.join("dst"));
+        fs::write(&target, b"target bytes").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(clone_file(&link, &dst).is_err());
+        assert!(fs::symlink_metadata(&dst).is_err(), "a failed clone leaves nothing behind");
+        assert_eq!(clone_or_copy(&link, &dst).unwrap(), Method::Copy);
+        assert!(fs::symlink_metadata(&dst).unwrap().is_file());
+        assert_eq!(fs::read(&dst).unwrap(), b"target bytes");
+
+        let fifo = dir.join("fifo");
+        let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(clone_file(&fifo, &dir.join("from-fifo")).is_err());
+        assert!(fs::symlink_metadata(dir.join("from-fifo")).is_err());
+        assert_eq!(private_size(&fifo), None);
+        assert_eq!(private_size(&link), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_failed_clones_fall_back_without_leftovers() {
+        let shm = Path::new("/dev/shm");
+        if !shm.is_dir() || fs_type(shm) != TMPFS {
+            return;
+        }
+        let dir = test_dir("linux-clone-fallback");
+        let other = shm.join(format!("forge-tool-test-{}-clone-fallback", std::process::id()));
+        let _ = fs::remove_dir_all(&other);
+        fs::create_dir_all(&other).unwrap();
+        let bytes = noise(64 * 1024, 2);
+        let (src, shm_src) = (dir.join("src"), other.join("src"));
+        fs::write(&src, &bytes).unwrap();
+        fs::write(&shm_src, &bytes).unwrap();
+        // Across filesystems (EXDEV), and within one that cannot clone.
+        for (from, to) in [(&src, other.join("dst")), (&shm_src, other.join("dst2"))] {
+            assert!(clone_file(from, &to).is_err());
+            assert!(fs::symlink_metadata(&to).is_err(), "{} was left behind", to.display());
+            assert_eq!(clone_or_copy(from, &to).unwrap(), Method::Copy);
+            assert_eq!(fs::read(&to).unwrap(), bytes);
+        }
+        assert_eq!(private_size(&shm_src), None);
+
+        // The store on tmpfs copies, stages and verifies without stray files.
+        let store = Store::open(&other.join("store")).unwrap();
+        let sha = sha256::hex_of(&bytes);
+        assert_eq!(store.ingest_file(&shm_src, &sha).unwrap(), Method::Copy);
+        assert_eq!(materialize(&store, &sha, &other.join("restored"), false).unwrap(), Method::Copy);
+        assert_eq!(fs::read(other.join("restored")).unwrap(), bytes);
+        assert!(fs::read_dir(other.join("store/v1/tmp")).unwrap().next().is_none());
+        let _ = fs::remove_dir_all(&other);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_no_clone_env_forces_copies() {
+        const NAME: &str = "store::tests::linux_no_clone_env_forces_copies";
+        if std::env::var_os("FORGE_STORE_NO_CLONE").is_none() {
+            // The variable is process-wide: set it only in a child test run.
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env("FORGE_STORE_NO_CLONE", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let dir = test_dir("linux-no-clone");
+        let bytes = noise(64 * 1024, 3);
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        fs::write(&src, &bytes).unwrap();
+        assert_eq!(clone_file(&src, &dst).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert!(fs::symlink_metadata(&dst).is_err());
+        assert_eq!(clone_or_copy(&src, &dst).unwrap(), Method::Copy);
+        let store = Store::open(&dir.join("store")).unwrap();
+        let sha = sha256::hex_of(&bytes);
+        assert_eq!(store.ingest_file(&src, &sha).unwrap(), Method::Copy);
+        assert_eq!(store.ingest_file(&dst, &sha).unwrap(), Method::Copy);
+        assert_eq!(materialize(&store, &sha, &dir.join("restored"), false).unwrap(), Method::Copy);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_private_size_counts_only_exclusive_blocks() {
+        let dir = test_dir("linux-private-size");
+        let empty = dir.join("empty");
+        fs::File::create(&empty).unwrap();
+        assert_eq!(private_size(&empty), Some(0));
+
+        // Fresh files may not be written back yet: they are still exclusive.
+        let (fresh, packed) = (dir.join("fresh"), dir.join("packed"));
+        fs::write(&fresh, noise(512 * 1024, 4)).unwrap();
+        fs::write(&packed, vec![b'a'; 1024 * 1024]).unwrap();
+        for file in [&fresh, &packed] {
+            match private_size(file) {
+                Some(bytes) => {
+                    assert!(bytes > 0, "{} reported no private bytes", file.display());
+                    assert_eq!(bytes, allocated(file));
+                }
+                None => assert_ne!(fs_type(&dir), BTRFS),
+            }
+        }
+        if fs_type(&dir) == TMPFS {
+            assert_eq!(private_size(&fresh), None);
+        }
+        if fs_type(&dir) != BTRFS || std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let clone = dir.join("clone");
+        clone_file(&fresh, &clone).unwrap();
+        assert_eq!(private_size(&clone), Some(0));
+        assert_eq!(private_size(&fresh), Some(0));
+
+        // Rewriting part of a clone in place gives it some blocks of its own.
+        let mut f = fs::File::options().write(true).open(&clone).unwrap();
+        f.write_all(&noise(128 * 1024, 5)).unwrap();
+        drop(f);
+        let partial = private_size(&clone).unwrap();
+        assert!(partial > 0 && partial < allocated(&clone), "{partial} of {}", allocated(&clone));
+        let packed_clone = dir.join("packed-clone");
+        clone_file(&packed, &packed_clone).unwrap();
+        assert_eq!(private_size(&packed_clone), Some(0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_reclone_shares_plain_outputs_only() {
+        let dir = test_dir("linux-reclone");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let bytes = noise(256 * 1024, 6);
+        let sha = sha256::hex_of(&bytes);
+        let [first, second, tagged, linked] = ["first", "second", "tagged", "linked"].map(|n| dir.join(n));
+        for file in [&first, &second, &tagged, &linked] {
+            fs::write(file, &bytes).unwrap();
+        }
+        let method = store.ingest_file(&first, &sha).unwrap();
+        if let Some(clone) = expect_clone(&dir) {
+            assert_eq!(method, if clone { Method::Clone } else { Method::Copy });
+        }
+        let ino = |p: &Path| fs::symlink_metadata(p).unwrap().ino();
+        if method == Method::Copy {
+            let before = ino(&second);
+            assert_eq!(store.ingest_file(&second, &sha).unwrap(), Method::Copy);
+            assert_eq!(ino(&second), before);
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let before = ino(&second);
+        assert_eq!(store.ingest_file(&second, &sha).unwrap(), Method::Clone);
+        assert_ne!(ino(&second), before, "the output was replaced by a clone of the blob");
+        assert_eq!(fs::read(&second).unwrap(), bytes);
+        if fs_type(&dir) == BTRFS {
+            assert_eq!(private_size(&second), Some(0));
+        }
+
+        // Extended attributes (ACLs, labels, user data) belong to the output.
+        let c = CString::new(tagged.as_os_str().as_bytes()).unwrap();
+        // SAFETY: NUL-terminated name and path, and a valid value buffer.
+        let set = unsafe { libc::lsetxattr(c.as_ptr(), c"user.forge-test".as_ptr(), b"1".as_ptr().cast(), 1, 0) };
+        if set == 0 {
+            assert!(!can_replace_clone(&tagged));
+            let before = ino(&tagged);
+            assert_eq!(store.ingest_file(&tagged, &sha).unwrap(), Method::Copy);
+            assert_eq!(ino(&tagged), before);
+        }
+
+        // A file with another name is shared with that name: never replace it.
+        fs::hard_link(&linked, dir.join("linked-too")).unwrap();
+        let before = ino(&linked);
+        assert_eq!(store.ingest_file(&linked, &sha).unwrap(), Method::Copy);
+        assert_eq!(ino(&linked), before);
+        assert!(fs::read_dir(dir.join("store/v1/tmp")).unwrap().next().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_stage_output_clones_and_sets_permissions() {
+        let dir = test_dir("linux-stage");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let bytes = noise(256 * 1024, 7);
+        let sha = sha256::hex_of(&bytes);
+        let src = dir.join("built");
+        fs::write(&src, &bytes).unwrap();
+        store.ingest_file(&src, &sha).unwrap();
+        for (name, exec, mode) in [("bin", true, 0o755), ("lib.rlib", false, 0o644)] {
+            let dest = dir.join("target").join(name);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            let method = materialize(&store, &sha, &dest, exec).unwrap();
+            if let Some(clone) = expect_clone(&dir) {
+                assert_eq!(method, if clone { Method::Clone } else { Method::Copy });
+            }
+            assert_eq!(fs::read(&dest).unwrap(), bytes);
+            assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, mode);
+            if method == Method::Clone && fs_type(&dir) == BTRFS {
+                assert_eq!(private_size(&dest), Some(0));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn independent_outputs_share_the_existing_blob() {
         let dir = test_dir("reclone");
