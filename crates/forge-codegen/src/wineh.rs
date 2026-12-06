@@ -213,15 +213,36 @@ fn exception_used(f: &Function, b: Block, used: &rustc_hash::FxHashSet<Value>) -
     f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::LandingPad) && used.contains(&f.first_result(i)))
 }
 
-/// A block that is only a `trap` (after a call that does not return).
-fn lone_trap(f: &Function, b: Block) -> bool {
-    matches!(f.block_insts(b), [t] if matches!(*f.inst(*t), InstData::Trap { .. }))
+/// Per block (by index): does all code from it end in a `trap` (after a
+/// call that does not return, such as a panic), without returning,
+/// resuming, catching or invoking? Such code can be copied into every
+/// funclet that reaches it: a call in it unwinds as a plain call does in
+/// each of them.
+fn dead_ends(f: &Function, decls: &ModuleDecls) -> Vec<bool> {
+    let mut dead = vec![false; f.blocks.len()];
+    for &b in &f.layout {
+        dead[b.index()] = f.block_insts(b).iter().all(|&i| {
+            !matches!(*f.inst(i), InstData::Return { .. } | InstData::Invoke { .. } | InstData::LandingPad) && !is_resume(f, decls, i)
+        }) && f.terminator(b).is_some();
+    }
+    // The largest set closed under successors.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &f.layout {
+            if dead[b.index()] && f.successors(b).iter().any(|s| !dead[s.index()]) {
+                dead[b.index()] = false;
+                changed = true;
+            }
+        }
+    }
+    dead
 }
 
 /// Can the handler of the catch pad `pad` continue: return, resume, or
 /// join code that something else reaches? One that cannot is a terminate
 /// pad.
-fn handler_continues(f: &Function, decls: &ModuleDecls, pad: Block) -> bool {
+fn handler_continues(f: &Function, decls: &ModuleDecls, dead: &[bool], pad: Block) -> bool {
     let mut seen = rustc_hash::FxHashSet::default();
     let mut stack = vec![pad];
     while let Some(b) = stack.pop() {
@@ -233,7 +254,7 @@ fn handler_continues(f: &Function, decls: &ModuleDecls, pad: Block) -> bool {
         }
         stack.extend(normal_successors(f, b));
     }
-    f.layout.iter().filter(|b| !seen.contains(b)).any(|&b| f.successors(b).iter().any(|&s| s != pad && seen.contains(&s) && !lone_trap(f, s)))
+    f.layout.iter().filter(|b| !seen.contains(b)).any(|&b| f.successors(b).iter().any(|&s| s != pad && seen.contains(&s) && !dead[s.index()]))
 }
 
 /// Colors the blocks of `f`; see the [module docs](self).
@@ -255,6 +276,7 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
         }
     }
     let used = read_values(f);
+    let dead = dead_ends(f, decls);
     let mut catch_pad = FxHashMap::default();
     for &b in &f.layout {
         if let Some((_, _, pad, catch)) = invoke(f, b) {
@@ -271,16 +293,16 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
             if colors.contains(&color) {
                 continue;
             }
-            // A lone `trap` (after a call that does not return) is copied
-            // into every funclet that reaches it.
-            let lone_trap = lone_trap(f, b);
-            if color != Color::Parent && colors.contains(&Color::Parent) && !lone_trap {
+            // Code that ends in a `trap` is copied into every funclet that
+            // reaches it.
+            let copied = dead[b.index()];
+            if color != Color::Parent && colors.contains(&Color::Parent) && !copied {
                 if color == Color::Cleanup {
                     return Err(format!("{b}: cleanup code continues in the function's normal code"));
                 }
                 continue;
             }
-            if b != start && colors.contains(&stop) && !lone_trap {
+            if b != start && colors.contains(&stop) && !copied {
                 continue;
             }
             let at = colors.partition_point(|&c| c < color);
@@ -326,7 +348,7 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
                 // Only a handler that cannot continue (a terminate pad) goes
                 // with the invoke: an exception that leaves cleanup code
                 // terminates anyway.
-                if target_catch && (exception_used(f, target, &used) || handler_continues(f, decls, target)) {
+                if target_catch && (exception_used(f, target, &used) || handler_continues(f, decls, &dead, target)) {
                     return Err(format!("{b}: a catch handler is reached from cleanup code"));
                 }
                 dropped.push(b);
