@@ -314,8 +314,50 @@ fn package_of(id: &str) -> (String, String) {
     (words.next().unwrap_or(id).to_string(), words.next().unwrap_or("").to_string())
 }
 
+/// Profile directory (`target[/<triple>]/<profile>`) for a `build-script-executed` `out_dir`.
+fn profile_dir_of_out_dir(out_dir: &Path) -> Option<PathBuf> {
+    if !out_dir.ends_with("out") {
+        return None;
+    }
+    [2, 3]
+        .into_iter()
+        .filter_map(|n| out_dir.ancestors().nth(n))
+        .find(|p| p.ends_with("build"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+}
+
+/// Profile directory (`target[/<triple>]/<profile>`) for a compiled binary path.
+fn profile_dir_of_exe(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let artifacts = if dir.ends_with("out") {
+        [2, 3].into_iter().filter_map(|n| dir.ancestors().nth(n)).find(|p| p.ends_with("build"))
+    } else {
+        Some(dir).filter(|p| p.ends_with("deps") || p.ends_with("examples"))
+    };
+    artifacts.and_then(Path::parent).map(Path::to_path_buf)
+}
+
 /// The test binaries named by cargo's JSON messages, sorted by id.
 pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
+    // What the build scripts set (`cargo::rustc-env=`), keyed by
+    // `(package_id, profile_dir)` so host and target builds do not leak
+    // across resolver-2 workspaces.
+    let mut script_env = HashMap::new();
+    for line in stdout.lines().filter(|l| l.starts_with('{')) {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if message["reason"] != "build-script-executed" {
+            continue;
+        }
+        let Some(package_id) = message["package_id"].as_str() else { continue };
+        let profile_dir = message["out_dir"].as_str().map(Path::new).and_then(profile_dir_of_out_dir);
+        let vars = script_env.entry((package_id.to_string(), profile_dir)).or_insert_with(Vec::new);
+        for pair in message["env"].as_array().into_iter().flatten() {
+            if let (Some(key), Some(value)) = (pair[0].as_str(), pair[1].as_str()) {
+                vars.push((OsString::from(key), OsString::from(value)));
+            }
+        }
+    }
     let mut binaries: Vec<Binary> = Vec::new();
     for line in stdout.lines().filter(|l| l.starts_with('{')) {
         let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else { continue };
@@ -342,7 +384,7 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
         let core = version.split('+').next().unwrap_or("");
         let (numbers, pre) = core.split_once('-').unwrap_or((core, ""));
         let mut parts = numbers.splitn(3, '.');
-        let env: Vec<(OsString, OsString)> = vec![
+        let mut env: Vec<(OsString, OsString)> = vec![
             ("CARGO_MANIFEST_DIR".into(), cwd.clone().into_os_string()),
             ("CARGO_PKG_NAME".into(), package.into()),
             ("CARGO_PKG_VERSION_MAJOR".into(), parts.next().unwrap_or("").into()),
@@ -351,6 +393,14 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
             ("CARGO_PKG_VERSION_PRE".into(), pre.into()),
             ("CARGO_PKG_VERSION".into(), version.into()),
         ];
+        if !manifest.as_os_str().is_empty() {
+            env.push(("CARGO_MANIFEST_PATH".into(), manifest.as_os_str().to_owned()));
+        }
+        let profile_dir = profile_dir_of_exe(&exe);
+        let vars = script_env
+            .get(&(package_id.to_string(), profile_dir))
+            .or_else(|| script_env.get(&(package_id.to_string(), None)));
+        env.extend(vars.into_iter().flatten().cloned());
         let proc_macro = message["target"]["kind"][0].as_str() == Some("proc-macro");
         binaries.push(Binary { id, manifest: manifest.to_path_buf(), exe, proc_macro, cwd, env, runner: Vec::new() });
     }
@@ -1422,6 +1472,9 @@ mod tests {
             artifact("proc-macro", "derive", true, Some("derive-1")),
             // forge ran cargo again.
             artifact("test", "it", true, Some("it-1")),
+            // Build scripts: this package's (after its tests: order does not matter), and another's.
+            format!(r#"{{"reason":"build-script-executed","package_id":"path+file://{root}#app@0.3.0","linked_libs":[],"linked_paths":[],"cfgs":[],"env":[["FROM_SCRIPT","yes"],["EMPTY",""]],"out_dir":"/t/out"}}"#),
+            r#"{"reason":"build-script-executed","package_id":"path+file:///other#dep@1.0.0","env":[["OTHER","no"]]}"#.to_string(),
             "{not json either".to_string(),
             r#"{"reason":"build-finished","success":true}"#.to_string(),
         ]
@@ -1436,6 +1489,19 @@ mod tests {
         assert_eq!((env("CARGO_PKG_NAME").as_deref(), env("CARGO_PKG_VERSION").as_deref(), env("CARGO_MANIFEST_DIR")), (Some("app"), Some("0.3.0"), Some(root.clone())));
         let parts = ["CARGO_PKG_VERSION_MAJOR", "CARGO_PKG_VERSION_MINOR", "CARGO_PKG_VERSION_PATCH", "CARGO_PKG_VERSION_PRE"].map(|k| env(k).unwrap());
         assert_eq!(parts, ["0", "3", "0", ""]);
+        assert_eq!(env("CARGO_MANIFEST_PATH"), Some(format!("{root}/Cargo.toml")));
+        // A build script's `rustc-env`, for its own package only.
+        assert_eq!((env("FROM_SCRIPT").as_deref(), env("EMPTY").as_deref(), env("OTHER")), (Some("yes"), Some(""), None));
+
+        // Host vs target builds of the same package_id do not leak envs across profile dirs.
+        let cross = [
+            format!(r#"{{"reason":"build-script-executed","package_id":"path+file://{root}#app@0.3.0","env":[["HOST_ONLY","1"]],"out_dir":"/t/debug/build/app/h1/out"}}"#),
+            format!(r#"{{"reason":"build-script-executed","package_id":"path+file://{root}#app@0.3.0","env":[["TARGET_ONLY","1"]],"out_dir":"/t/aarch64-unknown-linux-gnu/debug/build/app/t1/out"}}"#),
+            format!(r#"{{"reason":"compiler-artifact","package_id":"path+file://{root}#app@0.3.0","manifest_path":"{root}/Cargo.toml","target":{{"kind":["test"],"crate_types":["bin"],"name":"it","src_path":"x.rs","edition":"2021","doc":true,"doctest":false,"test":true}},"profile":{{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":true}},"features":[],"filenames":["x"],"executable":"/t/aarch64-unknown-linux-gnu/debug/deps/it-1","fresh":false}}"#),
+        ].join("\n");
+        let cross_bins = parse_artifacts(&cross);
+        let cross_env = |name: &str| cross_bins[0].env.iter().find(|(k, _)| k == name).map(|(_, v)| v.to_str().unwrap().to_string());
+        assert_eq!((cross_env("TARGET_ONLY").as_deref(), cross_env("HOST_ONLY")), (Some("1"), None));
         assert!(parse_artifacts("").is_empty());
     }
 

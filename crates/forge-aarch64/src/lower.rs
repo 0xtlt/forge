@@ -89,7 +89,7 @@ pub struct LowerCtx {
     /// loop); empty when the function has no loop.
     pub(crate) loop_of: Vec<u32>,
     pub(crate) loop_parent: Vec<u32>,
-    loop_has_call: Vec<bool>,
+    pub(crate) loop_has_call: Vec<bool>,
     /// Constants created by the lowering itself inside loops: (preheader
     /// block, bits, vreg), materialized before the preheader's terminator.
     late_consts: Vec<(u32, u128, Reg)>,
@@ -158,6 +158,8 @@ pub struct LowerCtx {
     /// Windows unwind codes describe); the other platforms use the order
     /// of Mach-O compact unwind.
     pub ms_frame: bool,
+    /// Apple arm64 target (16 KiB hardware guard pages).
+    pub darwin: bool,
     /// The stack-protector canary slot (`forge_codegen::stack_protect`):
     /// the frame layout puts it above every other slot.
     pub canary_slot: Option<u32>,

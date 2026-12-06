@@ -8,9 +8,10 @@
 //!
 //! Blobs are content-addressed, so identical outputs are stored once.
 //! Manifests are addressed by the unit's inputs (see `wrapper.rs`). Files
-//! enter and leave the store with APFS `clonefile`: the project's `target/`
-//! and the store share the same disk blocks, copy-on-write, so neither can
-//! corrupt the other. Off APFS (or across volumes) it degrades to a copy.
+//! enter and leave the store as copy-on-write clones on APFS and Linux
+//! filesystems with reflink support: the project's `target/` and the store
+//! share the same disk blocks, so neither can corrupt the other. Where cloning
+//! is unsupported (or across volumes), Forge falls back to a copy.
 //!
 //! Integrity: every blob is named by the SHA-256 of its content and every
 //! manifest records the digest and size of each output, so all reads are
@@ -3352,7 +3353,8 @@ mod tests {
         // Nonexistent path matches lexically by components, respecting boundaries.
         let r_nonexistent = resolve_root_with_env(&home, Path::new("/nonexistent/a/b/sub"), None);
         assert_eq!(r_nonexistent.path, dir.join("store-nonexistent"));
-        assert_eq!(r_nonexistent.source, StoreSource::ProjectConfig(PathBuf::from("/nonexistent/a/b")));
+        // `home.join` keeps a rooted key as is on Unix and gives it `home`'s drive on Windows.
+        assert_eq!(r_nonexistent.source, StoreSource::ProjectConfig(home.join("/nonexistent/a/b")));
         let r_nonexistent_sibling = resolve_root_with_env(&home, Path::new("/nonexistent/a/b2"), None);
         assert_eq!(r_nonexistent_sibling.path, home.join("custom-global"));
         assert_eq!(r_nonexistent_sibling.source, StoreSource::GlobalConfig);

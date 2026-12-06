@@ -65,7 +65,8 @@ USAGE
         die "the Linux release needs glibc; build Forge from source on musl systems"
     fi
 
-    fetch() { curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 300 "$@"; }
+    # -q first: no ~/.curlrc (a proxy, `insecure`) in the way of the download.
+    fetch() { curl -q --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 300 "$@"; }
 
     case "$VERSION" in
         latest|stable|"")
@@ -161,8 +162,8 @@ The download is corrupt or has been tampered with. Nothing was installed."
     fi
 
     # Install the primary rustc toolchain the backend needs (stable 1.100.1 on
-    # dual-plugin releases; nightly projects are picked up automatically when
-    # their toolchain is present).
+    # multi-toolchain releases; other bundled toolchains such as 1.99.1 and
+    # nightly are picked up automatically when present).
     TOOLCHAIN=$(sed -n 's/.*"rustc_toolchain": *"\([^"]*\)".*/\1/p' "$FORGE_HOME/manifest.json" 2>/dev/null || true)
     if [ -n "$TOOLCHAIN" ]; then
         if command -v rustup >/dev/null 2>&1; then

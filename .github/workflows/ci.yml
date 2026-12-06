@@ -71,15 +71,37 @@ jobs:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
         run: tests/run_wasm.sh
 
-      - name: Install stable toolchain (1.100.1)
-        run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
+      - name: Run LTO end-to-end tests with the release backend
+        env:
+          FORGE_BACKEND: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: |
+          set -eu
+          cargo test --locked -p rustc_codegen_forge --lib -- lto::
+          sh tests/run_forge_lto_cli.sh "${FORGE_BACKEND}"
+
+      - name: Install stable toolchains (1.100.1, 1.99.1)
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
+          rustup toolchain install 1.99.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
 
       - name: Build the stable (1.100.1) backend
         env:
           RUSTC_BOOTSTRAP: "1"
         run: cargo +1.100.1 build --release --locked -p rustc_codegen_forge --target-dir target-plugin-stable
 
-      - name: Smoke test forge build --release on stable 1.100.1
+      - name: Build the stable (1.99.1) backend
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: cargo +1.99.1 build --release --locked -p rustc_codegen_forge --target-dir target-plugin-1.99.1
+
+      - name: Unit-test the stable (1.99.1) backend
+        env:
+          RUSTC_BOOTSTRAP: "1"
+          FORGE_TOOLCHAIN: "1.99.1"
+          FORGE_BACKEND: ${{ github.workspace }}/target-plugin-1.99.1/release/${{ matrix.plugin }}
+        run: cargo +1.99.1 test --locked -p rustc_codegen_forge --lib --target-dir target-plugin-1.99.1
+
+      - name: Smoke test forge build --release on stable 1.100.1 and 1.99.1
         run: |
           set -eu
           cargo build --release --locked -p forge-tool --target-dir target-plugin
@@ -87,9 +109,13 @@ jobs:
           export FORGE_HOME
           export FORGE_STORE="$FORGE_HOME/store"
           trap 'rm -rf "$FORGE_HOME"' EXIT
-          target-plugin/release/forge setup --backend "target-plugin-stable/release/${{ matrix.plugin }}"
+          target-plugin/release/forge setup \
+            --backend "target-plugin-stable/release/${{ matrix.plugin }}" \
+            --backend "target-plugin-1.99.1/release/${{ matrix.plugin }}"
           (cd "$FORGE_HOME" && PATH="$FORGE_HOME/bin:$PATH" "$FORGE_HOME/bin/forge" doctor)
           (cd bench/realworld && "$FORGE_HOME/bin/forge" +1.100.1 build --release --no-store)
+          bench/realworld/target/release/realworld >/dev/null
+          (cd bench/realworld && "$FORGE_HOME/bin/forge" +1.99.1 build --release --no-store)
           bench/realworld/target/release/realworld >/dev/null
 
       # `#[no_mangle]` and other attributes reach the backend differently in

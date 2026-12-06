@@ -26,8 +26,10 @@ use crate::{private_tmp, sha256, store};
 pub const DEFAULT_REPO: &str = "0xtlt/forge";
 /// The rolling pre-release tag.
 pub const NIGHTLY: &str = "nightly";
-/// The stable rustc toolchain Forge ships a prebuilt backend for.
-pub const STABLE_TOOLCHAIN: &str = "1.100.1";
+/// The primary stable rustc toolchain Forge ships a prebuilt backend for.
+pub const STABLE_TOOLCHAIN: &str = STABLE_TOOLCHAINS[0];
+/// All stable rustc toolchains Forge ships prebuilt backends for (primary first).
+pub const STABLE_TOOLCHAINS: &[&str] = &["1.100.1", "1.99.1"];
 /// The hosts a release archive is built for.
 pub const RELEASE_TARGETS: &[&str] = &["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"];
 const SUMS: &str = "SHA256SUMS.txt";
@@ -64,7 +66,7 @@ impl BuildInfo {
         extra.push(format!("{} channel", self.channel));
         s += &format!(" ({})", extra.join(", "));
         if let Some(tc) = &self.toolchain {
-            s += &format!("\ntoolchain {STABLE_TOOLCHAIN} (stable), {tc}");
+            s += &format!("\ntoolchain {} (stable), {tc}", STABLE_TOOLCHAINS.join(", "));
         }
         s += &format!("\nhost {}", crate::wrapper::HOST_TARGET);
         s
@@ -220,17 +222,37 @@ pub fn up_to_date(current: &BuildInfo, request: &Request, tag: &str, remote_sha:
     }
 }
 
-fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new("curl")
-        .args(["--proto", "=https", "--tlsv1.2", "-fsSL", "--retry", "3"])
-        .args(args)
-        .output()
-        .map_err(|e| format!("curl: {e} (self-update needs curl on PATH)"))?;
-    if !out.status.success() {
-        let url = args.last().copied().unwrap_or("");
-        return Err(format!("download failed: {url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+/// What every download starts with. `-q` must come first: it keeps curl
+/// from reading `~/.curlrc` (a proxy, `insecure`, extra output options).
+/// The timeouts are `install.sh`'s, so a stalled server can't hang an update.
+/// Retries happen in Rust so partial stdout from a timed-out attempt is never
+/// concatenated onto the next attempt.
+const CURL_ARGS: &[&str] = &["-q", "--proto", "=https", "--tlsv1.2", "-fsSL", "--connect-timeout", "15", "--max-time", "300"];
+
+const CURL_RETRIES: u32 = 3;
+
+fn curl_with(bin: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut last_err = String::new();
+    for attempt in 0..=CURL_RETRIES {
+        let out = Command::new(bin)
+            .args(CURL_ARGS)
+            .args(args)
+            .output()
+            .map_err(|e| format!("curl: {e} (self-update needs curl on PATH)"))?;
+        if out.status.success() {
+            return Ok(out.stdout);
+        }
+        last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if attempt < CURL_RETRIES && !cfg!(test) {
+            std::thread::sleep(std::time::Duration::from_secs(1 << attempt));
+        }
     }
-    Ok(out.stdout)
+    let url = args.last().copied().unwrap_or("");
+    Err(format!("download failed: {url}: {last_err}"))
+}
+
+fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
+    curl_with(Path::new("curl"), args)
 }
 
 fn latest_tag(repo: &str) -> Result<String, String> {
@@ -596,6 +618,33 @@ mod tests {
     }
 
     #[test]
+    fn curl_ignores_curlrc_and_times_out() {
+        assert_eq!(CURL_ARGS[0], "-q");
+        assert!(CURL_ARGS.windows(2).any(|w| w == ["--connect-timeout", "15"]) && CURL_ARGS.windows(2).any(|w| w == ["--max-time", "300"]));
+        assert!(!CURL_ARGS.contains(&"--retry"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn curl_retry_discards_partial_stdout_from_failed_attempt() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_tmp::PrivateDir::new("curl-retry").unwrap();
+        let count = dir.path().join("count");
+        let script = dir.path().join("fake-curl");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nc=\"{}\"\nn=0\n[ -f \"$c\" ] && n=$(cat \"$c\")\nn=$((n + 1))\necho \"$n\" > \"$c\"\nif [ \"$n\" -eq 1 ]; then\n  printf 'partial-bytes'\n  exit 28\nfi\nprintf 'complete-archive'\n",
+                count.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let bytes = curl_with(&script, &["https://example.invalid/asset.tar.gz"]).unwrap();
+        assert_eq!(bytes, b"complete-archive");
+    }
+
+    #[test]
     fn asset_and_urls() {
         assert_eq!(asset_name("v0.1.0", "aarch64-apple-darwin"), "forge-v0.1.0-aarch64-apple-darwin.tar.gz");
         assert_eq!(asset_name(NIGHTLY, "x86_64-unknown-linux-gnu"), "forge-nightly-x86_64-unknown-linux-gnu.tar.gz");
@@ -642,7 +691,9 @@ mod tests {
         let info = BuildInfo::current();
         assert!(info.version.starts_with('v') || info.version == NIGHTLY);
         assert!(info.toolchain.is_some());
-        assert!(info.describe().starts_with("forge "));
+        let desc = info.describe();
+        assert!(desc.starts_with("forge "));
+        assert!(desc.contains("1.100.1") && desc.contains("1.99.1"), "{desc}");
         assert_eq!(manifest_sha(r#"{"version":"nightly","git_sha":"abc123"}"#).as_deref(), Some("abc123"));
     }
 

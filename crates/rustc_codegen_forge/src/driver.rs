@@ -257,7 +257,7 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
 fn tls_options(tcx: TyCtxt<'_>) -> crate::backend::TlsOptions {
     use rustc_target::spec::{RelocModel, TlsModel as R};
     use crate::backend::TlsModel;
-    let all_exe = tcx.crate_types().iter().all(|&t| t == rustc_structures::CrateType::Executable);
+    let all_exe = tcx.crate_types().iter().all(|&t| t == crate::CrateType::Executable);
     let reloc = tcx.sess.relocation_model();
     let model = match tcx.sess.tls_model() {
         R::GeneralDynamic | R::Emulated => TlsModel::GeneralDynamic,
@@ -280,7 +280,7 @@ pub(crate) fn system_malloc_fast_path(tcx: TyCtxt<'_>) -> bool {
 /// Use the process heap only for the ordinary allocator supplied by std.
 pub(crate) fn windows_heap_shim(tcx: TyCtxt<'_>) -> bool {
     crate::is_win64(&tcx.sess.target)
-        && tcx.crate_types() == [rustc_structures::CrateType::Executable]
+        && tcx.crate_types() == [crate::CrateType::Executable]
         && tcx.allocator_kind(()) == Some(rustc_ast::expand::allocator::AllocatorKind::Default)
         && tcx.crates(()).iter().any(|&c| tcx.crate_name(c) == rustc_span::sym::std)
         && !crate::env_flag("FORGE_NO_ALLOC_FAST_PATH")
@@ -332,7 +332,7 @@ fn allocator_redirects(tcx: TyCtxt<'_>) -> Vec<(String, String)> {
     use rustc_symbol_mangling::mangle_internal_symbol;
     if crate::env_flag("FORGE_NO_ALLOC_REDIRECT") || windows_heap_shim(tcx)
         || tcx.allocator_kind(()) != Some(AllocatorKind::Default)
-        || tcx.crate_types().iter().any(|t| *t != rustc_structures::CrateType::Executable)
+        || tcx.crate_types().iter().any(|t| *t != crate::CrateType::Executable)
     {
         return Vec::new();
     }
@@ -585,6 +585,8 @@ pub(crate) fn lto_assembly_objects(outputs: &rustc_session::config::OutputFilena
             bytecode: None,
             assembly: None,
             llvm_ir: None,
+            #[cfg(not(forge_rustc_1_100))]
+            links_from_incr_cache: Vec::new(),
         })
     }).collect()
 }
@@ -606,7 +608,7 @@ pub(crate) fn note_deferred_deps(tcx: TyCtxt<'_>) {
 /// (or taken from an earlier link's), to be linked as this crate's own.
 pub(crate) fn deferred_objects(outputs: &rustc_session::config::OutputFilenames) -> Result<Vec<CompiledModule>, String> {
     let Some((deps, opts)) = DEFERRED.lock().unwrap().take() else { return Ok(Vec::new()) };
-    let merged = std::mem::take(&mut MERGED.lock().unwrap().paths);
+    let merged = MERGED.lock().unwrap().paths.clone();
     let todo: Vec<(String, PathBuf, PathBuf)> = deps
         .into_iter()
         .filter(|(_, module)| !merged.contains(module))
@@ -674,6 +676,8 @@ pub(crate) fn deferred_objects(outputs: &rustc_session::config::OutputFilenames)
             bytecode: None,
             assembly: None,
             llvm_ir: None,
+            #[cfg(not(forge_rustc_1_100))]
+            links_from_incr_cache: Vec::new(),
         })
         .collect())
 }
@@ -704,7 +708,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 }
             }
         }
-        crate::lto::Role::Link { paths, helpers, localize_statics, exports } => {
+        crate::lto::Role::Link { paths, helpers, localize_statics, exports, opaque_crates } => {
             // Debugging aid (with FORGE_LTO_NO_INTERNALIZE=1): link only the
             // dependencies whose path contains one of these words.
             let only: Option<Vec<String>> = std::env::var("FORGE_LTO_ONLY").ok().map(|v| v.split(',').map(str::to_string).collect());
@@ -803,7 +807,16 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             module.module = m;
             module.opts.threads = 0;
             if crate::env_flag("FORGE_TIME") {
-                let kind = exports.map_or(String::new(), |e| format!(", dylib exporting {}", e.names().len()));
+                use std::fmt::Write as _;
+                let mut kind = String::new();
+                if let Some(n) = exports.and_then(|e| e.dylib_export_count()) {
+                    let _ = write!(kind, ", dylib exporting {n}");
+                }
+                if *opaque_crates > 0 {
+                    let pins = exports.map_or(0, |e| e.opaque_pin_count());
+                    let noun = if *opaque_crates == 1 { "crate" } else { "crates" };
+                    let _ = write!(kind, ", {opaque_crates} opaque {noun} pinning {pins} boundary symbols");
+                }
                 eprintln!(
                     "[forge] {name}: whole program of {n} crates ({} fns, {internalized} made local, {frozen} statics read-only{kind}): read {t1:?}, linked {:?}",
                     module.module.defined_funcs().count(),
@@ -1029,26 +1042,34 @@ fn cross_assembly_uses_the_targets_c_compiler() {
 fn whole_program_keys_follow_the_export_contract() {
     use crate::lto::{Exports, Role};
     let m = crate::backend::ir::parse::parse_module("func @f() -> i64 export {\nblock0:\n  v0 = iconst.i64 1\n  return v0\n}\n").unwrap();
-    let role = |exports: Option<&[&str]>| -> &'static Role {
-        let exports = exports.map(|e| Exports::new(e.iter().map(|s| s.to_string())));
-        Box::leak(Box::new(Role::Link { paths: Vec::new(), helpers: Vec::new(), localize_statics: false, exports }))
+    let role = |exports: Option<Exports>, opaque_crates: usize| -> &'static Role {
+        Box::leak(Box::new(Role::Link { paths: Vec::new(), helpers: Vec::new(), localize_statics: false, exports, opaque_crates }))
+    };
+    let dylib_role = |exports: Option<&[&str]>| -> &'static Role {
+        role(exports.map(|e| Exports::new(e.iter().map(|s| s.to_string()))), 0)
     };
     let key = |lto: &'static Role| {
         let mut fm = ForgeModule::new(m.clone(), crate::backend::CompileOptions::default());
         fm.lto = lto;
         whole_program_key(&fm, "cgu", b"compiler", b"1")
     };
-    let exe = key(role(None)).unwrap();
-    let dylib = key(role(Some(&["f"]))).unwrap();
-    assert_eq!(key(role(None)).unwrap(), exe);
+    let exe = key(dylib_role(None)).unwrap();
+    let dylib = key(dylib_role(Some(&["f"]))).unwrap();
+    assert_eq!(key(dylib_role(None)).unwrap(), exe);
     // The same module under a dylib's contract is another program.
     assert_ne!(exe, dylib);
     // The contract is a set: its order and repeats do not matter.
-    assert_eq!(key(role(Some(&["f", "f"]))).unwrap(), dylib);
-    assert_eq!(key(role(Some(&["g", "f"]))).unwrap(), key(role(Some(&["f", "g"]))).unwrap());
-    assert_ne!(key(role(Some(&["f", "g"]))).unwrap(), dylib);
+    assert_eq!(key(dylib_role(Some(&["f", "f"]))).unwrap(), dylib);
+    assert_eq!(key(dylib_role(Some(&["g", "f"]))).unwrap(), key(dylib_role(Some(&["f", "g"]))).unwrap());
+    assert_ne!(key(dylib_role(Some(&["f", "g"]))).unwrap(), dylib);
     // An empty contract is still a dylib's.
-    assert_ne!(key(role(Some(&[]))).unwrap(), exe);
+    assert_ne!(key(dylib_role(Some(&[]))).unwrap(), exe);
+    // Opaque boundary pins change the executable's cache key too, and follow
+    // set semantics regardless of order or duplicates.
+    let opaque = key(role(Some(Exports::opaque_boundary(["f".to_string()])), 1)).unwrap();
+    assert_ne!(exe, opaque);
+    assert_eq!(opaque, key(role(Some(Exports::opaque_boundary(["f".to_string(), "f".to_string()])), 1)).unwrap());
+    assert_ne!(opaque, key(role(Some(Exports::opaque_boundary(["f".to_string(), "g".to_string()])), 1)).unwrap());
     assert!(key(&Role::None).is_none());
 }
 
@@ -1083,11 +1104,14 @@ fn assemble_text(
     let source = output_filenames.temp_path_ext_for_cgu("asm.s", name);
     std::fs::write(&source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
     let mut cmd = assembler_command(triple, target_cc(triple, |v| std::env::var_os(v)));
+    // Both errors start like a failure of Forge's own code generation, so
+    // `forge` gives the crate to LLVM, whose integrated assembler takes
+    // what the system one may not (#258).
     let out = run_object_tool(cmd.arg("-c"), &[&source], &object)
-        .map_err(|e| format!("cannot run the system assembler for {name}: {e}"))?;
+        .map_err(|e| format!("forge failed to compile {name}: cannot run the system assembler: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "the system assembler failed on the assembly of {name} ({}):\n{}",
+            "forge failed to compile {name}: the system assembler failed on its assembly ({}):\n{}",
             source.display(),
             String::from_utf8_lossy(&out.stderr)
         ));
@@ -1196,6 +1220,8 @@ fn emit_module(
                 bytecode: None,
                 assembly: None,
                 llvm_ir: None,
+                #[cfg(not(forge_rustc_1_100))]
+                links_from_incr_cache: Vec::new(),
             });
         }
         // A failed copy can leave a partial or read-only output behind.
@@ -1314,6 +1340,8 @@ fn emit_module(
         bytecode: None,
         assembly: None,
         llvm_ir: None,
+        #[cfg(not(forge_rustc_1_100))]
+        links_from_incr_cache: Vec::new(),
     })
 }
 
@@ -1329,30 +1357,44 @@ impl ExtraBackendMethods for ForgeDriver {
         ForgeModule::new(mcx.module, compile_options(tcx))
     }
 
+    #[cfg(forge_rustc_1_100)]
     fn compile_codegen_unit(
         &self,
         tcx: TyCtxt<'_>,
         cgu_name: Symbol,
         _bitcode_needed: bool,
     ) -> (ModuleCodegen<ForgeModule>, u64) {
-        let start_time = Instant::now();
-        let dep_node = tcx.codegen_unit(cgu_name).codegen_dep_node(tcx);
-        let (module, _) = tcx.dep_graph.with_task(
-            dep_node,
-            tcx,
-            || {
-                let ahead = LOWERED.lock().unwrap().as_mut().and_then(|l| l.remove(&cgu_name));
-                let m = ahead.unwrap_or_else(|| codegen_cgu(tcx, cgu_name));
-                ModuleCodegen::new_regular(cgu_name.as_str().to_owned(), m)
-            },
-            Some(rustc_middle::dep_graph::hash_result),
-        );
-        let elapsed = start_time.elapsed();
-        if crate::env_flag("FORGE_TIME") {
-            eprintln!("[forge] cgu {cgu_name}: MIR->IR {elapsed:?}");
-        }
-        (module, elapsed.as_nanos() as u64)
+        compile_codegen_unit_impl(tcx, cgu_name)
     }
+
+    #[cfg(not(forge_rustc_1_100))]
+    fn compile_codegen_unit(
+        &self,
+        tcx: TyCtxt<'_>,
+        cgu_name: Symbol,
+    ) -> (ModuleCodegen<ForgeModule>, u64) {
+        compile_codegen_unit_impl(tcx, cgu_name)
+    }
+}
+
+fn compile_codegen_unit_impl(tcx: TyCtxt<'_>, cgu_name: Symbol) -> (ModuleCodegen<ForgeModule>, u64) {
+    let start_time = Instant::now();
+    let dep_node = tcx.codegen_unit(cgu_name).codegen_dep_node(tcx);
+    let (module, _) = tcx.dep_graph.with_task(
+        dep_node,
+        tcx,
+        || {
+            let ahead = LOWERED.lock().unwrap().as_mut().and_then(|l| l.remove(&cgu_name));
+            let m = ahead.unwrap_or_else(|| codegen_cgu(tcx, cgu_name));
+            ModuleCodegen::new_regular(cgu_name.as_str().to_owned(), m)
+        },
+        Some(rustc_middle::dep_graph::hash_result),
+    );
+    let elapsed = start_time.elapsed();
+    if crate::env_flag("FORGE_TIME") {
+        eprintln!("[forge] cgu {cgu_name}: MIR->IR {elapsed:?}");
+    }
+    (module, elapsed.as_nanos() as u64)
 }
 
 fn run_thin_lto_impl(
@@ -1385,8 +1427,13 @@ impl WriteBackendMethods for ForgeDriver {
         Arc::new(|_, _| ())
     }
 
-    #[cfg(not(forge_rustc_1_102))]
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
     fn target_machine_factory(&self, _sess: &Session, _opt_level: OptLevel) -> TargetMachineFactoryFn<Self> {
+        Arc::new(|_, _| ())
+    }
+
+    #[cfg(not(forge_rustc_1_100))]
+    fn target_machine_factory(&self, _sess: &Session, _opt_level: OptLevel, _target_features: &[String]) -> TargetMachineFactoryFn<Self> {
         Arc::new(|_, _| ())
     }
 

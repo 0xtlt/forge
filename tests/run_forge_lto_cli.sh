@@ -6,8 +6,8 @@
 # * an x86-64 Linux dependency with only generated inline-asm helpers can
 #   still be merged;
 # * a dependency with `global_asm!` (whose code is only in its rlib, which
-#   rustc does not link under `-C lto`) keeps the executable working: it
-#   is built from the rlibs, without the step;
+#   rustc does not link under `-C lto`) stays opaque and is relinked from its
+#   rlib while the remaining Forge dependencies still merge in whole-program LTO;
 # * a dependency's `#[no_mangle]` function no Rust code calls stays exported;
 # * a staticlib, a native cdylib and a dylib are refused with a clear
 #   error (rustc links no upstream Rust object under `-C lto`, and Forge
@@ -25,7 +25,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/forge-lto-cli.XXXXXX")
 if [ -z "${FORGE_TEST_KEEP:-}" ]; then trap 'rm -rf "$T"' EXIT; else echo "keeping $T"; fi
 unset RUSTFLAGS FORGE_TOOLCHAIN FORGE_TEST_KEEP FORGE_LTO FORGE_DYLIB_LTO __FORGE_LTO_CACHE __FORGE_LTO_CACHE_ID __FORGE_LAZY_LIB
 cd "$T"
-rustc() { "$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort -Zcodegen-backend="$PLUGIN" "$@"; }
+rustc() { command rustc "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort -Zcodegen-backend="$PLUGIN" "$@"; }
 fails=0
 ok() { echo "ok    $1"; }
 fail() { echo "FAIL  $1"; fails=$((fails + 1)); }
@@ -55,15 +55,16 @@ fn main() {
 RS
 rustc --crate-type rlib -Clinker-plugin-lto plain.rs
 rustc --crate-type rlib -Clinker-plugin-lto asm.rs
-"$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort --crate-type rlib plain.rs --out-dir llvm
-"$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort --crate-type rlib asm.rs --out-dir llvm
-"$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort main.rs -L llvm --extern plain=llvm/libplain.rlib --extern asm=llvm/libasm.rlib -o want
+command rustc "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort --crate-type rlib plain.rs --out-dir llvm
+command rustc "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort --crate-type rlib asm.rs --out-dir llvm
+command rustc "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort main.rs -L llvm --extern plain=llvm/libplain.rlib --extern asm=llvm/libasm.rlib -o want
 want=$(./want)
 
-# The dependency with assembly: built from the rlibs, and it runs.
+# The dependency with assembly: kept opaque and relinked from its rlib, while
+# `plain` + `main` still merge via partial whole-program LTO.
 FORGE_TIME=1 rustc -Clto main.rs -L . --extern plain=libplain.rlib --extern asm=libasm.rlib -o got-asm 2> asm.log || { cat asm.log; fail "exe with an assembly dependency: build"; }
 if [ -x got-asm ] && [ "$(./got-asm)" = "$want" ]; then ok "exe with an assembly dependency runs"; else fail "exe with an assembly dependency: wrong output"; fi
-if grep -q "whole program of" asm.log; then fail "exe with an assembly dependency: merged it"; else ok "assembly dependency is not merged"; fi
+if grep -q "whole program of 2 crates" asm.log && grep -q "1 opaque crate pinning" asm.log; then ok "assembly dependency stays opaque while plain merges"; else cat asm.log; fail "exe with an assembly dependency: expected partial LTO over 2 crates with 1 opaque"; fi
 
 if [ "$(uname -s):$(uname -m)" = Linux:x86_64 ]; then
     cat > helper.rs <<'RS'
@@ -133,8 +134,8 @@ fn main() { assert_eq!(helper_reloc::read(), forge_lto_word); }
 RS
     rustc --crate-type rlib -Clinker-plugin-lto helper_reloc.rs
     if FORGE_TIME=1 FORGE_LTO=1 rustc -Clto helper_reloc_main.rs --extern helper_reloc=libhelper_reloc.rlib -o got-reloc 2> helper-reloc.log \
-        && ./got-reloc && grep -q 'crate `helper_reloc` has assembly' helper-reloc.log; then
-        ok "generated assembly with an external relocation keeps the fallback"
+        && ./got-reloc && grep -q 'keeping crate `helper_reloc` opaque' helper-reloc.log && ! grep -q "whole program of" helper-reloc.log; then
+        ok "generated assembly with an external relocation stays opaque"
     else
         cat helper-reloc.log
         fail "generated assembly with an external relocation keeps the fallback"
@@ -145,7 +146,7 @@ fi
 cat > main2.rs <<'RS'
 fn main() { let mut x = 1u64; for i in 0..1000 { x = plain::mix(x, i); } println!("{x}"); }
 RS
-"$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort main2.rs --extern plain=llvm/libplain.rlib -o want2
+command rustc "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort main2.rs --extern plain=llvm/libplain.rlib -o want2
 for lto in fat thin; do
     FORGE_TIME=1 rustc -Clto=$lto main2.rs --extern plain=libplain.rlib -o got2 2> plain.log || { cat plain.log; fail "-Clto=$lto exe: build"; continue; }
     if [ "$(./got2)" = "$(./want2)" ] && grep -q "whole program of 2 crates" plain.log; then ok "-Clto=$lto exe: whole program, same output"; else cat plain.log; fail "-Clto=$lto exe"; fi

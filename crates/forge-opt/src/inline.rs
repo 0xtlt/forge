@@ -1112,7 +1112,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let early_clean = if inlined || !body.pre_opt {
             // An indirect call may become a direct one in there (the
             // closure behind a `&mut dyn FnMut` of a callee inlined above).
-            let watch = level >= OptLevel::O2 && body.layout_insts().any(|(_, i)| matches!(body.inst(i), InstData::CallIndirect { .. }));
+            let watch = level >= OptLevel::O1 && body.layout_insts().any(|(_, i)| matches!(body.inst(i), InstData::CallIndirect { .. }));
             let before: SmallVec<[FuncId; 8]> = if watch { direct_callees(&body).collect() } else { SmallVec::new() };
             let clean = run_early(&mut body, fid, &cx, info.size, early_cache.as_ref());
             if watch {
@@ -1498,7 +1498,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     // Callees no larger than their call (see `tiny_callees`): every call
     // of one that is left takes its body now, whatever kept the first
     // round from it.
-    let tiny = if level >= OptLevel::O2 { tiny_callees(m) } else { Vec::new() };
+    let tiny = if level >= OptLevel::O1 { tiny_callees(m) } else { Vec::new() };
     let any_tiny = tiny.iter().any(|t| t.is_some());
     let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || {
         let attrs: Vec<_> = (0..nf).map(|i| {
@@ -1653,7 +1653,7 @@ fn tiny_callees(m: &Module) -> Vec<Option<Function>> {
 /// Inlines every call of a [`tiny_callees`] body in `f`. Returns whether
 /// `f` changed.
 fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Option<Function>]) -> bool {
-    inline_calls_of(f, decls, TINY_DEPTH, false, false, &|g, _| if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()) } else { None })
+    inline_calls_of(f, decls, TINY_DEPTH, false, false, None, &|g, _| if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()) } else { None })
 }
 
 /// Largest callee [`inline_late_calls`] takes. These calls are found after
@@ -1692,8 +1692,19 @@ const LATE_CLEANUP: &[&str] = &["cfg_simplify", "sroa", "instcombine", "cse", "d
 /// outside cold blocks, from a copy taken before any body changes, and the
 /// functions that took one are cleaned up (`LATE_CLEANUP`).
 fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>)], level: OptLevel, attrs: &(dyn Fn(FuncId) -> Option<crate::fnattr::AttrView<'a>> + Sync)) {
-    // By callee: its body, and whether only its calls in a loop take it.
-    let mut bodies: FxHashMap<FuncId, (Function, bool)> = FxHashMap::default();
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum LateScope {
+        Never,
+        LoopOnly,
+        Any,
+    }
+    struct LateBody {
+        body: Function,
+        o1: LateScope,
+        o2: LateScope,
+    }
+    // By callee: its body and per-level eligibility (`o1` vs `o2+`).
+    let mut bodies: FxHashMap<FuncId, LateBody> = FxHashMap::default();
     for &g in lates.iter().flat_map(|(_, gs)| gs.iter()) {
         if bodies.contains_key(&g) {
             continue;
@@ -1718,12 +1729,40 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
         // (The bodies that cost what their call does are left to
         // `inline_tiny`, which needs no cleanup after them.)
         let call = 2 + b.block_params(b.entry_block().unwrap()).len() / 2;
-        if d.inline == InlineHint::Always || (cost > call + TINY_SLACK && cost <= hint * LATE_THRESHOLD) {
-            bodies.insert(g, (b.clone(), false));
+        let pred_path = if cost > call + TINY_SLACK { predicate_path_cost(b) } else { None };
+
+        let o2 = if d.inline == InlineHint::Always || (cost > call + TINY_SLACK && cost <= hint * LATE_THRESHOLD) {
+            LateScope::Any
         } else if cost > call + TINY_SLACK
             && (cost <= hint * LATE_LOOP_THRESHOLD
-                || (cost <= 8 * LATE_LOOP_THRESHOLD && predicate_path_cost(b).is_some_and(|path| path <= hint * LATE_LOOP_THRESHOLD))) {
-            bodies.insert(g, (b.clone(), true));
+                || (cost <= 8 * LATE_LOOP_THRESHOLD && pred_path.is_some_and(|path| path <= hint * LATE_LOOP_THRESHOLD)))
+        {
+            LateScope::LoopOnly
+        } else {
+            LateScope::Never
+        };
+
+        // Match first-round O1 limits (without double-multiplying O1_HINT_THRESHOLD by `hint`).
+        let o1_base = if d.inline == InlineHint::Hint {
+            O1_HINT_THRESHOLD
+        } else if direct_callees(b).next().is_none() && b.slots.is_empty() && !crate::util::may_have_loops(b) {
+            O1_LEAF_THRESHOLD
+        } else {
+            O1_THRESHOLD
+        };
+        let o1_loop = o1_base + o1_base / 4;
+        let o1 = if d.inline == InlineHint::Always || (cost > call + TINY_SLACK && cost <= o1_base) {
+            LateScope::Any
+        } else if cost > call + TINY_SLACK
+            && (cost <= o1_loop || (cost <= 8 * o1_loop && pred_path.is_some_and(|path| path <= o1_loop)))
+        {
+            LateScope::LoopOnly
+        } else {
+            LateScope::Never
+        };
+
+        if o1 != LateScope::Never || o2 != LateScope::Never {
+            bodies.insert(g, LateBody { body: b.clone(), o1, o2 });
         }
     }
     if bodies.is_empty() {
@@ -1738,14 +1777,36 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
         .filter_map(|(i, b)| {
             let (fid, f) = (FuncId::new(i), b.as_mut()?);
             let gs = *by_caller.get(&fid)?;
-            let any = direct_callees(f).any(|g| g != fid && gs.contains(&g) && bodies.contains_key(&g));
+            let lv = crate::capped(level, f);
+            let any = direct_callees(f).any(|g| {
+                g != fid
+                    && gs.contains(&g)
+                    && bodies.get(&g).is_some_and(|lb| {
+                        let scope = if lv == OptLevel::O1 { lb.o1 } else { lb.o2 };
+                        scope != LateScope::Never
+                    })
+            });
             any.then_some((fid, gs, f))
         })
         .collect();
     let one = |(fid, gs, f): (FuncId, &[FuncId], &mut Function)| {
-        let body_of = |g: FuncId, looped: bool| if g != fid && gs.contains(&g) { bodies.get(&g).filter(|(_, loop_only)| looped || !loop_only).map(|(b, _)| b) } else { None };
-        if inline_calls_of(f, decls, 0, true, true, &body_of) {
-            let lv = crate::capped(level, f);
+        let lv = crate::capped(level, f);
+        let body_of = |g: FuncId, looped: bool| {
+            if g != fid && gs.contains(&g) {
+                bodies.get(&g).and_then(|lb| {
+                    let scope = if lv == OptLevel::O1 { lb.o1 } else { lb.o2 };
+                    match scope {
+                        LateScope::Any => Some(&lb.body),
+                        LateScope::LoopOnly if looped => Some(&lb.body),
+                        _ => None,
+                    }
+                })
+            } else {
+                None
+            }
+        };
+        let max_caller_size = (lv == OptLevel::O1).then_some(O1_MAX_CALLER_SIZE);
+        if inline_calls_of(f, decls, 0, true, true, max_caller_size, &body_of) {
             run_passes(LATE_CLEANUP, f, &PassCtx { decls, level: lv, attrs: attrs(fid) });
         }
     };
@@ -1768,10 +1829,19 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
 /// Inlines every call in `f` of a function `body_of` gives a body for (and,
 /// up to `max_depth` levels, such calls in the inlined bodies), except in
 /// cold blocks when `skip_cold`. Returns whether `f` changed.
-fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, skip_cold: bool, loops: bool, body_of: &dyn Fn(FuncId, bool) -> Option<&'a Function>) -> bool {
+fn inline_calls_of<'a>(
+    f: &mut Function,
+    decls: &ModuleDecls,
+    max_depth: u8,
+    skip_cold: bool,
+    loops: bool,
+    max_caller_size: Option<usize>,
+    body_of: &dyn Fn(FuncId, bool) -> Option<&'a Function>,
+) -> bool {
     if !direct_callees(f).any(|g| body_of(g, loops).is_some()) {
         return false;
     }
+    let mut caller_size = max_caller_size.map(|_| inline_cost(f)).unwrap_or(0);
     // Which blocks are in a loop of `f`, when the caller asks (`loops`).
     let mut in_loop: Vec<bool> = if loops && crate::util::may_have_loops(f) {
         let ana = crate::util::analyses_loops(f);
@@ -1783,6 +1853,9 @@ fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, ski
     let mut work: Vec<(Block, u8)> = f.layout.iter().rev().map(|&b| (b, 0)).collect();
     let mut count = 0usize;
     while let Some((b, depth)) = work.pop() {
+        if max_caller_size.is_some_and(|limit| caller_size >= limit) {
+            break;
+        }
         if skip_cold && is_cold_block(f, b, decls) {
             continue;
         }
@@ -1794,7 +1867,11 @@ fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, ski
             _ => None,
         });
         let Some((pos, call, body)) = pick else { continue };
+        let body_cost = if max_caller_size.is_some() { inline_cost(body) } else { 0 };
         let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, None, Some(decls));
+        if max_caller_size.is_some() {
+            caller_size = caller_size.saturating_add(body_cost);
+        }
         if !in_loop.is_empty() {
             // The body runs as often as its call did.
             in_loop.resize(f.blocks.len(), looped);
@@ -1879,13 +1956,13 @@ pub fn devirtualize(f: &mut Function, decls: &ModuleDecls) {
 /// to `O2_THRESHOLD` only, the O2 threshold: what an inlined body saves
 /// there is that much less often, what it costs in size is the same.
 const RARE_SHIFT: u32 = 3;
-/// At O1, unhinted callees inline only when tiny (about the cost of a call).
-const O1_THRESHOLD: usize = 8;
+/// At O1, unhinted callees inline only when very small.
+const O1_THRESHOLD: usize = 16;
 /// At O1, unhinted acyclic zero-slot leaf helpers (comparators, small slice
 /// steps) inline up to this budget without causing transitive inlining.
 const O1_LEAF_THRESHOLD: usize = 28;
-/// At O1, `#[inline]` callees with loops or several non-cold calls stay tightly capped.
-const O1_HINT_THRESHOLD: usize = 32;
+/// At O1, `#[inline]` callees with loops or several non-cold calls stay capped.
+const O1_HINT_THRESHOLD: usize = 55;
 /// At O1, acyclic `#[inline]` leaf and single-call helpers (e.g. `core`/`alloc`
 /// iterator steps, UTF-8 encoders/decoders, `String::push`, `Vec::push`,
 /// `char::is_whitespace`, `precondition_check`) inline up to this hot-cost
@@ -1898,6 +1975,20 @@ const O1_HINT_LEAF_MAX_SLOTS: u32 = 64;
 /// Caller growth cap at O1 (for non-`Always` inlines) to bound compile time.
 const O1_MAX_CALLER_SIZE: usize = 8_000;
 const O2_THRESHOLD: usize = 45;
+/// Outside loops in a very-rare arm (`rare_blocks` tier >= 3, static
+/// frequency <= 1/16 — e.g. wide >=16-arm `match` dispatchers like
+/// `prost::Message::merge_field` or `serde::Deserialize`), a `single_site`
+/// callee is no longer unconditionally exempt once the caller is already
+/// non-trivial (`size >= BIG_CALLER` or `caller_slot_bytes >= RARE_SINGLE_CALLER_SLOTS`).
+/// Heavy callees (`cost > O3_THRESHOLD`, looping, `slot_bytes >= RARE_SINGLE_CALLEE_SLOTS`,
+/// or non-leaf with `cost > O2_THRESHOLD`) are capped to `RARE_SINGLE_THRESHOLD`
+/// (or `RARE_SINGLE_HEAVY_THRESHOLD` when looping or stack-heavy), keeping
+/// arms out of line so frames stay compact and identical arm helpers remain
+/// eligible for ICF (`merge_direct_duplicates`).
+const RARE_SINGLE_CALLER_SLOTS: u32 = 256;
+const RARE_SINGLE_CALLEE_SLOTS: u32 = 64;
+const RARE_SINGLE_THRESHOLD: usize = 90;
+const RARE_SINGLE_HEAVY_THRESHOLD: usize = O2_THRESHOLD;
 /// Inside a loop at O2/O3, a rare branch (`rare_blocks` tier >= 2, static
 /// frequency <= 1/8) keeps heavy helpers out of line so their frames, loops,
 /// and register pressure do not bloat the enclosing hot loop.
@@ -1946,6 +2037,10 @@ const MIN_SIZE_THRESHOLD: usize = 6;
 /// of `Item::fmt`. Back edges are ignored (calls inside loops keep their
 /// threshold anyway). Empty when no block is rare.
 /// Classify blocks by static execution frequency from `switch` splits:
+/// `3` = at most `1 / (1 << (RARE_SHIFT + 1))` (1/16) of calls via multi-way
+///       switches (`live.len() >= 4`, e.g. wide >=16-arm `match` dispatchers
+///       such as `prost::Message::merge_field`, excluding chains of 2-way `?`
+///       `Result`/`Option` checks),
 /// `2` = at most `1 / (1 << RARE_SHIFT)` (1/8) of calls,
 /// `1` = at most `1 / (1 << (RARE_SHIFT - 1))` (1/4) of calls,
 /// `0` = more frequent.
@@ -1978,7 +2073,9 @@ fn rare_blocks(f: &Function, decls: &ModuleDecls) -> Vec<u8> {
         order[b.index()] = k as u32;
     }
     let mut freq = vec![0u32; n];
+    let mut wide_freq = vec![0u32; n];
     freq[entry.index()] = ONE;
+    wide_freq[entry.index()] = ONE;
     for &b in post.iter().rev() {
         let unwind = match f.terminator(b).map(|t| f.inst(t)) {
             Some(InstData::Invoke { unwind, .. }) => Some(unwind.block),
@@ -1988,17 +2085,27 @@ fn rare_blocks(f: &Function, decls: &ModuleDecls) -> Vec<u8> {
         let mut live: SmallVec<[Block; 4]> = succs.iter().copied().filter(|&s| Some(s) != unwind && !is_cold_block(f, s, decls)).collect();
         live.sort_unstable();
         live.dedup();
-        let share = if is_switch(b) { freq[b.index()] / live.len().max(1) as u32 } else { freq[b.index()] };
+        let sw = is_switch(b);
+        let share = if sw { freq[b.index()] / live.len().max(1) as u32 } else { freq[b.index()] };
+        let wide_share = if sw && live.len() >= 4 {
+            wide_freq[b.index()] / live.len() as u32
+        } else {
+            wide_freq[b.index()]
+        };
         for &s in &live {
             if order[s.index()] > order[b.index()] {
                 freq[s.index()] = freq[s.index()].max(share);
+                wide_freq[s.index()] = (wide_freq[s.index()] + wide_share).min(ONE);
             }
         }
     }
     let rare: Vec<u8> = freq
         .iter()
-        .map(|&x| {
-            if x <= ONE >> RARE_SHIFT {
+        .zip(wide_freq.iter())
+        .map(|(&x, &wx)| {
+            if wx <= ONE >> (RARE_SHIFT + 1) {
+                3
+            } else if x <= ONE >> RARE_SHIFT {
                 2
             } else if x <= ONE >> (RARE_SHIFT - 1) {
                 1
@@ -2331,7 +2438,7 @@ fn should_inline(
     }
     if single_site {
         threshold = threshold.max(match level {
-            OptLevel::O1 => 40,
+            OptLevel::O1 => 250,
             _ => 1000,
         });
     }
@@ -2578,13 +2685,14 @@ const SHARED_HINT: usize = 220;
 /// includes the first copy of a large body into a small caller: it becomes
 /// one more large function while the body stays for the other callers.
 ///
-/// Charged are unhinted bodies of `FOOTPRINT_SITES` call sites or more
-/// (with fewer, copying into every one removes the body) at calls that pass
-/// no stack slot or vector constant (scalarization), in callers of at least
-/// `FOOTPRINT_WRAPPER` (below that, a forwarding wrapper: syn's
-/// `ParseBuffer::parse::<Ident>` and quote's `ToTokens` impls run once per
-/// token). Loops, moved bodies, `Always` and `#[inline]` ones and small
-/// callees (`REPEAT_COST`) are not charged; constants are, by what they
+/// Charged are unhinted bodies and large `#[inline]` bodies (`cost > O3_THRESHOLD`)
+/// of `FOOTPRINT_SITES` call sites or more (with fewer, copying into every one
+/// removes the body) at calls that pass no stack slot or vector constant
+/// (scalarization), in callers of at least `FOOTPRINT_WRAPPER` (below that, a
+/// forwarding wrapper: syn's `ParseBuffer::parse::<Ident>` and quote's
+/// `ToTokens` impls run once per token). Loops, moved bodies, `Always`,
+/// `#[inline]` bodies up to `O3_THRESHOLD`, and small callees (`REPEAT_COST`)
+/// are not charged; constants are, by what they
 /// leave of the body. The budget keeps its own tally, apart from
 /// `LARGE_CALLER`'s: only the charged copies actually taken add to it, by
 /// what survives of them when that was asked. Past the budget, a body may
@@ -2836,16 +2944,21 @@ fn surviving_cost(f: &Function, args: &[Value], callee: &Done, consts: &[(usize,
     left.saturating_sub(if meets { O2_THRESHOLD } else { 0 })
 }
 
-/// A callee with at least `MANY_SITES` call sites is taken outside loops
-/// up to `MANY_SITES_THRESHOLD` only (and its fast side when that fits):
-/// above it, what brings it in is `#[inline]` doubling the threshold, and
-/// each of its callers gets a body of 130 to 220 where a call does
-/// (pdf_writer's `Dict::insert` and `Dict::pair` at 190 and 130 places).
-/// The limit sits above the helpers that are hot at the default threshold
-/// (syn's and quote's token functions, 100 to 112): with 45 from 8 sites
-/// on, synbench ran 7% more instructions.
+/// A callee with at least `MANY_SITES` call sites is capped outside loops:
+/// `MANY_SITES_THRESHOLD` (250) at O1/O2 or when `FORGE_INLINE_THRESHOLD` is
+/// explicitly overridden, and `MANY_SITES_O3_THRESHOLD` (140) — or
+/// `MANY_SITES_O3_NONLEAF_HINT_THRESHOLD` (120) for non-leaf `#[inline]`
+/// helpers — at O3 (falling back to the fast side when partial inlining fits).
+/// Above these limits, `#[inline]` doubling the threshold pulls 130–220 inst
+/// bodies into dozens of callers where a call suffices (e.g. `pdf_writer`'s
+/// `Dict::insert` / `Dict::pair`, large `#[inline]` crypto/codec helpers).
+/// The O3 limits stay above hot default-threshold helpers (syn/quote token
+/// helpers at 100–112 insts), while O1 keeps `250` so `O1_HINT_LEAF_MAX_TOTAL`
+/// (160) still covers `Vec::push` / UTF-8 / iterator-step leaves.
 const MANY_SITES: u32 = 16;
 const MANY_SITES_THRESHOLD: usize = 250;
+const MANY_SITES_O3_THRESHOLD: usize = 140;
+const MANY_SITES_O3_NONLEAF_HINT_THRESHOLD: usize = 120;
 
 /// What [`dropped_at_once`] needs of a function (rebuilt after every inlining).
 struct DropInfo {
@@ -3234,6 +3347,8 @@ fn inline_into(
                     4
                 } else if is_def {
                     5
+                } else if r >= 3 {
+                    7
                 } else {
                     6
                 };
@@ -3352,8 +3467,36 @@ fn inline_into(
                 if level >= OptLevel::O3 && lvl_depth == 0 && is_rare {
                     let d = decls.func(callee);
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
-                    let limit = O2_THRESHOLD * if d.inline == InlineHint::Hint { 2 } else { 1 } + 4 * nconst;
-                    choice = choice.filter(|&(cost, partial)| cost <= limit || (!partial && done[callee.index()].get().is_some_and(|d| d.fits(limit))) || single || d.inline == InlineHint::Always);
+                    if d.inline != InlineHint::Always {
+                        if single {
+                            if rtier >= 3
+                                && !hot_fn
+                                && crate::options().inline_threshold.is_none()
+                                && (size >= BIG_CALLER || caller_slot_bytes >= RARE_SINGLE_CALLER_SLOTS)
+                                && let Some((cost, partial)) = choice
+                                && let Some(dn) = done[callee.index()].get()
+                            {
+                                let heavy = cost > O3_THRESHOLD
+                                    || dn.has_loop
+                                    || dn.slot_bytes >= RARE_SINGLE_CALLEE_SLOTS
+                                    || (!dn.is_leaf() && cost > O2_THRESHOLD);
+                                if heavy {
+                                    let base_limit = if dn.slot_bytes >= RARE_SINGLE_CALLEE_SLOTS || dn.has_loop {
+                                        RARE_SINGLE_HEAVY_THRESHOLD
+                                    } else {
+                                        RARE_SINGLE_THRESHOLD
+                                    };
+                                    let limit = base_limit + 4 * nconst;
+                                    if cost > limit && (partial || !dn.fits(limit)) {
+                                        choice = dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true));
+                                    }
+                                }
+                            }
+                        } else {
+                            let limit = O2_THRESHOLD * if d.inline == InlineHint::Hint { 2 } else { 1 } + 4 * nconst;
+                            choice = choice.filter(|&(cost, partial)| cost <= limit || (!partial && done[callee.index()].get().is_some_and(|d| d.fits(limit))));
+                        }
+                    }
                 }
                 // Inside loops at O2/O3, guard rare branches (e.g. arms of a
                 // wide `match`/`switch`) and conditional branches in non-trivial
@@ -3455,9 +3598,10 @@ fn inline_into(
                     let shared_limit = if d.inline == InlineHint::Hint { SHARED_HINT } else { SHARED_THRESHOLD };
                     let large = size >= LARGE_CALLER && choice.is_some_and(|(cost, _)| cost > LARGE_CALLER_SPENT);
                     capped = shared_copy && info.share_callees && choice.is_some_and(|(cost, _)| cost > shared_limit);
+                    let hint_exempt = d.inline == InlineHint::Hint && choice.is_some_and(|(cost, _)| cost <= O3_THRESHOLD);
                     let footprint_site = shared_copy
                         && info.footprint
-                        && d.inline != InlineHint::Hint
+                        && !hint_exempt
                         && orig_size >= FOOTPRINT_WRAPPER
                         && info.call_sites[callee.index()] >= FOOTPRINT_SITES
                         && !f.list(args).iter().any(|&a| {
@@ -3525,9 +3669,31 @@ fn inline_into(
                     }
                 }
                 // A callee with many call sites (see `MANY_SITES`).
-                if lvl_depth == 0 && info.call_sites[callee.index()] >= MANY_SITES && decls.func(callee).inline != InlineHint::Always {
-                    let limit = MANY_SITES_THRESHOLD + 4 * nconst;
-                    choice = choice.filter(|&(cost, partial)| cost <= limit || (!partial && done[callee.index()].get().is_some_and(|d| d.fits(limit))));
+                if lvl_depth == 0
+                    && info.call_sites[callee.index()] >= MANY_SITES
+                    && decls.func(callee).inline != InlineHint::Always
+                {
+                    let d = decls.func(callee);
+                    let dn = done[callee.index()].get();
+                    let base = if level >= OptLevel::O3 && crate::options().inline_threshold.is_none() {
+                        if d.inline == InlineHint::Hint && dn.is_some_and(|dn| !dn.is_leaf()) {
+                            MANY_SITES_O3_NONLEAF_HINT_THRESHOLD
+                        } else {
+                            MANY_SITES_O3_THRESHOLD
+                        }
+                    } else {
+                        MANY_SITES_THRESHOLD
+                    };
+                    let limit = base + 4 * nconst;
+                    if let Some((cost, partial)) = choice
+                        && cost > limit
+                        && (partial || !dn.is_some_and(|dn| dn.fits(limit)))
+                    {
+                        choice = dn
+                            .and_then(|dn| dn.partial.as_ref())
+                            .filter(|p| p.fast_cost <= limit)
+                            .map(|p| (p.fast_cost, true));
+                    }
                 }
                 // Outside loops: drop glue that frees nothing the caller
                 // allocated, and shared callees in rare blocks (see
@@ -5454,9 +5620,9 @@ block0(x: i64, y: i64):
     /// A recursive caller (`BIG_CALLER` leaves it alone) that calls six
     /// shared bodies of about 160, three sites each (`LARGE_CALLER` alone
     /// takes four of them, until `LARGE_CALLER_COPIES`), then callees
-    /// that the budget must not charge: a moved body, an `Always` one, an
-    /// `#[inline]` one, one of two sites, one its constant cuts down and a
-    /// small one.
+    /// that the budget must not charge: a moved body, an `Always` one, a
+    /// `<= O3_THRESHOLD` `#[inline]` one, one of two sites, one its constant
+    /// cuts down and a small one.
     fn footprint_module() -> String {
         let n = 6;
         let mut src = String::from("decl @sink(i64) import nounwind\n");
@@ -5469,6 +5635,7 @@ block0(x: i64, y: i64):
             writeln!(others, "  o{k} = call @work{k}(x, y)\n  p{k} = call @work{k}(y, x)").unwrap();
         }
         let body = chain("v", "x", "y", 80);
+        let small_hint = chain("h", "x", "y", 50); // cost ~101 <= O3_THRESHOLD
         src += &format!(r#"
 func @once(i64, i64) -> i64 local {{
 block0(x: i64, y: i64):
@@ -5480,7 +5647,7 @@ block0(x: i64, y: i64):
 }}
 func @hinted(i64, i64) -> i64 local inlinehint {{
 block0(x: i64, y: i64):
-{body}  return v80
+{small_hint}  return h50
 }}
 func @pair(i64, i64) -> i64 local {{
 block0(x: i64, y: i64):
@@ -5624,14 +5791,16 @@ block0(x: i64, y: i64):
 
     #[test]
     fn footprint_budget_does_not_charge_exempt_copies() {
-        // An `#[inline]` body, then an ordinary one: each fits the budget
-        // alone, so the first must leave the second its room.
+        // A <= O3_THRESHOLD `#[inline]` body (~101), then an ordinary one (~161):
+        // together they exceed `FOOTPRINT_MIN` (256), so the exempt `#[inline]`
+        // copy must not charge the budget and must leave `work` its room.
+        let small_hint = chain("h", "x", "y", 50);
         let body = chain("v", "x", "y", 80);
         let tail = "  h = call @hinted($q, x)\n  w = call @work(h, x)\n  return w\n";
         let src = format!(r#"
 func @hinted(i64, i64) -> i64 local inlinehint {{
 block0(x: i64, y: i64):
-{body}  return v80
+{small_hint}  return h50
 }}
 func @work(i64, i64) -> i64 local {{
 block0(x: i64, y: i64):
@@ -6328,7 +6497,7 @@ block6(r: i64):
         let cold_body = chain("c", "x", "y", 16);
         let single_call_hint = chain("s", "x", "y", 28);
         let small_leaf = chain("q", "x", "y", 10); // cost ~21 <= O1_LEAF_THRESHOLD
-        let loop_leaf = chain("q", "acc", "i", 20); // cost ~44 > O1_HINT_THRESHOLD (32), <= O1_HINT_LEAF_THRESHOLD (95)
+        let loop_leaf = chain("q", "acc", "i", 30); // cost ~64 > O1_HINT_THRESHOLD (55), <= O1_HINT_LEAF_THRESHOLD (95)
         let heavy_plain = chain("h", "x", "y", 40); // cost ~81 > O1_THRESHOLD
         let slow_branch = chain("w", "x", "mode", 60);
         let src = format!(
@@ -6378,7 +6547,7 @@ block0(x: i64, n: i64):
   one = iconst.i64 1
   jump block1(x, n)
 block1(acc: i64, i: i64):
-{loop_leaf}  a2 = iadd acc, q20
+{loop_leaf}  a2 = iadd acc, q30
   i2 = isub i, one
   brif i2, block1(a2, i2), block2
 block2:
@@ -6814,5 +6983,322 @@ block6:
             "outer-loop block after inner-loop exit must stay hot:\n{opt_p}"
         );
         check_run(&orig_p, &opt_p, "outer_after_inner", &[3, 3]);
+    }
+
+    #[test]
+    fn wide_match_dispatcher_keeps_heavy_single_site_arms_out_of_line() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        // A 16-arm dispatcher (`rare_blocks` tier 3, <= 1/16) with non-trivial
+        // size (`>= BIG_CALLER`): heavy `single_site` arm helpers (cost > O3_THRESHOLD,
+        // looping, stack-heavy >= 64B, or non-leaf > O2_THRESHOLD) must stay out of
+        // line so the dispatcher does not bloat and identical arm helpers remain
+        // eligible for ICF (`merge_direct_duplicates`), while tiny/small leaf arms
+        // still inline.
+        let heavy_body = chain("v", "x", "y", 65); // cost ~131 > O3_THRESHOLD (110)
+        let small_leaf = chain("s", "x", "y", 20); // cost ~41 <= O2_THRESHOLD
+        let stack_body = chain("k", "x", "y", 28); // cost ~57 > RARE_SINGLE_HEAVY_THRESHOLD (45), 64B slot
+        let mut src = String::from("decl @sink(i64) import nounwind\n");
+        for k in 0..16 {
+            if k == 15 {
+                src += &format!(
+                    "func @arm_{k}(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{small_leaf}  return s20\n}}\n"
+                );
+            } else if k == 14 {
+                src += &format!(
+                    "func @arm_{k}(i64, i64) -> i64 local {{\n  ss0 = slot 64 align 8\nblock0(x: i64, y: i64):\n  p = stack_addr ss0\n  store x, p\n  call @sink(p)\n{stack_body}  ld = load.i64 p\n  r = iadd k28, ld\n  return r\n}}\n"
+                );
+            } else {
+                // Pairs of arms share identical bodies to mirror prost field mergers
+                // eligible for ICF once kept out of line.
+                let salt = (k % 8) + 1;
+                src += &format!(
+                    "func @arm_{k}(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n  c = iconst.i64 {salt}\n  x0 = bxor x, c\n{}  call @sink(v65)\n  return v65\n}}\n",
+                    heavy_body.replacen("x, y", "x0, y", 1)
+                );
+            }
+        }
+        let mut cases = Vec::new();
+        let mut arms = String::new();
+        let preamble = chain("p", "x", "y", 55); // pushes orig_size >= BIG_CALLER (150)
+        for k in 0..16 {
+            cases.push(format!("{k}: block{}", k + 1));
+            writeln!(
+                arms,
+                "block{}:\n  r{k} = call @arm_{k}(p55, y)\n  return r{k}",
+                k + 1
+            )
+            .unwrap();
+        }
+        src += &format!(
+            "func @dispatch(i64, i64, i64) -> i64 export {{\nblock0(tag: i64, x: i64, y: i64):\n{preamble}  switch tag, block17 [{}]\n{arms}block17:\n  return p55\n}}\n",
+            cases.join(", ")
+        );
+        let (orig, opt) = optimize_early(&src);
+        for k in 0..15 {
+            assert!(
+                calls(&opt, "dispatch", &format!("arm_{k}")),
+                "heavy single-site arm_{k} in >=16-arm dispatcher must stay out of line:\n{opt}"
+            );
+        }
+        assert!(
+            !calls(&opt, "dispatch", "arm_15"),
+            "small leaf arm_15 in >=16-arm dispatcher should still inline:\n{opt}"
+        );
+        // Full O3 pipeline should fold identical out-of-line arm pairs via ICF.
+        let mut full = orig.clone();
+        crate::optimize_module(&mut full, OptLevel::O3);
+        verify_module(&full).unwrap();
+        let defined_arms = (0..14)
+            .filter(|k| {
+                full.decls
+                    .func_by_name(&format!("arm_{k}"))
+                    .and_then(|id| full.body(id))
+                    .is_some()
+            })
+            .count();
+        assert!(
+            defined_arms <= 8,
+            "expected ICF to merge identical out-of-line arm helpers, got {defined_arms} remaining:\n{full}"
+        );
+        for tag in [0, 7, 14, 15, 99] {
+            check_run(&orig, &opt, "dispatch", &[tag, 11, 3]);
+            check_run(&orig, &full, "dispatch", &[tag, 11, 3]);
+        }
+    }
+
+    #[test]
+    fn hot_non_rare_and_loop_single_site_callees_still_inline() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let heavy_body = chain("v", "x", "y", 65); // cost ~131 > O3_THRESHOLD (110)
+        let preamble = chain("p", "x", "y", 80); // caller size > BIG_CALLER (150)
+        let preamble_loop = chain("p", "x", "n", 80);
+        let mut cases8 = Vec::new();
+        let mut arms8 = String::new();
+        for k in 1..8 {
+            cases8.push(format!("{k}: block{}", k + 1));
+            writeln!(arms8, "block{}:\n  c{k} = iconst.i64 {k}\n  r{k} = iadd p80, c{k}\n  return r{k}", k + 1).unwrap();
+        }
+        let src = format!(
+            r#"decl @sink(i64) import nounwind
+func @hot_single(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{heavy_body}  call @sink(v65)
+  return v65
+}}
+func @loop_single(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{heavy_body}  call @sink(v65)
+  return v65
+}}
+func @arm8_single(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{heavy_body}  call @sink(v65)
+  return v65
+}}
+func @hot_caller(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+{preamble}  r = call @hot_single(p80, y)
+  return r
+}}
+func @loop_caller(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+{preamble_loop}  one = iconst.i64 1
+  jump block1(p80, n)
+block1(acc: i64, i: i64):
+  r = call @loop_single(acc, one)
+  i2 = isub i, one
+  brif i2, block1(r, i2), block2
+block2:
+  return r
+}}
+func @match8_caller(i64, i64, i64) -> i64 export {{
+block0(tag: i64, x: i64, y: i64):
+{preamble}  switch tag, block9 [0: block1, {}]
+block1:
+  r0 = call @arm8_single(p80, y)
+  return r0
+{arms8}block9:
+  return p80
+}}
+"#,
+            cases8.join(", ")
+        );
+        let (orig, opt) = optimize_early(&src);
+        assert!(!calls(&opt, "hot_caller", "hot_single"), "hot non-rare single_site callee must still inline:\n{opt}");
+        assert!(!calls(&opt, "loop_caller", "loop_single"), "loop-body single_site callee must still inline:\n{opt}");
+        assert!(!calls(&opt, "match8_caller", "arm8_single"), "8-arm match single_site callee (tier 2) must still inline:\n{opt}");
+        check_run(&orig, &opt, "hot_caller", &[7, 3]);
+        check_run(&orig, &opt, "loop_caller", &[7, 2]);
+        check_run(&orig, &opt, "match8_caller", &[0, 7, 3]);
+    }
+
+    #[test]
+    fn large_inline_hint_obeys_footprint_and_many_sites_while_small_hint_inlines() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        // Part 1: Footprint budget charges `#[inline]` helpers with `cost > O3_THRESHOLD`
+        // (110) and `call_sites >= FOOTPRINT_SITES` (3) outside loops, while `<= 110`-inst
+        // `#[inline]` helpers remain exempt.
+        let large_hint = chain("v", "x", "y", 80); // cost ~161 > O3_THRESHOLD (110)
+        let small_hint = chain("s", "x", "y", 50); // cost ~101 <= O3_THRESHOLD (110)
+        let mut src = String::from("decl @sink(i64) import nounwind\n");
+        let (mut big_calls, mut others_calls) = (String::new(), String::new());
+        for k in 0..4 {
+            let op = ["bxor", "iadd", "isub", "band"][k];
+            src += &format!(
+                "func @big_hint{k}(i64, i64) -> i64 local inlinehint {{\nblock0(x: i64, y: i64):\n{}  return v80\n}}\n",
+                large_hint.replacen("bxor", op, 1)
+            );
+            let from = if k == 0 { "$q".into() } else { format!("r{}", k - 1) };
+            writeln!(big_calls, "  r{k} = call @big_hint{k}({from}, x)").unwrap();
+            writeln!(
+                others_calls,
+                "  o{k} = call @big_hint{k}(x, y)\n  p{k} = call @big_hint{k}(y, x)"
+            )
+            .unwrap();
+        }
+        src += &format!(
+            "func @small_hint(i64, i64) -> i64 local inlinehint {{\nblock0(x: i64, y: i64):\n{small_hint}  return s50\n}}\n\
+             func @others(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n{others_calls}  a = call @small_hint(x, y)\n  b = call @small_hint(a, x)\n  return b\n}}\n"
+        );
+        let tail = format!("{big_calls}  h = call @small_hint(r3, x)\n  return h\n");
+        src += &recursive("big", 10, &tail);
+        let (orig, opt) = optimize_early(&src);
+        // Only the first large #[inline] helper fits in FOOTPRINT_MIN (256); the rest stay calls.
+        let left = (0..4).filter(|k| calls(&opt, "big", &format!("big_hint{k}"))).count();
+        assert_eq!(left, 3, "large #[inline] helpers must obey footprint budget:\n{opt}");
+        assert!(!calls(&opt, "big", "big_hint0"), "{opt}");
+        assert!(!calls(&opt, "big", "small_hint"), "<=110-inst #[inline] helper must stay exempt from footprint cap:\n{opt}");
+        check_run(&orig, &opt, "big", &[3, 2]);
+
+        // Part 2: `MANY_SITES` (>= 16 sites) outside loops caps non-leaf `#[inline]`
+        // helpers at `MANY_SITES_NONLEAF_HINT_THRESHOLD` (120) and leaf helpers at
+        // `MANY_SITES_THRESHOLD` (140), while keeping `<= 110`-inst helpers and loop sites inlined.
+        let nonleaf_130 = chain("v", "x", "y", 63); // cost ~129 (> 120)
+        let leaf_105 = chain("w", "x", "y", 51); // cost ~103 (<= 110)
+        let mut many_src = format!(
+            "decl @sink(i64) import nounwind\n\
+             func @many_nonleaf_hint(i64, i64) -> i64 local inlinehint {{\nblock0(x: i64, y: i64):\n{nonleaf_130}  call @sink(v63)\n  return v63\n}}\n\
+             func @many_small_hint(i64, i64) -> i64 local inlinehint {{\nblock0(x: i64, y: i64):\n{leaf_105}  return w51\n}}\n"
+        );
+        for k in 0..16 {
+            many_src += &format!(
+                "func @c{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  a = call @many_nonleaf_hint(x, y)\n  b = call @many_small_hint(a, y)\n  return b\n}}\n"
+            );
+        }
+        many_src += "func @in_loop(i64, i64) -> i64 export {\nblock0(x: i64, n: i64):\n  one = iconst.i64 1\n  jump block1(x, n)\nblock1(acc: i64, i: i64):\n  a = call @many_nonleaf_hint(acc, one)\n  i2 = isub i, one\n  brif i2, block1(a, i2), block2\nblock2:\n  return a\n}\n";
+        let (orig_m, opt_m) = optimize_early(&many_src);
+        assert!(calls(&opt_m, "c0", "many_nonleaf_hint"), "non-leaf #[inline] helper above MANY_SITES_O3_NONLEAF_HINT_THRESHOLD at 16+ non-loop sites must stay a call:\n{opt_m}");
+        assert!(!calls(&opt_m, "c0", "many_small_hint"), "<=110-inst #[inline] helper at 16+ sites must still inline:\n{opt_m}");
+        assert!(!calls(&opt_m, "in_loop", "many_nonleaf_hint"), "loop site of many-site #[inline] helper must still inline:\n{opt_m}");
+        check_run(&orig_m, &opt_m, "c0", &[5, 2]);
+        check_run(&orig_m, &opt_m, "in_loop", &[5, 2]);
+    }
+
+    #[test]
+    fn wide_match_rejoin_tail_and_sequential_matches_stay_hot() {
+        let heavy = chain("v", "x", "y", 65); // cost ~133
+        let pre16 = chain("p", "x", "y", 55);
+        let mut cases = Vec::new();
+        let mut arms = String::new();
+        for k in 0..16 {
+            cases.push(format!("{k}: block{}", k + 1));
+            writeln!(arms, "block{}:\n  c{k} = iconst.i64 {}\n  a{k} = iadd p55, c{k}\n  call @sink(a{k})\n  jump block17(a{k})", k + 1, k * 7 + 3).unwrap();
+        }
+        let src16 = format!(
+            "decl @sink(i64) import nounwind\n\
+             func @finish(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{heavy}  call @sink(v65)\n  return v65\n}}\n\
+             func @dispatch(i64, i64, i64) -> i64 export {{\nblock0(tag: i64, x: i64, y: i64):\n{pre16}  switch tag, block17(p55) [{}]\n{arms}block17(j: i64):\n  r = call @finish(j, y)\n  return r\n}}\n",
+            cases.join(", ")
+        );
+        let (orig16, opt16) = optimize_early(&src16);
+        assert!(!calls(&opt16, "dispatch", "finish"), "rejoin tail after 16-arm match runs on every call and must still inline:\n{opt16}");
+        for tag in [0, 5, 99] {
+            check_run(&orig16, &opt16, "dispatch", &[tag, 11, 3]);
+        }
+
+        // Two sequential 4-arm matches that rejoin before a single-site tail call.
+        let pre4 = chain("p", "x", "y", 75);
+        let src4 = format!(
+            "decl @sink(i64) import nounwind\n\
+             func @finish(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{heavy}  call @sink(v65)\n  return v65\n}}\n\
+             func @seq(i64, i64, i64) -> i64 export {{\nblock0(t: i64, x: i64, y: i64):\n{pre4}  switch t, block4(p75) [0: block1, 1: block2, 2: block3]\n\
+             block1:\n  c1 = iconst.i64 1\n  a1 = iadd p75, c1\n  call @sink(a1)\n  jump block4(a1)\n\
+             block2:\n  c2 = iconst.i64 2\n  a2 = imul p75, c2\n  call @sink(a2)\n  jump block4(a2)\n\
+             block3:\n  c3 = iconst.i64 3\n  a3 = isub p75, c3\n  call @sink(a3)\n  jump block4(a3)\n\
+             block4(m: i64):\n  switch y, block8(m) [0: block5, 1: block6, 2: block7]\n\
+             block5:\n  d1 = iconst.i64 5\n  b1 = iadd m, d1\n  call @sink(b1)\n  jump block8(b1)\n\
+             block6:\n  d2 = iconst.i64 6\n  b2 = imul m, d2\n  call @sink(b2)\n  jump block8(b2)\n\
+             block7:\n  d3 = iconst.i64 7\n  b3 = isub m, d3\n  call @sink(b3)\n  jump block8(b3)\n\
+             block8(n: i64):\n  r = call @finish(n, x)\n  return r\n}}\n"
+        );
+        let (orig4, opt4) = optimize_early(&src4);
+        assert!(!calls(&opt4, "seq", "finish"), "straight-line tail after sequential 4-arm matches must stay hot:\n{opt4}");
+        for tg in [0, 2, 9] {
+            check_run(&orig4, &opt4, "seq", &[tg, 4, 1]);
+        }
+    }
+
+    #[test]
+    fn hot_fn_wide_dispatcher_keeps_inlining_single_site_arms() {
+        let pre = chain("p", "x", "y", 90);
+        let mut src = String::from("decl @sink(i64) import nounwind\n");
+        for k in 0..16 {
+            let last = 50 + k % 3 * 7;
+            let body = chain("v", "x", "y", last);
+            src += &format!(
+                "func @h_{k}(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n  c = iconst.i64 {}\n  x0 = bxor x, c\n{}  call @sink(v{last})\n  return v{last}\n}}\n",
+                k + 1,
+                body.replacen("x, y", "x0, y", 1)
+            );
+        }
+        let mut cases = Vec::new();
+        let mut arms = String::new();
+        for k in 0..16 {
+            cases.push(format!("{k}: block{}", k + 1));
+            writeln!(arms, "block{}:\n  r{k} = call @h_{k}(p90, y)\n  return r{k}", k + 1).unwrap();
+        }
+        src += &format!(
+            "func @route(i64, i64, i64) -> i64 export {{\nblock0(tag: i64, x: i64, y: i64):\n{pre}  switch tag, block17 [{}]\n{arms}block17:\n  return p90\n}}\n",
+            cases.join(", ")
+        );
+        src += "func @serve(i64, i64) -> i64 export {\nblock0(x: i64, n: i64):\n  one = iconst.i64 1\n  sixteen = iconst.i64 15\n  jump block1(x, n)\nblock1(acc: i64, i: i64):\n  tag = band i, sixteen\n  r = call @route(tag, acc, i)\n  i2 = isub i, one\n  brif i2, block1(r, i2), block2\nblock2:\n  return r\n}\n";
+        for k in 0..6 {
+            src += &format!("func @other{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @route(x, y, x)\n  return r\n}}\n");
+        }
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut full = orig.clone();
+        crate::optimize_module(&mut full, OptLevel::O3);
+        verify_module(&full).unwrap();
+        let kept = (0..16).filter(|k| calls(&full, "route", &format!("h_{k}"))).count();
+        assert_eq!(kept, 0, "hot_fn 16-arm router called from outer loop must still inline single-site arms:\n{full}");
+        check_run(&orig, &full, "serve", &[7, 8]);
+    }
+
+    #[test]
+    fn o1_many_sites_keeps_hint_leaf_budget() {
+        let hb = chain("v", "x", "y", 44);
+        let cb = chain("c", "x", "y", 30);
+        let mut src = format!(
+            "decl @panic_cold(i64) import cold noreturn\n\
+             func @hl(i64, i64) -> i64 local inlinehint {{\nblock0(x: i64, y: i64):\n  z = iconst.i64 0\n  ok = icmp ne y, z\n  brif ok, block1, block2\nblock1:\n{hb}  return v44\nblock2: cold\n{cb}  call @panic_cold(c30)\n  trap 1\n}}\n"
+        );
+        for k in 0..16 {
+            src += &format!("func @u{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  a = call @hl(x, y)\n  return a\n}}\n");
+        }
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        optimize_module_staged(&mut opt, OptLevel::O1, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+        verify_module(&opt).unwrap();
+        let kept = (0..16).filter(|k| calls(&opt, &format!("u{k}"), "hl")).count();
+        assert_eq!(kept, 0, "O1 16-site #[inline] leaf within O1_HINT_LEAF_MAX_TOTAL (160) must still inline:\n{opt}");
+        check_run(&orig, &opt, "u0", &[5, 2]);
     }
 }
