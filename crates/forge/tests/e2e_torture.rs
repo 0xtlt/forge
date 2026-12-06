@@ -490,7 +490,7 @@ fn run_level(opt: forge::OptLevel) {
     let exp = expected(&m, &cs);
     let checks: usize = exp.iter().map(|(e, k)| e.iter().flatten().count() + k.is_some() as usize).sum();
     assert!(checks > 30_000, "only {checks} checks");
-    let out = common::run_opt("torture", &ir, &driver(&cs, &exp), opt);
+    let out = common::run_opt("torture", &common::win64::c_fixture(&ir), &driver(&cs, &exp), opt);
     assert_eq!(out.trim_end().lines().last(), Some("done 0"), "{opt:?}:\n{out}");
 }
 

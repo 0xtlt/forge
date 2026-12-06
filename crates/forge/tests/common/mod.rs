@@ -33,6 +33,18 @@ pub fn have_cc() -> bool {
     env_command("FORGE_TEST_CC", "cc").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
+/// True when the C compiler is GCC rather than Clang: on Win64 the two pass
+/// `_Float16` differently (see `win64`).
+pub fn cc_is_gcc() -> bool {
+    static GCC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *GCC.get_or_init(|| {
+        env_command("FORGE_TEST_CC", "cc")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).contains("clang"))
+    })
+}
+
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 pub fn tmpdir() -> PathBuf {

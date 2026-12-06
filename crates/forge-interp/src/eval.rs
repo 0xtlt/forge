@@ -171,7 +171,10 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
         Trunc => mask(to, x),
         NonNull => mask(to, x),
         Fneg | Fabs | Sqrt | Floor | Ceil | FTrunc | Nearest | Round => {
-            let quiet_x86 = x86_nans() && matches!(op, Sqrt | Floor | Ceil | FTrunc | Nearest);
+            // Forge's x86 `round` is `addsd` + `roundsd`, which quiet a
+            // signaling NaN. The host's `round` need not: glibc's does, the
+            // Windows UCRT's does not.
+            let quiet_x86 = x86_nans() && matches!(op, Sqrt | Floor | Ceil | FTrunc | Nearest | Round);
             if from == Type::F16 {
                 let a = f16_of(x);
                 let r = match op {

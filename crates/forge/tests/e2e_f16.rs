@@ -599,7 +599,7 @@ int main(void) {
 fn scalar_f16_end_to_end() {
     require_cc!();
     for opt in [OptLevel::O0, OptLevel::O2] {
-        let out = common::run_opt("scalar_f16", F16_IR, C_DRIVER, opt);
+        let out = common::run_opt("scalar_f16", &common::win64::c_fixture(F16_IR), C_DRIVER, opt);
         assert_eq!(out.trim(), "ok", "{opt:?}");
     }
 }

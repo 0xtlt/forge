@@ -110,17 +110,18 @@ const DRIVER: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-void kernel(double *buf, long nbuf, const double *a, long na, const double *b, long nb);
+// `long long`, not `long`: the kernel takes i64s, and `long` is 32 bits on Windows.
+void kernel(double *buf, long long nbuf, const double *a, long long na, const double *b, long long nb);
 static double buf[64], a[64], b[64];
-static long cur;
+static long long cur;
 static void dump(void) {
-  for (long k = 0; k < cur; k++) { unsigned long long u; memcpy(&u, &buf[k], 8); printf(" %016llx", u); }
+  for (long long k = 0; k < cur; k++) { unsigned long long u; memcpy(&u, &buf[k], 8); printf(" %016llx", u); }
   printf("\n");
 }
-void panic_bounds(long i, long n) { printf("panic %ld %ld:", i, n); dump(); exit(0); }
+void panic_bounds(long long i, long long n) { printf("panic %lld %lld:", i, n); dump(); exit(0); }
 int main(int argc, char **argv) {
-  long n = atol(argv[1]), na = atol(argv[2]), nb = atol(argv[3]);
-  for (long k = 0; k < 64; k++) { buf[k] = (k % 3) * 0.5; a[k] = 2.0 + k * 0.25; b[k] = 4.0 - k; }
+  long long n = atoll(argv[1]), na = atoll(argv[2]), nb = atoll(argv[3]);
+  for (long long k = 0; k < 64; k++) { buf[k] = (k % 3) * 0.5; a[k] = 2.0 + k * 0.25; b[k] = 4.0 - k; }
   if (argc > 4) { buf[0] = 0.0; buf[1] = 0.5; buf[2] = 1.0; a[0] = a[1] = a[2] = 2.0; b[0] = b[1] = 4.0; }
   cur = n;
   kernel(buf, n, a, na, b, nb);
