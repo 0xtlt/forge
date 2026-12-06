@@ -114,6 +114,7 @@ impl TargetIsa for Aarch64Isa {
         let mut s = ctx.take_isa_scratch::<Scratch>();
         let r = (|| {
             s.lower.ms_frame = self.platform == abi::Platform::Windows;
+            s.lower.darwin = self.platform == abi::Platform::Darwin;
             s.lower.canary_slot = canary_slot;
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, platform: self.platform, lse: self.lse, crc: self.crc, fp16: self.fp16_override.unwrap_or_else(|| func.aarch64_fp16.unwrap_or(self.fp16)), x18: self.x18, cur_block: 0 };
             l.run()?;
