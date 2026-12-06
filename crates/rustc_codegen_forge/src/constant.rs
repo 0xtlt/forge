@@ -320,6 +320,9 @@ pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definiti
         tcx.dcx().fatal(format!("`{symbol_name}` declared as both a static and a function"));
     }
     let id = mcx.module.declare_data(symbol_name, linkage, kind);
+    if definition && attrs.flags.intersects(CodegenFnAttrFlags::USED_COMPILER | CodegenFnAttrFlags::USED_LINKER) {
+        mcx.module.decls.datas[id.index()].used = true;
+    }
     if definition && let Some(section) = attrs.link_section {
         if tls {
             tcx.dcx().fatal(format!(

@@ -59,7 +59,7 @@ use crate::backend::ir;
 
 const MAGIC: &str = "forge-lto 2";
 const MAGIC_BIN: &str = "forge-lto 3";
-const MAGIC_WIRE: &str = "forge-lto 5";
+const MAGIC_WIRE: &str = "forge-lto 6";
 pub(crate) const GENERATED_ASM_EXT: &str = "forge-helpers.asm.o";
 
 #[derive(Clone, Debug)]
@@ -1465,6 +1465,10 @@ fn scan_text_inner(path: &Path, text: String, eager: bool) -> Result<Scan, Strin
                     tail = &tail[..at];
                     syms[id as usize].root = true;
                 }
+                if let Some(before) = tail.strip_suffix(" used") {
+                    tail = before;
+                    syms[id as usize].root = true;
+                }
                 let mut refs = Vec::new();
                 refs_in(&mut table, syms, tail, &mut refs);
                 scan.datas.push((id, refs));
@@ -2338,6 +2342,27 @@ fn a_dylib_export_contract_seeds_the_bodies_it_reads() {
     // So the pruned selection of one is not the other's.
     assert_ne!(pruned::root_key(&["main"]), pruned::root_key(&own));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn used_statics_are_roots_in_lazy_module_scans() {
+    let dir = std::env::temp_dir().join(format!("forge-used-static-scan-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = "data @marker local rodata align 1 = \"x\" used\n";
+    let text = dir.join("text");
+    let mut bytes = format!("{MAGIC} 0 0 3\n").into_bytes();
+    forge_ir::sidecar::write_body(&mut bytes, source).unwrap();
+    std::fs::write(&text, bytes).unwrap();
+    let wire = dir.join("wire");
+    write(&wire, &ir::parse::parse_module(source).unwrap(), &[], &[], 3).unwrap();
+    for path in [&text, &wire] {
+        let scans = make_scans(vec![scan(path, false).unwrap()]);
+        let symbol = scans.files[0].syms.iter().position(|s| s.hash == name_hash("marker")).unwrap();
+        let node = scans.nodes[0][symbol];
+        let live = scans.live(&mut std::iter::empty());
+        assert!(live[node as usize], "{}", path.display());
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

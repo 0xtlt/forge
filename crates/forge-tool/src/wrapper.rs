@@ -3555,7 +3555,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
         && inv.hashed.iter().any(|&(flag, value)| flag == "input" && Path::new(value).is_relative());
     if uses_forge && (inv.is_link() || local_library) {
         let mut h = Sha256::new();
-        h.field("forge-lto-cache-v2");
+        h.field("forge-lto-cache-v3");
         h.field(&ctx.rustc_id);
         h.field(&ctx.backend_id);
         // SAFETY: the wrapper has one thread.
