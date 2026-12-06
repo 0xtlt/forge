@@ -609,6 +609,9 @@ pub enum MInst {
     /// `noreturn`: the call never returns (the normal edge is dead).
     Invoke { normal: u32, pad: u32, catch: bool, noreturn: bool },
     CondBr { cc: Cc, taken: u32, not_taken: u32 },
+    /// Three-way branch on unsigned compare flags: `eq` if equal, `lt` if
+    /// below, `gt` if above.
+    CmpBr3 { eq: u32, lt: u32, gt: u32 },
     /// Indirect jump through an inline table; `idx` is in range, zero
     /// extended, and dead afterwards (the instruction overwrites it).
     JumpTable { idx: Reg, start: u32, len: u32 },
@@ -773,7 +776,7 @@ impl MInst {
                 amode(mem, &mut v);
                 v(rs, Use)
             }
-            MInst::Mfence | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::Trap { .. } | MInst::CondBr { .. } => {}
+            MInst::Mfence | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::Trap { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } => {}
             MInst::Call { info, .. }
             | MInst::RawCall { info, .. }
             | MInst::Asm { info, .. }
@@ -887,6 +890,7 @@ impl MInst {
                 | MInst::Cmov { .. }
                 | MInst::FCmov { .. }
                 | MInst::CondBr { .. }
+                | MInst::CmpBr3 { .. }
                 | MInst::Alu { op: AluOp::Adc | AluOp::Sbb, .. }
                 | MInst::AluImm { op: AluOp::Adc | AluOp::Sbb, .. }
         )

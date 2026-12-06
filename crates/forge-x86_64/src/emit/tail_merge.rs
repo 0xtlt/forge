@@ -84,7 +84,7 @@ fn same_inst(a: &MInst, b: &MInst, infos: &[CallInfo]) -> bool {
         (MInst::CallInd { rn: r1, info: i1 }, MInst::CallInd { rn: r2, info: i2 }) => r1 == r2 && info(i1, i2),
         // (Position-dependent, or the interface of a call without its
         // unwinding: left alone.)
-        (MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. } | MInst::LoadTable { .. } | MInst::Jump { .. }, _) => false,
+        (MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } | MInst::JumpTable { .. } | MInst::LoadTable { .. } | MInst::Jump { .. }, _) => false,
         (MInst::RawCall { .. } | MInst::Asm { .. } | MInst::TlsAddr { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Trap { .. }, _) => false,
         _ => a == b,
     }
