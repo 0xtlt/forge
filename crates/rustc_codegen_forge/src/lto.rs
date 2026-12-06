@@ -432,7 +432,7 @@ fn is_llvm_bitcode(bytes: &[u8]) -> bool {
 
 fn scan_opaque_rlib_refs_for(rlib: &Path, format: object::BinaryFormat, darwin: bool) -> Result<Vec<String>, ()> {
     use object::read::{ReadCache, archive::ArchiveFile};
-    use object::{Object as _, ObjectKind, ObjectSymbol as _, SymbolKind};
+    use object::{Object as _, ObjectKind, ObjectSymbol as _, SymbolKind, SymbolSection};
 
     let f = std::fs::File::open(rlib).map_err(|_| ())?;
     let file = ReadCache::new(f);
@@ -460,9 +460,14 @@ fn scan_opaque_rlib_refs_for(rlib: &Path, format: object::BinaryFormat, darwin: 
         if is_llvm_bitcode(bytes) || bytes.starts_with(b"!<arch>\n") || bytes.starts_with(b"!<thin>\n") {
             return Err(());
         }
-        // Windows COFF short import library entries (bundled `.dll.lib` stubs)
-        // carry no undefined references back into Rust crates.
-        if format == object::BinaryFormat::Coff && bytes.starts_with(&[0x00, 0x00, 0xff, 0xff]) {
+        // Windows COFF short import library entries (Sig1=0, Sig2=0xFFFF,
+        // Version=0) carry no undefined references back into Rust crates.
+        // AnonObject headers with Version >= 1 (e.g. MSVC `/GL` LTCG or
+        // BigObj) fall through to `object::File::parse` so LTCG `.obj`
+        // members are rejected instead of silently skipped.
+        if format == object::BinaryFormat::Coff
+            && bytes.starts_with(&[0x00, 0x00, 0xff, 0xff, 0x00, 0x00])
+        {
             continue;
         }
         let is_object_member = name.ends_with(b".o") || name.ends_with(b".obj") || name.ends_with(b".bc");
@@ -479,7 +484,13 @@ fn scan_opaque_rlib_refs_for(rlib: &Path, format: object::BinaryFormat, darwin: 
             if name_bytes.is_empty() {
                 continue;
             }
+            let is_undef_ref = (sym.is_undefined() || sym.section() == SymbolSection::Undefined)
+                && !sym.is_definition()
+                && !sym.is_local();
             let Ok(raw_name) = std::str::from_utf8(name_bytes) else {
+                if is_undef_ref {
+                    return Err(());
+                }
                 continue;
             };
             let canonical = object_symbol_to_canonical(raw_name, darwin);
@@ -492,7 +503,12 @@ fn scan_opaque_rlib_refs_for(rlib: &Path, format: object::BinaryFormat, darwin: 
                 if !sym.is_local() && !sym.is_weak() && !sym.is_common() {
                     strong_defs.insert(canonical);
                 }
-            } else if sym.is_undefined() && !sym.is_local() {
+            } else if is_undef_ref {
+                if format == object::BinaryFormat::Coff
+                    && let Some(stripped) = canonical.strip_prefix("__imp_")
+                {
+                    undef_refs.insert(stripped.to_string());
+                }
                 undef_refs.insert(canonical);
             }
         }

@@ -71,6 +71,14 @@ jobs:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
         run: tests/run_wasm.sh
 
+      - name: Run LTO end-to-end tests with the release backend
+        env:
+          FORGE_BACKEND: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: |
+          set -eu
+          cargo test --locked -p rustc_codegen_forge --lib -- lto::
+          sh tests/run_forge_lto_cli.sh "${FORGE_BACKEND}"
+
       - name: Install stable toolchains (1.100.1, 1.99.1)
         run: |
           rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
