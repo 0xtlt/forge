@@ -12,6 +12,7 @@
 use forge_codegen::{BinaryFormat, CompiledFunction, RelocKind, RelocTarget, Triple};
 use forge_ir::{FuncId, ModuleDecls};
 
+mod codeview;
 mod coff;
 mod dwarf;
 mod elf;
