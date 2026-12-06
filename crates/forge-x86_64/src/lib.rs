@@ -59,10 +59,16 @@ pub const X86_INTRINSIC_PREFIX: &str = "__forge_x86_";
 /// Calls to imports with this prefix are inline `asm!` blocks emitted in place ([`asm`]).
 pub const X86_ASM_PREFIX: &str = "__forge_x86_asm_";
 
+/// The offset of the `SymbolAddr` of the function itself that a catch
+/// funclet returns: the address of its landing, which the funclet
+/// assembly ([`funclets`]) fills in.
+pub(crate) const LANDING_MARK: i32 = i32::MIN;
+
 pub mod abi;
 pub mod asm;
 pub mod emit;
 pub mod encode;
+mod funclets;
 pub mod inst;
 pub mod lower;
 pub mod regs;
@@ -139,6 +145,16 @@ impl TargetIsa for X64Isa {
             f
         });
         let func = split.as_ref().unwrap_or(func);
+        // MSVC C++ EH: the parent and its funclets. They are outlined before
+        // `i128` is legalized (its calls no longer match `decls`), and each
+        // piece is legalized on its own: the pieces keep the slots of `func`.
+        if self.triple.is_msvc() && func.has_invoke() {
+            let o = forge_codegen::wineh::outline(func, decls)
+                .map_err(|e| CodegenError::Unsupported(format!("{}: MSVC C++ EH: {e}", func.name)))?;
+            if let Some(o) = o {
+                return self.compile_funclets(decls, func, &o, ctx);
+            }
+        }
         let legal = forge_codegen::legalize::legalize_i128(func, decls, &mut ctx.legalize)?;
         let func = legal.as_ref().unwrap_or(func);
         // Stack protector: the canary checks are ordinary IR from here on;
@@ -167,6 +183,82 @@ impl TargetIsa for X64Isa {
             CodegenError::Unsupported(m) => CodegenError::Unsupported(format!("{}: {m}", func.name)),
             CodegenError::RegAlloc(m) => CodegenError::RegAlloc(format!("{}: {m}", func.name)),
             CodegenError::Abi(m) => CodegenError::Abi(format!("{}: {m}", func.name)),
+        })
+    }
+}
+
+impl X64Isa {
+    /// Compiles the outlined form of `func` ([`funclets`]).
+    fn compile_funclets(
+        &self,
+        decls: &ModuleDecls,
+        func: &Function,
+        o: &forge_codegen::wineh::Outlined,
+        ctx: &mut CodegenContext,
+    ) -> Result<CompiledFunction, CodegenError> {
+        let named = |m: String| CodegenError::Unsupported(format!("{}: MSVC C++ EH: {m}", func.name));
+        let id = decls.func_by_name(&func.name).ok_or_else(|| named("the function is not declared".into()))?;
+        let typeinfo = match o.tries.iter().any(|t| t.rust) {
+            true => Some(decls.data_by_name(forge_codegen::wineh::CATCH_TYPEINFO).ok_or_else(|| {
+                named(format!("catching a Rust panic needs the `{}` data object", forge_codegen::wineh::CATCH_TYPEINFO))
+            })?),
+            false => None,
+        };
+        let parent = &o.funclets[0].func;
+        let legal = forge_codegen::legalize::legalize_i128(parent, decls, &mut ctx.legalize)?;
+        let parent = legal.as_ref().unwrap_or(parent);
+        let protected = forge_codegen::stack_protect::protect(parent, forge_codegen::stack_protect::FailHandler::SecurityCheckCookie);
+        let canary = protected.as_ref().map(|(_, slot)| slot.0);
+        let parent = protected.as_ref().map_or(parent, |(f, _)| f);
+        let mut pieces = Vec::with_capacity(o.funclets.len());
+        pieces.push(self.compile_piece(decls, parent, canary, emit::EhFrame::Parent, None, ctx)?);
+        let parent_slot_off = pieces[0].1.slot_off.clone();
+        for fl in &o.funclets[1..] {
+            let landing = matches!(fl.kind, forge_codegen::wineh::FuncletKind::Catch { .. }).then_some(id);
+            let eh = emit::EhFrame::Funclet { parent_slot_off: parent_slot_off[..o.funclets[0].func.slots.len()].to_vec() };
+            let legal = forge_codegen::legalize::legalize_i128(&fl.func, decls, &mut ctx.legalize)?;
+            pieces.push(self.compile_piece(decls, legal.as_ref().unwrap_or(&fl.func), None, eh, landing, ctx)?);
+        }
+        funclets::assemble(o, pieces, id, typeinfo).map_err(|e| match e {
+            CodegenError::Invalid(m) => CodegenError::Invalid(format!("{}: {m}", func.name)),
+            e => e,
+        })
+    }
+
+    /// Lowers and emits one piece of a function with funclets.
+    fn compile_piece(
+        &self,
+        decls: &ModuleDecls,
+        f: &Function,
+        canary_slot: Option<u32>,
+        eh: emit::EhFrame,
+        landing_of: Option<forge_ir::FuncId>,
+        ctx: &mut CodegenContext,
+    ) -> Result<(CompiledFunction, emit::EhOut), CodegenError> {
+        let mut s = ctx.take_isa_scratch::<Scratch>();
+        let funclet = matches!(eh, emit::EhFrame::Funclet { .. });
+        let r = (|| {
+            s.lower.win64 = true;
+            s.lower.msvc = true;
+            s.lower.canary_slot = canary_slot;
+            s.lower.tls = None;
+            s.lower.funclet = funclet;
+            s.lower.landing_of = landing_of;
+            s.emit.eh = Some(eh);
+            let mut l = lower::Lower { f, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
+            l.run()?;
+            let cf = emit::finish(&mut s.lower, &mut s.emit, &self.env, f, self.darwin)?;
+            Ok((cf, std::mem::take(&mut s.emit.eh_out)))
+        })();
+        s.lower.funclet = false;
+        s.lower.landing_of = None;
+        s.emit.eh = None;
+        ctx.put_isa_scratch(s);
+        r.map_err(|e| match e {
+            CodegenError::Invalid(m) => CodegenError::Invalid(format!("{}: {m}", f.name)),
+            CodegenError::Unsupported(m) => CodegenError::Unsupported(format!("{}: {m}", f.name)),
+            CodegenError::RegAlloc(m) => CodegenError::RegAlloc(format!("{}: {m}", f.name)),
+            CodegenError::Abi(m) => CodegenError::Abi(format!("{}: {m}", f.name)),
         })
     }
 }
