@@ -37,6 +37,10 @@ pub struct Aarch64Isa {
     triple: Triple,
     env: RegEnv,
     platform: abi::Platform,
+    /// Targets guaranteed to run on 16 KiB-page Apple Silicon hardware
+    /// (macOS, Catalyst, simulators, visionOS), excluding Armv8.0 iOS/tvOS
+    /// device targets that may have 4 KiB pages.
+    apple_silicon: bool,
     /// LSE atomics (ARMv8.1): every Apple arm64 CPU has them; the baseline
     /// of the other targets is ARMv8.0. `FORGE_AARCH64_LSE=0/1` overrides.
     lse: bool,
@@ -71,7 +75,7 @@ impl Aarch64Isa {
         };
         let x18 = triple.os == forge_codegen::OperatingSystem::Linux && !triple.text.contains("android");
         let fp16_override = std::env::var("FORGE_AARCH64_FP16").ok().map(|v| v != "0");
-        Aarch64Isa { triple, env: regs::reg_env(x18), platform, lse, crc: apple_silicon, fp16: fp16_override.unwrap_or(apple_silicon), fp16_override, x18 }
+        Aarch64Isa { triple, env: regs::reg_env(x18), platform, apple_silicon, lse, crc: apple_silicon, fp16: fp16_override.unwrap_or(apple_silicon), fp16_override, x18 }
     }
 }
 
@@ -114,7 +118,7 @@ impl TargetIsa for Aarch64Isa {
         let mut s = ctx.take_isa_scratch::<Scratch>();
         let r = (|| {
             s.lower.ms_frame = self.platform == abi::Platform::Windows;
-            s.lower.darwin = self.platform == abi::Platform::Darwin;
+            s.lower.darwin = self.apple_silicon;
             s.lower.canary_slot = canary_slot;
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, platform: self.platform, lse: self.lse, crc: self.crc, fp16: self.fp16_override.unwrap_or_else(|| func.aarch64_fp16.unwrap_or(self.fp16)), x18: self.x18, cur_block: 0 };
             l.run()?;

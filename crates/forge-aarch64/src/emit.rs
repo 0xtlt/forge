@@ -750,8 +750,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             }
             continue;
         }
-        let mut align = if !fn_cold && ec.code.len() >= 16 { 16 } else { 4 };
-        align = align.max(loop_align);
+        let mut align = 4u32.max(loop_align);
         if ok && !ec.pool.is_empty() {
             align = align.max(append_literals(&mut ec.code, &mut ec.pool, 0));
             for &(at, idx) in ec.pool_fix.iter() {
@@ -3062,6 +3061,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
         })
         .collect();
     let mut pads = vec![0u32; n];
+    let mut eff_want = vec![0u32; n];
     let mut prefix = vec![0u32; n + 1];
     let mut downgraded = vec![false; n];
     let mut iter = 0u32;
@@ -3069,13 +3069,20 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
         let mut total = 0u32;
         prefix[0] = 0;
         for i in 0..n {
-            let w = want[i];
+            let mut w = want[i];
             let t = merged[i].0 + total;
-            let pad = if w == 0 || t == 0 {
+            let mut pad = if w == 0 || t == 0 {
                 0
             } else {
                 (w - (t & (w - 1))) & (w - 1)
             };
+            // Cap per-loop NOP padding at 12 B (3 NOPs) like LLVM's max-bytes:
+            // if 32 B alignment would emit >3 NOPs, fall back to 16 B (<= 12 B).
+            if w == 32 && pad > 12 {
+                w = 16;
+                pad = (16 - (t & 15)) & 15;
+            }
+            eff_want[i] = w;
             pads[i] = pad;
             total += pad;
             prefix[i + 1] = total;
@@ -3129,7 +3136,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
     let mut positions: Vec<u32> = Vec::new();
     let mut cum: Vec<u32> = Vec::new();
     for i in 0..n {
-        let w = want[i];
+        let w = eff_want[i];
         if w != 0 {
             let eff = if merged[i].0 == 0 && final_len <= 16 { w.min(16) } else { w };
             max_align = max_align.max(eff);
@@ -3181,7 +3188,13 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
         map(pos);
     }
     for d in ec.dead_ends.iter_mut() {
-        map(d);
+        if *d != NONE && *d >= 4 {
+            let mut prev = *d - 4;
+            map(&mut prev);
+            *d = prev + 4;
+        } else {
+            map(d);
+        }
     }
     for b in ec.block_cold.iter_mut() {
         map(&mut b.0);
@@ -8196,7 +8209,7 @@ block0(p: ptr):
                 loads.push((w >> 30, (4 * i as i32 + displacement) as usize));
             }
         }
-        assert_eq!(code.align, 16);
+        assert_eq!(code.align, 8);
         assert_eq!(loads.len(), 2);
         let at = loads[0].1;
         assert_eq!(at % 8, 0);
@@ -8489,30 +8502,29 @@ mod loop_align_and_large_fn_tests {
         ec.win_epilogue_words = 1;
 
         let (align, added) = align_loops(&lc, &mut ec, 0);
-        assert_eq!(align, 32);
-        assert_eq!(added, 7); // 4 -> 32 needs 28 B = 7 NOPs
-        assert_eq!(ec.label_off, [32, 72, 76]);
-        assert_eq!(ec.fixups[0].at, 40);
-        assert_eq!(ec.fixups[1].at, 68);
-        assert!(matches!(ec.fixups[1].kind, FixKind::Jt8 { base: 68, table: 0 }));
-        assert_eq!(ec.relocs[0].offset, 44);
-        assert_eq!(ec.pool_fix[0].0, 48);
-        assert_eq!(ec.call_sites[0].0, 44);
-        assert_eq!(ec.lines, [(32, 100), (44, 101)]);
-        assert_eq!(ec.win_epilogues, [72]);
-        // Preheader stays at 0, NOPs fill 4..32, loop header starts at 32.
+        assert_eq!(align, 16);
+        assert_eq!(added, 3); // 4 -> 32 would need 28 B (> 12 B cap), so falls back to 16 B (3 NOPs)
+        assert_eq!(ec.label_off, [16, 56, 60]);
+        assert_eq!(ec.fixups[0].at, 24);
+        assert_eq!(ec.fixups[1].at, 52);
+        assert!(matches!(ec.fixups[1].kind, FixKind::Jt8 { base: 52, table: 0 }));
+        assert_eq!(ec.relocs[0].offset, 28);
+        assert_eq!(ec.pool_fix[0].0, 32);
+        assert_eq!(ec.call_sites[0].0, 28);
+        assert_eq!(ec.lines, [(16, 100), (28, 101)]);
+        assert_eq!(ec.win_epilogues, [56]);
+        // Preheader stays at 0, NOPs fill 4..16, loop header starts at 16.
         assert_eq!(word_at(&ec.code, 0), Some(add_w));
-        for off in (4..32).step_by(4) {
+        for off in (4..16).step_by(4) {
             assert_eq!(word_at(&ec.code, off), Some(NOP), "expected NOP at {off}");
         }
-        assert_eq!(word_at(&ec.code, 32), Some(subs_w));
+        assert_eq!(word_at(&ec.code, 16), Some(subs_w));
     }
 
     #[test]
     fn align_loops_respects_b14_jt8_and_pool_limits() {
         // Case 1: spanning B14 (`tbz`, max forward +32764).
-        // Header at 12 needs +20 for 32 B, +4 for 16 B.
-        let run_b14 = |dist: u32| -> (u32, u32) {
+        let run_b14 = |hdr: u32, dist: u32| -> (u32, u32) {
             let mut lc = LowerCtx::default();
             lc.loop_parent = vec![NONE];
             lc.loop_of = vec![0];
@@ -8523,12 +8535,12 @@ mod loop_align_and_large_fn_tests {
             ec.code = vec![0u8; dist as usize + 4];
             let put = |code: &mut [u8], at: u32, w: u32| code[at as usize..at as usize + 4].copy_from_slice(&w.to_le_bytes());
             put(&mut ec.code, 0, enc_tbz(false, 0, 0, 0));
-            put(&mut ec.code, 20, enc_bcond(Cond::Ne, 0));
+            put(&mut ec.code, hdr + 8, enc_bcond(Cond::Ne, 0));
             put(&mut ec.code, dist, RET);
-            ec.label_off = vec![12, dist];
+            ec.label_off = vec![hdr, dist];
             ec.fixups = vec![
                 Fixup { at: 0, label: 1, kind: FixKind::B14, src: NONE, src_block: NONE },
-                Fixup { at: 20, label: 0, kind: FixKind::B19, src: NONE, src_block: 0 },
+                Fixup { at: hdr + 8, label: 0, kind: FixKind::B19, src: NONE, src_block: 0 },
             ];
             let (align, _) = align_loops(&lc, &mut ec, 0);
             // Verify B14 still fits.
@@ -8536,12 +8548,14 @@ mod loop_align_and_large_fn_tests {
             assert!(patch_branch(word_at(&ec.code, ec.fixups[0].at).unwrap(), off).is_some());
             (align, ec.label_off[0])
         };
-        // dist = 32744 -> slack = 20 -> 32 B (+20) fits!
-        assert_eq!(run_b14(32744), (32, 32));
-        // dist = 32756 -> slack = 8 -> 32 B (+20) fails, downgrades to 16 B (+4) -> fits!
-        assert_eq!(run_b14(32756), (16, 16));
-        // dist = 32764 -> slack = 0 -> both 32 B and 16 B fail -> skipped!
-        assert_eq!(run_b14(32764), (0, 12));
+        // Header at 20 needs +12 (<= 12 B cap) for 32 B; dist = 32752 -> slack = 12 -> 32 B fits!
+        assert_eq!(run_b14(20, 32752), (32, 32));
+        // Header at 12 needs +20 (> 12 B cap) for 32 B, so caps to 16 B (+4) even with slack = 20!
+        assert_eq!(run_b14(12, 32744), (16, 16));
+        // dist = 32756 -> slack = 8 -> 16 B (+4) fits!
+        assert_eq!(run_b14(12, 32756), (16, 16));
+        // dist = 32764 -> slack = 0 -> skipped!
+        assert_eq!(run_b14(12, 32764), (0, 12));
 
         // Case 2: spanning Jt8 (max forward +1020).
         // Jt8 base at 16, loop header at 20 (needs +12 for 32 B, +12 for 16 B -> wait: 20->32 is +12 for both 16 and 32;
@@ -8647,10 +8661,10 @@ block2(res: i64):
 
         let straight = compile("straight", &mut ctx);
         assert!(straight.code.len() >= 16);
-        assert_eq!(straight.align, 16);
+        assert_eq!(straight.align, 4);
 
         let tight = compile("tight_loop", &mut ctx);
-        assert_eq!(tight.align, 32);
+        assert!(tight.align == 16 || tight.align == 32);
 
         let cold = compile("cold_loop", &mut ctx);
         assert_eq!(cold.align, 4);
@@ -8740,6 +8754,11 @@ block2(res: i64):
         let linux_12k = compile_words(12288, "aarch64-unknown-linux-gnu");
         assert_eq!(linux_12k.iter().filter(|&&w| w == sub_4k).count(), 3);
         assert_eq!(linux_12k.iter().filter(|&&w| w == STR_XZR_SP).count(), 3);
+
+        // Armv8.0 iOS device targets keep 4 KiB probes (A7/A8 have 4 KiB pages).
+        let ios_12k = compile_words(12288, "aarch64-apple-ios");
+        assert_eq!(ios_12k.iter().filter(|&&w| w == sub_4k).count(), 3);
+        assert_eq!(ios_12k.iter().filter(|&&w| w == STR_XZR_SP).count(), 3);
 
         // 12 KiB + 256 B residual on Darwin: split into `sub #3, lsl #12` + `sub #256` + 1 probe.
         let darwin_12k_256 = compile_words(12288 + 256, "aarch64-apple-darwin");
