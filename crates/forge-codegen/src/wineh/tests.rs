@@ -282,6 +282,101 @@ block6: cold
 }
 
 #[test]
+fn a_catch_inside_shared_handler_code_returns_to_its_own_copy() {
+    // Two catch pads share the code they continue with (block6), and the
+    // second handler's call has a catch of its own that continues there
+    // too (as the inliner leaves an inlined `catch_unwind` whose cleanups
+    // drop values that print). The inner handler returns to the second
+    // handler's copy of block6, not to the first handler's.
+    let m = module(
+        "func @f(i64) -> i64 export {
+block0(a: i64):
+  call @side(a)
+  invoke block1, catch block3
+block1:
+  call @side(a)
+  invoke block2, catch block4
+block2:
+  return a
+block3: cold
+  e = landingpad
+  jump block6
+block4: cold
+  e2 = landingpad
+  call @drop(a)
+  invoke block6, catch block5
+block5: cold
+  e3 = landingpad
+  jump block6
+block6: cold
+  call @drop(a)
+  jump block2
+}",
+    );
+    let mut f = func(&m, "f").clone();
+    assert!(split_colors(&mut f, &m.decls).unwrap());
+    forge_ir::verify::verify_function(&f, Some(&m.decls)).unwrap();
+    let eh = analyze(&f, &m.decls).unwrap().unwrap();
+    use Color::*;
+    let (outer, inner) = (block(&f, 4), block(&f, 5));
+    let InstData::Invoke { normal, .. } = *f.inst(f.terminator(outer).unwrap()) else { panic!() };
+    assert_ne!(normal.block, block(&f, 6));
+    assert_eq!(f.successors(inner).as_slice(), [normal.block]);
+    assert_eq!(eh.color[normal.block.index()], Some(Catch(outer)));
+    assert_eq!(eh.color[block(&f, 6).index()], Some(Catch(block(&f, 3))));
+    assert_eq!(eh.pad(inner).unwrap().region, Catch(outer));
+    assert_eq!(tables(&f, &eh).1, [(0, 0, 1, 3), (2, 2, 5, 4), (4, 4, 5, 5)]);
+
+    // The same with the inner call in code that two more handlers share:
+    // its catch handler is copied with it and returns to each copy.
+    let m = module(
+        "func @f(i64) -> i64 export {
+block0(a: i64):
+  call @side(a)
+  invoke block1, catch block4
+block1:
+  call @side(a)
+  invoke block2, catch block5
+block2:
+  call @side(a)
+  invoke block3, catch block6
+block3:
+  return a
+block4: cold
+  e = landingpad
+  jump block8
+block5: cold
+  e2 = landingpad
+  jump block7
+block6: cold
+  e3 = landingpad
+  jump block7
+block7: cold
+  call @drop(a)
+  invoke block8, catch block9
+block8: cold
+  call @drop(a)
+  jump block3
+block9: cold
+  e4 = landingpad
+  jump block8
+}",
+    );
+    let mut f = func(&m, "f").clone();
+    assert!(split_colors(&mut f, &m.decls).unwrap());
+    forge_ir::verify::verify_function(&f, Some(&m.decls)).unwrap();
+    let eh = analyze(&f, &m.decls).unwrap().unwrap();
+    for outer in [block(&f, 5), block(&f, 6)] {
+        let invoker = f.successors(outer)[0];
+        let InstData::Invoke { normal, unwind, .. } = *f.inst(f.terminator(invoker).unwrap()) else { panic!() };
+        assert_eq!(f.successors(unwind.block).as_slice(), [normal.block]);
+        assert_eq!(eh.color[normal.block.index()], Some(Catch(outer)));
+        assert_eq!(eh.pad(unwind.block).unwrap().region, Catch(outer));
+    }
+    assert_eq!(eh.tries.len(), 5);
+}
+
+#[test]
 fn a_lone_trap_is_copied_into_each_funclet() {
     // `panic` does not return: both its normal edge and the cleanup's next
     // call end in the same `trap`.

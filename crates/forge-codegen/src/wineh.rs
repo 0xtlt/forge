@@ -346,6 +346,13 @@ pub fn split_colors(f: &mut Function, decls: &ModuleDecls) -> Result<bool, Strin
             return Ok(changed);
         }
         changed = true;
+        // The funclet each catch funclet returns to, as `colors` paints it.
+        let returns_to: FxHashMap<Block, Color> = f
+            .layout
+            .iter()
+            .filter_map(|&b| invoke(f, b).filter(|i| i.3).map(|i| (i.2, c.of[b.index()].first().copied())))
+            .map(|(pad, c)| (pad, if let Some(c @ Color::Catch(_)) = c { c } else { Color::Parent }))
+            .collect();
         let mut extra: Vec<Color> = shared.iter().flat_map(|b| c.of[b.index()][1..].iter().copied()).collect();
         extra.sort_unstable();
         extra.dedup();
@@ -359,7 +366,9 @@ pub fn split_colors(f: &mut Function, decls: &ModuleDecls) -> Result<bool, Strin
             let mut seen: rustc_hash::FxHashSet<Block> = set.iter().copied().collect();
             let mut stack: Vec<Block> = set.iter().filter_map(|&b| invoke(f, b).map(|i| i.2)).collect();
             while let Some(b) = stack.pop() {
-                let cs = &c.of[b.index()];
+                // Copies made for another color this round: the next
+                // round colors them.
+                let Some(cs) = c.of.get(b.index()) else { continue };
                 if cs.contains(&Color::Parent) || cs.contains(&color) || !seen.insert(b) {
                     continue;
                 }
@@ -367,10 +376,13 @@ pub fn split_colors(f: &mut Function, decls: &ModuleDecls) -> Result<bool, Strin
                 stack.extend(f.successors(b));
             }
             let (bmap, vmap) = clone_blocks(f, &set);
-            // The code that runs in `color` from now on goes to the copies.
+            // The code that runs in `color` from now on goes to the copies,
+            // and so do the catch funclets that return to `color` (their
+            // continuation is the code of `color` they reach).
             let stays = |b: Block| {
                 let cs = &c.of[b.index()];
-                cs.first() == Some(&color) && !bmap.contains_key(&b)
+                let returns = matches!(cs.first(), Some(Color::Catch(p)) if returns_to.get(p) == Some(&color));
+                (cs.first() == Some(&color) || returns) && !bmap.contains_key(&b)
             };
             let users: Vec<Block> = f.layout.iter().copied().filter(|&b| b.index() < c.of.len() && stays(b)).collect();
             for b in users {
