@@ -54,6 +54,10 @@ pub struct ObjectOptions {
     /// ELF, AMD64 COFF and WebAssembly; off for unoptimized builds, where
     /// every function keeps its own code).
     pub fold_identical: bool,
+    /// Static relocation model (`-Crelocation-model=static`): relocated
+    /// read-only data on ELF lives in `.rodata` rather than `.data.rel.ro`,
+    /// since no dynamic relocations are applied at load time.
+    pub static_reloc: bool,
 }
 
 /// Cleanup-only tables contain a byte header and ULEB128 fields. Keep the
@@ -227,7 +231,7 @@ block0(x: i32):
         let m = forge_ir::parse::parse_module(ir).unwrap();
         let triple = Triple::parse("wasm32-unknown-unknown").unwrap();
         let funcs: Vec<_> = m.defined_funcs().map(|(id, f)| (id, forge_wasm::lower::compile_function(&m.decls, f).unwrap())).collect();
-        let write = |fold| write_object(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: fold }).unwrap();
+        let write = |fold| write_object(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: fold, ..Default::default() }).unwrap();
         let (plain, folded) = (write(false), write(true));
         // `a`, `b` and `c` are one body (`c` an alias symbol of it), and
         // the two constants one segment; `wide` differs by its type only.

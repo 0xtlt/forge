@@ -143,15 +143,28 @@ fn extract(obj: &[u8]) -> Result<Assembled, &'static str> {
 
 /// Lowercase statements of a template, comments removed.
 fn statements(body: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in body.to_ascii_lowercase().lines() {
-        let mut line = line.to_string();
-        while let Some(a) = line.find("/*") {
-            let end = line[a..].find("*/").map_or(line.len(), |e| a + e + 2);
-            line.replace_range(a..end, " ");
+    let lower = body.to_ascii_lowercase();
+    let mut stripped = String::with_capacity(lower.len());
+    let mut rest = lower.as_str();
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("/*") {
+            let (comment, next) = match after.find("*/") {
+                Some(e) => (&after[..e], &after[e + 2..]),
+                None => (after, ""),
+            };
+            stripped.push(if comment.contains('\n') { '\n' } else { ' ' });
+            rest = next;
+        } else if rest.starts_with("//") || rest.starts_with('#') {
+            rest = rest.find('\n').map_or("", |e| &rest[e..]);
+        } else {
+            let c = rest.chars().next().unwrap();
+            stripped.push(c);
+            rest = &rest[c.len_utf8()..];
         }
-        let cut = [line.find("//"), line.find('#')].into_iter().flatten().min().unwrap_or(line.len());
-        out.extend(line[..cut].split(';').map(str::trim).filter(|s| !s.is_empty()).map(String::from));
+    }
+    let mut out = Vec::new();
+    for line in stripped.lines() {
+        out.extend(line.split(';').map(str::trim).filter(|s| !s.is_empty()).map(String::from));
     }
     out
 }
@@ -349,6 +362,7 @@ mod tests {
             "rdtsc",
             "pause",
             "add rax, rcx // rsp",
+            "/*\n * mentions rsp, rbp and [rip] across lines\n */\npush rbx\npop rbx",
             "cmp dword ptr [rip + .Lx], 5",
         ] {
             assert!(!reads_frame(t), "{t}");

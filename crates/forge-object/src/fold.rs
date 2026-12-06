@@ -322,7 +322,7 @@ fn fixed_point(
 }
 
 /// Whether `d` is an anonymous constant allocation (see [`ANON_DATA_PREFIX`]).
-fn is_anon_const(d: &forge_ir::DataDecl) -> bool {
+pub(crate) fn is_anon_const(d: &forge_ir::DataDecl) -> bool {
     d.linkage == Linkage::Local
         && d.kind == DataKind::ReadOnly
         && !d.bytes.is_empty()

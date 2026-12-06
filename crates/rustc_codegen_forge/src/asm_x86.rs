@@ -1024,6 +1024,146 @@ mod tests {
         }
         assert_eq!(ops[16], Op::Reg(Reg { kind: RegKind::Vec(VecWidth::Zmm), n: 16 }));
     }
+
+    #[test]
+    fn bun_highway_brotli_lengths_wrapper_and_assembly() {
+        // Mirrors `bun_highway`'s `brotli_lengths_x64.s` operand set:
+        // 7 const operands + 13 explicit GPRs (all except rsp/rbp/rbx) +
+        // full SysV `clobber_abi("C")` clobbers + push rbx/rax + .p2align 4 +
+        // numeric local labels + .rept 7 + BMI1/BMI2 instructions.
+        let mut early = [0u32; 2];
+        let mut late = [0u32; 2];
+        let mut ops = Vec::new();
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+
+        for c in [0u64, 1, 7, 15, 32, 64, 256] {
+            ops.push(Op::Text(c.to_string()));
+            inputs.push(false);
+            outputs.push(false);
+        }
+        // in("rdi"), in("rsi"), inout("rax"), out("rcx") _, out("rdx"), inout("r8".."r15")
+        let gprs: &[(&str, bool, bool)] = &[
+            ("rdi", true, false),
+            ("rsi", true, false),
+            ("rax", true, true),
+            ("rcx", false, false),
+            ("rdx", false, true),
+            ("r8", true, true),
+            ("r9", true, true),
+            ("r10", true, true),
+            ("r11", true, true),
+            ("r12", true, true),
+            ("r13", true, true),
+            ("r14", true, true),
+            ("r15", true, true),
+        ];
+        for &(name, is_in, is_out) in gprs {
+            let reg = if !is_in && !is_out {
+                explicit_clobber(name).unwrap().unwrap()
+            } else {
+                explicit(name).unwrap()
+            };
+            mark_used(reg, is_in || !is_out, is_out || !is_in, &mut early, &mut late);
+            ops.push(Op::Reg(reg));
+            inputs.push(is_in);
+            outputs.push(is_out);
+        }
+        // Full `clobber_abi("C")` non-GPR clobbers on x86-64 SysV.
+        for n in 0..32 {
+            let name = format!("xmm{n}");
+            match explicit_clobber(&name).unwrap() {
+                Some(reg) => {
+                    mark_used(reg, false, true, &mut early, &mut late);
+                    ops.push(Op::Reg(reg));
+                }
+                None => ops.push(Op::Ignored),
+            }
+            inputs.push(false);
+            outputs.push(false);
+        }
+        for n in 0..8 {
+            for name in [format!("st({n})"), format!("mm{n}"), format!("k{n}"), format!("tmm{n}")] {
+                assert_eq!(explicit_clobber(&name), Some(None));
+                ops.push(Op::Ignored);
+                inputs.push(false);
+                outputs.push(false);
+            }
+        }
+        assert!(allocate_pending(&mut ops, Vec::new(), early, late));
+
+        let body = "\
+/* brotli lengths x64 loop (push/pop rbx & rax, no caller rsp read) */
+\tpush rbx
+\tpush rax
+\t.p2align 4
+2:
+\tshlx r8, r9, r10
+\tandn r11, r12, r13
+\tbextr r14, r15, rcx
+\tshrx rdx, rdi, rsi
+\t.rept 7
+\tadd rbx, 1
+\t.endr
+\tcmp r8, 256
+\tja 4f
+\tjmp 2b
+4:
+\tpop rax
+\tpop rbx";
+        assert!(!inline::reads_frame(body));
+
+        let w = wrapper(body, &ops, &inputs, &outputs, false, false);
+        // Frame base is rbp; callee-saved r12..r15 are saved & restored; rbx is
+        // preserved by the template's own push/pop below the wrapper frame.
+        for reg in ["r12", "r13", "r14", "r15"] {
+            assert!(w.contains(&format!("], {reg}\n")), "missing save for {reg}:\n{w}");
+            assert!(w.contains(&format!("mov {reg}, qword ptr [rbp - ")), "missing restore for {reg}:\n{w}");
+        }
+        // Buffer register (rdi) is loaded last among inputs.
+        let rdi_load = w.find("mov rdi, qword ptr [rdi + ").unwrap();
+        for reg in ["rsi", "rax", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"] {
+            let pos = w.find(&format!("mov {reg}, qword ptr [rdi + ")).unwrap();
+            assert!(pos < rdi_load, "{reg} must load before rdi:\n{w}");
+        }
+        // `out("rcx") _` and `clobber_abi` XMM clobbers emit neither loads nor stores.
+        assert!(!w.contains("mov rcx, qword ptr [rdi + "), "{w}");
+        assert!(!w.contains("], rcx\n"), "{w}");
+        assert!(!w.contains("xmm0"), "{w}");
+        // All 10 outputs (including rax, rdx, r11, r12..r15) are staged to [rbp - ...]
+        // before reloading the buffer pointer into rax.
+        let reload = w.find("mov rax, qword ptr [rbp - 8]").unwrap();
+        for reg in ["rax", "rdx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"] {
+            assert!(w[..reload].contains(&format!("], {reg}\n")), "missing output stage for {reg}:\n{w}");
+        }
+
+        // Verify the full ELF wrapper assembles cleanly (including BMI1/BMI2,
+        // `.p2align 4`, `.rept 7`, and numeric local labels) whenever an
+        // x86_64-unknown-linux-gnu assembler is available on the host.
+        let sym = "__forge_asm_x86_bun_highway_test";
+        let elf_asm = format!(
+            "\t.section .text.{sym},\"axG\",@progbits,{sym},comdat\n\t.weak {sym}\n\t.hidden {sym}\n\t.type {sym},@function\n\t.p2align 4\n{sym}:\n{w}\t.size {sym}, .-{sym}\n"
+        );
+        let triple = "x86_64-unknown-linux-gnu";
+        let dir = std::env::temp_dir().join(format!("forge-bun-highway-asm-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("test.s");
+        let obj_path = dir.join("test.o");
+        std::fs::write(&src, &elf_asm).unwrap();
+        let mut cmd = crate::driver::assembler_command(triple, crate::driver::target_cc(triple, |v| std::env::var_os(v)));
+        if let Ok(out) = cmd.arg("-c").arg(&src).arg("-o").arg(&obj_path).output() {
+            assert!(
+                out.status.success(),
+                "assembler failed on bun_highway wrapper:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let bytes = std::fs::read(&obj_path).unwrap();
+            let file = object::File::parse(&*bytes).unwrap();
+            use object::Object as _;
+            assert!(file.section_by_name(&format!(".text.{sym}")).is_some());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The MinGW x64 Rust target guarantees cmpxchg16b. Write the observed
