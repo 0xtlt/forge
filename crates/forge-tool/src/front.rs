@@ -244,7 +244,7 @@ fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>
 fn invocation_dir(parsed: &CargoArgs) -> PathBuf {
     let mut dir = std::env::current_dir().unwrap_or_default();
     dir.extend(&parsed.config_args.directory);
-    dir
+    fs::canonicalize(&dir).unwrap_or(dir)
 }
 
 /// Does a cargo configuration file that applies from `cwd` (its `.cargo`
@@ -2542,8 +2542,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         // changes (see `compilation_config`).
         cmd.env("__FORGE_RELOCATE", "1");
     }
-    if relocate && !parsed.no_store && let Ok(mut cwd) = std::env::current_dir() {
-        cwd.extend(&parsed.config_args.directory);
+    if relocate && !parsed.no_store {
         let start = parsed.project.as_ref().map_or_else(|| cwd.clone(), |p| cwd.join(p));
         if let Some(root) = workspace_root(&start) {
             let builds = matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "run" | "r" | "test" | "t"));
@@ -4038,6 +4037,13 @@ mod tests {
         assert!(cargo_config_mentions_from(&target, &["rustdocflags"]));
         let parsed = parse("-Z unstable-options -C other build");
         assert_eq!(invocation_dir(&parsed), std::env::current_dir().unwrap().join("other"));
+        let nested = caller.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let up = format!("{}/nested/..", caller.display());
+        assert_eq!(
+            invocation_dir(&parse(&format!("-Z unstable-options -C {up} build"))),
+            fs::canonicalize(&caller).unwrap()
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

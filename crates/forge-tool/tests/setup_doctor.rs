@@ -851,6 +851,15 @@ fn directory_flag_uses_target_projects_toolchain_profile_and_config() {
     assert!(build.stdout.contains("rel_lto=unset"), "{}", build.stdout);
     assert!(build.stdout.contains("unwind=unset"), "{}", build.stdout);
 
+    // `-C child/..` canonicalizes before checking ancestor workspaces.
+    let nested = f.0.join("project/nested");
+    fs::create_dir_all(nested.join(".cargo")).unwrap();
+    fs::write(nested.join("Cargo.toml"), "[workspace]\n[profile.release]\nlto = true\n").unwrap();
+    fs::write(f.0.join("project/Cargo.toml"), "[package]\nname = \"caller\"\nversion = \"0.1.0\"\n[profile.release]\nlto = \"off\"\n").unwrap();
+    let back = f.forge(&["-Z", "unstable-options", "-C", "nested/..", "build", "--release", "--no-store"], &[]);
+    assert_eq!(back.code, 0, "{}{}", back.stdout, back.stderr);
+    assert!(!back.stdout.contains("FORGE_LTO=1"), "{}", back.stdout);
+
     let test = f.forge(&["-Z", "unstable-options", "-C", "../other", "test", "--release", "--no-store"], &[]);
     assert_eq!(test.code, 0, "{}{}", test.stdout, test.stderr);
     assert!(test.stdout.contains("rustdocflags=unset"), "{}", test.stdout);
