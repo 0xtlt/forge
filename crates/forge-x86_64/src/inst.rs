@@ -564,7 +564,7 @@ pub enum MInst {
     GprToXmm { sz: Sz, rd: Reg, rn: Reg },
     /// movd/movq gpr <- xmm (`sz` W, L, or Q).
     XmmToGpr { sz: Sz, rd: Reg, rn: Reg },
-    /// Software IEEE-754 scalar binary16 conversion (clobbers RAX, RCX, RDX).
+    /// Software IEEE-754 scalar binary16 conversion (clobbers RAX, RCX, RDX, R11, and FLAGS).
     F16Cvt { kind: F16CvtKind, rd: Reg, rn: Reg },
 
     // ---------------------------------------------------------- atomics

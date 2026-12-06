@@ -3147,7 +3147,12 @@ impl Emitter<'_> {
                 self.b(0x0B);
             }
             MInst::FCmp { sz, rn, rm } => {
-                self.sse(if sz == FSz::S { sse::UCOMISS } else { sse::UCOMISD }, h(rn), h(rm));
+                let opc = match sz {
+                    FSz::S => sse::UCOMISS,
+                    FSz::D => sse::UCOMISD,
+                    FSz::H => unreachable!("f16 comparisons lower through f32"),
+                };
+                self.sse(opc, h(rn), h(rm));
             }
             MInst::IntToF { isz, fsz, rd, rn } => {
                 let d = h(rd);
@@ -3168,7 +3173,12 @@ impl Emitter<'_> {
                 self.grp1_ri(1, Sz::Q, R11H, 1);
                 self.bind8(even);
                 self.cvtsi2f(Sz::Q, fsz, d, R11H);
-                self.sse(if fsz == FSz::S { sse::ADDSS } else { sse::ADDSD }, d, d);
+                let add = match fsz {
+                    FSz::S => sse::ADDSS,
+                    FSz::D => sse::ADDSD,
+                    FSz::H => unreachable!("f16 int conversions lower through f32"),
+                };
+                self.sse(add, d, d);
                 self.bind8(done);
             }
             MInst::FToInt { signed, isz, fsz, rd, rn } => self.f_to_int(signed, isz, fsz, h(rd), h(rn)),
@@ -3569,12 +3579,22 @@ impl Emitter<'_> {
         }
     }
     fn cvtsi2f(&mut self, isz: Sz, fsz: FSz, d: u8, n: u8) {
-        enc::rr(self.code, if fsz == FSz::S { 0xF3 } else { 0xF2 }, isz == Sz::Q, 0x0F2A, d, n, 0);
+        let pfx = match fsz {
+            FSz::S => 0xF3,
+            FSz::D => 0xF2,
+            FSz::H => unreachable!("f16 int conversions lower through f32"),
+        };
+        enc::rr(self.code, pfx, isz == Sz::Q, 0x0F2A, d, n, 0);
     }
     /// cvt{,t}ss2si / cvt{,t}sd2si
     fn cvtf2si(&mut self, truncate: bool, isz: Sz, fsz: FSz, d: u8, n: u8) {
         let opc = if truncate { 0x0F2C } else { 0x0F2D };
-        enc::rr(self.code, if fsz == FSz::S { 0xF3 } else { 0xF2 }, isz == Sz::Q, opc, d, n, 0);
+        let pfx = match fsz {
+            FSz::S => 0xF3,
+            FSz::D => 0xF2,
+            FSz::H => unreachable!("f16 int conversions lower through f32"),
+        };
+        enc::rr(self.code, pfx, isz == Sz::Q, opc, d, n, 0);
     }
     /// cvttss2si / cvttsd2si
     fn cvttf2si(&mut self, isz: Sz, fsz: FSz, d: u8, n: u8) {
@@ -3592,7 +3612,11 @@ impl Emitter<'_> {
 
     /// Saturating float -> int conversion with NaN -> 0 (Rust `as`).
     fn f_to_int(&mut self, signed: bool, isz: Sz, fsz: FSz, d: u8, n: u8) {
-        let ucomis = if fsz == FSz::S { sse::UCOMISS } else { sse::UCOMISD };
+        let ucomis = match fsz {
+            FSz::S => sse::UCOMISS,
+            FSz::D => sse::UCOMISD,
+            FSz::H => unreachable!("f16 int conversions lower through f32"),
+        };
         if signed {
             self.cvttf2si(isz, fsz, d, n);
             // The "integer indefinite" result (INT_MIN) marks NaN/overflow.
@@ -3629,18 +3653,22 @@ impl Emitter<'_> {
             self.sse(ucomis, n, n);
             let zero = self.jcc8(Cc::P);
             // xmm15 = n - 2^63
-            if fsz == FSz::S {
-                self.mov_ri(R11H, 0xDF00_0000);
-                enc::rr(self.code, 0x66, false, 0x0F6E, self.frame.xscratch, R11H, 0);
-                self.sse(sse::ADDSS, self.frame.xscratch, n);
-                enc::rr(self.code, 0x66, false, 0x0F7E, self.frame.xscratch, R11H, 0);
-                self.test_rr(Sz::L, R11H, R11H);
-            } else {
-                self.mov_ri(R11H, 0xC3E0_0000_0000_0000);
-                enc::rr(self.code, 0x66, true, 0x0F6E, self.frame.xscratch, R11H, 0);
-                self.sse(sse::ADDSD, self.frame.xscratch, n);
-                enc::rr(self.code, 0x66, true, 0x0F7E, self.frame.xscratch, R11H, 0);
-                self.test_rr(Sz::Q, R11H, R11H);
+            match fsz {
+                FSz::S => {
+                    self.mov_ri(R11H, 0xDF00_0000);
+                    enc::rr(self.code, 0x66, false, 0x0F6E, self.frame.xscratch, R11H, 0);
+                    self.sse(sse::ADDSS, self.frame.xscratch, n);
+                    enc::rr(self.code, 0x66, false, 0x0F7E, self.frame.xscratch, R11H, 0);
+                    self.test_rr(Sz::L, R11H, R11H);
+                }
+                FSz::D => {
+                    self.mov_ri(R11H, 0xC3E0_0000_0000_0000);
+                    enc::rr(self.code, 0x66, true, 0x0F6E, self.frame.xscratch, R11H, 0);
+                    self.sse(sse::ADDSD, self.frame.xscratch, n);
+                    enc::rr(self.code, 0x66, true, 0x0F7E, self.frame.xscratch, R11H, 0);
+                    self.test_rr(Sz::Q, R11H, R11H);
+                }
+                FSz::H => unreachable!("f16 int conversions lower through f32"),
             }
             let zero2 = self.jcc8(Cc::S);
             self.cvttf2si(Sz::Q, fsz, d, self.frame.xscratch);
