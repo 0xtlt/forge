@@ -452,6 +452,25 @@ impl<'a> Invocation<'a> {
             .then_some("MSVC LIB search paths are not tracked")
     }
 
+    /// Should a cold `dev` build strip Cargo's `-C incremental=<dir>` so this
+    /// unit can populate and hit `~/.forge/store`?
+    ///
+    /// Libraries, proc-macros and `--test` harnesses benefit from store reuse
+    /// across checkouts. Final `bin` targets (and units already blocked from
+    /// caching) are rarely reused across checkouts and often embed target paths;
+    /// stripping `-C incremental` on their first build throws away incremental
+    /// state for zero store benefit and forces the first edit to rebuild from
+    /// scratch.
+    fn strip_cold_incremental(&self, lib: Option<&OsStr>) -> bool {
+        if self.link_cache_blocker(lib).is_some() {
+            return false;
+        }
+        let is_bin = !self.is_test
+            && !self.crate_name.starts_with("build_script_")
+            && (self.crate_types.is_empty() || self.crate_types.contains(&"bin"));
+        !is_bin
+    }
+
     /// Can a library of this unit's side of the build be without native
     /// code (the plugin's "libraries without native code": its object is a
     /// stub, and the crate that links compiles the module written next to
@@ -3297,8 +3316,12 @@ pub fn run(args: &[String]) -> i32 {
     // The flag goes, not cargo's setting (`CARGO_INCREMENTAL=0`): that one is
     // in cargo's fingerprints, and the next build would compile every
     // workspace crate again. (Arguments in a file stay as they are.)
+    // Keep `-C incremental` on final `bin` targets (and uncacheable links) so
+    // the first edit after a cold build stays incremental instead of rebuilding
+    // from scratch.
     let whole_args;
     let rargs = if ctx.cold && !ctx.no_store && inv.uncacheable == Some("incremental") && std::ptr::eq(expanded, rargs)
+        && inv.strip_cold_incremental(std::env::var_os("LIB").as_deref())
         && !std::env::vars_os().any(|(k, v)| asks_for_incremental(&k.to_string_lossy(), &v.to_string_lossy()))
         && let Some(args) = without_cargo_incremental(rargs, inv.out_dir)
     {
@@ -5558,6 +5581,27 @@ mod tests {
             assert!(asks_for_incremental(name, "-C\x1fincremental=/x") && !asks_for_incremental(name, "-Copt-level=1"));
         }
         assert!(!asks_for_incremental("RUSTDOC", "incremental=/x"));
+    }
+
+    #[test]
+    fn cold_builds_keep_incremental_for_bins_and_strip_for_libs_and_tests() {
+        let base = "--emit=dep-info,link --out-dir /t/debug/deps -C incremental=/t/debug/incremental";
+        let strips = |extra: &str, lib: Option<&str>| {
+            let cmd = format!("{extra} {base} src/lib.rs");
+            parse_invocation(&cmd).unwrap().strip_cold_incremental(lib.map(OsStr::new))
+        };
+        // Libraries, proc-macros, test harnesses, and build scripts populate the store.
+        assert!(strips("--crate-name mylib --crate-type lib", None));
+        assert!(strips("--crate-name mylib --crate-type rlib", None));
+        assert!(strips("--crate-name mymacro --crate-type proc-macro", None));
+        assert!(strips("--crate-name mylib --test", None));
+        assert!(strips("--crate-name mybin --crate-type bin --test", None));
+        assert!(strips("--crate-name build_script_build --crate-type bin", None));
+        // Final binaries keep `-C incremental` so the first edit stays fast.
+        assert!(!strips("--crate-name myapp --crate-type bin", None));
+        assert!(!strips("--crate-name myapp", None));
+        // Targets already blocked from caching (MSVC with LIB) also keep incremental.
+        assert!(!strips("--crate-name mylib --test --target x86_64-pc-windows-msvc", Some("C:\\sdk")));
     }
 
     #[test]

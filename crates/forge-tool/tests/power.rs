@@ -420,6 +420,25 @@ fn cargo_s_own_configuration_says_how_many_jobs() {
     check(&["build"], &[], 2);
 }
 
+#[test]
+fn warns_when_overriding_build_rustc_wrapper_from_cargo_config() {
+    let f = Fixture::new("wrapper-note", SAY, "");
+    fs::create_dir(f.0.join("project/.cargo")).unwrap();
+    fs::write(f.0.join("project/.cargo/config.toml"), "[build]\nrustc-wrapper = \"sccache\"\n").unwrap();
+    let (_, out) = f.run(&["build"], &[("FORGE_POWER", "max")]);
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("replacing build.rustc-wrapper=sccache for this build (first build populates ~/.forge/store and ~/.forge/native-cache)"),
+        "{err}"
+    );
+    // Explicit RUSTC_WRAPPER="" disables config's wrapper, so no override note is printed.
+    let (_, out) = f.run(&["build"], &[("FORGE_POWER", "max"), ("RUSTC_WRAPPER", "")]);
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("replacing "), "{err}");
+}
+
 /// With real tools: the number of front-end threads is in a unit's key in
 /// the store, and not in cargo's fingerprint.
 #[test]

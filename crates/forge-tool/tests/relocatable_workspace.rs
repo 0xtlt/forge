@@ -179,6 +179,8 @@ fn the_first_dev_build_of_a_checkout_uses_the_store_and_the_next_ones_are_increm
     let (hits, misses) = sandbox.build(&a, &args, &[]);
     assert_eq!(hits, set(&[]));
     assert!(misses.iter().any(|m| m == &("base".into(), "stored".into())), "{misses:?}");
+    // Final `bin` targets keep `-C incremental` on cold dev builds so the first edit stays fast.
+    assert!(misses.iter().any(|m| m == &("tool".into(), "incremental".into())), "{misses:?}");
     let (hits, misses) = sandbox.build(&b, &args, &[]);
     assert!(hits.is_superset(&set(&["base"])), "{hits:?} {misses:?}");
     assert!(!names(&misses).contains("base"));

@@ -130,28 +130,59 @@ fn a_second_output_directory_reuses_the_object() {
 }
 
 #[test]
-fn an_object_with_a_path_stays_where_the_path_is_right() {
-    let f = Fixture::new("paths");
+fn target_dir_debug_paths_are_remapped_and_shared_across_worktrees() {
+    let f = Fixture::new("remapped-paths");
     f.write("a.c", "#include \"gen.h\"\n");
-    let build = |worktree: &str, flag: &str| {
+    let build = |worktree: &str| {
         let out = f.out(worktree);
-        fs::write(out.join("gen.h"), "int twice(int x) { int y = x * 2; return y; }\n").unwrap();
+        fs::write(
+            out.join("gen.h"),
+            "const char *hdr_file(void) { return __FILE__; }\nint twice(int x) { int y = x * 2; return y; }\n",
+        )
+        .unwrap();
         let object = out.join("a.o");
         let include = format!("-I{}", out.display());
-        assert!(f.cc(&[flag, &include, "-c", "a.c", "-o", object.to_str().unwrap()], &[("OUT_DIR", &out)]).status.success());
+        assert!(f.cc(&["-g", &include, "-c", "a.c", "-o", object.to_str().unwrap()], &[("OUT_DIR", &out)]).status.success());
         fs::read(object).unwrap()
     };
-    // The header's code makes debug information name it.
-    build("one", "-g");
-    let two = build("two", "-g");
+    let one = build("one");
+    let two = build("two");
+    // `-ffile-prefix-map` removes the target directory from DWARF and `__FILE__`
+    // so both worktrees produce and reuse the same relocatable object.
+    assert_eq!(one, two);
+    assert_eq!(f.compilations(), 1);
+    for worktree in ["one", "two"] {
+        let needle = f.dir.join(worktree);
+        let needle = needle.to_str().unwrap().as_bytes();
+        assert!(!one.windows(needle.len()).any(|w| w == needle), "target_dir leaked for {worktree}");
+    }
+    assert!(one.windows(b"/forge-target".len()).any(|w| w == b"/forge-target"));
+}
+
+#[test]
+fn an_object_with_a_path_stays_where_the_path_is_right() {
+    let f = Fixture::new("paths");
+    f.write("a.c", "const char *where(void) { return OUT_PATH; }\n");
+    let build = |worktree: &str, macro_val: Option<&str>| {
+        let out = f.out(worktree);
+        let object = out.join("a.o");
+        let def = format!("-DOUT_PATH=\"{}\"", macro_val.unwrap_or_else(|| out.to_str().unwrap()));
+        assert!(f.cc(&["-g", &def, "-c", "a.c", "-o", object.to_str().unwrap()], &[("OUT_DIR", &out)]).status.success());
+        fs::read(object).unwrap()
+    };
+    // An explicit macro string embedding OUT_DIR is not rewritten by
+    // `-ffile-prefix-map` and must stay keyed to its own worktree.
+    build("one", None);
+    let two = build("two", None);
     assert_eq!(f.compilations(), 2);
     let needle = f.dir.join("one");
     let needle = needle.to_str().unwrap().as_bytes();
     assert!(!two.windows(needle.len()).any(|w| w == needle));
-    build("two", "-g");
+    build("two", None);
     assert_eq!(f.compilations(), 2);
-    build("one", "-g0");
-    build("two", "-g0");
+    // Without the local path embedded, both worktrees share the object.
+    build("one", Some("portable"));
+    build("two", Some("portable"));
     assert_eq!(f.compilations(), 3);
 }
 

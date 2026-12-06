@@ -269,6 +269,80 @@ pub fn cargo_config_mentions(needles: &[&str]) -> bool {
     cargo_config_mentions_from(&std::env::current_dir().unwrap_or_default(), needles)
 }
 
+/// An existing `rustc-wrapper` configuration Forge overrides for this build.
+#[derive(Debug, PartialEq, Eq)]
+struct ReplacedWrapper {
+    source: &'static str,
+    value: String,
+}
+
+/// Reads an active `rustc-wrapper` from environment variables or plain Cargo
+/// config files. Returns `Err(())` when Cargo itself should resolve it
+/// (`include` directives, unreadable files, or non-string values).
+fn read_rustc_wrapper(
+    dirs: impl IntoIterator<Item = PathBuf>,
+    env_wrapper: Option<&OsStr>,
+    env_build_wrapper: Option<&OsStr>,
+) -> Result<Option<ReplacedWrapper>, ()> {
+    if let Some(val) = env_wrapper {
+        let s = val.to_string_lossy();
+        return Ok((!s.is_empty()).then(|| ReplacedWrapper { source: "RUSTC_WRAPPER", value: s.into_owned() }));
+    }
+    if let Some(val) = env_build_wrapper {
+        let s = val.to_string_lossy();
+        return Ok((!s.is_empty()).then(|| ReplacedWrapper { source: "CARGO_BUILD_RUSTC_WRAPPER", value: s.into_owned() }));
+    }
+    for dir in dirs {
+        let path = config_file(&dir);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(()),
+        };
+        let Ok(doc) = toml_edit::Document::parse(text) else { return Err(()) };
+        if let Some(wrapper) = doc.get("build").and_then(|b| b.get("rustc-wrapper")) {
+            let Some(s) = wrapper.as_str() else { return Err(()) };
+            return Ok((!s.is_empty()).then(|| ReplacedWrapper { source: "build.rustc-wrapper", value: s.to_owned() }));
+        }
+        if doc.contains_key("include") {
+            return Err(());
+        }
+    }
+    Ok(None)
+}
+
+/// Any `rustc-wrapper` Cargo would use (`RUSTC_WRAPPER`, `--config`,
+/// `CARGO_BUILD_RUSTC_WRAPPER`, or `.cargo/config.toml`).
+fn configured_rustc_wrapper(args: &CargoArgs, tc: &Toolchain) -> Option<ReplacedWrapper> {
+    if let Some(val) = std::env::var_os("RUSTC_WRAPPER") {
+        let s = val.to_string_lossy();
+        return (!s.is_empty()).then(|| ReplacedWrapper { source: "RUSTC_WRAPPER", value: s.into_owned() });
+    }
+    let Ok(place) = ConfigPlace::of(args) else { return None };
+    let query = || match query_config(tc, &args.config_args, &place, "build.rustc-wrapper") {
+        Ok(Some(Json::Str(s))) if !s.is_empty() => Some(ReplacedWrapper { source: "build.rustc-wrapper", value: s }),
+        _ => None,
+    };
+    if !args.config_args.overrides.is_empty() {
+        return query();
+    }
+    match read_rustc_wrapper(place.dirs(), None, std::env::var_os("CARGO_BUILD_RUSTC_WRAPPER").as_deref()) {
+        Ok(found) => found,
+        Err(()) => query(),
+    }
+}
+
+fn wrapper_override_note(replaced: &ReplacedWrapper, no_store: bool) -> String {
+    if no_store {
+        format!("replacing {}={} for this build", replaced.source, replaced.value)
+    } else {
+        format!(
+            "replacing {}={} for this build (first build populates ~/.forge/store and ~/.forge/native-cache)",
+            replaced.source, replaced.value
+        )
+    }
+}
+
 /// Cargo's `build.jobs`, `CARGO_BUILD_JOBS` included. As for the targets
 /// ([`effective_targets`]), plain files are read here; `--config` and included
 /// files are cargo's to resolve. `?`: cargo could not.
@@ -2764,8 +2838,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     cmd.env("__FORGE_CONFIG_ID", config);
     match std::env::current_exe() {
         Ok(exe) => {
-            if let Some(other) = std::env::var_os("RUSTC_WRAPPER").filter(|w| !w.is_empty()) {
-                note(&format!("replacing RUSTC_WRAPPER={} for this build", other.to_string_lossy()));
+            if let Some(other) = configured_rustc_wrapper(parsed, &tc) {
+                note(&wrapper_override_note(&other, parsed.no_store));
             }
             if kind == Kind::Tests && rustdoc.exists() {
                 cmd.env("RUSTDOC", &exe).env("__FORGE_RUSTDOC", &rustdoc);
@@ -4471,5 +4545,62 @@ mod tests {
         let summary = summarize(log).expect("expected summary");
         assert!(summary.contains("1 unit from the store"), "{summary}");
         assert!(summary.contains("1 compiled (1 added to the store)"), "{summary}");
+    }
+
+    #[test]
+    fn detects_replaced_rustc_wrapper_from_env_and_cargo_config() {
+        let dir = store::test_dir("rustc-wrapper-config");
+        let parent = dir.join("parent");
+        let child = parent.join("child");
+        let cargo_home = dir.join("cargo-home");
+        fs::create_dir_all(parent.join(".cargo")).unwrap();
+        fs::create_dir_all(child.join(".cargo")).unwrap();
+        fs::create_dir_all(&cargo_home).unwrap();
+        let dirs = || vec![child.join(".cargo"), parent.join(".cargo"), cargo_home.clone()];
+
+        // Nothing configured.
+        assert_eq!(read_rustc_wrapper(dirs(), None, None), Ok(None));
+
+        // CARGO_HOME config.toml.
+        fs::write(cargo_home.join("config.toml"), "[build]\nrustc-wrapper = \"sccache\"\n").unwrap();
+        let from_home = read_rustc_wrapper(dirs(), None, None).unwrap().unwrap();
+        assert_eq!(from_home, ReplacedWrapper { source: "build.rustc-wrapper", value: "sccache".into() });
+        assert_eq!(
+            wrapper_override_note(&from_home, false),
+            "replacing build.rustc-wrapper=sccache for this build (first build populates ~/.forge/store and ~/.forge/native-cache)"
+        );
+        assert_eq!(wrapper_override_note(&from_home, true), "replacing build.rustc-wrapper=sccache for this build");
+
+        // Parent .cargo/config.toml overrides CARGO_HOME.
+        fs::write(parent.join(".cargo/config.toml"), "[build]\nrustc-wrapper = \"/usr/local/bin/sccache\"\n").unwrap();
+        assert_eq!(
+            read_rustc_wrapper(dirs(), None, None),
+            Ok(Some(ReplacedWrapper { source: "build.rustc-wrapper", value: "/usr/local/bin/sccache".into() }))
+        );
+
+        // Child empty string disables inherited build.rustc-wrapper.
+        fs::write(child.join(".cargo/config.toml"), "[build]\nrustc-wrapper = \"\"\n").unwrap();
+        assert_eq!(read_rustc_wrapper(dirs(), None, None), Ok(None));
+        fs::remove_file(child.join(".cargo/config.toml")).unwrap();
+
+        // CARGO_BUILD_RUSTC_WRAPPER overrides config files; empty disables.
+        assert_eq!(
+            read_rustc_wrapper(dirs(), None, Some(OsStr::new("sccache"))),
+            Ok(Some(ReplacedWrapper { source: "CARGO_BUILD_RUSTC_WRAPPER", value: "sccache".into() }))
+        );
+        assert_eq!(read_rustc_wrapper(dirs(), None, Some(OsStr::new(""))), Ok(None));
+
+        // RUSTC_WRAPPER beats everything; empty disables.
+        assert_eq!(
+            read_rustc_wrapper(dirs(), Some(OsStr::new("env-wrap")), Some(OsStr::new("sccache"))),
+            Ok(Some(ReplacedWrapper { source: "RUSTC_WRAPPER", value: "env-wrap".into() }))
+        );
+        assert_eq!(read_rustc_wrapper(dirs(), Some(OsStr::new("")), Some(OsStr::new("sccache"))), Ok(None));
+
+        // `include` defers to cargo config resolution.
+        fs::write(child.join(".cargo/config.toml"), "include = [\"other.toml\"]\n").unwrap();
+        assert_eq!(read_rustc_wrapper(dirs(), None, None), Err(()));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }
