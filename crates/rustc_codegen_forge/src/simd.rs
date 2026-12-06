@@ -2465,8 +2465,9 @@ pub(crate) fn codegen_cpuid<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &
 }
 
 /// Calls an assembled one-instruction helper `__forge_sys_<name>` so the real
-/// instruction (with its side effects) runs. `ops` is Intel syntax; `{p}` is
-/// the first argument register of the host ABI. Results come back in `rax`.
+/// instruction (with its side effects) runs. `ops` is Intel syntax; `{p}` and
+/// `{q}` are the first and second argument registers of the host ABI. Results
+/// come back in `rax`.
 fn x86_sys_call(fx: &mut FunctionCx<'_, '_, '_>, name: &str, ops: &str, args: &[Value], returns: &[Type]) -> Option<Value> {
     let sym = format!("__forge_sys_{name}");
     if !fx.mcx.asm.iter().any(|(n, _)| *n == sym) {
@@ -2476,7 +2477,8 @@ fn x86_sys_call(fx: &mut FunctionCx<'_, '_, '_>, name: &str, ops: &str, args: &[
         } else {
             ("rdi", "\t.cfi_startproc\n", "\t.cfi_endproc\n")
         };
-        let ops = ops.replace("{p}", p);
+        let q = if win64 { "rdx" } else { "rsi" };
+        let ops = ops.replace("{p}", p).replace("{q}", q);
         let w = format!("\t.intel_syntax noprefix\n{start}{ops}\tret\n{end}\t.att_syntax prefix\n");
         let text = if win64 {
             format!("\t.section .text${sym},\"xr\"\n\t.linkonce discard\n\t.globl {sym}\n\t.p2align 4\n\t.seh_proc {sym}\n{sym}:\n{w}\n\t.seh_endproc\n")
@@ -3315,6 +3317,32 @@ fn codegen_x86_intrinsic_call<'tcx>(
     if matches!(rest, "fxsave" | "fxsave64" | "fxrstor" | "fxrstor64") {
         let p = op(fx, 0).load_scalar(fx);
         x86_sys_call(fx, rest, &format!("\t{rest} [{{p}}]\n"), &[p], &[]);
+        return;
+    }
+    // XSAVE family, (area, hi, lo): save or restore the state components
+    // selected by EDX:EAX = hi:lo (ANDed with XCR0) at a 64-byte aligned area.
+    // XSETBV, (xcr, hi, lo): ECX = xcr, EDX:EAX = hi:lo (ring 0 only).
+    // The helper takes the address (or xcr) and the 64-bit mask hi:lo.
+    if matches!(
+        rest,
+        "xsave" | "xsave64" | "xrstor" | "xrstor64" | "xsaveopt" | "xsaveopt64"
+            | "xsavec" | "xsavec64" | "xsaves" | "xsaves64" | "xrstors" | "xrstors64" | "xsetbv"
+    ) {
+        let first = op(fx, 0).load_scalar(fx);
+        let first = fx.bcx.int_cast(first, Type::I64, false);
+        let hi = op(fx, 1).load_scalar(fx);
+        let lo = op(fx, 2).load_scalar(fx);
+        let hi = fx.bcx.int_cast(hi, Type::I64, false);
+        let lo = fx.bcx.int_cast(lo, Type::I64, false);
+        let k32 = fx.bcx.iconst(Type::I64, 32);
+        let hi = fx.bcx.ishl(hi, k32);
+        let mask = fx.bcx.bor(hi, lo);
+        let ops = if rest == "xsetbv" {
+            "\tmov rax, {q}\n\tmov rdx, {q}\n\tshr rdx, 32\n\tmov rcx, {p}\n\txsetbv\n".to_string()
+        } else {
+            format!("\tmov rax, {{q}}\n\tmov rdx, {{q}}\n\tshr rdx, 32\n\t{rest} [{{p}}]\n")
+        };
+        x86_sys_call(fx, rest, &ops, &[first, mask], &[]);
         return;
     }
     let packed = match base {
