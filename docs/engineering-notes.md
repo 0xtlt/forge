@@ -258,9 +258,9 @@ shares the store with the others.
 
 
 `forge watch` (in place of cargo-watch) runs `forge check`, or each `-x CMD`
-in order, when a file of the workspace changes: FSEvents on macOS and
-inotify on Linux wake it up, so it uses no CPU while it waits, and it scans
-on a timer elsewhere (`--poll` forces that). Target directories, `.git`,
+in order, when a file of the workspace changes: FSEvents on macOS, inotify
+on Linux and `ReadDirectoryChangesW` on Windows wake it up, so it uses no CPU
+while it waits, and it scans on a timer elsewhere (`--poll` forces that). Target directories, `.git`,
 editors' temporary files and what the root `.gitignore` names are ignored,
 with `-i GLOB` for more and `-w PATH` to watch something else. An edit
 during a run stops it (SIGTERM to the whole process group) and starts over;

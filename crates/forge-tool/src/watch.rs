@@ -904,6 +904,220 @@ mod inotify {
     }
 }
 
+#[cfg(windows)]
+mod dirchanges {
+    //! `ReadDirectoryChangesW` on every watched tree, used as a wake-up
+    //! call only. Overlapped reads signal an event each: waiting on them
+    //! needs no thread.
+
+    use std::cell::Cell;
+    use std::ffi::{OsString, c_void};
+    use std::fs;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut c_void,
+    }
+
+    unsafe extern "system" {
+        fn CreateEventW(attributes: *const c_void, manual_reset: i32, initial_state: i32, name: *const u16) -> *mut c_void;
+        fn ResetEvent(event: *mut c_void) -> i32;
+        fn ReadDirectoryChangesW(
+            directory: *mut c_void, buffer: *mut c_void, length: u32, watch_subtree: i32, filter: u32,
+            returned: *mut u32, overlapped: *mut Overlapped, completion: *const c_void,
+        ) -> i32;
+        fn GetOverlappedResult(file: *mut c_void, overlapped: *mut Overlapped, transferred: *mut u32, wait: i32) -> i32;
+        fn CancelIoEx(file: *mut c_void, overlapped: *mut Overlapped) -> i32;
+        fn WaitForMultipleObjects(count: u32, handles: *const *mut c_void, wait_all: i32, millis: u32) -> u32;
+    }
+
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    /// Names (files and directories), sizes, writes and creations.
+    const FILTER: u32 = 0x0001 | 0x0002 | 0x0008 | 0x0010 | 0x0040;
+    const WAIT_TIMEOUT: u32 = 258;
+    const MAXIMUM_WAIT_OBJECTS: usize = 64;
+    const ERROR_IO_INCOMPLETE: i32 = 996;
+    /// What one read can return; the most a network share takes.
+    const BUFFER_WORDS: usize = 16 * 1024;
+
+    /// One tree: the directory, and the read in flight on it. The kernel
+    /// writes to `overlapped` and `buffer` until the read completes or is
+    /// cancelled, so they are on the heap, owned through raw pointers.
+    struct Watch {
+        dir: fs::File,
+        path: PathBuf,
+        event: OwnedHandle,
+        overlapped: *mut Overlapped,
+        buffer: *mut [u32; BUFFER_WORDS],
+        armed: Cell<bool>,
+    }
+
+    impl Watch {
+        fn new(path: &Path) -> Option<Watch> {
+            let dir = fs::File::options()
+                .access_mode(FILE_LIST_DIRECTORY)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
+                .open(path)
+                .ok()?;
+            // SAFETY: a new manual-reset event, owned from here on.
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if event.is_null() {
+                return None;
+            }
+            let event = unsafe { OwnedHandle::from_raw_handle(event) };
+            let overlapped = Box::into_raw(Box::new(Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: event.as_raw_handle() }));
+            let buffer = Box::into_raw(Box::new([0u32; BUFFER_WORDS]));
+            let watch = Watch { dir, path: path.to_path_buf(), event, overlapped, buffer, armed: Cell::new(false) };
+            watch.arm().then_some(watch)
+        }
+
+        /// Starts the next read: what changes from now on is kept for it.
+        fn arm(&self) -> bool {
+            // SAFETY: no read is in flight on this handle (the last one
+            // completed); the buffer and the structure outlive the next one
+            // (see `Drop`).
+            let armed = unsafe {
+                ResetEvent(self.event.as_raw_handle());
+                ReadDirectoryChangesW(
+                    self.dir.as_raw_handle(), self.buffer.cast(), (BUFFER_WORDS * 4) as u32, 1, FILTER,
+                    std::ptr::null_mut(), self.overlapped, std::ptr::null(),
+                ) != 0
+            };
+            self.armed.set(armed);
+            armed
+        }
+
+        /// Whether the read in flight completed with a change that counts.
+        /// `None` while it has not completed. A read that cannot start
+        /// again (the tree is gone) reports a change once, then nothing:
+        /// the loop's own scans still run.
+        fn take(&self, pruned: &[PathBuf]) -> Option<bool> {
+            if !self.armed.get() {
+                return None;
+            }
+            let mut returned = 0u32;
+            // SAFETY: the read in flight on this handle uses this structure.
+            let ok = unsafe { GetOverlappedResult(self.dir.as_raw_handle(), self.overlapped, &mut returned, 0) } != 0;
+            if !ok && std::io::Error::last_os_error().raw_os_error() == Some(ERROR_IO_INCOMPLETE) {
+                return None;
+            }
+            // A read that failed, or found more than its buffer held,
+            // reports nothing in particular: everything may have changed.
+            let counts = !ok || returned == 0 || {
+                // SAFETY: the read completed: the kernel wrote `returned`
+                // bytes of the buffer and no longer touches it.
+                let bytes = unsafe { std::slice::from_raw_parts(self.buffer.cast::<u8>(), (returned as usize).min(BUFFER_WORDS * 4)) };
+                counts(&self.path, bytes, pruned)
+            };
+            self.arm();
+            Some(counts)
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            // SAFETY: once the read in flight is cancelled and has
+            // completed, nothing writes to the two allocations any more.
+            unsafe {
+                if self.armed.get() {
+                    CancelIoEx(self.dir.as_raw_handle(), self.overlapped);
+                    let mut returned = 0u32;
+                    GetOverlappedResult(self.dir.as_raw_handle(), self.overlapped, &mut returned, 1);
+                }
+                drop(Box::from_raw(self.overlapped));
+                drop(Box::from_raw(self.buffer));
+            }
+        }
+    }
+
+    /// Whether `records` (`FILE_NOTIFY_INFORMATION`s, names relative to
+    /// `base`) name something outside the `pruned` directories. Each
+    /// record: the offset of the next one (u32, 0 for the last), the
+    /// action (u32), the name's length in bytes (u32), then the name in
+    /// UTF-16. Records that do not parse count.
+    pub(super) fn counts(base: &Path, records: &[u8], pruned: &[PathBuf]) -> bool {
+        let u32_at = |at: usize| records.get(at..at + 4).map(|b| u32::from_ne_bytes(b.try_into().unwrap()) as usize);
+        let mut at = 0;
+        loop {
+            let (Some(next), Some(len)) = (u32_at(at), u32_at(at + 8)) else { return true };
+            let Some(name) = records.get(at + 12..at + 12 + len) else { return true };
+            let name: Vec<u16> = name.as_chunks::<2>().0.iter().map(|&c| u16::from_ne_bytes(c)).collect();
+            let path = base.join(OsString::from_wide(&name));
+            if !pruned.iter().any(|dir| path.starts_with(dir)) {
+                return true;
+            }
+            if next == 0 {
+                return false;
+            }
+            at += next;
+        }
+    }
+
+    pub struct Watches {
+        watches: Vec<Watch>,
+        /// Changes below these directories do not count.
+        pruned: Vec<PathBuf>,
+    }
+
+    impl Watches {
+        /// Watches the directories `dirs` and everything below them.
+        pub fn new(dirs: &[PathBuf]) -> Option<Watches> {
+            if dirs.is_empty() || dirs.len() > MAXIMUM_WAIT_OBJECTS {
+                return None;
+            }
+            let watches = dirs.iter().map(|dir| Watch::new(dir)).collect::<Option<Vec<_>>>()?;
+            Some(Watches { watches, pruned: Vec::new() })
+        }
+
+        pub fn set_pruned(&mut self, pruned: &[PathBuf]) {
+            if self.pruned != pruned {
+                self.pruned = pruned.to_vec();
+            }
+        }
+
+        /// Whether something changed, now or within `timeout`.
+        pub fn wait(&self, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let events: Vec<*mut c_void> = self.watches.iter().filter(|w| w.armed.get()).map(|w| w.event.as_raw_handle()).collect();
+                let left = deadline.saturating_duration_since(Instant::now());
+                if events.is_empty() {
+                    std::thread::sleep(left);
+                    return false;
+                }
+                let millis = left.as_micros().div_ceil(1000).min(u128::from(u32::MAX - 1)) as u32;
+                // SAFETY: `events` holds open event handles.
+                let woken = unsafe { WaitForMultipleObjects(events.len() as u32, events.as_ptr(), 0, millis) };
+                if woken == WAIT_TIMEOUT || woken as usize >= events.len() {
+                    return false;
+                }
+                // Every read that completed, not only the first one.
+                let mut counts = false;
+                for watch in &self.watches {
+                    counts |= watch.take(&self.pruned).unwrap_or(false);
+                }
+                if counts {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
 /// What wakes the loop up.
 enum Notifier {
     /// Nothing: the trees are scanned on a timer.
@@ -912,6 +1126,8 @@ enum Notifier {
     FsEvents(fsevents::Stream),
     #[cfg(target_os = "linux")]
     Inotify(inotify::Watches),
+    #[cfg(windows)]
+    DirChanges(dirchanges::Watches),
 }
 
 impl Notifier {
@@ -919,13 +1135,16 @@ impl Notifier {
         if poll {
             return Notifier::Poll;
         }
+        // A file is watched through its directory.
+        #[cfg(any(target_os = "macos", windows))]
+        let dirs: Vec<PathBuf> = roots.iter().map(|root| if root.path.is_dir() { root.path.clone() } else { root.path.parent().unwrap_or(&root.path).to_path_buf() }).collect();
         #[cfg(target_os = "macos")]
-        {
-            // A file is watched through its directory.
-            let dirs: Vec<PathBuf> = roots.iter().map(|root| if root.path.is_dir() { root.path.clone() } else { root.path.parent().unwrap_or(&root.path).to_path_buf() }).collect();
-            if let Some(stream) = fsevents::Stream::new(&dirs) {
-                return Notifier::FsEvents(stream);
-            }
+        if let Some(stream) = fsevents::Stream::new(&dirs) {
+            return Notifier::FsEvents(stream);
+        }
+        #[cfg(windows)]
+        if let Some(watches) = dirchanges::Watches::new(&dirs) {
+            return Notifier::DirChanges(watches);
         }
         #[cfg(target_os = "linux")]
         if let Some(watches) = inotify::Watches::new() {
@@ -942,6 +1161,8 @@ impl Notifier {
             Notifier::FsEvents(_) => "fsevents",
             #[cfg(target_os = "linux")]
             Notifier::Inotify(_) => "inotify",
+            #[cfg(windows)]
+            Notifier::DirChanges(_) => "ReadDirectoryChangesW",
         }
     }
 
@@ -958,6 +1179,8 @@ impl Notifier {
                     *self = Notifier::Poll;
                 }
             }
+            #[cfg(windows)]
+            Notifier::DirChanges(watches) => watches.set_pruned(&scan.pruned),
         }
         let _ = scan;
     }
@@ -974,6 +1197,8 @@ impl Notifier {
             Notifier::FsEvents(stream) => stream.wait(timeout),
             #[cfg(target_os = "linux")]
             Notifier::Inotify(watches) => watches.wait(timeout),
+            #[cfg(windows)]
+            Notifier::DirChanges(watches) => watches.wait(timeout),
         }
     }
 }
@@ -1032,7 +1257,7 @@ impl Watcher {
     fn idle_interval(&self) -> Duration {
         match self.notifier {
             Notifier::Poll => (self.cost * 20).clamp(Duration::from_millis(100), Duration::from_secs(5)),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             _ => (self.cost * 50).clamp(Duration::from_secs(2), Duration::from_secs(30)),
         }
     }
@@ -1585,7 +1810,7 @@ mod tests {
 
     /// The system's notifier wakes the loop up for a watched file, in a
     /// directory made after the watch started too.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn the_system_reports_changes() {
         let dir = PrivateDir::new("watch-native").unwrap();
@@ -1610,6 +1835,61 @@ mod tests {
         assert_eq!(woken_by(&mut watcher, "src/lib.rs"), (true, vec!["src/lib.rs".to_string()]));
         assert_eq!(woken_by(&mut watcher, "src/new/deep/mod.rs"), (true, vec!["src/new/deep/mod.rs".to_string()]));
         assert_eq!(woken_by(&mut watcher, "src/new/deep/mod.rs"), (true, vec!["src/new/deep/mod.rs".to_string()]));
+    }
+
+    /// Changes inside an ignored directory, or a target directory, do not
+    /// wake the loop; one next to it does.
+    #[cfg(windows)]
+    #[test]
+    fn windows_notifier_skips_what_the_scan_skips() {
+        let dir = PrivateDir::new("watch-windows").unwrap();
+        let d = dir.path();
+        write(d, "src/lib.rs", "one");
+        write(d, "target/CACHEDIR.TAG", "");
+        write(d, "gen/out.rs", "one");
+        write(d, ".gitignore", "/gen\n");
+        let opts = options(&[]);
+        let watcher = Watcher::new(&opts, d).unwrap();
+        assert_eq!(watcher.notifier.name(), "ReadDirectoryChangesW");
+        while watcher.notifier.wait(Duration::from_millis(300)) {}
+        for file in ["target/debug/libx.rlib", "target/debug/deps/x.d", "gen/out.rs", "gen/new/deep.rs"] {
+            write(d, file, "build output");
+        }
+        assert!(!watcher.notifier.wait(Duration::from_millis(500)), "pruned trees woke the loop");
+        write(d, "src/lib.rs", "two");
+        assert!(watcher.notifier.wait(Duration::from_secs(20)));
+        // Dropping a watch with a read in flight cancels it.
+        drop(watcher);
+        write(d, "src/lib.rs", "three");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_change_records_are_read_to_the_last() {
+        let record = |name: &str, last: bool| {
+            let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_ne_bytes).collect();
+            // Records start on 4-byte boundaries.
+            let size = (12 + name.len()).next_multiple_of(4);
+            let mut r = vec![0u8; size];
+            r[0..4].copy_from_slice(&(if last { 0 } else { size as u32 }).to_ne_bytes());
+            r[4..8].copy_from_slice(&3u32.to_ne_bytes());
+            r[8..12].copy_from_slice(&(name.len() as u32).to_ne_bytes());
+            r[12..12 + name.len()].copy_from_slice(&name);
+            r
+        };
+        let base = Path::new(r"C:\work\project");
+        let pruned = [base.join("target"), base.join("gen")];
+        let mut built = record(r"target\debug\libx.rlib", false);
+        built.extend(record(r"gen\out.rs", true));
+        assert!(!dirchanges::counts(base, &built, &pruned));
+        let mut edited = record(r"target\debug\libx.rlib", false);
+        edited.extend(record(r"src\lib.rs", true));
+        assert!(dirchanges::counts(base, &edited, &pruned));
+        // A directory merely named like a pruned one counts.
+        assert!(dirchanges::counts(base, &record(r"targets\x", true), &pruned));
+        // Records that do not parse count.
+        assert!(dirchanges::counts(base, &built[..built.len() - 3], &pruned));
+        assert!(dirchanges::counts(base, &[], &pruned));
     }
 
     /// Runs the chain to its end, like the loop does.

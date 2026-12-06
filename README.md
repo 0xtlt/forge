@@ -110,7 +110,7 @@ These ship inside the one `forge` binary, so there is nothing else to install or
 | Command | What it does | Replaces |
 |---|---|---|
 | [`forge docker`](docs/docker.md) | Writes a multi-stage Dockerfile with cached dependency layers, compiled by Forge in the image | `cargo-chef` |
-| [`forge watch`](docs/cli.md#forge-watch) | Re-runs commands when sources change (FSEvents / inotify, no polling) | `cargo-watch` |
+| [`forge watch`](docs/cli.md#forge-watch) | Re-runs commands when sources change (FSEvents / inotify / ReadDirectoryChangesW, no polling) | `cargo-watch` |
 | [`forge test --fast`](docs/cli.md#forge-test---fast) | Runs each test in its own process, in parallel, with retries, timeouts and JUnit output | `cargo-nextest` |
 | [`forge size`](docs/cli.md#forge-size--forge-bloat) / `bloat` | Breaks down sections, functions and crates of ELF, Mach-O, PE and Wasm files, and diffs them against a baseline | `cargo-bloat` |
 | [`forge timings`](docs/cli.md#forge-timings) | Shows per-crate build time, store hits, backend phases and the critical path, with an HTML timeline | `cargo build --timings` |

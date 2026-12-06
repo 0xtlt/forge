@@ -98,7 +98,7 @@ For release signature and checksum verification before provisioning build images
 
 ## `forge watch`
 
-Re-runs `forge check`, or each `-x` command in order, whenever a file in the workspace changes. On macOS it waits on FSEvents and on Linux on inotify, so it uses no CPU while idle. Other systems scan on a timer.
+Re-runs `forge check`, or each `-x` command in order, whenever a file in the workspace changes. On macOS it waits on FSEvents, on Linux on inotify and on Windows on `ReadDirectoryChangesW`, so it uses no CPU while idle. Other systems scan on a timer.
 
 ```sh
 forge watch                          # forge check on every change
@@ -117,7 +117,7 @@ forge watch -- test -p app -- --nocapture
 | `-c, --clear` | Clear the screen before each run |
 | `--postpone` | Wait for the first change before running |
 | `--once` | Stop after the first complete run and exit with its code |
-| `--poll` | Scan on a timer instead of FSEvents / inotify |
+| `--poll` | Scan on a timer instead of FSEvents / inotify / `ReadDirectoryChangesW` |
 | `--no-vcs-ignores` | Do not read `.gitignore` files |
 | `-- <forge args>` | One more command, passed as is |
 
