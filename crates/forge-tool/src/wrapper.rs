@@ -668,17 +668,20 @@ impl Paths {
     /// workspace, and the directory. (The outputs of other packages are not
     /// in cargo's fingerprints, and their diagnostics are not shown.)
     fn remapped(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.workspace.iter().flat_map(|ws| {
-            let out = self.build_out.as_ref().map(|(real, remapped)| (remapped.as_str(), real.as_str()));
-            out.into_iter().chain([(WORKSPACE, ws.spelled.as_str())])
-        })
+        let out = self.build_out.as_ref().map(|(real, remapped)| (remapped.as_str(), real.as_str()));
+        let ws = self.workspace.as_ref().map(|ws| (WORKSPACE, ws.spelled.as_str()));
+        out.into_iter().chain(ws)
     }
 
     /// rustc's text with the real paths again: a message about a file only
     /// helps if the file is there, and cargo looks for the sources that
     /// dep-info lists.
     fn unmap<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        self.remapped().fold(Cow::Borrowed(text), |text, (from, to)| replace_path_in(text, from, to, Text::Message))
+        let json = text.trim_start().starts_with('{');
+        self.remapped().fold(Cow::Borrowed(text), |text, (from, to)| {
+            let to = if json && to.contains('\\') { Cow::Owned(to.replace('\\', r"\\")) } else { Cow::Borrowed(to) };
+            replace_path_in(text, from, &to, Text::Message)
+        })
     }
 
     fn unmap_depinfo(&self, text: &str) -> String {
@@ -861,7 +864,7 @@ impl Text {
     /// Is a path complete, or at the end of a component, before `after`?
     fn ends_before(self, after: &str) -> bool {
         let Some(first) = after.chars().next() else { return true };
-        if std::path::is_separator(first) && first != '\\' {
+        if std::path::is_separator(first) && !(first == '\\' && self == Text::Inputs && after.starts_with(r"\ ")) {
             return true;
         }
         match self {
@@ -2815,7 +2818,7 @@ impl Unit<'_> {
             return exit.code.unwrap_or(1);
         }
         let ms = clock.elapsed().as_millis() as u64;
-        if self.paths.workspace.is_some() {
+        if self.paths.remapped().next().is_some() {
             let path = self.inv.out_dir.join(format!("{}.d", self.inv.output_stem()));
             if let Ok(text) = fs::read_to_string(&path)
                 && self.paths.remapped().any(|(dir, _)| text.contains(dir))
@@ -5012,6 +5015,107 @@ mod tests {
         // A checkout whose own name is the placeholder's.
         let p = paths("/w/forge-workspace", "/w/forge-workspace");
         assert_eq!(p.unmap_depinfo("/w/forge-workspace/t/x: /forge-workspace/a.rs\n"), "/w/forge-workspace/t/x: /w/forge-workspace/a.rs\n");
+    }
+
+    #[test]
+    fn build_out_is_unmapped_without_workspace() {
+        let p = Paths {
+            target_dir: "/t".into(),
+            out_dir: "/t/release/deps".into(),
+            build_out: Some(("/t d/build/x/out".into(), "/forge-out-dir/x".into())),
+            workspace: None,
+        };
+        assert_eq!(p.unmap("--> /forge-out-dir/x/g.rs:1:2 /forge-out-dir/xy/g.rs"), "--> /t d/build/x/out/g.rs:1:2 /forge-out-dir/xy/g.rs");
+        assert_eq!(
+            p.unmap_depinfo("x: /forge-out-dir/x/g.rs\n\n/forge-out-dir/x/g.rs:\n"),
+            "x: /t\\ d/build/x/out/g.rs\n\n/t\\ d/build/x/out/g.rs:\n"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_backslash_paths_are_unmapped_and_escaped() {
+        let p = Paths {
+            target_dir: r"C:\work\repo\target".into(),
+            out_dir: r"C:\work\repo\target\release\deps".into(),
+            build_out: Some((r"C:\t d\build\x\out".into(), "/forge-out-dir/x".into())),
+            workspace: Some(Workspace {
+                real: r"C:\work\repo".into(),
+                spelled: r"C:\work\repo".into(),
+                manifest_dir: r"C:\work\repo".into(),
+            }),
+        };
+        assert_eq!(p.unmap(r"--> /forge-workspace\sub\mod.rs:1:2"), r"--> C:\work\repo\sub\mod.rs:1:2");
+        assert_eq!(p.unmap(r"--> /forge-out-dir/x\gen.rs:1:2"), r"--> C:\t d\build\x\out\gen.rs:1:2");
+        assert_eq!(
+            p.unmap(r#"{"file_name":"/forge-workspace\\sub\\mod.rs","rendered":" --> /forge-workspace\\sub\\mod.rs:1:1"}"#),
+            r#"{"file_name":"C:\\work\\repo\\sub\\mod.rs","rendered":" --> C:\\work\\repo\\sub\\mod.rs:1:1"}"#
+        );
+        assert_eq!(
+            p.unmap(r#"{"file_name":"/forge-out-dir/x\\gen.rs"}"#),
+            r#"{"file_name":"C:\\t d\\build\\x\\out\\gen.rs"}"#
+        );
+        assert_eq!(
+            p.unmap_depinfo("x: /forge-workspace\\a.rs /forge-out-dir/x\\gen.rs\n\n/forge-workspace\\a.rs:\n/forge-out-dir/x\\gen.rs:\n"),
+            "x: C:\\work\\repo\\a.rs C:\\t\\ d\\build\\x\\out\\gen.rs\n\nC:\\work\\repo\\a.rs:\nC:\\t\\ d\\build\\x\\out\\gen.rs:\n"
+        );
+        assert_eq!(replace_path(r"C:\proj\ 2\a.rs", r"C:\proj", "X", Text::Inputs), r"C:\proj\ 2\a.rs");
+    }
+
+    #[test]
+    fn unit_compile_unmaps_build_out_depinfo_without_workspace() {
+        let mut f = Fixture::new("compile-build-out-unmap");
+        let build_out = f.dir.join("build-out");
+        fs::create_dir_all(&build_out).unwrap();
+        let generated = build_out.join("gen.rs");
+        fs::write(&generated, "pub fn gen() {}\n").unwrap();
+        f.paths.workspace = None;
+        f.paths.build_out = Some((build_out.to_str().unwrap().into(), "/forge-out-dir/foo".into()));
+        let cmd = f.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
+        let store = Store::new(&f.ctx.store_root);
+        let k1 = "a".repeat(64);
+        let unit = Unit {
+            llvm_only_marker: None,
+            uses_forge: false,
+            ctx: &f.ctx,
+            inv: &inv,
+            paths: &f.paths,
+            store: &store,
+            k1: k1.clone(),
+            complete: true,
+            sdkroot: None,
+            clippy: false,
+        };
+        #[cfg(unix)]
+        let (compiler, args) = {
+            let out = inv.out_dir.display();
+            (
+                vec!["/bin/sh".into()],
+                vec![
+                    "-c".into(),
+                    format!("printf 'ok' > \"{out}/libfoo-abc.rlib\"; printf 'libfoo-abc.rlib: /forge-out-dir/foo/gen.rs\\n\\n/forge-out-dir/foo/gen.rs:\\n' > \"{out}/foo-abc.d\""),
+                ],
+            )
+        };
+        #[cfg(windows)]
+        let (compiler, args) = {
+            let out = inv.out_dir.to_string_lossy().replace('/', "\\");
+            let rustc = f.dir.join("rustc.cmd");
+            let script = format!(
+                "@echo off\r\necho ok>\"{out}\\libfoo-abc.rlib\"\r\n(\r\necho libfoo-abc.rlib: /forge-out-dir/foo/gen.rs\r\necho.\r\necho /forge-out-dir/foo/gen.rs:\r\n)>\"{out}\\foo-abc.d\"\r\n"
+            );
+            fs::write(&rustc, script).unwrap();
+            (vec![rustc.to_str().unwrap().into()], Vec::<String>::new())
+        };
+        assert_eq!(unit.compile(&compiler, &args, &[], None), 0);
+        let dep = fs::read_to_string(inv.out_dir.join("foo-abc.d")).unwrap();
+        assert!(!dep.contains("/forge-out-dir/foo"), "{dep}");
+        assert!(dep.contains(&format!("{}/gen.rs", build_out.display())), "{dep}");
+        let (_, m) = store.manifests(&k1).next().unwrap();
+        let cached = String::from_utf8(store.read_replay(&m.depinfo.unwrap().1).unwrap()).unwrap();
+        assert!(!cached.contains("/forge-out-dir/foo"), "{cached}");
+        assert!(cached.contains("$FORGE{BUILD_OUT}/gen.rs"), "{cached}");
     }
 
     #[test]
