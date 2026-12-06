@@ -162,6 +162,40 @@ fn normal_successors(f: &Function, b: Block) -> SmallVec<[Block; 2]> {
     }
 }
 
+/// The values that an instruction reads, other than by passing them to
+/// block parameters that nothing reads (splitting an unwind edge passes a
+/// pad's exception to the block it jumps to, whether or not that block
+/// uses it).
+fn read_values(f: &Function) -> rustc_hash::FxHashSet<Value> {
+    let mut used = rustc_hash::FxHashSet::default();
+    let mut passed: FxHashMap<Value, Vec<Value>> = FxHashMap::default();
+    let mut work = Vec::new();
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            let mut args: Vec<Value> = Vec::new();
+            f.for_each_arg(i, |a| args.push(f.resolve(a)));
+            f.for_each_dest(i, |d| {
+                for (&p, &a) in f.block_params(d.block).iter().zip(f.list(d.args)) {
+                    let a = f.resolve(a);
+                    passed.entry(p).or_default().push(a);
+                    if let Some(k) = args.iter().position(|&x| x == a) {
+                        args.swap_remove(k);
+                    }
+                }
+            });
+            work.extend(args);
+        }
+    }
+    while let Some(v) = work.pop() {
+        if used.insert(v)
+            && let Some(args) = passed.get(&v)
+        {
+            work.extend(args.iter().copied());
+        }
+    }
+    used
+}
+
 /// Is the `landingpad` of pad `b` among the `used` values?
 fn exception_used(f: &Function, b: Block, used: &rustc_hash::FxHashSet<Value>) -> bool {
     f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::LandingPad) && used.contains(&f.first_result(i)))
@@ -185,14 +219,9 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
             return Err(format!("{b}: unwind edge is not split (forge_ir::unwind::split_unwind_edges)"));
         }
     }
-    let mut used = rustc_hash::FxHashSet::default();
+    let used = read_values(f);
     let mut catch_pad = FxHashMap::default();
     for &b in &f.layout {
-        for &i in f.block_insts(b) {
-            f.for_each_arg(i, |a| {
-                used.insert(f.resolve(a));
-            });
-        }
         if let Some((_, _, pad, catch)) = invoke(f, b) {
             catch_pad.insert(pad, (catch, b));
         }

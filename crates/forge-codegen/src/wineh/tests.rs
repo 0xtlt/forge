@@ -410,3 +410,32 @@ fn same_behavior(m: &Module, name: &str, f: &Function, args: &[i64]) -> Vec<Stri
     assert_eq!(run(&changed), before);
     before
 }
+
+#[test]
+fn an_exception_passed_to_a_block_that_ignores_it_is_unused() {
+    // Splitting unwind edges passes each pad's exception to the block the
+    // pads share: the handler takes the exception only if that block reads it.
+    let body = |read: &str| {
+        format!(
+            "func @f(i64) -> i64 export {{
+block0(a: i64):
+  call @side(a)
+  invoke block1, catch block2
+block1:
+  return a
+block2: cold
+  e = landingpad
+  jump block3(e)
+block3(e1: i64): cold
+  {read}
+  return a
+}}"
+        )
+    };
+    for (read, rust) in [("call @drop(a)", false), ("call @catch_fn(a, e1)", true)] {
+        let m = module(&body(read));
+        let f = func(&m, "f");
+        let eh = analyze(f, &m.decls).unwrap().unwrap();
+        assert_eq!(eh.pad(block(f, 2)).unwrap().kind, PadKind::Catch { rust }, "{read}");
+    }
+}
