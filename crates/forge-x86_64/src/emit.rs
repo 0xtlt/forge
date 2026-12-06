@@ -735,6 +735,7 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
             _ => return None,
         }),
         MInst::AluImm { op: AluOp::And, sz: Sz::L | Sz::Q, rd, imm, .. } if imm >= 0 => (rd, 32 - imm.leading_zeros()),
+        MInst::XmmToGpr { sz: Sz::W, rd, .. } => (rd, 16),
         MInst::Alu { sz: Sz::L, rd, .. } | MInst::AluImm { sz: Sz::L, rd, .. } | MInst::AluMem { sz: Sz::L, rd, .. }
         | MInst::ImulMemImm { sz: Sz::L, rd, .. } | MInst::Un { sz: Sz::L, rd, .. } | MInst::Lea { sz: Sz::L, rd, .. } | MInst::Ext { to: Sz::L, rd, .. }
         | MInst::XmmToGpr { sz: Sz::L, rd, .. } | MInst::CvtFToSi { isz: Sz::L, rd, .. } | MInst::VMovmsk { rd, .. } => (rd, 32),
@@ -2016,6 +2017,11 @@ impl Emitter<'_> {
             LoadOp::S16Q => enc::rm(c, 0, true, 0x0FBF, d, m, false),
             LoadOp::S32Q => enc::rm(c, 0, true, 0x63, d, m, false),
             LoadOp::Q64 => enc::rm(c, 0, true, 0x8B, d, m, false),
+            LoadOp::F16 => {
+                let at = enc::rm(c, 0, false, 0x0FB7, R11H, m, false);
+                enc::rr(c, 0x66, false, 0x0F6E, d, R11H, 0);
+                at
+            }
             LoadOp::F32 => enc::rm(c, 0xF3, false, 0x0F10, d, m, false),
             LoadOp::F64 => enc::rm(c, 0xF2, false, 0x0F10, d, m, false),
             LoadOp::V128 => enc::rm(c, 0, false, 0x0F10, d, m, false),
@@ -2084,6 +2090,21 @@ impl Emitter<'_> {
         let d = self.code.len() - j;
         debug_assert!(d < 128);
         self.code[j - 1] = d as u8;
+    }
+    fn jcc32(&mut self, cc: Cc) -> usize {
+        self.b(0x0F);
+        self.b(0x80 + cc.enc());
+        enc::imm32(self.code, 0);
+        self.code.len()
+    }
+    fn jmp32(&mut self) -> usize {
+        self.b(0xE9);
+        enc::imm32(self.code, 0);
+        self.code.len()
+    }
+    fn bind32(&mut self, j: usize) {
+        let d = (self.code.len() - j) as i32;
+        self.code[j - 4..j].copy_from_slice(&d.to_le_bytes());
     }
     /// Short backward jump to `target`.
     fn jcc8_back(&mut self, cc: Cc, target: usize) {
@@ -2472,12 +2493,12 @@ impl Emitter<'_> {
                 if is_xmm(p) {
                     self.fconst(sz, hw(p), bits);
                 } else {
-                    self.mov_ri(hw(p), bits);
+                    self.mov_ri(hw(p), if sz == FSz::H { bits & 0xffff } else { bits });
                 }
             }
-            (MInst::FConst { bits, .. }, Loc::Stack(s)) => {
+            (MInst::FConst { sz, bits, .. }, Loc::Stack(s)) => {
                 let m = self.spill(s);
-                self.store_imm64(m, bits);
+                self.store_imm64(m, if sz == FSz::H { bits & 0xffff } else { bits });
             }
             (MInst::VConst { bits, .. }, Loc::Reg(p)) => self.vconst(hw(p), bits),
             (MInst::VConst { bits, .. }, Loc::Stack(s)) if self.xscratch_busy => {
@@ -2516,11 +2537,19 @@ impl Emitter<'_> {
     }
 
     fn fconst(&mut self, sz: FSz, rd: u8, bits: u64) {
+        let bits = match sz {
+            FSz::H => bits & 0xffff,
+            FSz::S => bits & 0xffff_ffff,
+            FSz::D => bits,
+        };
         if bits == 0 {
             self.sse(sse::XORPS, rd, rd);
         } else {
-            let op = if sz == FSz::S { sse::MOVSS } else { sse::MOVSD };
-            self.sse_pool(op, rd, bits as u128, if sz == FSz::S { 4 } else { 8 });
+            let (op, size) = match sz {
+                FSz::H | FSz::S => (sse::MOVSS, 4),
+                FSz::D => (sse::MOVSD, 8),
+            };
+            self.sse_pool(op, rd, bits as u128, size);
         }
     }
     fn vconst(&mut self, rd: u8, bits: [u64; 2]) {
@@ -2568,7 +2597,11 @@ impl Emitter<'_> {
     /// xmm15 = sign mask (`abs`: its complement) of every lane.
     fn sign_mask(&mut self, sz: FSz, abs: bool) {
         self.sse(sse::PCMPEQD, self.frame.xscratch, self.frame.xscratch);
-        let (op, n) = if sz == FSz::D { (sse::PSHIFTQ, 63) } else { (sse::PSHIFTD, 31) };
+        let (op, n) = match sz {
+            FSz::H => (sse::PSHIFTW, 15),
+            FSz::S => (sse::PSHIFTD, 31),
+            FSz::D => (sse::PSHIFTQ, 63),
+        };
         let (ext, amt) = if abs { (2, 1) } else { (6, n) };
         enc::rr(self.code, op.pfx(), false, op.opc(), ext, self.frame.xscratch, 0);
         self.b(amt);
@@ -2877,6 +2910,10 @@ impl Emitter<'_> {
                     StoreOp::W16 => self.store(Sz::W, s, m),
                     StoreOp::L32 => self.store(Sz::L, s, m),
                     StoreOp::Q64 => self.store(Sz::Q, s, m),
+                    StoreOp::F16 => {
+                        enc::rr(self.code, 0x66, false, 0x0F7E, s, R11H, 0);
+                        self.store(Sz::W, R11H, m);
+                    }
                     StoreOp::F32 => self.sse_m(sse::MOVSS_ST, s, m),
                     StoreOp::F64 => self.sse_m(sse::MOVSD_ST, s, m),
                     StoreOp::V128 => self.sse_m(sse::MOVUPS_ST, s, m),
@@ -3067,6 +3104,7 @@ impl Emitter<'_> {
             MInst::FMinMax { max, sz, rd, rn, rm } => {
                 let (d, a, b) = (h(rd), h(rn), h(rm));
                 let (cmp, op, sub) = match (sz, max) {
+                    (FSz::H, _) => unreachable!("f16 minmax is promoted to f32"),
                     (FSz::S, false) => (sse::UCOMISS, sse::MINSS, sse::SUBSS),
                     (FSz::S, true) => (sse::UCOMISS, sse::MAXSS, sse::SUBSS),
                     (FSz::D, false) => (sse::UCOMISD, sse::MINSD, sse::SUBSD),
@@ -3098,6 +3136,7 @@ impl Emitter<'_> {
                 self.sign_mask(sz, false);
                 self.sse(sse::ANDPS, self.frame.xscratch, n);
                 let (c, add, round) = match sz {
+                    FSz::H => unreachable!("f16 round is promoted to f32"),
                     FSz::S => (0x3EFF_FFFFu64, sse::ADDSS, sse::ROUNDSS),
                     FSz::D => (0x3FDF_FFFF_FFFF_FFFFu64, sse::ADDSD, sse::ROUNDSD),
                 };
@@ -3134,8 +3173,23 @@ impl Emitter<'_> {
             }
             MInst::FToInt { signed, isz, fsz, rd, rn } => self.f_to_int(signed, isz, fsz, h(rd), h(rn)),
             MInst::CvtFToSi { truncate, isz, fsz, rd, rn } => self.cvtf2si(truncate, isz, fsz, h(rd), h(rn)),
-            MInst::GprToXmm { sz, rd, rn } => enc::rr(self.code, 0x66, sz == Sz::Q, 0x0F6E, h(rd), h(rn), 0),
-            MInst::XmmToGpr { sz, rd, rn } => enc::rr(self.code, 0x66, sz == Sz::Q, 0x0F7E, h(rn), h(rd), 0),
+            MInst::GprToXmm { sz, rd, rn } => {
+                if sz == Sz::W {
+                    enc::rr(self.code, 0, false, 0x0FB7, R11H, h(rn), 0);
+                    enc::rr(self.code, 0x66, false, 0x0F6E, h(rd), R11H, 0);
+                } else {
+                    enc::rr(self.code, 0x66, sz == Sz::Q, 0x0F6E, h(rd), h(rn), 0);
+                }
+            }
+            MInst::XmmToGpr { sz, rd, rn } => {
+                if sz == Sz::W {
+                    enc::rr(self.code, 0x66, false, 0x0F7E, h(rn), h(rd), 0);
+                    enc::rr(self.code, 0, false, 0x0FB7, h(rd), h(rd), 0);
+                } else {
+                    enc::rr(self.code, 0x66, sz == Sz::Q, 0x0F7E, h(rn), h(rd), 0);
+                }
+            }
+            MInst::F16Cvt { kind, rd, rn } => self.f16_cvt(kind, h(rd), h(rn)),
 
             MInst::LockCmpxchg { sz, mem, rnew } => {
                 let m = self.amode(mem);
@@ -3605,6 +3659,226 @@ impl Emitter<'_> {
             self.bind8(done);
             self.bind8(done2);
             self.bind8(done3);
+        }
+    }
+
+    /// Software IEEE-754 scalar binary16 conversions (`HToS`, `SToH`, `DToH`).
+    /// Uses only baseline x86-64 SSE2 + GPRs (`RAX`, `RCX`, `RDX`, `R11`).
+    fn f16_cvt(&mut self, kind: F16CvtKind, d: u8, n: u8) {
+        const RAXH: u8 = hw(RAX);
+        const RCXH: u8 = hw(RCX);
+        const RDXH: u8 = hw(RDX);
+        match kind {
+            F16CvtKind::HToS => {
+                // eax = low 32 bits of rn
+                enc::rr(self.code, 0x66, false, 0x0F7E, n, RAXH, 0);
+                // edx = (eax & 0x8000) << 16  (f32 sign bit)
+                self.mov_rr(Sz::L, RDXH, RAXH);
+                self.grp1_ri(4, Sz::L, RDXH, 0x8000);
+                self.shift_imm(ShOp::Shl, Sz::L, RDXH, 16);
+                // eax = eax & 0x7fff  (exp + mant)
+                self.grp1_ri(4, Sz::L, RAXH, 0x7fff);
+                // cmp eax, 0x7c00; jae inf_or_nan
+                self.grp1_ri(7, Sz::L, RAXH, 0x7c00);
+                let inf_or_nan = self.jcc32(Cc::Ae);
+                // cmp eax, 0x0400; jb sub_or_zero
+                self.grp1_ri(7, Sz::L, RAXH, 0x0400);
+                let sub_or_zero = self.jcc32(Cc::B);
+                // Normal: (eax << 13) + 0x3800_0000
+                self.shift_imm(ShOp::Shl, Sz::L, RAXH, 13);
+                self.grp1_ri(0, Sz::L, RAXH, 0x3800_0000u32 as i32);
+                let done1 = self.jmp32();
+                // Subnormal or zero
+                self.bind32(sub_or_zero);
+                self.test_rr(Sz::L, RAXH, RAXH);
+                let done2 = self.jcc32(Cc::E);
+                // bsr ecx, eax (0..=9)
+                enc::rr(self.code, 0, false, 0x0FBD, RCXH, RAXH, 0);
+                // r11d = (ecx + 103) << 23
+                self.mov_rr(Sz::L, R11H, RCXH);
+                self.grp1_ri(0, Sz::L, R11H, 103);
+                self.shift_imm(ShOp::Shl, Sz::L, R11H, 23);
+                // ecx = 23 - ecx (14..=23)
+                enc::rr(self.code, 0, false, 0xF7, 3, RCXH, 0);
+                self.grp1_ri(0, Sz::L, RCXH, 23);
+                // eax = ((eax << cl) & 0x007f_ffff) | r11d
+                self.shift_cl(ShOp::Shl, Sz::L, RAXH);
+                self.grp1_ri(4, Sz::L, RAXH, 0x007f_ffff);
+                self.grp1_rr(1, Sz::L, RAXH, R11H);
+                let done3 = self.jmp32();
+                // Inf or NaN: ((eax & 0x03ff) << 13) | 0x7f80_0000
+                self.bind32(inf_or_nan);
+                self.grp1_ri(4, Sz::L, RAXH, 0x03ff);
+                self.shift_imm(ShOp::Shl, Sz::L, RAXH, 13);
+                self.grp1_ri(1, Sz::L, RAXH, 0x7f80_0000u32 as i32);
+                // Done: eax |= edx; movd d, eax
+                self.bind32(done1);
+                self.bind32(done2);
+                self.bind32(done3);
+                self.grp1_rr(1, Sz::L, RAXH, RDXH);
+                enc::rr(self.code, 0x66, false, 0x0F6E, d, RAXH, 0);
+            }
+            F16CvtKind::SToH => {
+                // eax = f32 bits
+                enc::rr(self.code, 0x66, false, 0x0F7E, n, RAXH, 0);
+                // edx = (eax >> 16) & 0x8000  (f16 sign bit)
+                self.mov_rr(Sz::L, RDXH, RAXH);
+                self.shift_imm(ShOp::Shr, Sz::L, RDXH, 16);
+                self.grp1_ri(4, Sz::L, RDXH, 0x8000);
+                // eax = abs = eax & 0x7fff_ffff
+                self.grp1_ri(4, Sz::L, RAXH, 0x7fff_ffff);
+                // ecx = exp = eax >> 23
+                self.mov_rr(Sz::L, RCXH, RAXH);
+                self.shift_imm(ShOp::Shr, Sz::L, RCXH, 23);
+                // cmp ecx, 0xff; je inf_or_nan
+                self.grp1_ri(7, Sz::L, RCXH, 0xff);
+                let inf_or_nan = self.jcc32(Cc::E);
+                // cmp ecx, 0x8f; jae overflow  (|x| >= 65536.0)
+                self.grp1_ri(7, Sz::L, RCXH, 0x8f);
+                let overflow = self.jcc32(Cc::Ae);
+                // cmp ecx, 0x71; jb sub_or_zero  (|x| < 2^-14)
+                self.grp1_ri(7, Sz::L, RCXH, 0x71);
+                let sub_or_zero = self.jcc32(Cc::B);
+                // Normal: ((eax - 0x3800_0000) + ((eax >> 13) & 1) + 0x0fff) >> 13
+                self.grp1_ri(5, Sz::L, RAXH, 0x3800_0000u32 as i32);
+                self.mov_rr(Sz::L, R11H, RAXH);
+                self.shift_imm(ShOp::Shr, Sz::L, R11H, 13);
+                self.grp1_ri(4, Sz::L, R11H, 1);
+                self.grp1_rr(0, Sz::L, RAXH, R11H);
+                self.grp1_ri(0, Sz::L, RAXH, 0x0fff);
+                self.shift_imm(ShOp::Shr, Sz::L, RAXH, 13);
+                let done1 = self.jmp32();
+                // Subnormal or underflow
+                self.bind32(sub_or_zero);
+                // cmp ecx, 0x66; jb underflow  (|x| < 2^-25)
+                self.grp1_ri(7, Sz::L, RCXH, 0x66);
+                let underflow = self.jcc32(Cc::B);
+                // shift = 126 - exp (14..=24) in ecx
+                enc::rr(self.code, 0, false, 0xF7, 3, RCXH, 0);
+                self.grp1_ri(0, Sz::L, RCXH, 126);
+                // mant = (eax & 0x007f_ffff) | 0x0080_0000
+                self.grp1_ri(4, Sz::L, RAXH, 0x007f_ffff);
+                self.grp1_ri(1, Sz::L, RAXH, 0x0080_0000);
+                // q_lsb = (mant >> cl) & 1
+                self.mov_rr(Sz::L, R11H, RAXH);
+                self.shift_cl(ShOp::Shr, Sz::L, R11H);
+                self.grp1_ri(4, Sz::L, R11H, 1);
+                self.grp1_rr(0, Sz::L, RAXH, R11H);
+                // half_minus_1 = ((1u32 << cl) >> 1) - 1
+                self.mov_ri(R11H, 1);
+                self.shift_cl(ShOp::Shl, Sz::L, R11H);
+                self.shift_imm(ShOp::Shr, Sz::L, R11H, 1);
+                self.grp1_ri(5, Sz::L, R11H, 1);
+                self.grp1_rr(0, Sz::L, RAXH, R11H);
+                self.shift_cl(ShOp::Shr, Sz::L, RAXH);
+                let done2 = self.jmp32();
+                // Underflow -> 0
+                self.bind32(underflow);
+                self.grp1_rr(6, Sz::L, RAXH, RAXH);
+                let done3 = self.jmp32();
+                // Inf or NaN
+                self.bind32(inf_or_nan);
+                self.shift_imm(ShOp::Shl, Sz::L, RAXH, 9);
+                let is_inf = self.jcc32(Cc::E);
+                // NaN: quiet + top 9 payload bits
+                self.shift_imm(ShOp::Shr, Sz::L, RAXH, 22);
+                self.grp1_ri(1, Sz::L, RAXH, 0x7e00);
+                let done4 = self.jmp32();
+                // Overflow / Inf -> 0x7c00
+                self.bind32(overflow);
+                self.bind32(is_inf);
+                self.mov_ri(RAXH, 0x7c00);
+                // Done
+                self.bind32(done1);
+                self.bind32(done2);
+                self.bind32(done3);
+                self.bind32(done4);
+                self.grp1_rr(1, Sz::L, RAXH, RDXH);
+                enc::rr(self.code, 0x66, false, 0x0F6E, d, RAXH, 0);
+            }
+            F16CvtKind::DToH => {
+                // rax = f64 bits
+                enc::rr(self.code, 0x66, true, 0x0F7E, n, RAXH, 0);
+                // edx = ((rax >> 48) & 0x8000)  (f16 sign bit)
+                self.mov_rr(Sz::Q, RDXH, RAXH);
+                self.shift_imm(ShOp::Shr, Sz::Q, RDXH, 48);
+                self.grp1_ri(4, Sz::L, RDXH, 0x8000);
+                // rax = abs = rax & 0x7fff_ffff_ffff_ffff
+                self.mov_ri(R11H, 0x7fff_ffff_ffff_ffff);
+                self.grp1_rr(4, Sz::Q, RAXH, R11H);
+                // rcx = exp = rax >> 52 (0..=2047)
+                self.mov_rr(Sz::Q, RCXH, RAXH);
+                self.shift_imm(ShOp::Shr, Sz::Q, RCXH, 52);
+                // cmp ecx, 0x7ff; je inf_or_nan
+                self.grp1_ri(7, Sz::L, RCXH, 0x7ff);
+                let inf_or_nan = self.jcc32(Cc::E);
+                // cmp ecx, 0x40f; jae overflow  (|x| >= 65536.0)
+                self.grp1_ri(7, Sz::L, RCXH, 0x40f);
+                let overflow = self.jcc32(Cc::Ae);
+                // cmp ecx, 0x3f1; jb sub_or_zero  (|x| < 2^-14)
+                self.grp1_ri(7, Sz::L, RCXH, 0x3f1);
+                let sub_or_zero = self.jcc32(Cc::B);
+                // Normal: ((rax - 0x3f00_0000_0000_0000) + ((rax >> 42) & 1) + 0x0000_01ff_ffff_ffff) >> 42
+                self.mov_ri(R11H, 0x3f00_0000_0000_0000);
+                self.grp1_rr(5, Sz::Q, RAXH, R11H);
+                self.mov_rr(Sz::Q, R11H, RAXH);
+                self.shift_imm(ShOp::Shr, Sz::Q, R11H, 42);
+                self.grp1_ri(4, Sz::L, R11H, 1);
+                self.grp1_rr(0, Sz::Q, RAXH, R11H);
+                self.mov_ri(R11H, 0x0000_01ff_ffff_ffff);
+                self.grp1_rr(0, Sz::Q, RAXH, R11H);
+                self.shift_imm(ShOp::Shr, Sz::Q, RAXH, 42);
+                let done1 = self.jmp32();
+                // Subnormal or underflow
+                self.bind32(sub_or_zero);
+                // cmp ecx, 0x3e6; jb underflow  (|x| < 2^-25)
+                self.grp1_ri(7, Sz::L, RCXH, 0x3e6);
+                let underflow = self.jcc32(Cc::B);
+                // shift = 1051 - exp (43..=53) in ecx
+                enc::rr(self.code, 0, false, 0xF7, 3, RCXH, 0);
+                self.grp1_ri(0, Sz::L, RCXH, 1051);
+                // mant = (rax & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000
+                self.mov_ri(R11H, 0x000f_ffff_ffff_ffff);
+                self.grp1_rr(4, Sz::Q, RAXH, R11H);
+                self.mov_ri(R11H, 0x0010_0000_0000_0000);
+                self.grp1_rr(1, Sz::Q, RAXH, R11H);
+                // q_lsb = (mant >> cl) & 1
+                self.mov_rr(Sz::Q, R11H, RAXH);
+                self.shift_cl(ShOp::Shr, Sz::Q, R11H);
+                self.grp1_ri(4, Sz::L, R11H, 1);
+                self.grp1_rr(0, Sz::Q, RAXH, R11H);
+                // half_minus_1 = ((1u64 << cl) >> 1) - 1
+                self.mov_ri(R11H, 1);
+                self.shift_cl(ShOp::Shl, Sz::Q, R11H);
+                self.shift_imm(ShOp::Shr, Sz::Q, R11H, 1);
+                self.grp1_ri(5, Sz::Q, R11H, 1);
+                self.grp1_rr(0, Sz::Q, RAXH, R11H);
+                self.shift_cl(ShOp::Shr, Sz::Q, RAXH);
+                let done2 = self.jmp32();
+                // Underflow -> 0
+                self.bind32(underflow);
+                self.grp1_rr(6, Sz::L, RAXH, RAXH);
+                let done3 = self.jmp32();
+                // Inf or NaN
+                self.bind32(inf_or_nan);
+                self.shift_imm(ShOp::Shl, Sz::Q, RAXH, 12);
+                let is_inf = self.jcc32(Cc::E);
+                // NaN: quiet + top 9 payload bits
+                self.shift_imm(ShOp::Shr, Sz::Q, RAXH, 54);
+                self.grp1_ri(1, Sz::L, RAXH, 0x7e00);
+                let done4 = self.jmp32();
+                // Overflow / Inf -> 0x7c00
+                self.bind32(overflow);
+                self.bind32(is_inf);
+                self.mov_ri(RAXH, 0x7c00);
+                // Done
+                self.bind32(done1);
+                self.bind32(done2);
+                self.bind32(done3);
+                self.bind32(done4);
+                self.grp1_rr(1, Sz::L, RAXH, RDXH);
+                enc::rr(self.code, 0x66, false, 0x0F6E, d, RAXH, 0);
+            }
         }
     }
 

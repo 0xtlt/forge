@@ -991,7 +991,19 @@ fn codegen_float_intrinsic<'tcx>(
         "pow" | "powf" => libcall(fx, "powf", "pow", 2),
         "fma" | "fmuladd" if ty == Type::F16 => {
             let vals: Vec<Value> = args[..3].iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
-            fx.lib_call("__forge_a64_fma16", &[ty; 3], &[ty], &vals)[0]
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+                fx.lib_call("__forge_a64_fma16", &[ty; 3], &[ty], &vals)[0]
+            } else {
+                // In binary64 (53-bit significand), a*b of two binary16 inputs (22 bits)
+                // is exact, and (a*b) + c followed by single-rounded demotion to binary16
+                // has no double rounding for any finite, zero, inf, or NaN f16 triple.
+                let a = fx.bcx.unary(UnaryOp::FPromote, Type::F64, vals[0]);
+                let b = fx.bcx.unary(UnaryOp::FPromote, Type::F64, vals[1]);
+                let c = fx.bcx.unary(UnaryOp::FPromote, Type::F64, vals[2]);
+                let prod = fx.bcx.binary(BinaryOp::Fmul, a, b);
+                let sum = fx.bcx.binary(BinaryOp::Fadd, prod, c);
+                fx.bcx.unary(UnaryOp::FDemote, Type::F16, sum)
+            }
         }
         "fma" | "fmuladd" if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 => {
             let vals: Vec<Value> = args[..3].iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();

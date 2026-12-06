@@ -178,7 +178,11 @@ fn nat_sz(ty: Type) -> Sz {
     Sz::from_bits(ty.bits())
 }
 fn fsz(ty: Type) -> FSz {
-    if ty == Type::F32 { FSz::S } else { FSz::D }
+    match ty {
+        Type::F16 => FSz::H,
+        Type::F32 => FSz::S,
+        _ => FSz::D,
+    }
 }
 
 fn int_cc(cc: IntCC) -> Cc {
@@ -199,7 +203,7 @@ fn int_cc(cc: IntCC) -> Cc {
 /// Register class of a value of type `ty`.
 fn class_of(ty: Type) -> RegClass {
     match ty {
-        Type::F32 | Type::F64 => RegClass::Float,
+        Type::F16 | Type::F32 | Type::F64 => RegClass::Float,
         Type::V128 => RegClass::Vector,
         _ => RegClass::Int,
     }
@@ -224,11 +228,11 @@ pub(crate) fn load_op(ty: Type) -> LoadOp {
         Type::I16 => LoadOp::U16,
         Type::I32 => LoadOp::U32,
         Type::I64 => LoadOp::Q64,
+        Type::F16 => LoadOp::F16,
         Type::F32 => LoadOp::F32,
         Type::F64 => LoadOp::F64,
         Type::V128 => LoadOp::V128,
         Type::I128 => unreachable!(),
-        Type::F16 => unreachable!("scalar f16 is not implemented on x86_64"),
     }
 }
 
@@ -238,11 +242,11 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
         Type::I16 => StoreOp::W16,
         Type::I32 => StoreOp::L32,
         Type::I64 => StoreOp::Q64,
+        Type::F16 => StoreOp::F16,
         Type::F32 => StoreOp::F32,
         Type::F64 => StoreOp::F64,
         Type::V128 => StoreOp::V128,
         Type::I128 => unreachable!(),
-        Type::F16 => unreachable!("scalar f16 is not implemented on x86_64"),
     }
 }
 
@@ -601,6 +605,12 @@ impl<'a> Lower<'a> {
     #[inline]
     fn new_vec(&mut self) -> Reg {
         self.new_vreg(RegClass::Vector)
+    }
+
+    pub(super) fn promote_f16(&mut self, rn: Reg) -> Reg {
+        let rd = self.new_float();
+        self.emit(MInst::F16Cvt { kind: F16CvtKind::HToS, rd, rn });
+        rd
     }
 
     /// A scratch stack slot of the lowering; returns its slot number.
@@ -1577,9 +1587,16 @@ impl<'a> Lower<'a> {
 
     /// `ucomis` for `a cc b`; returns the condition.
     fn emit_fcmp(&mut self, cc: FloatCC, a: Value, b: Value) -> Cc {
-        let sz = fsz(self.ty(a));
-        let ra = self.reg(a);
-        let rb = self.reg(b);
+        let ty = self.ty(a);
+        let mut ra = self.reg(a);
+        let mut rb = self.reg(b);
+        let sz = if ty == Type::F16 {
+            ra = self.promote_f16(ra);
+            rb = self.promote_f16(rb);
+            FSz::S
+        } else {
+            fsz(ty)
+        };
         let (rn, rm, c) = match cc {
             FloatCC::Eq => (ra, rb, Cc::FEq),
             FloatCC::Ne => (ra, rb, Cc::FNe),

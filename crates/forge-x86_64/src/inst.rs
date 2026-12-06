@@ -54,8 +54,20 @@ impl Sz {
 /// Scalar float size.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum FSz {
+    H,
     S,
     D,
+}
+
+/// Software IEEE-754 scalar binary16 conversion.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum F16CvtKind {
+    /// `f16 -> f32` (exact for all binary16 bit patterns).
+    HToS,
+    /// `f32 -> f16` (round-to-nearest-even).
+    SToH,
+    /// `f64 -> f16` (single-rounded round-to-nearest-even).
+    DToH,
 }
 
 /// Condition codes (hardware encoding), plus two compound float conditions.
@@ -178,6 +190,7 @@ pub enum LoadOp {
     S16Q,
     S32Q,
     Q64,
+    F16,
     F32,
     F64,
     V128,
@@ -187,7 +200,7 @@ impl LoadOp {
     pub fn bytes(self) -> u32 {
         match self {
             LoadOp::U8 | LoadOp::S8L | LoadOp::S8Q => 1,
-            LoadOp::U16 | LoadOp::S16L | LoadOp::S16Q => 2,
+            LoadOp::U16 | LoadOp::S16L | LoadOp::S16Q | LoadOp::F16 => 2,
             LoadOp::U32 | LoadOp::S32Q | LoadOp::F32 => 4,
             LoadOp::Q64 | LoadOp::F64 => 8,
             LoadOp::V128 => 16,
@@ -201,6 +214,7 @@ pub enum StoreOp {
     W16,
     L32,
     Q64,
+    F16,
     F32,
     F64,
     V128,
@@ -546,10 +560,12 @@ pub enum MInst {
     FToInt { signed: bool, isz: Sz, fsz: FSz, rd: Reg, rn: Reg },
     /// Native scalar float -> signed int (`cvt{,t}{ss,sd}2si`); `isz` L or Q.
     CvtFToSi { truncate: bool, isz: Sz, fsz: FSz, rd: Reg, rn: Reg },
-    /// movd/movq xmm <- gpr (`sz` L or Q); zeroes the rest of the register.
+    /// movd/movq xmm <- gpr (`sz` W, L, or Q); zeroes the rest of the register.
     GprToXmm { sz: Sz, rd: Reg, rn: Reg },
-    /// movd/movq gpr <- xmm
+    /// movd/movq gpr <- xmm (`sz` W, L, or Q).
     XmmToGpr { sz: Sz, rd: Reg, rn: Reg },
+    /// Software IEEE-754 scalar binary16 conversion (clobbers RAX, RCX, RDX).
+    F16Cvt { kind: F16CvtKind, rd: Reg, rn: Reg },
 
     // ---------------------------------------------------------- atomics
     /// `lock cmpxchg [mem], rnew`: rax = expected in, old value out.
@@ -670,7 +686,8 @@ impl MInst {
             | MInst::FToInt { rd, rn, .. }
             | MInst::CvtFToSi { rd, rn, .. }
             | MInst::GprToXmm { rd, rn, .. }
-            | MInst::XmmToGpr { rd, rn, .. } => {
+            | MInst::XmmToGpr { rd, rn, .. }
+            | MInst::F16Cvt { rd, rn, .. } => {
                 v(rd, Def);
                 v(rn, Use)
             }
@@ -851,6 +868,7 @@ impl MInst {
             MInst::Call { info, .. } | MInst::RawCall { info, .. } | MInst::Asm { info, .. } | MInst::CallInd { info, .. } | MInst::TlsAddr { info, .. } => {
                 Some(infos[*info as usize].clobbers)
             }
+            MInst::F16Cvt { .. } => Some(PRegSet::EMPTY.with(RAX).with(RCX).with(RDX)),
             _ => None,
         }
     }

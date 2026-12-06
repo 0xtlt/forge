@@ -392,7 +392,7 @@ pub(crate) fn scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Type {
     try_scalar_to_ir(tcx, s).unwrap_or_else(|| match s.primitive() {
         // Names the plugin: the wrapper then compiles the crate with LLVM.
         Primitive::Float(rustc_abi::Float::F16) => tcx.dcx().fatal(format!(
-            "rustc_codegen_forge: scalar f16 is only supported on AArch64 targets, not `{}`",
+            "rustc_codegen_forge: scalar f16 is only supported on AArch64 and x86_64 targets, not `{}`",
             tcx.sess.target.llvm_target
         )),
         other => tcx.dcx().fatal(format!("{other:?} is not supported by rustc_codegen_forge")),
@@ -415,7 +415,7 @@ pub(crate) fn try_scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Option<Type> {
             Integer::I128 => Type::I128,
         },
         Primitive::Float(f) => match f {
-            Float::F16 if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 => Type::F16,
+            Float::F16 if matches!(tcx.sess.target.arch, rustc_target::spec::Arch::AArch64 | rustc_target::spec::Arch::X86_64) => Type::F16,
             Float::F32 => Type::F32,
             Float::F64 => Type::F64,
             Float::F128 if crate::is_win64(&tcx.sess.target) => Type::V128,

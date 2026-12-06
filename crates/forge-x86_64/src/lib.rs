@@ -131,9 +131,6 @@ impl TargetIsa for X64Isa {
         func: &Function,
         ctx: &mut CodegenContext,
     ) -> Result<CompiledFunction, CodegenError> {
-        if func.values.iter().any(|v| v.ty == forge_ir::Type::F16) || func.sig.params.iter().chain(&func.sig.returns).any(|p| p.ty == forge_ir::Type::F16) {
-            return Err(CodegenError::Unsupported("scalar f16 lowering is not implemented on x86_64".into()));
-        }
         // Unwind edges in the form the lowering expects (already the case
         // for modules compiled through `forge::compile_module`).
         let split = forge_ir::unwind::needs_unwind_split(func).then(|| {
