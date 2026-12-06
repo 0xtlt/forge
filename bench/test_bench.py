@@ -2038,5 +2038,484 @@ class ShopifySuiteTests(unittest.TestCase):
             self.assertNotIn("+100.0%", md)
 
 
+class CraneliftAndBlazeComparisonTests(unittest.TestCase):
+    def _base_refs(self) -> dict:
+        return {
+            "baseline": {"label": "v0.1.4", "sha": "03e8413000"},
+            "head": {"label": "HEAD", "sha": "963d3f2000"},
+        }
+
+    def test_validate_compare_list_and_cli_args(self) -> None:
+        self.assertEqual(bench.validate_compare_list(""), [])
+        self.assertEqual(bench.validate_compare_list("   "), [])
+        self.assertEqual(bench.validate_compare_list("cranelift"), ["cranelift"])
+        self.assertEqual(bench.validate_compare_list("blaze"), ["blaze"])
+        self.assertEqual(bench.validate_compare_list("cranelift,blaze"), ["cranelift", "blaze"])
+        self.assertEqual(bench.validate_compare_list(" BLAZE , cranelift , blaze "), ["blaze", "cranelift"])
+
+        for bad in ("llvm", "gcc", "cranelift,gcc", "--compare"):
+            with self.assertRaises(ValueError):
+                bench.validate_compare_list(bad)
+
+        ap = bench.build_arg_parser()
+        default_args = ap.parse_args([])
+        self.assertEqual(default_args.compare, "")
+        self.assertEqual(default_args.blaze_bin, "")
+        parsed = ap.parse_args(["--compare", "cranelift,blaze", "--blaze-bin", "/opt/blaze/blaze"])
+        self.assertEqual(parsed.compare, "cranelift,blaze")
+        self.assertEqual(parsed.blaze_bin, "/opt/blaze/blaze")
+
+    def test_blaze_helpers_env_unsafe_script_and_seed_home(self) -> None:
+        diag = (
+            "\x1b[31merror[unsafe-blocked]\x1b[0m: proc-macro `serde_derive` v1.0.229\n"
+            "  fix (Run once): blaze build -o realworld.blaze --allow-unsafe-script=serde_derive "
+            "--allow-unsafe-script=quote --allow-unsafe-script=serde_derive\n"
+        )
+        self.assertEqual(
+            bench.extract_blaze_unsafe_script_flags(diag),
+            ["--allow-unsafe-script=serde_derive", "--allow-unsafe-script=quote"],
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            iso_home = root / "iso-home"
+            env = bench.blaze_subprocess_env({"PATH": "/usr/bin"}, iso_home)
+            self.assertEqual(env["HOME"], str(iso_home))
+            self.assertEqual(env["BLAZE_HOME"], str(iso_home / ".blaze"))
+            self.assertTrue(env["CARGO_HOME"])
+            self.assertTrue(env["RUSTUP_HOME"])
+
+            # Verify clone_blaze_isolated_home symlinks toolchain and copies store/warm-toolchain/env-secret.
+            seed = root / "seed"
+            (seed / ".blaze" / "toolchain").mkdir(parents=True)
+            (seed / ".blaze" / "toolchain" / "manifest").write_text("tc", encoding="utf-8")
+            (seed / ".blaze" / "store").mkdir(parents=True)
+            (seed / ".blaze" / "store" / "rec1").write_text("r1", encoding="utf-8")
+            (seed / ".blaze" / "warm-toolchain").mkdir(parents=True)
+            (seed / ".blaze" / "warm-toolchain" / "stamp").write_text("ok", encoding="utf-8")
+            (seed / ".blaze" / "env-secret").write_text("sec", encoding="utf-8")
+
+            cloned = bench.clone_blaze_isolated_home(seed, root / "cloned")
+            self.assertTrue((cloned / ".blaze" / "toolchain").is_symlink())
+            self.assertFalse((cloned / ".blaze" / "store").is_symlink())
+            self.assertEqual((cloned / ".blaze" / "store" / "rec1").read_text(encoding="utf-8"), "r1")
+            self.assertEqual((cloned / ".blaze" / "env-secret").read_text(encoding="utf-8"), "sec")
+
+            # Verify prepare_blaze_seed_home handles a crashing blaze binary cleanly (e.g., SIGILL).
+            bad_blaze = root / "bad-blaze"
+            bad_blaze.write_text("#!/bin/sh\nexit 132\n", encoding="utf-8")
+            os.chmod(bad_blaze, 0o755)
+            seed_out, ver, err = bench.prepare_blaze_seed_home(bad_blaze, root / "work", {"PATH": os.environ.get("PATH", "")})
+            self.assertIsNone(seed_out)
+            self.assertIsNone(ver)
+            self.assertIn("132", err or "")
+
+    def test_run_programs_suite_with_cranelift_and_blaze_and_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            (repo / "bench" / "programs").mkdir(parents=True)
+            (repo / "bench" / "programs" / "sieve.rs").write_text("fn main() { println!(\"42\"); }\n", encoding="utf-8")
+
+            base_plugin = root / "libbase.dylib"
+            head_plugin = root / "libhead.dylib"
+            base_plugin.write_bytes(b"p")
+            head_plugin.write_bytes(b"p")
+            baseline = {"forge_bin": root / "forge-base", "plugins": {"nightly-2026-11-13": base_plugin}}
+            head = {"forge_bin": root / "forge-head", "plugins": {"nightly-2026-11-13": head_plugin}}
+
+            blaze_bin = root / "fake-blaze"
+            blaze_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(blaze_bin, 0o755)
+            seed_home = root / "seed-home"
+            (seed_home / ".blaze" / "store").mkdir(parents=True)
+
+            seen_cmds: list[tuple[list[str], str | None, str | None]] = []
+
+            def fake_run_timed(cmd, cwd=None, env=None, timeout=None):
+                seen_cmds.append((list(cmd), str(cwd) if cwd else None, (env or {}).get("HOME")))
+                exe = Path(cmd[0]).name
+                if exe == "fake-blaze" and cmd[1] == "build":
+                    out_idx = cmd.index("-o") + 1
+                    out_bin = Path(cwd) / cmd[out_idx]
+                    # Check generated Cargo.toml has [workspace] and src/main.rs exists.
+                    toml = (Path(cwd) / "Cargo.toml").read_text(encoding="utf-8")
+                    self.assertIn("[workspace]", toml)
+                    self.assertTrue((Path(cwd) / "src" / "main.rs").is_file())
+                    out_bin.write_text("#!/bin/sh\necho WRONG_BLAZE\n", encoding="utf-8")
+                    os.chmod(out_bin, 0o755)
+                    return {"returncode": 0, "wall_s": 0.15, "cpu_s": 0.10, "stdout": "built", "stderr": ""}
+                if "-o" in cmd:
+                    out_bin = Path(cmd[cmd.index("-o") + 1])
+                    out_bin.write_text("#!/bin/sh\necho 42\n", encoding="utf-8")
+                    os.chmod(out_bin, 0o755)
+                    return {"returncode": 0, "wall_s": 0.4, "cpu_s": 0.3, "stdout": "", "stderr": ""}
+                # Runtime execution
+                if cmd[0].endswith(".blaze"):
+                    return {"returncode": 0, "wall_s": 0.8, "cpu_s": 0.7, "stdout": "WRONG_BLAZE\n", "stderr": ""}
+                return {"returncode": 0, "wall_s": 0.1, "cpu_s": 0.1, "stdout": "42\n", "stderr": ""}
+
+            with patch.object(bench, "run_timed", side_effect=fake_run_timed), patch.object(
+                bench, "is_cranelift_available", return_value=(True, None)
+            ):
+                res = bench.run_programs_suite(
+                    repo,
+                    root / "work-cmp",
+                    "nightly-2026-11-13",
+                    baseline,
+                    head,
+                    runtime_runs=2,
+                    compare=["cranelift", "blaze"],
+                    blaze_bin=blaze_bin,
+                    blaze_seed_home=seed_home,
+                )
+
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["compare"], ["cranelift", "blaze"])
+            row = res["programs"][0]
+            # Blaze stdout mismatch MUST NOT fail core row status or identical_stdout!
+            self.assertEqual(row["status"], "ok")
+            self.assertTrue(row["identical_stdout"])
+            self.assertTrue(row["cranelift"]["compiled"])
+            self.assertTrue(row["cranelift"]["output_matches_cargo"])
+            self.assertTrue(row["blaze"]["compiled"])
+            self.assertFalse(row["blaze"]["output_matches_cargo"])
+            self.assertEqual(row["blaze"]["runtime_median_s"], 0.8)
+
+            # Verify Cranelift rustc invocation used -Zcodegen-backend=cranelift.
+            clif_cmds = [c for c, _, _ in seen_cmds if "-Zcodegen-backend=cranelift" in c]
+            self.assertEqual(len(clif_cmds), 1)
+            # Verify Blaze runtime used isolated HOME inside work-cmp.
+            blaze_run_homes = [h for c, _, h in seen_cmds if c[0].endswith(".blaze")]
+            self.assertTrue(blaze_run_homes)
+            for h in blaze_run_homes:
+                self.assertIn("work-cmp", h or "")
+
+            # Default compare=() omits comparison keys and Cranelift missing component yields skipped.
+            with patch.object(bench, "run_timed", side_effect=fake_run_timed), patch.object(
+                bench, "is_cranelift_available", return_value=(False, "component missing")
+            ):
+                res_default = bench.run_programs_suite(
+                    repo, root / "work-def", "nightly-2026-11-13", baseline, head, runtime_runs=1
+                )
+                res_skip = bench.run_programs_suite(
+                    repo,
+                    root / "work-skip",
+                    "nightly-2026-11-13",
+                    baseline,
+                    head,
+                    runtime_runs=1,
+                    compare=["cranelift"],
+                )
+            self.assertNotIn("cranelift", res_default["programs"][0])
+            self.assertNotIn("blaze", res_default["programs"][0])
+            self.assertEqual(res_skip["programs"][0]["cranelift"]["status"], "skipped")
+            self.assertFalse(res_skip["programs"][0]["cranelift"]["compiled"])
+
+    def test_run_cargo_project_suite_with_cranelift_and_blaze_retry_and_stable_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "realworld"
+            (proj / "src").mkdir(parents=True)
+            (proj / "Cargo.toml").write_text('[package]\nname = "realworld"\nversion = "0.1.0"\nedition = "2021"\n', encoding="utf-8")
+            (proj / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+
+            base_plugin = root / "libbase.dylib"
+            head_plugin = root / "libhead.dylib"
+            base_plugin.write_bytes(b"p")
+            head_plugin.write_bytes(b"p")
+            baseline = {"forge_bin": root / "forge-base", "plugins": {"nightly-2026-11-13": base_plugin, "1.100.1": base_plugin}}
+            head = {"forge_bin": root / "forge-head", "plugins": {"nightly-2026-11-13": head_plugin, "1.100.1": head_plugin}}
+
+            blaze_bin = root / "fake-blaze"
+            blaze_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(blaze_bin, 0o755)
+            seed_home = root / "seed-home"
+            (seed_home / ".blaze" / "store").mkdir(parents=True)
+
+            blaze_calls: list[list[str]] = []
+            clif_envs: list[dict] = []
+
+            def fake_run_timed(cmd, cwd=None, env=None, timeout=None):
+                exe = Path(cmd[0]).name
+                if exe == "fake-blaze":
+                    blaze_calls.append(list(cmd))
+                    if "--allow-unsafe-script=serde_derive" not in cmd:
+                        return {
+                            "returncode": 1,
+                            "wall_s": 0.5,
+                            "cpu_s": 0.4,
+                            "stdout": "",
+                            "stderr": "error[unsafe-blocked]: proc-macro `serde_derive`\n  fix (Run once): blaze build -o realworld.blaze --allow-unsafe-script=serde_derive\n",
+                        }
+                    out_bin = Path(cwd) / cmd[cmd.index("-o") + 1]
+                    out_bin.write_bytes(b"BLAZEBIN")
+                    os.chmod(out_bin, 0o755)
+                    return {"returncode": 0, "wall_s": 1.2, "cpu_s": 1.0, "stdout": "built", "stderr": ""}
+                if "build" in cmd and "--release" in cmd:
+                    if "-Zcodegen-backend" in cmd:
+                        clif_envs.append(dict(env or {}))
+                    tdir = Path(env["CARGO_TARGET_DIR"])
+                    (tdir / "release").mkdir(parents=True, exist_ok=True)
+                    out_bin = tdir / "release" / "realworld"
+                    out_bin.write_bytes(b"CARGOBIN")
+                    os.chmod(out_bin, 0o755)
+                    return {"returncode": 0, "wall_s": 2.0, "cpu_s": 1.8, "stdout": "", "stderr": ""}
+                # Runtime: simulate Blaze runtime crash while cargo/baseline/head/cranelift match!
+                if cmd[0].endswith(".blaze"):
+                    return {"returncode": 134, "wall_s": 5.0, "cpu_s": 4.0, "stdout": "", "stderr": "Tier-0 JIT timeout"}
+                return {"returncode": 0, "wall_s": 0.25, "cpu_s": 0.2, "stdout": "ok-out\n", "stderr": ""}
+
+            with patch.object(bench, "ensure_toolchain_installed", return_value=True), patch.object(
+                bench, "is_cranelift_available", return_value=(True, None)
+            ), patch.object(bench, "stripped_size_bytes", return_value=1234), patch.object(
+                bench, "run_timed", side_effect=fake_run_timed
+            ), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                res = bench.run_cargo_project_suite(
+                    "realworld",
+                    proj,
+                    root / "work-rw",
+                    "nightly-2026-11-13",
+                    baseline,
+                    head,
+                    binary_name="realworld",
+                    leaf_rel_path="src/main.rs",
+                    run_binary=True,
+                    runtime_runs=2,
+                    compare=["cranelift", "blaze"],
+                    blaze_bin=blaze_bin,
+                    blaze_seed_home=seed_home,
+                )
+
+            # Blaze runtime error MUST NOT fail overall suite status or identical_stdout!
+            self.assertEqual(res["status"], "ok")
+            self.assertTrue(res["identical_stdout"])
+            self.assertEqual(res["cranelift"]["status"], "ok")
+            self.assertEqual(res["cranelift"]["cold_wall_s"], 2.0)
+            self.assertEqual(res["cranelift"]["warm_wall_s"], 2.0)
+            self.assertEqual(res["cranelift"]["noop_wall_s"], 2.0)
+            self.assertTrue(res["cranelift"]["output_matches_cargo"])
+            self.assertTrue(all(e.get("CARGO_PROFILE_RELEASE_CODEGEN_BACKEND") == "cranelift" for e in clif_envs))
+
+            # Blaze retried cold build with --allow-unsafe-script=serde_derive, then ran warm + noop = 4 calls.
+            self.assertEqual(len(blaze_calls), 4)
+            self.assertIn("--allow-unsafe-script=serde_derive", blaze_calls[1])
+            self.assertEqual(res["blaze"]["status"], "ok")
+            self.assertEqual(res["blaze"]["cold_wall_s"], 1.2)
+            self.assertEqual(res["blaze"]["warm_wall_s"], 1.2)
+            self.assertEqual(res["blaze"]["noop_wall_s"], 1.2)
+            self.assertIn("134", res["blaze"]["runtime_error"] or "")
+
+            # On stable toolchain (1.100.1) without Cranelift component, Cranelift skips gracefully.
+            with patch.object(bench, "ensure_toolchain_installed", return_value=True), patch.object(
+                bench, "is_cranelift_available", return_value=(False, "not installed for 1.100.1")
+            ), patch.object(bench, "stripped_size_bytes", return_value=1234), patch.object(
+                bench, "run_timed", side_effect=fake_run_timed
+            ), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                res_stable = bench.run_cargo_project_suite(
+                    "laravel",
+                    proj,
+                    root / "work-stable",
+                    "1.100.1",
+                    baseline,
+                    head,
+                    run_binary=False,
+                    compare=["cranelift"],
+                )
+            self.assertEqual(res_stable["status"], "ok")
+            self.assertEqual(res_stable["cranelift"]["status"], "skipped")
+
+    def test_analyze_regressions_ignores_cranelift_and_blaze_failures(self) -> None:
+        report = {
+            "schema_version": 1,
+            "host": {"target": "aarch64-apple-darwin"},
+            "refs": self._base_refs(),
+            "config": {"max_regression_pct": 5.0, "compare": ["cranelift", "blaze"]},
+            "suites": {
+                "programs": {
+                    "status": "ok",
+                    "toolchain": "nightly-2026-11-13",
+                    "programs": [
+                        {
+                            "name": "sieve",
+                            "status": "ok",
+                            "identical_stdout": True,
+                            "cargo": {"compiled": True, "compile_wall_s": 0.5, "binary_size_bytes": 400000, "runtime_median_s": 0.2, "runtime_error": None, "output_matches_cargo": True},
+                            "baseline": {"compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 410000, "runtime_median_s": 0.22, "runtime_error": None, "output_matches_cargo": True},
+                            "head": {"compiled": True, "compile_wall_s": 0.29, "binary_size_bytes": 405000, "runtime_median_s": 0.21, "runtime_error": None, "output_matches_cargo": True},
+                            "cranelift": {"status": "failed", "compiled": False, "compile_wall_s": 99.0, "binary_size_bytes": None, "runtime_median_s": None, "runtime_error": "boom", "output_matches_cargo": False, "error": "clif ice"},
+                            "blaze": {"status": "failed", "compiled": True, "compile_wall_s": 50.0, "binary_size_bytes": 25000000, "runtime_median_s": 99.0, "runtime_error": "timeout", "output_matches_cargo": False, "error": "blaze fail"},
+                        }
+                    ],
+                },
+                "synbench": {
+                    "status": "ok",
+                    "toolchain": "nightly-2026-11-13",
+                    "identical_stdout": True,
+                    "cargo": {"status": "ok", "cold_wall_s": 10.0, "warm_wall_s": 1.0, "noop_wall_s": 0.1, "binary_size_bytes": 1000000, "runtime_median_s": 0.5, "fallbacks": 0},
+                    "baseline": {"status": "ok", "cold_wall_s": 5.0, "warm_wall_s": 0.5, "noop_wall_s": 0.05, "binary_size_bytes": 1000000, "runtime_median_s": 0.5, "fallbacks": 0},
+                    "head": {"status": "ok", "cold_wall_s": 4.9, "warm_wall_s": 0.49, "noop_wall_s": 0.05, "binary_size_bytes": 990000, "runtime_median_s": 0.49, "fallbacks": 0},
+                    "cranelift": {"status": "failed", "cold_wall_s": 999.0, "error": "cranelift crash"},
+                    "blaze": {"status": "failed", "cold_wall_s": 999.0, "error": "blaze crash"},
+                },
+            },
+        }
+        regs = bench.analyze_regressions(report, 5.0)
+        self.assertEqual(regs, [])
+        self.assertFalse(bench._has_blocking_regressions(regs))
+
+    def test_merge_reports_and_render_markdown_with_and_without_comparisons(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Without comparisons -> exact existing layout preserved.
+            plain_report = {
+                "schema_version": 1,
+                "generated_at": "2026-12-06T12:00:00Z",
+                "host": {"target": "x86_64-unknown-linux-gnu"},
+                "refs": self._base_refs(),
+                "config": {"max_regression_pct": 5.0},
+                "suites": {
+                    "programs": {
+                        "status": "ok",
+                        "toolchain": "nightly-2026-11-13",
+                        "programs": [
+                            {
+                                "name": "sieve",
+                                "status": "ok",
+                                "identical_stdout": True,
+                                "cargo": {"compiled": True, "compile_wall_s": 0.5, "binary_size_bytes": 400000, "runtime_median_s": 0.2, "runtime_error": None},
+                                "baseline": {"compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 400000, "runtime_median_s": 0.2, "runtime_error": None},
+                                "head": {"compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 400000, "runtime_median_s": 0.2, "runtime_error": None},
+                            }
+                        ],
+                    },
+                    "synbench": {
+                        "status": "ok",
+                        "toolchain": "nightly-2026-11-13",
+                        "identical_stdout": True,
+                        "cargo": {"status": "ok", "cold_wall_s": 10.0, "warm_wall_s": 1.0, "noop_wall_s": 0.1, "binary_size_bytes": 1000000, "fallbacks": 0},
+                        "baseline": {"status": "ok", "cold_wall_s": 5.0, "warm_wall_s": 0.5, "noop_wall_s": 0.05, "binary_size_bytes": 1000000, "fallbacks": 0},
+                        "head": {"status": "ok", "cold_wall_s": 4.9, "warm_wall_s": 0.49, "noop_wall_s": 0.05, "binary_size_bytes": 1000000, "fallbacks": 0},
+                    },
+                },
+            }
+            md_plain = bench.render_markdown(plain_report)
+            self.assertNotIn("Comparison compilers", md_plain)
+            self.assertIn("| Program | Status | Cargo run | `v0.1.4` run | `HEAD` run |", md_plain)
+            self.assertIn("| Metric | `cargo` (LLVM) | `forge v0.1.4` | `forge HEAD` | Head vs Cargo |", md_plain)
+
+            # 2. Multi-target merge with top500 (no compare), Linux (cranelift), macOS (cranelift + blaze).
+            shard_no_cmp = {
+                "schema_version": 1,
+                "generated_at": "2026-12-06T12:00:00Z",
+                "host": {"target": "x86_64-unknown-linux-gnu"},
+                "refs": self._base_refs(),
+                "config": {"max_regression_pct": 5.0},
+                "suites": {"top500": {"status": "ok", "toolchain": "nightly-2026-11-13", "crates": []}},
+            }
+            linux_clif = {
+                "schema_version": 1,
+                "generated_at": "2026-12-06T12:01:00Z",
+                "host": {"target": "x86_64-unknown-linux-gnu"},
+                "refs": self._base_refs(),
+                "config": {
+                    "max_regression_pct": 5.0,
+                    "compare": ["cranelift"],
+                    "comparison_tools": {
+                        "cranelift": {
+                            "component": "rustc-codegen-cranelift-preview",
+                            "toolchain": "nightly-2026-11-13",
+                            "version": "rustc 1.102.0-nightly (8eb778d04 2026-11-12)",
+                            "available": True,
+                        }
+                    },
+                },
+                "suites": {
+                    "synbench": {
+                        "status": "ok",
+                        "toolchain": "nightly-2026-11-13",
+                        "identical_stdout": True,
+                        "cargo": {"status": "ok", "cold_wall_s": 10.0, "warm_wall_s": 1.0, "noop_wall_s": 0.1, "binary_size_bytes": 1000000, "runtime_median_s": 0.5, "fallbacks": 0},
+                        "baseline": {"status": "ok", "cold_wall_s": 5.0, "warm_wall_s": 0.5, "noop_wall_s": 0.05, "binary_size_bytes": 1000000, "runtime_median_s": 0.5, "fallbacks": 0},
+                        "head": {"status": "ok", "cold_wall_s": 4.9, "warm_wall_s": 0.49, "noop_wall_s": 0.05, "binary_size_bytes": 1000000, "runtime_median_s": 0.5, "fallbacks": 0},
+                        "cranelift": {"status": "ok", "cold_wall_s": 6.0, "warm_wall_s": 0.6, "noop_wall_s": 0.06, "binary_size_bytes": 1400000, "runtime_median_s": 0.9, "output_matches_cargo": True, "fallbacks": 0},
+                    }
+                },
+            }
+            macos_both = {
+                "schema_version": 1,
+                "generated_at": "2026-12-06T12:02:00Z",
+                "host": {"target": "aarch64-apple-darwin"},
+                "refs": self._base_refs(),
+                "config": {
+                    "max_regression_pct": 5.0,
+                    "compare": ["cranelift", "blaze"],
+                    "comparison_tools": {
+                        "cranelift": {
+                            "component": "rustc-codegen-cranelift-preview",
+                            "toolchain": "nightly-2026-11-13",
+                            "version": "rustc 1.102.0-nightly (8eb778d04 2026-11-12)",
+                            "available": True,
+                        },
+                        "blaze": {
+                            "version": "blaze 0.20261202.1 (src-c3c8603f, nightly-2026-10-27)",
+                            "mode": "jit",
+                            "available": True,
+                        },
+                    },
+                },
+                "suites": {
+                    "programs": {
+                        "status": "ok",
+                        "toolchain": "nightly-2026-11-13",
+                        "programs": [
+                            {
+                                "name": "sieve",
+                                "status": "ok",
+                                "identical_stdout": True,
+                                "cargo": {"compiled": True, "compile_wall_s": 0.5, "binary_size_bytes": 400000, "runtime_median_s": 0.15, "runtime_error": None},
+                                "baseline": {"compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 400000, "runtime_median_s": 0.18, "runtime_error": None},
+                                "head": {"compiled": True, "compile_wall_s": 0.29, "binary_size_bytes": 400000, "runtime_median_s": 0.17, "runtime_error": None},
+                                "cranelift": {"status": "ok", "compiled": True, "compile_wall_s": 0.25, "binary_size_bytes": 500000, "runtime_median_s": 0.35, "runtime_error": None, "output_matches_cargo": True},
+                                "blaze": {"status": "ok", "compiled": True, "compile_wall_s": 0.13, "binary_size_bytes": 25197264, "runtime_median_s": 0.80, "runtime_error": None, "output_matches_cargo": True},
+                            }
+                        ],
+                    },
+                    "synbench": {
+                        "status": "ok",
+                        "toolchain": "nightly-2026-11-13",
+                        "identical_stdout": True,
+                        "cargo": {"status": "ok", "cold_wall_s": 10.0, "warm_wall_s": 1.0, "noop_wall_s": 0.1, "binary_size_bytes": 1000000, "runtime_median_s": 0.5, "fallbacks": 0},
+                        "baseline": {"status": "ok", "cold_wall_s": 5.0, "warm_wall_s": 0.5, "noop_wall_s": 0.05, "binary_size_bytes": 1000000, "runtime_median_s": 0.5, "fallbacks": 0},
+                        "head": {"status": "ok", "cold_wall_s": 4.9, "warm_wall_s": 0.49, "noop_wall_s": 0.05, "binary_size_bytes": 1000000, "runtime_median_s": 0.5, "fallbacks": 0},
+                        "cranelift": {"status": "ok", "cold_wall_s": 6.0, "warm_wall_s": 0.6, "noop_wall_s": 0.06, "binary_size_bytes": 1400000, "runtime_median_s": 0.9, "output_matches_cargo": True, "fallbacks": 0},
+                        "blaze": {"status": "ok", "cold_wall_s": 9.5, "warm_wall_s": 1.06, "noop_wall_s": 0.029, "binary_size_bytes": 25197264, "runtime_median_s": 1.05, "output_matches_cargo": True, "fallbacks": 0},
+                    },
+                },
+            }
+            (root / "01-top500.json").write_text(json.dumps(shard_no_cmp), encoding="utf-8")
+            (root / "02-linux.json").write_text(json.dumps(linux_clif), encoding="utf-8")
+            (root / "03-macos.json").write_text(json.dumps(macos_both), encoding="utf-8")
+
+            combined = bench.merge_reports(
+                [root / "01-top500.json", root / "02-linux.json", root / "03-macos.json"],
+                max_regression_pct=5.0,
+            )
+            self.assertEqual(combined["config"]["compare"], ["cranelift", "blaze"])
+            self.assertIn("cranelift", combined["config"]["comparison_tools"])
+            self.assertIn("blaze", combined["config"]["comparison_tools"])
+            self.assertEqual(combined["regressions"], [])
+
+            md = bench.render_markdown(combined)
+            self.assertIn("Comparison compilers (informational):", md)
+            self.assertIn("rustc-codegen-cranelift-preview", md)
+            self.assertIn("blaze 0.20261202.1", md)
+            # Linux section has Cranelift only
+            self.assertIn("| Metric | `cargo` (LLVM) | Cranelift | `forge v0.1.4` | `forge HEAD` |", md)
+            # macOS section has Cranelift + Blaze
+            self.assertIn("| Program | Status | Cargo run | Cranelift run | Blaze run | `v0.1.4` run | `HEAD` run |", md)
+            self.assertIn("| Metric | `cargo` (LLVM) | Cranelift | Blaze | `forge v0.1.4` | `forge HEAD` |", md)
+
+
 if __name__ == "__main__":
     unittest.main()

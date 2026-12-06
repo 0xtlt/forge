@@ -1,4 +1,5 @@
-# Unified 3-way benchmark suite: cargo (LLVM) vs forge <baseline> vs forge <head>.
+# Unified benchmark suite: cargo (LLVM) vs forge <baseline> vs forge <head>
+# (plus optional informational Cranelift and Blaze comparisons on core suites).
 #
 # Security architecture & isolation boundaries:
 #   - Triggered ONLY via workflow_dispatch (never pull_request / pull_request_target).
@@ -369,6 +370,7 @@ jobs:
           chmod +x prebuilt/baseline/bin/forge prebuilt/head/bin/forge
           channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --component rustc-dev,llvm-tools,rust-src
+          rustup component add --toolchain "$channel" rustc-codegen-cranelift-preview || true
 
       - name: Run core benchmark suites
         env:
@@ -376,6 +378,7 @@ jobs:
         run: |
           python3 bench/bench.py \
             --only programs,synbench,realworld \
+            --compare cranelift \
             --baseline-bin-dir prebuilt/baseline \
             --head-bin-dir prebuilt/head \
             --max-regression "$INPUT_MAX_REGRESSION_PCT" \
@@ -415,13 +418,72 @@ jobs:
           chmod +x prebuilt/baseline/bin/forge prebuilt/head/bin/forge
           channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --component rustc-dev,llvm-tools,rust-src
+          rustup component add --toolchain "$channel" rustc-codegen-cranelift-preview || true
+
+      - name: Install and pre-warm Blaze (informational comparison)
+        id: blaze
+        run: |
+          set -uo pipefail
+          # Pinned to v0.20261202.1 (v0.20261203.1 emits ARMv8.9 FEAT_CSSC `umin`
+          # unconditionally, which SIGILLs on Apple Silicon M1-M4 / macos-15 runners).
+          BLAZE_TAG="v0.20261202.1"
+          BLAZE_ARCHIVE="blaze-${BLAZE_TAG}-aarch64-apple-darwin.tar.xz"
+          BLAZE_SHA256="aee46b6881d2d276cfbf8b146aebb906cac0ce86daa9f8e5cbfd3d71a05e6008"
+          BLAZE_ROOT="$PWD/tools/blaze"
+          BLAZE_SEED_HOME="$PWD/tools/blaze-home"
+          BLAZE_BIN_OUT=""
+          BLAZE_HOME_OUT=""
+
+          setup_blaze() {
+            set -euo pipefail
+            mkdir -p "$BLAZE_ROOT" "$BLAZE_SEED_HOME/.blaze/toolchain" "$BLAZE_SEED_HOME/.blaze/v2/toolchain"
+            curl -fsSL --retry 3 -o "$BLAZE_ROOT/$BLAZE_ARCHIVE" \
+              "https://github.com/indexable-inc/blaze/releases/download/${BLAZE_TAG}/${BLAZE_ARCHIVE}"
+            echo "${BLAZE_SHA256}  ${BLAZE_ROOT}/${BLAZE_ARCHIVE}" | shasum -a 256 -c -
+            tar -xJf "$BLAZE_ROOT/$BLAZE_ARCHIVE" -C "$BLAZE_ROOT"
+            rm -f "$BLAZE_ROOT/$BLAZE_ARCHIVE"
+            local unpacked="${BLAZE_ROOT}/blaze-${BLAZE_TAG}-aarch64-apple-darwin"
+            local bin="${unpacked}/blaze"
+            if [ -d "${unpacked}/toolchain" ]; then
+              cp "${unpacked}/toolchain"/* "$BLAZE_SEED_HOME/.blaze/toolchain/"
+              cp "${unpacked}/toolchain"/* "$BLAZE_SEED_HOME/.blaze/v2/toolchain/"
+            fi
+            "$bin" --version
+            local orig_home="$HOME"
+            HOME="$BLAZE_SEED_HOME" \
+            BLAZE_HOME="$BLAZE_SEED_HOME/.blaze" \
+            CARGO_HOME="${CARGO_HOME:-$orig_home/.cargo}" \
+            RUSTUP_HOME="${RUSTUP_HOME:-$orig_home/.rustup}" \
+              "$bin" warm-toolchain
+          }
+
+          if setup_blaze; then
+            BLAZE_BIN_OUT="${BLAZE_ROOT}/blaze-${BLAZE_TAG}-aarch64-apple-darwin/blaze"
+            BLAZE_HOME_OUT="${BLAZE_SEED_HOME}/.blaze"
+          else
+            echo "::warning::Blaze install or warm-toolchain failed; continuing without Blaze comparison."
+          fi
+
+          {
+            echo "blaze_bin=${BLAZE_BIN_OUT}"
+            echo "blaze_home=${BLAZE_HOME_OUT}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Run trusted internal core suites on macOS
         env:
           INPUT_MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct }}
+          BLAZE_BIN: ${{ steps.blaze.outputs.blaze_bin }}
+          BLAZE_HOME: ${{ steps.blaze.outputs.blaze_home }}
         run: |
+          set -euo pipefail
+          extra_args=()
+          if [ -n "$BLAZE_BIN" ]; then
+            extra_args+=(--blaze-bin "$BLAZE_BIN")
+          fi
           python3 bench/bench.py \
             --only programs,synbench,realworld \
+            --compare cranelift,blaze \
+            "${extra_args[@]}" \
             --baseline-bin-dir prebuilt/baseline \
             --head-bin-dir prebuilt/head \
             --max-regression "$INPUT_MAX_REGRESSION_PCT" \
