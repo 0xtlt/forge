@@ -18,11 +18,17 @@ fn rustc_minor_version() -> Option<(u32, u32)> {
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(forge_sectioned_std)");
+    println!("cargo::rustc-check-cfg=cfg(forge_rustc_1_100)");
     println!("cargo::rustc-check-cfg=cfg(forge_rustc_1_102)");
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=build/windows_std.rs");
-    if rustc_minor_version().is_some_and(|v| v >= (1, 102)) {
-        println!("cargo::rustc-cfg=forge_rustc_1_102");
+    if let Some(v) = rustc_minor_version() {
+        if v >= (1, 100) {
+            println!("cargo::rustc-cfg=forge_rustc_1_100");
+        }
+        if v >= (1, 102) {
+            println!("cargo::rustc-cfg=forge_rustc_1_102");
+        }
     }
     #[cfg(all(windows, target_arch = "x86_64", target_env = "gnu"))]
     if std::env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-gnu") {

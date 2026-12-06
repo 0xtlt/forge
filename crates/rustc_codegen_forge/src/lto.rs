@@ -53,7 +53,7 @@ use std::path::{Path, PathBuf};
 
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_middle::ty::TyCtxt;
-use rustc_structures::CrateType;
+use crate::CrateType;
 
 use crate::backend::ir;
 
@@ -2415,7 +2415,7 @@ fn drops_upstream_objects(sess: &rustc_session::Session) -> bool {
 /// that breaks the cycles inside std is not made under LTO either.
 pub(crate) fn relink_upstream_objects(sess: &rustc_session::Session, info: &mut rustc_codegen_ssa::CrateInfo) {
     use rustc_middle::middle::dependency_format::Linkage;
-    use rustc_structures::NativeLibKind;
+    use crate::NativeLibKind;
     if !drops_upstream_objects(sess) {
         return;
     }
