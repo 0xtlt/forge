@@ -326,7 +326,7 @@ fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>
     settings
 }
 
-fn invocation_dir(parsed: &CargoArgs) -> PathBuf {
+pub(crate) fn invocation_dir(parsed: &CargoArgs) -> PathBuf {
     let mut dir = std::env::current_dir().unwrap_or_default();
     dir.extend(&parsed.config_args.directory);
     fs::canonicalize(&dir).unwrap_or(dir)
@@ -1003,7 +1003,7 @@ pub(crate) fn find_toolchain(explicit: Option<&str>) -> Result<Toolchain, String
     find_toolchain_in(explicit, &std::env::current_dir().unwrap_or_default())
 }
 
-fn find_toolchain_in(explicit: Option<&str>, dir: &Path) -> Result<Toolchain, String> {
+pub(crate) fn find_toolchain_in(explicit: Option<&str>, dir: &Path) -> Result<Toolchain, String> {
     let plugins = find_plugins();
     let project = project_toolchain(dir).map(|(_, ch)| ch);
     find_toolchain_for(explicit, &plugins, project.as_deref())
