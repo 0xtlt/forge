@@ -4,6 +4,29 @@
 
 mod common;
 
+/// Targets whose landing pads these tests run: Itanium LSDAs (the GNU x64
+/// Windows unwinder reads them through its SEH personality), and MSVC C++
+/// EH funclets.
+fn landing_pads(t: &str) -> bool {
+    (t.starts_with("aarch64") || t.starts_with("arm64") || t.starts_with("x86_64"))
+        && (!t.contains("windows") || t == "x86_64-pc-windows-gnu" || t == "x86_64-pc-windows-msvc")
+}
+
+fn msvc() -> bool {
+    common::test_triple() == "x86_64-pc-windows-msvc"
+}
+
+/// `ir` for the test target. On MSVC, `__CxxFrameHandler3` enters a catch
+/// funclet with the exception already caught and ends the catch when the
+/// funclet returns: the Itanium catch protocol (`__cxa_begin_catch` /
+/// `__cxa_end_catch`) is not called.
+fn for_target(ir: &str) -> String {
+    if !msvc() {
+        return ir.to_string();
+    }
+    ir.lines().filter(|l| !l.contains("__cxa_begin_catch") && !l.contains("__cxa_end_catch")).map(|l| format!("{l}\n")).collect()
+}
+
 #[test]
 fn exceptions_unwind_through_forge_frames() {
     require_cc!();
@@ -76,9 +99,8 @@ int main() {
 #[test]
 fn landing_pads_clean_up_and_catch() {
     require_cc!();
-    // The GNU x64 Windows unwinder reads the LSDA through its SEH personality.
     let t = common::test_triple();
-    if !(t.starts_with("aarch64") || t.starts_with("arm64") || t.starts_with("x86_64")) || (t.contains("windows") && t != "x86_64-pc-windows-gnu") {
+    if !landing_pads(&t) {
         eprintln!("skipping: no landing pads on {t}");
         return;
     }
@@ -156,6 +178,8 @@ int main() {
   return 0;
 }
 "#;
+    let ir = for_target(ir);
+    let ir = ir.as_str();
     let want = "115\nnote 113\nnote 1013\n-1\nnote 113\ncaught boom\n118\n";
     assert_eq!(common::run_cpp("landingpad", ir, cpp), want);
     // Exercise scheduling across invokes without also inlining a cleanup
@@ -185,7 +209,7 @@ int main() {
 fn no_code_after_a_call_that_only_unwinds() {
     require_cc!();
     let t = common::test_triple();
-    if !(t.starts_with("aarch64") || t.starts_with("arm64") || t.starts_with("x86_64")) || (t.contains("windows") && t != "x86_64-pc-windows-gnu") {
+    if !landing_pads(&t) {
         eprintln!("skipping: no landing pads on {t}");
         return;
     }
@@ -262,7 +286,7 @@ int main() {
 fn promoted_stack_fields_keep_the_exception_on_shared_cleanup_edges() {
     require_cc!();
     let t = common::test_triple();
-    if !(t.starts_with("aarch64") || t.starts_with("arm64") || t.starts_with("x86_64")) || (t.contains("windows") && t != "x86_64-pc-windows-gnu") {
+    if !landing_pads(&t) {
         return;
     }
     // The first two calls need field store-backs on their unwind edges;
@@ -327,7 +351,7 @@ int main() {
 fn outlined_cold_calls_unwind_with_the_callers_stack_storage() {
     require_cc!();
     let t = common::test_triple();
-    if !(t.starts_with("aarch64") || t.starts_with("arm64") || t.starts_with("x86_64")) || (t.contains("windows") && t != "x86_64-pc-windows-gnu") {
+    if !landing_pads(&t) {
         return;
     }
     let mut ir = String::from("unwind\ndecl @fail_mem(ptr) import cold\ndecl @note_mem(ptr) import nounwind\ndecl @_Unwind_Resume(ptr) import cold\n");
@@ -391,7 +415,7 @@ int main() {
 fn a_call_between_protected_calls_still_unwinds_to_its_caller() {
     require_cc!();
     let t = common::test_triple();
-    if t.contains("windows") && t != "x86_64-pc-windows-gnu" { return; }
+    if !landing_pads(&t) { return; }
     let ir = r#"
 unwind
 decl @step(i64, i64) import
@@ -431,4 +455,160 @@ int main() {
 }
 "#;
     assert_eq!(common::run_cpp("unprotected_gap", ir, cpp), "cleanup caught 1\ncaught 2\ncleanup caught 3\n");
+}
+
+/// The `TypeDescriptor` that a `catch (rust_panic&)` handler names: the
+/// `type_info` vtable, a spare word and the decorated name, here the one
+/// MSVC gives the C++ driver's `struct rust_panic`, so that the driver can
+/// throw what the handler catches.
+const MSVC_RUST_PANIC_TYPEINFO: &str = r#"
+data @??_7type_info@@6B@ import rodata align 8 = ""
+data @__forge_eh_catch_typeinfo weak rodata align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00.?AUrust_panic@@\00" reloc 0 @??_7type_info@@6B@
+"#;
+
+/// MSVC C++ EH: a handler that uses its exception catches `rust_panic&`
+/// (the exception object's address) and anything else with a null
+/// exception, as rustc's `catch_unwind` does. The handler continues in the
+/// parent with a value.
+#[test]
+fn msvc_catch_rust_panics_by_reference() {
+    require_cc!();
+    if !msvc() {
+        eprintln!("skipping: MSVC funclets only");
+        return;
+    }
+    let ir = format!(
+        "unwind\ndecl @thrower(i64) -> i64 import\n{MSVC_RUST_PANIC_TYPEINFO}{}",
+        r#"
+func @catcher(i64) -> i64 export {
+block0(v0: i64):
+  v1 = call @thrower(v0)
+  invoke block1, catch block2
+block1:
+  jump block3(v1)
+block2: cold
+  v2 = landingpad
+  v3 = iconst.i64 0
+  v4 = icmp eq v2, v3
+  brif v4, block4, block5
+block4: cold
+  v5 = iconst.i64 -100
+  jump block3(v5)
+block5: cold
+  v6 = load.i64 v2+8
+  jump block3(v6)
+block3(v7: i64):
+  v8 = iadd v7, v0
+  return v8
+}
+"#
+    );
+    let cpp = r#"
+#include <cstdio>
+#include <cstdint>
+#include <stdexcept>
+struct rust_panic { int64_t pad, v; };
+extern "C" int64_t catcher(int64_t);
+extern "C" int64_t thrower(int64_t a) {
+  if (a == 1) throw rust_panic{0, 42};
+  if (a == 2) throw std::runtime_error("foreign");
+  return a * 2;
+}
+int main() {
+  const int64_t as[] = {5, 1, 2, 1, 6};
+  for (int64_t a : as) std::printf("%lld\n", (long long)catcher(a));
+  return 0;
+}
+"#;
+    let want = "15\n43\n-98\n43\n18\n";
+    for (tag, opt) in [("msvc_rust0", forge::OptLevel::O0), ("msvc_rust2", forge::OptLevel::O2)] {
+        assert_eq!(common::run_lang(tag, &ir, cpp, opt, "cpp"), want, "{tag}");
+    }
+}
+
+/// MSVC C++ EH: a catch pad that a call reaches directly and another one
+/// through a cleanup (the cleanup resumes into it), so the catch funclet
+/// returns to a landing that both calls share; and a try inside a catch
+/// handler.
+#[test]
+fn msvc_catch_through_cleanups_and_inside_handlers() {
+    require_cc!();
+    if !msvc() {
+        eprintln!("skipping: MSVC funclets only");
+        return;
+    }
+    let ir = r#"
+unwind
+decl @thrower(i64) -> i64 import
+decl @note(i64) import nounwind
+decl @_Unwind_Resume(ptr) import cold
+func @chain(i64) -> i64 export noinline {
+block0(v0: i64):
+  v1 = iconst.i64 100
+  v2 = iadd v0, v1
+  v3 = call @thrower(v0)
+  invoke block1, unwind block3
+block1:
+  v4 = call @thrower(v2)
+  invoke block2, catch block4
+block2:
+  v5 = iadd v3, v4
+  return v5
+block3: cold
+  v6 = landingpad
+  call @note(v2)
+  call @_Unwind_Resume(v6)
+  invoke block5, catch block4
+block5: cold
+  trap 1
+block4: cold
+  v7 = landingpad
+  call @note(v0)
+  v8 = iadd v0, v2
+  return v8
+}
+func @nested(i64, i64) -> i64 export noinline {
+block0(v0: i64, v1: i64):
+  v2 = call @thrower(v0)
+  invoke block1, catch block2
+block1:
+  return v2
+block2: cold
+  v3 = landingpad
+  v4 = call @thrower(v1)
+  invoke block3, catch block4
+block3: cold
+  v5 = iadd v4, v0
+  return v5
+block4: cold
+  v6 = landingpad
+  call @note(v1)
+  v7 = iconst.i64 -2
+  return v7
+}
+"#;
+    let cpp = r#"
+#include <cstdio>
+#include <cstdint>
+#include <stdexcept>
+extern "C" int64_t chain(int64_t);
+extern "C" int64_t nested(int64_t, int64_t);
+extern "C" void note(int64_t v) { std::printf("note %lld\n", (long long)v); }
+extern "C" int64_t thrower(int64_t a) {
+  if (a == 13 || a == 120) throw std::runtime_error("boom");
+  return a * 2;
+}
+int main() {
+  const int64_t as[] = {5, 13, 20, 13};
+  for (int64_t a : as) std::printf("chain %lld\n", (long long)chain(a));
+  const int64_t bs[][2] = {{4, 5}, {13, 5}, {13, 13}, {13, 6}};
+  for (auto &b : bs) std::printf("nested %lld\n", (long long)nested(b[0], b[1]));
+  return 0;
+}
+"#;
+    let want = "chain 220\nnote 113\nnote 13\nchain 126\nnote 20\nchain 140\nnote 113\nnote 13\nchain 126\n\
+                nested 8\nnested 23\nnote 13\nnested -2\nnested 25\n";
+    for (tag, opt) in [("msvc_chain0", forge::OptLevel::O0), ("msvc_chain2", forge::OptLevel::O2)] {
+        assert_eq!(common::run_lang(tag, ir, cpp, opt, "cpp"), want, "{tag}");
+    }
 }

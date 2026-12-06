@@ -2198,13 +2198,17 @@ Differences from `x86_64-pc-windows-gnu`:
 
 * Large fixed stack frames probe with MSVC's `__chkstk` instead of MinGW's
   `___chkstk_ms`.
-* Build with `-Cpanic=abort`. Framed functions emit standard `.pdata` /
-  `.xdata` unwind info for stack unwinding, while `panic=unwind` (which
-  requires MSVC `__CxxFrameHandler3` funclets and `FuncInfo` tables) is not
-  yet implemented; `rustc_codegen_forge` warns and omits cleanup pads when
-  invoked with `panic=unwind`, `forge-object` rejects Itanium LSDAs on MSVC
-  targets, and `forge` keeps unwinding MSVC builds on LLVM unless `--unwind`
-  is passed.
+* Framed functions emit standard `.pdata` / `.xdata` unwind info for stack
+  unwinding. `panic=unwind` uses MSVC C++ EH, as rustc+LLVM do:
+  `forge_codegen::wineh` outlines the cleanup code and catch handlers of a
+  function with unwind edges into funclets that share its frame, and the
+  x86-64 backend lays them out with a `.pdata` range each and
+  `__CxxFrameHandler3`'s `FuncInfo`. `rustc_codegen_forge` makes terminate
+  pads `catch (...)` and gives calls in cleanup code none (an exception
+  leaving a cleanup funclet terminates in the CRT), and `catch_unwind`
+  catches `rust_panic&` through a copy of std's type descriptor
+  (`__forge_eh_catch_typeinfo`). This is experimental: `forge` keeps
+  unwinding MSVC units on LLVM unless `--unwind` is passed.
 * When cross-linking `x86_64-pc-windows-msvc` from a non-Windows host without
   an explicit `-Clinker`, `forge` passes `-Clinker=rust-lld` (`lld-link`
   flavor).

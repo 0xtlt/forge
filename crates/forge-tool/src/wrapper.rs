@@ -1987,7 +1987,8 @@ pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
         if bootstrap_disabled {
             args.retain(|arg| arg != &flag);
         } else {
-            crate::front::gate_doctest_backend(&mut args, &flag, &host);
+            let force_unwind = std::env::var_os("__FORGE_FORCE_UNWIND").is_some();
+            crate::front::gate_doctest_backend(&mut args, &flag, &host, force_unwind);
         }
     }
     let extra = rustdoc_linker_flags(&host, args.iter().map(|arg| arg.to_str().unwrap_or_default()));

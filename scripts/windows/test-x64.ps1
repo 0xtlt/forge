@@ -17,10 +17,6 @@ if (!$Target) {
     $Target = (& rustc -vV | Select-String -Pattern '^host: (.+)$').Matches[0].Groups[1].Value
     if ($Target -notin @('x86_64-pc-windows-gnu', 'x86_64-pc-windows-msvc')) { throw "Pass -Target: rustc's host is $Target" }
 }
-# Forge has no MSVC funclets yet, so panic=unwind is only compared on GNU.
-$unwinds = $Target -eq 'x86_64-pc-windows-gnu'
-$askedUnwind = if ($PSCmdlet.ParameterSetName -eq 'program') { $Panic -eq 'unwind' } else { $Suite -eq 'Unwind' }
-if ($askedUnwind -and !$unwinds) { throw "panic=unwind is not implemented for $Target" }
 $dll = (Resolve-Path $Backend).Path
 $dir = New-Item -ItemType Directory -Force "target\win64-parity-$([guid]::NewGuid())"
 
@@ -28,7 +24,7 @@ function Compare-Program([string]$source, [string]$strategy) {
     $name = [IO.Path]::GetFileNameWithoutExtension($source)
     $expected = switch ($name) {
         'harness' { 101 }           # Intentionally failing libtest cases.
-        'double_panic' { -1073740791 } # Windows fail-fast in the panic runtime.
+        { $_ -in @('double_panic', 'extern_c_abort') } { -1073740791 } # Windows fail-fast in the panic runtime.
         default { 0 }
     }
     foreach ($opt in $OptLevels) {
@@ -80,9 +76,7 @@ if ($PSCmdlet.ParameterSetName -eq 'program' -or $Suite -eq 'Smoke') {
     if ($Suite -in @('Rust', 'All')) {
         foreach ($file in Get-ChildItem tests\rust\*.rs) { Compare-Program $file.FullName 'abort' }
     }
-    if ($Suite -eq 'All' -and !$unwinds) {
-        Write-Warning "Skipping the unwind suite: panic=unwind is not implemented for $Target"
-    } elseif ($Suite -in @('Unwind', 'All')) {
+    if ($Suite -in @('Unwind', 'All')) {
         foreach ($file in Get-ChildItem tests\rust_unwind\*.rs) { Compare-Program $file.FullName 'unwind' }
     }
 }
