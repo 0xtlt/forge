@@ -3352,7 +3352,8 @@ mod tests {
         // Nonexistent path matches lexically by components, respecting boundaries.
         let r_nonexistent = resolve_root_with_env(&home, Path::new("/nonexistent/a/b/sub"), None);
         assert_eq!(r_nonexistent.path, dir.join("store-nonexistent"));
-        assert_eq!(r_nonexistent.source, StoreSource::ProjectConfig(PathBuf::from("/nonexistent/a/b")));
+        // `home.join` keeps a rooted key as is on Unix and gives it `home`'s drive on Windows.
+        assert_eq!(r_nonexistent.source, StoreSource::ProjectConfig(home.join("/nonexistent/a/b")));
         let r_nonexistent_sibling = resolve_root_with_env(&home, Path::new("/nonexistent/a/b2"), None);
         assert_eq!(r_nonexistent_sibling.path, home.join("custom-global"));
         assert_eq!(r_nonexistent_sibling.source, StoreSource::GlobalConfig);
