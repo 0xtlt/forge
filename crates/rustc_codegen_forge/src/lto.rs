@@ -41,10 +41,15 @@
 //!   merge are linked again from their rlibs ([`relink_upstream_objects`]).
 //!
 //! Crates without such a file (the prebuilt std, LLVM-compiled crates) are
-//! boundaries. A boundary that is not from the sysroot could reference a
-//! dependency's function the module made local, and pull that dependency's
-//! object in next to the module's copy: the executable (or dylib) is then
-//! built without the whole-program step.
+//! boundaries. For a non-sysroot boundary whose rlib holds native relocatable
+//! objects (not bitcode-only archives or deferred stubs), Forge scans its
+//! archive members for undefined external references
+//! ([`scan_opaque_rlib_refs`]), pins those symbols in [`Exports`] so the
+//! merged module keeps them defined and writable, and runs whole-program LTO
+//! across the remaining Forge-built crates while linking the opaque rlib
+//! alongside. Only if an opaque boundary cannot be scanned (e.g. a
+//! bitcode-only `-C linker-plugin-lto` archive) does the executable (or dylib)
+//! fall back to building without the whole-program step.
 
 pub(crate) mod library;
 mod pruned;
@@ -77,44 +82,92 @@ pub(crate) enum Role {
     Write(PathBuf),
     /// Link the modules at these paths into the crate module.
     ///
-    /// `exports` is `None` for an executable: nothing outside the program
-    /// names a function only Rust code references. A Rust `dylib` gives the
-    /// names other images link against ([`Exports`]): they stay roots of
-    /// the reachability walk and keep their linkage.
-    Link { paths: Vec<PathBuf>, helpers: Vec<AssemblyHelper>, localize_statics: bool, exports: Option<Exports> },
+    /// `exports` is `None` for an executable with no opaque boundary pins:
+    /// nothing outside the program names a function only Rust code references.
+    /// A Rust `dylib` (or wasm `cdylib`) gives the names other images link
+    /// against ([`Exports`]), and an executable or dylib with opaque
+    /// non-sysroot dependencies unions in the symbols those opaque rlibs
+    /// reference: they stay roots of the reachability walk, keep their
+    /// linkage, and are not frozen or localized.
+    Link {
+        paths: Vec<PathBuf>,
+        helpers: Vec<AssemblyHelper>,
+        localize_statics: bool,
+        exports: Option<Exports>,
+        opaque_crates: usize,
+    },
 }
 
-/// The export contract of a Rust `dylib` linked by the whole-program step
-/// (`FORGE_DYLIB_LTO=1`): what rustc hands the linker as the dylib's
-/// exported symbols (`CrateInfo::exported_symbols`), i.e. the Rust-level
-/// exports of this crate and of every crate it links statically (public
-/// items, what their inline and generic functions reach, shared generics),
-/// the `#[no_mangle]`/`extern` symbols, and the crate metadata symbol.
+/// Symbols that must remain visible across the whole-program boundary:
+///
+/// * For a Rust `dylib` or wasm `cdylib`, its export contract
+///   (`CrateInfo::exported_symbols`, metadata symbol included).
+/// * For partial whole-program LTO with opaque non-sysroot dependencies
+///   (e.g. LLVM-fallback rlibs), every undefined external symbol referenced
+///   by those opaque rlibs.
+///
 /// Sorted and deduplicated: it is part of the cache keys.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Exports(Vec<String>);
+pub(crate) struct Exports {
+    names: Vec<String>,
+    /// Number of symbols from a `dylib`/`cdylib` export contract (`Some` iff
+    /// linking a `dylib`/`cdylib`).
+    dylib_exports: Option<usize>,
+    /// Number of unique symbols pinned for opaque non-sysroot boundary crates.
+    opaque_pins: usize,
+}
 
 impl Exports {
+    /// Export contract of a `dylib` or `cdylib`.
     pub(crate) fn new(names: impl IntoIterator<Item = String>) -> Exports {
+        let names = Self::normalize(names);
+        let count = names.len();
+        Exports { names, dylib_exports: Some(count), opaque_pins: 0 }
+    }
+
+    /// Boundary pins for an executable with opaque non-sysroot crates.
+    pub(crate) fn opaque_boundary(names: impl IntoIterator<Item = String>) -> Exports {
+        let names = Self::normalize(names);
+        let count = names.len();
+        Exports { names, dylib_exports: None, opaque_pins: count }
+    }
+
+    /// Unions opaque-boundary pins into an existing `dylib`/`cdylib` export contract.
+    pub(crate) fn with_opaque_boundary(self, boundary_refs: impl IntoIterator<Item = String>) -> Exports {
+        let pins = Self::normalize(boundary_refs);
+        let opaque_pins = pins.len();
+        let names = Self::normalize(self.names.into_iter().chain(pins));
+        Exports { names, dylib_exports: self.dylib_exports, opaque_pins }
+    }
+
+    fn normalize(names: impl IntoIterator<Item = String>) -> Vec<String> {
         let mut names: Vec<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
         names.sort_unstable();
         names.dedup();
-        Exports(names)
+        names
     }
 
     pub(crate) fn contains(&self, name: &str) -> bool {
-        self.0.binary_search_by(|n| n.as_str().cmp(name)).is_ok()
+        self.names.binary_search_by(|n| n.as_str().cmp(name)).is_ok()
     }
 
     pub(crate) fn names(&self) -> &[String] {
-        &self.0
+        &self.names
+    }
+
+    pub(crate) fn dylib_export_count(&self) -> Option<usize> {
+        self.dylib_exports
+    }
+
+    pub(crate) fn opaque_pin_count(&self) -> usize {
+        self.opaque_pins
     }
 
     /// Adds the contract to a cache key.
     pub(crate) fn key_into(&self, k: &mut Key) {
         k.field(b"dylib exports 1");
-        k.field(&(self.0.len() as u64).to_le_bytes());
-        for n in &self.0 {
+        k.field(&(self.names.len() as u64).to_le_bytes());
+        for n in &self.names {
             k.field(n.as_bytes());
         }
     }
@@ -332,6 +385,124 @@ pub(crate) fn check_cli_crate_types(sess: &rustc_session::Session, types: &[Crat
     }
 }
 
+/// Raw LLVM bitcode stream magic (`"BC\xc0\xde"`).
+const LLVM_BITCODE_MAGIC: &[u8; 4] = b"BC\xc0\xde";
+/// Wrapped LLVM bitcode magic (little-endian `0x0B17C0DE`).
+const LLVM_BITCODE_WRAPPER_MAGIC: &[u8; 4] = &[0xde, 0xc0, 0x17, 0x0b];
+
+/// Converts an object-file symbol spelling back into its canonical Forge IR
+/// symbol name (the inverse of [`crate::asm_symbol_name`]).
+///
+/// * On Darwin/Mach-O, normal symbols carry a leading `_` prefix that Forge IR
+///   omits, while verbatim non-underscored symbols carry a `\x01` marker in IR.
+/// * On ELF and 64-bit COFF, object-file and canonical IR names match directly.
+fn object_symbol_to_canonical(name: &str, darwin: bool) -> String {
+    if darwin {
+        match name.strip_prefix('_') {
+            Some(stripped) => stripped.to_string(),
+            None => format!("\x01{name}"),
+        }
+    } else {
+        name.to_string()
+    }
+}
+
+/// Scans an opaque `.rlib` (e.g. an LLVM-fallback dependency or a crate with
+/// unmergeable assembly) and collects every undefined external symbol it
+/// references, normalized to canonical Forge IR symbol names and excluding
+/// symbols strongly defined within the `.rlib` itself.
+///
+/// Returns `Err(())` if the archive cannot be scanned soundly — for example,
+/// a bitcode-only `-C linker-plugin-lto` archive, a thin archive, a deferred
+/// Forge stub `.rlib`, an unsupported object format, or a corrupt member — so
+/// the caller can gracefully fall back to building without whole-program LTO.
+pub(crate) fn scan_opaque_rlib_refs(rlib: &Path, target: &rustc_target::spec::Target) -> Result<Vec<String>, ()> {
+    let format = match target.binary_format {
+        rustc_target::spec::BinaryFormat::Elf => object::BinaryFormat::Elf,
+        rustc_target::spec::BinaryFormat::MachO => object::BinaryFormat::MachO,
+        rustc_target::spec::BinaryFormat::Coff => object::BinaryFormat::Coff,
+        _ => return Err(()),
+    };
+    scan_opaque_rlib_refs_for(rlib, format, target.is_like_darwin)
+}
+
+fn is_llvm_bitcode(bytes: &[u8]) -> bool {
+    bytes.starts_with(LLVM_BITCODE_MAGIC) || bytes.starts_with(LLVM_BITCODE_WRAPPER_MAGIC)
+}
+
+fn scan_opaque_rlib_refs_for(rlib: &Path, format: object::BinaryFormat, darwin: bool) -> Result<Vec<String>, ()> {
+    use object::read::{ReadCache, archive::ArchiveFile};
+    use object::{Object as _, ObjectKind, ObjectSymbol as _, SymbolKind};
+
+    let f = std::fs::File::open(rlib).map_err(|_| ())?;
+    let file = ReadCache::new(f);
+    let archive = ArchiveFile::parse(&file).map_err(|_| ())?;
+    if archive.is_thin() {
+        return Err(());
+    }
+
+    let mut strong_defs = rustc_hash::FxHashSet::<String>::default();
+    let mut undef_refs = rustc_hash::FxHashSet::<String>::default();
+
+    for member in archive.members() {
+        let member = member.map_err(|_| ())?;
+        let name = member.name();
+        if name == b"lib.rmeta"
+            || name == b"rust.metadata.bin"
+            || name == b"/"
+            || name == b"//"
+            || name == b"/SYM64/"
+            || name.starts_with(b"__.SYMDEF")
+        {
+            continue;
+        }
+        let bytes = member.data(&file).map_err(|_| ())?;
+        if is_llvm_bitcode(bytes) || bytes.starts_with(b"!<arch>\n") || bytes.starts_with(b"!<thin>\n") {
+            return Err(());
+        }
+        // Windows COFF short import library entries (bundled `.dll.lib` stubs)
+        // carry no undefined references back into Rust crates.
+        if format == object::BinaryFormat::Coff && bytes.starts_with(&[0x00, 0x00, 0xff, 0xff]) {
+            continue;
+        }
+        let is_object_member = name.ends_with(b".o") || name.ends_with(b".obj") || name.ends_with(b".bc");
+        let obj = match object::File::parse(bytes) {
+            Ok(obj) if obj.format() == format && obj.kind() == ObjectKind::Relocatable => obj,
+            _ if is_object_member => return Err(()),
+            _ => continue,
+        };
+        for sym in obj.symbols() {
+            if matches!(sym.kind(), SymbolKind::File | SymbolKind::Section) {
+                continue;
+            }
+            let name_bytes = sym.name_bytes().map_err(|_| ())?;
+            if name_bytes.is_empty() {
+                continue;
+            }
+            let Ok(raw_name) = std::str::from_utf8(name_bytes) else {
+                continue;
+            };
+            let canonical = object_symbol_to_canonical(raw_name, darwin);
+            if sym.is_definition() {
+                // A deferred Forge stub carries no real native objects, so its
+                // archive does not contain the crate's true external references.
+                if canonical.starts_with(DEFERRED_SYMBOL_PREFIX) {
+                    return Err(());
+                }
+                if !sym.is_local() && !sym.is_weak() && !sym.is_common() {
+                    strong_defs.insert(canonical);
+                }
+            } else if sym.is_undefined() && !sym.is_local() {
+                undef_refs.insert(canonical);
+            }
+        }
+    }
+
+    let mut refs: Vec<String> = undef_refs.into_iter().filter(|n| !strong_defs.contains(n)).collect();
+    refs.sort_unstable();
+    Ok(refs)
+}
+
 /// Read the generated assembly member separately, or reject any assembly
 /// that cannot accompany the merged Rust module.
 fn assembly_helper(rlib: &Path, ir: &Path, allow_helpers: bool) -> Result<Option<Box<[u8]>>, ()> {
@@ -522,6 +693,8 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     let Some(list) = formats.get(&crate_type) else { return Role::None };
     let mut deps = Vec::new();
     let mut helpers = Vec::new();
+    let mut boundary_refs = Vec::new();
+    let mut opaque_crates = 0usize;
     let allow_helpers = tcx.sess.target.os == rustc_target::spec::Os::Linux
         && tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
         && tcx.sess.opts.output_types.should_link()
@@ -544,14 +717,44 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         if ir.is_file() {
             if cli_requested(tcx.sess) {
                 match assembly_helper(rlib, &ir, allow_helpers) {
-                    Ok(Some(bytes)) => helpers.push(AssemblyHelper { module: ir.clone(), bytes }),
-                    Ok(None) => {}
-                    Err(()) => return note(tcx, &format!("crate `{}` has assembly", tcx.crate_name(cnum))),
+                    Ok(Some(bytes)) => {
+                        helpers.push(AssemblyHelper { module: ir.clone(), bytes });
+                        deps.push(ir);
+                    }
+                    Ok(None) => deps.push(ir),
+                    Err(()) => match scan_opaque_rlib_refs(rlib, &tcx.sess.target) {
+                        Ok(refs) => {
+                            if crate::env_flag("FORGE_TIME") {
+                                eprintln!(
+                                    "[forge] LTO: keeping crate `{}` opaque (assembly; {} boundary refs)",
+                                    tcx.crate_name(cnum),
+                                    refs.len()
+                                );
+                            }
+                            boundary_refs.extend(refs);
+                            opaque_crates += 1;
+                        }
+                        Err(()) => return note(tcx, &format!("crate `{}` has assembly", tcx.crate_name(cnum))),
+                    },
                 }
+            } else {
+                deps.push(ir);
             }
-            deps.push(ir);
         } else if !(rlib.starts_with(&sysroot_libs) || tcx.is_compiler_builtins(cnum)) {
-            return note(tcx, &format!("crate `{}` has no Forge IR", tcx.crate_name(cnum)));
+            match scan_opaque_rlib_refs(rlib, &tcx.sess.target) {
+                Ok(refs) => {
+                    if crate::env_flag("FORGE_TIME") {
+                        eprintln!(
+                            "[forge] LTO: keeping crate `{}` opaque (no Forge IR; {} boundary refs)",
+                            tcx.crate_name(cnum),
+                            refs.len()
+                        );
+                    }
+                    boundary_refs.extend(refs);
+                    opaque_crates += 1;
+                }
+                Err(()) => return note(tcx, &format!("crate `{}` has no Forge IR", tcx.crate_name(cnum))),
+            }
         }
     }
     deps.sort();
@@ -560,14 +763,19 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     if dylib || cdylib {
         // Statics keep their linkage: the export contract names data too,
         // and a dylib's import cells are not this step's to fold.
-        return Role::Link { paths: deps, helpers, localize_statics: false, exports: Some(dylib_exports(tcx, crate_type)) };
+        let mut exports = dylib_exports(tcx, crate_type);
+        if opaque_crates > 0 {
+            exports = exports.with_opaque_boundary(boundary_refs);
+        }
+        return Role::Link { paths: deps, helpers, localize_statics: false, exports: Some(exports), opaque_crates };
     }
     let localize_statics = crate::is_win64(&tcx.sess.target)
         && tcx.sess.opts.debuginfo == rustc_session::config::DebugInfo::None
         && tcx.sess.opts.cg.link_dead_code != Some(true)
         && !tcx.sess.opts.unstable_opts.export_executable_symbols
         && tcx.sess.opts.cg.link_args.is_empty();
-    Role::Link { paths: deps, helpers, localize_statics, exports: None }
+    let exports = (!boundary_refs.is_empty()).then(|| Exports::opaque_boundary(boundary_refs));
+    Role::Link { paths: deps, helpers, localize_statics, exports, opaque_crates }
 }
 
 // ---- libraries without native code ----
@@ -2419,6 +2627,522 @@ fn a_rust_dylib_links_its_rlibs_end_to_end() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
     assert!(stdout.contains("all passed"), "{stdout}");
+}
+
+#[cfg(test)]
+fn make_test_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = b"!<arch>\n".to_vec();
+    for &(name, data) in members {
+        assert!(name.len() <= 16, "test archive helper expects short member name: {name}");
+        out.extend_from_slice(format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", 0, 0, 0, 644, data.len()).as_bytes());
+        out.extend_from_slice(data);
+        if data.len() % 2 != 0 {
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+#[test]
+fn scan_opaque_rlib_refs_extracts_external_refs_across_formats() {
+    use object::{Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope, write};
+
+    // Round-trip check for canonicalization vs assembler spelling.
+    for darwin in [false, true] {
+        for raw in ["_ZN4dep1fE", "__ZN4dep1fE", "_plain", "raw_no_underscore"] {
+            let canon = object_symbol_to_canonical(raw, darwin);
+            assert_eq!(crate::asm_symbol_name(&canon, darwin), raw, "darwin={darwin} raw={raw}");
+        }
+    }
+    assert_eq!(object_symbol_to_canonical("__ZN4dep1fE", true), "_ZN4dep1fE");
+    assert_eq!(object_symbol_to_canonical("_plain", true), "plain");
+    assert_eq!(object_symbol_to_canonical("raw_no_underscore", true), "\x01raw_no_underscore");
+    assert_eq!(object_symbol_to_canonical("_ZN4dep1fE", false), "_ZN4dep1fE");
+
+    let dir = std::env::temp_dir().join(format!("forge-opaque-scan-formats-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for (format, arch, darwin) in [
+        (BinaryFormat::Elf, Architecture::X86_64, false),
+        (BinaryFormat::MachO, Architecture::Aarch64, true),
+        (BinaryFormat::Coff, Architecture::X86_64, false),
+    ] {
+        let sym = |name: &str| crate::asm_symbol_name(name, darwin).into_bytes();
+
+        let mut obj1 = write::Object::new(format, arch, Endianness::Little);
+        obj1.set_mangling(write::Mangling::None);
+        let text1 = obj1.section_id(write::StandardSection::Text);
+        obj1.append_section_data(text1, &[0; 32], 4);
+        // Strong definition inside member 1.
+        obj1.add_symbol(write::Symbol {
+            name: sym("intra_strong"),
+            value: 0,
+            size: 8,
+            kind: SymbolKind::Text,
+            scope: SymbolScope::Dynamic,
+            weak: false,
+            section: write::SymbolSection::Section(text1),
+            flags: SymbolFlags::None,
+        });
+        // Weak definition inside member 1 (should NOT suppress external pin).
+        obj1.add_symbol(write::Symbol {
+            name: sym("intra_weak"),
+            value: 8,
+            size: 8,
+            kind: SymbolKind::Text,
+            scope: SymbolScope::Dynamic,
+            weak: true,
+            section: write::SymbolSection::Section(text1),
+            flags: SymbolFlags::None,
+        });
+        // Local definition inside member 1.
+        obj1.add_symbol(write::Symbol {
+            name: sym("intra_local"),
+            value: 16,
+            size: 8,
+            kind: SymbolKind::Text,
+            scope: SymbolScope::Compilation,
+            weak: false,
+            section: write::SymbolSection::Section(text1),
+            flags: SymbolFlags::None,
+        });
+        // External undefined references from member 1 (including a verbatim
+        // non-underscored symbol on Mach-O).
+        let ext1: &[&str] = if darwin {
+            &["_ZN9forge_dep10keep_aliveE", "forge_dep_static", "intra_weak", "\x01raw_verbatim"]
+        } else {
+            &["_ZN9forge_dep10keep_aliveE", "forge_dep_static", "intra_weak"]
+        };
+        for &ext in ext1 {
+            obj1.add_symbol(write::Symbol {
+                name: sym(ext),
+                value: 0,
+                size: 0,
+                kind: SymbolKind::Unknown,
+                scope: SymbolScope::Dynamic,
+                weak: false,
+                section: write::SymbolSection::Undefined,
+                flags: SymbolFlags::None,
+            });
+        }
+        let bytes1 = obj1.write().unwrap();
+
+        let mut obj2 = write::Object::new(format, arch, Endianness::Little);
+        obj2.set_mangling(write::Mangling::None);
+        let text2 = obj2.section_id(write::StandardSection::Text);
+        obj2.append_section_data(text2, &[0; 16], 4);
+        obj2.add_symbol(write::Symbol {
+            name: sym("other_strong"),
+            value: 0,
+            size: 8,
+            kind: SymbolKind::Text,
+            scope: SymbolScope::Dynamic,
+            weak: false,
+            section: write::SymbolSection::Section(text2),
+            flags: SymbolFlags::None,
+        });
+        for ext in ["intra_strong", "_RNvC9forge_dep6helper"] {
+            obj2.add_symbol(write::Symbol {
+                name: sym(ext),
+                value: 0,
+                size: 0,
+                kind: SymbolKind::Unknown,
+                scope: SymbolScope::Dynamic,
+                weak: false,
+                section: write::SymbolSection::Undefined,
+                flags: SymbolFlags::None,
+            });
+        }
+        let bytes2 = obj2.write().unwrap();
+
+        let rlib = dir.join(format!("libopaque-{format:?}.rlib"));
+        let archive = make_test_archive(&[
+            ("/", &[0, 0, 0, 0]),
+            ("lib.rmeta", b"not an object file at all"),
+            ("m1.rcgu.o", &bytes1),
+            ("m2.rcgu.o", &bytes2),
+        ]);
+        std::fs::write(&rlib, archive).unwrap();
+
+        let refs = scan_opaque_rlib_refs_for(&rlib, format, darwin)
+            .unwrap_or_else(|()| panic!("failed to scan {format:?}"));
+        let expected: Vec<&str> = if darwin {
+            vec![
+                "\x01raw_verbatim",
+                "_RNvC9forge_dep6helper",
+                "_ZN9forge_dep10keep_aliveE",
+                "forge_dep_static",
+                "intra_weak",
+            ]
+        } else {
+            vec![
+                "_RNvC9forge_dep6helper",
+                "_ZN9forge_dep10keep_aliveE",
+                "forge_dep_static",
+                "intra_weak",
+            ]
+        };
+        assert_eq!(refs, expected, "{format:?}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scan_opaque_rlib_refs_rejects_bitcode_and_deferred_archives() {
+    use object::{Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope, write};
+
+    let dir = std::env::temp_dir().join(format!("forge-opaque-scan-reject-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Raw LLVM bitcode (`BC\xc0\xde`) in a `.rcgu.o` member must return Err(()).
+    let raw_bc = dir.join("librawbc.rlib");
+    std::fs::write(&raw_bc, make_test_archive(&[("lib.rmeta", b"meta"), ("cgu0.rcgu.o", b"BC\xc0\xde\x35\x14\x00\x00")])).unwrap();
+    assert_eq!(scan_opaque_rlib_refs_for(&raw_bc, BinaryFormat::Elf, false), Err(()));
+    assert_eq!(scan_opaque_rlib_refs_for(&raw_bc, BinaryFormat::MachO, true), Err(()));
+    assert_eq!(scan_opaque_rlib_refs_for(&raw_bc, BinaryFormat::Coff, false), Err(()));
+
+    // Bitcode wrapper (`\xde\xc0\x17\x0b`) in a `.rcgu.o` member must return Err(()).
+    let wrapped_bc = dir.join("libwrapbc.rlib");
+    std::fs::write(&wrapped_bc, make_test_archive(&[("lib.rmeta", b"meta"), ("cgu0.rcgu.o", b"\xde\xc0\x17\x0b\x00\x00\x00\x00")])).unwrap();
+    assert_eq!(scan_opaque_rlib_refs_for(&wrapped_bc, BinaryFormat::MachO, true), Err(()));
+
+    // Corrupt `.rcgu.o` member must return Err(()).
+    let corrupt = dir.join("libcorrupt.rlib");
+    std::fs::write(&corrupt, make_test_archive(&[("cgu0.rcgu.o", b"not valid object bytes")])).unwrap();
+    assert_eq!(scan_opaque_rlib_refs_for(&corrupt, BinaryFormat::Elf, false), Err(()));
+
+    // Deferred Forge stub `.rlib` must return Err(()).
+    let mut stub_obj = write::Object::new(BinaryFormat::MachO, Architecture::Aarch64, Endianness::Little);
+    let text = stub_obj.section_id(write::StandardSection::Text);
+    stub_obj.append_section_data(text, &[0; 4], 4);
+    stub_obj.add_symbol(write::Symbol {
+        name: stub_marker("dep_deadbeef").into_bytes(),
+        value: 0,
+        size: 4,
+        kind: SymbolKind::Text,
+        scope: SymbolScope::Dynamic,
+        weak: false,
+        section: write::SymbolSection::Section(text),
+        flags: SymbolFlags::None,
+    });
+    let stub_rlib = dir.join("libstub.rlib");
+    std::fs::write(&stub_rlib, make_test_archive(&[("lib.rmeta", b"meta"), ("stub.rcgu.o", &stub_obj.write().unwrap())])).unwrap();
+    assert_eq!(scan_opaque_rlib_refs_for(&stub_rlib, BinaryFormat::MachO, true), Err(()));
+
+    // Metadata-only `.rlib` (no `.o` members) succeeds with zero refs.
+    let meta_only = dir.join("libmeta.rlib");
+    std::fs::write(&meta_only, make_test_archive(&[("lib.rmeta", b"meta")])).unwrap();
+    assert_eq!(scan_opaque_rlib_refs_for(&meta_only, BinaryFormat::Elf, false), Ok(Vec::new()));
+
+    // Missing archive returns Err(()).
+    assert_eq!(scan_opaque_rlib_refs_for(&dir.join("missing.rlib"), BinaryFormat::Elf, false), Err(()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opaque_boundary_exports_protect_statics_and_distinguish_dylib() {
+    let mut m = ir::parse::parse_module(concat!(
+        "data @pinned hidden bss align 4 zero 4\n",
+        "data @free hidden bss align 4 zero 4\n",
+        "func @main() -> i64 export {\nblock0:\n",
+        "  v0 = symbol_addr @pinned\n  v1 = load.i32 notrap aligned v0\n",
+        "  v2 = symbol_addr @free\n  v3 = load.i32 notrap aligned v2\n",
+        "  v4 = iadd v1, v3\n  v5 = sext.i64 v4\n  return v5\n}\n",
+    )).unwrap();
+    let private: std::collections::HashSet<String> = ["pinned", "free"].map(String::from).into();
+    let boundary = Exports::opaque_boundary(["pinned".to_string(), "pinned".to_string()]);
+    assert_eq!(boundary.dylib_export_count(), None);
+    assert_eq!(boundary.opaque_pin_count(), 1);
+    assert!(!internalizable("pinned", &private, &Default::default(), Some(&boundary)));
+    assert!(internalizable("free", &private, &Default::default(), Some(&boundary)));
+    // Only `@free` becomes read-only; `@pinned` remains writable for the opaque crate.
+    assert_eq!(freeze_unwritten_statics(&mut m, &private, &Default::default(), Some(&boundary)), 1);
+    let kind = |n: &str| m.decls.data(m.decls.data_by_name(n).unwrap()).kind;
+    assert_eq!(kind("pinned"), ir::DataKind::Zeroed);
+    assert_eq!(kind("free"), ir::DataKind::ReadOnly);
+
+    // Unioning into a dylib export contract preserves both counts distinctly.
+    let combined = Exports::new(["api_a".to_string(), "api_b".to_string()])
+        .with_opaque_boundary(["api_b".to_string(), "opaque_pin".to_string()]);
+    assert_eq!(combined.dylib_export_count(), Some(2));
+    assert_eq!(combined.opaque_pin_count(), 2);
+    assert_eq!(combined.names(), ["api_a", "api_b", "opaque_pin"]);
+}
+
+/// Real end-to-end 3-crate partial whole-program LTO test:
+///   `forge_dep` (Forge) -> `llvm_mid` (stock LLVM) -> `forge_exe` (Forge)
+/// under `FORGE_LTO=1`, `FORGE_LTO=1 FORGE_LTO_PRUNE=1`, `-C lto=thin`, and
+/// `-C lto=fat`, plus a real stock-LLVM `-C linker-plugin-lto` bitcode-only
+/// `.rlib` verifying `scan_opaque_rlib_refs` returns `Err(())` and falls back.
+#[cfg(unix)]
+#[test]
+fn partial_lto_across_opaque_llvm_crate_end_to_end() {
+    use std::process::Command;
+
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!("forge-partial-lto-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let dep_rs = dir.join("forge_dep.rs");
+    let mid_rs = dir.join("llvm_mid.rs");
+    let exe_rs = dir.join("forge_exe.rs");
+
+    std::fs::write(
+        &dep_rs,
+        r#"
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// Private static mutated ONLY via `#[inline]` function inlined into `llvm_mid`,
+// and only read in `forge_exe`: must NOT be frozen to read-only by Forge LTO.
+static PRIVATE_COUNTER: AtomicU64 = AtomicU64::new(10);
+
+// Public static mutated by `llvm_mid` and read by `forge_exe`.
+pub static SHARED_VAL: AtomicU64 = AtomicU64::new(100);
+
+// Private static only read by `forge_exe` (never referenced by `llvm_mid`).
+static UNTOUCHED_PRIVATE: AtomicU64 = AtomicU64::new(77);
+
+#[inline]
+pub fn bump_counter(delta: u64) -> u64 {
+    PRIVATE_COUNTER.fetch_add(delta, Ordering::SeqCst)
+}
+
+#[inline]
+pub fn read_counter() -> u64 {
+    PRIVATE_COUNTER.load(Ordering::SeqCst)
+}
+
+#[inline]
+pub fn read_untouched() -> u64 {
+    UNTOUCHED_PRIVATE.load(Ordering::SeqCst)
+}
+
+#[inline(never)]
+pub fn used_by_llvm_only(x: u64) -> u64 {
+    x.wrapping_mul(7).wrapping_add(3)
+}
+
+#[inline(never)]
+pub fn used_by_exe_only(x: u64) -> u64 {
+    x.wrapping_mul(11).wrapping_add(5)
+}
+
+#[inline(never)]
+pub fn generic_op<T: Copy + Into<u64>>(v: T) -> u64 {
+    v.into().wrapping_mul(3).wrapping_add(1)
+}
+
+#[inline(never)]
+pub fn unused_dead_sentinel(x: u64) -> u64 {
+    x.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xdead_beef
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &mid_rs,
+        r#"
+use std::sync::atomic::Ordering;
+
+pub use forge_dep::used_by_exe_only as reexported_dep_fn;
+
+#[inline(never)]
+pub fn mid_entry(x: u64) -> u64 {
+    let from_dep = forge_dep::used_by_llvm_only(x);
+    let g = forge_dep::generic_op(x as u32);
+    let prev = forge_dep::bump_counter(32);
+    forge_dep::SHARED_VAL.fetch_add(23, Ordering::SeqCst);
+    from_dep + g + prev
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &exe_rs,
+        r#"
+use std::sync::atomic::Ordering;
+
+fn main() {
+    let mid = llvm_mid::mid_entry(7);
+    let direct = llvm_mid::reexported_dep_fn(9) + forge_dep::generic_op(7u32);
+    let counter = forge_dep::read_counter();
+    let shared = forge_dep::SHARED_VAL.load(Ordering::SeqCst);
+    let untouched = forge_dep::read_untouched();
+    println!("mid={mid} direct={direct} counter={counter} shared={shared} untouched={untouched}");
+}
+"#,
+    )
+    .unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    // 1. Test `FORGE_LTO=1` (both eager and `FORGE_LTO_PRUNE=1`) and `-C lto=thin`/`fat`.
+    let modes: &[(&str, bool, Option<&str>, bool)] = &[
+        ("env-eager", false, None, false),
+        ("env-prune", false, None, true),
+        ("cli-thin", true, Some("thin"), false),
+        ("cli-fat", true, Some("fat"), false),
+    ];
+
+    for &(label, cli_lto, lto_arg, prune) in modes {
+        let sub = dir.join(label);
+        std::fs::create_dir_all(&sub).unwrap();
+        let dep_rlib = sub.join("libforge_dep.rlib");
+        let mid_rlib = sub.join("libllvm_mid.rlib");
+        let bin = sub.join("forge_exe");
+
+        // Compile `forge_dep` with Forge backend.
+        let mut dep_cmd = clean_cmd();
+        dep_cmd
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-Copt-level=2", "-Cpanic=abort", "--crate-type=rlib", "--crate-name=forge_dep"])
+            .arg(&dep_rs)
+            .arg("-o")
+            .arg(&dep_rlib);
+        if cli_lto {
+            dep_cmd.arg("-Clinker-plugin-lto");
+        } else {
+            dep_cmd.env("FORGE_LTO", "1");
+        }
+        let dep_out = dep_cmd.output().unwrap();
+        assert!(dep_out.status.success(), "{label} forge_dep failed:\n{}", String::from_utf8_lossy(&dep_out.stderr));
+        assert!(sidecar(&dep_rlib).is_file(), "{label}: forge_dep missing .forge-lto sidecar");
+
+        // Compile `llvm_mid` with stock LLVM (no `-Zcodegen-backend`, no `.forge-lto`).
+        let mid_out = clean_cmd()
+            .args(["--edition=2024", "-Copt-level=2", "-Cpanic=abort", "--crate-type=rlib", "--crate-name=llvm_mid"])
+            .arg("--extern")
+            .arg(format!("forge_dep={}", dep_rlib.display()))
+            .arg(&mid_rs)
+            .arg("-o")
+            .arg(&mid_rlib)
+            .output()
+            .unwrap();
+        assert!(mid_out.status.success(), "{label} llvm_mid failed:\n{}", String::from_utf8_lossy(&mid_out.stderr));
+        assert!(!sidecar(&mid_rlib).is_file(), "{label}: llvm_mid should not have .forge-lto");
+
+        // Compile & link `forge_exe` with Forge backend.
+        let mut exe_cmd = clean_cmd();
+        exe_cmd
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-Copt-level=2", "-Cpanic=abort", "--crate-name=forge_exe"])
+            .arg("-L")
+            .arg(&sub)
+            .arg("--extern")
+            .arg(format!("forge_dep={}", dep_rlib.display()))
+            .arg("--extern")
+            .arg(format!("llvm_mid={}", mid_rlib.display()))
+            .arg(&exe_rs)
+            .arg("-o")
+            .arg(&bin)
+            .env("FORGE_TIME", "1");
+        if let Some(arg) = lto_arg {
+            exe_cmd.arg(format!("-Clto={arg}"));
+        } else {
+            exe_cmd.env("FORGE_LTO", "1");
+        }
+        if prune {
+            exe_cmd.env("FORGE_LTO_PRUNE", "1");
+        }
+        let exe_out = exe_cmd.output().unwrap();
+        let exe_err = String::from_utf8_lossy(&exe_out.stderr);
+        assert!(exe_out.status.success(), "{label} forge_exe failed:\n{exe_err}");
+        assert!(!exe_err.contains("has no Forge IR"), "{label}: unexpectedly fell back:\n{exe_err}");
+        assert!(exe_err.contains("whole program of 2 crates"), "{label}: whole-program LTO did not merge forge_dep + forge_exe:\n{exe_err}");
+        assert!(exe_err.contains("1 opaque crate pinning"), "{label}: missing opaque-boundary diagnostic:\n{exe_err}");
+        assert!(!exe_err.contains("dylib exporting"), "{label}: executable logged as dylib:\n{exe_err}");
+
+        // Execute and check exact runtime output.
+        let run = Command::new(&bin).output().unwrap();
+        assert!(run.status.success(), "{label} binary failed:\n{}", String::from_utf8_lossy(&run.stderr));
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        // mid = (7*7 + 3) + (7*3 + 1) + 10 = 84; direct = (9*11 + 5) + (7*3 + 1) = 126; counter = 10 + 32 = 42; shared = 100 + 23 = 123; untouched = 77.
+        assert_eq!(stdout.trim(), "mid=84 direct=126 counter=42 shared=123 untouched=77", "{label}: wrong output");
+
+        // Verify symbol survival vs dead-stripping in the linked binary.
+        let nm = Command::new("nm").arg(&bin).output().unwrap();
+        assert!(nm.status.success(), "{label}: nm failed");
+        let syms = String::from_utf8_lossy(&nm.stdout);
+        assert!(syms.contains("used_by_llvm_only"), "{label}: used_by_llvm_only missing from binary symbols");
+        assert!(!syms.contains("unused_dead_sentinel"), "{label}: unused_dead_sentinel was NOT dead-stripped!");
+    }
+
+    // 2. Real bitcode-only `.rlib` (`-C linker-plugin-lto` on stock LLVM):
+    // `scan_opaque_rlib_refs` must return `Err(())` and `FORGE_LTO=1` must fall
+    // back cleanly with the expected diagnostic rather than crashing.
+    let bc_dir = dir.join("bitcode");
+    std::fs::create_dir_all(&bc_dir).unwrap();
+    let dep_rlib = dir.join("env-eager/libforge_dep.rlib");
+    let bc_rlib = bc_dir.join("libllvm_mid.rlib");
+    let bc_out = clean_cmd()
+        .args(["--edition=2024", "-Copt-level=2", "-Cpanic=abort", "-Clinker-plugin-lto", "--crate-type=rlib", "--crate-name=llvm_mid"])
+        .arg("--extern")
+        .arg(format!("forge_dep={}", dep_rlib.display()))
+        .arg(&mid_rs)
+        .arg("-o")
+        .arg(&bc_rlib)
+        .output()
+        .unwrap();
+    assert!(bc_out.status.success(), "bitcode llvm_mid failed:\n{}", String::from_utf8_lossy(&bc_out.stderr));
+    let host_format = if cfg!(target_os = "macos") { object::BinaryFormat::MachO } else { object::BinaryFormat::Elf };
+    assert_eq!(
+        scan_opaque_rlib_refs_for(&bc_rlib, host_format, cfg!(target_os = "macos")),
+        Err(()),
+        "bitcode-only -Clinker-plugin-lto rlib must fail scan_opaque_rlib_refs"
+    );
+
+    // Trigger `lto::role` on the bitcode-only `.rlib` using a no-op linker so
+    // `rustc` computes `dependency_formats` and runs the full Forge LTO check,
+    // verifying the clean warning fallback without failing on raw bitcode.
+    let bc_fallback = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=2", "-Cpanic=abort", "-Clinker=true", "--crate-name=forge_exe"])
+        .arg("-L")
+        .arg(dir.join("env-eager"))
+        .arg("--extern")
+        .arg(format!("forge_dep={}", dep_rlib.display()))
+        .arg("--extern")
+        .arg(format!("llvm_mid={}", bc_rlib.display()))
+        .arg(&exe_rs)
+        .arg("-o")
+        .arg(bc_dir.join("forge_exe"))
+        .env("FORGE_LTO", "1")
+        .output()
+        .unwrap();
+    let bc_err = String::from_utf8_lossy(&bc_fallback.stderr);
+    assert!(bc_fallback.status.success(), "bitcode fallback failed:\n{bc_err}");
+    assert!(
+        bc_err.contains("FORGE_LTO: crate `llvm_mid` has no Forge IR: building without the whole-program step"),
+        "expected clean fallback warning for bitcode-only rlib, got:\n{bc_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn drops_upstream_objects(sess: &rustc_session::Session) -> bool {

@@ -610,7 +610,7 @@ pub(crate) fn note_deferred_deps(tcx: TyCtxt<'_>) {
 /// (or taken from an earlier link's), to be linked as this crate's own.
 pub(crate) fn deferred_objects(outputs: &rustc_session::config::OutputFilenames) -> Result<Vec<CompiledModule>, String> {
     let Some((deps, opts)) = DEFERRED.lock().unwrap().take() else { return Ok(Vec::new()) };
-    let merged = std::mem::take(&mut MERGED.lock().unwrap().paths);
+    let merged = MERGED.lock().unwrap().paths.clone();
     let todo: Vec<(String, PathBuf, PathBuf)> = deps
         .into_iter()
         .filter(|(_, module)| !merged.contains(module))
@@ -710,7 +710,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 }
             }
         }
-        crate::lto::Role::Link { paths, helpers, localize_statics, exports } => {
+        crate::lto::Role::Link { paths, helpers, localize_statics, exports, opaque_crates } => {
             // Debugging aid (with FORGE_LTO_NO_INTERNALIZE=1): link only the
             // dependencies whose path contains one of these words.
             let only: Option<Vec<String>> = std::env::var("FORGE_LTO_ONLY").ok().map(|v| v.split(',').map(str::to_string).collect());
@@ -809,7 +809,16 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             module.module = m;
             module.opts.threads = 0;
             if crate::env_flag("FORGE_TIME") {
-                let kind = exports.map_or(String::new(), |e| format!(", dylib exporting {}", e.names().len()));
+                use std::fmt::Write as _;
+                let mut kind = String::new();
+                if let Some(n) = exports.and_then(|e| e.dylib_export_count()) {
+                    let _ = write!(kind, ", dylib exporting {n}");
+                }
+                if *opaque_crates > 0 {
+                    let pins = exports.map_or(0, |e| e.opaque_pin_count());
+                    let noun = if *opaque_crates == 1 { "crate" } else { "crates" };
+                    let _ = write!(kind, ", {opaque_crates} opaque {noun} pinning {pins} boundary symbols");
+                }
                 eprintln!(
                     "[forge] {name}: whole program of {n} crates ({} fns, {internalized} made local, {frozen} statics read-only{kind}): read {t1:?}, linked {:?}",
                     module.module.defined_funcs().count(),
@@ -1035,26 +1044,34 @@ fn cross_assembly_uses_the_targets_c_compiler() {
 fn whole_program_keys_follow_the_export_contract() {
     use crate::lto::{Exports, Role};
     let m = crate::backend::ir::parse::parse_module("func @f() -> i64 export {\nblock0:\n  v0 = iconst.i64 1\n  return v0\n}\n").unwrap();
-    let role = |exports: Option<&[&str]>| -> &'static Role {
-        let exports = exports.map(|e| Exports::new(e.iter().map(|s| s.to_string())));
-        Box::leak(Box::new(Role::Link { paths: Vec::new(), helpers: Vec::new(), localize_statics: false, exports }))
+    let role = |exports: Option<Exports>, opaque_crates: usize| -> &'static Role {
+        Box::leak(Box::new(Role::Link { paths: Vec::new(), helpers: Vec::new(), localize_statics: false, exports, opaque_crates }))
+    };
+    let dylib_role = |exports: Option<&[&str]>| -> &'static Role {
+        role(exports.map(|e| Exports::new(e.iter().map(|s| s.to_string()))), 0)
     };
     let key = |lto: &'static Role| {
         let mut fm = ForgeModule::new(m.clone(), crate::backend::CompileOptions::default());
         fm.lto = lto;
         whole_program_key(&fm, "cgu", b"compiler", b"1")
     };
-    let exe = key(role(None)).unwrap();
-    let dylib = key(role(Some(&["f"]))).unwrap();
-    assert_eq!(key(role(None)).unwrap(), exe);
+    let exe = key(dylib_role(None)).unwrap();
+    let dylib = key(dylib_role(Some(&["f"]))).unwrap();
+    assert_eq!(key(dylib_role(None)).unwrap(), exe);
     // The same module under a dylib's contract is another program.
     assert_ne!(exe, dylib);
     // The contract is a set: its order and repeats do not matter.
-    assert_eq!(key(role(Some(&["f", "f"]))).unwrap(), dylib);
-    assert_eq!(key(role(Some(&["g", "f"]))).unwrap(), key(role(Some(&["f", "g"]))).unwrap());
-    assert_ne!(key(role(Some(&["f", "g"]))).unwrap(), dylib);
+    assert_eq!(key(dylib_role(Some(&["f", "f"]))).unwrap(), dylib);
+    assert_eq!(key(dylib_role(Some(&["g", "f"]))).unwrap(), key(dylib_role(Some(&["f", "g"]))).unwrap());
+    assert_ne!(key(dylib_role(Some(&["f", "g"]))).unwrap(), dylib);
     // An empty contract is still a dylib's.
-    assert_ne!(key(role(Some(&[]))).unwrap(), exe);
+    assert_ne!(key(dylib_role(Some(&[]))).unwrap(), exe);
+    // Opaque boundary pins change the executable's cache key too, and follow
+    // set semantics regardless of order or duplicates.
+    let opaque = key(role(Some(Exports::opaque_boundary(["f".to_string()])), 1)).unwrap();
+    assert_ne!(exe, opaque);
+    assert_eq!(opaque, key(role(Some(Exports::opaque_boundary(["f".to_string(), "f".to_string()])), 1)).unwrap());
+    assert_ne!(opaque, key(role(Some(Exports::opaque_boundary(["f".to_string(), "g".to_string()])), 1)).unwrap());
     assert!(key(&Role::None).is_none());
 }
 
