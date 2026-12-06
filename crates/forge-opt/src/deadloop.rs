@@ -212,14 +212,14 @@ fn remove_one(f: &mut Function) -> bool {
                     }
                 }
             }
-            if f.block_insts(h).iter().any(|&i| matches!(*f.inst(i), InstData::Load { addr, .. } if strip(f, addr) == p)) {
-                return true;
-            }
             let (true, Some(step)) = (uniform_step, same_step) else { return false };
             // Check that the loop body (excluding back edges to `h`) is acyclic,
             // so no inner cycle can prevent reaching the exit test on every turn.
             if !body_is_acyclic(f, h, &l.blocks, &in_loop) {
                 return false;
+            }
+            if f.block_insts(h).iter().any(|&i| matches!(*f.inst(i), InstData::Load { addr, .. } if strip(f, addr) == p)) {
+                return true;
             }
             let ty = f.value_type(p);
             let umax = mask(ty, u128::MAX);
@@ -357,5 +357,80 @@ block2:
         let f = ule.bodies[id.index()].as_mut().unwrap();
         assert!(!run(f, &cx));
         assert!(may_have_loops(f));
+    }
+
+    #[test]
+    fn keeps_pointer_loop_that_oscillates_or_has_inner_cycle() {
+        let mut osc = parse_module(r#"
+func @osc(i32) -> i64 export {
+  ss0 = slot 8 align 8
+block0(stop: i32):
+  base = stack_addr ss0
+  one = iconst.i32 1
+  store one, base
+  store one, base+4
+  four = iconst.i64 4
+  jump block1(base)
+block1(p: i64):
+  v = load.i32 notrap p
+  c = icmp eq v, stop
+  brif c, block5, block2
+block2:
+  at_base = icmp eq p, base
+  brif at_base, block3, block4
+block3:
+  p1 = iadd p, four
+  jump block1(p1)
+block4:
+  p2 = isub p, four
+  jump block1(p2)
+block5:
+  z = iconst.i64 7
+  return z
+}
+"#).unwrap();
+        verify_module(&osc).unwrap();
+        let before_osc = osc.clone();
+        let id = osc.decls.func_by_name("osc").unwrap();
+        let cx = PassCtx { decls: &osc.decls, level: OptLevel::O2, attrs: None };
+        let changed = run(osc.bodies[id.index()].as_mut().unwrap(), &cx);
+        assert!(!changed, "oscillating infinite pointer loop was removed");
+        forge_interp::check_refines(
+            &forge_interp::run_outcome(&before_osc, id, &[forge_interp::Val::i32(0)], 500),
+            &forge_interp::run_outcome(&osc, id, &[forge_interp::Val::i32(0)], 500),
+        ).unwrap();
+
+        let mut inner = parse_module(r#"
+func @inner(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(flag: i64):
+  base = stack_addr ss0
+  one = iconst.i32 1
+  store one, base
+  four = iconst.i64 4
+  jump block1(base)
+block1(p: i64):
+  v = load.i32 notrap p
+  brif v, block2, block4
+block2:
+  brif flag, block2, block3
+block3:
+  p1 = iadd p, four
+  jump block1(p1)
+block4:
+  z = iconst.i64 7
+  return z
+}
+"#).unwrap();
+        verify_module(&inner).unwrap();
+        let before_inner = inner.clone();
+        let id = inner.decls.func_by_name("inner").unwrap();
+        let cx = PassCtx { decls: &inner.decls, level: OptLevel::O2, attrs: None };
+        let changed = run(inner.bodies[id.index()].as_mut().unwrap(), &cx);
+        assert!(!changed, "outer pointer loop with infinite inner cycle was removed");
+        forge_interp::check_refines(
+            &forge_interp::run_outcome(&before_inner, id, &[forge_interp::Val::i64(1)], 500),
+            &forge_interp::run_outcome(&inner, id, &[forge_interp::Val::i64(1)], 500),
+        ).unwrap();
     }
 }
