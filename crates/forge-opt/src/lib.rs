@@ -1311,6 +1311,7 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         return;
     }
     module.decls.x86_64 = triple.starts_with("x86_64-");
+    module.decls.msvc_eh = triple.ends_with("-windows-msvc");
     inline::optimize_module_staged(module, level, after_inline, false, policy);
     if level >= OptLevel::O2 {
         // Apple arm64 already turns these bit steps into a single hardware CRC.
