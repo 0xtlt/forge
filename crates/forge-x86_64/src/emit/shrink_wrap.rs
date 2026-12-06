@@ -1075,6 +1075,9 @@ mod tests {
             locals: 0,
             realign: 0,
             spill_off: Vec::new(),
+            funclet: false,
+            parent_slots: Vec::new(),
+            unwind_help: None,
         }
     }
 

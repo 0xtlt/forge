@@ -61,6 +61,12 @@ pub fn cleanup_blocks(f: &Function) -> Vec<bool> {
     pad
 }
 
+/// MSVC C++ EH: the data object that a `catch (rust_panic&)` handler names,
+/// a copy of std's `TypeDescriptor` for Rust panics (`__CxxFrameHandler3`
+/// matches type descriptors by name). A module that catches Rust panics on
+/// MSVC defines it.
+pub const MSVC_CATCH_TYPEINFO: &str = "__forge_eh_catch_typeinfo";
+
 /// Does `f` catch: has it a call that unwinds to a catch pad?
 pub fn catches(f: &Function) -> bool {
     f.layout.iter().any(|&b| {

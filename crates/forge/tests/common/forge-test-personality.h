@@ -1,5 +1,7 @@
-// Let the C++ driver interpret Forge cleanup and catch-all actions.
-#if defined(_WIN64) && defined(__x86_64__)
+// Let the C++ driver interpret Forge cleanup and catch-all actions. On
+// MSVC, Forge's tables name the CRT's own __CxxFrameHandler3.
+#if defined(_MSC_VER)
+#elif defined(_WIN64) && defined(__x86_64__)
 #include <windows.h>
 extern "C" EXCEPTION_DISPOSITION __gxx_personality_seh0(EXCEPTION_RECORD *, void *, CONTEXT *, DISPATCHER_CONTEXT *);
 extern "C" EXCEPTION_DISPOSITION rust_eh_personality(EXCEPTION_RECORD *r, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dispatch) {
