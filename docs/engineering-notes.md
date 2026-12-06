@@ -473,7 +473,11 @@ the machine a build uses:
 | `max`, or `auto` in CI / headless Linux on AC | every core | 4 | default |
 
 The power source is `pmset -g batt`'s on macOS, `/sys/class/power_supply` on
-Linux, and AC where that cannot be asked (other systems, desktops). Headless
+Linux, `GetSystemPowerStatus` on Windows, and AC where that cannot be asked
+(other systems, desktops). The performance cores are the first performance
+level on macOS, `/sys/devices/cpu_core/cpus` on Linux, and on Windows the
+logical processors of the cores in the highest efficiency class
+(`GetLogicalProcessorInformationEx`); every core where all are alike. Headless
 Linux means Linux without `DISPLAY` or `WAYLAND_DISPLAY`, outside WSL
 (`WSL_DISTRO_NAME` / `WSL_INTEROP`) and containers (`/.dockerenv` or
 `container`), while on AC power. Utility quality of service is

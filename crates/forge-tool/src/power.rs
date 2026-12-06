@@ -129,7 +129,11 @@ impl Machine for Host {
         {
             linux_on_battery(Path::new(POWER_SUPPLY))
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
+        {
+            windows_on_battery()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
             false
         }
@@ -143,7 +147,9 @@ impl Machine for Host {
         // A process limited to fewer cores has no more P-cores than that.
         #[cfg(target_os = "linux")]
         let p_cores = std::fs::read_to_string(HYBRID_P_CORES).ok().and_then(|list| cpu_list_len(&list));
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        let p_cores = windows_processor_cores().and_then(|records| windows_p_cores(&records));
+        #[cfg(not(any(target_os = "linux", windows)))]
         let p_cores = sysctl_int(c"hw.perflevel0.physicalcpu");
         p_cores.map_or(self.cores(), |n| n.min(self.cores()))
     }
@@ -189,6 +195,103 @@ fn cpu_list_len(list: &str) -> Option<usize> {
         let (first, last): (usize, usize) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
         Some(n + last.checked_sub(first)? + 1)
     }).filter(|&n| n > 0)
+}
+
+/// Windows runs on its battery when the AC line is offline and the system
+/// has a battery (`GetSystemPowerStatus`). A desktop reports no system
+/// battery; an unknown line status counts as mains.
+#[cfg(windows)]
+fn windows_on_battery() -> bool {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+    unsafe extern "system" {
+        fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
+    }
+    let mut status = SystemPowerStatus::default();
+    // SAFETY: the call fills the structure it is given, nothing else.
+    let known = unsafe { GetSystemPowerStatus(&mut status) } != 0;
+    known && windows_battery_status(status.ac_line_status, status.battery_flag)
+}
+
+/// `ACLineStatus` 0 is offline (1 online, 255 unknown). `BatteryFlag` 128
+/// is "no system battery", 255 unknown.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_battery_status(ac_line_status: u8, battery_flag: u8) -> bool {
+    ac_line_status == 0 && battery_flag != 255 && battery_flag & 128 == 0
+}
+
+/// `GetLogicalProcessorInformationEx(RelationProcessorCore)`: one record
+/// per physical core.
+#[cfg(windows)]
+fn windows_processor_cores() -> Option<Vec<u8>> {
+    unsafe extern "system" {
+        fn GetLogicalProcessorInformationEx(relationship: u32, buffer: *mut u8, length: *mut u32) -> i32;
+    }
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    let mut len = 0u32;
+    // SAFETY: a null buffer of length 0 only asks for the size needed.
+    unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
+    // The records hold pointer-sized masks: keep the buffer aligned for them.
+    let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
+    // SAFETY: `buffer` holds at least `len` bytes; the call writes at most `len`.
+    if len == 0 || unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buffer.as_mut_ptr().cast(), &mut len) } == 0 {
+        return None;
+    }
+    let bytes: Vec<u8> = buffer.iter().flat_map(|w| w.to_ne_bytes()).take(len as usize).collect();
+    Some(bytes)
+}
+
+/// The logical processors of the cores in the highest efficiency class: a
+/// hybrid CPU's performance cores, counted like Linux's `cpu_core/cpus`.
+/// `None` where every core is in the same class, or the records do not
+/// parse.
+///
+/// Each `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` record: `Relationship`
+/// (u32), `Size` (u32), then a `PROCESSOR_RELATIONSHIP`: `Flags` (u8),
+/// `EfficiencyClass` (u8), 20 reserved bytes, `GroupCount` (u16) and, at
+/// offset 32, that many `GROUP_AFFINITY` (a pointer-sized mask, a u16
+/// group and three reserved u16).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_p_cores(records: &[u8]) -> Option<usize> {
+    let cores = windows_cores(records)?;
+    let top = cores.iter().map(|&(class, _)| class).max()?;
+    if cores.iter().all(|&(class, _)| class == top) {
+        return None;
+    }
+    Some(cores.iter().filter(|&&(class, _)| class == top).map(|&(_, n)| n).sum()).filter(|&n| n > 0)
+}
+
+/// Each core's efficiency class and number of logical processors.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_cores(mut records: &[u8]) -> Option<Vec<(u8, usize)>> {
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    const MASK: usize = size_of::<usize>();
+    const GROUP_AFFINITY: usize = MASK + 8;
+    let u32_at = |b: &[u8], at: usize| Some(u32::from_ne_bytes(b.get(at..at + 4)?.try_into().ok()?));
+    let mut cores = Vec::new();
+    while !records.is_empty() {
+        let size = u32_at(records, 4)? as usize;
+        let record = records.get(..size).filter(|_| size >= 32)?;
+        if u32_at(record, 0)? == RELATION_PROCESSOR_CORE {
+            let class = record[9];
+            let groups = u16::from_ne_bytes([record[30], record[31]]) as usize;
+            let masks = record.get(32..32 + groups * GROUP_AFFINITY)?;
+            let logical: u32 = masks.as_chunks::<GROUP_AFFINITY>().0.iter()
+                .map(|group| usize::from_ne_bytes(group[..MASK].try_into().unwrap()).count_ones())
+                .sum();
+            cores.push((class, logical as usize));
+        }
+        records = &records[size..];
+    }
+    Some(cores)
 }
 
 /// Fast macOS battery check via IOKit (`IOPSCopyPowerSourcesInfo`), avoiding a
@@ -251,7 +354,7 @@ fn sysctl_int(name: &std::ffi::CStr) -> Option<usize> {
     (failed == 0 && len == size_of::<c_int>() && value > 0).then_some(value as usize)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn sysctl_int(_: &std::ffi::CStr) -> Option<usize> {
     None
 }
@@ -478,6 +581,64 @@ mod tests {
         supply("hid-mouse-battery", &[("type", "Battery"), ("status", "Discharging"), ("scope", "Device")]);
         assert!(!linux_on_battery(&dir));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// One `RelationProcessorCore` record the way Windows lays it out.
+    fn core_record(class: u8, mask: usize) -> Vec<u8> {
+        let size = 32 + size_of::<usize>() + 8;
+        let mut r = vec![0u8; size];
+        r[0..4].copy_from_slice(&0u32.to_ne_bytes());
+        r[4..8].copy_from_slice(&(size as u32).to_ne_bytes());
+        r[9] = class;
+        r[30..32].copy_from_slice(&1u16.to_ne_bytes());
+        r[32..32 + size_of::<usize>()].copy_from_slice(&mask.to_ne_bytes());
+        r
+    }
+
+    #[test]
+    fn windows_efficiency_classes_pick_the_performance_cores() {
+        // A hybrid laptop: 6 P-cores with two threads each, 8 E-cores.
+        let mut hybrid: Vec<u8> = (0..6).flat_map(|i| core_record(1, 0b11 << (2 * i))).collect();
+        hybrid.extend((12..20).flat_map(|i| core_record(0, 1 << i)));
+        assert_eq!(windows_p_cores(&hybrid), Some(12));
+        // Every core alike: no answer, so the caller uses every core.
+        let uniform: Vec<u8> = (0..6).flat_map(|i| core_record(0, 0b11 << (2 * i))).collect();
+        assert_eq!(windows_p_cores(&uniform), None);
+        assert_eq!(windows_p_cores(&[]), None);
+        // A record whose size runs past the buffer, or is too small.
+        assert_eq!(windows_p_cores(&hybrid[..hybrid.len() - 1]), None);
+        let mut bad = core_record(1, 1);
+        bad[4..8].copy_from_slice(&8u32.to_ne_bytes());
+        assert_eq!(windows_p_cores(&bad), None);
+        // Records of another relationship are skipped.
+        let mut other = core_record(5, usize::MAX);
+        other[0..4].copy_from_slice(&2u32.to_ne_bytes());
+        hybrid.extend(other);
+        assert_eq!(windows_p_cores(&hybrid), Some(12));
+    }
+
+    #[test]
+    fn windows_power_status_says_when_the_battery_is_used() {
+        assert!(windows_battery_status(0, 0));
+        assert!(windows_battery_status(0, 8 | 2));
+        assert!(!windows_battery_status(1, 8));
+        assert!(!windows_battery_status(255, 0));
+        // A desktop: no system battery, whatever the line says.
+        assert!(!windows_battery_status(0, 128));
+        assert!(!windows_battery_status(0, 255));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_host_reports_cores_and_power() {
+        let cores = Host.cores();
+        let p_cores = Host.p_cores();
+        assert!(p_cores >= 1 && p_cores <= cores, "{p_cores} of {cores}");
+        // Every logical processor this process may use is in a core.
+        let records = windows_processor_cores().unwrap();
+        let logical: usize = windows_cores(&records).unwrap().iter().map(|&(_, n)| n).sum();
+        assert!(logical >= cores, "{logical} logical processors in the records, {cores} available");
+        let _ = Host.on_battery();
     }
 
     struct Fake {
