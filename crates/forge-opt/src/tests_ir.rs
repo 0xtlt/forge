@@ -6372,8 +6372,9 @@ fn excluded_value_then_single_value_test_is_one_compare() {
         // 255 is the niche: all values but an end of the range.
         ("icmp ne v0, v3", "block1, block3", "icmp eq v0, v2", "block2, block3", true),
         ("icmp ne v0, v4", "block1, block3", "icmp ule v0, v2", "block2, block3", true),
-        // The second test accepts the value the first one rejects.
-        ("icmp eq v0, v2", "block3, block1", "icmp eq v0, v2", "block2, block3", false),
+        // The second test accepts the value the first one rejects: correlated
+        // jump threading proves the second branch is always false and bypasses block1.
+        ("icmp eq v0, v2", "block3, block1", "icmp eq v0, v2", "block2, block3", true),
         // Two values pass the second test; the first one removes neither end.
         ("icmp ne v0, v1", "block1, block3", "icmp ule v0, v2", "block2, block3", false),
     ];

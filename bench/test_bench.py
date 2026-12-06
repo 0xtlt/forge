@@ -1037,6 +1037,156 @@ class SymlinkCopyAndFixturesTests(unittest.TestCase):
             for label in ("cargo", "baseline", "head"):
                 self.assertEqual(res[label]["error"], "simulated build stop")
 
+    def test_cargo_suite_rebuild_failures_set_failed_status_and_flag_regressions(self) -> None:
+        for mode in ("warm", "noop", "both"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                src = root / "proj"
+                (src / "src").mkdir(parents=True)
+                (src / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+                (src / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+
+                fake_plugin = root / bench.plugin_filename()
+                fake_plugin.write_bytes(b"so")
+                bundle = {"forge_bin": root / "forge", "plugins": {"nightly-2026-11-13": fake_plugin}}
+                calls_by_proj: dict[str, int] = {}
+
+                def fake_run_timed(cmd, **kwargs):
+                    cwd = Path(kwargs["cwd"]).name
+                    idx = calls_by_proj.get(cwd, 0)
+                    calls_by_proj[cwd] = idx + 1
+                    if cwd == "proj-head":
+                        if idx == 1 and mode in ("warm", "both"):
+                            return {"returncode": 1, "timed_out": False, "wall_s": 0.1, "cpu_s": 0.1, "stdout": "", "stderr": "error: warm boom"}
+                        if idx == 2 and mode in ("noop", "both"):
+                            return {"returncode": 1, "timed_out": False, "wall_s": 0.1, "cpu_s": 0.1, "stdout": "", "stderr": "error: noop boom"}
+                    return {"returncode": 0, "timed_out": False, "wall_s": 0.2, "cpu_s": 0.2, "stdout": "", "stderr": ""}
+
+                with (
+                    patch.object(bench, "ensure_toolchain_installed", return_value=True),
+                    patch.object(bench.subprocess, "run"),
+                    patch.object(bench, "find_release_binary", return_value=None),
+                    patch.object(bench, "run_timed", side_effect=fake_run_timed),
+                ):
+                    res = bench.run_cargo_project_suite(
+                        "realworld",
+                        src,
+                        root / "work",
+                        "nightly-2026-11-13",
+                        bundle,
+                        bundle,
+                        run_binary=False,
+                    )
+
+                self.assertEqual(res["status"], "failed")
+                self.assertEqual(res["baseline"]["status"], "ok")
+                self.assertEqual(res["head"]["status"], "failed")
+                expected_err = "noop boom" if mode == "noop" else "warm boom"
+                self.assertIn(expected_err, res["head"]["error"] or "")
+
+                regs = bench.analyze_regressions(
+                    {"host": {"target": "x86_64-unknown-linux-gnu"}, "suites": {"realworld": res}},
+                    5.0,
+                )
+                self.assertTrue(
+                    any(r["suite"] == "realworld" and r["severity"] == "failure" and r["metric"] == "build" for r in regs),
+                    f"expected build failure regression for {mode}, got {regs}",
+                )
+
+    def test_bun_suite_rebuild_and_relink_failures_set_failed_status_and_flag_regressions(self) -> None:
+        for mode in ("rust_rebuild", "relink_rc", "relink_missing_bin", "both"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bun_src = root / "fake-bun"
+                units_ts = bun_src / "scripts" / "build" / "rust" / "units.ts"
+                units_ts.parent.mkdir(parents=True)
+                units_ts.write_text(
+                    "function unitManifest() {\n"
+                    "  if (!isHost) args.push(...plan.plannedWith.rustflags);\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                (bun_src / "src").mkdir(parents=True)
+                (bun_src / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+                (bun_src / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "nightly-2026-11-14"\n', encoding="utf-8")
+
+                fake_plugin = root / bench.plugin_filename()
+                fake_plugin.write_bytes(b"so")
+                bundle = {"forge_bin": root / "forge", "plugins": {"nightly-2026-11-14": fake_plugin}}
+                build_calls: dict[str, int] = {}
+
+                def fake_run_timed(cmd, **kwargs):
+                    cwd = Path(kwargs["cwd"]) if kwargs.get("cwd") else None
+                    if cwd is not None and cmd[:3] == ["bun", "run", "build:release"]:
+                        name = cwd.name
+                        idx = build_calls.get(name, 0)
+                        build_calls[name] = idx + 1
+                        bun_bin = cwd / "build" / "release" / "bun"
+                        if name == "bun-head":
+                            if idx == 1 and mode in ("rust_rebuild", "both"):
+                                return {"returncode": 1, "timed_out": False, "wall_s": 0.1, "cpu_s": 0.1, "stdout": "", "stderr": "error: rust rebuild broke"}
+                            if idx == 2 and mode in ("relink_rc", "both"):
+                                return {"returncode": 1, "timed_out": False, "wall_s": 0.1, "cpu_s": 0.1, "stdout": "", "stderr": "error: linker broke"}
+                            if idx == 2 and mode == "relink_missing_bin":
+                                return {"returncode": 0, "timed_out": False, "wall_s": 0.1, "cpu_s": 0.1, "stdout": "", "stderr": ""}
+                        bun_bin.parent.mkdir(parents=True, exist_ok=True)
+                        bun_bin.write_bytes(b"fake-bun")
+                        return {"returncode": 0, "timed_out": False, "wall_s": 0.2, "cpu_s": 0.2, "stdout": "", "stderr": ""}
+                    if len(cmd) >= 2 and cmd[1] == "build" and "--outfile" in cmd:
+                        out_js = Path(cmd[cmd.index("--outfile") + 1])
+                        out_js.write_text("console.log(1);\n", encoding="utf-8")
+                    return {"returncode": 0, "timed_out": False, "wall_s": 0.05, "cpu_s": 0.05, "stdout": "", "stderr": ""}
+
+                with (
+                    patch.object(bench, "check_bun_prerequisites", return_value=[]),
+                    patch.object(bench, "ensure_toolchain_installed", return_value=True),
+                    patch.object(
+                        bench,
+                        "verify_bun_forge_backend_injected",
+                        return_value={"injected": True, "injected_units": 1, "total_rustc_units": 1, "manifest_files_checked": 1},
+                    ),
+                    patch.object(bench, "stripped_size_bytes", return_value=100),
+                    patch.object(bench, "measure_rust_text_size", return_value=50),
+                    patch.object(
+                        bench,
+                        "verify_bun_archive_mode_0700",
+                        return_value={"status": "pass", "dirMode": "700", "fileMode": "700", "contentOk": True},
+                    ),
+                    patch.object(bench, "interleaved_runtime", return_value={"identical_stdout": True, "runs": {}}),
+                    patch.object(bench, "run_timed", side_effect=fake_run_timed),
+                ):
+                    res = bench.run_bun_suite(
+                        root,
+                        root / "work",
+                        bundle,
+                        bundle,
+                        bun_dir=str(bun_src),
+                        bun_ref=None,
+                        baseline_ref="v0.1.3",
+                        head_ref="HEAD",
+                        runtime_runs=1,
+                        max_fallback_retries=1,
+                    )
+
+                self.assertEqual(res["status"], "failed")
+                self.assertEqual(res["baseline"]["status"], "ok")
+                self.assertEqual(res["head"]["status"], "failed")
+                if mode in ("rust_rebuild", "both"):
+                    self.assertIn("rust rebuild broke", res["head"]["error"] or "")
+                elif mode == "relink_rc":
+                    self.assertIn("linker broke", res["head"]["error"] or "")
+                else:
+                    self.assertIn("missing output binary", res["head"]["error"] or "")
+
+                regs = bench.analyze_regressions(
+                    {"host": {"target": "x86_64-unknown-linux-gnu"}, "suites": {"bun": res}},
+                    5.0,
+                )
+                self.assertTrue(
+                    any(r["suite"] == "bun" and r["severity"] == "failure" and r["metric"] == "build" for r in regs),
+                    f"expected bun failure regression for {mode}, got {regs}",
+                )
+
     def test_all_copytree_calls_in_bench_py_use_symlinks_true(self) -> None:
         import ast
 
@@ -1439,6 +1589,1251 @@ class FailedBuildRegressionBunGitAndFreyaSubmoduleTests(unittest.TestCase):
             self.assertEqual(len(clone_kwargs), 1)
             self.assertEqual(clone_kwargs[0]["repo_url"], bench.FREYA_REPO_URL)
             self.assertTrue(clone_kwargs[0].get("recurse_submodules"))
+
+
+class ShopifySuiteTests(unittest.TestCase):
+    def _base_refs(self) -> dict:
+        return {
+            "baseline": {"label": "v0.1.4", "ref": "v0.1.4", "sha": "03e8413aaa111111", "tag": "v0.1.4"},
+            "head": {"label": "HEAD", "ref": "HEAD", "sha": "52a628dbbb222222", "tag": None},
+        }
+
+    def test_shopify_cart_matches_standalone_runner_and_profile_validation(self) -> None:
+        run_py = BENCH_PATH.parent.parent / "benchmarks" / "shopify-function" / "run.py"
+        spec = importlib.util.spec_from_file_location("shopify_standalone_run", run_py)
+        assert spec and spec.loader
+        smod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(smod)
+
+        for n in (3, 50, 200):
+            self.assertEqual(bench.make_shopify_cart(n), smod.make_cart(n))
+
+        self.assertIn("shopify", bench.ALL_SUITES)
+        self.assertEqual(bench.validate_suite_list("shopify"), ["shopify"])
+        self.assertEqual(bench.validate_shopify_profiles(""), list(bench.DEFAULT_SHOPIFY_PROFILES))
+        self.assertEqual(bench.validate_shopify_profiles("O3,Oz+LTO,Oz+LTO+std,O3"), ["O3", "Oz+LTO", "Oz+LTO+std"])
+        with self.assertRaises(ValueError):
+            bench.validate_shopify_profiles("Oz+LTO,bogus")
+
+    def test_measure_wasm_code_stats_parses_wasm_tools_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wasm = Path(tmp) / "fn.wasm"
+            wasm.write_bytes(b"\x00asm\x01\x00\x00\x00")
+
+            with patch.object(bench.shutil, "which", return_value=None):
+                self.assertIsNone(bench.measure_wasm_code_stats(wasm))
+
+            objdump_out = "code     | 0x0000100 - 0x0001100 | 4096 bytes | 20 count\n"
+            print_out = "\n".join(
+                [
+                    "(module",
+                    "  (func (;0;) (type 0)",
+                    "    (local i32 i64 f32 v128)",
+                    "    local.get 0",
+                    "    i32.const 1",
+                    "    i32.add",
+                    "  )",
+                    "  (data (;0;) \"hello\")",
+                    ")",
+                ]
+            )
+
+            def fake_subproc(cmd, **_kwargs):
+                sub = cmd[1]
+                return subprocess.CompletedProcess(cmd, 0, stdout=objdump_out if sub == "objdump" else print_out, stderr="")
+
+            with (
+                patch.object(bench.shutil, "which", return_value="/usr/local/bin/wasm-tools"),
+                patch.object(bench.subprocess, "run", side_effect=fake_subproc),
+            ):
+                stats = bench.measure_wasm_code_stats(wasm)
+            self.assertEqual(stats, {"code_bytes": 4096, "static_instrs": 3, "locals": 4})
+
+    def test_shopify_wasm_runner_modes_and_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wasm = Path(tmp) / "fn.wasm"
+            wasm.write_bytes(b"\x00asm")
+
+            # 1. function-runner preferred when on PATH
+            def which_fr(name, path=None):
+                return "/usr/bin/function-runner" if name == "function-runner" else None
+
+            fr_stdout = json.dumps({"output": {"discounts": [], "discountApplicationStrategy": "ALL"}, "instructions": 123456})
+            with (
+                patch.object(bench.shutil, "which", side_effect=which_fr),
+                patch.object(
+                    bench.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["function-runner"], 0, stdout=fr_stdout, stderr=""),
+                ),
+            ):
+                runner = bench.ShopifyWasmRunner()
+                self.assertTrue(runner.available)
+                self.assertEqual(runner.name, "function-runner")
+                out_bytes, instrs = runner.run(wasm, "{}")
+                self.assertEqual(out_bytes, b'{"discountApplicationStrategy":"ALL","discounts":[]}')
+                self.assertEqual(instrs, 123456)
+
+            # 2. wasmtime CLI output-only fallback when function-runner and python wasmtime are absent
+            def which_wt(name, path=None):
+                return "/usr/bin/wasmtime" if name == "wasmtime" else None
+
+            orig_import = __import__
+
+            def fake_import(name, *args, **kwargs):
+                if name == "wasmtime":
+                    raise ImportError("no python wasmtime")
+                return orig_import(name, *args, **kwargs)
+
+            with (
+                patch.object(bench.shutil, "which", side_effect=which_wt),
+                patch("builtins.__import__", side_effect=fake_import),
+                patch.object(
+                    bench.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["wasmtime"], 0, stdout=b'{"discounts":[]}', stderr=b""),
+                ),
+            ):
+                runner_cli = bench.ShopifyWasmRunner()
+                self.assertTrue(runner_cli.available)
+                self.assertEqual(runner_cli.name, "wasmtime (no fuel)")
+                out_b, instr_cli = runner_cli.run(wasm, "{}")
+                self.assertEqual(out_b, b'{"discounts":[]}')
+                self.assertIsNone(instr_cli)
+
+            # 3. No runner available
+            with (
+                patch.object(bench.shutil, "which", return_value=None),
+                patch("builtins.__import__", side_effect=fake_import),
+            ):
+                runner_none = bench.ShopifyWasmRunner()
+                self.assertFalse(runner_none.available)
+
+    def test_ensure_rust_target_installed_present_readonly_and_add(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sysroot = Path(tmp) / "sysroot"
+            rustlib = sysroot / "lib" / "rustlib"
+            (rustlib / "wasm32-wasip1").mkdir(parents=True)
+
+            # Case 1: already installed -> succeeds without invoking rustup
+            with patch.object(
+                bench.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["rustc"], 0, stdout=str(sysroot) + "\n", stderr=""),
+            ) as mock_run:
+                ok, err = bench.ensure_rust_target_installed("nightly-2026-11-13", "wasm32-wasip1", {"PATH": "/usr/bin"})
+            self.assertTrue(ok)
+            self.assertIsNone(err)
+            self.assertEqual(mock_run.call_count, 1)
+
+            # Case 2: missing target + writable -> calls rustup target add
+            (rustlib / "wasm32-wasip1").rmdir()
+            calls: list[list[str]] = []
+
+            def fake_subproc(cmd, **_kwargs):
+                calls.append(list(cmd))
+                if "--print" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=str(sysroot) + "\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch.object(bench.subprocess, "run", side_effect=fake_subproc):
+                ok2, err2 = bench.ensure_rust_target_installed("nightly-2026-11-13", "wasm32-wasip1", {"PATH": "/usr/bin"})
+            self.assertTrue(ok2)
+            self.assertIsNone(err2)
+            self.assertEqual(len(calls), 2)
+            self.assertIn("target", calls[1])
+            self.assertIn("wasm32-wasip1", calls[1])
+
+            # Case 3: missing target + read-only rustlib -> clear error without rustup call
+            with (
+                patch.object(
+                    bench.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["rustc"], 0, stdout=str(sysroot) + "\n", stderr=""),
+                ),
+                patch.object(bench.os, "access", return_value=False),
+            ):
+                ok3, err3 = bench.ensure_rust_target_installed("nightly-2026-11-13", "wasm32-wasip1", {"PATH": "/usr/bin"})
+            self.assertFalse(ok3)
+            self.assertIn("read-only", err3 or "")
+
+    def test_run_shopify_suite_success_mismatch_and_whole_build_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            proj = repo / "benchmarks" / "shopify-function"
+            (proj / "src").mkdir(parents=True)
+            (proj / "Cargo.toml").write_text('[package]\nname = "shopify-function-bench"\nversion = "0.1.0"\n', encoding="utf-8")
+            orig_main_src = "fn main() {}\n"
+            (proj / "src" / "main.rs").write_text(orig_main_src, encoding="utf-8")
+
+            p_base = root / "base.so"
+            p_head = root / "head.so"
+            p_base.write_bytes(b"base")
+            p_head.write_bytes(b"head")
+            base_bundle = {"forge_bin": root / "forge-base", "plugins": {"nightly-2026-11-13": p_base}}
+            head_bundle = {"forge_bin": root / "forge-head", "plugins": {"nightly-2026-11-13": p_head}}
+
+            seen_envs: list[tuple[str, str | None, str | None, str | None]] = []
+
+            def make_fake_run_timed(*, head_whole_fb: bool = False):
+                def _fake(cmd, cwd=None, env=None, **_kwargs):
+                    exe = Path(cmd[0]).name
+                    tdir = Path(env["CARGO_TARGET_DIR"])
+                    wasm_out = tdir / bench.SHOPIFY_TARGET / "release" / "shopify-function-bench.wasm"
+                    wasm_out.parent.mkdir(parents=True, exist_ok=True)
+                    is_incr = "// forge-bench incr touch" in (Path(cwd) / "src" / "main.rs").read_text(encoding="utf-8")
+                    if not is_incr:
+                        seen_envs.append(
+                            (
+                                exe,
+                                env.get("CARGO_PROFILE_RELEASE_OPT_LEVEL"),
+                                env.get("CARGO_PROFILE_RELEASE_LTO"),
+                                env.get("FORGE_BUILD_STD"),
+                            )
+                        )
+                    payload = b"\x00asm" + (b"A" * (10000 if exe == "cargo" else 10500 if exe == "forge-base" else 10200))
+                    wasm_out.write_bytes(payload)
+                    stderr = ""
+                    if head_whole_fb and exe == "forge-head" and not is_incr:
+                        stderr = "forge: warning: plugin mismatch: compiling everything with LLVM\n"
+                    return {
+                        "returncode": 0,
+                        "timed_out": False,
+                        "wall_s": 0.4 if is_incr else 2.0,
+                        "cpu_s": 0.3 if is_incr else 1.8,
+                        "stdout": "",
+                        "stderr": stderr,
+                    }
+
+                return _fake
+
+            class FakeRunner:
+                def __init__(self, mismatch_head_50: bool = False):
+                    self.available = True
+                    self.name = "python-wasmtime"
+                    self.mismatch_head_50 = mismatch_head_50
+
+                def run(self, wasm_path: Path, payload: str, **_kwargs):
+                    n_lines = len(json.loads(payload)["cart"]["lines"])
+                    is_head = "head" in str(wasm_path)
+                    if self.mismatch_head_50 and is_head and n_lines == 50:
+                        return b'{"discounts":[{"message":"WRONG"}]}', 500_000
+                    return f'{{"discounts":[],"n":{n_lines}}}'.encode("utf-8"), n_lines * 1000
+
+            # 1. Clean 3-way run across Oz+LTO and Oz+LTO+std
+            with (
+                patch.object(bench, "ensure_toolchain_installed", return_value=True),
+                patch.object(bench, "ensure_rust_target_installed", return_value=(True, None)),
+                patch.object(bench, "ShopifyWasmRunner", return_value=FakeRunner()),
+                patch.object(
+                    bench,
+                    "measure_wasm_code_stats",
+                    return_value={"code_bytes": 8192, "static_instrs": 1200, "locals": 90},
+                ),
+                patch.object(
+                    bench.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["cargo"], 0, stdout="", stderr=""),
+                ),
+                patch.object(bench, "run_timed", side_effect=make_fake_run_timed()),
+            ):
+                res = bench.run_shopify_suite(
+                    repo,
+                    root / "work-ok",
+                    "nightly-2026-11-13",
+                    base_bundle,
+                    head_bundle,
+                    profiles=["Oz+LTO", "Oz+LTO+std"],
+                )
+
+            # Repo src/main.rs must NEVER be modified!
+            self.assertEqual((proj / "src" / "main.rs").read_text(encoding="utf-8"), orig_main_src)
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["runner"], "python-wasmtime")
+            self.assertEqual(len(res["profiles"]), 2)
+            p0 = res["profiles"][0]
+            self.assertEqual(p0["profile"], "Oz+LTO")
+            self.assertTrue(p0["identical_json"])
+            self.assertEqual(p0["head"]["wasm_size_bytes"], 10204)
+            self.assertGreater(p0["head"]["gzip_size_bytes"], 0)
+            self.assertEqual(p0["head"]["code_bytes"], 8192)
+            self.assertEqual(p0["head"]["exec_3"], 3000)
+            self.assertEqual(p0["head"]["exec_50"], 50000)
+            self.assertEqual(p0["head"]["exec_200"], 200000)
+            self.assertEqual(p0["head"]["clean_wall_s"], 2.0)
+            self.assertEqual(p0["head"]["incr_wall_s"], 0.4)
+            self.assertTrue(p0["head"]["output_matches_cargo"])
+            # FORGE_BUILD_STD=1 only on Forge variants for Oz+LTO+std, never on cargo
+            self.assertIn(("cargo", "z", "fat", None), seen_envs)
+            self.assertIn(("forge-head", "z", "fat", "1"), seen_envs)
+
+            # 2. JSON stdout mismatch fails the profile
+            with (
+                patch.object(bench, "ensure_toolchain_installed", return_value=True),
+                patch.object(bench, "ensure_rust_target_installed", return_value=(True, None)),
+                patch.object(bench, "ShopifyWasmRunner", return_value=FakeRunner(mismatch_head_50=True)),
+                patch.object(bench, "measure_wasm_code_stats", return_value=None),
+                patch.object(
+                    bench.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["cargo"], 0, stdout="", stderr=""),
+                ),
+                patch.object(bench, "run_timed", side_effect=make_fake_run_timed()),
+            ):
+                res_mm = bench.run_shopify_suite(
+                    repo,
+                    root / "work-mm",
+                    "nightly-2026-11-13",
+                    base_bundle,
+                    head_bundle,
+                    profiles=["O3"],
+                )
+            self.assertEqual(res_mm["status"], "output_mismatch")
+            self.assertEqual(res_mm["profiles"][0]["status"], "output_mismatch")
+            self.assertFalse(res_mm["profiles"][0]["identical_json"])
+            self.assertFalse(res_mm["profiles"][0]["head"]["output_matches_cargo"])
+            self.assertEqual(res_mm["profiles"][0]["json_mismatches"][0]["cart_lines"], 50)
+
+            # 3. Whole-build LLVM fallback treated as failure
+            with (
+                patch.object(bench, "ensure_toolchain_installed", return_value=True),
+                patch.object(bench, "ensure_rust_target_installed", return_value=(True, None)),
+                patch.object(bench, "ShopifyWasmRunner", return_value=FakeRunner()),
+                patch.object(bench, "measure_wasm_code_stats", return_value=None),
+                patch.object(
+                    bench.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["cargo"], 0, stdout="", stderr=""),
+                ),
+                patch.object(bench, "run_timed", side_effect=make_fake_run_timed(head_whole_fb=True)),
+            ):
+                res_fb = bench.run_shopify_suite(
+                    repo,
+                    root / "work-fb",
+                    "nightly-2026-11-13",
+                    base_bundle,
+                    head_bundle,
+                    profiles=["O3"],
+                )
+            self.assertEqual(res_fb["status"], "failed")
+            self.assertEqual(res_fb["profiles"][0]["head"]["status"], "failed")
+            self.assertTrue(res_fb["profiles"][0]["head"]["whole_build_fallback"])
+
+    def test_analyze_regressions_shopify_metrics_and_failed_build_gating(self) -> None:
+        # 1. Size, exec_200, clean_wall_s, incr_wall_s, fallbacks, and JSON mismatch regressions
+        report_reg = {
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "suites": {
+                "shopify": {
+                    "status": "output_mismatch",
+                    "profiles": [
+                        {
+                            "profile": "Oz+LTO",
+                            "status": "output_mismatch",
+                            "identical_json": False,
+                            "json_mismatches": [{"cart_lines": 200, "variant": "head", "detail": "diff on 200L"}],
+                            "cargo": {
+                                "status": "ok",
+                                "wasm_size_bytes": 100_000,
+                                "exec_200": 1_000_000,
+                                "clean_wall_s": 5.0,
+                                "incr_wall_s": 0.8,
+                                "output_matches_cargo": True,
+                                "fallbacks": 0,
+                            },
+                            "baseline": {
+                                "status": "ok",
+                                "wasm_size_bytes": 100_000,
+                                "exec_200": 1_000_000,
+                                "clean_wall_s": 2.0,
+                                "incr_wall_s": 0.5,
+                                "output_matches_cargo": True,
+                                "fallbacks": 0,
+                            },
+                            "head": {
+                                "status": "ok",
+                                "wasm_size_bytes": 112_000,  # +12%
+                                "exec_200": 1_100_000,  # +10%
+                                "clean_wall_s": 2.4,  # +20%
+                                "incr_wall_s": 0.6,  # +20%
+                                "output_matches_cargo": False,
+                                "fallbacks": 1,
+                            },
+                        }
+                    ],
+                }
+            },
+        }
+        regs = bench.analyze_regressions(report_reg, 5.0)
+        metrics = {r["metric"] for r in regs}
+        self.assertEqual(
+            metrics,
+            {
+                "Oz+LTO JSON stdout",
+                "Oz+LTO LLVM fallbacks",
+                "Oz+LTO wasm size",
+                "Oz+LTO exec 200L",
+                "Oz+LTO clean build",
+                "Oz+LTO incr build",
+            },
+        )
+        self.assertTrue(bench._has_blocking_regressions(regs))
+
+        # 2. Failed-build gating (PR #285 rule): NEVER compare timing/size/exec/fallbacks unless BOTH baseline & head ok
+        report_failed = {
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "suites": {
+                "shopify": {
+                    "status": "failed",
+                    "profiles": [
+                        {
+                            "profile": "O3",
+                            "status": "failed",
+                            "cargo": {"status": "failed", "clean_wall_s": 4.0, "error": "upstream err"},
+                            "baseline": {
+                                "status": "failed",
+                                "clean_wall_s": 1.0,
+                                "wasm_size_bytes": 100_000,
+                                "exec_200": 500_000,
+                                "fallbacks": 0,
+                            },
+                            "head": {
+                                "status": "failed",
+                                "clean_wall_s": 3.0,
+                                "wasm_size_bytes": 200_000,
+                                "exec_200": 900_000,
+                                "fallbacks": 2,
+                                "error": "upstream err",
+                            },
+                        },
+                        {
+                            "profile": "Oz",
+                            "status": "failed",
+                            "cargo": {"status": "ok", "clean_wall_s": 4.0},
+                            "baseline": {"status": "ok", "clean_wall_s": 2.0, "wasm_size_bytes": 100_000, "exec_200": 500_000},
+                            "head": {
+                                "status": "failed",
+                                "clean_wall_s": 5.0,
+                                "wasm_size_bytes": 250_000,
+                                "exec_200": 999_000,
+                                "error": "wasm trap",
+                            },
+                        },
+                        {
+                            "profile": "Os+LTO",
+                            "status": "failed",
+                            "cargo": {"status": "ok", "clean_wall_s": 4.0},
+                            "baseline": {"status": "failed", "clean_wall_s": 1.0, "wasm_size_bytes": 100_000},
+                            "head": {
+                                "status": "ok",
+                                "clean_wall_s": 2.5,
+                                "wasm_size_bytes": 150_000,
+                                "output_matches_cargo": True,
+                                "fallbacks": 0,
+                            },
+                        },
+                    ],
+                }
+            },
+        }
+        regs_f = bench.analyze_regressions(report_failed, 5.0)
+        # O3 -> external_failure only; Oz -> single build failure (NO size/exec/time deltas); Os+LTO -> fixed (0 regs)
+        self.assertEqual(len(regs_f), 2)
+        by_metric = {r["metric"]: r for r in regs_f}
+        self.assertEqual(by_metric["O3 build (cargo + head failed)"]["severity"], "external_failure")
+        self.assertEqual(by_metric["Oz build"]["severity"], "failure")
+        self.assertNotIn("Oz wasm size", by_metric)
+        self.assertNotIn("Oz exec 200L", by_metric)
+        self.assertNotIn("Oz clean build", by_metric)
+
+    def test_merge_reports_and_render_markdown_for_shopify(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            part1 = {
+                "schema_version": 1,
+                "generated_at": "2026-12-06T12:00:00Z",
+                "host": {"target": "x86_64-unknown-linux-gnu"},
+                "refs": self._base_refs(),
+                "config": {"max_regression_pct": 5.0},
+                "suites": {
+                    "shopify": {
+                        "status": "ok",
+                        "toolchain": "nightly-2026-11-13",
+                        "target": "wasm32-wasip1",
+                        "runner": "python-wasmtime",
+                        "size_limit_bytes": 262144,
+                        "instr_limit": 11_000_000,
+                        "profiles": [
+                            {
+                                "profile": "O3",
+                                "status": "ok",
+                                "identical_json": True,
+                                "json_mismatches": [],
+                                "cargo": {
+                                    "status": "ok",
+                                    "wasm_size_bytes": 131072,
+                                    "gzip_size_bytes": 51200,
+                                    "code_bytes": 102400,
+                                    "static_instrs": 14000,
+                                    "locals": 500,
+                                    "exec_3": 45000,
+                                    "exec_50": 600000,
+                                    "exec_200": 2400000,
+                                    "clean_wall_s": 3.5,
+                                    "incr_wall_s": 0.6,
+                                    "output_matches_cargo": True,
+                                    "fallbacks": 0,
+                                },
+                                "baseline": {
+                                    "status": "ok",
+                                    "wasm_size_bytes": 143360,
+                                    "gzip_size_bytes": 55296,
+                                    "code_bytes": 112640,
+                                    "static_instrs": 15000,
+                                    "locals": 520,
+                                    "exec_3": 46000,
+                                    "exec_50": 610000,
+                                    "exec_200": 2500000,
+                                    "clean_wall_s": 1.8,
+                                    "incr_wall_s": 0.3,
+                                    "output_matches_cargo": True,
+                                    "fallbacks": 0,
+                                },
+                                "head": {
+                                    "status": "ok",
+                                    "wasm_size_bytes": 139264,
+                                    "gzip_size_bytes": 53248,
+                                    "code_bytes": 108544,
+                                    "static_instrs": 14500,
+                                    "locals": 510,
+                                    "exec_3": 45500,
+                                    "exec_50": 605000,
+                                    "exec_200": 2450000,
+                                    "clean_wall_s": 1.7,
+                                    "incr_wall_s": 0.28,
+                                    "output_matches_cargo": True,
+                                    "fallbacks": 0,
+                                },
+                            }
+                        ],
+                    }
+                },
+            }
+            part2 = {
+                "schema_version": 1,
+                "generated_at": "2026-12-06T12:01:00Z",
+                "host": {"target": "x86_64-unknown-linux-gnu"},
+                "refs": self._base_refs(),
+                "config": {"max_regression_pct": 5.0},
+                "suites": {
+                    "shopify": {
+                        "status": "failed",
+                        "toolchain": "nightly-2026-11-13",
+                        "target": "wasm32-wasip1",
+                        "runner": "python-wasmtime",
+                        "size_limit_bytes": 262144,
+                        "instr_limit": 11_000_000,
+                        "profiles": [
+                            {
+                                "profile": "Oz+LTO",
+                                "status": "failed",
+                                "identical_json": False,
+                                "json_mismatches": [],
+                                "cargo": {
+                                    "status": "ok",
+                                    "wasm_size_bytes": 270000,  # > 256 KB -> (!)
+                                    "gzip_size_bytes": 90000,
+                                    "exec_3": 50000,
+                                    "exec_50": 700000,
+                                    "exec_200": 12_000_000,  # > 11M -> (!)
+                                    "clean_wall_s": 4.0,
+                                    "incr_wall_s": 0.7,
+                                    "output_matches_cargo": True,
+                                    "fallbacks": 0,
+                                },
+                                "baseline": {
+                                    "status": "failed",
+                                    "clean_wall_s": 1.0,
+                                    "error": "old wasm bug",
+                                },
+                                "head": {
+                                    "status": "failed",
+                                    "clean_wall_s": 2.0,
+                                    "error": "wasm trap",
+                                },
+                            }
+                        ],
+                    }
+                },
+            }
+            (root / "p1.json").write_text(json.dumps(part1), encoding="utf-8")
+            (root / "p2.json").write_text(json.dumps(part2), encoding="utf-8")
+
+            combined = bench.merge_reports([root / "p1.json", root / "p2.json"], max_regression_pct=5.0)
+            shopify = combined["suites"]["shopify"]
+            self.assertEqual(shopify["status"], "failed")
+            self.assertEqual([p["profile"] for p in shopify["profiles"]], ["O3", "Oz+LTO"])
+
+            md = bench.render_markdown(combined)
+            self.assertIn("### Shopify Function (wasm32-wasip1)", md)
+            self.assertIn("`O3`", md)
+            self.assertIn("`Oz+LTO`", md)
+            self.assertIn("128.0 KB (50%)", md)
+            self.assertIn("12,000,000 (!)", md)
+            self.assertIn("-2.9% / -2.0% / -5.6% / -6.7%", md)
+            self.assertIn("old wasm bug", md)
+            self.assertIn("wasm trap", md)
+            # Failed Oz+LTO must NOT show bogus +100.0% clean build delta!
+            self.assertNotIn("+100.0%", md)
+
+
+class CraneliftAndBlazeComparisonTests(unittest.TestCase):
+    def _base_refs(self) -> dict:
+        return {
+            "baseline": {"label": "v0.1.4", "sha": "03e8413000"},
+            "head": {"label": "HEAD", "sha": "963d3f2000"},
+        }
+
+    def test_validate_compare_list_and_cli_args(self) -> None:
+        self.assertEqual(bench.validate_compare_list(""), [])
+        self.assertEqual(bench.validate_compare_list("   "), [])
+        self.assertEqual(bench.validate_compare_list("cranelift"), ["cranelift"])
+        self.assertEqual(bench.validate_compare_list("blaze"), ["blaze"])
+        self.assertEqual(bench.validate_compare_list("cranelift,blaze"), ["cranelift", "blaze"])
+        self.assertEqual(bench.validate_compare_list(" BLAZE , cranelift , blaze "), ["blaze", "cranelift"])
+
+        for bad in ("llvm", "gcc", "cranelift,gcc", "--compare"):
+            with self.assertRaises(ValueError):
+                bench.validate_compare_list(bad)
+
+        ap = bench.build_arg_parser()
+        default_args = ap.parse_args([])
+        self.assertEqual(default_args.compare, "")
+        self.assertEqual(default_args.blaze_bin, "")
+        parsed = ap.parse_args(["--compare", "cranelift,blaze", "--blaze-bin", "/opt/blaze/blaze"])
+        self.assertEqual(parsed.compare, "cranelift,blaze")
+        self.assertEqual(parsed.blaze_bin, "/opt/blaze/blaze")
+
+    def test_blaze_helpers_env_unsafe_script_and_seed_home(self) -> None:
+        diag = (
+            "\x1b[31merror[unsafe-blocked]\x1b[0m: proc-macro `serde_derive` v1.0.229\n"
+            "  fix (Run once): blaze build -o realworld.blaze --allow-unsafe-script=serde_derive "
+            "--allow-unsafe-script=quote --allow-unsafe-script=serde_derive\n"
+        )
+        self.assertEqual(
+            bench.extract_blaze_unsafe_script_flags(diag),
+            ["--allow-unsafe-script=serde_derive", "--allow-unsafe-script=quote"],
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            iso_home = root / "iso-home"
+            env = bench.blaze_subprocess_env({"PATH": "/usr/bin"}, iso_home)
+            self.assertEqual(env["HOME"], str(iso_home))
+            self.assertEqual(env["BLAZE_HOME"], str(iso_home / ".blaze"))
+            self.assertTrue(env["CARGO_HOME"])
+            self.assertTrue(env["RUSTUP_HOME"])
+
+            # Verify clone_blaze_isolated_home symlinks toolchain and copies store/warm-toolchain/env-secret.
+            seed = root / "seed"
+            (seed / ".blaze" / "toolchain").mkdir(parents=True)
+            (seed / ".blaze" / "toolchain" / "manifest").write_text("tc", encoding="utf-8")
+            (seed / ".blaze" / "store").mkdir(parents=True)
+            (seed / ".blaze" / "store" / "rec1").write_text("r1", encoding="utf-8")
+            (seed / ".blaze" / "warm-toolchain").mkdir(parents=True)
+            (seed / ".blaze" / "warm-toolchain" / "stamp").write_text("ok", encoding="utf-8")
+            (seed / ".blaze" / "env-secret").write_text("sec", encoding="utf-8")
+
+            cloned = bench.clone_blaze_isolated_home(seed, root / "cloned")
+            self.assertTrue((cloned / ".blaze" / "toolchain").is_symlink())
+            self.assertFalse((cloned / ".blaze" / "store").is_symlink())
+            self.assertEqual((cloned / ".blaze" / "store" / "rec1").read_text(encoding="utf-8"), "r1")
+            self.assertEqual((cloned / ".blaze" / "env-secret").read_text(encoding="utf-8"), "sec")
+
+            # Verify prepare_blaze_seed_home handles a crashing blaze binary cleanly (e.g., SIGILL).
+            bad_blaze = root / "bad-blaze"
+            bad_blaze.write_text("#!/bin/sh\nexit 132\n", encoding="utf-8")
+            os.chmod(bad_blaze, 0o755)
+            seed_out, ver, err = bench.prepare_blaze_seed_home(bad_blaze, root / "work", {"PATH": os.environ.get("PATH", "")})
+            self.assertIsNone(seed_out)
+            self.assertIsNone(ver)
+            self.assertIn("132", err or "")
+
+    def test_run_programs_suite_with_cranelift_and_blaze_and_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            (repo / "bench" / "programs").mkdir(parents=True)
+            (repo / "bench" / "programs" / "sieve.rs").write_text("fn main() { println!(\"42\"); }\n", encoding="utf-8")
+
+            base_plugin = root / "libbase.dylib"
+            head_plugin = root / "libhead.dylib"
+            base_plugin.write_bytes(b"p")
+            head_plugin.write_bytes(b"p")
+            baseline = {"forge_bin": root / "forge-base", "plugins": {"nightly-2026-11-13": base_plugin}}
+            head = {"forge_bin": root / "forge-head", "plugins": {"nightly-2026-11-13": head_plugin}}
+
+            blaze_bin = root / "fake-blaze"
+            blaze_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(blaze_bin, 0o755)
+            seed_home = root / "seed-home"
+            (seed_home / ".blaze" / "store").mkdir(parents=True)
+
+            seen_cmds: list[tuple[list[str], str | None, str | None]] = []
+
+            def fake_run_timed(cmd, cwd=None, env=None, timeout=None):
+                seen_cmds.append((list(cmd), str(cwd) if cwd else None, (env or {}).get("HOME")))
+                exe = Path(cmd[0]).name
+                if exe == "fake-blaze" and cmd[1] == "build":
+                    out_idx = cmd.index("-o") + 1
+                    out_bin = Path(cwd) / cmd[out_idx]
+                    # Check generated Cargo.toml has [workspace] and src/main.rs exists.
+                    toml = (Path(cwd) / "Cargo.toml").read_text(encoding="utf-8")
+                    self.assertIn("[workspace]", toml)
+                    self.assertTrue((Path(cwd) / "src" / "main.rs").is_file())
+                    out_bin.write_text("#!/bin/sh\necho WRONG_BLAZE\n", encoding="utf-8")
+                    os.chmod(out_bin, 0o755)
+                    return {"returncode": 0, "wall_s": 0.15, "cpu_s": 0.10, "stdout": "built", "stderr": ""}
+                if "-o" in cmd:
+                    out_bin = Path(cmd[cmd.index("-o") + 1])
+                    out_bin.write_text("#!/bin/sh\necho 42\n", encoding="utf-8")
+                    os.chmod(out_bin, 0o755)
+                    return {"returncode": 0, "wall_s": 0.4, "cpu_s": 0.3, "stdout": "", "stderr": ""}
+                # Runtime execution
+                if cmd[0].endswith(".blaze"):
+                    return {"returncode": 0, "wall_s": 0.8, "cpu_s": 0.7, "stdout": "WRONG_BLAZE\n", "stderr": ""}
+                return {"returncode": 0, "wall_s": 0.1, "cpu_s": 0.1, "stdout": "42\n", "stderr": ""}
+
+            with patch.object(bench, "run_timed", side_effect=fake_run_timed), patch.object(
+                bench, "is_cranelift_available", return_value=(True, None)
+            ):
+                res = bench.run_programs_suite(
+                    repo,
+                    root / "work-cmp",
+                    "nightly-2026-11-13",
+                    baseline,
+                    head,
+                    runtime_runs=2,
+                    compare=["cranelift", "blaze"],
+                    blaze_bin=blaze_bin,
+                    blaze_seed_home=seed_home,
+                )
+
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["compare"], ["cranelift", "blaze"])
+            row = res["programs"][0]
+            # Blaze stdout mismatch MUST NOT fail core row status or identical_stdout!
+            self.assertEqual(row["status"], "ok")
+            self.assertTrue(row["identical_stdout"])
+            self.assertTrue(row["cranelift"]["compiled"])
+            self.assertTrue(row["cranelift"]["output_matches_cargo"])
+            self.assertTrue(row["blaze"]["compiled"])
+            self.assertFalse(row["blaze"]["output_matches_cargo"])
+            self.assertEqual(row["blaze"]["runtime_median_s"], 0.8)
+
+            # Verify Cranelift rustc invocation used -Zcodegen-backend=cranelift.
+            clif_cmds = [c for c, _, _ in seen_cmds if "-Zcodegen-backend=cranelift" in c]
+            self.assertEqual(len(clif_cmds), 1)
+            # Verify Blaze runtime used isolated HOME inside work-cmp.
+            blaze_run_homes = [h for c, _, h in seen_cmds if c[0].endswith(".blaze")]
+            self.assertTrue(blaze_run_homes)
+            for h in blaze_run_homes:
+                self.assertIn("work-cmp", h or "")
+
+            # Default compare=() omits comparison keys and Cranelift missing component yields skipped.
+            with patch.object(bench, "run_timed", side_effect=fake_run_timed), patch.object(
+                bench, "is_cranelift_available", return_value=(False, "component missing")
+            ):
+                res_default = bench.run_programs_suite(
+                    repo, root / "work-def", "nightly-2026-11-13", baseline, head, runtime_runs=1
+                )
+                res_skip = bench.run_programs_suite(
+                    repo,
+                    root / "work-skip",
+                    "nightly-2026-11-13",
+                    baseline,
+                    head,
+                    runtime_runs=1,
+                    compare=["cranelift"],
+                )
+            self.assertNotIn("cranelift", res_default["programs"][0])
+            self.assertNotIn("blaze", res_default["programs"][0])
+            self.assertEqual(res_skip["programs"][0]["cranelift"]["status"], "skipped")
+            self.assertFalse(res_skip["programs"][0]["cranelift"]["compiled"])
+
+    def test_run_cargo_project_suite_with_cranelift_and_blaze_retry_and_stable_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "realworld"
+            (proj / "src").mkdir(parents=True)
+            (proj / "Cargo.toml").write_text('[package]\nname = "realworld"\nversion = "0.1.0"\nedition = "2021"\n', encoding="utf-8")
+            (proj / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+
+            base_plugin = root / "libbase.dylib"
+            head_plugin = root / "libhead.dylib"
+            base_plugin.write_bytes(b"p")
+            head_plugin.write_bytes(b"p")
+            baseline = {"forge_bin": root / "forge-base", "plugins": {"nightly-2026-11-13": base_plugin, "1.100.1": base_plugin}}
+            head = {"forge_bin": root / "forge-head", "plugins": {"nightly-2026-11-13": head_plugin, "1.100.1": head_plugin}}
+
+            blaze_bin = root / "fake-blaze"
+            blaze_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(blaze_bin, 0o755)
+            seed_home = root / "seed-home"
+            (seed_home / ".blaze" / "store").mkdir(parents=True)
+
+            blaze_calls: list[list[str]] = []
+            clif_envs: list[dict] = []
+
+            def fake_run_timed(cmd, cwd=None, env=None, timeout=None):
+                exe = Path(cmd[0]).name
+                if exe == "fake-blaze":
+                    blaze_calls.append(list(cmd))
+                    if "--allow-unsafe-script=serde_derive" not in cmd:
+                        return {
+                            "returncode": 1,
+                            "wall_s": 0.5,
+                            "cpu_s": 0.4,
+                            "stdout": "",
+                            "stderr": "error[unsafe-blocked]: proc-macro `serde_derive`\n  fix (Run once): blaze build -o realworld.blaze --allow-unsafe-script=serde_derive\n",
+                        }
+                    out_bin = Path(cwd) / cmd[cmd.index("-o") + 1]
+                    out_bin.write_bytes(b"BLAZEBIN")
+                    os.chmod(out_bin, 0o755)
+                    return {"returncode": 0, "wall_s": 1.2, "cpu_s": 1.0, "stdout": "built", "stderr": ""}
+                if "build" in cmd and "--release" in cmd:
+                    if "-Zcodegen-backend" in cmd:
+                        clif_envs.append(dict(env or {}))
+                    tdir = Path(env["CARGO_TARGET_DIR"])
+                    (tdir / "release").mkdir(parents=True, exist_ok=True)
+                    out_bin = tdir / "release" / "realworld"
+                    out_bin.write_bytes(b"CARGOBIN")
+                    os.chmod(out_bin, 0o755)
+                    return {"returncode": 0, "wall_s": 2.0, "cpu_s": 1.8, "stdout": "", "stderr": ""}
+                # Runtime: simulate Blaze runtime crash while cargo/baseline/head/cranelift match!
+                if cmd[0].endswith(".blaze"):
+                    return {"returncode": 134, "wall_s": 5.0, "cpu_s": 4.0, "stdout": "", "stderr": "Tier-0 JIT timeout"}
+                return {"returncode": 0, "wall_s": 0.25, "cpu_s": 0.2, "stdout": "ok-out\n", "stderr": ""}
+
+            with patch.object(bench, "ensure_toolchain_installed", return_value=True), patch.object(
+                bench, "is_cranelift_available", return_value=(True, None)
+            ), patch.object(bench, "stripped_size_bytes", return_value=1234), patch.object(
+                bench, "run_timed", side_effect=fake_run_timed
+            ), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                res = bench.run_cargo_project_suite(
+                    "realworld",
+                    proj,
+                    root / "work-rw",
+                    "nightly-2026-11-13",
+                    baseline,
+                    head,
+                    binary_name="realworld",
+                    leaf_rel_path="src/main.rs",
+                    run_binary=True,
+                    runtime_runs=2,
+                    compare=["cranelift", "blaze"],
+                    blaze_bin=blaze_bin,
+                    blaze_seed_home=seed_home,
+                )
+
+            # Blaze runtime error MUST NOT fail overall suite status or identical_stdout!
+            self.assertEqual(res["status"], "ok")
+            self.assertTrue(res["identical_stdout"])
+            self.assertEqual(res["cranelift"]["status"], "ok")
+            self.assertEqual(res["cranelift"]["cold_wall_s"], 2.0)
+            self.assertEqual(res["cranelift"]["warm_wall_s"], 2.0)
+            self.assertEqual(res["cranelift"]["noop_wall_s"], 2.0)
+            self.assertTrue(res["cranelift"]["output_matches_cargo"])
+            self.assertTrue(all(e.get("CARGO_PROFILE_RELEASE_CODEGEN_BACKEND") == "cranelift" for e in clif_envs))
+
+            # Blaze retried cold build with --allow-unsafe-script=serde_derive, then ran warm + noop = 4 calls.
+            self.assertEqual(len(blaze_calls), 4)
+            self.assertIn("--allow-unsafe-script=serde_derive", blaze_calls[1])
+            self.assertEqual(res["blaze"]["status"], "ok")
+            self.assertEqual(res["blaze"]["cold_wall_s"], 1.2)
+            self.assertEqual(res["blaze"]["warm_wall_s"], 1.2)
+            self.assertEqual(res["blaze"]["noop_wall_s"], 1.2)
+            self.assertIn("134", res["blaze"]["runtime_error"] or "")
+
+            # On stable toolchain (1.100.1) without Cranelift component, Cranelift skips gracefully.
+            with patch.object(bench, "ensure_toolchain_installed", return_value=True), patch.object(
+                bench, "is_cranelift_available", return_value=(False, "not installed for 1.100.1")
+            ), patch.object(bench, "stripped_size_bytes", return_value=1234), patch.object(
+                bench, "run_timed", side_effect=fake_run_timed
+            ), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                res_stable = bench.run_cargo_project_suite(
+                    "laravel",
+                    proj,
+                    root / "work-stable",
+                    "1.100.1",
+                    baseline,
+                    head,
+                    run_binary=False,
+                    compare=["cranelift"],
+                )
+            self.assertEqual(res_stable["status"], "ok")
+            self.assertEqual(res_stable["cranelift"]["status"], "skipped")
+
+    def test_analyze_regressions_ignores_cranelift_and_blaze_failures(self) -> None:
+        report = {
+            "schema_version": 1,
+            "host": {"target": "aarch64-apple-darwin"},
+            "refs": self._base_refs(),
+            "config": {"max_regression_pct": 5.0, "compare": ["cranelift", "blaze"]},
+            "suites": {
+                "programs": {
+                    "status": "ok",
+                    "toolchain": "nightly-2026-11-13",
+                    "programs": [
+                        {
+                            "name": "sieve",
+                            "status": "ok",
+                            "identical_stdout": True,
+                            "cargo": {"compiled": True, "compile_wall_s": 0.5, "binary_size_bytes": 400000, "runtime_median_s": 0.2, "runtime_error": None, "output_matches_cargo": True},
+                            "baseline": {"compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 410000, "runtime_median_s": 0.22, "runtime_error": None, "output_matches_cargo": True},
+                            "head": {"compiled": True, "compile_wall_s": 0.29, "binary_size_bytes": 405000, "runtime_median_s": 0.21, "runtime_error": None, "output_matches_cargo": True},
+                            "cranelift": {"status": "failed", "compiled": False, "compile_wall_s": 99.0, "binary_size_bytes": None, "runtime_median_s": None, "runtime_error": "boom", "output_matches_cargo": False, "error": "clif ice"},
+                            "blaze": {"status": "failed", "compiled": True, "compile_wall_s": 50.0, "binary_size_bytes": 25000000, "runtime_median_s": 99.0, "runtime_error": "timeout", "output_matches_cargo": False, "error": "blaze fail"},
+                        }
+                    ],
+                },
+                "synbench": {
+                    "status": "ok",
+                    "toolchain": "nightly-2026-11-13",
+                    "identical_stdout": True,
+                    "cargo": {"status": "ok", "cold_wall_s": 10.0, "warm_wall_s": 1.0, "noop_wall_s": 0.1, "binary_size_bytes": 1000000, "runtime_median_s": 0.5, "fallbacks": 0},
+                    "baseline": {"status": "ok", "cold_wall_s": 5.0, "warm_wall_s": 0.5, "noop_wall_s": 0.05, "binary_size_bytes": 1000000, "runtime_median_s": 0.5, "fallbacks": 0},
+                    "head": {"status": "ok", "cold_wall_s": 4.9, "warm_wall_s": 0.49, "noop_wall_s": 0.05, "binary_size_bytes": 990000, "runtime_median_s": 0.49, "fallbacks": 0},
+                    "cranelift": {"status": "failed", "cold_wall_s": 999.0, "error": "cranelift crash"},
+                    "blaze": {"status": "failed", "cold_wall_s": 999.0, "error": "blaze crash"},
+                },
+            },
+        }
+        regs = bench.analyze_regressions(report, 5.0)
+        self.assertEqual(regs, [])
+        self.assertFalse(bench._has_blocking_regressions(regs))
+
+    def test_merge_reports_and_render_markdown_with_and_without_comparisons(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Without comparisons -> exact existing layout preserved.
+            plain_report = {
+                "schema_version": 1,
+                "generated_at": "2026-12-06T12:00:00Z",
+                "host": {"target": "x86_64-unknown-linux-gnu"},
+                "refs": self._base_refs(),
+                "config": {"max_regression_pct": 5.0},
+                "suites": {
+                    "programs": {
+                        "status": "ok",
+                        "toolchain": "nightly-2026-11-13",
+                        "programs": [
+                            {
+                                "name": "sieve",
+                                "status": "ok",
+                                "identical_stdout": True,
+                                "cargo": {"compiled": True, "compile_wall_s": 0.5, "binary_size_bytes": 400000, "runtime_median_s": 0.2, "runtime_error": None},
+                                "baseline": {"compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 400000, "runtime_median_s": 0.2, "runtime_error": None},
+                                "head": {"compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 400000, "runtime_median_s": 0.2, "runtime_error": None},
+                            }
+                        ],
+                    },
+                    "synbench": {
+                        "status": "ok",
+                        "toolchain": "nightly-2026-11-13",
+                        "identical_stdout": True,
+                        "cargo": {"status": "ok", "cold_wall_s": 10.0, "warm_wall_s": 1.0, "noop_wall_s": 0.1, "binary_size_bytes": 1000000, "fallbacks": 0},
+                        "baseline": {"status": "ok", "cold_wall_s": 5.0, "warm_wall_s": 0.5, "noop_wall_s": 0.05, "binary_size_bytes": 1000000, "fallbacks": 0},
+                        "head": {"status": "ok", "cold_wall_s": 4.9, "warm_wall_s": 0.49, "noop_wall_s": 0.05, "binary_size_bytes": 1000000, "fallbacks": 0},
+                    },
+                },
+            }
+            md_plain = bench.render_markdown(plain_report)
+            self.assertNotIn("Comparison compilers", md_plain)
+            self.assertIn("| Program | Status | Cargo run | `v0.1.4` run | `HEAD` run |", md_plain)
+            self.assertIn("| Metric | `cargo` (LLVM) | `forge v0.1.4` | `forge HEAD` | Head vs Cargo |", md_plain)
+
+            # 2. Multi-target merge with top500 (no compare), Linux (cranelift), macOS (cranelift + blaze).
+            shard_no_cmp = {
+                "schema_version": 1,
+                "generated_at": "2026-12-06T12:00:00Z",
+                "host": {"target": "x86_64-unknown-linux-gnu"},
+                "refs": self._base_refs(),
+                "config": {"max_regression_pct": 5.0},
+                "suites": {"top500": {"status": "ok", "toolchain": "nightly-2026-11-13", "crates": []}},
+            }
+            linux_clif = {
+                "schema_version": 1,
+                "generated_at": "2026-12-06T12:01:00Z",
+                "host": {"target": "x86_64-unknown-linux-gnu"},
+                "refs": self._base_refs(),
+                "config": {
+                    "max_regression_pct": 5.0,
+                    "compare": ["cranelift"],
+                    "comparison_tools": {
+                        "cranelift": {
+                            "component": "rustc-codegen-cranelift-preview",
+                            "toolchain": "nightly-2026-11-13",
+                            "version": "rustc 1.102.0-nightly (8eb778d04 2026-11-12)",
+                            "available": True,
+                        }
+                    },
+                },
+                "suites": {
+                    "synbench": {
+                        "status": "ok",
+                        "toolchain": "nightly-2026-11-13",
+                        "identical_stdout": True,
+                        "cargo": {"status": "ok", "cold_wall_s": 10.0, "warm_wall_s": 1.0, "noop_wall_s": 0.1, "binary_size_bytes": 1000000, "runtime_median_s": 0.5, "fallbacks": 0},
+                        "baseline": {"status": "ok", "cold_wall_s": 5.0, "warm_wall_s": 0.5, "noop_wall_s": 0.05, "binary_size_bytes": 1000000, "runtime_median_s": 0.5, "fallbacks": 0},
+                        "head": {"status": "ok", "cold_wall_s": 4.9, "warm_wall_s": 0.49, "noop_wall_s": 0.05, "binary_size_bytes": 1000000, "runtime_median_s": 0.5, "fallbacks": 0},
+                        "cranelift": {"status": "ok", "cold_wall_s": 6.0, "warm_wall_s": 0.6, "noop_wall_s": 0.06, "binary_size_bytes": 1400000, "runtime_median_s": 0.9, "output_matches_cargo": True, "fallbacks": 0},
+                    }
+                },
+            }
+            macos_both = {
+                "schema_version": 1,
+                "generated_at": "2026-12-06T12:02:00Z",
+                "host": {"target": "aarch64-apple-darwin"},
+                "refs": self._base_refs(),
+                "config": {
+                    "max_regression_pct": 5.0,
+                    "compare": ["cranelift", "blaze"],
+                    "comparison_tools": {
+                        "cranelift": {
+                            "component": "rustc-codegen-cranelift-preview",
+                            "toolchain": "nightly-2026-11-13",
+                            "version": "rustc 1.102.0-nightly (8eb778d04 2026-11-12)",
+                            "available": True,
+                        },
+                        "blaze": {
+                            "version": "blaze 0.20261202.1 (src-c3c8603f, nightly-2026-10-27)",
+                            "mode": "jit",
+                            "available": True,
+                        },
+                    },
+                },
+                "suites": {
+                    "programs": {
+                        "status": "ok",
+                        "toolchain": "nightly-2026-11-13",
+                        "programs": [
+                            {
+                                "name": "sieve",
+                                "status": "ok",
+                                "identical_stdout": True,
+                                "cargo": {"compiled": True, "compile_wall_s": 0.5, "binary_size_bytes": 400000, "runtime_median_s": 0.15, "runtime_error": None},
+                                "baseline": {"compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 400000, "runtime_median_s": 0.18, "runtime_error": None},
+                                "head": {"compiled": True, "compile_wall_s": 0.29, "binary_size_bytes": 400000, "runtime_median_s": 0.17, "runtime_error": None},
+                                "cranelift": {"status": "ok", "compiled": True, "compile_wall_s": 0.25, "binary_size_bytes": 500000, "runtime_median_s": 0.35, "runtime_error": None, "output_matches_cargo": True},
+                                "blaze": {"status": "ok", "compiled": True, "compile_wall_s": 0.13, "binary_size_bytes": 25197264, "runtime_median_s": 0.80, "runtime_error": None, "output_matches_cargo": True},
+                            }
+                        ],
+                    },
+                    "synbench": {
+                        "status": "ok",
+                        "toolchain": "nightly-2026-11-13",
+                        "identical_stdout": True,
+                        "cargo": {"status": "ok", "cold_wall_s": 10.0, "warm_wall_s": 1.0, "noop_wall_s": 0.1, "binary_size_bytes": 1000000, "runtime_median_s": 0.5, "fallbacks": 0},
+                        "baseline": {"status": "ok", "cold_wall_s": 5.0, "warm_wall_s": 0.5, "noop_wall_s": 0.05, "binary_size_bytes": 1000000, "runtime_median_s": 0.5, "fallbacks": 0},
+                        "head": {"status": "ok", "cold_wall_s": 4.9, "warm_wall_s": 0.49, "noop_wall_s": 0.05, "binary_size_bytes": 1000000, "runtime_median_s": 0.5, "fallbacks": 0},
+                        "cranelift": {"status": "ok", "cold_wall_s": 6.0, "warm_wall_s": 0.6, "noop_wall_s": 0.06, "binary_size_bytes": 1400000, "runtime_median_s": 0.9, "output_matches_cargo": True, "fallbacks": 0},
+                        "blaze": {"status": "ok", "cold_wall_s": 9.5, "warm_wall_s": 1.06, "noop_wall_s": 0.029, "binary_size_bytes": 25197264, "runtime_median_s": 1.05, "output_matches_cargo": True, "fallbacks": 0},
+                    },
+                },
+            }
+            (root / "01-top500.json").write_text(json.dumps(shard_no_cmp), encoding="utf-8")
+            (root / "02-linux.json").write_text(json.dumps(linux_clif), encoding="utf-8")
+            (root / "03-macos.json").write_text(json.dumps(macos_both), encoding="utf-8")
+
+            combined = bench.merge_reports(
+                [root / "01-top500.json", root / "02-linux.json", root / "03-macos.json"],
+                max_regression_pct=5.0,
+            )
+            self.assertEqual(combined["config"]["compare"], ["cranelift", "blaze"])
+            self.assertIn("cranelift", combined["config"]["comparison_tools"])
+            self.assertIn("blaze", combined["config"]["comparison_tools"])
+            self.assertEqual(combined["regressions"], [])
+
+            md = bench.render_markdown(combined)
+            self.assertIn("Comparison compilers (informational):", md)
+            self.assertIn("rustc-codegen-cranelift-preview", md)
+            self.assertIn("blaze 0.20261202.1", md)
+            # Linux section has Cranelift only
+            self.assertIn("| Metric | `cargo` (LLVM) | Cranelift | `forge v0.1.4` | `forge HEAD` |", md)
+            # macOS section has Cranelift + Blaze
+            self.assertIn("| Program | Status | Cargo run | Cranelift run | Blaze run | `v0.1.4` run | `HEAD` run |", md)
+            self.assertIn("| Metric | `cargo` (LLVM) | Cranelift | Blaze | `forge v0.1.4` | `forge HEAD` |", md)
+
+
+class CompareRebuildFailureStatusTests(unittest.TestCase):
+    def _run_compare_rebuild_case(self, clif_fail_steps: set[str], blaze_fail_steps: set[str]) -> dict:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "realworld"
+            (proj / "src").mkdir(parents=True)
+            (proj / "Cargo.toml").write_text(
+                '[package]\nname = "realworld"\nversion = "0.1.0"\nedition = "2021"\n',
+                encoding="utf-8",
+            )
+            (proj / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+
+            base_plugin = root / "libbase.so"
+            head_plugin = root / "libhead.so"
+            base_plugin.write_bytes(b"p")
+            head_plugin.write_bytes(b"p")
+            baseline = {"forge_bin": root / "forge-base", "plugins": {"nightly-2026-11-13": base_plugin}}
+            head = {"forge_bin": root / "forge-head", "plugins": {"nightly-2026-11-13": head_plugin}}
+
+            blaze_bin = root / "fake-blaze"
+            blaze_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(blaze_bin, 0o755)
+            seed_home = root / "seed-home"
+            (seed_home / ".blaze" / "store").mkdir(parents=True)
+
+            clif_calls = 0
+            blaze_calls = 0
+
+            def fake_run_timed(cmd, cwd=None, env=None, timeout=None):
+                nonlocal clif_calls, blaze_calls
+                exe = Path(cmd[0]).name
+                if exe == "fake-blaze":
+                    blaze_calls += 1
+                    step = ("cold", "warm", "noop")[min(blaze_calls - 1, 2)]
+                    if step in blaze_fail_steps:
+                        return {
+                            "returncode": 1,
+                            "wall_s": 0.3,
+                            "cpu_s": 0.2,
+                            "stdout": "",
+                            "stderr": f"blaze {step} boom",
+                        }
+                    out_bin = Path(cwd) / cmd[cmd.index("-o") + 1]
+                    out_bin.write_bytes(b"BLAZEBIN")
+                    os.chmod(out_bin, 0o755)
+                    return {"returncode": 0, "wall_s": 1.2, "cpu_s": 1.0, "stdout": "built", "stderr": ""}
+
+                if "build" in cmd and "--release" in cmd:
+                    if "-Zcodegen-backend" in cmd:
+                        clif_calls += 1
+                        step = ("cold", "warm", "noop")[min(clif_calls - 1, 2)]
+                        if step in clif_fail_steps:
+                            return {
+                                "returncode": 101,
+                                "wall_s": 0.4,
+                                "cpu_s": 0.3,
+                                "stdout": "",
+                                "stderr": f"cranelift {step} ice",
+                            }
+                    tdir = Path(env["CARGO_TARGET_DIR"])
+                    (tdir / "release").mkdir(parents=True, exist_ok=True)
+                    out_bin = tdir / "release" / "realworld"
+                    out_bin.write_bytes(b"CARGOBIN")
+                    os.chmod(out_bin, 0o755)
+                    return {"returncode": 0, "wall_s": 2.0, "cpu_s": 1.8, "stdout": "", "stderr": ""}
+
+                return {"returncode": 0, "wall_s": 0.1, "cpu_s": 0.1, "stdout": "", "stderr": ""}
+
+            with (
+                patch.object(bench, "ensure_toolchain_installed", return_value=True),
+                patch.object(bench, "is_cranelift_available", return_value=(True, None)),
+                patch.object(bench, "stripped_size_bytes", return_value=1234),
+                patch.object(bench, "run_timed", side_effect=fake_run_timed),
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")),
+            ):
+                return bench.run_cargo_project_suite(
+                    "realworld",
+                    proj,
+                    root / "work-rw",
+                    "nightly-2026-11-13",
+                    baseline,
+                    head,
+                    binary_name="realworld",
+                    leaf_rel_path="src/main.rs",
+                    run_binary=False,
+                    compare=["cranelift", "blaze"],
+                    blaze_bin=blaze_bin,
+                    blaze_seed_home=seed_home,
+                )
+
+    def test_cranelift_and_blaze_warm_rebuild_failures_mark_failed_and_render(self) -> None:
+        res = self._run_compare_rebuild_case(clif_fail_steps={"warm"}, blaze_fail_steps={"warm"})
+        self.assertEqual(res["status"], "ok")
+
+        c_entry = res["cranelift"]
+        self.assertEqual(c_entry["status"], "failed")
+        self.assertIsNone(c_entry["warm_wall_s"])
+        self.assertIsNotNone(c_entry["noop_wall_s"])
+        self.assertTrue((c_entry["error"] or "").startswith("warm rebuild failed:"))
+        self.assertIn("cranelift warm ice", c_entry["error"] or "")
+
+        b_entry = res["blaze"]
+        self.assertEqual(b_entry["status"], "failed")
+        self.assertIsNone(b_entry["warm_wall_s"])
+        self.assertIsNotNone(b_entry["noop_wall_s"])
+        self.assertTrue((b_entry["error"] or "").startswith("warm rebuild failed:"))
+        self.assertIn("blaze warm boom", b_entry["error"] or "")
+
+        report = {
+            "schema_version": 1,
+            "generated_at": "2026-12-06T16:00:00Z",
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "refs": {
+                "baseline": {"label": "v0.1.4", "sha": "03e8413000"},
+                "head": {"label": "HEAD", "sha": "963d3f2000"},
+            },
+            "config": {"max_regression_pct": 5.0, "compare": ["cranelift", "blaze"]},
+            "suites": {"realworld": res},
+        }
+        self.assertEqual(bench.analyze_regressions(report, 5.0), [])
+        md = bench.render_markdown(report)
+        self.assertIn("| Status | ok | **failed** | **failed** | ok | ok | - | - |", md)
+        self.assertIn("**Cranelift (informational) failed:** warm rebuild failed: cranelift warm ice", md)
+        self.assertIn("**Blaze (informational) failed:** warm rebuild failed: blaze warm boom", md)
+
+    def test_cranelift_and_blaze_noop_rebuild_failures_mark_failed_and_render(self) -> None:
+        res = self._run_compare_rebuild_case(clif_fail_steps={"noop"}, blaze_fail_steps={"noop"})
+        self.assertEqual(res["status"], "ok")
+
+        c_entry = res["cranelift"]
+        self.assertEqual(c_entry["status"], "failed")
+        self.assertIsNotNone(c_entry["warm_wall_s"])
+        self.assertIsNone(c_entry["noop_wall_s"])
+        self.assertTrue((c_entry["error"] or "").startswith("noop rebuild failed:"))
+        self.assertIn("cranelift noop ice", c_entry["error"] or "")
+
+        b_entry = res["blaze"]
+        self.assertEqual(b_entry["status"], "failed")
+        self.assertIsNotNone(b_entry["warm_wall_s"])
+        self.assertIsNone(b_entry["noop_wall_s"])
+        self.assertTrue((b_entry["error"] or "").startswith("noop rebuild failed:"))
+        self.assertIn("blaze noop boom", b_entry["error"] or "")
+
+        report = {
+            "schema_version": 1,
+            "generated_at": "2026-12-06T16:00:00Z",
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "refs": {
+                "baseline": {"label": "v0.1.4", "sha": "03e8413000"},
+                "head": {"label": "HEAD", "sha": "963d3f2000"},
+            },
+            "config": {"max_regression_pct": 5.0, "compare": ["cranelift", "blaze"]},
+            "suites": {"realworld": res},
+        }
+        self.assertEqual(bench.analyze_regressions(report, 5.0), [])
+        md = bench.render_markdown(report)
+        self.assertIn("| Status | ok | **failed** | **failed** | ok | ok | - | - |", md)
+        self.assertIn("**Cranelift (informational) failed:** noop rebuild failed: cranelift noop ice", md)
+        self.assertIn("**Blaze (informational) failed:** noop rebuild failed: blaze noop boom", md)
+
+    def test_cranelift_and_blaze_warm_and_noop_failures_preserve_first_error(self) -> None:
+        res = self._run_compare_rebuild_case(clif_fail_steps={"warm", "noop"}, blaze_fail_steps={"warm", "noop"})
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["cranelift"]["status"], "failed")
+        self.assertTrue((res["cranelift"]["error"] or "").startswith("warm rebuild failed:"))
+        self.assertEqual(res["blaze"]["status"], "failed")
+        self.assertTrue((res["blaze"]["error"] or "").startswith("warm rebuild failed:"))
 
 
 if __name__ == "__main__":

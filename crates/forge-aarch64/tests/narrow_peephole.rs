@@ -626,3 +626,78 @@ block2:
     );
     run(&w, bytes().into_iter().map(|x| ([x, 100, 200, 0], if x & 4 != 0 { 204 } else { 100 })));
 }
+
+#[test]
+fn large_function_with_far_tbz_still_fuses_ccmp_and_executes() {
+    // A >32 KiB function with a far `tbnz` (>32 KiB to block_far) AND a
+    // `b.eq block_hit / cmp / b.lo block_hit` pair that `fuse_ccmp` folds into
+    // `ccmp`: having `far_tests` non-empty must NOT disable `fuse_ccmp`!
+    let mut body = String::from(
+        "  v1 = iconst.i64 16
+  v2 = band v0, v1
+  brif v2, block_far, block_cmp1
+block_cmp1:
+  c1 = icmp eq v1_in, v2_in
+  brif c1, block_hit, block_cmp2
+block_cmp2:
+  c2 = icmp ult v0, v3_in
+  brif c2, block_hit, block_work
+block_work:
+  v3 = iconst.i64 3
+",
+    );
+    let mut last = 0;
+    for k in 0..9000 {
+        let v = 10 + k;
+        let prev = if k == 0 { "v0".to_string() } else { format!("v{}", v - 1) };
+        body.push_str(&format!("  v{v} = iadd {prev}, v3\n"));
+        last = v;
+    }
+    body.push_str(&format!(
+        "  return v{last}\nblock_hit:\n  ret_hit = iconst.i64 777\n  return ret_hit\nblock_far:\n  return v2\n"
+    ));
+    let src = format!("func @f(i64, i64, i64, i64) -> i64 export {{\nblock0(v0: i64, v1_in: i64, v2_in: i64, v3_in: i64):\n{body}}}");
+    let w = compile(&src);
+    assert!(w.len() > 9000, "{}", w.len());
+    // Far `tbz` hopped over a `b`.
+    let k = w.iter().position(|&x| is_tbz(x)).expect("a far tbz hop");
+    assert_eq!(branch_target(&w, k), k + 2, "expected hop at {k}: {:08x}", w[k]);
+    // `ccmp` / `ccmn` must still be fused despite `!far_tests.is_empty()`!
+    let is_ccmp = |x: u32| x & 0x3fe0_0c10 == 0x3a40_0000;
+    assert!(w.iter().any(|&x| is_ccmp(x)), "expected fuse_ccmp to emit ccmp in >32 KiB function with far tbz");
+    run(
+        &w,
+        [
+            ([0x10, 5, 5, 100], 0x10),             // far tbz taken
+            ([0x05, 5, 5, 1], 777),                // c1 true -> hit
+            ([0x05, 5, 6, 100], 777),              // c1 false, c2 true -> hit
+            ([0x20, 5, 6, 10], 0x20 + 3 * 9000),   // c1 false, c2 false -> work
+        ],
+    );
+}
+
+#[test]
+fn darwin_16k_stack_frames_execute_accurately() {
+    // 12 KiB + 256 B (split residual) and 32 KiB (two 16 KiB probes).
+    for size in [12288u32, 12288 + 256, 16384, 32768] {
+        let last = size - 8;
+        let src = format!(
+            "func @f(i64, i64, i64, i64) -> i64 export {{
+  ss0 = slot {size} align 16
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+  p = stack_addr ss0
+  store v0, p
+  store v1, p+4096
+  store v2, p+{last}
+  a = load.i64 p
+  b = load.i64 p+4096
+  c = load.i64 p+{last}
+  s1 = iadd a, b
+  s2 = iadd s1, c
+  return s2
+}}"
+        );
+        let w = compile(&src);
+        run(&w, [([11, 22, 33, 0], 66), ([100, (-50i64) as u64, 7, 0], 57)]);
+    }
+}
