@@ -441,6 +441,12 @@ pub struct ModuleDecls {
     /// Enables x86-64-specific cost decisions in the optimizer.
     #[serde(skip)]
     pub x86_64: bool,
+    /// Unwinding goes through MSVC C++ EH funclets (`*-windows-msvc`): the
+    /// backend runs handler and cleanup code as separate funclets
+    /// (`forge_codegen::wineh`), and the optimizer keeps to the shapes they
+    /// can express.
+    #[serde(skip)]
+    pub msvc_eh: bool,
     /// Source-level debug information (`-Cdebuginfo`); `None` without it.
     pub debug: Option<Box<DebugInfo>>,
     #[serde(skip)]
