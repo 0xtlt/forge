@@ -118,7 +118,7 @@ const CARGO_VALUES: &[&str] = &[
 const HARNESS_VALUES: &[&str] = &["--color", "--format", "--logfile", "-Z", "--shuffle-seed"];
 
 fn seconds(flag: &str, text: &str) -> Result<Duration, String> {
-    text.parse::<f64>().ok().filter(|s| s.is_finite() && *s >= 0.0).map(Duration::from_secs_f64).ok_or_else(|| format!("{flag}: `{text}` is not a number of seconds"))
+    text.parse::<f64>().ok().and_then(|s| Duration::try_from_secs_f64(s).ok()).ok_or_else(|| format!("{flag}: `{text}` is not a valid duration in seconds"))
 }
 
 fn number<T: std::str::FromStr>(flag: &str, text: &str) -> Result<T, String> {
@@ -1326,6 +1326,13 @@ mod tests {
         assert!(options(&["test", "--fast", "--doc"]).doc);
         for bad in [&["test", "--fast", "-j"][..], &["test", "--fast", "-j", "many"], &["test", "--fast", "-j", "0"], &["test", "--fast", "--timeout", "-1"], &["test", "--fast", "--retries", "x"]] {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn out_of_range_durations_are_command_line_errors() {
+        for flag in ["--timeout", "--slow"] {
+            assert!(parse(&args(&["test", "--fast", flag, "1e30"])).is_err());
         }
     }
 
