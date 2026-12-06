@@ -610,13 +610,11 @@ pub(crate) fn codegen<'tcx>(
         fx.mcx.asm_syms.push(s.name.clone());
     }
     let w = wrapper(&body, &ops, &inputs, &outputs, att, win64);
-    let hash = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        w.hash(&mut h);
-        h.finish()
-    };
-    let name = format!("__forge_asm_x86_{hash:016x}");
+    let name = super::out_of_line_wrapper_name(
+        "__forge_asm_x86_",
+        &w,
+        fx.tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64(),
+    );
     let sym = if darwin {
         format!("_{name}")
     } else {

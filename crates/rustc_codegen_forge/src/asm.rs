@@ -36,6 +36,29 @@ use rustc_target::asm::{AArch64InlineAsmRegClass, InlineAsmRegClass, InlineAsmRe
 use crate::base::{FunctionCx, codegen_operand, codegen_place};
 use crate::place::{CPlace, CValue};
 
+/// Identical wrappers in separate crates must not collide at link time.
+/// Hashing the crate ID still deduplicates repeated wrappers within one crate.
+fn out_of_line_wrapper_name(prefix: &str, wrapper: &str, stable_crate_id: u64) -> String {
+    use std::hash::{Hash, Hasher};
+
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    stable_crate_id.hash(&mut h);
+    wrapper.hash(&mut h);
+    format!("{prefix}{:016x}", h.finish())
+}
+
+#[cfg(test)]
+mod wrapper_tests {
+    #[test]
+    fn out_of_line_wrapper_names_are_crate_unique() {
+        for prefix in ["__forge_asm_", "__forge_asm_x86_"] {
+            let name = super::out_of_line_wrapper_name(prefix, "ret", 1);
+            assert_eq!(name, super::out_of_line_wrapper_name(prefix, "ret", 1));
+            assert_ne!(name, super::out_of_line_wrapper_name(prefix, "ret", 2));
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Class {
     /// `reg`: x0-x30.
@@ -1196,13 +1219,11 @@ pub(crate) fn codegen_out_of_line<'tcx>(
         }
         let _ = writeln!(w, "\tmov sp, x29\n\tldp x29, x30, [sp], #{frame}\n\tret");
     }
-    let hash = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        w.hash(&mut h);
-        h.finish()
-    };
-    let name = format!("__forge_asm_{hash:016x}");
+    let name = out_of_line_wrapper_name(
+        "__forge_asm_",
+        &w,
+        fx.tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64(),
+    );
     let sym = if darwin { format!("_{name}") } else { name.clone() };
     let text = if darwin {
         format!(
