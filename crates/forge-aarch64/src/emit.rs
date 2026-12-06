@@ -1582,7 +1582,7 @@ fn thread_jumps(ec: &mut EmitCtx, state: &mut Vec<u8>, merges: &mut Vec<(u32, u3
         };
         // Along a few `b`s in a row (a cycle of them never ends anyway).
         let (mut t, mut via) = (target(&*ec, &f), NONE);
-        for _ in 0..8 {
+        for _ in 0..16 {
             if t == NONE || t as usize / 4 >= words {
                 break;
             }
@@ -2965,6 +2965,15 @@ fn term_succs(mi: &MInst, jt: &[u32], out: &mut smallvec::SmallVec<[u32; 4]>) {
                 out.push(not_taken);
             }
         }
+        MInst::CmpBr3 { eq, lt, gt } => {
+            out.push(eq);
+            if lt != eq {
+                out.push(lt);
+            }
+            if gt != eq && gt != lt {
+                out.push(gt);
+            }
+        }
         MInst::JumpTable { start, len, .. } => {
             for &t in &jt[start as usize..(start + len) as usize] {
                 if !out.contains(&t) {
@@ -3283,13 +3292,17 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
         if !self_moves {
             continue;
         }
-        if let MInst::Jump { target } = lc.insts[mb.end as usize - 1] {
-            let k = edits.partition_point(|e| e.gap < mb.start);
-            if k < edits.len() && edits[k].gap < mb.end {
-                continue;
-            }
-            direct[mb.id as usize] = target;
+        let target = match lc.insts[mb.end as usize - 1] {
+            MInst::Jump { target } => target,
+            MInst::CondBr { taken, not_taken, .. } if taken == not_taken => taken,
+            MInst::CmpBr3 { eq, lt, gt } if eq == lt && lt == gt => eq,
+            _ => continue,
+        };
+        let k = edits.partition_point(|e| e.gap < mb.start);
+        if k < edits.len() && edits[k].gap < mb.end {
+            continue;
         }
+        direct[mb.id as usize] = target;
     }
     for (id, forward) in ec.forward[..n].iter_mut().enumerate() {
         let mut t = id as u32;
@@ -3485,9 +3498,10 @@ fn place_edge_blocks(
     };
     // The successors of `li` that could come next. The first: a jump's.
     let follows = |li: usize| match last(li) {
-        Some(MInst::Jump { target: t } | MInst::Invoke { normal: t, .. }) => (forward[t as usize], NONE),
-        Some(MInst::CondBr { taken, not_taken, .. }) => (forward[taken as usize], forward[not_taken as usize]),
-        _ => (NONE, NONE),
+        Some(MInst::Jump { target: t } | MInst::Invoke { normal: t, .. }) => [forward[t as usize], NONE, NONE],
+        Some(MInst::CondBr { taken, not_taken, .. }) => [forward[taken as usize], forward[not_taken as usize], NONE],
+        Some(MInst::CmpBr3 { eq, lt, gt }) => [forward[eq as usize], forward[lt as usize], forward[gt as usize]],
+        _ => [NONE, NONE, NONE],
     };
     // The emitted blocks as a list, by index in `mblocks`.
     let mut next = vec![NONE; lc.mblocks.len()];
@@ -3515,27 +3529,25 @@ fn place_edge_blocks(
             continue;
         }
         // The block before branches here and to the next one, or not here.
-        let (a, b) = follows(x as usize);
-        if (a == mb.id || b == mb.id) && (b == NONE || f == NONE || (if a == mb.id { b } else { a }) != id_at(f)) {
+        let fx = follows(x as usize);
+        if fx.contains(&mb.id) && (f == NONE || !fx.contains(&id_at(f))) {
             continue;
         }
         // Nothing falls into the target, also after a call that returns.
         let p = prev[t] as usize;
-        let (a, b) = follows(p);
-        if a == t_id || b == t_id || p == e {
+        if follows(p).contains(&t_id) || p == e {
             continue;
         }
         // Targets that share a copy emitted before them, when they can.
         let tb = &lc.mblocks[t];
-        if tb.end - tb.start == 1 && !matches!(last(t), Some(MInst::Jump { .. } | MInst::CondBr { .. })) {
+        if tb.end - tb.start == 1 && !matches!(last(t), Some(MInst::Jump { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. })) {
             continue;
         }
         // A test that is copied into the jump to it (see `emit_body`).
         if let Some(MInst::CondBr { .. }) = last(t)
             && tb.end - tb.start <= 2
-            && let (a, b) = follows(t)
             && f != NONE
-            && (a == id_at(f) || b == id_at(f))
+            && follows(t).contains(&id_at(f))
         {
             continue;
         }
@@ -3749,6 +3761,10 @@ fn repair_fallthroughs(
                 let k = 2 - (forward[taken as usize] == b || forward[not_taken as usize] == b) as i32;
                 (k, k)
             }
+            Some(MInst::CmpBr3 { eq, lt, gt }) => {
+                let k = 3 - (forward[eq as usize] == b || forward[lt as usize] == b || forward[gt as usize] == b) as i32;
+                (k, k)
+            }
             _ => (0, 0),
         }
     };
@@ -3766,6 +3782,7 @@ fn repair_fallthroughs(
             }
             Some(MInst::Invoke { normal: t, .. }) => forward[t as usize] == id,
             Some(MInst::CondBr { taken, not_taken, .. }) => forward[taken as usize] == id || forward[not_taken as usize] == id,
+            Some(MInst::CmpBr3 { eq, lt, gt }) => forward[eq as usize] == id || forward[lt as usize] == id || forward[gt as usize] == id,
             _ => false,
         }
     };
@@ -3813,10 +3830,11 @@ fn repair_fallthroughs(
         let xi = x as usize;
         let f = next[xi];
         let cands = match last(xi) {
-            Some(MInst::Jump { target }) => [forward[target as usize], NONE],
-            Some(MInst::Invoke { normal, noreturn: false, .. }) => [forward[normal as usize], NONE],
-            Some(MInst::CondBr { taken, not_taken, .. }) => [forward[not_taken as usize], forward[taken as usize]],
-            _ => [NONE, NONE],
+            Some(MInst::Jump { target }) => [forward[target as usize], NONE, NONE],
+            Some(MInst::Invoke { normal, noreturn: false, .. }) => [forward[normal as usize], NONE, NONE],
+            Some(MInst::CondBr { taken, not_taken, .. }) => [forward[not_taken as usize], forward[taken as usize], NONE],
+            Some(MInst::CmpBr3 { eq, lt, gt }) => [forward[lt as usize], forward[gt as usize], forward[eq as usize]],
+            _ => [NONE, NONE, NONE],
         };
         if cands[0] == NONE || in_table[xi] || falls(x, f) {
             x = f;
@@ -3842,7 +3860,7 @@ fn repair_fallthroughs(
             // Returns and traps shared with a copy emitted before them,
             // and tests copied into the jumps to them (see `emit_body`).
             let len = tb.end - tb.start;
-            if (len == 1 && !matches!(last(t), Some(MInst::Jump { .. } | MInst::CondBr { .. })))
+            if (len == 1 && !matches!(last(t), Some(MInst::Jump { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. })))
                 || (len <= 2 && matches!(last(t), Some(MInst::CondBr { .. })))
             {
                 continue;
@@ -3916,6 +3934,11 @@ fn emit_body(
                     out.push(forward[taken as usize]);
                     out.push(forward[not_taken as usize]);
                 }
+                MInst::CmpBr3 { eq, lt, gt } => {
+                    out.push(forward[eq as usize]);
+                    out.push(forward[lt as usize]);
+                    out.push(forward[gt as usize]);
+                }
                 MInst::JumpTable { start, len, .. } => {
                     for k in start..start + len {
                         out.push(forward[lc.jt_targets[k as usize] as usize]);
@@ -3973,6 +3996,9 @@ fn emit_body(
                         MInst::Invoke { normal, noreturn: false, .. } => forward[normal as usize] == mb.id,
                         MInst::CondBr { taken, not_taken, .. } => {
                             forward[taken as usize] == mb.id || forward[not_taken as usize] == mb.id
+                        }
+                        MInst::CmpBr3 { eq, lt, gt } => {
+                            forward[eq as usize] == mb.id || forward[lt as usize] == mb.id || forward[gt as usize] == mb.id
                         }
                         _ => false,
                     })
@@ -4468,7 +4494,7 @@ fn copy_producer(
                     return Some(site);
                 }
                 if mi.is_call() || matches!(mi, MInst::Raw { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. }
-                    | MInst::CondBr { .. } | MInst::Invoke { .. } | MInst::JumpTable { .. } | MInst::Trap { .. }) {
+                    | MInst::CondBr { .. } | MInst::CmpBr3 { .. } | MInst::Invoke { .. } | MInst::JumpTable { .. } | MInst::Trap { .. }) {
                     break;
                 }
                 let mut hit = false;
@@ -4578,7 +4604,7 @@ fn overwritten_before_read(lc: &LowerCtx, edits: &[Edit], start: u32, end: u32, 
         if used { return false; }
         if def || matches!(*mi, MInst::Ret { .. } | MInst::TailCall { .. }) { return true; }
         if let Some(clobbers) = mi.clobbers(&lc.call_infos) { return clobbers.contains(r); }
-        if matches!(*mi, MInst::Jump { .. } | MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. } | MInst::Raw { .. } | MInst::Trap { .. }) {
+        if matches!(*mi, MInst::Jump { .. } | MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } | MInst::JumpTable { .. } | MInst::Raw { .. } | MInst::Trap { .. }) {
             return false;
         }
     }
@@ -4689,7 +4715,7 @@ fn writeback_at(lc: &LowerCtx, edits: &[Edit], ek: usize, i: u32, end: u32, allo
             return Some((j, word, bump_first));
         }
         if other.is_call() || matches!(other, MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. }
-            | MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. } | MInst::Trap { .. } | MInst::Raw { .. } | MInst::CompilerBarrier)
+            | MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } | MInst::JumpTable { .. } | MInst::Trap { .. } | MInst::Raw { .. } | MInst::CompilerBarrier)
         {
             break;
         }
@@ -4783,7 +4809,7 @@ fn alu_compare_at(lc: &LowerCtx, edits: &[Edit], i: u32, end: u32) -> Option<(u3
             let (fused, exact) = alu_with_compare(alu, next, &lc.insts[j as usize + 1..end as usize])?;
             return Some((j, fused, exact));
         }
-        if !keeps_flags(&next) || matches!(next, MInst::CSel { .. } | MInst::FpuCsel { .. } | MInst::CondBr { .. } | MInst::Jump { .. }) {
+        if !keeps_flags(&next) || matches!(next, MInst::CSel { .. } | MInst::FpuCsel { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } | MInst::Jump { .. }) {
             break;
         }
         let mut changed = false;
@@ -4832,6 +4858,7 @@ fn alu_with_compare(mut alu: MInst, cmp: MInst, after: &[MInst]) -> Option<(MIns
             MInst::CSel { .. } | MInst::FpuCsel { .. } => return None,
             MInst::CCmp { cond, .. } | MInst::CCmpImm { cond, .. } | MInst::CondBr { kind: CondBrKind::Cond(cond), .. } =>
                 return nz(cond).then_some((alu, false)),
+            MInst::CmpBr3 { .. } => return None,
             MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. } | MInst::CondBr { .. }
             | MInst::Call { .. } | MInst::CallInd { .. } | MInst::FpuCmp { .. } => return Some((alu, false)),
             _ if keeps_flags(&mi) => continue,
@@ -4927,7 +4954,8 @@ fn keeps_flags(mi: &MInst) -> bool {
         | MInst::IntToFpu { .. }
         | MInst::FpuToInt { .. }
         | MInst::Jump { .. }
-        | MInst::CondBr { .. } => true,
+        | MInst::CondBr { .. }
+        | MInst::CmpBr3 { .. } => true,
         _ => false,
     }
 }
@@ -6437,27 +6465,33 @@ impl Emitter<'_> {
                 }
             }
             MInst::CondBr { kind, taken, not_taken } => {
-                let (t, nt) = (forward[taken as usize], forward[not_taken as usize]);
-                if t == nt {
-                    if t != next {
-                        self.branch(enc_b(0), t, FixKind::B26);
+                self.emit_cond_br(kind, taken, not_taken, next, forward);
+            }
+            MInst::CmpBr3 { eq, lt, gt } => {
+                let (e, l, g) = (forward[eq as usize], forward[lt as usize], forward[gt as usize]);
+                if e == l && l == g {
+                    if e != next {
+                        self.branch(enc_b(0), e, FixKind::B26);
                     }
-                } else if nt == next {
-                    self.cond_branch(kind, t);
-                } else if t == next {
-                    self.cond_branch(kind.invert(), nt);
+                } else if l == g {
+                    self.emit_cond_br(CondBrKind::Cond(Cond::Eq), eq, lt, next, forward);
+                } else if e == l {
+                    self.emit_cond_br(CondBrKind::Cond(Cond::Ls), eq, gt, next, forward);
+                } else if e == g {
+                    self.emit_cond_br(CondBrKind::Cond(Cond::Hs), eq, lt, next, forward);
+                } else if l == next {
+                    self.cond_branch(CondBrKind::Cond(Cond::Hi), g);
+                    self.cond_branch(CondBrKind::Cond(Cond::Eq), e);
+                } else if g == next {
+                    self.cond_branch(CondBrKind::Cond(Cond::Lo), l);
+                    self.cond_branch(CondBrKind::Cond(Cond::Eq), e);
+                } else if e == next {
+                    self.cond_branch(CondBrKind::Cond(Cond::Lo), l);
+                    self.cond_branch(CondBrKind::Cond(Cond::Hi), g);
                 } else {
-                    // Prefer the nearest backward target (innermost loop).
-                    let at = |l: u32| self.bound.get(l as usize).copied().unwrap_or(NONE);
-                    let (pt, pn) = (at(t), at(nt));
-                    if pn != NONE && (pt == NONE || pn > pt) {
-                        // This loop latch can take one branch per iteration.
-                        self.cond_branch(kind.invert(), nt);
-                        self.branch(enc_b(0), t, FixKind::B26);
-                    } else {
-                        self.cond_branch(kind, t);
-                        self.branch(enc_b(0), nt, FixKind::B26);
-                    }
+                    self.cond_branch(CondBrKind::Cond(Cond::Lo), l);
+                    self.cond_branch(CondBrKind::Cond(Cond::Eq), e);
+                    self.branch(enc_b(0), g, FixKind::B26);
                 }
             }
             MInst::JumpTable { idx, sz, start, len } => {
@@ -6513,6 +6547,31 @@ impl Emitter<'_> {
             MInst::MemInline { kind, dst, src, len } => self.mem_inline(kind, dst, src, len)?,
         }
         Ok(())
+    }
+
+    fn emit_cond_br(&mut self, kind: CondBrKind, taken: u32, not_taken: u32, next: u32, forward: &[u32]) {
+        let (t, nt) = (forward[taken as usize], forward[not_taken as usize]);
+        if t == nt {
+            if t != next {
+                self.branch(enc_b(0), t, FixKind::B26);
+            }
+        } else if nt == next {
+            self.cond_branch(kind, t);
+        } else if t == next {
+            self.cond_branch(kind.invert(), nt);
+        } else {
+            // Prefer the nearest backward target (innermost loop).
+            let at = |l: u32| self.bound.get(l as usize).copied().unwrap_or(NONE);
+            let (pt, pn) = (at(t), at(nt));
+            if pn != NONE && (pt == NONE || pn > pt) {
+                // This loop latch can take one branch per iteration.
+                self.cond_branch(kind.invert(), nt);
+                self.branch(enc_b(0), t, FixKind::B26);
+            } else {
+                self.cond_branch(kind, t);
+                self.branch(enc_b(0), nt, FixKind::B26);
+            }
+        }
     }
 
     fn cond_branch(&mut self, kind: CondBrKind, target: u32) {
