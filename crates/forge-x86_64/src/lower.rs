@@ -56,6 +56,9 @@ pub struct LowerCtx {
     /// Uses other than as the address, without offset, of a load / store
     /// of the defining block (saturating).
     other_uses: Vec<u8>,
+    /// Uses other than as the condition of a `select` / `brif` in the
+    /// defining block.
+    non_cond_uses: Vec<u32>,
     alias: Vec<u32>,
     // per inst
     fused: Vec<bool>,
@@ -265,6 +268,8 @@ impl<'a> Lower<'a> {
         c.uses.resize(nv, 0);
         c.other_uses.clear();
         c.other_uses.resize(nv, 0);
+        c.non_cond_uses.clear();
+        c.non_cond_uses.resize(nv, 0);
         c.alias.clear();
         c.alias.resize(nv, NONE);
         c.fused.clear();
@@ -394,6 +399,12 @@ impl<'a> Lower<'a> {
                         c.other_uses[a.index()] -= 1;
                     }
                 }
+                if let InstData::Select { cond, .. } | InstData::Brif { cond, .. } = *d {
+                    let cv = f.resolve(cond);
+                    if f.value_inst(cv).is_some_and(|di| c.inst_block[di.index()] == b.0) {
+                        c.non_cond_uses[cv.index()] += 1;
+                    }
+                }
                 if let InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } = *d {
                     let r = f.first_result(inst);
                     c.alias[r.index()] = f.resolve(arg).0;
@@ -409,6 +420,9 @@ impl<'a> Lower<'a> {
                     f.for_each_dest(inst, |bc| edge(bc.block));
                 }
             }
+        }
+        for (nc, &u) in c.non_cond_uses.iter_mut().zip(&c.uses) {
+            *nc = u.saturating_sub(*nc);
         }
         for v in &f.values {
             if v.ty == Type::I128 {
@@ -1337,7 +1351,7 @@ impl<'a> Lower<'a> {
 
     /// Set flags for a nonzero bitwise AND. A wide single-bit mask fits in
     /// BT's imm8 even when the mask itself would need a MOVABS.
-    fn masked_nonzero(&mut self, args: [Value; 2], mask: Inst, at: Inst) -> Cc {
+    fn masked_nonzero(&mut self, args: [Value; 2], mask: Option<Inst>, at: Inst) -> Cc {
         let (x, m) = if self.iconst(args[0]).is_some() { (args[1], args[0]) } else { (args[0], args[1]) };
         let ty = self.ty(x);
         if let Some(bits) = self.iconst(m) {
@@ -1348,7 +1362,8 @@ impl<'a> Lower<'a> {
             } else {
                 self.imm(m).map(|imm| (nat_sz(ty), imm))
             };
-            if let Some((sz, imm)) = test
+            if let Some(mask) = mask
+                && let Some((sz, imm)) = test
                 && self.c.inst_color[mask.index()] == self.c.inst_color[at.index()]
                 && let Some(mem) = self.mem_operand(x, mask, ty)
             {
@@ -1375,7 +1390,7 @@ impl<'a> Lower<'a> {
             }
         }
         // Both are read where the flags are set, perhaps after the mask.
-        if self.c.inst_color[mask.index()] == self.c.inst_color[at.index()] {
+        if let Some(mask) = mask && self.c.inst_color[mask.index()] == self.c.inst_color[at.index()] {
             for (reg, loaded) in [(x, m), (m, x)] {
                 if self.fusable(loaded, mask).is_some_and(|d| matches!(self.f.inst(d), InstData::Load { ty: lty, .. } if *lty == ty)) {
                     let rn = self.reg(reg);
@@ -1466,16 +1481,38 @@ impl<'a> Lower<'a> {
             return flags;
         }
         // (x & y) ==/!= 0: test
-        if matches!(cc, IntCC::Eq | IntCC::Ne)
-            && self.iconst(b) == Some(0)
-            && let Some(u) = user
-            && let Some(d) = self.fusable(a, u)
-            && let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d)
-        {
-            self.fuse(d);
-            self.consume(b);
-            let set = self.masked_nonzero(args, d, at);
-            return if cc == IntCC::Eq { set.invert() } else { set };
+        if matches!(cc, IntCC::Eq | IntCC::Ne) && self.iconst(b) == Some(0) {
+            if let Some(u) = user
+                && let Some(d) = self.fusable(a, u)
+                && let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d)
+            {
+                self.fuse(d);
+                self.consume(b);
+                let set = self.masked_nonzero(args, Some(d), at);
+                return if cc == IntCC::Eq { set.invert() } else { set };
+            }
+            // Re-emitting a multi-use compare in the same block: when the mask
+            // has no user besides the compare itself (uses == 2 after
+            // `cond_flags` bumped it), test its operands directly so the final
+            // user can still fuse the mask and `machine_dce` drops the duplicate.
+            let av = self.f.resolve(a);
+            if user.is_none()
+                && let Some(d) = self.f.value_inst(av)
+                && self.c.inst_block[d.index()] == self.c.inst_block[at.index()]
+                && self.c.uses[av.index()] == 2
+                && !self.c.fused[d.index()]
+                && self.c.hoist_to[d.index()] == NONE
+                && let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d)
+            {
+                self.consume(a);
+                self.consume(b);
+                for arg in args {
+                    let arg = self.f.resolve(arg);
+                    self.c.uses[arg.index()] += 1;
+                }
+                let set = self.masked_nonzero(args, None, at);
+                return if cc == IntCC::Eq { set.invert() } else { set };
+            }
         }
         if let Some(imm) = self.imm(b) {
             self.consume(b);
@@ -1572,7 +1609,7 @@ impl<'a> Lower<'a> {
                 }
                 InstData::Binary { op: BinaryOp::Band, args } => {
                     self.fuse(d);
-                    return self.masked_nonzero(args, d, user);
+                    return self.masked_nonzero(args, Some(d), user);
                 }
                 _ => {}
             }
@@ -1600,6 +1637,18 @@ impl<'a> Lower<'a> {
                     }
                     self.consume(cond);
                     return self.emit_fcmp(cc, args[0], args[1]);
+                }
+                InstData::Binary { op: BinaryOp::Band, args }
+                    if self.ty(args[0]).bits() <= 64
+                        && self.c.non_cond_uses[cv.index()] == 0
+                        && self.c.hoist_to[d.index()] == NONE =>
+                {
+                    for a in args {
+                        let a = self.f.resolve(a);
+                        self.c.uses[a.index()] += 1;
+                    }
+                    self.consume(cond);
+                    return self.masked_nonzero(args, None, user);
                 }
                 _ => {}
             }

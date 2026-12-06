@@ -485,3 +485,96 @@ fn a_zero_extension_only_tested_tests_the_narrow_register() {
     })).collect();
     run("narrow-test", &refs);
 }
+
+#[test]
+fn dword_and_reuses_flags_and_multi_select_band_uses_test() {
+    // Two selects sharing a condition-only `x & 3` (the fat-pointer join pattern
+    // in `dyn_dispatch::join_two`): emit a single `testb $3` with no `and` or `testq`.
+    let join_band = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  m = iconst.i64 3
+  a = iconst.i64 11
+  b = iconst.i64 29
+  c = iconst.i64 100
+  d = iconst.i64 200
+  k = band x, m
+  s0 = select k, a, b
+  s1 = select k, c, d
+  t = iadd s0, s1
+  r = iadd t, y
+  return r
+}",
+    );
+    // Two selects sharing `icmp eq (x & 3), 0`: also fuses to a single `testb $3`.
+    let join_icmp = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  m = iconst.i64 3
+  z = iconst.i64 0
+  a = iconst.i64 11
+  b = iconst.i64 29
+  c = iconst.i64 100
+  d = iconst.i64 200
+  k = band x, m
+  cond = icmp eq k, z
+  s0 = select cond, b, a
+  s1 = select cond, d, c
+  t = iadd s0, s1
+  r = iadd t, y
+  return r
+}",
+    );
+    // `x & 3` used both as a value and as a select condition: `andl $3` is emitted
+    // and its flags are reused directly without a redundant `testq`.
+    let shared_and = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  m = iconst.i64 3
+  a = iconst.i64 11
+  b = iconst.i64 29
+  k = band x, m
+  s = select k, a, b
+  t = iadd s, k
+  r = iadd t, y
+  return r
+}",
+    );
+    // `x & 0x8000_0003` compared `< 0` as signed i64: bit 31 can be set by `andl`
+    // while the zero-extended i64 is always non-negative, so `testq` must stay.
+    let sign_bit_and = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  m = iconst.i64 2147483651
+  z = iconst.i64 0
+  k = band x, m
+  neg = icmp slt k, z
+  a = iconst.i64 1000
+  s = select neg, a, y
+  r = iadd s, k
+  return r
+}",
+    );
+    let has_testq = |f: &CompiledFunction| count(&f.code, &[0x48, 0x85]) > 0;
+    let has_testb = |f: &CompiledFunction| {
+        // `test al, imm8` (0xa8 0x03) or `test r/m8, imm8` (0xf6 /0 0x03)
+        count(&f.code, &[0xa8, 0x03]) > 0 || f.code.windows(3).any(|w| w[0] == 0xf6 && (w[1] & 0x38) == 0 && w[2] == 0x03)
+    };
+    for f in [&join_band, &join_icmp] {
+        assert!(has_testb(f), "expected testb $3: {:02x?}", f.code);
+        assert!(!has_testq(f), "unexpected testq: {:02x?}", f.code);
+    }
+    assert!(!has_testq(&shared_and), "unexpected testq after andl: {:02x?}", shared_and.code);
+    assert!(has_testq(&sign_bit_and), "missing testq before signed i64 test: {:02x?}", sign_bit_and.code);
+
+    let xs = [0u64, 1, 2, 3, 4, 7, 0x8000_0000, 0x8000_0003, u64::MAX];
+    let join_cases: Vec<_> = xs.iter().map(|&x| (x, 5, if x & 3 != 0 { 111 } else { 229 } + 5)).collect();
+    let shared_cases: Vec<_> = xs.iter().map(|&x| (x, 5, (if x & 3 != 0 { 11 } else { 29 }) + (x & 3) + 5)).collect();
+    let sign_cases: Vec<_> = xs.iter().map(|&x| (x, 5, 5 + (x & 0x8000_0003))).collect();
+    run("dword-and-flags", &[
+        (&join_band, Run::Values(join_cases.clone())),
+        (&join_icmp, Run::Values(join_cases)),
+        (&shared_and, Run::Values(shared_cases)),
+        (&sign_bit_and, Run::Values(sign_cases)),
+    ]);
+}

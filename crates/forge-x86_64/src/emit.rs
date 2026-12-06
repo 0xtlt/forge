@@ -744,15 +744,37 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
     Some(result)
 }
 
-fn reads_only_result_flags(insts: &[MInst], dead: &[bool], start: usize, end: usize) -> bool {
+#[derive(Clone, Copy)]
+enum FlagMask {
+    /// All TEST flags agree (ZF, PF, SF, CF=0, OF=0).
+    All,
+    /// ZF, SF and PF agree; CF and OF may differ (ADD/SUB vs same-width TEST).
+    Result,
+    /// ZF, PF, CF=0 and OF=0 agree; SF may differ (32-bit logical op vs 64-bit TEST).
+    NoSign,
+    /// Only ZF and PF agree (32-bit ADD/SUB vs 64-bit TEST).
+    ZeroParity,
+}
+
+fn reads_within_flags(insts: &[MInst], dead: &[bool], start: usize, end: usize, mask: FlagMask) -> bool {
+    if matches!(mask, FlagMask::All) {
+        return true;
+    }
     for i in start..end {
         if dead[i] { continue; }
         let mi = insts[i];
         if mi.reads_flags() {
-            match mi {
-                MInst::Setcc { cc, .. } | MInst::Cmov { cc, .. } | MInst::FCmov { cc, .. } | MInst::CondBr { cc, .. }
-                    if matches!(cc, Cc::E | Cc::Ne | Cc::S | Cc::Ns | Cc::P | Cc::Np) => {}
-                _ => return false,
+            let ok = match mi {
+                MInst::Setcc { cc, .. } | MInst::Cmov { cc, .. } | MInst::FCmov { cc, .. } | MInst::CondBr { cc, .. } => match mask {
+                    FlagMask::All => true,
+                    FlagMask::Result => matches!(cc, Cc::E | Cc::Ne | Cc::S | Cc::Ns | Cc::P | Cc::Np),
+                    FlagMask::NoSign => matches!(cc, Cc::O | Cc::No | Cc::B | Cc::Ae | Cc::E | Cc::Ne | Cc::Be | Cc::A | Cc::P | Cc::Np),
+                    FlagMask::ZeroParity => matches!(cc, Cc::E | Cc::Ne | Cc::P | Cc::Np),
+                },
+                _ => false,
+            };
+            if !ok {
+                return false;
             }
         }
         if !mi.keeps_flags() { break; }
@@ -864,6 +886,8 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
     for mb in lc.mblocks.iter() {
         let mut cur: Option<MInst> = None;
         let mut result_flags_only = false;
+        let mut zext32 = false;
+        let mut zext32_sign_clear = false;
         for i in mb.start as usize..mb.end as usize {
             if dead[i] {
                 continue;
@@ -874,12 +898,36 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
                     if let MInst::CmpImm { sz, rn, imm: 0 } = mi {
                         mi = MInst::Test { sz, rn, rm: rn };
                     }
-                    if cur == Some(mi) && (!result_flags_only || reads_only_result_flags(&lc.insts, dead, i + 1, mb.end as usize)) {
+                    let mask = if cur == Some(mi) {
+                        Some(if result_flags_only { FlagMask::Result } else { FlagMask::All })
+                    } else if zext32
+                        && let (
+                            Some(MInst::Test { sz: Sz::L, rn, rm }),
+                            MInst::Test { sz: Sz::Q, rn: qn, rm: qm },
+                        ) = (cur, mi)
+                        && rn == rm
+                        && qn == rn
+                        && qm == rn
+                    {
+                        // A 32-bit ALU write zero-extends `rn` to 64 bits: ZF and PF always match
+                        // `testq rn, rn`, logical ops also clear CF/OF, and SF (=0 in 64 bits)
+                        // matches whenever bit 31 of the result is known to be clear.
+                        Some(match (result_flags_only, zext32_sign_clear) {
+                            (false, true) => FlagMask::All,
+                            (false, false) => FlagMask::NoSign,
+                            (true, _) => FlagMask::ZeroParity,
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(mask) = mask && reads_within_flags(&lc.insts, dead, i + 1, mb.end as usize, mask) {
                         dead[i] = true;
                         any = true;
                     } else {
                         cur = Some(mi);
                         result_flags_only = false;
+                        zext32 = false;
+                        zext32_sign_clear = false;
                     }
                 }
                 MInst::Alu { op, sz, rd, .. } | MInst::AluImm { op, sz, rd, .. } | MInst::AluMem { op, sz, rd, .. }
@@ -887,9 +935,15 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
                     // Arithmetic agrees with TEST on ZF, SF and PF only.
                     // Keep the ALU form when those flags are live at emission.
                     result_flags_only = matches!(op, AluOp::Add | AluOp::Sub);
+                    zext32 = sz == Sz::L;
+                    zext32_sign_clear = matches!(mi, MInst::AluImm { op: AluOp::And, sz: Sz::L, imm, .. } if imm >= 0);
                     cur = Some(MInst::Test { sz, rn: rd, rm: rd });
                 }
-                _ if !mi.keeps_flags() => cur = None,
+                _ if !mi.keeps_flags() => {
+                    cur = None;
+                    zext32 = false;
+                    zext32_sign_clear = false;
+                }
                 _ => {
                     if let Some(c) = cur {
                         let (a, b) = match c {
@@ -901,6 +955,8 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
                         mi.visit_operands(&infos, &mut |r, k| hit |= k != OperandKind::Use && (*r == a || *r == b));
                         if hit {
                             cur = None;
+                            zext32 = false;
+                            zext32_sign_clear = false;
                         }
                     }
                 }
@@ -3793,6 +3849,52 @@ mod tests {
             let clobbered = [alu, set(Cc::FEq), test, set(Cc::E)];
             assert_eq!(optimize(&clobbered, &[]), clobbered);
         }
+    }
+
+    #[test]
+    fn zext32_alu_flags_satisfy_qword_test_only_for_valid_flags() {
+        let tmp = Reg::vreg(VReg(0));
+        let test_q = MInst::Test { sz: Sz::Q, rn: tmp, rm: tmp };
+        let set = |cc| MInst::Setcc { cc, rd: rr(RAX) };
+
+        // `andl $3, tmp` clears bit 31 and zero-extends to 64 bits: every TEST flag matches `testq`.
+        let low_and = MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: false, rd: tmp, rn: rr(RDI), imm: 3 };
+        for cc in [Cc::E, Cc::Ne, Cc::S, Cc::Ns, Cc::B, Cc::L, Cc::G] {
+            assert_eq!(optimize(&[low_and, test_q, set(cc)], &[]), [low_and, set(cc)], "{cc:?}");
+        }
+
+        // `andl $0x8000_0003, tmp` can set bit 31 (SF=1), whereas `testq` always produces SF=0.
+        let high_and = MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: false, rd: tmp, rn: rr(RDI), imm: 0x8000_0003u32 as i32 };
+        for cc in [Cc::E, Cc::Ne, Cc::B, Cc::A, Cc::O, Cc::P] {
+            assert_eq!(optimize(&[high_and, test_q, set(cc)], &[]), [high_and, set(cc)], "{cc:?}");
+        }
+        for cc in [Cc::S, Cc::Ns, Cc::L, Cc::Ge, Cc::Le, Cc::G] {
+            let code = [high_and, test_q, set(cc)];
+            assert_eq!(optimize(&code, &[]), code, "{cc:?}");
+        }
+        // Dropping an earlier ZF-only `testq` must not let a later SF reader skip its own `testq`.
+        assert_eq!(
+            optimize(&[high_and, test_q, set(Cc::Ne), test_q, set(Cc::S)], &[]),
+            [high_and, set(Cc::Ne), test_q, set(Cc::S)],
+        );
+
+        // 32-bit ADD/SUB only agree with 64-bit TEST on ZF and PF.
+        for op in [AluOp::Add, AluOp::Sub] {
+            let alu32 = MInst::Alu { op, sz: Sz::L, flags: false, rd: tmp, rn: rr(RDI), rm: rr(RSI) };
+            for cc in [Cc::E, Cc::Ne, Cc::P, Cc::Np] {
+                assert_eq!(optimize(&[alu32, test_q, set(cc)], &[]), [alu32, set(cc)], "{op:?} {cc:?}");
+            }
+            for cc in [Cc::S, Cc::Ns, Cc::B, Cc::O, Cc::L] {
+                let code = [alu32, test_q, set(cc)];
+                assert_eq!(optimize(&code, &[]), code, "{op:?} {cc:?}");
+            }
+        }
+
+        // A 32-bit `testl` does not zero-extend the register, so a following `testq` must stay.
+        let test_l = MInst::Test { sz: Sz::L, rn: rr(RDI), rm: rr(RDI) };
+        let test_q_rdi = MInst::Test { sz: Sz::Q, rn: rr(RDI), rm: rr(RDI) };
+        let non_writing = [test_l, test_q_rdi, set(Cc::E)];
+        assert_eq!(optimize(&non_writing, &[]), non_writing);
     }
 
     /// `machine_dce` on one block, with `volatile` as the lowering's flag.
