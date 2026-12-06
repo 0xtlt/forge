@@ -13,12 +13,16 @@
 //! * Thread-local variables live in `.tls$`; code reaches them through
 //!   section-relative relocations (see the backend's TLS sequence).
 //! * Unwind information is `.pdata` / `.xdata` (see [`xdata`]), associated
-//!   with the function's COMDAT section.
+//!   with the function's COMDAT section. An x64 function can have further
+//!   ranges with records of their own (MSVC EH funclets): one `.pdata` entry
+//!   each. MSVC C++ EH tables (`FuncInfo`, see [`cxx_tables`]) follow the
+//!   records in the function's `.xdata`; the function and its catch funclets
+//!   name `__CxxFrameHandler3` and the table as their handler.
 
 use std::borrow::Cow;
 
-use forge_codegen::{Arch, CompiledFunction, RelocKind, RelocTarget, Triple, UnwindInfo};
-use forge_ir::{DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
+use forge_codegen::{Arch, CompiledFunction, CxxFuncInfo, RelocKind, RelocTarget, Triple, UnwindInfo, Win64Range};
+use forge_ir::{DataId, DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
 use object::pe;
 use object::write::{Comdat, Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection};
 use object::{Architecture, BinaryFormat, ComdatKind, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope};
@@ -76,6 +80,11 @@ fn retention_groups(
     };
     for (k, (_, cf)) in funcs.iter().enumerate() {
         if fcanon[k] as usize != k { continue; }
+        if let UnwindInfo::WindowsX64 { cxx: Some(info), .. } = &cf.unwind {
+            for d in info.try_blocks.iter().flat_map(|t| &t.handlers).filter_map(|h| h.type_descriptor) {
+                record(k, Some(nf + dcanon[d.index()] as usize));
+            }
+        }
         for r in &cf.relocs {
             match r.target {
                 RelocTarget::Func(f) => record(k, function[f.index()]),
@@ -422,6 +431,7 @@ pub(crate) fn write(
 
     // Unwind tables, and the COMDAT groups of the functions.
     let mut personality = None;
+    let mut cxx_handler = None;
     let nb = |obj: &mut Object<'_>, sec: SectionId, offset: u64, symbol: SymbolId, addend| {
         obj.add_relocation(
             sec,
@@ -462,6 +472,18 @@ pub(crate) fn write(
             }
             _ => None,
         };
+        let (cxx, ranges): (Option<&CxxFuncInfo>, &[Win64Range]) = match &cf.unwind {
+            UnwindInfo::WindowsX64 { cxx, ranges, .. } => (cxx.as_deref(), ranges),
+            _ => (None, &[]),
+        };
+        if let Some(info) = cxx {
+            if !triple.is_msvc() {
+                return err(format!("{}: C++ EH tables need an MSVC target", d.name));
+            }
+            check_cxx(info, cf.code.len(), ranges).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?;
+        } else if ranges.iter().any(|r| r.handler) {
+            return err(format!("{}: a funclet range has a handler but the function has no C++ EH tables", d.name));
+        }
         if !cf.lsda.is_empty() && triple.is_msvc() {
             return err(format!(
                 "{}: Itanium LSDA unwinding is not supported on Windows MSVC targets (MSVC requires __CxxFrameHandler3 funclets; use -Cpanic=abort)",
@@ -478,16 +500,18 @@ pub(crate) fn write(
                 })
             };
             let recipe = match &cf.unwind {
-                UnwindInfo::WindowsX64 { record, .. } if fine || !own => {
+                UnwindInfo::WindowsX64 { record, ranges, cxx: None, .. } if (fine || !own) && ranges.is_empty() => {
                     let key = (record.as_slice(), cf.lsda.as_slice());
                     repeated.contains(&key).then_some(key)
                 }
                 _ => None,
             };
+            // Where the records name the C++ EH table.
+            let mut table_refs = Vec::new();
             let (xsec, xoff) = if let Some(placement) = recipe.as_ref().and_then(|r| recipes.get(r).copied()) {
                 placement
             } else {
-                if amd64 && !cf.lsda.is_empty() {
+                if amd64 && (!cf.lsda.is_empty() || cxx.is_some()) {
                     record.to_mut()[0] |= 3 << 3; // EHANDLER | UHANDLER
                 }
                 let mut standalone = None;
@@ -509,6 +533,12 @@ pub(crate) fn write(
                     // MinGW passes the bytes immediately following the handler RVA as LSDA.
                     obj.append_section_data(sec, &cf.lsda, 1);
                 }
+                if cxx.is_some() {
+                    let at = obj.append_section_data(sec, &[0; 8], 4);
+                    let handler = cxx_frame_handler(&mut obj, decls, &mut syms, &mut cxx_handler);
+                    nb(&mut obj, sec, at, handler, 0)?;
+                    table_refs.push(at + 4);
+                }
                 if let Some(recipe) = recipe {
                     if own {
                         let key = obj.add_symbol(Symbol {
@@ -526,11 +556,59 @@ pub(crate) fn write(
             // ADDR32NB encodes the offset in place. A shared .xdata needs
             // just its section symbol, even when it holds thousands of records.
             let xsym = obj.section_symbol(xsec);
-            if let UnwindInfo::WindowsX64 { code_len, .. } = cf.unwind {
+            if let UnwindInfo::WindowsX64 { code_len, ref ranges, .. } = cf.unwind {
                 let at = obj.append_section_data(psec, &[0; 12], 4);
                 nb(&mut obj, psec, at, fsym, 0)?;
                 nb(&mut obj, psec, at + 4, fsym, i64::from(code_len))?;
                 nb(&mut obj, psec, at + 8, xsym, xoff as i64)?;
+                // One entry per further range; ranges with the same record
+                // share it.
+                let mut end = code_len;
+                let mut written: Vec<(&[u8], bool, u64)> = Vec::new();
+                for r in ranges {
+                    if r.start < end || r.end <= r.start || r.end as usize > cf.code.len() {
+                        return err(format!("{}: unwind range {}..{} is out of order or outside the code", d.name, r.start, r.end));
+                    }
+                    end = r.end;
+                    let roff = match written.iter().find(|w| w.0 == r.record.as_slice() && w.1 == r.handler) {
+                        Some(&(_, _, off)) => off,
+                        None if r.handler => {
+                            let mut record = r.record.clone();
+                            record[0] |= 3 << 3; // EHANDLER | UHANDLER
+                            let off = obj.append_section_data(xsec, &record, 4);
+                            let at = obj.append_section_data(xsec, &[0; 8], 4);
+                            let handler = cxx_frame_handler(&mut obj, decls, &mut syms, &mut cxx_handler);
+                            nb(&mut obj, xsec, at, handler, 0)?;
+                            table_refs.push(at + 4);
+                            written.push((&r.record, true, off));
+                            off
+                        }
+                        None => {
+                            let off = obj.append_section_data(xsec, &r.record, 4);
+                            written.push((&r.record, false, off));
+                            off
+                        }
+                    };
+                    let at = obj.append_section_data(psec, &[0; 12], 4);
+                    nb(&mut obj, psec, at, fsym, i64::from(r.start))?;
+                    nb(&mut obj, psec, at + 4, fsym, i64::from(r.end))?;
+                    nb(&mut obj, psec, at + 8, xsym, roff as i64)?;
+                }
+                if let Some(info) = cxx {
+                    let (bytes, relocs) = cxx_tables(info);
+                    let base = obj.append_section_data(xsec, &bytes, 4);
+                    for at in table_refs {
+                        nb(&mut obj, xsec, at, xsym, base as i64)?;
+                    }
+                    for (off, target) in relocs {
+                        let (symbol, addend) = match target {
+                            Rva::Xdata(to) => (xsym, (base + to) as i64),
+                            Rva::Code(to) => (fsym, i64::from(to)),
+                            Rva::Data(t) => (syms.data(&mut obj, t), section_addends[t.index()]),
+                        };
+                        nb(&mut obj, xsec, base + off, symbol, addend)?;
+                    }
+                }
             } else {
                 let at = obj.append_section_data(psec, &[0; 8], 4);
                 nb(&mut obj, psec, at, fsym, 0)?;
@@ -549,6 +627,131 @@ pub(crate) fn write(
     }
 
     obj.write().map_err(|e| ObjectError(e.to_string()))
+}
+
+/// `__CxxFrameHandler3`, the handler of functions with C++ EH tables.
+fn cxx_frame_handler(obj: &mut Object<'_>, decls: &ModuleDecls, syms: &mut Symbols<'_>, slot: &mut Option<SymbolId>) -> SymbolId {
+    *slot.get_or_insert_with(|| {
+        if let Some(id) = decls.func_by_name("__CxxFrameHandler3") {
+            return syms.func(obj, id);
+        }
+        obj.add_symbol(Symbol {
+            name: b"__CxxFrameHandler3".to_vec(), value: 0, size: 0, kind: SymbolKind::Text,
+            scope: SymbolScope::Linkage, weak: false, section: SymbolSection::Undefined, flags: SymbolFlags::None,
+        })
+    })
+}
+
+/// What a 32-bit image-relative word of the C++ EH tables points to.
+#[derive(Debug, PartialEq)]
+enum Rva {
+    /// An offset in the tables themselves.
+    Xdata(u64),
+    /// An offset in the function's code.
+    Code(u32),
+    Data(DataId),
+}
+
+/// The `FuncInfo` of `info` and the tables it points to, laid out as by
+/// MSVC and LLVM (`FuncInfo`, `UnwindMapEntry`s, `TryBlockMapEntry`s, the
+/// `HandlerType`s of each try block, `IPtoStateMapEntry`s), and the
+/// image-relative words to relocate: `(offset, target)`.
+fn cxx_tables(info: &CxxFuncInfo) -> (Vec<u8>, Vec<(u64, Rva)>) {
+    const FUNC_INFO: u64 = 40;
+    let unwind_map = FUNC_INFO;
+    let try_map = unwind_map + 8 * info.unwind_map.len() as u64;
+    let handlers = try_map + 20 * info.try_blocks.len() as u64;
+    let ip_to_state = handlers + 20 * info.try_blocks.iter().map(|t| t.handlers.len() as u64).sum::<u64>();
+    let mut bytes = Vec::new();
+    let mut relocs = Vec::new();
+    let word = |bytes: &mut Vec<u8>, w: u32| bytes.extend_from_slice(&w.to_le_bytes());
+    let rva = |bytes: &mut Vec<u8>, relocs: &mut Vec<(u64, Rva)>, target: Option<Rva>| {
+        if let Some(target) = target {
+            relocs.push((bytes.len() as u64, target));
+        }
+        bytes.extend_from_slice(&[0; 4]);
+    };
+    let nonempty = |n: usize, at: u64| (n != 0).then_some(Rva::Xdata(at));
+    word(&mut bytes, 0x1993_0522); // magic
+    word(&mut bytes, info.unwind_map.len() as u32); // maxState
+    rva(&mut bytes, &mut relocs, nonempty(info.unwind_map.len(), unwind_map));
+    word(&mut bytes, info.try_blocks.len() as u32);
+    rva(&mut bytes, &mut relocs, nonempty(info.try_blocks.len(), try_map));
+    word(&mut bytes, info.ip_to_state.len() as u32);
+    rva(&mut bytes, &mut relocs, nonempty(info.ip_to_state.len(), ip_to_state));
+    word(&mut bytes, info.unwind_help as u32);
+    word(&mut bytes, 0); // pESTypeList
+    word(&mut bytes, 1); // EHFlags: synchronous exceptions only
+    for e in &info.unwind_map {
+        word(&mut bytes, e.to_state as u32);
+        rva(&mut bytes, &mut relocs, e.action.map(Rva::Code));
+    }
+    let mut at = handlers;
+    for t in &info.try_blocks {
+        for w in [t.try_low, t.try_high, t.catch_high] {
+            word(&mut bytes, w as u32);
+        }
+        word(&mut bytes, t.handlers.len() as u32);
+        rva(&mut bytes, &mut relocs, nonempty(t.handlers.len(), at));
+        at += 20 * t.handlers.len() as u64;
+    }
+    for h in info.try_blocks.iter().flat_map(|t| &t.handlers) {
+        word(&mut bytes, h.adjectives);
+        rva(&mut bytes, &mut relocs, h.type_descriptor.map(Rva::Data));
+        word(&mut bytes, h.catch_obj as u32);
+        rva(&mut bytes, &mut relocs, Some(Rva::Code(h.handler)));
+        word(&mut bytes, h.frame);
+    }
+    for &(ip, state) in &info.ip_to_state {
+        rva(&mut bytes, &mut relocs, Some(Rva::Code(ip)));
+        word(&mut bytes, state as u32);
+    }
+    debug_assert_eq!(bytes.len() as u64, at + 8 * info.ip_to_state.len() as u64);
+    (bytes, relocs)
+}
+
+/// Rejects C++ EH tables that `__CxxFrameHandler3` would misread: states
+/// that do not unwind towards -1, try blocks outside the states, handlers
+/// and cleanups that are not the start of a funclet range of their kind,
+/// and an IP-to-state map that is not ordered or leaves the code.
+fn check_cxx(info: &CxxFuncInfo, code_len: usize, ranges: &[Win64Range]) -> Result<(), String> {
+    let states = info.unwind_map.len() as i32;
+    let funclet = |at: u32, handler: bool| ranges.iter().any(|r| r.start == at && r.handler == handler);
+    for (state, e) in (0..).zip(&info.unwind_map) {
+        if !(-1..state).contains(&e.to_state) {
+            return Err(format!("C++ EH state {state} unwinds to state {}", e.to_state));
+        }
+        if let Some(action) = e.action && !funclet(action, false) {
+            return Err(format!("C++ EH state {state}: cleanup at {action} is not the start of a cleanup funclet"));
+        }
+    }
+    for t in &info.try_blocks {
+        if !(0 <= t.try_low && t.try_low <= t.try_high && t.try_high < t.catch_high && t.catch_high < states) || t.handlers.is_empty() {
+            return Err(format!("bad C++ EH try block {}..={} (catch {}, {} handlers)", t.try_low, t.try_high, t.catch_high, t.handlers.len()));
+        }
+        if let Some(h) = t.handlers.iter().find(|h| !funclet(h.handler, true)) {
+            return Err(format!("C++ EH handler at {} is not the start of a catch funclet", h.handler));
+        }
+    }
+    // The handler searches try blocks in order and takes the first match.
+    for (i, a) in info.try_blocks.iter().enumerate() {
+        for (j, b) in info.try_blocks.iter().enumerate().skip(i + 1) {
+            if a.try_low <= b.try_low && b.try_high <= a.try_high {
+                return Err(format!("C++ EH try block {j} is nested in try block {i} but comes after it"));
+            }
+            if b.try_high < a.try_low && a.catch_high <= b.catch_high {
+                return Err(format!("C++ EH try block {i} is nested in the handlers of try block {j} but comes before it"));
+            }
+        }
+    }
+    let mut last = None;
+    for &(ip, state) in &info.ip_to_state {
+        if last.is_some_and(|l| ip <= l) || ip as usize >= code_len || !(-1..states).contains(&state) {
+            return Err(format!("bad C++ EH IP-to-state entry {ip}: {state}"));
+        }
+        last = Some(ip);
+    }
+    Ok(())
 }
 
 /// The COFF relocation type for `kind` applied to the instruction `word`.
@@ -723,7 +926,7 @@ fn xdata(enc: u32, code_len: usize, varargs_home: bool, reset_sp: bool, epilogue
 mod tests {
     use super::*;
     use forge_codegen::{Reloc, RelocKind as K, RelocTarget};
-    use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags as RF};
+    use object::{Object as _, ObjectComdat as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags as RF};
 
     #[test]
     fn amd64_section_addends_and_unwind_handler() {
@@ -737,7 +940,7 @@ mod tests {
                 Reloc { offset: 1, kind: K::X86CallPc32, target: RelocTarget::Func(ext), addend: 0 },
                 Reloc { offset: 8, kind: K::X86SecRel32, target: RelocTarget::Data(tls), addend: 24 },
             ],
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 13 },
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 13, ranges: vec![], cxx: None },
             lsda: vec![0xff, 0xff, 1, 0],
         };
         let t = Triple::parse("x86_64-pc-windows-gnu").unwrap();
@@ -769,7 +972,7 @@ mod tests {
             let id = m.declare_func(name, Default::default(), Linkage::Export);
             funcs.push((id, CompiledFunction {
                 code: vec![0x90; 12],
-                unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 12 },
+                unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 12, ranges: vec![], cxx: None },
                 lsda: forge_codegen::build_lsda(&mut [forge_codegen::CallSite {
                     start: 0, len: 4, pad: landing_pad, catch: false,
                 }], 12),
@@ -796,6 +999,194 @@ mod tests {
     }
 
     #[test]
+    fn amd64_further_unwind_ranges_get_their_own_pdata_entries() {
+        let mut m = forge_ir::Module::new();
+        let f = m.declare_func("f", Default::default(), Linkage::Export);
+        let funclet = vec![1, 6, 2, 0, 6, 0x32, 1, 0x50];
+        let range = |start, end| forge_codegen::Win64Range { start, end, record: funclet.clone(), handler: false };
+        let body = CompiledFunction {
+            code: vec![0x90; 48],
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 4, 1, 0, 4, 0x42, 0, 0], code_len: 16, ranges: vec![range(16, 30), range(30, 40)], cxx: None },
+            ..Default::default()
+        };
+        let t = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let bytes = write(&t, &m.decls, &[(f, body.clone())], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let section = |name| obj.section_by_name(name).unwrap();
+        // Each entry: begin, end (both `f` plus the addend in place) and the
+        // record in `.xdata`.
+        let pdata = section(".pdata");
+        let words: Vec<u32> = pdata.data().unwrap().chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        assert_eq!(words, [0, 16, 0, 16, 30, 8, 30, 40, 8]);
+        let targets: Vec<_> = pdata.relocations().map(|(off, r)| {
+            let object::RelocationTarget::Symbol(sym) = r.target() else { panic!() };
+            (off, obj.symbol_by_index(sym).unwrap().name().unwrap())
+        }).collect();
+        assert_eq!(targets, [(0, "f"), (4, "f"), (8, ".xdata"), (12, "f"), (16, "f"), (20, ".xdata"), (24, "f"), (28, "f"), (32, ".xdata")]);
+        assert_eq!(section(".xdata").data().unwrap(), [vec![1, 4, 1, 0, 4, 0x42, 0, 0], funclet.clone()].concat());
+        // Both unwind sections go with the function's COMDAT.
+        let text = section(".text").index();
+        for name in [".pdata", ".xdata"] {
+            let group = obj.comdats().find(|c| c.sections().any(|s| s == section(name).index())).unwrap();
+            assert!(group.sections().any(|s| s == text), "{name}");
+        }
+        // Ranges must follow the function's own code, in order, inside it.
+        for ranges in [vec![range(8, 30)], vec![range(30, 40), range(16, 30)], vec![range(16, 16)], vec![range(40, 49)]] {
+            let mut bad = body.clone();
+            let UnwindInfo::WindowsX64 { ranges: r, .. } = &mut bad.unwind else { unreachable!() };
+            *r = ranges;
+            let e = write(&t, &m.decls, &[(f, bad)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap_err();
+            assert!(e.0.contains("unwind range"), "{}", e.0);
+        }
+    }
+
+    /// A parent (0..32), a cleanup funclet (32..44) and a catch funclet
+    /// (44..60) with the tables LLVM emits for one `catch_unwind` around a
+    /// call and a cleanup outside it.
+    fn cxx_function(m: &mut forge_ir::Module) -> (FuncId, CompiledFunction) {
+        use forge_codegen::{CxxHandler, CxxTryBlock, CxxUnwindEntry};
+        let f = m.declare_func("f", Default::default(), Linkage::Export);
+        let ty = m.declare_data("rust_panic_type", Linkage::Import, DataKind::ReadOnly);
+        let funclet = vec![1, 6, 2, 0, 6, 0x32, 1, 0x50];
+        let range = |start, end, handler| Win64Range { start, end, record: funclet.clone(), handler };
+        let handler = |adjectives, type_descriptor, catch_obj| CxxHandler { adjectives, type_descriptor, catch_obj, handler: 44, frame: 56 };
+        let cxx = CxxFuncInfo {
+            unwind_map: vec![
+                CxxUnwindEntry { to_state: -1, action: None },
+                CxxUnwindEntry { to_state: -1, action: None },
+                CxxUnwindEntry { to_state: -1, action: Some(32) },
+            ],
+            try_blocks: vec![CxxTryBlock { try_low: 0, try_high: 0, catch_high: 1, handlers: vec![handler(8, Some(ty), 80), handler(64, None, 0)] }],
+            ip_to_state: vec![(0, -1), (8, 0), (14, 2), (20, -1), (44, 1)],
+            unwind_help: 72,
+        };
+        let body = CompiledFunction {
+            code: vec![0x90; 64],
+            unwind: UnwindInfo::WindowsX64 {
+                record: vec![1, 4, 1, 0, 4, 0x42, 0, 0],
+                code_len: 32,
+                ranges: vec![range(32, 44, false), range(44, 60, true)],
+                cxx: Some(Box::new(cxx)),
+            },
+            ..Default::default()
+        };
+        (f, body)
+    }
+
+    #[test]
+    fn amd64_cxx_eh_tables_follow_the_records() {
+        let mut m = forge_ir::Module::new();
+        let (f, body) = cxx_function(&mut m);
+        let t = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let bytes = write(&t, &m.decls, &[(f, body)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let xdata = obj.section_by_name(".xdata").unwrap();
+        let data = xdata.data().unwrap();
+        let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        // Every image-relative word: its symbol and the addend in place.
+        let rvas: Vec<_> = xdata.relocations().map(|(off, r)| {
+            assert_eq!(r.flags(), RF::Coff { typ: pe::IMAGE_REL_AMD64_ADDR32NB });
+            let object::RelocationTarget::Symbol(sym) = r.target() else { panic!() };
+            (off, obj.symbol_by_index(sym).unwrap().name().unwrap(), word(off as usize))
+        }).collect();
+        let base = 40;
+        // The parent's record and the catch funclet's get EHANDLER | UHANDLER
+        // and name the handler and the table; the cleanup funclet's does not.
+        assert_eq!(data[..8], [0x19, 4, 1, 0, 4, 0x42, 0, 0]);
+        assert_eq!(data[16..24], [1, 6, 2, 0, 6, 0x32, 1, 0x50]);
+        assert_eq!(data[24..32], [0x19, 6, 2, 0, 6, 0x32, 1, 0x50]);
+        assert_eq!(
+            rvas,
+            [
+                (8, "__CxxFrameHandler3", 0),
+                (32, "__CxxFrameHandler3", 0),
+                (12, ".xdata", base),
+                (36, ".xdata", base),
+                // FuncInfo: unwind map, try map, IP-to-state map.
+                (48, ".xdata", base + 40),
+                (56, ".xdata", base + 64),
+                (64, ".xdata", base + 124),
+                // The cleanup of state 2.
+                (100, "f", 32),
+                // The handlers of the try block.
+                (120, ".xdata", base + 84),
+                (128, "rust_panic_type", 0),
+                (136, "f", 44),
+                (156, "f", 44),
+                // IP-to-state.
+                (164, "f", 0),
+                (172, "f", 8),
+                (180, "f", 14),
+                (188, "f", 20),
+                (196, "f", 44),
+            ]
+        );
+        let words: Vec<i32> = data[base as usize..].chunks(4).map(|w| i32::from_le_bytes(w.try_into().unwrap())).collect();
+        // Words with a relocation hold their addend (an `.xdata` or code offset).
+        #[rustfmt::skip]
+        assert_eq!(words, [
+            0x1993_0522, 3, 80, 1, 104, 5, 164, 72, 0, 1, // FuncInfo
+            -1, 0, -1, 0, -1, 32,                         // unwind map
+            0, 0, 1, 2, 124,                              // try map
+            8, 0, 80, 44, 56, 64, 0, 0, 44, 56,          // handlers
+            0, -1, 8, 0, 14, 2, 20, -1, 44, 1,           // IP-to-state
+        ]);
+        // Three .pdata entries, the second and third for the funclets.
+        let pdata = obj.section_by_name(".pdata").unwrap().data().unwrap();
+        let entries: Vec<u32> = pdata.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        assert_eq!(entries, [0, 32, 0, 32, 44, 16, 44, 60, 24]);
+    }
+
+    #[test]
+    fn amd64_cxx_eh_tables_are_checked() {
+        use forge_codegen::CxxUnwindEntry;
+        let msvc = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let gnu = Triple::parse("x86_64-pc-windows-gnu").unwrap();
+        let mut m = forge_ir::Module::new();
+        let (f, body) = cxx_function(&mut m);
+        let check = |t: &Triple, change: &dyn Fn(&mut Vec<Win64Range>, &mut CxxFuncInfo)| {
+            let mut bad = body.clone();
+            let UnwindInfo::WindowsX64 { ranges, cxx: Some(cxx), .. } = &mut bad.unwind else { unreachable!() };
+            change(ranges, cxx);
+            if cxx.unwind_map.is_empty() {
+                let UnwindInfo::WindowsX64 { cxx, .. } = &mut bad.unwind else { unreachable!() };
+                *cxx = None;
+            }
+            write(t, &m.decls, &[(f, bad)], &ObjectOptions { unwind_info: true, ..Default::default() }).map(|_| ()).map_err(|e| e.0)
+        };
+        assert_eq!(check(&msvc, &|_, _| {}), Ok(()));
+        let fails = |t: &Triple, change: &dyn Fn(&mut Vec<Win64Range>, &mut CxxFuncInfo), message: &str| {
+            let e = check(t, change).unwrap_err();
+            assert!(e.contains(message), "{e}");
+        };
+        fails(&gnu, &|_, _| {}, "C++ EH tables need an MSVC target");
+        // States unwind towards -1.
+        fails(&msvc, &|_, c| c.unwind_map[1].to_state = 1, "state 1 unwinds to state 1");
+        fails(&msvc, &|_, c| c.unwind_map[0].to_state = -2, "state 0 unwinds to state -2");
+        // Cleanups and handlers start funclets of their kind.
+        fails(&msvc, &|_, c| c.unwind_map[2] = CxxUnwindEntry { to_state: -1, action: Some(44) }, "cleanup at 44");
+        fails(&msvc, &|_, c| c.unwind_map[2].action = Some(36), "cleanup at 36");
+        fails(&msvc, &|_, c| c.try_blocks[0].handlers[1].handler = 32, "handler at 32");
+        fails(&msvc, &|r, _| r[1].handler = false, "handler at 44");
+        // Try blocks lie inside the states.
+        fails(&msvc, &|_, c| c.try_blocks[0].catch_high = 3, "bad C++ EH try block");
+        fails(&msvc, &|_, c| c.try_blocks[0].try_high = 1, "bad C++ EH try block");
+        fails(&msvc, &|_, c| c.try_blocks[0].handlers.clear(), "bad C++ EH try block");
+        // Nested try blocks come in LLVM's order.
+        let nested = |try_low, try_high, catch_high| forge_codegen::CxxTryBlock { try_low, try_high, catch_high, handlers: vec![forge_codegen::CxxHandler { adjectives: 64, type_descriptor: None, catch_obj: 0, handler: 44, frame: 56 }] };
+        let six = |c: &mut CxxFuncInfo| c.unwind_map = vec![CxxUnwindEntry { to_state: -1, action: None }; 6];
+        assert_eq!(check(&msvc, &|_, c| { six(c); c.try_blocks = vec![nested(1, 1, 2), nested(0, 2, 5), nested(4, 4, 5)] }), Ok(()));
+        fails(&msvc, &|_, c| { six(c); c.try_blocks = vec![nested(0, 2, 5), nested(1, 1, 2)] }, "try block 1 is nested in try block 0 but comes after it");
+        fails(&msvc, &|_, c| { six(c); c.try_blocks = vec![nested(4, 4, 5), nested(0, 2, 5)] }, "try block 0 is nested in the handlers of try block 1");
+        // IP-to-state is ordered and inside the code.
+        fails(&msvc, &|_, c| c.ip_to_state[2].0 = 8, "IP-to-state entry 8");
+        fails(&msvc, &|_, c| c.ip_to_state.push((64, -1)), "IP-to-state entry 64");
+        fails(&msvc, &|_, c| c.ip_to_state[1].1 = 3, "IP-to-state entry 8: 3");
+        // A catch funclet needs the tables.
+        fails(&msvc, &|_, c| *c = CxxFuncInfo::default(), "has a handler but the function has no C++ EH tables");
+    }
+
+    #[test]
     fn amd64_folded_exports_share_code_and_unwind() {
         let mut m = forge_ir::Module::new();
         let first = m.declare_func("first", Default::default(), Linkage::Local);
@@ -803,7 +1194,7 @@ mod tests {
         let weak = m.declare_func("weak", Default::default(), Linkage::Weak);
         let body = CompiledFunction {
             code: vec![0xc3],
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 1 },
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 1, ranges: vec![], cxx: None },
             ..Default::default()
         };
         let funcs = [(first, body.clone()), (alias, body.clone()), (weak, body)];
@@ -831,13 +1222,13 @@ mod tests {
         let distinct = m.declare_func("distinct", Default::default(), Linkage::Export);
         let leaf = CompiledFunction {
             code: vec![0xc3], align: 4,
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 1 },
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 1, ranges: vec![], cxx: None },
             ..Default::default()
         };
         let caller = CompiledFunction {
             code: vec![0xe8, 0, 0, 0, 0, 0xc3],
             relocs: vec![Reloc { offset: 1, kind: K::X86CallPc32, target: RelocTarget::Func(second), addend: 0 }],
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 6 },
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 6, ranges: vec![], cxx: None },
             ..leaf.clone()
         };
         let independent = CompiledFunction { code: vec![0xcc, 0xc3], ..leaf.clone() };
@@ -1083,7 +1474,7 @@ block0(v0: i64):
                 Reloc { offset: 8, kind: K::X86PcRel32, target: RelocTarget::LibCall(forge_codegen::LibCall::WinTlsIndex), addend: 0 },
                 Reloc { offset: 16, kind: K::X86SecRel32, target: RelocTarget::Data(tl), addend: 0 },
             ],
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 14, 3, 0, 14, 0x01, 0x04, 0x04, 1, 0x50, 0, 0], code_len: 24 },
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 14, 3, 0, 14, 0x01, 0x04, 0x04, 1, 0x50, 0, 0], code_len: 24, ranges: vec![], cxx: None },
             lsda: Vec::new(),
         };
         let w_body = CompiledFunction {
@@ -1141,7 +1532,7 @@ block0(v0: i64):
         let f = m.declare_func("f", Default::default(), Linkage::Export);
         let body = CompiledFunction {
             code: vec![0x90; 12],
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 12 },
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 12, ranges: vec![], cxx: None },
             lsda: vec![0xff, 0xff, 1, 0],
             ..Default::default()
         };

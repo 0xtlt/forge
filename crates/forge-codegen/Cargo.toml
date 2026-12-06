@@ -11,3 +11,6 @@ serde = { version = "1", features = ["derive"] }
 forge-ir.workspace = true
 smallvec.workspace = true
 rustc-hash.workspace = true
+
+[dev-dependencies]
+forge-interp = { path = "../forge-interp" }
