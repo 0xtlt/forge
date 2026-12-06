@@ -1232,9 +1232,11 @@ pub fn run(args: &[String]) -> i32 {
         // Nothing to run: this is `forge test --no-run`.
         return crate::front::cargo(&opts.cargo);
     }
+    let parsed = crate::front::parse_cargo_args(&opts.cargo);
+    let cwd = crate::front::invocation_dir(&parsed);
     let start = Instant::now();
     let (built, toolchain) = std::thread::scope(|scope| {
-        let toolchain = scope.spawn(|| crate::front::find_toolchain(opts.toolchain.as_deref()).ok());
+        let toolchain = scope.spawn(|| crate::front::find_toolchain_in(opts.toolchain.as_deref(), &cwd).ok());
         (compile(&opts), toolchain.join().ok().flatten())
     });
     let (mut binaries, linked) = match built {
@@ -1243,7 +1245,6 @@ pub fn run(args: &[String]) -> i32 {
     };
     // As cargo runs them: with the libraries of their target, and through
     // its runner.
-    let parsed = crate::front::parse_cargo_args(&opts.cargo);
     let targets = toolchain.as_ref().map_or_else(|| parsed.targets.clone(), |tc| crate::front::build_targets(&parsed, tc));
     let host = toolchain.as_ref().map_or("", |tc| tc.host());
     let mut runners: HashMap<&str, Vec<String>> = HashMap::new();
