@@ -393,3 +393,105 @@ block0(x: i64, y: i64):
     let after = run_outcome(&opt, opt.decls.func_by_name("entry").unwrap(), &args, STEPS);
     check_refines(&before, &after).unwrap();
 }
+
+#[test]
+fn o1_late_inlining_respects_caller_size_cap_and_hint_threshold() {
+    use forge_ir::parse::parse_module;
+
+    // 1. An `inlinehint` closure of ~90 cost (> 68 = O1_HINT_THRESHOLD * 1.25)
+    //    must NOT be late-inlined at O1 (avoiding double-multiplying by `hint`).
+    let mut big_body = String::new();
+    let mut prev = "x".to_string();
+    for k in 1..=45 {
+        big_body.push_str(&format!("  a{k} = imul {prev}, y\n  b{k} = iadd a{k}, {prev}\n"));
+        prev = format!("b{k}");
+    }
+    let big_src = format!(
+        r#"
+func @big_closure(i64, i64) -> i64 local inlinehint {{
+block0(x: i64, y: i64):
+{big_body}  return {prev}
+}}
+func @fold_loop(i64, i64, i64) -> i64 local inlinehint {{
+  sig0 = (i64, i64) -> i64
+block0(cb: i64, init: i64, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(init, n)
+block1(acc: i64, i: i64):
+  acc2 = call_indirect sig0, cb(acc, i)
+  i2 = isub i, one
+  cond = icmp sgt i2, zero
+  brif cond, block1(acc2, i2), block2(acc2)
+block2(res: i64):
+  return res
+}}
+func @driver(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  fp = symbol_addr @big_closure
+  r1 = call @fold_loop(fp, x, n)
+  r2 = call @fold_loop(fp, r1, n)
+  return r2
+}}
+"#
+    );
+    let mut m = parse_module(&big_src).unwrap();
+    optimize_module(&mut m, OptLevel::O1);
+    verify_module(&m).unwrap();
+    let driver = m.body(m.decls.func_by_name("driver").unwrap()).unwrap();
+    let calls_big = driver.layout_insts().any(|(_, i)| {
+        matches!(driver.inst(i), InstData::Call { callee, .. } if m.decls.func(*callee).name == "big_closure")
+    });
+    assert!(calls_big, "expected O1 late inliner to keep ~90-cost inlinehint closure out of line");
+
+    // 2. A caller with many devirtualized sites sharing an eligible ~45-cost
+    //    `inlinehint` closure must stay bounded by `O1_MAX_CALLER_SIZE` (8_000).
+    let mut med_body = String::new();
+    let mut mprev = "x".to_string();
+    for k in 1..=22 {
+        med_body.push_str(&format!("  a{k} = imul {mprev}, y\n  b{k} = iadd a{k}, {mprev}\n"));
+        mprev = format!("b{k}");
+    }
+    let mut calls = String::new();
+    let mut acc = "x".to_string();
+    for k in 1..=350 {
+        calls.push_str(&format!("  r{k} = call @fold_loop(fp, {acc}, n)\n"));
+        acc = format!("r{k}");
+    }
+    let cap_src = format!(
+        r#"
+func @med_closure(i64, i64) -> i64 local inlinehint {{
+block0(x: i64, y: i64):
+{med_body}  return {mprev}
+}}
+func @fold_loop(i64, i64, i64) -> i64 local inlinehint {{
+  sig0 = (i64, i64) -> i64
+block0(cb: i64, init: i64, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(init, n)
+block1(acc: i64, i: i64):
+  acc2 = call_indirect sig0, cb(acc, i)
+  i2 = isub i, one
+  cond = icmp sgt i2, zero
+  brif cond, block1(acc2, i2), block2(acc2)
+block2(res: i64):
+  return res
+}}
+func @wide_driver(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  fp = symbol_addr @med_closure
+{calls}  return {acc}
+}}
+"#
+    );
+    let mut m = parse_module(&cap_src).unwrap();
+    optimize_module(&mut m, OptLevel::O1);
+    verify_module(&m).unwrap();
+    let wide = m.body(m.decls.func_by_name("wide_driver").unwrap()).unwrap();
+    let inst_count = wide.layout_insts().count();
+    assert!(
+        inst_count <= 9_500,
+        "expected O1 late inlining to cap wide_driver near O1_MAX_CALLER_SIZE (8_000), got {inst_count} insts"
+    );
+}

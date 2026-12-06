@@ -459,6 +459,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "dce",
             "slice_cmp",
             "small_copy",
+            // Even O1 may inline an alwaysinline cleanup under a catch.
             "chain_resumes",
             "layout",
             "compact",
