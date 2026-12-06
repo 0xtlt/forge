@@ -1,13 +1,15 @@
 //! Loop vectorizer (`loop_vectorize`).
 //!
 //! Handles innermost counted loops of the shape left by rustc lowering plus
-//! the scalar pipeline (top-tested, the body is one block):
+//! the scalar pipeline (top-tested, the body a chain of blocks):
 //!
 //! ```text
-//! H(p, r, ..):  c = icmp ult p, n ; brif c, B, E(..)
-//! B:            ... ; jump H(p + 1, r + x, ..)
+//! H(p, r, ..):  c = icmp ult p, n ; brif c, B1, E(..)
+//! B1:           ... ; brif p <u len, B2, Panic(..)
+//! B2:           ... ; jump H(p + 1, r + x, ..)
 //! ```
 //!
+//! * Side exits (bounds checks, invariant tests) join the guard: if the vector iterations could take one, the original loop runs.
 //! * `p` is an induction (`p + step`, step a power of two) compared with a
 //!   loop-invariant bound (`ult`, `slt` or `ne`). Other header params must be
 //!   inductions too, integer reductions (`iadd isub smin smax umin umax` of
@@ -47,6 +49,8 @@ const MAX_BODY: usize = 96;
 const MAX_CHECKS: usize = 16;
 /// Interleave by 2 when at most this many vector instructions per part.
 const MAX_VEC_FOR_UF2: usize = 24;
+/// Most blocks in a loop chain (header, body blocks and latch).
+const MAX_CHAIN: usize = 16;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // wasm32 without `simd128`: no v128 at all.
@@ -56,9 +60,11 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = false;
     // Canonical reductions (`c ? a + x : a` -> `a + (c ? x : 0)`) first. The
     // O2 pipeline leaves them alone, and so does its vectorizer.
-    if cx.level == crate::OptLevel::O3 && two_block_loops(f).iter().any(|&(h, b)| {
-        [h, b].iter().any(|&x| f.block_insts(x).iter().any(|&i| matches!(f.inst(i), InstData::Select { .. })))
-    }) {
+    let is_select = |i: Inst| matches!(f.inst(i), InstData::Select { .. });
+    if cx.level == crate::OptLevel::O3
+        && f.layout_insts().any(|(_, i)| is_select(i))
+        && chain_loops(f, &Cfg::compute(f)).iter().any(|chain| chain.iter().any(|&x| f.block_insts(x).iter().any(|&i| is_select(i))))
+    {
         changed |= crate::run_pass("instcombine", f, cx);
         changed |= crate::run_pass("dce", f, cx);
     }
@@ -92,18 +98,18 @@ pub(crate) fn is_vector_tail(f: &Function, cfg: &Cfg, h: Block, iv: usize) -> bo
 }
 
 pub fn loop_vectorize(f: &mut Function) -> bool {
-    let cands = two_block_loops(f);
+    let mut cfg = Cfg::compute(f);
+    let cands = chain_loops(f, &cfg);
     if cands.is_empty() {
         return false;
     }
     let mut changed = false;
-    let mut cfg = Cfg::compute(f);
-    for (h, b) in cands {
+    for chain in cands {
         // A cold loop is not worth a guard and a second copy.
-        if f.blocks[h.index()].cold || f.blocks[b.index()].cold {
+        if chain.iter().any(|b| f.blocks[b.index()].cold) {
             continue;
         }
-        if let Some(plan) = analyze(f, &cfg, h, &[h, b]) {
+        if let Some(plan) = analyze(f, &cfg, &chain) {
             transform(f, &plan);
             changed = true;
             cfg = Cfg::compute(f);
@@ -140,6 +146,91 @@ pub(crate) fn two_block_loops(f: &Function) -> Vec<(Block, Block)> {
             }
     });
     cands
+}
+
+/// The edges of terminator `t` that go to `to`.
+fn edges_to(f: &Function, t: Inst, to: Block) -> usize {
+    (0..num_edges(f, t)).filter(|&e| edge(f, t, e).block == to).count()
+}
+
+/// Innermost loops `[H, B1, .., Bk]`: `Bk` jumps to `H`, each `Bi` has one predecessor, the rest branch once to the next block.
+pub(crate) fn chain_loops(f: &Function, cfg: &Cfg) -> Vec<Vec<Block>> {
+    let mut npreds = vec![0u32; f.blocks.len()];
+    for &b in &f.layout {
+        if let Some(t) = f.terminator(b) {
+            f.for_each_dest(t, |bc| npreds[bc.block.index()] += 1);
+        }
+    }
+    let mut out = Vec::new();
+    'latches: for &latch in &f.layout {
+        let Some(t) = f.terminator(latch) else { continue };
+        let InstData::Jump { dest } = *f.inst(t) else { continue };
+        let h = dest.block;
+        if h == latch {
+            continue;
+        }
+        let mut chain = vec![latch];
+        loop {
+            let cur = *chain.last().unwrap();
+            if chain.len() >= MAX_CHAIN || npreds[cur.index()] != 1 {
+                continue 'latches;
+            }
+            let &[p] = cfg.preds(cur) else { continue 'latches };
+            if p == h {
+                break;
+            }
+            if chain.contains(&p) {
+                continue 'latches;
+            }
+            chain.push(p);
+        }
+        chain.push(h);
+        chain.reverse();
+        let ok = chain[..chain.len() - 1].iter().enumerate().all(|(k, &b)| {
+            let Some(t) = f.terminator(b) else { return false };
+            let shape = match f.inst(t) {
+                InstData::Brif { .. } => true,
+                InstData::Switch { .. } | InstData::Jump { .. } => k > 0,
+                _ => false,
+            };
+            let mut leaves = true;
+            f.for_each_dest(t, |bc| leaves &= bc.block == chain[k + 1] || !chain.contains(&bc.block));
+            shape && leaves && edges_to(f, t, chain[k + 1]) == 1
+        });
+        if ok {
+            out.push(chain);
+        }
+    }
+    out
+}
+
+/// What must hold on the hot path at a side exit, for every vector iteration.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum SideGuard {
+    /// The loop-invariant `v` is nonzero (`want`) or zero.
+    Truth { v: Value, want: bool },
+    /// The loop-invariant selector `v` is one of `cases`, or none of them when `default`.
+    Cases { v: Value, cases: SmallVec<[u64; 4]>, default: bool },
+    /// `x cc l` (`l` loop invariant, or 0 when `None`), with `x` growing by `stride` (a power of two) per iteration.
+    Range { x: Value, stride: i64, l: Option<Value>, cc: IntCC },
+}
+
+/// `v` is computed only by pure instructions of `cond` (the loop blocks after the header), so the guard may compute it early.
+fn speculatable(f: &Function, cond: &FxHashMap<Inst, ()>, v: Value, seen: &mut FxHashMap<Value, ()>) -> bool {
+    let v = f.resolve(v);
+    if seen.insert(v, ()).is_some() {
+        return true;
+    }
+    let ValueDef::Result(i, _) = f.value_def(v) else { return true };
+    if !cond.contains_key(&i) {
+        return true;
+    }
+    if !f.inst(i).is_pure() {
+        return false;
+    }
+    let mut ok = true;
+    f.for_each_arg(i, |a| ok &= speculatable(f, cond, a, seen));
+    ok
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -183,6 +274,8 @@ struct Plan {
     uf: u32,
     /// Reversed loads (see `Analyzer::rev`).
     rev: Vec<Inst>,
+    /// Side exits the vector iterations must not take.
+    guards: Vec<SideGuard>,
 }
 
 impl Plan {
@@ -611,32 +704,105 @@ fn noalias_roots(f: &Function, cfg: &Cfg) -> Option<Vec<Root>> {
     None
 }
 
-fn analyze(f: &Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> Option<Plan> {
-    let b = if blocks[0] == h { blocks[1] } else { blocks[0] };
-    if b == h || !f.blocks[b.index()].params.is_empty() || cfg.preds(b) != [h] {
+/// A [`SideGuard::Range`] if the guard can bound `x` over the vector iterations.
+fn range(f: &Function, x: Value, stride: i64, l: Option<Value>, cc: IntCC) -> Option<SideGuard> {
+    let bits = f.value_type(x).bits();
+    let ok = stride > 0 && (stride as u64).is_power_of_two() && (stride as u64) < 1u64 << (bits - 1).min(62);
+    (ok && cc != IntCC::Eq).then(|| SideGuard::Range { x: f.resolve(x), stride, l: l.map(|l| f.resolve(l)), cc })
+}
+
+/// The guard keeping the side exit `t` (whose hot edge goes to `next`) off the vector iterations, if one can be computed before the loop.
+fn side_guard(f: &Function, an: &mut Analyzer, t: Inst, next: Block) -> Option<SideGuard> {
+    let invariant = |k: Kind| matches!(k, Kind::Uni { stride: 0, .. });
+    match *f.inst(t) {
+        InstData::Switch { arg, table } => {
+            if !invariant(an.cls(arg, 0)?) {
+                return None;
+            }
+            let sw = &f.switches[table.index()];
+            let all: SmallVec<[u64; 4]> = sw.cases.iter().map(|&(k, _)| k).collect();
+            if sw.default.block == next {
+                return Some(SideGuard::Cases { v: f.resolve(arg), cases: all, default: true });
+            }
+            let at = sw.cases.iter().position(|(_, bc)| bc.block == next)?;
+            // Of equal case values the first wins.
+            if all[..at].contains(&all[at]) {
+                return None;
+            }
+            Some(SideGuard::Cases { v: f.resolve(arg), cases: SmallVec::from_slice(&[all[at]]), default: false })
+        }
+        InstData::Brif { cond, then_dest, .. } => {
+            let want = then_dest.block == next;
+            let cond = f.resolve(cond);
+            if let Some(&InstData::Icmp { cc, args: [a, b] }) = f.value_inst_data(cond) {
+                let cc = if want { cc } else { cc.inverse() };
+                let (ka, kb) = (an.cls(a, 0)?, an.cls(b, 0)?);
+                return match (ka, kb) {
+                    _ if invariant(ka) && invariant(kb) => Some(SideGuard::Truth { v: cond, want }),
+                    (Kind::Uni { stride, .. }, _) if invariant(kb) => range(f, a, stride, Some(b), cc),
+                    (_, Kind::Uni { stride, .. }) if invariant(ka) => range(f, b, stride, Some(a), cc.swap()),
+                    _ => None,
+                };
+            }
+            // A branch on the value itself: on a strided one (a pointer iterator's `Option`), `x != 0`.
+            match an.cls(cond, 0)? {
+                k if invariant(k) => Some(SideGuard::Truth { v: cond, want }),
+                Kind::Uni { stride, .. } => range(f, cond, stride, None, if want { IntCC::Ne } else { IntCC::Eq }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
+    let (&h, &b) = (chain.first()?, chain.last()?);
+    if chain.len() < 2 || chain.len() > MAX_CHAIN {
         return None;
     }
-    let nb = f.block_insts(h).len() + f.block_insts(b).len();
+    for (k, &x) in chain.iter().enumerate().skip(1) {
+        if x == h || !f.blocks[x.index()].params.is_empty() || cfg.preds(x) != [chain[k - 1]] {
+            return None;
+        }
+    }
+    let nb: usize = chain.iter().map(|&x| f.block_insts(x).len()).sum();
     if nb > MAX_BODY {
         return None;
     }
-    // Latch: B jumps to H.
+    // Latch: the last block jumps to H.
     let bt = f.terminator(b)?;
     let InstData::Jump { dest: latch } = *f.inst(bt) else { return None };
     if latch.block != h {
         return None;
     }
-    // Exit: H's brif, one edge to B.
+    // Exit: H's brif, one edge to the next block.
     let ht = f.terminator(h)?;
     let InstData::Brif { cond, then_dest, else_dest } = *f.inst(ht) else { return None };
-    let stay_then = match (then_dest.block == b, else_dest.block == b) {
+    let stay_then = match (then_dest.block == chain[1], else_dest.block == chain[1]) {
         (true, false) => true,
         (false, true) => false,
         _ => return None,
     };
     let exit = if stay_then { else_dest.block } else { then_dest.block };
-    if exit == h || exit == b {
+    if chain.contains(&exit) {
         return None;
+    }
+    // Side exits: one edge to the next block, the others leave the chain.
+    let mut sides: SmallVec<[(Inst, Block); 8]> = SmallVec::new();
+    for k in 1..chain.len() - 1 {
+        let t = f.terminator(chain[k])?;
+        let branch = matches!(f.inst(t), InstData::Brif { .. } | InstData::Switch { .. } | InstData::Jump { .. });
+        if !branch || edges_to(f, t, chain[k + 1]) != 1 {
+            return None;
+        }
+        let mut leaves = true;
+        f.for_each_dest(t, |bc| leaves &= bc.block == chain[k + 1] || !chain.contains(&bc.block));
+        if !leaves {
+            return None;
+        }
+        if !matches!(f.inst(t), InstData::Jump { .. }) {
+            sides.push((t, chain[k + 1]));
+        }
     }
     let stay_args = if stay_then { then_dest.args } else { else_dest.args };
     if !stay_args.is_empty() {
@@ -659,33 +825,45 @@ fn analyze(f: &Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> Option<Plan> 
         return None;
     }
     let mut in_loop: FxHashMap<Inst, ()> = FxHashMap::default();
+    // Instructions after the header: they run only once its test passes.
+    let mut after_h: FxHashMap<Inst, ()> = FxHashMap::default();
     let mut body: Vec<Inst> = Vec::with_capacity(nb);
-    for blk in [h, b] {
+    for &blk in chain {
         let insts = f.block_insts(blk);
         for &i in &insts[..insts.len() - 1] {
             in_loop.insert(i, ());
+            if blk != h {
+                after_h.insert(i, ());
+            }
             body.push(i);
         }
     }
     let defined_in_loop = |v: Value| match f.value_def(v) {
-        ValueDef::Param(pb, _) => pb == h || pb == b,
+        ValueDef::Param(pb, _) => chain.contains(&pb),
         ValueDef::Result(i, _) => in_loop.contains_key(&i),
         ValueDef::Alias(_) => unreachable!(),
     };
 
-    // Use counts inside the loop (the header's exit edge args excluded).
+    // Use counts inside the loop (exit edge args excluded).
     let mut uses: FxHashMap<Value, u32> = FxHashMap::default();
     for &i in &body {
         f.for_each_arg(i, |v| *uses.entry(f.resolve(v)).or_default() += 1);
     }
     f.for_each_arg(bt, |v| *uses.entry(f.resolve(v)).or_default() += 1);
-    {
-        // The header's brif condition counts; its exit args don't.
-        *uses.entry(f.resolve(cond)).or_default() += 1;
+    for t in std::iter::once(ht).chain(sides.iter().map(|&(t, _)| t)) {
+        // Branch conditions count; exit args don't.
+        if let InstData::Brif { cond: c, .. } | InstData::Switch { arg: c, .. } = *f.inst(t) {
+            *uses.entry(f.resolve(c)).or_default() += 1;
+        }
     }
 
     // Header params.
     let hparams = f.block_params(h);
+    // `nonnull p` is `p`: rustc's slice iterators test and step it.
+    let thru = |v: Value| match f.value_inst_data(f.resolve(v)) {
+        Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => f.resolve(arg),
+        _ => f.resolve(v),
+    };
     let largs: SmallVec<[Value; 8]> = f.list(latch.args).iter().map(|&v| f.resolve(v)).collect();
     let mut params: Vec<ParamKind> = Vec::with_capacity(hparams.len());
     for (k, &p) in hparams.iter().enumerate() {
@@ -702,9 +880,9 @@ fn analyze(f: &Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> Option<Plan> 
         let &InstData::Binary { op, args: [x, y] } = f.value_inst_data(a)? else { return None };
         let (x, y) = (f.resolve(x), f.resolve(y));
         if op == BinaryOp::Iadd {
-            let other = if x == p {
+            let other = if thru(x) == p {
                 Some(y)
-            } else if y == p {
+            } else if thru(y) == p {
                 Some(x)
             } else {
                 None
@@ -735,7 +913,7 @@ fn analyze(f: &Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> Option<Plan> 
     let &InstData::Icmp { cc, args: [ca, cb] } = f.value_inst_data(cond)? else { return None };
     let (ca, cb) = (f.resolve(ca), f.resolve(cb));
     let pidx = |v: Value| hparams.iter().position(|&p| p == v);
-    let (iv, bound, mut cc) = match (pidx(ca), pidx(cb)) {
+    let (iv, bound, mut cc) = match (pidx(thru(ca)), pidx(thru(cb))) {
         (Some(i), _) if matches!(params[i], ParamKind::Ind { .. }) => (i, cb, cc),
         (_, Some(i)) if matches!(params[i], ParamKind::Ind { .. }) => (i, ca, cc.swap()),
         _ => return None,
@@ -799,6 +977,18 @@ fn analyze(f: &Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> Option<Plan> 
     if w < 8 {
         return None;
     }
+    let mut guards: Vec<SideGuard> = Vec::with_capacity(sides.len());
+    for &(t, next) in &sides {
+        guards.push(side_guard(f, &mut an, t, next)?);
+    }
+    let mut seen = FxHashMap::default();
+    let guard_values = guards.iter().flat_map(|g| match *g {
+        SideGuard::Truth { v, .. } | SideGuard::Cases { v, .. } => [v, v],
+        SideGuard::Range { x, l, .. } => [x, l.unwrap_or(x)],
+    });
+    if !guard_values.into_iter().all(|v| speculatable(f, &after_h, v, &mut seen)) {
+        return None;
+    }
     // Loads that are not part of the vector computation still execute in
     // the scalar loop only; they need no check but must not be dropped:
     // they are removable, so ignoring them is fine. Keep only classified
@@ -849,8 +1039,17 @@ fn analyze(f: &Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> Option<Plan> 
             }
         }
     }
+    // The guard computes the checked ranges' addresses.
+    for &(s, a) in &checks {
+        for i in [s, a] {
+            let (InstData::Load { addr, .. } | InstData::Store { addr, .. }) = *f.inst(i) else { unreachable!() };
+            if !speculatable(f, &after_h, addr, &mut seen) {
+                return None;
+            }
+        }
+    }
     let uf = if an.nvec <= MAX_VEC_FOR_UF2 { 2 } else { 1 };
-    let plan = Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, uf, rev };
+    let plan = Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, uf, rev, guards };
     // wasm32: only what the SIMD128 lowering supports.
     if f.ptr_32 && !wasm_plan_ok(f, &plan) {
         return None;
@@ -1079,6 +1278,102 @@ impl Emitter<'_> {
     }
 }
 
+/// An `i8` that is nonzero only if the side guard `g` holds for the `kv` (> 0) vector iterations; garbage when `kv == 0`.
+fn side_guard_value(f: &mut Function, em: &mut Emitter, g: &SideGuard, kv: Value, ivt: Type) -> Value {
+    let icmp = |f: &mut Function, em: &mut Emitter, cc: IntCC, a: Value, b: Value| {
+        push(f, &mut em.g_insts, InstData::Icmp { cc, args: [a, b] }, Type::I8)
+    };
+    let band = |f: &mut Function, em: &mut Emitter, a: Value, b: Value| {
+        push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [a, b] }, Type::I8)
+    };
+    match *g {
+        SideGuard::Truth { v, want } => {
+            let c = em.uni(f, v, Ctx::Guard);
+            let t = f.value_type(c);
+            let z = konst(f, &mut em.g_insts, t, 0);
+            icmp(f, em, if want { IntCC::Ne } else { IntCC::Eq }, c, z)
+        }
+        SideGuard::Cases { v, ref cases, default } => {
+            let c = em.uni(f, v, Ctx::Guard);
+            let t = f.value_type(c);
+            let mut acc: Option<Value> = None;
+            for &k in cases {
+                // The selector, zero-extended, never equals a wider case value.
+                if t.bits() < 64 && k >> t.bits() != 0 {
+                    continue;
+                }
+                let kc = konst(f, &mut em.g_insts, t, k as u128);
+                let e = icmp(f, em, if default { IntCC::Ne } else { IntCC::Eq }, c, kc);
+                let op = if default { BinaryOp::Band } else { BinaryOp::Bor };
+                acc = Some(match acc {
+                    None => e,
+                    Some(a) => push(f, &mut em.g_insts, InstData::Binary { op, args: [a, e] }, Type::I8),
+                });
+            }
+            acc.unwrap_or_else(|| konst(f, &mut em.g_insts, Type::I8, default as u128))
+        }
+        SideGuard::Range { x, stride, l, cc } => {
+            // x takes x0 + k * stride for k < K: x0 must pass, and (K - 1) * stride must fit in the room x0 has.
+            let x0 = em.uni(f, x, Ctx::Guard);
+            let t = f.value_type(x0);
+            let l0 = match l {
+                Some(l) => em.uni(f, l, Ctx::Guard),
+                None => konst(f, &mut em.g_insts, t, 0),
+            };
+            let lg = stride.trailing_zeros();
+            let one = konst(f, &mut em.g_insts, ivt, 1);
+            let km1 = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Isub, args: [kv, one] }, ivt);
+            let lim = mask(t, u128::MAX) >> lg;
+            let mut fits = None;
+            if lim < mask(ivt, u128::MAX) {
+                let lc = konst(f, &mut em.g_insts, ivt, lim);
+                fits = Some(icmp(f, em, IntCC::Ule, km1, lc));
+            }
+            let kt = if t == ivt {
+                km1
+            } else if t.bits() > ivt.bits() {
+                push(f, &mut em.g_insts, InstData::Unary { op: UnaryOp::Uext, ty: t, arg: km1 }, t)
+            } else {
+                push(f, &mut em.g_insts, InstData::Unary { op: UnaryOp::Trunc, ty: t, arg: km1 }, t)
+            };
+            let span = if lg == 0 {
+                kt
+            } else {
+                let sh = konst(f, &mut em.g_insts, t, lg as u128);
+                push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Ishl, args: [kt, sh] }, t)
+            };
+            // Below `l` all the way up (`first` holds at x0, the span fits under l), or above it without wrapping.
+            let part = |f: &mut Function, em: &mut Emitter, first: IntCC| {
+                let (room, within) = match first {
+                    IntCC::Ult | IntCC::Slt | IntCC::Ule | IntCC::Sle => {
+                        let within = if matches!(first, IntCC::Ule | IntCC::Sle) { IntCC::Ule } else { IntCC::Ult };
+                        (push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Isub, args: [l0, x0] }, t), within)
+                    }
+                    _ => {
+                        let top = if first.is_signed() { mask(t, u128::MAX) >> 1 } else { mask(t, u128::MAX) };
+                        let top = konst(f, &mut em.g_insts, t, top);
+                        (push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Isub, args: [top, x0] }, t), IntCC::Ule)
+                    }
+                };
+                let c1 = icmp(f, em, first, x0, l0);
+                let c2 = icmp(f, em, within, span, room);
+                band(f, em, c1, c2)
+            };
+            let ok = if cc == IntCC::Ne {
+                let below = part(f, em, IntCC::Ult);
+                let above = part(f, em, IntCC::Ugt);
+                push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Bor, args: [below, above] }, Type::I8)
+            } else {
+                part(f, em, cc)
+            };
+            match fits {
+                Some(fits) => band(f, em, ok, fits),
+                None => ok,
+            }
+        }
+    }
+}
+
 fn transform(f: &mut Function, plan: &Plan) {
     let h = plan.h;
     let hparams: Vec<Value> = f.block_params(h).to_vec();
@@ -1188,6 +1483,10 @@ fn transform(f: &mut Function, plan: &Plan) {
             let adv = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Imul, args: [kk, sc] }, t);
             ind_end[k] = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [em.gparams[k], adv] }, t);
         }
+    }
+    for g in &plan.guards {
+        let ok = side_guard_value(f, &mut em, g, kv, ivt);
+        guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, ok] }, Type::I8);
     }
     if !plan.checks.is_empty() {
         // Byte length of every accessed range: K * W/8 (as a pointer-sized
@@ -1729,5 +2028,370 @@ block3:
     #[test]
     fn cold_loops_are_not_vectorized() {
         assert!(!optimize(&LOOP.replace("block2:", "block2: cold")).2);
+    }
+
+    /// Element type, its shift, and the IR bytes of a value, for the bounds-checked kernels.
+    #[derive(Copy, Clone)]
+    enum Elem {
+        F64,
+        F32,
+        I32,
+    }
+
+    impl Elem {
+        fn ty(self) -> &'static str {
+            match self {
+                Elem::F64 => "f64",
+                Elem::F32 => "f32",
+                Elem::I32 => "i32",
+            }
+        }
+        fn shift(self) -> u32 {
+            match self {
+                Elem::F64 => 3,
+                Elem::F32 | Elem::I32 => 2,
+            }
+        }
+        fn bytes(self, x: f64) -> Vec<u8> {
+            match self {
+                Elem::F64 => x.to_le_bytes().to_vec(),
+                Elem::F32 => (x as f32).to_le_bytes().to_vec(),
+                Elem::I32 => (x as i32).to_le_bytes().to_vec(),
+            }
+        }
+        /// `r` from `x = first[i]`, `y = second[i]` and `al = buffer[i]` (`d` = 0.375 for floats).
+        fn compute(self, alpha: bool) -> String {
+            let d = match self {
+                Elem::F64 => "  d = fconst.f64 0x3fd8000000000000\n",
+                Elem::F32 => "  d = fconst.f32 0x3ec00000\n",
+                Elem::I32 => return "  r = iadd x, y\n".into(),
+            };
+            let scale = if alpha {
+                format!("  al = load.{} notrap pd\n  m = fmul al, diff\n", self.ty())
+            } else {
+                format!("{d}  m = fmul d, diff\n")
+            };
+            format!("  diff = fsub y, x\n{scale}  r = fadd x, m\n")
+        }
+    }
+
+    /// rustc's bounds-checked `buf[i] = f(first[i], second[i])` (`side`: one more block on the path), run by `drive` on `@mem`.
+    fn guarded(e: Elem, alpha: bool, noalias: bool, side: &str, mem: &[Vec<f64>; 3]) -> String {
+        let (ty, sh, compute) = (e.ty(), e.shift(), e.compute(alpha));
+        let restrict = if noalias { "  noalias_args 0 2 4\n" } else { "" };
+        let (side_jump, side_block) = if side.is_empty() {
+            ("block2".to_string(), String::new())
+        } else {
+            ("block8".to_string(), format!("block8:\n{side}"))
+        };
+        let data = mem_data(e, mem);
+        format!(
+            r#"
+decl @panic_bounds(i64, i64) import
+decl @panic_none() import
+data @mem local data align 16 = "{data}"
+func @kernel(i64, i64, i64, i64, i64, i64, i64) local {{
+{restrict}block0(buf: i64, nbuf: i64, a: i64, na: i64, b: i64, nb: i64, sel: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ugt nbuf, i
+  brif go, block4, block5
+block2:
+  sh = iconst.i64 {sh}
+  off = ishl i, sh
+  pa = iadd a, off
+  x = load.{ty} notrap pa
+  okb = icmp ugt nb, i
+  brif okb, block3, block6
+block3:
+  pb = iadd b, off
+  y = load.{ty} notrap pb
+  pd = iadd buf, off
+{compute}  store notrap r, pd
+  jump block1(next)
+block4:
+  one = iconst.i64 1
+  next = iadd i, one
+  oka = icmp ugt na, i
+  brif oka, {side_jump}, block7
+block5:
+  return
+block6: cold
+  call @panic_bounds(i, nb)
+  trap 1
+block7: cold
+  call @panic_bounds(i, na)
+  trap 1
+block9: cold
+  call @panic_none()
+  trap 2
+{side_block}}}
+func @drive(i64, i64, i64, i64, i64) export {{
+block0(nbuf: i64, na: i64, nb: i64, sel: i64, disp: i64):
+  buf = symbol_addr @mem
+  c256 = iconst.i64 256
+  a = iadd buf, c256
+  b = iadd buf, disp
+  call @kernel(buf, nbuf, a, na, b, nb, sel)
+  return
+}}
+"#
+        )
+    }
+
+    /// `@mem`'s bytes: each of `mem` in 256 bytes of `e`.
+    fn mem_data(e: Elem, mem: &[Vec<f64>; 3]) -> String {
+        let mut bytes = Vec::new();
+        for part in mem {
+            let mut b: Vec<u8> = part.iter().flat_map(|&x| e.bytes(x)).collect();
+            b.resize(256, 0);
+            bytes.extend(b);
+        }
+        bytes.iter().map(|b| format!("\\{b:02x}")).collect()
+    }
+
+    fn default_mem() -> [Vec<f64>; 3] {
+        [
+            (0..32).map(|j| 0.5 * (j % 3) as f64).collect(),
+            (0..32).map(|j| j as f64 * 0.25 + 1.0).collect(),
+            (0..32).map(|j| 3.0 - 1.5 * j as f64).collect(),
+        ]
+    }
+
+    /// The module before and after `loop_vectorize` runs on `kernel`, and whether it changed.
+    fn vectorize_kernel(source: &str) -> (Module, Module, bool) {
+        let original = parse_module(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+        verify_module(&original).unwrap();
+        let mut optimized = original.clone();
+        let cx = PassCtx { decls: &optimized.decls, level: crate::OptLevel::O2, attrs: None };
+        let kernel = optimized.decls.func_by_name("kernel").unwrap();
+        let changed = crate::run_pass("loop_vectorize", optimized.bodies[kernel.index()].as_mut().unwrap(), &cx);
+        verify_module(&optimized).unwrap();
+        (original, optimized, changed)
+    }
+
+    fn vector_ops(m: &Module) -> Vec<InstData> {
+        let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+        f.layout_insts().map(|(_, i)| *f.inst(i)).filter(|d| matches!(d, InstData::VBinary { .. } | InstData::VSelect { .. })).collect()
+    }
+
+    fn steps(m: &Module, args: &[Val]) -> u64 {
+        let mut it = forge_interp::Interpreter::new(m);
+        it.step_limit = 100_000;
+        let _ = it.call(m.decls.func_by_name("drive").unwrap(), args);
+        it.steps
+    }
+
+    /// Every `(nbuf, na, nb, sel)` from short to long, the checked slices shorter, equal and longer; some take the vector loop.
+    fn grid(source: &str, sels: &[i64], disps: &[i64]) {
+        let (original, optimized, _) = vectorize_kernel(source);
+        let driver = original.decls.func_by_name("drive").unwrap();
+        let (mut panics, mut faster) = (0, 0);
+        for &disp in disps {
+            for nbuf in [0i64, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 31, 32] {
+                for na in [0, 1, nbuf - 1, nbuf, nbuf + 3, nbuf / 2, 8, 32] {
+                    for nb in [nbuf, 0, nbuf - 1, nbuf - 5, 2, 17, 32] {
+                        let (na, nb) = (na.clamp(0, 32), nb.clamp(0, 32));
+                        for &sel in sels {
+                            let args = [Val::i64(nbuf), Val::i64(na), Val::i64(nb), Val::i64(sel), Val::i64(disp)];
+                            let before = run_outcome(&original, driver, &args, 100_000);
+                            assert!(!matches!(before.result, Err(ref t) if t.is_ub()), "{args:?}: {:?}", before.result);
+                            panics += before.result.is_err() as usize;
+                            let after = run_outcome(&optimized, driver, &args, 100_000);
+                            check_refines(&before, &after).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+                            faster += (steps(&optimized, &args) * 2 < steps(&original, &args)) as usize;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(panics > 0 && faster > 0, "{panics} panics, {faster} faster");
+    }
+
+    #[test]
+    fn bounds_checked_f64_lerp_is_versioned_and_vectorized() {
+        let source = guarded(Elem::F64, false, true, "", &default_mem());
+        let (_, optimized, changed) = vectorize_kernel(&source);
+        assert!(changed);
+        let ops = vector_ops(&optimized);
+        for op in [BinaryOp::Fsub, BinaryOp::Fmul, BinaryOp::Fadd] {
+            assert!(ops.iter().any(|d| matches!(*d, InstData::VBinary { op: o, shape: VecShape::F64x2, .. } if o == op)), "{op:?}");
+        }
+        grid(&source, &[0], &[512]);
+        grid(&guarded(Elem::F64, true, true, "", &default_mem()), &[0], &[512]);
+    }
+
+    #[test]
+    fn bounds_checked_f32_and_i32_loops_are_vectorized() {
+        for (e, shape) in [(Elem::F32, VecShape::F32x4), (Elem::I32, VecShape::I32x4)] {
+            let source = guarded(e, false, true, "", &default_mem());
+            let (_, optimized, changed) = vectorize_kernel(&source);
+            assert!(changed);
+            assert!(vector_ops(&optimized).iter().any(|d| matches!(*d, InstData::VBinary { shape: s, .. } if s == shape)));
+            grid(&source, &[0], &[512]);
+        }
+    }
+
+    /// 0xtlt/forge#191: `buffer = [0.0, 0.5, 1.0]`, `first = [2.0; 3]`, `second = [4.0; 2]` panics at 2 leaving `[2.0, 3.0, 1.0]`.
+    #[test]
+    fn a_failing_bounds_check_runs_the_scalar_loop_up_to_the_panic() {
+        let mem = [vec![0.0, 0.5, 1.0], vec![2.0; 3], vec![4.0; 2]];
+        let source = guarded(Elem::F64, true, true, "", &mem);
+        let (original, optimized, changed) = vectorize_kernel(&source);
+        assert!(changed);
+        let driver = optimized.decls.func_by_name("drive").unwrap();
+        let args = [Val::i64(3), Val::i64(3), Val::i64(2), Val::i64(0), Val::i64(512)];
+        let after = run_outcome(&optimized, driver, &args, 10_000);
+        assert_eq!(after.result, Err(forge_interp::Trap::User(1)));
+        assert_eq!(after.log.len(), 1, "{:?}", after.log);
+        let mem = &after.data.iter().find(|(n, _)| n == "mem").unwrap().1;
+        let buf: Vec<f64> = (0..3).map(|k| f64::from_le_bytes(mem[k * 8..k * 8 + 8].try_into().unwrap())).collect();
+        assert_eq!(buf, [2.0, 3.0, 1.0]);
+        check_refines(&run_outcome(&original, driver, &args, 10_000), &after).unwrap();
+        // The same panic inside the vector range, and in the scalar epilogue after it.
+        let long = [(0..32).map(|j| (j % 3) as f64 * 0.5).collect(), vec![2.0; 32], vec![4.0; 32]];
+        let (original, optimized, _) = vectorize_kernel(&guarded(Elem::F64, true, true, "", &long));
+        for (n, short) in [(33, 20), (32, 31), (17, 16), (9, 8)] {
+            let args = [Val::i64(n.min(32)), Val::i64(32), Val::i64(short), Val::i64(0), Val::i64(512)];
+            let before = run_outcome(&original, driver, &args, 10_000);
+            assert!(before.result.is_err() || n <= short);
+            check_refines(&before, &run_outcome(&optimized, driver, &args, 10_000)).unwrap();
+        }
+    }
+
+    #[test]
+    fn loop_invariant_tests_on_the_path_are_versioned() {
+        // `let Some(k) = sel else { panic!() }` lowered to a switch, then a brif on an invariant compare.
+        let switch = "  switch sel, block9 [1: block2, 0: block9]\n";
+        let source = guarded(Elem::F64, false, true, switch, &default_mem());
+        let (_, optimized, changed) = vectorize_kernel(&source);
+        assert!(changed);
+        assert!(!vector_ops(&optimized).is_empty());
+        grid(&source, &[0, 1, 2], &[512]);
+        let default = "  switch sel, block2 [3: block9, 7: block9]\n";
+        grid(&guarded(Elem::F64, false, true, default, &default_mem()), &[0, 3, 7], &[512]);
+        let brif = "  small = iconst.i64 5\n  lt = icmp ult sel, small\n  brif lt, block9, block2\n";
+        let source = guarded(Elem::F64, false, true, brif, &default_mem());
+        assert!(vectorize_kernel(&source).2);
+        grid(&source, &[0, 5, 6], &[512]);
+        // `i + 1 < nbuf + 1` is a range check on a shifted induction.
+        let shifted = "  k1 = iadd i, one\n  n1 = iadd nbuf, one\n  in = icmp ult k1, n1\n  brif in, block2, block9\n";
+        let source = guarded(Elem::F64, false, true, shifted, &default_mem());
+        assert!(vectorize_kernel(&source).2);
+        grid(&source, &[0], &[512]);
+    }
+
+    /// `for (i, al) in buf.iter_mut().enumerate() { *al = first[i] + *al * (second[i] - first[i]) }` once jump threading
+    /// has run: the pointer induction exits, `Option`'s pointer is tested in a later block, the index is bounds-checked.
+    #[test]
+    fn an_enumerated_pointer_iterator_is_versioned() {
+        let data = mem_data(Elem::F32, &default_mem());
+        let source = format!(
+            r#"
+decl @panic_bounds(i64, i64) import
+data @mem local data align 16 = "{data}"
+func @kernel(i64, i64, i64, i64, i64, i64) local {{
+  noalias_args 0 2 4
+block0(buf: i64, nbuf: i64, a: i64, na: i64, b: i64, nb: i64):
+  p0 = nonnull.i64 buf
+  two = iconst.i64 2
+  len = ishl nbuf, two
+  end = iadd p0, len
+  zero = iconst.i64 0
+  jump block1(p0, zero)
+block1(p: i64, i: i64):
+  q = nonnull.i64 p
+  done = icmp eq end, q
+  brif done, block5, block2
+block2:
+  four = iconst.i64 4
+  p2 = iadd four, q
+  one = iconst.i64 1
+  i2 = iadd one, i
+  jump block3
+block3:
+  brif q, block4, block5
+block4:
+  oka = icmp ugt na, i
+  brif oka, block6, block8
+block5:
+  return
+block6:
+  off = ishl i, two
+  pa = iadd a, off
+  x = load.f32 notrap pa
+  al = load.f32 notrap q
+  okb = icmp ugt nb, i
+  brif okb, block7, block9
+block7:
+  pb = iadd b, off
+  y = load.f32 notrap pb
+  diff = fsub y, x
+  m = fmul al, diff
+  r = fadd x, m
+  store notrap r, q
+  jump block1(p2, i2)
+block8: cold
+  call @panic_bounds(i, na)
+  trap 1
+block9: cold
+  call @panic_bounds(i, nb)
+  trap 1
+}}
+func @drive(i64, i64, i64, i64, i64) export {{
+block0(nbuf: i64, na: i64, nb: i64, sel: i64, disp: i64):
+  buf = symbol_addr @mem
+  c256 = iconst.i64 256
+  a = iadd buf, c256
+  b = iadd buf, disp
+  call @kernel(buf, nbuf, a, na, b, nb)
+  return
+}}
+"#
+        );
+        let (_, optimized, changed) = vectorize_kernel(&source);
+        assert!(changed);
+        assert!(vector_ops(&optimized).iter().any(|d| matches!(*d, InstData::VBinary { op: BinaryOp::Fmul, shape: VecShape::F32x4, .. })));
+        grid(&source, &[0], &[512]);
+    }
+
+    #[test]
+    fn signed_and_lower_bound_checks_are_versioned() {
+        let signed = "  s = icmp slt i, sel\n  brif s, block2, block9\n";
+        grid(&guarded(Elem::F64, false, true, signed, &default_mem()), &[0, 5, 40, -1, i64::MIN], &[512]);
+        let lower = "  hundred = iconst.i64 100\n  kk = iadd i, hundred\n  lo = icmp uge kk, sel\n  brif lo, block2, block9\n";
+        grid(&guarded(Elem::F64, false, true, lower, &default_mem()), &[0, 100, 105, 200], &[512]);
+        // `i + sel` wraps past zero after a few iterations when `sel` is near the top.
+        let wraps = "  five = iconst.i64 5\n  kk = iadd i, sel\n  hi = icmp ugt kk, five\n  brif hi, block2, block9\n";
+        grid(&guarded(Elem::F64, false, true, wraps, &default_mem()), &[6, -4, -9, -30], &[512]);
+        let signed_wraps = "  five = iconst.i64 5\n  kk = iadd i, sel\n  hi = icmp sgt kk, five\n  brif hi, block2, block9\n";
+        grid(&guarded(Elem::F64, false, true, signed_wraps, &default_mem()), &[6, i64::MAX - 3, i64::MAX - 9, i64::MAX - 30], &[512]);
+    }
+
+    #[test]
+    fn overlapping_slices_fall_back_to_the_scalar_loop() {
+        // No `noalias`: `second` at 256 + 8 overlaps `first`; at 0 or 8 it overlaps the stores.
+        let source = guarded(Elem::F64, false, false, "", &default_mem());
+        let (_, optimized, changed) = vectorize_kernel(&source);
+        assert!(changed);
+        let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+        assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Icmp { cc: IntCC::Ule, .. })), "{f}");
+        grid(&source, &[0], &[0, 8, 16, 248, 264, 512]);
+    }
+
+    #[test]
+    fn side_exits_the_guard_cannot_decide_keep_the_loop_scalar() {
+        // A data-dependent exit.
+        let data = "  neg = fconst.f64 0x0\n  bad = fcmp lt x, neg\n  brif bad, block9, block3\n";
+        let source = guarded(Elem::F64, false, true, "", &default_mem())
+            .replace("  brif okb, block3, block6\n", &format!("  brif okb, block10, block6\nblock10:\n{data}"));
+        assert!(!vectorize_kernel(&source).2);
+        // A bound computed by a division after the header test: the guard may not divide early.
+        let div = "  q = udiv nbuf, sel\n  in = icmp ult i, q\n  brif in, block2, block9\n";
+        assert!(!vectorize_kernel(&guarded(Elem::F64, false, true, div, &default_mem())).2);
+        // An induction that must keep equal to a bound holds for one iteration only.
+        let eq = "  same = icmp eq i, sel\n  brif same, block2, block9\n";
+        assert!(!vectorize_kernel(&guarded(Elem::F64, false, true, eq, &default_mem())).2);
     }
 }
