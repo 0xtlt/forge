@@ -13,7 +13,9 @@
 //! * Thread-local variables live in `.tls$`; code reaches them through
 //!   section-relative relocations (see the backend's TLS sequence).
 //! * Unwind information is `.pdata` / `.xdata` (see [`xdata`]), associated
-//!   with the function's COMDAT section.
+//!   with the function's COMDAT section. An x64 function can have further
+//!   ranges with records of their own (MSVC EH funclets): one `.pdata` entry
+//!   each.
 
 use std::borrow::Cow;
 
@@ -492,7 +494,7 @@ pub(crate) fn write(
                 })
             };
             let recipe = match &cf.unwind {
-                UnwindInfo::WindowsX64 { record, .. } if fine || !own => {
+                UnwindInfo::WindowsX64 { record, ranges, .. } if (fine || !own) && ranges.is_empty() => {
                     let key = (record.as_slice(), cf.lsda.as_slice());
                     repeated.contains(&key).then_some(key)
                 }
@@ -540,11 +542,33 @@ pub(crate) fn write(
             // ADDR32NB encodes the offset in place. A shared .xdata needs
             // just its section symbol, even when it holds thousands of records.
             let xsym = obj.section_symbol(xsec);
-            if let UnwindInfo::WindowsX64 { code_len, .. } = cf.unwind {
+            if let UnwindInfo::WindowsX64 { code_len, ref ranges, .. } = cf.unwind {
                 let at = obj.append_section_data(psec, &[0; 12], 4);
                 nb(&mut obj, psec, at, fsym, 0)?;
                 nb(&mut obj, psec, at + 4, fsym, i64::from(code_len))?;
                 nb(&mut obj, psec, at + 8, xsym, xoff as i64)?;
+                // One entry per further range; ranges with the same record
+                // share it.
+                let mut end = code_len;
+                let mut written: Vec<(&[u8], u64)> = Vec::new();
+                for r in ranges {
+                    if r.start < end || r.end <= r.start || r.end as usize > cf.code.len() {
+                        return err(format!("{}: unwind range {}..{} is out of order or outside the code", d.name, r.start, r.end));
+                    }
+                    end = r.end;
+                    let roff = match written.iter().find(|w| w.0 == r.record.as_slice()) {
+                        Some(&(_, off)) => off,
+                        None => {
+                            let off = obj.append_section_data(xsec, &r.record, 4);
+                            written.push((&r.record, off));
+                            off
+                        }
+                    };
+                    let at = obj.append_section_data(psec, &[0; 12], 4);
+                    nb(&mut obj, psec, at, fsym, i64::from(r.start))?;
+                    nb(&mut obj, psec, at + 4, fsym, i64::from(r.end))?;
+                    nb(&mut obj, psec, at + 8, xsym, roff as i64)?;
+                }
             } else {
                 let at = obj.append_section_data(psec, &[0; 8], 4);
                 nb(&mut obj, psec, at, fsym, 0)?;
@@ -779,7 +803,7 @@ mod tests {
                 Reloc { offset: 1, kind: K::X86CallPc32, target: RelocTarget::Func(ext), addend: 0 },
                 Reloc { offset: 8, kind: K::X86SecRel32, target: RelocTarget::Data(tls), addend: 24 },
             ],
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 13 },
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 13, ranges: vec![] },
             lsda: vec![0xff, 0xff, 1, 0],
             cold: false,
         };
@@ -812,7 +836,7 @@ mod tests {
             let id = m.declare_func(name, Default::default(), Linkage::Export);
             funcs.push((id, CompiledFunction {
                 code: vec![0x90; 12],
-                unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 12 },
+                unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 12, ranges: vec![] },
                 lsda: forge_codegen::build_lsda(&mut [forge_codegen::CallSite {
                     start: 0, len: 4, pad: landing_pad, catch: false,
                 }], 12),
@@ -839,6 +863,48 @@ mod tests {
     }
 
     #[test]
+    fn amd64_further_unwind_ranges_get_their_own_pdata_entries() {
+        let mut m = forge_ir::Module::new();
+        let f = m.declare_func("f", Default::default(), Linkage::Export);
+        let funclet = vec![1, 6, 2, 0, 6, 0x32, 1, 0x50];
+        let range = |start, end| forge_codegen::Win64Range { start, end, record: funclet.clone() };
+        let body = CompiledFunction {
+            code: vec![0x90; 48],
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 4, 1, 0, 4, 0x42, 0, 0], code_len: 16, ranges: vec![range(16, 30), range(30, 40)] },
+            ..Default::default()
+        };
+        let t = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let bytes = write(&t, &m.decls, &[(f, body.clone())], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let section = |name| obj.section_by_name(name).unwrap();
+        // Each entry: begin, end (both `f` plus the addend in place) and the
+        // record in `.xdata`.
+        let pdata = section(".pdata");
+        let words: Vec<u32> = pdata.data().unwrap().chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        assert_eq!(words, [0, 16, 0, 16, 30, 8, 30, 40, 8]);
+        let targets: Vec<_> = pdata.relocations().map(|(off, r)| {
+            let object::RelocationTarget::Symbol(sym) = r.target() else { panic!() };
+            (off, obj.symbol_by_index(sym).unwrap().name().unwrap())
+        }).collect();
+        assert_eq!(targets, [(0, "f"), (4, "f"), (8, ".xdata"), (12, "f"), (16, "f"), (20, ".xdata"), (24, "f"), (28, "f"), (32, ".xdata")]);
+        assert_eq!(section(".xdata").data().unwrap(), [vec![1, 4, 1, 0, 4, 0x42, 0, 0], funclet.clone()].concat());
+        // Both unwind sections go with the function's COMDAT.
+        let text = section(".text").index();
+        for name in [".pdata", ".xdata"] {
+            let group = obj.comdats().find(|c| c.sections().any(|s| s == section(name).index())).unwrap();
+            assert!(group.sections().any(|s| s == text), "{name}");
+        }
+        // Ranges must follow the function's own code, in order, inside it.
+        for ranges in [vec![range(8, 30)], vec![range(30, 40), range(16, 30)], vec![range(16, 16)], vec![range(40, 49)]] {
+            let mut bad = body.clone();
+            let UnwindInfo::WindowsX64 { ranges: r, .. } = &mut bad.unwind else { unreachable!() };
+            *r = ranges;
+            let e = write(&t, &m.decls, &[(f, bad)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap_err();
+            assert!(e.0.contains("unwind range"), "{}", e.0);
+        }
+    }
+
+    #[test]
     fn amd64_folded_exports_share_code_and_unwind() {
         let mut m = forge_ir::Module::new();
         let first = m.declare_func("first", Default::default(), Linkage::Local);
@@ -846,7 +912,7 @@ mod tests {
         let weak = m.declare_func("weak", Default::default(), Linkage::Weak);
         let body = CompiledFunction {
             code: vec![0xc3],
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 1 },
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 1, ranges: vec![] },
             ..Default::default()
         };
         let funcs = [(first, body.clone()), (alias, body.clone()), (weak, body)];
@@ -874,13 +940,13 @@ mod tests {
         let distinct = m.declare_func("distinct", Default::default(), Linkage::Export);
         let leaf = CompiledFunction {
             code: vec![0xc3], align: 4,
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 1 },
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 1, ranges: vec![] },
             ..Default::default()
         };
         let caller = CompiledFunction {
             code: vec![0xe8, 0, 0, 0, 0, 0xc3],
             relocs: vec![Reloc { offset: 1, kind: K::X86CallPc32, target: RelocTarget::Func(second), addend: 0 }],
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 6 },
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 6, ranges: vec![] },
             ..leaf.clone()
         };
         let independent = CompiledFunction { code: vec![0xcc, 0xc3], ..leaf.clone() };
@@ -1127,7 +1193,7 @@ block0(v0: i64):
                 Reloc { offset: 8, kind: K::X86PcRel32, target: RelocTarget::LibCall(forge_codegen::LibCall::WinTlsIndex), addend: 0 },
                 Reloc { offset: 16, kind: K::X86SecRel32, target: RelocTarget::Data(tl), addend: 0 },
             ],
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 14, 3, 0, 14, 0x01, 0x04, 0x04, 1, 0x50, 0, 0], code_len: 24 },
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 14, 3, 0, 14, 0x01, 0x04, 0x04, 1, 0x50, 0, 0], code_len: 24, ranges: vec![] },
             lsda: Vec::new(),
             cold: false,
         };
@@ -1444,7 +1510,7 @@ block0(v0: i64):
         let f = m.declare_func("f", Default::default(), Linkage::Export);
         let body = CompiledFunction {
             code: vec![0x90; 12],
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 12 },
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 12, ranges: vec![] },
             lsda: vec![0xff, 0xff, 1, 0],
             ..Default::default()
         };
@@ -1555,14 +1621,14 @@ block0(v0: i64):
             code: vec![0xc3],
             align: 16,
             num_insts: 1,
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 1 },
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 1, ranges: vec![] },
             ..Default::default()
         };
         let cold_cf = CompiledFunction {
             code: vec![0x90, 0xc3],
             align: 16,
             num_insts: 2,
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 2 },
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 2, ranges: vec![] },
             cold: true,
             ..Default::default()
         };

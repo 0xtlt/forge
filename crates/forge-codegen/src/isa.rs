@@ -209,8 +209,11 @@ pub enum UnwindInfo {
     /// represented in Mach-O compact unwind (for example, an off-Windows
     /// Win64 function saving `rsi`, `rdi`, `xmm6..15`, or more than 5 GPRs).
     DwarfCfi(Vec<u8>),
-    /// Win64 UNWIND_INFO followed in the object by optional handler data.
-    WindowsX64 { record: Vec<u8>, code_len: u32 },
+    /// Win64 UNWIND_INFO followed in the object by optional handler data,
+    /// for the code before `code_len`. `ranges` is the code after it that
+    /// unwinds with a record of its own (MSVC EH funclets: each starts with
+    /// its own prologue), in increasing order.
+    WindowsX64 { record: Vec<u8>, code_len: u32, ranges: Vec<Win64Range> },
     /// Windows ARM64 frame encoding and byte offsets of return/tail-call
     /// epilogues in the final code. Each restores the same set of registers.
     WindowsArm64 { frame: u32, varargs_home: bool, reset_sp: bool, epilogues: Box<[u32]> },
@@ -233,6 +236,16 @@ impl UnwindInfo {
             _ => None,
         }
     }
+}
+
+/// Code of a Win64 function that has an unwind record of its own: one
+/// `.pdata` entry from `start` to `end` (byte offsets in the function's code).
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Win64Range {
+    pub start: u32,
+    pub end: u32,
+    /// UNWIND_INFO of the range.
+    pub record: Vec<u8>,
 }
 
 /// A literal shared by all loads of its low bits, at their widest width.

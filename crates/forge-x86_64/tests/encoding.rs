@@ -1788,7 +1788,7 @@ block2: cold
 }
 "#;
     let f = compile(ir, WIN64);
-    let forge_codegen::UnwindInfo::WindowsX64 { record, code_len } = f.unwind else { panic!("missing SEH") };
+    let forge_codegen::UnwindInfo::WindowsX64 { record, code_len, .. } = f.unwind else { panic!("missing SEH") };
     assert_eq!(code_len as usize, f.code.len());
     assert_eq!(record[0], 1);
     let prologue_end = usize::from(record[1]);
@@ -1869,7 +1869,7 @@ block0:
     assert!(!msvc.relocs.iter().any(|r| r.target == forge_codegen::RelocTarget::LibCall(forge_codegen::LibCall::WinChkstk)));
     assert!(gnu.relocs.iter().any(|r| r.target == forge_codegen::RelocTarget::LibCall(forge_codegen::LibCall::WinChkstk)));
     assert!(!gnu.relocs.iter().any(|r| r.target == forge_codegen::RelocTarget::LibCall(forge_codegen::LibCall::WinChkstkMsvc)));
-    let forge_codegen::UnwindInfo::WindowsX64 { record, code_len } = &msvc.unwind else {
+    let forge_codegen::UnwindInfo::WindowsX64 { record, code_len, .. } = &msvc.unwind else {
         panic!("expected WindowsX64 unwind info");
     };
     assert_eq!(*code_len as usize, msvc.code.len());
