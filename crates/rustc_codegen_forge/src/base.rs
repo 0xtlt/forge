@@ -848,14 +848,55 @@ fn stamp_debug_loc(fx: &mut FunctionCx<'_, '_, '_>, before: usize, after: usize,
     fx.bcx.func.locs.resize(after, loc);
 }
 
+/// A function's name as LLVM's CodeView has it: its scope's path, its
+/// name and its generic arguments, as in
+/// `core::fmt::rt::Argument::new_display<u32>`. An inherent method is
+/// scoped by its self type, as `rustc_codegen_llvm` scopes it.
+fn codeview_name<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> String {
+    use rustc_codegen_ssa::debuginfo::type_names;
+    let def_id = instance.def_id();
+    let typing_env = ty::TypingEnv::fully_monomorphized();
+    let mut name = String::with_capacity(64);
+    let self_ty = tcx.inherent_impl_of_assoc(def_id).map(|imp| {
+        tcx.instantiate_and_normalize_erasing_regions(instance.args, typing_env, tcx.type_of(imp))
+    });
+    match self_ty.as_ref().map(|t| (t, t.kind())) {
+        Some((&t, &ty::Adt(def, _))) if !def.is_box() => {
+            if tcx.sess.opts.debuginfo == rustc_session::config::DebugInfo::Full && !t.has_param() {
+                name.push_str(&type_names::compute_debuginfo_type_name(tcx, t, true));
+            } else {
+                type_names::push_item_name(tcx, def.did(), true, &mut name);
+            }
+        }
+        _ => {
+            if let Some(index) = tcx.def_key(def_id).parent {
+                type_names::push_item_name(tcx, rustc_hir::def_id::DefId { krate: def_id.krate, index }, true, &mut name);
+            }
+        }
+    }
+    if !name.is_empty() {
+        name.push_str("::");
+    }
+    type_names::push_item_name(tcx, def_id, false, &mut name);
+    // A closure has the generic arguments of the function it is in. An
+    // instance's arguments are already normalized.
+    let generics = tcx.generics_of(tcx.typeck_root_def_id(def_id));
+    type_names::push_generic_args(tcx, instance.args.truncate_to(tcx, generics), &mut name);
+    name
+}
+
 fn record_debug_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, func: FuncId, symbol_name: &str, span: Span) {
     let Some((file, line, _)) = debug_loc(mcx, span) else { return };
     let tcx = mcx.tcx;
-    let name = mcx
-        .def_path_names
-        .entry(instance.def_id())
-        .or_insert_with(|| rustc_middle::ty::print::with_no_trimmed_paths!(tcx.def_path_str(instance.def_id())))
-        .clone();
+    // MSVC debug info is CodeView, which names a function by its full path.
+    let name = if tcx.sess.target.is_like_msvc {
+        codeview_name(tcx, instance)
+    } else {
+        mcx.def_path_names
+            .entry(instance.def_id())
+            .or_insert_with(|| rustc_middle::ty::print::with_no_trimmed_paths!(tcx.def_path_str(instance.def_id())))
+            .clone()
+    };
     let dbg = mcx.module.decls.debug.as_mut().unwrap();
     dbg.funcs.push(forge_ir::DebugFunc {
         func,

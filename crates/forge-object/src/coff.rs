@@ -158,9 +158,13 @@ pub(crate) fn write(
     // folded alias adds a symbol to its representative's existing section.
     let defined_datas = decls.datas.iter().enumerate().filter(|(i, d)| d.linkage != Linkage::Import && dcanon[*i] as usize == *i).count();
     let mut max_sections = defined_datas + 16;
+    // MSVC debug info is CodeView; GNU targets have none here yet.
+    let codeview = decls.debug.is_some() && triple.is_msvc();
     for (k, (_, cf)) in funcs.iter().enumerate() {
         if fcanon[k] as usize == k {
             max_sections += 1 + if opts.unwind_info && !matches!(cf.unwind, UnwindInfo::None) { 2 } else { 0 };
+            // CodeView: a `.debug$S` of its own.
+            max_sections += usize::from(codeview);
         }
     }
     let fine = max_sections < MAX_SECTIONS;
@@ -548,12 +552,39 @@ pub(crate) fn write(
             }
         }
     }
+    let mut debug_s = vec![None; funcs.len()];
+    if let Some(dbg) = decls.debug.as_deref().filter(|_| codeview) {
+        let mut at = rustc_hash::FxHashMap::with_capacity_and_hasher(funcs.len(), Default::default());
+        for (k, (id, _)) in funcs.iter().enumerate() {
+            if fcanon[k] == k as u32 {
+                at.insert(*id, k);
+            }
+        }
+        let mut cv = Vec::with_capacity(dbg.funcs.len());
+        let mut index = Vec::with_capacity(dbg.funcs.len());
+        for f in &dbg.funcs {
+            let (Some(&k), Some(sym)) = (at.get(&f.func), syms.funcs[f.func.index()]) else { continue };
+            let linkage = decls.func(f.func).linkage;
+            cv.push(crate::codeview::CvFunc {
+                sym,
+                size: funcs[k].1.code.len() as u32,
+                func: f,
+                global: linkage != Linkage::Local,
+                comdat: text_leader[k] == k && own_section(linkage),
+            });
+            index.push(k);
+        }
+        for (k, sec) in index.into_iter().zip(crate::codeview::emit(&mut obj, dbg, &cv, amd64)?) {
+            debug_s[k] = sec;
+        }
+    }
     for (k, (id, _)) in funcs.iter().enumerate() {
         let d = decls.func(*id);
         if text_leader[k] == k && own_section(d.linkage) {
             let mut group = vec![placements[k].0];
             group.extend(associated[k].0);
             group.extend(associated[k].1);
+            group.extend(debug_s[k]);
             comdat(&mut obj, d.linkage, syms.funcs[id.index()].unwrap(), group);
         }
     }
@@ -733,7 +764,7 @@ fn xdata(enc: u32, code_len: usize, varargs_home: bool, reset_sp: bool, epilogue
 mod tests {
     use super::*;
     use forge_codegen::{Reloc, RelocKind as K, RelocTarget};
-    use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags as RF};
+    use object::{Object as _, ObjectComdat as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags as RF};
 
     #[test]
     fn amd64_section_addends_and_unwind_handler() {
@@ -1146,6 +1177,133 @@ block0(v0: i64):
         assert_eq!(xdata.data().unwrap()[0], 1); // Version 1, Flags 0
         assert!(xdata.relocations().next().is_none());
         assert!(obj.symbol_by_name("rust_eh_personality").is_none());
+    }
+
+    /// The records of `.debug$S` symbol subsections: `(kind, body)`.
+    fn codeview_symbols(data: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        assert_eq!(data[..4], 4u32.to_le_bytes());
+        let mut out = Vec::new();
+        let mut at = 4;
+        while at < data.len() {
+            let kind = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+            let len = u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()) as usize;
+            assert_eq!(kind, 0xf1);
+            let mut rec = at + 8;
+            while rec < at + 8 + len {
+                let reclen = u16::from_le_bytes(data[rec..rec + 2].try_into().unwrap()) as usize;
+                assert_eq!((reclen + 2) % 4, 0, "records are padded to 4 bytes");
+                let kind = u16::from_le_bytes(data[rec + 2..rec + 4].try_into().unwrap());
+                out.push((kind, data[rec + 4..rec + 2 + reclen].to_vec()));
+                rec += 2 + reclen;
+            }
+            at = (at + 8 + len).next_multiple_of(4);
+        }
+        out
+    }
+
+    fn cstr_at(body: &[u8], at: usize) -> &str {
+        let end = at + body[at..].iter().position(|&b| b == 0).unwrap();
+        std::str::from_utf8(&body[at..end]).unwrap()
+    }
+
+    #[test]
+    fn msvc_codeview_names_each_function() {
+        let mut m = forge_ir::Module::new();
+        let f = m.declare_func("f", Default::default(), Linkage::Export);
+        let g = m.declare_func("g", Default::default(), Linkage::Local);
+        let w = m.declare_func("w", Default::default(), Linkage::Weak);
+        let u = m.declare_func("u", Default::default(), Linkage::Export);
+        let dbg = |func, name: &str| forge_ir::DebugFunc { func, name: name.into(), linkage_name: String::new(), file: 0, line: 1 };
+        m.decls.debug = Some(Box::new(forge_ir::DebugInfo {
+            producer: "forge test".into(),
+            name: "t".into(),
+            comp_dir: String::new(),
+            files: vec!["t.rs".into()],
+            // `u` has no debug info; `w` is a second copy of a name.
+            funcs: vec![dbg(f, "t::f"), dbg(g, "t::g<u8>"), dbg(w, "t::f")],
+        }));
+        let body = |n| CompiledFunction { code: vec![0x90; n], unwind: UnwindInfo::None, ..Default::default() };
+        let funcs = [(f, body(5)), (g, body(6)), (w, body(7)), (u, body(8))];
+        let opts = ObjectOptions::default();
+
+        for (target, secrel, section) in [
+            ("x86_64-pc-windows-msvc", pe::IMAGE_REL_AMD64_SECREL, pe::IMAGE_REL_AMD64_SECTION),
+            ("aarch64-pc-windows-msvc", pe::IMAGE_REL_ARM64_SECREL, pe::IMAGE_REL_ARM64_SECTION),
+        ] {
+            let bytes = write(&Triple::parse(target).unwrap(), &m.decls, &funcs, &opts).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            let debug_s: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".debug$S")).collect();
+            // The object's records, then one section per function with debug info.
+            assert_eq!(debug_s.len(), 4, "{target}");
+            let head = codeview_symbols(debug_s[0].data().unwrap());
+            assert_eq!(head.iter().map(|r| r.0).collect::<Vec<_>>(), [0x1101, 0x113c], "{target}");
+            let compile = &head[1].1;
+            assert_eq!(compile[0], 0x15, "language: Rust");
+            let machine = u16::from_le_bytes([compile[4], compile[5]]);
+            assert_eq!(machine, if target.starts_with("x86_64") { 0xd0 } else { 0xf6 });
+            assert_eq!(cstr_at(compile, 22), "forge test");
+
+            let mut procs = Vec::new();
+            for sec in &debug_s[1..] {
+                let object::SectionFlags::Coff { characteristics } = sec.flags() else { panic!() };
+                assert_ne!(characteristics & pe::IMAGE_SCN_LNK_COMDAT, 0, "{target}");
+                assert_ne!(characteristics & pe::IMAGE_SCN_MEM_DISCARDABLE, 0, "{target}");
+                let recs = codeview_symbols(sec.data().unwrap());
+                assert_eq!(recs.len(), 2);
+                assert_eq!(recs[1], (0x114f, Vec::new()), "S_PROC_ID_END");
+                let (kind, body) = &recs[0];
+                let size = u32::from_le_bytes(body[12..16].try_into().unwrap());
+                let ty = u32::from_le_bytes(body[24..28].try_into().unwrap());
+                let relocs: Vec<_> = sec
+                    .relocations()
+                    .map(|(off, r)| {
+                        let RF::Coff { typ } = r.flags() else { panic!() };
+                        let object::RelocationTarget::Symbol(s) = r.target() else { panic!() };
+                        (off, typ, obj.symbol_by_index(s).unwrap().name().unwrap().to_string())
+                    })
+                    .collect();
+                let name = relocs[0].2.clone();
+                // The code offset and section follow the type index.
+                assert_eq!(relocs, [(8 + 4 + 32, secrel, name.clone()), (8 + 4 + 36, section, name.clone())], "{target}");
+                // The function's COMDAT holds its records.
+                let comdat = obj.comdats().find(|c| obj.symbol_by_index(c.symbol()).unwrap().name() == Ok(&name)).unwrap();
+                assert!(comdat.sections().any(|s| s == sec.index()), "{target}: {name}");
+                procs.push((name, *kind, size, ty, cstr_at(body, 35).to_string()));
+            }
+            assert_eq!(
+                procs,
+                [
+                    ("f".to_string(), 0x1147, 5, 0x1002, "t::f".to_string()),
+                    ("g".to_string(), 0x1146, 6, 0x1003, "t::g<u8>".to_string()),
+                    ("w".to_string(), 0x1147, 7, 0x1002, "t::f".to_string()),
+                ],
+                "{target}"
+            );
+
+            // `void ()` and one function id per name.
+            let types = obj.section_by_name(".debug$T").unwrap();
+            let data = types.data().unwrap();
+            assert_eq!(data[..4], 4u32.to_le_bytes());
+            let mut leaves = Vec::new();
+            let mut at = 4;
+            while at < data.len() {
+                let len = u16::from_le_bytes([data[at], data[at + 1]]) as usize;
+                assert_eq!((len + 2) % 4, 0);
+                let leaf = u16::from_le_bytes([data[at + 2], data[at + 3]]);
+                let body = &data[at + 4..at + 2 + len];
+                leaves.push(match leaf {
+                    0x1601 => format!("func_id {:#x} {}", u32::from_le_bytes(body[4..8].try_into().unwrap()), cstr_at(body, 8)),
+                    _ => format!("{leaf:#x}"),
+                });
+                at += 2 + len;
+            }
+            assert_eq!(leaves, ["0x1201", "0x1008", "func_id 0x1001 t::f", "func_id 0x1001 t::g<u8>"], "{target}");
+        }
+
+        // GNU targets have no CodeView.
+        let bytes = write(&Triple::parse("x86_64-pc-windows-gnu").unwrap(), &m.decls, &funcs, &opts).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        assert!(obj.sections().all(|s| !s.name().unwrap().starts_with(".debug")));
     }
 
     #[test]
