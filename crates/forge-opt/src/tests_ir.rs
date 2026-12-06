@@ -12636,3 +12636,136 @@ block0(v0: i64):
     assert_eq!(count(&t, "bnot"), 1, "{t}");
     assert_eq!(count(&t, "band"), 2, "{t}");
 }
+
+/// `@mix` costs about 52: above `REPEAT_COST`, so `REPEAT_MAX` counts its copies.
+fn repeat_mix() -> String {
+    use std::fmt::Write;
+    let mut src = String::from("func @mix(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  v0 = bxor x, y\n");
+    for k in 0..25 {
+        writeln!(src, "  a{k} = imul v{k}, y\n  v{} = iadd a{k}, x", k + 1).unwrap();
+    }
+    src.push_str("  return v25\n}\n");
+    src
+}
+
+fn repeat_runs() -> Vec<(&'static str, Vec<Val>)> {
+    [(7, 0), (7, 3), (5, 9)].iter().map(|&(a, b)| ("f", vec![Val::u64(a), Val::u64(b)])).collect()
+}
+
+#[test]
+fn repeat_max_copies_skip_call_sites_behind_a_constant_false_branch() {
+    // std's partition: `if unroll_len == 2 { loop_body(); loop_body(); } else { ... }` with `unroll_len` 1.
+    let src = repeat_mix() + r#"
+func @f(i64, i64) -> i64 export {
+block0(x: i64, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  jump block1(zero, x)
+block1(i: i64, s: i64):
+  more = icmp ult i, n
+  brif more, block2, block5
+block2:
+  unroll = icmp eq one, two
+  brif unroll, block3, block4
+block3:
+  a = call @mix(s, i)
+  b = call @mix(a, i)
+  next = iadd i, two
+  jump block1(next, b)
+block4:
+  c = call @mix(s, i)
+  d = call @mix(c, n)
+  step = iadd i, one
+  jump block1(step, d)
+block5:
+  return s
+}
+"#;
+    for level in [OptLevel::O2, OptLevel::O3] {
+        let m = opt(&src, level, &repeat_runs());
+        assert_not(&whole(&m, "f"), "call @mix");
+    }
+}
+
+#[test]
+fn repeat_max_copies_skip_branches_a_constant_argument_kills_in_an_inlined_body() {
+    // `@middle` spends its copies on the arm its caller's constant turns off; the caller copies the live calls.
+    let src = repeat_mix() + r#"
+func @middle(i64, i64, i8) -> i64 local {
+block0(x: i64, n: i64, unroll: i8):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  jump block1(zero, x)
+block1(i: i64, s: i64):
+  more = icmp ult i, n
+  brif more, block2, block5
+block2:
+  brif unroll, block3, block4
+block3:
+  a = call @mix(s, i)
+  b = call @mix(a, i)
+  next = iadd i, two
+  jump block1(next, b)
+block4:
+  c = call @mix(s, i)
+  d = call @mix(c, n)
+  step = iadd i, one
+  jump block1(step, d)
+block5:
+  return s
+}
+func @f(i64, i64) -> i64 export {
+block0(x: i64, n: i64):
+  off = iconst.i8 0
+  r = call @middle(x, n, off)
+  return r
+}
+"#;
+    for level in [OptLevel::O2, OptLevel::O3] {
+        let m = opt(&src, level, &repeat_runs());
+        assert_not(&whole(&m, "f"), "call @mix");
+    }
+}
+
+#[test]
+fn repeat_max_still_caps_live_copies_of_one_callee() {
+    // Three live calls in a loop: two copies, one call.
+    let calls = |guard: &str| repeat_mix() + &format!(r#"
+func @middle(i64, i64, i8) -> i64 local {{
+block0(x: i64, n: i64, g: i8):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(zero, x)
+block1(i: i64, s: i64):
+  more = icmp ult i, n
+  brif more, block2, block4
+block2:
+  a = call @mix(s, i)
+  b = call @mix(a, n)
+  c = call @mix(b, i)
+  brif g, block3, block5
+block3:
+  step = iadd i, one
+  jump block1(step, c)
+block5:
+  return zero
+block4:
+  return s
+}}
+func @f(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  g = iconst.i8 {guard}
+  r = call @middle(x, n, g)
+  return r
+}}
+"#);
+    // With `g` 1 the constant also kills a block of the inlined copy, which must not reopen the cap.
+    for guard in ["1", "0"] {
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let m = opt(&calls(guard), level, &repeat_runs());
+            assert_eq!(count(&whole(&m, "f"), "call @mix"), 1, "guard {guard} at {level:?}:\n{}", whole(&m, "f"));
+        }
+    }
+}

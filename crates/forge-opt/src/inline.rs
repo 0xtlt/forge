@@ -174,6 +174,54 @@ fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls) -> u
     cost
 }
 
+/// The value of `v` when it is a constant or a comparison of two constants.
+fn const_cond(f: &Function, v: Value) -> Option<u128> {
+    let v = f.resolve(v);
+    match *f.value_inst_data(v)? {
+        InstData::Iconst { imm, .. } => Some(crate::util::mask(f.value_type(v), imm as u128)),
+        InstData::Icmp { cc, args: [a, b] } => {
+            let (a, b) = (f.resolve(a), f.resolve(b));
+            Some(crate::fold::icmp(cc, f.value_type(a), f.iconst_value(a)? as u128, f.iconst_value(b)? as u128) as u128)
+        }
+        _ => None,
+    }
+}
+
+/// The one successor of terminator `t` when it branches on a constant.
+fn const_succ(f: &Function, t: Inst) -> Option<Block> {
+    match *f.inst(t) {
+        InstData::Brif { cond, then_dest, else_dest } => const_cond(f, cond).map(|c| if c != 0 { then_dest.block } else { else_dest.block }),
+        InstData::Switch { arg, table } => {
+            let c = const_cond(f, arg)?;
+            let ty = f.value_type(f.resolve(arg));
+            let d = &f.switches[table.index()];
+            Some(d.cases.iter().find(|x| crate::util::mask(ty, x.0 as u128) == c).map_or(d.default.block, |x| x.1.block))
+        }
+        _ => None,
+    }
+}
+
+/// Marks in `live` what the successors of `starts` reach, taking one edge of a branch on a constant.
+fn mark_live(f: &Function, starts: &[Block], live: &mut [bool]) {
+    let mut stack: SmallVec<[Block; 16]> = starts.iter().copied().collect();
+    for &s in starts {
+        live[s.index()] = true;
+    }
+    while let Some(b) = stack.pop() {
+        let Some(t) = f.terminator(b) else { continue };
+        let mut reach = |s: Block| {
+            if !live[s.index()] {
+                live[s.index()] = true;
+                stack.push(s);
+            }
+        };
+        match const_succ(f, t) {
+            Some(s) => reach(s),
+            None => (0..crate::util::num_edges(f, t)).for_each(|k| reach(crate::util::edge(f, t, k).block)),
+        }
+    }
+}
+
 /// Largest callee inlined at a call in cleanup code (a landing pad and
 /// what only it reaches). Such a call is nearly always the drop glue of a
 /// local: out of line, it takes the address of the local, so the value
@@ -306,6 +354,8 @@ struct Done {
     /// Callees of direct calls the early pipeline made out of indirect
     /// ones, here or in a body inlined here (see [`inline_late_calls`]).
     late: SmallVec<[FuncId; 2]>,
+    /// Callees whose calls the body kept because `REPEAT_MAX` copies were taken.
+    repeat_capped: SmallVec<[FuncId; 2]>,
     /// Passes clean at the end of `pipeline_early` (bitmask over `PASSES`).
     early_clean: u64,
 }
@@ -1026,8 +1076,9 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let attrs = (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: Some((&unordered, fid)) });
         let cx = PassCtx { decls, level, attrs };
         let t0 = Instant::now();
-        let mut late: SmallVec<[FuncId; 2]> = SmallVec::new();
-        let before_inline = inline_into(&mut body, fid, decls, &info, &done, level, &mut late);
+        let mut out = InlineOut::default();
+        let before_inline = inline_into(&mut body, fid, decls, &info, &done, level, &mut out);
+        let InlineOut { mut late, repeat_capped } = out;
         let inlined = before_inline.is_some();
         crate::INLINE_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if inlined && crate::options().print_after.as_deref().is_some_and(|p| p == "inline" || p == "all") && crate::options().prints(&body.name) {
@@ -1088,7 +1139,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             && costly_to_duplicate(&body, decls, before_inline.is_some_and(|before| before <= cost / 2));
         let specializes = if refine_large_inlining && cost > specialize_above { specializes(&body) } else { Specializes::default() };
         let error_path = info.benefit && cost > BENEFIT_COST && returns_through_cold(&body, decls);
-        let _ = done[fid.index()].set(Done { body, cost, predicate_path, costly_to_duplicate, error_path, specializes, allocs, frees, partial, cold_tail, late, early_clean });
+        let _ = done[fid.index()].set(Done { body, cost, predicate_path, costly_to_duplicate, error_path, specializes, allocs, frees, partial, cold_tail, late, repeat_capped, early_clean });
     };
 
     let threads = forge_ir::threads::limit().min(todo.len() / 4 + 1);
@@ -2770,6 +2821,13 @@ fn dropped_at_once(f: &Function, decls: &ModuleDecls, info: &DropInfo, b: Block,
 
 /// Inlines the profitable direct calls of `f`. Returns its original cost
 /// when it grows, for the cost model of callers that may copy this body.
+/// What [`inline_into`] reports besides the size before inlining (see the fields of [`Done`]).
+#[derive(Default)]
+struct InlineOut {
+    late: SmallVec<[FuncId; 2]>,
+    repeat_capped: SmallVec<[FuncId; 2]>,
+}
+
 fn inline_into(
     f: &mut Function,
     fid: FuncId,
@@ -2777,8 +2835,9 @@ fn inline_into(
     info: &ModInfo,
     done: &[OnceLock<Done>],
     level: OptLevel,
-    late: &mut SmallVec<[FuncId; 2]>,
+    out: &mut InlineOut,
 ) -> Option<usize> {
+    let InlineOut { late, repeat_capped: capped_out } = out;
     // Quick exit: no call has an inlinable callee.
     // A body optimized in its own crate (`pre_opt`): its calls were judged
     // there, and the callees other crates define were judged against
@@ -2833,6 +2892,15 @@ fn inline_into(
     let mut in_pad: Vec<bool> = if decls.unwind { forge_ir::unwind::cleanup_blocks(f) } else { Vec::new() };
     let mut after: FxHashMap<Block, SmallVec<[Block; 4]>> = FxHashMap::default();
     let mut work: Vec<Block> = f.layout.iter().rev().copied().collect();
+    // Blocks reached past constant branches; the others are never looked at (see `mark_live`).
+    let mut live = vec![false; f.blocks.len()];
+    if let Some(entry) = f.entry_block() {
+        mark_live(f, &[entry], &mut live);
+    }
+    // Copies still allowed of callees a body inlined here kept as calls for `REPEAT_MAX`, as many as its cut-away part could hold.
+    let mut reopened: SmallVec<[(FuncId, u32); 4]> = SmallVec::new();
+    // Loop depth of the blocks of such a body (the others have the depth of their call site).
+    let mut real_depth: FxHashMap<Block, u32> = FxHashMap::default();
     let mut changed = false;
     let mut count = 0usize;
     // Blocks of a body inlined for its dropped result: their calls were
@@ -2884,9 +2952,12 @@ fn inline_into(
             work.extend(all.into_iter().rev());
             continue;
         };
+        if !live[b.index()] {
+            continue;
+        }
         let cold = is_cold_block(f, b, decls);
         let only = dropped_only.contains(&b);
-        let ponly = pruned_only.contains(&b);
+        let block_ponly = pruned_only.contains(&b);
         let pad = in_pad.get(b.index()).copied().unwrap_or(false);
         let mut pick = None;
         let mut shared_copy = false;
@@ -2896,7 +2967,8 @@ fn inline_into(
                 if judged(callee) {
                     continue;
                 }
-                let lvl_depth = depth.get(b.index()).copied().unwrap_or(0);
+                let reopen = block_ponly && reopened.iter().any(|&(g, n)| g == callee && n > 0);
+                let lvl_depth = if reopen { real_depth.get(&b).copied() } else { None }.unwrap_or_else(|| depth.get(b.index()).copied().unwrap_or(0));
                 let d = decls.func(callee);
                 let Some(candidate) = inline_candidate(fid, callee, d, info, done, lvl_depth) else { continue };
                 if !call_matches_signature(f, i, args, &candidate.body.sig) {
@@ -2905,6 +2977,8 @@ fn inline_into(
                 let nconst = f.list(args).iter().filter(|&&a| f.value_inst_data(a).is_some_and(|d| matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::SymbolAddr { .. } | InstData::StackAddr { .. }))).count();
                 let consts: SmallVec<[(usize, u128); 2]> =
                     f.list(args).iter().enumerate().filter_map(|(k, &a)| Some((k, f.iconst_value(f.resolve(a))? as u128))).collect();
+                // A call its callee kept only for `REPEAT_MAX` is judged like any other.
+                let ponly = block_ponly && !reopen;
                 if ponly && consts.is_empty() {
                     continue;
                 }
@@ -3199,6 +3273,9 @@ fn inline_into(
                     let counted = cost > rep_cost && !dropped && decls.func(callee).inline != InlineHint::Always;
                     if counted && repeats.get(&callee).copied().unwrap_or(0) >= REPEAT_MAX {
                         choice = None;
+                        if !capped_out.contains(&callee) {
+                            capped_out.push(callee);
+                        }
                     }
                 }
                 if let Some((cost, partial)) = choice {
@@ -3216,18 +3293,21 @@ fn inline_into(
                             Some((c, left)) if !partial && !dropped && c == cost => left.unwrap_or(cost),
                             _ => 0,
                         };
-                        pick = Some((pos, i, callee, cost, partial, dropped, !consts.is_empty(), cold_tail));
+                        pick = Some((pos, i, callee, cost, partial, dropped, !consts.is_empty(), cold_tail, lvl_depth));
                         break;
                     }
                 }
             }
         }
-        let Some((pos, call, callee, cost, partial, dropped, had_consts, cold_tail)) = pick else { continue };
+        let Some((pos, call, callee, cost, partial, dropped, had_consts, cold_tail, site_depth)) = pick else { continue };
+        if block_ponly && let Some(r) = reopened.iter_mut().find(|r| r.0 == callee && r.1 > 0) {
+            r.1 -= 1;
+        }
         dinfo = None;
         let dn = done[callee.index()].get().unwrap();
         let body = &dn.body;
         let slow = if partial { (if cold_tail { &dn.cold_tail } else { &dn.partial }).as_ref().map(|p| (p, callee)) } else { None };
-        let rep_cost = if depth.get(b.index()).copied().unwrap_or(0) == 0 { REPEAT_NOLOOP_COST } else { REPEAT_COST };
+        let rep_cost = if site_depth == 0 { REPEAT_NOLOOP_COST } else { REPEAT_COST };
         if cost > rep_cost && !dropped && decls.func(callee).inline != InlineHint::Always {
             *repeats.entry(callee).or_insert(0) += 1;
         }
@@ -3263,13 +3343,37 @@ fn inline_into(
             let e = errs[b.index()];
             errs.resize(f.blocks.len(), e);
         }
-        if ponly {
+        if let Some(&rd) = real_depth.get(&b) {
+            real_depth.insert(cont, rd);
+        }
+        live.resize(f.blocks.len(), false);
+        mark_live(f, &[b], &mut live);
+        if block_ponly {
             pruned_only.insert(cont);
         }
         if had_consts && !dropped && !only && level >= OptLevel::O2 {
             for &nb in blocks.iter().rev() {
                 pruned_only.insert(nb);
                 work.push(nb);
+            }
+            let dead_cost: usize = blocks.iter().filter(|nb| !live[nb.index()]).map(|&nb| f.block_insts(nb).iter().map(|&i| inst_cost(f, i)).sum::<usize>()).sum();
+            let mut granted = false;
+            for &g in if partial { &[][..] } else { &dn.repeat_capped[..] } {
+                let fits = dead_cost / done[g.index()].get().map_or(usize::MAX, |d| d.cost.max(1));
+                let n = fits.min(REPEAT_MAX as usize) as u32;
+                granted |= n > 0;
+                match reopened.iter_mut().find(|r| r.0 == g) {
+                    Some(r) => r.1 = (r.1 + n).min(REPEAT_MAX),
+                    None if n > 0 => reopened.push((g, n)),
+                    None => {}
+                }
+            }
+            if granted && crate::util::may_have_loops(body) {
+                let li = crate::util::analyses_loops(body);
+                // A full copy clones the callee's layout in order.
+                for (&cb, &nb) in body.layout.iter().zip(blocks.iter()) {
+                    real_depth.insert(nb, d + li.li().loop_depth(cb));
+                }
             }
         }
         if dropped || only {
