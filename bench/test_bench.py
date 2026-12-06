@@ -764,6 +764,27 @@ class SecurityValidationAndRobustnessTests(unittest.TestCase):
             self.assertEqual(partial["completed_crates"], 1)
             self.assertEqual(partial["planned_crates"], 4)
 
+            # Headroom guard: stops after >=1 crate when remaining budget < 5 * crate_timeout.
+            headroom_vals = iter([0.0, 0.5, 45.0])
+            with (
+                patch.object(bench, "run_timed", side_effect=fake_run_timed),
+                patch.object(bench.time, "monotonic", side_effect=lambda: next(headroom_vals, 50.0)),
+            ):
+                headroom_partial = bench.run_top500_suite(
+                    root / "work3",
+                    "nightly-2026-11-13",
+                    base_bundle,
+                    head_bundle,
+                    top_n=4,
+                    cache_path=cache,
+                    crate_timeout=20,
+                    time_budget_s=100,
+                )
+            self.assertTrue(headroom_partial["budget_exhausted"])
+            self.assertEqual(headroom_partial["completed_crates"], 1)
+            # Default Bun ref must be a pinned 40-char commit SHA.
+            self.assertRegex(bench.DEFAULT_BUN_REF, r"^[0-9a-f]{40}$")
+
     def test_bundle_no_checkout_detached_restore_when_bench_head_equals_head(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

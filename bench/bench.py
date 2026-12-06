@@ -62,6 +62,8 @@ CRATES_IO_USER_AGENT = "forge-bench/1.0 (https://github.com/0xtlt/forge)"
 LARAVEL_REPO_URL = "https://github.com/laravel/rust.git"
 FREYA_REPO_URL = "https://github.com/marc2332/freya.git"
 BUN_REPO_URL = "https://github.com/oven-sh/bun.git"
+# Pinned Bun commit matching the benchmark.yml LLVM 23.1.1 & Bun 1.4.4 pins.
+DEFAULT_BUN_REF = "b4928cbc25057180b02c94720de2bb0a50edcdf2"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 GIT_REF_ALLOWED_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+~^-]{0,255}$")
@@ -1273,12 +1275,31 @@ def prepare_synbench_input(repo_root: Path, work_dir: Path) -> Path:
     return out_file
 
 
-def clone_or_use_repo(repo_url: str, local_dir: str | None, dest_dir: Path) -> tuple[Path | None, str | None]:
+def clone_or_use_repo(
+    repo_url: str,
+    local_dir: str | None,
+    dest_dir: Path,
+    *,
+    ref: str | None = None,
+) -> tuple[Path | None, str | None]:
     if local_dir:
         p = Path(local_dir).resolve()
         if not p.is_dir():
             return None, f"provided directory does not exist: {p}"
         return p, None
+    if ref:
+        safe_ref = validate_git_ref(ref)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for cmd in (
+            ["git", "init", "-q"],
+            ["git", "remote", "add", "origin", repo_url],
+            ["git", "fetch", "--depth", "1", "origin", "--", safe_ref],
+            ["git", "checkout", "-q", "FETCH_HEAD"],
+        ):
+            res = run_timed(cmd, cwd=dest_dir, timeout=300)
+            if res["returncode"] != 0:
+                return None, f"{' '.join(cmd)} failed: {extract_error_snippet(res['stderr'] or res['stdout'])}"
+        return dest_dir, None
     res = run_timed(["git", "clone", "--depth", "1", repo_url, str(dest_dir)], timeout=300)
     if res["returncode"] != 0:
         return None, f"git clone {repo_url} failed: {extract_error_snippet(res['stderr'] or res['stdout'])}"
@@ -1531,6 +1552,7 @@ def run_bun_suite(
     head: dict[str, Any],
     *,
     bun_dir: str | None = None,
+    bun_ref: str | None = DEFAULT_BUN_REF,
     baseline_ref: str,
     head_ref: str,
     runtime_runs: int = 5,
@@ -1556,7 +1578,7 @@ def run_bun_suite(
 
     bun_work = work_dir / "suite-bun"
     bun_work.mkdir(parents=True, exist_ok=True)
-    bun_src, err = clone_or_use_repo(BUN_REPO_URL, bun_dir, bun_work / "bun-origin")
+    bun_src, err = clone_or_use_repo(BUN_REPO_URL, bun_dir, bun_work / "bun-origin", ref=bun_ref)
     if not bun_src:
         return {"status": "skipped", "reason": err or "failed to obtain oven-sh/bun"}
 
@@ -1608,6 +1630,8 @@ def run_bun_suite(
 
         build_dir = copy_dir / "build" / "release"
         v_env = dict(base_env)
+        # Disable ccache so the first (LLVM) build does not warm C++ caches for Forge.
+        v_env["CCACHE_DISABLE"] = "1"
         v_env["CARGO_TARGET_DIR"] = str(bun_work / f"bun-cargo-target-{label}")
         v_env["CARGO_BUILD_BUILD_DIR"] = str(bun_work / f"bun-cargo-build-{label}")
         v_env["FORGE_HOME"] = str(bun_work / f"bun-forge-home-{label}")
@@ -2011,7 +2035,9 @@ def run_top500_suite(
 
         if time_budget_s and time_budget_s > 0:
             elapsed = time.monotonic() - suite_start
-            if elapsed >= time_budget_s:
+            # Reserve worst-case single-crate headroom (2 untimed fetch/lock + 3 timed builds)
+            # so the shard always flushes its JSON report before the CI job timeout.
+            if elapsed >= time_budget_s or (rows and elapsed + 5 * crate_timeout > time_budget_s):
                 budget_exhausted = True
                 break
 
@@ -2864,6 +2890,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--time-budget", type=int, default=0, help="Soft time budget in seconds for long suites (top500, bun); 0 = unlimited")
     ap.add_argument("--resume", default="", help="JSONL checkpoint file for resuming top500")
     ap.add_argument("--bun-dir", default="", help="Optional existing checkout of oven-sh/bun")
+    ap.add_argument("--bun-ref", default=DEFAULT_BUN_REF, help=f"Git ref/commit for oven-sh/bun (default: {DEFAULT_BUN_REF[:12]}; empty for default branch HEAD)")
     ap.add_argument("--laravel-dir", default="", help="Optional existing checkout of laravel/rust")
     ap.add_argument("--freya-dir", default="", help="Optional existing checkout of marc2332/freya")
     ap.add_argument("--freya-example", default=DEFAULT_FREYA_EXAMPLE, help=f"Freya example target (default: {DEFAULT_FREYA_EXAMPLE})")
@@ -2945,6 +2972,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             baseline_ref = validate_git_ref(args.baseline) if args.baseline else detect_latest_semver_tag(ROOT)
             b_dir = work_dir / "prebuilt-baseline"
+            base_extra_tcs = list(dict.fromkeys([*extra_tcs, primary_tc]))
             build_forge_artifacts(
                 ROOT,
                 baseline_ref,
@@ -2952,7 +2980,7 @@ def main(argv: list[str] | None = None) -> int:
                 work_dir=work_dir,
                 primary_toolchain=explicit_tc,
                 fallback_toolchain=primary_tc,
-                extra_toolchains=extra_tcs,
+                extra_toolchains=base_extra_tcs,
             )
             baseline_bundle = load_prebuilt_bundle(b_dir)
 
@@ -3083,6 +3111,7 @@ def main(argv: list[str] | None = None) -> int:
                     baseline_bundle,
                     head_bundle,
                     bun_dir=args.bun_dir or None,
+                    bun_ref=args.bun_ref or None,
                     baseline_ref=baseline_ref,
                     head_ref=head_ref,
                     runtime_runs=args.runtime_runs,

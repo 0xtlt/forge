@@ -13,10 +13,16 @@
 #       * Default isolated PID namespace (host Runner.Worker & ACTIONS_RUNTIME_TOKEN
 #         are not visible inside the container).
 #       * No Docker socket mounted; no GITHUB_* or ACTIONS_* env vars passed in.
-#       * Harness, prebuilt Forge binaries, and host rustup toolchains mounted :ro;
-#         only a dedicated per-job /work directory is writable.
-#   - macOS (macos-15) runs ONLY trusted internal suites (bench-core-macos:
-#     programs, synbench, realworld from 0xtlt/forge itself — zero third-party build.rs).
+#       * Harness and prebuilt Forge binaries mounted :ro (host rustup toolchains
+#         mounted :ro for bench-external-linux and bench-top500; bench-bun uses an
+#         isolated writable /work/rustup inside the container to install Bun's
+#         pinned nightly). Only a dedicated per-job /work directory is writable.
+#       * After container exit, host-side staging copies only regular files
+#         (`find -maxdepth 1 -type f -size -100M`) from sandbox-work/results into
+#         upload/ so untrusted symlinks can never leak host files via upload-artifact.
+#   - macOS (macos-15) runs ONLY internal suites (bench-core-macos: programs,
+#     synbench, realworld from 0xtlt/forge itself). Note: bench/realworld and
+#     bench/compile/synbench resolve their crate dependencies during build.
 #   - All workflow_dispatch inputs are passed via env: variables (never interpolated
 #     into run: strings) and strictly validated before execution.
 name: Benchmark
@@ -114,7 +120,16 @@ jobs:
           if not math.isfinite(max_reg) or max_reg < 0.0 or max_reg > 1000.0:
               raise SystemExit(f"invalid max_regression_pct (must be finite and 0..=1000): {raw_reg!r}")
 
-          head_tc = mod.parse_rust_toolchain_toml(Path("."))
+          import subprocess
+          tc_show = subprocess.run(
+              ["git", "show", f"{head_sha}:rust-toolchain.toml"],
+              capture_output=True, text=True, check=False,
+          )
+          if tc_show.returncode == 0:
+              m = __import__("re").search(r'^\s*channel\s*=\s*"([^"]+)"', tc_show.stdout, __import__("re").M)
+              head_tc = m.group(1) if m else mod.parse_rust_toolchain_toml(Path("."))
+          else:
+              head_tc = mod.parse_rust_toolchain_toml(Path("."))
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"baseline_ref={base_ref}\n")
@@ -128,11 +143,12 @@ jobs:
       - name: Build baseline Forge artifacts
         env:
           BASELINE_REF: ${{ steps.refs.outputs.baseline_ref }}
+          HEAD_TC: ${{ steps.refs.outputs.head_tc }}
         run: |
           python3 bench/bench.py \
             --build-only-to dist/baseline \
             --ref "$BASELINE_REF" \
-            --extra-toolchains 1.100.1
+            --extra-toolchains "1.100.1,$HEAD_TC"
 
       - name: Build head Forge artifacts
         env:
@@ -167,7 +183,7 @@ jobs:
           cp -R bench/programs harness/bench/programs
           cp -R bench/compile/synbench harness/bench/compile/synbench
           cp -R bench/realworld harness/bench/realworld
-          cp rust-toolchain.toml harness/rust-toolchain.toml
+          git show "${HEAD_SHA}:rust-toolchain.toml" > harness/rust-toolchain.toml
           python3 - <<'PY'
           import importlib.util
           from pathlib import Path
@@ -241,7 +257,16 @@ jobs:
           max_reg = float(raw_reg)
           if not math.isfinite(max_reg) or max_reg < 0.0 or max_reg > 1000.0:
               raise SystemExit(f"invalid max_regression_pct (must be finite and 0..=1000): {raw_reg!r}")
-          head_tc = mod.parse_rust_toolchain_toml(Path("."))
+          import subprocess
+          tc_show = subprocess.run(
+              ["git", "show", f"{head_sha}:rust-toolchain.toml"],
+              capture_output=True, text=True, check=False,
+          )
+          if tc_show.returncode == 0:
+              m = __import__("re").search(r'^\s*channel\s*=\s*"([^"]+)"', tc_show.stdout, __import__("re").M)
+              head_tc = m.group(1) if m else mod.parse_rust_toolchain_toml(Path("."))
+          else:
+              head_tc = mod.parse_rust_toolchain_toml(Path("."))
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"baseline_ref={base_ref}\n")
@@ -254,10 +279,12 @@ jobs:
       - name: Build baseline Forge artifacts
         env:
           BASELINE_REF: ${{ steps.refs.outputs.baseline_ref }}
+          HEAD_TC: ${{ steps.refs.outputs.head_tc }}
         run: |
           python3 bench/bench.py \
             --build-only-to dist/baseline \
-            --ref "$BASELINE_REF"
+            --ref "$BASELINE_REF" \
+            --extra-toolchains "$HEAD_TC"
 
       - name: Build head Forge artifacts
         env:
@@ -278,6 +305,8 @@ jobs:
           if-no-files-found: error
 
       - name: Stage macOS core benchmark harness
+        env:
+          HEAD_SHA: ${{ steps.refs.outputs.head_sha }}
         run: |
           set -euo pipefail
           mkdir -p harness/bench/compile
@@ -286,7 +315,7 @@ jobs:
           cp -R bench/programs harness/bench/programs
           cp -R bench/compile/synbench harness/bench/compile/synbench
           cp -R bench/realworld harness/bench/realworld
-          cp rust-toolchain.toml harness/rust-toolchain.toml
+          git show "${HEAD_SHA}:rust-toolchain.toml" > harness/rust-toolchain.toml
           python3 - <<'PY'
           import importlib.util
           from pathlib import Path
@@ -474,12 +503,21 @@ jobs:
               --max-regression "$MAX_REGRESSION_PCT" \
               --json /work/results/external-x86_64-unknown-linux-gnu.json'
 
+      - name: Stage regular external result files (reject symlinks)
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf upload && mkdir upload
+          if [ -d sandbox-work/results ] && [ ! -L sandbox-work/results ]; then
+            find sandbox-work/results -maxdepth 1 -type f -name '*.json' -size -100M -exec cp -- {} upload/ \;
+          fi
+
       - name: Upload external benchmark results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: bench-result-external-x86_64-unknown-linux-gnu
-          path: sandbox-work/results/*.json
+          path: upload/*.json
           retention-days: 1
           if-no-files-found: warn
 
@@ -506,6 +544,12 @@ jobs:
         with:
           name: forge-bins-x86_64-unknown-linux-gnu
           path: prebuilt
+
+      - name: Free runner disk space for Bun builds
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
 
       - name: Restore Forge source from git bundle (detached HEAD, no credentials)
         run: |
@@ -534,12 +578,20 @@ jobs:
               && echo "58a154f6307289813da2276f900498ef536ae7c0522d2cf31a3c3c5cf62dfd9a  /tmp/libicu70.deb" | sha256sum -c - \
               && apt-get install -y --no-install-recommends /tmp/libicu70.deb \
               && rm -f /tmp/libicu70.deb
-          # Official LLVM 23.1.1 release (matches oven-sh/bun ci-images/spec.ts pin)
+          # Official LLVM 23.1.1 release (matches oven-sh/bun ci-images/spec.ts pin),
+          # trimmed in the same layer to only the tools Bun needs (~2 GB vs ~12 GB).
           RUN curl -fsSL -o /tmp/llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/LLVM-23.1.1-Linux-X64.tar.xz \
               && echo "832aeb58d105de1cabc7b982dd2c65de0610f7377df48ae8fc2dd8e97420a15c  /tmp/llvm.tar.xz" | sha256sum -c - \
               && mkdir -p /opt/llvm \
               && tar -xJf /tmp/llvm.tar.xz -C /opt/llvm --strip-components=1 \
               && rm -f /tmp/llvm.tar.xz \
+              && find /opt/llvm/bin -mindepth 1 -maxdepth 1 \
+                   ! -name 'clang*' ! -name 'ld.lld' ! -name 'lld' ! -name 'dsymutil' \
+                   ! -name 'llvm-ar' ! -name 'llvm-ranlib' ! -name 'llvm-nm' \
+                   ! -name 'llvm-objcopy' ! -name 'llvm-objdump' ! -name 'llvm-readobj' \
+                   ! -name 'llvm-strip' ! -name 'llvm-size' ! -name 'llvm-symbolizer' \
+                   ! -name 'llvm-cxxfilt' -delete \
+              && rm -f /opt/llvm/lib/*.a \
               && /opt/llvm/bin/clang --version \
               && /opt/llvm/bin/ld.lld --version \
               && /opt/llvm/bin/llvm-size --version
@@ -601,12 +653,21 @@ jobs:
                 --json /work/results/bun-x86_64-unknown-linux-gnu.json
             '
 
+      - name: Stage regular Bun result files (reject symlinks)
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf upload && mkdir upload
+          if [ -d sandbox-work/results ] && [ ! -L sandbox-work/results ]; then
+            find sandbox-work/results -maxdepth 1 -type f -name '*.json' -size -100M -exec cp -- {} upload/ \;
+          fi
+
       - name: Upload Bun benchmark results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: bench-result-bun-x86_64-unknown-linux-gnu
-          path: sandbox-work/results/*.json
+          path: upload/*.json
           retention-days: 1
           if-no-files-found: warn
 
@@ -654,7 +715,7 @@ jobs:
           ENV DEBIAN_FRONTEND=noninteractive
           RUN apt-get update && apt-get install -y --no-install-recommends \
                 build-essential ca-certificates git python3 pkg-config libssl-dev \
-                zlib1g-dev cmake \
+                zlib1g-dev cmake clang libclang-dev libsqlite3-dev libzstd-dev \
               && rm -rf /var/lib/apt/lists/*
           EOF
           docker build -q -t forge-sandbox-top500 docker-ctx
@@ -703,14 +764,23 @@ jobs:
               --max-regression "$MAX_REGRESSION_PCT" \
               --json "/work/results/top500-shard-${SHARD_INDEX}.json"'
 
+      - name: Stage regular shard result files (reject symlinks)
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf upload && mkdir upload
+          if [ -d sandbox-work/results ] && [ ! -L sandbox-work/results ]; then
+            find sandbox-work/results -maxdepth 1 -type f \( -name '*.json' -o -name '*.jsonl' \) -size -100M -exec cp -- {} upload/ \;
+          fi
+
       - name: Upload shard results (JSON + JSONL checkpoint)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: bench-result-top500-shard-${{ matrix.shard }}
           path: |
-            sandbox-work/results/*.json
-            sandbox-work/results/*.jsonl
+            upload/*.json
+            upload/*.jsonl
           retention-days: 1
           if-no-files-found: warn
 
