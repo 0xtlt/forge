@@ -37,6 +37,11 @@ pub struct MBlock {
     /// Label id (branch targets refer to ids, not positions).
     pub id: u32,
     pub cold: bool,
+    /// Moved out of line by [`crate::emit::call_sink`].
+    pub sunk: bool,
+    /// Owning IR block index (`u32::MAX` when synthetic).
+    pub ir_block: u32,
+    pub shared_tail: bool,
     pub start: u32,
     pub end: u32,
     pub params: (u32, u32),
@@ -84,10 +89,12 @@ pub struct LowerCtx {
     /// higher ids and follow the block they belong to in `mblocks`.
     pub(crate) order_block: Vec<u32>,
     /// Innermost loop of each IR block (by block index; `u32::MAX`: none)
-    /// and the parent of each loop. Empty when the function has no
-    /// preferred emission order (the loops are then not computed).
+    /// and the parent of each loop. Populated whenever the function has loops
+    /// or a preferred emission order.
     pub(crate) loop_of: Vec<u32>,
     pub(crate) loop_parent: Vec<u32>,
+    /// Whether the function supplied a preferred emission order (`emit_order`).
+    pub(crate) has_emit_order: bool,
     pub params_pool: Vec<VReg>,
     pub args_pool: Vec<VReg>,
     pub jt_targets: Vec<u32>,
@@ -302,6 +309,7 @@ impl<'a> Lower<'a> {
         c.emit_seq.clear();
         c.loop_of.clear();
         c.loop_parent.clear();
+        c.has_emit_order = !f.emit_order.is_empty();
         c.order_block.clear();
         c.insts.clear();
         c.mblocks.clear();
@@ -438,7 +446,20 @@ impl<'a> Lower<'a> {
             self.c.sret = Some(r);
         }
 
-        self.plan_constant_hoisting();
+        let has_loop = self.c.order.iter().any(|&b| {
+            let p = self.c.mblock_of[b.index()];
+            f.successors(b).iter().any(|s| self.c.mblock_of[s.index()] <= p)
+        });
+        if has_loop {
+            let cfg = forge_ir::analysis::Cfg::compute(f);
+            let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
+            let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
+            self.c.loop_of.extend(li.block_loop.iter().map(|l| l.unwrap_or(NONE)));
+            self.c.loop_parent.extend(li.loops.iter().map(|l| l.parent.unwrap_or(NONE)));
+            self.plan_constant_hoisting(&dt, &li);
+        } else if self.c.has_emit_order {
+            self.c.loop_of.resize(f.blocks.len(), NONE);
+        }
 
         for k in 0..self.c.order.len() {
             let b = self.c.order[k];
@@ -487,14 +508,19 @@ impl<'a> Lower<'a> {
             epos[c.mblock_of[b.index()] as usize] = k as u32;
         }
         let mut deferred: Vec<u32> = Vec::new();
-        let cfg = forge_ir::analysis::Cfg::compute(f);
-        let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
-        let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
-        c.loop_of.extend(li.block_loop.iter().map(|l| l.unwrap_or(NONE)));
-        c.loop_parent.extend(li.loops.iter().map(|l| l.parent.unwrap_or(NONE)));
-        let exits = |b: Block, t: Block| match li.block_loop[b.index()] {
-            None => false,
-            Some(l) => !li.loops[l as usize].blocks.contains(&t),
+        let exits = |b: Block, t: Block| {
+            let l = c.loop_of.get(b.index()).copied().unwrap_or(NONE);
+            if l == NONE {
+                return false;
+            }
+            let mut tl = c.loop_of.get(t.index()).copied().unwrap_or(NONE);
+            while tl != NONE {
+                if tl == l {
+                    return false;
+                }
+                tl = c.loop_parent.get(tl as usize).copied().unwrap_or(NONE);
+            }
+            true
         };
         for (k, &b) in ord.iter().enumerate() {
             let li = first[c.mblock_of[b.index()] as usize];
@@ -523,18 +549,8 @@ impl<'a> Lower<'a> {
     /// place): every constant defined inside a loop is materialized at the
     /// end of the preheader of the outermost enclosing loop without calls.
     /// Under register pressure the allocator rematerializes them.
-    fn plan_constant_hoisting(&mut self) {
+    fn plan_constant_hoisting(&mut self, dt: &forge_ir::analysis::DomTree, li: &forge_ir::analysis::LoopInfo) {
         let f = self.f;
-        let has_loop = self.c.order.iter().any(|&b| {
-            let p = self.c.mblock_of[b.index()];
-            f.successors(b).iter().any(|s| self.c.mblock_of[s.index()] <= p)
-        });
-        if !has_loop {
-            return;
-        }
-        let cfg = forge_ir::analysis::Cfg::compute(f);
-        let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
-        let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
         if li.loops.is_empty() {
             return;
         }
@@ -985,7 +1001,8 @@ impl<'a> Lower<'a> {
         let p1 = self.c.params_pool.len() as u32;
         let id = self.mblock(b);
         let cold = f.blocks[b.index()].cold;
-        self.c.mblocks.push(MBlock { id, start, end, cold, params: (p0, p1), args: block_args });
+        let ir_block = b.index() as u32;
+        self.c.mblocks.push(MBlock { id, start, end, cold, sunk: false, ir_block, shared_tail: false, params: (p0, p1), args: block_args });
         for k in 0..self.c.aux.len() {
             let a = &self.c.aux[k];
             let (id, s, e, args, loc) = (a.id, a.start, a.end, a.args, a.loc);
@@ -999,7 +1016,7 @@ impl<'a> Lower<'a> {
                 self.c.inst_locs.resize(end as usize, loc);
             }
             let np = self.c.params_pool.len() as u32;
-            self.c.mblocks.push(MBlock { id, start, end, cold, params: (np, np), args });
+            self.c.mblocks.push(MBlock { id, start, end, cold, sunk: false, ir_block, shared_tail: false, params: (np, np), args });
         }
         Ok(())
     }

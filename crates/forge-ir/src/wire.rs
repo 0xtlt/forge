@@ -1190,6 +1190,7 @@ pub(crate) fn write_data_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &
         }
         None => w.u8(0),
     }
+    w.u8(d.used as u8);
 }
 
 pub(crate) fn read_data_decl(r: &mut Reader<'_>) -> io::Result<DataDecl> {
@@ -1210,7 +1211,12 @@ pub(crate) fn read_data_decl(r: &mut Reader<'_>) -> io::Result<DataDecl> {
         1 => Some(r.string()?),
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid data section flag")),
     };
-    Ok(DataDecl { name, linkage, kind, align, bytes, relocs, section })
+    let used = match r.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid data used flag")),
+    };
+    Ok(DataDecl { name, linkage, kind, align, bytes, relocs, used, section })
 }
 
 pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, decls: &ModuleDecls) {

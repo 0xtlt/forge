@@ -14,7 +14,14 @@ struct SwitchRange {
 #[derive(Clone, Copy)]
 enum SwitchTest {
     Below(u64),
+    BelowEq(u64),
     InRange(u64, u64),
+}
+
+#[derive(Clone, Copy)]
+enum TreeNode {
+    Cond { id: u32, test: SwitchTest, taken: u32, not_taken: u32 },
+    Pivot { id: u32, pivot: u64, eq: u32, lt: u32, gt: u32 },
 }
 
 /// The switch in `inst` only selects arguments of `join` (results of the
@@ -565,11 +572,22 @@ impl Lower<'_> {
         // With more than one leaf chain, several blocks fall back to default.
         let force = ranges.len() > 3;
         let mut ndef = 0;
-        self.tree_nodes(ranges, default, force, NONE, &mut nodes, &mut ndef);
-        for (id, test, taken, not_taken) in nodes {
+        self.tree_nodes(ranges, default, force, Some(0), NONE, &mut nodes, &mut ndef);
+        for node in nodes {
+            let id = match node {
+                TreeNode::Cond { id, .. } | TreeNode::Pivot { id, .. } => id,
+            };
             let saved = (id != NONE).then(|| std::mem::take(&mut self.c.cur));
-            let cc = self.switch_test(sel, sz, test);
-            self.emit(MInst::CondBr { cc, taken, not_taken });
+            match node {
+                TreeNode::Cond { test, taken, not_taken, .. } => {
+                    let cc = self.switch_test(sel, sz, test);
+                    self.emit(MInst::CondBr { cc, taken, not_taken });
+                }
+                TreeNode::Pivot { pivot, eq, lt, gt, .. } => {
+                    self.cmp_imm(sel, pivot, sz);
+                    self.emit(MInst::CmpBr3 { eq, lt, gt });
+                }
+            }
             if let Some(saved) = saved {
                 self.push_aux(id, (0, 0));
                 self.c.cur = saved;
@@ -580,6 +598,7 @@ impl Lower<'_> {
     fn switch_test(&mut self, sel: Reg, sz: Sz, test: SwitchTest) -> Cc {
         let (reg, val, cc) = match test {
             SwitchTest::Below(val) => (sel, val, Cc::B),
+            SwitchTest::BelowEq(val) => (sel, val, Cc::Be),
             SwitchTest::InRange(lo, hi) if lo == hi => (sel, lo, Cc::E),
             SwitchTest::InRange(lo, hi) => (self.switch_index(sel, sz, lo), hi - lo, Cc::Be),
         };
@@ -587,17 +606,20 @@ impl Lower<'_> {
         cc
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn tree_nodes(
         &mut self,
         ranges: &[SwitchRange],
         default: BlockCall,
         force: bool,
+        lower_bound: Option<u64>,
         id: u32,
-        nodes: &mut Vec<(u32, SwitchTest, u32, u32)>,
+        nodes: &mut Vec<TreeNode>,
         ndef: &mut u32,
     ) {
         if ranges.len() <= 3 {
             let mut cur_id = id;
+            let mut lb = lower_bound;
             for (k, &r) in ranges.iter().enumerate() {
                 let t = self.edge_target(r.dest);
                 let next = if k + 1 == ranges.len() {
@@ -609,7 +631,14 @@ impl Lower<'_> {
                 } else {
                     self.new_mblock_id()
                 };
-                nodes.push((cur_id, SwitchTest::InRange(r.lo, r.hi), t, next));
+                let test = if lb == Some(r.lo) && r.lo < r.hi {
+                    lb = r.hi.checked_add(1);
+                    SwitchTest::BelowEq(r.hi)
+                } else {
+                    lb = if lb == Some(r.lo) && r.lo == r.hi { r.hi.checked_add(1) } else { None };
+                    SwitchTest::InRange(r.lo, r.hi)
+                };
+                nodes.push(TreeNode::Cond { id: cur_id, test, taken: t, not_taken: next });
                 cur_id = next;
             }
             return;
@@ -617,9 +646,17 @@ impl Lower<'_> {
         let mid = ranges.len() / 2;
         let left = self.new_mblock_id();
         let right = self.new_mblock_id();
-        nodes.push((id, SwitchTest::Below(ranges[mid].lo), left, right));
-        self.tree_nodes(&ranges[..mid], default, force, left, nodes, ndef);
-        self.tree_nodes(&ranges[mid..], default, force, right, nodes, ndef);
+        let pivot = ranges[mid];
+        if pivot.lo == pivot.hi {
+            let eq = self.edge_target(pivot.dest);
+            nodes.push(TreeNode::Pivot { id, pivot: pivot.lo, eq, lt: left, gt: right });
+            self.tree_nodes(&ranges[..mid], default, force, lower_bound, left, nodes, ndef);
+            self.tree_nodes(&ranges[mid + 1..], default, force, pivot.hi.checked_add(1), right, nodes, ndef);
+        } else {
+            nodes.push(TreeNode::Cond { id, test: SwitchTest::Below(pivot.lo), taken: left, not_taken: right });
+            self.tree_nodes(&ranges[..mid], default, force, lower_bound, left, nodes, ndef);
+            self.tree_nodes(&ranges[mid..], default, force, Some(pivot.lo), right, nodes, ndef);
+        }
     }
 }
 
