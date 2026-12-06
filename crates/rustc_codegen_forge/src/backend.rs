@@ -3,7 +3,7 @@
 //! type-checked while the backend crates are being worked on).
 
 #[cfg(feature = "backend")]
-pub(crate) use forge::{CompileOptions, InlinePolicy, OptLevel, SystemAlloc, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, compile_module_hooked, ir, phase_times, enable_phase_times};
+pub(crate) use forge::{CompileOptions, InlinePolicy, OptLevel, SystemAlloc, TlsModel, TlsOptions, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, compile_module_hooked, ir, phase_times, enable_phase_times};
 
 /// Whether Forge has a backend for the LLVM-style `triple`.
 #[cfg(feature = "backend")]
@@ -42,6 +42,24 @@ mod stub {
         pub import_redirects: Vec<(String, String)>,
         pub inline_policy: InlinePolicy,
         pub system_alloc: Option<SystemAlloc>,
+        pub tls: TlsOptions,
+        pub static_reloc: bool,
+    }
+
+    #[derive(Copy, Clone, Debug, Default)]
+    pub(crate) enum TlsModel {
+        #[default]
+        GeneralDynamic,
+        LocalDynamic,
+        InitialExec,
+        LocalExec,
+    }
+
+    #[derive(Copy, Clone, Debug, Default)]
+    pub(crate) struct TlsOptions {
+        pub shared: bool,
+        pub local_definitions: bool,
+        pub model: TlsModel,
     }
 
     #[derive(Clone)]

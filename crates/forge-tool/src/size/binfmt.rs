@@ -184,9 +184,10 @@ fn prefer(name: &str) -> u8 {
 /// Symbols with a size of their own: aliases (same section and address)
 /// keep one entry.
 fn dedup_sized(mut syms: Vec<(String, u64, usize, u64)>) -> Vec<Symbol> {
+    syms.retain(|s| s.3 > 0);
     syms.sort_by_key(|s| (s.2, s.1, prefer(&s.0)));
     syms.dedup_by(|b, a| a.2 == b.2 && a.1 == b.1);
-    syms.into_iter().filter(|s| s.3 > 0).map(|(name, _, section, size)| Symbol { name, size, section }).collect()
+    syms.into_iter().map(|(name, _, section, size)| Symbol { name, size, section }).collect()
 }
 
 // ------------------------------------------------------------------- ELF

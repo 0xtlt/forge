@@ -24,9 +24,9 @@
 //!
 //! Darwin and Linux differ in two places: on ELF the address of an exported
 //! symbol is loaded from the GOT (it can be preempted in a shared object),
-//! and a thread-local is reached with the general-dynamic sequence (`lea
-//! rdi, sym@TLSGD` / `call __tls_get_addr`) instead of a Mach-O TLV
-//! descriptor.
+//! and a thread-local is reached with the ELF model [`TlsOptions`] picks
+//! (local exec, initial exec, or the general-dynamic `lea rdi, sym@TLSGD` /
+//! `call __tls_get_addr`) instead of a Mach-O TLV descriptor.
 //!
 //! Baseline: x86-64-v2 (SSSE3, SSE4.1/4.2, POPCNT) for the code the backend
 //! itself selects. Tests: `tests/encoding.rs` (bytes against the system
@@ -45,6 +45,7 @@
 ///   semantics, including second-operand NaNs/zeros and scalar upper lanes.
 /// * `__forge_x86_cvt{,t}{ps,pd}2dq(v128) -> v128`: packed float-to-i32
 ///   conversions with native rounding, invalid-input and upper-lane behavior.
+/// * `__forge_x86_cvt{,t}{ss,sd}2si{,64}(v128) -> i32|i64`: scalar float-to-int conversions.
 /// * `__forge_x86_{rcp,rsqrt}{ps,ss}(v128) -> v128`: native estimates;
 ///   scalar forms preserve the source vector's upper lanes.
 /// * `__forge_x86_cmp{ps,ss,pd,sd}_<predicate>(v128, v128) -> v128`:
@@ -53,16 +54,29 @@
 ///   shifts using the low 64 bits of the count (no arithmetic qword form).
 /// * `__forge_x86_prefetch(i64, i32, i32, i32) -> ()`: non-faulting cache
 ///   hint with LLVM's address, read/write intent, locality and cache type.
+/// * `__forge_x86_pclmulqdq_<imm>(v128, v128) -> v128`: carry-less multiply.
+/// * `__forge_x86_aes{enc,enclast,dec,declast}(v128, v128) -> v128`,
+///   `__forge_x86_aesimc(v128) -> v128`,
+///   `__forge_x86_aeskeygenassist_<imm>(v128) -> v128`: AES-NI instructions.
+/// * `__forge_x86_sha{1nexte,1msg1,1msg2,256msg1,256msg2}(v128, v128) -> v128`,
+///   `__forge_x86_sha1rnds4_<imm>(v128, v128) -> v128`,
+///   `__forge_x86_sha256rnds2(v128, v128, v128) -> v128`: SHA-NI instructions.
+/// * `__forge_x86_crc32_{8,16,32}(i32, i{8,16,32}) -> i32`,
+///   `__forge_x86_crc32_64(i64, i64) -> i64`: SSE4.2 CRC-32C accumulation.
 pub const X86_INTRINSIC_PREFIX: &str = "__forge_x86_";
 
+/// Calls to imports with this prefix are inline `asm!` blocks emitted in place ([`asm`]).
+pub const X86_ASM_PREFIX: &str = "__forge_x86_asm_";
+
 pub mod abi;
+pub mod asm;
 pub mod emit;
 pub mod encode;
 pub mod inst;
 pub mod lower;
 pub mod regs;
 
-use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, RegEnv, TargetIsa, Triple};
+use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, RegEnv, TargetIsa, TlsOptions, Triple};
 use forge_ir::{Function, ModuleDecls};
 
 /// The x86-64 ISA.
@@ -70,6 +84,7 @@ pub struct X64Isa {
     triple: Triple,
     env: RegEnv,
     darwin: bool,
+    tls: TlsOptions,
 }
 
 #[derive(Default)]
@@ -94,7 +109,17 @@ impl X64Isa {
                 env.callee_saved.insert(regs::xmm(r));
             }
         }
-        X64Isa { triple, env, darwin }
+        X64Isa { triple, env, darwin, tls: TlsOptions::default() }
+    }
+
+    /// What thread-local accesses may assume about the output (ELF only).
+    pub fn with_tls(mut self, tls: TlsOptions) -> Self {
+        self.tls = tls;
+        self
+    }
+
+    fn elf(&self) -> bool {
+        self.triple.format == forge_codegen::BinaryFormat::Elf
     }
 }
 
@@ -107,7 +132,7 @@ impl TargetIsa for X64Isa {
     }
     fn cache_features(&self) -> Option<u64> {
         // SIMD features are encoded in the input IR. The triple selects the ABI.
-        Some(0)
+        Some(if self.elf() { self.tls.cache_bits() } else { 0 })
     }
     fn compile_function(
         &self,
@@ -115,9 +140,6 @@ impl TargetIsa for X64Isa {
         func: &Function,
         ctx: &mut CodegenContext,
     ) -> Result<CompiledFunction, CodegenError> {
-        if func.values.iter().any(|v| v.ty == forge_ir::Type::F16) || func.sig.params.iter().chain(&func.sig.returns).any(|p| p.ty == forge_ir::Type::F16) {
-            return Err(CodegenError::Unsupported("scalar f16 lowering is not implemented on x86_64".into()));
-        }
         // Unwind edges in the form the lowering expects (already the case
         // for modules compiled through `forge::compile_module`).
         let split = forge_ir::unwind::needs_unwind_split(func).then(|| {
@@ -143,6 +165,7 @@ impl TargetIsa for X64Isa {
             s.lower.win64 = self.triple.format == forge_codegen::BinaryFormat::Coff;
             s.lower.msvc = self.triple.is_msvc();
             s.lower.canary_slot = canary_slot;
+            s.lower.tls = if self.elf() { Some(self.tls) } else { None };
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
             emit::finish(&mut s.lower, &mut s.emit, &self.env, func, self.darwin)
@@ -160,6 +183,11 @@ impl TargetIsa for X64Isa {
 /// Creates the x86-64 ISA for `triple`.
 pub fn isa(triple: Triple) -> Box<dyn TargetIsa> {
     Box::new(X64Isa::new(triple))
+}
+
+/// [`isa`] with the thread-local options of the output.
+pub fn isa_with_tls(triple: Triple, tls: TlsOptions) -> Box<dyn TargetIsa> {
+    Box::new(X64Isa::new(triple).with_tls(tls))
 }
 
 /// `FORGE_NO_TAIL_CALLS=1` keeps calls in tail position as `call` + `ret`.

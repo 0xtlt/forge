@@ -100,8 +100,10 @@ pub struct Options {
     pub no_capture: bool,
     /// `forge <these>` compiles the tests.
     pub cargo: Vec<String>,
-    /// What every test binary gets after `--exact <name> --nocapture`.
+    /// What libtest gets after `--exact <name> --nocapture`.
     pub harness: Vec<String>,
+    /// The arguments for a binary with its own harness.
+    pub whole_args: Vec<String>,
     pub toolchain: Option<String>,
     pub no_run: bool,
     pub doc: bool,
@@ -110,7 +112,7 @@ pub struct Options {
 
 /// The options of cargo (and forge) whose value is the next argument.
 const CARGO_VALUES: &[&str] = &[
-    "-p", "--package", "--exclude", "--bin", "--example", "--test", "--bench", "-F", "--features", "--profile", "--target", "--target-dir", "--manifest-path", "--color", "--config",
+    "-p", "--package", "--exclude", "--bin", "--example", "--test", "--bench", "-F", "--features", "--profile", "--target", "--target-dir", "-m", "--manifest-path", "--color", "--config",
     "-Z", "-C", "--lockfile-path", "--jobs", "--power", "--explain",
 ];
 
@@ -118,7 +120,7 @@ const CARGO_VALUES: &[&str] = &[
 const HARNESS_VALUES: &[&str] = &["--color", "--format", "--logfile", "-Z", "--shuffle-seed"];
 
 fn seconds(flag: &str, text: &str) -> Result<Duration, String> {
-    text.parse::<f64>().ok().filter(|s| s.is_finite() && *s >= 0.0).map(Duration::from_secs_f64).ok_or_else(|| format!("{flag}: `{text}` is not a number of seconds"))
+    text.parse::<f64>().ok().and_then(|s| Duration::try_from_secs_f64(s).ok()).ok_or_else(|| format!("{flag}: `{text}` is not a valid duration in seconds"))
 }
 
 fn number<T: std::str::FromStr>(flag: &str, text: &str) -> Result<T, String> {
@@ -143,6 +145,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         no_capture: false,
         cargo: Vec::new(),
         harness: Vec::new(),
+        whole_args: Vec::new(),
         toolchain: None,
         no_run: false,
         doc: false,
@@ -203,7 +206,15 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             }
         }
     }
-    // What `cargo test` passes to the harness.
+    // A custom harness defines its own flags and which ones take values.
+    // Keep everything after `--` in order before parsing it for libtest.
+    o.whole_args.clone_from(&o.filters);
+    match o.ignored {
+        Ignored::Skip => {}
+        Ignored::Only => o.whole_args.push("--ignored".into()),
+        Ignored::Include => o.whole_args.push("--include-ignored".into()),
+    }
+    o.whole_args.extend_from_slice(&args[i..]);
     while i < args.len() {
         let arg = args[i].as_str();
         i += 1;
@@ -253,7 +264,11 @@ pub fn wanted(args: &[String]) -> bool {
 pub struct Binary {
     /// `package`, `package::test`, `package::bin/name`: what the user reads.
     pub id: String,
+    /// The package manifest reported by cargo.
+    pub manifest: PathBuf,
     pub exe: PathBuf,
+    /// Cargo builds a procedural macro's own test harness for the host.
+    pub proc_macro: bool,
     /// Where cargo runs it: the package's directory.
     pub cwd: PathBuf,
     /// What cargo sets for it.
@@ -313,7 +328,8 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
         if binaries.iter().any(|b| b.exe == exe) {
             continue;
         }
-        let (package, version) = package_of(message["package_id"].as_str().unwrap_or(""));
+        let package_id = message["package_id"].as_str().unwrap_or("");
+        let (package, version) = package_of(package_id);
         let name = message["target"]["name"].as_str().unwrap_or("");
         let id = match message["target"]["kind"][0].as_str().unwrap_or("") {
             "test" => format!("{package}::{name}"),
@@ -322,8 +338,21 @@ pub fn parse_artifacts(stdout: &str) -> Vec<Binary> {
         };
         let manifest = Path::new(message["manifest_path"].as_str().unwrap_or(""));
         let cwd = manifest.parent().filter(|dir| dir.is_dir()).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        let env = vec![("CARGO_MANIFEST_DIR".into(), cwd.clone().into_os_string()), ("CARGO_PKG_NAME".into(), package.into()), ("CARGO_PKG_VERSION".into(), version.into())];
-        binaries.push(Binary { id, exe, cwd, env, runner: Vec::new() });
+        // `1.2.3-rc.1+build`: cargo also sets its parts.
+        let core = version.split('+').next().unwrap_or("");
+        let (numbers, pre) = core.split_once('-').unwrap_or((core, ""));
+        let mut parts = numbers.splitn(3, '.');
+        let env: Vec<(OsString, OsString)> = vec![
+            ("CARGO_MANIFEST_DIR".into(), cwd.clone().into_os_string()),
+            ("CARGO_PKG_NAME".into(), package.into()),
+            ("CARGO_PKG_VERSION_MAJOR".into(), parts.next().unwrap_or("").into()),
+            ("CARGO_PKG_VERSION_MINOR".into(), parts.next().unwrap_or("").into()),
+            ("CARGO_PKG_VERSION_PATCH".into(), parts.next().unwrap_or("").into()),
+            ("CARGO_PKG_VERSION_PRE".into(), pre.into()),
+            ("CARGO_PKG_VERSION".into(), version.into()),
+        ];
+        let proc_macro = message["target"]["kind"][0].as_str() == Some("proc-macro");
+        binaries.push(Binary { id, manifest: manifest.to_path_buf(), exe, proc_macro, cwd, env, runner: Vec::new() });
     }
     binaries.sort_by(|a, b| (&a.id, &a.exe).cmp(&(&b.id, &b.exe)));
     binaries
@@ -352,11 +381,20 @@ pub fn parse_linked_paths(stdout: &str) -> Vec<PathBuf> {
     paths
 }
 
-/// The triple `binary` was built for: one of `targets` (the `--target`s of
-/// the build) when its directory is in the binary's path
-/// (`target/<triple>/debug/deps`), `host` otherwise.
+/// Cargo puts the profile directory directly below the target triple.
 fn triple_of<'a>(binary: &Binary, targets: &'a [String], host: &'a str) -> &'a str {
-    targets.iter().find(|target| binary.exe.components().any(|c| c.as_os_str() == target.as_str())).map_or(host, String::as_str)
+    if binary.proc_macro || targets.is_empty() {
+        return host;
+    }
+    let Some(dir) = binary.exe.parent() else { return host };
+    let artifacts = if dir.ends_with("out") {
+        // <profile>/build/<package>/<hash>/out/<test>
+        dir.ancestors().nth(3).filter(|p| p.ends_with("build"))
+    } else {
+        Some(dir).filter(|p| p.ends_with("deps") || p.ends_with("examples"))
+    };
+    let triple = artifacts.and_then(Path::parent).and_then(Path::parent).and_then(Path::file_name);
+    targets.iter().find(|t| triple == Some(t.as_ref())).map_or(host, String::as_str)
 }
 
 /// Where the dynamic linker looks for libraries, as with cargo: what the
@@ -420,8 +458,8 @@ fn parse_list_summary(line: &str) -> Option<(usize, usize)> {
 }
 
 /// What `<binary> --list` prints, with `--format terse` or not: `name:
-/// test` lines (benchmarks, `name: benchmark`, are not tests), then, when
-/// not terse, how many there are.
+/// test` and `name: benchmark` lines, then, when not terse, how many there
+/// are. `cargo test` runs each benchmark once as a test, so both are kept.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Listed {
     pub tests: Vec<String>,
@@ -441,13 +479,14 @@ pub fn parse_list(output: &str) -> Option<Listed> {
             return None;
         } else if let Some(name) = line.strip_suffix(": test") {
             tests.push(name.to_string());
-        } else if line.ends_with(": benchmark") {
+        } else if let Some(name) = line.strip_suffix(": benchmark") {
+            tests.push(name.to_string());
             benchmarks += 1;
         } else {
             summary = Some(parse_list_summary(line)?);
         }
     }
-    if summary.is_some_and(|counts| counts != (tests.len(), benchmarks)) {
+    if summary.is_some_and(|counts| counts != (tests.len() - benchmarks, benchmarks)) {
         return None;
     }
     Some(Listed { tests, counted: summary.is_some() })
@@ -783,9 +822,11 @@ pub enum Event {
 
 fn test_command(binary: &Binary, case: &Case, opts: &Options) -> Command {
     let mut cmd = binary.command();
-    if !case.whole {
-        cmd.args(["--exact", &case.name, "--nocapture"]);
+    if case.whole {
+        cmd.args(&opts.whole_args);
+        return cmd;
     }
+    cmd.args(["--exact", &case.name, "--nocapture"]);
     if case.ignored {
         cmd.arg("--ignored");
     }
@@ -1127,7 +1168,28 @@ pub fn run(args: &[String]) -> i32 {
     let targets = toolchain.as_ref().map_or_else(|| parsed.targets.clone(), |tc| crate::front::build_targets(&parsed, tc));
     let host = toolchain.as_ref().map_or("", |tc| tc.host());
     let mut runners: HashMap<&str, Vec<String>> = HashMap::new();
+    // Cargo's `[env]`: like cargo, only what is not set already, unless forced.
+    let config_env: Vec<(OsString, OsString)> = match crate::front::config_env(&parsed, toolchain.as_ref()) {
+        Ok(vars) => vars.into_iter().filter(|(name, _, force)| *force || std::env::var_os(name).is_none()).map(|(name, value, _)| (name.into(), value.into())).collect(),
+        Err(e) => {
+            eprintln!("forge test --fast: cannot read cargo's [env], tests run without it: {e}");
+            Vec::new()
+        }
+    };
+    // `CARGO` and the package's metadata (`CARGO_PKG_AUTHORS`, ...), as cargo sets them.
+    let mut package_env = HashMap::new();
     for binary in &mut binaries {
+        // First: what cargo sets itself wins over the configuration.
+        binary.env.splice(0..0, config_env.iter().cloned());
+        if let Some(tc) = &toolchain {
+            binary.env.push(("CARGO".into(), tc.cargo_path().as_os_str().to_owned()));
+            // One metadata query covers every member of this binary's workspace.
+            if !package_env.contains_key(&binary.manifest) {
+                package_env.extend(crate::front::package_env(&parsed, tc, &binary.manifest));
+            }
+            let vars = package_env.entry(binary.manifest.clone()).or_default();
+            binary.env.extend(vars.iter().map(|(k, v)| (k.into(), v.into())));
+        }
         let triple = triple_of(binary, &targets, host);
         let (var, value) = library_path(binary, binary.target_dir().as_deref(), &linked, toolchain.as_ref().map(|tc| tc.sysroot()), triple);
         binary.env.push((var.into(), value));
@@ -1166,14 +1228,11 @@ pub fn run(args: &[String]) -> i32 {
                 }
             }
             // Its own harness (`harness = false`): one test, the binary.
+            // Like `cargo test`, it runs whatever the filters: it gets them
+            // as arguments and decides itself (see `test_command`).
             Discovery::CustomHarness(e) => {
                 eprintln!("forge test --fast: {} is run as one test, it does not list its own: {e}", binaries[index].id);
-                let name = WHOLE.to_string();
-                if selected(&name, false, &opts) {
-                    cases.push(Case { binary: index, name, ignored: false, whole: true });
-                } else {
-                    skipped.push((index, name));
-                }
+                cases.push(Case { binary: index, name: WHOLE.to_string(), ignored: false, whole: true });
             }
             Discovery::Failed(e) => {
                 if !child::interrupted() {
@@ -1292,6 +1351,10 @@ mod tests {
         assert_eq!(o.harness, ["--color", "never", "-Zunstable-options"]);
 
         // A value that looks like a test name is not one.
+        let o = options(&["test", "--fast", "-m", "../other project/Cargo.toml", "chosen_case"]);
+        assert_eq!(o.cargo, ["test", "-m", "../other project/Cargo.toml"]);
+        assert_eq!(o.filters, ["chosen_case"]);
+
         let o = options(&["t", "--fast", "--test", "it", "--package", "app", "-j8", "--list", "--no-capture", "--ignored", "--fail-fast", "--message-format", "json"]);
         assert_eq!(o.cargo, ["t", "--test", "it", "--package", "app"]);
         assert_eq!((o.jobs, o.list, o.no_capture, o.ignored, o.fail_fast), (Some(8), true, true, Ignored::Only, true));
@@ -1304,6 +1367,13 @@ mod tests {
         assert!(options(&["test", "--fast", "--doc"]).doc);
         for bad in [&["test", "--fast", "-j"][..], &["test", "--fast", "-j", "many"], &["test", "--fast", "-j", "0"], &["test", "--fast", "--timeout", "-1"], &["test", "--fast", "--retries", "x"]] {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn out_of_range_durations_are_command_line_errors() {
+        for flag in ["--timeout", "--slow"] {
+            assert!(parse(&args(&["test", "--fast", flag, "1e30"])).is_err());
         }
     }
 
@@ -1357,12 +1427,15 @@ mod tests {
         ]
         .join("\n");
         let binaries = parse_artifacts(&stdout);
+        assert!(binaries.iter().all(|b| b.proc_macro == b.exe.ends_with("derive-1")));
         let ids: Vec<(&str, &str)> = binaries.iter().map(|b| (b.id.as_str(), b.exe.file_name().unwrap().to_str().unwrap())).collect();
         assert_eq!(ids, [("app", "app-1"), ("app", "derive-1"), ("app::bench/speed", "speed-1"), ("app::bin/app", "app-2"), ("app::example/demo", "demo-1"), ("app::it", "it-1")]);
         let it = binaries.last().unwrap();
         assert_eq!(it.cwd, Path::new(&root));
         let env = |name: &str| it.env.iter().find(|(k, _)| k == name).map(|(_, v)| v.to_str().unwrap().to_string());
         assert_eq!((env("CARGO_PKG_NAME").as_deref(), env("CARGO_PKG_VERSION").as_deref(), env("CARGO_MANIFEST_DIR")), (Some("app"), Some("0.3.0"), Some(root.clone())));
+        let parts = ["CARGO_PKG_VERSION_MAJOR", "CARGO_PKG_VERSION_MINOR", "CARGO_PKG_VERSION_PATCH", "CARGO_PKG_VERSION_PRE"].map(|k| env(k).unwrap());
+        assert_eq!(parts, ["0", "3", "0", ""]);
         assert!(parse_artifacts("").is_empty());
     }
 
@@ -1370,11 +1443,13 @@ mod tests {
     fn lists_are_read() {
         let listed = |tests: &[&str], counted: bool| Some(Listed { tests: args(tests), counted });
         let terse = "tests::adds: test\ntests::with space: test\nbenches::fast: benchmark\nmod::test: test\n";
-        assert_eq!(parse_list(terse), listed(&["tests::adds", "tests::with space", "mod::test"], false));
-        assert_eq!(parse_list(&format!("{terse}\n3 tests, 1 benchmark\n")), listed(&["tests::adds", "tests::with space", "mod::test"], true));
+        // Benchmarks are run too: `cargo test` runs each once as a test.
+        assert_eq!(parse_list(terse), listed(&["tests::adds", "tests::with space", "benches::fast", "mod::test"], false));
+        assert_eq!(parse_list(&format!("{terse}\n3 tests, 1 benchmark\n")), listed(&["tests::adds", "tests::with space", "benches::fast", "mod::test"], true));
         assert_eq!(parse_list("a: test\r\n\r\n1 test, 0 benchmarks\r\n"), listed(&["a"], true));
         assert_eq!(parse_list("0 tests, 0 benchmarks\n"), listed(&[], true));
-        assert_eq!(parse_list("b: benchmark\n\n0 tests, 1 benchmark\n"), listed(&[], true));
+        assert_eq!(parse_list("b: benchmark\n\n0 tests, 1 benchmark\n"), listed(&["b"], true));
+        assert_eq!(parse_list("b: benchmark\n\n1 test, 0 benchmarks\n"), None);
         assert_eq!(parse_list(""), listed(&[], false));
         // Not a list: what a program that knows nothing of `--list` prints.
         for other in ["custom harness ran\n", "a: test\nall good\n", "a: test\n\n2 tests, 0 benchmarks\n", "a: test\n\n1 test, 0 benchmarks\nmore\n", "1 test\n", "one test, 0 benchmarks\n", "1 tests passed, 0 benchmarks\n"] {
@@ -1411,7 +1486,7 @@ mod tests {
     }
 
     fn binary_at(exe: &str) -> Binary {
-        Binary { id: "app".into(), exe: PathBuf::from(exe), cwd: PathBuf::from("."), env: Vec::new(), runner: Vec::new() }
+        Binary { id: "app".into(), manifest: PathBuf::new(), exe: PathBuf::from(exe), proc_macro: false, cwd: PathBuf::from("."), env: Vec::new(), runner: Vec::new() }
     }
 
     #[test]
@@ -1459,6 +1534,11 @@ mod tests {
         let targets = args(&["wasm32-wasip1", "x86_64-unknown-linux-musl"]);
         assert_eq!(triple_of(&binary_at("/t/wasm32-wasip1/debug/deps/app-1.wasm"), &targets, "host"), "wasm32-wasip1");
         assert_eq!(triple_of(&binary_at("/t/x86_64-unknown-linux-musl/release/deps/app-1"), &targets, "host"), "x86_64-unknown-linux-musl");
+        assert_eq!(triple_of(&binary_at("/wasm32-wasip1/t/x86_64-unknown-linux-musl/debug/deps/app-1"), &targets, "host"), "x86_64-unknown-linux-musl");
+        assert_eq!(triple_of(&binary_at("/t/x86_64-unknown-linux-musl/wasm32-wasip1/examples/app-1"), &targets, "host"), "x86_64-unknown-linux-musl");
+        assert_eq!(triple_of(&binary_at("/wasm32-wasip1/t/x86_64-unknown-linux-musl/debug/build/probe/abcd/out/probe-abcd"), &targets, "host"), "x86_64-unknown-linux-musl");
+        let proc_macro = Binary { proc_macro: true, ..binary_at("/t/wasm32-wasip1/debug/deps/macros-1") };
+        assert_eq!(triple_of(&proc_macro, &targets, "host"), "host");
         assert_eq!(triple_of(&binary_at("/t/debug/deps/app-1"), &targets, "host"), "host");
         assert_eq!(triple_of(&binary_at("/t/debug/deps/app-1"), &[], "host"), "host");
     }
@@ -1652,7 +1732,7 @@ mod tests {
     fn this_binary(helper: &str, marker: &Path) -> Binary {
         let exe = std::env::current_exe().unwrap();
         let env = vec![(OsString::from(HELPER), OsString::from(helper)), ("FORGE_RUNNER_MARKER".into(), marker.into())];
-        Binary { id: "forge-tool".into(), exe, cwd: std::env::current_dir().unwrap(), env, runner: Vec::new() }
+        Binary { id: "forge-tool".into(), manifest: PathBuf::new(), exe, proc_macro: false, cwd: std::env::current_dir().unwrap(), env, runner: Vec::new() }
     }
 
     fn case(name: &str) -> Case {
@@ -1847,6 +1927,9 @@ mod tests {
         let own = Binary { id: "app::custom".into(), ..binary_at("sh") };
         let cmd = test_command(&own, &whole, &options(&["test", "--fast"]));
         assert_eq!(cmd.get_args().count(), 0);
+        // It gets the filters and modes `cargo test` would give it.
+        let cmd = test_command(&own, &whole, &options(&["test", "--fast", "--filter", "parse", "--ignored", "--", "--case", "broken", "--skip", "slow", "--exact"]));
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["parse", "--ignored", "--case", "broken", "--skip", "slow", "--exact"]);
         let cmd = test_command(&own, &case("helper_fails"), &options(&["test", "--fast", "--", "--color", "never"]));
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--exact", "test_runner::tests::helper_fails", "--nocapture", "--ignored", "--color", "never"]);
     }

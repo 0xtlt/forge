@@ -25,13 +25,12 @@ impl Scope {
         // phases run so edit builds do not stall on disk I/O + LZ4 + bincode.
         for ext in ["early", "bodies", "codegen"] {
             let p = path.with_extension(ext);
-            if p.is_file() {
-                if let Ok(handle) = std::thread::Builder::new()
+            if p.is_file()
+                && let Ok(handle) = std::thread::Builder::new()
                     .name(format!("forge-cache-read-{ext}"))
                     .spawn(move || read_snapshot(&p))
-                {
-                    prefetched.insert(ext.to_string(), handle);
-                }
+            {
+                prefetched.insert(ext.to_string(), handle);
             }
         }
         Self {
@@ -320,7 +319,7 @@ impl FunctionCache {
         // The declaration and summary of every callee, including those an
         // indirect call may resolve to while being optimized.
         let mut common = blake3::Hasher::new();
-        common.update(b"forge-fn-cache-v2");
+        common.update(b"forge-fn-cache-v4");
         common.update(path.file_name()?.as_encoded_bytes());
         common.update(&hash_value(&context()));
         let mut common_buf = Vec::with_capacity(64 + d.home.len() * 4 + d.funcs.len() * 64);
@@ -378,10 +377,9 @@ impl FunctionCache {
                     ..
                 }
                 | InstData::TlsAddr { data: id } = d
+                    && scratch.seen.insert(*id)
                 {
-                    if scratch.seen.insert(*id) {
-                        scratch.work.push(*id);
-                    }
+                    scratch.work.push(*id);
                 }
             }
             while let Some(id) = scratch.work.pop() {

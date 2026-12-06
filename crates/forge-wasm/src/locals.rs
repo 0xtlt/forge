@@ -255,9 +255,10 @@ pub(crate) fn compact(
     }
     let renumber = |x: u32| renumber[color[x as usize] as usize];
 
-    // How many bytes each kept access shrinks by, to move the control
-    // instructions along ([`fold_ifs`]).
-    let mut shrink: Vec<(u32, u32)> = Vec::with_capacity(ops.len());
+    // How many bytes each kept access shrinks by (negative when renumbering
+    // moves a low local above 127), to move the control instructions along
+    // ([`fold_ifs`]).
+    let mut shrink: Vec<(u32, i32)> = Vec::with_capacity(ops.len());
     let mut out = Vec::with_capacity(code.len());
     let mut cursor = 0usize;
     let mut next_reloc = 0usize;
@@ -280,16 +281,16 @@ pub(crate) fn compact(
             // The `const 0` before it goes too (no relocation in it).
             let n = zero_len[k];
             out.truncate(out.len() - n as usize);
-            shrink.push((o.off - n, n + o.len()));
+            shrink.push((o.off - n, (n + o.len()) as i32));
             continue;
         }
         let opcode = match (a, o.kind) {
             (Action::Remove, _) => {
-                shrink.push((o.off, o.len()));
+                shrink.push((o.off, o.len() as i32));
                 continue;
             }
             (Action::Drop, _) => {
-                shrink.push((o.off, o.len() - 1));
+                shrink.push((o.off, (o.len() - 1) as i32));
                 out.push(op::DROP);
                 continue;
             }
@@ -300,28 +301,28 @@ pub(crate) fn compact(
         out.push(opcode);
         let new_idx = renumber(o.idx);
         uleb32(&mut out, new_idx);
-        shrink.push((o.off, o.len() - 1 - uleb_len(new_idx)));
+        shrink.push((o.off, o.len() as i32 - 1 - uleb_len(new_idx) as i32));
     }
     copy(&mut out, &mut cursor, code.len(), relocs);
 
     // The control instructions where they now are.
     let mut moved: Vec<CtlOp> = Vec::with_capacity(ctl.len());
-    let (mut k, mut gone) = (0usize, 0u32);
+    let (mut k, mut gone) = (0usize, 0i64);
     for c in ctl {
         while k < shrink.len() && shrink[k].0 < c.off {
-            gone += shrink[k].1;
+            gone += i64::from(shrink[k].1);
             k += 1;
         }
-        moved.push(CtlOp { off: c.off - gone, kind: c.kind });
+        moved.push(CtlOp { off: (i64::from(c.off) - gone) as u32, kind: c.kind });
     }
-    let (mut k, mut gone) = (0usize, 0u32);
+    let (mut k, mut gone) = (0usize, 0i64);
     let mut moved_cmps: Vec<u32> = Vec::with_capacity(cmps.len());
     for &c in cmps {
         while k < shrink.len() && shrink[k].0 < c {
-            gone += shrink[k].1;
+            gone += i64::from(shrink[k].1);
             k += 1;
         }
-        moved_cmps.push(c - gone);
+        moved_cmps.push((i64::from(c) - gone) as u32);
     }
     let (out, folded) = fold_ifs(out, relocs, &moved, &moved_cmps);
     Compacted { code: out, locals: new_locals, removed: removed + folded }

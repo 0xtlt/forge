@@ -90,6 +90,7 @@ pub(super) fn succs(mi: &MInst, jt: &[u32], out: &mut Vec<u32>) -> Option<()> {
         MInst::Jump { target } => out.push(target),
         MInst::Invoke { normal, pad, .. } => out.extend([normal, pad]),
         MInst::CondBr { taken, not_taken, .. } => out.extend([taken, not_taken]),
+        MInst::CmpBr3 { eq, lt, gt } => out.extend([eq, lt, gt]),
         MInst::JumpTable { start, len, .. } => out.extend_from_slice(&jt[start as usize..(start + len) as usize]),
         MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Trap { .. } => {}
         _ => return None,
@@ -333,9 +334,9 @@ pub(super) fn is_candidate_edge_block(lc: &LowerCtx, li: usize) -> bool {
     if !matches!(lc.insts[last], MInst::Jump { .. }) {
         return false;
     }
-    for i in mb.start as usize..last {
+    for inst in &lc.insts[mb.start as usize..last] {
         if !matches!(
-            lc.insts[i],
+            inst,
             MInst::Mov { .. }
                 | MInst::FMov { .. }
                 | MInst::VMov { .. }

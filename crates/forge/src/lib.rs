@@ -8,8 +8,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use forge_codegen as codegen;
-pub use forge_codegen::{CodegenError, CompiledFunction, TargetIsa, Triple};
+pub use forge_codegen::{CodegenError, CompiledFunction, TargetIsa, TlsModel, TlsOptions, Triple};
 pub use forge_ir as ir;
+pub use forge_object::neutralize_unlinked_elf_addrsig;
 pub use forge_opt::{InlinePolicy, OptLevel};
 
 #[derive(Clone, Debug)]
@@ -40,6 +41,11 @@ pub struct CompileOptions {
     pub private_statics: Vec<String>,
     /// How freely shared bodies are copied (see [`InlinePolicy`]).
     pub inline_policy: InlinePolicy,
+    /// ELF thread-local models the output allows (the default, general dynamic, is always valid).
+    pub tls: TlsOptions,
+    /// Static relocation model (`-Crelocation-model=static`): relocated
+    /// read-only data on ELF can live in `.rodata` instead of `.data.rel.ro`.
+    pub static_reloc: bool,
 }
 
 /// Allocator entry points that end in the C allocator the way Rust's
@@ -69,6 +75,8 @@ impl Default for CompileOptions {
             private_statics: Vec::new(),
             inline_policy: InlinePolicy::Default,
             system_alloc: None,
+            tls: TlsOptions::default(),
+            static_reloc: false,
         }
     }
 }
@@ -91,6 +99,11 @@ impl From<CodegenError> for Error {
 
 /// Looks up the instruction-set backend for `triple`.
 pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
+    lookup_isa_with_tls(triple, TlsOptions::default())
+}
+
+/// [`lookup_isa`] for an output whose thread-locals may use the models `tls` allows.
+pub fn lookup_isa_with_tls(triple: &str, tls: TlsOptions) -> Result<Box<dyn TargetIsa>, Error> {
     use codegen::{Arch, OperatingSystem as Os};
     let t = Triple::parse(triple).map_err(Error)?;
     // One arm per supported (architecture, OS) pair: a target without its
@@ -98,7 +111,7 @@ pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
     // another platform's conventions.
     match (t.arch, t.os) {
         (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(forge_aarch64::isa(t)),
-        (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa(t)),
+        (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa_with_tls(t, tls)),
         (Arch::Wasm32, Os::Unknown | Os::Wasi) => Ok(forge_wasm::isa(t)),
         (Arch::X86_64, Os::Windows) if matches!(triple, "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
@@ -181,7 +194,7 @@ pub fn compile_module_hooked(
     opts: &CompileOptions,
     after_inline: Option<&mut dyn FnMut(&ir::Module)>,
 ) -> Result<(Vec<u8>, CompileStats), Error> {
-    let isa = lookup_isa(&opts.triple)?;
+    let isa = lookup_isa_with_tls(&opts.triple, opts.tls)?;
     // `FORGE_TIME=1`: the wall time of each phase, to stderr.
     let time = std::env::var_os("FORGE_TIME").is_some_and(|v| !v.is_empty() && v != "0");
     let mut clock = std::time::Instant::now();
@@ -226,7 +239,11 @@ pub fn compile_module_hooked(
     let started = phase_start();
     let (funcs, mut stats) = compile_functions(&*isa, &module, opts.threads)?;
     lap("codegen");
-    let object_opts = forge_object::ObjectOptions { unwind_info: true, fold_identical: opts.opt_level != OptLevel::O0 };
+    let object_opts = forge_object::ObjectOptions {
+        unwind_info: true,
+        fold_identical: opts.opt_level != OptLevel::O0,
+        static_reloc: opts.static_reloc,
+    };
     let obj = forge_object::write_object(isa.triple(), &module.decls, &funcs, &object_opts)
         .map_err(|e| Error(e.to_string()))?;
     add_phase_time(&CODEGEN_NANOS, started);
@@ -280,6 +297,7 @@ pub fn compile_module_deferred_with_marker(
     }
     let mut marker = Err("deferred module was not written".to_owned());
     let started = phase_start();
+    module.decls.x86_64 = opts.triple.starts_with("x86_64-");
     forge_opt::optimize_module_early(&mut module, opts.opt_level, &mut |m| marker = after_inline(m));
     add_phase_time(&OPT_NANOS, started);
     stub_object(&*isa, &marker.map_err(Error)?)
@@ -312,7 +330,7 @@ pub fn stub_object(isa: &dyn TargetIsa, marker: &str) -> Result<Vec<u8>, Error> 
     stub.decls.ptr_32 = isa.pointer_bytes() == 4;
     let id = stub.decls.declare_data(marker, ir::Linkage::Export, ir::DataKind::ReadOnly);
     stub.decls.define_data(id, 1, vec![0], Vec::new());
-    let object_opts = forge_object::ObjectOptions { unwind_info: true, fold_identical: false };
+    let object_opts = forge_object::ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() };
     forge_object::write_object(isa.triple(), &stub.decls, &[], &object_opts).map_err(|e| Error(e.to_string()))
 }
 
@@ -409,7 +427,7 @@ pub fn optimize_module(module: &mut ir::Module, level: OptLevel) {
 
 /// Writes the object file for already compiled functions.
 pub fn codegen_object(isa: &dyn TargetIsa, module: &ir::Module, funcs: &[(ir::FuncId, CompiledFunction)]) -> Vec<u8> {
-    forge_object::write_object(isa.triple(), &module.decls, funcs, &forge_object::ObjectOptions { unwind_info: true, fold_identical: false })
+    forge_object::write_object(isa.triple(), &module.decls, funcs, &forge_object::ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() })
         .expect("object writing failed")
 }
 
@@ -558,6 +576,8 @@ block7:
                     system_alloc: None,
                     private_statics: Vec::new(),
                     inline_policy: Default::default(),
+                    tls: Default::default(),
+                    static_reloc: false,
                 };
                 let object = compile_module(module, &opts).unwrap_or_else(|e| panic!("{triple} {opt_level:?}: {e}"));
                 assert!(!object.is_empty());

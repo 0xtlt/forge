@@ -409,7 +409,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         return;
     }
     let decls = &m.decls;
-    let build = |&(id, f, decl): &(FuncId, &Function, &FuncDecl)| (id, Skeleton::build(f, decl, Some(decls)));
+    let build = |&(id, f, decl): &(FuncId, &Function, &FuncDecl)| (id, Skeleton::build(f, decl, decls, true));
     let threads = forge_ir::threads::limit().min(candidates.len() / 32).max(1);
     let skels: Vec<(FuncId, Skeleton)> = if threads > 1 {
         let slots: Vec<_> = (0..candidates.len()).map(|_| OnceLock::new()).collect();
@@ -743,7 +743,7 @@ fn skel_op(f: &Function, i: Inst, block_idx: &[u32], blank_calls: Option<&Module
             *table = SwitchRef::new(0);
         }
         InstData::Trap { .. } | InstData::LandingPad | InstData::VariadicStart | InstData::Fence { .. } => {}
-        _ => crate::inline::remap_fixed(&mut d, &|_| z),
+        _ => crate::inline::remap_fixed(&mut d, |_| z),
     }
     d
 }
@@ -772,22 +772,37 @@ struct Skeleton {
 }
 
 impl Skeleton {
-    fn build(f: &Function, decl: &FuncDecl, blank_calls: Option<&ModuleDecls>) -> Self {
+    fn build(f: &Function, decl: &FuncDecl, decls: &ModuleDecls, blank_calls: bool) -> Self {
         let nb = f.blocks.len();
         let mut block_idx = vec![u32::MAX; nb];
         for (idx, &b) in f.layout.iter().enumerate() {
             block_idx[b.index()] = idx as u32;
         }
-        // Lowering uses a literal length to expand small memory operations inline.
+        // Lowering uses a literal length to expand small memory operations inline,
+        // and x86-64 inline `asm!` `sym` operands require literal `symbol_addr`s.
         let mut fixed = BitSet::new(f.insts.len());
         for (_, i) in f.layout_insts() {
-            if let InstData::MemOp { args: [_, _, len], .. } = *f.inst(i)
-                && let ValueDef::Result(def, _) = f.value_def(f.resolve(len))
-                && matches!(f.inst(def), InstData::Iconst { .. })
-            {
-                fixed.insert(def.index());
+            match *f.inst(i) {
+                InstData::MemOp { args: [_, _, len], .. } => {
+                    if let ValueDef::Result(def, _) = f.value_def(f.resolve(len))
+                        && matches!(f.inst(def), InstData::Iconst { .. })
+                    {
+                        fixed.insert(def.index());
+                    }
+                }
+                InstData::Call { callee, args } if crate::util::is_inline_asm_call(decls, callee) => {
+                    for &a in f.list(args) {
+                        if let ValueDef::Result(def, _) = f.value_def(f.resolve(a))
+                            && matches!(f.inst(def), InstData::SymbolAddr { .. })
+                        {
+                            fixed.insert(def.index());
+                        }
+                    }
+                }
+                _ => {}
             }
         }
+        let blank_calls = blank_calls.then_some(decls);
         let is_const_inst = |i: Inst| !fixed.contains(i.index()) && variant_slot(*f.inst(i));
         let mut val_id = vec![u32::MAX; f.values.len()];
         let mut next_id = 0u32;
@@ -1081,7 +1096,8 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
     if candidates.len() < 2 {
         return (false, uses);
     }
-    let build = |&(id, f, decl): &(FuncId, &Function, &FuncDecl)| (id, Skeleton::build(f, decl, None));
+    let decls = &m.decls;
+    let build = |&(id, f, decl): &(FuncId, &Function, &FuncDecl)| (id, Skeleton::build(f, decl, decls, false));
     let threads = forge_ir::threads::limit().min(candidates.len() / 32).max(1);
     let skels: Vec<_> = if threads > 1 {
         let slots: Vec<_> = (0..candidates.len()).map(|_| OnceLock::new()).collect();
@@ -2001,6 +2017,51 @@ block0:
         };
         for x in [0, 1, 5] {
             assert_eq!(run(&m, x), run(&orig, x));
+        }
+    }
+
+    #[test]
+    fn inline_asm_symbol_operands_are_never_parameterized() {
+        let mut src = String::from(
+            "decl @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(ptr) -> i64 import nounwind\n",
+        );
+        for k in 0..3 {
+            src += &format!("data @sym{k} local rodata align 8 = \"\\0{k}\\00\\00\\00\\00\\00\\00\\00\"\n");
+            src += &format!("func @f{k}(i64) -> i64 local cold {{\nblock0(x: i64):\n");
+            src += "  v0 = iadd x, x\n";
+            for j in 1..10 {
+                src += &format!("  v{j} = iadd v{}, x\n", j - 1);
+            }
+            src += &format!(
+                "  s = symbol_addr @sym{k}\n  r = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(s)\n  out = iadd v9, r\n  return out\n}}\n"
+            );
+        }
+        src += "func @caller(i64) -> i64 export {\nblock0(x: i64):\n  a = call @f0(x)\n  b = call @f1(a)\n  c = call @f2(b)\n  return c\n}\n";
+        for (whole, size_level) in [(true, 0), (false, 1), (true, 2)] {
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            m.decls.whole_program = whole;
+            run_sized(&mut m, size_level);
+            forge_ir::verify::verify_module(&m).unwrap();
+            assert!(
+                !m.defined_funcs().any(|(id, _)| {
+                    let name = &m.decls.func(id).name;
+                    name.starts_with("forge.param.") || name.starts_with("forge.shared.")
+                }),
+                "size_level={size_level} whole={whole}\n{m}"
+            );
+            for (_, f) in m.defined_funcs() {
+                for (_, i) in f.layout_insts() {
+                    if let InstData::Call { callee, args } = *f.inst(i)
+                        && crate::util::is_inline_asm_call(&m.decls, callee)
+                    {
+                        let arg = f.resolve(f.list(args)[0]);
+                        assert!(
+                            matches!(f.value_inst_data(arg), Some(InstData::SymbolAddr { .. })),
+                            "inline asm sym arg became non-SymbolAddr: {m}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

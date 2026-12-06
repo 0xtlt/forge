@@ -435,7 +435,7 @@ fn plan_in(f: &Function, entry: Block, budget: Budget, win64: bool, addresses: &
                 // the caller's memory) no longer holds in a signature some
                 // of them left: but for a struct-return pointer, plain.
                 let purpose = if p.purpose == ArgPurpose::StructReturn { p.purpose } else { ArgPurpose::Normal };
-                kept.push(AbiParam { purpose, ..p.clone() });
+                kept.push(AbiParam { purpose, ..*p });
             }
         }
         if !fits(&kept) {
@@ -512,6 +512,7 @@ fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
         let mut new = Vec::with_capacity(old.len());
         for i in old {
             let mut subst: smallvec::SmallVec<[(Value, Value); 2]> = smallvec::SmallVec::new();
+            let mut prep: smallvec::SmallVec<[Inst; 4]> = smallvec::SmallVec::new();
             for a in g.inst_args(i) {
                 if subst.iter().any(|l| l.0 == a) {
                     continue;
@@ -521,7 +522,7 @@ fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
                 } else if p.remat.contains(&a) {
                     let d = *g.value_inst_data(a).unwrap();
                     let (ni, nv) = make1(&mut g, d, f.value_type(a));
-                    new.push(ni);
+                    prep.push(ni);
                     subst.push((a, nv));
                 } else if let Some(&nv) = direct.get(&a) {
                     subst.push((a, nv));
@@ -529,9 +530,17 @@ fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
                     let ptr_ty = g.ptr_ty();
                     let (ai, av) = make1(&mut g, InstData::StackAddr { slot, offset: 0 }, ptr_ty);
                     let (li, lv) = make1(&mut g, InstData::Load { ty: f.value_type(a), flags, addr: av, offset: 0 }, f.value_type(a));
-                    new.extend([ai, li]);
+                    prep.extend([ai, li]);
                     subst.push((a, lv));
                 }
+            }
+            if !prep.is_empty() {
+                let at = if matches!(g.inst(i), InstData::Invoke { .. }) {
+                    new.iter().rposition(|&prev| g.inst(prev).is_call()).unwrap_or(new.len())
+                } else {
+                    new.len()
+                };
+                new.splice(at..at, prep);
             }
             if !subst.is_empty() {
                 g.map_args(i, |a| subst.iter().find(|l| l.0 == a).map_or(a, |l| l.1));

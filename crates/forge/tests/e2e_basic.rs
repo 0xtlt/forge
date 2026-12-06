@@ -484,6 +484,7 @@ int main(void) { printf("%lld %lld\n", flags(0, 5), flags(7, 5)); return 0; }
 /// high half of the full product is not zero, which `cbnz` tests.
 #[test]
 fn a_branch_on_an_unsigned_multiplication_overflowing_tests_the_high_half() {
+    require_cc!();
     let ir = r#"
 func @mul24(i64) -> i64 export {
 block0(n: i64):
@@ -535,6 +536,7 @@ int main(void) {
 /// of the flag-setting instruction.
 #[test]
 fn an_overflow_checked_addition_of_a_small_constant_takes_an_immediate() {
+    require_cc!();
     let ir = r#"
 func @add7(i64) -> i64 export {
 block0(n: i64):

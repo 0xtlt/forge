@@ -328,6 +328,26 @@ fn audit_writes_valid_sboms() {
     assert_eq!(out.code, 2);
 }
 
+#[test]
+fn sboms_describe_the_root_version_when_a_dependency_has_its_name() {
+    let f = Fixture::new("sbom-root-version");
+    f.write("proj/Cargo.toml", "[package]\nname='app'\nversion.workspace=true\n\
+        [dependencies]\nold={package='app',path='old'}\n[workspace]\nexclude=['old']\n[workspace.package]\nversion='2.0.0'\n");
+    f.write("proj/src/lib.rs", "");
+    f.write("proj/old/Cargo.toml", "[package]\nname='app'\nversion='1.0.0'\n");
+    f.write("proj/old/src/lib.rs", "");
+    f.write("proj/Cargo.lock", "version=4\n[[package]]\nname='app'\nversion='1.0.0'\n\n[[package]]\nname='app'\nversion='2.0.0'\ndependencies=['app 1.0.0']\n");
+
+    let bom = json(&f.forge("proj", &["audit", "--sbom", "cyclonedx"], &[]));
+    assert_eq!(bom["metadata"]["component"]["version"], "2.0.0");
+    assert_eq!(bom["components"][0]["version"], "1.0.0");
+    let doc = json(&f.forge("proj", &["audit", "--sbom", "spdx"], &[]));
+    let root = doc["packages"].as_array().unwrap().iter().find(|p| p["versionInfo"] == "2.0.0").unwrap();
+    let described: Vec<_> = doc["relationships"].as_array().unwrap().iter()
+        .filter(|r| r["relationshipType"] == "DESCRIBES").map(|r| &r["relatedSpdxElement"]).collect();
+    assert_eq!(described, [&root["SPDXID"]]);
+}
+
 // ---------------------------------------------------------------- unused
 
 fn unused_fixture(name: &str) -> Fixture {
@@ -423,14 +443,46 @@ fn unused_finds_unused_dependencies() {
     // One package only: the workspace table is not judged.
     assert_eq!(j["workspace_unused"].as_array().unwrap().len(), 0);
 
-    let out = f.forge("ws", &["unused"], &[]);
+    let mut out = f.forge("ws", &["unused"], &[]);
     assert_eq!(out.code, 1);
+    // Manifest paths are printed with the platform's separator.
+    out.stdout = out.stdout.replace('\\', "/");
     assert!(out.stdout.contains("app crates/app/Cargo.toml"), "{}", out.stdout);
     assert!(out.stdout.contains("  anyhow           dependencies          crates/app/Cargo.toml:21"), "{}", out.stdout);
     assert!(out.stdout.contains("[workspace.dependencies]"), "{}", out.stdout);
     assert!(out.stdout.contains("never-inherited") && !out.stdout.contains("also-unused"), "{}", out.stdout);
     assert!(!out.stdout.contains("lib crates/lib"), "doc comments count: {}", out.stdout);
     assert!(out.stdout.contains("4 unused dependencies in 1 of 2 packages"), "{}", out.stdout);
+}
+
+#[test]
+fn unused_checks_dependencies_inherited_by_implicit_workspace_members() {
+    let f = Fixture::new("unused-path-members");
+    f.write("ws/Cargo.toml", "[workspace]\nmembers = [\"app\"]\nexclude = [\"vendor\"]\n[workspace.dependencies]\nhelper = { path = \"helper\" }\nserde = \"1\"\n");
+    f.write("ws/app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nhelper.workspace = true\n");
+    f.write("ws/app/src/lib.rs", "pub use helper::Item;\n");
+    f.write("ws/helper/Cargo.toml", "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n[dependencies]\nleaf = { path = \"../leaf\" }\nother = { path = \"../vendor/other\" }\n");
+    f.write("ws/helper/src/lib.rs", "pub use leaf::Item;\npub use other::Other;\n");
+    f.write("ws/leaf/Cargo.toml", "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n[dependencies]\nserde.workspace = true\n");
+    f.write("ws/leaf/src/lib.rs", "pub use serde::Serialize as Item;\n");
+    f.write("ws/vendor/other/Cargo.toml", "[package]\nname = \"other\"\nversion = \"0.1.0\"\n");
+    f.write("ws/vendor/other/src/lib.rs", "pub struct Other;\n");
+
+    let out = f.forge("ws", &["unused", "--workspace", "--json"], &[]);
+    let j = json(&out);
+    let mut names: Vec<_> = j["packages"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["app", "helper", "leaf"]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+
+    let root = f.0.join("ws");
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let helper = serde_json::to_string(&root.join("helper")).unwrap();
+    f.write("ws/Cargo.toml", &manifest.replace("\"vendor\"", &helper));
+    let out = f.forge("ws", &["unused", "--workspace", "--json"], &[]);
+    let j = json(&out);
+    assert_eq!(j["packages"].as_array().unwrap().len(), 1);
+    assert_eq!(j["packages"][0]["name"], "app");
 }
 
 #[test]
@@ -542,6 +594,37 @@ fn outdated_classifies_from_the_offline_caches() {
 }
 
 #[test]
+fn outdated_keeps_a_second_version_reached_transitively() {
+    let f = Fixture::new("outdated-two-versions");
+    f.write("proj/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nrand = \"0.9\"\nhelper = { path = \"helper\" }\n");
+    f.write("proj/Cargo.lock", r#"version = 4
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["helper", "rand 0.9.1"]
+[[package]]
+name = "helper"
+version = "0.1.0"
+dependencies = ["rand 0.8.4"]
+[[package]]
+name = "rand"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+[[package]]
+name = "rand"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#);
+    write_index(&f);
+    let out = f.forge("proj", &["outdated", "--offline", "--json"], &[]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let j = json(&out);
+    let versions: Vec<_> = j["dependencies"].as_array().unwrap().iter().map(|d| (d["project"].as_str(), d["kind"].as_str())).collect();
+    assert_eq!(versions, [(Some("0.9.1"), Some("normal")), (Some("0.8.4"), None)]);
+    assert_eq!(j["outdated_count"], 1);
+}
+
+#[test]
 fn outdated_fetches_the_sparse_index() {
     if Command::new("curl").arg("--version").output().is_err() {
         return;
@@ -555,11 +638,15 @@ fn outdated_fetches_the_sparse_index() {
     ] {
         f.write(&format!("index/{path}"), &index_lines(name, versions));
     }
-    let url = format!("file://{}", f.0.join("index").display());
+    // `file:///C:/...` on Windows, where the fixture is a canonical `\\?\C:\...`
+    // path: curl takes no verbatim prefix and the index URL refuses backslashes.
+    let index = f.0.join("index").display().to_string();
+    let index = index.strip_prefix(r"\\?\").unwrap_or(&index).replace('\\', "/");
+    let url = format!("file://{}{index}", if index.starts_with('/') { "" } else { "/" });
     let out = f.forge("proj", &["outdated", "--json"], &[("FORGE_INDEX_URL", &url)]);
     assert_eq!(out.code, 0, "{}", out.stderr);
     let j = json(&out);
-    assert_eq!(j["dependencies"][0]["latest"], "0.9.2");
+    assert_eq!(j["dependencies"][0]["latest"], "0.9.2", "{}{}", out.stdout, out.stderr);
     assert_eq!(j["outdated_count"], 1);
     // Cached for --offline.
     assert!(f.0.join("forge-home/index-cache/ra/nd/rand").is_file());

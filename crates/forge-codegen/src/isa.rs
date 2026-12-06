@@ -179,6 +179,10 @@ pub enum RelocKind {
     WasmGlobalIndexLeb,
     /// WebAssembly `R_WASM_TABLE_NUMBER_LEB` (5-byte padded ULEB128).
     WasmTableNumberLeb,
+    /// x86-64 ELF local-exec TLS: absolute thread-pointer offset (`lea r, [r + sym@TPOFF]`).
+    X86TpOff32,
+    /// x86-64 ELF initial-exec TLS: RIP-relative GOT entry of the offset (`add r, [rip + sym@GOTTPOFF]`).
+    X86GotTpOff32,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]

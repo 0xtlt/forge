@@ -26,6 +26,10 @@ use crate::{private_tmp, sha256, store};
 pub const DEFAULT_REPO: &str = "0xtlt/forge";
 /// The rolling pre-release tag.
 pub const NIGHTLY: &str = "nightly";
+/// The primary stable rustc toolchain Forge ships a prebuilt backend for.
+pub const STABLE_TOOLCHAIN: &str = STABLE_TOOLCHAINS[0];
+/// All stable rustc toolchains Forge ships prebuilt backends for (primary first).
+pub const STABLE_TOOLCHAINS: &[&str] = &["1.100.1", "1.99.1"];
 /// The hosts a release archive is built for.
 pub const RELEASE_TARGETS: &[&str] = &["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"];
 const SUMS: &str = "SHA256SUMS.txt";
@@ -62,7 +66,7 @@ impl BuildInfo {
         extra.push(format!("{} channel", self.channel));
         s += &format!(" ({})", extra.join(", "));
         if let Some(tc) = &self.toolchain {
-            s += &format!("\ntoolchain {tc}");
+            s += &format!("\ntoolchain {} (stable), {tc}", STABLE_TOOLCHAINS.join(", "));
         }
         s += &format!("\nhost {}", crate::wrapper::HOST_TARGET);
         s
@@ -99,7 +103,7 @@ const USAGE: &str = "usage: forge self-update [--version vX.Y.Z | --nightly] [--
     \x20 --nightly        the rolling nightly pre-release\n\
     \x20 --check          print the installed and available versions, change nothing\n\
     \x20 --force          reinstall even if it is the installed version\n\
-    environment: FORGE_HOME (default ~/.forge), FORGE_REPO (default 0xtlt/forge)";
+    environment: FORGE_HOME (default ~/.forge), FORGE_REPO (default 0xtlt/forge), FORGE_OFFLINE=1 (disable network)";
 
 /// A tag as typed (`0.1.0`, `v0.1.0`, `nightly`) as the request it names.
 pub fn normalize_tag(raw: &str) -> Result<Request, String> {
@@ -298,6 +302,9 @@ pub fn cmd(args: &[String]) -> i32 {
 }
 
 fn run(opts: &Options) -> Result<(), String> {
+    if crate::front::offline_mode() {
+        return Err("disabled because FORGE_OFFLINE is set (network access is blocked)".into());
+    }
     let repo = std::env::var("FORGE_REPO").ok().filter(|r| !r.is_empty()).unwrap_or_else(|| DEFAULT_REPO.into());
     if !valid_repo(&repo) {
         return Err(format!("FORGE_REPO must look like owner/repo, got {repo:?}"));
@@ -355,16 +362,40 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
     if !status.success() {
         return Err(format!("tar could not unpack {asset}"));
     }
+    regular_dir(&unpacked.join("bin"))?;
+    let unpacked_backend = regular_dir(&unpacked.join("backend"))?;
     let new_bin = regular_file(&unpacked.join("bin").join("forge"))?;
-    let new_backend = regular_file(&unpacked.join("backend").join(PLUGIN))?;
+    regular_file(&unpacked_backend.join(PLUGIN))?;
+    // Additional per-toolchain plugins packaged under `backend/<toolchain>/<PLUGIN>`.
+    let mut plugins = vec![Path::new("backend").join(PLUGIN)];
+    if let Ok(rd) = fs::read_dir(&unpacked_backend) {
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let Ok(md) = fs::symlink_metadata(&path) else { continue };
+            if !md.file_type().is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if !valid_toolchain(&name) {
+                return Err(format!("archive contains invalid backend directory {name:?}; nothing was changed"));
+            }
+            let candidate = path.join(PLUGIN);
+            if candidate.exists() {
+                regular_file(&candidate)?;
+                plugins.push(Path::new("backend").join(name).join(PLUGIN));
+            }
+        }
+    }
     // The new binary must at least start on this machine.
     let ok = Command::new(&new_bin).arg("--forge-version").output().is_ok_and(|o| o.status.success());
     if !ok {
         return Err(format!("the forge binary in {asset} does not run on this machine"));
     }
 
-    // The backend loads into the rustc it was built against: install that
-    // toolchain before touching the current install, so a failure leaves
+    // The primary backend loads into the rustc it was built against: install
+    // that toolchain before touching the current install, so a failure leaves
     // the old Forge in place.
     let manifest = unpacked.join("manifest.json");
     let toolchain = fs::read_to_string(&manifest).ok().and_then(|j| manifest_toolchain(&j));
@@ -373,8 +404,12 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
             return Err(format!("manifest.json names an invalid toolchain {tc:?}; nothing was changed"));
         }
         eprintln!("forge: installing the {tc} toolchain the backend needs (rustup)");
+        let mut rustup_args = vec!["toolchain", "install", tc, "--profile", "minimal", "--component", "llvm-tools"];
+        if tc.contains("nightly") {
+            rustup_args.extend(["--component", "rustc-dev", "--component", "rust-src"]);
+        }
         let ok = Command::new("rustup")
-            .args(["toolchain", "install", tc, "--profile", "minimal", "--component", "rustc-dev", "--component", "llvm-tools", "--component", "rust-src"])
+            .args(&rustup_args)
             .status()
             .is_ok_and(|s| s.success());
         if !ok {
@@ -382,29 +417,151 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
         }
     }
 
-    let bin_dir = home.join("bin");
-    let backend_dir = home.join("backend");
-    for dir in [&bin_dir, &backend_dir] {
-        store::create_private_dir_all(dir).map_err(|e| io(dir, e))?;
+    let mut files = plugins.clone();
+    files.push(PathBuf::from("bin/forge"));
+    let has_manifest = if manifest.is_file() {
+        regular_file(&manifest)?;
+        files.push(PathBuf::from("manifest.json"));
+        true
+    } else {
+        false
+    };
+    // Give setup a clean release layout. It can write markers for several
+    // toolchains before failing, so none of those writes may hit the live home.
+    let prepared = stage.path().canonicalize().map_err(|e| io(stage.path(), e))?;
+    for file in &files {
+        let staged = prepared.join(file);
+        let parent = staged.parent().expect("staged file has a parent");
+        store::create_private_dir_all(parent).map_err(|e| io(parent, e))?;
+        fs::rename(unpacked.join(file), &staged).map_err(|e| io(&staged, e))?;
     }
-    let installed_bin = bin_dir.join("forge");
-    let installed_backend = backend_dir.join(PLUGIN);
-    // Each rename replaces one file in one step: a build that runs now
-    // loads the old file or the new one, never half of one.
-    for (from, to) in [(&new_backend, &installed_backend), (&new_bin, &installed_bin)] {
-        fs::rename(from, to).map_err(|e| io(to, e))?;
+    let setup = Command::new(prepared.join("bin/forge"))
+        .env("FORGE_HOME", &prepared)
+        .env_remove("FORGE_BACKEND")
+        .arg("setup")
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .map_err(|e| format!("could not run the new forge setup: {e}"))?;
+    if !setup.status.success() {
+        eprint!("{}", String::from_utf8_lossy(&setup.stdout));
+        return Err(format!("the new forge setup failed ({}); the installed files were left in place", setup.status));
     }
-    if manifest.is_file() {
-        let _ = fs::rename(&manifest, home.join("manifest.json"));
+    for plugin in plugins {
+        let marker = crate::front::version_marker(&plugin);
+        let staged = prepared.join(&marker);
+        match fs::symlink_metadata(&staged) {
+            Ok(m) if m.is_file() => files.push(marker),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("forge: setup produced no toolchain marker for {}", plugin.display());
+            }
+            Ok(_) => return Err(format!("{} is not a regular file", staged.display())),
+            Err(e) => return Err(io(&staged, e)),
+        }
     }
-    drop(stage);
-
-    let status = Command::new(&installed_bin).arg("setup").arg("--backend").arg(&installed_backend).status().map_err(|e| format!("{}: {e}", installed_bin.display()))?;
-    if !status.success() {
-        return Err(format!("`{} setup` failed after the update", installed_bin.display()));
+    let mut swaps = Vec::with_capacity(files.len() + usize::from(!has_manifest));
+    for file in files {
+        let dest = home.join(&file);
+        if let Some(parent) = dest.parent().filter(|p| *p != home) {
+            store::create_private_dir_all(parent).map_err(|e| io(parent, e))?;
+            reject_symlink(parent)?;
+        }
+        swaps.push((Some(prepared.join(file)), dest));
     }
+    if !has_manifest {
+        // A release without a manifest must remove the previous release's copy.
+        swaps.push((None, home.join("manifest.json")));
+    }
+    replace_files_atomically(&home, &swaps)?;
     println!("forge {tag} installed in {}", home.display());
     Ok(())
+}
+
+fn regular_dir(p: &Path) -> Result<PathBuf, String> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_dir() => Ok(p.to_path_buf()),
+        Ok(_) => Err(format!("{} in the archive is not a directory", p.display())),
+        Err(_) => Err(format!("the archive has no {} directory", p.file_name().and_then(|n| n.to_str()).unwrap_or("?"))),
+    }
+}
+
+fn reject_symlink(p: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("refusing to install into symlinked directory {}", p.display()));
+    }
+    Ok(())
+}
+
+/// Back up every destination before the first rename, removing destinations
+/// that have no replacement. If any step fails, put the earlier files back
+/// and keep any backups that could not be restored.
+fn replace_files_atomically(home: &Path, swaps: &[(Option<PathBuf>, PathBuf)]) -> Result<(), String> {
+    let io = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    // Release hosts are Unix. Serialize the live swaps so rolling one update
+    // back cannot undo another update that just succeeded.
+    #[cfg(unix)]
+    let _lock = {
+        let dir = fs::File::open(home).map_err(|e| io(home, e))?;
+        dir.lock().map_err(|e| io(home, e))?;
+        dir
+    };
+    let backup_dir = private_tmp::PrivateDir::new_in(home, "update-backup").map_err(|e| io(home, e))?;
+    let mut backups = Vec::with_capacity(swaps.len());
+    for (idx, (_, to)) in swaps.iter().enumerate() {
+        let dst = backup_dir.path().join(format!("old-{idx}"));
+        let backup = match fs::symlink_metadata(to) {
+            Ok(md) if md.file_type().is_file() => {
+                fs::hard_link(to, &dst)
+                    .or_else(|_| fs::copy(to, &dst).map(|_| ()))
+                    .map_err(|e| io(&dst, e))?;
+                Some(dst)
+            }
+            Ok(md) if md.is_symlink() => {
+                fs::hard_link(to, &dst).map_err(|e| io(&dst, e))?;
+                Some(dst)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(io(to, e)),
+            Ok(_) => return Err(format!("{} is not an installed file", to.display())),
+        };
+        backups.push((to.as_path(), backup));
+    }
+    for (idx, (from, to)) in swaps.iter().enumerate() {
+        let result = match from {
+            Some(from) => fs::rename(from, to),
+            None => match fs::remove_file(to) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            },
+        };
+        if let Err(e) = result {
+            return Err(restore_files(io(to, e), &backups[..idx], backup_dir));
+        }
+    }
+    Ok(())
+}
+
+fn restore_files(mut error: String, completed: &[(&Path, Option<PathBuf>)], backups: private_tmp::PrivateDir) -> String {
+    let mut incomplete = false;
+    for (dest, backup) in completed.iter().rev() {
+        let result = match backup {
+            Some(b) => fs::rename(b, dest),
+            None => match fs::remove_file(dest) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            },
+        };
+        if let Err(e) = result {
+            incomplete = true;
+            error.push_str(&format!("\ncould not restore {}: {e}", dest.display()));
+            if let Some(b) = backup {
+                error.push_str(&format!(" (backup {})", b.display()));
+            }
+        }
+    }
+    if incomplete {
+        error.push_str(&format!("\nbackups kept in {}", backups.keep().display()));
+    }
+    error
 }
 
 fn regular_file(p: &Path) -> Result<PathBuf, String> {
@@ -534,7 +691,9 @@ mod tests {
         let info = BuildInfo::current();
         assert!(info.version.starts_with('v') || info.version == NIGHTLY);
         assert!(info.toolchain.is_some());
-        assert!(info.describe().starts_with("forge "));
+        let desc = info.describe();
+        assert!(desc.starts_with("forge "));
+        assert!(desc.contains("1.100.1") && desc.contains("1.99.1"), "{desc}");
         assert_eq!(manifest_sha(r#"{"version":"nightly","git_sha":"abc123"}"#).as_deref(), Some("abc123"));
     }
 
@@ -551,5 +710,89 @@ mod tests {
         assert!(up_to_date(&cur, &Request::Nightly, NIGHTLY, Some("abc")));
         assert!(!up_to_date(&cur, &Request::Nightly, NIGHTLY, Some("def")));
         assert!(!up_to_date(&cur, &Request::Nightly, NIGHTLY, None));
+    }
+
+    #[test]
+    fn a_failed_restore_preserves_the_backup_and_continues() {
+        let home = private_tmp::PrivateDir::new("update-restore").unwrap();
+        let backups = private_tmp::PrivateDir::new_in(home.path(), "backup").unwrap();
+        let saved = backups.path().join("old-1");
+        fs::write(&saved, "original").unwrap();
+        let blocked = home.path().join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("entry"), "").unwrap();
+        let new_file = home.path().join("new-file");
+        fs::write(&new_file, "").unwrap();
+        let error = restore_files("update failed".into(), &[(&new_file, None), (&blocked, Some(saved.clone()))], backups);
+        assert!(error.contains(saved.to_string_lossy().as_ref()), "{error}");
+        assert_eq!(fs::read_to_string(saved).unwrap(), "original");
+        assert!(!new_file.exists());
+    }
+
+    #[test]
+    fn atomic_swap_replaces_and_rolls_back_on_failure() {
+        let root = store::test_dir("self-update-atomic");
+        let stage = root.join("stage");
+        let dest = root.join("dest");
+        fs::create_dir_all(stage.join("new")).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        let existing = dest.join("existing");
+        let brand_new = dest.join("brand-new");
+        let blocked = dest.join("blocked");
+        fs::write(&existing, "old-existing").unwrap();
+        // A non-empty directory cannot be replaced by renaming a file over it.
+        fs::create_dir_all(&blocked).unwrap();
+        fs::write(blocked.join("keep"), "stay").unwrap();
+
+        let s1 = stage.join("new/1");
+        let s2 = stage.join("new/2");
+        let s3 = stage.join("new/3");
+        fs::write(&s1, "new-existing").unwrap();
+        fs::write(&s2, "new-file").unwrap();
+        fs::write(&s3, "wont-land").unwrap();
+
+        let manifest = dest.join("manifest.json");
+        fs::write(&manifest, "old-manifest").unwrap();
+        let err = replace_files_atomically(
+            &stage,
+            &[(Some(s1), existing.clone()), (Some(s2), brand_new.clone()), (None, manifest.clone()), (Some(s3), blocked.clone())],
+        );
+        assert!(err.is_err());
+        // Earlier swaps were rolled back: existing restored, newly created removed.
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "old-existing");
+        assert!(!brand_new.exists());
+        assert!(blocked.is_dir());
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), "old-manifest");
+
+        // The last source disappeared after preparation. Undo the replacement,
+        // the newly installed file, and the manifest removal.
+        fs::write(stage.join("new/1"), "new-existing").unwrap();
+        fs::write(stage.join("new/2"), "new-file").unwrap();
+        let err = replace_files_atomically(&stage, &[
+            (Some(stage.join("new/1")), existing.clone()),
+            (Some(stage.join("new/2")), brand_new.clone()),
+            (None, manifest.clone()),
+            (None, dest.join("already-absent")),
+            (Some(stage.join("new/missing")), dest.join("missing")),
+        ]);
+        assert!(err.is_err());
+        assert!(!err.unwrap_err().contains("could not restore"));
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "old-existing");
+        assert!(!brand_new.exists());
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), "old-manifest");
+
+        // Happy path: all files land cleanly and stale manifest is removed.
+        let ok1 = stage.join("new/ok1");
+        let ok2 = stage.join("new/ok2");
+        fs::write(&ok1, "v2-existing").unwrap();
+        fs::write(&ok2, "v2-brand-new").unwrap();
+        replace_files_atomically(&stage, &[(Some(ok1), existing.clone()), (Some(ok2), brand_new.clone()), (None, manifest.clone())]).unwrap();
+        assert!(!manifest.exists());
+        replace_files_atomically(&stage, &[(None, manifest)]).unwrap();
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "v2-existing");
+        assert_eq!(fs::read_to_string(&brand_new).unwrap(), "v2-brand-new");
+
+        let _ = fs::remove_dir_all(root);
     }
 }

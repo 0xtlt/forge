@@ -21,6 +21,9 @@
 //! access) is reported as a [`Trap`] with [`Trap::is_ub`] = true; differential
 //! tests must skip such runs because the optimizer may change their outcome.
 
+// `f16` values are computed as binary16, not decoded as something wider.
+#![feature(f16)]
+
 pub mod eval;
 pub mod progen;
 

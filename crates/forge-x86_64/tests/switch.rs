@@ -383,3 +383,112 @@ fn several_join_arguments() {
     let array: Vec<u8> = (1..=8).map(|i| (i * 13 % 101) as u8).collect();
     assert_eq!(g.code.windows(8).filter(|w| *w == &array[..]).count(), 1);
 }
+
+/// Counts `cmp r32/r64, imm8` instructions (`0x83 /7 imm8`) comparing against `imm`.
+fn count_cmp_imm8(code: &[u8], imm: u8) -> usize {
+    code.windows(3).filter(|w| w[0] == 0x83 && (w[1] & 0xf8) == 0xf8 && w[2] == imm).count()
+}
+
+/// Sparse ASCII `match c` (NoteCraft `markdown::inline` / `Literal::widths` shape),
+/// mixed ranges + singletons, 3-way sparse switches, 64-bit boundary pivots, and
+/// block-argument switches: zero duplicate pivot compares and exact runtime results.
+#[test]
+fn binary_tree_switches_have_no_duplicate_pivot_compares() {
+    let mut all = Runs::new();
+    let ascii_keys: [u64; 12] = (*b"!#&*<>[\\]_`~").map(u64::from);
+    let ascii_cases: Vec<(u64, usize)> = ascii_keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+
+    for bits in [8, 16, 32, 64] {
+        let f = check_dispatch(&mut all, bits, &ascii_cases, ascii_cases.len());
+        assert!(!has_bt(&f) && !has_jump_table(&f), "bits={bits}: {:02x?}", f.code);
+        for &k in &ascii_keys {
+            assert_eq!(
+                count_cmp_imm8(&f.code, k as u8),
+                1,
+                "bits={bits} key=0x{k:02x} compared != 1 time: {:02x?}",
+                f.code
+            );
+        }
+    }
+
+    // 3-way sparse singleton switch on i8, i32, i64.
+    let triple_keys: [u64; 3] = [10, 60, 120];
+    let triple_cases: Vec<(u64, usize)> = triple_keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+    for bits in [8, 32, 64] {
+        let f = check_dispatch(&mut all, bits, &triple_cases, 3);
+        assert!(!has_bt(&f) && !has_jump_table(&f), "triple bits={bits}: {:02x?}", f.code);
+        for &k in &triple_keys {
+            assert_eq!(count_cmp_imm8(&f.code, k as u8), 1, "triple bits={bits} key={k}: {:02x?}", f.code);
+        }
+    }
+
+    // Mixed multi-value ranges and singletons (tests Below, BelowEq, CmpBr3, and InRange).
+    let mut mixed = Vec::new();
+    for k in 0..=2 {
+        mixed.push((k, 0));
+    }
+    mixed.push((10, 1));
+    for k in 20..=25 {
+        mixed.push((k, 2));
+    }
+    mixed.push((40, 3));
+    for k in 60..=65 {
+        mixed.push((k, 4));
+    }
+    mixed.push((90, 5));
+    for k in 110..=115 {
+        mixed.push((k, 6));
+    }
+    mixed.push((127, 7));
+    for bits in [8, 16, 32, 64] {
+        let f = check_dispatch(&mut all, bits, &mixed, 8);
+        assert!(!has_bt(&f) && !has_jump_table(&f), "mixed bits={bits}: {:02x?}", f.code);
+        for k in [10u8, 40, 90, 127] {
+            assert_eq!(count_cmp_imm8(&f.code, k), 1, "mixed bits={bits} key={k}: {:02x?}", f.code);
+        }
+    }
+
+    // 64-bit boundary values including pivots outside signed imm32 (i64::MIN, i64::MAX, 1<<40).
+    let boundary_keys: [u64; 9] = [
+        0,
+        1,
+        0x7fff_ffff,
+        0x8000_0000,
+        1u64 << 40,
+        i64::MAX as u64,
+        i64::MIN as u64,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    let boundary_cases: Vec<(u64, usize)> = boundary_keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+    let f = check_dispatch(&mut all, 64, &boundary_cases, boundary_cases.len());
+    assert!(!has_bt(&f) && !has_jump_table(&f), "boundary: {:02x?}", f.code);
+
+    // Block-argument binary-tree switch (phi moves on pivot match, leaves, and default).
+    let mut ir = String::from("func @f(i8, i64) -> i64 export {\nblock0(x: i8, y: i64):\n");
+    for (i, _) in ascii_keys.iter().enumerate() {
+        writeln!(ir, " k{i} = iconst.i64 {}", (i + 1) * 17).unwrap();
+        writeln!(ir, " v{i} = bxor y, y").unwrap();
+        writeln!(ir, " a{i} = iadd v{i}, k{i}").unwrap();
+    }
+    writeln!(ir, " kd = iconst.i64 999").unwrap();
+    writeln!(ir, " vd = bxor y, y").unwrap();
+    writeln!(ir, " ad = iadd vd, kd").unwrap();
+    let list: Vec<_> = ascii_keys.iter().enumerate().map(|(i, &k)| format!("{k}: block1(a{i})")).collect();
+    writeln!(ir, " switch x, block1(ad) [{}]", list.join(", ")).unwrap();
+    writeln!(ir, "block1(res: i64):\n return res\n}}").unwrap();
+    let f_args = compile(&ir);
+    for &k in &ascii_keys {
+        assert_eq!(count_cmp_imm8(&f_args.code, k as u8), 1, "block-arg key=0x{k:02x}: {:02x?}", f_args.code);
+    }
+    let arg_runs = probes(8, ascii_keys.iter().copied())
+        .into_iter()
+        .map(|x| {
+            let want = ascii_keys.iter().position(|&k| k == x).map_or(999, |i| (i as u64 + 1) * 17);
+            (dirty(8, x), want)
+        })
+        .collect();
+    all.push((f_args, arg_runs));
+
+    run("binary_tree_pivots", &all);
+}

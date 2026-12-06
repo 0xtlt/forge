@@ -31,6 +31,24 @@ fn darwin_writes_macho() {
 }
 
 #[test]
+fn deferred_optimization_uses_target_architecture() {
+    let module = forge::ir::parse::parse_module(IR).unwrap();
+    let darwin = [("x86_64-apple-darwin", true), ("aarch64-apple-darwin", false)];
+    let windows = [("x86_64-pc-windows-msvc", true), ("x86_64-pc-windows-gnu", true)];
+    let windows_enabled = std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() == Ok("1");
+    let windows = windows.into_iter().filter(|_| windows_enabled);
+    for (triple, x86_64) in darwin.into_iter().chain(windows) {
+        let opts = forge::CompileOptions { triple: triple.to_owned(), opt_level: forge::OptLevel::O2, verify: true, ..Default::default() };
+        let mut check = |optimized: &forge::ir::Module| {
+            assert_eq!(optimized.decls.x86_64, x86_64, "{triple}");
+            let f = optimized.body(optimized.decls.func_by_name("f").unwrap()).unwrap();
+            assert!(f.pre_opt, "{triple}");
+        };
+        forge::compile_module_deferred(module.clone(), &opts, &mut check, "__forge_deferred_test").unwrap();
+    }
+}
+
+#[test]
 fn linux_writes_elf() {
     for t in ["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"] {
         let obj = compile(t).unwrap();
@@ -152,8 +170,8 @@ fn aarch64_relaxed_atomic_stores_keep_their_access_width() {
         let (funcs, _) = forge::compile_functions(&*isa, &m, 1).unwrap();
         // Eight 64-bit STR XZR instructions. A vector store to two atomic
         // locations does not guarantee a single-copy update to each word.
-        let stores = funcs[0].1.code.chunks_exact(4).filter(|w| {
-            u32::from_le_bytes((*w).try_into().unwrap()) & 0xffc0_001f == 0xf900_001f
+        let stores = funcs[0].1.code.as_chunks::<4>().0.iter().filter(|w| {
+            u32::from_le_bytes(**w) & 0xffc0_001f == 0xf900_001f
         }).count();
         assert_eq!(stores, 8, "{triple}");
     }

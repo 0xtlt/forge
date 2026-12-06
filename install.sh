@@ -125,6 +125,9 @@ The download is corrupt or has been tampered with. Nothing was installed."
     mkdir "$STAGE/unpacked"
     tar -xzf "$STAGE/$ASSET" -C "$STAGE/unpacked" || die "could not unpack $ASSET"
     PLUGIN="librustc_codegen_forge.$EXT"
+    for d in bin backend; do
+        [ -d "$STAGE/unpacked/$d" ] && [ ! -L "$STAGE/unpacked/$d" ] || die "$ASSET has an invalid $d directory"
+    done
     for f in bin/forge "backend/$PLUGIN"; do
         [ -f "$STAGE/unpacked/$f" ] && [ ! -L "$STAGE/unpacked/$f" ] || die "$ASSET has no $f"
     done
@@ -135,24 +138,55 @@ The download is corrupt or has been tampered with. Nothing was installed."
     # Each mv is a rename over the old file: a build that runs meanwhile loads
     # the old file or the new one, never half of one.
     mkdir -p "$FORGE_HOME/bin" "$FORGE_HOME/backend"
+    for extra in "$STAGE"/unpacked/backend/*/"$PLUGIN"; do
+        [ -e "$extra" ] || continue
+        extra_dir=$(dirname "$extra")
+        [ -d "$extra_dir" ] && [ ! -L "$extra_dir" ] || die "$ASSET has an invalid backend directory: $extra_dir"
+        [ -f "$extra" ] && [ ! -L "$extra" ] || die "$ASSET has an invalid backend file: $extra"
+        sub=$(basename "$extra_dir")
+        case "$sub" in
+            *[!A-Za-z0-9._+-]*|-*|.*) die "$ASSET has an invalid backend directory: $sub" ;;
+        esac
+        chmod 644 "$extra"
+        mkdir -p "$FORGE_HOME/backend/$sub"
+        [ ! -L "$FORGE_HOME/backend/$sub" ] || die "refusing to install into symlinked directory: $FORGE_HOME/backend/$sub"
+        mv -f "$extra" "$FORGE_HOME/backend/$sub/$PLUGIN"
+    done
     mv -f "$STAGE/unpacked/backend/$PLUGIN" "$FORGE_HOME/backend/$PLUGIN"
     mv -f "$STAGE/unpacked/bin/forge" "$FORGE_HOME/bin/forge"
-    mv -f "$STAGE/unpacked/manifest.json" "$FORGE_HOME/manifest.json" 2>/dev/null || true
+    # An archive without a manifest must not leave the previous release's.
+    if [ -f "$STAGE/unpacked/manifest.json" ]; then
+        mv -f "$STAGE/unpacked/manifest.json" "$FORGE_HOME/manifest.json"
+    else
+        rm -f "$FORGE_HOME/manifest.json"
+    fi
 
-    # The backend loads into the nightly rustc it was built against.
+    # Install the primary rustc toolchain the backend needs (stable 1.100.1 on
+    # multi-toolchain releases; other bundled toolchains such as 1.99.1 and
+    # nightly are picked up automatically when present).
     TOOLCHAIN=$(sed -n 's/.*"rustc_toolchain": *"\([^"]*\)".*/\1/p' "$FORGE_HOME/manifest.json" 2>/dev/null || true)
     if [ -n "$TOOLCHAIN" ]; then
         if command -v rustup >/dev/null 2>&1; then
             say "installing the $TOOLCHAIN toolchain the backend needs (rustup)"
-            rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustc-dev --component llvm-tools --component rust-src >&2 \
-                || say "warning: rustup could not install $TOOLCHAIN"
+            case "$TOOLCHAIN" in
+                *nightly*)
+                    rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustc-dev --component llvm-tools --component rust-src >&2 \
+                        || say "warning: rustup could not install $TOOLCHAIN"
+                    ;;
+                *)
+                    rustup toolchain install "$TOOLCHAIN" --profile minimal --component llvm-tools >&2 \
+                        || say "warning: rustup could not install $TOOLCHAIN"
+                    ;;
+            esac
         else
             say "warning: rustup not found; Forge needs the $TOOLCHAIN toolchain (https://rustup.rs)"
         fi
     fi
 
     umask 022
-    "$FORGE_HOME/bin/forge" setup --backend "$FORGE_HOME/backend/$PLUGIN" \
+    export FORGE_HOME
+    unset FORGE_BACKEND
+    "$FORGE_HOME/bin/forge" setup \
         || die "forge setup failed; run \`$FORGE_HOME/bin/forge doctor\` for details"
 
     say "Forge $TAG is installed."

@@ -2243,8 +2243,12 @@ impl<'a> LowerCx<'a> {
             _ => return Err(CodegenError::Unsupported(format!("switch on {ty}"))),
         };
         let same = |a: &BlockCall, b: &BlockCall| a.block == b.block && self.func.list(a.args) == self.func.list(b.args);
+        // Of equal keys the first case wins, as everywhere else: drop the
+        // later ones before anything else (the table would keep the last).
+        let mut seen = std::collections::HashSet::new();
+        let first = cases.iter().copied().filter(|&(key, _)| seen.insert(key));
         // Cases that go where the default goes are the default.
-        let mut sorted: Vec<_> = cases.iter().copied().filter(|&(key, ref bc)| key <= max_key && !same(bc, default)).collect();
+        let mut sorted: Vec<_> = first.filter(|&(key, ref bc)| key <= max_key && !same(bc, default)).collect();
         if sorted.is_empty() {
             return emit_branch(self, default);
         }
@@ -3536,14 +3540,14 @@ impl<'a> LowerCx<'a> {
         let scratch_base = self.call_scratch_offset;
 
         // Hidden sret pointer (if callee returns > 1 Wasm slot).
-        let sret_ptr_off = if wsig.sret.is_some() {
+        let sret_ptr_off = if let Some(sret) = &wsig.sret {
             let fp = fp.expect("sret call without shadow stack frame");
             self.emit_local_get(fp);
             if scratch_base != 0 {
                 self.emit_i32_const(scratch_base as i32);
                 self.emit_op(op::I32_ADD);
             }
-            wsig.sret.as_ref().unwrap().size
+            sret.size
         } else {
             0
         };

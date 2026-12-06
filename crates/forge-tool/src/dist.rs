@@ -218,6 +218,8 @@ fn exe_suffix(triple: &str) -> &'static str {
         ".exe"
     } else if is_wasm(triple) {
         ".wasm"
+    } else if triple.ends_with("-uefi") {
+        ".efi"
     } else {
         ""
     }
@@ -401,6 +403,8 @@ struct Project {
     name: String,
     version: String,
     manifest: PathBuf,
+    /// Cargo's package ID when building the manifest alone selects other members.
+    build_package: Option<String>,
     /// The package's directory.
     dir: PathBuf,
     workspace_root: PathBuf,
@@ -482,10 +486,14 @@ impl Project {
             Some(config) => config,
             None => parse_config(metadata.get("metadata").unwrap_or(&Value::Null))?.unwrap_or_default(),
         };
+        let workspace_root = metadata.get("workspace_root").and_then(Value::as_str).map_or_else(|| dir.clone(), PathBuf::from);
+        let id = text("id")?;
+        let build_package = (dir == workspace_root && !strs(metadata, "workspace_default_members").eq([id.as_str()])).then_some(id);
         Ok(Project {
             name: text("name")?,
             version: text("version")?,
-            workspace_root: metadata.get("workspace_root").and_then(Value::as_str).map_or_else(|| dir.clone(), PathBuf::from),
+            workspace_root,
+            build_package,
             bins: bins_of(package),
             gated_bins,
             cdylibs,
@@ -773,6 +781,9 @@ impl Plan {
                 build.extend(["--profile".into(), plan.profile.clone()]);
             }
             build.extend(["--target".into(), triple.clone(), "--manifest-path".into(), plan.manifest.display().to_string()]);
+            if let Some(id) = &project.build_package {
+                build.extend(["--package".into(), id.clone()]);
+            }
             build.extend(opts.bins.iter().flat_map(|bin| ["--bin".to_string(), bin.clone()]));
             build.push("--message-format=json-render-diagnostics".into());
             build.extend(extra.iter().cloned());
@@ -1145,13 +1156,8 @@ impl OutLock {
             file.lock().map_err(err)?;
             // The run that had the lock removed the file: this lock is on a
             // file nobody else will open. Again, on the one that is there.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let current = matches!((file.metadata(), fs::symlink_metadata(&path)), (Ok(ours), Ok(there)) if ours.dev() == there.dev() && ours.ino() == there.ino());
-                if !current {
-                    continue;
-                }
+            if !Self::still_named(&file, &path) {
+                continue;
             }
             return Ok(OutLock {
                 file,
@@ -1159,6 +1165,18 @@ impl OutLock {
                 path,
             });
         }
+    }
+
+    /// Is `file` the one at `path`? Only Unix removes the file on drop.
+    #[cfg(unix)]
+    fn still_named(file: &fs::File, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        matches!((file.metadata(), fs::symlink_metadata(path)), (Ok(ours), Ok(there)) if ours.dev() == there.dev() && ours.ino() == there.ino())
+    }
+
+    #[cfg(not(unix))]
+    fn still_named(_: &fs::File, _: &Path) -> bool {
+        true
     }
 }
 
@@ -1880,6 +1898,7 @@ mod tests {
         assert_eq!(Format::parse("tgz"), Some(Format::TarGz));
         assert!(parse_format("7z").unwrap_err().contains("unknown format `7z`"));
         assert_eq!([exe_suffix(MACOS_ARM64), exe_suffix(wrapper::WINDOWS_MSVC), exe_suffix(WASI)], ["", ".exe", ".wasm"]);
+        assert_eq!(exe_suffix("x86_64-unknown-uefi"), ".efi");
     }
 
     #[test]
@@ -2064,8 +2083,9 @@ mod tests {
         assert_eq!(json["targets"][0]["format"], "none");
         assert_eq!(json["targets"][0]["build"][0], "forge");
         assert_eq!(json["targets"][1]["artifacts"][0]["name"], "demo-9.9-x86_64-pc-windows-gnu.exe");
-        assert_eq!(json["targets"][1]["artifacts"][0]["path"], "/work/out/demo-9.9-x86_64-pc-windows-gnu.exe");
-        assert_eq!(json["checksums"], "/work/out/SHA256SUMS");
+        let out = |name: &str| asked.out_dir.join(name).display().to_string();
+        assert_eq!(json["targets"][1]["artifacts"][0]["path"], out("demo-9.9-x86_64-pc-windows-gnu.exe"));
+        assert_eq!(json["checksums"], out("SHA256SUMS"));
         let text = configured.text();
         assert!(text.contains("plan for demo 0.3.1 (profile release); nothing is compiled"), "{text}");
         assert!(text.contains("1. aarch64-apple-darwin (all-desktop): Forge backend"), "{text}");
@@ -2086,9 +2106,12 @@ mod tests {
         let pkg = dir.join("pkg");
         fs::create_dir_all(pkg.join("docs/deep")).unwrap();
         fs::write(dir.join("secret.txt"), "outside").unwrap();
-        for file in ["README.md", "CHANGELOG.md", "docs/GUIDE.md", "docs/README.md", "docs/deep/demo", "docs/Demo-Admin", "docs/back\\slash"] {
+        for file in ["README.md", "CHANGELOG.md", "docs/GUIDE.md", "docs/README.md", "docs/deep/demo", "docs/Demo-Admin"] {
             fs::write(pkg.join(file), file).unwrap();
         }
+        // Windows has no file whose name holds a backslash.
+        #[cfg(unix)]
+        fs::write(pkg.join("docs/back\\slash"), "x").unwrap();
         let mut project = project(&pkg);
         let mut with = |include: &[&str], opts: &[&str]| {
             project.config.include = strings(include);
@@ -2116,6 +2139,7 @@ mod tests {
         assert!(with(&["missing.md"], &[]).unwrap_err().contains("include `missing.md`: no such file in"));
         assert!(with(&["docs"], &[]).unwrap_err().contains("include `docs`: no such file in"));
         // A name with the separator of another system.
+        #[cfg(unix)]
         assert!(with(&["docs/back\\slash"], &[]).unwrap_err().contains("cannot be the name of a file in an archive"));
 
         #[cfg(unix)]
@@ -2580,7 +2604,9 @@ mod tests {
         // Another artifact leaves it alone.
         publish(&dir, &[Packed { name: "b.zip".into(), data: b"b".to_vec(), executable: false }], false).unwrap();
         assert_eq!(sidecar(), Some(format!("{}  a.tar.gz\n", sha256::hex_of(b"three"))));
-        assert_eq!(dir_names(&dir), ["SHA256SUMS", "a.tar.gz", "a.tar.gz.sha256", "b.zip"]);
+        // Windows keeps the (empty) lock file: see `OutLock`'s `Drop`.
+        let names: Vec<String> = dir_names(&dir).into_iter().filter(|n| cfg!(unix) || n != ".SHA256SUMS.lock").collect();
+        assert_eq!(names, ["SHA256SUMS", "a.tar.gz", "a.tar.gz.sha256", "b.zip"]);
         let _ = fs::remove_dir_all(&dir);
     }
 

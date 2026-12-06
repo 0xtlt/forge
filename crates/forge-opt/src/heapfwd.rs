@@ -11,11 +11,14 @@
 //! keyword). Rust allows removing a matched allocation and deallocation, so
 //! the copy can be dropped when:
 //! * the pointer (through `nonnull`, block parameters whose other inputs are
-//!   constants such as the dangling pointer of an empty copy, and constant
-//!   offsets) is only filled by that one `memcpy`, read by loads and
-//!   `memcmp`/`bcmp`, tested against null, and passed to `__rust_dealloc`;
+//!   non-zero constants such as the dangling pointer of an empty copy, and
+//!   constant offsets) is only filled by that one `memcpy`, read by loads and
+//!   `memcmp`/`bcmp`, tested against null (which folds to true because every
+//!   value in the set is non-null), and passed to `__rust_dealloc`;
 //! * on every path from the copy to a read, nothing writes memory that may
-//!   be `src` and nothing is called (so `src` is neither changed nor freed);
+//!   be `src`, nothing is called (so `src` is neither changed nor freed), and
+//!   no loop-carried block parameter in the set carries the copy across a
+//!   redefinition of `src`;
 //! * `src` is available where the allocation was.
 //!
 //! LLVM keeps the copy: it does not know that `src` stays unchanged across
@@ -184,13 +187,14 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
     let decls = cx.decls;
     let InstData::Call { args, .. } = *f.inst(ai) else { return false };
     let [size, _] = *f.list(args) else { return false };
-    if !f.block_insts(ab).contains(&ai) {
+    if f.num_results(ai) != 1 || !f.block_insts(ab).contains(&ai) || f.invoking_call(ab) == Some(ai) {
         return false;
     }
     let p = f.first_result(ai);
     let size = f.resolve(size);
     // The copy-pointer set: p, nonnull views of it, and block params whose
-    // incoming values are all in the set or constants.
+    // incoming values are all in the set or non-zero constants (e.g. a
+    // dangling pointer for an empty slice, never null / Option::None).
     let mut set: Vec<Value> = vec![p];
     let mut work: Vec<Value> = vec![p];
     let mut cand: Vec<(Block, usize, Value)> = Vec::new();
@@ -226,7 +230,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
         cand.retain(|&(b, k, pv)| {
             let ok = ix.incoming[b.index()].iter().all(|&(t, e)| {
                 let a = f.resolve(f.list(edge(f, t, e).args)[k]);
-                set.contains(&a) || iconst_of(f, a).is_some()
+                set.contains(&a) || iconst_of(f, a).is_some_and(|(_, c)| c != 0)
             });
             if ok {
                 set.push(pv);
@@ -244,6 +248,8 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
     let mut copy: Option<(Block, Inst, Value)> = None;
     let mut reads: Vec<(Block, Inst)> = Vec::new();
     let mut deallocs: Vec<(Block, Inst)> = Vec::new();
+    let mut nonnulls: Vec<(Block, Inst)> = Vec::new();
+    let mut brifs: Vec<(Block, Inst, Type)> = Vec::new();
     let mut seen_users: Vec<(Block, Inst)> = Vec::new();
     for v in &set {
         for u in ix.users(*v) {
@@ -255,28 +261,33 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
     for (b, i) in seen_users {
         {
             if i == ai {
-                continue;
+                return false;
             }
             let d = *f.inst(i);
             match d {
-                InstData::Unary { op: UnaryOp::NonNull, .. } => {}
+                InstData::Unary { op: UnaryOp::NonNull, .. } => nonnulls.push((b, i)),
                 InstData::MemOp { kind: MemOpKind::Copy, args: [dst, src, n] } if in_set(f, dst) && !in_set(f, src) && f.resolve(n) == size => {
                     if copy.is_some() {
                         return false;
                     }
                     copy = Some((b, i, f.resolve(src)));
                 }
-                InstData::Load { addr, .. } if in_set(f, addr) => reads.push((b, i)),
+                InstData::Load { addr, offset, flags, .. } if in_set(f, addr) => {
+                    if offset < 0 || flags.contains(MemFlags::VOLATILE) {
+                        return false;
+                    }
+                    reads.push((b, i));
+                }
                 InstData::Call { callee, args } if callee_is(decls, callee, "memcmp") || callee_is(decls, callee, "bcmp") => {
                     let a = f.list(args);
-                    if a.len() == 3 && in_set(f, a[2]) {
+                    if a.len() != 3 || in_set(f, a[2]) {
                         return false;
                     }
                     reads.push((b, i));
                 }
                 InstData::Call { callee, args } if callee_is(decls, callee, "__rust_dealloc") => {
                     let a = f.list(args);
-                    if !in_set(f, a[0]) || a[1..].iter().any(|&v| in_set(f, v)) {
+                    if a.len() != 3 || !in_set(f, a[0]) || a[1..].iter().any(|&v| in_set(f, v)) || f.invoking_call(b) == Some(i) {
                         return false;
                     }
                     deallocs.push((b, i));
@@ -290,6 +301,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
                     if bad {
                         return false;
                     }
+                    brifs.push((b, i, f.value_type(f.resolve(cond))));
                 }
                 InstData::Jump { .. } | InstData::Invoke { .. } => {
                     // Passing the pointer on: the param must be in the set.
@@ -380,6 +392,14 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
             return false;
         }
     }
+    // If `src` can be redefined between the copy and a read (`cb ->+ sb ->* rb`),
+    // `set` must not carry the copy across `sb` via a block param dominating `sb`.
+    if fwd[sb.index()]
+        && bwd[sb.index()]
+        && set.iter().any(|&v| matches!(f.value_def(v), ValueDef::Param(pb, _) if dt.dominates(pb, sb)))
+    {
+        return false;
+    }
     let is_read = |i: Inst| reads.iter().any(|&(_, r)| r == i);
     let bad = |f: &Function, i: Inst| -> bool {
         let d = f.inst(i);
@@ -400,7 +420,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
         // In the copy's block only what follows the copy counts; in a block
         // that was not re-entered, what follows the last read does not.
         let start = if b == cb && !fwd[b.index()] { ins.iter().position(|&x| x == ci).unwrap() + 1 } else { 0 };
-        let end = if fwd[b.index()] && cfg.succs(b).iter().any(|s| bwd[s.index()]) {
+        let end = if (fwd[b.index()] || b == cb) && cfg.succs(b).iter().any(|s| bwd[s.index()]) {
             ins.len()
         } else {
             ins.iter().rposition(|&x| is_read(x)).map_or(ins.len(), |k| k + 1)
@@ -417,12 +437,18 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
         let k = ins.iter().position(|&x| x == ai).unwrap();
         (k > 0)
             .then(|| ins[k - 1])
-            .filter(|&x| matches!(*f.inst(x), InstData::Call { callee, args } if f.list(args).is_empty() && callee_is(decls, callee, "__rust_no_alloc_shim_is_unstable_v2")))
+            .filter(|&x| {
+                f.invoking_call(ab) != Some(x)
+                    && matches!(*f.inst(x), InstData::Call { callee, args } if f.list(args).is_empty() && callee_is(decls, callee, "__rust_no_alloc_shim_is_unstable_v2"))
+            })
     };
     f.blocks[ab.index()].insts.retain(|&x| x != ai && Some(x) != shim);
     f.blocks[cb.index()].insts.retain(|&x| x != ci);
     for (db, di) in deallocs {
         f.blocks[db.index()].insts.retain(|&x| x != di);
+    }
+    for (nb, ni) in nonnulls {
+        f.blocks[nb.index()].insts.retain(|&x| x != ni);
     }
     // Operands may still name aliases of the set: resolve them first.
     crate::util::resolve_aliases(f);
@@ -435,7 +461,25 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
             f.for_each_arg(i, |v| hit |= set.contains(&f.resolve(v)));
             if hit {
                 f.map_args(i, |v| if set.contains(&v) { src } else { v });
+                if let InstData::Load { flags, .. } = f.inst_mut(i) {
+                    *flags = flags
+                        .without(MemFlags::ALIGNED)
+                        .without(MemFlags::READONLY)
+                        .without(MemFlags::SCOPED)
+                        .without(MemFlags::STACK);
+                }
             }
+        }
+    }
+    // Every member of `set` is non-null (the elided allocation succeeded, or a
+    // non-zero constant entered a block param). Fold null-test branches to 1
+    // rather than testing `src`, which may be null on an empty-copy edge.
+    for (bb, bi, ty) in brifs {
+        let (ci_one, one) = make_const(f, ty, 1).unwrap();
+        let pos = f.block_insts(bb).len() - 1;
+        f.blocks[bb.index()].insts.insert(pos, ci_one);
+        if let InstData::Brif { cond, .. } = f.inst_mut(bi) {
+            *cond = one;
         }
     }
     true

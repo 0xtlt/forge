@@ -470,10 +470,11 @@ pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
         return false;
     }
     for (i, s) in loads {
-        let Filled::By(g, _) = state[s as usize] else { continue };
+        let Filled::By(g, at) = state[s as usize] else { continue };
         if let InstData::Load { flags, .. } = &mut f.insts[i.index()] {
             flags.0 &= !MemFlags::STACK.0;
-            if cx.decls.datas[g.index()].align < f.slots[s as usize].align {
+            let align = f.slots[s as usize].align;
+            if cx.decls.datas[g.index()].align < align || !u64::from(at as u32).is_multiple_of(u64::from(align)) {
                 flags.0 &= !MemFlags::ALIGNED.0;
             }
         }
@@ -544,5 +545,37 @@ block0:
         let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
         forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
         assert!(!run(f, &cx));
+    }
+
+    #[test]
+    fn const_copy_strips_aligned_when_source_offset_is_unaligned() {
+        let check = |offset: i32, expect_aligned: bool| {
+            let src = format!(r#"
+data @ro local rodata align 8 = "0123456789abcdef"
+func @f() -> i64 export {{
+  ss0 = slot 8 align 8
+block0:
+  dst = stack_addr ss0
+  src = symbol_addr @ro+{offset}
+  n = iconst.i64 8
+  memcpy dst, src, n
+  v = load.i64 notrap aligned stack dst
+  return v
+}}
+"#);
+            let mut module = forge_ir::parse::parse_module(&src).unwrap();
+            let f = module.bodies[0].as_mut().unwrap();
+            let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
+            assert!(const_copies(f, &cx));
+            forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
+            let flags = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
+                InstData::Load { flags, .. } => Some(flags),
+                _ => None,
+            }).unwrap();
+            assert!(!flags.contains(MemFlags::STACK));
+            assert_eq!(flags.contains(MemFlags::ALIGNED), expect_aligned);
+        };
+        check(1, false);
+        check(8, true);
     }
 }

@@ -1,6 +1,7 @@
 // SIMD semantics: portable SIMD (simd_* intrinsics) and core::arch NEON
 // intrinsics as used by hashbrown/memchr. Output must match LLVM byte-for-byte.
-#![feature(portable_simd)]
+#![feature(portable_simd, repr_simd, core_intrinsics)]
+#![allow(internal_features)]
 use std::hint::black_box as bb;
 use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdFloat, SimdInt, SimdUint};
@@ -126,4 +127,46 @@ fn main() {
     let mut y: Vec<f32x4> = (0..16).map(|i| f32x4::splat(i as f32)).collect();
     saxpy(bb(1.5), &x, &mut y);
     show("saxpy", y.iter().fold(f32x4::splat(0.0), |a, b| a + *b));
+
+    #[repr(simd)]
+    #[derive(Copy, Clone)]
+    struct I8x24([i8; 24]);
+
+    #[repr(simd)]
+    #[derive(Copy, Clone)]
+    struct I8x256([i8; 256]);
+
+    let a24: I8x24 = unsafe { std::mem::transmute(bb([1i8; 32])) };
+    let b24: I8x24 = unsafe { std::mem::transmute(bb([2i8; 32])) };
+    let mut c24 = [0i8; 32];
+    for i in 0..24 {
+        if i % 2 == 1 || i == 22 { c24[i] = -1; }
+    }
+    let c24: I8x24 = unsafe { std::mem::transmute(bb(c24)) };
+    let mut slots24 = [[0xAAu8; 3]; 3];
+    slots24[1] = unsafe { std::intrinsics::simd::simd_bitmask(c24) };
+    let s24: I8x24 = unsafe { std::intrinsics::simd::simd_select_bitmask(bb([0x55u8, 0xaa, 0x0f]), a24, b24) };
+    let s24_lanes: (i8, i8, i8) = unsafe {
+        (
+            std::intrinsics::simd::simd_extract(s24, 0),
+            std::intrinsics::simd::simd_extract(s24, 20),
+            std::intrinsics::simd::simd_extract(s24, 23),
+        )
+    };
+    show("bitmask24", (slots24, s24_lanes));
+
+    let mut c256 = [0i8; 256];
+    for i in 0..256 {
+        if i % 3 == 0 { c256[i] = -1; }
+    }
+    let c256: I8x256 = unsafe { std::mem::transmute(bb(c256)) };
+    let bm256: [u8; 32] = unsafe { std::intrinsics::simd::simd_bitmask(c256) };
+    let mut m256 = [0u8; 32];
+    m256[0] = 0x01;
+    m256[10] = 0x04;
+    m256[31] = 0x80;
+    let a256: I8x256 = unsafe { std::mem::transmute(bb([7i8; 256])) };
+    let b256: I8x256 = unsafe { std::mem::transmute(bb([9i8; 256])) };
+    let s256: [i8; 256] = unsafe { std::mem::transmute(std::intrinsics::simd::simd_select_bitmask(bb(m256), a256, b256)) };
+    show("bitmask256", (bm256, s256[0], s256[82], s256[83], s256[255]));
 }

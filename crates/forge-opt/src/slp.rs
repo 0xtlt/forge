@@ -1431,10 +1431,8 @@ fn retype_float_params(f: &mut Function, loops: &[(Block, Block)]) -> bool {
                 } else if let Some((_, bits)) = iconst_of(f, a) {
                     let pb = f.layout.iter().copied().find(|&b| f.terminator(b) == Some(t)).unwrap();
                     let (ci, cv) = make_const(f, fty, bits).unwrap();
-                    let insts = &mut f.blocks[pb.index()].insts;
-                    let term = insts.pop().unwrap();
-                    insts.push(ci);
-                    insts.push(term);
+                    let at = f.end_insert_pos(pb);
+                    f.blocks[pb.index()].insts.insert(at, ci);
                     cv
                 } else {
                     let &InstData::Unary { arg, .. } = f.value_inst_data(a).unwrap() else { unreachable!() };
@@ -1746,10 +1744,14 @@ fn slp_loop(f: &mut Function, h: Block, b: Block) -> bool {
             }
             vals.push(v);
         }
-        let insts = &mut f.blocks[pb.index()].insts;
-        let term = insts.pop().unwrap();
-        insts.extend(new_insts);
-        insts.push(term);
+        let end = f.end_insert_pos(pb);
+        let tail = &f.blocks[pb.index()].insts[end..];
+        let after_call = f.invoking_call(pb).is_some()
+            && lp.bundles.iter().flatten().any(|&pi| {
+                matches!(f.values[f.resolve(init[pi]).index()].def, ValueDef::Result(x, _) if tail.contains(&x))
+            });
+        let at = if after_call { f.blocks[pb.index()].insts.len() - 1 } else { end };
+        f.blocks[pb.index()].insts.splice(at..at, new_insts);
         append_edge_args(f, t, e, &vals);
     }
     emit(f, b, Some(&lp), parts, &plan, &vparams);

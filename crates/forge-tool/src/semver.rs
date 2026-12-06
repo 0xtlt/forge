@@ -44,6 +44,13 @@ fn num(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
+/// The version before its `+build` metadata. The metadata is dropped, but it
+/// must be dot-separated non-empty alphanumeric identifiers, as Cargo requires.
+fn strip_build(s: &str) -> Option<&str> {
+    let Some((version, build)) = s.split_once('+') else { return Some(s) };
+    build.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then_some(version)
+}
+
 impl Version {
     #[cfg(test)]
     pub fn new(major: u64, minor: u64, patch: u64) -> Version {
@@ -52,8 +59,7 @@ impl Version {
 
     /// `1.2.3`, `1.2.3-rc.1`, `1.2.3+build` (build metadata is dropped).
     pub fn parse(s: &str) -> Option<Version> {
-        let s = s.trim();
-        let s = s.split_once('+').map_or(s, |(v, _)| v);
+        let s = strip_build(s.trim())?;
         let (core, pre) = match s.split_once('-') {
             Some((c, p)) => (c, parse_pre(p)?),
             None => (s, Vec::new()),
@@ -161,7 +167,7 @@ fn parse_comparator(s: &str) -> Option<Option<Comparator>> {
     if matches!(rest, "*" | "x" | "X") {
         return (op.is_none()).then_some(None);
     }
-    let rest = rest.split_once('+').map_or(rest, |(v, _)| v);
+    let rest = strip_build(rest)?;
     let (core, pre) = match rest.split_once('-') {
         Some((c, p)) => (c, parse_pre(p)?),
         None => (rest, Vec::new()),
@@ -196,9 +202,8 @@ fn parse_comparator(s: &str) -> Option<Option<Comparator>> {
     }
     let op = match (op, wildcard) {
         (None, true) | (Some(Op::Exact), true) => Op::Wildcard,
-        (Some(_), true) => return None,
         (None, false) => Op::Caret,
-        (Some(op), false) => op,
+        (Some(op), _) => op,
     };
     Some(Some(Comparator { op, major, minor, patch, pre }))
 }
@@ -422,6 +427,12 @@ mod tests {
         assert_eq!(v("1.2.3-0").to_string(), "1.2.3-0");
         assert_eq!(v("1.2.3-0a").to_string(), "1.2.3-0a");
         assert!(VersionReq::parse(">= 01.2").is_none());
+        // Build metadata is dropped, but an empty or malformed one is refused, as Cargo does.
+        assert_eq!(v("1.2.3+build-5.x"), Version::new(1, 2, 3));
+        for bad in ["1.2.3+", "1.2.3+a..b", "1.2.3+a.", "1.2.3+a+b", "1.2.3+é", "1.2.3-"] {
+            assert!(Version::parse(bad).is_none(), "{bad}");
+        }
+        assert!(VersionReq::parse(">= 1.2.3+").is_none());
         let mut list: Vec<Version> = ["1.0.0", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "0.9.9"]
             .iter()
             .map(|s| v(s))
@@ -472,6 +483,37 @@ mod tests {
     }
 
     #[test]
+    fn explicit_comparators_accept_wildcards() {
+        assert!(m("~1.*", "1.9.0"));
+        assert!(!m("~1.*", "2.0.0"));
+        assert!(m("^1.*", "1.9.0"));
+        assert!(!m("^1.*", "2.0.0"));
+        assert!(m(">1.*", "2.0.0"));
+        assert!(!m(">1.*", "1.9.9"));
+        assert!(m(">= 1.x", "1.0.0"));
+        assert!(!m(">= 1.x", "0.9.9"));
+        assert!(m("<1.*", "0.9.9"));
+        assert!(!m("<1.*", "1.0.0"));
+        assert!(m("<=1.*", "1.9.9"));
+        assert!(!m("<=1.*", "2.0.0"));
+        assert!(m("~1.2.*", "1.2.9"));
+        assert!(!m("~1.2.*", "1.3.0"));
+        assert!(m(">1.2.*", "1.3.0"));
+        assert!(!m(">1.2.*", "1.2.9"));
+        assert!(m(">= 1.2.x", "1.2.0"));
+        assert!(!m(">= 1.2.x", "1.1.9"));
+        assert!(m("<1.2.*", "1.1.9"));
+        assert!(!m("<1.2.*", "1.2.0"));
+        assert!(m("<=1.2.*", "1.2.9"));
+        assert!(!m("<=1.2.*", "1.3.0"));
+        // Wildcards do not opt in to pre-releases, just like partial comparators.
+        assert!(!m(">=1.x", "1.0.0-alpha"));
+        for bad in ["~1.*.3", ">=1.2.x.4"] {
+            assert!(VersionReq::parse(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
     fn compound_and_alternative_ranges() {
         assert!(m(">= 1.2.3, < 1.3", "1.2.5"));
         assert!(!m(">= 1.2.3, < 1.3", "1.3.0"));
@@ -480,7 +522,6 @@ mod tests {
         assert!(m("^0.8.1 || >= 0.9.2", "0.8.4"));
         assert!(m("^0.8.1 || >= 0.9.2", "1.0.0"));
         assert!(!m("^0.8.1 || >= 0.9.2", "0.9.0"));
-        assert!(VersionReq::parse(">= 1.2.x").is_none());
         assert!(VersionReq::parse("bogus").is_none());
         assert!(VersionReq::parse("1.2.3.4").is_none());
     }
