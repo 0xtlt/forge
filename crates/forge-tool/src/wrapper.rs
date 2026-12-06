@@ -1133,6 +1133,14 @@ fn external_archive_dir(dir: &Path) -> Option<String> {
     Some(h.hex())
 }
 
+fn hash_search_dir(dir: &Path, paths: &Paths, memo: Option<&Path>) -> Option<String> {
+    if dir.starts_with(&paths.target_dir) {
+        memoized_tree_hash(dir, memo)
+    } else {
+        external_archive_dir(dir)
+    }
+}
+
 fn build_script_directives(text: &str) -> String {
     let mut directives = String::new();
     for line in text.lines() {
@@ -1156,18 +1164,18 @@ fn mentioned_files<'a>(value: &'a str, cwd: &'a Path) -> impl Iterator<Item = Pa
     value
         .split([',', '='])
         .flat_map(|piece| piece.split_whitespace().chain(piece.contains(char::is_whitespace).then_some(piece)))
-        .flat_map(|piece| [Some(piece), piece.strip_prefix("-T"), piece.strip_prefix("-L")])
+        .flat_map(|piece| [Some(piece), piece.strip_prefix("-T")])
         .flatten()
-        .filter(|piece| piece.contains(['/', '.']) && !piece.starts_with('-'))
+        .filter(|piece| piece.contains(['/', '\\', '.']) && !piece.starts_with('-'))
         .map(move |p| cwd.join(p))
         .filter(|p| p.is_file())
 }
 
-fn msvc_definition_file(arg: &str) -> Option<&str> {
-    fn unquote(arg: &str) -> &str {
-        arg.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(arg)
-    }
+fn unquote(arg: &str) -> &str {
+    arg.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(arg)
+}
 
+fn msvc_definition_file(arg: &str) -> Option<&str> {
     let arg = unquote(arg);
     let prefix = arg.get(..5)?;
     (prefix.eq_ignore_ascii_case("/def:") || prefix.eq_ignore_ascii_case("-def:"))
@@ -1336,6 +1344,18 @@ pub fn level1_key(
         h.field("explicit-linker");
     }
     h.field(paths.norm_workspace(cwd).as_bytes());
+    let memo = ctx.session.as_deref().map(memo_dir);
+    #[derive(Clone, Copy)]
+    enum LinkerNext {
+        SearchDir,
+        SkipDyld,
+    }
+    let is_dyld_token = |s: &str| {
+        ["@rpath", "@loader_path", "@executable_path"]
+            .iter()
+            .any(|p| s.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+    };
+    let mut linker_next = None;
     h.field("args");
     for (flag, value) in &inv.hashed {
         h.field(flag);
@@ -1344,13 +1364,57 @@ pub fn level1_key(
         // A linker script, an object file or a PGO profile named by a flag
         // is an input that no dep-info lists.
         if matches!(*flag, "-C" | "--codegen" | "-Z") {
-            let mut hash_argument = |arg, linker| {
+            let mut hash_argument = |arg: &str, linker: bool| {
                 if linker && let Some(def) = msvc_definition_file(arg) {
+                    linker_next = None;
                     hash_inputs(&mut h, file_sha(&Path::new(cwd).join(def)));
-                } else {
-                    for file in mentioned_files(arg, Path::new(cwd)) {
-                        hash_inputs(&mut h, file_sha(&file));
+                    return;
+                }
+                for file in mentioned_files(arg, Path::new(cwd)) {
+                    hash_inputs(&mut h, file_sha(&file));
+                }
+                if !linker {
+                    return;
+                }
+                let mut handle_token = |piece: &str| {
+                    match linker_next.take() {
+                        Some(LinkerNext::SearchDir) => {
+                            let dir = unquote(piece);
+                            if !dir.is_empty() {
+                                hash_inputs(&mut h, hash_search_dir(&Path::new(cwd).join(dir), paths, memo.as_deref()));
+                            }
+                            return;
+                        }
+                        Some(LinkerNext::SkipDyld) => return,
+                        None => {}
                     }
+                    if piece == "-L" {
+                        linker_next = Some(LinkerNext::SearchDir);
+                    } else if let Some(dir) = piece.strip_prefix("-L") {
+                        let dir = unquote(dir);
+                        if !dir.is_empty() {
+                            hash_inputs(&mut h, hash_search_dir(&Path::new(cwd).join(dir), paths, memo.as_deref()));
+                        }
+                    } else if matches!(piece, "-rpath" | "-install_name" | "-id") {
+                        linker_next = Some(LinkerNext::SkipDyld);
+                    } else if let Some(rsp) = piece.strip_prefix('@')
+                        && !is_dyld_token(piece)
+                    {
+                        let rsp = unquote(rsp);
+                        if !rsp.is_empty() {
+                            if let Some(sha) = file_sha(&Path::new(cwd).join(rsp)) {
+                                h.field(sha);
+                            }
+                            hash_inputs(&mut h, None);
+                        }
+                    }
+                };
+                if let Some(wl) = arg.strip_prefix("-Wl,") {
+                    for piece in wl.split(',') {
+                        handle_token(piece);
+                    }
+                } else {
+                    handle_token(arg);
                 }
             };
             let (option, arg) = value.split_once('=').unwrap_or((value, ""));
@@ -1383,18 +1447,12 @@ pub fn level1_key(
             None => h.field("-"),
         }
     }
-    let memo = ctx.session.as_deref().map(memo_dir);
     h.field("search");
     for (kind, path) in &inv.search_dirs {
         h.field(kind);
         h.field(paths.norm(path).as_bytes());
         let dir = Path::new(cwd).join(path);
-        let digest = if dir.starts_with(&paths.target_dir) {
-            memoized_tree_hash(&dir, memo.as_deref())
-        } else {
-            external_archive_dir(&dir)
-        };
-        hash_inputs(&mut h, digest);
+        hash_inputs(&mut h, hash_search_dir(&dir, paths, memo.as_deref()));
     }
     h.field("env");
     for (k, v) in env {
@@ -4580,6 +4638,17 @@ mod tests {
         file.set_modified(mtime).unwrap();
         assert_ne!(key(), original);
         drop(file);
+        #[cfg(windows)]
+        {
+            let noext = dir.join("noext");
+            fs::write(&noext, b"first").unwrap();
+            let cmd = format!("{} -C link-arg=objects\\noext", f.cmdline());
+            let inv = parse_invocation(&cmd).unwrap();
+            let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true).0;
+            let before = key();
+            fs::write(&noext, b"second").unwrap();
+            assert_ne!(key(), before);
+        }
     }
 
     #[test]
@@ -4675,6 +4744,92 @@ mod tests {
         assert_ne!(key().0, first);
         fs::write(&archive, b"!<thin>\n").unwrap();
         assert!(key().2.is_some());
+    }
+
+    #[test]
+    fn linker_search_dirs_track_external_archives_and_reject_thin_or_plain_files() {
+        let f = Fixture::new("linker-search-dirs");
+        let dir = f.dir.join("ext-libs");
+        fs::create_dir(&dir).unwrap();
+        let archive = dir.join("libext.a");
+        let base: Vec<String> = args(&f.cmdline());
+        let d = dir.display().to_string();
+        let forms: Vec<Vec<String>> = vec![
+            vec!["-C".into(), format!("link-arg=-L{d}")],
+            vec!["-C".into(), format!("link-arg=-Wl,-L,{d}")],
+            vec!["-C".into(), format!("link-arg=-Wl,-L{d}")],
+            vec!["-C".into(), format!("link-args=-L {d}")],
+            vec!["-C".into(), "link-arg=-L".into(), "-C".into(), format!("link-arg={d}")],
+            vec!["-Z".into(), format!("pre-link-arg=-L{d}")],
+        ];
+        for extra in forms {
+            let argv: Vec<String> = base.iter().cloned().chain(extra.clone()).collect();
+            let inv = Invocation::parse(argv.iter().map(String::as_str)).unwrap();
+            let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true);
+            fs::write(&archive, b"!<arch>\nfirst").unwrap();
+            let (first, _, reason) = key();
+            assert_eq!(reason, None, "{extra:?}");
+            fs::write(&archive, b"!<arch>\nsecond").unwrap();
+            assert_ne!(key().0, first, "{extra:?}");
+            fs::write(&archive, b"!<thin>\n").unwrap();
+            assert_eq!(key().2, Some("untracked build input"), "{extra:?}");
+            fs::write(&archive, b"plain").unwrap();
+            assert_eq!(key().2, Some("untracked build input"), "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn linker_response_files_invalidate_keys_while_dyld_tokens_stay_cacheable() {
+        let f = Fixture::new("linker-rsp");
+        let base = args(&f.cmdline());
+        let rsp = f.dir.join("link.rsp");
+        for extra in [
+            vec!["-C", "link-arg=@link.rsp"],
+            vec!["-C", "link-arg=-Wl,@link.rsp"],
+            vec!["-Z", "pre-link-arg=@link.rsp"],
+        ] {
+            let argv: Vec<&str> = base.iter().map(String::as_str).chain(extra.iter().copied()).collect();
+            let inv = Invocation::parse(argv).unwrap();
+            let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true);
+            fs::write(&rsp, b"a.o\n").unwrap();
+            let (first, _, reason) = key();
+            assert_eq!(reason, Some("untracked build input"), "{extra:?}");
+            fs::write(&rsp, b"b.o\n").unwrap();
+            let (second, _, reason2) = key();
+            assert_eq!(reason2, Some("untracked build input"), "{extra:?}");
+            assert_ne!(second, first, "{extra:?}");
+        }
+        for dyld in [
+            vec!["-C", "link-arg=-Wl,-rpath,@loader_path/../lib"],
+            vec!["-C", "link-arg=-Wl,-install_name,@rpath/libfoo.dylib"],
+            vec!["-C", "link-arg=-Wl,-id,@rpath/libfoo.dylib"],
+            vec!["-C", "link-arg=@executable_path/helper"],
+            vec!["-C", "link-arg=-rpath", "-C", "link-arg=@custom_token"],
+        ] {
+            let argv: Vec<&str> = base.iter().map(String::as_str).chain(dyld.iter().copied()).collect();
+            let inv = Invocation::parse(argv).unwrap();
+            let (_, _, reason) = level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true);
+            assert!(reason.is_none(), "{dyld:?}");
+        }
+    }
+
+    #[test]
+    fn link_args_keeps_literal_single_quotes_around_multiple_inputs() {
+        let f = Fixture::new("link-args-quotes");
+        let base = args(&f.cmdline());
+        let one = f.dir.join("'one.o'");
+        let two = f.dir.join("'two.o'");
+        fs::write(&one, b"one-a").unwrap();
+        fs::write(&two, b"two-a").unwrap();
+        let argv: Vec<&str> = base.iter().map(String::as_str).chain(["-C", "link-args='one.o' 'two.o'"]).collect();
+        let inv = Invocation::parse(argv).unwrap();
+        let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true).0;
+        let first = key();
+        fs::write(&one, b"one-b").unwrap();
+        let second = key();
+        assert_ne!(second, first);
+        fs::write(&two, b"two-b").unwrap();
+        assert_ne!(key(), second);
     }
 
     #[test]
