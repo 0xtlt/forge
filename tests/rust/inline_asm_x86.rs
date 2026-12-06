@@ -145,6 +145,80 @@ mod x86 {
         }
         (sum, called)
     }
+    #[inline(never)]
+    fn scratch_regs_all_modes(a: u64, b: u64, x: f64, y: f64, v: [i32; 4], mem: &mut [u64; 2]) -> (u64, u64, f64, [i32; 4], u64, [i32; 4]) {
+        use std::{arch::x86_64::__m128i, mem::transmute};
+        let mut r11_io = a;
+        let r11_out: u64;
+        let mut x15_io = x;
+        let x15_out: __m128i;
+        let v_in: __m128i = unsafe { transmute(v) };
+        unsafe {
+            // Explicit r11 and xmm15 in/out/inout/lateout + memory operand through [r11].
+            asm!(
+                "add qword ptr [r11 + 8], {b}",
+                "addsd xmm15, {y}",
+                in("r11") mem.as_mut_ptr(),
+                b = in(reg) b,
+                inout("xmm15") x15_io,
+                y = in(xmm_reg) y,
+                options(nostack),
+            );
+            asm!(
+                "xor r11, {b}",
+                "add r11, qword ptr [{p}]",
+                "paddd xmm15, {v}",
+                inout("r11") r11_io,
+                b = in(reg) b,
+                p = in(reg) mem.as_ptr(),
+                in("xmm15") v_in,
+                v = in(xmm_reg) v_in,
+                lateout("xmm15") x15_out,
+                options(readonly, nostack),
+            );
+            asm!(
+                "mov r11, {a}",
+                "imul r11, 3",
+                a = in(reg) a,
+                out("r11") r11_out,
+                out("xmm15") _,
+                options(pure, nomem, nostack),
+            );
+        }
+        // All 14 allocatable GPRs simultaneously (forces reg pool to allocate r11).
+        let (mut g0, g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13): (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) =
+            (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, a);
+        unsafe {
+            asm!(
+                "add {g0}, {g1}", "add {g0}, {g2}", "add {g0}, {g3}", "add {g0}, {g4}",
+                "add {g0}, {g5}", "add {g0}, {g6}", "add {g0}, {g7}", "add {g0}, {g8}",
+                "add {g0}, {g9}", "add {g0}, {g10}", "add {g0}, {g11}", "add {g0}, {g12}",
+                "add {g0}, {g13}",
+                g0 = inout(reg) g0, g1 = in(reg) g1, g2 = in(reg) g2, g3 = in(reg) g3,
+                g4 = in(reg) g4, g5 = in(reg) g5, g6 = in(reg) g6, g7 = in(reg) g7,
+                g8 = in(reg) g8, g9 = in(reg) g9, g10 = in(reg) g10, g11 = in(reg) g11,
+                g12 = in(reg) g12, g13 = in(reg) g13,
+                options(pure, nomem, nostack),
+            );
+        }
+        // All 16 XMM registers simultaneously (forces xmm_reg pool to allocate xmm15).
+        let xs: [__m128i; 16] = std::array::from_fn(|i| unsafe { transmute([i as i32 + 1; 4]) });
+        let mut acc = xs[0];
+        unsafe {
+            asm!(
+                "paddd {x0}, {x1}", "paddd {x0}, {x2}", "paddd {x0}, {x3}", "paddd {x0}, {x4}",
+                "paddd {x0}, {x5}", "paddd {x0}, {x6}", "paddd {x0}, {x7}", "paddd {x0}, {x8}",
+                "paddd {x0}, {x9}", "paddd {x0}, {x10}", "paddd {x0}, {x11}", "paddd {x0}, {x12}",
+                "paddd {x0}, {x13}", "paddd {x0}, {x14}", "paddd {x0}, {x15}",
+                x0 = inout(xmm_reg) acc, x1 = in(xmm_reg) xs[1], x2 = in(xmm_reg) xs[2], x3 = in(xmm_reg) xs[3],
+                x4 = in(xmm_reg) xs[4], x5 = in(xmm_reg) xs[5], x6 = in(xmm_reg) xs[6], x7 = in(xmm_reg) xs[7],
+                x8 = in(xmm_reg) xs[8], x9 = in(xmm_reg) xs[9], x10 = in(xmm_reg) xs[10], x11 = in(xmm_reg) xs[11],
+                x12 = in(xmm_reg) xs[12], x13 = in(xmm_reg) xs[13], x14 = in(xmm_reg) xs[14], x15 = in(xmm_reg) xs[15],
+                options(pure, nomem, nostack),
+            );
+        }
+        (r11_io, r11_out, x15_io, unsafe { transmute(x15_out) }, g0, unsafe { transmute(acc) })
+    }
     #[cfg(not(windows))]
     #[unsafe(naked)]
     extern "C" fn naked_inc(x: u64) -> u64 {
@@ -203,11 +277,15 @@ mod x86 {
         assert_eq!((x_sum, x_called), (5.75, 7.25));
         assert_eq!(naked_inc(black_box(41)), 42);
         assert_eq!(naked_inc_att(black_box(40)), 42);
+        let mut smem = black_box([19u64, 100u64]);
+        let sr = scratch_regs_all_modes(black_box(42), black_box(7), black_box(1.5), black_box(2.25), black_box([10, -20, 30, -40]), &mut smem);
+        assert_eq!(smem, [19, 107]);
+        assert_eq!(sr, ((42 ^ 7) + 19, 126, 3.75, [20, -40, 60, -80], 91 + 42, [136; 4]));
         if hw_has_avx2() {
             let avx = unsafe { run_avx2_ymm() };
-            println!("{sum:016x} {r:?} {m:016x} {b_rax} {b_rdx} {b_hi:?} {x_sum} {x_called} {avx:?}");
+            println!("{sum:016x} {r:?} {m:016x} {b_rax} {b_rdx} {b_hi:?} {x_sum} {x_called} {sr:?} {smem:?} {avx:?}");
         } else {
-            println!("{sum:016x} {r:?} {m:016x} {b_rax} {b_rdx} {b_hi:?} {x_sum} {x_called}");
+            println!("{sum:016x} {r:?} {m:016x} {b_rax} {b_rdx} {b_hi:?} {x_sum} {x_called} {sr:?} {smem:?}");
         }
     }
 

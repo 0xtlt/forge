@@ -122,6 +122,72 @@ fn win64_inline_asm_using_xmm5_switches_float_scratch_to_xmm15() {
     );
     assert!(has(&without_xmm5.code, &xorps_xmm5), "expected volatile xmm5 scratch: {:02x?}", without_xmm5.code);
     assert!(!has(&without_xmm5.code, &save_xmm15), "unexpected xmm15 save: {:02x?}", without_xmm5.code);
+
+    // Win64 inline asm with explicit xmm15 input/output must save and restore xmm15.
+    // `addsd xmm15, xmm0` = f2 44 0f 58 f8
+    let with_xmm15 = compile_win64(
+        "decl @__forge_x86_asm_f2440f58f8_id15_id0_od15(f64, f64) -> f64 import\n\
+         func @f(f64, f64) -> f64 export {\n\
+         block0(a: f64, b: f64):\n\
+           r = call @__forge_x86_asm_f2440f58f8_id15_id0_od15(a, b)\n\
+           return r\n\
+         }\n",
+    );
+    assert!(has(&with_xmm15.code, &[0xF2, 0x44, 0x0F, 0x58, 0xF8]), "expected in-place asm: {:02x?}", with_xmm15.code);
+    assert!(with_xmm15.relocs.is_empty(), "expected no out-of-line call: {:?}", with_xmm15.relocs);
+    // Win64 saves xmm15 in prologue (`44 0f 11 7c/7d ...`) and restores it in epilogue (`44 0f 10 7c/7d ...`).
+    assert!(
+        has(&with_xmm15.code, &[0x44, 0x0F, 0x11, 0x7D]) || has(&with_xmm15.code, &[0x44, 0x0F, 0x11, 0x7C]),
+        "Win64 must save xmm15: {:02x?}",
+        with_xmm15.code
+    );
+    assert!(
+        has(&with_xmm15.code, &[0x44, 0x0F, 0x10, 0x7D]) || has(&with_xmm15.code, &[0x44, 0x0F, 0x10, 0x7C]),
+        "Win64 must restore xmm15: {:02x?}",
+        with_xmm15.code
+    );
+}
+
+#[test]
+fn r11_and_xmm15_operands_emit_in_place() {
+    // `mov r11, rsp` = 49 89 e3 (reads function's own rsp into r11)
+    let r11_sp = compile(
+        "decl @__forge_x86_asm_4989e3_oq11_t() -> i64 import\n\
+         func @f() -> i64 export {\n\
+         block0:\n\
+           v0 = call @__forge_x86_asm_4989e3_oq11_t()\n\
+           return v0\n\
+         }\n",
+    );
+    assert!(r11_sp.relocs.is_empty());
+    assert!(has(&r11_sp.code, &[0x49, 0x89, 0xE3]), "{:02x?}", r11_sp.code);
+
+    // `add r11, rdi; addsd xmm15, xmm0` = 49 01 fb f2 44 0f 58 f8
+    let both = compile(
+        "decl @__forge_x86_asm_4901fbf2440f58f8_iq11_iq7_id15_id0_oq11_od15(i64, i64, f64, f64) -> i64, f64 import\n\
+         func @f(i64, i64, f64, f64) -> i64 export {\n\
+         block0(a: i64, b: i64, x: f64, y: f64):\n\
+           v0, v1 = call @__forge_x86_asm_4901fbf2440f58f8_iq11_iq7_id15_id0_oq11_od15(a, b, x, y)\n\
+           v2 = bitcast.i64 v1\n\
+           v3 = iadd v0, v2\n\
+           return v3\n\
+         }\n",
+    );
+    assert!(both.relocs.is_empty());
+    assert!(has(&both.code, &[0x49, 0x01, 0xFB, 0xF2, 0x44, 0x0F, 0x58, 0xF8]), "{:02x?}", both.code);
+
+    // Different input/output types on xmm15: f32 in (`is15`), v128 out (`ov15`).
+    // `pshufd xmm15, xmm15, 0` = 66 45 0f 70 ff 00
+    let diff_ty = compile(
+        "decl @__forge_x86_asm_66450f70ff00_is15_ov15(f32) -> v128 import\n\
+         func @f(f32) -> v128 export {\n\
+         block0(x: f32):\n\
+           v0 = call @__forge_x86_asm_66450f70ff00_is15_ov15(x)\n\
+           return v0\n\
+         }\n",
+    );
+    assert!(diff_ty.relocs.is_empty());
+    assert!(has(&diff_ty.code, &[0x66, 0x45, 0x0F, 0x70, 0xFF, 0x00]), "{:02x?}", diff_ty.code);
 }
 
 #[test]

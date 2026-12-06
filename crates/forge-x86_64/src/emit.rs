@@ -202,7 +202,7 @@ struct Emitter<'a> {
     seh_record: &'a mut Vec<u8>,
     insts: &'a [MInst],
     infos: &'a [CallInfo],
-    asm: &'a [(Vec<u8>, Vec<Reloc>)],
+    asm: &'a [crate::lower::AsmBlob],
     call_locs: &'a [u64],
     /// Source location of each instruction (empty without debug info),
     /// and the location of the line-table row in effect.
@@ -4011,11 +4011,41 @@ impl Emitter<'_> {
             }
             MInst::Asm { idx, .. } => {
                 self.unwind_barriers.push(self.pos());
-                let (code, relocs) = &self.asm[idx as usize];
+                let (r11_in, r11_out, xmm15_in, xmm15_out) = {
+                    let b = &self.asm[idx as usize];
+                    (b.r11_in, b.r11_out, b.xmm15_in, b.xmm15_out)
+                };
+                if let Some((slot, ty)) = r11_in {
+                    let m = self.sp_mem(self.slot_off[slot as usize] as i64);
+                    self.loadz(if ty == forge_ir::Type::I32 { Sz::L } else { Sz::Q }, R11H, m);
+                }
+                if let Some((slot, ty)) = xmm15_in {
+                    let m = self.sp_mem(self.slot_off[slot as usize] as i64);
+                    let op = match ty {
+                        forge_ir::Type::F32 => sse::MOVSS,
+                        forge_ir::Type::F64 => sse::MOVSD,
+                        _ => sse::MOVUPS,
+                    };
+                    self.sse_m(op, hw(XMM15), m);
+                }
                 let start = self.code.len();
-                self.code.extend_from_slice(code);
-                for r in relocs {
+                self.code.extend_from_slice(&self.asm[idx as usize].code);
+                for i in 0..self.asm[idx as usize].relocs.len() {
+                    let r = self.asm[idx as usize].relocs[i];
                     self.reloc(start + r.offset as usize, r.kind, r.target, r.addend);
+                }
+                if let Some((slot, ty)) = r11_out {
+                    let m = self.sp_mem(self.slot_off[slot as usize] as i64);
+                    self.store(if ty == forge_ir::Type::I32 { Sz::L } else { Sz::Q }, R11H, m);
+                }
+                if let Some((slot, ty)) = xmm15_out {
+                    let m = self.sp_mem(self.slot_off[slot as usize] as i64);
+                    let op = match ty {
+                        forge_ir::Type::F32 => sse::MOVSS_ST,
+                        forge_ir::Type::F64 => sse::MOVSD_ST,
+                        _ => sse::MOVUPS_ST,
+                    };
+                    self.sse_m(op, hw(XMM15), m);
                 }
             }
             MInst::CallInd { rn, info } => {

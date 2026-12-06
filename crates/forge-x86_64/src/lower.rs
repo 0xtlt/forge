@@ -48,6 +48,16 @@ pub struct MBlock {
     pub args: (u32, u32),
 }
 
+/// Machine code, relocations, and optional scratch-register staging slots of an `MInst::Asm`.
+pub struct AsmBlob {
+    pub code: Vec<u8>,
+    pub relocs: Vec<forge_codegen::Reloc>,
+    pub r11_in: Option<(u32, Type)>,
+    pub r11_out: Option<(u32, Type)>,
+    pub xmm15_in: Option<(u32, Type)>,
+    pub xmm15_out: Option<(u32, Type)>,
+}
+
 /// Reusable lowering state and output.
 #[derive(Default)]
 pub struct LowerCtx {
@@ -99,8 +109,8 @@ pub struct LowerCtx {
     pub args_pool: Vec<VReg>,
     pub jt_targets: Vec<u32>,
     pub call_infos: Vec<CallInfo>,
-    /// Code and code-relative relocations of each `MInst::Asm`.
-    pub asm: Vec<(Vec<u8>, Vec<forge_codegen::Reloc>)>,
+    /// Code, relocations, and optional scratch-register slots of each `MInst::Asm`.
+    pub asm: Vec<AsmBlob>,
     /// Registers inline assembly reads or writes: callee-saved ones among them are saved.
     pub asm_regs: PRegSet,
     /// Source location of each call (parallel to `call_infos`; empty

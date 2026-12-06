@@ -272,13 +272,9 @@ pub(super) fn codegen<'tcx>(
     if options.contains(InlineAsmOptions::MAY_UNWIND) {
         return Outcome::OutOfLine("it may unwind");
     }
-    for (op, o) in ops.iter().zip(operands) {
+    for op in ops {
         if matches!(op, Op::Reg(r) if r.is_wide_vector()) {
             return Outcome::OutOfLine("a wide vector operand");
-        }
-        let carries = matches!(o, InlineAsmOperand::In { .. } | InlineAsmOperand::InOut { .. } | InlineAsmOperand::Out { place: Some(_), .. });
-        if carries && matches!(op, Op::Reg(r) if r.n == if r.is_vector() { 15 } else { 11 }) {
-            return Outcome::OutOfLine("an operand is in r11 or xmm15");
         }
     }
     if statements(body).iter().any(|s| tokens(s).any(|t| matches!(t, ".align" | ".p2align" | ".balign" | ".org"))) {
