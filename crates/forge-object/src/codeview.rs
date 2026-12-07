@@ -66,6 +66,15 @@ const MACHINE_ARM64: u16 = 0xf6;
 /// A file checksum entry without a checksum: name offset, size, kind.
 const FILE_ENTRY: u32 = 8;
 
+/// Cap on strings written into CodeView symbol/type records, leaving room
+/// for fixed fields, the NUL terminator, and 4-byte padding well under
+/// LLVM's `0xff00` record limit (`u16::MAX` wire cap).
+const MAX_RECORD_NAME: usize = 0xf000;
+
+fn truncate_name(s: &str) -> &str {
+    if s.len() <= MAX_RECORD_NAME { s } else { &s[..s.floor_char_boundary(MAX_RECORD_NAME)] }
+}
+
 fn u16le(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_le_bytes());
 }
@@ -81,26 +90,27 @@ fn cstr(out: &mut Vec<u8>, s: &str) {
 
 /// The length field of a record with `body`: what follows the field,
 /// with the padding that makes the whole record a multiple of 4 bytes.
-fn record_len(body: &[u8]) -> usize {
-    (4 + body.len()).next_multiple_of(4) - 2
+fn record_len(body: &[u8]) -> u16 {
+    let len = (4 + body.len()).next_multiple_of(4) - 2;
+    u16::try_from(len).expect("CodeView record exceeds u16 length limit")
 }
 
 /// A symbol record: kind and `body`, padded with zeros as LLVM pads it.
 fn symbol(out: &mut Vec<u8>, kind: u16, body: &[u8]) {
     let len = record_len(body);
-    u16le(out, len as u16);
+    u16le(out, len);
     u16le(out, kind);
     out.extend_from_slice(body);
-    out.resize(out.len() + len - 2 - body.len(), 0);
+    out.resize(out.len() + usize::from(len) - 2 - body.len(), 0);
 }
 
 /// A type record, padded with `LF_PAD` bytes.
 fn type_record(out: &mut Vec<u8>, leaf: u16, body: &[u8]) {
     let len = record_len(body);
-    u16le(out, len as u16);
+    u16le(out, len);
     u16le(out, leaf);
     out.extend_from_slice(body);
-    let pad = len - 2 - body.len();
+    let pad = usize::from(len) - 2 - body.len();
     out.extend((0..pad).map(|k| 0xf0 + (pad - k) as u8));
 }
 
@@ -149,7 +159,8 @@ impl DebugS {
 /// Appends `f`'s procedure records to the symbol records `syms`, and its
 /// address pair to `relocs`.
 fn proc(syms: &mut Vec<u8>, relocs: &mut Vec<(usize, SymbolId)>, f: &CvFunc<'_>, type_index: u32) {
-    let mut body = Vec::with_capacity(40 + f.func.name.len());
+    let name = truncate_name(&f.func.name);
+    let mut body = Vec::with_capacity(40 + name.len());
     u32le(&mut body, 0); // parent
     u32le(&mut body, 0); // end (the linker sets it)
     u32le(&mut body, 0); // next
@@ -161,7 +172,7 @@ fn proc(syms: &mut Vec<u8>, relocs: &mut Vec<(usize, SymbolId)>, f: &CvFunc<'_>,
     u32le(&mut body, 0); // offset (SECREL)
     u16le(&mut body, 0); // section (SECTION)
     body.push(0); // flags
-    cstr(&mut body, &f.func.name);
+    cstr(&mut body, name);
     symbol(syms, if f.global { S_GPROC32_ID } else { S_LPROC32_ID }, &body);
     symbol(syms, S_PROC_ID_END, &[]);
 }
@@ -271,12 +282,13 @@ pub(crate) fn emit(obj: &mut Object<'_>, dbg: &DebugInfo, funcs: &[CvFunc<'_>], 
     let mut ids: rustc_hash::FxHashMap<&str, u32> = rustc_hash::FxHashMap::default();
     let mut type_of = Vec::with_capacity(funcs.len());
     for f in funcs {
+        let name = truncate_name(&f.func.name);
         let next = FIRST_TYPE + 2 + ids.len() as u32;
-        type_of.push(*ids.entry(f.func.name.as_str()).or_insert_with(|| {
-            let mut body = Vec::with_capacity(9 + f.func.name.len());
+        type_of.push(*ids.entry(name).or_insert_with(|| {
+            let mut body = Vec::with_capacity(9 + name.len());
             u32le(&mut body, 0); // scope
             u32le(&mut body, FIRST_TYPE + 1);
-            cstr(&mut body, &f.func.name);
+            cstr(&mut body, name);
             type_record(&mut types, LF_FUNC_ID, &body);
             next
         }));
@@ -296,7 +308,7 @@ pub(crate) fn emit(obj: &mut Object<'_>, dbg: &DebugInfo, funcs: &[CvFunc<'_>], 
     for _ in 0..8 {
         u16le(&mut compile, 0); // front and back end versions
     }
-    cstr(&mut compile, &dbg.producer);
+    cstr(&mut compile, truncate_name(&dbg.producer));
     symbol(&mut syms, S_COMPILE3, &compile);
     head.subsection(DEBUG_S_SYMBOLS, &syms, &[]);
 
@@ -380,5 +392,40 @@ mod tests {
             ]
         );
         assert!(lines(&DebugFunc { line: 0, ..func }, &[], 20, 2).is_empty());
+    }
+
+    #[test]
+    fn truncate_name_respects_utf8_boundaries() {
+        assert_eq!(truncate_name("short"), "short");
+
+        let exact = "a".repeat(MAX_RECORD_NAME);
+        assert_eq!(truncate_name(&exact), exact);
+
+        let long_ascii = "a".repeat(70_000);
+        assert_eq!(truncate_name(&long_ascii).len(), MAX_RECORD_NAME);
+
+        // 2-byte ('é'), 3-byte ('€'), and 4-byte ('🦀') chars straddling MAX_RECORD_NAME.
+        for (ch, back) in [('é', 1), ('€', 2), ('🦀', 3)] {
+            let prefix = "x".repeat(MAX_RECORD_NAME - back);
+            let s = format!("{prefix}{ch}tail");
+            assert!(!s.is_char_boundary(MAX_RECORD_NAME));
+            let t = truncate_name(&s);
+            assert_eq!(t, prefix);
+            assert!(t.len() <= MAX_RECORD_NAME);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "CodeView record exceeds u16 length limit")]
+    fn symbol_rejects_oversized_record() {
+        let mut out = Vec::new();
+        symbol(&mut out, S_GPROC32_ID, &vec![0u8; 0x10000]);
+    }
+
+    #[test]
+    #[should_panic(expected = "CodeView record exceeds u16 length limit")]
+    fn type_record_rejects_oversized_record() {
+        let mut out = Vec::new();
+        type_record(&mut out, LF_FUNC_ID, &vec![0u8; 0x10000]);
     }
 }

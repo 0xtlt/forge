@@ -1348,6 +1348,97 @@ block0(v0: i64):
     }
 
     #[test]
+    fn msvc_codeview_truncates_long_symbol_names() {
+        let mut m = forge_ir::Module::new();
+        let f1 = m.declare_func("long_a", Default::default(), Linkage::Export);
+        let f2 = m.declare_func("long_b", Default::default(), Linkage::Local);
+        let f3 = m.declare_func("long_utf8", Default::default(), Linkage::Export);
+
+        let long_prefix = "a".repeat(0xF000);
+        let name1 = format!("{long_prefix}_tail_one_{}", "x".repeat(8_560));
+        let name2 = format!("{long_prefix}_tail_two_{}", "y".repeat(8_560));
+        assert!(name1.len() > 70_000);
+        assert!(name2.len() > 70_000);
+
+        // 4-byte UTF-8 char straddling byte offset 0xF000 (starts at 0xEFFF).
+        let utf8_prefix = "z".repeat(0xEFFF);
+        let name3 = format!("{utf8_prefix}\u{1F980}{}", "w".repeat(9_000));
+        assert!(name3.len() > 70_000);
+        assert!(!name3.is_char_boundary(0xF000));
+
+        let dbg = |func, name: String| forge_ir::DebugFunc { func, name, linkage_name: String::new(), file: 0, line: 1 };
+        m.decls.debug = Some(Box::new(forge_ir::DebugInfo {
+            producer: "forge test".into(),
+            name: "long".into(),
+            comp_dir: r"D:\w".into(),
+            files: vec!["src/long.rs".into()],
+            funcs: vec![dbg(f1, name1), dbg(f2, name2), dbg(f3, name3)],
+        }));
+        let body = || CompiledFunction { code: vec![0x90; 8], unwind: UnwindInfo::None, ..Default::default() };
+        let funcs = [(f1, body()), (f2, body()), (f3, body())];
+        let opts = ObjectOptions::default();
+
+        for target in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+            let bytes = write(&Triple::parse(target).unwrap(), &m.decls, &funcs, &opts).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+
+            // Parse `.debug$T` records cleanly and collect `LF_FUNC_ID` names by type index.
+            let types = obj.section_by_name(".debug$T").unwrap();
+            let tdata = types.data().unwrap();
+            assert_eq!(tdata[..4], 4u32.to_le_bytes());
+            let mut func_ids: Vec<(u32, String)> = Vec::new();
+            let mut next_type = 0x1000u32;
+            let mut at = 4;
+            while at < tdata.len() {
+                let len = u16::from_le_bytes([tdata[at], tdata[at + 1]]) as usize;
+                assert!(len <= 0xFF00, "{target}: type record exceeds CodeView cap: {len}");
+                assert_eq!((len + 2) % 4, 0, "{target}: misaligned type record");
+                assert!(at + 2 + len <= tdata.len(), "{target}: truncated type record");
+                let leaf = u16::from_le_bytes([tdata[at + 2], tdata[at + 3]]);
+                let body = &tdata[at + 4..at + 2 + len];
+                if leaf == 0x1601 {
+                    let name = cstr_at(body, 8);
+                    assert!(name.len() <= 0xF000, "{target}: LF_FUNC_ID name too long: {}", name.len());
+                    func_ids.push((next_type, name.to_string()));
+                }
+                next_type += 1;
+                at += 2 + len;
+            }
+            assert_eq!(at, tdata.len(), "{target}");
+            // `f1` and `f2` truncate to the same name, so only 2 `LF_FUNC_ID` records are emitted.
+            assert_eq!(func_ids.len(), 2, "{target}");
+            assert_eq!(func_ids[0], (0x1002, long_prefix.clone()), "{target}");
+            assert_eq!(func_ids[1], (0x1003, utf8_prefix.clone()), "{target}");
+
+            // Parse `.debug$S` procedure records and verify names and type indices match `.debug$T`.
+            let debug_s: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".debug$S")).collect();
+            assert_eq!(debug_s.len(), 4, "{target}");
+            let mut procs = Vec::new();
+            for sec in &debug_s[1..] {
+                let subs = codeview_subsections(sec.data().unwrap());
+                let recs = codeview_symbols(subs[0].2);
+                assert_eq!(recs.len(), 2, "{target}");
+                assert_eq!(recs[1], (0x114f, Vec::new()), "{target}");
+                let (kind, body) = &recs[0];
+                assert!(body.len() + 2 <= 0xFF00, "{target}: symbol record exceeds CodeView cap: {}", body.len() + 2);
+                let ty = u32::from_le_bytes(body[24..28].try_into().unwrap());
+                let name = cstr_at(body, 35);
+                assert!(name.len() <= 0xF000, "{target}: proc name too long: {}", name.len());
+                procs.push((*kind, ty, name.to_string()));
+            }
+            assert_eq!(
+                procs,
+                [
+                    (0x1147, 0x1002, long_prefix.clone()),
+                    (0x1146, 0x1002, long_prefix.clone()),
+                    (0x1147, 0x1003, utf8_prefix.clone()),
+                ],
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
     fn amd64_msvc_rejects_itanium_lsda() {
         let mut m = forge_ir::Module::new();
         let f = m.declare_func("f", Default::default(), Linkage::Export);
