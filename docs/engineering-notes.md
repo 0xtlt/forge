@@ -468,7 +468,8 @@ the machine a build uses:
 
 | mode | cargo's `-j` | `-Zthreads` | macOS quality of service |
 |---|---|---|---|
-| `auto` (default) on AC power (desktop, WSL, container) | cores − min(4, cores / 4) (all cores if ≤ 4) | 2, 1 for units LLVM generates code for | default |
+| `auto` (default) on AC power (`build`/`test`, desktop, WSL, container) | cores − min(4, cores / 4) (all cores if ≤ 4) | 2, 1 for units LLVM generates code for | default |
+| `auto` (default) on AC power (`check`/`clippy`/`doc`, desktop, WSL, container) | every core | min(4, cores), 1 for units LLVM generates code for | default |
 | `auto` on battery, `eco` | half the performance cores, at least 1 | 1 | utility |
 | `max`, or `auto` in CI / headless Linux on AC | every core | 4 | default |
 

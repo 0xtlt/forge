@@ -48,7 +48,8 @@ These flags are taken out of the command line before Cargo sees it.
 
 | Mode | Cargo `-j` | `-Zthreads` | macOS QoS |
 |---|---|---|---|
-| `auto` (default), on AC power (desktop, WSL, container) | cores − min(4, cores / 4) (all cores if ≤ 4) | 2 (1 for units LLVM compiles) | default |
+| `auto` (default), on AC power (`build`/`test`, desktop, WSL, container) | cores − min(4, cores / 4) (all cores if ≤ 4) | 2 (1 for units LLVM compiles) | default |
+| `auto` (default), on AC power (`check`/`clippy`/`doc`, desktop, WSL, container) | every core | min(4, cores) (1 for units LLVM compiles) | default |
 | `auto` on battery, or `eco` | half the performance cores, at least 1 | 1 | utility |
 | `max`, or `auto` in CI (`CI=true`, `GITHUB_ACTIONS`, …) / headless Linux on AC | every core | 4 | default |
 

@@ -83,14 +83,110 @@ pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) -> Op
     None
 }
 
+fn hash_metadata(hash: &mut Sha256, md: &fs::Metadata) {
+    for value in [
+        md.dev(),
+        md.ino(),
+        md.size(),
+        md.mtime() as u64,
+        md.mtime_nsec() as u64,
+        md.ctime() as u64,
+        md.ctime_nsec() as u64,
+    ] {
+        hash.field(value.to_le_bytes());
+    }
+}
+
+fn respects_path_cache_key(cache: &Path, path: &OsStr) -> Option<String> {
+    let canon = cache.canonicalize().ok()?;
+    let md = fs::metadata(&canon).ok()?;
+    let mut hash = Sha256::new();
+    hash.field("forge-ccache-respects-path-v1");
+    hash.field(canon.as_os_str().as_encoded_bytes());
+    hash_metadata(&mut hash, &md);
+    hash.field(path.as_encoded_bytes());
+    let mut env_vars: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(k, _)| {
+            k.to_str().is_some_and(|name| {
+                name.starts_with("CCACHE_") || matches!(name, "HOME" | "XDG_CONFIG_HOME")
+            })
+        })
+        .collect();
+    env_vars.sort_unstable();
+    for (k, v) in &env_vars {
+        hash.field(k.as_encoded_bytes());
+        hash.field(v.as_encoded_bytes());
+    }
+    let mut config_paths: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("CCACHE_CONFIGPATH") {
+        config_paths.push(PathBuf::from(p));
+    }
+    if let Some(p) = std::env::var_os("CCACHE_DIR") {
+        config_paths.push(PathBuf::from(p).join("ccache.conf"));
+    }
+    if let Some(p) = std::env::var_os("XDG_CONFIG_HOME") {
+        config_paths.push(PathBuf::from(p).join("ccache/ccache.conf"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        config_paths.push(home.join(".config/ccache/ccache.conf"));
+        config_paths.push(home.join("Library/Preferences/ccache/ccache.conf"));
+        config_paths.push(home.join(".ccache/ccache.conf"));
+    }
+    config_paths.push(PathBuf::from("/etc/ccache.conf"));
+    if let Some(prefix) = canon.parent().and_then(Path::parent) {
+        config_paths.push(prefix.join("etc/ccache.conf"));
+    }
+    for cfg in config_paths {
+        hash.field(cfg.as_os_str().as_encoded_bytes());
+        match fs::metadata(&cfg) {
+            Ok(md) => {
+                hash.field("file");
+                hash_metadata(&mut hash, &md);
+            }
+            Err(_) => hash.field("absent"),
+        }
+    }
+    Some(hash.hex())
+}
+
 fn respects_path(cache: &Path, path: &OsStr) -> bool {
+    let cache_dir = crate::store::forge_home().join("cache");
+    respects_path_in(cache, path, &cache_dir)
+}
+
+fn respects_path_in(cache: &Path, path: &OsStr, cache_dir: &Path) -> bool {
+    let cache_file = respects_path_cache_key(cache, path)
+        .map(|key| cache_dir.join(format!("ccache-respects-{}", &key[..32])));
+    if let Some(file) = cache_file.as_deref()
+        && let Ok(data) = fs::read(file)
+    {
+        if data == b"1" {
+            return true;
+        }
+        if data == b"0" {
+            return false;
+        }
+    }
     // These settings override standard ccache compiler lookup. Keep explicit
     // ccache configurations in charge instead of installing aliases.
-    Command::new(cache)
+    let Ok(out) = Command::new(cache)
         .env("PATH", path)
         .args(["--get-config=compiler", "--get-config=path"])
         .output()
-        .is_ok_and(|out| out.status.success() && out.stdout == b"\n\n")
+    else {
+        return false;
+    };
+    let ok = out.status.success() && out.stdout == b"\n\n";
+    if out.status.success()
+        && let Some(file) = cache_file
+    {
+        let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+        if crate::store::with_parent(&tmp, || fs::write(&tmp, if ok { b"1" } else { b"0" })).is_ok() {
+            let _ = fs::rename(&tmp, &file);
+        }
+    }
+    ok
 }
 
 fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
@@ -330,5 +426,33 @@ mod tests {
         fs::write(settings, b"SDK build B").unwrap();
         assert_ne!(fingerprint().unwrap(), first);
         fs::remove_dir_all(sdk).unwrap();
+    }
+
+    #[test]
+    fn respects_path_caches_and_invalidates_on_binary_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::store::test_dir("ccache-respects");
+        let cache_dir = dir.join("cache");
+        let log = dir.join("calls");
+        let fake = dir.join("ccache");
+        let write_fake = |out: &str| {
+            fs::write(&fake, format!("#!/bin/sh\necho call >> '{}'\nprintf '{out}'\n", log.display())).unwrap();
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_fake("\\n\\n");
+        let path = OsStr::new("/usr/bin:/bin");
+        assert!(respects_path_in(&fake, path, &cache_dir));
+        assert!(respects_path_in(&fake, path, &cache_dir));
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+
+        // Replacing the binary changes its identity metadata and invalidates the cache.
+        let replaced = dir.join("ccache.new");
+        fs::write(&replaced, format!("#!/bin/sh\necho call >> '{}'\nprintf 'custom\\n\\n'\n", log.display())).unwrap();
+        fs::set_permissions(&replaced, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&replaced, &fake).unwrap();
+        assert!(!respects_path_in(&fake, path, &cache_dir));
+        assert!(!respects_path_in(&fake, path, &cache_dir));
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

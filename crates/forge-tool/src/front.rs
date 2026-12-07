@@ -396,10 +396,10 @@ fn config_jobs(args: &CargoArgs, tc: &Toolchain) -> Option<String> {
 }
 
 /// What `--power`, `-j` and their variables come to.
-fn power_plan(parsed: &CargoArgs, tc: &Toolchain) -> Result<(Budget, Jobs), String> {
+fn power_plan(parsed: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(Budget, Jobs), String> {
     let var = |name: &str| std::env::var(name).ok();
     let mode = Mode::choose(parsed.power.as_deref(), var("FORGE_POWER").as_deref())?;
-    let budget = Budget::of(mode, &Host).with_threads(var("FORGE_THREADS").as_deref())?;
+    let budget = Budget::of_for(mode, kind, &Host).with_threads(var("FORGE_THREADS").as_deref())?;
     let forge = var("FORGE_JOBS").filter(|v| !v.trim().is_empty());
     let cargo = if parsed.jobs.is_some() || forge.is_some() { None } else { config_jobs(parsed, tc) };
     let settings = JobSettings {
@@ -2254,11 +2254,48 @@ fn manifest_package_publishes_rlib(pkg_dir: &Path, doc: &toml_edit::Document<Str
     Some(autolib && pkg_dir.join("src/lib.rs").is_file())
 }
 
-/// Fast local check for common `[lib]` and `--workspace` / virtual-workspace
-/// manifests to avoid spawning `cargo metadata --no-deps --offline` (~19 ms).
-/// Returns `None` whenever the manifest uses features, excludes, or globs that
-/// Cargo itself should resolve.
-fn fast_workspace_rlib_selection(dir: &Path, workspace: bool) -> Option<bool> {
+fn manifest_has_path_dep_outside(pkg_dir: &Path, doc: &toml_edit::Document<String>, known: &HashSet<PathBuf>) -> bool {
+    let has_outside = |table: &toml_edit::Table| -> bool {
+        table.iter().any(|(_, item)| {
+            let Some(path) = item.get("path").and_then(|v| v.as_str()) else { return false };
+            let dep_dir = pkg_dir.join(path);
+            if known.contains(&dep_dir) {
+                return false;
+            }
+            dep_dir.canonicalize().ok().is_none_or(|c| !known.contains(&c))
+        })
+    };
+    for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(t) = doc.get(key).and_then(|v| v.as_table()) && has_outside(t) {
+            return true;
+        }
+    }
+    if let Some(ws_deps) = doc.get("workspace").and_then(|w| w.get("dependencies")).and_then(|v| v.as_table())
+        && has_outside(ws_deps)
+    {
+        return true;
+    }
+    if let Some(targets) = doc.get("target").and_then(|v| v.as_table()) {
+        for (_, target) in targets.iter() {
+            let Some(target) = target.as_table() else { continue };
+            for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(t) = target.get(key).and_then(|v| v.as_table()) && has_outside(t) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Fast local check for common `[lib]`, `-p <pkg>`, and `--workspace` /
+/// virtual-workspace manifests to avoid spawning `cargo metadata --no-deps --offline`.
+/// Returns `None` whenever the manifest uses features, excludes, implicit
+/// path-dependency members, or globs that Cargo itself should resolve.
+fn fast_workspace_rlib_selection(dir: &Path, workspace: bool, packages: &[&str]) -> Option<bool> {
+    if packages.iter().any(|p| p.contains(['*', '?', '[', '@', ':', '/', '#'])) {
+        return None;
+    }
     let doc = read_manifest(dir)?;
     let ws = doc.get("workspace").and_then(|w| w.as_table());
     if let Some(exclude) = ws.and_then(|w| w.get("exclude"))
@@ -2266,41 +2303,121 @@ fn fast_workspace_rlib_selection(dir: &Path, workspace: bool) -> Option<bool> {
     {
         return None;
     }
-    if !workspace && doc.get("package").is_some() && ws.is_none_or(|w| w.get("default-members").is_none()) {
-        return manifest_package_publishes_rlib(dir, &doc);
+    let wanted: HashSet<&str> = packages.iter().copied().collect();
+    if wanted.is_empty() {
+        if !workspace && doc.get("package").is_some() && ws.is_none_or(|w| w.get("default-members").is_none()) {
+            return manifest_package_publishes_rlib(dir, &doc);
+        }
+    } else if ws.is_none() {
+        if wanted.len() == 1
+            && let Some(name) = doc.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str())
+            && wanted.contains(name)
+        {
+            return manifest_package_publishes_rlib(dir, &doc);
+        }
+        return None;
     }
     let ws = ws?;
-    if !workspace && (doc.get("package").is_some() || ws.get("default-members").is_some()) {
+    if wanted.is_empty() && !workspace && (doc.get("package").is_some() || ws.get("default-members").is_some()) {
         return None;
     }
     let members = ws.get("members")?.as_array()?;
+    let mut member_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut push_dir = |p: PathBuf| {
+        if let Ok(canon) = p.canonicalize() {
+            if seen_dirs.insert(canon) {
+                seen_dirs.insert(p.clone());
+                member_dirs.push(p);
+            }
+        } else if seen_dirs.insert(p.clone()) {
+            member_dirs.push(p);
+        }
+    };
+    if doc.get("package").is_some() {
+        push_dir(dir.to_path_buf());
+    }
+    let mut complete = true;
     for item in members {
         let pat = item.as_str()?.trim_end_matches('/');
-        if !pat.contains(['*', '?', '[']) {
+        if pat.is_empty() || pat == "." {
+            push_dir(dir.to_path_buf());
+        } else if !pat.contains(['*', '?', '[']) {
             let mdir = dir.join(pat);
-            if let Some(mdoc) = read_manifest(&mdir)
-                && manifest_package_publishes_rlib(&mdir, &mdoc) == Some(true)
-            {
-                return Some(true);
+            if !mdir.join("Cargo.toml").is_file() {
+                return None;
             }
+            push_dir(mdir);
         } else if let Some(prefix) = pat.strip_suffix("/*")
             && !prefix.contains(['*', '?', '['])
-            && let Ok(entries) = fs::read_dir(dir.join(prefix))
         {
-            for entry in entries.flatten() {
+            let Ok(entries) = fs::read_dir(dir.join(prefix)) else {
+                return None;
+            };
+            for entry in entries {
+                let Ok(entry) = entry else { return None };
                 let path = entry.path();
                 if !path.is_dir() || entry.file_name().to_str().is_none() {
                     continue;
                 }
-                if let Some(mdoc) = read_manifest(&path)
-                    && manifest_package_publishes_rlib(&path, &mdoc) == Some(true)
-                {
-                    return Some(true);
+                if path.join("Cargo.toml").is_file() {
+                    push_dir(path);
                 }
+            }
+        } else {
+            complete = false;
+        }
+    }
+    let mut matched: HashSet<String> = HashSet::new();
+    let mut publishes = false;
+    let mut inspected: Vec<(PathBuf, toml_edit::Document<String>)> = Vec::new();
+    let mut any_unknown = false;
+    for mdir in member_dirs {
+        let Some(mdoc) = read_manifest(&mdir) else {
+            complete = false;
+            continue;
+        };
+        if mdir != dir && mdoc.contains_key("workspace") {
+            complete = false;
+            continue;
+        }
+        let Some(name) = mdoc.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()) else {
+            complete = false;
+            continue;
+        };
+        if !wanted.is_empty() {
+            if !wanted.contains(name) {
+                continue;
+            }
+            matched.insert(name.to_owned());
+            match manifest_package_publishes_rlib(&mdir, &mdoc) {
+                Some(true) => publishes = true,
+                Some(false) => {}
+                None => return None,
+            }
+            if matched.len() == wanted.len() {
+                return Some(publishes);
+            }
+        } else {
+            match manifest_package_publishes_rlib(&mdir, &mdoc) {
+                Some(true) => return Some(true),
+                Some(false) => inspected.push((mdir, mdoc)),
+                None => any_unknown = true,
             }
         }
     }
-    None
+    if !wanted.is_empty() {
+        return (matched.len() == wanted.len()).then_some(publishes);
+    }
+    if !complete || any_unknown {
+        return None;
+    }
+    if manifest_has_path_dep_outside(dir, &doc, &seen_dirs)
+        || inspected.iter().any(|(mdir, mdoc)| manifest_has_path_dep_outside(mdir, mdoc, &seen_dirs))
+    {
+        return None;
+    }
+    Some(false)
 }
 
 /// Cargo's local metadata already contains the selected workspace's packages,
@@ -2310,8 +2427,8 @@ fn workspace_rlib_selection(tc: &Toolchain, dir: &Path, overrides: &[String], wo
     if workspace && !packages.is_empty() {
         return None;
     }
-    if overrides.is_empty() && packages.is_empty() && roots == RlibRoots::Library
-        && let Some(publishes) = fast_workspace_rlib_selection(dir, workspace)
+    if overrides.is_empty() && roots == RlibRoots::Library
+        && let Some(publishes) = fast_workspace_rlib_selection(dir, workspace, packages)
     {
         return Some(publishes);
     }
@@ -2530,7 +2647,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             return CargoRun { code: 101, stdout: String::new(), rustc_version: String::new() };
         }
     };
-    let (budget, jobs) = match power_plan(parsed, &tc) {
+    let (budget, jobs) = match power_plan(parsed, kind, &tc) {
         Ok(plan) => plan,
         Err(e) => {
             eprintln!("forge: {e}");
@@ -2542,7 +2659,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // symlink planted by another user (see `private_tmp`).
     let session_dir = private_session();
     let session_path = session_dir.as_ref().map(|(_, log)| log.clone());
-    let link_tools = session_path.as_deref().map_or(LinkTools(None), LinkTools::find);
+    let link_tools = if kind == Kind::Check {
+        LinkTools(None)
+    } else {
+        session_path.as_deref().map_or(LinkTools(None), LinkTools::find)
+    };
     #[cfg(windows)]
     let owner = session_path.as_deref().and_then(|path| windows_session(path).ok());
     #[cfg(windows)]
@@ -4332,9 +4453,9 @@ mod tests {
         let manifest = dir.join("Cargo.toml");
         let members = "[workspace]\nresolver = '3'\nmembers = ['app', 'crates/*']\n";
         fs::write(&manifest, format!("{members}exclude = []\n")).unwrap();
-        assert_eq!(fast_workspace_rlib_selection(&dir, true), Some(true));
+        assert_eq!(fast_workspace_rlib_selection(&dir, true, &[]), Some(true));
         fs::write(&manifest, format!("{members}exclude = ['crates']\n")).unwrap();
-        assert_eq!(fast_workspace_rlib_selection(&dir, true), None);
+        assert_eq!(fast_workspace_rlib_selection(&dir, true, &[]), None);
         let tc = Toolchain {
             cargo: env!("CARGO").into(),
             rustc: option_env!("RUSTC").unwrap_or("rustc").into(),
@@ -4342,6 +4463,58 @@ mod tests {
             source: Source::Nightly,
         };
         assert_eq!(workspace_rlib_selection(&tc, &dir, &[], true, &[], RlibRoots::Library), Some(false));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fast_workspace_rlib_selection_handles_packages_and_bin_only_workspaces() {
+        let dir = store::test_dir("workspace-fast-rlib");
+        let lib = dir.join("crates/lib");
+        fs::create_dir_all(lib.join("src")).unwrap();
+        fs::write(lib.join("Cargo.toml"), "[package]\nname = 'lib'\nversion = '0.1.0'\n").unwrap();
+        fs::write(lib.join("src/lib.rs"), "").unwrap();
+        let app = dir.join("crates/app");
+        fs::create_dir_all(app.join("src")).unwrap();
+        fs::write(app.join("Cargo.toml"), "[package]\nname = 'app'\nversion = '0.1.0'\n").unwrap();
+        fs::write(app.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(dir.join("Cargo.toml"), "[workspace]\nresolver = '2'\nmembers = ['crates/*']\n").unwrap();
+
+        // `-p` selects member package names directly without spawning cargo metadata.
+        assert_eq!(fast_workspace_rlib_selection(&dir, false, &["app"]), Some(false));
+        assert_eq!(fast_workspace_rlib_selection(&dir, false, &["lib"]), Some(true));
+        assert_eq!(fast_workspace_rlib_selection(&dir, false, &["app", "lib"]), Some(true));
+        assert_eq!(fast_workspace_rlib_selection(&dir, false, &["app", "app"]), Some(false));
+        assert_eq!(fast_workspace_rlib_selection(&dir, false, &["lib", "missing"]), None);
+        assert_eq!(fast_workspace_rlib_selection(&dir, false, &["lib*"]), None);
+
+        // Single-package invocation inside member directory.
+        assert_eq!(fast_workspace_rlib_selection(&app, false, &["app"]), Some(false));
+        assert_eq!(fast_workspace_rlib_selection(&lib, false, &["lib"]), Some(true));
+        assert_eq!(fast_workspace_rlib_selection(&app, false, &["lib"]), None);
+
+        // Binary-only workspace returns Some(false) cleanly instead of None.
+        fs::remove_dir_all(&lib).unwrap();
+        assert_eq!(fast_workspace_rlib_selection(&dir, true, &[]), Some(false));
+        assert_eq!(fast_workspace_rlib_selection(&dir, false, &[]), Some(false));
+
+        // Unlisted path dependency (implicit workspace member) defers to Cargo.
+        let extra = dir.join("extra");
+        fs::create_dir_all(extra.join("src")).unwrap();
+        fs::write(extra.join("Cargo.toml"), "[package]\nname = 'extra'\nversion = '0.1.0'\n").unwrap();
+        fs::write(extra.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = 'app'\nversion = '0.1.0'\n[dependencies]\nextra = { path = '../../extra' }\n",
+        )
+        .unwrap();
+        assert_eq!(fast_workspace_rlib_selection(&dir, true, &[]), None);
+        // `-p app` still resolves `app` directly since `app` is the only selected root.
+        assert_eq!(fast_workspace_rlib_selection(&dir, false, &["app"]), Some(false));
+
+        // Complex glob defers to Cargo.
+        fs::write(dir.join("Cargo.toml"), "[workspace]\nresolver = '2'\nmembers = ['crates/*/sub']\n").unwrap();
+        assert_eq!(fast_workspace_rlib_selection(&dir, true, &[]), None);
+
         fs::remove_dir_all(dir).unwrap();
     }
 
