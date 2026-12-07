@@ -1,4 +1,4 @@
-//! Mach-O (arm64) object writing on top of the `object` crate.
+//! Mach-O (arm64 and x86-64) object writing on top of the `object` crate.
 
 use forge_codegen::{ApplePlatform, Arch, CompiledFunction, RelocKind, RelocTarget, Triple};
 use forge_ir::{DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
