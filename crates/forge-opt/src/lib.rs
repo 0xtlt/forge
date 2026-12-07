@@ -235,6 +235,7 @@ impl FuncFlags {
     const FP_HEAVY: u16 = 1 << 7;
     const DEALLOC: u16 = 1 << 8;
     const CALL_INDIRECT: u16 = 1 << 9;
+    const MEMCOPY: u16 = 1 << 10;
 
     fn compute(f: &Function, cx: &PassCtx) -> Self {
         let mut bits = 0u16;
@@ -249,19 +250,27 @@ impl FuncFlags {
                 match *f.inst(i) {
                     InstData::Load { .. } | InstData::AtomicLoad { .. } if check_load => bits |= Self::LOAD,
                     InstData::Store { .. } | InstData::AtomicStore { .. } => bits |= Self::STORE,
-                    InstData::MemOp { .. } => bits |= Self::MEMOP | Self::STORE,
+                    InstData::MemOp { kind, .. } => {
+                        bits |= Self::MEMOP | Self::STORE;
+                        if kind == forge_ir::MemOpKind::Copy {
+                            bits |= Self::MEMCOPY;
+                        }
+                    }
                     InstData::Invoke { .. } | InstData::LandingPad if check_unwind => bits |= Self::INVOKE,
                     InstData::Binary { op: forge_ir::BinaryOp::Fdiv, .. }
                     | InstData::Unary { op: forge_ir::UnaryOp::Sqrt, .. } => bits |= Self::FP_HEAVY,
                     InstData::CallIndirect { .. } => bits |= Self::CALL_INDIRECT,
                     InstData::Call { callee, .. } if bits & CALL_FLAGS != CALL_FLAGS => {
                         let d = cx.decls.func(callee);
-                        if bits & Self::MEMCMP == 0 && d.linkage == forge_ir::Linkage::Import && d.name == "memcmp" {
+                        let last = d.name.as_bytes().last().copied().unwrap_or(0);
+                        if last == b'p' && bits & Self::MEMCMP == 0 && d.linkage == forge_ir::Linkage::Import && d.name == "memcmp" {
                             bits |= Self::MEMCMP;
-                        } else if bits & Self::ALLOC == 0 && heapfwd::callee_is(cx.decls, callee, "__rust_alloc") {
-                            bits |= Self::ALLOC;
-                        } else if bits & Self::DEALLOC == 0 && heapfwd::callee_is(cx.decls, callee, "__rust_dealloc") {
-                            bits |= Self::DEALLOC;
+                        } else if last == b'c' {
+                            if bits & Self::ALLOC == 0 && heapfwd::callee_is(cx.decls, callee, "__rust_alloc") {
+                                bits |= Self::ALLOC;
+                            } else if bits & Self::DEALLOC == 0 && heapfwd::callee_is(cx.decls, callee, "__rust_dealloc") {
+                                bits |= Self::DEALLOC;
+                            }
                         }
                     }
                     _ => {}
@@ -355,7 +364,7 @@ impl Requirement {
             Self::ParamPair => f.layout.iter().skip(1).any(|&b| f.block_params(b).len() >= 2),
             Self::Loop => flags.unwrap().has(FuncFlags::LOOP),
             Self::HasAllocDealloc => flags.unwrap().has_all(FuncFlags::ALLOC | FuncFlags::DEALLOC),
-            Self::HasAllocMemOp => flags.unwrap().has_all(FuncFlags::ALLOC | FuncFlags::MEMOP),
+            Self::HasAllocMemOp => flags.unwrap().has_all(FuncFlags::ALLOC | FuncFlags::MEMCOPY),
             Self::HasMemOp => flags.unwrap().has(FuncFlags::MEMOP),
             Self::HasStoreOrMemOp => flags.unwrap().has(FuncFlags::STORE),
             Self::HasMemcmp => flags.unwrap().has(FuncFlags::MEMCMP),
@@ -1225,7 +1234,7 @@ fn run_pipeline(
                     }
                 } else if let Some(fl) = &mut cached_flags {
                     if step.adds_memop {
-                        fl.0 |= FuncFlags::MEMOP | FuncFlags::STORE;
+                        fl.0 |= FuncFlags::MEMOP | FuncFlags::MEMCOPY | FuncFlags::STORE;
                     }
                     if step.may_drop_loop && fl.has(FuncFlags::LOOP) && (func.layout.len() < 2 || !util::may_have_loops(func)) {
                         fl.0 &= !FuncFlags::LOOP;
@@ -1360,28 +1369,47 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         return;
     }
     module.decls.x86_64 = triple.starts_with("x86_64-");
+    let timing = options().time;
+    let mut mod_phases: Vec<(&'static str, f64)> = Vec::new();
+    let mut record = |name: &'static str, t0: Option<Instant>| {
+        if let Some(t0) = t0 {
+            mod_phases.push((name, t0.elapsed().as_secs_f64() * 1e3));
+        }
+    };
     if level >= OptLevel::O2 && options().switch_lut {
+        let t0 = timing.then(Instant::now);
         switch_lut::run(module);
+        record("switch_lut(early)", t0);
         if options().verify_each {
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("switch_lut (early): {e}"));
         }
     }
+    let t0 = timing.then(Instant::now);
     inline::optimize_module_staged(module, level, after_inline, false, policy);
+    record("inline+pipelines", t0);
     if level >= OptLevel::O2 {
         if options().switch_lut {
+            let t0 = timing.then(Instant::now);
             switch_lut::run(module);
+            record("switch_lut(late)", t0);
             if options().verify_each {
                 forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("switch_lut (late): {e}"));
             }
         }
         // Apple arm64 already turns these bit steps into a single hardware CRC.
         if triple.starts_with("x86_64") || (triple.starts_with("aarch64") && triple.contains("linux")) {
+            let t0 = timing.then(Instant::now);
             crc::run(module, level);
+            record("crc", t0);
         }
         if options().const_merge {
+            let t0 = timing.then(Instant::now);
             merge_funcs::dedup_anon_data(module);
+            record("dedup_anon_data", t0);
         }
+        let t0 = timing.then(Instant::now);
         cold_outline::run(module);
+        record("cold_outline", t0);
         if options().verify_each {
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("cold outlining: {e}"));
         }
@@ -1389,27 +1417,43 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         // under `-Copt-level=s`/`z`, and not on wasm32 (`ptr_32`), where
         // ordinary calls and bulk memory ops need no shadow-stack frame.
         if policy.size_level() == 0 && !module.decls.ptr_32 {
+            let t0 = timing.then(Instant::now);
             let windows = triple.contains("-windows-");
             let win64 = windows && triple.starts_with("x86_64");
             fastpath::run(module, level, win64, !windows && !triple.starts_with("wasm"));
+            record("fastpath", t0);
         }
         if !module.decls.ptr_32 {
+            let t0 = timing.then(Instant::now);
             pgo_split::run(module);
+            record("pgo_split", t0);
             if options().verify_each {
                 forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("pgo hot/cold splitting: {e}"));
             }
         }
+        let t0 = timing.then(Instant::now);
         merge_funcs::run_sized(module, policy.size_level());
+        record("merge_funcs", t0);
+        let t0 = timing.then(Instant::now);
         cold_args::run(module);
+        record("cold_args", t0);
+        let t0 = timing.then(Instant::now);
         sret_promote_and_clean(module, level);
+        record("sret_promote", t0);
         if options().verify_each {
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("late module optimization: {e}"));
         }
     }
     if module.decls.whole_program && module.decls.unwind {
+        let t0 = timing.then(Instant::now);
         fnattr::mark_local_nounwind(module);
+        record("mark_local_nounwind", t0);
     }
-    if options().time {
+    if timing {
+        eprintln!("forge-opt module phases (wall ms):");
+        for (name, ms) in mod_phases {
+            eprintln!("  {name:<22} {ms:>10.2} ms");
+        }
         print_timings();
     }
 }

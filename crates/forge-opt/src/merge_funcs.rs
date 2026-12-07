@@ -110,6 +110,7 @@ fn canonical_inst(mut d: InstData) -> InstData {
 
 fn same_tables(f: &Function, g: &Function) -> bool {
     f.sig == g.sig
+        && f.opt_cap == g.opt_cap
         && f.aarch64_fp16 == g.aarch64_fp16
         && f.stack_protector == g.stack_protector
         && f.insts.len() == g.insts.len()
@@ -123,17 +124,65 @@ fn same_tables(f: &Function, g: &Function) -> bool {
         && f.switches == g.switches
 }
 
-fn exact_fingerprint(f: &Function, decl: &FuncDecl) -> u64 {
+fn same_pre_late_facts(f: &Function, g: &Function) -> bool {
+    f.ro_args == g.ro_args
+        && f.noalias_args == g.noalias_args
+        && f.deref_args == g.deref_args
+        && f.pgo_entry_count == g.pgo_entry_count
+        && f.pgo_block_counts == g.pgo_block_counts
+}
+
+/// Sentinel class id used to mask candidate callees during structural bucketing.
+const CAND_PLACEHOLDER: u32 = u32::MAX - 1;
+const NOT_CAND: u32 = u32::MAX;
+
+/// Structural fingerprint of `f` where calls to candidate functions are
+/// replaced with `CAND_PLACEHOLDER` (ignoring which specific candidate each
+/// call targets, while keeping fixed non-candidate callees exact).
+fn structural_fingerprint(f: &Function, decl: &FuncDecl, is_cand: &[bool], pre_late: bool) -> u64 {
     let mut h = FxHasher::default();
     f.sig.hash(&mut h);
+    f.opt_cap.hash(&mut h);
     f.aarch64_fp16.hash(&mut h);
     f.stack_protector.hash(&mut h);
     (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue).hash(&mut h);
+    if pre_late {
+        f.ro_args.hash(&mut h);
+        f.noalias_args.hash(&mut h);
+        f.deref_args.hash(&mut h);
+    }
     f.pool.hash(&mut h);
+    f.insts.len().hash(&mut h);
     for &d in &f.insts {
-        canonical_inst(d).hash(&mut h);
+        let mut d = canonical_inst(d);
+        if let InstData::Call { callee, .. } = &mut d
+            && is_cand[callee.index()]
+        {
+            *callee = FuncId::new(CAND_PLACEHOLDER as usize);
+        }
+        d.hash(&mut h);
     }
     h.finish()
+}
+
+fn same_insts_modulo(f: &Function, g: &Function, class: &[u32]) -> bool {
+    f.insts.len() == g.insts.len()
+        && f.insts.iter().zip(&g.insts).all(|(&a, &b)| {
+            let mut a = canonical_inst(a);
+            let mut b = canonical_inst(b);
+            if let (InstData::Call { callee: ca, .. }, InstData::Call { callee: cb, .. }) = (&mut a, &mut b) {
+                let ka = class[ca.index()];
+                let kb = class[cb.index()];
+                if ka != NOT_CAND || kb != NOT_CAND {
+                    if ka != kb {
+                        return false;
+                    }
+                    *ca = FuncId::new(CAND_PLACEHOLDER as usize);
+                    *cb = FuncId::new(CAND_PLACEHOLDER as usize);
+                }
+            }
+            a == b
+        })
 }
 
 /// An unused trailing ABI argument can keep two monomorphizations from
@@ -191,10 +240,19 @@ fn trim_unused_trailing_params(m: &mut Module, candidates: &[FuncId]) {
     }
 }
 
+pub(crate) fn merge_direct_duplicates_pre_late(m: &mut Module) {
+    merge_direct_duplicates_impl(m, true);
+}
+
 fn merge_direct_duplicates(m: &mut Module) {
+    merge_direct_duplicates_impl(m, false);
+}
+
+fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool) {
     // These entry points may be named by something other than a direct
     // call, even when they have local linkage.
-    let mut address_taken = BitSet::new(m.decls.funcs.len());
+    let nf = m.decls.funcs.len();
+    let mut address_taken = BitSet::new(nf);
     if let Some(id) = m.decls.personality.or_else(|| m.decls.func_by_name("rust_eh_personality")) {
         address_taken.insert(id.index());
     }
@@ -248,78 +306,213 @@ fn merge_direct_duplicates(m: &mut Module) {
         }
     }
     let whole = m.decls.whole_program;
+    let personality = m.decls.personality.or_else(|| m.decls.func_by_name("rust_eh_personality"));
     let candidates: Vec<_> = m.defined_funcs().filter_map(|(id, f)| {
         let decl = m.decls.func(id);
         (decl.linkage == Linkage::Local
-            && !address_taken.contains(id.index())
+            && Some(id) != personality
+            && decl.name != "rust_eh_personality"
             // Outside whole-program mode, keep individually named no-inline
-            // entries. In whole-program mode, identical `#[inline(never)]`
-            // bodies from separate crates (e.g. `RawVec::finish_grow`) can
-            // safely share one entry point.
-            && (whole || decl.inline != InlineHint::Never)
+            // and address-taken entries untouched. In whole-program mode,
+            // identical cross-crate monomorphizations (including vtable /
+            // drop_glue entries) join the bisimulation: direct calls rewrite to
+            // the canonical representative, and address-taken duplicates shrink
+            // to tiny forwarding thunks so their addresses stay distinct.
+            && (whole || (!address_taken.contains(id.index()) && decl.inline != InlineHint::Never))
             && !decl.name.starts_with("__forge_")
             && decl.sig == f.sig).then_some(id)
     }).collect();
-    trim_unused_trailing_params(m, &candidates);
-    let mut buckets = FxHashMap::<u64, SmallVec<[FuncId; 1]>>::default();
-    let mut canonical: Vec<_> = (0..m.decls.funcs.len()).map(FuncId::new).collect();
-    // Redirecting calls can expose another layer of equal wrappers.
-    for _ in 0..3 {
-        buckets.clear();
-        let live_cands: Vec<FuncId> = candidates.iter().copied().filter(|&id| m.body(id).is_some()).collect();
-        let nc = live_cands.len();
-        let threads = forge_ir::threads::limit().min(nc / 64 + 1);
-        let hashes: Vec<u64> = if threads <= 1 {
-            live_cands.iter().map(|&id| exact_fingerprint(m.body(id).unwrap(), m.decls.func(id))).collect()
-        } else {
-            let out: Vec<std::sync::atomic::AtomicU64> = (0..nc).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let m_ref = &*m;
-            forge_ir::threads::run(threads, || {
-                loop {
-                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if k >= nc {
-                        break;
-                    }
-                    let id = live_cands[k];
-                    let h = exact_fingerprint(m_ref.body(id).unwrap(), m_ref.decls.func(id));
-                    out[k].store(h, std::sync::atomic::Ordering::Relaxed);
+    if candidates.len() < 2 {
+        return;
+    }
+    if !pre_late {
+        let direct_only: Vec<_> = candidates.iter().copied().filter(|id| !address_taken.contains(id.index())).collect();
+        trim_unused_trailing_params(m, &direct_only);
+    }
+    let mut is_cand = vec![false; nf];
+    for &id in &candidates {
+        is_cand[id.index()] = true;
+    }
+    // Step 1: coarse structural partition ignoring which candidate callee a
+    // direct call targets (fixed non-candidate callees stay exact).
+    let nc = candidates.len();
+    let threads = forge_ir::threads::limit().min(nc / 64 + 1);
+    let hashes: Vec<u64> = if threads <= 1 {
+        candidates
+            .iter()
+            .map(|&id| structural_fingerprint(m.body(id).unwrap(), m.decls.func(id), &is_cand, pre_late))
+            .collect()
+    } else {
+        let out: Vec<std::sync::atomic::AtomicU64> = (0..nc).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+        let next = AtomicUsize::new(0);
+        let m_ref = &*m;
+        let is_cand_ref = &is_cand;
+        forge_ir::threads::run(threads, || {
+            loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                if k >= nc {
+                    break;
                 }
-            });
-            out.into_iter().map(|a| a.into_inner()).collect()
-        };
-        let mut changed = false;
-        for (&id, h) in live_cands.iter().zip(hashes) {
+                let id = candidates[k];
+                let h = structural_fingerprint(m_ref.body(id).unwrap(), m_ref.decls.func(id), is_cand_ref, pre_late);
+                out[k].store(h, Ordering::Relaxed);
+            }
+        });
+        out.into_iter().map(|a| a.into_inner()).collect()
+    };
+    let all_same: Vec<u32> = is_cand.iter().map(|&c| if c { CAND_PLACEHOLDER } else { NOT_CAND }).collect();
+    let mut class: Vec<u32> = vec![NOT_CAND; nf];
+    let mut groups: Vec<SmallVec<[FuncId; 2]>> = Vec::new();
+    let mut buckets = FxHashMap::<u64, SmallVec<[u32; 1]>>::with_capacity_and_hasher(nc, Default::default());
+    for (&id, h) in candidates.iter().zip(hashes) {
+        let f = m.body(id).unwrap();
+        let decl = m.decls.func(id);
+        let bucket = buckets.entry(h).or_default();
+        if let Some(&gid) = bucket.iter().find(|&&gid| {
+            let rep = groups[gid as usize][0];
+            let d = m.decls.func(rep);
+            let g = m.body(rep).unwrap();
+            (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue) == (d.nounwind, d.noreturn, d.cold, d.drop_glue)
+                && same_tables(f, g)
+                && (!pre_late || same_pre_late_facts(f, g))
+                && (whole || f.emit_order == g.emit_order)
+                && same_insts_modulo(f, g, &all_same)
+        }) {
+            class[id.index()] = gid;
+            groups[gid as usize].push(id);
+        } else {
+            let gid = groups.len() as u32;
+            class[id.index()] = gid;
+            groups.push(SmallVec::from_slice(&[id]));
+            bucket.push(gid);
+        }
+    }
+    let mut multi: Vec<SmallVec<[FuncId; 2]>> = groups.into_iter().filter(|g| g.len() > 1).collect();
+    if multi.is_empty() {
+        return;
+    }
+    let mut next_class = nc as u32;
+    // Pre-extract each non-singleton candidate's sequence of candidate callees
+    // (guaranteed to align 1:1 across members of the same structural group).
+    let mut callees: FxHashMap<FuncId, SmallVec<[FuncId; 4]>> = FxHashMap::default();
+    for grp in &multi {
+        for &id in grp {
             let f = m.body(id).unwrap();
-            let decl = m.decls.func(id);
-            let bucket = buckets.entry(h).or_default();
-            if let Some(&rep) = bucket.iter().find(|&&rep| {
-                let d = m.decls.func(rep);
-                let g = m.body(rep).unwrap();
-                (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue) == (d.nounwind, d.noreturn, d.cold, d.drop_glue)
-                    && same_tables(f, g)
-                    && (whole || f.emit_order == g.emit_order)
-                    && f.insts.iter().map(|&d| canonical_inst(d)).eq(g.insts.iter().map(|&d| canonical_inst(d)))
-            }) {
-                canonical[id.index()] = rep;
-                m.bodies[id.index()] = None;
-                changed = true;
+            let list: SmallVec<[FuncId; 4]> = f
+                .insts
+                .iter()
+                .filter_map(|d| match *d {
+                    InstData::Call { callee, .. } if is_cand[callee.index()] => Some(callee),
+                    _ => None,
+                })
+                .collect();
+            callees.insert(id, list);
+        }
+    }
+    // Step 2: partition refinement (bisimulation) to fixpoint. Handles
+    // self-recursion, mutual recursion, and arbitrarily deep call chains.
+    loop {
+        let mut split_any = false;
+        let mut next_multi: Vec<SmallVec<[FuncId; 2]>> = Vec::with_capacity(multi.len());
+        let mut reclass: Vec<(FuncId, u32)> = Vec::new();
+        for grp in multi {
+            let first_callees = &callees[&grp[0]];
+            if first_callees.is_empty() {
+                next_multi.push(grp);
+                continue;
+            }
+            type SigGroup = (SmallVec<[u32; 4]>, SmallVec<[FuncId; 2]>);
+            let mut sub: Vec<SigGroup> = Vec::new();
+            for &id in &grp {
+                let sig: SmallVec<[u32; 4]> = callees[&id].iter().map(|c| class[c.index()]).collect();
+                if let Some((_, members)) = sub.iter_mut().find(|(s, _)| *s == sig) {
+                    members.push(id);
+                } else {
+                    sub.push((sig, SmallVec::from_slice(&[id])));
+                }
+            }
+            if sub.len() == 1 {
+                next_multi.push(grp);
             } else {
-                bucket.push(id);
+                split_any = true;
+                for (idx, (_, members)) in sub.into_iter().enumerate() {
+                    if idx > 0 {
+                        let cid = next_class;
+                        next_class += 1;
+                        for &id in &members {
+                            reclass.push((id, cid));
+                        }
+                    }
+                    if members.len() > 1 {
+                        next_multi.push(members);
+                    }
+                }
             }
         }
-        if !changed {
+        for (id, cid) in reclass {
+            class[id.index()] = cid;
+        }
+        multi = next_multi;
+        if !split_any || multi.is_empty() {
             break;
         }
-        for f in m.bodies.iter_mut().flatten() {
-            for d in &mut f.insts {
-                if let InstData::Call { callee, .. } = d {
-                    // Every remaining reference named a live body before
-                    // this round. Representatives are chosen in ID order.
-                    *callee = canonical[callee.index()];
-                }
+    }
+    if multi.is_empty() {
+        return;
+    }
+    let mut canonical: Vec<_> = (0..nf).map(FuncId::new).collect();
+    let mut thunks: Vec<(FuncId, FuncId)> = Vec::new();
+    for grp in multi {
+        // Prefer an address-taken member as representative so non-address-taken
+        // duplicates can be deleted outright without adding a thunk.
+        let rep = grp.iter().copied().find(|id| address_taken.contains(id.index())).unwrap_or(grp[0]);
+        for &dup in &grp {
+            if dup == rep {
+                continue;
+            }
+            canonical[dup.index()] = rep;
+            if !address_taken.contains(dup.index()) {
+                m.bodies[dup.index()] = None;
+            } else if let Some(f) = m.body(dup)
+                && f.num_live_insts() > 10
+                && f.sig.variadic_from.is_none()
+                && f.sig.call_conv == CallConv::default()
+                && !f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }))
+            {
+                thunks.push((dup, rep));
             }
         }
+    }
+    for f in m.bodies.iter_mut().flatten() {
+        for d in &mut f.insts {
+            if let InstData::Call { callee, .. } = d {
+                *callee = canonical[callee.index()];
+            }
+        }
+    }
+    for (dup, rep) in thunks {
+        let d = m.decls.func(dup);
+        let old = m.body(dup).unwrap();
+        let mut thunk = Function::new_with_ptr(d.name.clone(), d.sig.clone(), m.decls.ptr_32);
+        thunk.aarch64_fp16 = old.aarch64_fp16;
+        thunk.stack_protector = old.stack_protector;
+        thunk.opt_cap = old.opt_cap;
+        if pre_late {
+            thunk.ro_args = old.ro_args.clone();
+            thunk.noalias_args = old.noalias_args.clone();
+            thunk.deref_args = old.deref_args.clone();
+        }
+        let b = thunk.append_block();
+        let vals: Vec<_> = d.sig.params.iter().map(|p| thunk.append_block_param(b, p.ty)).collect();
+        let returns: Vec<_> = d.sig.returns.iter().map(|p| p.ty).collect();
+        let list = thunk.make_list(&vals);
+        let call = thunk.make_inst(InstData::Call { callee: rep, args: list }, &returns);
+        thunk.append_inst(b, call);
+        let rets: Vec<_> = thunk.inst_results(call).collect();
+        let rlist = thunk.make_list(&rets);
+        let ret = thunk.make_inst(InstData::Return { args: rlist }, &[]);
+        thunk.append_inst(b, ret);
+        m.define_func(dup, thunk);
     }
 }
 
@@ -332,12 +525,16 @@ pub fn run(m: &mut Module) {
 /// warm local functions (and in single-crate builds) under `-Os`/`-Oz`
 /// (`size_level > 0`).
 pub fn run_sized(m: &mut Module, size_level: u8) {
+    let timing = crate::options().time;
+    let t0 = timing.then(std::time::Instant::now);
     if std::env::var_os("FORGE_NO_ICF").is_none() {
         merge_direct_duplicates(m);
     }
+    let direct_ms = t0.map(|t| t.elapsed().as_secs_f64() * 1e3);
     let allow_warm_param = size_level >= 1;
     let allow_warm_shared = size_level >= 2;
     let mut cached_uses = None;
+    let t1 = timing.then(std::time::Instant::now);
     if std::env::var_os("FORGE_NO_PARAM_MERGE").is_none() {
         // Run constant-parameterized merging first so callers of a merged
         // group stay direct calls rather than becoming indirect through a
@@ -350,7 +547,13 @@ pub fn run_sized(m: &mut Module, size_level: u8) {
             }
         }
     }
+    let param_ms = t1.map(|t| t.elapsed().as_secs_f64() * 1e3);
+    let t2 = timing.then(std::time::Instant::now);
     merge_shared_callees_with_uses(m, cached_uses, allow_warm_shared);
+    let shared_ms = t2.map(|t| t.elapsed().as_secs_f64() * 1e3);
+    if timing && let (Some(d), Some(p), Some(s)) = (direct_ms, param_ms, shared_ms) {
+        eprintln!("  merge_funcs breakdown: direct={d:.1}ms param={p:.1}ms shared={s:.1}ms");
+    }
 }
 
 #[cfg(test)]
@@ -436,6 +639,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
     let match_bucket = |bucket: &[usize], m: &Module| -> Vec<SharedPlan> {
         let mut out = Vec::new();
         let mut done = vec![false; bucket.len()];
+        const MAX_MISSES: usize = 128;
         for (k, &rep_si) in bucket.iter().enumerate() {
             if done[k] {
                 continue;
@@ -448,7 +652,10 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
             let nconsts = rep_sk.consts.len();
             let mut group_si = vec![rep_si];
             type ParamCandidate = (isize, usize, Vec<SmallVec<[usize; 2]>>, Vec<SmallVec<[usize; 2]>>);
+            let mut call_varies = vec![false; ncalls];
+            let mut const_varies = vec![false; nconsts];
             let mut best: ParamCandidate = (0, 0, Vec::new(), Vec::new());
+            let mut misses = 0usize;
             for j in k + 1..bucket.len() {
                 if done[j] {
                     continue;
@@ -459,6 +666,10 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
                 if (d.nounwind, d.noreturn, d.cold, d.drop_glue) != (r.nounwind, r.noreturn, r.cold, r.drop_glue)
                     || !rep_sk.same_structure(cand_sk, f, g)
                 {
+                    misses += 1;
+                    if misses >= MAX_MISSES {
+                        break;
+                    }
                     continue;
                 }
                 let mut call_tuples: Vec<SmallVec<[FuncId; 8]>> = Vec::new();
@@ -466,15 +677,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
                 let mut too_many = false;
                 for ci in 0..ncalls {
                     let c0 = rep_sk.calls[ci].1;
-                    let mut differs = cand_sk.calls[ci].1 != c0;
-                    if !differs {
-                        for &msi in &group_si[1..] {
-                            if skels[msi].1.calls[ci].1 != c0 {
-                                differs = true;
-                                break;
-                            }
-                        }
-                    }
+                    let differs = call_varies[ci] || cand_sk.calls[ci].1 != c0;
                     if !differs {
                         continue;
                     }
@@ -495,22 +698,17 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
                     }
                 }
                 if too_many || call_slots.is_empty() {
+                    misses += 1;
+                    if misses >= MAX_MISSES {
+                        break;
+                    }
                     continue;
                 }
                 let mut const_tuples: Vec<SmallVec<[(InstData, Type); 8]>> = Vec::new();
                 let mut const_slots: Vec<SmallVec<[usize; 2]>> = Vec::new();
                 for ci in 0..nconsts {
                     let c0 = (rep_sk.consts[ci].2, rep_sk.consts[ci].3);
-                    let mut differs = (cand_sk.consts[ci].2, cand_sk.consts[ci].3) != c0;
-                    if !differs {
-                        for &msi in &group_si[1..] {
-                            let cm = &skels[msi].1.consts[ci];
-                            if (cm.2, cm.3) != c0 {
-                                differs = true;
-                                break;
-                            }
-                        }
-                    }
+                    let differs = const_varies[ci] || (cand_sk.consts[ci].2, cand_sk.consts[ci].3) != c0;
                     if !differs {
                         continue;
                     }
@@ -533,7 +731,21 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
                     }
                 }
                 if too_many {
+                    misses += 1;
+                    if misses >= MAX_MISSES {
+                        break;
+                    }
                     continue;
+                }
+                for slots in &call_slots {
+                    for &ci in slots {
+                        call_varies[ci] = true;
+                    }
+                }
+                for slots in &const_slots {
+                    for &ci in slots {
+                        const_varies[ci] = true;
+                    }
                 }
                 group_si.push(cand_si);
                 let thunk_cost = (2 * call_slots.len() + const_slots.len() + 2) as isize;
@@ -1135,6 +1347,7 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
     let match_bucket = |bucket: &[usize], m: &Module| {
         let mut groups = Vec::<ParamPlan>::new();
         let mut done = vec![false; bucket.len()];
+        const MAX_MISSES: usize = 128;
         for (k, &rep_si) in bucket.iter().enumerate() {
             if done[k] {
                 continue;
@@ -1146,7 +1359,9 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
             let nconsts = rep_sk.consts.len();
             let mut group_si = vec![rep_si];
             let mut group_ids = vec![rep];
+            let mut const_varies = vec![false; nconsts];
             let mut best: (isize, usize, Vec<SmallVec<[usize; 2]>>) = (0, 0, Vec::new());
+            let mut misses = 0usize;
             for j in k + 1..bucket.len() {
                 if done[j] {
                     continue;
@@ -1157,6 +1372,10 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
                 if (d.nounwind, d.noreturn, d.cold, d.drop_glue) != (r.nounwind, r.noreturn, r.cold, r.drop_glue)
                     || !rep_sk.same_structure(cand_sk, f, g)
                 {
+                    misses += 1;
+                    if misses >= MAX_MISSES {
+                        break;
+                    }
                     continue;
                 }
                 // Check which const slots differ across `group_si + [cand_si]`
@@ -1173,16 +1392,7 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
                 let mut too_many = false;
                 for ci in 0..nconsts {
                     let c0 = (rep_sk.consts[ci].2, rep_sk.consts[ci].3);
-                    let mut differs = (cand_sk.consts[ci].2, cand_sk.consts[ci].3) != c0;
-                    if !differs {
-                        for &msi in &group_si[1..] {
-                            let cm = &skels[msi].1.consts[ci];
-                            if (cm.2, cm.3) != c0 {
-                                differs = true;
-                                break;
-                            }
-                        }
-                    }
+                    let differs = const_varies[ci] || (cand_sk.consts[ci].2, cand_sk.consts[ci].3) != c0;
                     if !differs {
                         continue;
                     }
@@ -1204,7 +1414,16 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
                     }
                 }
                 if too_many {
+                    misses += 1;
+                    if misses >= MAX_MISSES {
+                        break;
+                    }
                     continue;
+                }
+                for slots in &param_slots {
+                    for &ci in slots {
+                        const_varies[ci] = true;
+                    }
                 }
                 group_si.push(cand_si);
                 group_ids.push(cid);

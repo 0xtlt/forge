@@ -952,11 +952,85 @@ fn run_on_func(f: &mut Function, decls: &mut ModuleDecls) -> bool {
     changed
 }
 
+/// Cheap read-only check for whether `f` contains any switch or brif equality
+/// chain that `run_on_func` might lower.
+fn may_lower_func(f: &Function) -> bool {
+    let mut has_switch = false;
+    let mut brifs = 0usize;
+    for &b in &f.layout {
+        let Some(t) = f.terminator(b) else { continue };
+        match *f.inst(t) {
+            InstData::Switch { table, .. } if f.switches[table.index()].cases.len() >= MIN_INT_CASES => {
+                has_switch = true;
+                break;
+            }
+            InstData::Brif { .. } => {
+                brifs += 1;
+            }
+            _ => {}
+        }
+    }
+    if has_switch {
+        return true;
+    }
+    if brifs < MIN_INT_CASES {
+        return false;
+    }
+    let mut preds = vec![0u32; f.blocks.len()];
+    for &blk in &f.layout {
+        for s in f.successors(blk) {
+            preds[s.index()] += 1;
+        }
+    }
+    for &b in &f.layout {
+        if matches!(f.terminator(b).map(|t| f.inst(t)), Some(InstData::Brif { .. }))
+            && match_brif_chain(f, b, &preds).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Run switch-to-lookup-table lowering across all defined functions in `m`.
 pub fn run(m: &mut Module) -> bool {
-    let mut any = false;
     let nf = m.bodies.len();
-    for idx in 0..nf {
+    let threads = forge_ir::threads::limit().min(nf / 64 + 1);
+    let candidates: Vec<usize> = if threads <= 1 {
+        (0..nf)
+            .filter(|&idx| m.bodies[idx].as_ref().is_some_and(may_lower_func))
+            .collect()
+    } else {
+        let chunk = nf.div_ceil(threads);
+        let slots: Vec<std::sync::Mutex<Vec<usize>>> =
+            (0..threads).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let bodies = &m.bodies;
+        forge_ir::threads::run(threads, || {
+            loop {
+                let cid = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if cid >= threads {
+                    break;
+                }
+                let start = (cid * chunk).min(nf);
+                let end = (start + chunk).min(nf);
+                let mut hit = Vec::new();
+                for (off, body) in bodies[start..end].iter().enumerate() {
+                    if body.as_ref().is_some_and(may_lower_func) {
+                        hit.push(start + off);
+                    }
+                }
+                *slots[cid].lock().unwrap() = hit;
+            }
+        });
+        let mut out = Vec::new();
+        for slot in slots {
+            out.extend(slot.into_inner().unwrap());
+        }
+        out
+    };
+    let mut any = false;
+    for idx in candidates {
         if let Some(mut f) = m.bodies[idx].take() {
             let changed = run_on_func(&mut f, &mut m.decls);
             m.bodies[idx] = Some(f);

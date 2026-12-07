@@ -1613,6 +1613,16 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             inline_late_calls(m, &lates, level, &attrs);
         }
     }
+    // In whole-program builds, collapse identical cross-crate monomorphizations
+    // (including self- and mutually-recursive families) before argfacts, whole-
+    // module fnattr solving, and the late per-function pipeline so duplicate
+    // bodies are optimized and codegen'd once.
+    if m.decls.whole_program && level >= OptLevel::O2 && std::env::var_os("FORGE_NO_ICF").is_none() {
+        if crate::options().const_merge {
+            crate::merge_funcs::dedup_anon_data(m);
+        }
+        crate::merge_funcs::merge_direct_duplicates_pre_late(m);
+    }
     // The calls are final: parameters that always receive a private slot
     // of their caller become `noalias` and dereferenceable.
     if level >= OptLevel::O2 && std::env::var_os("FORGE_NO_ARGFACTS").is_none() {

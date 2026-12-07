@@ -49,6 +49,9 @@ fn guard_distance(ty: Type, step: u128) -> Option<(bool, u128)> {
 /// that contains a `select` (so canonicalizing reductions via `instcombine`
 /// before `find` could actually help).
 fn has_small_loop_with_select(f: &Function) -> bool {
+    if !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Select { .. })) {
+        return false;
+    }
     let ana = crate::util::analyses_loops(f);
     ana.li().loops.iter().any(|l| {
         (l.blocks.len() == 1 || l.blocks.len() == 2)

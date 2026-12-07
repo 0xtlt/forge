@@ -39,13 +39,26 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
         return false;
     }
-    let mut tried: Vec<Block> = Vec::new();
+    // Constant-data peeling requires a read-only data pointer on an entry edge.
+    let ptr_ty = f.ptr_ty();
+    let has_rodata_arg = f.layout.iter().any(|&b| {
+        f.terminator(b).is_some_and(|t| {
+            (0..num_edges(f, t)).any(|e| {
+                f.list(edge(f, t, e).args)
+                    .iter()
+                    .any(|&a| f.value_type(a) == ptr_ty && rodata(f, cx, a))
+            })
+        })
+    });
     let mut changed = false;
-    for _ in 0..8 {
-        match peel_some_loop(f, cx, &mut tried) {
-            Some(true) => changed = true,
-            Some(false) => {}
-            None => break,
+    if has_rodata_arg {
+        let mut tried: Vec<Block> = Vec::new();
+        for _ in 0..8 {
+            match peel_some_loop(f, cx, &mut tried) {
+                Some(true) => changed = true,
+                Some(false) => {}
+                None => break,
+            }
         }
     }
     let mut tried_first: Vec<Block> = Vec::new();

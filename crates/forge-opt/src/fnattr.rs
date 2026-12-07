@@ -129,30 +129,172 @@ fn has_unwind_edge(f: &Function, invoking: Option<Inst>, quiet: &impl Fn(FuncId)
     invoking.is_some_and(|c| !matches!(*f.inst(c), InstData::Call { callee, .. } if quiet(callee)))
 }
 
+/// Evaluate [`body_nounwind`] and collect every non-self, non-declared-nounwind
+/// callee encountered on blocks reachable under `known` (both non-invoking and
+/// invoking calls). Only changes to those callees can ever flip a `true` result
+/// to `false`.
+fn body_nounwind_deps(
+    f: &Function,
+    me: FuncId,
+    decls: &ModuleDecls,
+    known: &dyn Fn(FuncId) -> bool,
+    deps: &mut Vec<u32>,
+) -> bool {
+    let quiet = |callee: FuncId| callee == me || decls.func(callee).nounwind || known(callee);
+    let Some(entry) = f.entry_block() else { return true };
+    let mut seen = vec![false; f.blocks.len()];
+    seen[entry.index()] = true;
+    let mut stack = vec![entry];
+    while let Some(b) = stack.pop() {
+        let invoking = f.invoking_call(b);
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Call { callee, .. } => {
+                    if Some(i) != invoking {
+                        if !quiet(callee) {
+                            return false;
+                        }
+                        if callee != me && !decls.func(callee).nounwind {
+                            deps.push(callee.index() as u32);
+                        }
+                    } else if callee != me && !decls.func(callee).nounwind {
+                        deps.push(callee.index() as u32);
+                    }
+                }
+                InstData::CallIndirect { .. } if Some(i) != invoking => return false,
+                _ => {}
+            }
+        }
+        let Some(t) = f.terminator(b) else { continue };
+        let mut reach = |s: Block| {
+            if !std::mem::replace(&mut seen[s.index()], true) {
+                stack.push(s);
+            }
+        };
+        match *f.inst(t) {
+            InstData::Invoke { normal, unwind, .. } => {
+                reach(normal.block);
+                if has_unwind_edge(f, invoking, &quiet) {
+                    reach(unwind.block);
+                }
+            }
+            _ => f.for_each_dest(t, |bc| reach(bc.block)),
+        }
+    }
+    true
+}
+
 /// [`body_nounwind`] for a whole module, cycles included (greatest fixpoint).
 /// `proven` holds any already settled proofs for this set of bodies.
 pub(crate) fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls, locals_only: bool, proven: &[bool]) -> Vec<bool> {
     let n = decls.funcs.len();
-    let mut nu: Vec<bool> = (0..n).map(|i| bodies.get(i).is_some_and(|b| b.is_some())
-        && (!locals_only || decls.funcs[i].linkage == Linkage::Local)).collect();
     if !decls.unwind {
         return vec![false; n];
     }
-    loop {
-        let mut changed = false;
-        for (i, b) in bodies.iter().enumerate() {
-            let Some(b) = b else { continue };
-            if nu[i] && !proven.get(i).copied().unwrap_or(false)
-                && !body_nounwind(b, FuncId::new(i), decls, &|g| nu[g.index()])
-            {
-                nu[i] = false;
-                changed = true;
+    let mut nu: Vec<bool> = (0..n)
+        .map(|i| bodies.get(i).is_some_and(|b| b.is_some()) && (!locals_only || decls.funcs[i].linkage == Linkage::Local))
+        .collect();
+    let check_ids: Vec<usize> = (0..n)
+        .filter(|&i| nu[i] && !proven.get(i).copied().unwrap_or(false))
+        .collect();
+    let nc = check_ids.len();
+    if nc == 0 {
+        return nu;
+    }
+    // Round 1 in parallel: check every candidate against the initial optimistic
+    // `nu` and record the callees that each surviving candidate depends on.
+    let threads = forge_ir::threads::limit().min(nc / 64 + 1);
+    let mut per_cand_deps: Vec<Option<Vec<u32>>> = vec![None; nc];
+    if threads <= 1 {
+        for (pos, &fi) in check_ids.iter().enumerate() {
+            let b = bodies[fi].as_ref().unwrap();
+            let mut deps = Vec::new();
+            if body_nounwind_deps(b, FuncId::new(fi), decls, &|g| nu[g.index()], &mut deps) {
+                deps.sort_unstable();
+                deps.dedup();
+                per_cand_deps[pos] = Some(deps);
             }
         }
-        if !changed {
-            return nu;
+    } else {
+        type DepSlot = Vec<(usize, Option<Vec<u32>>)>;
+        let chunk = nc.div_ceil(threads);
+        let slots: Vec<std::sync::Mutex<DepSlot>> =
+            (0..threads).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let nu_ref = &nu;
+        let ids_ref = &check_ids;
+        forge_ir::threads::run(threads, || {
+            loop {
+                let cid = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if cid >= threads {
+                    break;
+                }
+                let start = (cid * chunk).min(nc);
+                let end = (start + chunk).min(nc);
+                let mut local = Vec::with_capacity(end - start);
+                for (off, &fi) in ids_ref[start..end].iter().enumerate() {
+                    let b = bodies[fi].as_ref().unwrap();
+                    let mut deps = Vec::new();
+                    if body_nounwind_deps(b, FuncId::new(fi), decls, &|g| nu_ref[g.index()], &mut deps) {
+                        deps.sort_unstable();
+                        deps.dedup();
+                        local.push((start + off, Some(deps)));
+                    } else {
+                        local.push((start + off, None));
+                    }
+                }
+                *slots[cid].lock().unwrap() = local;
+            }
+        });
+        for slot in slots {
+            for (pos, res) in slot.into_inner().unwrap() {
+                per_cand_deps[pos] = res;
+            }
         }
     }
+    let mut callers: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
+    for (pos, &fi) in check_ids.iter().enumerate() {
+        match &per_cand_deps[pos] {
+            Some(deps) => {
+                for &g in deps {
+                    callers[g as usize].push(fi as u32);
+                }
+            }
+            None => {
+                nu[fi] = false;
+                queue.push_back(fi as u32);
+            }
+        }
+    }
+    // Propagate `false` backwards along recorded dependency edges. If a caller
+    // remains `true` after an invoking callee flips (opening its unwind pad),
+    // record any newly exposed callees from that pad too.
+    let mut new_deps = Vec::new();
+    while let Some(g) = queue.pop_front() {
+        let list = std::mem::take(&mut callers[g as usize]);
+        for caller in list {
+            let ci = caller as usize;
+            if !nu[ci] {
+                continue;
+            }
+            new_deps.clear();
+            let b = bodies[ci].as_ref().unwrap();
+            if !body_nounwind_deps(b, FuncId::new(ci), decls, &|x| nu[x.index()], &mut new_deps) {
+                nu[ci] = false;
+                queue.push_back(caller);
+            } else {
+                new_deps.sort_unstable();
+                new_deps.dedup();
+                for &dep in &new_deps {
+                    if nu[dep as usize] && !callers[dep as usize].contains(&caller) {
+                        callers[dep as usize].push(caller);
+                    }
+                }
+            }
+        }
+    }
+    nu
 }
 
 /// Publish final local proofs for the machine unwind-table writer.

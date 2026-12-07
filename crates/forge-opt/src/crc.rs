@@ -135,24 +135,73 @@ fn replace(f: &mut Function, block: Block, end: Inst, mut state: Value, table: D
     f.replace_uses(f.first_result(end), state);
 }
 
+fn find_matches(f: &Function) -> Vec<(Block, Inst, Value, u32)> {
+    let mut matches = Vec::new();
+    for (b, i) in f.layout_insts() {
+        if let InstData::Binary {
+            op: BinaryOp::Bxor,
+            args,
+        } = *f.inst(i)
+            && f.value_type(f.first_result(i)) == Type::I32
+            && let Some((state, poly)) = byte_step(f, args)
+        {
+            matches.push((b, i, state, poly));
+        }
+    }
+    matches
+}
+
+type CrcFuncMatches = (usize, Vec<(Block, Inst, Value, u32)>);
+
 pub fn run(m: &mut Module, level: OptLevel) {
-    let mut tables = std::collections::BTreeMap::new();
-    for f in m.bodies.iter_mut().flatten() {
-        let mut matches = Vec::new();
-        for (b, i) in f.layout_insts() {
-            if let InstData::Binary {
-                op: BinaryOp::Bxor,
-                args,
-            } = *f.inst(i)
-                && f.value_type(f.first_result(i)) == Type::I32
-                && let Some((state, poly)) = byte_step(f, args)
-            {
-                matches.push((b, i, state, poly));
+    let nf = m.bodies.len();
+    let threads = forge_ir::threads::limit().min(nf / 64 + 1);
+    let found: Vec<CrcFuncMatches> = if threads <= 1 {
+        (0..nf)
+            .filter_map(|idx| {
+                let f = m.bodies[idx].as_ref()?;
+                let matches = find_matches(f);
+                (!matches.is_empty()).then_some((idx, matches))
+            })
+            .collect()
+    } else {
+        let chunk = nf.div_ceil(threads);
+        let slots: Vec<std::sync::Mutex<Vec<CrcFuncMatches>>> =
+            (0..threads).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let bodies = &m.bodies;
+        forge_ir::threads::run(threads, || {
+            loop {
+                let cid = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if cid >= threads {
+                    break;
+                }
+                let start = (cid * chunk).min(nf);
+                let end = (start + chunk).min(nf);
+                let mut hit = Vec::new();
+                for (off, body) in bodies[start..end].iter().enumerate() {
+                    if let Some(f) = body.as_ref() {
+                        let matches = find_matches(f);
+                        if !matches.is_empty() {
+                            hit.push((start + off, matches));
+                        }
+                    }
+                }
+                *slots[cid].lock().unwrap() = hit;
             }
+        });
+        let mut out = Vec::new();
+        for slot in slots {
+            out.extend(slot.into_inner().unwrap());
         }
-        if matches.is_empty() {
-            continue;
-        }
+        out
+    };
+    if found.is_empty() {
+        return;
+    }
+    let mut tables = std::collections::BTreeMap::new();
+    for (idx, matches) in found {
+        let f = m.bodies[idx].as_mut().unwrap();
         for (b, i, state, poly) in matches {
             let id = *tables
                 .entry(poly)
