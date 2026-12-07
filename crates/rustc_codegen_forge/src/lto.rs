@@ -4398,21 +4398,26 @@ fn main() {
     assert_eq!(run_mode("unwind_cold"), "unwind_cold caught=true");
 
     // 5. Inspect emitted object/binary via `object` crate to confirm hot/cold section separation.
-    let inspect_path = if cfg!(target_os = "macos") {
-        use_bin.clone()
+    let inspect_paths: Vec<PathBuf> = if cfg!(target_os = "macos") {
+        vec![use_bin.clone()]
     } else {
-        std::fs::read_dir(&use_dir)
+        let mut objs: Vec<PathBuf> = std::fs::read_dir(&use_dir)
             .unwrap()
             .flatten()
             .map(|e| e.path())
-            .find(|p| p.extension().is_some_and(|e| e == "o") && p.file_name().is_some_and(|n| !n.to_string_lossy().contains("allocator")))
-            .expect("expected saved .o file")
+            .filter(|p| p.extension().is_some_and(|e| e == "o"))
+            .collect();
+        objs.sort();
+        assert!(!objs.is_empty(), "expected at least one saved .o file in {}", use_dir.display());
+        objs
     };
-    let bin_bytes = std::fs::read(&inspect_path).unwrap();
+    let inspect_blobs: Vec<(PathBuf, Vec<u8>)> =
+        inspect_paths.into_iter().map(|p| { let b = std::fs::read(&p).unwrap(); (p, b) }).collect();
     let sym_sec = |name: &str| -> String {
         if cfg!(target_os = "macos") {
             use object::macho::{MachHeader64, N_SECT, N_STAB, N_TYPE};
             use object::read::macho::{MachHeader as _, Nlist as _, Section as _, Segment as _};
+            let (inspect_path, bin_bytes) = &inspect_blobs[0];
             let header = MachHeader64::<object::Endianness>::parse(bin_bytes.as_slice(), 0).unwrap();
             let endian = header.endian().unwrap();
             let mut cmds = header.load_commands(endian, bin_bytes.as_slice(), 0).unwrap();
@@ -4442,12 +4447,16 @@ fn main() {
             let idx = found_sect.unwrap_or_else(|| panic!("missing symbol `{target}` in {}", inspect_path.display()));
             sections[idx - 1].clone()
         } else {
-            let obj = object::File::parse(&*bin_bytes).unwrap();
-            let sym = obj
-                .symbols()
-                .find(|s| s.name() == Ok(name) && s.section_index().is_some())
-                .unwrap_or_else(|| panic!("missing symbol `{name}` in {}", inspect_path.display()));
-            obj.section_by_index(sym.section_index().unwrap()).unwrap().name().unwrap().to_string()
+            for (_, bin_bytes) in &inspect_blobs {
+                let obj = object::File::parse(bin_bytes.as_slice()).unwrap();
+                if let Some(sym) = obj.symbols().find(|s| s.name() == Ok(name) && s.section_index().is_some()) {
+                    return obj.section_by_index(sym.section_index().unwrap()).unwrap().name().unwrap().to_string();
+                }
+            }
+            panic!(
+                "missing symbol `{name}` across {:?}",
+                inspect_blobs.iter().map(|(p, _)| p.display().to_string()).collect::<Vec<_>>()
+            );
         }
     };
     let hot_caller_sec = sym_sec("hot_caller");
