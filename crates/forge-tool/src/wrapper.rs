@@ -5593,7 +5593,9 @@ mod tests {
 
     #[test]
     fn cold_builds_strip_incremental_unless_link_blocked() {
-        let base = "--emit=dep-info,link --out-dir /t/debug/deps -C incremental=/t/debug/incremental";
+        // `parse` takes only an absolute output directory.
+        let t = if cfg!(windows) { "C:/t" } else { "/t" };
+        let base = format!("--emit=dep-info,link --out-dir {t}/debug/deps -C incremental={t}/debug/incremental");
         let strips = |extra: &str, lib: Option<&str>| {
             let cmd = format!("{extra} {base} src/lib.rs");
             parse_invocation(&cmd).unwrap().strip_cold_incremental(lib.map(OsStr::new))
