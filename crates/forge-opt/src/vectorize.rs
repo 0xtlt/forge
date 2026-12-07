@@ -234,13 +234,142 @@ fn speculatable(f: &Function, cond: &FxHashMap<Inst, ()>, v: Value, seen: &mut F
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum ZeroRedKind {
+    /// `p' = band(p, icmp eq val, 0)`: `fin = band(p0, all_zero)`
+    AllZeroAnd,
+    /// `p' = select(icmp eq val, 0, p, 0)` (or `select(icmp ne val, 0, 0, p)`): `fin = select(all_zero, p0, 0)`
+    AllZeroSelect,
+    /// `p' = bor(p, icmp ne val, 0)`: `fin = bor(p0, any_nz)`
+    AnyNonZeroOr,
+    /// `p' = select(icmp ne val, 0, 1, p)` (or `select(icmp eq val, 0, p, 1)`): `fin = select(any_nz, 1, p0)`
+    AnyNonZeroSelect,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum ParamKind {
     /// `p' = p + step`.
     Ind { step: i64 },
     /// `r' = op(r, x)` (`isub`: r on the left); `upd` is `r'`.
     Red { op: BinaryOp, upd: Value, x: Value },
+    /// Boolean all-zero / any-nonzero reduction over a vector lane value `val`.
+    ZeroRed { kind: ZeroRedKind, upd: Value, val: Value },
     /// Not changed by the loop.
     Same,
+}
+
+/// Matches unsigned saturating subtraction `lhs.saturating_sub(rhs)` in its
+/// lowered IR forms:
+/// * `(val, of) = overflow.usub lhs, rhs; select of, 0, val`
+/// * `select (lhs >=u rhs / lhs >u rhs), (lhs - rhs), 0`
+/// * `select (lhs <u rhs / lhs <=u rhs), 0, (lhs - rhs)`
+/// * `select (lhs != 0), (lhs - 1), 0|lhs` (and inverted `lhs == 0`)
+fn match_usub_sat(f: &Function, cond: Value, a: Value, b: Value) -> Option<(Value, Value)> {
+    let cond = f.resolve(cond);
+    let (a, b) = (f.resolve(a), f.resolve(b));
+    let ty = f.value_type(a);
+    if !ty.is_int() || VecShape::from_lane(ty).is_none() || f.value_type(b) != ty {
+        return None;
+    }
+    // Form 1: `(val, of) = overflow.usub lhs, rhs; select of, 0, val`
+    if let ValueDef::Result(ov, 1) = f.value_def(cond)
+        && let InstData::Overflow { op: OverflowOp::Usub, args: [lhs, rhs] } = *f.inst(ov)
+        && iconst_of(f, a).is_some_and(|(_, k)| k == 0)
+        && b == f.resolve(f.result(ov, 0))
+    {
+        return Some((f.resolve(lhs), f.resolve(rhs)));
+    }
+    // Form 2: `icmp` selecting between `lhs - rhs` and `0` (or `lhs` when `rhs == 1`).
+    let InstData::Icmp { cc, args: [cx, cy] } = *f.value_inst_data(cond)? else { return None };
+    let (cx, cy) = (f.resolve(cx), f.resolve(cy));
+    if f.value_type(cx) != ty {
+        return None;
+    }
+    for (sub_arm, zero_arm, eff_cc) in [(a, b, cc), (b, a, cc.inverse())] {
+        let Some(&InstData::Binary { op: BinaryOp::Isub, args: [lhs, rhs] }) = f.value_inst_data(sub_arm) else {
+            continue;
+        };
+        let (lhs, rhs) = (f.resolve(lhs), f.resolve(rhs));
+        let zero_is_const0 = iconst_of(f, zero_arm).is_some_and(|(_, k)| k == 0);
+        if zero_is_const0
+            && ((cx == lhs && cy == rhs && matches!(eff_cc, IntCC::Uge | IntCC::Ugt))
+                || (cx == rhs && cy == lhs && matches!(eff_cc, IntCC::Ule | IntCC::Ult)))
+        {
+            return Some((lhs, rhs));
+        }
+        if (zero_is_const0 || zero_arm == lhs)
+            && iconst_of(f, rhs).is_some_and(|(_, k)| k == 1)
+            && ((cx == lhs && iconst_of(f, cy).is_some_and(|(_, k)| k == 0) && matches!(eff_cc, IntCC::Ne | IntCC::Ugt))
+                || (cy == lhs && iconst_of(f, cx).is_some_and(|(_, k)| k == 0) && matches!(eff_cc, IntCC::Ne | IntCC::Ult)))
+        {
+            return Some((lhs, rhs));
+        }
+    }
+    None
+}
+
+/// Matches a boolean all-zero / any-nonzero reduction update on header param `p`:
+/// * `band(p, icmp eq val, 0)` -> `AllZeroAnd`
+/// * `select(icmp eq val, 0, p, 0)` / `select(icmp ne val, 0, 0, p)` / `select(val, 0, p)` -> `AllZeroSelect`
+/// * `bor(p, icmp ne val, 0)` -> `AnyNonZeroOr`
+/// * `select(icmp ne val, 0, 1, p)` / `select(icmp eq val, 0, p, 1)` / `select(val, 1, p)` -> `AnyNonZeroSelect`
+fn match_zero_red(f: &Function, p: Value, upd: Value) -> Option<(ZeroRedKind, Value)> {
+    let is_zero_cmp = |v: Value| -> Option<(Value, bool)> {
+        let &InstData::Icmp { cc, args: [x, y] } = f.value_inst_data(f.resolve(v))? else { return None };
+        if !matches!(cc, IntCC::Eq | IntCC::Ne) {
+            return None;
+        }
+        let (x, y) = (f.resolve(x), f.resolve(y));
+        let val = if iconst_of(f, y).is_some_and(|(_, k)| k == 0) {
+            x
+        } else if iconst_of(f, x).is_some_and(|(_, k)| k == 0) {
+            y
+        } else {
+            return None;
+        };
+        let vt = f.value_type(val);
+        (vt.is_int() && VecShape::from_lane(vt).is_some()).then_some((val, cc == IntCC::Eq))
+    };
+    let pt = f.value_type(p);
+    match *f.value_inst_data(upd)? {
+        InstData::Binary { op: BinaryOp::Band, args: [x, y] } if pt == Type::I8 => {
+            let (x, y) = (f.resolve(x), f.resolve(y));
+            let cmp = if x == p { y } else if y == p { x } else { return None };
+            let (val, is_eq) = is_zero_cmp(cmp)?;
+            is_eq.then_some((ZeroRedKind::AllZeroAnd, val))
+        }
+        InstData::Binary { op: BinaryOp::Bor, args: [x, y] } if pt == Type::I8 => {
+            let (x, y) = (f.resolve(x), f.resolve(y));
+            let cmp = if x == p { y } else if y == p { x } else { return None };
+            let (val, is_eq) = is_zero_cmp(cmp)?;
+            (!is_eq).then_some((ZeroRedKind::AnyNonZeroOr, val))
+        }
+        InstData::Select { cond, args: [t_arm, f_arm] } => {
+            let (cond, t_arm, f_arm) = (f.resolve(cond), f.resolve(t_arm), f.resolve(f_arm));
+            if let Some((val, is_eq)) = is_zero_cmp(cond) {
+                let (on_zero, on_nz) = if is_eq { (t_arm, f_arm) } else { (f_arm, t_arm) };
+                if on_zero == p {
+                    if iconst_of(f, on_nz).is_some_and(|(_, k)| k == 0) {
+                        return Some((ZeroRedKind::AllZeroSelect, val));
+                    }
+                    if iconst_of(f, on_nz).is_some_and(|(_, k)| k == 1) {
+                        return Some((ZeroRedKind::AnyNonZeroSelect, val));
+                    }
+                }
+            } else if f_arm == p {
+                let vt = f.value_type(cond);
+                if vt.is_int() && VecShape::from_lane(vt).is_some() {
+                    if iconst_of(f, t_arm).is_some_and(|(_, k)| k == 0) {
+                        return Some((ZeroRedKind::AllZeroSelect, cond));
+                    }
+                    if iconst_of(f, t_arm).is_some_and(|(_, k)| k == 1) {
+                        return Some((ZeroRedKind::AnyNonZeroSelect, cond));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -331,7 +460,7 @@ impl Analyzer<'_> {
             ValueDef::Param(b, i) if b == self.h => match self.params[i as usize] {
                 ParamKind::Ind { step } => Kind::Uni { stride: step, hoist: false },
                 ParamKind::Same => Kind::Uni { stride: 0, hoist: true },
-                ParamKind::Red { .. } => return None,
+                ParamKind::Red { .. } | ParamKind::ZeroRed { .. } => return None,
             },
             ValueDef::Param(..) => Kind::Uni { stride: 0, hoist: true },
             ValueDef::Result(i, _) if !self.in_loop.contains_key(&i) => Kind::Uni { stride: 0, hoist: true },
@@ -452,6 +581,18 @@ impl Analyzer<'_> {
                 Some(Kind::Mask)
             }
             InstData::Select { cond, args: [a, b] } => {
+                if let Some((lhs, rhs)) = match_usub_sat(f, cond, a, b) {
+                    let kl = self.cls(lhs, depth + 1)?;
+                    let kr = self.cls(rhs, depth + 1)?;
+                    if let (Kind::Uni { stride: 0, hoist: hl }, Kind::Uni { stride: 0, hoist: hr }) = (kl, kr) {
+                        return Some(Kind::Uni { stride: 0, hoist: hl && hr });
+                    }
+                    Self::shape(ty)?;
+                    self.set_width(ty)?;
+                    self.vec_operand(lhs, depth)?;
+                    self.vec_operand(rhs, depth)?;
+                    return Some(Kind::Vec);
+                }
                 let kc = self.cls(cond, depth + 1)?;
                 let ka = self.cls(a, depth + 1)?;
                 let kb = self.cls(b, depth + 1)?;
@@ -561,6 +702,9 @@ fn vector_form(f: &Function, d: &InstData, ty: Type) -> Option<InstData> {
         InstData::Unary { op, ty: rt, .. } => InstData::VUnary { op, shape: shape_of(rt)?, arg: z },
         InstData::Icmp { cc, args: [a, _] } => InstData::VIcmp { cc, shape: shape_of(f.value_type(a))?, args: [z, z] },
         InstData::Fcmp { cc, args: [a, _] } => InstData::VFcmp { cc, shape: shape_of(f.value_type(a))?, args: [z, z] },
+        InstData::Select { cond, args: [a, b] } if match_usub_sat(f, cond, a, b).is_some() => {
+            InstData::VBinary { op: BinaryOp::Umax, shape: shape_of(ty)?, args: [z, z] }
+        }
         _ => return None,
     })
 }
@@ -575,14 +719,17 @@ fn wasm_plan_ok(f: &Function, plan: &Plan) -> bool {
         vector_form(f, f.inst(i), f.value_type(v)).is_none_or(|d| wasm_simd_ok(&d))
     });
     body_ok
-        && plan.params.iter().all(|pk| {
-            let ParamKind::Red { op, upd, .. } = *pk else { return true };
-            let Some(shape) = VecShape::from_lane(f.value_type(upd)) else { return false };
-            let comb = if op == BinaryOp::Isub { BinaryOp::Iadd } else { op };
-            let z = Value::INVALID;
-            wasm_simd_ok(&InstData::VBinary { op, shape, args: [z, z] })
-                && wasm_simd_ok(&InstData::VBinary { op: comb, shape, args: [z, z] })
-                && wasm_simd_ok(&InstData::VReduce { op: comb, shape, arg: z })
+        && plan.params.iter().all(|pk| match *pk {
+            ParamKind::Red { op, upd, .. } => {
+                let Some(shape) = VecShape::from_lane(f.value_type(upd)) else { return false };
+                let comb = if op == BinaryOp::Isub { BinaryOp::Iadd } else { op };
+                let z = Value::INVALID;
+                wasm_simd_ok(&InstData::VBinary { op, shape, args: [z, z] })
+                    && wasm_simd_ok(&InstData::VBinary { op: comb, shape, args: [z, z] })
+                    && wasm_simd_ok(&InstData::VReduce { op: comb, shape, arg: z })
+            }
+            ParamKind::ZeroRed { .. } => false,
+            _ => true,
         })
 }
 
@@ -1096,6 +1243,14 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
             // Float accumulators would need reassociation; v128/i128 params are left alone.
             return None;
         }
+        if let Some((kind, val)) = match_zero_red(f, p, a) {
+            let upd = a;
+            if !defined_in_loop(upd) || uses.get(&p).copied().unwrap_or(0) != 1 || uses.get(&upd).copied().unwrap_or(0) != 1 {
+                return None;
+            }
+            params.push(ParamKind::ZeroRed { kind, upd, val });
+            continue;
+        }
         let &InstData::Binary { op, args: [x, y] } = f.value_inst_data(a)? else { return None };
         let (x, y) = (f.resolve(x), f.resolve(y));
         if op == BinaryOp::Iadd {
@@ -1183,10 +1338,18 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Plan> {
     }
     let mut nred = 0;
     for pk in &params {
-        if let ParamKind::Red { x, upd, .. } = *pk {
-            an.set_width(f.value_type(upd))?;
-            an.vec_operand(x, 0)?;
-            nred += 1;
+        match *pk {
+            ParamKind::Red { x, upd, .. } => {
+                an.set_width(f.value_type(upd))?;
+                an.vec_operand(x, 0)?;
+                nred += 1;
+            }
+            ParamKind::ZeroRed { val, .. } => {
+                an.set_width(f.value_type(val))?;
+                an.vec_operand(val, 0)?;
+                nred += 1;
+            }
+            _ => {}
         }
     }
     if nstores == 0 && nred == 0 {
@@ -1509,9 +1672,16 @@ impl Emitter<'_> {
                     push(f, &mut self.vb_insts, InstData::VFcmp { cc, shape, args: [va, vb] }, Type::V128)
                 }
                 InstData::Select { cond, args: [a, b] } => {
-                    let m = self.vecs[&f.resolve(cond)][u as usize];
-                    let (va, vb) = (self.vec(f, a, u), self.vec(f, b, u));
-                    push(f, &mut self.vb_insts, InstData::VSelect { args: [m, va, vb] }, Type::V128)
+                    if let Some((lhs, rhs)) = match_usub_sat(f, cond, a, b) {
+                        let shape = VecShape::from_lane(ty).unwrap();
+                        let (vl, vr) = (self.vec(f, lhs, u), self.vec(f, rhs, u));
+                        let mx = push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Umax, shape, args: [vl, vr] }, Type::V128);
+                        push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Isub, shape, args: [mx, vr] }, Type::V128)
+                    } else {
+                        let m = self.vecs[&f.resolve(cond)][u as usize];
+                        let (va, vb) = (self.vec(f, a, u), self.vec(f, b, u));
+                        push(f, &mut self.vb_insts, InstData::VSelect { args: [m, va, vb] }, Type::V128)
+                    }
                 }
                 _ => unreachable!("not vectorizable: {d:?}"),
             };
@@ -1652,7 +1822,7 @@ fn transform(f: &mut Function, plan: &Plan) {
     for (k, pk) in plan.params.iter().enumerate() {
         match pk {
             ParamKind::Ind { .. } => vparams[k] = f.append_block_param(vb, ptys[k]),
-            ParamKind::Red { .. } => {
+            ParamKind::Red { .. } | ParamKind::ZeroRed { .. } => {
                 for u in 0..uf {
                     vacc[k][u as usize] = f.append_block_param(vb, Type::V128);
                 }
@@ -1820,25 +1990,40 @@ fn transform(f: &mut Function, plan: &Plan) {
     let mut vacc_next: Vec<[Value; 2]> = vec![[Value::INVALID; 2]; hparams.len()];
     let mut acc_init: Vec<[Value; 2]> = vec![[Value::INVALID; 2]; hparams.len()];
     for (k, pk) in plan.params.iter().enumerate() {
-        if let ParamKind::Red { op, x, upd } = *pk {
-            let t = lane_ty_of(f, upd);
-            let shape = VecShape::from_lane(t).unwrap();
-            for u in 0..uf {
-                let vx = em.vec(f, x, u);
-                vacc_next[k][u as usize] =
-                    push(f, &mut em.vb_insts, InstData::VBinary { op, shape, args: [vacc[k][u as usize], vx] }, Type::V128);
-            }
-            // Initial accumulators: zero for sums (r0 added at the end),
-            // splat(r0) for min/max.
-            let init = match op {
-                BinaryOp::Iadd | BinaryOp::Isub => {
-                    let (i, z) = make_vconst(f, 0);
-                    em.vph_insts.push(i);
-                    z
+        match *pk {
+            ParamKind::Red { op, x, upd } => {
+                let t = lane_ty_of(f, upd);
+                let shape = VecShape::from_lane(t).unwrap();
+                for u in 0..uf {
+                    let vx = em.vec(f, x, u);
+                    vacc_next[k][u as usize] =
+                        push(f, &mut em.vb_insts, InstData::VBinary { op, shape, args: [vacc[k][u as usize], vx] }, Type::V128);
                 }
-                _ => push(f, &mut em.vph_insts, InstData::Splat { shape, arg: em.gparams[k] }, Type::V128),
-            };
-            acc_init[k] = [init, init];
+                // Initial accumulators: zero for sums (r0 added at the end),
+                // splat(r0) for min/max.
+                let init = match op {
+                    BinaryOp::Iadd | BinaryOp::Isub => {
+                        let (i, z) = make_vconst(f, 0);
+                        em.vph_insts.push(i);
+                        z
+                    }
+                    _ => push(f, &mut em.vph_insts, InstData::Splat { shape, arg: em.gparams[k] }, Type::V128),
+                };
+                acc_init[k] = [init, init];
+            }
+            ParamKind::ZeroRed { val, .. } => {
+                let vt = f.value_type(val);
+                let shape = VecShape::from_lane(vt).unwrap();
+                for u in 0..uf {
+                    let vv = em.vec(f, val, u);
+                    vacc_next[k][u as usize] =
+                        push(f, &mut em.vb_insts, InstData::VBinary { op: BinaryOp::Bor, shape, args: [vacc[k][u as usize], vv] }, Type::V128);
+                }
+                let (i, z) = make_vconst(f, 0);
+                em.vph_insts.push(i);
+                acc_init[k] = [z, z];
+            }
+            _ => {}
         }
     }
     // Vector loop latch.
@@ -1859,7 +2044,7 @@ fn transform(f: &mut Function, plan: &Plan) {
                 loop_args.push(next_iv[k]);
                 init_args.push(em.gparams[k]);
             }
-            ParamKind::Red { .. } => {
+            ParamKind::Red { .. } | ParamKind::ZeroRed { .. } => {
                 for u in 0..uf as usize {
                     loop_args.push(vacc_next[k][u]);
                     init_args.push(acc_init[k][u]);
@@ -1894,6 +2079,38 @@ fn transform(f: &mut Function, plan: &Plan) {
                         push(f, &mut mid_insts, InstData::Binary { op: BinaryOp::Iadd, args: [em.gparams[k], r] }, t)
                     }
                     _ => r,
+                };
+                final_args.push(fin);
+            }
+            ParamKind::ZeroRed { kind, val, .. } => {
+                let vt = f.value_type(val);
+                let shape = VecShape::from_lane(vt).unwrap();
+                let pt = ptys[k];
+                let mut v = vacc_next[k][0];
+                if uf == 2 {
+                    v = push(f, &mut mid_insts, InstData::VBinary { op: BinaryOp::Bor, shape, args: [v, vacc_next[k][1]] }, Type::V128);
+                }
+                let rmax = push(f, &mut mid_insts, InstData::VReduce { op: BinaryOp::Umax, shape, arg: v }, vt);
+                let z = konst(f, &mut mid_insts, vt, 0);
+                let fin = match kind {
+                    ZeroRedKind::AllZeroAnd => {
+                        let az = push(f, &mut mid_insts, InstData::Icmp { cc: IntCC::Eq, args: [rmax, z] }, Type::I8);
+                        push(f, &mut mid_insts, InstData::Binary { op: BinaryOp::Band, args: [em.gparams[k], az] }, pt)
+                    }
+                    ZeroRedKind::AllZeroSelect => {
+                        let az = push(f, &mut mid_insts, InstData::Icmp { cc: IntCC::Eq, args: [rmax, z] }, Type::I8);
+                        let pz = konst(f, &mut mid_insts, pt, 0);
+                        push(f, &mut mid_insts, InstData::Select { cond: az, args: [em.gparams[k], pz] }, pt)
+                    }
+                    ZeroRedKind::AnyNonZeroOr => {
+                        let nz = push(f, &mut mid_insts, InstData::Icmp { cc: IntCC::Ne, args: [rmax, z] }, Type::I8);
+                        push(f, &mut mid_insts, InstData::Binary { op: BinaryOp::Bor, args: [em.gparams[k], nz] }, pt)
+                    }
+                    ZeroRedKind::AnyNonZeroSelect => {
+                        let nz = push(f, &mut mid_insts, InstData::Icmp { cc: IntCC::Ne, args: [rmax, z] }, Type::I8);
+                        let p1 = konst(f, &mut mid_insts, pt, 1);
+                        push(f, &mut mid_insts, InstData::Select { cond: nz, args: [p1, em.gparams[k]] }, pt)
+                    }
                 };
                 final_args.push(fin);
             }
@@ -2957,5 +3174,174 @@ block3:
         // Reversed load (`q` steps -8) with same start as forward store: must keep runtime check.
         let (changed, ule) = check(&make("base", -8, "pa = iadd q, zero", ""), &[256], &[0, 1, 4, 8, 16, 31]);
         assert!(!changed || ule >= 2, "reversed load vs forward store must never skip overlap guard");
+    }
+
+    #[test]
+    fn vectorizes_saturating_sub_and_bool_all_zero_reduction_u8_and_u16() {
+        // 1. u8 evaporate kernel: `*s = s.saturating_sub(1); all_zero &= (*s == 0)`
+        //    using `overflow.usub` + `select` and `band(all_zero, icmp eq v, 0)`.
+        let u8_src = r#"
+data @buf local data align 16 zero 128
+func @kernel(i64, i64, i8) -> i8 local {
+block0(ptr: i64, n: i64, init_az: i8):
+  z = iconst.i64 0
+  jump block1(z, init_az)
+block1(i: i64, az: i8):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  p = iadd ptr, i
+  s = load.i8 p
+  one8 = iconst.i8 1
+  z8 = iconst.i8 0
+  val, of = usub_overflow s, one8
+  v = select of, z8, val
+  store v, p
+  isz = icmp eq v, z8
+  naz = band az, isz
+  one64 = iconst.i64 1
+  ni = iadd i, one64
+  jump block1(ni, naz)
+block3:
+  return az
+}
+func @drive(i64, i8, i64, i8, i8) -> i8, i64 export {
+block0(n: i64, fill: i8, pos: i64, special: i8, init_az: i8):
+  base = symbol_addr @buf
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  p = iadd base, i
+  at = icmp eq i, pos
+  val = select at, special, fill
+  store val, p
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  az = call @kernel(base, n, init_az)
+  jump block4(z, z)
+block4(j: i64, sum: i64):
+  go2 = icmp ult j, n
+  brif go2, block5, block6
+block5:
+  p2 = iadd base, j
+  b = load.i8 p2
+  be = uext.i64 b
+  ns = iadd sum, be
+  nj = iadd j, one
+  jump block4(nj, ns)
+block6:
+  return az, sum
+}
+"#;
+        let (orig, opt, changed) = vectorize_kernel(u8_src);
+        assert!(changed, "u8 saturating_sub + all_zero loop should vectorize");
+        let f_opt = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+        let text = forge_ir::print::function_to_string(f_opt, Some(&opt.decls));
+        assert!(text.contains("vumax.i8x16") && text.contains("visub.i8x16"), "expected umax+isub:\n{text}");
+        assert!(text.contains("vbor.i8x16") && text.contains("vreduce_umax.i8x16"), "expected bor+umax reduce:\n{text}");
+        let drv = orig.decls.func_by_name("drive").unwrap();
+        for n in [0i64, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+            for (fill, pos, special, init_az) in [
+                (0u8, 0i64, 0u8, 1i8),
+                (1, 0, 1, 1),
+                (1, n.saturating_sub(1), 2, 1),
+                (1, n / 2, 255, 1),
+                (255, 0, 0, 1),
+                (1, 0, 1, 0),
+            ] {
+                let args = [Val::i64(n), Val::i8(fill as i8), Val::i64(pos), Val::i8(special as i8), Val::i8(init_az)];
+                let before = run_outcome(&orig, drv, &args, 100_000);
+                let after = run_outcome(&opt, drv, &args, 100_000);
+                check_refines(&before, &after).unwrap_or_else(|e| panic!("u8 n={n} fill={fill} pos={pos} sp={special}: {e}\n{text}"));
+            }
+        }
+
+        // 2. u16 slice `select(s >= c, s - c, 0)` + `select(v == 0, az, 0)` (mixed i16 lane + i8 bool).
+        let u16_src = r#"
+data @buf local data align 16 zero 256
+func @kernel(i64, i64, i16) -> i8 local {
+block0(ptr: i64, n: i64, sub: i16):
+  z = iconst.i64 0
+  one8 = iconst.i8 1
+  jump block1(z, one8)
+block1(i: i64, az: i8):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  sh = iconst.i64 1
+  off = ishl i, sh
+  p = iadd ptr, off
+  s = load.i16 p
+  z16 = iconst.i16 0
+  ge = icmp uge s, sub
+  diff = isub s, sub
+  v = select ge, diff, z16
+  store v, p
+  isz = icmp eq v, z16
+  z8 = iconst.i8 0
+  naz = select isz, az, z8
+  ni = iadd i, sh
+  jump block1(ni, naz)
+block3:
+  return az
+}
+func @drive(i64, i16, i16) -> i8, i64 export {
+block0(n: i64, fill: i16, sub: i16):
+  base = symbol_addr @buf
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  off = ishl i, one
+  p = iadd base, off
+  store fill, p
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  az = call @kernel(base, n, sub)
+  jump block4(z, z)
+block4(j: i64, sum: i64):
+  go2 = icmp ult j, n
+  brif go2, block5, block6
+block5:
+  off2 = ishl j, one
+  p2 = iadd base, off2
+  w = load.i16 p2
+  we = uext.i64 w
+  ns = iadd sum, we
+  nj = iadd j, one
+  jump block4(nj, ns)
+block6:
+  return az, sum
+}
+"#;
+        let (orig16, opt16, changed16) = vectorize_kernel(u16_src);
+        assert!(changed16, "u16 saturating_sub + all_zero loop should vectorize");
+        let f16 = opt16.body(opt16.decls.func_by_name("kernel").unwrap()).unwrap();
+        let text16 = forge_ir::print::function_to_string(f16, Some(&opt16.decls));
+        assert!(text16.contains("vumax.i16x8") && text16.contains("visub.i16x8"), "{text16}");
+        assert!(text16.contains("vbor.i16x8") && text16.contains("vreduce_umax.i16x8"), "{text16}");
+        let drv16 = orig16.decls.func_by_name("drive").unwrap();
+        for n in [0i64, 1, 7, 8, 9, 15, 16, 17, 33] {
+            for (fill, sub) in [(0u16, 1u16), (1, 1), (5, 5), (6, 5), (65535, 1), (65535, 65535)] {
+                let args = [Val::i64(n), Val::new(Type::I16, fill as u128), Val::new(Type::I16, sub as u128)];
+                let before = run_outcome(&orig16, drv16, &args, 100_000);
+                let after = run_outcome(&opt16, drv16, &args, 100_000);
+                check_refines(&before, &after).unwrap_or_else(|e| panic!("u16 n={n} fill={fill} sub={sub}: {e}\n{text16}"));
+            }
+        }
+
+        // Negative: `az` is also stored into the buffer (used outside its reduction update) -> must stay scalar!
+        let neg_src = u8_src.replace("  store v, p\n", "  store az, p\n");
+        let (_, _, neg_changed) = vectorize_kernel(&neg_src);
+        assert!(!neg_changed, "reduction param used inside body must not vectorize");
     }
 }

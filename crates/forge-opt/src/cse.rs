@@ -198,6 +198,226 @@ fn pack_pure_key(d: &InstData) -> Option<(u64, u64)> {
     }
 }
 
+/// Computes sound per-value unsigned upper bounds in a single RPO pass over
+/// SSA instructions and acyclic join block parameters (handling arbitrary-depth
+/// conditional-increment chains, select chains, and diamond joins in O(N)).
+/// Returns `true` if any value has a bound strictly tighter than its type's max.
+pub(crate) fn compute_acyclic_umax(
+    f: &Function,
+    cfg: Option<&forge_ir::analysis::Cfg>,
+    rpo: &[Block],
+    out: &mut Vec<u128>,
+) -> bool {
+    out.clear();
+    out.resize(f.values.len(), u128::MAX);
+    let mut visited = BitSet::new(f.blocks.len());
+    let mut any_tight = false;
+    let entry = rpo.first().copied();
+    let get = |out: &[u128], v: Value| -> u128 {
+        let v = f.resolve(v);
+        let full = mask(f.value_type(v), u128::MAX);
+        out.get(v.index()).copied().unwrap_or(full).min(full)
+    };
+    for &b in rpo {
+        if let Some(cfg) = cfg
+            && Some(b) != entry
+            && !f.block_params(b).is_empty()
+        {
+            let preds = cfg.preds(b);
+            if !preds.is_empty() && preds.iter().all(|&p| visited.contains(p.index())) {
+                let params = f.block_params(b);
+                let mut acc: SmallVec<[u128; 8]> = SmallVec::from_elem(0, params.len());
+                let mut valid: SmallVec<[bool; 8]> = params.iter().map(|&p| f.value_type(p).is_int()).collect();
+                let mut edges_seen = false;
+                for &p in preds {
+                    let Some(t) = f.terminator(p) else {
+                        valid.fill(false);
+                        break;
+                    };
+                    // Extract an edge-specific upper bound from a `brif` predecessor when
+                    // the two targets differ.
+                    let brif_cmp = match *f.inst(t) {
+                        InstData::Brif { cond, then_dest, else_dest } if then_dest.block != else_dest.block => {
+                            let cond = f.resolve(cond);
+                            f.value_inst_data(cond).and_then(|d| match *d {
+                                InstData::Icmp { cc, args: [x, y] } => {
+                                    let eff_cc = if then_dest.block == b { cc } else { cc.inverse() };
+                                    Some((eff_cc, f.resolve(x), f.resolve(y)))
+                                }
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    };
+                    f.for_each_dest(t, |bc| {
+                        if bc.block != b {
+                            return;
+                        }
+                        edges_seen = true;
+                        let args = f.list(bc.args);
+                        for (k, &arg) in args.iter().enumerate() {
+                            if !valid[k] {
+                                continue;
+                            }
+                            let a = f.resolve(arg);
+                            let ty = f.value_type(params[k]);
+                            let full = mask(ty, u128::MAX);
+                            let mut bound = get(out, a);
+                            if let Some((cc, x, y)) = brif_cmp {
+                                let clamp = |lhs: Value, c: IntCC, rhs: Value, bnd: u128| -> u128 {
+                                    if lhs != a {
+                                        return bnd;
+                                    }
+                                    let Some((_, kval)) = iconst_of(f, rhs) else { return bnd };
+                                    match c {
+                                        IntCC::Ult if kval > 0 => bnd.min(kval - 1),
+                                        IntCC::Ule | IntCC::Eq => bnd.min(kval),
+                                        IntCC::Slt if bnd <= crate::fold::signed_max_bits(ty) && sext(ty, kval) > 0 => {
+                                            bnd.min((sext(ty, kval) - 1) as u128)
+                                        }
+                                        IntCC::Sle if bnd <= crate::fold::signed_max_bits(ty) && sext(ty, kval) >= 0 => {
+                                            bnd.min(sext(ty, kval) as u128)
+                                        }
+                                        _ => bnd,
+                                    }
+                                };
+                                bound = clamp(x, cc, y, bound);
+                                bound = clamp(y, cc.swap(), x, bound);
+                            }
+                            acc[k] = acc[k].max(bound);
+                            if acc[k] >= full {
+                                valid[k] = false;
+                            }
+                        }
+                    });
+                }
+                if edges_seen {
+                    for (k, &pv) in params.iter().enumerate() {
+                        if valid[k] {
+                            let full = mask(f.value_type(pv), u128::MAX);
+                            if acc[k] < full {
+                                out[pv.index()] = acc[k];
+                                any_tight = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for &i in f.block_insts(b) {
+            let nres = f.num_results(i);
+            if nres == 0 {
+                continue;
+            }
+            let d = *f.inst(i);
+            if let InstData::Overflow { op, args: [a, b_arg] } = d {
+                let r0 = f.result(i, 0);
+                let r1 = f.result(i, 1);
+                out[r1.index()] = 1;
+                any_tight = true;
+                if op == OverflowOp::Uadd {
+                    let ty = f.value_type(r0);
+                    if ty.is_int() {
+                        let full = mask(ty, u128::MAX);
+                        let ma = get(out, a);
+                        let mb = get(out, b_arg);
+                        if let Some(s) = ma.checked_add(mb)
+                            && s < full
+                        {
+                            out[r0.index()] = s;
+                        }
+                    }
+                }
+                continue;
+            }
+            let r = f.first_result(i);
+            let ty = f.value_type(r);
+            if !ty.is_int() {
+                continue;
+            }
+            let full = mask(ty, u128::MAX);
+            let m = match d {
+                InstData::Iconst { ty, imm } => mask(ty, imm as i128 as u128),
+                InstData::Icmp { .. } | InstData::Fcmp { .. } => 1,
+                InstData::VBitmask { shape, .. } => (1u128 << shape.lanes()) - 1,
+                InstData::Load { flags, .. } if flags.contains(MemFlags::BOOL) => 1,
+                InstData::Unary { op: UnaryOp::Uext | UnaryOp::Trunc, arg, .. } => get(out, arg).min(full),
+                InstData::Unary { op: UnaryOp::Sext, arg, .. } => {
+                    let ma = get(out, arg);
+                    if ma <= crate::fold::signed_max_bits(f.value_type(arg)) { ma } else { full }
+                }
+                InstData::Unary { op: UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt, ty, .. } => ty.bits() as u128,
+                InstData::Binary { op, args: [a, b_arg] } => match op {
+                    BinaryOp::Band | BinaryOp::Umin => get(out, a).min(get(out, b_arg)),
+                    BinaryOp::Urem => match iconst_of(f, b_arg) {
+                        Some((_, c)) if c != 0 => (c - 1).min(get(out, a)),
+                        _ => get(out, a),
+                    },
+                    BinaryOp::Ushr => match iconst_of(f, b_arg) {
+                        Some((_, c)) => get(out, a) >> (c % ty.bits() as u128),
+                        None => get(out, a),
+                    },
+                    BinaryOp::Ishl => match iconst_of(f, b_arg) {
+                        Some((_, c)) if c < ty.bits() as u128 => {
+                            let ma = get(out, a);
+                            if ma.leading_zeros() as u128 >= c + (128 - ty.bits() as u128) { ma << c } else { full }
+                        }
+                        _ => full,
+                    },
+                    BinaryOp::Udiv => match iconst_of(f, b_arg) {
+                        Some((_, c)) if c != 0 => get(out, a) / c,
+                        _ => get(out, a),
+                    },
+                    BinaryOp::Bor | BinaryOp::Bxor => {
+                        let ma = get(out, a);
+                        if ma >= full {
+                            full
+                        } else {
+                            let mv = ma.max(get(out, b_arg));
+                            if mv == 0 {
+                                0
+                            } else if mv >= full {
+                                full
+                            } else {
+                                full >> (mv.leading_zeros() - (128 - ty.bits()))
+                            }
+                        }
+                    }
+                    BinaryOp::Iadd => {
+                        let ma = get(out, a);
+                        if ma >= full {
+                            full
+                        } else {
+                            ma.checked_add(get(out, b_arg)).filter(|&s| s <= full).unwrap_or(full)
+                        }
+                    }
+                    BinaryOp::Smax => {
+                        let smax = crate::fold::signed_max_bits(ty);
+                        let ma = get(out, a);
+                        let mb = get(out, b_arg);
+                        if ma <= smax && mb <= smax {
+                            ma.max(mb)
+                        } else if ma <= smax || mb <= smax {
+                            smax
+                        } else {
+                            full
+                        }
+                    }
+                    _ => full,
+                },
+                InstData::Select { args: [a, b_arg], .. } => get(out, a).max(get(out, b_arg)),
+                _ => full,
+            };
+            if m < full {
+                out[r.index()] = m;
+                any_tight = true;
+            }
+        }
+        visited.insert(b.index());
+    }
+    any_tight
+}
+
 /// Scoped tables without undo logs: every entry remembers the block that
 /// established it and is only valid where that block dominates (O(1) check).
 /// Visiting blocks in dominator-tree pre-order and overwriting only invalid
@@ -226,6 +446,9 @@ struct State<'a> {
     const_rel: FxHashMap<Value, ConstantFacts>,
     /// Upper bounds by value: `x cc y` with cc in {eq, ult, ule, slt, sle}.
     upper: FxHashMap<Value, UpperBounds>,
+    /// Global SSA unsigned upper bounds from [`compute_acyclic_umax`].
+    umax: Vec<u128>,
+    has_umax: bool,
 }
 
 fn condition_bit(v: Value) -> u64 {
@@ -239,7 +462,33 @@ impl State<'_> {
     }
     #[inline]
     fn has_facts(&self) -> bool {
-        self.fact_conditions != 0 || !self.rel.is_empty() || !self.const_rel.is_empty()
+        self.fact_conditions != 0 || !self.rel.is_empty() || !self.const_rel.is_empty() || self.has_umax
+    }
+    #[inline]
+    fn tight_umax(&self, f: &Function, v: Value) -> Option<u128> {
+        if !self.has_umax {
+            return None;
+        }
+        let v = f.resolve(v);
+        let ty = f.value_type(v);
+        if !ty.is_int() {
+            return None;
+        }
+        let full = mask(ty, u128::MAX);
+        self.umax.get(v.index()).copied().filter(|&m| m < full)
+    }
+    #[inline]
+    fn is_nonnegative(&self, f: &Function, v: Value, cur: Block) -> bool {
+        let v = f.resolve(v);
+        let ty = f.value_type(v);
+        if !ty.is_int() {
+            return false;
+        }
+        if let Some((_, k)) = iconst_of(f, v) {
+            return sext(ty, k) >= 0;
+        }
+        self.tight_umax(f, v).is_some_and(|m| m <= crate::fold::signed_max_bits(ty))
+            || self.query_constant(f, IntCC::Sge, v, 0, cur) == Some(true)
     }
     fn fact(&self, v: Value, cur: Block) -> Option<bool> {
         self.facts.get(&v).filter(|(_, b)| self.dominates(*b, cur)).map(|x| x.0)
@@ -310,7 +559,8 @@ impl State<'_> {
         let bit = condition_bit(x);
         let facts = if self.const_rel_bloom & bit != 0 { self.const_rel.get(&x) } else { None };
         let truth = if self.fact_conditions & bit != 0 { self.fact(x, cur) } else { None };
-        if facts.is_none() && truth.is_none() {
+        let tight = self.tight_umax(f, x);
+        if facts.is_none() && truth.is_none() && tight.is_none() {
             return None;
         }
         let yes = comparison_range(cc, k, max);
@@ -324,6 +574,11 @@ impl State<'_> {
                 None
             }
         };
+        if let Some(hi) = tight
+            && let Some(result) = decide((0, hi))
+        {
+            return Some(result);
+        }
         if let Some(truth) = truth
             && let Some(result) = decide(if truth { (1, max) } else { (0, 0) })
         {
@@ -347,6 +602,12 @@ impl State<'_> {
         let smax = crate::fold::signed_max_bits(ty);
         let max = if signed { smax } else { umax };
         let source = if signed { x } else { unsigned_source(f, x) };
+        if let Some(hi) = self.tight_umax(f, source)
+            && hi <= max
+            && hi.checked_add(k).is_some_and(|s| s <= max)
+        {
+            return true;
+        }
         if self.upper_bloom & condition_bit(source) == 0 {
             return false;
         }
@@ -449,6 +710,60 @@ impl State<'_> {
                 self.set_fact(source, true, at);
             }
         }
+        // Signed/unsigned order bridge when one endpoint is known non-negative:
+        // `x <u y` with `y >=s 0` implies `x >=s 0` and `x <s y`;
+        // `x <s y` with `x >=s 0` implies `y >=s 0` and `x <u y`.
+        if f.value_type(x) == f.value_type(y) && f.value_type(x).is_int() {
+            match cc {
+                IntCC::Ult | IntCC::Ule if self.is_nonnegative(f, y, at) => {
+                    self.add_const_rel(IntCC::Sge, x, 0, at);
+                    self.add_rel(if cc == IntCC::Ult { IntCC::Slt } else { IntCC::Sle }, x, y, at);
+                }
+                IntCC::Ugt | IntCC::Uge if self.is_nonnegative(f, x, at) => {
+                    self.add_const_rel(IntCC::Sge, y, 0, at);
+                    self.add_rel(if cc == IntCC::Ugt { IntCC::Sgt } else { IntCC::Sge }, x, y, at);
+                }
+                IntCC::Slt | IntCC::Sle if self.is_nonnegative(f, x, at) => {
+                    self.add_const_rel(IntCC::Sge, y, 0, at);
+                    self.add_rel(if cc == IntCC::Slt { IntCC::Ult } else { IntCC::Ule }, x, y, at);
+                }
+                IntCC::Sgt | IntCC::Sge if self.is_nonnegative(f, y, at) => {
+                    self.add_const_rel(IntCC::Sge, x, 0, at);
+                    self.add_rel(if cc == IntCC::Sgt { IntCC::Ugt } else { IntCC::Uge }, x, y, at);
+                }
+                _ => {}
+            }
+            // If `x >=s 0` was just recorded and a dominating signed upper bound `x <s/<=s bound`
+            // already exists, bridge it to unsigned `x <u/<=u bound` and `bound >=s 0`.
+            let nonneg_val = match (cc, ka, kb) {
+                (IntCC::Sge, None, Some((_, 0))) => Some(x),
+                (IntCC::Sgt, None, Some((ty, k))) if k == mask(ty, u128::MAX) => Some(x),
+                (IntCC::Sle, Some((_, 0)), None) => Some(y),
+                (IntCC::Slt, Some((ty, k)), None) if k == mask(ty, u128::MAX) => Some(y),
+                _ => None,
+            };
+            if let Some(v) = nonneg_val
+                && self.upper_bloom & condition_bit(v) != 0
+            {
+                let bridged: SmallVec<[(IntCC, Value); 4]> = self
+                    .upper
+                    .get(&v)
+                    .map(|bounds| {
+                        bounds
+                            .iter()
+                            .filter(|&&(ucc, _, blk)| matches!(ucc, IntCC::Slt | IntCC::Sle) && self.dominates(blk, at))
+                            .map(|&(ucc, bound, _)| (if ucc == IntCC::Slt { IntCC::Ult } else { IntCC::Ule }, bound))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (ucc, bound) in bridged {
+                    if f.value_type(bound) == f.value_type(v) {
+                        self.add_const_rel(IntCC::Sge, bound, 0, at);
+                        self.add_rel(ucc, v, bound, at);
+                    }
+                }
+            }
+        }
     }
 
     fn record_condition(&mut self, f: &Function, v: Value, truth: bool, at: Block, depth: u8) {
@@ -529,6 +844,19 @@ impl State<'_> {
         }
     }
 
+    fn record_entry_nonnull(&mut self, f: &Function, entry: Block) {
+        let params = f.block_params(entry);
+        for &(idx, n) in f.deref_args.iter().chain(&f.ro_args) {
+            if n > 0
+                && let Some(&p) = params.get(idx as usize)
+                && f.value_type(p).is_int()
+            {
+                self.set_fact(p, true, entry);
+                self.add_const_rel(IntCC::Ne, p, 0, entry);
+            }
+        }
+    }
+
     /// Facts at a loop header `h` that hold on every iteration, by
     /// induction over its incoming edges (the facts of the blocks above
     /// `h` are known; those inside the loop are found from the branches
@@ -540,7 +868,9 @@ impl State<'_> {
     /// * `p >=u c` when every entry value is a constant of at least `c`
     ///   and each back edge passes `p` or `p + 1` after a test `p < X`
     ///   (for some `X`) or `p != B` with `p <= B`: the `+ 1` cannot wrap.
-    fn record_inductive(&mut self, f: &Function, cfg: &forge_ir::analysis::Cfg, dt: &DomTree, joins: &mut JoinCx, h: Block) {
+    /// * `p != 0` when every entry value is known nonzero and every back edge
+    ///   passes `p` itself or a provably nonzero value (e.g. `nonnull(ptr + stride)`).
+    fn record_inductive(&mut self, f: &Function, decls: &ModuleDecls, cfg: &forge_ir::analysis::Cfg, dt: &DomTree, joins: &mut JoinCx, h: Block) {
         const MAX_EDGES: usize = 8;
         let preds = cfg.preds(h);
         if preds.len() > MAX_EDGES || !preds.iter().any(|&p| dt.dominates(h, p)) {
@@ -672,6 +1002,18 @@ impl State<'_> {
                 self.add_const_rel(IntCC::Uge, p, low, h);
                 self.fact_conditions |= condition_bit(p);
             }
+            // Nonzero loop-carried pointers (`NonNull`, `deref_args`, slice iterators).
+            let nonzero = edges.iter().zip(&args).all(|(e, &a)| {
+                if !e.1 {
+                    known_nonzero(f, decls, a) || self.query_constant(f, IntCC::Ne, a, 0, h) == Some(true)
+                } else {
+                    a == p || known_nonzero(f, decls, a)
+                }
+            });
+            if nonzero {
+                self.set_fact(p, true, h);
+                self.add_const_rel(IntCC::Ne, p, 0, h);
+            }
         }
     }
 
@@ -717,7 +1059,7 @@ impl State<'_> {
     }
 
     fn query_cmp(&self, f: &Function, cc: IntCC, x: Value, y: Value, cur: Block) -> Option<bool> {
-        if self.fact_conditions == 0 {
+        if !self.has_facts() {
             return None;
         }
         let (a, b) = comparison_sources(f, cc, x, y);
@@ -1003,6 +1345,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         let alias = if has_loads { Some(AliasInfo::shared_recycled(f, &[entry], cx, !removed)) } else { None };
         let mut tables = TABLES.try_with(|t| std::mem::take(&mut *t.borrow_mut())).unwrap_or_default();
         tables.pure.reserve((live / 2).min(2048));
+        let has_umax = compute_acyclic_umax(f, None, &[entry], &mut tables.umax);
         let mut st = State {
             dt: None,
             pure: tables.pure,
@@ -1018,7 +1361,10 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
             rel: tables.rel,
             const_rel: tables.const_rel,
             upper: tables.upper,
+            umax: tables.umax,
+            has_umax,
         };
+        st.record_entry_nonnull(f, entry);
         let mut mem: Vec<MemFact> = tables.spare.pop().unwrap_or_default();
         let mut out = tables.out;
         let mut alias_bloom = 0u64;
@@ -1035,6 +1381,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
             rel: st.rel,
             const_rel: st.const_rel,
             upper: st.upper,
+            umax: st.umax,
             spare: tables.spare,
             out,
             npreds: tables.npreds,
@@ -1162,6 +1509,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     // Sized for half the instructions at once, instead of growing
     // (and rehashing) through every power of two up to there.
     tables.pure.reserve((live / 2).min(2048));
+    let has_umax = compute_acyclic_umax(f, Some(cfg), &dt.rpo, &mut tables.umax);
     let mut st = State {
         dt: Some(dt),
         pure: tables.pure,
@@ -1177,7 +1525,10 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         rel: tables.rel,
         const_rel: tables.const_rel,
         upper: tables.upper,
+        umax: tables.umax,
+        has_umax,
     };
+    st.record_entry_nonnull(f, entry);
     let mut changed = removed;
 
     struct Frame {
@@ -1220,7 +1571,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                     st.record_condition(f, cond, then_dest.block == b, b, 3);
                 }
                 if !f.block_params(b).is_empty() && cfg.preds(b).len() >= 2 {
-                    st.record_inductive(f, cfg, dt, &mut joins, b);
+                    st.record_inductive(f, cx.decls, cfg, dt, &mut joins, b);
                 }
                 if track_mem {
                     if !stack[pi].mem_out.is_empty() {
@@ -1358,6 +1709,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         rel: st.rel,
         const_rel: st.const_rel,
         upper: st.upper,
+        umax: st.umax,
         spare,
         out,
         npreds,
@@ -1384,6 +1736,7 @@ struct Tables {
     rel: FxHashMap<(Value, Value), RelationFacts>,
     const_rel: FxHashMap<Value, ConstantFacts>,
     upper: FxHashMap<Value, UpperBounds>,
+    umax: Vec<u128>,
     spare: Vec<Vec<MemFact>>,
     out: Vec<Inst>,
     npreds: Vec<u32>,
@@ -1418,6 +1771,10 @@ impl Tables {
         reset(&mut t.rel, 1024);
         reset(&mut t.const_rel, 1024);
         reset(&mut t.upper, 1024);
+        t.umax.clear();
+        if t.umax.capacity() > 1 << 16 {
+            t.umax = Vec::new();
+        }
         t.spare.retain(|v| v.capacity() <= 1024);
         t.spare.truncate(64);
         if t.spare.capacity() > 128 {
@@ -2621,6 +2978,41 @@ fn process_block(
                     continue;
                 }
             }
+            // Signed two-sided range check `(x >=s 0) && (x <s n)` (or `||` dual)
+            // when dominating facts or `umax` prove `n >=s 0`: fold to a single
+            // unsigned comparison `x ult n` (or `ule`/`uge`/`ugt`).
+            if st.has_facts()
+                && let InstData::Binary { op: op @ (BinaryOp::Band | BinaryOp::Bor), args: [a, b_arg] } = d
+                && let (Some(&InstData::Icmp { cc: cc1, args: a1 }), Some(&InstData::Icmp { cc: cc2, args: a2 })) =
+                    (f.value_inst_data(a), f.value_inst_data(b_arg))
+                && let Some((x, n, combined)) =
+                    crate::instcombine::match_nonneg_upper_check(f, cc1, a1, cc2, a2, op == BinaryOp::Bor)
+                && st.is_nonnegative(f, n, b)
+            {
+                if let Some(t) = st.query_cmp(f, combined, x, n, b) {
+                    ensure_out!(idx);
+                    let (ci, cv) = make_const(f, Type::I8, t as u128).unwrap();
+                    out.push(ci);
+                    let r = f.first_result(inst);
+                    f.replace_uses(r, cv);
+                    *alias_bloom |= 1u64 << (r.0 & 63);
+                    *has_const_alias = true;
+                    changed = true;
+                    continue;
+                }
+                d = InstData::Icmp { cc: combined, args: [x, n] };
+                *f.inst_mut(inst) = d;
+                changed = true;
+            }
+            // `nonnull(arg)` asserts `arg != 0` on every path dominated by this point.
+            if let InstData::Unary { op: UnaryOp::NonNull, arg, .. } = d {
+                let r = f.first_result(inst);
+                st.set_fact(r, true, b);
+                st.add_const_rel(IntCC::Ne, r, 0, b);
+                let arg_r = f.resolve(arg);
+                st.set_fact(arg_r, true, b);
+                st.add_const_rel(IntCC::Ne, arg_r, 0, b);
+            }
             // Conditions implied by dominating branches.
             let known = match d {
                 InstData::Icmp { cc, args: [x, y] } if st.has_facts() => st.query_cmp(f, cc, x, y, b),
@@ -2657,7 +3049,7 @@ fn process_block(
                 continue;
             }
             // Overflow flags disproved by dominating bounds (`i + 1` inside `i < n`).
-            if !st.upper.is_empty()
+            if (!st.upper.is_empty() || st.has_umax)
                 && let InstData::Overflow { op: op @ (OverflowOp::Uadd | OverflowOp::Sadd), args: [x, y] } = d
             {
                 let flag = f.result(inst, 1);
@@ -4437,5 +4829,144 @@ block2:
         forge_ir::verify::verify_module(&m).unwrap();
         let text = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
         assert_eq!(text.matches("load.i64").count(), 0, "{text}");
+    }
+
+    #[test]
+    fn cse_propagates_bounded_conditional_increments_and_eliminates_array_bounds_checks() {
+        use forge_interp::{check_refines, run_outcome};
+        // 8 conditional increments via acyclic CFG diamonds (`c = 0; if cond_k { c += 1 }`),
+        // followed by a loop `for j in 0..c` with `j < 8` bounds check.
+        // Both `c7 < 8` (pre-increment) and `j < 8` (loop body) fold to true;
+        // `c8 < 8` (post-8th-increment) must NOT fold because `c8` can equal 8!
+        let mut src = String::from("func @f(i8, i8, i8, i8, i8, i8, i8, i8) -> i64, i8 export {\nblock0(p0: i8, p1: i8, p2: i8, p3: i8, p4: i8, p5: i8, p6: i8, p7: i8):\n  c0 = iconst.i64 0\n  one = iconst.i64 1\n  k8 = iconst.i64 8\n  brif p0, block1, block2(c0)\n");
+        for k in 0..8 {
+            let cur = format!("c{k}");
+            let inc_b = 2 * k + 1;
+            let join_b = 2 * k + 2;
+            src.push_str(&format!("block{inc_b}:\n  incv{k} = iadd {cur}, one\n  jump block{join_b}(incv{k})\n"));
+            if k + 1 < 8 {
+                let next_inc = 2 * (k + 1) + 1;
+                let next_join = 2 * (k + 1) + 2;
+                src.push_str(&format!(
+                    "block{join_b}(c{}: i64):\n  brif p{}, block{next_inc}, block{next_join}(c{})\n",
+                    k + 1,
+                    k + 1,
+                    k + 1
+                ));
+            }
+        }
+        src.push_str(
+            "block16(c8: i64):\n  maybe_lt8 = icmp ult c8, k8\n  le8 = icmp ule c8, k8\n  brif le8, block17, block21\n\
+             block17:\n  jump block18(c0, c0)\n\
+             block18(j: i64, acc: i64):\n  in_c = icmp ult j, c8\n  brif in_c, block19, block22\n\
+             block19:\n  bc = icmp ult j, k8\n  brif bc, block20, block21\n\
+             block20:\n  nacc = iadd acc, j\n  nj = iadd j, one\n  jump block18(nj, nacc)\n\
+             block21:\n  trap 1\n\
+             block22:\n  return acc, maybe_lt8\n}\n",
+        );
+        let orig = forge_ir::parse::parse_module(&src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(cse(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let text = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        // `c8 <= 8` and `j < 8` both folded; `c8 < 8` and `j < c8` stay.
+        assert!(!text.contains("icmp ule"), "c8 <= 8 should fold:\n{text}");
+        assert_eq!(text.matches("icmp ").count(), 2, "only `c8 < 8` and `j < c8` should remain:\n{text}");
+        for mask_bits in [0u8, 1, 0b10101010, 0xfe, 0xff] {
+            let args: Vec<forge_interp::Val> = (0..8).map(|b| forge_interp::Val::i8(((mask_bits >> b) & 1) as i8)).collect();
+            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
+    }
+
+    #[test]
+    fn cse_dominator_bridge_eliminates_repeated_signed_and_unsigned_range_checks() {
+        use forge_interp::{check_refines, run_outcome};
+        // After checking `x ult w` (where `w >= 0`), dominated checks `x >= 0`,
+        // `x < w`, and repeated `x ult w` all fold to true.
+        let src = r#"
+func @f(i64, i32) -> i8 export {
+block0(x: i64, w32: i32):
+  w = uext.i64 w32
+  c1 = icmp ult x, w
+  brif c1, block1, block2
+block1:
+  z = iconst.i64 0
+  sge0 = icmp sge x, z
+  sltw = icmp slt x, w
+  ultw = icmp ult x, w
+  a = band sge0, sltw
+  b = band a, ultw
+  return b
+block2:
+  k0 = iconst.i8 0
+  return k0
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(cse(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let text = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert_eq!(text.matches("icmp ").count(), 1, "all dominated checks should fold:\n{text}");
+        for x in [-1i64, 0, 1, 5, 10] {
+            for w in [0u32, 1, 5, 10] {
+                let args = [forge_interp::Val::i64(x), forge_interp::Val::new(Type::I32, w as u128)];
+                check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn cse_propagates_nonnull_slice_iterator_pointer_and_deref_args() {
+        // Positive: entry `deref_args 0 8` enters a loop whose back-edge passes
+        // `nonnull(ptr + 8)`. Null check inside the loop folds to false.
+        let pos = r#"
+func @f(i64, i64) -> i64 export {
+  deref_args 0 8
+block0(ptr0: i64, end: i64):
+  z = iconst.i64 0
+  jump block1(ptr0, z)
+block1(ptr: i64, acc: i64):
+  done = icmp eq ptr, end
+  brif done, block3, block2
+block2:
+  is_null = icmp eq ptr, z
+  brif is_null, block4, block5
+block5:
+  k8 = iconst.i64 8
+  next_raw = iadd ptr, k8
+  next = nonnull.i64 next_raw
+  nacc = iadd acc, ptr
+  jump block1(next, nacc)
+block4:
+  trap 1
+block3:
+  return acc
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(pos).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(cse(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let text = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert_eq!(text.matches("icmp eq").count(), 1, "null check on NonNull loop ptr should fold:\n{text}");
+
+        // Negative: without `nonnull` on the back-edge `next_raw`, wrapping could hit 0 -> keep check!
+        let neg = pos.replace("  next = nonnull.i64 next_raw\n", "  next = iadd ptr, k8\n").replace("  next_raw = iadd ptr, k8\n", "");
+        let mut m2 = forge_ir::parse::parse_module(&neg).unwrap();
+        forge_ir::verify::verify_module(&m2).unwrap();
+        let id2 = m2.decls.func_by_name("f").unwrap();
+        let cx2 = PassCtx { decls: &m2.decls, level: crate::OptLevel::O2, attrs: None };
+        cse(m2.bodies[id2.index()].as_mut().unwrap(), &cx2);
+        let text2 = forge_ir::print::function_to_string(m2.body(id2).unwrap(), Some(&m2.decls));
+        assert_eq!(text2.matches("icmp eq").count(), 2, "must not fold without nonnull back-edge:\n{text2}");
     }
 }

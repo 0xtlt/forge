@@ -90,7 +90,12 @@ pub fn inst_const_bits(d: &InstData) -> Option<(Type, u128)> {
 /// addresses with strong references, nonzero constants, and selects/extensions of those).
 pub fn known_nonzero(f: &Function, decls: &ModuleDecls, v: Value) -> bool {
     fn go(f: &Function, decls: &ModuleDecls, v: Value, d: u32) -> bool {
-        match f.value_inst_data(f.resolve(v)) {
+        let v = f.resolve(v);
+        if let ValueDef::Param(b, idx) = f.values[v.index()].def {
+            return f.entry_block() == Some(b)
+                && f.deref_args.iter().chain(&f.ro_args).any(|&(i, n)| i == u32::from(idx) && n > 0);
+        }
+        match f.value_inst_data(v) {
             Some(&InstData::Iconst { ty, imm }) => mask(ty, imm as i128 as u128) != 0,
             Some(InstData::Unary { op: UnaryOp::NonNull, .. })
             | Some(InstData::StackAddr { .. })

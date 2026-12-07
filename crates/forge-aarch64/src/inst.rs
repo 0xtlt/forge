@@ -451,6 +451,7 @@ pub struct CallInfo {
 pub enum VecOp3 {
     Add,
     Sub,
+    Uqsub,
     Mul,
     And,
     Orr,

@@ -894,6 +894,17 @@ fn demanded(f: &Function, v: Value, want: u128, depth: u32) -> Demanded {
         d => d,
     };
     match f.value_inst_data(v) {
+        Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] })
+            if possible_bits(f, x, 0) & possible_bits(f, y, 0) == 0 =>
+        {
+            if possible_bits(f, x, 0) & want == 0 {
+                through(y)
+            } else if possible_bits(f, y, 0) & want == 0 {
+                through(x)
+            } else {
+                Demanded::Same
+            }
+        }
         Some(&InstData::Binary { op: BinaryOp::Bor | BinaryOp::Bxor, args: [x, y] }) => {
             if possible_bits(f, x, 0) & want == 0 {
                 through(y)
@@ -1058,6 +1069,18 @@ pub fn umax_upto(f: &Function, v: Value, depth: u32, limit: u32) -> u128 {
                         Some(s) if s <= full => s,
                         _ => full,
                     }
+                }
+            }
+            BinaryOp::Smax => {
+                let smax = fold::signed_max_bits(ty);
+                let ma = umax_of(f, a, depth + 1);
+                let mb = umax_of(f, b, depth + 1);
+                if ma <= smax && mb <= smax {
+                    ma.max(mb)
+                } else if ma <= smax || mb <= smax {
+                    smax
+                } else {
+                    full
                 }
             }
             _ => full,
@@ -2084,17 +2107,40 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             if amt != k {
                 return c.konst(ty, amt).map_or(Act::Keep, |v| Act::Rewrite(InstData::Binary { op, args: [a, v] }));
             }
-            // `(x << k) >> k` is `x` when the shift pushes nothing out, and
-            // otherwise the low bits of `x`: one mask, not two shifts.
-            if op == Ushr
-                && let Some(InstData::Binary { op: Ishl, args: [x, y] }) = da
-                && c.ic(y) == Some(amt)
-            {
-                if umax_of(c.f, x, 0) <= all >> amt {
-                    return Act::Replace(x);
-                }
-                if let Some(m) = c.konst(ty, all >> amt) {
-                    return Act::Rewrite(InstData::Binary { op: Band, args: [x, m] });
+            // `(x << k) >> k` and `((x << k) | low) >> k` (or `^`/`+` when
+            // `low < (1 << k)` so low bits cannot reach bit `k` or carry into it):
+            // fold directly to `x` (when high bits are already zero) or `x & mask`.
+            if op == Ushr {
+                let unpack_shift = |v: Value| -> Option<Value> {
+                    if let Some(InstData::Binary { op: Ishl, args: [x, y] }) = c.def(v)
+                        && c.ic(y) == Some(amt)
+                    {
+                        return Some(x);
+                    }
+                    if let Some(InstData::Binary { op: Bor | Bxor | Iadd, args: [p, q] }) = c.def(v) {
+                        let low_bound = 1u128.checked_shl(amt as u32);
+                        let low_fits = |u: Value| {
+                            low_bound.is_some_and(|lim| umax_of(c.f, u, 0) < lim)
+                                || possible_bits(c.f, u, 0) & (all & (all << amt)) == 0
+                        };
+                        for (hi, lo) in [(p, q), (q, p)] {
+                            if let Some(InstData::Binary { op: Ishl, args: [x, y] }) = c.def(hi)
+                                && c.ic(y) == Some(amt)
+                                && low_fits(lo)
+                            {
+                                return Some(x);
+                            }
+                        }
+                    }
+                    None
+                };
+                if let Some(x) = unpack_shift(a) {
+                    if umax_of(c.f, x, 0) <= all >> amt {
+                        return Act::Replace(x);
+                    }
+                    if let Some(m) = c.konst(ty, all >> amt) {
+                        return Act::Rewrite(InstData::Binary { op: Band, args: [x, m] });
+                    }
                 }
             }
             if matches!(op, Ishl | Ushr) {
@@ -2923,8 +2969,83 @@ fn compare_at(f: &Function, cmp: Value, v: Value, k: u128) -> Option<bool> {
     Some(fold::icmp(cc, ty, mask(ty, k.wrapping_sub(vo).wrapping_add(xo)), bound))
 }
 
+/// True if `v` is provably non-negative as a signed integer (its sign bit is 0).
+pub(crate) fn is_nonnegative(f: &Function, v: Value) -> bool {
+    let v = f.resolve(v);
+    let ty = f.value_type(v);
+    ty.is_int() && umax_of(f, v, 0) <= fold::signed_max_bits(ty)
+}
+
+/// Matches a two-sided signed range check `(x >=s 0) && (x <s n)` (or `<=s n`),
+/// or its `||` dual `(x <s 0) || (x >=s n)` (or `>s n`).
+/// Returns `(x, n, combined_unsigned_cc)` without checking `n >=s 0` (the caller
+/// verifies non-negativity of `n` from static `umax` or dominating facts).
+pub(crate) fn match_nonneg_upper_check(
+    f: &Function,
+    cc1: IntCC,
+    args1: [Value; 2],
+    cc2: IntCC,
+    args2: [Value; 2],
+    outside: bool,
+) -> Option<(Value, Value, IntCC)> {
+    use IntCC::*;
+    let (cc1, cc2) = if outside { (cc1.inverse(), cc2.inverse()) } else { (cc1, cc2) };
+    let a1 = [f.resolve(args1[0]), f.resolve(args1[1])];
+    let a2 = [f.resolve(args2[0]), f.resolve(args2[1])];
+    let is_sge_zero = |cc: IntCC, args: [Value; 2]| -> Option<Value> {
+        let ty = f.value_type(args[0]);
+        if !ty.is_int() {
+            return None;
+        }
+        let neg1 = mask(ty, u128::MAX);
+        match cc {
+            Sge if iconst_of(f, args[1]).is_some_and(|(_, k)| k == 0) => Some(args[0]),
+            Sgt if iconst_of(f, args[1]).is_some_and(|(_, k)| k == neg1) => Some(args[0]),
+            Sle if iconst_of(f, args[0]).is_some_and(|(_, k)| k == 0) => Some(args[1]),
+            Slt if iconst_of(f, args[0]).is_some_and(|(_, k)| k == neg1) => Some(args[1]),
+            _ => None,
+        }
+    };
+    let is_upper_of = |x: Value, cc: IntCC, args: [Value; 2]| -> Option<(Value, bool)> {
+        if args[0] == x && matches!(cc, Slt | Sle) {
+            Some((args[1], cc == Slt))
+        } else if args[1] == x && matches!(cc, Sgt | Sge) {
+            Some((args[0], cc == Sgt))
+        } else {
+            None
+        }
+    };
+    for ((lc, la), (uc, ua)) in [((cc1, a1), (cc2, a2)), ((cc2, a2), (cc1, a1))] {
+        if let Some(x) = is_sge_zero(lc, la)
+            && let Some((n, strict)) = is_upper_of(x, uc, ua)
+            && f.value_type(n) == f.value_type(x)
+        {
+            let combined = match (strict, outside) {
+                (true, false) => Ult,
+                (false, false) => Ule,
+                (true, true) => Uge,
+                (false, true) => Ugt,
+            };
+            return Some((x, n, combined));
+        }
+    }
+    None
+}
+
 fn combine_compares(c: &mut Cx, op: BinaryOp, a: Value, b: Value) -> Option<Act> {
     use IntCC::*;
+    let outside = op == BinaryOp::Bor;
+    // Signed two-sided range check `(x >= 0) && (x < n)` (or `<= n`, or `||` dual)
+    // with a non-constant, non-negative upper bound `n` -> `x ult n` (or `ule`/`uge`/`ugt`).
+    if c.single_use(a)
+        && c.single_use(b)
+        && let (Some(InstData::Icmp { cc: cc1, args: a1 }), Some(InstData::Icmp { cc: cc2, args: a2 })) = (c.def(a), c.def(b))
+        && let Some((x, n, combined)) = match_nonneg_upper_check(c.f, cc1, a1, cc2, a2, outside)
+        && iconst_of(c.f, n).is_none()
+        && is_nonnegative(c.f, n)
+    {
+        return Some(Act::Rewrite(InstData::Icmp { cc: combined, args: [x, n] }));
+    }
     let cmp = |c: &Cx, v: Value| match c.def(v) {
         Some(InstData::Icmp { cc, args: [x, y] }) => {
             if let Some(k) = c.ic(y) { Some((cc, x, k)) } else { c.ic(x).map(|k| (cc.swap(), y, k)) }
@@ -2932,7 +3053,6 @@ fn combine_compares(c: &mut Cx, op: BinaryOp, a: Value, b: Value) -> Option<Act>
         _ => None,
     };
     let (left, right) = (cmp(c, a)?, cmp(c, b)?);
-    let outside = op == BinaryOp::Bor;
     if !outside {
         // An equality decides a second comparison of the same value or
         // of an offset from it.
@@ -4022,6 +4142,156 @@ block0(cap: i8, len: i8):
                     let args = [Val::new(Type::I8, a), Val::new(Type::I8, b)];
                     check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn combines_signed_zero_to_nonneg_upper_bound_into_single_unsigned_cmp() {
+        use forge_interp::{check_refines, run_outcome};
+        // Positive: `(x >= 0) && (x < (w as i64))` where `w: u32 -> uext.i64` is non-negative.
+        for (op, cc1, cc2, expected_cc) in [
+            ("band", "sge", "slt", "ult"),
+            ("band", "sge", "sle", "ule"),
+            ("bor", "slt", "sge", "uge"),
+            ("bor", "slt", "sgt", "ugt"),
+        ] {
+            let src = format!(r#"
+func @f(i64, i32) -> i8 export {{
+block0(x: i64, w32: i32):
+  w = uext.i64 w32
+  z = iconst.i64 0
+  c1 = icmp {cc1} x, z
+  c2 = icmp {cc2} x, w
+  r = {op} c1, c2
+  return r
+}}
+"#);
+            let orig = parse_module(&src).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+            verify_module(&m).unwrap();
+            let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+            assert!(ir.contains(&format!("icmp {expected_cc}")), "{ir}");
+            assert!(!ir.contains(op), "{ir}");
+            for x in [i64::MIN, -1, 0, 1, 5, 10, i64::MAX] {
+                for w in [0u32, 1, 5, 10, u32::MAX] {
+                    let args = [Val::i64(x), Val::new(Type::I32, w as u128)];
+                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                }
+            }
+        }
+
+        // Negative: arbitrary signed `n: i64` may be negative (`n = -1`, `x = 0`),
+        // where `(0 >= 0) && (0 < -1)` is false, while `0 ult u64::MAX` is true!
+        let neg = r#"
+func @f(i64, i64) -> i8 export {
+block0(x: i64, n: i64):
+  z = iconst.i64 0
+  c1 = icmp sge x, z
+  c2 = icmp slt x, n
+  r = band c1, c2
+  return r
+}
+"#;
+        let orig = parse_module(neg).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(ir.contains("band"), "must not fold with possibly negative n:\n{ir}");
+        for x in [-1i64, 0, 1] {
+            for n in [-1i64, 0, 1] {
+                let args = [Val::i64(x), Val::i64(n)];
+                check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn folds_dead_bit_packing_shift_or_add_and_rejects_overflowing_low_bits() {
+        use forge_interp::{check_refines, run_outcome};
+        // Positive: `((x << 16) | low) >> 16` and `((x << 16) + low) >> 16` where
+        // `low` is zero-extended from i16 (`< 1 << 16`) fold directly to `x & 0xffff`
+        // (or `x` when `x` already fits in 16 bits).
+        for op in ["bor", "bxor", "iadd"] {
+            let src = format!(r#"
+func @f(i32, i16) -> i32 export {{
+block0(x: i32, lo16: i16):
+  lo = uext.i32 lo16
+  k16 = iconst.i32 16
+  hi = ishl x, k16
+  packed = {op} hi, lo
+  out = ushr packed, k16
+  return out
+}}
+"#);
+            let orig = parse_module(&src).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+            verify_module(&m).unwrap();
+            let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+            assert!(!ir.contains("ishl") && !ir.contains("ushr") && !ir.contains(op), "{op}:\n{ir}");
+            assert!(ir.contains("band"), "{op}:\n{ir}");
+            for x in [0u32, 1, 0x1234, 0xffff, 0x1234_5678, u32::MAX] {
+                for lo in [0u16, 1, 0x7fff, u16::MAX] {
+                    let args = [Val::new(Type::I32, x as u128), Val::new(Type::I16, lo as u128)];
+                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                }
+            }
+        }
+
+        // Positive with narrow `x: u16 -> uext.i32`: folds straight to `uext.i32 x` (no mask!).
+        let narrow = r#"
+func @f(i16, i16) -> i16 export {
+block0(x16: i16, lo16: i16):
+  x = uext.i32 x16
+  lo = uext.i32 lo16
+  k16 = iconst.i32 16
+  hi = ishl x, k16
+  packed = bor hi, lo
+  out = ushr packed, k16
+  res = trunc.i16 out
+  return res
+}
+"#;
+        let orig = parse_module(narrow).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(!ir.contains("ishl") && !ir.contains("ushr") && !ir.contains("bor") && !ir.contains("band"), "{ir}");
+
+        // Negative: `low` may have bit 16 set (`low = 0x10000`) -> must NOT fold!
+        let neg = r#"
+func @f(i32, i32) -> i32 export {
+block0(x: i32, lo: i32):
+  k16 = iconst.i32 16
+  hi = ishl x, k16
+  packed = bor hi, lo
+  out = ushr packed, k16
+  return out
+}
+"#;
+        let orig = parse_module(neg).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(ir.contains("ushr"), "must keep shift when low bits can reach bit 16:\n{ir}");
+        for x in [0u32, 1, 0x1234] {
+            for lo in [0u32, 0xffff, 0x1_0000, u32::MAX] {
+                let args = [Val::new(Type::I32, x as u128), Val::new(Type::I32, lo as u128)];
+                check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
             }
         }
     }

@@ -471,7 +471,31 @@ impl<'a> Lower<'a> {
         }
         let op3 = match op {
             Iadd => VecOp3::Add,
-            Isub => VecOp3::Sub,
+            Isub => {
+                // umax(x, b) - b -> uqsub (unsigned saturating subtraction).
+                if let Some(d) = self.fusable(a, inst)
+                    && let InstData::VBinary { op: BinaryOp::Umax, shape: s2, args: [x, y] } = *self.f.inst(d)
+                    && s2 == shape
+                {
+                    let b_r = self.f.resolve(b);
+                    let (lhs, dup) = if self.f.resolve(y) == b_r {
+                        (Some(x), y)
+                    } else if self.f.resolve(x) == b_r {
+                        (Some(y), x)
+                    } else {
+                        (None, y)
+                    };
+                    if let Some(lhs) = lhs {
+                        self.fuse(d);
+                        let rn = self.reg(lhs);
+                        let rm = self.reg(b);
+                        self.consume(dup);
+                        self.emit(MInst::VecRRR { op: VecOp3::Uqsub, size, rd, rn, rm });
+                        return Ok(());
+                    }
+                }
+                VecOp3::Sub
+            }
             Imul if size < 3 => VecOp3::Mul,
             Band | Bor => {
                 // and/orr with an inverted operand: bic/orn.

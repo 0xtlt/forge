@@ -353,6 +353,8 @@ pub mod sse {
     pub const PSUBW: SseOp = p(0x0FF9);
     pub const PSUBD: SseOp = p(0x0FFA);
     pub const PSUBQ: SseOp = p(0x0FFB);
+    pub const PSUBUSB: SseOp = p(0x0FD8);
+    pub const PSUBUSW: SseOp = p(0x0FD9);
     pub const PMULLW: SseOp = p(0x0FD5);
     pub const PMULLD: SseOp = p(0x0F3840);
     pub const PMULUDQ: SseOp = p(0x0FF4);

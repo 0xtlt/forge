@@ -102,6 +102,31 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::VAlu { op: sse::HADDPD, comm: false, rd, rn, rm });
                     return Ok(());
                 }
+                // umax(x, b) - b -> psubusb (i8x16) / psubusw (i16x8): unsigned saturating subtraction.
+                if op == BinaryOp::Isub
+                    && matches!(shape, VecShape::I8x16 | VecShape::I16x8)
+                    && let Some(d) = self.fusable(args[0], inst)
+                    && let InstData::VBinary { op: BinaryOp::Umax, shape: s2, args: [x, y] } = *f.inst(d)
+                    && s2 == shape
+                {
+                    let b_r = f.resolve(args[1]);
+                    let (lhs, dup) = if f.resolve(y) == b_r {
+                        (Some(x), y)
+                    } else if f.resolve(x) == b_r {
+                        (Some(y), x)
+                    } else {
+                        (None, y)
+                    };
+                    if let Some(lhs) = lhs {
+                        self.fuse(d);
+                        let rn = self.reg(lhs);
+                        let rm = self.reg(args[1]);
+                        self.consume(dup);
+                        let op = if shape == VecShape::I8x16 { sse::PSUBUSB } else { sse::PSUBUSW };
+                        self.emit(MInst::VAlu { op, comm: false, rd, rn, rm });
+                        return Ok(());
+                    }
+                }
                 let rn = self.reg(args[0]);
                 let rm = self.reg(args[1]);
                 self.vbinary(op, shape, rd, rn, rm)?;

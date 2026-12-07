@@ -251,7 +251,17 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                     }
                     let in_arg = matches!(l.base, crate::alias::Base::Val(v) if !ty.is_vector()
                         && deref.iter().any(|&(p, n)| p == v && l.off >= 0 && l.off <= n - ty.bytes() as i64));
-                    let need_stack_proof = if in_arg || crate::ifconv::loaded_before_in(f, cfg, dt, i, ph) {
+                    let in_slot_notrap = matches!(l.base, crate::alias::Base::Slot(s) if !ty.is_vector()
+                        && flags.contains(MemFlags::NOTRAP)
+                        && !has_call
+                        && {
+                            let slot = &f.slots[s.index()];
+                            let size = i64::from(ty.bytes());
+                            let aligned = !flags.contains(MemFlags::ALIGNED)
+                                || (slot.align >= ty.bytes() && l.off % size == 0);
+                            size <= 8 && aligned && l.off >= 0 && l.off <= i64::from(slot.size) - size
+                        });
+                    let need_stack_proof = if in_arg || in_slot_notrap || crate::ifconv::loaded_before_in(f, cfg, dt, i, ph) {
                         false
                     } else {
                         if b != h || has_call || stack_hoisted {
@@ -512,5 +522,63 @@ block2:
             let in_entry = f.block_insts(f.entry_block().unwrap()).iter().any(|&i| matches!(f.inst(i), InstData::Load { .. }));
             assert_eq!(in_entry, hoisted, "{}", forge_ir::print::function_to_string(f, None));
         }
+    }
+
+    /// LTO inlining a `&mut self` method turns `self` (`World`) into a local
+    /// `StackSlot` (`ss0`) alongside an inner local array (`weights`, `ss1`).
+    /// Even when `ss0` is passed to external calls before/after the loop and
+    /// `ss1` is dynamically indexed (and escaped), invariant `notrap` loads
+    /// from `ss0` hoist cleanly out of the loop body.
+    #[test]
+    fn lto_disjoint_stack_slot_hoists_world_vec_header_past_weights_store() {
+        let src = r#"
+decl @init_world(i64) import
+decl @pick_weight(i64) import
+decl @finish_world(i64) import
+func @f(i64) -> i64 export {
+  ss0 = slot 256 align 8
+  ss1 = slot 16 align 2
+block0(n: i64):
+  world = stack_addr ss0
+  weights = stack_addr ss1
+  call @init_world(world)
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(j: i64, acc: i64):
+  c = icmp ult j, n
+  brif c, block2, block3
+block2:
+  ptr = load.i64 notrap stack world+152
+  len = load.i64 notrap stack world+160
+  k1 = iconst.i64 1
+  off = ishl j, k1
+  waddr = iadd weights, off
+  wval = trunc.i16 len
+  store wval, waddr
+  s = iadd ptr, len
+  nacc = iadd acc, s
+  jn = iadd j, k1
+  jump block1(jn, nacc)
+block3:
+  call @pick_weight(weights)
+  call @finish_world(world)
+  return acc
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(licm(f, &cx));
+        forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+        let entry_offsets: Vec<_> = f
+            .block_insts(f.entry_block().unwrap())
+            .iter()
+            .filter_map(|&i| match f.inst(i) {
+                InstData::Load { offset, .. } => Some(*offset),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(entry_offsets, vec![152, 160], "{}", forge_ir::print::function_to_string(f, None));
     }
 }

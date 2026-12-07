@@ -125,6 +125,10 @@ struct Plan {
     header: Block,
     blocks: Vec<Block>,
     trips: u32,
+    /// When true, `trips` is an upper bound on the runtime trip count: copies
+    /// `0..trips` keep the header's exit branch, and copy `trips` exits
+    /// unconditionally.
+    guarded: bool,
     /// Edge of the header's brif that exits the loop (0 = then, 1 = else).
     exit_edge: usize,
     iv: Value,
@@ -133,8 +137,188 @@ struct Plan {
     carried: Vec<(Block, Value)>,
 }
 
+/// Computes a statically-bounded maximum trip count for a small innermost loop
+/// `for iv in init..n` (step > 0) when `n` is loop-invariant and bounded by
+/// `umax` or dominating guards (`n <= 8`, `umin(n, 8)`, conditional-increment
+/// chain, etc.).
 #[allow(clippy::too_many_arguments)]
-fn analyze(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: &Loop, lim: &Limits, log: bool) -> Option<Plan> {
+fn bounded_guarded_trips(
+    f: &Function,
+    decls: &ModuleDecls,
+    cfg: &Cfg,
+    dt: &DomTree,
+    li: &LoopInfo,
+    l: &Loop,
+    in_loop: &BitSet,
+    iv: Value,
+    init: u128,
+    step: u128,
+    n: Value,
+    cc: IntCC,
+    iv_left: bool,
+    exit_edge: usize,
+    size: usize,
+    lim: &Limits,
+    umax_cache: &mut Option<Vec<u128>>,
+) -> Option<u32> {
+    const MAX_GUARDED_TRIPS: u32 = 8;
+    const MAX_GUARDED_BODY: usize = 24;
+    const MAX_GUARDED_BUDGET: usize = 160;
+    let h = l.header;
+    let ty = f.value_type(iv);
+    if !ty.is_int() || ty.bits() > 64 || f.value_type(n) != ty {
+        return None;
+    }
+    if step == 0 || step > 8 || size > MAX_GUARDED_BODY || f.blocks[h.index()].cold {
+        return None;
+    }
+    // Innermost loops only.
+    if li.loops.iter().any(|o| o.header != h && in_loop.contains(o.header.index())) {
+        return None;
+    }
+    // `n` must be defined outside the loop.
+    match f.value_def(n) {
+        ValueDef::Param(b, _) if in_loop.contains(b.index()) => return None,
+        ValueDef::Result(ni, _) if l.blocks.iter().any(|&b| f.block_insts(b).contains(&ni)) => return None,
+        ValueDef::Alias(_) => return None,
+        _ => {}
+    }
+    let stay_cc = {
+        let c = if iv_left { cc } else { cc.swap() };
+        if exit_edge == 1 { c } else { c.inverse() }
+    };
+    if !matches!(stay_cc, IntCC::Ult | IntCC::Ule | IntCC::Slt | IntCC::Sle | IntCC::Ne) {
+        return None;
+    }
+    let signed_stay = matches!(stay_cc, IntCC::Slt | IntCC::Sle);
+    let full = mask(ty, u128::MAX);
+    let smax = fold::signed_max_bits(ty);
+    let umax = umax_cache.get_or_insert_with(|| {
+        let mut v = Vec::new();
+        crate::cse::compute_acyclic_umax(f, Some(cfg), &dt.rpo, &mut v);
+        v
+    });
+    let mut bound = umax.get(n.index()).copied().unwrap_or(full).min(full);
+    // Tighten `bound` from dominating branch guards above `h`.
+    let mut cur = h;
+    for _ in 0..16 {
+        let Some(p) = dt.idom(cur) else { break };
+        if cfg.preds(cur) == [p]
+            && let Some(t) = f.terminator(p)
+            && let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t)
+            && then_dest.block != else_dest.block
+            && let Some(&InstData::Icmp { cc: gcc, args: [gx, gy] }) = f.value_inst_data(f.resolve(cond))
+        {
+            let eff = if then_dest.block == cur { gcc } else { gcc.inverse() };
+            let (gx, gy) = (f.resolve(gx), f.resolve(gy));
+            let mut tighten = |lhs: Value, c: IntCC, rhs: Value| {
+                if lhs != n {
+                    return;
+                }
+                let Some((_, kval)) = iconst_of(f, rhs) else { return };
+                match c {
+                    IntCC::Ult if kval > 0 => bound = bound.min(kval - 1),
+                    IntCC::Ule | IntCC::Eq => bound = bound.min(kval),
+                    IntCC::Slt if (signed_stay || bound <= smax) && sext(ty, kval) > 0 => {
+                        bound = bound.min((sext(ty, kval) - 1) as u128);
+                    }
+                    IntCC::Sle if (signed_stay || bound <= smax) && sext(ty, kval) >= 0 => {
+                        bound = bound.min(sext(ty, kval) as u128);
+                    }
+                    _ => {}
+                }
+            };
+            tighten(gx, eff, gy);
+            tighten(gy, eff.swap(), gx);
+        }
+        cur = p;
+    }
+    let max_trips = lim.max_trips.min(MAX_GUARDED_TRIPS) as u128;
+    let max_k: u128 = match stay_cc {
+        IntCC::Ult => {
+            if init >= bound {
+                0
+            } else {
+                let k = (bound - init).div_ceil(step);
+                if k > max_trips || init.checked_add(k * step).is_none_or(|end| end > full) {
+                    return None;
+                }
+                k
+            }
+        }
+        IntCC::Ule => {
+            let strict = bound.checked_add(1).filter(|&s| s <= full)?;
+            if init >= strict {
+                0
+            } else {
+                let k = (strict - init).div_ceil(step);
+                if k > max_trips || init.checked_add(k * step).is_none_or(|end| end > full) {
+                    return None;
+                }
+                k
+            }
+        }
+        IntCC::Slt => {
+            if sext(ty, init) < 0 || bound > smax {
+                return None;
+            }
+            if init >= bound {
+                0
+            } else {
+                let k = (bound - init).div_ceil(step);
+                if k > max_trips || init.checked_add(k * step).is_none_or(|end| end > smax) {
+                    return None;
+                }
+                k
+            }
+        }
+        IntCC::Sle => {
+            if sext(ty, init) < 0 || bound >= smax {
+                return None;
+            }
+            let strict = bound + 1;
+            if init >= strict {
+                0
+            } else {
+                let k = (strict - init).div_ceil(step);
+                if k > max_trips || init.checked_add(k * step).is_none_or(|end| end > smax) {
+                    return None;
+                }
+                k
+            }
+        }
+        IntCC::Ne => {
+            if step != 1 || init != 0 || bound > max_trips {
+                return None;
+            }
+            bound
+        }
+        _ => return None,
+    };
+    let trips = max_k as u32;
+    let budget = lim.budget.min(MAX_GUARDED_BUDGET);
+    if (trips as usize + 1) * size > budget {
+        return None;
+    }
+    let fc = FoldCx::new(f, h, &l.blocks, in_loop, iv);
+    if trips >= 2 && hot_call(f, decls, &l.blocks, &fc) {
+        return None;
+    }
+    Some(trips)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze(
+    f: &Function,
+    decls: &ModuleDecls,
+    cfg: &Cfg,
+    dt: &DomTree,
+    li: &LoopInfo,
+    l: &Loop,
+    lim: &Limits,
+    log: bool,
+    umax_cache: &mut Option<Vec<u128>>,
+) -> Option<Plan> {
     let (max_trips, budget) = (lim.max_trips, lim.budget);
     let h = l.header;
     let mut in_loop = BitSet::new(f.blocks.len());
@@ -251,6 +435,7 @@ fn analyze(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &Loop
         Some(n) => const_expr(f, n, 0),
     };
     let mut trips = 0u32;
+    let mut guarded = false;
     if let (Some(n), Some(init)) = (const_n, const_expr(f, init_v, 0)) {
         // Constant bounds: simulate exactly in the IV's type.
         let mut x = init;
@@ -266,6 +451,11 @@ fn analyze(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &Loop
             }
             x = mask(ty, x.wrapping_add(step));
         }
+    } else if let (None, Some(init), Some(n)) = (const_n, const_expr(f, init_v, 0), nval)
+        && let Some(k) = bounded_guarded_trips(f, decls, cfg, dt, li, l, &in_loop, iv, init, step, n, cc, iv_left, exit_edge, size, lim, umax_cache)
+    {
+        trips = k;
+        guarded = k > 0;
     } else {
         // Symbolic bounds: same base, constant offsets, equality exit.
         let n = nval?;
@@ -304,17 +494,17 @@ fn analyze(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &Loop
             x = x.wrapping_add(step);
         }
     }
-    if trips >= 2 && !worth_copying(f, decls, cfg, li, l, &in_loop, iv, trips, size, lim, log) {
+    if !guarded && trips >= 2 && !worth_copying(f, decls, cfg, li, l, &in_loop, iv, trips, size, lim, log) {
         return None;
     }
     // Last: this walks the whole function, and most loops were turned
     // down above.
-    let carried = if early_exit && loop_values_used_outside(f, &l.blocks, &in_loop) {
+    let carried = if (early_exit || guarded) && loop_values_used_outside(f, &l.blocks, &in_loop) {
         exit_values(f, cfg, dt, &l.blocks, &in_loop)?
     } else {
         Vec::new()
     };
-    Some(Plan { header: h, blocks: l.blocks.clone(), trips, exit_edge, iv, carried })
+    Some(Plan { header: h, blocks: l.blocks.clone(), trips, guarded, exit_edge, iv, carried })
 }
 
 /// The value of `v` if it is an integer constant, or arithmetic on constants
@@ -680,6 +870,28 @@ fn exit_values(f: &Function, cfg: &Cfg, dt: &DomTree, blocks: &[Block], in_loop:
     Some(out)
 }
 
+/// Passes loop values used outside `blocks` through their dominating exit targets
+/// so cloning a loop iteration (for peeling) preserves SSA dominance.
+pub(crate) fn carry_loop_exit_values(f: &mut Function, cfg: &Cfg, dt: &DomTree, blocks: &[Block], in_loop: &BitSet) -> bool {
+    if !loop_values_used_outside(f, blocks, in_loop) {
+        return true;
+    }
+    let Some(carried) = exit_values(f, cfg, dt, blocks, in_loop) else {
+        return false;
+    };
+    let dummy = Plan {
+        header: blocks[0],
+        blocks: blocks.to_vec(),
+        trips: 0,
+        guarded: false,
+        exit_edge: 0,
+        iv: Value::INVALID,
+        carried,
+    };
+    carry_exit_values(f, &dummy, dt);
+    true
+}
+
 /// Passes the plan's `carried` values to their exit targets as arguments.
 fn carry_exit_values(f: &mut Function, p: &Plan, dt: &DomTree) {
     for &(s, v) in &p.carried {
@@ -767,11 +979,12 @@ pub fn unroll(f: &mut Function, decls: &ModuleDecls, lim: &Limits) -> bool {
 fn plans(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, lim: &Limits, log: bool) -> Vec<Plan> {
     let mut plans = Vec::new();
     let mut taken = BitSet::new(f.blocks.len());
+    let mut umax_cache: Option<Vec<u128>> = None;
     for l in li.loops.iter().rev() {
         if l.blocks.iter().any(|b| taken.contains(b.index())) {
             continue;
         }
-        if let Some(p) = analyze(f, decls, cfg, dt, li, l, lim, log) {
+        if let Some(p) = analyze(f, decls, cfg, dt, li, l, lim, log, &mut umax_cache) {
             for &b in &p.blocks {
                 taken.insert(b.index());
             }
@@ -804,7 +1017,7 @@ pub fn copies_cost(f: &Function, decls: &ModuleDecls, lim: &Limits, cost: impl F
             for &i in f.block_insts(b) {
                 let c = cost(f, i);
                 whole += c;
-                let folds = Some(i) == test
+                let folds = (Some(i) == test && !p.guarded)
                     || match *f.inst(i) {
                         InstData::Brif { cond, .. } => fc.class(f, cond, false, 0) != Fold::Varies,
                         _ => f.inst_results(i).next().is_some_and(|r| fc.class(f, r, false, 0) != Fold::Varies),
@@ -866,6 +1079,22 @@ fn apply(f: &mut Function, p: &Plan, dt: &DomTree) {
             for i in insts {
                 let d = *f.inst(i);
                 if d.is_terminator() && b == h {
+                    if p.guarded && j < k {
+                        // Guarded unroll: copies `0..k` keep the header's exit branch
+                        // so iterations stop as soon as `iv` reaches the runtime bound.
+                        let stay_target = if stay_bc.block == h {
+                            copies[j + 1][&h]
+                        } else {
+                            copies[j][&stay_bc.block]
+                        };
+                        let ni = f.make_inst(d, &[]);
+                        f.copy_loc(i, ni);
+                        remap_inst(f, ni, &vmaps[j]);
+                        edge_mut(f, ni, 1 - p.exit_edge).block = stay_target;
+                        edge_mut(f, ni, p.exit_edge).block = exit_bc.block;
+                        f.append_inst(nb, ni);
+                        continue;
+                    }
                     // The header's branch outcome is known in every copy:
                     // stay in the loop for copies 0..k, exit in copy k.
                     let (bc, target) = if j == k {
@@ -1019,4 +1248,81 @@ pub(crate) fn remap_inst(f: &mut Function, i: Inst, m: &FxHashMap<Value, Value>)
         k += 1;
         r
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_interp::{Val, check_refines, run_outcome};
+
+    #[test]
+    fn bounded_trip_count_unrolls_and_promotes_small_stack_array() {
+        // `weights: [u16; 8]` filled at constant indices, then summed over `for j in 0..n`
+        // where `n = umin(raw_n, 8)`. Guarded full unrolling eliminates the loop and lets
+        // SROA promote the entire `[u16; 8]` stack slot into SSA registers!
+        let src = r#"
+func @f(i64, i16) -> i64 export {
+  ss0 = slot 16 align 2
+block0(raw_n: i64, base: i16):
+  arr = stack_addr ss0
+  k1 = iconst.i16 1
+  w0 = iadd base, k1
+  w1 = iadd w0, k1
+  w2 = iadd w1, k1
+  w3 = iadd w2, k1
+  w4 = iadd w3, k1
+  w5 = iadd w4, k1
+  w6 = iadd w5, k1
+  w7 = iadd w6, k1
+  store w0, arr+0
+  store w1, arr+2
+  store w2, arr+4
+  store w3, arr+6
+  store w4, arr+8
+  store w5, arr+10
+  store w6, arr+12
+  store w7, arr+14
+  k8 = iconst.i64 8
+  n = umin raw_n, k8
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(j: i64, sum: i64):
+  c = icmp ult j, n
+  brif c, block2, block3
+block2:
+  sh = iconst.i64 1
+  off = ishl j, sh
+  p = iadd arr, off
+  v = load.i16 p
+  ve = uext.i64 v
+  nsum = iadd sum, ve
+  nj = iadd j, sh
+  jump block1(nj, nsum)
+block3:
+  return sum
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+        crate::run_passes(&["unroll", "cfg_simplify", "sroa", "instcombine", "cse", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f_opt = m.body(id).unwrap();
+        let text = forge_ir::print::function_to_string(f_opt, Some(&m.decls));
+        assert!(!may_have_loops(f_opt), "loop should be fully unrolled:\n{text}");
+        assert!(!text.contains("load.i16") && !text.contains("store "), "stack array should promote to SSA:\n{text}");
+        for raw_n in [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 100] {
+            let args = [Val::u64(raw_n), Val::new(Type::I16, 10)];
+            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
+
+        // Negative: unbounded `raw_n` (without `umin(..., 8)`) must NOT unroll!
+        let neg = src.replace("  n = umin raw_n, k8\n", "").replace("icmp ult j, n", "icmp ult j, raw_n");
+        let mut m2 = forge_ir::parse::parse_module(&neg).unwrap();
+        let id2 = m2.decls.func_by_name("f").unwrap();
+        let cx2 = PassCtx { decls: &m2.decls, level: OptLevel::O3, attrs: None };
+        assert!(!run(m2.bodies[id2.index()].as_mut().unwrap(), &cx2));
+    }
 }

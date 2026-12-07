@@ -776,6 +776,9 @@ fn res<const RESOLVED: bool>(f: &Function, v: Value) -> Value {
 
 const ROOT_NONE: u32 = u32::MAX; // not computed / not derived
 const ROOT_MIXED: u32 = u32::MAX - 1; // several roots, or a root and something else
+/// High tag distinguishing `StackSlot` roots (`ROOT_SLOT_BASE | slot.index()`)
+/// from `noalias` entry-parameter roots (`0..ROOT_SLOT_BASE`).
+const ROOT_SLOT_BASE: u32 = 1 << 30;
 
 /// For each value: the `noalias` entry param it is derived from by pointer
 /// arithmetic (`nonnull`, `iadd`/`isub` with a non-pointer operand,
@@ -797,7 +800,7 @@ impl RootWalk {
     /// `Err` holds the result when there is no walk to make.
     fn new(f: &Function, mut root: Vec<u32>) -> Result<RootWalk, Vec<u32>> {
         // (`root_of` reads a missing entry as `ROOT_NONE`.)
-        if f.noalias_args.is_empty() {
+        if f.noalias_args.is_empty() && f.slots.is_empty() {
             root.clear();
             return Err(root);
         }
@@ -806,7 +809,9 @@ impl RootWalk {
         let Some(entry) = f.entry_block() else { return Err(root) };
         let params = f.block_params(entry);
         for &i in &f.noalias_args {
-            if let Some(&p) = params.get(i as usize) {
+            if i < ROOT_SLOT_BASE
+                && let Some(&p) = params.get(i as usize)
+            {
                 root[p.index()] = i;
             }
         }
@@ -820,10 +825,13 @@ impl RootWalk {
         if a == ROOT_NONE { b } else if b == ROOT_NONE || a == b { a } else { ROOT_MIXED }
     }
 
-    /// The root of the result of `d`, if it is pointer arithmetic.
+    /// The root of the result of `d`, if it is a stack slot address or pointer arithmetic.
     #[inline(always)]
     fn of<const RESOLVED: bool>(f: &Function, root: &[u32], d: &InstData) -> Option<u32> {
         Some(match *d {
+            InstData::StackAddr { slot, .. } if slot.index() < ROOT_SLOT_BASE as usize => {
+                ROOT_SLOT_BASE | slot.index() as u32
+            }
             InstData::Unary { op: UnaryOp::NonNull, arg, .. } => root[res::<RESOLVED>(f, arg).index()],
             InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
                 let (rx, ry) = (root[res::<RESOLVED>(f, x).index()], root[res::<RESOLVED>(f, y).index()]);
@@ -1286,21 +1294,49 @@ impl<'a> TaintWalk<'a> {
     }
 }
 
-/// Disqualifies any `root[v] = r` whose `iadd`/`isub` offset operand is
-/// tainted by `r` (such as `p + (other - p_copy)` after `p` was captured or
-/// laundered), and propagates `ROOT_MIXED` through derived values and block
-/// params.
+/// Disqualifies any `root[v] = r` whose dynamic `iadd`/`isub` offset operand
+/// is tainted by `r` (such as `p + (other - p_copy)` after `p` was captured or
+/// laundered) or untracked when `r` may have been captured, and propagates
+/// `ROOT_MIXED` through derived values and block params.
 fn sanitize_roots_with_taint<const RESOLVED: bool>(
     f: &Function,
     rpo: &[Block],
     root: &mut Vec<u32>,
     taint: &[u32],
     root_bit: &[(u32, u32)],
+    captured: &BitSet,
+    slot_taint: &[u32],
+    slot_cap_bit: &[(StackSlot, u32)],
 ) {
-    if root.is_empty() || taint.is_empty() || root_bit.is_empty() {
+    if root.is_empty() || (f.noalias_args.is_empty() && captured.is_empty()) {
         return;
     }
     let bit_of = |r: u32| root_bit.iter().find(|x| x.0 == r).map_or(0, |x| x.1);
+    let slot_bit_of = |s: StackSlot| {
+        slot_cap_bit.binary_search_by_key(&s, |x| x.0).ok().map_or(0, |k| slot_cap_bit[k].1)
+    };
+    let offset_bad = |off: Value, rv: u32| -> bool {
+        if is_iconst(f, off) {
+            return false;
+        }
+        if rv < ROOT_SLOT_BASE {
+            let bit = bit_of(rv);
+            if bit == 0 {
+                return true;
+            }
+            taint.get(off.index()).map_or(true, |&t| t & bit != 0)
+        } else {
+            let slot = StackSlot::new((rv & !ROOT_SLOT_BASE) as usize);
+            if !captured.contains(slot.index()) {
+                return false;
+            }
+            let bit = slot_bit_of(slot);
+            if bit == 0 {
+                return true;
+            }
+            slot_taint.get(off.index()).map_or(true, |&t| t & bit != 0)
+        }
+    };
     let mut mixed_any = false;
     for &b in rpo {
         for &i in f.block_insts(b) {
@@ -1309,15 +1345,12 @@ fn sanitize_roots_with_taint<const RESOLVED: bool>(
                     let v = f.first_result(i);
                     let rv = root[v.index()];
                     if rv < ROOT_MIXED {
-                        let bit = bit_of(rv);
-                        if bit != 0 {
-                            let (x, y) = (res::<RESOLVED>(f, x), res::<RESOLVED>(f, y));
-                            if (root[x.index()] == rv && taint[y.index()] & bit != 0)
-                                || (root[y.index()] == rv && taint[x.index()] & bit != 0)
-                            {
-                                root[v.index()] = ROOT_MIXED;
-                                mixed_any = true;
-                            }
+                        let (x, y) = (res::<RESOLVED>(f, x), res::<RESOLVED>(f, y));
+                        if (root[x.index()] == rv && offset_bad(y, rv))
+                            || (root[y.index()] == rv && offset_bad(x, rv))
+                        {
+                            root[v.index()] = ROOT_MIXED;
+                            mixed_any = true;
                         }
                     }
                 }
@@ -1325,13 +1358,10 @@ fn sanitize_roots_with_taint<const RESOLVED: bool>(
                     let v = f.first_result(i);
                     let rv = root[v.index()];
                     if rv < ROOT_MIXED {
-                        let bit = bit_of(rv);
-                        if bit != 0 {
-                            let (x, y) = (res::<RESOLVED>(f, x), res::<RESOLVED>(f, y));
-                            if root[x.index()] == rv && taint[y.index()] & bit != 0 {
-                                root[v.index()] = ROOT_MIXED;
-                                mixed_any = true;
-                            }
+                        let (x, y) = (res::<RESOLVED>(f, x), res::<RESOLVED>(f, y));
+                        if root[x.index()] == rv && offset_bad(y, rv) {
+                            root[v.index()] = ROOT_MIXED;
+                            mixed_any = true;
                         }
                     }
                 }
@@ -2528,7 +2558,8 @@ impl AliasInfo {
                     if let Ok(r) = &mut roots
                         && matches!(
                             *d,
-                            InstData::Unary { op: UnaryOp::NonNull, .. }
+                            InstData::StackAddr { .. }
+                                | InstData::Unary { op: UnaryOp::NonNull, .. }
                                 | InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. }
                                 | InstData::Select { .. }
                         )
@@ -2591,7 +2622,6 @@ impl AliasInfo {
         };
         let root_bit: Vec<(u32, u32)> =
             if taint.is_empty() { Vec::new() } else { f.noalias_args.iter().take(32).enumerate().map(|(k, &i)| (i, 1u32 << k)).collect() };
-        sanitize_roots_with_taint::<RESOLVED>(f, rpo, &mut root, &taint, &root_bit);
         let (slot_cap_bit, slot_taint, slot_block_cap, slot_mid_cap, slot_call_cap, slot_entry_cap) = if !captured.is_empty() {
             compute_slot_flow::<RESOLVED>(
                 f,
@@ -2607,6 +2637,7 @@ impl AliasInfo {
             st.clear();
             (Vec::new(), st, Vec::new(), Vec::new(), Vec::new(), std::mem::take(&mut scratch.slot_entry_cap))
         };
+        sanitize_roots_with_taint::<RESOLVED>(f, rpo, &mut root, &taint, &root_bit, &captured, &slot_taint, &slot_cap_bit);
         let lb = if lb || crate::options().alias_lb_eager { lower_bounds(f, rpo) } else { LowerBounds::default() };
         let SpanWalk { spans, edges: span_edges, joined_state, joined_val, joined_dirty, .. } = span;
         scratch.taint_seen = taint_seen;
@@ -2738,7 +2769,9 @@ impl AliasInfo {
             (Slot(s), Val(v)) if self.slot_lb_apart(s, a, v, b) => false,
             (Val(v), Slot(s)) if self.slot_lb_apart(s, b, v, a) => false,
             (Slot(s), Val(v)) | (Val(v), Slot(s)) => {
-                self.captured.contains(s.index())
+                let rv = self.root_of(v);
+                !(rv < ROOT_MIXED && rv != (ROOT_SLOT_BASE | s.index() as u32))
+                    && self.captured.contains(s.index())
                     && self.fresh_of(v).is_none()
                     && self.private_root(v) == 0
             }
@@ -2760,8 +2793,10 @@ impl AliasInfo {
                 }
             }
             // A new allocation is no global or thread-local, and neither is
-            // what a `noalias` param that is not kept points to.
-            (Val(v), _) | (_, Val(v)) => self.fresh_of(v).is_none() && self.private_root(v) == 0,
+            // what a cleanly derived `noalias` param or local stack slot points to.
+            (Val(v), _) | (_, Val(v)) => {
+                self.fresh_of(v).is_none() && self.private_root(v) == 0 && self.slot_root_of(v).is_none()
+            }
             _ => true,
         }
     }
@@ -2870,13 +2905,21 @@ impl AliasInfo {
             return 0;
         }
         let r = self.root_of(v);
-        if r >= ROOT_MIXED {
+        if r >= ROOT_SLOT_BASE {
             return 0;
         }
         match self.root_bit.iter().find(|x| x.0 == r) {
             Some(&(_, bit)) => bit,
             None => 0,
         }
+    }
+
+    /// The local stack slot `v` is cleanly derived from by pointer arithmetic
+    /// (with no offset tainted by that slot).
+    #[inline]
+    fn slot_root_of(&self, v: Value) -> Option<StackSlot> {
+        let r = self.root_of(v);
+        (r >= ROOT_SLOT_BASE && r < ROOT_MIXED).then(|| StackSlot::new((r & !ROOT_SLOT_BASE) as usize))
     }
 
     /// `x` is cleanly based on a `noalias` param, and `y` is neither computed
@@ -2895,12 +2938,21 @@ impl AliasInfo {
             return false;
         }
         if !self.slot_cap_bit.is_empty() {
+            let pre_cap_apart = |s: StackSlot, v: Value| {
+                let bit = self.slot_cap_bit_of(s);
+                bit != 0
+                    && !self.slot_captured_before(b, at, bit)
+                    && self.slot_taint.get(v.index()).is_some_and(|&t| t & bit == 0)
+            };
             match (a.base, c.base) {
                 (Base::Slot(s), Base::Val(v)) | (Base::Val(v), Base::Slot(s)) => {
-                    let bit = self.slot_cap_bit_of(s);
-                    if bit != 0
-                        && !self.slot_captured_before(b, at, bit)
-                        && self.slot_taint.get(v.index()).is_some_and(|&t| t & bit == 0)
+                    if pre_cap_apart(s, v) {
+                        return false;
+                    }
+                }
+                (Base::Val(x), Base::Val(y)) => {
+                    if self.slot_root_of(x).is_some_and(|s| pre_cap_apart(s, y))
+                        || self.slot_root_of(y).is_some_and(|s| pre_cap_apart(s, x))
                     {
                         return false;
                     }
@@ -3039,6 +3091,7 @@ impl AliasInfo {
             Base::Slot(s) if !self.captured.contains(s.index()) => self.passes_slot(f, cx, call, s, true),
             Base::Slot(s) if self.call_blind_to_slot(f, cx, call, s, true) => false,
             Base::Val(v) if let Ok(Some(s)) = self.private_object(v) => self.passes_slot(f, cx, call, s, true),
+            Base::Val(v) if self.slot_root_of(v).is_some_and(|s| self.call_blind_to_slot(f, cx, call, s, true)) => false,
             Base::Val(v) if self.call_blind_to(f, call, v) => false,
             _ => !no_write(),
         }
@@ -3051,6 +3104,7 @@ impl AliasInfo {
             Base::Slot(s) if !self.captured.contains(s.index()) => self.passes_slot(f, cx, call, s, false),
             Base::Slot(s) if self.call_blind_to_slot(f, cx, call, s, false) => false,
             Base::Val(v) if let Ok(Some(s)) = self.private_object(v) => self.passes_slot(f, cx, call, s, false),
+            Base::Val(v) if self.slot_root_of(v).is_some_and(|s| self.call_blind_to_slot(f, cx, call, s, false)) => false,
             Base::Val(v) => !self.call_blind_to(f, call, v),
             _ => true,
         }
@@ -3865,5 +3919,413 @@ block2:
         let (store_i, store_loc) = store_info.unwrap();
         assert!(a.may_alias_at(b1, store_i, &load_loc, &store_loc));
         assert!(a.call_may_write(f, &cx, other_call.unwrap(), &load_loc));
+    }
+
+    #[test]
+    fn distinct_stack_slots_never_alias_even_when_captured_unless_laundered() {
+        // Positive 1: LTO-inlined `&mut World` (`ss0`) captured before & after
+        // the loop, inner local array `weights` (`ss1`) dynamically indexed AND
+        // captured after the loop. Accesses to `ss0+152` and `ss1 + (j << 1)`
+        // are cleanly rooted at distinct stack slots -> NoAlias.
+        let disjoint_captured = r#"
+decl @init(i64) import
+decl @finish(i64) import
+decl @pick(i64) import
+func @f(i64) -> i64 export {
+  ss0 = slot 256 align 8
+  ss1 = slot 16 align 2
+block0(n: i64):
+  world = stack_addr ss0
+  weights = stack_addr ss1
+  call @init(world)
+  z = iconst.i64 0
+  jump block1(z)
+block1(j: i64):
+  c = icmp ult j, n
+  brif c, block2, block3
+block2:
+  ptr = load.i64 notrap stack world+152
+  k1 = iconst.i64 1
+  off = ishl j, k1
+  waddr = iadd weights, off
+  wval = iconst.i16 7
+  store wval, waddr
+  jn = iadd j, k1
+  jump block1(jn)
+block3:
+  call @pick(weights)
+  call @finish(world)
+  r = load.i64 world+152
+  return r
+}
+"#;
+        let m = forge_ir::parse::parse_module(disjoint_captured).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let a = AliasInfo::compute_cx(f, &cx);
+        let b2 = f.layout[2];
+        let mut load_world = None;
+        let mut store_weight = None;
+        for &i in f.block_insts(b2) {
+            match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => load_world = Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                InstData::Store { value, addr, offset, .. } => {
+                    store_weight = Some((i, loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))));
+                }
+                _ => {}
+            }
+        }
+        let load_world = load_world.unwrap();
+        let (store_i, store_weight) = store_weight.unwrap();
+        assert!(!a.may_alias(&load_world, &store_weight));
+        assert!(!a.may_alias(&store_weight, &load_world));
+        assert!(!a.may_alias_at(b2, store_i, &store_weight, &load_world));
+
+        // Positive 2: Both stack slots dynamically indexed AND both captured -> NoAlias.
+        let both_dynamic = r#"
+decl @escape(i64) import
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 64 align 8
+  ss1 = slot 64 align 8
+block0(i: i64, j: i64):
+  a = stack_addr ss0
+  b = stack_addr ss1
+  call @escape(a)
+  call @escape(b)
+  pa = iadd a, i
+  pb = iadd b, j
+  v = load.i64 pa
+  store v, pb
+  return v
+}
+"#;
+        assert!(!first_two_alias(both_dynamic));
+
+        // Negative 1: Pointer laundering between two slots via bitwise XOR + sub/add -> MayAlias.
+        let launder_xor = r#"
+func @f() -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0:
+  pa = stack_addr ss0
+  pb = stack_addr ss1
+  z = iconst.i64 0
+  ia = bxor pa, z
+  ib = bxor pb, z
+  diff = isub ib, ia
+  laundered = iadd pa, diff
+  k = iconst.i64 42
+  store k, laundered
+  r = load.i64 pb
+  return r
+}
+"#;
+        assert!(first_two_alias(launder_xor));
+
+        // Negative 2: Laundering through memory capture + reload -> MayAlias.
+        let launder_mem = r#"
+func @f(i64) -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(g: i64):
+  pa = stack_addr ss0
+  pb = stack_addr ss1
+  store pa, g
+  a2 = load.i64 g
+  diff = isub pb, a2
+  laundered = iadd pa, diff
+  k = iconst.i64 7
+  store k, laundered
+  r = load.i64 pb
+  return r
+}
+"#;
+        let m = forge_ir::parse::parse_module(launder_mem).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let a = AliasInfo::compute(f);
+        let locs: Vec<Loc> = f
+            .layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                InstData::Store { value, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                _ => None,
+            })
+            .collect();
+        // store k, laundered (locs[2]) vs load pb (locs[3])
+        assert!(a.may_alias(&locs[2], &locs[3]));
+    }
+
+    #[test]
+    fn flow_sensitive_capture_propagates_to_invoke_unwind_edge() {
+        let src = r#"
+unwind
+decl @capture(i64) import
+decl @other() import
+func @f(i64) -> i64 export {
+  noalias_args 0
+  ss0 = slot 16 align 8
+block0(p: i64):
+  s = stack_addr ss0
+  call @capture(p)
+  invoke block1, unwind block2
+block1:
+  call @capture(s)
+  invoke block3, unwind block2
+block2:
+  lp = landingpad
+  q = load.i64 lp
+  z = iconst.i64 0
+  store z, q
+  x = load.i64 p
+  y = load.i64 s
+  call @other()
+  r = iadd x, y
+  return r
+block3:
+  k = iconst.i64 1
+  return k
+}
+"#;
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let a = AliasInfo::compute_cx(f, &cx);
+        let b2 = f.layout[2];
+        let mut store_q = None;
+        let mut load_p = None;
+        let mut load_s = None;
+        let mut other_call = None;
+        for &i in f.block_insts(b2) {
+            match *f.inst(i) {
+                InstData::Store { value, addr, offset, .. } => {
+                    store_q = Some((i, loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))));
+                }
+                InstData::Load { ty, addr, offset, .. } => {
+                    let l = loc(f, addr, i64::from(offset), u64::from(ty.bytes()));
+                    if matches!(l.base, Base::Slot(_)) {
+                        load_s = Some(l);
+                    } else if load_p.is_none() && f.resolve(addr) == f.block_params(f.entry_block().unwrap())[0] {
+                        load_p = Some(l);
+                    }
+                }
+                InstData::Call { .. } => other_call = Some(i),
+                _ => {}
+            }
+        }
+        let (store_i, store_loc) = store_q.unwrap();
+        let load_p = load_p.unwrap();
+        let load_s = load_s.unwrap();
+        let other_call = other_call.unwrap();
+        // Both `p` and `ss0` may have been captured before reaching unwind pad `block2`.
+        assert!(a.may_alias(&store_loc, &load_p));
+        assert!(a.may_alias_at(b2, store_i, &store_loc, &load_s));
+        assert!(a.call_may_write(f, &cx, other_call, &load_p));
+        assert!(a.call_may_write(f, &cx, other_call, &load_s));
+    }
+
+    #[test]
+    fn flow_sensitive_capture_handles_atomic_rmw_and_cas() {
+        let rmw_src = r#"
+func @f(i64, i64) -> i64 export {
+  noalias_args 0
+  ss0 = slot 16 align 8
+block0(p: i64, g: i64):
+  s = stack_addr ss0
+  old1 = atomic_rmw.i64 xchg seqcst g, p
+  old2 = atomic_rmw.i64 xchg seqcst g, s
+  q = load.i64 g
+  z = iconst.i64 0
+  store z, q
+  x = load.i64 p
+  y = load.i64 s
+  r = iadd x, y
+  return r
+}
+"#;
+        let m = forge_ir::parse::parse_module(rmw_src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let a = AliasInfo::compute(f);
+        let b0 = f.layout[0];
+        let mut store_q = None;
+        let mut load_p = None;
+        let mut load_s = None;
+        for &i in f.block_insts(b0) {
+            match *f.inst(i) {
+                InstData::Store { value, addr, offset, .. } => {
+                    store_q = Some((i, loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))));
+                }
+                InstData::Load { ty, addr, offset, .. } => {
+                    let l = loc(f, addr, i64::from(offset), u64::from(ty.bytes()));
+                    if matches!(l.base, Base::Slot(_)) {
+                        load_s = Some(l);
+                    } else if f.resolve(addr) == f.block_params(b0)[0] {
+                        load_p = Some(l);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (store_i, store_loc) = store_q.unwrap();
+        assert!(a.may_alias(&store_loc, &load_p.unwrap()));
+        assert!(a.may_alias_at(b0, store_i, &store_loc, &load_s.unwrap()));
+
+        let cas_src = r#"
+func @f(i64, i64) -> i64 export {
+  noalias_args 0
+  ss0 = slot 16 align 8
+block0(p: i64, g: i64):
+  s = stack_addr ss0
+  z = iconst.i64 0
+  c1 = atomic_cas.i64 seqcst g, z, p
+  c2 = atomic_cas.i64 seqcst g, z, s
+  q = load.i64 g
+  store z, q
+  x = load.i64 p
+  y = load.i64 s
+  r = iadd x, y
+  return r
+}
+"#;
+        let m = forge_ir::parse::parse_module(cas_src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let a = AliasInfo::compute(f);
+        let b0 = f.layout[0];
+        let mut store_q = None;
+        let mut load_p = None;
+        let mut load_s = None;
+        for &i in f.block_insts(b0) {
+            match *f.inst(i) {
+                InstData::Store { value, addr, offset, .. } => {
+                    store_q = Some((i, loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))));
+                }
+                InstData::Load { ty, addr, offset, .. } => {
+                    let l = loc(f, addr, i64::from(offset), u64::from(ty.bytes()));
+                    if matches!(l.base, Base::Slot(_)) {
+                        load_s = Some(l);
+                    } else if f.resolve(addr) == f.block_params(b0)[0] {
+                        load_p = Some(l);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (store_i, store_loc) = store_q.unwrap();
+        assert!(a.may_alias(&store_loc, &load_p.unwrap()));
+        assert!(a.may_alias_at(b0, store_i, &store_loc, &load_s.unwrap()));
+    }
+
+    #[test]
+    fn flow_sensitive_capture_propagates_through_switch_arm_in_loop() {
+        let src = r#"
+func @f(i64, i64, i64) -> i64 export {
+  noalias_args 0
+  ss0 = slot 16 align 8
+block0(p: i64, g: i64, n: i64):
+  s = stack_addr ss0
+  jump block1(n)
+block1(i: i64):
+  q = load.i64 g
+  z = iconst.i64 0
+  store z, q
+  x = load.i64 p
+  y = load.i64 s
+  switch i, block4 [1: block2, 2: block3]
+block2:
+  store p, g
+  store s, g
+  one = iconst.i64 1
+  ni = isub i, one
+  jump block1(ni)
+block3:
+  two = iconst.i64 2
+  nj = isub i, two
+  jump block1(nj)
+block4:
+  r = iadd x, y
+  return r
+}
+"#;
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let a = AliasInfo::compute(f);
+        let b1 = f.layout[1];
+        let mut store_q = None;
+        let mut load_p = None;
+        let mut load_s = None;
+        for &i in f.block_insts(b1) {
+            match *f.inst(i) {
+                InstData::Store { value, addr, offset, .. } => {
+                    store_q = Some((i, loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))));
+                }
+                InstData::Load { ty, addr, offset, .. } => {
+                    let l = loc(f, addr, i64::from(offset), u64::from(ty.bytes()));
+                    if matches!(l.base, Base::Slot(_)) {
+                        load_s = Some(l);
+                    } else if f.resolve(addr) == f.block_params(f.entry_block().unwrap())[0] {
+                        load_p = Some(l);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (store_i, store_loc) = store_q.unwrap();
+        assert!(a.may_alias(&store_loc, &load_p.unwrap()));
+        assert!(a.may_alias_at(b1, store_i, &store_loc, &load_s.unwrap()));
+    }
+
+    #[test]
+    fn flow_sensitive_slot_in_slot_in_loop_captures_inner_slot() {
+        let src = r#"
+func @f(i64) -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(n: i64):
+  s0 = stack_addr ss0
+  s1 = stack_addr ss1
+  z = iconst.i64 0
+  store z, s0
+  store s0, s1
+  jump block1(n)
+block1(i: i64):
+  q = load.i64 s1
+  k = iconst.i64 9
+  store k, q
+  v = load.i64 s0
+  one = iconst.i64 1
+  ni = isub i, one
+  brif ni, block1(ni), block2
+block2:
+  return v
+}
+"#;
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let a = AliasInfo::compute(f);
+        let b1 = f.layout[1];
+        let mut store_q = None;
+        let mut load_s0 = None;
+        for &i in f.block_insts(b1) {
+            match *f.inst(i) {
+                InstData::Store { value, addr, offset, .. } => {
+                    store_q = Some((i, loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))));
+                }
+                InstData::Load { ty, addr, offset, .. } => {
+                    let l = loc(f, addr, i64::from(offset), u64::from(ty.bytes()));
+                    if matches!(l.base, Base::Slot(s) if s == StackSlot::new(0)) {
+                        load_s0 = Some(l);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (store_i, store_loc) = store_q.unwrap();
+        assert!(a.may_alias_at(b1, store_i, &store_loc, &load_s0.unwrap()));
     }
 }
