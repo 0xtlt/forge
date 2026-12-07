@@ -922,6 +922,19 @@ replaced by placeholders in keys, dep-info and diagnostics, and the
 `OUT_DIR` of dependencies is remapped (`--remap-path-prefix`), which is what
 lets a registry crate with a build script be shared between projects.
 
+On MSVC, two more things would hold the target directory. The CodeView debug
+info of an object names the object file by its full path (`S_OBJNAME`), in
+the unit's output directory: that directory is remapped too, to
+`/forge-objects`. And the linker always writes a PDB, which names every
+object and archive it read; the DLL or executable carries the PDB's
+signature and the time of the link, so it also changes from one link to the
+next, and with it the key of every crate built against a proc-macro. A build
+script or a proc-macro that cargo builds without debug info
+(`-C strip=debuginfo`, the default) is linked with `/DEBUG:NONE /Brepro`: no
+PDB, and a timestamp derived from the content, so it links to the same bytes
+in every target directory. (A proc-macro whose dependencies are built with
+debug info is not stripped by cargo, keeps its PDB and is not stored.)
+
 **`check` and `clippy`.** A unit that only writes metadata is stored even
 when cargo asks for incremental compilation: with an empty `target/`, a
 second `forge check` or `forge clippy` takes the workspace crates from the

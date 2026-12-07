@@ -1946,6 +1946,14 @@ fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Opti
     if std::env::var_os("__FORGE_CLAMP").is_some() { crate::power::clamped(&cmd) } else { cmd }
 }
 
+/// `--remap-path-prefix=<output directory>=/forge-objects` for a unit that
+/// targets MSVC and whose paths are remapped at all (`remap`).
+fn msvc_object_dir_remap(inv: &Invocation, remap: bool) -> Option<String> {
+    let out_dir = inv.out_dir.to_str()?;
+    (remap && inv.effective_target().ends_with("-windows-msvc") && template_safe_path(out_dir) && !out_dir.contains(' '))
+        .then(|| format!("--remap-path-prefix={out_dir}=/forge-objects"))
+}
+
 /// Codegen options accept both hyphens and underscores in their names.
 fn codegen_options<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> impl Iterator<Item = (Cow<'a, str>, Option<&'a str>)> {
     args.filter(|(flag, _)| matches!(*flag, "-C" | "--codegen")).map(|(_, option)| {
@@ -1957,6 +1965,19 @@ fn codegen_options<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> impl I
 
 fn has_linker_or_flavor<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
     codegen_options(args).any(|(key, _)| matches!(key.as_ref(), "linker" | "linker-flavor"))
+}
+
+/// Is the linker `link.exe` or `lld-link` (the default, or named so), which
+/// take `/DEBUG:NONE` and `/Brepro`?
+fn msvc_linker<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+    codegen_options(args).all(|(key, value)| match key.as_ref() {
+        "linker-flavor" => matches!(value, Some("msvc" | "msvc-lld" | "lld-link")),
+        "linker" => value.is_some_and(|v| {
+            let name = Path::new(v).file_stem().and_then(OsStr::to_str).unwrap_or_default().to_ascii_lowercase();
+            matches!(name.as_str(), "link" | "lld-link" | "rust-lld")
+        }),
+        _ => true,
+    })
 }
 
 /// Cargo forwards a configured target linker as a codegen option.
@@ -2123,6 +2144,16 @@ pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
 /// name object files by their path, and would keep the output out of the
 /// store).
 ///
+/// On MSVC the linker always writes a PDB, which names every object and
+/// archive it read by its path in the target directory, and the PDB's
+/// signature and the link's timestamp go into the DLL or executable: a
+/// build script or a proc-macro was never stored, and every link of one
+/// gave a new file, so each crate built against a proc-macro got a new key.
+/// When cargo asked for no debug info there (`-C strip=debuginfo`, as for
+/// build scripts and proc-macros by default), the linker writes no PDB
+/// (`/DEBUG:NONE`) and derives the timestamp from the content (`/Brepro`):
+/// the same unit links to the same bytes in any target directory.
+///
 /// None of this is in the key: it is how the same link is run.
 fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<String>) -> Option<String> {
     if !inv.is_link() {
@@ -2136,12 +2167,17 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
         }
         return None;
     }
+    let host_only = inv.crate_name.starts_with("build_script_") || inv.crate_types.contains(&"proc-macro");
+    let strips = args.windows(2).any(|w| w[0] == "-C" && w[1] == "strip=debuginfo") || args.iter().any(|a| a == "-Cstrip=debuginfo");
+    if host_only && strips && inv.effective_target().ends_with("-windows-msvc") && msvc_linker(inv.hashed.iter().copied()) {
+        extra.push("-Clink-arg=/DEBUG:NONE".to_string());
+        extra.push("-Clink-arg=/Brepro".to_string());
+        return None;
+    }
     let mac = cfg!(target_os = "macos") && inv.target.is_none_or(|t| t.ends_with("-apple-darwin"));
     if !mac {
         return None;
     }
-    let host_only = inv.crate_name.starts_with("build_script_") || inv.crate_types.contains(&"proc-macro");
-    let strips = args.windows(2).any(|w| w[0] == "-C" && w[1] == "strip=debuginfo") || args.iter().any(|a| a == "-Cstrip=debuginfo");
     if host_only && strips {
         extra.push("-Cstrip=none".to_string());
         extra.push("-Clink-arg=-Wl,-S".to_string());
@@ -3521,6 +3557,15 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     // shared if the path leaks.
     let build_out = env.get("OUT_DIR").map(|real| (real.clone(), format!("/forge-out-dir/{}", inv.crate_name)));
     let remap = !ctx.no_store && (workspace.is_some() || !env.contains_key("CARGO_PRIMARY_PACKAGE"));
+    // CodeView names each object file by its full path (`S_OBJNAME`), and
+    // rustc writes it to the unit's output directory, in the target
+    // directory: on MSVC that alone kept the units of a build with debug
+    // info out of the store. Name the objects as if from a fixed directory.
+    // (rustc applies the last mapping that matches: an `OUT_DIR` below
+    // the output directory keeps its own, given after this one.)
+    if let Some(remapped) = msvc_object_dir_remap(inv, remap) {
+        extra.push(remapped);
+    }
     // Preserve rustc's existing path mapping for builds under a spaced path.
     if let (Some((real, remapped)), true) = (&build_out, remap)
         && template_safe_path(real) && (workspace.is_some() || !real.contains(' '))
@@ -5715,6 +5760,54 @@ mod tests {
         ] {
             assert!(step(&format!("{bin} {option}")).is_empty(), "{option}");
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn msvc_host_links_write_no_pdb_and_reproducible_stamps() {
+        let f = Fixture::new("msvc-host-link");
+        let step = |cmdline: &str| {
+            let args = args(cmdline);
+            let inv = Invocation::parse(args.iter().map(String::as_str)).unwrap();
+            let mut extra = Vec::new();
+            assert_eq!(link_step(&f.ctx, &inv, &args, &mut extra), None);
+            extra.join(" ")
+        };
+        let lib = f.cmdline();
+        let proc_macro = lib.replace("--crate-type lib", "--crate-type proc-macro") + " -C strip=debuginfo";
+        let script = lib.replace("--crate-type lib", "--crate-type bin").replace("--crate-name foo", "--crate-name build_script_build")
+            + " -C strip=debuginfo";
+        let flags = "-Clink-arg=/DEBUG:NONE -Clink-arg=/Brepro";
+        if !HOST_TARGET.ends_with("-windows-msvc") {
+            assert_eq!(step(&proc_macro), "");
+            return;
+        }
+        assert_eq!(step(&proc_macro), flags);
+        assert_eq!(step(&script), flags);
+        for linker in ["-C linker=rust-lld.exe", "-Clinker=C:/VS/bin/link.exe", "-C linker=lld-link", "-C linker-flavor=msvc"] {
+            assert_eq!(step(&format!("{script} {linker}")), flags, "{linker}");
+        }
+        // Debug info asked for, a library, an executable that ships, another linker.
+        assert_eq!(step(&script.replace(" -C strip=debuginfo", " -C debuginfo=2")), "");
+        assert_eq!(step(&lib), "");
+        assert_eq!(step(&script.replace("build_script_build", "app")), "");
+        for linker in ["-C linker=x86_64-w64-mingw32-gcc", "-C linker-flavor=gnu-lld", "-Clinker=C:/tools/my-linker.exe"] {
+            assert_eq!(step(&format!("{script} {linker}")), "", "{linker}");
+        }
+        assert_eq!(step(&format!("{script} --target x86_64-pc-windows-gnu")), "");
+    }
+
+    #[test]
+    fn msvc_objects_are_named_from_a_fixed_directory() {
+        let f = Fixture::new("msvc-objname");
+        let remap = |cmdline: &str, remap: bool| msvc_object_dir_remap(&parse_invocation(cmdline).unwrap(), remap);
+        let msvc = f.cmdline() + " --target x86_64-pc-windows-msvc";
+        let out_dir = format!("{}/release/deps", f.paths.target_dir);
+        assert_eq!(remap(&msvc, true), Some(format!("--remap-path-prefix={out_dir}=/forge-objects")));
+        // Real paths asked for, or another target.
+        assert_eq!(remap(&msvc, false), None);
+        assert_eq!(remap(&(f.cmdline() + " --target x86_64-unknown-linux-gnu"), true), None);
+        assert_eq!(remap(&(f.cmdline() + " --target x86_64-pc-windows-gnu"), true), None);
     }
 
     #[test]
