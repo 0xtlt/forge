@@ -142,6 +142,9 @@ pub struct RaFunc {
     /// Per-block coldness flags (e.g., panic/error/unlikely slow paths).
     /// Indexed by block; missing entries or an empty vec mean `false`.
     pub block_cold: Vec<bool>,
+    /// Optional PGO execution counts per block (from `Function::pgo_block_counts`).
+    /// Indexed by block; empty when no PGO profile applies.
+    pub block_pgo: Vec<u64>,
 }
 
 impl RaFunc {
@@ -157,6 +160,7 @@ impl RaFunc {
         self.remat.clear();
         self.remat_base.clear();
         self.block_cold.clear();
+        self.block_pgo.clear();
     }
     pub fn new_vreg(&mut self, class: RegClass) -> VReg {
         let v = VReg(self.vreg_class.len() as u32);
@@ -269,6 +273,26 @@ const MAX_HINT_NEIGHBORS: usize = 24;
 /// copies [`RegAllocator::affinity_hints`] tries to save, than one between
 /// two vregs.
 const FIXED_AFFINITY: u64 = 4;
+
+/// Maximum scaled PGO block weight in [`RegAllocator::block_weight`].
+/// Bounded so sums and `2 * w` across thousands of blocks never overflow `u32`.
+pub const MAX_PGO_BLOCK_WEIGHT: u32 = 16_384;
+
+/// Maps a raw 64-bit PGO block execution count to an overflow-safe `u32` weight
+/// in `0..=MAX_PGO_BLOCK_WEIGHT`, preserving `0` for cold blocks, exact ratios
+/// for small counts, and strict order-of-magnitude monotonicity up to `u64::MAX`.
+#[inline]
+pub fn scale_pgo_weight(cnt: u64, max_cnt: u64) -> u32 {
+    if cnt == 0 || max_cnt == 0 {
+        return 0;
+    }
+    if max_cnt <= u64::from(MAX_PGO_BLOCK_WEIGHT) {
+        return (cnt as u32).max(1);
+    }
+    let lin = ((u128::from(cnt) * 16_128) / u128::from(max_cnt)) as u32;
+    let log = cnt.ilog2() * 4 + 1;
+    lin.saturating_add(log).clamp(1, MAX_PGO_BLOCK_WEIGHT)
+}
 
 /// `FORGE_NO_RELOAD_FORWARD=1` turns [`forward_reloads`] off.
 fn forward_enabled() -> bool {
@@ -2008,7 +2032,26 @@ impl RegAllocator {
         self.block_start.clear();
         self.block_start.extend(f.blocks.iter().map(|b| 2 * b.inst_start));
         self.block_weight.clear();
-        if f.block_cold.is_empty() {
+        let pgo_max = if f.block_pgo.is_empty() {
+            0
+        } else {
+            f.block_pgo
+                .iter()
+                .enumerate()
+                .filter(|&(b, _)| !f.is_block_cold(b))
+                .map(|(_, &c)| c)
+                .max()
+                .unwrap_or(0)
+        };
+        if pgo_max > 0 {
+            self.block_weight.extend((0..nb).map(|b| {
+                if f.is_block_cold(b) {
+                    0
+                } else {
+                    scale_pgo_weight(f.block_pgo.get(b).copied().unwrap_or(0), pgo_max)
+                }
+            }));
+        } else if f.block_cold.is_empty() {
             self.block_weight.resize(nb, 1);
         } else {
             self.block_weight.extend((0..nb).map(|b| u32::from(!f.is_block_cold(b))));
@@ -2054,7 +2097,9 @@ impl RegAllocator {
                 self.block_weight[b as usize] = 0;
             } else {
                 self.loop_inner[b as usize] = stack.last().copied().unwrap_or(NONE);
-                self.block_weight[b as usize] = 1 << (2 * stack.len().min(4));
+                if pgo_max == 0 {
+                    self.block_weight[b as usize] = 1 << (2 * stack.len().min(4));
+                }
             }
         }
         for b in 0..nb {
@@ -3769,7 +3814,7 @@ impl RegAllocator {
             let flags = self.vreg_hot_flags[v as usize];
             if flags & VREG_LOOP_CARRIED != 0 {
                 let uw = self.vreg_use_weight[v as usize];
-                if uw > 2 * w_cur || flags & VREG_USED_IN_HEADER != 0 {
+                if uw > w_cur.saturating_mul(2) || flags & VREG_USED_IN_HEADER != 0 {
                     return 2;
                 }
             }
@@ -4204,7 +4249,7 @@ impl RegAllocator {
             if edge && b != 0 && block.succ_len == 1 && block.inst_end - block.inst_start == 1
                 && f.insts[gap as usize].op_len == 0 && f.insts[gap as usize].clobber == NO_CLOBBER
             {
-                weight *= 2;
+                weight = weight.saturating_mul(2);
             }
             links.push(CopyLink { from, to, weight });
         };
@@ -4829,7 +4874,7 @@ impl RegAllocator {
                     break;
                 }
                 if self.loc_of(self.child_at(a.0, 2 * (pb.inst_end - 1))) == here {
-                    gone = (gone.0 + 1, gone.1 + self.block_weight[p as usize]);
+                    gone = (gone.0 + 1, gone.1.saturating_add(self.block_weight[p as usize]));
                 }
             }
             if !ok || gone.0 == 0 {
@@ -4889,7 +4934,7 @@ impl RegAllocator {
                     let n = &self.intervals[nx as usize];
                     let nb = self.inst_block[(n.start() / 2) as usize];
                     if n.start() == end && n.reg != NO_REG && self.block_start[nb as usize] != n.start() {
-                        new = (new.0 + 1, new.1 + weight_at(nb as usize, self.block_weight[nb as usize]));
+                        new = (new.0 + 1, new.1.saturating_add(weight_at(nb as usize, self.block_weight[nb as usize])));
                     }
                 }
             // Blocks entered from where it waits with the value in a register.
@@ -4902,7 +4947,7 @@ impl RegAllocator {
                 for &p in &self.preds[self.pred_start[sb as usize] as usize..self.pred_start[sb as usize + 1] as usize] {
                     if waits(2 * (f.blocks[p as usize].inst_end - 1)) {
                         let w = self.block_weight[if f.blocks[p as usize].succ_len == 1 { p as usize } else { sb as usize }];
-                        new = (new.0 + 1, new.1 + weight_at(sb as usize, w));
+                        new = (new.0 + 1, new.1.saturating_add(weight_at(sb as usize, w)));
                     }
                 }
             }
@@ -4920,12 +4965,12 @@ impl RegAllocator {
                         continue;
                     }
                     if self.loc_of(self.child_at(par.0, ss)) != here {
-                        new = (new.0 + 1, new.1 + weight_at(sb, self.block_weight[b]));
+                        new = (new.0 + 1, new.1.saturating_add(weight_at(sb, self.block_weight[b])));
                     }
                 }
             }
             let fewer = (new.0 < gone.0 && new.1 <= gone.1) || (new.0 == gone.0 && new.1 < gone.1);
-            if !fewer && (gone.1 == 0 || new.1 * 2 > gone.1) {
+            if !fewer && (gone.1 == 0 || new.1.saturating_mul(2) > gone.1) {
                 continue;
             }
             let reg = it.reg;
@@ -6407,6 +6452,56 @@ mod hotness_eviction_tests {
         assert!(ra.loop_branching[1], "multi-arm loop must be marked branching");
         assert_eq!(ra.spill_slot[tmp.index()], NONE, "header temp `tmp` must not spill:\n{}", ra.dump());
         assert_ne!(ra.spill_slot[c.index()], NONE, "dormant `c` should spill instead:\n{}", ra.dump());
+    }
+
+    #[test]
+    fn pgo_block_weight_scaling_handles_zero_and_u64_max_without_overflow() {
+        assert_eq!(scale_pgo_weight(0, 0), 0);
+        assert_eq!(scale_pgo_weight(0, u64::MAX), 0);
+        assert_eq!(scale_pgo_weight(1, 100), 1);
+        assert_eq!(scale_pgo_weight(100, 100), 100);
+
+        let w_1 = scale_pgo_weight(1, u64::MAX);
+        let w_1k = scale_pgo_weight(1_000, u64::MAX);
+        let w_1m = scale_pgo_weight(1_000_000, u64::MAX);
+        let w_max = scale_pgo_weight(u64::MAX, u64::MAX);
+        assert!(0 < w_1 && w_1 < w_1k && w_1k < w_1m && w_1m < w_max && w_max <= MAX_PGO_BLOCK_WEIGHT);
+
+        // Verify regalloc uses PGO weights without panic/overflow on extreme u64::MAX / 0 counts,
+        // weighting cold blocks at 0 and hot blocks strictly higher than warm blocks.
+        let mut f = RaFunc::default();
+        let a = f.new_vreg(RegClass::Int);
+        let b = f.new_vreg(RegClass::Int);
+        let c = f.new_vreg(RegClass::Int);
+        // block 0 (entry, warm = 100): defs c (cold-only), then a, b (hot) -> branches to 1 (hot = u64::MAX) or 2 (cold = 0).
+        f.begin_block();
+        inst(&mut f, &[(c.into(), Def)]);
+        inst(&mut f, &[(a.into(), Def)]);
+        inst(&mut f, &[(b.into(), Def)]);
+        f.add_succ(1);
+        f.add_succ(2);
+        // block 1 (hot = u64::MAX): uses a, b -> jumps to 3.
+        f.begin_block();
+        inst(&mut f, &[(a.into(), Use), (b.into(), Use)]);
+        f.add_succ(3);
+        // block 2 (cold = 0): uses c -> jumps to 3.
+        f.begin_block();
+        inst(&mut f, &[(c.into(), Use)]);
+        f.add_succ(3);
+        // block 3 (exit = 100): uses a.
+        f.begin_block();
+        inst(&mut f, &[(a.into(), Use)]);
+        f.block_pgo = vec![100, u64::MAX, 0, 100];
+
+        let mut ra = RegAllocator::new();
+        let mut out = RaOutput::default();
+        ra.run(&f, &int_env(2), &mut out).unwrap();
+        assert_eq!(ra.block_weight[2], 0, "zero-count PGO block must have weight 0");
+        assert!(ra.block_weight[1] > ra.block_weight[0], "hot block weight must exceed warm block");
+        assert!(ra.block_weight[1] <= MAX_PGO_BLOCK_WEIGHT);
+        assert_eq!(ra.spill_slot[a.index()], NONE, "hot value `a` should stay in register");
+        assert_eq!(ra.spill_slot[b.index()], NONE, "hot value `b` should stay in register");
+        assert_ne!(ra.spill_slot[c.index()], NONE, "cold-only value `c` should spill");
     }
 }
 

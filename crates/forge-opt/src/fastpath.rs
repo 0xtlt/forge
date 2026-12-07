@@ -1015,7 +1015,18 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
         if show_stats {
             eprintln!("fastpath: {} split, targets {} cold {} shared {} kept {} of {} params {}", f.name, p.targets.len(), p.shape.2, p.shape.0, p.shape.1, f.num_live_insts(), p.params.len());
         }
-        let (g, slots) = slow_half(&f, &p, &name);
+        let (mut g, slots) = slow_half(&f, &p, &name);
+        if f.pgo_entry_count.is_some() {
+            let slow_cnt: u64 = p
+                .targets
+                .iter()
+                .map(|&t| f.pgo_block_counts.get(t.index()).copied().unwrap_or(0))
+                .fold(0u64, u64::saturating_add);
+            g.pgo_entry_count = Some(slow_cnt);
+            if slow_cnt == 0 {
+                g.pgo_block_counts = vec![0; g.blocks.len()];
+            }
+        }
         let slow = m.declare_func(&name, g.sig.clone(), Linkage::Local);
         m.decls.funcs[slow.index()].inline = InlineHint::Never;
         m.decls.funcs[slow.index()].nounwind = nounwind;

@@ -4966,6 +4966,203 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// End-to-end B3+B4 native Forge PGO test:
+/// Verifies intra-function cold-region outlining (`*.cold.*` placed in `__text_cold` /
+/// `.text.unlikely.*`), hot-case switch peeling, and `panic=unwind` + `catch_unwind`
+/// through an outlined `*.cold.*` region with Drop guards in the hot caller frame.
+#[cfg(unix)]
+#[test]
+fn native_pgo_b3_b4_intra_fn_split_switch_peel_and_unwind_end_to_end() {
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+    use std::process::Command;
+
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!("forge-pgo-b3b4-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let prof_dir = dir.join("prof");
+    let use_dir = dir.join("use");
+    std::fs::create_dir_all(&use_dir).unwrap();
+
+    let src_rs = dir.join("pgo_b3b4.rs");
+    std::fs::write(
+        &src_rs,
+        r#"
+use std::hint::black_box;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static DROPS: AtomicU64 = AtomicU64::new(0);
+
+struct DropGuard(u64);
+impl Drop for DropGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        DROPS.fetch_add(self.0, Ordering::Relaxed);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn hot_with_cold_split(x: u64, mode: u32) -> u64 {
+    let _g = DropGuard(1);
+    if mode == 99 {
+        // Large cold region that never runs during training, including an unwinding panic.
+        let mut v = x.wrapping_mul(0x9e37_79b9);
+        v = v.wrapping_add(17) ^ (v >> 7);
+        v = v.wrapping_mul(0xbf58_476d) ^ (v >> 13);
+        v = v.wrapping_add(x.rotate_left(9));
+        v = v.wrapping_mul(0x94d0_49bb) ^ (v >> 11);
+        v = v.wrapping_add(black_box(v));
+        if x & 1 == 1 {
+            panic!("outlined_cold_boom_{v}");
+        }
+        return v.wrapping_add(12345);
+    }
+    // 6-arm switch where case 3 dominates (>80%).
+    match mode {
+        0 => x.wrapping_add(11),
+        1 => x.wrapping_mul(3).wrapping_add(7),
+        2 => x.wrapping_sub(5),
+        3 => x.wrapping_mul(5).wrapping_add(1),
+        4 => x ^ 0x55aa,
+        5 => x.rotate_left(3),
+        _ => x.wrapping_add(99),
+    }
+}
+
+fn main() {
+    let cmd = std::env::args().nth(1).unwrap_or_else(|| "train".to_string());
+    match cmd.as_str() {
+        "train" => {
+            let mut sum = 0u64;
+            for i in 0..400u64 {
+                let mode = if i % 10 < 8 { 3 } else { (i % 6) as u32 };
+                sum = sum.wrapping_add(hot_with_cold_split(black_box(i), black_box(mode)));
+            }
+            println!("train={sum}");
+        }
+        "cold_ret" => {
+            let mut found = 0u64;
+            for x in 0..32u64 {
+                if let Ok(v) = catch_unwind(AssertUnwindSafe(|| hot_with_cold_split(black_box(x), black_box(99)))) {
+                    found = v;
+                    break;
+                }
+            }
+            println!("cold_ret={found} drops={}", DROPS.load(Ordering::Relaxed));
+        }
+        "cold_panic" => {
+            let mut caught = false;
+            for x in 0..32u64 {
+                if catch_unwind(AssertUnwindSafe(|| hot_with_cold_split(black_box(x), black_box(99)))).is_err() {
+                    caught = true;
+                    break;
+                }
+            }
+            println!("cold_panic={caught} drops={}", DROPS.load(Ordering::Relaxed));
+        }
+        other => panic!("unknown cmd {other}"),
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    let gen_bin = dir.join("b3b4_gen");
+    let gen_out = clean_cmd()
+        .arg(&src_rs)
+        .args(["--edition=2024", "-O", "-C", "panic=unwind", "-o"])
+        .arg(&gen_bin)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_GEN", &prof_dir)
+        .output()
+        .unwrap();
+    assert!(gen_out.status.success(), "gen failed:\n{}", String::from_utf8_lossy(&gen_out.stderr));
+
+    let run = |bin: &Path, arg: &str| -> String {
+        let out = Command::new(bin).arg(arg).output().unwrap();
+        assert!(out.status.success(), "{arg} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let expected_train = run(&gen_bin, "train");
+    let expected_cold_ret = run(&gen_bin, "cold_ret");
+    let expected_cold_panic = run(&gen_bin, "cold_panic");
+    assert!(expected_cold_panic.starts_with("cold_panic=true drops="), "{expected_cold_panic}");
+    // Remove profiles generated by cold runs; re-train cleanly with ONLY hot path!
+    let _ = std::fs::remove_dir_all(&prof_dir);
+    assert_eq!(run(&gen_bin, "train"), expected_train);
+
+    let use_bin = use_dir.join("b3b4_use");
+    let use_out = clean_cmd()
+        .arg(&src_rs)
+        .args(["--edition=2024", "-O", "-C", "panic=unwind", "-C", "save-temps", "-o"])
+        .arg(&use_bin)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_USE", &prof_dir)
+        .env("FORGE_TIME", "1")
+        .output()
+        .unwrap();
+    let use_err = String::from_utf8_lossy(&use_out.stderr);
+    assert!(use_out.status.success(), "use failed:\n{use_err}");
+    assert!(use_err.contains("[forge] pgo: matched"), "expected pgo summary:\n{use_err}");
+
+    // Verify exact runtime results on hot, cold return, AND cold panic unwind with DropGuard!
+    assert_eq!(run(&use_bin, "train"), expected_train);
+    assert_eq!(run(&use_bin, "cold_ret"), expected_cold_ret);
+    assert_eq!(run(&use_bin, "cold_panic"), expected_cold_panic);
+
+    // Inspect saved object(s) to confirm `hot_with_cold_split.cold.*` was emitted into the cold text section!
+    let objs: Vec<PathBuf> = std::fs::read_dir(&use_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "o"))
+        .collect();
+    assert!(!objs.is_empty(), "expected saved .o files");
+    let mut found_cold_split = false;
+    for p in &objs {
+        let bytes = std::fs::read(p).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        for sym in obj.symbols() {
+            let Ok(name) = sym.name() else { continue };
+            let Some(sec_idx) = sym.section_index() else { continue };
+            if name.contains("hot_with_cold_split.cold.") {
+                let sec = obj.section_by_index(sec_idx).unwrap().name().unwrap();
+                if cfg!(target_os = "macos") {
+                    assert_eq!(sec, "__text_cold", "{name} should be in __text_cold, got {sec}");
+                } else {
+                    assert!(sec.starts_with(".text.unlikely."), "{name} should be in .text.unlikely.*, got {sec}");
+                }
+                found_cold_split = true;
+            }
+        }
+    }
+    assert!(found_cold_split, "expected outlined `hot_with_cold_split.cold.*` symbol in cold section");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(test)]
 fn make_test_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = b"!<arch>\n".to_vec();

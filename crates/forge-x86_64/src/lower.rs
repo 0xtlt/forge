@@ -105,6 +105,12 @@ pub struct LowerCtx {
     /// or a preferred emission order.
     pub(crate) loop_of: Vec<u32>,
     pub(crate) loop_parent: Vec<u32>,
+    /// Per-loop PGO execution count of the loop header (`empty` without PGO).
+    pub(crate) loop_pgo: Vec<u64>,
+    /// Function PGO entry count (`None` without PGO).
+    pub(crate) pgo_entry_count: Option<u64>,
+    /// Per-IR-block PGO execution counts (`empty` without PGO).
+    pub(crate) pgo_block_counts: Vec<u64>,
     /// Whether the function supplied a preferred emission order (`emit_order`).
     pub(crate) has_emit_order: bool,
     pub params_pool: Vec<VReg>,
@@ -321,6 +327,12 @@ impl<'a> Lower<'a> {
         c.emit_seq.clear();
         c.loop_of.clear();
         c.loop_parent.clear();
+        c.loop_pgo.clear();
+        c.pgo_entry_count = f.pgo_entry_count;
+        c.pgo_block_counts.clear();
+        if !f.pgo_block_counts.is_empty() {
+            c.pgo_block_counts.extend_from_slice(&f.pgo_block_counts);
+        }
         c.has_emit_order = !f.emit_order.is_empty();
         c.order_block.clear();
         c.insts.clear();
@@ -468,6 +480,9 @@ impl<'a> Lower<'a> {
             let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
             self.c.loop_of.extend(li.block_loop.iter().map(|l| l.unwrap_or(NONE)));
             self.c.loop_parent.extend(li.loops.iter().map(|l| l.parent.unwrap_or(NONE)));
+            if !f.pgo_block_counts.is_empty() {
+                self.c.loop_pgo.extend(li.loops.iter().map(|l| f.pgo_block_counts.get(l.header.index()).copied().unwrap_or(0)));
+            }
             self.plan_constant_hoisting(&dt, &li);
         } else if self.c.has_emit_order {
             self.c.loop_of.resize(f.blocks.len(), NONE);

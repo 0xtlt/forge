@@ -11,9 +11,9 @@ use forge_ir::pgo::{
     cfg_hash, fnv1a_bytes,
 };
 use forge_ir::{
-    AtomicOrdering, AtomicRmwOp, BinaryOp, Block, DataId, DataKind, DataReloc, FuncId, Function,
-    InlineHint, Inst, InstData, IntCC, Linkage, MemFlags, MemOpKind, Module, Signature, Symbol,
-    Type, Value,
+    AtomicOrdering, AtomicRmwOp, BinaryOp, Block, BlockCall, DataId, DataKind, DataReloc, FuncId,
+    Function, InlineHint, Inst, InstData, IntCC, Linkage, MemFlags, MemOpKind, Module, Signature,
+    SwitchData, Symbol, Type, Value,
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -1144,7 +1144,12 @@ pub fn apply_profile(module: &mut Module, profile: &PgoProfile) -> PgoApplyStats
             stats.mismatched += 1;
             continue;
         }
-        let (entry_count, block_counts, _) = mst.reconstruct_counts(f.blocks.len(), &entry.counters);
+        let (entry_count, mut block_counts, _) = mst.reconstruct_counts(f.blocks.len(), &entry.counters);
+        for c in &mut block_counts {
+            if *c == PGO_COUNT_UNKNOWN {
+                *c = PGO_COUNT_MAX;
+            }
+        }
         f.pgo_entry_count = Some(entry_count);
         f.pgo_block_counts = block_counts;
         stats.matched += 1;
@@ -1207,7 +1212,9 @@ pub fn compute_c3_layout(module: &Module) -> PgoLayout {
 
     for &id in &defined {
         let f = module.bodies[id.index()].as_ref().unwrap();
-        if f.pgo_entry_count == Some(0) && !pinned_hot[id.index()] {
+        let cold_by_pgo = f.pgo_entry_count == Some(0)
+            || (f.pgo_entry_count.is_none() && module.decls.func(id).cold);
+        if cold_by_pgo && !pinned_hot[id.index()] {
             is_cold[id.index()] = true;
             cold_ids.push(id);
         } else {
@@ -1362,6 +1369,346 @@ pub fn apply_and_order(module: &mut Module, profile: &PgoProfile) -> (PgoApplySt
     let stats = apply_profile(module, profile);
     let layout = compute_c3_layout(module);
     (stats, layout)
+}
+
+// ------------------------------------------------------------------ Block Count Propagation
+
+/// Sentinel value in `Function::pgo_block_counts` for a newly synthesized block
+/// whose execution count has not been interpolated from its CFG neighbors yet.
+pub const PGO_COUNT_UNKNOWN: u64 = u64::MAX;
+/// Maximum valid reconstructed block count (reserves [`PGO_COUNT_UNKNOWN`]).
+pub const PGO_COUNT_MAX: u64 = u64::MAX - 1;
+
+/// Returns true if `f` has valid PGO block counts for a hot (executed) function.
+#[inline]
+pub fn has_hot_pgo(f: &Function) -> bool {
+    f.pgo_entry_count.is_some_and(|c| c > 0) && !f.pgo_block_counts.is_empty()
+}
+
+/// Interpolates execution counts for newly created blocks (`b.index() >= pgo_block_counts.len()`
+/// or equal to [`PGO_COUNT_UNKNOWN`]) from their CFG neighbors using Kirchhoff's
+/// `min(sum_preds, sum_succs)` bound, without overwriting any existing known count
+/// (including genuine profiled `0` counts).
+pub fn repair_block_counts(f: &mut Function) {
+    if f.pgo_entry_count.is_none() || f.pgo_block_counts.is_empty() || f.layout.is_empty() {
+        return;
+    }
+    let nb = f.blocks.len();
+    let needs_grow = f.pgo_block_counts.len() < nb;
+    let has_unknown = needs_grow || f.pgo_block_counts.contains(&PGO_COUNT_UNKNOWN);
+    if !has_unknown {
+        return;
+    }
+    if needs_grow {
+        f.pgo_block_counts.resize(nb, PGO_COUNT_UNKNOWN);
+    }
+    let cfg = Cfg::compute(f);
+    let entry = f.entry_block().unwrap();
+    if f.pgo_block_counts[entry.index()] == PGO_COUNT_UNKNOWN {
+        f.pgo_block_counts[entry.index()] = f.pgo_entry_count.unwrap_or(0).min(PGO_COUNT_MAX);
+    }
+
+    // Statically cold newly-created blocks get count 0 immediately.
+    for &b in &f.layout {
+        let bi = b.index();
+        if f.pgo_block_counts[bi] == PGO_COUNT_UNKNOWN && f.blocks[bi].cold {
+            f.pgo_block_counts[bi] = 0;
+        }
+    }
+
+    // Iterate to fill chains of newly synthesized blocks from known predecessors & successors.
+    for _ in 0..8 {
+        let mut progress = false;
+        let mut remaining = false;
+        for &b in &f.layout {
+            let bi = b.index();
+            if f.pgo_block_counts[bi] != PGO_COUNT_UNKNOWN {
+                continue;
+            }
+            let preds = cfg.preds(b);
+            let succs = cfg.succs(b);
+            let pred_bound = if preds.is_empty() {
+                None
+            } else {
+                let mut sum = 0u64;
+                let mut any = false;
+                let mut all = true;
+                for &p in preds {
+                    let c = f.pgo_block_counts[p.index()];
+                    if c != PGO_COUNT_UNKNOWN {
+                        sum = sum.saturating_add(c).min(PGO_COUNT_MAX);
+                        any = true;
+                    } else {
+                        all = false;
+                    }
+                }
+                if all || any { Some(sum) } else { None }
+            };
+            let succ_bound = if succs.is_empty() {
+                None
+            } else {
+                let mut sum = 0u64;
+                let mut all = true;
+                for &s in succs {
+                    let c = f.pgo_block_counts[s.index()];
+                    if c != PGO_COUNT_UNKNOWN {
+                        sum = sum.saturating_add(c).min(PGO_COUNT_MAX);
+                    } else {
+                        all = false;
+                    }
+                }
+                if all { Some(sum) } else { None }
+            };
+            let est = match (pred_bound, succ_bound) {
+                (Some(p), Some(s)) => Some(p.min(s)),
+                (Some(p), None) => Some(p),
+                (None, Some(s)) => Some(s),
+                (None, None) => None,
+            };
+            if let Some(v) = est {
+                f.pgo_block_counts[bi] = v.min(PGO_COUNT_MAX);
+                progress = true;
+            } else {
+                remaining = true;
+            }
+        }
+        if !remaining || !progress {
+            break;
+        }
+    }
+    // Any still-unknown block (e.g., unreachable or disconnected newly-created loop) falls back cleanly.
+    let fallback = f.pgo_entry_count.unwrap_or(0).min(PGO_COUNT_MAX);
+    for c in &mut f.pgo_block_counts {
+        if *c == PGO_COUNT_UNKNOWN {
+            *c = fallback;
+        }
+    }
+}
+
+// ------------------------------------------------------------------ B3.3: PGO Hot-Case Switch Peeling
+
+/// Minimum switch executions required before peeling dominant cases.
+const MIN_SWITCH_PEEL_COUNT: u64 = 64;
+
+/// Per-function optimization pass: peels 1–2 dominant case(s) (>= 60% of executions)
+/// of a hot multi-way `Switch` into direct compare-and-branch checks ahead of the
+/// jump table / binary search.
+pub fn peel_hot_switches(f: &mut Function, _cx: &crate::PassCtx) -> bool {
+    peel_hot_switches_func(f)
+}
+
+pub fn peel_hot_switches_func(f: &mut Function) -> bool {
+    if !has_hot_pgo(f) || f.layout.len() < 2 {
+        return false;
+    }
+    repair_block_counts(f);
+    let cfg = Cfg::compute(f);
+    let mut changed = false;
+
+    for b in f.layout.clone() {
+        let Some(t) = f.terminator(b) else { continue };
+        let InstData::Switch { arg, table } = *f.inst(t) else { continue };
+        let sw_count = f.pgo_block_counts.get(b.index()).copied().unwrap_or(0);
+        if sw_count < MIN_SWITCH_PEEL_COUNT {
+            continue;
+        }
+        let arg = f.resolve(arg);
+        let ty = f.value_type(arg);
+        if !ty.is_int() || ty.bits() > 64 {
+            continue;
+        }
+        let ty_mask = ty.mask() as u64;
+        let sw = f.switches[table.index()].clone();
+        // Small switches (< 4 cases) already lower to direct compare chains.
+        if sw.cases.len() < 4 {
+            continue;
+        }
+
+        // Deduplicate keys preserving Forge IR semantics (first key wins), and
+        // skip keys outside `ty`'s bit-width or redirecting to `default`.
+        let same_call = |f: &Function, a: &BlockCall, c: &BlockCall| {
+            a.block == c.block && f.list(a.args) == f.list(c.args)
+        };
+        let mut seen_keys: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
+        let mut unique_cases: SmallVec<[(u64, BlockCall); 16]> = SmallVec::new();
+        for &(k, bc) in &sw.cases {
+            if k > ty_mask {
+                continue;
+            }
+            if seen_keys.insert(k) {
+                unique_cases.push((k, bc));
+            }
+        }
+        if unique_cases.len() < 4 {
+            continue;
+        }
+
+        // Group non-default keys by destination block.
+        let mut by_block: FxHashMap<Block, (SmallVec<[u64; 4]>, BlockCall, bool)> = FxHashMap::default();
+        for &(k, bc) in &unique_cases {
+            if bc.block == sw.default.block {
+                continue;
+            }
+            let entry = by_block.entry(bc.block).or_insert_with(|| (SmallVec::new(), bc, true));
+            if !same_call(f, &entry.1, &bc) {
+                entry.2 = false;
+            }
+            entry.0.push(k);
+        }
+
+        #[derive(Clone)]
+        struct PeelCand {
+            lo: u64,
+            hi: u64,
+            dest: BlockCall,
+            count: u64,
+        }
+
+        let mut cands: SmallVec<[PeelCand; 8]> = SmallVec::new();
+        for (target_blk, (mut keys, dest, uniform_args)) in by_block {
+            if !uniform_args || keys.is_empty() {
+                continue;
+            }
+            keys.sort_unstable();
+            let lo = keys[0];
+            let hi = *keys.last().unwrap();
+            // Only peel a single key or a contiguous key range `[lo..=hi]`.
+            if hi - lo + 1 != keys.len() as u64 {
+                continue;
+            }
+            let target_cnt = f.pgo_block_counts.get(target_blk.index()).copied().unwrap_or(0);
+            if target_cnt == 0 {
+                continue;
+            }
+            // Compute a sound lower bound on flow from `b -> target_blk` by
+            // subtracting execution counts of all other predecessors of `target_blk`.
+            let mut other_pred_flow = 0u64;
+            for &p in cfg.preds(target_blk) {
+                if p != b {
+                    let pc = f.pgo_block_counts.get(p.index()).copied().unwrap_or(0);
+                    other_pred_flow = other_pred_flow.saturating_add(pc);
+                }
+            }
+            let edge_lb = target_cnt.saturating_sub(other_pred_flow).min(sw_count);
+            if edge_lb > 0 {
+                cands.push(PeelCand { lo, hi, dest, count: edge_lb });
+            }
+        }
+        if cands.is_empty() {
+            continue;
+        }
+        cands.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.lo.cmp(&b.lo)));
+
+        // Decide whether to peel top 1 or top 2 cases:
+        // - Top 1 alone >= 60% of executions: peel top 1, plus top 2 if top 2 >= 50% of remainder & >= 32.
+        // - Otherwise, top 1 + top 2 >= 60% with top 1 >= 25% and top 2 >= 20%: peel both.
+        let mut to_peel: SmallVec<[PeelCand; 2]> = SmallVec::new();
+        let c1 = cands[0].count;
+        if u128::from(c1) * 100 >= u128::from(sw_count) * 60 {
+            to_peel.push(cands[0].clone());
+            if cands.len() >= 2 {
+                let rem = sw_count.saturating_sub(c1);
+                let c2 = cands[1].count;
+                if rem > 0 && c2 >= 32 && u128::from(c2) * 100 >= u128::from(rem) * 50 {
+                    to_peel.push(cands[1].clone());
+                }
+            }
+        } else if cands.len() >= 2 {
+            let c2 = cands[1].count;
+            let sum = c1.saturating_add(c2);
+            if u128::from(sum) * 100 >= u128::from(sw_count) * 60
+                && u128::from(c1) * 100 >= u128::from(sw_count) * 25
+                && u128::from(c2) * 100 >= u128::from(sw_count) * 20
+            {
+                to_peel.push(cands[0].clone());
+                to_peel.push(cands[1].clone());
+            }
+        }
+        if to_peel.is_empty() {
+            continue;
+        }
+
+        // Build remaining switch cases after removing peeled keys.
+        let mut rem_cases: Vec<(u64, BlockCall)> = unique_cases
+            .into_iter()
+            .filter(|&(k, _)| !to_peel.iter().any(|p| k >= p.lo && k <= p.hi))
+            .collect();
+        // Ensure we don't leave a trivial duplicate of peeled work if all cases were peeled.
+        rem_cases.retain(|&(_, bc)| !same_call(f, &bc, &sw.default));
+
+        // Emit direct compare-and-branch checks in `b` (and a second check block if peeling 2 cases),
+        // falling through to `rem_blk` containing the remaining `Switch` (or `Jump` to default).
+        let mut cur_blk = b;
+        let mut cur_count = sw_count;
+        let mut rem_blk = b;
+        for (idx, cand) in to_peel.iter().enumerate() {
+            let next_blk = f.create_block();
+            f.blocks[next_blk.index()].cold = f.blocks[b.index()].cold;
+            let next_count = cur_count.saturating_sub(cand.count);
+            if f.pgo_block_counts.len() <= next_blk.index() {
+                f.pgo_block_counts.resize(next_blk.index() + 1, 0);
+            }
+            f.pgo_block_counts[next_blk.index()] = next_count;
+            let insert_at = f.layout.iter().position(|&x| x == cur_blk).unwrap() + 1;
+            f.layout.insert(insert_at, next_blk);
+
+            let mut seq: SmallVec<[Inst; 5]> = SmallVec::new();
+            let cond = if cand.lo == cand.hi {
+                let (k_inst, k_val) = crate::util::make_const(f, ty, cand.lo as u128).unwrap();
+                let cmp_inst = f.make_inst(InstData::Icmp { cc: IntCC::Eq, args: [arg, k_val] }, &[Type::I8]);
+                seq.push(k_inst);
+                seq.push(cmp_inst);
+                f.first_result(cmp_inst)
+            } else {
+                let shifted = if cand.lo == 0 {
+                    arg
+                } else {
+                    let (lo_inst, lo_val) = crate::util::make_const(f, ty, cand.lo as u128).unwrap();
+                    let sub_inst = f.make_inst(InstData::Binary { op: BinaryOp::Isub, args: [arg, lo_val] }, &[ty]);
+                    seq.push(lo_inst);
+                    seq.push(sub_inst);
+                    f.first_result(sub_inst)
+                };
+                let (span_inst, span_val) = crate::util::make_const(f, ty, (cand.hi - cand.lo) as u128).unwrap();
+                let cmp_inst = f.make_inst(InstData::Icmp { cc: IntCC::Ule, args: [shifted, span_val] }, &[Type::I8]);
+                seq.push(span_inst);
+                seq.push(cmp_inst);
+                f.first_result(cmp_inst)
+            };
+
+            let hit_args: SmallVec<[Value; 4]> = f.list(cand.dest.args).iter().copied().collect();
+            let hit = f.block_call(cand.dest.block, &hit_args);
+            let miss = f.block_call(next_blk, &[]);
+            let br = f.make_inst(InstData::Brif { cond, then_dest: hit, else_dest: miss }, &[]);
+            seq.push(br);
+
+            if idx == 0 {
+                let pos = f.blocks[cur_blk.index()].insts.len() - 1;
+                f.blocks[cur_blk.index()].insts.splice(pos..pos + 1, seq);
+            } else {
+                for inst in seq {
+                    f.append_inst(cur_blk, inst);
+                }
+            }
+            cur_blk = next_blk;
+            cur_count = next_count;
+            rem_blk = next_blk;
+        }
+
+        // Populate `rem_blk` with the remaining switch (or jump to default if empty).
+        let rem_term = if rem_cases.is_empty() {
+            let dargs: SmallVec<[Value; 4]> = f.list(sw.default.args).iter().copied().collect();
+            let dest = f.block_call(sw.default.block, &dargs);
+            f.make_inst(InstData::Jump { dest }, &[])
+        } else {
+            let new_table = f.create_switch(SwitchData { cases: rem_cases, default: sw.default });
+            f.make_inst(InstData::Switch { arg, table: new_table }, &[])
+        };
+        f.append_inst(rem_blk, rem_term);
+        changed = true;
+    }
+
+    changed
 }
 
 // ------------------------------------------------------------------ Tests
@@ -1671,5 +2018,221 @@ block0(v0: i32):
         assert_eq!(stats.matched, 0);
         assert_eq!(stats.mismatched, 1);
         assert_eq!(m.defined_funcs().next().unwrap().1.pgo_entry_count, None);
+    }
+
+    #[test]
+    fn pgo_switch_peel_dominant_cases_preserves_semantics_and_counts() {
+        let ir = r#"
+func @dispatch(i32) -> i32 export {
+block0(tag: i32):
+  switch tag, block6 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5]
+block1:
+  v1 = iconst.i32 10
+  return v1
+block2:
+  v2 = iconst.i32 20
+  return v2
+block3:
+  v3 = iconst.i32 30
+  return v3
+block4:
+  v4 = iconst.i32 40
+  return v4
+block5:
+  v5 = iconst.i32 50
+  return v5
+block6:
+  v6 = iconst.i32 99
+  return v6
+}
+"#;
+        let mut m = parse_module(ir).unwrap();
+        let eval_all = |m: &Module| -> Vec<i32> {
+            let mut interp = forge_interp::Interpreter::new(m);
+            (-1..=6)
+                .map(|k| interp.call("dispatch", &[forge_interp::Val::i32(k)]).unwrap()[0].bits as i32)
+                .collect()
+        };
+        let expected = eval_all(&m);
+
+        {
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            let blks = f.layout.clone();
+            // Case 3 (block4 = blks[4]) dominates with 700/1000 (70%), case 1 (block2 = blks[2]) has 200/300.
+            f.pgo_entry_count = Some(1000);
+            let mut counts = vec![0u64; f.blocks.len()];
+            for (layout_i, cnt) in [(0, 1000), (1, 20), (2, 200), (3, 30), (4, 700), (5, 25), (6, 25)] {
+                counts[blks[layout_i].index()] = cnt;
+            }
+            f.pgo_block_counts = counts;
+            assert!(peel_hot_switches_func(f));
+            // Entry block must now end in a direct `Brif` testing key 3!
+            let entry = f.entry_block().unwrap();
+            assert!(matches!(f.inst(f.terminator(entry).unwrap()), InstData::Brif { .. }));
+            // Remaining switch must have only 3 cases left (0, 2, 4).
+            let sw = f
+                .layout
+                .iter()
+                .filter_map(|&b| match *f.inst(f.terminator(b)?) {
+                    InstData::Switch { table, .. } => Some(&f.switches[table.index()]),
+                    _ => None,
+                })
+                .next()
+                .expect("remaining switch should exist");
+            assert_eq!(sw.cases.len(), 3);
+            assert!(sw.cases.iter().all(|&(k, _)| k != 3 && k != 1));
+            // Remainder block PGO counts must be updated (1000 - 700 = 300, 300 - 200 = 100).
+            assert!(f.pgo_block_counts.contains(&300));
+            assert!(f.pgo_block_counts.contains(&100));
+        }
+        verify_module(&m).unwrap();
+        assert_eq!(eval_all(&m), expected);
+    }
+
+    #[test]
+    fn pgo_switch_peel_guards_small_switches_default_and_duplicate_keys() {
+        // Duplicate key (first wins) + i8 high-bit unsigned key (200) + shared default.
+        let ir = r#"
+func @edge_sw(i8) -> i32 export {
+block0(tag: i8):
+  switch tag, block5 [200: block1, 200: block2, 1: block2, 2: block3, 3: block4, 4: block5]
+block1:
+  v1 = iconst.i32 111
+  return v1
+block2:
+  v2 = iconst.i32 222
+  return v2
+block3:
+  v3 = iconst.i32 333
+  return v3
+block4:
+  v4 = iconst.i32 444
+  return v4
+block5:
+  v5 = iconst.i32 555
+  return v5
+}
+"#;
+        let mut m = parse_module(ir).unwrap();
+        let eval_all = |m: &Module| -> Vec<i32> {
+            let mut interp = forge_interp::Interpreter::new(m);
+            [0u8, 1, 2, 3, 4, 199, 200, 255]
+                .into_iter()
+                .map(|k| interp.call("edge_sw", &[forge_interp::Val::i8(k as i8)]).unwrap()[0].bits as i32)
+                .collect()
+        };
+        let expected = eval_all(&m);
+        {
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            let blks = f.layout.clone();
+            f.pgo_entry_count = Some(500);
+            let mut counts = vec![0u64; f.blocks.len()];
+            for (layout_i, cnt) in [(0, 500), (1, 400), (2, 25), (3, 25), (4, 25), (5, 25)] {
+                counts[blks[layout_i].index()] = cnt;
+            }
+            f.pgo_block_counts = counts;
+            assert!(peel_hot_switches_func(f));
+        }
+        verify_module(&m).unwrap();
+        assert_eq!(eval_all(&m), expected);
+    }
+
+    #[test]
+    fn pgo_inlining_boosts_hot_xcrate_suppresses_cold_and_preserves_counts() {
+        let ir = r#"
+func @xcrate_helper(i64) -> i64 local {
+block0(x: i64):
+  k1 = iconst.i64 3
+  a = imul x, k1
+  b = iadd a, k1
+  c = bxor b, x
+  d = imul c, k1
+  e = iadd d, b
+  f = bxor e, a
+  g = imul f, k1
+  h = iadd g, e
+  i = bxor h, d
+  j = imul i, k1
+  k = iadd j, h
+  brif k, block1, block2
+block1:
+  r1 = iadd k, x
+  return r1
+block2:
+  r2 = isub k, x
+  return r2
+}
+func @caller(i64, i8) -> i64 export {
+block0(x: i64, hot: i8):
+  brif hot, block1, block2
+block1:
+  v1 = call @xcrate_helper(x)
+  return v1
+block2:
+  v2 = call @xcrate_helper(x)
+  return v2
+}
+"#;
+        let mut m = parse_module(ir).unwrap();
+        let helper_id = m.decls.func_by_name("xcrate_helper").unwrap();
+        let caller_id = m.decls.func_by_name("caller").unwrap();
+        // Simulate LTO cross-crate pre_opt bodies from different crates.
+        m.decls.home = vec![0; m.decls.funcs.len()];
+        m.decls.home[helper_id.index()] = 1;
+        m.decls.home[caller_id.index()] = 2;
+        {
+            let h = m.bodies[helper_id.index()].as_mut().unwrap();
+            h.pre_opt = true;
+            h.pgo_entry_count = Some(10_000);
+            h.pgo_block_counts = vec![10_000, 10_000, 0];
+        }
+        {
+            let c = m.bodies[caller_id.index()].as_mut().unwrap();
+            c.pre_opt = true;
+            c.pgo_entry_count = Some(10_000);
+            // block1 is hot (10_000), block2 is cold (0).
+            c.pgo_block_counts = vec![10_000, 10_000, 0];
+        }
+        let m_before = m.clone();
+        crate::inline::optimize_module_with_inlining(&mut m, crate::OptLevel::O3);
+        verify_module(&m).unwrap();
+
+        let caller = m.body(caller_id).unwrap();
+        // Hot call site (block1) was inlined (cost > XCRATE_THRESHOLD=8), while cold site (block2) stayed a call!
+        let remaining_calls: Vec<Block> = caller
+            .layout
+            .iter()
+            .copied()
+            .filter(|&b| {
+                caller.block_insts(b).iter().any(|&i| {
+                    matches!(*caller.inst(i), InstData::Call { callee, .. } if callee == helper_id)
+                })
+            })
+            .collect();
+        assert_eq!(
+            remaining_calls.len(),
+            1,
+            "expected exactly 1 call (the cold site) to remain; caller IR:\n{}",
+            forge_ir::print::function_to_string(caller, Some(&m.decls))
+        );
+        let cold_call_blk = remaining_calls[0];
+        assert_eq!(
+            caller.pgo_block_counts.get(cold_call_blk.index()).copied(),
+            Some(0),
+            "remaining call must be in the zero-count cold block"
+        );
+        // Verify PGO counts were propagated into caller's hot blocks and preserved through compact!
+        assert_eq!(caller.pgo_entry_count, Some(10_000));
+        assert_eq!(caller.pgo_block_counts.len(), caller.blocks.len());
+        assert!(caller.pgo_block_counts.contains(&10_000));
+
+        // Semantic equivalence via interpreter.
+        let mut i1 = forge_interp::Interpreter::new(&m_before);
+        let mut i2 = forge_interp::Interpreter::new(&m);
+        for (x, hot) in [(7, 1), (7, 0), (0, 1), (42, 0)] {
+            let a = i1.call("caller", &[forge_interp::Val::i64(x), forge_interp::Val::i8(hot)]).unwrap();
+            let b = i2.call("caller", &[forge_interp::Val::i64(x), forge_interp::Val::i8(hot)]).unwrap();
+            assert_eq!(a, b);
+        }
     }
 }

@@ -54,6 +54,7 @@ mod merge_funcs;
 pub mod memcpyopt;
 pub mod peel;
 pub mod pgo;
+pub mod pgo_split;
 pub mod rewalk;
 pub mod promote;
 pub mod rotate;
@@ -168,6 +169,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "slp", run: slp::run },
     Pass { name: "slp_pairs", run: slp::run_pairs },
     Pass { name: "loop_idiom", run: idiom::run },
+    Pass { name: "pgo_switch_peel", run: pgo::peel_hot_switches },
     Pass { name: "switch_branches", run: idiom::switch_to_branches },
     Pass { name: "rotate", run: rotate::run },
     Pass { name: "promote", run: promote::run },
@@ -288,7 +290,7 @@ impl Requirement {
             "tagphi" => Self::SlotMerge,
             // The verifier forbids predecessors of the entry. A lone
             // block therefore has no branches or non-entry parameters.
-            "cfg_simplify" | "tagsplit" | "jump_thread" | "eqprop" | "branch_dup" | "switch_branches" =>
+            "cfg_simplify" | "tagsplit" | "jump_thread" | "eqprop" | "branch_dup" | "pgo_switch_peel" | "switch_branches" =>
                 Self::MultipleBlocks,
             // Distinct branch targets (hoist, sink) or a pair of non-entry
             // blocks to merge.
@@ -507,6 +509,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "fsched",
             "append_copy",
             "field_cursor",
+            "pgo_switch_peel",
             "switch_branches",
             "merge_ends",
             "merge_tails",
@@ -569,6 +572,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "fsched",
             "append_copy",
             "field_cursor",
+            "pgo_switch_peel",
             "switch_branches",
             "merge_ends",
             "merge_tails",
@@ -691,7 +695,7 @@ pub(crate) fn options() -> &'static Options {
                     name,
                     "ro_args" | "coiv" | "modiv" | "hoist" | "sink" | "bump" | "rotate"
                         | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "layout"
-                        | "compact" | "chain_resumes" | "switch_branches" | "merge_ends"
+                        | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "append_copy"
                         | "field_cursor"
                 ),
@@ -699,7 +703,7 @@ pub(crate) fn options() -> &'static Options {
                     name,
                     "ro_args" | "dse" | "coiv" | "modiv" | "hoist" | "sink" | "bump" | "rotate"
                         | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "layout"
-                        | "compact" | "chain_resumes" | "switch_branches" | "merge_ends"
+                        | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "small_copy" | "append_copy"
                         | "field_cursor"
                 ),
@@ -1380,6 +1384,12 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
             let windows = triple.contains("-windows-");
             let win64 = windows && triple.starts_with("x86_64");
             fastpath::run(module, level, win64, !windows && !triple.starts_with("wasm"));
+        }
+        if !module.decls.ptr_32 {
+            pgo_split::run(module);
+            if options().verify_each {
+                forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("pgo hot/cold splitting: {e}"));
+            }
         }
         merge_funcs::run_sized(module, policy.size_level());
         cold_args::run(module);

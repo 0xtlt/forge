@@ -89,6 +89,8 @@ pub struct LowerCtx {
     /// loop); empty when the function has no loop.
     pub(crate) loop_of: Vec<u32>,
     pub(crate) loop_parent: Vec<u32>,
+    /// Per-loop PGO execution count of the loop header (`empty` without PGO).
+    pub(crate) loop_pgo: Vec<u64>,
     pub(crate) loop_has_call: Vec<bool>,
     /// Constants created by the lowering itself inside loops: (preheader
     /// block, bits, vreg), materialized before the preheader's terminator.
@@ -117,6 +119,10 @@ pub struct LowerCtx {
     /// Per machine block id: the block is rarely executed (a cold IR
     /// block, an edge out of one or into one). Missing entries: false.
     pub cold_ids: Vec<bool>,
+    /// Function PGO entry count (`None` without PGO).
+    pub pgo_entry_count: Option<u64>,
+    /// Per-main-mblock PGO execution count (parallel to `order`; empty without PGO).
+    pub pgo_ids: Vec<u64>,
     reachable: Vec<bool>,
     pub(crate) order: Vec<Block>,
     // output
@@ -339,6 +345,7 @@ impl<'a> Lower<'a> {
         c.block_hoist.resize(nb, NONE);
         c.loop_of.clear();
         c.loop_parent.clear();
+        c.loop_pgo.clear();
         c.loop_has_call.clear();
         c.late_consts.clear();
         for h in &mut c.hoisted {
@@ -364,6 +371,8 @@ impl<'a> Lower<'a> {
         c.zf_block = u32::MAX;
         c.zf_shared.clear();
         c.cold_ids.clear();
+        c.pgo_entry_count = f.pgo_entry_count;
+        c.pgo_ids.clear();
         c.outgoing_size = 0;
         c.has_calls = false;
         c.uses_incoming_stack = false;
@@ -411,6 +420,9 @@ impl<'a> Lower<'a> {
             c.mblock_of[b.index()] = i as u32;
         }
         c.cold_ids.extend(c.order.iter().map(|&b| f.blocks[b.index()].cold && b != entry));
+        if !f.pgo_block_counts.is_empty() {
+            c.pgo_ids.extend(c.order.iter().map(|&b| f.pgo_block_counts.get(b.index()).copied().unwrap_or(0)));
+        }
         c.num_mblock_ids = c.order.len() as u32;
 
         // Uses, colors, aliases, edges (also collecting cheap presence flags
@@ -794,6 +806,9 @@ impl<'a> Lower<'a> {
         }
         self.c.loop_of.extend(li.block_loop.iter().map(|l| l.unwrap_or(NONE)));
         self.c.loop_parent.extend(li.loops.iter().map(|l| l.parent.unwrap_or(NONE)));
+        if !f.pgo_block_counts.is_empty() {
+            self.c.loop_pgo.extend(li.loops.iter().map(|l| f.pgo_block_counts.get(l.header.index()).copied().unwrap_or(0)));
+        }
         // Loops containing a call: a constant hoisted above one lives across
         // the call (callee-saved register or rematerialized in the loop).
         let mut has_call = std::mem::take(&mut self.c.hoist_has_call);

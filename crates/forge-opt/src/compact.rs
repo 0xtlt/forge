@@ -32,6 +32,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
 }
 
 pub fn compact(f: &mut Function) {
+    crate::pgo::repair_block_counts(f);
     let ninsts = f.num_live_insts();
     if ninsts != f.insts.len() || !is_canonical(f) {
         rebuild(f, ninsts);
@@ -45,6 +46,7 @@ fn is_canonical(f: &Function) -> bool {
     if f.layout.len() != f.blocks.len()
         || f.insts.len() != f.results.len()
         || (!f.locs.is_empty() && f.locs.len() != f.insts.len())
+        || (!f.pgo_block_counts.is_empty() && f.pgo_block_counts.len() != f.blocks.len())
     {
         return false;
     }
@@ -156,6 +158,9 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
     g.pre_opt = f.pre_opt;
     g.aarch64_fp16 = f.aarch64_fp16;
     g.stack_protector = f.stack_protector;
+    g.pgo_entry_count = f.pgo_entry_count;
+    let has_pgo_counts = !f.pgo_block_counts.is_empty();
+    let mut new_pgo_counts = if has_pgo_counts { Vec::with_capacity(f.layout.len()) } else { Vec::new() };
     let nb = f.blocks.len();
     // The new function's tables are filled to known sizes: allocate once.
     let mut layout = std::mem::take(&mut f.layout);
@@ -181,9 +186,13 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
     // Assign every value before remapping uses, including forward references.
     // Keep the old instruction IDs in the live blocks until that second pass.
     for b in &mut layout {
+        let old_idx = b.index();
         let new_block = Block::new(blocks.len());
-        bmap[b.index()] = new_block;
-        let mut block = std::mem::take(&mut f.blocks[b.index()]);
+        bmap[old_idx] = new_block;
+        if has_pgo_counts {
+            new_pgo_counts.push(f.pgo_block_counts.get(old_idx).copied().unwrap_or(0));
+        }
+        let mut block = std::mem::take(&mut f.blocks[old_idx]);
         *b = new_block;
         for (idx, p) in block.params.iter_mut().enumerate() {
             let param = g.make_value(f.value_type(*p), ValueDef::Param(new_block, idx as u16));
@@ -283,6 +292,7 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
         let _ = COMPACT_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
     }
     g.blocks = blocks;
+    g.pgo_block_counts = new_pgo_counts;
     *f = g;
 }
 

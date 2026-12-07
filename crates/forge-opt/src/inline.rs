@@ -334,6 +334,117 @@ struct ModInfo {
     few_gate: bool,
     /// [`InlinePolicy::size_level`] at O2 (0 otherwise).
     size: u8,
+    /// Module-wide PGO hotness cutoffs (`u64::MAX` when no PGO profile is active).
+    pgo_hot_cutoff: u64,
+    pgo_very_hot_cutoff: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PgoSite {
+    Unknown,
+    Cold,
+    Warm,
+    Hot,
+    VeryHot,
+}
+
+impl PgoSite {
+    #[inline]
+    fn is_hot(self) -> bool {
+        matches!(self, PgoSite::Hot | PgoSite::VeryHot)
+    }
+}
+
+fn pgo_xcrate_hot() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("FORGE_PGO_XCRATE_HOT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(60)
+    })
+}
+
+fn pgo_xcrate_very_hot() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("FORGE_PGO_XCRATE_VERY_HOT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(100)
+    })
+}
+
+fn pgo_hot_cap() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("FORGE_PGO_HOT_CAP")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(180)
+    })
+}
+
+/// Computes module-wide `(hot_cutoff, very_hot_cutoff)` from non-zero PGO block
+/// counts across executed functions (cumulative 95% and 80% of dynamic counts).
+fn compute_pgo_cutoffs(m: &Module) -> (u64, u64) {
+    let mut counts: Vec<u64> = Vec::new();
+    for f in m.bodies.iter().flatten() {
+        if f.pgo_entry_count.is_some_and(|c| c > 0) && !f.pgo_block_counts.is_empty() {
+            for &c in &f.pgo_block_counts {
+                if c > 0 && c != crate::pgo::PGO_COUNT_UNKNOWN {
+                    counts.push(c);
+                }
+            }
+        }
+    }
+    if counts.is_empty() {
+        return (u64::MAX, u64::MAX);
+    }
+    counts.sort_unstable_by(|a, b| b.cmp(a));
+    let max_cnt = counts[0];
+    let total: u128 = counts.iter().map(|&c| u128::from(c)).sum();
+    let target_vh = (total * 80).div_ceil(100);
+    let target_h = (total * 95).div_ceil(100);
+    let mut cum = 0u128;
+    let mut very_hot = max_cnt;
+    let mut hot = max_cnt;
+    let mut got_vh = false;
+    for &c in &counts {
+        cum += u128::from(c);
+        if !got_vh && cum >= target_vh {
+            very_hot = c;
+            got_vh = true;
+        }
+        if cum >= target_h {
+            hot = c;
+            break;
+        }
+    }
+    let min_hot = if max_cnt >= 100 { 16 } else { 1 };
+    let hot = hot.max(min_hot);
+    let very_hot = very_hot.max(hot);
+    (hot, very_hot)
+}
+
+#[inline]
+fn classify_pgo_site(f: &Function, b: Block, info: &ModInfo) -> PgoSite {
+    if f.pgo_entry_count == Some(0) {
+        return PgoSite::Cold;
+    }
+    if f.pgo_entry_count.is_none() || f.pgo_block_counts.is_empty() {
+        return PgoSite::Unknown;
+    }
+    let c = f.pgo_block_counts.get(b.index()).copied().unwrap_or(0);
+    if c == 0 {
+        PgoSite::Cold
+    } else if c >= info.pgo_very_hot_cutoff {
+        PgoSite::VeryHot
+    } else if c >= info.pgo_hot_cutoff {
+        PgoSite::Hot
+    } else {
+        PgoSite::Warm
+    }
 }
 
 impl ModInfo {
@@ -1073,7 +1184,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let few_limit = level >= OptLevel::O3 && crate::options().few_sites_limit;
     let few_gate = few_limit && crate::options().inline_threshold.is_none();
     let size = if level == OptLevel::O2 { policy.size_level() } else { 0 };
-    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called, loop_called, share_callees, footprint, benefit, few_limit, few_gate, size };
+    let (pgo_hot_cutoff, pgo_very_hot_cutoff) = compute_pgo_cutoffs(m);
+    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called, loop_called, share_callees, footprint, benefit, few_limit, few_gate, size, pgo_hot_cutoff, pgo_very_hot_cutoff };
 
     // Dependencies: callees in other SCCs.
     let mut deps = vec![0u32; nf];
@@ -1563,7 +1675,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             run_passes(TINY_CLEANUP, f, &cx);
             clean = 0;
         }
-        let key = cache.as_ref().and_then(|c| c.key(f, decls));
+        let use_cache = f.pgo_entry_count.is_none();
+        let key = if use_cache { cache.as_ref().and_then(|c| c.key(f, decls)) } else { None };
         if let (Some(c), Some(k)) = (&cache, key)
             && let Some(saved) = c.restore(fid, k) {
             *f = saved;
@@ -1696,7 +1809,8 @@ fn tiny_callees(m: &Module) -> Vec<Option<Function>> {
 /// Inlines every call of a [`tiny_callees`] body in `f`. Returns whether
 /// `f` changed.
 fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Option<Function>]) -> bool {
-    inline_calls_of(f, decls, TINY_DEPTH, false, false, None, &|g, _| if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()) } else { None })
+    let skip_cold = crate::pgo::has_hot_pgo(f);
+    inline_calls_of(f, decls, TINY_DEPTH, skip_cold, false, None, &|g, _| if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()) } else { None })
 }
 
 /// Largest callee [`inline_late_calls`] takes. These calls are found after
@@ -1899,7 +2013,11 @@ fn inline_calls_of<'a>(
         if max_caller_size.is_some_and(|limit| caller_size >= limit) {
             break;
         }
-        if skip_cold && is_cold_block(f, b, decls) {
+        if skip_cold
+            && (is_cold_block(f, b, decls)
+                || f.pgo_entry_count == Some(0)
+                || (crate::pgo::has_hot_pgo(f) && f.pgo_block_counts.get(b.index()).copied().unwrap_or(0) == 0))
+        {
             continue;
         }
         let looped = in_loop.get(b.index()).copied().unwrap_or(false);
@@ -1958,6 +2076,9 @@ fn inline_calls_of<'a>(
 fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Option<&forge_ir::body_cache::FunctionCache>) -> u64 {
     let (early, _) = crate::pipeline_indices_sized(cx.level, size, cx.decls.ptr_32);
     let run = |f: &mut Function| crate::run_pass_indices_with_clean(early.iter().copied(), f, cx, 0);
+    if body.pgo_entry_count.is_some() {
+        return run(body);
+    }
     let Some((cache, key)) = cache.and_then(|c| c.key(body, cx.decls).map(|key| (c, key))) else {
         return run(body);
     };
@@ -2417,10 +2538,14 @@ fn should_inline(
     consts: &[(usize, u128)],
     pruned_only: bool,
     dropped: bool,
+    pgo_site: PgoSite,
 ) -> Option<(usize, bool)> {
     let d = decls.func(callee);
     if d.inline == InlineHint::Always && !pruned_only {
         return Some((cd.cost, false));
+    }
+    if pgo_site == PgoSite::Cold {
+        return None;
     }
     let single_site = d.linkage == Linkage::Local
         && info.call_sites[callee.index()] == 1
@@ -2428,7 +2553,7 @@ fn should_inline(
     if cold_site || d.cold || d.noreturn || (decls.ptr_32 && level >= OptLevel::O3 && cd.cold_return && !single_site && (cd.has_loop || cd.cost > SIZE_THRESHOLD)) {
         return None;
     }
-    let in_loop_caller = loop_depth > 0 || info.loop_called.contains(caller.index());
+    let in_loop_caller = loop_depth > 0 || info.loop_called.contains(caller.index()) || pgo_site.is_hot();
     let rec_caller = info.family_size[info.family[caller.index()] as usize] > 1 || info.rec_called.contains(caller.index());
     let hot_caller = in_loop_caller || rec_caller;
     // Tighten few-site copying outside loops when the few-site and benefit
@@ -2504,6 +2629,20 @@ fn should_inline(
         threshold = threshold.min(GLUE_THRESHOLD);
     }
     threshold += 4 * nconst_args;
+    if level >= OptLevel::O2 && info.size == 0 && crate::options().inline_threshold.is_none() {
+        let cap = pgo_hot_cap();
+        match pgo_site {
+            PgoSite::Hot => {
+                let boosted = (threshold.saturating_mul(3) / 2).max(160);
+                threshold = threshold.max(boosted.min(cap));
+            }
+            PgoSite::VeryHot => {
+                let boosted = threshold.saturating_mul(2).max(220);
+                threshold = threshold.max(boosted.min(cap));
+            }
+            _ => {}
+        }
+    }
     if dropped && info.size == 0 {
         threshold = threshold.max(DROPPED_RESULT_THRESHOLD);
     }
@@ -3263,11 +3402,13 @@ fn inline_into(
     let xlimit = xoverride.unwrap_or(XCRATE_THRESHOLD);
     let xcrate = |g: FuncId| pre && xlimit > 0 && decls.from_another_module(fid, g);
     let judged = |g: FuncId| pre && !(decls.func(g).linkage == Linkage::Local && info.call_sites[g.index()] == 1 && !info.addr_taken.contains(g.index())) && !xcrate(g);
+    let has_pgo_hot_site = crate::pgo::has_hot_pgo(f)
+        && f.layout.iter().any(|&b| classify_pgo_site(f, b, info).is_hot());
     let any = direct_callees(f).any(|g| {
         info.scc[g.index()] != info.scc[fid.index()]
             && !info.head.contains(g.index())
             && done.get(g.index()).is_some_and(|d| d.get().is_some())
-            && !judged(g)
+            && (!judged(g) || has_pgo_hot_site)
     });
     if !any {
         return None;
@@ -3340,7 +3481,18 @@ fn inline_into(
     // Visit hotter blocks before rare/conditional switch arms so caller growth
     // and `REPEAT_MAX` budgets go to hot sites first. Within each tier, keep
     // layout order.
-    let mut work: Vec<Block> = if !rare.is_empty() || !loop_rare.is_empty() || loop_cond.iter().any(|&c| c) || (level == OptLevel::O1 && depth.iter().any(|&d| d > 0)) {
+    let mut work: Vec<Block> = if crate::pgo::has_hot_pgo(f) {
+        // Visit hottest PGO blocks first (popped from back of `work`) so caller
+        // growth and repeat budgets go to genuinely hot call sites first.
+        let mut ordered: Vec<(u64, usize, Block)> = f
+            .layout
+            .iter()
+            .enumerate()
+            .map(|(idx, &b)| (f.pgo_block_counts.get(b.index()).copied().unwrap_or(0), idx, b))
+            .collect();
+        ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        ordered.into_iter().map(|(_, _, b)| b).collect()
+    } else if !rare.is_empty() || !loop_rare.is_empty() || loop_cond.iter().any(|&c| c) || (level == OptLevel::O1 && depth.iter().any(|&d| d > 0)) {
         // Explicit cases of a wide switch with a non-cold default are visited
         // after its default region (e.g. `match c { '*' => ..., _ => push(c) }`).
         let mut switch_case = vec![false; f.blocks.len()];
@@ -3495,6 +3647,8 @@ fn inline_into(
         if !live[b.index()] {
             continue;
         }
+        let pgo_site = classify_pgo_site(f, b, info);
+        let pgo_hot = pgo_site.is_hot();
         let cold_block = is_cold_block_with(f, b, decls, &is_cold_callee);
         let only = dropped_only.contains(&b);
         let block_ponly = pruned_only.contains(&b);
@@ -3504,7 +3658,7 @@ fn inline_into(
         let mut footprint_charge = 0usize;
         for (pos, &i) in f.block_insts(b).iter().enumerate() {
             if let InstData::Call { callee, args } = *f.inst(i) {
-                if judged(callee) {
+                if judged(callee) && !pgo_hot {
                     continue;
                 }
                 let reopen = block_ponly && reopened.iter().any(|&(g, n)| g == callee && n > 0);
@@ -3532,10 +3686,10 @@ fn inline_into(
                             && !info.addr_taken.contains(callee.index())
                             && !candidate.has_loop)
                         && (candidate.has_loop || candidate.cost > SIZE_THRESHOLD));
-                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, candidate, level, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false) };
+                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, candidate, level, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false, pgo_site) };
                 // The partial plan in `choice` is the callee's `cold_tail`.
                 let mut cold_tail = false;
-                if choice.is_none() && !only && !ponly && lvl_depth == 0 && nonhot_few && !cold && !pad
+                if choice.is_none() && pgo_site != PgoSite::Cold && !only && !ponly && lvl_depth == 0 && nonhot_few && !cold && !pad
                     && !d.cold && !d.noreturn
                     && candidate.partial.is_none()
                     && (!xcrate(callee) || candidate.cost <= COLD_TAIL_MAX)
@@ -3545,7 +3699,7 @@ fn inline_into(
                     cold_tail = true;
                 }
                 let rtier = rare.get(b.index()).copied().unwrap_or(0);
-                let is_rare = rtier >= 2 || (rtier >= 1 && nonhot_few);
+                let is_rare = !pgo_hot && (rtier >= 2 || (rtier >= 1 && nonhot_few));
                 if level >= OptLevel::O3 && lvl_depth == 0 && is_rare {
                     let d = decls.func(callee);
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
@@ -3589,6 +3743,7 @@ fn inline_into(
                 let lrtier = loop_rare.get(b.index()).copied().unwrap_or(0);
                 if level >= OptLevel::O2
                     && lvl_depth > 0
+                    && !pgo_hot
                     && !cold
                     && !pad
                     && !ponly
@@ -3643,7 +3798,7 @@ fn inline_into(
                     }
                 }
                 // A large caller, outside its loops (see `BIG_CALLER`).
-                if level >= OptLevel::O3 && lvl_depth == 0 && size > BIG_CALLER && choice.is_some_and(|(cost, _)| cost > BIG_CALLER_THRESHOLD) {
+                if level >= OptLevel::O3 && lvl_depth == 0 && !pgo_hot && size > BIG_CALLER && choice.is_some_and(|(cost, _)| cost > BIG_CALLER_THRESHOLD) {
                     let d = decls.func(callee);
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
                     let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig));
@@ -3673,7 +3828,7 @@ fn inline_into(
                 // The full copy a footprint-charged site would take, and
                 // what survives of it once asked (see `FOOTPRINT_MIN`).
                 let mut charged: Option<(usize, Option<usize>)> = None;
-                if level >= OptLevel::O3 && lvl_depth == 0 && choice.is_some_and(|(cost, partial)| !partial && cost > REPEAT_COST) {
+                if level >= OptLevel::O3 && lvl_depth == 0 && !pgo_hot && choice.is_some_and(|(cost, partial)| !partial && cost > REPEAT_COST) {
                     let d = decls.func(callee);
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
                     shared_copy = !single && d.inline != InlineHint::Always;
@@ -3734,7 +3889,11 @@ fn inline_into(
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
                     if !single {
                         let dn = done[callee.index()].get().unwrap();
-                        let xlimit = if xoverride.is_none() && lvl_depth != 0 && loop_key_predicate(f, args, &dn.body, &depth, lvl_depth, &mut key_home) {
+                        let xlimit = if xoverride.is_none() && pgo_site == PgoSite::VeryHot {
+                            pgo_xcrate_very_hot()
+                        } else if xoverride.is_none() && pgo_site == PgoSite::Hot {
+                            pgo_xcrate_hot()
+                        } else if xoverride.is_none() && lvl_depth != 0 && loop_key_predicate(f, args, &dn.body, &depth, lvl_depth, &mut key_home) {
                             O2_THRESHOLD + O2_THRESHOLD / 2
                         } else {
                             xlimit
@@ -3766,6 +3925,7 @@ fn inline_into(
                 }
                 // A callee with many call sites (see `MANY_SITES`).
                 if lvl_depth == 0
+                    && !pgo_hot
                     && info.call_sites[callee.index()] >= MANY_SITES
                     && decls.func(callee).inline != InlineHint::Always
                 {
@@ -3794,7 +3954,7 @@ fn inline_into(
                 // Outside loops: drop glue that frees nothing the caller
                 // allocated, and shared callees in rare blocks (see
                 // `COLD_GLUE_THRESHOLD` and `RARE_SHARED_THRESHOLD`).
-                if level >= OptLevel::O2 && lvl_depth == 0 && choice.is_some()
+                if level >= OptLevel::O2 && lvl_depth == 0 && !pgo_hot && choice.is_some()
                     && let Some(dn) = done.get(callee.index()).and_then(|d| d.get())
                 {
                     let d = decls.func(callee);
@@ -3887,6 +4047,7 @@ fn inline_into(
                 if level >= OptLevel::O3
                     && info.few_limit
                     && lvl_depth == 0
+                    && !pgo_hot
                     && !cold
                     && !pad
                     && !ponly
@@ -3941,6 +4102,7 @@ fn inline_into(
                 // A mid-size few-site copy needs a benefit (see `FEW_BENEFIT_COST`).
                 if info.few_gate
                     && !gated
+                    && !pgo_hot
                     && !cold
                     && !pad
                     && !ponly
@@ -4000,11 +4162,11 @@ fn inline_into(
                 // (A call that `SHARED_THRESHOLD` or a benefit gate cut down to
                 // its fast side still takes the whole body of a result that is
                 // dropped at once.)
-                if (choice.is_none() || capped || gated) && choice.is_none_or(|(_, partial)| partial) && !ponly && level >= OptLevel::O2 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
+                if (choice.is_none() || capped || gated) && choice.is_none_or(|(_, partial)| partial) && pgo_site != PgoSite::Cold && !ponly && level >= OptLevel::O2 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
                     let di = dinfo.get_or_insert_with(|| drop_info(f, decls));
                     let hit = dropped_at_once(f, decls, di, b, pos, i);
                     if hit {
-                        let whole = should_inline(fid, callee, decls, info, candidate, level, orig_size, cold, lvl_depth, nconst, &consts, false, true).filter(|&(_, partial)| !partial);
+                        let whole = should_inline(fid, callee, decls, info, candidate, level, orig_size, cold, lvl_depth, nconst, &consts, false, true, pgo_site).filter(|&(_, partial)| !partial);
                         dropped = whole.is_some();
                         if dropped {
                             choice = whole;
@@ -4018,7 +4180,8 @@ fn inline_into(
                         REPEAT_COST
                     };
                     let counted = cost > rep_cost && !dropped && decls.func(callee).inline != InlineHint::Always;
-                    if counted && repeats.get(&callee).copied().unwrap_or(0) >= REPEAT_MAX {
+                    let rep_limit = if pgo_site == PgoSite::VeryHot { REPEAT_MAX + 2 } else { REPEAT_MAX };
+                    if counted && repeats.get(&callee).copied().unwrap_or(0) >= rep_limit {
                         choice = None;
                         if !capped_out.contains(&callee) {
                             capped_out.push(callee);
@@ -4300,6 +4463,56 @@ fn inline_call_ex(
             bmap[x] = sb;
         }
         blocks.push(sb);
+    }
+    // Propagate & scale caller/callee PGO block counts into `cont` and all cloned blocks.
+    if !f.pgo_block_counts.is_empty() {
+        let site_cnt = f.pgo_block_counts.get(b.index()).copied().unwrap_or(0);
+        if f.pgo_block_counts.len() < f.blocks.len() {
+            f.pgo_block_counts.resize(f.blocks.len(), 0);
+        }
+        f.pgo_block_counts[cont.index()] = site_cnt;
+        let callee_has_pgo = !callee.pgo_block_counts.is_empty()
+            && callee.pgo_entry_count.is_some_and(|e| e > 0);
+        let ce = callee.pgo_entry_count.unwrap_or(0);
+        for &cb in &callee.layout {
+            if skip(cb) {
+                continue;
+            }
+            let nb = bmap[cb.index()];
+            let scaled = if site_cnt == 0 {
+                0
+            } else if callee_has_pgo {
+                let cbc = callee.pgo_block_counts.get(cb.index()).copied().unwrap_or(0);
+                if cbc == 0 {
+                    0
+                } else {
+                    ((u128::from(cbc) * u128::from(site_cnt)) / u128::from(ce))
+                        .clamp(1, u128::from(crate::pgo::PGO_COUNT_MAX)) as u64
+                }
+            } else if f.blocks[nb.index()].cold {
+                0
+            } else {
+                site_cnt
+            };
+            f.pgo_block_counts[nb.index()] = scaled;
+        }
+        if let Some((p, _)) = partial {
+            let sb = bmap[p.slow.index()];
+            let slow_cnt = if site_cnt == 0 || f.blocks[sb.index()].cold {
+                0
+            } else if callee_has_pgo {
+                let cbc = callee.pgo_block_counts.get(p.slow.index()).copied().unwrap_or(0);
+                if cbc == 0 {
+                    0
+                } else {
+                    ((u128::from(cbc) * u128::from(site_cnt)) / u128::from(ce))
+                        .clamp(1, u128::from(crate::pgo::PGO_COUNT_MAX)) as u64
+                }
+            } else {
+                0
+            };
+            f.pgo_block_counts[sb.index()] = slow_cnt;
+        }
     }
     let centry = callee.layout[0];
     for ((&p, &a), param) in callee.block_params(centry).iter().zip(&args).zip(&callee.sig.params) {

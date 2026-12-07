@@ -228,6 +228,47 @@ pub fn compile_module_hooked(
     if opts.verify {
         ir::verify::verify_module(&module).map_err(|e| Error(e.to_string()))?;
     }
+    let pgo_target = match isa.triple().format {
+        codegen::BinaryFormat::MachO => Some(forge_opt::pgo::PgoTarget::MachO),
+        codegen::BinaryFormat::Elf => Some(forge_opt::pgo::PgoTarget::Elf),
+        codegen::BinaryFormat::Coff => Some(forge_opt::pgo::PgoTarget::Coff),
+        codegen::BinaryFormat::Wasm => None,
+    };
+    let pre_opt_pgo = after_inline.is_none() && !matches!(opts.pgo, PgoMode::Off);
+    let mut pgo_apply_stats = None;
+    if pre_opt_pgo {
+        if module.decls.whole_program
+            && opts.opt_level != OptLevel::O0
+            && std::env::var_os("FORGE_OPT_DEAD_FUNCTIONS").is_none()
+        {
+            forge_opt::inline::remove_dead_functions(&mut module);
+        }
+        if module.decls.unwind {
+            for body in module.bodies.iter_mut().flatten() {
+                ir::unwind::split_unwind_edges(body);
+            }
+        }
+        match &opts.pgo {
+            PgoMode::Off => {}
+            PgoMode::Gen { output_path, atomic } => {
+                if let Some(target) = pgo_target {
+                    let pgo_stats = forge_opt::pgo::instrument_module(&mut module, target, output_path, *atomic);
+                    if opts.verify {
+                        ir::verify::verify_module(&module).map_err(|e| Error(format!("after PGO instrumentation: {e}")))?;
+                    }
+                    if time {
+                        eprintln!(
+                            "[forge] pgo-gen: instrumented {} fns ({} counters) -> {output_path}",
+                            pgo_stats.instrumented_funcs, pgo_stats.total_counters
+                        );
+                    }
+                }
+            }
+            PgoMode::Use(profile) => {
+                pgo_apply_stats = Some(forge_opt::pgo::apply_profile(&mut module, profile));
+            }
+        }
+    }
     let started = phase_start();
     forge_opt::optimize_module_hooked_for_target(&mut module, opts.opt_level, after_inline, &opts.triple, opts.inline_policy);
     add_phase_time(&OPT_NANOS, started);
@@ -257,13 +298,9 @@ pub fn compile_module_hooked(
     let pgo_layout = match &opts.pgo {
         PgoMode::Off => None,
         PgoMode::Gen { output_path, atomic } => {
-            let pgo_target = match isa.triple().format {
-                codegen::BinaryFormat::MachO => Some(forge_opt::pgo::PgoTarget::MachO),
-                codegen::BinaryFormat::Elf => Some(forge_opt::pgo::PgoTarget::Elf),
-                codegen::BinaryFormat::Coff => Some(forge_opt::pgo::PgoTarget::Coff),
-                codegen::BinaryFormat::Wasm => None,
-            };
-            if let Some(target) = pgo_target {
+            if !pre_opt_pgo
+                && let Some(target) = pgo_target
+            {
                 let pgo_stats = forge_opt::pgo::instrument_module(&mut module, target, output_path, *atomic);
                 if opts.verify {
                     ir::verify::verify_module(&module).map_err(|e| Error(format!("after PGO instrumentation: {e}")))?;
@@ -278,7 +315,28 @@ pub fn compile_module_hooked(
             None
         }
         PgoMode::Use(profile) => {
-            let (pgo_stats, layout) = forge_opt::pgo::apply_and_order(&mut module, profile);
+            let pgo_stats = if let Some(stats) = pgo_apply_stats {
+                stats
+            } else {
+                let stats = forge_opt::pgo::apply_profile(&mut module, profile);
+                if opts.opt_level >= OptLevel::O2 {
+                    let decls = &module.decls;
+                    for body in module.bodies.iter_mut().flatten() {
+                        if forge_opt::pgo::has_hot_pgo(body) {
+                            let peeled = forge_opt::pgo::peel_hot_switches_func(body);
+                            forge_opt::layout::layout(body, Some(decls));
+                            if peeled {
+                                forge_opt::compact::compact(body);
+                            }
+                        }
+                    }
+                    if !module.decls.ptr_32 {
+                        forge_opt::pgo_split::run(&mut module);
+                    }
+                }
+                stats
+            };
+            let layout = forge_opt::pgo::compute_c3_layout(&module);
             if time {
                 eprintln!(
                     "[forge] pgo: matched {}/{} fns ({} hot, {} cold, {} mismatched)",
@@ -523,9 +581,13 @@ fn compile_functions_with_layout(
     let mut stats = CompileStats { functions: work.len(), ir_insts: total, threads_used: nthreads, ..Default::default() };
     let decls = &module.decls;
     let mut out: Vec<Option<Result<CompiledFunction, CodegenError>>> = (0..work.len()).map(|_| None).collect();
-    let cache = isa.cache_features().and_then(|features| {
-        ir::body_cache::FunctionCache::open(module, "codegen", || (isa.name(), &isa.triple().text, features))
-    });
+    let cache = if layout.is_some() {
+        None
+    } else {
+        isa.cache_features().and_then(|features| {
+            ir::body_cache::FunctionCache::open(module, "codegen", || (isa.name(), &isa.triple().text, features))
+        })
+    };
     let compile = |k: usize, ctx: &mut codegen::CodegenContext| {
         let (id, f) = work[k];
         let key = cache.as_ref().and_then(|c| c.key(f, decls));
@@ -688,6 +750,99 @@ block0:
                 _ => None,
             }).collect();
             assert_eq!(calls, expected);
+        }
+    }
+
+    #[test]
+    fn pgo_b3_b4_emits_valid_macho_and_elf_objects_with_cold_split_sections() {
+        use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+
+        let ir = r#"
+decl @ext_work(i64) -> i64 import
+func @hot_entry(i64, i8) -> i64 export {
+block0(x: i64, cold_flag: i8):
+  brif cold_flag, block1, block2
+block1:
+  k1 = iconst.i64 3
+  a1 = iadd x, k1
+  a2 = imul a1, k1
+  a3 = bxor a2, x
+  a4 = iadd a3, a1
+  a5 = imul a4, k1
+  a6 = isub a5, x
+  a7 = iadd a6, a3
+  a8 = bxor a7, a5
+  a9 = iadd a8, k1
+  a10 = imul a9, a2
+  a11 = iadd a10, a4
+  return a11
+block2:
+  r = call @ext_work(x)
+  return r
+}
+"#;
+        let base_mod = ir::parse::parse_module(ir).unwrap();
+        let f = base_mod.defined_funcs().next().unwrap().1;
+        let hash = ir::pgo::cfg_hash(f);
+        let mst = forge_opt::pgo::CfgMst::build(f);
+        // Synthesize MST counters matching 1000 executions of block0 -> block2, 0 of block1.
+        let mut counters = vec![0u64; mst.num_counters as usize];
+        for e in &mst.edges {
+            if let Some(ci) = e.counter_idx {
+                if e.src == mst.v_root && e.dst == 0 {
+                    counters[ci as usize] = 1000;
+                } else if e.src == 0 && mst.rpo[e.dst] == f.layout[2] {
+                    counters[ci as usize] = 1000;
+                } else if e.dst == mst.v_root && mst.rpo[e.src] == f.layout[2] {
+                    counters[ci as usize] = 1000;
+                }
+            }
+        }
+        let profile = std::sync::Arc::new(ir::pgo::PgoProfile::from_entries(vec![ir::pgo::FuncProfile {
+            name: "hot_entry".into(),
+            cfg_hash: hash,
+            num_blocks: mst.rpo.len() as u32,
+            num_counters: mst.num_counters,
+            counters,
+        }]));
+
+        for triple in ["arm64-apple-macosx11.0.0", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            let opts = CompileOptions {
+                triple: triple.to_string(),
+                opt_level: OptLevel::O3,
+                verify: true,
+                threads: 1,
+                pgo: PgoMode::Use(profile.clone()),
+                ..Default::default()
+            };
+            let bytes = compile_module(base_mod.clone(), &opts)
+                .unwrap_or_else(|e| panic!("PGO compile failed for {triple}: {e}"));
+            let obj = object::File::parse(&*bytes).unwrap();
+            let mut found_hot = false;
+            let mut found_cold_split = false;
+            for sym in obj.symbols() {
+                let Ok(name) = sym.name() else { continue };
+                let Some(sec_idx) = sym.section_index() else { continue };
+                let sec_name = obj.section_by_index(sec_idx).unwrap().name().unwrap();
+                if name == "hot_entry" || name == "_hot_entry" {
+                    found_hot = true;
+                    if triple.contains("apple") {
+                        assert_eq!(sec_name, "__text");
+                    } else {
+                        assert!(sec_name.starts_with(".text") && !sec_name.starts_with(".text.unlikely"));
+                    }
+                }
+                if name.contains("hot_entry.cold.") {
+                    found_cold_split = true;
+                    if triple.contains("apple") {
+                        assert_eq!(sec_name, "__text_cold", "{triple}: {name} in {sec_name}");
+                    } else {
+                        assert!(sec_name.starts_with(".text.unlikely."), "{triple}: {name} in {sec_name}");
+                    }
+                }
+            }
+            assert!(found_hot, "{triple}: missing hot_entry");
+            assert!(found_cold_split, "{triple}: expected outlined hot_entry.cold.* in cold section");
         }
     }
 }

@@ -151,6 +151,8 @@ impl Legalizer<'_> {
             self.new.create_block();
         }
         self.new.layout = old.layout.clone();
+        self.new.pgo_entry_count = old.pgo_entry_count;
+        self.new.pgo_block_counts = old.pgo_block_counts.clone();
         // The preferred emission order too: without it the backend emits
         // the blocks in `layout` order with every edge block inline (blocks
         // added below are not in it; they are emitted last, where `layout`

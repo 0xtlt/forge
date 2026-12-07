@@ -2839,9 +2839,19 @@ fn block_in_loop(lc: &LowerCtx, ir_block: u32, target_loop: u32) -> bool {
 /// `Jt8`, `Jt16`, literal-pool `ldr`, and value-pool `adr` remains strictly
 /// within range. Returns `(max_align, added_nops)`.
 fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
-    if lc.loop_parent.is_empty() || ec.code.len() % 4 != 0 {
+    if lc.loop_parent.is_empty() || ec.code.len() % 4 != 0 || lc.pgo_entry_count == Some(0) {
         return (0, 0);
     }
+    let pgo_hot_loop = |loop_id: u32| -> bool {
+        let Some(entry_cnt) = lc.pgo_entry_count else {
+            return true;
+        };
+        if lc.loop_pgo.is_empty() {
+            return entry_cnt > 0;
+        }
+        let hdr_cnt = lc.loop_pgo.get(loop_id as usize).copied().unwrap_or(0);
+        hdr_cnt >= 16 || (hdr_cnt >= 4 && hdr_cnt >= entry_cnt.saturating_mul(2))
+    };
     let code_len = ec.code.len() as u32;
     let mut has_child = vec![false; lc.loop_parent.len()];
     for &p in &lc.loop_parent {
@@ -2932,7 +2942,9 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
             _ => None,
         };
         if let Some((cand, loop_id)) = matched {
-            raw_headers.push((cand, fx.at + 4, loop_id));
+            if pgo_hot_loop(loop_id) {
+                raw_headers.push((cand, fx.at + 4, loop_id));
+            }
         }
     }
     if raw_headers.is_empty() {
@@ -3548,9 +3560,26 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
     let infos = std::mem::take(&mut lc.call_infos);
     let mut succs = smallvec::SmallVec::<[u32; 4]>::new();
     ra.block_cold.reserve(lc.mblocks.len());
+    let has_pgo = !lc.pgo_ids.is_empty();
+    if has_pgo {
+        ra.block_pgo.reserve(lc.mblocks.len());
+    }
+    let mut last_main_pgo = 0u64;
     for mb in lc.mblocks.iter() {
         ra.begin_block();
-        ra.block_cold.push(lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false));
+        let is_cold = lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false);
+        ra.block_cold.push(is_cold);
+        if has_pgo {
+            let pgo = if is_cold {
+                0
+            } else if let Some(&cnt) = lc.pgo_ids.get(mb.id as usize) {
+                last_main_pgo = cnt;
+                cnt
+            } else {
+                last_main_pgo
+            };
+            ra.block_pgo.push(pgo);
+        }
         for &p in &lc.params_pool[mb.params.0 as usize..mb.params.1 as usize] {
             ra.add_param(p);
         }
@@ -8867,6 +8896,37 @@ mod loop_align_and_large_fn_tests {
         ec.pool_fix.push((0, 0));
         assert_eq!(align_loops(&lc, &mut ec, 0), (0, 0));
         assert_eq!(ec.label_off[0], 12);
+    }
+
+    #[test]
+    fn align_loops_pgo_gates_cold_loops_and_aligns_hot_loops() {
+        let run = |entry_cnt: Option<u64>, loop_cnt: u64| -> (u32, u32) {
+            let mut lc = LowerCtx::default();
+            lc.loop_parent = vec![NONE];
+            lc.loop_of = vec![0];
+            lc.loop_has_call = vec![false];
+            lc.pgo_entry_count = entry_cnt;
+            if entry_cnt.is_some() {
+                lc.loop_pgo = vec![loop_cnt];
+            }
+            let mut ec = EmitCtx::default();
+            ec.forward = vec![0];
+            ec.loop_header_of = vec![0];
+            ec.code = vec![0u8; 32];
+            ec.code[20..24].copy_from_slice(&enc_bcond(Cond::Ne, 0).to_le_bytes());
+            ec.label_off = vec![12];
+            ec.fixups = vec![Fixup { at: 20, label: 0, kind: FixKind::B19, src: NONE, src_block: 0 }];
+            align_loops(&lc, &mut ec, 0)
+        };
+        // Cold function -> skip alignment.
+        assert_eq!(run(Some(0), 0), (0, 0));
+        // Hot function, cold loop (count == 0) -> skip alignment.
+        assert_eq!(run(Some(100), 0), (0, 0));
+        // Hot function, rarely executed loop (count 1 <= entry 100) -> skip alignment.
+        assert_eq!(run(Some(100), 1), (0, 0));
+        // Hot function, genuinely hot loop -> align!
+        let (align, added) = run(Some(100), 1000);
+        assert!(align >= 16 && added > 0, "expected hot loop alignment, got ({align}, {added})");
     }
 
     #[test]

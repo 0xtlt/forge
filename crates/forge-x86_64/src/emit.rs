@@ -1033,9 +1033,19 @@ fn block_in_loop(lc: &LowerCtx, ir_block: u32, target_loop: u32) -> bool {
 /// actually applied (0, 16, or 32) so the function alignment preserves those
 /// offsets at runtime.
 fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)], min_off: u32) -> u32 {
-    if lc.loop_parent.is_empty() {
+    if lc.loop_parent.is_empty() || lc.pgo_entry_count == Some(0) {
         return 0;
     }
+    let pgo_hot_loop = |loop_id: u32| -> bool {
+        let Some(entry_cnt) = lc.pgo_entry_count else {
+            return true;
+        };
+        if lc.loop_pgo.is_empty() {
+            return entry_cnt > 0;
+        }
+        let hdr_cnt = lc.loop_pgo.get(loop_id as usize).copied().unwrap_or(0);
+        hdr_cnt >= 16 || (hdr_cnt >= 4 && hdr_cnt >= entry_cnt.saturating_mul(2))
+    };
     let mut headers: Vec<(u32, u32)> = Vec::new();
     for fx in &ec.fixups {
         if fx.jt_base != NONE || fx.label == NONE || fx.src_block == NONE {
@@ -1043,7 +1053,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         }
         let lbl = ec.forward[fx.label as usize];
         let loop_id = ec.loop_header_of[lbl as usize];
-        if loop_id == NONE || !block_in_loop(lc, fx.src_block, loop_id) {
+        if loop_id == NONE || !block_in_loop(lc, fx.src_block, loop_id) || !pgo_hot_loop(loop_id) {
             continue;
         }
         let target = ec.label_off[lbl as usize];
@@ -1971,9 +1981,26 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
     let infos = std::mem::take(&mut lc.call_infos);
     let mut succs = smallvec::SmallVec::<[u32; 4]>::new();
     ra.block_cold.reserve(lc.mblocks.len());
+    let has_pgo = !lc.pgo_block_counts.is_empty();
+    if has_pgo {
+        ra.block_pgo.reserve(lc.mblocks.len());
+    }
+    let mut last_main_pgo = 0u64;
     for mb in lc.mblocks.iter() {
         ra.begin_block();
         ra.block_cold.push(mb.cold);
+        if has_pgo {
+            let pgo = if mb.cold {
+                0
+            } else if mb.ir_block != NONE {
+                let cnt = lc.pgo_block_counts.get(mb.ir_block as usize).copied().unwrap_or(0);
+                last_main_pgo = cnt;
+                cnt
+            } else {
+                last_main_pgo
+            };
+            ra.block_pgo.push(pgo);
+        }
         for &p in &lc.params_pool[mb.params.0 as usize..mb.params.1 as usize] {
             ra.add_param(p);
         }
@@ -5427,6 +5454,38 @@ mod tests {
         assert!(align >= 16, "expected L_hdr to be aligned, got {align}");
         resolve(&mut ec).unwrap();
         assert_eq!(ec.label_off[1] % align, 0);
+    }
+
+    #[test]
+    fn align_loops_pgo_gates_cold_loops_and_aligns_hot_loops() {
+        let run = |entry_cnt: Option<u64>, loop_cnt: u64| -> u32 {
+            let mut lc = LowerCtx::default();
+            lc.loop_parent = vec![NONE];
+            lc.loop_of = vec![0];
+            lc.pgo_entry_count = entry_cnt;
+            if entry_cnt.is_some() {
+                lc.loop_pgo = vec![loop_cnt];
+            }
+            let mut ec = EmitCtx::default();
+            ec.forward = vec![0, 1];
+            ec.loop_header_of = vec![NONE, 0];
+            ec.label_off = vec![0, 5];
+            ec.code = vec![0x90; 16];
+            ec.fixups = vec![Fixup {
+                at: 10,
+                label: 1,
+                target: NONE,
+                jt_base: NONE,
+                ord: 0,
+                src_block: 0,
+                kind: FixKind::Rel8,
+            }];
+            align_loops(&lc, &mut ec, &mut [], 0)
+        };
+        assert_eq!(run(Some(0), 0), 0);
+        assert_eq!(run(Some(100), 0), 0);
+        assert_eq!(run(Some(100), 1), 0);
+        assert!(run(Some(100), 1000) >= 16);
     }
 
     #[test]
