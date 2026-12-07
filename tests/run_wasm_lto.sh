@@ -19,7 +19,7 @@ CARGO="$HOME/.cargo/bin/cargo +$TOOLCHAIN"
 [ -f "$PLUGIN" ] || { echo "no plugin at $PLUGIN"; exit 2; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/forge-wasm-lto.XXXXXX")
 if [ -z "${FORGE_TEST_KEEP:-}" ]; then trap 'rm -rf "$T"' EXIT; else echo "keeping $T"; fi
-unset RUSTFLAGS FORGE_LTO FORGE_DYLIB_LTO __FORGE_LTO_CACHE __FORGE_LTO_CACHE_ID __FORGE_LAZY_LIB CARGO_PROFILE_RELEASE_LTO
+unset RUSTFLAGS FORGE_LTO FORGE_DYLIB_LTO FORGE_DYLIB_EXPORTS __FORGE_LTO_CACHE __FORGE_LTO_CACHE_ID __FORGE_LAZY_LIB CARGO_PROFILE_RELEASE_LTO
 
 mkdir -p "$T/dep/src" "$T/app/src" "$T/lib/src"
 cat > "$T/Cargo.toml" <<'TOML'

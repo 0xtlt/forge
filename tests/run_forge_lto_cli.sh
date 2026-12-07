@@ -23,7 +23,7 @@ TOOLCHAIN=${FORGE_TOOLCHAIN:-$TOOLCHAIN}
 [ -f "$PLUGIN" ] || { echo "no plugin at $PLUGIN"; exit 2; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/forge-lto-cli.XXXXXX")
 if [ -z "${FORGE_TEST_KEEP:-}" ]; then trap 'rm -rf "$T"' EXIT; else echo "keeping $T"; fi
-unset RUSTFLAGS FORGE_TOOLCHAIN FORGE_TEST_KEEP FORGE_LTO FORGE_DYLIB_LTO __FORGE_LTO_CACHE __FORGE_LTO_CACHE_ID __FORGE_LAZY_LIB
+unset RUSTFLAGS FORGE_TOOLCHAIN FORGE_TEST_KEEP FORGE_LTO FORGE_DYLIB_LTO FORGE_DYLIB_EXPORTS __FORGE_LTO_CACHE __FORGE_LTO_CACHE_ID __FORGE_LAZY_LIB
 cd "$T"
 rustc() { command rustc "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort -Zcodegen-backend="$PLUGIN" "$@"; }
 fails=0

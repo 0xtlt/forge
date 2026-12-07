@@ -104,24 +104,44 @@ pub(crate) enum Role {
 
 /// A single pattern in `FORGE_DYLIB_EXPORTS`.
 ///
-/// Exact match (`name`) or trailing-`*` prefix match (`prefix*`) against
-/// canonical (target-independent, without Mach-O's leading `_`) symbol names.
+/// Exact match (`name`) or trailing-`*` prefix match (`prefix*`, including bare
+/// `*` as the empty prefix matching every symbol) against canonical
+/// (target-independent, without Mach-O's leading `_`) symbol names.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ExportPattern {
     Exact(String),
     Prefix(String),
 }
 
+impl ExportPattern {
+    fn matches(&self, canonical_name: &str) -> bool {
+        match self {
+            ExportPattern::Exact(exact) => canonical_name == exact,
+            ExportPattern::Prefix(prefix) => canonical_name.starts_with(prefix.as_str()),
+        }
+    }
+}
+
+impl std::fmt::Display for ExportPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExportPattern::Exact(exact) => f.write_str(exact),
+            ExportPattern::Prefix(prefix) => write!(f, "{prefix}*"),
+        }
+    }
+}
+
 /// Filter parsed from `FORGE_DYLIB_EXPORTS`.
 ///
 /// Syntax: comma-separated list of canonical symbol names (exact match) or
-/// trailing-`*` prefixes (e.g. `__rustc_codegen_backend,rust_metadata_*`).
-/// Leading and trailing whitespace around each segment is trimmed and empty
-/// segments are ignored. Empty or whitespace-only values disable filtering
-/// (`Ok(None)`). Any malformed entry — wildcard `*` anywhere other than a
-/// single trailing `*`, unsupported glob characters (`?`, `[`, `]`), embedded
-/// whitespace or control characters, or a non-empty value with no patterns
-/// (e.g. `","`) — returns `Err(...)` rather than being silently ignored.
+/// trailing-`*` prefixes (e.g. `__rustc_codegen_backend,rust_metadata_*`; bare
+/// `*` is accepted as `Prefix("")` and matches every symbol). Leading and
+/// trailing whitespace around each segment is trimmed and empty segments are
+/// ignored. Empty or whitespace-only values disable filtering (`Ok(None)`). Any
+/// malformed entry — wildcard `*` anywhere other than a single trailing `*`,
+/// unsupported glob characters (`?`, `[`, `]`), embedded whitespace or control
+/// characters, or a non-empty value with no patterns (e.g. `","`) — returns
+/// `Err(...)` rather than being silently ignored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DylibExportFilter {
     patterns: Vec<ExportPattern>,
@@ -182,10 +202,42 @@ impl DylibExportFilter {
     }
 
     pub(crate) fn matches(&self, canonical_name: &str) -> bool {
-        self.patterns.iter().any(|p| match p {
-            ExportPattern::Exact(exact) => canonical_name == exact,
-            ExportPattern::Prefix(prefix) => canonical_name.starts_with(prefix.as_str()),
-        })
+        self.patterns.iter().any(|p| p.matches(canonical_name))
+    }
+
+    pub(crate) fn matches_exported_symbol(&self, e: &rustc_codegen_ssa::SymbolExport, darwin: bool) -> bool {
+        self.match_exported_symbol(e, darwin, None)
+    }
+
+    fn match_name(&self, canonical_name: &str, mut matched: Option<&mut [bool]>) -> bool {
+        match matched.as_deref_mut() {
+            Some(hits) => {
+                let mut any = false;
+                for (p, hit) in self.patterns.iter().zip(hits.iter_mut()) {
+                    if p.matches(canonical_name) {
+                        *hit = true;
+                        any = true;
+                    }
+                }
+                any
+            }
+            None => self.matches(canonical_name),
+        }
+    }
+
+    fn match_exported_symbol(
+        &self,
+        e: &rustc_codegen_ssa::SymbolExport,
+        darwin: bool,
+        mut matched: Option<&mut [bool]>,
+    ) -> bool {
+        let name = crate::canonical_symbol_name_for_target(&e.name, darwin);
+        let link = e.link_name.as_deref().map(|n| crate::canonical_symbol_name_for_target(n, darwin));
+        // Evaluate both without short-circuiting so patterns matching only
+        // `link_name` are still marked matched when `name` matched another.
+        let hit_name = self.match_name(name, matched.as_deref_mut());
+        let hit_link = link.is_some_and(|l| self.match_name(l, matched));
+        hit_name || hit_link
     }
 
     pub(crate) fn key_into(&self, k: &mut Key) {
@@ -756,35 +808,60 @@ fn dylib_exports(tcx: TyCtxt<'_>, crate_type: CrateType, filter: Option<&DylibEx
     let info = rustc_codegen_ssa::CrateInfo::new(tcx, tcx.sess.target.cpu.to_string());
     let listed = info.exported_symbols.get(&crate_type).into_iter().flatten();
     let darwin = tcx.sess.target.is_like_darwin;
-    let names = listed.flat_map(|e| {
-        let name = crate::canonical_symbol_name_for_target(&e.name, darwin);
-        let link = e.link_name.as_deref().map(|n| crate::canonical_symbol_name_for_target(n, darwin));
-        let keep = filter.is_none_or(|f| f.matches(name) || link.is_some_and(|l| f.matches(l)));
-        keep.then(|| std::iter::once(name.to_string()).chain(link.map(str::to_string)))
-            .into_iter()
-            .flatten()
-    });
+    let mut matched = filter.map(|f| vec![false; f.patterns.len()]);
+    let mut names = Vec::new();
+    for e in listed {
+        let keep = match (filter, matched.as_deref_mut()) {
+            (Some(f), Some(hits)) => f.match_exported_symbol(e, darwin, Some(hits)),
+            _ => true,
+        };
+        if keep {
+            names.push(crate::canonical_symbol_name_for_target(&e.name, darwin).to_string());
+            if let Some(link) = e.link_name.as_deref() {
+                names.push(crate::canonical_symbol_name_for_target(link, darwin).to_string());
+            }
+        }
+    }
     // (Listed already, outside wasm: the metadata section must survive unless
     // excluded by `FORGE_DYLIB_EXPORTS`.)
     let metadata = rustc_middle::middle::exported_symbols::metadata_symbol_name(tcx);
-    let keep_metadata = filter.is_none_or(|f| f.matches(&metadata));
-    let exports = Exports::new(names.chain(keep_metadata.then_some(metadata)));
+    let keep_metadata = match (filter, matched.as_deref_mut()) {
+        (Some(f), Some(hits)) => f.match_name(&metadata, Some(hits)),
+        _ => true,
+    };
+    if keep_metadata {
+        names.push(metadata);
+    }
+    if let (Some(f), Some(hits)) = (filter, matched.as_deref()) {
+        for (pattern, &hit) in f.patterns.iter().zip(hits) {
+            if !hit {
+                tcx.sess.dcx().warn(format!(
+                    "FORGE_DYLIB_EXPORTS: pattern `{pattern}` matched no exported symbols in crate `{}` \
+                     (FORGE_DYLIB_EXPORTS uses canonical symbol names without a Mach-O leading `_`)",
+                    tcx.crate_name(LOCAL_CRATE),
+                ));
+            }
+        }
+    }
+    let exports = Exports::new(names);
     match filter {
         Some(f) => exports.with_filter(f.clone()),
         None => exports,
     }
 }
 
-/// Applies `FORGE_DYLIB_EXPORTS` to `crate_info.exported_symbols` before
-/// `rustc_codegen_ssa::back::link::link_binary` generates `symbols.o` and the
-/// linker's export list (`-exported_symbols_list` on Mach-O, `--version-script`
-/// on ELF, `.def` on COFF).
+/// Applies `FORGE_DYLIB_EXPORTS` to `crate_info.exported_symbols` and
+/// `crate_info.linked_symbols` before `rustc_codegen_ssa::back::link::link_binary`
+/// generates `symbols.o` and the linker's export list (`-exported_symbols_list`
+/// on Mach-O, `--version-script` on ELF, `.def` on COFF).
 ///
-/// Only runs when whole-program dylib LTO (`FORGE_DYLIB_LTO=1`) actually merged
-/// modules for a `CrateType::Dylib`, keeping linker exports aligned with the
-/// symbols LTO left global.
+/// Runs whenever `FORGE_DYLIB_LTO=1` and `FORGE_DYLIB_EXPORTS` are set for a
+/// `CrateType::Dylib` — including `-Zno-link` / `-Zlink-only` split builds
+/// (where `driver::merged()` is empty in the link-only process) and non-merged
+/// fallback builds — keeping `symbols.o` and the linker's export list aligned
+/// with the requested export contract.
 pub(crate) fn filter_dylib_link_exports(sess: &rustc_session::Session, info: &mut rustc_codegen_ssa::CrateInfo) {
-    if info.crate_types != [CrateType::Dylib] || !dylib_enabled() || crate::driver::merged().is_empty() {
+    if info.crate_types != [CrateType::Dylib] || !dylib_enabled() {
         return;
     }
     let filter = match DylibExportFilter::from_env() {
@@ -794,11 +871,10 @@ pub(crate) fn filter_dylib_link_exports(sess: &rustc_session::Session, info: &mu
     };
     let darwin = sess.target.is_like_darwin;
     if let Some(syms) = info.exported_symbols.get_mut(&CrateType::Dylib) {
-        syms.retain(|e| {
-            let name = crate::canonical_symbol_name_for_target(&e.name, darwin);
-            let link = e.link_name.as_deref().map(|n| crate::canonical_symbol_name_for_target(n, darwin));
-            filter.matches(name) || link.is_some_and(|l| filter.matches(l))
-        });
+        syms.retain(|e| filter.matches_exported_symbol(e, darwin));
+    }
+    if let Some(syms) = info.linked_symbols.get_mut(&CrateType::Dylib) {
+        syms.retain(|(name, _)| filter.matches(crate::canonical_symbol_name_for_target(name, darwin)));
     }
 }
 
@@ -2850,6 +2926,27 @@ fn dylib_export_filter_parses_and_filters_contract() {
         .expect("normalized filter");
     assert_eq!(filter, normalized);
 
+    // Bare `*` is accepted as `Prefix("")` and matches every symbol.
+    let star = DylibExportFilter::parse("*").unwrap().expect("bare `*` filter");
+    assert!(star.matches("anything"));
+    assert!(star.matches(""));
+    assert_eq!(star.patterns[0].to_string(), "*");
+    assert_eq!(ExportPattern::Exact("plugin_entry".to_string()).to_string(), "plugin_entry");
+    assert_eq!(ExportPattern::Prefix("rust_metadata_".to_string()).to_string(), "rust_metadata_*");
+
+    // `matches_exported_symbol` checks both canonical `name` and canonical `link_name`.
+    use rustc_middle::middle::exported_symbols::SymbolExportKind;
+    let sym_by_name = rustc_codegen_ssa::SymbolExport::new("\x01___rustc_codegen_backend".to_string(), SymbolExportKind::Text);
+    assert!(filter.matches_exported_symbol(&sym_by_name, true));
+    assert!(!filter.matches_exported_symbol(&sym_by_name, false));
+    let sym_by_link = rustc_codegen_ssa::SymbolExport::with_link_name(
+        "unmatched_name".to_string(),
+        SymbolExportKind::Text,
+        "rust_metadata_demo_abcd".to_string(),
+    );
+    assert!(filter.matches_exported_symbol(&sym_by_link, false));
+    assert!(filter.matches_exported_symbol(&sym_by_link, true));
+
     // Malformed patterns are rejected loudly instead of silently ignored.
     for bad in [
         ",",
@@ -3172,46 +3269,54 @@ fn main() {
     assert!(dylib_err.contains("whole program of 2 crates"), "expected whole-program merge:\n{dylib_err}");
     assert!(dylib_err.contains("dylib exporting 2"), "expected filtered dylib export count of 2:\n{dylib_err}");
     assert!(dylib_err.contains("1 opaque crate pinning"), "expected opaque boundary diagnostic:\n{dylib_err}");
+    assert!(
+        !dylib_err.contains("FORGE_DYLIB_EXPORTS: pattern"),
+        "matched patterns should not emit an unmatched-pattern warning:\n{dylib_err}"
+    );
 
     // 5. Inspect the linked dylib with `object` to verify ONLY matching symbols are exported.
-    let bytes = std::fs::read(&dylib_path).unwrap();
     let darwin = cfg!(target_os = "macos");
-    let mut exported: Vec<String> = if darwin {
-        use object::macho::{MachHeader64, N_EXT, N_PEXT, N_SECT, N_STAB, N_TYPE};
-        use object::read::macho::{MachHeader as _, Nlist as _};
-        let header = MachHeader64::<object::Endianness>::parse(bytes.as_slice(), 0).unwrap();
-        let endian = header.endian().unwrap();
-        let mut cmds = header.load_commands(endian, bytes.as_slice(), 0).unwrap();
-        let mut out = Vec::new();
-        while let Some(cmd) = cmds.next().unwrap() {
-            if let Some(symtab) = cmd.symtab().unwrap() {
-                let table = symtab
-                    .symbols::<MachHeader64<object::Endianness>, _>(endian, bytes.as_slice())
-                    .unwrap();
-                for nlist in table.iter() {
-                    let n_type = nlist.n_type();
-                    if n_type & N_STAB == 0
-                        && n_type & N_EXT != 0
-                        && n_type & N_PEXT == 0
-                        && (n_type & N_TYPE) == N_SECT
-                    {
-                        let raw = std::str::from_utf8(nlist.name(endian, table.strings()).unwrap()).unwrap();
-                        out.push(object_symbol_to_canonical(raw, true));
+    let read_exported_symbols = |path: &Path| -> Vec<String> {
+        let bytes = std::fs::read(path).unwrap();
+        let mut out: Vec<String> = if darwin {
+            use object::macho::{MachHeader64, N_EXT, N_PEXT, N_SECT, N_STAB, N_TYPE};
+            use object::read::macho::{MachHeader as _, Nlist as _};
+            let header = MachHeader64::<object::Endianness>::parse(bytes.as_slice(), 0).unwrap();
+            let endian = header.endian().unwrap();
+            let mut cmds = header.load_commands(endian, bytes.as_slice(), 0).unwrap();
+            let mut out = Vec::new();
+            while let Some(cmd) = cmds.next().unwrap() {
+                if let Some(symtab) = cmd.symtab().unwrap() {
+                    let table = symtab
+                        .symbols::<MachHeader64<object::Endianness>, _>(endian, bytes.as_slice())
+                        .unwrap();
+                    for nlist in table.iter() {
+                        let n_type = nlist.n_type();
+                        if n_type & N_STAB == 0
+                            && n_type & N_EXT != 0
+                            && n_type & N_PEXT == 0
+                            && (n_type & N_TYPE) == N_SECT
+                        {
+                            let raw = std::str::from_utf8(nlist.name(endian, table.strings()).unwrap()).unwrap();
+                            out.push(object_symbol_to_canonical(raw, true));
+                        }
                     }
                 }
             }
-        }
+            out
+        } else {
+            use object::{Object as _, ObjectSymbol as _};
+            let parsed = object::File::parse(bytes.as_slice()).unwrap();
+            parsed
+                .dynamic_symbols()
+                .filter(|s| s.is_definition() && s.is_global())
+                .filter_map(|s| s.name().ok().map(str::to_string))
+                .collect()
+        };
+        out.sort();
         out
-    } else {
-        use object::{Object as _, ObjectSymbol as _};
-        let parsed = object::File::parse(bytes.as_slice()).unwrap();
-        parsed
-            .dynamic_symbols()
-            .filter(|s| s.is_definition() && s.is_global())
-            .filter_map(|s| s.name().ok().map(str::to_string))
-            .collect()
     };
-    exported.sort();
+    let exported = read_exported_symbols(&dylib_path);
     assert_eq!(exported.len(), 2, "expected exactly 2 exported symbols, got: {exported:?}");
     assert_eq!(exported[0], "plugin_entry", "got: {exported:?}");
     assert!(
@@ -3259,6 +3364,204 @@ fn main() {
         .unwrap();
     assert!(run.status.success(), "host run failed:\n{}", String::from_utf8_lossy(&run.stderr));
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "plugin_entry=140");
+
+    // 7. Unmatched pattern in `FORGE_DYLIB_EXPORTS` emits a single warning naming
+    // the unmatched pattern and explaining canonical names without a Mach-O `_`.
+    let warn_dylib = dir.join(format!("libmy_plugin_warn.{ext}"));
+    let warn_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "--crate-type=dylib", "--crate-name=my_plugin"])
+        .arg("-L")
+        .arg(&dir)
+        .arg("--extern")
+        .arg(format!("forge_dep={}", dep_rlib.display()))
+        .arg("--extern")
+        .arg(format!("opaque_mid={}", mid_rlib.display()))
+        .arg(&dylib_rs)
+        .arg("-o")
+        .arg(&warn_dylib)
+        .env("FORGE_LTO", "1")
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "plugin_entry,rust_metadata_*,_typo_pattern")
+        .output()
+        .unwrap();
+    let warn_err = String::from_utf8_lossy(&warn_out.stderr);
+    assert!(warn_out.status.success(), "my_plugin unmatched-pattern build failed:\n{warn_err}");
+    assert_eq!(
+        warn_err.matches("FORGE_DYLIB_EXPORTS: pattern").count(),
+        1,
+        "expected exactly one unmatched-pattern warning:\n{warn_err}"
+    );
+    assert!(
+        warn_err.contains("FORGE_DYLIB_EXPORTS: pattern `_typo_pattern` matched no exported symbols"),
+        "expected warning naming `_typo_pattern`:\n{warn_err}"
+    );
+    assert!(
+        warn_err.contains("canonical symbol names without a Mach-O leading `_`"),
+        "expected warning explaining canonical names without Mach-O leading `_`:\n{warn_err}"
+    );
+
+    // 8. Split `-Zno-link` + `-Zlink-only` build (where `driver::merged()` is
+    // empty in the link-only process) must still apply `FORGE_DYLIB_EXPORTS`,
+    // link without undefined symbols, and run cleanly.
+    let split_dir = dir.join("split");
+    std::fs::create_dir_all(&split_dir).unwrap();
+    let nolink_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "--crate-type=dylib", "--crate-name=my_plugin", "-Zno-link"])
+        .arg("-L")
+        .arg(&dir)
+        .arg("--extern")
+        .arg(format!("forge_dep={}", dep_rlib.display()))
+        .arg("--extern")
+        .arg(format!("opaque_mid={}", mid_rlib.display()))
+        .arg(&dylib_rs)
+        .arg("--out-dir")
+        .arg(&split_dir)
+        .env("FORGE_LTO", "1")
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "plugin_entry,rust_metadata_*")
+        .output()
+        .unwrap();
+    assert!(nolink_out.status.success(), "-Zno-link failed:\n{}", String::from_utf8_lossy(&nolink_out.stderr));
+    let rlink_path = std::fs::read_dir(&split_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("rlink"))
+        .expect("missing .rlink output from -Zno-link");
+    let split_dylib = split_dir.join(format!("libmy_plugin.{ext}"));
+    let linkonly_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .arg("-Zlink-only")
+        .arg(&rlink_path)
+        .arg("-o")
+        .arg(&split_dylib)
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "plugin_entry,rust_metadata_*")
+        .output()
+        .unwrap();
+    assert!(
+        linkonly_out.status.success(),
+        "-Zlink-only failed:\n{}",
+        String::from_utf8_lossy(&linkonly_out.stderr)
+    );
+    let split_exported = read_exported_symbols(&split_dylib);
+    assert_eq!(split_exported.len(), 2, "split build exported: {split_exported:?}");
+    assert_eq!(split_exported[0], "plugin_entry");
+    assert!(split_exported[1].starts_with("rust_metadata_my_plugin_"));
+
+    let split_host_bin = split_dir.join("host");
+    let split_host_out = clean_cmd()
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "-L"])
+        .arg(&split_dir)
+        .arg(&host_rs)
+        .arg("-o")
+        .arg(&split_host_bin)
+        .output()
+        .unwrap();
+    assert!(
+        split_host_out.status.success(),
+        "split host build failed:\n{}",
+        String::from_utf8_lossy(&split_host_out.stderr)
+    );
+    let split_run = Command::new(&split_host_bin)
+        .env(lib_path_var, format!("{}:{target_libdir}", split_dir.display()))
+        .output()
+        .unwrap();
+    assert!(
+        split_run.status.success(),
+        "split host run failed:\n{}",
+        String::from_utf8_lossy(&split_run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&split_run.stdout).trim(), "plugin_entry=140");
+
+    // 9. Non-merged fallback build (a standalone dylib with no Forge deps, so
+    // `lto::role` returns `Role::None` and `driver::merged()` is empty) still
+    // applies `FORGE_DYLIB_EXPORTS` to linker exports and runs cleanly.
+    let solo_dir = dir.join("solo");
+    std::fs::create_dir_all(&solo_dir).unwrap();
+    let solo_rs = solo_dir.join("solo_plugin.rs");
+    let solo_host_rs = solo_dir.join("solo_host.rs");
+    std::fs::write(
+        &solo_rs,
+        r#"
+#[inline(never)]
+pub fn solo_internal_pub(x: u64) -> u64 {
+    x.wrapping_mul(6).wrapping_add(4)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn solo_entry(x: u64) -> u64 {
+    solo_internal_pub(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn solo_unwanted_c_export(x: u64) -> u64 {
+    x ^ 0xaa
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &solo_host_rs,
+        r#"
+#[link(name = "solo_plugin", kind = "dylib")]
+unsafe extern "C" {
+    fn solo_entry(x: u64) -> u64;
+}
+
+fn main() {
+    println!("solo_entry={}", unsafe { solo_entry(7) });
+}
+"#,
+    )
+    .unwrap();
+    let solo_dylib = solo_dir.join(format!("libsolo_plugin.{ext}"));
+    let solo_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "--crate-type=dylib", "--crate-name=solo_plugin"])
+        .arg(&solo_rs)
+        .arg("-o")
+        .arg(&solo_dylib)
+        .env("FORGE_LTO", "1")
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "solo_entry,rust_metadata_*")
+        .output()
+        .unwrap();
+    assert!(solo_out.status.success(), "solo_plugin failed:\n{}", String::from_utf8_lossy(&solo_out.stderr));
+    let solo_exported = read_exported_symbols(&solo_dylib);
+    assert_eq!(solo_exported.len(), 2, "solo fallback build exported: {solo_exported:?}");
+    assert!(
+        solo_exported[0].starts_with("rust_metadata_solo_plugin_"),
+        "expected rust_metadata_solo_plugin_*, got: {solo_exported:?}"
+    );
+    assert_eq!(solo_exported[1], "solo_entry", "got: {solo_exported:?}");
+
+    let solo_host_bin = solo_dir.join("solo_host");
+    let solo_host_out = clean_cmd()
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "-L"])
+        .arg(&solo_dir)
+        .arg(&solo_host_rs)
+        .arg("-o")
+        .arg(&solo_host_bin)
+        .output()
+        .unwrap();
+    assert!(
+        solo_host_out.status.success(),
+        "solo host build failed:\n{}",
+        String::from_utf8_lossy(&solo_host_out.stderr)
+    );
+    let solo_run = Command::new(&solo_host_bin)
+        .env(lib_path_var, format!("{}:{target_libdir}", solo_dir.display()))
+        .output()
+        .unwrap();
+    assert!(
+        solo_run.status.success(),
+        "solo host run failed:\n{}",
+        String::from_utf8_lossy(&solo_run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&solo_run.stdout).trim(), "solo_entry=46");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
