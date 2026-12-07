@@ -112,6 +112,10 @@ fn unescape_legacy(ident: &str) -> String {
 }
 
 const STD_CRATES: &[&str] = &["std", "core", "alloc", "proc_macro", "test"];
+const PRIMITIVE_TYPES: &[&str] = &[
+    "bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64",
+    "u128", "usize", "f16", "f32", "f64", "f128",
+];
 
 /// The crate of a legacy-demangled name. In `<A as B>::f`, A's crate, unless
 /// A is a standard or primitive type and B is someone else's trait.
@@ -166,8 +170,11 @@ fn split_as(s: &str) -> (&str, Option<&str>) {
 fn path_root(path: &str) -> Option<String> {
     let first = path.split("::").next()?;
     let first = first.split('<').next()?;
-    (!first.is_empty() && first.chars().all(|c| c.is_alphanumeric() || c == '_') && !first.starts_with(|c: char| c.is_ascii_digit()))
-        .then(|| first.to_string())
+    (!PRIMITIVE_TYPES.contains(&first)
+        && !first.is_empty()
+        && first.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && !first.starts_with(|c: char| c.is_ascii_digit()))
+    .then(|| first.to_string())
 }
 
 // -------------------------------------------------------------------- v0
@@ -628,6 +635,12 @@ mod tests {
         check("_ZN42_$LT$$RF$T$u20$as$u20$core..fmt..Debug$GT$3fmt17h3333333333333333E", "<&T as core::fmt::Debug>::fmt", Some("core"));
         check("_ZN6my_app4main17h0123456789abcdefE.llvm.12345", "my_app::main", Some("my_app"));
         check("_ZN3foo3bar17h0123456789abcdefE", "foo::bar", Some("foo"));
+        // A primitive implementor has no crate of its own: use the trait crate.
+        check(
+            "_ZN48_$LT$bool$u20$as$u20$demangle_repro..Visible$GT$7visible17h315cd49126f1734fE",
+            "<bool as demangle_repro::Visible>::visible",
+            Some("demangle_repro"),
+        );
         // C++ (a signature after `E`) and C stay as they are.
         check("_ZN3foo3barEv", "_ZN3foo3barEv", None);
         check("malloc", "malloc", None);
