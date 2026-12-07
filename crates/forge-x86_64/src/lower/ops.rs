@@ -533,8 +533,8 @@ impl<'a> Lower<'a> {
         {
             let (x, k) = if self.iconst(args[1]).is_some() { (args[0], args[1]) } else { (args[1], args[0]) };
             let Some(c) = self.iconst(k) else { break };
-            let nd = disp.wrapping_add(c as i64);
-            if nd != nd as i32 as i64 || self.iconst(x).is_some() {
+            let Some(nd) = disp.checked_add(c as i64).filter(|&nd| i32::try_from(nd).is_ok()) else { break };
+            if self.iconst(x).is_some() {
                 break;
             }
             self.fuse(d);
@@ -562,11 +562,10 @@ impl<'a> Lower<'a> {
             return self.add_amode(d, args[0], args[1], disp);
         }
         // `x + y` / `x + (y << k)` only used as the address of loads and
-        // stores of its block: every one of them takes the indexed mode
-        // and the add dies (its operands get one more reader each). Not
-        // with a displacement: `d(b, i, s)` has no one-instruction arm64
-        // translation, unlike `(b, i, s)`.
-        if disp == 0
+        // stores of its block: every one of them takes the indexed SIB mode
+        // `[base + index*scale + disp]` and the add dies (its operands get
+        // one more reader each).
+        if self.ty(a) == Type::I64
             && self.c.other_uses[a.index()] == 0
             && let Some(d) = self.f.value_inst(a)
             && self.c.inst_block[d.index()] == self.c.inst_block[user.index()]
@@ -579,7 +578,7 @@ impl<'a> Lower<'a> {
             self.consume(a);
             let (x, y) = (self.f.resolve(args[0]), self.f.resolve(args[1]));
             for (b, i) in [(x, y), (y, x)] {
-                if b != i && let Some((_, src, _, shift)) = self.scaled_index(i, d) {
+                if b != i && let Some((_, src, _, shift, _)) = self.scaled_index(i, d) {
                     let s = self.f.resolve(src);
                     self.c.uses[b.index()] += 1;
                     self.c.uses[s.index()] += 1;
@@ -611,12 +610,32 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// A single-use value computed as a SIB scale times an index.
-    fn scaled_index(&self, v: Value, user: Inst) -> Option<(Inst, Value, Value, u8)> {
-        let d = self.fusable(v, user)?;
+    /// A value computed as a SIB scale times an index (`idx << 1..=3` or
+    /// `idx * (2|4|8)`). Returns `(def, index, scale, shift, single_use)`.
+    ///
+    /// Single-use values match at 32-bit (for `lea`) and 64-bit widths.
+    /// Multi-use values match only at 64-bit pointer width and only when
+    /// every use is a same-block 64-bit `iadd` (`non_scale_uses == 0`), so
+    /// folding every user eliminates the shift/mul without keeping both the
+    /// index and the scaled value live.
+    fn scaled_index(&self, v: Value, user: Inst) -> Option<(Inst, Value, Value, u8, bool)> {
+        let rv = self.f.resolve(v);
+        let (d, single) = if let Some(d) = self.fusable(rv, user) {
+            (d, true)
+        } else if self.ty(rv) == Type::I64
+            && self.c.non_scale_uses[rv.index()] == 0
+            && let Some(d) = self.f.value_inst(rv)
+            && self.c.inst_block[d.index()] == self.c.inst_block[user.index()]
+            && !self.c.fused[d.index()]
+            && self.c.hoist_to[d.index()] == NONE
+        {
+            (d, false)
+        } else {
+            return None;
+        };
         let InstData::Binary { op, args: [a, b] } = *self.f.inst(d) else { return None };
         let (index, scale, shift) = match op {
-            BinaryOp::Ishl => (a, b, self.iconst(b)? % u64::from(self.ty(v).bits())),
+            BinaryOp::Ishl => (a, b, self.iconst(b)? % u64::from(self.ty(rv).bits())),
             BinaryOp::Imul => {
                 let (index, scale) = if self.iconst(a).is_some() { (b, a) } else { (a, b) };
                 let k = self.iconst(scale)?;
@@ -625,14 +644,27 @@ impl<'a> Lower<'a> {
             }
             _ => return None,
         };
-        (1..=3).contains(&shift).then_some((d, index, scale, shift as u8))
+        if self.iconst(index).is_some() {
+            return None;
+        }
+        (1..=3).contains(&shift).then_some((d, index, scale, shift as u8, single))
     }
 
     fn scaled_add(&mut self, d: Inst, x: Value, y: Value, disp: i32) -> Option<AMode> {
+        let (rx, ry) = (self.f.resolve(x), self.f.resolve(y));
+        if rx == ry {
+            return None;
+        }
         for (base, scaled) in [(x, y), (y, x)] {
-            if let Some((di, index, scale, shift)) = self.scaled_index(scaled, d) {
-                self.fuse(di);
-                self.consume(scale);
+            if let Some((di, index, scale, shift, single)) = self.scaled_index(scaled, d) {
+                if single {
+                    self.fuse(di);
+                    self.consume(scale);
+                } else {
+                    self.consume(scaled);
+                    let s = self.f.resolve(index);
+                    self.c.uses[s.index()] += 1;
+                }
                 return Some(self.indexed_amode(base, index, shift, disp));
             }
         }
@@ -2539,5 +2571,201 @@ mod tests {
             assert_eq!(crcs.len(), 1);
             assert!(crcs[0].keeps_flags());
         }
+    }
+
+    fn lower_ir(ir: &str) -> super::super::LowerCtx {
+        let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+        forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+        let (_, f) = module.defined_funcs().next().unwrap();
+        let mut c = super::super::LowerCtx::default();
+        Lower { f, decls: &module.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        c
+    }
+
+    #[test]
+    fn sib_with_displacement_and_multi_use_scaled_index_folds_cleanly() {
+        // Two base pointers share `j << 3`, each accessed at offset 0 and +16,
+        // plus negative and disp8/disp32 displacements.
+        let c = lower_ir(
+            "func @f(i64, i64, i64) -> i64 export {
+block0(row: i64, out: i64, j: i64):
+  sh = iconst.i64 3
+  off = ishl j, sh
+  p1 = iadd row, off
+  p2 = iadd out, off
+  a = load.i64 p1
+  b = load.i64 p1+16
+  d = load.i64 p1-128
+  e = load.i64 p1+127
+  g = load.i64 p1+128
+  h = load.i64 p1-129
+  x = load.i64 p2
+  y = load.i64 p2+16
+  s1 = iadd a, b
+  s2 = iadd d, e
+  s3 = iadd g, h
+  s4 = iadd x, y
+  store s1, p2
+  store s4, p2+16
+  r1 = iadd s2, s3
+  return r1
+}",
+        );
+        assert!(
+            !c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { .. } | MInst::Lea { .. })),
+            "expected shift and address adds to fold into SIB: {:?}",
+            c.insts
+        );
+        let mut disps: Vec<i32> = c.insts.iter().filter_map(|i| match *i {
+            MInst::Load { mem: AMode::Index { shift: 3, disp, .. }, .. }
+            | MInst::AluMem { mem: AMode::Index { shift: 3, disp, .. }, .. } => Some(disp),
+            _ => None,
+        }).collect();
+        disps.sort_unstable();
+        assert_eq!(disps, vec![-129, -128, 0, 0, 16, 16, 127, 128]);
+        let store_disps: Vec<i32> = c.insts.iter().filter_map(|i| match *i {
+            MInst::Store { mem: AMode::Index { shift: 3, disp, .. }, .. } => Some(disp),
+            _ => None,
+        }).collect();
+        assert_eq!(store_disps, vec![0, 16]);
+
+        // Also test multi-use `imul` by 2, 4, 8.
+        for (scale, expected_shift) in [(2, 1u8), (4, 2), (8, 3)] {
+            let c = lower_ir(&format!(
+                "func @f(i64, i64, i64) -> i64 export {{
+block0(p: i64, q: i64, j: i64):
+  k = iconst.i64 {scale}
+  off = imul j, k
+  a1 = iadd p, off
+  a2 = iadd q, off
+  v1 = load.i64 a1+8
+  v2 = load.i64 a2-8
+  r = iadd v1, v2
+  return r
+}}"
+            ));
+            assert!(
+                !c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { .. } | MInst::AluImm { op: AluOp::Imul, .. })),
+                "scale {scale} should fold into SIB: {:?}",
+                c.insts
+            );
+            let indexed: Vec<(u8, i32)> = c.insts.iter().filter_map(|i| match *i {
+                MInst::Load { mem: AMode::Index { shift, disp, .. }, .. }
+                | MInst::AluMem { mem: AMode::Index { shift, disp, .. }, .. } => Some((shift, disp)),
+                _ => None,
+            }).collect();
+            assert_eq!(indexed, vec![(expected_shift, 8), (expected_shift, -8)]);
+        }
+    }
+
+    #[test]
+    fn sib_guards_reject_overflow_extra_uses_and_narrow_scales() {
+        // i32 displacement overflow must NOT fold and wrap.
+        let c = lower_ir(
+            "func @f(i64) -> i64 export {
+block0(base: i64):
+  big = iconst.i64 2147483640
+  p = iadd base, big
+  v = load.i64 p+16
+  return v
+}",
+        );
+        assert!(
+            c.insts.iter().any(|i| matches!(i, MInst::AluImm { op: AluOp::Add, imm: 2147483640, .. })),
+            "overflowing displacement must keep the add separate: {:?}",
+            c.insts
+        );
+
+        // `addr` with a non-address use (stored as value into `[addr]`) must NOT be dropped.
+        let c = lower_ir(
+            "func @f(i64, i64) -> i64 export {
+block0(base: i64, idx: i64):
+  p = iadd base, idx
+  store p, p+8
+  v = load.i64 p+16
+  return v
+}",
+        );
+        assert!(
+            c.insts.iter().any(|i| matches!(i, MInst::Alu { op: AluOp::Add, .. })),
+            "address with non-address use must remain materialized: {:?}",
+            c.insts
+        );
+
+        // Multi-use scaled index with an extra non-iadd use must NOT fold.
+        let c_non_iadd = lower_ir(
+            "func @f(i64, i64, i64) -> i64 export {
+block0(p: i64, q: i64, j: i64):
+  sh = iconst.i64 3
+  off = ishl j, sh
+  a1 = iadd p, off
+  a2 = iadd q, off
+  v1 = load.i64 a1
+  v2 = load.i64 a2
+  s = iadd v1, v2
+  r = bxor s, off
+  return r
+}",
+        );
+        assert!(
+            c_non_iadd.insts.iter().any(|i| matches!(i, MInst::ShiftImm { op: ShOp::Shl, amt: 3, .. })),
+            "scaled index with non-iadd use must keep its shift: {:?}",
+            c_non_iadd.insts
+        );
+
+        // 32-bit shift/mul must NEVER be multi-use folded (upper 32 bits / wrap differ).
+        let c32 = lower_ir(
+            "func @f(i64, i64, i32) -> i64 export {
+block0(p: i64, q: i64, j: i32):
+  sh = iconst.i32 3
+  off32 = ishl j, sh
+  off64 = uext.i64 off32
+  a1 = iadd p, off64
+  a2 = iadd q, off64
+  v1 = load.i64 a1
+  v2 = load.i64 a2
+  r = iadd v1, v2
+  return r
+}",
+        );
+        assert!(
+            c32.insts.iter().any(|i| matches!(i, MInst::ShiftImm { op: ShOp::Shl, sz: Sz::L, amt: 3, .. })),
+            "32-bit shift must not fold into 64-bit SIB: {:?}",
+            c32.insts
+        );
+
+        // Multi-use 32-bit `ishl` feeding two 32-bit `iadd`s must NOT multi-use fold.
+        let c32_multi = lower_ir(
+            "func @f(i32, i32, i32) -> i32 export {
+block0(x: i32, y: i32, j: i32):
+  sh = iconst.i32 3
+  off = ishl j, sh
+  a1 = iadd x, off
+  a2 = iadd y, off
+  r = bxor a1, a2
+  return r
+}",
+        );
+        assert!(
+            c32_multi.insts.iter().any(|i| matches!(i, MInst::ShiftImm { op: ShOp::Shl, sz: Sz::L, amt: 3, .. })),
+            "multi-use 32-bit shift must not fold: {:?}",
+            c32_multi.insts
+        );
+    }
+
+    #[test]
+    fn f64x2_splat_and_extract_use_fp_domain_ops() {
+        let c = lower_ir(
+            "func @f(f64, v128) -> f64 export {
+block0(s: f64, v: v128):
+  sp = splat.f64x2 s
+  sum = vfadd.f64x2 sp, v
+  hi = extractlane.f64x2 sum, 1
+  return hi
+}",
+        );
+        assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::VUn { op: sse::MOVDDUP, .. })).count(), 1);
+        assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::VExtrHiF64 { .. })).count(), 1);
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::VUnImm { op: sse::PSHUFD, .. })), "{:?}", c.insts);
     }
 }

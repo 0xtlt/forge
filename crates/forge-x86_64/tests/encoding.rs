@@ -278,6 +278,21 @@ fn amodes() -> Vec<(AMode, &'static str)> {
         (mx(rcx, r12, 3, 0), "[rcx + r12*8]"),
         (mx(rbx, r13, 0, 0), "[rbx + r13]"),
         (mx(r12, r12, 1, 0), "[r12 + r12*2]"),
+        // Special-register SIB + disp8/disp32 boundaries (rsp/rbp/r12/r13).
+        (mx(rsp, rax, 3, 0), "[rsp + rax*8]"),
+        (mx(rsp, r12, 3, -128), "[rsp + r12*8 - 128]"),
+        (mx(rsp, r13, 2, 127), "[rsp + r13*4 + 127]"),
+        (mx(rsp, rbx, 1, -129), "[rsp + rbx*2 - 129]"),
+        (mx(rbp, rcx, 3, -128), "[rbp + rcx*8 - 128]"),
+        (mx(rbp, r12, 3, 127), "[rbp + r12*8 + 127]"),
+        (mx(rbp, r13, 2, 128), "[rbp + r13*4 + 128]"),
+        (mx(rbp, rdx, 1, -129), "[rbp + rdx*2 - 129]"),
+        (mx(r12, rbp, 3, 16), "[r12 + rbp*8 + 16]"),
+        (mx(r12, r13, 3, 127), "[r12 + r13*8 + 127]"),
+        (mx(r12, rax, 3, 128), "[r12 + rax*8 + 128]"),
+        (mx(r13, r12, 3, -16), "[r13 + r12*8 - 16]"),
+        (mx(r13, rbx, 3, -128), "[r13 + rbx*8 - 128]"),
+        (mx(r13, rcx, 3, -129), "[r13 + rcx*8 - 129]"),
     ]
 }
 
@@ -890,6 +905,8 @@ fn cases() -> Vec<Case> {
         (MOVHLPS, "movhlps", false),
         (UNPCKLPS, "unpcklps", false),
         (UNPCKHPS, "unpckhps", false),
+        (UNPCKLPD, "unpcklpd", false),
+        (UNPCKHPD, "unpckhpd", false),
         (PXOR, "pxor", true),
         (PAND, "pand", true),
         (PANDN, "pandn", false),
@@ -1010,6 +1027,7 @@ fn cases() -> Vec<Case> {
         (CVTDQ2PS, "cvtdq2ps"),
         (CVTTPS2DQ, "cvttps2dq"),
         (MOVUPS, "movups"),
+        (MOVDDUP, "movddup"),
         (AESIMC, "aesimc"),
     ];
     for (k, &(op, m)) in vun.iter().enumerate() {
@@ -1017,6 +1035,17 @@ fn cases() -> Vec<Case> {
         t.c(MInst::VUn { op, rd: ra, rn: rb }, format!("{m} {}, {}", xn(ra), xn(rb)));
         t.c(MInst::VUn { op, rd: rb, rn: rb }, format!("{m} {0}, {0}", xn(rb)));
     }
+    // Explicit low/high XMM register REX coverage for movddup and f64x2 high-lane extract.
+    t.c(MInst::VUn { op: MOVDDUP, rd: x(3), rn: x(4) }, "movddup xmm3, xmm4");
+    t.c(MInst::VUn { op: MOVDDUP, rd: x(8), rn: x(3) }, "movddup xmm8, xmm3");
+    t.c(MInst::VUn { op: MOVDDUP, rd: x(4), rn: x(13) }, "movddup xmm4, xmm13");
+    t.c(MInst::VUn { op: MOVDDUP, rd: x(11), rn: x(13) }, "movddup xmm11, xmm13");
+    t.c(MInst::VExtrHiF64 { rd: x(0), rn: x(0) }, "unpckhpd xmm0, xmm0");
+    t.c(MInst::VExtrHiF64 { rd: x(13), rn: x(13) }, "unpckhpd xmm13, xmm13");
+    t.c(MInst::VExtrHiF64 { rd: x(4), rn: x(0) }, "movhlps xmm4, xmm0");
+    t.c(MInst::VExtrHiF64 { rd: x(4), rn: x(13) }, "movhlps xmm4, xmm13");
+    t.c(MInst::VExtrHiF64 { rd: x(12), rn: x(0) }, "movhlps xmm12, xmm0");
+    t.c(MInst::VExtrHiF64 { rd: x(12), rn: x(13) }, "movhlps xmm12, xmm13");
     let vuni: &[(SseOp, &str)] = &[
         (PSHUFD, "pshufd"),
         (PSHUFLW, "pshuflw"),

@@ -323,8 +323,12 @@ pub mod sse {
     pub const MOVSD_ST: SseOp = d(0x0F11);
     pub const MOVLHPS: SseOp = n(0x0F16);
     pub const MOVHLPS: SseOp = n(0x0F12);
+    /// SSE3: `[s0, s0]` (FP-domain `f64x2` splat).
+    pub const MOVDDUP: SseOp = d(0x0F12);
     pub const UNPCKLPS: SseOp = n(0x0F14);
     pub const UNPCKHPS: SseOp = n(0x0F15);
+    pub const UNPCKLPD: SseOp = p(0x0F14);
+    pub const UNPCKHPD: SseOp = p(0x0F15);
     pub const ROUNDPS: SseOp = p(0x0F3A08);
     pub const ROUNDPD: SseOp = p(0x0F3A09);
     pub const ROUNDSS: SseOp = p(0x0F3A0A);
@@ -563,6 +567,9 @@ pub enum MInst {
     VInsr { size: u8, rd: Reg, rn: Reg, rm: Reg, lane: u8 },
     /// rd (GPR, zero-extended) = lane `lane` of rn.
     VExtr { size: u8, rd: Reg, rn: Reg, lane: u8 },
+    /// rd (scalar f64) = high 64-bit lane of f64x2 vector rn
+    /// (`unpckhpd rd, rd` when `rd == rn`, `movhlps rd, rn` otherwise).
+    VExtrHiF64 { rd: Reg, rn: Reg },
     /// rd (GPR) = sign-bit mask of rn (`pmovmskb`, `movmskps`, `movmskpd`).
     VMovmsk { op: SseOp, rd: Reg, rn: Reg },
     /// rd = -rn (`abs`: |rn|).
@@ -711,6 +718,7 @@ impl MInst {
             | MInst::VUnImm { rd, rn, .. }
             | MInst::VShiftImm { rd, rn, .. }
             | MInst::VExtr { rd, rn, .. }
+            | MInst::VExtrHiF64 { rd, rn }
             | MInst::VMovmsk { rd, rn, .. }
             | MInst::FNegAbs { rd, rn, .. }
             | MInst::IntToF { rd, rn, .. }

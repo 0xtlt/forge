@@ -1394,6 +1394,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::VShiftImm { .. }
         | MInst::VInsr { .. }
         | MInst::VExtr { .. }
+        | MInst::VExtrHiF64 { .. }
         | MInst::GprToXmm { .. }
         | MInst::XmmToGpr { .. }
         | MInst::CvtFToSi { .. }
@@ -4196,6 +4197,14 @@ impl Emitter<'_> {
                     };
                     enc::rr(self.code, op.pfx(), size == 3, op.opc(), n, d, 0);
                     self.b(lane);
+                }
+            }
+            MInst::VExtrHiF64 { rd, rn } => {
+                let (d, n) = (h(rd), h(rn));
+                if d == n {
+                    self.sse(sse::UNPCKHPD, d, d);
+                } else {
+                    self.sse(sse::MOVHLPS, d, n);
                 }
             }
             MInst::VMovmsk { op, rd, rn } => self.sse(op, h(rd), h(rn)),

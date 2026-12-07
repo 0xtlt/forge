@@ -70,9 +70,11 @@ pub struct LowerCtx {
     // per value
     vreg_of: Vec<u32>,
     uses: Vec<u32>,
-    /// Uses other than as the address, without offset, of a load / store
-    /// of the defining block (saturating).
-    other_uses: Vec<u8>,
+    /// Uses other than as the address of a load / store in the defining block.
+    other_uses: Vec<u32>,
+    /// Uses other than as a non-constant operand of a 64-bit `iadd` in the
+    /// defining block.
+    non_scale_uses: Vec<u32>,
     /// Uses other than as the condition of a `select` / `brif` in the
     /// defining block.
     non_cond_uses: Vec<u32>,
@@ -247,6 +249,15 @@ fn sext_bits(v: u64, bits: u32) -> i64 {
     if bits >= 64 { v as i64 } else { ((v << (64 - bits)) as i64) >> (64 - bits) }
 }
 
+fn is_iconst_val(f: &Function, v: Value) -> bool {
+    let v = f.resolve(v);
+    match f.value_inst_data(v) {
+        Some(InstData::Iconst { .. }) => true,
+        Some(InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. }) => is_iconst_val(f, *arg),
+        _ => false,
+    }
+}
+
 pub(crate) fn load_op(ty: Type) -> LoadOp {
     match ty {
         Type::I8 => LoadOp::U8,
@@ -297,6 +308,8 @@ impl<'a> Lower<'a> {
         c.uses.resize(nv, 0);
         c.other_uses.clear();
         c.other_uses.resize(nv, 0);
+        c.non_scale_uses.clear();
+        c.non_scale_uses.resize(nv, 0);
         c.non_cond_uses.clear();
         c.non_cond_uses.resize(nv, 0);
         c.alias.clear();
@@ -422,17 +435,29 @@ impl<'a> Lower<'a> {
                 let count = |v| {
                     let v = f.resolve(v).index();
                     c.uses[v] += 1;
-                    c.other_uses[v] = c.other_uses[v].saturating_add(1);
+                    c.other_uses[v] += 1;
                 };
                 if let Some(k) = plan {
                     c.value_switches[k].args(f).for_each(count);
                 } else {
                     f.for_each_arg(inst, count);
                 }
-                if let InstData::Load { addr, offset: 0, .. } | InstData::Store { addr, offset: 0, .. } = *d {
+                if let InstData::Load { addr, .. } | InstData::Store { addr, .. } = *d {
                     let a = f.resolve(addr);
                     if f.value_inst(a).is_some_and(|di| c.inst_block[di.index()] == b.0) {
                         c.other_uses[a.index()] -= 1;
+                    }
+                }
+                if let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = *d
+                    && f.value_type(f.first_result(inst)) == Type::I64
+                {
+                    let (rx, ry) = (f.resolve(x), f.resolve(y));
+                    if rx != ry && !is_iconst_val(f, rx) && !is_iconst_val(f, ry) {
+                        for v in [rx, ry] {
+                            if f.value_inst(v).is_some_and(|di| c.inst_block[di.index()] == b.0) {
+                                c.non_scale_uses[v.index()] += 1;
+                            }
+                        }
                     }
                 }
                 if let InstData::Select { cond, .. } | InstData::Brif { cond, .. } = *d {
@@ -459,6 +484,9 @@ impl<'a> Lower<'a> {
         }
         for (nc, &u) in c.non_cond_uses.iter_mut().zip(&c.uses) {
             *nc = u.saturating_sub(*nc);
+        }
+        for (ns, &u) in c.non_scale_uses.iter_mut().zip(&c.uses) {
+            *ns = u.saturating_sub(*ns);
         }
         for v in &f.values {
             if v.ty == Type::I128 {

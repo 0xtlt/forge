@@ -1005,3 +1005,129 @@ block4:
     assert_eq!(shared_exit.align, 16, "loop-free function must not get 32B align");
     assert!(!has_nop(&shared_exit.code), "unexpected NOPs in loop-free function: {:02x?}", shared_exit.code);
 }
+
+#[test]
+fn sib_displacement_and_multi_use_scale_execute_correctly() {
+    // 2x-unrolled sum across two slices sharing `j << 3` with disp 0, +16, -8,
+    // plus a negative test with 32-bit wraparound `ishl.i32`.
+    let sib_unrolled = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(buf: i64, j: i64):
+  sh = iconst.i64 3
+  off = ishl j, sh
+  p1 = iadd buf, off
+  p2 = iadd buf, off
+  a = load.i64 p1
+  b = load.i64 p1+16
+  c = load.i64 p2-8
+  s1 = iadd a, b
+  s2 = iadd s1, c
+  store s2, p2+16
+  return s2
+}",
+    );
+    // No `shl` (`48 c1 e* 03`) or index-only `lea (,%reg,8)` (`48 8d ...`) left behind.
+    assert_eq!(count(&sib_unrolled.code, &[0x48, 0xc1]), 0, "{:02x?}", sib_unrolled.code);
+
+    // Run `sib_j2` on a buffer with a non-constant `j = (p ^ p) + 2`:
+    // reads word[2], word[4], word[1], stores sum to word[4].
+    let expected_sum = word(2).wrapping_add(word(4)).wrapping_add(word(1));
+    let sib_j2 = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(p: i64, q: i64):
+  z = bxor p, p
+  two = iconst.i64 2
+  j = iadd z, two
+  sh = iconst.i64 3
+  off = ishl j, sh
+  p1 = iadd p, off
+  p2 = iadd q, off
+  a = load.i64 p1
+  b = load.i64 p1+16
+  c = load.i64 p2-8
+  s1 = iadd a, b
+  s2 = iadd s1, c
+  store s2, p2+16
+  return s2
+}",
+    );
+    assert_eq!(count(&sib_j2.code, &[0x48, 0xc1]), 0, "{:02x?}", sib_j2.code);
+    let narrow_exec = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(p: i64, unused: i64):
+  ; 0x2000_0001u32 << 3 wraps in 32 bits to 8 (word[1]), NOT 0x1_0000_0008.
+  z = bxor p, p
+  z32 = trunc.i32 z
+  k = iconst.i32 536870913
+  idx = iadd z32, k
+  sh = iconst.i32 3
+  off32 = ishl idx, sh
+  off64 = uext.i64 off32
+  p1 = iadd p, off64
+  p2 = iadd p, off64
+  a = load.i64 p1
+  b = load.i64 p2+8
+  r = iadd a, b
+  return r
+}",
+    );
+    run("sib-disp", &[
+        (&sib_j2, Run::Buffer(buffer(&[(4, expected_sum)]), Some(expected_sum))),
+        (&narrow_exec, Run::Buffer(buffer(&[]), Some(word(1).wrapping_add(word(2))))),
+    ]);
+}
+
+#[test]
+fn f64x2_splat_and_high_extract_avoid_pshufd_and_preserve_bits() {
+    // Both `rd == rn` (in-place high extract -> `unpckhpd`) and `rd != rn`
+    // (lane 0 still live -> `movhlps`), plus `splat.f64x2` (`movddup`).
+    let in_place = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(a_bits: i64, b_bits: i64):
+  a = bitcast.f64 a_bits
+  b = bitcast.f64 b_bits
+  v0 = splat.f64x2 a
+  v1 = insertlane.f64x2 v0, b, 1
+  sp = splat.f64x2 a
+  sum = vfadd.f64x2 v1, sp
+  hi = extractlane.f64x2 sum, 1
+  r = bitcast.i64 hi
+  return r
+}",
+    );
+    let both_lanes = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(a_bits: i64, b_bits: i64):
+  a = bitcast.f64 a_bits
+  b = bitcast.f64 b_bits
+  v0 = splat.f64x2 a
+  v1 = insertlane.f64x2 v0, b, 1
+  sp = splat.f64x2 a
+  prod = vfmul.f64x2 v1, sp
+  lo = extractlane.f64x2 prod, 0
+  hi = extractlane.f64x2 prod, 1
+  diff = fsub hi, lo
+  r = bitcast.i64 diff
+  return r
+}",
+    );
+    for f in [&in_place, &both_lanes] {
+        // Zero `pshufd` (`0f 70`), at least one `movddup` (`f2 ... 0f 12`).
+        assert_eq!(count(&f.code, &[0x0f, 0x70]), 0, "unexpected pshufd in {:02x?}", f.code);
+        assert!(count(&f.code, &[0x0f, 0x12]) >= 1, "expected movddup in {:02x?}", f.code);
+    }
+    let a = 3.5f64;
+    let b = -1.25f64;
+    let a2 = -0.0f64;
+    let b2 = 42.0f64;
+    run("f64x2-fp-shuf", &[
+        (&in_place, Run::Values(vec![
+            (a.to_bits(), b.to_bits(), (b + a).to_bits()),
+            (a2.to_bits(), b2.to_bits(), (b2 + a2).to_bits()),
+        ])),
+        (&both_lanes, Run::Values(vec![
+            (a.to_bits(), b.to_bits(), (b * a - a * a).to_bits()),
+            (a2.to_bits(), b2.to_bits(), (b2 * a2 - a2 * a2).to_bits()),
+        ])),
+    ]);
+}

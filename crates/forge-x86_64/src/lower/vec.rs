@@ -315,7 +315,7 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::VUnImm { op: sse::PSHUFD, rd, rn: t, imm: 0x44 });
             }
             VecShape::F32x4 => self.emit(MInst::VUnImm { op: sse::PSHUFD, rd, rn, imm: 0 }),
-            VecShape::F64x2 => self.emit(MInst::VUnImm { op: sse::PSHUFD, rd, rn, imm: 0x44 }),
+            VecShape::F64x2 => self.emit(MInst::VUn { op: sse::MOVDDUP, rd, rn }),
         }
     }
 
@@ -333,7 +333,7 @@ impl<'a> Lower<'a> {
                 if lane == 0 {
                     self.emit(MInst::FMov { rd, rn });
                 } else {
-                    self.emit(MInst::VUnImm { op: sse::PSHUFD, rd, rn, imm: 0xEE });
+                    self.emit(MInst::VExtrHiF64 { rd, rn });
                 }
             }
             _ => self.emit(MInst::VExtr { size: size_of(shape), rd, rn, lane }),
