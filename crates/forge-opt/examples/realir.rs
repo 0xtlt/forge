@@ -24,9 +24,10 @@ fn stats(m: &Module) -> [usize; 7] {
     s
 }
 
-/// Works around a forge-ir parser bug: results of binary/overflow/select
-/// take the type of their first operand, which is `i64` for forward
-/// references. Re-derive them to a fixpoint.
+/// Re-derive operand-inferred result types to a fixpoint.
+///
+/// `forge_ir::parse` already performs this inference for forward references;
+/// this extra pass is an idempotent defensive check for the example.
 fn fix_types(m: &mut Module) {
     for f in m.bodies.iter_mut().flatten() {
         loop {
