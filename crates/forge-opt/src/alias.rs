@@ -1608,7 +1608,7 @@ fn compute_slot_flow<const RESOLVED: bool>(
                     }
                     InstData::Binary { op, args: [a, b] } => {
                         let (ta, tb) = (t(&slot_taint, a), t(&slot_taint, b));
-                        if op == BinaryOp::Iadd && (ta & tb) != 0 {
+                        if matches!(op, BinaryOp::Iadd | BinaryOp::Isub) && (ta & tb) != 0 {
                             cur |= ta & tb;
                         }
                         let tab = ta | tb;
@@ -1687,7 +1687,7 @@ fn compute_slot_flow<const RESOLVED: bool>(
                     cur |= tc;
                     slot_leaked |= tc;
                 }
-                InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } => {
+                InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [a, b] } => {
                     cur |= t(a) & t(b);
                 }
                 InstData::Store { value, addr, .. }
@@ -4596,5 +4596,177 @@ block2:
 }
 "#;
         assert!(!first_two_alias(null_check_safe));
+    }
+
+    #[test]
+    fn isub_table_lookup_laundered_slot_difference_aliases_target_slot() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        // Reproduces self-tainted `isub` (and `iadd`) table-lookup laundering:
+        // `d = &B - &A`; rebuild `d` bit-by-bit via a 2-entry table in `A`
+        // (e.g. `load (isub pa8, ((1 - ((d >> i) & 1)) << 3))`), with no branch on `d`.
+        // `store 1 -> B`, `store 2 -> &A + rebuilt_d`, `load B` must alias and return 2
+        // at `cse`, `licm,cse`, O2, and O3.
+        let variants: &[(&str, &str, &str, bool)] = &[
+            (
+                "isub_pa8_load",
+                "  store z, pa\n  store k1, pa8\n",
+                "  sh = ushr d, i\n  bit = band sh, k1\n  nb = isub k1, bit\n  o = ishl nb, k3\n  ta = isub pa8, o\n  v = load.i64 ta\n  vs = ishl v, i\n  nacc = bor acc, vs\n",
+                false,
+            ),
+            (
+                "isub_pa8_store",
+                "",
+                "  store z, pa\n  store z, pa8\n  sh = ushr d, i\n  bit = band sh, k1\n  nb = isub k1, bit\n  o = ishl nb, k3\n  ta = isub pa8, o\n  store k1, ta\n  v = load.i64 pa8\n  vs = ishl v, i\n  nacc = bor acc, vs\n",
+                false,
+            ),
+            (
+                "isub_pa8_load_post_escape",
+                "  store z, pa\n  store k1, pa8\n",
+                "  sh = ushr d, i\n  bit = band sh, k1\n  nb = isub k1, bit\n  o = ishl nb, k3\n  ta = isub pa8, o\n  v = load.i64 ta\n  vs = ishl v, i\n  nacc = bor acc, vs\n",
+                true,
+            ),
+            (
+                "isub_neg_off_load",
+                "  store z, pa\n  store k1, pa8\n",
+                "  sh = ushr d, i\n  bit = band sh, k1\n  off = ishl bit, k3\n  noff = isub z, off\n  ta = isub pa, noff\n  v = load.i64 ta\n  vs = ishl v, i\n  nacc = bor acc, vs\n",
+                false,
+            ),
+            (
+                "isub_neg_off_store",
+                "",
+                "  store z, pa\n  store z, pa8\n  sh = ushr d, i\n  bit = band sh, k1\n  off = ishl bit, k3\n  noff = isub z, off\n  ta = isub pa, noff\n  store k1, ta\n  v = load.i64 pa8\n  vs = ishl v, i\n  nacc = bor acc, vs\n",
+                false,
+            ),
+            (
+                "isub_neg_off_load_post_escape",
+                "  store z, pa\n  store k1, pa8\n",
+                "  sh = ushr d, i\n  bit = band sh, k1\n  off = ishl bit, k3\n  noff = isub z, off\n  ta = isub pa, noff\n  v = load.i64 ta\n  vs = ishl v, i\n  nacc = bor acc, vs\n",
+                true,
+            ),
+            (
+                "iadd_load",
+                "  store z, pa\n  store k1, pa8\n",
+                "  sh = ushr d, i\n  bit = band sh, k1\n  off = ishl bit, k3\n  ta = iadd pa, off\n  v = load.i64 ta\n  vs = ishl v, i\n  nacc = bor acc, vs\n",
+                false,
+            ),
+            (
+                "iadd_store",
+                "",
+                "  store z, pa\n  store z, pa8\n  sh = ushr d, i\n  bit = band sh, k1\n  off = ishl bit, k3\n  ta = iadd pa, off\n  store k1, ta\n  v = load.i64 pa8\n  vs = ishl v, i\n  nacc = bor acc, vs\n",
+                false,
+            ),
+            (
+                "iadd_load_post_escape",
+                "  store z, pa\n  store k1, pa8\n",
+                "  sh = ushr d, i\n  bit = band sh, k1\n  off = ishl bit, k3\n  ta = iadd pa, off\n  v = load.i64 ta\n  vs = ishl v, i\n  nacc = bor acc, vs\n",
+                true,
+            ),
+        ];
+
+        for &(label, pre, loop_body, escape_after_loop) in variants {
+            let esc = if escape_after_loop {
+                "  call @escape(pa, sink)\n  call @escape(pb, sink)\n"
+            } else {
+                ""
+            };
+            let src = format!(r#"
+func @escape(i64, i64) local {{
+block0(p: i64, sink: i64):
+  store p, sink
+  return
+}}
+func @f(i64) -> i64 local {{
+  ss0 = slot 16 align 8
+  ss1 = slot 8 align 8
+block0(sink: i64):
+  pa = stack_addr ss0
+  pb = stack_addr ss1
+  z = iconst.i64 0
+  k1 = iconst.i64 1
+  k3 = iconst.i64 3
+  k8 = iconst.i64 8
+  k64 = iconst.i64 64
+  pa8 = iadd pa, k8
+{pre}  d = isub pb, pa
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  done = icmp uge i, k64
+  brif done, block3, block2
+block2:
+{loop_body}  ni = iadd i, k1
+  jump block1(ni, nacc)
+block3:
+{esc}  p = iadd pa, acc
+  k2 = iconst.i64 2
+  store k1, pb
+  store k2, p
+  r = load.i64 pb
+  return r
+}}
+func @main() -> i64 export {{
+  ss0 = slot 8 align 8
+block0:
+  sink = stack_addr ss0
+  r = call @f(sink)
+  return r
+}}
+"#);
+            let orig = forge_ir::parse::parse_module(&src).unwrap_or_else(|e| panic!("{label}: {e:?}\n{src}"));
+            forge_ir::verify::verify_module(&orig).unwrap();
+            let main_id = orig.decls.func_by_name("main").unwrap();
+            let f_id = orig.decls.func_by_name("f").unwrap();
+
+            // Static alias query on @f: `store k2, p` vs `load.i64 pb`.
+            {
+                let f = orig.body(f_id).unwrap();
+                let cx = crate::PassCtx { decls: &orig.decls, level: crate::OptLevel::O3, attrs: None };
+                let a = AliasInfo::compute_cx(f, &cx);
+                let b3 = *f.layout.last().unwrap();
+                let mut store_p = None;
+                let mut load_b = None;
+                for &i in f.block_insts(b3) {
+                    match *f.inst(i) {
+                        InstData::Store { value, addr, offset, .. } => {
+                            let l = loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()));
+                            if matches!(l.base, Base::Val(_)) {
+                                store_p = Some((i, l));
+                            }
+                        }
+                        InstData::Load { ty, addr, offset, .. } => {
+                            load_b = Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes())));
+                        }
+                        _ => {}
+                    }
+                }
+                let (si, sl) = store_p.unwrap();
+                let ll = load_b.unwrap();
+                assert!(a.may_alias(&sl, &ll), "{label}: expected may_alias(store p, load pb)");
+                assert!(a.may_alias(&ll, &sl), "{label}: expected may_alias(load pb, store p)");
+                assert!(a.may_alias_at(b3, si, &sl, &ll), "{label}: expected may_alias_at(store p, load pb)");
+            }
+
+            let base = run_outcome(&orig, main_id, &[], 50_000);
+            assert_eq!(base.result, Ok(vec![Val::i64(2)]), "{label}: base");
+
+            for (name, passes) in [("cse", &["cse"][..]), ("licm,cse", &["licm", "cse"][..])] {
+                let mut m = orig.clone();
+                let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+                crate::run_passes(passes, m.bodies[f_id.index()].as_mut().unwrap(), &cx);
+                forge_ir::verify::verify_module(&m).unwrap();
+                let got = run_outcome(&m, main_id, &[], 50_000);
+                check_refines(&base, &got).unwrap_or_else(|e| panic!("{label} {name}: {e}\n{m}"));
+                assert_eq!(got.result, Ok(vec![Val::i64(2)]), "{label} {name}");
+            }
+
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                let mut m = orig.clone();
+                crate::optimize_module(&mut m, level);
+                forge_ir::verify::verify_module(&m).unwrap();
+                let got = run_outcome(&m, main_id, &[], 50_000);
+                check_refines(&base, &got).unwrap_or_else(|e| panic!("{label} {level:?}: {e}\n{m}"));
+                assert_eq!(got.result, Ok(vec![Val::i64(2)]), "{label} {level:?}");
+            }
+        }
     }
 }
