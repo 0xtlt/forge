@@ -312,6 +312,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     ec.regalloc.run(&ec.ra, env, &mut ec.ra_out).map_err(CodegenError::RegAlloc)?;
     ec.ra_out.edits.retain(|e| e.from != e.to);
     apply_allocations(lc, &ec.ra_out);
+    elide_dead_remat_defs(lc, &mut ec.remat_def, &ec.ra_out.dead_remat_defs);
     let frame = layout_frame(lc, ec, f, decls)?;
     if lc.win64 && frame.realign > 0 {
         return Err(CodegenError::Unsupported("over-aligned Win64 frame".into()));
@@ -461,6 +462,31 @@ fn apply_allocations(lc: &mut LowerCtx, ra: &RaOutput) {
         }
     }
     debug_assert_eq!(operand, ra.allocs.len());
+}
+
+/// Replaces dead rematerializable definitions (whose defining piece is never
+/// read after register allocation) with elided self-copies, while preserving
+/// their original `MInst` past the end of all `mblocks` for `remat_def`
+/// lookups.
+fn elide_dead_remat_defs(lc: &mut LowerCtx, remat_def: &mut [u32], dead: &[(u32, u32)]) {
+    if dead.is_empty() {
+        return;
+    }
+    let has_locs = lc.inst_locs.len() == lc.insts.len();
+    let nop = MInst::Mov { rd: Reg::preg(PReg(0)), rm: Reg::preg(PReg(0)) };
+    for &(v, def_inst) in dead {
+        let di = def_inst as usize;
+        if remat_def.get(v as usize).copied() != Some(def_inst) || di >= lc.insts.len() {
+            continue;
+        }
+        let saved = lc.insts.len() as u32;
+        lc.insts.push(lc.insts[di]);
+        if has_locs {
+            lc.inst_locs.push(0);
+        }
+        remat_def[v as usize] = saved;
+        lc.insts[di] = nop;
+    }
 }
 
 /// Emits the function, relaxes its branches, aligns loop headers and aligned
@@ -5598,14 +5624,21 @@ mod tests {
             "expected AddImm Loc::RematBase edit: {:?}",
             ec.ra_out.edits
         );
-        // Verify the emitted code contains LEA (0x8D) with disp8=24 (0x18) for the
-        // rematerialized AddImm (either [rbx+24] -> 8d ?? 18 or [r12+24] -> 8d ?? 24 18).
-        let has_lea_24 = compiled.code.windows(3).any(|w| w[0] == 0x8d && w[2] == 24)
-            || compiled.code.windows(4).any(|w| w[0] == 0x8d && w[2] == 0x24 && w[3] == 24);
-        assert!(has_lea_24, "expected LEA with +24 displacement in {:02x?}", compiled.code);
-        // Verify no `add r64, 24` (0x83 /0 0x18) was emitted after the call/cmp.
+        // Verify the emitted code contains exactly ONE LEA (0x8D) with disp8=24
+        // (the rematerialization after the call) and the dead original AddImm
+        // definition before the call was elided.
+        assert!(
+            ec.ra_out.dead_remat_defs.iter().any(|&(v, _)| v == derived.as_vreg().unwrap().0),
+            "expected dead_remat_defs to contain `derived`: {:?}",
+            ec.ra_out.dead_remat_defs
+        );
+        assert!(elided_copy(&lc.insts[3]), "dead AddImm def must be elided: {:?}", lc.insts[3]);
+        let lea_24_count = compiled.code.windows(3).filter(|w| w[0] == 0x8d && w[2] == 24).count()
+            + compiled.code.windows(4).filter(|w| w[0] == 0x8d && w[2] == 0x24 && w[3] == 24).count();
+        assert_eq!(lea_24_count, 1, "expected exactly 1 LEA +24 (no dead original def) in {:02x?}", compiled.code);
+        // Verify no `add r64, 24` (0x83 /0 0x18) was emitted anywhere.
         let has_add_imm_24 = compiled.code.windows(3).any(|w| w[0] == 0x83 && (w[1] & 0xf8) == 0xc0 && w[2] == 24);
-        assert!(!has_add_imm_24, "must use LEA, not ADD, to preserve RFLAGS: {:02x?}", compiled.code);
+        assert!(!has_add_imm_24, "must use LEA, not ADD, and elide dead def: {:02x?}", compiled.code);
     }
 
     #[test]

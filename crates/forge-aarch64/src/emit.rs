@@ -524,6 +524,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         lc.call_infos = infos;
         debug_assert_eq!(k, allocs.len());
     }
+    elide_dead_remat_defs(lc, &mut ec.remat_def, &ec.ra_out.dead_remat_defs);
     fold_result_copies(lc, &mut ec.ra_out.edits);
     let frame = layout_frame(lc, ec, f, decls)?;
     compute_forwarding(lc, ec);
@@ -3632,6 +3633,27 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
     }
     lc.call_infos = infos;
     Ok(())
+}
+
+fn elide_dead_remat_defs(lc: &mut LowerCtx, remat_def: &mut [u32], dead: &[(u32, u32)]) {
+    if dead.is_empty() {
+        return;
+    }
+    let has_locs = lc.inst_locs.len() == lc.insts.len();
+    let nop = MInst::Mov { rd: Reg::preg(PReg(0)), rm: Reg::preg(PReg(0)) };
+    for &(v, def_inst) in dead {
+        let di = def_inst as usize;
+        if remat_def.get(v as usize).copied() != Some(def_inst) || di >= lc.insts.len() {
+            continue;
+        }
+        let saved = lc.insts.len() as u32;
+        lc.insts.push(lc.insts[di]);
+        if has_locs {
+            lc.inst_locs.push(0);
+        }
+        remat_def[v as usize] = saved;
+        lc.insts[di] = nop;
+    }
 }
 
 /// Bytes above sp within reach of an `ldp`/`stp` of 8-byte registers.
@@ -9182,11 +9204,15 @@ block2(res: i64):
             ec.ra_out.edits
         );
         let words: Vec<u32> = compiled.code.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        // Verify an `add x?, x?, #24` instruction was emitted for the rematerialization.
+        // Verify exactly ONE `add x?, x?, #24` was emitted (the rematerialization
+        // after the call; the dead original definition before the call is elided).
         assert!(
-            words.iter().any(|&w| (w & 0xFFC0_0000) == 0x9100_0000 && ((w >> 10) & 0xfff) == 24),
-            "expected `add x?, x?, #24` in emitted words: {words:08x?}"
+            ec.ra_out.dead_remat_defs.iter().any(|&(v, _)| v == derived.as_vreg().unwrap().0),
+            "expected dead_remat_defs to contain `derived`: {:?}",
+            ec.ra_out.dead_remat_defs
         );
+        let add24_count = words.iter().filter(|&&w| (w & 0xFFC0_0000) == 0x9100_0000 && ((w >> 10) & 0xfff) == 24).count();
+        assert_eq!(add24_count, 1, "expected exactly 1 `add x?, x?, #24` (no dead original def): {words:08x?}");
     }
 
     #[test]

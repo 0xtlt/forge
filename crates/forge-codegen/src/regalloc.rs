@@ -253,6 +253,11 @@ pub struct RaOutput {
     pub num_spill_slots: u32,
     /// Every physical register assigned to some virtual register.
     pub used: PRegSet,
+    /// `(vreg, def_inst)` for pure rematerializable definitions (`remat` or
+    /// `remat_base`) whose defining register value is never read (all uses
+    /// were rematerialized and no spill store, transfer, or reload-forward
+    /// reads the defining piece).
+    pub dead_remat_defs: Vec<(u32, u32)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -858,12 +863,20 @@ fn forward_reloads_with_preds(
     let mut ranges = block_edits(f, &out.edits);
     let mut outs: Vec<Option<Holds>> = Vec::new();
     let mut ins = mirrors_at_block_starts(f, env, &out.allocs, &rematted, &remat_defs, &out.edits, &ranges, predecessors, &mut outs);
+    let mut hoisted_any = false;
     if let Some(i) = &ins
         && hoist_partial_reloads(f, &out.allocs, &mut out.edits, &ranges, predecessors, &outs, i)
     {
+        hoisted_any = true;
         ranges = block_edits(f, &out.edits);
         ins = mirrors_at_block_starts(f, env, &out.allocs, &rematted, &remat_defs, &out.edits, &ranges, predecessors, &mut outs);
     }
+    let track_dead_remat = !out.dead_remat_defs.is_empty() && !rematted.is_empty();
+    let mut forwarded_remat: Vec<bool> = if track_dead_remat {
+        if hoisted_any { rematted.clone() } else { vec![false; f.vreg_class.len()] }
+    } else {
+        Vec::new()
+    };
     let edits = std::mem::take(&mut out.edits);
     let mut kept: Vec<Edit> = Vec::with_capacity(edits.len());
     let mut holds = Holds::new();
@@ -906,7 +919,15 @@ fn forward_reloads_with_preds(
                     at_call = Some(holds.clone());
                 }
                 while ei < ee && edits[ei].gap <= i {
-                    kept.extend(forward_edit(&mut holds, edits[ei]));
+                    let orig = edits[ei];
+                    let res = forward_edit(&mut holds, orig);
+                    if track_dead_remat
+                        && let Loc::Remat(v) = orig.from
+                        && res != Some(orig)
+                    {
+                        forwarded_remat[v as usize] = true;
+                    }
+                    kept.extend(res);
                     ei += 1;
                 }
                 while ri < remat_defs.len() && remat_defs[ri] < i {
@@ -920,13 +941,24 @@ fn forward_reloads_with_preds(
                 i += 1;
             }
             while ei < ee {
-                kept.extend(forward_edit(&mut holds, edits[ei]));
+                let orig = edits[ei];
+                let res = forward_edit(&mut holds, orig);
+                if track_dead_remat
+                    && let Loc::Remat(v) = orig.from
+                    && res != Some(orig)
+                {
+                    forwarded_remat[v as usize] = true;
+                }
+                kept.extend(res);
                 ei += 1;
             }
         }
         if let Some(c) = at_call {
             holds.retain(|h| c.contains(h));
         }
+    }
+    if track_dead_remat {
+        out.dead_remat_defs.retain(|&(v, _)| !forwarded_remat[v as usize]);
     }
     out.edits = kept;
 }
@@ -1928,6 +1960,10 @@ pub struct RegAllocator {
     before_float_recolor: Vec<(u32, u8)>,
     alternate_edits: Vec<RawEdit>,
     alternate_sequence: Vec<Edit>,
+    /// Per interval piece: true when its register value is read by a transfer,
+    /// spill store, or instruction operand use (populated when `has_spills`).
+    piece_read: Vec<bool>,
+    alternate_piece_read: Vec<bool>,
     pm_in: Vec<(Loc, Loc, RegClass)>,
     pm_work: Vec<(Loc, Loc, RegClass)>,
     pm_out: Vec<(Loc, Loc, RegClass)>,
@@ -1961,6 +1997,7 @@ impl RegAllocator {
     pub fn run(&mut self, f: &RaFunc, env: &RegEnv, out: &mut RaOutput) -> Result<(), String> {
         out.allocs.clear();
         out.edits.clear();
+        out.dead_remat_defs.clear();
         out.num_spill_slots = 0;
         out.used = PRegSet::EMPTY;
         let stats = stats_enabled();
@@ -5445,6 +5482,10 @@ impl RegAllocator {
 
     fn build_raw_edits(&mut self, f: &RaFunc) -> Result<(), String> {
         let nv = f.vreg_class.len();
+        self.piece_read.clear();
+        if self.has_spills {
+            self.piece_read.resize(self.intervals.len(), false);
+        }
         let mut slot_read = if self.has_remat_base && self.num_slots > 0 {
             vec![false; self.num_slots as usize]
         } else {
@@ -5472,6 +5513,9 @@ impl RegAllocator {
                     self.loc_of(from)
                 }
             };
+            if from != NONE && matches!(source, Loc::Reg(_)) && !self.piece_read.is_empty() {
+                self.piece_read[from as usize] = true;
+            }
             let dest = self.loc_of(to);
             if source == dest {
                 continue;
@@ -5553,6 +5597,9 @@ impl RegAllocator {
                                     self.loc_of(aid)
                                 };
                                 if from != Loc::Stack(slot) {
+                                    if matches!(from, Loc::Reg(_)) && !self.piece_read.is_empty() {
+                                        self.piece_read[aid as usize] = true;
+                                    }
                                     if !slot_read.is_empty()
                                         && let Loc::Stack(src_slot) = from
                                         && !slot_read[src_slot as usize]
@@ -5564,10 +5611,16 @@ impl RegAllocator {
                                 }
                             }
                         } else {
+                            if !self.piece_read.is_empty() {
+                                self.piece_read[first as usize] = true;
+                            }
                             deferred_stores.push((f.blocks[db as usize].inst_start, 1, Loc::Reg(r), Loc::Stack(slot), class));
                         }
                     } else {
                         let i = dp / 2;
+                        if !self.piece_read.is_empty() {
+                            self.piece_read[first as usize] = true;
+                        }
                         deferred_stores.push((i + 1, 2, Loc::Reg(r), Loc::Stack(slot), class));
                     }
                 }
@@ -5598,6 +5651,7 @@ impl RegAllocator {
         if wide_scratch != 0 && self.before_float_recolor.iter().any(|&(id, reg)| self.intervals[id as usize].reg != reg) {
             self.swap_float_colors();
             std::mem::swap(&mut self.raw_edits, &mut self.alternate_edits);
+            std::mem::swap(&mut self.piece_read, &mut self.alternate_piece_read);
             std::mem::swap(edits, &mut self.alternate_sequence);
             let before = self.sequence_edits(f, edits)?;
             if before < wide_scratch {
@@ -5605,6 +5659,7 @@ impl RegAllocator {
             } else {
                 self.swap_float_colors();
                 std::mem::swap(&mut self.raw_edits, &mut self.alternate_edits);
+                std::mem::swap(&mut self.piece_read, &mut self.alternate_piece_read);
                 std::mem::swap(edits, &mut self.alternate_sequence);
             }
         }
@@ -5708,9 +5763,58 @@ impl RegAllocator {
                             if it.reg == NO_REG || !it.covers(pos) {
                                 return Err(format!("internal: operand %{} at inst {i} has no register", v.0));
                             }
+                            if op.kind == OperandKind::Use && !self.piece_read.is_empty() {
+                                self.piece_read[c as usize] = true;
+                            }
                             PReg(it.reg)
                         }
                     };
+                }
+            }
+        }
+
+        if self.has_spills && !self.piece_read.is_empty() {
+            let mut is_base = if self.has_remat_base { vec![false; nv] } else { Vec::new() };
+            if self.has_remat_base {
+                for &b in &self.remat_base {
+                    if b != NONE {
+                        is_base[b as usize] = true;
+                    }
+                }
+            }
+            for v in 0..nv {
+                let rematable = self.is_remat(v as u32) || (self.has_remat_base && self.remat_base[v] != NONE);
+                if !rematable || (!is_base.is_empty() && is_base[v]) {
+                    continue;
+                }
+                let dp = self.def_pos[v];
+                if dp == NONE || (dp & 1) == 0 {
+                    continue;
+                }
+                let def_inst = dp / 2;
+                let ri = &f.insts[def_inst as usize];
+                if ri.clobber != NO_CLOBBER {
+                    continue;
+                }
+                let ops = &f.operands[ri.op_start as usize..ri.op_start as usize + ri.op_len as usize];
+                let mut single_def = true;
+                let mut saw_v = false;
+                for op in ops {
+                    if op.kind != OperandKind::Use {
+                        if op.kind == OperandKind::Def && op.reg.as_vreg() == Some(VReg(v as u32)) && !saw_v {
+                            saw_v = true;
+                        } else {
+                            single_def = false;
+                            break;
+                        }
+                    }
+                }
+                if !single_def || !saw_v || self.child_start[v] == self.child_start[v + 1] {
+                    continue;
+                }
+                let first = self.child_at(v as u32, dp);
+                if self.intervals[first as usize].reg != NO_REG && !self.piece_read[first as usize] {
+                    out.dead_remat_defs.push((v as u32, def_inst));
                 }
             }
         }

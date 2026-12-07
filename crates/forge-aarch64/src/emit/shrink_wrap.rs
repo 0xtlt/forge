@@ -473,6 +473,7 @@ fn analyze_guard_block(
         let mut mi = lc.insts[i as usize];
         // Sink pure copies/constants/addresses/in-arg loads into callee-saved regs.
         match mi {
+            MInst::Mov { rd, rm } if rd == rm => continue,
             MInst::Mov { rd, rm } if !rd.is_virtual() && !rm.is_virtual() && callee_saved.contains(rd.to_preg()) => {
                 let sp = rm.to_preg();
                 if deferred_only.contains(sp) { return None; }

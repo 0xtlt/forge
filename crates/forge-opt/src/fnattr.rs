@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use forge_ir::*;
 
 use crate::alias::{Base, decompose};
-use crate::util::{edge, num_edges};
+use crate::util::{edge, iconst_of, num_edges};
 
 /// Parameters beyond this index are never `nocapture`/`readonly`.
 pub const MAX_ARGS: usize = 30;
@@ -365,6 +365,8 @@ pub fn summarize(f: &Function, me: FuncId, decls: &ModuleDecls, lookup: &dyn Fn(
 #[derive(Default)]
 struct FnAttrScratch {
     taint: Vec<u32>,
+    taint2: Vec<u32>,
+    root: Vec<u8>,
     seen: Vec<bool>,
 }
 
@@ -373,9 +375,316 @@ thread_local! {
 }
 
 fn recycle_scratch(sc: FnAttrScratch) {
-    if sc.taint.capacity() <= 1 << 16 && sc.seen.capacity() <= 1 << 16 {
+    if sc.taint.capacity() <= 1 << 16
+        && sc.taint2.capacity() <= 1 << 16
+        && sc.root.capacity() <= 1 << 16
+        && sc.seen.capacity() <= 1 << 16
+    {
         let _ = FNATTR_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
     }
+}
+
+const FNATTR_ROOT_UNSET: u8 = u8::MAX - 1;
+const FNATTR_ROOT_MIXED: u8 = u8::MAX;
+
+#[inline]
+fn meet_fnattr_root(a: u8, b: u8) -> u8 {
+    if a == FNATTR_ROOT_UNSET {
+        b
+    } else if b == FNATTR_ROOT_UNSET || a == b {
+        a
+    } else {
+        FNATTR_ROOT_MIXED
+    }
+}
+
+/// Refines `taint` when a function subtracts two pointers cleanly derived from
+/// the same pointer parameter (`p_end - p_start`, e.g. slice length passed to
+/// `memcpy`). Shifting `param_k` by `+delta` shifts both operands by `+delta`,
+/// so `p_end - p_start` is invariant under `param_k` as long as `param_k`'s
+/// numeric address is not leaked into comparisons or control flow.
+fn cancel_same_root_subs(
+    f: &Function,
+    entry: Block,
+    ptrs: u32,
+    paths: Option<&EffectPaths>,
+    sc: &mut FnAttrScratch,
+) {
+    let nv = f.values.len();
+    sc.root.clear();
+    sc.root.resize(nv, FNATTR_ROOT_MIXED);
+    for (k, &p) in f.block_params(entry).iter().enumerate().take(MAX_ARGS) {
+        if ptrs >> k & 1 != 0 {
+            sc.root[p.index()] = k as u8;
+        }
+    }
+    for &b in &f.layout {
+        if b == entry || paths.is_some_and(|p| !p.live.contains(b.index())) {
+            continue;
+        }
+        for &pv in f.block_params(b) {
+            sc.root[pv.index()] = FNATTR_ROOT_UNSET;
+        }
+    }
+    // 1. Compute clean affine roots (`param_k + offset_independent_of_k`) using
+    //    the conservative raw `sc.taint`.
+    let mut converged = false;
+    for round in 0..32 {
+        let mut changed = false;
+        let mut has_back = false;
+        if round == 0 {
+            sc.seen.fill(false);
+        }
+        for &b in &f.layout {
+            if paths.is_some_and(|p| !p.live.contains(b.index())) {
+                continue;
+            }
+            if round == 0 {
+                sc.seen[b.index()] = true;
+            }
+            for &i in f.block_insts(b) {
+                let d = f.inst(i);
+                match *d {
+                    InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
+                        let count = if paths.is_some_and(|p| p.no_unwind.contains(b.index())) { 1 } else { num_edges(f, i) };
+                        for e in 0..count {
+                            let bc = edge(f, i, e);
+                            if round == 0 && sc.seen[bc.block.index()] {
+                                has_back = true;
+                            }
+                            for (k, &a) in f.list(bc.args).iter().enumerate() {
+                                let pv = f.block_params(bc.block)[k];
+                                let m = meet_fnattr_root(sc.root[pv.index()], sc.root[f.resolve(a).index()]);
+                                if m != sc.root[pv.index()] {
+                                    sc.root[pv.index()] = m;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
+                        let r = sc.root[f.resolve(arg).index()];
+                        let dst = f.first_result(i).index();
+                        if sc.root[dst] != r {
+                            sc.root[dst] = r;
+                            changed = true;
+                        }
+                    }
+                    InstData::Select { args: [a, b_val], .. } => {
+                        let r = meet_fnattr_root(sc.root[f.resolve(a).index()], sc.root[f.resolve(b_val).index()]);
+                        let dst = f.first_result(i).index();
+                        if sc.root[dst] != r {
+                            sc.root[dst] = r;
+                            changed = true;
+                        }
+                    }
+                    InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                        let (x, y) = (f.resolve(x), f.resolve(y));
+                        let (rx, ry) = (sc.root[x.index()], sc.root[y.index()]);
+                        let r = if (rx as usize) < MAX_ARGS && sc.taint[y.index()] & (1u32 << rx) == 0 {
+                            rx
+                        } else if (ry as usize) < MAX_ARGS && sc.taint[x.index()] & (1u32 << ry) == 0 {
+                            ry
+                        } else {
+                            FNATTR_ROOT_MIXED
+                        };
+                        let dst = f.first_result(i).index();
+                        if sc.root[dst] != r {
+                            sc.root[dst] = r;
+                            changed = true;
+                        }
+                    }
+                    InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
+                        let (x, y) = (f.resolve(x), f.resolve(y));
+                        let rx = sc.root[x.index()];
+                        let r = if (rx as usize) < MAX_ARGS && sc.taint[y.index()] & (1u32 << rx) == 0 {
+                            rx
+                        } else {
+                            FNATTR_ROOT_MIXED
+                        };
+                        let dst = f.first_result(i).index();
+                        if sc.root[dst] != r {
+                            sc.root[dst] = r;
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !changed || (round == 0 && !has_back) {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return;
+    }
+    // 2. Check which pointer params may leak numeric address bits via compares
+    //    or control flow (other than same-root pointer compares or null checks).
+    let mut leaked = 0u32;
+    let is_zero = |v: Value| iconst_of(f, v).is_some_and(|(_, k)| k == 0);
+    for &b in &f.layout {
+        if paths.is_some_and(|p| !p.live.contains(b.index())) {
+            continue;
+        }
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Icmp { cc, args: [x, y] } => {
+                    let (x, y) = (f.resolve(x), f.resolve(y));
+                    let (rx, ry) = (sc.root[x.index()], sc.root[y.index()]);
+                    let (tx, ty) = (sc.taint[x.index()], sc.taint[y.index()]);
+                    if (rx as usize) < MAX_ARGS
+                        && rx == ry
+                        && matches!(cc, IntCC::Eq | IntCC::Ne | IntCC::Ult | IntCC::Ule | IntCC::Ugt | IntCC::Uge)
+                    {
+                        leaked |= (tx | ty) & !(1u32 << rx);
+                    } else if matches!(cc, IntCC::Eq | IntCC::Ne) && (rx as usize) < MAX_ARGS && is_zero(y) {
+                        leaked |= tx & !(1u32 << rx);
+                    } else if matches!(cc, IntCC::Eq | IntCC::Ne) && (ry as usize) < MAX_ARGS && is_zero(x) {
+                        leaked |= ty & !(1u32 << ry);
+                    } else {
+                        leaked |= tx | ty;
+                    }
+                }
+                InstData::Fcmp { args: [x, y], .. } => {
+                    leaked |= sc.taint[f.resolve(x).index()] | sc.taint[f.resolve(y).index()];
+                }
+                InstData::Brif { cond, .. } => {
+                    leaked |= sc.taint[f.resolve(cond).index()];
+                }
+                InstData::Select { cond, .. } => {
+                    leaked |= sc.taint[f.resolve(cond).index()];
+                }
+                InstData::Switch { arg, .. } => {
+                    leaked |= sc.taint[f.resolve(arg).index()];
+                }
+                _ => {}
+            }
+        }
+    }
+    // Verify at least one `isub` actually cancels a non-leaked param bit.
+    let mut can_cancel = false;
+    for &b in &f.layout {
+        if paths.is_some_and(|p| !p.live.contains(b.index())) {
+            continue;
+        }
+        for &i in f.block_insts(b) {
+            if let InstData::Binary { op: BinaryOp::Isub, args: [x, y] } = *f.inst(i) {
+                let rx = sc.root[f.resolve(x).index()];
+                if (rx as usize) < MAX_ARGS && rx == sc.root[f.resolve(y).index()] && leaked & (1u32 << rx) == 0 {
+                    can_cancel = true;
+                    break;
+                }
+            }
+        }
+        if can_cancel {
+            break;
+        }
+    }
+    if !can_cancel {
+        return;
+    }
+    // 3. Recompute monotone taint with same-root `isub` cancellation applied.
+    sc.taint2.clear();
+    sc.taint2.resize(nv, 0);
+    for (k, &p) in f.block_params(entry).iter().enumerate().take(MAX_ARGS) {
+        if ptrs >> k & 1 != 0 {
+            sc.taint2[p.index()] = 1 << k;
+        }
+    }
+    for round in 0..=32 {
+        if round == 32 {
+            return;
+        }
+        let mut changed = false;
+        let mut has_back = false;
+        if round == 0 {
+            sc.seen.fill(false);
+        }
+        for &b in &f.layout {
+            if paths.is_some_and(|p| !p.live.contains(b.index())) {
+                continue;
+            }
+            if round == 0 {
+                sc.seen[b.index()] = true;
+            }
+            for &i in f.block_insts(b) {
+                let d = f.inst(i);
+                match *d {
+                    InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
+                        let count = if paths.is_some_and(|p| p.no_unwind.contains(b.index())) { 1 } else { num_edges(f, i) };
+                        for e in 0..count {
+                            let bc = edge(f, i, e);
+                            if round == 0 && sc.seen[bc.block.index()] {
+                                has_back = true;
+                            }
+                            for (k, &a) in f.list(bc.args).iter().enumerate() {
+                                let t = sc.taint2[f.resolve(a).index()];
+                                let pv = f.block_params(bc.block)[k];
+                                if t & !sc.taint2[pv.index()] != 0 {
+                                    sc.taint2[pv.index()] |= t;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    InstData::Iconst { .. }
+                    | InstData::Fconst { .. }
+                    | InstData::Vconst { .. }
+                    | InstData::StackAddr { .. }
+                    | InstData::SymbolAddr { .. }
+                    | InstData::TlsAddr { .. }
+                    | InstData::VariadicStart
+                    | InstData::LandingPad
+                    | InstData::Fence { .. }
+                    | InstData::Trap { .. }
+                    | InstData::Icmp { .. }
+                    | InstData::Fcmp { .. }
+                    | InstData::Load { .. }
+                    | InstData::AtomicLoad { .. }
+                    | InstData::AtomicRmw { .. }
+                    | InstData::AtomicCas { .. }
+                    | InstData::Call { .. }
+                    | InstData::CallIndirect { .. } => {}
+                    InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
+                        let (x, y) = (f.resolve(x), f.resolve(y));
+                        let mut t = sc.taint2[x.index()] | sc.taint2[y.index()];
+                        let rx = sc.root[x.index()];
+                        if (rx as usize) < MAX_ARGS && rx == sc.root[y.index()] && leaked & (1u32 << rx) == 0 {
+                            t &= !(1u32 << rx);
+                        }
+                        if t != 0 {
+                            let r = f.first_result(i);
+                            if t & !sc.taint2[r.index()] != 0 {
+                                sc.taint2[r.index()] |= t;
+                                changed = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        if f.num_results(i) == 0 {
+                            continue;
+                        }
+                        let mut t = 0;
+                        f.for_each_arg(i, |v| t |= sc.taint2[f.resolve(v).index()]);
+                        if t != 0 {
+                            for r in f.inst_results(i) {
+                                if t & !sc.taint2[r.index()] != 0 {
+                                    sc.taint2[r.index()] |= t;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed || (round == 0 && !has_back) {
+            break;
+        }
+    }
+    std::mem::swap(&mut sc.taint, &mut sc.taint2);
 }
 
 fn summarize_on_paths(
@@ -414,6 +723,7 @@ fn summarize_on_paths(
         }
     }
     let mut recursive = false;
+    let mut has_tainted_sub = false;
     {
         sc.seen.clear();
         sc.seen.resize(f.blocks.len(), false);
@@ -474,6 +784,12 @@ fn summarize_on_paths(
                             if f.num_results(i) == 0 {
                                 continue;
                             }
+                            if let InstData::Binary { op: BinaryOp::Isub, args: [x, y] } = *d {
+                                let (tx, ty) = (taint[f.resolve(x).index()], taint[f.resolve(y).index()]);
+                                if tx & ty != 0 {
+                                    has_tainted_sub = true;
+                                }
+                            }
                             let mut t = 0;
                             f.for_each_arg(i, |v| t |= taint[f.resolve(v).index()]);
                             if t != 0 {
@@ -497,6 +813,9 @@ fn summarize_on_paths(
                 return Some(Summary::default());
             }
         }
+    }
+    if has_tainted_sub {
+        cancel_same_root_subs(f, entry, ptrs, paths, &mut sc);
     }
     // Self-recursion: assume the best and shrink until stable.
     let mut assume = Summary { no_write: true, ret_fresh: false, nocapture: ptrs, readonly: ptrs };
@@ -987,5 +1306,131 @@ block2: cold
         let id = m.decls.func_by_name("f").unwrap();
         let s = table.get(id).unwrap();
         assert!(table.nounwind(id) && s.no_write && s.arg_readonly(0), "{s:?}");
+    }
+
+    #[test]
+    fn same_root_ptr_diff_memcpy_len_preserves_nocapture_and_hoists_pivot() {
+        // Mirrors `stable::drift::sort` + `stable::quicksort`:
+        // `drift` computes `len = end - start` on `scratch` (arg 1) and passes
+        // it to `memcpy`, and mutually recurses with `qsort`. Because both
+        // pointers derive cleanly from `scratch` without leaking its address,
+        // `scratch` stays `nocapture` in both functions so `qsort` does not
+        // taint its pivot load with `scratch` across the recursive call.
+        let src = r#"
+decl @pick_pivot(i64) -> i64 import
+func @drift(i64, i64, i64) local noinline {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 8
+  v4 = iadd v1, v2
+  jump block1(v1, v4, v0)
+block1(v5: i64, v6: i64, v7: i64):
+  v8 = icmp ne v6, v5
+  brif v8, block2, block3
+block2:
+  v9 = load.i64 v5
+  store v9, v7
+  v10 = iadd v5, v3
+  v11 = iadd v7, v3
+  v12 = icmp eq v10, v6
+  brif v12, block3, block4
+block4:
+  call @qsort(v11, v1, v2)
+  jump block1(v10, v6, v11)
+block3:
+  v13 = isub v6, v5
+  memcpy v7, v5, v13
+  return
+}
+func @qsort(i64, i64, i64) local noinline {
+  noalias_args 0 1
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 8
+  v4 = iconst.i64 0
+  jump block1(v0, v2)
+block1(v5: i64, v6: i64):
+  v7 = icmp ule v6, v3
+  brif v7, block2, block3
+block2:
+  call @drift(v5, v1, v6)
+  return
+block3:
+  v8 = call @pick_pivot(v5)
+  v9 = isub v8, v5
+  v10 = iadd v5, v9
+  v11 = load.i32 notrap v10
+  jump block4(v4)
+block4(v12: i64):
+  v13 = icmp ult v12, v6
+  brif v13, block5, block6
+block5:
+  v14 = load.i32 notrap v10
+  v15 = iadd v1, v12
+  store v14, v15
+  v16 = iadd v12, v3
+  jump block4(v16)
+block6:
+  v17 = isub v6, v3
+  call @qsort(v5, v1, v17)
+  jump block1(v5, v17)
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        let table = solve_module(&m.bodies, &m.decls).unwrap();
+        let drift = m.decls.func_by_name("drift").unwrap();
+        let qsort = m.decls.func_by_name("qsort").unwrap();
+        assert!(table.get(drift).unwrap().arg_nocapture(1), "drift scratch must be nocapture: {:?}", table.get(drift));
+        assert!(table.get(qsort).unwrap().arg_nocapture(1), "qsort scratch must be nocapture: {:?}", table.get(qsort));
+
+        let cx = crate::PassCtx {
+            decls: &m.decls,
+            level: crate::OptLevel::O3,
+            attrs: Some(AttrView { table: &table, hidden: None }),
+        };
+        let f = m.bodies[qsort.index()].as_mut().unwrap();
+        crate::run_passes(&["licm", "cse"], f, &cx);
+        let loads = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. })).count();
+        assert_eq!(loads, 1, "redundant pivot load inside loop should be eliminated:\n{f}");
+    }
+
+    #[test]
+    fn leaked_or_cross_param_ptr_diff_still_captures() {
+        // Negative 1: leaking an address bit into control flow before `q - p`
+        // prevents canceling `p`'s taint on `isub`.
+        let leaked_src = r#"
+func @leaked(i64, i64) local {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 1
+  v3 = iconst.i64 0
+  v4 = band v1, v2
+  v5 = icmp ne v4, v3
+  v6 = iadd v1, v2
+  v7 = select v5, v6, v1
+  v8 = isub v7, v1
+  memcpy v0, v1, v8
+  return
+}
+"#;
+        let m = parse_module(leaked_src).unwrap();
+        verify_module(&m).unwrap();
+        let table = solve_module(&m.bodies, &m.decls).unwrap();
+        let id = m.decls.func_by_name("leaked").unwrap();
+        assert!(!table.get(id).unwrap().arg_nocapture(1), "leaked address diff must not be nocapture: {:?}", table.get(id));
+
+        // Negative 2: subtracting two different pointer params does not cancel either.
+        let cross_src = r#"
+func @cross(i64, i64) local {
+block0(v0: i64, v1: i64):
+  v2 = isub v1, v0
+  memcpy v0, v1, v2
+  return
+}
+"#;
+        let m2 = parse_module(cross_src).unwrap();
+        verify_module(&m2).unwrap();
+        let table2 = solve_module(&m2.bodies, &m2.decls).unwrap();
+        let id2 = m2.decls.func_by_name("cross").unwrap();
+        assert!(!table2.get(id2).unwrap().arg_nocapture(0), "cross-param diff must not be nocapture(0): {:?}", table2.get(id2));
+        assert!(!table2.get(id2).unwrap().arg_nocapture(1), "cross-param diff must not be nocapture(1): {:?}", table2.get(id2));
     }
 }

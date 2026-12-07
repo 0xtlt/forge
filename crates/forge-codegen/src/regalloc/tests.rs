@@ -393,6 +393,9 @@ fn run_alloc(p: &Prog, o: &RaOutput, env: &RegEnv, seed: u64) -> Vec<u64> {
             }
             let ri = f.insts[i as usize];
             let al = |k: usize| o.allocs[ri.op_start as usize + k].index();
+            if o.dead_remat_defs.iter().any(|&(_, d)| d == i) {
+                continue;
+            }
             match p.insts[i as usize] {
                 TI::Const(_, c) => regs[al(0)] = c,
                 TI::AddImm(_, _, k) => regs[al(0)] = regs[al(1)].wrapping_add(k),
@@ -2231,6 +2234,16 @@ fn remat_base_avoids_spill_slot_when_base_stays_live() {
         o.edits.iter().any(|e| matches!(e.from, Loc::RematBase(v, Some(_)) if v == derived.0)),
         "expected RematBase edit for derived: {:?}",
         o.edits
+    );
+    assert!(
+        o.dead_remat_defs.iter().any(|&(v, _)| v == derived.0),
+        "expected dead_remat_defs to include rematerialized AddImm `derived`: {:?}",
+        o.dead_remat_defs
+    );
+    assert!(
+        !o.dead_remat_defs.iter().any(|&(v, _)| v == base.0),
+        "base is still live for RematBase and must not be marked dead: {:?}",
+        o.dead_remat_defs
     );
 }
 
