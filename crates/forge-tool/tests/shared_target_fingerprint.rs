@@ -125,6 +125,70 @@ impl Sandbox {
         Sandbox(dir)
     }
 
+    fn new_shared_host_target_workspace(name: &str) -> Sandbox {
+        let dir = std::env::temp_dir().join(format!("forge-shared-target-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let proj = dir.join("proj");
+        for sub in ["shared/src", "bh_real/src", "pm/src", "app/src"] {
+            fs::create_dir_all(proj.join(sub)).unwrap();
+        }
+        fs::write(
+            proj.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"shared\", \"bh_real\", \"pm\", \"app\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("shared/Cargo.toml"),
+            "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("shared/src/lib.rs"),
+            "#[inline(never)]\npub fn val(n: u64) -> u64 { n.wrapping_mul(7).wrapping_add(3) }\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("bh_real/Cargo.toml"),
+            "[package]\nname = \"bh_real\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("bh_real/src/lib.rs"),
+            "pub fn tag() -> &'static str { \"renamed-host\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("pm/Cargo.toml"),
+            "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n[dependencies]\nshared = { path = \"../shared\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("pm/src/lib.rs"),
+            "extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro]\npub fn magic(_: TokenStream) -> TokenStream {\n    format!(\"{}u64\", shared::val(5)).parse().unwrap()\n}\n",
+        )
+        .unwrap();
+        let log_file = dir.join("build_script_runs.log");
+        fs::write(
+            proj.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nshared = { path = \"../shared\" }\npm = { path = \"../pm\" }\n[build-dependencies]\nshared = { path = \"../shared\" }\nbhren = { package = \"bh_real\", path = \"../bh_real\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("app/build.rs"),
+            format!(
+                "use std::io::Write;\nfn main() {{\n    let mut f = std::fs::OpenOptions::new().create(true).append(true).open({:?}).unwrap();\n    writeln!(f, \"run\").unwrap();\n    println!(\"cargo:rustc-env=TAG={{}}-{{}}\", bhren::tag(), shared::val(2));\n    println!(\"cargo:rerun-if-changed=build.rs\");\n}}\n",
+                log_file
+            ),
+        )
+        .unwrap();
+        fs::write(
+            proj.join("app/src/main.rs"),
+            "fn main() {\n    println!(\"{} {}\", env!(\"TAG\"), shared::val(std::hint::black_box(pm::magic!())));\n}\n",
+        )
+        .unwrap();
+        Sandbox(dir)
+    }
+
     fn clean_env(cmd: &mut Command) {
         for (name, _) in std::env::vars_os() {
             let name = name.to_string_lossy().into_owned();
@@ -430,4 +494,55 @@ fn shared_target_handles_custom_profile_target_triple_and_target_dir() {
     assert!(f_alt.status.success(), "{f_alt_err}");
     assert!(f_alt_err.contains("Compiling demo"), "CARGO_TARGET_DIR reused cargo artifact:\n{f_alt_err}");
     assert_ne!(fs::read(&alt_bin).unwrap(), c_alt_bytes);
+}
+
+#[test]
+fn shared_host_target_dep_and_renamed_build_dep_settle_in_one_run() {
+    let Some(plugin) = find_matching_backend() else {
+        return;
+    };
+    let sb = Sandbox::new_shared_host_target_workspace("shared-host-target");
+    let bin = sb.binary_path("target/debug/app");
+
+    // 1. Plain `cargo build -p app` compiles everything with LLVM.
+    let cb = sb.cargo(&["build", "-p", "app", "--offline"], &[]);
+    let cb_err = String::from_utf8_lossy(&cb.stderr);
+    assert!(cb.status.success(), "{cb_err}");
+    assert_eq!(sb.build_script_runs(), 1);
+    let cargo_bytes = fs::read(&bin).unwrap();
+    let expected = Command::new(&bin).output().unwrap();
+    assert!(expected.status.success());
+    assert_eq!(String::from_utf8_lossy(&expected.stdout).trim(), "renamed-host-17 269");
+
+    // 2. First `forge build -p app`: rebuilds `shared` + `app` (and Cargo cascades
+    //    `pm` and `build.rs` in the SAME run because both hash + dep files are deleted),
+    //    while preserving the renamed host-only build-dep `bh_real`.
+    let fb1 = sb.forge(&["build", "-p", "app", "--no-store", "--offline"], Some(&plugin), &[]);
+    let fb1_err = String::from_utf8_lossy(&fb1.stderr);
+    assert!(fb1.status.success(), "{fb1_err}");
+    assert!(fb1_err.contains("Compiling shared"), "expected shared to rebuild with Forge:\n{fb1_err}");
+    assert!(fb1_err.contains("Compiling app"), "expected app to rebuild with Forge:\n{fb1_err}");
+    assert!(
+        !fb1_err.contains("Compiling bh_real"),
+        "renamed host-only build-dep `bh_real` must not be invalidated/rebuilt:\n{fb1_err}"
+    );
+    let forge_bytes = fs::read(&bin).unwrap();
+    assert_ne!(forge_bytes, cargo_bytes, "expected distinct binary from Forge backend vs Cargo LLVM");
+    let forge_out = Command::new(&bin).output().unwrap();
+    assert_eq!(forge_out.stdout, expected.stdout);
+    let runs_after_fb1 = sb.build_script_runs();
+
+    // 3. Second (warm) `forge build -p app`: MUST rebuild ZERO units and NOT re-run `build.rs`.
+    let fb2 = sb.forge(&["build", "-p", "app", "--no-store", "--offline"], Some(&plugin), &[]);
+    let fb2_err = String::from_utf8_lossy(&fb2.stderr);
+    assert!(fb2.status.success(), "{fb2_err}");
+    assert!(
+        !fb2_err.contains("Compiling") && !fb2_err.contains("Checking"),
+        "warm forge build unexpectedly rebuilt units after shared host+target dep switch:\n{fb2_err}"
+    );
+    assert_eq!(
+        sb.build_script_runs(),
+        runs_after_fb1,
+        "warm forge build unexpectedly re-ran build.rs:\n{fb2_err}"
+    );
 }
