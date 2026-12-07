@@ -194,7 +194,7 @@ pub struct Reloc {
     pub addend: i64,
 }
 
-/// Unwind information for one function.
+/// Per-function unwind information and object-writer metadata.
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub enum UnwindInfo {
     #[default]
