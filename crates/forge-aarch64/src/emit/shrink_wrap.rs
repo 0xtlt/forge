@@ -405,7 +405,7 @@ fn analyze_guard_block(
                     }
                     e.from = Loc::Reg(real_src);
                 }
-                Loc::Stack(_) => return None,
+                Loc::Stack(_) | Loc::RematBase(_, _) => return None,
                 Loc::Remat(v) => {
                     let di = remat_def.get(v as usize).copied().unwrap_or(NONE);
                     if di == NONE || !remat_inst_frame_free(lc.insts[di as usize], &lc.call_infos, callee_saved) {
@@ -420,9 +420,8 @@ fn analyze_guard_block(
                         return None;
                     }
                 }
-                Loc::Stack(_) => return None,
+                Loc::Stack(_) | Loc::Remat(_) | Loc::RematBase(_, _) => return None,
                 Loc::Scratch => {}
-                Loc::Remat(_) => return None,
             }
             pre_edits.push(e);
         }
@@ -599,7 +598,7 @@ fn analyze_ret_block(
                     if is_forbidden_reg(real, callee_saved) { return None; }
                     e.from = Loc::Reg(real);
                 }
-                Loc::Stack(_) => return None,
+                Loc::Stack(_) | Loc::RematBase(_, _) => return None,
                 Loc::Remat(v) => {
                     let di = remat_def.get(v as usize).copied().unwrap_or(NONE);
                     if di == NONE || !remat_inst_frame_free(lc.insts[di as usize], &lc.call_infos, callee_saved) {
@@ -613,7 +612,7 @@ fn analyze_ret_block(
                     if is_forbidden_reg(dst, callee_saved) || deferred_only.contains(dst) { return None; }
                     clear_alias_source(&mut alias, dst);
                 }
-                Loc::Stack(_) | Loc::Remat(_) => return None,
+                Loc::Stack(_) | Loc::Remat(_) | Loc::RematBase(_, _) => return None,
                 Loc::Scratch => {}
             }
             pre_edits.push(e);
@@ -698,7 +697,9 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
     let mut ek = edits.partition_point(|e| e.gap < mb.start);
     while ek < edits.len() && edits[ek].gap < mb.end {
         let e = edits[ek];
-        if matches!(e.from, Loc::Stack(_)) || matches!(e.to, Loc::Stack(_)) {
+        if matches!(e.from, Loc::Stack(_) | Loc::RematBase(_, _))
+            || matches!(e.to, Loc::Stack(_) | Loc::Remat(_) | Loc::RematBase(_, _))
+        {
             return false;
         }
         if let Loc::Reg(dst) = e.to && is_forbidden_reg(dst, callee_saved) {
@@ -881,8 +882,9 @@ pub(super) fn plan(
         let mut ek = edits.partition_point(|e| e.gap < mb.start);
         while ek < edits.len() && edits[ek].gap < mb.end {
             for loc in [edits[ek].from, edits[ek].to] {
-                if let Loc::Reg(p) = loc {
-                    busy.insert(p);
+                match loc {
+                    Loc::Reg(p) | Loc::RematBase(_, Some(p)) => busy.insert(p),
+                    Loc::Stack(_) | Loc::Scratch | Loc::Remat(_) | Loc::RematBase(_, None) => {}
                 }
             }
             ek += 1;
@@ -1325,5 +1327,42 @@ mod tests {
         let frame = test_frame();
 
         assert!(plan(&lc, &frame, &forward, &[], &[], &[], &live).is_none(), "ret block reading register sunk in guard1 must refuse shrink-wrap");
+    }
+
+    #[test]
+    fn remat_base_edit_is_handled_soundly() {
+        use forge_codegen::RegClass;
+
+        let x0 = Reg::preg(regs::x(0));
+        let x1 = Reg::preg(regs::x(1));
+        let guard = [MInst::CondBr { kind: CondBrKind::Zero(x0, Size::X), taken: 1, not_taken: 2 }];
+        let ret_blk = [MInst::Mov { rd: x0, rm: x1 }, MInst::Ret { info: 0 }];
+        let body_blk = [MInst::Call { target: RelocTarget::Func(FuncId::new(0)), info: 1 }, MInst::Ret { info: 0 }];
+        let (lc, forward, live) = build_lc(&[(0, &guard), (1, &ret_blk), (2, &body_blk)]);
+        let frame = test_frame();
+
+        // Guard edit with `Loc::RematBase(_, Some(reg))` declines shrink-wrapping cleanly.
+        let guard_edit = [Edit { gap: 0, from: Loc::RematBase(0, Some(regs::x(0))), to: Loc::Reg(regs::x(9)), class: RegClass::Int }];
+        assert!(plan(&lc, &frame, &forward, &guard_edit, &[], &[], &live).is_none());
+
+        // Guard edit with `Loc::RematBase(_, None)` (scratch base) declines cleanly.
+        let scratch_edit = [Edit { gap: 0, from: Loc::RematBase(0, None), to: Loc::Reg(regs::x(9)), class: RegClass::Int }];
+        assert!(plan(&lc, &frame, &forward, &scratch_edit, &[], &[], &live).is_none());
+
+        // Early-return edit with `Loc::RematBase(_, Some(reg))` declines cleanly.
+        let ret_edit = [Edit { gap: 1, from: Loc::RematBase(0, Some(regs::x(1))), to: Loc::Reg(regs::x(0)), class: RegClass::Int }];
+        assert!(plan(&lc, &frame, &forward, &ret_edit, &[], &[], &live).is_none());
+
+        // Second guard block with `Loc::RematBase` stops guard extension and stays post-prologue.
+        let guard0 = [MInst::CondBr { kind: CondBrKind::Zero(x0, Size::X), taken: 2, not_taken: 1 }];
+        let guard1 = [MInst::CondBr { kind: CondBrKind::Zero(x1, Size::X), taken: 2, not_taken: 3 }];
+        let (lc2, forward2, live2) = build_lc(&[(0, &guard0), (1, &guard1), (2, &ret_blk), (3, &body_blk)]);
+        let g1_edit = [Edit { gap: 1, from: Loc::RematBase(0, Some(regs::x(9))), to: Loc::Reg(regs::x(10)), class: RegClass::Int }];
+        let p = plan(&lc2, &frame, &forward2, &g1_edit, &[], &[], &live2).expect("guard0 alone should still shrink-wrap");
+        assert!(p.post_blocks.contains(&1), "guard1 containing RematBase must stay post-prologue");
+        assert!(
+            p.pre_blocks.iter().all(|pb| pb.edits.iter().all(|e| !matches!(e.from, Loc::RematBase(_, _)))),
+            "pre_blocks must not contain RematBase edits"
+        );
     }
 }
