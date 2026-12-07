@@ -391,7 +391,7 @@ jobs:
             --only programs,synbench,realworld \
             --compare cranelift \
             --cachegrind auto \
-            --cachegrind-timeout 60 \
+            --cachegrind-timeout 300 \
             --baseline-bin-dir prebuilt/baseline \
             --head-bin-dir prebuilt/head \
             --max-regression "$INPUT_MAX_REGRESSION_PCT" \

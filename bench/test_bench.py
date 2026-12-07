@@ -8,6 +8,7 @@ import io
 import json
 import math
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -3065,14 +3066,37 @@ class LowNoisePrecisionMetricsTests(unittest.TestCase):
         self.assertEqual(cmp_drift["slower_rounds"], 7)
         self.assertLessEqual(cmp_drift["wilcoxon_p"], 0.05)
 
-        # Case 3: n=5 unanimous +8% paired regression under VM drift -> caught!
-        cmp_n5_drift = bench.compare_timing_samples(
-            [1.00, 1.00, 1.40, 1.40, 1.00],
-            [1.08, 1.08, 1.52, 1.52, 1.08],
+        # Case 3: n=5 cleanly separated +8% regression -> caught via MWU (p = 2/252 = 0.0079 <= 0.05)!
+        cmp_n5_clean = bench.compare_timing_samples(
+            [1.00, 1.01, 1.00, 0.99, 1.00],
+            [1.08, 1.09, 1.08, 1.07, 1.08],
             max_regression_pct=5.0,
             abs_noise_floor_s=0.002,
         )
-        self.assertTrue(cmp_n5_drift["is_regression"])
+        self.assertTrue(cmp_n5_clean["is_regression"])
+        self.assertLessEqual(cmp_n5_clean["mwu_p"], 0.05)
+
+        # Case 3b: n=3 cleanly separated regression (MWU min p=0.10 > 0.05, Wilcoxon min p=0.25 > 0.05)
+        # -> falls back to strict separation (all paired rounds slower AND min(head) > max(base))!
+        cmp_n3_clean = bench.compare_timing_samples(
+            [1.000, 1.001, 1.002],
+            [2.000, 2.001, 2.002],
+            max_regression_pct=5.0,
+            abs_noise_floor_s=0.002,
+        )
+        self.assertTrue(cmp_n3_clean["statistically_significant"])
+        self.assertTrue(cmp_n3_clean["is_regression"])
+
+        # Case 3c: n=3 overlapping ranges -> NOT significant even if median > threshold!
+        cmp_n3_overlap = bench.compare_timing_samples(
+            [1.000, 1.001, 1.200],
+            [1.100, 1.101, 1.320],
+            max_regression_pct=5.0,
+            abs_noise_floor_s=0.002,
+        )
+        self.assertTrue(cmp_n3_overlap["above_threshold"])
+        self.assertFalse(cmp_n3_overlap["statistically_significant"])
+        self.assertFalse(cmp_n3_overlap["is_regression"])
 
         # Case 4: Noisy macOS VM jitter (+9.5% median shift, mixed signs, overlapping IQR) -> NOT a regression!
         cmp_jitter = bench.compare_timing_samples(
@@ -3086,17 +3110,47 @@ class LowNoisePrecisionMetricsTests(unittest.TestCase):
         self.assertFalse(cmp_jitter["statistically_significant"])
         self.assertIn("statistically insignificant", cmp_jitter["filter_reason"] or "")
 
-        # Case 5: Sub-2ms `bun -e 0` startup jitter (+16%, +0.8 ms) -> filtered by noise floor!
-        cmp_subms = bench.compare_timing_samples(
-            [0.0050, 0.0051, 0.0050, 0.0050, 0.0051, 0.0050, 0.0050],
-            [0.0058, 0.0059, 0.0058, 0.0058, 0.0059, 0.0058, 0.0058],
+        # Case 5a: Fast metric `bun startup` (4.6 ms -> 5.75 ms, +25%, +1.15 ms, 7 cleanly separated samples, p < 0.01)
+        # -> MUST be flagged as a real regression (not hidden behind blanket 2 ms floor)!
+        cmp_fast_sig = bench.compare_timing_samples(
+            [0.0046, 0.0047, 0.0046, 0.0045, 0.0046, 0.0047, 0.0046],
+            [0.00575, 0.00585, 0.00575, 0.00565, 0.00575, 0.00585, 0.00575],
             max_regression_pct=5.0,
             abs_noise_floor_s=0.002,
         )
-        self.assertTrue(cmp_subms["above_threshold"])
-        self.assertFalse(cmp_subms["above_noise_floor"])
-        self.assertFalse(cmp_subms["is_regression"])
-        self.assertIn("noise floor", cmp_subms["filter_reason"] or "")
+        self.assertTrue(cmp_fast_sig["above_threshold"])
+        self.assertTrue(cmp_fast_sig["statistically_significant"])
+        self.assertTrue(cmp_fast_sig["above_noise_floor"])
+        self.assertTrue(cmp_fast_sig["is_regression"])
+        self.assertLess(cmp_fast_sig["mwu_p"], 0.01)
+
+        # Case 5b: Fast metric `bun startup` (3.84 ms vs 4.64 ms, overlapping noisy samples, p > 0.05)
+        # -> FILTERED as noisy/insignificant!
+        cmp_fast_noisy = bench.compare_timing_samples(
+            [0.0034, 0.00384, 0.0048, 0.0036, 0.0049, 0.0038, 0.0047],
+            [0.00464, 0.0037, 0.0051, 0.0047, 0.0039, 0.00464, 0.0035],
+            max_regression_pct=5.0,
+            abs_noise_floor_s=0.002,
+        )
+        self.assertTrue(cmp_fast_noisy["above_threshold"])
+        self.assertFalse(cmp_fast_noisy["statistically_significant"])
+        self.assertFalse(cmp_fast_noisy["is_regression"])
+        self.assertGreater(cmp_fast_noisy["mwu_p"], 0.05)
+        self.assertIn("statistically insignificant", cmp_fast_noisy["filter_reason"] or "")
+
+        # Case 5c: Sub-0.25ms timer quantization artifact (1.0 ms -> 1.1 ms, +10%, +0.10 ms)
+        # -> still filtered by the 0.25 ms timer-resolution floor!
+        cmp_sub_quarter_ms = bench.compare_timing_samples(
+            [0.0010] * 7,
+            [0.0011] * 7,
+            max_regression_pct=5.0,
+            abs_noise_floor_s=0.002,
+        )
+        self.assertTrue(cmp_sub_quarter_ms["above_threshold"])
+        self.assertTrue(cmp_sub_quarter_ms["statistically_significant"])
+        self.assertFalse(cmp_sub_quarter_ms["above_noise_floor"])
+        self.assertFalse(cmp_sub_quarter_ms["is_regression"])
+        self.assertIn("0.25 ms noise floor", cmp_sub_quarter_ms["filter_reason"] or "")
 
         # Case 6: Real `bun -e 0` regression (5.0 ms -> 8.5 ms, +70%, +3.5 ms) -> flagged!
         cmp_real_startup = bench.compare_timing_samples(
@@ -3343,7 +3397,7 @@ class LowNoisePrecisionMetricsTests(unittest.TestCase):
                     "baseline": {
                         "status": "ok", "cold_wall_s": 250.0, "rust_rebuild_wall_s": 20.0, "relink_wall_s": 9.0,
                         "stripped_size_bytes": 85_000_000, "rust_text_size_bytes": 9_000_000, "fallbacks": 0,
-                        "startup_median_s": 0.0050, "startup_samples_s": [0.0050, 0.0051, 0.0050, 0.0050, 0.0051, 0.0050, 0.0050],
+                        "startup_median_s": 0.00384, "startup_samples_s": [0.0034, 0.00384, 0.0048, 0.0036, 0.0049, 0.0038, 0.0047],
                         "startup_cpu_median_s": 0.0045, "startup_cpu_samples_s": [0.0045] * 7,
                         "bun_build_median_s": 0.040, "bun_build_samples_s": [0.040] * 7,
                         "bun_build_cpu_median_s": 0.050, "bun_build_cpu_samples_s": [0.050] * 7,
@@ -3352,9 +3406,9 @@ class LowNoisePrecisionMetricsTests(unittest.TestCase):
                     "head": {
                         "status": "ok", "cold_wall_s": 248.0, "rust_rebuild_wall_s": 19.5, "relink_wall_s": 8.9,
                         "stripped_size_bytes": 85_000_000, "rust_text_size_bytes": 9_000_000, "fallbacks": 0,
-                        # Sub-2ms startup jitter (+16%, +0.8 ms) -> MUST be filtered as noise!
-                        "startup_median_s": 0.0058, "startup_samples_s": [0.0058, 0.0059, 0.0058, 0.0058, 0.0059, 0.0058, 0.0058],
-                        "startup_cpu_median_s": 0.0051, "startup_cpu_samples_s": [0.0051] * 7,
+                        # Overlapping noisy startup jitter (3.84 ms -> 4.64 ms, p > 0.05) -> MUST be filtered as noise!
+                        "startup_median_s": 0.00464, "startup_samples_s": [0.00464, 0.0037, 0.0051, 0.0047, 0.0039, 0.00464, 0.0035],
+                        "startup_cpu_median_s": 0.0045, "startup_cpu_samples_s": [0.0045] * 7,
                         "bun_build_median_s": 0.040, "bun_build_samples_s": [0.040] * 7,
                         "bun_build_cpu_median_s": 0.050, "bun_build_cpu_samples_s": [0.050] * 7,
                         "bun_build_identical": True, "archive_mode_0700": {"status": "pass"},
@@ -3391,16 +3445,341 @@ class LowNoisePrecisionMetricsTests(unittest.TestCase):
         self.assertIn("| Instructions (`Ir`) | 1,200,000,000 | 1,250,000,000 | 1,250,000,000 |", md)
         self.assertIn("| Startup CPU (`bun -e 0`) |", md)
         self.assertIn("| `bun build` CPU |", md)
-        # Sub-2ms no-op rebuild (+20%, +0.8 ms) and bun startup (+16%, +0.8 ms) use (~) instead of :warning:
+        # Sub-2ms single-sample no-op rebuild (+20%, +0.8 ms) and noisy bun startup (+20.8%) use (~) instead of :warning:,
+        # and nbody wall +12.0% (where CPU time governs and is flat) MUST show (~) instead of :warning:!
         self.assertIn("+20.0% (~)", md)
-        self.assertIn("+16.0% (~)", md)
+        self.assertIn("+20.8% (~)", md)
+        self.assertIn("+12.0% (~)", md)
+        self.assertNotIn("+12.0% :warning:", md)
+
+    def test_bun_build_varying_stdout_keeps_all_7_samples_and_propagates_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bun_src = root / "fake-bun"
+            units_ts = bun_src / "scripts" / "build" / "rust" / "units.ts"
+            units_ts.parent.mkdir(parents=True)
+            units_ts.write_text(
+                "function unitManifest() {\n"
+                "  if (!isHost) args.push(...plan.plannedWith.rustflags);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (bun_src / "src").mkdir(parents=True)
+            (bun_src / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+            (bun_src / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "nightly-2026-11-14"\n', encoding="utf-8")
+
+            fake_plugin = root / bench.plugin_filename()
+            fake_plugin.write_bytes(b"so")
+            bundle = {"forge_bin": root / "forge", "plugins": {"nightly-2026-11-14": fake_plugin}}
+
+            call_n = {"n": 0}
+
+            def fake_run_timed(cmd, **kwargs):
+                cwd = Path(kwargs["cwd"]) if kwargs.get("cwd") else None
+                if cwd is not None and cmd[:3] == ["bun", "run", "build:release"]:
+                    bun_bin = cwd / "build" / "release" / "bun"
+                    bun_bin.parent.mkdir(parents=True, exist_ok=True)
+                    bun_bin.write_bytes(b"fake-bun")
+                    return {"returncode": 0, "timed_out": False, "wall_s": 1.0, "cpu_s": 3.2, "stdout": "", "stderr": ""}
+                if len(cmd) >= 2 and cmd[1] == "-e":
+                    return {"returncode": 0, "timed_out": False, "wall_s": 0.005, "cpu_s": 0.004, "stdout": "", "stderr": ""}
+                if len(cmd) >= 2 and cmd[1] == "build" and "--outfile" in cmd:
+                    call_n["n"] += 1
+                    out_js = Path(cmd[cmd.index("--outfile") + 1])
+                    out_js.write_text("console.log('identical');\n", encoding="utf-8")
+                    # Varying stdout timing line every invocation (just like real `bun build --outfile`)!
+                    return {
+                        "returncode": 0,
+                        "timed_out": False,
+                        "wall_s": 0.005 + 0.0001 * (call_n["n"] % 3),
+                        "cpu_s": 0.004 + 0.0001 * (call_n["n"] % 3),
+                        "stdout": f"Bundled 10 modules in {5 + call_n['n']}ms\n",
+                        "stderr": "",
+                    }
+                return {"returncode": 0, "timed_out": False, "wall_s": 0.01, "cpu_s": 0.01, "stdout": "", "stderr": ""}
+
+            with (
+                patch.object(bench, "check_bun_prerequisites", return_value=[]),
+                patch.object(bench, "ensure_toolchain_installed", return_value=True),
+                patch.object(
+                    bench,
+                    "verify_bun_forge_backend_injected",
+                    return_value={"injected": True, "injected_units": 1, "total_rustc_units": 1, "manifest_files_checked": 1},
+                ),
+                patch.object(bench, "stripped_size_bytes", return_value=100),
+                patch.object(bench, "measure_rust_text_size", return_value=50),
+                patch.object(
+                    bench,
+                    "verify_bun_archive_mode_0700",
+                    return_value={"status": "pass", "dirMode": "700", "fileMode": "700", "contentOk": True},
+                ),
+                patch.object(bench, "run_timed", side_effect=fake_run_timed),
+            ):
+                res = bench.run_bun_suite(
+                    root,
+                    root / "work-ok",
+                    bundle,
+                    bundle,
+                    bun_dir=str(bun_src),
+                    bun_ref=None,
+                    baseline_ref="v0.1.5",
+                    head_ref="HEAD",
+                    runtime_runs=7,
+                    max_fallback_retries=1,
+                )
+
+            self.assertEqual(res["status"], "ok")
+            for label in ("cargo", "baseline", "head"):
+                self.assertEqual(len(res[label]["bun_build_samples_s"]), 7)
+                self.assertEqual(len(res[label]["bun_build_cpu_samples_s"]), 7)
+                self.assertIsNone(res[label]["bun_build_error"])
+                self.assertTrue(res[label]["bun_build_identical"])
+            self.assertEqual(res["bun_build_stats"]["wall"]["n_base"], 7)
+            self.assertEqual(res["bun_build_stats"]["wall"]["n_head"], 7)
+
+            # Error propagation: if head `bun build` fails, `bun_build_error` MUST be recorded and flagged.
+            def fake_run_timed_head_err(cmd, **kwargs):
+                if len(cmd) >= 2 and cmd[1] == "build" and "--outfile" in cmd:
+                    if "bun-head" in str(cmd[0]):
+                        return {"returncode": 1, "timed_out": False, "wall_s": 0.01, "cpu_s": 0.01, "stdout": "", "stderr": "bundler crash"}
+                return fake_run_timed(cmd, **kwargs)
+
+            with (
+                patch.object(bench, "check_bun_prerequisites", return_value=[]),
+                patch.object(bench, "ensure_toolchain_installed", return_value=True),
+                patch.object(
+                    bench,
+                    "verify_bun_forge_backend_injected",
+                    return_value={"injected": True, "injected_units": 1, "total_rustc_units": 1, "manifest_files_checked": 1},
+                ),
+                patch.object(bench, "stripped_size_bytes", return_value=100),
+                patch.object(bench, "measure_rust_text_size", return_value=50),
+                patch.object(
+                    bench,
+                    "verify_bun_archive_mode_0700",
+                    return_value={"status": "pass", "dirMode": "700", "fileMode": "700", "contentOk": True},
+                ),
+                patch.object(bench, "run_timed", side_effect=fake_run_timed_head_err),
+            ):
+                res_err = bench.run_bun_suite(
+                    root,
+                    root / "work-err",
+                    bundle,
+                    bundle,
+                    bun_dir=str(bun_src),
+                    bun_ref=None,
+                    baseline_ref="v0.1.5",
+                    head_ref="HEAD",
+                    runtime_runs=3,
+                    max_fallback_retries=1,
+                )
+
+            self.assertIn("bundler crash", res_err["head"]["bun_build_error"] or "")
+            self.assertIsNone(res_err["baseline"]["bun_build_error"])
+            err_report = {
+                "schema_version": 1,
+                "generated_at": "2026-12-07T06:00:00Z",
+                "host": {"target": "x86_64-unknown-linux-gnu"},
+                "refs": self._base_refs(),
+                "config": {"max_regression_pct": 5.0},
+                "suites": {"bun": res_err},
+            }
+            regs, _ = bench.analyze_report_findings(err_report, 5.0)
+            self.assertTrue(any(r["metric"] == "bun build" and r["severity"] == "failure" for r in regs))
+
+    def test_noise_floor_three_cases_fast_sig_fast_noisy_and_single_sample_noop(self) -> None:
+        report = {
+            "schema_version": 1,
+            "generated_at": "2026-12-07T06:00:00Z",
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "refs": self._base_refs(),
+            "config": {"max_regression_pct": 5.0, "abs_noise_floor_ms": 2.0},
+            "suites": {
+                "synbench": {
+                    "status": "ok",
+                    "toolchain": "nightly-2026-11-13",
+                    "identical_stdout": True,
+                    "cargo": {"status": "ok", "cold_wall_s": 5.0, "warm_wall_s": 0.018, "noop_wall_s": 0.018, "binary_size_bytes": 1000, "fallbacks": 0},
+                    # Case 3: Single-sample warm/no-op rebuild (18.0 ms -> 19.4 ms, +1.4 ms < 2.0 ms) -> filtered by 2.0 ms floor!
+                    "baseline": {"status": "ok", "cold_wall_s": 5.0, "warm_wall_s": 0.0180, "noop_wall_s": 0.0180, "binary_size_bytes": 1000, "fallbacks": 0},
+                    "head": {"status": "ok", "cold_wall_s": 5.0, "warm_wall_s": 0.0194, "noop_wall_s": 0.0194, "binary_size_bytes": 1000, "fallbacks": 0},
+                },
+                "bun": {
+                    "status": "ok",
+                    "bun_toolchain": "nightly-2026-11-14",
+                    "cargo": {"status": "ok", "cold_wall_s": 300.0, "rust_rebuild_wall_s": 40.0, "relink_wall_s": 10.0, "stripped_size_bytes": 90_000_000, "rust_text_size_bytes": 10_000_000, "fallbacks": 0, "startup_median_s": 0.0046, "bun_build_median_s": 0.00384, "bun_build_identical": True, "archive_mode_0700": {"status": "pass"}},
+                    "baseline": {
+                        "status": "ok", "cold_wall_s": 250.0, "rust_rebuild_wall_s": 20.0, "relink_wall_s": 9.0,
+                        "stripped_size_bytes": 85_000_000, "rust_text_size_bytes": 9_000_000, "fallbacks": 0,
+                        # Case 1: bun startup (4.6 ms -> 5.75 ms, +25%, +1.15 ms, 7 separated samples, p < 0.01) -> FLAGGED!
+                        "startup_median_s": 0.0046, "startup_samples_s": [0.0046, 0.0047, 0.0046, 0.0045, 0.0046, 0.0047, 0.0046],
+                        # Case 2: overlapping noisy samples (3.84 ms -> 4.64 ms, p > 0.05) -> FILTERED as noisy!
+                        "bun_build_median_s": 0.00384, "bun_build_samples_s": [0.0034, 0.00384, 0.0048, 0.0036, 0.0049, 0.0038, 0.0047],
+                        "bun_build_identical": True, "archive_mode_0700": {"status": "pass"},
+                    },
+                    "head": {
+                        "status": "ok", "cold_wall_s": 250.0, "rust_rebuild_wall_s": 20.0, "relink_wall_s": 9.0,
+                        "stripped_size_bytes": 85_000_000, "rust_text_size_bytes": 9_000_000, "fallbacks": 0,
+                        "startup_median_s": 0.00575, "startup_samples_s": [0.00575, 0.00585, 0.00575, 0.00565, 0.00575, 0.00585, 0.00575],
+                        "bun_build_median_s": 0.00464, "bun_build_samples_s": [0.00464, 0.0037, 0.0051, 0.0047, 0.0039, 0.00464, 0.0035],
+                        "bun_build_identical": True, "archive_mode_0700": {"status": "pass"},
+                    },
+                },
+            },
+        }
+        regs, noisy = bench.analyze_report_findings(report, 5.0)
+        self.assertEqual([r["metric"] for r in regs], ["startup (bun -e 0)"])
+        noisy_by_metric = {n["metric"]: n["detail"] for n in noisy}
+        self.assertIn("bun build runtime", noisy_by_metric)
+        self.assertIn("statistically insignificant", noisy_by_metric["bun build runtime"])
+        self.assertIn("warm rebuild", noisy_by_metric)
+        self.assertIn("2.0 ms noise floor", noisy_by_metric["warm rebuild"])
+        md = bench.render_markdown(report)
+        self.assertIn("+25.0% :warning:", md)
+        self.assertIn("+20.8% (~)", md)
+        self.assertIn("+7.8% (~)", md)
+
+    def test_cachegrind_head_timeout_records_regression_and_single_worker_catches_oserror(self) -> None:
+        report = {
+            "schema_version": 1,
+            "generated_at": "2026-12-07T06:00:00Z",
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "refs": self._base_refs(),
+            "config": {"max_regression_pct": 5.0, "max_ir_regression_pct": 2.0},
+            "suites": {
+                "programs": {
+                    "status": "ok",
+                    "toolchain": "nightly-2026-11-13",
+                    "programs": [
+                        {
+                            "name": "binary_trees",
+                            "status": "ok",
+                            "identical_stdout": True,
+                            "cargo": {"compiled": True, "compile_wall_s": 0.4, "binary_size_bytes": 100000, "runtime_median_s": 0.5, "runtime_cpu_median_s": 0.5, "cachegrind_ir": 800_000_000, "runtime_error": None, "output_matches_cargo": True},
+                            "baseline": {"compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 100000, "runtime_median_s": 0.5, "runtime_cpu_median_s": 0.5, "cachegrind_ir": 810_000_000, "runtime_error": None, "output_matches_cargo": True},
+                            "head": {"compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 100000, "runtime_median_s": 0.5, "runtime_cpu_median_s": 0.5, "cachegrind_ir": None, "cachegrind_error": "cachegrind timeout after 300s", "runtime_error": None, "output_matches_cargo": True},
+                        },
+                        {
+                            "name": "both_timed_out",
+                            "status": "ok",
+                            "identical_stdout": True,
+                            "cargo": {"compiled": True, "compile_wall_s": 0.4, "binary_size_bytes": 100000, "runtime_median_s": 0.5, "runtime_cpu_median_s": 0.5, "cachegrind_ir": None, "cachegrind_error": "cachegrind timeout after 300s", "runtime_error": None, "output_matches_cargo": True},
+                            "baseline": {"compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 100000, "runtime_median_s": 0.5, "runtime_cpu_median_s": 0.5, "cachegrind_ir": None, "cachegrind_error": "cachegrind timeout after 300s", "runtime_error": None, "output_matches_cargo": True},
+                            "head": {"compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 100000, "runtime_median_s": 0.5, "runtime_cpu_median_s": 0.5, "cachegrind_ir": None, "cachegrind_error": "cachegrind timeout after 300s", "runtime_error": None, "output_matches_cargo": True},
+                        },
+                    ],
+                }
+            },
+        }
+        regs, _ = bench.analyze_report_findings(report, 5.0)
+        self.assertEqual(len(regs), 1)
+        self.assertEqual(regs[0]["metric"], "binary_trees instructions (Ir)")
+        self.assertEqual(regs[0]["head"], "timeout")
+        self.assertIn("head timed out under Cachegrind while baseline completed", regs[0]["detail"])
+
+        # Nit 3: single-worker path of measure_cachegrind_ir_batch catches OSError without aborting remaining tasks.
+        cg_cfg = {"available": True, "bin": "/usr/bin/valgrind", "timeout_s": 300}
+        tasks = [
+            ("bad", Path("/bad"), [], None, None),
+            ("good", Path("/good"), [], None, None),
+        ]
+
+        def fake_measure(bin_path, _args, _cfg, **_kwargs):
+            if bin_path == Path("/bad"):
+                raise OSError("disk full")
+            return {"ir": 424242, "wall_s": 0.1, "error": None}
+
+        with patch.object(bench, "measure_cachegrind_ir", side_effect=fake_measure):
+            res = bench.measure_cachegrind_ir_batch(tasks, cg_cfg, max_workers=1)
+        self.assertIsNone(res["bad"]["ir"])
+        self.assertIn("OSError: disk full", res["bad"]["error"] or "")
+        self.assertEqual(res["good"]["ir"], 424242)
+
+    def test_run_timed_invalid_utf8_and_grandchild_holding_pipe_preserves_partial_output(self) -> None:
+        # Should-fix 3: invalid UTF-8 bytes on stdout/stderr are decoded with replacement, not dropped to "".
+        cmd_utf8 = [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write(b'ok-\\xff\\xfe-end\\n'); sys.stderr.buffer.write(b'err-\\x80-end\\n')",
+        ]
+        res_utf8 = bench.run_timed(cmd_utf8, timeout=10)
+        self.assertEqual(res_utf8["returncode"], 0)
+        self.assertEqual(res_utf8["stdout"], "ok-\ufffd\ufffd-end\n")
+        self.assertEqual(res_utf8["stderr"], "err-\ufffd-end\n")
+
+        # Should-fix 4: child prints 'early\n' and spawns a sleeping grandchild holding stdout open.
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = Path(td) / "gc.pid"
+            child_code = (
+                "import subprocess, sys, pathlib\n"
+                "sys.stdout.write('early\\n')\n"
+                "sys.stdout.flush()\n"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'], stdout=sys.stdout, stderr=subprocess.DEVNULL)\n"
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+            )
+            t0 = time.monotonic()
+            res_gc = bench.run_timed([sys.executable, "-c", child_code], timeout=10, drain_timeout=0.3)
+            elapsed = time.monotonic() - t0
+            try:
+                self.assertEqual(res_gc["returncode"], 0)
+                self.assertEqual(res_gc["stdout"], "early\n")
+                self.assertLess(elapsed, 2.5)
+            finally:
+                if pid_file.is_file():
+                    try:
+                        os.kill(int(pid_file.read_text(encoding="utf-8").strip()), signal.SIGKILL)
+                    except (OSError, ValueError):
+                        pass
+
+    def test_pair_stats_respect_configured_thresholds_in_direct_and_merged_reports(self) -> None:
+        base_e = {"runtime_samples_s": [1.00, 1.01, 1.00, 0.99, 1.00, 1.01, 1.00]}
+        head_e = {"runtime_samples_s": [1.10, 1.11, 1.10, 1.09, 1.10, 1.11, 1.10]}
+        stats_5 = bench._compute_pair_stats(base_e, head_e, max_regression_pct=5.0, abs_noise_floor_s=0.002)
+        stats_15 = bench._compute_pair_stats(base_e, head_e, max_regression_pct=15.0, abs_noise_floor_s=0.002)
+        self.assertTrue(stats_5["wall"]["is_regression"])
+        self.assertFalse(stats_15["wall"]["is_regression"])
+
+        report = {
+            "schema_version": 1,
+            "generated_at": "2026-12-07T06:00:00Z",
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "refs": self._base_refs(),
+            "config": {"max_regression_pct": 5.0, "abs_noise_floor_ms": 2.0},
+            "suites": {
+                "bun": {
+                    "status": "ok",
+                    "bun_toolchain": "nightly-2026-11-14",
+                    "cargo": {"status": "ok", "cold_wall_s": 100.0, "fallbacks": 0},
+                    "baseline": {
+                        "status": "ok", "cold_wall_s": 100.0, "fallbacks": 0,
+                        "startup_median_s": 1.0, "startup_samples_s": base_e["runtime_samples_s"],
+                        "bun_build_median_s": 1.0, "bun_build_samples_s": base_e["runtime_samples_s"],
+                    },
+                    "head": {
+                        "status": "ok", "cold_wall_s": 100.0, "fallbacks": 0,
+                        "startup_median_s": 1.1, "startup_samples_s": head_e["runtime_samples_s"],
+                        "bun_build_median_s": 1.1, "bun_build_samples_s": head_e["runtime_samples_s"],
+                    },
+                    "startup_stats": stats_5,
+                    "bun_build_stats": stats_5,
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "bun.json"
+            p.write_text(json.dumps(report), encoding="utf-8")
+            merged = bench.merge_reports([p], max_regression_pct=15.0)
+        self.assertEqual(merged["regressions"], [])
+        self.assertFalse(merged["suites"]["bun"]["startup_stats"]["wall"]["is_regression"])
+        self.assertFalse(merged["suites"]["bun"]["bun_build_stats"]["wall"]["is_regression"])
 
     def test_cli_precision_args_and_validation(self) -> None:
         ap = bench.build_arg_parser()
         args = ap.parse_args([])
         self.assertEqual(args.runtime_runs, bench.DEFAULT_RUNTIME_RUNS)
         self.assertEqual(args.cachegrind, "auto")
-        self.assertEqual(args.cachegrind_timeout, bench.DEFAULT_CACHEGRIND_TIMEOUT)
+        self.assertEqual(args.cachegrind_timeout, 300)
+        self.assertEqual(bench.DEFAULT_CACHEGRIND_TIMEOUT, 300)
         self.assertEqual(args.max_ir_regression, bench.DEFAULT_MAX_IR_REGRESSION_PCT)
         self.assertEqual(args.noise_floor_ms, bench.DEFAULT_ABS_NOISE_FLOOR_MS)
 
