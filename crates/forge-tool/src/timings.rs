@@ -381,7 +381,14 @@ pub fn summarize(t: &Timeline, cpus: usize) -> Summary {
 
 pub fn secs(us: u64) -> String {
     if us >= 60_000_000 {
-        format!("{}m{:02.0}s", us / 60_000_000, (us % 60_000_000) as f64 / 1e6)
+        let minutes = us / 60_000_000;
+        let seconds = (us % 60_000_000) as f64 / 1e6;
+        if seconds >= 59.5 {
+            // The seconds would round to 60: carry into the minutes instead.
+            format!("{}m00s", minutes + 1)
+        } else {
+            format!("{}m{:02.0}s", minutes, seconds)
+        }
     } else if us >= 10_000_000 {
         format!("{:.1}s", us as f64 / 1e6)
     } else if us >= 1_000_000 {
@@ -975,6 +982,9 @@ mod tests {
         assert_eq!(secs(2_345_000), "2.35s");
         assert_eq!(secs(42_300_000), "42.3s");
         assert_eq!(secs(125_000_000), "2m05s");
+        assert_eq!(secs(119_499_999), "1m59s");
+        assert_eq!(secs(119_500_000), "2m00s");
+        assert_eq!(secs(119_999_999), "2m00s");
         assert_eq!(nice_step(0), 1000);
         assert_eq!(nice_step(4_200), 5000);
         assert_eq!(nice_step(1_300_000), 2_000_000);
