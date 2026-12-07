@@ -15,7 +15,7 @@
 //!   cfg_hash:       u64
 //!   num_blocks:     u32
 //!   num_counters:   u32
-//!   counter_offset: u32   (u64 index into the counters array)
+//!   counter_offset: u32   (index of the first u64 counter)
 //!   name_len:       u32
 //!   name_bytes:     [u8; name_len] (UTF-8 canonical function symbol name)
 //!
