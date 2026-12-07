@@ -85,7 +85,7 @@ pub(crate) fn is_frontend_check(subcommand: Option<&str>) -> bool {
 /// Global options affecting Cargo configuration discovery.
 #[derive(Debug, Default, PartialEq, Eq, Clone)]
 pub struct ConfigArgs {
-    overrides: Vec<String>,
+    pub(crate) overrides: Vec<String>,
     directory: Option<PathBuf>,
     unstable: Vec<String>,
 }

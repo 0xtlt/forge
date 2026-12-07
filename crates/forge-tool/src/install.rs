@@ -700,24 +700,28 @@ fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, parsed
         files = Some((f1, f2));
     }
 
-    // A forced install can replace the same package from a different source.
-    let replaces_package = |k: &str| package_of(k).is_some_and(|(n, _, s)| n == name && (s == source || plan.force));
-    let replaced: BTreeSet<String> = tracking
+    // Same package from the same source is always replaced; with `--force`,
+    // a same-named package from another source is replaced only if it owns
+    // one of the binaries being installed.
+    let same_package = |k: &str| package_of(k).is_some_and(|(n, _, s)| n == name && s == source);
+    let replaces_package = |k: &str, owned: &BTreeSet<String>| {
+        same_package(k) || (plan.force && package_of(k).is_some_and(|(n, _, _)| n == name) && !owned.is_disjoint(&names))
+    };
+    let replaced: Vec<String> = tracking
         .as_ref()
-        .map(|t| t.v1.keys().filter(|k| replaces_package(k)).cloned().collect())
+        .map(|t| t.v1.iter().filter(|(k, owned)| replaces_package(k, owned)).map(|(k, _)| k.clone()).collect())
         .unwrap_or_default();
     for bin in &names {
         if !dst.join(bin).exists() {
             continue;
         }
         match tracking.as_ref().and_then(|t| t.owner(bin)) {
-            Some(owner) if replaces_package(owner) => {}
+            Some(owner) if same_package(owner) => {}
             _ if plan.force => {}
             Some(owner) => return Err(format!("binary `{bin}` already exists in destination as part of `{}`\nAdd --force to overwrite", shown(owner))),
             None => return Err(format!("binary `{bin}` already exists in destination\nAdd --force to overwrite")),
         }
     }
-    let replaced: Vec<_> = replaced.into_iter().collect();
     let mut available = names.clone();
     if let Some(t) = &tracking
         && replaced.iter().any(|k| !t.v1[k].is_subset(&names))
@@ -725,7 +729,7 @@ fn install(plan: &Plan, root: &Path, messages: &str, rustc_version: &str, parsed
         // Build messages only name selected targets. Ask Cargo before
         // deciding that a previously installed target has disappeared.
         let tc = front::find_toolchain(parsed.toolchain.as_deref())?;
-        let metadata = front::workspace_metadata(&tc, &plan.path.join("Cargo.toml"), &[])?;
+        let metadata = front::workspace_metadata(&tc, &plan.path.join("Cargo.toml"), &parsed.config_args.overrides)?;
         let targets = metadata["packages"].as_array().and_then(|pkgs| pkgs.iter().find(|p| p["id"].as_str() == id.as_deref()))
             .and_then(|p| p["targets"].as_array()).ok_or_else(|| format!("cargo metadata did not list targets for {key}"))?;
         let doc = front::read_manifest(&plan.path).ok_or_else(|| format!("cannot read {}", manifest.display()))?;
@@ -919,6 +923,94 @@ mod tests {
         let tracking = Tracking::read(&root).unwrap();
         assert_eq!(tracking.owner("old_bin.efi"), None);
         assert_eq!(tracking.v1.len(), 1);
+    }
+
+    #[test]
+    fn force_install_from_another_source_keeps_unrelated_binaries() {
+        let tmp = crate::private_tmp::PrivateDir::new("force-diff-source").unwrap();
+        let project = tmp.path().join("foo");
+        fs::create_dir_all(project.join("src/bin")).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]\nname='foo'\nversion='1.0.0'\nedition='2021'\n").unwrap();
+        fs::write(project.join("src/bin/foo.rs"), "fn main() {}").unwrap();
+        let manifest = project.join("Cargo.toml");
+        let tc = front::find_toolchain(None).unwrap();
+        let metadata = front::workspace_metadata(&tc, &manifest, &[]).unwrap();
+        let id = &metadata["packages"][0]["id"];
+        let built_dir = tmp.path().join("built");
+        fs::create_dir_all(&built_dir).unwrap();
+        let exe_path = built_dir.join("foo");
+        fs::write(&exe_path, "local-foo").unwrap();
+        let msg = serde_json::json!({"reason":"compiler-artifact", "package_id":id, "manifest_path":manifest,
+            "target":{"kind":["bin"],"name":"foo"}, "executable":exe_path}).to_string();
+
+        let root = tmp.path().join("installed");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let registry_key = "foo 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)";
+        fs::write(root.join("bin/foo-cli"), "registry-foo-cli").unwrap();
+        fs::write(root.join(".crates.toml"), format!("[v1]\n\"{registry_key}\" = [\"foo-cli\"]\n")).unwrap();
+        fs::write(root.join(".crates2.json"), format!(r#"{{"installs":{{"{registry_key}":{{"version_req":null,"bins":["foo-cli"],"profile":"release"}}}}}}"#)).unwrap();
+
+        let args = ["install".into(), "--path".into(), project.to_str().unwrap().into(), "--force".into()];
+        let plan = Plan::new(&args).unwrap();
+        let parsed = front::parse_cargo_args(&args);
+        install(&plan, &root, &msg, "", &parsed).unwrap();
+
+        assert_eq!(fs::read_to_string(root.join("bin/foo-cli")).unwrap(), "registry-foo-cli");
+        assert_eq!(fs::read_to_string(root.join("bin/foo")).unwrap(), "local-foo");
+        let tracking = Tracking::read(&root).unwrap();
+        assert_eq!(tracking.owner("foo-cli").map(String::as_str), Some(registry_key));
+        assert!(tracking.owner("foo").is_some_and(|k| k != registry_key));
+        assert_eq!(tracking.v1.len(), 2);
+    }
+
+    #[test]
+    fn force_install_from_another_source_replaces_when_binary_overlaps() {
+        let tmp = crate::private_tmp::PrivateDir::new("force-diff-source-overlap").unwrap();
+        let project = tmp.path().join("foo");
+        fs::create_dir_all(project.join("src/bin")).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]\nname='foo'\nversion='1.0.0'\nedition='2021'\n").unwrap();
+        fs::write(project.join("src/bin/foo.rs"), "fn main() {}").unwrap();
+        fs::write(project.join("src/bin/extra.rs"), "fn main() {}").unwrap();
+        let manifest = project.join("Cargo.toml");
+        let tc = front::find_toolchain(None).unwrap();
+        let metadata = front::workspace_metadata(&tc, &manifest, &[]).unwrap();
+        let id = &metadata["packages"][0]["id"];
+        let built_dir = tmp.path().join("built");
+        fs::create_dir_all(&built_dir).unwrap();
+        let exe_path = built_dir.join("foo");
+        fs::write(&exe_path, "local-foo").unwrap();
+        let msg = serde_json::json!({"reason":"compiler-artifact", "package_id":id, "manifest_path":manifest,
+            "target":{"kind":["bin"],"name":"foo"}, "executable":exe_path}).to_string();
+
+        let root = tmp.path().join("installed");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let registry_key = "foo 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)";
+        fs::write(root.join("bin/foo"), "registry-foo").unwrap();
+        fs::write(root.join("bin/foo-cli"), "registry-foo-cli").unwrap();
+        fs::write(root.join("bin/extra"), "registry-extra").unwrap();
+        fs::write(root.join(".crates.toml"), format!("[v1]\n\"{registry_key}\" = [\"extra\", \"foo\", \"foo-cli\"]\n")).unwrap();
+        fs::write(
+            root.join(".crates2.json"),
+            format!(r#"{{"installs":{{"{registry_key}":{{"version_req":null,"bins":["extra","foo","foo-cli"],"profile":"release"}}}}}}"#),
+        )
+        .unwrap();
+
+        let args = ["install".into(), "--path".into(), project.to_str().unwrap().into(), "--bin".into(), "foo".into(), "--force".into()];
+        let plan = Plan::new(&args).unwrap();
+        let parsed = front::parse_cargo_args(&args);
+        install(&plan, &root, &msg, "", &parsed).unwrap();
+
+        // `foo` is overwritten by the local package, `foo-cli` is dropped
+        // because the local package doesn't declare it, and `extra` is kept
+        // with its original owner because the local package still declares it.
+        assert_eq!(fs::read_to_string(root.join("bin/foo")).unwrap(), "local-foo");
+        assert!(!root.join("bin/foo-cli").exists());
+        assert_eq!(fs::read_to_string(root.join("bin/extra")).unwrap(), "registry-extra");
+        let tracking = Tracking::read(&root).unwrap();
+        assert_eq!(tracking.owner("foo-cli"), None);
+        assert_eq!(tracking.owner("extra").map(String::as_str), Some(registry_key));
+        assert!(tracking.owner("foo").is_some_and(|k| k != registry_key));
+        assert_eq!(tracking.v1.len(), 2);
     }
 
     #[test]
