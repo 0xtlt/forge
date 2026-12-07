@@ -579,7 +579,6 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         body.ro_args.clear();
         body.noalias_args.clear();
         body.deref_args.clear();
-        body.locs.clear();
         body.name = format!("forge.shared.{}", rep.0);
         while m.decls.func_by_name(&body.name).is_some() || m.decls.data_by_name(&body.name).is_some() {
             body.name.push('_');
@@ -631,7 +630,8 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
             crate::dce::dce(&mut body);
             crate::compact::compact(&mut body);
         }
-        let helper = m.declare_func(&body.name, body.sig.clone(), Linkage::Local);
+        let helper_name = body.name.clone();
+        let helper = m.declare_func(&helper_name, body.sig.clone(), Linkage::Local);
         let r = m.decls.func(rep).clone();
         let all_cold = group_si.iter().all(|&si| m.decls.func(skels[si].0).cold);
         let hd = &mut m.decls.funcs[helper.index()];
@@ -639,6 +639,11 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         hd.nounwind = r.nounwind;
         hd.noreturn = r.noreturn;
         hd.drop_glue = r.drop_glue;
+        if let Some(dbg) = m.decls.debug.as_deref_mut()
+            && let Some(rep_dbg) = dbg.funcs.iter().find(|d| d.func == rep).cloned()
+        {
+            dbg.funcs.push(forge_ir::DebugFunc { func: helper, linkage_name: helper_name, ..rep_dbg });
+        }
         let fp16 = (body.aarch64_fp16, body.stack_protector);
         let returns: Vec<_> = body.sig.returns.iter().map(|p| p.ty).collect();
         m.define_func(helper, body);
@@ -1335,7 +1340,6 @@ fn prepare_parameterized(
     body.ro_args.clear();
     body.noalias_args.clear();
     body.deref_args.clear();
-    body.locs.clear();
     body.name = format!("forge.param.{}", rep.0);
     while m.decls.func_by_name(&body.name).is_some() || m.decls.data_by_name(&body.name).is_some() {
         body.name.push('_');
@@ -1364,9 +1368,15 @@ fn prepare_parameterized(
     crate::dce::dce(&mut body);
     crate::compact::compact(&mut body);
     let r = m.decls.func(rep).clone();
-    let helper = m.declare_func(&body.name, body.sig.clone(), Linkage::Local);
+    let helper_name = body.name.clone();
+    let helper = m.declare_func(&helper_name, body.sig.clone(), Linkage::Local);
     let d = &mut m.decls.funcs[helper.index()];
     (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.inline) = (r.nounwind, r.noreturn, r.cold, r.drop_glue, r.inline);
+    if let Some(dbg) = m.decls.debug.as_deref_mut()
+        && let Some(rep_dbg) = dbg.funcs.iter().find(|d| d.func == rep).cloned()
+    {
+        dbg.funcs.push(forge_ir::DebugFunc { func: helper, linkage_name: helper_name, ..rep_dbg });
+    }
     let returns: Vec<_> = body.sig.returns.iter().map(|p| p.ty).collect();
     let fp16 = (body.aarch64_fp16, body.stack_protector);
     m.define_func(helper, body);
@@ -2062,8 +2072,16 @@ block0:
     fn merges_shared_callees_without_whole_program_and_with_line_tables() {
         let mut m = specialized_module();
         m.decls.whole_program = false;
+        let rep_id = m.decls.func_by_name("a").unwrap();
         m.decls.debug = Some(Box::new(DebugInfo {
             files: vec!["t.rs".into()],
+            funcs: vec![forge_ir::DebugFunc {
+                func: rep_id,
+                name: "a".into(),
+                linkage_name: "a".into(),
+                file: 0,
+                line: 10,
+            }],
             ..DebugInfo::default()
         }));
         for f in m.bodies.iter_mut().flatten() {
@@ -2074,8 +2092,13 @@ block0:
         run_sized(&mut m, 0);
         forge_ir::verify::verify_module(&m).unwrap();
         assert_eq!(m.decls.funcs.len(), n + 1, "expected shared helper even when !whole_program + debug");
-        let helper = m.body(FuncId::new(n)).unwrap();
-        assert!(helper.locs.is_empty(), "synthesized helper should have cleared locs");
+        let helper_id = FuncId::new(n);
+        let helper = m.body(helper_id).unwrap();
+        assert!(!helper.locs.is_empty(), "synthesized helper should keep representative line locs");
+        assert!(
+            m.decls.debug.as_deref().unwrap().funcs.iter().any(|d| d.func == helper_id),
+            "synthesized helper should have a cloned DebugFunc entry"
+        );
         assert_eq!(Interpreter::new(&m).call("caller", &[Val::i64(5)]).unwrap(), before);
     }
 }

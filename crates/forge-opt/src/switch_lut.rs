@@ -192,19 +192,11 @@ fn eval_const(f: &Function, v: Value, decls: &ModuleDecls, depth: u8) -> Option<
 }
 
 fn is_unreachable_trap(f: &Function, bc: BlockCall) -> bool {
-    let mut b = bc.block;
-    for _ in 0..4 {
-        let insts = f.block_insts(b);
-        if insts.len() != 1 {
-            return false;
-        }
-        match *f.inst(insts[0]) {
-            InstData::Trap { .. } => return true,
-            InstData::Jump { dest } => b = dest.block,
-            _ => return false,
-        }
+    if !f.list(bc.args).is_empty() {
+        return false;
     }
-    false
+    let insts = f.block_insts(bc.block);
+    insts.len() == 1 && matches!(*f.inst(insts[0]), InstData::Trap { code } if code.0 == 1)
 }
 
 /// Recognized branch equality test on an integer value `x`: `x == k` jumps to
@@ -362,7 +354,6 @@ fn plan_column(vals: &[ConstVal], ptr_ty: Type, cases_len: usize) -> Option<ColP
             } else {
                 (Type::I64, false)
             };
-            let _ = ptr_ty;
             Some(ColPlan::IntTable { res_ty, store_ty, signed })
         }
         ConstVal::Sym(_, _) => {
@@ -567,59 +558,71 @@ fn try_lower_switch_like(
         .all(|p| matches!(p, ColPlan::Const(_) | ColPlan::Linear { .. }));
     let branchless_default = default_trap || (all_cheap && default_arm.is_some());
 
-    // Verify SSA dominance: no surviving block (including `default.block` when
-    // kept, `jb` when jumping, or any block reachable from outside) may use an
-    // SSA value defined inside a bypassed intermediate or arm block.
-    let mut bypassed = BitSet::new(f.blocks.len());
-    for &ib in intermediates {
-        bypassed.insert(ib.index());
-    }
-    for &ab in &arm_blocks {
-        bypassed.insert(ab.index());
-    }
-    if branchless_default {
-        for &db in &def_vis {
-            bypassed.insert(db.index());
-        }
-    }
-    bypassed.remove(b.index());
-    if !branchless_default {
-        bypassed.remove(default.block.index());
-    }
-    if let ArmDest::Jump(jb) = dest {
-        bypassed.remove(jb.index());
-    }
-    let mut bypassed_defs = BitSet::new(f.values.len());
-    let mut any_bypassed_def = false;
-    for &blk in &f.layout {
-        if !bypassed.contains(blk.index()) {
-            continue;
-        }
-        for &p in f.block_params(blk) {
-            bypassed_defs.insert(p.index());
-            any_bypassed_def = true;
-        }
-        for &inst in f.block_insts(blk) {
-            for r in f.inst_results(inst) {
-                bypassed_defs.insert(r.index());
-                any_bypassed_def = true;
+    // Verify SSA dominance on the exact post-rewrite CFG: compute every block
+    // that stays reachable from `entry` once `b`'s terminator is replaced, and
+    // reject if any surviving block (including arm blocks still reachable from
+    // `default` or outside the chain) uses an SSA value defined in a block
+    // that becomes unreachable.
+    let Some(entry) = f.entry_block() else {
+        return false;
+    };
+    let mut surviving = BitSet::new(f.blocks.len());
+    let mut worklist: Vec<Block> = Vec::with_capacity(f.layout.len());
+    surviving.insert(entry.index());
+    worklist.push(entry);
+    while let Some(cur) = worklist.pop() {
+        if cur == b {
+            if !branchless_default && surviving.insert(default.block.index()) {
+                worklist.push(default.block);
+            }
+            if let ArmDest::Jump(jb) = dest
+                && surviving.insert(jb.index())
+            {
+                worklist.push(jb);
+            }
+        } else {
+            for s in f.successors(cur) {
+                if surviving.insert(s.index()) {
+                    worklist.push(s);
+                }
             }
         }
     }
-    if any_bypassed_def {
+    if !surviving.contains(b.index()) {
+        return false;
+    }
+    let _ = (intermediates, &arm_blocks, &def_vis);
+    let mut dead_defs = BitSet::new(f.values.len());
+    let mut any_dead_def = false;
+    for &blk in &f.layout {
+        if surviving.contains(blk.index()) {
+            continue;
+        }
+        for &p in f.block_params(blk) {
+            dead_defs.insert(p.index());
+            any_dead_def = true;
+        }
+        for &inst in f.block_insts(blk) {
+            for r in f.inst_results(inst) {
+                dead_defs.insert(r.index());
+                any_dead_def = true;
+            }
+        }
+    }
+    if any_dead_def {
         if !branchless_default
-            && f.list(default.args).iter().any(|&v| bypassed_defs.contains(f.resolve(v).index()))
+            && f.list(default.args).iter().any(|&v| dead_defs.contains(f.resolve(v).index()))
         {
             return false;
         }
         for &blk in &f.layout {
-            if bypassed.contains(blk.index()) {
+            if !surviving.contains(blk.index()) {
                 continue;
             }
             for &inst in f.block_insts(blk) {
                 let mut leaked = false;
                 f.for_each_arg(inst, |v| {
-                    if bypassed_defs.contains(f.resolve(v).index()) {
+                    if dead_defs.contains(f.resolve(v).index()) {
                         leaked = true;
                     }
                 });
@@ -727,6 +730,7 @@ fn try_lower_switch_like(
         seq.push(term);
     };
 
+    let old_term = *f.block_insts(b).last().unwrap();
     let mut head_seq: Vec<Inst> = Vec::new();
     let idx_val = if min == 0 {
         arg
@@ -759,6 +763,9 @@ fn try_lower_switch_like(
             }
         }
         finish_dest(f, &mut head_seq, &results);
+        for &inst in &head_seq {
+            f.copy_loc(old_term, inst);
+        }
         let pos = f.block_insts(b).len() - 1;
         f.blocks[b.index()].insts.splice(pos..pos + 1, head_seq);
     } else {
@@ -777,6 +784,9 @@ fn try_lower_switch_like(
             &[],
         );
         head_seq.push(br);
+        for &inst in &head_seq {
+            f.copy_loc(old_term, inst);
+        }
         let pos = f.block_insts(b).len() - 1;
         f.blocks[b.index()].insts.splice(pos..pos + 1, head_seq);
 
@@ -788,6 +798,7 @@ fn try_lower_switch_like(
         }
         finish_dest(f, &mut lut_seq, &results);
         for inst in lut_seq {
+            f.copy_loc(old_term, inst);
             f.append_inst(lut_blk, inst);
         }
         let at = f.layout.iter().position(|&x| x == b).unwrap();
@@ -855,9 +866,13 @@ fn run_on_func(f: &mut Function, decls: &mut ModuleDecls) -> bool {
 
     let mut changed = false;
     let mut preds: Option<Vec<u32>> = None;
+    let mut in_layout = BitSet::new(f.blocks.len());
+    for &blk in &f.layout {
+        in_layout.insert(blk.index());
+    }
     let blocks = f.layout.clone();
     for b in blocks {
-        if !f.layout.contains(&b) {
+        if !in_layout.contains(b.index()) {
             continue;
         }
         let Some(t) = f.terminator(b) else { continue };
@@ -868,6 +883,10 @@ fn run_on_func(f: &mut Function, decls: &mut ModuleDecls) -> bool {
                     && try_lower_switch_like(f, b, f.resolve(arg), sw.cases, sw.default, &[], decls)
                 {
                     remove_unreachable_blocks(f);
+                    in_layout = BitSet::new(f.blocks.len());
+                    for &blk in &f.layout {
+                        in_layout.insert(blk.index());
+                    }
                     changed = true;
                     preds = None;
                 }
@@ -886,6 +905,10 @@ fn run_on_func(f: &mut Function, decls: &mut ModuleDecls) -> bool {
                     && try_lower_switch_like(f, b, arg, cases, default, &intermediates, decls)
                 {
                     remove_unreachable_blocks(f);
+                    in_layout = BitSet::new(f.blocks.len());
+                    for &blk in &f.layout {
+                        in_layout.insert(blk.index());
+                    }
                     changed = true;
                     preds = None;
                 }
@@ -1127,6 +1150,92 @@ block7:
         let mut m = forge_ir::parse::parse_module(src).unwrap();
         forge_ir::verify::verify_module(&m).unwrap();
         assert!(!run(&mut m), "must not break SSA dominance by bypassing block4");
+        forge_ir::verify::verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn trap_2_abort_default_is_not_treated_as_unreachable() {
+        let src = r#"
+func @abort_default(i32) -> i32 export {
+block0(x: i32):
+  switch x, block7 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]
+block1:
+  r0 = iconst.i32 10
+  return r0
+block2:
+  r1 = iconst.i32 23
+  return r1
+block3:
+  r2 = iconst.i32 7
+  return r2
+block4:
+  r3 = iconst.i32 99
+  return r3
+block5:
+  r4 = iconst.i32 42
+  return r4
+block6:
+  r5 = iconst.i32 5
+  return r5
+block7:
+  trap 2
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        let mut opt = orig.clone();
+        assert!(run(&mut opt));
+        forge_ir::verify::verify_module(&opt).unwrap();
+        let mut orig_interp = Interpreter::new(&orig);
+        let mut opt_interp = Interpreter::new(&opt);
+        for x in 0..6i32 {
+            assert_eq!(orig_interp.call("abort_default", &[Val::i32(x)]).unwrap(), opt_interp.call("abort_default", &[Val::i32(x)]).unwrap());
+        }
+        assert!(opt_interp.call("abort_default", &[Val::i32(6)]).is_err(), "out-of-range input must still abort with trap 2");
+        assert!(opt_interp.call("abort_default", &[Val::i32(4096)]).is_err(), "large out-of-range input must still abort with trap 2");
+    }
+
+    #[test]
+    fn bails_out_when_arm_reachable_from_default_uses_intermediate_value() {
+        let src = r#"
+decl @side() import nounwind
+func @arm_via_default(i32) -> i32 export {
+block0(x: i32):
+  k0 = iconst.i32 0
+  c0 = icmp eq x, k0
+  brif c0, block1, block2
+block1:
+  r0 = iconst.i32 10
+  return r0
+block2:
+  k1 = iconst.i32 1
+  c1 = icmp eq x, k1
+  brif c1, block3, block4
+block3:
+  r1 = iconst.i32 20
+  return r1
+block4:
+  k2 = iconst.i32 2
+  c2 = icmp eq x, k2
+  brif c2, block5, block6
+block5:
+  r2 = iconst.i32 30
+  return r2
+block6:
+  k3 = iconst.i32 3
+  c3 = icmp eq x, k3
+  brif c3, block7, block8
+block7:
+  return k3
+block8:
+  call @side()
+  jump block7
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert!(!run(&mut m), "must bail when surviving arm block7 reached from default block8 uses k3 from bypassed block6");
+        forge_ir::verify::verify_module(&m).unwrap();
+        crate::optimize_module(&mut m, crate::OptLevel::O2);
         forge_ir::verify::verify_module(&m).unwrap();
     }
 }

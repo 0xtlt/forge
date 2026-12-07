@@ -628,6 +628,10 @@ pub(crate) struct Options {
     /// parameters and results (default; `FORGE_NO_DEVIRT=1` disables, see
     /// `devirt` and `ipcp`).
     pub devirt: bool,
+    /// Lower dense constant-producing switches and equality chains to
+    /// lookup tables or branchless arithmetic (default;
+    /// `FORGE_NO_SWITCH_LUT=1` disables).
+    pub switch_lut: bool,
     steps: [PipelineStep; PASSES.len()],
 }
 
@@ -745,6 +749,7 @@ pub(crate) fn options() -> &'static Options {
             threeway_fold: env("FORGE_NO_THREEWAY_FOLD").is_none_or(|s| s == "0"),
             adaptive_pipe: env("FORGE_NO_ADAPTIVE_PIPE").is_none_or(|s| s == "0"),
             devirt: env("FORGE_NO_DEVIRT").is_none_or(|s| s == "0"),
+            switch_lut: env("FORGE_NO_SWITCH_LUT").is_none_or(|s| s == "0"),
             steps,
         }
     })
@@ -1342,7 +1347,7 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         return;
     }
     module.decls.x86_64 = triple.starts_with("x86_64-");
-    if level >= OptLevel::O2 {
+    if level >= OptLevel::O2 && options().switch_lut {
         switch_lut::run(module);
         if options().verify_each {
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("switch_lut (early): {e}"));
@@ -1350,9 +1355,11 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
     }
     inline::optimize_module_staged(module, level, after_inline, false, policy);
     if level >= OptLevel::O2 {
-        switch_lut::run(module);
-        if options().verify_each {
-            forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("switch_lut (late): {e}"));
+        if options().switch_lut {
+            switch_lut::run(module);
+            if options().verify_each {
+                forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("switch_lut (late): {e}"));
+            }
         }
         // Apple arm64 already turns these bit steps into a single hardware CRC.
         if triple.starts_with("x86_64") || (triple.starts_with("aarch64") && triple.contains("linux")) {
