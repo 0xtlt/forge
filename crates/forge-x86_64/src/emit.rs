@@ -479,6 +479,28 @@ fn elide_dead_remat_defs(lc: &mut LowerCtx, remat_def: &mut [u32], dead: &[(u32,
         if remat_def.get(v as usize).copied() != Some(def_inst) || di >= lc.insts.len() {
             continue;
         }
+        // `machine_dce` drops a redundant `test rd, rd` after a flag-setting
+        // `AluImm` (e.g. `add`/`sub`), leaving a later `setcc`/`cmov`/`jcc`
+        // reading its flags without reading `rd`. Never elide a flag-writing
+        // def whose flags still reach a reader in the same block.
+        if !lc.insts[di].keeps_flags() {
+            let Some(mb) = lc.mblocks.iter().find(|mb| (mb.start as usize..mb.end as usize).contains(&di)) else {
+                continue;
+            };
+            let mut flags_read = false;
+            for mi in &lc.insts[di + 1..mb.end as usize] {
+                if mi.reads_flags() {
+                    flags_read = true;
+                    break;
+                }
+                if !mi.keeps_flags() {
+                    break;
+                }
+            }
+            if flags_read {
+                continue;
+            }
+        }
         let saved = lc.insts.len() as u32;
         lc.insts.push(lc.insts[di]);
         if has_locs {
@@ -5639,6 +5661,92 @@ mod tests {
         // Verify no `add r64, 24` (0x83 /0 0x18) was emitted anywhere.
         let has_add_imm_24 = compiled.code.windows(3).any(|w| w[0] == 0x83 && (w[1] & 0xf8) == 0xc0 && w[2] == 24);
         assert!(!has_add_imm_24, "must use LEA, not ADD, and elide dead def: {:02x?}", compiled.code);
+    }
+
+    #[test]
+    fn dead_remat_def_preserves_live_flags_for_setcc() {
+        use forge_codegen::PRegSet;
+        let env = RegEnv {
+            allocatable: [vec![RDI, RSI, RBX, R12], vec![xmm(0)]],
+            callee_saved: PRegSet::EMPTY.with(RBX).with(R12),
+            partially_saved: PRegSet::EMPTY,
+        };
+        let mut lc = LowerCtx::default();
+        let mk_vreg = |lc: &mut LowerCtx| {
+            let v = forge_codegen::VReg(lc.vreg_class.len() as u32);
+            lc.vreg_class.push(RegClass::Int);
+            Reg::vreg(v)
+        };
+        let base = mk_vreg(&mut lc);
+        let other = mk_vreg(&mut lc);
+        let sa = mk_vreg(&mut lc);
+        let derived = mk_vreg(&mut lc);
+        let sum1 = mk_vreg(&mut lc);
+        let sum2 = mk_vreg(&mut lc);
+        let z = mk_vreg(&mut lc);
+        let sum3 = mk_vreg(&mut lc);
+        let call_clob = PRegSet::EMPTY.with(RDI).with(RSI);
+        let ci = lc.call_infos.len() as u32;
+        lc.call_infos.push(CallInfo {
+            uses: PRegSet::EMPTY,
+            defs: PRegSet::EMPTY,
+            clobbers: call_clob,
+            vararg_xmm: None,
+            nounwind: true,
+        });
+        let ret_ci = lc.call_infos.len() as u32;
+        lc.call_infos.push(CallInfo {
+            uses: PRegSet::EMPTY.with(RDI),
+            defs: PRegSet::EMPTY,
+            clobbers: PRegSet::EMPTY,
+            vararg_xmm: None,
+            nounwind: true,
+        });
+        lc.insts = vec![
+            MInst::Mov { rd: base, rm: Reg::preg(RDI) },
+            MInst::Mov { rd: other, rm: Reg::preg(RSI) },
+            MInst::StackAddr { rd: sa, slot: 0, off: 8 },
+            MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: derived, rn: base, imm: 24 },
+            // `machine_dce` drops this TEST because the preceding ADD already sets ZF.
+            MInst::Test { sz: Sz::Q, rn: derived, rm: derived },
+            MInst::Setcc { cc: Cc::E, rd: z },
+            MInst::Alu { op: AluOp::Add, sz: Sz::Q, flags: false, rd: sum3, rn: other, rm: z },
+            MInst::Call { target: RelocTarget::Func(forge_ir::FuncId(0)), info: ci },
+            MInst::CmpImm { sz: Sz::Q, rn: sum3, imm: 0 },
+            MInst::Cmov { sz: Sz::Q, cc: Cc::Ne, rd: sum1, rn: derived, rm: base },
+            MInst::Alu { op: AluOp::Add, sz: Sz::Q, flags: false, rd: sum2, rn: sum1, rm: sa },
+            MInst::Mov { rd: Reg::preg(RDI), rm: sum2 },
+            MInst::Ret { info: ret_ci },
+        ];
+        lc.mblocks.push(crate::lower::MBlock {
+            id: 0,
+            cold: false,
+            sunk: false,
+            ir_block: NONE,
+            shared_tail: false,
+            start: 0,
+            end: lc.insts.len() as u32,
+            params: (0, 0),
+            args: (0, 0),
+        });
+        lc.num_mblock_ids = 1;
+        lc.emit_seq = vec![0];
+        lc.has_calls = true;
+        let mut f = Function::new(
+            "remat_flags",
+            forge_ir::Signature::new(&[forge_ir::Type::I64, forge_ir::Type::I64], &[forge_ir::Type::I64]),
+        );
+        f.create_stack_slot(32, 8);
+        let decls = forge_ir::ModuleDecls::default();
+        let mut ec = EmitCtx::default();
+        let _compiled = finish(&mut lc, &mut ec, &env, &f, &decls, false).unwrap();
+        let setcc_at = (0..lc.insts.len()).find(|&i| matches!(lc.insts[i], MInst::Setcc { .. })).unwrap();
+        let prev = (0..setcc_at).rev().find(|&i| !elided_copy(&lc.insts[i])).unwrap();
+        assert!(
+            matches!(lc.insts[prev], MInst::AluImm { op: AluOp::Add, imm: 24, .. }),
+            "SETE no longer reads the flags of base+24; preceded by {:?}",
+            lc.insts[prev]
+        );
     }
 
     #[test]
