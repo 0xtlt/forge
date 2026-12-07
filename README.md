@@ -127,6 +127,8 @@ In another project's `flake.nix`:
 
 `packages.<system>.default` (and `pkgs.forge` from `overlays.default`) bundles `forge`, `librustc_codegen_forge`, and the pinned toolchain from `rust-toolchain.toml` (`forge-unwrapped` omits the toolchain wrapper).
 
+The flake supports x86-64 Linux, ARM64 Linux, and Apple Silicon macOS. Update a profile installation with `nix profile upgrade forge`, or update the Forge input in your project's flake. The Nix build disables `forge self-update`.
+
 ## Quick start
 
 In any Rust project:
@@ -186,7 +188,9 @@ Per-crate notes: [`forge-opt`](crates/forge-opt/README.md) (optimizer passes) an
 
 Forge ships prebuilt backends for **stable Rust (`1.100.1` and `1.99.1`)** and **nightly (`nightly-2026-11-13`)** and picks the matching plugin automatically for the active toolchain (selecting `1.100.1` when `rustup`'s default is `stable` and there is no `rust-toolchain.toml`; projects pinned to `1.99.1` or `nightly-2026-11-13` via `rust-toolchain.toml`, `RUSTUP_TOOLCHAIN`, or `forge +<toolchain>` automatically load their matching plugin). On stable toolchains (`1.100.1`, `1.99.1`), `RUSTC_BOOTSTRAP=1` is scoped strictly to the wrapped `rustc`/`rustdoc` invocations that load `-Zcodegen-backend=...` (plus Cargo's internal read-only `-Zunstable-options` config/`--unit-graph` queries when needed) — it is never exposed to the main Cargo build, `build.rs`, user proc-macros, LLVM-fallback crates, or `rustc` probes. Stable builds are for stable Rust code: because `RUSTC_BOOTSTRAP=1` is set on Forge-compiled crates (and not on build scripts or LLVM-fallback crates), use `forge +nightly-2026-11-13` or a `rust-toolchain.toml` for crates that use `#![feature(...)]`. Anything Forge cannot compile yet falls back to LLVM, one crate at a time, with one `forge: warning:` line naming the crate and the reason. That fallback covers build scripts, proc-macros by default, and a few crates such as `portable-atomic`'s 128-bit atomics. `forge build --llvm` compiles everything with LLVM.
 
-To develop Forge itself, use the [mise](https://mise.jdx.dev/) tasks (`mise run dev`, `mise run test`, `mise run build` and `mise run clean`), or enter the Nix development shell with `nix develop` / [devenv](https://devenv.sh/) (`devenv shell` and `devenv tasks run forge:test`).
+To develop Forge itself, use the [mise](https://mise.jdx.dev/) tasks (`mise run dev`, `mise run test`, `mise run build` and `mise run clean`), or enter the Nix development shell with `nix develop`. Run the Nix test suite with `nix flake check`.
+
+When bumping the nightly in `rust-toolchain.toml`, run `nix flake check --all-systems --no-build` to verify the pinned inputs can resolve the new toolchain. If the nightly is missing, run `nix flake update rust-overlay`, commit the updated `flake.lock` with the toolchain bump, and repeat the evaluation. Run `nix flake check` on a supported host to build and test the new pin.
 
 ## License
 

@@ -9,10 +9,6 @@ bench/**/rust-toolchain.toml
 /benchmarks/shopify-function/target
 /benchmarks/shopify-function/Cargo.lock
 
-# Nix / devenv
+# Nix
 /result
 /result-*
-/.devenv/
-/.devenv*
-/.direnv/
-/devenv.local.nix

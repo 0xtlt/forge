@@ -15,7 +15,6 @@
         "x86_64-linux"
         "aarch64-linux"
         "aarch64-darwin"
-        "x86_64-darwin"
       ];
 
       forAllSystems = f:
@@ -69,9 +68,9 @@
 
             cargoLock.lockFile = ./Cargo.lock;
 
-            # `forge-tool` integration tests resolve `rustc` as a sibling of `CARGO`
-            # and `rustc_codegen_forge` links against the unwrapped toolchain sysroot.
+            # The backend links against the unwrapped toolchain sysroot.
             auditable = false;
+            doCheck = false;
 
             cargoBuildFlags = [
               "-p"
@@ -83,20 +82,6 @@
             # `forge-tool` embeds `rust-toolchain.toml` and optional `FORGE_BUILD_*` metadata.
             FORGE_BUILD_CHANNEL = "nix";
             FORGE_BUILD_SHA = self.shortRev or self.dirtyShortRev or "";
-
-            # Tests inspect workspace crates and write cache/store entries under HOME/TMPDIR.
-            # Run all workspace tests for compiler crates, and `--lib --bins` for `forge-tool`
-            # (its integration tests assume `cargo` and `rustc` live in one directory rather than
-            # split Nix store paths, and in the Linux sandbox `/` is owned by uid 65534).
-            checkPhase = ''
-              runHook preCheck
-              export HOME=$(mktemp -d)
-              cargo test --workspace --exclude forge-tool --locked --offline --profile release --target ${stdenv.hostPlatform.rust.rustcTargetSpec}
-              cargo test -p forge-tool --bin forge --locked --offline --profile release --target ${stdenv.hostPlatform.rust.rustcTargetSpec} -- \
-                --skip=front::tests::plugins_other_users_could_replace_are_untrusted \
-                --skip=front::tests::standard_directories_are_trusted
-              runHook postCheck
-            '';
 
             postInstall = ''
               mkdir -p "$out/backend"
@@ -168,6 +153,41 @@
           meta = self.packages.${system}.default.meta;
         };
       });
+
+      checks = forAllSystems ({ pkgs, system, ... }:
+        let
+          target = pkgs.stdenv.hostPlatform.rust.rustcTargetSpec;
+        in
+        {
+          workspace = self.packages.${system}.forge-unwrapped.overrideAttrs (_: {
+            doCheck = true;
+            checkPhase = ''
+              runHook preCheck
+              export HOME=$(mktemp -d)
+              cargo test --workspace --exclude forge-tool --locked --offline --release --target ${target}
+
+              # The CLI integration tests assume that cargo and rustc share a bin directory.
+              # The Linux sandbox also maps the owner of / to uid 65534.
+              cargo test -p forge-tool --bin forge --locked --offline --release --target ${target} -- \
+                ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                  --skip=front::tests::plugins_other_users_could_replace_are_untrusted \
+                  --skip=front::tests::standard_directories_are_trusted
+                ''}
+
+              # The Nix build must refuse to install a second copy, even with --force.
+              forge=target/${target}/release/forge
+              export FORGE_HOME="$(mktemp -d)/.forge"
+              if "$forge" self-update --force > self-update.log 2>&1; then
+                cat self-update.log
+                exit 1
+              fi
+              cat self-update.log
+              grep -F 'managed by Nix' self-update.log
+              test ! -e "$FORGE_HOME"
+              runHook postCheck
+            '';
+          });
+        });
 
       devShells = forAllSystems ({ pkgs, devToolchain, ... }: {
         default = pkgs.mkShell {
