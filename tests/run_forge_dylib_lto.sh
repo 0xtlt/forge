@@ -25,7 +25,7 @@ RUSTC="rustc +$TOOLCHAIN"
 T=$(mktemp -d "${TMPDIR:-/tmp}/forge-dylib-lto.XXXXXX")
 T=$(cd "$T" && pwd -P)
 if [ -z "${FORGE_TEST_KEEP:-}" ]; then trap 'rm -rf "$T"' EXIT; else echo "keeping $T"; fi
-unset RUSTFLAGS FORGE_LTO FORGE_DYLIB_LTO FORGE_LTO_PRUNE __FORGE_LTO_CACHE __FORGE_LTO_CACHE_ID __FORGE_LAZY_LIB
+unset RUSTFLAGS FORGE_LTO FORGE_DYLIB_LTO FORGE_DYLIB_EXPORTS FORGE_LTO_PRUNE __FORGE_LTO_CACHE __FORGE_LTO_CACHE_ID __FORGE_LAZY_LIB
 cd "$T"
 
 fails=0

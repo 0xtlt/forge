@@ -38,6 +38,7 @@ use crate::regs::*;
 
 mod call_sink;
 mod edge_hoist;
+mod shrink_wrap;
 mod tail_merge;
 
 const NONE: u32 = u32::MAX;
@@ -262,6 +263,9 @@ struct Emitter<'a> {
     /// The register of the `setcc` emitted next was zeroed before the
     /// comparison it reads (see [`setcc_zero_first`]).
     setcc_zeroed: bool,
+    /// True while emitting shrink-wrapped pre-prologue blocks: `MInst::Ret`
+    /// emits a bare `ret` without restoring a frame or setting `epilogue_at`.
+    in_pre_prologue: bool,
 }
 
 /// Shortest epilogue (bytes, `ret` included) kept in one copy: the returns
@@ -346,13 +350,25 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             live = mi.reads_flags() || (live && mi.keeps_flags());
         }
     }
+    ec.live_blocks.clear();
+    ec.live_blocks.extend(
+        lc.emit_seq.iter().map(|&li| li as usize).filter(|&li| li == 0 || ec.forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id),
+    );
+    let shrink = shrink_wrap::plan(lc, &frame, &ec.forward, &ec.ra_out.edits, &ec.remat_def, &ec.live_blocks);
+    if let Some(ref p) = shrink
+        && ec.forward.len() < p.total_labels
+    {
+        let from = ec.forward.len() as u32;
+        ec.forward.extend(from..p.total_labels as u32);
+    }
     let slot_off = std::mem::take(&mut ec.slot_off);
     let mut short_br = std::mem::take(&mut ec.short_br);
     short_br.clear();
-    let r = emit_relaxed(lc, ec, &frame, &slot_off, &mut short_br, darwin);
+    let r = emit_relaxed(lc, ec, &frame, &slot_off, &mut short_br, darwin, shrink.as_ref());
     ec.slot_off = slot_off;
     ec.short_br = short_br;
     let (num_insts, call_sites, loop_align) = r?;
+    let prologue_off = shrink.as_ref().map_or(0, |p| ec.label_off[p.prologue_label as usize]);
     let unwind = if lc.win64 {
         if frame.needs_frame {
             UnwindInfo::WindowsX64 { record: ec.seh_record.clone(), code_len: ec.code.len() as u32 }
@@ -360,7 +376,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             UnwindInfo::None
         }
     } else {
-        compact_unwind(&frame)
+        compact_unwind(&frame, prologue_off)
     };
     // Also at least the alignment of every `asm!` block (`place_aligned_asm`).
     let mut align = loop_align.max(16);
@@ -455,8 +471,9 @@ fn emit_relaxed(
     slot_off: &[u32],
     short_br: &mut Vec<bool>,
     darwin: bool,
+    shrink: Option<&shrink_wrap::ShrinkWrapPlan>,
 ) -> R<(u32, EmittedCallSites, u32)> {
-    let (num_insts, mut call_sites, num_branches) = emit_once(lc, ec, frame, slot_off, &[], darwin)?;
+    let (num_insts, mut call_sites, num_branches) = emit_once(lc, ec, frame, slot_off, &[], darwin, shrink)?;
     thread_jumps(ec);
     if !relax_env().0 {
         relax(ec, &mut call_sites);
@@ -475,7 +492,7 @@ fn emit_relaxed(
                 short_br[fx.ord as usize] = true;
             }
         }
-        let again = emit_once(lc, ec, frame, slot_off, short_br, darwin)?;
+        let again = emit_once(lc, ec, frame, slot_off, short_br, darwin, shrink)?;
         thread_jumps(ec);
         resolve(ec)?;
         let same = code == ec.code
@@ -493,6 +510,8 @@ fn emit_relaxed(
     }
     let min_off = if lc.win64 && frame.needs_frame && ec.seh_record.len() >= 2 {
         u32::from(ec.seh_record[1])
+    } else if let Some(p) = shrink {
+        ec.label_off[lc.mblocks[p.post_blocks[0]].id as usize]
     } else {
         0
     };
@@ -517,7 +536,9 @@ fn emit_once(
     slot_off: &[u32],
     short_br: &[bool],
     darwin: bool,
+    shrink: Option<&shrink_wrap::ShrinkWrapPlan>,
 ) -> R<(u32, EmittedCallSites, u32)> {
+    let total_labels = shrink.map_or(lc.num_mblock_ids as usize, |p| p.total_labels);
     ec.code.clear();
     ec.fixups.clear();
     ec.relocs.clear();
@@ -528,9 +549,9 @@ fn emit_once(
     ec.asm_pads.clear();
     ec.lines.clear();
     ec.label_off.clear();
-    ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
+    ec.label_off.resize(total_labels, NONE);
     ec.loop_header_of.clear();
-    ec.loop_header_of.resize(lc.num_mblock_ids as usize, NONE);
+    ec.loop_header_of.resize(total_labels, NONE);
     let mut em = Emitter {
         seh_record: &mut ec.seh_record,
         insts: &lc.insts,
@@ -552,7 +573,7 @@ fn emit_once(
         asm_pads: &mut ec.asm_pads,
         frame,
         slot_off,
-        bound: vec![NONE; lc.num_mblock_ids as usize],
+        bound: vec![NONE; total_labels],
         scratch_busy: false,
         gap_flags_live: true,
         xscratch_busy: false,
@@ -570,6 +591,7 @@ fn emit_once(
         cur_src_block: NONE,
         dead_end: NONE,
         setcc_zeroed: false,
+        in_pre_prologue: false,
     };
     emit_body(
         &mut em,
@@ -580,6 +602,7 @@ fn emit_once(
         &mut ec.loop_header_of,
         &mut ec.live_blocks,
         &ec.scratch_bool,
+        shrink,
     )?;
     Ok((em.num_insts, std::mem::take(&mut em.call_sites), em.br_ord))
 }
@@ -2235,7 +2258,7 @@ fn env_flag_frame_order() -> bool {
 }
 
 /// Mach-O compact unwind encoding (x86-64).
-fn compact_unwind(fr: &Frame) -> UnwindInfo {
+fn compact_unwind(fr: &Frame, prologue_offset: u32) -> UnwindInfo {
     if !fr.needs_frame {
         // UNWIND_X86_64_MODE_STACK_IMMD, stack size 8 (the return address).
         return UnwindInfo::CompactUnwind(0x0201_0000);
@@ -2255,7 +2278,11 @@ fn compact_unwind(fr: &Frame) -> UnwindInfo {
         };
         enc |= code << (3 * k as u32);
     }
-    UnwindInfo::CompactUnwind(enc)
+    if prologue_offset > 0 {
+        UnwindInfo::CompactUnwindAt { encoding: enc, prologue_offset }
+    } else {
+        UnwindInfo::CompactUnwind(enc)
+    }
 }
 
 /// Resolve jump chains in linear time. For a cycle, keep one block whose
@@ -2413,19 +2440,83 @@ fn emit_body(
     loop_header_of: &mut [u32],
     live: &mut Vec<usize>,
     flags_after: &[bool],
+    shrink: Option<&shrink_wrap::ShrinkWrapPlan>,
 ) -> R<()> {
-    em.prologue();
     let edits = &ra.edits;
-    live.clear();
-    live.extend(lc.emit_seq.iter().map(|&li| li as usize).filter(|&li| li == 0 || forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id));
-    // The source location of each instruction: none without debug info,
-    // and then nothing is looked up per instruction.
+    if live.is_empty() && !lc.emit_seq.is_empty() {
+        live.extend(lc.emit_seq.iter().map(|&li| li as usize).filter(|&li| li == 0 || forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id));
+    }
     let inst_locs = em.inst_locs;
     let dbg = !inst_locs.is_empty();
+
+    if let Some(plan) = shrink {
+        em.in_pre_prologue = true;
+        for (ppos, pb) in plan.pre_blocks.iter().enumerate() {
+            let mb = &lc.mblocks[pb.orig_li];
+            let block_start = em.code.len() as u32;
+            label_off[pb.emit_label as usize] = block_start;
+            em.bound[pb.emit_label as usize] = block_start;
+            em.cold = mb.cold;
+            em.cur_src_block = if mb.cold || mb.sunk { NONE } else { mb.ir_block };
+            if dbg {
+                em.cur_row = 0;
+                let loc = inst_locs[mb.start as usize..mb.end as usize].iter().copied().find(|&l| l != 0).unwrap_or(0);
+                if !em.code.is_empty() {
+                    em.row(loc);
+                }
+            }
+            let next = plan.pre_blocks.get(ppos + 1).map_or(plan.prologue_label, |n| n.emit_label);
+            let mut pek = 0usize;
+            for &(orig_i, mi) in &pb.insts {
+                em.scratch_busy = false;
+                em.xscratch_busy = false;
+                if dbg {
+                    em.row(inst_locs[orig_i as usize]);
+                }
+                let flags_live = flags_after[orig_i as usize];
+                em.gap_flags_live = mi.reads_flags() || (flags_live && mi.keeps_flags());
+                while pek < pb.edits.len() && pb.edits[pek].gap <= orig_i {
+                    let e = pb.edits[pek];
+                    em.emit_edit(e.from, e.to, e.class)?;
+                    pek += 1;
+                }
+                em.gap_flags_live = true;
+                em.emit_inst(&mi, next, &plan.pre_forward, &lc.jt_targets, flags_live)?;
+            }
+            while pek < pb.edits.len() {
+                let e = pb.edits[pek];
+                em.gap_flags_live = false;
+                em.emit_edit(e.from, e.to, e.class)?;
+                pek += 1;
+            }
+        }
+        em.in_pre_prologue = false;
+        let pro_at = em.code.len() as u32;
+        label_off[plan.prologue_label as usize] = pro_at;
+        em.bound[plan.prologue_label as usize] = pro_at;
+        em.prologue();
+        for op in &plan.deferred {
+            em.scratch_busy = false;
+            em.xscratch_busy = false;
+            em.gap_flags_live = false;
+            match *op {
+                shrink_wrap::DeferredOp::Inst(mi) => {
+                    em.emit_inst(&mi, NONE, forward, &lc.jt_targets, false)?;
+                }
+                shrink_wrap::DeferredOp::Edit(e) => {
+                    em.emit_edit(e.from, e.to, e.class)?;
+                }
+            }
+        }
+    } else {
+        em.prologue();
+    }
+
+    let post_live: &[usize] = shrink.map_or(live.as_slice(), |p| p.post_blocks.as_slice());
     let mut seen_loop = vec![false; lc.loop_parent.len()];
     let mut prev_fallthrough_ir_block = NONE;
     let mut prev_shared_tail = false;
-    for (pos, &li) in live.iter().enumerate() {
+    for (pos, &li) in post_live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         let mut ek = edits.partition_point(|e| e.gap < mb.start);
         em.cold = mb.cold;
@@ -2479,7 +2570,7 @@ fn emit_body(
                 em.row(loc);
             }
         }
-        let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
+        let next = post_live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
         let mut packed = None;
         for i in mb.start..mb.end {
             em.scratch_busy = false;
@@ -2542,6 +2633,7 @@ fn emit_body(
             }
         }
     }
+    em.in_pre_prologue = false;
     Ok(())
 }
 
@@ -3412,10 +3504,11 @@ impl Emitter<'_> {
     }
     /// Jump to a block label.
     fn jmp_label(&mut self, label: u32, forward: &[u32]) {
-        let t = self.bound[forward[label as usize] as usize];
+        let dst = forward[label as usize];
+        let t = self.bound[dst as usize];
         let eff = if self.is_bound_jmp(t) { NONE } else { t };
         let (ord, short) = self.branch_ord(eff);
-        self.jmp_to(label, NONE, eff, ord, short);
+        self.jmp_to(dst, NONE, eff, ord, short);
     }
     fn jcc_label(&mut self, cc: Cc, label: u32, forward: &[u32]) {
         match cc {
@@ -3437,17 +3530,18 @@ impl Emitter<'_> {
             }
             _ => {}
         }
-        let t = self.bound[forward[label as usize] as usize];
+        let dst = forward[label as usize];
+        let t = self.bound[dst as usize];
         let eff = if self.is_bound_jmp(t) { NONE } else { t };
         let (ord, short) = self.branch_ord(eff);
         let near = eff != NONE && eff as i64 - (self.pos() as i64 + 2) >= -128;
         if near || short {
             self.b(0x70 + cc.enc());
-            self.branch_field(label, NONE, ord, FixKind::Rel8);
+            self.branch_field(dst, NONE, ord, FixKind::Rel8);
         } else {
             self.b(0x0F);
             self.b(0x80 + cc.enc());
-            self.branch_field(label, NONE, ord, FixKind::Jcc32);
+            self.branch_field(dst, NONE, ord, FixKind::Jcc32);
         }
     }
 
@@ -4238,23 +4332,28 @@ impl Emitter<'_> {
                 self.finish_call(start, false);
             }
             MInst::Ret { .. } => {
-                // One copy of a long epilogue: the returns after the first
-                // jump to it.
-                // A cold return can pay a taken branch as soon as even a
-                // rel32 jump is no longer than the complete restore and RET.
-                let min = if self.cold { 5 } else { SHARED_EPILOGUE_MIN };
-                if self.epilogue_at != NONE && self.epilogue_len >= min {
-                    self.jmp_to(NONE, self.epilogue_at, self.epilogue_at, NONE, false);
-                } else {
-                    let start = self.pos();
-                    self.epilogue();
+                if self.in_pre_prologue {
                     self.b(0xC3);
-                    if self.epilogue_at == NONE {
-                        self.epilogue_at = start;
-                        self.epilogue_len = self.pos() - start;
+                    self.dead_end = self.pos();
+                } else {
+                    // One copy of a long epilogue: the returns after the first
+                    // jump to it.
+                    // A cold return can pay a taken branch as soon as even a
+                    // rel32 jump is no longer than the complete restore and RET.
+                    let min = if self.cold { 5 } else { SHARED_EPILOGUE_MIN };
+                    if self.epilogue_at != NONE && self.epilogue_len >= min {
+                        self.jmp_to(NONE, self.epilogue_at, self.epilogue_at, NONE, false);
+                    } else {
+                        let start = self.pos();
+                        self.epilogue();
+                        self.b(0xC3);
+                        if self.epilogue_at == NONE {
+                            self.epilogue_at = start;
+                            self.epilogue_len = self.pos() - start;
+                        }
                     }
+                    self.dead_end = self.pos();
                 }
-                self.dead_end = self.pos();
             }
             MInst::TailCall { target, .. } => {
                 self.epilogue();
@@ -4329,7 +4428,8 @@ impl Emitter<'_> {
                 for k in start..start + len {
                     let at = self.pos();
                     enc::imm32(self.code, 0);
-                    self.fixups.push(Fixup { at, label: jt[k as usize], target: NONE, jt_base: base, ord: NONE, src_block: NONE, kind: FixKind::Rel32 });
+                    let dst = forward[jt[k as usize] as usize];
+                    self.fixups.push(Fixup { at, label: dst, target: NONE, jt_base: base, ord: NONE, src_block: NONE, kind: FixKind::Rel32 });
                 }
                 self.dead_end = self.pos();
             }
@@ -4908,6 +5008,7 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
         cur_src_block: NONE,
         dead_end: NONE,
         setcc_zeroed: false,
+        in_pre_prologue: false,
     };
     em.emit_inst(mi, 0, &[0, 1, 2, 3], &[], flags_live)?;
     Ok(code)

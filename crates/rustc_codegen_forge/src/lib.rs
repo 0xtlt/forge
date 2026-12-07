@@ -283,6 +283,9 @@ impl CodegenBackend for ForgeCodegenBackend {
         if let Err(e) = lto::check_cli_crate_types(tcx.sess, tcx.crate_types()) {
             tcx.dcx().fatal(e);
         }
+        if let Err(e) = lto::check_dylib_exports() {
+            tcx.dcx().fatal(e);
+        }
         // For the tests of what `forge` does when the plugin panics.
         if std::env::var("FORGE_TEST_PANIC").is_ok_and(|c| c == tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str()) {
             panic!("FORGE_TEST_PANIC: asked to panic in this crate");
@@ -349,6 +352,7 @@ impl CodegenBackend for ForgeCodegenBackend {
     ) {
         let link_started = timings::enabled().then(|| (crate_info.local_crate_name.to_string(), timings::now_us()));
         hide_rust_symbols_of_executable(sess, &mut crate_info);
+        let linked_drop_sidecars = lto::filter_dylib_link_exports(sess, &mut crate_info, &compiled_modules);
         lto::relink_upstream_objects(sess, &mut crate_info);
         let strip_list = strip_local_labels(sess, &mut crate_info, &compiled_modules, outputs);
         #[cfg(forge_sectioned_std)]
@@ -363,6 +367,11 @@ impl CodegenBackend for ForgeCodegenBackend {
             outputs,
             self.name(),
         );
+        for (obj_path, drop_path) in linked_drop_sidecars {
+            if !obj_path.exists() {
+                let _ = std::fs::remove_file(drop_path);
+            }
+        }
         if let Some(p) = strip_list {
             let _ = std::fs::remove_file(p);
         }

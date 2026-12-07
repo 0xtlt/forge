@@ -11058,7 +11058,7 @@ fn fastpath(src: &str, cost: usize) -> (Module, bool) {
 
 fn fastpath_within(src: &str, budget: crate::fastpath::Budget) -> (Module, bool) {
     let mut m = parse(src);
-    let changed = crate::fastpath::run_with(&mut m, OptLevel::O3, budget, false);
+    let changed = crate::fastpath::run_with(&mut m, OptLevel::O3, budget, false, true);
     verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
     (m, changed)
 }
@@ -11101,7 +11101,7 @@ block2:
     check_runs(&src, &m, &[("get", vec![Val::i64(5), Val::i64(7), Val::i64(9)]), ("get", vec![Val::i64(0), Val::i64(7), Val::i64(9)])]);
     // Once is enough.
     let mut again = m.clone();
-    assert!(!crate::fastpath::run_with(&mut again, OptLevel::O3, crate::fastpath::Budget { cost: 8, shared: 8 }, false));
+    assert!(!crate::fastpath::run_with(&mut again, OptLevel::O3, crate::fastpath::Budget { cost: 8, shared: 8 }, false, true));
 }
 
 /// The rest comes back to the kept part (a loop whose refill calls): the
@@ -11588,6 +11588,294 @@ block2:
     let sig = &m.decls.func(m.decls.func_by_name("many.slow").unwrap()).sig;
     let purposes: Vec<_> = sig.params.iter().map(|p| p.purpose).collect();
     assert_eq!(purposes, [forge_ir::ArgPurpose::StructReturn, forge_ir::ArgPurpose::Normal, forge_ir::ArgPurpose::Normal], "{sig:?}");
+}
+
+/// Trivial empty-input guards (`if len == 0 { return; }`, `if len < 2 { return false; }`,
+/// `post.clear(); if len == 0 { return post; }`) before a non-cold body must not
+/// banish the hot body into a distant `.slow` symbol; machine-level shrink-wrapping
+/// already keeps the early return frameless in place.
+#[test]
+fn fastpath_skips_trivial_empty_guards_with_non_cold_body() {
+    let void_guard = format!(
+        "{FASTPATH_WORK}func @void_guard(i64, i64) export {{
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  v2 = call @work(v1)
+  v3 = call @work(v2)
+  return
+block2:
+  return
+}}
+"
+    );
+    assert!(!fastpath(&void_guard, 8).1, "void early return guard must not split");
+
+    let const_guard = format!(
+        "{FASTPATH_WORK}func @const_guard(i64, i64) -> i8 export {{
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 2
+  v3 = icmp ult v0, v2
+  brif v3, block2, block1
+block1:
+  v4 = call @work(v1)
+  v5 = icmp ne v4, v0
+  return v5
+block2:
+  v6 = iconst.i8 0
+  return v6
+}}
+"
+    );
+    assert!(!fastpath(&const_guard, 8).1, "constant early return guard must not split");
+
+    let param_guard = format!(
+        "{FASTPATH_WORK}func @param_guard(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  v2 = call @work(v1)
+  v3 = iadd v2, v0
+  return v3
+block2:
+  return v1
+}}
+"
+    );
+    assert!(!fastpath(&param_guard, 8).1, "unmodified param early return guard must not split");
+
+    // `reverse_postorder_in`-like sret empty guard: clears `post.len` in entry,
+    // copies unchanged `post` fields to `sret` when empty, otherwise runs a loop.
+    let sret_loop_guard = format!(
+        "{FASTPATH_WORK}func @rpo_like(i64 sret, i64, i64) export {{
+block0(sret: i64, f_len: i64, post: i64):
+  z = iconst.i64 0
+  store z, post+16
+  brif f_len, block_loop(z), block_ret
+block_ret:
+  p = load.i64 post
+  c = load.i64 post+8
+  store p, sret
+  store c, sret+8
+  store z, sret+16
+  return
+block_loop(i: i64):
+  w = call @work(i)
+  store w, post
+  one = iconst.i64 1
+  ni = iadd i, one
+  cond = icmp ult ni, f_len
+  brif cond, block_loop(ni), block_done
+block_done:
+  p2 = load.i64 post
+  c2 = load.i64 post+8
+  store p2, sret
+  store c2, sret+8
+  store f_len, sret+16
+  return
+}}
+"
+    );
+    assert!(!fastpath(&sret_loop_guard, 8).1, "sret empty guard before loop body must not split");
+}
+
+/// Genuine fast-path/slow-path patterns still split: cold slow paths (like
+/// `Vec::push`'s `grow_one`), fast paths that mutate memory, and fast paths
+/// that load/compute a real result (like `HashMap::get`).
+#[test]
+fn fastpath_preserves_real_fastpaths_and_cold_slowpaths() {
+    // 1. Vec::push-like: fast path stores element & updates len; slow path is cold.
+    let vec_push = "decl @grow_one(i64) import cold\n\
+func @push(i64, i64) export {
+block0(v: i64, x: i64):
+  len = load.i64 v+16
+  cap = load.i64 v+8
+  full = icmp eq len, cap
+  brif full, block_grow, block_fast
+block_grow: cold
+  call @grow_one(v)
+  return
+block_fast:
+  ptr = load.i64 v
+  three = iconst.i64 3
+  off = ishl len, three
+  dst = iadd ptr, off
+  store x, dst
+  one = iconst.i64 1
+  nlen = iadd len, one
+  store nlen, v+16
+  return
+}
+";
+    assert!(fastpath(vec_push, 8).1, "Vec::push-like function must still split");
+
+    // 2. Non-cold slow path where fast path stores to non-sret memory.
+    let mutating_fast = format!(
+        "{FASTPATH_WORK}func @mut_fast(i64, i64) export {{
+block0(p: i64, x: i64):
+  brif x, block_fast, block_slow
+block_fast:
+  store x, p
+  return
+block_slow:
+  r = call @work(x)
+  store r, p
+  return
+}}
+"
+    );
+    assert!(fastpath(&mutating_fast, 8).1, "mutating fast path must still split");
+
+    // 3. Non-cold slow path where fast path loads and returns a value from memory.
+    let lookup_hit = format!(
+        "{FASTPATH_WORK}func @cache_hit(i64, i64) -> i64 export {{
+block0(p: i64, hit: i64):
+  brif hit, block_hit, block_miss
+block_hit:
+  val = load.i64 p
+  return val
+block_miss:
+  r = call @work(p)
+  return r
+}}
+"
+    );
+    assert!(fastpath(&lookup_hit, 8).1, "memory-loading fast path must still split");
+
+    // 4. Cold target with trivial early return still splits.
+    let cold_target = "decl @cold_err(i64) import cold\n\
+func @check_cold(i64) export {
+block0(v0: i64):
+  brif v0, block_err, block_ok
+block_ok:
+  return
+block_err: cold
+  call @cold_err(v0)
+  return
+}
+";
+    assert!(fastpath(cold_target, 8).1, "cold slow target must still split");
+}
+
+/// Targets and functions where machine-level shrink-wrapping is off (Windows
+/// x64/ARM64, stack-protector functions, and `FORGE_NO_SHRINK_WRAP=1`) must
+/// retain `.slow` outlining for trivial early-exit guards, while Unix
+/// AArch64/x86-64 keep gating them.
+#[test]
+fn fastpath_trivial_guard_gate_respects_target_and_stack_protector() {
+    let void_guard = "\
+decl @work(i64) -> i64 import
+func @void_guard(i64, i64) export {
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  v2 = call @work(v1)
+  v3 = call @work(v2)
+  return
+block2:
+  return
+}
+";
+    for unix_triple in [
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-apple-darwin",
+    ] {
+        let mut m = parse(void_guard);
+        optimize_module_hooked_for_target(&mut m, OptLevel::O2, None, unix_triple, crate::InlinePolicy::Default);
+        assert!(m.decls.func_by_name("void_guard.slow").is_none(), "{unix_triple}: void_guard must be gated when shrink-wrap is active");
+    }
+    for win_triple in [
+        "x86_64-pc-windows-msvc",
+        "x86_64-pc-windows-gnu",
+        "aarch64-pc-windows-msvc",
+    ] {
+        let mut m = parse(void_guard);
+        optimize_module_hooked_for_target(&mut m, OptLevel::O2, None, win_triple, crate::InlinePolicy::Default);
+        assert!(m.decls.func_by_name("void_guard.slow").is_some(), "{win_triple}: void_guard must still split when shrink-wrap is off");
+    }
+
+    // Stack-protector functions disable shrink-wrapping, so trivial early-exit
+    // guards still split even on Unix targets.
+    let protected_all = "\
+decl @work(i64) -> i64 import
+func @void_guard_ssp_all(i64, i64) export {
+  stack_protector all
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  v2 = call @work(v1)
+  v3 = call @work(v2)
+  return
+block2:
+  return
+}
+";
+    let mut m = parse(protected_all);
+    optimize_module_hooked_for_target(&mut m, OptLevel::O2, None, "aarch64-apple-darwin", crate::InlinePolicy::Default);
+    assert!(m.decls.func_by_name("void_guard_ssp_all.slow").is_some(), "stack_protector all must still split");
+
+    let protected_strong = "\
+decl @work(i64) -> i64 import
+func @void_guard_ssp_strong(i64, i64) export {
+  stack_protector strong
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  p = stack_addr ss0
+  v2 = call @work(p)
+  v3 = call @work(v2)
+  return
+block2:
+  return
+}
+";
+    let mut m = parse(protected_strong);
+    optimize_module_hooked_for_target(&mut m, OptLevel::O2, None, "x86_64-unknown-linux-gnu", crate::InlinePolicy::Default);
+    assert!(m.decls.func_by_name("void_guard_ssp_strong.slow").is_some(), "stack_protector strong with slot must still split");
+}
+
+#[test]
+fn fastpath_trivial_guard_gate_respects_no_shrink_wrap_env() {
+    const NAME: &str = "FORGE_NO_SHRINK_WRAP";
+    if std::env::var_os("FORGE_FASTPATH_SW_EXPECT").is_none() {
+        for (val, expect_split) in [("1", true), ("0", false)] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests_ir::fastpath_trivial_guard_gate_respects_no_shrink_wrap_env"])
+                .env(NAME, val)
+                .env("FORGE_FASTPATH_SW_EXPECT", if expect_split { "1" } else { "0" })
+                .output()
+                .unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{val:?}: {out:?}");
+        }
+        return;
+    }
+    let expect_split = std::env::var("FORGE_FASTPATH_SW_EXPECT").as_deref() == Ok("1");
+    assert_eq!(crate::fastpath::shrink_wrap_env_enabled(), !expect_split);
+    let void_guard = "\
+decl @work(i64) -> i64 import
+func @void_guard(i64, i64) export {
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  v2 = call @work(v1)
+  v3 = call @work(v2)
+  return
+block2:
+  return
+}
+";
+    for triple in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] {
+        let mut m = parse(void_guard);
+        optimize_module_hooked_for_target(&mut m, OptLevel::O2, None, triple, crate::InlinePolicy::Default);
+        assert_eq!(
+            m.decls.func_by_name("void_guard.slow").is_some(),
+            expect_split,
+            "{triple}: expect_split={expect_split}"
+        );
+    }
 }
 
 #[test]

@@ -149,7 +149,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
             }
         };
         // Memory the loop may write (for hoisting plain loads).
-        let mut writes: SmallVec<[crate::alias::Loc; 8]> = SmallVec::new();
+        let mut writes: SmallVec<[(crate::alias::Loc, Block, Inst); 8]> = SmallVec::new();
         let mut opaque = false;
         let mut sync = false;
         let mut has_call = false;
@@ -160,10 +160,12 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         for &b in &l.blocks {
             for &i in f.block_insts(b) {
                 match *f.inst(i) {
-                    InstData::Store { addr, offset, value, .. } => writes.push(crate::alias::loc(f, addr, offset as i64, f.value_type(value).bytes() as u64)),
+                    InstData::Store { addr, offset, value, .. } => {
+                        writes.push((crate::alias::loc(f, addr, offset as i64, f.value_type(value).bytes() as u64), b, i));
+                    }
                     InstData::MemOp { args: [d, _, n], .. } => {
                         let len = iconst_of(f, n).map_or(u64::MAX, |(_, k)| k as u64);
-                        writes.push(crate::alias::loc(f, d, 0, len));
+                        writes.push((crate::alias::loc(f, d, 0, len), b, i));
                     }
                     ref d @ (InstData::Call { .. } | InstData::CallIndirect { .. }) => {
                         has_call = true;
@@ -244,7 +246,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                     let l = crate::alias::loc(f, addr, offset as i64, ty.bytes() as u64);
                     // Reject loads that obviously overlap a same-base write or fail the
                     // speculation / slot-alignment checks before computing full AliasInfo.
-                    if writes.iter().any(|w| w.base == l.base && w.base != crate::alias::Base::Unknown && w.overlaps(&l, f.ptr_32)) {
+                    if writes.iter().any(|&(w, _, _)| w.base == l.base && w.base != crate::alias::Base::Unknown && w.overlaps(&l, f.ptr_32)) {
                         continue;
                     }
                     let in_arg = matches!(l.base, crate::alias::Base::Val(v) if !ty.is_vector()
@@ -267,7 +269,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                     };
                     if !writes.is_empty() || !calls.is_empty() {
                         let a = alias.get_or_insert_with(|| crate::alias::AliasInfo::compute_with_lower_bounds_rpo(f, &dt.rpo, cx));
-                        if writes.iter().any(|w| a.may_alias(w, &l)) || calls.iter().any(|&c| a.call_may_write(f, cx, c, &l)) {
+                        if writes.iter().any(|&(w, wb, wi)| a.may_alias_at(wb, wi, &w, &l)) || calls.iter().any(|&c| a.call_may_write(f, cx, c, &l)) {
                             continue;
                         }
                         if need_stack_proof && !a.is_private(l.base) {

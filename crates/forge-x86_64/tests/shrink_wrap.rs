@@ -1,0 +1,104 @@
+//! Machine-level shrink-wrapping tests for SysV x86-64.
+
+use forge_codegen::{CompiledFunction, Triple, UnwindInfo};
+
+fn compile(ir: &str, triple: &str) -> (forge_ir::Module, forge_ir::FuncId, CompiledFunction) {
+    let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+    forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+    let (id, body) = module.defined_funcs().next().unwrap();
+    let isa = forge_x86_64::isa(Triple::parse(triple).unwrap());
+    let cf = isa.compile_function(&module.decls, body, &mut Default::default()).unwrap_or_else(|e| panic!("{e:?}\n{ir}"));
+    (module, id, cf)
+}
+
+const PUSH_RBP: u8 = 0x55;
+const RET: u8 = 0xC3;
+
+const EARLY_RET_IR: &str = r#"
+decl @slow(i64, i64) -> i64 import
+func @bloom(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, bloom: i64):
+  brif bloom, block_body, block_ret
+block_ret:
+  z = iconst.i64 0
+  return z
+block_body:
+  r1 = call @slow(a, b)
+  r2 = call @slow(r1, a)
+  s = iadd r2, b
+  return s
+}
+"#;
+
+#[test]
+fn early_return_emits_before_push_rbp() {
+    for triple in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin"] {
+        let (_, _, cf) = compile(EARLY_RET_IR, triple);
+        let UnwindInfo::CompactUnwindAt { encoding, prologue_offset } = cf.unwind else {
+            panic!("{triple}: expected CompactUnwindAt, got {:?}", cf.unwind);
+        };
+        assert_eq!(encoding & 0x0f00_0000, 0x0100_0000, "{triple}: RBP_FRAME mode expected");
+        assert!(prologue_offset > 0, "{triple}: prologue_offset must be > 0");
+        assert_eq!(cf.code[prologue_offset as usize], PUSH_RBP, "{triple}: expected push rbp at prologue_offset {prologue_offset}");
+        let pre = &cf.code[..prologue_offset as usize];
+        assert!(pre.contains(&RET), "{triple}: expected bare ret before prologue: {pre:02x?}");
+    }
+}
+
+#[test]
+fn shared_return_block_clones_early_ret_and_preserves_body_epilogue() {
+    let ir = r#"
+decl @slow(i64) -> i64 import
+func @shared_ret(i64, i64) export {
+block0(a: i64, b: i64):
+  brif a, block_body, block_done
+block_body:
+  r = call @slow(b)
+  store r, a
+  jump block_done
+block_done:
+  return
+}
+"#;
+    let (_, _, cf) = compile(ir, "x86_64-unknown-linux-gnu");
+    let UnwindInfo::CompactUnwindAt { prologue_offset, .. } = cf.unwind else {
+        panic!("expected CompactUnwindAt, got {:?}", cf.unwind);
+    };
+    assert_eq!(cf.code[prologue_offset as usize], PUSH_RBP);
+    assert!(cf.code[..prologue_offset as usize].contains(&RET), "missing pre-prologue ret");
+    assert!(cf.code[prologue_offset as usize..].contains(&RET), "missing post-prologue ret");
+}
+
+#[test]
+fn win64_skips_shrink_wrapping() {
+    let (_, _, cf) = compile(EARLY_RET_IR, "x86_64-pc-windows-msvc");
+    assert!(matches!(cf.unwind, UnwindInfo::WindowsX64 { .. }), "got {:?}", cf.unwind);
+    assert_eq!(cf.code[0], PUSH_RBP, "Win64 must keep push rbp at offset 0");
+}
+
+#[test]
+fn guard_load_live_across_call_redirects_to_scratch_temp() {
+    let ir = r#"
+decl @work(i64, i64) -> i64 import
+func @len_guard(i64, i64) -> i64 export {
+block0(ptr: i64, acc: i64):
+  len = load.i64 ptr
+  one = iconst.i64 1
+  many = icmp ugt len, one
+  brif many, block_body, block_ret
+block_ret:
+  z = iconst.i64 0
+  return z
+block_body:
+  r = call @work(ptr, acc)
+  s = iadd r, len
+  return s
+}
+"#;
+    let (_, _, cf) = compile(ir, "x86_64-unknown-linux-gnu");
+    let UnwindInfo::CompactUnwindAt { prologue_offset, .. } = cf.unwind else {
+        panic!("expected guard load live across call to shrink-wrap, got {:?}", cf.unwind);
+    };
+    assert_eq!(cf.code[prologue_offset as usize], PUSH_RBP);
+    assert!(cf.code[..prologue_offset as usize].contains(&RET));
+}

@@ -120,7 +120,7 @@ fn promote_one(f: &mut Function, cx: &PassCtx) -> bool {
         }
         for (base, off, ty) in cands {
             let a = alias.get_or_insert_with(|| AliasInfo::compute_with_lower_bounds_rpo(f, &dt.rpo, cx));
-            if let Some(plan) = check(f, cx, cfg, dt, li, l, &in_loop, ph, &mem, a, base, off, ty) {
+            if let Some(plan) = check(f, cx, cfg, dt, li, l, &in_loop, ph, &mem, &iblock, a, base, off, ty) {
                 apply(f, cfg, dt, l, &in_loop, ph, &plan);
                 return true;
             }
@@ -200,6 +200,7 @@ fn check(
     in_loop: &BitSet,
     ph: Block,
     mem: &[Inst],
+    iblock: &[Block],
     a: &AliasInfo,
     base: Base,
     off: i64,
@@ -226,7 +227,7 @@ fn check(
                     store_flags = MemFlags(store_flags.0 & flags.0);
                 }
                 accesses.push(i);
-            } else if a.may_alias(&l2, &target) {
+            } else if a.may_alias_at(iblock[i.index()], i, &l2, &target) {
                 return None;
             }
             continue;
@@ -234,7 +235,10 @@ fn check(
         match *f.inst(i) {
             InstData::MemOp { kind, args: [d, s, n] } => {
                 let len = iconst_of(f, n).map_or(u64::MAX, |(_, k)| k as u64);
-                if a.may_alias(&loc(f, d, 0, len), &target) || (kind != MemOpKind::Set && a.may_alias(&loc(f, s, 0, len), &target)) {
+                let ib = iblock[i.index()];
+                if a.may_alias_at(ib, i, &loc(f, d, 0, len), &target)
+                    || (kind != MemOpKind::Set && a.may_alias_at(ib, i, &loc(f, s, 0, len), &target))
+                {
                     return None;
                 }
             }

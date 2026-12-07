@@ -1,6 +1,6 @@
 //! Mach-O (arm64) object writing on top of the `object` crate.
 
-use forge_codegen::{ApplePlatform, Arch, CompiledFunction, RelocKind, RelocTarget, Triple, UnwindInfo};
+use forge_codegen::{ApplePlatform, Arch, CompiledFunction, RelocKind, RelocTarget, Triple};
 use forge_ir::{DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
 use object::write::{MachOBuildVersion, Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection};
 use object::{
@@ -652,7 +652,7 @@ pub(crate) fn write(
             if fcanon[k] != k as u32 {
                 continue;
             }
-            let UnwindInfo::CompactUnwind(mut enc) = cf.unwind else { continue };
+            let Some((mut enc, _)) = cf.unwind.compact_unwind() else { continue };
             let (off, len) = func_off[k];
             relocs.push((data.len() as u64, off));
             if !cf.lsda.is_empty() {
@@ -774,6 +774,7 @@ pub(crate) fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge_codegen::UnwindInfo;
     use forge_codegen::{Reloc, RelocKind as K};
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 

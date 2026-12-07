@@ -14,7 +14,7 @@
 //!   `.gcc_except_table.<name>` and a CIE that names the personality routine.
 //! * `.note.GNU-stack` marks the stack non-executable.
 
-use forge_codegen::{Arch, CompiledFunction, RelocKind, Triple, UnwindInfo};
+use forge_codegen::{Arch, CompiledFunction, RelocKind, Triple};
 use forge_ir::{DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
 use object::write::{Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection};
 use object::{
@@ -592,6 +592,9 @@ fn x86_64_reloc(kind: RelocKind, code: &[u8], at: usize) -> Option<u32> {
 // ------------------------------------------------------------- .eh_frame
 
 const DW_CFA_NOP: u8 = 0x00;
+const DW_CFA_ADVANCE_LOC1: u8 = 0x02;
+const DW_CFA_ADVANCE_LOC2: u8 = 0x03;
+const DW_CFA_ADVANCE_LOC4: u8 = 0x04;
 const DW_CFA_ADVANCE_LOC: u8 = 0x40;
 const DW_CFA_OFFSET: u8 = 0x80;
 const DW_CFA_OFFSET_EXTENDED: u8 = 0x05;
@@ -638,6 +641,25 @@ fn cfa_offset(out: &mut Vec<u8>, reg: u8, below: u32) {
 const PAIRS: [(u32, u8); 9] =
     [(0x001, 19), (0x002, 21), (0x004, 23), (0x008, 25), (0x010, 27), (0x100, 72), (0x200, 74), (0x400, 76), (0x800, 78)];
 
+/// Advances the CFI location by `units` code-alignment units (no-op when `units == 0`).
+fn cfa_advance_loc(out: &mut Vec<u8>, units: u32) {
+    if units == 0 {
+        return;
+    }
+    if units < 64 {
+        out.push(DW_CFA_ADVANCE_LOC | units as u8);
+    } else if units <= u8::MAX as u32 {
+        out.push(DW_CFA_ADVANCE_LOC1);
+        out.push(units as u8);
+    } else if units <= u16::MAX as u32 {
+        out.push(DW_CFA_ADVANCE_LOC2);
+        out.extend_from_slice(&(units as u16).to_le_bytes());
+    } else {
+        out.push(DW_CFA_ADVANCE_LOC4);
+        out.extend_from_slice(&units.to_le_bytes());
+    }
+}
+
 /// The call frame instructions of an AArch64 function, from its compact
 /// unwind encoding. The backend's frames have one shape (`emit.rs`, the same
 /// one Mach-O compact unwind's FRAME mode describes), so the encoding is the
@@ -654,7 +676,7 @@ const PAIRS: [(u32, u8); 9] =
 /// prologue instruction gets its own row, so the tables are exact at every
 /// instruction but the epilogue (which compact unwind does not describe
 /// either).
-fn aarch64_cfi(enc: u32) -> Option<Vec<u8>> {
+fn aarch64_cfi(enc: u32, prologue_offset: u32) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     match enc & 0x0f00_0000 {
         // Frameless leaf with no stack: the CIE's `CFA = sp` holds throughout.
@@ -662,6 +684,10 @@ fn aarch64_cfi(enc: u32) -> Option<Vec<u8>> {
         0x0400_0000 => {}
         _ => return None,
     }
+    if prologue_offset % CODE_ALIGN as u32 != 0 {
+        return None;
+    }
+    cfa_advance_loc(&mut out, prologue_offset / CODE_ALIGN as u32);
     let pairs: Vec<u8> = PAIRS.iter().filter(|(bit, _)| enc & bit != 0).map(|&(_, r)| r).collect();
     let n = pairs.len() as u32;
     let cs = 16 * n;
@@ -715,7 +741,7 @@ const DW_X86_RA: u8 = 16;
 /// `r_j` is saved at rbp - 8(j + 1). The encoding lists the registers last
 /// pushed first. Each prologue instruction gets its own row; the epilogue
 /// is not described (as in compact unwind).
-fn x86_64_cfi(enc: u32) -> Option<Vec<u8>> {
+fn x86_64_cfi(enc: u32, prologue_offset: u32) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     match enc & 0x0f00_0000 {
         // Frameless, nothing but the return address on the stack: the
@@ -724,6 +750,7 @@ fn x86_64_cfi(enc: u32) -> Option<Vec<u8>> {
         0x0100_0000 => {}
         _ => return None,
     }
+    cfa_advance_loc(&mut out, prologue_offset);
     // After `push rbp`.
     out.push(DW_CFA_ADVANCE_LOC | 1);
     out.push(DW_CFA_DEF_CFA_OFFSET);
@@ -819,7 +846,7 @@ fn eh_frame<'a>(
 ) -> Result<(), ObjectError> {
     let mut data: Vec<u8> = Vec::with_capacity(32 + 40 * funcs.len());
     cie(&mut data, false, x86);
-    let has_lsda = |cf: &CompiledFunction| !cf.lsda.is_empty() && matches!(cf.unwind, UnwindInfo::CompactUnwind(_));
+    let has_lsda = |cf: &CompiledFunction| !cf.lsda.is_empty() && cf.unwind.compact_unwind().is_some();
     let lsda_cie = data.len();
     let personality_at = if funcs.iter().any(|(_, cf)| has_lsda(cf)) { cie(&mut data, true, x86) } else { None };
 
@@ -831,8 +858,8 @@ fn eh_frame<'a>(
             // Folded: the representative's FDE covers it.
             continue;
         }
-        let UnwindInfo::CompactUnwind(enc) = cf.unwind else { continue };
-        let Some(cfi) = (if x86 { x86_64_cfi(enc) } else { aarch64_cfi(enc) }) else {
+        let Some((enc, prologue_offset)) = cf.unwind.compact_unwind() else { continue };
+        let Some(cfi) = (if x86 { x86_64_cfi(enc, prologue_offset) } else { aarch64_cfi(enc, prologue_offset) }) else {
             return Err(ObjectError(format!("unwind encoding {enc:#x} has no DWARF form")));
         };
         let lsda = has_lsda(cf);
@@ -919,7 +946,7 @@ fn eh_frame<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_codegen::{Reloc, RelocKind as K, RelocTarget};
+    use forge_codegen::{Reloc, RelocKind as K, RelocTarget, UnwindInfo};
     use object::read::elf::{ElfFile64, SectionHeader as _};
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags as RF};
 
@@ -1400,8 +1427,14 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
         let (off, r) = sec.relocations().next().unwrap();
         assert_eq!((off as usize, r.flags()), (4 + cie_len + 8, RF::Elf { r_type: elf::R_X86_64_PC32 }));
         // Frameless: no instructions; an unknown encoding is refused.
-        assert_eq!(x86_64_cfi(0x0201_0000), Some(vec![]));
-        assert_eq!(x86_64_cfi(0x0301_0000), None);
+        assert_eq!(x86_64_cfi(0x0201_0000, 0), Some(vec![]));
+        assert_eq!(x86_64_cfi(0x0301_0000, 0), None);
+        // Deferred prologue advances loc before prologue CFI.
+        assert_eq!(
+            x86_64_cfi(0x0102_000A, 6),
+            Some(vec![0x46, 0x41, 0x0e, 16, 0x86, 2, 0x43, 0x0d, 6, 0x41, 0x83, 3, 0x42, 0x8c, 4])
+        );
+        assert_eq!(aarch64_cfi(0x0400_0001, 8).unwrap()[0], DW_CFA_ADVANCE_LOC | 2);
     }
 
     #[test]

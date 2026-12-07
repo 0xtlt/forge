@@ -82,6 +82,9 @@ pub(crate) struct ForgeModule {
     /// The module holds the whole crate (its CGUs are linked, or it has
     /// only one).
     whole_crate: bool,
+    /// Canonical names of symbols from merged crates that whole-program dylib
+    /// LTO internalized or pruned, to drop from `CrateInfo::linked_symbols`.
+    dropped_linked_symbols: Vec<String>,
 }
 
 impl ForgeModule {
@@ -97,6 +100,7 @@ impl ForgeModule {
             lto: &crate::lto::Role::None,
             lto_private: Vec::new(),
             whole_crate: false,
+            dropped_linked_symbols: Vec::new(),
         }
     }
 }
@@ -708,7 +712,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 }
             }
         }
-        crate::lto::Role::Link { paths, helpers, localize_statics, exports, opaque_crates } => {
+        crate::lto::Role::Link { paths, helpers, localize_statics, exports, opaque_crates, is_dylib } => {
             // Debugging aid (with FORGE_LTO_NO_INTERNALIZE=1): link only the
             // dependencies whose path contains one of these words.
             let only: Option<Vec<String>> = std::env::var("FORGE_LTO_ONLY").ok().map(|v| v.split(',').map(str::to_string).collect());
@@ -772,16 +776,25 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 crate::backend::ir::merge_identical_consts(&mut m);
             }
             let mut internalized = 0;
+            let mut dropped_linked = Vec::new();
             // (Read once: the lookup was 2% of this step for carnet's bench.)
             let internalize = !crate::env_flag("FORGE_LTO_NO_INTERNALIZE");
             let exports = exports.as_ref();
             for (i, d) in m.decls.funcs.iter_mut().enumerate() {
                 if internalize && matches!(d.linkage, Linkage::Hidden | Linkage::Export)
-                    && m.bodies.get(i).is_some_and(|b| b.is_some())
                     && crate::lto::internalizable(&d.name, &private, &asm_syms, exports)
                 {
-                    d.linkage = Linkage::Local;
-                    internalized += 1;
+                    if m.bodies.get(i).is_some_and(|b| b.is_some()) {
+                        d.linkage = Linkage::Local;
+                        internalized += 1;
+                        if *is_dylib {
+                            dropped_linked.push(d.name.clone());
+                        }
+                    } else if *is_dylib {
+                        // Pruned before merge (`Scans::load` / `pruned::Snapshot`):
+                        // the merged object will not define it globally either.
+                        dropped_linked.push(d.name.clone());
+                    }
                 }
             }
             // Rust statics and MinGW's companion import cells have the
@@ -792,8 +805,16 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                         && crate::lto::internalizable(&d.name, &private, &asm_syms, exports)
                     {
                         module.opts.private_statics.push(d.name.clone());
+                        if *is_dylib {
+                            dropped_linked.push(d.name.clone());
+                        }
                     }
                 }
+            }
+            if *is_dylib {
+                dropped_linked.sort_unstable();
+                dropped_linked.dedup();
+                module.dropped_linked_symbols = dropped_linked;
             }
             // (Not with `FORGE_LTO_ONLY`: the dependencies left out may
             // write them.)
@@ -1043,7 +1064,8 @@ fn whole_program_keys_follow_the_export_contract() {
     use crate::lto::{Exports, Role};
     let m = crate::backend::ir::parse::parse_module("func @f() -> i64 export {\nblock0:\n  v0 = iconst.i64 1\n  return v0\n}\n").unwrap();
     let role = |exports: Option<Exports>, opaque_crates: usize| -> &'static Role {
-        Box::leak(Box::new(Role::Link { paths: Vec::new(), helpers: Vec::new(), localize_statics: false, exports, opaque_crates }))
+        let is_dylib = exports.as_ref().is_some_and(|e| e.dylib_export_count().is_some());
+        Box::leak(Box::new(Role::Link { paths: Vec::new(), helpers: Vec::new(), localize_statics: false, exports, opaque_crates, is_dylib }))
     };
     let dylib_role = |exports: Option<&[&str]>| -> &'static Role {
         role(exports.map(|e| Exports::new(e.iter().map(|s| s.to_string()))), 0)
@@ -1064,6 +1086,14 @@ fn whole_program_keys_follow_the_export_contract() {
     assert_ne!(key(dylib_role(Some(&["f", "g"]))).unwrap(), dylib);
     // An empty contract is still a dylib's.
     assert_ne!(key(dylib_role(Some(&[]))).unwrap(), exe);
+    // Filtering a dylib contract with `FORGE_DYLIB_EXPORTS` changes the key
+    // (even when the matched symbol names happen to be identical).
+    let filter_a = crate::lto::DylibExportFilter::parse("f").unwrap().unwrap();
+    let filter_b = crate::lto::DylibExportFilter::parse("f*").unwrap().unwrap();
+    let filtered_a = key(role(Some(Exports::new(["f".to_string(), "g".to_string()]).filter_with(filter_a)), 0)).unwrap();
+    let filtered_b = key(role(Some(Exports::new(["f".to_string(), "g".to_string()]).filter_with(filter_b)), 0)).unwrap();
+    assert_ne!(filtered_a, dylib);
+    assert_ne!(filtered_a, filtered_b);
     // Opaque boundary pins change the executable's cache key too, and follow
     // set semantics regardless of order or duplicates.
     let opaque = key(role(Some(Exports::opaque_boundary(["f".to_string()])), 1)).unwrap();
@@ -1196,13 +1226,29 @@ fn emit_module(
     name: String,
 ) -> Result<CompiledModule, String> {
     let mut module = module;
+    let is_dylib = matches!(module.lto, crate::lto::Role::Link { is_dylib: true, .. });
     let mut cache = whole_program_cache(&module, &name);
     if let Some((object, hint)) = &cache {
         let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
-        if let Some(len) = crate::lto::cache_get(object, &tmp_file) {
+        let drop_path = is_dylib.then(|| crate::lto::linked_drop_path(&tmp_file));
+        let cache_drop = is_dylib.then(|| crate::lto::cache_linked_drop_path(object));
+        let cached_drop = match &cache_drop {
+            Some(path) => crate::lto::cache_get_linked_drop(path),
+            None => Some(Vec::new()),
+        };
+        if let Some(drop_payload) = cached_drop
+            && let Some(len) = crate::lto::cache_get(object, &tmp_file)
+        {
             // Its age is what `forge store gc` goes by.
-            let _ = std::fs::File::options().write(true).open(object).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            let now = std::time::SystemTime::now();
+            let _ = std::fs::File::options().write(true).open(object).and_then(|f| f.set_modified(now));
+            if let Some(path) = &cache_drop {
+                let _ = std::fs::File::options().write(true).open(path).and_then(|f| f.set_modified(now));
+            }
             crate::lto::cache_note(object, hint);
+            if let Some(path) = &drop_path {
+                crate::lto::write_linked_drop_bytes(path, &drop_payload)?;
+            }
             if let crate::lto::Role::Link { paths, helpers, .. } = module.lto {
                 remember_merged(paths, helpers);
             }
@@ -1226,6 +1272,9 @@ fn emit_module(
         }
         // A failed copy can leave a partial or read-only output behind.
         let _ = std::fs::remove_file(&tmp_file);
+        if let Some(path) = &drop_path {
+            let _ = std::fs::remove_file(path);
+        }
     }
     whole_program(&mut module, &name, &mut cache)?;
     module.opts.inline_policy = inline_policy(&module);
@@ -1235,6 +1284,8 @@ fn emit_module(
     }
     let n_funcs = module.module.defined_funcs().count();
     let is_whole_program = module.module.decls.whole_program;
+    let dropped_linked = std::mem::take(&mut module.dropped_linked_symbols);
+    let drop_payload = (is_whole_program && is_dylib).then(|| crate::lto::encode_linked_drop(&dropped_linked));
     let asm_object = assemble_text(output_filenames, &name, &module)?;
     // A library's module for the whole-program mode: what the optimizer
     // made of it before the late pipeline.
@@ -1299,7 +1350,14 @@ fn emit_module(
                 let res = crate::backend::compile_module_hooked(module.module, &module.opts, hook);
                 if let Ok((bytes, _)) = &res {
                     if let (Some((object, hint)), true) = (&cache, is_whole_program) {
-                        crate::lto::cache_put(object, hint, bytes);
+                        if let Some(payload) = drop_payload.as_deref() {
+                            let cache_drop = crate::lto::cache_linked_drop_path(object);
+                            if crate::lto::cache_put_linked_drop(&cache_drop, payload) {
+                                crate::lto::cache_put(object, hint, bytes);
+                            }
+                        } else {
+                            crate::lto::cache_put(object, hint, bytes);
+                        }
                     }
                     // Overlap writing the object file to disk with any
                     // background FunctionCache publish threads.
@@ -1326,6 +1384,12 @@ fn emit_module(
     }
     if !obj_written {
         std::fs::write(&tmp_file, &bytes).map_err(|e| format!("error writing object file: {e}"))?;
+    }
+    let drop_path = crate::lto::linked_drop_path(&tmp_file);
+    if let Some(payload) = drop_payload.as_deref() {
+        crate::lto::write_linked_drop_bytes(&drop_path, payload)?;
+    } else {
+        let _ = std::fs::remove_file(&drop_path);
     }
     let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_object, module.assembly_linker.as_deref(), &module.opts.triple, save_temps)?;
     if crate::env_flag("FORGE_TIME") {

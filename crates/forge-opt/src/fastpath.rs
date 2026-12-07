@@ -80,6 +80,37 @@ fn disabled() -> bool {
     *V.get_or_init(|| std::env::var("FORGE_NO_FASTPATH").is_ok_and(|v| v != "0"))
 }
 
+/// `FORGE_NO_SHRINK_WRAP=1` disables machine-level shrink-wrapping (matching
+/// `forge-aarch64` / `forge-x86_64`), so `fastpath` keeps splitting trivial
+/// early-return guards when it is set.
+pub(crate) fn shrink_wrap_env_enabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| std::env::var_os("FORGE_NO_SHRINK_WRAP").is_some_and(|v| v != "0"))
+}
+
+/// Whether `f` will receive a stack-protector canary in codegen (matching
+/// `forge_codegen::stack_protect::needs_canary`), which disables machine
+/// shrink-wrapping.
+fn has_stack_canary(f: &Function) -> bool {
+    if f.ptr_32 {
+        return false;
+    }
+    match f.stack_protector {
+        StackProtector::None => false,
+        StackProtector::Basic => f.slots.iter().any(|s| s.align <= 1 && s.size >= 8),
+        StackProtector::Strong => f.slots.iter().any(|s| s.size > 0),
+        StackProtector::All => true,
+    }
+}
+
+/// Whether machine-level shrink-wrapping is expected to run for `f` on the
+/// current target. When shrink-wrapping is disabled (Windows targets, variadic
+/// functions, stack-protector functions, or `FORGE_NO_SHRINK_WRAP=1`),
+/// `fastpath` keeps its existing `.slow` outlining behavior.
+fn shrink_wrap_applies(f: &Function, target_shrink_wrap: bool) -> bool {
+    target_shrink_wrap && f.sig.variadic_from.is_none() && !has_stack_canary(f)
+}
+
 /// May the code generator need a frame for `i`: a call, or what it lowers
 /// to one (memory operations, thread-local addresses, 128-bit arithmetic).
 /// A stack slot needs one where its address is used, see [`plan`].
@@ -178,16 +209,215 @@ fn reaches_return(f: &Function, set: &BitSet) -> BitSet {
 /// would use the address of a stack slot ([`split_address_edges`] may help).
 const ADDRESSES: &str = "stack addresses";
 
-fn plan(f: &Function, budget: Budget, win64: bool) -> Result<Plan, &'static str> {
+fn plan(f: &Function, decls: &ModuleDecls, budget: Budget, win64: bool, shrink_wrap: bool) -> Result<Plan, &'static str> {
     let entry = f.entry_block().ok_or("no body")?;
     if f.block_insts(entry).iter().any(|&i| needs_frame(f, i)) {
         return Err("the entry needs a frame");
     }
     let mut addresses = false;
-    plan_in(f, entry, budget, win64, &mut addresses).map_err(|why| if addresses { ADDRESSES } else { why })
+    plan_in(f, decls, entry, budget, win64, shrink_wrap, &mut addresses).map_err(|why| if addresses { ADDRESSES } else { why })
 }
 
-fn plan_in(f: &Function, entry: Block, budget: Budget, win64: bool, addresses: &mut bool) -> Result<Plan, &'static str> {
+/// Whether `t` is cold or immediately calls a cold/noreturn callee or traps.
+fn target_is_cold(f: &Function, decls: &ModuleDecls, t: Block) -> bool {
+    if f.blocks[t.index()].cold {
+        return true;
+    }
+    for &i in f.block_insts(t) {
+        match *f.inst(i) {
+            InstData::Call { callee, .. } => {
+                let d = decls.func(callee);
+                if d.cold || d.noreturn {
+                    return true;
+                }
+            }
+            InstData::Trap { .. } => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `v` is a constant, an unmodified entry parameter, or a trivial
+/// cast/select of those (no real fast-path computation).
+fn is_trivial_value(f: &Function, entry: Block, v: Value, depth: u8) -> bool {
+    let v = f.resolve(v);
+    match f.values[v.index()].def {
+        ValueDef::Param(b, _) => b == entry,
+        ValueDef::Result(i, _) => match *f.inst(i) {
+            InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. } | InstData::SymbolAddr { .. } => true,
+            InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext | UnaryOp::Trunc | UnaryOp::Bitcast, arg, .. }
+                if depth > 0 =>
+            {
+                is_trivial_value(f, entry, arg, depth - 1)
+            }
+            InstData::Select { args: [a, b], .. } if depth > 0 => {
+                is_trivial_value(f, entry, a, depth - 1) && is_trivial_value(f, entry, b, depth - 1)
+            }
+            _ => false,
+        },
+        ValueDef::Alias(_) => false,
+    }
+}
+
+/// Root pointer behind constant-offset pointer arithmetic.
+fn addr_root(f: &Function, mut v: Value) -> Value {
+    for _ in 0..8 {
+        v = f.resolve(v);
+        match f.value_inst_data(v) {
+            Some(InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [a, b] }) => {
+                if matches!(f.value_inst_data(f.resolve(*b)), Some(InstData::Iconst { .. })) {
+                    v = *a;
+                    continue;
+                }
+                if matches!(f.value_inst_data(f.resolve(*a)), Some(InstData::Iconst { .. })) {
+                    v = *b;
+                    continue;
+                }
+                break;
+            }
+            Some(InstData::Unary { op: UnaryOp::Bitcast, arg, .. }) => v = *arg,
+            _ => break,
+        }
+    }
+    f.resolve(v)
+}
+
+/// Whether `v` is a trivial value or a direct field load from an entry parameter
+/// (e.g. copying an input struct unchanged into `sret` on an empty guard).
+fn is_sret_copy_value(f: &Function, entry: Block, v: Value) -> bool {
+    let v = f.resolve(v);
+    if is_trivial_value(f, entry, v, 4) {
+        return true;
+    }
+    if let Some(InstData::Load { addr, .. }) = f.value_inst_data(v) {
+        let root = addr_root(f, *addr);
+        return matches!(f.values[root.index()].def, ValueDef::Param(b, _) if b == entry);
+    }
+    false
+}
+
+/// Whether `rest` contains a cycle (a loop in the outlined body).
+fn rest_has_cycle(f: &Function, rest: &BitSet) -> bool {
+    let n = f.blocks.len();
+    // 0 = unvisited, 1 = on DFS stack, 2 = finished
+    let mut state = vec![0u8; n];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for start in rest.iter() {
+        if state[start] != 0 {
+            continue;
+        }
+        state[start] = 1;
+        stack.push((start, 0));
+        while let Some((b, si)) = stack.last_mut() {
+            let b = *b;
+            let mut next_succ = None;
+            for (idx, s) in f.successors(Block::new(b)).into_iter().enumerate() {
+                if idx == *si {
+                    next_succ = Some(s.index());
+                    *si += 1;
+                    break;
+                }
+            }
+            if let Some(s) = next_succ {
+                if !rest.contains(s) {
+                    continue;
+                }
+                match state[s] {
+                    1 => return true,
+                    0 => {
+                        state[s] = 1;
+                        stack.push((s, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                state[b] = 2;
+                stack.pop();
+            }
+        }
+    }
+    false
+}
+
+/// Reject splitting functions whose outlined `rest` is non-cold and whose kept
+/// half is merely a trivial early-return guard (returning void, constants, or
+/// unmodified parameters without performing real fast-path work). Outlining
+/// the common body into a distant `.slow` symbol hurts iTLB and adds a tail
+/// call on the hot path, while machine-level shrink-wrapping already avoids
+/// the prologue/epilogue on the early return in place.
+fn is_trivial_early_exit(f: &Function, decls: &ModuleDecls, entry: Block, keep: &BitSet, rest: &BitSet, targets: &[Block]) -> bool {
+    if targets.iter().all(|&t| target_is_cold(f, decls, t)) {
+        return false;
+    }
+    // Check if any kept return produces a computed or loaded value.
+    for b in keep.iter() {
+        if let Some(t) = f.terminator(Block::new(b))
+            && let InstData::Return { args } = *f.inst(t)
+        {
+            for &v in f.list(args) {
+                if !is_trivial_value(f, entry, v, 4) {
+                    return false;
+                }
+            }
+        }
+    }
+    // Find blocks in `keep` that cannot reach `targets` through `keep`:
+    // these execute exclusively on the early-return side (not shared setup
+    // before the guard branch).
+    let n = f.blocks.len();
+    let mut reaches_rest = BitSet::new(n);
+    let mut stack: Vec<usize> = Vec::new();
+    for b in keep.iter() {
+        if f.successors(Block::new(b)).into_iter().any(|s| targets.contains(&s)) && reaches_rest.insert(b) {
+            stack.push(b);
+        }
+    }
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for b in keep.iter() {
+        for s in f.successors(Block::new(b)) {
+            if keep.contains(s.index()) {
+                preds[s.index()].push(b);
+            }
+        }
+    }
+    while let Some(b) = stack.pop() {
+        for &p in &preds[b] {
+            if reaches_rest.insert(p) {
+                stack.push(p);
+            }
+        }
+    }
+    let sret_param = f.sig.params.iter().position(|p| p.purpose == ArgPurpose::StructReturn).and_then(|i| f.block_params(entry).get(i).copied());
+    let mut has_trivial_sret_store = false;
+    for b in keep.iter() {
+        if reaches_rest.contains(b) || rest.contains(b) {
+            continue;
+        }
+        for &i in f.block_insts(Block::new(b)) {
+            match *f.inst(i) {
+                InstData::AtomicStore { .. } | InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => return false,
+                InstData::Store { value, addr, .. } => {
+                    let to_sret = sret_param.is_some_and(|sr| addr_root(f, addr) == f.resolve(sr));
+                    if !to_sret || !is_sret_copy_value(f, entry, value) {
+                        return false;
+                    }
+                    has_trivial_sret_store = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if has_trivial_sret_store {
+        let rest_insts: usize = rest.iter().map(|b| f.blocks[b].insts.len()).sum();
+        if rest_insts <= 16 && !rest_has_cycle(f, rest) {
+            return false;
+        }
+    }
+    true
+}
+
+fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win64: bool, shrink_wrap: bool, addresses: &mut bool) -> Result<Plan, &'static str> {
     let n = f.blocks.len();
     // The blocks the entry reaches through blocks that need no frame and
     // are not cold. Only those, and the ones they leave for, are looked at:
@@ -277,6 +507,9 @@ fn plan_in(f: &Function, entry: Block, budget: Budget, win64: bool, addresses: &
     // behind the kept part's `return`s has nothing to gain.
     if !rest.iter().any(|b| bad.contains(b) || f.blocks[b].insts.iter().any(|&i| needs_frame(f, i))) {
         return Err("nothing needs a frame");
+    }
+    if shrink_wrap_applies(f, shrink_wrap) && is_trivial_early_exit(f, decls, entry, &keep, &rest, &targets) {
+        return Err("trivial early exit");
     }
     let shape = (shared, keep.iter().map(|b| f.blocks[b].insts.len()).sum::<usize>(), targets.iter().filter(|t| f.blocks[t.index()].cold).count());
     // Where the kept blocks define each of their values.
@@ -699,12 +932,12 @@ fn split_address_edges(f: &mut Function) -> bool {
     changed
 }
 
-pub fn run(m: &mut Module, level: OptLevel, win64: bool) -> bool {
-    !disabled() && run_with(m, level, Budget { cost: max_cost(), shared: max_shared() }, win64)
+pub fn run(m: &mut Module, level: OptLevel, win64: bool, target_shrink_wrap: bool) -> bool {
+    !disabled() && run_with(m, level, Budget { cost: max_cost(), shared: max_shared() }, win64, target_shrink_wrap && shrink_wrap_env_enabled())
 }
 
 /// [`run`] with what a split may cost.
-pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: bool) -> bool {
+pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: bool, shrink_wrap: bool) -> bool {
     let candidates: Vec<usize> = (0..m.bodies.len())
         .filter(|&k| {
             let d = m.decls.func(FuncId::new(k));
@@ -720,14 +953,14 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
     let show_stats = stats();
     let analyze_one = |k: usize| {
         let f = m.bodies[k].as_ref().unwrap();
-        let mut p = plan(f, budget, win64);
+        let mut p = plan(f, &m.decls, budget, win64, shrink_wrap);
         let mut replacement = None;
         // An edge that hands a stack address to the rest keeps its block
         // from being kept: try with such edges in blocks of their own.
         if p.as_ref().is_err_and(|&why| why == ADDRESSES) && passes_address(f) {
             let mut split = f.clone();
             split_address_edges(&mut split);
-            if let Ok(q) = plan(&split, budget, win64) {
+            if let Ok(q) = plan(&split, &m.decls, budget, win64, shrink_wrap) {
                 replacement = Some(split);
                 p = Ok(q);
             }

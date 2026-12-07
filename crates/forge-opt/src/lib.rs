@@ -1376,7 +1376,9 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         // under `-Copt-level=s`/`z`, and not on wasm32 (`ptr_32`), where
         // ordinary calls and bulk memory ops need no shadow-stack frame.
         if policy.size_level() == 0 && !module.decls.ptr_32 {
-            fastpath::run(module, level, triple.starts_with("x86_64") && triple.contains("-windows-"));
+            let windows = triple.contains("-windows-");
+            let win64 = windows && triple.starts_with("x86_64");
+            fastpath::run(module, level, win64, !windows && !triple.starts_with("wasm"));
         }
         merge_funcs::run_sized(module, policy.size_level());
         cold_args::run(module);

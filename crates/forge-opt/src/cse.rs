@@ -1453,7 +1453,7 @@ struct PredMem {
     /// An instruction that may write anything (or too many to look at).
     opaque: bool,
     facts: SmallVec<[MemFact; 8]>,
-    writes: SmallVec<[Loc; 8]>,
+    writes: SmallVec<[(Loc, Inst); 8]>,
     calls: SmallVec<[Inst; 2]>,
 }
 
@@ -1477,11 +1477,11 @@ impl PredMem {
                 InstData::Store { flags, value, addr, offset } => {
                     let (base, off) = decompose(f, addr, offset as i64);
                     let l = Loc { base, off, size: f.value_type(value).bytes() as u64 };
-                    pm.facts.retain(|m| !may_alias(alias, &m.loc, &l));
+                    pm.facts.retain(|m| !may_alias_at(alias, block, i, &m.loc, &l));
                     if pm.writes.len() == 8 {
                         pm.opaque = true;
                     } else {
-                        pm.writes.push(l);
+                        pm.writes.push((l, i));
                     }
                     if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown && pm.facts.len() < 8 {
                         pm.facts.push(MemFact { loc: l, val: f.resolve(value), readonly: false });
@@ -1491,11 +1491,11 @@ impl PredMem {
                     let size = iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64);
                     let (base, off) = decompose(f, dst, 0);
                     let l = Loc { base, off, size };
-                    pm.facts.retain(|m| !may_alias(alias, &m.loc, &l));
+                    pm.facts.retain(|m| !may_alias_at(alias, block, i, &m.loc, &l));
                     if pm.writes.len() == 8 {
                         pm.opaque = true;
                     } else {
-                        pm.writes.push(l);
+                        pm.writes.push((l, i));
                     }
                 }
                 InstData::Call { .. } | InstData::CallIndirect { .. } if cx.attrs.is_some() && pm.calls.len() < 2 => {
@@ -1521,7 +1521,7 @@ impl PredMem {
         }
         let kept = self.below_dom
             && !self.opaque
-            && !self.writes.iter().any(|w| may_alias(alias, w, &m.loc))
+            && !self.writes.iter().any(|&(w, wi)| may_alias_at(alias, self.block, wi, &w, &m.loc))
             && !self.calls.iter().any(|&c| alias.call_may_write(f, cx, c, &m.loc));
         if kept {
             return Some(m.val);
@@ -1622,7 +1622,7 @@ fn merge_loads(
     let mut wanted: Option<SmallVec<[(Loc, MemFlags); 4]>> = None;
     let find_wanted = |f: &Function| {
         let mut w: SmallVec<[(Loc, MemFlags); 4]> = SmallVec::new();
-        let mut stores: SmallVec<[Loc; 4]> = SmallVec::new();
+        let mut stores: SmallVec<[(Loc, Inst); 4]> = SmallVec::new();
         for &i in f.block_insts(b) {
             match *f.inst(i) {
                 InstData::Load { ty, flags, addr, offset } => {
@@ -1631,7 +1631,7 @@ fn merge_loads(
                     if !flags.contains(MemFlags::VOLATILE)
                         && matches!(base, Base::Val(_) | Base::Slot(_))
                         && i32::try_from(off).is_ok()
-                        && !stores.iter().any(|s| may_alias(alias, s, &l))
+                        && !stores.iter().any(|&(s, si)| may_alias_at(alias, b, si, &s, &l))
                         && !w.iter().any(|x| x.0 == l)
                     {
                         if w.len() == 4 {
@@ -1644,13 +1644,13 @@ fn merge_loads(
                     if stores.len() == 4 {
                         break;
                     }
-                    stores.push(loc(f, addr, offset as i64, f.value_type(value).bytes() as u64));
+                    stores.push((loc(f, addr, offset as i64, f.value_type(value).bytes() as u64), i));
                 }
                 InstData::MemOp { args: [dst, _, len], .. } => {
                     if stores.len() == 4 {
                         break;
                     }
-                    stores.push(loc(f, dst, 0, iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64)));
+                    stores.push((loc(f, dst, 0, iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64)), i));
                 }
                 ref d if d.is_pure() => {}
                 _ => break,
@@ -1984,13 +1984,13 @@ impl Reaching<'_> {
                     if w == l && f.value_type(value) == self.ty && !flags.contains(MemFlags::VOLATILE) {
                         return Some((Reach::Val(f.resolve(value)), CLOSED));
                     }
-                    if may_alias(self.alias, &w, &l) {
+                    if may_alias_at(self.alias, b, i, &w, &l) {
                         return None;
                     }
                 }
                 InstData::MemOp { args: [dst, _, len], .. } => {
                     let w = loc(f, dst, 0, iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64));
-                    if may_alias(self.alias, &w, &l) {
+                    if may_alias_at(self.alias, b, i, &w, &l) {
                         return None;
                     }
                 }
@@ -2180,7 +2180,7 @@ fn join_loads(
     // What `b` loads before anything that may write it: a fact at the
     // start of `b` reaches those loads.
     let mut wanted: SmallVec<[(Loc, Type); MAX_WANTED]> = SmallVec::new();
-    let mut stores: SmallVec<[Loc; 4]> = SmallVec::new();
+    let mut stores: SmallVec<[(Loc, Inst); 4]> = SmallVec::new();
     let block_insts = f.block_insts(b);
     for (idx, &i) in block_insts.iter().take(MAX_PREFIX).enumerate() {
         match *f.inst(i) {
@@ -2196,7 +2196,7 @@ fn join_loads(
                     _ => false,
                 };
                 if on_entry
-                    && !stores.iter().any(|s| may_alias(alias, s, &l))
+                    && !stores.iter().any(|&(s, si)| may_alias_at(alias, b, si, &s, &l))
                     && !mem.iter().any(|m| m.loc == l)
                     && !wanted.iter().any(|w| w.0 == l)
                 {
@@ -2207,7 +2207,7 @@ fn join_loads(
                 }
             }
             InstData::Store { value, addr, offset, .. } if stores.len() < 4 => {
-                stores.push(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes())));
+                stores.push((loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes())), i));
             }
             ref d if d.is_pure() => {}
             _ => break,
@@ -2949,7 +2949,7 @@ fn process_block(
                     let (base, off) = decompose(f, addr, offset as i64);
                     let l = Loc { base, off, size: ty.bytes() as u64 };
                     if !mem.is_empty() {
-                        mem.retain(|m| !may_alias(alias, &m.loc, &l));
+                        mem.retain(|m| !may_alias_at(alias, b, inst, &m.loc, &l));
                     }
                     if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown {
                         push_fact(mem, MemFact { loc: l, val: value, readonly: false });
@@ -2961,14 +2961,14 @@ fn process_block(
                     let size = iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64);
                     let (base, off) = decompose(f, dst, 0);
                     let l = Loc { base, off, size };
-                    mem.retain(|m| !may_alias(alias, &m.loc, &l));
+                    mem.retain(|m| !may_alias_at(alias, b, inst, &m.loc, &l));
                 }
             }
             InstData::AtomicStore { addr, .. } | InstData::AtomicRmw { addr, .. } | InstData::AtomicCas { addr, .. } => {
                 if !mem.is_empty() {
                     let (base, off) = decompose(f, addr, 0);
                     let l = Loc { base, off, size: u64::MAX };
-                    mem.retain(|m| (m.readonly || !alias.call_may_touch(&m.loc)) && !may_alias(alias, &m.loc, &l));
+                    mem.retain(|m| (m.readonly || !alias.call_may_touch(&m.loc)) && !may_alias_at(alias, b, inst, &m.loc, &l));
                 }
             }
             InstData::Call { .. } | InstData::CallIndirect { .. } => {
@@ -3114,11 +3114,11 @@ fn forward_vector(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mu
     Some(v)
 }
 
-/// [`AliasInfo::may_alias`], answered inline for two accesses off the same
+/// [`AliasInfo::may_alias_at`], answered inline for two accesses off the same
 /// known base (there it is exactly whether the ranges overlap).
 #[inline]
-fn may_alias(alias: &AliasInfo, a: &Loc, b: &Loc) -> bool {
-    if a.base == b.base && a.base != Base::Unknown { a.overlaps(b, alias.ptr_32) } else { alias.may_alias(a, b) }
+fn may_alias_at(alias: &AliasInfo, b: Block, at: Inst, a: &Loc, c: &Loc) -> bool {
+    if a.base == c.base && a.base != Base::Unknown { a.overlaps(c, alias.ptr_32) } else { alias.may_alias_at(b, at, a, c) }
 }
 
 fn push_fact(mem: &mut Vec<MemFact>, m: MemFact) {
@@ -4255,5 +4255,187 @@ block2:
             let b = run_outcome(&m, id, &args, 200);
             forge_interp::check_refines(&a, &b).unwrap_or_else(|e| panic!("x={x}, y={y}: {e}\n{m}"));
         }
+    }
+
+    #[test]
+    fn cse_eliminates_duplicate_vec_header_loads_and_bounds_check_before_late_capture() {
+        // Models `RegAllocator::try_alloc_free`: `self` is `noalias`, `self.pieces`
+        // (ptr at +0x398, len at +0x3a0) is indexed and written through its heap
+        // buffer, then indexed again before a later/cold capturing call on `self`.
+        let src = r#"
+decl @panic_bounds() import noreturn
+decl @assign(i64) import
+func @f(i64, i64) -> i64 export {
+  noalias_args 0
+block0(self_p: i64, idx: i64):
+  ptr1 = load.i64 self_p+920
+  len1 = load.i64 self_p+928
+  ok1 = icmp ult idx, len1
+  brif ok1, block1, block_panic1
+block_panic1:
+  call @panic_bounds()
+  trap 0
+block1:
+  k6 = iconst.i64 6
+  off = ishl idx, k6
+  elem1 = iadd ptr1, off
+  z = iconst.i32 0
+  store z, elem1+36
+  ptr2 = load.i64 self_p+920
+  len2 = load.i64 self_p+928
+  ok2 = icmp ult idx, len2
+  brif ok2, block2, block_panic2
+block_panic2:
+  call @panic_bounds()
+  trap 0
+block2:
+  elem2 = iadd ptr2, off
+  val = load.i64 elem2
+  call @assign(self_p)
+  r = iadd val, len2
+  return r
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(cse(f, &cx));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        let text = forge_ir::print::function_to_string(f, Some(&m.decls));
+        // Duplicate loads of self_p+920 and self_p+928 and the duplicate bounds
+        // compare are eliminated (folded to `iconst.i8 1`).
+        assert_eq!(text.matches("load.i64 v0+920").count(), 1, "{text}");
+        assert_eq!(text.matches("load.i64 v0+928").count(), 1, "{text}");
+        assert_eq!(text.matches("icmp ult").count(), 1, "{text}");
+
+        // Without `noalias`, the store through `elem1` may clobber `self_p`'s
+        // header, so both reloads and both bounds checks must stay.
+        let mut m_plain = forge_ir::parse::parse_module(&src.replace("  noalias_args 0\n", "")).unwrap();
+        let id_p = m_plain.decls.func_by_name("f").unwrap();
+        let fp = m_plain.bodies[id_p.index()].as_mut().unwrap();
+        let cx_p = PassCtx { decls: &m_plain.decls, level: crate::OptLevel::O3, attrs: None };
+        cse(fp, &cx_p);
+        forge_ir::verify::verify_module(&m_plain).unwrap();
+        let text_p = forge_ir::print::function_to_string(m_plain.body(id_p).unwrap(), Some(&m_plain.decls));
+        assert_eq!(text_p.matches("load.i64 v0+920").count(), 2, "{text_p}");
+        assert_eq!(text_p.matches("load.i64 v0+928").count(), 2, "{text_p}");
+        assert_eq!(text_p.matches("icmp ult").count(), 2, "{text_p}");
+    }
+
+    #[test]
+    fn cse_keeps_noalias_len_across_buffer_memset_before_late_capture() {
+        let src = r#"
+decl @grow(i64) import
+func @f(i64, i8) -> i64 export {
+  noalias_args 0
+block0(self_p: i64, byte: i8):
+  ptr = load.i64 self_p+8
+  len1 = load.i64 self_p+16
+  memset ptr, byte, len1
+  len2 = load.i64 self_p+16
+  brif byte, block1, block2
+block1:
+  call @grow(self_p)
+  jump block2
+block2:
+  return len2
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(cse(f, &cx));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let text = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert_eq!(text.matches("load.i64 v0+16").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn cse_preserves_reload_when_noalias_escapes_in_loop_or_before_load() {
+        // Soundness: `self_p` is stored into `g` inside the loop, so on the
+        // next iteration `ptr = load g` points to `self_p` and `store 99, ptr`
+        // overwrites `self_p`! CSE MUST NOT forward `v1` to `v2`.
+        let src = r#"
+func @loop_escape(i64, i64, i64) -> i64 local {
+  noalias_args 0
+block0(self_p: i64, g: i64, n: i64):
+  jump block1(n)
+block1(i: i64):
+  ptr = load.i64 g
+  v1 = load.i64 self_p
+  k99 = iconst.i64 99
+  store k99, ptr
+  v2 = load.i64 self_p
+  store self_p, g
+  one = iconst.i64 1
+  next = isub i, one
+  brif next, block1(next), block2
+block2:
+  return v2
+}
+func @main() -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+  ss2 = slot 8 align 8
+block0:
+  p = stack_addr ss0
+  g = stack_addr ss1
+  dummy = stack_addr ss2
+  k7 = iconst.i64 7
+  store k7, p
+  store dummy, g
+  k2 = iconst.i64 2
+  r = call @loop_escape(p, g, k2)
+  return r
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("loop_escape").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        cse(f, &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let main_id = m.decls.func_by_name("main").unwrap();
+        let a = run_outcome(&orig, main_id, &[], 500);
+        let b = run_outcome(&m, main_id, &[], 500);
+        forge_interp::check_refines(&a, &b).unwrap_or_else(|e| panic!("{e}\n{m}"));
+        let text = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert_eq!(text.matches("load.i64 v0").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn cse_eliminates_slot_reload_in_loop_when_slot_escapes_after_loop() {
+        let src = r#"
+decl @escape(i64) import
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(q: i64, n: i64):
+  p = stack_addr ss0
+  store n, p
+  jump block1(n)
+block1(i: i64):
+  x = load.i64 p
+  store x, q
+  y = load.i64 p
+  one = iconst.i64 1
+  next = isub i, one
+  brif next, block1(next), block2
+block2:
+  call @escape(p)
+  return y
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(cse(f, &cx));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let text = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert_eq!(text.matches("load.i64").count(), 0, "{text}");
     }
 }
