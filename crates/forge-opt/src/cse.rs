@@ -3004,14 +3004,13 @@ fn process_block(
                 *f.inst_mut(inst) = d;
                 changed = true;
             }
-            // `nonnull(arg)` asserts `arg != 0` on every path dominated by this point.
-            if let InstData::Unary { op: UnaryOp::NonNull, arg, .. } = d {
+            // `nonnull(arg)` yields a nonzero result. Do NOT record facts on `arg`:
+            // `nonnull` is pure, so `licm` and `ifconv` may speculatively hoist it
+            // above a null check on `arg`.
+            if let InstData::Unary { op: UnaryOp::NonNull, .. } = d {
                 let r = f.first_result(inst);
                 st.set_fact(r, true, b);
                 st.add_const_rel(IntCC::Ne, r, 0, b);
-                let arg_r = f.resolve(arg);
-                st.set_fact(arg_r, true, b);
-                st.add_const_rel(IntCC::Ne, arg_r, 0, b);
             }
             // Conditions implied by dominating branches.
             let known = match d {
@@ -4968,5 +4967,111 @@ block3:
         cse(m2.bodies[id2.index()].as_mut().unwrap(), &cx2);
         let text2 = forge_ir::print::function_to_string(m2.body(id2).unwrap(), Some(&m2.decls));
         assert_eq!(text2.matches("icmp eq").count(), 2, "must not fold without nonnull back-edge:\n{text2}");
+    }
+
+    #[test]
+    fn cse_does_not_infer_arg_nonnull_from_speculatively_hoisted_nonnull() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        // Counterexample 1: LICM hoists pure `nonnull(p)` out of a loop with
+        // `if p == 0 { s += 1 } else { s += nonnull(p) }`. `f(0, 3)` must return 3.
+        let licm_src = r#"
+func @f(i64, i64) -> i64 export {
+block0(p: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, s: i64):
+  done = icmp uge i, n
+  brif done, block5, block2
+block2:
+  is_null = icmp eq p, z
+  brif is_null, block3, block4
+block3:
+  one = iconst.i64 1
+  s1 = iadd s, one
+  jump block6(s1)
+block4:
+  nn = nonnull.i64 p
+  s2 = iadd s, nn
+  jump block6(s2)
+block6(sn: i64):
+  one2 = iconst.i64 1
+  ni = iadd i, one2
+  jump block1(ni, sn)
+block5:
+  return s
+}
+"#;
+        let orig = forge_ir::parse::parse_module(licm_src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let id = orig.decls.func_by_name("f").unwrap();
+        assert_eq!(run_outcome(&orig, id, &[Val::i64(0), Val::i64(3)], 500).result, Ok(vec![Val::i64(3)]));
+        for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+            let mut m = orig.clone();
+            crate::optimize_module(&mut m, level);
+            forge_ir::verify::verify_module(&m).unwrap();
+            for (p, n) in [(0, 3), (5, 3), (0, 0)] {
+                let args = [Val::i64(p), Val::i64(n)];
+                let a = run_outcome(&orig, id, &args, 500);
+                let b = run_outcome(&m, id, &args, 500);
+                check_refines(&a, &b).unwrap_or_else(|e| panic!("{level:?} f({p}, {n}): {e}\n{m}"));
+            }
+        }
+        {
+            let mut m = orig.clone();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            crate::run_passes(&["licm", "cse"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+            forge_ir::verify::verify_module(&m).unwrap();
+            assert_eq!(run_outcome(&m, id, &[Val::i64(0), Val::i64(3)], 500).result, Ok(vec![Val::i64(3)]));
+        }
+
+        // Counterexample 2: `ifconv` hoists pure `nonnull(p)` out of the first
+        // `p == 0` diamond before a second `p == 0` check. `f(0)` must return 107.
+        let ifconv_src = r#"
+func @f(i64) -> i64 export {
+block0(p: i64):
+  z = iconst.i64 0
+  c1 = icmp eq p, z
+  brif c1, block1, block2
+block1:
+  k7 = iconst.i64 7
+  jump block3(k7)
+block2:
+  nn = nonnull.i64 p
+  jump block3(nn)
+block3(a: i64):
+  c2 = icmp eq p, z
+  brif c2, block4, block5
+block4:
+  k100 = iconst.i64 100
+  r1 = iadd a, k100
+  return r1
+block5:
+  return a
+}
+"#;
+        let orig2 = forge_ir::parse::parse_module(ifconv_src).unwrap();
+        forge_ir::verify::verify_module(&orig2).unwrap();
+        let id2 = orig2.decls.func_by_name("f").unwrap();
+        assert_eq!(run_outcome(&orig2, id2, &[Val::i64(0)], 500).result, Ok(vec![Val::i64(107)]));
+        {
+            let mut m = orig2.clone();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            crate::run_passes(&["ifconv", "cse"], m.bodies[id2.index()].as_mut().unwrap(), &cx);
+            forge_ir::verify::verify_module(&m).unwrap();
+            assert_eq!(run_outcome(&m, id2, &[Val::i64(0)], 500).result, Ok(vec![Val::i64(107)]));
+            assert_eq!(run_outcome(&m, id2, &[Val::i64(5)], 500).result, Ok(vec![Val::i64(5)]));
+        }
+        for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+            let mut m = orig2.clone();
+            crate::optimize_module(&mut m, level);
+            forge_ir::verify::verify_module(&m).unwrap();
+            for p in [0, 5] {
+                let args = [Val::i64(p)];
+                let a = run_outcome(&orig2, id2, &args, 500);
+                let b = run_outcome(&m, id2, &args, 500);
+                check_refines(&a, &b).unwrap_or_else(|e| panic!("{level:?} f({p}): {e}\n{m}"));
+            }
+        }
     }
 }
