@@ -88,6 +88,24 @@ pub fn reg_env() -> RegEnv {
     RegEnv { allocatable: [ints, floats], callee_saved: callee_saved(), partially_saved: PRegSet::EMPTY }
 }
 
+/// Register environment for functions using the Microsoft x64 calling convention.
+/// `RSI`/`RDI` and `XMM6..14` are callee-saved, and `XMM5` is reserved as the
+/// emitter's volatile float scratch (with `XMM15` reserved as fallback).
+pub fn win64_reg_env() -> RegEnv {
+    let mut env = reg_env();
+    // Win64 also preserves RSI and RDI. Keep volatile GPRs first.
+    env.allocatable[0].retain(|r| !matches!(*r, RSI | RDI));
+    env.allocatable[0].extend([RSI, RDI]);
+    env.callee_saved = env.callee_saved.with(RSI).with(RDI);
+    // XMM5 is the emitter's volatile scratch. Win64 preserves the
+    // low 128 bits of XMM6..15, enough for every Forge vector.
+    env.allocatable[1] = (0..5).rev().chain(6..15).map(xmm).collect();
+    for r in 6..15 {
+        env.callee_saved.insert(xmm(r));
+    }
+    env
+}
+
 /// Allocatable-or-ABI register (appears as an allocator operand).
 #[inline]
 pub fn is_ra_preg(p: PReg) -> bool {

@@ -510,3 +510,155 @@ int main() {
     let out = common::run_cpp("shrink_wrap_unwind", ir, cpp);
     assert_eq!(out, "0 20\ncaught sw-boom 94 49\n77 91\n");
 }
+
+#[test]
+fn off_windows_win64_unwinds_and_restores_nonvolatile_registers() {
+    require_cc!();
+    let triple = forge::Triple::parse(&common::test_triple()).unwrap();
+    if triple.arch != forge_codegen::Arch::X86_64 || triple.format == forge_codegen::BinaryFormat::Coff {
+        return;
+    }
+    let ir = r#"
+unwind
+decl @thrower(i64) -> i64 import
+decl @note(i64) import nounwind
+decl @_Unwind_Resume(ptr) import cold
+decl @__cxa_begin_catch(ptr) -> ptr import nounwind
+decl @__cxa_end_catch() import nounwind
+func @win_bridge(i64, i64, i64, i64, i64) -> i64 win64cc export {
+block0(a: i64, b: i64, c: i64, d: i64, e: i64):
+  k1 = iconst.i64 3
+  k2 = iconst.i64 5
+  k3 = iconst.i64 7
+  k4 = iconst.i64 11
+  k5 = iconst.i64 13
+  k6 = iconst.i64 17
+  k7 = iconst.i64 19
+  x1 = imul a, k1
+  x2 = imul b, k2
+  x3 = imul c, k3
+  x4 = imul d, k4
+  x5 = imul e, k5
+  x6 = iadd a, k6
+  x7 = iadd b, k7
+  r = call @thrower(a)
+  s0 = iadd r, x1
+  s1 = iadd s0, x2
+  s2 = iadd s1, x3
+  s3 = iadd s2, x4
+  s4 = iadd s3, x5
+  s5 = iadd s4, x6
+  s6 = iadd s5, x7
+  return s6
+}
+func @win_cleanup(i64) -> i64 win64cc export {
+block0(v0: i64):
+  k = iconst.i64 100
+  v1 = iadd v0, k
+  v2 = call @thrower(v0)
+  invoke block1, unwind block2
+block1:
+  v3 = iadd v2, v1
+  return v3
+block2: cold
+  exc = landingpad
+  call @note(v1)
+  call @_Unwind_Resume(exc)
+  trap 1
+}
+func @win_catcher(i64, i64, i64, i64, i64) -> i64 win64cc export {
+block0(a: i64, b: i64, c: i64, d: i64, e: i64):
+  k1 = iconst.i64 10
+  k2 = iconst.i64 20
+  k3 = iconst.i64 30
+  k4 = iconst.i64 40
+  k5 = iconst.i64 50
+  k6 = iconst.i64 60
+  k7 = iconst.i64 70
+  p1 = iadd a, k1
+  p2 = iadd b, k2
+  p3 = iadd c, k3
+  p4 = iadd d, k4
+  p5 = iadd e, k5
+  p6 = iadd p1, k6
+  p7 = iadd p2, k7
+  r = call @win_bridge(a, b, c, d, e)
+  invoke block1, catch block2
+block1:
+  return r
+block2: cold
+  exc = landingpad
+  _c = call @__cxa_begin_catch(exc)
+  call @__cxa_end_catch()
+  s1 = iadd p1, p2
+  s2 = iadd s1, p3
+  s3 = iadd s2, p4
+  s4 = iadd s3, p5
+  s5 = iadd s4, p6
+  s6 = iadd s5, p7
+  return s6
+}
+"#;
+    let cpp = r#"
+#include <cstdio>
+#include <cstdint>
+#include <stdexcept>
+#include "forge-test-personality.h"
+
+extern "C" int64_t __attribute__((ms_abi)) win_bridge(int64_t, int64_t, int64_t, int64_t, int64_t);
+extern "C" int64_t __attribute__((ms_abi)) win_cleanup(int64_t);
+extern "C" int64_t __attribute__((ms_abi)) win_catcher(int64_t, int64_t, int64_t, int64_t, int64_t);
+
+extern "C" void note(int64_t v) {
+    std::printf("cleanup %lld\n", (long long)v);
+}
+
+extern "C" int64_t thrower(int64_t a) {
+    // Clobber SysV-volatile registers that Win64 callers expect preserved.
+    __asm__ volatile(
+        "xor %%esi, %%esi\n\t"
+        "xor %%edi, %%edi\n\t"
+        "pxor %%xmm6, %%xmm6\n\t"
+        "pxor %%xmm15, %%xmm15\n\t"
+        ::: "rsi", "rdi", "xmm6", "xmm15"
+    );
+    if (a == 13) throw std::runtime_error("win64-boom");
+    return a * 2;
+}
+
+__attribute__((noinline))
+static int64_t call_bridge(int64_t a) {
+    volatile int64_t keep1 = a * 7 + 3;
+    volatile int64_t keep2 = a * 11 + 5;
+    try {
+        return win_bridge(a, 2, 3, 4, 5);
+    } catch (const std::exception &e) {
+        std::printf("bridge %s %lld %lld\n", e.what(), (long long)keep1, (long long)keep2);
+        return -1;
+    }
+}
+
+__attribute__((noinline))
+static int64_t call_cleanup(int64_t a) {
+    try {
+        return win_cleanup(a);
+    } catch (const std::exception &e) {
+        std::printf("caught %s\n", e.what());
+        return -2;
+    }
+}
+
+int main() {
+    // win_bridge(5,2,3,4,5): r=10, x1=15, x2=10, x3=21, x4=44, x5=65, x6=22, x7=21 -> 208
+    std::printf("%lld\n", (long long)call_bridge(5));
+    call_bridge(13);
+    std::printf("%lld\n", (long long)call_cleanup(5));
+    call_cleanup(13);
+    // win_catcher(13,2,3,4,5): p1=23, p2=22, p3=33, p4=44, p5=55, p6=83, p7=92 -> sum = 352
+    std::printf("win_catcher %lld\n", (long long)win_catcher(13, 2, 3, 4, 5));
+    return 0;
+}
+"#;
+    let out = common::run_cpp("off_win64_unwind", ir, cpp);
+    assert_eq!(out, "208\nbridge win64-boom 94 148\n115\ncleanup 113\ncaught win64-boom\nwin_catcher 352\n");
+}

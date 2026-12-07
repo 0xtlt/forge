@@ -1932,7 +1932,17 @@ impl<'a> Lower<'a> {
         }
         let vararg_xmm = sig.variadic_from.filter(|_| !win64).map(|_| abi.num_xmm);
         let nounwind = matches!(target, Ok(RelocTarget::Func(id)) if self.decls.func(id).nounwind);
-        let info = self.add_info(CallInfo { uses, defs, clobbers: call_clobbers(win64), vararg_xmm, nounwind });
+        // On ELF/Mach-O, an unwinding `invoke` passes through the SysV unwinder
+        // (libgcc / libunwind), which clobbers SysV-volatile registers (`rsi`,
+        // `rdi`, `xmm6..15`) even when the invoked callee itself uses Win64.
+        let unwinder_is_sysv = !self.c.win64 && self.c.invoke_call == Some(inst);
+        let info = self.add_info(CallInfo {
+            uses,
+            defs,
+            clobbers: call_clobbers(win64 && !unwinder_is_sysv),
+            vararg_xmm,
+            nounwind,
+        });
         match (target, callee) {
             (Ok(RelocTarget::Func(id)), _) if self.decls.func(id).name.starts_with(crate::X86_INTRINSIC_PREFIX) => {
                 let kind = match &self.decls.func(id).name[crate::X86_INTRINSIC_PREFIX.len()..] {

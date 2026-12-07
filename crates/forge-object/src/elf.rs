@@ -14,7 +14,9 @@
 //!   `.gcc_except_table.<name>` and a CIE that names the personality routine.
 //! * `.note.GNU-stack` marks the stack non-executable.
 
-use forge_codegen::{Arch, CompiledFunction, RelocKind, Triple};
+use std::borrow::Cow;
+
+use forge_codegen::{Arch, CompiledFunction, RelocKind, Triple, UnwindInfo};
 use forge_ir::{DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
 use object::write::{Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection};
 use object::{
@@ -773,7 +775,7 @@ fn x86_64_cfi(enc: u32, prologue_offset: u32) -> Option<Vec<u8>> {
     out.push(DW_CFA_DEF_CFA_REGISTER);
     uleb(&mut out, DW_X86_RBP as u64);
     let n = (enc >> 16) & 0xff;
-    if n > 7 {
+    if n > 5 {
         return None;
     }
     for j in 0..n {
@@ -783,8 +785,6 @@ fn x86_64_cfi(enc: u32, prologue_offset: u32) -> Option<Vec<u8>> {
             3 => (13, 2),
             4 => (14, 2),
             5 => (15, 2),
-            6 => (4, 2),
-            7 => (5, 2),
             _ => return None,
         };
         out.push(DW_CFA_ADVANCE_LOC | push_len);
@@ -860,7 +860,8 @@ fn eh_frame<'a>(
 ) -> Result<(), ObjectError> {
     let mut data: Vec<u8> = Vec::with_capacity(32 + 40 * funcs.len());
     cie(&mut data, false, x86);
-    let has_lsda = |cf: &CompiledFunction| !cf.lsda.is_empty() && cf.unwind.compact_unwind().is_some();
+    let has_unwind = |cf: &CompiledFunction| cf.unwind.compact_unwind().is_some() || matches!(cf.unwind, UnwindInfo::DwarfCfi(_));
+    let has_lsda = |cf: &CompiledFunction| !cf.lsda.is_empty() && has_unwind(cf);
     let lsda_cie = data.len();
     let personality_at = if funcs.iter().any(|(_, cf)| has_lsda(cf)) { cie(&mut data, true, x86) } else { None };
 
@@ -872,9 +873,15 @@ fn eh_frame<'a>(
             // Folded: the representative's FDE covers it.
             continue;
         }
-        let Some((enc, prologue_offset)) = cf.unwind.compact_unwind() else { continue };
-        let Some(cfi) = (if x86 { x86_64_cfi(enc, prologue_offset) } else { aarch64_cfi(enc, prologue_offset) }) else {
-            return Err(ObjectError(format!("unwind encoding {enc:#x} has no DWARF form")));
+        let cfi: Cow<'_, [u8]> = match &cf.unwind {
+            UnwindInfo::DwarfCfi(bytes) => Cow::Borrowed(bytes.as_slice()),
+            _ => {
+                let Some((enc, prologue_offset)) = cf.unwind.compact_unwind() else { continue };
+                let Some(cfi) = (if x86 { x86_64_cfi(enc, prologue_offset) } else { aarch64_cfi(enc, prologue_offset) }) else {
+                    return Err(ObjectError(format!("unwind encoding {enc:#x} has no DWARF form")));
+                };
+                Cow::Owned(cfi)
+            }
         };
         let lsda = has_lsda(cf);
         let start = data.len();
@@ -1452,8 +1459,10 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
             Some(vec![0x46, 0x41, 0x0e, 16, 0x86, 2, 0x43, 0x0d, 6, 0x41, 0x83, 3, 0x42, 0x8c, 4])
         );
         assert_eq!(aarch64_cfi(0x0400_0001, 8).unwrap()[0], DW_CFA_ADVANCE_LOC | 2);
-        // Win64 also saves rsi and rdi, encoded as registers 6 and 7.
-        assert!(x86_64_cfi(0x0102_0067, 0).is_some());
+        // Compact unwind only supports up to 5 GPRs from {rbx, r12..r15};
+        // codes 6/7 (or >5 regs) are invalid compact unwind and must use DwarfCfi.
+        assert_eq!(x86_64_cfi(0x0102_0067, 0), None);
+        assert_eq!(x86_64_cfi(0x0106_0000, 0), None);
     }
 
     #[test]
@@ -2228,5 +2237,59 @@ block0:
                 (".text.unlikely.cold_weak".to_string(), 0),
             ]
         );
+    }
+
+    #[test]
+    fn x86_64_dwarf_cfi_emits_eh_frame_fde() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+func @win_plain() win64cc export {
+block0:
+  return
+}
+func @win_lsda() win64cc export {
+block0:
+  return
+}
+"#,
+        )
+        .unwrap();
+        let cfi = vec![0x41, 0x0e, 16, 0x86, 2, 0x43, 0x0d, 6, 0x41, 0x84, 3, 0x41, 0x85, 4];
+        let funcs = vec![
+            (
+                m.decls.func_by_name("win_plain").unwrap(),
+                CompiledFunction {
+                    code: vec![0x55, 0x48, 0x89, 0xe5, 0x56, 0x57, 0x5f, 0x5e, 0x5d, 0xc3],
+                    relocs: vec![],
+                    align: 16,
+                    unwind: UnwindInfo::DwarfCfi(cfi.clone()),
+                    num_insts: 10,
+                    lsda: Vec::new(),
+                    lines: Vec::new(),
+                    cold: false,
+                },
+            ),
+            (
+                m.decls.func_by_name("win_lsda").unwrap(),
+                CompiledFunction {
+                    code: vec![0x55, 0x48, 0x89, 0xe5, 0x56, 0x57, 0x5f, 0x5e, 0x5d, 0xc3],
+                    relocs: vec![],
+                    align: 16,
+                    unwind: UnwindInfo::DwarfCfi(cfi.clone()),
+                    num_insts: 10,
+                    lsda: vec![0xff, 0xff, 0x01, 0x00],
+                    lines: Vec::new(),
+                    cold: false,
+                },
+            ),
+        ];
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() }).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let eh = obj.section_by_name(".eh_frame").unwrap();
+        let data = eh.data().unwrap();
+        assert!(data.windows(cfi.len()).filter(|w| *w == cfi.as_slice()).count() == 2);
+        // Personality slot + 2 FDE pc_begin + 1 LSDA = 4 relocations in .eh_frame.
+        assert_eq!(eh.relocations().count(), 4);
     }
 }

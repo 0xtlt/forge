@@ -205,6 +205,10 @@ pub enum UnwindInfo {
     /// starts at `prologue_offset` bytes from function entry (all instructions
     /// in `[0, prologue_offset)` execute with no frame).
     CompactUnwindAt { encoding: u32, prologue_offset: u32 },
+    /// Raw DWARF CFI instructions for a function whose frame cannot be
+    /// represented in Mach-O compact unwind (for example, an off-Windows
+    /// Win64 function saving `rsi`, `rdi`, `xmm6..15`, or more than 5 GPRs).
+    DwarfCfi(Vec<u8>),
     /// Win64 UNWIND_INFO followed in the object by optional handler data.
     WindowsX64 { record: Vec<u8>, code_len: u32 },
     /// Windows ARM64 frame encoding and byte offsets of return/tail-call

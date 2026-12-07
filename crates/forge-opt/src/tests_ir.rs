@@ -11104,6 +11104,29 @@ block2:
     assert!(!crate::fastpath::run_with(&mut again, OptLevel::O3, crate::fastpath::Budget { cost: 8, shared: 8 }, false, true));
 }
 
+#[test]
+fn fastpath_respects_explicit_win64_off_windows() {
+    let src = r#"
+decl @work(i64, i64, i64, i64, i64) -> i64 import
+func @five_args(i64, i64, i64, i64, i64) -> i64 win64cc export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
+  z = iconst.i64 0
+  c = icmp eq v0, z
+  brif c, block1, block2
+block1:
+  return v1
+block2:
+  r = call @work(v0, v1, v2, v3, v4)
+  return r
+}
+"#;
+    // On Linux (`win64 = false`, `shrink_wrap = true`), a 5-arg `win64cc` function
+    // cannot tail-call a 5-arg `win64cc` `.slow` helper (Win64 only has 4 arg regs),
+    // so fastpath must not split it.
+    let mut m = forge_ir::parse::parse_module(src).unwrap();
+    assert!(!crate::fastpath::run_with(&mut m, OptLevel::O3, crate::fastpath::Budget { cost: 8, shared: 8 }, false, true));
+}
+
 /// The rest comes back to the kept part (a loop whose refill calls): the
 /// kept blocks of the loop are in both halves, and a value they define is
 /// handed over and defined again in the copy. Not at the default cost.

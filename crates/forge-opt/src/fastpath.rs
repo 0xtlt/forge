@@ -108,7 +108,7 @@ fn has_stack_canary(f: &Function) -> bool {
 /// functions, stack-protector functions, or `FORGE_NO_SHRINK_WRAP=1`),
 /// `fastpath` keeps its existing `.slow` outlining behavior.
 fn shrink_wrap_applies(f: &Function, target_shrink_wrap: bool) -> bool {
-    target_shrink_wrap && f.sig.variadic_from.is_none() && !has_stack_canary(f)
+    target_shrink_wrap && f.sig.call_conv != forge_ir::CallConv::Win64 && f.sig.variadic_from.is_none() && !has_stack_canary(f)
 }
 
 /// May the code generator need a frame for `i`: a call, or what it lowers
@@ -647,8 +647,9 @@ fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win6
     }
     // Everything travels in registers, or the call is no tail call. An own
     // parameter no target hands over goes first when there are too many.
+    let fn_win64 = f.sig.call_conv == forge_ir::CallConv::Win64 || (win64 && f.sig.call_conv != forge_ir::CallConv::SysV64);
     let fits = |params: &[AbiParam]| {
-        if win64 {
+        if fn_win64 {
             // The optional selector shares one of the four positional slots.
             // Win64 passes vector arguments through temporaries in the caller.
             return params.len() + usize::from(targets.len() > 1) <= 4

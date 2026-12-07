@@ -1,6 +1,6 @@
 //! Mach-O (arm64 and x86-64) object writing on top of the `object` crate.
 
-use forge_codegen::{ApplePlatform, Arch, CompiledFunction, RelocKind, RelocTarget, Triple};
+use forge_codegen::{ApplePlatform, Arch, CompiledFunction, RelocKind, RelocTarget, Triple, UnwindInfo};
 use forge_ir::{DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
 use object::write::{MachOBuildVersion, Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection};
 use object::{
@@ -667,7 +667,9 @@ pub(crate) fn write(
         }
     }
 
-    // Compact unwind.
+    // Compact unwind (plus `__TEXT,__eh_frame` for x86-64 `UnwindInfo::DwarfCfi`).
+    let mut eh_pc_patches: Vec<(usize, bool, u64)> = Vec::new();
+    let mut eh_lsda_patches: Vec<(usize, u64)> = Vec::new();
     if opts.unwind_info && !funcs.is_empty() {
         let cu = obj.add_section(b"__LD".to_vec(), b"__compact_unwind".to_vec(), SectionKind::Debug);
         let text_sym = obj.section_symbol(text);
@@ -675,15 +677,29 @@ pub(crate) fn write(
         // `__TEXT,__gcc_except_tab`, and the unwind entry names the
         // personality routine and the LSDA.
         const UNWIND_HAS_LSDA: u32 = 0x4000_0000;
+        const UNWIND_X86_64_MODE_DWARF: u32 = 0x0400_0000;
         let mut lsda_relocs: Vec<(u64, usize)> = Vec::new();
         let mut personality_relocs: Vec<u64> = Vec::new();
+        let mut dwarf_funcs: Vec<usize> = Vec::new();
         let mut data = Vec::with_capacity(funcs.len() * 32);
         let mut relocs: Vec<(u64, SymbolId, u64)> = Vec::with_capacity(funcs.len());
         for (k, (id, cf)) in funcs.iter().enumerate() {
             if fcanon[k] != k as u32 {
                 continue;
             }
-            let Some((mut enc, _)) = cf.unwind.compact_unwind() else { continue };
+            let (mut enc, is_dwarf) = match &cf.unwind {
+                UnwindInfo::DwarfCfi(_) => {
+                    if triple.arch != Arch::X86_64 {
+                        return Err(ObjectError("DwarfCfi unwind in Mach-O requires x86-64".into()));
+                    }
+                    dwarf_funcs.push(k);
+                    (UNWIND_X86_64_MODE_DWARF, true)
+                }
+                _ => match cf.unwind.compact_unwind() {
+                    Some((enc, _)) => (enc, false),
+                    None => continue,
+                },
+            };
             let (sec, off, len) = func_loc[k];
             // Functions in `__text_cold` (non-zero section vmaddr) must use an
             // external relocation against the function symbol (addend 0) because
@@ -695,7 +711,7 @@ pub(crate) fn write(
                 (text_sym, off)
             };
             relocs.push((data.len() as u64, target_sym, target_off));
-            if !cf.lsda.is_empty() {
+            if !is_dwarf && !cf.lsda.is_empty() {
                 enc |= UNWIND_HAS_LSDA;
                 personality_relocs.push(data.len() as u64 + 16);
                 lsda_relocs.push((data.len() as u64 + 24, k));
@@ -707,7 +723,10 @@ pub(crate) fn write(
             data.extend_from_slice(&0u64.to_le_bytes());
         }
         obj.set_section_data(cu, data, 8);
-        if !lsda_relocs.is_empty() {
+        let any_dwarf_lsda = dwarf_funcs.iter().any(|&k| !funcs[k].1.lsda.is_empty());
+        let mut personality_sym: Option<SymbolId> = None;
+        let mut dwarf_lsda_offs: FxHashMap<usize, u64> = FxHashMap::default();
+        if !lsda_relocs.is_empty() || any_dwarf_lsda {
             let et = obj.add_section(b"__TEXT".to_vec(), b"__gcc_except_tab".to_vec(), SectionKind::ReadOnlyData);
             let personality = match decls.personality {
                 Some(p) => func_sym(p),
@@ -725,6 +744,7 @@ pub(crate) fn write(
                     }),
                 },
             };
+            personality_sym = Some(personality);
             let abs = RelocationFlags::Generic {
                 kind: RelocationKind::Absolute,
                 encoding: RelocationEncoding::Generic,
@@ -733,12 +753,13 @@ pub(crate) fn write(
             // Call-site and landing-pad offsets are relative to each function.
             // Equal tables can use one atom even when their functions differ.
             let keyed = opts.fold_identical && std::env::var_os("FORGE_NO_LSDA_KEYS").is_none();
-            let mut tables = FxHashMap::with_capacity_and_hasher(lsda_relocs.len(), Default::default());
-            for (at, k) in lsda_relocs {
+            let mut tables: FxHashMap<&[u8], (SymbolId, u64)> =
+                FxHashMap::with_capacity_and_hasher(lsda_relocs.len() + dwarf_funcs.len(), Default::default());
+            let mut intern_lsda = |obj: &mut Object<'_>, k: usize| -> (SymbolId, u64) {
                 let table = funcs[k].1.lsda.as_slice();
                 // The tables have no relocations: another object's table
                 // with the same bytes is the same table.
-                let sym = *tables.entry(table).or_insert_with(|| {
+                *tables.entry(table).or_insert_with(|| {
                     let sym = obj.add_symbol(Symbol {
                         name: Vec::new(),
                         value: 0,
@@ -758,11 +779,20 @@ pub(crate) fn write(
                     } else {
                         s.name = format!("lGCC_except_table{k}").into_bytes();
                     }
-                    obj.add_symbol_data(sym, et, table, crate::lsda_align(table));
-                    sym
-                });
+                    let off = obj.add_symbol_data(sym, et, table, crate::lsda_align(table));
+                    (sym, off)
+                })
+            };
+            for (at, k) in lsda_relocs {
+                let (sym, _) = intern_lsda(&mut obj, k);
                 obj.add_relocation(cu, Relocation { offset: at, symbol: sym, addend: 0, flags: abs })
                     .map_err(|e| ObjectError(e.to_string()))?;
+            }
+            for &k in &dwarf_funcs {
+                if !funcs[k].1.lsda.is_empty() {
+                    let (_, off) = intern_lsda(&mut obj, k);
+                    dwarf_lsda_offs.insert(k, off);
+                }
             }
             for at in personality_relocs {
                 obj.add_relocation(cu, Relocation { offset: at, symbol: personality, addend: 0, flags: abs })
@@ -784,6 +814,71 @@ pub(crate) fn write(
                 },
             )
             .map_err(|e| ObjectError(e.to_string()))?;
+        }
+        if !dwarf_funcs.is_empty() {
+            // `__TEXT,__eh_frame` with Mach-O's standard flags
+            // (`S_COALESCED | S_ATTR_NO_TOC | S_ATTR_STRIP_STATIC_SYMS | S_ATTR_LIVE_SUPPORT`).
+            let eh = obj.add_section(b"__TEXT".to_vec(), b"__eh_frame".to_vec(), SectionKind::ReadOnlyData);
+            obj.section_mut(eh).flags = object::SectionFlags::MachO { flags: 0x6800_000b };
+            let mut eh_data = Vec::new();
+            let need_plain_cie = dwarf_funcs.iter().any(|&k| funcs[k].1.lsda.is_empty());
+            let plain_cie = need_plain_cie.then(|| {
+                let at = eh_data.len();
+                macho_x86_64_cie(&mut eh_data, false);
+                at
+            });
+            let mut personality_cie_reloc = None;
+            let lsda_cie = any_dwarf_lsda.then(|| {
+                let at = eh_data.len();
+                personality_cie_reloc = macho_x86_64_cie(&mut eh_data, true);
+                at
+            });
+            for &k in &dwarf_funcs {
+                let UnwindInfo::DwarfCfi(ref cfi) = funcs[k].1.unwind else { unreachable!() };
+                let (sec, off, len) = func_loc[k];
+                let is_cold = Some(sec) == text_cold;
+                let has_lsda = !funcs[k].1.lsda.is_empty();
+                let cie_at = if has_lsda { lsda_cie.unwrap() } else { plain_cie.unwrap() };
+                let start = eh_data.len();
+                eh_data.extend_from_slice(&0u32.to_le_bytes()); // length, patched below
+                eh_data.extend_from_slice(&((start + 4 - cie_at) as u32).to_le_bytes());
+                eh_pc_patches.push((eh_data.len(), is_cold, off));
+                eh_data.extend_from_slice(&0u64.to_le_bytes()); // pc_begin (patched after write)
+                eh_data.extend_from_slice(&len.to_le_bytes()); // pc_range
+                if has_lsda {
+                    eh_data.push(8); // augmentation data length
+                    eh_lsda_patches.push((eh_data.len(), dwarf_lsda_offs[&k]));
+                    eh_data.extend_from_slice(&0u64.to_le_bytes()); // lsda (patched after write)
+                } else {
+                    eh_data.push(0); // augmentation data length
+                }
+                eh_data.extend_from_slice(cfi);
+                while (eh_data.len() - start) % 8 != 0 {
+                    eh_data.push(0); // DW_CFA_nop
+                }
+                let fde_len = (eh_data.len() - start - 4) as u32;
+                eh_data[start..start + 4].copy_from_slice(&fde_len.to_le_bytes());
+            }
+            obj.set_section_data(eh, eh_data, 8);
+            if let Some(at) = personality_cie_reloc {
+                // DWARF `DW_EH_PE_pcrel` is relative to the start of the 4-byte
+                // field, whereas `X86_64_RELOC_GOT` is relative to the end (`+4`),
+                // so addend 0 makes `object::write` emit the `+4` bias.
+                obj.add_relocation(
+                    eh,
+                    Relocation {
+                        offset: at,
+                        symbol: personality_sym.unwrap(),
+                        addend: 0,
+                        flags: RelocationFlags::MachO {
+                            r_type: macho::X86_64_RELOC_GOT,
+                            r_pcrel: true,
+                            r_length: 2,
+                        },
+                    },
+                )
+                .map_err(|e| ObjectError(e.to_string()))?;
+            }
         }
     }
 
@@ -839,7 +934,112 @@ pub(crate) fn write(
         crate::dwarf::emit(&mut obj, dbg, &ranges, &cu_ranges)?;
     }
 
-    obj.write().map_err(|e| ObjectError(e.to_string()))
+    let mut bytes = obj.write().map_err(|e| ObjectError(e.to_string()))?;
+    if !eh_pc_patches.is_empty() {
+        patch_macho_eh_frame(&mut bytes, &eh_pc_patches, &eh_lsda_patches)?;
+    }
+    Ok(bytes)
+}
+
+/// Appends an x86-64 Mach-O `__TEXT,__eh_frame` CIE. With `personality`, uses
+/// augmentation `"zPLR"` and returns the byte offset of the 4-byte GOT-relative
+/// personality slot; otherwise `"zR"`.
+fn macho_x86_64_cie(data: &mut Vec<u8>, personality: bool) -> Option<u64> {
+    let start = data.len();
+    let mut at = None;
+    data.extend_from_slice(&0u32.to_le_bytes()); // length, patched below
+    data.extend_from_slice(&0u32.to_le_bytes()); // CIE id
+    data.push(1); // version
+    data.extend_from_slice(if personality { &b"zPLR\0"[..] } else { &b"zR\0"[..] });
+    data.push(1); // code alignment factor = 1
+    data.push(0x78); // data alignment factor = sleb128(-8)
+    data.push(16); // return address column = rip (16)
+    if personality {
+        data.push(7); // augmentation data length
+        data.push(0x9b); // DW_EH_PE_indirect | DW_EH_PE_pcrel | DW_EH_PE_sdata4
+        at = Some(data.len() as u64);
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.push(0x10); // LSDA: DW_EH_PE_pcrel | DW_EH_PE_absptr
+        data.push(0x10); // FDE: DW_EH_PE_pcrel | DW_EH_PE_absptr
+    } else {
+        data.push(1); // augmentation data length
+        data.push(0x10); // FDE: DW_EH_PE_pcrel | DW_EH_PE_absptr
+    }
+    data.extend_from_slice(&[0x0c, 7, 8, 0x90, 1]); // CFA = rsp + 8; rip at CFA - 8
+    while (data.len() - start) % 8 != 0 {
+        data.push(0); // DW_CFA_nop
+    }
+    let len = (data.len() - start - 4) as u32;
+    data[start..start + 4].copy_from_slice(&len.to_le_bytes());
+    at
+}
+
+/// Fills in the 8-byte PC-relative `pc_begin` and `lsda` fields in Mach-O
+/// `__TEXT,__eh_frame` using the final section vmaddrs assigned by `object`.
+fn patch_macho_eh_frame(
+    bytes: &mut [u8],
+    pc_patches: &[(usize, bool, u64)],
+    lsda_patches: &[(usize, u64)],
+) -> Result<(), ObjectError> {
+    if bytes.len() < 32 || u32::from_le_bytes(bytes[0..4].try_into().unwrap()) != macho::MH_MAGIC_64 {
+        return Err(ObjectError("invalid Mach-O64 header while patching __eh_frame".into()));
+    }
+    let ncmds = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+    let mut text_vmaddr = None;
+    let mut cold_vmaddr = None;
+    let mut et_vmaddr = None;
+    let mut eh_loc = None;
+    let mut pos = 32usize;
+    for _ in 0..ncmds {
+        if pos + 8 > bytes.len() {
+            return Err(ObjectError("truncated Mach-O64 load command".into()));
+        }
+        let cmd = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        let cmdsize = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        if cmd == macho::LC_SEGMENT_64 && cmdsize >= 72 && pos + cmdsize <= bytes.len() {
+            let nsects = u32::from_le_bytes(bytes[pos + 64..pos + 68].try_into().unwrap()) as usize;
+            let mut spos = pos + 72;
+            for _ in 0..nsects {
+                if spos + 80 > pos + cmdsize {
+                    return Err(ObjectError("truncated Mach-O64 section header".into()));
+                }
+                let sect = &bytes[spos..spos + 16];
+                let seg = &bytes[spos + 16..spos + 32];
+                let sect_name = &sect[..sect.iter().position(|&b| b == 0).unwrap_or(sect.len())];
+                let seg_name = &seg[..seg.iter().position(|&b| b == 0).unwrap_or(seg.len())];
+                let vmaddr = u64::from_le_bytes(bytes[spos + 32..spos + 40].try_into().unwrap());
+                let fileoff = u32::from_le_bytes(bytes[spos + 48..spos + 52].try_into().unwrap()) as usize;
+                if seg_name == b"__TEXT" {
+                    match sect_name {
+                        b"__text" => text_vmaddr = Some(vmaddr),
+                        b"__text_cold" => cold_vmaddr = Some(vmaddr),
+                        b"__gcc_except_tab" => et_vmaddr = Some(vmaddr),
+                        b"__eh_frame" => eh_loc = Some((vmaddr, fileoff)),
+                        _ => {}
+                    }
+                }
+                spos += 80;
+            }
+        }
+        pos += cmdsize;
+    }
+    let (eh_vmaddr, eh_fileoff) = eh_loc.ok_or_else(|| ObjectError("missing __TEXT,__eh_frame section".into()))?;
+    for &(eh_off, is_cold, func_off) in pc_patches {
+        let base = if is_cold { cold_vmaddr } else { text_vmaddr }
+            .ok_or_else(|| ObjectError("missing __TEXT code section for __eh_frame patch".into()))?;
+        let target = base + func_off;
+        let field = eh_vmaddr + eh_off as u64;
+        let rel = target.wrapping_sub(field) as i64;
+        bytes[eh_fileoff + eh_off..eh_fileoff + eh_off + 8].copy_from_slice(&rel.to_le_bytes());
+    }
+    for &(eh_off, lsda_off) in lsda_patches {
+        let base = et_vmaddr.ok_or_else(|| ObjectError("missing __TEXT,__gcc_except_tab for __eh_frame patch".into()))?;
+        let target = base + lsda_off;
+        let field = eh_vmaddr + eh_off as u64;
+        let rel = target.wrapping_sub(field) as i64;
+        bytes[eh_fileoff + eh_off..eh_fileoff + eh_off + 8].copy_from_slice(&rel.to_le_bytes());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1528,5 +1728,110 @@ data @u local rodata align 1 = "de"
         // Abbrev table must contain DW_AT_ranges (0x55) with DW_FORM_sec_offset (0x17).
         let abbrev = obj.section_by_name("__debug_abbrev").unwrap().data().unwrap();
         assert!(abbrev.windows(2).any(|w| w == [0x55, 0x17]), "expected DW_AT_ranges in __debug_abbrev");
+    }
+
+    #[test]
+    fn x86_64_dwarf_cfi_emits_mode_dwarf_and_eh_frame() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+func @win_hot() win64cc export {
+block0:
+  return
+}
+func @win_lsda() win64cc export {
+block0:
+  return
+}
+func @win_cold() win64cc local {
+block0:
+  return
+}
+"#,
+        )
+        .unwrap();
+        let cfi = vec![0x41, 0x0e, 16, 0x86, 2, 0x43, 0x0d, 6, 0x41, 0x84, 3, 0x41, 0x85, 4];
+        let funcs = vec![
+            (
+                m.decls.func_by_name("win_hot").unwrap(),
+                CompiledFunction {
+                    code: vec![0x55, 0x48, 0x89, 0xe5, 0x56, 0x57, 0x5f, 0x5e, 0x5d, 0xc3],
+                    relocs: vec![],
+                    align: 16,
+                    unwind: UnwindInfo::DwarfCfi(cfi.clone()),
+                    num_insts: 10,
+                    lsda: Vec::new(),
+                    lines: Vec::new(),
+                    cold: false,
+                },
+            ),
+            (
+                m.decls.func_by_name("win_lsda").unwrap(),
+                CompiledFunction {
+                    code: vec![0x55, 0x48, 0x89, 0xe5, 0x56, 0x57, 0x5f, 0x5e, 0x5d, 0xc3],
+                    relocs: vec![],
+                    align: 16,
+                    unwind: UnwindInfo::DwarfCfi(cfi.clone()),
+                    num_insts: 10,
+                    lsda: vec![0xff, 0xff, 0x01, 0x00],
+                    lines: Vec::new(),
+                    cold: false,
+                },
+            ),
+            (
+                m.decls.func_by_name("win_cold").unwrap(),
+                CompiledFunction {
+                    code: vec![0x55, 0x48, 0x89, 0xe5, 0x56, 0x57, 0x5f, 0x5e, 0x5d, 0xc3],
+                    relocs: vec![],
+                    align: 16,
+                    unwind: UnwindInfo::DwarfCfi(cfi.clone()),
+                    num_insts: 10,
+                    lsda: Vec::new(),
+                    lines: Vec::new(),
+                    cold: true,
+                },
+            ),
+        ];
+        let triple = Triple::parse("x86_64-apple-darwin").unwrap();
+        let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let cu = obj.section_by_name("__compact_unwind").unwrap().data().unwrap();
+        assert_eq!(cu.len(), 3 * 32);
+        // Every DwarfCfi entry uses UNWIND_X86_64_MODE_DWARF (0x0400_0000) without UNWIND_HAS_LSDA.
+        for i in 0..3 {
+            let enc = u32::from_le_bytes(cu[i * 32 + 12..i * 32 + 16].try_into().unwrap());
+            assert_eq!(enc, 0x0400_0000, "entry {i}");
+        }
+        let eh = obj.section_by_name("__eh_frame").expect("expected __eh_frame");
+        assert_eq!(eh.segment_name().unwrap(), Some("__TEXT"));
+        let eh_data = eh.data().unwrap();
+        assert_eq!(eh_data.windows(cfi.len()).filter(|w| *w == cfi.as_slice()).count(), 3);
+        // One GOT-relative relocation for the zPLR CIE's personality routine.
+        assert_eq!(eh.relocations().count(), 1);
+        // Verify patched pc_begin fields resolve to each function's exact symbol address.
+        let text_addr = obj.section_by_name("__text").unwrap().address();
+        let cold_addr = obj.section_by_name("__text_cold").unwrap().address();
+        let et_addr = obj.section_by_name("__gcc_except_tab").unwrap().address();
+        let eh_addr = eh.address();
+        let mut at = 0usize;
+        let mut fde_pcs = Vec::new();
+        let mut fde_lsdas = Vec::new();
+        while at < eh_data.len() {
+            let len = u32::from_le_bytes(eh_data[at..at + 4].try_into().unwrap()) as usize;
+            let id = u32::from_le_bytes(eh_data[at + 4..at + 8].try_into().unwrap());
+            if id != 0 {
+                let pc_off = at + 8;
+                let rel = i64::from_le_bytes(eh_data[pc_off..pc_off + 8].try_into().unwrap());
+                fde_pcs.push((eh_addr + pc_off as u64).wrapping_add(rel as u64));
+                let aug_len = eh_data[at + 24];
+                if aug_len == 8 {
+                    let lsda_off = at + 25;
+                    let lrel = i64::from_le_bytes(eh_data[lsda_off..lsda_off + 8].try_into().unwrap());
+                    fde_lsdas.push((eh_addr + lsda_off as u64).wrapping_add(lrel as u64));
+                }
+            }
+            at += 4 + len;
+        }
+        assert_eq!(fde_pcs, vec![text_addr, text_addr + 16, cold_addr]);
+        assert_eq!(fde_lsdas, vec![et_addr]);
     }
 }

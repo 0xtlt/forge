@@ -77,6 +77,31 @@ fn win64_skips_shrink_wrapping() {
 }
 
 #[test]
+fn explicit_win64_off_windows_skips_shrink_wrapping() {
+    let ir = r#"
+decl @slow(i64) -> i64 import
+func @check(i64) -> i64 win64cc export {
+block0(v0: i64):
+  z = iconst.i64 0
+  c = icmp eq v0, z
+  brif c, block_fast, block_slow
+block_fast:
+  one = iconst.i64 1
+  r = iadd v0, one
+  return r
+block_slow:
+  s = call @slow(v0)
+  return s
+}
+"#;
+    for triple in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin"] {
+        let (_, _, cf) = compile(ir, triple);
+        assert!(matches!(cf.unwind, UnwindInfo::DwarfCfi(_)), "{triple}: expected DwarfCfi, got {:?}", cf.unwind);
+        assert_eq!(cf.code[0], PUSH_RBP, "{triple}: explicit win64cc must keep push rbp at offset 0");
+    }
+}
+
+#[test]
 fn guard_load_live_across_call_redirects_to_scratch_temp() {
     let ir = r#"
 decl @work(i64, i64) -> i64 import

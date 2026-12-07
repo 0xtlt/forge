@@ -82,7 +82,8 @@ use forge_ir::{Function, ModuleDecls};
 /// The x86-64 ISA.
 pub struct X64Isa {
     triple: Triple,
-    env: RegEnv,
+    sysv_env: RegEnv,
+    win64_env: RegEnv,
     darwin: bool,
     tls: TlsOptions,
 }
@@ -96,20 +97,9 @@ struct Scratch {
 impl X64Isa {
     pub fn new(triple: Triple) -> Self {
         let darwin = triple.is_darwin();
-        let mut env = regs::reg_env();
-        if triple.format == forge_codegen::BinaryFormat::Coff {
-            // Win64 also preserves RSI and RDI. Keep volatile GPRs first.
-            env.allocatable[0].retain(|r| !matches!(*r, regs::RSI | regs::RDI));
-            env.allocatable[0].extend([regs::RSI, regs::RDI]);
-            env.callee_saved = env.callee_saved.with(regs::RSI).with(regs::RDI);
-            // XMM5 is the emitter's volatile scratch. Win64 preserves the
-            // low 128 bits of XMM6..15, enough for every Forge vector.
-            env.allocatable[1] = (0..5).rev().chain(6..15).map(regs::xmm).collect();
-            for r in 6..15 {
-                env.callee_saved.insert(regs::xmm(r));
-            }
-        }
-        X64Isa { triple, env, darwin, tls: TlsOptions::default() }
+        let sysv_env = regs::reg_env();
+        let win64_env = regs::win64_reg_env();
+        X64Isa { triple, sysv_env, win64_env, darwin, tls: TlsOptions::default() }
     }
 
     /// What thread-local accesses may assume about the output (ELF only).
@@ -168,7 +158,8 @@ impl TargetIsa for X64Isa {
             s.lower.tls = if self.elf() { Some(self.tls) } else { None };
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
-            emit::finish(&mut s.lower, &mut s.emit, &self.env, func, decls, self.darwin)
+            let env = if abi::uses_win64(&func.sig, s.lower.win64) { &self.win64_env } else { &self.sysv_env };
+            emit::finish(&mut s.lower, &mut s.emit, env, func, decls, self.darwin)
         })();
         ctx.put_isa_scratch(s);
         r.map_err(|e| match e {

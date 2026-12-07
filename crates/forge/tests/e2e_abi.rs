@@ -1137,6 +1137,151 @@ int main(void) {
     assert_eq!(common::run("mixed_sysv_clobbers", ir, c).trim(), "1");
 }
 
+#[test]
+fn off_windows_win64_preserves_nonvolatile_registers_across_sysv_calls() {
+    require_cc!();
+    let triple = forge::Triple::parse(&common::test_triple()).unwrap();
+    if triple.arch != forge_codegen::Arch::X86_64 || triple.format == forge_codegen::BinaryFormat::Coff {
+        return;
+    }
+    let ir = r#"
+decl @sysv_clobber(i64, i64) -> i64 import
+func @win_bridge(i64, f64, i64, f64, i64) -> i64 win64cc export {
+block0(a: i64, b: f64, c: i64, d: f64, e: i64):
+  k1 = iconst.i64 3
+  k2 = iconst.i64 5
+  k3 = iconst.i64 7
+  k4 = iconst.i64 11
+  k5 = iconst.i64 13
+  k6 = iconst.i64 17
+  k7 = iconst.i64 19
+  x1 = imul a, k1
+  x2 = imul c, k2
+  x3 = imul e, k3
+  x4 = iadd a, k4
+  x5 = iadd c, k5
+  x6 = iadd e, k6
+  x7 = iadd x1, k7
+  r = call @sysv_clobber(a, e)
+  fb = ftos_sat.i64 b
+  fd = ftos_sat.i64 d
+  s0 = iadd r, fb
+  s1 = iadd s0, fd
+  s2 = iadd s1, x1
+  s3 = iadd s2, x2
+  s4 = iadd s3, x3
+  s5 = iadd s4, x4
+  s6 = iadd s5, x5
+  s7 = iadd s6, x6
+  s8 = iadd s7, x7
+  return s8
+}
+func @win_float_pressure(f64, f64, f64, f64) -> f64 win64cc export {
+block0(a: f64, b: f64, c: f64, d: f64):
+  e = fadd a, b
+  f = fadd c, d
+  g = fmul a, c
+  h = fmul b, d
+  m1 = fmin e, f
+  m2 = fmin g, h
+  s1 = fadd e, f
+  s2 = fadd g, h
+  s3 = fadd s1, s2
+  s4 = fadd s3, m1
+  s5 = fadd s4, m2
+  return s5
+}
+func @win_overaligned(i64) -> i64 win64cc export {
+  ss0 = slot 32 align 32
+block0(a: i64):
+  p = stack_addr ss0
+  store a, p
+  r = call @sysv_clobber(a, a)
+  v = load.i64 p
+  m = iconst.i64 31
+  al = band p, m
+  s = iadd r, v
+  t = iadd s, al
+  return t
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <emmintrin.h>
+
+typedef int64_t (__attribute__((ms_abi)) *bridge_fn)(int64_t, double, int64_t, double, int64_t);
+typedef double (__attribute__((ms_abi)) *float_fn)(double, double, double, double);
+typedef int64_t (__attribute__((ms_abi)) *align_fn)(int64_t);
+
+extern int64_t __attribute__((ms_abi)) win_bridge(int64_t, double, int64_t, double, int64_t);
+extern double __attribute__((ms_abi)) win_float_pressure(double, double, double, double);
+extern int64_t __attribute__((ms_abi)) win_overaligned(int64_t);
+
+__attribute__((noinline)) int64_t sysv_clobber(int64_t a, int64_t e) {
+    __asm__ volatile(
+        "xor %%esi, %%esi\n\t"
+        "xor %%edi, %%edi\n\t"
+        "pxor %%xmm6, %%xmm6\n\t"
+        "pxor %%xmm7, %%xmm7\n\t"
+        "pxor %%xmm8, %%xmm8\n\t"
+        "pxor %%xmm9, %%xmm9\n\t"
+        "pxor %%xmm10, %%xmm10\n\t"
+        "pxor %%xmm11, %%xmm11\n\t"
+        "pxor %%xmm12, %%xmm12\n\t"
+        "pxor %%xmm13, %%xmm13\n\t"
+        "pxor %%xmm14, %%xmm14\n\t"
+        "pxor %%xmm15, %%xmm15\n\t"
+        ::: "rsi", "rdi", "xmm6", "xmm7", "xmm8", "xmm9",
+            "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"
+    );
+    return a * 100 + e;
+}
+
+__attribute__((ms_abi, noinline))
+static int check_win64_caller(bridge_fn bf, float_fn ff, align_fn af) {
+    register uint64_t s_rsi __asm__("rsi") = 0x1111222233334444ULL;
+    register uint64_t s_rdi __asm__("rdi") = 0x5555666677778888ULL;
+    register __m128i x6 __asm__("xmm6") = _mm_set_epi64x(0x0606060606060606LL, 0x6060606060606060LL);
+    register __m128i x7 __asm__("xmm7") = _mm_set_epi64x(0x0707070707070707LL, 0x7070707070707070LL);
+    register __m128i x15 __asm__("xmm15") = _mm_set_epi64x(0x1515151515151515LL, 0x5151515151515151LL);
+    __asm__ volatile("" : "+r"(s_rsi), "+r"(s_rdi), "+x"(x6), "+x"(x7), "+x"(x15));
+
+    int64_t r1 = bf(2, 10.0, 3, 20.0, 4);
+    double r2 = ff(1.0, 2.0, 3.0, 4.0);
+    int64_t r3 = af(9);
+
+    __asm__ volatile("" : "+r"(s_rsi), "+r"(s_rdi), "+x"(x6), "+x"(x7), "+x"(x15));
+
+    int ok = 1;
+    ok &= (s_rsi == 0x1111222233334444ULL);
+    ok &= (s_rdi == 0x5555666677778888ULL);
+    ok &= (_mm_cvtsi128_si64(x6) == 0x6060606060606060LL);
+    ok &= (_mm_cvtsi128_si64(_mm_srli_si128(x6, 8)) == 0x0606060606060606LL);
+    ok &= (_mm_cvtsi128_si64(x7) == 0x7070707070707070LL);
+    ok &= (_mm_cvtsi128_si64(x15) == 0x5151515151515151LL);
+    ok &= (_mm_cvtsi128_si64(_mm_srli_si128(x15, 8)) == 0x1515151515151515LL);
+    // win_bridge(2, 10, 3, 20, 4):
+    // r=204, fb=10, fd=20, x1=6, x2=15, x3=28, x4=13, x5=16, x6=21, x7=25 -> sum = 358
+    ok &= (r1 == 358);
+    // win_float_pressure(1, 2, 3, 4):
+    // e=3, f=7, g=3, h=8, m1=3, m2=3, sum = 3+7+3+8+3+3 = 27.0
+    ok &= (r2 == 27.0);
+    // win_overaligned(9): r=909, v=9, al=0 -> 918
+    ok &= (r3 == 918);
+    return ok;
+}
+
+int main(void) {
+    printf("%d\n", check_win64_caller(win_bridge, win_float_pressure, win_overaligned));
+    return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("off_win64_abi", ir, c, opt).trim(), "1", "{opt:?}");
+    }
+}
+
 /// A three-way comparison against a constant that `emit_icmp` would turn
 /// into another test (`x >u 0xffff` as `tst x, #~0xffff`; `x >u i64::MAX`
 /// as the sign of `x`) still reads `<` off the flags of a plain `cmp`:

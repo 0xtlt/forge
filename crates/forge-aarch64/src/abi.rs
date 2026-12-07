@@ -60,8 +60,10 @@ fn align_up(v: u32, a: u32) -> u32 {
 /// Classifies `sig` for a call passing `nargs` arguments (more than the
 /// signature's params only for variadic calls; extra args use `extra_tys`).
 pub fn classify(sig: &Signature, extra_tys: &[Type], platform: Platform) -> Result<AbiInfo, CodegenError> {
-    if sig.call_conv == forge_ir::CallConv::SysV64 {
-        return Err(CodegenError::Abi("sysv64 requires an x86-64 target".into()));
+    match sig.call_conv {
+        forge_ir::CallConv::SysV64 => return Err(CodegenError::Abi("sysv64 requires an x86-64 target".into())),
+        forge_ir::CallConv::Win64 => return Err(CodegenError::Abi("win64cc requires an x86-64 target".into())),
+        _ => {}
     }
     let darwin = platform == Platform::Darwin;
     // Windows: no argument of a variadic function, named or not, uses the
@@ -209,5 +211,13 @@ mod half_tests {
         sig.variadic_from = Some(1);
         let abi = classify(&sig, &[], Platform::Darwin).unwrap();
         assert_eq!(abi.args.as_slice(), &[ArgLoc::Reg(v(0)), ArgLoc::Stack(0)]);
+    }
+
+    #[test]
+    fn win64_call_conv_rejected_on_aarch64() {
+        let mut sig = Signature::new(&[Type::I64], &[Type::I64]);
+        sig.call_conv = forge_ir::CallConv::Win64;
+        let err = classify(&sig, &[], Platform::Linux).unwrap_err();
+        assert!(err.to_string().contains("win64cc"), "{err}");
     }
 }

@@ -402,7 +402,7 @@ pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'
             if tcx.sess.target.is_like_windows { forge_ir::CallConv::SysV64 } else { forge_ir::CallConv::Default }
         }
         CanonAbi::X86(rustc_abi::X86Call::Win64) if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 => {
-            forge_ir::CallConv::Win64
+            if tcx.sess.target.is_like_windows { forge_ir::CallConv::Default } else { forge_ir::CallConv::Win64 }
         }
         c => tcx.dcx().fatal(format!("rustc_codegen_forge: calling convention {c:?} is not supported")),
     };

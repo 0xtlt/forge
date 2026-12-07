@@ -582,7 +582,7 @@ pub(super) fn plan(
     remat_def: &[u32],
     live: &[usize],
 ) -> Option<ShrinkWrapPlan> {
-    if !enabled() || !frame.needs_frame || frame.win64 || lc.canary_slot.is_some() || live.len() < 2 {
+    if !enabled() || !frame.needs_frame || frame.win64 || frame.win64_abi || lc.canary_slot.is_some() || live.len() < 2 {
         return None;
     }
     let callee_saved = regs::callee_saved();
@@ -1013,6 +1013,7 @@ mod tests {
     fn test_frame() -> Frame {
         Frame {
             win64: false,
+            win64_abi: false,
             msvc: false,
             xscratch: 15,
             needs_frame: true,
