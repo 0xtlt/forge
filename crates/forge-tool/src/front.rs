@@ -226,6 +226,20 @@ struct Profile<'a> {
     panic: Option<&'a str>,
     lto: Option<&'a str>,
     release: bool,
+    /// Packages given an explicit non-zero `opt-level` in `[profile.<name>.package.<pkg>]`
+    /// (typically host proc-macro/build-script dependencies like `syn` or `proc-macro2`
+    /// that LLVM links and therefore must keep their native code).
+    eager_crates: Vec<String>,
+    /// True if `[profile.<name>.package."*"]` sets a non-zero `opt-level`.
+    eager_all: bool,
+}
+
+fn profile_opt_level_nonzero(table: &toml_edit::Item) -> bool {
+    let Some(opt) = table.get("opt-level") else { return false };
+    if let Some(n) = opt.as_integer() {
+        return n != 0;
+    }
+    opt.as_str().is_some_and(|s| s != "0")
 }
 
 fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>>>, mut name: &'a str) -> Profile<'a> {
@@ -244,9 +258,27 @@ fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>
             let lto = profile.get("lto")?;
             lto.as_str().or_else(|| lto.as_bool().map(|b| if b { "true" } else { "false" }))
         });
+        if let Some(pkgs) = profile.get("package").and_then(|p| p.as_table()) {
+            for (spec, item) in pkgs.iter() {
+                if !profile_opt_level_nonzero(item) {
+                    continue;
+                }
+                if spec == "*" {
+                    settings.eager_all = true;
+                } else {
+                    let pkg = spec.rsplit('/').next().unwrap_or(spec);
+                    let pkg = pkg.split(['@', ':']).next().unwrap_or(pkg);
+                    if !pkg.is_empty() {
+                        settings.eager_crates.push(pkg.to_owned());
+                    }
+                }
+            }
+        }
         let Some(parent) = profile.get("inherits").and_then(|v| v.as_str()) else { break };
         name = parent;
     }
+    settings.eager_crates.sort();
+    settings.eager_crates.dedup();
     settings.release = release.unwrap_or(false);
     settings
 }
@@ -2187,7 +2219,7 @@ fn compilation_config<'a>(
     const SETTINGS: &[&str] = &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"];
     // Only hashed when the option is on: the id of a build without it is
     // what it always was.
-    const OPTIONS: &[&str] = &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_FORCE_UNWIND"];
+    const OPTIONS: &[&str] = &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_FORCE_UNWIND", "__FORGE_EAGER_CRATES"];
     let codegen = |name: &str| {
         (name.starts_with("FORGE_") || name.ends_with("_DEPLOYMENT_TARGET")) && crate::wrapper::tracks_env(name)
     };
@@ -3972,7 +4004,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             // warning when a dependency has no IR); one that sets
             // `lto = false` or "off" does not. `FORGE_LTO` set by the user
             // decides either way (`FORGE_LTO=0`: off).
-            if std::env::var_os("FORGE_LTO").is_none() {
+            let user_set_lto = std::env::var_os("FORGE_LTO").is_some();
+            if !user_set_lto {
                 match lto {
                     Some("false" | "off") => {}
                     Some(_) => {
@@ -3994,13 +4027,34 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                     cmd.env("CARGO_PROFILE_TEST_LTO", "false").env("CARGO_PROFILE_BENCH_LTO", "false");
                 }
             }
+            cmd.env_remove("__FORGE_EAGER_CRATES");
             let lto_mode = cmd.get_envs().find(|(k, _)| *k == "FORGE_LTO").and_then(|(_, v)| v.map(OsStr::to_owned)).or_else(|| std::env::var_os("FORGE_LTO"));
-            if lto_mode.as_deref() == Some(OsStr::new("auto"))
-                && std::env::var_os("FORGE_LAZY_LIBS").as_deref() != Some(OsStr::new("0"))
-                && (targets.is_empty() || targets.iter().any(|t| t.contains("-apple-")))
-                && !install_bins
-                && publishes_rlib(parsed, &tc, &dir, project.as_ref()) {
-                cmd.env("FORGE_LAZY_LIBS", "0");
+            let is_deferred_target = |t: &str| {
+                t.contains("-apple-")
+                    || t == crate::wrapper::WINDOWS_MSVC
+                    || t == "x86_64-pc-windows-gnu"
+                    || ((t.starts_with("x86_64-") || t.starts_with("aarch64-"))
+                        && (t.ends_with("-linux-gnu") || t.ends_with("-linux-musl")))
+            };
+            let has_deferred_target = if targets.is_empty() {
+                is_deferred_target(tc.host())
+            } else {
+                targets.iter().any(|t| is_deferred_target(t))
+            };
+            let user_lazy = std::env::var_os("FORGE_LAZY_LIBS");
+            let auto_lto = lto_mode.as_deref() == Some(OsStr::new("auto"));
+            let profile_lto = !user_set_lto && lto_mode.as_deref() == Some(OsStr::new("1"));
+            if has_deferred_target && user_lazy.as_deref() != Some(OsStr::new("0")) && (auto_lto || profile_lto) {
+                if profile.eager_all || (!install_bins && publishes_rlib(parsed, &tc, &dir, project.as_ref())) {
+                    cmd.env("FORGE_LAZY_LIBS", "0");
+                } else {
+                    if profile_lto && user_lazy.is_none() {
+                        cmd.env("FORGE_LAZY_LIBS", "1");
+                    }
+                    if !profile.eager_crates.is_empty() {
+                        cmd.env("__FORGE_EAGER_CRATES", profile.eager_crates.join(","));
+                    }
+                }
             }
             let msvc_target = targets.iter().map(String::as_str).chain(targets.is_empty().then_some(tc.host()))
                 .any(|t| t == crate::wrapper::WINDOWS_MSVC);

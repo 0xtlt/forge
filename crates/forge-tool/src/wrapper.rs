@@ -491,7 +491,8 @@ impl<'a> Invocation<'a> {
 
     /// [`Invocation::deferred_side`], given `FORGE_LTO` and `FORGE_LAZY_LIBS`.
     fn deferred_side_with(&self, lto: Option<&str>, lazy_libs: Option<&str>) -> bool {
-        (self.target.is_some() || self.panic_abort || self.per_unit_dirs()) && lto == Some("auto") && lazy_libs != Some("0")
+        (self.target.is_some() || self.panic_abort || self.per_unit_dirs())
+            && ((lto == Some("auto") && lazy_libs != Some("0")) || (lto == Some("1") && lazy_libs == Some("1")))
     }
 
     /// Cargo's layout with one output directory per unit
@@ -532,9 +533,20 @@ impl<'a> Invocation<'a> {
     }
 
     /// A library Forge compiles without native code (see
-    /// [`Invocation::deferred_side`]): a plain rlib, not a test.
+    /// [`Invocation::deferred_side`]): a plain rlib, not a test, and not a
+    /// package explicitly pinned eager (e.g. a host-optimized proc-macro dep).
     pub fn deferred_library(&self, uses_forge: bool) -> bool {
-        self.plain_library(uses_forge) && self.deferred_side()
+        self.plain_library(uses_forge) && self.deferred_side() && !self.is_eager_crate()
+    }
+
+    fn is_eager_crate(&self) -> bool {
+        let Ok(list) = std::env::var("__FORGE_EAGER_CRATES") else { return false };
+        let pkg = std::env::var("CARGO_PKG_NAME").ok();
+        list.split(',').filter(|s| !s.is_empty()).any(|entry| {
+            entry == self.crate_name
+                || pkg.as_deref() == Some(entry)
+                || entry.replace('-', "_") == self.crate_name
+        })
     }
 
     fn plain_library(&self, uses_forge: bool) -> bool {
@@ -1203,6 +1215,93 @@ pub fn memo_dir(session: &Path) -> PathBuf {
     session.with_extension("memo")
 }
 
+/// Standard Unix system library search directories that the linker searches by
+/// default (commonly emitted by `pkg-config`, e.g. `-L native=/usr/lib/x86_64-linux-gnu`).
+fn is_system_lib_dir(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        if !dir.is_absolute() {
+            return false;
+        }
+        let Ok(canon) = fs::canonicalize(dir) else { return false };
+        let Some(s) = canon.to_str() else { return false };
+        matches!(s, "/usr/lib" | "/usr/lib64" | "/lib" | "/lib64")
+            || s.strip_prefix("/usr/lib/").is_some_and(|rest| !rest.contains('/') && rest.contains("-linux-"))
+            || s.strip_prefix("/lib/").is_some_and(|rest| !rest.contains('/') && rest.contains("-linux-"))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+/// Key a standard Unix system library search path without walking the entire
+/// OS library directory. Any explicitly requested `-l` libraries found in `dir`
+/// are hashed individually (rejecting thin archives / linker scripts for static
+/// archives).
+fn system_lib_dir_key(dir: &Path, inv: &Invocation) -> Option<String> {
+    if !is_system_lib_dir(dir) {
+        return None;
+    }
+    let canon = fs::canonicalize(dir).ok()?;
+    let mut h = Sha256::new();
+    h.field("forge-system-lib-dir-v1");
+    h.field(canon.as_os_str().as_encoded_bytes());
+    for &(flag, val) in &inv.hashed {
+        if flag != "-l" {
+            continue;
+        }
+        let (kind, rest) = match val.split_once('=') {
+            Some((k, r)) => (k, r),
+            None => ("", val),
+        };
+        let lib_name = rest.split(':').next().unwrap_or(rest);
+        let base_kind = kind.split(':').next().unwrap_or(kind);
+        h.field(val);
+        if matches!(base_kind, "static" | "static-nobundle" | "raw-dylib") {
+            let archive = canon.join(format!("lib{lib_name}.a"));
+            if archive.exists() {
+                let bytes = fs::read(&archive).ok()?;
+                if !bytes.starts_with(b"!<arch>\n") {
+                    return None;
+                }
+                h.field("static-archive");
+                h.field(sha256::hex_of(&bytes));
+            } else {
+                h.field("static-absent");
+            }
+        } else {
+            let dylib = canon.join(format!("lib{lib_name}.so"));
+            if let Ok(resolved) = fs::canonicalize(&dylib) {
+                h.field("dylib");
+                h.field(resolved.as_os_str().as_encoded_bytes());
+                if let Ok(md) = fs::metadata(&resolved) {
+                    h.field(stamp(&md));
+                }
+            }
+        }
+    }
+    Some(h.hex())
+}
+
+/// Conservative check for `#[link(..., kind = "static" | "raw-dylib")]` in
+/// Rust source files when a system search directory was keyed lazily.
+fn source_links_static_native(data: &[u8]) -> bool {
+    let mut rest = data;
+    while let Some(pos) = memchr::memmem::find(rest, b"link(") {
+        let after = &rest[pos + 5..];
+        let window = &after[..after.len().min(256)];
+        let end = memchr::memchr(b')', window).unwrap_or(window.len());
+        let args = &window[..end];
+        if memchr::memmem::find(args, b"static").is_some() || memchr::memmem::find(args, b"raw-dylib").is_some() {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
 /// A flat external archive directory can be keyed exactly. Other search
 /// paths can contain linker scripts, thin archives with external members,
 /// or an entire SDK. Let rustc resolve those on each build.
@@ -1527,6 +1626,8 @@ pub fn level1_key(
                 }
                 None => hash_inputs(&mut h, None),
             }
+        } else if let Some(digest) = system_lib_dir_key(&dir, inv) {
+            hash_inputs(&mut h, Some(digest));
         } else {
             hash_inputs(&mut h, external_archive_dir(&dir));
         }
@@ -2959,14 +3060,29 @@ impl Unit<'_> {
             let wide = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
             [wide(&self.paths.target_dir), wide(&slash), slash.into_bytes()]
         };
-        let check_leaks = |data: &[u8]| -> Option<&'static str> {
+        #[derive(Clone, Copy)]
+        enum Leak {
+            Target,
+            WorkspaceHard,
+            WorkspaceCheckout,
+        }
+        let check_leaks = |data: &[u8]| -> Option<Leak> {
             let embeds_target = !self.paths.target_dir.is_empty() && needle.find(data).is_some();
             #[cfg(windows)]
             let embeds_target = embeds_target || other_spellings.iter().any(|n| contains(data, n));
             if embeds_target {
-                Some("output embeds the target directory")
-            } else if self.paths.workspace.as_ref().is_some_and(|ws| ws.leaks_into(data)) {
-                Some("output embeds the workspace path")
+                Some(Leak::Target)
+            } else if let Some(ws) = self.paths.workspace.as_ref()
+                && ws.leaks_into(data)
+            {
+                // If the real canonical path differs from the spelled path and
+                // leaked directly, pinning `CARGO_MANIFEST_DIR` (the spelled
+                // path) would not detect a retargeted symlink.
+                if ws.spelled != ws.real && contains(data, ws.real.as_bytes()) {
+                    Some(Leak::WorkspaceHard)
+                } else {
+                    Some(Leak::WorkspaceCheckout)
+                }
             } else {
                 None
             }
@@ -2976,7 +3092,7 @@ impl Unit<'_> {
             size: u64,
             stamp: String,
             read_started: SystemTime,
-            leak: Option<&'static str>,
+            leak: Option<Leak>,
         }
         let pipelined: std::cell::RefCell<HashMap<PathBuf, PipelinedMeta>> = Default::default();
         // With pipelining, cargo starts the dependents as soon as it sees
@@ -3062,6 +3178,13 @@ impl Unit<'_> {
         let mut bytes = 0;
         let mut pipelined = pipelined.into_inner();
         let need_leak_check = why_not.is_none();
+        let mut workspace_leaked = false;
+        let mut record_leak = |leak: Option<Leak>, why_not: &mut Option<&'static str>| match leak {
+            Some(Leak::Target) => *why_not = why_not.or(Some("output embeds the target directory")),
+            Some(Leak::WorkspaceHard) => *why_not = why_not.or(Some("output embeds the workspace path")),
+            Some(Leak::WorkspaceCheckout) => workspace_leaked = true,
+            None => {}
+        };
         let mut pending_outputs = Vec::new();
         for OutputFile { rel, path, exec, .. } in outputs {
             if let Some(meta) = pipelined.remove(&path)
@@ -3069,16 +3192,14 @@ impl Unit<'_> {
                 && store::settled(&md, meta.read_started)
                 && extern_stamp(&md).as_deref() == Some(meta.stamp.as_str())
             {
-                if why_not.is_none() {
-                    why_not = meta.leak;
-                }
+                record_leak(meta.leak, &mut why_not);
                 bytes += meta.size;
                 recorded.push((path, Output { rel, sha: meta.sha, size: meta.size, exec }));
                 continue;
             }
             pending_outputs.push((rel, path, exec));
         }
-        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(PathBuf, Output, Option<&'static str>)> {
+        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(PathBuf, Output, Option<Leak>)> {
             let (data, stamp) = read_with_stamp(&path).ok()?;
             let sha = sha256::hex_of(&data);
             write_id_with_stamp(&path, &self.k1, &sha, self.complete, stamp.as_deref());
@@ -3099,9 +3220,7 @@ impl Unit<'_> {
         };
         let workers = pending_outputs.len().min(4);
         for (path, out, leak) in parallel_map(pending_outputs, workers, process_output, |_| false).into_iter().flatten().flatten() {
-            if why_not.is_none() {
-                why_not = leak;
-            }
+            record_leak(leak, &mut why_not);
             bytes += out.size;
             recorded.push((path, out));
         }
@@ -3110,7 +3229,7 @@ impl Unit<'_> {
         }
         let stored = match why_not {
             Some(reason) => Err(reason),
-            None => self.put(started, ms, recorded, &stderr_all, &stdout_all, prev_hashes),
+            None => self.put(started, ms, recorded, &stderr_all, &stdout_all, prev_hashes, workspace_leaked),
         };
         match stored {
             Ok((method, shared)) => {
@@ -3124,6 +3243,7 @@ impl Unit<'_> {
 
     /// How the unit was stored, and whether other checkouts of the workspace
     /// can use it.
+    #[allow(clippy::too_many_arguments)]
     fn put(
         &self,
         started: SystemTime,
@@ -3132,10 +3252,15 @@ impl Unit<'_> {
         stderr: &[u8],
         stdout: &[u8],
         prev_hashes: &HashMap<String, Option<HashedInput>>,
+        workspace_leaked: bool,
     ) -> Result<(Method, bool), &'static str> {
         let dep_name = format!("{}.d", self.inv.output_stem());
         let dep_text = fs::read_to_string(self.inv.out_dir.join(&dep_name)).map_err(|_| "no dep-info")?;
         let (files, env_deps) = parse_depinfo(&dep_text);
+        let check_static_link = self.inv.search_dirs.iter().any(|(_, path)| {
+            let p = Path::new(path);
+            !p.starts_with(&self.paths.target_dir) && is_system_lib_dir(p)
+        });
         let hash_one_source = |file: &Cow<'_, str>| -> Result<(String, String), &'static str> {
             let stored = self.paths.norm_input(file);
             let real = self.paths.resolve_input(&stored).ok_or("unresolvable source path")?;
@@ -3144,7 +3269,8 @@ impl Unit<'_> {
             if md.modified().map_or(true, |t| t >= started) {
                 return Err("source changed during the build");
             }
-            if let Some(Some(cached)) = prev_hashes.get(stored.as_ref())
+            if !check_static_link
+                && let Some(Some(cached)) = prev_hashes.get(stored.as_ref())
                 && let Some(cached_stamp) = cached.stamp.as_deref()
                 && store::settled(&md, cached.read_started)
                 && extern_stamp(&md).as_deref() == Some(cached_stamp)
@@ -3162,6 +3288,9 @@ impl Unit<'_> {
             let data = fs::read(&real).map_err(|_| "unreadable source file")?;
             if self.clippy && names_cargo_lint(&data) {
                 return Err(CARGO_LINTS);
+            }
+            if check_static_link && source_links_static_native(&data) {
+                return Err("untracked build input");
             }
             let sha = sha256::hex_of(&data);
             let stored = match stored {
@@ -3187,10 +3316,16 @@ impl Unit<'_> {
             // one of these only matches where the value is the same.
             const CHECKOUT: [&str; 2] = ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"];
             let read = env.iter().any(|(k, v)| CHECKOUT.contains(&k.as_str()) && v.is_some());
-            shared = !read && !self.inv.loads_manifest_reader();
+            let expected_leak = read || self.inv.loads_manifest_reader() || self.inv.is_link();
+            if workspace_leaked && !expected_leak {
+                return Err("output embeds the workspace path");
+            }
+            shared = !read && !self.inv.loads_manifest_reader() && !workspace_leaked;
             if !shared && !env.iter().any(|(k, _)| k == CHECKOUT[0]) {
                 env.push((CHECKOUT[0].to_owned(), Some(ws.manifest_dir.clone())));
             }
+        } else if workspace_leaked {
+            return Err("output embeds the workspace path");
         }
         let k2 = level2_key(&self.k1, &inputs, &env);
         let key = self.stored_under(std::str::from_utf8(stderr).map_err(|_| "non-UTF-8 diagnostics")?);

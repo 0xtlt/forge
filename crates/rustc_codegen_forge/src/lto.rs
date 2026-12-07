@@ -992,15 +992,17 @@ pub(crate) fn auto() -> bool {
 
 /// Targets supported by automatic release whole-program compilation.
 fn auto_target(target: &rustc_target::spec::Target) -> bool {
-    use rustc_target::spec::{Arch, Env, Os};
-    deferred_target(target)
-        || (matches!(target.os, Os::Linux) && matches!(target.env, Env::Gnu | Env::Musl) && matches!(target.arch, Arch::AArch64 | Arch::X86_64))
-        || target.arch == Arch::Wasm32
+    deferred_target(target) || target.arch == rustc_target::spec::Arch::Wasm32
 }
 
 /// Targets where the frontend can also defer native rlib code generation.
 fn deferred_target(target: &rustc_target::spec::Target) -> bool {
-    target.is_like_darwin || crate::is_win64(target)
+    use rustc_target::spec::{Arch, Env, Os};
+    target.is_like_darwin
+        || crate::is_win64(target)
+        || (matches!(target.os, Os::Linux)
+            && matches!(target.env, Env::Gnu | Env::Musl)
+            && matches!(target.arch, Arch::AArch64 | Arch::X86_64))
 }
 
 fn sidecar(rlib: &Path) -> PathBuf {
@@ -1195,12 +1197,14 @@ pub(crate) fn stub() -> Option<String> {
 
 fn deferred_library(tcx: TyCtxt<'_>) -> bool {
     use rustc_session::config::OutputType;
-    auto()
+    let lazy_env = std::env::var("FORGE_LAZY_LIBS").ok();
+    let mode_allows = (auto() && lazy_env.as_deref() != Some("0"))
+        || (enabled() && lazy_env.as_deref() == Some("1"));
+    mode_allows
         && deferred_target(&tcx.sess.target)
         && std::env::var_os("__FORGE_LAZY_LIB").is_some()
         && !tcx.sess.opts.cg.save_temps
         && tcx.crate_types() == [CrateType::Rlib]
-        && !std::env::var("FORGE_LAZY_LIBS").is_ok_and(|v| v == "0")
         && !crate::env_flag("FORGE_LTO_RAW")
         && tcx.sess.opts.output_types.keys().all(|t| matches!(t, OutputType::Exe | OutputType::Metadata | OutputType::DepInfo))
 }

@@ -130,9 +130,16 @@ fn a_second_checkout_reuses_unchanged_crates_and_never_another_s_path() {
     for name in ["base", "generated", "build_script_build", "tool", "reader"] {
         assert_eq!(fate(name), "stored", "{name}");
     }
-    assert_eq!(fate("place"), "output embeds the workspace path");
+    assert_eq!(fate("place"), "stored for this checkout only");
     assert_ne!(fate("length"), "stored");
-    assert_eq!(fate("locate"), "output embeds the workspace path");
+    assert_eq!(fate("locate"), "stored for this checkout only");
+
+    // Rebuilding checkout A into a fresh target directory reuses its
+    // checkout-scoped units too.
+    let fresh_a = sandbox.0.join("fresh-a-target");
+    let (hits_a, misses_a) = sandbox.build(&a, &["build", "--release"], &[("CARGO_TARGET_DIR", fresh_a.to_str().unwrap())]);
+    assert!(hits_a.is_superset(&set(&["place", "middle", "length", "locate"])), "{hits_a:?} {misses_a:?}");
+    assert!(misses_a.is_empty(), "{misses_a:?}");
 
     // From another directory, through a path that is not canonical.
     let manifest = b.join("Cargo.toml");
