@@ -1,4 +1,5 @@
-//! Identical code folding, shared by the Mach-O, ELF and AMD64 COFF writers.
+//! Identical code folding, shared by the Mach-O, ELF, AMD64 COFF and
+//! WebAssembly writers.
 
 use forge_codegen::{CompiledFunction, RelocTarget, UnwindInfo};
 use forge_ir::{DataId, DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
