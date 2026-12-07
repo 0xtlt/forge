@@ -78,6 +78,8 @@ pub struct LowerCtx {
     /// Uses other than as the condition of a `select` / `brif` in the
     /// defining block.
     non_cond_uses: Vec<u32>,
+    /// Float value properties (`F_NON_NAN`, `F_NOT_NEG_ZERO`, ...).
+    fprop: Vec<u8>,
     alias: Vec<u32>,
     // per inst
     fused: Vec<bool>,
@@ -176,6 +178,13 @@ struct AuxBlock {
 }
 
 const NONE: u32 = u32::MAX;
+
+pub(super) const F_NON_NAN: u8 = 1;
+pub(super) const F_NOT_NEG_ZERO: u8 = 2;
+pub(super) const F_NOT_POS_ZERO: u8 = 4;
+pub(super) const F_NON_NEG: u8 = 8;
+pub(super) const F_NON_POS: u8 = 16;
+const F_ALL: u8 = F_NON_NAN | F_NOT_NEG_ZERO | F_NOT_POS_ZERO | F_NON_NEG | F_NON_POS;
 
 pub struct Lower<'a> {
     pub f: &'a Function,
@@ -312,6 +321,7 @@ impl<'a> Lower<'a> {
         c.non_scale_uses.resize(nv, 0);
         c.non_cond_uses.clear();
         c.non_cond_uses.resize(nv, 0);
+        c.fprop.clear();
         c.alias.clear();
         c.alias.resize(nv, NONE);
         c.fused.clear();
@@ -493,10 +503,15 @@ impl<'a> Lower<'a> {
                 return unsupported("i128 values must be legalized before instruction selection");
             }
         }
-        if f.sig.params.iter().any(|p| p.purpose == ArgPurpose::StructReturn) {
-            let r = self.new_int();
+        if let Some(k) = f.sig.params.iter().position(|p| p.purpose == ArgPurpose::StructReturn) {
+            let pi: usize = f.sig.params[..k].iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
+            let r = match f.block_params(entry).get(pi).copied() {
+                Some(p) => self.vreg(p),
+                None => self.new_int(),
+            };
             self.c.sret = Some(r);
         }
+        self.compute_fprop(entry);
 
         let has_loop = self.c.order.iter().any(|&b| {
             let p = self.c.mblock_of[b.index()];
@@ -651,6 +666,182 @@ impl<'a> Lower<'a> {
     #[inline]
     fn is_hoisted(&self, v: Value) -> bool {
         self.f.value_inst(v).is_some_and(|d| self.c.hoist_to[d.index()] != NONE)
+    }
+
+    #[inline]
+    pub(super) fn fprop(&self, v: Value) -> u8 {
+        self.c.fprop.get(self.f.resolve(v).index()).copied().unwrap_or(0)
+    }
+
+    /// Forward dataflow for float value properties (known non-NaN, sign/zero
+    /// exclusions) used to lower exact single-instruction `minss`/`maxss`/
+    /// `minsd`/`maxsd` and enable commutative `add`/`mul` operand reuse.
+    fn compute_fprop(&mut self, entry: Block) {
+        let f = self.f;
+        let has_fbin = self.c.order.iter().any(|&b| {
+            f.block_insts(b).iter().any(|&i| {
+                matches!(
+                    *f.inst(i),
+                    InstData::Binary { op: BinaryOp::Fmin | BinaryOp::Fmax | BinaryOp::Fadd | BinaryOp::Fmul, .. }
+                )
+            })
+        });
+        if !has_fbin {
+            return;
+        }
+        let fprop = &mut self.c.fprop;
+        fprop.resize(f.values.len(), 0);
+        let mut has_fparam = false;
+        for &b in &self.c.order {
+            if b != entry {
+                for &p in f.block_params(b) {
+                    if f.value_type(p).is_float() {
+                        fprop[p.index()] = F_ALL;
+                        has_fparam = true;
+                    }
+                }
+            }
+        }
+        let max_iters = if has_fparam { 16 } else { 1 };
+        let mut converged = false;
+        for _ in 0..max_iters {
+            let mut changed = false;
+            for &b in &self.c.order {
+                for &i in f.block_insts(b) {
+                    if f.num_results(i) == 0 {
+                        continue;
+                    }
+                    let r = f.first_result(i);
+                    let rty = f.value_type(r);
+                    if !rty.is_float() {
+                        continue;
+                    }
+                    let p = match *f.inst(i) {
+                        InstData::Fconst { bits, .. } => {
+                            let (is_nan, is_neg_zero, is_pos_zero, sign) = match rty {
+                                Type::F64 => {
+                                    let exp = (bits >> 52) & 0x7ff;
+                                    let frac = bits & ((1u64 << 52) - 1);
+                                    (exp == 0x7ff && frac != 0, bits == 0x8000_0000_0000_0000, bits == 0, (bits >> 63) != 0)
+                                }
+                                Type::F32 => {
+                                    let u = bits as u32;
+                                    let exp = (u >> 23) & 0xff;
+                                    let frac = u & 0x007f_ffff;
+                                    (exp == 0xff && frac != 0, u == 0x8000_0000, u == 0, (u >> 31) != 0)
+                                }
+                                Type::F16 => {
+                                    let u = bits as u16;
+                                    let exp = (u >> 10) & 0x1f;
+                                    let frac = u & 0x03ff;
+                                    (exp == 0x1f && frac != 0, u == 0x8000, u == 0, (u >> 15) != 0)
+                                }
+                                _ => (true, true, true, false),
+                            };
+                            if is_nan {
+                                0
+                            } else {
+                                let mut m = F_NON_NAN;
+                                if !is_neg_zero { m |= F_NOT_NEG_ZERO; }
+                                if !is_pos_zero { m |= F_NOT_POS_ZERO; }
+                                if !sign { m |= F_NON_NEG; } else { m |= F_NON_POS; }
+                                m
+                            }
+                        }
+                        InstData::Unary { op: UnaryOp::SToF, .. } => F_NON_NAN | F_NOT_NEG_ZERO,
+                        InstData::Unary { op: UnaryOp::UToF, .. } => F_NON_NAN | F_NOT_NEG_ZERO | F_NON_NEG,
+                        InstData::Unary { op: UnaryOp::Fabs, arg, .. } => {
+                            let pa = fprop[f.resolve(arg).index()];
+                            let mut m = F_NOT_NEG_ZERO;
+                            if pa & F_NON_NAN != 0 {
+                                m |= F_NON_NAN | F_NON_NEG;
+                            }
+                            if pa & (F_NOT_NEG_ZERO | F_NOT_POS_ZERO) == (F_NOT_NEG_ZERO | F_NOT_POS_ZERO) {
+                                m |= F_NOT_POS_ZERO;
+                            }
+                            m
+                        }
+                        InstData::Unary { op: UnaryOp::Fneg, arg, .. } => {
+                            let pa = fprop[f.resolve(arg).index()];
+                            let mut m = pa & F_NON_NAN;
+                            if pa & F_NOT_NEG_ZERO != 0 { m |= F_NOT_POS_ZERO; }
+                            if pa & F_NOT_POS_ZERO != 0 { m |= F_NOT_NEG_ZERO; }
+                            if pa & F_NON_NEG != 0 { m |= F_NON_POS; }
+                            if pa & F_NON_POS != 0 { m |= F_NON_NEG; }
+                            m
+                        }
+                        InstData::Unary { op: UnaryOp::FPromote, arg, .. } => fprop[f.resolve(arg).index()],
+                        InstData::Unary { op: UnaryOp::FDemote | UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::FTrunc | UnaryOp::Nearest, arg, .. } => {
+                            let pa = fprop[f.resolve(arg).index()];
+                            let mut m = pa & (F_NON_NAN | F_NON_NEG | F_NON_POS);
+                            if m & F_NON_NEG != 0 { m |= F_NOT_NEG_ZERO; }
+                            if m & F_NON_POS != 0 { m |= F_NOT_POS_ZERO; }
+                            m
+                        }
+                        InstData::Binary { op: BinaryOp::Fmax, args: [a, b] } => {
+                            let pa = fprop[f.resolve(a).index()];
+                            let pb = fprop[f.resolve(b).index()];
+                            let non_nan = (pa | pb) & F_NON_NAN;
+                            let non_neg = (pa | pb) & F_NON_NEG;
+                            let non_pos = pa & pb & F_NON_POS;
+                            let not_neg_zero = (pa & pb & F_NOT_NEG_ZERO) | if non_neg != 0 { F_NOT_NEG_ZERO } else { 0 };
+                            let not_pos_zero = pa & pb & F_NOT_POS_ZERO;
+                            non_nan | non_neg | non_pos | not_neg_zero | not_pos_zero
+                        }
+                        InstData::Binary { op: BinaryOp::Fmin, args: [a, b] } => {
+                            let pa = fprop[f.resolve(a).index()];
+                            let pb = fprop[f.resolve(b).index()];
+                            let non_nan = (pa | pb) & F_NON_NAN;
+                            let non_pos = (pa | pb) & F_NON_POS;
+                            let non_neg = pa & pb & F_NON_NEG;
+                            let not_pos_zero = (pa & pb & F_NOT_POS_ZERO) | if non_pos != 0 { F_NOT_POS_ZERO } else { 0 };
+                            let not_neg_zero = pa & pb & F_NOT_NEG_ZERO;
+                            non_nan | non_neg | non_pos | not_neg_zero | not_pos_zero
+                        }
+                        InstData::Binary { op: BinaryOp::Fadd, args: [a, b] } => {
+                            let pa = fprop[f.resolve(a).index()];
+                            let pb = fprop[f.resolve(b).index()];
+                            let mut m = 0;
+                            if (pa & pb & F_NON_NEG) != 0 {
+                                m |= F_NON_NAN | F_NON_NEG | F_NOT_NEG_ZERO;
+                            }
+                            if (pa & pb & F_NON_POS) != 0 {
+                                m |= F_NON_NAN | F_NON_POS | F_NOT_POS_ZERO;
+                            }
+                            m
+                        }
+                        InstData::Select { args: [a, b], .. } => fprop[f.resolve(a).index()] & fprop[f.resolve(b).index()],
+                        _ => 0,
+                    };
+                    if fprop[r.index()] != p {
+                        fprop[r.index()] = p;
+                        changed = true;
+                    }
+                }
+                if has_fparam && let Some(t) = f.terminator(b) {
+                    f.for_each_dest(t, |bc| {
+                        let params = f.block_params(bc.block);
+                        let args = f.list(bc.args);
+                        for (&par, &arg) in params.iter().zip(args) {
+                            if f.value_type(par).is_float() {
+                                let np = fprop[par.index()] & fprop[f.resolve(arg).index()];
+                                if np != fprop[par.index()] {
+                                    fprop[par.index()] = np;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            if !changed {
+                converged = true;
+                break;
+            }
+        }
+        if has_fparam && !converged {
+            fprop.fill(0);
+        }
     }
 
     // ------------------------------------------------------------ helpers
@@ -1705,8 +1896,50 @@ impl<'a> Lower<'a> {
     }
 
     /// `ucomis` for `a cc b`; returns the condition.
-    fn emit_fcmp(&mut self, cc: FloatCC, a: Value, b: Value) -> Cc {
+    fn emit_fcmp(&mut self, cc: FloatCC, a: Value, b: Value, user: Option<Inst>, at: Inst) -> Cc {
+        // `x == x` / `x != x` only test for NaN (`PF`): one `jnp`/`jp` or
+        // `setnp`/`setp` instead of the two-flag `FEq`/`FNe` sequences.
+        let cc = if self.f.resolve(a) == self.f.resolve(b) {
+            match cc {
+                FloatCC::Eq => FloatCC::Ord,
+                FloatCC::Ne => FloatCC::Uno,
+                _ => cc,
+            }
+        } else {
+            cc
+        };
         let ty = self.ty(a);
+        if ty != Type::F16
+            && let Some(u) = user
+        {
+            let same_color = |me: &Self, d: Inst| me.c.inst_color[d.index()] == me.c.inst_color[at.index()];
+            let sym = matches!(cc, FloatCC::Eq | FloatCC::Ne | FloatCC::Ord | FloatCC::Uno);
+            let (lhs, rhs, c) = match cc {
+                FloatCC::Eq => (a, b, Cc::FEq),
+                FloatCC::Ne => (a, b, Cc::FNe),
+                FloatCC::Gt => (a, b, Cc::A),
+                FloatCC::Ge => (a, b, Cc::Ae),
+                FloatCC::Lt => (b, a, Cc::A),
+                FloatCC::Le => (b, a, Cc::Ae),
+                FloatCC::Ord => (a, b, Cc::Np),
+                FloatCC::Uno => (a, b, Cc::P),
+            };
+            let pairs: &[(Value, Value)] = if sym { &[(lhs, rhs), (rhs, lhs)] } else { &[(lhs, rhs)] };
+            for &(reg_v, mem_v) in pairs {
+                if self.f.resolve(reg_v) != self.f.resolve(mem_v)
+                    && let Some(d) = self.fusable(mem_v, u)
+                    && let InstData::Load { ty: lty, addr, offset, .. } = *self.f.inst(d)
+                    && lty == ty
+                    && same_color(self, d)
+                {
+                    let rn = self.reg(reg_v);
+                    self.fuse(d);
+                    let mem = self.amode(addr, offset as i64, d);
+                    self.emit(MInst::FCmpMem { sz: fsz(ty), rn, mem });
+                    return c;
+                }
+            }
+        }
         let mut ra = self.reg(a);
         let mut rb = self.reg(b);
         let sz = if ty == Type::F16 {
@@ -1741,7 +1974,7 @@ impl<'a> Lower<'a> {
                 }
                 InstData::Fcmp { cc, args } => {
                     self.fuse(d);
-                    return self.emit_fcmp(cc, args[0], args[1]);
+                    return self.emit_fcmp(cc, args[0], args[1], Some(d), user);
                 }
                 InstData::Binary { op: BinaryOp::Band, args } => {
                     self.fuse(d);
@@ -1772,7 +2005,7 @@ impl<'a> Lower<'a> {
                         self.c.uses[a.index()] += 1;
                     }
                     self.consume(cond);
-                    return self.emit_fcmp(cc, args[0], args[1]);
+                    return self.emit_fcmp(cc, args[0], args[1], None, user);
                 }
                 InstData::Binary { op: BinaryOp::Band, args }
                     if self.ty(args[0]).bits() <= 64

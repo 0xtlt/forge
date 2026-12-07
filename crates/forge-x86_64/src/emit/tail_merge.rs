@@ -103,6 +103,7 @@ fn remat_key(insts: &[MInst], remat_def: &[u32], v: u32) -> Option<MInst> {
         MInst::AluImm { op: op @ (AluOp::Add | AluOp::Sub), sz, flags: false, imm, .. } => {
             Some(MInst::AluImm { op, sz, flags: false, rd: zero, rn: zero, imm })
         }
+        MInst::SymbolAddr { target, offset, got: false, .. } => Some(MInst::SymbolAddr { rd: zero, target, offset, got: false }),
         _ => None,
     }
 }
@@ -284,7 +285,10 @@ pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<E
             for x in &mut gone[k0..k1] {
                 *x = true;
             }
-            if matches!(lc.insts[(be - l) as usize], MInst::MovImm { .. } | MInst::FConst { .. } | MInst::VConst { .. } | MInst::StackAddr { .. }) {
+            if matches!(
+                lc.insts[(be - l) as usize],
+                MInst::MovImm { .. } | MInst::FConst { .. } | MInst::VConst { .. } | MInst::StackAddr { .. } | MInst::SymbolAddr { got: false, .. }
+            ) {
                 moved_defs.push((be - l, lc.mblocks[s].start));
             }
             lc.insts[(be - l) as usize] = MInst::Jump { target: lc.mblocks[s].id };

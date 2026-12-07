@@ -50,7 +50,7 @@ impl<'a> Lower<'a> {
             }
             InstData::Fcmp { cc, args } => {
                 let rd = self.vreg(f.first_result(inst));
-                let c = self.emit_fcmp(cc, args[0], args[1]);
+                let c = self.emit_fcmp(cc, args[0], args[1], Some(inst), inst);
                 self.emit(MInst::Setcc { cc: c, rd });
             }
             InstData::Select { cond, args } => self.lower_select(inst, cond, args[0], args[1])?,
@@ -1243,6 +1243,7 @@ impl<'a> Lower<'a> {
             BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv => {
                 let comm = matches!(op, BinaryOp::Fadd | BinaryOp::Fmul)
                     && (self.decls.commute_float_nans
+                        || ((self.fprop(a) | self.fprop(b)) & F_NON_NAN) != 0
                         || self.is_known_non_nan_scalar(a)
                         || self.is_known_non_nan_scalar(b));
                 if ty == Type::F16 {
@@ -1282,9 +1283,158 @@ impl<'a> Lower<'a> {
                         self.emit(MInst::VAluPool { op: o, rd, rn, bits, size });
                         return Ok(());
                     }
+                    let pairs: &[(Value, Value)] = if comm { &[(a, b), (b, a)] } else { &[(a, b)] };
+                    for &(reg_v, mem_v) in pairs {
+                        if f.resolve(reg_v) != f.resolve(mem_v)
+                            && self.fusable(mem_v, inst).is_some_and(|d| matches!(f.inst(d), InstData::Load { ty: lty, .. } if *lty == ty))
+                        {
+                            let rn = self.reg(reg_v);
+                            let mem = self.mem_operand(mem_v, inst, ty).unwrap();
+                            self.emit(MInst::VAluMem { op: o, rd, rn, mem });
+                            return Ok(());
+                        }
+                    }
                     let rn = self.reg(a);
                     let rm = self.reg(b);
                     self.emit(MInst::VAlu { op: o, comm, rd, rn, rm });
+                }
+            }
+            BinaryOp::Fmin | BinaryOp::Fmax => {
+                let max = op == BinaryOp::Fmax;
+                let (pa, pb) = (self.fprop(a), self.fprop(b));
+                let safe_rhs = |pl: u8, pr: u8| {
+                    if max {
+                        (pr & F_NON_NAN) != 0 && ((pr & F_NOT_NEG_ZERO) != 0 || (pl & F_NOT_POS_ZERO) != 0)
+                    } else {
+                        (pr & F_NON_NAN) != 0 && ((pr & F_NOT_POS_ZERO) != 0 || (pl & F_NOT_NEG_ZERO) != 0)
+                    }
+                };
+                let (ab, ba) = (safe_rhs(pa, pb), safe_rhs(pb, pa));
+                if ab || ba {
+                    let (lhs, rhs) = if ab { (a, b) } else { (b, a) };
+                    let comm = ab && ba;
+                    if ty == Type::F16 {
+                        let rn = self.reg(lhs);
+                        let rm = self.reg(rhs);
+                        let la = self.promote_f16(rn);
+                        let lb = self.promote_f16(rm);
+                        let t = self.new_float();
+                        let o = if max { sse::MAXSS } else { sse::MINSS };
+                        self.emit(MInst::VAlu { op: o, comm, rd: t, rn: la, rm: lb });
+                        self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                    } else {
+                        let o = match (ty == Type::F32, max) {
+                            (true, false) => sse::MINSS,
+                            (true, true) => sse::MAXSS,
+                            (false, false) => sse::MINSD,
+                            (false, true) => sse::MAXSD,
+                        };
+                        let pairs: &[(Value, Value)] = if comm { &[(lhs, rhs), (rhs, lhs)] } else { &[(lhs, rhs)] };
+                        for &(reg_v, mem_v) in pairs {
+                            if let Some((bits, size)) = self.fconst_bits(mem_v).filter(|&(bits, _)| bits != 0) {
+                                self.consume(mem_v);
+                                let rn = self.reg(reg_v);
+                                self.emit(MInst::VAluPool { op: o, rd, rn, bits, size });
+                                return Ok(());
+                            }
+                        }
+                        for &(reg_v, mem_v) in pairs {
+                            if f.resolve(reg_v) != f.resolve(mem_v)
+                                && self.fusable(mem_v, inst).is_some_and(|d| matches!(f.inst(d), InstData::Load { ty: lty, .. } if *lty == ty))
+                            {
+                                let rn = self.reg(reg_v);
+                                let mem = self.mem_operand(mem_v, inst, ty).unwrap();
+                                self.emit(MInst::VAluMem { op: o, rd, rn, mem });
+                                return Ok(());
+                            }
+                        }
+                        let rn = self.reg(lhs);
+                        let rm = self.reg(rhs);
+                        self.emit(MInst::VAlu { op: o, comm, rd, rn, rm });
+                    }
+                } else {
+                    let rn = self.reg(a);
+                    let rm = self.reg(b);
+                    self.binary_rrr(op, ty, rd, rn, rm)?;
+                }
+            }
+            BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem => {
+                let signed = matches!(op, BinaryOp::Sdiv | BinaryOp::Srem);
+                let is_div = matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv);
+                let partner_op = match op {
+                    BinaryOp::Sdiv => BinaryOp::Srem,
+                    BinaryOp::Srem => BinaryOp::Sdiv,
+                    BinaryOp::Udiv => BinaryOp::Urem,
+                    BinaryOp::Urem => BinaryOp::Udiv,
+                    _ => unreachable!(),
+                };
+                // Fuse an adjacent same-operand div/rem pair in the same block
+                // into one hardware `div`/`idiv` (quotient in RAX, rem in RDX).
+                let mut partner: Option<Inst> = None;
+                let preceding = &f.block_insts(Block(self.cur_block))[..self.cur_pos];
+                let (ra, rb) = (f.resolve(a), f.resolve(b));
+                for &pi in preceding.iter().rev() {
+                    if self.c.fused[pi.index()] {
+                        continue;
+                    }
+                    let d = f.inst(pi);
+                    if let InstData::Binary { op: pop, args: [pa, pb] } = *d
+                        && pop == partner_op
+                        && f.resolve(pa) == ra
+                        && f.resolve(pb) == rb
+                    {
+                        partner = Some(pi);
+                        break;
+                    }
+                    if !d.is_pure() {
+                        break;
+                    }
+                }
+                let partner_rd = partner.and_then(|pi| {
+                    let pr = f.first_result(pi);
+                    if self.c.uses[pr.index()] == 0 {
+                        return None;
+                    }
+                    // Ensure `pr` is not read between `pi` and `inst`, since we
+                    // emit the fused division at `inst`.
+                    let ppos = preceding.iter().position(|&x| x == pi)?;
+                    let mut used_between = false;
+                    for &mid in &preceding[ppos + 1..] {
+                        if self.c.fused[mid.index()] {
+                            continue;
+                        }
+                        f.for_each_arg(mid, |v| used_between |= f.resolve(v) == pr);
+                        if used_between {
+                            return None;
+                        }
+                    }
+                    self.c.fused[pi.index()] = true;
+                    self.consume(a);
+                    self.consume(b);
+                    Some(self.vreg(pr))
+                });
+                let rn = self.reg(a);
+                let rm = self.reg(b);
+                let ext = |me: &mut Self, r: Reg| -> Reg {
+                    if bits >= 32 {
+                        return r;
+                    }
+                    let t = me.new_int();
+                    me.emit(MInst::Ext { signed, from: nat_sz(ty), to: Sz::L, rd: t, rn: r });
+                    t
+                };
+                let (x, y) = (ext(self, rn), ext(self, rm));
+                self.emit(MInst::Mov { rd: rr(RAX), rm: x });
+                if signed {
+                    self.emit(MInst::Cqo { sz });
+                } else {
+                    self.emit(MInst::MovImm { sz: Sz::L, rd: rr(RDX), value: 0 });
+                }
+                self.emit(MInst::Div { signed, sz, rm: y });
+                let (res, other) = if is_div { (RAX, RDX) } else { (RDX, RAX) };
+                self.emit(MInst::Mov { rd, rm: rr(res) });
+                if let Some(prd) = partner_rd {
+                    self.emit(MInst::Mov { rd: prd, rm: rr(other) });
                 }
             }
             _ => {
@@ -1643,6 +1793,13 @@ impl<'a> Lower<'a> {
             return unsupported("select on v128");
         }
         let rd = self.vreg(f.first_result(inst));
+        if f.resolve(a) == f.resolve(b) {
+            self.consume(cond);
+            self.consume(b);
+            let rn = self.reg(a);
+            self.emit(copy_inst(ty, rd, rn));
+            return Ok(());
+        }
         if ty.is_float() {
             let rn = self.reg(a);
             let rm = self.reg(b);

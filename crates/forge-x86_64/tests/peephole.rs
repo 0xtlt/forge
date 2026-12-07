@@ -1717,3 +1717,124 @@ block4:
         ],
     );
 }
+
+#[test]
+fn fcmp_self_fused_div_rem_and_safe_fminmax() {
+    // 1. Self-comparisons `x == x` / `x != x` use single parity flag (`setnp` / `setp`).
+    let is_ord = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(bits: i64, _unused: i64):
+  x = bitcast.f64 bits
+  c = fcmp eq x, x
+  r = uext.i64 c
+  return r
+}",
+    );
+    let is_nan = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(bits: i64, _unused: i64):
+  x = bitcast.f64 bits
+  c = fcmp ne x, x
+  r = uext.i64 c
+  return r
+}",
+    );
+    // `setnp` = 0f 9b, `setp` = 0f 9a; no `sete` (0f 94) or `setne` (0f 95).
+    assert_eq!(count(&is_ord.code, &[0x0f, 0x9b]), 1, "expected setnp: {:02x?}", is_ord.code);
+    assert_eq!(count(&is_ord.code, &[0x0f, 0x94]), 0, "unexpected sete: {:02x?}", is_ord.code);
+    assert_eq!(count(&is_nan.code, &[0x0f, 0x9a]), 1, "expected setp: {:02x?}", is_nan.code);
+    assert_eq!(count(&is_nan.code, &[0x0f, 0x95]), 0, "unexpected setne: {:02x?}", is_nan.code);
+
+    // 2. Adjacent udiv+urem and sdiv+srem fuse into a single hardware div/idiv.
+    let udivrem = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  q = udiv a, b
+  r = urem a, b
+  c = iconst.i64 1000
+  qc = imul q, c
+  res = iadd qc, r
+  return res
+}",
+    );
+    let sdivrem = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  q = sdiv a, b
+  r = srem a, b
+  c = iconst.i64 1000
+  qc = imul q, c
+  res = iadd qc, r
+  return res
+}",
+    );
+    // Count `div r64` (48 f7 f0..f7 or 49 f7 f0..f7) / `idiv r64` (48/49 f7 f8..ff).
+    let count_div = |code: &[u8]| {
+        code.windows(3)
+            .filter(|w| matches!(w[0], 0x48 | 0x49) && w[1] == 0xf7 && (w[2] & 0xf0) == 0xf0)
+            .count()
+    };
+    assert_eq!(count_div(&udivrem.code), 1, "expected 1 udiv: {:02x?}", udivrem.code);
+    assert_eq!(count_div(&sdivrem.code), 1, "expected 1 idiv: {:02x?}", sdivrem.code);
+
+    // 3. `fmax(x, +0.0)` and `fmin(x, -0.0)` lower to single `maxsd` / `minsd` (no `ucomisd` branch).
+    let max_zero = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(bits: i64, _unused: i64):
+  x = bitcast.f64 bits
+  z = fconst.f64 0x0
+  m = fmax x, z
+  r = bitcast.i64 m
+  return r
+}",
+    );
+    let min_neg_zero = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(bits: i64, _unused: i64):
+  x = bitcast.f64 bits
+  z = fconst.f64 0x8000000000000000
+  m = fmin x, z
+  r = bitcast.i64 m
+  return r
+}",
+    );
+    // `ucomisd` = 66 0f 2e; must not appear in safe single-instruction maxsd/minsd!
+    assert_eq!(count(&max_zero.code, &[0x66, 0x0f, 0x2e]), 0, "unexpected ucomisd in fmax(x, +0.0): {:02x?}", max_zero.code);
+    assert_eq!(count(&min_neg_zero.code, &[0x66, 0x0f, 0x2e]), 0, "unexpected ucomisd in fmin(x, -0.0): {:02x?}", min_neg_zero.code);
+
+    let fvals = [0.0f64, -0.0, 1.5, -2.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+    run(
+        "wave3_x64",
+        &[
+            (
+                &is_ord,
+                Run::Values(fvals.iter().map(|&v| (v.to_bits(), 0, u64::from(!v.is_nan()))).collect()),
+            ),
+            (
+                &is_nan,
+                Run::Values(fvals.iter().map(|&v| (v.to_bits(), 0, u64::from(v.is_nan()))).collect()),
+            ),
+            (
+                &udivrem,
+                Run::Values(vec![(0, 7, 0), (17, 5, 3002), (1000, 13, 76012), (u64::MAX, 1000, (u64::MAX / 1000) * 1000 + (u64::MAX % 1000))]),
+            ),
+            (
+                &sdivrem,
+                Run::Values(
+                    [(0i64, 7i64), (17, 5), (-17, 5), (17, -5), (-17, -5)]
+                        .into_iter()
+                        .map(|(a, b)| (a as u64, b as u64, ((a / b).wrapping_mul(1000).wrapping_add(a % b)) as u64))
+                        .collect(),
+                ),
+            ),
+            (
+                &max_zero,
+                Run::Values(fvals.iter().map(|&v| (v.to_bits(), 0, v.max(0.0).to_bits())).collect()),
+            ),
+            (
+                &min_neg_zero,
+                Run::Values(fvals.iter().map(|&v| (v.to_bits(), 0, v.min(-0.0).to_bits())).collect()),
+            ),
+        ],
+    );
+}
