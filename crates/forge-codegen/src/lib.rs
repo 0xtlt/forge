@@ -3,7 +3,7 @@
 //! The target-independent machine layer of Forge:
 //!
 //! * [`TargetIsa`]: the object-safe interface every instruction-set backend
-//!   implements (`forge-aarch64`, later `forge-x86_64`, ...). A backend turns
+//!   implements (`forge-aarch64`, `forge-x86_64`, and `forge-wasm`). A backend turns
 //!   one IR [`forge_ir::Function`] into a [`CompiledFunction`]: machine code
 //!   bytes plus symbolic [`Reloc`]ations and unwind information.
 //! * [`Triple`]: target triple parsing.
