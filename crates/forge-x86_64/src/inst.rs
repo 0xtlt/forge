@@ -5,8 +5,9 @@
 //! rewrites them in place and `emit.rs` turns each one into real
 //! two-address x86 code: `op rd, rm` when the allocator put `rd` in `rn`'s
 //! register (it is asked to, see `INST_REUSE_HINT`), `mov rd, rn; op rd, rm`
-//! otherwise, going through the reserved scratch registers (r11 / xmm15)
-//! when `rd` shares a register with another input. Fixed-register
+//! otherwise, going through the reserved scratch registers (r11 and the
+//! per-function SSE scratch register) when `rd` shares a register with another
+//! input. Fixed-register
 //! instructions (`div`, shifts by `cl`, `cmpxchg`) name rax/rdx/rcx as
 //! physical operands; the lowering surrounds them with moves.
 

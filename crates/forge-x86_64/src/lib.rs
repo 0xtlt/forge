@@ -9,8 +9,9 @@
 //!
 //! * [`inst`]: machine instructions in three-address form; the emitter turns
 //!   them into two-address x86 code (the allocator is asked to put the
-//!   result in the first input's register; r11 / xmm15 are reserved for the
-//!   cases where it could not). Fixed registers (rax/rdx for `div`/`mul`,
+//!   result in the first input's register; r11 and the per-function SSE scratch
+//!   register are reserved for the cases where it could not). Fixed registers
+//!   (rax/rdx for `div`/`mul`,
 //!   `cl` for shifts, rax for `cmpxchg`) are physical operands surrounded by
 //!   moves.
 //! * [`abi`]: System V and Win64 argument classification.

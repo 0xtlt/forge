@@ -15,10 +15,13 @@
 //! Leaf functions that need no stack and no callee-saved registers get no
 //! frame at all.
 //!
-//! Scratch registers: r11 and xmm15 are never allocated. r11 is the
-//! parallel-move cycle breaker ([`Loc::Scratch`]) and the temp of
-//! instruction expansions; allocator edits never use it as a temp (stack to
-//! stack moves go through xmm15), so a cycle in progress is never disturbed.
+//! Scratch registers: r11 and the per-function SSE scratch register
+//! (`Frame::xscratch`) are never allocated. Win64 functions use xmm5 unless a
+//! SysV call or inline-asm operand conflicts, and fall back to xmm15 otherwise;
+//! other functions use xmm15. r11 is the parallel-move cycle breaker
+//! ([`Loc::Scratch`]) and the temp of instruction expansions; allocator edits
+//! never use it as a temp (stack to stack moves go through the SSE scratch
+//! register), so a cycle in progress is never disturbed.
 //! Edits never change the condition flags.
 
 use forge_codegen::{Literal, append_literals, intern_literal};
@@ -232,7 +235,8 @@ struct Emitter<'a> {
     /// The flags are dead at the gap whose edits are being emitted: a
     /// rematerialized zero may be an `xor` (2-3 bytes instead of 5-6).
     gap_flags_live: bool,
-    /// xmm15 holds the scratch value of a parallel move of floats.
+    /// The selected SSE scratch register holds the float value of a parallel
+    /// move.
     xscratch_busy: bool,
     rsp_bias: i32,
     num_insts: u32,
@@ -3192,9 +3196,10 @@ impl Emitter<'_> {
     // ------------------------------------------------------------ edits
 
     fn emit_edit(&mut self, from: Loc, to: Loc, class: RegClass) -> R<()> {
-        // The scratch location of a parallel move: r11, or xmm15 for floats
-        // (a cycle of loop-carried floats then costs a `movaps` on the
-        // back edge, not a trip through a general register and back).
+        // The scratch location of a parallel move: r11, or the selected SSE
+        // scratch register for floats (a cycle of loop-carried floats then
+        // costs a `movaps` on the back edge, not a trip through a general
+        // register and back).
         // 128-bit cycles go through a spill slot, never the scratch.
         let fscratch = class == RegClass::Float;
         let scratch = if fscratch { xmm(self.frame.xscratch) } else { R11 };
@@ -3252,7 +3257,7 @@ impl Emitter<'_> {
                 let (Loc::Stack(s), Loc::Stack(d)) = (from, to) else { return err("bad edit") };
                 let (ms, md) = (self.spill(s), self.spill(d));
                 if self.xscratch_busy {
-                    // xmm15 is taken, so r11 is free (one scratch value at a time).
+                    // The SSE scratch register is taken, so r11 is free (one scratch value at a time).
                     for half in 0..if class == RegClass::Vector { 2 } else { 1 } {
                         let (mut a, mut b) = (ms, md);
                         a.disp += 8 * half;
@@ -3264,7 +3269,7 @@ impl Emitter<'_> {
                     self.sse_m(sse::MOVUPS, self.frame.xscratch, ms);
                     self.sse_m(sse::MOVUPS_ST, self.frame.xscratch, md);
                 } else {
-                    // movq xmm15, [s]; movq [d], xmm15
+                    // movq xscratch, [s]; movq [d], xscratch
                     enc::rm(self.code, 0xF3, false, 0x0F7E, self.frame.xscratch, ms, false);
                     enc::rm(self.code, 0x66, false, 0x0FD6, self.frame.xscratch, md, false);
                 }
@@ -3463,7 +3468,7 @@ impl Emitter<'_> {
             self.mov_rr(Sz::Q, rd, R11H);
         }
     }
-    /// Same for xmm registers (scratch xmm15).
+    /// Same for xmm registers (using the selected SSE scratch register).
     fn two_addr_x(&mut self, rd: u8, rn: u8, conflict: bool, op: impl FnOnce(&mut Self, u8)) {
         if rd == rn {
             op(self, rd);
@@ -3477,7 +3482,7 @@ impl Emitter<'_> {
         }
     }
 
-    /// xmm15 = sign mask (`abs`: its complement) of every lane.
+    /// Set the SSE scratch register to the sign mask (`abs`: its complement) of every lane.
     fn sign_mask(&mut self, sz: FSz, abs: bool) {
         self.sse(sse::PCMPEQD, self.frame.xscratch, self.frame.xscratch);
         let (op, n) = match sz {
@@ -4639,7 +4644,7 @@ impl Emitter<'_> {
             let done = self.jcc8(Cc::Ns);
             self.sse(ucomis, n, n);
             let zero = self.jcc8(Cc::P);
-            // xmm15 = n - 2^63
+            // xscratch = n - 2^63
             match fsz {
                 FSz::S => {
                     self.mov_ri(R11H, 0xDF00_0000);
