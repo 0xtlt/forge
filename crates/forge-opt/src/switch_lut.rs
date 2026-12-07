@@ -591,27 +591,54 @@ fn try_lower_switch_like(
     if !surviving.contains(b.index()) {
         return false;
     }
-    let _ = (intermediates, &arm_blocks, &def_vis);
-    let mut dead_defs = BitSet::new(f.values.len());
-    let mut any_dead_def = false;
+    // A surviving block `U` can lose a dominating definition from block `D`
+    // in two ways:
+    // 1. `D` becomes unreachable (`!surviving`): no surviving block may use a
+    //    value defined in `D`.
+    // 2. `D` is a surviving bypassed intermediate or arm block (`D != b`): the
+    //    new direct edges `b -> jb` / `b -> default.block` bypass `D`, so `D`
+    //    may no longer dominate other surviving blocks `U != D` (intra-block
+    //    uses inside `D` itself remain valid).
+    let mut risky = BitSet::new(f.blocks.len());
+    for &blk in intermediates
+        .iter()
+        .chain(&arm_blocks)
+        .chain(if branchless_default { def_vis.as_slice() } else { &[] })
+    {
+        if blk != b && surviving.contains(blk.index()) {
+            risky.insert(blk.index());
+        }
+    }
+    let mut restricted_def_block: Vec<u32> = Vec::new();
     for &blk in &f.layout {
-        if surviving.contains(blk.index()) {
+        let dead = !surviving.contains(blk.index());
+        if !dead && !risky.contains(blk.index()) {
             continue;
         }
+        let tag = blk.index() as u32;
         for &p in f.block_params(blk) {
-            dead_defs.insert(p.index());
-            any_dead_def = true;
+            if restricted_def_block.is_empty() {
+                restricted_def_block.resize(f.values.len(), u32::MAX);
+            }
+            restricted_def_block[p.index()] = tag;
         }
         for &inst in f.block_insts(blk) {
             for r in f.inst_results(inst) {
-                dead_defs.insert(r.index());
-                any_dead_def = true;
+                if restricted_def_block.is_empty() {
+                    restricted_def_block.resize(f.values.len(), u32::MAX);
+                }
+                restricted_def_block[r.index()] = tag;
             }
         }
     }
-    if any_dead_def {
-        if !branchless_default
-            && f.list(default.args).iter().any(|&v| dead_defs.contains(f.resolve(v).index()))
+    if !restricted_def_block.is_empty() {
+        let is_leaked = |v: Value, use_blk: Block| -> bool {
+            let def_blk = restricted_def_block[f.resolve(v).index()];
+            def_blk != u32::MAX && def_blk != use_blk.index() as u32
+        };
+        if is_leaked(arg, b)
+            || (!branchless_default
+                && f.list(default.args).iter().any(|&v| is_leaked(v, b)))
         {
             return false;
         }
@@ -619,10 +646,14 @@ fn try_lower_switch_like(
             if !surviving.contains(blk.index()) {
                 continue;
             }
-            for &inst in f.block_insts(blk) {
+            let insts = f.block_insts(blk);
+            // `b`'s old terminator is about to be replaced; `arg` and
+            // `default.args` were checked above.
+            let check_insts = if blk == b { &insts[..insts.len().saturating_sub(1)] } else { insts };
+            for &inst in check_insts {
                 let mut leaked = false;
                 f.for_each_arg(inst, |v| {
-                    if dead_defs.contains(f.resolve(v).index()) {
+                    if is_leaked(v, blk) {
                         leaked = true;
                     }
                 });
@@ -840,6 +871,14 @@ fn emit_table_addr(f: &mut Function, seq: &mut Vec<Inst>, table: DataId, idx_ptr
     addr
 }
 
+fn layout_set(f: &Function) -> BitSet {
+    let mut set = BitSet::new(f.blocks.len());
+    for &blk in &f.layout {
+        set.insert(blk.index());
+    }
+    set
+}
+
 fn run_on_func(f: &mut Function, decls: &mut ModuleDecls) -> bool {
     if f.layout.len() < 4 {
         return false;
@@ -866,10 +905,7 @@ fn run_on_func(f: &mut Function, decls: &mut ModuleDecls) -> bool {
 
     let mut changed = false;
     let mut preds: Option<Vec<u32>> = None;
-    let mut in_layout = BitSet::new(f.blocks.len());
-    for &blk in &f.layout {
-        in_layout.insert(blk.index());
-    }
+    let mut in_layout = layout_set(f);
     let blocks = f.layout.clone();
     for b in blocks {
         if !in_layout.contains(b.index()) {
@@ -883,10 +919,7 @@ fn run_on_func(f: &mut Function, decls: &mut ModuleDecls) -> bool {
                     && try_lower_switch_like(f, b, f.resolve(arg), sw.cases, sw.default, &[], decls)
                 {
                     remove_unreachable_blocks(f);
-                    in_layout = BitSet::new(f.blocks.len());
-                    for &blk in &f.layout {
-                        in_layout.insert(blk.index());
-                    }
+                    in_layout = layout_set(f);
                     changed = true;
                     preds = None;
                 }
@@ -905,10 +938,7 @@ fn run_on_func(f: &mut Function, decls: &mut ModuleDecls) -> bool {
                     && try_lower_switch_like(f, b, arg, cases, default, &intermediates, decls)
                 {
                     remove_unreachable_blocks(f);
-                    in_layout = BitSet::new(f.blocks.len());
-                    for &blk in &f.layout {
-                        in_layout.insert(blk.index());
-                    }
+                    in_layout = layout_set(f);
                     changed = true;
                     preds = None;
                 }
@@ -1237,5 +1267,137 @@ block8:
         forge_ir::verify::verify_module(&m).unwrap();
         crate::optimize_module(&mut m, crate::OptLevel::O2);
         forge_ir::verify::verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn bails_out_when_surviving_arm_loses_dominance_over_join() {
+        // Arms 0..3 all forward through `block6` to `block7(5)` (join), and
+        // `block6` is also reachable from `block9` so it stays surviving after
+        // the rewrite. `block7` uses `w` defined in `block6`; adding
+        // `block1 -> lut_blk -> block7` would break dominance of `block6` over
+        // `block7`, so `switch_lut` must bail out.
+        let src = r#"
+func @arm_dom_join(i32, i8) -> i64 export {
+block0(x: i32, y: i8):
+  brif y, block9, block1
+block9:
+  jump block6
+block1:
+  switch x, block8 [0: block2, 1: block3, 2: block4, 3: block5]
+block2:
+  jump block6
+block3:
+  jump block6
+block4:
+  jump block6
+block5:
+  jump block6
+block6:
+  w = uext.i64 x
+  c = iconst.i64 5
+  jump block7(c)
+block7(res: i64):
+  out = iadd res, w
+  return out
+block8:
+  z = iconst.i64 0
+  return z
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert!(!run(&mut m), "must bail when surviving arm block6 loses dominance over join block7");
+        forge_ir::verify::verify_module(&m).unwrap();
+        crate::optimize_module(&mut m, crate::OptLevel::O2);
+        forge_ir::verify::verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn bails_out_when_join_loops_back_into_arm_tail_using_surviving_arm_def() {
+        // `block2` defines `w` and forwards to `block3`, which uses `w` and
+        // jumps to join `block4(5)`. `block4` loops back to `block3`, and the
+        // default path keeps `block2` surviving. Bypassing `block2` via
+        // `block0 -> lut_blk -> block4 -> block3` breaks dominance of `block2`
+        // over `block3`, so `switch_lut` must bail out.
+        let src = r#"
+decl @side() import nounwind
+func @join_loop_to_arm_tail(i32, i8) -> i64 export {
+block0(x: i32, y: i8):
+  switch x, block6 [0: block7, 1: block8, 2: block9, 3: block10]
+block7:
+  jump block2
+block8:
+  jump block2
+block9:
+  jump block2
+block10:
+  jump block2
+block6:
+  call @side()
+  jump block2
+block2:
+  w = uext.i64 x
+  jump block3
+block3:
+  _t = trunc.i32 w
+  c = iconst.i64 5
+  jump block4(c)
+block4(res: i64):
+  brif y, block3, block5
+block5:
+  return res
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert!(!run(&mut m), "must bail when join block4 loops back into arm tail block3 using w from surviving block2");
+        forge_ir::verify::verify_module(&m).unwrap();
+        crate::optimize_module(&mut m, crate::OptLevel::O2);
+        forge_ir::verify::verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn lowers_when_case_and_default_share_self_contained_arm_block() {
+        // Case 0 and the default arm share `block5`, which stays surviving and
+        // jumps to `block6`, but its constant `v0` is only used inside `block5`
+        // itself — so lowering to a LUT is safe and must still trigger.
+        let src = r#"
+func @shared_default_arm(i32) -> i32 export {
+block0(x: i32):
+  switch x, block5 [0: block5, 1: block1, 2: block2, 3: block3, 4: block4]
+block1:
+  v1 = iconst.i32 10
+  jump block6(v1)
+block2:
+  v2 = iconst.i32 25
+  jump block6(v2)
+block3:
+  v3 = iconst.i32 7
+  jump block6(v3)
+block4:
+  v4 = iconst.i32 42
+  jump block6(v4)
+block5:
+  v0 = iconst.i32 0
+  jump block6(v0)
+block6(res: i32):
+  one = iconst.i32 1
+  out = iadd res, one
+  return out
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        let mut opt = orig.clone();
+        assert!(run(&mut opt));
+        forge_ir::verify::verify_module(&opt).unwrap();
+        let mut orig_interp = Interpreter::new(&orig);
+        let mut opt_interp = Interpreter::new(&opt);
+        for x in [-1i32, 0, 1, 2, 3, 4, 5, 99] {
+            assert_eq!(
+                orig_interp.call("shared_default_arm", &[Val::i32(x)]).unwrap(),
+                opt_interp.call("shared_default_arm", &[Val::i32(x)]).unwrap(),
+                "x={x}"
+            );
+        }
     }
 }
