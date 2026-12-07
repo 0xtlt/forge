@@ -573,6 +573,9 @@ struct SpanWalk {
 #[derive(Default)]
 struct AliasScratch {
     taint_seen: Vec<bool>,
+    taint_entry_cap: Vec<u32>,
+    slot_taint: Vec<u32>,
+    slot_entry_cap: Vec<u32>,
     span_edges: Vec<(u32, u32)>,
     joined_state: Vec<u8>,
     joined_val: Vec<Span>,
@@ -964,15 +967,19 @@ impl RootWalk {
 }
 
 /// What the `noalias` entry params (the first 32 of `f.noalias_args`, one
-/// bit each) flow into.
+/// bit each) flow into, flow-sensitively across capture sites.
 ///
-/// Returns, per value, the params it may be computed from (any instruction
-/// but a memory read, a call or a compare carries its operands over), and
-/// the params this function may keep a copy of: a value computed from one is
-/// stored, or handed to a call that may keep it. A param that is not kept
-/// is only ever named by the values that carry its bit, so an address
-/// without the bit is not based on it: by `noalias`, the two do not reach
-/// the same memory while one of them writes it.
+/// Returns, per value, the params it may be computed from directly via SSA
+/// or indirectly via loads/calls/landing pads reachable from a capture site
+/// of that param; the mask of params captured anywhere; and (when non-zero)
+/// the pre-call capture mask at each call instruction.
+///
+/// Before any capture of a `noalias` param `p` on any path reaching a load
+/// or call, no copy of `p` created inside this function can exist in memory
+/// or in a callee, so values loaded or returned there do not carry `p`'s
+/// taint bit. An address without `p`'s bit is not based on `p`, so by
+/// `noalias` it does not alias addresses cleanly derived from `p` while one
+/// of them writes.
 ///
 /// The rounds go one block and instruction at a time: the first one along
 /// with the other walks of [`AliasInfo::compute_with_order_cx`], the others
@@ -980,9 +987,13 @@ impl RootWalk {
 struct TaintWalk<'a> {
     cx: Option<&'a crate::PassCtx<'a>>,
     taint: Vec<u32>,
-    active: u32,
     seen: Vec<bool>,
-    captured: u32,
+    /// Per block: `noalias` params that may have been captured before entry.
+    entry_cap: Vec<u32>,
+    /// `noalias` params that may have been captured before the current inst.
+    cur_cap: u32,
+    /// Union of all captures seen anywhere in the function.
+    any_captured: u32,
     again: bool,
 }
 
@@ -994,10 +1005,11 @@ impl<'a> TaintWalk<'a> {
         cx: Option<&'a crate::PassCtx<'a>>,
         mut taint: Vec<u32>,
         mut seen: Vec<bool>,
-    ) -> Result<TaintWalk<'a>, (Vec<u32>, u32, Vec<bool>)> {
+        mut entry_cap: Vec<u32>,
+    ) -> Result<TaintWalk<'a>, (Vec<u32>, u32, Vec<(Inst, u32)>, Vec<bool>, Vec<u32>)> {
         let Some(&entry) = rpo.first() else {
             taint.clear();
-            return Err((taint, u32::MAX, seen));
+            return Err((taint, u32::MAX, Vec::new(), seen, entry_cap));
         };
         let params = f.block_params(entry);
         taint.clear();
@@ -1011,23 +1023,26 @@ impl<'a> TaintWalk<'a> {
         }
         if active == 0 {
             taint.clear();
-            return Err((taint, u32::MAX, seen));
+            return Err((taint, u32::MAX, Vec::new(), seen, entry_cap));
         }
         seen.clear();
         seen.resize(f.blocks.len(), false);
-        Ok(TaintWalk { cx, taint, active, seen, captured: 0, again: false })
+        entry_cap.clear();
+        entry_cap.resize(f.blocks.len(), 0u32);
+        Ok(TaintWalk { cx, taint, seen, entry_cap, cur_cap: 0, any_captured: 0, again: false })
     }
 
     #[inline(always)]
     fn block_start(&mut self, b: Block) {
         self.seen[b.index()] = true;
+        self.cur_cap = self.entry_cap[b.index()];
     }
 
     #[inline(always)]
     fn inst<const RESOLVED: bool>(&mut self, f: &Function, i: Inst, d: &InstData) {
         let cx = self.cx;
         let taint = &mut self.taint;
-        let captured = &mut self.captured;
+        let cur = &mut self.cur_cap;
         let t = |taint: &[u32], v: Value| taint[res::<RESOLVED>(f, v).index()];
         match *d {
             InstData::Iconst { .. }
@@ -1037,45 +1052,87 @@ impl<'a> TaintWalk<'a> {
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::VariadicStart
-            | InstData::LandingPad
             | InstData::Fence { .. }
             | InstData::Trap { .. }
-            | InstData::Load { .. }
-            | InstData::AtomicLoad { .. }
             | InstData::Icmp { .. }
-            | InstData::Fcmp { .. } => {}
-            InstData::Store { value, .. } | InstData::AtomicStore { value, .. } | InstData::AtomicRmw { value, .. } => *captured |= t(taint, value),
-            InstData::AtomicCas { expected, replacement, .. } => *captured |= t(taint, expected) | t(taint, replacement),
-            InstData::MemOp { kind, args: [_, src, len] } => {
-                *captured |= t(taint, len);
-                if kind == MemOpKind::Set {
-                    *captured |= t(taint, src);
+            | InstData::Fcmp { .. }
+            | InstData::Return { .. } => {}
+            InstData::Load { .. } | InstData::AtomicLoad { .. } | InstData::LandingPad => {
+                if *cur != 0 {
+                    taint[f.first_result(i).index()] |= *cur;
                 }
             }
+            InstData::Store { value, .. } | InstData::AtomicStore { value, .. } => {
+                *cur |= t(taint, value);
+                self.any_captured |= *cur;
+            }
+            InstData::AtomicRmw { value, .. } => {
+                *cur |= t(taint, value);
+                self.any_captured |= *cur;
+                if *cur != 0 {
+                    taint[f.first_result(i).index()] |= *cur;
+                }
+            }
+            InstData::AtomicCas { expected, replacement, .. } => {
+                *cur |= t(taint, expected) | t(taint, replacement);
+                self.any_captured |= *cur;
+                if *cur != 0 {
+                    taint[f.first_result(i).index()] |= *cur;
+                }
+            }
+            InstData::MemOp { kind, args: [_, src, len] } => {
+                *cur |= t(taint, len);
+                if kind == MemOpKind::Set {
+                    *cur |= t(taint, src);
+                }
+                self.any_captured |= *cur;
+            }
             InstData::Call { callee, args } => {
-                // Nothing of this function runs after a call that
-                // does not return.
-                let noreturn = cx.is_some_and(|c| c.decls.func(callee).noreturn);
+                // Nothing of this function runs after a call that neither
+                // returns nor unwinds.
+                let noreturn = cx.is_some_and(|c| crate::fnattr::ignores_noreturn_call(c.decls, callee));
                 if !noreturn {
                     let s = cx.and_then(|c| crate::fnattr::summary_of(c, callee));
                     for (j, &a) in f.list(args).iter().enumerate() {
                         if !s.is_some_and(|s| s.arg_nocapture(j)) {
-                            *captured |= t(taint, a);
+                            *cur |= t(taint, a);
+                        }
+                    }
+                    self.any_captured |= *cur;
+                    if *cur != 0 {
+                        for r in f.inst_results(i) {
+                            taint[r.index()] |= *cur;
                         }
                     }
                 }
             }
             InstData::CallIndirect { sig, callee, args } => {
                 let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
-                *captured |= t(taint, callee);
+                *cur |= t(taint, callee);
                 for (j, &a) in f.list(args).iter().enumerate() {
                     if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
-                        *captured |= t(taint, a);
+                        *cur |= t(taint, a);
+                    }
+                }
+                self.any_captured |= *cur;
+                if *cur != 0 {
+                    for r in f.inst_results(i) {
+                        taint[r.index()] |= *cur;
                     }
                 }
             }
             InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
+                if let InstData::Switch { arg, .. } = *d {
+                    *cur |= t(taint, arg);
+                    self.any_captured |= *cur;
+                }
+                let cur_val = *cur;
                 f.for_each_dest(i, |bc| {
+                    let bi = bc.block.index();
+                    if cur_val & !self.entry_cap[bi] != 0 {
+                        self.entry_cap[bi] |= cur_val;
+                        self.again |= self.seen[bi];
+                    }
                     let ps = f.block_params(bc.block);
                     for (k, &a) in f.list(bc.args).iter().enumerate() {
                         let ta = taint[res::<RESOLVED>(f, a).index()];
@@ -1084,7 +1141,7 @@ impl<'a> TaintWalk<'a> {
                             taint[pv.index()] |= ta;
                             // The uses of the param were already
                             // looked at: once more.
-                            self.again |= self.seen[bc.block.index()];
+                            self.again |= self.seen[bi];
                         }
                     }
                 });
@@ -1107,12 +1164,12 @@ impl<'a> TaintWalk<'a> {
                     taint[f.first_result(i).index()] |= ta;
                 }
             }
-            InstData::Return { .. } => {}
             _ => {
                 if f.num_results(i) == 0 {
                     // Any other consumer (a return aside: nothing
                     // runs after it) is taken to keep the value.
-                    f.for_each_arg(i, |v| *captured |= taint[res::<RESOLVED>(f, v).index()]);
+                    f.for_each_arg(i, |v| *cur |= taint[res::<RESOLVED>(f, v).index()]);
+                    self.any_captured |= *cur;
                     return;
                 }
                 let mut ta = 0;
@@ -1126,15 +1183,92 @@ impl<'a> TaintWalk<'a> {
         }
     }
 
+    /// Collects the pre-call capture mask for every call instruction in `rpo`
+    /// once `taint` and `entry_cap` have converged.
+    fn collect_call_caps<const RESOLVED: bool>(&self, f: &Function, rpo: &[Block]) -> Vec<(Inst, u32)> {
+        let mut call_cap = Vec::new();
+        let cx = self.cx;
+        let taint = &self.taint;
+        let t = |v: Value| taint[res::<RESOLVED>(f, v).index()];
+        for &b in rpo {
+            let mut cur = self.entry_cap[b.index()];
+            for &i in f.block_insts(b) {
+                match *f.inst(i) {
+                    InstData::Store { value, .. } | InstData::AtomicStore { value, .. } | InstData::AtomicRmw { value, .. } => {
+                        cur |= t(value);
+                    }
+                    InstData::AtomicCas { expected, replacement, .. } => {
+                        cur |= t(expected) | t(replacement);
+                    }
+                    InstData::MemOp { kind, args: [_, src, len] } => {
+                        cur |= t(len);
+                        if kind == MemOpKind::Set {
+                            cur |= t(src);
+                        }
+                    }
+                    InstData::Call { callee, args } => {
+                        call_cap.push((i, cur));
+                        let noreturn = cx.is_some_and(|c| crate::fnattr::ignores_noreturn_call(c.decls, callee));
+                        if !noreturn {
+                            let s = cx.and_then(|c| crate::fnattr::summary_of(c, callee));
+                            for (j, &a) in f.list(args).iter().enumerate() {
+                                if !s.is_some_and(|s| s.arg_nocapture(j)) {
+                                    cur |= t(a);
+                                }
+                            }
+                        }
+                    }
+                    InstData::CallIndirect { sig, callee, args } => {
+                        call_cap.push((i, cur));
+                        let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
+                        cur |= t(callee);
+                        for (j, &a) in f.list(args).iter().enumerate() {
+                            if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
+                                cur |= t(a);
+                            }
+                        }
+                    }
+                    InstData::Switch { arg, .. } => cur |= t(arg),
+                    ref d if !matches!(
+                        *d,
+                        InstData::Iconst { .. }
+                            | InstData::Fconst { .. }
+                            | InstData::Vconst { .. }
+                            | InstData::StackAddr { .. }
+                            | InstData::SymbolAddr { .. }
+                            | InstData::TlsAddr { .. }
+                            | InstData::VariadicStart
+                            | InstData::LandingPad
+                            | InstData::Fence { .. }
+                            | InstData::Trap { .. }
+                            | InstData::Load { .. }
+                            | InstData::AtomicLoad { .. }
+                            | InstData::Icmp { .. }
+                            | InstData::Fcmp { .. }
+                            | InstData::Jump { .. }
+                            | InstData::Brif { .. }
+                            | InstData::Invoke { .. }
+                            | InstData::Return { .. }
+                    ) && f.num_results(i) == 0 =>
+                    {
+                        f.for_each_arg(i, |v| cur |= t(v));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        call_cap.sort_unstable_by_key(|x| x.0);
+        call_cap
+    }
+
     /// The rounds after the first one (made by the caller), and the result.
-    fn finish<const RESOLVED: bool>(mut self, f: &Function, rpo: &[Block]) -> (Vec<u32>, u32, Vec<bool>) {
+    fn finish<const RESOLVED: bool>(mut self, f: &Function, rpo: &[Block]) -> (Vec<u32>, u32, Vec<(Inst, u32)>, Vec<bool>, Vec<u32>) {
         for round in 0.. {
-            if round == 8 {
-                return (Vec::new(), u32::MAX, self.seen);
+            if round == 16 {
+                return (Vec::new(), u32::MAX, Vec::new(), self.seen, self.entry_cap);
             }
             if round > 0 {
                 self.again = false;
-                self.captured = 0;
                 self.seen.fill(false);
                 for &b in rpo {
                     self.block_start(b);
@@ -1143,17 +1277,385 @@ impl<'a> TaintWalk<'a> {
                     }
                 }
             }
-            // Only an uncaptured parameter's bit is queried. Taint grows
-            // monotonically, so later rounds cannot make one private again.
-            if self.captured == self.active {
-                return (Vec::new(), u32::MAX, self.seen);
-            }
             if !self.again {
                 break;
             }
         }
-        (self.taint, self.captured, self.seen)
+        let call_cap = if self.any_captured != 0 { self.collect_call_caps::<RESOLVED>(f, rpo) } else { Vec::new() };
+        (self.taint, self.any_captured, call_cap, self.seen, self.entry_cap)
     }
+}
+
+/// Disqualifies any `root[v] = r` whose `iadd`/`isub` offset operand is
+/// tainted by `r` (such as `p + (other - p_copy)` after `p` was captured or
+/// laundered), and propagates `ROOT_MIXED` through derived values and block
+/// params.
+fn sanitize_roots_with_taint<const RESOLVED: bool>(
+    f: &Function,
+    rpo: &[Block],
+    root: &mut Vec<u32>,
+    taint: &[u32],
+    root_bit: &[(u32, u32)],
+) {
+    if root.is_empty() || taint.is_empty() || root_bit.is_empty() {
+        return;
+    }
+    let bit_of = |r: u32| root_bit.iter().find(|x| x.0 == r).map_or(0, |x| x.1);
+    let mut mixed_any = false;
+    for &b in rpo {
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                    let v = f.first_result(i);
+                    let rv = root[v.index()];
+                    if rv < ROOT_MIXED {
+                        let bit = bit_of(rv);
+                        if bit != 0 {
+                            let (x, y) = (res::<RESOLVED>(f, x), res::<RESOLVED>(f, y));
+                            if (root[x.index()] == rv && taint[y.index()] & bit != 0)
+                                || (root[y.index()] == rv && taint[x.index()] & bit != 0)
+                            {
+                                root[v.index()] = ROOT_MIXED;
+                                mixed_any = true;
+                            }
+                        }
+                    }
+                }
+                InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
+                    let v = f.first_result(i);
+                    let rv = root[v.index()];
+                    if rv < ROOT_MIXED {
+                        let bit = bit_of(rv);
+                        if bit != 0 {
+                            let (x, y) = (res::<RESOLVED>(f, x), res::<RESOLVED>(f, y));
+                            if root[x.index()] == rv && taint[y.index()] & bit != 0 {
+                                root[v.index()] = ROOT_MIXED;
+                                mixed_any = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !mixed_any {
+        return;
+    }
+    let mut prop_converged = false;
+    for _ in 0..8 {
+        let mut changed = false;
+        for &b in rpo {
+            for &i in f.block_insts(b) {
+                let Some(r) = RootWalk::of::<RESOLVED>(f, root, f.inst(i)) else { continue };
+                let v = f.first_result(i);
+                if r == ROOT_MIXED && root[v.index()] != ROOT_MIXED {
+                    root[v.index()] = ROOT_MIXED;
+                    changed = true;
+                }
+            }
+            if let Some(t) = f.terminator(b) {
+                f.for_each_dest(t, |bc| {
+                    for (k, &a) in f.list(bc.args).iter().enumerate() {
+                        let pv = f.block_params(bc.block)[k];
+                        if root[res::<RESOLVED>(f, a).index()] == ROOT_MIXED && root[pv.index()] != ROOT_MIXED {
+                            root[pv.index()] = ROOT_MIXED;
+                            changed = true;
+                        }
+                    }
+                });
+            }
+        }
+        if !changed {
+            prop_converged = true;
+            break;
+        }
+    }
+    if !prop_converged {
+        root.clear();
+    }
+}
+
+/// Flow-sensitive capture analysis for captured local stack slots (up to 32).
+///
+/// A local stack slot is allocated fresh on function entry; before any
+/// capture of the slot on a path reaching an access or call, no pointer
+/// outside values derived from its `stack_addr` can point into it.
+fn compute_slot_flow<const RESOLVED: bool>(
+    f: &Function,
+    rpo: &[Block],
+    cx: Option<&crate::PassCtx>,
+    captured: &BitSet,
+    mut slot_taint: Vec<u32>,
+    mut entry_cap: Vec<u32>,
+    seen: &mut Vec<bool>,
+) -> (Vec<(StackSlot, u32)>, Vec<u32>, Vec<(u32, u32)>, Vec<(Inst, u32)>, Vec<(Inst, u32)>, Vec<u32>) {
+    let mut slot_cap_bit: Vec<(StackSlot, u32)> = Vec::new();
+    for s in captured.iter().take(32) {
+        let k = slot_cap_bit.len();
+        slot_cap_bit.push((StackSlot::new(s), 1u32 << k));
+    }
+    if slot_cap_bit.is_empty() || rpo.is_empty() {
+        slot_taint.clear();
+        return (Vec::new(), slot_taint, Vec::new(), Vec::new(), Vec::new(), entry_cap);
+    }
+    let bit_of = |s: StackSlot| -> u32 {
+        slot_cap_bit.binary_search_by_key(&s, |x| x.0).ok().map_or(0, |k| slot_cap_bit[k].1)
+    };
+    slot_taint.clear();
+    slot_taint.resize(f.values.len(), 0u32);
+    entry_cap.clear();
+    entry_cap.resize(f.blocks.len(), 0u32);
+    seen.clear();
+    seen.resize(f.blocks.len(), false);
+
+    let is_zero = |v: Value| iconst_of(f, v).is_some_and(|(_, k)| k == 0);
+
+    let mut converged = false;
+    for _ in 0..16 {
+        let mut again = false;
+        seen.fill(false);
+        for &b in rpo {
+            seen[b.index()] = true;
+            let mut cur = entry_cap[b.index()];
+            for &i in f.block_insts(b) {
+                let d = f.inst(i);
+                let t = |taint: &[u32], v: Value| taint[res::<RESOLVED>(f, v).index()];
+                match *d {
+                    InstData::StackAddr { slot, .. } => {
+                        let bit = bit_of(slot);
+                        if bit != 0 {
+                            slot_taint[f.first_result(i).index()] |= bit;
+                        }
+                    }
+                    InstData::Iconst { .. }
+                    | InstData::Fconst { .. }
+                    | InstData::Vconst { .. }
+                    | InstData::SymbolAddr { .. }
+                    | InstData::TlsAddr { .. }
+                    | InstData::VariadicStart
+                    | InstData::Fence { .. }
+                    | InstData::Trap { .. }
+                    | InstData::Fcmp { .. }
+                    | InstData::Return { .. } => {}
+                    InstData::Icmp { args: [x, y], .. } => {
+                        let (tx, ty) = (t(&slot_taint, x), t(&slot_taint, y));
+                        if tx != ty && !(tx == 0 && is_zero(res::<RESOLVED>(f, x))) && !(ty == 0 && is_zero(res::<RESOLVED>(f, y))) {
+                            cur |= tx | ty;
+                        }
+                    }
+                    InstData::Load { .. } | InstData::AtomicLoad { .. } | InstData::LandingPad => {
+                        if cur != 0 {
+                            slot_taint[f.first_result(i).index()] |= cur;
+                        }
+                    }
+                    InstData::Store { value, .. } | InstData::AtomicStore { value, .. } => {
+                        cur |= t(&slot_taint, value);
+                    }
+                    InstData::AtomicRmw { value, .. } => {
+                        cur |= t(&slot_taint, value);
+                        if cur != 0 {
+                            slot_taint[f.first_result(i).index()] |= cur;
+                        }
+                    }
+                    InstData::AtomicCas { expected, replacement, .. } => {
+                        cur |= t(&slot_taint, expected) | t(&slot_taint, replacement);
+                        if cur != 0 {
+                            slot_taint[f.first_result(i).index()] |= cur;
+                        }
+                    }
+                    InstData::MemOp { kind, args: [_, src, len] } => {
+                        cur |= t(&slot_taint, len);
+                        if kind == MemOpKind::Set {
+                            cur |= t(&slot_taint, src);
+                        }
+                    }
+                    InstData::Call { callee, args } => {
+                        let noreturn = cx.is_some_and(|c| crate::fnattr::ignores_noreturn_call(c.decls, callee));
+                        if !noreturn {
+                            let s = cx.and_then(|c| crate::fnattr::summary_of(c, callee));
+                            for (j, &a) in f.list(args).iter().enumerate() {
+                                if !s.is_some_and(|s| s.arg_nocapture(j)) {
+                                    cur |= t(&slot_taint, a);
+                                }
+                            }
+                            if cur != 0 {
+                                for r in f.inst_results(i) {
+                                    slot_taint[r.index()] |= cur;
+                                }
+                            }
+                        }
+                    }
+                    InstData::CallIndirect { sig, callee, args } => {
+                        let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
+                        cur |= t(&slot_taint, callee);
+                        for (j, &a) in f.list(args).iter().enumerate() {
+                            if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
+                                cur |= t(&slot_taint, a);
+                            }
+                        }
+                        if cur != 0 {
+                            for r in f.inst_results(i) {
+                                slot_taint[r.index()] |= cur;
+                            }
+                        }
+                    }
+                    InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
+                        if let InstData::Switch { arg, .. } = *d {
+                            cur |= t(&slot_taint, arg);
+                        }
+                        f.for_each_dest(i, |bc| {
+                            let bi = bc.block.index();
+                            if cur & !entry_cap[bi] != 0 {
+                                entry_cap[bi] |= cur;
+                                again |= seen[bi];
+                            }
+                            let ps = f.block_params(bc.block);
+                            for (k, &a) in f.list(bc.args).iter().enumerate() {
+                                let ta = slot_taint[res::<RESOLVED>(f, a).index()];
+                                let Some(&pv) = ps.get(k) else { continue };
+                                if ta & !slot_taint[pv.index()] != 0 {
+                                    slot_taint[pv.index()] |= ta;
+                                    again |= seen[bi];
+                                }
+                            }
+                        });
+                    }
+                    InstData::Unary { arg, .. } => {
+                        let ta = t(&slot_taint, arg);
+                        if ta != 0 {
+                            slot_taint[f.first_result(i).index()] |= ta;
+                        }
+                    }
+                    InstData::Binary { args: [a, b], .. } => {
+                        let ta = t(&slot_taint, a) | t(&slot_taint, b);
+                        if ta != 0 {
+                            slot_taint[f.first_result(i).index()] |= ta;
+                        }
+                    }
+                    InstData::Select { cond, args: [a, b] } => {
+                        let ta = t(&slot_taint, cond) | t(&slot_taint, a) | t(&slot_taint, b);
+                        if ta != 0 {
+                            slot_taint[f.first_result(i).index()] |= ta;
+                        }
+                    }
+                    _ => {
+                        if f.num_results(i) == 0 {
+                            f.for_each_arg(i, |v| cur |= t(&slot_taint, v));
+                        } else {
+                            let mut ta = 0;
+                            f.for_each_arg(i, |v| ta |= t(&slot_taint, v));
+                            if ta != 0 {
+                                for r in f.inst_results(i) {
+                                    slot_taint[r.index()] |= ta;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !again {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        slot_taint.clear();
+        return (Vec::new(), slot_taint, Vec::new(), Vec::new(), Vec::new(), entry_cap);
+    }
+    // Unreachable blocks default to all-captured so queries never under-approximate.
+    let mut slot_block_cap = vec![(u32::MAX, u32::MAX); f.blocks.len()];
+    let mut slot_mid_cap = Vec::new();
+    let mut slot_call_cap = Vec::new();
+    let mut block_mids: SmallVec<[(Inst, u32); 16]> = SmallVec::new();
+    let t = |v: Value| slot_taint[res::<RESOLVED>(f, v).index()];
+    for &b in rpo {
+        let ent = entry_cap[b.index()];
+        let mut cur = ent;
+        block_mids.clear();
+        for &i in f.block_insts(b) {
+            let d = f.inst(i);
+            match *d {
+                InstData::Load { .. } | InstData::AtomicLoad { .. } => {
+                    block_mids.push((i, cur));
+                }
+                InstData::Icmp { args: [x, y], .. } => {
+                    let (tx, ty) = (t(x), t(y));
+                    if tx != ty && !(tx == 0 && is_zero(res::<RESOLVED>(f, x))) && !(ty == 0 && is_zero(res::<RESOLVED>(f, y))) {
+                        cur |= tx | ty;
+                    }
+                }
+                InstData::Store { value, .. } | InstData::AtomicStore { value, .. } | InstData::AtomicRmw { value, .. } => {
+                    block_mids.push((i, cur));
+                    cur |= t(value);
+                }
+                InstData::AtomicCas { expected, replacement, .. } => {
+                    block_mids.push((i, cur));
+                    cur |= t(expected) | t(replacement);
+                }
+                InstData::MemOp { kind, args: [_, src, len] } => {
+                    block_mids.push((i, cur));
+                    cur |= t(len);
+                    if kind == MemOpKind::Set {
+                        cur |= t(src);
+                    }
+                }
+                InstData::Call { callee, args } => {
+                    slot_call_cap.push((i, cur));
+                    let noreturn = cx.is_some_and(|c| crate::fnattr::ignores_noreturn_call(c.decls, callee));
+                    if !noreturn {
+                        let s = cx.and_then(|c| crate::fnattr::summary_of(c, callee));
+                        for (j, &a) in f.list(args).iter().enumerate() {
+                            if !s.is_some_and(|s| s.arg_nocapture(j)) {
+                                cur |= t(a);
+                            }
+                        }
+                    }
+                }
+                InstData::CallIndirect { sig, callee, args } => {
+                    slot_call_cap.push((i, cur));
+                    let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
+                    cur |= t(callee);
+                    for (j, &a) in f.list(args).iter().enumerate() {
+                        if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
+                            cur |= t(a);
+                        }
+                    }
+                }
+                InstData::Switch { arg, .. } => cur |= t(arg),
+                ref d if !matches!(
+                    *d,
+                    InstData::Iconst { .. }
+                        | InstData::Fconst { .. }
+                        | InstData::Vconst { .. }
+                        | InstData::StackAddr { .. }
+                        | InstData::SymbolAddr { .. }
+                        | InstData::TlsAddr { .. }
+                        | InstData::VariadicStart
+                        | InstData::LandingPad
+                        | InstData::Fence { .. }
+                        | InstData::Trap { .. }
+                        | InstData::Fcmp { .. }
+                        | InstData::Jump { .. }
+                        | InstData::Brif { .. }
+                        | InstData::Invoke { .. }
+                        | InstData::Return { .. }
+                ) && f.num_results(i) == 0 =>
+                {
+                    f.for_each_arg(i, |v| cur |= t(v));
+                }
+                _ => {}
+            }
+        }
+        slot_block_cap[b.index()] = (ent, cur);
+        if ent != cur {
+            slot_mid_cap.extend_from_slice(&block_mids);
+        }
+    }
+    slot_mid_cap.sort_unstable_by_key(|x| x.0);
+    slot_call_cap.sort_unstable_by_key(|x| x.0);
+    (slot_cap_bit, slot_taint, slot_block_cap, slot_mid_cap, slot_call_cap, entry_cap)
 }
 
 struct SlotFacts {
@@ -1643,13 +2145,25 @@ pub struct AliasInfo {
     spans: Spans,
     /// `noalias` param root of each value (see [`RootWalk`]).
     root: Vec<u32>,
-    /// Per value, the `noalias` params it may be computed from, and the
-    /// params the function may keep (see [`TaintWalk`]); the bit of a
-    /// param is its position in `noalias_args`.
+    /// Per value, the `noalias` params it may be computed from (directly or
+    /// after a capture), and the params captured anywhere in the function
+    /// (see [`TaintWalk`]); the bit of a param is its position in `noalias_args`.
     taint: Vec<u32>,
     kept: u32,
+    /// When `kept != 0`: sorted `(call_inst, pre_call_capture_mask)` for every
+    /// reachable call instruction.
+    call_cap: Vec<(Inst, u32)>,
     /// Bit of each `noalias` param in `taint`, by param index.
     root_bit: Vec<(u32, u32)>,
+    /// Flow-sensitive capture tracking for captured stack slots (up to 32):
+    /// sorted `(slot, bit)`, per-value taint, per-block `(entry_cap, exit_cap)`,
+    /// sorted pre-inst masks in first-capture blocks, and sorted per-call
+    /// pre-capture masks.
+    slot_cap_bit: Vec<(StackSlot, u32)>,
+    slot_taint: Vec<u32>,
+    slot_block_cap: Vec<(u32, u32)>,
+    slot_mid_cap: Vec<(Inst, u32)>,
+    slot_call_cap: Vec<(Inst, u32)>,
     /// Results of allocation calls ([`crate::fnattr::Summary::ret_fresh`]),
     /// sorted, with their definition number and block.
     fresh: Vec<(Value, u32, Block)>,
@@ -1695,6 +2209,9 @@ impl AliasInfo {
                 }
                 if self.taint.capacity() > sc.taint.capacity() && self.taint.capacity() <= 65536 {
                     sc.taint = std::mem::take(&mut self.taint);
+                }
+                if self.slot_taint.capacity() > sc.slot_taint.capacity() && self.slot_taint.capacity() <= 65536 {
+                    sc.slot_taint = std::mem::take(&mut self.slot_taint);
                 }
                 if self.spans.capacity() > sc.spans.capacity() && self.spans.capacity() <= 4096 {
                     sc.spans = std::mem::take(&mut self.spans);
@@ -1874,7 +2391,13 @@ impl AliasInfo {
         let mut roots = RootWalk::new(f, std::mem::take(&mut scratch.root));
         let mut taint = if f.noalias_args.is_empty() {
             scratch.taint.clear();
-            Err((std::mem::take(&mut scratch.taint), u32::MAX, std::mem::take(&mut scratch.taint_seen)))
+            Err((
+                std::mem::take(&mut scratch.taint),
+                u32::MAX,
+                Vec::new(),
+                std::mem::take(&mut scratch.taint_seen),
+                std::mem::take(&mut scratch.taint_entry_cap),
+            ))
         } else {
             TaintWalk::new(
                 f,
@@ -1882,6 +2405,7 @@ impl AliasInfo {
                 cx,
                 std::mem::take(&mut scratch.taint),
                 std::mem::take(&mut scratch.taint_seen),
+                std::mem::take(&mut scratch.taint_entry_cap),
             )
         };
         let mut span = SpanWalk::new(
@@ -1962,11 +2486,8 @@ impl AliasInfo {
                             | InstData::SymbolAddr { .. }
                             | InstData::TlsAddr { .. }
                             | InstData::VariadicStart
-                            | InstData::LandingPad
                             | InstData::Fence { .. }
                             | InstData::Trap { .. }
-                            | InstData::Load { .. }
-                            | InstData::AtomicLoad { .. }
                             | InstData::Fcmp { .. }
                     ) {
                         if slot_walk {
@@ -1977,6 +2498,23 @@ impl AliasInfo {
                                     slots.seq[r.index()] = (n, b);
                                 }
                             }
+                        }
+                        continue;
+                    }
+                    if matches!(*d, InstData::Load { .. } | InstData::AtomicLoad { .. } | InstData::LandingPad) {
+                        if slot_walk {
+                            slots.n += 1;
+                            if !slots.seq.is_empty() {
+                                let n = slots.n;
+                                for r in f.inst_results(i) {
+                                    slots.seq[r.index()] = (n, b);
+                                }
+                            }
+                        }
+                        if let Ok(t) = &mut taint
+                            && t.cur_cap != 0
+                        {
+                            t.taint[f.first_result(i).index()] |= t.cur_cap;
                         }
                         continue;
                     }
@@ -1999,14 +2537,6 @@ impl AliasInfo {
                     }
                     if let Ok(t) = &mut taint {
                         t.inst::<RESOLVED>(f, i, d);
-                        // Every param is kept: so much for the taints (see
-                        // `TaintWalk::finish`), the rest of the walk is moot.
-                        if t.captured == t.active {
-                            let seen = std::mem::take(&mut t.seen);
-                            let mut tv = std::mem::take(&mut t.taint);
-                            tv.clear();
-                            taint = Err((tv, u32::MAX, seen));
-                        }
                     }
                     if matches!(*d, InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } | InstData::Select { .. }) {
                         span.inst(f, i, d);
@@ -2051,26 +2581,73 @@ impl AliasInfo {
         // (Definition numbers, only if they will be asked for: `seq` is
         // empty otherwise.)
         fresh.sort_unstable_by_key(|x| x.0);
-        let root = match roots {
+        let mut root = match roots {
             Ok(w) => w.finish::<RESOLVED>(f, rpo),
             Err(root) => root,
         };
-        let (taint, kept, taint_seen) = match taint {
+        let (taint, kept, call_cap, mut taint_seen, taint_entry_cap) = match taint {
             Ok(w) => w.finish::<RESOLVED>(f, rpo),
             Err(r) => r,
         };
-        let root_bit = if taint.is_empty() { Vec::new() } else { f.noalias_args.iter().take(32).enumerate().map(|(k, &i)| (i, 1u32 << k)).collect() };
+        let root_bit: Vec<(u32, u32)> =
+            if taint.is_empty() { Vec::new() } else { f.noalias_args.iter().take(32).enumerate().map(|(k, &i)| (i, 1u32 << k)).collect() };
+        sanitize_roots_with_taint::<RESOLVED>(f, rpo, &mut root, &taint, &root_bit);
+        let (slot_cap_bit, slot_taint, slot_block_cap, slot_mid_cap, slot_call_cap, slot_entry_cap) = if !captured.is_empty() {
+            compute_slot_flow::<RESOLVED>(
+                f,
+                rpo,
+                cx,
+                &captured,
+                std::mem::take(&mut scratch.slot_taint),
+                std::mem::take(&mut scratch.slot_entry_cap),
+                &mut taint_seen,
+            )
+        } else {
+            let mut st = std::mem::take(&mut scratch.slot_taint);
+            st.clear();
+            (Vec::new(), st, Vec::new(), Vec::new(), Vec::new(), std::mem::take(&mut scratch.slot_entry_cap))
+        };
         let lb = if lb || crate::options().alias_lb_eager { lower_bounds(f, rpo) } else { LowerBounds::default() };
         let SpanWalk { spans, edges: span_edges, joined_state, joined_val, joined_dirty, .. } = span;
         scratch.taint_seen = taint_seen;
+        scratch.taint_entry_cap = taint_entry_cap;
+        scratch.slot_entry_cap = slot_entry_cap;
         scratch.span_edges = span_edges;
         scratch.joined_state = joined_state;
         scratch.joined_val = joined_val;
         scratch.joined_dirty = joined_dirty;
-        if scratch.taint_seen.capacity() <= 1 << 16 && scratch.span_edges.capacity() <= 1 << 16 && scratch.joined_state.capacity() <= 1 << 16 && scratch.joined_dirty.capacity() <= 1 << 16 && scratch.joined_val.capacity() <= 1 << 14 {
+        if scratch.taint_seen.capacity() <= 1 << 16
+            && scratch.taint_entry_cap.capacity() <= 1 << 16
+            && scratch.slot_entry_cap.capacity() <= 1 << 16
+            && scratch.span_edges.capacity() <= 1 << 16
+            && scratch.joined_state.capacity() <= 1 << 16
+            && scratch.joined_dirty.capacity() <= 1 << 16
+            && scratch.joined_val.capacity() <= 1 << 14
+        {
             let _ = ALIAS_SCRATCH.try_with(|s| *s.borrow_mut() = scratch);
         }
-        AliasInfo { ptr_32: f.ptr_32, escaped, captured, slot_of, object, spans, root, taint, kept, root_bit, fresh, seq, entry: rpo.first().copied().unwrap_or(Block::INVALID), lb }
+        AliasInfo {
+            ptr_32: f.ptr_32,
+            escaped,
+            captured,
+            slot_of,
+            object,
+            spans,
+            root,
+            taint,
+            kept,
+            call_cap,
+            root_bit,
+            slot_cap_bit,
+            slot_taint,
+            slot_block_cap,
+            slot_mid_cap,
+            slot_call_cap,
+            fresh,
+            seq,
+            entry: rpo.first().copied().unwrap_or(Block::INVALID),
+            lb,
+        }
     }
 
     /// A base that only this function can access (non-escaping slot).
@@ -2160,7 +2737,11 @@ impl AliasInfo {
             (Slot(x), Slot(y)) => x == y && a.overlaps(b, self.ptr_32),
             (Slot(s), Val(v)) if self.slot_lb_apart(s, a, v, b) => false,
             (Val(v), Slot(s)) if self.slot_lb_apart(s, b, v, a) => false,
-            (Slot(s), Val(v)) | (Val(v), Slot(s)) => self.captured.contains(s.index()) && self.fresh_of(v).is_none() && self.private_root(v) == 0,
+            (Slot(s), Val(v)) | (Val(v), Slot(s)) => {
+                self.captured.contains(s.index())
+                    && self.fresh_of(v).is_none()
+                    && self.private_root(v) == 0
+            }
             (Slot(_), _) | (_, Slot(_)) => false,
             (Sym(x), Sym(y)) => x == y && a.overlaps(b, self.ptr_32),
             (Tls(x), Tls(y)) => x == y && a.overlaps(b, self.ptr_32),
@@ -2281,9 +2862,8 @@ impl AliasInfo {
         }
     }
 
-    /// The bit of the `noalias` param `v` is derived from by pointer
-    /// arithmetic, if the function keeps no copy of that param: only
-    /// values that carry the bit are based on it. 0 otherwise.
+    /// The bit of the `noalias` param `v` is cleanly derived from by pointer
+    /// arithmetic (with no offset tainted by that param). 0 otherwise.
     #[inline]
     fn private_root(&self, v: Value) -> u32 {
         if self.taint.is_empty() {
@@ -2294,17 +2874,79 @@ impl AliasInfo {
             return 0;
         }
         match self.root_bit.iter().find(|x| x.0 == r) {
-            Some(&(_, bit)) if self.kept & bit == 0 => bit,
-            _ => 0,
+            Some(&(_, bit)) => bit,
+            None => 0,
         }
     }
 
-    /// `x` is based on a `noalias` param the function keeps no copy of,
-    /// and `y` is not computed from that param.
+    /// `x` is cleanly based on a `noalias` param, and `y` is neither computed
+    /// from that param nor loaded/returned after a capture of it.
     #[inline]
     fn root_apart(&self, x: Value, y: Value) -> bool {
         let bit = self.private_root(x);
         bit != 0 && self.taint.get(y.index()).is_some_and(|&t| t & bit == 0)
+    }
+
+    /// Like [`Self::may_alias`], also using flow-sensitive pre-capture facts
+    /// for captured local stack slots at instruction `at` in block `b`.
+    #[inline]
+    pub fn may_alias_at(&self, b: Block, at: Inst, a: &Loc, c: &Loc) -> bool {
+        if !self.may_alias(a, c) {
+            return false;
+        }
+        if !self.slot_cap_bit.is_empty() {
+            match (a.base, c.base) {
+                (Base::Slot(s), Base::Val(v)) | (Base::Val(v), Base::Slot(s)) => {
+                    let bit = self.slot_cap_bit_of(s);
+                    if bit != 0
+                        && !self.slot_captured_before(b, at, bit)
+                        && self.slot_taint.get(v.index()).is_some_and(|&t| t & bit == 0)
+                    {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Whether captured stack slot `bit` may have been captured on some path
+    /// reaching instruction `at` in block `b`.
+    #[inline]
+    fn slot_captured_before(&self, b: Block, at: Inst, bit: u32) -> bool {
+        let Some(&(ent, ex)) = self.slot_block_cap.get(b.index()) else { return true };
+        if ent & bit != 0 {
+            return true;
+        }
+        if ex & bit == 0 {
+            return false;
+        }
+        self.slot_mid_cap.binary_search_by_key(&at, |x| x.0).ok().map_or(true, |k| self.slot_mid_cap[k].1 & bit != 0)
+    }
+
+    /// Bit of a captured stack slot in `slot_taint`, or 0 if not tracked.
+    #[inline]
+    fn slot_cap_bit_of(&self, s: StackSlot) -> u32 {
+        if self.slot_cap_bit.is_empty() {
+            return 0;
+        }
+        self.slot_cap_bit.binary_search_by_key(&s, |x| x.0).ok().map_or(0, |k| self.slot_cap_bit[k].1)
+    }
+
+    /// `noalias` params that may have been captured before `call`.
+    #[inline]
+    fn call_post_cap(&self, call: Inst) -> u32 {
+        if self.kept == 0 {
+            return 0;
+        }
+        self.call_cap.binary_search_by_key(&call, |x| x.0).ok().map_or(u32::MAX, |k| self.call_cap[k].1)
+    }
+
+    /// Captured stack slots that may have been captured before `call`.
+    #[inline]
+    fn slot_call_post_cap(&self, call: Inst) -> u32 {
+        self.slot_call_cap.binary_search_by_key(&call, |x| x.0).ok().map_or(u32::MAX, |k| self.slot_call_cap[k].1)
     }
 
     #[inline]
@@ -2352,18 +2994,41 @@ impl AliasInfo {
         }
     }
 
-    /// `v` is based on a `noalias` param the function keeps no copy of,
-    /// and `call` is given nothing computed from that param: the callee has
-    /// no pointer based on it, so (by `noalias`) it does not touch the
-    /// memory this function reaches through `v`.
+    /// `v` is cleanly based on a `noalias` param that has not been captured on
+    /// any path reaching `call`, and `call` is given nothing computed from
+    /// that param: the callee has no pointer based on it, so (by `noalias`) it
+    /// does not touch the memory this function reaches through `v`.
     fn call_blind_to(&self, f: &Function, call: Inst, v: Value) -> bool {
         let bit = self.private_root(v);
-        if bit == 0 {
+        if bit == 0 || self.call_post_cap(call) & bit != 0 {
             return false;
         }
         let mut blind = true;
         f.for_each_arg(call, |a| blind &= self.taint.get(f.resolve(a).index()).is_some_and(|&t| t & bit == 0));
         blind
+    }
+
+    /// Captured slot `s` has not been captured on any path reaching `call`,
+    /// and `call` receives no value tainted by `s` (or only at `readonly`
+    /// parameters when checking writes).
+    fn call_blind_to_slot(&self, f: &Function, cx: &crate::PassCtx, call: Inst, s: StackSlot, written: bool) -> bool {
+        let bit = self.slot_cap_bit_of(s);
+        if bit == 0 || self.slot_call_post_cap(call) & bit != 0 {
+            return false;
+        }
+        let tainted = |a: Value| self.slot_taint.get(f.resolve(a).index()).map_or(true, |&t| t & bit != 0);
+        match *f.inst(call) {
+            InstData::Call { callee, args } => {
+                let sum = crate::fnattr::summary_of(cx, callee);
+                !f.list(args).iter().enumerate().any(|(j, &a)| {
+                    tainted(a) && !(written && sum.is_some_and(|x| x.arg_readonly(j)))
+                })
+            }
+            InstData::CallIndirect { callee, args, .. } => {
+                !tainted(callee) && !f.list(args).iter().any(|&a| tainted(a))
+            }
+            _ => false,
+        }
     }
 
     /// Can the call instruction `call` write `l`, if it returns?
@@ -2372,6 +3037,7 @@ impl AliasInfo {
         match l.base {
             Base::Slot(s) if !self.escaped.contains(s.index()) => false,
             Base::Slot(s) if !self.captured.contains(s.index()) => self.passes_slot(f, cx, call, s, true),
+            Base::Slot(s) if self.call_blind_to_slot(f, cx, call, s, true) => false,
             Base::Val(v) if let Ok(Some(s)) = self.private_object(v) => self.passes_slot(f, cx, call, s, true),
             Base::Val(v) if self.call_blind_to(f, call, v) => false,
             _ => !no_write(),
@@ -2383,6 +3049,7 @@ impl AliasInfo {
         match l.base {
             Base::Slot(s) if !self.escaped.contains(s.index()) => false,
             Base::Slot(s) if !self.captured.contains(s.index()) => self.passes_slot(f, cx, call, s, false),
+            Base::Slot(s) if self.call_blind_to_slot(f, cx, call, s, false) => false,
             Base::Val(v) if let Ok(Some(s)) = self.private_object(v) => self.passes_slot(f, cx, call, s, false),
             Base::Val(v) => !self.call_blind_to(f, call, v),
             _ => true,
@@ -2879,5 +3546,324 @@ block3:
         let x = lb_facts(LIST_WALK);
         assert_eq!(x.licm.may_alias(&x.locs[0], &x.locs[2]), !expect);
         assert_eq!(x.plain.may_alias(&x.locs[0], &x.locs[2]), !expect);
+    }
+
+    #[test]
+    fn flow_sensitive_noalias_disambiguates_only_pre_capture_loads() {
+        // Positive: `self` is `noalias`, `ptr` is loaded from `self` before a
+        // later capturing call (or cold slow path). Writing through `ptr` does
+        // not alias `self`'s header fields.
+        let later_call = r#"
+decl @assign(i64) import
+func @f(i64, i64) -> i64 export {
+  noalias_args 0
+block0(self_p: i64, idx: i64):
+  ptr = load.i64 self_p+8
+  len = load.i64 self_p+16
+  k3 = iconst.i64 3
+  off = ishl idx, k3
+  elem = iadd ptr, off
+  z = iconst.i32 0
+  store z, elem+36
+  call @assign(self_p)
+  return len
+}
+"#;
+        let m = forge_ir::parse::parse_module(later_call).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let a = AliasInfo::compute(f);
+        let locs: Vec<Loc> = f
+            .layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                InstData::Store { value, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                _ => None,
+            })
+            .collect();
+        // load self_p+8 vs store elem+36, and load self_p+16 vs store elem+36
+        assert!(!a.may_alias(&locs[0], &locs[2]));
+        assert!(!a.may_alias(&locs[1], &locs[2]));
+
+        // Negative 1: without `noalias`, `ptr` loaded from `self_p` may alias `self_p`.
+        let no_noalias = later_call.replace("  noalias_args 0\n", "");
+        let m = forge_ir::parse::parse_module(&no_noalias).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let a = AliasInfo::compute(f);
+        let locs: Vec<Loc> = f
+            .layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                InstData::Store { value, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                _ => None,
+            })
+            .collect();
+        assert!(a.may_alias(&locs[0], &locs[2]));
+        assert!(a.may_alias(&locs[1], &locs[2]));
+
+        // Negative 2: capturing call BEFORE the load of `ptr` -> MayAlias.
+        let before_call = r#"
+decl @assign(i64) import
+func @f(i64, i64) -> i64 export {
+  noalias_args 0
+block0(self_p: i64, idx: i64):
+  call @assign(self_p)
+  ptr = load.i64 self_p+8
+  len = load.i64 self_p+16
+  z = iconst.i32 0
+  store z, ptr+36
+  return len
+}
+"#;
+        let m = forge_ir::parse::parse_module(before_call).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let a = AliasInfo::compute(f);
+        let locs: Vec<Loc> = f
+            .layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                InstData::Store { value, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                _ => None,
+            })
+            .collect();
+        assert!(a.may_alias(&locs[0], &locs[2]));
+        assert!(a.may_alias(&locs[1], &locs[2]));
+
+        // Negative 3: storing `self_p` to memory BEFORE loading `ptr` -> MayAlias.
+        for store_target in ["g", "self_p+8"] {
+            let stored_before = format!(
+                r#"
+func @f(i64, i64) -> i64 export {{
+  noalias_args 0
+block0(self_p: i64, g: i64):
+  store self_p, {store_target}
+  ptr = load.i64 {store_target}
+  z = iconst.i64 0
+  store z, ptr
+  r = load.i64 self_p+16
+  return r
+}}
+"#
+            );
+            let m = forge_ir::parse::parse_module(&stored_before).unwrap();
+            let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+            let a = AliasInfo::compute(f);
+            let locs: Vec<Loc> = f
+                .layout_insts()
+                .filter_map(|(_, i)| match *f.inst(i) {
+                    InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                    InstData::Store { value, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                    _ => None,
+                })
+                .collect();
+            // store z, ptr (locs[2]) vs load self_p+16 (locs[3])
+            assert!(a.may_alias(&locs[2], &locs[3]), "{store_target}");
+        }
+
+        // Negative 4: capturing call INSIDE a loop taints loads earlier in the
+        // same loop body via the back-edge.
+        let in_loop = r#"
+decl @assign(i64) import
+func @f(i64, i64) -> i64 export {
+  noalias_args 0
+block0(self_p: i64, n: i64):
+  jump block1(n)
+block1(i: i64):
+  ptr = load.i64 self_p+8
+  z = iconst.i64 0
+  store z, ptr
+  len = load.i64 self_p+16
+  call @assign(self_p)
+  one = iconst.i64 1
+  next = isub i, one
+  brif next, block1(next), block2
+block2:
+  return len
+}
+"#;
+        let m = forge_ir::parse::parse_module(in_loop).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let a = AliasInfo::compute(f);
+        let locs: Vec<Loc> = f
+            .layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                InstData::Store { value, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                _ => None,
+            })
+            .collect();
+        // store z, ptr (locs[1]) vs load self_p+16 (locs[2])
+        assert!(a.may_alias(&locs[1], &locs[2]));
+
+        // Negative 5: pointer laundering `p + (other - p_copy)` after capture
+        // disqualifies the derived pointer from `noalias` root disambiguation.
+        let launder = r#"
+func @f(i64, i64, i64) -> i64 export {
+  noalias_args 0
+block0(p: i64, g: i64, other: i64):
+  store p, g
+  p2 = load.i64 g
+  diff = isub other, p2
+  v = iadd p, diff
+  k = iconst.i64 99
+  store k, v
+  r = load.i64 other
+  return r
+}
+"#;
+        let m = forge_ir::parse::parse_module(launder).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let a = AliasInfo::compute(f);
+        let locs: Vec<Loc> = f
+            .layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                InstData::Store { value, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                _ => None,
+            })
+            .collect();
+        // store k, v (locs[2]) vs load other (locs[3])
+        assert!(a.may_alias(&locs[2], &locs[3]));
+
+        // Negative 6: `p` only reaches the capturing store through a loop
+        // back-edge block param (`x`), so `q = load g` in the loop body must
+        // still be tainted and MayAlias `p`.
+        let phi_loop_capture = r#"
+func @f(i64, i64, i64, i64) -> i64 export {
+  noalias_args 0
+block0(p: i64, other: i64, g: i64, n: i64):
+  jump block1(other, n)
+block1(x: i64, i: i64):
+  q = load.i64 g
+  k1 = iconst.i64 1
+  store k1, q
+  v = load.i64 p
+  store x, g
+  next = isub i, k1
+  brif next, block1(p, next), block2
+block2:
+  return v
+}
+"#;
+        let m = forge_ir::parse::parse_module(phi_loop_capture).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let a = AliasInfo::compute(f);
+        let locs: Vec<Loc> = f
+            .layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                InstData::Store { value, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                _ => None,
+            })
+            .collect();
+        // store k1, q (locs[1]) vs load p (locs[2])
+        assert!(a.may_alias(&locs[1], &locs[2]));
+    }
+
+    #[test]
+    fn flow_sensitive_noalias_call_blindness_respects_capture_order() {
+        let src = r#"
+decl @capture(i64) import
+decl @unrelated() import
+func @f(i64) -> i64 export {
+  noalias_args 0
+block0(p: i64):
+  x = load.i64 p
+  call @unrelated()
+  call @capture(p)
+  call @unrelated()
+  return x
+}
+"#;
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let a = AliasInfo::compute_cx(f, &cx);
+        let calls: Vec<Inst> = f.layout_insts().filter_map(|(_, i)| matches!(f.inst(i), InstData::Call { .. }).then_some(i)).collect();
+        let p_loc = loc(f, f.block_params(f.entry_block().unwrap())[0], 0, 8);
+        // Before @capture(p): @unrelated() cannot touch `p`.
+        assert!(!a.call_may_write(f, &cx, calls[0], &p_loc));
+        assert!(!a.call_may_read(f, &cx, calls[0], &p_loc));
+        // @capture(p) itself receives `p`.
+        assert!(a.call_may_write(f, &cx, calls[1], &p_loc));
+        // After @capture(p): @unrelated() may read/write `p` via saved state.
+        assert!(a.call_may_write(f, &cx, calls[2], &p_loc));
+        assert!(a.call_may_read(f, &cx, calls[2], &p_loc));
+    }
+
+    #[test]
+    fn flow_sensitive_slot_capture_disambiguates_pre_escape_loop() {
+        // Positive: `ss0` is passed to `@escape` only AFTER the loop.
+        let after_loop = r#"
+decl @escape(i64) import
+decl @other() import
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(q: i64, n: i64):
+  p = stack_addr ss0
+  store n, p
+  jump block1(n)
+block1(i: i64):
+  x = load.i64 p
+  store x, q
+  call @other()
+  one = iconst.i64 1
+  next = isub i, one
+  brif next, block1(next), block2
+block2:
+  call @escape(p)
+  return x
+}
+"#;
+        let m = forge_ir::parse::parse_module(after_loop).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let a = AliasInfo::compute_cx(f, &cx);
+        let b1 = f.layout[1];
+        let mut load_loc = None;
+        let mut store_info = None;
+        let mut call_inst = None;
+        for &i in f.block_insts(b1) {
+            match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => load_loc = Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                InstData::Store { value, addr, offset, .. } => {
+                    store_info = Some((i, loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))));
+                }
+                InstData::Call { .. } => call_inst = Some(i),
+                _ => {}
+            }
+        }
+        let load_loc = load_loc.unwrap();
+        let (store_i, store_loc) = store_info.unwrap();
+        assert!(!a.may_alias_at(b1, store_i, &load_loc, &store_loc));
+        assert!(!a.call_may_write(f, &cx, call_inst.unwrap(), &load_loc));
+
+        // Negative: `@escape(p)` INSIDE the loop -> MayAlias on next iteration.
+        let inside_loop = after_loop.replace("  call @escape(p)\n", "").replace("  call @other()\n", "  call @other()\n  call @escape(p)\n");
+        let m = forge_ir::parse::parse_module(&inside_loop).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let a = AliasInfo::compute_cx(f, &cx);
+        let b1 = f.layout[1];
+        let mut load_loc = None;
+        let mut store_info = None;
+        let mut other_call = None;
+        for &i in f.block_insts(b1) {
+            match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => load_loc = Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                InstData::Store { value, addr, offset, .. } => {
+                    store_info = Some((i, loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))));
+                }
+                InstData::Call { .. } if other_call.is_none() => other_call = Some(i),
+                _ => {}
+            }
+        }
+        let load_loc = load_loc.unwrap();
+        let (store_i, store_loc) = store_info.unwrap();
+        assert!(a.may_alias_at(b1, store_i, &load_loc, &store_loc));
+        assert!(a.call_may_write(f, &cx, other_call.unwrap(), &load_loc));
     }
 }

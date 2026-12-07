@@ -255,7 +255,7 @@ fn remove_store_backs(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
             match written {
                 Some(w) if budget >= intact.len() => {
                     budget -= intact.len();
-                    intact.retain(|_, l| !alias.may_alias(l, &w));
+                    intact.retain(|_, l| !alias.may_alias_at(b, i, l, &w));
                 }
                 _ => intact.clear(),
             }
@@ -443,7 +443,7 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                 }
                 InstData::Load { ty, addr, offset, .. } => {
                     let l = loc(f, addr, offset as i64, ty.bytes() as u64);
-                    killed.retain(|k| !alias.may_alias(k, &l));
+                    killed.retain(|k| !alias.may_alias_at(b, i, k, &l));
                     mark_read(f, &alias, &l, &mut read_after, nslots);
                 }
                 InstData::MemOp { kind, args: [dst, src, len] } => {
@@ -459,7 +459,7 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                     }
                     if kind != MemOpKind::Set {
                         let ls = loc(f, src, 0, size);
-                        killed.retain(|k| !alias.may_alias(k, &ls));
+                        killed.retain(|k| !alias.may_alias_at(b, i, k, &ls));
                         mark_read(f, &alias, &ls, &mut read_after, nslots);
                     }
                 }
@@ -468,12 +468,12 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                     mark_read(f, &alias, &l, &mut read_after, nslots);
                     // Even a non-escaping slot can be read atomically. A
                     // later overwrite cannot kill the value this load sees.
-                    killed.retain(|k| alias.is_local(k.base) && !alias.may_alias(k, &l));
+                    killed.retain(|k| alias.is_local(k.base) && !alias.may_alias_at(b, i, k, &l));
                 }
                 InstData::AtomicRmw { addr, ty, .. } | InstData::AtomicCas { addr, ty, .. } => {
                     let l = loc(f, addr, 0, ty.bytes() as u64);
                     mark_read(f, &alias, &l, &mut read_after, nslots);
-                    killed.retain(|k| alias.is_local(k.base) && !alias.may_alias(k, &l));
+                    killed.retain(|k| alias.is_local(k.base) && !alias.may_alias_at(b, i, k, &l));
                 }
                 InstData::Call { .. } | InstData::CallIndirect { .. } if cx.attrs.is_some() => {
                     // A store the call cannot read stays overwritten by the
