@@ -791,9 +791,9 @@ unless the profile says `"abort"`, and always unwinding for `test` and
 stay on LLVM.
 
 **When LLVM is used instead**, with a one-line reason: `--llvm`,
-a toolchain that is not nightly, an unsupported target, or a missing plugin
+an unsupported target, or a missing plugin
 (or one built for another rustc). When that is the installation's fault
-(the plugin is missing or another rustc's, or no nightly was found), the
+(the plugin is missing or another rustc's, or no compatible toolchain was found), the
 line is a `forge: warning:` that points to `forge doctor`, printed even with
 `--quiet`, and the frontend gets one thread (`-Zthreads=1`) unless
 `FORGE_THREADS` is set: a build nobody meant for LLVM does not burn the CPU
