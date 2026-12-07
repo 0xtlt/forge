@@ -432,3 +432,81 @@ int main() {
 "#;
     assert_eq!(common::run_cpp("unprotected_gap", ir, cpp), "cleanup caught 1\ncaught 2\ncleanup caught 3\n");
 }
+
+#[test]
+fn shrink_wrapped_frames_execute_and_unwind_cleanly() {
+    require_cc!();
+    // `@guarded` has a frameless early exit (`bloom == 0`), a shared void/value
+    // exit path, a loop header after an early exit, and a throwing slow path
+    // that saves callee-saved registers. Tests both fast-path execution and
+    // C++ exception unwinding through the deferred-prologue frame.
+    let ir = r#"
+decl @thrower(i64, i64) -> i64 import
+func @guarded(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, bloom: i64):
+  brif bloom, block_body, block_ret
+block_ret:
+  z = iconst.i64 0
+  return z
+block_body:
+  r1 = call @thrower(a, b)
+  r2 = call @thrower(r1, a)
+  s = iadd r2, b
+  return s
+}
+func @loop_guarded(i64, i64) -> i64 export {
+block0(n: i64, acc: i64):
+  z = iconst.i64 0
+  brif n, block_loop(z, acc), block_early
+block_early:
+  return acc
+block_loop(i: i64, sum: i64):
+  v = call @thrower(i, sum)
+  ns = iadd sum, v
+  one = iconst.i64 1
+  ni = iadd i, one
+  more = icmp ult ni, n
+  brif more, block_loop(ni, ns), block_exit
+block_exit:
+  return ns
+}
+"#;
+    let cpp = r#"
+#include <cstdio>
+#include <cstdint>
+#include <stdexcept>
+extern "C" int64_t guarded(int64_t, int64_t, int64_t);
+extern "C" int64_t loop_guarded(int64_t, int64_t);
+extern "C" int64_t thrower(int64_t a, int64_t b) {
+  if (a == 13) throw std::runtime_error("sw-boom");
+  return a + b + 1;
+}
+__attribute__((noinline)) static int64_t driver(int64_t a, int64_t b, int64_t bloom) {
+  volatile int64_t keep1 = a * 7 + 3;
+  volatile int64_t keep2 = b * 11 + 5;
+  try {
+    int64_t r = guarded(a, b, bloom);
+    return r + keep1 - (a * 7 + 3) + keep2 - (b * 11 + 5);
+  } catch (const std::exception &e) {
+    std::printf("caught %s %lld %lld\n", e.what(), (long long)keep1, (long long)keep2);
+    return -1;
+  }
+}
+int main() {
+  std::printf("%lld %lld\n", (long long)driver(13, 4, 0), (long long)driver(5, 4, 1));
+  driver(13, 4, 1);
+  std::printf("%lld %lld\n", (long long)loop_guarded(0, 77), (long long)loop_guarded(3, 10));
+  return 0;
+}
+"#;
+    // guarded(13, 4, 0) -> 0 (early exit, never calls thrower!)
+    // guarded(5, 4, 1) -> r1 = 5+4+1 = 10; r2 = 10+5+1 = 16; s = 16+4 = 20
+    // guarded(13, 4, 1) -> throws; keep1 = 94, keep2 = 49
+    // loop_guarded(0, 77) -> 77
+    // loop_guarded(3, 10):
+    //   i=0, sum=10 -> v=11, ns=21
+    //   i=1, sum=21 -> v=23, ns=44
+    //   i=2, sum=44 -> v=47, ns=91
+    let out = common::run_cpp("shrink_wrap_unwind", ir, cpp);
+    assert_eq!(out, "0 20\ncaught sw-boom 94 49\n77 91\n");
+}

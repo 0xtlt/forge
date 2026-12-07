@@ -36,6 +36,7 @@ use crate::regs::*;
 mod edge_csel;
 mod edge_hoist;
 mod sched;
+mod shrink_wrap;
 mod value_tables;
 
 const NONE: u32 = u32::MAX;
@@ -362,6 +363,9 @@ struct Emitter<'a> {
     /// IR block index of the block currently being emitted (NONE for cold
     /// blocks), attached to emitted branch fixups for [`align_loops`].
     cur_src_block: u32,
+    /// True while emitting shrink-wrapped pre-prologue blocks: `MInst::Ret`
+    /// emits a bare `ret` without restoring a frame or setting `epilogue_at`.
+    in_pre_prologue: bool,
 }
 
 /// `d` is the offset of an `ldp`/`stp` of `size`-byte registers.
@@ -545,6 +549,17 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         let d = decls.func(id);
         d.cold || d.noreturn
     });
+    ec.live_blocks.clear();
+    ec.live_blocks.extend(
+        lc.emit_seq.iter().map(|&li| li as usize).filter(|&li| li == 0 || ec.forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id),
+    );
+    place_edge_blocks(lc, &ec.forward, &ec.ra_out.edits, &ec.selects, &mut ec.live_blocks, fallthrough_repair());
+    let shrink = shrink_wrap::plan(lc, &frame, &ec.forward, &ec.ra_out.edits, &ec.remat_def, &ec.selects, &ec.live_blocks);
+    let total_labels = shrink.as_ref().map_or(lc.num_mblock_ids as usize, |p| p.total_labels);
+    if ec.forward.len() < total_labels {
+        let from = ec.forward.len() as u32;
+        ec.forward.extend(from..total_labels as u32);
+    }
     // 0: short branches; 2: every conditional branch long.
     let mut long = 0u8;
     // A function of 32 KB to 1 MB: the bit tests (by `Emitter::at`) out
@@ -569,13 +584,13 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         ec.win_epilogues.clear();
         ec.win_epilogue_words = 2 + frame.pairs.len() + usize::from(frame.locals > 0 || frame.realign > 0);
         ec.label_off.clear();
-        ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
+        ec.label_off.resize(total_labels, NONE);
         ec.loop_header_of.clear();
-        ec.loop_header_of.resize(lc.num_mblock_ids as usize, NONE);
+        ec.loop_header_of.resize(total_labels, NONE);
         let slot_off = std::mem::take(&mut ec.slot_off);
         let mut emit_bound = std::mem::take(&mut ec.emit_bound);
         emit_bound.clear();
-        emit_bound.resize(lc.num_mblock_ids as usize, NONE);
+        emit_bound.resize(total_labels, NONE);
         let mut emit_npreds = std::mem::take(&mut ec.emit_npreds);
         let mut emit_index_of = std::mem::take(&mut ec.emit_index_of);
         let mut emit_pads = std::mem::take(&mut ec.emit_pads);
@@ -636,6 +651,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             at: 0,
             blk_end: 0,
             cur_src_block: NONE,
+            in_pre_prologue: false,
         };
         let r = emit_body(
             &mut em,
@@ -651,6 +667,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             &mut emit_tg,
             &mut emit_prev_targets,
             &mut ec.in_const,
+            shrink.as_ref(),
         );
         let mut num_insts = em.num_insts;
         ec.emit_bound = em.bound;
@@ -778,6 +795,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             };
             align = align.max(value_align);
             let frame_code = compact_unwind(&frame);
+            let prologue_off = shrink.as_ref().map_or(0, |p| ec.label_off[p.prologue_label as usize]);
             let unwind = if frame.ms && frame.needs_frame {
                 ec.win_epilogues.sort_unstable();
                 UnwindInfo::WindowsArm64 {
@@ -786,6 +804,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
                     reset_sp: frame.locals > 0 || frame.realign > 0,
                     epilogues: ec.win_epilogues.as_slice().into(),
                 }
+            } else if prologue_off > 0 && frame.needs_frame {
+                UnwindInfo::CompactUnwindAt { encoding: frame_code, prologue_offset: prologue_off }
             } else {
                 UnwindInfo::CompactUnwind(frame_code)
             };
@@ -4406,22 +4426,227 @@ fn emit_body(
     tg: &mut Vec<u32>,
     prev_targets: &mut Vec<u32>,
     in_const: &mut Vec<IntConstants>,
+    shrink: Option<&shrink_wrap::ShrinkWrapPlan>,
 ) -> R<u32> {
-    em.prologue();
-    let min_off = em.code.len() as u32;
     let edits = &ra.edits;
-    let mut ek;
-    let nb = lc.mblocks.len();
-    // Emitted (non-forwarded) blocks in order.
-    live.clear();
-    let _ = nb;
-    live.extend(lc.emit_seq.iter().map(|&li| li as usize).filter(|&li| li == 0 || forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id));
     let selects = em.selects;
-    place_edge_blocks(lc, forward, edits, selects, live, fallthrough_repair());
+    if live.is_empty() && !lc.emit_seq.is_empty() {
+        // Direct unit-test callers pass an empty `live` buffer.
+        live.extend(lc.emit_seq.iter().map(|&li| li as usize).filter(|&li| li == 0 || forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id));
+        place_edge_blocks(lc, forward, edits, selects, live, fallthrough_repair());
+    }
+    let inst_locs = em.inst_locs;
+    let dbg = !inst_locs.is_empty();
+    let total_labels = label_off.len();
+
+    // Count multi-instruction integer constant sites so `int_const` only pays
+    // for a literal-pool entry when it saves bytes.
+    em.const_uses.clear();
+    {
+        let mut bump_const = |bits: u64, sz: Size| {
+            let bits = if sz == Size::W { bits & 0xffff_ffff } else { bits };
+            let cost = const_cost(bits, sz);
+            if cost == 2 || cost == 3 {
+                let is_w = sz == Size::W;
+                if let Some(e) = em.const_uses.iter_mut().find(|e| e.0 == bits && e.1 == is_w) {
+                    e.2 = e.2.saturating_add(1);
+                } else if em.const_uses.len() < 64 {
+                    em.const_uses.push((bits, is_w, 1));
+                }
+            }
+        };
+        if let Some(plan) = shrink {
+            for pb in &plan.pre_blocks {
+                for &(_, mi) in &pb.insts {
+                    if let MInst::LoadConst { sz, value, .. } = mi {
+                        bump_const(value, sz);
+                    }
+                }
+            }
+            for op in &plan.deferred {
+                if let shrink_wrap::DeferredOp::Inst(MInst::LoadConst { sz, value, .. }) = *op {
+                    bump_const(value, sz);
+                }
+            }
+            for &li in &plan.post_blocks {
+                let mb = &lc.mblocks[li];
+                for i in mb.start..mb.end {
+                    if let MInst::LoadConst { sz, value, .. } = lc.insts[i as usize] {
+                        bump_const(value, sz);
+                    }
+                }
+            }
+        } else {
+            for &li in live.iter() {
+                let mb = &lc.mblocks[li];
+                for i in mb.start..mb.end {
+                    if let MInst::LoadConst { sz, value, .. } = lc.insts[i as usize] {
+                        bump_const(value, sz);
+                    }
+                }
+            }
+        }
+        for e in edits {
+            if let Loc::Remat(v) = e.from
+                && let Some(&di) = em.remat_def.get(v as usize)
+                && di != NONE
+                && let MInst::LoadConst { sz, value, .. } = lc.insts[di as usize]
+            {
+                bump_const(value, sz);
+            }
+        }
+    }
+
+    // Emit shrink-wrapped pre-prologue blocks, then the deferred prologue and
+    // any sunk callee-save moves/spills/addresses.
+    let min_off: u32;
+    if let Some(plan) = shrink {
+        em.in_pre_prologue = true;
+        for (ppos, pb) in plan.pre_blocks.iter().enumerate() {
+            let mb = &lc.mblocks[pb.orig_li];
+            let block_start = em.code.len() as u32;
+            label_off[pb.emit_label as usize] = block_start;
+            em.bound[pb.emit_label as usize] = block_start;
+            em.cold = lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false);
+            em.cur_src_block = if em.cold || (mb.id as usize) >= lc.order.len() { NONE } else { lc.order[mb.id as usize].index() as u32 };
+            em.block_cold.push((block_start, u8::from(em.cold)));
+            if dbg || !lc.block_locs.is_empty() {
+                em.cur_row = 0;
+                let loc = match lc.block_locs.get(mb.id as usize) {
+                    Some(&loc) if loc != 0 => loc,
+                    _ => inst_locs.get(mb.start as usize..mb.end as usize).and_then(|l| l.iter().copied().find(|&l| l != 0)).unwrap_or(0),
+                };
+                if !em.code.is_empty() {
+                    em.row(loc);
+                }
+            }
+            em.copies = [NO_COPY; 64];
+            em.copies_active = 0;
+            em.copy_sources = 0;
+            em.last_cmp = None;
+            em.constants.known = 0;
+            em.far_base = None;
+            em.page_base = None;
+            em.blk_end = mb.end;
+            let next = plan.pre_blocks.get(ppos + 1).map_or(plan.prologue_label, |n| n.emit_label);
+            let mut pek = 0usize;
+            let mut psk = 0usize;
+            let mut idx = 0usize;
+            while idx < pb.insts.len() {
+                let (orig_i, mi) = pb.insts[idx];
+                em.at = orig_i;
+                if dbg {
+                    em.row(inst_locs[orig_i as usize]);
+                }
+                while pek < pb.edits.len() && pb.edits[pek].gap <= orig_i {
+                    let e = pb.edits[pek];
+                    em.last_cmp = None;
+                    let vec = e.class == RegClass::Vector;
+                    match (e.from, e.to) {
+                        (Loc::Reg(a), Loc::Reg(b)) if is_fpr(a) == is_fpr(b) => em.copy(b, a),
+                        (Loc::Remat(v), to) => em.remat(v, to)?,
+                        (_, Loc::Reg(b)) => {
+                            em.cp_def(b);
+                            em.emit_edit(e.from, e.to, vec)?;
+                        }
+                        _ => em.emit_edit(e.from, e.to, vec)?,
+                    }
+                    pek += 1;
+                }
+                while psk < pb.selects.len() && pb.selects[psk].gap <= orig_i {
+                    let s = pb.selects[psk];
+                    if let edge_csel::SelSrc::Temp(t, v) = s.src {
+                        em.remat(v, Loc::Reg(t))?;
+                        em.last_cmp = None;
+                    }
+                    let smi = s.inst();
+                    em.track_flags(&smi);
+                    em.emit_inst(&smi, next, &plan.pre_forward, &lc.jt_targets)?;
+                    em.cp_after(&smi);
+                    psk += 1;
+                }
+                // Fuse `cmp r, #0; b.eq/b.ne` into `cbz/cbnz` when adjacent.
+                if idx + 2 == pb.insts.len()
+                    && is_compare(&mi)
+                    && pb.edits.get(pek).is_none_or(|e| e.gap > pb.insts[idx + 1].0)
+                    && pb.selects.get(psk).is_none_or(|s| s.gap > pb.insts[idx + 1].0)
+                    && let Some(br) = em.zero_test(&mi, &pb.insts[idx + 1].1)
+                {
+                    em.emit_inst(&br, next, &plan.pre_forward, &lc.jt_targets)?;
+                    em.last_cmp = None;
+                    idx += 2;
+                    continue;
+                }
+                em.track_flags(&mi);
+                match mi {
+                    MInst::Mov { rd, rm: rn } | MInst::FMov { rd, rn } | MInst::VMov { rd, rn } => {
+                        em.copy(rd.to_preg(), rn.to_preg());
+                    }
+                    MInst::LoadConst { sz, rd, value } => em.int_const(hw(rd.to_preg()), value, sz),
+                    _ => {
+                        em.emit_inst(&mi, next, &plan.pre_forward, &lc.jt_targets)?;
+                        em.cp_after(&mi);
+                    }
+                }
+                idx += 1;
+            }
+            // Flush any trailing edits/selects whose gap was on a skipped tail inst.
+            while pek < pb.edits.len() {
+                let e = pb.edits[pek];
+                let vec = e.class == RegClass::Vector;
+                match (e.from, e.to) {
+                    (Loc::Reg(a), Loc::Reg(b)) if is_fpr(a) == is_fpr(b) => em.copy(b, a),
+                    (Loc::Remat(v), to) => em.remat(v, to)?,
+                    _ => em.emit_edit(e.from, e.to, vec)?,
+                }
+                pek += 1;
+            }
+        }
+        em.in_pre_prologue = false;
+        let pro_at = em.code.len() as u32;
+        label_off[plan.prologue_label as usize] = pro_at;
+        em.bound[plan.prologue_label as usize] = pro_at;
+        em.prologue();
+        em.copies = [NO_COPY; 64];
+        em.copies_active = 0;
+        em.copy_sources = 0;
+        em.last_cmp = None;
+        em.constants.known = 0;
+        em.far_base = None;
+        em.page_base = None;
+        for op in &plan.deferred {
+            match *op {
+                shrink_wrap::DeferredOp::Inst(mi) => match mi {
+                    MInst::Mov { rd, rm: rn } | MInst::FMov { rd, rn } | MInst::VMov { rd, rn } => {
+                        em.copy(rd.to_preg(), rn.to_preg());
+                    }
+                    MInst::LoadConst { sz, rd, value } => em.int_const(hw(rd.to_preg()), value, sz),
+                    _ => {
+                        em.emit_inst(&mi, NONE, forward, &lc.jt_targets)?;
+                    }
+                },
+                shrink_wrap::DeferredOp::Edit(e) => {
+                    let vec = e.class == RegClass::Vector;
+                    match (e.from, e.to) {
+                        (Loc::Reg(a), Loc::Reg(b)) if is_fpr(a) == is_fpr(b) => em.copy(b, a),
+                        (Loc::Remat(v), to) => em.remat(v, to)?,
+                        _ => em.emit_edit(e.from, e.to, vec)?,
+                    }
+                }
+            }
+        }
+        min_off = em.code.len() as u32;
+    } else {
+        em.prologue();
+        min_off = em.code.len() as u32;
+    }
+
+    let post_live: &[usize] = shrink.map_or(live.as_slice(), |p| p.post_blocks.as_slice());
+    let mut ek;
     // Branch predecessors of each block (after forwarding): a block entered
     // only from the block emitted before it starts with that block's flags.
     npreds.clear();
-    npreds.resize(lc.num_mblock_ids as usize, 0);
+    npreds.resize(total_labels, 0);
     let targets_of = |mb: &crate::lower::MBlock, out: &mut Vec<u32>| {
         out.clear();
         for i in mb.start..mb.end {
@@ -4450,7 +4675,7 @@ fn emit_body(
     };
     // Block id -> index in `mblocks`.
     index_of.clear();
-    index_of.resize(label_off.len(), NONE);
+    index_of.resize(total_labels, NONE);
     for (li, mb) in lc.mblocks.iter().enumerate() {
         if let Some(x) = index_of.get_mut(mb.id as usize) {
             *x = li as u32;
@@ -4467,10 +4692,10 @@ fn emit_body(
         (a == next || b == next).then(|| (a, b, index_of[t as usize]))
     };
     tg.clear();
-    for (pos, &li) in live.iter().enumerate() {
+    for (pos, &li) in post_live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         targets_of(mb, tg);
-        let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
+        let next = post_live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
         if let Some((a, b, _)) = copied_test(mb, next) {
             tg.extend([a, b]);
         }
@@ -4483,13 +4708,13 @@ fn emit_body(
     // epilogue has been emitted and when nothing falls through into it.
     em.hot_returns = 0;
     let mut seen_epilogue = false;
-    for (pos, &li) in live.iter().enumerate() {
+    for (pos, &li) in post_live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         if mb.end > mb.start && matches!(lc.insts[mb.end as usize - 1], MInst::Ret { .. }) {
             let k = edits.partition_point(|e| e.gap < mb.start);
             let alone = mb.end - mb.start == 1 && !(k < edits.len() && edits[k].gap <= mb.start);
-            let falls_in = pos > 0 && {
-                let prev = &lc.mblocks[live[pos - 1]];
+            let falls_in = (pos == 0 && shrink.is_some()) || (pos > 0 && {
+                let prev = &lc.mblocks[post_live[pos - 1]];
                 (prev.end > prev.start
                     && match lc.insts[prev.end as usize - 1] {
                         MInst::Jump { target } => forward[target as usize] == mb.id,
@@ -4503,7 +4728,7 @@ fn emit_body(
                         _ => false,
                     })
                     || copied_test(prev, mb.id).is_some()
-            };
+            });
             if !alone || !seen_epilogue || em.long_branches || falls_in {
                 seen_epilogue = true;
                 if !lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false) {
@@ -4515,7 +4740,7 @@ fn emit_body(
     // A landing pad can also have ordinary predecessors; an unwind edge
     // invalidates any register state inherited from the preceding block.
     pads.clear();
-    pads.resize(lc.num_mblock_ids as usize, false);
+    pads.resize(total_labels, false);
     for mb in &lc.mblocks {
         if mb.end > mb.start
             && let MInst::Invoke { pad, .. } = lc.insts[mb.end as usize - 1]
@@ -4523,51 +4748,13 @@ fn emit_body(
             pads[forward[pad as usize] as usize] = true;
         }
     }
-    // Count multi-instruction integer constant sites so `int_const` only pays
-    // for a literal-pool entry when it saves bytes.
-    em.const_uses.clear();
-    {
-        let mut bump_const = |bits: u64, sz: Size| {
-            let bits = if sz == Size::W { bits & 0xffff_ffff } else { bits };
-            let cost = const_cost(bits, sz);
-            if cost == 2 || cost == 3 {
-                let is_w = sz == Size::W;
-                if let Some(e) = em.const_uses.iter_mut().find(|e| e.0 == bits && e.1 == is_w) {
-                    e.2 = e.2.saturating_add(1);
-                } else if em.const_uses.len() < 64 {
-                    em.const_uses.push((bits, is_w, 1));
-                }
-            }
-        };
-        for &li in live.iter() {
-            let mb = &lc.mblocks[li];
-            for i in mb.start..mb.end {
-                if let MInst::LoadConst { sz, value, .. } = lc.insts[i as usize] {
-                    bump_const(value, sz);
-                }
-            }
-        }
-        for e in edits {
-            if let Loc::Remat(v) = e.from
-                && let Some(&di) = em.remat_def.get(v as usize)
-                && di != NONE
-                && let MInst::LoadConst { sz, value, .. } = lc.insts[di as usize]
-            {
-                bump_const(value, sz);
-            }
-        }
-    }
     // Forward DAG propagation of known 64-bit register constants across all
     // already-emitted predecessors (incorporating equality-edge facts).
-    let entry_id = live.first().map_or(NONE, |&li| lc.mblocks[li].id);
+    let entry_id = post_live.first().map_or(NONE, |&li| lc.mblocks[li].id);
     in_const.clear();
-    in_const.resize(lc.num_mblock_ids as usize, IntConstants::default());
-    let mut seen_preds = vec![0u32; lc.num_mblock_ids as usize];
+    in_const.resize(total_labels, IntConstants::default());
+    let mut seen_preds = vec![0u32; total_labels];
     prev_targets.clear();
-    // The source location of each instruction: none without debug info,
-    // and then nothing is looked up per instruction.
-    let inst_locs = em.inst_locs;
-    let dbg = !inst_locs.is_empty();
     let mut seen_loop = vec![false; lc.loop_parent.len()];
     let mut owner = Vec::new();
     if !seen_loop.is_empty() {
@@ -4581,7 +4768,7 @@ fn emit_body(
         }
     }
     let mut prev_fallthrough_ir_block = NONE;
-    for (pos, &li) in live.iter().enumerate() {
+    for (pos, &li) in post_live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         let inherits = pos > 0 && npreds[mb.id as usize] == 1 && prev_targets.contains(&mb.id) && !pads[mb.id as usize];
         if !inherits {
@@ -4667,7 +4854,7 @@ fn emit_body(
                 em.row(loc);
             }
         }
-        let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
+        let next = post_live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
         let all_preds_seen = mb.id != entry_id
             && !pads[mb.id as usize]
             && npreds[mb.id as usize] > 0
@@ -4995,6 +5182,7 @@ fn emit_body(
             }
         }
     }
+    em.in_pre_prologue = false;
     Ok(min_off)
 }
 
@@ -6983,17 +7171,21 @@ impl Emitter<'_> {
                 }
             }
             MInst::Ret { .. } => {
-                let at = self.shared_epilogue();
-                if at != NONE {
-                    self.branch(enc_b(0), at, FixKind::B26At);
+                if self.in_pre_prologue {
+                    self.put(RET);
                 } else {
-                    if self.epilogue_at == NONE {
-                        self.epilogue_at = self.pos();
+                    let at = self.shared_epilogue();
+                    if at != NONE {
+                        self.branch(enc_b(0), at, FixKind::B26At);
+                    } else {
+                        if self.epilogue_at == NONE {
+                            self.epilogue_at = self.pos();
+                        }
+                        if self.hot_epilogue_at == NONE && !self.cold {
+                            self.hot_epilogue_at = self.pos();
+                        }
+                        self.epilogue();
                     }
-                    if self.hot_epilogue_at == NONE && !self.cold {
-                        self.hot_epilogue_at = self.pos();
-                    }
-                    self.epilogue();
                 }
             }
             MInst::TailCall { target, .. } => {
@@ -7731,6 +7923,7 @@ mod post_alloc_tests {
             at: 0,
             blk_end: lc.insts.len() as u32,
             cur_src_block: NONE,
+            in_pre_prologue: false,
         };
         let r = f(&mut em);
         (r, code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
@@ -7768,6 +7961,7 @@ mod post_alloc_tests {
                 &mut tg,
                 &mut prev_targets,
                 &mut in_const,
+                None,
             )
             .unwrap();
             live

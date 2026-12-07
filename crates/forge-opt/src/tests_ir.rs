@@ -11590,6 +11590,173 @@ block2:
     assert_eq!(purposes, [forge_ir::ArgPurpose::StructReturn, forge_ir::ArgPurpose::Normal, forge_ir::ArgPurpose::Normal], "{sig:?}");
 }
 
+/// Trivial empty-input guards (`if len == 0 { return; }`, `if len < 2 { return false; }`,
+/// `post.clear(); if len == 0 { return post; }`) before a non-cold body must not
+/// banish the hot body into a distant `.slow` symbol; machine-level shrink-wrapping
+/// already keeps the early return frameless in place.
+#[test]
+fn fastpath_skips_trivial_empty_guards_with_non_cold_body() {
+    let void_guard = format!(
+        "{FASTPATH_WORK}func @void_guard(i64, i64) export {{
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  v2 = call @work(v1)
+  v3 = call @work(v2)
+  return
+block2:
+  return
+}}
+"
+    );
+    assert!(!fastpath(&void_guard, 8).1, "void early return guard must not split");
+
+    let const_guard = format!(
+        "{FASTPATH_WORK}func @const_guard(i64, i64) -> i8 export {{
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 2
+  v3 = icmp ult v0, v2
+  brif v3, block2, block1
+block1:
+  v4 = call @work(v1)
+  v5 = icmp ne v4, v0
+  return v5
+block2:
+  v6 = iconst.i8 0
+  return v6
+}}
+"
+    );
+    assert!(!fastpath(&const_guard, 8).1, "constant early return guard must not split");
+
+    let param_guard = format!(
+        "{FASTPATH_WORK}func @param_guard(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  v2 = call @work(v1)
+  v3 = iadd v2, v0
+  return v3
+block2:
+  return v1
+}}
+"
+    );
+    assert!(!fastpath(&param_guard, 8).1, "unmodified param early return guard must not split");
+
+    // `reverse_postorder_in`-like sret empty guard: clears `post.len` in entry,
+    // copies unchanged `post` fields to `sret` when empty, otherwise runs a loop.
+    let sret_loop_guard = format!(
+        "{FASTPATH_WORK}func @rpo_like(i64 sret, i64, i64) export {{
+block0(sret: i64, f_len: i64, post: i64):
+  z = iconst.i64 0
+  store z, post+16
+  brif f_len, block_loop(z), block_ret
+block_ret:
+  p = load.i64 post
+  c = load.i64 post+8
+  store p, sret
+  store c, sret+8
+  store z, sret+16
+  return
+block_loop(i: i64):
+  w = call @work(i)
+  store w, post
+  one = iconst.i64 1
+  ni = iadd i, one
+  cond = icmp ult ni, f_len
+  brif cond, block_loop(ni), block_done
+block_done:
+  p2 = load.i64 post
+  c2 = load.i64 post+8
+  store p2, sret
+  store c2, sret+8
+  store f_len, sret+16
+  return
+}}
+"
+    );
+    assert!(!fastpath(&sret_loop_guard, 8).1, "sret empty guard before loop body must not split");
+}
+
+/// Genuine fast-path/slow-path patterns still split: cold slow paths (like
+/// `Vec::push`'s `grow_one`), fast paths that mutate memory, and fast paths
+/// that load/compute a real result (like `HashMap::get`).
+#[test]
+fn fastpath_preserves_real_fastpaths_and_cold_slowpaths() {
+    // 1. Vec::push-like: fast path stores element & updates len; slow path is cold.
+    let vec_push = "decl @grow_one(i64) import cold\n\
+func @push(i64, i64) export {
+block0(v: i64, x: i64):
+  len = load.i64 v+16
+  cap = load.i64 v+8
+  full = icmp eq len, cap
+  brif full, block_grow, block_fast
+block_grow: cold
+  call @grow_one(v)
+  return
+block_fast:
+  ptr = load.i64 v
+  three = iconst.i64 3
+  off = ishl len, three
+  dst = iadd ptr, off
+  store x, dst
+  one = iconst.i64 1
+  nlen = iadd len, one
+  store nlen, v+16
+  return
+}
+";
+    assert!(fastpath(vec_push, 8).1, "Vec::push-like function must still split");
+
+    // 2. Non-cold slow path where fast path stores to non-sret memory.
+    let mutating_fast = format!(
+        "{FASTPATH_WORK}func @mut_fast(i64, i64) export {{
+block0(p: i64, x: i64):
+  brif x, block_fast, block_slow
+block_fast:
+  store x, p
+  return
+block_slow:
+  r = call @work(x)
+  store r, p
+  return
+}}
+"
+    );
+    assert!(fastpath(&mutating_fast, 8).1, "mutating fast path must still split");
+
+    // 3. Non-cold slow path where fast path loads and returns a value from memory.
+    let lookup_hit = format!(
+        "{FASTPATH_WORK}func @cache_hit(i64, i64) -> i64 export {{
+block0(p: i64, hit: i64):
+  brif hit, block_hit, block_miss
+block_hit:
+  val = load.i64 p
+  return val
+block_miss:
+  r = call @work(p)
+  return r
+}}
+"
+    );
+    assert!(fastpath(&lookup_hit, 8).1, "memory-loading fast path must still split");
+
+    // 4. Cold target with trivial early return still splits.
+    let cold_target = "decl @cold_err(i64) import cold\n\
+func @check_cold(i64) export {
+block0(v0: i64):
+  brif v0, block_err, block_ok
+block_ok:
+  return
+block_err: cold
+  call @cold_err(v0)
+  return
+}
+";
+    assert!(fastpath(cold_target, 8).1, "cold slow target must still split");
+}
+
 #[test]
 fn inline_byval_callee_modifies_only_its_copy() {
     let src = "
