@@ -132,6 +132,13 @@ pub struct RaFunc {
     /// constant: spilled pieces become [`Loc::Remat`] instead of a stack
     /// slot. Indexed by vreg; missing entries mean `false`.
     pub remat: Vec<bool>,
+    /// Vregs defined by a cheap, pure, flag-preserving 1-input op (e.g.
+    /// `AddImm(base, imm)` / `Lea(base, off)`), storing the base [`VReg`].
+    /// `VReg(u32::MAX)` or missing entries mean not a 1-input remat candidate.
+    /// When spilled, reloads where `base` is live in a register become
+    /// [`Loc::RematBase`] instead of stack reloads, and the spill store/slot
+    /// is omitted if every reload rematerializes.
+    pub remat_base: Vec<VReg>,
     /// Per-block coldness flags (e.g., panic/error/unlikely slow paths).
     /// Indexed by block; missing entries or an empty vec mean `false`.
     pub block_cold: Vec<bool>,
@@ -148,6 +155,7 @@ impl RaFunc {
         self.vreg_class.clear();
         self.clobbers.clear();
         self.remat.clear();
+        self.remat_base.clear();
         self.block_cold.clear();
     }
     pub fn new_vreg(&mut self, class: RegClass) -> VReg {
@@ -266,6 +274,13 @@ const FIXED_AFFINITY: u64 = 4;
 fn forward_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("FORGE_NO_RELOAD_FORWARD").is_none())
+}
+
+/// `FORGE_NO_EXT_REMAT=1` disables extended rematerialization (`AddImm`/`Lea`,
+/// `SymbolAddr`).
+pub fn ext_remat_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FORGE_NO_EXT_REMAT").is_none())
 }
 
 /// (register, slot, class of the value): the register holds the slot's
@@ -686,10 +701,11 @@ fn hoist_partial_reloads(
                     }
                 }
             }
-            for l in [e.from, e.to] {
-                if let Loc::Reg(r) = l {
-                    regs.insert(r);
-                }
+            if let Some(r) = e.from.read_reg() {
+                regs.insert(r);
+            }
+            if let Loc::Reg(r) = e.to {
+                regs.insert(r);
             }
             if let Loc::Stack(t) = e.to {
                 slots.push((t, e.class.slot_units()));
@@ -1830,6 +1846,9 @@ pub struct RegAllocator {
     last_reg: Vec<u8>,
     spill_slot: Vec<u32>,
     remat_flags: Vec<bool>,
+    remat_base: Vec<u32>,
+    remat_base_covers: Vec<bool>,
+    has_remat_base: bool,
     num_slots: u32,
     /// An unused 8-byte unit left by aligning a 16-byte slot (or NONE).
     slot_hole: u32,
@@ -2284,6 +2303,23 @@ impl RegAllocator {
         self.vector_scratch_slot = NONE;
         self.remat_flags.clear();
         self.remat_flags.extend_from_slice(&f.remat);
+        self.remat_base.clear();
+        self.has_remat_base = false;
+        if ext_remat_enabled() && !f.remat_base.is_empty() {
+            self.remat_base.resize(nv, NONE);
+            for (v, &base) in f.remat_base.iter().enumerate().take(nv) {
+                if base.0 != NONE
+                    && base.index() < nv
+                    && base.index() != v
+                    && f.vreg_class[v] == RegClass::Int
+                    && f.vreg_class[base.index()] == RegClass::Int
+                    && !self.is_remat(v as u32)
+                {
+                    self.remat_base[v] = base.0;
+                    self.has_remat_base = true;
+                }
+            }
+        }
 
         let def = |v: VReg, pos: u32, b: u32, dp: &mut Vec<u32>, db: &mut Vec<u32>| -> Result<(), String> {
             let vi = v.index();
@@ -2688,6 +2724,38 @@ impl RegAllocator {
                 });
             }
             self.livein_start[nv] = self.livein.len() as u32;
+        }
+
+        self.remat_base_covers.clear();
+        if self.has_remat_base {
+            self.remat_base_covers.resize(nv, false);
+            for v in 0..nv {
+                let base = self.remat_base[v];
+                if base == NONE {
+                    continue;
+                }
+                let vi = self.vreg_interval[v];
+                let bi = self.vreg_interval[base as usize];
+                if vi == NONE || bi == NONE {
+                    self.remat_base[v] = NONE;
+                    continue;
+                }
+                let bp = self.def_pos[base as usize];
+                if bp == NONE || self.intervals[vi as usize].covers(bp) {
+                    // Belt-and-suspenders SSA guard: never rematerialize `v`
+                    // if `v` is somehow live across `base`'s definition.
+                    self.remat_base[v] = NONE;
+                    continue;
+                }
+                let bit = &self.intervals[bi as usize];
+                let uses = &self.uses[self.use_start[v] as usize..self.use_start[v + 1] as usize];
+                let all_covered = !uses.is_empty()
+                    && uses.iter().all(|&u| {
+                        let p = u >> 1;
+                        bit.covers(p)
+                    });
+                self.remat_base_covers[v] = all_covered;
+            }
         }
 
         // Fixed (physical register) ranges.
@@ -3102,6 +3170,20 @@ impl RegAllocator {
     #[inline]
     fn is_remat(&self, vreg: u32) -> bool {
         self.remat_flags.get(vreg as usize).copied().unwrap_or(false)
+    }
+
+    /// True when `vreg` is a 1-input remat candidate whose base covers all of
+    /// its uses and currently sits in a register without having been spilled.
+    #[inline]
+    fn is_cheap_remat_base(&self, vreg: u32) -> bool {
+        if !self.has_remat_base {
+            return false;
+        }
+        let base = self.remat_base[vreg as usize];
+        base != NONE
+            && self.remat_base_covers[vreg as usize]
+            && self.spill_slot[base as usize] == NONE
+            && self.last_reg[base as usize] != NO_REG
     }
 
     /// Where a value sitting in its spill location lives.
@@ -3665,6 +3747,9 @@ impl RegAllocator {
             return 0;
         }
         let mw = self.vreg_max_weight[v as usize];
+        if mw <= w_cur && self.is_cheap_remat_base(v) {
+            return 0;
+        }
         if mw < w_cur {
             return 0;
         }
@@ -3793,7 +3878,7 @@ impl RegAllocator {
                     // Cold block: never evict a hot/loop interval when `cur`
                     // does not require a register at `start`.
                     true
-                } else if self.is_remat(vreg) && best_tier >= 1 {
+                } else if (self.is_remat(vreg) || (self.vreg_max_weight[vreg as usize] <= w_cur && self.is_cheap_remat_base(vreg))) && best_tier >= 1 {
                     // Rematerializing `cur` at `fu` avoids a stack spill.
                     true
                 } else if best_tier >= 2 {
@@ -5191,13 +5276,126 @@ impl RegAllocator {
         self.transfers = transfers;
     }
 
+    /// The physical register holding `vreg` at `pos`, if it is live in a
+    /// register there.
+    fn vreg_reg_at(&self, vreg: u32, pos: u32) -> Option<PReg> {
+        let id = if !self.has_splits {
+            let id = self.vreg_interval[vreg as usize];
+            if id == NONE {
+                return None;
+            }
+            id
+        } else {
+            let s = self.child_start[vreg as usize] as usize;
+            let e = self.child_start[vreg as usize + 1] as usize;
+            if s == e {
+                return None;
+            }
+            let k = self.child_starts[s..e].partition_point(|&st| st <= pos);
+            if k == 0 {
+                return None;
+            }
+            self.child_order[s + k - 1]
+        };
+        let it = &self.intervals[id as usize];
+        (it.reg != NO_REG && it.covers(pos)).then_some(PReg(it.reg))
+    }
+
+    /// If `vreg` is a 1-input remat candidate (`remat_base[vreg] = base`) and
+    /// `base` is guaranteed to sit in a single physical register right before
+    /// the parallel move at `(gap, phase)`, returns that register.
+    fn remat_base_reg_at(&self, f: &RaFunc, vreg: u32, gap: u32, phase: u8) -> Option<PReg> {
+        if !self.has_remat_base {
+            return None;
+        }
+        let base = *self.remat_base.get(vreg as usize)?;
+        if base == NONE {
+            return None;
+        }
+        match phase {
+            // Mid-block split reload before `gap`: runs right after inst `gap - 1`.
+            // Position `2 * gap - 1` is `gap - 1`'s Def/clobber slot, so a piece
+            // covering it was neither clobbered nor dead at `gap - 1`.
+            2 => {
+                if gap == 0 {
+                    return None;
+                }
+                self.vreg_reg_at(base, 2 * gap - 1)
+            }
+            // Edge move before terminator `gap`: runs after phases 0/1/2 at `gap`.
+            3 => self.vreg_reg_at(base, 2 * gap),
+            // Block-start reload at `s`: runs before block `s`'s first instruction.
+            // Every predecessor must arrive with `base` in the same register.
+            0 => {
+                let s = self.inst_block[gap as usize] as usize;
+                let sstart = self.block_start[s];
+                if sstart != 2 * gap || f.block_params(s).contains(&VReg(base)) {
+                    return None;
+                }
+                let (ps, pe) = (self.pred_start[s] as usize, self.pred_start[s + 1] as usize);
+                if ps == pe {
+                    return None;
+                }
+                // If `base` itself is reloaded at the start of `s` in Phase 0,
+                // its register does not yet hold `base` before Phase 0 runs.
+                if self.reloads_at_start(s as u32, |p| {
+                    self.vreg_reg_at(base, 2 * (f.blocks[p as usize].inst_end - 1)).is_none()
+                }) {
+                    return None;
+                }
+                let mut common: Option<PReg> = None;
+                for &p in &self.preds[ps..pe] {
+                    let pb = &f.blocks[p as usize];
+                    let r = if pb.succ_len == 1 {
+                        // Phase 3 of `p` already placed `base` into its `sstart` location.
+                        self.vreg_reg_at(base, sstart)?
+                    } else {
+                        // Edge moves run in this Phase 0; before it, `base` is at end of `p`.
+                        self.vreg_reg_at(base, 2 * (pb.inst_end - 1))?
+                    };
+                    if let Some(prev) = common {
+                        if prev != r {
+                            return None;
+                        }
+                    } else {
+                        common = Some(r);
+                    }
+                }
+                common
+            }
+            _ => None,
+        }
+    }
+
     fn build_raw_edits(&mut self, f: &RaFunc) -> Result<(), String> {
         let nv = f.vreg_class.len();
+        let mut slot_read = if self.has_remat_base && self.num_slots > 0 {
+            vec![false; self.num_slots as usize]
+        } else {
+            Vec::new()
+        };
         // Transfers between split pieces and across CFG edges.
         self.raw_edits.clear();
         for &Transfer { gap, phase, from, to } in &self.transfers {
             let dst = &self.intervals[to as usize];
-            let source = if from == NONE { self.spill_loc(dst.vreg) } else { self.loc_of(from) };
+            let source = if from == NONE {
+                if let Some(r_base) = self.remat_base_reg_at(f, dst.vreg, gap, phase) {
+                    Loc::RematBase(dst.vreg, Some(r_base))
+                } else {
+                    self.spill_loc(dst.vreg)
+                }
+            } else {
+                let src = &self.intervals[from as usize];
+                if src.reg == NO_REG && !self.is_remat(src.vreg) {
+                    if let Some(r_base) = self.remat_base_reg_at(f, src.vreg, gap, phase) {
+                        Loc::RematBase(src.vreg, Some(r_base))
+                    } else {
+                        self.loc_of(from)
+                    }
+                } else {
+                    self.loc_of(from)
+                }
+            };
             let dest = self.loc_of(to);
             if source == dest {
                 continue;
@@ -5213,58 +5411,95 @@ impl RegAllocator {
                     return Err(format!("block argument %{} and parameter %{} differ in class", src.vreg, dst.vreg));
                 }
             }
+            if !slot_read.is_empty()
+                && let Loc::Stack(s) = source
+            {
+                slot_read[s as usize] = true;
+            }
             self.raw_edits.push((gap, phase, source, dest, dst.class));
         }
 
         // Spill stores after definitions.
         if self.num_slots > 0 {
-            for v in 0..nv {
-                let slot = self.spill_slot[v];
-                if slot == NONE {
-                    continue;
-                }
-                let s = self.child_start[v] as usize;
-                if s == self.child_start[v + 1] as usize {
-                    continue;
-                }
-                let dp = self.def_pos[v];
-                // The piece covering the definition (not necessarily the first
-                // by position: blocks need not be laid out in dominance order).
-                let first = self.child_at(v as u32, dp);
-                let Loc::Reg(r) = self.loc_of(first) else { continue };
-                let db = self.def_block[v];
-                let class = f.vreg_class[v];
-                if dp == 2 * f.blocks[db as usize].inst_start
-                    && let Some(k) = f.block_params(db as usize).iter().position(|p| p.index() == v)
-                {
-                    // A parameter: when the argument of some edge shares the
-                    // slot (it is there already, e.g. around a loop), the other
-                    // edges store theirs instead of the block storing every time.
-                    let (ps, pe) = (self.pred_start[db as usize] as usize, self.pred_start[db as usize + 1] as usize);
-                    let arg_of = |p: u32| f.block_args(p as usize).get(k).copied();
-                    let all_args = self.preds[ps..pe].iter().all(|&p| f.blocks[p as usize].succ_len == 1 && arg_of(p).is_some());
-                    let shared = |a: VReg| self.spill_slot[a.index()] == slot;
-                    if all_args && self.preds[ps..pe].iter().any(|&p| shared(arg_of(p).unwrap())) {
-                        for pi in ps..pe {
-                            let p = self.preds[pi];
-                            let a = arg_of(p).unwrap();
-                            if shared(a) {
-                                continue;
+            // When 1-input remat eliminated all reloads of a spilled value,
+            // omit its spill store too (unless a shared-slot block parameter
+            // still reads the slot). Resolve shared-slot parameter edge stores
+            // first so any stack-to-stack read they introduce marks its source
+            // slot live before regular spill stores are filtered.
+            let mut param_edges_done = if !slot_read.is_empty() { vec![false; nv] } else { Vec::new() };
+            let mut deferred_stores: Vec<(u32, u8, Loc, Loc, RegClass)> = Vec::new();
+            loop {
+                let mut newly_read = false;
+                for v in 0..nv {
+                    let slot = self.spill_slot[v];
+                    if slot == NONE {
+                        continue;
+                    }
+                    if !slot_read.is_empty() && (!slot_read[slot as usize] || param_edges_done[v]) {
+                        continue;
+                    }
+                    let s = self.child_start[v] as usize;
+                    if s == self.child_start[v + 1] as usize {
+                        continue;
+                    }
+                    let dp = self.def_pos[v];
+                    let first = self.child_at(v as u32, dp);
+                    let Loc::Reg(r) = self.loc_of(first) else { continue };
+                    let db = self.def_block[v];
+                    let class = f.vreg_class[v];
+                    if !param_edges_done.is_empty() {
+                        param_edges_done[v] = true;
+                    }
+                    if dp == 2 * f.blocks[db as usize].inst_start
+                        && let Some(k) = f.block_params(db as usize).iter().position(|p| p.index() == v)
+                    {
+                        let (ps, pe) = (self.pred_start[db as usize] as usize, self.pred_start[db as usize + 1] as usize);
+                        let arg_of = |p: u32| f.block_args(p as usize).get(k).copied();
+                        let all_args = self.preds[ps..pe].iter().all(|&p| f.blocks[p as usize].succ_len == 1 && arg_of(p).is_some());
+                        let shared = |a: VReg| self.spill_slot[a.index()] == slot;
+                        if all_args && self.preds[ps..pe].iter().any(|&p| shared(arg_of(p).unwrap())) {
+                            for pi in ps..pe {
+                                let p = self.preds[pi];
+                                let a = arg_of(p).unwrap();
+                                if shared(a) {
+                                    continue;
+                                }
+                                let pb = &f.blocks[p as usize];
+                                let aid = self.child_at(a.0, 2 * (pb.inst_end - 1));
+                                let ait = &self.intervals[aid as usize];
+                                let from = if ait.reg == NO_REG && !self.is_remat(a.0) {
+                                    if let Some(r_base) = self.remat_base_reg_at(f, a.0, pb.inst_end - 1, 3) {
+                                        Loc::RematBase(a.0, Some(r_base))
+                                    } else {
+                                        self.loc_of(aid)
+                                    }
+                                } else {
+                                    self.loc_of(aid)
+                                };
+                                if from != Loc::Stack(slot) {
+                                    if !slot_read.is_empty()
+                                        && let Loc::Stack(src_slot) = from
+                                        && !slot_read[src_slot as usize]
+                                    {
+                                        slot_read[src_slot as usize] = true;
+                                        newly_read = true;
+                                    }
+                                    deferred_stores.push((pb.inst_end - 1, 3, from, Loc::Stack(slot), class));
+                                }
                             }
-                            let pb = &f.blocks[p as usize];
-                            let from = self.loc_of(self.child_at(a.0, 2 * (pb.inst_end - 1)));
-                            if from != Loc::Stack(slot) {
-                                self.raw_edits.push((pb.inst_end - 1, 3, from, Loc::Stack(slot), class));
-                            }
+                        } else {
+                            deferred_stores.push((f.blocks[db as usize].inst_start, 1, Loc::Reg(r), Loc::Stack(slot), class));
                         }
                     } else {
-                        self.raw_edits.push((f.blocks[db as usize].inst_start, 1, Loc::Reg(r), Loc::Stack(slot), class));
+                        let i = dp / 2;
+                        deferred_stores.push((i + 1, 2, Loc::Reg(r), Loc::Stack(slot), class));
                     }
-                } else {
-                    let i = dp / 2;
-                    self.raw_edits.push((i + 1, 2, Loc::Reg(r), Loc::Stack(slot), class));
+                }
+                if !newly_read {
+                    break;
                 }
             }
+            self.raw_edits.extend(deferred_stores);
         }
 
         if self.raw_edits.len() > 1 {
@@ -5470,7 +5705,7 @@ impl RegAllocator {
         for e in &out.edits {
             let kind = match (e.from, e.to) {
                 (Loc::Scratch, _) | (_, Loc::Scratch) => 5,
-                (Loc::Remat(_), _) => 4,
+                (Loc::Remat(_), _) | (Loc::RematBase(_, _), _) => 4,
                 (Loc::Reg(_), Loc::Reg(_)) => 0,
                 (Loc::Reg(_), Loc::Stack(_)) => 1,
                 (Loc::Stack(_), Loc::Reg(_)) => 2,

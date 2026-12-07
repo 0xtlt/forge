@@ -101,7 +101,7 @@ fn uses_defs(mi: MInst, infos: &[CallInfo]) -> (u64, u64) {
 }
 
 fn edit_uses_defs(e: &Edit) -> (u64, u64) {
-    let u = if let Loc::Reg(a) = e.from { bit(a) } else { 0 };
+    let u = e.from.read_reg().map_or(0, bit);
     let d = if let Loc::Reg(b) = e.to { bit(b) } else { 0 };
     (u, d)
 }

@@ -23,6 +23,7 @@ pub mod moves;
 pub mod reg;
 pub mod regalloc;
 pub mod stack_protect;
+pub mod stack_slots;
 pub mod tls;
 pub mod triple;
 

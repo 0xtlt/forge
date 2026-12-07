@@ -8,6 +8,7 @@ use super::*;
 #[derive(Clone, Debug)]
 enum TI {
     Const(VReg, u64),
+    AddImm(VReg, VReg, u64),
     Op(VReg, VReg, VReg, u8),
     /// dst (early def) = a op b
     OpEarly(VReg, VReg, VReg),
@@ -76,6 +77,10 @@ fn gen_prog(seed: u64, nregs: usize) -> Prog {
         let caller: PRegSet = (0..nregs - 2).fold(PRegSet::EMPTY, |s, r| s.with(PReg(r as u8)));
         match &t {
             TI::Const(d, _) => f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def)),
+            TI::AddImm(d, a, _) => {
+                f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def));
+                f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+            }
             TI::Op(d, a, b, k) => {
                 f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def));
                 f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
@@ -186,6 +191,12 @@ fn gen_prog(seed: u64, nregs: usize) -> Prog {
                     emit(&mut f, &mut insts, TI::OpEarly(d, a, b2));
                     avail.push(d);
                 }
+                6 => {
+                    let a = pick(&mut rng, &avail);
+                    let d = f.new_vreg(RegClass::Int);
+                    emit(&mut f, &mut insts, TI::AddImm(d, a, (rng.next() & 0xff) + 1));
+                    avail.push(d);
+                }
                 _ => {
                     let a = pick(&mut rng, &avail);
                     let b2 = pick(&mut rng, &avail);
@@ -237,6 +248,15 @@ fn gen_prog(seed: u64, nregs: usize) -> Prog {
             }
         }
     }
+    // AddImm instructions may be 1-input rematerialized when their base stays live.
+    if seed % 2 == 0 {
+        f.remat_base.resize(f.vreg_class.len(), VReg(NONE));
+        for t in &insts {
+            if let TI::AddImm(d, a, _) = t {
+                f.remat_base[d.index()] = *a;
+            }
+        }
+    }
     Prog { f, insts }
 }
 
@@ -258,6 +278,7 @@ fn shuffle(p: &Prog, seed: u64) -> Prog {
     f.vreg_class = p.f.vreg_class.clone();
     f.clobbers = p.f.clobbers.clone();
     f.remat = p.f.remat.clone();
+    f.remat_base = p.f.remat_base.clone();
     let mut insts = Vec::new();
     for &ob in &perm {
         let bl = p.f.blocks[ob];
@@ -297,6 +318,7 @@ fn run_ref(p: &Prog) -> Vec<u64> {
         for i in bl.inst_start..bl.inst_end {
             match p.insts[i as usize] {
                 TI::Const(d, c) => vals[d.index()] = c,
+                TI::AddImm(d, a, k) => vals[d.index()] = vals[a.index()].wrapping_add(k),
                 TI::Op(d, a, x, k) => vals[d.index()] = op(vals[a.index()], vals[x.index()], k),
                 TI::OpEarly(d, a, x) => vals[d.index()] = op(vals[a.index()], vals[x.index()], 3),
                 TI::Mov(d, a) => vals[d.index()] = vals[a.index()],
@@ -335,11 +357,20 @@ fn run_alloc(p: &Prog, o: &RaOutput, env: &RegEnv, seed: u64) -> Vec<u64> {
     let mut steps = 0;
     let consts: std::collections::HashMap<u32, u64> =
         p.insts.iter().filter_map(|t| if let TI::Const(d, c) = t { Some((d.0, *c)) } else { None }).collect();
+    let add_imms: std::collections::HashMap<u32, u64> =
+        p.insts.iter().filter_map(|t| if let TI::AddImm(d, _, k) = t { Some((d.0, *k)) } else { None }).collect();
     let load = |l: Loc, regs: &[u64; 128], stack: &Vec<u64>, scratch: u64| match l {
         Loc::Reg(r) => regs[r.index()],
         Loc::Stack(s) => stack[s as usize],
         Loc::Scratch => scratch,
         Loc::Remat(v) => consts[&v],
+        Loc::RematBase(v, base) => {
+            let bv = match base {
+                Some(r) => regs[r.index()],
+                None => scratch,
+            };
+            bv.wrapping_add(add_imms[&v])
+        }
     };
     loop {
         steps += 1;
@@ -356,7 +387,7 @@ fn run_alloc(p: &Prog, o: &RaOutput, env: &RegEnv, seed: u64) -> Vec<u64> {
                     Loc::Reg(r) => regs[r.index()] = v,
                     Loc::Stack(s) => stack[s as usize] = v,
                     Loc::Scratch => scratch = v,
-                    Loc::Remat(_) => panic!("move into a remat location"),
+                    Loc::Remat(_) | Loc::RematBase(_, _) => panic!("move into a remat location"),
                 }
                 ei += 1;
             }
@@ -364,6 +395,7 @@ fn run_alloc(p: &Prog, o: &RaOutput, env: &RegEnv, seed: u64) -> Vec<u64> {
             let al = |k: usize| o.allocs[ri.op_start as usize + k].index();
             match p.insts[i as usize] {
                 TI::Const(_, c) => regs[al(0)] = c,
+                TI::AddImm(_, _, k) => regs[al(0)] = regs[al(1)].wrapping_add(k),
                 TI::Op(_, _, _, k) => regs[al(0)] = op(regs[al(1)], regs[al(2)], k),
                 TI::OpEarly(..) => {
                     let (a, x) = (regs[al(1)], regs[al(2)]);
@@ -1327,6 +1359,7 @@ fn run_vec_alloc(p: &VProg, o: &RaOutput, nf: usize, seed: u64) -> Vec<u64> {
                         (scratch, 0)
                     }
                     Loc::Remat(v) => (consts[&v], 0),
+                    Loc::RematBase(_, _) => panic!("unexpected RematBase in vector test"),
                 };
                 match e.to {
                     Loc::Reg(r) => regs[r.index()] = if wide { v } else { (v.0, rng.next()) },
@@ -1340,7 +1373,7 @@ fn run_vec_alloc(p: &VProg, o: &RaOutput, nf: usize, seed: u64) -> Vec<u64> {
                         assert!(!wide, "128-bit value moved through the 64-bit scratch");
                         scratch = v.0
                     }
-                    Loc::Remat(_) => panic!("move into a remat location"),
+                    Loc::Remat(_) | Loc::RematBase(_, _) => panic!("move into a remat location"),
                 }
                 ei += 1;
             }
@@ -1980,6 +2013,10 @@ fn build(nv: usize, nregs: usize, blocks: Vec<TBlock>) -> Prog {
             let mut clob = NO_CLOBBER;
             match &t {
                 TI::Const(d, _) => f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def)),
+                TI::AddImm(d, a, _) => {
+                    f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def));
+                    f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+                }
                 TI::Op(d, a, x, _) => {
                     f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def));
                     f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
@@ -2157,4 +2194,101 @@ fn reloads_moved_to_several_predecessors_stay_in_gap_order() {
     // The passes after it find each block's moves by gap.
     sink_spill_stores(&f, &env(6), &mut o);
     assert_eq!(o.edits[2..], reloads);
+}
+
+#[test]
+fn remat_base_avoids_spill_slot_when_base_stays_live() {
+    // 4 registers (p0, p1 caller-saved; p2, p3 callee-saved).
+    // base (v0) and other (v1) take both callee-saved registers across Call;
+    // derived = base + 24 (v2) is spilled across Call and MUST rematerialize
+    // from base's callee-saved register with zero spill slots allocated!
+    let v = vregs(4);
+    let (base, other, derived, res) = (v[0], v[1], v[2], v[3]);
+    let mut p = build(
+        4,
+        4,
+        vec![blk(
+            &[],
+            vec![
+                (TI::Const(base, 1000), 0),
+                (TI::Const(other, 7), 0),
+                (TI::AddImm(derived, base, 24), 0),
+                (TI::Call, 0),
+                (TI::Out(other), 0),
+                (TI::Op(res, derived, base, 0), 0),
+                (TI::Out(res), 0),
+                (TI::Ret, 0),
+            ],
+            &[],
+            &[],
+        )],
+    );
+    p.f.remat_base = vec![VReg(NONE); 4];
+    p.f.remat_base[derived.index()] = base;
+    let o = alloc_checked(&p, &env(4));
+    assert_eq!(o.num_spill_slots, 0, "derived should remat without allocating a spill slot: {:?}", o.edits);
+    assert!(
+        o.edits.iter().any(|e| matches!(e.from, Loc::RematBase(v, Some(_)) if v == derived.0)),
+        "expected RematBase edit for derived: {:?}",
+        o.edits
+    );
+}
+
+#[test]
+fn remat_base_falls_back_when_base_is_spilled_or_dead() {
+    // 4 registers (p0, p1 caller-saved; p2, p3 callee-saved).
+    // base (v0) is DEAD after defining derived = base + 24 (v1), while k1, k2
+    // take both callee-saved regs across Call. Because base is NOT live at
+    // derived's reload after Call, derived MUST NOT rematerialize from a
+    // clobbered/reassigned register; it must spill and reload safely.
+    let v = vregs(5);
+    let (base, derived, k1, k2, res) = (v[0], v[1], v[2], v[3], v[4]);
+    let mut p = build(
+        5,
+        4,
+        vec![blk(
+            &[],
+            vec![
+                (TI::Const(base, 500), 0),
+                (TI::AddImm(derived, base, 24), 0),
+                (TI::Const(k1, 11), 0),
+                (TI::Const(k2, 22), 0),
+                (TI::Call, 0),
+                (TI::Out(k1), 0),
+                (TI::Out(k2), 0),
+                (TI::Op(res, derived, k1, 0), 0),
+                (TI::Out(res), 0),
+                (TI::Ret, 0),
+            ],
+            &[],
+            &[],
+        )],
+    );
+    p.f.remat_base = vec![VReg(NONE); 5];
+    p.f.remat_base[derived.index()] = base;
+    let o = alloc_checked(&p, &env(4));
+    assert!(
+        !o.edits.iter().any(|e| matches!(e.from, Loc::RematBase(v, _) if v == derived.0)),
+        "derived must not RematBase when base is dead across call: {:?}",
+        o.edits
+    );
+}
+
+#[test]
+fn random_programs_with_remat_base() {
+    // Differential fuzz test with 1-input RematBase enabled across loops, calls,
+    // block params, and shuffled block layouts under tight register pressure.
+    let mut remat_base_hits = 0usize;
+    for seed in 100..250 {
+        let nregs = 4 + (seed as usize % 3);
+        let p = gen_prog(seed * 2, nregs); // even seeds enable remat_base
+        let e = env(nregs);
+        let o = alloc_checked(&p, &e);
+        if o.edits.iter().any(|ed| matches!(ed.from, Loc::RematBase(_, _))) {
+            remat_base_hits += 1;
+        }
+        let sp = shuffle(&p, seed);
+        alloc_checked(&sp, &e);
+    }
+    assert!(remat_base_hits > 0, "fuzz test should actually exercise RematBase");
 }

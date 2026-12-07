@@ -99,6 +99,10 @@ fn remat_key(insts: &[MInst], remat_def: &[u32], v: u32) -> Option<MInst> {
         MInst::FConst { sz, bits, .. } => Some(MInst::FConst { sz, rd: zero, bits }),
         MInst::VConst { bits, .. } => Some(MInst::VConst { rd: zero, bits }),
         MInst::StackAddr { slot, off, .. } => Some(MInst::StackAddr { rd: zero, slot, off }),
+        MInst::Lea { sz, mem: AMode::Base { disp, .. }, .. } => Some(MInst::Lea { sz, rd: zero, mem: AMode::Base { base: zero, disp } }),
+        MInst::AluImm { op: op @ (AluOp::Add | AluOp::Sub), sz, flags: false, imm, .. } => {
+            Some(MInst::AluImm { op, sz, flags: false, rd: zero, rn: zero, imm })
+        }
         _ => None,
     }
 }
@@ -109,6 +113,9 @@ fn same_edit(a: &Edit, b: &Edit, insts: &[MInst], remat_def: &[u32]) -> bool {
     }
     match (a.from, b.from) {
         (Loc::Remat(x), Loc::Remat(y)) => x == y || remat_key(insts, remat_def, x).is_some_and(|k| remat_key(insts, remat_def, y) == Some(k)),
+        (Loc::RematBase(x, bx), Loc::RematBase(y, by)) => {
+            bx == by && (x == y || remat_key(insts, remat_def, x).is_some_and(|k| remat_key(insts, remat_def, y) == Some(k)))
+        }
         (x, y) => x == y,
     }
 }

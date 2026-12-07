@@ -288,7 +288,7 @@ fn align_up(v: u32, a: u32) -> u32 {
 }
 
 /// Runs register allocation on the lowered function and emits machine code.
-pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, darwin: bool) -> R<CompiledFunction> {
+pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, decls: &forge_ir::ModuleDecls, darwin: bool) -> R<CompiledFunction> {
     if dump_enabled() {
         eprintln!("== machine code of {} (before register allocation)", f.name);
         for mb in &lc.mblocks {
@@ -308,7 +308,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     ec.regalloc.run(&ec.ra, env, &mut ec.ra_out).map_err(CodegenError::RegAlloc)?;
     ec.ra_out.edits.retain(|e| e.from != e.to);
     apply_allocations(lc, &ec.ra_out);
-    let frame = layout_frame(lc, ec, f)?;
+    let frame = layout_frame(lc, ec, f, decls)?;
     if lc.win64 && frame.realign > 0 {
         return Err(CodegenError::Unsupported("over-aligned Win64 frame".into()));
     }
@@ -1889,12 +1889,54 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
     ra.remat.resize(nv, false);
     ec.remat_def.clear();
     ec.remat_def.resize(nv, NONE);
+    let ext_remat = forge_codegen::regalloc::ext_remat_enabled();
     for (i, mi) in lc.insts.iter().enumerate() {
-        if let MInst::MovImm { rd, .. } | MInst::FConst { rd, .. } | MInst::VConst { rd, .. } | MInst::StackAddr { rd, .. } = *mi
-            && let Some(v) = rd.as_vreg()
-        {
-            ra.remat[v.index()] = true;
-            ec.remat_def[v.index()] = i as u32;
+        match *mi {
+            MInst::MovImm { rd, .. }
+            | MInst::FConst { rd, .. }
+            | MInst::VConst { rd, .. }
+            | MInst::StackAddr { rd, .. } => {
+                if let Some(v) = rd.as_vreg() {
+                    ra.remat[v.index()] = true;
+                    ec.remat_def[v.index()] = i as u32;
+                }
+            }
+            MInst::Lea { sz: Sz::Q | Sz::L, rd, mem: AMode::Base { base, .. } } if ext_remat => {
+                if let (Some(v), Some(base_v)) = (rd.as_vreg(), base.as_vreg())
+                    && v != base_v
+                {
+                    if ra.remat_base.is_empty() {
+                        ra.remat_base.resize(nv, forge_codegen::VReg(NONE));
+                    }
+                    ra.remat_base[v.index()] = base_v;
+                    ec.remat_def[v.index()] = i as u32;
+                }
+            }
+            MInst::AluImm { op: AluOp::Add, sz: Sz::Q | Sz::L, flags: false, rd, rn, .. } if ext_remat => {
+                if let (Some(v), Some(base_v)) = (rd.as_vreg(), rn.as_vreg())
+                    && v != base_v
+                {
+                    if ra.remat_base.is_empty() {
+                        ra.remat_base.resize(nv, forge_codegen::VReg(NONE));
+                    }
+                    ra.remat_base[v.index()] = base_v;
+                    ec.remat_def[v.index()] = i as u32;
+                }
+            }
+            MInst::AluImm { op: AluOp::Sub, sz: Sz::Q | Sz::L, flags: false, rd, rn, imm }
+                if ext_remat && imm.checked_neg().is_some() =>
+            {
+                if let (Some(v), Some(base_v)) = (rd.as_vreg(), rn.as_vreg())
+                    && v != base_v
+                {
+                    if ra.remat_base.is_empty() {
+                        ra.remat_base.resize(nv, forge_codegen::VReg(NONE));
+                    }
+                    ra.remat_base[v.index()] = base_v;
+                    ec.remat_def[v.index()] = i as u32;
+                }
+            }
+            _ => {}
         }
     }
     ec.id_to_index.clear();
@@ -1987,7 +2029,7 @@ fn slot_of(mi: &MInst) -> Option<u32> {
 /// `[rsp + disp8]` within 128 bytes above rsp, and 7 or 8 bytes elsewhere:
 /// the spill groups and slots accessed most go into those two windows (the
 /// one below rbp first), the others between them in their order.
-fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
+fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir::ModuleDecls) -> R<Frame> {
     let win64 = crate::abi::uses_win64(&f.sig, lc.win64);
     // An explicit SysV call may overwrite registers that a Windows caller
     // expects back, even when this function allocated no value to them.
@@ -2045,9 +2087,10 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
             *c += 1;
         }
     }
-    // Items: (accesses, size, align, spill group start or slot).
+    // Items: (accesses, size, align, spill group start or slot / slot group).
     enum It {
         Spill(usize, usize),
+        SlotGroup(usize),
         Slot(usize),
     }
     let mut items: Vec<(u32, u32, u32, It)> = Vec::new();
@@ -2064,7 +2107,23 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
     }
     // The stack-protector canary is placed above everything else (below).
     let canary = lc.canary_slot.map(|c| c as usize);
-    for (i, &(size, align)) in slots.iter().enumerate() {
+    let nir = f.slots.len();
+    let ir_size: Vec<u32> = slots[..nir].iter().map(|s| s.0).collect();
+    let ir_align: Vec<u32> = slots[..nir].iter().map(|s| s.1.max(1)).collect();
+    let coloring = forge_codegen::stack_slots::color_stack_slots(f, decls, lc.canary_slot, &ir_size, &ir_align);
+    let canary_group = canary.filter(|&c| c < nir).map(|c| coloring.group_of[c] as usize);
+    let mut gcount = vec![0u32; coloring.groups.len()];
+    for i in 0..nir {
+        if Some(i) != canary {
+            gcount[coloring.group_of[i] as usize] = gcount[coloring.group_of[i] as usize].saturating_add(scount[i]);
+        }
+    }
+    for (g, &(size, align)) in coloring.groups.iter().enumerate() {
+        if Some(g) != canary_group {
+            items.push((gcount[g], size, align.max(1), It::SlotGroup(g)));
+        }
+    }
+    for (i, &(size, align)) in slots.iter().enumerate().skip(nir) {
         if Some(i) != canary {
             items.push((scount[i], size, align.max(1), It::Slot(i)));
         }
@@ -2131,6 +2190,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
         return Err(too_big());
     }
     let mut off = outgoing;
+    let mut group_off = vec![0u32; coloring.groups.len()];
     for i in seq {
         let (_, size, align, ref it) = items[i];
         off = align_up(off, align);
@@ -2140,9 +2200,15 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
                     spill_off[s] = off + 8 * k as u32;
                 }
             }
+            It::SlotGroup(g) => group_off[g] = off,
             It::Slot(sl) => ec.slot_off[sl] = off,
         }
         off += size;
+    }
+    for i in 0..nir {
+        if Some(i) != canary {
+            ec.slot_off[i] = group_off[coloring.group_of[i] as usize];
+        }
     }
     if let Some(c) = canary {
         // Highest slot, right below the callee-saved pushes, the saved rbp
@@ -3027,6 +3093,9 @@ impl Emitter<'_> {
         if let Loc::Remat(v) = from {
             return self.remat(v, to, scratch);
         }
+        if let Loc::RematBase(v, base) = from {
+            return self.remat_base(v, base, to, scratch);
+        }
         match (reg_of(from), reg_of(to)) {
             (Some(a), Some(b)) => {
                 match (is_xmm(a), is_xmm(b)) {
@@ -3177,6 +3246,55 @@ impl Emitter<'_> {
                 }
             }
             _ => return err("bad rematerialization"),
+        }
+        Ok(())
+    }
+
+    /// Recomputes a 1-input rematerializable vreg (`Lea` / `AddImm` / `SubImm`)
+    /// from its live base register (`Some(r)` or `None` = scratch `r11`) into
+    /// `to`, always via `LEA` so condition flags (`RFLAGS`) are never clobbered.
+    fn remat_base(&mut self, v: u32, base: Option<PReg>, to: Loc, scratch: PReg) -> R<()> {
+        let di = self.remat_def[v as usize];
+        if di == NONE {
+            return err("remat_base of an unknown definition");
+        }
+        let (sz, disp) = match self.insts[di as usize] {
+            MInst::Lea { sz: sz @ (Sz::Q | Sz::L), mem: AMode::Base { disp, .. }, .. } => (sz, disp),
+            MInst::AluImm { op: AluOp::Add, sz: sz @ (Sz::Q | Sz::L), flags: false, imm, .. } => (sz, imm),
+            MInst::AluImm { op: AluOp::Sub, sz: sz @ (Sz::Q | Sz::L), flags: false, imm, .. } => {
+                let Some(neg) = imm.checked_neg() else {
+                    return err("bad remat_base sub immediate");
+                };
+                (sz, neg)
+            }
+            _ => return err("bad remat_base definition"),
+        };
+        let src_hw = base.map_or(R11H, hw);
+        let to = if to == Loc::Scratch {
+            self.scratch_busy = true;
+            Loc::Reg(scratch)
+        } else {
+            to
+        };
+        match to {
+            Loc::Reg(p) if !is_xmm(p) => {
+                self.lea(sz, hw(p), Mem::base(src_hw, disp));
+            }
+            Loc::Stack(s) => {
+                let save = self.scratch_busy || base.is_none();
+                if save {
+                    self.push(R11H);
+                    self.rsp_bias += 8;
+                }
+                self.lea(sz, R11H, Mem::base(src_hw, disp));
+                let d = self.spill(s);
+                self.store64(R11H, d);
+                if save {
+                    self.rsp_bias -= 8;
+                    self.pop(R11H);
+                }
+            }
+            _ => return err("bad remat_base destination"),
         }
         Ok(())
     }
@@ -5238,5 +5356,122 @@ mod tests {
         resolve(&mut ec).unwrap();
         // Remaining: `jne +1 (L_end); nop; ret` => 4 bytes total.
         assert_eq!(ec.code, vec![0x75, 0x01, 0x90, 0xC3]);
+    }
+
+    #[test]
+    fn add_imm_and_stack_addr_remat_emit_lea_preserving_flags() {
+        use forge_codegen::PRegSet;
+        // Tiny register env: 2 caller-saved (RDI, RSI) and 2 callee-saved (RBX, R12).
+        // `base` and `other` fill both callee-saved regs across the call;
+        // `sa` (StackAddr) and `derived` (AluImm Add +24) spill and rematerialize
+        // with 0 spill slots, using LEA (0x8D) rather than ADD so RFLAGS is preserved.
+        let env = RegEnv {
+            allocatable: [vec![RDI, RSI, RBX, R12], vec![xmm(0)]],
+            callee_saved: PRegSet::EMPTY.with(RBX).with(R12),
+            partially_saved: PRegSet::EMPTY,
+        };
+        let mut lc = LowerCtx::default();
+        let mk_vreg = |lc: &mut LowerCtx| {
+            let v = forge_codegen::VReg(lc.vreg_class.len() as u32);
+            lc.vreg_class.push(RegClass::Int);
+            Reg::vreg(v)
+        };
+        let base = mk_vreg(&mut lc);
+        let other = mk_vreg(&mut lc);
+        let sa = mk_vreg(&mut lc);
+        let derived = mk_vreg(&mut lc);
+        let sum1 = mk_vreg(&mut lc);
+        let sum2 = mk_vreg(&mut lc);
+        let call_clob = PRegSet::EMPTY.with(RDI).with(RSI);
+        let ci = lc.call_infos.len() as u32;
+        lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY, defs: PRegSet::EMPTY, clobbers: call_clob, vararg_xmm: None, nounwind: true });
+        let ret_ci = lc.call_infos.len() as u32;
+        lc.call_infos.push(CallInfo {
+            uses: PRegSet::EMPTY.with(RDI),
+            defs: PRegSet::EMPTY,
+            clobbers: PRegSet::EMPTY,
+            vararg_xmm: None,
+            nounwind: true,
+        });
+        lc.insts = vec![
+            MInst::Mov { rd: base, rm: Reg::preg(RDI) },
+            MInst::Mov { rd: other, rm: Reg::preg(RSI) },
+            MInst::StackAddr { rd: sa, slot: 0, off: 8 },
+            MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: derived, rn: base, imm: 24 },
+            MInst::Call { target: RelocTarget::Func(forge_ir::FuncId(0)), info: ci },
+            // Compare sets RFLAGS before using `derived`; rematerialization of
+            // `derived` must emit LEA (0x8D), never ADD, to keep RFLAGS intact.
+            MInst::CmpImm { sz: Sz::Q, rn: other, imm: 0 },
+            MInst::Cmov { sz: Sz::Q, cc: Cc::Ne, rd: sum1, rn: derived, rm: base },
+            MInst::Alu { op: AluOp::Add, sz: Sz::Q, flags: false, rd: sum2, rn: sum1, rm: sa },
+            MInst::Mov { rd: Reg::preg(RDI), rm: sum2 },
+            MInst::Ret { info: ret_ci },
+        ];
+        lc.mblocks.push(crate::lower::MBlock {
+            id: 0,
+            cold: false,
+            sunk: false,
+            ir_block: NONE,
+            shared_tail: false,
+            start: 0,
+            end: lc.insts.len() as u32,
+            params: (0, 0),
+            args: (0, 0),
+        });
+        lc.num_mblock_ids = 1;
+        lc.emit_seq = vec![0];
+        lc.has_calls = true;
+        let mut f = Function::new("remat_x86", forge_ir::Signature::new(&[forge_ir::Type::I64, forge_ir::Type::I64], &[forge_ir::Type::I64]));
+        f.create_stack_slot(32, 8);
+        let decls = forge_ir::ModuleDecls::default();
+        let mut ec = EmitCtx::default();
+        let compiled = finish(&mut lc, &mut ec, &env, &f, &decls, false).unwrap();
+        assert_eq!(ec.ra_out.num_spill_slots, 0, "expected 0 spill slots, edits={:?}", ec.ra_out.edits);
+        assert!(
+            ec.ra_out.edits.iter().any(|e| matches!(e.from, Loc::Remat(_))),
+            "expected StackAddr Loc::Remat edit: {:?}",
+            ec.ra_out.edits
+        );
+        assert!(
+            ec.ra_out.edits.iter().any(|e| matches!(e.from, Loc::RematBase(_, Some(_)))),
+            "expected AddImm Loc::RematBase edit: {:?}",
+            ec.ra_out.edits
+        );
+        // Verify the emitted code contains LEA (0x8D) with disp8=24 (0x18) for the
+        // rematerialized AddImm (either [rbx+24] -> 8d ?? 18 or [r12+24] -> 8d ?? 24 18).
+        let has_lea_24 = compiled.code.windows(3).any(|w| w[0] == 0x8d && w[2] == 24)
+            || compiled.code.windows(4).any(|w| w[0] == 0x8d && w[2] == 0x24 && w[3] == 24);
+        assert!(has_lea_24, "expected LEA with +24 displacement in {:02x?}", compiled.code);
+        // Verify no `add r64, 24` (0x83 /0 0x18) was emitted after the call/cmp.
+        let has_add_imm_24 = compiled.code.windows(3).any(|w| w[0] == 0x83 && (w[1] & 0xf8) == 0xc0 && w[2] == 24);
+        assert!(!has_add_imm_24, "must use LEA, not ADD, to preserve RFLAGS: {:02x?}", compiled.code);
+    }
+
+    #[test]
+    fn disjoint_local_slots_shrink_x86_64_frame() {
+        let mut f = Function::new("slot_color_x86", forge_ir::Signature::new(&[], &[forge_ir::Type::I64]));
+        let s0 = f.create_stack_slot(64, 8);
+        let s1 = f.create_stack_slot(64, 8);
+        let mut ssa = forge_ir::builder::SsaState::default();
+        let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let p0 = b.stack_addr(s0, 0);
+        let c1 = b.iconst(forge_ir::Type::I64, 1);
+        b.store(forge_ir::MemFlags::trusted(), c1, p0, 0);
+        let v0 = b.load(forge_ir::Type::I64, forge_ir::MemFlags::trusted(), p0, 0);
+        let p1 = b.stack_addr(s1, 0);
+        let c2 = b.iconst(forge_ir::Type::I64, 2);
+        b.store(forge_ir::MemFlags::trusted(), c2, p1, 0);
+        let v1 = b.load(forge_ir::Type::I64, forge_ir::MemFlags::trusted(), p1, 0);
+        let sum = b.iadd(v0, v1);
+        b.ret(&[sum]);
+
+        let lc = LowerCtx::default();
+        let mut ec = EmitCtx::default();
+        let decls = forge_ir::ModuleDecls::default();
+        let fr = layout_frame(&lc, &mut ec, &f, &decls).unwrap();
+        assert_eq!(ec.slot_off[0], ec.slot_off[1]);
+        assert_eq!(fr.locals, 64);
     }
 }
