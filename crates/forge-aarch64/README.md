@@ -235,7 +235,9 @@ whose baseline lacks them (`-Ctarget-feature` is not plumbed through).
   operand forms, no `ld1`/`st1` lane loads/stores, no `tbl2`.
 * A 128-bit parallel-move cycle costs a `str q`/`ldr q` pair through the
   stack (no free-register or `eor`-swap cycle breaking).
-* Spill slots beyond ~32 KiB of spill area (error), no spill-slot sharing.
+* Stack frames above 4 GiB are rejected. Same-width spill slots that do not
+  interfere share frame space; coloring is capped at 1,024 in-use cells and
+  a bounded liveness matrix, with only unused slots removed on fallback.
 * No `ldp/stp` merging of 4-byte or narrower accesses, no `adrp+ldr`
   folding of global loads.
 * Very large functions with huge liveness (hundreds of values live across
