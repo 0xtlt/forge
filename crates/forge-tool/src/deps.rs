@@ -361,9 +361,15 @@ fn workspace_path(base: &Path, path: &Path) -> PathBuf {
     joined
 }
 
-/// The workspace root manifest above (or at) `manifest`, if any.
+/// The workspace root manifest selected by `package.workspace`, or found above `manifest`.
 fn workspace_root(manifest: &Path) -> Option<PathBuf> {
     let start = manifest.parent()?;
+    let explicit = read_doc(manifest)
+        .ok()
+        .and_then(|(_, doc)| doc.get("package")?.get("workspace")?.as_str().map(str::to_string));
+    if let Some(path) = explicit {
+        return Some(workspace_path(start, Path::new(&path)).join("Cargo.toml"));
+    }
     start.ancestors().map(|d| d.join("Cargo.toml")).find(|m| m.is_file() && read_doc(m).is_ok_and(|(_, d)| d.get("workspace").is_some()))
 }
 
@@ -1663,6 +1669,49 @@ fx-lib-in-build = "1"
         assert_eq!(t.len(), src.len());
         assert_eq!(t.lines().count(), src.lines().count());
         assert_eq!(names(&t), set(&["doc_a", "test_c", "test_e"]));
+    }
+
+    #[test]
+    fn finds_an_explicit_workspace_outside_the_package_ancestors() {
+        let dir = crate::private_tmp::PrivateDir::new("explicit-workspace-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "ws/Cargo.toml",
+            r#"[workspace]
+members = ["../member"]
+
+[workspace.dependencies]
+serde = "1"
+
+[workspace.metadata.forge.unused]
+ignored = ["serde"]
+"#,
+        );
+        write(
+            "member/Cargo.toml",
+            r#"[package]
+name = "member"
+version = "0.1.0"
+workspace = "../ws"
+
+[dependencies]
+serde = { workspace = true }
+"#,
+        );
+        write("member/src/lib.rs", "pub fn f() {}\n");
+        let manifest = root.join("member/Cargo.toml").canonicalize().unwrap();
+        let (ws, packages) = targets(Some(&manifest), false).unwrap();
+        let ws = ws.unwrap();
+        assert_eq!(ws.manifest, root.join("ws/Cargo.toml").canonicalize().unwrap());
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].deps[0].req.as_deref(), Some("1"));
+        assert!(packages[0].ignored.contains("serde"));
+        assert!(find_unused(&packages[0]).is_empty());
     }
 
     #[test]

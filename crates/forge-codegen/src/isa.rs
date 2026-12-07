@@ -201,6 +201,10 @@ pub enum UnwindInfo {
     None,
     /// Mach-O compact unwind encoding (`__LD,__compact_unwind`).
     CompactUnwind(u32),
+    /// Compact unwind encoding for a shrink-wrapped function whose prologue
+    /// starts at `prologue_offset` bytes from function entry (all instructions
+    /// in `[0, prologue_offset)` execute with no frame).
+    CompactUnwindAt { encoding: u32, prologue_offset: u32 },
     /// Win64 UNWIND_INFO followed in the object by optional handler data.
     WindowsX64 { record: Vec<u8>, code_len: u32 },
     /// Windows ARM64 frame encoding and byte offsets of return/tail-call
@@ -213,6 +217,18 @@ pub enum UnwindInfo {
         uses_indirect_table: bool,
         uses_simd: bool,
     },
+}
+
+impl UnwindInfo {
+    /// Returns `(encoding, prologue_offset)` for compact-unwind records.
+    #[inline]
+    pub fn compact_unwind(&self) -> Option<(u32, u32)> {
+        match *self {
+            UnwindInfo::CompactUnwind(enc) => Some((enc, 0)),
+            UnwindInfo::CompactUnwindAt { encoding, prologue_offset } => Some((encoding, prologue_offset)),
+            _ => None,
+        }
+    }
 }
 
 /// A literal shared by all loads of its low bits, at their widest width.
@@ -270,6 +286,10 @@ pub struct CompiledFunction {
     /// Line-table rows: `(code offset, packed source location)` by
     /// increasing offset; empty without debug info.
     pub lines: Vec<(u32, u64)>,
+    /// Place this function in the cold text section (`__TEXT,__text_cold` on Mach-O,
+    /// `.text.unlikely` on ELF, `.text$cold` on COFF).
+    #[serde(default)]
+    pub cold: bool,
 }
 
 /// A call instruction with an unwind edge: byte offsets in the function's code.

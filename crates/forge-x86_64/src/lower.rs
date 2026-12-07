@@ -48,6 +48,18 @@ pub struct MBlock {
     pub args: (u32, u32),
 }
 
+/// Machine code, relocations, and optional scratch-register staging slots of an `MInst::Asm`.
+pub struct AsmBlob {
+    pub code: Vec<u8>,
+    /// The code starts at a multiple of this (0 or 1: anywhere).
+    pub align: u32,
+    pub relocs: Vec<forge_codegen::Reloc>,
+    pub r11_in: Option<(u32, Type)>,
+    pub r11_out: Option<(u32, Type)>,
+    pub xmm15_in: Option<(u32, Type)>,
+    pub xmm15_out: Option<(u32, Type)>,
+}
+
 /// Reusable lowering state and output.
 #[derive(Default)]
 pub struct LowerCtx {
@@ -93,14 +105,20 @@ pub struct LowerCtx {
     /// or a preferred emission order.
     pub(crate) loop_of: Vec<u32>,
     pub(crate) loop_parent: Vec<u32>,
+    /// Per-loop PGO execution count of the loop header (`empty` without PGO).
+    pub(crate) loop_pgo: Vec<u64>,
+    /// Function PGO entry count (`None` without PGO).
+    pub(crate) pgo_entry_count: Option<u64>,
+    /// Per-IR-block PGO execution counts (`empty` without PGO).
+    pub(crate) pgo_block_counts: Vec<u64>,
     /// Whether the function supplied a preferred emission order (`emit_order`).
     pub(crate) has_emit_order: bool,
     pub params_pool: Vec<VReg>,
     pub args_pool: Vec<VReg>,
     pub jt_targets: Vec<u32>,
     pub call_infos: Vec<CallInfo>,
-    /// Code and code-relative relocations of each `MInst::Asm`.
-    pub asm: Vec<(Vec<u8>, Vec<forge_codegen::Reloc>)>,
+    /// Code, relocations, and optional scratch-register slots of each `MInst::Asm`.
+    pub asm: Vec<AsmBlob>,
     /// Registers inline assembly reads or writes: callee-saved ones among them are saved.
     pub asm_regs: PRegSet,
     /// Source location of each call (parallel to `call_infos`; empty
@@ -309,6 +327,12 @@ impl<'a> Lower<'a> {
         c.emit_seq.clear();
         c.loop_of.clear();
         c.loop_parent.clear();
+        c.loop_pgo.clear();
+        c.pgo_entry_count = f.pgo_entry_count;
+        c.pgo_block_counts.clear();
+        if !f.pgo_block_counts.is_empty() {
+            c.pgo_block_counts.extend_from_slice(&f.pgo_block_counts);
+        }
         c.has_emit_order = !f.emit_order.is_empty();
         c.order_block.clear();
         c.insts.clear();
@@ -456,6 +480,9 @@ impl<'a> Lower<'a> {
             let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
             self.c.loop_of.extend(li.block_loop.iter().map(|l| l.unwrap_or(NONE)));
             self.c.loop_parent.extend(li.loops.iter().map(|l| l.parent.unwrap_or(NONE)));
+            if !f.pgo_block_counts.is_empty() {
+                self.c.loop_pgo.extend(li.loops.iter().map(|l| f.pgo_block_counts.get(l.header.index()).copied().unwrap_or(0)));
+            }
             self.plan_constant_hoisting(&dt, &li);
         } else if self.c.has_emit_order {
             self.c.loop_of.resize(f.blocks.len(), NONE);

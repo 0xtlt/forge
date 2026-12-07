@@ -467,6 +467,9 @@ fn parse_opts_with(toolchain: Option<&str>, args: &[String]) -> Result<Opts, Str
             }
         };
         let key = a.split_once('=').map_or(a.as_str(), |(k, _)| k);
+        if a.contains("=") && matches!(key, "--release" | "-r" | "--crates" | "--sections" | "--json") {
+            return Err(format!("{key} does not take a value"));
+        }
         match key {
             "--release" | "-r" => o.release = true,
             "--bin" => o.bin = Some(value("--bin")?),

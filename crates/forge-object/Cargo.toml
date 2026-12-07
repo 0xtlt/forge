@@ -1,6 +1,6 @@
 [package]
 name = "forge-object"
-description = "Object file emission for Forge (Mach-O now; ELF/COFF later)"
+description = "Object file emission for Forge (Mach-O, ELF, COFF, and WebAssembly)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

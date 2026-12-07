@@ -29,6 +29,7 @@ use crate::store::{self, Manifest, Output, Store};
 
 /// Set by the front-end: where the objects are.
 pub(super) const STORE: &str = "__FORGE_NATIVE_STORE";
+const TARGET_VIRTUAL: &str = "/forge-target";
 
 pub fn default_root() -> PathBuf {
     store::forge_home().join("native-cache")
@@ -178,14 +179,84 @@ fn known_option(a: &str) -> bool {
         || (a.starts_with("-m") && a != "-mllvm" && !a.ends_with("=native") && !a.starts_with("-module"))
 }
 
+/// Does the caller already specify a compiler path-prefix mapping?
+fn has_prefix_map_arg(args: &[OsString]) -> bool {
+    args.iter().filter_map(|a| a.to_str()).any(|a| {
+        a.starts_with("-ffile-prefix-map=")
+            || a.starts_with("-fdebug-prefix-map=")
+            || a.starts_with("-fmacro-prefix-map=")
+    })
+}
+
+/// Does the caller request coverage or profiling instrumentation?
+fn has_coverage_or_profile_arg(args: &[OsString]) -> bool {
+    args.iter().filter_map(|a| a.to_str()).any(|a| {
+        a.starts_with("-fprofile")
+            || a.starts_with("-fcoverage")
+            || a == "--coverage"
+            || a == "-ftest-coverage"
+    })
+}
+
+/// `<target_dir>` path prefixes (spelled and canonical, without trailing `/`)
+/// to remap to `/forge-target` via `-ffile-prefix-map=<dir>/=/forge-target/`.
+///
+/// Only `<target_dir>` is remapped — workspace C/C++ files keep their real
+/// paths so debuggers (`lldb`/`gdb`), coverage tools, `__FILE__`, and
+/// `assert()` stay intact. The trailing `/` prevents matching sibling
+/// directories such as `<target_dir>-other`.
+fn target_prefix_maps_from(out_dir: Option<&Path>) -> Vec<String> {
+    let Some(target) = out_dir
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| crate::wrapper::find_target_dir(dir).unwrap_or_else(|| dir.to_owned()))
+    else {
+        return Vec::new();
+    };
+    let deep = target.components().filter(|c| matches!(c, Component::Normal(_))).count() >= 2;
+    if !deep {
+        return Vec::new();
+    }
+    let mut found: Vec<String> = Vec::new();
+    for path in [Some(target.clone()), target.canonicalize().ok()].into_iter().flatten() {
+        if let Some(text) = path.to_str() {
+            let text = text.trim_end_matches('/');
+            if !text.is_empty() && !text.contains(['"', '\\', '=']) && !found.iter().any(|p| p == text) {
+                found.push(text.to_string());
+            }
+        }
+    }
+    found.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
+    found
+}
+
+fn current_target_prefix_maps() -> Vec<String> {
+    let out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from);
+    target_prefix_maps_from(out_dir.as_deref())
+}
+
+fn prefix_map_flags(remaps: &[String]) -> Vec<String> {
+    remaps.iter().map(|from| format!("-ffile-prefix-map={from}/={TARGET_VIRTUAL}/")).collect()
+}
+
+fn is_remapped(path: &str, remaps: &[String]) -> bool {
+    let p = Path::new(path);
+    remaps.iter().any(|from| {
+        let base = Path::new(from);
+        p != base && p.starts_with(base)
+    })
+}
+
 /// The absolute paths of this worktree, longest first, and what stands for
 /// them in a shared key.
-fn prefixes(cwd: &Path, debug: bool) -> Vec<(String, &'static str)> {
+fn prefixes(cwd: &Path, debug: bool, remaps: &[String]) -> Vec<(String, &'static str)> {
     let target = std::env::var_os("OUT_DIR")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
         .map(|dir| crate::wrapper::find_target_dir(&dir).unwrap_or(dir));
     let mut found = Vec::new();
+    for from in remaps {
+        found.push((from.clone(), "$FORGE{TARGET}"));
+    }
     let mut add = |path: &Path, name| {
         let deep = path.components().filter(|c| matches!(c, Component::Normal(_))).count() >= 2;
         for path in [Some(path.to_owned()), path.canonicalize().ok()].into_iter().flatten() {
@@ -281,7 +352,15 @@ struct Key {
     moved: BTreeSet<OsString>,
 }
 
-fn key(c: &Compile, identity: &str, driver: &str, text: &[u8], prefixes: &[(String, &'static str)], cwd: &Path) -> Option<Key> {
+fn key(
+    c: &Compile,
+    identity: &str,
+    driver: &str,
+    text: &[u8],
+    prefixes: &[(String, &'static str)],
+    remaps: &[String],
+    cwd: &Path,
+) -> Option<Key> {
     if opaque_source(text) {
         return None;
     }
@@ -293,17 +372,38 @@ fn key(c: &Compile, identity: &str, driver: &str, text: &[u8], prefixes: &[(Stri
     both(identity.as_bytes());
     both(driver.as_bytes());
     both(&[c.debug as u8, c.plain_asm as u8]);
+    if !remaps.is_empty() {
+        both(b"forge-target-prefix-map-v1");
+        both(TARGET_VIRTUAL.as_bytes());
+    }
     for name in KEY_ENV {
         both(std::env::var_os(name).unwrap_or_default().as_encoded_bytes());
     }
+    let [h_shared, h_exact] = &mut keys;
     if c.debug {
-        both(cwd.as_os_str().as_encoded_bytes());
+        let cwd_text = cwd.to_string_lossy();
+        if is_remapped(&cwd_text, remaps) {
+            h_shared.field(shared(&cwd_text, prefixes).as_bytes());
+        } else {
+            h_shared.field(cwd.as_os_str().as_encoded_bytes());
+        }
+        h_exact.field(cwd.as_os_str().as_encoded_bytes());
         // Compilers take PWD for the name of the working directory when it
         // is one. Cargo leaves there the directory it was started in.
         let pwd = std::env::var_os("PWD").filter(|pwd| Path::new(pwd).canonicalize().ok() == cwd.canonicalize().ok());
-        both(pwd.unwrap_or_default().as_encoded_bytes());
+        if let Some(pwd) = &pwd {
+            let pwd_text = pwd.to_string_lossy();
+            if is_remapped(&pwd_text, remaps) {
+                h_shared.field(shared(&pwd_text, prefixes).as_bytes());
+            } else {
+                h_shared.field(pwd.as_encoded_bytes());
+            }
+            h_exact.field(pwd.as_encoded_bytes());
+        } else {
+            h_shared.field([]);
+            h_exact.field([]);
+        }
     }
-    let [h_shared, h_exact] = &mut keys;
     // Diagnostics can name the working directory where no argument does.
     h_exact.field(cwd.as_os_str().as_encoded_bytes());
     for arg in std::iter::once(&c.source).chain(&c.options) {
@@ -319,7 +419,7 @@ fn key(c: &Compile, identity: &str, driver: &str, text: &[u8], prefixes: &[(Stri
                 body[0].extend_from_slice(before);
                 let portable = shared(&path, prefixes);
                 body[0].extend_from_slice(portable.as_bytes());
-                if c.debug && portable != path {
+                if c.debug && portable != path && !is_remapped(&path, remaps) {
                     moved.extend(Path::new(&path).file_name().map(OsStr::to_owned));
                 }
                 body[0].extend_from_slice(after);
@@ -386,15 +486,21 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
     if !output.parent()?.is_dir() || fs::symlink_metadata(&output).is_ok_and(|md| !md.is_file()) {
         return None;
     }
-    let identity = identity(compiler)?;
+    let info = compiler_info(compiler)?;
+    let remaps = if info.file_prefix_map && !has_prefix_map_arg(args) && !has_coverage_or_profile_arg(args) {
+        current_target_prefix_maps()
+    } else {
+        Vec::new()
+    };
+    let remap_flags = prefix_map_flags(&remaps);
     let text = if c.plain_asm {
         fs::read(cwd.join(&c.source)).ok()?
     } else {
-        let out = Command::new(compiler).args(&c.preprocess).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        let out = Command::new(compiler).args(&remap_flags).args(&c.preprocess).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
         out.status.success().then_some(out.stdout)?
     };
-    let prefixes = prefixes(&cwd, c.debug);
-    let key = key(&c, &identity, driver.to_str()?, &text, &prefixes, &cwd)?;
+    let prefixes = prefixes(&cwd, c.debug, &remaps);
+    let key = key(&c, &info.identity, driver.to_str()?, &text, &prefixes, &remaps, &cwd)?;
     drop(text);
     // The text has the macros' values: their names are in the sources.
     if !c.plain_asm
@@ -414,7 +520,7 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
 
     let before = written(&output);
     let clock = Instant::now();
-    let out = Command::new(compiler).args(args).stdin(Stdio::inherit()).output().ok()?;
+    let out = Command::new(compiler).args(&remap_flags).args(args).stdin(Stdio::inherit()).output().ok()?;
     let _ = std::io::stdout().write_all(&out.stdout);
     let _ = std::io::stderr().write_all(&out.stderr);
     log("cc-miss", &c.source, started);
@@ -480,9 +586,24 @@ fn log(kind: &str, source: &str, started: SystemTime) {
     }
 }
 
+struct CompilerInfo {
+    identity: String,
+    file_prefix_map: bool,
+}
+
+fn supports_file_prefix_map(compiler: &Path) -> bool {
+    Command::new(compiler)
+        .args(["-ffile-prefix-map=/a/=/b/", "-E", "-x", "c", "/dev/null"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// What the compiler is, asked once per build: the answer takes several
 /// processes, and a build runs hundreds of compilations.
-fn identity(compiler: &Path) -> Option<String> {
+fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
     let memo = std::env::var_os("__FORGE_SESSION").map(PathBuf::from).and_then(|session| {
         use std::os::unix::fs::MetadataExt;
         let md = fs::metadata(compiler).ok()?;
@@ -498,12 +619,14 @@ fn identity(compiler: &Path) -> Option<String> {
         h.field(std::env::var_os("HOME").unwrap_or_default().as_encoded_bytes());
         // `xcode-select --switch`
         h.field(fs::read_link("/var/db/xcode_select_link").unwrap_or_default().as_os_str().as_encoded_bytes());
-        Some(crate::wrapper::memo_dir(&session).join(format!("cc-{}", h.hex())))
+        Some(crate::wrapper::memo_dir(&session).join(format!("cc2-{}", h.hex())))
     });
     if let Some(text) = memo.as_ref().and_then(|file| fs::read_to_string(file).ok())
-        && text.len() == 64
+        && let Some((identity, flag)) = text.trim_end().split_once('\n')
+        && identity.len() == 64
+        && matches!(flag, "0" | "1")
     {
-        return Some(text);
+        return Some(CompilerInfo { identity: identity.to_string(), file_prefix_map: flag == "1" });
     }
     let mut h = Sha256::new();
     h.field(crate::native_cache::compiler_identity(compiler)?);
@@ -534,11 +657,12 @@ fn identity(compiler: &Path) -> Option<String> {
             }
         }
     }
-    let text = h.hex();
+    let identity = h.hex();
+    let file_prefix_map = supports_file_prefix_map(compiler);
     if let Some(file) = memo {
-        let _ = crate::wrapper::write_artifact_record(&file, &text);
+        let _ = crate::wrapper::write_artifact_record(&file, &format!("{identity}\n{}\n", u8::from(file_prefix_map)));
     }
-    Some(text)
+    Some(CompilerInfo { identity, file_prefix_map })
 }
 
 #[cfg(test)]
@@ -594,7 +718,7 @@ mod tests {
             if !c.debug {
                 prefixes.push((cwd.to_str().unwrap().to_string(), "$FORGE{CWD}"));
             }
-            key(&c, "clang", "cc", text.as_bytes(), &prefixes, &cwd)
+            key(&c, "clang", "cc", text.as_bytes(), &prefixes, &[], &cwd)
         };
         let text = |worktree: &str| format!("# 1 \"/work/{worktree}/target/gen/a.h\" 1\nint a;\n");
         let (one, two) = (hash("one", "-O2", &text("one")).unwrap(), hash("two", "-O2", &text("two")).unwrap());
@@ -623,5 +747,49 @@ mod tests {
             assert_eq!(line_marker(line), None);
         }
         assert_eq!(unescape(br#"a\"b\\c"#).as_deref(), Some(r#"a"b\c"#));
+    }
+
+    #[test]
+    fn target_prefix_maps_remap_only_target_dir_with_trailing_slash_and_respect_user_and_coverage_flags() {
+        let dir = crate::store::test_dir("native-prefix-map");
+        let ws = dir.join("repo");
+        let target = ws.join("target");
+        let sibling = ws.join("target-other");
+        let out = target.join("debug/build/sys-0123/out");
+        let crate_dir = ws.join("crates/sys");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::create_dir_all(&crate_dir).unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), "").unwrap();
+
+        let maps = target_prefix_maps_from(Some(&out));
+        let ws_canon = ws.canonicalize().unwrap().to_str().unwrap().to_string();
+        let target_canon = target.canonicalize().unwrap().to_str().unwrap().to_string();
+        let sibling_canon = sibling.canonicalize().unwrap().to_str().unwrap().to_string();
+        assert!(maps.contains(&target_canon), "{maps:?}");
+        assert!(!maps.contains(&ws_canon), "workspace root must not be remapped: {maps:?}");
+
+        let flags = prefix_map_flags(&maps);
+        assert!(flags.contains(&format!("-ffile-prefix-map={target_canon}/={TARGET_VIRTUAL}/")), "{flags:?}");
+        assert!(flags.iter().all(|f| !f.contains("/forge-workspace")), "{flags:?}");
+
+        // Files under target_dir are remapped; sibling dirs, workspace files, and target_dir itself are not.
+        assert!(is_remapped(&format!("{target_canon}/debug/build/sys-0123/out/gen.h"), &maps));
+        assert!(!is_remapped(&format!("{sibling_canon}/sib.h"), &maps));
+        assert!(!is_remapped(&format!("{ws_canon}/crates/sys/a.c"), &maps));
+        assert!(!is_remapped(&target_canon, &maps));
+
+        assert!(has_prefix_map_arg(&[OsString::from("-ffile-prefix-map=/a/=/b/")]));
+        assert!(has_prefix_map_arg(&[OsString::from("-fdebug-prefix-map=/a/=/b/")]));
+        assert!(has_prefix_map_arg(&[OsString::from("-fmacro-prefix-map=/a/=/b/")]));
+        assert!(!has_prefix_map_arg(&[OsString::from("-O2"), OsString::from("-g")]));
+
+        assert!(has_coverage_or_profile_arg(&[OsString::from("-fprofile-instr-generate")]));
+        assert!(has_coverage_or_profile_arg(&[OsString::from("-fcoverage-mapping")]));
+        assert!(has_coverage_or_profile_arg(&[OsString::from("--coverage")]));
+        assert!(has_coverage_or_profile_arg(&[OsString::from("-ftest-coverage")]));
+        assert!(!has_coverage_or_profile_arg(&[OsString::from("-O2"), OsString::from("-g")]));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

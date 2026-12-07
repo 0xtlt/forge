@@ -467,6 +467,11 @@ pub fn sroa(f: &mut Function) -> bool {
         an = analyze(f, rpo, an.derived);
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
+    if split_wide_const_stores(f, &an, &regions) {
+        ir_changed = true;
+        an = analyze(f, rpo, an.derived);
+        regions = restrict(f, cfg, entry, &mut an, &mut reach);
+    }
     if split_overlapping_words(f, &an, &regions) {
         ir_changed = true;
         an = analyze(f, rpo, an.derived);
@@ -640,6 +645,112 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
         f.blocks[b.index()].insts = out;
     }
     changed
+}
+
+/// Splits wide constant stores (such as `store.v128 0` or `store.i64 0`
+/// initializing a local array like `[0u16; 8]`) along the narrower field
+/// boundaries of a private, non-escaped stack slot so `partition` promotes each
+/// element to an independent SSA variable without shift/mask merging or
+/// exceeding the 8-byte overlap limit.
+fn split_wide_const_stores(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]) -> bool {
+    let const_bits_of = |f: &Function, v: Value, ty: Type| -> Option<u128> {
+        let v = f.resolve(v);
+        match *f.value_inst_data(v)? {
+            InstData::Iconst { imm, .. } if ty.is_int() && ty.bytes() > 1 => Some(mask(ty, imm as i128 as u128)),
+            InstData::Vconst { bits } if ty == Type::V128 => Some(u128::from(bits[0]) | (u128::from(bits[1]) << 64)),
+            _ => None,
+        }
+    };
+    let mut plan: Vec<(Inst, u128, Vec<(i64, Type)>)> = Vec::new();
+    for (si, su) in an.slots.iter().enumerate() {
+        if su.bad || regions[si].is_some() || !su.memops.is_empty() || f.slots[si].size > 128 || su.accesses.len() < 2 {
+            continue;
+        }
+        let slot_size = i64::from(f.slots[si].size);
+        for a in &su.accesses {
+            if !a.store || a.ty.bytes() <= 1 {
+                continue;
+            }
+            let len = i64::from(a.ty.bytes());
+            if a.off < 0 || a.off + len > slot_size {
+                continue;
+            }
+            let InstData::Store { value, offset, .. } = *f.inst(a.inst) else { continue };
+            if offset.checked_add(len as i32).is_none() {
+                continue;
+            }
+            let Some(bits) = const_bits_of(f, value, a.ty) else { continue };
+            let mut cuts: SmallVec<[i64; 16]> = SmallVec::from_slice(&[0, len]);
+            let mut has_narrower = false;
+            for b in &su.accesses {
+                let b_len = i64::from(b.ty.bytes());
+                if b.off + b_len <= a.off || b.off >= a.off + len {
+                    continue;
+                }
+                if b_len < len {
+                    has_narrower = true;
+                }
+                for p in [b.off - a.off, b.off + b_len - a.off] {
+                    if p > 0 && p < len {
+                        cuts.push(p);
+                    }
+                }
+            }
+            if !has_narrower {
+                continue;
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            if cuts.len() <= 2 {
+                continue;
+            }
+            let mut chunks: Vec<(i64, Type)> = Vec::new();
+            for w in cuts.windows(2) {
+                let (mut p, end) = (w[0], w[1]);
+                while p < end {
+                    let rem = end - p;
+                    let sz = [8i64, 4, 2, 1].into_iter().find(|&s| s <= rem).unwrap();
+                    chunks.push((p, Type::int(sz as u32 * 8).unwrap()));
+                    p += sz;
+                }
+            }
+            if chunks.len() > 1 {
+                plan.push((a.inst, bits, chunks));
+            }
+        }
+    }
+    if plan.is_empty() {
+        return false;
+    }
+    let mut todo = BitSet::new(f.insts.len());
+    for &(i, _, _) in &plan {
+        todo.insert(i.index());
+    }
+    for b in f.layout.clone() {
+        if !f.block_insts(b).iter().any(|i| todo.contains(i.index())) {
+            continue;
+        }
+        let old = std::mem::take(&mut f.blocks[b.index()].insts);
+        let mut out = Vec::with_capacity(old.len() + 8);
+        for i in old {
+            if !todo.contains(i.index()) {
+                out.push(i);
+                continue;
+            }
+            let &(_, bits, ref chunks) = plan.iter().find(|&&(pi, _, _)| pi == i).unwrap();
+            let InstData::Store { flags, addr, offset, .. } = *f.inst(i) else { unreachable!() };
+            let flags = flags.widened();
+            for &(rel, ty) in chunks {
+                let part = mask(ty, bits >> (rel as u32 * 8));
+                let (ci, cv) = make_const(f, ty, part).unwrap();
+                out.push(ci);
+                let si = f.make_inst(InstData::Store { flags, value: cv, addr, offset: offset + rel as i32 }, &[]);
+                out.push(si);
+            }
+        }
+        f.blocks[b.index()].insts = out;
+    }
+    true
 }
 
 /// An enum's views can contain 64-bit accesses at offsets 0, 4, 8, ... .

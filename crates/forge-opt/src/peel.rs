@@ -32,6 +32,7 @@ use crate::util::*;
 
 const MAX_PEELS: usize = 8;
 const MAX_LOOP: usize = 200;
+const MAX_FIRST_ITER_LOOP: usize = 48;
 const MAX_ROUNDS: usize = 6;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
@@ -42,6 +43,14 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = false;
     for _ in 0..8 {
         match peel_some_loop(f, cx, &mut tried) {
+            Some(true) => changed = true,
+            Some(false) => {}
+            None => break,
+        }
+    }
+    let mut tried_first: Vec<Block> = Vec::new();
+    for _ in 0..4 {
+        match peel_first_iter_loop(f, cx, &mut tried_first) {
             Some(true) => changed = true,
             Some(false) => {}
             None => break,
@@ -259,4 +268,271 @@ fn peel_some_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) -> Opt
     }
     *f = backup;
     Some(false)
+}
+
+/// Checks if loop `h` has a header parameter with a constant initial value
+/// (`c_init`) on its single entry edge, a different steady-state constant
+/// (`c_back`) on back edges (every back edge passes `c_back` or the param
+/// itself, with at least one passing `c_back`), and a branch/select/compare
+/// inside the loop testing that parameter (`.skip(1)`, `if first { first = false; .. }`).
+fn analyze_first_iter(
+    f: &Function,
+    h: Block,
+    cfg: &Cfg,
+    li: &LoopInfo,
+) -> Option<(Vec<Block>, Inst, usize)> {
+    let l = li.loops.iter().find(|l| l.header == h)?;
+    if f.blocks[h.index()].cold {
+        return None;
+    }
+    let size: usize = l.blocks.iter().map(|&b| f.block_insts(b).len()).sum();
+    if size > MAX_FIRST_ITER_LOOP {
+        return None;
+    }
+    let mut in_loop = BitSet::new(f.blocks.len());
+    for &b in &l.blocks {
+        in_loop.insert(b.index());
+    }
+    // Innermost loops only.
+    if li.loops.iter().any(|o| o.header != h && in_loop.contains(o.header.index())) {
+        return None;
+    }
+    // Single entering edge.
+    let mut entry: Option<(Inst, usize)> = None;
+    for &p in cfg.preds(h) {
+        if in_loop.contains(p.index()) {
+            continue;
+        }
+        let t = f.terminator(p)?;
+        for e in 0..num_edges(f, t) {
+            if edge(f, t, e).block == h {
+                if entry.is_some() {
+                    return None;
+                }
+                entry = Some((t, e));
+            }
+        }
+    }
+    let (t, e) = entry?;
+    let params: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(h));
+    let entry_args: SmallVec<[Value; 8]> = f.list(edge(f, t, e).args).iter().copied().collect();
+    // Collect back-edge argument lists to `h`.
+    let mut back_args: SmallVec<[ValueList; 4]> = SmallVec::new();
+    for &b in &l.blocks {
+        let Some(bt) = f.terminator(b) else { continue };
+        for ke in 0..num_edges(f, bt) {
+            let bc = edge(f, bt, ke);
+            if bc.block == h {
+                back_args.push(bc.args);
+            }
+        }
+    }
+    if back_args.is_empty() {
+        return None;
+    }
+    let tested_in_loop = |p: Value| -> bool {
+        for &b in &l.blocks {
+            for &i in f.block_insts(b) {
+                match *f.inst(i) {
+                    InstData::Brif { cond, .. } | InstData::Select { cond, .. } if f.resolve(cond) == p => return true,
+                    InstData::Icmp { args: [a, b_arg], .. } if f.resolve(a) == p || f.resolve(b_arg) == p => return true,
+                    _ => {}
+                }
+            }
+        }
+        false
+    };
+    let mut found = false;
+    for (pi, (&p, &ea)) in params.iter().zip(&entry_args).enumerate() {
+        let Some((ty, c_init)) = iconst_of(f, f.resolve(ea)) else { continue };
+        if !ty.is_int() {
+            continue;
+        }
+        let mut c_back: Option<u128> = None;
+        let mut ok = true;
+        for &ba_list in &back_args {
+            let ba = f.resolve(f.list(ba_list)[pi]);
+            if ba == p {
+                continue;
+            }
+            if let Some((_, k)) = iconst_of(f, ba) {
+                if k == c_init || c_back.is_some_and(|prev| prev != k) {
+                    ok = false;
+                    break;
+                }
+                c_back = Some(k);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok && c_back.is_some() && tested_in_loop(p) {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return None;
+    }
+    let mut blocks = l.blocks.clone();
+    blocks.retain(|&b| b != h);
+    blocks.insert(0, h);
+    Some((blocks, t, e))
+}
+
+fn count_loop_branches(f: &Function, blocks: &[Block]) -> usize {
+    let mut n = 0;
+    for &b in blocks {
+        for &i in f.block_insts(b) {
+            if matches!(*f.inst(i), InstData::Brif { .. } | InstData::Select { .. } | InstData::Switch { .. }) {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn peel_first_iter_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) -> Option<bool> {
+    let ana = crate::util::analyses_loops(f);
+    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    let (h, blocks, t, e) = li.loops.iter().rev().find_map(|l| {
+        if tried.contains(&l.header) {
+            return None;
+        }
+        let (blocks, t, e) = analyze_first_iter(f, l.header, cfg, li)?;
+        Some((l.header, blocks, t, e))
+    })?;
+    tried.push(h);
+    let backup = f.clone();
+    let branches_before = count_loop_branches(f, &blocks);
+    let params_before = f.block_params(h).len();
+    let mut in_loop = BitSet::new(f.blocks.len());
+    for &b in &blocks {
+        in_loop.insert(b.index());
+    }
+    if !crate::unroll::carry_loop_exit_values(f, cfg, dt, &blocks, &in_loop) {
+        *f = backup;
+        return Some(false);
+    }
+    let bmap = clone_blocks(f, &blocks);
+    let hc = bmap[&h];
+    // The peeled copy's back edges enter the steady-state loop `h`.
+    for &b in &blocks {
+        let c = bmap[&b];
+        let Some(ct) = f.terminator(c) else { continue };
+        for k in 0..num_edges(f, ct) {
+            if edge(f, ct, k).block == hc {
+                edge_mut(f, ct, k).block = h;
+            }
+        }
+    }
+    // Route the single loop entry edge through the peeled copy `hc`.
+    edge_mut(f, t, e).block = hc;
+    for _ in 0..3 {
+        let mut ch = crate::run_pass("cfg_simplify", f, cx);
+        ch |= crate::run_pass("instcombine", f, cx);
+        crate::run_pass("dce", f, cx);
+        ch |= crate::run_pass("cfg_simplify", f, cx);
+        if !ch {
+            break;
+        }
+    }
+    let ana2 = crate::util::analyses_dom(f);
+    let (cfg2, dt2) = (&ana2.cfg, ana2.dt());
+    if !dt2.is_reachable(h) {
+        return Some(true);
+    }
+    let li2 = LoopInfo::compute(f, cfg2, dt2);
+    let improved = match li2.loops.iter().find(|l| l.header == h) {
+        None => true,
+        Some(l2) => {
+            count_loop_branches(f, &l2.blocks) < branches_before
+                || f.block_params(h).len() < params_before
+        }
+    };
+    if improved {
+        Some(true)
+    } else {
+        *f = backup;
+        Some(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_interp::{Val, check_refines, run_outcome};
+
+    #[test]
+    fn peels_first_iteration_skip_guard_out_of_hot_loop() {
+        // `.skip(1)` / `if first { first = false; ... }` pattern:
+        // `skip` starts at 1, first iteration takes skip arm and sets `skip = 0`;
+        // steady-state loop has zero `skip` branch!
+        let src = r#"
+func @f(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z, one, z)
+block1(i: i64, skip: i64, acc: i64):
+  done = icmp uge i, n
+  brif done, block5, block2
+block2:
+  ni = iadd i, one
+  brif skip, block3, block4
+block3:
+  jump block1(ni, z, acc)
+block4:
+  nacc = iadd acc, i
+  jump block1(ni, skip, nacc)
+block5:
+  return acc
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f_opt = m.body(id).unwrap();
+        let ana = crate::util::analyses_loops(f_opt);
+        assert_eq!(ana.li().loops.len(), 1);
+        let l = &ana.li().loops[0];
+        let loop_brifs = count_loop_branches(f_opt, &l.blocks);
+        assert_eq!(loop_brifs, 1, "hot loop should only keep exit brif:\n{}", forge_ir::print::function_to_string(f_opt, Some(&m.decls)));
+        for n in [0u64, 1, 2, 3, 5, 10] {
+            let args = [Val::u64(n)];
+            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
+
+        // Negative: toggling flag (`1 - flag`) on back-edge is NOT constant steady-state -> must NOT peel!
+        let neg = r#"
+func @f(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z, one, z)
+block1(i: i64, flag: i64, acc: i64):
+  done = icmp uge i, n
+  brif done, block5, block2
+block2:
+  ni = iadd i, one
+  nflag = isub one, flag
+  brif flag, block3, block4
+block3:
+  jump block1(ni, nflag, acc)
+block4:
+  nacc = iadd acc, i
+  jump block1(ni, nflag, nacc)
+block5:
+  return acc
+}
+"#;
+        let mut m2 = forge_ir::parse::parse_module(neg).unwrap();
+        let id2 = m2.decls.func_by_name("f").unwrap();
+        let cx2 = PassCtx { decls: &m2.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(!run(m2.bodies[id2.index()].as_mut().unwrap(), &cx2));
+    }
 }

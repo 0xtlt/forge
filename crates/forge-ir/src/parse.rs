@@ -141,6 +141,28 @@ fn diagnostic_lines_include_previous_chunks_and_multiline_strings() {
     assert_eq!(lex("\"one\ntwo\\f", "previous\n").err().unwrap().line, 3);
 }
 
+#[test]
+fn lexer_accepts_signed_integer_boundaries() {
+    let cases = [
+        (i128::MIN.to_string(), i128::MIN),
+        (i128::MAX.to_string(), i128::MAX),
+        ("-0x80000000000000000000000000000000".into(), i128::MIN),
+        ("0x7fffffffffffffffffffffffffffffff".into(), i128::MAX),
+    ];
+    for (src, expected) in cases {
+        let lexed = lex(&src, "").unwrap_or_else(|e| panic!("{src}: {e}"));
+        assert_eq!(lexed.integers, [expected], "{src}");
+    }
+    for src in [
+        "170141183460469231731687303715884105728",
+        "-170141183460469231731687303715884105729",
+        "0x80000000000000000000000000000000",
+        "-0x80000000000000000000000000000001",
+    ] {
+        assert!(lex(src, "").is_err(), "{src}");
+    }
+}
+
 // A serialized module contains many mangled symbols. Classify each byte
 // of a word with one lookup, including the non-ASCII bytes allowed in symbols.
 const IDENT: u8 = 1;
@@ -241,6 +263,7 @@ fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
                 i += 3;
             }
             b'0'..=b'9' | b'-' | b'+' if c != b'+' || b.get(i + 1).is_some_and(|d| d.is_ascii_digit()) => {
+                let start = i;
                 let neg = c == b'-';
                 if c == b'-' || c == b'+' {
                     i += 1;
@@ -252,7 +275,16 @@ fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
                     while i < b.len() && b[i].is_ascii_hexdigit() {
                         i += 1
                     }
-                    i128::from_str_radix(&src[hs..i], 16).map_err(|e| err(i, e.to_string()))?
+                    let magnitude = u128::from_str_radix(&src[hs..i], 16).map_err(|e| err(i, e.to_string()))?;
+                    let limit = if neg { i128::MIN.unsigned_abs() } else { i128::MAX as u128 };
+                    if magnitude > limit {
+                        return Err(err(i, "number too large to fit in target type".into()));
+                    }
+                    if neg {
+                        if magnitude == limit { i128::MIN } else { -(magnitude as i128) }
+                    } else {
+                        magnitude as i128
+                    }
                 } else {
                     while i < b.len() && b[i].is_ascii_digit() {
                         i += 1
@@ -260,10 +292,10 @@ fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
                     if st == i {
                         return Err(err(i, "expected number".into()));
                     }
-                    src[st..i].parse::<i128>().map_err(|e| err(i, e.to_string()))?
+                    src[start..i].parse::<i128>().map_err(|e| err(i, e.to_string()))?
                 };
                 toks.push(Tok::Int(integers.len()));
-                integers.push(if neg { -v } else { v });
+                integers.push(v);
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 let st = i;

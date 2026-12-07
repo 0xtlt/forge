@@ -230,10 +230,11 @@ impl Memory {
     /// Bump allocation on the heap (16-byte aligned, zero-initialized).
     pub fn malloc(&mut self, size: u64) -> Result<u64, Trap> {
         let off = self.heap.len().div_ceil(16) * 16 + 16;
-        let end = off + size as usize;
-        if end > MAX_HEAP {
-            return Err(Trap::Host("out of heap memory".into()));
-        }
+        let end = usize::try_from(size)
+            .ok()
+            .and_then(|size| off.checked_add(size))
+            .filter(|&end| end <= MAX_HEAP)
+            .ok_or_else(|| Trap::Host("out of heap memory".into()))?;
         self.heap.resize(end, 0);
         let addr = HEAP_BASE + off as u64;
         self.heap_sizes.insert(addr, size);
@@ -390,7 +391,14 @@ impl<'m> Interpreter<'m> {
     fn call_id(&mut self, id: FuncId, args: &[Val]) -> Result<Vec<Val>, Trap> {
         match self.module.body(id) {
             Some(f) => self.exec(f, args),
-            None => self.call_host(id, args),
+            None => {
+                let sig = &self.module.decls.funcs[id.index()].sig;
+                let fixed = sig.variadic_from.map_or(sig.params.len(), |v| v as usize);
+                if args.len() < fixed || (sig.variadic_from.is_none() && args.len() != sig.params.len()) {
+                    return Err(Trap::BadArity);
+                }
+                self.call_host(id, args)
+            }
         }
     }
 

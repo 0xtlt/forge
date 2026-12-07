@@ -57,7 +57,7 @@ Adding a target means writing a new `forge-<isa>` crate that implements `TargetI
 
 `forge` sets itself as Cargo's `RUSTC_WRAPPER`, like sccache does. Cargo keeps doing dependency resolution, scheduling, fingerprints and build scripts. `forge` sees every rustc invocation, so it can choose the backend per crate and fall back to LLVM for a crate it cannot compile.
 
-- **The store** (`~/.forge/store`) holds one blob per distinct content and one manifest per unit. Files are cloned in and out with APFS `clonefile` on macOS, so a hit costs no disk space. Other systems copy.
+- **The store** (`~/.forge/store`) holds one blob per distinct content and one manifest per unit. Files are cloned in and out with APFS `clonefile` on macOS, `FICLONE` on Linux filesystems with reflinks and block cloning on Windows ReFS (Dev Drive), so a hit costs no disk space. Other filesystems copy.
 - **The key** of a unit is a SHA-256 over everything that determines rustc's output (see [Security → What the key covers](security.md#what-the-key-covers)).
 - **Workspaces across checkouts.** In keys and debug info, the workspace root is remapped to `/forge-workspace`. A new git worktree therefore takes its unchanged workspace crates from the store. `FORGE_RELOCATE_WORKSPACE=0` turns this off.
 - **Native C/C++ cache.** On Unix, the objects that build scripts compile with `cc`, `clang`, `gcc` (and their C++ variants) are cached in `$FORGE_HOME/native-cache`. If `ccache` is on `PATH`, Forge uses it instead.
@@ -76,6 +76,7 @@ Forge has its own whole-program mode instead of LLVM's LTO. Each library writes 
 | `FORGE_LTO=0` / `1` | Off / on anywhere. Overrides the profile |
 | `FORGE_LTO_RAW=1` | Libraries write unoptimized modules, and the executable optimizes everything from scratch (more cross-crate inlining, about twice the work) |
 | `FORGE_DYLIB_LTO=1` | Same step for a Rust `dylib`. It keeps global what rustc exports and makes the rest local |
+| `FORGE_DYLIB_EXPORTS=<list>` | With `FORGE_DYLIB_LTO=1`, narrows every Rust `dylib` crate in the build to comma-separated exact canonical symbol names or trailing-`*` prefixes (without Mach-O's leading `_`, e.g. `__rustc_codegen_backend,rust_metadata_*`), restricting both the LTO export contract and linker exports across normal, cached, fallback, and `-Zno-link`/`-Zlink-only` split builds while preserving `#[used]` constructors and unmerged dependencies |
 | `FORGE_LAZY_LIBS=0` | Libraries keep their native objects. By default under `forge`, a plain rlib on Darwin and x64 Windows stops after writing its module, and its object becomes a stub. A link that needs its code compiles the module on demand |
 
 A dependency without a module (the prebuilt std) is a boundary. With `FORGE_BUILD_STD=1`, std becomes part of the program as well. Each whole-program object is also stored (`lto/<key>/<key>.o`), so relinking an unchanged program skips the optimizer and code generator. Implementation: `crates/rustc_codegen_forge/src/lto.rs`.
@@ -118,7 +119,7 @@ User-facing variables (`FORGE_HOME`, `FORGE_STORE`, `FORGE_POWER`, `FORGE_THREAD
 | `FORGE_NO_DEBUGINFO=1` | No DWARF even with `-Cdebuginfo` |
 | `FORGE_NO_ICF=1` | No identical-code folding in the object writer |
 | `FORGE_NO_DEVIRT=1`, `FORGE_NO_ARGFACTS=1`, `FORGE_NO_FASTPATH=1`, `FORGE_NO_PARAM_MERGE=1` | Turn off individual optimizations (see [`forge-opt`](../crates/forge-opt/README.md)) |
-| `FORGE_NO_ALLOC_REDIRECT=1`, `FORGE_NO_ALLOC_FAST_PATH=1` | Executables call the `__rust_alloc` shim, and no direct `malloc` / `free` (64-bit Apple) |
+| `FORGE_NO_ALLOC_REDIRECT=1`, `FORGE_NO_ALLOC_FAST_PATH=1` | Executables call the `__rust_alloc` shim, and no direct `malloc` / `free` (64-bit Apple and Linux GNU/musl) |
 | `FORGE_AARCH64_FP16=0` | Promote `f16` arithmetic to `f32` on AArch64 (see [`f16`](f16.md)) |
 | `FORGE_X86_NO_PEEPHOLE=1`, `FORGE_X86_NO_EDGE_HOIST=1`, `FORGE_X86_NO_TAIL_MERGE=1` | Turn off x86-64 emitter optimizations |
 | `FORGE_NO_INT_SCHED=1`, `FORGE_NO_CCMP_GUARD=1`, `FORGE_NO_EDGE_CSEL=1`, `FORGE_NO_EDGE_COPY_HOIST=1`, `FORGE_NO_NARROW_PEEPHOLE=1` | Turn off AArch64 emitter optimizations |

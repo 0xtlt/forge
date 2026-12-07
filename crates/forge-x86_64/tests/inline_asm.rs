@@ -122,6 +122,72 @@ fn win64_inline_asm_using_xmm5_switches_float_scratch_to_xmm15() {
     );
     assert!(has(&without_xmm5.code, &xorps_xmm5), "expected volatile xmm5 scratch: {:02x?}", without_xmm5.code);
     assert!(!has(&without_xmm5.code, &save_xmm15), "unexpected xmm15 save: {:02x?}", without_xmm5.code);
+
+    // Win64 inline asm with explicit xmm15 input/output must save and restore xmm15.
+    // `addsd xmm15, xmm0` = f2 44 0f 58 f8
+    let with_xmm15 = compile_win64(
+        "decl @__forge_x86_asm_f2440f58f8_id15_id0_od15(f64, f64) -> f64 import\n\
+         func @f(f64, f64) -> f64 export {\n\
+         block0(a: f64, b: f64):\n\
+           r = call @__forge_x86_asm_f2440f58f8_id15_id0_od15(a, b)\n\
+           return r\n\
+         }\n",
+    );
+    assert!(has(&with_xmm15.code, &[0xF2, 0x44, 0x0F, 0x58, 0xF8]), "expected in-place asm: {:02x?}", with_xmm15.code);
+    assert!(with_xmm15.relocs.is_empty(), "expected no out-of-line call: {:?}", with_xmm15.relocs);
+    // Win64 saves xmm15 in prologue (`44 0f 11 7c/7d ...`) and restores it in epilogue (`44 0f 10 7c/7d ...`).
+    assert!(
+        has(&with_xmm15.code, &[0x44, 0x0F, 0x11, 0x7D]) || has(&with_xmm15.code, &[0x44, 0x0F, 0x11, 0x7C]),
+        "Win64 must save xmm15: {:02x?}",
+        with_xmm15.code
+    );
+    assert!(
+        has(&with_xmm15.code, &[0x44, 0x0F, 0x10, 0x7D]) || has(&with_xmm15.code, &[0x44, 0x0F, 0x10, 0x7C]),
+        "Win64 must restore xmm15: {:02x?}",
+        with_xmm15.code
+    );
+}
+
+#[test]
+fn r11_and_xmm15_operands_emit_in_place() {
+    // `mov r11, rsp` = 49 89 e3 (reads function's own rsp into r11)
+    let r11_sp = compile(
+        "decl @__forge_x86_asm_4989e3_oq11_t() -> i64 import\n\
+         func @f() -> i64 export {\n\
+         block0:\n\
+           v0 = call @__forge_x86_asm_4989e3_oq11_t()\n\
+           return v0\n\
+         }\n",
+    );
+    assert!(r11_sp.relocs.is_empty());
+    assert!(has(&r11_sp.code, &[0x49, 0x89, 0xE3]), "{:02x?}", r11_sp.code);
+
+    // `add r11, rdi; addsd xmm15, xmm0` = 49 01 fb f2 44 0f 58 f8
+    let both = compile(
+        "decl @__forge_x86_asm_4901fbf2440f58f8_iq11_iq7_id15_id0_oq11_od15(i64, i64, f64, f64) -> i64, f64 import\n\
+         func @f(i64, i64, f64, f64) -> i64 export {\n\
+         block0(a: i64, b: i64, x: f64, y: f64):\n\
+           v0, v1 = call @__forge_x86_asm_4901fbf2440f58f8_iq11_iq7_id15_id0_oq11_od15(a, b, x, y)\n\
+           v2 = bitcast.i64 v1\n\
+           v3 = iadd v0, v2\n\
+           return v3\n\
+         }\n",
+    );
+    assert!(both.relocs.is_empty());
+    assert!(has(&both.code, &[0x49, 0x01, 0xFB, 0xF2, 0x44, 0x0F, 0x58, 0xF8]), "{:02x?}", both.code);
+
+    // Different input/output types on xmm15: f32 in (`is15`), v128 out (`ov15`).
+    // `pshufd xmm15, xmm15, 0` = 66 45 0f 70 ff 00
+    let diff_ty = compile(
+        "decl @__forge_x86_asm_66450f70ff00_is15_ov15(f32) -> v128 import\n\
+         func @f(f32) -> v128 export {\n\
+         block0(x: f32):\n\
+           v0 = call @__forge_x86_asm_66450f70ff00_is15_ov15(x)\n\
+           return v0\n\
+         }\n",
+    );
+    assert!(diff_ty.relocs.is_empty());
+    assert!(has(&diff_ty.code, &[0x66, 0x45, 0x0F, 0x70, 0xFF, 0x00]), "{:02x?}", diff_ty.code);
 }
 
 #[test]
@@ -173,4 +239,171 @@ int main(void) {
     for f in [s, o, exe] {
         let _ = std::fs::remove_file(f);
     }
+}
+
+/// `nop; .p2align 5; lea rax, [rip]`, as the assembler pads it for a start at a multiple of 32.
+const LEA_AFTER_P2ALIGN_5: &str = "90662e0f1f840000000000662e0f1f840000000000662e0f1f84000000000090488d0500000000";
+
+/// Offset of the first `needle` in `code`.
+fn find(code: &[u8], needle: &[u8]) -> usize {
+    code.windows(needle.len()).position(|w| w == needle).unwrap_or_else(|| panic!("{needle:02x?} not in {code:02x?}"))
+}
+
+#[test]
+fn aligned_blocks_start_at_a_multiple_of_their_alignment() {
+    // `k` unaligned NOPs before the block move its natural offset through every residue.
+    for align in [2u32, 4, 8, 16, 32, 64] {
+        for k in 0..align as usize + 3 {
+            let before = "90".repeat(k.max(1));
+            let desc = format!("cc{LEA_AFTER_P2ALIGN_5}_oq0_a{align}");
+            let f = compile(&format!(
+                "decl @__forge_x86_asm_{before}() import\ndecl @__forge_x86_asm_{desc}() -> i64 import\n\
+                 func @f() -> i64 export {{\nblock0:\n  call @__forge_x86_asm_{before}()\n  v0 = call @__forge_x86_asm_{desc}()\n  return v0\n}}\n"
+            ));
+            let at = find(&f.code, &hex(&format!("cc{LEA_AFTER_P2ALIGN_5}")));
+            assert!(at % align as usize == 0 && f.align >= align, "align {align}, {k} NOPs: block at {at}, function align {}", f.align);
+            // Before and after the block, only NOPs fill the room: the code runs through them.
+            let ret = f.code.len() - 1;
+            assert_eq!(f.code[ret], 0xc3);
+            let room = &f.code[at + desc.split('_').next().unwrap().len() / 2..ret];
+            assert!(room.len() < align as usize, "{:02x?}", f.code);
+        }
+    }
+}
+
+#[test]
+fn unaligned_blocks_get_no_room() {
+    let f = no_args("488d0500000000_oq0");
+    assert_eq!(f.code.len(), 8, "{:02x?}", f.code);
+    assert!(f.align <= 16);
+}
+
+#[test]
+fn relocations_of_aligned_blocks_move_with_the_code() {
+    // `nop; .align 16; lea rax, [rip + VALUE]; lea rcx, [rip + VALUE]`
+    let code = "90662e0f1f8400000000000f1f440000488d0500000000488d0d00000000";
+    for k in 1..20 {
+        let before = "90".repeat(k);
+        let desc = format!("{code}_s_oq0_kg1_r19p0a0_r26p0a8_a16");
+        let f = compile(&format!(
+            "data @k local rodata align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\"\ndecl @__forge_x86_asm_{before}() import\ndecl @__forge_x86_asm_{desc}(i64) -> i64 import\n\
+             func @f() -> i64 export {{\nblock0:\n  call @__forge_x86_asm_{before}()\n  v0 = symbol_addr @k\n  v1 = call @__forge_x86_asm_{desc}(v0)\n  return v1\n}}\n"
+        ));
+        let at = find(&f.code, &hex(code));
+        assert_eq!(at % 16, 0);
+        let got: Vec<_> = f.relocs.iter().map(|r| (r.offset as usize, r.kind, r.addend)).collect();
+        assert_eq!(got, [(at + 19, RelocKind::X86PcRel32, 0), (at + 26, RelocKind::X86PcRel32, 8)]);
+    }
+}
+
+#[test]
+fn branches_across_aligned_blocks_reach_their_targets() {
+    // A short forward branch over the block and a loop back across it: the
+    // room before the block never changes any other offset.
+    let desc = format!("{LEA_AFTER_P2ALIGN_5}_iq7_oq0_a32");
+    let f = compile(&format!(
+        "decl @__forge_x86_asm_{desc}(i64) -> i64 import\n\
+         func @f(i64) -> i64 export {{\nblock0(n: i64):\n  z = iconst.i64 0\n  jump block1(n, z)\n\
+         block1(i: i64, acc: i64):\n  c = icmp eq i, z\n  brif c, block3(acc), block2\n\
+         block2:\n  a = call @__forge_x86_asm_{desc}(i)\n  s = iadd acc, a\n  one = iconst.i64 1\n  i2 = isub i, one\n  jump block1(i2, s)\n\
+         block3(r: i64):\n  return r\n}}\n"
+    ));
+    assert_eq!(find(&f.code, &hex(LEA_AFTER_P2ALIGN_5)) % 32, 0);
+    assert!(f.align >= 32);
+}
+
+/// SysV functions in `.byte` form, each aligned as its `CompiledFunction` asks, called by a C
+/// `main` that prints `ok`. Linux x86-64 runs it; macOS runs it under Rosetta when present.
+fn run_x86_64(name: &str, funcs: &[&CompiledFunction], c_main: &str) {
+    let apple = cfg!(target_vendor = "apple");
+    let runs = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        || (apple && Command::new("arch").args(["-x86_64", "/usr/bin/true"]).status().is_ok_and(|s| s.success()));
+    if !runs {
+        eprintln!("x86-64 programs do not run here: only compiled");
+        return;
+    }
+    let p = if apple { "_" } else { "" };
+    let mut asm = String::from(".text\n");
+    for (i, f) in funcs.iter().enumerate() {
+        assert!(f.relocs.is_empty() && f.align.is_power_of_two());
+        let bytes: Vec<_> = f.code.iter().map(|b| b.to_string()).collect();
+        asm += &format!(".globl {p}f{i}\n.p2align {}\n{p}f{i}: .byte {}\n", f.align.trailing_zeros(), bytes.join(","));
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let [s, c, exe] = ["s", "c", "exe"].map(|e| dir.join(format!("{name}.{e}")));
+    std::fs::write(&s, asm).unwrap();
+    std::fs::write(&c, c_main).unwrap();
+    let mut cc = Command::new("cc");
+    if apple {
+        cc.args(["-arch", "x86_64"]);
+    }
+    let built = cc.args(["-O1", "-w"]).arg(&s).arg(&c).arg("-o").arg(&exe).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let out = if apple { Command::new("arch").arg("-x86_64").arg(&exe).output() } else { Command::new(&exe).output() }.unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    for f in [s, c, exe] {
+        let _ = std::fs::remove_file(f);
+    }
+    assert!(out.status.success() && text == "ok\n", "{}\n{text}{}", out.status, String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn aligned_blocks_run_at_aligned_addresses() {
+    // f0(n): an outer loop around `nop; .p2align 5; lea rax, [rip]`, summing (address & 31) - 7 per round.
+    let lea32 = format!("{LEA_AFTER_P2ALIGN_5}_oq0_a32");
+    let f0 = compile(&format!(
+        "decl @__forge_x86_asm_{lea32}() -> i64 import\n\
+         func @f(i64) -> i64 export {{\nblock0(n: i64):\n  z = iconst.i64 0\n  jump block1(n, z)\n\
+         block1(i: i64, acc: i64):\n  c = icmp eq i, z\n  brif c, block3(acc), block2\n\
+         block2:\n  a = call @__forge_x86_asm_{lea32}()\n  m = iconst.i64 31\n  b = band a, m\n  s = iadd acc, b\n  one = iconst.i64 1\n  i2 = isub i, one\n  jump block1(i2, s)\n\
+         block3(r: i64):\n  return r\n}}\n"
+    ));
+    // f1(n) = 3 n: a loop inside the block after `.p2align 4`, then a jump over `.balign 16, 0xcc`
+    // to `lea rdx, [rip]`, whose address must be a multiple of 16: `rax += (rdx - 7) & 15`.
+    let looped = "4889f931c0662e0f1f840000000000904883c00348ffc975f7eb05cccccccccc488d15000000004883ea074883e20f4801d0_iq7_oq0_kg1_kg2_a16";
+    let f1 = compile(&format!(
+        "decl @__forge_x86_asm_{looped}(i64) -> i64 import\nfunc @f(i64) -> i64 export {{\nblock0(n: i64):\n  one = iconst.i64 1\n  m = iadd n, one\n  k = isub m, one\n  v = call @__forge_x86_asm_{looped}(k)\n  return v\n}}\n"
+    ));
+    // f2 / f3: `nop; .p2align 6, , 63` pads, `nop; .p2align 6, , 8` does not: `lea rax, [rip]`
+    // ends at 64 k + 7 and 64 k + 8.
+    let pad63 = "90662e0f1f840000000000662e0f1f840000000000662e0f1f840000000000662e0f1f840000000000662e0f1f840000000000662e0f1f8400000000000f1f00488d0500000000_oq0_a64";
+    let f2 = compile(&format!("decl @__forge_x86_asm_{pad63}() -> i64 import\nfunc @f(i64) -> i64 export {{\nblock0(n: i64):\n  v = call @__forge_x86_asm_{pad63}()\n  r = iadd v, n\n  return r\n}}\n"));
+    let skip8 = "90488d0500000000_oq0_a64";
+    let f3 = compile(&format!("decl @__forge_x86_asm_{skip8}() -> i64 import\nfunc @f(i64) -> i64 export {{\nblock0(n: i64):\n  v = call @__forge_x86_asm_{skip8}()\n  r = iadd v, n\n  return r\n}}\n"));
+    // f4(n): `mov rax, rsp; .p2align 3; lea r11, [rip]; sub rax, rsp` returns 0 in rax and 8 k + 7 in r11.
+    let frame = "4889e00f1f4400004c8d1d000000004829e0_oq0_oq11_a8";
+    let f4 = compile(&format!(
+        "decl @__forge_x86_asm_{frame}() -> i64, i64 import\nfunc @f(i64) -> i64 export {{\nblock0(n: i64):\n  a, b = call @__forge_x86_asm_{frame}()\n  m = iconst.i64 7\n  c = band b, m\n  s = iadd a, c\n  r = iadd s, n\n  return r\n}}\n"
+    ));
+    // f5(n) = sum of 2 i + ((rdx - 7) & 15) over an outer loop: `movq xmm15, rdi; .p2align 4;
+    // paddq xmm15, xmm15; movq rax, xmm15; lea rdx, [rip]`, xmm15 an operand-free clobber. The
+    // `lea` is 10 bytes after the aligned `paddq`: 10 per round.
+    let x15 = "664c0f6eff662e0f1f8400000000009066450fd4ff664c0f7ef8488d15000000004883ea074883e20f4801d0_iq7_oq0_kg2_kx15_a16";
+    let f5 = compile(&format!(
+        "decl @__forge_x86_asm_{x15}(i64) -> i64 import\n\
+         func @f(i64) -> i64 export {{\nblock0(n: i64):\n  z = iconst.i64 0\n  jump block1(n, z)\n\
+         block1(i: i64, acc: i64):\n  c = icmp eq i, z\n  brif c, block3(acc), block2\n\
+         block2:\n  a = call @__forge_x86_asm_{x15}(i)\n  s = iadd acc, a\n  one = iconst.i64 1\n  i2 = isub i, one\n  jump block1(i2, s)\n\
+         block3(r: i64):\n  return r\n}}\n"
+    ));
+    for (f, align) in [(&f0, 32), (&f1, 16), (&f2, 64), (&f3, 64), (&f4, 8), (&f5, 16)] {
+        assert!(f.align >= align, "{} < {align}", f.align);
+    }
+    let c = r#"#include <stdint.h>
+#include <stdio.h>
+uint64_t f0(uint64_t), f1(uint64_t), f2(uint64_t), f3(uint64_t), f4(uint64_t), f5(uint64_t);
+int main(void) {
+    int bad = 0;
+    uint64_t r;
+    if ((r = f0(5)) != 35) { printf("f0 %llu\n", (unsigned long long)r); bad = 1; }
+    if ((r = f1(14)) != 42) { printf("f1 %llu\n", (unsigned long long)r); bad = 1; }
+    if ((r = f2(0)) % 64 != 7) { printf("f2 %llx\n", (unsigned long long)r); bad = 1; }
+    if ((r = f3(0)) % 64 != 8) { printf("f3 %llx\n", (unsigned long long)r); bad = 1; }
+    if ((r = f4(100)) != 107) { printf("f4 %llu\n", (unsigned long long)r); bad = 1; }
+    if ((r = f5(4)) != 20 + 4 * 10) { printf("f5 %llu\n", (unsigned long long)r); bad = 1; }
+    if (!bad) puts("ok");
+    return bad;
+}
+"#;
+    run_x86_64("x64-inline-asm-aligned", &[&f0, &f1, &f2, &f3, &f4, &f5], c);
 }

@@ -168,7 +168,7 @@ impl TargetIsa for X64Isa {
             s.lower.tls = if self.elf() { Some(self.tls) } else { None };
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
-            emit::finish(&mut s.lower, &mut s.emit, &self.env, func, self.darwin)
+            emit::finish(&mut s.lower, &mut s.emit, &self.env, func, decls, self.darwin)
         })();
         ctx.put_isa_scratch(s);
         r.map_err(|e| match e {

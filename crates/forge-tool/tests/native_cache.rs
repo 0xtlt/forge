@@ -22,6 +22,14 @@ impl Fixture {
     /// `cc` is an alias of forge, and the compiler behind it a program that
     /// notes each run and calls the system's.
     fn new(name: &str) -> Fixture {
+        Fixture::new_with_options(name, false)
+    }
+
+    fn new_without_prefix_map(name: &str) -> Fixture {
+        Fixture::new_with_options(name, true)
+    }
+
+    fn new_with_options(name: &str, reject_prefix_map: bool) -> Fixture {
         let dir = std::env::temp_dir().join(format!("forge-native-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let (wrappers, tools) = (dir.join("cache/native-wrappers/x"), dir.join("tools"));
@@ -31,16 +39,26 @@ impl Fixture {
         let dir = dir.canonicalize().unwrap();
         symlink(env!("CARGO_BIN_EXE_forge"), wrappers.join("cc")).unwrap();
         let counter = dir.join("counter.c");
+        let reject = if reject_prefix_map {
+            "for (int i = 1; i < argc; i++) { if (!strncmp(argv[i], \"-ffile-prefix-map=\", 18)) return 1; }\n"
+        } else {
+            ""
+        };
         fs::write(
             &counter,
             format!(
                 "#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n\
                  int main(int argc, char **argv) {{\n\
+                 {reject}\
                  const char *kind = \"other\";\n\
                  for (int i = 1; i < argc; i++) {{ if (!strcmp(argv[i], \"-E\")) kind = \"preprocess\"; if (!strcmp(argv[i], \"-c\")) kind = \"compile\"; }}\n\
                  FILE *f = fopen(\"{}\", \"a\"); fprintf(f, \"%s\\n\", kind); fclose(f);\n\
+                 FILE *a = fopen(\"{}\", \"a\");\n\
+                 for (int i = 1; i < argc; i++) {{ fprintf(a, \"%s%s\", i > 1 ? \" \" : \"\", argv[i]); }}\n\
+                 fprintf(a, \"\\n\"); fclose(a);\n\
                  argv[0] = \"/usr/bin/cc\"; execv(argv[0], argv); return 127; }}\n",
-                dir.join("runs").display()
+                dir.join("runs").display(),
+                dir.join("argvs").display(),
             ),
         )
         .unwrap();
@@ -50,19 +68,28 @@ impl Fixture {
     }
 
     fn cc(&self, args: &[&str], envs: &[(&str, &Path)]) -> Output {
+        self.cc_in(&self.dir.join("src"), args, envs)
+    }
+
+    fn cc_in(&self, cwd: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Output {
         // Sources written just now are not stored where times are coarse.
         std::thread::sleep(Duration::from_millis(60));
         Command::new(self.dir.join("cache/native-wrappers/x/cc"))
             .args(args)
-            .current_dir(self.dir.join("src"))
+            .current_dir(cwd)
             .env("PATH", &self.path)
-            .env("PWD", self.dir.join("src"))
+            .env("PWD", cwd)
             .env("__FORGE_NATIVE_STORE", self.dir.join("native-cache"))
             .env("__FORGE_SESSION", self.dir.join("session"))
             .env_remove("OUT_DIR")
+            .env_remove("__FORGE_WORKSPACE_ROOT")
             .envs(envs.iter().copied())
             .output()
             .unwrap()
+    }
+
+    fn argvs(&self) -> String {
+        fs::read_to_string(self.dir.join("argvs")).unwrap_or_default()
     }
 
     fn compilations(&self) -> usize {
@@ -130,18 +157,103 @@ fn a_second_output_directory_reuses_the_object() {
 }
 
 #[test]
+fn target_dir_debug_paths_are_remapped_and_shared_across_worktrees() {
+    let f = Fixture::new("remapped-paths");
+    f.write("a.c", "#include \"gen.h\"\n");
+    let build = |worktree: &str| {
+        let out = f.out(worktree);
+        fs::write(
+            out.join("gen.h"),
+            "const char *hdr_file(void) { return __FILE__; }\nint twice(int x) { int y = x * 2; return y; }\n",
+        )
+        .unwrap();
+        let object = out.join("a.o");
+        let include = format!("-I{}", out.display());
+        assert!(f.cc(&["-g", &include, "-c", "a.c", "-o", object.to_str().unwrap()], &[("OUT_DIR", &out)]).status.success());
+        fs::read(object).unwrap()
+    };
+    let one = build("one");
+    let two = build("two");
+    // `-ffile-prefix-map=<target_dir>/=/forge-target/` removes the target directory
+    // from DWARF and `__FILE__` so both worktrees produce and reuse the same relocatable object.
+    assert_eq!(one, two);
+    assert_eq!(f.compilations(), 1);
+    for worktree in ["one", "two"] {
+        let needle = f.dir.join(worktree);
+        let needle = needle.to_str().unwrap().as_bytes();
+        assert!(!one.windows(needle.len()).any(|w| w == needle), "target_dir leaked for {worktree}");
+    }
+    assert!(one.windows(b"/forge-target/".len()).any(|w| w == b"/forge-target/"));
+
+    // Sibling directories such as `<target_dir>-other` must NOT be remapped.
+    let out = f.out("one");
+    let sibling = f.dir.join("one/target-other");
+    fs::create_dir_all(&sibling).unwrap();
+    fs::write(sibling.join("sib.h"), "const char *sib_file(void) { return __FILE__; }\n").unwrap();
+    f.write("sib.c", "#include \"sib.h\"\n");
+    let sib_obj = out.join("sib.o");
+    let sib_inc = format!("-I{}", sibling.display());
+    assert!(f.cc(&["-g", &sib_inc, "-c", "sib.c", "-o", sib_obj.to_str().unwrap()], &[("OUT_DIR", &out)]).status.success());
+    let sib_bytes = fs::read(&sib_obj).unwrap();
+    assert!(!sib_bytes.windows(b"/forge-target-other".len()).any(|w| w == b"/forge-target-other"));
+    let sib_needle = sibling.to_str().unwrap().as_bytes();
+    assert!(sib_bytes.windows(sib_needle.len()).any(|w| w == sib_needle));
+}
+
+#[test]
 fn an_object_with_a_path_stays_where_the_path_is_right() {
     let f = Fixture::new("paths");
+    let build = |worktree: &str, flag: &str| {
+        let ws = f.dir.join(worktree);
+        let src = ws.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.c"), "#include \"gen.h\"\n").unwrap();
+        fs::write(src.join("gen.h"), "int twice(int x) { int y = x * 2; return y; }\n").unwrap();
+        let out = f.out(worktree);
+        let object = out.join("a.o");
+        let res = f.cc_in(
+            &src,
+            &[flag, "-c", "a.c", "-o", object.to_str().unwrap()],
+            &[("OUT_DIR", &out), ("__FORGE_WORKSPACE_ROOT", &ws)],
+        );
+        assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+        fs::read(object).unwrap()
+    };
+    // Workspace C files keep their real paths (never remapped to /forge-workspace)
+    // and stay non-shared when debug info embeds the workspace path.
+    let one = build("one", "-g");
+    let two = build("two", "-g");
+    assert_eq!(f.compilations(), 2);
+    let one_needle = f.dir.join("one");
+    let one_needle = one_needle.to_str().unwrap().as_bytes();
+    let two_needle = f.dir.join("two");
+    let two_needle = two_needle.to_str().unwrap().as_bytes();
+    assert!(one.windows(one_needle.len()).any(|w| w == one_needle));
+    assert!(two.windows(two_needle.len()).any(|w| w == two_needle));
+    assert!(!one.windows(b"/forge-workspace".len()).any(|w| w == b"/forge-workspace"));
+    assert!(!two.windows(one_needle.len()).any(|w| w == one_needle));
+    build("two", "-g");
+    assert_eq!(f.compilations(), 2);
+    build("one", "-g0");
+    build("two", "-g0");
+    assert_eq!(f.compilations(), 3);
+}
+
+#[test]
+fn compiler_without_file_prefix_map_falls_back_without_leaking_paths() {
+    let f = Fixture::new_without_prefix_map("no-prefix-map");
     f.write("a.c", "#include \"gen.h\"\n");
     let build = |worktree: &str, flag: &str| {
         let out = f.out(worktree);
         fs::write(out.join("gen.h"), "int twice(int x) { int y = x * 2; return y; }\n").unwrap();
         let object = out.join("a.o");
         let include = format!("-I{}", out.display());
-        assert!(f.cc(&[flag, &include, "-c", "a.c", "-o", object.to_str().unwrap()], &[("OUT_DIR", &out)]).status.success());
+        let res = f.cc(&[flag, &include, "-c", "a.c", "-o", object.to_str().unwrap()], &[("OUT_DIR", &out)]);
+        assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
         fs::read(object).unwrap()
     };
-    // The header's code makes debug information name it.
+    // Without `-ffile-prefix-map`, debug info for a header in `OUT_DIR` keeps its
+    // real worktree path and must not be reused across worktrees.
     build("one", "-g");
     let two = build("two", "-g");
     assert_eq!(f.compilations(), 2);
@@ -153,6 +265,64 @@ fn an_object_with_a_path_stays_where_the_path_is_right() {
     build("one", "-g0");
     build("two", "-g0");
     assert_eq!(f.compilations(), 3);
+}
+
+#[test]
+fn passthrough_and_coverage_compiles_are_not_remapped() {
+    let f = Fixture::new("no-remap-passthrough-coverage");
+    f.write("a.c", "#include \"gen.h\"\n");
+    let ws = f.dir.join("one");
+    let out = f.out("one");
+    fs::write(
+        out.join("gen.h"),
+        "const char *hdr_file(void) { return __FILE__; }\nint twice(int x) { int y = x * 2; return y; }\n",
+    )
+    .unwrap();
+    let include = format!("-I{}", out.display());
+    let needle = f.dir.join("one");
+    let needle = needle.to_str().unwrap().as_bytes();
+
+    // Pass-through compile (`-fsanitize=address`): goes to compiler unchanged, no prefix map.
+    let asan_obj = out.join("asan.o");
+    let res = f.cc(
+        &["-g", "-fsanitize=address", &include, "-c", "a.c", "-o", asan_obj.to_str().unwrap()],
+        &[("OUT_DIR", &out), ("__FORGE_WORKSPACE_ROOT", &ws)],
+    );
+    assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+    let asan_bytes = fs::read(&asan_obj).unwrap();
+    assert!(asan_bytes.windows(needle.len()).any(|w| w == needle), "expected real path in asan object");
+    assert!(!asan_bytes.windows(b"/forge-target".len()).any(|w| w == b"/forge-target"));
+    assert!(!asan_bytes.windows(b"/forge-workspace".len()).any(|w| w == b"/forge-workspace"));
+
+    // Coverage compiles (`--coverage`, plus `-fprofile-instr-generate -fcoverage-mapping`
+    // when supported by the system compiler): no prefix map.
+    let mut expected_compiles = 1;
+    let mut cov_cases: Vec<(&str, Vec<&str>)> = vec![("cov-gcov.o", vec!["--coverage"])];
+    if Command::new("/usr/bin/cc")
+        .args(["-fprofile-instr-generate", "-fcoverage-mapping", "-E", "-x", "c", "/dev/null"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        cov_cases.push(("cov-llvm.o", vec!["-fprofile-instr-generate", "-fcoverage-mapping"]));
+    }
+    for (obj_name, flags) in cov_cases {
+        let cov_obj = out.join(obj_name);
+        let mut args = vec!["-g"];
+        args.extend(flags);
+        args.extend([include.as_str(), "-c", "a.c", "-o", cov_obj.to_str().unwrap()]);
+        let res = f.cc(&args, &[("OUT_DIR", &out), ("__FORGE_WORKSPACE_ROOT", &ws)]);
+        assert!(res.status.success(), "{obj_name}: {}", String::from_utf8_lossy(&res.stderr));
+        let cov_bytes = fs::read(&cov_obj).unwrap();
+        assert!(cov_bytes.windows(needle.len()).any(|w| w == needle), "expected real path in {obj_name}");
+        assert!(!cov_bytes.windows(b"/forge-target".len()).any(|w| w == b"/forge-target"));
+        assert!(!cov_bytes.windows(b"/forge-workspace".len()).any(|w| w == b"/forge-workspace"));
+        expected_compiles += 1;
+    }
+
+    // None of the pass-through/coverage invocations should have passed `-ffile-prefix-map=`.
+    let argvs = f.argvs();
+    assert!(!argvs.contains("-ffile-prefix-map="), "unexpected prefix map in argvs:\n{argvs}");
+    assert_eq!(f.compilations(), expected_compiles);
 }
 
 #[test]

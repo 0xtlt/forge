@@ -420,6 +420,82 @@ fn cargo_s_own_configuration_says_how_many_jobs() {
     check(&["build"], &[], 2);
 }
 
+#[test]
+fn warns_when_overriding_build_rustc_wrapper_from_cargo_config() {
+    let f = Fixture::new("wrapper-note", SAY, "");
+    fs::create_dir(f.0.join("project/.cargo")).unwrap();
+    fs::write(f.0.join("project/.cargo/config.toml"), "[build]\nrustc-wrapper = \"sccache\"\n").unwrap();
+    let default_store = f.0.join("home/store");
+    let default_native = std::path::absolute(f.0.join("home/native-cache")).unwrap();
+
+    // Fixture sets FORGE_NATIVE_CACHE=0: note lists only the active store path.
+    let (_, out) = f.run(&["build"], &[("FORGE_POWER", "max")]);
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!(
+            "replacing build.rustc-wrapper=sccache for this build (first build populates {})",
+            default_store.display()
+        )),
+        "{err}"
+    );
+    assert!(!err.contains("native-cache"), "{err}");
+
+    // With built-in native cache enabled, note includes both configured paths.
+    let (_, out) = f.run(&["build"], &[("FORGE_POWER", "max"), ("FORGE_NATIVE_CACHE", "1")]);
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!(
+            "replacing build.rustc-wrapper=sccache for this build (first build populates {} and {})",
+            default_store.display(),
+            default_native.display(),
+        )),
+        "{err}"
+    );
+
+    // FORGE_STORE overrides the store path shown in the note.
+    let custom_store = f.0.join("custom-store");
+    let (_, out) = f.run(&["build"], &[("FORGE_POWER", "max"), ("FORGE_STORE", custom_store.to_str().unwrap())]);
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!(
+            "replacing build.rustc-wrapper=sccache for this build (first build populates {})",
+            custom_store.display()
+        )),
+        "{err}"
+    );
+
+    // --no-store omits the store population hint.
+    let (_, out) = f.run(&["build", "--no-store"], &[("FORGE_POWER", "max")]);
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("replacing build.rustc-wrapper=sccache for this build"), "{err}");
+    assert!(!err.contains("populates"), "{err}");
+
+    // Quiet mode suppresses the note and skips `cargo config get` for build.rustc-wrapper.
+    let log = f.0.join("config-calls");
+    let spy = format!(
+        "if [ \"$1\" = config ] || [ \"$3\" = config ]; then echo \"$@\" >> \"{}\"; exit 1; fi\n{SAY}",
+        log.display()
+    );
+    script(
+        &f.0.join("cargo"),
+        &format!("#!/bin/sh\nif [ \"$1\" = -vV ]; then echo 'cargo 1.90.0'; exit 0; fi\n{spy}\n"),
+    );
+    let (_, out) = f.run(&["build", "-q", "-j", "2", "--config", "build.rustc-wrapper=\"sccache\""], &[("FORGE_POWER", "max")]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("replacing "));
+    assert!(!fs::read_to_string(&log).unwrap_or_default().contains("build.rustc-wrapper"));
+
+    // Explicit RUSTC_WRAPPER="" disables config's wrapper, so no override note is printed.
+    let (_, out) = f.run(&["build"], &[("FORGE_POWER", "max"), ("RUSTC_WRAPPER", "")]);
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("replacing "), "{err}");
+}
+
 /// With real tools: the number of front-end threads is in a unit's key in
 /// the store, and not in cargo's fingerprint.
 #[test]

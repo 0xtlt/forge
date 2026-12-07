@@ -372,6 +372,17 @@ jobs:
           rustup toolchain install "$channel" --profile minimal --component rustc-dev,llvm-tools,rust-src
           rustup component add --toolchain "$channel" rustc-codegen-cranelift-preview || true
 
+      - name: Install valgrind for deterministic instruction counts (Ir)
+        run: |
+          set -euo pipefail
+          if ! command -v valgrind >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends valgrind \
+              || echo "::warning::valgrind install failed; continuing without Cachegrind Ir metrics."
+          fi
+          if command -v valgrind >/dev/null 2>&1; then
+            valgrind --version
+          fi
+
       - name: Run core benchmark suites
         env:
           INPUT_MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct }}
@@ -379,6 +390,8 @@ jobs:
           python3 bench/bench.py \
             --only programs,synbench,realworld \
             --compare cranelift \
+            --cachegrind auto \
+            --cachegrind-timeout 300 \
             --baseline-bin-dir prebuilt/baseline \
             --head-bin-dir prebuilt/head \
             --max-regression "$INPUT_MAX_REGRESSION_PCT" \

@@ -48,11 +48,12 @@ These flags are taken out of the command line before Cargo sees it.
 
 | Mode | Cargo `-j` | `-Zthreads` | macOS QoS |
 |---|---|---|---|
-| `auto` (default), on AC power | cores − min(4, cores / 4) (all cores if ≤ 4) | 2 (1 for units LLVM compiles) | default |
+| `auto` (default), on AC power (`build`/`test`, desktop, WSL, container) | cores − min(4, cores / 4) (all cores if ≤ 4) | 2 (1 for units LLVM compiles) | default |
+| `auto` (default), on AC power (`check`/`clippy`/`doc`, desktop, WSL, container) | every core | min(4, cores) (1 for units LLVM compiles) | default |
 | `auto` on battery, or `eco` | half the performance cores, at least 1 | 1 | utility |
-| `max`, or `auto` in CI (`CI=true`, `GITHUB_ACTIONS`, …) | every core | 4 | default |
+| `max`, or `auto` in CI (`CI=true`, `GITHUB_ACTIONS`, …) / headless Linux on AC | every core | 4 | default |
 
-The jobs count comes from the first of these that is set: `-j` / `--jobs`, `FORGE_JOBS`, `CARGO_BUILD_JOBS`, then `build.jobs`. `FORGE_THREADS=<n>` sets `-Zthreads` for every unit, and `1` turns the parallel frontend off. All `forge` builds on one machine share a single CPU budget: each rustc holds a slot in `$FORGE_HOME/scheduler/slots`. `FORGE_SCHEDULER=0` turns the shared budget off. `FORGE_VERBOSE=1` prints what was chosen.
+Headless Linux means Linux without `DISPLAY` or `WAYLAND_DISPLAY`, outside WSL (`WSL_DISTRO_NAME` / `WSL_INTEROP`) and containers (`/.dockerenv` or `container`), while on AC power. The jobs count comes from the first of these that is set: `-j` / `--jobs`, `FORGE_JOBS`, `CARGO_BUILD_JOBS`, then `build.jobs`. `FORGE_THREADS=<n>` sets `-Zthreads` for every unit, and `1` turns the parallel frontend off. All `forge` builds on one machine share a single CPU budget: each rustc holds a slot in `$FORGE_HOME/scheduler/slots`. `FORGE_SCHEDULER=0` turns the shared budget off. `FORGE_VERBOSE=1` prints what was chosen.
 
 ## Toolchain selection
 
@@ -98,7 +99,7 @@ For release signature and checksum verification before provisioning build images
 
 ## `forge watch`
 
-Re-runs `forge check`, or each `-x` command in order, whenever a file in the workspace changes. On macOS it waits on FSEvents and on Linux on inotify, so it uses no CPU while idle. Other systems scan on a timer.
+Re-runs `forge check`, or each `-x` command in order, whenever a file in the workspace changes. On macOS it waits on FSEvents, on Linux on inotify and on Windows on `ReadDirectoryChangesW`, so it uses no CPU while idle. Other systems scan on a timer.
 
 ```sh
 forge watch                          # forge check on every change
@@ -117,7 +118,7 @@ forge watch -- test -p app -- --nocapture
 | `-c, --clear` | Clear the screen before each run |
 | `--postpone` | Wait for the first change before running |
 | `--once` | Stop after the first complete run and exit with its code |
-| `--poll` | Scan on a timer instead of FSEvents / inotify |
+| `--poll` | Scan on a timer instead of FSEvents / inotify / `ReadDirectoryChangesW` |
 | `--no-vcs-ignores` | Do not read `.gitignore` files |
 | `-- <forge args>` | One more command, passed as is |
 
@@ -310,6 +311,8 @@ Leading `~/` expands against the user's home directory, and relative paths in `$
 | `forge store config unset [--project [DIR]]` | Remove the global or per-project store override |
 
 On Unix, when a reflink clone fails with `EXDEV` because the store and `target/` are on different filesystems, Forge falls back to copying and emits a once-per-build note pointing to `forge store config set --project <path>`. `forge doctor` and `forge store status` also check for a cross-filesystem mismatch.
+
+On Unix without `ccache` on `PATH` (or with `FORGE_NATIVE_CACHE=1`), Forge caches C/C++ and assembly objects from build scripts in `$FORGE_HOME/native-cache`. For cached `-c` compiles (when the compiler supports `-ffile-prefix-map` and no prefix-map or coverage/profile flag is passed), Forge passes `-ffile-prefix-map=<target_dir>/=/forge-target/` so generated files under `target/` are shared across worktrees; workspace C/C++ files keep their real paths, and pass-through compiles (links, sanitizers, coverage/profiling) run unchanged. To debug generated files under `target/`, map `/forge-target` back to `<target_dir>` in your debugger (for example `settings set target.source-map /forge-target <target_dir>` in `lldb` or `set substitute-path /forge-target <target_dir>` in `gdb`).
 
 ## `forge worktree seed`
 

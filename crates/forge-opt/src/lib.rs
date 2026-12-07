@@ -53,6 +53,8 @@ pub mod magic;
 mod merge_funcs;
 pub mod memcpyopt;
 pub mod peel;
+pub mod pgo;
+pub mod pgo_split;
 pub mod rewalk;
 pub mod promote;
 pub mod rotate;
@@ -64,6 +66,7 @@ pub mod slotfwd;
 pub mod slicecmp;
 pub mod smallcopy;
 pub mod sret_promote;
+mod switch_lut;
 pub mod vecload;
 pub mod fsched;
 pub mod idiom;
@@ -166,6 +169,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "slp", run: slp::run },
     Pass { name: "slp_pairs", run: slp::run_pairs },
     Pass { name: "loop_idiom", run: idiom::run },
+    Pass { name: "pgo_switch_peel", run: pgo::peel_hot_switches },
     Pass { name: "switch_branches", run: idiom::switch_to_branches },
     Pass { name: "rotate", run: rotate::run },
     Pass { name: "promote", run: promote::run },
@@ -286,7 +290,7 @@ impl Requirement {
             "tagphi" => Self::SlotMerge,
             // The verifier forbids predecessors of the entry. A lone
             // block therefore has no branches or non-entry parameters.
-            "cfg_simplify" | "tagsplit" | "jump_thread" | "eqprop" | "branch_dup" | "switch_branches" =>
+            "cfg_simplify" | "tagsplit" | "jump_thread" | "eqprop" | "branch_dup" | "pgo_switch_peel" | "switch_branches" =>
                 Self::MultipleBlocks,
             // Distinct branch targets (hoist, sink) or a pair of non-entry
             // blocks to merge.
@@ -476,6 +480,10 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "dse",
             "heap2stack",
             "heapfwd",
+            // Inlining can expose iterator merges after the early threading
+            // pipeline. Thread them before if-conversion obscures the loop
+            // shape that the vectorizer recognizes.
+            "jump_thread",
             "ifconv",
             "dce",
             "cfg_simplify",
@@ -505,6 +513,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "fsched",
             "append_copy",
             "field_cursor",
+            "pgo_switch_peel",
             "switch_branches",
             "merge_ends",
             "merge_tails",
@@ -525,6 +534,10 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "dse",
             "heap2stack",
             "heapfwd",
+            // Inlining can expose iterator merges after the early threading
+            // pipeline. Thread them before if-conversion obscures the loop
+            // shape that the vectorizer recognizes.
+            "jump_thread",
             "ifconv",
             "dce",
             "cfg_simplify",
@@ -567,6 +580,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "fsched",
             "append_copy",
             "field_cursor",
+            "pgo_switch_peel",
             "switch_branches",
             "merge_ends",
             "merge_tails",
@@ -627,6 +641,10 @@ pub(crate) struct Options {
     /// parameters and results (default; `FORGE_NO_DEVIRT=1` disables, see
     /// `devirt` and `ipcp`).
     pub devirt: bool,
+    /// Lower dense constant-producing switches and equality chains to
+    /// lookup tables or branchless arithmetic (default;
+    /// `FORGE_NO_SWITCH_LUT=1` disables).
+    pub switch_lut: bool,
     steps: [PipelineStep; PASSES.len()],
 }
 
@@ -685,7 +703,7 @@ pub(crate) fn options() -> &'static Options {
                     name,
                     "ro_args" | "coiv" | "modiv" | "hoist" | "sink" | "bump" | "rotate"
                         | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "layout"
-                        | "compact" | "chain_resumes" | "switch_branches" | "merge_ends"
+                        | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "append_copy"
                         | "field_cursor"
                 ),
@@ -693,7 +711,7 @@ pub(crate) fn options() -> &'static Options {
                     name,
                     "ro_args" | "dse" | "coiv" | "modiv" | "hoist" | "sink" | "bump" | "rotate"
                         | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "layout"
-                        | "compact" | "chain_resumes" | "switch_branches" | "merge_ends"
+                        | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "small_copy" | "append_copy"
                         | "field_cursor"
                 ),
@@ -744,6 +762,7 @@ pub(crate) fn options() -> &'static Options {
             threeway_fold: env("FORGE_NO_THREEWAY_FOLD").is_none_or(|s| s == "0"),
             adaptive_pipe: env("FORGE_NO_ADAPTIVE_PIPE").is_none_or(|s| s == "0"),
             devirt: env("FORGE_NO_DEVIRT").is_none_or(|s| s == "0"),
+            switch_lut: env("FORGE_NO_SWITCH_LUT").is_none_or(|s| s == "0"),
             steps,
         }
     })
@@ -1341,13 +1360,25 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         return;
     }
     module.decls.x86_64 = triple.starts_with("x86_64-");
+    if level >= OptLevel::O2 && options().switch_lut {
+        switch_lut::run(module);
+        if options().verify_each {
+            forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("switch_lut (early): {e}"));
+        }
+    }
     inline::optimize_module_staged(module, level, after_inline, false, policy);
     if level >= OptLevel::O2 {
+        if options().switch_lut {
+            switch_lut::run(module);
+            if options().verify_each {
+                forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("switch_lut (late): {e}"));
+            }
+        }
         // Apple arm64 already turns these bit steps into a single hardware CRC.
         if triple.starts_with("x86_64") || (triple.starts_with("aarch64") && triple.contains("linux")) {
             crc::run(module, level);
         }
-        if module.decls.whole_program && options().const_merge {
+        if options().const_merge {
             merge_funcs::dedup_anon_data(module);
         }
         cold_outline::run(module);
@@ -1358,7 +1389,15 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         // under `-Copt-level=s`/`z`, and not on wasm32 (`ptr_32`), where
         // ordinary calls and bulk memory ops need no shadow-stack frame.
         if policy.size_level() == 0 && !module.decls.ptr_32 {
-            fastpath::run(module, level, triple.starts_with("x86_64") && triple.contains("-windows-"));
+            let windows = triple.contains("-windows-");
+            let win64 = windows && triple.starts_with("x86_64");
+            fastpath::run(module, level, win64, !windows && !triple.starts_with("wasm"));
+        }
+        if !module.decls.ptr_32 {
+            pgo_split::run(module);
+            if options().verify_each {
+                forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("pgo hot/cold splitting: {e}"));
+            }
         }
         merge_funcs::run_sized(module, policy.size_level());
         cold_args::run(module);

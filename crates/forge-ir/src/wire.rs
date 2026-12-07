@@ -1,4 +1,4 @@
-//! Compact binary codec for Forge IR (`forge-lto 4` sidecars, module digests,
+//! Compact binary codec for Forge IR (`forge-lto 6` sidecars, module digests,
 //! and `FunctionCache` keys).
 //!
 //! Uses a 1-byte-fast-path prefix varint (`0..250` in 1 byte, `251` + u16,
@@ -1734,6 +1734,8 @@ pub(crate) fn read_function(
             opt_cap,
             pre_opt,
             locs,
+            pgo_entry_count: None,
+            pgo_block_counts: Vec::new(),
         },
         has_alias,
     ))

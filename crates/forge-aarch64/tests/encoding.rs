@@ -2779,3 +2779,25 @@ fn three_insn_constant_pricing_pools_only_when_reused() {
     assert!(!w1.iter().any(|&w| w & 0xff00_0000 == 0x5800_0000), "single-use cost-3 const should stay inline: {w1:#x?}");
     assert_eq!(c1.len(), 16);
 }
+
+#[test]
+fn vector_umax_sub_fuses_to_neon_uqsub() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for (shape, sz_bits) in [("i8x16", 0u32 << 22), ("i16x8", 1u32 << 22)] {
+        let src = format!(
+            "func @sat(v128, v128) -> v128 export {{\nblock0(a: v128, b: v128):\n  m = vumax.{shape} a, b\n  r = visub.{shape} m, b\n  return r\n}}\n"
+        );
+        let m = parse_module(&src).unwrap();
+        let f = m.body(m.decls.func_by_name("sat").unwrap()).unwrap();
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        let words: Vec<u32> = code.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        // `uqsub Vd.<T>, Vn.<T>, Vm.<T>`: 0x6e20_2c00 | (size << 22)
+        let expected = 0x6e20_2c00 | sz_bits;
+        assert!(
+            words.iter().any(|&w| w & 0xffe0_fc00 == expected),
+            "{shape}: expected uqsub ({expected:#x}): {words:#x?}"
+        );
+    }
+}

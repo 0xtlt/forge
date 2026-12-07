@@ -30,7 +30,14 @@ pub struct AsmDesc {
     pub relocs: Vec<AsmReloc>,
     /// No `nostack`: the code may push, so it needs an aligned frame.
     pub stack: bool,
+    /// The code starts at a multiple of this (0: anywhere): the assembler padded its alignment
+    /// directives for that start. A power of two up to [`X86_ASM_MAX_ALIGN`].
+    pub align: u32,
 }
+
+/// The largest code alignment a block may ask of its function; each such block costs
+/// `align - 1` bytes of NOP padding.
+pub const X86_ASM_MAX_ALIGN: u32 = 64;
 
 fn typed(t: u8) -> Option<Type> {
     Some(match t {
@@ -48,9 +55,10 @@ fn preg(vector: bool, n: &str) -> Option<PReg> {
     Some(if vector { xmm(n) } else { PReg(n) })
 }
 
-/// The emitter's scratch registers would be overwritten between the operand moves and the code.
+/// Only the frame/stack pointers (`rsp`, `rbp`) cannot carry inline-asm operands;
+/// `r11` and `xmm15` are staged through per-asm stack slots inside `emit`.
 fn value_reg(p: PReg) -> bool {
-    p != RSP && p != RBP && p != R11 && p != XMM15
+    p != RSP && p != RBP
 }
 
 fn int(s: &str) -> Option<i64> {
@@ -72,6 +80,7 @@ pub fn parse(desc: &str) -> Option<AsmDesc> {
         .map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok())
         .collect::<Option<Vec<u8>>>()?;
     let mut d = AsmDesc { code, ..Default::default() };
+    let (mut in_scratch, mut out_scratch) = (PRegSet::EMPTY, PRegSet::EMPTY);
     for tok in tokens {
         let (head, rest) = tok.split_at_checked(1)?;
         match head {
@@ -79,8 +88,16 @@ pub fn parse(desc: &str) -> Option<AsmDesc> {
                 let ty = typed(*rest.as_bytes().first()?)?;
                 let p = preg(ty.is_float() || ty == Type::V128, &rest[1..]).filter(|p| value_reg(*p))?;
                 if head == "i" {
+                    if (p == R11 || p == XMM15) && in_scratch.contains(p) {
+                        return None;
+                    }
+                    in_scratch.insert(p);
                     d.args.push(AsmArg::Reg(ty, p));
                 } else {
+                    if (p == R11 || p == XMM15) && out_scratch.contains(p) {
+                        return None;
+                    }
+                    out_scratch.insert(p);
                     d.rets.push((ty, p));
                 }
             }
@@ -107,6 +124,10 @@ pub fn parse(desc: &str) -> Option<AsmDesc> {
                 d.relocs.push(AsmReloc { offset, kind, arg: arg.parse().ok()?, addend: int(addend)? });
             }
             "t" if rest.is_empty() => d.stack = true,
+            "a" if d.align == 0 => {
+                let a: u32 = rest.parse().ok().filter(|a: &u32| a.is_power_of_two() && (2..=X86_ASM_MAX_ALIGN).contains(a))?;
+                d.align = a;
+            }
             _ => return None,
         }
     }
@@ -127,16 +148,21 @@ mod tests {
         assert_eq!(d.rets, [(Type::I32, RAX), (Type::F64, xmm(1))]);
         assert!(d.clobbers.contains(RDX) && d.clobbers.contains(XMM15));
         assert_eq!(d.relocs, [AsmReloc { offset: 3, kind: RelocKind::X86PcRel32, arg: 1, addend: -4 }]);
-        assert!(d.stack);
+        assert!(d.stack && d.align == 0);
+        assert_eq!(parse("90_a32").unwrap().align, 32);
+        assert_eq!(parse("90_t_a2").unwrap().align, 2);
         assert_eq!(parse("f390").unwrap(), AsmDesc { code: vec![0xf3, 0x90], ..Default::default() });
         assert_eq!(parse("").unwrap().code, Vec::<u8>::new());
     }
 
     #[test]
-    fn rejects_frame_and_scratch_registers_and_stray_relocations() {
-        for bad in ["90_iq4", "90_oq5", "90_iq11", "90_ov15", "90_kg4", "90_kg5", "9", "90_x", "90_r0p0a0", "488d0500000000_iq0_r3p0a0", "90_s_r0p0a0"] {
+    fn rejects_frame_registers_duplicates_and_stray_relocations() {
+        for bad in ["90_iq4", "90_oq5", "90_kg4", "90_kg5", "90_iq11_iq11", "90_oq11_ol11", "90_iv15_id15", "90_ov15_os15", "9", "90_x", "90_r0p0a0", "488d0500000000_iq0_r3p0a0", "90_s_r0p0a0", "90_a0", "90_a1", "90_a3", "90_a24", "90_a128", "90_a", "90_am4", "90_a16_a16"] {
             assert!(parse(bad).is_none(), "{bad}");
         }
         assert!(parse("90_kg11").is_some());
+        let d = parse("90_iq11_oq11_iv15_od15").unwrap();
+        assert_eq!(d.args, [AsmArg::Reg(Type::I64, R11), AsmArg::Reg(Type::V128, XMM15)]);
+        assert_eq!(d.rets, [(Type::I64, R11), (Type::F64, XMM15)]);
     }
 }

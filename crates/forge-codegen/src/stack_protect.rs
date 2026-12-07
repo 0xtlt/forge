@@ -15,7 +15,8 @@
 //! `libcall_func_id(LibCall::StackChkGuard)` with signature `() -> i64`. It
 //! is not a call: the ISA lowers it in place to the platform's guard load
 //! ([`GUARD_CALL`]): `___stack_chk_guard` through the GOT on Darwin,
-//! `__stack_chk_guard` through the GOT on Linux AArch64, `%fs:0x28` on
+//! `__stack_chk_guard` through the GOT on Linux AArch64 and directly on
+//! MinGW, `%fs:0x28` on
 //! Linux x86-64, `__security_cookie` on Windows MSVC.
 //!
 //! The ISA's frame layout puts the canary slot above every other stack slot
@@ -117,10 +118,18 @@ pub fn protect(f: &Function, fail: FailHandler) -> Option<(Function, StackSlot)>
     g.blocks[fail_block.index()].insts.extend([call, trap]);
 
     // Epilogues: check before every `return`.
+    let has_pgo = !g.pgo_block_counts.is_empty();
     for b in returns {
         let ret = g.blocks[b.index()].insts.pop().expect("block ends in a return");
         let ok = g.create_block();
         g.blocks[ok.index()].cold = g.blocks[b.index()].cold;
+        if has_pgo {
+            let cnt = g.pgo_block_counts.get(b.index()).copied().unwrap_or(0);
+            if g.pgo_block_counts.len() <= ok.index() {
+                g.pgo_block_counts.resize(ok.index() + 1, 0);
+            }
+            g.pgo_block_counts[ok.index()] = cnt;
+        }
         g.blocks[ok.index()].insts.push(ret);
         let addr_inst = g.make_inst(InstData::StackAddr { slot, offset: 0 }, &[Type::I64]);
         let addr = g.first_result(addr_inst);
@@ -143,6 +152,12 @@ pub fn protect(f: &Function, fail: FailHandler) -> Option<(Function, StackSlot)>
         }
     }
     g.layout.push(fail_block);
+    if has_pgo {
+        if g.pgo_block_counts.len() <= fail_block.index() {
+            g.pgo_block_counts.resize(fail_block.index() + 1, 0);
+        }
+        g.pgo_block_counts[fail_block.index()] = 0;
+    }
     if !g.emit_order.is_empty() {
         g.emit_order.push(fail_block);
     }

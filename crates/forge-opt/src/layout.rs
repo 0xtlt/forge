@@ -32,6 +32,10 @@ fn place_blocks(f: &mut Function, decls: Option<&ModuleDecls>, place_for_emissio
     let Some(entry) = f.entry_block() else {
         return false;
     };
+    let has_pgo = crate::pgo::has_hot_pgo(f);
+    if has_pgo {
+        crate::pgo::repair_block_counts(f);
+    }
     // The lowering and emission orders use the same CFG and loop analysis.
     // Compute both before changing the layout, which invalidates the cache.
     let ana = crate::util::analyses_loops(f);
@@ -52,7 +56,13 @@ fn place_blocks(f: &mut Function, decls: Option<&ModuleDecls>, place_for_emissio
 
     let mut changed = order != f.layout;
     if place_for_emission {
-        let emit = if order.len() <= 2 { Vec::new() } else { emission_order(f, &order, cfg, dt, li, &cold, &stays, latch_weight) };
+        let emit = if order.len() <= 2 {
+            Vec::new()
+        } else if has_pgo {
+            ext_tsp_emission_order(f, &order, cfg, dt, li, &cold, latch_weight)
+        } else {
+            emission_order(f, &order, cfg, dt, li, &cold, &stays, latch_weight)
+        };
         changed |= emit != f.emit_order;
         f.emit_order = emit;
     }
@@ -70,18 +80,28 @@ pub fn compute_cold(f: &Function, decls: Option<&ModuleDecls>, post: &[Block]) -
 
 fn compute_cold_with_cfg(f: &Function, decls: Option<&ModuleDecls>, cfg: &Cfg, post: &[Block]) -> BitSet {
     let mut cold = BitSet::new(f.blocks.len());
+    let has_pgo = crate::pgo::has_hot_pgo(f);
+    let entry = f.entry_block();
     for &b in post {
         let insts = f.block_insts(b);
-        if f.blocks[b.index()].cold
-            || matches!(insts.last().map(|&i| f.inst(i)), Some(InstData::Trap { .. }))
-            || insts.iter().any(|&i| match f.inst(i) {
-                InstData::LandingPad => true,
-                InstData::Call { callee, .. } => {
-                    decls.is_some_and(|d| d.funcs.get(callee.index()).is_some_and(|d| d.cold || d.noreturn))
-                }
-                _ => false,
-            })
-        {
+        let is_trap_or_pad = matches!(insts.last().map(|&i| f.inst(i)), Some(InstData::Trap { .. }))
+            || insts.iter().any(|&i| matches!(f.inst(i), InstData::LandingPad));
+        let pgo_zero = has_pgo
+            && Some(b) != entry
+            && f.pgo_block_counts.get(b.index()).copied().unwrap_or(0) == 0;
+        let is_cold = if has_pgo {
+            pgo_zero || is_trap_or_pad
+        } else {
+            f.blocks[b.index()].cold
+                || is_trap_or_pad
+                || insts.iter().any(|&i| match f.inst(i) {
+                    InstData::Call { callee, .. } => {
+                        decls.is_some_and(|d| d.funcs.get(callee.index()).is_some_and(|d| d.cold || d.noreturn))
+                    }
+                    _ => false,
+                })
+        };
+        if is_cold {
             cold.insert(b.index());
         }
     }
@@ -310,6 +330,446 @@ fn emission_order(
     };
     repair_fallthroughs(base, &mut order, li, cold, &rotated, &fallthroughs);
     order
+}
+
+// ------------------------------------------------------------------ Ext-TSP PGO Block Layout
+
+const EXT_TSP_FWD_DIST: f64 = 1024.0;
+const EXT_TSP_BWD_DIST: f64 = 640.0;
+const EXT_TSP_FWD_WEIGHT: f64 = 0.1;
+const EXT_TSP_BWD_WEIGHT: f64 = 0.1;
+const EXT_TSP_MAX_SPLIT_LEN: usize = 64;
+const EXT_TSP_MAX_SPLIT_BLOCKS: usize = 512;
+
+#[derive(Clone, Copy)]
+struct ExtEdge {
+    src: u32,
+    dst: u32,
+    weight: f64,
+    ft_mult: f64, // 0.0 if not fallthrough-capable, 1.0 normal, 1.25 carrying latch
+}
+
+#[inline]
+fn ext_edge_score(e: ExtEdge, src_end: u32, dst_start: u32) -> f64 {
+    if src_end == dst_start && e.ft_mult > 0.0 {
+        e.weight * e.ft_mult
+    } else if dst_start >= src_end {
+        let d = (dst_start - src_end) as f64;
+        if d < EXT_TSP_FWD_DIST {
+            EXT_TSP_FWD_WEIGHT * e.weight * (1.0 - d / EXT_TSP_FWD_DIST)
+        } else {
+            0.0
+        }
+    } else {
+        let d = (src_end - dst_start) as f64;
+        if d < EXT_TSP_BWD_DIST {
+            EXT_TSP_BWD_WEIGHT * e.weight * (1.0 - d / EXT_TSP_BWD_DIST)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Newell & Pupyrev Ext-TSP basic-block layout over hot blocks using `pgo_block_counts`.
+/// Keeps entry block first, maximizes hot fallthroughs & short jumps via chain merging
+/// (with chain splitting for medium chains), sorts final hot chains by execution density,
+/// and places all zero-count cold blocks strictly at the tail.
+#[allow(clippy::too_many_arguments)]
+fn ext_tsp_emission_order(
+    f: &Function,
+    base: &[Block],
+    cfg: &Cfg,
+    dt: &DomTree,
+    li: &LoopInfo,
+    cold: &BitSet,
+    latch_weight: bool,
+) -> Vec<Block> {
+    let split = 1 + base[1..].partition_point(|b| !cold.contains(b.index()));
+    let (hot, cold_tail) = base.split_at(split);
+    let nh = hot.len();
+    if nh <= 2 {
+        return base.to_vec();
+    }
+
+    let mut local_of = vec![u32::MAX; f.blocks.len()];
+    let mut block_size = Vec::with_capacity(nh);
+    let mut block_cnt = Vec::with_capacity(nh);
+    for (idx, &b) in hot.iter().enumerate() {
+        local_of[b.index()] = idx as u32;
+        block_size.push((f.block_insts(b).len().max(1) as u32).saturating_mul(4));
+        block_cnt.push(f.pgo_block_counts.get(b.index()).copied().unwrap_or(0) as f64);
+    }
+
+    let mut headers = BitSet::new(f.blocks.len());
+    for lp in &li.loops {
+        headers.insert(lp.header.index());
+    }
+
+    // Derive directed hot edge weights from `pgo_block_counts` + CFG.
+    let mut edges: Vec<ExtEdge> = Vec::with_capacity(nh * 2);
+    let mut out_edges: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); nh];
+    let mut in_edges: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); nh];
+
+    for (u, &b) in hot.iter().enumerate() {
+        let cb = block_cnt[u];
+        if cb <= 0.0 {
+            continue;
+        }
+        let succs = cfg.succs(b);
+        if succs.is_empty() {
+            continue;
+        }
+        let term = f.terminator(b).map(|t| *f.inst(t));
+        let (first, second) = match term {
+            Some(InstData::Jump { dest } | InstData::Invoke { normal: dest, .. }) => (dest.block, Block::INVALID),
+            Some(InstData::Brif { then_dest, else_dest, .. }) => (then_dest.block, else_dest.block),
+            Some(InstData::Switch { table, .. }) => switch_fallthrough(f, &f.switches[table.index()]),
+            _ => (Block::INVALID, Block::INVALID),
+        };
+
+        // First assign exact weights to single-predecessor successors, then
+        // split remaining flow proportionally across multi-predecessor successors.
+        let mut edge_w: SmallVec<[(Block, f64); 8]> = SmallVec::new();
+        if succs.len() == 1 {
+            let s = succs[0];
+            if local_of[s.index()] != u32::MAX {
+                let cs = block_cnt[local_of[s.index()] as usize];
+                edge_w.push((s, cb.min(cs)));
+            }
+        } else {
+            let mut rem = cb;
+            let mut multi: SmallVec<[(Block, f64); 8]> = SmallVec::new();
+            let mut multi_sum = 0.0f64;
+            for &s in succs {
+                let v = local_of[s.index()];
+                if v == u32::MAX {
+                    continue;
+                }
+                let cs = block_cnt[v as usize];
+                if cs <= 0.0 {
+                    continue;
+                }
+                if cfg.preds(s).len() == 1 {
+                    let w = cb.min(cs);
+                    edge_w.push((s, w));
+                    rem = (rem - w).max(0.0);
+                } else {
+                    multi.push((s, cs));
+                    multi_sum += cs;
+                }
+            }
+            if !multi.is_empty() && rem > 0.0 && multi_sum > 0.0 {
+                for (s, cs) in multi {
+                    let w = (rem * (cs / multi_sum)).min(cs);
+                    if w > 0.0 {
+                        edge_w.push((s, w));
+                    }
+                }
+            }
+        }
+
+        for (s, w) in edge_w {
+            let v = local_of[s.index()];
+            if v == u32::MAX || v == u as u32 || w <= 0.0 {
+                continue;
+            }
+            let can_ft = s == first || s == second;
+            let is_backedge = headers.contains(s.index()) && dt.dominates(s, b);
+            let ft_mult = if !can_ft {
+                0.0
+            } else if is_backedge {
+                if latch_weight && carries(f, term, s) { 1.25 } else { 0.85 }
+            } else {
+                1.0
+            };
+            let ei = edges.len() as u32;
+            edges.push(ExtEdge { src: u as u32, dst: v, weight: w, ft_mult });
+            out_edges[u].push(ei);
+            in_edges[v as usize].push(ei);
+        }
+    }
+
+    struct Chain {
+        blocks: Vec<u32>,
+        size: u32,
+        count: f64,
+        score: f64,
+    }
+
+    let mut chains: Vec<Option<Chain>> = (0..nh)
+        .map(|u| {
+            Some(Chain {
+                blocks: vec![u as u32],
+                size: block_size[u],
+                count: block_cnt[u],
+                score: 0.0,
+            })
+        })
+        .collect();
+    let mut chain_of: Vec<usize> = (0..nh).collect();
+
+    // Scratch arrays for fast O(|X| + |Y|) Ext-TSP evaluation of candidate merged chains.
+    let mut start_off = vec![u32::MAX; nh];
+    let mut end_off = vec![0u32; nh];
+    let mut cand_buf: Vec<u32> = Vec::with_capacity(64);
+    let mut best_buf: Vec<u32> = Vec::with_capacity(64);
+
+    let eval_seq = |seq: &[u32], start_off: &mut [u32], end_off: &mut [u32]| -> f64 {
+        let mut off = 0u32;
+        for &u in seq {
+            start_off[u as usize] = off;
+            off = off.saturating_add(block_size[u as usize]);
+            end_off[u as usize] = off;
+        }
+        let mut total = 0.0f64;
+        for &u in seq {
+            let ue = end_off[u as usize];
+            for &ei in &out_edges[u as usize] {
+                let e = edges[ei as usize];
+                let vs = start_off[e.dst as usize];
+                if vs != u32::MAX {
+                    total += ext_edge_score(e, ue, vs);
+                }
+            }
+        }
+        for &u in seq {
+            start_off[u as usize] = u32::MAX;
+        }
+        total
+    };
+
+    // Fast path for huge functions: greedy fallthrough chaining by descending edge weight,
+    // avoiding O(N^2) candidate scans while preserving hot fallthroughs and density sort.
+    if nh > EXT_TSP_MAX_SPLIT_BLOCKS {
+        let mut edge_order: Vec<usize> = (0..edges.len()).collect();
+        edge_order.sort_unstable_by(|&a, &b| {
+            let ea = edges[a];
+            let eb = edges[b];
+            let sa = ea.weight * ea.ft_mult.max(0.1);
+            let sb = eb.weight * eb.ft_mult.max(0.1);
+            sb.total_cmp(&sa)
+                .then(ea.src.cmp(&eb.src))
+                .then(ea.dst.cmp(&eb.dst))
+        });
+        for ei in edge_order {
+            let e = edges[ei];
+            let cx = chain_of[e.src as usize];
+            let cy = chain_of[e.dst as usize];
+            if cx == cy || cy == chain_of[0] {
+                continue;
+            }
+            let x_ref = chains[cx].as_ref().unwrap();
+            let y_ref = chains[cy].as_ref().unwrap();
+            if *x_ref.blocks.last().unwrap() != e.src || y_ref.blocks[0] != e.dst {
+                continue;
+            }
+            let y = chains[cy].take().unwrap();
+            let x = chains[cx].as_mut().unwrap();
+            for &u in &y.blocks {
+                chain_of[u as usize] = cx;
+            }
+            x.blocks.extend_from_slice(&y.blocks);
+            x.size = x.size.saturating_add(y.size);
+            x.count += y.count;
+        }
+    } else {
+        // Full Ext-TSP iterative chain merging with chain splitting.
+        let mut seen_pair: Vec<u32> = vec![0; nh];
+        let mut stamp = 0u32;
+        let mut split_pts: SmallVec<[usize; 16]> = SmallVec::new();
+
+        loop {
+            let mut best_gain = 1e-9f64;
+            let mut best_pair: Option<(usize, usize, f64)> = None;
+            best_buf.clear();
+
+            for cx in 0..nh {
+                let Some(x) = chains[cx].as_ref() else { continue };
+                stamp = stamp.wrapping_add(1);
+                if stamp == 0 {
+                    seen_pair.fill(0);
+                    stamp = 1;
+                }
+                seen_pair[cx] = stamp;
+
+                // Visit neighbor chains connected to `x` by an outgoing edge.
+                let mut neighbors: SmallVec<[usize; 16]> = SmallVec::new();
+                for &u in &x.blocks {
+                    for &ei in &out_edges[u as usize] {
+                        let cy = chain_of[edges[ei as usize].dst as usize];
+                        if seen_pair[cy] != stamp {
+                            seen_pair[cy] = stamp;
+                            neighbors.push(cy);
+                        }
+                    }
+                }
+                if neighbors.is_empty() {
+                    continue;
+                }
+                let x_has_entry = x.blocks[0] == 0;
+
+                for cy in neighbors {
+                    let Some(y) = chains[cy].as_ref() else { continue };
+                    let y_has_entry = y.blocks[0] == 0;
+                    let base_score = x.score + y.score;
+
+                    // Helper to evaluate a candidate order in `cand_buf`.
+                    let mut try_cand = |buf: &[u32], best_gain: &mut f64, best_pair: &mut Option<(usize, usize, f64)>, best_buf: &mut Vec<u32>| {
+                        let sc = eval_seq(buf, &mut start_off, &mut end_off);
+                        let gain = sc - base_score;
+                        if gain > *best_gain {
+                            *best_gain = gain;
+                            *best_pair = Some((cx, cy, sc));
+                            best_buf.clear();
+                            best_buf.extend_from_slice(buf);
+                        }
+                    };
+
+                    // 1. Direct concatenation `X + Y` (requires `Y` not to contain entry).
+                    if !y_has_entry {
+                        cand_buf.clear();
+                        cand_buf.extend_from_slice(&x.blocks);
+                        cand_buf.extend_from_slice(&y.blocks);
+                        try_cand(&cand_buf, &mut best_gain, &mut best_pair, &mut best_buf);
+                    }
+                    // 2. Reverse concatenation `Y + X` (requires `X` not to contain entry).
+                    if !x_has_entry {
+                        cand_buf.clear();
+                        cand_buf.extend_from_slice(&y.blocks);
+                        cand_buf.extend_from_slice(&x.blocks);
+                        try_cand(&cand_buf, &mut best_gain, &mut best_pair, &mut best_buf);
+                    }
+                    // 3. Ext-TSP chain splits of `X` around edges incident to `Y`.
+                    if x.blocks.len() >= 2 && x.blocks.len() + y.blocks.len() <= EXT_TSP_MAX_SPLIT_LEN {
+                        split_pts.clear();
+                        for k in 1..x.blocks.len() {
+                            let prev_u = x.blocks[k - 1];
+                            let cur_u = x.blocks[k];
+                            let connects = out_edges[prev_u as usize]
+                                .iter()
+                                .any(|&ei| chain_of[edges[ei as usize].dst as usize] == cy)
+                                || in_edges[cur_u as usize]
+                                    .iter()
+                                    .any(|&ei| chain_of[edges[ei as usize].src as usize] == cy);
+                            if connects {
+                                split_pts.push(k);
+                                if split_pts.len() >= 8 {
+                                    break;
+                                }
+                            }
+                        }
+                        for &k in &split_pts {
+                            // `X[..k] + Y + X[k..]` keeps entry at 0 when `X` has entry.
+                            if !y_has_entry {
+                                cand_buf.clear();
+                                cand_buf.extend_from_slice(&x.blocks[..k]);
+                                cand_buf.extend_from_slice(&y.blocks);
+                                cand_buf.extend_from_slice(&x.blocks[k..]);
+                                try_cand(&cand_buf, &mut best_gain, &mut best_pair, &mut best_buf);
+                            }
+                            if !x_has_entry && !y_has_entry {
+                                // `X[k..] + X[..k] + Y`
+                                cand_buf.clear();
+                                cand_buf.extend_from_slice(&x.blocks[k..]);
+                                cand_buf.extend_from_slice(&x.blocks[..k]);
+                                cand_buf.extend_from_slice(&y.blocks);
+                                try_cand(&cand_buf, &mut best_gain, &mut best_pair, &mut best_buf);
+                            }
+                            if !x_has_entry {
+                                // `Y + X[k..] + X[..k]`
+                                cand_buf.clear();
+                                cand_buf.extend_from_slice(&y.blocks);
+                                cand_buf.extend_from_slice(&x.blocks[k..]);
+                                cand_buf.extend_from_slice(&x.blocks[..k]);
+                                try_cand(&cand_buf, &mut best_gain, &mut best_pair, &mut best_buf);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some((cx, cy, new_score)) = best_pair else {
+                break;
+            };
+            let y = chains[cy].take().unwrap();
+            let x = chains[cx].as_mut().unwrap();
+            x.blocks.clear();
+            x.blocks.extend_from_slice(&best_buf);
+            x.size = x.size.saturating_add(y.size);
+            x.count += y.count;
+            x.score = new_score;
+            for &u in &x.blocks {
+                chain_of[u as usize] = cx;
+            }
+        }
+    }
+
+    // Place the entry chain first, then greedily follow the hottest outgoing edge
+    // from the last placed block to an unplaced chain (preserving `entry -> loop`
+    // fallthroughs), falling back to descending damped execution weight, followed
+    // strictly by all cold blocks.
+    let entry_chain = chain_of[0];
+    let mut result = Vec::with_capacity(base.len());
+    let mut placed = vec![false; nh];
+    let emit_chain = |cid: usize, chains: &mut [Option<Chain>], placed: &mut [bool], result: &mut Vec<Block>| -> Option<u32> {
+        placed[cid] = true;
+        let c = chains[cid].take()?;
+        let mut last_u = None;
+        for u in c.blocks {
+            result.push(hot[u as usize]);
+            last_u = Some(u);
+        }
+        last_u
+    };
+    let mut last_u = emit_chain(entry_chain, &mut chains, &mut placed, &mut result);
+    let mut remaining: Vec<usize> = (0..nh).filter(|&cid| !placed[cid] && chains[cid].is_some()).collect();
+    remaining.sort_by(|&a, &b| {
+        let ca = chains[a].as_ref().unwrap();
+        let cb = chains[b].as_ref().unwrap();
+        let da = ca.count / (ca.size.max(4) as f64).powf(0.25);
+        let db = cb.count / (cb.size.max(4) as f64).powf(0.25);
+        db.total_cmp(&da)
+            .then_with(|| cb.count.total_cmp(&ca.count))
+            .then_with(|| ca.blocks[0].cmp(&cb.blocks[0]))
+    });
+    let mut rem_idx = 0usize;
+    while rem_idx < remaining.len() {
+        let mut next_cid = None;
+        if let Some(u) = last_u {
+            let mut best_w = 0.0f64;
+            for &ei in &out_edges[u as usize] {
+                let e = edges[ei as usize];
+                let cid = chain_of[e.dst as usize];
+                if !placed[cid]
+                    && let Some(c) = chains[cid].as_ref()
+                    && c.blocks[0] == e.dst
+                    && e.weight > best_w
+                {
+                    best_w = e.weight;
+                    next_cid = Some(cid);
+                }
+            }
+        }
+        let cid = match next_cid {
+            Some(c) => c,
+            None => {
+                while rem_idx < remaining.len() && placed[remaining[rem_idx]] {
+                    rem_idx += 1;
+                }
+                if rem_idx >= remaining.len() {
+                    break;
+                }
+                let c = remaining[rem_idx];
+                rem_idx += 1;
+                c
+            }
+        };
+        last_u = emit_chain(cid, &mut chains, &mut placed, &mut result);
+    }
+    result.extend_from_slice(cold_tail);
+    debug_assert_eq!(result.len(), base.len());
+    debug_assert_eq!(result[0], base[0]);
+    result
 }
 
 /// `FORGE_NO_LATCH_WEIGHT=1`: a conditional back edge that carries values
@@ -1108,5 +1568,59 @@ block14:
             let j = i * 5;
             assert_eq!(*chunk, [blocks[j], blocks[j + 1], blocks[j + 3], blocks[j + 2], blocks[j + 4]]);
         }
+    }
+
+    #[test]
+    fn ext_tsp_orders_hot_fallthrough_chain_and_pushes_zero_count_cold_tail() {
+        let mut module = parse_module(
+            r#"
+func @pgo_layout(i32, i32) -> i32 export {
+block0(c1: i32, c2: i32):
+  brif c1, block1, block2
+block1:
+  v1 = iconst.i32 10
+  v2 = iadd c2, v1
+  jump block5(v2)
+block2:
+  brif c2, block3, block4
+block3:
+  v3 = iconst.i32 20
+  jump block5(v3)
+block4:
+  v4 = iconst.i32 30
+  v5 = imul c2, v4
+  jump block5(v5)
+block5(r: i32):
+  return r
+}
+"#,
+        )
+        .unwrap();
+        let f = module.bodies.iter_mut().flatten().next().unwrap();
+        let b = f.layout.clone();
+        // Profile: block0 -> block2 -> block4 -> block5 is hot (1000x);
+        // block1 and block3 never executed (0x). Map by actual Block::index()!
+        f.pgo_entry_count = Some(1000);
+        let mut counts = vec![0u64; f.blocks.len()];
+        for &idx in &[0usize, 2, 4, 5] {
+            counts[b[idx].index()] = 1000;
+        }
+        f.pgo_block_counts = counts;
+
+        assert!(layout(f, Some(&module.decls)));
+        verify_function(f, Some(&module.decls)).unwrap();
+        check_order(f, b[0], &b);
+
+        // Hot chain must be contiguous at the start: block0 -> block2 -> block4 -> block5.
+        assert_eq!(&f.emit_order[..4], &[b[0], b[2], b[4], b[5]]);
+        // Zero-count blocks must be strictly at the tail and marked cold.
+        let tail = &f.emit_order[4..];
+        assert!(tail.contains(&b[1]) && tail.contains(&b[3]), "expected cold tail: {:?}", f.emit_order);
+        assert!(f.blocks[b[1].index()].cold);
+        assert!(f.blocks[b[3].index()].cold);
+        assert!(!f.blocks[b[2].index()].cold);
+        assert!(!f.blocks[b[4].index()].cold);
+        // Second run must be idempotent.
+        assert!(!layout(f, Some(&module.decls)), "ext-tsp layout must be idempotent");
     }
 }

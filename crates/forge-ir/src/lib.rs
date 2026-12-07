@@ -22,6 +22,7 @@ mod function;
 mod inst;
 mod module;
 pub mod parse;
+pub mod pgo;
 pub mod print;
 pub mod sidecar;
 pub mod threads;

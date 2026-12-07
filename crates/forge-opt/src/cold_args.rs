@@ -84,9 +84,6 @@ fn net_savings(nparams: usize, fixed: &[(u8, InstData)], nsites: usize) -> isize
 }
 
 pub fn run(m: &mut Module) {
-    if !m.decls.whole_program || m.decls.debug.is_some() {
-        return;
-    }
     let funcs: Vec<(FuncId, &Function)> = m.defined_funcs().collect();
     if funcs.is_empty() {
         return;
@@ -349,6 +346,44 @@ block0(v0: i64):
             .map(|(id, _)| id)
             .expect("helper created");
         assert_eq!(m.decls.func(helper).sig.params.len(), 1);
+        assert_eq!(call(&m), expected);
+    }
+
+    #[test]
+    fn factors_cold_args_without_whole_program_and_with_line_tables() {
+        let mut m = forge_ir::parse::parse_module(
+            r#"
+func @cold(i64, i64, i64) -> i64 local cold {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = isub v0, v1
+  v4 = imul v3, v2
+  return v4
+}
+func @caller(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 2
+  v2 = iconst.i64 3
+  v3 = call @cold(v0, v1, v2)
+  v4 = call @cold(v3, v1, v2)
+  v5 = call @cold(v4, v1, v2)
+  v6 = iadd v5, v2
+  return v6
+}"#,
+        )
+        .unwrap();
+        m.decls.whole_program = false;
+        m.decls.debug = Some(Box::new(DebugInfo {
+            files: vec!["c.rs".into()],
+            ..DebugInfo::default()
+        }));
+        for f in m.bodies.iter_mut().flatten() {
+            f.locs = vec![forge_ir::pack_loc(0, 5, 1); f.insts.len()];
+        }
+        let call = |m: &Module| Interpreter::new(m).call("caller", &[Val::i64(5)]).unwrap();
+        let expected = call(&m);
+        run(&mut m);
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(m.decls.funcs.len(), 3, "expected cold_args helper even when !whole_program + debug");
         assert_eq!(call(&m), expected);
     }
 }

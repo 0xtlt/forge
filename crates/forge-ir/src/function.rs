@@ -175,6 +175,12 @@ pub struct Function {
     /// in its block.
     #[serde(with = "locs_serde")]
     pub locs: Vec<u64>,
+    /// Profile-guided function entry execution count (`FORGE_PGO_USE`); `None` when no profile applies.
+    #[serde(skip)]
+    pub pgo_entry_count: Option<u64>,
+    /// Profile-guided per-block execution counts indexed by `Block::index()`; empty when no profile applies.
+    #[serde(skip)]
+    pub pgo_block_counts: Vec<u64>,
 }
 
 /// `Function::locs` in the serde formats (`forge-lto 3`, snapshots). The

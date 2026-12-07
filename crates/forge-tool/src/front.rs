@@ -9,13 +9,15 @@
 //! untouched.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 #[cfg(unix)]
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -72,6 +74,12 @@ pub fn kind_of(subcommand: &str) -> Kind {
         "check" | "c" | "clippy" | "doc" | "d" | "rustdoc" | "fix" | "package" | "publish" => Kind::Check,
         _ => Kind::Plain,
     }
+}
+
+/// Frontend-only subcommands (`check`, `clippy`, `doc`, `fix`) that do not
+/// perform full target codegen verification builds (unlike `package`/`publish`).
+pub(crate) fn is_frontend_check(subcommand: Option<&str>) -> bool {
+    matches!(subcommand, Some("check" | "c" | "clippy" | "doc" | "d" | "rustdoc" | "fix"))
 }
 
 /// Global options affecting Cargo configuration discovery.
@@ -269,6 +277,95 @@ pub fn cargo_config_mentions(needles: &[&str]) -> bool {
     cargo_config_mentions_from(&std::env::current_dir().unwrap_or_default(), needles)
 }
 
+/// An existing `rustc-wrapper` configuration Forge overrides for this build.
+#[derive(Debug, PartialEq, Eq)]
+struct ReplacedWrapper {
+    source: &'static str,
+    value: String,
+}
+
+/// Reads an active `rustc-wrapper` from environment variables or plain Cargo
+/// config files. Returns `Err(())` when Cargo itself should resolve it
+/// (`include` directives, unreadable files, or non-string values).
+fn read_rustc_wrapper(
+    dirs: impl IntoIterator<Item = PathBuf>,
+    env_wrapper: Option<&OsStr>,
+    env_build_wrapper: Option<&OsStr>,
+) -> Result<Option<ReplacedWrapper>, ()> {
+    if let Some(val) = env_wrapper {
+        let s = val.to_string_lossy();
+        return Ok((!s.is_empty()).then(|| ReplacedWrapper { source: "RUSTC_WRAPPER", value: s.into_owned() }));
+    }
+    if let Some(val) = env_build_wrapper {
+        let s = val.to_string_lossy();
+        return Ok((!s.is_empty()).then(|| ReplacedWrapper { source: "CARGO_BUILD_RUSTC_WRAPPER", value: s.into_owned() }));
+    }
+    for dir in dirs {
+        let path = config_file(&dir);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(()),
+        };
+        let Ok(doc) = toml_edit::Document::parse(text) else { return Err(()) };
+        if let Some(wrapper) = doc.get("build").and_then(|b| b.get("rustc-wrapper")) {
+            let Some(s) = wrapper.as_str() else { return Err(()) };
+            return Ok((!s.is_empty()).then(|| ReplacedWrapper { source: "build.rustc-wrapper", value: s.to_owned() }));
+        }
+        if doc.contains_key("include") {
+            return Err(());
+        }
+    }
+    Ok(None)
+}
+
+/// Any `rustc-wrapper` Cargo would use (`RUSTC_WRAPPER`, `--config`,
+/// `CARGO_BUILD_RUSTC_WRAPPER`, or `.cargo/config.toml`).
+fn configured_rustc_wrapper(args: &CargoArgs, tc: &Toolchain) -> Option<ReplacedWrapper> {
+    if let Some(val) = std::env::var_os("RUSTC_WRAPPER") {
+        let s = val.to_string_lossy();
+        return (!s.is_empty()).then(|| ReplacedWrapper { source: "RUSTC_WRAPPER", value: s.into_owned() });
+    }
+    let Ok(place) = ConfigPlace::of(args) else { return None };
+    let query = || match query_config(tc, &args.config_args, &place, "build.rustc-wrapper") {
+        Ok(Some(Json::Str(s))) if !s.is_empty() => Some(ReplacedWrapper { source: "build.rustc-wrapper", value: s }),
+        _ => None,
+    };
+    if !args.config_args.overrides.is_empty() {
+        return query();
+    }
+    match read_rustc_wrapper(place.dirs(), None, std::env::var_os("CARGO_BUILD_RUSTC_WRAPPER").as_deref()) {
+        Ok(found) => found,
+        Err(()) => query(),
+    }
+}
+
+fn wrapper_override_note(
+    replaced: &ReplacedWrapper,
+    no_store: bool,
+    store_root: &Path,
+    native_cache_root: Option<&Path>,
+) -> String {
+    if no_store {
+        format!("replacing {}={} for this build", replaced.source, replaced.value)
+    } else if let Some(native) = native_cache_root {
+        format!(
+            "replacing {}={} for this build (first build populates {} and {})",
+            replaced.source,
+            replaced.value,
+            store_root.display(),
+            native.display(),
+        )
+    } else {
+        format!(
+            "replacing {}={} for this build (first build populates {})",
+            replaced.source,
+            replaced.value,
+            store_root.display(),
+        )
+    }
+}
+
 /// Cargo's `build.jobs`, `CARGO_BUILD_JOBS` included. As for the targets
 /// ([`effective_targets`]), plain files are read here; `--config` and included
 /// files are cargo's to resolve. `?`: cargo could not.
@@ -310,7 +407,7 @@ fn config_jobs(args: &CargoArgs, tc: &Toolchain) -> Option<String> {
 fn power_plan(parsed: &CargoArgs, tc: &Toolchain) -> Result<(Budget, Jobs), String> {
     let var = |name: &str| std::env::var(name).ok();
     let mode = Mode::choose(parsed.power.as_deref(), var("FORGE_POWER").as_deref())?;
-    let budget = Budget::of(mode, &Host).with_threads(var("FORGE_THREADS").as_deref())?;
+    let budget = Budget::of_for(mode, is_frontend_check(parsed.subcommand.as_deref()), &Host).with_threads(var("FORGE_THREADS").as_deref())?;
     let forge = var("FORGE_JOBS").filter(|v| !v.trim().is_empty());
     let cargo = if parsed.jobs.is_some() || forge.is_some() { None } else { config_jobs(parsed, tc) };
     let settings = JobSettings {
@@ -2165,11 +2262,48 @@ fn manifest_package_publishes_rlib(pkg_dir: &Path, doc: &toml_edit::Document<Str
     Some(autolib && pkg_dir.join("src/lib.rs").is_file())
 }
 
-/// Fast local check for common `[lib]` and `--workspace` / virtual-workspace
-/// manifests to avoid spawning `cargo metadata --no-deps --offline` (~19 ms).
-/// Returns `None` whenever the manifest uses features, excludes, or globs that
-/// Cargo itself should resolve.
-fn fast_workspace_rlib_selection(dir: &Path, workspace: bool) -> Option<bool> {
+fn manifest_has_path_dep_outside(pkg_dir: &Path, doc: &toml_edit::Document<String>, known: &HashSet<PathBuf>) -> bool {
+    let has_outside = |table: &toml_edit::Table| -> bool {
+        table.iter().any(|(_, item)| {
+            let Some(path) = item.get("path").and_then(|v| v.as_str()) else { return false };
+            let dep_dir = pkg_dir.join(path);
+            if known.contains(&dep_dir) {
+                return false;
+            }
+            dep_dir.canonicalize().ok().is_none_or(|c| !known.contains(&c))
+        })
+    };
+    for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(t) = doc.get(key).and_then(|v| v.as_table()) && has_outside(t) {
+            return true;
+        }
+    }
+    if let Some(ws_deps) = doc.get("workspace").and_then(|w| w.get("dependencies")).and_then(|v| v.as_table())
+        && has_outside(ws_deps)
+    {
+        return true;
+    }
+    if let Some(targets) = doc.get("target").and_then(|v| v.as_table()) {
+        for (_, target) in targets.iter() {
+            let Some(target) = target.as_table() else { continue };
+            for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(t) = target.get(key).and_then(|v| v.as_table()) && has_outside(t) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Fast local check for common `[lib]`, `-p <pkg>`, and `--workspace` /
+/// virtual-workspace manifests to avoid spawning `cargo metadata --no-deps --offline`.
+/// Returns `None` whenever the manifest uses features, excludes, implicit
+/// path-dependency members, or globs that Cargo itself should resolve.
+fn fast_workspace_rlib_selection(dir: &Path, workspace: bool, packages: &[&str]) -> Option<bool> {
+    if packages.iter().any(|p| p.contains(['*', '?', '[', '@', ':', '/', '#'])) {
+        return None;
+    }
     let doc = read_manifest(dir)?;
     let ws = doc.get("workspace").and_then(|w| w.as_table());
     if let Some(exclude) = ws.and_then(|w| w.get("exclude"))
@@ -2177,41 +2311,125 @@ fn fast_workspace_rlib_selection(dir: &Path, workspace: bool) -> Option<bool> {
     {
         return None;
     }
-    if !workspace && doc.get("package").is_some() && ws.is_none_or(|w| w.get("default-members").is_none()) {
-        return manifest_package_publishes_rlib(dir, &doc);
+    let wanted: HashSet<&str> = packages.iter().copied().collect();
+    if wanted.is_empty() {
+        if !workspace && doc.get("package").is_some() && ws.is_none_or(|w| w.get("default-members").is_none()) {
+            return manifest_package_publishes_rlib(dir, &doc);
+        }
+    } else if ws.is_none() {
+        if wanted.len() == 1
+            && let Some(name) = doc.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str())
+            && wanted.contains(name)
+        {
+            return manifest_package_publishes_rlib(dir, &doc);
+        }
+        return None;
     }
     let ws = ws?;
-    if !workspace && (doc.get("package").is_some() || ws.get("default-members").is_some()) {
+    if wanted.is_empty() && !workspace && (doc.get("package").is_some() || ws.get("default-members").is_some()) {
         return None;
     }
     let members = ws.get("members")?.as_array()?;
+    let mut member_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut push_dir = |p: PathBuf| {
+        if let Ok(canon) = p.canonicalize() {
+            if seen_dirs.insert(canon) {
+                seen_dirs.insert(p.clone());
+                member_dirs.push(p);
+            }
+        } else if seen_dirs.insert(p.clone()) {
+            member_dirs.push(p);
+        }
+    };
+    if doc.get("package").is_some() {
+        push_dir(dir.to_path_buf());
+    }
+    let mut complete = true;
     for item in members {
         let pat = item.as_str()?.trim_end_matches('/');
-        if !pat.contains(['*', '?', '[']) {
+        if pat.is_empty() || pat == "." {
+            push_dir(dir.to_path_buf());
+        } else if !pat.contains(['*', '?', '[']) {
             let mdir = dir.join(pat);
-            if let Some(mdoc) = read_manifest(&mdir)
-                && manifest_package_publishes_rlib(&mdir, &mdoc) == Some(true)
-            {
-                return Some(true);
+            if !mdir.join("Cargo.toml").is_file() {
+                return None;
             }
+            push_dir(mdir);
         } else if let Some(prefix) = pat.strip_suffix("/*")
             && !prefix.contains(['*', '?', '['])
-            && let Ok(entries) = fs::read_dir(dir.join(prefix))
         {
-            for entry in entries.flatten() {
+            let Ok(entries) = fs::read_dir(dir.join(prefix)) else {
+                return None;
+            };
+            for entry in entries {
+                let Ok(entry) = entry else { return None };
                 let path = entry.path();
-                if !path.is_dir() || entry.file_name().to_str().is_none() {
+                if !path.is_dir() {
                     continue;
                 }
-                if let Some(mdoc) = read_manifest(&path)
-                    && manifest_package_publishes_rlib(&path, &mdoc) == Some(true)
-                {
-                    return Some(true);
+                if entry.file_name().to_str().is_none() {
+                    complete = false;
+                    continue;
                 }
+                if path.join("Cargo.toml").is_file() {
+                    push_dir(path);
+                }
+            }
+        } else {
+            complete = false;
+        }
+    }
+    let mut matched: HashSet<String> = HashSet::new();
+    let mut publishes = false;
+    let mut inspected: Vec<(PathBuf, toml_edit::Document<String>)> = Vec::new();
+    let mut any_unknown = false;
+    for mdir in member_dirs {
+        let Some(mdoc) = read_manifest(&mdir) else {
+            complete = false;
+            continue;
+        };
+        if mdir != dir && mdoc.contains_key("workspace") {
+            complete = false;
+            continue;
+        }
+        let Some(name) = mdoc.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()) else {
+            complete = false;
+            continue;
+        };
+        if !wanted.is_empty() {
+            if !wanted.contains(name) {
+                continue;
+            }
+            matched.insert(name.to_owned());
+            match manifest_package_publishes_rlib(&mdir, &mdoc) {
+                Some(true) => publishes = true,
+                Some(false) => {}
+                None => return None,
+            }
+            if matched.len() == wanted.len() {
+                return Some(publishes);
+            }
+        } else {
+            match manifest_package_publishes_rlib(&mdir, &mdoc) {
+                Some(true) => return Some(true),
+                Some(false) => inspected.push((mdir, mdoc)),
+                None => any_unknown = true,
             }
         }
     }
-    None
+    if !wanted.is_empty() {
+        return (matched.len() == wanted.len()).then_some(publishes);
+    }
+    if !complete || any_unknown {
+        return None;
+    }
+    if manifest_has_path_dep_outside(dir, &doc, &seen_dirs)
+        || inspected.iter().any(|(mdir, mdoc)| manifest_has_path_dep_outside(mdir, mdoc, &seen_dirs))
+    {
+        return None;
+    }
+    Some(false)
 }
 
 /// Cargo's local metadata already contains the selected workspace's packages,
@@ -2221,8 +2439,8 @@ fn workspace_rlib_selection(tc: &Toolchain, dir: &Path, overrides: &[String], wo
     if workspace && !packages.is_empty() {
         return None;
     }
-    if overrides.is_empty() && packages.is_empty() && roots == RlibRoots::Library
-        && let Some(publishes) = fast_workspace_rlib_selection(dir, workspace)
+    if overrides.is_empty() && roots == RlibRoots::Library
+        && let Some(publishes) = fast_workspace_rlib_selection(dir, workspace, packages)
     {
         return Some(publishes);
     }
@@ -2422,6 +2640,1179 @@ fn private_session() -> Option<(crate::private_tmp::PrivateDir, PathBuf)> {
     Some((dir, log))
 }
 
+/// Resolves Cargo's build directory (where `.fingerprint/` or `build/<pkg>/<hash>/`
+/// lives) for this invocation. Uses fast local checks first and only queries
+/// Cargo config when config files or `--config` overrides mention `build-dir` or
+/// `target-dir`.
+fn resolve_build_dir(parsed: &CargoArgs, cwd: &Path, project_dir: &Path, tc: &Toolchain) -> PathBuf {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let expand_dir = |raw: PathBuf| -> PathBuf {
+        if let Some(s) = raw.to_str()
+            && s.contains("{workspace-root}")
+            && let Some(root) = workspace_root(project_dir)
+        {
+            return PathBuf::from(s.replace("{workspace-root}", &root.to_string_lossy()));
+        }
+        cwd.join(raw)
+    };
+    if let Some(dir) = var("CARGO_BUILD_BUILD_DIR") {
+        return expand_dir(dir);
+    }
+    let config_mentions = |needle: &str| {
+        parsed.config_args.overrides.iter().any(|o| o.contains(needle) || Path::new(o).is_file())
+            || cargo_config_mentions_from(cwd, &[needle])
+    };
+    let query_dir = |key: &str| -> Option<PathBuf> {
+        let place = ConfigPlace::of(parsed).ok()?;
+        match query_config(tc, &parsed.config_args, &place, key) {
+            Ok(Some(Json::Str(s))) if !s.is_empty() => Some(expand_dir(PathBuf::from(s))),
+            _ => None,
+        }
+    };
+    if config_mentions("build-dir")
+        && let Some(dir) = query_dir("build.build-dir")
+    {
+        return dir;
+    }
+    if let Some(dir) = target_dir_arg(&parsed.cargo)
+        .or_else(|| var("CARGO_TARGET_DIR"))
+        .or_else(|| var("CARGO_BUILD_TARGET_DIR"))
+    {
+        return cwd.join(dir);
+    }
+    if config_mentions("target-dir")
+        && let Some(dir) = query_dir("build.target-dir")
+    {
+        return dir;
+    }
+    workspace_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf()).join("target")
+}
+
+fn profile_dir_name<'a>(manifest: Option<&'a toml_edit::Document<String>>, profile: &'a str) -> &'a str {
+    if let Some(name) = manifest
+        .and_then(|doc| doc.get("profile"))
+        .and_then(|p| p.get(profile))
+        .and_then(|p| p.get("dir-name"))
+        .and_then(|v| v.as_str())
+    {
+        return name;
+    }
+    match profile {
+        "dev" | "test" => "debug",
+        "bench" => "release",
+        name => name,
+    }
+}
+
+const FP_SCAN_CACHE_FILE: &str = ".forge-fp-scan";
+#[cfg(unix)]
+const FP_SCAN_CACHE_MAGIC: &[u8; 5] = b"FFPS\x01";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    #[cfg(unix)]
+    fn from_metadata(md: &fs::Metadata) -> Option<Self> {
+        Some(Self {
+            dev: md.dev(),
+            ino: md.ino(),
+            len: md.len(),
+            mtime: md.mtime(),
+            mtime_nsec: md.mtime_nsec(),
+            ctime: md.ctime(),
+            ctime_nsec: md.ctime_nsec(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn from_metadata(_md: &fs::Metadata) -> Option<Self> {
+        None
+    }
+
+    #[cfg(unix)]
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.dev.to_le_bytes());
+        out.extend_from_slice(&self.ino.to_le_bytes());
+        out.extend_from_slice(&self.len.to_le_bytes());
+        out.extend_from_slice(&self.mtime.to_le_bytes());
+        out.extend_from_slice(&self.mtime_nsec.to_le_bytes());
+        out.extend_from_slice(&self.ctime.to_le_bytes());
+        out.extend_from_slice(&self.ctime_nsec.to_le_bytes());
+    }
+
+    #[cfg(unix)]
+    fn decode(bytes: &[u8], pos: &mut usize) -> Option<Self> {
+        let take_u64 = |pos: &mut usize| -> Option<u64> {
+            let slice: [u8; 8] = bytes.get(*pos..*pos + 8)?.try_into().ok()?;
+            *pos += 8;
+            Some(u64::from_le_bytes(slice))
+        };
+        let take_i64 = |pos: &mut usize| -> Option<i64> {
+            let slice: [u8; 8] = bytes.get(*pos..*pos + 8)?.try_into().ok()?;
+            *pos += 8;
+            Some(i64::from_le_bytes(slice))
+        };
+        Some(Self {
+            dev: take_u64(pos)?,
+            ino: take_u64(pos)?,
+            len: take_u64(pos)?,
+            mtime: take_i64(pos)?,
+            mtime_nsec: take_i64(pos)?,
+            ctime: take_i64(pos)?,
+            ctime_nsec: take_i64(pos)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum WatchedDirKind {
+    Root = 0,
+    Pkg = 1,
+    OtherHashDir = 2,
+    FpFineGrained = 3,
+    FpClassic = 4,
+}
+
+#[cfg(unix)]
+impl WatchedDirKind {
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Root),
+            1 => Some(Self::Pkg),
+            2 => Some(Self::OtherHashDir),
+            3 => Some(Self::FpFineGrained),
+            4 => Some(Self::FpClassic),
+            _ => None,
+        }
+    }
+}
+
+struct WatchedDir {
+    kind: WatchedDirKind,
+    rel_path: OsString,
+    stamp: Option<FileStamp>,
+}
+
+struct WatchedUnit {
+    dir_idx: u32,
+    dep_name: OsString,
+    stamp: FileStamp,
+}
+
+struct FpScanCache {
+    flags: u8,
+    non_forge_lib_hashes: Vec<u64>,
+    dirs: Vec<WatchedDir>,
+    units: Vec<WatchedUnit>,
+}
+
+#[cfg(unix)]
+impl FpScanCache {
+    fn encode(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.dirs.len() * 96 + self.units.len() * 80 + 64);
+        out.extend_from_slice(FP_SCAN_CACHE_MAGIC);
+        out.push(self.flags);
+        out.extend_from_slice(&u32::try_from(self.non_forge_lib_hashes.len()).ok()?.to_le_bytes());
+        for &h in &self.non_forge_lib_hashes {
+            out.extend_from_slice(&h.to_le_bytes());
+        }
+        out.extend_from_slice(&u32::try_from(self.dirs.len()).ok()?.to_le_bytes());
+        for d in &self.dirs {
+            out.push(d.kind as u8);
+            let raw = d.rel_path.as_bytes();
+            out.extend_from_slice(&u16::try_from(raw.len()).ok()?.to_le_bytes());
+            out.extend_from_slice(raw);
+            match d.stamp {
+                None => out.push(0),
+                Some(st) => {
+                    out.push(1);
+                    st.encode(&mut out);
+                }
+            }
+        }
+        out.extend_from_slice(&u32::try_from(self.units.len()).ok()?.to_le_bytes());
+        for u in &self.units {
+            out.extend_from_slice(&u.dir_idx.to_le_bytes());
+            let raw = u.dep_name.as_bytes();
+            out.extend_from_slice(&u16::try_from(raw.len()).ok()?.to_le_bytes());
+            out.extend_from_slice(raw);
+            u.stamp.encode(&mut out);
+        }
+        Some(out)
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.get(..FP_SCAN_CACHE_MAGIC.len()) != Some(FP_SCAN_CACHE_MAGIC) {
+            return None;
+        }
+        let mut pos = FP_SCAN_CACHE_MAGIC.len();
+        let take_u8 = |pos: &mut usize| -> Option<u8> {
+            let b = *bytes.get(*pos)?;
+            *pos += 1;
+            Some(b)
+        };
+        let take_u16 = |pos: &mut usize| -> Option<u16> {
+            let s: [u8; 2] = bytes.get(*pos..*pos + 2)?.try_into().ok()?;
+            *pos += 2;
+            Some(u16::from_le_bytes(s))
+        };
+        let take_u32 = |pos: &mut usize| -> Option<u32> {
+            let s: [u8; 4] = bytes.get(*pos..*pos + 4)?.try_into().ok()?;
+            *pos += 4;
+            Some(u32::from_le_bytes(s))
+        };
+        let take_u64 = |pos: &mut usize| -> Option<u64> {
+            let s: [u8; 8] = bytes.get(*pos..*pos + 8)?.try_into().ok()?;
+            *pos += 8;
+            Some(u64::from_le_bytes(s))
+        };
+        let flags = take_u8(&mut pos)?;
+        let lib_count = take_u32(&mut pos)? as usize;
+        let mut non_forge_lib_hashes = Vec::with_capacity(lib_count.min(1024));
+        for _ in 0..lib_count {
+            non_forge_lib_hashes.push(take_u64(&mut pos)?);
+        }
+        let dir_count = take_u32(&mut pos)? as usize;
+        let mut dirs = Vec::with_capacity(dir_count.min(4096));
+        for _ in 0..dir_count {
+            let kind = WatchedDirKind::from_u8(take_u8(&mut pos)?)?;
+            let path_len = take_u16(&mut pos)? as usize;
+            let raw = bytes.get(pos..pos + path_len)?;
+            pos += path_len;
+            let rel_path = OsString::from_vec(raw.to_vec());
+            let stamp = match take_u8(&mut pos)? {
+                0 => None,
+                1 => Some(FileStamp::decode(bytes, &mut pos)?),
+                _ => return None,
+            };
+            dirs.push(WatchedDir { kind, rel_path, stamp });
+        }
+        let unit_count = take_u32(&mut pos)? as usize;
+        let mut units = Vec::with_capacity(unit_count.min(4096));
+        for _ in 0..unit_count {
+            let dir_idx = take_u32(&mut pos)?;
+            if dir_idx as usize >= dirs.len() {
+                return None;
+            }
+            let name_len = take_u16(&mut pos)? as usize;
+            let raw = bytes.get(pos..pos + name_len)?;
+            pos += name_len;
+            let dep_name = OsString::from_vec(raw.to_vec());
+            let stamp = FileStamp::decode(bytes, &mut pos)?;
+            units.push(WatchedUnit { dir_idx, dep_name, stamp });
+        }
+        if pos != bytes.len() {
+            return None;
+        }
+        Some(Self { flags, non_forge_lib_hashes, dirs, units })
+    }
+}
+
+#[cfg(unix)]
+fn write_fp_scan_cache(profile_dir: &Path, cache: &FpScanCache) {
+    let Some(bytes) = cache.encode() else { return };
+    let path = profile_dir.join(FP_SCAN_CACHE_FILE);
+    let (tmp, mut file) = loop {
+        let tmp = store::temp_sibling(&path);
+        if tmp == path {
+            continue;
+        }
+        match fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return,
+        }
+    };
+    let result = file.write_all(&bytes);
+    drop(file);
+    if result.and_then(|_| fs::rename(&tmp, &path)).is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+}
+
+#[cfg(not(unix))]
+fn write_fp_scan_cache(_profile_dir: &Path, _cache: &FpScanCache) {}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ScanOutcome {
+    CacheHit,
+    CleanWritten,
+    NeedsPostBuildRefresh,
+}
+
+fn fp_scan_flags(include_host_macros: bool, host_macros_only: bool) -> u8 {
+    (include_host_macros as u8) | ((host_macros_only as u8) << 1)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnitLayout {
+    FineGrained,
+    Classic,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnitClass {
+    CheckOnly,
+    BuildScript,
+    ProcMacro,
+    Lib,
+    TargetCodegen,
+}
+
+struct DiscoveredUnit {
+    out_dir: Option<PathBuf>,
+    unit_hash: String,
+    fp_stem: String,
+    hash_file: PathBuf,
+    dep_file: PathBuf,
+    json_file: PathBuf,
+    has_forge_dep: bool,
+    layout: UnitLayout,
+    dir_idx: u32,
+    dep_name: OsString,
+    dep_stamp: Option<FileStamp>,
+}
+
+struct FingerprintMeta {
+    profile: u64,
+    dep_hashes: Vec<u64>,
+}
+
+fn is_hex16(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_fingerprint_hash(path: &Path) -> Option<u64> {
+    let text = fs::read_to_string(path).ok()?;
+    let hex = text.trim();
+    if hex.len() != 16 {
+        return None;
+    }
+    let mut bytes = [0u8; 8];
+    for (i, slot) in bytes.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(u64::from_le_bytes(bytes))
+}
+
+fn parse_fingerprint_json(path: &Path) -> Option<FingerprintMeta> {
+    let text = fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let profile = val.get("profile")?.as_u64()?;
+    let dep_hashes = val
+        .get("deps")
+        .and_then(|d| d.as_array())
+        .map(|arr| arr.iter().filter_map(|item| item.as_array()?.get(3)?.as_u64()).collect())
+        .unwrap_or_default();
+    Some(FingerprintMeta { profile, dep_hashes })
+}
+
+fn invalidate_unit(u: &DiscoveredUnit) {
+    let _ = fs::remove_file(&u.hash_file);
+    let _ = fs::remove_file(&u.dep_file);
+}
+
+fn proc_macro_cache_file(artifact: &Path) -> PathBuf {
+    let mut name = artifact.file_name().unwrap_or_default().to_os_string();
+    name.push(".proc-macro");
+    artifact.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name)
+}
+
+fn is_proc_macro_dylib(path: &Path) -> bool {
+    let started = SystemTime::now();
+    let cache = proc_macro_cache_file(path);
+    if let Ok(md) = fs::metadata(path)
+        && store::settled(&md, started)
+        && let Some(cur_stamp) = crate::wrapper::extern_stamp(&md)
+        && let Ok(text) = fs::read_to_string(&cache)
+        && let Some(rest) = text.trim_end().strip_prefix("1\t")
+        && let Some((flag, recorded_stamp)) = rest.split_once('\t')
+        && recorded_stamp == cur_stamp
+    {
+        match flag {
+            "0" => return false,
+            "1" => return true,
+            _ => {}
+        }
+    }
+    let Ok((data, stamp)) = crate::wrapper::read_with_stamp(path) else {
+        return false;
+    };
+    let is_pm = crate::wrapper::contains(&data, b"__rustc_proc_macro_decls_");
+    if let Some(st) = stamp {
+        let _ = crate::wrapper::write_artifact_record(&cache, &format!("1\t{}\t{st}\n", is_pm as u8));
+    }
+    is_pm
+}
+
+fn depfile_target_paths(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((target, deps)) = line.split_once(": ") else { continue };
+        if deps.trim().is_empty() {
+            continue;
+        }
+        out.push(PathBuf::from(target.replace("\\ ", " ")));
+    }
+    out
+}
+
+fn classify_artifact_paths(paths: impl IntoIterator<Item = PathBuf>, fp_stem: &str) -> UnitClass {
+    let mut has_codegen = false;
+    let mut has_rmeta = false;
+    let mut non_dylib_codegen = false;
+    let mut dylib_artifact: Option<PathBuf> = None;
+
+    for path in paths {
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else { continue };
+        if name.starts_with('.') || name.ends_with(".dll.lib") {
+            continue;
+        }
+        match path.extension().and_then(OsStr::to_str) {
+            Some("d" | "pdb" | "dwp" | "forge-lto" | "o" | "obj" | "exp") => {}
+            Some("rmeta") => has_rmeta = true,
+            Some("dylib" | "so" | "dll") => {
+                has_codegen = true;
+                dylib_artifact = Some(path);
+            }
+            _ => {
+                has_codegen = true;
+                non_dylib_codegen = true;
+            }
+        }
+    }
+
+    if !has_codegen {
+        return UnitClass::CheckOnly;
+    }
+    if !has_rmeta && !non_dylib_codegen && dylib_artifact.as_deref().is_some_and(is_proc_macro_dylib) {
+        return UnitClass::ProcMacro;
+    }
+    if fp_stem.starts_with("lib-") {
+        UnitClass::Lib
+    } else {
+        UnitClass::TargetCodegen
+    }
+}
+
+struct DiscoverState {
+    scan_started: SystemTime,
+    all_settled: bool,
+    units: Vec<DiscoveredUnit>,
+}
+
+fn discover_units_in_fp_dir(
+    fp_dir: &Path,
+    out_dir: Option<PathBuf>,
+    unit_hash: &str,
+    layout: UnitLayout,
+    dir_idx: u32,
+    state: &mut DiscoverState,
+) {
+    let Ok(entries) = fs::read_dir(fp_dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(fp_stem) = name.strip_suffix(".json") else { continue };
+        if fp_stem.starts_with("run-build-script-") || fp_stem.starts_with("doc-") {
+            continue;
+        }
+        let hash_file = fp_dir.join(fp_stem);
+        if !hash_file.is_file() {
+            continue;
+        }
+        let dep_name = OsString::from(format!("dep-{fp_stem}"));
+        let dep_file = fp_dir.join(&dep_name);
+        let Ok(mut f) = fs::File::open(&dep_file) else { continue };
+        let mut dep_bytes = Vec::new();
+        if f.read_to_end(&mut dep_bytes).is_err() {
+            continue;
+        }
+        let dep_stamp = f
+            .metadata()
+            .ok()
+            .filter(|m| dep_bytes.len() as u64 == m.len() && store::settled(m, state.scan_started))
+            .and_then(|m| FileStamp::from_metadata(&m));
+        if dep_stamp.is_none() {
+            state.all_settled = false;
+        }
+        let has_forge_dep = crate::wrapper::contains(&dep_bytes, b"__FORGE_CONFIG_ID");
+        state.units.push(DiscoveredUnit {
+            out_dir: out_dir.clone(),
+            unit_hash: unit_hash.to_owned(),
+            fp_stem: fp_stem.to_owned(),
+            hash_file,
+            dep_file,
+            json_file: entry.path(),
+            has_forge_dep,
+            layout,
+            dir_idx,
+            dep_name,
+            dep_stamp,
+        });
+    }
+}
+
+#[cfg(unix)]
+fn try_fp_scan_cache(profile_dir: &Path, flags: u8, scan_started: SystemTime) -> bool {
+    let cache_path = profile_dir.join(FP_SCAN_CACHE_FILE);
+    let Ok(raw) = fs::read(&cache_path) else { return false };
+    let Some(mut cache) = FpScanCache::decode(&raw) else { return false };
+    if cache.flags != flags {
+        return false;
+    }
+
+    let mut path_buf = PathBuf::with_capacity(profile_dir.as_os_str().len() + 96);
+    let mut changed_fp_dirs: HashSet<usize> = HashSet::new();
+
+    for (idx, dir) in cache.dirs.iter().enumerate() {
+        path_buf.clear();
+        path_buf.push(profile_dir);
+        path_buf.push(&dir.rel_path);
+        match dir.stamp {
+            None => match fs::metadata(&path_buf) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                _ => return false,
+            },
+            Some(expected) => {
+                let matched = fs::metadata(&path_buf).ok().is_some_and(|md| {
+                    store::settled(&md, scan_started) && FileStamp::from_metadata(&md) == Some(expected)
+                });
+                if !matched {
+                    match dir.kind {
+                        WatchedDirKind::Root | WatchedDirKind::Pkg | WatchedDirKind::OtherHashDir => return false,
+                        WatchedDirKind::FpFineGrained | WatchedDirKind::FpClassic => {
+                            changed_fp_dirs.insert(idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for unit in &cache.units {
+        let dir_idx = unit.dir_idx as usize;
+        if changed_fp_dirs.contains(&dir_idx) {
+            continue;
+        }
+        path_buf.clear();
+        path_buf.push(profile_dir);
+        path_buf.push(&cache.dirs[dir_idx].rel_path);
+        path_buf.push(&unit.dep_name);
+        let matched = fs::metadata(&path_buf).ok().is_some_and(|md| {
+            store::settled(&md, scan_started) && FileStamp::from_metadata(&md) == Some(unit.stamp)
+        });
+        if !matched {
+            changed_fp_dirs.insert(dir_idx);
+        }
+    }
+
+    if changed_fp_dirs.is_empty() {
+        return true;
+    }
+
+    // Incremental fast path: when only a handful of fingerprint dirs changed
+    // (e.g. an edit-compile loop rebuilding 1-2 crates with Forge or rust-analyzer
+    // updating a check-only unit), inspect only those dirs instead of rescanning
+    // the whole profile directory.
+    if changed_fp_dirs.len() > 32 {
+        return false;
+    }
+    let non_forge_lib_set: HashSet<u64> = cache.non_forge_lib_hashes.iter().copied().collect();
+    let empty_classic_depfiles: HashMap<(bool, String), PathBuf> = HashMap::new();
+    let mut all_settled = true;
+    let mut new_dir_stamps: HashMap<usize, FileStamp> = HashMap::with_capacity(changed_fp_dirs.len());
+    let mut new_units: Vec<WatchedUnit> = Vec::new();
+
+    for &dir_idx in &changed_fp_dirs {
+        let dir = &cache.dirs[dir_idx];
+        let fp_dir = profile_dir.join(&dir.rel_path);
+        let Ok(md) = fs::metadata(&fp_dir) else { return false };
+        if !md.is_dir() {
+            return false;
+        }
+        let Some(new_stamp) = FileStamp::from_metadata(&md) else { return false };
+        if !store::settled(&md, scan_started) {
+            all_settled = false;
+        }
+        new_dir_stamps.insert(dir_idx, new_stamp);
+
+        let (layout, out_dir, unit_hash) = match dir.kind {
+            WatchedDirKind::FpFineGrained => {
+                let Some(hash_dir) = fp_dir.parent() else { return false };
+                let Some(unit_hash) = hash_dir.file_name().and_then(OsStr::to_str) else { return false };
+                (UnitLayout::FineGrained, Some(hash_dir.join("out")), unit_hash.to_owned())
+            }
+            WatchedDirKind::FpClassic => {
+                let Some(name) = fp_dir.file_name().and_then(OsStr::to_str) else { return false };
+                let Some((_, unit_hash)) = name.rsplit_once('-') else { return false };
+                (UnitLayout::Classic, None, unit_hash.to_owned())
+            }
+            _ => return false,
+        };
+
+        let mut discovered = DiscoverState { scan_started, all_settled, units: Vec::new() };
+        discover_units_in_fp_dir(
+            &fp_dir,
+            out_dir,
+            &unit_hash,
+            layout,
+            dir_idx as u32,
+            &mut discovered,
+        );
+        all_settled = discovered.all_settled;
+
+        for u in &discovered.units {
+            if u.has_forge_dep {
+                if !non_forge_lib_set.is_empty() {
+                    let Some(meta) = parse_fingerprint_json(&u.json_file) else { return false };
+                    if meta.dep_hashes.iter().any(|h| non_forge_lib_set.contains(h)) {
+                        return false;
+                    }
+                }
+            } else if layout == UnitLayout::FineGrained {
+                if classify_unit(u, &empty_classic_depfiles) != UnitClass::CheckOnly {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            if let Some(st) = u.dep_stamp {
+                new_units.push(WatchedUnit { dir_idx: u.dir_idx, dep_name: u.dep_name.clone(), stamp: st });
+            }
+        }
+    }
+
+    if all_settled {
+        for (dir_idx, st) in new_dir_stamps {
+            cache.dirs[dir_idx].stamp = Some(st);
+        }
+        cache.units.retain(|u| !changed_fp_dirs.contains(&(u.dir_idx as usize)));
+        cache.units.extend(new_units);
+        write_fp_scan_cache(profile_dir, &cache);
+    }
+    true
+}
+
+#[cfg(not(unix))]
+fn try_fp_scan_cache(_profile_dir: &Path, _flags: u8, _scan_started: SystemTime) -> bool {
+    false
+}
+
+fn index_classic_depfiles(dir: &Path, is_example: bool, map: &mut HashMap<(bool, String), PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(stem) = name.strip_suffix(".d") else { continue };
+        let Some((_, hash)) = stem.rsplit_once('-') else { continue };
+        if is_hex16(hash) {
+            map.insert((is_example, hash.to_owned()), entry.path());
+        }
+    }
+}
+
+fn classify_unit(u: &DiscoveredUnit, classic_depfiles: &HashMap<(bool, String), PathBuf>) -> UnitClass {
+    if u.fp_stem.starts_with("build-script-") {
+        return UnitClass::BuildScript;
+    }
+    match u.layout {
+        UnitLayout::FineGrained => {
+            let Some(out_dir) = u.out_dir.as_deref() else { return UnitClass::CheckOnly };
+            let Ok(entries) = fs::read_dir(out_dir) else { return UnitClass::CheckOnly };
+            let paths = entries.flatten().filter_map(|e| {
+                let ft = e.file_type().ok()?;
+                (!ft.is_dir()).then(|| e.path())
+            });
+            classify_artifact_paths(paths, &u.fp_stem)
+        }
+        UnitLayout::Classic => {
+            let is_example = u.fp_stem.starts_with("example-");
+            let Some(dep_path) = classic_depfiles.get(&(is_example, u.unit_hash.clone())) else {
+                return UnitClass::CheckOnly;
+            };
+            let Ok(text) = fs::read_to_string(dep_path) else { return UnitClass::CheckOnly };
+            classify_artifact_paths(depfile_target_paths(&text), &u.fp_stem)
+        }
+    }
+}
+
+/// Invalidates Cargo fingerprints for target codegen units in `profile_dir`
+/// that were built by plain `cargo` (LLVM, lacking `__FORGE_CONFIG_ID` in their
+/// recorded dep-info), while preserving check-only `.rmeta` units, build
+/// scripts, proc-macros (unless `include_host_macros`), and host-only
+/// dependencies so `cargo check` ↔ `forge check` and `cargo check` ↔ `forge build`
+/// never thrash.
+fn invalidate_plain_cargo_units(profile_dir: &Path, include_host_macros: bool, host_macros_only: bool) -> ScanOutcome {
+    scan_plain_cargo_units(profile_dir, include_host_macros, host_macros_only, true)
+}
+
+fn refresh_plain_cargo_scan_cache(profile_dir: &Path, include_host_macros: bool, host_macros_only: bool) {
+    let _ = scan_plain_cargo_units(profile_dir, include_host_macros, host_macros_only, false);
+}
+
+fn scan_plain_cargo_units(
+    profile_dir: &Path,
+    include_host_macros: bool,
+    host_macros_only: bool,
+    invalidate: bool,
+) -> ScanOutcome {
+    if !profile_dir.is_dir() {
+        return ScanOutcome::NeedsPostBuildRefresh;
+    }
+    let scan_started = SystemTime::now();
+    let flags = fp_scan_flags(include_host_macros, host_macros_only);
+    if try_fp_scan_cache(profile_dir, flags, scan_started) {
+        return ScanOutcome::CacheHit;
+    }
+
+    let mut discover = DiscoverState { scan_started, all_settled: cfg!(unix), units: Vec::new() };
+    let mut watched_dirs = Vec::new();
+
+    let record_dir = |watched_dirs: &mut Vec<WatchedDir>,
+                      all_settled: &mut bool,
+                      kind: WatchedDirKind,
+                      rel_path: OsString,
+                      md: Option<&fs::Metadata>|
+     -> u32 {
+        let stamp = match md {
+            Some(m) => {
+                if !store::settled(m, scan_started) {
+                    *all_settled = false;
+                }
+                let st = FileStamp::from_metadata(m);
+                if st.is_none() {
+                    *all_settled = false;
+                }
+                st
+            }
+            None => None,
+        };
+        let idx = watched_dirs.len() as u32;
+        watched_dirs.push(WatchedDir { kind, rel_path, stamp });
+        idx
+    };
+
+    // Cargo 1.100+ fine-grained layout: `<profile>/build/<pkg>/<hash>/{fingerprint,out}`.
+    let build_dir = profile_dir.join("build");
+    match fs::metadata(&build_dir) {
+        Ok(md) if md.is_dir() => {
+            record_dir(&mut watched_dirs, &mut discover.all_settled, WatchedDirKind::Root, OsString::from("build"), Some(&md));
+            if let Ok(pkgs) = fs::read_dir(&build_dir) {
+                for pkg in pkgs.flatten() {
+                    let pkg_path = pkg.path();
+                    let Ok(pkg_md) = fs::metadata(&pkg_path) else { continue };
+                    if !pkg_md.is_dir() {
+                        continue;
+                    }
+                    let mut pkg_rel = PathBuf::from("build");
+                    pkg_rel.push(pkg.file_name());
+                    record_dir(
+                        &mut watched_dirs,
+                        &mut discover.all_settled,
+                        WatchedDirKind::Pkg,
+                        pkg_rel.clone().into_os_string(),
+                        Some(&pkg_md),
+                    );
+                    let Ok(hashes) = fs::read_dir(&pkg_path) else { continue };
+                    for hash_entry in hashes.flatten() {
+                        let hash_name = hash_entry.file_name();
+                        let Some(unit_hash) = hash_name.to_str() else { continue };
+                        let hash_path = hash_entry.path();
+                        let fp_dir = hash_path.join("fingerprint");
+                        match fs::metadata(&fp_dir) {
+                            Ok(fp_md) if fp_md.is_dir() => {
+                                let fp_rel = pkg_rel.join(&hash_name).join("fingerprint");
+                                let dir_idx = record_dir(
+                                    &mut watched_dirs,
+                                    &mut discover.all_settled,
+                                    WatchedDirKind::FpFineGrained,
+                                    fp_rel.into_os_string(),
+                                    Some(&fp_md),
+                                );
+                                discover_units_in_fp_dir(
+                                    &fp_dir,
+                                    Some(hash_path.join("out")),
+                                    unit_hash,
+                                    UnitLayout::FineGrained,
+                                    dir_idx,
+                                    &mut discover,
+                                );
+                            }
+                            _ => {
+                                if let Ok(hash_md) = fs::metadata(&hash_path)
+                                    && hash_md.is_dir()
+                                {
+                                    let hash_rel = pkg_rel.join(&hash_name);
+                                    record_dir(
+                                        &mut watched_dirs,
+                                        &mut discover.all_settled,
+                                        WatchedDirKind::OtherHashDir,
+                                        hash_rel.into_os_string(),
+                                        Some(&hash_md),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            record_dir(&mut watched_dirs, &mut discover.all_settled, WatchedDirKind::Root, OsString::from("build"), None);
+        }
+        _ => {
+            discover.all_settled = false;
+        }
+    }
+
+    // Classic Cargo layout: `<profile>/.fingerprint/<pkg>-<hash>/` + `deps/`.
+    let fp_root = profile_dir.join(".fingerprint");
+    match fs::metadata(&fp_root) {
+        Ok(md) if md.is_dir() => {
+            record_dir(
+                &mut watched_dirs,
+                &mut discover.all_settled,
+                WatchedDirKind::Root,
+                OsString::from(".fingerprint"),
+                Some(&md),
+            );
+            if let Ok(entries) = fs::read_dir(&fp_root) {
+                for entry in entries.flatten() {
+                    let dir_path = entry.path();
+                    let Ok(dir_md) = fs::metadata(&dir_path) else { continue };
+                    if !dir_md.is_dir() {
+                        continue;
+                    }
+                    let name = entry.file_name();
+                    let Some(name_str) = name.to_str() else { continue };
+                    let Some((_, unit_hash)) = name_str.rsplit_once('-') else { continue };
+                    if !is_hex16(unit_hash) {
+                        continue;
+                    }
+                    let fp_rel = Path::new(".fingerprint").join(&name);
+                    let dir_idx = record_dir(
+                        &mut watched_dirs,
+                        &mut discover.all_settled,
+                        WatchedDirKind::FpClassic,
+                        fp_rel.into_os_string(),
+                        Some(&dir_md),
+                    );
+                    discover_units_in_fp_dir(
+                        &dir_path,
+                        None,
+                        unit_hash,
+                        UnitLayout::Classic,
+                        dir_idx,
+                        &mut discover,
+                    );
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            record_dir(
+                &mut watched_dirs,
+                &mut discover.all_settled,
+                WatchedDirKind::Root,
+                OsString::from(".fingerprint"),
+                None,
+            );
+        }
+        _ => {
+            discover.all_settled = false;
+        }
+    }
+    let DiscoverState { mut all_settled, units, .. } = discover;
+
+    let finish_clean = |watched_dirs: Vec<WatchedDir>,
+                        units: &[DiscoveredUnit],
+                        non_forge_lib_hashes: Vec<u64>,
+                        all_settled: bool|
+     -> ScanOutcome {
+        if all_settled {
+            let watched_units: Option<Vec<WatchedUnit>> = units
+                .iter()
+                .map(|u| {
+                    u.dep_stamp.map(|stamp| WatchedUnit {
+                        dir_idx: u.dir_idx,
+                        dep_name: u.dep_name.clone(),
+                        stamp,
+                    })
+                })
+                .collect();
+            if let Some(watched_units) = watched_units {
+                let cache = FpScanCache {
+                    flags,
+                    non_forge_lib_hashes,
+                    dirs: watched_dirs,
+                    units: watched_units,
+                };
+                write_fp_scan_cache(profile_dir, &cache);
+                return ScanOutcome::CleanWritten;
+            }
+        }
+        let _ = fs::remove_file(profile_dir.join(FP_SCAN_CACHE_FILE));
+        ScanOutcome::NeedsPostBuildRefresh
+    };
+
+    // Fast path: every unit in this profile directory already came from Forge.
+    if !units.iter().any(|u| !u.has_forge_dep) {
+        return finish_clean(watched_dirs, &units, Vec::new(), all_settled);
+    }
+
+    let mut classic_depfiles = HashMap::new();
+    if units.iter().any(|u| !u.has_forge_dep && u.layout == UnitLayout::Classic) {
+        index_classic_depfiles(&profile_dir.join("deps"), false, &mut classic_depfiles);
+        index_classic_depfiles(&profile_dir.join("examples"), true, &mut classic_depfiles);
+    }
+
+    let mut classes: Vec<Option<UnitClass>> = vec![None; units.len()];
+    let mut has_non_forge_lib = false;
+    let mut has_non_forge_candidate = false;
+    for (i, u) in units.iter().enumerate() {
+        if u.has_forge_dep {
+            continue;
+        }
+        let cls = classify_unit(u, &classic_depfiles);
+        classes[i] = Some(cls);
+        match cls {
+            UnitClass::Lib => {
+                has_non_forge_lib = true;
+                has_non_forge_candidate = true;
+            }
+            UnitClass::TargetCodegen if !host_macros_only => has_non_forge_candidate = true,
+            UnitClass::ProcMacro if include_host_macros => has_non_forge_candidate = true,
+            _ => {}
+        }
+    }
+    if !has_non_forge_candidate {
+        return finish_clean(watched_dirs, &units, Vec::new(), all_settled);
+    }
+
+    // If there are no non-forge `Lib` units, every remaining non-forge unit is
+    // already unambiguously classified without parsing fingerprint JSONs.
+    if !has_non_forge_lib {
+        let mut invalidated_any = false;
+        for (i, u) in units.iter().enumerate() {
+            if u.has_forge_dep {
+                continue;
+            }
+            let should_invalidate = match classes[i] {
+                Some(UnitClass::TargetCodegen) => !host_macros_only,
+                Some(UnitClass::ProcMacro) => include_host_macros,
+                _ => false,
+            };
+            if should_invalidate {
+                invalidated_any = true;
+                if invalidate {
+                    invalidate_unit(u);
+                }
+            }
+        }
+        if invalidated_any {
+            if invalidate {
+                let _ = fs::remove_file(profile_dir.join(FP_SCAN_CACHE_FILE));
+            }
+            return ScanOutcome::NeedsPostBuildRefresh;
+        }
+        return finish_clean(watched_dirs, &units, Vec::new(), all_settled);
+    }
+
+    // Classify forge-built units too so we can see target profiles and target
+    // dependency edges even when only a library dependency was rebuilt by plain cargo.
+    if units.iter().any(|u| u.has_forge_dep && u.layout == UnitLayout::Classic) && classic_depfiles.is_empty() {
+        index_classic_depfiles(&profile_dir.join("deps"), false, &mut classic_depfiles);
+        index_classic_depfiles(&profile_dir.join("examples"), true, &mut classic_depfiles);
+    }
+    for (i, u) in units.iter().enumerate() {
+        if u.has_forge_dep {
+            classes[i] = Some(classify_unit(u, &classic_depfiles));
+        }
+    }
+
+    let metas: Vec<Option<FingerprintMeta>> = units
+        .iter()
+        .enumerate()
+        .map(|(i, u)| match classes[i] {
+            Some(UnitClass::CheckOnly) | None => None,
+            _ => parse_fingerprint_json(&u.json_file),
+        })
+        .collect();
+
+    let mut target_profiles: HashSet<u64> = HashSet::new();
+    let mut build_script_profiles: HashSet<u64> = HashSet::new();
+    let mut libs_by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut lib_hashes: Vec<Option<u64>> = vec![None; units.len()];
+    for (i, u) in units.iter().enumerate() {
+        let Some(meta) = metas[i].as_ref() else { continue };
+        match classes[i] {
+            Some(UnitClass::TargetCodegen) => {
+                target_profiles.insert(meta.profile);
+            }
+            Some(UnitClass::BuildScript) => {
+                build_script_profiles.insert(meta.profile);
+            }
+            Some(UnitClass::Lib) => {
+                if let Some(fp_hash) = parse_fingerprint_hash(&u.hash_file) {
+                    lib_hashes[i] = Some(fp_hash);
+                    libs_by_hash.entry(fp_hash).or_default().push(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    build_script_profiles.retain(|p| !target_profiles.contains(p));
+
+    let bfs_libs = |seeds: Vec<usize>| -> HashSet<usize> {
+        let mut visited: HashSet<usize> = HashSet::new();
+        let mut queue: VecDeque<usize> = seeds.into_iter().collect();
+        while let Some(cur) = queue.pop_front() {
+            let Some(meta) = metas[cur].as_ref() else { continue };
+            for &dep_hash in &meta.dep_hashes {
+                let Some(candidates) = libs_by_hash.get(&dep_hash) else { continue };
+                for &idx in candidates {
+                    if visited.insert(idx) {
+                        queue.push_back(idx);
+                    }
+                }
+            }
+        }
+        visited
+    };
+
+    let bs_seeds: Vec<usize> = classes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| (*c == Some(UnitClass::BuildScript)).then_some(i))
+        .collect();
+    let pm_seeds: Vec<usize> = classes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| (*c == Some(UnitClass::ProcMacro)).then_some(i))
+        .collect();
+    let build_script_reachable = bfs_libs(bs_seeds);
+    let proc_macro_reachable = bfs_libs(pm_seeds);
+
+    let mut target_seeds: Vec<usize> = Vec::new();
+    for (i, c) in classes.iter().enumerate() {
+        match c {
+            Some(UnitClass::TargetCodegen) => target_seeds.push(i),
+            Some(UnitClass::Lib) => {
+                let Some(meta) = metas[i].as_ref() else { continue };
+                let is_host_dep = build_script_reachable.contains(&i)
+                    || proc_macro_reachable.contains(&i)
+                    || build_script_profiles.contains(&meta.profile);
+                if !is_host_dep || target_profiles.contains(&meta.profile) {
+                    target_seeds.push(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut target_reachable = bfs_libs(target_seeds.clone());
+    target_reachable.extend(target_seeds);
+
+    let mut invalidated_any = false;
+    let mut non_forge_lib_hashes = Vec::new();
+    for (i, u) in units.iter().enumerate() {
+        if u.has_forge_dep {
+            continue;
+        }
+        let should_invalidate = match classes[i] {
+            Some(UnitClass::CheckOnly) | Some(UnitClass::BuildScript) | None => false,
+            Some(UnitClass::ProcMacro) => include_host_macros,
+            Some(UnitClass::TargetCodegen) => !host_macros_only,
+            Some(UnitClass::Lib) => {
+                let profile = metas[i].as_ref().map(|m| m.profile);
+                let is_pm_host_lib = proc_macro_reachable.contains(&i) && !build_script_reachable.contains(&i);
+                let is_host_only = !target_reachable.contains(&i)
+                    && !profile.is_some_and(|p| target_profiles.contains(&p))
+                    && (profile.is_some_and(|p| build_script_profiles.contains(&p))
+                        || build_script_reachable.contains(&i)
+                        || proc_macro_reachable.contains(&i));
+                if host_macros_only {
+                    is_pm_host_lib
+                } else if include_host_macros {
+                    !is_host_only || is_pm_host_lib
+                } else {
+                    !is_host_only
+                }
+            }
+        };
+        if should_invalidate {
+            invalidated_any = true;
+            if invalidate {
+                invalidate_unit(u);
+            }
+        } else if classes[i] == Some(UnitClass::Lib) {
+            match lib_hashes[i] {
+                Some(h) => non_forge_lib_hashes.push(h),
+                None => all_settled = false,
+            }
+        }
+    }
+
+    if invalidated_any {
+        if invalidate {
+            let _ = fs::remove_file(profile_dir.join(FP_SCAN_CACHE_FILE));
+        }
+        ScanOutcome::NeedsPostBuildRefresh
+    } else {
+        finish_clean(watched_dirs, &units, non_forge_lib_hashes, all_settled)
+    }
+}
+
+fn invalidate_plain_cargo_fingerprints(
+    parsed: &CargoArgs,
+    cwd: &Path,
+    project_dir: &Path,
+    tc: &Toolchain,
+    manifest: Option<&toml_edit::Document<String>>,
+    targets: &[String],
+    include_host_macros: bool,
+) -> Vec<(PathBuf, bool, bool)> {
+    let build_dir = resolve_build_dir(parsed, cwd, project_dir, tc);
+    let prof = profile_dir_name(manifest, &parsed.profile);
+    let mut refresh = Vec::new();
+    let mut run_one = |dir: PathBuf, inc_host: bool, host_only: bool| {
+        if invalidate_plain_cargo_units(&dir, inc_host, host_only) != ScanOutcome::CacheHit {
+            refresh.push((dir, inc_host, host_only));
+        }
+    };
+    if targets.is_empty() {
+        run_one(build_dir.join(prof), include_host_macros, false);
+        return refresh;
+    }
+    for t in targets {
+        let triple_dir = if t.ends_with(".json") {
+            Path::new(t).file_stem().map(OsStr::to_os_string)
+        } else {
+            Some(OsString::from(t))
+        };
+        if let Some(triple_dir) = triple_dir {
+            run_one(build_dir.join(triple_dir).join(prof), false, false);
+        }
+    }
+    if include_host_macros {
+        run_one(build_dir.join(prof), true, true);
+    }
+    refresh
+}
+
 /// Runs the cargo command `parsed` with the backend, the store and the
 /// parallel frontend set up. A path install builds only its selected
 /// binaries and consumes Cargo's JSON artifact messages.
@@ -2453,7 +3844,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // symlink planted by another user (see `private_tmp`).
     let session_dir = private_session();
     let session_path = session_dir.as_ref().map(|(_, log)| log.clone());
-    let link_tools = session_path.as_deref().map_or(LinkTools(None), LinkTools::find);
+    let link_tools = if is_frontend_check(parsed.subcommand.as_deref()) {
+        LinkTools(None)
+    } else {
+        session_path.as_deref().map_or(LinkTools(None), LinkTools::find)
+    };
     #[cfg(windows)]
     let owner = session_path.as_deref().and_then(|path| windows_session(path).ok());
     #[cfg(windows)]
@@ -2486,9 +3881,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let path = std::env::var_os("PATH").unwrap_or_default();
     let path = std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path))).unwrap_or(path);
     #[cfg(windows)]
-    cmd.env("PATH", path);
+    let native_cache_root: Option<PathBuf> = {
+        cmd.env("PATH", path);
+        None
+    };
     #[cfg(unix)]
-    crate::native_cache::configure(&mut cmd, path, parsed.no_store);
+    let native_cache_root = crate::native_cache::configure(&mut cmd, path, parsed.no_store);
     if let Some(lib) = bin.parent().map(|t| t.join("lib")) {
         let old = std::env::var("DYLD_FALLBACK_LIBRARY_PATH").ok().filter(|v| !v.is_empty());
         let old = old.unwrap_or_else(|| format!("{}/lib:/usr/local/lib:/usr/lib", home().display()));
@@ -2533,6 +3931,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // to LLVM during the build (`wrapper::host_generation`).
     let mut host_state = None;
     let mut broken = false;
+    let mut refresh_after_build = Vec::new();
     match choose_backend(parsed, kind, &tc) {
         Ok((plugin, targets)) => {
             // Cargo omits --target for build scripts and their host dependencies.
@@ -2631,6 +4030,21 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 host_state = Some(state);
             } else if host_macros {
                 note("--host-macros needs an Apple Arm64 or Linux (glibc, Arm64/x64) host: proc-macros and host libraries are compiled with LLVM");
+            }
+            // Invalidate any plain-Cargo LLVM target codegen fingerprints in
+            // this profile directory so Forge compiles target units instead of
+            // silently reusing LLVM artifacts, without touching `check` `.rmeta`,
+            // build scripts, or host proc-macro fingerprints.
+            if !elsewhere || temp_target.is_none() {
+                refresh_after_build = invalidate_plain_cargo_fingerprints(
+                    parsed,
+                    &cwd,
+                    &dir,
+                    &tc,
+                    manifest.as_deref(),
+                    &targets,
+                    host_state.is_some(),
+                );
             }
             // Doc tests: rustdoc compiles them itself, without the wrapper.
             if kind == Kind::Tests {
@@ -2764,8 +4178,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     cmd.env("__FORGE_CONFIG_ID", config);
     match std::env::current_exe() {
         Ok(exe) => {
-            if let Some(other) = std::env::var_os("RUSTC_WRAPPER").filter(|w| !w.is_empty()) {
-                note(&format!("replacing RUSTC_WRAPPER={} for this build", other.to_string_lossy()));
+            if !parsed.quiet && let Some(other) = configured_rustc_wrapper(parsed, &tc) {
+                note(&wrapper_override_note(&other, parsed.no_store, &store_root, native_cache_root.as_deref()));
             }
             if kind == Kind::Tests && rustdoc.exists() {
                 cmd.env("RUSTDOC", &exe).env("__FORGE_RUSTDOC", &rustdoc);
@@ -2882,6 +4296,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 _ => continue,
             }
             noted.push(line.to_string());
+        }
+    }
+    if status.as_ref().is_ok_and(|s| s.success()) {
+        for (profile_dir, inc_host, host_only) in refresh_after_build {
+            refresh_plain_cargo_scan_cache(&profile_dir, inc_host, host_only);
         }
     }
     let run = matches!(parsed.subcommand.as_deref(), Some("run" | "r"));
@@ -3764,8 +5183,11 @@ mod tests {
             assert_eq!(untrusted_dir(dir), None, "{}", dir.display());
         }
         let dir = store::test_dir("plugin-trust-standard");
+        // The trust check deliberately rejects group-writable files and directories.
+        fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let plugin = dir.join(PLUGIN);
         fs::write(&plugin, "plugin").unwrap();
+        fs::set_permissions(&plugin, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
         assert_eq!(trusted_plugin(&plugin), Ok(plugin.canonicalize().unwrap()));
         fs::remove_dir_all(dir).unwrap();
         if let Some(home) = std::env::home_dir() {
@@ -4182,9 +5604,195 @@ mod tests {
         assert_eq!(kind_of("r"), Kind::Codegen);
         assert_eq!(kind_of("test"), Kind::Tests);
         assert_eq!(kind_of("clippy"), Kind::Check);
+        assert_eq!(kind_of("package"), Kind::Check);
+        assert_eq!(kind_of("publish"), Kind::Check);
+        for check in ["check", "c", "clippy", "doc", "d", "rustdoc", "fix"] {
+            assert!(is_frontend_check(Some(check)), "{check}");
+        }
+        for not_check in ["package", "publish", "build", "b", "run", "r", "test", "t", "bench", "install"] {
+            assert!(!is_frontend_check(Some(not_check)), "{not_check}");
+        }
+        assert!(!is_frontend_check(None));
         for plain in ["fmt", "metadata", "add", "tree", "update", "nextest", "clean", "new", "publish-something"] {
             assert_eq!(kind_of(plain), Kind::Plain, "{plain}");
         }
+    }
+
+    #[test]
+    fn invalidate_plain_cargo_units_preserves_check_and_host_units_in_both_layouts() {
+        let dir = store::test_dir("invalidate-fingerprints");
+        let fp_hex = |n: u64| -> String {
+            let mut s = String::with_capacity(16);
+            for b in n.to_le_bytes() {
+                use std::fmt::Write as _;
+                let _ = write!(&mut s, "{b:02x}");
+            }
+            s
+        };
+
+        // 1. Fine-grained layout (`build/<pkg>/<hash>/{fingerprint,out}`).
+        let fg = dir.join("fg/debug");
+        let add_fg = |pkg: &str, hash: &str, stem: &str, fp_id: u64, json: &str, dep: &[u8], files: &[(&str, &[u8])]| -> (PathBuf, PathBuf) {
+            let unit = fg.join("build").join(pkg).join(hash);
+            let fp = unit.join("fingerprint");
+            let out = unit.join("out");
+            fs::create_dir_all(&fp).unwrap();
+            fs::create_dir_all(&out).unwrap();
+            let hash_file = fp.join(stem);
+            let dep_file = fp.join(format!("dep-{stem}"));
+            fs::write(&hash_file, fp_hex(fp_id)).unwrap();
+            fs::write(fp.join(format!("{stem}.json")), json).unwrap();
+            fs::write(&dep_file, dep).unwrap();
+            for (name, content) in files {
+                fs::write(out.join(name), content).unwrap();
+            }
+            (hash_file, dep_file)
+        };
+        let (bs, _) = add_fg(
+            "app", "1111111111111111", "build-script-build-script-build", 10,
+            r#"{"profile":100,"deps":[[1,"bhren",false,20],[2,"shared",false,90]]}"#,
+            b"build.rs",
+            &[("build_script_build", b"bin"), ("build_script_build.d", b"")],
+        );
+        // Renamed host-only build-dep (`bhren` -> `bh_real`) with a distinct host profile hash.
+        let (bs_dep, _) = add_fg(
+            "bh_real", "2222222222222222", "lib-bh_real", 20,
+            r#"{"profile":150,"deps":[]}"#,
+            b"lib.rs",
+            &[("libbh_real-2222222222222222.rlib", b"rlib"), ("bh_real-2222222222222222.d", b"")],
+        );
+        let (pm, _) = add_fg(
+            "pm", "3333333333333333", "lib-pm", 30,
+            r#"{"profile":100,"deps":[[3,"pm_helper",false,40],[2,"shared",false,90]]}"#,
+            b"lib.rs",
+            &[
+                ("libpm-3333333333333333.dylib", b"macho__rustc_proc_macro_decls_xyz"),
+                ("pm-3333333333333333.abc.rcgu.o", b"obj"),
+                ("pm-3333333333333333.d", b""),
+            ],
+        );
+        let (pm_dep, pm_dep_dep) = add_fg(
+            "pm_helper", "4444444444444444", "lib-pm_helper", 40,
+            r#"{"profile":150,"deps":[]}"#,
+            b"lib.rs",
+            &[("libpm_helper-4444444444444444.rlib", b"rlib"), ("pm_helper-4444444444444444.d", b"")],
+        );
+        let (check_lib, _) = add_fg(
+            "mylib", "5555555555555555", "lib-mylib", 50,
+            r#"{"profile":200,"deps":[]}"#,
+            b"lib.rs",
+            &[("libmylib-5555555555555555.rmeta", b"meta"), ("mylib-5555555555555555.d", b"")],
+        );
+        let (target_lib_cargo, target_lib_dep) = add_fg(
+            "mylib", "6666666666666666", "lib-mylib", 60,
+            r#"{"profile":300,"deps":[]}"#,
+            b"lib.rs",
+            &[("libmylib-6666666666666666.rlib", b"rlib"), ("libmylib-6666666666666666.rmeta", b"meta"), ("mylib-6666666666666666.d", b"")],
+        );
+        let (shared_lib_cargo, shared_lib_dep) = add_fg(
+            "shared", "9999999999999999", "lib-shared", 90,
+            r#"{"profile":300,"deps":[]}"#,
+            b"lib.rs",
+            &[("libshared-9999999999999999.rlib", b"rlib"), ("shared-9999999999999999.d", b"")],
+        );
+        let (target_bin_cargo, target_bin_dep) = add_fg(
+            "app", "7777777777777777", "bin-app", 70,
+            r#"{"profile":300,"deps":[[5,"mylib",false,60],[7,"pm",false,30],[2,"shared",false,90]]}"#,
+            b"main.rs",
+            &[("app", b"bin"), ("app.d", b"")],
+        );
+        let (target_bin_forge, target_bin_forge_dep) = add_fg(
+            "other", "8888888888888888", "bin-other", 80,
+            r#"{"profile":300,"deps":[]}"#,
+            b"main.rs\0__FORGE_CONFIG_ID\0deadbeef",
+            &[("other", b"bin"), ("other.d", b"")],
+        );
+
+        invalidate_plain_cargo_units(&fg, false, false);
+        assert!(bs.exists(), "build script must stay intact");
+        assert!(bs_dep.exists(), "renamed build script dep must stay intact");
+        assert!(pm.exists(), "proc-macro must stay intact without --host-macros");
+        assert!(pm_dep.exists(), "proc-macro dep must stay intact without --host-macros");
+        assert!(check_lib.exists(), "check-only .rmeta unit must stay intact");
+        assert!(target_bin_forge.exists(), "forge-built unit must stay intact");
+        assert!(!target_lib_cargo.exists() && !target_lib_dep.exists(), "plain-cargo target lib hash+dep must be invalidated");
+        assert!(!shared_lib_cargo.exists() && !shared_lib_dep.exists(), "shared host+target lib hash+dep must be invalidated");
+        assert!(!target_bin_cargo.exists() && !target_bin_dep.exists(), "plain-cargo target bin hash+dep must be invalidated");
+
+        // Second clean pass writes `.forge-fp-scan`, and third pass hits it directly.
+        #[cfg(unix)]
+        {
+            std::thread::sleep(Duration::from_millis(25));
+            assert_eq!(invalidate_plain_cargo_units(&fg, false, false), ScanOutcome::CleanWritten);
+            assert!(fg.join(FP_SCAN_CACHE_FILE).is_file());
+            assert_eq!(invalidate_plain_cargo_units(&fg, false, false), ScanOutcome::CacheHit);
+
+            // Editing a single Forge-built unit hits the incremental cache path.
+            fs::write(&target_bin_forge_dep, b"main.rs\0__FORGE_CONFIG_ID\0cafebabe").unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            assert_eq!(invalidate_plain_cargo_units(&fg, false, false), ScanOutcome::CacheHit);
+            assert!(target_bin_forge.exists());
+
+            // Switching to plain-cargo on that unit misses the cache and invalidates it.
+            fs::write(&target_bin_forge_dep, b"main.rs").unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            assert_eq!(invalidate_plain_cargo_units(&fg, false, false), ScanOutcome::NeedsPostBuildRefresh);
+            assert!(!target_bin_forge.exists() && !target_bin_forge_dep.exists());
+        }
+
+        // With `--host-macros`, proc-macro and its host lib are invalidated while build script stays intact.
+        invalidate_plain_cargo_units(&fg, true, false);
+        assert!(bs.exists(), "build script stays intact even with --host-macros");
+        assert!(bs_dep.exists(), "renamed build script dep stays intact even with --host-macros");
+        assert!(!pm.exists(), "proc-macro invalidated with --host-macros");
+        assert!(!pm_dep.exists() && !pm_dep_dep.exists(), "proc-macro dep hash+dep invalidated with --host-macros");
+
+        // 2. Classic layout (`.fingerprint/<pkg>-<hash>/` + `deps/`).
+        let cl = dir.join("cl/debug");
+        let cl_deps = cl.join("deps");
+        fs::create_dir_all(&cl_deps).unwrap();
+        let add_cl = |pkg: &str, hash: &str, stem: &str, fp_id: u64, json: &str, dep: &[u8], d_targets: &[&str]| -> (PathBuf, PathBuf) {
+            let fp = cl.join(".fingerprint").join(format!("{pkg}-{hash}"));
+            fs::create_dir_all(&fp).unwrap();
+            let hash_file = fp.join(stem);
+            let dep_file = fp.join(format!("dep-{stem}"));
+            fs::write(&hash_file, fp_hex(fp_id)).unwrap();
+            fs::write(fp.join(format!("{stem}.json")), json).unwrap();
+            fs::write(&dep_file, dep).unwrap();
+            let mut d_text = String::new();
+            for t in d_targets {
+                let p = cl_deps.join(t);
+                d_text.push_str(&format!("{}: src/lib.rs\n\n", p.display()));
+            }
+            fs::write(cl_deps.join(format!("{pkg}-{hash}.d")), d_text).unwrap();
+            (hash_file, dep_file)
+        };
+        let cl_pm_dylib = cl_deps.join("libpm-aaaaaaaaaaaaaaaa.dylib");
+        fs::write(&cl_pm_dylib, b"elf__rustc_proc_macro_decls_abc").unwrap();
+        let (cl_pm, _) = add_cl(
+            "pm", "aaaaaaaaaaaaaaaa", "lib-pm", 101,
+            r#"{"profile":100,"deps":[]}"#,
+            b"lib.rs",
+            &["pm-aaaaaaaaaaaaaaaa.d", "libpm-aaaaaaaaaaaaaaaa.dylib"],
+        );
+        let (cl_check, _) = add_cl(
+            "mylib", "bbbbbbbbbbbbbbbb", "lib-mylib", 102,
+            r#"{"profile":200,"deps":[]}"#,
+            b"lib.rs",
+            &["mylib-bbbbbbbbbbbbbbbb.d", "libmylib-bbbbbbbbbbbbbbbb.rmeta"],
+        );
+        let (cl_bin, cl_bin_dep) = add_cl(
+            "app", "cccccccccccccccc", "bin-app", 103,
+            r#"{"profile":300,"deps":[]}"#,
+            b"main.rs",
+            &["app-cccccccccccccccc.d", "app-cccccccccccccccc"],
+        );
+        invalidate_plain_cargo_units(&cl, false, false);
+        assert!(cl_pm.exists(), "classic proc-macro must stay intact");
+        assert!(cl_check.exists(), "classic check-only .rmeta must stay intact");
+        assert!(!cl_bin.exists() && !cl_bin_dep.exists(), "classic plain-cargo bin hash+dep must be invalidated");
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4240,9 +5848,9 @@ mod tests {
         let manifest = dir.join("Cargo.toml");
         let members = "[workspace]\nresolver = '3'\nmembers = ['app', 'crates/*']\n";
         fs::write(&manifest, format!("{members}exclude = []\n")).unwrap();
-        assert_eq!(fast_workspace_rlib_selection(&dir, true), Some(true));
+        assert_eq!(fast_workspace_rlib_selection(&dir, true, &[]), Some(true));
         fs::write(&manifest, format!("{members}exclude = ['crates']\n")).unwrap();
-        assert_eq!(fast_workspace_rlib_selection(&dir, true), None);
+        assert_eq!(fast_workspace_rlib_selection(&dir, true, &[]), None);
         let tc = Toolchain {
             cargo: env!("CARGO").into(),
             rustc: option_env!("RUSTC").unwrap_or("rustc").into(),
@@ -4250,6 +5858,58 @@ mod tests {
             source: Source::Nightly,
         };
         assert_eq!(workspace_rlib_selection(&tc, &dir, &[], true, &[], RlibRoots::Library), Some(false));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fast_workspace_rlib_selection_handles_packages_and_bin_only_workspaces() {
+        let dir = store::test_dir("workspace-fast-rlib");
+        let lib = dir.join("crates/lib");
+        fs::create_dir_all(lib.join("src")).unwrap();
+        fs::write(lib.join("Cargo.toml"), "[package]\nname = 'lib'\nversion = '0.1.0'\n").unwrap();
+        fs::write(lib.join("src/lib.rs"), "").unwrap();
+        let app = dir.join("crates/app");
+        fs::create_dir_all(app.join("src")).unwrap();
+        fs::write(app.join("Cargo.toml"), "[package]\nname = 'app'\nversion = '0.1.0'\n").unwrap();
+        fs::write(app.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(dir.join("Cargo.toml"), "[workspace]\nresolver = '2'\nmembers = ['crates/*']\n").unwrap();
+
+        // `-p` selects member package names directly without spawning cargo metadata.
+        assert_eq!(fast_workspace_rlib_selection(&dir, false, &["app"]), Some(false));
+        assert_eq!(fast_workspace_rlib_selection(&dir, false, &["lib"]), Some(true));
+        assert_eq!(fast_workspace_rlib_selection(&dir, false, &["app", "lib"]), Some(true));
+        assert_eq!(fast_workspace_rlib_selection(&dir, false, &["app", "app"]), Some(false));
+        assert_eq!(fast_workspace_rlib_selection(&dir, false, &["lib", "missing"]), None);
+        assert_eq!(fast_workspace_rlib_selection(&dir, false, &["lib*"]), None);
+
+        // Single-package invocation inside member directory.
+        assert_eq!(fast_workspace_rlib_selection(&app, false, &["app"]), Some(false));
+        assert_eq!(fast_workspace_rlib_selection(&lib, false, &["lib"]), Some(true));
+        assert_eq!(fast_workspace_rlib_selection(&app, false, &["lib"]), None);
+
+        // Binary-only workspace returns Some(false) cleanly instead of None.
+        fs::remove_dir_all(&lib).unwrap();
+        assert_eq!(fast_workspace_rlib_selection(&dir, true, &[]), Some(false));
+        assert_eq!(fast_workspace_rlib_selection(&dir, false, &[]), Some(false));
+
+        // Unlisted path dependency (implicit workspace member) defers to Cargo.
+        let extra = dir.join("extra");
+        fs::create_dir_all(extra.join("src")).unwrap();
+        fs::write(extra.join("Cargo.toml"), "[package]\nname = 'extra'\nversion = '0.1.0'\n").unwrap();
+        fs::write(extra.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = 'app'\nversion = '0.1.0'\n[dependencies]\nextra = { path = '../../extra' }\n",
+        )
+        .unwrap();
+        assert_eq!(fast_workspace_rlib_selection(&dir, true, &[]), None);
+        // `-p app` still resolves `app` directly since `app` is the only selected root.
+        assert_eq!(fast_workspace_rlib_selection(&dir, false, &["app"]), Some(false));
+
+        // Complex glob defers to Cargo.
+        fs::write(dir.join("Cargo.toml"), "[workspace]\nresolver = '2'\nmembers = ['crates/*/sub']\n").unwrap();
+        assert_eq!(fast_workspace_rlib_selection(&dir, true, &[]), None);
+
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4471,5 +6131,71 @@ mod tests {
         let summary = summarize(log).expect("expected summary");
         assert!(summary.contains("1 unit from the store"), "{summary}");
         assert!(summary.contains("1 compiled (1 added to the store)"), "{summary}");
+    }
+
+    #[test]
+    fn detects_replaced_rustc_wrapper_from_env_and_cargo_config() {
+        let dir = store::test_dir("rustc-wrapper-config");
+        let parent = dir.join("parent");
+        let child = parent.join("child");
+        let cargo_home = dir.join("cargo-home");
+        fs::create_dir_all(parent.join(".cargo")).unwrap();
+        fs::create_dir_all(child.join(".cargo")).unwrap();
+        fs::create_dir_all(&cargo_home).unwrap();
+        let dirs = || vec![child.join(".cargo"), parent.join(".cargo"), cargo_home.clone()];
+
+        // Nothing configured.
+        assert_eq!(read_rustc_wrapper(dirs(), None, None), Ok(None));
+
+        // CARGO_HOME config.toml.
+        fs::write(cargo_home.join("config.toml"), "[build]\nrustc-wrapper = \"sccache\"\n").unwrap();
+        let from_home = read_rustc_wrapper(dirs(), None, None).unwrap().unwrap();
+        assert_eq!(from_home, ReplacedWrapper { source: "build.rustc-wrapper", value: "sccache".into() });
+        let store_path = Path::new("/custom/forge-store");
+        let native_path = Path::new("/custom/forge-home/native-cache");
+        assert_eq!(
+            wrapper_override_note(&from_home, false, store_path, Some(native_path)),
+            "replacing build.rustc-wrapper=sccache for this build (first build populates /custom/forge-store and /custom/forge-home/native-cache)"
+        );
+        assert_eq!(
+            wrapper_override_note(&from_home, false, store_path, None),
+            "replacing build.rustc-wrapper=sccache for this build (first build populates /custom/forge-store)"
+        );
+        assert_eq!(
+            wrapper_override_note(&from_home, true, store_path, Some(native_path)),
+            "replacing build.rustc-wrapper=sccache for this build"
+        );
+
+        // Parent .cargo/config.toml overrides CARGO_HOME.
+        fs::write(parent.join(".cargo/config.toml"), "[build]\nrustc-wrapper = \"/usr/local/bin/sccache\"\n").unwrap();
+        assert_eq!(
+            read_rustc_wrapper(dirs(), None, None),
+            Ok(Some(ReplacedWrapper { source: "build.rustc-wrapper", value: "/usr/local/bin/sccache".into() }))
+        );
+
+        // Child empty string disables inherited build.rustc-wrapper.
+        fs::write(child.join(".cargo/config.toml"), "[build]\nrustc-wrapper = \"\"\n").unwrap();
+        assert_eq!(read_rustc_wrapper(dirs(), None, None), Ok(None));
+        fs::remove_file(child.join(".cargo/config.toml")).unwrap();
+
+        // CARGO_BUILD_RUSTC_WRAPPER overrides config files; empty disables.
+        assert_eq!(
+            read_rustc_wrapper(dirs(), None, Some(OsStr::new("sccache"))),
+            Ok(Some(ReplacedWrapper { source: "CARGO_BUILD_RUSTC_WRAPPER", value: "sccache".into() }))
+        );
+        assert_eq!(read_rustc_wrapper(dirs(), None, Some(OsStr::new(""))), Ok(None));
+
+        // RUSTC_WRAPPER beats everything; empty disables.
+        assert_eq!(
+            read_rustc_wrapper(dirs(), Some(OsStr::new("env-wrap")), Some(OsStr::new("sccache"))),
+            Ok(Some(ReplacedWrapper { source: "RUSTC_WRAPPER", value: "env-wrap".into() }))
+        );
+        assert_eq!(read_rustc_wrapper(dirs(), Some(OsStr::new("")), Some(OsStr::new("sccache"))), Ok(None));
+
+        // `include` defers to cargo config resolution.
+        fs::write(child.join(".cargo/config.toml"), "include = [\"other.toml\"]\n").unwrap();
+        assert_eq!(read_rustc_wrapper(dirs(), None, None), Err(()));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

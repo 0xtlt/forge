@@ -258,9 +258,9 @@ shares the store with the others.
 
 
 `forge watch` (in place of cargo-watch) runs `forge check`, or each `-x CMD`
-in order, when a file of the workspace changes: FSEvents on macOS and
-inotify on Linux wake it up, so it uses no CPU while it waits, and it scans
-on a timer elsewhere (`--poll` forces that). Target directories, `.git`,
+in order, when a file of the workspace changes: FSEvents on macOS, inotify
+on Linux and `ReadDirectoryChangesW` on Windows wake it up, so it uses no CPU
+while it waits, and it scans on a timer elsewhere (`--poll` forces that). Target directories, `.git`,
 editors' temporary files and what the root `.gitignore` names are ignored,
 with `-i GLOB` for more and `-w PATH` to watch something else. An edit
 during a run stops it (SIGTERM to the whole process group) and starts over;
@@ -468,12 +468,20 @@ the machine a build uses:
 
 | mode | cargo's `-j` | `-Zthreads` | macOS quality of service |
 |---|---|---|---|
-| `auto` (default) on AC power | cores - 4, at least 1 | 2, 1 for units LLVM generates code for | default |
+| `auto` (default) on AC power (`build`/`test`, desktop, WSL, container) | cores − min(4, cores / 4) (all cores if ≤ 4) | 2, 1 for units LLVM generates code for | default |
+| `auto` (default) on AC power (`check`/`clippy`/`doc`, desktop, WSL, container) | every core | min(4, cores), 1 for units LLVM generates code for | default |
 | `auto` on battery, `eco` | half the performance cores, at least 1 | 1 | utility |
-| `max` | every core | 4 | default |
+| `max`, or `auto` in CI / headless Linux on AC | every core | 4 | default |
 
-The power source is `pmset -g batt`'s, and AC where that cannot be asked
-(other systems, desktops). Utility quality of service is
+The power source is `pmset -g batt`'s on macOS, `/sys/class/power_supply` on
+Linux, `GetSystemPowerStatus` on Windows, and AC where that cannot be asked
+(other systems, desktops). The performance cores are the first performance
+level on macOS, `/sys/devices/cpu_core/cpus` on Linux, and on Windows the
+logical processors of the cores in the highest efficiency class
+(`GetLogicalProcessorInformationEx`); every core where all are alike. Headless
+Linux means Linux without `DISPLAY` or `WAYLAND_DISPLAY`, outside WSL
+(`WSL_DISTRO_NAME` / `WSL_INTEROP`) and containers (`/.dockerenv` or
+`container`), while on AC power. Utility quality of service is
 `/usr/sbin/taskpolicy -c utility`, when it exists: macOS keeps the compilers
 away from the performance cores' boost clocks. `forge run`, `test` and `bench`
 only run the compilers that way, not your programs.
@@ -557,12 +565,24 @@ no C file. This covers compiler calls that resolve `cc`, `c++`, `clang`,
   header, or one that appears, is a miss. The key also covers the compiler
   (and the SDK), the options and, with debug information, the working
   directory and the contents of every file read.
-* An object is shared between worktrees unless it contains a path of one of
-  them, such as debug information for a generated header.
+* For cached `-c` compilations, when the compiler supports `-ffile-prefix-map`
+  and the caller did not pass a prefix-map or coverage/profile flag, Forge
+  adds `-ffile-prefix-map=<target_dir>/=/forge-target/` so generated headers
+  and sources under `target/` (such as `OUT_DIR`) produce worktree-independent
+  debug information and `__FILE__` expansions and are shared across worktrees.
+  Workspace C/C++ files are not remapped and keep their real paths; to step
+  into generated files under `target/` in a debugger, map `/forge-target` back
+  to `<target_dir>` (for example `settings set target.source-map /forge-target
+  <target_dir>` in `lldb` or `set substitute-path /forge-target <target_dir>`
+  in `gdb`).
+* An object that still contains a local worktree path (for example, a workspace
+  file with debug info, an explicit path macro, or a compiler without
+  `-ffile-prefix-map`) stays keyed to its own worktree.
 * Only `-c` of one source with `-o` is cached. Links, several sources,
-  options that read or write other files, dependency files without `-MF` and
-  `-MT`, and compilations that fail go to the compiler unchanged. Failures
-  are never stored.
+  sanitizers, coverage/profile flags, options that read or write other files,
+  dependency files without `-MF` and `-MT`, and compilations that fail go to
+  the compiler unchanged (with no `-ffile-prefix-map` added). Failures are
+  never stored.
 * The build's last line counts the objects (`C/C++: 312 objects reused, 0
   compiled`); `forge store status` shows the cache and `forge store gc` prunes
   it with the same limits as the store (`--max-size` applies to each).
@@ -775,9 +795,9 @@ unless the profile says `"abort"`, and always unwinding for `test` and
 stay on LLVM.
 
 **When LLVM is used instead**, with a one-line reason: `--llvm`,
-a toolchain that is not nightly, an unsupported target, or a missing plugin
+an unsupported target, or a missing plugin
 (or one built for another rustc). When that is the installation's fault
-(the plugin is missing or another rustc's, or no nightly was found), the
+(the plugin is missing or another rustc's, or no compatible toolchain was found), the
 line is a `forge: warning:` that points to `forge doctor`, printed even with
 `--quiet`, and the frontend gets one thread (`-Zthreads=1`) unless
 `FORGE_THREADS` is set: a build nobody meant for LLVM does not burn the CPU
@@ -907,6 +927,19 @@ replaced by placeholders in keys, dep-info and diagnostics, and the
 `OUT_DIR` of dependencies is remapped (`--remap-path-prefix`), which is what
 lets a registry crate with a build script be shared between projects.
 
+On MSVC, two more things would hold the target directory. The CodeView debug
+info of an object names the object file by its full path (`S_OBJNAME`), in
+the unit's output directory: that directory is remapped too, to
+`/forge-objects`. And the linker always writes a PDB, which names every
+object and archive it read; the DLL or executable carries the PDB's
+signature and the time of the link, so it also changes from one link to the
+next, and with it the key of every crate built against a proc-macro. A build
+script or a proc-macro that cargo builds without debug info
+(`-C strip=debuginfo`, the default) is linked with `/DEBUG:NONE /Brepro`: no
+PDB, and a timestamp derived from the content, so it links to the same bytes
+in every target directory. (A proc-macro whose dependencies are built with
+debug info is not stripped by cargo, keeps its PDB and is not stored.)
+
 **`check` and `clippy`.** A unit that only writes metadata is stored even
 when cargo asks for incremental compilation: with an empty `target/`, a
 second `forge check` or `forge clippy` takes the workspace crates from the
@@ -983,8 +1016,10 @@ does not hit as a unit, for example one that depends on a changed crate.
 **The store** holds one file per distinct content (`blobs/<sha256>`) and
 one manifest per unit. Files enter and leave it with APFS `clonefile`:
 `target/` and the store share disk blocks, copy-on-write, so neither can
-corrupt the other and a hit costs no disk space. On other filesystems, or
-across volumes, it degrades to a copy. On APFS, a rebuilt output that is
+corrupt the other and a hit costs no disk space. Linux reflinks (`FICLONE`)
+and Windows ReFS block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`, on a Dev
+Drive) do the same. On other filesystems, or across volumes, it degrades to a
+copy. On APFS, a rebuilt output that is
 byte-identical to an existing store blob can share its blocks too. Each
 worktree keeps its own Cargo fingerprints and incremental state.
 `forge store gc` drops units not
@@ -2403,25 +2438,39 @@ call to an import whose name carries it, `__forge_x86_asm_<hex>` followed by
 | `kg<n>` / `kx<n>` | the code overwrites GPR / XMM `n` |
 | `r<offset><kind><arg>a<addend>` | relocation of the 32-bit field at `offset` against the symbol of argument `arg`; kind `c` (call), `p` (RIP-relative) or `g` (GOT entry); addend in Forge's convention (`m` = negative) |
 | `t` | the code may use the stack (no `nostack`) or reads rbp: the function gets an aligned rbp frame |
+| `a<bytes>` | the code starts at a multiple of `bytes` (a power of two, 2 to 64) |
 
 `<t>` is the type: `q` (i64) for GPRs, `s`/`d`/`v` (f32/f64/v128) for XMM.
 `forge-x86_64` (`src/asm.rs`, `src/lower/asm.rs`) emits it like a call with
 no call: argument moves into the fixed registers, the bytes in place
 (`MInst::Asm`), result moves; callee-saved registers the code touches are
 saved by the prologue, other values stay out of the clobbered registers.
-rsp, rbp, r11 and xmm15 never hold operands (the frame's and the emitter's
-scratch). `pause`, `nop` and the x86 fences are their exact instruction
-whenever an assembler is present.
+rsp and rbp never hold operands (the frame's); operands in r11 or xmm15
+are staged through per-asm stack slots inside `MInst::Asm` emission so
+allocator edits never disturb them. `pause`, `nop` and the x86 fences are
+their exact instruction whenever an assembler is present.
+
+Templates with alignment directives (`.p2align`, `.balign`, `.align`, and
+their `w`/`l` forms) also go in place. The assembler pads them, fill bytes
+and `max_skip` included, as if the code started at a multiple of its text
+section's alignment, which covers every directive; the plugin passes that
+alignment as `a<bytes>` (more than 64 bytes stays out of line). The backend
+reserves `align - 1` NOP bytes before the code at emission, so branch
+relaxation, branch folding and loop alignment see a block of fixed size;
+once no offset moves any more (`place_aligned_asm`), the NOPs the alignment
+needs stay before the code and the rest follow it. Only the block's own
+relocations move, and the function is aligned at least as much as its
+blocks. Branches inside the code are relative to it and move with it.
 
 The assembled SysV wrapper of before stays the fallback for templates that
-cannot go in place: other sections or data (`.pushsection`), alignment
-directives, symbol definitions, references to symbols that are not
-operands, symbol operands outside ELF, `may_unwind`, and value operands in
-r11 or xmm15. A template that would then read rsp, rbp (any width) or a
-rip-relative address without a symbol (`[rip]`, `[rip + 8]`, unlike
-`[rip + {sym}]`) is a compile error instead: in the wrapper it would read
-the wrapper's frame. `tests/run_inline_asm.sh` and
-`crates/forge-x86_64/tests/inline_asm.rs` run these cases.
+cannot go in place: other sections or data (`.pushsection`), `.org`,
+alignment beyond 64 bytes, symbol definitions, references to symbols that are not
+operands, symbol operands outside ELF and COFF, wide vector operands
+(`ymm`/`zmm`/upper AVX-512), and `may_unwind`. A template that would then
+read rsp, rbp (any width) or a rip-relative address without a symbol
+(`[rip]`, `[rip + 8]`, unlike `[rip + {sym}]`) is a compile error instead:
+in the wrapper it would read the wrapper's frame. `tests/run_inline_asm.sh`
+and `crates/forge-x86_64/tests/inline_asm.rs` run these cases.
 
 ## Not supported yet
 
@@ -2444,8 +2493,9 @@ the wrapper's frame. `tests/run_inline_asm.sh` and
   and naked functions; see `crates/rustc_codegen_forge/src/asm.rs`.
 * Debug info beyond line tables (see "Debug info"): no variables, types
   or inlined-function records.
-* Scalar f16 and half SIMD arithmetic. Scalar f128 arithmetic and casts
-  have mixed-backend coverage on Windows x64 GNU. On x86-64, half SIMD
+* Half SIMD arithmetic. Scalar f16 and f128 arithmetic, casts, and ABI are
+  supported on AArch64 and x86-64 (direct `q`/`xmm` registers on AAPCS64
+  and SysV x86-64, indirect/sret on Win64). On x86-64, half SIMD
   shuffles, half-to-f32 casts, and the F16C f32-to-half intrinsics are supported.
   Apple and Windows AArch64 and Windows x64 GNU support C-variadic definitions, including passing and copying a `va_list`. Other targets support calls to variadic functions. LTO is Forge's own
   whole-program mode (the default of `forge` for release executables,

@@ -22,6 +22,8 @@ enum Label {
     /// The `if` around a rotated loop ([`LowerCx::rotation`]): branching
     /// leaves the loop.
     LoopExit(Block),
+    /// Shared edge-copy stub block inside a merge block ([`LowerCx::plan_edge_stubs`]).
+    Stub(u32),
     /// Internal anonymous structured block (e.g. `if`, `switch` arm, or helper block).
     Anon,
 }
@@ -89,6 +91,23 @@ enum PairUse {
 /// A deferred chain longer than this is cut: the emission recurses once
 /// per link.
 const MAX_DEFER_DEPTH: u32 = 48;
+
+/// Canonical key for a block-call argument in [`LowerCx::plan_edge_stubs`].
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+enum StubArgKey {
+    Val(Value),
+    Iconst(Type, i64),
+    Fconst(Type, u64),
+    StackAddr(forge_ir::StackSlot, i32),
+    SymbolAddr(Symbol, i32),
+    TlsAddr(forge_ir::DataId),
+}
+
+struct EdgeStub {
+    target: Block,
+    key: SmallVec<[StubArgKey; 4]>,
+    sample: BlockCall,
+}
 
 /// Offsets below this go in a memarg ([`LowerCx::push_mem_base`]).
 const LOW_MEMORY: i64 = 1024;
@@ -173,6 +192,8 @@ struct LowerCx<'a> {
     last_op: u8,
     /// Offset and depth of the last `br` written.
     last_br: (usize, u32),
+    /// End offset in `code` and local index of the last `local.set` written.
+    last_set: (usize, u32),
     /// First error of an instruction emitted from `emit_local_get`.
     deferred_err: Option<CodegenError>,
     /// Block index -> a merge whose `block` has a result
@@ -187,6 +208,11 @@ struct LowerCx<'a> {
     /// Block index -> dominated by the frame's home: the frame is live
     /// there and its `return`s free it.
     in_frame: Vec<bool>,
+    /// Shared edge-copy stubs hosted inside each merge block's `block`
+    /// ([`LowerCx::plan_edge_stubs`]).
+    edge_stubs: Vec<EdgeStub>,
+    /// Merge block index -> indices into `edge_stubs` hosted right inside its `block`.
+    merge_stubs: Vec<SmallVec<[u32; 2]>>,
 }
 
 pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<CompiledFunction, CodegenError> {
@@ -244,10 +270,13 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         zext: Vec::new(),
         last_op: op::NOP,
         last_br: (usize::MAX, 0),
+        last_set: (usize::MAX, u32::MAX),
         deferred_err: None,
         typed_merge: vec![false; func.blocks.len()],
         frame_home: None,
         in_frame: Vec::new(),
+        edge_stubs: Vec::new(),
+        merge_stubs: Vec::new(),
     };
 
     cx.layout_frame()?;
@@ -272,6 +301,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     match plan {
         CfgPlan::Reducible(ref info) => {
             cx.plan_typed_merges(info);
+            cx.plan_edge_stubs(info);
             cx.emit_reducible_tree(info, info.entry)?;
         }
         CfgPlan::Irreducible { ref blocks, ref block_to_idx } => {
@@ -348,6 +378,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         num_insts: cx.num_insts,
         lsda: Vec::new(),
         lines: Vec::new(),
+        cold: false,
     })
 }
 
@@ -1010,7 +1041,39 @@ impl<'a> LowerCx<'a> {
                 if k + 1 == n || self.skip[i.index()] {
                     continue;
                 }
-                let Some(is_load) = self.deferrable(i) else { continue };
+                let Some(is_load) = self.deferrable(i) else {
+                    // Defer a single-use direct scalar call (no sret/varargs scratch)
+                    // into its immediately following user when every operand evaluated
+                    // before the call result is pure and does not read memory.
+                    if self.deferrable_call(i) {
+                        let v = f.first_result(i);
+                        if f.resolve(v) == v
+                            && !hidden_read[v.index()]
+                            && uses[v.index()] - folded[v.index()] == 1
+                        {
+                            let u = user[v.index()] as usize;
+                            if u != u32::MAX as usize {
+                                let ui = Inst::new(u);
+                                let (ub, uk) = pos[u];
+                                let uk = uk as usize;
+                                if ub == bi as u32
+                                    && uk > k
+                                    && !self.skip[u]
+                                    && !self.reads_halves(ui)
+                                    && self.terminator_reads_value(ui, v)
+                                    && insts[k + 1..uk].iter().all(|&j| self.skip[j.index()])
+                                    && self.call_user_prefix_pure(ui, v)
+                                {
+                                    self.skip[i.index()] = true;
+                                    self.deferred[i.index()] = true;
+                                    root[k] = uk as u32;
+                                    depth[k] = 1;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                };
                 let v = f.first_result(i);
                 if f.resolve(v) != v || hidden_read[v.index()] {
                     continue;
@@ -1047,22 +1110,28 @@ impl<'a> LowerCx<'a> {
                     // Several uses: computed at the first, which keeps it
                     // in its local (`local.tee`) for the others. That user
                     // must be emitted where the IR has it, before the
-                    // terminator, and read its operands unconditionally,
-                    // so the local is set before any other use reads it.
+                    // terminator (or as the condition of the block's `brif`,
+                    // evaluated unconditionally before branching), and read
+                    // its operands unconditionally, so the local is set
+                    // before any other use reads it.
                     _ => {
                         let u = first_user[v.index()] as usize;
                         if u == u32::MAX as usize || self.reads_halves(Inst::new(u)) {
                             continue;
                         }
                         let uk = pos[u].1 as usize;
-                        if uk <= k || uk + 1 == n {
+                        if uk <= k {
                             continue;
                         }
-                        // The first user is emitted where it is, or it is
-                        // the condition of the block's `brif`, which pushes
-                        // it before anything else (and then the only user
-                        // in the block).
-                        let r = if !self.skip[u] && self.straight_line_user(Inst::new(u)) {
+                        let r = if uk + 1 == n {
+                            // First user in the block is the `brif` condition:
+                            // `brif` always pushes its condition first.
+                            if matches!(*f.inst(insts[n - 1]), InstData::Brif { cond, .. } if f.resolve(cond) == v) {
+                                n - 1
+                            } else {
+                                continue;
+                            }
+                        } else if !self.skip[u] && self.straight_line_user(Inst::new(u)) {
                             uk
                         } else if let Some(r) = self.tree_root(f, insts, k, uk, &root, &depth) {
                             // The first user is in the expression tree of
@@ -1153,6 +1222,126 @@ impl<'a> LowerCx<'a> {
             }
         }
         ok.then_some(r)
+    }
+
+    /// Whether `inst` is a direct scalar call with one result and no scratch
+    /// buffer or scratch local needs, safe to defer into an immediately
+    /// following user whose prefix operands are pure and non-load.
+    fn deferrable_call(&self, inst: Inst) -> bool {
+        let f = self.func;
+        let InstData::Call { callee, .. } = *f.inst(inst) else { return false };
+        if self.is_const_query(inst) || f.num_results(inst) != 1 {
+            return false;
+        }
+        let decl = self.decls.func(callee);
+        if decl.sig.variadic_from.is_some() || decl.sig.returns.len() != 1 {
+            return false;
+        }
+        let rty = f.value_type(f.first_result(inst));
+        if matches!(rty, Type::I128 | Type::V128 | Type::F16) {
+            return false;
+        }
+        !decl.sig.params.iter().any(|p| matches!(p.ty, Type::I128 | Type::V128 | Type::F16) || p.purpose != ArgPurpose::Normal)
+    }
+
+    /// Whether `v` (and any deferred expression tree behind it) is completely
+    /// pure and does not read memory, trap, or invoke a call.
+    fn is_pure_nonload_val(&self, v: Value, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let f = self.func;
+        let v = f.resolve(v);
+        let Some(d) = f.value_inst(v) else { return true };
+        if !self.skip[d.index()] {
+            return true;
+        }
+        if !self.deferred[d.index()] {
+            // Remat (const / stack_addr / symbol_addr) is pure and non-load.
+            return true;
+        }
+        if self.deferrable(d) != Some(false) {
+            return false;
+        }
+        let mut ok = true;
+        f.for_each_arg(d, |a| {
+            if ok {
+                ok = self.is_pure_nonload_val(a, depth + 1);
+            }
+        });
+        ok
+    }
+
+    /// Whether `ui` evaluates `v` once unconditionally and every operand it
+    /// pushes onto the Wasm stack before `v` is pure and non-load (so deferring
+    /// a `Call` defining `v` into `ui` preserves exact evaluation order wrt
+    /// memory and traps, and uses no conflicting scratch locals).
+    fn call_user_prefix_pure(&self, ui: Inst, v: Value) -> bool {
+        let f = self.func;
+        match *f.inst(ui) {
+            InstData::Store { value, addr, .. } => {
+                if f.resolve(value) != v || f.resolve(addr) == v || matches!(self.val_ty(value), Type::I128 | Type::F16) {
+                    return false;
+                }
+                let (base, _) = self.fold_addr(addr, 0);
+                self.is_pure_nonload_val(addr, 0) && self.is_pure_nonload_val(base, 0)
+            }
+            InstData::Call { callee, args } => {
+                if self.is_const_query(ui) {
+                    return false;
+                }
+                let decl = self.decls.func(callee);
+                if decl.sig.variadic_from.is_some()
+                    || decl.sig.params.iter().any(|p| matches!(p.ty, Type::I128 | Type::V128 | Type::F16))
+                {
+                    return false;
+                }
+                let list = f.list(args);
+                if list.iter().filter(|&&a| f.resolve(a) == v).count() != 1 {
+                    return false;
+                }
+                for &a in list {
+                    if f.resolve(a) == v {
+                        return true;
+                    }
+                    if !self.is_pure_nonload_val(a, 0) {
+                        return false;
+                    }
+                }
+                false
+            }
+            InstData::Return { args } => {
+                if self.wasm_sig.sret.is_some() {
+                    return false;
+                }
+                let list = f.list(args);
+                if list.iter().filter(|&&a| f.resolve(a) == v).count() != 1 {
+                    return false;
+                }
+                for &a in list {
+                    if f.resolve(a) == v {
+                        return true;
+                    }
+                    if !self.is_pure_nonload_val(a, 0) {
+                        return false;
+                    }
+                }
+                false
+            }
+            InstData::Binary { args: [a, b], .. } | InstData::Icmp { args: [a, b], .. } | InstData::Fcmp { args: [a, b], .. }
+                if self.deferrable(ui) == Some(false) =>
+            {
+                let (ra, rb) = (f.resolve(a), f.resolve(b));
+                (ra == v && rb != v) || (rb == v && ra != v && self.is_pure_nonload_val(ra, 0))
+            }
+            InstData::Unary { arg, .. } if self.deferrable(ui) == Some(false) => f.resolve(arg) == v,
+            InstData::Brif { cond, then_dest, else_dest } => {
+                f.resolve(cond) == v
+                    && !f.list(then_dest.args).iter().any(|&a| f.resolve(a) == v)
+                    && !f.list(else_dest.args).iter().any(|&a| f.resolve(a) == v)
+            }
+            _ => false,
+        }
     }
 
     /// Whether the lowering of `inst` reads each operand once, outside of
@@ -1609,6 +1798,7 @@ impl<'a> LowerCx<'a> {
     #[inline]
     fn emit_local_set(&mut self, idx: u32) {
         self.emit_local_op(LocalOpKind::Set, op::LOCAL_SET, idx);
+        self.last_set = (self.code.len(), idx);
     }
 
     #[inline]
@@ -1908,7 +2098,8 @@ impl<'a> LowerCx<'a> {
     fn emit_node_within(&mut self, info: &ReducibleInfo, b: Block) -> Result<(), CodegenError> {
         let merges = &info.merge_children[b.index()];
         // Open enclosing `block`s for merge children in reverse RPO order so the
-        // earliest merge child is the innermost block.
+        // earliest merge child is the innermost block. Any shared edge-copy
+        // stubs for a merge sit immediately inside its `block`.
         for &m in merges.iter().rev() {
             match self.typed_merge[m.index()].then(|| self.merge_type(m)).flatten() {
                 Some(vt) => {
@@ -1917,7 +2108,14 @@ impl<'a> LowerCx<'a> {
                     self.code.push(vt as u8);
                     self.labels.push(Label::Block(m));
                 }
-                None => self.emit_block(Label::Block(m)),
+                None => {
+                    self.emit_block(Label::Block(m));
+                    if let Some(stubs) = self.merge_stubs.get(m.index()) {
+                        for &sid in stubs.clone().iter().rev() {
+                            self.emit_block(Label::Stub(sid));
+                        }
+                    }
+                }
             }
         }
 
@@ -1925,7 +2123,7 @@ impl<'a> LowerCx<'a> {
         self.emit_block_body(b)?;
         self.emit_reducible_terminator(info, b)?;
 
-        // Close each merge block and emit its dominator subtree.
+        // Close each merge block (and its inner edge-copy stubs) and emit its dominator subtree.
         for &m in merges.iter() {
             if self.typed_merge[m.index()] {
                 // Every edge into `m` ends in a `br` (the one that falls
@@ -1939,6 +2137,20 @@ impl<'a> LowerCx<'a> {
                 let p = self.slot(self.func.block_params(m)[0]).lo;
                 self.emit_local_set(p);
             } else {
+                if let Some(stubs) = self.merge_stubs.get(m.index()).filter(|s| !s.is_empty()).cloned() {
+                    let n = stubs.len();
+                    for (idx, sid) in stubs.into_iter().enumerate() {
+                        self.emit_end(); // close Label::Stub(sid)
+                        let sample = self.edge_stubs[sid as usize].sample;
+                        self.emit_parallel_copy(&sample);
+                        if idx + 1 < n {
+                            let depth = self
+                                .find_label_depth(Label::Block(m))
+                                .expect("merge block encloses its edge stubs");
+                            self.emit_br(depth);
+                        }
+                    }
+                }
                 self.emit_end();
             }
             self.emit_reducible_tree(info, m)?;
@@ -1980,8 +2192,8 @@ impl<'a> LowerCx<'a> {
                 continue;
             }
             let Some(term) = f.terminator(b) else { continue };
-            let is_jump = matches!(*f.inst(term), InstData::Jump { .. });
-            f.for_each_dest(term, |bc| {
+            let is_jump = matches!(*f.inst(term), InstData::Jump { .. } | InstData::Invoke { .. });
+            let mut visit = |bc: &BlockCall| {
                 let m = bc.block;
                 if !info.is_merge[m.index()] || info.rpo_pos[m.index()] <= info.rpo_pos[b.index()] || self.merge_type(m).is_none() {
                     return;
@@ -1996,9 +2208,14 @@ impl<'a> LowerCx<'a> {
                     });
                 // A friendly edge saves its `local.set`; another one costs a
                 // `local.get` where its copy would often have coalesced
-                // away, and may cost the `br_if` the bare branch was.
-                *score[m.index()].get_or_insert(2) += if friendly { 2 } else { -4 };
-            });
+                // away, and on a conditional branch may cost a bare `br_if`.
+                *score[m.index()].get_or_insert(2) += if friendly { 2 } else if is_jump { -2 } else { -4 };
+            };
+            if let InstData::Invoke { ref normal, .. } = *f.inst(term) {
+                visit(normal);
+            } else {
+                f.for_each_dest(term, visit);
+            }
         }
         for (t, sc) in self.typed_merge.iter_mut().zip(score) {
             *t = sc.is_some_and(|sc| sc > 0);
@@ -2017,7 +2234,185 @@ impl<'a> LowerCx<'a> {
             .copied()
     }
 
+    /// Canonical key for `bc`'s arguments when every argument is either a
+    /// rematerializable constant/address valid at `idom` or a non-deferred SSA
+    /// value defined in a block dominating `idom`.
+    fn stub_key(&self, info: &ReducibleInfo, idom: Block, bc: &BlockCall, def_block: &[Block]) -> Option<(SmallVec<[StubArgKey; 4]>, usize)> {
+        let f = self.func;
+        let params = f.block_params(bc.block);
+        let args = f.list(bc.args);
+        if params.is_empty() || params.len() != args.len() {
+            return None;
+        }
+        let mut key = SmallVec::with_capacity(args.len());
+        let mut copies = 0usize;
+        for (&arg, &param) in args.iter().zip(params) {
+            let v = f.resolve(arg);
+            let src = self.slot(v);
+            let dst = self.slot(param);
+            if src.lo != dst.lo {
+                copies += 1;
+            }
+            if src.hi != u32::MAX && src.hi != dst.hi {
+                copies += 1;
+            }
+            match self.local_src.get(src.lo as usize).copied().unwrap_or(LocalSrc::Local) {
+                LocalSrc::Pending(_) => return None,
+                LocalSrc::Remat(inst) => {
+                    let k = match *f.inst(inst) {
+                        InstData::Iconst { ty, imm } => StubArgKey::Iconst(ty, imm),
+                        InstData::Fconst { ty, bits } => StubArgKey::Fconst(ty, bits),
+                        InstData::StackAddr { slot, offset } => {
+                            if !self.frame_live(idom) {
+                                return None;
+                            }
+                            StubArgKey::StackAddr(slot, offset)
+                        }
+                        InstData::SymbolAddr { sym, offset } => StubArgKey::SymbolAddr(sym, offset),
+                        InstData::TlsAddr { data } => StubArgKey::TlsAddr(data),
+                        _ => return None,
+                    };
+                    key.push(k);
+                }
+                LocalSrc::Local => {
+                    if f.value_inst(v).is_some_and(|d| self.deferred[d.index()]) {
+                        return None;
+                    }
+                    let db = def_block[v.index()];
+                    if db == Block::INVALID || !info.dom.dominates(db, idom) {
+                        return None;
+                    }
+                    key.push(StubArgKey::Val(v));
+                }
+            }
+        }
+        (copies > 0).then_some((key, copies))
+    }
+
+    /// Factors repeated identical forward edge-copy sequences targeting the
+    /// same untyped merge block `m` into a single shared stub block right
+    /// inside `m`'s structured `block`. Edges in the stub group become bare
+    /// `br`/`br_if` branches with zero local copies.
+    fn plan_edge_stubs(&mut self, info: &ReducibleInfo) {
+        let f = self.func;
+        let nb = f.blocks.len();
+        self.merge_stubs = vec![SmallVec::new(); nb];
+        if !f.layout.iter().any(|&b| info.is_merge[b.index()] && !self.typed_merge[b.index()] && !f.block_params(b).is_empty()) {
+            return;
+        }
+        let mut def_block = vec![Block::INVALID; f.values.len()];
+        for &b in &f.layout {
+            if info.rpo_pos[b.index()] == u32::MAX {
+                continue;
+            }
+            for &p in f.block_params(b) {
+                def_block[p.index()] = b;
+            }
+            for &i in f.block_insts(b) {
+                for r in f.inst_results(i) {
+                    def_block[r.index()] = b;
+                }
+            }
+        }
+        type GroupKey = (Block, SmallVec<[StubArgKey; 4]>);
+        let mut counts: rustc_hash::FxHashMap<GroupKey, (u32, u32, usize, BlockCall)> = rustc_hash::FxHashMap::default();
+        let mut order: Vec<GroupKey> = Vec::new();
+        for &b in &f.layout {
+            if info.rpo_pos[b.index()] == u32::MAX {
+                continue;
+            }
+            let Some(term) = f.terminator(b) else { continue };
+            let is_brif = matches!(*f.inst(term), InstData::Brif { .. });
+            let mut visit = |bc: &BlockCall| {
+                let m = bc.block;
+                if !info.is_merge[m.index()]
+                    || self.typed_merge[m.index()]
+                    || info.rpo_pos[m.index()] <= info.rpo_pos[b.index()]
+                    || self.leaves_frame(b, m)
+                {
+                    return;
+                }
+                let Some(idom) = info.dom.idom(m) else { return };
+                let Some((key, copies)) = self.stub_key(info, idom, bc, &def_block) else { return };
+                let gk = (m, key);
+                if let Some(entry) = counts.get_mut(&gk) {
+                    entry.0 += 1;
+                    entry.1 += u32::from(is_brif);
+                } else {
+                    counts.insert(gk.clone(), (1, u32::from(is_brif), copies, *bc));
+                    order.push(gk);
+                }
+            };
+            if let InstData::Invoke { ref normal, .. } = *f.inst(term) {
+                visit(normal);
+            } else {
+                f.for_each_dest(term, visit);
+            }
+        }
+        for gk in order {
+            let (cnt, brif_edges, copies, sample) = counts[&gk];
+            // Profitable when eliminating (cnt - 1) copies of `copies` moves
+            // plus `if ... end` framing on `Brif` edges outweighs the stub
+            // block's 3-5 byte framing overhead.
+            if cnt >= 2 && (cnt as usize - 1) * 4 * copies + 3 * brif_edges as usize > 5 {
+                let sid = self.edge_stubs.len() as u32;
+                let target = gk.0;
+                self.edge_stubs.push(EdgeStub { target, key: gk.1, sample });
+                self.merge_stubs[target.index()].push(sid);
+            }
+        }
+    }
+
+    /// Returns the shared edge-copy stub for forward edge `from -> bc`, if any.
+    fn edge_stub(&self, info: &ReducibleInfo, from: Block, bc: &BlockCall) -> Option<u32> {
+        let m = bc.block;
+        let stubs = self.merge_stubs.get(m.index())?;
+        if stubs.is_empty()
+            || info.rpo_pos[m.index()] <= info.rpo_pos[from.index()]
+            || self.leaves_frame(from, m)
+        {
+            return None;
+        }
+        let f = self.func;
+        let args = f.list(bc.args);
+        'outer: for &sid in stubs {
+            let st = &self.edge_stubs[sid as usize];
+            debug_assert_eq!(st.target, m);
+            if st.key.len() != args.len() {
+                continue;
+            }
+            for (&arg, &expected) in args.iter().zip(&st.key) {
+                let v = f.resolve(arg);
+                let src = self.slot(v);
+                let actual = match self.local_src.get(src.lo as usize).copied().unwrap_or(LocalSrc::Local) {
+                    LocalSrc::Pending(_) => continue 'outer,
+                    LocalSrc::Remat(inst) => match *f.inst(inst) {
+                        InstData::Iconst { ty, imm } => StubArgKey::Iconst(ty, imm),
+                        InstData::Fconst { ty, bits } => StubArgKey::Fconst(ty, bits),
+                        InstData::StackAddr { slot, offset } => StubArgKey::StackAddr(slot, offset),
+                        InstData::SymbolAddr { sym, offset } => StubArgKey::SymbolAddr(sym, offset),
+                        InstData::TlsAddr { data } => StubArgKey::TlsAddr(data),
+                        _ => continue 'outer,
+                    },
+                    LocalSrc::Local => StubArgKey::Val(v),
+                };
+                if actual != expected {
+                    continue 'outer;
+                }
+            }
+            return Some(sid);
+        }
+        None
+    }
+
     fn emit_reducible_branch(&mut self, info: &ReducibleInfo, from: Block, bc: &BlockCall) -> Result<(), CodegenError> {
+        if let Some(sid) = self.edge_stub(info, from, bc) {
+            let depth = self
+                .find_label_depth(Label::Stub(sid))
+                .ok_or_else(|| CodegenError::Invalid(format!("missing stub label {sid} for {}", bc.block)))?;
+            self.emit_br(depth);
+            return Ok(());
+        }
         let dst = bc.block;
         if self.typed_merge[dst.index()] && info.rpo_pos[dst.index()] > info.rpo_pos[from.index()] {
             // The argument goes out on the stack ([`LowerCx::plan_typed_merges`]).
@@ -2061,6 +2456,9 @@ impl<'a> LowerCx<'a> {
     /// The label an edge branches to when it is nothing but a `br`: no
     /// block argument to copy, and a target that is not emitted in place.
     fn bare_branch(&self, info: &ReducibleInfo, from: Block, bc: &BlockCall) -> Option<Label> {
+        if let Some(sid) = self.edge_stub(info, from, bc) {
+            return Some(Label::Stub(sid));
+        }
         if self.leaves_frame(from, bc.block) {
             return None;
         }
@@ -4371,8 +4769,39 @@ impl<'a> LowerCx<'a> {
 
         match bop {
             BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
-                self.emit_local_get(sa.lo);
-                self.emit_local_get(sb.lo);
+                // For commutative ops, if `b` was just written by the immediately
+                // preceding `local.set`, push `b` first so `locals::compact`
+                // cancels the `local.set; local.get` pair.
+                let commutative = !matches!(bop, BinaryOp::Isub);
+                let swap = commutative
+                    && sa.lo != sb.lo
+                    && self.last_set == (self.code.len(), sb.lo)
+                    && self.local_src.get(sb.lo as usize).copied().unwrap_or(LocalSrc::Local) == LocalSrc::Local;
+                let narrow_arith = matches!(ty, Type::I8 | Type::I16) && matches!(bop, BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul);
+                let push_op = |cx: &mut Self, slot: LocalSlot| {
+                    if narrow_arith
+                        && let Some(LocalSrc::Remat(inst)) = cx.local_src.get(slot.lo as usize).copied()
+                        && let InstData::Iconst { imm, .. } = *cx.func.inst(inst)
+                    {
+                        let raw = imm as i32;
+                        let signed = if ty == Type::I8 { imm as i8 as i32 } else { imm as i16 as i32 };
+                        // Narrow add/sub/mul ignore upper bits and their results are not
+                        // zero-extended, so a smaller signed SLEB128 immediate is equivalent
+                        // (e.g. `i32.const 255` -> `i32.const -1`).
+                        if signed != raw && (-64..64).contains(&signed) && !(-64..64).contains(&raw) {
+                            cx.emit_i32_const(signed);
+                            return;
+                        }
+                    }
+                    cx.emit_local_get(slot.lo);
+                };
+                if swap {
+                    push_op(self, sb);
+                    push_op(self, sa);
+                } else {
+                    push_op(self, sa);
+                    push_op(self, sb);
+                }
                 let opc = match (ty, bop) {
                     (Type::I8 | Type::I16 | Type::I32, BinaryOp::Iadd) => op::I32_ADD,
                     (Type::I8 | Type::I16 | Type::I32, BinaryOp::Isub) => op::I32_SUB,
@@ -4757,13 +5186,25 @@ impl<'a> LowerCx<'a> {
                 self.emit_local_set(dst.hi);
             }
             BinaryOp::Ishl => {
-                self.emit_i128_shl(sa, sb.lo, dst);
+                if let Some(c) = self.func.iconst_value(self.func.resolve(b)) {
+                    self.emit_i128_shl_const(sa, (c as u64 & 127) as u32, dst);
+                } else {
+                    self.emit_i128_shl(sa, sb.lo, dst);
+                }
             }
             BinaryOp::Ushr => {
-                self.emit_i128_shr(sa, sb.lo, dst, false);
+                if let Some(c) = self.func.iconst_value(self.func.resolve(b)) {
+                    self.emit_i128_shr_const(sa, (c as u64 & 127) as u32, dst, false);
+                } else {
+                    self.emit_i128_shr(sa, sb.lo, dst, false);
+                }
             }
             BinaryOp::Sshr => {
-                self.emit_i128_shr(sa, sb.lo, dst, true);
+                if let Some(c) = self.func.iconst_value(self.func.resolve(b)) {
+                    self.emit_i128_shr_const(sa, (c as u64 & 127) as u32, dst, true);
+                } else {
+                    self.emit_i128_shr(sa, sb.lo, dst, true);
+                }
             }
             BinaryOp::Rotl | BinaryOp::Rotr => {
                 let s = self.scratch_i64(7);
@@ -4774,8 +5215,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_i64_const(127);
                 self.emit_op(op::I64_AND);
                 self.emit_local_tee(s);
-                self.emit_i64_const(0);
-                self.emit_op(op::I64_EQ);
+                self.emit_op(op::I64_EQZ);
                 self.emit_if();
                 self.emit_local_get(sa.lo);
                 self.emit_local_set(dst.lo);
@@ -4830,14 +5270,85 @@ impl<'a> LowerCx<'a> {
         Ok(())
     }
 
+    fn emit_i128_shl_const(&mut self, a: LocalSlot, k: u32, dst: LocalSlot) {
+        if k == 0 {
+            self.emit_local_get(a.lo);
+            self.emit_local_set(dst.lo);
+            self.emit_local_get(a.hi);
+            self.emit_local_set(dst.hi);
+        } else if k < 64 {
+            self.emit_local_get(a.lo);
+            self.emit_i64_const(i64::from(k));
+            self.emit_op(op::I64_SHL);
+            self.emit_local_set(dst.lo);
+            self.emit_local_get(a.hi);
+            self.emit_i64_const(i64::from(k));
+            self.emit_op(op::I64_SHL);
+            self.emit_local_get(a.lo);
+            self.emit_i64_const(i64::from(64 - k));
+            self.emit_op(op::I64_SHR_U);
+            self.emit_op(op::I64_OR);
+            self.emit_local_set(dst.hi);
+        } else if k == 64 {
+            self.emit_i64_const(0);
+            self.emit_local_set(dst.lo);
+            self.emit_local_get(a.lo);
+            self.emit_local_set(dst.hi);
+        } else {
+            self.emit_i64_const(0);
+            self.emit_local_set(dst.lo);
+            self.emit_local_get(a.lo);
+            self.emit_i64_const(i64::from(k - 64));
+            self.emit_op(op::I64_SHL);
+            self.emit_local_set(dst.hi);
+        }
+    }
+
+    fn emit_i128_shr_const(&mut self, a: LocalSlot, k: u32, dst: LocalSlot, signed: bool) {
+        let shr_hi = if signed { op::I64_SHR_S } else { op::I64_SHR_U };
+        if k == 0 {
+            self.emit_local_get(a.lo);
+            self.emit_local_set(dst.lo);
+            self.emit_local_get(a.hi);
+            self.emit_local_set(dst.hi);
+        } else if k < 64 {
+            self.emit_local_get(a.lo);
+            self.emit_i64_const(i64::from(k));
+            self.emit_op(op::I64_SHR_U);
+            self.emit_local_get(a.hi);
+            self.emit_i64_const(i64::from(64 - k));
+            self.emit_op(op::I64_SHL);
+            self.emit_op(op::I64_OR);
+            self.emit_local_set(dst.lo);
+            self.emit_local_get(a.hi);
+            self.emit_i64_const(i64::from(k));
+            self.emit_op(shr_hi);
+            self.emit_local_set(dst.hi);
+        } else {
+            self.emit_local_get(a.hi);
+            if k > 64 {
+                self.emit_i64_const(i64::from(k - 64));
+                self.emit_op(shr_hi);
+            }
+            self.emit_local_set(dst.lo);
+            if signed {
+                self.emit_local_get(a.hi);
+                self.emit_i64_const(63);
+                self.emit_op(op::I64_SHR_S);
+            } else {
+                self.emit_i64_const(0);
+            }
+            self.emit_local_set(dst.hi);
+        }
+    }
+
     fn emit_i128_shl(&mut self, a: LocalSlot, shift_local: u32, dst: LocalSlot) {
         let s = self.scratch_i64(0);
         self.emit_local_get(shift_local);
         self.emit_i64_const(127);
         self.emit_op(op::I64_AND);
         self.emit_local_tee(s);
-        self.emit_i64_const(0);
-        self.emit_op(op::I64_EQ);
+        self.emit_op(op::I64_EQZ);
         self.emit_if();
         self.emit_local_get(a.lo);
         self.emit_local_set(dst.lo);
@@ -4884,8 +5395,7 @@ impl<'a> LowerCx<'a> {
         self.emit_i64_const(127);
         self.emit_op(op::I64_AND);
         self.emit_local_tee(s);
-        self.emit_i64_const(0);
-        self.emit_op(op::I64_EQ);
+        self.emit_op(op::I64_EQZ);
         self.emit_if();
         self.emit_local_get(a.lo);
         self.emit_local_set(dst.lo);
@@ -5474,10 +5984,27 @@ impl<'a> LowerCx<'a> {
                 return Ok(());
             }
         }
+        let flip_cc = |cc: IntCC| match cc {
+            IntCC::Eq => IntCC::Eq,
+            IntCC::Ne => IntCC::Ne,
+            IntCC::Slt => IntCC::Sgt,
+            IntCC::Sle => IntCC::Sge,
+            IntCC::Sgt => IntCC::Slt,
+            IntCC::Sge => IntCC::Sle,
+            IntCC::Ult => IntCC::Ugt,
+            IntCC::Ule => IntCC::Uge,
+            IntCC::Ugt => IntCC::Ult,
+            IntCC::Uge => IntCC::Ule,
+        };
         let sa = self.slot(a);
         let sb = self.slot(b);
+        let can_swap = sa.lo != sb.lo
+            && self.last_set == (self.code.len(), sb.lo)
+            && self.local_src.get(sb.lo as usize).copied().unwrap_or(LocalSrc::Local) == LocalSrc::Local;
         match ty {
             Type::I8 | Type::I16 | Type::I32 => {
+                let swap = can_swap && (ty == Type::I32 || (!cc.is_signed() && self.is_zero_extended(b)));
+                let (a, b, cc) = if swap { (b, a, flip_cc(cc)) } else { (a, b, cc) };
                 if cc.is_signed() {
                     self.push_sext_i32_once(a);
                     self.push_sext_i32_once(b);
@@ -5501,6 +6028,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_op(opc);
             }
             Type::I64 => {
+                let (sa, sb, cc) = if can_swap { (sb, sa, flip_cc(cc)) } else { (sa, sb, cc) };
                 self.emit_local_get(sa.lo);
                 self.emit_local_get(sb.lo);
                 let opc = match cc {

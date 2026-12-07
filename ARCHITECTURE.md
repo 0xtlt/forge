@@ -31,7 +31,7 @@ every layer small and fast.
 | `forge-opt` | Optimizer. `optimize_module(&mut Module, OptLevel)`. |
 | `forge-interp` | Reference interpreter for differential testing of passes. |
 | `forge-codegen` | ISA-independent backend layer: `TargetIsa`, target triple lookup, legalization, register allocation. |
-| `forge-aarch64` | AArch64 backend (Apple arm64 ABI). |
+| `forge-aarch64` | AArch64 backend (Apple / AAPCS64 / Windows ABIs). |
 | `forge-x86_64` | x86-64 backend for Darwin, Linux and Windows GNU. |
 | `forge-wasm` | wasm32 backend: relocatable WebAssembly objects for `wasm32-unknown-unknown` and `wasm32-wasip1`. |
 | `forge-object` | Object file emission behind a format-agnostic interface. |

@@ -454,7 +454,13 @@ pub fn cvss3_score(vector: &str) -> Option<f64> {
     if !matches!(parts.next()?, "CVSS:3.0" | "CVSS:3.1") {
         return None;
     }
-    let metrics: HashMap<&str, &str> = parts.filter_map(|p| p.split_once(':')).collect();
+    let mut metrics = HashMap::new();
+    for part in parts {
+        let Some((name, value)) = part.split_once(':') else { return None };
+        if metrics.insert(name, value).is_some() {
+            return None;
+        }
+    }
     let m = |k: &str| metrics.get(k).copied();
     let changed = match m("S")? {
         "U" => false,
@@ -1557,6 +1563,15 @@ A bug in `insert_many` ...
         assert_eq!(cvss3_score("CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N"), Some(3.3));
         assert_eq!(cvss3_score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N"), Some(0.0));
         assert_eq!(cvss3_score("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"), None);
+        let valid = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H";
+        assert_eq!(
+            (
+                cvss3_score(&format!("{valid}/AV:P")),
+                cvss3_score(&format!("{valid}/not-a-metric")),
+            ),
+            (None, None)
+        );
+        assert_eq!(cvss3_score(&format!("{valid}/E:F/RL:O/RC:C")), Some(9.8));
         assert_eq!(severity(Some(9.8)), "critical");
         assert_eq!(severity(Some(7.5)), "high");
         assert_eq!(severity(Some(5.9)), "medium");

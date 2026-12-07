@@ -8,10 +8,11 @@
 //!
 //! Blobs are content-addressed, so identical outputs are stored once.
 //! Manifests are addressed by the unit's inputs (see `wrapper.rs`). Files
-//! enter and leave the store as copy-on-write clones on APFS and Linux
-//! filesystems with reflink support: the project's `target/` and the store
-//! share the same disk blocks, so neither can corrupt the other. Where cloning
-//! is unsupported (or across volumes), Forge falls back to a copy.
+//! enter and leave the store as copy-on-write clones on APFS, Linux
+//! filesystems with reflink support and Windows ReFS volumes (Dev Drives):
+//! the project's `target/` and the store share the same disk blocks, so
+//! neither can corrupt the other. Where cloning is unsupported (or across
+//! volumes), Forge falls back to a copy.
 //!
 //! Integrity: every blob is named by the SHA-256 of its content and every
 //! manifest records the digest and size of each output, so all reads are
@@ -107,9 +108,196 @@ fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     result
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Block clone on volumes that share blocks between files (ReFS, which a
+/// Dev Drive uses): the new file points at the same clusters until either
+/// side writes to them.
+#[cfg(windows)]
+fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
+    if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    block_clone::clone(src, dst)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn clone_file(_src: &Path, _dst: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(windows)]
+mod block_clone {
+    use std::ffi::c_void;
+    use std::fs;
+    use std::io;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    unsafe extern "system" {
+        fn GetVolumeInformationByHandleW(
+            file: *mut c_void, name: *mut u16, name_len: u32, serial: *mut u32,
+            max_component: *mut u32, flags: *mut u32, fs_name: *mut u16, fs_name_len: u32,
+        ) -> i32;
+        fn DeviceIoControl(
+            device: *mut c_void, code: u32, input: *const c_void, input_len: u32,
+            output: *mut c_void, output_len: u32, returned: *mut u32, overlapped: *mut c_void,
+        ) -> i32;
+    }
+
+    const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
+    const FSCTL_GET_INTEGRITY_INFORMATION: u32 = 0x0009_027C;
+    const FSCTL_SET_INTEGRITY_INFORMATION: u32 = 0x0009_C280;
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+    const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x0009_8344;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0200;
+    /// A volume's serial number and whether it shares blocks between
+    /// files, if it could be asked.
+    pub(super) type Volume = Option<(u32, bool)>;
+    /// `ERROR_NOT_SAME_DEVICE`: what [`super::is_exdev`] looks for.
+    pub(super) const ERROR_NOT_SAME_DEVICE: i32 = 17;
+    /// One request clones less than 4 GiB. A whole number of clusters.
+    const CHUNK: u64 = 1 << 30;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IntegrityInformation {
+        checksum_algorithm: u16,
+        reserved: u16,
+        flags: u32,
+        checksum_chunk_size: u32,
+        cluster_size: u32,
+    }
+
+    #[repr(C)]
+    struct SetIntegrityInformation {
+        checksum_algorithm: u16,
+        reserved: u16,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    struct DuplicateExtentsData {
+        file_handle: *mut c_void,
+        source_offset: i64,
+        target_offset: i64,
+        byte_count: i64,
+    }
+
+    fn control<I, O>(file: &fs::File, code: u32, input: Option<&I>, output: Option<&mut O>) -> io::Result<()> {
+        let (input, input_len) = input.map_or((std::ptr::null(), 0), |i| (i as *const I as *const c_void, size_of::<I>() as u32));
+        let (output, output_len) = output.map_or((std::ptr::null_mut(), 0), |o| (o as *mut O as *mut c_void, size_of::<O>() as u32));
+        let mut returned = 0;
+        // SAFETY: the buffers match the lengths passed and outlive the
+        // synchronous call; the handle stays open for its duration.
+        let ok = unsafe {
+            DeviceIoControl(file.as_raw_handle(), code, input, input_len, output, output_len, &mut returned, std::ptr::null_mut())
+        };
+        if ok != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    /// The serial number of the volume holding `file`, and whether that
+    /// volume can share blocks between files.
+    fn volume(file: &fs::File) -> io::Result<(u32, bool)> {
+        let (mut serial, mut flags) = (0, 0);
+        // SAFETY: the handle is open, and the call writes only the two
+        // integers passed; every other buffer is null with a zero length.
+        let ok = unsafe {
+            GetVolumeInformationByHandleW(
+                file.as_raw_handle(), std::ptr::null_mut(), 0, &mut serial,
+                std::ptr::null_mut(), &mut flags, std::ptr::null_mut(), 0,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((serial, flags & FILE_SUPPORTS_BLOCK_REFCOUNTING != 0))
+    }
+
+    /// [`volume`] for the nearest existing ancestor of `path` (links followed).
+    pub(super) fn path_volume(path: &Path) -> Option<(u32, bool)> {
+        let abs = std::path::absolute(path).ok()?;
+        let dir = abs.ancestors().find_map(|p| {
+            fs::File::options().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(p).ok()
+        })?;
+        volume(&dir).ok()
+    }
+
+    fn integrity(file: &fs::File) -> io::Result<IntegrityInformation> {
+        let mut info = IntegrityInformation::default();
+        control::<(), _>(file, FSCTL_GET_INTEGRITY_INFORMATION, None, Some(&mut info))?;
+        Ok(info)
+    }
+
+    /// Clones the regular file `src` (never what a link at it points to)
+    /// into a new file `dst` on the same volume, with `src`'s modification
+    /// time and read-only attribute. Fails with `Unsupported` where either
+    /// volume cannot share blocks, and with `ERROR_NOT_SAME_DEVICE` across
+    /// two volumes that both can. Leaves nothing at `dst` on failure.
+    pub(super) fn clone(src: &Path, dst: &Path) -> io::Result<()> {
+        let from = fs::File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(src)?;
+        let md = from.metadata()?;
+        if !md.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"));
+        }
+        let (serial, shares_blocks) = volume(&from)?;
+        if !shares_blocks {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let source = integrity(&from)?;
+        let to = fs::File::options().read(true).write(true).create_new(true).open(dst)?;
+        let result = (|| {
+            let (to_serial, to_shares_blocks) = volume(&to)?;
+            if to_serial != serial {
+                return Err(if to_shares_blocks {
+                    io::Error::from_raw_os_error(ERROR_NOT_SAME_DEVICE)
+                } else {
+                    io::ErrorKind::Unsupported.into()
+                });
+            }
+            // Both files must agree on sparseness and integrity streams,
+            // and the target needs its final size before the clone.
+            if md.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0 {
+                control::<(), ()>(&to, FSCTL_SET_SPARSE, None, None)?;
+            }
+            let target = integrity(&to)?;
+            if (target.checksum_algorithm, target.flags) != (source.checksum_algorithm, source.flags) {
+                let set = SetIntegrityInformation { checksum_algorithm: source.checksum_algorithm, reserved: 0, flags: source.flags };
+                control::<_, ()>(&to, FSCTL_SET_INTEGRITY_INFORMATION, Some(&set), None)?;
+            }
+            let len = md.len();
+            to.set_len(len)?;
+            // Offsets and lengths are whole clusters. The last one may run
+            // past the end of the file; the file keeps the length set above.
+            let cluster = u64::from(source.cluster_size);
+            if !CHUNK.is_multiple_of(cluster) {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            let end = len.div_ceil(cluster) * cluster;
+            let mut offset = 0;
+            while offset < end {
+                let count = (end - offset).min(CHUNK);
+                let request = DuplicateExtentsData {
+                    file_handle: from.as_raw_handle(),
+                    source_offset: offset as i64,
+                    target_offset: offset as i64,
+                    byte_count: count as i64,
+                };
+                control::<_, ()>(&to, FSCTL_DUPLICATE_EXTENTS_TO_FILE, Some(&request), None)?;
+                offset += count;
+            }
+            // Like `clonefile`, keep the modification time: callers rely on it.
+            to.set_modified(md.modified()?)?;
+            to.set_permissions(md.permissions())
+        })();
+        if result.is_err() {
+            drop(to);
+            let _ = fs::remove_file(dst);
+        }
+        result
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -169,7 +357,7 @@ fn no_file_flags(_md: &fs::Metadata) -> bool {
 /// copy where the filesystem cannot clone.
 #[cfg(unix)]
 pub fn clone_or_copy(src: &Path, dst: &Path) -> io::Result<Method> {
-    clone_or_copy_with_exdev(src, dst, || {})
+    clone_or_copy_with(src, dst, || clone_file(src, dst), || {})
 }
 
 #[cfg(unix)]
@@ -177,15 +365,25 @@ fn is_exdev(err: &io::Error) -> bool {
     err.raw_os_error() == Some(libc::EXDEV)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn is_exdev(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(block_clone::ERROR_NOT_SAME_DEVICE)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn is_exdev(_err: &io::Error) -> bool {
     false
 }
 
-fn clone_or_copy_with_exdev(src: &Path, dst: &Path, on_exdev: impl FnOnce()) -> io::Result<Method> {
+fn clone_or_copy_with(
+    src: &Path,
+    dst: &Path,
+    clone: impl FnOnce() -> io::Result<()>,
+    on_exdev: impl FnOnce(),
+) -> io::Result<Method> {
     // `clone_file` would clone a link as a link: copy what it points to.
     if fs::symlink_metadata(src).is_ok_and(|md| md.is_file()) {
-        match clone_file(src, dst) {
+        match clone() {
             Ok(()) => return Ok(Method::Clone),
             Err(e) if is_exdev(&e) => on_exdev(),
             Err(_) => {}
@@ -704,6 +902,17 @@ pub struct Store {
     note_exdev: bool,
     /// At most one `exdev` line per `Store` instance.
     exdev_logged: AtomicBool,
+    /// The store's volume: its serial number and whether it can share
+    /// blocks between files (see [`Store::clone_into`]).
+    #[cfg(windows)]
+    store_volume: std::sync::OnceLock<Option<(u32, bool)>>,
+    /// The volumes of the build directories seen so far.
+    #[cfg(windows)]
+    project_volumes: std::sync::Mutex<Vec<(PathBuf, block_clone::Volume)>>,
+    /// Whether a store that cannot share blocks has looked at the volume
+    /// of a build directory yet.
+    #[cfg(windows)]
+    project_volume_checked: AtomicBool,
 }
 
 pub(super) struct StagedOutput {
@@ -1246,7 +1455,18 @@ pub fn different_filesystems(a: &Path, b: &Path) -> bool {
     matches!((dev(a), dev(b)), (Some(da), Some(db)) if da != db)
 }
 
-#[cfg(not(unix))]
+/// Returns `true` on Windows when `a` and `b` are on different volumes and
+/// `b`'s can share blocks between files (a Dev Drive): only there would
+/// moving the store next to `b` let builds clone instead of copy.
+#[cfg(windows)]
+pub fn different_filesystems(a: &Path, b: &Path) -> bool {
+    matches!(
+        (block_clone::path_volume(a), block_clone::path_volume(b)),
+        (Some((va, _)), Some((vb, true))) if va != vb
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn different_filesystems(_a: &Path, _b: &Path) -> bool {
     false
 }
@@ -1283,6 +1503,53 @@ impl Store {
 
     fn store_dir(&self) -> &Path {
         self.root.parent().unwrap_or(&self.root)
+    }
+
+    /// Clones `src` to the new file `dst`, one of them in the store and the
+    /// other in the directory of `project`, the build's side.
+    #[cfg(not(windows))]
+    fn clone_into(&self, src: &Path, dst: &Path, _project: &Path) -> io::Result<()> {
+        clone_file(src, dst)
+    }
+
+    /// Windows decides from the two volumes, each looked up once, so that a
+    /// clone that cannot work costs no file created and removed again: the
+    /// store's must share blocks, and the project's must be the same one.
+    /// A project on a volume that shares blocks but is another one fails
+    /// like a clone across devices, and the build then says to move the
+    /// store; a store that cannot clone says so at most once.
+    #[cfg(windows)]
+    fn clone_into(&self, src: &Path, dst: &Path, project: &Path) -> io::Result<()> {
+        if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let dir = project.parent().unwrap_or(project);
+        let other_device = || io::Error::from_raw_os_error(block_clone::ERROR_NOT_SAME_DEVICE);
+        match *self.store_volume.get_or_init(|| block_clone::path_volume(&self.root)) {
+            Some((store, true)) => match self.project_volume(dir) {
+                Some((serial, true)) if serial == store => clone_file(src, dst),
+                Some((_, true)) => Err(other_device()),
+                _ => Err(io::ErrorKind::Unsupported.into()),
+            },
+            // The usual Dev Drive setup: projects on the Dev Drive, the
+            // store in the user's profile on the system drive.
+            _ if !self.project_volume_checked.swap(true, Ordering::Relaxed)
+                && block_clone::path_volume(dir).is_some_and(|(_, shares)| shares) => Err(other_device()),
+            _ => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+
+    /// [`block_clone::path_volume`] of a build directory, remembered: a
+    /// wrapper writes the outputs of one unit, nearly always to one place.
+    #[cfg(windows)]
+    fn project_volume(&self, dir: &Path) -> Option<(u32, bool)> {
+        let mut seen = self.project_volumes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, volume)) = seen.iter().find(|(known, _)| known == dir) {
+            return *volume;
+        }
+        let volume = block_clone::path_volume(dir);
+        seen.push((dir.to_path_buf(), volume));
+        volume
     }
 
     /// Records a single `exdev\t<store_path>` entry in `__FORGE_SESSION` when a
@@ -1378,6 +1645,12 @@ impl Store {
             verify_reads: verify_on_read(),
             note_exdev: true,
             exdev_logged: AtomicBool::new(false),
+            #[cfg(windows)]
+            store_volume: std::sync::OnceLock::new(),
+            #[cfg(windows)]
+            project_volumes: std::sync::Mutex::new(Vec::new()),
+            #[cfg(windows)]
+            project_volume_checked: AtomicBool::new(false),
         }
     }
 
@@ -1480,7 +1753,7 @@ impl Store {
         // blob so their outputs can share one set of blocks.
         let result = (|| {
             let method = self.with_store_parent(&tmp, || {
-                clone_or_copy_with_exdev(file, &tmp, || self.note_cross_device())
+                clone_or_copy_with(file, &tmp, || self.clone_into(file, &tmp, file), || self.note_cross_device())
             })?;
             // The file may have changed since `sha` was computed: never
             // publish a blob whose bytes don't match its name.
@@ -1626,15 +1899,13 @@ impl Store {
         // sibling even when another restore is running in this process.
         let direct_write = cfg!(windows) && !dest.extension().and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("exe"));
-        let (tmp, new_file) = loop {
+        let (tmp, mut new_file) = loop {
             let tmp = temp_sibling(&dest);
             if tmp == dest { continue; }
-            if !direct_write {
-                match with_parent(&tmp, || clone_file(&blob, &tmp)) {
-                    Ok(()) => break (tmp, None),
-                    Err(e) if is_exdev(&e) => self.note_cross_device(),
-                    Err(_) => {}
-                }
+            match with_parent(&tmp, || self.clone_into(&blob, &tmp, &dest)) {
+                Ok(()) => break (tmp, None),
+                Err(e) if is_exdev(&e) => self.note_cross_device(),
+                Err(_) => {}
             }
             match with_parent(&tmp, || fs::File::create_new(&tmp)) {
                 Ok(file) => break (tmp, Some(file)),
@@ -1653,10 +1924,10 @@ impl Store {
         };
         #[cfg(unix)]
         let mut staged = staged;
-        // Windows can restore ordinary artifacts from verified bytes. Keep
-        // the native copy for executables and DLLs, and for Unix metadata.
-        if direct_write {
-            let mut file = new_file.unwrap();
+        // Where it cannot clone, Windows restores ordinary artifacts from
+        // verified bytes. Keep the native copy for executables and DLLs,
+        // and for Unix metadata.
+        if let Some(mut file) = new_file.take_if(|_| direct_write) {
             read_verified(&blob, &output.sha, Some(output.size), bytes)?;
             file.write_all(bytes)?;
         } else {
@@ -1781,7 +2052,7 @@ impl Store {
 
     fn lto_objects(&self) -> impl Iterator<Item = fs::DirEntry> {
         shard_entries(&self.lto_dir())
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early" || ext == "pruned" || ext == "library"))
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early" || ext == "pruned" || ext == "library" || ext == "linked-drop"))
     }
 
     /// Audits the whole store: every blob is rehashed against its name and
@@ -3506,6 +3777,226 @@ mod tests {
             ResolvedStore { path: store_path, source: StoreSource::GlobalConfig }
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A fresh directory on a volume that shares blocks between files
+    /// (a Dev Drive), named by `FORGE_TEST_BLOCK_CLONE_DIR`. The tests that
+    /// need one pass without checking anything where it is unset.
+    #[cfg(windows)]
+    fn block_clone_dir(name: &str) -> Option<PathBuf> {
+        let root = PathBuf::from(std::env::var_os("FORGE_TEST_BLOCK_CLONE_DIR")?);
+        let dir = root.join(format!("forge-tool-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(block_clone::path_volume(&dir).is_some_and(|(_, shares)| shares), "{} cannot share blocks", dir.display());
+        Some(dir)
+    }
+
+    #[cfg(windows)]
+    fn pattern(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..len).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        }).collect()
+    }
+
+    /// Runs the calling test again in a child process with `env` set; the
+    /// variables are process-wide.
+    #[cfg(windows)]
+    fn rerun_with(name: &str, env: &[(&str, &std::ffi::OsStr)]) {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([name, "--exact", "--test-threads=1"]);
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_volumes_without_shared_blocks_copy() {
+        let dir = test_dir("win-no-block-clone");
+        if block_clone::path_volume(&dir).is_none_or(|(_, shares)| shares) {
+            return;
+        }
+        let bytes = pattern(64 * 1024 + 5, 1);
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        fs::write(&src, &bytes).unwrap();
+        assert_eq!(clone_file(&src, &dst).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert!(fs::symlink_metadata(&dst).is_err(), "a failed clone leaves nothing behind");
+        assert_eq!(clone_or_copy_with(&src, &dst, || clone_file(&src, &dst), || panic!("not across volumes")).unwrap(), Method::Copy);
+        assert_eq!(fs::read(&dst).unwrap(), bytes);
+
+        let store = Store::open(&dir.join("store")).unwrap();
+        let sha = sha256::hex_of(&bytes);
+        assert_eq!(store.ingest_file(&src, &sha).unwrap(), Method::Copy);
+        for name in ["libx.rlib", "x.dll"] {
+            assert_eq!(materialize(&store, &sha, &dir.join(name), false).unwrap(), Method::Copy);
+            assert_eq!(fs::read(dir.join(name)).unwrap(), bytes);
+        }
+        assert!(!different_filesystems(&dir.join("store"), &dir.join("target/nonexistent")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_block_clone_shares_extents_and_keeps_files_apart() {
+        let Some(dir) = block_clone_dir("win-block-clone") else { return };
+        let modified = SystemTime::now() - Duration::from_secs(3600);
+        // Empty, under one cluster, whole clusters, a partial last cluster,
+        // and more than one request's worth would need 1 GiB: not here.
+        for (i, len) in [0, 1, 4096, 3 * 4096 + 123, 5 * 1024 * 1024 + 7].into_iter().enumerate() {
+            let bytes = pattern(len, i as u64 + 2);
+            let (src, dst) = (dir.join(format!("src{i}")), dir.join(format!("dst{i}")));
+            fs::write(&src, &bytes).unwrap();
+            fs::File::options().write(true).open(&src).unwrap().set_modified(modified).unwrap();
+            clone_file(&src, &dst).unwrap();
+            assert_eq!(fs::read(&dst).unwrap(), bytes, "{len} bytes");
+            assert_eq!(fs::metadata(&dst).unwrap().modified().unwrap(), fs::metadata(&src).unwrap().modified().unwrap());
+            if len > 0 {
+                // Writing to the clone leaves the original alone.
+                let mut edited = bytes.clone();
+                edited[len / 2] ^= 0xff;
+                fs::File::options().write(true).open(&dst).unwrap().write_all(&edited).unwrap();
+                assert_eq!(fs::read(&src).unwrap(), bytes);
+                assert_eq!(fs::read(&dst).unwrap(), edited);
+            }
+        }
+
+        // The clone points at the source's clusters (reference count 2).
+        let (big, shared) = (dir.join("big"), dir.join("shared"));
+        fs::write(&big, pattern(4 * 1024 * 1024, 9)).unwrap();
+        clone_file(&big, &shared).unwrap();
+        if let Ok(out) = std::process::Command::new("fsutil").args(["file", "queryExtentsAndRefCounts"]).arg(&shared).output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(text.contains("Ref: 0x2"), "{text}");
+        }
+
+        // The read-only attribute comes along.
+        let ro = dir.join("ro");
+        fs::write(&ro, b"read only").unwrap();
+        let mut perms = fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro, perms).unwrap();
+        clone_file(&ro, &dir.join("ro-clone")).unwrap();
+        assert!(fs::metadata(dir.join("ro-clone")).unwrap().permissions().readonly());
+
+        // Never replaces an entry, never clones a directory or a link.
+        let keep = dir.join("keep");
+        fs::write(&keep, b"keep").unwrap();
+        assert_eq!(clone_file(&big, &keep).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&keep).unwrap(), b"keep");
+        assert!(clone_file(&dir, &dir.join("from-dir")).is_err());
+        assert!(fs::symlink_metadata(dir.join("from-dir")).is_err());
+        let link = dir.join("link");
+        if std::os::windows::fs::symlink_file(&big, &link).is_ok() {
+            assert!(clone_file(&link, &dir.join("from-link")).is_err());
+            assert!(fs::symlink_metadata(dir.join("from-link")).is_err(), "a failed clone leaves nothing behind");
+        }
+
+        for path in [&ro, &dir.join("ro-clone")] {
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            fs::set_permissions(path, perms).unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_store_on_a_dev_drive_clones_in_and_out() {
+        let Some(dir) = block_clone_dir("win-store-clone") else { return };
+        let store = Store::open(&dir.join("store")).unwrap();
+        let bytes = pattern(256 * 1024 + 9, 11);
+        let sha = sha256::hex_of(&bytes);
+        let out = dir.join("target/debug/deps/libx.rlib");
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        fs::write(&out, &bytes).unwrap();
+        let expect = if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() { Method::Copy } else { Method::Clone };
+        assert_eq!(store.ingest_file(&out, &sha).unwrap(), expect);
+        let before = SystemTime::now() - Duration::from_secs(2);
+        // Executables and DLLs too: a clone is a native copy of the blob.
+        for name in ["libx.rlib", "x.exe", "x.dll"] {
+            let dest = dir.join("restored").join(name);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            assert_eq!(materialize(&store, &sha, &dest, false).unwrap(), expect, "{name}");
+            assert_eq!(fs::read(&dest).unwrap(), bytes);
+            assert!(fs::metadata(&dest).unwrap().modified().unwrap() >= before, "materialized files must look freshly built");
+            fs::write(&dest, b"edited").unwrap();
+        }
+        assert_eq!(fs::read(store.blob_path(&sha)).unwrap(), bytes, "restored files never alias the store");
+
+        // A build on a volume that cannot share blocks copies, both ways.
+        let elsewhere = test_dir("win-store-clone-ntfs");
+        if block_clone::path_volume(&elsewhere).is_some_and(|(_, shares)| !shares) {
+            let other = pattern(70_000, 12);
+            fs::write(elsewhere.join("liby.rlib"), &other).unwrap();
+            assert_eq!(store.ingest_file(&elsewhere.join("liby.rlib"), &sha256::hex_of(&other)).unwrap(), Method::Copy);
+            assert_eq!(materialize(&store, &sha, &elsewhere.join("x.dll"), false).unwrap(), Method::Copy);
+            assert_eq!(fs::read(elsewhere.join("x.dll")).unwrap(), bytes);
+        }
+        let _ = fs::remove_dir_all(&elsewhere);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_no_clone_env_forces_copies_on_a_dev_drive() {
+        const NAME: &str = "store::tests::windows_no_clone_env_forces_copies_on_a_dev_drive";
+        if std::env::var_os("FORGE_TEST_BLOCK_CLONE_DIR").is_none() {
+            return;
+        }
+        if std::env::var_os("FORGE_STORE_NO_CLONE").is_none() {
+            return rerun_with(NAME, &[("FORGE_STORE_NO_CLONE", "1".as_ref())]);
+        }
+        let dir = block_clone_dir("win-no-clone").unwrap();
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        fs::write(&src, b"bytes").unwrap();
+        assert_eq!(clone_file(&src, &dst).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert!(fs::symlink_metadata(&dst).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_store_off_the_dev_drive_says_so_once() {
+        const NAME: &str = "store::tests::windows_store_off_the_dev_drive_says_so_once";
+        let Some(project) = block_clone_dir("win-store-elsewhere") else { return };
+        let dir = test_dir("win-store-elsewhere");
+        if block_clone::path_volume(&dir).is_none_or(|(_, shares)| shares) {
+            return;
+        }
+        let Some(session) = std::env::var_os("__FORGE_SESSION") else {
+            let session = dir.join("session");
+            fs::write(&session, "").unwrap();
+            rerun_with(NAME, &[("__FORGE_SESSION", session.as_os_str())]);
+            // One line, naming the child's store.
+            let log = fs::read_to_string(&session).unwrap();
+            assert!(log.starts_with("exdev\t") && log.ends_with("-win-store-elsewhere\\store\n") && log.lines().count() == 1, "{log}");
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&project);
+            return;
+        };
+        assert!(different_filesystems(&dir.join("store"), &project.join("target")));
+        assert!(!different_filesystems(&project.join("store"), &dir.join("target")));
+        assert!(!different_filesystems(&project.join("store"), &project.join("target")));
+        let store = Store::open(&dir.join("store")).unwrap();
+        for i in 0..3u8 {
+            let file = project.join(format!("out{i}"));
+            fs::write(&file, [i; 100]).unwrap();
+            assert_eq!(store.ingest_file(&file, &sha256::hex_of(&[i; 100])).unwrap(), Method::Copy);
+        }
+        let _ = session;
+        let _ = fs::remove_dir_all(&project);
         let _ = fs::remove_dir_all(&dir);
     }
 

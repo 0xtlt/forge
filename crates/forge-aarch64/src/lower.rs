@@ -89,6 +89,8 @@ pub struct LowerCtx {
     /// loop); empty when the function has no loop.
     pub(crate) loop_of: Vec<u32>,
     pub(crate) loop_parent: Vec<u32>,
+    /// Per-loop PGO execution count of the loop header (`empty` without PGO).
+    pub(crate) loop_pgo: Vec<u64>,
     pub(crate) loop_has_call: Vec<bool>,
     /// Constants created by the lowering itself inside loops: (preheader
     /// block, bits, vreg), materialized before the preheader's terminator.
@@ -117,6 +119,10 @@ pub struct LowerCtx {
     /// Per machine block id: the block is rarely executed (a cold IR
     /// block, an edge out of one or into one). Missing entries: false.
     pub cold_ids: Vec<bool>,
+    /// Function PGO entry count (`None` without PGO).
+    pub pgo_entry_count: Option<u64>,
+    /// Per-main-mblock PGO execution count (parallel to `order`; empty without PGO).
+    pub pgo_ids: Vec<u64>,
     reachable: Vec<bool>,
     pub(crate) order: Vec<Block>,
     // output
@@ -339,6 +345,7 @@ impl<'a> Lower<'a> {
         c.block_hoist.resize(nb, NONE);
         c.loop_of.clear();
         c.loop_parent.clear();
+        c.loop_pgo.clear();
         c.loop_has_call.clear();
         c.late_consts.clear();
         for h in &mut c.hoisted {
@@ -364,6 +371,8 @@ impl<'a> Lower<'a> {
         c.zf_block = u32::MAX;
         c.zf_shared.clear();
         c.cold_ids.clear();
+        c.pgo_entry_count = f.pgo_entry_count;
+        c.pgo_ids.clear();
         c.outgoing_size = 0;
         c.has_calls = false;
         c.uses_incoming_stack = false;
@@ -411,6 +420,9 @@ impl<'a> Lower<'a> {
             c.mblock_of[b.index()] = i as u32;
         }
         c.cold_ids.extend(c.order.iter().map(|&b| f.blocks[b.index()].cold && b != entry));
+        if !f.pgo_block_counts.is_empty() {
+            c.pgo_ids.extend(c.order.iter().map(|&b| f.pgo_block_counts.get(b.index()).copied().unwrap_or(0)));
+        }
         c.num_mblock_ids = c.order.len() as u32;
 
         // Uses, colors, aliases, edges (also collecting cheap presence flags
@@ -794,14 +806,28 @@ impl<'a> Lower<'a> {
         }
         self.c.loop_of.extend(li.block_loop.iter().map(|l| l.unwrap_or(NONE)));
         self.c.loop_parent.extend(li.loops.iter().map(|l| l.parent.unwrap_or(NONE)));
+        if !f.pgo_block_counts.is_empty() {
+            self.c.loop_pgo.extend(li.loops.iter().map(|l| f.pgo_block_counts.get(l.header.index()).copied().unwrap_or(0)));
+        }
         // Loops containing a call: a constant hoisted above one lives across
         // the call (callee-saved register or rematerialized in the loop).
         let mut has_call = std::mem::take(&mut self.c.hoist_has_call);
         has_call.clear();
         has_call.extend(li.loops.iter().map(|lp| {
             lp.blocks.iter().any(|&b| {
+                if f.blocks[b.index()].cold {
+                    return false;
+                }
                 f.block_insts(b).iter().any(|&i| match f.inst(i) {
-                    InstData::Call { .. } | InstData::CallIndirect { .. } => true,
+                    InstData::Call { callee, .. } => {
+                        if let Some(lc) = forge_codegen::legalize::func_id_libcall(*callee) {
+                            !lc.noreturn()
+                        } else {
+                            let d = self.decls.func(*callee);
+                            !d.cold && !d.noreturn
+                        }
+                    }
+                    InstData::CallIndirect { .. } => true,
                     InstData::MemOp { args, .. } => f.value_inst_data(args[2]).is_none_or(|d| !matches!(d, InstData::Iconst { .. })),
                     _ => false,
                 })
@@ -824,30 +850,67 @@ impl<'a> Lower<'a> {
             }
         }
         for &b in &self.c.order {
-            let Some(mut l) = li.block_loop[b.index()] else { continue };
-            if call_aware && has_call[l as usize] {
-                continue;
+            let Some(l0) = li.block_loop[b.index()] else { continue };
+            // Outermost enclosing loop (ignoring call presence): used for
+            // expensive constants (multi-insn / literal-pool 64-bit ints,
+            // non-imm8 floats, vectors) and `StackAddr`, which regalloc still
+            // rematerializes under pressure without spilling.
+            let mut outer_l = l0;
+            while let Some(p) = li.loops[outer_l as usize].parent {
+                outer_l = p;
             }
-            while let Some(p) = li.loops[l as usize].parent {
-                if call_aware && has_call[p as usize] {
-                    break;
+            let outer_pre = dt.idom(li.loops[outer_l as usize].header).filter(|pre| self.c.reachable[pre.index()]);
+            // Outermost enclosing call-free loop: used for cheap 1-insn constants.
+            let call_free_pre = if call_aware && has_call[l0 as usize] {
+                None
+            } else {
+                let mut l = l0;
+                while let Some(p) = li.loops[l as usize].parent {
+                    if call_aware && has_call[p as usize] {
+                        break;
+                    }
+                    l = p;
                 }
-                l = p;
+                dt.idom(li.loops[l as usize].header).filter(|pre| self.c.reachable[pre.index()])
+            };
+            if let Some(pre) = call_free_pre {
+                self.c.block_hoist[b.index()] = pre.0;
             }
-            let Some(pre) = dt.idom(li.loops[l as usize].header) else { continue };
-            if !self.c.reachable[pre.index()] {
-                continue;
-            }
-            self.c.block_hoist[b.index()] = pre.0;
             for &inst in f.block_insts(b) {
                 let d = f.inst(inst);
-                if matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. })
-                    || Self::is_const_splat(f, d)
-                {
-                    let r = f.first_result(inst);
-                    if edge_uses[r.index()] != 0 && edge_uses[r.index()] == self.c.uses[r.index()] && self.is_cheap_const(r) {
+                let is_const = matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. })
+                    || Self::is_const_splat(f, d);
+                let is_stack_addr = matches!(d, InstData::StackAddr { .. });
+                if !is_const && !is_stack_addr {
+                    continue;
+                }
+                let r = f.first_result(inst);
+                // Only truly expensive constants (literal-pool 64-bit ints with
+                // `const_cost >= 3`, or non-zero vector constants) are worth
+                // hoisting across hot calls into callee-saved registers. Cheap
+                // 1-2 insn constants and 1-insn `StackAddr` (`add rd, sp, #imm`)
+                // hoist out of all loops without hot calls (ignoring cold blocks
+                // and cold/noreturn calls).
+                let expensive_across_call = match *d {
+                    InstData::Iconst { ty, .. } => {
+                        self.iconst(r).is_some_and(|c| const_cost(c, size_of(ty)) >= 3)
+                    }
+                    InstData::Vconst { bits } => bits != [0, 0],
+                    _ => false,
+                };
+                let pre = if expensive_across_call {
+                    outer_pre
+                } else {
+                    if is_const
+                        && edge_uses[r.index()] != 0
+                        && edge_uses[r.index()] == self.c.uses[r.index()]
+                        && self.is_cheap_const(r)
+                    {
                         continue;
                     }
+                    call_free_pre
+                };
+                if let Some(pre) = pre {
                     self.c.hoist_to[inst.index()] = pre.0;
                     self.c.hoisted[pre.index()].push(inst);
                 }
@@ -1053,9 +1116,15 @@ impl<'a> Lower<'a> {
             return r;
         }
         // A slot address is one `add x, sp, #off`: recomputed at each use
-        // (usually straight into an argument register) instead of living
-        // in a callee-saved register or a spill slot across calls.
-        if let Some(&InstData::StackAddr { slot, offset }) = self.f.value_inst_data(v) {
+        // outside loops or in loops with hot calls (usually straight into an
+        // argument register) instead of burning a callee-saved register + mov.
+        // Inside a hot-call-free loop (ignoring cold blocks/calls), reuse a
+        // hoisted / outer-block `StackAddr` vreg so hot loops don't repeat
+        // `add reg, sp, #off` on every access.
+        if let Some(&InstData::StackAddr { slot, offset }) = self.f.value_inst_data(v)
+            && !self.is_hoisted(v)
+            && self.f.value_inst(v).is_some_and(|d| self.remat_here(self.c.inst_block[d.index()]))
+        {
             self.consume(v);
             let r = self.new_int();
             self.emit(MInst::StackAddr { rd: r, slot: slot.0, off: offset as i64 });

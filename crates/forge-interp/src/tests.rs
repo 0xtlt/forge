@@ -66,6 +66,17 @@ block0(v0: i64):
 }
 
 #[test]
+fn oversized_allocation_returns_a_trap() {
+    let mut memory = Memory::default();
+    assert_eq!(
+        memory.malloc(u64::MAX),
+        Err(Trap::Host("out of heap memory".into()))
+    );
+    assert!(memory.heap.is_empty());
+    assert!(memory.heap_sizes.is_empty());
+}
+
+#[test]
 fn semantics_edge_cases() {
     use eval::*;
     use forge_ir::{BinaryOp::*, Type::*, UnaryOp::*};
@@ -112,6 +123,19 @@ block0:
 "#;
     assert!(matches!(run(src, "t", &[Val::i64(0)]), Err(Trap::OutOfBounds { .. })));
     assert_eq!(run(src, "u", &[]), Err(Trap::User(7)));
+}
+
+#[test]
+fn imports_enforce_their_declared_arity() {
+    let src = "decl @malloc(i64) -> i64 import\ndecl @sum(i64, ...) -> i64 import";
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let mut it = Interpreter::new(&m);
+    assert_eq!(it.call("malloc", &[]), Err(Trap::BadArity));
+    assert_eq!(it.call("malloc", &[Val::i64(1), Val::i64(2)]), Err(Trap::BadArity));
+    assert!(it.mem.heap.is_empty());
+    assert_eq!(it.call("sum", &[]), Err(Trap::BadArity));
+    assert_eq!(it.call("sum", &[Val::i64(1), Val::i64(2)]).unwrap().len(), 1);
 }
 
 #[test]

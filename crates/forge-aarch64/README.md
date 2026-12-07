@@ -227,15 +227,19 @@ whose baseline lacks them (`-Ctarget-feature` is not plumbed through).
 
 ## Unsupported / known gaps
 
-* i128: multiply-with-overflow, `smulhi/umulhi`, atomics and variadic i128
-  arguments are rejected with `CodegenError::Unsupported`.
+* i128: atomics and variadic i128 arguments are rejected with
+  `CodegenError::Unsupported`. Checked multiplication and signed/unsigned
+  high multiplication (`smulhi`/`umulhi`) are legalized to 64-bit operations
+  before instruction selection.
 * Atomic operations on floats and v128; scalar `select` on v128 (the IR
   verifier rejects it); variadic v128 arguments.
 * No `fmla` (the IR has no fused multiply-add), no by-element (`v.s[i]`)
   operand forms, no `ld1`/`st1` lane loads/stores, no `tbl2`.
 * A 128-bit parallel-move cycle costs a `str q`/`ldr q` pair through the
   stack (no free-register or `eor`-swap cycle breaking).
-* Spill slots beyond ~32 KiB of spill area (error), no spill-slot sharing.
+* Stack frames above 4 GiB are rejected. Same-width spill slots that do not
+  interfere share frame space; coloring is capped at 1,024 in-use cells and
+  a bounded liveness matrix, with only unused slots removed on fallback.
 * No `ldp/stp` merging of 4-byte or narrower accesses, no `adrp+ldr`
   folding of global loads.
 * Very large functions with huge liveness (hundreds of values live across

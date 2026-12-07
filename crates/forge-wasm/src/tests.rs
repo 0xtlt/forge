@@ -2930,3 +2930,379 @@ fn compacts_more_than_128_simultaneously_live_locals() {
     assert!(declared_locals(&compiled.code) >= 131);
     let _ = validate_wasm_object(&compile_wasm_module(&m));
 }
+
+#[test]
+fn const_i128_shifts_avoid_branches_and_match_runtime() {
+    // Constant i128 shifts (0, 1..63, 64, 65..127) must emit branchless sequences.
+    for (op, amt) in [
+        ("ishl", 0),
+        ("ishl", 1),
+        ("ishl", 17),
+        ("ishl", 63),
+        ("ishl", 64),
+        ("ishl", 65),
+        ("ishl", 100),
+        ("ishl", 127),
+        ("ushr", 0),
+        ("ushr", 17),
+        ("ushr", 64),
+        ("ushr", 100),
+        ("sshr", 0),
+        ("sshr", 17),
+        ("sshr", 64),
+        ("sshr", 100),
+        ("sshr", 127),
+    ] {
+        let ir = format!(
+            "func @f(i128) -> i128 export {{\nblock0(x: i128):\n  k = iconst.i128 {amt}\n  r = {op} x, k\n  return r\n}}\n"
+        );
+        let code = lowered(&ir).code;
+        assert!(!code.contains(&0x04), "{op} {amt} emitted an `if`: {code:02x?}");
+        assert!(!code.contains(&0x0C), "{op} {amt} emitted a `br`: {code:02x?}");
+    }
+
+    // Verify exact runtime values for every shift regime (using i64 lo/hi unpacking).
+    let ir = r#"
+func @shl_lo(i64, i64, i32) -> i64 export {
+block0(lo: i64, hi: i64, which: i32):
+  wlo = uext.i128 lo
+  whi = uext.i128 hi
+  c64 = iconst.i128 64
+  sh = ishl whi, c64
+  x = bor wlo, sh
+  switch which, block5 [0: block1, 1: block2, 2: block3, 3: block4]
+block1:
+  k0 = iconst.i128 0
+  r0 = ishl x, k0
+  jump block6(r0)
+block2:
+  k17 = iconst.i128 17
+  r1 = ishl x, k17
+  jump block6(r1)
+block3:
+  k64 = iconst.i128 64
+  r2 = ishl x, k64
+  jump block6(r2)
+block4:
+  k99 = iconst.i128 99
+  r3 = ishl x, k99
+  jump block6(r3)
+block5:
+  k127 = iconst.i128 127
+  r4 = ishl x, k127
+  jump block6(r4)
+block6(v: i128):
+  out = trunc.i64 v
+  return out
+}
+func @shl_hi(i64, i64, i32) -> i64 export {
+block0(lo: i64, hi: i64, which: i32):
+  wlo = uext.i128 lo
+  whi = uext.i128 hi
+  c64 = iconst.i128 64
+  sh = ishl whi, c64
+  x = bor wlo, sh
+  switch which, block5 [0: block1, 1: block2, 2: block3, 3: block4]
+block1:
+  k0 = iconst.i128 0
+  r0 = ishl x, k0
+  jump block6(r0)
+block2:
+  k17 = iconst.i128 17
+  r1 = ishl x, k17
+  jump block6(r1)
+block3:
+  k64 = iconst.i128 64
+  r2 = ishl x, k64
+  jump block6(r2)
+block4:
+  k99 = iconst.i128 99
+  r3 = ishl x, k99
+  jump block6(r3)
+block5:
+  k127 = iconst.i128 127
+  r4 = ishl x, k127
+  jump block6(r4)
+block6(v: i128):
+  shifted = ushr v, c64
+  out = trunc.i64 shifted
+  return out
+}
+func @sshr_lo(i64, i64, i32) -> i64 export {
+block0(lo: i64, hi: i64, which: i32):
+  wlo = uext.i128 lo
+  whi = uext.i128 hi
+  c64 = iconst.i128 64
+  sh = ishl whi, c64
+  x = bor wlo, sh
+  switch which, block5 [0: block1, 1: block2, 2: block3, 3: block4]
+block1:
+  k0 = iconst.i128 0
+  r0 = sshr x, k0
+  jump block6(r0)
+block2:
+  k17 = iconst.i128 17
+  r1 = sshr x, k17
+  jump block6(r1)
+block3:
+  k64 = iconst.i128 64
+  r2 = sshr x, k64
+  jump block6(r2)
+block4:
+  k99 = iconst.i128 99
+  r3 = sshr x, k99
+  jump block6(r3)
+block5:
+  k127 = iconst.i128 127
+  r4 = sshr x, k127
+  jump block6(r4)
+block6(v: i128):
+  out = trunc.i64 v
+  return out
+}
+func @sshr_hi(i64, i64, i32) -> i64 export {
+block0(lo: i64, hi: i64, which: i32):
+  wlo = uext.i128 lo
+  whi = uext.i128 hi
+  c64 = iconst.i128 64
+  sh = ishl whi, c64
+  x = bor wlo, sh
+  switch which, block5 [0: block1, 1: block2, 2: block3, 3: block4]
+block1:
+  k0 = iconst.i128 0
+  r0 = sshr x, k0
+  jump block6(r0)
+block2:
+  k17 = iconst.i128 17
+  r1 = sshr x, k17
+  jump block6(r1)
+block3:
+  k64 = iconst.i128 64
+  r2 = sshr x, k64
+  jump block6(r2)
+block4:
+  k99 = iconst.i128 99
+  r3 = sshr x, k99
+  jump block6(r3)
+block5:
+  k127 = iconst.i128 127
+  r4 = sshr x, k127
+  jump block6(r4)
+block6(v: i128):
+  shifted = ushr v, c64
+  out = trunc.i64 shifted
+  return out
+}
+func @ushr_lo(i64, i64, i32) -> i64 export {
+block0(lo: i64, hi: i64, which: i32):
+  wlo = uext.i128 lo
+  whi = uext.i128 hi
+  c64 = iconst.i128 64
+  sh = ishl whi, c64
+  x = bor wlo, sh
+  switch which, block4 [0: block1, 1: block2, 2: block3]
+block1:
+  k17 = iconst.i128 17
+  r1 = ushr x, k17
+  jump block5(r1)
+block2:
+  k64 = iconst.i128 64
+  r2 = ushr x, k64
+  jump block5(r2)
+block3:
+  k99 = iconst.i128 99
+  r3 = ushr x, k99
+  jump block5(r3)
+block4:
+  k127 = iconst.i128 127
+  r4 = ushr x, k127
+  jump block5(r4)
+block5(v: i128):
+  out = trunc.i64 v
+  return out
+}
+"#;
+    run_in_node("const-i128-shifts", ir, r#"
+        const mask64 = (1n << 64n) - 1n;
+        const mask128 = (1n << 128n) - 1n;
+        const toI64 = (x) => BigInt.asIntN(64, x);
+        const cases = [
+            [0x0123456789abcdefbn ?? 0x0123456789abcdefn, -0x0fedcba987654321n],
+            [0x123456789abcdef1n, 0x0fedcba987654321n],
+            [-1n, -1n],
+            [1n, 0n],
+        ];
+        // Normalize first entry (avoid any typo).
+        cases[0] = [0x0123456789abcdefn, -0x0fedcba987654321n];
+        const amts = [0n, 17n, 64n, 99n, 127n];
+        for (const [lo, hi] of cases) {
+            const u128 = ((hi & mask64) << 64n) | (lo & mask64);
+            const s128 = BigInt.asIntN(128, u128);
+            for (let i = 0; i < amts.length; i++) {
+                const k = amts[i];
+                const shl = (u128 << k) & mask128;
+                assert.equal(e.shl_lo(lo, hi, i), toI64(shl));
+                assert.equal(e.shl_hi(lo, hi, i), toI64(shl >> 64n));
+                const sshr = (s128 >> k) & mask128;
+                assert.equal(e.sshr_lo(lo, hi, i), toI64(sshr));
+                assert.equal(e.sshr_hi(lo, hi, i), toI64(sshr >> 64n));
+            }
+            for (let i = 0; i < 4; i++) {
+                const k = [17n, 64n, 99n, 127n][i];
+                const ushr = u128 >> k;
+                assert.equal(e.ushr_lo(lo, hi, i), toI64(ushr));
+            }
+        }
+    "#);
+}
+
+#[test]
+fn commutative_reordering_and_direct_call_deferral() {
+    // Commutative operand reordering cancels `local.set; local.get` when the
+    // RHS was just produced, including `icmp slt` flipped to `icmp sgt`.
+    let cmp_ir = r#"
+func @lt_rhs(i32, i32) -> i32 export {
+block0(a: i32, b: i32):
+  one = iconst.i32 1
+  b2 = iadd b, one
+  c = icmp slt a, b2
+  r = uext.i32 c
+  return r
+}
+func @add_rhs(i32, i32, i32) -> i32 export {
+block0(a: i32, b: i32, p: i32):
+  store a, p
+  one = iconst.i32 1
+  b2 = iadd b, one
+  r = iadd a, b2
+  return r
+}
+"#;
+    let cmp_code = lowered(cmp_ir).code;
+    // Zero non-param locals needed for `@lt_rhs`: `b + 1` stays on the stack and
+    // is compared with `a` using `i32.gt_s` (`0x4a`).
+    assert_eq!(declared_locals(&cmp_code), 0, "expected 0 locals: {cmp_code:02x?}");
+
+    // Direct scalar call deferral into `store` and `return`, plus a negative
+    // case where a `load` precedes the call result so the call MUST run first.
+    let call_ir = r#"
+func @bump(i32) -> i32 export {
+block0(p: i32):
+  v = load.i32 p
+  one = iconst.i32 1
+  v2 = iadd v, one
+  store v2, p
+  return v2
+}
+func @defer_into_store(i32, i32) export {
+block0(p: i32, out: i32):
+  r = call @bump(p)
+  store r, out
+  return
+}
+func @no_defer_across_load(i32) -> i32 export {
+block0(p: i32):
+  r = call @bump(p)
+  after = load.i32 p
+  ten = iconst.i32 10
+  s = imul after, ten
+  ans = iadd s, r
+  return ans
+}
+"#;
+    let m = forge_ir::parse::parse_module(&format!("ptr32\n{call_ir}")).unwrap();
+    forge_ir::verify::verify_module(&m).unwrap();
+    let defer_fn = m.bodies.iter().flatten().find(|f| f.name == "defer_into_store").unwrap();
+    let compiled = crate::lower::compile_function(&m.decls, defer_fn).unwrap();
+    assert_eq!(declared_locals(&compiled.code), 0, "deferred call into store should need 0 locals: {:02x?}", compiled.code);
+
+    run_in_node("commute-and-call-defer", &format!("{cmp_ir}\n{call_ir}"), r#"
+        assert.equal(e.lt_rhs(5, 5), 1);
+        assert.equal(e.lt_rhs(6, 5), 0);
+        assert.equal(e.lt_rhs(-10, -11), 0);
+        assert.equal(e.lt_rhs(-11, -11), 1);
+        const at = 1024 * 60;
+        assert.equal(e.add_rhs(7, 3, at), 11);
+        assert.equal(memory.getInt32(at, true), 7);
+        memory.setInt32(at, 41, true);
+        e.defer_into_store(at, at + 4);
+        assert.equal(memory.getInt32(at, true), 42);
+        assert.equal(memory.getInt32(at + 4, true), 42);
+        // `bump` increments *p from 42 -> 43 and returns 43; `after` must load 43, not 42!
+        assert.equal(e.no_defer_across_load(at), 43 * 10 + 43);
+    "#);
+}
+
+#[test]
+fn shared_edge_stubs_fold_ifs_and_narrow_signed_immediates() {
+    // 1. Narrow i8 add with 255 uses 1-byte SLEB `i32.const -1` (`0x41 0x7f`).
+    let narrow = lowered(
+        "func @dec_u8(i8) -> i8 export {\nblock0(x: i8):\n  c = iconst.i8 255\n  r = iadd x, c\n  return r\n}\n",
+    );
+    assert!(contains(&narrow.code, &[0x41, 0x7F, 0x6A]), "expected i32.const -1; i32.add: {:02x?}", narrow.code);
+
+    // 2. Shared edge-copy stubs: 3 forward edges to an untyped multi-param merge
+    // pass the same (10, 20) pair, so they share one stub block inside the merge.
+    let stubs_ir = r#"
+func @stub_merge(i32, i32) -> i32 export {
+block0(a: i32, b: i32):
+  c0 = iconst.i32 0
+  c1 = iconst.i32 1
+  c2 = iconst.i32 2
+  c10 = iconst.i32 10
+  c20 = iconst.i32 20
+  t0 = icmp eq a, c0
+  brif t0, block3(c10, c20), block1
+block1:
+  t1 = icmp eq a, c1
+  brif t1, block3(c10, c20), block2
+block2:
+  t2 = icmp eq a, c2
+  brif t2, block3(c10, c20), block4
+block4:
+  x = iadd a, b
+  jump block3(x, b)
+block3(p: i32, q: i32):
+  s = iadd p, q
+  return s
+}
+func @fold_if_guard(i32, i32) -> i32 export {
+block0(a: i32, b: i32):
+  zero = iconst.i32 0
+  one = iconst.i32 1
+  two = iconst.i32 2
+  c1 = icmp eq a, zero
+  brif c1, block1, block2
+block1:
+  c2 = icmp eq b, zero
+  brif c2, block3(one), block4
+block2:
+  c3 = icmp eq b, one
+  brif c3, block3(two), block4
+block4:
+  s = iadd a, b
+  jump block3(s)
+block3(v: i32):
+  return v
+}
+"#;
+    let m = forge_ir::parse::parse_module(&format!("ptr32\n{stubs_ir}")).unwrap();
+    forge_ir::verify::verify_module(&m).unwrap();
+    let stub_fn = m.bodies.iter().flatten().find(|f| f.name == "stub_merge").unwrap();
+    let stub_code = crate::lower::compile_function(&m.decls, stub_fn).unwrap().code;
+    // Constant 10 (`0x41 0x0a`) should only be materialized once (in the shared stub).
+    assert_eq!(stub_code.windows(2).filter(|w| *w == [0x41, 0x0A]).count(), 1, "expected shared stub for (10, 20): {stub_code:02x?}");
+
+    run_in_node("stubs-and-narrow", &format!("{stubs_ir}\nfunc @dec_u8(i8) -> i8 export {{\nblock0(x: i8):\n  c = iconst.i8 255\n  r = iadd x, c\n  return r\n}}\n"), r#"
+        assert.equal(e.stub_merge(0, 99), 30);
+        assert.equal(e.stub_merge(1, 99), 30);
+        assert.equal(e.stub_merge(2, 99), 30);
+        assert.equal(e.stub_merge(5, 7), 19);
+        assert.equal(e.fold_if_guard(0, 0), 1);
+        assert.equal(e.fold_if_guard(0, 5), 5);
+        assert.equal(e.fold_if_guard(3, 1), 2);
+        assert.equal(e.fold_if_guard(3, 4), 7);
+        assert.equal(e.dec_u8(0) & 0xff, 255);
+        assert.equal(e.dec_u8(42) & 0xff, 41);
+    "#);
+}

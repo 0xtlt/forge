@@ -14,9 +14,12 @@
 //! * `FORGE_TIME=1`         print per-CGU timings
 //! * `FORGE_TIMINGS_LOG=f`  append this crate's backend phases to `f` (`forge timings`)
 //! * `FORGE_NO_ALLOC_REDIRECT=1`   an executable calls the `__rust_alloc` shim, not `__rdl_alloc`
-//! * `FORGE_NO_ALLOC_FAST_PATH=1`  no direct `malloc`/`free`/`realloc` (64-bit Apple targets)
+//! * `FORGE_NO_ALLOC_FAST_PATH=1`  no direct `malloc`/`free`/`realloc` (64-bit Apple and Linux GNU/musl targets)
 //! * `FORGE_EXPORT_RUST_SYMBOLS=1`  Mach-O executables keep exporting mangled Rust names
 //! * `FORGE_KEEP_LOCAL_LABELS=1`    Mach-O executables keep std's `GCC_except_table` labels and the aliases of folded functions
+//! * `FORGE_PGO_GEN=<dir>`          instrument compiled modules with MST edge counters writing `.fprof` profiles into `<dir>`
+//! * `FORGE_PGO_ATOMIC=1`           use atomic counter increments during `FORGE_PGO_GEN`
+//! * `FORGE_PGO_USE=<file-or-dir>`  consume merged `.fprof` profile(s) for C³/HFSort hot/cold layout
 
 #![feature(rustc_private)]
 #![allow(clippy::too_many_arguments)]
@@ -100,14 +103,15 @@ impl ForgeCodegenBackend {
     }
 }
 
-/// Whether `target` uses the x86-64 Win64 ABI and COFF format (`x86_64-pc-windows-gnu`
-/// or `x86_64-pc-windows-msvc`).
-/// The imports `llvm.wasm.memory.size.i32` and `llvm.wasm.memory.grow.i32`
-/// become; the wasm backend (`forge_wasm::lower`) emits `memory.size` and
-/// `memory.grow` for their calls.
+/// Import name for `llvm.wasm.memory.size.i32`. The wasm backend
+/// (`forge_wasm::lower`) emits `memory.size` in place of calls to it.
 pub(crate) const WASM_MEMORY_SIZE: &str = "__forge_wasm_memory_size";
+/// Import name for `llvm.wasm.memory.grow.i32`. The wasm backend
+/// (`forge_wasm::lower`) emits `memory.grow` in place of calls to it.
 pub(crate) const WASM_MEMORY_GROW: &str = "__forge_wasm_memory_grow";
 
+/// Whether `target` uses the x86-64 Win64 ABI and COFF format (`x86_64-pc-windows-gnu`
+/// or `x86_64-pc-windows-msvc`).
 pub(crate) fn is_win64(target: &rustc_target::spec::Target) -> bool {
     target.arch == Arch::X86_64 && target.is_like_windows
 }
@@ -172,6 +176,10 @@ fn init_common(sess: &InitSession) {
         sess.dcx().warn(format!(
             "rustc_codegen_forge: {missing} is not implemented by the Forge backend; this crate's code is built without it (use `forge build --llvm`, or drop the flag)"
         ));
+    }
+    // Validate PGO environment configuration once per rustc process.
+    if let Err(e) = pgo_mode() {
+        sess.dcx().fatal(format!("rustc_codegen_forge: {e}"));
     }
     // rustc's jobserver client (`jobserver::Proxy`) has installed the
     // `jobserver` crate's `SIGUSR1` handler, which neither restarts
@@ -283,6 +291,9 @@ impl CodegenBackend for ForgeCodegenBackend {
         if let Err(e) = lto::check_cli_crate_types(tcx.sess, tcx.crate_types()) {
             tcx.dcx().fatal(e);
         }
+        if let Err(e) = lto::check_dylib_exports() {
+            tcx.dcx().fatal(e);
+        }
         // For the tests of what `forge` does when the plugin panics.
         if std::env::var("FORGE_TEST_PANIC").is_ok_and(|c| c == tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str()) {
             panic!("FORGE_TEST_PANIC: asked to panic in this crate");
@@ -349,6 +360,7 @@ impl CodegenBackend for ForgeCodegenBackend {
     ) {
         let link_started = timings::enabled().then(|| (crate_info.local_crate_name.to_string(), timings::now_us()));
         hide_rust_symbols_of_executable(sess, &mut crate_info);
+        let linked_drop_sidecars = lto::filter_dylib_link_exports(sess, &mut crate_info, &compiled_modules);
         lto::relink_upstream_objects(sess, &mut crate_info);
         let strip_list = strip_local_labels(sess, &mut crate_info, &compiled_modules, outputs);
         #[cfg(forge_sectioned_std)]
@@ -363,6 +375,11 @@ impl CodegenBackend for ForgeCodegenBackend {
             outputs,
             self.name(),
         );
+        for (obj_path, drop_path) in linked_drop_sidecars {
+            if !obj_path.exists() {
+                let _ = std::fs::remove_file(drop_path);
+            }
+        }
         if let Some(p) = strip_list {
             let _ = std::fs::remove_file(p);
         }
@@ -775,6 +792,62 @@ pub(crate) fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
+/// Validates that `FORGE_PGO_GEN` specifies an output directory (not an explicit
+/// `.fprof` file path or an existing non-directory file), preventing silent
+/// cross-module/cross-crate overwrites when multiple modules flush at exit.
+pub(crate) fn validate_pgo_gen_dir(output_path: &str) -> Result<(), String> {
+    let path = std::path::Path::new(output_path);
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("fprof")) {
+        return Err(format!(
+            "FORGE_PGO_GEN expects an output directory, not a `.fprof` file path (`{output_path}`); each instrumented module writes its own `.fprof` file into that directory"
+        ));
+    }
+    if let Ok(meta) = std::fs::metadata(path)
+        && !meta.is_dir()
+    {
+        return Err(format!(
+            "FORGE_PGO_GEN expects an output directory, but `{output_path}` already exists and is not a directory"
+        ));
+    }
+    Ok(())
+}
+
+/// Active native Forge PGO mode for this rustc process, loaded and merged once
+/// (cached in a `OnceLock` so `FORGE_PGO_USE` is never re-read per CGU).
+pub(crate) fn pgo_mode() -> Result<crate::backend::PgoMode, String> {
+    static PGO: std::sync::OnceLock<Result<crate::backend::PgoMode, String>> = std::sync::OnceLock::new();
+    PGO.get_or_init(|| {
+        let gen_path = std::env::var("FORGE_PGO_GEN").ok().filter(|v| !v.trim().is_empty());
+        let use_path = std::env::var("FORGE_PGO_USE").ok().filter(|v| !v.trim().is_empty());
+        match (gen_path, use_path) {
+            (Some(_), Some(_)) => Err("FORGE_PGO_GEN and FORGE_PGO_USE cannot be set at the same time".to_string()),
+            (Some(output_path), None) => {
+                validate_pgo_gen_dir(&output_path)?;
+                Ok(crate::backend::PgoMode::Gen {
+                    output_path,
+                    atomic: env_flag("FORGE_PGO_ATOMIC"),
+                })
+            }
+            (None, Some(path)) => {
+                let t0 = std::time::Instant::now();
+                let profile = crate::backend::ir::pgo::PgoProfile::load(std::path::Path::new(&path))?;
+                if env_flag("FORGE_TIME") {
+                    eprintln!(
+                        "[forge] pgo: loaded {} fns from {} file(s) ({} ignored) at `{path}` in {:?}",
+                        profile.len(),
+                        profile.files_loaded(),
+                        profile.files_ignored(),
+                        t0.elapsed()
+                    );
+                }
+                Ok(crate::backend::PgoMode::Use(std::sync::Arc::new(profile)))
+            }
+            (None, None) => Ok(crate::backend::PgoMode::Off),
+        }
+    })
+    .clone()
+}
+
 #[allow(dead_code)]
 pub(crate) fn sym_name(s: Symbol) -> String {
     s.as_str().to_string()
@@ -874,6 +947,34 @@ mod symbol_name_tests {
         assert_eq!(canonical_symbol_name_for_target("\x01?setColor@SkPaint@@QEAAXI@Z", false), "?setColor@SkPaint@@QEAAXI@Z");
         assert_eq!(canonical_symbol_name_for_target("\x01raw", false), "raw");
         assert_eq!(canonical_symbol_name_for_target("plain", false), "plain");
+    }
+
+    #[test]
+    fn validate_pgo_gen_dir_rejects_fprof_and_regular_files() {
+        use super::validate_pgo_gen_dir;
+
+        let dir = std::env::temp_dir().join(format!("forge-pgo-gen-validate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let existing_file = dir.join("already_a_file");
+        std::fs::write(&existing_file, b"hello").unwrap();
+
+        // Explicit `.fprof` file path (non-existent or existing, case-insensitive) must be rejected.
+        let err = validate_pgo_gen_dir(&dir.join("out.fprof").to_string_lossy()).unwrap_err();
+        assert!(err.contains("output directory"), "{err}");
+        let err_upper = validate_pgo_gen_dir(&dir.join("out.FPROF").to_string_lossy()).unwrap_err();
+        assert!(err_upper.contains("output directory"), "{err_upper}");
+
+        // Existing regular file at the path must be rejected.
+        let err_file = validate_pgo_gen_dir(&existing_file.to_string_lossy()).unwrap_err();
+        assert!(err_file.contains("not a directory"), "{err_file}");
+
+        // Existing directory and non-existent directory path are accepted.
+        assert!(validate_pgo_gen_dir(&dir.to_string_lossy()).is_ok());
+        assert!(validate_pgo_gen_dir(&dir.join("new_prof_dir").to_string_lossy()).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

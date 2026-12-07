@@ -2071,3 +2071,18 @@ block0(c0: i32, b: i8, w: i16, d: i32, q: i64):
         assert!(crc_cf.code.windows(3).any(|w| w == [0x0f, 0x38, 0xf1]), "{triple}: missing crc32 r32/r64");
     }
 }
+
+#[test]
+fn vector_umax_sub_fuses_to_sse_psubus() {
+    for (shape, op) in [("i8x16", [0x66u8, 0x0f, 0xd8]), ("i16x8", [0x66u8, 0x0f, 0xd9])] {
+        let ir = format!(
+            "func @sat(v128, v128) -> v128 export {{\nblock0(a: v128, b: v128):\n  m = vumax.{shape} a, b\n  r = visub.{shape} m, b\n  return r\n}}\n"
+        );
+        let cf = compile(&ir, "x86_64-unknown-linux-gnu");
+        assert!(
+            cf.code.windows(3).any(|w| w == op),
+            "{shape}: expected psubusb/psubusw ({op:02x?}) in {:02x?}",
+            cf.code
+        );
+    }
+}
