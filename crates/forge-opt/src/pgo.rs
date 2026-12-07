@@ -1416,66 +1416,80 @@ pub fn repair_block_counts(f: &mut Function) {
         }
     }
 
-    // Iterate to fill chains of newly synthesized blocks from known predecessors & successors.
-    for _ in 0..8 {
-        let mut progress = false;
-        let mut remaining = false;
-        for &b in &f.layout {
-            let bi = b.index();
-            if f.pgo_block_counts[bi] != PGO_COUNT_UNKNOWN {
-                continue;
-            }
-            let preds = cfg.preds(b);
-            let succs = cfg.succs(b);
-            let pred_bound = if preds.is_empty() {
-                None
-            } else {
-                let mut sum = 0u64;
-                let mut any = false;
-                let mut all = true;
+    // Iterate to fill chains of newly synthesized blocks from known predecessors & successors:
+    // 1. Strict pass: resolve blocks whose predecessors are ALL known so a cold predecessor
+    //    cannot prematurely assign `0` before a hot unknown predecessor has been resolved.
+    // 2. Partial non-zero pass: resolve remaining cyclic blocks (e.g. newly synthesized hot
+    //    loops with unknown backedges) from any known non-zero predecessor.
+    // 3. Partial fallback pass: resolve remaining cyclic cold / disconnected blocks from
+    //    partial zero predecessors or all-known successors.
+    let max_iters = f.layout.len().clamp(8, 64);
+    let propagate = |f: &mut Function, allow_partial_nonzero: bool, allow_partial_any: bool| {
+        for _ in 0..max_iters {
+            let mut progress = false;
+            let mut remaining = false;
+            for &b in &f.layout {
+                let bi = b.index();
+                if f.pgo_block_counts[bi] != PGO_COUNT_UNKNOWN {
+                    continue;
+                }
+                let preds = cfg.preds(b);
+                let succs = cfg.succs(b);
+                let mut pred_sum = 0u64;
+                let mut pred_any = false;
+                let mut pred_all = !preds.is_empty();
                 for &p in preds {
                     let c = f.pgo_block_counts[p.index()];
                     if c != PGO_COUNT_UNKNOWN {
-                        sum = sum.saturating_add(c).min(PGO_COUNT_MAX);
-                        any = true;
+                        pred_sum = pred_sum.saturating_add(c).min(PGO_COUNT_MAX);
+                        pred_any = true;
                     } else {
-                        all = false;
+                        pred_all = false;
                     }
                 }
-                if all || any { Some(sum) } else { None }
-            };
-            let succ_bound = if succs.is_empty() {
-                None
-            } else {
-                let mut sum = 0u64;
-                let mut all = true;
-                for &s in succs {
-                    let c = f.pgo_block_counts[s.index()];
-                    if c != PGO_COUNT_UNKNOWN {
-                        sum = sum.saturating_add(c).min(PGO_COUNT_MAX);
-                    } else {
-                        all = false;
+                let pred_bound = if pred_all
+                    || (pred_any && ((allow_partial_nonzero && pred_sum > 0) || allow_partial_any))
+                {
+                    Some(pred_sum)
+                } else {
+                    None
+                };
+                let succ_bound = if succs.is_empty() {
+                    None
+                } else {
+                    let mut sum = 0u64;
+                    let mut all = true;
+                    for &s in succs {
+                        let c = f.pgo_block_counts[s.index()];
+                        if c != PGO_COUNT_UNKNOWN {
+                            sum = sum.saturating_add(c).min(PGO_COUNT_MAX);
+                        } else {
+                            all = false;
+                        }
                     }
+                    if all { Some(sum) } else { None }
+                };
+                let est = match (pred_bound, succ_bound) {
+                    (Some(p), Some(s)) => Some(p.min(s)),
+                    (Some(p), None) => Some(p),
+                    (None, Some(s)) if allow_partial_any => Some(s),
+                    _ => None,
+                };
+                if let Some(v) = est {
+                    f.pgo_block_counts[bi] = v.min(PGO_COUNT_MAX);
+                    progress = true;
+                } else {
+                    remaining = true;
                 }
-                if all { Some(sum) } else { None }
-            };
-            let est = match (pred_bound, succ_bound) {
-                (Some(p), Some(s)) => Some(p.min(s)),
-                (Some(p), None) => Some(p),
-                (None, Some(s)) => Some(s),
-                (None, None) => None,
-            };
-            if let Some(v) = est {
-                f.pgo_block_counts[bi] = v.min(PGO_COUNT_MAX);
-                progress = true;
-            } else {
-                remaining = true;
+            }
+            if !remaining || !progress {
+                break;
             }
         }
-        if !remaining || !progress {
-            break;
-        }
-    }
+    };
+    propagate(f, false, false);
+    propagate(f, true, false);
+    propagate(f, true, true);
     // Any still-unknown block (e.g., unreachable or disconnected newly-created loop) falls back cleanly.
     let fallback = f.pgo_entry_count.unwrap_or(0).min(PGO_COUNT_MAX);
     for c in &mut f.pgo_block_counts {
@@ -1573,7 +1587,8 @@ pub fn peel_hot_switches_func(f: &mut Function) -> bool {
             let lo = keys[0];
             let hi = *keys.last().unwrap();
             // Only peel a single key or a contiguous key range `[lo..=hi]`.
-            if hi - lo + 1 != keys.len() as u64 {
+            // Use `hi - lo != keys.len() - 1` to avoid `u64` overflow when `lo == 0 && hi == u64::MAX`.
+            if hi - lo != (keys.len() as u64) - 1 {
                 continue;
             }
             let target_cnt = f.pgo_block_counts.get(target_blk.index()).copied().unwrap_or(0);
@@ -2234,5 +2249,93 @@ block2:
             let b = i2.call("caller", &[forge_interp::Val::i64(x), forge_interp::Val::i8(hot)]).unwrap();
             assert_eq!(a, b);
         }
+    }
+
+    #[test]
+    fn peel_hot_switches_handles_i64_zero_and_neg_one_without_overflow() {
+        let ir = r#"
+func @sw_i64_minmax(i64) -> i32 export {
+block0(t: i64):
+  switch t, block5 [0: block1, -1: block1, 1: block2, 2: block3, 3: block4]
+block1:
+  v1 = iconst.i32 1
+  return v1
+block2:
+  v2 = iconst.i32 2
+  return v2
+block3:
+  v3 = iconst.i32 3
+  return v3
+block4:
+  v4 = iconst.i32 4
+  return v4
+block5:
+  v5 = iconst.i32 5
+  return v5
+}
+"#;
+        let mut m = parse_module(ir).unwrap();
+        verify_module(&m).unwrap();
+        let eval_all = |m: &Module| -> Vec<i32> {
+            let mut interp = forge_interp::Interpreter::new(m);
+            [0i64, -1, 1, 2, 3, 42, i64::MIN, i64::MAX]
+                .into_iter()
+                .map(|k| interp.call("sw_i64_minmax", &[forge_interp::Val::i64(k)]).unwrap()[0].bits as i32)
+                .collect()
+        };
+        let expected = eval_all(&m);
+        {
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            f.pgo_entry_count = Some(1000);
+            let mut counts = vec![0u64; f.blocks.len()];
+            for (i, &b) in f.layout.iter().enumerate() {
+                counts[b.index()] = [1000, 900, 25, 25, 25, 25][i];
+            }
+            f.pgo_block_counts = counts;
+            // Keys {0, u64::MAX} are non-contiguous; must not overflow `hi - lo + 1`.
+            let _ = peel_hot_switches_func(f);
+        }
+        verify_module(&m).unwrap();
+        assert_eq!(eval_all(&m), expected);
+    }
+
+    #[test]
+    fn repair_block_counts_waits_for_all_preds_before_assigning_zero() {
+        // Layout places `block2` (merge, unknown) BEFORE `block3` (hot synth, unknown),
+        // while `block1` (cold, 0) is already known. `block2` must NOT be poisoned with 0
+        // before `block3` resolves to 1000 from `block0`.
+        let ir = r#"
+func @repair_order(i8) -> i64 export {
+block0(c: i8):
+  brif c, block3, block1
+block1:
+  v1 = iconst.i64 1
+  jump block2(v1)
+block2(r: i64):
+  return r
+block3:
+  v3 = iconst.i64 3
+  jump block2(v3)
+}
+"#;
+        let mut m = parse_module(ir).unwrap();
+        verify_module(&m).unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        let b0 = f.layout[0];
+        let b1 = f.layout[1];
+        let b2 = f.layout[2];
+        let b3 = f.layout[3];
+        f.pgo_entry_count = Some(1000);
+        f.pgo_block_counts = vec![PGO_COUNT_UNKNOWN; f.blocks.len()];
+        f.pgo_block_counts[b0.index()] = 1000;
+        f.pgo_block_counts[b1.index()] = 0;
+        // b2 (merge) and b3 (hot synthesized predecessor) are both PGO_COUNT_UNKNOWN.
+        repair_block_counts(f);
+        assert_eq!(f.pgo_block_counts[b3.index()], 1000);
+        assert_eq!(
+            f.pgo_block_counts[b2.index()],
+            1000,
+            "merge block must resolve to 1000 after hot pred resolves, not 0 from cold pred"
+        );
     }
 }

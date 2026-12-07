@@ -131,7 +131,7 @@ fn has_unwind_edge(f: &Function, invoking: Option<Inst>, quiet: &impl Fn(FuncId)
 
 /// [`body_nounwind`] for a whole module, cycles included (greatest fixpoint).
 /// `proven` holds any already settled proofs for this set of bodies.
-fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls, locals_only: bool, proven: &[bool]) -> Vec<bool> {
+pub(crate) fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls, locals_only: bool, proven: &[bool]) -> Vec<bool> {
     let n = decls.funcs.len();
     let mut nu: Vec<bool> = (0..n).map(|i| bodies.get(i).is_some_and(|b| b.is_some())
         && (!locals_only || decls.funcs[i].linkage == Linkage::Local)).collect();
