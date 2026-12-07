@@ -210,22 +210,38 @@ fn options(a: &Args) -> CompileOptions {
     o
 }
 
-fn objdump() -> Option<std::path::PathBuf> {
-    #[cfg(windows)]
+/// The llvm-tools binary beside an active rustc's target libraries.
+fn toolchain_objdump(target_libdir: &Path) -> Option<PathBuf> {
+    let tool = target_libdir
+        .parent()?
+        .join("bin")
+        .join(format!("llvm-objdump{}", std::env::consts::EXE_SUFFIX));
+    tool.is_file().then_some(tool)
+}
+
+fn objdump() -> Option<PathBuf> {
     if let Ok(out) = Command::new("rustc").args(["--print", "target-libdir"]).output()
         && out.status.success()
-        && let Some(parent) = std::path::Path::new(String::from_utf8_lossy(&out.stdout).trim()).parent()
+        && let Some(tool) = toolchain_objdump(Path::new(String::from_utf8_lossy(&out.stdout).trim()))
     {
-        let tool = parent.join("bin/llvm-objdump.exe");
-        if tool.is_file() { return Some(tool); }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let p = format!("{home}/.rustup/toolchains/nightly-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-objdump");
-        if std::path::Path::new(&p).exists() {
-            return Some(p.into());
-        }
+        return Some(tool);
     }
     Command::new("llvm-objdump").arg("--version").output().ok().filter(|o| o.status.success()).map(|_| "llvm-objdump".into())
+}
+
+#[test]
+fn objdump_is_found_beside_the_active_target_libraries() {
+    let root = store::test_dir("toolchain-objdump");
+    let target = root.join("lib/rustlib/example-target");
+    let libdir = target.join("lib");
+    std::fs::create_dir_all(&libdir).unwrap();
+    assert_eq!(toolchain_objdump(&libdir), None);
+    let bin = target.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let tool = bin.join(format!("llvm-objdump{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&tool, b"").unwrap();
+    assert_eq!(toolchain_objdump(&libdir), Some(tool));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn run(a: Args) -> Result<(), String> {
