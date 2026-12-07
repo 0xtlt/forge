@@ -23,9 +23,11 @@ Key modes:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime
 import glob
 import gzip
+import itertools
 import json
 import math
 import os
@@ -40,6 +42,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -55,6 +58,11 @@ FAST_SUITES = ("programs", "synbench", "realworld")
 ALL_COMPARE_COMPILERS = ("cranelift", "blaze")
 DEFAULT_STABLE_TOOLCHAIN = "1.100.1"
 DEFAULT_MAX_REGRESSION_PCT = 5.0
+DEFAULT_MAX_IR_REGRESSION_PCT = 2.0
+DEFAULT_ABS_NOISE_FLOOR_MS = 2.0
+DEFAULT_RUNTIME_RUNS = 7
+DEFAULT_CACHEGRIND_TIMEOUT = 60
+DEFAULT_SIGNIFICANCE_ALPHA = 0.05
 DEFAULT_TOP_CRATES = 500
 MAX_TOP_CRATES = 1000
 DEFAULT_CRATE_TIMEOUT = 180
@@ -104,6 +112,7 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 GIT_REF_ALLOWED_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+~^-]{0,255}$")
 SAFE_MD_CODE_RE = re.compile(r"^[A-Za-z0-9._/@:+-]+$")
 BLAZE_UNSAFE_SCRIPT_RE = re.compile(r"--allow-unsafe-script=([A-Za-z0-9._@-]+)")
+CACHEGRIND_I_REFS_RE = re.compile(r"^==\d+==\s+I\s+refs:\s*([0-9,]+)\b", re.M)
 FALLBACK_PATTERNS = (
     re.compile(
         r"^forge:\s+warning:\s+the Forge backend cannot compile `([^`]+)` yet \((.+)\)( in an earlier build)?:\s+(?:using LLVM for that crate|`[^`]+` is compiled with LLVM)",
@@ -175,6 +184,21 @@ def validate_max_regression_pct(val: float) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
         raise ValueError(f"invalid max_regression_pct (must be finite and >= 0): {val!r}")
     return float(val)
+
+
+def validate_noise_floor_ms(val: float) -> float:
+    """Validate absolute timing noise floor in milliseconds: must be finite and >= 0."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"invalid noise_floor_ms (must be finite and >= 0): {val!r}")
+    return float(val)
+
+
+def validate_cachegrind_mode(mode: str) -> str:
+    """Validate --cachegrind mode: auto, on, or off."""
+    val = (mode or "auto").strip().lower()
+    if val not in ("auto", "on", "off"):
+        raise ValueError(f"invalid cachegrind mode (expected auto, on, or off): {mode!r}")
+    return val
 
 
 def validate_top_crates(count: int) -> int:
@@ -424,12 +448,16 @@ def run_timed(
     env: dict[str, str] | None = None,
     timeout: int | None = None,
 ) -> dict[str, Any]:
-    """Run a command in its own process group and measure wall and child CPU seconds.
+    """Run a command in its own process group and measure wall and per-child CPU seconds.
 
+    Uses ``os.wait4`` when available (Linux & macOS) so ``utime_s`` + ``stime_s``
+    are measured strictly for this child (and its reaped descendants), making CPU
+    timing thread-safe and unaffected by hypervisor CPU steal or sibling processes.
     On timeout, kills the entire process group (SIGTERM then SIGKILL) so child
     processes (such as rustc/linker workers) never leak or race directory cleanup.
     """
-    r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    use_wait4 = hasattr(os, "wait4") and hasattr(os, "waitstatus_to_exitcode")
+    r0 = None if use_wait4 else resource.getrusage(resource.RUSAGE_CHILDREN)
     t0 = time.perf_counter()
     timed_out = False
     proc = subprocess.Popen(
@@ -456,35 +484,122 @@ def run_timed(
             except OSError:
                 pass
 
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-        rc = proc.returncode
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        rc = 124
-        _kill_group(signal.SIGTERM)
+    utime = 0.0
+    stime = 0.0
+    if use_wait4:
+        out_chunks: list[str] = []
+        err_chunks: list[str] = []
+        wait_state: dict[str, Any] = {}
+
+        def _drain(stream: Any, sink: list[str]) -> None:
+            if stream is None:
+                return
+            try:
+                data = stream.read()
+                if data:
+                    sink.append(data)
+            except Exception:
+                pass
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        def _wait4_child() -> None:
+            try:
+                _, status, rusage = os.wait4(proc.pid, 0)
+                wait_state["end_t"] = time.perf_counter()
+                wait_state["rusage"] = rusage
+                exit_rc = os.waitstatus_to_exitcode(status)
+                wait_state["rc"] = exit_rc
+                proc.returncode = exit_rc
+            except ChildProcessError:
+                wait_state["end_t"] = time.perf_counter()
+                wait_state["rc"] = proc.returncode if proc.returncode is not None else -1
+            except Exception as exc:
+                wait_state["end_t"] = time.perf_counter()
+                wait_state["exc"] = exc
+
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+        t_wait = threading.Thread(target=_wait4_child, daemon=True)
+        t_out.start()
+        t_err.start()
+        t_wait.start()
+
         try:
-            stdout, stderr = proc.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
+            t_wait.join(timeout=timeout)
+            if t_wait.is_alive():
+                timed_out = True
+                _kill_group(signal.SIGTERM)
+                t_wait.join(timeout=2.0)
+                if t_wait.is_alive():
+                    _kill_group(signal.SIGKILL)
+                    t_wait.join(timeout=5.0)
+        except BaseException:
             _kill_group(signal.SIGKILL)
-            stdout, stderr = proc.communicate()
-        stdout = stdout or ""
-        stderr = f"{stderr or ''}\n[timeout after {timeout}s]"
-    except BaseException:
-        _kill_group(signal.SIGKILL)
+            t_wait.join(timeout=2.0)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            raise
+
+        t_out.join(timeout=5.0)
+        t_err.join(timeout=5.0)
+        stdout = "".join(out_chunks)
+        stderr = "".join(err_chunks)
+        if timed_out:
+            rc = 124
+            stderr = f"{stderr}\n[timeout after {timeout}s]"
+        else:
+            rc = int(wait_state.get("rc", proc.returncode if proc.returncode is not None else 1))
+        end_t = wait_state.get("end_t") or time.perf_counter()
+        wall = max(0.0, end_t - t0)
+        ru = wait_state.get("rusage")
+        if ru is not None:
+            utime = max(0.0, float(ru.ru_utime))
+            stime = max(0.0, float(ru.ru_stime))
+        cpu = utime + stime
+    else:
         try:
-            proc.wait(timeout=2)
+            stdout, stderr = proc.communicate(timeout=timeout)
+            rc = proc.returncode
         except subprocess.TimeoutExpired:
-            pass
-        raise
-    wall = time.perf_counter() - t0
-    r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
-    cpu = max(0.0, (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime))
+            timed_out = True
+            rc = 124
+            _kill_group(signal.SIGTERM)
+            try:
+                stdout, stderr = proc.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                _kill_group(signal.SIGKILL)
+                stdout, stderr = proc.communicate()
+            stdout = stdout or ""
+            stderr = f"{stderr or ''}\n[timeout after {timeout}s]"
+        except BaseException:
+            _kill_group(signal.SIGKILL)
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            raise
+        wall = max(0.0, time.perf_counter() - t0)
+        r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+        assert r0 is not None
+        utime = max(0.0, float(r1.ru_utime - r0.ru_utime))
+        stime = max(0.0, float(r1.ru_stime - r0.ru_stime))
+        cpu = utime + stime
+
     return {
         "returncode": rc,
         "timed_out": timed_out,
         "wall_s": wall,
         "cpu_s": cpu,
+        "utime_s": utime,
+        "stime_s": stime,
         "stdout": stdout,
         "stderr": stderr,
     }
@@ -1250,6 +1365,492 @@ def resolve_plugin_for_tc(bundle: dict[str, Any], toolchain: str) -> Path | None
 
 
 # ---------------------------------------------------------------------------
+# Statistical analysis & deterministic instruction count (Cachegrind Ir)
+# ---------------------------------------------------------------------------
+
+
+def _percentile(sorted_vals: list[float], p: float) -> float:
+    """Linear-interpolated percentile (Type 7) over a non-empty sorted list."""
+    if not sorted_vals:
+        raise ValueError("cannot compute percentile of empty sequence")
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = p * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = pos - lo
+    return float(sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo]))
+
+
+def summarize_samples(samples: list[float]) -> dict[str, Any] | None:
+    """Return robust summary statistics (median, min, max, Q1, Q3, IQR, MAD) for samples."""
+    clean = [float(x) for x in samples if x is not None and math.isfinite(float(x))]
+    if not clean:
+        return None
+    s = sorted(clean)
+    med = _percentile(s, 0.50)
+    q1 = _percentile(s, 0.25)
+    q3 = _percentile(s, 0.75)
+    iqr = max(0.0, q3 - q1)
+    mad = statistics.median([abs(x - med) for x in s])
+    return {
+        "n": len(s),
+        "median_s": round(med, 6),
+        "min_s": round(s[0], 6),
+        "max_s": round(s[-1], 6),
+        "q1_s": round(q1, 6),
+        "q3_s": round(q3, 6),
+        "iqr_s": round(iqr, 6),
+        "mad_s": round(mad, 6),
+        "samples_s": [round(x, 6) for x in clean],
+    }
+
+
+def _average_ranks(values: list[float]) -> tuple[list[float], list[int]]:
+    """Compute 1-indexed average ranks and tie group sizes."""
+    indexed = sorted(enumerate(values), key=lambda kv: kv[1])
+    ranks = [0.0] * len(values)
+    tie_sizes: list[int] = []
+    i = 0
+    n = len(indexed)
+    while i < n:
+        j = i + 1
+        while j < n and indexed[j][1] == indexed[i][1]:
+            j += 1
+        avg_rank = (i + 1 + j) / 2.0
+        for k in range(i, j):
+            ranks[indexed[k][0]] = avg_rank
+        if j - i > 1:
+            tie_sizes.append(j - i)
+        i = j
+    return ranks, tie_sizes
+
+
+def mann_whitney_u_pvalue(xs: list[float], ys: list[float]) -> tuple[float, float]:
+    """Two-sided Mann-Whitney U test (exact DP/permutation for small N, normal approx otherwise)."""
+    n1 = len(xs)
+    n2 = len(ys)
+    if n1 == 0 or n2 == 0:
+        return 0.0, 1.0
+    combined = [float(x) for x in xs] + [float(y) for y in ys]
+    ranks, tie_sizes = _average_ranks(combined)
+    r1 = sum(ranks[:n1])
+    u1 = r1 - n1 * (n1 + 1) / 2.0
+    u2 = n1 * n2 - u1
+    u_min = min(u1, u2)
+    n_tot = n1 + n2
+
+    if not tie_sizes and n_tot <= 24:
+        max_u = n1 * n2
+        dp = [[0] * (max_u + 1) for _ in range(n1 + 1)]
+        dp[0][0] = 1
+        for pos in range(n_tot):
+            k_hi = min(n1, pos + 1)
+            for k in range(k_hi, 0, -1):
+                shift = pos - (k - 1)
+                if shift > max_u:
+                    continue
+                prev_row = dp[k - 1]
+                cur_row = dp[k]
+                for u in range(max_u - shift + 1):
+                    cnt = prev_row[u]
+                    if cnt:
+                        cur_row[u + shift] += cnt
+        tail = sum(dp[n1][: int(round(u_min)) + 1])
+        total = math.comb(n_tot, n1)
+        p_val = min(1.0, (2.0 * tail) / total)
+        return float(u1), float(p_val)
+
+    total_combos = math.comb(n_tot, n1)
+    if total_combos <= 20000:
+        mu_r1 = n1 * (n_tot + 1) / 2.0
+        obs_dev = abs(r1 - mu_r1)
+        extreme = 0
+        for comb in itertools.combinations(ranks, n1):
+            if abs(sum(comb) - mu_r1) >= obs_dev - 1e-12:
+                extreme += 1
+        return float(u1), min(1.0, extreme / total_combos)
+
+    # Tie-corrected normal approximation with continuity correction.
+    tie_term = sum(t * t * t - t for t in tie_sizes)
+    denom = n_tot * (n_tot - 1)
+    var = (n1 * n2 / 12.0) * ((n_tot + 1) - (tie_term / denom if denom > 0 else 0.0))
+    if var <= 0.0:
+        return float(u1), 1.0
+    mu = n1 * n2 / 2.0
+    z = max(0.0, abs(u1 - mu) - 0.5) / math.sqrt(var)
+    p_val = math.erfc(z / math.sqrt(2.0))
+    return float(u1), float(min(1.0, max(0.0, p_val)))
+
+
+def wilcoxon_signed_rank_pvalue(diffs: list[float]) -> tuple[float, float]:
+    """Two-sided Wilcoxon signed-rank test (exact DP incl. ties for m <= 20, normal approx otherwise)."""
+    nz = [float(d) for d in diffs if abs(float(d)) > 1e-15]
+    m = len(nz)
+    if m == 0:
+        return 0.0, 1.0
+    abs_vals = [abs(d) for d in nz]
+    ranks, tie_sizes = _average_ranks(abs_vals)
+    w_plus = sum(r for d, r in zip(nz, ranks) if d > 0.0)
+    total_rank = m * (m + 1) / 2.0
+    w_min = min(w_plus, total_rank - w_plus)
+
+    if m <= 20:
+        # Average ranks are integer or half-integer, so 2 * rank is an exact integer.
+        ranks2 = [int(round(2.0 * r)) for r in ranks]
+        max_w2 = sum(ranks2)
+        dp = [0] * (max_w2 + 1)
+        dp[0] = 1
+        for r2 in ranks2:
+            for w2 in range(max_w2, r2 - 1, -1):
+                dp[w2] += dp[w2 - r2]
+        w_min2 = int(round(2.0 * w_min))
+        tail = sum(dp[: w_min2 + 1])
+        p_val = min(1.0, (2.0 * tail) / float(1 << m))
+        return float(w_plus), float(p_val)
+
+    tie_term = sum(t * t * t - t for t in tie_sizes)
+    var = (m * (m + 1) * (2 * m + 1) - 0.5 * tie_term) / 24.0
+    if var <= 0.0:
+        return float(w_plus), 1.0
+    mu = total_rank / 2.0
+    z = max(0.0, abs(w_plus - mu) - 0.5) / math.sqrt(var)
+    p_val = math.erfc(z / math.sqrt(2.0))
+    return float(w_plus), float(min(1.0, max(0.0, p_val)))
+
+
+def compare_timing_samples(
+    base_samples: list[float],
+    head_samples: list[float],
+    *,
+    max_regression_pct: float = DEFAULT_MAX_REGRESSION_PCT,
+    abs_noise_floor_s: float = DEFAULT_ABS_NOISE_FLOOR_MS / 1000.0,
+    alpha: float = DEFAULT_SIGNIFICANCE_ALPHA,
+) -> dict[str, Any] | None:
+    """Compare interleaved baseline vs head timing samples with statistical gating.
+
+    A regression requires:
+      1. Relative median increase > ``max_regression_pct``,
+      2. Absolute median increase >= ``abs_noise_floor_s`` (suppresses sub-2ms jitter),
+      3. Statistical significance (when n >= 3 samples per side): either unpaired
+         Mann-Whitney U (p <= alpha) with separated IQRs / paired delta above threshold,
+         OR paired Wilcoxon signed-rank on log-ratios (p <= alpha) with paired median
+         delta above threshold (robust to shared-VM drift across rounds), OR unanimous
+         round-by-round slowdown exceeding threshold for small n == 5 paired runs.
+    """
+    b_sum = summarize_samples(base_samples)
+    h_sum = summarize_samples(head_samples)
+    if not b_sum or not h_sum:
+        return None
+    b_clean = [float(x) for x in base_samples if x is not None and math.isfinite(float(x))]
+    h_clean = [float(x) for x in head_samples if x is not None and math.isfinite(float(x))]
+
+    b_med = float(statistics.median(b_clean))
+    h_med = float(statistics.median(h_clean))
+    delta_pct = pct_delta(h_med, b_med)
+    abs_delta_s = h_med - b_med
+    iqr_separated = h_sum["q1_s"] > b_sum["q3_s"]
+
+    mwu_p: float | None = None
+    wilcoxon_p: float | None = None
+    paired_median_delta_pct: float | None = None
+    min_paired_delta_pct: float | None = None
+    slower_rounds = 0
+    faster_rounds = 0
+    total_pairs = 0
+
+    if len(b_clean) >= 3 and len(h_clean) >= 3:
+        _, mwu_p = mann_whitney_u_pvalue(b_clean, h_clean)
+        if len(b_clean) == len(h_clean):
+            total_pairs = len(b_clean)
+            ratios = [h / b for b, h in zip(b_clean, h_clean) if b > 0.0 and h > 0.0]
+            log_ratios = [math.log(r) for r in ratios]
+            slower_rounds = sum(1 for b, h in zip(b_clean, h_clean) if h > b)
+            faster_rounds = sum(1 for b, h in zip(b_clean, h_clean) if h < b)
+            if ratios:
+                paired_median_delta_pct = (statistics.median(ratios) - 1.0) * 100.0
+                min_paired_delta_pct = (min(ratios) - 1.0) * 100.0
+                _, wilcoxon_p = wilcoxon_signed_rank_pvalue(log_ratios)
+
+    above_threshold = delta_pct is not None and delta_pct > max_regression_pct
+    above_noise_floor = abs_delta_s >= abs_noise_floor_s
+
+    statistically_significant: bool | None = None
+    if len(b_clean) >= 3 and len(h_clean) >= 3:
+        paired_above = paired_median_delta_pct is not None and paired_median_delta_pct > max_regression_pct
+        mwu_sig = mwu_p is not None and mwu_p <= alpha and (iqr_separated or paired_above or total_pairs == 0)
+        wilcoxon_sig = wilcoxon_p is not None and wilcoxon_p <= alpha and paired_above
+        # For n == 5 paired runs, minimum possible two-sided Wilcoxon p is 2/32 = 0.0625;
+        # treat unanimous 5/5 slowdowns whose every pair exceeds threshold as significant.
+        small_paired_unanimous = (
+            total_pairs == 5
+            and slower_rounds == 5
+            and min_paired_delta_pct is not None
+            and min_paired_delta_pct >= max_regression_pct
+        )
+        statistically_significant = bool(mwu_sig or wilcoxon_sig or small_paired_unanimous)
+
+    is_regression = bool(
+        above_threshold
+        and above_noise_floor
+        and (statistically_significant is not False)
+    )
+
+    filter_reason: str | None = None
+    if above_threshold and not is_regression:
+        if not above_noise_floor:
+            filter_reason = (
+                f"abs delta +{abs_delta_s * 1000:.2f} ms < {abs_noise_floor_s * 1000:.1f} ms noise floor"
+            )
+        elif statistically_significant is False:
+            parts: list[str] = []
+            if mwu_p is not None:
+                parts.append(f"MWU p={mwu_p:.3f}")
+            if wilcoxon_p is not None:
+                parts.append(f"Wilcoxon p={wilcoxon_p:.3f}")
+            if total_pairs:
+                parts.append(f"slower {slower_rounds}/{total_pairs} rounds")
+            if not iqr_separated:
+                parts.append("overlapping IQR")
+            filter_reason = "statistically insignificant (" + ", ".join(parts) + ")"
+
+    return {
+        "n_base": len(b_clean),
+        "n_head": len(h_clean),
+        "base_median_s": round(b_med, 6),
+        "head_median_s": round(h_med, 6),
+        "delta_pct": round(delta_pct, 2) if delta_pct is not None else None,
+        "abs_delta_s": round(abs_delta_s, 6),
+        "paired_median_delta_pct": round(paired_median_delta_pct, 2) if paired_median_delta_pct is not None else None,
+        "min_paired_delta_pct": round(min_paired_delta_pct, 2) if min_paired_delta_pct is not None else None,
+        "slower_rounds": slower_rounds,
+        "faster_rounds": faster_rounds,
+        "total_pairs": total_pairs,
+        "mwu_p": round(mwu_p, 6) if mwu_p is not None else None,
+        "wilcoxon_p": round(wilcoxon_p, 6) if wilcoxon_p is not None else None,
+        "iqr_separated": iqr_separated,
+        "above_threshold": above_threshold,
+        "above_noise_floor": above_noise_floor,
+        "statistically_significant": statistically_significant,
+        "is_regression": is_regression,
+        "filter_reason": filter_reason,
+    }
+
+
+def is_linux_x86_64() -> bool:
+    """Return True when running on Linux x86-64 (target platform for Cachegrind Ir)."""
+    return platform.system().lower() == "linux" and platform.machine().lower() in ("x86_64", "amd64")
+
+
+def detect_cachegrind(
+    env: dict[str, str],
+    *,
+    mode: str = "auto",
+    timeout_s: int = DEFAULT_CACHEGRIND_TIMEOUT,
+) -> dict[str, Any]:
+    """Detect whether ``valgrind --tool=cachegrind`` is available and probe supported flags."""
+    mode = validate_cachegrind_mode(mode)
+    if mode == "off":
+        return {
+            "available": False,
+            "mode": mode,
+            "bin": None,
+            "version": None,
+            "cache_sim_disabled": False,
+            "timeout_s": timeout_s,
+            "reason": "disabled via --cachegrind=off",
+        }
+    if mode == "auto" and not is_linux_x86_64():
+        return {
+            "available": False,
+            "mode": mode,
+            "bin": None,
+            "version": None,
+            "cache_sim_disabled": False,
+            "timeout_s": timeout_s,
+            "reason": f"cachegrind auto-enabled on Linux x86-64 only (host={platform.system()}/{platform.machine()})",
+        }
+
+    vg_bin = shutil.which("valgrind", path=env.get("PATH"))
+    if not vg_bin:
+        return {
+            "available": False,
+            "mode": mode,
+            "bin": None,
+            "version": None,
+            "cache_sim_disabled": False,
+            "timeout_s": timeout_s,
+            "reason": "valgrind not found on PATH",
+        }
+
+    version: str | None = None
+    try:
+        v_res = subprocess.run([vg_bin, "--version"], env=env, capture_output=True, text=True, timeout=10, check=False)
+        if v_res.returncode == 0:
+            version = (v_res.stdout or v_res.stderr or "").strip().splitlines()[0].strip() if (v_res.stdout or v_res.stderr or "").strip() else None
+    except (OSError, subprocess.SubprocessError):
+        version = None
+
+    cache_sim_disabled = False
+    try:
+        h_res = subprocess.run(
+            [vg_bin, "--tool=cachegrind", "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        help_text = (h_res.stdout or "") + "\n" + (h_res.stderr or "")
+        if h_res.returncode != 0 and "cachegrind" not in help_text.lower():
+            return {
+                "available": False,
+                "mode": mode,
+                "bin": vg_bin,
+                "version": version,
+                "cache_sim_disabled": False,
+                "timeout_s": timeout_s,
+                "reason": extract_error_snippet(help_text) or "valgrind cachegrind probe failed",
+            }
+        cache_sim_disabled = "--cache-sim" in help_text
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "available": False,
+            "mode": mode,
+            "bin": vg_bin,
+            "version": version,
+            "cache_sim_disabled": False,
+            "timeout_s": timeout_s,
+            "reason": str(exc),
+        }
+
+    return {
+        "available": True,
+        "mode": mode,
+        "bin": vg_bin,
+        "version": version,
+        "cache_sim_disabled": cache_sim_disabled,
+        "timeout_s": max(1, int(timeout_s)),
+        "reason": None,
+    }
+
+
+def parse_cachegrind_ir(out_text: str | None = None, stderr_text: str | None = None) -> int | None:
+    """Parse exact executed instruction count (``Ir``) from Cachegrind output file or stderr."""
+    if out_text:
+        ir_idx: int | None = None
+        summary_vals: list[str] | None = None
+        for line in out_text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("events:"):
+                events = stripped[len("events:") :].strip().split()
+                if "Ir" in events:
+                    ir_idx = events.index("Ir")
+            elif stripped.startswith("summary:"):
+                vals = stripped[len("summary:") :].strip().split()
+                if vals:
+                    summary_vals = vals
+        if summary_vals:
+            idx = ir_idx if ir_idx is not None else 0
+            if 0 <= idx < len(summary_vals):
+                raw = summary_vals[idx].replace(",", "")
+                if raw.isdigit():
+                    return int(raw)
+
+    if stderr_text:
+        m = CACHEGRIND_I_REFS_RE.search(stderr_text)
+        if m:
+            raw = m.group(1).replace(",", "")
+            if raw.isdigit():
+                return int(raw)
+    return None
+
+
+def measure_cachegrind_ir(
+    binary_path: Path,
+    args: list[str],
+    cachegrind_cfg: dict[str, Any],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Run ``valgrind --tool=cachegrind`` on one binary and return exact ``Ir`` count.
+
+    Writes Cachegrind output to a dedicated temp file and unlinks it immediately in a
+    ``finally`` block so no stray ``cachegrind.out.*`` files are ever left behind.
+    """
+    if not cachegrind_cfg or not cachegrind_cfg.get("available") or not cachegrind_cfg.get("bin"):
+        return {"ir": None, "wall_s": None, "error": "cachegrind unavailable"}
+
+    timeout_s = int(cachegrind_cfg.get("timeout_s") or DEFAULT_CACHEGRIND_TIMEOUT)
+    fd, tmp_name = tempfile.mkstemp(prefix="forge-cg-", suffix=".out")
+    os.close(fd)
+    out_file = Path(tmp_name)
+    try:
+        cmd: list[str] = [str(cachegrind_cfg["bin"]), "--tool=cachegrind"]
+        if cachegrind_cfg.get("cache_sim_disabled"):
+            cmd.append("--cache-sim=no")
+        cmd.extend(["--branch-sim=no", f"--cachegrind-out-file={out_file}", "--", str(binary_path), *args])
+        res = run_timed(cmd, cwd=cwd, env=env, timeout=timeout_s)
+        if res.get("timed_out"):
+            return {
+                "ir": None,
+                "wall_s": round(res["wall_s"], 4),
+                "error": f"cachegrind timeout after {timeout_s}s",
+            }
+        if res["returncode"] != 0:
+            return {
+                "ir": None,
+                "wall_s": round(res["wall_s"], 4),
+                "error": f"exit {res['returncode']}: {extract_error_snippet(res['stderr'] or res['stdout'])}",
+            }
+        out_text = out_file.read_text(encoding="utf-8", errors="replace") if out_file.is_file() else ""
+        ir_val = parse_cachegrind_ir(out_text, res.get("stderr"))
+        if ir_val is None:
+            return {
+                "ir": None,
+                "wall_s": round(res["wall_s"], 4),
+                "error": "failed to parse Ir from cachegrind output",
+            }
+        return {"ir": ir_val, "wall_s": round(res["wall_s"], 4), "error": None}
+    finally:
+        try:
+            out_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def measure_cachegrind_ir_batch(
+    tasks: list[tuple[Any, Path, list[str], Path | None, dict[str, str] | None]],
+    cachegrind_cfg: dict[str, Any] | None,
+    *,
+    max_workers: int | None = None,
+) -> dict[Any, dict[str, Any]]:
+    """Measure Cachegrind ``Ir`` in parallel across CPU cores (``Ir`` is 100% deterministic)."""
+    if not tasks or not cachegrind_cfg or not cachegrind_cfg.get("available"):
+        return {}
+    workers = max_workers or min(max(1, os.cpu_count() or 2), 4, len(tasks))
+    results: dict[Any, dict[str, Any]] = {}
+    if workers <= 1:
+        for key, bin_path, args, cwd, env in tasks:
+            results[key] = measure_cachegrind_ir(bin_path, args, cachegrind_cfg, cwd=cwd, env=env)
+        return results
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {
+            pool.submit(measure_cachegrind_ir, bin_path, args, cachegrind_cfg, cwd=cwd, env=env): key
+            for key, bin_path, args, cwd, env in tasks
+        }
+        for fut in concurrent.futures.as_completed(futs):
+            key = futs[fut]
+            try:
+                results[key] = fut.result()
+            except Exception as exc:
+                results[key] = {"ir": None, "wall_s": None, "error": f"{type(exc).__name__}: {exc}"}
+    return results
+
+
+# ---------------------------------------------------------------------------
 # Interleaved runtime measurement
 # ---------------------------------------------------------------------------
 
@@ -1259,33 +1860,53 @@ def interleaved_runtime(
     args: list[str],
     *,
     runs: int = 5,
+    warmup: int = 0,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     per_label_env: dict[str, dict[str, str]] | None = None,
+    per_label_args: dict[str, list[str]] | None = None,
     core_labels: tuple[str, ...] | None = None,
     timeout: int = 120,
 ) -> dict[str, Any]:
-    """Run binaries in rotating interleaved order to cancel thermal/load drift.
+    """Run binaries in rotating interleaved rounds to cancel VM noisy-neighbor & thermal drift.
 
-    Returns per-label median_s, samples_s, output_matches_cargo, error,
-    and whether all core outputs are identical.
+    Collects both wall-clock and per-child CPU time (``utime + stime`` via ``wait4``)
+    for every round, returning per-label distributions (median, min, IQR, MAD, raw samples),
+    ``output_matches_cargo``, ``error``, and whether all core outputs are identical.
     """
     labels = list(binaries.keys())
-    samples: dict[str, list[float]] = {k: [] for k in labels}
+    wall_samples: dict[str, list[float]] = {k: [] for k in labels}
+    cpu_samples: dict[str, list[float]] = {k: [] for k in labels}
     outputs: dict[str, str | None] = {k: None for k in labels}
     errors: dict[str, str | None] = {k: None for k in labels}
 
-    for r in range(runs):
-        order = labels[r % len(labels) :] + labels[: r % len(labels)]
+    # Optional untimed warmup rounds to warm page cache / CPU frequency before recording.
+    for w in range(max(0, int(warmup))):
+        order = labels[w % len(labels) :] + labels[: w % len(labels)] if labels else []
         for label in order:
             if errors[label] is not None:
                 continue
             label_env = (per_label_env or {}).get(label, env)
-            res = run_timed([str(binaries[label]), *args], cwd=cwd, env=label_env, timeout=timeout)
+            label_args = (per_label_args or {}).get(label, args)
+            res = run_timed([str(binaries[label]), *label_args], cwd=cwd, env=label_env, timeout=timeout)
+            if res["returncode"] != 0:
+                errors[label] = f"exit {res['returncode']}: {extract_error_snippet(res['stderr'] or res['stdout'])}"
+
+    for r in range(runs):
+        order = labels[r % len(labels) :] + labels[: r % len(labels)] if labels else []
+        for label in order:
+            if errors[label] is not None:
+                continue
+            label_env = (per_label_env or {}).get(label, env)
+            label_args = (per_label_args or {}).get(label, args)
+            res = run_timed([str(binaries[label]), *label_args], cwd=cwd, env=label_env, timeout=timeout)
             if res["returncode"] != 0:
                 errors[label] = f"exit {res['returncode']}: {extract_error_snippet(res['stderr'] or res['stdout'])}"
                 continue
-            samples[label].append(res["wall_s"])
+            wall_samples[label].append(res["wall_s"])
+            cpu_val = res.get("cpu_s")
+            if cpu_val is not None:
+                cpu_samples[label].append(float(cpu_val))
             if outputs[label] is None:
                 outputs[label] = res["stdout"]
             elif outputs[label] != res["stdout"]:
@@ -1296,14 +1917,24 @@ def interleaved_runtime(
     check_labels = set(core_labels) if core_labels is not None else set(labels)
     all_identical = True
     for label in labels:
-        s = samples[label]
+        ws = wall_samples[label]
+        cs = cpu_samples[label]
+        w_sum = summarize_samples(ws)
+        c_sum = summarize_samples(cs)
         out_matches = (outputs[label] == ref_out) if (ref_out is not None and outputs[label] is not None) else False
         if label in check_labels and (not out_matches or errors[label] is not None):
             all_identical = False
         per_label[label] = {
-            "median_s": statistics.median(s) if s else None,
-            "min_s": min(s) if s else None,
-            "samples_s": [round(x, 6) for x in s],
+            "median_s": statistics.median(ws) if ws else None,
+            "min_s": min(ws) if ws else None,
+            "iqr_s": w_sum["iqr_s"] if w_sum else None,
+            "mad_s": w_sum["mad_s"] if w_sum else None,
+            "samples_s": [round(x, 6) for x in ws],
+            "cpu_median_s": statistics.median(cs) if cs else None,
+            "cpu_min_s": min(cs) if cs else None,
+            "cpu_iqr_s": c_sum["iqr_s"] if c_sum else None,
+            "cpu_mad_s": c_sum["mad_s"] if c_sum else None,
+            "cpu_samples_s": [round(x, 6) for x in cs],
             "output_matches_cargo": out_matches,
             "error": errors[label],
         }
@@ -1347,6 +1978,63 @@ def _skipped_cargo_entry(reason: str) -> dict[str, Any]:
     }
 
 
+def _attach_runtime_metrics(
+    entry: dict[str, Any],
+    run_info: dict[str, Any],
+    *,
+    prefix: str = "runtime_",
+    include_match: bool = True,
+) -> None:
+    """Copy wall + CPU timing distributions from an ``interleaved_runtime`` label dict."""
+    entry[f"{prefix}median_s"] = run_info.get("median_s")
+    if run_info.get("min_s") is not None:
+        entry[f"{prefix}min_s"] = run_info["min_s"]
+    if run_info.get("iqr_s") is not None:
+        entry[f"{prefix}iqr_s"] = run_info["iqr_s"]
+    if run_info.get("mad_s") is not None:
+        entry[f"{prefix}mad_s"] = run_info["mad_s"]
+    if run_info.get("samples_s"):
+        entry[f"{prefix}samples_s"] = run_info["samples_s"]
+    if run_info.get("cpu_median_s") is not None:
+        entry[f"{prefix}cpu_median_s"] = run_info["cpu_median_s"]
+    if run_info.get("cpu_min_s") is not None:
+        entry[f"{prefix}cpu_min_s"] = run_info["cpu_min_s"]
+    if run_info.get("cpu_iqr_s") is not None:
+        entry[f"{prefix}cpu_iqr_s"] = run_info["cpu_iqr_s"]
+    if run_info.get("cpu_mad_s") is not None:
+        entry[f"{prefix}cpu_mad_s"] = run_info["cpu_mad_s"]
+    if run_info.get("cpu_samples_s"):
+        entry[f"{prefix}cpu_samples_s"] = run_info["cpu_samples_s"]
+    if include_match:
+        entry[f"{prefix}error"] = run_info.get("error")
+        entry["output_matches_cargo"] = run_info.get("output_matches_cargo", False)
+
+
+def _compute_pair_stats(
+    base_entry: dict[str, Any] | None,
+    head_entry: dict[str, Any] | None,
+    *,
+    prefix: str = "runtime_",
+) -> dict[str, Any] | None:
+    """Build wall + CPU paired comparison statistics for ``combined.json``."""
+    if not base_entry or not head_entry:
+        return None
+    out: dict[str, Any] = {}
+    bw = base_entry.get(f"{prefix}samples_s")
+    hw = head_entry.get(f"{prefix}samples_s")
+    if bw and hw:
+        w_cmp = compare_timing_samples(bw, hw)
+        if w_cmp:
+            out["wall"] = w_cmp
+    bc = base_entry.get(f"{prefix}cpu_samples_s")
+    hc = head_entry.get(f"{prefix}cpu_samples_s")
+    if bc and hc:
+        c_cmp = compare_timing_samples(bc, hc)
+        if c_cmp:
+            out["cpu"] = c_cmp
+    return out or None
+
+
 def run_programs_suite(
     repo_root: Path,
     work_dir: Path,
@@ -1354,11 +2042,12 @@ def run_programs_suite(
     baseline: dict[str, Any],
     head: dict[str, Any],
     *,
-    runtime_runs: int = 5,
+    runtime_runs: int = DEFAULT_RUNTIME_RUNS,
     compare: list[str] | tuple[str, ...] = (),
     blaze_bin: Path | None = None,
     blaze_seed_home: Path | None = None,
     blaze_error: str | None = None,
+    cachegrind: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     programs_dir = repo_root / "bench" / "programs"
     if not programs_dir.is_dir():
@@ -1396,6 +2085,9 @@ def run_programs_suite(
 
     rows: list[dict[str, Any]] = []
     all_labels = ["cargo", "baseline", "head", *compare_list]
+    cg_tasks: list[tuple[tuple[int, str], Path, list[str], Path | None, dict[str, str] | None]] = []
+    cg_enabled = bool(cachegrind and cachegrind.get("available"))
+    warmup_rounds = 1 if runtime_runs >= 3 else 0
 
     for src in sorted(programs_dir.glob("*.rs")):
         name = src.stem
@@ -1497,6 +2189,7 @@ def run_programs_suite(
                 bins,
                 [],
                 runs=runtime_runs,
+                warmup=warmup_rounds,
                 env=env,
                 per_label_env=per_label_env or None,
                 core_labels=("cargo", "baseline", "head") if compare_list else None,
@@ -1515,18 +2208,30 @@ def run_programs_suite(
             "status": status,
             "identical_stdout": bool(rt_result and rt_result["identical_stdout"]),
         }
+        row_idx = len(rows)
         for label in all_labels:
             entry = dict(compiled[label])
             if rt_result and label in rt_result["runs"]:
-                entry["runtime_median_s"] = rt_result["runs"][label]["median_s"]
-                entry["runtime_error"] = rt_result["runs"][label]["error"]
-                entry["output_matches_cargo"] = rt_result["runs"][label]["output_matches_cargo"]
+                _attach_runtime_metrics(entry, rt_result["runs"][label], prefix="runtime_", include_match=True)
             else:
                 entry["runtime_median_s"] = None
                 entry["runtime_error"] = None
                 entry["output_matches_cargo"] = False
             row[label] = entry
+            if cg_enabled and label in ("cargo", "baseline", "head") and label in bins:
+                cg_tasks.append(((row_idx, label), bins[label], [], None, env))
+        pair_stats = _compute_pair_stats(row.get("baseline"), row.get("head"), prefix="runtime_")
+        if pair_stats:
+            row["runtime_stats"] = pair_stats
         rows.append(row)
+
+    if cg_tasks and cg_enabled:
+        cg_results = measure_cachegrind_ir_batch(cg_tasks, cachegrind)
+        for (row_idx, label), cg_res in cg_results.items():
+            entry = rows[row_idx][label]
+            entry["cachegrind_ir"] = cg_res.get("ir")
+            if cg_res.get("error"):
+                entry["cachegrind_error"] = cg_res["error"]
 
     out_suite: dict[str, Any] = {
         "status": "ok",
@@ -1620,12 +2325,13 @@ def run_cargo_project_suite(
     run_binary: bool = True,
     run_args: list[str] | None = None,
     extra_env: dict[str, str] | None = None,
-    runtime_runs: int = 5,
+    runtime_runs: int = DEFAULT_RUNTIME_RUNS,
     timeout: int = 900,
     compare: list[str] | tuple[str, ...] = (),
     blaze_bin: Path | None = None,
     blaze_seed_home: Path | None = None,
     blaze_error: str | None = None,
+    cachegrind: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run cold, warm incremental, no-op builds, binary size, runtime & fallback comparison."""
     base_plugin = resolve_plugin_for_tc(baseline, toolchain)
@@ -1920,20 +2626,34 @@ def run_cargo_project_suite(
             results["blaze"] = b_entry
 
     runtime_info = None
+    pair_stats = None
     if run_binary and "cargo" in built_bins:
+        warmup_rounds = 1 if runtime_runs >= 3 else 0
         runtime_info = interleaved_runtime(
             built_bins,
             run_args or [],
             runs=runtime_runs,
+            warmup=warmup_rounds,
             env=base_env,
             per_label_env=per_label_env or None,
             core_labels=("cargo", "baseline", "head") if compare_list else None,
         )
         for label in ("cargo", "baseline", "head", *compare_list):
             if label in results and label in runtime_info["runs"]:
-                results[label]["runtime_median_s"] = runtime_info["runs"][label]["median_s"]
-                results[label]["output_matches_cargo"] = runtime_info["runs"][label]["output_matches_cargo"]
-                results[label]["runtime_error"] = runtime_info["runs"][label]["error"]
+                _attach_runtime_metrics(results[label], runtime_info["runs"][label], prefix="runtime_", include_match=True)
+        pair_stats = _compute_pair_stats(results.get("baseline"), results.get("head"), prefix="runtime_")
+
+        if cachegrind and cachegrind.get("available"):
+            cg_tasks = [
+                (label, built_bins[label], list(run_args or []), None, base_env)
+                for label in ("cargo", "baseline", "head")
+                if label in built_bins
+            ]
+            cg_results = measure_cachegrind_ir_batch(cg_tasks, cachegrind)
+            for label, cg_res in cg_results.items():
+                results[label]["cachegrind_ir"] = cg_res.get("ir")
+                if cg_res.get("error"):
+                    results[label]["cachegrind_error"] = cg_res["error"]
 
     overall_status = "ok"
     if any(results[k]["status"] != "ok" for k in ("cargo", "baseline", "head")):
@@ -1949,6 +2669,8 @@ def run_cargo_project_suite(
         "baseline": results["baseline"],
         "head": results["head"],
     }
+    if pair_stats:
+        out["runtime_stats"] = pair_stats
     if compare_list:
         out["compare"] = compare_list
         for cmp_label in compare_list:
@@ -2786,7 +3508,7 @@ def run_bun_suite(
     bun_ref: str | None = DEFAULT_BUN_REF,
     baseline_ref: str,
     head_ref: str,
-    runtime_runs: int = 5,
+    runtime_runs: int = DEFAULT_RUNTIME_RUNS,
     max_fallback_retries: int = DEFAULT_BUN_MAX_FALLBACK_RETRIES,
     time_budget_s: int | None = None,
 ) -> dict[str, Any]:
@@ -2862,6 +3584,7 @@ def run_bun_suite(
     ]
     results: dict[str, Any] = {}
     built_bins: dict[str, Path] = {}
+    built_envs: dict[str, dict[str, str]] = {}
     bundle_outputs: dict[str, bytes] = {}
     max_attempts = max(1, int(max_fallback_retries))
 
@@ -2892,6 +3615,7 @@ def run_bun_suite(
         build_cmd = ["bun", "run", "build:release", "--", "--lto=off", "--rust-lto=off"]
 
         cold_wall = 0.0
+        cold_cpu = 0.0
         cold_ok = False
         last_err = None
         injection_check: dict[str, Any] | None = None
@@ -2904,6 +3628,7 @@ def run_bun_suite(
                 v_env["BUN_RUST_LLVM_CRATES"] = ",".join(llvm_crates)
             res = run_timed(build_cmd, cwd=copy_dir, env=v_env, timeout=attempt_timeout)
             cold_wall += res["wall_s"]
+            cold_cpu += float(res.get("cpu_s") or 0.0)
             if res["returncode"] == 0:
                 cold_ok = True
                 break
@@ -2937,8 +3662,11 @@ def run_bun_suite(
         entry: dict[str, Any] = {
             "status": "ok" if (cold_ok and bun_bin.is_file()) else "failed",
             "cold_wall_s": round(cold_wall, 4),
+            "cold_cpu_s": round(cold_cpu, 4),
             "rust_rebuild_wall_s": None,
+            "rust_rebuild_cpu_s": None,
             "relink_wall_s": None,
+            "relink_cpu_s": None,
             "stripped_size_bytes": None,
             "rust_text_size_bytes": None,
             "fallbacks": len(fallbacks),
@@ -2953,6 +3681,7 @@ def run_bun_suite(
 
         if cold_ok and bun_bin.is_file():
             built_bins[label] = bun_bin
+            built_envs[label] = v_env
             entry["stripped_size_bytes"] = stripped_size_bytes(bun_bin, strip_scratch)
             entry["rust_text_size_bytes"] = measure_rust_text_size(bun_bin)
 
@@ -2967,6 +3696,7 @@ def run_bun_suite(
                 r_rust = run_timed(build_cmd, cwd=copy_dir, env=v_env, timeout=rebuild_timeout)
                 if r_rust["returncode"] == 0:
                     entry["rust_rebuild_wall_s"] = round(r_rust["wall_s"], 4)
+                    entry["rust_rebuild_cpu_s"] = round(float(r_rust.get("cpu_s") or 0.0), 4)
                 else:
                     entry["status"] = "failed"
                     rust_err = extract_error_snippet((r_rust["stderr"] or "") + "\n" + (r_rust["stdout"] or ""))
@@ -2979,6 +3709,7 @@ def run_bun_suite(
                 r_link = run_timed(build_cmd, cwd=copy_dir, env=v_env, timeout=relink_timeout)
                 if r_link["returncode"] == 0 and bun_bin.is_file():
                     entry["relink_wall_s"] = round(r_link["wall_s"], 4)
+                    entry["relink_cpu_s"] = round(float(r_link.get("cpu_s") or 0.0), 4)
                 else:
                     entry["status"] = "failed"
                     if r_link["returncode"] != 0:
@@ -2989,21 +3720,11 @@ def run_bun_suite(
                     entry["error"] = entry["error"] or link_err
 
             if bun_bin.is_file():
-                # Bundle test output for byte-identity check.
-                out_js = bun_work / f"bundle-{label}.js"
-                b_samples: list[float] = []
-                for _ in range(runtime_runs):
-                    rb = run_timed([str(bun_bin), "build", str(bundle_entry), "--outfile", str(out_js)], env=v_env, timeout=120)
-                    if rb["returncode"] == 0:
-                        b_samples.append(rb["wall_s"])
-                if b_samples and out_js.is_file():
-                    entry["bun_build_median_s"] = round(statistics.median(b_samples), 6)
-                    bundle_outputs[label] = out_js.read_bytes()
-
                 # Bun.Archive.extract(..., { glob }) tar-mode 0700 regression check (run on cargo oracle too).
                 entry["archive_mode_0700"] = verify_bun_archive_mode_0700(bun_bin, bun_work, v_env)
             else:
                 built_bins.pop(label, None)
+                built_envs.pop(label, None)
 
         results[label] = entry
 
@@ -3020,12 +3741,47 @@ def run_bun_suite(
                     and v_arch.get("contentOk") == cargo_arch.get("contentOk")
                 )
 
-    # Interleaved startup latency (`bun -e 0`).
-    if "cargo" in built_bins:
-        startup = interleaved_runtime(built_bins, ["-e", "0"], runs=runtime_runs, env=base_env)
+    warmup_rounds = 1 if runtime_runs >= 3 else 0
+
+    # Interleaved A/B startup latency (`bun -e 0`) and `bun build` runtime across all built variants.
+    startup_stats = None
+    bun_build_stats = None
+    if built_bins:
+        if "cargo" in built_bins:
+            startup = interleaved_runtime(
+                built_bins,
+                ["-e", "0"],
+                runs=runtime_runs,
+                warmup=warmup_rounds,
+                env=base_env,
+            )
+            for label in ("cargo", "baseline", "head"):
+                if label in startup.get("runs", {}):
+                    _attach_runtime_metrics(results[label], startup["runs"][label], prefix="startup_", include_match=False)
+            startup_stats = _compute_pair_stats(results.get("baseline"), results.get("head"), prefix="startup_")
+
+        out_files = {label: bun_work / f"bundle-{label}.js" for label in built_bins}
+        per_label_args = {
+            label: ["build", str(bundle_entry), "--outfile", str(out_files[label])]
+            for label in built_bins
+        }
+        bun_build_rt = interleaved_runtime(
+            built_bins,
+            [],
+            runs=runtime_runs,
+            warmup=warmup_rounds,
+            env=base_env,
+            per_label_env=built_envs or None,
+            per_label_args=per_label_args,
+            timeout=120,
+        )
         for label in ("cargo", "baseline", "head"):
-            if label in startup["runs"]:
-                results[label]["startup_median_s"] = startup["runs"][label]["median_s"]
+            if label in bun_build_rt.get("runs", {}):
+                _attach_runtime_metrics(results[label], bun_build_rt["runs"][label], prefix="bun_build_", include_match=False)
+            out_js = out_files.get(label)
+            if out_js and out_js.is_file():
+                bundle_outputs[label] = out_js.read_bytes()
+        bun_build_stats = _compute_pair_stats(results.get("baseline"), results.get("head"), prefix="bun_build_")
 
     ref_bundle = bundle_outputs.get("cargo")
     for label in ("cargo", "baseline", "head"):
@@ -3035,13 +3791,18 @@ def run_bun_suite(
     overall = "ok"
     if any(results[k]["status"] != "ok" for k in ("cargo", "baseline", "head")):
         overall = "failed"
-    return {
+    out_bun: dict[str, Any] = {
         "status": overall,
         "bun_toolchain": bun_nightly,
         "cargo": results["cargo"],
         "baseline": results["baseline"],
         "head": results["head"],
     }
+    if startup_stats:
+        out_bun["startup_stats"] = startup_stats
+    if bun_build_stats:
+        out_bun["bun_build_stats"] = bun_build_stats
+    return out_bun
 
 
 # ---------------------------------------------------------------------------
@@ -3468,13 +4229,55 @@ def _side_status_label(side: dict[str, Any] | None) -> str:
 
 
 def _has_blocking_regressions(regressions: list[dict[str, Any]] | None) -> bool:
-    return any(r.get("severity") != "external_failure" for r in (regressions or []))
+    return any(r.get("severity") not in ("external_failure", "noise", "info") for r in (regressions or []))
 
 
-def analyze_regressions(report: dict[str, Any], max_regression_pct: float) -> list[dict[str, Any]]:
-    """Inspect all suites (single- or multi-target) and collect regressions vs baseline."""
-    max_regression_pct = validate_max_regression_pct(max_regression_pct)
+def _resolve_precision_thresholds(
+    report: dict[str, Any],
+    max_regression_pct: float,
+    max_ir_regression_pct: float | None = None,
+    abs_noise_floor_s: float | None = None,
+) -> tuple[float, float, float]:
+    max_reg = validate_max_regression_pct(max_regression_pct)
+    cfg = report.get("config") or {}
+    if max_ir_regression_pct is None:
+        raw_ir = cfg.get("max_ir_regression_pct", DEFAULT_MAX_IR_REGRESSION_PCT)
+        max_ir_regression_pct = validate_max_regression_pct(float(raw_ir))
+    else:
+        max_ir_regression_pct = validate_max_regression_pct(max_ir_regression_pct)
+    # If caller explicitly requests a tighter overall threshold (e.g. --max-regression 1.0), respect it.
+    effective_ir = min(max_reg, max_ir_regression_pct)
+
+    if abs_noise_floor_s is None:
+        raw_floor_ms = cfg.get("abs_noise_floor_ms", DEFAULT_ABS_NOISE_FLOOR_MS)
+        floor_s = validate_noise_floor_ms(float(raw_floor_ms)) / 1000.0
+    else:
+        floor_s = validate_noise_floor_ms(float(abs_noise_floor_s) * 1000.0) / 1000.0
+    return max_reg, effective_ir, floor_s
+
+
+def analyze_report_findings(
+    report: dict[str, Any],
+    max_regression_pct: float,
+    *,
+    max_ir_regression_pct: float | None = None,
+    abs_noise_floor_s: float | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Inspect all suites and return ``(regressions, noisy_deltas)``.
+
+    - ``regressions`` holds real blocking regressions, failures, and external failures.
+    - ``noisy_deltas`` holds informational timing deltas that exceeded ``max_regression_pct``
+      but were filtered out by the absolute noise floor, CPU-time steal filtering, or
+      statistical insignificance.
+    """
+    max_regression_pct, ir_threshold, noise_floor_s = _resolve_precision_thresholds(
+        report,
+        max_regression_pct,
+        max_ir_regression_pct=max_ir_regression_pct,
+        abs_noise_floor_s=abs_noise_floor_s,
+    )
     regressions: list[dict[str, Any]] = []
+    noisy_deltas: list[dict[str, Any]] = []
 
     target_blocks: dict[str, dict[str, Any]] = {}
     if report.get("targets"):
@@ -3484,15 +4287,19 @@ def analyze_regressions(report: dict[str, Any], max_regression_pct: float) -> li
         tgt = (report.get("host") or {}).get("target", "default")
         target_blocks[tgt] = report.get("suites", {})
 
-    def _check_higher_is_worse(
+    def _check_deterministic(
         target: str,
         suite: str,
         metric: str,
         base_val: float | int | None,
         head_val: float | int | None,
+        *,
+        threshold: float = max_regression_pct,
+        kind_note: str | None = None,
     ) -> None:
         d = pct_delta(head_val, base_val)
-        if d is not None and d > max_regression_pct:
+        if d is not None and d > threshold:
+            suffix = f" ({kind_note})" if kind_note else ""
             regressions.append(
                 {
                     "target": target,
@@ -3502,8 +4309,190 @@ def analyze_regressions(report: dict[str, Any], max_regression_pct: float) -> li
                     "head": head_val,
                     "delta_pct": round(d, 2),
                     "severity": "regression",
-                    "detail": f"+{d:.2f}% exceeds {max_regression_pct:.1f}% threshold",
+                    "detail": f"+{d:.2f}% exceeds {threshold:.1f}% threshold{suffix}",
                 }
+            )
+
+    def _check_timing(
+        target: str,
+        suite: str,
+        metric: str,
+        base_val: float | int | None,
+        head_val: float | int | None,
+        *,
+        base_samples: list[float] | None = None,
+        head_samples: list[float] | None = None,
+        extra_note: str | None = None,
+    ) -> None:
+        if base_samples and head_samples and len(base_samples) >= 3 and len(head_samples) >= 3:
+            cmp = compare_timing_samples(
+                base_samples,
+                head_samples,
+                max_regression_pct=max_regression_pct,
+                abs_noise_floor_s=noise_floor_s,
+            )
+            if not cmp or not cmp["above_threshold"]:
+                return
+            d = cmp["delta_pct"]
+            if cmp["is_regression"]:
+                stat_parts: list[str] = []
+                if cmp.get("mwu_p") is not None:
+                    stat_parts.append(f"MWU p={cmp['mwu_p']:.4f}")
+                if cmp.get("wilcoxon_p") is not None:
+                    stat_parts.append(f"Wilcoxon p={cmp['wilcoxon_p']:.4f}")
+                if cmp.get("total_pairs"):
+                    stat_parts.append(f"{cmp['slower_rounds']}/{cmp['total_pairs']} rounds slower")
+                if extra_note:
+                    stat_parts.append(extra_note)
+                stat_str = f" ({', '.join(stat_parts)})" if stat_parts else ""
+                regressions.append(
+                    {
+                        "target": target,
+                        "suite": suite,
+                        "metric": metric,
+                        "baseline": cmp["base_median_s"],
+                        "head": cmp["head_median_s"],
+                        "delta_pct": d,
+                        "severity": "regression",
+                        "detail": f"+{d:.2f}% exceeds {max_regression_pct:.1f}% threshold{stat_str}",
+                        "stats": cmp,
+                    }
+                )
+            else:
+                reason = cmp.get("filter_reason") or "filtered as statistically insignificant"
+                if extra_note:
+                    reason = f"{reason}; {extra_note}"
+                noisy_deltas.append(
+                    {
+                        "target": target,
+                        "suite": suite,
+                        "metric": metric,
+                        "baseline": cmp["base_median_s"],
+                        "head": cmp["head_median_s"],
+                        "delta_pct": d,
+                        "severity": "noise",
+                        "detail": reason,
+                        "stats": cmp,
+                    }
+                )
+            return
+
+        d = pct_delta(head_val, base_val)
+        if d is not None and d > max_regression_pct:
+            abs_delta_s = float(head_val) - float(base_val)
+            if noise_floor_s > 0.0 and abs_delta_s < noise_floor_s:
+                reason = f"abs delta +{abs_delta_s * 1000:.2f} ms < {noise_floor_s * 1000:.1f} ms noise floor"
+                if extra_note:
+                    reason = f"{reason}; {extra_note}"
+                noisy_deltas.append(
+                    {
+                        "target": target,
+                        "suite": suite,
+                        "metric": metric,
+                        "baseline": base_val,
+                        "head": head_val,
+                        "delta_pct": round(d, 2),
+                        "severity": "noise",
+                        "detail": reason,
+                    }
+                )
+            else:
+                suffix = f" ({extra_note})" if extra_note else ""
+                regressions.append(
+                    {
+                        "target": target,
+                        "suite": suite,
+                        "metric": metric,
+                        "baseline": base_val,
+                        "head": head_val,
+                        "delta_pct": round(d, 2),
+                        "severity": "regression",
+                        "detail": f"+{d:.2f}% exceeds {max_regression_pct:.1f}% threshold{suffix}",
+                    }
+                )
+
+    def _check_compute_runtime(
+        target: str,
+        suite: str,
+        metric_prefix: str,
+        b: dict[str, Any],
+        h: dict[str, Any],
+    ) -> None:
+        """Check single-threaded compute runtime: deterministic Ir + CPU time (preferred) or wall time."""
+        b_ir = b.get("cachegrind_ir")
+        h_ir = h.get("cachegrind_ir")
+        ir_note: str | None = None
+        if b_ir is not None and h_ir is not None and b_ir > 0:
+            ir_d = pct_delta(h_ir, b_ir)
+            if ir_d is not None:
+                ir_note = f"Ir {ir_d:+.2f}%"
+            ir_metric = f"{metric_prefix}instructions (Ir)" if metric_prefix else "instructions (Ir)"
+            _check_deterministic(
+                target,
+                suite,
+                ir_metric,
+                b_ir,
+                h_ir,
+                threshold=ir_threshold,
+                kind_note="deterministic Cachegrind Ir",
+            )
+
+        b_cpu = b.get("runtime_cpu_median_s")
+        h_cpu = h.get("runtime_cpu_median_s")
+        use_cpu = (
+            b_cpu is not None
+            and h_cpu is not None
+            and float(b_cpu) > 0.0
+            and float(h_cpu) > 0.0
+        )
+        if use_cpu:
+            cpu_metric = f"{metric_prefix}runtime (CPU)" if metric_prefix else "runtime (CPU)"
+            _check_timing(
+                target,
+                suite,
+                cpu_metric,
+                b_cpu,
+                h_cpu,
+                base_samples=b.get("runtime_cpu_samples_s"),
+                head_samples=h.get("runtime_cpu_samples_s"),
+                extra_note=ir_note,
+            )
+            # If wall time jumped over threshold while CPU stayed within threshold, surface it as noise.
+            wall_d = pct_delta(h.get("runtime_median_s"), b.get("runtime_median_s"))
+            cpu_d = pct_delta(h_cpu, b_cpu)
+            if (
+                wall_d is not None
+                and wall_d > max_regression_pct
+                and cpu_d is not None
+                and cpu_d <= max_regression_pct
+            ):
+                wall_metric = f"{metric_prefix}runtime (wall)" if metric_prefix else "runtime (wall)"
+                reason = f"CPU time delta {cpu_d:+.2f}% within {max_regression_pct:.1f}% threshold (wall jitter / VM CPU steal)"
+                if ir_note:
+                    reason = f"{reason}; {ir_note}"
+                noisy_deltas.append(
+                    {
+                        "target": target,
+                        "suite": suite,
+                        "metric": wall_metric,
+                        "baseline": b.get("runtime_median_s"),
+                        "head": h.get("runtime_median_s"),
+                        "delta_pct": round(wall_d, 2),
+                        "severity": "noise",
+                        "detail": reason,
+                    }
+                )
+        else:
+            rt_metric = f"{metric_prefix}runtime" if metric_prefix else "runtime"
+            _check_timing(
+                target,
+                suite,
+                rt_metric,
+                b.get("runtime_median_s"),
+                h.get("runtime_median_s"),
+                base_samples=b.get("runtime_samples_s"),
+                head_samples=h.get("runtime_samples_s"),
+                extra_note=ir_note,
             )
 
     for target, suites in target_blocks.items():
@@ -3589,9 +4578,9 @@ def analyze_regressions(report: dict[str, Any], max_regression_pct: float) -> li
                             }
                         )
                     if b.get("runtime_error") is None and h.get("runtime_error") is None:
-                        _check_higher_is_worse(target, "programs", f"{name} runtime", b.get("runtime_median_s"), h.get("runtime_median_s"))
-                    _check_higher_is_worse(target, "programs", f"{name} compile time", b.get("compile_wall_s"), h.get("compile_wall_s"))
-                    _check_higher_is_worse(target, "programs", f"{name} binary size", b.get("binary_size_bytes"), h.get("binary_size_bytes"))
+                        _check_compute_runtime(target, "programs", f"{name} ", b, h)
+                    _check_timing(target, "programs", f"{name} compile time", b.get("compile_wall_s"), h.get("compile_wall_s"))
+                    _check_deterministic(target, "programs", f"{name} binary size", b.get("binary_size_bytes"), h.get("binary_size_bytes"))
 
         # 2. Cargo projects
         for pname in ("synbench", "realworld", "laravel", "freya"):
@@ -3660,10 +4649,11 @@ def analyze_regressions(report: dict[str, Any], max_regression_pct: float) -> li
                             "detail": f"fallbacks increased {b.get('fallbacks', 0)} -> {h.get('fallbacks', 0)}",
                         }
                     )
-                _check_higher_is_worse(target, pname, "cold build", b.get("cold_wall_s"), h.get("cold_wall_s"))
-                _check_higher_is_worse(target, pname, "warm rebuild", b.get("warm_wall_s"), h.get("warm_wall_s"))
-                _check_higher_is_worse(target, pname, "runtime", b.get("runtime_median_s"), h.get("runtime_median_s"))
-                _check_higher_is_worse(target, pname, "binary size", b.get("binary_size_bytes"), h.get("binary_size_bytes"))
+                _check_timing(target, pname, "cold build", b.get("cold_wall_s"), h.get("cold_wall_s"))
+                _check_timing(target, pname, "warm rebuild", b.get("warm_wall_s"), h.get("warm_wall_s"))
+                if b.get("runtime_error") is None and h.get("runtime_error") is None:
+                    _check_compute_runtime(target, pname, "", b, h)
+                _check_deterministic(target, pname, "binary size", b.get("binary_size_bytes"), h.get("binary_size_bytes"))
 
         # 2.5. shopify (wasm32-wasip1)
         shopify = suites.get("shopify")
@@ -3750,16 +4740,16 @@ def analyze_regressions(report: dict[str, Any], max_regression_pct: float) -> li
                                 "detail": f"fallbacks increased {b.get('fallbacks', 0)} -> {h.get('fallbacks', 0)}",
                             }
                         )
-                    _check_higher_is_worse(
+                    _check_deterministic(
                         target, "shopify", f"{prof_name} wasm size", b.get("wasm_size_bytes"), h.get("wasm_size_bytes")
                     )
-                    _check_higher_is_worse(
+                    _check_deterministic(
                         target, "shopify", f"{prof_name} exec 200L", b.get("exec_200"), h.get("exec_200")
                     )
-                    _check_higher_is_worse(
+                    _check_timing(
                         target, "shopify", f"{prof_name} clean build", b.get("clean_wall_s"), h.get("clean_wall_s")
                     )
-                    _check_higher_is_worse(
+                    _check_timing(
                         target, "shopify", f"{prof_name} incr build", b.get("incr_wall_s"), h.get("incr_wall_s")
                     )
 
@@ -3875,12 +4865,31 @@ def analyze_regressions(report: dict[str, Any], max_regression_pct: float) -> li
                     ("cold_wall_s", "cold build"),
                     ("rust_rebuild_wall_s", "Rust rebuild"),
                     ("relink_wall_s", "relink"),
+                ):
+                    _check_timing(target, "bun", label, b.get(field), h.get(field))
+                for field, label in (
                     ("stripped_size_bytes", "stripped size"),
                     ("rust_text_size_bytes", "Rust .text size"),
-                    ("startup_median_s", "startup (bun -e 0)"),
-                    ("bun_build_median_s", "bun build runtime"),
                 ):
-                    _check_higher_is_worse(target, "bun", label, b.get(field), h.get(field))
+                    _check_deterministic(target, "bun", label, b.get(field), h.get(field))
+                _check_timing(
+                    target,
+                    "bun",
+                    "startup (bun -e 0)",
+                    b.get("startup_median_s"),
+                    h.get("startup_median_s"),
+                    base_samples=b.get("startup_samples_s"),
+                    head_samples=h.get("startup_samples_s"),
+                )
+                _check_timing(
+                    target,
+                    "bun",
+                    "bun build runtime",
+                    b.get("bun_build_median_s"),
+                    h.get("bun_build_median_s"),
+                    base_samples=b.get("bun_build_samples_s"),
+                    head_samples=h.get("bun_build_samples_s"),
+                )
 
         # 4. top500
         top = suites.get("top500")
@@ -3899,7 +4908,7 @@ def analyze_regressions(report: dict[str, Any], max_regression_pct: float) -> li
                         "detail": reg.get("error") or reg.get("kind"),
                     }
                 )
-            _check_higher_is_worse(
+            _check_timing(
                 target,
                 "top500",
                 "aggregate build time",
@@ -3907,6 +4916,23 @@ def analyze_regressions(report: dict[str, Any], max_regression_pct: float) -> li
                 summary.get("head_total_wall_s"),
             )
 
+    return regressions, noisy_deltas
+
+
+def analyze_regressions(
+    report: dict[str, Any],
+    max_regression_pct: float,
+    *,
+    max_ir_regression_pct: float | None = None,
+    abs_noise_floor_s: float | None = None,
+) -> list[dict[str, Any]]:
+    """Inspect all suites (single- or multi-target) and collect regressions vs baseline."""
+    regressions, _ = analyze_report_findings(
+        report,
+        max_regression_pct,
+        max_ir_regression_pct=max_ir_regression_pct,
+        abs_noise_floor_s=abs_noise_floor_s,
+    )
     return regressions
 
 
@@ -3933,7 +4959,13 @@ def discover_merge_files(specs: list[str]) -> list[Path]:
     return files
 
 
-def merge_reports(paths: list[Path], max_regression_pct: float = DEFAULT_MAX_REGRESSION_PCT) -> dict[str, Any]:
+def merge_reports(
+    paths: list[Path],
+    max_regression_pct: float = DEFAULT_MAX_REGRESSION_PCT,
+    *,
+    max_ir_regression_pct: float | None = None,
+    abs_noise_floor_s: float | None = None,
+) -> dict[str, Any]:
     """Merge multiple JSON outputs from parallel CI shards/jobs into one unified report."""
     max_regression_pct = validate_max_regression_pct(max_regression_pct)
     loaded: list[dict[str, Any]] = []
@@ -3950,8 +4982,13 @@ def merge_reports(paths: list[Path], max_regression_pct: float = DEFAULT_MAX_REG
     refs = loaded[0].get("refs", {})
     config = dict(loaded[0].get("config", {}))
     config["max_regression_pct"] = max_regression_pct
+    if max_ir_regression_pct is not None:
+        config["max_ir_regression_pct"] = validate_max_regression_pct(max_ir_regression_pct)
+    if abs_noise_floor_s is not None:
+        config["abs_noise_floor_ms"] = validate_noise_floor_ms(abs_noise_floor_s * 1000.0)
     merged_compare: list[str] = []
     merged_compare_tools: dict[str, dict[str, Any]] = {}
+    merged_precision_tools: dict[str, dict[str, Any]] = {}
     targets: dict[str, dict[str, Any]] = {}
 
     def _merge_compare_tools(dst: dict[str, dict[str, Any]], src: dict[str, Any] | None) -> None:
@@ -3975,6 +5012,7 @@ def merge_reports(paths: list[Path], max_regression_pct: float = DEFAULT_MAX_REG
         host_info: dict[str, Any],
         suites_map: dict[str, Any],
         target_compare_tools: dict[str, Any] | None = None,
+        target_precision_tools: dict[str, Any] | None = None,
     ) -> None:
         entry = targets.setdefault(target_name, {"host": host_info, "suites": {}})
         if not entry["host"] and host_info:
@@ -3982,6 +5020,9 @@ def merge_reports(paths: list[Path], max_regression_pct: float = DEFAULT_MAX_REG
         if isinstance(target_compare_tools, dict) and target_compare_tools:
             t_tools = entry.setdefault("comparison_tools", {})
             _merge_compare_tools(t_tools, target_compare_tools)
+        if isinstance(target_precision_tools, dict) and target_precision_tools:
+            p_tools = entry.setdefault("precision_tools", {})
+            _merge_compare_tools(p_tools, target_precision_tools)
         for sname, sdata in suites_map.items():
             if sname == "top500" and sname in entry["suites"]:
                 existing = entry["suites"][sname]
@@ -4058,20 +5099,26 @@ def merge_reports(paths: list[Path], max_regression_pct: float = DEFAULT_MAX_REG
                 merged_compare.append(cmp_name)
         rep_cmp_tools = rep_cfg.get("comparison_tools")
         _merge_compare_tools(merged_compare_tools, rep_cmp_tools)
+        rep_prec_tools = rep_cfg.get("precision_tools")
+        _merge_compare_tools(merged_precision_tools, rep_prec_tools)
         if rep.get("targets"):
             for tgt, tblock in rep["targets"].items():
                 t_tools = tblock.get("comparison_tools") or rep_cmp_tools
+                p_tools = tblock.get("precision_tools") or rep_prec_tools
                 _merge_compare_tools(merged_compare_tools, tblock.get("comparison_tools"))
-                _ingest_target(tgt, tblock.get("host", {}), tblock.get("suites", {}), t_tools)
+                _merge_compare_tools(merged_precision_tools, tblock.get("precision_tools"))
+                _ingest_target(tgt, tblock.get("host", {}), tblock.get("suites", {}), t_tools, p_tools)
         else:
             host_info = rep.get("host", {})
             tgt = host_info.get("target") or "default"
-            _ingest_target(tgt, host_info, rep.get("suites", {}), rep_cmp_tools)
+            _ingest_target(tgt, host_info, rep.get("suites", {}), rep_cmp_tools, rep_prec_tools)
 
     if merged_compare:
         config["compare"] = merged_compare
     if merged_compare_tools:
         config["comparison_tools"] = merged_compare_tools
+    if merged_precision_tools:
+        config["precision_tools"] = merged_precision_tools
 
     combined: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -4085,7 +5132,15 @@ def merge_reports(paths: list[Path], max_regression_pct: float = DEFAULT_MAX_REG
         sole_target = next(iter(targets.values()))
         combined["host"] = sole_target["host"]
         combined["suites"] = sole_target["suites"]
-    combined["regressions"] = analyze_regressions(combined, max_regression_pct)
+    regs, noisy = analyze_report_findings(
+        combined,
+        max_regression_pct,
+        max_ir_regression_pct=max_ir_regression_pct,
+        abs_noise_floor_s=abs_noise_floor_s,
+    )
+    combined["regressions"] = regs
+    if noisy:
+        combined["noisy_deltas"] = noisy
     return combined
 
 
@@ -4097,12 +5152,61 @@ def _fmt_sec(v: float | None, decimals: int = 2) -> str:
     return f"{v:.{decimals}f} s"
 
 
+def _fmt_ir_compact(v: int | None) -> str:
+    if v is None:
+        return "-"
+    if v >= 1_000_000_000:
+        return f"{v / 1_000_000_000:.2f}B"
+    if v >= 1_000_000:
+        return f"{v / 1_000_000:.1f}M"
+    if v >= 1_000:
+        return f"{v / 1_000:.1f}K"
+    return str(v)
+
+
 def _fmt_delta(head_v: float | int | None, base_v: float | int | None, threshold: float) -> str:
     d = pct_delta(head_v, base_v)
     if d is None:
         return "-"
     flag = " :warning:" if d > threshold else ""
     return f"{d:+.1f}%{flag}"
+
+
+def _fmt_timing_delta(
+    head_v: float | None,
+    base_v: float | None,
+    threshold: float,
+    *,
+    base_samples: list[float] | None = None,
+    head_samples: list[float] | None = None,
+    abs_noise_floor_s: float = DEFAULT_ABS_NOISE_FLOOR_MS / 1000.0,
+) -> str:
+    """Format a timing percentage delta, marking filtered noise with ``(~)`` instead of ``:warning:``."""
+    if base_samples and head_samples and len(base_samples) >= 3 and len(head_samples) >= 3:
+        cmp = compare_timing_samples(
+            base_samples,
+            head_samples,
+            max_regression_pct=threshold,
+            abs_noise_floor_s=abs_noise_floor_s,
+        )
+        if not cmp or cmp["delta_pct"] is None:
+            return "-"
+        d = cmp["delta_pct"]
+        if cmp["is_regression"]:
+            return f"{d:+.1f}% :warning:"
+        if cmp["above_threshold"]:
+            return f"{d:+.1f}% (~)"
+        return f"{d:+.1f}%"
+
+    d = pct_delta(head_v, base_v)
+    if d is None:
+        return "-"
+    if d > threshold:
+        abs_delta_s = float(head_v) - float(base_v)
+        if abs_noise_floor_s > 0.0 and abs_delta_s < abs_noise_floor_s:
+            return f"{d:+.1f}% (~)"
+        return f"{d:+.1f}% :warning:"
+    return f"{d:+.1f}%"
 
 
 def _fmt_speedup(ref_v: float | None, val: float | None) -> str:
@@ -4221,6 +5325,28 @@ def _fmt_compare_tools_line(tools: dict[str, Any] | None) -> str | None:
     return ", ".join(parts) if parts else None
 
 
+def _fmt_precision_tools_line(
+    cfg: dict[str, Any] | None,
+    ir_threshold: float,
+    noise_floor_s: float,
+) -> str | None:
+    if not isinstance(cfg, dict):
+        return None
+    p_tools = cfg.get("precision_tools")
+    if not isinstance(p_tools, dict) or not p_tools:
+        return None
+    parts: list[str] = ["interleaved A/B timing + `wait4` CPU time"]
+    parts.append(f"noise floor `{noise_floor_s * 1000:.1f} ms`")
+    cg = p_tools.get("cachegrind")
+    if isinstance(cg, dict):
+        if cg.get("available"):
+            ver = escape_md_cell(cg.get("version") or "valgrind", max_len=64)
+            parts.append(f"Cachegrind `Ir` (`{ver}`, threshold `{ir_threshold:.1f}%`)")
+        elif cg.get("reason"):
+            parts.append(f"Cachegrind `Ir` unavailable ({escape_md_cell(cg.get('reason'), max_len=80)})")
+    return ", ".join(parts)
+
+
 def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYTES) -> str:
     """Render a unified Markdown summary for single-target or multi-target merged reports."""
     refs = report.get("refs") or {}
@@ -4230,12 +5356,20 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
     head_label = escape_md_cell(head_meta.get("label") or head_meta.get("ref") or "HEAD", max_len=80)
     base_sha = escape_md_cell((base_meta.get("sha") or base_meta.get("git_sha") or "?")[:10], max_len=20)
     head_sha = escape_md_cell((head_meta.get("sha") or head_meta.get("git_sha") or "?")[:10], max_len=20)
-    max_reg = validate_max_regression_pct(float((report.get("config") or {}).get("max_regression_pct", DEFAULT_MAX_REGRESSION_PCT)))
+    cfg = report.get("config") or {}
+    raw_max_reg = float(cfg.get("max_regression_pct", DEFAULT_MAX_REGRESSION_PCT))
+    max_reg, ir_threshold, noise_floor_s = _resolve_precision_thresholds(report, raw_max_reg)
     regressions = report.get("regressions")
+    noisy_deltas = report.get("noisy_deltas")
     if regressions is None:
-        regressions = analyze_regressions(report, max_reg)
-    real_regressions = [r for r in regressions if r.get("severity") != "external_failure"]
+        regressions, computed_noisy = analyze_report_findings(report, max_reg)
+        if noisy_deltas is None:
+            noisy_deltas = computed_noisy
+    elif noisy_deltas is None:
+        _, noisy_deltas = analyze_report_findings(report, max_reg)
+    real_regressions = [r for r in regressions if r.get("severity") not in ("external_failure", "noise", "info")]
     external_failures = [r for r in regressions if r.get("severity") == "external_failure"]
+    noisy_list = [r for r in (noisy_deltas or []) if isinstance(r, dict)]
 
     lines: list[str] = [
         "# Forge Benchmark Report",
@@ -4245,19 +5379,23 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
         f"- **Regression threshold:** `{max_reg:.1f}%`",
         f"- **Generated:** `{escape_md_cell(report.get('generated_at', ''), max_len=64)}`",
     ]
-    cmp_tools_line = _fmt_compare_tools_line((report.get("config") or {}).get("comparison_tools"))
+    cmp_tools_line = _fmt_compare_tools_line(cfg.get("comparison_tools"))
     if cmp_tools_line:
         lines.append(f"- **Comparison compilers (informational):** {cmp_tools_line}")
+    prec_line = _fmt_precision_tools_line(cfg, ir_threshold, noise_floor_s)
+    if prec_line:
+        lines.append(f"- **Precision metrics:** {prec_line}")
+    noise_note = f" ({len(noisy_list)} noisy timing delta(s) filtered)" if noisy_list else ""
     if real_regressions:
         ext_note = f" (+ {len(external_failures)} external/env failure(s))" if external_failures else ""
-        lines.append(f"- **Status:** :warning: **{len(real_regressions)} regression(s) / failure(s) detected**{ext_note}")
+        lines.append(f"- **Status:** :warning: **{len(real_regressions)} regression(s) / failure(s) detected**{ext_note}{noise_note}")
     elif external_failures:
         lines.append(
             f"- **Status:** :information_source: **No Forge regressions above threshold** "
-            f"({len(external_failures)} external/env failure(s) where `cargo` also failed)"
+            f"({len(external_failures)} external/env failure(s) where `cargo` also failed){noise_note}"
         )
     else:
-        lines.append("- **Status:** :white_check_mark: **No regressions above threshold**")
+        lines.append(f"- **Status:** :white_check_mark: **No regressions above threshold**{noise_note}")
     lines.append("")
 
     if real_regressions:
@@ -4284,6 +5422,21 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                 f"| {fmt_md_code(r.get('target'))} | {fmt_md_code(r.get('suite'))} | {escape_md_cell(r.get('metric'))} | "
                 f"{escape_md_cell(r.get('baseline'))} | {escape_md_cell(r.get('head'))} | "
                 f"{escape_md_cell(r.get('detail') or '')} |"
+            )
+        lines.append("")
+
+    if noisy_list:
+        lines.append("## Noisy / Insignificant Timing Deltas (informational)")
+        lines.append("")
+        lines.append("| Target | Suite | Metric | Baseline | Head | Delta | Filter reason |")
+        lines.append("|---|---|---|---|---|---:|---|")
+        for r in noisy_list:
+            d_str = f"{r['delta_pct']:+.2f}%" if r.get("delta_pct") is not None else "-"
+            b_val = _fmt_sec(r.get("baseline"), 4) if isinstance(r.get("baseline"), (int, float)) else escape_md_cell(r.get("baseline"))
+            h_val = _fmt_sec(r.get("head"), 4) if isinstance(r.get("head"), (int, float)) else escape_md_cell(r.get("head"))
+            lines.append(
+                f"| {fmt_md_code(r.get('target'))} | {fmt_md_code(r.get('suite'))} | {escape_md_cell(r.get('metric'))} | "
+                f"{b_val} | {h_val} | {d_str} | {escape_md_cell(r.get('detail') or '')} |"
             )
         lines.append("")
 
@@ -4316,29 +5469,81 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                 cmp_cols = [
                     c for c in ALL_COMPARE_COMPILERS if any(c in r for r in prog_rows)
                 ]
+                has_cpu = any(
+                    (r.get(k) or {}).get("runtime_cpu_median_s") is not None
+                    for r in prog_rows
+                    for k in ("cargo", "baseline", "head")
+                )
+                has_ir = any(
+                    (r.get(k) or {}).get("cachegrind_ir") is not None
+                    for r in prog_rows
+                    for k in ("cargo", "baseline", "head")
+                )
                 cmp_titles = {"cranelift": "Cranelift", "blaze": "Blaze"}
                 cmp_short = {"cranelift": "clif", "blaze": "blaze"}
+                extra_hdr = ""
+                extra_align = ""
+                if has_cpu:
+                    extra_hdr += f" CPU (`{base_label}` / `{head_label}` / Δ) |"
+                    extra_align += "---:|"
+                if has_ir:
+                    extra_hdr += f" `Ir` (`cargo` / `{base_label}` / `{head_label}` / Δ) |"
+                    extra_align += "---:|"
                 if not cmp_cols:
                     lines.append(
-                        f"| Program | Status | Cargo run | `{base_label}` run | `{head_label}` run | Δ vs `{base_label}` | Compile (`cargo` / `{base_label}` / `{head_label}`) | Size (`cargo` / `{base_label}` / `{head_label}`) |"
+                        f"| Program | Status | Cargo run | `{base_label}` run | `{head_label}` run | Δ vs `{base_label}` | Compile (`cargo` / `{base_label}` / `{head_label}`) | Size (`cargo` / `{base_label}` / `{head_label}`) |{extra_hdr}"
                     )
-                    lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
+                    lines.append(f"|---|---|---:|---:|---:|---:|---:|---:|{extra_align}")
                     for r in prog_rows:
                         c, b, h = r["cargo"], r["baseline"], r["head"]
                         b_ok = bool(b.get("compiled"))
                         h_ok = bool(h.get("compiled"))
                         comp_str = f"{_fmt_sec(c.get('compile_wall_s'))} / {_fmt_sec(b.get('compile_wall_s'))} / {_fmt_sec(h.get('compile_wall_s'))}"
                         size_str = f"{format_bytes(c.get('binary_size_bytes'))} / {format_bytes(b.get('binary_size_bytes'))} / {format_bytes(h.get('binary_size_bytes'))}"
+                        rt_ok = b_ok and h_ok and b.get("runtime_error") is None and h.get("runtime_error") is None
                         rt_delta = (
-                            _fmt_delta(h.get("runtime_median_s"), b.get("runtime_median_s"), max_reg)
-                            if (b_ok and h_ok and b.get("runtime_error") is None and h.get("runtime_error") is None)
+                            _fmt_timing_delta(
+                                h.get("runtime_median_s"),
+                                b.get("runtime_median_s"),
+                                max_reg,
+                                base_samples=b.get("runtime_samples_s"),
+                                head_samples=h.get("runtime_samples_s"),
+                                abs_noise_floor_s=noise_floor_s,
+                            )
+                            if rt_ok
                             else "-"
                         )
+                        extra_cells = ""
+                        if has_cpu:
+                            cpu_d = (
+                                _fmt_timing_delta(
+                                    h.get("runtime_cpu_median_s"),
+                                    b.get("runtime_cpu_median_s"),
+                                    max_reg,
+                                    base_samples=b.get("runtime_cpu_samples_s"),
+                                    head_samples=h.get("runtime_cpu_samples_s"),
+                                    abs_noise_floor_s=noise_floor_s,
+                                )
+                                if rt_ok
+                                else "-"
+                            )
+                            extra_cells += f" {_fmt_sec(b.get('runtime_cpu_median_s'), 3)} / {_fmt_sec(h.get('runtime_cpu_median_s'), 3)} / {cpu_d} |"
+                        if has_ir:
+                            ir_d = (
+                                _fmt_delta(h.get("cachegrind_ir"), b.get("cachegrind_ir"), ir_threshold)
+                                if (b_ok and h_ok)
+                                else "-"
+                            )
+                            extra_cells += (
+                                f" {_fmt_ir_compact(c.get('cachegrind_ir'))} / "
+                                f"{_fmt_ir_compact(b.get('cachegrind_ir'))} / "
+                                f"{_fmt_ir_compact(h.get('cachegrind_ir'))} / {ir_d} |"
+                            )
                         lines.append(
                             f"| {fmt_md_code(r.get('name'))} | {escape_md_cell(r.get('status'))} | {_fmt_sec(c.get('runtime_median_s'), 3)} | "
                             f"{_fmt_sec(b.get('runtime_median_s'), 3)} | {_fmt_sec(h.get('runtime_median_s'), 3)} | "
                             f"{rt_delta} | "
-                            f"{comp_str} | {size_str} |"
+                            f"{comp_str} | {size_str} |{extra_cells}"
                         )
                 else:
                     cmp_run_hdr = "".join(f" {cmp_titles[c]} run |" for c in cmp_cols)
@@ -4347,9 +5552,9 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                         ["`cargo`", *(f"`{cmp_short[c]}`" for c in cmp_cols), f"`{base_label}`", f"`{head_label}`"]
                     )
                     lines.append(
-                        f"| Program | Status | Cargo run |{cmp_run_hdr} `{base_label}` run | `{head_label}` run | Δ vs `{base_label}` | Compile ({short_list}) | Size ({short_list}) |"
+                        f"| Program | Status | Cargo run |{cmp_run_hdr} `{base_label}` run | `{head_label}` run | Δ vs `{base_label}` | Compile ({short_list}) | Size ({short_list}) |{extra_hdr}"
                     )
-                    lines.append(f"|---|---|---:|{cmp_align}---:|---:|---:|---:|---:|")
+                    lines.append(f"|---|---|---:|{cmp_align}---:|---:|---:|---:|---:|{extra_align}")
                     for r in prog_rows:
                         c, b, h = r["cargo"], r["baseline"], r["head"]
                         b_ok = bool(b.get("compiled"))
@@ -4369,16 +5574,50 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                             format_bytes(b.get("binary_size_bytes")),
                             format_bytes(h.get("binary_size_bytes")),
                         ]
+                        rt_ok = b_ok and h_ok and b.get("runtime_error") is None and h.get("runtime_error") is None
                         rt_delta = (
-                            _fmt_delta(h.get("runtime_median_s"), b.get("runtime_median_s"), max_reg)
-                            if (b_ok and h_ok and b.get("runtime_error") is None and h.get("runtime_error") is None)
+                            _fmt_timing_delta(
+                                h.get("runtime_median_s"),
+                                b.get("runtime_median_s"),
+                                max_reg,
+                                base_samples=b.get("runtime_samples_s"),
+                                head_samples=h.get("runtime_samples_s"),
+                                abs_noise_floor_s=noise_floor_s,
+                            )
+                            if rt_ok
                             else "-"
                         )
+                        extra_cells = ""
+                        if has_cpu:
+                            cpu_d = (
+                                _fmt_timing_delta(
+                                    h.get("runtime_cpu_median_s"),
+                                    b.get("runtime_cpu_median_s"),
+                                    max_reg,
+                                    base_samples=b.get("runtime_cpu_samples_s"),
+                                    head_samples=h.get("runtime_cpu_samples_s"),
+                                    abs_noise_floor_s=noise_floor_s,
+                                )
+                                if rt_ok
+                                else "-"
+                            )
+                            extra_cells += f" {_fmt_sec(b.get('runtime_cpu_median_s'), 3)} / {_fmt_sec(h.get('runtime_cpu_median_s'), 3)} / {cpu_d} |"
+                        if has_ir:
+                            ir_d = (
+                                _fmt_delta(h.get("cachegrind_ir"), b.get("cachegrind_ir"), ir_threshold)
+                                if (b_ok and h_ok)
+                                else "-"
+                            )
+                            extra_cells += (
+                                f" {_fmt_ir_compact(c.get('cachegrind_ir'))} / "
+                                f"{_fmt_ir_compact(b.get('cachegrind_ir'))} / "
+                                f"{_fmt_ir_compact(h.get('cachegrind_ir'))} / {ir_d} |"
+                            )
                         lines.append(
                             f"| {fmt_md_code(r.get('name'))} | {escape_md_cell(r.get('status'))} | {_fmt_sec(c.get('runtime_median_s'), 3)} |"
                             f"{cmp_run_cells} {_fmt_sec(b.get('runtime_median_s'), 3)} | {_fmt_sec(h.get('runtime_median_s'), 3)} | "
                             f"{rt_delta} | "
-                            f"{' / '.join(comp_parts)} | {' / '.join(size_parts)} |"
+                            f"{' / '.join(comp_parts)} | {' / '.join(size_parts)} |{extra_cells}"
                         )
                 lines.append("")
 
@@ -4422,19 +5661,19 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
             lines.append(
                 f"| Cold build (wall) | {_fmt_build_wall(c, c_ok)} |{cmp_cold} {_fmt_build_wall(b, b_ok)} | "
                 f"{_fmt_build_wall(h, h_ok)} | {_fmt_speedup(c.get('cold_wall_s'), h.get('cold_wall_s')) if ch_ok else '-'} | "
-                f"{_fmt_delta(h.get('cold_wall_s'), b.get('cold_wall_s'), max_reg) if bh_ok else '-'} |"
+                f"{_fmt_timing_delta(h.get('cold_wall_s'), b.get('cold_wall_s'), max_reg, abs_noise_floor_s=noise_floor_s) if bh_ok else '-'} |"
             )
             cmp_warm = "".join(f" {_fmt_sec(obj.get('warm_wall_s'))} |" for _, _, obj, _ in cmp_objs)
             lines.append(
                 f"| Warm rebuild (wall) | {_fmt_sec(c.get('warm_wall_s'))} |{cmp_warm} {_fmt_sec(b.get('warm_wall_s'))} | "
                 f"{_fmt_sec(h.get('warm_wall_s'))} | {_fmt_speedup(c.get('warm_wall_s'), h.get('warm_wall_s')) if ch_ok else '-'} | "
-                f"{_fmt_delta(h.get('warm_wall_s'), b.get('warm_wall_s'), max_reg) if bh_ok else '-'} |"
+                f"{_fmt_timing_delta(h.get('warm_wall_s'), b.get('warm_wall_s'), max_reg, abs_noise_floor_s=noise_floor_s) if bh_ok else '-'} |"
             )
             cmp_noop = "".join(f" {_fmt_sec(obj.get('noop_wall_s'))} |" for _, _, obj, _ in cmp_objs)
             lines.append(
                 f"| No-op rebuild (wall) | {_fmt_sec(c.get('noop_wall_s'))} |{cmp_noop} {_fmt_sec(b.get('noop_wall_s'))} | "
                 f"{_fmt_sec(h.get('noop_wall_s'))} | {_fmt_speedup(c.get('noop_wall_s'), h.get('noop_wall_s')) if ch_ok else '-'} | "
-                f"{_fmt_delta(h.get('noop_wall_s'), b.get('noop_wall_s'), max_reg) if bh_ok else '-'} |"
+                f"{_fmt_timing_delta(h.get('noop_wall_s'), b.get('noop_wall_s'), max_reg, abs_noise_floor_s=noise_floor_s) if bh_ok else '-'} |"
             )
             cmp_size = "".join(f" {format_bytes(obj.get('binary_size_bytes'))} |" for _, _, obj, _ in cmp_objs)
             lines.append(
@@ -4457,7 +5696,27 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                 lines.append(
                     f"| Runtime (median) | {_fmt_sec(c.get('runtime_median_s'), 3)} |{cmp_rt} {_fmt_sec(b.get('runtime_median_s'), 3)} | "
                     f"{_fmt_sec(h.get('runtime_median_s'), 3)} | {_fmt_speedup(c.get('runtime_median_s'), h.get('runtime_median_s')) if ch_ok else '-'} | "
-                    f"{_fmt_delta(h.get('runtime_median_s'), b.get('runtime_median_s'), max_reg) if bh_ok else '-'} |"
+                    f"{_fmt_timing_delta(h.get('runtime_median_s'), b.get('runtime_median_s'), max_reg, base_samples=b.get('runtime_samples_s'), head_samples=h.get('runtime_samples_s'), abs_noise_floor_s=noise_floor_s) if bh_ok else '-'} |"
+                )
+            if any(x.get("runtime_cpu_median_s") is not None for x in all_objs):
+                cmp_cpu = "".join(
+                    f" {'err' if obj.get('runtime_error') else _fmt_sec(obj.get('runtime_cpu_median_s'), 3)} |"
+                    for _, _, obj, _ in cmp_objs
+                )
+                lines.append(
+                    f"| Runtime CPU (median) | {_fmt_sec(c.get('runtime_cpu_median_s'), 3)} |{cmp_cpu} {_fmt_sec(b.get('runtime_cpu_median_s'), 3)} | "
+                    f"{_fmt_sec(h.get('runtime_cpu_median_s'), 3)} | {_fmt_speedup(c.get('runtime_cpu_median_s'), h.get('runtime_cpu_median_s')) if ch_ok else '-'} | "
+                    f"{_fmt_timing_delta(h.get('runtime_cpu_median_s'), b.get('runtime_cpu_median_s'), max_reg, base_samples=b.get('runtime_cpu_samples_s'), head_samples=h.get('runtime_cpu_samples_s'), abs_noise_floor_s=noise_floor_s) if bh_ok else '-'} |"
+                )
+            if any(x.get("cachegrind_ir") is not None for x in (c, b, h)):
+                cmp_ir = "".join(" - |" for _ in cmp_objs)
+                c_ir_str = f"{c['cachegrind_ir']:,}" if c.get("cachegrind_ir") is not None else "-"
+                b_ir_str = f"{b['cachegrind_ir']:,}" if b.get("cachegrind_ir") is not None else "-"
+                h_ir_str = f"{h['cachegrind_ir']:,}" if h.get("cachegrind_ir") is not None else "-"
+                lines.append(
+                    f"| Instructions (`Ir`) | {c_ir_str} |{cmp_ir} {b_ir_str} | {h_ir_str} | "
+                    f"{_fmt_delta(h.get('cachegrind_ir'), c.get('cachegrind_ir'), 9999) if ch_ok else '-'} | "
+                    f"{_fmt_delta(h.get('cachegrind_ir'), b.get('cachegrind_ir'), ir_threshold) if bh_ok else '-'} |"
                 )
             fb_delta = f"{int(h.get('fallbacks', 0)) - int(b.get('fallbacks', 0)):+d}" if bh_ok else "-"
             cmp_fb = "".join(" - |" for _ in cmp_objs)
@@ -4679,12 +5938,22 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                 )
                 lines.append(
                     f"| Startup (`bun -e 0`) | {_fmt_sec(c.get('startup_median_s'), 4)} | {_fmt_sec(b.get('startup_median_s'), 4)} | "
-                    f"{_fmt_sec(h.get('startup_median_s'), 4)} | {_fmt_delta(h.get('startup_median_s'), b.get('startup_median_s'), max_reg) if bh_ok else '-'} |"
+                    f"{_fmt_sec(h.get('startup_median_s'), 4)} | {_fmt_timing_delta(h.get('startup_median_s'), b.get('startup_median_s'), max_reg, base_samples=b.get('startup_samples_s'), head_samples=h.get('startup_samples_s'), abs_noise_floor_s=noise_floor_s) if bh_ok else '-'} |"
                 )
+                if any(x.get("startup_cpu_median_s") is not None for x in (c, b, h)):
+                    lines.append(
+                        f"| Startup CPU (`bun -e 0`) | {_fmt_sec(c.get('startup_cpu_median_s'), 4)} | {_fmt_sec(b.get('startup_cpu_median_s'), 4)} | "
+                        f"{_fmt_sec(h.get('startup_cpu_median_s'), 4)} | {_fmt_timing_delta(h.get('startup_cpu_median_s'), b.get('startup_cpu_median_s'), max_reg, base_samples=b.get('startup_cpu_samples_s'), head_samples=h.get('startup_cpu_samples_s'), abs_noise_floor_s=noise_floor_s) if bh_ok else '-'} |"
+                    )
                 lines.append(
                     f"| `bun build` runtime | {_fmt_sec(c.get('bun_build_median_s'), 4)} | {_fmt_sec(b.get('bun_build_median_s'), 4)} | "
-                    f"{_fmt_sec(h.get('bun_build_median_s'), 4)} | {_fmt_delta(h.get('bun_build_median_s'), b.get('bun_build_median_s'), max_reg) if bh_ok else '-'} |"
+                    f"{_fmt_sec(h.get('bun_build_median_s'), 4)} | {_fmt_timing_delta(h.get('bun_build_median_s'), b.get('bun_build_median_s'), max_reg, base_samples=b.get('bun_build_samples_s'), head_samples=h.get('bun_build_samples_s'), abs_noise_floor_s=noise_floor_s) if bh_ok else '-'} |"
                 )
+                if any(x.get("bun_build_cpu_median_s") is not None for x in (c, b, h)):
+                    lines.append(
+                        f"| `bun build` CPU | {_fmt_sec(c.get('bun_build_cpu_median_s'), 4)} | {_fmt_sec(b.get('bun_build_cpu_median_s'), 4)} | "
+                        f"{_fmt_sec(h.get('bun_build_cpu_median_s'), 4)} | {_fmt_timing_delta(h.get('bun_build_cpu_median_s'), b.get('bun_build_cpu_median_s'), max_reg, base_samples=b.get('bun_build_cpu_samples_s'), head_samples=h.get('bun_build_cpu_samples_s'), abs_noise_floor_s=noise_floor_s) if bh_ok else '-'} |"
+                    )
                 c_ident = "yes" if c_ok else "-"
                 b_ident = escape_md_cell(b.get("bun_build_identical")) if b.get("bun_build_identical") is not None else "-"
                 h_ident = escape_md_cell(h.get("bun_build_identical")) if h.get("bun_build_identical") is not None else "-"
@@ -4803,7 +6072,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--stable-toolchain", default=DEFAULT_STABLE_TOOLCHAIN, help=f"Stable toolchain for laravel/freya (default: {DEFAULT_STABLE_TOOLCHAIN})")
     ap.add_argument("--compare", default="", help="Optional comma-separated informational comparison compilers: cranelift,blaze")
     ap.add_argument("--blaze-bin", default="", help="Path to blaze binary when --compare includes blaze (default: PATH lookup)")
-    ap.add_argument("--runtime-runs", type=int, default=5, help="Number of interleaved runtime runs (default: 5)")
+    ap.add_argument("--runtime-runs", type=int, default=DEFAULT_RUNTIME_RUNS, help=f"Number of interleaved runtime runs (default: {DEFAULT_RUNTIME_RUNS})")
+    ap.add_argument("--cachegrind", default="auto", choices=("auto", "on", "off"), help="Valgrind Cachegrind Ir mode for core suites (default: auto = Linux x86-64 when installed)")
+    ap.add_argument("--cachegrind-timeout", type=int, default=DEFAULT_CACHEGRIND_TIMEOUT, help=f"Per-binary timeout in seconds for Cachegrind Ir runs (default: {DEFAULT_CACHEGRIND_TIMEOUT})")
+    ap.add_argument("--max-ir-regression", type=float, default=DEFAULT_MAX_IR_REGRESSION_PCT, help=f"Deterministic Cachegrind Ir regression threshold pct (default: {DEFAULT_MAX_IR_REGRESSION_PCT})")
+    ap.add_argument("--noise-floor-ms", type=float, default=DEFAULT_ABS_NOISE_FLOOR_MS, help=f"Minimum absolute timing delta in ms to flag a regression (default: {DEFAULT_ABS_NOISE_FLOOR_MS})")
     ap.add_argument("--top-crates", type=int, default=DEFAULT_TOP_CRATES, help=f"Number of top crates.io crates (default: {DEFAULT_TOP_CRATES}, max {MAX_TOP_CRATES})")
     ap.add_argument("--shard", default="", help="1-indexed deterministic shard I/N for top500 (e.g. 1/10)")
     ap.add_argument("--top-crates-cache", default="", help="Path to cached top-N crates JSON")
@@ -4829,11 +6102,20 @@ def main(argv: list[str] | None = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
     max_regression_pct = validate_max_regression_pct(args.max_regression)
+    max_ir_regression_pct = validate_max_regression_pct(args.max_ir_regression)
+    noise_floor_ms = validate_noise_floor_ms(args.noise_floor_ms)
+    noise_floor_s = noise_floor_ms / 1000.0
+    cachegrind_mode = validate_cachegrind_mode(args.cachegrind)
 
     # Mode 1: Merge existing JSON outputs into unified JSON + Markdown.
     if args.merge:
         files = discover_merge_files(args.merge)
-        combined = merge_reports(files, max_regression_pct=max_regression_pct)
+        combined = merge_reports(
+            files,
+            max_regression_pct=max_regression_pct,
+            max_ir_regression_pct=max_ir_regression_pct,
+            abs_noise_floor_s=noise_floor_s,
+        )
         md = render_markdown(combined)
         if args.json_out:
             out_p = Path(args.json_out)
@@ -4881,11 +6163,27 @@ def main(argv: list[str] | None = None) -> int:
         time_budget_s = args.time_budget if args.time_budget and args.time_budget > 0 else None
 
         comparison_tools: dict[str, Any] = {}
+        precision_tools: dict[str, Any] = {}
         blaze_bin_path: Path | None = None
         blaze_seed_home: Path | None = None
         blaze_error: str | None = None
+        probe_env = clean_base_env()
+        cachegrind_cfg: dict[str, Any] | None = None
+        if any(s in suites for s in FAST_SUITES):
+            cachegrind_cfg = detect_cachegrind(
+                probe_env,
+                mode=cachegrind_mode,
+                timeout_s=max(1, int(args.cachegrind_timeout)),
+            )
+            precision_tools["cachegrind"] = {
+                "available": bool(cachegrind_cfg["available"]),
+                "mode": cachegrind_cfg["mode"],
+                "version": cachegrind_cfg.get("version"),
+                "cache_sim_disabled": bool(cachegrind_cfg.get("cache_sim_disabled")),
+                "timeout_s": cachegrind_cfg.get("timeout_s"),
+                **({"reason": cachegrind_cfg["reason"]} if cachegrind_cfg.get("reason") else {}),
+            }
         if compare:
-            probe_env = clean_base_env()
             if "cranelift" in compare:
                 clif_avail, clif_err = is_cranelift_available(primary_tc, probe_env)
                 comparison_tools["cranelift"] = {
@@ -4993,6 +6291,7 @@ def main(argv: list[str] | None = None) -> int:
                     blaze_bin=blaze_bin_path,
                     blaze_seed_home=blaze_seed_home,
                     blaze_error=blaze_error,
+                    cachegrind=cachegrind_cfg,
                 ),
             )
 
@@ -5015,6 +6314,7 @@ def main(argv: list[str] | None = None) -> int:
                     blaze_bin=blaze_bin_path,
                     blaze_seed_home=blaze_seed_home,
                     blaze_error=blaze_error,
+                    cachegrind=cachegrind_cfg,
                 )
 
             _run_suite_safe("synbench", _run_synbench)
@@ -5038,6 +6338,7 @@ def main(argv: list[str] | None = None) -> int:
                     blaze_bin=blaze_bin_path,
                     blaze_seed_home=blaze_seed_home,
                     blaze_error=blaze_error,
+                    cachegrind=cachegrind_cfg,
                 ),
             )
 
@@ -5176,14 +6477,26 @@ def main(argv: list[str] | None = None) -> int:
                 "suites": suites,
                 "toolchain": primary_tc,
                 "stable_toolchain": stable_tc,
+                "runtime_runs": args.runtime_runs,
                 "max_regression_pct": max_regression_pct,
+                "max_ir_regression_pct": max_ir_regression_pct,
+                "abs_noise_floor_ms": noise_floor_ms,
                 **({"shopify_profiles": shopify_profiles} if shopify_profiles is not None else {}),
                 **({"compare": compare} if compare else {}),
                 **({"comparison_tools": comparison_tools} if comparison_tools else {}),
+                **({"precision_tools": precision_tools} if precision_tools else {}),
             },
             "suites": suite_results,
         }
-        report["regressions"] = analyze_regressions(report, max_regression_pct)
+        regs, noisy = analyze_report_findings(
+            report,
+            max_regression_pct,
+            max_ir_regression_pct=max_ir_regression_pct,
+            abs_noise_floor_s=noise_floor_s,
+        )
+        report["regressions"] = regs
+        if noisy:
+            report["noisy_deltas"] = noisy
 
         md = render_markdown(report)
         if args.json_out:

@@ -2836,5 +2836,583 @@ class CompareRebuildFailureStatusTests(unittest.TestCase):
         self.assertTrue((res["blaze"]["error"] or "").startswith("warm rebuild failed:"))
 
 
+class LowNoisePrecisionMetricsTests(unittest.TestCase):
+    def _base_refs(self) -> dict:
+        return {
+            "baseline": {"label": "v0.1.5", "sha": "aaaaaaaaaa"},
+            "head": {"label": "HEAD", "sha": "bbbbbbbbbb"},
+        }
+
+    def test_run_timed_wait4_per_child_cpu_time_and_thread_isolation(self) -> None:
+        # 1. CPU-burning child should report measurable utime + stime == cpu_s.
+        burn_cmd = [sys.executable, "-c", "s = 0\nfor i in range(400000): s += i * i\nprint(s)"]
+        sleep_cmd = [sys.executable, "-c", "import time; time.sleep(0.18); print('slept')"]
+
+        burn_res = bench.run_timed(burn_cmd, timeout=10)
+        self.assertEqual(burn_res["returncode"], 0)
+        self.assertIn("utime_s", burn_res)
+        self.assertIn("stime_s", burn_res)
+        self.assertAlmostEqual(burn_res["cpu_s"], burn_res["utime_s"] + burn_res["stime_s"], places=9)
+        self.assertGreater(burn_res["cpu_s"], 0.005)
+
+        # 2. Running a sleeping child concurrently with a CPU-burning child must NOT
+        # contaminate the sleeping child's per-child wait4 rusage.
+        import concurrent.futures
+
+        heavy_burn_cmd = [sys.executable, "-c", "s = 0\nfor i in range(1200000): s += i * i\nprint(s)"]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_sleep = pool.submit(bench.run_timed, sleep_cmd, timeout=10)
+            f_burn = pool.submit(bench.run_timed, heavy_burn_cmd, timeout=10)
+            r_sleep = f_sleep.result()
+            r_burn = f_burn.result()
+
+        self.assertEqual(r_sleep["returncode"], 0)
+        self.assertEqual(r_burn["returncode"], 0)
+        self.assertGreater(r_sleep["wall_s"], 0.14)
+        self.assertLess(r_sleep["cpu_s"], r_sleep["wall_s"] * 0.75)
+        self.assertGreater(r_burn["cpu_s"], r_sleep["cpu_s"])
+
+    def test_interleaved_runtime_warmup_per_label_args_and_cpu_distributions(self) -> None:
+        seen: list[tuple[str, list[str]]] = []
+        round_idx = {"cargo": 0, "baseline": 0, "head": 0}
+        wall_seq = {
+            "cargo": [0.99, 0.20, 0.21, 0.19, 0.20, 0.22],
+            "baseline": [0.99, 0.25, 0.26, 0.24, 0.25, 0.27],
+            "head": [0.99, 0.30, 0.31, 0.29, 0.30, 0.32],
+        }
+        cpu_seq = {
+            "cargo": [0.90, 0.18, 0.19, 0.17, 0.18, 0.20],
+            "baseline": [0.90, 0.22, 0.23, 0.21, 0.22, 0.24],
+            "head": [0.90, 0.27, 0.28, 0.26, 0.27, 0.29],
+        }
+
+        def fake_run_timed(cmd, **_kwargs):
+            label = Path(cmd[0]).name
+            seen.append((label, list(cmd[1:])))
+            i = round_idx[label]
+            round_idx[label] = i + 1
+            return {
+                "returncode": 0,
+                "timed_out": False,
+                "wall_s": wall_seq[label][i],
+                "cpu_s": cpu_seq[label][i],
+                "utime_s": cpu_seq[label][i],
+                "stime_s": 0.0,
+                "stdout": "ok\n",
+                "stderr": "",
+            }
+
+        bins = {"cargo": Path("/fake/cargo"), "baseline": Path("/fake/baseline"), "head": Path("/fake/head")}
+        per_args = {"cargo": ["--out", "c.js"], "baseline": ["--out", "b.js"], "head": ["--out", "h.js"]}
+        with patch.object(bench, "run_timed", side_effect=fake_run_timed):
+            res = bench.interleaved_runtime(bins, [], runs=5, warmup=1, per_label_args=per_args)
+
+        # Warmup round ran first (3 calls) and its 0.99s outlier was NOT recorded.
+        self.assertEqual(len(seen), 18)
+        self.assertEqual([x[0] for x in seen[:3]], ["cargo", "baseline", "head"])
+        self.assertEqual(seen[0][1], ["--out", "c.js"])
+        self.assertEqual(seen[1][1], ["--out", "b.js"])
+        self.assertEqual(seen[2][1], ["--out", "h.js"])
+        self.assertTrue(res["identical_stdout"])
+        for label in ("cargo", "baseline", "head"):
+            entry = res["runs"][label]
+            self.assertEqual(len(entry["samples_s"]), 5)
+            self.assertEqual(len(entry["cpu_samples_s"]), 5)
+            self.assertNotIn(0.99, entry["samples_s"])
+            self.assertIsNotNone(entry["iqr_s"])
+            self.assertIsNotNone(entry["mad_s"])
+            self.assertIsNotNone(entry["cpu_median_s"])
+            self.assertIsNotNone(entry["cpu_iqr_s"])
+        self.assertAlmostEqual(res["runs"]["baseline"]["median_s"], 0.25, places=6)
+        self.assertAlmostEqual(res["runs"]["baseline"]["cpu_median_s"], 0.22, places=6)
+
+    def test_run_bun_suite_interleaves_bun_build_and_records_distributions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bun_src = root / "fake-bun"
+            units_ts = bun_src / "scripts" / "build" / "rust" / "units.ts"
+            units_ts.parent.mkdir(parents=True)
+            units_ts.write_text(
+                "function unitManifest() {\n"
+                "  if (!isHost) args.push(...plan.plannedWith.rustflags);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (bun_src / "src").mkdir(parents=True)
+            (bun_src / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+            (bun_src / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "nightly-2026-11-14"\n', encoding="utf-8")
+
+            fake_plugin = root / bench.plugin_filename()
+            fake_plugin.write_bytes(b"so")
+            bundle = {"forge_bin": root / "forge", "plugins": {"nightly-2026-11-14": fake_plugin}}
+
+            bun_build_order: list[str] = []
+            startup_order: list[str] = []
+
+            def fake_run_timed(cmd, **kwargs):
+                cwd = Path(kwargs["cwd"]) if kwargs.get("cwd") else None
+                if cwd is not None and cmd[:3] == ["bun", "run", "build:release"]:
+                    bun_bin = cwd / "build" / "release" / "bun"
+                    bun_bin.parent.mkdir(parents=True, exist_ok=True)
+                    bun_bin.write_bytes(b"fake-bun")
+                    return {"returncode": 0, "timed_out": False, "wall_s": 1.0, "cpu_s": 3.2, "stdout": "", "stderr": ""}
+                if len(cmd) >= 2 and cmd[1] == "-e":
+                    variant = Path(cmd[0]).parent.parent.parent.name
+                    startup_order.append(variant)
+                    return {"returncode": 0, "timed_out": False, "wall_s": 0.006, "cpu_s": 0.005, "stdout": "", "stderr": ""}
+                if len(cmd) >= 2 and cmd[1] == "build" and "--outfile" in cmd:
+                    variant = Path(cmd[0]).parent.parent.parent.name
+                    bun_build_order.append(variant)
+                    out_js = Path(cmd[cmd.index("--outfile") + 1])
+                    out_js.write_text("console.log(42);\n", encoding="utf-8")
+                    return {"returncode": 0, "timed_out": False, "wall_s": 0.04, "cpu_s": 0.05, "stdout": "", "stderr": ""}
+                return {"returncode": 0, "timed_out": False, "wall_s": 0.01, "cpu_s": 0.01, "stdout": "", "stderr": ""}
+
+            with (
+                patch.object(bench, "check_bun_prerequisites", return_value=[]),
+                patch.object(bench, "ensure_toolchain_installed", return_value=True),
+                patch.object(
+                    bench,
+                    "verify_bun_forge_backend_injected",
+                    return_value={"injected": True, "injected_units": 1, "total_rustc_units": 1, "manifest_files_checked": 1},
+                ),
+                patch.object(bench, "stripped_size_bytes", return_value=100),
+                patch.object(bench, "measure_rust_text_size", return_value=50),
+                patch.object(
+                    bench,
+                    "verify_bun_archive_mode_0700",
+                    return_value={"status": "pass", "dirMode": "700", "fileMode": "700", "contentOk": True},
+                ),
+                patch.object(bench, "run_timed", side_effect=fake_run_timed),
+            ):
+                res = bench.run_bun_suite(
+                    root,
+                    root / "work",
+                    bundle,
+                    bundle,
+                    bun_dir=str(bun_src),
+                    bun_ref=None,
+                    baseline_ref="v0.1.5",
+                    head_ref="HEAD",
+                    runtime_runs=3,
+                    max_fallback_retries=1,
+                )
+
+            self.assertEqual(res["status"], "ok")
+            # Warmup (1 round) + 3 timed rounds = 12 invocations, interleaved rotating order!
+            expected_order = [
+                "bun-cargo", "bun-baseline", "bun-head",
+                "bun-cargo", "bun-baseline", "bun-head",
+                "bun-baseline", "bun-head", "bun-cargo",
+                "bun-head", "bun-cargo", "bun-baseline",
+            ]
+            self.assertEqual(startup_order, expected_order)
+            self.assertEqual(bun_build_order, expected_order)
+            for label in ("cargo", "baseline", "head"):
+                self.assertEqual(res[label]["cold_cpu_s"], 3.2)
+                self.assertEqual(res[label]["rust_rebuild_cpu_s"], 3.2)
+                self.assertEqual(res[label]["relink_cpu_s"], 3.2)
+                self.assertEqual(len(res[label]["startup_samples_s"]), 3)
+                self.assertEqual(len(res[label]["startup_cpu_samples_s"]), 3)
+                self.assertEqual(len(res[label]["bun_build_samples_s"]), 3)
+                self.assertEqual(len(res[label]["bun_build_cpu_samples_s"]), 3)
+                self.assertTrue(res[label]["bun_build_identical"])
+            self.assertIn("startup_stats", res)
+            self.assertIn("bun_build_stats", res)
+
+    def test_statistics_mwu_wilcoxon_and_regression_significance_gating(self) -> None:
+        # Exact Mann-Whitney U two-sided p-value for completely separated groups:
+        # n1=n2=7 -> 2 / C(14, 7) = 2 / 3432
+        _, p7 = bench.mann_whitney_u_pvalue([1, 2, 3, 4, 5, 6, 7], [11, 12, 13, 14, 15, 16, 17])
+        self.assertAlmostEqual(p7, 2.0 / 3432.0, places=9)
+        # n1=n2=5 -> 2 / C(10, 5) = 2 / 252
+        _, p5 = bench.mann_whitney_u_pvalue([1, 2, 3, 4, 5], [10, 11, 12, 13, 14])
+        self.assertAlmostEqual(p5, 2.0 / 252.0, places=9)
+        # Identical distributions with ties -> p == 1.0
+        _, p_same = bench.mann_whitney_u_pvalue([1.0, 1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0, 1.0])
+        self.assertAlmostEqual(p_same, 1.0, places=6)
+        # Large N normal approximation path (n1=n2=15)
+        _, p_large = bench.mann_whitney_u_pvalue([float(i) for i in range(15)], [float(i + 100) for i in range(15)])
+        self.assertLess(p_large, 1e-5)
+
+        # Exact Wilcoxon signed-rank two-sided p-value:
+        _, wp7 = bench.wilcoxon_signed_rank_pvalue([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7])
+        self.assertAlmostEqual(wp7, 2.0 / 128.0, places=9)
+        _, wp5 = bench.wilcoxon_signed_rank_pvalue([0.1, 0.2, 0.3, 0.4, 0.5])
+        self.assertAlmostEqual(wp5, 2.0 / 32.0, places=9)
+        _, wp_tied = bench.wilcoxon_signed_rank_pvalue([0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1])
+        self.assertAlmostEqual(wp_tied, 2.0 / 128.0, places=9)
+
+        # Case 1: Clean +8% regression (n=7) -> significant regression!
+        cmp_clean = bench.compare_timing_samples(
+            [1.00, 1.01, 1.00, 0.99, 1.00, 1.01, 1.00],
+            [1.08, 1.09, 1.08, 1.07, 1.08, 1.09, 1.08],
+            max_regression_pct=5.0,
+            abs_noise_floor_s=0.002,
+        )
+        self.assertTrue(cmp_clean["is_regression"])
+        self.assertTrue(cmp_clean["statistically_significant"])
+        self.assertTrue(cmp_clean["iqr_separated"])
+
+        # Case 2: Paired +8% regression during VM noisy-neighbor drift -> caught via paired Wilcoxon!
+        cmp_drift = bench.compare_timing_samples(
+            [1.00, 1.01, 1.35, 1.32, 1.02, 1.00, 1.01],
+            [1.08, 1.09, 1.46, 1.43, 1.10, 1.08, 1.09],
+            max_regression_pct=5.0,
+            abs_noise_floor_s=0.002,
+        )
+        self.assertTrue(cmp_drift["is_regression"])
+        self.assertEqual(cmp_drift["slower_rounds"], 7)
+        self.assertLessEqual(cmp_drift["wilcoxon_p"], 0.05)
+
+        # Case 3: n=5 unanimous +8% paired regression under VM drift -> caught!
+        cmp_n5_drift = bench.compare_timing_samples(
+            [1.00, 1.00, 1.40, 1.40, 1.00],
+            [1.08, 1.08, 1.52, 1.52, 1.08],
+            max_regression_pct=5.0,
+            abs_noise_floor_s=0.002,
+        )
+        self.assertTrue(cmp_n5_drift["is_regression"])
+
+        # Case 4: Noisy macOS VM jitter (+9.5% median shift, mixed signs, overlapping IQR) -> NOT a regression!
+        cmp_jitter = bench.compare_timing_samples(
+            [0.20, 0.21, 0.24, 0.19, 0.23, 0.20, 0.22],
+            [0.23, 0.20, 0.25, 0.23, 0.21, 0.24, 0.19],
+            max_regression_pct=5.0,
+            abs_noise_floor_s=0.002,
+        )
+        self.assertTrue(cmp_jitter["above_threshold"])
+        self.assertFalse(cmp_jitter["is_regression"])
+        self.assertFalse(cmp_jitter["statistically_significant"])
+        self.assertIn("statistically insignificant", cmp_jitter["filter_reason"] or "")
+
+        # Case 5: Sub-2ms `bun -e 0` startup jitter (+16%, +0.8 ms) -> filtered by noise floor!
+        cmp_subms = bench.compare_timing_samples(
+            [0.0050, 0.0051, 0.0050, 0.0050, 0.0051, 0.0050, 0.0050],
+            [0.0058, 0.0059, 0.0058, 0.0058, 0.0059, 0.0058, 0.0058],
+            max_regression_pct=5.0,
+            abs_noise_floor_s=0.002,
+        )
+        self.assertTrue(cmp_subms["above_threshold"])
+        self.assertFalse(cmp_subms["above_noise_floor"])
+        self.assertFalse(cmp_subms["is_regression"])
+        self.assertIn("noise floor", cmp_subms["filter_reason"] or "")
+
+        # Case 6: Real `bun -e 0` regression (5.0 ms -> 8.5 ms, +70%, +3.5 ms) -> flagged!
+        cmp_real_startup = bench.compare_timing_samples(
+            [0.0050, 0.0051, 0.0050, 0.0050, 0.0051, 0.0050, 0.0050],
+            [0.0085, 0.0086, 0.0085, 0.0084, 0.0086, 0.0085, 0.0085],
+            max_regression_pct=5.0,
+            abs_noise_floor_s=0.002,
+        )
+        self.assertTrue(cmp_real_startup["is_regression"])
+
+    def test_cachegrind_parsing_detection_and_temp_file_cleanup(self) -> None:
+        # 1. Header-top summary (Valgrind 3.22+ with --cache-sim=no)
+        out_v322 = "desc: I1 cache:\ncmd: ./sieve\nevents: Ir\nsummary: 412891032\nfl=sieve.rs\nfn=main\n1 412891032\n"
+        self.assertEqual(bench.parse_cachegrind_ir(out_v322), 412891032)
+
+        # 2. Multi-event file with summary at bottom and Ir not at column 0
+        out_multi = "events: D1mr Ir Dw\nfl=a.rs\nfn=f\n1 10 987654321 5\nsummary: 100 987654321 50\n"
+        self.assertEqual(bench.parse_cachegrind_ir(out_multi), 987654321)
+
+        # 3. Stderr fallback when output file lacks summary
+        stderr_txt = "==4321== Cachegrind, a high-precision tracing profiler\n==4321== I refs:       12,345,678\n"
+        self.assertEqual(bench.parse_cachegrind_ir("", stderr_txt), 12345678)
+        self.assertIsNone(bench.parse_cachegrind_ir("garbage", "no refs here"))
+
+        # 4. Detection on Linux x86-64 with and without --cache-sim, and non-Linux auto skip
+        with (
+            patch.object(bench, "is_linux_x86_64", return_value=True),
+            patch.object(bench.shutil, "which", return_value="/usr/bin/valgrind"),
+            patch.object(
+                bench.subprocess,
+                "run",
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, "valgrind-3.22.0\n", ""),
+                    subprocess.CompletedProcess([], 0, "  --cache-sim=no|yes\n  --branch-sim=no|yes\n", ""),
+                ],
+            ),
+        ):
+            cfg = bench.detect_cachegrind({"PATH": "/usr/bin"}, mode="auto", timeout_s=45)
+        self.assertTrue(cfg["available"])
+        self.assertTrue(cfg["cache_sim_disabled"])
+        self.assertEqual(cfg["version"], "valgrind-3.22.0")
+        self.assertEqual(cfg["timeout_s"], 45)
+
+        with patch.object(bench, "is_linux_x86_64", return_value=False):
+            cfg_mac = bench.detect_cachegrind({"PATH": "/usr/bin"}, mode="auto")
+        self.assertFalse(cfg_mac["available"])
+        self.assertIn("Linux x86-64", cfg_mac["reason"] or "")
+
+        cfg_off = bench.detect_cachegrind({"PATH": "/usr/bin"}, mode="off")
+        self.assertFalse(cfg_off["available"])
+
+        # 5. measure_cachegrind_ir writes temp file, parses Ir, and unlinks temp file on success & timeout
+        created_files: list[Path] = []
+
+        def fake_cg_ok(cmd, **_kwargs):
+            out_arg = next(a for a in cmd if a.startswith("--cachegrind-out-file="))
+            out_path = Path(out_arg.split("=", 1)[1])
+            created_files.append(out_path)
+            self.assertIn("--cache-sim=no", cmd)
+            out_path.write_text("events: Ir\nsummary: 555111222\n", encoding="utf-8")
+            return {"returncode": 0, "timed_out": False, "wall_s": 0.4, "cpu_s": 0.35, "stdout": "", "stderr": ""}
+
+        with patch.object(bench, "run_timed", side_effect=fake_cg_ok):
+            cg_res = bench.measure_cachegrind_ir(Path("/fake/bin"), [], cfg)
+        self.assertEqual(cg_res["ir"], 555111222)
+        self.assertIsNone(cg_res["error"])
+        self.assertFalse(created_files[-1].exists(), "cachegrind temp file must be unlinked after success")
+
+        def fake_cg_timeout(cmd, **_kwargs):
+            out_arg = next(a for a in cmd if a.startswith("--cachegrind-out-file="))
+            out_path = Path(out_arg.split("=", 1)[1])
+            created_files.append(out_path)
+            out_path.write_text("partial", encoding="utf-8")
+            return {"returncode": 124, "timed_out": True, "wall_s": 45.0, "cpu_s": 44.0, "stdout": "", "stderr": "[timeout]"}
+
+        with patch.object(bench, "run_timed", side_effect=fake_cg_timeout):
+            cg_to = bench.measure_cachegrind_ir(Path("/fake/bin"), [], cfg)
+        self.assertIsNone(cg_to["ir"])
+        self.assertIn("timeout", cg_to["error"] or "")
+        self.assertFalse(created_files[-1].exists(), "cachegrind temp file must be unlinked after timeout")
+
+    def test_programs_and_cargo_suites_collect_parallel_cachegrind_ir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            (repo / "bench" / "programs").mkdir(parents=True)
+            (repo / "bench" / "programs" / "sieve.rs").write_text("fn main() {}\n", encoding="utf-8")
+            proj = root / "synbench"
+            (proj / "src").mkdir(parents=True)
+            (proj / "Cargo.toml").write_text('[package]\nname = "synbench"\nversion = "0.1.0"\n', encoding="utf-8")
+            (proj / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+
+            p_file = root / "libforge.so"
+            p_file.write_bytes(b"p")
+            bundle = {"forge_bin": root / "forge", "plugins": {"nightly-2026-11-13": p_file}}
+            cg_cfg = {"available": True, "bin": "/usr/bin/valgrind", "cache_sim_disabled": True, "timeout_s": 30}
+
+            def fake_run_timed(cmd, cwd=None, env=None, timeout=None):
+                if cmd[0] == "/usr/bin/valgrind":
+                    out_arg = next(a for a in cmd if a.startswith("--cachegrind-out-file="))
+                    out_path = Path(out_arg.split("=", 1)[1])
+                    bin_str = cmd[cmd.index("--") + 1]
+                    ir = 100_000_000 if "cargo" in bin_str else (105_000_000 if "baseline" in bin_str else 104_000_000)
+                    out_path.write_text(f"events: Ir\nsummary: {ir}\n", encoding="utf-8")
+                    return {"returncode": 0, "timed_out": False, "wall_s": 0.2, "cpu_s": 0.2, "stdout": "", "stderr": ""}
+                if "-o" in cmd:
+                    out_bin = Path(cmd[cmd.index("-o") + 1])
+                    out_bin.write_bytes(b"ELF")
+                    os.chmod(out_bin, 0o755)
+                    return {"returncode": 0, "timed_out": False, "wall_s": 0.3, "cpu_s": 0.25, "stdout": "", "stderr": ""}
+                if "build" in cmd and "--release" in cmd:
+                    tdir = Path(env["CARGO_TARGET_DIR"])
+                    (tdir / "release").mkdir(parents=True, exist_ok=True)
+                    out_bin = tdir / "release" / "synbench"
+                    out_bin.write_bytes(b"ELF")
+                    os.chmod(out_bin, 0o755)
+                    return {"returncode": 0, "timed_out": False, "wall_s": 1.0, "cpu_s": 0.9, "stdout": "", "stderr": ""}
+                return {"returncode": 0, "timed_out": False, "wall_s": 0.12, "cpu_s": 0.10, "stdout": "ok\n", "stderr": ""}
+
+            with (
+                patch.object(bench, "run_timed", side_effect=fake_run_timed),
+                patch.object(bench, "ensure_toolchain_installed", return_value=True),
+                patch.object(bench, "stripped_size_bytes", return_value=500),
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")),
+            ):
+                prog_res = bench.run_programs_suite(
+                    repo, root / "w-prog", "nightly-2026-11-13", bundle, bundle, runtime_runs=3, cachegrind=cg_cfg
+                )
+                syn_res = bench.run_cargo_project_suite(
+                    "synbench",
+                    proj,
+                    root / "w-syn",
+                    "nightly-2026-11-13",
+                    bundle,
+                    bundle,
+                    binary_name="synbench",
+                    run_binary=True,
+                    runtime_runs=3,
+                    cachegrind=cg_cfg,
+                )
+
+            row = prog_res["programs"][0]
+            self.assertEqual(row["cargo"]["cachegrind_ir"], 100_000_000)
+            self.assertEqual(row["baseline"]["cachegrind_ir"], 105_000_000)
+            self.assertEqual(row["head"]["cachegrind_ir"], 104_000_000)
+            self.assertEqual(len(row["head"]["runtime_cpu_samples_s"]), 3)
+            self.assertIn("runtime_stats", row)
+
+            self.assertEqual(syn_res["cargo"]["cachegrind_ir"], 100_000_000)
+            self.assertEqual(syn_res["baseline"]["cachegrind_ir"], 105_000_000)
+            self.assertEqual(syn_res["head"]["cachegrind_ir"], 104_000_000)
+            self.assertIn("runtime_stats", syn_res)
+
+    def test_analyze_report_findings_cpu_steal_ir_gating_noise_floor_and_markdown(self) -> None:
+        report = {
+            "schema_version": 1,
+            "generated_at": "2026-12-07T06:00:00Z",
+            "host": {"target": "x86_64-unknown-linux-gnu"},
+            "refs": self._base_refs(),
+            "config": {
+                "max_regression_pct": 5.0,
+                "max_ir_regression_pct": 2.0,
+                "abs_noise_floor_ms": 2.0,
+                "precision_tools": {
+                    "cachegrind": {"available": True, "version": "valgrind-3.22.0", "cache_sim_disabled": True}
+                },
+            },
+            "suites": {
+                "programs": {
+                    "status": "ok",
+                    "toolchain": "nightly-2026-11-13",
+                    "programs": [
+                        # 1. VM CPU steal on wall (+12%), but CPU flat (+0.4%) and Ir flat (0%) -> NOISE ONLY!
+                        {
+                            "name": "nbody",
+                            "status": "ok",
+                            "identical_stdout": True,
+                            "cargo": {"compiled": True, "compile_wall_s": 0.4, "binary_size_bytes": 100000, "runtime_median_s": 0.20, "runtime_cpu_median_s": 0.20, "cachegrind_ir": 400_000_000, "runtime_error": None, "output_matches_cargo": True},
+                            "baseline": {
+                                "compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 100000,
+                                "runtime_median_s": 0.200, "runtime_samples_s": [0.200] * 7,
+                                "runtime_cpu_median_s": 0.200, "runtime_cpu_samples_s": [0.200, 0.201, 0.199, 0.200, 0.200, 0.201, 0.200],
+                                "cachegrind_ir": 410_000_000, "runtime_error": None, "output_matches_cargo": True,
+                            },
+                            "head": {
+                                "compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 100000,
+                                "runtime_median_s": 0.224, "runtime_samples_s": [0.224] * 7,
+                                "runtime_cpu_median_s": 0.201, "runtime_cpu_samples_s": [0.201, 0.201, 0.200, 0.201, 0.201, 0.200, 0.201],
+                                "cachegrind_ir": 410_000_000, "runtime_error": None, "output_matches_cargo": True,
+                            },
+                        },
+                        # 2. Deterministic Ir regression (+3.0% > 2.0%) even though CPU delta is only +1.5% -> REAL REGRESSION!
+                        {
+                            "name": "sieve",
+                            "status": "ok",
+                            "identical_stdout": True,
+                            "cargo": {"compiled": True, "compile_wall_s": 0.4, "binary_size_bytes": 100000, "runtime_median_s": 0.20, "runtime_cpu_median_s": 0.20, "cachegrind_ir": 300_000_000, "runtime_error": None, "output_matches_cargo": True},
+                            "baseline": {
+                                "compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 100000,
+                                "runtime_median_s": 0.200, "runtime_samples_s": [0.200] * 7,
+                                "runtime_cpu_median_s": 0.200, "runtime_cpu_samples_s": [0.200] * 7,
+                                "cachegrind_ir": 300_000_000, "runtime_error": None, "output_matches_cargo": True,
+                            },
+                            "head": {
+                                "compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 100000,
+                                "runtime_median_s": 0.203, "runtime_samples_s": [0.203] * 7,
+                                "runtime_cpu_median_s": 0.203, "runtime_cpu_samples_s": [0.203] * 7,
+                                "cachegrind_ir": 309_000_000, "runtime_error": None, "output_matches_cargo": True,
+                            },
+                        },
+                        # 3. Noisy CPU jitter (+9.5% median, mixed signs, overlapping IQR, Ir 0%) -> NOISE ONLY!
+                        {
+                            "name": "matmul",
+                            "status": "ok",
+                            "identical_stdout": True,
+                            "cargo": {"compiled": True, "compile_wall_s": 0.4, "binary_size_bytes": 100000, "runtime_median_s": 0.20, "runtime_cpu_median_s": 0.20, "cachegrind_ir": 500_000_000, "runtime_error": None, "output_matches_cargo": True},
+                            "baseline": {
+                                "compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 100000,
+                                "runtime_median_s": 0.21, "runtime_samples_s": [0.20, 0.21, 0.24, 0.19, 0.23, 0.20, 0.22],
+                                "runtime_cpu_median_s": 0.21, "runtime_cpu_samples_s": [0.20, 0.21, 0.24, 0.19, 0.23, 0.20, 0.22],
+                                "cachegrind_ir": 500_000_000, "runtime_error": None, "output_matches_cargo": True,
+                            },
+                            "head": {
+                                "compiled": True, "compile_wall_s": 0.3, "binary_size_bytes": 100000,
+                                "runtime_median_s": 0.23, "runtime_samples_s": [0.23, 0.20, 0.25, 0.23, 0.21, 0.24, 0.19],
+                                "runtime_cpu_median_s": 0.23, "runtime_cpu_samples_s": [0.23, 0.20, 0.25, 0.23, 0.21, 0.24, 0.19],
+                                "cachegrind_ir": 500_000_000, "runtime_error": None, "output_matches_cargo": True,
+                            },
+                        },
+                    ],
+                },
+                "synbench": {
+                    "status": "ok",
+                    "toolchain": "nightly-2026-11-13",
+                    "identical_stdout": True,
+                    "cargo": {"status": "ok", "cold_wall_s": 10.0, "warm_wall_s": 1.0, "noop_wall_s": 0.05, "binary_size_bytes": 1_000_000, "runtime_median_s": 0.50, "runtime_cpu_median_s": 0.49, "cachegrind_ir": 1_200_000_000, "fallbacks": 0},
+                    "baseline": {"status": "ok", "cold_wall_s": 5.0, "warm_wall_s": 0.5, "noop_wall_s": 0.004, "binary_size_bytes": 1_000_000, "runtime_median_s": 0.50, "runtime_cpu_median_s": 0.49, "runtime_cpu_samples_s": [0.49] * 7, "cachegrind_ir": 1_250_000_000, "fallbacks": 0},
+                    "head": {"status": "ok", "cold_wall_s": 4.9, "warm_wall_s": 0.49, "noop_wall_s": 0.0048, "binary_size_bytes": 1_000_000, "runtime_median_s": 0.50, "runtime_cpu_median_s": 0.49, "runtime_cpu_samples_s": [0.49] * 7, "cachegrind_ir": 1_250_000_000, "fallbacks": 0},
+                },
+                "bun": {
+                    "status": "ok",
+                    "bun_toolchain": "nightly-2026-11-14",
+                    "cargo": {"status": "ok", "cold_wall_s": 300.0, "rust_rebuild_wall_s": 40.0, "relink_wall_s": 10.0, "stripped_size_bytes": 90_000_000, "rust_text_size_bytes": 10_000_000, "fallbacks": 0, "startup_median_s": 0.0050, "startup_cpu_median_s": 0.0045, "bun_build_median_s": 0.040, "bun_build_cpu_median_s": 0.050, "bun_build_identical": True, "archive_mode_0700": {"status": "pass"}},
+                    "baseline": {
+                        "status": "ok", "cold_wall_s": 250.0, "rust_rebuild_wall_s": 20.0, "relink_wall_s": 9.0,
+                        "stripped_size_bytes": 85_000_000, "rust_text_size_bytes": 9_000_000, "fallbacks": 0,
+                        "startup_median_s": 0.0050, "startup_samples_s": [0.0050, 0.0051, 0.0050, 0.0050, 0.0051, 0.0050, 0.0050],
+                        "startup_cpu_median_s": 0.0045, "startup_cpu_samples_s": [0.0045] * 7,
+                        "bun_build_median_s": 0.040, "bun_build_samples_s": [0.040] * 7,
+                        "bun_build_cpu_median_s": 0.050, "bun_build_cpu_samples_s": [0.050] * 7,
+                        "bun_build_identical": True, "archive_mode_0700": {"status": "pass"},
+                    },
+                    "head": {
+                        "status": "ok", "cold_wall_s": 248.0, "rust_rebuild_wall_s": 19.5, "relink_wall_s": 8.9,
+                        "stripped_size_bytes": 85_000_000, "rust_text_size_bytes": 9_000_000, "fallbacks": 0,
+                        # Sub-2ms startup jitter (+16%, +0.8 ms) -> MUST be filtered as noise!
+                        "startup_median_s": 0.0058, "startup_samples_s": [0.0058, 0.0059, 0.0058, 0.0058, 0.0059, 0.0058, 0.0058],
+                        "startup_cpu_median_s": 0.0051, "startup_cpu_samples_s": [0.0051] * 7,
+                        "bun_build_median_s": 0.040, "bun_build_samples_s": [0.040] * 7,
+                        "bun_build_cpu_median_s": 0.050, "bun_build_cpu_samples_s": [0.050] * 7,
+                        "bun_build_identical": True, "archive_mode_0700": {"status": "pass"},
+                    },
+                },
+            },
+        }
+
+        regs, noisy = bench.analyze_report_findings(report, 5.0)
+        # ONLY sieve's deterministic +3.0% Ir increase should be flagged as a real regression!
+        self.assertEqual(len(regs), 1, f"expected only sieve Ir regression, got {regs}")
+        self.assertEqual(regs[0]["metric"], "sieve instructions (Ir)")
+        self.assertEqual(regs[0]["delta_pct"], 3.0)
+
+        # nbody wall steal, matmul noisy CPU jitter, and bun startup +0.8ms jitter should all be in noisy_deltas!
+        noisy_metrics = {n["metric"] for n in noisy}
+        self.assertIn("nbody runtime (wall)", noisy_metrics)
+        self.assertIn("matmul runtime (CPU)", noisy_metrics)
+        self.assertIn("startup (bun -e 0)", noisy_metrics)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "core.json"
+            p.write_text(json.dumps(report), encoding="utf-8")
+            merged = bench.merge_reports([p], max_regression_pct=5.0)
+        self.assertEqual(len(merged["regressions"]), 1)
+        self.assertEqual(len(merged["noisy_deltas"]), 3)
+
+        md = bench.render_markdown(merged)
+        self.assertIn("Precision metrics:", md)
+        self.assertIn("valgrind-3.22.0", md)
+        self.assertIn("## Noisy / Insignificant Timing Deltas (informational)", md)
+        self.assertIn("sieve instructions (Ir)", md)
+        self.assertIn("| Runtime CPU (median) |", md)
+        self.assertIn("| Instructions (`Ir`) | 1,200,000,000 | 1,250,000,000 | 1,250,000,000 |", md)
+        self.assertIn("| Startup CPU (`bun -e 0`) |", md)
+        self.assertIn("| `bun build` CPU |", md)
+        # Sub-2ms no-op rebuild (+20%, +0.8 ms) and bun startup (+16%, +0.8 ms) use (~) instead of :warning:
+        self.assertIn("+20.0% (~)", md)
+        self.assertIn("+16.0% (~)", md)
+
+    def test_cli_precision_args_and_validation(self) -> None:
+        ap = bench.build_arg_parser()
+        args = ap.parse_args([])
+        self.assertEqual(args.runtime_runs, bench.DEFAULT_RUNTIME_RUNS)
+        self.assertEqual(args.cachegrind, "auto")
+        self.assertEqual(args.cachegrind_timeout, bench.DEFAULT_CACHEGRIND_TIMEOUT)
+        self.assertEqual(args.max_ir_regression, bench.DEFAULT_MAX_IR_REGRESSION_PCT)
+        self.assertEqual(args.noise_floor_ms, bench.DEFAULT_ABS_NOISE_FLOOR_MS)
+
+        self.assertEqual(bench.validate_noise_floor_ms(0), 0.0)
+        self.assertEqual(bench.validate_noise_floor_ms(2.5), 2.5)
+        for bad in (-1.0, float("nan"), float("inf"), True):
+            with self.assertRaises(ValueError):
+                bench.validate_noise_floor_ms(bad)
+        self.assertEqual(bench.validate_cachegrind_mode("AUTO"), "auto")
+        with self.assertRaises(ValueError):
+            bench.validate_cachegrind_mode("invalid")
+
+
 if __name__ == "__main__":
     unittest.main()
