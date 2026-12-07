@@ -426,7 +426,7 @@ pub(crate) fn try_scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Option<Type> {
             Float::F16 if matches!(tcx.sess.target.arch, rustc_target::spec::Arch::AArch64 | rustc_target::spec::Arch::X86_64) => Type::F16,
             Float::F32 => Type::F32,
             Float::F64 => Type::F64,
-            Float::F128 if crate::is_win64(&tcx.sess.target) => Type::V128,
+            Float::F128 if matches!(tcx.sess.target.arch, rustc_target::spec::Arch::AArch64 | rustc_target::spec::Arch::X86_64) => Type::V128,
             _ => return None,
         },
         Primitive::Pointer(_) => ptr_ty(tcx),
@@ -1863,7 +1863,13 @@ pub(crate) fn codegen_get_discriminant<'tcx>(
     let tag = value.value_field(fx, tag_field);
     let tag = tag.load_scalar(fx);
     let tag_ty = fx.bcx.ty(tag);
-    let tag = if tag_ty.is_float() { fx.bitcast_to(tag, tag_ty.as_int()) } else { tag };
+    let tag = if tag_ty == Type::V128 {
+        fx.bitcast_to(tag, Type::I128)
+    } else if tag_ty.is_float() {
+        fx.bitcast_to(tag, tag_ty.as_int())
+    } else {
+        tag
+    };
     match *tag_encoding {
         TagEncoding::Direct => {
             let signed = match tag_scalar.primitive() {

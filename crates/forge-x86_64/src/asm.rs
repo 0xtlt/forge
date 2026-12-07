@@ -48,9 +48,10 @@ fn preg(vector: bool, n: &str) -> Option<PReg> {
     Some(if vector { xmm(n) } else { PReg(n) })
 }
 
-/// The emitter's scratch registers would be overwritten between the operand moves and the code.
+/// Only the frame/stack pointers (`rsp`, `rbp`) cannot carry inline-asm operands;
+/// `r11` and `xmm15` are staged through per-asm stack slots inside `emit`.
 fn value_reg(p: PReg) -> bool {
-    p != RSP && p != RBP && p != R11 && p != XMM15
+    p != RSP && p != RBP
 }
 
 fn int(s: &str) -> Option<i64> {
@@ -72,6 +73,7 @@ pub fn parse(desc: &str) -> Option<AsmDesc> {
         .map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok())
         .collect::<Option<Vec<u8>>>()?;
     let mut d = AsmDesc { code, ..Default::default() };
+    let (mut in_scratch, mut out_scratch) = (PRegSet::EMPTY, PRegSet::EMPTY);
     for tok in tokens {
         let (head, rest) = tok.split_at_checked(1)?;
         match head {
@@ -79,8 +81,16 @@ pub fn parse(desc: &str) -> Option<AsmDesc> {
                 let ty = typed(*rest.as_bytes().first()?)?;
                 let p = preg(ty.is_float() || ty == Type::V128, &rest[1..]).filter(|p| value_reg(*p))?;
                 if head == "i" {
+                    if (p == R11 || p == XMM15) && in_scratch.contains(p) {
+                        return None;
+                    }
+                    in_scratch.insert(p);
                     d.args.push(AsmArg::Reg(ty, p));
                 } else {
+                    if (p == R11 || p == XMM15) && out_scratch.contains(p) {
+                        return None;
+                    }
+                    out_scratch.insert(p);
                     d.rets.push((ty, p));
                 }
             }
@@ -133,10 +143,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_frame_and_scratch_registers_and_stray_relocations() {
-        for bad in ["90_iq4", "90_oq5", "90_iq11", "90_ov15", "90_kg4", "90_kg5", "9", "90_x", "90_r0p0a0", "488d0500000000_iq0_r3p0a0", "90_s_r0p0a0"] {
+    fn rejects_frame_registers_duplicates_and_stray_relocations() {
+        for bad in ["90_iq4", "90_oq5", "90_kg4", "90_kg5", "90_iq11_iq11", "90_oq11_ol11", "90_iv15_id15", "90_ov15_os15", "9", "90_x", "90_r0p0a0", "488d0500000000_iq0_r3p0a0", "90_s_r0p0a0"] {
             assert!(parse(bad).is_none(), "{bad}");
         }
         assert!(parse("90_kg11").is_some());
+        let d = parse("90_iq11_oq11_iv15_od15").unwrap();
+        assert_eq!(d.args, [AsmArg::Reg(Type::I64, R11), AsmArg::Reg(Type::V128, XMM15)]);
+        assert_eq!(d.rets, [(Type::I64, R11), (Type::F64, XMM15)]);
     }
 }

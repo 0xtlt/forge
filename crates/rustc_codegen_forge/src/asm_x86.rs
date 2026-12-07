@@ -11,8 +11,9 @@ const GPRS: [&str; 16] = [
 const GPR32: [&str; 8] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
 const GPR16: [&str; 8] = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"];
 const GPR8: [&str; 8] = ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil"];
-// Caller saved first; RSP and RBP are the frame's, R11 and XMM15 the x86-64 backend's scratch.
-const POOL: [u32; 13] = [10, 8, 9, 1, 6, 7, 0, 2, 3, 12, 13, 14, 15];
+// Caller saved first; RSP and RBP are the frame's; R11 is last because the x86-64
+// backend stages it through a stack slot when used in place.
+const POOL: [u32; 14] = [10, 8, 9, 1, 6, 7, 0, 2, 3, 12, 13, 14, 15, 11];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VecWidth {
@@ -217,7 +218,7 @@ fn allocate_pending(
         let pool: Vec<u32> = match p.kind {
             RegKind::Vec(VecWidth::Zmm) => (0..32).collect(),
             RegKind::Vec(VecWidth::Ymm) => (0..16).collect(),
-            RegKind::Vec(VecWidth::Xmm) => (0..15).collect(),
+            RegKind::Vec(VecWidth::Xmm) => (0..16).collect(),
             RegKind::Gpr { .. } => POOL.into_iter().filter(|n| !p.abcd || *n < 4).collect(),
         };
         let v = matches!(p.kind, RegKind::Vec(_)) as usize;
@@ -1021,6 +1022,21 @@ mod tests {
             assert!(r.n < 16, "ymm_reg must get 0..15: {r:?}");
         }
         assert_eq!(ops[16], Op::Reg(Reg { kind: RegKind::Vec(VecWidth::Zmm), n: 16 }));
+
+        // Full 14-GPR and 16-XMM allocation falls back to r11 and xmm15 last.
+        let mut ops = vec![Op::Ignored; 14];
+        let pending: Vec<Pending> = (0..14)
+            .map(|idx| Pending { idx, kind: RegKind::Gpr { byte: false }, abcd: false, early: true, late: true })
+            .collect();
+        assert!(allocate_pending(&mut ops, pending, [0; 2], [0; 2]));
+        assert_eq!(ops[13], Op::Reg(Reg { kind: RegKind::Gpr { byte: false }, n: 11 }));
+
+        let mut ops = vec![Op::Ignored; 16];
+        let pending: Vec<Pending> = (0..16)
+            .map(|idx| Pending { idx, kind: RegKind::Vec(VecWidth::Xmm), abcd: false, early: true, late: true })
+            .collect();
+        assert!(allocate_pending(&mut ops, pending, [0; 2], [0; 2]));
+        assert_eq!(ops[15], Op::Reg(Reg { kind: RegKind::Vec(VecWidth::Xmm), n: 15 }));
     }
 
     #[test]

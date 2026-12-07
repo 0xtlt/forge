@@ -2424,19 +2424,20 @@ call to an import whose name carries it, `__forge_x86_asm_<hex>` followed by
 no call: argument moves into the fixed registers, the bytes in place
 (`MInst::Asm`), result moves; callee-saved registers the code touches are
 saved by the prologue, other values stay out of the clobbered registers.
-rsp, rbp, r11 and xmm15 never hold operands (the frame's and the emitter's
-scratch). `pause`, `nop` and the x86 fences are their exact instruction
-whenever an assembler is present.
+rsp and rbp never hold operands (the frame's); operands in r11 or xmm15
+are staged through per-asm stack slots inside `MInst::Asm` emission so
+allocator edits never disturb them. `pause`, `nop` and the x86 fences are
+their exact instruction whenever an assembler is present.
 
 The assembled SysV wrapper of before stays the fallback for templates that
 cannot go in place: other sections or data (`.pushsection`), alignment
 directives, symbol definitions, references to symbols that are not
-operands, symbol operands outside ELF, `may_unwind`, and value operands in
-r11 or xmm15. A template that would then read rsp, rbp (any width) or a
-rip-relative address without a symbol (`[rip]`, `[rip + 8]`, unlike
-`[rip + {sym}]`) is a compile error instead: in the wrapper it would read
-the wrapper's frame. `tests/run_inline_asm.sh` and
-`crates/forge-x86_64/tests/inline_asm.rs` run these cases.
+operands, symbol operands outside ELF and COFF, wide vector operands
+(`ymm`/`zmm`/upper AVX-512), and `may_unwind`. A template that would then
+read rsp, rbp (any width) or a rip-relative address without a symbol
+(`[rip]`, `[rip + 8]`, unlike `[rip + {sym}]`) is a compile error instead:
+in the wrapper it would read the wrapper's frame. `tests/run_inline_asm.sh`
+and `crates/forge-x86_64/tests/inline_asm.rs` run these cases.
 
 ## Not supported yet
 
@@ -2459,8 +2460,9 @@ the wrapper's frame. `tests/run_inline_asm.sh` and
   and naked functions; see `crates/rustc_codegen_forge/src/asm.rs`.
 * Debug info beyond line tables (see "Debug info"): no variables, types
   or inlined-function records.
-* Scalar f16 and half SIMD arithmetic. Scalar f128 arithmetic and casts
-  have mixed-backend coverage on Windows x64 GNU. On x86-64, half SIMD
+* Half SIMD arithmetic. Scalar f16 and f128 arithmetic, casts, and ABI are
+  supported on AArch64 and x86-64 (direct `q`/`xmm` registers on AAPCS64
+  and SysV x86-64, indirect/sret on Win64). On x86-64, half SIMD
   shuffles, half-to-f32 casts, and the F16C f32-to-half intrinsics are supported.
   Apple and Windows AArch64 and Windows x64 GNU support C-variadic definitions, including passing and copying a `va_list`. Other targets support calls to variadic functions. LTO is Forge's own
   whole-program mode (the default of `forge` for release executables,

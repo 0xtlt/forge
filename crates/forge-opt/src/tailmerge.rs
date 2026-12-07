@@ -945,17 +945,27 @@ fn merge_const_blocks(f: &mut Function) -> bool {
             })
             .collect()
     };
-    let mut seen: FxHashMap<(u8, u32, SmallVec<[ArgKey; 4]>), Block> = FxHashMap::default();
+    let loop_class = if f.ptr_32 && crate::util::may_have_loops(f) {
+        loop_merge_class(f)
+    } else {
+        None
+    };
+    type ConstBlockKey = (u8, u32, u32, SmallVec<[ArgKey; 4]>);
+    let mut seen: FxHashMap<ConstBlockKey, Block> = FxHashMap::default();
     let mut redir: FxHashMap<Block, Block> = FxHashMap::default();
     for &b in &cands {
         let (&term, body) = f.block_insts(b).split_last().unwrap();
         if any_const_body && body.iter().any(|&i| f.inst_results(i).any(|v| outside[v.index()])) {
             continue;
         }
+        let lc = loop_class.as_ref().map_or(u32::MAX, |v| v[b.index()]);
+        if lc == u32::MAX - 1 {
+            continue;
+        }
         let key = match *f.inst(term) {
-            InstData::Jump { dest } => (0u8, dest.block.0, arg_keys(f, b, dest.args)),
-            InstData::Return { args } => (1u8, 0u32, arg_keys(f, b, args)),
-            InstData::Trap { code } => (2u8, code.0 as u32, SmallVec::new()),
+            InstData::Jump { dest } => (0u8, dest.block.0, lc, arg_keys(f, b, dest.args)),
+            InstData::Return { args } => (1u8, 0u32, u32::MAX, arg_keys(f, b, args)),
+            InstData::Trap { code } => (2u8, code.0 as u32, u32::MAX, SmallVec::new()),
             _ => continue,
         };
         match seen.entry(key) {
@@ -1588,6 +1598,61 @@ fn forward(f: &mut Function) -> bool {
     any
 }
 
+/// On `wasm32` (`ptr_32`), tail merging must preserve CFG reducibility so
+/// functions stay on the zero-overhead Ramsey structured-CFG path rather than
+/// falling back to the irreducible `br_table` state-machine dispatcher.
+///
+/// For each block `b`, returns the innermost natural loop containing both `b`
+/// and at least one successor of `b` (`u32::MAX` if no successor stays inside
+/// any loop containing `b`, or `u32::MAX - 1` if `b` is a loop header so
+/// `merge_const_blocks` never redirects a loop header). Merging blocks that
+/// share the same class cannot create a second entry into any natural loop.
+fn loop_merge_class(f: &Function) -> Option<Vec<u32>> {
+    let ana = crate::util::analyses_loops(f);
+    let li = ana.li();
+    if li.loops.is_empty() {
+        return None;
+    }
+    let in_loop = |b: Block, target: u32| -> bool {
+        let mut cur = li.block_loop[b.index()];
+        while let Some(lid) = cur {
+            if lid == target {
+                return true;
+            }
+            cur = li.loops[lid as usize].parent;
+        }
+        false
+    };
+    let mut is_header = vec![false; f.blocks.len()];
+    for lp in &li.loops {
+        is_header[lp.header.index()] = true;
+    }
+    let mut cls = vec![u32::MAX; f.blocks.len()];
+    for &b in &f.layout {
+        if is_header[b.index()] {
+            cls[b.index()] = u32::MAX - 1;
+            continue;
+        }
+        let Some(mut cur) = li.block_loop[b.index()] else { continue };
+        let Some(t) = f.terminator(b) else { continue };
+        loop {
+            let mut stays = false;
+            f.for_each_dest(t, |bc| {
+                stays |= in_loop(bc.block, cur);
+            });
+            if stays {
+                cls[b.index()] = cur;
+                break;
+            }
+            match li.loops[cur as usize].parent {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+    }
+    Some(cls)
+}
+
 #[derive(Default)]
 struct TailMergeScratch {
     inst_block: Vec<u32>,
@@ -1595,8 +1660,8 @@ struct TailMergeScratch {
     tail_pos: Vec<(u32, u16, u8)>,
     tail_gen: u32,
     /// The blocks of each tail shape, and the shapes in layout order.
-    groups: FxHashMap<(End, InstData), SmallVec<[Block; 4]>>,
-    keys: Vec<(End, InstData)>,
+    groups: FxHashMap<(End, InstData, u32), SmallVec<[Block; 4]>>,
+    keys: Vec<(End, InstData, u32)>,
 }
 
 /// A larger table of tail shapes is freed after its round: emptying it
@@ -1619,6 +1684,11 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
     let mut keys = std::mem::take(&mut sc.keys);
     groups.clear();
     keys.clear();
+    let loop_class = if f.ptr_32 && crate::util::may_have_loops(f) {
+        loop_merge_class(f)
+    } else {
+        None
+    };
     for &b in &f.layout {
         let Some(t) = f.terminator(b) else { continue };
         let end = match *f.inst(t) {
@@ -1643,7 +1713,23 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
         let Some(prev) = shape(f, decls, prev) else {
             continue;
         };
-        let key = (end, prev);
+        let lc = match end {
+            End::Return | End::Trap(_) => u32::MAX,
+            _ => match loop_class.as_ref() {
+                Some(v) => {
+                    let c = v[b.index()];
+                    // In `round()`, a loop header `H` stays the header (its
+                    // tail moves into a new block dominated by `H`), so it
+                    // shares the class of its own loop (`li.block_loop[H]`)
+                    // unless it exits; keep headers separate from non-headers
+                    // for simplicity and guaranteed reducibility.
+                    if c == u32::MAX - 1 { continue; }
+                    c
+                }
+                None => u32::MAX,
+            },
+        };
+        let key = (end, prev, lc);
         let g = groups.entry(key).or_default();
         if g.is_empty() {
             keys.push(key);
@@ -3014,5 +3100,56 @@ block2:
         let f = opt.body(id).unwrap();
         let calls = f.layout_insts().filter(|&(_, i)| f.inst(i).is_call()).count();
         assert_eq!(calls, 2, "{opt}");
+    }
+
+    #[test]
+    fn ptr32_tailmerge_preserves_cfg_reducibility() {
+        // `block1` (preheader outside loop) and `block3` (inside loop) have
+        // identical tails jumping to `block2` (the loop header). Merging them
+        // on `ptr32` would make the merged tail a second entry into the loop
+        // cycle, turning the CFG irreducible for WebAssembly.
+        let src = r#"
+ptr32
+decl @tick(i32) -> i32 import nounwind
+func @f(i32, i32) -> i32 export {
+block0(n: i32, flag: i32):
+  z = iconst.i32 0
+  c = icmp ne flag, z
+  brif c, block1, block4
+block1:
+  a1 = call @tick(n)
+  jump block2(a1)
+block2(x: i32):
+  one = iconst.i32 1
+  x2 = isub x, one
+  done = icmp eq x2, z
+  brif done, block5(x2), block3
+block3:
+  a2 = call @tick(x2)
+  jump block2(a2)
+block4:
+  jump block5(n)
+block5(res: i32):
+  return res
+}
+"#;
+        let (_, opt, id, changed) = merge(src);
+        assert!(!changed, "must not merge loop preheader with loop latch on ptr32:\n{opt}");
+        // Verify CFG stays reducible: every back-edge target dominates its source.
+        let f = opt.body(id).unwrap();
+        let ana = crate::util::analyses_loops(f);
+        let dom = ana.dt();
+        let mut rpo_pos = vec![u32::MAX; f.blocks.len()];
+        for (pos, &b) in ana.rpo().iter().enumerate() {
+            rpo_pos[b.index()] = pos as u32;
+        }
+        for &b in &f.layout {
+            let Some(term) = f.terminator(b) else { continue };
+            f.for_each_dest(term, |bc| {
+                if rpo_pos[bc.block.index()] <= rpo_pos[b.index()] {
+                    assert!(dom.dominates(bc.block, b), "irreducible back-edge {b} -> {}:\n{opt}", bc.block);
+                }
+            });
+        }
     }
 }

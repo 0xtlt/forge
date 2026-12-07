@@ -109,6 +109,47 @@ mod x86 {
         r
     }
 
+    #[inline(never)]
+    fn r11_and_xmm15_inplace(a: u64, b: u64, x: f64, y: f64, z: f32) -> (usize, usize, usize, u64, u64, f64, [i32; 4]) {
+        use std::{arch::x86_64::__m128i, mem::transmute};
+        let (sp, fp, pc): (usize, usize, usize);
+        let mut r11_io = a;
+        let r11_late: u64;
+        let mut x15_io = x;
+        let x15_v: __m128i;
+        let mem = [b, b.wrapping_add(11)];
+        unsafe {
+            // r11 reading rsp/rbp/rip directly in place (would fail if outlined!).
+            asm!("mov r11, rsp", out("r11") sp, options(nomem, nostack, preserves_flags));
+            asm!("mov r11, rbp", out("r11") fp, options(nomem, nostack, preserves_flags));
+            asm!("lea r11, [rip]", out("r11") pc, options(nomem, nostack, preserves_flags));
+            // r11 inout + memory load through [r11] + xmm15 inout simultaneously.
+            asm!(
+                "add r11, qword ptr [{p} + 8]",
+                "addsd xmm15, {y}",
+                inout("r11") r11_io,
+                p = in(reg) mem.as_ptr(),
+                inout("xmm15") x15_io,
+                y = in(xmm_reg) y,
+                options(readonly, nostack),
+            );
+            // r11 in + lateout with clobbered scratch, and xmm15 f32 in -> v128 lateout.
+            asm!(
+                "lea r11, [r11 + {b}*2 + 7]",
+                "pshufd xmm15, xmm15, 0",
+                in("r11") a,
+                lateout("r11") r11_late,
+                b = in(reg) b,
+                in("xmm15") z,
+                lateout("xmm15") x15_v,
+                options(pure, nomem, nostack),
+            );
+            // Clobber r11 and xmm15 explicitly while preserving live values.
+            asm!("mov r11, -1", "pxor xmm15, xmm15", out("r11") _, out("xmm15") _, options(nomem, nostack));
+        }
+        (sp, fp, pc, r11_io, r11_late, x15_io, unsafe { transmute(x15_v) })
+    }
+
     pub fn run() {
         let mine: usize;
         unsafe { asm!("mov {}, rbp", out(reg) mine, options(nomem, nostack, preserves_flags)) };
@@ -137,6 +178,17 @@ mod x86 {
         assert_eq!((v0, v1, v2, v3, v4, v5, v6, v7, acc), (1, 1001, 2001, 3001, 4001, 5001, 6001, 7001, 10));
         assert_eq!(pushes(black_box(0xabcdef)), 0xabcdef);
         assert_eq!(outlined(), 42);
+        let z = black_box(2.5f32);
+        let (r11_sp, r11_fp, r11_pc, r11_io, r11_late, x15_io, x15_v) =
+            r11_and_xmm15_inplace(black_box(100), black_box(30), black_box(1.25), black_box(4.5), z);
+        let r11_start = r11_and_xmm15_inplace as fn(u64, u64, f64, f64, f32) -> (usize, usize, usize, u64, u64, f64, [i32; 4]) as usize;
+        assert!(r11_pc >= r11_start && r11_pc - r11_start < 512, "r11 pc {r11_pc:#x} not in fn at {r11_start:#x}");
+        assert!(r11_sp <= r11_fp && r11_fp - r11_sp < 4096);
+        assert_eq!(unsafe { *(r11_fp as *const usize) }, mine);
+        assert_eq!(r11_io, 141);
+        assert_eq!(r11_late, 167);
+        assert_eq!(x15_io, 5.75);
+        assert_eq!(x15_v, [z.to_bits() as i32; 4]);
         println!("inline asm in place: ok");
     }
 }
