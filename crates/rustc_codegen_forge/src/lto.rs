@@ -4611,6 +4611,10 @@ fn main() {
     assert!(gen_dylib_out.status.success(), "gen dylib failed:\n{}", String::from_utf8_lossy(&gen_dylib_out.stderr));
 
     // 3. Build host binary against gen_dylib and run training workload (mode 0).
+    let lib_path_var = if cfg!(target_os = "macos") { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
+    let libdir_out = clean_cmd().args(["--print", "target-libdir"]).output().unwrap();
+    assert!(libdir_out.status.success());
+    let target_libdir = String::from_utf8_lossy(&libdir_out.stdout).trim().to_string();
     let run_host_in = |lib_dir: &Path, mode: &str| -> String {
         let host_bin = lib_dir.join("host");
         let build = clean_cmd()
@@ -4624,11 +4628,7 @@ fn main() {
         assert!(build.status.success(), "host build failed:\n{}", String::from_utf8_lossy(&build.stderr));
         let mut run = Command::new(&host_bin);
         run.arg(mode);
-        if cfg!(target_os = "macos") {
-            run.env("DYLD_LIBRARY_PATH", lib_dir);
-        } else {
-            run.env("LD_LIBRARY_PATH", lib_dir);
-        }
+        run.env(lib_path_var, format!("{}:{target_libdir}", lib_dir.display()));
         let out = run.output().unwrap();
         assert!(out.status.success(), "host run failed:\n{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -4686,8 +4686,17 @@ fn main() {
             .unwrap()
             .flatten()
             .map(|e| e.path())
-            .find(|p| p.extension().is_some_and(|e| e == "o"))
-            .expect("expected saved .o file")
+            .find(|p| {
+                p.extension().is_some_and(|e| e == "o")
+                    && std::fs::read(p)
+                        .ok()
+                        .and_then(|b| {
+                            let obj = object::File::parse(&*b).ok()?;
+                            Some(obj.symbols().any(|s| s.name() == Ok("pgo_plugin_entry") && s.section_index().is_some()))
+                        })
+                        .unwrap_or(false)
+            })
+            .expect("expected saved .o file containing `pgo_plugin_entry`")
     };
     let dylib_bytes = std::fs::read(&inspect_path).unwrap();
     let cold_sec_name = if cfg!(target_os = "macos") { "__text_cold" } else { ".text.unlikely" };
