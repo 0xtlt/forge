@@ -227,8 +227,10 @@ whose baseline lacks them (`-Ctarget-feature` is not plumbed through).
 
 ## Unsupported / known gaps
 
-* i128: multiply-with-overflow, `smulhi/umulhi`, atomics and variadic i128
-  arguments are rejected with `CodegenError::Unsupported`.
+* i128: atomics and variadic i128 arguments are rejected with
+  `CodegenError::Unsupported`. Checked multiplication and signed/unsigned
+  high multiplication (`smulhi`/`umulhi`) are legalized to 64-bit operations
+  before instruction selection.
 * Atomic operations on floats and v128; scalar `select` on v128 (the IR
   verifier rejects it); variadic v128 arguments.
 * No `fmla` (the IR has no fused multiply-add), no by-element (`v.s[i]`)
