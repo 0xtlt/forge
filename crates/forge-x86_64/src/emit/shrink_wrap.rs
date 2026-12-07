@@ -197,7 +197,10 @@ fn rewrite_pre_inst(
         && !has_early_def
         && !deferred_only.contains(d)
     {
-        if let Some(existing) = owned_tmp[d.0 as usize] && !pinned_temps.contains(existing) {
+        if let Some(existing) = owned_tmp[d.0 as usize]
+            && alias[d.0 as usize] == Some(existing)
+            && !pinned_temps.contains(existing)
+        {
             Some((d, existing))
         } else if let Some(tmp) = free_temps.pop() {
             owned_tmp[d.0 as usize] = Some(tmp);
@@ -307,7 +310,10 @@ fn analyze_guard_block(
                     if is_forbidden_reg(real_src, callee_saved) { return None; }
                     e.from = Loc::Reg(real_src);
                     deferred.push(DeferredOp::Edit(e));
-                    if (dst.0 as usize) < 32 { alias[dst.0 as usize] = Some(real_src); }
+                    if (dst.0 as usize) < 32 {
+                        alias[dst.0 as usize] = Some(real_src);
+                        owned_tmp[dst.0 as usize] = None;
+                    }
                     deferred_only.remove(dst);
                     sunk_srcs.insert(real_src);
                     pinned_temps.insert(real_src);
@@ -325,7 +331,10 @@ fn analyze_guard_block(
                 }
                 (Loc::Remat(_), Loc::Reg(dst)) if callee_saved.contains(dst) => {
                     deferred.push(DeferredOp::Edit(e));
-                    if (dst.0 as usize) < 32 { alias[dst.0 as usize] = None; }
+                    if (dst.0 as usize) < 32 {
+                        alias[dst.0 as usize] = None;
+                        owned_tmp[dst.0 as usize] = None;
+                    }
                     deferred_only.insert(dst);
                     continue;
                 }
@@ -372,7 +381,10 @@ fn analyze_guard_block(
                 if is_forbidden_reg(real_src, callee_saved) { return None; }
                 let dp = rd.to_preg();
                 deferred.push(DeferredOp::Inst(MInst::Mov { rd, rm: Reg::preg(real_src) }));
-                if (dp.0 as usize) < 32 { alias[dp.0 as usize] = Some(real_src); }
+                if (dp.0 as usize) < 32 {
+                    alias[dp.0 as usize] = Some(real_src);
+                    owned_tmp[dp.0 as usize] = None;
+                }
                 deferred_only.remove(dp);
                 sunk_srcs.insert(real_src);
                 pinned_temps.insert(real_src);
@@ -387,7 +399,10 @@ fn analyze_guard_block(
             {
                 let dp = rd.to_preg();
                 deferred.push(DeferredOp::Inst(mi));
-                if (dp.0 as usize) < 32 { alias[dp.0 as usize] = None; }
+                if (dp.0 as usize) < 32 {
+                    alias[dp.0 as usize] = None;
+                    owned_tmp[dp.0 as usize] = None;
+                }
                 deferred_only.insert(dp);
                 continue;
             }
@@ -395,7 +410,10 @@ fn analyze_guard_block(
                 let dp = rd.to_preg();
                 if dp == RSP || dp == RBP { return None; }
                 deferred.push(DeferredOp::Inst(mi));
-                if (dp.0 as usize) < 32 { alias[dp.0 as usize] = None; }
+                if (dp.0 as usize) < 32 {
+                    alias[dp.0 as usize] = None;
+                    owned_tmp[dp.0 as usize] = None;
+                }
                 deferred_only.insert(dp);
                 continue;
             }
@@ -823,24 +841,6 @@ pub(super) fn plan(
 
     let mut ret_closure: Vec<u32> = Vec::new();
     let mut in_ret = vec![false; num_ids];
-    let mut earliest_guard = vec![usize::MAX; num_ids];
-    for (gi, &g) in guards.iter().enumerate() {
-        let mut stack = Vec::new();
-        for &s in &succs[g as usize] {
-            if ret_only[s as usize] && gi < earliest_guard[s as usize] {
-                earliest_guard[s as usize] = gi;
-                stack.push(s);
-            }
-        }
-        while let Some(r) = stack.pop() {
-            for &s in &succs[r as usize] {
-                if ret_only[s as usize] && gi < earliest_guard[s as usize] {
-                    earliest_guard[s as usize] = gi;
-                    stack.push(s);
-                }
-            }
-        }
-    }
     for &g in guards.iter().rev() {
         let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
         for &s in &succs[g as usize] {
@@ -896,6 +896,7 @@ pub(super) fn plan(
     }
 
     let mut ret_in_alias: Vec<Option<AliasMap>> = vec![None; num_ids];
+    let mut ret_in_deferred: Vec<PRegSet> = vec![PRegSet::EMPTY; num_ids];
     let intersect_alias = |a: &mut AliasMap, b: &AliasMap| {
         for k in 0..32 {
             if a[k] != b[k] {
@@ -910,6 +911,7 @@ pub(super) fn plan(
                     Some(cur) => intersect_alias(cur, &guard_aliases[gi]),
                     slot => *slot = Some(guard_aliases[gi]),
                 }
+                ret_in_deferred[s as usize] = ret_in_deferred[s as usize].union(guard_deferred_only[gi]);
             }
         }
     }
@@ -927,7 +929,7 @@ pub(super) fn plan(
     while let Some(r) = topo_q.pop_front() {
         visited_ret += 1;
         let in_al = ret_in_alias[r as usize]?;
-        let def_only = guard_deferred_only[earliest_guard[r as usize]];
+        let def_only = ret_in_deferred[r as usize];
         let lbl = if clone_label[r as usize] != NONE { clone_label[r as usize] } else { r };
         let (pb, out_al) = analyze_ret_block(
             lc,
@@ -946,6 +948,7 @@ pub(super) fn plan(
                     Some(cur) => intersect_alias(cur, &out_al),
                     slot => *slot = Some(out_al),
                 }
+                ret_in_deferred[s as usize] = ret_in_deferred[s as usize].union(def_only);
                 ret_in_deg[s as usize] -= 1;
                 if ret_in_deg[s as usize] == 0 {
                     topo_q.push_back(s);
@@ -994,4 +997,127 @@ pub(super) fn plan(
         total_labels: next_label as usize,
         pre_forward,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inst::{AluOp, Cc, Sz};
+    use crate::lower::MBlock;
+    use forge_codegen::RelocTarget;
+    use forge_ir::FuncId;
+
+    fn test_frame() -> Frame {
+        Frame {
+            win64: false,
+            msvc: false,
+            xscratch: 15,
+            needs_frame: true,
+            saved: vec![regs::RBX],
+            saved_xmm: Vec::new(),
+            locals: 0,
+            realign: 0,
+            spill_off: Vec::new(),
+        }
+    }
+
+    fn build_lc(blocks: &[(u32, &[MInst])]) -> (LowerCtx, Vec<u32>, Vec<usize>) {
+        let mut lc = LowerCtx::default();
+        lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY.with(regs::RAX), ..CallInfo::default() });
+        lc.call_infos.push(CallInfo::default());
+        let mut max_id = 0u32;
+        for &(id, insts) in blocks {
+            max_id = max_id.max(id + 1);
+            let start = lc.insts.len() as u32;
+            lc.insts.extend_from_slice(insts);
+            let end = lc.insts.len() as u32;
+            lc.mblocks.push(MBlock { id, start, end, ..MBlock::default() });
+        }
+        lc.num_mblock_ids = max_id;
+        let forward: Vec<u32> = (0..max_id).collect();
+        let live: Vec<usize> = (0..lc.mblocks.len()).collect();
+        (lc, forward, live)
+    }
+
+    fn sim_guard_and_deferred(plan: &ShrinkWrapPlan, mut regs_val: [u64; 16]) -> [u64; 16] {
+        for &(_, mi) in &plan.pre_blocks[0].insts {
+            match mi {
+                MInst::AluImm { op: AluOp::Add, rd, rn, imm, .. } => {
+                    regs_val[rd.to_preg().0 as usize] = regs_val[rn.to_preg().0 as usize].wrapping_add(imm as i64 as u64);
+                }
+                MInst::Mov { rd, rm } => {
+                    regs_val[rd.to_preg().0 as usize] = regs_val[rm.to_preg().0 as usize];
+                }
+                MInst::CmpImm { .. } | MInst::CondBr { .. } => {}
+                other => panic!("unexpected pre inst in sim: {other:?}"),
+            }
+        }
+        for op in &plan.deferred {
+            match *op {
+                DeferredOp::Inst(MInst::Mov { rd, rm }) => {
+                    regs_val[rd.to_preg().0 as usize] = regs_val[rm.to_preg().0 as usize];
+                }
+                DeferredOp::Edit(Edit { from: Loc::Reg(src), to: Loc::Reg(dst), .. }) => {
+                    regs_val[dst.0 as usize] = regs_val[src.0 as usize];
+                }
+                _ => panic!("unexpected deferred op in sim"),
+            }
+        }
+        regs_val
+    }
+
+    #[test]
+    fn redirect_sink_redirect_does_not_miscompile() {
+        let rax = Reg::preg(regs::RAX);
+        let rbx = Reg::preg(regs::RBX);
+        let rdi = Reg::preg(regs::RDI);
+        let rsi = Reg::preg(regs::RSI);
+        let rdx = Reg::preg(regs::RDX);
+        let guard = [
+            MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: rbx, rn: rdi, imm: 1 },
+            MInst::Mov { rd: rbx, rm: rsi },
+            MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: rbx, rn: rbx, imm: 2 },
+            MInst::CmpImm { sz: Sz::Q, rn: rdx, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 1, not_taken: 2 },
+        ];
+        let ret_blk = [MInst::Mov { rd: rax, rm: rsi }, MInst::Ret { info: 0 }];
+        let body_blk = [MInst::Call { target: RelocTarget::Func(FuncId::new(0)), info: 1 }, MInst::Ret { info: 0 }];
+        let (lc, forward, live) = build_lc(&[(0, &guard), (1, &ret_blk), (2, &body_blk)]);
+        let frame = test_frame();
+
+        if let Some(p) = plan(&lc, &frame, &forward, &[], &[], &live) {
+            let mut init = [0u64; 16];
+            init[regs::RDI.0 as usize] = 100;
+            init[regs::RSI.0 as usize] = 10;
+            init[regs::RDX.0 as usize] = 1;
+            let out = sim_guard_and_deferred(&p, init);
+            assert_eq!(out[regs::RBX.0 as usize], 12, "rbx must be rsi + 2 (12), not stale rsi (10)");
+        }
+    }
+
+    #[test]
+    fn early_return_block_unions_deferred_only_across_guards() {
+        let rax = Reg::preg(regs::RAX);
+        let rdi = Reg::preg(regs::RDI);
+        let rsi = Reg::preg(regs::RSI);
+        let r10 = Reg::preg(regs::R10);
+        // guard0 -> ret_blk (deferred_only = {}) or guard1
+        // guard1 sinks `StackAddr r10` (deferred_only = {r10}) -> ret_blk or body_blk
+        // ret_blk reads r10 -> must be rejected because r10 is stale on the guard1 path.
+        let guard0 = [
+            MInst::CmpImm { sz: Sz::Q, rn: rdi, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 2, not_taken: 1 },
+        ];
+        let guard1 = [
+            MInst::StackAddr { rd: r10, slot: 0, off: 0 },
+            MInst::CmpImm { sz: Sz::Q, rn: rsi, imm: 0 },
+            MInst::CondBr { cc: Cc::E, taken: 2, not_taken: 3 },
+        ];
+        let ret_blk = [MInst::Mov { rd: rax, rm: r10 }, MInst::Ret { info: 0 }];
+        let body_blk = [MInst::Call { target: RelocTarget::Func(FuncId::new(0)), info: 1 }, MInst::Ret { info: 0 }];
+        let (lc, forward, live) = build_lc(&[(0, &guard0), (1, &guard1), (2, &ret_blk), (3, &body_blk)]);
+        let frame = test_frame();
+
+        assert!(plan(&lc, &frame, &forward, &[], &[], &live).is_none(), "ret block reading register sunk in guard1 must refuse shrink-wrap");
+    }
 }

@@ -11058,7 +11058,7 @@ fn fastpath(src: &str, cost: usize) -> (Module, bool) {
 
 fn fastpath_within(src: &str, budget: crate::fastpath::Budget) -> (Module, bool) {
     let mut m = parse(src);
-    let changed = crate::fastpath::run_with(&mut m, OptLevel::O3, budget, false);
+    let changed = crate::fastpath::run_with(&mut m, OptLevel::O3, budget, false, true);
     verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
     (m, changed)
 }
@@ -11101,7 +11101,7 @@ block2:
     check_runs(&src, &m, &[("get", vec![Val::i64(5), Val::i64(7), Val::i64(9)]), ("get", vec![Val::i64(0), Val::i64(7), Val::i64(9)])]);
     // Once is enough.
     let mut again = m.clone();
-    assert!(!crate::fastpath::run_with(&mut again, OptLevel::O3, crate::fastpath::Budget { cost: 8, shared: 8 }, false));
+    assert!(!crate::fastpath::run_with(&mut again, OptLevel::O3, crate::fastpath::Budget { cost: 8, shared: 8 }, false, true));
 }
 
 /// The rest comes back to the kept part (a loop whose refill calls): the
@@ -11755,6 +11755,127 @@ block_err: cold
 }
 ";
     assert!(fastpath(cold_target, 8).1, "cold slow target must still split");
+}
+
+/// Targets and functions where machine-level shrink-wrapping is off (Windows
+/// x64/ARM64, stack-protector functions, and `FORGE_NO_SHRINK_WRAP=1`) must
+/// retain `.slow` outlining for trivial early-exit guards, while Unix
+/// AArch64/x86-64 keep gating them.
+#[test]
+fn fastpath_trivial_guard_gate_respects_target_and_stack_protector() {
+    let void_guard = "\
+decl @work(i64) -> i64 import
+func @void_guard(i64, i64) export {
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  v2 = call @work(v1)
+  v3 = call @work(v2)
+  return
+block2:
+  return
+}
+";
+    for unix_triple in [
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-apple-darwin",
+    ] {
+        let mut m = parse(void_guard);
+        optimize_module_hooked_for_target(&mut m, OptLevel::O2, None, unix_triple, crate::InlinePolicy::Default);
+        assert!(m.decls.func_by_name("void_guard.slow").is_none(), "{unix_triple}: void_guard must be gated when shrink-wrap is active");
+    }
+    for win_triple in [
+        "x86_64-pc-windows-msvc",
+        "x86_64-pc-windows-gnu",
+        "aarch64-pc-windows-msvc",
+    ] {
+        let mut m = parse(void_guard);
+        optimize_module_hooked_for_target(&mut m, OptLevel::O2, None, win_triple, crate::InlinePolicy::Default);
+        assert!(m.decls.func_by_name("void_guard.slow").is_some(), "{win_triple}: void_guard must still split when shrink-wrap is off");
+    }
+
+    // Stack-protector functions disable shrink-wrapping, so trivial early-exit
+    // guards still split even on Unix targets.
+    let protected_all = "\
+decl @work(i64) -> i64 import
+func @void_guard_ssp_all(i64, i64) export {
+  stack_protector all
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  v2 = call @work(v1)
+  v3 = call @work(v2)
+  return
+block2:
+  return
+}
+";
+    let mut m = parse(protected_all);
+    optimize_module_hooked_for_target(&mut m, OptLevel::O2, None, "aarch64-apple-darwin", crate::InlinePolicy::Default);
+    assert!(m.decls.func_by_name("void_guard_ssp_all.slow").is_some(), "stack_protector all must still split");
+
+    let protected_strong = "\
+decl @work(i64) -> i64 import
+func @void_guard_ssp_strong(i64, i64) export {
+  stack_protector strong
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  p = stack_addr ss0
+  v2 = call @work(p)
+  v3 = call @work(v2)
+  return
+block2:
+  return
+}
+";
+    let mut m = parse(protected_strong);
+    optimize_module_hooked_for_target(&mut m, OptLevel::O2, None, "x86_64-unknown-linux-gnu", crate::InlinePolicy::Default);
+    assert!(m.decls.func_by_name("void_guard_ssp_strong.slow").is_some(), "stack_protector strong with slot must still split");
+}
+
+#[test]
+fn fastpath_trivial_guard_gate_respects_no_shrink_wrap_env() {
+    const NAME: &str = "FORGE_NO_SHRINK_WRAP";
+    if std::env::var_os("FORGE_FASTPATH_SW_EXPECT").is_none() {
+        for (val, expect_split) in [("1", true), ("0", false)] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests_ir::fastpath_trivial_guard_gate_respects_no_shrink_wrap_env"])
+                .env(NAME, val)
+                .env("FORGE_FASTPATH_SW_EXPECT", if expect_split { "1" } else { "0" })
+                .output()
+                .unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{val:?}: {out:?}");
+        }
+        return;
+    }
+    let expect_split = std::env::var("FORGE_FASTPATH_SW_EXPECT").as_deref() == Ok("1");
+    assert_eq!(crate::fastpath::shrink_wrap_env_enabled(), !expect_split);
+    let void_guard = "\
+decl @work(i64) -> i64 import
+func @void_guard(i64, i64) export {
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  v2 = call @work(v1)
+  v3 = call @work(v2)
+  return
+block2:
+  return
+}
+";
+    for triple in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] {
+        let mut m = parse(void_guard);
+        optimize_module_hooked_for_target(&mut m, OptLevel::O2, None, triple, crate::InlinePolicy::Default);
+        assert_eq!(
+            m.decls.func_by_name("void_guard.slow").is_some(),
+            expect_split,
+            "{triple}: expect_split={expect_split}"
+        );
+    }
 }
 
 #[test]

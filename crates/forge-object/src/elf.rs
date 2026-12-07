@@ -641,23 +641,7 @@ fn cfa_offset(out: &mut Vec<u8>, reg: u8, below: u32) {
 const PAIRS: [(u32, u8); 9] =
     [(0x001, 19), (0x002, 21), (0x004, 23), (0x008, 25), (0x010, 27), (0x100, 72), (0x200, 74), (0x400, 76), (0x800, 78)];
 
-/// The call frame instructions of an AArch64 function, from its compact
-/// unwind encoding. The backend's frames have one shape (`emit.rs`, the same
-/// one Mach-O compact unwind's FRAME mode describes), so the encoding is the
-/// whole frame description:
-///
-/// ```text
-///   stp  b_n, a_n, [sp, #-(16 + cs)]!     // or stp x29, x30, [sp, #-16]!
-///   stp  b_k, a_k, [sp, #cs - 16(k+1)]    // remaining pairs, k = 0..n-1
-///   stp  x29, x30, [sp, #cs]
-///   add  x29, sp, #cs                     // CFA = x29 + 16 from here on
-/// ```
-///
-/// Pair k is saved with `a` at fp - 16k - 8 and `b` at fp - 16k - 16. Each
-/// prologue instruction gets its own row, so the tables are exact at every
-/// instruction but the epilogue (which compact unwind does not describe
-/// either).
-/// Advances the CFI location by `units` code-alignment units (`units > 0`).
+/// Advances the CFI location by `units` code-alignment units (no-op when `units == 0`).
 fn cfa_advance_loc(out: &mut Vec<u8>, units: u32) {
     if units == 0 {
         return;
@@ -676,6 +660,22 @@ fn cfa_advance_loc(out: &mut Vec<u8>, units: u32) {
     }
 }
 
+/// The call frame instructions of an AArch64 function, from its compact
+/// unwind encoding. The backend's frames have one shape (`emit.rs`, the same
+/// one Mach-O compact unwind's FRAME mode describes), so the encoding is the
+/// whole frame description:
+///
+/// ```text
+///   stp  b_n, a_n, [sp, #-(16 + cs)]!     // or stp x29, x30, [sp, #-16]!
+///   stp  b_k, a_k, [sp, #cs - 16(k+1)]    // remaining pairs, k = 0..n-1
+///   stp  x29, x30, [sp, #cs]
+///   add  x29, sp, #cs                     // CFA = x29 + 16 from here on
+/// ```
+///
+/// Pair k is saved with `a` at fp - 16k - 8 and `b` at fp - 16k - 16. Each
+/// prologue instruction gets its own row, so the tables are exact at every
+/// instruction but the epilogue (which compact unwind does not describe
+/// either).
 fn aarch64_cfi(enc: u32, prologue_offset: u32) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     match enc & 0x0f00_0000 {

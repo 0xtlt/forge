@@ -80,6 +80,37 @@ fn disabled() -> bool {
     *V.get_or_init(|| std::env::var("FORGE_NO_FASTPATH").is_ok_and(|v| v != "0"))
 }
 
+/// `FORGE_NO_SHRINK_WRAP=1` disables machine-level shrink-wrapping (matching
+/// `forge-aarch64` / `forge-x86_64`), so `fastpath` keeps splitting trivial
+/// early-return guards when it is set.
+pub(crate) fn shrink_wrap_env_enabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| std::env::var_os("FORGE_NO_SHRINK_WRAP").is_some_and(|v| v != "0"))
+}
+
+/// Whether `f` will receive a stack-protector canary in codegen (matching
+/// `forge_codegen::stack_protect::needs_canary`), which disables machine
+/// shrink-wrapping.
+fn has_stack_canary(f: &Function) -> bool {
+    if f.ptr_32 {
+        return false;
+    }
+    match f.stack_protector {
+        StackProtector::None => false,
+        StackProtector::Basic => f.slots.iter().any(|s| s.align <= 1 && s.size >= 8),
+        StackProtector::Strong => f.slots.iter().any(|s| s.size > 0),
+        StackProtector::All => true,
+    }
+}
+
+/// Whether machine-level shrink-wrapping is expected to run for `f` on the
+/// current target. When shrink-wrapping is disabled (Windows targets, variadic
+/// functions, stack-protector functions, or `FORGE_NO_SHRINK_WRAP=1`),
+/// `fastpath` keeps its existing `.slow` outlining behavior.
+fn shrink_wrap_applies(f: &Function, target_shrink_wrap: bool) -> bool {
+    target_shrink_wrap && f.sig.variadic_from.is_none() && !has_stack_canary(f)
+}
+
 /// May the code generator need a frame for `i`: a call, or what it lowers
 /// to one (memory operations, thread-local addresses, 128-bit arithmetic).
 /// A stack slot needs one where its address is used, see [`plan`].
@@ -178,13 +209,13 @@ fn reaches_return(f: &Function, set: &BitSet) -> BitSet {
 /// would use the address of a stack slot ([`split_address_edges`] may help).
 const ADDRESSES: &str = "stack addresses";
 
-fn plan(f: &Function, decls: &ModuleDecls, budget: Budget, win64: bool) -> Result<Plan, &'static str> {
+fn plan(f: &Function, decls: &ModuleDecls, budget: Budget, win64: bool, shrink_wrap: bool) -> Result<Plan, &'static str> {
     let entry = f.entry_block().ok_or("no body")?;
     if f.block_insts(entry).iter().any(|&i| needs_frame(f, i)) {
         return Err("the entry needs a frame");
     }
     let mut addresses = false;
-    plan_in(f, decls, entry, budget, win64, &mut addresses).map_err(|why| if addresses { ADDRESSES } else { why })
+    plan_in(f, decls, entry, budget, win64, shrink_wrap, &mut addresses).map_err(|why| if addresses { ADDRESSES } else { why })
 }
 
 /// Whether `t` is cold or immediately calls a cold/noreturn callee or traps.
@@ -386,7 +417,7 @@ fn is_trivial_early_exit(f: &Function, decls: &ModuleDecls, entry: Block, keep: 
     true
 }
 
-fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win64: bool, addresses: &mut bool) -> Result<Plan, &'static str> {
+fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win64: bool, shrink_wrap: bool, addresses: &mut bool) -> Result<Plan, &'static str> {
     let n = f.blocks.len();
     // The blocks the entry reaches through blocks that need no frame and
     // are not cold. Only those, and the ones they leave for, are looked at:
@@ -477,7 +508,7 @@ fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win6
     if !rest.iter().any(|b| bad.contains(b) || f.blocks[b].insts.iter().any(|&i| needs_frame(f, i))) {
         return Err("nothing needs a frame");
     }
-    if is_trivial_early_exit(f, decls, entry, &keep, &rest, &targets) {
+    if shrink_wrap_applies(f, shrink_wrap) && is_trivial_early_exit(f, decls, entry, &keep, &rest, &targets) {
         return Err("trivial early exit");
     }
     let shape = (shared, keep.iter().map(|b| f.blocks[b].insts.len()).sum::<usize>(), targets.iter().filter(|t| f.blocks[t.index()].cold).count());
@@ -901,12 +932,12 @@ fn split_address_edges(f: &mut Function) -> bool {
     changed
 }
 
-pub fn run(m: &mut Module, level: OptLevel, win64: bool) -> bool {
-    !disabled() && run_with(m, level, Budget { cost: max_cost(), shared: max_shared() }, win64)
+pub fn run(m: &mut Module, level: OptLevel, win64: bool, target_shrink_wrap: bool) -> bool {
+    !disabled() && run_with(m, level, Budget { cost: max_cost(), shared: max_shared() }, win64, target_shrink_wrap && shrink_wrap_env_enabled())
 }
 
 /// [`run`] with what a split may cost.
-pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: bool) -> bool {
+pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: bool, shrink_wrap: bool) -> bool {
     let candidates: Vec<usize> = (0..m.bodies.len())
         .filter(|&k| {
             let d = m.decls.func(FuncId::new(k));
@@ -922,14 +953,14 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
     let show_stats = stats();
     let analyze_one = |k: usize| {
         let f = m.bodies[k].as_ref().unwrap();
-        let mut p = plan(f, &m.decls, budget, win64);
+        let mut p = plan(f, &m.decls, budget, win64, shrink_wrap);
         let mut replacement = None;
         // An edge that hands a stack address to the rest keeps its block
         // from being kept: try with such edges in blocks of their own.
         if p.as_ref().is_err_and(|&why| why == ADDRESSES) && passes_address(f) {
             let mut split = f.clone();
             split_address_edges(&mut split);
-            if let Ok(q) = plan(&split, &m.decls, budget, win64) {
+            if let Ok(q) = plan(&split, &m.decls, budget, win64, shrink_wrap) {
                 replacement = Some(split);
                 p = Ok(q);
             }
