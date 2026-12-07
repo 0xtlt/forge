@@ -14,8 +14,8 @@
 //!   the full CFG, respecting loop back-edges and unwind edges.
 //! * A write kills a slot for backward liveness only when it provably
 //!   overwrites every byte `[0, size)` before any read (either a single full
-//!   `Store`/`MemOp`/`StructReturn` or, for `size <= 64`, a set of stores in
-//!   the same block covering all bytes before any read or invoking call).
+//!   `Store`/`MemOp` or, for `size <= 64`, a set of stores in the same block
+//!   covering all bytes before any read or invoking call).
 //! * Two slots accessed by the same instruction (e.g. `memcpy(dst, src)` or
 //!   `call(sret, byref)`) always interfere.
 //! * The stack-protector canary slot, zero-sized slots, and slots unreferenced
@@ -396,9 +396,9 @@ pub fn color_stack_slots(
                         match sig.and_then(|sig| abi_nocapture_param(sig, k)) {
                             Some(ArgPurpose::StructReturn) => {
                                 let same_elsewhere = arg_list.iter().enumerate().any(|(j, &other)| j != k && orig_of(other, &origin) == Some(s));
-                                let full_kill = !same_elsewhere
-                                    && matches!(direct_slot_offset(f, a), Some((ds, 0)) if ds == s);
-                                touches.push(SlotTouch { slot: s, read: same_elsewhere, write: true, full_kill, write_range: None });
+                                // StructReturn storage may be larger than the returned value and
+                                // unwritten bytes preserve caller contents, so it is never a full kill.
+                                touches.push(SlotTouch { slot: s, read: same_elsewhere, write: true, full_kill: false, write_range: None });
                             }
                             Some(ArgPurpose::ByRef) => {
                                 touches.push(SlotTouch { slot: s, read: true, write: true, full_kill: false, write_range: None });
@@ -418,9 +418,9 @@ pub fn color_stack_slots(
                         match abi_nocapture_param(sig_data, k) {
                             Some(ArgPurpose::StructReturn) => {
                                 let same_elsewhere = arg_list.iter().enumerate().any(|(j, &other)| j != k && orig_of(other, &origin) == Some(s));
-                                let full_kill = !same_elsewhere
-                                    && matches!(direct_slot_offset(f, a), Some((ds, 0)) if ds == s);
-                                touches.push(SlotTouch { slot: s, read: same_elsewhere, write: true, full_kill, write_range: None });
+                                // StructReturn storage may be larger than the returned value and
+                                // unwritten bytes preserve caller contents, so it is never a full kill.
+                                touches.push(SlotTouch { slot: s, read: same_elsewhere, write: true, full_kill: false, write_range: None });
                             }
                             Some(ArgPurpose::ByRef) => {
                                 touches.push(SlotTouch { slot: s, read: true, write: true, full_kill: false, write_range: None });
@@ -556,6 +556,7 @@ pub fn color_stack_slots(
             touched_out[bi * w + k] = touch_gen[bi * w + k];
         }
     }
+    let mut fwd_settled = false;
     for _ in 0..32 {
         let mut changed = false;
         for &b in order {
@@ -577,8 +578,12 @@ pub fn color_stack_slots(
             }
         }
         if !changed {
+            fwd_settled = true;
             break;
         }
+    }
+    if !fwd_settled {
+        return SlotColoring::identity(slot_size, slot_align);
     }
 
     // Backward dataflow: `read_in[b]` = `read_gen[b] | (read_out[b] & !full_kill[b])`.
@@ -1084,5 +1089,86 @@ mod tests {
         let c = color_stack_slots(&f, &decls, None, &[24, 24], &[8, 8]);
         assert_eq!(c.groups.len(), 1);
         assert_eq!(c.group_of[0], c.group_of[1]);
+    }
+
+    #[test]
+    fn forward_dataflow_unconverged_reverse_chain_does_not_merge() {
+        let mut decls = ModuleDecls::default();
+        let escape_fn = decls.declare_func("escape_ptr", Signature::new(&[Type::I64], &[]), Linkage::Import);
+        let h_fn = decls.declare_func("h", Signature::new(&[], &[Type::I64]), Linkage::Import);
+
+        let mut f = Function::new("rev_chain_unconverged", Signature::new(&[], &[Type::I64]));
+        let s_a = f.create_stack_slot(8, 8);
+        let s_c = f.create_stack_slot(8, 8);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+
+        // Create entry, an unreachable block (forcing `order` to fall back to `f.layout`),
+        // and 40 blocks laid out in reverse execution order: entry -> chain[39] -> ... -> chain[0].
+        let entry = b.create_block();
+        let dead = b.create_block();
+        let chain: Vec<Block> = (0..40).map(|_| b.create_block()).collect();
+
+        b.switch_to_block(entry);
+        let p_a = b.stack_addr(s_a, 0);
+        let c1 = b.iconst(Type::I64, 42);
+        b.store(MemFlags::trusted(), c1, p_a, 0);
+        b.call(escape_fn, &[p_a], &[]);
+        b.jump(chain[39], &[]);
+
+        b.switch_to_block(dead);
+        let zero = b.iconst(Type::I64, 0);
+        b.ret(&[zero]);
+
+        for i in (1..40).rev() {
+            b.switch_to_block(chain[i]);
+            b.jump(chain[i - 1], &[]);
+        }
+
+        b.switch_to_block(chain[0]);
+        let p_c = b.stack_addr(s_c, 0);
+        let c2 = b.iconst(Type::I64, 99);
+        b.store(MemFlags::trusted(), c2, p_c, 0);
+        let v_c = b.load(Type::I64, MemFlags::trusted(), p_c, 0);
+        let call_h = b.call(h_fn, &[], &[Type::I64]);
+        let r_h = b.func.first_result(call_h);
+        let sum = b.iadd(v_c, r_h);
+        b.ret(&[sum]);
+
+        let c = color_stack_slots(&f, &decls, None, &[8, 8], &[8, 8]);
+        assert_ne!(c.group_of[0], c.group_of[1]);
+    }
+
+    #[test]
+    fn sret_does_not_full_kill_preserved_tail_bytes() {
+        let mut decls = ModuleDecls::default();
+        let mut sig = Signature::new(&[], &[]);
+        sig.params.push(AbiParam { ty: Type::I64, purpose: ArgPurpose::StructReturn, ..AbiParam::new(Type::I64) });
+        let make8 = decls.declare_func("make8", sig, Linkage::Import);
+
+        let mut f = Function::new("sret_partial_preserve", Signature::new(&[], &[Type::I64]));
+        let big = f.create_stack_slot(16, 8);
+        let tmp = f.create_stack_slot(16, 8);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+
+        let p_big = b.stack_addr(big, 0);
+        let c1 = b.iconst(Type::I64, 0x1111);
+        b.store(MemFlags::trusted(), c1, p_big, 8);
+
+        let p_tmp = b.stack_addr(tmp, 0);
+        let c2 = b.iconst(Type::I64, 0x2222);
+        b.store(MemFlags::trusted(), c2, p_tmp, 0);
+        let v_tmp = b.load(Type::I64, MemFlags::trusted(), p_tmp, 0);
+
+        b.call(make8, &[p_big], &[]);
+        let v_big_tail = b.load(Type::I64, MemFlags::trusted(), p_big, 8);
+        let sum = b.iadd(v_tmp, v_big_tail);
+        b.ret(&[sum]);
+
+        let c = color_stack_slots(&f, &decls, None, &[16, 16], &[8, 8]);
+        assert_ne!(c.group_of[0], c.group_of[1]);
     }
 }

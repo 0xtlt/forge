@@ -276,8 +276,7 @@ fn forward_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FORGE_NO_RELOAD_FORWARD").is_none())
 }
 
-/// `FORGE_NO_EXT_REMAT=1` disables extended rematerialization (`AddImm`/`Lea`,
-/// `SymbolAddr`).
+/// `FORGE_NO_EXT_REMAT=1` disables extended rematerialization (`AddImm`/`Lea`).
 pub fn ext_remat_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("FORGE_NO_EXT_REMAT").is_none())
@@ -5350,8 +5349,9 @@ impl RegAllocator {
                         // Phase 3 of `p` already placed `base` into its `sstart` location.
                         self.vreg_reg_at(base, sstart)?
                     } else {
-                        // Edge moves run in this Phase 0; before it, `base` is at end of `p`.
-                        self.vreg_reg_at(base, 2 * (pb.inst_end - 1))?
+                        // Edge moves run in this Phase 0; read at the terminator's Def/clobber
+                        // slot so a terminator def or clobber cannot alias `base`'s register.
+                        self.vreg_reg_at(base, 2 * (pb.inst_end - 1) + 1)?
                     };
                     if let Some(prev) = common {
                         if prev != r {
