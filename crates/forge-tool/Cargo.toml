@@ -1,6 +1,6 @@
 [package]
 name = "forge-tool"
-description = "Command-line driver for Forge IR (like llc/opt)"
+description = "Cargo front-end and command-line tools for the Forge Rust compiler backend"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
