@@ -390,7 +390,14 @@ impl<'m> Interpreter<'m> {
     fn call_id(&mut self, id: FuncId, args: &[Val]) -> Result<Vec<Val>, Trap> {
         match self.module.body(id) {
             Some(f) => self.exec(f, args),
-            None => self.call_host(id, args),
+            None => {
+                let sig = &self.module.decls.funcs[id.index()].sig;
+                let fixed = sig.variadic_from.map_or(sig.params.len(), |v| v as usize);
+                if args.len() < fixed || (sig.variadic_from.is_none() && args.len() != sig.params.len()) {
+                    return Err(Trap::BadArity);
+                }
+                self.call_host(id, args)
+            }
         }
     }
 

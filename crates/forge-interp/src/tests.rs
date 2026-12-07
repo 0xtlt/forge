@@ -115,6 +115,19 @@ block0:
 }
 
 #[test]
+fn imports_enforce_their_declared_arity() {
+    let src = "decl @malloc(i64) -> i64 import\ndecl @sum(i64, ...) -> i64 import";
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let mut it = Interpreter::new(&m);
+    assert_eq!(it.call("malloc", &[]), Err(Trap::BadArity));
+    assert_eq!(it.call("malloc", &[Val::i64(1), Val::i64(2)]), Err(Trap::BadArity));
+    assert!(it.mem.heap.is_empty());
+    assert_eq!(it.call("sum", &[]), Err(Trap::BadArity));
+    assert_eq!(it.call("sum", &[Val::i64(1), Val::i64(2)]).unwrap().len(), 1);
+}
+
+#[test]
 fn generated_programs_verify_and_run() {
     let mut ran = 0;
     for seed in 0..300 {
