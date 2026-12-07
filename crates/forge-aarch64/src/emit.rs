@@ -6901,6 +6901,14 @@ impl Emitter<'_> {
                 } else if d != s {
                     self.mov_preg(rd.to_preg(), base.to_preg());
                     self.put(enc_bfm_insert(sz, d, s, immr, imms));
+                } else if immr > 0 && imms + 1 == immr && (immr as u32) < sz.bits() {
+                    // `bfi d, s, #lsb, #(bits - lsb)` when `d == s`:
+                    // `(base & ((1 << lsb) - 1)) | (src << lsb)` in 2 insns without `mov`.
+                    let lsb = sz.bits() - immr as u32;
+                    let clear_mask = (1u64 << lsb) - 1;
+                    let bits = logical_imm(clear_mask, sz.bits()).expect("contiguous low mask is a valid logical imm");
+                    self.put(enc_logic_imm(AluOp::And, sz, 16, b, bits));
+                    self.put(enc_alu_rrr_shift(AluOp::Orr, sz, d, 16, s, ShiftOp::Lsl, lsb as u8));
                 } else {
                     self.put(enc_alu_rrr(AluOp::Orr, Size::X, 16, 31, s));
                     self.mov_preg(rd.to_preg(), base.to_preg());

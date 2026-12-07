@@ -892,24 +892,11 @@ impl<'a> Lower<'a> {
         match op {
             BinaryOp::Iadd | BinaryOp::Isub => self.lower_addsub(inst, op == BinaryOp::Iadd, rd, a, b, ty),
             BinaryOp::Imul => {
-                for (x, y) in [(a, b), (b, a)] {
-                    if let Some(c) = self.iconst(y)
-                        && c.is_power_of_two()
-                    {
-                        let k = c.trailing_zeros();
-                        self.consume(y);
-                        let rn = self.reg(x);
-                        let size = sz.bits();
-                        self.emit(MInst::Bfm {
-                            signed: false,
-                            sz,
-                            rd,
-                            rn,
-                            immr: ((size - k) % size) as u8,
-                            imms: (size - 1 - k) as u8,
-                        });
-                        return Ok(());
-                    }
+                if self.lower_mul_const(rd, a, b, sz, bits) {
+                    return Ok(());
+                }
+                if sz == Size::X && self.lower_mul_wide32(inst, rd, a, b) {
+                    return Ok(());
                 }
                 let rn = self.reg(a);
                 let rm = self.reg(b);
@@ -1065,6 +1052,229 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Strength-reduces integer multiply by a small constant into 1–2 single-cycle
+    /// shifted `add`/`sub`/`lsl` instructions (avoiding 3-cycle `mul` and a
+    /// constant materialization register).
+    fn lower_mul_const(&mut self, rd: Reg, a: Value, b: Value, sz: Size, bits: u32) -> bool {
+        let size = sz.bits();
+        let emit_lsl = |s: &mut Self, dst: Reg, src: Reg, k: u32| {
+            s.emit(MInst::Bfm {
+                signed: false,
+                sz,
+                rd: dst,
+                rn: src,
+                immr: ((size - k) % size) as u8,
+                imms: (size - 1 - k) as u8,
+            });
+        };
+        let full_mask = if sz == Size::X { u64::MAX } else { u32::MAX as u64 };
+        for (x, y) in [(a, b), (b, a)] {
+            let Some(c) = self.iconst(y) else { continue };
+            if c == 0 {
+                self.consume(y);
+                self.consume(x);
+                self.emit(MInst::Mov { rd, rm: zr() });
+                return true;
+            }
+            if c == 1 {
+                self.consume(y);
+                let rn = self.reg(x);
+                self.emit(MInst::Mov { rd, rm: rn });
+                return true;
+            }
+            if c.is_power_of_two() {
+                let k = c.trailing_zeros();
+                self.consume(y);
+                let rn = self.reg(x);
+                emit_lsl(self, rd, rn, k);
+                return true;
+            }
+            // `c == 2^k + 1` (3, 5, 9, 17, 33, ...): 1-insn `add rd, rn, rn, lsl #k`.
+            if c > 2 && (c - 1).is_power_of_two() {
+                let k = (c - 1).trailing_zeros();
+                if k < size {
+                    self.consume(y);
+                    let rn = self.reg(x);
+                    self.emit(MInst::AluRRRShift { op: AluOp::Add, sz, rd, rn, rm: rn, shift: ShiftOp::Lsl, amt: k as u8 });
+                    return true;
+                }
+            }
+            // `c == 1 - 2^k` (-3, -7, -15, -31, ...) in full register width:
+            // 1-insn `sub rd, rn, rn, lsl #k`.
+            if bits == size {
+                let neg_plus1 = 1u64.wrapping_sub(c) & full_mask;
+                if neg_plus1 >= 4 && neg_plus1.is_power_of_two() {
+                    let k = neg_plus1.trailing_zeros();
+                    if k < size {
+                        self.consume(y);
+                        let rn = self.reg(x);
+                        self.emit(MInst::AluRRRShift { op: AluOp::Sub, sz, rd, rn, rm: rn, shift: ShiftOp::Lsl, amt: k as u8 });
+                        return true;
+                    }
+                }
+            }
+            // `c == 2^k - 1` (7, 15, 31, 63, ...): 2-insn `lsl t, rn, #k; sub rd, t, rn`.
+            if c >= 7 && c.wrapping_add(1).is_power_of_two() {
+                let k = c.wrapping_add(1).trailing_zeros();
+                if k < size {
+                    self.consume(y);
+                    let rn = self.reg(x);
+                    let t = self.new_int();
+                    emit_lsl(self, t, rn, k);
+                    self.emit(MInst::AluRRR { op: AluOp::Sub, sz, rd, rn: t, rm: rn });
+                    return true;
+                }
+            }
+            // `c == (2^k + 1) * 2^m` (6, 10, 12, 18, 20, 24, 36, 40, 48, 72, 80, ...):
+            // 2-insn `add t, rn, rn, lsl #k; lsl rd, t, #m`.
+            let m = c.trailing_zeros();
+            if m > 0 && m < size {
+                let odd = c >> m;
+                if odd > 2 && (odd - 1).is_power_of_two() {
+                    let k = (odd - 1).trailing_zeros();
+                    if k < size {
+                        self.consume(y);
+                        let rn = self.reg(x);
+                        let t = self.new_int();
+                        self.emit(MInst::AluRRRShift { op: AluOp::Add, sz, rd: t, rn, rm: rn, shift: ShiftOp::Lsl, amt: k as u8 });
+                        emit_lsl(self, rd, t, m);
+                        return true;
+                    }
+                }
+            }
+            // `c == (2^k1 + 1) * (2^k2 + 1)` (25, 27, 45, 51, 81, 85, ...):
+            // 2-insn `add t, rn, rn, lsl #k1; add rd, t, t, lsl #k2`.
+            if c & 1 == 1 {
+                for k1 in 1..6u32 {
+                    let f1 = (1u64 << k1) + 1;
+                    if c % f1 == 0 {
+                        let q = c / f1;
+                        if q > 2 && (q - 1).is_power_of_two() {
+                            let k2 = (q - 1).trailing_zeros();
+                            if k1 < size && k2 < size {
+                                self.consume(y);
+                                let rn = self.reg(x);
+                                let t = self.new_int();
+                                self.emit(MInst::AluRRRShift { op: AluOp::Add, sz, rd: t, rn, rm: rn, shift: ShiftOp::Lsl, amt: k1 as u8 });
+                                self.emit(MInst::AluRRRShift { op: AluOp::Add, sz, rd, rn: t, rm: t, shift: ShiftOp::Lsl, amt: k2 as u8 });
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Lowers widening `u32 * u32 -> u64` (`umull`) and `i32 * i32 -> i64` (`smull`),
+    /// fusing `uext`/`sext` from `i32`, `band(_, 0xffff_ffff)`, or a 32-bit constant
+    /// paired with a fused extension.
+    fn lower_mul_wide32(&mut self, inst: Inst, rd: Reg, a: Value, b: Value) -> bool {
+        #[derive(Copy, Clone)]
+        enum WideArg {
+            FusedExt(Inst, Value),
+            FusedMask(Inst, Value, Value),
+            Keep(Value),
+            Const32(Value, u64),
+        }
+        impl WideArg {
+            fn fused(self) -> bool {
+                matches!(self, WideArg::FusedExt(..) | WideArg::FusedMask(..))
+            }
+        }
+        // Self-square: `uext(x) * uext(x)` or `sext(x) * sext(x)` where the
+        // single extension is used only as both inputs of this `imul`.
+        let (ar, br) = (self.f.resolve(a), self.f.resolve(b));
+        if ar == br
+            && self.c.uses[ar.index()] == 2
+            && let Some(da) = self.f.value_inst(ar)
+            && self.c.inst_block[da.index()] == self.c.inst_block[inst.index()]
+            && !self.c.fused[da.index()]
+            && let InstData::Unary { op: op @ (UnaryOp::Uext | UnaryOp::Sext), arg, .. } = *self.f.inst(da)
+            && self.ty(arg) == Type::I32
+        {
+            self.fuse(da);
+            self.c.uses[ar.index()] = 0;
+            let r = self.reg(arg);
+            let mop = if op == UnaryOp::Sext { Alu3Op::Smaddl } else { Alu3Op::Umaddl };
+            self.emit(MInst::AluRRRR { op: mop, sz: Size::X, rd, rn: r, rm: r, ra: zr() });
+            return true;
+        }
+        let classify = |s: &Self, v: Value, signed: bool| -> Option<WideArg> {
+            let v = s.f.resolve(v);
+            if let Some(c) = s.iconst(v) {
+                let fits = if signed { (c as i64) == (c as i32 as i64) } else { c <= u32::MAX as u64 };
+                if fits {
+                    return Some(WideArg::Const32(v, c & 0xffff_ffff));
+                }
+            }
+            if let Some(di) = s.fusable(v, inst) {
+                match *s.f.inst(di) {
+                    InstData::Unary { op: UnaryOp::Uext, arg, .. } if !signed && s.ty(arg) == Type::I32 => {
+                        return Some(WideArg::FusedExt(di, arg));
+                    }
+                    InstData::Unary { op: UnaryOp::Sext, arg, .. } if signed && s.ty(arg) == Type::I32 => {
+                        return Some(WideArg::FusedExt(di, arg));
+                    }
+                    InstData::Binary { op: BinaryOp::Band, args: [x, y] } if !signed => {
+                        if s.iconst(y) == Some(0xffff_ffff) {
+                            return Some(WideArg::FusedMask(di, x, y));
+                        }
+                        if s.iconst(x) == Some(0xffff_ffff) {
+                            return Some(WideArg::FusedMask(di, y, x));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match s.f.value_inst_data(v) {
+                Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) if !signed && s.ty(arg) == Type::I32 => {
+                    Some(WideArg::Keep(v))
+                }
+                Some(&InstData::Unary { op: UnaryOp::Sext, arg, .. }) if signed && s.ty(arg) == Type::I32 => {
+                    Some(WideArg::Keep(v))
+                }
+                Some(&InstData::Binary { op: BinaryOp::Band, args: [x, y] })
+                    if !signed && (s.iconst(x) == Some(0xffff_ffff) || s.iconst(y) == Some(0xffff_ffff)) =>
+                {
+                    Some(WideArg::Keep(v))
+                }
+                _ => None,
+            }
+        };
+        for signed in [false, true] {
+            if let (Some(wa), Some(wb)) = (classify(self, a, signed), classify(self, b, signed))
+                && (wa.fused() || wb.fused())
+            {
+                let mut materialize = |w: WideArg| -> Reg {
+                    match w {
+                        WideArg::FusedExt(di, arg) => {
+                            self.fuse(di);
+                            self.reg(arg)
+                        }
+                        WideArg::FusedMask(di, arg, mv) => {
+                            self.fuse(di);
+                            self.consume(mv);
+                            self.reg(arg)
+                        }
+                        WideArg::Keep(v) => self.reg(v),
+                        WideArg::Const32(v, c) => {
+                            self.consume(v);
+                            self.load_const(Size::W, c)
+                        }
+                    }
+                };
+                let rn = materialize(wa);
+                let rm = materialize(wb);
+                let mop = if signed { Alu3Op::Smaddl } else { Alu3Op::Umaddl };
+                self.emit(MInst::AluRRRR { op: mop, sz: Size::X, rd, rn, rm, ra: zr() });
+                return true;
+            }
+        }
+        false
     }
 
     fn lower_addsub(&mut self, inst: Inst, is_add: bool, rd: Reg, a: Value, b: Value, ty: Type) {
