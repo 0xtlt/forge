@@ -25,7 +25,8 @@ pub enum PgoMode {
         output_path: String,
         atomic: bool,
     },
-    /// Apply a pre-loaded merged `.fprof` profile and order functions with C³/HFSort.
+    /// Apply a pre-loaded merged `.fprof` profile to guide optimization and
+    /// function/block layout.
     Use(std::sync::Arc<ir::pgo::PgoProfile>),
 }
 
