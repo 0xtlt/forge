@@ -445,6 +445,12 @@ impl<'a> Invocation<'a> {
         has_linker_or_flavor(self.hashed.iter().copied())
     }
 
+    fn has_explicit_codegen_backend(&self) -> bool {
+        self.hashed.iter().any(|(flag, value)| {
+            *flag == "-Z" && same_flag_name(value.split_once('=').map_or(*value, |(name, _)| name), "codegen-backend")
+        })
+    }
+
     fn link_cache_blocker(&self, lib: Option<&OsStr>) -> Option<&'static str> {
         // The linker can use LIB to resolve both explicit inputs and
         // /DEFAULTLIB directives embedded in objects or archives.
@@ -547,6 +553,9 @@ impl<'a> Invocation<'a> {
             && (self.panic_abort || ctx.unwind)
             && !self.crate_types.contains(&"proc-macro");
         ctx.backend.is_some()
+            // rustc lets a later `-Zcodegen-backend` replace an earlier one.
+            // Respect the unit's existing choice instead of overriding it.
+            && !self.has_explicit_codegen_backend()
             && self.panic_allows_forge(ctx)
             && (target_code || (ctx.host_macros && self.host_code(ctx)))
             // With `-Zbuild-std`: its build script enables the `f16` and
@@ -3519,6 +3528,7 @@ fn record_config_dependencies(path: &Path, deps: &[(&str, Option<String>)]) -> i
 }
 
 fn run_invocation(ctx: Ctx, inv: Invocation, compiler: &[String], rargs: &[String], expanded: &[String]) -> i32 {
+    let explicit_backend = inv.has_explicit_codegen_backend();
     let marker = inv.uses_forge(&ctx).then(|| llvm_only_marker(&ctx, &inv));
     let uses_forge = marker.as_ref().is_some_and(|m| !m.exists());
     crate::timings::note_backend(uses_forge);
@@ -3527,12 +3537,13 @@ fn run_invocation(ctx: Ctx, inv: Invocation, compiler: &[String], rargs: &[Strin
         // every build that has it, a program is not all Forge's code.
         session_log(&ctx, "llvm", &inv, 0, 0, &marker_reason(m));
     }
-    // LLVM links this unit, and cannot make the native code its
+    // Another backend links this unit, and cannot make the native code its
     // dependencies left to the link (see `Invocation::deferred_side`):
     // the front-end runs cargo again, the libraries compiled whole.
-    if !uses_forge && ctx.backend.is_some() && inv.llvm_link_needs_whole_libraries(marker.is_some()) {
+    if !uses_forge && ctx.backend.is_some() && inv.llvm_link_needs_whole_libraries(marker.is_some() || explicit_backend) {
         session_log(&ctx, "eager", &inv, 0, 0, "");
-        eprintln!("forge: `{}` is linked by LLVM: compiling its dependencies' native code first", inv.crate_name);
+        let backend = if explicit_backend { "the selected backend" } else { "LLVM" };
+        eprintln!("forge: `{}` is linked by {backend}: compiling its dependencies' native code first", inv.crate_name);
         return 101;
     }
     let marker = marker.filter(|_| uses_forge);
@@ -4447,6 +4458,25 @@ mod tests {
         assert!(Invocation::parse(["-δ"]).is_none());
         assert!(Invocation::parse(["@args"]).is_none());
         assert!(Invocation::parse(["--crate-name"]).is_none());
+    }
+
+    #[test]
+    fn explicit_codegen_backend_is_not_replaced() {
+        let f = Fixture::new("explicit-codegen-backend");
+        let base = f.cmdline();
+        for flag in [
+            "-Zcodegen-backend=cranelift",
+            "-Z codegen-backend=cranelift",
+            "-Zcodegen_backend=cranelift",
+            "-Z codegen_backend=cranelift",
+        ] {
+            let cmd = format!("{base} {flag}");
+            let inv = parse_invocation(&cmd).unwrap();
+            assert!(!inv.uses_forge(&f.ctx), "{flag}");
+        }
+        let cranelift = format!("{base} -Zcodegen-backend=cranelift");
+        let llvm = format!("{base} -Zcodegen-backend=llvm");
+        assert_ne!(f.key_of(&cranelift), f.key_of(&llvm));
     }
 
     #[test]
