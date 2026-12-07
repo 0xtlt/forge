@@ -64,6 +64,7 @@ pub mod slotfwd;
 pub mod slicecmp;
 pub mod smallcopy;
 pub mod sret_promote;
+mod switch_lut;
 pub mod vecload;
 pub mod fsched;
 pub mod idiom;
@@ -1341,13 +1342,23 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         return;
     }
     module.decls.x86_64 = triple.starts_with("x86_64-");
+    if level >= OptLevel::O2 {
+        switch_lut::run(module);
+        if options().verify_each {
+            forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("switch_lut (early): {e}"));
+        }
+    }
     inline::optimize_module_staged(module, level, after_inline, false, policy);
     if level >= OptLevel::O2 {
+        switch_lut::run(module);
+        if options().verify_each {
+            forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("switch_lut (late): {e}"));
+        }
         // Apple arm64 already turns these bit steps into a single hardware CRC.
         if triple.starts_with("x86_64") || (triple.starts_with("aarch64") && triple.contains("linux")) {
             crc::run(module, level);
         }
-        if module.decls.whole_program && options().const_merge {
+        if options().const_merge {
             merge_funcs::dedup_anon_data(module);
         }
         cold_outline::run(module);

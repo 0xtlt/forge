@@ -257,7 +257,6 @@ fn merge_direct_duplicates(m: &mut Module) {
             // safely share one entry point.
             && (whole || decl.inline != InlineHint::Never)
             && !decl.name.starts_with("__forge_")
-            && f.locs.is_empty()
             && decl.sig == f.sig).then_some(id)
     }).collect();
     trim_unused_trailing_params(m, &candidates);
@@ -332,14 +331,8 @@ pub fn run(m: &mut Module) {
 /// warm local functions (and in single-crate builds) under `-Os`/`-Oz`
 /// (`size_level > 0`).
 pub fn run_sized(m: &mut Module, size_level: u8) {
-    if m.decls.debug.is_some() {
-        return;
-    }
     if std::env::var_os("FORGE_NO_ICF").is_none() {
         merge_direct_duplicates(m);
-    }
-    if !m.decls.whole_program && size_level == 0 {
-        return;
     }
     let allow_warm_param = size_level >= 1;
     let allow_warm_shared = size_level >= 2;
@@ -388,7 +381,6 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
                 || decl.name.starts_with("forge.")
                 || uses.calls_self.contains(id.index())
                 || f.insts.len() < 16
-                || !f.locs.is_empty()
                 || decl.sig != f.sig
                 || f.sig.variadic_from.is_some()
                 || f.sig.call_conv != CallConv::default()
@@ -587,6 +579,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         body.ro_args.clear();
         body.noalias_args.clear();
         body.deref_args.clear();
+        body.locs.clear();
         body.name = format!("forge.shared.{}", rep.0);
         while m.decls.func_by_name(&body.name).is_some() || m.decls.data_by_name(&body.name).is_some() {
             body.name.push('_');
@@ -1080,7 +1073,6 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
                 || Some(id) == m.decls.personality
                 || decl.name == "rust_eh_personality"
                 || f.insts.len() < MIN_PARAM_INSTS
-                || !f.locs.is_empty()
                 || decl.sig != f.sig
                 || f.sig.variadic_from.is_some()
                 || f.sig.call_conv != CallConv::default()
@@ -1343,6 +1335,7 @@ fn prepare_parameterized(
     body.ro_args.clear();
     body.noalias_args.clear();
     body.deref_args.clear();
+    body.locs.clear();
     body.name = format!("forge.param.{}", rep.0);
     while m.decls.func_by_name(&body.name).is_some() || m.decls.data_by_name(&body.name).is_some() {
         body.name.push('_');
@@ -2063,5 +2056,26 @@ block0:
                 }
             }
         }
+    }
+
+    #[test]
+    fn merges_shared_callees_without_whole_program_and_with_line_tables() {
+        let mut m = specialized_module();
+        m.decls.whole_program = false;
+        m.decls.debug = Some(Box::new(DebugInfo {
+            files: vec!["t.rs".into()],
+            ..DebugInfo::default()
+        }));
+        for f in m.bodies.iter_mut().flatten() {
+            f.locs = vec![forge_ir::pack_loc(0, 10, 1); f.insts.len()];
+        }
+        let before = Interpreter::new(&m).call("caller", &[Val::i64(5)]).unwrap();
+        let n = m.decls.funcs.len();
+        run_sized(&mut m, 0);
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(m.decls.funcs.len(), n + 1, "expected shared helper even when !whole_program + debug");
+        let helper = m.body(FuncId::new(n)).unwrap();
+        assert!(helper.locs.is_empty(), "synthesized helper should have cleared locs");
+        assert_eq!(Interpreter::new(&m).call("caller", &[Val::i64(5)]).unwrap(), before);
     }
 }

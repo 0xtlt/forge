@@ -29,6 +29,11 @@ use crate::unroll::remap_inst;
 use crate::util::*;
 
 const MAX_REGION: usize = 400;
+/// Smaller cap when the dominated region contains no `__rust_dealloc` (so
+/// splitting cannot enable `heap2stack`), avoiding cloning huge AST-printer or
+/// formatter subtrees just to fold a pair of tag comparisons.
+const MAX_PLAIN_REGION: usize = 160;
+const MAX_PLAIN_CALL_REGION: usize = 100;
 const MAX_COPIES: usize = 2;
 
 /// The edge passes a `__rust_alloc` result, possibly wrapped in `nonnull`.
@@ -105,7 +110,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 
 /// Collect the subtree in clone order and its non-panic blocks in the same
 /// order. Only non-panic instructions other than invoke count toward the limit.
-fn collect_region(f: &Function, dt: &DomTree, root: Block, cleanup: &[bool], blocks: &mut Vec<Block>, hot: &mut Vec<Block>) -> bool {
+fn collect_region(f: &Function, dt: &DomTree, root: Block, cleanup: &[bool], blocks: &mut Vec<Block>, hot: &mut Vec<Block>) -> Option<usize> {
     blocks.clear();
     hot.clear();
     blocks.push(root);
@@ -116,14 +121,14 @@ fn collect_region(f: &Function, dt: &DomTree, root: Block, cleanup: &[bool], blo
         if cleanup.is_empty() || !cleanup[b.index()] {
             size += f.block_insts(b).len() - usize::from(matches!(f.terminator(b).map(|t| f.inst(t)), Some(InstData::Invoke { .. })));
             if size > MAX_REGION {
-                return false;
+                return None;
             }
             hot.push(b);
         }
         blocks.extend_from_slice(&dt.children[b.index()]);
         k += 1;
     }
-    true
+    Some(size)
 }
 
 /// A cold terminal block can serve all copies when its only inputs from a
@@ -272,8 +277,9 @@ fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
                 }
             }
         }
-        let mut have_region = false;
+        let mut region_size = None;
         let mut has_free = None;
+        let mut has_hot_call = None;
         let mut calling_loop = None;
         'param: for (ti, &t) in f.block_params(b).iter().enumerate() {
             let mut groups = SmallVec::<[u128; MAX_COPIES + 1]>::new();
@@ -297,26 +303,54 @@ fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
             if groups.is_empty() {
                 continue;
             }
-            if !have_region {
-                let pads = cleanup.get_or_insert_with(|| if decls.unwind { forge_ir::unwind::cleanup_blocks(f) } else { Vec::new() });
-                if !collect_region(f, dt, b, pads, &mut region, &mut hot) {
-                    break;
+            let hot_size = match region_size {
+                Some(sz) => sz,
+                None => {
+                    let pads = cleanup.get_or_insert_with(|| if decls.unwind { forge_ir::unwind::cleanup_blocks(f) } else { Vec::new() });
+                    let Some(sz) = collect_region(f, dt, b, pads, &mut region, &mut hot) else {
+                        break;
+                    };
+                    uses.collect(f, &hot);
+                    region_size = Some(sz);
+                    sz
                 }
-                uses.collect(f, &hot);
-                have_region = true;
-            }
+            };
             // Tested again and again; or: these edges bring a fresh
             // allocation (the `Error` a constructor just built, with its
             // constant length) to a region that frees, where it meets
             // pointers of unknown origin. In its own copy `heap2stack`
             // sees the allocation and its deallocation alone.
-            let mut fresh = || {
-                nonconst
-                    && *has_free.get_or_insert_with(|| frees(f, decls, &hot))
+            let tested2 = uses.tested_twice(t);
+            let is_fresh = if nonconst {
+                *has_free.get_or_insert_with(|| frees(f, decls, &hot))
                     && incoming.iter().all(|&(_, _, args)| iconst_of(f, f.list(args)[ti]).is_none() || edge_carries_alloc(f, decls, args))
+            } else {
+                false
             };
-            if !uses.tested_twice(t) && !fresh() {
+            if !tested2 && !is_fresh {
                 continue;
+            }
+            // Without a `__rust_dealloc` in the region, splitting cannot unlock
+            // `heap2stack`; apply a tighter size cap so large multi-block regions
+            // with calls are not duplicated just to fold a pair of tag tests.
+            if hot_size > MAX_PLAIN_CALL_REGION && !*has_free.get_or_insert_with(|| frees(f, decls, &hot)) {
+                let calls = *has_hot_call.get_or_insert_with(|| {
+                    hot.iter().any(|&hb| {
+                        !f.blocks[hb.index()].cold
+                            && f.block_insts(hb).iter().any(|&i| match *f.inst(i) {
+                                InstData::Call { callee, .. } => {
+                                    let d = decls.func(callee);
+                                    !d.cold && !d.noreturn
+                                }
+                                InstData::CallIndirect { .. } | InstData::Invoke { .. } => true,
+                                _ => false,
+                            })
+                    })
+                });
+                let cap = if calls { MAX_PLAIN_CALL_REGION } else { MAX_PLAIN_REGION };
+                if hot_size > cap {
+                    continue;
+                }
             }
             // On x86-64, avoid copying a calling loop just to fold tag tests
             // around it. A separate allocation lifetime or a test of the tag
@@ -324,7 +358,7 @@ fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
             if decls.x86_64
                 && let Some(loop_blocks) = calling_loop.get_or_insert_with(|| calling_loop_blocks(f, b, &hot)).as_deref()
                 && !tested_in_loops(f, loop_blocks, &uses.views(t))
-                && !fresh()
+                && !is_fresh
             {
                 continue;
             }
@@ -816,5 +850,31 @@ block4:
             assert_eq!(edge(f, term, e).args, args);
         }
         forge_ir::verify::verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn large_calling_region_without_dealloc_is_not_duplicated() {
+        let build = |with_dealloc: bool| {
+            let mut src = String::from(
+                "decl @helper(i64) -> i64 import\ndecl @__rust_dealloc(ptr, i64, i64) import\nfunc @f(i8, ptr, i64) -> i64 export {\nblock0(c: i8, p: ptr, x: i64):\n  t0 = iconst.i8 0\n  t1 = iconst.i8 1\n  brif c, block1, block2\nblock1:\n  jump block3(x, t0)\nblock2:\n  jump block3(x, t1)\nblock3(v0: i64, tag: i8):\n  z = iconst.i8 0\n  eq1 = icmp eq tag, z\n  brif eq1, block5, block4\nblock4:\n  return v0\nblock5:\n",
+            );
+            for k in 1..=105 {
+                src += &format!("  v{k} = iadd v{}, v0\n", k - 1);
+            }
+            src += "  r = call @helper(v105)\n";
+            if with_dealloc {
+                src += "  sz = iconst.i64 16\n  al = iconst.i64 8\n  call @__rust_dealloc(p, sz, al)\n";
+            }
+            src += "  eq2 = icmp eq tag, z\n  brif eq2, block6, block7\nblock6:\n  return r\nblock7:\n  return v105\n}\n";
+            forge_ir::parse::parse_module(&src).unwrap()
+        };
+        let mut plain = build(false);
+        let f = plain.bodies.iter_mut().flatten().next().unwrap();
+        assert!(!split_one(f, &plain.decls), "large calling region without __rust_dealloc should not split");
+
+        let mut with_free = build(true);
+        let f = with_free.bodies.iter_mut().flatten().next().unwrap();
+        assert!(split_one(f, &with_free.decls), "region with __rust_dealloc keeps full MAX_REGION cap");
+        forge_ir::verify::verify_module(&with_free).unwrap();
     }
 }
