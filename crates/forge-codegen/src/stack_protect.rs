@@ -15,7 +15,8 @@
 //! `libcall_func_id(LibCall::StackChkGuard)` with signature `() -> i64`. It
 //! is not a call: the ISA lowers it in place to the platform's guard load
 //! ([`GUARD_CALL`]): `___stack_chk_guard` through the GOT on Darwin,
-//! `__stack_chk_guard` through the GOT on Linux AArch64, `%fs:0x28` on
+//! `__stack_chk_guard` through the GOT on Linux AArch64 and directly on
+//! MinGW, `%fs:0x28` on
 //! Linux x86-64, `__security_cookie` on Windows MSVC.
 //!
 //! The ISA's frame layout puts the canary slot above every other stack slot
