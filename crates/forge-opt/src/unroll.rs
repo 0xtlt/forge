@@ -117,6 +117,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         // simplification turns them into constants, then fold.
         crate::run_pass("cfg_simplify", f, cx);
         crate::run_pass("instcombine", f, cx);
+        crate::run_pass("dce", f, cx);
     }
     changed
 }
@@ -137,60 +138,64 @@ struct Plan {
     carried: Vec<(Block, Value)>,
 }
 
-/// Computes a statically-bounded maximum trip count for a small innermost loop
-/// `for iv in init..n` (step > 0) when `n` is loop-invariant and bounded by
-/// `umax` or dominating guards (`n <= 8`, `umin(n, 8)`, conditional-increment
-/// chain, etc.).
-#[allow(clippy::too_many_arguments)]
-fn bounded_guarded_trips(
+/// Whether `v` derives from a local `StackSlot` address (through `stack_addr`,
+/// `nonnull`, constant/dynamic `iadd`/`isub`, or a loop header parameter whose
+/// entry value derives from a `StackSlot`).
+fn addr_is_stack_slot(f: &Function, header: Block, init_args: ValueList, v: Value, depth: u32) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    let v = strip_nonnull(f, v);
+    match f.value_def(v) {
+        ValueDef::Param(b, idx) if b == header => {
+            let init = f.resolve(f.list(init_args)[idx as usize]);
+            addr_is_stack_slot(f, header, init_args, init, depth + 1)
+        }
+        ValueDef::Result(i, _) => match *f.inst(i) {
+            InstData::StackAddr { .. } => true,
+            InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                addr_is_stack_slot(f, header, init_args, x, depth + 1)
+                    || addr_is_stack_slot(f, header, init_args, y, depth + 1)
+            }
+            InstData::Binary { op: BinaryOp::Isub, args: [x, _] } => {
+                addr_is_stack_slot(f, header, init_args, x, depth + 1)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// True if the loop accesses a local `StackSlot` at an IV-derived address
+/// (e.g. `weights[j]` or `&mut weights[..n]`), so full unrolling turns dynamic
+/// stack accesses into constant-offset accesses that SROA can promote to SSA.
+fn indexes_stack_slot_by_iv(f: &Function, header: Block, init_args: ValueList, blocks: &[Block], fc: &FoldCx) -> bool {
+    for &b in blocks {
+        for &i in f.block_insts(b) {
+            let addr = match *f.inst(i) {
+                InstData::Load { addr, .. } | InstData::Store { addr, .. } => addr,
+                _ => continue,
+            };
+            if fc.class(f, addr, false, 0) == Fold::Iv && addr_is_stack_slot(f, header, init_args, addr, 0) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Computes a tight upper bound on `n` at loop header `h` from `umax` and
+/// dominating branch guards (`n < K`, `n <= K`, etc.).
+fn tighten_loop_bound(
     f: &Function,
-    decls: &ModuleDecls,
     cfg: &Cfg,
     dt: &DomTree,
-    li: &LoopInfo,
-    l: &Loop,
-    in_loop: &BitSet,
-    iv: Value,
-    init: u128,
-    step: u128,
+    h: Block,
     n: Value,
-    cc: IntCC,
-    iv_left: bool,
-    exit_edge: usize,
-    size: usize,
-    lim: &Limits,
+    signed_stay: bool,
     umax_cache: &mut Option<Vec<u128>>,
-) -> Option<u32> {
-    const MAX_GUARDED_TRIPS: u32 = 8;
-    const MAX_GUARDED_BODY: usize = 24;
-    const MAX_GUARDED_BUDGET: usize = 160;
-    let h = l.header;
-    let ty = f.value_type(iv);
-    if !ty.is_int() || ty.bits() > 64 || f.value_type(n) != ty {
-        return None;
-    }
-    if step == 0 || step > 8 || size > MAX_GUARDED_BODY || f.blocks[h.index()].cold {
-        return None;
-    }
-    // Innermost loops only.
-    if li.loops.iter().any(|o| o.header != h && in_loop.contains(o.header.index())) {
-        return None;
-    }
-    // `n` must be defined outside the loop.
-    match f.value_def(n) {
-        ValueDef::Param(b, _) if in_loop.contains(b.index()) => return None,
-        ValueDef::Result(ni, _) if l.blocks.iter().any(|&b| f.block_insts(b).contains(&ni)) => return None,
-        ValueDef::Alias(_) => return None,
-        _ => {}
-    }
-    let stay_cc = {
-        let c = if iv_left { cc } else { cc.swap() };
-        if exit_edge == 1 { c } else { c.inverse() }
-    };
-    if !matches!(stay_cc, IntCC::Ult | IntCC::Ule | IntCC::Slt | IntCC::Sle | IntCC::Ne) {
-        return None;
-    }
-    let signed_stay = matches!(stay_cc, IntCC::Slt | IntCC::Sle);
+) -> u128 {
+    let ty = f.value_type(n);
     let full = mask(ty, u128::MAX);
     let smax = fold::signed_max_bits(ty);
     let umax = umax_cache.get_or_insert_with(|| {
@@ -199,9 +204,8 @@ fn bounded_guarded_trips(
         v
     });
     let mut bound = umax.get(n.index()).copied().unwrap_or(full).min(full);
-    // Tighten `bound` from dominating branch guards above `h`.
     let mut cur = h;
-    for _ in 0..16 {
+    for _ in 0..64 {
         let Some(p) = dt.idom(cur) else { break };
         if cfg.preds(cur) == [p]
             && let Some(t) = f.terminator(p)
@@ -233,6 +237,69 @@ fn bounded_guarded_trips(
         }
         cur = p;
     }
+    bound
+}
+
+/// Computes a statically-bounded maximum trip count for a small innermost loop
+/// `for iv in init..n` (step > 0) when `n` is loop-invariant and bounded by
+/// `umax` or dominating guards (`n <= 8`, `umin(n, 8)`, conditional-increment
+/// chain, etc.).
+#[allow(clippy::too_many_arguments)]
+fn bounded_guarded_trips(
+    f: &Function,
+    decls: &ModuleDecls,
+    cfg: &Cfg,
+    dt: &DomTree,
+    li: &LoopInfo,
+    l: &Loop,
+    in_loop: &BitSet,
+    init_args: ValueList,
+    iv: Value,
+    init: u128,
+    step: u128,
+    n: Value,
+    cc: IntCC,
+    iv_left: bool,
+    exit_edge: usize,
+    size: usize,
+    lim: &Limits,
+    umax_cache: &mut Option<Vec<u128>>,
+) -> Option<u32> {
+    const MAX_GUARDED_TRIPS: u32 = 8;
+    const MAX_GUARDED_BODY: usize = 32;
+    const MAX_GUARDED_BUDGET: usize = 224;
+    const MAX_GUARDED_SROA_BODY: usize = 64;
+    const MAX_GUARDED_SROA_BUDGET: usize = 540;
+    let h = l.header;
+    let ty = f.value_type(iv);
+    if !ty.is_int() || ty.bits() > 64 || f.value_type(n) != ty {
+        return None;
+    }
+    if step == 0 || step > 8 || size > MAX_GUARDED_SROA_BODY || f.blocks[h.index()].cold {
+        return None;
+    }
+    // Innermost loops only.
+    if li.loops.iter().any(|o| o.header != h && in_loop.contains(o.header.index())) {
+        return None;
+    }
+    // `n` must be defined outside the loop.
+    match f.value_def(n) {
+        ValueDef::Param(b, _) if in_loop.contains(b.index()) => return None,
+        ValueDef::Result(ni, _) if l.blocks.iter().any(|&b| f.block_insts(b).contains(&ni)) => return None,
+        ValueDef::Alias(_) => return None,
+        _ => {}
+    }
+    let stay_cc = {
+        let c = if iv_left { cc } else { cc.swap() };
+        if exit_edge == 1 { c } else { c.inverse() }
+    };
+    if !matches!(stay_cc, IntCC::Ult | IntCC::Ule | IntCC::Slt | IntCC::Sle | IntCC::Ne) {
+        return None;
+    }
+    let signed_stay = matches!(stay_cc, IntCC::Slt | IntCC::Sle);
+    let full = mask(ty, u128::MAX);
+    let smax = fold::signed_max_bits(ty);
+    let bound = tighten_loop_bound(f, cfg, dt, h, n, signed_stay, umax_cache);
     let max_trips = lim.max_trips.min(MAX_GUARDED_TRIPS) as u128;
     let max_k: u128 = match stay_cc {
         IntCC::Ult => {
@@ -296,11 +363,139 @@ fn bounded_guarded_trips(
         _ => return None,
     };
     let trips = max_k as u32;
-    let budget = lim.budget.min(MAX_GUARDED_BUDGET);
+    let fc = FoldCx::new(f, h, &l.blocks, in_loop, iv);
+    let unlocks_sroa = indexes_stack_slot_by_iv(f, h, init_args, &l.blocks, &fc);
+    let max_body = if unlocks_sroa { MAX_GUARDED_SROA_BODY } else { MAX_GUARDED_BODY };
+    if size > max_body {
+        return None;
+    }
+    let budget = if unlocks_sroa && lim.budget >= 400 && knobs().budget.is_none() {
+        MAX_GUARDED_SROA_BUDGET
+    } else if unlocks_sroa {
+        lim.budget.min(MAX_GUARDED_SROA_BUDGET)
+    } else {
+        lim.budget.min(MAX_GUARDED_BUDGET)
+    };
     if (trips as usize + 1) * size > budget {
         return None;
     }
+    if trips >= 2 && hot_call(f, decls, &l.blocks, &fc) {
+        return None;
+    }
+    Some(trips)
+}
+
+/// Computes a statically-bounded maximum trip count for a small innermost
+/// pointer-iterator loop (`for p in base..base + count * step`) where `count`
+/// is loop-invariant and bounded (`<= 8`).
+#[allow(clippy::too_many_arguments)]
+fn bounded_guarded_ptr_trips(
+    f: &Function,
+    decls: &ModuleDecls,
+    cfg: &Cfg,
+    dt: &DomTree,
+    li: &LoopInfo,
+    l: &Loop,
+    in_loop: &BitSet,
+    init_args: ValueList,
+    iv: Value,
+    init_v: Value,
+    step: u128,
+    n: Value,
+    cc: IntCC,
+    iv_left: bool,
+    exit_edge: usize,
+    size: usize,
+    lim: &Limits,
+    umax_cache: &mut Option<Vec<u128>>,
+) -> Option<u32> {
+    const MAX_GUARDED_TRIPS: u32 = 8;
+    const MAX_GUARDED_BODY: usize = 32;
+    const MAX_GUARDED_BUDGET: usize = 224;
+    const MAX_GUARDED_SROA_BODY: usize = 64;
+    const MAX_GUARDED_SROA_BUDGET: usize = 540;
+    let h = l.header;
+    let ty = f.value_type(iv);
+    if ty != f.ptr_ty() || f.value_type(n) != ty || step == 0 || step > 16 || size > MAX_GUARDED_SROA_BODY || f.blocks[h.index()].cold {
+        return None;
+    }
+    if li.loops.iter().any(|o| o.header != h && in_loop.contains(o.header.index())) {
+        return None;
+    }
+    let stay_cc = {
+        let c = if iv_left { cc } else { cc.swap() };
+        if exit_edge == 1 { c } else { c.inverse() }
+    };
+    if !matches!(stay_cc, IntCC::Ne | IntCC::Ult) {
+        return None;
+    }
+    let outside = |v: Value| match f.value_def(v) {
+        ValueDef::Param(b, _) => !in_loop.contains(b.index()),
+        ValueDef::Result(ni, _) => !l.blocks.iter().any(|&b| f.block_insts(b).contains(&ni)),
+        ValueDef::Alias(_) => false,
+    };
+    if !outside(n) {
+        return None;
+    }
+    let (bi, init_off) = affine(f, init_v);
+    if bi == AffBase::Const {
+        return None;
+    }
+    let &InstData::Binary { op: BinaryOp::Iadd, args: [nx, ny] } = f.value_inst_data(strip_nonnull(f, n))? else {
+        return None;
+    };
+    let delta = if affine(f, nx) == (bi, init_off) {
+        f.resolve(ny)
+    } else if affine(f, ny) == (bi, init_off) {
+        f.resolve(nx)
+    } else {
+        return None;
+    };
+    // Extract element `count` such that `delta == count * step`.
+    let count = if step == 1 {
+        delta
+    } else {
+        match *f.value_inst_data(delta)? {
+            InstData::Binary { op: BinaryOp::Ishl, args: [cnt, sh] }
+                if step.is_power_of_two() && iconst_of(f, sh).is_some_and(|(_, k)| k == step.trailing_zeros() as u128) =>
+            {
+                f.resolve(cnt)
+            }
+            InstData::Binary { op: BinaryOp::Imul, args: [a, b] } if iconst_of(f, b).is_some_and(|(_, k)| k == step) => {
+                f.resolve(a)
+            }
+            InstData::Binary { op: BinaryOp::Imul, args: [a, b] } if iconst_of(f, a).is_some_and(|(_, k)| k == step) => {
+                f.resolve(b)
+            }
+            _ => return None,
+        }
+    };
+    if !outside(count) || !f.value_type(count).is_int() || f.value_type(count).bits() > 64 {
+        return None;
+    }
+    let bound = tighten_loop_bound(f, cfg, dt, h, count, false, umax_cache);
+    let max_trips = lim.max_trips.min(MAX_GUARDED_TRIPS) as u128;
+    let full = mask(ty, u128::MAX);
+    if bound > max_trips || bound.checked_mul(step).is_none_or(|bytes| bytes >= full) {
+        return None;
+    }
+    let trips = bound as u32;
     let fc = FoldCx::new(f, h, &l.blocks, in_loop, iv);
+    let unlocks_sroa = indexes_stack_slot_by_iv(f, h, init_args, &l.blocks, &fc);
+    let max_body = if unlocks_sroa { MAX_GUARDED_SROA_BODY } else { MAX_GUARDED_BODY };
+    if size > max_body {
+        return None;
+    }
+    let budget = if unlocks_sroa && lim.budget >= 400 && knobs().budget.is_none() {
+        MAX_GUARDED_SROA_BUDGET
+    } else if unlocks_sroa {
+        lim.budget.min(MAX_GUARDED_SROA_BUDGET)
+    } else {
+        lim.budget.min(MAX_GUARDED_BUDGET)
+    };
+    if (trips as usize + 1) * size > budget {
+        return None;
+    }
     if trips >= 2 && hot_call(f, decls, &l.blocks, &fc) {
         return None;
     }
@@ -452,7 +647,12 @@ fn analyze(
             x = mask(ty, x.wrapping_add(step));
         }
     } else if let (None, Some(init), Some(n)) = (const_n, const_expr(f, init_v, 0), nval)
-        && let Some(k) = bounded_guarded_trips(f, decls, cfg, dt, li, l, &in_loop, iv, init, step, n, cc, iv_left, exit_edge, size, lim, umax_cache)
+        && let Some(k) = bounded_guarded_trips(f, decls, cfg, dt, li, l, &in_loop, init_args, iv, init, step, n, cc, iv_left, exit_edge, size, lim, umax_cache)
+    {
+        trips = k;
+        guarded = k > 0;
+    } else if let (None, None, Some(n)) = (const_n, const_expr(f, init_v, 0), nval)
+        && let Some(k) = bounded_guarded_ptr_trips(f, decls, cfg, dt, li, l, &in_loop, init_args, iv, init_v, step, n, cc, iv_left, exit_edge, size, lim, umax_cache)
     {
         trips = k;
         guarded = k > 0;
@@ -825,19 +1025,26 @@ fn inner_loop_folds(f: &Function, cfg: &Cfg, o: &Loop, fc: &FoldCx) -> bool {
 /// body passes its own.
 fn exit_values(f: &Function, cfg: &Cfg, dt: &DomTree, blocks: &[Block], in_loop: &BitSet) -> Option<Vec<(Block, Value)>> {
     let mut def = BitSet::new(f.values.len());
+    let mut def_block: FxHashMap<Value, Block> = FxHashMap::default();
     let mut targets: SmallVec<[Block; 4]> = SmallVec::new();
     for &b in blocks {
         for &p in f.block_params(b) {
             def.insert(p.index());
+            def_block.insert(p, b);
         }
         for &i in f.block_insts(b) {
             for r in f.inst_results(i) {
                 def.insert(r.index());
+                def_block.insert(r, b);
             }
         }
         let succs = f.successors(b);
         for &s in &succs {
-            if !in_loop.contains(s.index()) && cfg.preds(s) == [b] && succs.iter().filter(|&&x| x == s).count() == 1 {
+            if !in_loop.contains(s.index())
+                && !cfg.preds(s).is_empty()
+                && cfg.preds(s).iter().all(|p| in_loop.contains(p.index()))
+                && !targets.contains(&s)
+            {
                 targets.push(s);
             }
         }
@@ -852,7 +1059,8 @@ fn exit_values(f: &Function, cfg: &Cfg, dt: &DomTree, blocks: &[Block], in_loop:
             f.for_each_arg(i, |v| {
                 let v = f.resolve(v);
                 if def.contains(v.index()) {
-                    match targets.iter().find(|&&s| dt.dominates(s, u)) {
+                    let db = def_block[&v];
+                    match targets.iter().find(|&&s| dt.dominates(s, u) && dt.dominates(db, s)) {
                         Some(&s) if dt.is_reachable(u) => {
                             if !out.contains(&(s, v)) {
                                 out.push((s, v));
@@ -1324,5 +1532,147 @@ block3:
         let id2 = m2.decls.func_by_name("f").unwrap();
         let cx2 = PassCtx { decls: &m2.decls, level: OptLevel::O3, attrs: None };
         assert!(!run(m2.bodies[id2.index()].as_mut().unwrap(), &cx2));
+    }
+
+    #[test]
+    fn bounded_write_and_read_weights_u16_8_with_v128_zero_init_unrolls_and_sroas() {
+        // Models `move_ants`: `let mut weights = [0u16; 8]` (v128 zero-init),
+        // bounded write loop `for j in 0..valid_count` (body > 24 insts with
+        // bounds check + slice lookup + stack-array store), followed by bounded
+        // read loop with early break. Both loops unroll and `weights` completely
+        // SROAs into SSA registers with zero stack loads/stores.
+        let src = r#"
+decl @panic_bounds(i64, i64) import noreturn cold
+func @f(i64, i64, i64, i64) -> i64 export {
+  ss0 = slot 16 align 16
+block0(slice_ptr: i64, slice_len: i64, raw_n: i64, pick: i64):
+  arr = stack_addr ss0
+  vz = vconst.v128 0, 0
+  store vz, arr
+  k8 = iconst.i64 8
+  n = umin raw_n, k8
+  z = iconst.i64 0
+  jump block1(z)
+block1(j: i64):
+  c = icmp ult j, n
+  brif c, block2, block4(z, z)
+block2:
+  k1 = iconst.i64 1
+  k3 = iconst.i64 3
+  k7 = iconst.i64 7
+  k15 = iconst.i64 15
+  idx0 = ishl j, k1
+  idx1 = iadd idx0, k1
+  idx2 = bxor idx1, k3
+  idx3 = band idx2, k7
+  idx4 = iadd idx3, k1
+  idx5 = band idx4, k7
+  in_b = icmp ult idx5, slice_len
+  brif in_b, block3, block8
+block3:
+  soff = ishl idx5, k1
+  saddr = iadd slice_ptr, soff
+  raw = load.i16 notrap saddr
+  w0 = uext.i64 raw
+  w1 = iadd w0, k1
+  w2 = bxor w1, k15
+  w3 = iadd w2, j
+  w16 = trunc.i16 w3
+  woff = ishl j, k1
+  waddr = iadd arr, woff
+  store w16, waddr
+  nj = iadd j, k1
+  jump block1(nj)
+block8: cold
+  call @panic_bounds(idx5, slice_len)
+  trap
+block4(r: i64, acc: i64):
+  cr = icmp ult r, n
+  brif cr, block5, block7(acc)
+block5:
+  sh = iconst.i64 1
+  roff = ishl r, sh
+  raddr = iadd arr, roff
+  wv = load.i16 raddr
+  we = uext.i64 wv
+  nacc = iadd acc, we
+  hit = icmp ugt nacc, pick
+  brif hit, block7(nacc), block6
+block6:
+  nr = iadd r, sh
+  jump block4(nr, nacc)
+block7(res: i64):
+  return res
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+        crate::run_passes(&["unroll", "cfg_simplify", "sroa", "instcombine", "cse", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f_opt = m.body(id).unwrap();
+        let text = forge_ir::print::function_to_string(f_opt, Some(&m.decls));
+        assert!(!may_have_loops(f_opt), "both bounded loops should fully unroll:\n{text}");
+        assert!(!text.contains("stack_addr") && !text.contains("store "), "weights [u16; 8] must completely SROA:\n{text}");
+    }
+
+    #[test]
+    fn bounded_pointer_iterator_loop_unrolls_and_sroas() {
+        // `for p in base..base + (n << 1)` where `n = umin(raw_n, 8)`.
+        let src = r#"
+func @f(i64, i16) -> i64 export {
+  ss0 = slot 16 align 2
+block0(raw_n: i64, base_v: i16):
+  arr = stack_addr ss0
+  k0 = iconst.i64 0
+  store k0, arr+0
+  store k0, arr+8
+  k8 = iconst.i64 8
+  n = umin raw_n, k8
+  sh = iconst.i64 1
+  bytes = ishl n, sh
+  end = iadd arr, bytes
+  jump block1(arr, base_v)
+block1(p: i64, v: i16):
+  c = icmp ne p, end
+  brif c, block2, block3(arr, k0)
+block2:
+  store v, p
+  k1_16 = iconst.i16 1
+  nv = iadd v, k1_16
+  k2 = iconst.i64 2
+  np = iadd p, k2
+  jump block1(np, nv)
+block3(q: i64, acc: i64):
+  c2 = icmp ne q, end
+  brif c2, block4, block5(acc)
+block4:
+  x = load.i16 q
+  xe = uext.i64 x
+  nacc = iadd acc, xe
+  k2b = iconst.i64 2
+  nq = iadd q, k2b
+  jump block3(nq, nacc)
+block5(res: i64):
+  return res
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+        crate::run_passes(&["unroll", "cfg_simplify", "sroa", "instcombine", "cse", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f_opt = m.body(id).unwrap();
+        let text = forge_ir::print::function_to_string(f_opt, Some(&m.decls));
+        assert!(!may_have_loops(f_opt), "bounded ptr loops should fully unroll:\n{text}");
+        assert!(!text.contains("load.i16") && !text.contains("store "), "stack array should SROA:\n{text}");
+        for raw_n in [0u64, 1, 2, 3, 5, 8, 9, 100] {
+            let args = [Val::u64(raw_n), Val::new(Type::I16, 7)];
+            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
     }
 }

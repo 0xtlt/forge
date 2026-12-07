@@ -435,8 +435,10 @@ fn classify_pgo_site(f: &Function, b: Block, info: &ModInfo) -> PgoSite {
     if f.pgo_entry_count.is_none() || f.pgo_block_counts.is_empty() {
         return PgoSite::Unknown;
     }
-    let c = f.pgo_block_counts.get(b.index()).copied().unwrap_or(0);
-    if c == 0 {
+    let c = f.pgo_block_counts.get(b.index()).copied().unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
+    if c == crate::pgo::PGO_COUNT_UNKNOWN {
+        PgoSite::Unknown
+    } else if c == 0 {
         PgoSite::Cold
     } else if c >= info.pgo_very_hot_cutoff {
         PgoSite::VeryHot
@@ -2016,7 +2018,12 @@ fn inline_calls_of<'a>(
         if skip_cold
             && (is_cold_block(f, b, decls)
                 || f.pgo_entry_count == Some(0)
-                || (crate::pgo::has_hot_pgo(f) && f.pgo_block_counts.get(b.index()).copied().unwrap_or(0) == 0))
+                || (crate::pgo::has_hot_pgo(f)
+                    && f.pgo_block_counts
+                        .get(b.index())
+                        .copied()
+                        .unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN)
+                        == 0))
         {
             continue;
         }
@@ -2539,6 +2546,7 @@ fn should_inline(
     pruned_only: bool,
     dropped: bool,
     pgo_site: PgoSite,
+    resolved_callback: bool,
 ) -> Option<(usize, bool)> {
     let d = decls.func(callee);
     if d.inline == InlineHint::Always && !pruned_only {
@@ -2641,6 +2649,14 @@ fn should_inline(
                 threshold = threshold.max(boosted.min(cap));
             }
             _ => {}
+        }
+        // Inlining a higher-order walker whose callback/vtable parameter is a
+        // known `SymbolAddr` devirtualizes its `call_indirect` into a direct
+        // (and often inlineable) closure call and unlocks SROA/CSE.
+        if resolved_callback {
+            let cap = if loop_depth > 0 { 400 } else { 320 };
+            let boosted = (threshold + (threshold / 2).max(60)).min(cap);
+            threshold = threshold.max(boosted);
         }
     }
     if dropped && info.size == 0 {
@@ -3062,8 +3078,11 @@ struct Specializes {
     /// them (none if its address goes anywhere else): they disappear with a
     /// stack slot of the caller's.
     access: SmallVec<[u32; 4]>,
-    /// A param is called, or a function is loaded through it.
-    callback: bool,
+    /// Bitmask of entry params (`k < 64`) that are called directly or have a
+    /// function pointer loaded through them (e.g. a `&dyn FnMut` vtable).
+    callback_params: u64,
+    /// Fallback when a callback param has index `>= 64`.
+    callback_any: bool,
 }
 
 fn specializes(f: &Function) -> Specializes {
@@ -3079,13 +3098,15 @@ fn specializes(f: &Function) -> Specializes {
                 _ => v = match *f.value_inst_data(v)? {
                     InstData::Unary { op: UnaryOp::NonNull, arg, .. } => arg,
                     InstData::Binary { op: BinaryOp::Iadd, args: [a, k] } if f.iconst_value(k).is_some() => a,
+                    InstData::Binary { op: BinaryOp::Iadd, args: [k, a] } if f.iconst_value(k).is_some() => a,
                     _ => return None,
                 },
             }
         }
         None
     };
-    let mut callback = false;
+    let mut callback_params = 0u64;
+    let mut callback_any = false;
     for (_, i) in f.layout_insts() {
         let mut credit = |v: Value, n: u32| {
             if let Some(k) = base(v) {
@@ -3108,7 +3129,13 @@ fn specializes(f: &Function) -> Specializes {
                 if let Some(&InstData::Load { addr, .. }) = f.value_inst_data(c) {
                     c = addr;
                 }
-                callback |= base(c).is_some();
+                if let Some(k) = base(c) {
+                    if k < 64 {
+                        callback_params |= 1u64 << k;
+                    } else {
+                        callback_any = true;
+                    }
+                }
                 None
             }
             _ => None,
@@ -3123,7 +3150,19 @@ fn specializes(f: &Function) -> Specializes {
             }
         });
     }
-    Specializes { access: access.iter().map(|c| c.unwrap_or(0)).collect(), callback }
+    Specializes { access: access.iter().map(|c| c.unwrap_or(0)).collect(), callback_params, callback_any }
+}
+
+/// True when the caller passes a known `SymbolAddr` (function pointer or
+/// vtable) to a parameter the callee uses for an indirect call.
+fn resolves_callback(f: &Function, args: &[Value], sp: &Specializes) -> bool {
+    if sp.callback_params == 0 && !sp.callback_any {
+        return false;
+    }
+    args.iter().enumerate().any(|(k, &a)| {
+        let matches_param = (k < 64 && (sp.callback_params & (1u64 << k)) != 0) || sp.callback_any;
+        matches_param && matches!(f.value_inst_data(f.resolve(a)), Some(InstData::SymbolAddr { .. }))
+    })
 }
 
 /// What of a copy of `callee` with `args` is left once the caller has
@@ -3134,7 +3173,7 @@ fn surviving_cost(f: &Function, args: &[Value], callee: &Done, consts: &[(usize,
     let arg = |a: Value| f.value_inst_data(f.resolve(a));
     let sp = &callee.specializes;
     if callee.body.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }))
-        || (sp.callback && args.iter().any(|&a| matches!(arg(a), Some(InstData::SymbolAddr { .. }))))
+        || resolves_callback(f, args, sp)
     {
         return 0;
     }
@@ -3488,7 +3527,11 @@ fn inline_into(
             .layout
             .iter()
             .enumerate()
-            .map(|(idx, &b)| (f.pgo_block_counts.get(b.index()).copied().unwrap_or(0), idx, b))
+            .map(|(idx, &b)| {
+                let c = f.pgo_block_counts.get(b.index()).copied().unwrap_or(0);
+                let sort_c = if c == crate::pgo::PGO_COUNT_UNKNOWN { 0 } else { c };
+                (sort_c, idx, b)
+            })
             .collect();
         ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
         ordered.into_iter().map(|(_, _, b)| b).collect()
@@ -3686,7 +3729,8 @@ fn inline_into(
                             && !info.addr_taken.contains(callee.index())
                             && !candidate.has_loop)
                         && (candidate.has_loop || candidate.cost > SIZE_THRESHOLD));
-                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, candidate, level, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false, pgo_site) };
+                let resolved_callback = resolves_callback(f, f.list(args), &candidate.specializes);
+                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, candidate, level, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false, pgo_site, resolved_callback) };
                 // The partial plan in `choice` is the callee's `cold_tail`.
                 let mut cold_tail = false;
                 if choice.is_none() && pgo_site != PgoSite::Cold && !only && !ponly && lvl_depth == 0 && nonhot_few && !cold && !pad
@@ -3755,7 +3799,9 @@ fn inline_into(
                     let dn = done[callee.index()].get().unwrap();
                     let (cost, _) = choice.unwrap();
                     let huge_caller = size >= LOOP_COND_HUGE_CALLER || caller_slot_bytes >= LOOP_COND_HUGE_SLOTS;
-                    let loop_limit = if lrtier >= 2 || (lrtier >= 1 && huge_caller) {
+                    let loop_limit = if resolved_callback && info.size == 0 && dn.slot_bytes < RARE_LOOP_SLOT_LIMIT {
+                        Some(220 + 4 * nconst)
+                    } else if lrtier >= 2 || (lrtier >= 1 && huge_caller) {
                         let base_limit = if dn.has_loop {
                             RARE_LOOP_NONLEAF_THRESHOLD
                         } else if !dn.is_leaf() {
@@ -3931,7 +3977,7 @@ fn inline_into(
                 {
                     let d = decls.func(callee);
                     let dn = done[callee.index()].get();
-                    let base = if level >= OptLevel::O3 && crate::options().inline_threshold.is_none() {
+                    let base = if level >= OptLevel::O3 && crate::options().inline_threshold.is_none() && !(resolved_callback && info.size == 0) {
                         if d.inline == InlineHint::Hint && dn.is_some_and(|dn| !dn.is_leaf()) {
                             MANY_SITES_O3_NONLEAF_HINT_THRESHOLD
                         } else {
@@ -3976,6 +4022,7 @@ fn inline_into(
                             && !fits(choice, RARE_SHARED_THRESHOLD)
                             && choice.is_some()
                             && !dn.is_leaf()
+                            && !(resolved_callback && info.size == 0 && dn.cost <= 220)
                             && !(d.drop_glue && ends_meet(dn, big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig))))
                         {
                             choice = None;
@@ -4166,7 +4213,7 @@ fn inline_into(
                     let di = dinfo.get_or_insert_with(|| drop_info(f, decls));
                     let hit = dropped_at_once(f, decls, di, b, pos, i);
                     if hit {
-                        let whole = should_inline(fid, callee, decls, info, candidate, level, orig_size, cold, lvl_depth, nconst, &consts, false, true, pgo_site).filter(|&(_, partial)| !partial);
+                        let whole = should_inline(fid, callee, decls, info, candidate, level, orig_size, cold, lvl_depth, nconst, &consts, false, true, pgo_site, resolved_callback).filter(|&(_, partial)| !partial);
                         dropped = whole.is_some();
                         if dropped {
                             choice = whole;
@@ -4466,9 +4513,13 @@ fn inline_call_ex(
     }
     // Propagate & scale caller/callee PGO block counts into `cont` and all cloned blocks.
     if !f.pgo_block_counts.is_empty() {
-        let site_cnt = f.pgo_block_counts.get(b.index()).copied().unwrap_or(0);
+        let site_cnt = f
+            .pgo_block_counts
+            .get(b.index())
+            .copied()
+            .unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
         if f.pgo_block_counts.len() < f.blocks.len() {
-            f.pgo_block_counts.resize(f.blocks.len(), 0);
+            f.pgo_block_counts.resize(f.blocks.len(), crate::pgo::PGO_COUNT_UNKNOWN);
         }
         f.pgo_block_counts[cont.index()] = site_cnt;
         let callee_has_pgo = !callee.pgo_block_counts.is_empty()
@@ -4479,11 +4530,19 @@ fn inline_call_ex(
                 continue;
             }
             let nb = bmap[cb.index()];
-            let scaled = if site_cnt == 0 {
+            let scaled = if site_cnt == crate::pgo::PGO_COUNT_UNKNOWN {
+                crate::pgo::PGO_COUNT_UNKNOWN
+            } else if site_cnt == 0 {
                 0
             } else if callee_has_pgo {
-                let cbc = callee.pgo_block_counts.get(cb.index()).copied().unwrap_or(0);
-                if cbc == 0 {
+                let cbc = callee
+                    .pgo_block_counts
+                    .get(cb.index())
+                    .copied()
+                    .unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
+                if cbc == crate::pgo::PGO_COUNT_UNKNOWN {
+                    crate::pgo::PGO_COUNT_UNKNOWN
+                } else if cbc == 0 {
                     0
                 } else {
                     ((u128::from(cbc) * u128::from(site_cnt)) / u128::from(ce))
@@ -4500,9 +4559,17 @@ fn inline_call_ex(
             let sb = bmap[p.slow.index()];
             let slow_cnt = if site_cnt == 0 || f.blocks[sb.index()].cold {
                 0
+            } else if site_cnt == crate::pgo::PGO_COUNT_UNKNOWN {
+                crate::pgo::PGO_COUNT_UNKNOWN
             } else if callee_has_pgo {
-                let cbc = callee.pgo_block_counts.get(p.slow.index()).copied().unwrap_or(0);
-                if cbc == 0 {
+                let cbc = callee
+                    .pgo_block_counts
+                    .get(p.slow.index())
+                    .copied()
+                    .unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
+                if cbc == crate::pgo::PGO_COUNT_UNKNOWN {
+                    crate::pgo::PGO_COUNT_UNKNOWN
+                } else if cbc == 0 {
                     0
                 } else {
                     ((u128::from(cbc) * u128::from(site_cnt)) / u128::from(ce))
@@ -7916,5 +7983,58 @@ block3:
         verify_module(&opt).unwrap();
         assert!(!calls(&opt, "h1", "f"), "64-bit O3 must not inherit ptr32 transitive cold_return:\n{opt}");
         assert!(!calls(&opt, "h2", "f"), "64-bit O3 must not inherit ptr32 transitive cold_return:\n{opt}");
+    }
+
+    #[test]
+    fn closure_walker_callback_bonus_inlines_known_symbol_and_skips_dynamic() {
+        // Models `Function::map_args::lst`: a shared loop walker (~130 insts,
+        // above O3_THRESHOLD=110) that calls an indirect callback param.
+        // Calling it with a known `SymbolAddr` gets the callback devirtualization
+        // bonus and inlines; calling it with an unknown dynamic pointer does not.
+        let body = chain("v", "a", "b", 65);
+        let mut callers = String::new();
+        for k in 0..10 {
+            callers.push_str(&format!(
+                "func @c{k}(i64, i64, i64) -> i64 export {{\n\
+                 block0(a: i64, b: i64, dyn_cb: i64):\n\
+                   r = call @walk(a, b, dyn_cb)\n\
+                   return r\n\
+                 }}\n"
+            ));
+        }
+        let src = format!(
+            "func @cb(i64) -> i64 local {{\n\
+             block0(x: i64):\n\
+               k1 = iconst.i64 1\n\
+               r = iadd x, k1\n\
+               return r\n\
+             }}\n\
+             func @walk(i64, i64, i64) -> i64 local {{\n\
+               sig0 = (i64) -> i64\n\
+             block0(a: i64, b: i64, fn_ptr: i64):\n\
+             {body}  r = call_indirect sig0, fn_ptr(v65)\n\
+               return r\n\
+             }}\n\
+             {callers}\
+             func @known_caller(i64, i64) -> i64 export {{\n\
+             block0(a: i64, b: i64):\n\
+               fp = symbol_addr @cb\n\
+               r = call @walk(a, b, fp)\n\
+               return r\n\
+             }}\n"
+        );
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        optimize_module_staged(&mut opt, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+        verify_module(&opt).unwrap();
+        assert!(
+            !calls(&opt, "known_caller", "walk"),
+            "walker called with known SymbolAddr callback must inline & devirtualize:\n{opt}"
+        );
+        assert!(
+            calls(&opt, "c0", "walk"),
+            "walker called with dynamic pointer (>110 insts, >O3_FEW_SITES) must stay out of line:\n{opt}"
+        );
     }
 }

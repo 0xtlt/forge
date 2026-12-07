@@ -722,20 +722,30 @@ pub fn merge_range_checks(f: &mut Function) -> bool {
     changed
 }
 
-/// True if `n` is known non-negative (`n >=s 0`) on entry to block `at`, either
-/// statically (`is_nonnegative`) or from a dominating branch edge.
-fn nonneg_at(f: &Function, cfg: &forge_ir::analysis::Cfg, dt: &forge_ir::analysis::DomTree, at: Block, n: Value) -> bool {
+/// True if `n` is known to satisfy `0 <=u n <=u signed_max_bits(bound_ty)` on
+/// entry to block `at`, either statically (`umax_of`) or from a dominating
+/// branch edge.
+fn nonneg_at(
+    f: &Function,
+    cfg: &forge_ir::analysis::Cfg,
+    dt: &forge_ir::analysis::DomTree,
+    at: Block,
+    n: Value,
+    bound_ty: Type,
+) -> bool {
     let n = f.resolve(n);
-    if crate::instcombine::is_nonnegative(f, n) {
-        return true;
-    }
     let ty = f.value_type(n);
     if !ty.is_int() {
         return false;
     }
+    let lim = fold::signed_max_bits(bound_ty);
+    if crate::instcombine::umax_of(f, n, 0) <= lim {
+        return true;
+    }
+    let same_ty = ty == bound_ty;
     let neg1 = mask(ty, u128::MAX);
     let mut cur = at;
-    for _ in 0..16 {
+    for _ in 0..64 {
         let Some(p) = dt.idom(cur) else { break };
         if cfg.preds(cur) == [p]
             && let Some(t) = f.terminator(p)
@@ -750,12 +760,16 @@ fn nonneg_at(f: &Function, cfg: &forge_ir::analysis::Cfg, dt: &forge_ir::analysi
                     return false;
                 }
                 match c {
-                    IntCC::Sge => iconst_of(f, rhs).is_some_and(|(_, k)| sext(ty, k) >= 0)
+                    IntCC::Sge if same_ty => iconst_of(f, rhs).is_some_and(|(_, k)| sext(ty, k) >= 0)
                         || crate::instcombine::is_nonnegative(f, rhs),
-                    IntCC::Sgt => iconst_of(f, rhs).is_some_and(|(_, k)| k == neg1 || sext(ty, k) >= 0)
+                    IntCC::Sgt if same_ty => iconst_of(f, rhs).is_some_and(|(_, k)| k == neg1 || sext(ty, k) >= 0)
                         || crate::instcombine::is_nonnegative(f, rhs),
-                    IntCC::Eq => iconst_of(f, rhs).is_some_and(|(_, k)| sext(ty, k) >= 0)
-                        || crate::instcombine::is_nonnegative(f, rhs),
+                    IntCC::Eq => iconst_of(f, rhs).is_some_and(|(_, k)| k <= lim)
+                        || crate::instcombine::umax_of(f, rhs, 0) <= lim,
+                    IntCC::Ule => iconst_of(f, rhs).is_some_and(|(_, k)| k <= lim)
+                        || crate::instcombine::umax_of(f, rhs, 0) <= lim,
+                    IntCC::Ult => iconst_of(f, rhs).is_some_and(|(_, k)| k <= lim.saturating_add(1))
+                        || crate::instcombine::umax_of(f, rhs, 0) <= lim.saturating_add(1),
                     _ => false,
                 }
             };
@@ -808,14 +822,16 @@ fn merge_range_checks_once(f: &mut Function) -> bool {
             let Some(&tb) = ins.last() else { continue };
             let InstData::Brif { cond: cb, then_dest: bt, else_dest: be } = *f.inst(tb) else { continue };
             let Some(&InstData::Icmp { cc: raw_ccb, args: raw_args_b }) = f.value_inst_data(f.resolve(cb)) else { continue };
-            if f.value_type(raw_args_b[0]) != ty_a {
+            let ty_b = f.value_type(raw_args_b[0]);
+            if !ty_b.is_int() || ty_b.bits() > 64 {
                 continue;
             }
             let const_b = test(f, cb);
-            let same_const_var = match (const_a, const_b) {
-                (Some((xa, _, _)), Some((xb, _, _))) => xa == xb,
-                _ => false,
-            };
+            let same_const_var = ty_b == ty_a
+                && match (const_a, const_b) {
+                    (Some((xa, _, _)), Some((xb, _, _))) => xa == xb,
+                    _ => false,
+                };
             // Quick syntactic filter before computing CFG/DomTree.
             if !same_const_var {
                 let cca_eff = if b_on_true { raw_cca } else { raw_cca.inverse() };
@@ -826,8 +842,29 @@ fn merge_range_checks_once(f: &mut Function) -> bool {
                 if !has_dyn_pair {
                     continue;
                 }
-            }
-            if !ins.iter().all(|&i| i == tb || matches!(f.inst(i), InstData::Iconst { .. } | InstData::Icmp { .. })) {
+                // For dynamic non-negative range checks, allow a few pure cheap
+                // helper ops in `b` (e.g. `sext`/`uext` casting `nr: i32` to `usize`,
+                // or cheap address/offset arithmetic) that hoist cleanly into `a`.
+                let mut pure_ops = 0usize;
+                let ok_body = ins.iter().all(|&i| {
+                    i == tb
+                        || match *f.inst(i) {
+                            InstData::Iconst { .. } | InstData::Icmp { .. } => true,
+                            InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext | UnaryOp::Trunc | UnaryOp::NonNull, .. }
+                            | InstData::Binary {
+                                op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr,
+                                ..
+                            } => {
+                                pure_ops += 1;
+                                pure_ops <= 4
+                            }
+                            _ => false,
+                        }
+                });
+                if !ok_body {
+                    continue;
+                }
+            } else if !ins.iter().all(|&i| i == tb || matches!(f.inst(i), InstData::Iconst { .. } | InstData::Icmp { .. })) {
                 continue;
             }
             let ana_ref = ana.get_or_insert_with(|| crate::util::analyses_dom(f));
@@ -837,32 +874,64 @@ fn merge_range_checks_once(f: &mut Function) -> bool {
             let local: SmallVec<[Value; 4]> = ins.iter().flat_map(|&i| f.inst_results(i)).collect();
             for (ok, fail_b, ok_on_true) in [(bt, be, true), (be, bt, false)] {
                 let same_fail = fail_b.block == fail_a.block && f.list(fail_b.args) == f.list(fail_a.args);
-                if !same_fail || f.list(ok.args).iter().any(|v| local.contains(&f.resolve(*v))) {
+                if !same_fail {
                     continue;
                 }
                 // Non-constant signed two-sided range check:
-                // `(x >=s 0) && (x <s N)` (or `<=s N`) with `N >=s 0` -> `x ult N` (or `ule`).
+                // `(x >=s 0) && (x <s/<=s/<u/<=u N)` (incl. widened `sext`/`uext`)
+                // with `N <= signed_max(bound_ty)` -> `x ult N` (or `ule`).
                 if !same_const_var {
                     let cca_eff = if b_on_true { raw_cca } else { raw_cca.inverse() };
                     let ccb_eff = if ok_on_true { raw_ccb } else { raw_ccb.inverse() };
-                    let Some((x, n, combined)) =
+                    let Some(m) =
                         crate::instcombine::match_nonneg_upper_check(f, cca_eff, raw_args_a, ccb_eff, raw_args_b, false)
                     else {
                         continue;
                     };
-                    if local.contains(&x) || local.contains(&n) {
+                    let cb_r = f.resolve(cb);
+                    let cb_inst = f.value_inst(cb_r).filter(|ci| ins.contains(ci));
+                    // Only `cb_inst` is dropped; every other instruction in `b`
+                    // (pure casts/consts/arithmetic) is hoisted verbatim to `a`,
+                    // preserving SSA dominance for all uses in `ok` and beyond.
+                    if let Some(ci) = cb_inst {
+                        if m.x == cb_r
+                            || m.n == cb_r
+                            || f.list(ok.args).iter().any(|v| f.resolve(*v) == cb_r)
+                            || f.list(fail_b.args).iter().any(|v| f.resolve(*v) == cb_r)
+                        {
+                            continue;
+                        }
+                        let mut used_in_b = false;
+                        for &i in ins {
+                            if i != tb && i != ci {
+                                f.for_each_arg(i, |v| used_in_b |= f.resolve(v) == cb_r);
+                            }
+                        }
+                        if used_in_b {
+                            continue;
+                        }
+                        let used = outside.get_or_insert_with(|| used_outside(f).set);
+                        if used.contains(cb_r.index()) {
+                            continue;
+                        }
+                    }
+                    if !nonneg_at(f, &ana_ref.cfg, ana_ref.dt(), a, m.n, m.bound_ty) {
                         continue;
                     }
-                    if !nonneg_at(f, &ana_ref.cfg, ana_ref.dt(), a, n) {
-                        continue;
-                    }
-                    let used = outside.get_or_insert_with(|| used_outside(f).set);
-                    if local.iter().any(|v| used.contains(v.index())) {
-                        continue;
-                    }
+                    let hoist: SmallVec<[Inst; 6]> = ins
+                        .iter()
+                        .copied()
+                        .filter(|&i| i != tb && Some(i) != cb_inst)
+                        .collect();
                     let pos = f.blocks[a.index()].insts.len() - 1;
-                    let (qi, qv) = make1(f, InstData::Icmp { cc: combined, args: [x, n] }, Type::I8);
-                    f.blocks[a.index()].insts.insert(pos, qi);
+                    let (qi, qv) = make1(f, InstData::Icmp { cc: m.combined, args: [m.x, m.n] }, Type::I8);
+                    for (k, hi) in hoist.iter().copied().enumerate() {
+                        f.blocks[a.index()].insts.insert(pos + k, hi);
+                    }
+                    f.blocks[a.index()].insts.insert(pos + hoist.len(), qi);
+                    if !hoist.is_empty() {
+                        f.blocks[b.index()].insts.retain(|i| !hoist.contains(i));
+                    }
                     let okv: SmallVec<[Value; 4]> = f.list(ok.args).iter().copied().collect();
                     let failv: SmallVec<[Value; 4]> = f.list(fail_a.args).iter().copied().collect();
                     let okc = f.block_call(ok.block, &okv);
@@ -872,6 +941,9 @@ fn merge_range_checks_once(f: &mut Function) -> bool {
                     dead.push(b);
                     changed = true;
                     break;
+                }
+                if f.list(ok.args).iter().any(|v| local.contains(&f.resolve(*v))) {
+                    continue;
                 }
                 let (Some((x, cca, ka)), Some((_, ccb, kb))) = (const_a, const_b) else { continue };
                 let ty = ty_a;
@@ -3686,5 +3758,42 @@ block3:
         let mut m3 = neg.clone();
         let id3 = m3.decls.func_by_name("f").unwrap();
         assert!(!merge_range_checks(m3.bodies[id3.index()].as_mut().unwrap()));
+
+        // Widened cast in second branch block (`nr >= 0` -> `nr64 = sext nr; nr64 <u width`)
+        // where `nr64` is ALSO used in the `ok` block: hoists `sext` into `block0` and
+        // collapses both branches into a single `ult`.
+        let pos_sext = parse_module(r#"
+func @f(i32, i32) -> i64 export {
+block0(nr: i32, w32: i32):
+  w64 = uext.i64 w32
+  z = iconst.i32 0
+  c1 = icmp sge nr, z
+  brif c1, block1, block3
+block1:
+  nr64 = sext.i64 nr
+  c2 = icmp ult nr64, w64
+  brif c2, block2, block3
+block2:
+  k1 = iconst.i64 1
+  r = iadd nr64, k1
+  return r
+block3:
+  k0 = iconst.i64 0
+  return k0
+}
+"#).unwrap();
+        let mut m4 = pos_sext.clone();
+        let id4 = m4.decls.func_by_name("f").unwrap();
+        assert!(merge_range_checks(m4.bodies[id4.index()].as_mut().unwrap()));
+        verify_module(&m4).unwrap();
+        let ir4 = forge_ir::print::function_to_string(m4.body(id4).unwrap(), Some(&m4.decls));
+        assert_eq!(ir4.matches("brif ").count(), 1, "{ir4}");
+        assert!(ir4.contains("icmp ult"), "{ir4}");
+        for nr in [i32::MIN, -1, 0, 1, 5, i32::MAX] {
+            for w in [0u32, 1, 5, i32::MAX as u32, u32::MAX] {
+                let args = [Val::new(Type::I32, nr as u32 as u128), Val::new(Type::I32, w as u128)];
+                check_refines(&run_outcome(&pos_sext, id4, &args, 100), &run_outcome(&m4, id4, &args, 100)).unwrap();
+            }
+        }
     }
 }

@@ -1844,6 +1844,11 @@ pub struct RegAllocator {
     uses: Vec<UsePos>,
     hint_preg: Vec<u8>,
     hint_vreg: Vec<u32>,
+    /// For the `Def` vreg of a non-commuting `INST_REUSE_HINT` instruction
+    /// (e.g. `BfmInsert` / `VecInsGpr`), the second input (`src`) vreg whose
+    /// register should be avoided when `Def` cannot reuse the first input
+    /// (`base`), preventing an extra scratch copy.
+    reuse_avoid: Vec<u32>,
     /// Union-find over vregs joined by a block argument / parameter pair or
     /// a vreg-to-vreg move: values that cost no move when they share a
     /// register. Per root: the register the first allocated member got, and
@@ -2328,6 +2333,8 @@ impl RegAllocator {
         self.hint_preg.resize(nv, NO_REG);
         self.hint_vreg.clear();
         self.hint_vreg.resize(nv, NONE);
+        self.reuse_avoid.clear();
+        self.reuse_avoid.resize(nv, NONE);
         self.copy_class.clear();
         self.copy_class.extend(0..nv as u32);
         self.copy_insts.clear();
@@ -2419,6 +2426,14 @@ impl RegAllocator {
                     self.copy_edges.push((dv.0, sv.0, b as u32));
                     if self.hint_vreg[dv.index()] == NONE {
                         self.hint_vreg[dv.index()] = sv.0;
+                    }
+                    if f.insts[i as usize].flags & INST_REUSE_COMMUTES == 0
+                        && let Some(o2) = ops.get(2)
+                        && o2.kind == OperandKind::Use
+                        && let Some(mv) = o2.reg.as_vreg()
+                        && mv != sv
+                    {
+                        self.reuse_avoid[dv.index()] = mv.0;
                     }
                     if f.insts[i as usize].flags & INST_REUSE_COMMUTES != 0
                         && let Some(o2) = ops.get(2)
@@ -3545,7 +3560,17 @@ impl RegAllocator {
         // The class register saves no copy by itself (no copy joins `cur`
         // to the member that has it), and in a register that closes a
         // cycle of moves it costs one.
-        let (avoid, hot_cycle) = self.cycle_regs(cur.vreg);
+        let (mut avoid, hot_cycle) = self.cycle_regs(cur.vreg);
+        let av = self.reuse_avoid.get(cur.vreg as usize).copied().unwrap_or(NONE);
+        if av != NONE {
+            let p = self.last_reg[av as usize];
+            if p != NO_REG {
+                let pr = PReg(p);
+                if self.hint_for(cur.vreg) != Some(pr) {
+                    avoid.insert(pr);
+                }
+            }
+        }
         if let Some(h) = self.class_hint(cur.vreg)
             && regs.contains(&h)
             && !avoid.contains(h)
@@ -3787,10 +3812,16 @@ impl RegAllocator {
     ///   non-header arm of a branching loop (avoid evicting)
     #[inline]
     fn hot_tier(&self, v: u32, w_cur: u32, cur_b: usize, cur_loop: u32) -> u8 {
-        if self.is_remat(v) {
-            return 0;
-        }
         let mw = self.vreg_max_weight[v as usize];
+        if self.is_remat(v) {
+            return if w_cur == 0 && mw >= 4 {
+                2
+            } else if mw > w_cur {
+                1
+            } else {
+                0
+            };
+        }
         if mw <= w_cur && self.is_cheap_remat_base(v) {
             return 0;
         }

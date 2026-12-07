@@ -484,11 +484,27 @@ impl State<'_> {
         if !ty.is_int() {
             return false;
         }
+        let smax = crate::fold::signed_max_bits(ty);
         if let Some((_, k)) = iconst_of(f, v) {
             return sext(ty, k) >= 0;
         }
-        self.tight_umax(f, v).is_some_and(|m| m <= crate::fold::signed_max_bits(ty))
-            || self.query_constant(f, IntCC::Sge, v, 0, cur) == Some(true)
+        self.tight_umax(f, v).is_some_and(|m| m <= smax)
+            || (self.has_facts()
+                && (self.query_constant(f, IntCC::Sge, v, 0, cur) == Some(true)
+                    || self.query_constant(f, IntCC::Ule, v, smax, cur) == Some(true)))
+    }
+    #[inline]
+    fn fits_signed_max(&self, f: &Function, v: Value, bound_ty: Type, cur: Block) -> bool {
+        let v = f.resolve(v);
+        if f.value_type(v) == bound_ty {
+            return self.is_nonnegative(f, v, cur);
+        }
+        let lim = crate::fold::signed_max_bits(bound_ty);
+        if let Some((_, k)) = iconst_of(f, v) {
+            return k <= lim;
+        }
+        self.tight_umax(f, v).is_some_and(|m| m <= lim)
+            || (self.has_facts() && self.query_constant(f, IntCC::Ule, v, lim, cur) == Some(true))
     }
     fn fact(&self, v: Value, cur: Block) -> Option<bool> {
         self.facts.get(&v).filter(|(_, b)| self.dominates(*b, cur)).map(|x| x.0)
@@ -2978,18 +2994,19 @@ fn process_block(
                     continue;
                 }
             }
-            // Signed two-sided range check `(x >=s 0) && (x <s n)` (or `||` dual)
-            // when dominating facts or `umax` prove `n >=s 0`: fold to a single
-            // unsigned comparison `x ult n` (or `ule`/`uge`/`ugt`).
-            if st.has_facts()
-                && let InstData::Binary { op: op @ (BinaryOp::Band | BinaryOp::Bor), args: [a, b_arg] } = d
+            // Signed two-sided range check `(x >=s 0) && (x <s/<=s/<u/<=u n)` (or `||` dual)
+            // when dominating facts or `umax` prove `n <= signed_max(bound_ty)`: fold to a
+            // single unsigned comparison `x ult n` (or `ule`/`uge`/`ugt`).
+            if let InstData::Binary { op: op @ (BinaryOp::Band | BinaryOp::Bor), args: [a, b_arg] } = d
                 && let (Some(&InstData::Icmp { cc: cc1, args: a1 }), Some(&InstData::Icmp { cc: cc2, args: a2 })) =
                     (f.value_inst_data(a), f.value_inst_data(b_arg))
-                && let Some((x, n, combined)) =
+                && let Some(m) =
                     crate::instcombine::match_nonneg_upper_check(f, cc1, a1, cc2, a2, op == BinaryOp::Bor)
-                && st.is_nonnegative(f, n, b)
+                && st.fits_signed_max(f, m.n, m.bound_ty, b)
             {
-                if let Some(t) = st.query_cmp(f, combined, x, n, b) {
+                if st.has_facts()
+                    && let Some(t) = st.query_cmp(f, m.combined, m.x, m.n, b)
+                {
                     ensure_out!(idx);
                     let (ci, cv) = make_const(f, Type::I8, t as u128).unwrap();
                     out.push(ci);
@@ -3000,7 +3017,7 @@ fn process_block(
                     changed = true;
                     continue;
                 }
-                d = InstData::Icmp { cc: combined, args: [x, n] };
+                d = InstData::Icmp { cc: m.combined, args: [m.x, m.n] };
                 *f.inst_mut(inst) = d;
                 changed = true;
             }
