@@ -113,6 +113,25 @@ fn small_const_multiply_strength_reduces_i64_and_i32_without_mul() {
                 .map(|&x| ([0xdead_beef_0000_0000 | (x as u64), 0, 0, 0], x.wrapping_mul(c as u32) as u64)),
         );
     }
+
+    // `imul.i32 x, 1` followed by `uext.i64` must zero-extend the upper 32 bits
+    // even when the incoming ABI argument has dirty upper bits.
+    let w_one = compile(
+        "func @f(i32) -> i64 export {
+block0(x: i32):
+  k = iconst.i32 1
+  r = imul x, k
+  z = uext.i64 r
+  return z
+}",
+    );
+    assert_eq!(count(&w_one, is_mul_or_madd), 0, "i32 * 1 should not emit mul: {w_one:08x?}");
+    run(
+        &w_one,
+        inputs_32
+            .iter()
+            .map(|&x| ([0xdead_beef_0000_0000 | (x as u64), 0, 0, 0], x as u64)),
+    );
 }
 
 #[test]

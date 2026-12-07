@@ -1078,7 +1078,7 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::Mov { rd, rm: zr() });
                 return true;
             }
-            if c == 1 {
+            if c == 1 && sz == Size::X {
                 self.consume(y);
                 let rn = self.reg(x);
                 self.emit(MInst::Mov { rd, rm: rn });
