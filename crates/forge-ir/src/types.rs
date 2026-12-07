@@ -1,7 +1,7 @@
 use std::fmt;
 
 /// Value types. Pointers are plain integers of the target pointer width
-/// (`I64` on every currently supported target).
+/// (`I32` on wasm32 and `I64` on the other currently supported targets).
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Type {
