@@ -92,7 +92,7 @@ impl Lower<'_> {
         self.c.has_calls |= d.stack;
         let info = self.add_info(CallInfo { uses, defs, clobbers, vararg_xmm: None, nounwind: true });
         let idx = self.c.asm.len() as u32;
-        self.c.asm.push(AsmBlob { code: d.code, relocs, r11_in, r11_out, xmm15_in, xmm15_out });
+        self.c.asm.push(AsmBlob { code: d.code, align: d.align, relocs, r11_in, r11_out, xmm15_in, xmm15_out });
         self.emit(MInst::Asm { idx, info });
         for (r, &(ty, p)) in f.inst_results(inst).zip(&d.rets) {
             if p == R11 || p == XMM15 || self.c.uses[r.index()] == 0 {

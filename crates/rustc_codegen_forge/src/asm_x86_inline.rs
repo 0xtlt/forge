@@ -27,6 +27,8 @@ pub(super) enum Outcome {
 #[derive(Debug, PartialEq)]
 struct Assembled {
     code: Vec<u8>,
+    /// Alignment of the text section: the assembler's padding assumes the code starts at a multiple of it.
+    align: u64,
     /// (offset of the 32-bit field, kind `c`/`p`/`g`, symbol, ELF addend).
     relocs: Vec<(u32, char, String, i64)>,
 }
@@ -120,7 +122,8 @@ fn extract(obj: &[u8]) -> Result<Assembled, &'static str> {
     if file.symbols().any(|s| s.section_index().is_some() && !matches!(s.kind(), SymbolKind::Section | SymbolKind::File)) {
         return Err("the template defines a symbol");
     }
-    let Some(text) = text else { return Ok(Assembled { code: Vec::new(), relocs: Vec::new() }) };
+    let Some(text) = text else { return Ok(Assembled { code: Vec::new(), align: 1, relocs: Vec::new() }) };
+    let align = text.align().max(1);
     let mut code = text.data().map_err(|_| "unreadable assembler output")?.to_vec();
     let mut relocs = Vec::new();
     for (offset, r) in text.relocations() {
@@ -156,7 +159,7 @@ fn extract(obj: &[u8]) -> Result<Assembled, &'static str> {
         let name = sym.name().map_err(|_| "unreadable assembler output")?.to_string();
         relocs.push((u32::try_from(offset).map_err(|_| "template too large")?, kind, name, addend));
     }
-    Ok(Assembled { code, relocs })
+    Ok(Assembled { code, align, relocs })
 }
 
 /// Lowercase statements of a template, comments removed.
@@ -206,6 +209,14 @@ fn statements(body: &str) -> Vec<String> {
 fn tokens(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'))).filter(|t| !t.is_empty())
 }
+
+/// `.align`, `.balign[wl]`, `.p2align[wl]`: padding that depends on where the code starts.
+fn aligns_code(body: &str) -> bool {
+    statements(body).iter().any(|s| tokens(s).any(|t| matches!(t, ".align" | ".balign" | ".balignw" | ".balignl" | ".p2align" | ".p2alignw" | ".p2alignl")))
+}
+
+/// The largest alignment an in-place template may ask of its function (`forge_x86_64::X86_ASM_MAX_ALIGN`).
+const MAX_ALIGN: u64 = 64;
 
 const FRAME_POINTER: [&str; 4] = ["rbp", "ebp", "bp", "bpl"];
 const STACK_POINTER: [&str; 4] = ["rsp", "esp", "sp", "spl"];
@@ -277,8 +288,8 @@ pub(super) fn codegen<'tcx>(
             return Outcome::OutOfLine("a wide vector operand");
         }
     }
-    if statements(body).iter().any(|s| tokens(s).any(|t| matches!(t, ".align" | ".p2align" | ".balign" | ".org"))) {
-        return Outcome::OutOfLine("the template aligns its code");
+    if statements(body).iter().any(|s| tokens(s).any(|t| t == ".org")) {
+        return Outcome::OutOfLine("the template sets its location counter");
     }
     let text = format!(".intel_syntax noprefix\n{}{body}\n", if att { ".att_syntax prefix\n" } else { "" });
     let triple = rustc_codegen_ssa::back::versioned_llvm_target(fx.tcx.sess);
@@ -297,6 +308,12 @@ pub(super) fn codegen<'tcx>(
         if !referenced.contains(&k) {
             referenced.push(k);
         }
+    }
+    // The assembler padded as if the code started at a multiple of the section's alignment: the
+    // backend starts it at such an offset of a function aligned at least as much.
+    let align = if aligns_code(body) { asm.align } else { 1 };
+    if align > MAX_ALIGN || !align.is_power_of_two() {
+        return Outcome::OutOfLine("the template aligns its code to more than 64 bytes");
     }
     let mut desc = format!("{PREFIX}{}", hex(&asm.code));
     let (mut params, mut args, mut rets, mut outs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -355,6 +372,9 @@ pub(super) fn codegen<'tcx>(
     if !options.contains(InlineAsmOptions::NOSTACK) || names_register(body, &FRAME_POINTER) {
         desc.push_str("_t");
     }
+    if align > 1 {
+        let _ = write!(desc, "_a{align}");
+    }
     let results = fx.lib_call(&desc, &params, &rets, &args);
     for (v, place) in results.into_iter().zip(outs) {
         let v = from_carrier(fx, v, place.layout());
@@ -399,6 +419,36 @@ mod tests {
             assert!(!reads_frame(t), "{t}");
         }
         assert!(names_register("mov {}, rbp", &FRAME_POINTER) && !names_register("mov rax, rsp", &FRAME_POINTER));
+    }
+
+    #[test]
+    fn alignment_directives() {
+        for t in [".p2align 5", "nop\n.p2align 5, , 9", ".balign 16, 0xcc", ".align 8", "1: .balignw 4, 0x9066", ".p2alignl 3"] {
+            assert!(aligns_code(t), "{t}");
+        }
+        // A string that spells a directive only costs padding: the text section's alignment is right either way.
+        for t in ["nop // .p2align 4", "/* .balign 8 */ nop", "mov rax, 16", ".org 4", "call aligned"] {
+            assert!(!aligns_code(t), "{t}");
+        }
+    }
+
+    /// The section alignment covers every directive, `max_skip` included: the padding assumes it.
+    #[test]
+    fn aligned_templates_record_their_alignment() {
+        let triple = match () {
+            _ if cfg!(all(target_os = "linux", target_arch = "x86_64")) => "x86_64-unknown-linux-gnu",
+            _ if cfg!(target_vendor = "apple") => "x86_64-apple-macosx10.12.0",
+            _ => return,
+        };
+        let a = assemble(triple, ".intel_syntax noprefix\n.p2align 5\n2:\ndec rcx\njnz 2b\n").unwrap();
+        assert_eq!((a.align, a.code.len()), (32, 5));
+        let a = assemble(triple, ".intel_syntax noprefix\nnop\n.p2align 5, , 9\nnop\n").unwrap();
+        assert_eq!((a.align, &a.code[..]), (32, &[0x90, 0x90][..]));
+        let a = assemble(triple, ".intel_syntax noprefix\nnop\n.balign 16, 0xcc\nnop\n").unwrap();
+        assert_eq!(a.align, 16);
+        assert!(a.code.len() == 17 && a.code[1..16].iter().all(|&b| b == 0xcc));
+        let a = assemble(triple, ".intel_syntax noprefix\nnop\n.p2align 4, , 15\nnop\n").unwrap();
+        assert_eq!((a.align, a.code.len()), (16, 17));
     }
 
     #[test]

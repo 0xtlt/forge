@@ -117,6 +117,10 @@ pub struct EmitCtx {
     /// Calls, TLS sequences and explicit traps, in emission order. Branch
     /// relaxation remaps these offsets along with the protected calls.
     unwind_barriers: Vec<u32>,
+    /// Aligned inline `asm!` blocks: (offset of the `align - 1` NOP bytes
+    /// reserved before the code, alignment, code length). Relaxation and
+    /// loop alignment move these offsets like the others.
+    asm_pads: Vec<(u32, u32, u32)>,
     /// Branch relaxation scratch: `(start, end, target, fixup)` of every
     /// rel32 branch, which of them become short, the ends of those and
     /// the bytes removed up to each.
@@ -218,6 +222,7 @@ struct Emitter<'a> {
     pool: &'a mut Vec<Literal>,
     pool_fix: &'a mut Vec<(u32, u32)>,
     unwind_barriers: &'a mut Vec<u32>,
+    asm_pads: &'a mut Vec<(u32, u32, u32)>,
     frame: &'a Frame,
     slot_off: &'a [u32],
     /// Offsets of the labels bound so far (NONE otherwise).
@@ -357,6 +362,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     } else {
         compact_unwind(&frame)
     };
+    // Also at least the alignment of every `asm!` block (`place_aligned_asm`).
     let mut align = loop_align.max(16);
     if !ec.pool.is_empty() {
         append_literals(&mut ec.code, &mut ec.pool, 0xCC);
@@ -368,7 +374,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     } else if ec.code.len() < 16 && ec.value_tables.fixups.is_empty() && loop_align <= 16 {
         // Align tiny functions to the next power of two (4, 8, or 16) so they
         // never straddle a 16B/32B/64B fetch boundary.
-        align = (ec.code.len() as u32).next_power_of_two().clamp(4, 16);
+        align = (ec.code.len() as u32).next_power_of_two().clamp(4, 16).max(loop_align);
     }
     ec.value_tables.append(&mut ec.code);
     // Landing pads: the call-site table (the pool after the code is never
@@ -440,7 +446,8 @@ fn apply_allocations(lc: &mut LowerCtx, ra: &RaOutput) {
     debug_assert_eq!(operand, ra.allocs.len());
 }
 
-/// Emits the function, relaxes its branches, aligns loop headers and resolves them.
+/// Emits the function, relaxes its branches, aligns loop headers and aligned
+/// `asm!` blocks, and resolves them.
 fn emit_relaxed(
     lc: &LowerCtx,
     ec: &mut EmitCtx,
@@ -491,8 +498,9 @@ fn emit_relaxed(
     };
     fold_trivial_jumps(ec, &mut call_sites, min_off);
     let loop_align = align_loops(lc, ec, &mut call_sites, min_off);
+    let asm_align = place_aligned_asm(ec);
     resolve(ec)?;
-    Ok((num_insts, call_sites, loop_align))
+    Ok((num_insts, call_sites, loop_align.max(asm_align)))
 }
 
 /// (`FORGE_NO_RELAX`, `FORGE_RELAX_VERIFY`).
@@ -517,6 +525,7 @@ fn emit_once(
     ec.pool_fix.clear();
     ec.value_tables.clear();
     ec.unwind_barriers.clear();
+    ec.asm_pads.clear();
     ec.lines.clear();
     ec.label_off.clear();
     ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
@@ -540,6 +549,7 @@ fn emit_once(
         pool: &mut ec.pool,
         pool_fix: &mut ec.pool_fix,
         unwind_barriers: &mut ec.unwind_barriers,
+        asm_pads: &mut ec.asm_pads,
         frame,
         slot_off,
         bound: vec![NONE; lc.num_mblock_ids as usize],
@@ -805,6 +815,9 @@ fn fold_trivial_jumps(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]
     for at in &mut ec.unwind_barriers {
         map(at);
     }
+    for p in &mut ec.asm_pads {
+        map(&mut p.0);
+    }
     for c in call_sites.iter_mut() {
         map(&mut c.0);
     }
@@ -917,6 +930,9 @@ fn relax(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]) {
     }
     for at in &mut ec.unwind_barriers {
         map(at);
+    }
+    for p in &mut ec.asm_pads {
+        map(&mut p.0);
     }
     for c in call_sites.iter_mut() {
         map(&mut c.0);
@@ -1170,6 +1186,9 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
     for at in &mut ec.unwind_barriers {
         map(at);
     }
+    for p in &mut ec.asm_pads {
+        map(&mut p.0);
+    }
     for c in call_sites.iter_mut() {
         map(&mut c.0);
     }
@@ -1196,6 +1215,38 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         read_end = pos;
     }
     debug_assert_eq!(write_end, read_end);
+    max_align
+}
+
+/// Starts every aligned inline `asm!` block at a multiple of its alignment
+/// (the function is aligned at least as much): the assembler padded the
+/// block's own alignment directives for such a start. Emission reserved
+/// `align - 1` NOP bytes before each block; once no offset moves any more,
+/// as many as the alignment needs stay before the code and the rest follow
+/// it, so nothing outside the block moves, and only the block's relocations
+/// (all inside its code) move down with it. Returns the largest alignment.
+fn place_aligned_asm(ec: &mut EmitCtx) -> u32 {
+    let mut max_align = 0;
+    let mut nops = Vec::new();
+    for &(at, align, len) in &ec.asm_pads {
+        let reserved = align - 1;
+        let before = at.wrapping_neg() & reserved;
+        let after = reserved - before;
+        let (at, code_at, len) = (at as usize, (at + reserved) as usize, len as usize);
+        ec.code.copy_within(code_at..code_at + len, at + before as usize);
+        nops.clear();
+        write_nops(&mut nops, before as usize);
+        ec.code[at..at + before as usize].copy_from_slice(&nops);
+        nops.clear();
+        write_nops(&mut nops, after as usize);
+        ec.code[code_at + len - after as usize..code_at + len].copy_from_slice(&nops);
+        for r in ec.relocs.iter_mut() {
+            if (code_at..code_at + len).contains(&(r.offset as usize)) {
+                r.offset -= after;
+            }
+        }
+        max_align = max_align.max(align);
+    }
     max_align
 }
 
@@ -4028,6 +4079,12 @@ impl Emitter<'_> {
                     };
                     self.sse_m(op, hw(XMM15), m);
                 }
+                let blob = &self.asm[idx as usize];
+                if blob.align > 1 {
+                    // `place_aligned_asm` moves the code to its aligned offset in this room.
+                    self.asm_pads.push((self.pos(), blob.align, blob.code.len() as u32));
+                    write_nops(self.code, blob.align as usize - 1);
+                }
                 let start = self.code.len();
                 self.code.extend_from_slice(&self.asm[idx as usize].code);
                 for i in 0..self.asm[idx as usize].relocs.len() {
@@ -4712,6 +4769,7 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
         pool: &mut pool,
         pool_fix: &mut pool_fix,
         unwind_barriers: &mut Vec::new(),
+        asm_pads: &mut Vec::new(),
         frame: &frame,
         slot_off: &[],
         bound: vec![NONE; 4],

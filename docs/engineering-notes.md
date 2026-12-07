@@ -2418,6 +2418,7 @@ call to an import whose name carries it, `__forge_x86_asm_<hex>` followed by
 | `kg<n>` / `kx<n>` | the code overwrites GPR / XMM `n` |
 | `r<offset><kind><arg>a<addend>` | relocation of the 32-bit field at `offset` against the symbol of argument `arg`; kind `c` (call), `p` (RIP-relative) or `g` (GOT entry); addend in Forge's convention (`m` = negative) |
 | `t` | the code may use the stack (no `nostack`) or reads rbp: the function gets an aligned rbp frame |
+| `a<bytes>` | the code starts at a multiple of `bytes` (a power of two, 2 to 64) |
 
 `<t>` is the type: `q` (i64) for GPRs, `s`/`d`/`v` (f32/f64/v128) for XMM.
 `forge-x86_64` (`src/asm.rs`, `src/lower/asm.rs`) emits it like a call with
@@ -2429,9 +2430,21 @@ are staged through per-asm stack slots inside `MInst::Asm` emission so
 allocator edits never disturb them. `pause`, `nop` and the x86 fences are
 their exact instruction whenever an assembler is present.
 
+Templates with alignment directives (`.p2align`, `.balign`, `.align`, and
+their `w`/`l` forms) also go in place. The assembler pads them, fill bytes
+and `max_skip` included, as if the code started at a multiple of its text
+section's alignment, which covers every directive; the plugin passes that
+alignment as `a<bytes>` (more than 64 bytes stays out of line). The backend
+reserves `align - 1` NOP bytes before the code at emission, so branch
+relaxation, branch folding and loop alignment see a block of fixed size;
+once no offset moves any more (`place_aligned_asm`), the NOPs the alignment
+needs stay before the code and the rest follow it. Only the block's own
+relocations move, and the function is aligned at least as much as its
+blocks. Branches inside the code are relative to it and move with it.
+
 The assembled SysV wrapper of before stays the fallback for templates that
-cannot go in place: other sections or data (`.pushsection`), alignment
-directives, symbol definitions, references to symbols that are not
+cannot go in place: other sections or data (`.pushsection`), `.org`,
+alignment beyond 64 bytes, symbol definitions, references to symbols that are not
 operands, symbol operands outside ELF and COFF, wide vector operands
 (`ymm`/`zmm`/upper AVX-512), and `may_unwind`. A template that would then
 read rsp, rbp (any width) or a rip-relative address without a symbol

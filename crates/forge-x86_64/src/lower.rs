@@ -51,6 +51,8 @@ pub struct MBlock {
 /// Machine code, relocations, and optional scratch-register staging slots of an `MInst::Asm`.
 pub struct AsmBlob {
     pub code: Vec<u8>,
+    /// The code starts at a multiple of this (0 or 1: anywhere).
+    pub align: u32,
     pub relocs: Vec<forge_codegen::Reloc>,
     pub r11_in: Option<(u32, Type)>,
     pub r11_out: Option<(u32, Type)>,
