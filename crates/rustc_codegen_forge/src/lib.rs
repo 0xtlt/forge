@@ -100,14 +100,15 @@ impl ForgeCodegenBackend {
     }
 }
 
-/// Whether `target` uses the x86-64 Win64 ABI and COFF format (`x86_64-pc-windows-gnu`
-/// or `x86_64-pc-windows-msvc`).
-/// The imports `llvm.wasm.memory.size.i32` and `llvm.wasm.memory.grow.i32`
-/// become; the wasm backend (`forge_wasm::lower`) emits `memory.size` and
-/// `memory.grow` for their calls.
+/// Import name for `llvm.wasm.memory.size.i32`. The wasm backend
+/// (`forge_wasm::lower`) emits `memory.size` in place of calls to it.
 pub(crate) const WASM_MEMORY_SIZE: &str = "__forge_wasm_memory_size";
+/// Import name for `llvm.wasm.memory.grow.i32`. The wasm backend
+/// (`forge_wasm::lower`) emits `memory.grow` in place of calls to it.
 pub(crate) const WASM_MEMORY_GROW: &str = "__forge_wasm_memory_grow";
 
+/// Whether `target` uses the x86-64 Win64 ABI and COFF format (`x86_64-pc-windows-gnu`
+/// or `x86_64-pc-windows-msvc`).
 pub(crate) fn is_win64(target: &rustc_target::spec::Target) -> bool {
     target.arch == Arch::X86_64 && target.is_like_windows
 }
