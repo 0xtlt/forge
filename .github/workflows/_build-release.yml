@@ -39,10 +39,13 @@ jobs:
         include:
           - os: macos-15
             target: aarch64-apple-darwin
+            self_host: true
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            self_host: true
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            self_host: true
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,20 +56,55 @@ jobs:
         run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
       - name: Install stable toolchain (1.99.1)
         run: rustup toolchain install 1.99.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
-      - name: Build forge and the nightly backend
+
+      # Self-hosted Stage 2 native PGO pipeline (macOS ARM64, Linux x86-64, Linux ARM64)
+      - name: Build Stage 2 PGO forge and nightly backend
+        if: matrix.self_host
+        env:
+          TOOLCHAIN: ${{ env.FORGE_TOOLCHAIN }}
+          TARGET: ${{ matrix.target }}
+          BUILD_FORGE_BIN: "1"
+          OUT_DIR: target-release/release
+          FORGE_BUILD_TAG: ${{ inputs.tag }}
+          FORGE_BUILD_CHANNEL: ${{ inputs.channel }}
+          FORGE_BUILD_SHA: ${{ inputs.ref }}
+        run: scripts/release/build-stage2-pgo.sh
+      - name: Build Stage 2 PGO stable (1.100.1) backend
+        if: matrix.self_host
+        env:
+          TOOLCHAIN: "1.100.1"
+          TARGET: ${{ matrix.target }}
+          RUSTC_BOOTSTRAP: "1"
+          OUT_DIR: target-release-stable/release
+        run: scripts/release/build-stage2-pgo.sh
+      - name: Build Stage 2 PGO stable (1.99.1) backend
+        if: matrix.self_host
+        env:
+          TOOLCHAIN: "1.99.1"
+          TARGET: ${{ matrix.target }}
+          RUSTC_BOOTSTRAP: "1"
+          OUT_DIR: target-release-1.99.1/release
+        run: scripts/release/build-stage2-pgo.sh
+
+      # Fallback standard LLVM release build for any future non-self-hosted/cross target
+      - name: Build forge and the nightly backend (LLVM)
+        if: ${{ !matrix.self_host }}
         env:
           FORGE_BUILD_TAG: ${{ inputs.tag }}
           FORGE_BUILD_CHANNEL: ${{ inputs.channel }}
           FORGE_BUILD_SHA: ${{ inputs.ref }}
         run: cargo build --release --locked -p forge-tool -p rustc_codegen_forge --target-dir target-release
-      - name: Build the stable (1.100.1) backend
+      - name: Build the stable (1.100.1) backend (LLVM)
+        if: ${{ !matrix.self_host }}
         env:
           RUSTC_BOOTSTRAP: "1"
         run: cargo +1.100.1 build --release --locked -p rustc_codegen_forge --target-dir target-release-stable
-      - name: Build the stable (1.99.1) backend
+      - name: Build the stable (1.99.1) backend (LLVM)
+        if: ${{ !matrix.self_host }}
         env:
           RUSTC_BOOTSTRAP: "1"
         run: cargo +1.99.1 build --release --locked -p rustc_codegen_forge --target-dir target-release-1.99.1
+
       - name: Package
         env:
           TAG: ${{ inputs.tag }}
@@ -81,11 +119,58 @@ jobs:
         run: scripts/release/package.sh
       - name: Smoke test the packaged binary and bundled plugins
         run: |
-          mkdir smoke && tar -xzf dist/*.tar.gz -C smoke
+          set -eu
+          rm -rf smoke && mkdir smoke
+          tar -xzf dist/*.tar.gz -C smoke
+          # Verify no intermediate PGO profiles or stray temporary files leaked into the archive.
+          if find smoke -name '*.fprof' | grep -q .; then
+            echo "::error::Leaked .fprof file(s) found inside release archive"
+            find smoke -name '*.fprof'
+            exit 1
+          fi
+          case "${{ matrix.target }}" in
+            *-apple-darwin) ext=dylib ;;
+            *-linux-*) ext=so ;;
+            *) echo "::error::Unsupported target ${{ matrix.target }}"; exit 1 ;;
+          esac
           smoke/bin/forge --forge-version
-          test -f smoke/backend/librustc_codegen_forge.*
-          test -f smoke/backend/1.99.1/librustc_codegen_forge.*
-          test -f "smoke/backend/$FORGE_TOOLCHAIN"/librustc_codegen_forge.*
+          test -f "smoke/backend/librustc_codegen_forge.$ext"
+          test -f "smoke/backend/1.99.1/librustc_codegen_forge.$ext"
+          test -f "smoke/backend/$FORGE_TOOLCHAIN/librustc_codegen_forge.$ext"
+          # Exercise the packaged bin/forge and primary/nightly/1.99.1 plugins end-to-end.
+          FORGE_HOME=$(mktemp -d)
+          export FORGE_HOME
+          export FORGE_STORE="$FORGE_HOME/store"
+          trap 'rm -rf "$FORGE_HOME" smoke' EXIT
+          smoke/bin/forge setup \
+            --backend "smoke/backend/librustc_codegen_forge.$ext" \
+            --backend "smoke/backend/1.99.1/librustc_codegen_forge.$ext" \
+            --backend "smoke/backend/$FORGE_TOOLCHAIN/librustc_codegen_forge.$ext"
+          (cd "$FORGE_HOME" && PATH="$FORGE_HOME/bin:$PATH" "$FORGE_HOME/bin/forge" doctor)
+          smoke_rs="$FORGE_HOME/smoke.rs"
+          cat > "$smoke_rs" <<'RS'
+          fn main() {
+              std::panic::set_hook(Box::new(|_| {}));
+              let ok = std::panic::catch_unwind(|| panic!("ok")).is_err();
+              assert!(ok);
+              println!("release-tarball-smoke-ok");
+          }
+          RS
+          for pair in \
+            "1.100.1:smoke/backend/librustc_codegen_forge.$ext" \
+            "1.99.1:smoke/backend/1.99.1/librustc_codegen_forge.$ext" \
+            "$FORGE_TOOLCHAIN:smoke/backend/$FORGE_TOOLCHAIN/librustc_codegen_forge.$ext"
+          do
+            tc=${pair%%:*}
+            plugin=${pair#*:}
+            out_bin="$FORGE_HOME/smoke-$tc"
+            if [ "$tc" = "$FORGE_TOOLCHAIN" ]; then
+              rustc "+$tc" --edition=2021 -O -C panic=unwind -Zcodegen-backend="$plugin" "$smoke_rs" -o "$out_bin"
+            else
+              RUSTC_BOOTSTRAP=1 rustc "+$tc" --edition=2021 -O -C panic=unwind -Zcodegen-backend="$plugin" "$smoke_rs" -o "$out_bin"
+            fi
+            test "$("$out_bin")" = "release-tarball-smoke-ok"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: forge-${{ matrix.target }}

@@ -139,10 +139,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: sh -n install.sh
-        run: sh -n install.sh && sh -n scripts/release/package.sh
+        run: sh -n install.sh && sh -n scripts/release/package.sh && sh -n scripts/release/build-stage2-pgo.sh
       - name: shellcheck
-        run: shellcheck -s sh install.sh scripts/release/package.sh
+        run: shellcheck -s sh install.sh scripts/release/package.sh scripts/release/build-stage2-pgo.sh
       - name: YAML parses
         run: python3 -c 'import sys, yaml; [yaml.safe_load(open(p)) for p in sys.argv[1:]]' .github/workflows/*.yml .github/actions/*/action.yml
-      - name: bench.py unit tests
-        run: python3 -m unittest -v bench/test_bench.py
+      - name: bench.py and release script unit tests
+        run: python3 -m unittest -v bench/test_bench.py scripts/release/test_merge_fprof.py
