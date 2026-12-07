@@ -1064,6 +1064,14 @@ fn whole_program_keys_follow_the_export_contract() {
     assert_ne!(key(dylib_role(Some(&["f", "g"]))).unwrap(), dylib);
     // An empty contract is still a dylib's.
     assert_ne!(key(dylib_role(Some(&[]))).unwrap(), exe);
+    // Filtering a dylib contract with `FORGE_DYLIB_EXPORTS` changes the key
+    // (even when the matched symbol names happen to be identical).
+    let filter_a = crate::lto::DylibExportFilter::parse("f").unwrap().unwrap();
+    let filter_b = crate::lto::DylibExportFilter::parse("f*").unwrap().unwrap();
+    let filtered_a = key(role(Some(Exports::new(["f".to_string(), "g".to_string()]).filter_with(filter_a)), 0)).unwrap();
+    let filtered_b = key(role(Some(Exports::new(["f".to_string(), "g".to_string()]).filter_with(filter_b)), 0)).unwrap();
+    assert_ne!(filtered_a, dylib);
+    assert_ne!(filtered_a, filtered_b);
     // Opaque boundary pins change the executable's cache key too, and follow
     // set semantics regardless of order or duplicates.
     let opaque = key(role(Some(Exports::opaque_boundary(["f".to_string()])), 1)).unwrap();

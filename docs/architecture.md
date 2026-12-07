@@ -76,6 +76,7 @@ Forge has its own whole-program mode instead of LLVM's LTO. Each library writes 
 | `FORGE_LTO=0` / `1` | Off / on anywhere. Overrides the profile |
 | `FORGE_LTO_RAW=1` | Libraries write unoptimized modules, and the executable optimizes everything from scratch (more cross-crate inlining, about twice the work) |
 | `FORGE_DYLIB_LTO=1` | Same step for a Rust `dylib`. It keeps global what rustc exports and makes the rest local |
+| `FORGE_DYLIB_EXPORTS=<list>` | With `FORGE_DYLIB_LTO=1`, narrows a Rust `dylib`'s export contract and linker exports to comma-separated exact symbol names or trailing-`*` prefixes (e.g. `__rustc_codegen_backend,rust_metadata_*`), letting LTO internalize the rest |
 | `FORGE_LAZY_LIBS=0` | Libraries keep their native objects. By default under `forge`, a plain rlib on Darwin and x64 Windows stops after writing its module, and its object becomes a stub. A link that needs its code compiles the module on demand |
 
 A dependency without a module (the prebuilt std) is a boundary. With `FORGE_BUILD_STD=1`, std becomes part of the program as well. Each whole-program object is also stored (`lto/<key>/<key>.o`), so relinking an unchanged program skips the optimizer and code generator. Implementation: `crates/rustc_codegen_forge/src/lto.rs`.
