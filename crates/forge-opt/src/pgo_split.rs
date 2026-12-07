@@ -30,7 +30,8 @@ use smallvec::SmallVec;
 /// Minimum live instructions in a cold region to justify outlining.
 const MIN_REGION_INSTS: usize = 10;
 /// Maximum live-in arguments passed from the hot caller to `*.cold.<N>`.
-/// Capped at 6 so all arguments fit in caller-saved registers on both AArch64 and x86-64.
+/// Capped at 6 to bound stub-call overhead; targets with fewer argument
+/// registers pass the remainder on the stack.
 const MAX_OUTLINE_ARGS: usize = 6;
 /// Maximum live-in arguments for a rejoining SESE region (keeps hot regalloc pressure low).
 const MAX_REJOIN_ARGS: usize = 4;
