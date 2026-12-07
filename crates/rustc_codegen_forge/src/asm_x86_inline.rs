@@ -218,6 +218,18 @@ fn aligns_code(body: &str) -> bool {
 /// The largest alignment an in-place template may ask of its function (`forge_x86_64::X86_ASM_MAX_ALIGN`).
 const MAX_ALIGN: u64 = 64;
 
+/// Baseline `.text` alignment the system assembler assigns to an unaligned template.
+fn default_text_align(triple: &str) -> u64 {
+    assemble(triple, ".intel_syntax noprefix\nnop\n").map_or(1, |a| a.align)
+}
+
+/// Alignment required of the template's start offset (`1` when unaligned).
+/// Checks both explicit directives and the assembled section's alignment so
+/// directives hidden inside macros or `.bundle_align_mode` are never missed.
+fn required_align(triple: &str, body: &str, assembled_align: u64) -> u64 {
+    if aligns_code(body) || assembled_align > default_text_align(triple) { assembled_align } else { 1 }
+}
+
 const FRAME_POINTER: [&str; 4] = ["rbp", "ebp", "bp", "bpl"];
 const STACK_POINTER: [&str; 4] = ["rsp", "esp", "sp", "spl"];
 
@@ -311,7 +323,7 @@ pub(super) fn codegen<'tcx>(
     }
     // The assembler padded as if the code started at a multiple of the section's alignment: the
     // backend starts it at such an offset of a function aligned at least as much.
-    let align = if aligns_code(body) { asm.align } else { 1 };
+    let align = required_align(&triple, body, asm.align);
     if align > MAX_ALIGN || !align.is_power_of_two() {
         return Outcome::OutOfLine("the template aligns its code to more than 64 bytes");
     }
@@ -449,6 +461,14 @@ mod tests {
         assert!(a.code.len() == 17 && a.code[1..16].iter().all(|&b| b == 0xcc));
         let a = assemble(triple, ".intel_syntax noprefix\nnop\n.p2align 4, , 15\nnop\n").unwrap();
         assert_eq!((a.align, a.code.len()), (16, 17));
+        // Alignment hidden inside a macro is still detected via the section's alignment,
+        // while an unaligned template stays at alignment 1.
+        let plain = assemble(triple, ".intel_syntax noprefix\nadd rax, rcx\n").unwrap();
+        assert_eq!(required_align(triple, "add rax, rcx", plain.align), 1);
+        let macro_body = ".macro d x\n.p2\\x 5\n.endm\nnop\nd align\nnop";
+        assert!(!aligns_code(macro_body));
+        let m = assemble(triple, &format!(".intel_syntax noprefix\n{macro_body}\n")).unwrap();
+        assert_eq!(required_align(triple, macro_body, m.align), 32);
     }
 
     #[test]

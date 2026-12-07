@@ -35,8 +35,8 @@ pub struct AsmDesc {
     pub align: u32,
 }
 
-/// The largest code alignment a block may ask of its function; each such block costs up to
-/// `align - 1` bytes of padding.
+/// The largest code alignment a block may ask of its function; each such block costs
+/// `align - 1` bytes of NOP padding.
 pub const X86_ASM_MAX_ALIGN: u32 = 64;
 
 fn typed(t: u8) -> Option<Type> {
