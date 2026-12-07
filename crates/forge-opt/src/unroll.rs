@@ -106,9 +106,10 @@ pub fn limits(level: OptLevel) -> Limits {
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let lim = limits(cx.level);
     // Unrolling an outer loop gives its inner loops constant bounds (e.g.
-    // `for i in 0..5 { for j in i+1..5 {..} }`); fold constants and retry.
+    // `for i in 0..5 { for j in i+1..5 {..} }` or 3-level Hadamard nests);
+    // fold constants and retry.
     let mut changed = false;
-    for _ in 0..3 {
+    for _ in 0..4 {
         if !unroll(f, cx.decls, &lim) {
             break;
         }
@@ -136,6 +137,73 @@ struct Plan {
     /// Loop values used outside the loop, with the exit target that
     /// dominates those uses (see [`exit_values`]).
     carried: Vec<(Block, Value)>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum IvStep {
+    Add(u128),
+    Shl(u32),
+    Mul(u128),
+    Ushr(u32),
+    Sshr(u32),
+}
+
+/// Extracts a constant induction step advancing `iv` to `arg`.
+fn iv_const_step(f: &Function, iv: Value, ty: Type, arg: Value) -> Option<IvStep> {
+    let arg = f.resolve(arg);
+    let ValueDef::Result(inst, res_idx) = f.value_def(arg) else { return None };
+    match *f.inst(inst) {
+        InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }
+        | InstData::Overflow { op: OverflowOp::Uadd | OverflowOp::Sadd, args: [x, y] }
+            if res_idx == 0 =>
+        {
+            if strip_nonnull(f, x) == iv && strip_nonnull(f, y) == iv {
+                return Some(IvStep::Shl(1));
+            }
+            let k = if strip_nonnull(f, x) == iv {
+                y
+            } else if strip_nonnull(f, y) == iv {
+                x
+            } else {
+                return None;
+            };
+            Some(IvStep::Add(const_expr(f, k, 0)?))
+        }
+        InstData::Binary { op: BinaryOp::Isub, args: [x, y] }
+        | InstData::Overflow { op: OverflowOp::Usub | OverflowOp::Ssub, args: [x, y] }
+            if res_idx == 0 && strip_nonnull(f, x) == iv =>
+        {
+            let s = const_expr(f, y, 0)?;
+            Some(IvStep::Add(mask(ty, s.wrapping_neg())))
+        }
+        InstData::Binary { op: BinaryOp::Ishl, args: [x, y] } if res_idx == 0 && strip_nonnull(f, x) == iv => {
+            let s = const_expr(f, y, 0)?;
+            let amt = (s as u32) & (ty.bits() - 1);
+            (amt > 0).then_some(IvStep::Shl(amt))
+        }
+        InstData::Binary { op: BinaryOp::Imul, args: [x, y] } if res_idx == 0 => {
+            let k = if strip_nonnull(f, x) == iv {
+                y
+            } else if strip_nonnull(f, y) == iv {
+                x
+            } else {
+                return None;
+            };
+            let s = const_expr(f, k, 0)?;
+            (s > 1).then_some(IvStep::Mul(s))
+        }
+        InstData::Binary { op: BinaryOp::Ushr, args: [x, y] } if res_idx == 0 && strip_nonnull(f, x) == iv => {
+            let s = const_expr(f, y, 0)?;
+            let amt = (s as u32) & (ty.bits() - 1);
+            (amt > 0).then_some(IvStep::Ushr(amt))
+        }
+        InstData::Binary { op: BinaryOp::Sshr, args: [x, y] } if res_idx == 0 && strip_nonnull(f, x) == iv => {
+            let s = const_expr(f, y, 0)?;
+            let amt = (s as u32) & (ty.bits() - 1);
+            (amt > 0).then_some(IvStep::Sshr(amt))
+        }
+        _ => None,
+    }
 }
 
 /// Whether `v` derives from a local `StackSlot` address (through `stack_addr`,
@@ -598,8 +666,8 @@ fn analyze(
         let &[v] = &src[..] else { break };
         init_v = v;
     }
-    // Every back edge advances iv by the same constant.
-    let mut step: Option<u128> = None;
+    // Every back edge advances iv by the same constant step.
+    let mut step: Option<IvStep> = None;
     for &b in &l.blocks {
         let bt = f.terminator(b)?;
         for e in 0..num_edges(f, bt) {
@@ -608,16 +676,7 @@ fn analyze(
                 continue;
             }
             let arg = f.resolve(f.list(bc.args)[pidx]);
-            let &InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = f.value_inst_data(arg)? else { return None };
-            // `iv + k` or `k + iv`.
-            let k = if strip_nonnull(f, x) == iv {
-                y
-            } else if strip_nonnull(f, y) == iv {
-                x
-            } else {
-                return None;
-            };
-            let s = const_expr(f, k, 0)?;
+            let s = iv_const_step(f, iv, ty, arg)?;
             if step.is_some_and(|p| p != s) {
                 return None;
             }
@@ -644,20 +703,27 @@ fn analyze(
             if trips > max_trips || (trips as usize + 1) * size > budget {
                 return None;
             }
-            x = mask(ty, x.wrapping_add(step));
+            x = match step {
+                IvStep::Add(s) => mask(ty, x.wrapping_add(s)),
+                IvStep::Shl(amt) => mask(ty, x.wrapping_shl(amt)),
+                IvStep::Mul(s) => mask(ty, x.wrapping_mul(s)),
+                IvStep::Ushr(amt) => mask(ty, x) >> amt,
+                IvStep::Sshr(amt) => mask(ty, (sext(ty, x) >> amt) as u128),
+            };
         }
-    } else if let (None, Some(init), Some(n)) = (const_n, const_expr(f, init_v, 0), nval)
+    } else if let (None, Some(init), Some(n), IvStep::Add(step)) = (const_n, const_expr(f, init_v, 0), nval, step)
         && let Some(k) = bounded_guarded_trips(f, decls, cfg, dt, li, l, &in_loop, init_args, iv, init, step, n, cc, iv_left, exit_edge, size, lim, umax_cache)
     {
         trips = k;
         guarded = k > 0;
-    } else if let (None, None, Some(n)) = (const_n, const_expr(f, init_v, 0), nval)
+    } else if let (None, None, Some(n), IvStep::Add(step)) = (const_n, const_expr(f, init_v, 0), nval, step)
         && let Some(k) = bounded_guarded_ptr_trips(f, decls, cfg, dt, li, l, &in_loop, init_args, iv, init_v, step, n, cc, iv_left, exit_edge, size, lim, umax_cache)
     {
         trips = k;
         guarded = k > 0;
     } else {
-        // Symbolic bounds: same base, constant offsets, equality exit.
+        // Symbolic bounds: same base, constant additive offset, equality exit.
+        let IvStep::Add(step) = step else { return None };
         let n = nval?;
         if !matches!(cc, IntCC::Eq | IntCC::Ne) || ty != f.ptr_ty() {
             return None;
@@ -805,12 +871,21 @@ fn refusal(f: &Function, decls: &ModuleDecls, cfg: &Cfg, li: &LoopInfo, l: &Loop
     if !calls && !nested {
         return None;
     }
-    let fc = FoldCx::new(f, l.header, &l.blocks, in_loop, iv);
+    let mut fc = FoldCx::new(f, l.header, &l.blocks, in_loop, iv);
     if calls && hot_call(f, decls, &l.blocks, &fc) {
         return Some("calls");
     }
-    if nested && !li.loops.iter().filter(inner).all(|o| inner_loop_folds(f, cfg, o, &fc)) {
-        return Some("nest");
+    if nested {
+        let mut inners: SmallVec<[&Loop; 4]> = li.loops.iter().filter(inner).collect();
+        // Check enclosing inner loops before their children so a folding
+        // middle loop exposes its induction variables to a grandchild loop.
+        inners.sort_by_key(|o| std::cmp::Reverse(o.blocks.len()));
+        for o in inners {
+            if !inner_loop_folds(f, cfg, o, &fc) {
+                return Some("nest");
+            }
+            fc.add_folding_inner(f, cfg, o);
+        }
     }
     None
 }
@@ -885,19 +960,49 @@ impl<'a> FoldCx<'a> {
         match *f.inst(i) {
             InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::StackAddr { .. } | InstData::SymbolAddr { .. } => Fold::Fixed,
             InstData::Unary { arg, .. } => c(arg),
-            InstData::Binary { args: [a, b], .. } | InstData::Icmp { args: [a, b], .. } => c(a).max(c(b)),
+            InstData::Binary { args: [a, b], .. } | InstData::Overflow { args: [a, b], .. } | InstData::Icmp { args: [a, b], .. } => c(a).max(c(b)),
             InstData::Select { cond, args: [a, b] } => c(cond).max(c(a)).max(c(b)),
             InstData::Load { addr, .. } if loads && c(addr) == Fold::Iv => Fold::Iv,
             _ => Fold::Varies,
         }
     }
+
+    /// Promotes induction params of an already-proven-folding inner loop `o`
+    /// into `self.ivs` so grandchild loops whose bounds depend on `o`'s IVs
+    /// can also be proved to fold.
+    fn add_folding_inner(&mut self, f: &Function, cfg: &Cfg, o: &Loop) {
+        let ih = o.header;
+        for (q, &p) in f.block_params(ih).iter().enumerate() {
+            if inner_param_step(f, ih, &o.blocks, q, self).is_none() {
+                continue;
+            }
+            let mut start: Option<Fold> = None;
+            for &pred in cfg.preds(ih) {
+                if o.blocks.contains(&pred) {
+                    continue;
+                }
+                let Some(pt) = f.terminator(pred) else { start = Some(Fold::Varies); break };
+                for e in 0..num_edges(f, pt) {
+                    let bc = edge(f, pt, e);
+                    if bc.block == ih {
+                        let k = self.class(f, f.list(bc.args)[q], false, 0);
+                        start = Some(start.map_or(k, |c| c.max(k)));
+                    }
+                }
+            }
+            if matches!(start, Some(Fold::Fixed | Fold::Iv)) && !self.ivs.contains(&p) {
+                self.ivs.push(p);
+            }
+        }
+    }
 }
 
 /// How the back edges to `h` from `blocks` pass param `q` of `h`:
-/// `Some(true)` if each passes it plus a constant or unchanged and one adds
-/// a constant, `Some(false)` if each passes it unchanged, `None` otherwise.
+/// `Some(true)` if each passes it advanced by a constant or unchanged and one
+/// advances it, `Some(false)` if each passes it unchanged, `None` otherwise.
 fn param_step(f: &Function, h: Block, blocks: &[Block], q: usize) -> Option<bool> {
     let p = f.block_params(h)[q];
+    let ty = f.value_type(p);
     let mut stepped = false;
     for &b in blocks {
         let t = f.terminator(b)?;
@@ -910,19 +1015,58 @@ fn param_step(f: &Function, h: Block, blocks: &[Block], q: usize) -> Option<bool
             if a == p {
                 continue;
             }
-            let &InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = f.value_inst_data(a)? else { return None };
-            let k = if strip_nonnull(f, x) == p {
-                y
-            } else if strip_nonnull(f, y) == p {
-                x
-            } else {
-                return None;
-            };
-            const_expr(f, k, 0)?;
+            iv_const_step(f, p, ty, a)?;
             stepped = true;
         }
     }
     Some(stepped)
+}
+
+/// Like [`param_step`], for an inner loop whose step may depend on the outer
+/// loop's induction variables (`fc`). Returns the highest [`Fold`] class of
+/// the step (`Fixed` or `Iv`), or `None` if not a foldable induction.
+fn inner_param_step(f: &Function, h: Block, blocks: &[Block], q: usize, fc: &FoldCx) -> Option<Fold> {
+    let p = f.block_params(h)[q];
+    let mut step_class = Fold::Fixed;
+    for &b in blocks {
+        let t = f.terminator(b)?;
+        for e in 0..num_edges(f, t) {
+            let bc = edge(f, t, e);
+            if bc.block != h {
+                continue;
+            }
+            let a = strip_nonnull(f, f.list(bc.args)[q]);
+            if a == p {
+                continue;
+            }
+            let ValueDef::Result(inst, 0) = f.value_def(a) else { return None };
+            let k = match *f.inst(inst) {
+                InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Imul, args: [x, y] }
+                | InstData::Overflow { op: OverflowOp::Uadd | OverflowOp::Sadd, args: [x, y] } => {
+                    if strip_nonnull(f, x) == p {
+                        y
+                    } else if strip_nonnull(f, y) == p {
+                        x
+                    } else {
+                        return None;
+                    }
+                }
+                InstData::Binary { op: BinaryOp::Isub | BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr, args: [x, y] }
+                | InstData::Overflow { op: OverflowOp::Usub | OverflowOp::Ssub, args: [x, y] }
+                    if strip_nonnull(f, x) == p =>
+                {
+                    y
+                }
+                _ => return None,
+            };
+            let kc = fc.class(f, k, false, 0);
+            if kc == Fold::Varies {
+                return None;
+            }
+            step_class = step_class.max(kc);
+        }
+    }
+    Some(step_class)
 }
 
 /// Whether a loop block outside the cold paths calls a function, other than
@@ -981,9 +1125,9 @@ fn inner_loop_folds(f: &Function, cfg: &Cfg, o: &Loop, fc: &FoldCx) -> bool {
     for v in tested {
         let class = match params.iter().position(|&p| p == v) {
             Some(q) => {
-                if param_step(f, ih, &o.blocks, q).is_none() {
+                let Some(step_c) = inner_param_step(f, ih, &o.blocks, q, fc) else {
                     return false;
-                }
+                };
                 // Its start value, on the edges entering `o`.
                 let mut c: Option<Fold> = None;
                 for &p in cfg.preds(ih) {
@@ -999,7 +1143,7 @@ fn inner_loop_folds(f: &Function, cfg: &Cfg, o: &Loop, fc: &FoldCx) -> bool {
                         }
                     }
                 }
-                c.unwrap_or(Fold::Varies)
+                c.unwrap_or(Fold::Varies).max(step_c)
             }
             None => fc.class(f, v, false, 0),
         };
@@ -1462,6 +1606,7 @@ pub(crate) fn remap_inst(f: &mut Function, i: Inst, m: &FxHashMap<Value, Value>)
 mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
+    use forge_ir::{parse::parse_module, verify::verify_module};
 
     #[test]
     fn bounded_trip_count_unrolls_and_promotes_small_stack_array() {
@@ -1673,6 +1818,44 @@ block5(res: i64):
         for raw_n in [0u64, 1, 2, 3, 5, 8, 9, 100] {
             let args = [Val::u64(raw_n), Val::new(Type::I16, 7)];
             check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
+    }
+
+    #[test]
+    fn unrolls_doubling_iv_loop_both_shl_and_self_add() {
+        for step_ir in ["c1 = iconst.i64 1\n  hn = ishl h, c1", "hn = iadd h, h"] {
+            let src = format!(
+                r#"
+func @f(i64) -> i64 export {{
+block0(x: i64):
+  h0 = iconst.i64 1
+  lim = iconst.i64 8
+  jump block1(h0, x)
+block1(h: i64, acc: i64):
+  go = icmp ult h, lim
+  brif go, block2, block3
+block2:
+  acc1 = iadd acc, h
+  {step_ir}
+  jump block1(hn, acc1)
+block3:
+  return acc
+}}
+"#
+            );
+            let orig = parse_module(&src).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            crate::run_passes(&["unroll", "instcombine", "cfg_simplify", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+            verify_module(&m).unwrap();
+            let f = m.body(id).unwrap();
+            assert_eq!(f.layout.len(), 1, "doubling loop should fully unroll:\n{f}");
+            for x in [0i64, 1, 42, -7] {
+                let args = [Val::i64(x)];
+                check_refines(&run_outcome(&orig, id, &args, 200), &run_outcome(&m, id, &args, 200)).unwrap();
+            }
         }
     }
 }

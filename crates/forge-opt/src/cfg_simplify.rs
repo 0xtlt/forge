@@ -226,8 +226,9 @@ fn simplify_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
     if remove_trivial_params_bloom(f, &mut alias_bloom) {
         changed = true;
     }
-    if f.ptr_32 && split_packed_i64_params(f) {
+    if split_packed_i64_params(f) {
         changed = true;
+        remove_trivial_params_bloom(f, &mut alias_bloom);
     }
     // At the iteration limit the last round may have stranded blocks.
     if round_changed {
@@ -965,9 +966,12 @@ pub fn merge_ends(f: &mut Function, _cx: &PassCtx) -> bool {
 enum PackedHalf {
     Val(Value),
     Const(u32),
+    Trunc(Value),
+    HiOf(Value),
 }
 
-/// Matches a 64-bit integer built from two 32-bit halves (`(lo & 0xFFFF_FFFF) | (hi << 32)`).
+/// Matches a 64-bit integer built from two 32-bit halves (`(lo & 0xFFFF_FFFF) | (hi << 32)`),
+/// including partial half updates like `(x & 0xFFFF_FFFF_0000_0000) | uext(lo)`.
 fn unpack_i64_pair(f: &Function, v: Value) -> Option<(PackedHalf, PackedHalf)> {
     let v = f.resolve(v);
     let &InstData::Binary { op: BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd, args: [a, b] } =
@@ -986,6 +990,15 @@ fn unpack_i64_pair(f: &Function, v: Value) -> Option<(PackedHalf, PackedHalf)> {
             {
                 Some(PackedHalf::Val(f.resolve(arg)))
             }
+            InstData::Binary { op: BinaryOp::Band, args: [y, z] } => {
+                if iconst_of(f, z).is_some_and(|(_, k)| k == 0xFFFF_FFFF) {
+                    Some(PackedHalf::Trunc(f.resolve(y)))
+                } else if iconst_of(f, y).is_some_and(|(_, k)| k == 0xFFFF_FFFF) {
+                    Some(PackedHalf::Trunc(f.resolve(z)))
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     };
@@ -998,7 +1011,16 @@ fn unpack_i64_pair(f: &Function, v: Value) -> Option<(PackedHalf, PackedHalf)> {
             InstData::Binary { op: BinaryOp::Ishl, args: [y, sh] }
                 if iconst_of(f, sh).is_some_and(|(_, k)| k == 32) =>
             {
-                lo_half(y)
+                Some(lo_half(y).unwrap_or_else(|| PackedHalf::Trunc(f.resolve(y))))
+            }
+            InstData::Binary { op: BinaryOp::Band, args: [y, z] } => {
+                if iconst_of(f, z).is_some_and(|(_, k)| k == 0xFFFF_FFFF_0000_0000) {
+                    Some(PackedHalf::HiOf(f.resolve(y)))
+                } else if iconst_of(f, y).is_some_and(|(_, k)| k == 0xFFFF_FFFF_0000_0000) {
+                    Some(PackedHalf::HiOf(f.resolve(z)))
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -1009,21 +1031,43 @@ fn unpack_i64_pair(f: &Function, v: Value) -> Option<(PackedHalf, PackedHalf)> {
     }
 }
 
-/// On 32-bit pointer targets (`wasm32`), slices and 2x32-bit structs are
+/// 2x32-bit structs (e.g. `[f32; 2]`, `(u32, u32)`, and slices on `wasm32`) are
 /// often carried across loop/join block parameters packed into a single `i64`
-/// (`bor (uext lo), (ishl (uext hi), 32)`). When every user of such an `i64`
-/// block parameter only extracts its 32-bit halves (`trunc` and `trunc (ushr 32)`),
-/// split it into two `i32` block parameters so the loop body avoids re-packing
-/// and unpacking on every iteration and exposes the `i32` induction variables
-/// to downstream passes.
+/// (`bor (uext lo), (ishl (uext hi), 32)` or partial-half mask updates). When
+/// every user of such an `i64` block parameter only reads its 32-bit halves,
+/// split it into two `i32` block parameters so loops and joins avoid packing,
+/// masking, and unpacking and expose invariant/dead halves to downstream passes.
 fn split_packed_i64_params(f: &mut Function) -> bool {
     if f.layout.len() < 2 {
         return false;
     }
     let has_i64_param = f.layout.iter().skip(1).any(|&b| {
-        f.block_params(b).iter().any(|&p| f.value_type(p) == Type::I64)
+        let ps = f.block_params(b);
+        !ps.is_empty() && ps.len() < 32 && ps.iter().any(|&p| f.value_type(p) == Type::I64)
     });
     if !has_i64_param {
+        return false;
+    }
+    // Zero-allocation fast gate: a splittable `i64` block param must receive at
+    // least one packed 2x32-bit edge value. Without this gate, 64-bit functions
+    // with ordinary pointer/usize params would allocate `users`/`inc` on every
+    // `cfg_simplify` pass.
+    let entry = f.layout[0];
+    let has_packed_edge = f.layout.iter().any(|&b| {
+        f.terminator(b).is_some_and(|t| {
+            matches!(f.inst(t), InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. })
+                && (0..num_edges(f, t)).any(|e| {
+                    let bc = edge(f, t, e);
+                    bc.block != entry
+                        && !bc.args.is_empty()
+                        && f.block_params(bc.block).len() < 32
+                        && f.list(bc.args).iter().any(|&arg| {
+                            f.value_type(arg) == Type::I64 && unpack_i64_pair(f, arg).is_some()
+                        })
+                })
+        })
+    });
+    if !has_packed_edge {
         return false;
     }
     let mut any_changed = false;
@@ -1072,6 +1116,8 @@ fn split_packed_i64_params(f: &mut Function) -> bool {
                 let mut lo_users: SmallVec<[Inst; 4]> = SmallVec::new();
                 let mut hi_shifts: SmallVec<[Inst; 4]> = SmallVec::new();
                 let mut hi_users: SmallVec<[Inst; 4]> = SmallVec::new();
+                let mut lo_masks: SmallVec<[Inst; 4]> = SmallVec::new();
+                let mut hi_masks: SmallVec<[Inst; 4]> = SmallVec::new();
                 let mut ok = true;
                 for &u in &users[p.index()] {
                     match *f.inst(u) {
@@ -1079,6 +1125,18 @@ fn split_packed_i64_params(f: &mut Function) -> bool {
                             if f.resolve(arg) == p =>
                         {
                             lo_users.push(u);
+                        }
+                        InstData::Binary { op: BinaryOp::Band, args: [x, y] }
+                            if (f.resolve(x) == p && f.resolve(y) != p && iconst_of(f, y).is_some_and(|(_, c)| c == 0xFFFF_FFFF))
+                                || (f.resolve(y) == p && f.resolve(x) != p && iconst_of(f, x).is_some_and(|(_, c)| c == 0xFFFF_FFFF)) =>
+                        {
+                            lo_masks.push(u);
+                        }
+                        InstData::Binary { op: BinaryOp::Band, args: [x, y] }
+                            if (f.resolve(x) == p && f.resolve(y) != p && iconst_of(f, y).is_some_and(|(_, c)| c == 0xFFFF_FFFF_0000_0000))
+                                || (f.resolve(y) == p && f.resolve(x) != p && iconst_of(f, x).is_some_and(|(_, c)| c == 0xFFFF_FFFF_0000_0000)) =>
+                        {
+                            hi_masks.push(u);
                         }
                         InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [x, sh] }
                             if f.resolve(x) == p
@@ -1139,13 +1197,13 @@ fn split_packed_i64_params(f: &mut Function) -> bool {
                         }
                     }
                 }
-                if ok && (!lo_users.is_empty() || !hi_users.is_empty()) {
-                    split_one = Some((b, k, p, lo_users, hi_shifts, hi_users, inc[b.index()].clone()));
+                if ok && (!lo_users.is_empty() || !hi_users.is_empty() || !lo_masks.is_empty() || !hi_masks.is_empty()) {
+                    split_one = Some((b, k, p, lo_users, hi_shifts, hi_users, lo_masks, hi_masks, inc[b.index()].clone()));
                     break 'find;
                 }
             }
         }
-        let Some((b, k, p, lo_users, hi_shifts, hi_users, edges)) = split_one else {
+        let Some((b, k, p, lo_users, hi_shifts, hi_users, lo_masks, hi_masks, edges)) = split_one else {
             break;
         };
         let hi_idx = f.blocks[b.index()].params.len();
@@ -1169,6 +1227,26 @@ fn split_packed_i64_params(f: &mut Function) -> bool {
                         let (ei, ev) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: Type::I32, arg: v }, Type::I32);
                         f.blocks[pb.index()].insts.insert(pos, ei);
                         ev
+                    }
+                }
+                PackedHalf::Trunc(v) => {
+                    if v == p {
+                        p_lo
+                    } else {
+                        let (ti, tv) = make1(f, InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg: v }, Type::I32);
+                        f.blocks[pb.index()].insts.insert(pos, ti);
+                        tv
+                    }
+                }
+                PackedHalf::HiOf(v) => {
+                    if v == p {
+                        p_hi
+                    } else {
+                        let (c32i, c32v) = make_const(f, Type::I64, 32).unwrap();
+                        let (shi, shv) = make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [v, c32v] }, Type::I64);
+                        let (ti, tv) = make1(f, InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg: shv }, Type::I32);
+                        f.blocks[pb.index()].insts.splice(pos..pos, [c32i, shi, ti]);
+                        tv
                     }
                 }
             }
@@ -1222,6 +1300,22 @@ fn split_packed_i64_params(f: &mut Function) -> bool {
                     *arg = p_hi;
                 }
             }
+        }
+        for u in lo_masks {
+            f.insts[u.index()] = InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: p_lo };
+        }
+        for u in hi_masks {
+            let (ei, ev) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: p_hi }, Type::I64);
+            let (ci, cv) = make_const(f, Type::I64, 32).unwrap();
+            let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Ishl, args: [ev, cv] }, Type::I64);
+            'find_u: for &blk in &f.layout {
+                if let Some(pos) = f.blocks[blk.index()].insts.iter().position(|&x| x == u) {
+                    f.blocks[blk.index()].insts.splice(pos..pos, [ei, ci, si]);
+                    break 'find_u;
+                }
+            }
+            f.replace_uses(f.first_result(u), sv);
+            dead_insts.push(u);
         }
         if !dead_insts.is_empty() {
             for &blk in &f.layout {
@@ -1401,6 +1495,51 @@ block3:
         assert!(!text.contains("ushr"), "packed i64 unpacks should disappear:\n{text}");
         for (p0, n0) in [(100i32, 0i32), (100, 7), (100, 8), (100, 25)] {
             let args = [Val::i32(p0), Val::i32(n0)];
+            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
+    }
+
+    #[test]
+    fn splits_packed_i64_param_with_half_mask_on_64bit() {
+        let orig = parse_module(r#"
+func @f(i32, i32) -> i32 export {
+block0(lo0: i32, hi0: i32):
+  c32 = iconst.i64 32
+  c1 = iconst.i32 1
+  himask = iconst.i64 18446744069414584320
+  a0 = uext.i64 lo0
+  b0 = uext.i64 hi0
+  sh0 = ishl b0, c32
+  pk0 = bor a0, sh0
+  jump block1(pk0)
+block1(pk: i64):
+  lo = trunc.i32 pk
+  sh = ushr pk, c32
+  hi = trunc.i32 sh
+  go = icmp ult lo, hi
+  brif go, block2, block3
+block2:
+  lo1 = iadd lo, c1
+  lo1w = uext.i64 lo1
+  keephi = band pk, himask
+  pk1 = bor keephi, lo1w
+  jump block1(pk1)
+block3:
+  res = iadd lo, hi
+  return res
+}
+"#).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(!f.ptr_32);
+        assert!(simplify(f));
+        assert!(crate::dce::dce(f));
+        let text = forge_ir::print::function_to_string(f, None);
+        verify_module(&m).unwrap();
+        assert!(!text.contains("ishl") && !text.contains("ushr") && !text.contains("band"), "{text}");
+        for (lo0, hi0) in [(0i32, 0), (0, 5), (3, 7), (10, 4)] {
+            let args = [Val::i32(lo0), Val::i32(hi0)];
             check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
         }
     }

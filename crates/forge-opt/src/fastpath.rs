@@ -53,8 +53,10 @@ pub(crate) struct Budget {
     pub shared: usize,
 }
 
-/// Arguments passed in registers, per register file.
+/// Arguments passed in registers, per register file (AArch64; SysV x86-64
+/// FP registers). SysV x86-64 has only six integer argument registers.
 const MAX_REGS: usize = 8;
+const MAX_X86_SYSV_INT_REGS: usize = 6;
 
 /// `FORGE_FASTPATH_COST=<n>` (tuning): [`MAX_COST`].
 fn max_cost() -> usize {
@@ -649,15 +651,19 @@ fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win6
     // parameter no target hands over goes first when there are too many.
     let fn_win64 = f.sig.call_conv == forge_ir::CallConv::Win64 || (win64 && f.sig.call_conv != forge_ir::CallConv::SysV64);
     let fits = |params: &[AbiParam]| {
+        if params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. })) {
+            return false;
+        }
         if fn_win64 {
             // The optional selector shares one of the four positional slots.
             // Win64 passes vector arguments through temporaries in the caller.
             return params.len() + usize::from(targets.len() > 1) <= 4
                 && params.iter().all(|p| !matches!(p.ty, Type::I128 | Type::V128));
         }
+        let max_ints = if decls.x86_64 { MAX_X86_SYSV_INT_REGS } else { MAX_REGS };
         let fps = params.iter().filter(|p| p.ty.uses_fp_regs()).count();
         let ints = params.len() - fps + usize::from(targets.len() > 1);
-        ints <= MAX_REGS && fps <= MAX_REGS && params.iter().all(|p| p.ty != Type::I128)
+        ints <= max_ints && fps <= MAX_REGS && params.iter().all(|p| p.ty != Type::I128)
     };
     if !fits(&params) {
         let mut renum = vec![usize::MAX; params.len()];

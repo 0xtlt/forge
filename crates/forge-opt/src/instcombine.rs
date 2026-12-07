@@ -133,6 +133,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
     let mut has_bor64 = false;
     let mut has_rem = false;
     let mut has_non_entry_int_param = false;
+    let mut has_float_bitcast = false;
     let has_call_indirect = std::cell::Cell::new(false);
     // A symbol's address is passed to a block parameter.
     let has_symbol_edge = std::cell::Cell::new(false);
@@ -144,7 +145,8 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                      has_v128_cand: &mut bool,
                      has_bor64: &mut bool,
                      has_rem: &mut bool,
-                     has_non_entry_int_param: &mut bool| {
+                     has_non_entry_int_param: &mut bool,
+                     has_float_bitcast: &mut bool| {
         sc.uses.clear();
         sc.uses.resize(f.values.len(), 0);
         sc.memcmp_eq.clear();
@@ -180,7 +182,13 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                     | InstData::LandingPad
                     | InstData::Fence { .. }
                     | InstData::VariadicStart => {}
-                    InstData::Unary { arg, .. } | InstData::Splat { arg, .. } => bump!(arg),
+                    InstData::Unary { op, ty, arg } => {
+                        if check_pre && op == UnaryOp::Bitcast && matches!(ty, Type::F32 | Type::F64) {
+                            *has_float_bitcast = true;
+                        }
+                        bump!(arg);
+                    }
+                    InstData::Splat { arg, .. } => bump!(arg),
                     InstData::Load { ty, addr, .. } => {
                         if check_pre && run_vecload && ty == Type::V128 {
                             *has_v128_cand = true;
@@ -276,12 +284,25 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         }
     };
 
-    scan_uses(f, &mut sc, resolved, true, &mut has_v128_cand, &mut has_bor64, &mut has_rem, &mut has_non_entry_int_param);
+    scan_uses(
+        f,
+        &mut sc,
+        resolved,
+        true,
+        &mut has_v128_cand,
+        &mut has_bor64,
+        &mut has_rem,
+        &mut has_non_entry_int_param,
+        &mut has_float_bitcast,
+    );
     let mut pre_changed = false;
     if has_v128_cand && crate::vecload::run(f) {
         pre_changed = true;
     }
     if has_bor64 && crate::vecload::join_words(f) {
+        pre_changed = true;
+    }
+    if has_float_bitcast && narrow_float_loads(f) {
         pre_changed = true;
     }
     if has_non_entry_int_param && fold_ord_params(f) {
@@ -318,13 +339,13 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         pre_changed = true;
     }
     if pre_changed {
-        let (mut d1, mut d2, mut d3) = (false, false, false);
-        scan_uses(f, &mut sc, resolved, false, &mut d1, &mut d2, &mut has_rem, &mut d3);
+        let (mut d1, mut d2, mut d3, mut d4) = (false, false, false, false);
+        scan_uses(f, &mut sc, resolved, false, &mut d1, &mut d2, &mut has_rem, &mut d3, &mut d4);
     }
     if has_rem && simplify_remainder_tests(f) {
         changed = true;
-        let (mut d1, mut d2, mut d3, mut d4) = (false, false, false, false);
-        scan_uses(f, &mut sc, false, false, &mut d1, &mut d2, &mut d3, &mut d4);
+        let (mut d1, mut d2, mut d3, mut d4, mut d5) = (false, false, false, false, false);
+        scan_uses(f, &mut sc, false, false, &mut d1, &mut d2, &mut d3, &mut d4, &mut d5);
     }
     if !sc.memcmp_calls.is_empty() {
         finish_memcmp_eq_only(f, &mut sc.memcmp_calls, &mut sc.memcmp_eq);
@@ -458,6 +479,269 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         let _ = COMBINE_SCRATCH.try_with(|s| *s.borrow_mut() = CombineScratch { out, uses, memcmp_eq, memcmp_calls });
     }
     changed
+}
+
+/// Replaces integer loads whose values are bitcast to floats (directly, or
+/// as 32-bit halves extracted from a 64-bit load) with typed float loads at
+/// the original load's exact program point. Eliminates int->FP domain
+/// crossings (`movd`/`shr`), lets x86-64 fold loads into `ucomiss`/`addss`,
+/// and exposes contiguous `load.f32` streams to SLP vectorization.
+fn narrow_float_loads(f: &mut Function) -> bool {
+    // Zero-allocation fast gate: skip building `users` unless at least one
+    // float `bitcast` reads a non-volatile integer load (directly or via a
+    // 32-bit half extract from `load.i64`).
+    let has_cand = f.layout.iter().any(|&b| {
+        f.block_insts(b).iter().any(|&i| {
+            let InstData::Unary { op: UnaryOp::Bitcast, ty, arg } = *f.inst(i) else { return false };
+            if !matches!(ty, Type::F32 | Type::F64) {
+                return false;
+            }
+            let a = f.resolve(arg);
+            match f.value_inst_data(a) {
+                Some(InstData::Load { ty: lt, flags, .. })
+                    if !flags.contains(MemFlags::VOLATILE) && lt.bytes() == ty.bytes() => true,
+                Some(InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg: t_arg }) if ty == Type::F32 => {
+                    let ta = f.resolve(*t_arg);
+                    match f.value_inst_data(ta) {
+                        Some(InstData::Load { ty: Type::I64, flags, .. }) if !flags.contains(MemFlags::VOLATILE) => true,
+                        Some(InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [la, sh] })
+                            if iconst_of(f, *sh).map(|(_, k)| k) == Some(32) =>
+                        {
+                            matches!(
+                                f.value_inst_data(f.resolve(*la)),
+                                Some(InstData::Load { ty: Type::I64, flags, .. }) if !flags.contains(MemFlags::VOLATILE)
+                            )
+                        }
+                        _ => false,
+                    }
+                }
+                _ => false,
+            }
+        })
+    });
+    if !has_cand {
+        return false;
+    }
+    let mut users: Vec<SmallVec<[Inst; 4]>> = vec![SmallVec::new(); f.values.len()];
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            f.for_each_arg(i, |v| users[f.resolve(v).index()].push(i));
+        }
+    }
+    let mut inserts: Vec<(Block, usize, SmallVec<[Inst; 2]>)> = Vec::new();
+    let mut removed = BitSet::new(f.insts.len());
+
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        let n = f.blocks[b.index()].insts.len();
+        for pos in 0..n {
+            let ld = f.blocks[b.index()].insts[pos];
+            let InstData::Load { ty, flags, addr, offset } = *f.inst(ld) else { continue };
+            if flags.contains(MemFlags::VOLATILE) || !matches!(ty, Type::I32 | Type::I64) {
+                continue;
+            }
+            let ld_val = f.first_result(ld);
+            if users[ld_val.index()].is_empty() {
+                continue;
+            }
+            let addr = f.resolve(addr);
+            let nflags = flags.without(MemFlags::BOOL);
+
+            // Case A: same-width `load.i32 -> bitcast.f32` or `load.i64 -> bitcast.f64`.
+            let fty = if ty == Type::I32 { Type::F32 } else { Type::F64 };
+            let mut bitcasts: SmallVec<[Inst; 4]> = SmallVec::new();
+            let mut has_store = false;
+            let mut other = false;
+            for &u in &users[ld_val.index()] {
+                match *f.inst(u) {
+                    InstData::Unary { op: UnaryOp::Bitcast, ty: t, .. } if t == fty => bitcasts.push(u),
+                    InstData::Store { value, addr: sa, .. } if f.resolve(value) == ld_val && f.resolve(sa) != ld_val => {
+                        has_store = true;
+                    }
+                    _ => {
+                        other = true;
+                        break;
+                    }
+                }
+            }
+            if !other && !bitcasts.is_empty() {
+                let (ni, nv) = make1(f, InstData::Load { ty: fty, flags: nflags, addr, offset }, fty);
+                f.copy_loc(ld, ni);
+                let mut batch = SmallVec::new();
+                batch.push(ni);
+                inserts.push((b, pos + 1, batch));
+                for u in bitcasts {
+                    f.replace_uses(f.first_result(u), nv);
+                    removed.insert(u.index());
+                }
+                if !has_store {
+                    removed.insert(ld.index());
+                }
+                continue;
+            }
+
+            // Case B: `load.i64` unpacked into 32-bit halves where at least one
+            // half is bitcast to `f32` (little-endian: low half at `offset`,
+            // high half at `offset + 4`).
+            if ty != Type::I64 {
+                continue;
+            }
+            let Some(hi_off) = offset.checked_add(4) else { continue };
+            let mut lo_truncs: SmallVec<[Inst; 2]> = SmallVec::new();
+            let mut hi_shifts: SmallVec<[Inst; 2]> = SmallVec::new();
+            let mut has_store = false;
+            let mut ok = true;
+            for &u in &users[ld_val.index()] {
+                match *f.inst(u) {
+                    InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, .. } => lo_truncs.push(u),
+                    InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [a, s] }
+                        if f.resolve(a) == ld_val && iconst_of(f, s).map(|(_, k)| k) == Some(32) =>
+                    {
+                        hi_shifts.push(u);
+                    }
+                    InstData::Store { value, addr: sa, .. } if f.resolve(value) == ld_val && f.resolve(sa) != ld_val => {
+                        has_store = true;
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok || (lo_truncs.is_empty() && hi_shifts.is_empty()) {
+                continue;
+            }
+
+            let mut lo_bitcasts: SmallVec<[Inst; 2]> = SmallVec::new();
+            let mut lo_has_int = false;
+            for &t in &lo_truncs {
+                for &u in &users[f.first_result(t).index()] {
+                    if matches!(*f.inst(u), InstData::Unary { op: UnaryOp::Bitcast, ty: Type::F32, .. }) {
+                        lo_bitcasts.push(u);
+                    } else {
+                        lo_has_int = true;
+                    }
+                }
+            }
+
+            let mut hi_truncs: SmallVec<[Inst; 2]> = SmallVec::new();
+            let mut hi_bitcasts: SmallVec<[Inst; 2]> = SmallVec::new();
+            let mut hi_has_int = false;
+            let mut hi_ok = true;
+            for &s in &hi_shifts {
+                for &tu in &users[f.first_result(s).index()] {
+                    if matches!(*f.inst(tu), InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, .. }) {
+                        hi_truncs.push(tu);
+                    } else {
+                        hi_ok = false;
+                        break;
+                    }
+                }
+                if !hi_ok {
+                    break;
+                }
+            }
+            if !hi_ok {
+                continue;
+            }
+            for &t in &hi_truncs {
+                for &u in &users[f.first_result(t).index()] {
+                    if matches!(*f.inst(u), InstData::Unary { op: UnaryOp::Bitcast, ty: Type::F32, .. }) {
+                        hi_bitcasts.push(u);
+                    } else {
+                        hi_has_int = true;
+                    }
+                }
+            }
+
+            if (lo_bitcasts.is_empty() && hi_bitcasts.is_empty())
+                || (lo_has_int && !lo_bitcasts.is_empty())
+                || (hi_has_int && !hi_bitcasts.is_empty())
+            {
+                continue;
+            }
+
+            let mut batch: SmallVec<[Inst; 2]> = SmallVec::new();
+            if !lo_bitcasts.is_empty() {
+                let (ni, nv) = make1(f, InstData::Load { ty: Type::F32, flags: nflags, addr, offset }, Type::F32);
+                f.copy_loc(ld, ni);
+                batch.push(ni);
+                for u in lo_bitcasts {
+                    f.replace_uses(f.first_result(u), nv);
+                    removed.insert(u.index());
+                }
+                for t in lo_truncs {
+                    removed.insert(t.index());
+                }
+            } else if !has_store && lo_has_int {
+                let (ni, nv) = make1(f, InstData::Load { ty: Type::I32, flags: nflags, addr, offset }, Type::I32);
+                f.copy_loc(ld, ni);
+                batch.push(ni);
+                for t in lo_truncs {
+                    f.replace_uses(f.first_result(t), nv);
+                    removed.insert(t.index());
+                }
+            } else if !has_store {
+                for t in lo_truncs {
+                    removed.insert(t.index());
+                }
+            }
+
+            if !hi_bitcasts.is_empty() {
+                let (ni, nv) = make1(f, InstData::Load { ty: Type::F32, flags: nflags, addr, offset: hi_off }, Type::F32);
+                f.copy_loc(ld, ni);
+                batch.push(ni);
+                for u in hi_bitcasts {
+                    f.replace_uses(f.first_result(u), nv);
+                    removed.insert(u.index());
+                }
+                for t in hi_truncs {
+                    removed.insert(t.index());
+                }
+                for s in hi_shifts {
+                    removed.insert(s.index());
+                }
+            } else if !has_store && hi_has_int {
+                let (ni, nv) = make1(f, InstData::Load { ty: Type::I32, flags: nflags, addr, offset: hi_off }, Type::I32);
+                f.copy_loc(ld, ni);
+                batch.push(ni);
+                for t in hi_truncs {
+                    f.replace_uses(f.first_result(t), nv);
+                    removed.insert(t.index());
+                }
+                for s in hi_shifts {
+                    removed.insert(s.index());
+                }
+            } else if !has_store {
+                for t in hi_truncs {
+                    removed.insert(t.index());
+                }
+                for s in hi_shifts {
+                    removed.insert(s.index());
+                }
+            }
+
+            if !batch.is_empty() {
+                inserts.push((b, pos + 1, batch));
+            }
+            if !has_store {
+                removed.insert(ld.index());
+            }
+        }
+    }
+
+    if inserts.is_empty() {
+        return false;
+    }
+    inserts.sort_unstable_by_key(|(b, idx, _)| (*b, std::cmp::Reverse(*idx)));
+    for (b, idx, batch) in inserts {
+        f.blocks[b.index()].insts.splice(idx..idx, batch);
+    }
+    for &b in &f.layout {
+        f.blocks[b.index()].insts.retain(|i| !removed.contains(i.index()));
+    }
+    resolve_aliases(f);
+    true
 }
 
 /// Most tests of one param that [`fold_ord_params`] turns into params of
@@ -4483,5 +4767,80 @@ block0(x: i64, n: i64):
                 check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn narrow_float_loads_splits_i64_and_direct_bitcasts() {
+        use forge_interp::{check_refines, run_outcome};
+        let src = r#"
+func @f(i64, i64) -> f32 export {
+block0(src: i64, dst: i64):
+  w = load.i64 notrap src
+  z = load.i32 notrap src+8
+  lo = trunc.i32 w
+  f0 = bitcast.f32 lo
+  c32 = iconst.i64 32
+  sh = ushr w, c32
+  hi = trunc.i32 sh
+  f1 = bitcast.f32 hi
+  f2 = bitcast.f32 z
+  s0 = fadd f0, f1
+  s1 = fadd s0, f2
+  return s1
+}
+func @drive(f32, f32, f32) -> f32 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(a: f32, b: f32, c: f32):
+  p = stack_addr ss0
+  q = stack_addr ss1
+  store a, p
+  store b, p+4
+  store c, p+8
+  r = call @f(p, q)
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(!ir.contains("bitcast"), "float bitcasts should disappear:\n{ir}");
+        assert!(!ir.contains("load.i64") && !ir.contains("load.i32"), "int loads should become load.f32:\n{ir}");
+        assert_eq!(ir.matches("load.f32").count(), 3, "expected 3 f32 loads:\n{ir}");
+        let drive = orig.decls.func_by_name("drive").unwrap();
+        for [a, b, c] in [[1.5f32, -2.25, 0.5], [0.0, -0.0, f32::INFINITY], [3.25, f32::NAN, 1.0]] {
+            let args = [a, b, c].map(|x| Val::new(Type::F32, x.to_bits() as u128));
+            check_refines(&run_outcome(&orig, drive, &args, 200), &run_outcome(&m, drive, &args, 200)).unwrap();
+        }
+
+        // Also handles load.i64 that still has a store copy (like set_listener slow path).
+        let src_copy = r#"
+func @f(i64, i64) -> f32 export {
+block0(src: i64, dst: i64):
+  w = load.i64 notrap src
+  lo = trunc.i32 w
+  f0 = bitcast.f32 lo
+  c32 = iconst.i64 32
+  sh = ushr w, c32
+  hi = trunc.i32 sh
+  f1 = bitcast.f32 hi
+  store w, dst
+  s = fadd f0, f1
+  return s
+}
+"#;
+        let orig_c = parse_module(src_copy).unwrap();
+        let mut mc = orig_c.clone();
+        let idc = mc.decls.func_by_name("f").unwrap();
+        let cxc = PassCtx { decls: &mc.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], mc.bodies[idc.index()].as_mut().unwrap(), &cxc);
+        verify_module(&mc).unwrap();
+        let irc = forge_ir::print::function_to_string(mc.body(idc).unwrap(), Some(&mc.decls));
+        assert!(!irc.contains("bitcast") && irc.contains("load.i64") && irc.matches("load.f32").count() == 2, "{irc}");
     }
 }
