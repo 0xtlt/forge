@@ -66,6 +66,17 @@ block0(v0: i64):
 }
 
 #[test]
+fn oversized_allocation_returns_a_trap() {
+    let mut memory = Memory::default();
+    assert_eq!(
+        memory.malloc(u64::MAX),
+        Err(Trap::Host("out of heap memory".into()))
+    );
+    assert!(memory.heap.is_empty());
+    assert!(memory.heap_sizes.is_empty());
+}
+
+#[test]
 fn semantics_edge_cases() {
     use eval::*;
     use forge_ir::{BinaryOp::*, Type::*, UnaryOp::*};
