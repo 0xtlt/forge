@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draws the animated pixel-art README header.
+"""Draws the pixel-art README header, still and animated.
 
 A hammer, held by no one, pulls itself out of the anvil and strikes it once.
 A wave of heat runs through the "forge" wordmark; the hammer spins along
@@ -7,11 +7,13 @@ with it and slides into the ground behind the last letter.
 
     python3 assets/brand/make_header.py   # needs Pillow and NumPy
 
-Writes header-dark.gif and header-light.gif next to this script, and
-header-status-{dark,light}.gif: the same with a status line under the word,
-COMPILING while the hammer works and DONE once it is gone. Every art
-pixel is CELL x CELL image pixels; the README shows the image at half its
-width, so one art pixel is CELL/2 CSS pixels and stays sharp at 1x and 2x.
+Writes header-{dark,light}.png, the still the README shows: the anvil and
+the word at rest. Next to them, the animations:
+header-{dark,light}.gif, and header-status-{dark,light}.gif, the same
+with a status line under the word, COMPILING while the hammer works and
+DONE once it is gone. Every art pixel is CELL x CELL image pixels; the README
+shows the image at half its width, so one art pixel is CELL/2 CSS pixels
+and stays sharp at 1x and 2x.
 """
 
 import math
@@ -444,7 +446,7 @@ def heat_color(h):
 SHAKE = {STRIKE: (1, 2), STRIKE + 1: (-1, -2), STRIKE + 2: (1, 1), STRIKE + 3: (0, -1)}
 
 
-def frame(theme, f):
+def frame(theme, f, hammer=True):
     pal = THEMES[theme]
     grid = {}
     flash = f == STRIKE
@@ -454,6 +456,8 @@ def frame(theme, f):
             grid[p] = color
 
     def draw_hammer(layer):
+        if not hammer:
+            return
         for pz in smear(f):
             if pz[4] == layer:
                 for p in hammer_cells(*pz[:4]):
@@ -620,8 +624,36 @@ def render(theme, with_status=False):
     return images, DUR
 
 
+# Still --------------------------------------------------------------------
+# The README shows one picture: the anvil and the word at rest, before the
+# hammer comes out. The animation's empty rows above and below are cropped
+# away.
+STILL_FRAME = 0
+STILL_MARGIN = 2  # clear art rows above and below
+
+
+def still(theme):
+    dx, dy = SHAKE.get(STILL_FRAME, (0, 0))
+    grid = {(x - dx, y - dy): c for (x, y), c in frame(theme, STILL_FRAME, hammer=False).items()}
+    y0 = max(0, min(y for _, y in grid) - STILL_MARGIN)
+    y1 = min(H, max(y for _, y in grid) + 1 + STILL_MARGIN)
+    colors = sorted(set(grid.values()))
+    index = {c: i + 1 for i, c in enumerate(colors)}  # 0 is transparent
+    a = np.zeros((y1 - y0, W), dtype=np.uint8)
+    for (x, y), c in grid.items():
+        if 0 <= x < W and y0 <= y < y1:
+            a[y - y0, x] = index[c]
+    im = Image.fromarray(a.repeat(CELL, 0).repeat(CELL, 1), mode="P")
+    im.putpalette([0, 0, 0] + [v for c in colors for v in hex2rgb(c)])
+    return im
+
+
 if __name__ == "__main__":
     here = os.path.dirname(os.path.abspath(__file__))
+    for theme in THEMES:
+        path = os.path.join(here, f"header-{theme}.png")
+        still(theme).save(path, transparency=0, optimize=True)
+        print(path, os.path.getsize(path))
     for with_status, name in ((False, "header"), (True, "header-status")):
         for theme in THEMES:
             images, durations = render(theme, with_status)

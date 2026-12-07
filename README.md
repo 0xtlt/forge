@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/header-dark.gif">
-    <img alt="Forge" src="assets/brand/header-light.gif" width="420" height="260">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/header-dark.png">
+    <img alt="Forge" src="assets/brand/header-light.png" width="420" height="120">
   </picture>
 </p>
 
