@@ -477,6 +477,10 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "dse",
             "heap2stack",
             "heapfwd",
+            // Inlining can expose iterator merges after the early threading
+            // pipeline. Thread them before if-conversion obscures the loop
+            // shape that the vectorizer recognizes.
+            "jump_thread",
             "ifconv",
             "dce",
             "cfg_simplify",
@@ -526,6 +530,10 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "dse",
             "heap2stack",
             "heapfwd",
+            // Inlining can expose iterator merges after the early threading
+            // pipeline. Thread them before if-conversion obscures the loop
+            // shape that the vectorizer recognizes.
+            "jump_thread",
             "ifconv",
             "dce",
             "cfg_simplify",

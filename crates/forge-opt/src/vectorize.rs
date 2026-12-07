@@ -2600,6 +2600,27 @@ block0(nbuf: i64, na: i64, nb: i64, sel: i64, disp: i64):
         assert!(changed);
         assert!(vector_ops(&optimized).iter().any(|d| matches!(*d, InstData::VBinary { op: BinaryOp::Fmul, shape: VecShape::F32x4, .. })));
         grid(&source, &[0], &[512]);
+
+        // Inlining can expose the Option merge after the early threading
+        // pipeline has already run. The late pipeline must thread it before
+        // asking the vectorizer to recognize the loop.
+        let merged = source
+            .replace("brif done, block5, block2", "brif done, block10, block2")
+            .replace(
+                "  jump block3\nblock3:\n  brif q, block4, block5\n",
+                "  some = iconst.i8 1\n  jump block3(some, p2, i2)\nblock10:\n  none = iconst.i8 0\n  jump block3(none, p, i)\nblock3(option: i8, next_p: i64, next_i: i64):\n  switch option, block11 [0: block5, 1: block4]\nblock11:\n  trap 0\n",
+            )
+            .replace("jump block1(p2, i2)", "jump block1(next_p, next_i)");
+        assert_ne!(merged, source);
+        for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+            let mut optimized = parse_module(&merged).unwrap();
+            verify_module(&optimized).unwrap();
+            let cx = PassCtx { decls: &optimized.decls, level, attrs: None };
+            let kernel = optimized.decls.func_by_name("kernel").unwrap();
+            crate::run_passes(crate::pipeline_late(level), optimized.bodies[kernel.index()].as_mut().unwrap(), &cx);
+            verify_module(&optimized).unwrap();
+            assert!(vector_ops(&optimized).iter().any(|d| matches!(*d, InstData::VBinary { op: BinaryOp::Fmul, shape: VecShape::F32x4, .. })), "{level:?}:\n{}", optimized.body(kernel).unwrap());
+        }
     }
 
     #[test]
