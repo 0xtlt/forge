@@ -111,36 +111,34 @@ def merge_profiles(inputs: list[Path], output: Path) -> dict[str, int]:
 
     # Fast path: group files sharing identical module metadata so repeated runs
     # of the same instrumented binary only parse metadata once.
-    groups: dict[tuple[int, int, int, int], tuple[bytes, array.array, str]] = {}
+    groups: dict[tuple[int, int, int, int], list[tuple[bytes, array.array, str]]] = {}
     files_merged = 0
     for path in sorted(inputs):
         data = path.read_bytes()
         num_funcs, meta_crc, meta_bytes, counters = parse_fprof_raw(data, str(path))
         gkey = (num_funcs, len(counters), len(meta_bytes), meta_crc)
-        existing = groups.get(gkey)
-        if existing is not None and existing[0] == meta_bytes:
-            add_counters_saturating(existing[1], counters)
-        elif existing is not None:
-            # Extremely unlikely CRC32 collision with distinct metadata: fall back
-            # to a unique collision key so both modules merge cleanly below.
-            ckey = (num_funcs, len(counters), len(meta_bytes), meta_crc ^ (files_merged + 1))
-            groups[ckey] = (meta_bytes, counters, str(path))
+        bucket = groups.setdefault(gkey, [])
+        for existing_meta, existing_counters, _existing_label in bucket:
+            if existing_meta == meta_bytes:
+                add_counters_saturating(existing_counters, counters)
+                break
         else:
-            groups[gkey] = (meta_bytes, counters, str(path))
+            bucket.append((meta_bytes, counters, str(path)))
         files_merged += 1
 
     # Merge across distinct modules by canonical `(name, cfg_hash)`.
     merged: dict[tuple[bytes, int], tuple[int, array.array]] = {}
-    for (num_funcs, total_counters, _meta_len, _meta_crc), (meta_bytes, counters, label) in groups.items():
-        records = parse_metadata(num_funcs, meta_bytes, total_counters, label)
-        for name_bytes, cfg_hash, num_blocks, num_counters, counter_offset in records:
-            key = (name_bytes, cfg_hash)
-            c_slice = counters[counter_offset : counter_offset + num_counters]
-            prev = merged.get(key)
-            if prev is None:
-                merged[key] = (num_blocks, array.array("Q", c_slice))
-            elif prev[0] == num_blocks and len(prev[1]) == num_counters:
-                add_counters_saturating(prev[1], c_slice)
+    for (num_funcs, total_counters, _meta_len, _meta_crc), bucket in groups.items():
+        for meta_bytes, counters, label in bucket:
+            records = parse_metadata(num_funcs, meta_bytes, total_counters, label)
+            for name_bytes, cfg_hash, num_blocks, num_counters, counter_offset in records:
+                key = (name_bytes, cfg_hash)
+                c_slice = counters[counter_offset : counter_offset + num_counters]
+                prev = merged.get(key)
+                if prev is None:
+                    merged[key] = (num_blocks, array.array("Q", c_slice))
+                elif prev[0] == num_blocks and len(prev[1]) == num_counters:
+                    add_counters_saturating(prev[1], c_slice)
 
     sorted_keys = sorted(merged.keys())
     meta_parts: list[bytes] = []

@@ -276,7 +276,7 @@ fi
 # Release Sanity & Smoke Gates
 # ---------------------------------------------------------------------------
 say "Gate 1: verifying Stage 2-use LTO export & PGO match diagnostics"
-grep -q "dylib exporting 2" "$USE_LOG" \
+grep -Eq 'dylib exporting 2([^0-9]|$)' "$USE_LOG" \
     || die "expected 'dylib exporting 2' in Stage 2-use build log"
 if grep -q "FORGE_DYLIB_EXPORTS: pattern" "$USE_LOG"; then
     grep "FORGE_DYLIB_EXPORTS: pattern" "$USE_LOG" >&2 || true
@@ -345,11 +345,17 @@ else
     if [ "$COLD_BYTES" -gt 0 ]; then
         say "cold-gate: ok ($PLUGIN .text.unlikely=$COLD_BYTES bytes)"
     else
-        # GNU ld.bfd merges `.text.unlikely.*` into `.text` while keeping cold
-        # subsections grouped separately; verify the saved Stage 2-use `.o` files.
+        # Both GNU ld.bfd (2.42) and LLD (18) merge `.text.unlikely.*` into
+        # `.text` while keeping cold subsections grouped separately; verify the
+        # saved Stage 2-use `.rcgu.o` files. Cargo's build-dir layout differs
+        # across toolchains (`deps/` on 1.99.1 vs `build/<pkg>/<hash>/out/` on
+        # 1.100.1+/nightly), so locate the saved objects recursively.
         OBJ_COLD_BYTES=0
-        set -- "$WORK_DIR"/stage2-use/release/deps/*rustc_codegen_forge*.o
-        if [ -f "$1" ]; then
+        set -f
+        # shellcheck disable=SC2046
+        set -- $(find "$WORK_DIR/stage2-use/release" -type f -name '*rustc_codegen_forge*.rcgu.o')
+        set +f
+        if [ "$#" -gt 0 ]; then
             OBJ_COLD_BYTES=$(elf_unlikely_bytes_py "$@")
         fi
         [ "$OBJ_COLD_BYTES" -gt 0 ] \
