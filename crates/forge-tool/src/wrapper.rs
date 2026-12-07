@@ -1326,7 +1326,7 @@ pub(crate) fn write_artifact_record(path: &Path, text: &str) -> io::Result<()> {
 
 /// Stable per-file identity stamp on Unix (including ctime, which user-space
 /// cannot reset when preserving mtime). Used only when [`store::settled`] holds.
-fn extern_stamp(md: &fs::Metadata) -> Option<String> {
+pub(crate) fn extern_stamp(md: &fs::Metadata) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1350,7 +1350,7 @@ fn extern_stamp(md: &fs::Metadata) -> Option<String> {
 
 /// Reads `path` and returns its bytes together with a verified stamp taken
 /// from the same open file descriptor when the path still points to it.
-fn read_with_stamp(path: &Path) -> io::Result<(Vec<u8>, Option<String>)> {
+pub(crate) fn read_with_stamp(path: &Path) -> io::Result<(Vec<u8>, Option<String>)> {
     let mut file = fs::File::open(path)?;
     let md = file.metadata()?;
     let mut data = Vec::with_capacity(md.len() as usize);
@@ -1650,6 +1650,7 @@ fn level2_key(k1: &str, inputs: &[(String, String)], env: &[(String, Option<Stri
 struct HashedInput {
     sha: String,
     stamp: Option<String>,
+    read_started: SystemTime,
     cargo_lint: Option<bool>,
 }
 
@@ -1687,10 +1688,11 @@ fn inputs_match(
     let hash = |idx: usize| {
         let (stored, expected) = &m.inputs[idx];
         let now = paths.resolve_input(stored).and_then(|p| {
+            let read_started = SystemTime::now();
             let (data, stamp) = read_with_stamp(&p).ok()?;
             let sha = sha256::hex_of(&data);
             let cargo_lint = clippy.then(|| names_cargo_lint(&data));
-            Some(HashedInput { sha, stamp, cargo_lint })
+            Some(HashedInput { sha, stamp, read_started, cargo_lint })
         });
         let ok = now.as_ref().map(|h| h.sha.as_str()) == Some(expected.as_str());
         (stored, now, ok)
@@ -1754,7 +1756,7 @@ fn json_string_field(line: &str, key: &str) -> Option<String> {
     Some(text)
 }
 
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
+pub(crate) fn contains(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && memchr::memmem::find(hay, needle).is_some()
 }
 
@@ -3099,7 +3101,7 @@ impl Unit<'_> {
             }
             if let Some(Some(cached)) = prev_hashes.get(stored.as_ref())
                 && let Some(cached_stamp) = cached.stamp.as_deref()
-                && store::settled(&md, started)
+                && store::settled(&md, cached.read_started)
                 && extern_stamp(&md).as_deref() == Some(cached_stamp)
                 && (!self.clippy || cached.cargo_lint.is_some())
             {
@@ -3244,29 +3246,10 @@ fn stdin_is_null() -> bool {
     }
 }
 
-/// Appended to `rustc -vV` stdout when running under the Forge wrapper so
-/// Cargo's unit fingerprints distinguish Forge builds from plain `cargo`
-/// builds sharing the same target directory. Must stay constant because
-/// Cargo caches `RUSTC_WRAPPER rustc -vV` in `target/.rustc_info.json`
-/// keyed only on binary path/mtime; intra-Forge config changes are tracked
-/// via `# env-dep:__FORGE_CONFIG_ID=...` in each unit's dep-info.
-const WRAPPER_VERSION_LINE: &[u8] = b"forge-wrapper: 1\n";
-
-fn is_version_probe(args: &[String]) -> bool {
-    matches!(args, [a] if a == "-vV")
-}
-
-fn append_wrapper_marker(stdout: &mut Vec<u8>) {
-    if !stdout.is_empty() && !stdout.ends_with(b"\n") {
-        stdout.push(b'\n');
-    }
-    stdout.extend_from_slice(WRAPPER_VERSION_LINE);
-}
-
 /// The key of a question to rustc ([`probe`]), or `None` if `args` is not
 /// one whose answer only depends on what the key holds.
 fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = (String, String)>) -> Option<String> {
-    let version = is_version_probe(args);
+    let version = matches!(args, [a] if a == "-vV");
     // `rustc - --crate-name ___ --print=file-names --print=cfg ...
     // [--target T] [RUSTFLAGS]`: the crate is the (empty) standard input.
     let mut target_info = args.first().is_some_and(|a| a == "-");
@@ -3314,7 +3297,7 @@ fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = 
         return None;
     }
     let mut h = Sha256::new();
-    h.field("forge-probe-v2");
+    h.field("forge-probe-v1");
     h.field(&ctx.rustc_id);
     h.field(rustc);
     h.field(fs::metadata(rustc).ok().map(|md| stamp(&md)).unwrap_or_default());
@@ -3384,11 +3367,8 @@ fn probe(ctx: &Ctx, rustc: &str, args: &[String]) -> Option<i32> {
         let _ = io::stderr().write_all(stderr);
         return Some(0);
     }
-    let mut out = Command::new(rustc).args(args).stdin(Stdio::null()).output().ok()?;
+    let out = Command::new(rustc).args(args).stdin(Stdio::null()).output().ok()?;
     if out.status.success() {
-        if is_version_probe(args) {
-            append_wrapper_marker(&mut out.stdout);
-        }
         let mut data = format!("{}\n", out.stdout.len()).into_bytes();
         data.extend_from_slice(&out.stdout);
         data.extend_from_slice(&out.stderr);
@@ -3402,16 +3382,6 @@ fn probe(ctx: &Ctx, rustc: &str, args: &[String]) -> Option<i32> {
     Some(out.status.code().unwrap_or(1))
 }
 
-fn run_version_probe(rustc: &str, args: &[String]) -> Option<i32> {
-    let mut out = Command::new(rustc).args(args).stdin(Stdio::null()).output().ok()?;
-    if out.status.success() {
-        append_wrapper_marker(&mut out.stdout);
-    }
-    let _ = io::stdout().write_all(&out.stdout);
-    let _ = io::stderr().write_all(&out.stderr);
-    Some(out.status.code().unwrap_or(1))
-}
-
 /// Entry point: `args` is `<rustc> <rustc args...>` or
 /// `<clippy-driver> <rustc> <rustc args...>`, as cargo runs a
 /// `RUSTC_WRAPPER`. Returns the exit code.
@@ -3419,15 +3389,10 @@ pub fn run(args: &[String]) -> i32 {
     let Some((compiler, rargs)) = split_compiler(args) else { return 2 };
     let Some(ctx) = Ctx::from_env() else { return exec_plain(compiler, rargs, &[], None, false) };
     // What clippy-driver answers also depends on the driver.
-    if !is_clippy_driver(&compiler[0]) {
-        if let Some(code) = probe(&ctx, &compiler[0], rargs) {
-            return code;
-        }
-        if is_version_probe(rargs)
-            && let Some(code) = run_version_probe(&compiler[0], rargs)
-        {
-            return code;
-        }
+    if !is_clippy_driver(&compiler[0])
+        && let Some(code) = probe(&ctx, &compiler[0], rargs)
+    {
+        return code;
     }
     // Cargo retries long rustc commands as a single @file (one UTF-8
     // argument per line). Inspect the same arguments for routing and
@@ -5199,22 +5164,6 @@ mod tests {
         assert!(key(info, &[("Rust_Target_Path", "/specs")]).is_none());
     }
 
-    #[test]
-    fn version_probe_appends_constant_wrapper_marker() {
-        assert!(is_version_probe(&args("-vV")));
-        assert!(!is_version_probe(&args("-vV --print cfg")));
-        assert!(!is_version_probe(&args("--version")));
-        assert!(!is_version_probe(&args("- --print=cfg")));
-
-        let mut out = b"rustc 1.102.0-nightly\nhost: aarch64-apple-darwin\n".to_vec();
-        append_wrapper_marker(&mut out);
-        assert_eq!(out, b"rustc 1.102.0-nightly\nhost: aarch64-apple-darwin\nforge-wrapper: 1\n");
-
-        let mut no_nl = b"rustc 1.102.0-nightly".to_vec();
-        append_wrapper_marker(&mut no_nl);
-        assert_eq!(no_nl, b"rustc 1.102.0-nightly\nforge-wrapper: 1\n");
-    }
-
     #[cfg(unix)]
     #[test]
     fn manifest_reader_cache_hits_and_invalidates_on_change() {
@@ -5298,6 +5247,7 @@ mod tests {
         let inv = parse_invocation(&c.cmd).unwrap();
         let src = c.root.join("crates/foo/src/lib.rs");
         std::thread::sleep(std::time::Duration::from_millis(30));
+        let read_started = SystemTime::now();
         let (data, stamp) = read_with_stamp(&src).unwrap();
         assert!(stamp.is_some());
         let real_sha = sha256::hex_of(&data);
@@ -5307,7 +5257,7 @@ mod tests {
         let sentinel = "f".repeat(64);
         assert_ne!(sentinel, real_sha);
         let mut prev_hashes = HashMap::new();
-        prev_hashes.insert(stored_key.clone(), Some(HashedInput { sha: sentinel.clone(), stamp, cargo_lint: Some(false) }));
+        prev_hashes.insert(stored_key.clone(), Some(HashedInput { sha: sentinel.clone(), stamp: stamp.clone(), read_started, cargo_lint: Some(false) }));
 
         let out = &c.f.paths.out_dir;
         let script = format!(
@@ -5328,9 +5278,51 @@ mod tests {
             sdkroot: None,
             clippy: false,
         };
-        assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None, &prev_hashes), 0);
+        assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script.clone()], &[], None, &prev_hashes), 0);
         let (_, m) = store.manifests(&k1).next().unwrap();
-        assert_eq!(m.inputs, vec![(stored_key, sentinel)]);
+        assert_eq!(m.inputs, vec![(stored_key.clone(), sentinel)]);
+
+        // If `read_started` predates the file's ctime (not settled when read),
+        // Unit::put must re-hash from disk instead of reusing the sentinel.
+        let unsettled = Checkout::new("reuse-hashes-unsettled");
+        let unsettled_src = unsettled.root.join("crates/foo/src/lib.rs");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let (u_data, u_stamp) = read_with_stamp(&unsettled_src).unwrap();
+        let u_real_sha = sha256::hex_of(&u_data);
+        let u_stored_key = unsettled.f.paths.norm_input(unsettled_src.to_str().unwrap()).into_owned();
+        let mut unsettled_hashes = HashMap::new();
+        unsettled_hashes.insert(
+            u_stored_key.clone(),
+            Some(HashedInput {
+                sha: "e".repeat(64),
+                stamp: u_stamp,
+                read_started: UNIX_EPOCH,
+                cargo_lint: Some(false),
+            }),
+        );
+        let u_out = &unsettled.f.paths.out_dir;
+        let u_script = format!(
+            "printf 'rlib' > {u_out}/libfoo-abc.rlib; printf '%s\\n' '{u_out}/libfoo-abc.rlib: {src}' '' '{src}:' '' > {u_out}/foo-abc.d",
+            src = unsettled_src.display()
+        );
+        let u_store = Store::new(&unsettled.f.ctx.store_root);
+        let u_k1 = unsettled.key_in(&unsettled.cmd, &unsettled.root);
+        let u_inv = parse_invocation(&unsettled.cmd).unwrap();
+        let u_unit = Unit {
+            llvm_only_marker: None,
+            uses_forge: false,
+            ctx: &unsettled.f.ctx,
+            inv: &u_inv,
+            paths: &unsettled.f.paths,
+            store: &u_store,
+            k1: u_k1.clone(),
+            complete: true,
+            sdkroot: None,
+            clippy: false,
+        };
+        assert_eq!(u_unit.compile(&["/bin/sh".into()], &["-c".into(), u_script], &[], None, &unsettled_hashes), 0);
+        let (_, um) = u_store.manifests(&u_k1).next().unwrap();
+        assert_eq!(um.inputs, vec![(u_stored_key, u_real_sha)]);
     }
 
     #[test]

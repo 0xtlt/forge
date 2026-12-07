@@ -1,5 +1,10 @@
-//! Switching between plain `cargo` and `forge` in the same `./target` directory
-//! must rebuild rather than silently reusing the other compiler's artifacts.
+//! Shared `./target` interoperability between plain `cargo` and `forge`:
+//! - `cargo build` -> `forge build` rebuilds target codegen units with Forge.
+//! - `forge build` -> `forge build` (warm) performs 0 rebuilds.
+//! - `forge build` -> `cargo build` rebuilds target units cleanly with LLVM.
+//! - `cargo check` <-> `forge check` performs 0 rebuilds.
+//! - `cargo check` (rust-analyzer) <-> `forge build` preserves build scripts
+//!   and proc-macros with 0 rebuilds.
 #![cfg(unix)]
 
 use std::fs;
@@ -25,6 +30,17 @@ fn toolchain_rustc() -> PathBuf {
     }
 }
 
+fn host_triple() -> String {
+    let out = Command::new(toolchain_rustc()).arg("-vV").output().unwrap();
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("host: "))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
 impl Sandbox {
     fn new(name: &str) -> Sandbox {
         let dir = std::env::temp_dir().join(format!("forge-shared-target-{}-{name}", std::process::id()));
@@ -32,12 +48,78 @@ impl Sandbox {
         fs::create_dir_all(dir.join("proj/src")).unwrap();
         fs::write(
             dir.join("proj/Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[profile.dist]\ninherits = \"release\"\n",
         )
         .unwrap();
         fs::write(
             dir.join("proj/src/main.rs"),
             "#[inline(never)]\nfn work(n: u64) -> u64 {\n    let mut s = 0u64;\n    for i in 1..=n {\n        s = s.wrapping_add(i.wrapping_mul(i ^ 0x55aa));\n    }\n    s\n}\nfn main() {\n    println!(\"{}\", work(std::hint::black_box(100)));\n}\n",
+        )
+        .unwrap();
+        Sandbox(dir)
+    }
+
+    fn new_workspace(name: &str) -> Sandbox {
+        let dir = std::env::temp_dir().join(format!("forge-shared-target-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let proj = dir.join("proj");
+        for sub in ["pm_helper/src", "build_helper/src", "pm/src", "mylib/src", "app/src"] {
+            fs::create_dir_all(proj.join(sub)).unwrap();
+        }
+        fs::write(
+            proj.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"pm_helper\", \"build_helper\", \"pm\", \"mylib\", \"app\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("pm_helper/Cargo.toml"),
+            "[package]\nname = \"pm_helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(proj.join("pm_helper/src/lib.rs"), "pub fn literal() -> &'static str { \"42u64\" }\n").unwrap();
+        fs::write(
+            proj.join("build_helper/Cargo.toml"),
+            "[package]\nname = \"build_helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(proj.join("build_helper/src/lib.rs"), "pub fn greeting() -> &'static str { \"hello\" }\n").unwrap();
+        fs::write(
+            proj.join("pm/Cargo.toml"),
+            "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n[dependencies]\npm_helper = { path = \"../pm_helper\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("pm/src/lib.rs"),
+            "extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro]\npub fn answer(_: TokenStream) -> TokenStream { pm_helper::literal().parse().unwrap() }\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("mylib/Cargo.toml"),
+            "[package]\nname = \"mylib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("mylib/src/lib.rs"),
+            "#[inline(never)]\npub fn helper(n: u64) -> u64 { n.wrapping_mul(3).wrapping_add(1) }\n",
+        )
+        .unwrap();
+        let log_file = dir.join("build_script_runs.log");
+        fs::write(
+            proj.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\npm = { path = \"../pm\" }\nmylib = { path = \"../mylib\" }\n[build-dependencies]\nbuild_helper = { path = \"../build_helper\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("app/build.rs"),
+            format!(
+                "use std::io::Write;\nfn main() {{\n    let mut f = std::fs::OpenOptions::new().create(true).append(true).open({:?}).unwrap();\n    writeln!(f, \"run\").unwrap();\n    println!(\"cargo:rustc-env=GREETING={{}}\", build_helper::greeting());\n    println!(\"cargo:rerun-if-changed=build.rs\");\n}}\n",
+                log_file
+            ),
+        )
+        .unwrap();
+        fs::write(
+            proj.join("app/src/main.rs"),
+            "fn main() {\n    println!(\"{} {}\", env!(\"GREETING\"), mylib::helper(pm::answer!()));\n}\n",
         )
         .unwrap();
         Sandbox(dir)
@@ -54,13 +136,14 @@ impl Sandbox {
         cmd.env_remove("CI");
     }
 
-    fn cargo(&self, args: &[&str]) -> Output {
+    fn cargo(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(env!("CARGO"));
         Self::clean_env(&mut cmd);
         cmd.env("RUSTC", toolchain_rustc())
             .args(args)
             .current_dir(self.0.join("proj"))
             .env("CARGO_NET_OFFLINE", "true")
+            .envs(extra_env.iter().copied())
             .output()
             .unwrap()
     }
@@ -87,8 +170,14 @@ impl Sandbox {
             .unwrap()
     }
 
-    fn binary_path(&self) -> PathBuf {
-        self.0.join("proj/target/release/demo")
+    fn binary_path(&self, rel: &str) -> PathBuf {
+        self.0.join("proj").join(rel)
+    }
+
+    fn build_script_runs(&self) -> usize {
+        fs::read_to_string(self.0.join("build_script_runs.log"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
     }
 }
 
@@ -132,45 +221,57 @@ fn find_matching_backend() -> Option<PathBuf> {
 fn cargo_and_forge_rebuild_when_sharing_target_dir() {
     let sb = Sandbox::new("release");
     let backend = find_matching_backend();
+    let bin = sb.binary_path("target/release/demo");
 
     // 1. Plain `cargo build --release` populates `./target`.
-    let cargo_first = sb.cargo(&["build", "--release", "--offline"]);
+    let cargo_first = sb.cargo(&["build", "--release", "--offline"], &[]);
     let cargo_first_err = String::from_utf8_lossy(&cargo_first.stderr);
     assert!(cargo_first.status.success(), "{cargo_first_err}");
     assert!(cargo_first_err.contains("Compiling demo"), "{cargo_first_err}");
-    let cargo_bytes = fs::read(sb.binary_path()).unwrap();
-    let expected_out = Command::new(sb.binary_path()).output().unwrap();
+    let cargo_bytes = fs::read(&bin).unwrap();
+    let expected_out = Command::new(&bin).output().unwrap();
     assert!(expected_out.status.success());
 
-    // 2. `forge build --release --no-store` in the SAME `./target` must rebuild
-    //    instead of silently reusing Cargo's LLVM artifact.
-    let forge_first = sb.forge(&["build", "--release", "--no-store", "--offline"], backend.as_deref(), &[]);
+    // 2. `forge build --release --llvm` must NOT invalidate Cargo's LLVM build.
+    let forge_llvm = sb.forge(&["build", "--release", "--no-store", "--offline"], None, &[]);
+    let forge_llvm_err = String::from_utf8_lossy(&forge_llvm.stderr);
+    assert!(forge_llvm.status.success(), "{forge_llvm_err}");
+    assert!(
+        !forge_llvm_err.contains("Compiling demo"),
+        "forge --llvm needlessly rebuilt plain cargo LLVM artifact:\n{forge_llvm_err}"
+    );
+
+    let Some(plugin) = backend.as_deref() else {
+        return;
+    };
+
+    // 3. `forge build --release --no-store` in the SAME `./target` must rebuild
+    //    with Forge instead of silently reusing Cargo's LLVM artifact.
+    let forge_first = sb.forge(&["build", "--release", "--no-store", "--offline"], Some(plugin), &[]);
     let forge_first_err = String::from_utf8_lossy(&forge_first.stderr);
     assert!(forge_first.status.success(), "{forge_first_err}");
     assert!(forge_first_err.contains("Compiling demo"), "forge reused cargo's target artifact:\n{forge_first_err}");
-    let forge_bytes = fs::read(sb.binary_path()).unwrap();
-    if backend.is_some() {
-        assert_ne!(forge_bytes, cargo_bytes, "expected distinct binary from Forge backend vs Cargo LLVM");
-    }
-    let forge_run = Command::new(sb.binary_path()).output().unwrap();
+    let forge_bytes = fs::read(&bin).unwrap();
+    assert_ne!(forge_bytes, cargo_bytes, "expected distinct binary from Forge backend vs Cargo LLVM");
+    let forge_run = Command::new(&bin).output().unwrap();
     assert_eq!(forge_run.stdout, expected_out.stdout);
 
-    // 3. A second `forge build --release --no-store` is a warm no-op.
-    let forge_warm = sb.forge(&["build", "--release", "--no-store", "--offline"], backend.as_deref(), &[]);
+    // 4. A second `forge build --release --no-store` is a warm no-op (0 rebuilds).
+    let forge_warm = sb.forge(&["build", "--release", "--no-store", "--offline"], Some(plugin), &[]);
     let forge_warm_err = String::from_utf8_lossy(&forge_warm.stderr);
     assert!(forge_warm.status.success(), "{forge_warm_err}");
     assert!(!forge_warm_err.contains("Compiling demo"), "unexpected rebuild on warm forge build:\n{forge_warm_err}");
 
-    // 4. Switching back from `forge` to plain `cargo` rebuilds cleanly.
-    let cargo_second = sb.cargo(&["build", "--release", "--offline"]);
+    // 5. Switching back from `forge` to plain `cargo` rebuilds cleanly with LLVM.
+    let cargo_second = sb.cargo(&["build", "--release", "--offline"], &[]);
     let cargo_second_err = String::from_utf8_lossy(&cargo_second.stderr);
     assert!(cargo_second.status.success(), "{cargo_second_err}");
     assert!(cargo_second_err.contains("Compiling demo"), "cargo did not rebuild after forge:\n{cargo_second_err}");
 
-    // 5. `FORGE_NO_PROBE_CACHE=1` also appends the wrapper marker and rebuilds.
+    // 6. `FORGE_NO_PROBE_CACHE=1` also rebuilds with Forge.
     let forge_nocache = sb.forge(
         &["build", "--release", "--no-store", "--offline"],
-        backend.as_deref(),
+        Some(plugin),
         &[("FORGE_NO_PROBE_CACHE", "1")],
     );
     let forge_nocache_err = String::from_utf8_lossy(&forge_nocache.stderr);
@@ -179,4 +280,154 @@ fn cargo_and_forge_rebuild_when_sharing_target_dir() {
         forge_nocache_err.contains("Compiling demo"),
         "forge with FORGE_NO_PROBE_CACHE=1 reused cargo's artifact:\n{forge_nocache_err}"
     );
+    assert_ne!(fs::read(&bin).unwrap(), cargo_bytes);
+}
+
+#[test]
+fn cargo_check_and_forge_check_never_thrash() {
+    let sb = Sandbox::new_workspace("check-loop");
+    let backend = find_matching_backend();
+
+    let first = sb.cargo(&["check", "--offline"], &[]);
+    let first_err = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "{first_err}");
+    assert_eq!(sb.build_script_runs(), 1);
+
+    for round in 0..2 {
+        let fc = sb.forge(&["check", "--no-store", "--offline"], backend.as_deref(), &[]);
+        let fc_err = String::from_utf8_lossy(&fc.stderr);
+        assert!(fc.status.success(), "round {round} forge check failed:\n{fc_err}");
+        assert!(
+            !fc_err.contains("Compiling") && !fc_err.contains("Checking"),
+            "round {round} forge check rebuilt after cargo check:\n{fc_err}"
+        );
+
+        let cc = sb.cargo(&["check", "--offline"], &[]);
+        let cc_err = String::from_utf8_lossy(&cc.stderr);
+        assert!(cc.status.success(), "round {round} cargo check failed:\n{cc_err}");
+        assert!(
+            !cc_err.contains("Compiling") && !cc_err.contains("Checking"),
+            "round {round} cargo check rebuilt after forge check:\n{cc_err}"
+        );
+    }
+    assert_eq!(sb.build_script_runs(), 1, "build.rs should never re-run across check switches");
+}
+
+#[test]
+fn cargo_check_and_forge_build_share_build_scripts_and_proc_macros() {
+    let sb = Sandbox::new_workspace("ra-build-loop");
+    let backend = find_matching_backend();
+
+    // 1. rust-analyzer (`cargo check -p app`) populates build.rs + proc-macro + check metadata.
+    let cc1 = sb.cargo(&["check", "-p", "app", "--offline"], &[]);
+    let cc1_err = String::from_utf8_lossy(&cc1.stderr);
+    assert!(cc1.status.success(), "{cc1_err}");
+    assert_eq!(sb.build_script_runs(), 1);
+
+    // 2. `forge build -p app` compiles only target units (`mylib`, `app`) without
+    //    rebuilding or re-running `build.rs` or recompiling `pm` / `pm_helper` / `build_helper`.
+    let fb1 = sb.forge(&["build", "-p", "app", "--no-store", "--offline"], backend.as_deref(), &[]);
+    let fb1_err = String::from_utf8_lossy(&fb1.stderr);
+    assert!(fb1.status.success(), "{fb1_err}");
+    assert!(!fb1_err.contains("Compiling pm"), "proc-macro rebuilt on forge build:\n{fb1_err}");
+    assert!(!fb1_err.contains("Compiling build_helper"), "build-dep rebuilt on forge build:\n{fb1_err}");
+    assert_eq!(sb.build_script_runs(), 1, "build.rs re-ran on forge build:\n{fb1_err}");
+    let out = Command::new(sb.binary_path("target/debug/app")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello 127");
+
+    // 3. Repeated `cargo check -p app` <-> `forge build -p app` switches must do 0 rebuilds.
+    for round in 0..2 {
+        let cc = sb.cargo(&["check", "-p", "app", "--offline"], &[]);
+        let cc_err = String::from_utf8_lossy(&cc.stderr);
+        assert!(cc.status.success(), "round {round} cargo check:\n{cc_err}");
+        assert!(
+            !cc_err.contains("Compiling") && !cc_err.contains("Checking"),
+            "round {round} cargo check rebuilt after forge build:\n{cc_err}"
+        );
+
+        let fb = sb.forge(&["build", "-p", "app", "--no-store", "--offline"], backend.as_deref(), &[]);
+        let fb_err = String::from_utf8_lossy(&fb.stderr);
+        assert!(fb.status.success(), "round {round} forge build:\n{fb_err}");
+        assert!(
+            !fb_err.contains("Compiling"),
+            "round {round} warm forge build rebuilt after cargo check:\n{fb_err}"
+        );
+    }
+    assert_eq!(sb.build_script_runs(), 1, "build.rs re-ran during check <-> build loop");
+
+    let Some(plugin) = backend.as_deref() else {
+        return;
+    };
+
+    // 4. Switching to plain `cargo build -p app` rebuilds target units with LLVM
+    //    (still leaving build.rs and proc-macro untouched), and switching back to
+    //    `forge build -p app` rebuilds only target units with Forge.
+    let cb = sb.cargo(&["build", "-p", "app", "--offline"], &[]);
+    let cb_err = String::from_utf8_lossy(&cb.stderr);
+    assert!(cb.status.success(), "{cb_err}");
+    assert!(cb_err.contains("Compiling mylib") && cb_err.contains("Compiling app"), "{cb_err}");
+    assert!(!cb_err.contains("Compiling pm"), "{cb_err}");
+    assert_eq!(sb.build_script_runs(), 1);
+    let llvm_bytes = fs::read(sb.binary_path("target/debug/app")).unwrap();
+
+    let fb2 = sb.forge(&["build", "-p", "app", "--no-store", "--offline"], Some(plugin), &[]);
+    let fb2_err = String::from_utf8_lossy(&fb2.stderr);
+    assert!(fb2.status.success(), "{fb2_err}");
+    assert!(fb2_err.contains("Compiling mylib") && fb2_err.contains("Compiling app"), "{fb2_err}");
+    assert!(!fb2_err.contains("Compiling pm"), "proc-macro rebuilt on cargo->forge switch:\n{fb2_err}");
+    assert!(!fb2_err.contains("Compiling build_helper"), "build-dep rebuilt on cargo->forge switch:\n{fb2_err}");
+    assert_eq!(sb.build_script_runs(), 1, "build.rs re-ran on cargo->forge switch:\n{fb2_err}");
+    assert_ne!(fs::read(sb.binary_path("target/debug/app")).unwrap(), llvm_bytes);
+}
+
+#[test]
+fn shared_target_handles_custom_profile_target_triple_and_target_dir() {
+    let Some(plugin) = find_matching_backend() else {
+        return;
+    };
+    let sb = Sandbox::new("edge-cases");
+    let triple = host_triple();
+
+    // 1. Custom profile (`--profile dist`).
+    let c_prof = sb.cargo(&["build", "--profile", "dist", "--offline"], &[]);
+    assert!(c_prof.status.success(), "{}", String::from_utf8_lossy(&c_prof.stderr));
+    let prof_bin = sb.binary_path("target/dist/demo");
+    let c_prof_bytes = fs::read(&prof_bin).unwrap();
+    let f_prof = sb.forge(&["build", "--profile", "dist", "--no-store", "--offline"], Some(&plugin), &[]);
+    let f_prof_err = String::from_utf8_lossy(&f_prof.stderr);
+    assert!(f_prof.status.success(), "{f_prof_err}");
+    assert!(f_prof_err.contains("Compiling demo"), "custom profile reused cargo artifact:\n{f_prof_err}");
+    assert_ne!(fs::read(&prof_bin).unwrap(), c_prof_bytes);
+    let f_prof_warm = sb.forge(&["build", "--profile", "dist", "--no-store", "--offline"], Some(&plugin), &[]);
+    assert!(!String::from_utf8_lossy(&f_prof_warm.stderr).contains("Compiling demo"));
+
+    // 2. Explicit `--target <triple>`.
+    let c_tgt = sb.cargo(&["build", "--release", "--target", &triple, "--offline"], &[]);
+    assert!(c_tgt.status.success(), "{}", String::from_utf8_lossy(&c_tgt.stderr));
+    let tgt_bin = sb.binary_path(&format!("target/{triple}/release/demo"));
+    let c_tgt_bytes = fs::read(&tgt_bin).unwrap();
+    let f_tgt = sb.forge(&["build", "--release", "--target", &triple, "--no-store", "--offline"], Some(&plugin), &[]);
+    let f_tgt_err = String::from_utf8_lossy(&f_tgt.stderr);
+    assert!(f_tgt.status.success(), "{f_tgt_err}");
+    assert!(f_tgt_err.contains("Compiling demo"), "--target reused cargo artifact:\n{f_tgt_err}");
+    assert_ne!(fs::read(&tgt_bin).unwrap(), c_tgt_bytes);
+    let f_tgt_warm = sb.forge(&["build", "--release", "--target", &triple, "--no-store", "--offline"], Some(&plugin), &[]);
+    assert!(!String::from_utf8_lossy(&f_tgt_warm.stderr).contains("Compiling demo"));
+
+    // 3. Explicit `--target-dir` and `CARGO_TARGET_DIR`.
+    let alt_dir = sb.0.join("alt-target");
+    let alt_str = alt_dir.to_str().unwrap();
+    let c_alt = sb.cargo(&["build", "--release", "--target-dir", alt_str, "--offline"], &[]);
+    assert!(c_alt.status.success(), "{}", String::from_utf8_lossy(&c_alt.stderr));
+    let alt_bin = alt_dir.join("release/demo");
+    let c_alt_bytes = fs::read(&alt_bin).unwrap();
+    let f_alt = sb.forge(
+        &["build", "--release", "--no-store", "--offline"],
+        Some(&plugin),
+        &[("CARGO_TARGET_DIR", alt_str)],
+    );
+    let f_alt_err = String::from_utf8_lossy(&f_alt.stderr);
+    assert!(f_alt.status.success(), "{f_alt_err}");
+    assert!(f_alt_err.contains("Compiling demo"), "CARGO_TARGET_DIR reused cargo artifact:\n{f_alt_err}");
+    assert_ne!(fs::read(&alt_bin).unwrap(), c_alt_bytes);
 }

@@ -9,7 +9,7 @@
 //! untouched.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 #[cfg(unix)]
@@ -72,6 +72,12 @@ pub fn kind_of(subcommand: &str) -> Kind {
         "check" | "c" | "clippy" | "doc" | "d" | "rustdoc" | "fix" | "package" | "publish" => Kind::Check,
         _ => Kind::Plain,
     }
+}
+
+/// Frontend-only subcommands (`check`, `clippy`, `doc`, `fix`) that do not
+/// perform full target codegen verification builds (unlike `package`/`publish`).
+pub(crate) fn is_frontend_check(subcommand: Option<&str>) -> bool {
+    matches!(subcommand, Some("check" | "c" | "clippy" | "doc" | "d" | "rustdoc" | "fix"))
 }
 
 /// Global options affecting Cargo configuration discovery.
@@ -396,10 +402,10 @@ fn config_jobs(args: &CargoArgs, tc: &Toolchain) -> Option<String> {
 }
 
 /// What `--power`, `-j` and their variables come to.
-fn power_plan(parsed: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(Budget, Jobs), String> {
+fn power_plan(parsed: &CargoArgs, tc: &Toolchain) -> Result<(Budget, Jobs), String> {
     let var = |name: &str| std::env::var(name).ok();
     let mode = Mode::choose(parsed.power.as_deref(), var("FORGE_POWER").as_deref())?;
-    let budget = Budget::of_for(mode, kind, &Host).with_threads(var("FORGE_THREADS").as_deref())?;
+    let budget = Budget::of_for(mode, is_frontend_check(parsed.subcommand.as_deref()), &Host).with_threads(var("FORGE_THREADS").as_deref())?;
     let forge = var("FORGE_JOBS").filter(|v| !v.trim().is_empty());
     let cargo = if parsed.jobs.is_some() || forge.is_some() { None } else { config_jobs(parsed, tc) };
     let settings = JobSettings {
@@ -2357,7 +2363,11 @@ fn fast_workspace_rlib_selection(dir: &Path, workspace: bool, packages: &[&str])
             for entry in entries {
                 let Ok(entry) = entry else { return None };
                 let path = entry.path();
-                if !path.is_dir() || entry.file_name().to_str().is_none() {
+                if !path.is_dir() {
+                    continue;
+                }
+                if entry.file_name().to_str().is_none() {
+                    complete = false;
                     continue;
                 }
                 if path.join("Cargo.toml").is_file() {
@@ -2628,6 +2638,544 @@ fn private_session() -> Option<(crate::private_tmp::PrivateDir, PathBuf)> {
     Some((dir, log))
 }
 
+/// Resolves Cargo's build directory (where `.fingerprint/` or `build/<pkg>/<hash>/`
+/// lives) for this invocation. Uses fast local checks first and only queries
+/// Cargo config when config files or `--config` overrides mention `build-dir` or
+/// `target-dir`.
+fn resolve_build_dir(parsed: &CargoArgs, cwd: &Path, project_dir: &Path, tc: &Toolchain) -> PathBuf {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let expand_dir = |raw: PathBuf| -> PathBuf {
+        if let Some(s) = raw.to_str()
+            && s.contains("{workspace-root}")
+            && let Some(root) = workspace_root(project_dir)
+        {
+            return PathBuf::from(s.replace("{workspace-root}", &root.to_string_lossy()));
+        }
+        cwd.join(raw)
+    };
+    if let Some(dir) = var("CARGO_BUILD_BUILD_DIR") {
+        return expand_dir(dir);
+    }
+    let config_mentions = |needle: &str| {
+        parsed.config_args.overrides.iter().any(|o| o.contains(needle) || Path::new(o).is_file())
+            || cargo_config_mentions_from(cwd, &[needle])
+    };
+    let query_dir = |key: &str| -> Option<PathBuf> {
+        let place = ConfigPlace::of(parsed).ok()?;
+        match query_config(tc, &parsed.config_args, &place, key) {
+            Ok(Some(Json::Str(s))) if !s.is_empty() => Some(expand_dir(PathBuf::from(s))),
+            _ => None,
+        }
+    };
+    if config_mentions("build-dir")
+        && let Some(dir) = query_dir("build.build-dir")
+    {
+        return dir;
+    }
+    if let Some(dir) = target_dir_arg(&parsed.cargo)
+        .or_else(|| var("CARGO_TARGET_DIR"))
+        .or_else(|| var("CARGO_BUILD_TARGET_DIR"))
+    {
+        return cwd.join(dir);
+    }
+    if config_mentions("target-dir")
+        && let Some(dir) = query_dir("build.target-dir")
+    {
+        return dir;
+    }
+    workspace_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf()).join("target")
+}
+
+fn profile_dir_name<'a>(manifest: Option<&'a toml_edit::Document<String>>, profile: &'a str) -> &'a str {
+    if let Some(name) = manifest
+        .and_then(|doc| doc.get("profile"))
+        .and_then(|p| p.get(profile))
+        .and_then(|p| p.get("dir-name"))
+        .and_then(|v| v.as_str())
+    {
+        return name;
+    }
+    match profile {
+        "dev" | "test" => "debug",
+        "bench" => "release",
+        name => name,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnitLayout {
+    FineGrained,
+    Classic,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnitClass {
+    CheckOnly,
+    BuildScript,
+    ProcMacro,
+    Lib,
+    TargetCodegen,
+}
+
+struct DiscoveredUnit {
+    out_dir: Option<PathBuf>,
+    unit_hash: String,
+    fp_stem: String,
+    hash_file: PathBuf,
+    json_file: PathBuf,
+    has_forge_dep: bool,
+    layout: UnitLayout,
+}
+
+struct FingerprintMeta {
+    profile: u64,
+    deps: Vec<String>,
+}
+
+fn is_hex16(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_fingerprint_json(path: &Path) -> Option<FingerprintMeta> {
+    let text = fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let profile = val.get("profile")?.as_u64()?;
+    let deps = val
+        .get("deps")
+        .and_then(|d| d.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_array()?.get(1)?.as_str().map(|s| s.replace('-', "_")))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(FingerprintMeta { profile, deps })
+}
+
+fn proc_macro_cache_file(artifact: &Path) -> PathBuf {
+    let mut name = artifact.file_name().unwrap_or_default().to_os_string();
+    name.push(".proc-macro");
+    artifact.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name)
+}
+
+fn is_proc_macro_dylib(path: &Path) -> bool {
+    let started = SystemTime::now();
+    let cache = proc_macro_cache_file(path);
+    if let Ok(md) = fs::metadata(path)
+        && store::settled(&md, started)
+        && let Some(cur_stamp) = crate::wrapper::extern_stamp(&md)
+        && let Ok(text) = fs::read_to_string(&cache)
+        && let Some(rest) = text.trim_end().strip_prefix("1\t")
+        && let Some((flag, recorded_stamp)) = rest.split_once('\t')
+        && recorded_stamp == cur_stamp
+    {
+        match flag {
+            "0" => return false,
+            "1" => return true,
+            _ => {}
+        }
+    }
+    let Ok((data, stamp)) = crate::wrapper::read_with_stamp(path) else {
+        return false;
+    };
+    let is_pm = crate::wrapper::contains(&data, b"__rustc_proc_macro_decls_");
+    if let Some(st) = stamp {
+        let _ = crate::wrapper::write_artifact_record(&cache, &format!("1\t{}\t{st}\n", is_pm as u8));
+    }
+    is_pm
+}
+
+fn depfile_target_paths(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((target, deps)) = line.split_once(": ") else { continue };
+        if deps.trim().is_empty() {
+            continue;
+        }
+        out.push(PathBuf::from(target.replace("\\ ", " ")));
+    }
+    out
+}
+
+fn classify_artifact_paths(paths: impl IntoIterator<Item = PathBuf>, fp_stem: &str) -> UnitClass {
+    let mut has_codegen = false;
+    let mut has_rmeta = false;
+    let mut non_dylib_codegen = false;
+    let mut dylib_artifact: Option<PathBuf> = None;
+
+    for path in paths {
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else { continue };
+        if name.starts_with('.') || name.ends_with(".dll.lib") {
+            continue;
+        }
+        match path.extension().and_then(OsStr::to_str) {
+            Some("d" | "pdb" | "dwp" | "forge-lto" | "o" | "obj" | "exp") => {}
+            Some("rmeta") => has_rmeta = true,
+            Some("dylib" | "so" | "dll") => {
+                has_codegen = true;
+                dylib_artifact = Some(path);
+            }
+            _ => {
+                has_codegen = true;
+                non_dylib_codegen = true;
+            }
+        }
+    }
+
+    if !has_codegen {
+        return UnitClass::CheckOnly;
+    }
+    if !has_rmeta && !non_dylib_codegen && dylib_artifact.as_deref().is_some_and(is_proc_macro_dylib) {
+        return UnitClass::ProcMacro;
+    }
+    if fp_stem.starts_with("lib-") {
+        UnitClass::Lib
+    } else {
+        UnitClass::TargetCodegen
+    }
+}
+
+fn discover_units_in_fp_dir(
+    fp_dir: &Path,
+    out_dir: Option<PathBuf>,
+    unit_hash: &str,
+    layout: UnitLayout,
+    out: &mut Vec<DiscoveredUnit>,
+) {
+    let Ok(entries) = fs::read_dir(fp_dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(fp_stem) = name.strip_suffix(".json") else { continue };
+        if fp_stem.starts_with("run-build-script-") || fp_stem.starts_with("doc-") {
+            continue;
+        }
+        let hash_file = fp_dir.join(fp_stem);
+        if !hash_file.is_file() {
+            continue;
+        }
+        let dep_file = fp_dir.join(format!("dep-{fp_stem}"));
+        let Ok(dep_bytes) = fs::read(&dep_file) else { continue };
+        let has_forge_dep = crate::wrapper::contains(&dep_bytes, b"__FORGE_CONFIG_ID");
+        out.push(DiscoveredUnit {
+            out_dir: out_dir.clone(),
+            unit_hash: unit_hash.to_owned(),
+            fp_stem: fp_stem.to_owned(),
+            hash_file,
+            json_file: entry.path(),
+            has_forge_dep,
+            layout,
+        });
+    }
+}
+
+fn index_classic_depfiles(dir: &Path, is_example: bool, map: &mut HashMap<(bool, String), PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(stem) = name.strip_suffix(".d") else { continue };
+        let Some((_, hash)) = stem.rsplit_once('-') else { continue };
+        if is_hex16(hash) {
+            map.insert((is_example, hash.to_owned()), entry.path());
+        }
+    }
+}
+
+fn classify_unit(u: &DiscoveredUnit, classic_depfiles: &HashMap<(bool, String), PathBuf>) -> UnitClass {
+    if u.fp_stem.starts_with("build-script-") {
+        return UnitClass::BuildScript;
+    }
+    match u.layout {
+        UnitLayout::FineGrained => {
+            let Some(out_dir) = u.out_dir.as_deref() else { return UnitClass::CheckOnly };
+            let Ok(entries) = fs::read_dir(out_dir) else { return UnitClass::CheckOnly };
+            let paths = entries.flatten().filter_map(|e| {
+                let ft = e.file_type().ok()?;
+                (!ft.is_dir()).then(|| e.path())
+            });
+            classify_artifact_paths(paths, &u.fp_stem)
+        }
+        UnitLayout::Classic => {
+            let is_example = u.fp_stem.starts_with("example-");
+            let Some(dep_path) = classic_depfiles.get(&(is_example, u.unit_hash.clone())) else {
+                return UnitClass::CheckOnly;
+            };
+            let Ok(text) = fs::read_to_string(dep_path) else { return UnitClass::CheckOnly };
+            classify_artifact_paths(depfile_target_paths(&text), &u.fp_stem)
+        }
+    }
+}
+
+/// Invalidates Cargo fingerprints for target codegen units in `profile_dir`
+/// that were built by plain `cargo` (LLVM, lacking `__FORGE_CONFIG_ID` in their
+/// recorded dep-info), while preserving check-only `.rmeta` units, build
+/// scripts, proc-macros (unless `include_host_macros`), and host-only
+/// dependencies so `cargo check` ↔ `forge check` and `cargo check` ↔ `forge build`
+/// never thrash.
+fn invalidate_plain_cargo_units(profile_dir: &Path, include_host_macros: bool, host_macros_only: bool) {
+    if !profile_dir.is_dir() {
+        return;
+    }
+    let mut units = Vec::new();
+    // Cargo 1.100+ fine-grained layout: `<profile>/build/<pkg>/<hash>/{fingerprint,out}`.
+    let build_dir = profile_dir.join("build");
+    if let Ok(pkgs) = fs::read_dir(&build_dir) {
+        for pkg in pkgs.flatten() {
+            let pkg_path = pkg.path();
+            if !pkg_path.is_dir() {
+                continue;
+            }
+            let Ok(hashes) = fs::read_dir(&pkg_path) else { continue };
+            for hash_entry in hashes.flatten() {
+                let hash_name = hash_entry.file_name();
+                let Some(unit_hash) = hash_name.to_str() else { continue };
+                let fp_dir = hash_entry.path().join("fingerprint");
+                if fp_dir.is_dir() {
+                    discover_units_in_fp_dir(
+                        &fp_dir,
+                        Some(hash_entry.path().join("out")),
+                        unit_hash,
+                        UnitLayout::FineGrained,
+                        &mut units,
+                    );
+                }
+            }
+        }
+    }
+    // Classic Cargo layout: `<profile>/.fingerprint/<pkg>-<hash>/` + `deps/`.
+    let fp_root = profile_dir.join(".fingerprint");
+    if let Ok(entries) = fs::read_dir(&fp_root) {
+        for entry in entries.flatten() {
+            let dir_path = entry.path();
+            if !dir_path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some((_, unit_hash)) = name.rsplit_once('-') else { continue };
+            if !is_hex16(unit_hash) {
+                continue;
+            }
+            discover_units_in_fp_dir(&dir_path, None, unit_hash, UnitLayout::Classic, &mut units);
+        }
+    }
+    // Fast path: every unit in this profile directory already came from Forge.
+    if !units.iter().any(|u| !u.has_forge_dep) {
+        return;
+    }
+
+    let mut classic_depfiles = HashMap::new();
+    if units.iter().any(|u| !u.has_forge_dep && u.layout == UnitLayout::Classic) {
+        index_classic_depfiles(&profile_dir.join("deps"), false, &mut classic_depfiles);
+        index_classic_depfiles(&profile_dir.join("examples"), true, &mut classic_depfiles);
+    }
+
+    let mut classes: Vec<Option<UnitClass>> = vec![None; units.len()];
+    let mut has_non_forge_lib = false;
+    let mut has_non_forge_candidate = false;
+    for (i, u) in units.iter().enumerate() {
+        if u.has_forge_dep {
+            continue;
+        }
+        let cls = classify_unit(u, &classic_depfiles);
+        classes[i] = Some(cls);
+        match cls {
+            UnitClass::Lib => {
+                has_non_forge_lib = true;
+                has_non_forge_candidate = true;
+            }
+            UnitClass::TargetCodegen if !host_macros_only => has_non_forge_candidate = true,
+            UnitClass::ProcMacro if include_host_macros => has_non_forge_candidate = true,
+            _ => {}
+        }
+    }
+    if !has_non_forge_candidate {
+        return;
+    }
+
+    // If there are no non-forge `Lib` units, every remaining non-forge unit is
+    // already unambiguously classified without parsing fingerprint JSONs.
+    if !has_non_forge_lib {
+        for (i, u) in units.iter().enumerate() {
+            if u.has_forge_dep {
+                continue;
+            }
+            let invalidate = match classes[i] {
+                Some(UnitClass::TargetCodegen) => !host_macros_only,
+                Some(UnitClass::ProcMacro) => include_host_macros,
+                _ => false,
+            };
+            if invalidate {
+                let _ = fs::remove_file(&u.hash_file);
+            }
+        }
+        return;
+    }
+
+    // Classify forge-built units too so we can see target profiles and target
+    // dependency edges even when only a library dependency was rebuilt by plain cargo.
+    if units.iter().any(|u| u.has_forge_dep && u.layout == UnitLayout::Classic) && classic_depfiles.is_empty() {
+        index_classic_depfiles(&profile_dir.join("deps"), false, &mut classic_depfiles);
+        index_classic_depfiles(&profile_dir.join("examples"), true, &mut classic_depfiles);
+    }
+    for (i, u) in units.iter().enumerate() {
+        if u.has_forge_dep {
+            classes[i] = Some(classify_unit(u, &classic_depfiles));
+        }
+    }
+
+    let metas: Vec<Option<FingerprintMeta>> = units
+        .iter()
+        .enumerate()
+        .map(|(i, u)| match classes[i] {
+            Some(UnitClass::CheckOnly) | None => None,
+            _ => parse_fingerprint_json(&u.json_file),
+        })
+        .collect();
+
+    let mut target_profiles: HashSet<u64> = HashSet::new();
+    let mut build_script_profiles: HashSet<u64> = HashSet::new();
+    let mut libs_by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, u) in units.iter().enumerate() {
+        let Some(meta) = metas[i].as_ref() else { continue };
+        match classes[i] {
+            Some(UnitClass::TargetCodegen) => {
+                target_profiles.insert(meta.profile);
+            }
+            Some(UnitClass::BuildScript) => {
+                build_script_profiles.insert(meta.profile);
+            }
+            Some(UnitClass::Lib) => {
+                if let Some(name) = u.fp_stem.strip_prefix("lib-") {
+                    libs_by_name.entry(name.replace('-', "_")).or_default().push(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    build_script_profiles.retain(|p| !target_profiles.contains(p));
+
+    let bfs_libs = |seeds: Vec<usize>, match_same_profile_only: bool| -> HashSet<usize> {
+        let mut visited: HashSet<usize> = HashSet::new();
+        let mut queue: VecDeque<usize> = seeds.into_iter().collect();
+        while let Some(cur) = queue.pop_front() {
+            let Some(meta) = metas[cur].as_ref() else { continue };
+            for dep in &meta.deps {
+                let Some(candidates) = libs_by_name.get(dep) else { continue };
+                for &idx in candidates {
+                    let Some(dep_meta) = metas[idx].as_ref() else { continue };
+                    let profile_ok = if match_same_profile_only {
+                        dep_meta.profile == meta.profile
+                    } else {
+                        dep_meta.profile == meta.profile || !target_profiles.contains(&dep_meta.profile)
+                    };
+                    if profile_ok && visited.insert(idx) {
+                        queue.push_back(idx);
+                    }
+                }
+            }
+        }
+        visited
+    };
+
+    let bs_seeds: Vec<usize> = classes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| (*c == Some(UnitClass::BuildScript)).then_some(i))
+        .collect();
+    let pm_seeds: Vec<usize> = classes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| (*c == Some(UnitClass::ProcMacro)).then_some(i))
+        .collect();
+    let build_script_reachable = bfs_libs(bs_seeds, false);
+    let proc_macro_reachable = bfs_libs(pm_seeds, false);
+
+    let mut target_seeds: Vec<usize> = Vec::new();
+    for (i, c) in classes.iter().enumerate() {
+        match c {
+            Some(UnitClass::TargetCodegen) => target_seeds.push(i),
+            Some(UnitClass::Lib) => {
+                let Some(meta) = metas[i].as_ref() else { continue };
+                let is_host_dep = build_script_reachable.contains(&i)
+                    || proc_macro_reachable.contains(&i)
+                    || build_script_profiles.contains(&meta.profile);
+                if !is_host_dep || target_profiles.contains(&meta.profile) {
+                    target_seeds.push(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut target_reachable = bfs_libs(target_seeds.clone(), true);
+    target_reachable.extend(target_seeds);
+
+    for (i, u) in units.iter().enumerate() {
+        if u.has_forge_dep {
+            continue;
+        }
+        let invalidate = match classes[i] {
+            Some(UnitClass::CheckOnly) | Some(UnitClass::BuildScript) | None => false,
+            Some(UnitClass::ProcMacro) => include_host_macros,
+            Some(UnitClass::TargetCodegen) => !host_macros_only,
+            Some(UnitClass::Lib) => {
+                let profile = metas[i].as_ref().map(|m| m.profile);
+                let is_pm_host_lib = proc_macro_reachable.contains(&i) && !build_script_reachable.contains(&i);
+                let is_host_only = !target_reachable.contains(&i)
+                    && !profile.is_some_and(|p| target_profiles.contains(&p))
+                    && (profile.is_some_and(|p| build_script_profiles.contains(&p))
+                        || build_script_reachable.contains(&i)
+                        || proc_macro_reachable.contains(&i));
+                if host_macros_only {
+                    is_pm_host_lib
+                } else if include_host_macros {
+                    !is_host_only || is_pm_host_lib
+                } else {
+                    !is_host_only
+                }
+            }
+        };
+        if invalidate {
+            let _ = fs::remove_file(&u.hash_file);
+        }
+    }
+}
+
+fn invalidate_plain_cargo_fingerprints(
+    parsed: &CargoArgs,
+    cwd: &Path,
+    project_dir: &Path,
+    tc: &Toolchain,
+    manifest: Option<&toml_edit::Document<String>>,
+    targets: &[String],
+    include_host_macros: bool,
+) {
+    let build_dir = resolve_build_dir(parsed, cwd, project_dir, tc);
+    let prof = profile_dir_name(manifest, &parsed.profile);
+    if targets.is_empty() {
+        invalidate_plain_cargo_units(&build_dir.join(prof), include_host_macros, false);
+        return;
+    }
+    for t in targets {
+        let triple_dir = if t.ends_with(".json") {
+            Path::new(t).file_stem().map(OsStr::to_os_string)
+        } else {
+            Some(OsString::from(t))
+        };
+        if let Some(triple_dir) = triple_dir {
+            invalidate_plain_cargo_units(&build_dir.join(triple_dir).join(prof), false, false);
+        }
+    }
+    if include_host_macros {
+        invalidate_plain_cargo_units(&build_dir.join(prof), true, true);
+    }
+}
+
 /// Runs the cargo command `parsed` with the backend, the store and the
 /// parallel frontend set up. A path install builds only its selected
 /// binaries and consumes Cargo's JSON artifact messages.
@@ -2647,7 +3195,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             return CargoRun { code: 101, stdout: String::new(), rustc_version: String::new() };
         }
     };
-    let (budget, jobs) = match power_plan(parsed, kind, &tc) {
+    let (budget, jobs) = match power_plan(parsed, &tc) {
         Ok(plan) => plan,
         Err(e) => {
             eprintln!("forge: {e}");
@@ -2659,7 +3207,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // symlink planted by another user (see `private_tmp`).
     let session_dir = private_session();
     let session_path = session_dir.as_ref().map(|(_, log)| log.clone());
-    let link_tools = if kind == Kind::Check {
+    let link_tools = if is_frontend_check(parsed.subcommand.as_deref()) {
         LinkTools(None)
     } else {
         session_path.as_deref().map_or(LinkTools(None), LinkTools::find)
@@ -2844,6 +3392,21 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 host_state = Some(state);
             } else if host_macros {
                 note("--host-macros needs an Apple Arm64 or Linux (glibc, Arm64/x64) host: proc-macros and host libraries are compiled with LLVM");
+            }
+            // Invalidate any plain-Cargo LLVM target codegen fingerprints in
+            // this profile directory so Forge compiles target units instead of
+            // silently reusing LLVM artifacts, without touching `check` `.rmeta`,
+            // build scripts, or host proc-macro fingerprints.
+            if !elsewhere || temp_target.is_none() {
+                invalidate_plain_cargo_fingerprints(
+                    parsed,
+                    &cwd,
+                    &dir,
+                    &tc,
+                    manifest.as_deref(),
+                    &targets,
+                    host_state.is_some(),
+                );
             }
             // Doc tests: rustdoc compiles them itself, without the wrapper.
             if kind == Kind::Tests {
@@ -4395,9 +4958,156 @@ mod tests {
         assert_eq!(kind_of("r"), Kind::Codegen);
         assert_eq!(kind_of("test"), Kind::Tests);
         assert_eq!(kind_of("clippy"), Kind::Check);
+        assert_eq!(kind_of("package"), Kind::Check);
+        assert_eq!(kind_of("publish"), Kind::Check);
+        for check in ["check", "c", "clippy", "doc", "d", "rustdoc", "fix"] {
+            assert!(is_frontend_check(Some(check)), "{check}");
+        }
+        for not_check in ["package", "publish", "build", "b", "run", "r", "test", "t", "bench", "install"] {
+            assert!(!is_frontend_check(Some(not_check)), "{not_check}");
+        }
+        assert!(!is_frontend_check(None));
         for plain in ["fmt", "metadata", "add", "tree", "update", "nextest", "clean", "new", "publish-something"] {
             assert_eq!(kind_of(plain), Kind::Plain, "{plain}");
         }
+    }
+
+    #[test]
+    fn invalidate_plain_cargo_units_preserves_check_and_host_units_in_both_layouts() {
+        let dir = store::test_dir("invalidate-fingerprints");
+
+        // 1. Fine-grained layout (`build/<pkg>/<hash>/{fingerprint,out}`).
+        let fg = dir.join("fg/debug");
+        let add_fg = |pkg: &str, hash: &str, stem: &str, json: &str, dep: &[u8], files: &[(&str, &[u8])]| -> PathBuf {
+            let unit = fg.join("build").join(pkg).join(hash);
+            let fp = unit.join("fingerprint");
+            let out = unit.join("out");
+            fs::create_dir_all(&fp).unwrap();
+            fs::create_dir_all(&out).unwrap();
+            let hash_file = fp.join(stem);
+            fs::write(&hash_file, "0123456789abcdef").unwrap();
+            fs::write(fp.join(format!("{stem}.json")), json).unwrap();
+            fs::write(fp.join(format!("dep-{stem}")), dep).unwrap();
+            for (name, content) in files {
+                fs::write(out.join(name), content).unwrap();
+            }
+            hash_file
+        };
+        let bs = add_fg(
+            "app", "1111111111111111", "build-script-build-script-build",
+            r#"{"profile":100,"deps":[[1,"build_helper",false,2]]}"#,
+            b"build.rs",
+            &[("build_script_build", b"bin"), ("build_script_build.d", b"")],
+        );
+        let bs_dep = add_fg(
+            "build_helper", "2222222222222222", "lib-build_helper",
+            r#"{"profile":100,"deps":[]}"#,
+            b"lib.rs",
+            &[("libbuild_helper-2222222222222222.rlib", b"rlib"), ("build_helper-2222222222222222.d", b"")],
+        );
+        let pm = add_fg(
+            "pm", "3333333333333333", "lib-pm",
+            r#"{"profile":100,"deps":[[3,"pm_helper",false,4]]}"#,
+            b"lib.rs",
+            &[
+                ("libpm-3333333333333333.dylib", b"macho__rustc_proc_macro_decls_xyz"),
+                ("pm-3333333333333333.abc.rcgu.o", b"obj"),
+                ("pm-3333333333333333.d", b""),
+            ],
+        );
+        let pm_dep = add_fg(
+            "pm_helper", "4444444444444444", "lib-pm_helper",
+            r#"{"profile":100,"deps":[]}"#,
+            b"lib.rs",
+            &[("libpm_helper-4444444444444444.rlib", b"rlib"), ("pm_helper-4444444444444444.d", b"")],
+        );
+        let check_lib = add_fg(
+            "mylib", "5555555555555555", "lib-mylib",
+            r#"{"profile":200,"deps":[]}"#,
+            b"lib.rs",
+            &[("libmylib-5555555555555555.rmeta", b"meta"), ("mylib-5555555555555555.d", b"")],
+        );
+        let target_lib_cargo = add_fg(
+            "mylib", "6666666666666666", "lib-mylib",
+            r#"{"profile":300,"deps":[]}"#,
+            b"lib.rs",
+            &[("libmylib-6666666666666666.rlib", b"rlib"), ("libmylib-6666666666666666.rmeta", b"meta"), ("mylib-6666666666666666.d", b"")],
+        );
+        let target_bin_cargo = add_fg(
+            "app", "7777777777777777", "bin-app",
+            r#"{"profile":300,"deps":[[5,"mylib",false,6],[7,"pm",false,8]]}"#,
+            b"main.rs",
+            &[("app", b"bin"), ("app.d", b"")],
+        );
+        let target_bin_forge = add_fg(
+            "other", "8888888888888888", "bin-other",
+            r#"{"profile":300,"deps":[]}"#,
+            b"main.rs\0__FORGE_CONFIG_ID\0deadbeef",
+            &[("other", b"bin"), ("other.d", b"")],
+        );
+
+        invalidate_plain_cargo_units(&fg, false, false);
+        assert!(bs.exists(), "build script must stay intact");
+        assert!(bs_dep.exists(), "build script dep must stay intact");
+        assert!(pm.exists(), "proc-macro must stay intact without --host-macros");
+        assert!(pm_dep.exists(), "proc-macro dep must stay intact without --host-macros");
+        assert!(check_lib.exists(), "check-only .rmeta unit must stay intact");
+        assert!(target_bin_forge.exists(), "forge-built unit must stay intact");
+        assert!(!target_lib_cargo.exists(), "plain-cargo target lib must be invalidated");
+        assert!(!target_bin_cargo.exists(), "plain-cargo target bin must be invalidated");
+
+        // With `--host-macros`, proc-macro and its host lib are invalidated while build script stays intact.
+        invalidate_plain_cargo_units(&fg, true, false);
+        assert!(bs.exists(), "build script stays intact even with --host-macros");
+        assert!(bs_dep.exists(), "build script dep stays intact even with --host-macros");
+        assert!(!pm.exists(), "proc-macro invalidated with --host-macros");
+        assert!(!pm_dep.exists(), "proc-macro dep invalidated with --host-macros");
+
+        // 2. Classic layout (`.fingerprint/<pkg>-<hash>/` + `deps/`).
+        let cl = dir.join("cl/debug");
+        let cl_deps = cl.join("deps");
+        fs::create_dir_all(&cl_deps).unwrap();
+        let add_cl = |pkg: &str, hash: &str, stem: &str, json: &str, dep: &[u8], d_targets: &[&str]| -> PathBuf {
+            let fp = cl.join(".fingerprint").join(format!("{pkg}-{hash}"));
+            fs::create_dir_all(&fp).unwrap();
+            let hash_file = fp.join(stem);
+            fs::write(&hash_file, "0123456789abcdef").unwrap();
+            fs::write(fp.join(format!("{stem}.json")), json).unwrap();
+            fs::write(fp.join(format!("dep-{stem}")), dep).unwrap();
+            let mut d_text = String::new();
+            for t in d_targets {
+                let p = cl_deps.join(t);
+                d_text.push_str(&format!("{}: src/lib.rs\n\n", p.display()));
+            }
+            fs::write(cl_deps.join(format!("{pkg}-{hash}.d")), d_text).unwrap();
+            hash_file
+        };
+        let cl_pm_dylib = cl_deps.join("libpm-aaaaaaaaaaaaaaaa.dylib");
+        fs::write(&cl_pm_dylib, b"elf__rustc_proc_macro_decls_abc").unwrap();
+        let cl_pm = add_cl(
+            "pm", "aaaaaaaaaaaaaaaa", "lib-pm",
+            r#"{"profile":100,"deps":[]}"#,
+            b"lib.rs",
+            &["pm-aaaaaaaaaaaaaaaa.d", "libpm-aaaaaaaaaaaaaaaa.dylib"],
+        );
+        let cl_check = add_cl(
+            "mylib", "bbbbbbbbbbbbbbbb", "lib-mylib",
+            r#"{"profile":200,"deps":[]}"#,
+            b"lib.rs",
+            &["mylib-bbbbbbbbbbbbbbbb.d", "libmylib-bbbbbbbbbbbbbbbb.rmeta"],
+        );
+        let cl_bin = add_cl(
+            "app", "cccccccccccccccc", "bin-app",
+            r#"{"profile":300,"deps":[]}"#,
+            b"main.rs",
+            &["app-cccccccccccccccc.d", "app-cccccccccccccccc"],
+        );
+        invalidate_plain_cargo_units(&cl, false, false);
+        assert!(cl_pm.exists(), "classic proc-macro must stay intact");
+        assert!(cl_check.exists(), "classic check-only .rmeta must stay intact");
+        assert!(!cl_bin.exists(), "classic plain-cargo bin must be invalidated");
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

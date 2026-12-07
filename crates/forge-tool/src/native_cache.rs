@@ -150,22 +150,30 @@ fn respects_path_cache_key(cache: &Path, path: &OsStr) -> Option<String> {
     Some(hash.hex())
 }
 
+const RESPECTS_CACHE_FILE: &str = "ccache-respects";
+const MAX_RESPECTS_ENTRIES: usize = 16;
+
 fn respects_path(cache: &Path, path: &OsStr) -> bool {
     let cache_dir = crate::store::forge_home().join("cache");
     respects_path_in(cache, path, &cache_dir)
 }
 
 fn respects_path_in(cache: &Path, path: &OsStr, cache_dir: &Path) -> bool {
-    let cache_file = respects_path_cache_key(cache, path)
-        .map(|key| cache_dir.join(format!("ccache-respects-{}", &key[..32])));
-    if let Some(file) = cache_file.as_deref()
-        && let Ok(data) = fs::read(file)
+    let key = respects_path_cache_key(cache, path);
+    let cache_file = cache_dir.join(RESPECTS_CACHE_FILE);
+    if let Some(key) = key.as_deref()
+        && let Ok(text) = fs::read_to_string(&cache_file)
     {
-        if data == b"1" {
-            return true;
-        }
-        if data == b"0" {
-            return false;
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('\t')
+                && k == key
+            {
+                match v {
+                    "1" => return true,
+                    "0" => return false,
+                    _ => {}
+                }
+            }
         }
     }
     // These settings override standard ccache compiler lookup. Keep explicit
@@ -179,11 +187,27 @@ fn respects_path_in(cache: &Path, path: &OsStr, cache_dir: &Path) -> bool {
     };
     let ok = out.status.success() && out.stdout == b"\n\n";
     if out.status.success()
-        && let Some(file) = cache_file
+        && let Some(key) = key
     {
-        let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-        if crate::store::with_parent(&tmp, || fs::write(&tmp, if ok { b"1" } else { b"0" })).is_ok() {
-            let _ = fs::rename(&tmp, &file);
+        let mut entries = Vec::with_capacity(MAX_RESPECTS_ENTRIES);
+        entries.push(format!("{key}\t{}", ok as u8));
+        if let Ok(existing) = fs::read_to_string(&cache_file) {
+            for line in existing.lines() {
+                if entries.len() >= MAX_RESPECTS_ENTRIES {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once('\t')
+                    && k != key
+                    && matches!(v, "0" | "1")
+                {
+                    entries.push(format!("{k}\t{v}"));
+                }
+            }
+        }
+        let body = format!("{}\n", entries.join("\n"));
+        let tmp = cache_dir.join(format!("{RESPECTS_CACHE_FILE}.tmp.{}", std::process::id()));
+        if crate::store::with_parent(&tmp, || fs::write(&tmp, &body)).is_ok() {
+            let _ = fs::rename(&tmp, &cache_file);
         }
     }
     ok
@@ -453,6 +477,20 @@ mod tests {
         assert!(!respects_path_in(&fake, path, &cache_dir));
         assert!(!respects_path_in(&fake, path, &cache_dir));
         assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
+
+        // Distinct PATH values share one bounded cache file instead of
+        // accumulating per-key files on disk.
+        for i in 0..24 {
+            let p = OsString::from(format!("/usr/bin:/bin:/opt/p{i}"));
+            assert!(!respects_path_in(&fake, &p, &cache_dir));
+        }
+        let cache_files: Vec<_> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(cache_files, vec![OsString::from(RESPECTS_CACHE_FILE)]);
+        let recorded = fs::read_to_string(cache_dir.join(RESPECTS_CACHE_FILE)).unwrap();
+        assert_eq!(recorded.lines().count(), MAX_RESPECTS_ENTRIES);
         fs::remove_dir_all(dir).unwrap();
     }
 }
