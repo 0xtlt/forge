@@ -1781,7 +1781,7 @@ impl Store {
 
     fn lto_objects(&self) -> impl Iterator<Item = fs::DirEntry> {
         shard_entries(&self.lto_dir())
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early" || ext == "pruned" || ext == "library"))
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early" || ext == "pruned" || ext == "library" || ext == "linked-drop"))
     }
 
     /// Audits the whole store: every blob is rehashed against its name and
