@@ -108,8 +108,8 @@ fn usage() -> ExitCode {
          \x20     --host-macros  compile proc-macros and host libraries with Forge too (Apple Arm64\n\
          \x20                  and Linux glibc hosts; also FORGE_HOST_MACROS=1; one that rustc cannot\n\
          \x20                  load goes back to LLVM)\n\
-         \x20     --power auto|eco|max  how much of the machine to use (also FORGE_POWER): auto leaves\n\
-         \x20                  4 cores free, and is eco on battery: half the P-cores, low clocks\n\
+         \x20     --power auto|eco|max  how much of the machine to use (also FORGE_POWER): auto leaves up to\n\
+         \x20                  4 cores free on AC, and is eco on battery: half the P-cores, low clocks\n\
          \x20 forge <any other cargo command>   (passed to cargo unchanged)\n\
          \x20 forge watch [-x CMD]... [-s SHELL]... [-w PATH]... [-i GLOB]... [--debounce-ms N] [--clear]\n\
          \x20             [--postpone] [--once] [--poll] [--no-vcs-ignores] [-- ARGS]   run `forge CMD` (default: check) again\n\
