@@ -19,8 +19,8 @@ pub enum PgoMode {
     #[default]
     Off,
     /// Instrument the module with MST edge counters and emit a self-contained
-    /// `.fprof` exit flush routine targeting `output_path` (directory or file;
-    /// overridable at runtime via `FORGE_PGO_GEN_OUT`).
+    /// `.fprof` exit flush routine writing per-module profiles into the
+    /// `output_path` directory (overridable at runtime via `FORGE_PGO_GEN_OUT`).
     Gen {
         output_path: String,
         atomic: bool,

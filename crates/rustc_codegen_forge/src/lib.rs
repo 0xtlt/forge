@@ -17,7 +17,7 @@
 //! * `FORGE_NO_ALLOC_FAST_PATH=1`  no direct `malloc`/`free`/`realloc` (64-bit Apple targets)
 //! * `FORGE_EXPORT_RUST_SYMBOLS=1`  Mach-O executables keep exporting mangled Rust names
 //! * `FORGE_KEEP_LOCAL_LABELS=1`    Mach-O executables keep std's `GCC_except_table` labels and the aliases of folded functions
-//! * `FORGE_PGO_GEN=<dir-or-file>`  instrument compiled modules with MST edge counters writing `.fprof` profiles
+//! * `FORGE_PGO_GEN=<dir>`          instrument compiled modules with MST edge counters writing `.fprof` profiles into `<dir>`
 //! * `FORGE_PGO_ATOMIC=1`           use atomic counter increments during `FORGE_PGO_GEN`
 //! * `FORGE_PGO_USE=<file-or-dir>`  consume merged `.fprof` profile(s) for C³/HFSort hot/cold layout
 
@@ -791,6 +791,26 @@ pub(crate) fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
+/// Validates that `FORGE_PGO_GEN` specifies an output directory (not an explicit
+/// `.fprof` file path or an existing non-directory file), preventing silent
+/// cross-module/cross-crate overwrites when multiple modules flush at exit.
+pub(crate) fn validate_pgo_gen_dir(output_path: &str) -> Result<(), String> {
+    let path = std::path::Path::new(output_path);
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("fprof")) {
+        return Err(format!(
+            "FORGE_PGO_GEN expects an output directory, not a `.fprof` file path (`{output_path}`); each instrumented module writes its own `.fprof` file into that directory"
+        ));
+    }
+    if let Ok(meta) = std::fs::metadata(path)
+        && !meta.is_dir()
+    {
+        return Err(format!(
+            "FORGE_PGO_GEN expects an output directory, but `{output_path}` already exists and is not a directory"
+        ));
+    }
+    Ok(())
+}
+
 /// Active native Forge PGO mode for this rustc process, loaded and merged once
 /// (cached in a `OnceLock` so `FORGE_PGO_USE` is never re-read per CGU).
 pub(crate) fn pgo_mode() -> Result<crate::backend::PgoMode, String> {
@@ -800,10 +820,13 @@ pub(crate) fn pgo_mode() -> Result<crate::backend::PgoMode, String> {
         let use_path = std::env::var("FORGE_PGO_USE").ok().filter(|v| !v.trim().is_empty());
         match (gen_path, use_path) {
             (Some(_), Some(_)) => Err("FORGE_PGO_GEN and FORGE_PGO_USE cannot be set at the same time".to_string()),
-            (Some(output_path), None) => Ok(crate::backend::PgoMode::Gen {
-                output_path,
-                atomic: env_flag("FORGE_PGO_ATOMIC"),
-            }),
+            (Some(output_path), None) => {
+                validate_pgo_gen_dir(&output_path)?;
+                Ok(crate::backend::PgoMode::Gen {
+                    output_path,
+                    atomic: env_flag("FORGE_PGO_ATOMIC"),
+                })
+            }
             (None, Some(path)) => {
                 let t0 = std::time::Instant::now();
                 let profile = crate::backend::ir::pgo::PgoProfile::load(std::path::Path::new(&path))?;
@@ -923,6 +946,34 @@ mod symbol_name_tests {
         assert_eq!(canonical_symbol_name_for_target("\x01?setColor@SkPaint@@QEAAXI@Z", false), "?setColor@SkPaint@@QEAAXI@Z");
         assert_eq!(canonical_symbol_name_for_target("\x01raw", false), "raw");
         assert_eq!(canonical_symbol_name_for_target("plain", false), "plain");
+    }
+
+    #[test]
+    fn validate_pgo_gen_dir_rejects_fprof_and_regular_files() {
+        use super::validate_pgo_gen_dir;
+
+        let dir = std::env::temp_dir().join(format!("forge-pgo-gen-validate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let existing_file = dir.join("already_a_file");
+        std::fs::write(&existing_file, b"hello").unwrap();
+
+        // Explicit `.fprof` file path (non-existent or existing, case-insensitive) must be rejected.
+        let err = validate_pgo_gen_dir(&dir.join("out.fprof").to_string_lossy()).unwrap_err();
+        assert!(err.contains("output directory"), "{err}");
+        let err_upper = validate_pgo_gen_dir(&dir.join("out.FPROF").to_string_lossy()).unwrap_err();
+        assert!(err_upper.contains("output directory"), "{err_upper}");
+
+        // Existing regular file at the path must be rejected.
+        let err_file = validate_pgo_gen_dir(&existing_file.to_string_lossy()).unwrap_err();
+        assert!(err_file.contains("not a directory"), "{err_file}");
+
+        // Existing directory and non-existent directory path are accepted.
+        assert!(validate_pgo_gen_dir(&dir.to_string_lossy()).is_ok());
+        assert!(validate_pgo_gen_dir(&dir.join("new_prof_dir").to_string_lossy()).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

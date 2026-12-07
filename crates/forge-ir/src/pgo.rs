@@ -33,6 +33,7 @@
 //! with zero external runtime library dependencies.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -74,7 +75,7 @@ pub struct FuncProfile {
 pub struct PgoProfile {
     entries: FxHashMap<(String, u64), FuncProfile>,
     names: FxHashSet<String>,
-    content_hash: [u8; 16],
+    content_hash: OnceLock<[u8; 16]>,
     files_loaded: usize,
     files_ignored: usize,
 }
@@ -122,7 +123,8 @@ fn fnv_mix_u64(mut h: u64, v: u64) -> u64 {
 }
 
 /// Deterministic structural hash of a function's reachable CFG:
-/// reachable block count, each block's terminator kind, and successor RPO indices.
+/// reachable block count, each block's terminator kind, `cold` flag, and
+/// successor RPO indices.
 pub fn cfg_hash(f: &Function) -> u64 {
     if f.layout.is_empty() {
         return FNV1A_OFFSET_BASIS;
@@ -147,6 +149,7 @@ pub fn cfg_hash(f: &Function) -> u64 {
             Some(_) => 7,
         };
         h = fnv_mix_u64(h, term_tag);
+        h = fnv_mix_u64(h, u64::from(f.blocks[b.index()].cold));
         let succs = cfg.succs(b);
         h = fnv_mix_u64(h, succs.len() as u64);
         for &s in succs {
@@ -192,7 +195,7 @@ impl PgoProfile {
         for e in entries {
             p.insert_or_merge(e);
         }
-        p.recompute_content_hash();
+        p.finalize();
         p
     }
 
@@ -213,7 +216,7 @@ impl PgoProfile {
     }
 
     pub fn content_hash(&self) -> [u8; 16] {
-        self.content_hash
+        *self.content_hash.get_or_init(|| self.compute_content_hash())
     }
 
     pub fn get(&self, name: &str, cfg_hash: u64) -> Option<&FuncProfile> {
@@ -250,17 +253,26 @@ impl PgoProfile {
         }
     }
 
-    /// Merges all entries from `other` into `self` with saturating counter addition.
+    /// Merges all entries from `other` into `self` with saturating counter addition
+    /// in O(`other.len()`) without re-sorting or re-hashing; call [`finalize`](Self::finalize)
+    /// once after a batch of merges (or let [`content_hash`](Self::content_hash) compute lazily).
     pub fn merge_from(&mut self, other: PgoProfile) {
         self.files_loaded += other.files_loaded;
         self.files_ignored += other.files_ignored;
         for (_, entry) in other.entries {
             self.insert_or_merge(entry);
         }
-        self.recompute_content_hash();
+        self.content_hash = OnceLock::new();
     }
 
-    fn recompute_content_hash(&mut self) {
+    /// Computes and caches the deterministic 128-bit content hash over all merged entries.
+    pub fn finalize(&mut self) {
+        let hash = self.compute_content_hash();
+        self.content_hash = OnceLock::new();
+        let _ = self.content_hash.set(hash);
+    }
+
+    fn compute_content_hash(&self) -> [u8; 16] {
         let mut sorted: Vec<&FuncProfile> = self.entries.values().collect();
         sorted.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.cfg_hash.cmp(&b.cfg_hash)));
         let mut h1 = FNV1A_OFFSET_BASIS;
@@ -279,8 +291,10 @@ impl PgoProfile {
                 h2 = fnv_mix_u64(h2, c.rotate_left(13) ^ 0x9e37_79b9_7f4a_7c15);
             }
         }
-        self.content_hash[0..8].copy_from_slice(&h1.to_le_bytes());
-        self.content_hash[8..16].copy_from_slice(&h2.to_le_bytes());
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&h1.to_le_bytes());
+        out[8..16].copy_from_slice(&h2.to_le_bytes());
+        out
     }
 
     /// Serializes this profile into the canonical `.fprof` binary format.
@@ -311,8 +325,9 @@ impl PgoProfile {
         out
     }
 
-    /// Parses and integrity-checks a `.fprof` binary blob.
-    pub fn read_bytes(bytes: &[u8]) -> Result<Self, String> {
+    /// Parses and integrity-checks a `.fprof` binary blob into raw function records
+    /// without constructing an intermediate map or computing a content hash.
+    fn parse_records(bytes: &[u8]) -> Result<Vec<FuncProfile>, String> {
         if bytes.len() < FPROF_HEADER_SIZE + FPROF_TRAILER_SIZE {
             return Err(format!("truncated profile ({} bytes)", bytes.len()));
         }
@@ -375,10 +390,7 @@ impl PgoProfile {
             ));
         }
 
-        let mut profile = PgoProfile {
-            files_loaded: 1,
-            ..Default::default()
-        };
+        let mut records = Vec::with_capacity(num_funcs);
         let mut cursor = 0usize;
         for idx in 0..num_funcs {
             if cursor + 24 > meta_bytes.len() {
@@ -407,7 +419,7 @@ impl PgoProfile {
                     "counter range {start}..{end} out of bounds (total {total_counters}) for `{name}`"
                 ));
             }
-            profile.insert_or_merge(FuncProfile {
+            records.push(FuncProfile {
                 name,
                 cfg_hash,
                 num_blocks,
@@ -421,7 +433,20 @@ impl PgoProfile {
                 meta_bytes.len() - cursor
             ));
         }
-        profile.recompute_content_hash();
+        Ok(records)
+    }
+
+    /// Parses and integrity-checks a `.fprof` binary blob.
+    pub fn read_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let records = Self::parse_records(bytes)?;
+        let mut profile = PgoProfile {
+            files_loaded: 1,
+            ..Default::default()
+        };
+        for record in records {
+            profile.insert_or_merge(record);
+        }
+        profile.finalize();
         Ok(profile)
     }
 
@@ -446,8 +471,13 @@ impl PgoProfile {
         let mut merged = PgoProfile::new();
         for file in files {
             match std::fs::read(&file) {
-                Ok(bytes) => match Self::read_bytes(&bytes) {
-                    Ok(p) => merged.merge_from(p),
+                Ok(bytes) => match Self::parse_records(&bytes) {
+                    Ok(records) => {
+                        for record in records {
+                            merged.insert_or_merge(record);
+                        }
+                        merged.files_loaded += 1;
+                    }
                     Err(err) => {
                         eprintln!("[forge] pgo: ignoring corrupt/truncated profile `{}`: {err}", file.display());
                         merged.files_ignored += 1;
@@ -459,7 +489,7 @@ impl PgoProfile {
                 }
             }
         }
-        merged.recompute_content_hash();
+        merged.finalize();
         Ok(merged)
     }
 }
@@ -599,8 +629,16 @@ block2:
 "#,
         )
         .unwrap();
+        let mut m1 = m1;
         let h1 = cfg_hash(m1.defined_funcs().next().unwrap().1);
         let h2 = cfg_hash(m2.defined_funcs().next().unwrap().1);
         assert_ne!(h1, h2);
+
+        // Flipping a reachable block's `cold` flag must also change `cfg_hash`.
+        let f1 = m1.bodies.iter_mut().flatten().next().unwrap();
+        let b1 = f1.layout[1];
+        f1.blocks[b1.index()].cold = true;
+        let h1_cold = cfg_hash(f1);
+        assert_ne!(h1, h1_cold);
     }
 }

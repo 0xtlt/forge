@@ -430,6 +430,20 @@ pub fn instrument_function(
         .map(|(i, &b)| cfg.preds(b).len() + usize::from(i == 0))
         .collect();
 
+    #[cfg(debug_assertions)]
+    for &b in &mst.rpo {
+        if let Some(t) = f.terminator(b)
+            && let InstData::Invoke { unwind, .. } = *f.inst(t)
+        {
+            let uw_rpo = mst.rpo_idx[unwind.block.index()] as usize;
+            debug_assert_eq!(
+                orig_preds[uw_rpo], 1,
+                "invoke unwind destination {:?} must have a single predecessor (split_unwind_edges invariant)",
+                unwind.block
+            );
+        }
+    }
+
     for edge in &mst.edges {
         let Some(local_idx) = edge.counter_idx else { continue };
         let counter_idx = counter_base + local_idx;
@@ -485,8 +499,13 @@ pub fn instrument_function(
 
             let term = f.terminator(b).expect("source block has terminator");
             match f.inst_mut(term) {
-                InstData::Invoke { normal, .. } => {
+                InstData::Invoke { normal, unwind, .. } => {
                     // `unwind` always has `orig_preds == 1` after `split_unwind_edges`.
+                    debug_assert_ne!(
+                        unwind.block, s,
+                        "invoke unwind destination must have a single predecessor (split_unwind_edges invariant)"
+                    );
+                    debug_assert_eq!(normal.block, s, "critical invoke edge must target normal destination");
                     if normal.block == s {
                         normal.block = split;
                     }
@@ -608,9 +627,10 @@ fn emit_pgo_runtime(
     let Some((fn_rename, rename_rets)) = declare_libc_func(module, "rename", &[ptr_ty, ptr_ty], Some(Type::I32)) else {
         return;
     };
-    if getenv_rets != [ptr_ty] || fopen_rets != [ptr_ty] {
+    if getenv_rets != [ptr_ty] || fopen_rets != [ptr_ty] || fwrite_rets != [ptr_ty] || fclose_rets != [Type::I32] {
         return;
     }
+    let remove_decl = declare_libc_func(module, "remove", &[ptr_ty], Some(Type::I32));
 
     let pid_name = match target {
         PgoTarget::Coff => "_getpid",
@@ -641,7 +661,6 @@ fn emit_pgo_runtime(
     );
     let d_suffix = declare_local_rodata(module, &format!("__forge_pgo_suf_{tag}"), b".fprof\0".to_vec(), 1);
     let d_tmp_prefix = declare_local_rodata(module, &format!("__forge_pgo_tmpp_{tag}"), b".tmp-".to_vec(), 1);
-    let d_tmp_suffix = declare_local_rodata(module, &format!("__forge_pgo_tmps_{tag}"), b".tmp\0".to_vec(), 1);
 
     let d_seq = module.declare_data(&format!("__forge_pgo_seq_{tag}"), Linkage::Local, DataKind::Zeroed);
     module.decls.define_data(d_seq, 8, vec![0u8; 8], Vec::new());
@@ -682,9 +701,6 @@ fn emit_pgo_runtime(
         let len_check_cap = b.create_block();
         let len_done = b.create_block();
         let out_len_p = b.func.append_block_param(len_done, ptr_ty);
-        let check_ext = b.create_block();
-        let check_ext2 = b.create_block();
-        let build_file = b.create_block();
         let build_dir = b.create_block();
         let add_slash = b.create_block();
         let no_slash = b.create_block();
@@ -699,6 +715,8 @@ fn emit_pgo_runtime(
         let final_h_p = b.func.append_block_param(hash_done, Type::I64);
         let do_write = b.create_block();
         let fp_p = b.func.append_block_param(do_write, ptr_ty);
+        let do_rename = b.create_block();
+        let write_fail = b.create_block();
         let done = b.create_block();
 
         // entry: check FORGE_PGO_GEN_OUT
@@ -734,44 +752,10 @@ fn emit_pgo_runtime(
         let under_cap = b.icmp_imm(IntCC::Ult, next_i, 900);
         b.brif(under_cap, len_loop, &[next_i], done, &[]);
 
-        // len_done: if len == 0 -> done; else check if ends with ".fprof"
+        // len_done: if len == 0 -> done; else always emit a unique file in the output directory.
         b.switch_to_block(len_done);
-        let has_len = b.icmp_imm(IntCC::Ne, out_len_p, 0);
-        let ge_six = b.icmp_imm(IntCC::Uge, out_len_p, 6);
-        let can_check_ext = b.band(has_len, ge_six);
         let zero_len = b.icmp_imm(IntCC::Eq, out_len_p, 0);
-        b.brif(zero_len, done, &[], check_ext, &[]);
-
-        b.switch_to_block(check_ext);
-        let is_long = b.icmp_imm(IntCC::Ne, can_check_ext, 0);
-        b.brif(is_long, check_ext2, &[], build_dir, &[]);
-
-        b.switch_to_block(check_ext2);
-        let ext_off = b.iadd_imm(out_len_p, -6);
-        let ext_ptr = b.iadd(out_ptr_p, ext_off);
-        let w4 = b.load(Type::I32, MemFlags::NOTRAP, ext_ptr, 0);
-        let w2 = b.load(Type::I16, MemFlags::NOTRAP, ext_ptr, 4);
-        let exp4 = i64::from(u32::from_le_bytes(*b".fpr"));
-        let exp2 = i64::from(u16::from_le_bytes(*b"of"));
-        let eq4 = b.icmp_imm(IntCC::Eq, w4, exp4);
-        let eq2 = b.icmp_imm(IntCC::Eq, w2, exp2);
-        let is_fprof_file = b.band(eq4, eq2);
-        b.brif(is_fprof_file, build_file, &[], build_dir, &[]);
-
-        // build_file: final_path = out_ptr + "\0", tmp_path = out_ptr + ".tmp\0"
-        b.switch_to_block(build_file);
-        let fp_base_f = b.stack_addr(slot_final, 0);
-        let tp_base_f = b.stack_addr(slot_tmp, 0);
-        b.memop(MemOpKind::Copy, fp_base_f, out_ptr_p, out_len_p);
-        let fp_nul = b.iadd(fp_base_f, out_len_p);
-        let nul8 = b.iconst(Type::I8, 0);
-        b.store(MemFlags::trusted(), nul8, fp_nul, 0);
-        b.memop(MemOpKind::Copy, tp_base_f, out_ptr_p, out_len_p);
-        let tp_end = b.iadd(tp_base_f, out_len_p);
-        let tmp_suf_ptr = b.symbol_addr(Symbol::Data(d_tmp_suffix), 0);
-        let five_f = b.iconst(ptr_ty, 5);
-        b.memop(MemOpKind::Copy, tp_end, tmp_suf_ptr, five_f);
-        b.jump(write_profile, &[]);
+        b.brif(zero_len, done, &[], build_dir, &[]);
 
         // build_dir: mkdir(out_ptr, 0755), build `<dir>/<pid>-<mod_hash>-<seq>.fprof`
         b.switch_to_block(build_dir);
@@ -793,7 +777,13 @@ fn emit_pgo_runtime(
         let last_off = b.iadd_imm(out_len_p, -1);
         let last_ptr = b.iadd(out_ptr_p, last_off);
         let last_ch = b.load(Type::I8, MemFlags::NOTRAP, last_ptr, 0);
-        let has_slash = b.icmp_imm(IntCC::Eq, last_ch, i64::from(b'/'));
+        let is_fwd = b.icmp_imm(IntCC::Eq, last_ch, i64::from(b'/'));
+        let has_slash = if target == PgoTarget::Coff {
+            let is_back = b.icmp_imm(IntCC::Eq, last_ch, i64::from(b'\\'));
+            b.bor(is_fwd, is_back)
+        } else {
+            is_fwd
+        };
         b.brif(has_slash, no_slash, &[], add_slash, &[]);
 
         b.switch_to_block(add_slash);
@@ -897,28 +887,50 @@ fn emit_pgo_runtime(
         let fp_ok = b.icmp_imm(IntCC::Ne, fp, 0);
         b.brif(fp_ok, do_write, &[fp], done, &[]);
 
-        // do_write: fwrite(meta), fwrite(counters), fwrite(trailer), fclose, rename
+        // do_write: fwrite(meta), fwrite(counters), fwrite(trailer), fclose;
+        // only rename temp file into place if every fwrite wrote the expected count AND fclose == 0.
         b.switch_to_block(do_write);
         let meta_ptr = b.symbol_addr(Symbol::Data(meta_data), 0);
         let one_sz = b.iconst(ptr_ty, 1);
         let meta_sz = b.iconst(ptr_ty, meta_len as i64);
-        b.call(fn_fwrite, &[meta_ptr, one_sz, meta_sz, fp_p], &fwrite_rets);
+        let meta_call = b.call(fn_fwrite, &[meta_ptr, one_sz, meta_sz, fp_p], &fwrite_rets);
+        let n_meta = b.func.first_result(meta_call);
+        let mut ok_writes = b.icmp(IntCC::Eq, n_meta, meta_sz);
 
         if total_counters > 0 {
             let cnt_ptr = b.symbol_addr(Symbol::Data(counters_data), 0);
             let eight_sz = b.iconst(ptr_ty, 8);
             let ncnt = b.iconst(ptr_ty, i64::from(total_counters));
-            b.call(fn_fwrite, &[cnt_ptr, eight_sz, ncnt, fp_p], &fwrite_rets);
+            let cnt_call = b.call(fn_fwrite, &[cnt_ptr, eight_sz, ncnt, fp_p], &fwrite_rets);
+            let n_cnt = b.func.first_result(cnt_call);
+            let ok_cnt = b.icmp(IntCC::Eq, n_cnt, ncnt);
+            ok_writes = b.band(ok_writes, ok_cnt);
         }
 
         let tr_ptr = b.stack_addr(slot_trailer, 0);
         let sixteen_sz = b.iconst(ptr_ty, 16);
-        b.call(fn_fwrite, &[tr_ptr, one_sz, sixteen_sz, fp_p], &fwrite_rets);
+        let tr_call = b.call(fn_fwrite, &[tr_ptr, one_sz, sixteen_sz, fp_p], &fwrite_rets);
+        let n_tr = b.func.first_result(tr_call);
+        let ok_tr = b.icmp(IntCC::Eq, n_tr, sixteen_sz);
+        ok_writes = b.band(ok_writes, ok_tr);
 
-        b.call(fn_fclose, &[fp_p], &fclose_rets);
+        let close_call = b.call(fn_fclose, &[fp_p], &fclose_rets);
+        let close_res = b.func.first_result(close_call);
+        let ok_close = b.icmp_imm(IntCC::Eq, close_res, 0);
+        let ok_all = b.band(ok_writes, ok_close);
+        b.brif(ok_all, do_rename, &[], write_fail, &[]);
+
+        b.switch_to_block(do_rename);
         let tp_ren = b.stack_addr(slot_tmp, 0);
         let fp_ren = b.stack_addr(slot_final, 0);
         b.call(fn_rename, &[tp_ren, fp_ren], &rename_rets);
+        b.jump(done, &[]);
+
+        b.switch_to_block(write_fail);
+        if let Some((fn_remove, remove_rets)) = &remove_decl {
+            let tp_rem = b.stack_addr(slot_tmp, 0);
+            b.call(*fn_remove, &[tp_rem], remove_rets);
+        }
         b.jump(done, &[]);
 
         b.switch_to_block(done);

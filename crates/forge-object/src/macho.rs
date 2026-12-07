@@ -421,6 +421,8 @@ pub(crate) fn write(
         obj.set_symbol_data(func_sym(*id), sec, off, len as u64);
         func_loc.push((sec, off, cf.code.len() as u64));
     }
+    let text_len = text_data.len() as u64;
+    let cold_vmaddr = (text_len + cold_align - 1) & !(cold_align - 1);
     if !text_data.is_empty() {
         obj.set_section_data(text, text_data, text_align);
     }
@@ -787,34 +789,54 @@ pub(crate) fn write(
 
     if let Some(dbg) = &decls.debug {
         let dbg_text = obj.section_symbol(text);
+        let dbg_cold = text_cold.map(|s| obj.section_symbol(s));
         let mut at: FxHashMap<FuncId, usize> = FxHashMap::with_capacity_and_hasher(funcs.len(), Default::default());
         for (k, (id, _)) in funcs.iter().enumerate() {
             if fcanon[k] == k as u32 {
                 at.insert(*id, k);
             }
         }
+        let mut hot_bounds: Option<(i64, i64)> = None;
+        let mut cold_bounds: Option<(i64, i64)> = None;
         let ranges: Vec<_> = dbg
             .funcs
             .iter()
             .filter_map(|f| {
                 let k = *at.get(&f.func)?;
                 let (sec, off, _) = func_loc[k];
-                let (sym, addend) = if Some(sec) == text_cold {
-                    (func_sym(f.func), 0)
+                let size = funcs[k].1.code.len() as u64;
+                let (sym, addend) = if let Some(cold_sym) = dbg_cold.filter(|_| Some(sec) == text_cold) {
+                    // Mach-O DWARF readers (`dsymutil`, `dwarfdump`, `lldb`) match
+                    // the raw 8-byte addresses written in `__DWARF` against symbol
+                    // `n_value`s (`vmaddr + off`). `__text_cold` immediately follows
+                    // `__text`, so its section vmaddr is `cold_vmaddr`.
+                    let lo = (cold_vmaddr + off) as i64;
+                    let hi = lo + size as i64;
+                    cold_bounds = Some(match cold_bounds {
+                        Some((cur_lo, cur_hi)) => (cur_lo.min(lo), cur_hi.max(hi)),
+                        None => (lo, hi),
+                    });
+                    (cold_sym, lo)
                 } else {
-                    (dbg_text, off as i64)
+                    let lo = off as i64;
+                    let hi = lo + size as i64;
+                    hot_bounds = Some(match hot_bounds {
+                        Some((cur_lo, cur_hi)) => (cur_lo.min(lo), cur_hi.max(hi)),
+                        None => (lo, hi),
+                    });
+                    (dbg_text, lo)
                 };
-                Some(crate::dwarf::DebugRange { sym, addend, size: funcs[k].1.code.len() as u64, func: f, rows: &funcs[k].1.lines })
+                Some(crate::dwarf::DebugRange { sym, addend, size, func: f, rows: &funcs[k].1.lines })
             })
             .collect();
-        let cu_range = if text_cold.is_none() {
-            let lo = ranges.iter().map(|r| r.addend).min().unwrap_or(0);
-            let hi = ranges.iter().map(|r| r.addend + r.size as i64).max().unwrap_or(0);
-            Some((dbg_text, lo, (hi - lo) as u64))
-        } else {
-            None
-        };
-        crate::dwarf::emit(&mut obj, dbg, &ranges, cu_range)?;
+        let mut cu_ranges: Vec<(SymbolId, i64, u64)> = Vec::new();
+        if let Some((lo, hi)) = hot_bounds {
+            cu_ranges.push((dbg_text, lo, (hi - lo) as u64));
+        }
+        if let (Some(cold_sym), Some((lo, hi))) = (dbg_cold, cold_bounds) {
+            cu_ranges.push((cold_sym, lo, (hi - lo) as u64));
+        }
+        crate::dwarf::emit(&mut obj, dbg, &ranges, &cu_ranges)?;
     }
 
     obj.write().map_err(|e| ObjectError(e.to_string()))
@@ -1437,5 +1459,74 @@ data @u local rodata align 1 = "de"
             .collect();
         cu_targets.sort_by_key(|&(off, _)| off);
         assert_eq!(cu_targets, vec![(0, text_sec.index()), (32, cold_sec.index()), (64, cold_sec.index())]);
+    }
+
+    #[test]
+    fn cold_text_section_emits_dwarf_ranges() {
+        let mut m = forge_ir::Module::new();
+        let hot = m.declare_func("hot_fn", Default::default(), Linkage::Export);
+        let cold = m.declare_func("cold_fn", Default::default(), Linkage::Export);
+        m.decls.debug = Some(Box::new(forge_ir::DebugInfo {
+            producer: "forge".into(),
+            name: "unit.rs".into(),
+            comp_dir: "/src".into(),
+            files: vec!["unit.rs".into()],
+            funcs: vec![
+                forge_ir::DebugFunc { func: hot, name: "hot_fn".into(), linkage_name: "hot_fn".into(), file: 0, line: 10 },
+                forge_ir::DebugFunc { func: cold, name: "cold_fn".into(), linkage_name: "cold_fn".into(), file: 0, line: 20 },
+            ],
+        }));
+        let hot_cf = CompiledFunction {
+            code: [0xD503_201Fu32, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),
+            lines: vec![(0, forge_ir::pack_loc(0, 11, 1))],
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: 2,
+            ..Default::default()
+        };
+        let cold_cf = CompiledFunction {
+            code: [0xD503_201Fu32, 0xD503_201F, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),
+            lines: vec![(0, forge_ir::pack_loc(0, 21, 1))],
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: 3,
+            cold: true,
+            ..Default::default()
+        };
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let opts = ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() };
+
+        // Without cold functions, `__debug_ranges` is omitted (single DW_AT_low_pc/high_pc).
+        let hot_only = write(&triple, &m.decls, &[(hot, hot_cf.clone())], &opts).unwrap();
+        let hot_obj = object::File::parse(&*hot_only).unwrap();
+        assert!(hot_obj.section_by_name("__debug_ranges").is_none());
+
+        // With hot + cold functions, `__DWARF,__debug_ranges` covers both ranges + terminator.
+        let bytes = write(&triple, &m.decls, &[(hot, hot_cf), (cold, cold_cf)], &opts).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let text_sec = obj.section_by_name("__text").unwrap();
+        let cold_sec = obj.section_by_name("__text_cold").unwrap();
+        let ranges_sec = obj.section_by_name("__debug_ranges").expect("expected __debug_ranges");
+        assert_eq!(ranges_sec.segment_name().unwrap(), Some("__DWARF"));
+        // 2 range pairs (hot, cold) + (0, 0) terminator = 3 * 16 = 48 bytes.
+        let rdata = ranges_sec.data().unwrap();
+        assert_eq!(rdata.len(), 48);
+        let words: Vec<u64> = rdata.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(
+            words,
+            vec![
+                text_sec.address(),
+                text_sec.address() + 8,
+                cold_sec.address(),
+                cold_sec.address() + 12,
+                0,
+                0,
+            ]
+        );
+        // 4 relocations (begin/end for hot and cold).
+        assert_eq!(ranges_sec.relocations().count(), 4);
+        // Abbrev table must contain DW_AT_ranges (0x55) with DW_FORM_sec_offset (0x17).
+        let abbrev = obj.section_by_name("__debug_abbrev").unwrap().data().unwrap();
+        assert!(abbrev.windows(2).any(|w| w == [0x55, 0x17]), "expected DW_AT_ranges in __debug_abbrev");
     }
 }

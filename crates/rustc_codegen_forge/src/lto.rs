@@ -4409,11 +4409,6 @@ fn main() {
             .expect("expected saved .o file")
     };
     let bin_bytes = std::fs::read(&inspect_path).unwrap();
-    let (hot_sec_name, cold_sec_name) = if cfg!(target_os = "macos") {
-        ("__text", "__text_cold")
-    } else {
-        (".text", ".text.unlikely")
-    };
     let sym_sec = |name: &str| -> String {
         if cfg!(target_os = "macos") {
             use object::macho::{MachHeader64, N_SECT, N_STAB, N_TYPE};
@@ -4459,10 +4454,29 @@ fn main() {
     let hot_callee_sec = sym_sec("hot_callee");
     let cold_fn_sec = sym_sec("cold_never_called");
     let cold_panic_sec = sym_sec("cold_panic_helper");
-    assert!(hot_caller_sec.starts_with(hot_sec_name), "hot_caller in unexpected section `{hot_caller_sec}`");
-    assert!(hot_callee_sec.starts_with(hot_sec_name), "hot_callee in unexpected section `{hot_callee_sec}`");
-    assert_eq!(cold_fn_sec, cold_sec_name, "cold_never_called should be in `{cold_sec_name}`");
-    assert_eq!(cold_panic_sec, cold_sec_name, "cold_panic_helper should be in `{cold_sec_name}`");
+    if cfg!(target_os = "macos") {
+        assert_eq!(hot_caller_sec, "__text", "hot_caller in unexpected section `{hot_caller_sec}`");
+        assert_eq!(hot_callee_sec, "__text", "hot_callee in unexpected section `{hot_callee_sec}`");
+        assert_eq!(cold_fn_sec, "__text_cold", "cold_never_called should be in `__text_cold`");
+        assert_eq!(cold_panic_sec, "__text_cold", "cold_panic_helper should be in `__text_cold`");
+    } else {
+        assert!(
+            hot_caller_sec.starts_with(".text") && !hot_caller_sec.starts_with(".text.unlikely"),
+            "hot_caller in unexpected section `{hot_caller_sec}`"
+        );
+        assert!(
+            hot_callee_sec.starts_with(".text") && !hot_callee_sec.starts_with(".text.unlikely"),
+            "hot_callee in unexpected section `{hot_callee_sec}`"
+        );
+        assert_eq!(
+            cold_fn_sec, ".text.unlikely.cold_never_called",
+            "cold_never_called should be in its own `.text.unlikely.<name>` section"
+        );
+        assert_eq!(
+            cold_panic_sec, ".text.unlikely.cold_panic_helper",
+            "cold_panic_helper should be in its own `.text.unlikely.<name>` section"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4715,17 +4729,221 @@ fn main() {
         assert_eq!(entry_sec, "__text", "hot export `pgo_plugin_entry` should be in `__text`, got `{entry_sec}`");
     } else {
         let obj = object::File::parse(&*dylib_bytes).unwrap();
-        let cold_sec = obj
-            .section_by_name(cold_sec_name)
-            .unwrap_or_else(|| panic!("expected `{cold_sec_name}` section in {}", inspect_path.display()));
-        assert!(!cold_sec.data().unwrap().is_empty(), "`{cold_sec_name}` must be non-empty");
+        let cold_secs: Vec<_> = obj
+            .sections()
+            .filter(|s| s.name().is_ok_and(|n| n.starts_with(".text.unlikely.")))
+            .collect();
+        assert!(!cold_secs.is_empty(), "expected `.text.unlikely.*` section(s) in {}", inspect_path.display());
+        assert!(
+            cold_secs.iter().all(|s| !s.data().unwrap().is_empty()),
+            "every `.text.unlikely.*` section must be non-empty"
+        );
         let entry_sym = obj.symbols().find(|s| s.name() == Ok("pgo_plugin_entry") && s.section_index().is_some()).unwrap();
         let entry_sec = obj.section_by_index(entry_sym.section_index().unwrap()).unwrap().name().unwrap();
         assert!(
-            entry_sec.starts_with(".text") && entry_sec != cold_sec_name,
+            entry_sec.starts_with(".text") && !entry_sec.starts_with(".text.unlikely."),
             "hot export `pgo_plugin_entry` should remain in hot text section, got `{entry_sec}`"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Verifies multi-crate (`rlib` + `bin`, without LTO) PGO instrumentation under
+/// `FORGE_PGO_GEN=<dir>` writes distinct `.fprof` files for BOTH crates without
+/// clobbering, rejects explicit `.fprof` file paths and existing regular files
+/// for `FORGE_PGO_GEN`, and allows `FORGE_PGO_USE` to consume either a directory
+/// or a single `.fprof` file.
+#[cfg(unix)]
+#[test]
+fn native_pgo_multicrate_rlib_and_bin_directory_mode_end_to_end() {
+    use std::process::Command;
+
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!("forge-pgo-multicrate-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let prof_dir = dir.join("prof");
+
+    let lib_rs = dir.join("pgo_lib.rs");
+    let bin_rs = dir.join("pgo_bin.rs");
+    std::fs::write(
+        &lib_rs,
+        r#"
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn lib_hot_fn(x: u64) -> u64 {
+    x.wrapping_mul(5).wrapping_add(11)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn lib_cold_fn(x: u64) -> u64 {
+    x.wrapping_mul(97).wrapping_add(3)
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &bin_rs,
+        r#"
+use std::hint::black_box;
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn bin_hot_fn(n: u64) -> u64 {
+    let mut sum = 0u64;
+    for i in 0..n {
+        sum = sum.wrapping_add(pgo_lib::lib_hot_fn(black_box(i)));
+    }
+    sum
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn bin_cold_fn(x: u64) -> u64 {
+    pgo_lib::lib_cold_fn(x).wrapping_add(1)
+}
+
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("cold") {
+        println!("cold={}", bin_cold_fn(black_box(7)));
+    } else {
+        println!("hot={}", bin_hot_fn(black_box(50)));
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    // 1. Compile-time rejection of `.fprof` file path and existing regular file for `FORGE_PGO_GEN`.
+    let bad_fprof = dir.join("single.fprof");
+    let bad_fprof_out = clean_cmd()
+        .arg(&lib_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_lib", "--crate-type", "rlib", "-O", "-o"])
+        .arg(dir.join("libbad1.rlib"))
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_GEN", &bad_fprof)
+        .output()
+        .unwrap();
+    assert!(!bad_fprof_out.status.success(), "FORGE_PGO_GEN=<file>.fprof must fail at compile time");
+    let bad_fprof_err = String::from_utf8_lossy(&bad_fprof_out.stderr);
+    assert!(bad_fprof_err.contains("output directory"), "expected clear error, got:\n{bad_fprof_err}");
+
+    let existing_regular = dir.join("not_a_dir");
+    std::fs::write(&existing_regular, b"x").unwrap();
+    let bad_file_out = clean_cmd()
+        .arg(&lib_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_lib", "--crate-type", "rlib", "-O", "-o"])
+        .arg(dir.join("libbad2.rlib"))
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_GEN", &existing_regular)
+        .output()
+        .unwrap();
+    assert!(!bad_file_out.status.success(), "FORGE_PGO_GEN=<existing regular file> must fail at compile time");
+    let bad_file_err = String::from_utf8_lossy(&bad_file_out.stderr);
+    assert!(bad_file_err.contains("output directory"), "expected clear error, got:\n{bad_file_err}");
+
+    // 2. Build BOTH `pgo_lib` (rlib) and `pgo_bin` (bin) separately under `FORGE_PGO_GEN=<dir>`.
+    let gen_rlib = dir.join("libpgo_lib_gen.rlib");
+    let lib_out = clean_cmd()
+        .arg(&lib_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_lib", "--crate-type", "rlib", "-O", "-o"])
+        .arg(&gen_rlib)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_GEN", &prof_dir)
+        .output()
+        .unwrap();
+    assert!(lib_out.status.success(), "lib gen failed:\n{}", String::from_utf8_lossy(&lib_out.stderr));
+
+    let gen_bin = dir.join("pgo_bin_gen");
+    let bin_out = clean_cmd()
+        .arg(&bin_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_bin", "-O", "--extern"])
+        .arg(format!("pgo_lib={}", gen_rlib.display()))
+        .arg("-o")
+        .arg(&gen_bin)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_GEN", &prof_dir)
+        .output()
+        .unwrap();
+    assert!(bin_out.status.success(), "bin gen failed:\n{}", String::from_utf8_lossy(&bin_out.stderr));
+
+    // 3. Run the instrumented binary and verify BOTH crates flushed distinct `.fprof` files.
+    let run = Command::new(&gen_bin).output().unwrap();
+    assert!(run.status.success(), "instrumented bin failed:\n{}", String::from_utf8_lossy(&run.stderr));
+    let expected_stdout = String::from_utf8_lossy(&run.stdout).trim().to_string();
+    assert!(expected_stdout.starts_with("hot="), "unexpected stdout: {expected_stdout}");
+
+    let profile = ir::pgo::PgoProfile::load(&prof_dir).expect("load multi-crate .fprof directory");
+    assert!(
+        profile.files_loaded() >= 2,
+        "expected >= 2 .fprof files (one per crate), got {}",
+        profile.files_loaded()
+    );
+    assert_eq!(profile.files_ignored(), 0);
+    let find_fn = |name: &str| {
+        profile
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing `{name}` in merged multi-crate profile"))
+    };
+    assert!(find_fn("lib_hot_fn").counters.iter().any(|&c| c >= 50), "lib_hot_fn missing hot counts");
+    assert!(find_fn("lib_cold_fn").counters.iter().all(|&c| c == 0), "lib_cold_fn should have 0 counts");
+    assert!(find_fn("bin_hot_fn").counters.iter().any(|&c| c > 0), "bin_hot_fn missing hot counts");
+    assert!(find_fn("bin_cold_fn").counters.iter().all(|&c| c == 0), "bin_cold_fn should have 0 counts");
+
+    // 4. Verify `FORGE_PGO_USE` still accepts a single `.fprof` file as well as a directory.
+    let single_fprof = dir.join("merged_single.fprof");
+    std::fs::write(&single_fprof, profile.write_bytes()).unwrap();
+    let use_rlib = dir.join("libpgo_lib_use.rlib");
+    let use_lib = clean_cmd()
+        .arg(&lib_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_lib", "--crate-type", "rlib", "-O", "-o"])
+        .arg(&use_rlib)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_USE", &single_fprof)
+        .output()
+        .unwrap();
+    assert!(use_lib.status.success(), "FORGE_PGO_USE=<single.fprof> failed:\n{}", String::from_utf8_lossy(&use_lib.stderr));
+
+    let use_bin = dir.join("pgo_bin_use");
+    let use_bin_out = clean_cmd()
+        .arg(&bin_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_bin", "-O", "--extern"])
+        .arg(format!("pgo_lib={}", use_rlib.display()))
+        .arg("-o")
+        .arg(&use_bin)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_USE", &prof_dir)
+        .output()
+        .unwrap();
+    assert!(use_bin_out.status.success(), "FORGE_PGO_USE=<dir> failed:\n{}", String::from_utf8_lossy(&use_bin_out.stderr));
+
+    let run_use = Command::new(&use_bin).output().unwrap();
+    assert!(run_use.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_use.stdout).trim(), expected_stdout);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

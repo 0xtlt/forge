@@ -219,13 +219,13 @@ pub(crate) fn write(
         let sec = if leader != k {
             placements[leader].0
         } else if own_section(d.linkage) {
-            let sec = if cf.cold && d.linkage != Linkage::Weak {
-                obj.add_section(Vec::new(), b".text$cold".to_vec(), SectionKind::Text)
+            let sec = if (cf.cold || (amd64 && cold)) && d.linkage != Linkage::Weak {
+                // COFF linkers merge dollar-suffixed sections into `.text` in
+                // lexicographical order. `.text$z` sorts after both `.text` and
+                // MSVC's `.text$mn`, keeping cold and abort code off hot pages.
+                obj.add_section(Vec::new(), b".text$z".to_vec(), SectionKind::Text)
             } else if amd64 && d.linkage != Linkage::Weak {
-                // COFF linkers concatenate dollar-suffixed subsections after ordinary
-                // .text. Keep abort and explicitly cold functions off hot pages.
-                let name = if cold { b".text$z".as_slice() } else { b".text" };
-                obj.add_section(Vec::new(), name.to_vec(), SectionKind::Text)
+                obj.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text)
             } else {
                 obj.add_subsection(StandardSection::Text, crate::parse_symbol_name(&d.name).0.as_bytes())
             };
@@ -233,7 +233,7 @@ pub(crate) fn write(
             sec
         } else if cf.cold {
             *shared_cold_text.get_or_insert_with(|| {
-                let s = obj.add_section(Vec::new(), b".text$cold".to_vec(), SectionKind::Text);
+                let s = obj.add_section(Vec::new(), b".text$z".to_vec(), SectionKind::Text);
                 obj.section_symbol(s);
                 s
             })
@@ -1281,7 +1281,7 @@ block0(v0: i64):
         let obj = object::File::parse(&*bytes).unwrap();
         let cold_sym = obj.symbol_by_name("cold_fn").unwrap();
         let cold_sec = obj.section_by_index(cold_sym.section_index().unwrap()).unwrap();
-        assert_eq!(cold_sec.name().unwrap(), ".text$cold");
+        assert_eq!(cold_sec.name().unwrap(), ".text$z");
         let hot_sym = obj.symbol_by_name("hot_fn").unwrap();
         let hot_sec = obj.section_by_index(hot_sym.section_index().unwrap()).unwrap();
         assert_eq!(hot_sec.name().unwrap(), ".text");
