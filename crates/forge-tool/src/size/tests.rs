@@ -412,6 +412,14 @@ fn options() {
 }
 
 #[test]
+fn boolean_options_reject_attached_values() {
+    for option in ["--release=false", "-r=false", "--crates=false", "--sections=false", "--json=false"] {
+        let args = [option.to_string()];
+        assert!(parse_opts(&args).is_err(), "{option}");
+    }
+}
+
+#[test]
 fn filters_and_sizes() {
     let r = report(&[(".text", 1000)], &[("serde::a", "serde", 300), ("my::serde_glue", "my", 200), ("x::y", "x", 100)]).filtered("serde", None);
     assert_eq!(r.functions.len(), 2);
