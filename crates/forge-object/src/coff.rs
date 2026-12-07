@@ -23,7 +23,7 @@ use object::pe;
 use object::write::{Comdat, Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection};
 use object::{Architecture, BinaryFormat, ComdatKind, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope};
 
-use crate::fold::{ANON_DATA_PREFIX, fold_identical};
+use crate::fold::{ANON_DATA_PREFIX, fold_identical_tagged};
 use crate::symbols::Symbols;
 use crate::{ObjectError, ObjectOptions};
 
@@ -151,7 +151,8 @@ pub(crate) fn write(
     let arch = if amd64 { Architecture::X86_64 } else { Architecture::Aarch64 };
     let mut obj = Object::new(BinaryFormat::Coff, arch, Endianness::Little);
     let mut syms = Symbols::new(decls, SymbolScope::Linkage);
-    let (fcanon, dcanon) = fold_identical(decls, funcs, amd64 && opts.fold_identical);
+    let fold_tags: Vec<u32> = funcs.iter().map(|(_, cf)| u32::from(cf.cold)).collect();
+    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, amd64 && opts.fold_identical, &fold_tags);
     let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
     // Count canonical definitions. A frameless leaf has no unwind sections, and a
     // folded alias adds a symbol to its representative's existing section.
@@ -172,6 +173,7 @@ pub(crate) fn write(
     let groups = if amd64 && fine { retention_groups(decls, funcs, &fcanon, &dcanon) } else { Vec::new() };
     let mut text_by_group = rustc_hash::FxHashMap::default();
     let mut text_leader = Vec::with_capacity(funcs.len());
+    let mut shared_cold_text: Option<SectionId> = None;
     // Functions. A COMDAT section's own symbol must come before the symbol
     // that names the group.
     let mut placements: Vec<(SectionId, u64)> = Vec::with_capacity(funcs.len());
@@ -209,7 +211,7 @@ pub(crate) fn write(
                     .map_err(|m| ObjectError(format!("{}: {m}", d.name)))?;
             }
         }
-        let cold = decls.whole_program && (d.cold || d.noreturn);
+        let cold = cf.cold || (decls.whole_program && (d.cold || d.noreturn));
         let pack = amd64 && fine && decls.whole_program && decls.debug.is_none() && d.linkage == Linkage::Local;
         let key = pack.then(|| (groups[k], cold));
         let leader = key.map_or(k, |key| *text_by_group.entry(key).or_insert(k));
@@ -217,7 +219,9 @@ pub(crate) fn write(
         let sec = if leader != k {
             placements[leader].0
         } else if own_section(d.linkage) {
-            let sec = if amd64 && d.linkage != Linkage::Weak {
+            let sec = if cf.cold && d.linkage != Linkage::Weak {
+                obj.add_section(Vec::new(), b".text$cold".to_vec(), SectionKind::Text)
+            } else if amd64 && d.linkage != Linkage::Weak {
                 // COFF linkers concatenate dollar-suffixed subsections after ordinary
                 // .text. Keep abort and explicitly cold functions off hot pages.
                 let name = if cold { b".text$z".as_slice() } else { b".text" };
@@ -227,6 +231,12 @@ pub(crate) fn write(
             };
             obj.section_symbol(sec);
             sec
+        } else if cf.cold {
+            *shared_cold_text.get_or_insert_with(|| {
+                let s = obj.add_section(Vec::new(), b".text$cold".to_vec(), SectionKind::Text);
+                obj.section_symbol(s);
+                s
+            })
         } else {
             obj.section_id(StandardSection::Text)
         };
@@ -739,6 +749,7 @@ mod tests {
             ],
             unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 13 },
             lsda: vec![0xff, 0xff, 1, 0],
+            cold: false,
         };
         let t = Triple::parse("x86_64-pc-windows-gnu").unwrap();
         let bytes = write(&t, &m.decls, &[(f, body)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
@@ -1020,8 +1031,9 @@ block0(v0: i64):
             unwind: UnwindInfo::CompactUnwind(0x0400_0001),
             num_insts: 6,
             lsda: Vec::new(),
+            cold: false,
         };
-        let g = CompiledFunction { code: words(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::CompactUnwind(0x0200_0000), num_insts: 1, lsda: Vec::new(), lines: Vec::new() };
+        let g = CompiledFunction { code: words(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::CompactUnwind(0x0200_0000), num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false };
         let triple = Triple::parse("aarch64-pc-windows-msvc").unwrap();
         let bytes = write(&triple, d, &[(func("f"), f), (func("g"), g)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
@@ -1085,6 +1097,7 @@ block0(v0: i64):
             ],
             unwind: UnwindInfo::WindowsX64 { record: vec![1, 14, 3, 0, 14, 0x01, 0x04, 0x04, 1, 0x50, 0, 0], code_len: 24 },
             lsda: Vec::new(),
+            cold: false,
         };
         let w_body = CompiledFunction {
             code: vec![0xc3],
@@ -1241,5 +1254,36 @@ block0(v0: i64):
         assert_eq!(typ, pe::IMAGE_REL_AMD64_ADDR64);
         let object::RelocationTarget::Symbol(sym) = relocs[0].1.target() else { panic!() };
         assert_eq!(obj.symbol_by_index(sym).unwrap().name(), Ok("my_ctor"));
+    }
+
+    #[test]
+    fn cold_text_section_emits_text_cold_and_pdata() {
+        let mut m = forge_ir::Module::new();
+        let hot = m.declare_func("hot_fn", Default::default(), Linkage::Export);
+        let cold = m.declare_func("cold_fn", Default::default(), Linkage::Export);
+        let hot_cf = CompiledFunction {
+            code: vec![0xc3],
+            align: 16,
+            num_insts: 1,
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 1 },
+            ..Default::default()
+        };
+        let cold_cf = CompiledFunction {
+            code: vec![0x90, 0xc3],
+            align: 16,
+            num_insts: 2,
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 2 },
+            cold: true,
+            ..Default::default()
+        };
+        let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let bytes = write(&triple, &m.decls, &[(hot, hot_cf), (cold, cold_cf)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let cold_sym = obj.symbol_by_name("cold_fn").unwrap();
+        let cold_sec = obj.section_by_index(cold_sym.section_index().unwrap()).unwrap();
+        assert_eq!(cold_sec.name().unwrap(), ".text$cold");
+        let hot_sym = obj.symbol_by_name("hot_fn").unwrap();
+        let hot_sec = obj.section_by_index(hot_sym.section_index().unwrap()).unwrap();
+        assert_eq!(hot_sec.name().unwrap(), ".text");
     }
 }

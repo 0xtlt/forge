@@ -1,0 +1,606 @@
+//! Native Forge PGO binary profile format (`.fprof`) and CFG structural hashing.
+//!
+//! Layout of a `.fprof` file (little-endian):
+//!
+//! ```text
+//! Header (24 bytes):
+//!   [0..4]   magic:          b"FGPR"
+//!   [4..8]   version:        u32 = 1
+//!   [8..12]  num_funcs:      u32
+//!   [12..16] total_counters: u32
+//!   [16..20] meta_len:       u32   (byte length of function table)
+//!   [20..24] meta_crc32:     u32   (IEEE CRC32 of function table bytes)
+//!
+//! Metadata table (`meta_len` bytes, `num_funcs` entries):
+//!   cfg_hash:       u64
+//!   num_blocks:     u32
+//!   num_counters:   u32
+//!   counter_offset: u32   (u64 index into the counters array)
+//!   name_len:       u32
+//!   name_bytes:     [u8; name_len] (UTF-8 canonical function symbol name)
+//!
+//! Counters (`total_counters * 8` bytes):
+//!   counters:       [u64; total_counters]
+//!
+//! Trailer (16 bytes):
+//!   counters_fnv64: u64   (word-wise FNV-1a 64-bit hash over `counters`)
+//!   trailer_magic:  u64   (FPROF_TRAILER_MAGIC)
+//! ```
+//!
+//! The header + metadata table is constant at compile time, so an instrumented
+//! module embeds it directly in read-only data and dumps the entire `.fprof`
+//! file at process exit in three `fwrite` calls (header+meta, counters, trailer)
+//! with zero external runtime library dependencies.
+
+use std::path::{Path, PathBuf};
+
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::analysis::{Cfg, reverse_postorder};
+use crate::function::Function;
+use crate::inst::InstData;
+
+pub const FPROF_MAGIC: [u8; 4] = *b"FGPR";
+pub const FPROF_VERSION: u32 = 1;
+pub const FPROF_HEADER_SIZE: usize = 24;
+pub const FPROF_TRAILER_MAGIC: u64 = 0x4647_5052_454E_4431;
+pub const FPROF_TRAILER_SIZE: usize = 16;
+
+pub const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+pub const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Metadata record for one instrumented function in a `.fprof` metadata blob.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FuncMetaRecord {
+    pub name: String,
+    pub cfg_hash: u64,
+    pub num_blocks: u32,
+    pub num_counters: u32,
+    pub counter_offset: u32,
+}
+
+/// Deserialized per-function counter profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FuncProfile {
+    pub name: String,
+    pub cfg_hash: u64,
+    pub num_blocks: u32,
+    pub num_counters: u32,
+    pub counters: Vec<u64>,
+}
+
+/// Merged PGO profile loaded from one `.fprof` file or a directory of `.fprof` files.
+#[derive(Clone, Debug, Default)]
+pub struct PgoProfile {
+    entries: FxHashMap<(String, u64), FuncProfile>,
+    names: FxHashSet<String>,
+    content_hash: [u8; 16],
+    files_loaded: usize,
+    files_ignored: usize,
+}
+
+/// Standard IEEE CRC32 (polynomial `0xedb88320`, reflected).
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Word-wise FNV-1a 64-bit hash over a slice of `u64` counters.
+/// Matches the checksum loop emitted in instrumented module flush routines.
+#[inline]
+pub fn fnv1a_u64_slice(words: &[u64]) -> u64 {
+    let mut h = FNV1A_OFFSET_BASIS;
+    for &w in words {
+        h ^= w;
+        h = h.wrapping_mul(FNV1A_PRIME);
+    }
+    h
+}
+
+/// Byte-wise FNV-1a 64-bit hash.
+#[inline]
+pub fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h = FNV1A_OFFSET_BASIS;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV1A_PRIME);
+    }
+    h
+}
+
+#[inline]
+fn fnv_mix_u64(mut h: u64, v: u64) -> u64 {
+    h ^= v;
+    h.wrapping_mul(FNV1A_PRIME)
+}
+
+/// Deterministic structural hash of a function's reachable CFG:
+/// reachable block count, each block's terminator kind, and successor RPO indices.
+pub fn cfg_hash(f: &Function) -> u64 {
+    if f.layout.is_empty() {
+        return FNV1A_OFFSET_BASIS;
+    }
+    let cfg = Cfg::compute(f);
+    let rpo = reverse_postorder(f, &cfg);
+    let mut rpo_idx = vec![u32::MAX; f.blocks.len()];
+    for (idx, &b) in rpo.iter().enumerate() {
+        rpo_idx[b.index()] = idx as u32;
+    }
+    let mut h = FNV1A_OFFSET_BASIS;
+    h = fnv_mix_u64(h, rpo.len() as u64);
+    for &b in &rpo {
+        let term_tag: u64 = match f.terminator(b).map(|t| f.inst(t)) {
+            None => 0,
+            Some(InstData::Jump { .. }) => 1,
+            Some(InstData::Brif { .. }) => 2,
+            Some(InstData::Switch { .. }) => 3,
+            Some(InstData::Return { .. }) => 4,
+            Some(InstData::Trap { .. }) => 5,
+            Some(InstData::Invoke { .. }) => 6,
+            Some(_) => 7,
+        };
+        h = fnv_mix_u64(h, term_tag);
+        let succs = cfg.succs(b);
+        h = fnv_mix_u64(h, succs.len() as u64);
+        for &s in succs {
+            h = fnv_mix_u64(h, u64::from(rpo_idx[s.index()]));
+        }
+    }
+    h
+}
+
+/// Builds the 24-byte header + metadata table blob for an instrumented module
+/// or serialized `.fprof` file.
+pub fn build_meta_blob(records: &[FuncMetaRecord], total_counters: u32) -> Vec<u8> {
+    let meta_len: usize = records.iter().map(|r| 24 + r.name.len()).sum();
+    let mut out = Vec::with_capacity(FPROF_HEADER_SIZE + meta_len);
+    out.resize(FPROF_HEADER_SIZE, 0);
+    for r in records {
+        out.extend_from_slice(&r.cfg_hash.to_le_bytes());
+        out.extend_from_slice(&r.num_blocks.to_le_bytes());
+        out.extend_from_slice(&r.num_counters.to_le_bytes());
+        out.extend_from_slice(&r.counter_offset.to_le_bytes());
+        out.extend_from_slice(&(r.name.len() as u32).to_le_bytes());
+        out.extend_from_slice(r.name.as_bytes());
+    }
+    let meta_actual_len = out.len() - FPROF_HEADER_SIZE;
+    let meta_crc = crc32_ieee(&out[FPROF_HEADER_SIZE..]);
+    out[0..4].copy_from_slice(&FPROF_MAGIC);
+    out[4..8].copy_from_slice(&FPROF_VERSION.to_le_bytes());
+    out[8..12].copy_from_slice(&(records.len() as u32).to_le_bytes());
+    out[12..16].copy_from_slice(&total_counters.to_le_bytes());
+    out[16..20].copy_from_slice(&(meta_actual_len as u32).to_le_bytes());
+    out[20..24].copy_from_slice(&meta_crc.to_le_bytes());
+    out
+}
+
+impl PgoProfile {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Constructs a profile directly from entries (merging duplicate `(name, cfg_hash)` keys).
+    pub fn from_entries(entries: Vec<FuncProfile>) -> Self {
+        let mut p = Self::new();
+        for e in entries {
+            p.insert_or_merge(e);
+        }
+        p.recompute_content_hash();
+        p
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn files_loaded(&self) -> usize {
+        self.files_loaded
+    }
+
+    pub fn files_ignored(&self) -> usize {
+        self.files_ignored
+    }
+
+    pub fn content_hash(&self) -> [u8; 16] {
+        self.content_hash
+    }
+
+    pub fn get(&self, name: &str, cfg_hash: u64) -> Option<&FuncProfile> {
+        self.entries.get(&(name.to_string(), cfg_hash))
+    }
+
+    pub fn has_name(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &FuncProfile> {
+        self.entries.values()
+    }
+
+    fn insert_or_merge(&mut self, entry: FuncProfile) {
+        self.names.insert(entry.name.clone());
+        let key = (entry.name.clone(), entry.cfg_hash);
+        match self.entries.get_mut(&key) {
+            Some(existing) => {
+                if existing.num_blocks == entry.num_blocks && existing.counters.len() == entry.counters.len() {
+                    for (dst, src) in existing.counters.iter_mut().zip(entry.counters.iter()) {
+                        *dst = dst.saturating_add(*src);
+                    }
+                } else {
+                    eprintln!(
+                        "[forge] pgo: skipping mismatched counter shape for `{}` (hash {:#x})",
+                        entry.name, entry.cfg_hash
+                    );
+                }
+            }
+            None => {
+                self.entries.insert(key, entry);
+            }
+        }
+    }
+
+    /// Merges all entries from `other` into `self` with saturating counter addition.
+    pub fn merge_from(&mut self, other: PgoProfile) {
+        self.files_loaded += other.files_loaded;
+        self.files_ignored += other.files_ignored;
+        for (_, entry) in other.entries {
+            self.insert_or_merge(entry);
+        }
+        self.recompute_content_hash();
+    }
+
+    fn recompute_content_hash(&mut self) {
+        let mut sorted: Vec<&FuncProfile> = self.entries.values().collect();
+        sorted.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.cfg_hash.cmp(&b.cfg_hash)));
+        let mut h1 = FNV1A_OFFSET_BASIS;
+        let mut h2 = 0x8422_2325_cbf2_9ce4u64;
+        h1 = fnv_mix_u64(h1, sorted.len() as u64);
+        h2 = fnv_mix_u64(h2, sorted.len() as u64);
+        for f in sorted {
+            let name_h = fnv1a_bytes(f.name.as_bytes());
+            h1 = fnv_mix_u64(h1, name_h);
+            h1 = fnv_mix_u64(h1, f.cfg_hash);
+            h1 = fnv_mix_u64(h1, u64::from(f.num_blocks));
+            h1 = fnv_mix_u64(h1, u64::from(f.num_counters));
+            h2 = fnv_mix_u64(h2, name_h.rotate_left(17) ^ f.cfg_hash);
+            for &c in &f.counters {
+                h1 = fnv_mix_u64(h1, c);
+                h2 = fnv_mix_u64(h2, c.rotate_left(13) ^ 0x9e37_79b9_7f4a_7c15);
+            }
+        }
+        self.content_hash[0..8].copy_from_slice(&h1.to_le_bytes());
+        self.content_hash[8..16].copy_from_slice(&h2.to_le_bytes());
+    }
+
+    /// Serializes this profile into the canonical `.fprof` binary format.
+    pub fn write_bytes(&self) -> Vec<u8> {
+        let mut sorted: Vec<&FuncProfile> = self.entries.values().collect();
+        sorted.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.cfg_hash.cmp(&b.cfg_hash)));
+        let mut records = Vec::with_capacity(sorted.len());
+        let mut counters = Vec::new();
+        for f in sorted {
+            let offset = counters.len() as u32;
+            counters.extend_from_slice(&f.counters);
+            records.push(FuncMetaRecord {
+                name: f.name.clone(),
+                cfg_hash: f.cfg_hash,
+                num_blocks: f.num_blocks,
+                num_counters: f.counters.len() as u32,
+                counter_offset: offset,
+            });
+        }
+        let mut out = build_meta_blob(&records, counters.len() as u32);
+        out.reserve(counters.len() * 8 + FPROF_TRAILER_SIZE);
+        for &c in &counters {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        let checksum = fnv1a_u64_slice(&counters);
+        out.extend_from_slice(&checksum.to_le_bytes());
+        out.extend_from_slice(&FPROF_TRAILER_MAGIC.to_le_bytes());
+        out
+    }
+
+    /// Parses and integrity-checks a `.fprof` binary blob.
+    pub fn read_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < FPROF_HEADER_SIZE + FPROF_TRAILER_SIZE {
+            return Err(format!("truncated profile ({} bytes)", bytes.len()));
+        }
+        if bytes[0..4] != FPROF_MAGIC {
+            return Err("invalid profile magic (expected FGPR)".to_string());
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        if version != FPROF_VERSION {
+            return Err(format!("unsupported profile version {version} (expected {FPROF_VERSION})"));
+        }
+        let num_funcs = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let total_counters = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let meta_len = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        let meta_crc = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+
+        let counters_bytes_len = total_counters
+            .checked_mul(8)
+            .ok_or_else(|| "counter array byte length overflow".to_string())?;
+        let meta_end = FPROF_HEADER_SIZE
+            .checked_add(meta_len)
+            .ok_or_else(|| "metadata length overflow".to_string())?;
+        let counters_end = meta_end
+            .checked_add(counters_bytes_len)
+            .ok_or_else(|| "counters range overflow".to_string())?;
+        let expected_len = counters_end
+            .checked_add(FPROF_TRAILER_SIZE)
+            .ok_or_else(|| "profile total length overflow".to_string())?;
+        if bytes.len() != expected_len {
+            return Err(format!(
+                "profile size mismatch: got {} bytes, expected {} bytes",
+                bytes.len(),
+                expected_len
+            ));
+        }
+
+        let meta_bytes = &bytes[FPROF_HEADER_SIZE..meta_end];
+        let actual_meta_crc = crc32_ieee(meta_bytes);
+        if actual_meta_crc != meta_crc {
+            return Err(format!(
+                "metadata CRC32 mismatch: expected {meta_crc:#010x}, got {actual_meta_crc:#010x}"
+            ));
+        }
+
+        let counters_raw = &bytes[meta_end..counters_end];
+        let mut all_counters = Vec::with_capacity(total_counters);
+        for chunk in counters_raw.chunks_exact(8) {
+            all_counters.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+        }
+
+        let trailer = &bytes[counters_end..expected_len];
+        let expected_counters_hash = u64::from_le_bytes(trailer[0..8].try_into().unwrap());
+        let trailer_magic = u64::from_le_bytes(trailer[8..16].try_into().unwrap());
+        if trailer_magic != FPROF_TRAILER_MAGIC {
+            return Err(format!("invalid trailer magic {trailer_magic:#018x}"));
+        }
+        let actual_counters_hash = fnv1a_u64_slice(&all_counters);
+        if actual_counters_hash != expected_counters_hash {
+            return Err(format!(
+                "counter checksum mismatch: expected {expected_counters_hash:#018x}, got {actual_counters_hash:#018x}"
+            ));
+        }
+
+        let mut profile = PgoProfile {
+            files_loaded: 1,
+            ..Default::default()
+        };
+        let mut cursor = 0usize;
+        for idx in 0..num_funcs {
+            if cursor + 24 > meta_bytes.len() {
+                return Err(format!("truncated metadata record {idx}"));
+            }
+            let cfg_hash = u64::from_le_bytes(meta_bytes[cursor..cursor + 8].try_into().unwrap());
+            let num_blocks = u32::from_le_bytes(meta_bytes[cursor + 8..cursor + 12].try_into().unwrap());
+            let num_counters = u32::from_le_bytes(meta_bytes[cursor + 12..cursor + 16].try_into().unwrap());
+            let counter_offset = u32::from_le_bytes(meta_bytes[cursor + 16..cursor + 20].try_into().unwrap());
+            let name_len = u32::from_le_bytes(meta_bytes[cursor + 20..cursor + 24].try_into().unwrap()) as usize;
+            cursor += 24;
+            if cursor + name_len > meta_bytes.len() {
+                return Err(format!("truncated function name in record {idx}"));
+            }
+            let name = std::str::from_utf8(&meta_bytes[cursor..cursor + name_len])
+                .map_err(|e| format!("invalid UTF-8 function name in record {idx}: {e}"))?
+                .to_string();
+            cursor += name_len;
+
+            let start = counter_offset as usize;
+            let end = start
+                .checked_add(num_counters as usize)
+                .ok_or_else(|| format!("counter slice overflow in `{name}`"))?;
+            if end > all_counters.len() {
+                return Err(format!(
+                    "counter range {start}..{end} out of bounds (total {total_counters}) for `{name}`"
+                ));
+            }
+            profile.insert_or_merge(FuncProfile {
+                name,
+                cfg_hash,
+                num_blocks,
+                num_counters,
+                counters: all_counters[start..end].to_vec(),
+            });
+        }
+        if cursor != meta_bytes.len() {
+            return Err(format!(
+                "trailing metadata bytes ({} unread bytes)",
+                meta_bytes.len() - cursor
+            ));
+        }
+        profile.recompute_content_hash();
+        Ok(profile)
+    }
+
+    /// Loads a single `.fprof` file, or recursively finds and merges all `*.fprof`
+    /// files in a directory. Truncated or corrupt files in a directory are ignored
+    /// with a warning to stderr rather than failing the build.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("cannot read PGO profile `{}`: {e}", path.display()))?;
+        if meta.is_file() {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("cannot read PGO profile `{}`: {e}", path.display()))?;
+            return Self::read_bytes(&bytes)
+                .map_err(|e| format!("invalid PGO profile `{}`: {e}", path.display()));
+        }
+        if !meta.is_dir() {
+            return Err(format!("PGO profile path `{}` is neither a file nor a directory", path.display()));
+        }
+        let mut files = Vec::new();
+        collect_fprof_files(path, &mut files)?;
+        files.sort();
+        let mut merged = PgoProfile::new();
+        for file in files {
+            match std::fs::read(&file) {
+                Ok(bytes) => match Self::read_bytes(&bytes) {
+                    Ok(p) => merged.merge_from(p),
+                    Err(err) => {
+                        eprintln!("[forge] pgo: ignoring corrupt/truncated profile `{}`: {err}", file.display());
+                        merged.files_ignored += 1;
+                    }
+                },
+                Err(err) => {
+                    eprintln!("[forge] pgo: ignoring unreadable profile `{}`: {err}", file.display());
+                    merged.files_ignored += 1;
+                }
+            }
+        }
+        merged.recompute_content_hash();
+        Ok(merged)
+    }
+}
+
+fn collect_fprof_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot list PGO profile directory `{}`: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("[forge] pgo: ignoring unreadable entry in `{}`: {e}", dir.display());
+                continue;
+            }
+        };
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if name.starts_with(".tmp-") {
+            continue;
+        }
+        if path.is_dir() {
+            collect_fprof_files(&path, out)?;
+        } else if path.extension().is_some_and(|ext| ext == "fprof") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::parse_module;
+
+    #[test]
+    fn fprof_roundtrip_and_corruption_detection() {
+        let p = PgoProfile::from_entries(vec![
+            FuncProfile {
+                name: "hot_fn".into(),
+                cfg_hash: 0x1122_3344_5566_7788,
+                num_blocks: 4,
+                num_counters: 2,
+                counters: vec![100, 42],
+            },
+            FuncProfile {
+                name: "cold_fn".into(),
+                cfg_hash: 0x99aa_bbcc_ddee_ff00,
+                num_blocks: 1,
+                num_counters: 1,
+                counters: vec![0],
+            },
+        ]);
+        let bytes = p.write_bytes();
+        let decoded = PgoProfile::read_bytes(&bytes).expect("valid profile should decode");
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded.get("hot_fn", 0x1122_3344_5566_7788).unwrap().counters, vec![100, 42]);
+        assert_eq!(decoded.get("cold_fn", 0x99aa_bbcc_ddee_ff00).unwrap().counters, vec![0]);
+        assert_eq!(decoded.content_hash(), p.content_hash());
+
+        // Truncated file is rejected.
+        assert!(PgoProfile::read_bytes(&bytes[..bytes.len() - 1]).is_err());
+        // Flipped metadata byte is rejected via CRC32.
+        let mut bad_meta = bytes.clone();
+        bad_meta[FPROF_HEADER_SIZE] ^= 0x01;
+        assert!(PgoProfile::read_bytes(&bad_meta).is_err());
+        // Flipped counter byte is rejected via counter checksum.
+        let mut bad_cnt = bytes.clone();
+        let cnt_idx = bytes.len() - FPROF_TRAILER_SIZE - 1;
+        bad_cnt[cnt_idx] ^= 0x80;
+        assert!(PgoProfile::read_bytes(&bad_cnt).is_err());
+    }
+
+    #[test]
+    fn directory_merge_sums_saturating_and_ignores_corrupt() {
+        let dir = std::env::temp_dir().join(format!("forge-fprof-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let p1 = PgoProfile::from_entries(vec![FuncProfile {
+            name: "f".into(),
+            cfg_hash: 0xdeadbeef,
+            num_blocks: 2,
+            num_counters: 2,
+            counters: vec![u64::MAX - 5, 10],
+        }]);
+        let p2 = PgoProfile::from_entries(vec![FuncProfile {
+            name: "f".into(),
+            cfg_hash: 0xdeadbeef,
+            num_blocks: 2,
+            num_counters: 2,
+            counters: vec![20, 32],
+        }]);
+        std::fs::write(dir.join("a.fprof"), p1.write_bytes()).unwrap();
+        std::fs::write(sub.join("b.fprof"), p2.write_bytes()).unwrap();
+        std::fs::write(dir.join("corrupt.fprof"), b"FGPR\x01\x00\x00\x00truncated").unwrap();
+        std::fs::write(dir.join(".tmp-inflight.fprof"), b"partial").unwrap();
+
+        let merged = PgoProfile::load(&dir).expect("directory merge should succeed");
+        assert_eq!(merged.files_loaded(), 2);
+        assert_eq!(merged.files_ignored(), 1);
+        let entry = merged.get("f", 0xdeadbeef).unwrap();
+        assert_eq!(entry.counters, vec![u64::MAX, 42]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cfg_hash_changes_on_cfg_modification() {
+        let m1 = parse_module(
+            r#"
+func @f(i32) -> i32 export {
+block0(v0: i32):
+  brif v0, block1, block2
+block1:
+  v1 = iconst.i32 1
+  return v1
+block2:
+  v2 = iconst.i32 2
+  return v2
+}
+"#,
+        )
+        .unwrap();
+        let m2 = parse_module(
+            r#"
+func @f(i32) -> i32 export {
+block0(v0: i32):
+  brif v0, block1, block2
+block1:
+  jump block2
+block2:
+  v2 = iconst.i32 2
+  return v2
+}
+"#,
+        )
+        .unwrap();
+        let h1 = cfg_hash(m1.defined_funcs().next().unwrap().1);
+        let h2 = cfg_hash(m2.defined_funcs().next().unwrap().1);
+        assert_ne!(h1, h2);
+    }
+}

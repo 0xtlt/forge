@@ -254,6 +254,7 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         system_alloc: system_alloc(tcx),
         tls: tls_options(tcx),
         static_reloc: tcx.sess.relocation_model() == rustc_target::spec::RelocModel::Static,
+        pgo: crate::pgo_mode().unwrap_or_default(),
     }
 }
 
@@ -536,6 +537,7 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
     }
     let o = &module.opts;
     k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc)).as_bytes());
+    crate::lto::key_pgo_into(&o.pgo, &mut k);
     for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {
         k.field(&(list.len() as u64).to_le_bytes());
         for n in list {
@@ -1101,6 +1103,33 @@ fn whole_program_keys_follow_the_export_contract() {
     assert_eq!(opaque, key(role(Some(Exports::opaque_boundary(["f".to_string(), "f".to_string()])), 1)).unwrap());
     assert_ne!(opaque, key(role(Some(Exports::opaque_boundary(["f".to_string(), "g".to_string()])), 1)).unwrap());
     assert!(key(&Role::None).is_none());
+
+    // PGO mode and profile content hash must distinguish LTO cache keys so plain,
+    // instrumented, and profile-optimized objects never collide.
+    let pgo_key = |pgo: crate::backend::PgoMode| {
+        let mut opts = crate::backend::CompileOptions::default();
+        opts.pgo = pgo;
+        let mut fm = ForgeModule::new(m.clone(), opts);
+        fm.lto = dylib_role(None);
+        whole_program_key(&fm, "cgu", b"compiler", b"1").unwrap()
+    };
+    let k_off = pgo_key(crate::backend::PgoMode::Off);
+    let k_gen = pgo_key(crate::backend::PgoMode::Gen { output_path: "/tmp/pgo".into(), atomic: false });
+    let k_gen_atomic = pgo_key(crate::backend::PgoMode::Gen { output_path: "/tmp/pgo".into(), atomic: true });
+    let p1 = std::sync::Arc::new(crate::backend::ir::pgo::PgoProfile::from_entries(vec![
+        crate::backend::ir::pgo::FuncProfile { name: "f".into(), cfg_hash: 1, num_blocks: 1, num_counters: 1, counters: vec![10] },
+    ]));
+    let p2 = std::sync::Arc::new(crate::backend::ir::pgo::PgoProfile::from_entries(vec![
+        crate::backend::ir::pgo::FuncProfile { name: "f".into(), cfg_hash: 1, num_blocks: 1, num_counters: 1, counters: vec![20] },
+    ]));
+    let k_use1 = pgo_key(crate::backend::PgoMode::Use(p1));
+    let k_use2 = pgo_key(crate::backend::PgoMode::Use(p2));
+    assert_eq!(k_off, exe);
+    assert_ne!(k_off, k_gen);
+    assert_ne!(k_gen, k_gen_atomic);
+    assert_ne!(k_off, k_use1);
+    assert_ne!(k_gen, k_use1);
+    assert_ne!(k_use1, k_use2);
 }
 
 /// Assembles the module's assembly text (`global_asm!` and the wrappers of

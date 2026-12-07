@@ -286,6 +286,10 @@ pub struct CompiledFunction {
     /// Line-table rows: `(code offset, packed source location)` by
     /// increasing offset; empty without debug info.
     pub lines: Vec<(u32, u64)>,
+    /// Place this function in the cold text section (`__TEXT,__text_cold` on Mach-O,
+    /// `.text.unlikely` on ELF, `.text$cold` on COFF).
+    #[serde(default)]
+    pub cold: bool,
 }
 
 /// A call instruction with an unwind edge: byte offsets in the function's code.

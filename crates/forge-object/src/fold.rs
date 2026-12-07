@@ -56,6 +56,7 @@ pub(crate) const ANON_DATA_PREFIX: &str = "__forge_alloc.";
 /// copies of a function that calls itself (the drop glue of a recursive
 /// type, a recursive visitor, instantiated by several crates), each of
 /// which names another target.
+#[cfg(test)]
 pub(crate) fn fold_identical(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], enabled: bool) -> (Vec<u32>, Vec<u32>) {
     fold_identical_tagged(decls, funcs, enabled, &[])
 }
@@ -448,6 +449,7 @@ mod tests {
             unwind: UnwindInfo::CompactUnwind(0x0200_0000),
             num_insts: nops as u32 + 2,
             lsda: Vec::new(),
+            cold: false,
         };
         (d.func_by_name(name).unwrap(), cf)
     }

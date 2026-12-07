@@ -1342,6 +1342,7 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
     key.field(scan.raw_bytes());
     key.field(base.triple.as_bytes());
     key.field(&[base.verify as u8, base.function_sections as u8, base.inline_policy as u8, base.static_reloc as u8]);
+    key_pgo_into(&base.pgo, &mut key);
     // The configuration includes the plugin identity and backend flags.
     // Outside the Forge driver no such identity is available.
     if let Some(id) = config {
@@ -2448,6 +2449,8 @@ pub(crate) fn cache_root() -> Option<PathBuf> {
         "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_CODEGEN_THREADS",
         // Where `forge timings` collects events.
         "FORGE_TIMINGS_LOG",
+        // Native Forge PGO (hashed explicitly into LTO and library cache keys).
+        "FORGE_PGO_GEN", "FORGE_PGO_ATOMIC", "FORGE_PGO_USE",
     ];
     static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
@@ -2484,6 +2487,23 @@ impl Key {
     pub(crate) fn hex(&self) -> String {
         use std::hash::Hasher;
         format!("{:016x}{:016x}", self.0.finish(), self.1.finish())
+    }
+}
+
+/// Mixes the active PGO mode (and merged `.fprof` content hash for `FORGE_PGO_USE`)
+/// into a cache [`Key`] so plain, instrumented, and profile-optimized objects never collide.
+pub(crate) fn key_pgo_into(pgo: &crate::backend::PgoMode, k: &mut Key) {
+    match pgo {
+        crate::backend::PgoMode::Off => {}
+        crate::backend::PgoMode::Gen { output_path, atomic } => {
+            k.field(b"forge-pgo-gen 1");
+            k.field(output_path.as_bytes());
+            k.field(&[u8::from(*atomic)]);
+        }
+        crate::backend::PgoMode::Use(profile) => {
+            k.field(b"forge-pgo-use 1");
+            k.field(&profile.content_hash());
+        }
     }
 }
 
@@ -4168,6 +4188,544 @@ fn main() {
     assert_eq!(split_exported[0], "plugin_entry");
     assert!(split_exported[1].starts_with("rust_metadata_ctor_plugin_"));
     run_host(&split_dir, "registered=1 value=32");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// End-to-end native Forge PGO test for an executable (`panic=unwind`):
+/// 1. Compiles with `FORGE_PGO_GEN=<dir>`, runs training workload (and tests
+///    `FORGE_PGO_GEN_OUT` runtime directory override), verifies `.fprof` counters.
+/// 2. Recompiles with `FORGE_PGO_USE=<dir>`, verifies hot functions are placed in
+///    `__text`/`.text` while cold functions are placed in `__text_cold`/`.text.unlikely`,
+///    verifies cross-section calls (hot -> cold -> hot) AND `panic=unwind` + `catch_unwind`
+///    across both hot and cold text sections.
+#[cfg(unix)]
+#[test]
+fn native_pgo_executable_gen_use_cold_section_and_unwind_end_to_end() {
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+    use std::process::Command;
+
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!("forge-pgo-exe-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let prof_dir = dir.join("prof");
+    let override_dir = dir.join("prof_override");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let src_rs = dir.join("pgo_app.rs");
+    std::fs::write(
+        &src_rs,
+        r#"
+use std::hint::black_box;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn hot_callee(x: u64) -> u64 {
+    let mut acc = x.wrapping_mul(3).wrapping_add(7);
+    for i in 0..4u64 {
+        acc = acc.wrapping_add(i * 5);
+    }
+    acc
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn hot_caller(n: u64) -> u64 {
+    let mut sum = 0u64;
+    for i in 0..n {
+        sum = sum.wrapping_add(hot_callee(black_box(i)));
+    }
+    sum
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn cold_never_called(x: u64) -> u64 {
+    // Calls back into a hot function to test cross-section cold -> hot calls too.
+    hot_callee(x).wrapping_add(1000)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn cold_panic_helper(trigger: bool) -> u64 {
+    let _guard = DropTracker(black_box(1));
+    if trigger {
+        panic!("cold_section_boom");
+    }
+    cold_never_called(5)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn hot_panic_helper(trigger: bool) -> u64 {
+    let _guard = DropTracker(black_box(2));
+    if trigger {
+        panic!("hot_section_boom");
+    }
+    hot_callee(5)
+}
+
+struct DropTracker(u64);
+impl Drop for DropTracker {
+    #[inline(never)]
+    fn drop(&mut self) {
+        black_box(self.0);
+    }
+}
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap_or_else(|| "train".to_string());
+    match mode.as_str() {
+        "train" => {
+            let sum = hot_caller(black_box(200));
+            let caught = catch_unwind(AssertUnwindSafe(|| hot_panic_helper(true))).is_err();
+            println!("train sum={sum} hot_caught={caught}");
+        }
+        "cold" => {
+            let v = cold_never_called(black_box(10));
+            println!("cold val={v}");
+        }
+        "unwind_cold" => {
+            let caught = catch_unwind(AssertUnwindSafe(|| cold_panic_helper(true))).is_err();
+            println!("unwind_cold caught={caught}");
+        }
+        other => panic!("unknown mode {other}"),
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    // 1. Build instrumented executable with `FORGE_PGO_GEN`.
+    let gen_bin = dir.join("pgo_app_gen");
+    let gen_out = clean_cmd()
+        .arg(&src_rs)
+        .args(["--edition=2024", "-O", "-C", "panic=unwind", "-o"])
+        .arg(&gen_bin)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_GEN", &prof_dir)
+        .env("FORGE_TIME", "1")
+        .output()
+        .unwrap();
+    assert!(
+        gen_out.status.success(),
+        "FORGE_PGO_GEN build failed:\n{}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+
+    // 2. Run training workload; verify output and `.fprof` generation.
+    let train_run = Command::new(&gen_bin).arg("train").output().unwrap();
+    assert!(
+        train_run.status.success(),
+        "instrumented train run failed:\n{}",
+        String::from_utf8_lossy(&train_run.stderr)
+    );
+    let train_stdout = String::from_utf8_lossy(&train_run.stdout).trim().to_string();
+    assert!(train_stdout.contains("hot_caught=true"), "unexpected train stdout: {train_stdout}");
+
+    let profile = ir::pgo::PgoProfile::load(&prof_dir).expect("load generated .fprof directory");
+    assert!(profile.files_loaded() >= 1, "expected at least one .fprof file in {}", prof_dir.display());
+    assert_eq!(profile.files_ignored(), 0);
+    let find_entry = |name: &str| {
+        profile
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing `{name}` in profile"))
+    };
+    assert!(find_entry("hot_caller").counters.iter().any(|&c| c > 0), "hot_caller must have non-zero counts");
+    assert!(find_entry("hot_callee").counters.iter().any(|&c| c >= 200), "hot_callee must have >= 200 counts");
+    assert!(find_entry("cold_never_called").counters.iter().all(|&c| c == 0), "cold_never_called must be 0");
+    assert!(find_entry("cold_panic_helper").counters.iter().all(|&c| c == 0), "cold_panic_helper must be 0");
+
+    // 2b. Verify `FORGE_PGO_GEN_OUT` runtime directory override writes into override_dir.
+    let ov_run = Command::new(&gen_bin)
+        .arg("train")
+        .env("FORGE_PGO_GEN_OUT", &override_dir)
+        .output()
+        .unwrap();
+    assert!(ov_run.status.success());
+    let ov_profile = ir::pgo::PgoProfile::load(&override_dir).expect("load override .fprof directory");
+    assert!(ov_profile.files_loaded() >= 1);
+
+    // 3. Recompile with `FORGE_PGO_USE` (keeping object via `-C save-temps` to inspect sections on both Mach-O & ELF).
+    let use_dir = dir.join("use_build");
+    std::fs::create_dir_all(&use_dir).unwrap();
+    let use_bin = use_dir.join("pgo_app_use");
+    let use_out = clean_cmd()
+        .arg(&src_rs)
+        .args(["--edition=2024", "-O", "-C", "panic=unwind", "-C", "save-temps", "-o"])
+        .arg(&use_bin)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_USE", &prof_dir)
+        .env("FORGE_TIME", "1")
+        .output()
+        .unwrap();
+    let use_err = String::from_utf8_lossy(&use_out.stderr);
+    assert!(use_out.status.success(), "FORGE_PGO_USE build failed:\n{use_err}");
+    assert!(use_err.contains("[forge] pgo: matched"), "expected FORGE_TIME PGO summary, got:\n{use_err}");
+
+    // 4. Verify runtime output across hot path, cross-section cold path, AND panic=unwind through cold section!
+    let run_mode = |mode: &str| {
+        let out = Command::new(&use_bin).arg(mode).output().unwrap();
+        assert!(out.status.success(), "PGO binary failed in mode `{mode}`:\n{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(run_mode("train"), train_stdout);
+    let cold_out = run_mode("cold");
+    assert!(cold_out.starts_with("cold val="), "unexpected cold output: {cold_out}");
+    assert_eq!(run_mode("unwind_cold"), "unwind_cold caught=true");
+
+    // 5. Inspect emitted object/binary via `object` crate to confirm hot/cold section separation.
+    let inspect_path = if cfg!(target_os = "macos") {
+        use_bin.clone()
+    } else {
+        std::fs::read_dir(&use_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "o") && p.file_name().is_some_and(|n| !n.to_string_lossy().contains("allocator")))
+            .expect("expected saved .o file")
+    };
+    let bin_bytes = std::fs::read(&inspect_path).unwrap();
+    let (hot_sec_name, cold_sec_name) = if cfg!(target_os = "macos") {
+        ("__text", "__text_cold")
+    } else {
+        (".text", ".text.unlikely")
+    };
+    let sym_sec = |name: &str| -> String {
+        if cfg!(target_os = "macos") {
+            use object::macho::{MachHeader64, N_SECT, N_STAB, N_TYPE};
+            use object::read::macho::{MachHeader as _, Nlist as _, Section as _, Segment as _};
+            let header = MachHeader64::<object::Endianness>::parse(bin_bytes.as_slice(), 0).unwrap();
+            let endian = header.endian().unwrap();
+            let mut cmds = header.load_commands(endian, bin_bytes.as_slice(), 0).unwrap();
+            let mut sections: Vec<String> = Vec::new();
+            let mut found_sect: Option<usize> = None;
+            let target = format!("_{name}");
+            while let Some(cmd) = cmds.next().unwrap() {
+                if let Some((seg, data)) = cmd.segment_64().unwrap() {
+                    if seg.nsects(endian) > 0 {
+                        for sec in seg.sections(endian, data).unwrap() {
+                            sections.push(String::from_utf8_lossy(sec.name()).to_string());
+                        }
+                    }
+                } else if let Some(symtab) = cmd.symtab().unwrap() {
+                    let table = symtab
+                        .symbols::<MachHeader64<object::Endianness>, _>(endian, bin_bytes.as_slice())
+                        .unwrap();
+                    for nlist in table.iter() {
+                        if nlist.n_type() & N_STAB == 0 && (nlist.n_type() & N_TYPE) == N_SECT {
+                            if nlist.name(endian, table.strings()).ok() == Some(target.as_bytes()) {
+                                found_sect = Some(nlist.n_sect() as usize);
+                            }
+                        }
+                    }
+                }
+            }
+            let idx = found_sect.unwrap_or_else(|| panic!("missing symbol `{target}` in {}", inspect_path.display()));
+            sections[idx - 1].clone()
+        } else {
+            let obj = object::File::parse(&*bin_bytes).unwrap();
+            let sym = obj
+                .symbols()
+                .find(|s| s.name() == Ok(name) && s.section_index().is_some())
+                .unwrap_or_else(|| panic!("missing symbol `{name}` in {}", inspect_path.display()));
+            obj.section_by_index(sym.section_index().unwrap()).unwrap().name().unwrap().to_string()
+        }
+    };
+    let hot_caller_sec = sym_sec("hot_caller");
+    let hot_callee_sec = sym_sec("hot_callee");
+    let cold_fn_sec = sym_sec("cold_never_called");
+    let cold_panic_sec = sym_sec("cold_panic_helper");
+    assert!(hot_caller_sec.starts_with(hot_sec_name), "hot_caller in unexpected section `{hot_caller_sec}`");
+    assert!(hot_callee_sec.starts_with(hot_sec_name), "hot_callee in unexpected section `{hot_callee_sec}`");
+    assert_eq!(cold_fn_sec, cold_sec_name, "cold_never_called should be in `{cold_sec_name}`");
+    assert_eq!(cold_panic_sec, cold_sec_name, "cold_panic_helper should be in `{cold_sec_name}`");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// End-to-end native Forge PGO test for a Rust `dylib` built with
+/// `FORGE_LTO=1` + `FORGE_DYLIB_LTO=1` + `FORGE_DYLIB_EXPORTS=...`:
+/// verifies `.fprof` is flushed cleanly when the host exits, and that rebuilding
+/// with `FORGE_PGO_USE` separates hot vs cold functions cleanly across sections.
+#[cfg(unix)]
+#[test]
+fn native_pgo_rust_dylib_lto_gen_and_use_end_to_end() {
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+    use std::process::Command;
+
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!("forge-pgo-dylib-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let prof_dir = dir.join("prof");
+    let gen_dir = dir.join("gen");
+    let use_dir = dir.join("use");
+    std::fs::create_dir_all(&gen_dir).unwrap();
+    std::fs::create_dir_all(&use_dir).unwrap();
+
+    let dep_rs = dir.join("pgo_dep.rs");
+    let dylib_rs = dir.join("pgo_plugin.rs");
+    let host_rs = dir.join("host.rs");
+
+    std::fs::write(
+        &dep_rs,
+        r#"
+#[inline(never)]
+pub fn dep_hot_work(x: u64) -> u64 {
+    let mut v = x;
+    for i in 0..8u64 {
+        v = v.wrapping_mul(3).wrapping_add(i + 1);
+    }
+    v
+}
+
+#[inline(never)]
+pub fn dep_cold_work(x: u64) -> u64 {
+    x.wrapping_mul(0x1234_5678).wrapping_add(99)
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &dylib_rs,
+        r#"
+#[unsafe(no_mangle)]
+pub extern "C" fn pgo_plugin_entry(mode: u64, x: u64) -> u64 {
+    if mode == 0 {
+        let mut acc = 0u64;
+        for i in 0..64u64 {
+            acc = acc.wrapping_add(pgo_dep::dep_hot_work(x.wrapping_add(i)));
+        }
+        acc
+    } else {
+        pgo_dep::dep_cold_work(x)
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &host_rs,
+        r#"
+#[link(name = "pgo_plugin", kind = "dylib")]
+unsafe extern "C" {
+    fn pgo_plugin_entry(mode: u64, x: u64) -> u64;
+}
+
+fn main() {
+    let mode: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let v = unsafe { pgo_plugin_entry(mode, 11) };
+    println!("dylib_res={v}");
+}
+"#,
+    )
+    .unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    // 1. Build dependency rlib (with `.forge-lto` sidecar).
+    let dep_rlib = dir.join("libpgo_dep.rlib");
+    let dep_out = clean_cmd()
+        .arg(&dep_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_dep", "--crate-type", "rlib", "-O", "-C", "prefer-dynamic", "-o"])
+        .arg(&dep_rlib)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_LTO", "1")
+        .output()
+        .unwrap();
+    assert!(dep_out.status.success(), "dep rlib failed:\n{}", String::from_utf8_lossy(&dep_out.stderr));
+
+    // 2. Build instrumented dylib with `FORGE_LTO=1` + `FORGE_DYLIB_LTO=1` + `FORGE_DYLIB_EXPORTS` + `FORGE_PGO_GEN`.
+    let gen_dylib = gen_dir.join(format!("libpgo_plugin.{ext}"));
+    let gen_dylib_out = clean_cmd()
+        .arg(&dylib_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_plugin", "--crate-type", "dylib", "-O", "-C", "prefer-dynamic", "--extern"])
+        .arg(format!("pgo_dep={}", dep_rlib.display()))
+        .arg("-o")
+        .arg(&gen_dylib)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_LTO", "1")
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "pgo_plugin_entry,rust_metadata_*")
+        .env("FORGE_PGO_GEN", &prof_dir)
+        .output()
+        .unwrap();
+    assert!(gen_dylib_out.status.success(), "gen dylib failed:\n{}", String::from_utf8_lossy(&gen_dylib_out.stderr));
+
+    // 3. Build host binary against gen_dylib and run training workload (mode 0).
+    let run_host_in = |lib_dir: &Path, mode: &str| -> String {
+        let host_bin = lib_dir.join("host");
+        let build = clean_cmd()
+            .arg(&host_rs)
+            .args(["--edition=2024", "-C", "prefer-dynamic", "-L"])
+            .arg(lib_dir)
+            .arg("-o")
+            .arg(&host_bin)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "host build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+        let mut run = Command::new(&host_bin);
+        run.arg(mode);
+        if cfg!(target_os = "macos") {
+            run.env("DYLD_LIBRARY_PATH", lib_dir);
+        } else {
+            run.env("LD_LIBRARY_PATH", lib_dir);
+        }
+        let out = run.output().unwrap();
+        assert!(out.status.success(), "host run failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let train_out = run_host_in(&gen_dir, "0");
+    assert!(train_out.starts_with("dylib_res="), "unexpected host output: {train_out}");
+
+    // Verify `.fprof` was flushed on host exit!
+    let profile = ir::pgo::PgoProfile::load(&prof_dir).expect("load dylib .fprof directory");
+    assert!(profile.files_loaded() >= 1, "dylib must flush .fprof on host exit");
+    assert!(
+        profile.iter().any(|f| f.name == "pgo_plugin_entry" && f.counters.iter().any(|&c| c > 0)),
+        "pgo_plugin_entry must have non-zero profile counts"
+    );
+    assert!(
+        profile.iter().any(|f| f.name.contains("dep_hot_work") && f.counters.iter().any(|&c| c > 0)),
+        "dep_hot_work must have non-zero profile counts"
+    );
+    assert!(
+        profile.iter().any(|f| f.name.contains("dep_cold_work") && f.counters.iter().all(|&c| c == 0)),
+        "dep_cold_work must have zero profile counts"
+    );
+
+    // 4. Rebuild dylib with `FORGE_PGO_USE`.
+    let use_dylib = use_dir.join(format!("libpgo_plugin.{ext}"));
+    let use_dylib_out = clean_cmd()
+        .arg(&dylib_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_plugin", "--crate-type", "dylib", "-O", "-C", "prefer-dynamic", "-C", "save-temps", "--extern"])
+        .arg(format!("pgo_dep={}", dep_rlib.display()))
+        .arg("-o")
+        .arg(&use_dylib)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_LTO", "1")
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "pgo_plugin_entry,rust_metadata_*")
+        .env("FORGE_PGO_USE", &prof_dir)
+        .env("FORGE_TIME", "1")
+        .output()
+        .unwrap();
+    let use_err = String::from_utf8_lossy(&use_dylib_out.stderr);
+    assert!(use_dylib_out.status.success(), "PGO-use dylib build failed:\n{use_err}");
+    assert!(use_err.contains("[forge] pgo: matched"), "expected FORGE_TIME PGO summary, got:\n{use_err}");
+
+    // Verify identical output on hot path AND working cold path on PGO-optimized dylib!
+    assert_eq!(run_host_in(&use_dir, "0"), train_out);
+    let cold_out = run_host_in(&use_dir, "1");
+    assert_eq!(cold_out, format!("dylib_res={}", 11u64.wrapping_mul(0x1234_5678).wrapping_add(99)));
+
+    // Verify hot/cold section separation in the PGO-optimized dylib/object.
+    let inspect_path = if cfg!(target_os = "macos") {
+        use_dylib.clone()
+    } else {
+        std::fs::read_dir(&use_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "o"))
+            .expect("expected saved .o file")
+    };
+    let dylib_bytes = std::fs::read(&inspect_path).unwrap();
+    let cold_sec_name = if cfg!(target_os = "macos") { "__text_cold" } else { ".text.unlikely" };
+    if cfg!(target_os = "macos") {
+        use object::macho::{MachHeader64, N_SECT, N_STAB, N_TYPE};
+        use object::read::macho::{MachHeader as _, Nlist as _, Section as _, Segment as _};
+        let header = MachHeader64::<object::Endianness>::parse(dylib_bytes.as_slice(), 0).unwrap();
+        let endian = header.endian().unwrap();
+        let mut cmds = header.load_commands(endian, dylib_bytes.as_slice(), 0).unwrap();
+        let mut sections: Vec<(String, u64)> = Vec::new();
+        let mut entry_sect: Option<usize> = None;
+        while let Some(cmd) = cmds.next().unwrap() {
+            if let Some((seg, data)) = cmd.segment_64().unwrap() {
+                if seg.nsects(endian) > 0 {
+                    for sec in seg.sections(endian, data).unwrap() {
+                        sections.push((String::from_utf8_lossy(sec.name()).to_string(), sec.size(endian)));
+                    }
+                }
+            } else if let Some(symtab) = cmd.symtab().unwrap() {
+                let table = symtab
+                    .symbols::<MachHeader64<object::Endianness>, _>(endian, dylib_bytes.as_slice())
+                    .unwrap();
+                for nlist in table.iter() {
+                    if nlist.n_type() & N_STAB == 0 && (nlist.n_type() & N_TYPE) == N_SECT {
+                        if nlist.name(endian, table.strings()).ok() == Some(b"_pgo_plugin_entry") {
+                            entry_sect = Some(nlist.n_sect() as usize);
+                        }
+                    }
+                }
+            }
+        }
+        let cold_size = sections
+            .iter()
+            .find(|(name, _)| name == cold_sec_name)
+            .map(|(_, sz)| *sz)
+            .unwrap_or_else(|| panic!("expected `{cold_sec_name}` section in {}, found {sections:?}", inspect_path.display()));
+        assert!(cold_size > 0, "`{cold_sec_name}` must be non-empty");
+        let entry_sec = &sections[entry_sect.expect("missing `_pgo_plugin_entry`") - 1].0;
+        assert_eq!(entry_sec, "__text", "hot export `pgo_plugin_entry` should be in `__text`, got `{entry_sec}`");
+    } else {
+        let obj = object::File::parse(&*dylib_bytes).unwrap();
+        let cold_sec = obj
+            .section_by_name(cold_sec_name)
+            .unwrap_or_else(|| panic!("expected `{cold_sec_name}` section in {}", inspect_path.display()));
+        assert!(!cold_sec.data().unwrap().is_empty(), "`{cold_sec_name}` must be non-empty");
+        let entry_sym = obj.symbols().find(|s| s.name() == Ok("pgo_plugin_entry") && s.section_index().is_some()).unwrap();
+        let entry_sec = obj.section_by_index(entry_sym.section_index().unwrap()).unwrap().name().unwrap();
+        assert!(
+            entry_sec.starts_with(".text") && entry_sec != cold_sec_name,
+            "hot export `pgo_plugin_entry` should remain in hot text section, got `{entry_sec}`"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

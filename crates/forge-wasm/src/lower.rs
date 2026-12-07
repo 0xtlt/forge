@@ -378,6 +378,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         num_insts: cx.num_insts,
         lsda: Vec::new(),
         lines: Vec::new(),
+        cold: false,
     })
 }
 

@@ -420,6 +420,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         unwind,
         num_insts,
         lsda,
+        cold: false,
     })
 }
 

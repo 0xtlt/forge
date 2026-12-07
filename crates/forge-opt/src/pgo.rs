@@ -1,0 +1,1663 @@
+//! Native Forge PGO: Ball-Larus MST instrumentation, Kirchhoff flow
+//! reconstruction, self-contained zero-LLVM runtime dump, and C³/HFSort
+//! hot/cold function ordering.
+
+use std::cmp::Reverse;
+
+use forge_ir::analysis::{Cfg, DomTree, LoopInfo, reverse_postorder};
+use forge_ir::builder::{FunctionBuilder, SsaState};
+use forge_ir::pgo::{
+    FNV1A_OFFSET_BASIS, FNV1A_PRIME, FPROF_TRAILER_MAGIC, FuncMetaRecord, PgoProfile, build_meta_blob,
+    cfg_hash, fnv1a_bytes,
+};
+use forge_ir::{
+    AtomicOrdering, AtomicRmwOp, BinaryOp, Block, DataId, DataKind, DataReloc, FuncId, Function,
+    InlineHint, Inst, InstData, IntCC, Linkage, MemFlags, MemOpKind, Module, Signature, Symbol,
+    Type, Value,
+};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
+/// Target binary format for emitting the self-contained PGO exit hook.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PgoTarget {
+    MachO,
+    Elf,
+    Coff,
+}
+
+/// Statistics returned by [`instrument_module`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PgoInstrumentStats {
+    pub instrumented_funcs: usize,
+    pub total_counters: u32,
+    pub mod_hash: u64,
+}
+
+/// Statistics returned by [`apply_profile`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PgoApplyStats {
+    pub total: usize,
+    pub matched: usize,
+    pub mismatched: usize,
+    pub missing: usize,
+    pub hot: usize,
+    pub cold: usize,
+}
+
+/// Hot/cold function ordering and cold-section classification produced by C³/HFSort.
+#[derive(Clone, Debug, Default)]
+pub struct PgoLayout {
+    /// Defined functions in emission order: `[ordered Hot ..., Cold ...]`.
+    pub order: Vec<FuncId>,
+    /// Indexed by `FuncId::index()`; `true` places the function in the cold text section.
+    pub is_cold: Vec<bool>,
+}
+
+// ------------------------------------------------------------------ MST & Kirchhoff
+
+/// One directed edge in the augmented CFG (`RPO blocks 0..n` plus virtual root `n`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MstEdge {
+    pub src: usize,
+    pub dst: usize,
+    pub weight: u64,
+    pub in_mst: bool,
+    pub counter_idx: Option<u32>,
+    /// True for the synthetic `(0 -> v_root)` edge used only when a function has no exit blocks.
+    pub is_synthetic_infinite_exit: bool,
+}
+
+/// Minimum-instrumentation (Maximum Spanning Tree) edge selection for one function.
+#[derive(Clone, Debug)]
+pub struct CfgMst {
+    /// Reachable blocks in reverse post-order (`rpo[0]` is function entry).
+    pub rpo: Vec<Block>,
+    /// Maps `Block::index()` to `0..rpo.len()`, or `u32::MAX` if unreachable.
+    pub rpo_idx: Vec<u32>,
+    /// Directed edges in the augmented graph (`edge 0` is always `v_root -> 0`).
+    pub edges: Vec<MstEdge>,
+    /// Number of non-tree edges (= number of runtime counters allocated for this function).
+    pub num_counters: u32,
+    /// Virtual root vertex index (`== rpo.len()`).
+    pub v_root: usize,
+}
+
+struct UnionFind {
+    parent: Vec<usize>,
+    rank: Vec<u8>,
+}
+
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        Self { parent: (0..n).collect(), rank: vec![0; n] }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) -> bool {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return false;
+        }
+        if self.rank[ra] < self.rank[rb] {
+            self.parent[ra] = rb;
+        } else if self.rank[ra] > self.rank[rb] {
+            self.parent[rb] = ra;
+        } else {
+            self.parent[rb] = ra;
+            self.rank[ra] += 1;
+        }
+        true
+    }
+}
+
+impl CfgMst {
+    /// Builds the Ball-Larus Maximum Spanning Tree for `f`, keeping hot/inner-loop
+    /// edges inside the spanning tree so only non-tree edges are instrumented.
+    pub fn build(f: &Function) -> Self {
+        if f.layout.is_empty() {
+            return CfgMst {
+                rpo: Vec::new(),
+                rpo_idx: vec![u32::MAX; f.blocks.len()],
+                edges: Vec::new(),
+                num_counters: 0,
+                v_root: 0,
+            };
+        }
+        let cfg = Cfg::compute(f);
+        let rpo = reverse_postorder(f, &cfg);
+        let dom = DomTree::compute(f, &cfg);
+        let loops = LoopInfo::compute(f, &cfg, &dom);
+        let n = rpo.len();
+        let v_root = n;
+        let mut rpo_idx = vec![u32::MAX; f.blocks.len()];
+        for (i, &b) in rpo.iter().enumerate() {
+            rpo_idx[b.index()] = i as u32;
+        }
+
+        let mut edges = Vec::with_capacity(n * 2 + 2);
+        // Edge 0: virtual entry edge `v_root -> entry` with minimum weight (0)
+        // so an exit edge joins the MaxST instead and `v_root -> entry` is
+        // always instrumented at function entry.
+        edges.push(MstEdge {
+            src: v_root,
+            dst: 0,
+            weight: 0,
+            in_mst: false,
+            counter_idx: None,
+            is_synthetic_infinite_exit: false,
+        });
+
+        let mut exit_edges = 0usize;
+        for (u, &b) in rpo.iter().enumerate() {
+            let term = f.terminator(b).map(|t| *f.inst(t));
+            let succs = cfg.succs(b);
+            if succs.is_empty() {
+                let is_trap = matches!(term, Some(InstData::Trap { .. }));
+                let weight = if is_trap { 10 } else { u64::MAX - 2 };
+                edges.push(MstEdge {
+                    src: u,
+                    dst: v_root,
+                    weight,
+                    in_mst: false,
+                    counter_idx: None,
+                    is_synthetic_infinite_exit: false,
+                });
+                exit_edges += 1;
+                continue;
+            }
+            let unwind_block = match term {
+                Some(InstData::Invoke { unwind, .. }) => Some(unwind.block),
+                _ => None,
+            };
+            for &s in succs {
+                let v = rpo_idx[s.index()] as usize;
+                let is_unwind = unwind_block == Some(s);
+                let is_cold = is_unwind || f.blocks[s.index()].cold;
+                let is_critical = succs.len() > 1 && (cfg.preds(s).len() > 1 || v == 0);
+                let is_back_edge = dom.dominates(s, b);
+                let depth = if is_back_edge {
+                    loops.loop_depth(b).max(1)
+                } else {
+                    loops.loop_depth(b).min(loops.loop_depth(s))
+                };
+                let weight = if is_cold {
+                    2 + u64::from(is_critical)
+                } else {
+                    let shift = depth.min(10) * 4;
+                    let mut w = 1000u64.saturating_mul(1u64 << shift);
+                    if is_back_edge {
+                        w = w.saturating_mul(2);
+                    }
+                    w.saturating_add(u64::from(is_critical))
+                };
+                edges.push(MstEdge {
+                    src: u,
+                    dst: v,
+                    weight,
+                    in_mst: false,
+                    counter_idx: None,
+                    is_synthetic_infinite_exit: false,
+                });
+            }
+        }
+
+        // Functions with no exit blocks (infinite loops) get one synthetic
+        // maximum-weight exit edge `0 -> v_root` so it enters the MaxST (never
+        // instrumented) and leaves `v_root -> 0` instrumented at entry.
+        if exit_edges == 0 {
+            edges.push(MstEdge {
+                src: 0,
+                dst: v_root,
+                weight: u64::MAX,
+                in_mst: false,
+                counter_idx: None,
+                is_synthetic_infinite_exit: true,
+            });
+        }
+
+        // Kruskal's Maximum Spanning Tree (deterministic tie-break by edge index).
+        let mut order: Vec<usize> = (0..edges.len()).collect();
+        order.sort_by_key(|&e| (Reverse(edges[e].weight), e));
+        let mut uf = UnionFind::new(n + 1);
+        for e in order {
+            if uf.union(edges[e].src, edges[e].dst) {
+                edges[e].in_mst = true;
+            }
+        }
+
+        let mut next_counter = 0u32;
+        for edge in &mut edges {
+            if !edge.in_mst {
+                debug_assert!(!edge.is_synthetic_infinite_exit);
+                edge.counter_idx = Some(next_counter);
+                next_counter += 1;
+            }
+        }
+
+        CfgMst { rpo, rpo_idx, edges, num_counters: next_counter, v_root }
+    }
+
+    /// Reconstructs exact `(entry_count, block_counts, edge_counts)` from
+    /// non-tree edge counters via Kirchhoff's flow conservation law on the MST.
+    pub fn reconstruct_counts(&self, num_blocks_in_func: usize, counters: &[u64]) -> (u64, Vec<u64>, Vec<u64>) {
+        let mut block_counts = vec![0u64; num_blocks_in_func];
+        if self.rpo.is_empty() || self.edges.is_empty() {
+            return (0, block_counts, Vec::new());
+        }
+        let nv = self.v_root + 1;
+        let mut mst_adj: Vec<SmallVec<[(usize, usize); 4]>> = vec![SmallVec::new(); nv];
+        let mut in_edges: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); nv];
+        let mut out_edges: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); nv];
+        let mut flow: Vec<i128> = vec![0; self.edges.len()];
+
+        for (ei, e) in self.edges.iter().enumerate() {
+            out_edges[e.src].push(ei);
+            in_edges[e.dst].push(ei);
+            if e.in_mst {
+                mst_adj[e.src].push((e.dst, ei));
+                mst_adj[e.dst].push((e.src, ei));
+            } else if let Some(ci) = e.counter_idx {
+                flow[ei] = i128::from(counters.get(ci as usize).copied().unwrap_or(0));
+            }
+        }
+
+        // Iterative post-order traversal of the MST rooted at `v_root`.
+        let mut visited = vec![false; nv];
+        let mut parent_edge = vec![usize::MAX; nv];
+        let mut post_order = Vec::with_capacity(nv);
+        let mut stack: Vec<(usize, bool)> = Vec::with_capacity(nv * 2);
+        stack.push((self.v_root, false));
+        visited[self.v_root] = true;
+        while let Some((v, expanded)) = stack.pop() {
+            if expanded {
+                post_order.push(v);
+                continue;
+            }
+            stack.push((v, true));
+            for &(nbr, ei) in &mst_adj[v] {
+                if !visited[nbr] {
+                    visited[nbr] = true;
+                    parent_edge[nbr] = ei;
+                    stack.push((nbr, false));
+                }
+            }
+        }
+
+        // Solve each MST edge bottom-up using flow conservation:
+        // sum(in_edges[v]) == sum(out_edges[v]).
+        for v in post_order {
+            if v == self.v_root {
+                continue;
+            }
+            let pe = parent_edge[v];
+            debug_assert_ne!(pe, usize::MAX);
+            let mut in_sum = 0i128;
+            for &ei in &in_edges[v] {
+                if ei != pe {
+                    in_sum += flow[ei];
+                }
+            }
+            let mut out_sum = 0i128;
+            for &ei in &out_edges[v] {
+                if ei != pe {
+                    out_sum += flow[ei];
+                }
+            }
+            let solved = if self.edges[pe].src == v {
+                in_sum - out_sum
+            } else {
+                out_sum - in_sum
+            };
+            // Non-atomic multi-threaded counters or mid-function `exit()` can
+            // produce slightly inconsistent totals; clamp to non-negative flow.
+            flow[pe] = solved.max(0);
+        }
+
+        let edge_counts: Vec<u64> = flow.iter().map(|&v| v.clamp(0, i128::from(u64::MAX)) as u64).collect();
+        let entry_count = edge_counts[0];
+        for (u, &b) in self.rpo.iter().enumerate() {
+            let mut in_sum = 0u64;
+            for &ei in &in_edges[u] {
+                in_sum = in_sum.saturating_add(edge_counts[ei]);
+            }
+            let mut out_sum = 0u64;
+            for &ei in &out_edges[u] {
+                out_sum = out_sum.saturating_add(edge_counts[ei]);
+            }
+            block_counts[b.index()] = in_sum.max(out_sum);
+        }
+        (entry_count, block_counts, edge_counts)
+    }
+}
+
+// ------------------------------------------------------------------ Instrumentation
+
+fn insert_counter_inc(
+    f: &mut Function,
+    block: Block,
+    insert_at: usize,
+    counters_data: DataId,
+    counter_index: u32,
+    atomic: bool,
+) {
+    let ptr_ty = f.ptr_ty();
+    let byte_off = i64::from(counter_index) * 8;
+    let mut seq: SmallVec<[Inst; 7]> = SmallVec::new();
+
+    let base_inst = f.make_inst(InstData::SymbolAddr { sym: Symbol::Data(counters_data), offset: 0 }, &[ptr_ty]);
+    let base = f.first_result(base_inst);
+    seq.push(base_inst);
+
+    let addr = if byte_off == 0 {
+        base
+    } else {
+        let off_inst = f.make_inst(InstData::Iconst { ty: ptr_ty, imm: byte_off }, &[ptr_ty]);
+        let off = f.first_result(off_inst);
+        let add_inst = f.make_inst(InstData::Binary { op: BinaryOp::Iadd, args: [base, off] }, &[ptr_ty]);
+        seq.push(off_inst);
+        seq.push(add_inst);
+        f.first_result(add_inst)
+    };
+
+    let one_inst = f.make_inst(InstData::Iconst { ty: Type::I64, imm: 1 }, &[Type::I64]);
+    let one = f.first_result(one_inst);
+    seq.push(one_inst);
+
+    if atomic {
+        let rmw = f.make_inst(
+            InstData::AtomicRmw {
+                op: AtomicRmwOp::Add,
+                ty: Type::I64,
+                order: AtomicOrdering::Relaxed,
+                addr,
+                value: one,
+            },
+            &[Type::I64],
+        );
+        seq.push(rmw);
+    } else {
+        let flags = MemFlags::trusted();
+        let ld_inst = f.make_inst(InstData::Load { ty: Type::I64, flags, addr, offset: 0 }, &[Type::I64]);
+        let ld = f.first_result(ld_inst);
+        let inc_inst = f.make_inst(InstData::Binary { op: BinaryOp::Iadd, args: [ld, one] }, &[Type::I64]);
+        let inc = f.first_result(inc_inst);
+        let st_inst = f.make_inst(InstData::Store { flags, value: inc, addr, offset: 0 }, &[]);
+        seq.push(ld_inst);
+        seq.push(inc_inst);
+        seq.push(st_inst);
+    }
+
+    let insts = &mut f.blocks[block.index()].insts;
+    insts.splice(insert_at..insert_at, seq);
+}
+
+/// First safe insertion index at the top of `block` (after any `LandingPad`).
+fn top_insert_pos(f: &Function, block: Block) -> usize {
+    let insts = &f.blocks[block.index()].insts;
+    match insts.iter().rposition(|&i| matches!(f.insts[i.index()], InstData::LandingPad)) {
+        Some(pos) => pos + 1,
+        None => 0,
+    }
+}
+
+/// Instruments a single function using its precomputed [`CfgMst`], writing into
+/// `counters_data[counter_base .. counter_base + mst.num_counters]`.
+pub fn instrument_function(
+    f: &mut Function,
+    mst: &CfgMst,
+    counters_data: DataId,
+    counter_base: u32,
+    atomic: bool,
+) {
+    if mst.num_counters == 0 || mst.rpo.is_empty() {
+        return;
+    }
+    let cfg = Cfg::compute(f);
+    let orig_succs: Vec<usize> = mst.rpo.iter().map(|&b| cfg.succs(b).len()).collect();
+    let orig_preds: Vec<usize> = mst
+        .rpo
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| cfg.preds(b).len() + usize::from(i == 0))
+        .collect();
+
+    for edge in &mst.edges {
+        let Some(local_idx) = edge.counter_idx else { continue };
+        let counter_idx = counter_base + local_idx;
+
+        if edge.src == mst.v_root {
+            // Function entry edge `v_root -> rpo[0]`.
+            let entry = mst.rpo[0];
+            insert_counter_inc(f, entry, 0, counters_data, counter_idx, atomic);
+            continue;
+        }
+        if edge.dst == mst.v_root {
+            // Exit edge `rpo[u] -> v_root` (Return or Trap block).
+            let b = mst.rpo[edge.src];
+            let pos = f.end_insert_pos(b).max(top_insert_pos(f, b));
+            insert_counter_inc(f, b, pos, counters_data, counter_idx, atomic);
+            continue;
+        }
+
+        let b = mst.rpo[edge.src];
+        let s = mst.rpo[edge.dst];
+        let b_is_invoke = f.terminator(b).is_some_and(|t| matches!(f.inst(t), InstData::Invoke { .. }));
+
+        if orig_preds[edge.dst] == 1 {
+            // Single-predecessor target (not entry): place at top of `s` (after any LandingPad).
+            let pos = top_insert_pos(f, s);
+            insert_counter_inc(f, s, pos, counters_data, counter_idx, atomic);
+        } else if orig_succs[edge.src] == 1 && !b_is_invoke {
+            // Single-successor source (not Invoke): place before terminator of `b`.
+            let pos = f.end_insert_pos(b).max(top_insert_pos(f, b));
+            insert_counter_inc(f, b, pos, counters_data, counter_idx, atomic);
+        } else {
+            // Critical edge (or Invoke normal edge into multi-pred block): split `b -> split -> s`.
+            let split = f.append_block();
+            f.blocks[split.index()].cold = f.blocks[s.index()].cold;
+            if !f.emit_order.is_empty() {
+                if f.blocks[split.index()].cold {
+                    f.emit_order.push(split);
+                } else {
+                    let at = f.emit_order.iter().position(|&x| x == b).map_or(f.emit_order.len(), |k| k + 1);
+                    f.emit_order.insert(at, split);
+                }
+            }
+            let param_tys: SmallVec<[Type; 4]> =
+                f.blocks[s.index()].params.iter().map(|&p| f.value_type(p)).collect();
+            let mut forward_args: SmallVec<[Value; 4]> = SmallVec::with_capacity(param_tys.len());
+            for ty in param_tys {
+                forward_args.push(f.append_block_param(split, ty));
+            }
+            let dest = f.block_call(s, &forward_args);
+            let jump = f.make_inst(InstData::Jump { dest }, &[]);
+            f.append_inst(split, jump);
+            insert_counter_inc(f, split, 0, counters_data, counter_idx, atomic);
+
+            let term = f.terminator(b).expect("source block has terminator");
+            match f.inst_mut(term) {
+                InstData::Invoke { normal, .. } => {
+                    // `unwind` always has `orig_preds == 1` after `split_unwind_edges`.
+                    if normal.block == s {
+                        normal.block = split;
+                    }
+                }
+                _ => {
+                    f.for_each_dest_mut(term, |bc| {
+                        if bc.block == s {
+                            bc.block = split;
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Computes a deterministic 64-bit hash identifying this module's instrumented functions.
+fn compute_module_hash(records: &[FuncMetaRecord]) -> u64 {
+    let mut h = FNV1A_OFFSET_BASIS;
+    for r in records {
+        h ^= fnv1a_bytes(r.name.as_bytes());
+        h = h.wrapping_mul(FNV1A_PRIME);
+        h ^= r.cfg_hash;
+        h = h.wrapping_mul(FNV1A_PRIME);
+        h ^= (u64::from(r.num_blocks) << 32) | u64::from(r.num_counters);
+        h = h.wrapping_mul(FNV1A_PRIME);
+    }
+    h
+}
+
+/// Declares or reuses an imported libc function, checking parameter compatibility.
+fn declare_libc_func(module: &mut Module, name: &str, params: &[Type], ret: Option<Type>) -> Option<(FuncId, Vec<Type>)> {
+    if let Some(id) = module.decls.func_by_name(name) {
+        let existing = module.decls.func(id);
+        let existing_params: Vec<Type> = existing.sig.params.iter().map(|p| p.ty).collect();
+        if existing_params != params {
+            return None;
+        }
+        let existing_rets: Vec<Type> = existing.sig.returns.iter().map(|r| r.ty).collect();
+        return Some((id, existing_rets));
+    }
+    let rets_slice: SmallVec<[Type; 1]> = ret.into_iter().collect();
+    let sig = Signature::new(params, &rets_slice);
+    let id = module.declare_func(name, sig, Linkage::Import);
+    module.decls.funcs[id.index()].nounwind = true;
+    Some((id, rets_slice.into_vec()))
+}
+
+fn declare_local_rodata(module: &mut Module, name: &str, bytes: Vec<u8>, align: u32) -> DataId {
+    let id = module.declare_data(name, Linkage::Local, DataKind::ReadOnly);
+    module.decls.define_data(id, align, bytes, Vec::new());
+    id
+}
+
+/// Emits a hex-formatting loop writing `8` lowercase hex characters of `val` (low 32 bits)
+/// into `dst_base + dst_off .. dst_base + dst_off + 8`.
+fn emit_hex8(
+    b: &mut FunctionBuilder<'_>,
+    hex_table: Value,
+    dst_base: Value,
+    dst_off: i64,
+    val: Value,
+    ptr_ty: Type,
+) {
+    let loop_blk = b.create_block();
+    let done_blk = b.create_block();
+    let idx_p = b.func.append_block_param(loop_blk, ptr_ty);
+    let zero = b.iconst(ptr_ty, 0);
+    b.jump(loop_blk, &[zero]);
+
+    b.switch_to_block(loop_blk);
+    let seven = b.iconst(ptr_ty, 7);
+    let shift_nib = b.isub(seven, idx_p);
+    let two = b.iconst(ptr_ty, 2);
+    let shift_bits = b.ishl(shift_nib, two);
+    let shifted = b.ushr(val, shift_bits);
+    let nib = b.band_imm(shifted, 0xf);
+    let tbl_ptr = b.iadd(hex_table, nib);
+    let ch = b.load(Type::I8, MemFlags::trusted(), tbl_ptr, 0);
+    let off = b.iadd_imm(idx_p, dst_off);
+    let out_ptr = b.iadd(dst_base, off);
+    b.store(MemFlags::trusted(), ch, out_ptr, 0);
+    let next = b.iadd_imm(idx_p, 1);
+    let cont = b.icmp_imm(IntCC::Ult, next, 8);
+    b.brif(cont, loop_blk, &[next], done_blk, &[]);
+
+    b.switch_to_block(done_blk);
+}
+
+/// Emits the self-contained zero-LLVM `.fprof` flush function and process-exit
+/// registration hook directly into `module`.
+fn emit_pgo_runtime(
+    module: &mut Module,
+    target: PgoTarget,
+    mod_hash: u64,
+    output_path: &str,
+    meta_data: DataId,
+    meta_len: usize,
+    counters_data: DataId,
+    total_counters: u32,
+) {
+    let ptr_ty = module.decls.ptr_ty();
+    let tag = format!("{mod_hash:016x}");
+
+    let Some((fn_getenv, getenv_rets)) = declare_libc_func(module, "getenv", &[ptr_ty], Some(ptr_ty)) else {
+        return;
+    };
+    let Some((fn_fopen, fopen_rets)) = declare_libc_func(module, "fopen", &[ptr_ty, ptr_ty], Some(ptr_ty)) else {
+        return;
+    };
+    let Some((fn_fwrite, fwrite_rets)) =
+        declare_libc_func(module, "fwrite", &[ptr_ty, ptr_ty, ptr_ty, ptr_ty], Some(ptr_ty))
+    else {
+        return;
+    };
+    let Some((fn_fclose, fclose_rets)) = declare_libc_func(module, "fclose", &[ptr_ty], Some(Type::I32)) else {
+        return;
+    };
+    let Some((fn_rename, rename_rets)) = declare_libc_func(module, "rename", &[ptr_ty, ptr_ty], Some(Type::I32)) else {
+        return;
+    };
+    if getenv_rets != [ptr_ty] || fopen_rets != [ptr_ty] {
+        return;
+    }
+
+    let pid_name = match target {
+        PgoTarget::Coff => "_getpid",
+        PgoTarget::MachO | PgoTarget::Elf => "getpid",
+    };
+    let getpid_decl = declare_libc_func(module, pid_name, &[], Some(Type::I32));
+    let mkdir_decl = match target {
+        PgoTarget::MachO | PgoTarget::Elf => declare_libc_func(module, "mkdir", &[ptr_ty, Type::I32], Some(Type::I32)),
+        PgoTarget::Coff => declare_libc_func(module, "_mkdir", &[ptr_ty], Some(Type::I32)),
+    };
+
+    let d_env_name = declare_local_rodata(
+        module,
+        &format!("__forge_pgo_env_{tag}"),
+        b"FORGE_PGO_GEN_OUT\0".to_vec(),
+        1,
+    );
+    let mut def_bytes = output_path.as_bytes().to_vec();
+    def_bytes.push(0);
+    let d_default_out = declare_local_rodata(module, &format!("__forge_pgo_def_{tag}"), def_bytes, 1);
+    let d_wb = declare_local_rodata(module, &format!("__forge_pgo_wb_{tag}"), b"wb\0".to_vec(), 1);
+    let d_hex = declare_local_rodata(module, &format!("__forge_pgo_hex_{tag}"), b"0123456789abcdef".to_vec(), 1);
+    let d_mod_hash = declare_local_rodata(
+        module,
+        &format!("__forge_pgo_mh_{tag}"),
+        format!("-{tag}-").into_bytes(),
+        1,
+    );
+    let d_suffix = declare_local_rodata(module, &format!("__forge_pgo_suf_{tag}"), b".fprof\0".to_vec(), 1);
+    let d_tmp_prefix = declare_local_rodata(module, &format!("__forge_pgo_tmpp_{tag}"), b".tmp-".to_vec(), 1);
+    let d_tmp_suffix = declare_local_rodata(module, &format!("__forge_pgo_tmps_{tag}"), b".tmp\0".to_vec(), 1);
+
+    let d_seq = module.declare_data(&format!("__forge_pgo_seq_{tag}"), Linkage::Local, DataKind::Zeroed);
+    module.decls.define_data(d_seq, 8, vec![0u8; 8], Vec::new());
+
+    // Build `__forge_pgo_flush_<tag>`.
+    let flush_name = format!("__forge_pgo_flush_{tag}");
+    let flush_sig = match target {
+        PgoTarget::MachO => Signature::new(&[ptr_ty], &[]),
+        PgoTarget::Elf | PgoTarget::Coff => Signature::new(&[], &[]),
+    };
+    let flush_id = module.declare_func(&flush_name, flush_sig.clone(), Linkage::Local);
+    {
+        let fd = &mut module.decls.funcs[flush_id.index()];
+        fd.nounwind = true;
+        fd.inline = InlineHint::Never;
+        fd.cold = true;
+    }
+
+    let mut func = Function::new_with_ptr(flush_name, flush_sig, module.decls.ptr_32);
+    let slot_final = func.create_stack_slot(1024, 8);
+    let slot_tmp = func.create_stack_slot(1024, 8);
+    let slot_fname = func.create_stack_slot(64, 8);
+    let slot_trailer = func.create_stack_slot(16, 8);
+
+    let mut ssa = SsaState::default();
+    {
+        let mut b = FunctionBuilder::new(&mut func, &mut ssa);
+        let entry = b.create_block();
+        if target == PgoTarget::MachO {
+            b.func.append_block_param(entry, ptr_ty);
+        }
+        let check_env = b.create_block();
+        let use_default = b.create_block();
+        let have_out = b.create_block();
+        let out_ptr_p = b.func.append_block_param(have_out, ptr_ty);
+        let len_loop = b.create_block();
+        let len_i_p = b.func.append_block_param(len_loop, ptr_ty);
+        let len_check_cap = b.create_block();
+        let len_done = b.create_block();
+        let out_len_p = b.func.append_block_param(len_done, ptr_ty);
+        let check_ext = b.create_block();
+        let check_ext2 = b.create_block();
+        let build_file = b.create_block();
+        let build_dir = b.create_block();
+        let add_slash = b.create_block();
+        let no_slash = b.create_block();
+        let dir_finish = b.create_block();
+        let pos_p = b.func.append_block_param(dir_finish, ptr_ty);
+        let write_profile = b.create_block();
+        let hash_loop = b.create_block();
+        let h_idx_p = b.func.append_block_param(hash_loop, ptr_ty);
+        let h_val_p = b.func.append_block_param(hash_loop, Type::I64);
+        let hash_body = b.create_block();
+        let hash_done = b.create_block();
+        let final_h_p = b.func.append_block_param(hash_done, Type::I64);
+        let do_write = b.create_block();
+        let fp_p = b.func.append_block_param(do_write, ptr_ty);
+        let done = b.create_block();
+
+        // entry: check FORGE_PGO_GEN_OUT
+        b.switch_to_block(entry);
+        let env_name_ptr = b.symbol_addr(Symbol::Data(d_env_name), 0);
+        let env_call = b.call(fn_getenv, &[env_name_ptr], &getenv_rets);
+        let env_ptr = b.func.first_result(env_call);
+        let env_ok = b.icmp_imm(IntCC::Ne, env_ptr, 0);
+        b.brif(env_ok, check_env, &[], use_default, &[]);
+
+        b.switch_to_block(check_env);
+        let first_ch = b.load(Type::I8, MemFlags::NOTRAP, env_ptr, 0);
+        let non_empty = b.icmp_imm(IntCC::Ne, first_ch, 0);
+        b.brif(non_empty, have_out, &[env_ptr], use_default, &[]);
+
+        b.switch_to_block(use_default);
+        let def_ptr = b.symbol_addr(Symbol::Data(d_default_out), 0);
+        b.jump(have_out, &[def_ptr]);
+
+        // have_out: strlen loop (bounded at 900 bytes to stay safely inside 1024-byte stack buffers)
+        b.switch_to_block(have_out);
+        let z0 = b.iconst(ptr_ty, 0);
+        b.jump(len_loop, &[z0]);
+
+        b.switch_to_block(len_loop);
+        let ch_ptr = b.iadd(out_ptr_p, len_i_p);
+        let ch = b.load(Type::I8, MemFlags::NOTRAP, ch_ptr, 0);
+        let is_nul = b.icmp_imm(IntCC::Eq, ch, 0);
+        b.brif(is_nul, len_done, &[len_i_p], len_check_cap, &[]);
+
+        b.switch_to_block(len_check_cap);
+        let next_i = b.iadd_imm(len_i_p, 1);
+        let under_cap = b.icmp_imm(IntCC::Ult, next_i, 900);
+        b.brif(under_cap, len_loop, &[next_i], done, &[]);
+
+        // len_done: if len == 0 -> done; else check if ends with ".fprof"
+        b.switch_to_block(len_done);
+        let has_len = b.icmp_imm(IntCC::Ne, out_len_p, 0);
+        let ge_six = b.icmp_imm(IntCC::Uge, out_len_p, 6);
+        let can_check_ext = b.band(has_len, ge_six);
+        let zero_len = b.icmp_imm(IntCC::Eq, out_len_p, 0);
+        b.brif(zero_len, done, &[], check_ext, &[]);
+
+        b.switch_to_block(check_ext);
+        let is_long = b.icmp_imm(IntCC::Ne, can_check_ext, 0);
+        b.brif(is_long, check_ext2, &[], build_dir, &[]);
+
+        b.switch_to_block(check_ext2);
+        let ext_off = b.iadd_imm(out_len_p, -6);
+        let ext_ptr = b.iadd(out_ptr_p, ext_off);
+        let w4 = b.load(Type::I32, MemFlags::NOTRAP, ext_ptr, 0);
+        let w2 = b.load(Type::I16, MemFlags::NOTRAP, ext_ptr, 4);
+        let exp4 = i64::from(u32::from_le_bytes(*b".fpr"));
+        let exp2 = i64::from(u16::from_le_bytes(*b"of"));
+        let eq4 = b.icmp_imm(IntCC::Eq, w4, exp4);
+        let eq2 = b.icmp_imm(IntCC::Eq, w2, exp2);
+        let is_fprof_file = b.band(eq4, eq2);
+        b.brif(is_fprof_file, build_file, &[], build_dir, &[]);
+
+        // build_file: final_path = out_ptr + "\0", tmp_path = out_ptr + ".tmp\0"
+        b.switch_to_block(build_file);
+        let fp_base_f = b.stack_addr(slot_final, 0);
+        let tp_base_f = b.stack_addr(slot_tmp, 0);
+        b.memop(MemOpKind::Copy, fp_base_f, out_ptr_p, out_len_p);
+        let fp_nul = b.iadd(fp_base_f, out_len_p);
+        let nul8 = b.iconst(Type::I8, 0);
+        b.store(MemFlags::trusted(), nul8, fp_nul, 0);
+        b.memop(MemOpKind::Copy, tp_base_f, out_ptr_p, out_len_p);
+        let tp_end = b.iadd(tp_base_f, out_len_p);
+        let tmp_suf_ptr = b.symbol_addr(Symbol::Data(d_tmp_suffix), 0);
+        let five_f = b.iconst(ptr_ty, 5);
+        b.memop(MemOpKind::Copy, tp_end, tmp_suf_ptr, five_f);
+        b.jump(write_profile, &[]);
+
+        // build_dir: mkdir(out_ptr, 0755), build `<dir>/<pid>-<mod_hash>-<seq>.fprof`
+        b.switch_to_block(build_dir);
+        if let Some((fn_mkdir, mkdir_rets)) = &mkdir_decl {
+            match target {
+                PgoTarget::MachO | PgoTarget::Elf => {
+                    let mode = b.iconst(Type::I32, 0o755);
+                    b.call(*fn_mkdir, &[out_ptr_p, mode], mkdir_rets);
+                }
+                PgoTarget::Coff => {
+                    b.call(*fn_mkdir, &[out_ptr_p], mkdir_rets);
+                }
+            }
+        }
+        let fp_base_d = b.stack_addr(slot_final, 0);
+        let tp_base_d = b.stack_addr(slot_tmp, 0);
+        b.memop(MemOpKind::Copy, fp_base_d, out_ptr_p, out_len_p);
+        b.memop(MemOpKind::Copy, tp_base_d, out_ptr_p, out_len_p);
+        let last_off = b.iadd_imm(out_len_p, -1);
+        let last_ptr = b.iadd(out_ptr_p, last_off);
+        let last_ch = b.load(Type::I8, MemFlags::NOTRAP, last_ptr, 0);
+        let has_slash = b.icmp_imm(IntCC::Eq, last_ch, i64::from(b'/'));
+        b.brif(has_slash, no_slash, &[], add_slash, &[]);
+
+        b.switch_to_block(add_slash);
+        let slash = b.iconst(Type::I8, i64::from(b'/'));
+        let fp_sl = b.iadd(fp_base_d, out_len_p);
+        let tp_sl = b.iadd(tp_base_d, out_len_p);
+        b.store(MemFlags::trusted(), slash, fp_sl, 0);
+        b.store(MemFlags::trusted(), slash, tp_sl, 0);
+        let pos_plus1 = b.iadd_imm(out_len_p, 1);
+        b.jump(dir_finish, &[pos_plus1]);
+
+        b.switch_to_block(no_slash);
+        b.jump(dir_finish, &[out_len_p]);
+
+        b.switch_to_block(dir_finish);
+        let pid_val = if let Some((fn_pid, pid_rets)) = &getpid_decl {
+            let c = b.call(*fn_pid, &[], pid_rets);
+            if pid_rets.is_empty() {
+                b.iconst(ptr_ty, 0)
+            } else {
+                let raw = b.func.first_result(c);
+                b.int_cast(raw, ptr_ty, false)
+            }
+        } else {
+            b.iconst(ptr_ty, 0)
+        };
+        let seq_ptr = b.symbol_addr(Symbol::Data(d_seq), 0);
+        let one64 = b.iconst(Type::I64, 1);
+        let seq_raw = b.ins(
+            InstData::AtomicRmw {
+                op: AtomicRmwOp::Add,
+                ty: Type::I64,
+                order: AtomicOrdering::Relaxed,
+                addr: seq_ptr,
+                value: one64,
+            },
+            &[Type::I64],
+        );
+        let seq_val = b.int_cast(b.func.first_result(seq_raw), ptr_ty, false);
+
+        // Format 41-byte filename `<pid8>-<mod_hash16>-<seq8>.fprof\0` into `slot_fname`.
+        let fname_base = b.stack_addr(slot_fname, 0);
+        let hex_ptr = b.symbol_addr(Symbol::Data(d_hex), 0);
+        emit_hex8(&mut b, hex_ptr, fname_base, 0, pid_val, ptr_ty);
+        let mh_ptr = b.symbol_addr(Symbol::Data(d_mod_hash), 0);
+        let fname_mh = b.iadd_imm(fname_base, 8);
+        let len18 = b.iconst(ptr_ty, 18);
+        b.memop(MemOpKind::Copy, fname_mh, mh_ptr, len18);
+        emit_hex8(&mut b, hex_ptr, fname_base, 26, seq_val, ptr_ty);
+        let suf_ptr = b.symbol_addr(Symbol::Data(d_suffix), 0);
+        let fname_suf = b.iadd_imm(fname_base, 34);
+        let len7 = b.iconst(ptr_ty, 7);
+        b.memop(MemOpKind::Copy, fname_suf, suf_ptr, len7);
+
+        let fp_dst = b.iadd(fp_base_d, pos_p);
+        let len41 = b.iconst(ptr_ty, 41);
+        b.memop(MemOpKind::Copy, fp_dst, fname_base, len41);
+
+        let tp_pref_dst = b.iadd(tp_base_d, pos_p);
+        let tmpp_ptr = b.symbol_addr(Symbol::Data(d_tmp_prefix), 0);
+        let len5 = b.iconst(ptr_ty, 5);
+        b.memop(MemOpKind::Copy, tp_pref_dst, tmpp_ptr, len5);
+        let tp_name_dst = b.iadd_imm(tp_pref_dst, 5);
+        b.memop(MemOpKind::Copy, tp_name_dst, fname_base, len41);
+        b.jump(write_profile, &[]);
+
+        // write_profile: compute FNV-1a 64-bit checksum over counters[0..total_counters]
+        b.switch_to_block(write_profile);
+        let cnt_base = b.symbol_addr(Symbol::Data(counters_data), 0);
+        let init_i = b.iconst(ptr_ty, 0);
+        let init_h = b.iconst(Type::I64, FNV1A_OFFSET_BASIS as i64);
+        b.jump(hash_loop, &[init_i, init_h]);
+
+        b.switch_to_block(hash_loop);
+        let total_c = b.iconst(ptr_ty, i64::from(total_counters));
+        let more = b.icmp(IntCC::Ult, h_idx_p, total_c);
+        b.brif(more, hash_body, &[], hash_done, &[h_val_p]);
+
+        b.switch_to_block(hash_body);
+        let three = b.iconst(ptr_ty, 3);
+        let byte_off = b.ishl(h_idx_p, three);
+        let c_ptr = b.iadd(cnt_base, byte_off);
+        let c_val = b.load(Type::I64, MemFlags::trusted(), c_ptr, 0);
+        let xored = b.bxor(h_val_p, c_val);
+        let prime = b.iconst(Type::I64, FNV1A_PRIME as i64);
+        let next_h = b.imul(xored, prime);
+        let next_idx = b.iadd_imm(h_idx_p, 1);
+        b.jump(hash_loop, &[next_idx, next_h]);
+
+        // hash_done: populate trailer and fopen(tmp_path, "wb")
+        b.switch_to_block(hash_done);
+        let tr_base = b.stack_addr(slot_trailer, 0);
+        b.store(MemFlags::trusted(), final_h_p, tr_base, 0);
+        let tr_magic = b.iconst(Type::I64, FPROF_TRAILER_MAGIC as i64);
+        b.store(MemFlags::trusted(), tr_magic, tr_base, 8);
+
+        let tp_open = b.stack_addr(slot_tmp, 0);
+        let wb_ptr = b.symbol_addr(Symbol::Data(d_wb), 0);
+        let open_call = b.call(fn_fopen, &[tp_open, wb_ptr], &fopen_rets);
+        let fp = b.func.first_result(open_call);
+        let fp_ok = b.icmp_imm(IntCC::Ne, fp, 0);
+        b.brif(fp_ok, do_write, &[fp], done, &[]);
+
+        // do_write: fwrite(meta), fwrite(counters), fwrite(trailer), fclose, rename
+        b.switch_to_block(do_write);
+        let meta_ptr = b.symbol_addr(Symbol::Data(meta_data), 0);
+        let one_sz = b.iconst(ptr_ty, 1);
+        let meta_sz = b.iconst(ptr_ty, meta_len as i64);
+        b.call(fn_fwrite, &[meta_ptr, one_sz, meta_sz, fp_p], &fwrite_rets);
+
+        if total_counters > 0 {
+            let cnt_ptr = b.symbol_addr(Symbol::Data(counters_data), 0);
+            let eight_sz = b.iconst(ptr_ty, 8);
+            let ncnt = b.iconst(ptr_ty, i64::from(total_counters));
+            b.call(fn_fwrite, &[cnt_ptr, eight_sz, ncnt, fp_p], &fwrite_rets);
+        }
+
+        let tr_ptr = b.stack_addr(slot_trailer, 0);
+        let sixteen_sz = b.iconst(ptr_ty, 16);
+        b.call(fn_fwrite, &[tr_ptr, one_sz, sixteen_sz, fp_p], &fwrite_rets);
+
+        b.call(fn_fclose, &[fp_p], &fclose_rets);
+        let tp_ren = b.stack_addr(slot_tmp, 0);
+        let fp_ren = b.stack_addr(slot_final, 0);
+        b.call(fn_rename, &[tp_ren, fp_ren], &rename_rets);
+        b.jump(done, &[]);
+
+        b.switch_to_block(done);
+        b.ret(&[]);
+    }
+    module.define_func(flush_id, func);
+
+    // Emit process-exit registration hook.
+    match target {
+        PgoTarget::MachO => {
+            let Some((fn_cxa_atexit, cxa_rets)) =
+                declare_libc_func(module, "__cxa_atexit", &[ptr_ty, ptr_ty, ptr_ty], Some(Type::I32))
+            else {
+                return;
+            };
+            let dso_handle = module
+                .decls
+                .data_by_name("__dso_handle")
+                .unwrap_or_else(|| module.declare_data("__dso_handle", Linkage::Import, DataKind::ReadOnly));
+
+            let init_name = format!("__forge_pgo_init_{tag}");
+            let init_sig = Signature::new(&[], &[]);
+            let init_id = module.declare_func(&init_name, init_sig.clone(), Linkage::Local);
+            {
+                let fd = &mut module.decls.funcs[init_id.index()];
+                fd.nounwind = true;
+                fd.inline = InlineHint::Never;
+                fd.cold = true;
+            }
+            let mut init_fn = Function::new_with_ptr(init_name, init_sig, module.decls.ptr_32);
+            let mut init_ssa = SsaState::default();
+            {
+                let mut b = FunctionBuilder::new(&mut init_fn, &mut init_ssa);
+                let entry = b.create_block();
+                b.switch_to_block(entry);
+                let flush_addr = b.symbol_addr(Symbol::Func(flush_id), 0);
+                let null_arg = b.iconst(ptr_ty, 0);
+                let dso_addr = b.symbol_addr(Symbol::Data(dso_handle), 0);
+                b.call(fn_cxa_atexit, &[flush_addr, null_arg, dso_addr], &cxa_rets);
+                b.ret(&[]);
+            }
+            module.define_func(init_id, init_fn);
+
+            let ctor_id = module.declare_data(
+                &format!("__forge_pgo_ctor_{tag}"),
+                Linkage::Local,
+                DataKind::MachOInitFuncs,
+            );
+            module.decls.define_data(
+                ctor_id,
+                8,
+                vec![0u8; 8],
+                vec![DataReloc { offset: 0, target: Symbol::Func(init_id), addend: 0 }],
+            );
+            module.decls.datas[ctor_id.index()].used = true;
+        }
+        PgoTarget::Elf => {
+            let dtor_id =
+                module.declare_data(&format!("__forge_pgo_dtor_{tag}"), Linkage::Local, DataKind::ReadOnly);
+            module.decls.define_data(
+                dtor_id,
+                8,
+                vec![0u8; 8],
+                vec![DataReloc { offset: 0, target: Symbol::Func(flush_id), addend: 0 }],
+            );
+            let dd = &mut module.decls.datas[dtor_id.index()];
+            dd.used = true;
+            dd.section = Some(".fini_array".to_string());
+        }
+        PgoTarget::Coff => {
+            let Some((fn_atexit, atexit_rets)) =
+                declare_libc_func(module, "atexit", &[ptr_ty], Some(Type::I32))
+            else {
+                return;
+            };
+            let init_name = format!("__forge_pgo_init_{tag}");
+            let init_sig = Signature::new(&[], &[]);
+            let init_id = module.declare_func(&init_name, init_sig.clone(), Linkage::Local);
+            {
+                let fd = &mut module.decls.funcs[init_id.index()];
+                fd.nounwind = true;
+                fd.inline = InlineHint::Never;
+                fd.cold = true;
+            }
+            let mut init_fn = Function::new_with_ptr(init_name, init_sig, module.decls.ptr_32);
+            let mut init_ssa = SsaState::default();
+            {
+                let mut b = FunctionBuilder::new(&mut init_fn, &mut init_ssa);
+                let entry = b.create_block();
+                b.switch_to_block(entry);
+                let flush_addr = b.symbol_addr(Symbol::Func(flush_id), 0);
+                b.call(fn_atexit, &[flush_addr], &atexit_rets);
+                b.ret(&[]);
+            }
+            module.define_func(init_id, init_fn);
+
+            let ctor_id =
+                module.declare_data(&format!("__forge_pgo_ctor_{tag}"), Linkage::Local, DataKind::ReadOnly);
+            module.decls.define_data(
+                ctor_id,
+                8,
+                vec![0u8; 8],
+                vec![DataReloc { offset: 0, target: Symbol::Func(init_id), addend: 0 }],
+            );
+            let dd = &mut module.decls.datas[ctor_id.index()];
+            dd.used = true;
+            dd.section = Some(".CRT$XCU".to_string());
+        }
+    }
+}
+
+/// Instruments every defined function in `module` with MST edge counters and
+/// emits a self-contained zero-LLVM `.fprof` exit flush routine.
+pub fn instrument_module(
+    module: &mut Module,
+    target: PgoTarget,
+    output_path: &str,
+    atomic: bool,
+) -> PgoInstrumentStats {
+    if module.decls.ptr_32 {
+        return PgoInstrumentStats::default();
+    }
+
+    // Collect MSTs and metadata records before mutating any functions.
+    let mut plan: Vec<(FuncId, CfgMst, u32)> = Vec::new();
+    let mut records: Vec<FuncMetaRecord> = Vec::new();
+    let mut total_counters: u32 = 0;
+
+    for (i, body) in module.bodies.iter().enumerate() {
+        let Some(f) = body.as_ref() else { continue };
+        if f.layout.is_empty() {
+            continue;
+        }
+        let id = FuncId::new(i);
+        let mst = CfgMst::build(f);
+        if mst.num_counters == 0 {
+            continue;
+        }
+        let Some(next_total) = total_counters.checked_add(mst.num_counters) else {
+            break;
+        };
+        let hash = cfg_hash(f);
+        records.push(FuncMetaRecord {
+            name: module.decls.func(id).name.clone(),
+            cfg_hash: hash,
+            num_blocks: mst.rpo.len() as u32,
+            num_counters: mst.num_counters,
+            counter_offset: total_counters,
+        });
+        plan.push((id, mst, total_counters));
+        total_counters = next_total;
+    }
+
+    if plan.is_empty() {
+        return PgoInstrumentStats::default();
+    }
+
+    let mod_hash = compute_module_hash(&records);
+    let tag = format!("{mod_hash:016x}");
+
+    let counters_data =
+        module.declare_data(&format!("__forge_pgo_counters_{tag}"), Linkage::Local, DataKind::Zeroed);
+    module.decls.define_data(counters_data, 8, vec![0u8; (total_counters as usize) * 8], Vec::new());
+
+    let meta_blob = build_meta_blob(&records, total_counters);
+    let meta_len = meta_blob.len();
+    let meta_data = declare_local_rodata(module, &format!("__forge_pgo_meta_{tag}"), meta_blob, 8);
+
+    for (id, mst, base) in &plan {
+        if let Some(f) = module.bodies[id.index()].as_mut() {
+            instrument_function(f, mst, counters_data, *base, atomic);
+        }
+    }
+
+    emit_pgo_runtime(module, target, mod_hash, output_path, meta_data, meta_len, counters_data, total_counters);
+
+    PgoInstrumentStats {
+        instrumented_funcs: plan.len(),
+        total_counters,
+        mod_hash,
+    }
+}
+
+// ------------------------------------------------------------------ Profile Application
+
+/// Matches `profile` against every defined function in `module`, reconstructing
+/// and storing `pgo_entry_count` and `pgo_block_counts` on each matched `Function`.
+pub fn apply_profile(module: &mut Module, profile: &PgoProfile) -> PgoApplyStats {
+    let mut stats = PgoApplyStats::default();
+    for (i, body) in module.bodies.iter_mut().enumerate() {
+        let Some(f) = body.as_mut() else { continue };
+        stats.total += 1;
+        f.pgo_entry_count = None;
+        f.pgo_block_counts.clear();
+        if f.layout.is_empty() {
+            stats.missing += 1;
+            continue;
+        }
+        let name = &module.decls.funcs[i].name;
+        let hash = cfg_hash(f);
+        let Some(entry) = profile.get(name, hash) else {
+            if profile.has_name(name) {
+                stats.mismatched += 1;
+            } else {
+                stats.missing += 1;
+            }
+            continue;
+        };
+        let mst = CfgMst::build(f);
+        if entry.num_counters != mst.num_counters || entry.counters.len() != mst.num_counters as usize {
+            stats.mismatched += 1;
+            continue;
+        }
+        let (entry_count, block_counts, _) = mst.reconstruct_counts(f.blocks.len(), &entry.counters);
+        f.pgo_entry_count = Some(entry_count);
+        f.pgo_block_counts = block_counts;
+        stats.matched += 1;
+        if entry_count > 0 {
+            stats.hot += 1;
+        } else {
+            stats.cold += 1;
+        }
+    }
+    stats
+}
+
+// ------------------------------------------------------------------ C³/HFSort Function Layout
+
+/// Maximum size (in estimated bytes) of a merged C³ hot cluster (256 KB).
+const MAX_CLUSTER_SIZE: u64 = 256 * 1024;
+/// Maximum allowed caller-cluster density degradation factor when merging a callee cluster.
+const MAX_DENSITY_DEGRADATION: u128 = 8;
+
+/// Computes C³ (Call-Chain Clustering / Ottoni & Maher HFSort) hot function ordering
+/// and hot/cold section partitioning from `pgo_entry_count` and `pgo_block_counts`.
+pub fn compute_c3_layout(module: &Module) -> PgoLayout {
+    let n_decls = module.decls.funcs.len();
+    let mut is_cold = vec![false; n_decls];
+
+    // Functions referenced by constructors/destructors or explicit-section data
+    // stay out of the cold section.
+    let mut pinned_hot = vec![false; n_decls];
+    for d in &module.decls.datas {
+        if d.kind.is_macho_initializer() || d.section.is_some() {
+            for r in &d.relocs {
+                if let Symbol::Func(fid) = r.target {
+                    pinned_hot[fid.index()] = true;
+                }
+            }
+        }
+    }
+
+    let mut any_matched = false;
+    let mut defined: Vec<FuncId> = Vec::new();
+    for (i, body) in module.bodies.iter().enumerate() {
+        if let Some(f) = body.as_ref() {
+            defined.push(FuncId::new(i));
+            if f.pgo_entry_count.is_some() {
+                any_matched = true;
+            }
+        }
+    }
+
+    if !any_matched {
+        return PgoLayout { order: defined, is_cold };
+    }
+
+    // Partition defined functions into Hot vs Cold.
+    // Under an active matched profile, functions with `entry_count == Some(0)`
+    // (and not pinned by init/fini/explicit sections) go to the Cold text section.
+    let mut hot_ids: Vec<FuncId> = Vec::new();
+    let mut cold_ids: Vec<FuncId> = Vec::new();
+    let mut hot_slot = vec![u32::MAX; n_decls];
+
+    for &id in &defined {
+        let f = module.bodies[id.index()].as_ref().unwrap();
+        if f.pgo_entry_count == Some(0) && !pinned_hot[id.index()] {
+            is_cold[id.index()] = true;
+            cold_ids.push(id);
+        } else {
+            hot_slot[id.index()] = hot_ids.len() as u32;
+            hot_ids.push(id);
+        }
+    }
+
+    let nh = hot_ids.len();
+    if nh <= 1 {
+        let mut order = hot_ids;
+        order.extend(cold_ids);
+        return PgoLayout { order, is_cold };
+    }
+
+    // Build weighted directed call graph over hot functions:
+    // for each direct Call/Invoke to defined hot callee `g` in block `b` of caller `f`,
+    // add `block_counts[b]` to edge `(f -> g)`.
+    let mut incoming: Vec<FxHashMap<usize, u64>> = vec![FxHashMap::default(); nh];
+    let mut total_in: Vec<u64> = vec![0; nh];
+
+    for (caller_hi, &caller_id) in hot_ids.iter().enumerate() {
+        let f = module.bodies[caller_id.index()].as_ref().unwrap();
+        let fallback = f.pgo_entry_count.unwrap_or(0);
+        for &b in &f.layout {
+            let w = f.pgo_block_counts.get(b.index()).copied().unwrap_or(fallback);
+            if w == 0 {
+                continue;
+            }
+            for &inst in f.block_insts(b) {
+                if let InstData::Call { callee, .. } = *f.inst(inst) {
+                    let callee_slot = hot_slot[callee.index()];
+                    if callee_slot != u32::MAX && callee_slot as usize != caller_hi {
+                        let ci = callee_slot as usize;
+                        let entry = incoming[ci].entry(caller_hi).or_insert(0);
+                        *entry = entry.saturating_add(w);
+                        total_in[ci] = total_in[ci].saturating_add(w);
+                    }
+                }
+            }
+        }
+    }
+
+    struct Cluster {
+        funcs: Vec<usize>, // indices into `hot_ids`
+        size: u64,
+        samples: u64,
+    }
+
+    let mut clusters: Vec<Option<Cluster>> = Vec::with_capacity(nh);
+    let mut cluster_of: Vec<usize> = (0..nh).collect();
+    let mut samples_of: Vec<u64> = Vec::with_capacity(nh);
+
+    for (hi, &id) in hot_ids.iter().enumerate() {
+        let f = module.bodies[id.index()].as_ref().unwrap();
+        let samples = f.pgo_entry_count.unwrap_or(0);
+        let est_size = ((f.num_live_insts() as u64).saturating_mul(4)).max(16);
+        samples_of.push(samples);
+        clusters.push(Some(Cluster { funcs: vec![hi], size: est_size, samples }));
+    }
+
+    // Process hot functions in descending `entry_count` order (deterministic tie-break).
+    let mut visit_order: Vec<usize> = (0..nh).collect();
+    visit_order.sort_by_key(|&hi| (Reverse(samples_of[hi]), hot_ids[hi].0));
+
+    for hi in visit_order {
+        if samples_of[hi] == 0 {
+            break;
+        }
+        let tot = total_in[hi];
+        if tot == 0 {
+            continue;
+        }
+        // Find the heaviest incoming caller with >= 10% share of incoming call weight.
+        let mut best_caller: Option<(usize, u64)> = None;
+        for (&caller_hi, &w) in &incoming[hi] {
+            if u128::from(w) * 10 < u128::from(tot) {
+                continue;
+            }
+            let better = match best_caller {
+                None => true,
+                Some((bc, bw)) => w > bw || (w == bw && hot_ids[caller_hi].0 < hot_ids[bc].0),
+            };
+            if better {
+                best_caller = Some((caller_hi, w));
+            }
+        }
+        let Some((caller_hi, _)) = best_caller else { continue };
+        let c_pred = cluster_of[caller_hi];
+        let c_cur = cluster_of[hi];
+        if c_pred == c_cur {
+            continue;
+        }
+        let (pred_size, pred_samples) = {
+            let c = clusters[c_pred].as_ref().unwrap();
+            (c.size, c.samples)
+        };
+        let (cur_size, cur_samples) = {
+            let c = clusters[c_cur].as_ref().unwrap();
+            (c.size, c.samples)
+        };
+        let new_size = pred_size.saturating_add(cur_size);
+        if new_size > MAX_CLUSTER_SIZE {
+            continue;
+        }
+        let new_samples = pred_samples.saturating_add(cur_samples);
+        // Density guard: avoid merging a huge low-sample cluster into a dense caller cluster.
+        // pred_density / new_density <= MAX_DENSITY_DEGRADATION
+        // <=> pred_samples * new_size <= MAX_DENSITY_DEGRADATION * new_samples * pred_size
+        if pred_samples > 0
+            && u128::from(pred_samples) * u128::from(new_size)
+                > MAX_DENSITY_DEGRADATION * u128::from(new_samples) * u128::from(pred_size)
+        {
+            continue;
+        }
+
+        // Merge `c_cur` immediately after `c_pred`.
+        let cur_cluster = clusters[c_cur].take().unwrap();
+        let pred_cluster = clusters[c_pred].as_mut().unwrap();
+        for &member in &cur_cluster.funcs {
+            cluster_of[member] = c_pred;
+        }
+        pred_cluster.funcs.extend(cur_cluster.funcs);
+        pred_cluster.size = new_size;
+        pred_cluster.samples = new_samples;
+    }
+
+    // Sort final hot clusters by descending density (`samples / size`),
+    // with unprofiled/zero-sample hot clusters placed last in `__text`.
+    let mut live_clusters: Vec<Cluster> = clusters.into_iter().flatten().collect();
+    live_clusters.sort_by(|a, b| {
+        let lhs = u128::from(b.samples) * u128::from(a.size);
+        let rhs = u128::from(a.samples) * u128::from(b.size);
+        lhs.cmp(&rhs)
+            .then_with(|| b.samples.cmp(&a.samples))
+            .then_with(|| hot_ids[a.funcs[0]].0.cmp(&hot_ids[b.funcs[0]].0))
+    });
+
+    let mut order = Vec::with_capacity(defined.len());
+    for c in live_clusters {
+        for hi in c.funcs {
+            order.push(hot_ids[hi]);
+        }
+    }
+    order.extend(cold_ids);
+
+    PgoLayout { order, is_cold }
+}
+
+/// Applies `profile` to `module` and computes the C³/HFSort hot/cold layout.
+pub fn apply_and_order(module: &mut Module, profile: &PgoProfile) -> (PgoApplyStats, PgoLayout) {
+    let stats = apply_profile(module, profile);
+    let layout = compute_c3_layout(module);
+    (stats, layout)
+}
+
+// ------------------------------------------------------------------ Tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_ir::parse::parse_module;
+    use forge_ir::verify::verify_module;
+
+    /// Helper: simulate an execution trace over RPO blocks (sequence of block indices
+    /// visited in a single call, or multiple calls) and verify Kirchhoff reconstruction
+    /// recovers the EXACT execution count of every block and edge!
+    fn verify_kirchhoff_traces(ir: &str, traces: &[&[usize]]) {
+        let m = parse_module(ir).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mst = CfgMst::build(f);
+
+        // Compute ground-truth block & edge counts from traces.
+        let mut expected_blocks = vec![0u64; f.blocks.len()];
+        let mut expected_edges = vec![0u64; mst.edges.len()];
+        let mut counters = vec![0u64; mst.num_counters as usize];
+
+        let find_edge = |src: usize, dst: usize| -> usize {
+            mst.edges
+                .iter()
+                .position(|e| e.src == src && e.dst == dst)
+                .unwrap_or_else(|| panic!("missing edge {src} -> {dst} in MST graph"))
+        };
+
+        for trace in traces {
+            assert!(!trace.is_empty());
+            let entry_blk = f.layout[trace[0]];
+            let entry_rpo = mst.rpo_idx[entry_blk.index()] as usize;
+            assert_eq!(entry_rpo, 0, "trace must start at entry block");
+            let e0 = find_edge(mst.v_root, 0);
+            expected_edges[e0] += 1;
+            if let Some(ci) = mst.edges[e0].counter_idx {
+                counters[ci as usize] += 1;
+            }
+            for (k, &layout_idx) in trace.iter().enumerate() {
+                let blk = f.layout[layout_idx];
+                expected_blocks[blk.index()] += 1;
+                let u = mst.rpo_idx[blk.index()] as usize;
+                let next_v = if k + 1 < trace.len() {
+                    mst.rpo_idx[f.layout[trace[k + 1]].index()] as usize
+                } else {
+                    mst.v_root
+                };
+                let ei = find_edge(u, next_v);
+                expected_edges[ei] += 1;
+                if let Some(ci) = mst.edges[ei].counter_idx {
+                    counters[ci as usize] += 1;
+                }
+            }
+        }
+
+        let (entry_count, block_counts, edge_counts) = mst.reconstruct_counts(f.blocks.len(), &counters);
+        assert_eq!(entry_count, traces.len() as u64, "entry_count mismatch");
+        assert_eq!(block_counts, expected_blocks, "block_counts mismatch");
+        assert_eq!(edge_counts, expected_edges, "edge_counts mismatch");
+    }
+
+    #[test]
+    fn kirchhoff_single_block() {
+        let ir = r#"
+func @single(i32) -> i32 export {
+block0(v0: i32):
+  return v0
+}
+"#;
+        verify_kirchhoff_traces(ir, &[&[0], &[0], &[0]]);
+        let m = parse_module(ir).unwrap();
+        let mst = CfgMst::build(m.defined_funcs().next().unwrap().1);
+        assert_eq!(mst.num_counters, 1);
+    }
+
+    #[test]
+    fn kirchhoff_diamond() {
+        let ir = r#"
+func @diamond(i32) -> i32 export {
+block0(v0: i32):
+  brif v0, block1, block2
+block1:
+  v1 = iconst.i32 10
+  jump block3(v1)
+block2:
+  v2 = iconst.i32 20
+  jump block3(v2)
+block3(v3: i32):
+  return v3
+}
+"#;
+        verify_kirchhoff_traces(ir, &[&[0, 1, 3], &[0, 1, 3], &[0, 2, 3]]);
+        let m = parse_module(ir).unwrap();
+        let mst = CfgMst::build(m.defined_funcs().next().unwrap().1);
+        assert_eq!(mst.num_counters, 2);
+    }
+
+    #[test]
+    fn kirchhoff_simple_and_nested_loops() {
+        let ir = r#"
+func @nested(i32, i32) -> i32 export {
+block0(v0: i32, v1: i32):
+  jump block1(v0)
+block1(i: i32):
+  c1 = icmp sgt i, v1
+  brif c1, block2, block5
+block2:
+  jump block3(v1)
+block3(j: i32):
+  c2 = icmp sgt j, v0
+  brif c2, block4, block6
+block4:
+  j1 = iadd j, v1
+  jump block3(j1)
+block5:
+  return v0
+block6:
+  i1 = iadd i, v0
+  jump block1(i1)
+}
+"#;
+        verify_kirchhoff_traces(
+            ir,
+            &[
+                &[0, 1, 2, 3, 4, 3, 4, 3, 6, 1, 2, 3, 6, 1, 5],
+                &[0, 1, 5],
+            ],
+        );
+    }
+
+    #[test]
+    fn kirchhoff_switch_and_early_returns() {
+        let ir = r#"
+func @sw(i32) -> i32 export {
+block0(v0: i32):
+  switch v0, block4 [0: block1, 1: block2, 2: block3]
+block1:
+  v1 = iconst.i32 1
+  return v1
+block2:
+  v2 = iconst.i32 2
+  jump block4
+block3:
+  trap 0
+block4:
+  v4 = iconst.i32 4
+  return v4
+}
+"#;
+        verify_kirchhoff_traces(ir, &[&[0, 1], &[0, 2, 4], &[0, 2, 4], &[0, 4], &[0, 3]]);
+    }
+
+    #[test]
+    fn kirchhoff_invoke_and_unwind() {
+        let ir = r#"
+decl @may_throw() import
+func @with_invoke() -> i32 export {
+block0:
+  call @may_throw()
+  invoke block1, unwind block2
+block1:
+  v1 = iconst.i32 1
+  return v1
+block2:
+  lp = landingpad
+  v2 = iconst.i32 2
+  return v2
+}
+"#;
+        verify_kirchhoff_traces(ir, &[&[0, 1], &[0, 1], &[0, 1], &[0, 2]]);
+    }
+
+    #[test]
+    fn kirchhoff_self_loop_on_entry() {
+        let ir = r#"
+func @entry_loop(i32) -> i32 export {
+block0(v0: i32):
+  brif v0, block0(v0), block1
+block1:
+  return v0
+}
+"#;
+        verify_kirchhoff_traces(ir, &[&[0, 0, 0, 1], &[0, 1]]);
+    }
+
+    #[test]
+    fn instrument_module_verifies_with_critical_edges_and_invoke() {
+        let ir = r#"
+decl @may_throw() import
+func @critical(i32, i32) -> i32 export {
+block0(v0: i32, v1: i32):
+  brif v0, block1(v0), block2(v1)
+block1(x: i32):
+  brif v1, block2(x), block3(x)
+block2(y: i32):
+  call @may_throw()
+  invoke block3(y), unwind block4
+block3(z: i32):
+  return z
+block4:
+  lp = landingpad
+  z0 = iconst.i32 0
+  return z0
+}
+"#;
+        for target in [PgoTarget::MachO, PgoTarget::Elf, PgoTarget::Coff] {
+            for atomic in [false, true] {
+                let mut m = parse_module(ir).unwrap();
+                m.decls.unwind = true;
+                for body in m.bodies.iter_mut().flatten() {
+                    forge_ir::unwind::split_unwind_edges(body);
+                }
+                let stats = instrument_module(&mut m, target, "/tmp/pgo-test", atomic);
+                assert_eq!(stats.instrumented_funcs, 1);
+                assert!(stats.total_counters >= 2);
+                verify_module(&m).unwrap_or_else(|e| panic!("{target:?} atomic={atomic}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn c3_hfsort_clusters_hot_caller_and_callee_and_separates_cold() {
+        let ir = r#"
+func @cold_a() -> i32 export {
+block0:
+  v0 = iconst.i32 0
+  return v0
+}
+func @hot_callee() -> i32 local {
+block0:
+  v0 = iconst.i32 1
+  return v0
+}
+func @warm_standalone() -> i32 export {
+block0:
+  v0 = iconst.i32 2
+  return v0
+}
+func @hot_caller() -> i32 export {
+block0:
+  v0 = call @hot_callee()
+  return v0
+}
+func @cold_b() -> i32 export {
+block0:
+  v0 = iconst.i32 3
+  return v0
+}
+"#;
+        let mut m = parse_module(ir).unwrap();
+        let id = |name: &str| m.decls.func_by_name(name).unwrap();
+        let (cold_a, hot_callee, warm, hot_caller, cold_b) = (
+            id("cold_a"),
+            id("hot_callee"),
+            id("warm_standalone"),
+            id("hot_caller"),
+            id("cold_b"),
+        );
+
+        let set_count = |m: &mut Module, fid: FuncId, c: u64| {
+            let f = m.bodies[fid.index()].as_mut().unwrap();
+            f.pgo_entry_count = Some(c);
+            f.pgo_block_counts = vec![c; f.blocks.len()];
+        };
+        set_count(&mut m, cold_a, 0);
+        set_count(&mut m, hot_callee, 10_000);
+        set_count(&mut m, warm, 50);
+        set_count(&mut m, hot_caller, 10_000);
+        set_count(&mut m, cold_b, 0);
+
+        let layout = compute_c3_layout(&m);
+        assert!(layout.is_cold[cold_a.index()]);
+        assert!(layout.is_cold[cold_b.index()]);
+        assert!(!layout.is_cold[hot_caller.index()]);
+        assert!(!layout.is_cold[hot_callee.index()]);
+        assert!(!layout.is_cold[warm.index()]);
+
+        // Hot caller + hot callee must be clustered adjacent and precede warm & cold functions!
+        let pos = |fid: FuncId| layout.order.iter().position(|&x| x == fid).unwrap();
+        assert_eq!(pos(hot_caller), 0);
+        assert_eq!(pos(hot_callee), 1);
+        assert_eq!(pos(warm), 2);
+        assert!(pos(cold_a) >= 3);
+        assert!(pos(cold_b) >= 3);
+    }
+
+    #[test]
+    fn apply_profile_skips_cfg_hash_mismatch() {
+        let ir = r#"
+func @f(i32) -> i32 export {
+block0(v0: i32):
+  return v0
+}
+"#;
+        let mut m = parse_module(ir).unwrap();
+        let wrong = PgoProfile::from_entries(vec![forge_ir::pgo::FuncProfile {
+            name: "f".into(),
+            cfg_hash: 0x1234_5678,
+            num_blocks: 1,
+            num_counters: 1,
+            counters: vec![99],
+        }]);
+        let stats = apply_profile(&mut m, &wrong);
+        assert_eq!(stats.total, 1);
+        assert_eq!(stats.matched, 0);
+        assert_eq!(stats.mismatched, 1);
+        assert_eq!(m.defined_funcs().next().unwrap().1.pgo_entry_count, None);
+    }
+}

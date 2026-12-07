@@ -53,6 +53,7 @@ pub mod magic;
 mod merge_funcs;
 pub mod memcpyopt;
 pub mod peel;
+pub mod pgo;
 pub mod rewalk;
 pub mod promote;
 pub mod rotate;

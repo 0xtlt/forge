@@ -3,7 +3,7 @@
 //! type-checked while the backend crates are being worked on).
 
 #[cfg(feature = "backend")]
-pub(crate) use forge::{CompileOptions, InlinePolicy, OptLevel, SystemAlloc, TlsModel, TlsOptions, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, compile_module_hooked, ir, phase_times, enable_phase_times};
+pub(crate) use forge::{CompileOptions, InlinePolicy, OptLevel, PgoMode, SystemAlloc, TlsModel, TlsOptions, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, compile_module_hooked, ir, phase_times, enable_phase_times};
 
 /// Whether Forge has a backend for the LLVM-style `triple`.
 #[cfg(feature = "backend")]
@@ -31,6 +31,14 @@ mod stub {
         MinSize,
     }
 
+    #[derive(Clone, Debug, Default)]
+    pub(crate) enum PgoMode {
+        #[default]
+        Off,
+        Gen { output_path: String, atomic: bool },
+        Use(std::sync::Arc<ir::pgo::PgoProfile>),
+    }
+
     #[derive(Clone, Debug)]
     pub(crate) struct CompileOptions {
         pub triple: String,
@@ -44,6 +52,7 @@ mod stub {
         pub system_alloc: Option<SystemAlloc>,
         pub tls: TlsOptions,
         pub static_reloc: bool,
+        pub pgo: PgoMode,
     }
 
     #[derive(Copy, Clone, Debug, Default)]

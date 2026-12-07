@@ -9,7 +9,7 @@ use object::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::fold::{ANON_DATA_PREFIX, content_keys, fold_identical};
+use crate::fold::{ANON_DATA_PREFIX, content_keys, fold_identical_tagged};
 use crate::{ObjectError, ObjectOptions};
 
 fn scope_of(l: Linkage) -> (SymbolScope, bool) {
@@ -144,7 +144,8 @@ pub(crate) fn write(
         }
         defined[id.index()] = true;
     }
-    let (fcanon, dcanon) = fold_identical(decls, funcs, opts.fold_identical);
+    let fold_tags: Vec<u32> = funcs.iter().map(|(_, cf)| u32::from(cf.cold)).collect();
+    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, &fold_tags);
     let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
     // A folded local function has no symbol of its own: references go to
     // its representative. Other folded functions are aliases of it.
@@ -358,47 +359,75 @@ pub(crate) fn write(
     }
     let data_sym = |d: usize| data_sym[d].expect("a data object that is defined or referenced has a symbol");
 
-    // Code. Build the `__text` buffer once with exact pre-sized capacity
-    // instead of growing `object`'s internal section buffer incrementally.
+    // Code. Build the `__text` (and optional `__text_cold`) buffers once with
+    // exact pre-sized capacities instead of growing `object`'s internal buffers.
     let mut text_cap = 0usize;
     let mut text_align = 4u64;
+    let mut cold_cap = 0usize;
+    let mut cold_align = 4u64;
+    let mut has_cold = false;
     for (k, (_, cf)) in funcs.iter().enumerate() {
         if fcanon[k] == k as u32 {
             let align = cf.align.max(4) as usize;
-            let rem = text_cap % align;
+            let (cap, max_align) = if cf.cold {
+                has_cold = true;
+                (&mut cold_cap, &mut cold_align)
+            } else {
+                (&mut text_cap, &mut text_align)
+            };
+            let rem = *cap % align;
             if rem != 0 {
-                text_cap += align - rem;
+                *cap += align - rem;
             }
-            text_cap += cf.code.len().max(1);
-            text_align = text_align.max(align as u64);
+            *cap += cf.code.len().max(1);
+            *max_align = (*max_align).max(align as u64);
         }
     }
+    let text_cold = has_cold.then(|| {
+        let s = obj.add_section(b"__TEXT".to_vec(), b"__text_cold".to_vec(), SectionKind::Text);
+        obj.section_mut(s).flags = object::SectionFlags::MachO {
+            flags: macho::S_REGULAR | macho::S_ATTR_PURE_INSTRUCTIONS | macho::S_ATTR_SOME_INSTRUCTIONS,
+        };
+        s
+    });
     let mut text_data = Vec::with_capacity(text_cap);
-    let mut func_off: Vec<(u64, u64)> = Vec::with_capacity(funcs.len());
+    let mut cold_data = Vec::with_capacity(cold_cap);
+    // (section, offset, code_len) per entry in `funcs`.
+    let mut func_loc: Vec<(SectionId, u64, u64)> = Vec::with_capacity(funcs.len());
     for (k, (id, cf)) in funcs.iter().enumerate() {
         if fcanon[k] != k as u32 {
-            let (off, len) = func_off[fcanon[k] as usize];
+            let (sec, off, len) = func_loc[fcanon[k] as usize];
             if !folded_local[id.index()].is_valid() {
-                obj.set_symbol_data(func_sym(*id), text, off, len);
+                obj.set_symbol_data(func_sym(*id), sec, off, len);
             }
-            func_off.push((off, len));
+            func_loc.push((sec, off, len));
             continue;
         }
+        let (sec, buf) = if cf.cold {
+            (text_cold.unwrap(), &mut cold_data)
+        } else {
+            (text, &mut text_data)
+        };
         let align = cf.align.max(4) as usize;
-        let rem = text_data.len() % align;
+        let rem = buf.len() % align;
         if rem != 0 {
-            text_data.resize(text_data.len() + (align - rem), 0);
+            buf.resize(buf.len() + (align - rem), 0);
         }
-        let off = text_data.len() as u64;
+        let off = buf.len() as u64;
         // Each symbol needs a distinct subsection, even with no instructions.
         let len = cf.code.len().max(1);
-        text_data.extend_from_slice(&cf.code);
-        text_data.resize(off as usize + len, 0);
-        obj.set_symbol_data(func_sym(*id), text, off, len as u64);
-        func_off.push((off, cf.code.len() as u64));
+        buf.extend_from_slice(&cf.code);
+        buf.resize(off as usize + len, 0);
+        obj.set_symbol_data(func_sym(*id), sec, off, len as u64);
+        func_loc.push((sec, off, cf.code.len() as u64));
     }
     if !text_data.is_empty() {
         obj.set_section_data(text, text_data, text_align);
+    }
+    if let Some(tc) = text_cold
+        && !cold_data.is_empty()
+    {
+        obj.set_section_data(tc, cold_data, cold_align);
     }
 
     // Data contents.
@@ -563,14 +592,14 @@ pub(crate) fn write(
         if fcanon[k] != k as u32 {
             continue;
         }
-        let base = func_off[k].0;
+        let (sec, base, _) = func_loc[k];
         for r in &cf.relocs {
             let symbol = sym_for(&mut obj, r.target);
             if let Some(r_type) = x86_reloc_type(r.kind) {
                 // RIP-relative 32-bit field ending the instruction: the
                 // addend is relative to the end of the field.
                 obj.add_relocation(
-                    text,
+                    sec,
                     Relocation {
                         offset: base + r.offset as u64,
                         symbol,
@@ -599,7 +628,7 @@ pub(crate) fn write(
                 return Err(ObjectError(format!("addend not supported on {:?}", r.kind)));
             }
             obj.add_relocation(
-                text,
+                sec,
                 Relocation {
                     offset: base + r.offset as u64,
                     symbol,
@@ -647,14 +676,23 @@ pub(crate) fn write(
         let mut lsda_relocs: Vec<(u64, usize)> = Vec::new();
         let mut personality_relocs: Vec<u64> = Vec::new();
         let mut data = Vec::with_capacity(funcs.len() * 32);
-        let mut relocs = Vec::with_capacity(funcs.len());
-        for (k, (_, cf)) in funcs.iter().enumerate() {
+        let mut relocs: Vec<(u64, SymbolId, u64)> = Vec::with_capacity(funcs.len());
+        for (k, (id, cf)) in funcs.iter().enumerate() {
             if fcanon[k] != k as u32 {
                 continue;
             }
             let Some((mut enc, _)) = cf.unwind.compact_unwind() else { continue };
-            let (off, len) = func_off[k];
-            relocs.push((data.len() as u64, off));
+            let (sec, off, len) = func_loc[k];
+            // Functions in `__text_cold` (non-zero section vmaddr) must use an
+            // external relocation against the function symbol (addend 0) because
+            // Mach-O local section relocations require `vmaddr + off` in the
+            // implicit addend, which `object::write` does not add for section symbols.
+            let (target_sym, target_off) = if Some(sec) == text_cold {
+                (func_sym(*id), 0)
+            } else {
+                (text_sym, off)
+            };
+            relocs.push((data.len() as u64, target_sym, target_off));
             if !cf.lsda.is_empty() {
                 enc |= UNWIND_HAS_LSDA;
                 personality_relocs.push(data.len() as u64 + 16);
@@ -729,12 +767,12 @@ pub(crate) fn write(
                     .map_err(|e| ObjectError(e.to_string()))?;
             }
         }
-        for (at, func_off) in relocs {
+        for (at, sec_sym, func_off) in relocs {
             obj.add_relocation(
                 cu,
                 Relocation {
                     offset: at,
-                    symbol: text_sym,
+                    symbol: sec_sym,
                     addend: func_off as i64,
                     flags: RelocationFlags::Generic {
                         kind: RelocationKind::Absolute,
@@ -760,12 +798,23 @@ pub(crate) fn write(
             .iter()
             .filter_map(|f| {
                 let k = *at.get(&f.func)?;
-                Some(crate::dwarf::DebugRange { sym: dbg_text, addend: func_off[k].0 as i64, size: funcs[k].1.code.len() as u64, func: f, rows: &funcs[k].1.lines })
+                let (sec, off, _) = func_loc[k];
+                let (sym, addend) = if Some(sec) == text_cold {
+                    (func_sym(f.func), 0)
+                } else {
+                    (dbg_text, off as i64)
+                };
+                Some(crate::dwarf::DebugRange { sym, addend, size: funcs[k].1.code.len() as u64, func: f, rows: &funcs[k].1.lines })
             })
             .collect();
-        let lo = ranges.iter().map(|r| r.addend).min().unwrap_or(0);
-        let hi = ranges.iter().map(|r| r.addend + r.size as i64).max().unwrap_or(0);
-        crate::dwarf::emit(&mut obj, dbg, &ranges, Some((dbg_text, lo, (hi - lo) as u64)))?;
+        let cu_range = if text_cold.is_none() {
+            let lo = ranges.iter().map(|r| r.addend).min().unwrap_or(0);
+            let hi = ranges.iter().map(|r| r.addend + r.size as i64).max().unwrap_or(0);
+            Some((dbg_text, lo, (hi - lo) as u64))
+        } else {
+            None
+        };
+        crate::dwarf::emit(&mut obj, dbg, &ranges, cu_range)?;
     }
 
     obj.write().map_err(|e| ObjectError(e.to_string()))
@@ -825,6 +874,7 @@ block0(v0: i64):
             unwind: UnwindInfo::CompactUnwind(0x0200_0000),
             num_insts: words.len() as u32,
             lsda: Vec::new(),
+            cold: false,
         };
         let load = |alloc: &str| {
             vec![
@@ -1198,6 +1248,7 @@ block0(v0: i64):
                 unwind: UnwindInfo::CompactUnwind(0x0200_0000),
                 num_insts: nops as u32 + 1,
                 lsda: Vec::new(),
+                cold: false,
             };
             (d.func_by_name(n).unwrap(), cf)
         };
@@ -1302,5 +1353,89 @@ data @u local rodata align 1 = "de"
             assert!(!names.iter().any(|n| n == "___ZN7SkPaint8setColorEj"), "{triple_str}: {names:?}");
             assert!(!names.iter().any(|n| n == "_raw_import" || n == "_raw_export_fn" || n == "_raw_export_data"), "{triple_str}: {names:?}");
         }
+    }
+
+    #[test]
+    fn cold_text_section_relocs_and_compact_unwind() {
+        let mut m = forge_ir::Module::new();
+        let hot = m.declare_func("hot_fn", Default::default(), Linkage::Export);
+        let cold1 = m.declare_func("cold_fn_1", Default::default(), Linkage::Export);
+        let cold2 = m.declare_func("cold_fn_2", Default::default(), Linkage::Export);
+        let hot_cf = CompiledFunction {
+            code: [0x9400_0000u32, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),
+            relocs: vec![Reloc { offset: 0, kind: K::Arm64Call26, target: RelocTarget::Func(cold1), addend: 0 }],
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: 2,
+            ..Default::default()
+        };
+        let cold1_cf = CompiledFunction {
+            code: [0x9400_0000u32, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),
+            relocs: vec![Reloc { offset: 0, kind: K::Arm64Call26, target: RelocTarget::Func(hot), addend: 0 }],
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0400_0001),
+            num_insts: 2,
+            lsda: vec![0xff, 0xff, 0x01, 0x04, 0x00, 0x04, 0x00, 0x00],
+            cold: true,
+            ..Default::default()
+        };
+        let cold2_cf = CompiledFunction {
+            code: [0xD503_201Fu32, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),
+            relocs: vec![],
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: 2,
+            cold: true,
+            ..Default::default()
+        };
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let opts = ObjectOptions { unwind_info: true, fold_identical: true, ..Default::default() };
+
+        // Without any cold functions, `__text_cold` is omitted.
+        let hot_only = write(&triple, &m.decls, &[(hot, hot_cf.clone())], &opts).unwrap();
+        let hot_obj = object::File::parse(&*hot_only).unwrap();
+        assert!(hot_obj.section_by_name("__text_cold").is_none());
+
+        // With cold functions, `__TEXT,__text_cold` holds cold symbols, relocs, and compact unwind targets.
+        let bytes = write(&triple, &m.decls, &[(hot, hot_cf), (cold1, cold1_cf), (cold2, cold2_cf)], &opts).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let text_sec = obj.section_by_name("__text").unwrap();
+        let cold_sec = obj.section_by_name("__text_cold").unwrap();
+        assert_eq!(cold_sec.segment_name().unwrap(), Some("__TEXT"));
+        let object::SectionFlags::MachO { flags } = cold_sec.flags() else { panic!() };
+        assert_ne!(flags & macho::S_ATTR_PURE_INSTRUCTIONS, 0);
+        assert_ne!(flags & macho::S_ATTR_SOME_INSTRUCTIONS, 0);
+
+        let hot_sym = obj.symbol_by_name("_hot_fn").unwrap();
+        let cold1_sym = obj.symbol_by_name("_cold_fn_1").unwrap();
+        let cold2_sym = obj.symbol_by_name("_cold_fn_2").unwrap();
+        assert_eq!(hot_sym.section_index(), Some(text_sec.index()));
+        assert_eq!(cold1_sym.section_index(), Some(cold_sec.index()));
+        assert_eq!(cold2_sym.section_index(), Some(cold_sec.index()));
+        assert_eq!(cold1_sym.address(), cold_sec.address());
+        assert_eq!(cold2_sym.address(), cold_sec.address() + 8);
+
+        // Cross-section branch relocations in both `__text` and `__text_cold`.
+        let text_relocs: Vec<_> = text_sec.relocations().collect();
+        assert_eq!(text_relocs.len(), 1);
+        let cold_relocs: Vec<_> = cold_sec.relocations().collect();
+        assert_eq!(cold_relocs.len(), 1);
+        let object::RelocationTarget::Symbol(tgt) = cold_relocs[0].1.target() else { panic!() };
+        assert_eq!(obj.symbol_by_index(tgt).unwrap().name(), Ok("_hot_fn"));
+
+        // Compact unwind entries target `__text` for hot and `__text_cold` for cold functions.
+        let cu = obj.section_by_name("__compact_unwind").unwrap();
+        assert_eq!(cu.data().unwrap().len(), 3 * 32);
+        let mut cu_targets: Vec<(u64, object::SectionIndex)> = cu
+            .relocations()
+            .filter(|(off, _)| off % 32 == 0)
+            .map(|(off, r)| match r.target() {
+                object::RelocationTarget::Section(si) => (off, si),
+                object::RelocationTarget::Symbol(si) => (off, obj.symbol_by_index(si).unwrap().section_index().unwrap()),
+                other => panic!("unexpected cu target {other:?}"),
+            })
+            .collect();
+        cu_targets.sort_by_key(|&(off, _)| off);
+        assert_eq!(cu_targets, vec![(0, text_sec.index()), (32, cold_sec.index()), (64, cold_sec.index())]);
     }
 }

@@ -17,6 +17,9 @@
 //! * `FORGE_NO_ALLOC_FAST_PATH=1`  no direct `malloc`/`free`/`realloc` (64-bit Apple targets)
 //! * `FORGE_EXPORT_RUST_SYMBOLS=1`  Mach-O executables keep exporting mangled Rust names
 //! * `FORGE_KEEP_LOCAL_LABELS=1`    Mach-O executables keep std's `GCC_except_table` labels and the aliases of folded functions
+//! * `FORGE_PGO_GEN=<dir-or-file>`  instrument compiled modules with MST edge counters writing `.fprof` profiles
+//! * `FORGE_PGO_ATOMIC=1`           use atomic counter increments during `FORGE_PGO_GEN`
+//! * `FORGE_PGO_USE=<file-or-dir>`  consume merged `.fprof` profile(s) for C³/HFSort hot/cold layout
 
 #![feature(rustc_private)]
 #![allow(clippy::too_many_arguments)]
@@ -172,6 +175,10 @@ fn init_common(sess: &InitSession) {
         sess.dcx().warn(format!(
             "rustc_codegen_forge: {missing} is not implemented by the Forge backend; this crate's code is built without it (use `forge build --llvm`, or drop the flag)"
         ));
+    }
+    // Validate PGO environment configuration once per rustc process.
+    if let Err(e) = pgo_mode() {
+        sess.dcx().fatal(format!("rustc_codegen_forge: {e}"));
     }
     // rustc's jobserver client (`jobserver::Proxy`) has installed the
     // `jobserver` crate's `SIGUSR1` handler, which neither restarts
@@ -782,6 +789,39 @@ pub(crate) fn wasm_simd_enabled(sess: &InitSession) -> bool {
 
 pub(crate) fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Active native Forge PGO mode for this rustc process, loaded and merged once
+/// (cached in a `OnceLock` so `FORGE_PGO_USE` is never re-read per CGU).
+pub(crate) fn pgo_mode() -> Result<crate::backend::PgoMode, String> {
+    static PGO: std::sync::OnceLock<Result<crate::backend::PgoMode, String>> = std::sync::OnceLock::new();
+    PGO.get_or_init(|| {
+        let gen_path = std::env::var("FORGE_PGO_GEN").ok().filter(|v| !v.trim().is_empty());
+        let use_path = std::env::var("FORGE_PGO_USE").ok().filter(|v| !v.trim().is_empty());
+        match (gen_path, use_path) {
+            (Some(_), Some(_)) => Err("FORGE_PGO_GEN and FORGE_PGO_USE cannot be set at the same time".to_string()),
+            (Some(output_path), None) => Ok(crate::backend::PgoMode::Gen {
+                output_path,
+                atomic: env_flag("FORGE_PGO_ATOMIC"),
+            }),
+            (None, Some(path)) => {
+                let t0 = std::time::Instant::now();
+                let profile = crate::backend::ir::pgo::PgoProfile::load(std::path::Path::new(&path))?;
+                if env_flag("FORGE_TIME") {
+                    eprintln!(
+                        "[forge] pgo: loaded {} fns from {} file(s) ({} ignored) at `{path}` in {:?}",
+                        profile.len(),
+                        profile.files_loaded(),
+                        profile.files_ignored(),
+                        t0.elapsed()
+                    );
+                }
+                Ok(crate::backend::PgoMode::Use(std::sync::Arc::new(profile)))
+            }
+            (None, None) => Ok(crate::backend::PgoMode::Off),
+        }
+    })
+    .clone()
 }
 
 #[allow(dead_code)]

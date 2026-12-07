@@ -1734,6 +1734,8 @@ pub(crate) fn read_function(
             opt_cap,
             pre_opt,
             locs,
+            pgo_entry_count: None,
+            pgo_block_counts: Vec::new(),
         },
         has_alias,
     ))

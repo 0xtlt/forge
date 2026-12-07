@@ -13,6 +13,22 @@ pub use forge_ir as ir;
 pub use forge_object::neutralize_unlinked_elf_addrsig;
 pub use forge_opt::{InlinePolicy, OptLevel};
 
+/// Profile-guided optimization mode for a module compilation.
+#[derive(Clone, Debug, Default)]
+pub enum PgoMode {
+    #[default]
+    Off,
+    /// Instrument the module with MST edge counters and emit a self-contained
+    /// `.fprof` exit flush routine targeting `output_path` (directory or file;
+    /// overridable at runtime via `FORGE_PGO_GEN_OUT`).
+    Gen {
+        output_path: String,
+        atomic: bool,
+    },
+    /// Apply a pre-loaded merged `.fprof` profile and order functions with C³/HFSort.
+    Use(std::sync::Arc<ir::pgo::PgoProfile>),
+}
+
 #[derive(Clone, Debug)]
 pub struct CompileOptions {
     /// LLVM-style target triple, e.g. `aarch64-apple-darwin` or `arm64-apple-macosx11.0.0`.
@@ -46,6 +62,8 @@ pub struct CompileOptions {
     /// Static relocation model (`-Crelocation-model=static`): relocated
     /// read-only data on ELF can live in `.rodata` instead of `.data.rel.ro`.
     pub static_reloc: bool,
+    /// Native Forge PGO mode (`FORGE_PGO_GEN` / `FORGE_PGO_USE`).
+    pub pgo: PgoMode,
 }
 
 /// Allocator entry points that end in the C allocator the way Rust's
@@ -77,6 +95,7 @@ impl Default for CompileOptions {
             system_alloc: None,
             tls: TlsOptions::default(),
             static_reloc: false,
+            pgo: PgoMode::Off,
         }
     }
 }
@@ -235,9 +254,43 @@ pub fn compile_module_hooked(
         }
         forge_opt::inline::remove_dead_functions(&mut module);
     }
+    let pgo_layout = match &opts.pgo {
+        PgoMode::Off => None,
+        PgoMode::Gen { output_path, atomic } => {
+            let pgo_target = match isa.triple().format {
+                codegen::BinaryFormat::MachO => Some(forge_opt::pgo::PgoTarget::MachO),
+                codegen::BinaryFormat::Elf => Some(forge_opt::pgo::PgoTarget::Elf),
+                codegen::BinaryFormat::Coff => Some(forge_opt::pgo::PgoTarget::Coff),
+                codegen::BinaryFormat::Wasm => None,
+            };
+            if let Some(target) = pgo_target {
+                let pgo_stats = forge_opt::pgo::instrument_module(&mut module, target, output_path, *atomic);
+                if opts.verify {
+                    ir::verify::verify_module(&module).map_err(|e| Error(format!("after PGO instrumentation: {e}")))?;
+                }
+                if time {
+                    eprintln!(
+                        "[forge] pgo-gen: instrumented {} fns ({} counters) -> {output_path}",
+                        pgo_stats.instrumented_funcs, pgo_stats.total_counters
+                    );
+                }
+            }
+            None
+        }
+        PgoMode::Use(profile) => {
+            let (pgo_stats, layout) = forge_opt::pgo::apply_and_order(&mut module, profile);
+            if time {
+                eprintln!(
+                    "[forge] pgo: matched {}/{} fns ({} hot, {} cold, {} mismatched)",
+                    pgo_stats.matched, pgo_stats.total, pgo_stats.hot, pgo_stats.cold, pgo_stats.mismatched
+                );
+            }
+            Some(layout)
+        }
+    };
     lap("prepare");
     let started = phase_start();
-    let (funcs, mut stats) = compile_functions(&*isa, &module, opts.threads)?;
+    let (funcs, mut stats) = compile_functions_with_layout(&*isa, &module, opts.threads, pgo_layout.as_ref())?;
     lap("codegen");
     let object_opts = forge_object::ObjectOptions {
         unwind_info: true,
@@ -444,7 +497,22 @@ pub fn compile_functions(
     module: &ir::Module,
     threads: usize,
 ) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
-    let work: Vec<(ir::FuncId, &ir::Function)> = module.defined_funcs().collect();
+    compile_functions_with_layout(isa, module, threads, None)
+}
+
+/// Compiles every defined function of `module`, emitting them in `layout.order`
+/// and marking cold functions with `CompiledFunction::cold = true` when `layout`
+/// is supplied.
+fn compile_functions_with_layout(
+    isa: &dyn TargetIsa,
+    module: &ir::Module,
+    threads: usize,
+    layout: Option<&forge_opt::pgo::PgoLayout>,
+) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
+    let work: Vec<(ir::FuncId, &ir::Function)> = match layout {
+        Some(l) => l.order.iter().filter_map(|&id| module.body(id).map(|f| (id, f))).collect(),
+        None => module.defined_funcs().collect(),
+    };
     let sizes: Vec<usize> = work.iter().map(|(_, f)| f.num_live_insts()).collect();
     let total: usize = sizes.iter().sum();
     // 0: what the process was given (see `ir::threads`), which can grow
@@ -506,7 +574,10 @@ pub fn compile_functions(
     }
     let mut funcs = Vec::with_capacity(work.len());
     for (k, r) in out.into_iter().enumerate() {
-        let cf = r.unwrap()?;
+        let mut cf = r.unwrap()?;
+        if let Some(l) = layout {
+            cf.cold = l.is_cold.get(work[k].0.index()).copied().unwrap_or(false);
+        }
         stats.machine_insts += cf.num_insts as usize;
         funcs.push((work[k].0, cf));
     }
@@ -578,6 +649,7 @@ block7:
                     inline_policy: Default::default(),
                     tls: Default::default(),
                     static_reloc: false,
+                    pgo: PgoMode::Off,
                 };
                 let object = compile_module(module, &opts).unwrap_or_else(|e| panic!("{triple} {opt_level:?}: {e}"));
                 assert!(!object.is_empty());
