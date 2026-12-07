@@ -145,6 +145,7 @@ pub fn color_stack_slots(
     let rpo = reverse_postorder(f, &cfg);
     let order: &[Block] = if rpo.len() == f.layout.len() { &rpo } else { &f.layout };
 
+    let mut prov_settled = false;
     for _round in 0..8 {
         let mut changed = false;
         for &b in order {
@@ -256,8 +257,12 @@ pub fn color_stack_slots(
             }
         }
         if !changed {
+            prov_settled = true;
             break;
         }
+    }
+    if !prov_settled {
+        return SlotColoring::identity(slot_size, slot_align);
     }
 
     // Any unreferenced, zero-size, or canary slot is excluded from sharing.
@@ -1169,6 +1174,53 @@ mod tests {
         b.ret(&[sum]);
 
         let c = color_stack_slots(&f, &decls, None, &[16, 16], &[8, 8]);
+        assert_ne!(c.group_of[0], c.group_of[1]);
+    }
+
+    #[test]
+    fn provenance_unconverged_nonnull_chain_does_not_merge() {
+        let mut f = Function::new("prov_unconverged", Signature::new(&[], &[Type::I64]));
+        let s_a = f.create_stack_slot(8, 8);
+        let s_c = f.create_stack_slot(8, 8);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+
+        // Create entry, an unreachable block (forcing `order` to fall back to `f.layout`),
+        // and 16 blocks laid out in reverse execution order: entry -> chain[15] -> ... -> chain[0].
+        // Each block wraps the pointer to `s_a` in `UnaryOp::NonNull`, requiring >8 provenance
+        // propagation rounds to reach `chain[0]`.
+        let entry = b.create_block();
+        let dead = b.create_block();
+        let chain: Vec<Block> = (0..16).map(|_| b.create_block()).collect();
+
+        b.switch_to_block(entry);
+        let p_a = b.stack_addr(s_a, 0);
+        let c1 = b.iconst(Type::I64, 42);
+        b.store(MemFlags::trusted(), c1, p_a, 0);
+        b.jump(chain[15], &[]);
+
+        b.switch_to_block(dead);
+        let zero = b.iconst(Type::I64, 0);
+        b.ret(&[zero]);
+
+        let mut p = p_a;
+        for i in (1..16).rev() {
+            b.switch_to_block(chain[i]);
+            p = b.unary(UnaryOp::NonNull, Type::I64, p);
+            b.jump(chain[i - 1], &[]);
+        }
+
+        b.switch_to_block(chain[0]);
+        p = b.unary(UnaryOp::NonNull, Type::I64, p);
+        let p_c = b.stack_addr(s_c, 0);
+        let c2 = b.iconst(Type::I64, 99);
+        b.store(MemFlags::trusted(), c2, p_c, 0);
+        let v_c = b.load(Type::I64, MemFlags::trusted(), p_c, 0);
+        let v_a = b.load(Type::I64, MemFlags::trusted(), p, 0);
+        let sum = b.iadd(v_c, v_a);
+        b.ret(&[sum]);
+
+        let c = color_stack_slots(&f, &make_decls(), None, &[8, 8], &[8, 8]);
         assert_ne!(c.group_of[0], c.group_of[1]);
     }
 }
